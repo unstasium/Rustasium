@@ -14,6 +14,11 @@ jobs:
     # incompatibles avec Ubuntu 24.04 / Debian 13.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # Build de release plus rapide en CI : pas de debuginfo (les binaires sont
+      # strippés ensuite) et codegen parallèle (4 unités au lieu d'1).
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -25,6 +30,18 @@ jobs:
             libxrandr-dev libxinerama-dev libwayland-dev libxkbcommon-dev \
             pkg-config libdbus-1-dev libudev-dev zlib1g-dev \
             zip unzip squashfs-tools
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            launcher/target
+            tools/mcrs-java/target
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'launcher/Cargo.lock', 'tools/mcrs-java/Cargo.lock') }}
+          restore-keys: |
+            release-${{ runner.os }}-
       - name: Données Prismarine
         run: |
           git clone --depth 1 https://github.com/PrismarineJS/minecraft-data.git minecraft_data_json
