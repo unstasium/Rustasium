@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Rustasium Launcher
+GenericName=Minecraft launcher
+Comment=Lanceur Minecraft Rustasium (instances, mods, comptes) / Rustasium Minecraft launcher
+Exec=mcrs-launcher
+Icon=minecraft-rust
+Terminal=false
+Categories=Game;ActionGame;
+Keywords=minecraft;launcher;rust;rustasium;
+StartupWMClass=launcher-ui
+StartupNotify=true

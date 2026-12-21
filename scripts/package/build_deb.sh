@@ -201,6 +201,7 @@ EOF
 chmod 0755 "$PKG/usr/bin/mcrs-java"
 
 install -m 0644 packaging/minecraft-rust.desktop "$PKG/usr/share/applications/minecraft-rust.desktop"
+install -m 0644 packaging/rustasium-launcher.desktop "$PKG/usr/share/applications/rustasium-launcher.desktop"
 install -m 0644 packaging/minecraft-rust-256.png "$PKG/usr/share/icons/hicolor/256x256/apps/minecraft-rust.png"
 install -m 0644 README.md "$PKG/usr/share/doc/minecraft-rust/README.md"
 
@@ -373,6 +374,10 @@ require_entry '\./opt/minecraft-rust/minecraft_data_json/data/pc/1.20/blocks\.js
 require_entry '\./usr/share/doc/minecraft-rust/copyright$' "copyright absent du .deb"
 require_entry '\./usr/share/doc/minecraft-rust/changelog\.Debian\.gz$' \
     "changelog.Debian.gz absent du .deb"
+require_entry '\./usr/share/applications/minecraft-rust\.desktop$' \
+    "entrée .desktop du moteur absente du .deb"
+require_entry '\./usr/share/applications/rustasium-launcher\.desktop$' \
+    "entrée .desktop du launcher absente du .deb"
 
 # Aucun asset Mojang en mode publication.
 if [[ $NO_MOJANG_ASSETS -eq 1 ]] && grep -E '\./opt/minecraft-rust/assets/.+' "$LISTING"; then
@@ -392,6 +397,8 @@ done
 if command -v desktop-file-validate >/dev/null; then
     desktop-file-validate "$PKG/usr/share/applications/minecraft-rust.desktop" ||
         die "fichier .desktop invalide (desktop-file-validate)"
+    desktop-file-validate "$PKG/usr/share/applications/rustasium-launcher.desktop" ||
+        die "fichier .desktop du launcher invalide (desktop-file-validate)"
 else
     log "desktop-file-validate absent : validation du .desktop ignorée"
 fi

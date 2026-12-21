@@ -24,6 +24,18 @@
   `/worldborder`.
 - **Police** : mapping UV exact (glyphes nets) et glyphes pleine cellule 8 px.
 
+## [0.2.2] - 2026-12-21
+
+### Correctifs
+- **Entrée de menu du launcher** : `rustasium-launcher.desktop`
+  (« Rustasium Launcher », `Exec=mcrs-launcher`) est désormais installée par le
+  `.deb` à côté de l'entrée « Rustasium » (le moteur, `minecraft-rust`).
+- **Assets du launcher** : le moteur cherche aussi le client JAR et les objets
+  d'assets (panorama du menu, langues, sons) dans le dossier de données du
+  launcher (`$MCRS_LAUNCHER_DIR` ou `$XDG_DATA_HOME/mcrs-launcher`, où
+  `mcrs-launcher-cli install` / le launcher téléchargent Minecraft 1.20.1),
+  après `~/.minecraft`.
+
 ## [0.2.1] - 2026-12-21
 
 ### Correctifs

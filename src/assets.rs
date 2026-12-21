@@ -39,6 +39,26 @@ const INDEX_PREFIXES: [&str; 6] = [
     "minecraft/font/",
 ];
 
+/// Racines candidates d'une installation Minecraft : `~/.minecraft` (client
+/// officiel) puis le dossier de données du launcher Rustasium
+/// (`$MCRS_LAUNCHER_DIR` s'il est défini, sinon `$XDG_DATA_HOME/mcrs-launcher`
+/// via `dirs::data_dir()`), où `launcher install` dépose
+/// `versions/1.20.1/1.20.1.jar` et `assets/{indexes,objects}`.
+pub fn vanilla_asset_roots(home_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![home_dir.join(".minecraft")];
+    let launcher_dir = std::env::var("MCRS_LAUNCHER_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_dir().map(|data| data.join("mcrs-launcher")));
+    if let Some(dir) = launcher_dir {
+        if !roots.contains(&dir) {
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
 /// Extrait les ressources Vanilla vers les chemins **exacts** lus par le
 /// moteur : `./assets/minecraft/textures/…`, `models/`, `blockstates/`… Les
 /// sons et les langues viennent de l'index d'assets de l'installation
@@ -55,42 +75,44 @@ pub fn extract_vanilla_assets() {
         return;
     };
 
-    let minecraft_dir = home_dir.join(".minecraft");
-    let jar_candidates = [
-        minecraft_dir.join("versions/1.20.1/1.20.1.jar"),
-        minecraft_dir.join("versions/1.20/1.20.jar"),
-    ];
+    // Installations candidates : `~/.minecraft` (client officiel) puis le
+    // dossier de données du launcher (`$MCRS_LAUNCHER_DIR` ou
+    // `$XDG_DATA_HOME/mcrs-launcher`), où `launcher install` télécharge le
+    // client 1.20.1 et les objets d'assets (panoramas, langues, sons…).
+    let roots = vanilla_asset_roots(&home_dir);
+    let jar_path = roots.iter().find_map(|root| {
+        ["versions/1.20.1/1.20.1.jar", "versions/1.20/1.20.jar"]
+            .iter()
+            .map(|rel| root.join(rel))
+            .find(|path| path.exists())
+    });
 
-    let mut jar_found = false;
-    for jar_path in &jar_candidates {
-        if !jar_path.exists() {
-            continue;
-        }
-        jar_found = true;
-        match extract_jar_assets(jar_path, extract_dir) {
-            Ok(count) => {
-                if count == 0 {
-                    eprintln!(
-                        "assets : {} déjà extrait ou sans fichier utile",
-                        jar_path.display()
-                    );
-                }
-            }
+    match &jar_path {
+        Some(jar_path) => match extract_jar_assets(jar_path, extract_dir) {
+            Ok(0) => eprintln!(
+                "assets : {} déjà extrait ou sans fichier utile",
+                jar_path.display()
+            ),
+            Ok(_) => {}
             Err(err) => eprintln!("assets : impossible de lire {} ({err})", jar_path.display()),
+        },
+        None => {
+            let tried = roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "assets : client JAR 1.20.1/1.20 introuvable sous {tried} ; \
+                 utilisation des textures de secours (installez Minecraft ou lancez le launcher)"
+            );
         }
-        // Le premier JAR trouvé gagne (1.20.1 prioritaire sur 1.20).
-        break;
     }
 
-    if !jar_found {
-        eprintln!(
-            "assets : client JAR 1.20.1/1.20 introuvable sous {} ; \
-             utilisation des textures de secours (installez Minecraft ou lancez le launcher)",
-            minecraft_dir.display()
-        );
-    }
-
-    let index_count = extract_index_assets(&minecraft_dir, extract_dir);
+    let index_count: usize = roots
+        .iter()
+        .map(|root| extract_index_assets(root, extract_dir))
+        .sum();
     if index_count > 0 {
         eprintln!("assets : {index_count} objet(s) extrait(s) de l'index Mojang");
     }
@@ -586,6 +608,20 @@ mod tests {
     #[test]
     fn sha1_matches_known_vector() {
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn vanilla_asset_roots_incluent_le_dossier_du_launcher() {
+        let home = temp_root("roots");
+        let roots = vanilla_asset_roots(&home);
+        assert_eq!(roots[0], home.join(".minecraft"));
+        if std::env::var_os("MCRS_LAUNCHER_DIR").is_none() {
+            assert!(
+                roots.iter().any(|r| r.ends_with("mcrs-launcher")),
+                "le dossier du launcher doit être une racine candidate : {roots:?}"
+            );
+        }
+        fs::remove_dir_all(&home).ok();
     }
 
     #[test]
