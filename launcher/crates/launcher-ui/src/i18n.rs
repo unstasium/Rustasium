@@ -118,7 +118,7 @@ dict! {
     "stage_loader" => "Installation du mod loader…" / "Installing mod loader…",
     "stage_java" => "Résolution du JRE…" / "Resolving JRE…",
     "stage_natives" => "Extraction des natives…" / "Extracting natives…",
-    "stage_launch" => "Lancement du jeu…" / "Launching game…",
+    "stage_launch" => "Lancement du moteur Rust…" / "Launching Rust engine…",
     // --- Console ---
     "console_empty" => "La sortie du jeu apparaîtra ici." / "Game output will appear here.",
     "console_autoscroll" => "Défilement auto" / "Auto-scroll",

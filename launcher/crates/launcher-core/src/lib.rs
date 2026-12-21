@@ -4,6 +4,10 @@
 //! dépendance à une interface : manifestes Mojang, téléchargement vérifié
 //! (SHA-1), assets, natives, instances multiples (import/export Prism,
 //! MultiMC et `.minecraft`) et construction de la ligne de commande Java.
+//! Le lancement effectif du launcher (UI et CLI) passe désormais exclusivement
+//! par le module [`engine`] : binaire Rust `minecraft_rs`, sans Java, JRE,
+//! manifeste Mojang ni compte Microsoft. Le flux Java de [`launch`] reste
+//! disponible pour compatibilité et tests, mais n'est plus appelé.
 //! Fournit aussi les mises à jour du launcher vérifiées par SHA-256
 //! (`latest.json`).
 //!
@@ -27,6 +31,7 @@ pub mod assets;
 pub mod auth;
 pub mod content;
 pub mod download;
+pub mod engine;
 pub mod error;
 pub mod game_options;
 pub mod install;

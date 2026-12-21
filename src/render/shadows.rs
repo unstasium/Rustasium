@@ -84,7 +84,7 @@ impl ShadowRenderer {
         let image = match image::open(&path) {
             Ok(img) => img.to_rgba8(),
             Err(err) => {
-                eprintln!(
+                crate::vlog!(
                     "[OMBRES] {} introuvable ou illisible ({}) : ombres désactivées",
                     path.display(),
                     err

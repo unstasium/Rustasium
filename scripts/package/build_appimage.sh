@@ -189,14 +189,14 @@ EOF
 sed -i "s|@VERSION@|$VERSION|g" "$APPDIR/AppRun"
 chmod 0755 "$APPDIR/AppRun"
 
-# Point d'entrée pour l'intégration bureau (Exec=minecraft-rust du .desktop).
-cat >"$APPDIR/usr/bin/minecraft-rust" <<'EOF'
+# Point d'entrée pour l'intégration bureau (Exec=rustasium du .desktop).
+cat >"$APPDIR/usr/bin/rustasium" <<'EOF'
 #!/bin/sh
 SELF="$(cd "$(dirname "$0")" && pwd)"
 APPDIR="$(cd "$SELF/../.." && pwd)"
 exec "$APPDIR/AppRun" "$@"
 EOF
-chmod 0755 "$APPDIR/usr/bin/minecraft-rust"
+chmod 0755 "$APPDIR/usr/bin/rustasium"
 
 if [[ $STAGE_ONLY -eq 1 ]]; then
     log "AppDir prêt (--stage-only) : $APPDIR"

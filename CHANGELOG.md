@@ -24,6 +24,32 @@
   `/worldborder`.
 - **Police** : mapping UV exact (glyphes nets) et glyphes pleine cellule 8 px.
 
+## [0.2.3] - 2026-12-21
+
+### Correctifs
+- **Commande et entrée de menu uniques** : le `.deb` n'expose plus que
+  `/usr/bin/rustasium` (qui ouvre le launcher `launcher-ui`) et une seule
+  entrée de menu « Rustasium » (`Exec=rustasium`) ; plus de wrappers
+  `minecraft-rust`/`mcrs-launcher*`/`mcrs-java` dans `/usr/bin`, le moteur
+  `minecraft_rs` n'est plus exposé séparément.
+- **Le launcher lance exclusivement le moteur Rust** : `launcher-core::engine`
+  (`engine_executable`, `prepare_engine_data_dir`, `spawn_engine`) ; l'UI et
+  `launcher-cli run` lancent `minecraft_rs` (binaire voisin, dossier de données
+  `~/.local/share/minecraft-rust` amorcé depuis `/opt/minecraft-rust`), sans
+  JRE, sans manifeste Mojang ni compte Microsoft ; le lancement Java/LWJGL
+  n'est plus appelé par l'UI ni par la CLI.
+- **Logo du menu principal** : le logo Vanilla « Minecraft / Java Edition »
+  est remplacé par le texte pixel art doré **RUSTASIUM** + sous-titre
+  « 1.20.1 » (écran-titre, accueil, crédits) ; plus de texture « Minecraft
+  Rust Edition ».
+- **Panorama** : les index d'assets du launcher (`meta/versions/<v>.json` →
+  `assets/indexes/<id>.json`) sont désormais reconnus en plus de
+  `~/.minecraft` ; message explicite si le panorama reste introuvable.
+- **Console propre** : logs verbeux (`[GPU]`, `[WORLDGEN]`, `[LIGHT]`,
+  `[PRELOAD]`, `[JOUEUR]`/`[ENTITÉ]`/`[CIEL]`/`[NUAGES]`/`[MÉTÉO]`…, FPS
+  périodique, `assets : …`, `[RECETTES]`) coupés par défaut ; activables via
+  `--verbose`, `MC_VERBOSE=1` ou `RUST_LOG=debug` ; overlay F3 inchangé.
+
 ## [0.2.2] - 2026-12-21
 
 ### Correctifs

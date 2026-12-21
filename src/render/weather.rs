@@ -998,7 +998,7 @@ impl WeatherRenderer {
                     (rgba, w, h)
                 }
                 Err(err) => {
-                    eprintln!(
+                    crate::vlog!(
                         "[MÉTÉO] {} introuvable ou illisible ({}) : texture de repli",
                         path.display(),
                         err

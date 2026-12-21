@@ -1181,7 +1181,7 @@ fn load_java_dimension_key(
     // origine 0, cf. `world::java_runtime`. Les chunks générés à la bordure
     // (sans données Java) ne sont pas concernés ; le monde natif non plus.
     let java_schedule = crate::world::java_runtime::schedule_java_ticks(&mut world);
-    eprintln!(
+    crate::vlog!(
         "[JAVA] ticks planifiés : {} (blocs {}, fluides {}), duplicats {}, inconnus {}",
         java_schedule.scheduled,
         java_schedule.block,
@@ -1202,7 +1202,7 @@ fn load_java_dimension_key(
             (cx - pcx).abs() <= JAVA_ENTITY_RADIUS && (cz - pcz).abs() <= JAVA_ENTITY_RADIUS
         })
         .collect();
-    eprintln!(
+    crate::vlog!(
         "[JAVA] entités retenues (rayon {JAVA_ENTITY_RADIUS}) : {}",
         java_entities.len()
     );
@@ -1334,7 +1334,7 @@ fn load_native_dimension_blocking(
         &mods,
     );
     if let Some(cache) = saves::load_light_cache(&save.dir, dimension, light_fp) {
-        eprintln!(
+        crate::vlog!(
             "[LIGHT] cache chaud : {} chunks restaurés ({} octets compressés)",
             cache.len(),
             std::fs::metadata(
@@ -1425,7 +1425,7 @@ fn load_native_dimension_blocking(
     crate::world::chunk::light::clear_light_cache();
     let light_bytes = world.write_light_cache(&save.dir, dimension, light_fp);
     if let Some(bytes) = light_bytes {
-        eprintln!(
+        crate::vlog!(
             "[LIGHT] cache écrit : {} chunks, {} octets (light.bin)",
             world.chunks.len(),
             bytes
@@ -1437,7 +1437,7 @@ fn load_native_dimension_blocking(
     if render_distance < 16 {
         mesh_initial_chunks_around(&mut world, (pcx, pcz), render_distance.clamp(2, 32));
     }
-    eprintln!(
+    crate::vlog!(
         "[PRELOAD] rayon {preload_radius} (rendu {render_distance}, marge {margin}) : {} chunks prêts en {:?}",
         world.chunks.len(),
         preload_started.elapsed()

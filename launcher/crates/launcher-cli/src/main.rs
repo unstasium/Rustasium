@@ -1,5 +1,5 @@
 //! CLI du launcher MCRS : installation, vérification, comptes et lancement
-//! de Minecraft.
+//! du moteur Rust.
 //!
 //! ```text
 //! launcher install [--verify] [--version <version>] [--concurrency <n>]
@@ -11,10 +11,10 @@
 //! launcher java [--mcrs-java <chemin>] info|import|export …
 //! ```
 //!
-//! Le lancement suit le même flux que l'interface : loader vérifié/installé,
-//! version de base installée, Java propre à l'instance (repli réglages/JRE
-//! local/PATH) et compte Microsoft enregistré si activé (sauf `--offline` ou
-//! `--offline-user`). Les sous-commandes `java` délèguent à l'outil autonome
+//! `launcher run` lance **exclusivement** le moteur Rust `minecraft_rs`
+//! (résolu via `MCRS_ENGINE_BIN`, à côté de l'exécutable ou dans
+//! `target/{release,debug}`) : aucun JRE, manifeste Mojang ni compte Microsoft
+//! n'est nécessaire. Les sous-commandes `java` délèguent à l'outil autonome
 //! `mcrs-java` ; le launcher ne réimplémente aucune copie de monde.
 
 #![forbid(unsafe_code)]
@@ -29,10 +29,13 @@ use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use launcher_core::auth::microsoft::{self, MicrosoftAuth};
 use launcher_core::download::{DownloadOutcome, Downloader, Progress};
+use launcher_core::engine::{
+    engine_executable, missing_engine_message, prepare_engine_data_dir, spawn_engine,
+};
 use launcher_core::install::{install_version, InstallOptions, InstallReport};
 use launcher_core::instance::Instance;
 use launcher_core::instances::{InstanceManager, NewInstance};
-use launcher_core::launch::{prepare_instance_launch, resolve_session_auth, run_game};
+use launcher_core::launch::GameEvent;
 use launcher_core::paths::{validate_username, LauncherPaths};
 use launcher_core::prism::{PrismBulkReport, PrismInstallation};
 use launcher_core::settings::LauncherSettings;
@@ -62,7 +65,7 @@ enum Commands {
         #[command(subcommand)]
         command: AccountsCommand,
     },
-    /// Lance Minecraft (installe si nécessaire).
+    /// Lance le moteur Rust `minecraft_rs` (sans JRE ni compte Microsoft).
     Run(RunArgs),
     /// Gère les instances (Prism/MultiMC compatible).
     Instances(InstancesArgs),
@@ -559,9 +562,12 @@ async fn accounts_command(paths: &LauncherPaths, command: &AccountsCommand) -> R
     }
 }
 
-/// Lance le jeu : même flux que l'interface (loader, installation de la
-/// version de base, Java par instance/réglages, compte Microsoft enregistré
-/// sauf `--offline`/`--offline-user`, puis plan et exécution).
+/// Lance le moteur Rust : résolution du binaire, préparation du dossier de
+/// données puis exécution avec relais de la sortie vers la console.
+///
+/// Aucun JRE, manifeste Mojang ou compte Microsoft n'est requis. Les options
+/// historiques (`--offline`, `--offline-user`, `--memory`) restent acceptées
+/// pour compatibilité mais n'influencent plus le moteur.
 async fn run_command(paths: &LauncherPaths, args: &RunArgs) -> Result<()> {
     let mut instance = match &args.instance {
         Some(id) => InstanceManager::new(paths.clone()).load(id)?,
@@ -574,69 +580,41 @@ async fn run_command(paths: &LauncherPaths, args: &RunArgs) -> Result<()> {
     if let Some(memory) = args.memory {
         instance.memory_mb = memory;
     }
-    // Les réglages ont déjà été lus par `paths_from` (avertissement éventuel) :
-    // on retombe silencieusement sur les valeurs par défaut s'ils sont illisibles.
-    let settings = LauncherSettings::load().unwrap_or_default();
 
-    // Identité : compte Microsoft enregistré si activé et non forcé hors ligne,
-    // sinon mode hors ligne (comme l'UI, avec repli sûr et documenté).
-    let force_offline = args.offline || args.offline_user.is_some();
-    let (session_auth, auth_warnings) = resolve_session_auth(paths, &settings, force_offline).await;
-    for warning in &auth_warnings {
-        eprintln!("avertissement : {warning}");
-    }
-    if let Some(auth) = &session_auth {
-        println!("Compte Microsoft : {} ({})", auth.username, auth.uuid);
-    }
+    let engine = engine_executable()
+        .ok_or_else(|| anyhow::anyhow!("{}", missing_engine_message()))?;
+    let data_dir = prepare_engine_data_dir(&engine)
+        .map_err(|e| anyhow::anyhow!("préparation des données du moteur impossible : {e}"))?;
+    let log_path = instance.log_path(paths);
 
-    let progress = CliProgress::new();
-    let downloader = Downloader::new(16, progress.clone())?;
-    let prepared = prepare_instance_launch(
-        paths,
-        &instance,
-        &settings,
-        &downloader,
-        progress.clone(),
-        session_auth.as_ref(),
-    )
-    .await?;
-    progress.finish();
-
-    if prepared.install_report.files_downloaded > 0 {
-        print_report(&prepared.install_report);
-    }
-    if let Some(report) = &prepared.loader_report {
-        println!(
-            "Loader {} {} installé pour Minecraft {} ({}).",
-            report.kind.display_name(),
-            report.loader_version,
-            report.mc_version,
-            report.version_json.display()
-        );
-    }
-    for warning in &prepared.java.warnings {
-        eprintln!("avertissement : {warning}");
-    }
-    for warning in &prepared.plan.warnings {
-        eprintln!("avertissement : {warning}");
-    }
-    for warning in &prepared.warnings {
-        eprintln!("avertissement : {warning}");
-    }
-
-    let plan = &prepared.plan;
     println!(
-        "Lancement de {} (pseudo {}, {} Mo)…",
-        plan.version_id, plan.username, instance.memory_mb
+        "Lancement du moteur Rust pour l'instance « {} » ({})…",
+        instance.name,
+        instance.effective_id()
     );
-    println!("Commande : {}", plan.command_line());
-    println!("Journal   : {}", plan.log_path.display());
-    println!("(Ctrl-C pour arrêter proprement le jeu)");
+    println!("Moteur    : {}", engine.display());
+    println!("Données   : {}", data_dir.display());
+    println!("Journal   : {}", log_path.display());
+    println!("(Ctrl-C pour arrêter proprement le moteur)");
     println!();
 
-    let code = run_game(plan, |line| println!("{line}")).await?;
-    println!();
-    println!("Jeu terminé avec le code {code}.");
+    let handle = tokio::runtime::Handle::current();
+    // La poignée `_control` doit rester vivante jusqu'à la fin du processus :
+    // sa destruction déclenche l'arrêt du moteur (kill_on_drop).
+    let (_control, mut events) = spawn_engine(&handle, engine, data_dir, log_path, 8192);
+    loop {
+        match events.recv().await {
+            Ok(GameEvent::Line(line)) => println!("{line}"),
+            Ok(GameEvent::Exited(code)) => {
+                println!();
+                println!("Moteur terminé avec le code {code}.");
+                return Ok(());
+            }
+            Ok(GameEvent::Error(e)) => return Err(anyhow::anyhow!("{e}")),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
     Ok(())
 }
 

@@ -108,7 +108,7 @@ pub(super) async fn create_gpu(
     required_limits.max_buffer_size = adapter_limits.max_buffer_size;
     let gpu_info = adapter.get_info();
     crate::render::set_gpu_name(gpu_info.name.clone());
-    eprintln!(
+    crate::vlog!(
         "[GPU] {:?} — max_buffer_size={} Mio",
         gpu_info.name,
         adapter_limits.max_buffer_size / (1024 * 1024)

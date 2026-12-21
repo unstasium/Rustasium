@@ -159,39 +159,36 @@ pub fn draw_generic_dirt_message(gui: &mut GuiRenderer, scale: f32, title: &str)
     gui.draw_text(title, (w - tw) / 2.0, 70.0 * scale, scale, WHITE);
 }
 
-/// Logo Minecraft + "Java Edition" centrés (LogoRenderer : y=30, logo 256×44,
-/// edition 128×14 à y+44-7).
+/// Logo **Rustasium** du menu principal (remplace le logo Vanilla
+/// « Minecraft / Java Edition » : y=30, logo 256×44, edition 128×14 à
+/// y+44-7 — mêmes encombrements). Toujours dessiné en texte pixel art doré
+/// « RUSTASIUM » + sous-titre « 1.20.1 » (aucune mention « Java Edition »).
 pub fn draw_logo(gui: &mut GuiRenderer, scale: f32) {
+    // Toujours le logo Rustasium (aucune texture Vanilla « Minecraft / Java
+    // Edition » ni logo dérivé « Minecraft Rust Edition »).
+    draw_rustasium_logo(gui, scale, 33.0 * scale);
+}
+
+/// Dessine « RUSTASIUM » ( texte pixel art doré, ombre portée Vanilla via
+/// `draw_text`) et le sous-titre « 1.20.1 » centrés horizontalement, à partir
+/// de `top_y` (coordonnées écran). Utilisé par l'écran-titre, l'accueil et les
+/// crédits.
+pub fn draw_rustasium_logo(gui: &mut GuiRenderer, scale: f32, top_y: f32) {
     let (w, _h) = gui.screen;
-    // Logo propre au port (`minecraft_rust_edition.png` fourni par l'utilisateur,
-    // redimensionné en 1024×215). Le logo Vanilla reste le repli si absent.
-    const RUST_LOGO: &str = "minecraft_textures_gui_title_minecraft_rust";
-    if gui.has_region(RUST_LOGO) {
-        let lw = 256.0 * scale;
-        let lh = lw * 215.0 / 1024.0;
-        gui.draw_region(
-            RUST_LOGO,
-            [w / 2.0 - lw / 2.0, 30.0 * scale, lw, lh],
-            [0.0, 0.0, 1024.0, 215.0],
-            WHITE,
-        );
-        return;
-    }
-    let lx = w / 2.0 - 128.0 * scale;
-    let ly = 30.0 * scale;
-    // Le PNG local est le logo ×4 (1024×176) : on échantillonne toute l'image.
-    gui.draw_region(
-        "minecraft_textures_gui_title_minecraft",
-        [lx, ly, 256.0 * scale, 44.0 * scale],
-        [0.0, 0.0, 1024.0, 176.0],
-        WHITE,
-    );
-    let ed_x = w / 2.0 - 64.0 * scale;
-    let ed_y = 30.0 * scale + (44.0 - 7.0) * scale;
-    gui.draw_region(
-        "minecraft_textures_gui_title_edition",
-        [ed_x, ed_y, 128.0 * scale, 14.0 * scale],
-        [0.0, 0.0, 512.0, 55.0],
+    let title = "RUSTASIUM";
+    let s = 4.0 * scale; // 8 px × 4 = 32 px de haut (logo Vanilla : 44 px)
+    let tw = gui.text_width(title, s);
+    let x = ((w - tw) / 2.0).floor();
+    // Or/cuivre assorti à l'icône du projet.
+    gui.draw_text(title, x, top_y, s, [1.0, 0.80, 0.34, 1.0]);
+    let sub = "1.20.1";
+    let ss = 2.0 * scale;
+    let sw = gui.text_width(sub, ss);
+    gui.draw_text(
+        sub,
+        ((w - sw) / 2.0).floor(),
+        top_y + 36.0 * scale,
+        ss,
         WHITE,
     );
 }

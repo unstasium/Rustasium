@@ -70,7 +70,7 @@ pub fn vanilla_asset_roots(home_dir: &Path) -> Vec<PathBuf> {
 pub fn extract_vanilla_assets() {
     let extract_dir = Path::new("./assets");
     let Some(home_dir) = dirs::home_dir() else {
-        eprintln!("assets : répertoire personnel introuvable, textures de secours seulement");
+        crate::vlog!("assets : répertoire personnel introuvable, textures de secours seulement");
         generate_fallback_textures(extract_dir);
         return;
     };
@@ -87,22 +87,22 @@ pub fn extract_vanilla_assets() {
             .find(|path| path.exists())
     });
 
+    let tried = roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     match &jar_path {
         Some(jar_path) => match extract_jar_assets(jar_path, extract_dir) {
-            Ok(0) => eprintln!(
+            Ok(0) => crate::vlog!(
                 "assets : {} déjà extrait ou sans fichier utile",
                 jar_path.display()
             ),
             Ok(_) => {}
-            Err(err) => eprintln!("assets : impossible de lire {} ({err})", jar_path.display()),
+            Err(err) => crate::vlog!("assets : impossible de lire {} ({err})", jar_path.display()),
         },
         None => {
-            let tried = roots
-                .iter()
-                .map(|root| root.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            eprintln!(
+            crate::vlog!(
                 "assets : client JAR 1.20.1/1.20 introuvable sous {tried} ; \
                  utilisation des textures de secours (installez Minecraft ou lancez le launcher)"
             );
@@ -114,7 +114,20 @@ pub fn extract_vanilla_assets() {
         .map(|root| extract_index_assets(root, extract_dir))
         .sum();
     if index_count > 0 {
-        eprintln!("assets : {index_count} objet(s) extrait(s) de l'index Mojang");
+        crate::vlog!("assets : {index_count} objet(s) extrait(s) de l'index Mojang");
+    }
+
+    // Message explicite (toujours affiché) si le panorama du menu n'a pas pu
+    // être extrait : c'est lui qui donne le fond animé de l'écran-titre.
+    let panorama = extract_dir.join("minecraft/textures/gui/title/background/panorama_0.png");
+    if !panorama.exists() {
+        eprintln!(
+            "assets : panorama du menu introuvable ({}) — aucun index d'assets Minecraft 1.20.1 \
+             exploitable dans : {tried}. Installez Minecraft 1.20.1 via « Rustasium » \
+             (mcrs-launcher-cli install) ou vérifiez ~/.minecraft ; l'écran-titre utilise \
+             un fond uni en attendant.",
+            panorama.display()
+        );
     }
 
     // Les textures de secours ne complètent que les fichiers absents : un
@@ -151,7 +164,7 @@ fn extract_jar_assets(jar_path: &Path, extract_dir: &Path) -> Result<usize, Stri
             continue;
         };
         let Some(dest_path) = safe_join(extract_dir, relative) else {
-            eprintln!("assets : chemin ZIP refusé (traversée) : {name}");
+            crate::vlog!("assets : chemin ZIP refusé (traversée) : {name}");
             continue;
         };
 
@@ -176,11 +189,11 @@ fn extract_jar_assets(jar_path: &Path, extract_dir: &Path) -> Result<usize, Stri
         }
 
         let Ok(mut outfile) = File::create(&dest_path) else {
-            eprintln!("assets : impossible de créer {}", dest_path.display());
+            crate::vlog!("assets : impossible de créer {}", dest_path.display());
             continue;
         };
         if std::io::copy(&mut file, &mut outfile).is_err() {
-            eprintln!("assets : écriture incomplète {}", dest_path.display());
+            crate::vlog!("assets : écriture incomplète {}", dest_path.display());
             continue;
         }
         extracted_count += 1;
@@ -217,22 +230,35 @@ fn asset_index_candidates(minecraft_dir: &Path, indexes_dir: &Path) -> Vec<PathB
         .map(|name| indexes_dir.join(name))
         .collect();
     for version in ["1.20.1", "1.20"] {
-        let metadata = minecraft_dir
-            .join("versions")
-            .join(version)
-            .join(format!("{version}.json"));
-        let Ok(text) = fs::read_to_string(metadata) else {
-            continue;
-        };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if let Some(id) = value
-            .get("assetIndex")
-            .and_then(|index| index.get("id"))
-            .and_then(Value::as_str)
-        {
-            candidates.push(indexes_dir.join(format!("{id}.json")));
+        // Client officiel : `versions/<v>/<v>.json` ; launcher Rustasium :
+        // `meta/versions/<v>.json` (métadonnées séparées du JAR).
+        let metadata_paths = [
+            minecraft_dir
+                .join("versions")
+                .join(version)
+                .join(format!("{version}.json")),
+            minecraft_dir
+                .join("meta")
+                .join("versions")
+                .join(format!("{version}.json")),
+        ];
+        for metadata in metadata_paths {
+            let Ok(text) = fs::read_to_string(metadata) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if let Some(id) = value
+                .get("assetIndex")
+                .and_then(|index| index.get("id"))
+                .and_then(Value::as_str)
+            {
+                let candidate = indexes_dir.join(format!("{id}.json"));
+                if !candidates.contains(&candidate) {
+                    candidates.push(candidate);
+                }
+            }
         }
     }
     candidates
@@ -254,7 +280,7 @@ fn extract_index_assets(minecraft_dir: &Path, extract_dir: &Path) -> usize {
     let index_text = match fs::read_to_string(&index_path) {
         Ok(text) => text,
         Err(err) => {
-            eprintln!(
+            crate::vlog!(
                 "assets : lecture de {} impossible ({err})",
                 index_path.display()
             );
@@ -264,7 +290,7 @@ fn extract_index_assets(minecraft_dir: &Path, extract_dir: &Path) -> usize {
     let index: Value = match serde_json::from_str(&index_text) {
         Ok(value) => value,
         Err(err) => {
-            eprintln!("assets : index invalide {} ({err})", index_path.display());
+            crate::vlog!("assets : index invalide {} ({err})", index_path.display());
             return 0;
         }
     };
@@ -293,7 +319,7 @@ fn extract_index_assets(minecraft_dir: &Path, extract_dir: &Path) -> usize {
             continue;
         }
         let Some(dest_path) = safe_join(extract_dir, name) else {
-            eprintln!("assets : objet d'index refusé (traversée) : {name}");
+            crate::vlog!("assets : objet d'index refusé (traversée) : {name}");
             continue;
         };
         if let Ok(meta) = dest_path.metadata() {
@@ -311,7 +337,7 @@ fn extract_index_assets(minecraft_dir: &Path, extract_dir: &Path) -> usize {
             continue;
         };
         if bytes.len() as u64 != size || !sha1_hex(&bytes).eq_ignore_ascii_case(hash) {
-            eprintln!("assets : SHA-1 invalide pour {name}, objet ignoré");
+            crate::vlog!("assets : SHA-1 invalide pour {name}, objet ignoré");
             continue;
         }
         if let Some(parent) = dest_path.parent() {
@@ -417,7 +443,7 @@ fn generate_fallback_textures(extract_dir: &Path) {
 
 fn generate_block_fallbacks(block_dir: &Path) {
     if fs::create_dir_all(block_dir).is_err() {
-        eprintln!("assets : impossible de créer {}", block_dir.display());
+        crate::vlog!("assets : impossible de créer {}", block_dir.display());
         return;
     }
 
@@ -608,6 +634,48 @@ mod tests {
     #[test]
     fn sha1_matches_known_vector() {
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn launcher_meta_versions_index_objects_are_extracted() {
+        // Disposition du launcher Rustasium : métadonnées dans
+        // `meta/versions/1.20.1.json` (assetIndex.id = « 5 ») et objets dans
+        // `assets/{indexes,objects}` — le panorama doit être extrait.
+        let root = temp_root("launcher-index");
+        fs::create_dir_all(root.join("meta/versions")).unwrap();
+        fs::create_dir_all(root.join("assets/indexes")).unwrap();
+        let objects = root.join("assets/objects");
+        let panorama = b"PNG-PANORAMA";
+        let hash = sha1_hex(panorama);
+        fs::create_dir_all(objects.join(&hash[..2])).unwrap();
+        fs::write(objects.join(&hash[..2]).join(&hash), panorama).unwrap();
+        let index = serde_json::json!({
+            "objects": {
+                "minecraft/textures/gui/title/background/panorama_0.png": {
+                    "hash": hash,
+                    "size": panorama.len()
+                }
+            }
+        });
+        fs::write(
+            root.join("assets/indexes/5.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("meta/versions/1.20.1.json"),
+            r#"{"assetIndex":{"id":"5"}}"#,
+        )
+        .unwrap();
+
+        let out = root.join("out");
+        let count = extract_index_assets(&root, &out);
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read(out.join("minecraft/textures/gui/title/background/panorama_0.png")).unwrap(),
+            panorama
+        );
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]

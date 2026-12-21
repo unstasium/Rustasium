@@ -28,7 +28,7 @@ pub(super) fn create_player_skin_texture(
         Ok(img) => {
             let rgba = img.to_rgba8();
             if rgba.dimensions() != (width, height) {
-                eprintln!(
+                crate::vlog!(
                     "[JOUEUR] {} : {}x{} au lieu de {}x{} → redimensionnement",
                     path.display(),
                     rgba.width(),
@@ -42,7 +42,7 @@ pub(super) fn create_player_skin_texture(
             }
         }
         Err(_) => {
-            eprintln!(
+            crate::vlog!(
                 "[JOUEUR] {} introuvable : repli couleur unie {:?}",
                 path.display(),
                 PLAYER_FALLBACK_COLOR

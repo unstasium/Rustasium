@@ -3261,7 +3261,11 @@ impl App {
         self.frame_count += 1;
         if self.last_fps_time.elapsed().as_secs_f32() >= 1.0 {
             let perf = std::env::var("MC_PERF").is_ok();
-            if self.debug_open || perf {
+            // Console silencieuse par défaut : le FPS périodique n'est écrit
+            // que pour les benchmarks (`MC_PERF`) ou en mode verbeux
+            // (`--verbose`/`MC_VERBOSE`/`RUST_LOG=debug`). L'overlay F3 à
+            // l'écran reste indépendant.
+            if perf || crate::verbose::enabled() {
                 let fps = self.frame_count as f32 / self.last_fps_time.elapsed().as_secs_f32();
                 if let (Some(player), Ok(world)) = (&self.player, self.world.lock()) {
                     let chunk_count = world.loaded_chunk_count();

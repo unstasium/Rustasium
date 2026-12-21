@@ -1,0 +1,501 @@
+//! Lancement du moteur Rust `minecraft_rs` — **chemin exclusif du launcher**.
+//!
+//! Le launcher (interface graphique et CLI) ne lance plus Java/JRE/LWJGL, ne
+//! télécharge plus de manifeste Mojang et n'a plus besoin de compte Microsoft :
+//! il exécute directement le binaire moteur Rust dans son dossier de données
+//! (`${XDG_DATA_HOME:-~/.local/share}/minecraft-rust`, surchargeable par
+//! `MCRS_ENGINE_DATA_DIR`). Le flux Java historique de [`crate::launch`] reste
+//! compilé pour compatibilité et tests, mais n'est plus appelé.
+//!
+//! ```text
+//! résolution du binaire : MCRS_ENGINE_BIN > voisin de l'exécutable > repli dev
+//! données du moteur     : MCRS_ENGINE_DATA_DIR > dirs::data_dir()/minecraft-rust
+//! bootstrap             : fusion sans écrasement de assets/ et minecraft_data_json/
+//! ```
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+use tokio::sync::broadcast;
+
+use crate::error::{Error, Result};
+use crate::launch::{spawn_process, GameControl, GameEvent, ProcessKind, ProcessSpec};
+
+/// Variable d'environnement qui fixe explicitement le binaire moteur.
+pub const ENV_ENGINE_BIN: &str = "MCRS_ENGINE_BIN";
+/// Variable d'environnement qui surcharge le dossier de données du moteur.
+pub const ENV_ENGINE_DATA_DIR: &str = "MCRS_ENGINE_DATA_DIR";
+/// Nom du binaire moteur (suffixe `.exe` ajouté sous Windows).
+pub const ENGINE_BINARY_NAME: &str = "minecraft_rs";
+/// Nom du dossier de données du moteur sous `dirs::data_dir()`.
+pub const ENGINE_DATA_DIR_NAME: &str = "minecraft-rust";
+
+/// Nom du binaire moteur sur la plateforme courante.
+fn engine_binary_name() -> String {
+    format!("{ENGINE_BINARY_NAME}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Message d'erreur actionnable quand aucun binaire moteur n'est trouvé.
+pub fn missing_engine_message() -> String {
+    format!(
+        "moteur Rust introuvable (binaire « {} »). Définissez {}, placez-le à côté \
+         du launcher, ou compilez-le avec `cargo build --release --bin {}` \
+         (recherche aussi dans target/release et target/debug).",
+        engine_binary_name(),
+        ENV_ENGINE_BIN,
+        ENGINE_BINARY_NAME
+    )
+}
+
+/// Résout le binaire du moteur Rust.
+///
+/// Ordre de recherche :
+/// 1. `MCRS_ENGINE_BIN` (chemin explicite ; s'il est défini mais invalide,
+///    aucun autre emplacement n'est essayé afin de ne pas masquer une
+///    configuration erronée) ;
+/// 2. à côté de l'exécutable courant (`minecraft_rs[.exe]`, cas du `.deb`
+///    `/opt/minecraft-rust/launcher-ui` et `/opt/minecraft-rust/minecraft_rs`) ;
+/// 3. repli développement : `target/release/minecraft_rs[.exe]` puis
+///    `target/debug/minecraft_rs[.exe]`, en remontant les parents du dossier
+///    courant puis du dossier de l'exécutable.
+pub fn engine_executable() -> Option<PathBuf> {
+    let env_bin = std::env::var_os(ENV_ENGINE_BIN);
+    let current_exe = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+    resolve_engine_executable(env_bin.as_deref(), current_exe.as_deref(), current_dir.as_deref())
+}
+
+/// Cœur testable de [`engine_executable`] (environnement injecté).
+fn resolve_engine_executable(
+    env_bin: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_bin {
+        if !raw.is_empty() {
+            let candidate = PathBuf::from(raw);
+            return candidate.is_file().then_some(candidate);
+        }
+    }
+
+    let binary = engine_binary_name();
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(&binary);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    let mut roots: Vec<&Path> = Vec::new();
+    if let Some(cwd) = current_dir {
+        roots.push(cwd);
+    }
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir);
+        }
+    }
+    for profile in ["release", "debug"] {
+        for root in &roots {
+            for ancestor in root.ancestors() {
+                let candidate = ancestor.join("target").join(profile).join(&binary);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Dossier de données du moteur (`cwd` du processus `minecraft_rs`).
+///
+/// Priorité : `MCRS_ENGINE_DATA_DIR` (tests / surcharge), sinon
+/// `dirs::data_dir()/minecraft-rust` (soit `${XDG_DATA_HOME:-~/.local/share}/
+/// minecraft-rust` sous Linux).
+pub fn engine_data_dir() -> Result<PathBuf> {
+    if let Ok(dir) = std::env::var(ENV_ENGINE_DATA_DIR) {
+        if !dir.trim().is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    let data = dirs::data_dir().ok_or_else(|| {
+        Error::msg(format!(
+            "impossible de déterminer le dossier de données utilisateur ; \
+             définissez {ENV_ENGINE_DATA_DIR}"
+        ))
+    })?;
+    Ok(data.join(ENGINE_DATA_DIR_NAME))
+}
+
+/// Prépare le dossier de données du moteur et fusionne ses ressources.
+///
+/// Retourne le dossier de données à utiliser comme `current_dir` du moteur.
+/// Le dossier d'installation est le parent du binaire moteur (par exemple
+/// `/opt/minecraft-rust/` pour `/opt/minecraft-rust/minecraft_rs`).
+pub fn prepare_engine_data_dir(engine_executable: &Path) -> Result<PathBuf> {
+    let data_dir = engine_data_dir()?;
+    let install_dir = engine_executable.parent().unwrap_or_else(|| Path::new("."));
+    bootstrap_engine_data(&data_dir, install_dir)?;
+    Ok(data_dir)
+}
+
+/// Crée le dossier de données et y fusionne `assets/` et
+/// `minecraft_data_json/` depuis `install_dir`, sans jamais écraser un fichier
+/// déjà présent (fusion idempotente).
+///
+/// Si une source n'existe pas (mode développement sans données à côté du
+/// binaire), le dossier de données est simplement créé et la fonction réussit.
+pub fn bootstrap_engine_data(data_dir: &Path, install_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(data_dir).map_err(|e| Error::io(data_dir, e))?;
+    for name in ["assets", "minecraft_data_json"] {
+        let source = install_dir.join(name);
+        if source.is_dir() {
+            let destination = data_dir.join(name);
+            merge_dir_no_overwrite(&source, &destination)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copie récursivement `source` vers `destination` sans écraser l'existant.
+fn merge_dir_no_overwrite(source: &Path, destination: &Path) -> Result<()> {
+    std::fs::create_dir_all(destination).map_err(|e| Error::io(destination, e))?;
+    if source == destination {
+        return Ok(());
+    }
+    if let (Ok(src), Ok(dst)) = (
+        std::fs::canonicalize(source),
+        std::fs::canonicalize(destination),
+    ) {
+        if src == dst {
+            return Ok(());
+        }
+    }
+    let entries = std::fs::read_dir(source).map_err(|e| Error::io(source, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(source, e))?;
+        let src_path = entry.path();
+        let dst_path = destination.join(entry.file_name());
+        let metadata = std::fs::metadata(&src_path).map_err(|e| Error::io(&src_path, e))?;
+        if metadata.is_dir() {
+            merge_dir_no_overwrite(&src_path, &dst_path)?;
+        } else if metadata.is_file() && !dst_path.exists() {
+            std::fs::copy(&src_path, &dst_path).map_err(|e| Error::io(&dst_path, e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Lance le moteur Rust en arrière-plan et renvoie sa poignée + ses événements.
+///
+/// Le processus tourne avec `current_dir(data_dir)`, `stdin` nul, `stdout` et
+/// `stderr` redirigés vers le journal `log_path` et vers le flux
+/// [`GameEvent::Line`]. L'arrêt passe par [`GameControl::stop`] (SIGTERM puis
+/// SIGKILL). Les événements sont les mêmes que pour [`crate::launch::spawn_game`] :
+/// lignes de console, `Exited(code)` ou `Error(message)`.
+pub fn spawn_engine(
+    handle: &tokio::runtime::Handle,
+    engine: impl Into<PathBuf>,
+    data_dir: impl Into<PathBuf>,
+    log_path: impl Into<PathBuf>,
+    capacity: usize,
+) -> (GameControl, broadcast::Receiver<GameEvent>) {
+    let engine = engine.into();
+    let spec = ProcessSpec {
+        header: format!(
+            "=== {} {} — lancement du moteur Rust ===\n{}\n\n",
+            crate::launch::LAUNCHER_NAME,
+            env!("CARGO_PKG_VERSION"),
+            engine.display()
+        ),
+        program: engine,
+        args: Vec::new(),
+        cwd: data_dir.into(),
+        log_path: log_path.into(),
+        envs: Vec::new(),
+    };
+    spawn_process(handle, spec, ProcessKind::Engine, capacity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// Les tests qui manipulent les variables d'environnement ne doivent pas
+    /// se chevaucher : le processus de test est multi-thread.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn resolution_env_explicite() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("moteur-perso");
+        write_file(&fake, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            resolve_engine_executable(Some(fake.as_os_str()), None, None),
+            Some(fake.clone())
+        );
+
+        // Un chemin explicite invalide ne retombe pas sur les autres candidats.
+        let absent = dir.path().join("absent");
+        let sibling = dir.path().join(engine_binary_name());
+        write_file(&sibling, "#!/bin/sh\n");
+        assert_eq!(
+            resolve_engine_executable(Some(absent.as_os_str()), Some(&sibling), None),
+            None
+        );
+
+        // Variable vide : ignorée, on passe au voisin de l'exécutable.
+        assert_eq!(
+            resolve_engine_executable(Some(OsStr::new("")), Some(&sibling), None),
+            Some(sibling)
+        );
+    }
+
+    #[test]
+    fn resolution_env_public() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("minecraft_rs-test");
+        write_file(&fake, "#!/bin/sh\nexit 0\n");
+        let saved = std::env::var_os(ENV_ENGINE_BIN);
+        std::env::set_var(ENV_ENGINE_BIN, &fake);
+        assert_eq!(engine_executable(), Some(fake.clone()));
+        std::env::set_var(ENV_ENGINE_BIN, dir.path().join("introuvable"));
+        assert_eq!(engine_executable(), None);
+        match saved {
+            Some(value) => std::env::set_var(ENV_ENGINE_BIN, value),
+            None => std::env::remove_var(ENV_ENGINE_BIN),
+        }
+    }
+
+    #[test]
+    fn resolution_voisin_de_l_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("opt/minecraft-rust");
+        let exe = bin_dir.join("launcher-ui");
+        let engine = bin_dir.join(engine_binary_name());
+        write_file(&exe, "");
+        write_file(&engine, "");
+        assert_eq!(
+            resolve_engine_executable(None, Some(&exe), None),
+            Some(engine)
+        );
+    }
+
+    #[test]
+    fn resolution_repli_dev_release_puis_debug() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cwd = root.join("launcher/crates/launcher-core");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let debug = root
+            .join("target/debug")
+            .join(engine_binary_name());
+        write_file(&debug, "");
+        assert_eq!(
+            resolve_engine_executable(None, None, Some(&cwd)),
+            Some(debug.clone())
+        );
+
+        let release = root
+            .join("target/release")
+            .join(engine_binary_name());
+        write_file(&release, "");
+        assert_eq!(
+            resolve_engine_executable(None, None, Some(&cwd)),
+            Some(release)
+        );
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_engine_executable(None, None, Some(elsewhere.path())),
+            None
+        );
+    }
+
+    #[test]
+    fn data_dir_surcharge_env() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("donnees-moteur");
+        let saved = std::env::var_os(ENV_ENGINE_DATA_DIR);
+        std::env::set_var(ENV_ENGINE_DATA_DIR, &custom);
+        assert_eq!(engine_data_dir().unwrap(), custom);
+        match saved {
+            Some(value) => std::env::set_var(ENV_ENGINE_DATA_DIR, value),
+            None => std::env::remove_var(ENV_ENGINE_DATA_DIR),
+        }
+    }
+
+    #[test]
+    fn bootstrap_copie_assets_et_donnees() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let data = dir.path().join("data");
+        write_file(&install.join("assets/minecraft/a.txt"), "asset-a");
+        write_file(&install.join("assets/minecraft/sub/b.txt"), "asset-b");
+        write_file(
+            &install.join("minecraft_data_json/data/pc/1.20/blocks.json"),
+            "{}",
+        );
+        // Fichier extérieur aux deux dossiers : ne doit pas être copié.
+        write_file(&install.join("minecraft_rs"), "binaire");
+
+        bootstrap_engine_data(&data, &install).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data.join("assets/minecraft/a.txt")).unwrap(),
+            "asset-a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("assets/minecraft/sub/b.txt")).unwrap(),
+            "asset-b"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                data.join("minecraft_data_json/data/pc/1.20/blocks.json")
+            )
+            .unwrap(),
+            "{}"
+        );
+        assert!(!data.join("minecraft_rs").exists());
+
+        // Idempotence : un second appel ne casse rien et conserve le contenu.
+        bootstrap_engine_data(&data, &install).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data.join("assets/minecraft/a.txt")).unwrap(),
+            "asset-a"
+        );
+    }
+
+    #[test]
+    fn bootstrap_fusion_sans_ecrasement() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install");
+        let data = dir.path().join("data");
+        write_file(&install.join("assets/a.txt"), "source-a");
+        write_file(&install.join("assets/nouveau.txt"), "source-nouveau");
+        write_file(&install.join("minecraft_data_json/data.json"), "source-data");
+        // L'utilisateur a déjà un fichier modifié dans son dossier de données.
+        write_file(&data.join("assets/a.txt"), "local-a");
+        write_file(&data.join("minecraft_data_json/data.json"), "local-data");
+
+        bootstrap_engine_data(&data, &install).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(data.join("assets/a.txt")).unwrap(),
+            "local-a",
+            "un fichier existant ne doit jamais être écrasé"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("assets/nouveau.txt")).unwrap(),
+            "source-nouveau"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.join("minecraft_data_json/data.json")).unwrap(),
+            "local-data"
+        );
+    }
+
+    #[test]
+    fn bootstrap_sans_source_cree_uniquement_le_dossier() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("install-sans-donnees");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&install).unwrap();
+        bootstrap_engine_data(&data, &install).unwrap();
+        assert!(data.is_dir());
+        assert!(!data.join("assets").exists());
+        assert!(!data.join("minecraft_data_json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_engine_flux_console_et_journal() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("faux-moteur");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'bonjour du moteur rust'\necho 'sortie erreur' >&2\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = dir.path().join("data");
+        let log_path = dir.path().join("logs/latest.log");
+
+        let handle = tokio::runtime::Handle::current();
+        let (control, mut rx) = spawn_engine(&handle, &script, &data_dir, &log_path, 64);
+        let (lines, exit_code) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut lines = Vec::new();
+            let mut exit_code = None;
+            loop {
+                match rx.recv().await {
+                    Ok(GameEvent::Line(line)) => lines.push(line),
+                    Ok(GameEvent::Exited(code)) => {
+                        exit_code = Some(code);
+                        break;
+                    }
+                    Ok(GameEvent::Error(e)) => panic!("erreur inattendue du moteur : {e}"),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            (lines, exit_code)
+        })
+        .await
+        .expect("le faux moteur n'a pas terminé à temps");
+
+        assert_eq!(exit_code, Some(0));
+        assert!(
+            lines.iter().any(|l| l.contains("bonjour du moteur rust")),
+            "lignes console : {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("sortie erreur")),
+            "stderr doit aussi être relayé : {lines:?}"
+        );
+        assert!(control.pid() > 0);
+        assert!(data_dir.is_dir(), "le cwd du moteur doit être créé");
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("bonjour du moteur rust"));
+        assert!(log.contains("sortie erreur"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_engine_binaire_absent_emet_une_erreur_claire() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("moteur-absent");
+        let handle = tokio::runtime::Handle::current();
+        let (_control, mut rx) = spawn_engine(
+            &handle,
+            &absent,
+            dir.path().join("data"),
+            dir.path().join("logs/latest.log"),
+            16,
+        );
+        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("délai dépassé")
+            .expect("événement attendu");
+        match event {
+            GameEvent::Error(e) => {
+                assert!(e.contains("moteur Rust"), "message peu clair : {e}");
+                assert!(e.contains("moteur-absent"), "message sans chemin : {e}");
+            }
+            other => panic!("événement inattendu : {other:?}"),
+        }
+    }
+}

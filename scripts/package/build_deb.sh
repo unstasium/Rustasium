@@ -4,20 +4,18 @@
 # =============================================================================
 #
 # Produit dist/minecraft-rust_<version>_<arch>.deb contenant :
-#   /usr/bin/minecraft-rust          wrapper (copie les données dans XDG_DATA_HOME)
-#   /usr/bin/mcrs-launcher           interface du launcher
-#   /usr/bin/mcrs-launcher-cli       launcher en ligne de commande
-#   /usr/bin/mcrs-java               import/export de mondes Anvil
-#   /opt/minecraft-rust/             moteur, launcher, mcrs-java, assets,
-#                                    données Prismarine, scripts/fetch_assets.py
-#   /usr/share/applications/…        entrée de menu
+#   /usr/bin/rustasium               commande unique : ouvre le launcher
+#   /opt/minecraft-rust/             launcher-ui, launcher, moteur minecraft_rs,
+#                                    mcrs-java, assets, données Prismarine,
+#                                    scripts/fetch_assets.py
+#   /usr/share/applications/…        entrée de menu unique « Rustasium »
 #   /usr/share/icons/…               icône
 #   /usr/share/doc/minecraft-rust/   README, copyright, changelog.Debian.gz
 #
-# `/opt` n'est pas inscriptible par l'utilisateur : au premier lancement (ou
-# après une mise à jour du paquet), le wrapper fusionne assets/ et les données
-# dans ${XDG_DATA_HOME:-~/.local/share}/minecraft-rust, puis y place le cwd
-# (saves/, backups/, options.txt). Corollaire : l'auto-update du launcher ne
+# `/opt` n'est pas inscriptible par l'utilisateur : au lancement du moteur, le
+# launcher prépare ${XDG_DATA_HOME:-~/.local/share}/minecraft-rust (copie de
+# assets/ et minecraft_data_json/) puis lance `minecraft_rs` depuis ce dossier
+# (saves/, backups/, options.txt y vivent). Corollaire : l'auto-update du launcher ne
 # peut pas fonctionner sur ce paquet (le dossier binaire est root) ; il est
 # refusé explicitement et la mise à jour se fait via apt/dpkg.
 #
@@ -148,60 +146,16 @@ mcrs_report_game_data "$APP/minecraft_data_json" || true
 [[ -f "$APP/minecraft_data_json/data/pc/1.20/blocks.json" ]] ||
     die "données Prismarine absentes (minecraft_data_json/data/pc/1.20)"
 
-# Wrapper : le moteur lit assets/ et minecraft_data_json/ depuis le cwd et
-# écrit saves/, backups/ et options.txt. `/opt` est en lecture seule pour
-# l'utilisateur : on fusionne les données une fois dans XDG_DATA_HOME.
-# `@VERSION@` est remplacé plus bas : après une mise à jour du paquet, les
-# nouveaux assets/données sont recopiés (sans supprimer les mondes).
-cat >"$PKG/usr/bin/minecraft-rust" <<'EOF'
-#!/bin/sh
-set -eu
-INSTALL=/opt/minecraft-rust
-VERSION="@VERSION@"
-DATA="${XDG_DATA_HOME:-$HOME/.local/share}/minecraft-rust"
-STAMP="$DATA/.mcrs-bundle-version"
-mkdir -p "$DATA" || exit 1
-
-need_copy=0
-[ -d "$DATA/assets" ] && [ -d "$DATA/minecraft_data_json" ] || need_copy=1
-if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP" 2>/dev/null || true)" != "$VERSION" ]; then
-    need_copy=1
-fi
-if [ "$need_copy" = 1 ]; then
-    # Fusion : on ne supprime jamais un fichier utilisateur (mondes, sons
-    # extraits du JAR, ressources ajoutées). `cp -R` (et non `-a`) évite les
-    # échecs de préservation du propriétaire depuis /opt (root).
-    mkdir -p "$DATA/assets" "$DATA/minecraft_data_json" || exit 1
-    cp -R "$INSTALL/assets/." "$DATA/assets/" || exit 1
-    cp -R "$INSTALL/minecraft_data_json/." "$DATA/minecraft_data_json/" || exit 1
-    printf '%s\n' "$VERSION" >"$STAMP" 2>/dev/null || true
-fi
-cd "$DATA" || exit 1
-exec "$INSTALL/minecraft_rs" "$@"
-EOF
-sed -i "s|@VERSION@|$VERSION|g" "$PKG/usr/bin/minecraft-rust"
-chmod 0755 "$PKG/usr/bin/minecraft-rust"
-
-cat >"$PKG/usr/bin/mcrs-launcher" <<'EOF'
+# Commande unique du paquet : `rustasium` ouvre le launcher (interface
+# graphique), qui lance exclusivement le moteur Rust `minecraft_rs`
+# (/opt/minecraft-rust/minecraft_rs, binaire voisin de launcher-ui).
+cat >"$PKG/usr/bin/rustasium" <<'WRAP'
 #!/bin/sh
 exec /opt/minecraft-rust/launcher-ui "$@"
-EOF
-chmod 0755 "$PKG/usr/bin/mcrs-launcher"
-
-cat >"$PKG/usr/bin/mcrs-launcher-cli" <<'EOF'
-#!/bin/sh
-exec /opt/minecraft-rust/launcher "$@"
-EOF
-chmod 0755 "$PKG/usr/bin/mcrs-launcher-cli"
-
-cat >"$PKG/usr/bin/mcrs-java" <<'EOF'
-#!/bin/sh
-exec /opt/minecraft-rust/mcrs-java "$@"
-EOF
-chmod 0755 "$PKG/usr/bin/mcrs-java"
+WRAP
+chmod 0755 "$PKG/usr/bin/rustasium"
 
 install -m 0644 packaging/minecraft-rust.desktop "$PKG/usr/share/applications/minecraft-rust.desktop"
-install -m 0644 packaging/rustasium-launcher.desktop "$PKG/usr/share/applications/rustasium-launcher.desktop"
 install -m 0644 packaging/minecraft-rust-256.png "$PKG/usr/share/icons/hicolor/256x256/apps/minecraft-rust.png"
 install -m 0644 README.md "$PKG/usr/share/doc/minecraft-rust/README.md"
 
@@ -324,8 +278,7 @@ find "$APP" -type d -exec chmod 0755 {} +
 find "$APP" -type f -exec chmod 0644 {} +
 chmod 0755 "$APP/minecraft_rs" "$APP/launcher" "$APP/launcher-ui" "$APP/mcrs-java"
 chmod 0755 "$APP/scripts/fetch_assets.py"
-chmod 0755 "$PKG/usr/bin/minecraft-rust" "$PKG/usr/bin/mcrs-launcher" \
-    "$PKG/usr/bin/mcrs-launcher-cli" "$PKG/usr/bin/mcrs-java"
+chmod 0755 "$PKG/usr/bin/rustasium"
 
 # Installed-Size : taille du contenu installé, DEBIAN/ exclu.
 INSTALLED_SIZE="$(du -sk "$PKG/opt" "$PKG/usr" | awk '{ total += $1 } END { print total }')"
@@ -362,10 +315,7 @@ require_entry() {
     # -E : les motifs d'entrée/mode utilisent `+` et les ancres (ERE).
     grep -qE "$1" "$LISTING" || die "$2"
 }
-require_entry '\./usr/bin/minecraft-rust$' "wrapper /usr/bin/minecraft-rust absent du .deb"
-require_entry '\./usr/bin/mcrs-launcher$' "wrapper /usr/bin/mcrs-launcher absent du .deb"
-require_entry '\./usr/bin/mcrs-launcher-cli$' "wrapper /usr/bin/mcrs-launcher-cli absent du .deb"
-require_entry '\./usr/bin/mcrs-java$' "wrapper /usr/bin/mcrs-java absent du .deb"
+require_entry '\./usr/bin/rustasium$' "commande /usr/bin/rustasium absente du .deb"
 require_entry '\./opt/minecraft-rust/minecraft_rs$' "moteur absent du .deb"
 require_entry '\./opt/minecraft-rust/mcrs-java$' "binaire mcrs-java absent du .deb"
 require_entry '\./opt/minecraft-rust/scripts/fetch_assets\.py$' "scripts/fetch_assets.py absent du .deb"
@@ -375,9 +325,14 @@ require_entry '\./usr/share/doc/minecraft-rust/copyright$' "copyright absent du 
 require_entry '\./usr/share/doc/minecraft-rust/changelog\.Debian\.gz$' \
     "changelog.Debian.gz absent du .deb"
 require_entry '\./usr/share/applications/minecraft-rust\.desktop$' \
-    "entrée .desktop du moteur absente du .deb"
-require_entry '\./usr/share/applications/rustasium-launcher\.desktop$' \
-    "entrée .desktop du launcher absente du .deb"
+    "entrée .desktop Rustasium absente du .deb"
+# Une seule commande et une seule entrée de menu exposées.
+if grep -E '\./usr/bin/(minecraft-rust|mcrs-launcher|mcrs-launcher-cli|mcrs-java)$' "$LISTING"; then
+    die "commande séparée inattendue dans /usr/bin (une seule commande : rustasium)"
+fi
+if grep -E '\./usr/share/applications/rustasium-launcher\.desktop$' "$LISTING"; then
+    die "entrée de menu du launcher séparée inattendue dans le .deb"
+fi
 
 # Aucun asset Mojang en mode publication.
 if [[ $NO_MOJANG_ASSETS -eq 1 ]] && grep -E '\./opt/minecraft-rust/assets/.+' "$LISTING"; then
@@ -388,8 +343,7 @@ fi
 for path in './opt/minecraft-rust/$' './opt/minecraft-rust/minecraft_rs$' \
     './opt/minecraft-rust/launcher$' './opt/minecraft-rust/launcher-ui$' \
     './opt/minecraft-rust/mcrs-java$' './opt/minecraft-rust/scripts/fetch_assets.py$' \
-    './usr/bin/minecraft-rust$' './usr/bin/mcrs-launcher$' \
-    './usr/bin/mcrs-launcher-cli$' './usr/bin/mcrs-java$'; do
+    './usr/bin/rustasium$'; do
     require_entry "^[-d]rwxr-xr-x [^ ]+ .*${path}" "mode incorrect pour ${path%\$} dans le .deb"
 done
 
@@ -397,8 +351,6 @@ done
 if command -v desktop-file-validate >/dev/null; then
     desktop-file-validate "$PKG/usr/share/applications/minecraft-rust.desktop" ||
         die "fichier .desktop invalide (desktop-file-validate)"
-    desktop-file-validate "$PKG/usr/share/applications/rustasium-launcher.desktop" ||
-        die "fichier .desktop du launcher invalide (desktop-file-validate)"
 else
     log "desktop-file-validate absent : validation du .desktop ignorée"
 fi

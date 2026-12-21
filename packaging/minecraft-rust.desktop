@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=Rustasium
-GenericName=Minecraft Java client
-Comment=Rustasium — client Minecraft Java 1.20.1 en Rust / Rust Minecraft Java 1.20.1 client
-Exec=minecraft-rust
+GenericName=Rustasium launcher and client
+Comment=Lanceur et client Rustasium — Minecraft Java 1.20.1 en Rust / Rustasium launcher and client
+Exec=rustasium
 Icon=minecraft-rust
 Terminal=false
 Categories=Game;ActionGame;
-Keywords=minecraft;java;rust;
-StartupWMClass=minecraft_rs
+Keywords=minecraft;rust;rustasium;
+StartupWMClass=launcher-ui
 StartupNotify=true

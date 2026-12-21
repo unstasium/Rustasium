@@ -510,7 +510,7 @@ pub fn build_celestial_atlas(assets_root: &std::path::Path) -> image::RgbaImage 
             image::imageops::replace(&mut atlas, &resized, 0, 0);
         }
         Err(err) => {
-            eprintln!(
+            crate::vlog!(
                 "[CIEL] {} introuvable ou illisible ({}) : soleil de repli uni",
                 sun_path.display(),
                 err
@@ -532,7 +532,7 @@ pub fn build_celestial_atlas(assets_root: &std::path::Path) -> image::RgbaImage 
             image::imageops::replace(&mut atlas, &resized, 64, 0);
         }
         Err(err) => {
-            eprintln!(
+            crate::vlog!(
                 "[CIEL] {} introuvable ou illisible ({}) : lune de repli unie",
                 moon_path.display(),
                 err
@@ -1059,7 +1059,7 @@ impl SkyRenderer {
         let end_image = match image::open(&end_path) {
             Ok(img) => img.to_rgba8(),
             Err(err) => {
-                eprintln!(
+                crate::vlog!(
                     "[CIEL] {} introuvable ou illisible ({}) : ciel de l'End de repli",
                     end_path.display(),
                     err

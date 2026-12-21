@@ -1772,7 +1772,7 @@ impl World {
             if keys.len() >= PARALLEL_GEN_THRESHOLD {
                 let ms = start.elapsed().as_millis();
                 let count = generated.len();
-                eprintln!(
+                crate::vlog!(
                     "[WORLDGEN] {count} chunks en {ms} ms ({:.1} ms/chunk, rayon)",
                     ms as f64 / count as f64
                 );
@@ -2095,7 +2095,7 @@ impl World {
         profile::record(profile::Scope::DirtyMark, dirty_start);
         if decorated > 0 {
             let ms = start.elapsed().as_millis();
-            eprintln!(
+            crate::vlog!(
                 "[WORLDGEN] décoration {decorated} chunks en {ms} ms ({:.2} ms/chunk)",
                 ms as f64 / decorated as f64
             );

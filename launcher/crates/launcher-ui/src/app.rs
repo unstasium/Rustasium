@@ -748,7 +748,7 @@ impl LauncherApp {
         }
     }
 
-    /// Lance Minecraft 1.20.1 avec l'identité choisie.
+    /// Lance le moteur Rust `minecraft_rs` pour l'instance courante.
     pub fn launch(&mut self) {
         if self.state.phase.is_active() {
             return;
@@ -757,30 +757,22 @@ impl LauncherApp {
             self.toast(ToastKind::Warning, self.tr.t("no_instance_selected"));
             return;
         }
-        if !self.settings.microsoft_enabled() {
-            self.state.use_microsoft = false;
-        }
         self.state.progress.reset();
         self.state.launch_warnings.clear();
         self.state.console.push_system(format!(
-            "=== lancement de {} ({} · {}) ===",
+            "=== lancement du moteur Rust pour {} ({} · {}) ===",
             self.instance.name,
             self.instance.effective_version(),
             self.instance.loader
         ));
-        self.state.set_stage(Stage::Manifest.key());
+        self.state.set_stage(Stage::Launch.key());
         self.state.open_page(Page::Logs);
-        // Compte Microsoft : le backend rafraîchit le jeton avant le lancement.
-        let account = if self.state.use_microsoft {
-            self.ms_account.clone()
-        } else {
-            None
-        };
+        // Le moteur Rust n'utilise ni compte Microsoft, ni JRE, ni manifeste.
         self.backend.launch(
             self.paths.clone(),
             self.instance.clone(),
             self.settings.clone(),
-            account,
+            None,
         );
     }
 

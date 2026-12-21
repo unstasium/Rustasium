@@ -1,5 +1,11 @@
 //! Construction de la ligne de commande et exécution du jeu.
 //!
+//! **Lancement Java désactivé** : le launcher (interface et CLI) lance
+//! exclusivement le moteur Rust `minecraft_rs` via [`crate::engine`]. Ce
+//! module conserve le flux Java historique (`build_launch_plan`, `spawn_game`,
+//! `run_game`, JRE, manifeste Mojang) pour compatibilité et tests, mais il
+//! n'est plus appelé par `launcher run` ni par le bouton « Lancer ».
+//!
 //! La substitution des variables `${…}` reproduit exactement celle du
 //! launcher officiel. Le mode hors ligne utilise `user_type=legacy`, un
 //! jeton `"0"` et un UUID v3 dérivé du pseudo.
@@ -584,6 +590,32 @@ pub async fn resolve_session_auth(
     .await
 }
 
+/// Origine d'un processus enfant lancé par le launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProcessKind {
+    /// Processus Java historique (désactivé pour le lancement du launcher).
+    Java,
+    /// Moteur Rust `minecraft_rs`.
+    Engine,
+}
+
+/// Description complète d'un processus enfant à lancer.
+#[derive(Debug, Clone)]
+pub(crate) struct ProcessSpec {
+    /// Exécutable à lancer.
+    pub program: PathBuf,
+    /// Arguments (sans l'exécutable).
+    pub args: Vec<String>,
+    /// Répertoire de travail.
+    pub cwd: PathBuf,
+    /// Fichier de journal (`latest.log`).
+    pub log_path: PathBuf,
+    /// Variables d'environnement ajoutées au processus.
+    pub envs: Vec<(String, String)>,
+    /// En-tête écrit au début du journal.
+    pub header: String,
+}
+
 /// Pompe les lignes d'un flux enfant vers un canal (stdout ou stderr).
 async fn pump_lines<R>(stream: R, tx: mpsc::Sender<String>)
 where
@@ -597,19 +629,19 @@ where
     }
 }
 
-/// Arrête proprement le jeu : SIGTERM, puis SIGKILL après 10 secondes.
-async fn terminate_game(child: &mut tokio::process::Child, pid: u32) {
-    eprintln!("Arrêt demandé : envoi de SIGTERM au jeu (pid {pid})…");
+/// Arrête proprement un processus : SIGTERM, puis SIGKILL après 10 secondes.
+async fn terminate_process(child: &mut tokio::process::Child, pid: u32) {
+    eprintln!("Arrêt demandé : envoi de SIGTERM au processus (pid {pid})…");
     if pid > 0 {
         let _ = tokio::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status()
             .await;
     }
-    // Laisse 10 secondes au jeu pour sauvegarder proprement.
+    // Laisse 10 secondes au processus pour sauvegarder proprement.
     let graceful = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
     if graceful.is_err() {
-        eprintln!("Le jeu ne répond pas : SIGKILL.");
+        eprintln!("Le processus ne répond pas : SIGKILL.");
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -641,7 +673,8 @@ impl GameControl {
         }
     }
 
-    /// PID du processus Java (0 tant qu'il n'est pas lancé).
+    /// PID du processus lancé (moteur Rust ou jeu Java historique ; 0 tant
+    /// qu'il n'est pas lancé).
     pub fn pid(&self) -> u32 {
         self.pid.load(Ordering::Relaxed)
     }
@@ -652,14 +685,30 @@ impl GameControl {
     }
 }
 
-/// Lance le jeu en arrière-plan et renvoie sa poignée + un flux d'événements.
-///
-/// L'interface appelle [`GameControl::stop`] pour arrêter le jeu ; les lignes
-/// arrivent sur le récepteur [`broadcast`] (l'historique est aussi écrit dans
-/// `game/logs/latest.log`).
-pub fn spawn_game(
+/// Construit la spécification de processus correspondant à un plan Java.
+fn process_spec_from_plan(plan: &LaunchPlan) -> ProcessSpec {
+    ProcessSpec {
+        program: plan.java.clone(),
+        args: plan.args.clone(),
+        cwd: plan.cwd.clone(),
+        log_path: plan.log_path.clone(),
+        envs: Vec::new(),
+        header: format!(
+            "=== {} {} — lancement de {} (pseudo {}) ===\n{}\n\n",
+            LAUNCHER_NAME,
+            env!("CARGO_PKG_VERSION"),
+            plan.version_id,
+            plan.username,
+            plan.command_line()
+        ),
+    }
+}
+
+/// Lance un processus enfant en arrière-plan avec journalisation et arrêt.
+pub(crate) fn spawn_process(
     handle: &tokio::runtime::Handle,
-    plan: LaunchPlan,
+    spec: ProcessSpec,
+    kind: ProcessKind,
     capacity: usize,
 ) -> (GameControl, broadcast::Receiver<GameEvent>) {
     let (tx, rx) = broadcast::channel(capacity.max(16));
@@ -671,8 +720,9 @@ pub fn spawn_game(
     };
     handle.spawn(async move {
         let lines = tx.clone();
-        let result = run_game_internal(
-            &plan,
+        let result = run_process_internal(
+            &spec,
+            kind,
             move |line: &str| {
                 let _ = lines.send(GameEvent::Line(line.to_string()));
             },
@@ -690,6 +740,20 @@ pub fn spawn_game(
         }
     });
     (control, rx)
+}
+
+/// Lance le jeu en arrière-plan et renvoie sa poignée + un flux d'événements.
+///
+/// L'interface appelle [`GameControl::stop`] pour arrêter le jeu ; les lignes
+/// arrivent sur le récepteur [`broadcast`] (l'historique est aussi écrit dans
+/// `game/logs/latest.log`).
+pub fn spawn_game(
+    handle: &tokio::runtime::Handle,
+    plan: LaunchPlan,
+    capacity: usize,
+) -> (GameControl, broadcast::Receiver<GameEvent>) {
+    let spec = process_spec_from_plan(&plan);
+    spawn_process(handle, spec, ProcessKind::Java, capacity)
 }
 
 /// Lance le jeu et attend sa fin.
@@ -721,6 +785,22 @@ where
 /// Cœur du lancement : journalisation, spawn, arrêt, attente.
 async fn run_game_internal<F>(
     plan: &LaunchPlan,
+    on_line: F,
+    stop: Option<oneshot::Receiver<()>>,
+    pid_out: Option<&Arc<AtomicU32>>,
+) -> Result<i32>
+where
+    F: FnMut(&str) + Send + 'static,
+{
+    let spec = process_spec_from_plan(plan);
+    run_process_internal(&spec, ProcessKind::Java, on_line, stop, pid_out).await
+}
+
+/// Cœur générique de lancement d'un processus enfant (Java historique ou
+/// moteur Rust) : journalisation, fusion stdout/stderr, arrêt, attente.
+async fn run_process_internal<F>(
+    spec: &ProcessSpec,
+    kind: ProcessKind,
     mut on_line: F,
     stop: Option<oneshot::Receiver<()>>,
     pid_out: Option<&Arc<AtomicU32>>,
@@ -728,45 +808,42 @@ async fn run_game_internal<F>(
 where
     F: FnMut(&str) + Send + 'static,
 {
-    if let Some(parent) = plan.log_path.parent() {
+    if let Some(parent) = spec.log_path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| Error::io(parent, e))?;
     }
-    tokio::fs::create_dir_all(&plan.cwd)
+    tokio::fs::create_dir_all(&spec.cwd)
         .await
-        .map_err(|e| Error::io(&plan.cwd, e))?;
+        .map_err(|e| Error::io(&spec.cwd, e))?;
 
-    let mut log_file = tokio::fs::File::create(&plan.log_path)
+    let mut log_file = tokio::fs::File::create(&spec.log_path)
         .await
-        .map_err(|e| Error::io(&plan.log_path, e))?;
+        .map_err(|e| Error::io(&spec.log_path, e))?;
     log_file
-        .write_all(
-            format!(
-                "=== {} {} — lancement de {} (pseudo {}) ===\n{}\n\n",
-                LAUNCHER_NAME,
-                env!("CARGO_PKG_VERSION"),
-                plan.version_id,
-                plan.username,
-                plan.command_line()
-            )
-            .as_bytes(),
-        )
+        .write_all(spec.header.as_bytes())
         .await
-        .map_err(|e| Error::io(&plan.log_path, e))?;
+        .map_err(|e| Error::io(&spec.log_path, e))?;
 
-    let mut command = tokio::process::Command::new(&plan.java);
+    let mut command = tokio::process::Command::new(&spec.program);
     command
-        .args(&plan.args)
-        .current_dir(&plan.cwd)
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .envs(spec.envs.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = command.spawn().map_err(|source| Error::JavaSpawn {
-        java: plan.java.clone(),
-        source,
+    let mut child = command.spawn().map_err(|source| match kind {
+        ProcessKind::Java => Error::JavaSpawn {
+            java: spec.program.clone(),
+            source,
+        },
+        ProcessKind::Engine => Error::EngineSpawn {
+            engine: spec.program.clone(),
+            source,
+        },
     })?;
     let pid = child.id().unwrap_or(0);
     if let Some(out) = pid_out {
@@ -805,7 +882,7 @@ where
 
     let interrupted = tokio::select! {
         status = child.wait() => {
-            let status = status.map_err(|e| Error::msg(format!("attente du processus Java échouée : {e}")))?;
+            let status = status.map_err(|e| Error::msg(format!("attente du processus échouée : {e}")))?;
             let code = status.code().unwrap_or(-1);
             for reader in readers { let _ = reader.await; }
             let _ = log_task.await;
@@ -815,12 +892,12 @@ where
             return Ok(code);
         }
         _ = tokio::signal::ctrl_c() => {
-            terminate_game(&mut child, pid).await;
+            terminate_process(&mut child, pid).await;
             true
         }
         _ = stop_future => {
             eprintln!("Arrêt demandé par l'interface.");
-            terminate_game(&mut child, pid).await;
+            terminate_process(&mut child, pid).await;
             true
         }
     };
@@ -830,7 +907,7 @@ where
     }
     let _ = log_task.await;
     if interrupted {
-        eprintln!("Jeu interrompu par l'utilisateur.");
+        eprintln!("Processus interrompu par l'utilisateur.");
     }
     Ok(130)
 }

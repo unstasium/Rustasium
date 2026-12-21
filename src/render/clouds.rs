@@ -397,7 +397,7 @@ impl CloudRenderer {
                 (rgba, w, h)
             }
             Err(err) => {
-                eprintln!(
+                crate::vlog!(
                     "[NUAGES] {} introuvable ou illisible ({}) : nuages désactivés",
                     path.display(),
                     err

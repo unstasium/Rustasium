@@ -169,6 +169,16 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// Échec du lancement du moteur Rust.
+    #[error("impossible de lancer le moteur Rust « {engine} » : {source} (compilez `cargo build --release --bin minecraft_rs` ou définissez MCRS_ENGINE_BIN)")]
+    EngineSpawn {
+        /// Chemin du moteur tenté.
+        engine: PathBuf,
+        /// Erreur système sous-jacente.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Le jeu s'est terminé avec un code de sortie non nul (crash probable).
     #[error("le jeu s'est terminé avec le code {0} — consultez game/logs/latest.log")]
     GameCrashed(i32),

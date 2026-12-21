@@ -13,20 +13,18 @@ use std::time::Duration;
 
 use launcher_core::auth::microsoft::{self, MicrosoftAccount, MicrosoftAuth, TokenLocation};
 use launcher_core::download::{DownloadOutcome, Downloader, Progress};
+use launcher_core::engine::{
+    engine_executable, missing_engine_message, prepare_engine_data_dir, spawn_engine,
+};
 use launcher_core::error::Error;
 use launcher_core::game_options::{ChatVisibility, GameOptions, GraphicsMode};
-use launcher_core::install::{
-    ensure_manifest, install_version, prepare_natives_for, resolve_version, InstallOptions,
-    InstallReport,
-};
+use launcher_core::install::InstallReport;
 use launcher_core::instance::Instance;
 use launcher_core::instances::{
     InstanceManager, InstanceSummary as CoreInstanceSummary, NewInstance,
 };
-use launcher_core::jre::{ensure_java_with_instance, JavaResolution};
-use launcher_core::launch::{build_launch_plan, spawn_game, GameControl, GameEvent, SessionAuth};
-use launcher_core::loader::{self, LoaderInstallOptions, LoaderInstallReport, LoaderKind};
-use launcher_core::meta::rules::{Features, OsEnv};
+use launcher_core::launch::{GameControl, GameEvent};
+use launcher_core::loader::{self, LoaderInstallReport, LoaderKind};
 use launcher_core::mods::{
     CurseForgeClient, CurseSearchQuery, CurseVersionFilter, Loader, ModInstallOptions,
     ModrinthClient, ModrinthSearchQuery, ModrinthVersionFilter, ModsManager, PackKind,
@@ -1303,13 +1301,16 @@ impl Backend {
         }
     }
 
-    /// Lance le jeu : installation si besoin, JRE, natives, session.
+    /// Lance le moteur Rust `minecraft_rs` (sans Java, JRE ni compte Microsoft).
+    ///
+    /// Les paramètres `settings` et `account` sont conservés pour compatibilité
+    /// d'API mais ignorés : le moteur n'en a pas besoin.
     pub fn launch(
         &mut self,
         paths: LauncherPaths,
         instance: Instance,
-        settings: LauncherSettings,
-        account: Option<MicrosoftAccount>,
+        _settings: LauncherSettings,
+        _account: Option<MicrosoftAccount>,
     ) {
         let tx = self.tx.clone();
         let ctx = self.ctx.clone();
@@ -1319,10 +1320,8 @@ impl Backend {
         }
         let slot = Arc::clone(&self.game_slot);
         self.runtime.spawn(async move {
-            if let Err(e) = launch_flow(
-                &tx, &ctx, &handle, &paths, &instance, &settings, account, slot,
-            )
-            .await
+            if let Err(e) =
+                launch_flow(&tx, &ctx, &handle, &paths, &instance, slot).await
             {
                 let _ = tx.send(UiMessage::LaunchFailed(e.to_string()));
                 if let Some(ctx) = &ctx {
@@ -1892,37 +1891,17 @@ fn scan_local_snapshot(game_dir: &std::path::Path) -> launcher_core::Result<Loca
     })
 }
 
-/// Identifiant de version à résoudre pour lancer une instance.
-fn instance_version_id(instance: &Instance) -> (String, Option<(LoaderKind, String)>) {
-    match loader::parse_instance_loader(&instance.loader) {
-        Some((kind, version)) => (
-            loader::loader_profile_id(&instance.effective_version(), kind, &version),
-            Some((kind, version)),
-        ),
-        None => (instance.effective_version(), None),
-    }
-}
-
-/// Convertit une résolution Java du cœur en vue d'interface.
-fn java_view(resolution: &JavaResolution) -> JavaView {
-    JavaView {
-        path: resolution.path.to_string_lossy().to_string(),
-        major: resolution.major,
-        source: resolution.source.label().to_string(),
-        warnings: resolution.warnings.clone(),
-    }
-}
-
-/// Déroulé complet d'un lancement (exécuté dans le runtime tokio).
-#[allow(clippy::too_many_arguments)]
+/// Déroulé complet d'un lancement du moteur Rust (exécuté dans le runtime tokio).
+///
+/// Aucun téléchargement (manifeste Mojang, JRE, assets Java), aucune
+/// résolution Java et aucun compte Microsoft : on résout le binaire
+/// `minecraft_rs`, on prépare son dossier de données puis on le lance.
 async fn launch_flow(
     tx: &Sender<UiMessage>,
     ctx: &Option<egui::Context>,
     handle: &tokio::runtime::Handle,
     paths: &LauncherPaths,
     instance: &Instance,
-    settings: &LauncherSettings,
-    account: Option<MicrosoftAccount>,
     game_slot: Arc<Mutex<Option<GameControl>>>,
 ) -> Result<(), Error> {
     let send = |message: UiMessage| {
@@ -1932,136 +1911,19 @@ async fn launch_flow(
         }
     };
 
-    let progress = Arc::new(UiProgress::new(tx.clone(), ctx.clone()));
-    let downloader = Downloader::new(16, progress.clone())?;
-
-    let (version_id, loader_info) = instance_version_id(instance);
-    let base_version = instance.effective_version();
-
-    // 0. Loader : installe le profil manquant (import Prism, instance éditée).
-    if let Some((kind, loader_version)) = &loader_info {
-        let installed = loader::verify_loader(paths, &version_id)
-            .map(|verification| verification.is_complete())
-            .unwrap_or(false);
-        if !installed {
-            send(UiMessage::Stage(Stage::Loader));
-            // Le Java d'instance (souvent un JRE Prism) sert aussi aux
-            // installateurs Forge/NeoForge ; les réglages/PATH restent en repli.
-            let mut loader_options = LoaderInstallOptions::default();
-            if let Some(path) = instance.java_path.as_deref() {
-                if let Some(java) = launcher_core::prism_java::DetectedJava::resolve_from_path(
-                    path,
-                    launcher_core::prism_java::PrismJavaSource::PrismOverride,
-                ) {
-                    loader_options.java = Some(java.path);
-                }
-            }
-            loader::install_loader_with_options(
-                paths,
-                &version_id,
-                &base_version,
-                *kind,
-                Some(loader_version),
-                &loader_options,
-                progress.clone(),
-            )
-            .await?;
-        }
-    }
-
-    // 1. Manifeste et JSON de version.
-    send(UiMessage::Stage(Stage::Manifest));
-    let manifest = ensure_manifest(paths, &downloader, false).await?;
-    send(UiMessage::Stage(Stage::Version));
-    let mut version = resolve_version(paths, &downloader, &manifest, &version_id, false).await?;
-    if loader_info.is_some() && version.inherits_from.is_none() {
-        // La fusion `inheritsFrom` efface le champ : on restaure l'id de base
-        // pour que le classpath prenne le client.jar de la version de base.
-        version.inherits_from = Some(base_version.clone());
-    }
-
-    // 2. Installation idempotente (libs, client.jar, assets) de la version de
-    // base : le profil loader hérite ses bibliothèques et son client.jar.
-    send(UiMessage::Stage(Stage::Install));
-    let options = InstallOptions {
-        verify: false,
-        concurrency: 16,
-        progress: progress.clone(),
-    };
-    match install_version(paths, &downloader, &base_version, &options).await {
-        Ok(report) => send(UiMessage::InstallDone(Ok(report))),
-        Err(e) => {
-            send(UiMessage::InstallDone(Err(e.to_string())));
-            return Err(e);
-        }
-    }
-
-    // 3. JRE : chemin de l'instance (JRE Prism), chemin forcé des réglages,
-    // JRE local ou téléchargement Mojang, sinon PATH.
-    send(UiMessage::Stage(Stage::Java));
-    let resolution = ensure_java_with_instance(
-        paths,
-        &downloader,
-        &version,
-        settings,
-        instance.java_path.as_deref(),
-        progress.as_ref(),
-    )
-    .await?;
-    send(UiMessage::JavaReady(Ok(java_view(&resolution))));
-
-    // 4. Natives et dossier de jeu.
-    send(UiMessage::Stage(Stage::Natives));
-    let env = OsEnv::current();
-    prepare_natives_for(paths, instance, &version, &env)?;
+    send(UiMessage::Stage(Stage::Launch));
+    let engine = engine_executable().ok_or_else(|| Error::Message(missing_engine_message()))?;
+    let data_dir = prepare_engine_data_dir(&engine)?;
+    let log_path = instance.log_path(paths);
     instance.ensure_game_dirs(paths)?;
     let _ = InstanceManager::new(paths.clone()).touch(&instance.effective_id());
 
-    // 5. Identité : rafraîchit le jeton Microsoft si nécessaire.
-    send(UiMessage::Stage(Stage::Launch));
-    let account = match account {
-        Some(account) if settings.microsoft_enabled() => {
-            let auth = MicrosoftAuth::new(settings.microsoft_client_id.trim())?;
-            match auth.refresh_account(&account).await {
-                Ok(refreshed) => Some(refreshed),
-                Err(e) if account.mc_access_token.is_some() => {
-                    send(UiMessage::Game(GameEvent::Line(format!(
-                        "[launcher] rafraîchissement du compte impossible ({e}) : \
-                         jeton existant réutilisé"
-                    ))));
-                    Some(account)
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        _ => None,
-    };
-    let auth = match &account {
-        Some(account) => Some(SessionAuth::microsoft(
-            account,
-            settings.microsoft_client_id.trim(),
-        )?),
-        None => None,
-    };
-    let features = Features {
-        has_custom_resolution: instance.width > 0 && instance.height > 0,
-        ..Features::default()
-    };
-    let plan = build_launch_plan(
-        paths,
-        instance,
-        &version,
-        &env,
-        &features,
-        &resolution.path,
-        auth.as_ref(),
-    )?;
-    for warning in &plan.warnings {
-        send(UiMessage::Game(GameEvent::Line(format!(
-            "[launcher] avertissement : {warning}"
-        ))));
-    }
-    let (control, mut events) = spawn_game(handle, plan, 8192);
+    send(UiMessage::Game(GameEvent::Line(format!(
+        "[launcher] moteur Rust : {} (données : {})",
+        engine.display(),
+        data_dir.display()
+    ))));
+    let (control, mut events) = spawn_engine(handle, engine, data_dir, log_path, 8192);
     // Le PID est renseigné juste après le spawn du processus.
     for _ in 0..100 {
         if control.pid() > 0 {
@@ -2074,7 +1936,7 @@ async fn launch_flow(
         *slot = Some(control);
     }
 
-    // 6. Relais des lignes jusqu'à la fin de la session.
+    // Relais des lignes jusqu'à la fin de la session.
     loop {
         match events.recv().await {
             Ok(event) => {

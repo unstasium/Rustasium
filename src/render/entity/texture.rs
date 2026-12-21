@@ -37,7 +37,7 @@ pub fn create_entity_texture(
         Ok(img) => {
             let rgba = img.to_rgba8();
             if rgba.dimensions() != (width, height) {
-                eprintln!(
+                crate::vlog!(
                     "[ENTITÉ] {} : {}x{} au lieu de {}x{} → redimensionnement",
                     path.display(),
                     rgba.width(),
@@ -51,7 +51,7 @@ pub fn create_entity_texture(
             }
         }
         Err(_) => {
-            eprintln!(
+            crate::vlog!(
                 "[ENTITÉ] {} introuvable : repli couleur unie {:?}",
                 path.display(),
                 kind.fallback_color()
@@ -108,7 +108,7 @@ pub fn load_entity_texture_image(
     match image::open(&path) {
         Ok(img) => img.to_rgba8(),
         Err(_) => {
-            eprintln!(
+            crate::vlog!(
                 "[ENTITÉ] {} introuvable : repli couleur unie {:?}",
                 path.display(),
                 fallback

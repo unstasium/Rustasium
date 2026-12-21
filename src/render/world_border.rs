@@ -337,7 +337,7 @@ impl WorldBorderRenderer {
                 (rgba, w, h)
             }
             Err(err) => {
-                eprintln!(
+                crate::vlog!(
                     "[BORDURE] {} introuvable ou illisible ({}) : texture de repli",
                     path.display(),
                     err

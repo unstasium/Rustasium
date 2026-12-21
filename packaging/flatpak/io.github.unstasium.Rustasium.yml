@@ -34,6 +34,8 @@ modules:
       - cp -a minecraft_data_json /app/share/minecraft-rust/
       - install -Dm755 run.sh /app/bin/minecraft-rust
       - install -Dm755 launcher-run.sh /app/bin/mcrs-launcher
+      # Entrée `Exec=rustasium` du .desktop : ouvre le launcher.
+      - install -Dm755 launcher-run.sh /app/bin/rustasium
       - install -Dm644 README.md /app/share/doc/minecraft-rust/README.md
       - install -Dm644 minecraft-rust.desktop /app/share/applications/io.github.unstasium.Rustasium.desktop
       # Le nom de l'icône doit correspondre à `Icon=` du .desktop

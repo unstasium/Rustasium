@@ -47,6 +47,7 @@ mod social;
 mod statistics;
 mod telemetry;
 mod ui;
+mod verbose;
 mod world;
 
 use assets::extract_vanilla_assets;

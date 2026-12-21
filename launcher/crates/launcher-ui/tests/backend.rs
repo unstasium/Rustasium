@@ -878,3 +878,131 @@ fn options_du_jeu_langue_invalide_refusee() {
     assert!(matches!(saved, UiMessage::GameOptionsSaved(Err(_))));
     assert!(!game.join("options.txt").exists());
 }
+
+/// Les tests de lancement manipulent `MCRS_ENGINE_BIN`/`MCRS_ENGINE_DATA_DIR`.
+#[cfg(unix)]
+static ENGINE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+#[test]
+fn lancement_du_moteur_rust_sans_java_par_le_canal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = ENGINE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = LauncherPaths::new(dir.path().join("launcher-data"));
+    let script = dir.path().join("faux-minecraft_rs");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho 'bonjour du moteur rust'\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let engine_data = dir.path().join("engine-data");
+
+    let saved_bin = std::env::var_os("MCRS_ENGINE_BIN");
+    let saved_data = std::env::var_os("MCRS_ENGINE_DATA_DIR");
+    std::env::set_var("MCRS_ENGINE_BIN", &script);
+    std::env::set_var("MCRS_ENGINE_DATA_DIR", &engine_data);
+
+    let mut backend = Backend::new(egui::Context::default()).unwrap();
+    backend.launch(
+        paths.clone(),
+        Instance::default(),
+        LauncherSettings::default(),
+        None,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut lines = Vec::new();
+    let mut saw_stage = false;
+    let mut saw_started = false;
+    let mut exit_code = None;
+    while Instant::now() < deadline && exit_code.is_none() {
+        for message in backend.drain() {
+            match message {
+                UiMessage::Stage(stage) => {
+                    if stage == launcher_ui::backend::Stage::Launch {
+                        saw_stage = true;
+                    }
+                }
+                UiMessage::GameStarted(pid) => {
+                    if pid > 0 {
+                        saw_started = true;
+                    }
+                }
+                UiMessage::Game(launcher_core::launch::GameEvent::Line(line)) => {
+                    lines.push(line);
+                }
+                UiMessage::Game(launcher_core::launch::GameEvent::Exited(code)) => {
+                    exit_code = Some(code);
+                }
+                UiMessage::Game(launcher_core::launch::GameEvent::Error(e)) => {
+                    panic!("erreur du moteur : {e}");
+                }
+                UiMessage::LaunchFailed(e) => panic!("lancement en échec : {e}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    match saved_bin {
+        Some(value) => std::env::set_var("MCRS_ENGINE_BIN", value),
+        None => std::env::remove_var("MCRS_ENGINE_BIN"),
+    }
+    match saved_data {
+        Some(value) => std::env::set_var("MCRS_ENGINE_DATA_DIR", value),
+        None => std::env::remove_var("MCRS_ENGINE_DATA_DIR"),
+    }
+
+    assert!(saw_stage, "étape Stage::Launch attendue");
+    assert!(saw_started, "GameStarted avec PID attendu");
+    assert_eq!(exit_code, Some(0), "sortie du moteur : lignes {lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("bonjour du moteur rust")),
+        "lignes console : {lines:?}"
+    );
+    assert!(engine_data.is_dir(), "dossier de données moteur créé");
+    assert!(
+        paths
+            .instance_log_for(&Instance::default().effective_id())
+            .is_file(),
+        "journal du moteur écrit dans le dossier de logs du launcher"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn moteur_introuvable_renvoie_un_message_clair() {
+    let _guard = ENGINE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = LauncherPaths::new(dir.path().join("launcher-data"));
+    let missing = dir.path().join("moteur-absent");
+    let saved_bin = std::env::var_os("MCRS_ENGINE_BIN");
+    std::env::set_var("MCRS_ENGINE_BIN", &missing);
+
+    let mut backend = Backend::new(egui::Context::default()).unwrap();
+    backend.launch(
+        paths,
+        Instance::default(),
+        LauncherSettings::default(),
+        None,
+    );
+    let message = wait_for(
+        &mut backend,
+        |m| matches!(m, UiMessage::LaunchFailed(_)),
+        Duration::from_secs(10),
+    );
+    match saved_bin {
+        Some(value) => std::env::set_var("MCRS_ENGINE_BIN", value),
+        None => std::env::remove_var("MCRS_ENGINE_BIN"),
+    }
+    match message {
+        Some(UiMessage::LaunchFailed(e)) => {
+            assert!(e.contains("introuvable"), "message peu clair : {e}");
+            assert!(e.contains("moteur"), "message sans « moteur » : {e}");
+        }
+        other => panic!("message inattendu : {other:?}"),
+    }
+}

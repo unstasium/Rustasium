@@ -1160,7 +1160,7 @@ pub(super) fn self_check() -> bool {
     }
 
     let c = recipe_counts();
-    eprintln!(
+    crate::vlog!(
         "[RECETTES] {} recettes — façonnées {}, sans forme {}, fonte {}, grillage {}, fumage {}, feu de camp {}, taille de pierre {}, forge {}, trim {}, spéciales {} — {} tags, {} items indexés, {} ignorées, auto-test {}",
         c.total(),
         c.shaped,
