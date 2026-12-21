@@ -92,9 +92,15 @@ const DEAD_HORSE: &[GoalSpec] = &[
 ];
 
 /// Llama.java:117-136. Non portables : RunAroundLikeCrazyGoal 1,
-/// LlamaFollowCaravanGoal 2, RangedAttackGoal 3 (crachat), sélecteurs de cible.
+/// LlamaFollowCaravanGoal 2. `RangedAttackGoal(1.25, 40, 20.0F)` priorité 3
+/// porte le crachat (`Goal::RangedAttack` → `Mob::ranged_goal_tick` →
+/// `Projectile::llama_spit_from_mob_at`, `didSpit` remis par
+/// `LlamaHurtByTargetGoal` porté par `HurtByTargetGoal`). Les sélecteurs de
+/// cible (`LlamaHurtByTargetGoal` 1, `LlamaAttackWolfGoal` 2, loup non
+/// apprivoisé) sont dans `T_LLAMA`.
 const LLAMA: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(3, Goal::RangedAttack),
     g(3, Goal::Panic),
     g(4, Goal::Breed),
     g(5, Goal::Tempt),
@@ -105,10 +111,14 @@ const LLAMA: &[GoalSpec] = &[
 ];
 
 /// TraderLlama.java:51-55 : super (Llama) + PanicGoal(2.0) priorité 1 — les
-/// deux PanicGoal Vanilla (1 et 3) fusionnent en un seul but moteur.
+/// deux PanicGoal Vanilla (1 et 3) fusionnent en un seul but moteur ;
+/// `RangedAttackGoal` 3 hérité de Llama est conservé. Sélecteurs de cible :
+/// `T_LLAMA` (TraderLlamaDefendWanderingTraderGoal non portable, cf.
+/// `targeting.rs`).
 const TRADER_LLAMA: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(1, Goal::Panic),
+    g(3, Goal::RangedAttack),
     g(4, Goal::Breed),
     g(5, Goal::Tempt),
     g(6, Goal::FollowParent),
@@ -283,8 +293,9 @@ const IRON_GOLEM: &[GoalSpec] = &[
 /// 16) est porté par `ai::assign_snow_golem_targets` (cible monstre, pas le
 /// joueur — modèle mono-joueur). `Wander` 2 porte
 /// `WaterAvoidingRandomStrollGoal`, `LookAtPlayer` 3 et `RandomLookAround` 4.
-/// Écarts : `SnowGolem.aiStep` (fonte en biome chaud, pose de neige) et
-/// hauteur aléatoire des sons de tir (`0.4 / (rand×0.4+0.8)`) non portées.
+/// `SnowGolem.aiStep` (fonte en biome `#snow_golem_melts`, pose de neige
+/// `mobGriefing`) et pitch du son de tir `0.4 / (rand×0.4+0.8)` sont portés
+/// par `Mob::tick_ctx` (`snow_golem_ai_step`) et `ranged_goal_tick`.
 const SNOW_GOLEM: &[GoalSpec] = &[
     g(1, Goal::RangedAttack),
     g(2, Goal::Wander),
@@ -357,9 +368,18 @@ const ILLUSIONER: &[GoalSpec] = &[
     g(9, Goal::LookAtPlayer),
 ];
 
-/// Shulker.java:91-99. Non portables : ShulkerAttackGoal 4 (projectile),
-/// ShulkerPeekGoal 7, sélecteurs de cible.
-const SHULKER: &[GoalSpec] = &[g(1, Goal::LookAtPlayer), g(8, Goal::RandomLookAround)];
+/// Shulker.java:91-99. `ShulkerAttackGoal` 4 (pic 100, projectile de shulker,
+/// `attackTime = 20 + rand(10)×10`, abandon à `d² ≥ 400`) est porté par
+/// `Goal::ShulkerAttack` → `Mob::tick_shulker` ; `ShulkerPeekGoal` 7 (pic 30,
+/// `20×(1+rand(3))` ticks) par `Goal::ShulkerPeek`. Sélecteurs de cible :
+/// `T_SHULKER` (`HurtByTargetGoal` 1, `ShulkerNearestAttackGoal` 2 ;
+/// `ShulkerDefenseAttackGoal` 3 exige une équipe, jamais ciblé).
+const SHULKER: &[GoalSpec] = &[
+    g(1, Goal::LookAtPlayer),
+    g(4, Goal::ShulkerAttack),
+    g(7, Goal::ShulkerPeek),
+    g(8, Goal::RandomLookAround),
+];
 
 /// Ghast.java:45-52. `RandomFloatAroundGoal` 5 (vol, `Mob::tick_ghast`) et
 /// `GhastShootFireballGoal` 7 (boule de feu, `Mob::tick_ghast`) sont portés
@@ -375,9 +395,14 @@ const BLAZE: &[GoalSpec] = &[
     g(8, Goal::RandomLookAround),
 ];
 
-/// Guardian.java:74-86. Non portables : GuardianAttackGoal 4 (rayon),
-/// MoveTowardsRestrictionGoal 5, LookAtPlayerGoal<Guardian> 8, nage.
+/// Guardian.java:74-86 (aussi ElderGuardian). `GuardianAttackGoal` 4 (pour
+/// suivre la cible, faisceau 80/60 ticks, `indirectMagic` + `mobAttack`) est
+/// porté par `Goal::GuardianAttack` → `Mob::tick_guardian` ; sélecteur de
+/// cible `T_GUARDIAN` (`GuardianAttackSelector` Player|Squid|Axolotl à
+/// `d² > 9`). Non portables : `MoveTowardsRestrictionGoal` 5,
+/// `LookAtPlayerGoal<Guardian>` 8, nage.
 const GUARDIAN: &[GoalSpec] = &[
+    g(4, Goal::GuardianAttack),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
     g(9, Goal::RandomLookAround),
@@ -1411,7 +1436,11 @@ const T_PANDA: &[TargetGoalSpec] = &[tg(1, TargetGoalKind::HurtBy(hurt_alert()))
 
 /// Llama.java:129-130 :
 ///   1 LlamaHurtByTargetGoal, 2 LlamaAttackWolfGoal (Wolf, 16, false, true,
-///     !isTame ; suivi ×0.25).
+///     !isTame ; suivi ×0.25 → portée 40 × 0.25 = 10). Le crachat vise le
+///     joueur en riposte ou le loup non apprivoisé (`Projectile::
+///     llama_spit_from_mob_at`, `owner_index` du lama) ; `didSpit` remet la
+///     riposte à zéro. `TraderLlamaDefendWanderingTraderGoal` (TraderLlama)
+///     dépend du marchand errant et n'est pas porté.
 const T_LLAMA: &[TargetGoalSpec] = &[
     tg(1, TargetGoalKind::HurtBy(hurt_plain())),
     tg(

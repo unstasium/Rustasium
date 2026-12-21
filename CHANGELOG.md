@@ -716,6 +716,17 @@
   crânes, bannières, boîtes de shulker, blocs suspects…), `pending_loot`
   worldgen/local corrigé ; `bonus_chest` et `void_start_platform`, les 55
   types de `configured_feature` parsés.
+- **Projectiles côté mobs et gardien** : lama (`RangedAttackGoal(1.25, 40, 20)`
+  priorité 3, `llama_spit_from_mob`, `did_spit`, ciblage des loups non
+  apprivoisés) ; shulker (`ShulkerAttack`/`ShulkerPeek`, ancrage,
+  téléportation, `shulker_bullet_from_mob`, clone sous 50 % PV, immunité aux
+  flèches fermé) ; gardien et ancien gardien (`GuardianAttack` 80/60 ticks,
+  dégâts magiques + mêlée 6/8, `GuardianAttackSelector`, malédiction Mining
+  Fatigue toutes les 1200 ticks, faisceau rendu via `build_guardian_beam_data`)
+  ; araignée des cavernes (Poison 7 s / 15 s) ; golem de neige (fonte par
+  biome, traînée de neige, `mobGriefing`) ; `DragonFireball` (physique
+  Vanilla 0.1/0.95, nuage `AreaEffectCloud`) ; file de sons avec
+  volume/pitch (`take_sound_events`).
 
 ### À venir
 - Block entities non modélisées, structures et comportements de blocs encore

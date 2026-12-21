@@ -721,6 +721,7 @@ pub fn follow_range(kind: MobKind) -> f32 {
         MobKind::Pillager => 32.0, // Pillager.java:1613
         MobKind::Ravager => 32.0,  // Ravager.java:1664
         MobKind::PolarBear => 20.0, // PolarBear.java:716
+        MobKind::Llama | MobKind::TraderLlama => 40.0, // Llama.java:131
         MobKind::Vindicator => 12.0, // Vindicator.java:1953
         MobKind::Evoker => 12.0,   // Evoker.java:1370
         _ => 16.0,

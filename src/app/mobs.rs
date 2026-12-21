@@ -255,7 +255,7 @@ impl App {
         let universal_anger = self.game_rules.get("universalAnger") != 0;
         // Effets (sons/particules) à jouer après la boucle : `renderer` et
         // `audio` sont empruntés hors du verrou du monde.
-        let mut mob_sounds: Vec<(&'static str, Vector3<f32>, f32)> = Vec::new();
+        let mut mob_sounds: Vec<(&'static str, Vector3<f32>, f32, f32)> = Vec::new();
         let mut mob_portals: Vec<Vector3<f32>> = Vec::new();
         // Invocations d'Evoker (Vex) créées après la boucle : `mobs` est emprunté.
         let mut summoned_mobs: Vec<Mob> = Vec::new();
@@ -421,6 +421,62 @@ impl App {
                     self.player_health
                         .sync_absorption_effect(&self.worlds.effects);
                 }
+                // `ElderGuardian.customServerAiStep` (l. 60-68) :
+                // `MobEffectUtil.addEffectToPlayersAround(..., 50, DIG_SLOWDOWN
+                // 6000 amp 2, 1200)` — filtre `gameMode.isSurvival()`
+                // (Survie/Aventure), rayon < 50, rafraîchi si absent / ampli
+                // < 2 / restant ≤ 1199 ticks ; événement 10 →
+                // `entity.elder_guardian.curse` au joueur.
+                if mob.take_pending_elder_guardian_curse()
+                    && matches!(
+                        self.game_mode,
+                        crate::gamerules::GameMode::Survival
+                            | crate::gamerules::GameMode::Adventure
+                    )
+                    && targetable
+                {
+                    let should_refresh = match self
+                        .worlds
+                        .effects
+                        .get(crate::entity::effect::MINING_FATIGUE_EFFECT)
+                    {
+                        None => true,
+                        Some(effect) => {
+                            effect.amplifier < crate::entity::mob::ELDER_GUARDIAN_EFFECT_AMPLIFIER
+                                || effect.ends_within(
+                                    crate::entity::mob::ELDER_GUARDIAN_EFFECT_REFRESH - 1,
+                                )
+                        }
+                    };
+                    if should_refresh {
+                        self.worlds.effects.add(crate::entity::effect::ActiveEffect {
+                            id: crate::entity::effect::MINING_FATIGUE_EFFECT.to_string(),
+                            amplifier: crate::entity::mob::ELDER_GUARDIAN_EFFECT_AMPLIFIER,
+                            duration: crate::entity::mob::ELDER_GUARDIAN_EFFECT_DURATION,
+                            ambient: false,
+                            show_particles: true,
+                            show_icon: true,
+                        });
+                        if let Some(audio) = &mut self.audio {
+                            audio.play_named(
+                                "entity.elder_guardian.curse",
+                                crate::audio::SoundCategory::Hostile,
+                                [player.position.x, player.position.y + 1.0, player.position.z],
+                                1.0,
+                                1.0,
+                            );
+                        }
+                    }
+                }
+                // `Shulker.hitByShulkerBullet` (Shulker.java:417-431) : le clone
+                // naît à l'ancienne position avec un état neuf (couleur non
+                // modélisée par le moteur, attach face par défaut DOWN).
+                if let Some(pos) = mob.take_pending_shulker_clone() {
+                    let mut clone_rng = self.rng;
+                    let clone = Mob::new(MobKind::Shulker, pos, &mut clone_rng);
+                    self.rng = clone_rng;
+                    summoned_mobs.push(clone);
+                }
                 // Abeille : `BeeEnterHiveGoal.start` (Bee.java:701-707) —
                 // la ruche stocke une copie de l'abeille, le mob est retiré.
                 if let Some(hive) = mob.take_entered_hive() {
@@ -451,6 +507,22 @@ impl App {
                             .sync_absorption_effect(&self.worlds.effects);
                     }
                 }
+                // Morsure d'araignée des cavernes (`CaveSpider.doHurtTarget`,
+                // l. 30-49) : Poison 7 s (Normal) / 15 s (Hard), 0 sinon.
+                if targetable && !invulnerable {
+                    if let Some(duration) = mob.take_pending_player_poison_ticks() {
+                        self.worlds.effects.add(crate::entity::effect::ActiveEffect {
+                            id: "minecraft:poison".to_string(),
+                            amplifier: 0,
+                            duration,
+                            ambient: false,
+                            show_particles: true,
+                            show_icon: true,
+                        });
+                        self.player_health
+                            .sync_absorption_effect(&self.worlds.effects);
+                    }
+                }
                 // Sons propres au tick (`entity.creeper.primed`,
                 // `entity.phantom.swoop`, `entity.bee.*`).
                 for (name, volume) in mob.take_pending_mob_sounds() {
@@ -458,6 +530,7 @@ impl App {
                         name,
                         Vector3::new(mob.position.x, mob.position.y + 0.8, mob.position.z),
                         volume,
+                        1.0,
                     ));
                 }
                 // Tir à distance (`RangedBowAttackGoal`) : la flèche produite ce
@@ -488,13 +561,15 @@ impl App {
                     }
                     summoned_mobs.push(vex);
                 }
-                // Sons d'illagers (`entity.evoker.*`, `entity.vex.charge`,
-                // `entity.witch.*`, `entity.ravager.*`).
-                for name in mob.take_pending_sounds() {
+                // Sons du tick avec volume/pitch Vanilla (`entity.evoker.*`,
+                // `entity.vex.charge`, `entity.witch.throw`, `entity.ravager.*`,
+                // `entity.llama.spit`, `entity.shulker.*`, `entity.guardian.attack`).
+                for sound in mob.take_sound_events() {
                     mob_sounds.push((
-                        name,
+                        sound.name,
                         Vector3::new(mob.position.x, mob.position.y + 1.2, mob.position.z),
-                        1.0,
+                        sound.volume,
+                        sound.pitch,
                     ));
                 }
                 mob_particles.extend(mob.take_pending_particles());
@@ -540,6 +615,7 @@ impl App {
                         sound.name,
                         Vector3::new(mob.position.x, mob.position.y + 1.9, mob.position.z),
                         sound.volume,
+                        sound.pitch,
                     ));
                 }
                 // `EnderMan.teleport` (EnderMan.java:285-288) : son
@@ -555,6 +631,7 @@ impl App {
                         "entity.enderman.teleport",
                         Vector3::new(mob.position.x, mob.position.y + 1.0, mob.position.z),
                         1.0,
+                        1.0,
                     ));
                 }
                 if mob.take_enderman_stare_sound() {
@@ -562,6 +639,7 @@ impl App {
                         "entity.enderman.stare",
                         Vector3::new(mob.position.x, mob.position.y + 2.0, mob.position.z),
                         2.5,
+                        1.0,
                     ));
                 }
                 // Troc (`PiglinAi` 120 ticks) : les réponses de la table
@@ -612,6 +690,7 @@ impl App {
                             mob_sounds.push((
                                 name,
                                 Vector3::new(pos[0], pos[1], pos[2]),
+                                1.0,
                                 1.0,
                             ));
                         } else if let Some(a) = &mut self.audio {
@@ -713,20 +792,30 @@ impl App {
             let attacker_uid = self.mobs.get(attacker).map(|m| m.uid);
             if let Some(victim) = self.mobs.get_mut(attack.target) {
                 if victim.is_alive() {
-                    match attacker_uid {
-                        Some(uid) => {
-                            victim.hurt_from_mob_entity(
-                                attack.damage,
-                                attacker_kind,
-                                attacker,
-                                crate::entity::ai::EntityId::mob(uid),
-                            );
-                        }
+                    let applied = match attacker_uid {
+                        Some(uid) => victim.hurt_from_mob_entity(
+                            attack.damage,
+                            attacker_kind,
+                            attacker,
+                            crate::entity::ai::EntityId::mob(uid),
+                        ),
                         None => {
-                            victim.hurt_from_mob_index(attack.damage, attacker_kind, attacker);
+                            victim.hurt_from_mob_index(attack.damage, attacker_kind, attacker)
                         }
-                    }
+                    };
                     victim.velocity = attack.knockback;
+                    // `CaveSpider.doHurtTarget` : le Poison n'est ajouté que si
+                    // `super.doHurtTarget` (le `hurt`) a réussi.
+                    if applied && attack.poison_ticks > 0 && victim.is_alive() {
+                        victim.add_effect(crate::entity::effect::ActiveEffect {
+                            id: "minecraft:poison".to_string(),
+                            amplifier: 0,
+                            duration: attack.poison_ticks,
+                            ambient: false,
+                            show_particles: true,
+                            show_icon: true,
+                        });
+                    }
                 }
             }
         }
@@ -782,17 +871,19 @@ impl App {
                 "block.beehive.exit",
                 Vector3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5),
                 1.0,
+                1.0,
             ));
             if honey_delivered {
                 mob_sounds.push((
                     "block.beehive.work",
                     Vector3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5),
                     1.0,
+                    1.0,
                 ));
             }
         }
         // Sons/particules différés (emprunts du renderer/audio hors verrou).
-        for (name, pos, volume) in mob_sounds {
+        for (name, pos, volume, pitch) in mob_sounds {
             if let Some(a) = &mut self.audio {
                 // `block.beehive.*` → BLOCKS ; cris de mobs → HOSTILE
                 // (`Monster.getSoundSource`).
@@ -806,7 +897,7 @@ impl App {
                     category,
                     [pos.x, pos.y, pos.z],
                     volume,
-                    1.0,
+                    pitch,
                 );
             }
         }
@@ -1880,12 +1971,21 @@ impl App {
         // (EvokerFangs.handleEntityEvent(4), EvokerFangs.java:128-135).
         for (name, pos) in projectile_sounds {
             if let Some(a) = &mut self.audio {
+                // Les sons du projectile de shulker (`onHitBlock`/`hurt`)
+                // sont joués pitch 1.0 (`SoundEvents.SHULKER_BULLET_HIT/HURT`,
+                // ShulkerBullet.java:236, 255) ; les autres sons différés
+                // (crocs d'Evoker) gardent le pitch historique 0.85.
+                let pitch = if name.starts_with("entity.shulker_bullet.") {
+                    1.0
+                } else {
+                    0.85
+                };
                 a.play_named(
                     name,
                     crate::audio::SoundCategory::Hostile,
                     pos,
                     1.0,
-                    0.85,
+                    pitch,
                 );
             }
         }
@@ -3718,7 +3818,7 @@ impl App {
                                 position: origin,
                                 prev_position: origin,
                                 direction,
-                                life: 100,
+                                life: BOSS_PROJECTILE_LIFE,
                             });
                         }
                     }
@@ -3887,47 +3987,85 @@ impl App {
         }
         self.worlds.bosses = runtimes;
 
-        // 5) Projectiles de boss : ligne droite, impacts joueur, expiration.
+        // 5) Projectiles de boss : la `DragonFireball` suit
+        // `AbstractHurlingProjectile.tick` (accélération 0.1, inertie 0.95,
+        // `onHit` → `AreaEffectCloud`), les crânes du Wither gardent leur
+        // ligne droite historique (impacts joueur, expiration).
         projectiles.retain_mut(|p| {
             p.prev_position = p.position;
             p.life -= 1;
             if p.life <= 0 {
                 return false;
             }
-            p.position += p.direction * boss_projectile_speed(p.kind);
-            // `AbstractHurtingProjectile.onHit` sur un bloc : la boule de feu
-            // du dragon crée son nuage à la position d'impact (elle n'a pas de
-            // dégâts propres). Les crânes du Wither gardent leur comportement
-            // historique (pas de destruction de bloc).
-            if p.kind == BossProjectile::DragonFireball
-                && self.world.lock().ok().is_some_and(|world| {
-                    world.get_block_world(
-                        p.position.x.floor() as i32,
-                        p.position.y.floor() as i32,
-                        p.position.z.floor() as i32,
-                    ) != 0
-                })
-            {
-                let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) + 1;
-                crate::entity::boss::push_area_effect_cloud(
-                    crate::entity::boss::dragon_fireball_cloud(p.position, seed),
-                );
-                return false;
+            if p.kind == BossProjectile::DragonFireball {
+                // `AbstractHurlingProjectile` : `v_0 = 0`, puis
+                // `v_{n+1} = (v_n + power) × 0.95` avec `power = direction
+                // normalisée × 0.1` (`DRAGON_FIREBALL_POWER`). Le tick ne
+                // déplace la boule qu'avec la vitesse **du tick précédent**
+                // (`d0 = x + vec3.x` avant `setDeltaMovement`). Faute de champ
+                // vitesse dans `BossProjectileRuntime` (`main.rs` hors du
+                // périmètre de ce lot), la vitesse est reconstruite depuis
+                // l'âge (`BOSS_PROJECTILE_LIFE − life − 1`), exact tant que
+                // l'inertie reste 0.95 (l'inertie aquatique 0.8 de
+                // `isInWater` n'est pas modélisée — écart documenté).
+                let age_prev = (BOSS_PROJECTILE_LIFE - p.life - 1).max(0);
+                let velocity = dragon_fireball_velocity(p.direction, age_prev);
+                let from = p.position;
+                let to = from + velocity;
+                let dist = velocity.magnitude();
+                let mut hit = false;
+                if dist > 1.0e-6 {
+                    if let Ok(world) = self.world.lock() {
+                        let dir = velocity / dist;
+                        if let Some(block_hit) = crate::world::raycast::raycast(
+                            &world,
+                            Point3::new(from.x, from.y, from.z),
+                            dir,
+                            dist,
+                        ) {
+                            if !crate::physics::collision::block_collision_boxes_for_state(
+                                block_hit.state,
+                            )
+                            .is_empty()
+                            {
+                                hit = true;
+                            }
+                        }
+                    }
+                }
+                if !hit && targetable {
+                    if let Some(pos) = player_pos {
+                        let mid = pos + Vector3::new(0.0, 1.0, 0.0);
+                        if point_segment_distance_sq(from, to, mid) <= 1.5 * 1.5 {
+                            hit = true;
+                        }
+                    }
+                }
+                if hit {
+                    // `DragonFireball.onHit` (l. 30-55) : le nuage naît à la
+                    // position de la boule (ou de la première LivingEntity à
+                    // moins de 4 blocs, d² < 16) ; HARM II, rayon 3, 600 ticks.
+                    let mut cloud_pos = from;
+                    if let Some(pos) = player_pos {
+                        if (pos - from).magnitude2() < 16.0 {
+                            cloud_pos = pos;
+                        }
+                    }
+                    let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) + 1;
+                    crate::entity::boss::push_area_effect_cloud(
+                        crate::entity::boss::dragon_fireball_cloud(cloud_pos, seed),
+                    );
+                    return false;
+                }
+                p.position = to;
+                return true;
             }
+            p.position += p.direction * boss_projectile_speed(p.kind);
+            // Les crânes du Wither gardent leur comportement historique (pas
+            // de destruction de bloc).
             if let Some(pos) = player_pos {
                 let hit = (pos + Vector3::new(0.0, 1.0, 0.0)) - p.position;
                 if hit.magnitude2() <= 1.5 * 1.5 {
-                    // `DragonFireball.onHit` : aucun dégât direct, un
-                    // `AreaEffectCloud` (rayon 3, 600 ticks, HARM II) naît à
-                    // la position de la cible vivante la plus proche
-                    // (distance² < 16) — ici le joueur touché.
-                    if p.kind == BossProjectile::DragonFireball {
-                        let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) + 1;
-                        crate::entity::boss::push_area_effect_cloud(
-                            crate::entity::boss::dragon_fireball_cloud(pos, seed),
-                        );
-                        return false;
-                    }
                     if targetable && !invulnerable {
                         self.player_health.apply_damage(p.kind.damage());
                         let ticks = p.kind.wither_ticks();
@@ -6271,6 +6409,40 @@ fn equip_ominous_banner(mob: &mut Mob) {
     // Index 3 = `EquipmentSlot.HEAD` dans `ArmorDropChances` (pieds→tête).
     mob.equipment.armor_drop_chances[3] = 2.0;
     mob.equipment.from_java = true;
+}
+
+/// Durée de vie des projectiles de boss (`BossProjectileRuntime.life`).
+const BOSS_PROJECTILE_LIFE: i32 = 100;
+
+/// `AbstractHurlingProjectile` : vitesse après `age` ticks,
+/// `v_0 = 0`, `v_{n+1} = (v_n + direction × power) × inertia` avec
+/// `power = 0.1` et `inertia = 0.95` → `v_n = power × 0.95 × (1 − 0.95^n) /
+/// (1 − 0.95)`.
+fn dragon_fireball_velocity(
+    direction: Vector3<f32>,
+    age: i32,
+) -> Vector3<f32> {
+    let inertia = 0.95f32;
+    let power = crate::entity::boss::DRAGON_FIREBALL_POWER;
+    let n = age.max(0);
+    let factor = inertia * (1.0 - inertia.powi(n)) / (1.0 - inertia);
+    direction * (power * factor)
+}
+
+/// Carré de la distance d'un point au segment `[a, b]` (test d'impact
+/// `DragonFireball` contre le joueur).
+fn point_segment_distance_sq(
+    a: Vector3<f32>,
+    b: Vector3<f32>,
+    p: Vector3<f32>,
+) -> f32 {
+    let ab = b - a;
+    let len2 = ab.magnitude2();
+    if len2 <= 1.0e-12 {
+        return (p - a).magnitude2();
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).magnitude2()
 }
 
 fn boss_projectile_speed(kind: BossProjectile) -> f32 {
@@ -10655,6 +10827,191 @@ mod tests {
         assert!(
             (damage - 13.0).abs() < 1e-4,
             "PiglinBrute : 13 dégâts attendus (7 + hache en or), reçu {damage}"
+        );
+    }
+
+    // ── Projectiles portés (lama, shulker, gardien), poison, dragon ────────
+
+    /// `DragonFireball` : physique Vanilla `AbstractHurlingProjectile`
+    /// (`power = 0.1`, inertie `0.95`), premier tick sans déplacement
+    /// (`v_0 = 0`), puis `v_1 = 0.095`, `v_2 = 0.18525` ; `onHit` sur un bloc →
+    /// `AreaEffectCloud` (`dragon_fireball_cloud`) et retrait du projectile.
+    #[test]
+    fn dragon_fireball_physique_vanilla_et_nuage_a_l_impact() {
+        use crate::entity::boss::{clear_area_effect_clouds, with_area_effect_clouds};
+        let dir = Vector3::new(1.0, 0.0, 0.0);
+        assert_eq!(dragon_fireball_velocity(dir, 0), Vector3::new(0.0, 0.0, 0.0));
+        assert!((dragon_fireball_velocity(dir, 1).x - 0.095).abs() < 1e-6);
+        assert!((dragon_fireball_velocity(dir, 2).x - 0.18525).abs() < 1e-5);
+
+        clear_area_effect_clouds();
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let start = Vector3::new(p.x + 20.0, p.y + 1.0, p.z);
+        app.worlds.boss_projectiles.push(crate::BossProjectileRuntime {
+            kind: BossProjectile::DragonFireball,
+            position: start,
+            prev_position: start,
+            direction: Vector3::new(1.0, 0.0, 0.0),
+            life: BOSS_PROJECTILE_LIFE,
+        });
+        app.tick_bosses();
+        let pos1 = app.worlds.boss_projectiles[0].position;
+        assert!((pos1 - start).magnitude() < 1e-5, "tick 1 : v_0 = 0");
+        app.tick_bosses();
+        let pos2 = app.worlds.boss_projectiles[0].position;
+        assert!((pos2.x - (start.x + 0.095)).abs() < 1e-4, "tick 2 : v_1");
+        app.tick_bosses();
+        let pos3 = app.worlds.boss_projectiles[0].position;
+        assert!(
+            (pos3.x - (start.x + 0.095 + 0.18525)).abs() < 1e-4,
+            "tick 3 : v_2 = (0.095 + 0.1) × 0.95"
+        );
+        assert_eq!(
+            app.worlds.boss_projectiles[0].prev_position, pos2,
+            "prev_position suit le tick précédent (rendu interpolé)"
+        );
+
+        // Impact sur un bloc : nuage de souffle créé, projectile retiré.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let start = Vector3::new(p.x + 20.0, p.y + 1.0, p.z);
+        {
+            let mut world = app.world.lock().unwrap();
+            world.set_block_world(
+                start.x.floor() as i32 + 2,
+                start.y.floor() as i32,
+                start.z.floor() as i32,
+                BLOCK_STONE,
+            );
+        }
+        app.worlds.boss_projectiles.push(crate::BossProjectileRuntime {
+            kind: BossProjectile::DragonFireball,
+            position: start,
+            prev_position: start,
+            direction: Vector3::new(1.0, 0.0, 0.0),
+            life: BOSS_PROJECTILE_LIFE,
+        });
+        for _ in 0..80 {
+            app.tick_bosses();
+            if app.worlds.boss_projectiles.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            app.worlds.boss_projectiles.is_empty(),
+            "DragonFireball.onHit retire la boule"
+        );
+        assert_eq!(
+            with_area_effect_clouds(|clouds| clouds.len()),
+            1,
+            "AreaEffectCloud de DragonFireball.onHit"
+        );
+        clear_area_effect_clouds();
+    }
+
+    /// Application côté app du Poison de `CaveSpider.doHurtTarget` : le
+    /// drapeau du tick mobile ajoute `minecraft:poison` amplificateur 0 au
+    /// joueur (7 s = 140 ticks en Normal).
+    #[test]
+    fn app_araignee_des_cavernes_applique_le_poison() {
+        let mut app = combat_app();
+        app.worlds.difficulty = 2; // Normal (7 s de Poison)
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5101u32;
+        app.mobs.push(Mob::new(
+            MobKind::CaveSpider,
+            Vector3::new(p.x - 0.8, p.y, p.z),
+            &mut rng,
+        ));
+        app.update_mobs();
+        let effect = app
+            .worlds
+            .effects
+            .get("minecraft:poison")
+            .expect("Poison de l'araignée des cavernes");
+        assert_eq!(effect.amplifier, 0);
+        assert_eq!(effect.duration, 140, "7 s en Normal");
+    }
+
+    /// Application côté app de `ElderGuardian.customServerAiStep` :
+    /// `(tickCount + id) % 1200 == 0` → `DIG_SLOWDOWN` amplificateur 2,
+    /// 6000 ticks aux joueurs en Survie/Aventure à ≤ 50 blocs (pas en
+    /// Créatif).
+    #[test]
+    fn app_grand_gardien_applique_mining_fatigue_selon_mode() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5202u32;
+        let mut elder = Mob::new(
+            MobKind::ElderGuardian,
+            Vector3::new(p.x + 10.0, p.y, p.z),
+            &mut rng,
+        );
+        elder.age_ticks = 1199;
+        app.mobs.push(elder);
+        app.update_mobs();
+        let effect = app
+            .worlds
+            .effects
+            .get(crate::entity::effect::MINING_FATIGUE_EFFECT)
+            .expect("DIG_SLOWDOWN au tick 1200");
+        assert_eq!(
+            effect.amplifier,
+            crate::entity::mob::ELDER_GUARDIAN_EFFECT_AMPLIFIER
+        );
+        assert_eq!(
+            effect.duration,
+            crate::entity::mob::ELDER_GUARDIAN_EFFECT_DURATION
+        );
+
+        // Créatif (`isSurvival` faux) : pas d'effet.
+        app.worlds
+            .effects
+            .remove(crate::entity::effect::MINING_FATIGUE_EFFECT);
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        app.mobs.clear();
+        let mut elder2 = Mob::new(
+            MobKind::ElderGuardian,
+            Vector3::new(p.x + 10.0, p.y, p.z),
+            &mut rng,
+        );
+        elder2.age_ticks = 1199;
+        app.mobs.push(elder2);
+        app.update_mobs();
+        assert!(app
+            .worlds
+            .effects
+            .get(crate::entity::effect::MINING_FATIGUE_EFFECT)
+            .is_none());
+    }
+
+    /// Clone de shulker (`Shulker.hitByShulkerBullet`) consommé par
+    /// `update_mobs` : un second `Shulker` entre dans `App::mobs` à la
+    /// position mémorisée.
+    #[test]
+    fn app_shulker_clone_ajoute_un_shulker() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5303u32;
+        let mut shulker = Mob::new(
+            MobKind::Shulker,
+            Vector3::new(p.x + 8.0, p.y, p.z),
+            &mut rng,
+        );
+        let clone_pos = Vector3::new(p.x + 9.0, p.y, p.z);
+        shulker.shulker.as_mut().unwrap().pending_clone = Some(clone_pos);
+        app.mobs.push(shulker);
+        app.update_mobs();
+        let shulkers: Vec<&Mob> = app
+            .mobs
+            .iter()
+            .filter(|m| m.kind == MobKind::Shulker)
+            .collect();
+        assert_eq!(shulkers.len(), 2, "clone de shulker créé");
+        assert!(
+            shulkers.iter().any(|m| (m.position - clone_pos).magnitude() < 1e-4),
+            "clone à l'ancienne position"
         );
     }
 }

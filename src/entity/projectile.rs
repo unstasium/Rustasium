@@ -75,9 +75,13 @@
 //     traînée 0.99, retiré si l'AABB est entièrement dans du non-aérien ou
 //     dans l'eau/une colonne de bulles, `updateRotation`, impact entité 1.0
 //     dégâts `mobProjectile` + recul 0.4 (sans retrait du projectile), impact
-//     bloc → `discard` ; constructeur `llama_spit_from_mob(shooter, target,
-//     rng)` (décalage `(bbWidth+1)×0.5` selon `yBodyRot`, `eyeY − 0.1`,
-//     `shoot(dx, getY(1/3) − y + horiz×0.2, dz, 1.5, 10.0)`) ;
+//     bloc → `discard` ; constructeurs `llama_spit_from_mob(shooter, target,
+//     rng)` et `llama_spit_from_mob_at(shooter, target_position,
+//     target_height, rng)` (décalage `(bbWidth+1)×0.5` selon `yBodyRot`,
+//     `eyeY − 0.1`, `shoot(dx, getY(1/3) − y + horiz×0.2, dz, 1.5, 10.0)`) ;
+//     déclencheur côté mob : `Llama.RangedAttackGoal(1.25, 40, 20.0F)`
+//     (`Goal::RangedAttack` → `Mob::ranged_goal_tick`, son `entity.llama.spit`
+//     pitch `1 + (rand − rand) × 0.2`, `didSpit` remis par la riposte) ;
 //   - **projectile de shulker** (`ShulkerBullet`) : dimensions 0.3125,
 //     guidage par segments (`targetDelta` ×1.025 borné ±1, `v += (delta −
 //     v)×0.2`, `selectNextMoveDirection`, `flightSteps` 10..50, re-sélection
@@ -87,26 +91,26 @@
 //     `entity.shulker_bullet.hit` + destroy, destructible (`hurt` → son
 //     `entity.shulker_bullet.hurt` + destroy), discard en Peaceful
 //     (`check_despawn`) ; constructeur `shulker_bullet_from_mob(world,
-//     shooter, target, axis, rng)` ;
-//   - **projectiles de mobs non portés** : le **déclencheur** de tir du
-//     crachat de lama (`Llama.spit`/`LlamaAttackWolfGoal`) et du shulker
-//     (`ShulkerAttackGoal`) — la physique et les impacts sont portés ici, le
-//     tir côté mob sera câblé dans `entity/ai`/`mob.rs` (hors périmètre) ; le
-//     rayon du gardien (`GuardianAttackGoal`) — le rendu du faisceau est porté
-//     par `render::entity::guardian_beam` (à brancher quand l'état d'attaque
-//     du gardien existera) ; les boules de neige du golem, le trident du noyé,
-//     les potions de sorcière et l'arbalète des mobs
-//     (`RangedCrossbowAttackGoal` : pillager, piglin) sont portés — les
-//     projectiles **joueur** (arbalète chargée, trident, fusée) sont portés
-//     ici ; les enchantements d'arc joueur (Power/Punch/Flame/Infinity), le
-//     **feu** (`remainingFireTicks`,
-//     flèche Flamme → cible 5 s, extinction eau/pluie), le choix de la flèche
-//     (`ItemTags.ARROWS`, NBT `Potion` conservé) et le niveau `Piercing` de
-//     l'arbalète (`CrossbowItem.getArrow` → `setPierceLevel((byte) niveau)`)
-//     sont câblés dans `app::gameplay` ;
-//   - **crachat de lama — écarts** : le son de tir `entity.llama.spit`
-//     (`Llama.spit`, pitch aléatoire) et les particules `SPIT` de
-//     `recreateFromPacket` ne sont pas modélisés ; `Projectile.onHitBlock`
+//     shooter, target, axis, rng)` ; déclencheur côté mob :
+//     `ShulkerAttackGoal` (`Goal::ShulkerAttack` → `Mob::tick_shulker_attack`,
+//     cadence 20 + rand(10) × 10, son `entity.shulker.shoot` volume 2.0 pitch
+//     `(rand − rand) × 0.2 + 1`, `d² < 400`, abandon au-delà) ; un impact sur
+//     un autre shulker passe par `Mob::hurt_from_shulker_bullet`
+//     (`hitByShulkerBullet` : téléportation/duplication) ;
+//   - **projectiles de mobs** : tous les déclencheurs sont câblés côté mob —
+//     lama, shulker, golem de neige, noyé, sorcière, blaze, ghast, arbalète
+//     (`RangedCrossbowAttackGoal` : pillager, piglin) ; le **rayon du
+//     gardien** (`GuardianAttackGoal`) n'est pas un projectile : état
+//     `GuardianState`, dégâts `Mob::tick_guardian`, faisceau rendu par
+//     `render::entity::guardian_beam` via `app/frame.rs` ; les projectiles
+//     **joueur** (arbalète chargée, trident, fusée) sont portés ici ; les
+//     enchantements d'arc joueur (Power/Punch/Flame/Infinity), le **feu**
+//     (`remainingFireTicks`, flèche Flamme → cible 5 s, extinction
+//     eau/pluie), le choix de la flèche (`ItemTags.ARROWS`, NBT `Potion`
+//     conservé) et le niveau `Piercing` de l'arbalète (`CrossbowItem.getArrow`
+//     → `setPierceLevel((byte) niveau)`) sont câblés dans `app::gameplay` ;
+//   - **crachat de lama — écarts** : les particules `SPIT` de
+//     `recreateFromPacket` ne sont pas modélisées ; `Projectile.onHitBlock`
 //     (`blockstate.onProjectileHit` : cloche, cible…) n'est pas porté ;
 //     `isNoGravity` n'a pas de champ dédié (toujours gravité) ;
 //   - **shulker — écarts** : `finalTarget` est modélisé par le `player`
@@ -118,8 +122,8 @@
 //     `doEnchantDamageEffects` non modélisés ; `destroy()` ne publie pas de
 //     `GameEvent.ENTITY_DAMAGE` ; `canHitEntity` exclut `noPhysics` côté
 //     Vanilla — sans objet pour le joueur/les mobs du moteur qui ne portent
-//     pas ce drapeau (aucun projectile n'est ciblé) ; les sons sont joués par
-//     l'app via `take_pending_sound` (pitch 0.85 de l'app au lieu de 1.0) ;
+//     pas ce drapeau (aucun projectile n'est ciblé) ; les sons d'impact sont
+//     joués par l'app via `take_pending_sound` pitch 1.0 ;
 //     `hurt()` est exposé pour un futur câblage attaque joueur→projectile ;
 //   - `shotFromCrossbow` (seul le ramassage CREATIVE_ONLY des tirs latéraux
 //     est modélisé ; le son d'impact `crossbow.hit` n'est pas distingué) et
@@ -166,10 +170,13 @@
 //       · **collision mob→mob** : `ProjectileOwner::Mob` ne touche que le
 //         joueur (vanilla `canHitEntity` n'exclut que le tireur), sauf une
 //         boule de neige de golem de neige (`owner_index` renseigné par
-//         `Mob::ranged_goal_tick`) qui peut aussi toucher les autres mobs —
-//         exception limitée à cette espèce pour que le ciblage `Enemy` du
-//         golem ait un effet ; l'index du tireur/des cibles est un index de
-//         slice, même écart de compactage que `pierced_mobs` ;
+//         `Mob::ranged_goal_tick`) et un crachat de lama
+//         (`LlamaAttackWolfGoal`, `owner_index` du lama) qui peuvent aussi
+//         toucher les autres mobs — exceptions limitées à ces espèces ; pour
+//         les autres projectiles de mob (flèches, trident, shulker), une
+//         cible monstre n'est pas touchable ; l'index du tireur/des cibles
+//         est un index de slice, même écart de compactage que
+//         `pierced_mobs` ;
 //   - effets : statistiques `ITEM_PICKED_UP` (Vanilla ne les compte que pour
 //     `ItemEntity`, pas pour les flèches — `Player.take`) ; les sons
 //     `entity.arrow.shoot` (`BowShoot`) et `entity.arrow.hit` (`ArrowHit`)
@@ -480,8 +487,9 @@ impl ProjectileKind {
 /// tireur ; le tir allié entre mobs n'est pas modélisé).
 ///
 /// Exception : une boule de neige de golem de neige (`owner_index` renseigné)
-/// touche le joueur **et** les autres mobs (hors tireur), afin que le ciblage
-/// `Enemy` du golem ait un effet.
+/// et un crachat de lama (`LlamaAttackWolfGoal`, `owner_index` renseigné)
+/// touchent le joueur **et** les autres mobs (hors tireur), afin que leur
+/// ciblage mob ait un effet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectileOwner {
     Player,
@@ -1363,6 +1371,24 @@ impl Projectile {
         target: &PlayerPhysics,
         rng: &mut u32,
     ) -> Self {
+        Self::llama_spit_from_mob_at(
+            shooter,
+            Vector3::new(target.position.x, target.position.y, target.position.z),
+            target.player_height(),
+            rng,
+        )
+    }
+
+    /// Variante de [`Projectile::llama_spit_from_mob`] pour une cible
+    /// arbitraire (`EntitySnapshot` : joueur ou loup non apprivoisé visé par
+    /// `LlamaAttackWolfGoal`) : `Llama.spit` utilise `target.getY(1/3)` =
+    /// `position.y + height / 3`.
+    pub fn llama_spit_from_mob_at(
+        shooter: &Mob,
+        target_position: Vector3<f32>,
+        target_height: f32,
+        rng: &mut u32,
+    ) -> Self {
         let mut p = Self::new(ProjectileKind::LlamaSpit, ProjectileOwner::Mob, rng);
         let body_rot = (shooter.yaw - 90.0).to_radians();
         let half_extent = (shooter.width() + 1.0) * 0.5;
@@ -1373,10 +1399,10 @@ impl Projectile {
         );
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
-        let target_y = target.position.y + target.player_height() * (1.0 / 3.0);
-        let dx = target.position.x - shooter.position.x;
+        let target_y = target_position.y + target_height * (1.0 / 3.0);
+        let dx = target_position.x - shooter.position.x;
         let dy = target_y - p.position.y;
-        let dz = target.position.z - shooter.position.z;
+        let dz = target_position.z - shooter.position.z;
         let horiz = (dx * dx + dz * dz).sqrt();
         p.shoot(
             dx,
@@ -2593,7 +2619,7 @@ impl Projectile {
                 if self.owner == ProjectileOwner::Player {
                     mobs[i].hurt_by_player = true;
                 }
-                if mobs[i].hurt_from_projectile(SHULKER_BULLET_DAMAGE) {
+                if mobs[i].hurt_from_shulker_bullet(SHULKER_BULLET_DAMAGE) {
                     // `doEnchantDamageEffects(livingentity, entity)` non
                     // modélisé (aucun enchantement d'arme sur le shulker).
                     mobs[i].velocity = knockback_velocity(
@@ -2803,7 +2829,7 @@ impl Projectile {
                             ])
                         });
                     }
-                    mobs[i].hurt_from_projectile(damage);
+                    mobs[i].hurt_from_arrow(damage);
                     let v =
                         knockback_velocity(mobs[i].velocity, mobs[i].on_ground, 0.4, dx, dz);
                     mobs[i].velocity = v;
@@ -2840,7 +2866,7 @@ impl Projectile {
                     if ignite {
                         mobs[i].set_seconds_on_fire(5);
                     }
-                    if mobs[i].hurt_from_projectile(damage) {
+                    if mobs[i].hurt_from_arrow(damage) {
                         let v =
                             knockback_velocity(mobs[i].velocity, mobs[i].on_ground, 0.4, dx, dz);
                         mobs[i].velocity = v;
@@ -3371,10 +3397,14 @@ impl Projectile {
                     }
                 }
                 // Exception documentée (cf. en-tête) : une boule de neige de
-                // golem de neige peut toucher les autres mobs. `owner_index`
-                // exclut le tireur exactement ; sans lui (constructeur direct),
-                // le mob parti de `owner_pos` (le tireur) est ignoré.
-                if self.kind == ProjectileKind::Snowball {
+                // golem de neige et un crachat de lama (`LlamaAttackWolfGoal`)
+                // peuvent toucher les autres mobs. `owner_index` exclut le
+                // tireur exactement ; sans lui (constructeur direct), le mob
+                // parti de `owner_pos` (le tireur) est ignoré.
+                if matches!(
+                    self.kind,
+                    ProjectileKind::Snowball | ProjectileKind::LlamaSpit
+                ) {
                     for (i, mob) in mobs.iter().enumerate() {
                         if mob.is_dead() {
                             continue;
@@ -6273,6 +6303,42 @@ mod tests {
         assert_eq!(outcome, TickOutcome::Hit);
         assert!(p.is_removed(), "discard au contact d'un bloc");
         assert!(p.take_pending_sound().is_none(), "aucun son propre");
+    }
+
+    /// `LlamaSpit` d'un lama (`ProjectileOwner::Mob`, `owner_index`) sur un
+    /// **loup** (`LlamaAttackWolfGoal`) : 1,0 dégât + recul 0.4, le projectile
+    /// n'est pas retiré ; le tireur (`owner_index`) est ignoré.
+    #[test]
+    fn llama_spit_touche_un_loup_et_ignore_le_tireur() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let world = flat_world();
+        let mut rng = 57u32;
+        let llama = Mob::new(MobKind::Llama, Vector3::new(2.5, 300.0, 8.5), &mut rng);
+        let mut wolf = Mob::new(MobKind::Wolf, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        wolf.health = 8.0;
+        // Tireur en index 0 (exclu) : un projectile qui le traverse ne le
+        // touche pas ; le loup en index 1 est touché.
+        let mut p = Projectile::llama_spit_from_mob_at(
+            &llama,
+            Vector3::new(4.5, 300.0, 8.5),
+            0.85,
+            &mut rng,
+        );
+        p.owner_index = Some(0);
+        p.position = Vector3::new(4.0, 300.8, 8.5);
+        p.velocity = Vector3::new(1.0, 0.0, 0.0);
+        let mut mobs = vec![llama, wolf];
+        let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
+        let outcome = p.tick(&world, None, &mut mobs, &mut no_hit);
+        assert_eq!(outcome, TickOutcome::Hit);
+        assert!(!p.is_removed(), "LlamaSpit.onHitEntity ne retire pas");
+        assert_eq!(mobs[1].health, 7.0, "1,0 dégât mobProjectile sur le loup");
+        assert!(mobs[1].velocity.x > 0.0, "recul 0.4 loin du lama");
+        // Le loup mort n'est plus touché ; le projectile touche encore.
+        mobs[1].health = 0.0;
+        p.position = Vector3::new(3.0, 300.8, 8.5);
+        let _ = p.tick(&world, None, &mut mobs, &mut no_hit);
+        assert!(!p.is_removed());
     }
 
     // ── Projectile de shulker (`ShulkerBullet`) ─────────────────────────────

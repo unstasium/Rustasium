@@ -193,6 +193,9 @@ pub struct ProjectileFrame<'a> {
     pub fishing: Option<FishingRenderData>,
     /// Cordes/nœuds de laisse (`MobRenderer.renderLeash`).
     pub leashes: &'a [crate::render::entity::leash::LeashRenderData],
+    /// Faisceaux des gardiens (`GuardianRenderer.render` +
+    /// `GuardianAttackGoal`) : état attaque actif → cible.
+    pub guardian_beams: &'a [crate::render::entity::guardian_beam::GuardianBeamRenderData],
     pub partial: f32,
     pub camera: CameraBasis,
 }
@@ -215,6 +218,7 @@ impl<'a> ProjectileFrame<'a> {
             minecart_lights: &[],
             fishing: None,
             leashes: &[],
+            guardian_beams: &[],
             partial: 0.0,
             camera: CameraBasis::identity(),
         }

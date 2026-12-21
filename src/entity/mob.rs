@@ -45,7 +45,8 @@
 // sélecteur) utilisé par le regard/physique/rendu. Buts portés :
 // `Float`, `Stare` (enderman fixé par le regard), `MeleeAttack`, `Breed`,
 // `Tempt`, `Panic`, `Avoid` (joueur), `Swell` (creeper), `RangedAttack`
-// (golem de neige/noyé), `EatBlock` (mouton), `Leap`, `SlimeJump`,
+// (golem de neige/noyé/lama), `ShulkerAttack`, `ShulkerPeek`,
+// `GuardianAttack`, `EatBlock` (mouton), `Leap`, `SlimeJump`,
 // `FollowParent`, `Swim`, `Wander` (RandomStroll/WaterAvoiding),
 // `RandomLookAround`, `LookAtPlayer`, `TakeBlock`/`LeaveBlock` (enderman).
 //
@@ -64,7 +65,38 @@
 // n'a pas d'`AiState`, écart documenté) et `OwnerHurtByTargetGoal` lit
 // `owner_last_hurt_by` (alimentée par `app/mobs.rs` après un coup au joueur) ;
 // `AiState::target_rng` est un flux PRNG dédié au `targetSelector` (écart
-// documenté dans `targeting.rs`).
+// documenté dans `targeting.rs`) ; **lama** : les sons ne consultent pas
+// `isSilent`, `TraderLlamaDefendWanderingTraderGoal` et la caravane restent
+// non portés, `LlamaAttackWolfGoal` utilise le `targetSelector` et
+// `llama_spit_from_mob_at` (le projectile de mob peut toucher les loups grâce
+// à `owner_index`) ; **shulker** : la téléportation/duplication de `hurt` est
+// différée au tick suivant avec le monde, l'AABB/poussée de
+// `onPeekAmountChange`, le `ShulkerLookControl`, la couleur et les
+// `GameEvent.CONTAINER_OPEN/CLOSE/TELEPORT` ne sont pas modélisés,
+// `ShulkerDefenseAttackGoal` exige une équipe (jamais), une cible mob (riposte
+// non joueur) ne produit pas de projectile (`shulker_bullet_from_mob` prend un
+// `PlayerPhysics`), et `setTarget(null)` sur `d² ≥ 400` est stocké par
+// `AiState::target` (l'immunité aux flèches fermé est portée par
+// `Mob::hurt_from_arrow`) ; **gardien** : les deux `hurt` du rayon
+// (`indirectMagic` puis `mobAttack`) tombent dans le même tick et la règle
+// d'i-frames de `LivingEntity.hurt` les réduit à `max(f, ATTACK_DAMAGE)` =
+// le `mobAttack` (6/8) rendu via `Mob::tick` ; le split armure/magie et les
+// types de dégâts ne sont pas distingués, une cible monstre (Squid/Axolotl)
+// reçoit un unique `MobAttack` (net 6/8) faute de slice `mobs`, le son
+// `entity.guardian.attack` est un one-shot pitch 0.7 au lieu de la boucle
+// cliente `GuardianAttackSoundInstance`, `ElderGuardian.customServerAiStep`
+// passe par un drapeau consommé par l'app (filtre Survie/Aventure + rayon
+// 50 + rafraîchissement `endsWithin(1199)`), le regard garde la limite
+// 30°/tick et le corps ne recopie pas `yHeadRot` ; **araignée des
+// cavernes** : le Poison est posé pour le joueur avant la résolution du
+// bouclier (même ordre que la piqûre d'abeille, le bouclier est traité après
+// la boucle) ; **golem de neige** : `gameEvent(BLOCK_PLACE)` non émis, les
+// tags de biomes/blocs `snow_golem_melts` et `snow_layer_can*` sont les
+// listes 1.20.1 du datapack, la fonte utilise le canal de dégâts générique
+// (Résistance au feu vérifiée explicitement) ; **DragonFireball** :
+// `app::mobs::tick_bosses` reconstruit sa vitesse Vanilla depuis l'âge
+// (`BossProjectileRuntime` n'a pas de champ vélocité), l'inertie aquatique
+// 0.8 n'est pas modélisée et le recentrage du nuage ne teste que le joueur.
 //
 // Comportements signature (valeurs citées) :
 //   - **creeper** : mèche 30 ticks = 1.5 s (`maxSwell`, Creeper.java:50),
@@ -113,18 +145,55 @@
 //   - **golem de neige** : `RangedAttackGoal(1.25, 20, 10.0F)` priorité 1
 //     (`SnowGolem.java:53`) porté par `Goal::RangedAttack` +
 //     `Mob::ranged_goal_tick` → boule de neige `Projectile::snowball_from_mob`
-//     (vitesse 1.6, inaccuracy 12, 3 dégâts sur un blaze). Cible les monstres
-//     (`instanceof Enemy`, ≤ 16 blocs, ligne de vue) via
-//     `ai::assign_snow_golem_targets`, **pas** le joueur — modèle mono-joueur
-//     documenté (boules de neige des golems autorisées à toucher les autres
-//     mobs grâce à `owner_index`) ;
+//     (vitesse 1.6, inaccuracy 12, 3 dégâts sur un blaze, son pitch
+//     `0.4 / (rand × 0.4 + 0.8)`). Cible les monstres (`instanceof Enemy`,
+//     ≤ 16 blocs, ligne de vue) via `ai::assign_snow_golem_targets`, **pas**
+//     le joueur — modèle mono-joueur documenté (boules de neige des golems
+//     autorisées à toucher les autres mobs grâce à `owner_index`) ;
+//     `SnowGolem.aiStep` (`snow_golem_ai_step`) : fonte `onFire` 1 dégât/tick
+//     dans `#minecraft:snow_golem_melts`, traînée de 4 couches de neige aux
+//     coins ±0,25 si `mobGriefing` ;
 //   - **noyé** : équipement de spawn (`Drowned.populateDefaultEquipmentSlots`
 //     l. 141-151 : nextFloat > 0.9 → trident 10/16 ou canne à pêche ;
 //     `finalizeSpawn` l. 87-90 : 3 % nautile en main secondaire, drop garanti)
 //     et trident `Projectile::trident_from_mob` (vitesse 1.6, inaccuracy
 //     `14 − 4 × difficulté`, 8 dégâts fixes) tiré par `ranged_goal_tick`
 //     (`RangedAttackGoal(1.0, 40, 10.0F)` conditionné à un trident en main,
-//     cohabitation priorité 2 avec la mêlée `ZombieAttackGoal`) ;
+//     cohabitation priorité 2 avec la mêlée `ZombieAttackGoal`), son
+//     `entity.drowned.shoot` pitch `1.0 / (rand × 0.4 + 0.8)` ;
+//   - **lama** : `RangedAttackGoal(1.25, 40, 20.0F)` priorité 3 (table
+//     `LLAMA`/`TRADER_LLAMA`) → `Projectile::llama_spit_from_mob_at` (1,5
+//     vitesse, inaccuracy 10), son `entity.llama.spit` pitch
+//     `1 + (rand − rand) × 0.2`, `LlamaState::did_spit` remis à faux par
+//     `LlamaHurtByTargetGoal.canContinueToUse` (le lama relâche sa cible) ;
+//     `LlamaAttackWolfGoal` (loup non apprivoisé, portée 40 × 0.25 = 10) et
+//     `LlamaHurtByTargetGoal` (joueur) via `targetSelector` (`T_LLAMA`) ;
+//   - **shulker** : `ShulkerAttackGoal` 4 (pic 100, `attackTime = 20`, tir
+//     `20 + rand(10) × 10` ticks à `d² < 400` → `shulker_bullet_from_mob`
+//     axe de la face d'attache, son `entity.shulker.shoot` volume 2,0 pitch
+//     `(rand − rand) × 0.2 + 1`, `setTarget(null)` à `d² ≥ 400`, Peaceful
+//     interdit), `ShulkerPeekGoal` 7 (pic 30, `20 × (1 + rand(3))` ticks
+//     réduits), `Peek`/`AttachFace`/`shulker_can_stay_at` (portée ±8 blocs,
+//     son `entity.shulker.teleport`), `Shulker.hurt` sous 50 % PV → 1/4
+//     téléportation, blessure par `ShulkerBullet` → téléportation + clone
+//     si ouvert ; physique annulée (`getDeltaMovement = ZERO`) ;
+//   - **gardien / gardien ancien** : `GuardianAttackGoal` 4 (`attackTime =
+//     -10`, cible active + son `entity.guardian.attack` à 0, durée 80/60,
+//     `indirectMagic` 1,0 (+2 Hard, +2 ancien) puis `mobAttack` 6,0/8,0,
+//     cible effacée après le tir), `GuardianAttackSelector` (Player | Squid |
+//     Axolotl à `d² > 9`), `GuardianState` (`attack_time`, `active_target`,
+//     `client_attack_time`) rendu par le faisceau (`app/frame.rs` →
+//     `build_projectile_geometry_with_beams`) ; `ElderGuardian` :
+//     `(tickCount + id) % 1200 == 0` → `DIG_SLOWDOWN` 6000 ticks amp 2 aux
+//     joueurs ≤ 50 blocs (Survie/Aventure) ;
+//   - **araignée des cavernes** : `CaveSpider.doHurtTarget` → Poison 7 s
+//     (Normal) / 15 s (Hard), 0 en Easy/Paisible (amplificateur 0), côté
+//     joueur via `pending_player_poison_ticks` et côté mob via
+//     `MobAttack.poison_ticks` ;
+//   - **DragonFireball** : `app::mobs::tick_bosses` applique la physique
+//     `AbstractHurlingProjectile` (`power = 0.1`, inertie 0.95, v₀ = 0) et
+//     `onHit` → `AreaEffectCloud` (`dragon_fireball_cloud`, rayon 3, 600
+//     ticks, HARM II) ;
 //   - **mêlée** : attaque au contact (cooldown 20 ticks) + recul
 //     `LivingEntity.knockback(0.4)` transmis à l'app par
 //     [`Mob::take_pending_knockback`] ;
@@ -184,7 +253,7 @@ use crate::render::entity::variants::{
 };
 use crate::render::entity::{EntityRenderData, EntityVisualData};
 use crate::world::chunk::{
-    BLOCK_AIR, BLOCK_DIRT, BLOCK_GRASS_BLOCK, BLOCK_GRASS_PLANT, BLOCK_LAVA, BLOCK_WATER,
+    Face, BLOCK_AIR, BLOCK_DIRT, BLOCK_GRASS_BLOCK, BLOCK_GRASS_PLANT, BLOCK_LAVA, BLOCK_WATER,
 };
 use crate::world::world::World;
 
@@ -312,6 +381,90 @@ pub const DROWNED_NAUTILUS_SHELL_CHANCE: f32 = 0.03;
 pub const DROWNED_EQUIPMENT_CHANCE: f32 = 0.9;
 /// `Drowned.populateDefaultEquipmentSlots` (l. 143-144) : `nextInt(16) < 10`.
 pub const DROWNED_TRIDENT_CHANCE: i32 = 10;
+
+// ── Lama — `Llama.java` / `TraderLlama.java` ───────────────────────────────
+/// `Llama.registerGoals` (l. 121) :
+/// `new RangedAttackGoal(this, 1.25D, 40, 20.0F)`.
+pub const LLAMA_RANGED_SPEED: f32 = 1.25;
+pub const LLAMA_ATTACK_INTERVAL: i32 = 40;
+pub const LLAMA_ATTACK_RADIUS: f32 = 20.0;
+/// `Llama.getFollowRange` (`createAttributes`, l. 131) : 40.
+pub const LLAMA_FOLLOW_RANGE: f32 = 40.0;
+
+// ── Shulker — `Shulker.java` ───────────────────────────────────────────────
+/// `ShulkerAttackGoal.tick` (l. 561) : tir quand `distanceToSqr < 400`.
+pub const SHULKER_ATTACK_RANGE_SQ: f32 = 400.0;
+/// `ShulkerAttackGoal.start` (l. 547) : `attackTime = 20`.
+pub const SHULKER_ATTACK_START_TICKS: i32 = 20;
+/// `ShulkerAttackGoal.tick` (l. 563) : `20 + rand(10) × 20 / 2`.
+pub const SHULKER_ATTACK_COOLDOWN_BASE: i32 = 20;
+pub const SHULKER_ATTACK_COOLDOWN_RAND: i32 = 10;
+/// `Shulker.setRawPeekAmount(100/30/0)` : pic maximal et pic de `PeekGoal`.
+pub const SHULKER_PEEK_OPEN: i32 = 100;
+pub const SHULKER_PEEK_IDLE: i32 = 30;
+/// `ShulkerPeekGoal.canUse` : `reducedTickDelay(40)` = 20.
+pub const SHULKER_PEEK_CAN_USE_DELAY: i32 = 20;
+/// `ShulkerShoot` (`ShulkerAttackGoal.tick`, l. 565) : volume 2.0.
+pub const SHULKER_SHOOT_VOLUME: f32 = 2.0;
+
+// ── Gardien — `Guardian.java` / `ElderGuardian.java` ───────────────────────
+/// `Guardian.getAttackDuration` (l. 118-120) : 80.
+pub const GUARDIAN_ATTACK_DURATION: i32 = 80;
+/// `ElderGuardian.getAttackDuration` (l. 39-41) : 60.
+pub const ELDER_GUARDIAN_ATTACK_DURATION: i32 = 60;
+/// `Guardian.createAttributes` (l. 88) : `ATTACK_DAMAGE` 6.
+pub const GUARDIAN_ATTACK_DAMAGE: f32 = 6.0;
+/// `ElderGuardian.createAttributes` (l. 36) : `ATTACK_DAMAGE` 8.
+pub const ELDER_GUARDIAN_ATTACK_DAMAGE: f32 = 8.0;
+/// `GuardianAttackGoal.start` (l. 359) : `attackTime = -10`.
+pub const GUARDIAN_ATTACK_START_TICKS: i32 = -10;
+/// `GuardianAttackSelector` (l. 404) : `distanceToSqr > 9`.
+pub const GUARDIAN_ATTACK_MIN_RANGE_SQ: f32 = 9.0;
+/// `GuardianAttackGoal.tick` (l. 381-395) : `indirectMagic` `1.0F`
+/// (`+ 2` en Hard, `+ 2` pour l'ancien).
+pub const GUARDIAN_INDIRECT_MAGIC_BASE: f32 = 1.0;
+pub const GUARDIAN_INDIRECT_MAGIC_HARD_BONUS: f32 = 2.0;
+pub const GUARDIAN_INDIRECT_MAGIC_ELDER_BONUS: f32 = 2.0;
+/// `ElderGuardian.customServerAiStep` (l. 6?-67) : toutes les 1200 ticks,
+/// `DIG_SLOWDOWN` amplificateur 2, durée 6000, rayon 50.
+pub const ELDER_GUARDIAN_EFFECT_INTERVAL: i32 = 1200;
+pub const ELDER_GUARDIAN_EFFECT_RADIUS: f32 = 50.0;
+pub const ELDER_GUARDIAN_EFFECT_DURATION: i32 = 6000;
+pub const ELDER_GUARDIAN_EFFECT_AMPLIFIER: i32 = 2;
+pub const ELDER_GUARDIAN_EFFECT_REFRESH: i32 = 1200;
+
+// ── Araignée des cavernes — `CaveSpider.java` ──────────────────────────────
+/// `CaveSpider.doHurtTarget` (l. 34-43) : Poison 7 s (Normal) / 15 s (Hard).
+pub const CAVE_SPIDER_POISON_SECONDS_NORMAL: i32 = 7;
+pub const CAVE_SPIDER_POISON_SECONDS_HARD: i32 = 15;
+
+// ── Golem de neige — fonte et traînée (`SnowGolem.aiStep`) ─────────────────
+/// `SnowGolem.aiStep` (l. 84-116) : fonte `onFire` 1,0 / tick dans les biomes
+/// du tag `#minecraft:snow_golem_melts`.
+pub const SNOW_GOLEM_MELT_DAMAGE: f32 = 1.0;
+/// `SnowGolem.aiStep` : 4 tentatives de pose de neige aux coins ±0,25.
+pub const SNOW_GOLEM_SNOW_TRAIL_OFFSET: f32 = 0.25;
+/// `#minecraft:snow_golem_melts` (1.20.1, `BiomeTagsProvider.java:88`,
+/// `minecraft_data_json/worldgen/tags/worldgen/biome/snow_golem_melts.json`).
+pub const SNOW_GOLEM_MELTS_BIOMES: [&str; 12] = [
+    "minecraft:badlands",
+    "minecraft:basalt_deltas",
+    "minecraft:crimson_forest",
+    "minecraft:desert",
+    "minecraft:eroded_badlands",
+    "minecraft:nether_wastes",
+    "minecraft:savanna",
+    "minecraft:savanna_plateau",
+    "minecraft:soul_sand_valley",
+    "minecraft:warped_forest",
+    "minecraft:windswept_savanna",
+    "minecraft:wooded_badlands",
+];
+/// Écarts restants côté shulker : l'AABB/poussée de `onPeekAmountChange` et
+/// les `GameEvent.CONTAINER_OPEN/CLOSE/TELEPORT` ne sont pas modélisés ; la
+/// téléportation/duplication de `hurt` est différée d'un tick (le `hurt` n'a
+/// pas accès au monde) ; le clonage ne copie pas la couleur (non portée par
+/// `Mob`). L'immunité aux flèches fermé est portée par `Mob::hurt_from_arrow`.
 /// `IronGolem.Crackiness` : fractions 1.0/0.75/0.5/0.25 (l. 300-330) ; le son
 /// `entity.iron_golem.damage` est joué quand la classe change (`hurt`, l. 191).
 pub const IRON_GOLEM_CRACK_STEPS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
@@ -1311,6 +1464,9 @@ pub struct MobAttack {
     /// Vitesse absolue à poser sur la victime (`LivingEntity.knockback(0.4)`
     /// puis la poussée verticale `0.4 × (1 − résistance)` du golem).
     pub knockback: Vector3<f32>,
+    /// Durée du Poison infligé à la victime (`CaveSpider.doHurtTarget` :
+    /// 140 ticks Normal / 300 Hard ; 0 pour les autres attaques).
+    pub poison_ticks: i32,
 }
 
 /// Cible « LivingEntity » d'un Brain (`ATTACK_TARGET`, `AVOID_TARGET`,
@@ -1535,6 +1691,8 @@ pub struct RangedAttackState {
     pub charging: bool,
     /// Une cible est acquise ce tick (le but moteur est suspendu).
     pub engaged: bool,
+    /// Cible du `LookControl.setLookAt(target, 30, 30)` de `RangedAttackGoal`.
+    pub look_target: Option<Vector3<f32>>,
 }
 
 impl Default for RangedAttackState {
@@ -1548,8 +1706,96 @@ impl Default for RangedAttackState {
             charge_ticks: 0,
             charging: false,
             engaged: false,
+            look_target: None,
         }
     }
+}
+
+/// État `Llama.didSpit` (`Llama.java:79`, remis à faux par
+/// `LlamaHurtByTargetGoal.canContinueToUse`, l. 478-488).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LlamaState {
+    pub did_spit: bool,
+}
+
+/// État serveur du `Shulker` (`ATTACH_FACE`, `PEEK`, `ShulkerAttackGoal` /
+/// `ShulkerPeekGoal` et opérations de `hurt`). `None` pour les autres espèces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShulkerState {
+    /// `Shulker.DATA_ATTACH_FACE_ID` (`Direction`, défaut `DOWN`).
+    pub attach_face: crate::world::chunk::Face,
+    /// `Shulker.DATA_PEEK_ID` (0..=100, `getRawPeekAmount`).
+    pub raw_peek: i32,
+    /// `Shulker.currentPeekAmount` / `currentPeekAmountO` (animation lissée
+    /// de 0,05 par tick vers `raw_peek × 0,01`).
+    pub current_peek: f32,
+    pub current_peek_old: f32,
+    /// `ShulkerAttackGoal.attackTime`.
+    pub attack_time: i32,
+    /// `ShulkerPeekGoal.peekTime`.
+    pub peek_time: i32,
+    /// Cible de `LookControl.setLookAt(target, 180, 180)`.
+    pub look_target: Option<Vector3<f32>>,
+    /// `teleportSomewhere()` demandé par `Shulker.hurt` (l. 404) : traité au
+    /// tick suivant avec le monde (écart d'un tick documenté).
+    pub pending_teleport: bool,
+    /// `hitByShulkerBullet()` demandé par `Shulker.hurt` (l. 408) : traité au
+    /// tick suivant avec le monde.
+    pub pending_hit_by_bullet: bool,
+    /// Clone à faire apparaître (`hitByShulkerBullet`, l. 425) — consommé
+    /// par `app::mobs::update_mobs`.
+    pub pending_clone: Option<Vector3<f32>>,
+}
+
+impl Default for ShulkerState {
+    fn default() -> Self {
+        Self {
+            attach_face: crate::world::chunk::Face::Down,
+            raw_peek: 0,
+            current_peek: 0.0,
+            current_peek_old: 0.0,
+            attack_time: 0,
+            peek_time: 0,
+            look_target: None,
+            pending_teleport: false,
+            pending_hit_by_bullet: false,
+            pending_clone: None,
+        }
+    }
+}
+
+/// État serveur du `Guardian` / `ElderGuardian` (`GuardianAttackGoal`,
+/// `clientSideAttackTime` du rendu et cible du faisceau). `None` pour les
+/// autres espèces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GuardianState {
+    /// `GuardianAttackGoal.attackTime` (−10 au `start`, +1/tick).
+    pub attack_time: i32,
+    /// `DATA_ID_ATTACK_TARGET` : cible active du faisceau (`None` = 0).
+    pub active_target: Option<EntityId>,
+    /// `Guardian.clientSideAttackTime` (ticks de rendu du faisceau, 0..durée).
+    pub client_attack_time: i32,
+    /// Cible du `LookControl.setLookAt(target, 90, 90)` (œil visé).
+    pub look_target: Option<Vector3<f32>>,
+}
+
+impl Default for GuardianState {
+    fn default() -> Self {
+        Self {
+            attack_time: GUARDIAN_ATTACK_START_TICKS,
+            active_target: None,
+            client_attack_time: 0,
+            look_target: None,
+        }
+    }
+}
+
+/// Son de mob à jouer par l'app avec volume/pitch Vanilla (`playSound`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MobSoundEvent {
+    pub name: &'static str,
+    pub volume: f32,
+    pub pitch: f32,
 }
 
 /// État d'IA d'un mob : sélecteurs Vanilla (`goalSelector` + `targetSelector`)
@@ -1796,6 +2042,9 @@ pub struct AiState {
     /// Délai avant le prochain recalcul de chemin du pillager (`updatePathDelay`,
     /// `PATHFINDING_DELAY_RANGE` 20..40).
     pub crossbow_path_delay: i32,
+    /// `RandomStrollGoal.trigger()` (`forceTrigger = true`) : prochaine
+    /// `canUse` d'errance sans tirage aléatoire (arrêt de `GuardianAttackGoal`).
+    pub wander_force_trigger: bool,
     /// `Ravager` contrôlé par son premier passager : index du cavalier, pour
     /// `updateControlFlags` (les buts restent actifs si le cavalier est un
     /// raider, cf. Ravager.java:75-82).
@@ -1942,6 +2191,7 @@ impl AiState {
             crossbow_path_delay: 0,
             ravager_rider: None,
             ravager_rider_is_raider: false,
+            wander_force_trigger: false,
             iron_golem_target: None,
             snow_golem_target: None,
             self_index: None,
@@ -2733,12 +2983,31 @@ pub struct Mob {
     pub ravager: Option<RavagerState>,
     /// État du golem de fer (`None` pour les autres espèces).
     pub iron_golem: Option<IronGolemState>,
+    /// État du lama (`Llama.didSpit`) — `None` pour les autres espèces.
+    pub llama: Option<LlamaState>,
+    /// État du shulker (`Peek`/`AttachFace`/`ShulkerAttackGoal`) — `None`
+    /// pour les autres espèces.
+    pub shulker: Option<ShulkerState>,
+    /// État du gardien (`GuardianAttackGoal`/faisceau) — `None` pour les
+    /// autres espèces.
+    pub guardian: Option<GuardianState>,
     /// Vex invoqués ce tick (consommés par `app::mobs::update_mobs`).
     pub pending_summons: Vec<SummonSpawn>,
     /// Crocs invoqués ce tick (consommés par l'app → `entity::projectile`).
     pub pending_fangs: Vec<FangSpawn>,
     /// Sons à jouer ce tick par l'app (`entity.*`, volume 1, pitch 1).
     pub pending_sounds: Vec<&'static str>,
+    /// Sons à jouer ce tick avec volume/pitch explicites
+    /// (`playSound(name, source, vol, pitch)` Vanilla : lama, shulker,
+    /// golem de neige, noyé, sorcière, gardien).
+    pub pending_sound_events: Vec<MobSoundEvent>,
+    /// Poison de morsure d'araignée des cavernes à appliquer au joueur ce
+    /// tick (`CaveSpider.doHurtTarget`, durée en ticks) — consommé par
+    /// `app::mobs::update_mobs`.
+    pub pending_player_poison_ticks: i32,
+    /// `ElderGuardian.customServerAiStep` : effet `DIG_SLOWDOWN` à appliquer
+    /// au joueur (survie/aventure, ≤ 50 blocs) — consommé par l'app.
+    pub pending_elder_guardian_curse: bool,
     /// Particules à émettre ce tick par l'app.
     pub pending_particles: Vec<MobParticle>,
     /// Mouton bleu à teindre en rouge (`wololoTarget`) : index dans `self.mobs`.
@@ -2960,6 +3229,180 @@ pub fn is_enemy_kind(kind: MobKind) -> bool {
 /// — creeper inclus, contrairement au golem de fer).
 pub fn is_enemy_instance(kind: MobKind) -> bool {
     kind.category() == crate::entity::registry::MobCategory::Monster
+}
+
+/// `GuardianAttackGoal.tick` (l. 381-393) : montant `indirectMagic`
+/// `1.0F` + 2 en Hard + 2 pour l'ancien.
+pub fn guardian_indirect_magic_damage(elder: bool, difficulty: i32) -> f32 {
+    let mut f = GUARDIAN_INDIRECT_MAGIC_BASE;
+    if difficulty == 3 {
+        f += GUARDIAN_INDIRECT_MAGIC_HARD_BONUS;
+    }
+    if elder {
+        f += GUARDIAN_INDIRECT_MAGIC_ELDER_BONUS;
+    }
+    f
+}
+
+/// `Attributes.ATTACK_DAMAGE` du gardien : 6 (Guardian.java:88) / 8
+/// (ElderGuardian.java:36).
+pub fn guardian_mob_attack_damage(elder: bool) -> f32 {
+    if elder {
+        ELDER_GUARDIAN_ATTACK_DAMAGE
+    } else {
+        GUARDIAN_ATTACK_DAMAGE
+    }
+}
+
+/// `CaveSpider.doHurtTarget` (l. 34-43) : Poison 7 s Normal, 15 s Hard,
+/// 0 en Facile/Paisible (durée en ticks, amplificateur 0).
+pub fn cave_spider_poison_ticks(difficulty: i32) -> i32 {
+    match difficulty {
+        2 => CAVE_SPIDER_POISON_SECONDS_NORMAL * 20,
+        3 => CAVE_SPIDER_POISON_SECONDS_HARD * 20,
+        _ => 0,
+    }
+}
+
+/// `Direction.getOpposite()` pour les faces moteur.
+fn face_opposite(face: Face) -> Face {
+    match face {
+        Face::Down => Face::Up,
+        Face::Up => Face::Down,
+        Face::North => Face::South,
+        Face::South => Face::North,
+        Face::West => Face::East,
+        Face::East => Face::West,
+    }
+}
+
+/// `Direction.Axis` d'une face (`Shulker.getAttachFace().getAxis()`).
+fn shulker_face_axis(face: Face) -> projectile::DirectionAxis {
+    match face {
+        Face::East | Face::West => projectile::DirectionAxis::X,
+        Face::Up | Face::Down => projectile::DirectionAxis::Y,
+        Face::North | Face::South => projectile::DirectionAxis::Z,
+    }
+}
+
+/// `Shulker.isPositionBlocked` (l. 326-333) : non aérien, sauf un piston en
+/// mouvement sur la position courante du shulker (`own`).
+fn shulker_position_blocked(
+    world: &World,
+    pos: (i32, i32, i32),
+    own: (i32, i32, i32),
+) -> bool {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if crate::world::block::is_air_state(state) {
+        return false;
+    }
+    let name = crate::minecraft_data::block_name(
+        crate::world::block::block_of_state(state),
+    );
+    !(name == "moving_piston" && pos == own)
+}
+
+/// `Level.loadedAndEntityCanStandOnFace` (Shulker.canStayAt) : chunk chargé
+/// et face `face` pleine de la forme de collision du bloc.
+fn shulker_loaded_can_stand_on_face(
+    world: &World,
+    support: (i32, i32, i32),
+    face: Face,
+) -> bool {
+    let cx = support.0.div_euclid(16);
+    let cz = support.2.div_euclid(16);
+    if world.get_chunk(cx, cz).is_none() {
+        return false;
+    }
+    let boxes =
+        crate::physics::collision::block_collision_boxes_for_state_at(
+            world, support.0, support.1, support.2,
+        );
+    crate::world::block_model::is_face_full(boxes, face)
+}
+
+/// `Shulker.getProgressAabb(direction, f)` (l. 246-248) : cube de bloc étiré
+/// de `f` le long de `direction` et dégonflé de `1e-6`.
+fn shulker_progress_aabb(direction: Face, f: f32, pos: (i32, i32, i32)) -> Aabb {
+    let mut min = [pos.0 as f32, pos.1 as f32, pos.2 as f32];
+    let mut max = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0];
+    match direction {
+        Face::East => max[0] += f,
+        Face::West => min[0] -= f,
+        Face::Up => max[1] += f,
+        Face::Down => min[1] -= f,
+        Face::South => max[2] += f,
+        Face::North => min[2] -= f,
+    }
+    let eps = 1.0e-6;
+    Aabb {
+        min: Point3::new(min[0] + eps, min[1] + eps, min[2] + eps),
+        max: Point3::new(max[0] - eps, max[1] - eps, max[2] - eps),
+    }
+}
+
+/// `Level.noCollision(entity, aabb)` : aucune boîte de collision de bloc
+/// n'intersecte l'AABB (mêmes bornes que la collision du joueur).
+fn shulker_aabb_collides(world: &World, aabb: &Aabb) -> bool {
+    let eps = 1.0e-6;
+    let min_x = (aabb.min.x - eps).floor() as i32;
+    let max_x = (aabb.max.x + eps).floor() as i32;
+    let min_y = (aabb.min.y - eps).floor() as i32;
+    let max_y = (aabb.max.y + eps).floor() as i32;
+    let min_z = (aabb.min.z - eps).floor() as i32;
+    let max_z = (aabb.max.z + eps).floor() as i32;
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                for b in crate::physics::collision::block_collision_boxes_for_state_at(
+                    world, x, y, z,
+                ) {
+                    let block_aabb = Aabb {
+                        min: Point3::new(
+                            x as f32 + b[0],
+                            y as f32 + b[1],
+                            z as f32 + b[2],
+                        ),
+                        max: Point3::new(
+                            x as f32 + b[3],
+                            y as f32 + b[4],
+                            z as f32 + b[5],
+                        ),
+                    };
+                    if aabb.intersects(&block_aabb) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `SnowLayerBlock.canSurvive` (SnowLayerBlock.java:72-81) : tags
+/// `snow_layer_cannot_survive_on` (ice, packed_ice, barrier) et
+/// `snow_layer_can_survive_on` (honey_block, soul_sand, mud), sinon face
+/// supérieure pleine du bloc dessous ou neige `layers=8`.
+fn snow_layer_can_survive(world: &World, x: i32, y: i32, z: i32) -> bool {
+    let below_state = world.get_state_world(x, y - 1, z);
+    let below_name = crate::minecraft_data::block_name(
+        crate::world::block::block_of_state(below_state),
+    );
+    if matches!(below_name, "ice" | "packed_ice" | "barrier") {
+        return false;
+    }
+    if matches!(below_name, "honey_block" | "soul_sand" | "mud") {
+        return true;
+    }
+    let boxes = crate::physics::collision::block_collision_boxes_for_state_at(
+        world,
+        x,
+        y - 1,
+        z,
+    );
+    crate::world::block_model::is_face_full(boxes, Face::Up)
+        || (below_name == "snow"
+            && crate::world::block::property(below_state, "layers") == Some("8"))
 }
 
 /// `ArmorMaterials.GOLD` : nom d'item d'armure en or (`ArmorItem.getMaterial`,
@@ -3563,6 +4006,7 @@ impl GoalRuntime<Goal> for MobGoalRuntime<'_> {
             holding_wheat,
             in_water,
             view,
+            difficulty,
             ..
         } = self;
         let world_read: &World = &**world;
@@ -3573,6 +4017,7 @@ impl GoalRuntime<Goal> for MobGoalRuntime<'_> {
             *player,
             *holding_wheat,
             *view,
+            *difficulty,
         )
     }
 
@@ -3584,6 +4029,7 @@ impl GoalRuntime<Goal> for MobGoalRuntime<'_> {
             holding_wheat,
             in_water,
             view,
+            difficulty,
             ..
         } = self;
         let world_read: &World = &**world;
@@ -3594,6 +4040,7 @@ impl GoalRuntime<Goal> for MobGoalRuntime<'_> {
             *player,
             *holding_wheat,
             *view,
+            *difficulty,
         )
     }
 
@@ -4144,6 +4591,18 @@ impl Mob {
                 )
             }
             TargetGoalKind::HurtBy(_) => {
+                // `Llama.LlamaHurtByTargetGoal.canContinueToUse`
+                // (Llama.java:478-488) : après un crachat, `didSpit` est remis
+                // à faux et le but s'arrête (la cible est effacée par
+                // `stop`).
+                if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama)
+                    && self.llama.as_ref().is_some_and(|l| l.did_spit)
+                {
+                    if let Some(l) = self.llama.as_mut() {
+                        l.did_spit = false;
+                    }
+                    return false;
+                }
                 let follow = ai::follow_range(self.kind) as f64;
                 self.target_goal_base_continue(
                     goal, true, follow, world, player, view, difficulty,
@@ -4476,9 +4935,17 @@ impl Mob {
             witch: (kind == MobKind::Witch).then(WitchState::default),
             ravager: (kind == MobKind::Ravager).then(RavagerState::default),
             iron_golem: (kind == MobKind::IronGolem).then(IronGolemState::default),
+            llama: matches!(kind, MobKind::Llama | MobKind::TraderLlama)
+                .then(LlamaState::default),
+            shulker: (kind == MobKind::Shulker).then(ShulkerState::default),
+            guardian: matches!(kind, MobKind::Guardian | MobKind::ElderGuardian)
+                .then(GuardianState::default),
             pending_summons: Vec::new(),
             pending_fangs: Vec::new(),
             pending_sounds: Vec::new(),
+            pending_sound_events: Vec::new(),
+            pending_player_poison_ticks: 0,
+            pending_elder_guardian_curse: false,
             pending_particles: Vec::new(),
             pending_wololo_target: None,
             stuck_speed_multiplier: Vector3::new(0.0, 0.0, 0.0),
@@ -4836,6 +5303,9 @@ impl Mob {
         } else if self.kind == MobKind::SnowGolem {
             // `SnowGolem.getStandingEyeHeight` (l. 127-129) : 1.7.
             SNOW_GOLEM_EYE_HEIGHT
+        } else if matches!(self.kind, MobKind::Guardian | MobKind::ElderGuardian) {
+            // `Guardian.getStandingEyeHeight` (l. 175-177) : `height × 0.5`.
+            self.height() * 0.5
         } else if self.kind == MobKind::PiglinBrute {
             PIGLIN_EYE_HEIGHT
         } else {
@@ -5574,6 +6044,17 @@ impl Mob {
                 _ => {}
             }
         }
+        // `Shulker.hurt` (l. 402-404) : sous 50 % de PV, 1 chance sur 4 de
+        // `teleportSomewhere()` — différé au tick suivant (le `hurt` n'a pas
+        // accès au monde), écart documenté.
+        if self.kind == MobKind::Shulker
+            && self.health < self.max_health() * 0.5
+            && rand_int(&mut self.rng, 4) == 0
+        {
+            if let Some(st) = self.shulker.as_mut() {
+                st.pending_teleport = true;
+            }
+        }
         true
     }
 
@@ -5630,6 +6111,39 @@ impl Mob {
     /// tente 64 téléportations (`EnderMan.hurt`, EnderMan.java:348-352).
     pub fn hurt_from_projectile(&mut self, amount: f32) -> bool {
         self.hurt_kind_sourced(amount, DamageKind::Projectile, None, None, false)
+    }
+
+    /// Dégâts d'une flèche/`AbstractArrow` (flèche, flèche spectrale, trident) :
+    /// `Shulker.hurt` (l. 396-400) renvoie faux sur un shulker fermé
+    /// (`isClosed()`, `getRawPeekAmount() == 0`) quand l'entité directe est un
+    /// `AbstractArrow` ; sinon blessure projectile ordinaire.
+    pub fn hurt_from_arrow(&mut self, amount: f32) -> bool {
+        if self.kind == MobKind::Shulker && self.is_shulker_closed() {
+            return false;
+        }
+        self.hurt_from_projectile(amount)
+    }
+
+    /// Dégâts d'un projectile de shulker (`ShulkerBullet`) : même blessure
+    /// qu'un projectile, mais `Shulker.hurt` (l. 405-410) déclenche
+    /// `hitByShulkerBullet()` (téléportation + duplication) si le shulker
+    /// n'a pas choisi la téléportation aléatoire « sous 50 % PV ».
+    pub fn hurt_from_shulker_bullet(&mut self, amount: f32) -> bool {
+        let applied = self.hurt_kind_sourced(
+            amount,
+            DamageKind::Projectile,
+            Some(MobKind::Shulker),
+            None,
+            false,
+        );
+        if applied && self.kind == MobKind::Shulker {
+            if let Some(st) = self.shulker.as_mut() {
+                if !st.pending_teleport {
+                    st.pending_hit_by_bullet = true;
+                }
+            }
+        }
+        applied
     }
 
     /// Dégâts d'un projectile d'un mob identifié (flèche de squelette/stray) :
@@ -6063,6 +6577,33 @@ impl Mob {
         if self.age_ticks % 5 == 0 {
             self.update_control_flags();
         }
+        // `ElderGuardian.customServerAiStep` (ElderGuardian.java:60-68) :
+        // `(tickCount + getId()) % 1200 == 0` → `DIG_SLOWDOWN` 6000 ticks
+        // amplificateur 2 aux joueurs à ≤ 50 blocs (l'app filtre survie/
+        // aventure et applique l'effet, seule détentrice de `PlayerHealth`).
+        if self.kind == MobKind::ElderGuardian
+            && self
+                .age_ticks
+                .wrapping_add(self.entity_id)
+                .rem_euclid(ELDER_GUARDIAN_EFFECT_INTERVAL)
+                == 0
+        {
+            if let Some(p) = player {
+                let dx = p.position.x - self.position.x;
+                let dy = p.position.y - self.position.y;
+                let dz = p.position.z - self.position.z;
+                if dx * dx + dy * dy + dz * dz
+                    < ELDER_GUARDIAN_EFFECT_RADIUS * ELDER_GUARDIAN_EFFECT_RADIUS
+                {
+                    self.pending_elder_guardian_curse = true;
+                }
+            }
+        }
+        // `Shulker.tick` (l. 184-197) + blessures différées (téléportation,
+        // duplication) : état serveur avant les buts.
+        if self.kind == MobKind::Shulker {
+            self.shulker_tick_state(world, view);
+        }
         // Phantom : `Brain` de vol dédié (`Phantom.java`), hors sélecteur
         // générique (le mob vole, sans gravité).
         if self.kind == MobKind::Phantom {
@@ -6238,7 +6779,21 @@ impl Mob {
         {
             damage = None;
         }
+        // `Shulker.getDeltaMovement()` vaut `Vec3.ZERO` et `setDeltaMovement`
+        // est un no-op (Shulker.java:281-287) : pas de physique/gravité, la
+        // position reste au centre du bloc de rattachement.
+        if self.kind == MobKind::Shulker {
+            self.velocity = Vector3::new(0.0, 0.0, 0.0);
+            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            self.update_head(player);
+            return damage;
+        }
         self.apply_physics(world, in_water);
+        // `SnowGolem.aiStep` (l. 84-116) : fonte en biome chaud + traînée de
+        // neige (`mobGriefing`) après le déplacement du tick.
+        if self.kind == MobKind::SnowGolem {
+            self.snow_golem_ai_step(world);
+        }
         self.update_head(player);
         damage
     }
@@ -6259,9 +6814,16 @@ impl Mob {
         std::mem::take(&mut self.pending_fangs)
     }
 
-    /// Sons `entity.*` du tick (sorts, charge du Vex, potions, Ravager).
+    /// Sons `entity.*` du tick (sorts, charge du Vex, potions, Ravager) —
+    /// vue historique en noms seuls ; inclut les événements avec pitch/volume.
     pub fn take_pending_sounds(&mut self) -> Vec<&'static str> {
-        std::mem::take(&mut self.pending_sounds)
+        let mut out = std::mem::take(&mut self.pending_sounds);
+        out.extend(
+            std::mem::take(&mut self.pending_sound_events)
+                .into_iter()
+                .map(|event| event.name),
+        );
+        out
     }
 
     /// Particules du tick (sorts, sorcière, rugissement).
@@ -6284,6 +6846,52 @@ impl Mob {
     /// `entity.bee.pollinate`, `entity.creeper.primed`…).
     pub fn take_pending_mob_sounds(&mut self) -> Vec<(&'static str, f32)> {
         std::mem::take(&mut self.pending_mob_sounds)
+    }
+
+    /// Tous les sons du tick avec volume/pitch (file historique
+    /// `pending_sounds` → volume 1 / pitch 1, plus les événements sonores
+    /// détaillés). Consommé par `app::mobs::update_mobs`.
+    pub fn take_sound_events(&mut self) -> Vec<MobSoundEvent> {
+        let mut out: Vec<MobSoundEvent> = std::mem::take(&mut self.pending_sounds)
+            .into_iter()
+            .map(|name| MobSoundEvent {
+                name,
+                volume: 1.0,
+                pitch: 1.0,
+            })
+            .collect();
+        out.extend(std::mem::take(&mut self.pending_sound_events));
+        out
+    }
+
+    /// Pousse un son avec volume/pitch Vanilla (`Level.playSound`).
+    pub(crate) fn push_sound_event(&mut self, name: &'static str, volume: f32, pitch: f32) {
+        self.pending_sound_events.push(MobSoundEvent {
+            name,
+            volume,
+            pitch,
+        });
+    }
+
+    /// Poison d'araignée des cavernes à appliquer au joueur (ticks), consommé
+    /// par l'app.
+    pub fn take_pending_player_poison_ticks(&mut self) -> Option<i32> {
+        let ticks = std::mem::take(&mut self.pending_player_poison_ticks);
+        (ticks > 0).then_some(ticks)
+    }
+
+    /// `ElderGuardian.customServerAiStep` : le joueur est dans le rayon de 50
+    /// blocs au tick d'effet, l'app applique `DIG_SLOWDOWN` (survie/aventure).
+    pub fn take_pending_elder_guardian_curse(&mut self) -> bool {
+        std::mem::take(&mut self.pending_elder_guardian_curse)
+    }
+
+    /// Clone de shulker demandé par `hitByShulkerBullet` (position d'origine),
+    /// à faire apparaître par l'app.
+    pub fn take_pending_shulker_clone(&mut self) -> Option<Vector3<f32>> {
+        self.shulker
+            .as_mut()
+            .and_then(|state| state.pending_clone.take())
     }
 
     /// `Creeper.thunderHit` (Creeper.java:197-200) : la foudre charge le
@@ -7789,6 +8397,7 @@ impl Mob {
                         target: index,
                         damage,
                         knockback,
+                        poison_ticks: 0,
                     });
                 }
             }
@@ -8079,6 +8688,7 @@ impl Mob {
                             target: index,
                             damage,
                             knockback,
+                            poison_ticks: 0,
                         });
                     }
                 }
@@ -8512,6 +9122,7 @@ impl Mob {
                             target: index,
                             damage,
                             knockback: target_vel,
+                            poison_ticks: 0,
                         });
                     }
                 }
@@ -9304,6 +9915,7 @@ impl Mob {
                     target: target.index,
                     damage: self.modified_attack_damage(PIGLIN_ATTACK_DAMAGE),
                     knockback,
+                    poison_ticks: 0,
                 });
             }
             return;
@@ -11110,9 +11722,12 @@ impl Mob {
             WITCH_POTION_INACCURACY,
             &mut rng,
         );
+        // `Witch.performRangedAttack` (l. 218) :
+        // `playSound(WITCH_THROW, 1.0F, 0.8F + random.nextFloat() * 0.4F)`.
+        let pitch = 0.8 + rand01(&mut rng) * 0.4;
         self.rng = rng;
         self.ai.pending_projectile = Some(p);
-        self.pending_sounds.push("entity.witch.throw");
+        self.push_sound_event("entity.witch.throw", 1.0, pitch);
     }
 
     /// `Witch.aiStep` (l. 114-125) : applique les effets de la potion bue.
@@ -11387,6 +12002,7 @@ impl Mob {
         self.ai.ranged.charging = false;
         self.ai.ranged.charge_ticks = 0;
         self.ai.ranged.strafing_time = -1;
+        self.ai.ranged.look_target = None;
     }
 
     /// `RangedAttackGoal.tick` (l. 91-93) : `attackTime` initial du premier
@@ -11421,7 +12037,11 @@ impl Mob {
     ///     (`ai.snow_golem_target`, `Enemy` le plus proche visible) ;
     ///   - **noyé** (`Drowned.java:72` : `DrownedTridentAttackGoal`, `(1.0, 40,
     ///     10.0F)` conditionné à un trident en main) →
-    ///     `Projectile::trident_from_mob` sur le joueur.
+    ///     `Projectile::trident_from_mob` sur le joueur ;
+    ///   - **lama** (`Llama.java:121` : `RangedAttackGoal(1.25, 40, 20.0F)`) →
+    ///     `Projectile::llama_spit_from_mob_at` sur la cible `ai.target`
+    ///     (joueur en riposte ou loup non apprivoisé `LlamaAttackWolfGoal`),
+    ///     son `entity.llama.spit` pitch `1 + (rand − rand) × 0.2`, `didSpit`.
     ///
     /// `seeTime` suit la ligne de vue (`hasLineOfSight`), la navigation
     /// s'arrête dès `d² ≤ radius² && seeTime >= 5`, sinon poursuite à
@@ -11439,74 +12059,112 @@ impl Mob {
         difficulty: i32,
         view: &EntityView,
     ) -> bool {
-        let (speed_mod, interval_min, interval_max, radius, target_pos, target_eye_y) =
-            match self.kind {
-                MobKind::SnowGolem => {
-                    // Cible active du `targetSelector` (mob), sinon champ de
-                    // compatibilité `snow_golem_target` (passe `assign_*`).
-                    if let Some(t) = self
-                        .ai
-                        .target
-                        .and_then(|id| view.find(id))
-                        .filter(|t| t.alive && !t.is_player())
-                    {
-                        (
-                            SNOW_GOLEM_RANGED_SPEED,
-                            SNOW_GOLEM_ATTACK_INTERVAL,
-                            SNOW_GOLEM_ATTACK_INTERVAL,
-                            SNOW_GOLEM_ATTACK_RADIUS,
-                            t.position,
-                            t.eye_position().y,
-                        )
-                    } else {
-                        let Some(t) = self.ai.snow_golem_target else {
-                            self.stop_ranged_attack();
-                            return false;
-                        };
-                        (
-                            SNOW_GOLEM_RANGED_SPEED,
-                            SNOW_GOLEM_ATTACK_INTERVAL,
-                            SNOW_GOLEM_ATTACK_INTERVAL,
-                            SNOW_GOLEM_ATTACK_RADIUS,
-                            t.position,
-                            t.position.y + t.eye_height,
-                        )
-                    }
-                }
-                MobKind::Drowned => {
-                    let armed = self.holds_trident();
-                    if !armed {
-                        self.stop_ranged_attack();
-                        return false;
-                    }
-                    // Écart documenté : `Projectile::trident_from_mob` n'accepte
-                    // qu'une cible `PlayerPhysics` (fichier hors périmètre) ;
-                    // une cible mob est laissée à la mêlée.
-                    if self.ai.target.is_some_and(|id| !id.is_player()) {
-                        self.stop_ranged_attack();
-                        return false;
-                    }
-                    let Some(p) = player else {
+        let (
+            speed_mod,
+            interval_min,
+            interval_max,
+            radius,
+            target_pos,
+            target_eye_y,
+            target_height,
+        ) = match self.kind {
+            MobKind::SnowGolem => {
+                // Cible active du `targetSelector` (mob), sinon champ de
+                // compatibilité `snow_golem_target` (passe `assign_*`).
+                if let Some(t) = self
+                    .ai
+                    .target
+                    .and_then(|id| view.find(id))
+                    .filter(|t| t.alive && !t.is_player())
+                {
+                    (
+                        SNOW_GOLEM_RANGED_SPEED,
+                        SNOW_GOLEM_ATTACK_INTERVAL,
+                        SNOW_GOLEM_ATTACK_INTERVAL,
+                        SNOW_GOLEM_ATTACK_RADIUS,
+                        t.position,
+                        t.eye_position().y,
+                        t.height,
+                    )
+                } else {
+                    let Some(t) = self.ai.snow_golem_target else {
                         self.stop_ranged_attack();
                         return false;
                     };
-                    if self.distance_to_player(p) > ai::follow_range(self.kind) {
-                        self.stop_ranged_attack();
-                        return false;
-                    }
-                    let pos = Vector3::new(p.position.x, p.position.y, p.position.z);
                     (
-                        DROWNED_RANGED_SPEED,
-                        DROWNED_ATTACK_INTERVAL,
-                        DROWNED_ATTACK_INTERVAL,
-                        DROWNED_ATTACK_RADIUS,
-                        pos,
-                        pos.y + p.eye_height(),
+                        SNOW_GOLEM_RANGED_SPEED,
+                        SNOW_GOLEM_ATTACK_INTERVAL,
+                        SNOW_GOLEM_ATTACK_INTERVAL,
+                        SNOW_GOLEM_ATTACK_RADIUS,
+                        t.position,
+                        t.position.y + t.eye_height,
+                        t.eye_height,
                     )
                 }
-                _ => return false,
-            };
+            }
+            MobKind::Drowned => {
+                let armed = self.holds_trident();
+                if !armed {
+                    self.stop_ranged_attack();
+                    return false;
+                }
+                // Écart documenté : `Projectile::trident_from_mob` n'accepte
+                // qu'une cible `PlayerPhysics` ; une cible mob est laissée à
+                // la mêlée.
+                if self.ai.target.is_some_and(|id| !id.is_player()) {
+                    self.stop_ranged_attack();
+                    return false;
+                }
+                let Some(p) = player else {
+                    self.stop_ranged_attack();
+                    return false;
+                };
+                if self.distance_to_player(p) > ai::follow_range(self.kind) {
+                    self.stop_ranged_attack();
+                    return false;
+                }
+                let pos = Vector3::new(p.position.x, p.position.y, p.position.z);
+                (
+                    DROWNED_RANGED_SPEED,
+                    DROWNED_ATTACK_INTERVAL,
+                    DROWNED_ATTACK_INTERVAL,
+                    DROWNED_ATTACK_RADIUS,
+                    pos,
+                    pos.y + p.eye_height(),
+                    p.player_height(),
+                )
+            }
+            MobKind::Llama | MobKind::TraderLlama => {
+                // `RangedAttackGoal.canUse` : cible vivante (`ai.target`).
+                let Some(t) = self
+                    .ai
+                    .target
+                    .and_then(|id| view.find(id))
+                    .filter(|t| t.alive)
+                else {
+                    self.stop_ranged_attack();
+                    return false;
+                };
+                if self.ai.target.is_some_and(|id| id.is_player())
+                    && player.is_none()
+                {
+                    self.stop_ranged_attack();
+                    return false;
+                }
+                (
+                    LLAMA_RANGED_SPEED,
+                    LLAMA_ATTACK_INTERVAL,
+                    LLAMA_ATTACK_INTERVAL,
+                    LLAMA_ATTACK_RADIUS,
+                    t.position,
+                    t.eye_position().y,
+                    t.height,
+                )
+            }
+            _ => return false,
+        };
         let target_eye = Vector3::new(target_pos.x, target_eye_y, target_pos.z);
+        self.ai.ranged.look_target = Some(target_eye);
         let d2 = (target_pos - self.position).magnitude2();
         let los = behaviors::has_line_of_sight(world, self.eye_position(), target_eye);
         let mut see_time = self.ai.ranged.see_time;
@@ -11535,6 +12193,8 @@ impl Mob {
                 let mut fired = match self.kind {
                     MobKind::SnowGolem => {
                         let mut rng = self.rng;
+                        let r1 = rand01(&mut rng);
+                        let pitch = 0.4 / (r1 * 0.4 + 0.8);
                         let p = Projectile::snowball_from_mob_at(
                             self,
                             target_pos,
@@ -11542,22 +12202,47 @@ impl Mob {
                             &mut rng,
                         );
                         self.rng = rng;
+                        self.push_sound_event("entity.snow_golem.shoot", 1.0, pitch);
                         p
                     }
                     MobKind::Drowned => {
                         let p_target = player.expect("cible joueur requise pour le noyé");
                         let mut rng = self.rng;
+                        let r1 = rand01(&mut rng);
+                        let pitch = 1.0 / (r1 * 0.4 + 0.8);
                         let p = Projectile::trident_from_mob(self, p_target, difficulty, &mut rng);
                         self.rng = rng;
+                        self.push_sound_event("entity.drowned.shoot", 1.0, pitch);
+                        p
+                    }
+                    MobKind::Llama | MobKind::TraderLlama => {
+                        let mut rng = self.rng;
+                        let mut p = Projectile::llama_spit_from_mob_at(
+                            self,
+                            target_pos,
+                            target_height,
+                            &mut rng,
+                        );
+                        // `Llama.spit` : `1.0F + (rand − rand) × 0.2F`.
+                        let r1 = rand01(&mut rng);
+                        let r2 = rand01(&mut rng);
+                        let pitch = 1.0 + (r1 - r2) * 0.2;
+                        self.rng = rng;
+                        p.owner_index = view
+                            .entities()
+                            .iter()
+                            .find(|e| e.id == EntityId::mob(self.uid))
+                            .and_then(|e| e.index);
+                        self.push_sound_event("entity.llama.spit", 1.0, pitch);
+                        if let Some(llama) = self.llama.as_mut() {
+                            llama.did_spit = true;
+                        }
                         p
                     }
                     _ => unreachable!(),
                 };
                 if self.kind == MobKind::SnowGolem {
                     fired.owner_index = self.ai.self_index;
-                    self.pending_sounds.push("entity.snow_golem.shoot");
-                } else {
-                    self.pending_sounds.push("entity.drowned.shoot");
                 }
                 self.ai.pending_projectile = Some(fired);
                 attack_time =
@@ -11572,6 +12257,488 @@ impl Mob {
         self.ai.ranged.attack_time = attack_time;
         self.ai.ranged.engaged = true;
         true
+    }
+
+    // ── Shulker (`Shulker.java`) ────────────────────────────────────────────
+
+    /// `Shulker.isClosed()` : `getRawPeekAmount() == 0`.
+    pub fn is_shulker_closed(&self) -> bool {
+        self.shulker.as_ref().is_some_and(|s| s.raw_peek == 0)
+    }
+
+    /// `Shulker.setRawPeekAmount(int)` (l. 460-476) : met à jour le pic brut
+    /// et joue `entity.shulker.open` (valeur ≠ 0) ou `entity.shulker.close`
+    /// (valeur 0), volume 1, pitch 1.
+    fn set_shulker_raw_peek(&mut self, amount: i32) {
+        let Some(st) = self.shulker.as_mut() else {
+            return;
+        };
+        st.raw_peek = amount.clamp(0, 100);
+        if amount == 0 {
+            self.pending_sounds.push("entity.shulker.close");
+        } else {
+            self.pending_sounds.push("entity.shulker.open");
+        }
+    }
+
+    /// Tick d'état du shulker (`Shulker.tick` l. 184-197 + `Shulker.hurt`
+    /// différé : téléportation/duplication). Appelé avant les sélecteurs.
+    fn shulker_tick_state(&mut self, world: &World, view: Option<&EntityView>) {
+        if self.kind != MobKind::Shulker || self.is_dead() {
+            return;
+        }
+        let (pending_teleport, pending_bullet) = self
+            .shulker
+            .as_ref()
+            .map(|s| (s.pending_teleport, s.pending_hit_by_bullet))
+            .unwrap_or((false, false));
+        if let Some(st) = self.shulker.as_mut() {
+            st.pending_teleport = false;
+            st.pending_hit_by_bullet = false;
+        }
+        if pending_teleport {
+            let _ = self.shulker_teleport_somewhere(world);
+        } else if pending_bullet {
+            self.shulker_hit_by_bullet(world, view);
+        }
+        // `Shulker.tick` (l. 184-197) : ancrage (`canStayAt`) puis
+        // `findNewAttachment()` (face adjacente ou téléportation).
+        let bp = (
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        let face = self
+            .shulker
+            .as_ref()
+            .map(|s| s.attach_face)
+            .unwrap_or(Face::Down);
+        if !self.shulker_can_stay_at_pos(world, bp, face) {
+            if let Some(new_face) = self.shulker_find_attachable_surface(world, bp) {
+                if let Some(st) = self.shulker.as_mut() {
+                    st.attach_face = new_face;
+                }
+            } else {
+                let _ = self.shulker_teleport_somewhere(world);
+            }
+        }
+        // `Shulker.updatePeekAmount` (l. 219-235) : animation lissée ±0,05
+        // vers `rawPeekAmount × 0,01`.
+        if let Some(st) = self.shulker.as_mut() {
+            st.current_peek_old = st.current_peek;
+            let target = st.raw_peek as f32 * 0.01;
+            if st.current_peek > target {
+                st.current_peek = (st.current_peek - 0.05).max(target).min(1.0);
+            } else if st.current_peek < target {
+                st.current_peek = (st.current_peek + 0.05).min(target).max(0.0);
+            }
+        }
+    }
+
+    /// `ShulkerAttackGoal.tick` (Shulker.java:556-576) : décrémente
+    /// `attackTime`, vise la cible (`lookAt(180,180)`) ; à `d² < 400` et
+    /// `attackTime <= 0` tire un projectile de shulker et remet
+    /// `attackTime = 20 + rand(10) × 20 / 2` ; à `d² ≥ 400` efface la cible.
+    /// Seule la cible joueur porte un projectile (`shulker_bullet_from_mob`).
+    fn tick_shulker_attack(
+        &mut self,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        difficulty: i32,
+        view: &EntityView,
+    ) -> Option<f32> {
+        if difficulty == 0 {
+            return None;
+        }
+        let Some(target_id) = self.ai.target else {
+            return None;
+        };
+        if let Some(st) = self.shulker.as_mut() {
+            st.attack_time -= 1;
+        }
+        let Some(target) = view.find(target_id).cloned() else {
+            return None;
+        };
+        if let Some(st) = self.shulker.as_mut() {
+            st.look_target = Some(target.eye_position());
+        }
+        let d2 = (target.position - self.position).magnitude2();
+        if d2 < SHULKER_ATTACK_RANGE_SQ {
+            let fire = self
+                .shulker
+                .as_ref()
+                .is_some_and(|st| st.attack_time <= 0);
+            if fire {
+                let next = SHULKER_ATTACK_COOLDOWN_BASE
+                    + rand_int(&mut self.rng, SHULKER_ATTACK_COOLDOWN_RAND as u32) as i32
+                        * 20
+                        / 2;
+                if let Some(st) = self.shulker.as_mut() {
+                    st.attack_time = next;
+                }
+                if target.is_player() {
+                    if let Some(p) = player {
+                        let face = self
+                            .shulker
+                            .as_ref()
+                            .map(|st| st.attach_face)
+                            .unwrap_or(Face::Down);
+                        let axis = shulker_face_axis(face);
+                        let mut rng = self.rng;
+                        let proj = projectile::Projectile::shulker_bullet_from_mob(
+                            world, self, p, axis, &mut rng,
+                        );
+                        // `ShulkerAttackGoal.tick` (l. 565) :
+                        // `playSound(SHULKER_SHOOT, 2.0F, (rand−rand)×0.2+1)`.
+                        let r1 = rand01(&mut rng);
+                        let r2 = rand01(&mut rng);
+                        let pitch = (r1 - r2) * 0.2 + 1.0;
+                        self.rng = rng;
+                        self.push_sound_event(
+                            "entity.shulker.shoot",
+                            SHULKER_SHOOT_VOLUME,
+                            pitch,
+                        );
+                        self.ai.pending_projectile = Some(proj);
+                    }
+                }
+            }
+        } else {
+            // `Shulker.this.setTarget((LivingEntity)null)`.
+            self.ai.target = None;
+        }
+        None
+    }
+
+    /// `Shulker.canStayAt(blockPos, face)` (l. 313-323) : position non
+    /// bloquée, support plein sur la face opposée, pas de collision pour
+    /// l'AABB `getProgressAabb(opposite, 1.0)`.
+    fn shulker_can_stay_at(&self, world: &World) -> bool {
+        let bp = (
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        let face = self
+            .shulker
+            .as_ref()
+            .map(|s| s.attach_face)
+            .unwrap_or(Face::Down);
+        self.shulker_can_stay_at_pos(world, bp, face)
+    }
+
+    fn shulker_can_stay_at_pos(
+        &self,
+        world: &World,
+        pos: (i32, i32, i32),
+        face: Face,
+    ) -> bool {
+        let own = (
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        if shulker_position_blocked(world, pos, own) {
+            return false;
+        }
+        let opposite = face_opposite(face);
+        let n = face.normal();
+        let support = (pos.0 + n.0, pos.1 + n.1, pos.2 + n.2);
+        if !shulker_loaded_can_stand_on_face(world, support, opposite) {
+            return false;
+        }
+        let aabb = shulker_progress_aabb(opposite, 1.0, pos);
+        !shulker_aabb_collides(world, &aabb)
+    }
+
+    /// `Shulker.findAttachableSurface` (l. 302-311) : `Direction.values()`
+    /// (DOWN, UP, NORTH, SOUTH, WEST, EAST) où `canStayAt` est vrai.
+    fn shulker_find_attachable_surface(
+        &self,
+        world: &World,
+        pos: (i32, i32, i32),
+    ) -> Option<Face> {
+        [
+            Face::Down,
+            Face::Up,
+            Face::North,
+            Face::South,
+            Face::West,
+            Face::East,
+        ]
+        .into_iter()
+        .find(|face| self.shulker_can_stay_at_pos(world, pos, *face))
+    }
+
+    /// `Shulker.teleportSomewhere` (l. 349-380) : 5 candidats dans ±8 blocs
+    /// (vide, au-dessus du `minBuildHeight`, sans collision, support
+    /// adjacent), son `entity.shulker.teleport`, position centrée, pic 0,
+    /// cible effacée. Écart : la bordure du monde n'est pas vérifiée (le
+    /// moteur n'a pas de bordure Vanilla équivalente dans ce contexte).
+    fn shulker_teleport_somewhere(&mut self, world: &World) -> bool {
+        if self.is_dead() {
+            return false;
+        }
+        let origin = (
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        for _ in 0..5 {
+            let candidate = (
+                origin.0 + rand_int(&mut self.rng, 17) as i32 - 8,
+                origin.1 + rand_int(&mut self.rng, 17) as i32 - 8,
+                origin.2 + rand_int(&mut self.rng, 17) as i32 - 8,
+            );
+            if world.dimension.to_vanilla_y(candidate.1) <= world.dimension.min_y() {
+                continue;
+            }
+            if !crate::world::block::is_air_state(
+                world.get_state_world(candidate.0, candidate.1, candidate.2),
+            ) {
+                continue;
+            }
+            let cube = Aabb {
+                min: Point3::new(
+                    candidate.0 as f32 + 1.0e-6,
+                    candidate.1 as f32 + 1.0e-6,
+                    candidate.2 as f32 + 1.0e-6,
+                ),
+                max: Point3::new(
+                    candidate.0 as f32 + 1.0 - 1.0e-6,
+                    candidate.1 as f32 + 1.0 - 1.0e-6,
+                    candidate.2 as f32 + 1.0 - 1.0e-6,
+                ),
+            };
+            if shulker_aabb_collides(world, &cube) {
+                continue;
+            }
+            let Some(face) = self.shulker_find_attachable_surface(world, candidate) else {
+                continue;
+            };
+            if let Some(st) = self.shulker.as_mut() {
+                st.attach_face = face;
+                st.raw_peek = 0;
+                st.current_peek = 0.0;
+                st.current_peek_old = 0.0;
+                st.look_target = None;
+            }
+            self.ai.riding = None;
+            self.push_sound_event("entity.shulker.teleport", 1.0, 1.0);
+            self.position = Vector3::new(
+                candidate.0 as f32 + 0.5,
+                candidate.1 as f32,
+                candidate.2 as f32 + 0.5,
+            );
+            self.ai.target = None;
+            return true;
+        }
+        false
+    }
+
+    /// `Shulker.hitByShulkerBullet` (l. 417-431) : si le shulker est ouvert et
+    /// se téléporte, compte les shulkers vivants dans l'AABB gonflée de 8
+    /// blocs ; `f = (i − 1) / 5` ; si `rand >= f`, un clone naît à l'ancienne
+    /// position (`pending_clone` consommé par l'app).
+    fn shulker_hit_by_bullet(&mut self, world: &World, view: Option<&EntityView>) {
+        if self.is_shulker_closed() {
+            return;
+        }
+        let old_pos = self.position;
+        if !self.shulker_teleport_somewhere(world) {
+            return;
+        }
+        let self_id = EntityId::mob(self.uid);
+        let width = self.width();
+        let height = self.height();
+        let min = Vector3::new(old_pos.x - width * 0.5 - 8.0, old_pos.y - 8.0, old_pos.z - width * 0.5 - 8.0);
+        let max = Vector3::new(
+            old_pos.x + width * 0.5 + 8.0,
+            old_pos.y + height + 8.0,
+            old_pos.z + width * 0.5 + 8.0,
+        );
+        let inside = |p: Vector3<f32>| {
+            p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y && p.z >= min.z && p.z <= max.z
+        };
+        let mut count = match view {
+            Some(v) => v
+                .entities()
+                .iter()
+                .filter(|e| {
+                    e.id != self_id
+                        && e.alive
+                        && e.kind == Some(MobKind::Shulker)
+                        && inside(e.position)
+                })
+                .count(),
+            None => 0,
+        };
+        // L'entité téléportée reste comptée si sa nouvelle position tombe
+        // encore dans l'ancienne boîte (getEntities inclut `this`).
+        if inside(self.position) {
+            count += 1;
+        }
+        let f = (count as f32 - 1.0) / 5.0;
+        if !(rand01(&mut self.rng) < f) {
+            if let Some(st) = self.shulker.as_mut() {
+                st.pending_clone = Some(old_pos);
+            }
+        }
+    }
+
+    // ── Gardien (`Guardian.java` / `ElderGuardian.java`) ────────────────────
+
+    /// `Guardian.getAttackDuration()` : 80 gardien, 60 ancien.
+    pub fn guardian_attack_duration(&self) -> i32 {
+        if self.kind == MobKind::ElderGuardian {
+            ELDER_GUARDIAN_ATTACK_DURATION
+        } else {
+            GUARDIAN_ATTACK_DURATION
+        }
+    }
+
+    /// `GuardianAttackGoal.tick` (Guardian.java:375-411) : navigation
+    /// arrêtée, regard sur la cible, perte de cible sans ligne de vue,
+    /// `++attackTime`, cible active + son à 0, dégâts à la durée.
+    fn tick_guardian(
+        &mut self,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        difficulty: i32,
+        view: &EntityView,
+    ) -> Option<f32> {
+        let Some(mut st) = self.guardian else {
+            return None;
+        };
+        let Some(target_id) = self.ai.target else {
+            self.guardian = Some(st);
+            return None;
+        };
+        let Some(target) = view.find(target_id).cloned() else {
+            self.guardian = Some(st);
+            return None;
+        };
+        self.ai.nav.stop();
+        st.look_target = Some(target.eye_position());
+        if !behaviors::has_line_of_sight(
+            world,
+            self.eye_position(),
+            target.eye_position(),
+        ) {
+            self.ai.target = None;
+            self.guardian = Some(st);
+            return None;
+        }
+        st.attack_time += 1;
+        let duration = self.guardian_attack_duration();
+        let mut damage = None;
+        if st.attack_time == 0 {
+            // `setActiveAttackTarget(id)` + `broadcastEntityEvent(21)`.
+            st.active_target = Some(target_id);
+            st.client_attack_time = 0;
+            // `GuardianAttackSoundInstance` (boucle cliente volume/pitch
+            // dynamiques) : le moteur émet un son ponctuel à l'événement 21
+            // avec le pitch initial 0.7 (`PITCH_MIN`), volume 1.0.
+            self.push_sound_event("entity.guardian.attack", 1.0, 0.7);
+        } else if st.attack_time >= duration {
+            let elder = self.kind == MobKind::ElderGuardian;
+            let indirect = guardian_indirect_magic_damage(elder, difficulty);
+            let mob_attack = guardian_mob_attack_damage(elder);
+            if target.is_player() {
+                if let Some(p) = player {
+                    self.ai.pending_knockback = Some(projectile::knockback_velocity(
+                        p.velocity,
+                        p.on_ground,
+                        0.4,
+                        self.position.x - p.position.x,
+                        self.position.z - p.position.z,
+                    ));
+                }
+                // Les deux appels `hurt(indirectMagic, f)` puis
+                // `hurt(mobAttack, ATTACK_DAMAGE)` ont lieu dans le même
+                // tick : `LivingEntity.hurt` (invulnerableTime > 10) ne
+                // laisse passer que `max(f, ATTACK_DAMAGE)` = ATTACK_DAMAGE
+                // (6/8 > 1/3/3/5). Le canal `Mob::tick -> f32` ne porte
+                // qu'un montant, on retourne donc le net Vanilla.
+                damage = Some(indirect.max(mob_attack));
+            } else if let Some(index) = target.index {
+                // Cible monstre (Squid/Axolotl) : un seul coup `mobAttack`
+                // (net Vanilla sans armure) via `pending_mob_attack`, appliqué
+                // par l'app après la boucle.
+                let knockback = projectile::knockback_velocity(
+                    target.velocity,
+                    target.on_ground,
+                    0.4,
+                    self.position.x - target.position.x,
+                    self.position.z - target.position.z,
+                );
+                self.ai.pending_mob_attack = Some(MobAttack {
+                    target: index,
+                    damage: mob_attack,
+                    knockback,
+                    poison_ticks: 0,
+                });
+            }
+            st.active_target = Some(target_id);
+            st.client_attack_time = duration;
+            self.ai.target = None;
+            // `setTarget(null)` : le but s'arrête au prochain cleanup.
+            self.guardian = Some(st);
+            return damage;
+        }
+        if st.active_target.is_some() && st.attack_time > 0 {
+            st.client_attack_time = st.attack_time.min(duration);
+        }
+        self.guardian = Some(st);
+        damage
+    }
+
+    // ── Golem de neige — `SnowGolem.aiStep` ─────────────────────────────────
+
+    /// `SnowGolem.aiStep` (l. 84-116), côté serveur :
+    ///   - biome `#minecraft:snow_golem_melts` → `hurt(onFire, 1.0F)` ;
+    ///   - `mobGriefing` → 4 tentatives de poser la couche de neige par
+    ///     défaut sur un bloc d'air aux coins ±0,25 (`canSurvive` :
+    ///     `SNOW_LAYER_CANNOT_SURVIVE_ON`/`CAN_SURVIVE_ON` puis face pleine
+    ///     supérieure ou neige `layers=8`).
+    fn snow_golem_ai_step(&mut self, world: &mut World) {
+        if self.kind != MobKind::SnowGolem || !self.is_alive() {
+            return;
+        }
+        let x = self.position.x.floor() as i32;
+        let y = self.position.y.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        if let Some(biome) =
+            crate::world::block::environment::biome_at(world, (x, y, z))
+        {
+            if SNOW_GOLEM_MELTS_BIOMES.contains(&biome.key)
+                && !self.has_effect(crate::entity::health::FIRE_RESISTANCE_EFFECT)
+            {
+                // `hurt(damageSources().onFire(), 1.0F)` : la Résistance au feu
+                // annule les dégâts (`LivingEntity.hurt`, source IS_FIRE).
+                self.hurt_kind(SNOW_GOLEM_MELT_DAMAGE, DamageKind::Generic);
+            }
+        }
+        if !self.mob_griefing || !self.is_alive() {
+            return;
+        }
+        let Some(snow) = crate::minecraft_data::id_by_name("snow") else {
+            return;
+        };
+        let snow_state = crate::world::block::default_state(snow);
+        for i in 0..4 {
+            let ox = ((i % 2) * 2 - 1) as f32 * SNOW_GOLEM_SNOW_TRAIL_OFFSET;
+            let oz = ((i / 2 % 2) * 2 - 1) as f32 * SNOW_GOLEM_SNOW_TRAIL_OFFSET;
+            let tx = (self.position.x + ox).floor() as i32;
+            let ty = self.position.y.floor() as i32;
+            let tz = (self.position.z + oz).floor() as i32;
+            if !crate::world::block::is_air_state(world.get_state_world(tx, ty, tz)) {
+                continue;
+            }
+            if snow_layer_can_survive(world, tx, ty, tz) {
+                world.set_state_world(tx, ty, tz, snow_state);
+            }
+        }
     }
 
     /// `Mob.updateControlFlags` (Mob.java:341-347), appelé tous les 5 ticks
@@ -11765,6 +12932,7 @@ impl Mob {
         player: Option<&PlayerPhysics>,
         holding_wheat: bool,
         view: &EntityView,
+        difficulty: i32,
     ) -> bool {
         match goal {
             // `FloatGoal.canUse` : `isInWater && fluidHeight > jumpThreshold
@@ -11974,8 +13142,41 @@ impl Mob {
                         .unwrap_or(false);
                     armed && in_range
                 }
+                // `Llama` : `RangedAttackGoal.canUse` = cible vivante
+                // (`ai.target` : joueur en riposte ou loup non apprivoisé via
+                // `LlamaAttackWolfGoal`).
+                MobKind::Llama | MobKind::TraderLlama => self
+                    .ai
+                    .target
+                    .and_then(|id| view.find(id))
+                    .is_some_and(|t| t.alive),
                 _ => false,
             },
+            Goal::ShulkerAttack => {
+                // `ShulkerAttackGoal.canUse` (l. 540-547) : cible vivante et
+                // difficulté ≠ Peaceful.
+                difficulty != 0
+                    && self
+                        .ai
+                        .target
+                        .and_then(|id| view.find(id))
+                        .is_some_and(|t| t.alive)
+            }
+            Goal::ShulkerPeek => {
+                // `ShulkerPeekGoal.canUse` (l. 663-665) : sans cible,
+                // `nextInt(reducedTickDelay(40)) == 0`, ancré au support.
+                self.ai.target.is_none()
+                    && rand_int(
+                        &mut self.rng,
+                        ai::reduced_tick_delay(40).max(1) as u32,
+                    ) == 0
+                    && self.shulker_can_stay_at(world)
+            }
+            Goal::GuardianAttack => self
+                .ai
+                .target
+                .and_then(|id| view.find(id))
+                .is_some_and(|t| t.alive),
             Goal::EatBlock => {
                 // `EatBlockGoal.canUse` (EatBlockGoal.java:75-86) :
                 // `nextInt(isBaby ? 50 : 1000) == 0` puis herbe/grass_block.
@@ -12056,13 +13257,17 @@ impl Mob {
                 // tirage `nextInt(reducedTickDelay(120)) == 0` (= 60) puis
                 // `DefaultRandomPos.getPos(mob, 10, 7)`. Le portage garde le
                 // garde `on_ground`/pause et `noActionTime` n'est pas modélisé.
+                // `forceTrigger` (`trigger()`, GuardianAttackGoal.stop) saute
+                // le tirage aléatoire.
+                let forced = std::mem::take(&mut self.ai.wander_force_trigger);
                 if !self.on_ground || self.ai.wander_pause > 0 {
                     return false;
                 }
-                if rand_int(
-                    &mut self.rng,
-                    ai::reduced_tick_delay(120).max(1) as u32,
-                ) != 0
+                if !forced
+                    && rand_int(
+                        &mut self.rng,
+                        ai::reduced_tick_delay(120).max(1) as u32,
+                    ) != 0
                 {
                     return false;
                 }
@@ -12115,6 +13320,7 @@ impl Mob {
         player: Option<&PlayerPhysics>,
         holding_wheat: bool,
         view: &EntityView,
+        difficulty: i32,
     ) -> bool {
         match goal {
             Goal::Float => in_water || self.in_lava(world),
@@ -12154,8 +13360,48 @@ impl Mob {
                             })
                             .unwrap_or(false)
                 }
+                // `RangedAttackGoal.canContinueToUse` : `canUse() || target
+                // vivant && navigation non terminée` ; dans le second terme
+                // la cible doit encore être vivante → même condition que
+                // `canUse`.
+                MobKind::Llama | MobKind::TraderLlama => self
+                    .ai
+                    .target
+                    .and_then(|id| view.find(id))
+                    .is_some_and(|t| t.alive),
                 _ => false,
             },
+            Goal::ShulkerAttack => {
+                // `ShulkerAttackGoal` ne surcharge pas `canContinueToUse` →
+                // `Goal.canContinueToUse` = `canUse`.
+                difficulty != 0
+                    && self
+                        .ai
+                        .target
+                        .and_then(|id| view.find(id))
+                        .is_some_and(|t| t.alive)
+            }
+            Goal::ShulkerPeek => {
+                // `ShulkerPeekGoal.canContinueToUse` (l. 667-669).
+                self.ai.target.is_none()
+                    && self.shulker.as_ref().is_some_and(|s| s.peek_time > 0)
+            }
+            Goal::GuardianAttack => {
+                // `GuardianAttackGoal.canContinueToUse` (l. 349-351) :
+                // `super.canContinueToUse()` (= canUse) && (elder || cible
+                // vivante && d² > 9).
+                let Some(t) = self
+                    .ai
+                    .target
+                    .and_then(|id| view.find(id))
+                    .filter(|t| t.alive)
+                else {
+                    return false;
+                };
+                self.kind == MobKind::ElderGuardian
+                    || (t.position - self.position).magnitude2()
+                        > GUARDIAN_ATTACK_MIN_RANGE_SQ
+            }
             Goal::EatBlock => self.ai.eat_ticks > 0,
             Goal::Leap => !self.on_ground,
             Goal::SlimeJump => self.is_slime(),
@@ -12252,6 +13498,44 @@ impl Mob {
                     40 + rand_int(&mut self.rng, 40) as i32,
                 );
             }
+            Goal::ShulkerAttack => {
+                // `ShulkerAttackGoal.start` (l. 547-550) : `attackTime = 20`,
+                // `setRawPeekAmount(100)`.
+                if let Some(st) = self.shulker.as_mut() {
+                    st.attack_time = SHULKER_ATTACK_START_TICKS;
+                }
+                self.set_shulker_raw_peek(SHULKER_PEEK_OPEN);
+            }
+            Goal::ShulkerPeek => {
+                // `ShulkerPeekGoal.start` (l. 671-674) :
+                // `peekTime = adjustedTickDelay(20 × (1 + rand(3)))`,
+                // `setRawPeekAmount(30)`.
+                let delay = 20 * (1 + rand_int(&mut self.rng, 3) as i32);
+                let peek_time = ai::adjusted_tick_delay(
+                    Goal::ShulkerPeek.requires_update_every_tick(),
+                    delay,
+                );
+                if let Some(st) = self.shulker.as_mut() {
+                    st.peek_time = peek_time;
+                }
+                self.set_shulker_raw_peek(SHULKER_PEEK_IDLE);
+            }
+            Goal::GuardianAttack => {
+                // `GuardianAttackGoal.start` (l. 357-366) : `attackTime = -10`,
+                // navigation.stop(), `setLookAt(target, 90, 90)`,
+                // `hasImpulse = true`.
+                if let Some(st) = self.guardian.as_mut() {
+                    st.attack_time = GUARDIAN_ATTACK_START_TICKS;
+                    st.active_target = None;
+                    st.client_attack_time = 0;
+                    st.look_target = self
+                        .ai
+                        .target
+                        .and_then(|id| view.find(id))
+                        .map(EntitySnapshot::eye_position);
+                }
+                self.ai.nav.stop();
+            }
             _ => {}
         }
     }
@@ -12304,6 +13588,36 @@ impl Mob {
             Goal::LookAtPlayer => {
                 // `LookAtPlayerGoal.stop` (l. 92-94) : lookAt = null.
                 self.ai.look_at_time = 0;
+            }
+            Goal::ShulkerAttack => {
+                // `ShulkerAttackGoal.stop` (l. 551-553) :
+                // `setRawPeekAmount(0)`.
+                if let Some(st) = self.shulker.as_mut() {
+                    st.look_target = None;
+                }
+                self.set_shulker_raw_peek(0);
+            }
+            Goal::ShulkerPeek => {
+                // `ShulkerPeekGoal.stop` (l. 675-679) : retour au repos si
+                // toujours sans cible.
+                if self.ai.target.is_none() {
+                    self.set_shulker_raw_peek(0);
+                }
+            }
+            Goal::GuardianAttack => {
+                // `GuardianAttackGoal.stop` (l. 368-373) :
+                // `setActiveAttackTarget(0)`, `setTarget(null)`,
+                // `randomStrollGoal.trigger()`.
+                if let Some(st) = self.guardian.as_mut() {
+                    st.active_target = None;
+                    st.client_attack_time = 0;
+                    st.look_target = None;
+                    st.attack_time = GUARDIAN_ATTACK_START_TICKS;
+                }
+                self.ai.target = None;
+                self.ai.wander_force_trigger = true;
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
             _ => {}
         }
@@ -12374,6 +13688,18 @@ impl Mob {
                 let _ = self.ranged_goal_tick(world, player, difficulty, view);
                 None
             }
+            Goal::ShulkerAttack => {
+                let _ = self.tick_shulker_attack(world, player, difficulty, view);
+                None
+            }
+            Goal::ShulkerPeek => {
+                // `ShulkerPeekGoal.tick` (l. 681-683) : `--peekTime`.
+                if let Some(st) = self.shulker.as_mut() {
+                    st.peek_time -= 1;
+                }
+                None
+            }
+            Goal::GuardianAttack => self.tick_guardian(world, player, difficulty, view),
             Goal::EatBlock => {
                 self.run_eat(world);
                 None
@@ -12551,10 +13877,17 @@ impl Mob {
                 // `LivingEntity.doHurtTarget` : `setLastHurtMob(target)`.
                 self.ai.last_hurt_mob = Some(target.id);
                 self.ai.last_hurt_mob_timestamp = self.age_ticks;
+                // `CaveSpider.doHurtTarget` : poison sur la cible mob blessée.
+                let poison_ticks = if self.kind == MobKind::CaveSpider {
+                    cave_spider_poison_ticks(difficulty)
+                } else {
+                    0
+                };
                 self.ai.pending_mob_attack = Some(MobAttack {
                     target: target.index.unwrap_or(0),
                     damage,
                     knockback,
+                    poison_ticks,
                 });
                 let _ = difficulty;
             }
@@ -12725,7 +14058,16 @@ impl Mob {
                         ATTACK_DAMAGE_MIN
                             + rand01(&mut self.rng) * (ATTACK_DAMAGE_MAX - ATTACK_DAMAGE_MIN)
                     };
-                    return Some(self.modified_attack_damage(dmg));
+                    let damage = self.modified_attack_damage(dmg);
+                    // `CaveSpider.doHurtTarget` (CaveSpider.java:30-49) :
+                    // Poison 7 s (Normal) / 15 s (Hard), aucun en Easy.
+                    if self.kind == MobKind::CaveSpider && damage > 0.0 {
+                        let poison = cave_spider_poison_ticks(difficulty);
+                        if poison > 0 {
+                            self.pending_player_poison_ticks = poison;
+                        }
+                    }
+                    return Some(damage);
                 }
                 return None;
             }
@@ -12786,6 +14128,7 @@ impl Mob {
                     target: target.index,
                     damage,
                     knockback,
+                    poison_ticks: 0,
                 });
             }
             return;
@@ -13235,6 +14578,7 @@ impl Mob {
                             target: snap.index.unwrap_or(0),
                             damage,
                             knockback,
+                            poison_ticks: 0,
                         });
                         return None;
                     }
@@ -13707,6 +15051,38 @@ impl Mob {
             // `RangedAttackGoal.tick` : `LookControl.setLookAt(target, 30, 30)`.
             let eye = self.eye_position();
             let target_eye = Vector3::new(t.position.x, t.position.y + t.eye_height, t.position.z);
+            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+        } else if let Some(target_eye) = self
+            .ai
+            .ranged
+            .look_target
+            .filter(|_| self.ai.ranged.engaged)
+        {
+            // `RangedAttackGoal.tick` : `LookControl.setLookAt(target, 30, 30)`
+            // (cible joueur ou monstre : lama, golem de neige via le
+            // `targetSelector`).
+            let eye = self.eye_position();
+            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+        } else if let Some(target_eye) = self
+            .shulker
+            .as_ref()
+            .and_then(|st| st.look_target)
+            .filter(|_| self.ai.goal_is_active(Goal::ShulkerAttack))
+        {
+            // `ShulkerAttackGoal.tick` : `lookAt(target, 180, 180)` (le
+            // `ShulkerLookControl` Vanilla projette le lacet sur l'axe de la
+            // face d'attache ; le cap moteur garde le regard tête standard,
+            // écart documenté).
+            let eye = self.eye_position();
+            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+        } else if let Some(target_eye) = self
+            .guardian
+            .as_ref()
+            .and_then(|st| st.look_target)
+            .filter(|_| self.ai.goal_is_active(Goal::GuardianAttack))
+        {
+            // `GuardianAttackGoal.tick` : `lookAt(target, 90, 90)`.
+            let eye = self.eye_position();
             (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
         } else if let Some(t) = self
             .ai
@@ -19336,6 +20712,678 @@ mod tests {
             "le lapin fuit le loup à 8 blocs (portée 10)"
         );
         assert!(mobs[0].ai.avoid_threat.is_some());
+    }
+
+    // ── Lama (`Llama.java` / `TraderLlama.java`) ────────────────────────────
+
+    /// `Llama.RangedAttackGoal(1.25, 40, 20.0F)` priorité 3 +
+    /// `LlamaHurtByTargetGoal` : le lama blessé par le joueur le prend pour
+    /// cible, tire un `LlamaSpit` au 41ᵉ tick (cadence 40, premier tir après
+    /// 40 ticks), joue `entity.llama.spit` pitch `1 + (rand−rand)×0.2`, pose
+    /// `didSpit` ; le tick suivant, `LlamaHurtByTargetGoal.canContinueToUse`
+    /// remet `didSpit` à faux et relâche la cible.
+    #[test]
+    fn llama_riposte_tire_un_crachat_puis_did_spit_relache_la_cible() {
+        let mut world = flat_world();
+        let player = player_at(12.5, 300.0, 8.5);
+        let mut rng = 0x11AAu32;
+        let mut llama =
+            Mob::new(MobKind::Llama, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        llama.ai.last_hurt_by_mob = Some(EntityId::PLAYER);
+        llama.ai.last_hurt_by_mob_timestamp = 1;
+        let mut fired_ticks = Vec::new();
+        let mut spit_pitch: Option<f32> = None;
+        let mut saw_projectile = false;
+        for tick in 1..=60 {
+            llama.tick_ctx(&mut world, Some(&player), false, DEFAULT_DIFFICULTY);
+            for sound in llama.take_sound_events() {
+                if sound.name == "entity.llama.spit" {
+                    assert_eq!(sound.volume, 1.0);
+                    assert!(
+                        (0.8..=1.2).contains(&sound.pitch),
+                        "pitch 1+(rand−rand)×0.2 : {}",
+                        sound.pitch
+                    );
+                    spit_pitch = Some(sound.pitch);
+                }
+            }
+            if let Some(p) = llama.take_pending_projectile() {
+                assert_eq!(p.kind, projectile::ProjectileKind::LlamaSpit);
+                assert_eq!(p.owner, projectile::ProjectileOwner::Mob);
+                assert_eq!(p.pickup, projectile::Pickup::Disallowed);
+                assert!(p.velocity.x > 0.0, "tir vers le joueur à +X");
+                assert!(
+                    (1.0..=2.0).contains(&p.velocity.magnitude()),
+                    "vitesse 1.5 (dispersion 10) : {:?}",
+                    p.velocity
+                );
+                fired_ticks.push(tick);
+                saw_projectile = true;
+                assert_eq!(
+                    llama.llama.as_ref().map(|l| l.did_spit),
+                    Some(true),
+                    "didSpit posé par spit()"
+                );
+            }
+            if tick == 41 {
+                assert_eq!(fired_ticks, vec![41], "tir unique au 41ᵉ tick");
+                assert_eq!(llama.ai.active, Some(Goal::RangedAttack));
+                assert_eq!(
+                    llama.ai.ranged.attack_time, 40,
+                    "cadence 40 ticks (min = max)"
+                );
+            }
+            if tick == 42 {
+                assert_eq!(
+                    llama.ai.target, None,
+                    "LlamaHurtByTargetGoal relâche la cible après le crachat"
+                );
+                assert_eq!(
+                    llama.llama.as_ref().map(|l| l.did_spit),
+                    Some(false),
+                    "didSpit remis à faux par la riposte"
+                );
+                assert!(!llama.ai.goal_selector.is_running_goal(&Goal::RangedAttack));
+                break;
+            }
+        }
+        assert!(saw_projectile, "au moins un crachat");
+        assert!(spit_pitch.is_some(), "son entity.llama.spit");
+    }
+
+    /// `Llama.LlamaAttackWolfGoal` : le `targetSelector` acquiert un loup non
+    /// apprivoisé (T_LLAMA, follow 40 × 0.25 = 10 blocs), ignore un loup
+    /// apprivoisé, et le lama lui crache dessus (projectile à `owner_index`
+    /// du tireur, vitesse vers le loup).
+    #[test]
+    fn llama_cible_un_loup_non_apprivoise_et_lui_crache_dessus() {
+        let mut world = flat_world();
+        let mut rng = 0x22BBu32;
+        let llama = Mob::new(MobKind::Llama, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let wolf = Mob::new(MobKind::Wolf, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let wolf_id = EntityId::mob(wolf.uid);
+        let mut mobs = vec![llama, wolf];
+        let mut projectile = None;
+        for _ in 0..120 {
+            let view = view_capture(&mobs, None, &world);
+            mobs[0].tick_ctx_with_view(
+                &mut world,
+                None,
+                false,
+                DEFAULT_DIFFICULTY,
+                Some(&view),
+            );
+            if let Some(p) = mobs[0].take_pending_projectile() {
+                projectile = Some(p);
+                break;
+            }
+        }
+        assert_eq!(
+            mobs[0].ai.target,
+            Some(wolf_id),
+            "le loup non apprivoisé le plus proche est ciblé"
+        );
+        let p = projectile.expect("crachat après acquisition de la cible");
+        assert_eq!(p.kind, projectile::ProjectileKind::LlamaSpit);
+        assert_eq!(p.owner_index, Some(0), "exclut le lama, peut toucher le loup");
+        assert!(p.velocity.x > 0.0, "tir vers le loup à +X");
+        // Loup apprivoisé : `UntamedWolf` l'exclut.
+        let mut rng = 0x33CCu32;
+        let llama = Mob::new(MobKind::Llama, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let mut wolf = Mob::new(MobKind::Wolf, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        wolf.tame = true;
+        let mut mobs = vec![llama, wolf];
+        for _ in 0..60 {
+            let view = view_capture(&mobs, None, &world);
+            mobs[0].tick_ctx_with_view(
+                &mut world,
+                None,
+                false,
+                DEFAULT_DIFFICULTY,
+                Some(&view),
+            );
+        }
+        assert_eq!(
+            mobs[0].ai.target, None,
+            "un loup apprivoisé n'est pas attaqué"
+        );
+    }
+
+    // ── Shulker (`Shulker.java`) ────────────────────────────────────────────
+
+    /// `ShulkerAttackGoal` : pic 100 au start, `attackTime` 20 puis cadence
+    /// `20 + rand(10) × 10`, `lookAt`, projectile de shulker vers le joueur,
+    /// son `entity.shulker.shoot` volume 2 / pitch `(rand−rand)×0.2+1`.
+    #[test]
+    fn shulker_attaque_le_joueur_tire_au_20e_tick_et_garde_sa_position() {
+        let mut world = flat_world();
+        let player = player_at(12.5, 300.0, 8.5);
+        let mut rng = 0x44DDu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        // `LookAtPlayerGoal` priorité 1 (LOOK) bloquerait `ShulkerAttackGoal`
+        // priorité 4 pendant sa durée : retiré pour un test déterministe de
+        // la cadence (la table réelle le garde).
+        shulker
+            .ai
+            .goal_selector
+            .remove_all_goals(|g| *g == Goal::LookAtPlayer);
+        shulker.ai.target = Some(EntityId::PLAYER);
+        let start_pos = shulker.position;
+        let mut sounds = Vec::new();
+        let mut projectile = None;
+        for tick in 1..=20 {
+            shulker.tick_ctx(&mut world, Some(&player), false, DEFAULT_DIFFICULTY);
+            sounds.extend(shulker.take_sound_events());
+            if let Some(p) = shulker.take_pending_projectile() {
+                assert_eq!(tick, 20, "tir au 20ᵉ tick (attackTime 20)");
+                projectile = Some(p);
+            }
+            if tick == 1 {
+                assert_eq!(
+                    shulker.shulker.as_ref().unwrap().raw_peek,
+                    100,
+                    "setRawPeekAmount(100) au start"
+                );
+                assert_eq!(
+                    shulker.shulker.as_ref().unwrap().attack_time,
+                    19,
+                    "attackTime 20 puis -- au tick"
+                );
+                assert!(sounds.iter().any(|s| s.name == "entity.shulker.open"));
+            }
+            if tick < 20 {
+                assert!(shulker.take_pending_projectile().is_none());
+            }
+        }
+        let p = projectile.expect("projectile de shulker");
+        assert_eq!(p.kind, projectile::ProjectileKind::ShulkerBullet);
+        assert_eq!(p.owner, projectile::ProjectileOwner::Mob);
+        assert_eq!(p.pickup, projectile::Pickup::Disallowed);
+        assert_eq!(p.position, Vector3::new(4.5, 300.5, 8.5));
+        let shoot = sounds
+            .iter()
+            .find(|s| s.name == "entity.shulker.shoot")
+            .expect("son entity.shulker.shoot");
+        assert_eq!(shoot.volume, 2.0, "volume 2.0");
+        assert!(
+            (0.8..=1.2).contains(&shoot.pitch),
+            "pitch (rand−rand)×0.2+1 : {}",
+            shoot.pitch
+        );
+        let next = shulker.shulker.as_ref().unwrap().attack_time;
+        assert!(
+            (20..=110).contains(&next) && next % 10 == 0,
+            "20 + rand(10)×20/2 : {next}"
+        );
+        assert_eq!(shulker.position, start_pos, "Shulker.getDeltaMovement = ZERO");
+        assert!(
+            shulker.shulker.as_ref().unwrap().look_target.is_some(),
+            "lookAt cible"
+        );
+    }
+
+    /// `d² ≥ 400` → `setTarget(null)` ; le but s'arrête au cleanup suivant et
+    /// `ShulkerAttackGoal.stop` remet le pic à 0 (son `shulker.close`).
+    /// En Peaceful (`difficulty == 0`), `canUse` est faux.
+    #[test]
+    fn shulker_abandonne_hors_portee_et_n_attaque_pas_en_paisible() {
+        let mut world = flat_world();
+        let mut rng = 0x55EEu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let far = player_at(29.5, 300.0, 8.5); // d² = 625 ≥ 400
+        shulker.ai.target = Some(EntityId::PLAYER);
+        shulker.tick_ctx(&mut world, Some(&far), false, DEFAULT_DIFFICULTY);
+        assert_eq!(shulker.ai.target, None, "setTarget(null) si d² >= 400");
+        assert!(shulker.take_pending_projectile().is_none());
+        shulker.tick_ctx(&mut world, Some(&far), false, DEFAULT_DIFFICULTY);
+        assert_eq!(shulker.shulker.as_ref().unwrap().raw_peek, 0);
+        assert!(shulker
+            .take_sound_events()
+            .iter()
+            .any(|s| s.name == "entity.shulker.close"));
+
+        // Peaceful : cible présente mais aucun tir / but inactif.
+        let mut rng = 0x66FFu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let near = player_at(12.5, 300.0, 8.5);
+        shulker.ai.target = Some(EntityId::PLAYER);
+        for _ in 0..25 {
+            shulker.tick_ctx(&mut world, Some(&near), false, 0);
+            assert!(shulker.take_pending_projectile().is_none());
+        }
+        assert!(!shulker
+            .ai
+            .goal_selector
+            .is_running_goal(&Goal::ShulkerAttack));
+        assert_eq!(shulker.shulker.as_ref().unwrap().raw_peek, 0);
+    }
+
+    /// `ShulkerPeekGoal` : sans cible, `nextInt(20) == 0` → pic 30 pendant
+    /// `adjustedTickDelay(20×(1+rand(3)))` ticks puis retour au pic 0 et son
+    /// `entity.shulker.close`.
+    #[test]
+    fn shulker_peek_goal_ouvre_a_30_puis_se_referme() {
+        let mut world = flat_world();
+        let mut rng = 0x77AAu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let mut saw_open_peek = false;
+        let mut saw_open_sound = false;
+        let mut saw_close_sound = false;
+        for _ in 0..2000 {
+            shulker.tick_ctx(&mut world, None, false, DEFAULT_DIFFICULTY);
+            for s in shulker.take_sound_events() {
+                if s.name == "entity.shulker.open" {
+                    saw_open_sound = true;
+                }
+                if s.name == "entity.shulker.close" {
+                    saw_close_sound = true;
+                }
+            }
+            let peek = shulker.shulker.as_ref().unwrap().raw_peek;
+            if peek == 30 {
+                saw_open_peek = true;
+            }
+            if saw_open_peek && saw_close_sound {
+                assert_eq!(peek, 0);
+                break;
+            }
+        }
+        assert!(saw_open_sound, "son entity.shulker.open");
+        assert!(saw_open_peek, "pic 30");
+        assert!(saw_close_sound, "son entity.shulker.close");
+    }
+
+    /// `Shulker.hurt` : projectile de shulker sur un shulker ouvert →
+    /// `hitByShulkerBullet` : `teleportSomewhere` (son `entity.shulker.teleport`,
+    /// pic remis à 0 via DATA_PEEK_ID brut) et clone à l'ancienne position
+    /// (seul shulker → `f = (0−1)/5` → clone).
+    #[test]
+    fn shulker_blesse_par_bullet_se_teleporte_et_laisse_un_clone() {
+        let mut world = flat_world();
+        let mut found = false;
+        for seed in 1..2000u32 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9) | 1;
+            let mut shulker = Mob::new(
+                MobKind::Shulker,
+                Vector3::new(8.5, 300.0, 8.5),
+                &mut rng,
+            );
+            shulker.shulker.as_mut().unwrap().raw_peek = 100;
+            shulker.ai.anger_ticks = 100; // pas de tirage de colère avant le rand(4)
+            assert!(shulker.hurt_from_shulker_bullet(4.0));
+            assert_eq!(shulker.health, 26.0);
+            assert!(shulker.shulker.as_ref().unwrap().pending_hit_by_bullet);
+            let old_pos = shulker.position;
+            shulker.tick_ctx(&mut world, None, false, DEFAULT_DIFFICULTY);
+            if shulker.position != old_pos {
+                assert_eq!(
+                    shulker.take_pending_shulker_clone(),
+                    Some(old_pos),
+                    "clone à l'ancienne position"
+                );
+                assert_eq!(
+                    shulker.shulker.as_ref().unwrap().raw_peek, 0,
+                    "pic remis à 0 par teleportSomewhere"
+                );
+                assert!(shulker
+                    .take_sound_events()
+                    .iter()
+                    .any(|s| s.name == "entity.shulker.teleport"));
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "une graine doit teleporter le shulker dans le sol plat");
+    }
+
+    /// `Shulker.hurt` : sous 50 % de PV, `rand(4) == 0` → téléportation
+    /// différée (`pending_teleport`), sans passer par la branche bullet.
+    #[test]
+    fn shulker_sous_la_moitie_des_pv_demande_une_teleportation() {
+        let mut seed = 0u32;
+        for s in 1..100_000u32 {
+            let mut r = s;
+            if rand_int(&mut r, 4) == 0 {
+                seed = s;
+                break;
+            }
+        }
+        assert_ne!(seed, 0);
+        let mut rng = 0x88BBu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        shulker.health = 10.0; // < 50 % de 30
+        shulker.ai.anger_ticks = 100;
+        shulker.rng = seed;
+        assert!(shulker.hurt_from_projectile(1.0));
+        assert_eq!(shulker.health, 9.0);
+        assert!(
+            shulker.shulker.as_ref().unwrap().pending_teleport,
+            "rand(4) == 0 sous 50 % PV → teleportSomewhere"
+        );
+        // La blessure ordinaire ne pose pas la branche bullet.
+        let mut rng2 = 0x99CCu32;
+        let mut open =
+            Mob::new(MobKind::Shulker, Vector3::new(8.5, 300.0, 8.5), &mut rng2);
+        open.health = 20.0;
+        open.shulker.as_mut().unwrap().raw_peek = 100;
+        open.ai.anger_ticks = 100;
+        assert!(open.hurt_from_projectile(1.0));
+        assert!(!open.shulker.as_ref().unwrap().pending_teleport);
+        assert!(!open.shulker.as_ref().unwrap().pending_hit_by_bullet);
+    }
+
+    /// `Shulker.hurt` (l. 396-400) : un shulker fermé (`rawPeek == 0`) ignore
+    /// les flèches (`AbstractArrow`), un shulker ouvert les encaisse.
+    #[test]
+    fn shulker_ferme_ignore_les_fleches() {
+        let mut rng = 0x99DDu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        assert_eq!(shulker.shulker.as_ref().unwrap().raw_peek, 0);
+        assert!(!shulker.hurt_from_arrow(5.0), "fermé : flèche ignorée");
+        assert_eq!(shulker.health, 30.0);
+        shulker.shulker.as_mut().unwrap().raw_peek = 30;
+        assert!(shulker.hurt_from_arrow(5.0), "ouvert : flèche encaissée");
+        assert_eq!(shulker.health, 25.0);
+    }
+
+    // ── Gardien / Gardien ancien (`Guardian.java`, `ElderGuardian.java`) ────
+
+    /// Valeurs Vanilla des deux coups du rayon : `indirectMagic` 1,0
+    /// (+2 Hard, +2 ancien) et `mobAttack` 6,0 / 8,0.
+    #[test]
+    fn gardien_valeurs_de_degats_vanilla() {
+        assert_eq!(guardian_indirect_magic_damage(false, 1), 1.0);
+        assert_eq!(guardian_indirect_magic_damage(false, 2), 1.0);
+        assert_eq!(guardian_indirect_magic_damage(false, 3), 3.0);
+        assert_eq!(guardian_indirect_magic_damage(true, 2), 3.0);
+        assert_eq!(guardian_indirect_magic_damage(true, 3), 5.0);
+        assert_eq!(guardian_mob_attack_damage(false), 6.0);
+        assert_eq!(guardian_mob_attack_damage(true), 8.0);
+    }
+
+    /// `GuardianAttackGoal` (gardien normal, 80 ticks) : `attackTime = -10`
+    /// au start → cible active + son `entity.guardian.attack` (pitch 0,7) au
+    /// 10ᵉ tick, `clientSideAttackTime` monte 0..80, dégâts au 90ᵉ tick
+    /// (net Vanilla 6,0), cible effacée ; le faisceau s'éteint au stop.
+    #[test]
+    fn gardien_rayon_duree_80_cible_active_et_degats() {
+        let mut world = flat_world();
+        let player = player_at(12.5, 300.0, 8.5);
+        let mut rng = 0xAA11u32;
+        let mut guardian =
+            Mob::new(MobKind::Guardian, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        guardian.ai.target = Some(EntityId::PLAYER);
+        let mut damage_ticks = Vec::new();
+        let mut sound_pitch = None;
+        for tick in 1..=92 {
+            let dmg = guardian.tick_ctx(&mut world, Some(&player), false, 2);
+            for s in guardian.take_sound_events() {
+                if s.name == "entity.guardian.attack" {
+                    assert_eq!(tick, 10, "event 21 au 10ᵉ tick (attackTime -10 → 0)");
+                    sound_pitch = Some(s.pitch);
+                }
+            }
+            if let Some(d) = dmg {
+                damage_ticks.push((tick, d));
+            }
+            if tick == 10 {
+                let st = guardian.guardian.as_ref().unwrap();
+                assert_eq!(st.attack_time, 0);
+                assert_eq!(st.active_target, Some(EntityId::PLAYER));
+                assert_eq!(st.client_attack_time, 0);
+            }
+            if tick == 40 {
+                assert_eq!(
+                    guardian.guardian.as_ref().unwrap().client_attack_time,
+                    30
+                );
+            }
+            if tick == 90 {
+                assert_eq!(
+                    guardian.guardian.as_ref().unwrap().client_attack_time,
+                    80
+                );
+                assert_eq!(guardian.ai.target, None, "setTarget(null) après le tir");
+            }
+            if tick == 91 {
+                assert_eq!(
+                    guardian.guardian.as_ref().unwrap().active_target, None,
+                    "stop() efface la cible active du faisceau"
+                );
+            }
+        }
+        assert_eq!(damage_ticks, vec![(90, 6.0)], "net Vanilla 6,0 au 90ᵉ tick");
+        assert_eq!(sound_pitch, Some(0.7));
+        assert_eq!(guardian.guardian_attack_duration(), 80);
+    }
+
+    /// `ElderGuardian.getAttackDuration` = 60 ; cible à ≤ 3 blocs : un
+    /// gardien normal s'arrête (`d² > 9` exigé en `canContinueToUse`), un
+    /// ancien continue et frappe 8,0 (net Vanilla) ; `customServerAiStep` :
+    /// `(tickCount + id) % 1200 == 0` → `DIG_SLOWDOWN` demandé à ≤ 50 blocs.
+    #[test]
+    fn gardien_ancien_duree_60_et_effet_du_cycle_1200() {
+        let mut world = flat_world();
+        let player = player_at(12.5, 300.0, 8.5);
+        let mut rng = 0xBB22u32;
+        let mut elder =
+            Mob::new(MobKind::ElderGuardian, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        elder.ai.target = Some(EntityId::PLAYER);
+        let mut damage_ticks = Vec::new();
+        for tick in 1..=72 {
+            let dmg = elder.tick_ctx(&mut world, Some(&player), false, 2);
+            if let Some(d) = dmg {
+                damage_ticks.push((tick, d));
+            }
+            if tick == 10 {
+                assert_eq!(
+                    elder.guardian.as_ref().unwrap().active_target,
+                    Some(EntityId::PLAYER)
+                );
+            }
+        }
+        assert_eq!(elder.guardian_attack_duration(), 60);
+        assert_eq!(damage_ticks, vec![(70, 8.0)], "durée 60 → 10 + 60 = 70");
+
+        // Gardien normal à 2 blocs (d² = 4 ≤ 9) : canContinueToUse faux.
+        let mut rng = 0xCC33u32;
+        let mut guardian =
+            Mob::new(MobKind::Guardian, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let close = player_at(10.5, 300.0, 8.5); // d² = 4
+        guardian.ai.target = Some(EntityId::PLAYER);
+        for _ in 0..12 {
+            guardian.tick_ctx(&mut world, Some(&close), false, 2);
+        }
+        assert!(
+            !guardian
+                .ai
+                .goal_selector
+                .is_running_goal(&Goal::GuardianAttack),
+            "d² <= 9 : le gardien normal abandonne le rayon"
+        );
+        assert_eq!(guardian.guardian.as_ref().unwrap().active_target, None);
+        // L'ancien ne tient pas compte de la distance (elder || …).
+        let mut rng = 0xDD44u32;
+        let mut elder2 =
+            Mob::new(MobKind::ElderGuardian, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        elder2.ai.target = Some(EntityId::PLAYER);
+        for _ in 0..12 {
+            elder2.tick_ctx(&mut world, Some(&close), false, 2);
+        }
+        assert!(elder2
+            .ai
+            .goal_selector
+            .is_running_goal(&Goal::GuardianAttack));
+        assert_eq!(
+            elder2.guardian.as_ref().unwrap().active_target,
+            Some(EntityId::PLAYER)
+        );
+
+        // Effet du cycle 1200 : (tickCount + id) % 1200 == 0.
+        let mut rng = 0xEE55u32;
+        let mut elder_effect =
+            Mob::new(MobKind::ElderGuardian, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        elder_effect.age_ticks = 1199;
+        elder_effect.entity_id = 0;
+        elder_effect.tick_ctx(&mut world, Some(&player), false, 2);
+        assert!(
+            elder_effect.take_pending_elder_guardian_curse(),
+            "joueur à 8 blocs ≤ 50 au tick 1200"
+        );
+        // Hors rayon (60 blocs > 50).
+        let far = player_at(64.5, 300.0, 8.5);
+        elder_effect.age_ticks = 1199;
+        elder_effect.tick_ctx(&mut world, Some(&far), false, 2);
+        assert!(!elder_effect.take_pending_elder_guardian_curse());
+        // Hors cycle : rien.
+        elder_effect.age_ticks = 5;
+        elder_effect.tick_ctx(&mut world, Some(&player), false, 2);
+        assert!(!elder_effect.take_pending_elder_guardian_curse());
+    }
+
+    /// `GuardianAttackSelector` cible aussi un calmar/axolotl à `d² > 9` ; le
+    /// rayon frappe la cible mob via `MobAttack` (net Vanilla 6,0, une seule
+    /// passe faute de slice `mobs`).
+    #[test]
+    fn gardien_rayon_touche_un_calmar_cible_mob() {
+        let mut world = flat_world();
+        let mut rng = 0xEE66u32;
+        let mut guardian =
+            Mob::new(MobKind::Guardian, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let squid = Mob::new(MobKind::Squid, Vector3::new(9.5, 300.0, 8.5), &mut rng);
+        let squid_id = EntityId::mob(squid.uid);
+        let mut mobs = vec![guardian, squid];
+        mobs[0].ai.target = Some(squid_id);
+        let view = view_capture(&mobs, None, &world);
+        for _ in 0..90 {
+            mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        }
+        let attack = mobs[0]
+            .take_pending_mob_attack()
+            .expect("coup du rayon sur le calmar");
+        assert_eq!(attack.target, 1);
+        assert_eq!(attack.damage, 6.0);
+    }
+
+    // ── Araignée des cavernes (`CaveSpider.java`) ───────────────────────────
+
+    /// `CaveSpider.doHurtTarget` : Poison 7 s (Normal) / 15 s (Hard),
+    /// amplificateur 0, aucun en Easy ; mêlée sur le joueur (pending) et sur
+    /// une cible mob (`MobAttack.poison_ticks`).
+    #[test]
+    fn araignee_des_cavernes_empoisonne_selon_la_difficulte() {
+        let mut world = flat_world();
+        let player = player_at(8.5, 300.0, 8.5);
+        for (difficulty, expected) in
+            [(1, None), (2, Some(140)), (3, Some(300))]
+        {
+            let mut rng = 0x1010u32 + difficulty as u32;
+            let mut spider = Mob::new(
+                MobKind::CaveSpider,
+                Vector3::new(7.7, 300.0, 8.5),
+                &mut rng,
+            );
+            let dmg = spider.tick_ctx(&mut world, Some(&player), false, difficulty);
+            assert!(dmg.unwrap_or(0.0) > 0.0, "coup de mêlée porté");
+            assert_eq!(
+                spider.take_pending_player_poison_ticks(),
+                expected,
+                "poison joueur difficulté {difficulty}"
+            );
+        }
+        assert_eq!(cave_spider_poison_ticks(0), 0);
+        assert_eq!(cave_spider_poison_ticks(1), 0);
+        assert_eq!(cave_spider_poison_ticks(2), 140);
+        assert_eq!(cave_spider_poison_ticks(3), 300);
+
+        // Cible mob : `MobAttack.poison_ticks` renseigné.
+        let mut rng = 0x2020u32;
+        let spider = Mob::new(MobKind::CaveSpider, Vector3::new(6.5, 300.0, 8.5), &mut rng);
+        let wolf = Mob::new(MobKind::Wolf, Vector3::new(7.3, 300.0, 8.5), &mut rng);
+        let wolf_id = EntityId::mob(wolf.uid);
+        let mut mobs = vec![spider, wolf];
+        mobs[0].ai.target = Some(wolf_id);
+        let view = view_capture(&mobs, None, &world);
+        mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        let attack = mobs[0]
+            .take_pending_mob_attack()
+            .expect("coup sur le loup");
+        assert_eq!(attack.poison_ticks, 140);
+        assert_eq!(attack.target, 1);
+    }
+
+    // ── Golem de neige : fonte et traînée (`SnowGolem.aiStep`) ──────────────
+
+    /// Biome `#snow_golem_melts` (Nether) : 1 dégât `onFire` par tick ;
+    /// `mobGriefing` : 4 tentatives de couche de neige aux coins ±0,25 sur
+    /// de l'air au-dessus d'une face pleine ; rien si `mobGriefing` est faux.
+    #[test]
+    fn golem_de_neige_fond_en_biome_chaud_et_pose_sa_trainee() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = World::with_seed_and_dimension(
+            21,
+            crate::world::gen::dimension::Dimension::Nether,
+        );
+        world.get_or_create_chunk(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_world(x, 100, z, BLOCK_STONE);
+                world.set_block_world(x, 101, z, BLOCK_AIR);
+                world.set_block_world(x, 102, z, BLOCK_AIR);
+            }
+        }
+        let mut rng = 0x3030u32;
+        let mut golem =
+            Mob::new(MobKind::SnowGolem, Vector3::new(4.9, 101.0, 8.9), &mut rng);
+        golem.ai.clear_goals();
+        golem.mob_griefing = true;
+        let hp = golem.health;
+        golem.tick_ctx(&mut world, None, false, 2);
+        assert_eq!(
+            golem.health,
+            hp - 1.0,
+            "fonte SNOW_GOLEM_MELTS : 1 dégât par tick"
+        );
+        let snow = crate::minecraft_data::id_by_name("snow").unwrap();
+        for (x, z) in [(4, 8), (5, 8), (4, 9), (5, 9)] {
+            assert_eq!(
+                world.get_block_world(x, 101, z),
+                snow,
+                "couche de neige posée en ({x},101,{z})"
+            );
+        }
+    }
+
+    /// `mobGriefing` faux : aucune neige posée.
+    #[test]
+    fn golem_de_neige_sans_mob_griefing_ne_pose_pas_de_neige() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let mut rng = 0x4040u32;
+        let mut golem =
+            Mob::new(MobKind::SnowGolem, Vector3::new(16.9, 300.0, 16.9), &mut rng);
+        golem.ai.clear_goals();
+        golem.mob_griefing = false;
+        golem.world_daytime = false;
+        for _ in 0..2 {
+            golem.tick_ctx(&mut world, None, false, 2);
+        }
+        let snow = crate::minecraft_data::id_by_name("snow").unwrap();
+        for x in 0..32 {
+            for z in 0..32 {
+                assert_ne!(
+                    world.get_block_world(x, 300, z),
+                    snow,
+                    "aucune neige sans mobGriefing"
+                );
+            }
+        }
     }
 
 }

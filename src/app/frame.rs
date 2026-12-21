@@ -3006,6 +3006,14 @@ impl App {
                     },
                 );
             }
+            // Faisceaux des gardiens (`GuardianRenderer` - un `Guardian` avec
+            // cible d'attaque active porte le faisceau pendant
+            // `clientSideAttackTime` ticks, `getAttackDuration()` 80/60).
+            let guardian_beams = build_guardian_beam_data(
+                &self.mobs,
+                self.player.as_ref(),
+                partial,
+            );
             // Fil de pêche (`FishingHookRenderer`) : flotteur + ligne si la
             // canne est lancée. Les positions joueur sont interpolées ici.
             let fishing_cast = self.worlds.fishing.cast;
@@ -3227,6 +3235,7 @@ impl App {
                     minecart_lights: &minecart_lights,
                     fishing: fishing_data,
                     leashes: &leash_data,
+                    guardian_beams: &guardian_beams,
                     partial,
                     camera,
                 },
@@ -3917,6 +3926,74 @@ fn player_preview_equipment(
     equipment
 }
 
+/// Données de rendu des faisceaux de gardiens (`GuardianRenderer`) : chaque
+/// `Guardian`/`ElderGuardian` dont `GuardianAttackGoal` a une cible active
+/// (`GuardianState::active_target`) porte un faisceau vers celle-ci.
+fn build_guardian_beam_data(
+    mobs: &[crate::entity::mob::Mob],
+    player: Option<&crate::physics::PlayerPhysics>,
+    partial: f32,
+) -> Vec<crate::render::entity::guardian_beam::GuardianBeamRenderData> {
+    use crate::render::entity::guardian_beam::{
+        GuardianBeamRenderData, GuardianKind,
+    };
+    let mut beams = Vec::new();
+    for mob in mobs {
+        let Some(st) = mob.guardian.as_ref() else {
+            continue;
+        };
+        let Some(target_id) = st.active_target else {
+            continue;
+        };
+        let kind = match mob.kind {
+            crate::entity::registry::MobKind::Guardian => GuardianKind::Guardian,
+            crate::entity::registry::MobKind::ElderGuardian => {
+                GuardianKind::ElderGuardian
+            }
+            _ => continue,
+        };
+        let target = if target_id.is_player() {
+            player.map(|p| {
+                (
+                    [p.prev_position.x, p.prev_position.y, p.prev_position.z],
+                    [p.position.x, p.position.y, p.position.z],
+                    p.player_height(),
+                )
+            })
+        } else {
+            mobs.iter()
+                .find(|m| crate::entity::ai::EntityId::mob(m.uid) == target_id)
+                .map(|t| {
+                    (
+                        [t.prev_position.x, t.prev_position.y, t.prev_position.z],
+                        [t.position.x, t.position.y, t.position.z],
+                        t.height(),
+                    )
+                })
+        };
+        let Some((target_prev, target_pos, target_height)) = target else {
+            continue;
+        };
+        beams.push(GuardianBeamRenderData {
+            guardian_prev_position: [
+                mob.prev_position.x,
+                mob.prev_position.y,
+                mob.prev_position.z,
+            ],
+            guardian_position: [mob.position.x, mob.position.y, mob.position.z],
+            guardian_eye_height: mob.eye_position().y - mob.position.y,
+            target_prev_position: target_prev,
+            target_position: target_pos,
+            target_height,
+            client_side_attack_time: st.client_attack_time,
+            attack_duration: kind.attack_duration(),
+            tick_count: mob.age_ticks,
+            partial_tick: partial,
+        });
+    }
+    beams
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4419,5 +4496,69 @@ mod tests {
         world.redstone_ticks.take_due();
         let end = build_piston_render_data(&world, 1.0);
         assert_eq!(end[0].position, [5.0, 0.0, 0.0]);
+    }
+
+    /// `build_guardian_beam_data` : un gardien dont `GuardianAttackGoal` a une
+    /// cible active produit un `GuardianBeamRenderData` (positions
+    /// précédente/courante du gardien et de la cible, yeux, durée 80/60,
+    /// `clientSideAttackTime`, tickCount) ; sans cible active, aucun faisceau.
+    #[test]
+    fn faisceau_gardien_depuis_etat_d_attaque_actif() {
+        use crate::entity::ai::EntityId;
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        use crate::physics::PlayerPhysics;
+        use cgmath::{Point3, Vector3};
+        let mut rng = 0x5404u32;
+        let mut guardian = Mob::new(
+            MobKind::Guardian,
+            Vector3::new(4.5, 300.0, 8.5),
+            &mut rng,
+        );
+        guardian.prev_position = guardian.position;
+        guardian.age_ticks = 42;
+        let eye_height = guardian.eye_position().y - guardian.position.y;
+        let mut player = PlayerPhysics::new(Point3::new(12.5, 300.0, 8.5));
+        player.prev_position = Point3::new(11.5, 300.0, 8.5);
+
+        // Sans cible active : pas de faisceau.
+        assert!(build_guardian_beam_data(&[guardian.clone()], Some(&player), 0.5).is_empty());
+
+        guardian.guardian.as_mut().unwrap().active_target = Some(EntityId::PLAYER);
+        guardian.guardian.as_mut().unwrap().client_attack_time = 30;
+        let beams = build_guardian_beam_data(&[guardian.clone()], Some(&player), 0.5);
+        assert_eq!(beams.len(), 1);
+        let beam = &beams[0];
+        assert_eq!(beam.attack_duration, 80, "Guardian.getAttackDuration");
+        assert_eq!(beam.client_side_attack_time, 30);
+        assert_eq!(beam.tick_count, 42);
+        assert!((beam.guardian_eye_height - eye_height).abs() < 1e-5);
+        assert!(
+            (beam.guardian_eye_height - guardian.height() * 0.5).abs() < 1e-4,
+            "beam eye {} height {}",
+            beam.guardian_eye_height,
+            guardian.height()
+        );
+        assert_eq!(beam.target_height, player.player_height());
+        assert_eq!(beam.guardian_position, [4.5, 300.0, 8.5]);
+        assert_eq!(beam.target_position, [12.5, 300.0, 8.5]);
+        assert_eq!(beam.target_prev_position, [11.5, 300.0, 8.5]);
+        assert!((beam.start()[0] - 4.5).abs() < 1e-4);
+        assert!((beam.end()[0] - 12.0).abs() < 1e-4, "interpolation à 0.5");
+        assert!(
+            (beam.attack_animation_scale() - 30.5 / 80.0).abs() < 1e-5
+        );
+
+        // Ancien gardien : durée 60.
+        let mut elder = Mob::new(
+            MobKind::ElderGuardian,
+            Vector3::new(4.5, 300.0, 8.5),
+            &mut rng,
+        );
+        elder.guardian.as_mut().unwrap().active_target = Some(EntityId::PLAYER);
+        elder.guardian.as_mut().unwrap().client_attack_time = 60;
+        let beams = build_guardian_beam_data(&[elder], Some(&player), 0.0);
+        assert_eq!(beams.len(), 1);
+        assert_eq!(beams[0].attack_duration, 60);
     }
 }

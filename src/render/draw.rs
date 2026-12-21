@@ -2891,6 +2891,7 @@ impl Renderer {
             && frame.minecarts.is_empty()
             && frame.fishing.is_none()
             && frame.leashes.is_empty()
+            && frame.guardian_beams.is_empty()
         {
             self.projectile_index_count = 0;
             self.glint.set_projectile(
@@ -2942,8 +2943,11 @@ impl Renderer {
         let origin = packed_entity_origin(self.camera_pos);
         let (v, i) = {
             let lookup = |name: &str| self.atlas.entries.get(name).map(|e| e.uv);
-            crate::render::entity::projectile::build_projectile_geometry(
-                frame, &lookup, origin,
+            crate::render::entity::projectile::build_projectile_geometry_with_beams(
+                frame,
+                frame.guardian_beams,
+                &lookup,
+                origin,
             )
         };
         self.projectile_index_count = i.len() as u32;

@@ -77,7 +77,10 @@
 //   | `Panic`             | `PanicGoal.java:158`                             |
 //   | `Avoid`             | `AvoidEntityGoal.java:271` (cible **joueur** uniquement) |
 //   | `Swell`             | `SwellGoal.java:19`                              |
-//   | `RangedAttack`      | `RangedAttackGoal.java:10` (golem de neige, noyé) |
+//   | `RangedAttack`      | `RangedAttackGoal.java:10` (golem de neige, noyé, lama) |
+//   | `ShulkerAttack`     | `Shulker.ShulkerAttackGoal` (Shulker.java:532-582) |
+//   | `ShulkerPeek`       | `Shulker.ShulkerPeekGoal` (Shulker.java:661-684) |
+//   | `GuardianAttack`    | `Guardian.GuardianAttackGoal` (Guardian.java:338-412) |
 //   | `EatBlock`          | `EatBlockGoal.java:63` (mouton)                  |
 //   | `Leap`              | `LeapAtTargetGoal.java:553`                      |
 //   | `SlimeJump`         | `Slime.Slime{Float,Attack,RandomDirection,KeepOnJumping}Goal` |
@@ -91,13 +94,17 @@
 //
 // Mais il y a des classes non portables (voir aussi les commentaires par mob
 // dans `tables.rs`) :
-//   - **projectiles** : crachat de lama, flèches de shulker, rayon du gardien
-//     (`GuardianAttackGoal`) — les boules de feu (blaze, ghast), les potions
-//     de sorcière, les boules de neige du golem de neige et le trident du
-//     noyé sont portés dans `entity::projectile` (`Mob::ranged_goal_tick`,
-//     tické par le but `RangedAttack` du sélecteur), comme l'arc du
-//     squelette/stray (`RangedBowAttackGoal`) et l'arbalète du
-//     piglin/pillager (`CrossbowAttack`/`RangedCrossbowAttackGoal`,
+//   - **projectiles** : le crachat de lama (`RangedAttackGoal` 3, `Llama.spit`
+//     + `didSpit`), les flèches de shulker (`ShulkerAttackGoal` 4, projectile
+//     à `d² < 400`), le pic du shulker (`ShulkerPeekGoal` 7), le rayon du
+//     gardien (`GuardianAttackGoal` 4, faisceau 80/60 ticks), les boules de
+//     feu (blaze, ghast), les potions de sorcière, les boules de neige du
+//     golem de neige et le trident du noyé sont portés dans
+//     `entity::mob`/`entity::projectile` (`Mob::ranged_goal_tick`,
+//     `Mob::tick_shulker_attack`, `Mob::tick_guardian`, tickés par les buts
+//     du sélecteur), comme l'arc du squelette/stray (`RangedBowAttackGoal`)
+//     et l'arbalète du piglin/pillager
+//     (`CrossbowAttack`/`RangedCrossbowAttackGoal`,
 //     `Mob::crossbow_attack_tick`, encore hors sélecteur) ;
 //   - **Brain** (`XxxAi.makeBrain`) : les Brains **portés** ont un tick dédié
 //     hors sélecteur de buts (`Mob::tick_warden`, `tick_zoglin`,
@@ -115,8 +122,10 @@
 //   - **inter-entités** (V1) : le ciblage (`targetSelector`, `EntityView`)
 //     et `AvoidEntityGoal` généralisé (`behaviors::avoid_specs`) sont portés ;
 //     restent hors périmètre : projectiles vers cible mob (`arrow_from_mob`/
-//     `trident_from_mob`/arbalète n'acceptent que `PlayerPhysics`), cibles
-//     conditionnelles de Fox/Rabbit tueur, `VexCopyOwnerTargetGoal`,
+//     `trident_from_mob`/arbalète n'acceptent que `PlayerPhysics`, seul le
+//     crachat de lama accepte un monstre via `llama_spit_from_mob_at`),
+//     projectiles de shulker vers un mob (`HurtByTargetGoal` non joueur),
+//     cibles conditionnelles de Fox/Rabbit tueur, `VexCopyOwnerTargetGoal`,
 //     `NearestHealableRaiderTargetGoal` (raids), `VindicatorJohnnyAttackGoal`
 //     (nom personnalisé), `ShulkerDefenseAttackGoal` (équipes), Brains ;
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
@@ -130,8 +139,9 @@
 //     `<Mob>` sont non portables) ; les portées par mob sont portées
 //     (`look_at_player_range`) et la probabilité par tick de sélecteur est
 //     celle de Java (`look_at_player_probability` : 0.02 par défaut, 1.0 pour
-//     pillager/evoker/vindicator/vex/illusioner) ; le variant Shulker
-//     `onlyHorizontal` n'est pas modélisé.
+//     pillager/evoker/vindicator/vex/illusioner) ; le `ShulkerLookControl`
+//     (lacet projeté sur l'axe de la face d'attache) et `onlyHorizontal` ne
+//     sont pas modélisés (regard tête standard borné à 30°/tick) ;
 //
 // `goals_for(kind)` renvoie `&'static [GoalSpec]` (but + priorité Vanilla) —
 // l'esquisse `&[Goal]` ne portait pas les priorités par mob (un même but a des
@@ -245,10 +255,24 @@ pub enum Goal {
     /// Vanilla `SwellGoal` (`SwellGoal.java:19`) + mèche du creeper.
     Swell,
     /// Vanilla `RangedAttackGoal` (`RangedAttackGoal.java:10`, construit par
-    /// `SnowGolem` 1/20/10 et `DrownedTridentAttackGoal` 2/40/10) : poursuite
-    /// jusqu'à `attackRadius`, arrêt si `seeTime >= 5`, tir à `attackTime == 0`
-    /// avec ligne de vue — porté par `Mob::ranged_goal_tick`.
+    /// `SnowGolem` 1/20/10, `DrownedTridentAttackGoal` 2/40/10 et
+    /// `Llama`/`TraderLlama` 3/40/20) : poursuite jusqu'à `attackRadius`, arrêt
+    /// si `seeTime >= 5`, tir à `attackTime == 0` avec ligne de vue — porté par
+    /// `Mob::ranged_goal_tick`.
     RangedAttack,
+    /// Vanilla `Shulker.ShulkerAttackGoal` (`Shulker.java:532-582`) : pic 100,
+    /// `attackTime` 20 puis cadence `20 + rand(10)×10`, projectile de shulker
+    /// à `d² < 400`, abandon à `d² ≥ 400` — porté par `Mob::tick_shulker`.
+    ShulkerAttack,
+    /// Vanilla `Shulker.ShulkerPeekGoal` (`Shulker.java:661-684`) : sans cible,
+    /// `nextInt(reducedTickDelay(40)) == 0`, pic 30 pendant
+    /// `adjustedTickDelay(20×(1+rand(3)))` — porté par `Mob::tick_shulker`.
+    ShulkerPeek,
+    /// Vanilla `Guardian.GuardianAttackGoal` (`Guardian.java:338-412`) :
+    /// charge 10 ticks (`attackTime = -10`), faisceau pendant
+    /// `getAttackDuration` (80 gardien / 60 ancien), dégâts `indirectMagic`
+    /// + `mobAttack` — porté par `Mob::tick_guardian`.
+    GuardianAttack,
     /// Vanilla `EatBlockGoal` (`EatBlockGoal.java:63`) : le mouton broute.
     EatBlock,
     /// Vanilla `LeapAtTargetGoal` (`LeapAtTargetGoal.java:553`).
@@ -303,6 +327,9 @@ impl GoalMeta for Goal {
             Goal::Avoid => GoalFlags::MOVE,
             Goal::Swell => GoalFlags::MOVE,
             Goal::RangedAttack => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::ShulkerAttack => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::ShulkerPeek => GoalFlags::NONE,
+            Goal::GuardianAttack => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::EatBlock => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
             Goal::Leap => GoalFlags::JUMP | GoalFlags::MOVE,
             Goal::SlimeJump => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
@@ -326,6 +353,8 @@ impl GoalMeta for Goal {
                 | Goal::Swell
                 | Goal::RandomLookAround
                 | Goal::RangedAttack
+                | Goal::ShulkerAttack
+                | Goal::GuardianAttack
                 | Goal::SlimeJump
         )
     }
@@ -1466,6 +1495,9 @@ mod tests {
             (Goal::Avoid, GoalFlags::MOVE, false),
             (Goal::Swell, GoalFlags::MOVE, true), // SwellGoal.java:21,32
             (Goal::RangedAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
+            (Goal::ShulkerAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
+            (Goal::ShulkerPeek, GoalFlags::NONE, false),
+            (Goal::GuardianAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
             (
                 Goal::EatBlock,
                 GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
@@ -1583,6 +1615,35 @@ mod tests {
         // Drowned.java:70-83 : TridentAttackGoal 2 + DrownedAttackGoal 2.
         assert!(priorities(MobKind::Drowned).contains(&(2, Goal::RangedAttack)));
         assert!(priorities(MobKind::Drowned).contains(&(2, Goal::MeleeAttack)));
+        // Llama.java:117-136 / TraderLlama.java:51-55 : RangedAttackGoal 3.
+        assert_eq!(
+            priorities(MobKind::Llama),
+            vec![
+                (0, Goal::Float),
+                (3, Goal::RangedAttack),
+                (3, Goal::Panic),
+                (4, Goal::Breed),
+                (5, Goal::Tempt),
+                (6, Goal::FollowParent),
+                (7, Goal::Wander),
+                (8, Goal::LookAtPlayer),
+                (9, Goal::RandomLookAround),
+            ]
+        );
+        assert!(priorities(MobKind::TraderLlama).contains(&(3, Goal::RangedAttack)));
+        // Shulker.java:91-99 : ShulkerAttackGoal 4 + ShulkerPeekGoal 7.
+        assert_eq!(
+            priorities(MobKind::Shulker),
+            vec![
+                (1, Goal::LookAtPlayer),
+                (4, Goal::ShulkerAttack),
+                (7, Goal::ShulkerPeek),
+                (8, Goal::RandomLookAround),
+            ]
+        );
+        // Guardian.java:74-86 : GuardianAttackGoal 4.
+        assert!(priorities(MobKind::Guardian).contains(&(4, Goal::GuardianAttack)));
+        assert!(priorities(MobKind::ElderGuardian).contains(&(4, Goal::GuardianAttack)));
         // Giant : aucune IA en 1.20.1 (Giant.java:12-13, pas de registerGoals).
         assert!(goals_for(MobKind::Giant).is_empty());
         // Bat : aucun but (vol aléatoire dans `customServerAiStep`, Bat.java:117).
