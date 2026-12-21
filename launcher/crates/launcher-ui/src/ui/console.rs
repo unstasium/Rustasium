@@ -36,7 +36,7 @@ impl LauncherApp {
                 ui.label(
                     RichText::new(format!("{} : {}", tr.t("log_file"), log_path.display()))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
             });
         });
@@ -54,9 +54,9 @@ impl LauncherApp {
                 for line in self.state.console.iter() {
                     let color = match line.level {
                         LogLevel::Info => Color32::from_gray(200),
-                        LogLevel::Warn => WARNING,
-                        LogLevel::Error => ERROR,
-                        LogLevel::System => INFO,
+                        LogLevel::Warn => WARNING(),
+                        LogLevel::Error => ERROR(),
+                        LogLevel::System => INFO(),
                     };
                     ui.label(RichText::new(&line.text).monospace().small().color(color));
                 }

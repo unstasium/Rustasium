@@ -60,8 +60,19 @@ impl App {
                     // ce moteur ouvre l'écran d'accueil Accessibilité, qui revient au
                     // titre via `finish_onboarding`).
                     self.game_state = GameState::Onboarding;
+                } else if menu::hit(l.realms, mx, my) {
+                    // Realms est un service en ligne absent du moteur : message
+                    // localisé plutôt qu'un bouton mort.
+                    let title = crate::ui::lang_or("menu.online", "Minecraft Realms");
+                    let fr = crate::minecraft_data::active_locale().starts_with("fr");
+                    let message = if fr {
+                        "Minecraft Realms n'est pas disponible dans cette version."
+                    } else {
+                        "Minecraft Realms is not available in this build."
+                    };
+                    self.open_message(&title, message);
                 }
-                // multi/realms : non implémentés
+                // multi : géré par le bouton Multijoueur ci-dessus
             }
             GameState::Paused => {
                 let l = pause::pause_layout(gw, gh, scale);

@@ -3,7 +3,7 @@
 
 use egui::RichText;
 
-use launcher_core::settings::{InstanceSort, Language, LauncherSettings, UiTheme};
+use launcher_core::settings::{InstanceSort, Language, LauncherSettings, ProxyType, UiTheme};
 
 use crate::app::LauncherApp;
 use crate::state::SettingsTab;
@@ -35,7 +35,7 @@ impl LauncherApp {
             .collapsible(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BASE)
+                    .fill(BASE())
                     .inner_margin(egui::Margin::same(0)),
             )
             .show(ctx, |ui| {
@@ -46,7 +46,7 @@ impl LauncherApp {
                     |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     egui::Frame::new()
-                        .fill(crate::ui::PANEL)
+                        .fill(crate::ui::PANEL())
                         .inner_margin(egui::Margin::symmetric(4, 6))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -66,13 +66,13 @@ impl LauncherApp {
                                     painter.rect_filled(
                                         rect,
                                         egui::CornerRadius::same(2),
-                                        crate::ui::ACCENT.gamma_multiply(0.28),
+                                        crate::ui::ACCENT().gamma_multiply(0.28),
                                     );
                                 } else if resp.hovered() {
                                     painter.rect_filled(
                                         rect,
                                         egui::CornerRadius::same(2),
-                                        crate::ui::SURFACE_HOVER,
+                                        crate::ui::SURFACE_HOVER(),
                                     );
                                 }
                                 let icon = match tab {
@@ -94,14 +94,14 @@ impl LauncherApp {
                                     painter,
                                     icon_rect,
                                     icon,
-                                    if active { crate::ui::ACCENT } else { crate::ui::TEXT },
+                                    if active { crate::ui::ACCENT() } else { crate::ui::TEXT() },
                                 );
                                 painter.text(
                                     egui::pos2(rect.left() + 32.0, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     tr.t(tab.label_key()),
                                     egui::FontId::proportional(12.5),
-                                    crate::ui::TEXT,
+                                    crate::ui::TEXT(),
                                 );
                                 if resp.clicked() && !active {
                                     new_tab = Some(tab);
@@ -110,7 +110,7 @@ impl LauncherApp {
                             });
                         });
                     egui::Frame::new()
-                        .fill(BASE)
+                        .fill(BASE())
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -206,7 +206,7 @@ impl LauncherApp {
                     tr.t("prism_show_game_time"),
                 );
                 ui.add_space(8.0);
-                ui.label(RichText::new(format!("Thème des icônes : pe_colored (Prism)")).color(MUTED));
+                ui.label(RichText::new(format!("Thème des icônes : pe_colored (Prism)")).color(MUTED()));
             }
             SettingsTab::Language => {
                 ui.radio_value(
@@ -232,10 +232,10 @@ impl LauncherApp {
                             java.source
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                     );
                 } else {
-                    ui.label(RichText::new(tr.t("java_not_detected")).color(MUTED));
+                    ui.label(RichText::new(tr.t("java_not_detected")).color(MUTED()));
                 }
                 ui.add_space(6.0);
                 ui.label(tr.t("settings_java_path"));
@@ -243,7 +243,7 @@ impl LauncherApp {
                 ui.label(
                     RichText::new(tr.t("settings_java_hint"))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
                 ui.add_space(8.0);
                 ui.checkbox(
@@ -284,7 +284,7 @@ impl LauncherApp {
                         self.instance.height
                     ))
                     .small()
-                    .color(MUTED),
+                    .color(MUTED()),
                 );
             }
             SettingsTab::Launcher => {
@@ -299,13 +299,13 @@ impl LauncherApp {
                         );
                     });
                     if env_forced {
-                        ui.colored_label(WARNING, tr.t("settings_data_dir_env"));
+                        ui.colored_label(WARNING(), tr.t("settings_data_dir_env"));
                     }
                 });
                 ui.label(
                     RichText::new(format!("Dossier actif : {}", self.paths.root().display()))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
                 ui.add_space(8.0);
                 ui.label(RichText::new(tr.t("prism_sort_mode")).strong());
@@ -345,7 +345,7 @@ impl LauncherApp {
                         .desired_width(360.0)
                         .hint_text("00000000-0000-0000-0000-000000000000"),
                 );
-                ui.label(RichText::new(tr.t("settings_ms_hint")).small().color(MUTED));
+                ui.label(RichText::new(tr.t("settings_ms_hint")).small().color(MUTED()));
                 ui.add_space(8.0);
                 ui.label(tr.t("settings_curseforge_key"));
                 ui.add(
@@ -357,7 +357,7 @@ impl LauncherApp {
                 ui.label(
                     RichText::new(tr.t("settings_curseforge_hint"))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
                 ui.add_space(8.0);
                 ui.label(tr.t("prism_modrinth_token"));
@@ -368,12 +368,146 @@ impl LauncherApp {
                 );
             }
             SettingsTab::Proxy => {
-                ui.label(RichText::new(tr.t("prism_proxy_unavailable")).color(MUTED));
+                ui.label(
+                    RichText::new(tr.t("prism_proxy_warning"))
+                        .small()
+                        .color(MUTED()),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr.t("prism_proxy_type")).strong());
+                ui.radio_value(
+                    &mut self.settings_draft.proxy_type,
+                    ProxyType::System,
+                    tr.t("prism_proxy_system"),
+                );
+                ui.radio_value(
+                    &mut self.settings_draft.proxy_type,
+                    ProxyType::None,
+                    tr.t("prism_proxy_none"),
+                );
+                ui.radio_value(
+                    &mut self.settings_draft.proxy_type,
+                    ProxyType::Socks5,
+                    tr.t("prism_proxy_socks5"),
+                );
+                ui.radio_value(
+                    &mut self.settings_draft.proxy_type,
+                    ProxyType::Http,
+                    tr.t("prism_proxy_http"),
+                );
+                ui.add_space(8.0);
+                let manual = matches!(
+                    self.settings_draft.proxy_type,
+                    ProxyType::Socks5 | ProxyType::Http
+                );
+                ui.add_enabled_ui(manual, |ui| {
+                    ui.label(RichText::new(tr.t("prism_proxy_address_port")).strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_draft.proxy_host)
+                                .desired_width(220.0)
+                                .hint_text("127.0.0.1"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings_draft.proxy_port)
+                                .range(1..=65535),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(tr.t("prism_proxy_auth")).strong());
+                    egui::Grid::new("proxy-auth-grid")
+                        .num_columns(2)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(tr.t("prism_proxy_username"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.proxy_user)
+                                    .desired_width(220.0),
+                            );
+                            ui.end_row();
+                            ui.label(tr.t("prism_proxy_password"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.proxy_pass)
+                                    .desired_width(220.0)
+                                    .password(true),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr.t("prism_proxy_plain_warning"))
+                            .small()
+                            .color(MUTED()),
+                    );
+                });
             }
             SettingsTab::Tools => {
-                ui.label(RichText::new(tr.t("prism_tools_unavailable")).color(MUTED));
+                ui.label(RichText::new(tr.t("prism_tools_editors")).strong());
+                ui.label(tr.t("prism_tools_text_editor"));
+                path_field(ui, &mut self.settings_draft.text_editor, "/usr/bin/gedit");
+                ui.label(
+                    RichText::new(tr.t("prism_tools_text_editor_hint"))
+                        .small()
+                        .color(MUTED()),
+                );
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr.t("prism_tools_profilers")).strong());
+                ui.label(
+                    RichText::new(tr.t("prism_tools_profilers_hint"))
+                        .small()
+                        .color(MUTED()),
+                );
+                ui.add_space(4.0);
+                ui.label("JProfiler");
+                ui.horizontal(|ui| {
+                    path_field(
+                        ui,
+                        &mut self.settings_draft.jprofiler_path,
+                        "JProfiler",
+                    );
+                    if ui.button(tr.t("prism_tools_check")).clicked() {}
+                    match &self.settings_draft.jprofiler_path {
+                        Some(p) if p.is_file() => {
+                            ui.colored_label(SUCCESS(), tr.t("prism_tools_path_ok"));
+                        }
+                        Some(_) => {
+                            ui.colored_label(ERROR(), tr.t("prism_tools_path_missing"));
+                        }
+                        None => {}
+                    }
+                    if ui.link(tr.t("prism_help_website")).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                            "https://www.ej-technologies.com/products/jprofiler/overview.html",
+                        ));
+                    }
+                });
+                ui.label("VisualVM");
+                ui.horizontal(|ui| {
+                    path_field(ui, &mut self.settings_draft.visualvm_path, "VisualVM");
+                    if ui.button(tr.t("prism_tools_check")).clicked() {}
+                    match &self.settings_draft.visualvm_path {
+                        Some(p) if p.is_file() => {
+                            ui.colored_label(SUCCESS(), tr.t("prism_tools_path_ok"));
+                        }
+                        Some(_) => {
+                            ui.colored_label(ERROR(), tr.t("prism_tools_path_missing"));
+                        }
+                        None => {}
+                    }
+                    if ui.link(tr.t("prism_help_website")).clicked() {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab("https://visualvm.github.io/"));
+                    }
+                });
+                ui.add_space(10.0);
+                ui.label(RichText::new(tr.t("prism_tools_world_tools")).strong());
+                ui.label(
+                    RichText::new(tr.t("prism_tools_world_hint"))
+                        .small()
+                        .color(MUTED()),
+                );
             }
         }
-        let _ = (ALTERNATE, ERROR, SUCCESS);
+        let _ = (ALTERNATE(), ERROR(), SUCCESS());
     }
 }

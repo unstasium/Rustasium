@@ -48,7 +48,7 @@ impl LauncherApp {
             .default_width(720.0)
             .frame(
                 egui::Frame::new()
-                    .fill(BASE)
+                    .fill(BASE())
                     .inner_margin(egui::Margin::same(10)),
             )
             .show(ctx, |ui| {
@@ -100,7 +100,7 @@ impl LauncherApp {
                             ui.label(
                                 RichText::new(self.paths.instances_dir().display().to_string())
                                     .small()
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                             ui.end_row();
                         });
@@ -117,7 +117,7 @@ impl LauncherApp {
                     |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     egui::Frame::new()
-                        .fill(PANEL)
+                        .fill(PANEL())
                         .inner_margin(egui::Margin::symmetric(4, 4))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -139,13 +139,13 @@ impl LauncherApp {
                                     painter.rect_filled(
                                         rect,
                                         egui::CornerRadius::same(2),
-                                        ACCENT.gamma_multiply(0.28),
+                                        ACCENT().gamma_multiply(0.28),
                                     );
                                 } else if resp.hovered() {
                                     painter.rect_filled(
                                         rect,
                                         egui::CornerRadius::same(2),
-                                        crate::ui::SURFACE_HOVER,
+                                        crate::ui::SURFACE_HOVER(),
                                     );
                                 }
                                 let ir = egui::Rect::from_center_size(
@@ -156,14 +156,14 @@ impl LauncherApp {
                                     painter,
                                     ir,
                                     icon,
-                                    if active { ACCENT } else { crate::ui::TEXT },
+                                    if active { ACCENT() } else { crate::ui::TEXT() },
                                 );
                                 painter.text(
                                     egui::pos2(rect.left() + 32.0, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     tr.t(key),
                                     egui::FontId::proportional(12.5),
-                                    crate::ui::TEXT,
+                                    crate::ui::TEXT(),
                                 );
                                 if resp.clicked() && !active {
                                     new_tab = value;
@@ -172,7 +172,7 @@ impl LauncherApp {
                             });
                         });
                     egui::Frame::new()
-                        .fill(BASE)
+                        .fill(BASE())
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -233,7 +233,7 @@ impl LauncherApp {
                                     ui.label(
                                         RichText::new(tr.t("add_instance_hint"))
                                             .small()
-                                            .color(MUTED),
+                                            .color(MUTED()),
                                     );
                                 }
                                 AddInstanceTab::Import => {
@@ -284,7 +284,7 @@ impl LauncherApp {
                                             ImportKind::Prism => "import_hint_prism",
                                             _ => "import_hint",
                                         };
-                                        ui.label(RichText::new(tr.t(hint)).small().color(MUTED));
+                                        ui.label(RichText::new(tr.t(hint)).small().color(MUTED()));
                                     }
                                 }
                             }
@@ -302,14 +302,14 @@ impl LauncherApp {
                     let progress = &self.state.progress;
                     ui.add(egui::ProgressBar::new(progress.fraction()).show_percentage());
                     if !progress.message.is_empty() {
-                        ui.label(RichText::new(&progress.message).small().color(MUTED));
+                        ui.label(RichText::new(&progress.message).small().color(MUTED()));
                     }
                 }
                 if let Some(error) = &form.error {
-                    ui.colored_label(ERROR, error);
+                    ui.colored_label(ERROR(), error);
                 }
                 if let Some(error) = import_form.as_ref().and_then(|f| f.error.as_ref()) {
-                    ui.colored_label(ERROR, error);
+                    ui.colored_label(ERROR(), error);
                 }
 
                 ui.add_space(6.0);
@@ -390,7 +390,7 @@ impl LauncherApp {
                         .hint_text("Nom de l'instance"),
                 );
                 if let Some(error) = &form.error {
-                    ui.colored_label(ERROR, error);
+                    ui.colored_label(ERROR(), error);
                 }
                 ui.add_space(6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -435,7 +435,7 @@ impl LauncherApp {
                         .hint_text(tr.t("prism_no_group")),
                 );
                 if let Some(error) = &form.error {
-                    ui.colored_label(ERROR, error);
+                    ui.colored_label(ERROR(), error);
                 }
                 ui.add_space(6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -502,7 +502,7 @@ impl LauncherApp {
                 );
                 if !candidates.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Icônes disponibles :").small().color(MUTED));
+                    ui.label(RichText::new("Icônes disponibles :").small().color(MUTED()));
                     egui::ScrollArea::vertical()
                         .id_salt("prism-icon-list")
                         .max_height(160.0)
@@ -587,19 +587,19 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 ui.set_min_width(420.0);
                 ui.colored_label(
-                    WARNING,
+                    WARNING(),
                     format!(
                         "Vous êtes sur le point de supprimer « {} ».\nCette action est irréversible et va supprimer complètement l'instance.\n\nVoulez-vous continuer ?",
                         form.name
                     ),
                 );
                 if let Some(error) = &form.error {
-                    ui.colored_label(ERROR, error);
+                    ui.colored_label(ERROR(), error);
                 }
                 ui.add_space(6.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(RichText::new(tr.t("prism_delete")).strong().color(ERROR))
+                        .button(RichText::new(tr.t("prism_delete")).strong().color(ERROR()))
                         .clicked()
                     {
                         confirm = true;
@@ -633,12 +633,12 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 ui.set_min_width(400.0);
                 ui.colored_label(
-                    WARNING,
+                    WARNING(),
                     format!("Vous êtes sur le point d'effacer « {name} ».\nCe monde pourrait disparaître pour toujours."),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(RichText::new(tr.t("worlds_delete")).strong().color(ERROR))
+                        .button(RichText::new(tr.t("worlds_delete")).strong().color(ERROR()))
                         .clicked()
                     {
                         confirm = true;
@@ -674,18 +674,18 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 ui.set_min_width(400.0);
                 ui.colored_label(
-                    WARNING,
+                    WARNING(),
                     tr.t("backups_delete_confirm")
                         .replace("{name}", &pending.file_name),
                 );
                 ui.label(
                     RichText::new(format!("{} · {}", pending.world, pending.path.display()))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(RichText::new(tr.t("worlds_delete")).strong().color(ERROR))
+                        .button(RichText::new(tr.t("worlds_delete")).strong().color(ERROR()))
                         .clicked()
                     {
                         confirm = true;
@@ -736,14 +736,14 @@ impl LauncherApp {
                         );
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Rustasium Launcher").size(26.0).strong().color(ACCENT));
+                    ui.label(RichText::new("Rustasium Launcher").size(26.0).strong().color(ACCENT()));
                     ui.label(
                         RichText::new(format!(
                             "Version {} · coque Prism Launcher 1:1",
                             env!("CARGO_PKG_VERSION")
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                     );
                 });
                 ui.add_space(10.0);
@@ -754,7 +754,7 @@ impl LauncherApp {
                 ui.label(
                     RichText::new("Interface inspirée de Prism Launcher (fork de MultiMC).")
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -800,5 +800,5 @@ fn paint_default_instance_icon(painter: &egui::Painter, rect: egui::Rect) {
         egui::Color32::from_rgb(0x79, 0xbd, 0x59),
         egui::Stroke::NONE,
     ));
-    let _ = (SUCCESS, Icon::New);
+    let _ = (SUCCESS(), Icon::New);
 }

@@ -23,21 +23,21 @@ impl LauncherApp {
                                 s.version, s.loader
                             ))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                         );
                     } else {
-                        ui.label(RichText::new(tr.t("prism_no_instance")).small().color(MUTED));
+                        ui.label(RichText::new(tr.t("prism_no_instance")).small().color(MUTED()));
                     }
                 }
                 GamePhase::Preparing(stage) => {
-                    ui.add(egui::Spinner::new().size(12.0).color(WARNING));
-                    ui.label(RichText::new(tr.t(stage)).small().color(WARNING));
+                    ui.add(egui::Spinner::new().size(12.0).color(WARNING()));
+                    ui.label(RichText::new(tr.t(stage)).small().color(WARNING()));
                 }
                 GamePhase::Running { pid } => {
                     ui.label(
                         RichText::new(format!("{} ({pid})", tr.t("phase_running")))
                             .small()
-                            .color(SUCCESS),
+                            .color(SUCCESS()),
                     );
                     if self.state.selected_instance().is_some() {
                         ui.separator();
@@ -48,26 +48,26 @@ impl LauncherApp {
                                 self.instance.loader
                             ))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                         );
                     }
                 }
                 GamePhase::Stopping => {
-                    ui.add(egui::Spinner::new().size(12.0).color(WARNING));
-                    ui.label(RichText::new(tr.t("phase_stopping")).small().color(WARNING));
+                    ui.add(egui::Spinner::new().size(12.0).color(WARNING()));
+                    ui.label(RichText::new(tr.t("phase_stopping")).small().color(WARNING()));
                 }
                 GamePhase::Finished(code) => {
                     ui.label(
                         RichText::new(format!("{} {code}", tr.t("phase_finished")))
                             .small()
-                            .color(WARNING),
+                            .color(WARNING()),
                     );
                 }
                 GamePhase::Failed(err) => {
                     ui.label(
                         RichText::new(format!("{} : {err}", tr.t("phase_failed")))
                             .small()
-                            .color(ERROR),
+                            .color(ERROR()),
                     );
                 }
             }
@@ -77,10 +77,10 @@ impl LauncherApp {
                 ui.label(
                     RichText::new(tr.t("status_progress").replace("{done}", &done.to_string()).replace("{total}", &total.to_string()))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
             }
-            let _ = ACCENT;
+            let _ = ACCENT();
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut total: u64 = self.state.instances.iter().map(|i| i.play_seconds).sum();
@@ -101,7 +101,7 @@ impl LauncherApp {
                                 .replace("{duration}", &format_play_time(total)),
                         )
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                     );
                 }
             });
@@ -115,8 +115,8 @@ impl LauncherApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             let (r, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
-            prism_icons::paint(ui.painter(), r, Icon::Notes, MUTED);
-            ui.label(RichText::new(tr.t("prism_no_news")).small().color(MUTED));
+            prism_icons::paint(ui.painter(), r, Icon::Notes, MUTED());
+            ui.label(RichText::new(tr.t("prism_no_news")).small().color(MUTED()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(egui::Button::new(RichText::new(tr.t("prism_more_news")).small()))

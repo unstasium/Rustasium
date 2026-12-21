@@ -47,6 +47,7 @@ pub mod mods;
 pub mod paths;
 pub mod prism;
 pub mod prism_java;
+pub mod proxy;
 pub mod servers;
 pub mod settings;
 pub mod update;

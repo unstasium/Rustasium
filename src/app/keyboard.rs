@@ -349,7 +349,8 @@ impl App {
                         _ => {}
                     }
                 }
-                PhysicalKey::Code(KeyCode::Escape) => event_loop.exit(),
+                // `TitleScreen.shouldCloseOnEsc() == false` : Échap ne quitte pas le jeu.
+                PhysicalKey::Code(KeyCode::Escape) => {}
                 _ => {}
             },
             GameState::Playing => {

@@ -55,6 +55,7 @@ impl App {
                                 break;
                             }
                             let sub = match i {
+                                0 => Some(options::SubScreen::Skin),
                                 1 => Some(options::SubScreen::Sound),
                                 2 => Some(options::SubScreen::Video),
                                 3 => Some(options::SubScreen::Controls),

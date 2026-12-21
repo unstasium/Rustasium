@@ -236,8 +236,11 @@ impl App {
             "multiplayer.status.cannot_connect",
             "Can't connect to server",
         );
-        let message =
-            format!("Multiplayer networking is not available in this build ({name} — {ip}).");
+        let message = if crate::minecraft_data::active_locale().starts_with("fr") {
+            format!("Le multijoueur réseau n'est pas disponible dans cette version ({name} - {ip}).")
+        } else {
+            format!("Multiplayer networking is not available in this build ({name} - {ip}).")
+        };
         self.open_message(&title, &message);
     }
 }

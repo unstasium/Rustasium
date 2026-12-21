@@ -1,5 +1,6 @@
 // render/gui/text.rs - Police bitmap Minecraft : glyphes, texte et largeurs
 use super::GuiRenderer;
+use std::collections::HashMap;
 
 /// Calcule les largeurs réelles des glyphes depuis assets/minecraft/textures/font/ascii.png
 pub(super) fn compute_font_widths() -> [f32; 256] {
@@ -41,6 +42,229 @@ fn compute_font_widths_from(path: &str) -> [f32; 256] {
 
 /// Couleur commune
 pub const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// Régions d'atlas des trois planches bitmap de la police par défaut 1.20.1
+/// (`font/default.json` → `include/default.json`).
+const REGION_NONLATIN: &str = "minecraft_textures_font_nonlatin_european";
+const REGION_ACCENTED: &str = "minecraft_textures_font_accented";
+const REGION_ASCII: &str = "minecraft_textures_font_ascii";
+
+/// Un glyphe de la police bitmap par défaut (équivalent de `BitmapProvider.Glyph`).
+#[derive(Clone, Copy, Debug)]
+pub struct FontGlyph {
+    /// Région d'atlas contenant la planche (`""` pour un espace sans glyphe).
+    pub region: &'static str,
+    /// Cellule source [x, y, largeur, hauteur] en pixels de la planche.
+    pub src: [f32; 4],
+    /// Taille dessinée [largeur, hauteur] en pixels GUI (`pixelWidth * f`).
+    pub size: [f32; 2],
+    /// Décalage vertical en pixels GUI (`7 − ascent`, comme `BakedGlyph`).
+    pub y_offset: f32,
+    /// Avance en pixels GUI (`(int)(0.5 + inkWidth * f) + 1`).
+    pub advance: f32,
+}
+
+impl FontGlyph {
+    /// Glyphe de repli `?` (cellule ASCII 0x3F de `ascii.png`).
+    fn fallback() -> Self {
+        Self {
+            region: REGION_ASCII,
+            src: [(b'?' as u32 % 16 * 8) as f32, (b'?' as u32 / 16 * 8) as f32, 8.0, 8.0],
+            size: [8.0, 8.0],
+            y_offset: 0.0,
+            advance: 6.0,
+        }
+    }
+}
+
+/// Planche ASCII seule (repli hors installation avec `assets/`).
+fn default_ascii_glyphs() -> HashMap<char, FontGlyph> {
+    let widths = compute_font_widths();
+    let mut glyphs = HashMap::new();
+    for code in 0x20u32..=0x7Eu32 {
+        let ch = char::from_u32(code).unwrap();
+        glyphs.insert(
+            ch,
+            FontGlyph {
+                region: REGION_ASCII,
+                src: [
+                    (code % 16 * 8) as f32,
+                    (code / 16 * 8) as f32,
+                    8.0,
+                    8.0,
+                ],
+                size: [8.0, 8.0],
+                y_offset: 0.0,
+                advance: widths[code as usize].max(1.0) + 1.0,
+            },
+        );
+    }
+    glyphs
+}
+
+/// Résout un fichier `minecraft:font/x.png` vers sa région d'atlas statique.
+fn font_region_and_path(file: &str) -> Option<(&'static str, String)> {
+    let rel = file.strip_prefix("minecraft:").unwrap_or(file);
+    let region = match rel {
+        "font/nonlatin_european.png" => REGION_NONLATIN,
+        "font/accented.png" => REGION_ACCENTED,
+        "font/ascii.png" => REGION_ASCII,
+        _ => return None,
+    };
+    Some((region, format!("assets/minecraft/textures/{rel}")))
+}
+
+/// Charge un provider `bitmap` de `include/default.json` (grille 16 colonnes de
+/// codepoints) : largeur d'encre et avance comme `BitmapProvider.load`.
+fn load_bitmap_provider(provider: &serde_json::Value, out: &mut HashMap<char, FontGlyph>) {
+    let Some(file) = provider.get("file").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some((region, path)) = font_region_and_path(file) else {
+        return;
+    };
+    let rows: Vec<Vec<char>> = provider
+        .get("chars")
+        .and_then(|v| v.as_array())
+        .map(|rows| {
+            rows.iter()
+                .map(|r| r.as_str().map(|s| s.chars().collect()).unwrap_or_default())
+                .collect()
+        })
+        .unwrap_or_default();
+    if rows.is_empty() || rows[0].is_empty() {
+        return;
+    }
+    let cols = rows[0].len();
+    let cell_h_px_json = provider
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8) as f32;
+    let ascent = provider
+        .get("ascent")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(7) as f32;
+    let img = match image::open(&path) {
+        Ok(img) => img.to_rgba8(),
+        Err(_) => return,
+    };
+    let (img_w, img_h) = img.dimensions();
+    let row_count = rows.len() as u32;
+    let cell_w = img_w / cols as u32;
+    let cell_h = img_h / row_count;
+    if cell_w == 0 || cell_h == 0 {
+        return;
+    }
+    // `BitmapProvider` : f = height / hauteur de cellule.
+    let f = cell_h_px_json / cell_h as f32;
+    let y_offset = 7.0 - ascent;
+    for (row_idx, row) in rows.iter().enumerate() {
+        for (col_idx, &ch) in row.iter().enumerate() {
+            if ch == '\0' || out.contains_key(&ch) {
+                continue;
+            }
+            let ox = col_idx as u32 * cell_w;
+            let oy = row_idx as u32 * cell_h;
+            // `getActualGlyphWidth` : dernière colonne contenant un pixel non transparent.
+            let mut ink_w = 0u32;
+            for x in (0..cell_w).rev() {
+                let mut has_ink = false;
+                for y in 0..cell_h {
+                    if img.get_pixel(ox + x, oy + y)[3] != 0 {
+                        has_ink = true;
+                        break;
+                    }
+                }
+                if has_ink {
+                    ink_w = x + 1;
+                    break;
+                }
+            }
+            let advance = (0.5 + ink_w as f32 * f) as i32 as f32 + 1.0;
+            out.insert(
+                ch,
+                FontGlyph {
+                    region,
+                    src: [ox as f32, oy as f32, cell_w as f32, cell_h as f32],
+                    size: [cell_w as f32 * f, cell_h as f32 * f],
+                    y_offset,
+                    advance,
+                },
+            );
+        }
+    }
+}
+
+/// Charge les providers d'un fichier `include/*.json`.
+fn load_bitmap_include(path: &str, out: &mut HashMap<char, FontGlyph>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let Some(providers) = json.get("providers").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for provider in providers {
+        if provider.get("type").and_then(|v| v.as_str()) == Some("bitmap") {
+            load_bitmap_provider(provider, out);
+        }
+    }
+}
+
+/// Charge la table complète des glyphes (`font/default.json` → `include/space`
+/// + `include/default` : nonlatin_european, accented, ascii ; ordre Vanilla,
+/// le premier provider qui déclare un codepoint gagne).
+pub(super) fn load_font_glyphs() -> HashMap<char, FontGlyph> {
+    let mut glyphs: HashMap<char, FontGlyph> = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string("assets/minecraft/font/default.json") {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(providers) = json.get("providers").and_then(|v| v.as_array()) {
+                for provider in providers {
+                    let ty = provider.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match ty {
+                        "reference" => {
+                            let id = provider.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            if id.ends_with("include/space") {
+                                glyphs.entry(' ').or_insert(FontGlyph {
+                                    region: "",
+                                    src: [0.0; 4],
+                                    size: [0.0; 2],
+                                    y_offset: 0.0,
+                                    advance: 4.0,
+                                });
+                                glyphs.entry('\u{200c}').or_insert(FontGlyph {
+                                    region: "",
+                                    src: [0.0; 4],
+                                    size: [0.0; 2],
+                                    y_offset: 0.0,
+                                    advance: 0.0,
+                                });
+                            } else if id.ends_with("include/default") {
+                                load_bitmap_include(
+                                    "assets/minecraft/font/include/default.json",
+                                    &mut glyphs,
+                                );
+                            }
+                            // include/unifont : non chargé (pas de planche bitmap).
+                        }
+                        "bitmap" => load_bitmap_provider(provider, &mut glyphs),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if glyphs.is_empty() {
+        return default_ascii_glyphs();
+    }
+    // Garantit un repli `?` et les caractères ASCII de base.
+    for (ch, glyph) in default_ascii_glyphs() {
+        glyphs.entry(ch).or_insert(glyph);
+    }
+    glyphs
+}
 
 /// Code CP437 d'un caractère pour `ascii.png` : la texture Vanilla suit la
 /// page de codes CP437 (**pas** Unicode/Latin-1), donc `é` = 0x82, `à` = 0x85,
@@ -133,6 +357,15 @@ impl GuiRenderer {
         self.draw_text_rot_raw(text, start_x, start_y, scale, color, angle_rad, [cx, cy]);
     }
 
+    /// Glyphe d'un caractère avec repli `?` (jamais ignoré).
+    pub(super) fn glyph_for(&self, ch: char) -> FontGlyph {
+        self.font_glyphs
+            .get(&ch)
+            .copied()
+            .or_else(|| self.font_glyphs.get(&'?').copied())
+            .unwrap_or_else(FontGlyph::fallback)
+    }
+
     fn draw_text_rot_raw(
         &mut self,
         text: &str,
@@ -145,27 +378,24 @@ impl GuiRenderer {
     ) {
         let mut cx = x;
         for ch in text.chars() {
-            let code = cp437_code(ch) as u32;
-            let col = code % 16;
-            let row = code / 16;
-            let w = self.font_widths[code as usize].max(1.0);
-            // Vanilla dessine la **cellule complète de 8 px** (`BakedGlyph.right`
-            // = pixelWidth/oversample = 8) et n'avance que de `advance`
-            // (= largeur d'encre + 1). Découper le quad à la largeur d'encre
-            // décalait les texels et déformait les glyphes.
-            let src = [(col * 8) as f32, (row * 8) as f32, 8.0, 8.0];
-            if let Some(region) = self.regions.get("minecraft_textures_font_ascii").copied() {
+            let g = self.glyph_for(ch);
+            if let Some(region) = self.regions.get(g.region).copied() {
                 let tex_w = region.tex_w.max(1.0);
                 let tex_h = region.tex_h.max(1.0);
-                let s0 = [src[0] / tex_w, src[1] / tex_h];
-                let s1 = [(src[0] + src[2]) / tex_w, (src[1] + src[3]) / tex_h];
+                let s0 = [g.src[0] / tex_w, g.src[1] / tex_h];
+                let s1 = [(g.src[0] + g.src[2]) / tex_w, (g.src[1] + g.src[3]) / tex_h];
                 let lerp = |a: [f32; 2], b: [f32; 2], t: [f32; 2]| {
                     [a[0] + (b[0] - a[0]) * t[0], a[1] + (b[1] - a[1]) * t[1]]
                 };
                 let uv_min = lerp(region.uv_min, region.uv_max, s0);
                 let uv_max = lerp(region.uv_min, region.uv_max, s1);
                 self.push_quad_rot(
-                    [cx, y, 8.0 * scale, 8.0 * scale],
+                    [
+                        cx,
+                        y + g.y_offset * scale,
+                        g.size[0] * scale,
+                        g.size[1] * scale,
+                    ],
                     [0.0, 0.0],
                     uv_min,
                     uv_max,
@@ -175,7 +405,7 @@ impl GuiRenderer {
                     pivot,
                 );
             }
-            cx += (w + 1.0) * scale;
+            cx += g.advance * scale;
         }
     }
 
@@ -206,17 +436,33 @@ impl GuiRenderer {
         self.draw_text_raw(text, x, y, scale, color)
     }
 
+    /// Texte bitmap (police par défaut Vanilla : ascii + accented + nonlatin_european).
     fn draw_text_raw(&mut self, text: &str, x: f32, y: f32, scale: f32, color: [f32; 4]) -> f32 {
-        let widths = self.font_widths;
-        self.draw_text_raw_region(
-            text,
-            x,
-            y,
-            scale,
-            color,
-            &widths,
-            "minecraft_textures_font_ascii",
-        )
+        // Chaque glyphe est échantillonné en Nearest : arrondir la position
+        // physique évite les colonnes de texels étirées.
+        let y = y.round();
+        let mut cx = x.round();
+        let start = cx;
+        for ch in text.chars() {
+            let g = self.glyph_for(ch);
+            if !g.region.is_empty() {
+                let gx = cx.round();
+                let gy = (y + g.y_offset * scale).round();
+                self.draw_region(
+                    g.region,
+                    [
+                        gx,
+                        gy,
+                        (g.size[0] * scale).round(),
+                        (g.size[1] * scale).round(),
+                    ],
+                    g.src,
+                    color,
+                );
+            }
+            cx += g.advance * scale;
+        }
+        cx - start
     }
 
     /// Texte en alphabet galactique standard (`minecraft:alt`,
@@ -405,6 +651,17 @@ mod tests {
         // Absent de CP437 → '?', jamais ignoré.
         assert_eq!(cp437_code('Ж'), b'?');
         assert_eq!(cp437_code('漢'), b'?');
+    }
+
+    /// Repli ASCII (hors `assets/`) : espace 4 px, glyphes dessinables.
+    #[test]
+    fn glyphes_ascii_par_defaut() {
+        let glyphs = default_ascii_glyphs();
+        assert_eq!(glyphs[&' '].advance, 4.0);
+        assert!(glyphs[&'A'].advance >= 5.0);
+        assert_eq!(glyphs[&'?'].region, REGION_ASCII);
+        let fallback = FontGlyph::fallback();
+        assert_eq!(fallback.advance, 6.0);
     }
 
     /// La police SGA (`ascii_sga.png`, grille identique à `alt.json`) fournit

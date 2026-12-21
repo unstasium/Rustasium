@@ -43,10 +43,10 @@ impl LauncherApp {
                         .num_columns(2)
                         .spacing([18.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new(tr.t("update_current")).color(MUTED));
+                            ui.label(RichText::new(tr.t("update_current")).color(MUTED()));
                             ui.label(format!("Rustasium Launcher v{}", env!("CARGO_PKG_VERSION")));
                             ui.end_row();
-                            ui.label(RichText::new(tr.t("about_minecraft")).color(MUTED));
+                            ui.label(RichText::new(tr.t("about_minecraft")).color(MUTED()));
                             ui.label(launcher_core::SUPPORTED_VERSION);
                             ui.end_row();
                         });
@@ -56,15 +56,15 @@ impl LauncherApp {
                 card(ui, |ui| {
                     if let Some(view) = &self.state.update_available {
                         let text = tr.t("update_available").replace("{version}", &view.version);
-                        ui.colored_label(WARNING, text);
+                        ui.colored_label(WARNING(), text);
                         if let Some(date) = &view.date {
-                            ui.label(RichText::new(date).small().color(MUTED));
+                            ui.label(RichText::new(date).small().color(MUTED()));
                         }
                         if let Some(size) = view.size {
                             ui.label(
                                 RichText::new(crate::state::InstallProgress::human_bytes(size))
                                     .small()
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                         }
                         if let Some(notes) = &view.notes {
@@ -73,7 +73,7 @@ impl LauncherApp {
                             ui.label(RichText::new(notes).small());
                         }
                     } else if !self.state.update_busy {
-                        ui.label(RichText::new(tr.t("update_none")).color(MUTED));
+                        ui.label(RichText::new(tr.t("update_none")).color(MUTED()));
                     }
 
                     if self.state.update_busy {
@@ -88,14 +88,14 @@ impl LauncherApp {
                         } else {
                             &progress.message
                         };
-                        ui.label(RichText::new(message).small().color(MUTED));
+                        ui.label(RichText::new(message).small().color(MUTED()));
                     }
 
                     if self.state.update_applied {
-                        ui.colored_label(SUCCESS, tr.t("update_restart"));
+                        ui.colored_label(SUCCESS(), tr.t("update_restart"));
                     }
                     if let Some(error) = &self.state.update_error {
-                        ui.colored_label(ERROR, format!("{} : {error}", tr.t("err_update")));
+                        ui.colored_label(ERROR(), format!("{} : {error}", tr.t("err_update")));
                     }
 
                     ui.add_space(8.0);
@@ -103,7 +103,7 @@ impl LauncherApp {
                     let mut button =
                         egui::Button::new(RichText::new(tr.t(current.label_key())).strong());
                     if current == UpdateAction::Apply || current == UpdateAction::Restart {
-                        button = button.fill(INFO);
+                        button = button.fill(INFO());
                     }
                     if ui.add_enabled(current.enabled(), button).clicked() {
                         action = Some(current);
@@ -123,14 +123,14 @@ impl LauncherApp {
                         self.instance.log_path(&self.paths).display()
                     ))
                     .small()
-                    .color(MUTED),
+                    .color(MUTED()),
                 );
 
                 section(ui, tr.t("about_shortcuts"));
                 ui.label(
                     RichText::new(tr.t("about_shortcuts_hint"))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
             });
 

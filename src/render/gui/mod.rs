@@ -93,6 +93,8 @@ pub struct GuiRenderer {
     font_widths: [f32; 256],
     /// Largeurs de la police SGA (`minecraft:alt`, ascii_sga.png).
     font_widths_sga: [f32; 256],
+    /// Table des glyphes de la police par défaut 1.20.1 (unicode + accents).
+    font_glyphs: std::collections::HashMap<char, text::FontGlyph>,
     pub enabled: bool,
 }
 
@@ -237,6 +239,7 @@ impl GuiRenderer {
             regions: atlas_region_map.clone(),
             font_widths: compute_font_widths(),
             font_widths_sga: compute_sga_font_widths(),
+            font_glyphs: text::load_font_glyphs(),
             enabled: true,
         }
     }
@@ -285,9 +288,7 @@ impl GuiRenderer {
     pub fn text_width(&self, text: &str, scale: f32) -> f32 {
         let mut w = 0.0;
         for ch in text.chars() {
-            let code = text::cp437_code(ch) as usize;
-            let cw = self.font_widths[code].max(1.0);
-            w += (cw + 1.0) * scale;
+            w += self.glyph_for(ch).advance * scale;
         }
         w
     }

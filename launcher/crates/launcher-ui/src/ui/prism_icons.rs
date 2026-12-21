@@ -70,8 +70,8 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     };
     match icon {
         Icon::New => {
-            let fill = ACCENT;
-            let st = Stroke::new(stroke.width, ACCENT_HOVER);
+            let fill = ACCENT();
+            let st = Stroke::new(stroke.width, ACCENT_HOVER());
             let rr = Rect::from_center_size(c, Vec2::splat(s * 0.78));
             painter.rect_filled(rr, CornerRadius::same(3), fill.gamma_multiply(0.25));
             stroke_rect(rr, 3.0, st);
@@ -384,7 +384,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Warning => {
             painter.add(egui::Shape::closed_line(
                 vec![p(c.x, t + s * 0.1), p(rt - s * 0.04, b - s * 0.12), p(l + s * 0.04, b - s * 0.12)],
-                Stroke::new(stroke.width, WARNING),
+                Stroke::new(stroke.width, WARNING()),
             ));
             painter.line_segment([p(c.x, c.y - s * 0.1), p(c.x, c.y + s * 0.16)], stroke);
             painter.circle_filled(p(c.x, c.y + s * 0.3), s * 0.05, color);
@@ -427,7 +427,7 @@ pub fn tool_button(
     let font = egui::FontId::proportional(12.5);
     let text_w = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), super::theme::TEXT)
+        .layout_no_wrap(label.to_string(), font.clone(), super::theme::TEXT())
         .size()
         .x
         .ceil();
@@ -442,24 +442,24 @@ pub fn tool_button(
     let painter = ui.painter();
     if hovered || checked {
         let fill = if hovered {
-            super::theme::SURFACE_HOVER
+            super::theme::SURFACE_HOVER()
         } else {
-            super::theme::SURFACE
+            super::theme::SURFACE()
         };
         painter.rect_filled(rect, CornerRadius::same(2), fill);
         if hovered {
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(2),
-                Stroke::new(1.0, super::theme::BORDER_LIGHT),
+                Stroke::new(1.0, super::theme::BORDER_LIGHT()),
                 StrokeKind::Inside,
             );
         }
     }
     let fg = if enabled {
-        super::theme::TEXT
+        super::theme::TEXT()
     } else {
-        super::theme::DISABLED
+        super::theme::DISABLED()
     };
     let icon_rect = Rect::from_center_size(
         egui::pos2(rect.left() + 7.0 + 8.0, rect.center().y),
@@ -501,12 +501,12 @@ pub fn side_button(
     let hovered = enabled && response.hovered();
     let painter = ui.painter();
     if hovered {
-        painter.rect_filled(rect, CornerRadius::same(2), super::theme::SURFACE_HOVER);
+        painter.rect_filled(rect, CornerRadius::same(2), super::theme::SURFACE_HOVER());
     }
     let fg = if !enabled {
-        super::theme::DISABLED
+        super::theme::DISABLED()
     } else if hovered {
-        super::theme::ACCENT_HOVER
+        super::theme::ACCENT_HOVER()
     } else {
         color
     };

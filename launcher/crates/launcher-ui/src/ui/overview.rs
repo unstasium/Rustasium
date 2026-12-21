@@ -42,17 +42,17 @@ impl LauncherApp {
                         .num_columns(2)
                         .spacing([18.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new(tr.t("overview_version")).color(MUTED));
+                            ui.label(RichText::new(tr.t("overview_version")).color(MUTED()));
                             ui.horizontal(|ui| {
-                                badge(ui, &version, INFO);
+                                badge(ui, &version, INFO());
                             });
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("overview_loader")).color(MUTED));
+                            ui.label(RichText::new(tr.t("overview_loader")).color(MUTED()));
                             ui.label(&loader);
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("overview_group")).color(MUTED));
+                            ui.label(RichText::new(tr.t("overview_group")).color(MUTED()));
                             ui.label(
                                 selected
                                     .as_ref()
@@ -63,7 +63,7 @@ impl LauncherApp {
 
                             if let Some(pack) = &self.instance.managed_pack {
                                 ui.label(
-                                    RichText::new(tr.t("overview_managed_pack")).color(MUTED),
+                                    RichText::new(tr.t("overview_managed_pack")).color(MUTED()),
                                 );
                                 let name = pack
                                     .name
@@ -88,7 +88,7 @@ impl LauncherApp {
                             }
 
                             if let Some(java_path) = &self.instance.java_path {
-                                ui.label(RichText::new(tr.t("java")).color(MUTED));
+                                ui.label(RichText::new(tr.t("java")).color(MUTED()));
                                 ui.label(
                                     RichText::new(java_path.display().to_string())
                                         .monospace()
@@ -97,7 +97,7 @@ impl LauncherApp {
                                 ui.end_row();
                             }
 
-                            ui.label(RichText::new(tr.t("overview_folder")).color(MUTED));
+                            ui.label(RichText::new(tr.t("overview_folder")).color(MUTED()));
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(
@@ -129,7 +129,7 @@ impl LauncherApp {
                         ui.label(
                             RichText::new(tr.t("overview_notes_saved"))
                                 .small()
-                                .color(MUTED),
+                                .color(MUTED()),
                         );
                     });
                 });
@@ -171,7 +171,7 @@ impl LauncherApp {
                                 java.source
                             ))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                         );
                     }
                     None => {
@@ -185,7 +185,7 @@ impl LauncherApp {
                     .map(|j| j.warnings.clone())
                     .unwrap_or_default()
                 {
-                    ui.colored_label(WARNING, warning);
+                    ui.colored_label(WARNING(), warning);
                 }
 
                 ui.add_space(14.0);
@@ -227,7 +227,7 @@ impl LauncherApp {
                             crate::state::InstallProgress::human_bytes(progress.bytes_downloaded)
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                     );
                     if !progress.message.is_empty() {
                         ui.label(RichText::new(&progress.message).small());

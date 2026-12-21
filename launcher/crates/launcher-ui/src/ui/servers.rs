@@ -42,14 +42,14 @@ impl LauncherApp {
                 ui.label(
                     RichText::new(tr.t("servers_hint"))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
 
                 if let Some(error) = &action_error {
-                    ui.colored_label(ERROR, format!("{} : {error}", tr.t("content_action_failed")));
+                    ui.colored_label(ERROR(), format!("{} : {error}", tr.t("content_action_failed")));
                 }
                 if !status.is_empty() {
-                    ui.colored_label(SUCCESS, &status);
+                    ui.colored_label(SUCCESS(), &status);
                 }
 
                 section(ui, tr.t("servers_add_title"));
@@ -91,27 +91,27 @@ impl LauncherApp {
                         submit = true;
                     }
                     if let Some(error) = &form_error {
-                        ui.colored_label(ERROR, error);
+                        ui.colored_label(ERROR(), error);
                     }
                 });
                 ui.label(
                     RichText::new("servers.dat")
                         .monospace()
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
 
                 section(ui, tr.t("page_servers"));
                 if let Some(error) = &scan_error {
                     ui.colored_label(
-                        ERROR,
+                        ERROR(),
                         format!("{} : {error}", tr.t("servers_scan_failed")),
                     );
                 }
                 card(ui, |ui| {
                     if servers.is_empty() {
                         if scan_error.is_none() {
-                            ui.label(RichText::new(tr.t("servers_empty")).color(MUTED));
+                            ui.label(RichText::new(tr.t("servers_empty")).color(MUTED()));
                         }
                     }
                     for server in &servers {
@@ -122,8 +122,8 @@ impl LauncherApp {
                             } else {
                                 server.name.clone()
                             };
-                            ui.label(RichText::new(label).strong().color(INFO));
-                            ui.label(RichText::new(&server.ip).small().color(MUTED));
+                            ui.label(RichText::new(label).strong().color(INFO()));
+                            ui.label(RichText::new(&server.ip).small().color(MUTED()));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -131,7 +131,7 @@ impl LauncherApp {
                                         .add_enabled(
                                             !loading,
                                             egui::Button::new(
-                                                RichText::new(tr.t("servers_delete")).color(ERROR),
+                                                RichText::new(tr.t("servers_delete")).color(ERROR()),
                                             )
                                             .small(),
                                         )

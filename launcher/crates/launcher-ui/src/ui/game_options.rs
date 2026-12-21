@@ -63,7 +63,7 @@ impl LauncherApp {
 
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(tr.t("game_options_file")).color(MUTED));
+                        ui.label(RichText::new(tr.t("game_options_file")).color(MUTED()));
                         ui.label(
                             RichText::new(expected_path.display().to_string())
                                 .monospace()
@@ -76,15 +76,15 @@ impl LauncherApp {
                                 .t("game_options_summary")
                                 .replace("{options}", &option_count.to_string())
                                 .replace("{raw}", &raw_lines.to_string());
-                            ui.label(RichText::new(summary).small().color(MUTED));
+                            ui.label(RichText::new(summary).small().color(MUTED()));
                         } else {
-                            ui.colored_label(WARNING, tr.t("game_options_missing"));
+                            ui.colored_label(WARNING(), tr.t("game_options_missing"));
                         }
                     }
                     ui.label(
                         RichText::new(tr.t("game_options_hint"))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 });
 
@@ -113,15 +113,15 @@ impl LauncherApp {
                         ui.label(tr.t("game_options_saving"));
                     }
                     if dirty && !saving {
-                        ui.colored_label(WARNING, tr.t("game_options_dirty"));
+                        ui.colored_label(WARNING(), tr.t("game_options_dirty"));
                     }
                 });
 
                 if let Some(error) = &error {
-                    ui.colored_label(ERROR, format!("{} : {error}", tr.t("err_game_options")));
+                    ui.colored_label(ERROR(), format!("{} : {error}", tr.t("err_game_options")));
                 }
                 if !status.is_empty() {
-                    ui.colored_label(SUCCESS, &status);
+                    ui.colored_label(SUCCESS(), &status);
                 }
 
                 section(ui, tr.t("game_options_display"));
@@ -131,7 +131,7 @@ impl LauncherApp {
                             .num_columns(2)
                             .spacing([18.0, 10.0])
                             .show(ui, |ui| {
-                                ui.label(RichText::new(tr.t("game_options_language")).color(MUTED));
+                                ui.label(RichText::new(tr.t("game_options_language")).color(MUTED()));
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut form.language)
@@ -157,7 +157,7 @@ impl LauncherApp {
 
                                 ui.label(
                                     RichText::new(tr.t("game_options_render_distance"))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                                 ui.add(
                                     egui::Slider::new(
@@ -170,7 +170,7 @@ impl LauncherApp {
 
                                 ui.label(
                                     RichText::new(tr.t("game_options_simulation_distance"))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                                 ui.add(
                                     egui::Slider::new(
@@ -182,7 +182,7 @@ impl LauncherApp {
                                 ui.end_row();
 
                                 ui.label(
-                                    RichText::new(tr.t("game_options_graphics_mode")).color(MUTED),
+                                    RichText::new(tr.t("game_options_graphics_mode")).color(MUTED()),
                                 );
                                 egui::ComboBox::from_id_salt("game-options-graphics")
                                     .selected_text(graphics_label(tr, form.graphics_mode))
@@ -202,12 +202,12 @@ impl LauncherApp {
                                 ui.end_row();
 
                                 ui.label(
-                                    RichText::new(tr.t("game_options_fullscreen")).color(MUTED),
+                                    RichText::new(tr.t("game_options_fullscreen")).color(MUTED()),
                                 );
                                 ui.checkbox(&mut form.fullscreen, "");
                                 ui.end_row();
 
-                                ui.label(RichText::new(tr.t("game_options_max_fps")).color(MUTED));
+                                ui.label(RichText::new(tr.t("game_options_max_fps")).color(MUTED()));
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Slider::new(
                                         &mut form.max_fps,
@@ -217,22 +217,22 @@ impl LauncherApp {
                                         ui.label(
                                             RichText::new(tr.t("game_options_unlimited"))
                                                 .small()
-                                                .color(MUTED),
+                                                .color(MUTED()),
                                         );
                                     } else {
-                                        ui.label(RichText::new("FPS").small().color(MUTED));
+                                        ui.label(RichText::new("FPS").small().color(MUTED()));
                                     }
                                 });
                                 ui.end_row();
 
-                                ui.label(RichText::new(tr.t("game_options_fov")).color(MUTED));
+                                ui.label(RichText::new(tr.t("game_options_fov")).color(MUTED()));
                                 ui.add(
                                     egui::Slider::new(&mut form.fov, MIN_FOV..=MAX_FOV).suffix("°"),
                                 );
                                 ui.end_row();
 
                                 ui.label(
-                                    RichText::new(tr.t("game_options_gui_scale")).color(MUTED),
+                                    RichText::new(tr.t("game_options_gui_scale")).color(MUTED()),
                                 );
                                 ui.horizontal(|ui| {
                                     ui.add(egui::Slider::new(
@@ -242,27 +242,27 @@ impl LauncherApp {
                                     ui.label(
                                         RichText::new(tr.t("game_options_gui_scale_hint"))
                                             .small()
-                                            .color(MUTED),
+                                            .color(MUTED()),
                                     );
                                 });
                                 ui.end_row();
 
                                 ui.label(
                                     RichText::new(tr.t("game_options_pause_on_lost_focus"))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                                 ui.checkbox(&mut form.pause_on_lost_focus, "");
                                 ui.end_row();
 
                                 ui.label(
-                                    RichText::new(tr.t("game_options_auto_jump")).color(MUTED),
+                                    RichText::new(tr.t("game_options_auto_jump")).color(MUTED()),
                                 );
                                 ui.checkbox(&mut form.auto_jump, "");
                                 ui.end_row();
 
                                 ui.label(
                                     RichText::new(tr.t("game_options_chat_visibility"))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                                 egui::ComboBox::from_id_salt("game-options-chat")
                                     .selected_text(chat_label(tr, form.chat_visibility))
@@ -292,7 +292,7 @@ impl LauncherApp {
                             .spacing([18.0, 10.0])
                             .show(ui, |ui| {
                                 ui.label(
-                                    RichText::new(tr.t("game_options_resource_packs")).color(MUTED),
+                                    RichText::new(tr.t("game_options_resource_packs")).color(MUTED()),
                                 );
                                 ui.add(
                                     egui::TextEdit::multiline(&mut form.resource_packs)
@@ -304,7 +304,7 @@ impl LauncherApp {
 
                                 ui.label(
                                     RichText::new(tr.t("game_options_incompatible_packs"))
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                                 ui.add(
                                     egui::TextEdit::multiline(
@@ -319,7 +319,7 @@ impl LauncherApp {
                     ui.label(
                         RichText::new(tr.t("game_options_packs_hint"))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 });
             });

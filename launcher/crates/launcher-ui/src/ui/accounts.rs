@@ -40,9 +40,9 @@ impl LauncherApp {
                 section(ui, tr.t("accounts_ms_title"));
                 card(ui, |ui| {
                     if !self.settings.microsoft_enabled() {
-                        ui.colored_label(INFO, tr.t("accounts_ms_disabled"));
+                        ui.colored_label(INFO(), tr.t("accounts_ms_disabled"));
                     } else if let Some(account) = &self.state.account {
-                        ui.colored_label(SUCCESS, tr.t("accounts_signed_in"));
+                        ui.colored_label(SUCCESS(), tr.t("accounts_signed_in"));
                         egui::Grid::new("account-grid")
                             .num_columns(2)
                             .spacing([12.0, 6.0])
@@ -63,7 +63,7 @@ impl LauncherApp {
                             ui.label(RichText::new(storage).small().weak());
                         }
                         if let Some(warning) = &self.state.account_warning {
-                            ui.colored_label(WARNING, warning);
+                            ui.colored_label(WARNING(), warning);
                         }
                         ui.add_space(6.0);
                         if ui.button(tr.t("btn_sign_out")).clicked() {
@@ -76,7 +76,7 @@ impl LauncherApp {
                                 RichText::new(&device.user_code)
                                     .heading()
                                     .monospace()
-                                    .color(INFO),
+                                    .color(INFO()),
                             );
                             if ui.button(tr.t("btn_copy")).clicked() {
                                 copy_code = true;
@@ -120,7 +120,7 @@ impl LauncherApp {
                     }
                     if let Some(error) = &self.state.ms_error {
                         ui.add_space(4.0);
-                        ui.colored_label(ERROR, error);
+                        ui.colored_label(ERROR(), error);
                     }
                 });
             });

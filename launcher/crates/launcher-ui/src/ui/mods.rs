@@ -64,7 +64,7 @@ impl LauncherApp {
             ui.label(
                 RichText::new(format!("{} · {}", game_version, instance_loader))
                     .small()
-                    .color(MUTED),
+                    .color(MUTED()),
             );
             if self.state.mods.local_busy {
                 ui.spinner();
@@ -120,7 +120,7 @@ impl LauncherApp {
                 });
 
                 if self.state.mods.source == ModsSource::CurseForge && !curseforge_enabled {
-                    ui.colored_label(WARNING, tr.t("mods_curseforge_disabled"));
+                    ui.colored_label(WARNING(), tr.t("mods_curseforge_disabled"));
                 }
 
                 ui.horizontal(|ui| {
@@ -151,7 +151,7 @@ impl LauncherApp {
                     });
                 }
                 if let Some(error) = &self.state.mods.error {
-                    ui.colored_label(ERROR, error);
+                    ui.colored_label(ERROR(), error);
                 }
 
                 ui.add_space(6.0);
@@ -160,13 +160,13 @@ impl LauncherApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.state.mods.results.is_empty() && !self.state.mods.busy {
-                            ui.label(RichText::new(tr.t("mods_empty_results")).color(MUTED));
+                            ui.label(RichText::new(tr.t("mods_empty_results")).color(MUTED()));
                         }
                         let results = self.state.mods.results.clone();
                         for item in results {
                             card(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&item.title).strong().color(INFO));
+                                    ui.label(RichText::new(&item.title).strong().color(INFO()));
                                     let downloads = tr
                                         .t("mods_downloads")
                                         .replace("{count}", &item.downloads.to_string());
@@ -177,13 +177,13 @@ impl LauncherApp {
                                             downloads
                                         ))
                                         .small()
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                     );
                                     if !item.loaders.is_empty() {
                                         ui.label(
                                             RichText::new(item.loaders.join(", "))
                                                 .small()
-                                                .color(MUTED),
+                                                .color(MUTED()),
                                         );
                                     }
                                     ui.with_layout(
@@ -235,7 +235,7 @@ impl LauncherApp {
                                         .join(", ");
                                     let versions_label =
                                         tr.t("mods_mc_versions").replace("{versions}", &versions);
-                                    ui.label(RichText::new(versions_label).small().color(MUTED));
+                                    ui.label(RichText::new(versions_label).small().color(MUTED()));
                                 }
 
                                 if self.state.mods.versions_for.as_deref() == Some(item.id.as_str())
@@ -245,7 +245,7 @@ impl LauncherApp {
                                         ui.label(
                                             RichText::new(tr.t("mods_no_compatible_version"))
                                                 .small()
-                                                .color(MUTED),
+                                                .color(MUTED()),
                                         );
                                     }
                                     for version in self.state.mods.versions.clone() {
@@ -259,10 +259,10 @@ impl LauncherApp {
                                                     version.channel, version.name
                                                 ))
                                                 .small()
-                                                .color(MUTED),
+                                                .color(MUTED()),
                                             );
                                             if let Some(date) = &version.date {
-                                                ui.label(RichText::new(date).small().color(MUTED));
+                                                ui.label(RichText::new(date).small().color(MUTED()));
                                             }
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -302,11 +302,11 @@ impl LauncherApp {
                         actions.push(ModsAction::RefreshLocal);
                     }
                     if let Some(error) = &self.state.mods.error {
-                        ui.colored_label(ERROR, error);
+                        ui.colored_label(ERROR(), error);
                     }
                 });
                 if !self.state.mods.status.is_empty() {
-                    ui.colored_label(SUCCESS, &self.state.mods.status);
+                    ui.colored_label(SUCCESS(), &self.state.mods.status);
                 }
                 egui::ScrollArea::vertical()
                     .id_salt("mods-local-scroll")
@@ -315,7 +315,7 @@ impl LauncherApp {
                         section(ui, tr.t("mods_local_mods"));
                         card(ui, |ui| {
                             if self.state.mods.local.mods.is_empty() {
-                                ui.label(RichText::new(tr.t("mods_local_empty")).color(MUTED));
+                                ui.label(RichText::new(tr.t("mods_local_empty")).color(MUTED()));
                             }
                             for item in self.state.mods.local.mods.clone() {
                                 local_mod_row(ui, &item, &mut actions, tr);
@@ -324,7 +324,7 @@ impl LauncherApp {
                         section(ui, tr.t("mods_local_resourcepacks"));
                         card(ui, |ui| {
                             if self.state.mods.local.resourcepacks.is_empty() {
-                                ui.label(RichText::new(tr.t("mods_local_empty")).color(MUTED));
+                                ui.label(RichText::new(tr.t("mods_local_empty")).color(MUTED()));
                             }
                             for pack in self.state.mods.local.resourcepacks.clone() {
                                 local_pack_row(ui, &pack, ModsKind::ResourcePack, &mut actions, tr);
@@ -333,7 +333,7 @@ impl LauncherApp {
                         section(ui, tr.t("mods_local_shaderpacks"));
                         card(ui, |ui| {
                             if self.state.mods.local.shaderpacks.is_empty() {
-                                ui.label(RichText::new(tr.t("mods_local_empty")).color(MUTED));
+                                ui.label(RichText::new(tr.t("mods_local_empty")).color(MUTED()));
                             }
                             for pack in self.state.mods.local.shaderpacks.clone() {
                                 local_pack_row(ui, &pack, ModsKind::Shader, &mut actions, tr);
@@ -345,13 +345,13 @@ impl LauncherApp {
 
         if let Some(error) = &self.state.mods.error {
             ui.add_space(4.0);
-            ui.colored_label(ERROR, error);
+            ui.colored_label(ERROR(), error);
         }
         if !self.state.mods.status.is_empty() {
             ui.label(
                 RichText::new(&self.state.mods.status)
                     .small()
-                    .color(SUCCESS),
+                    .color(SUCCESS()),
             );
         }
 
@@ -495,12 +495,12 @@ fn local_mod_row(
         }
         ui.label(RichText::new(&item.name).strong());
         if let Some(version) = &item.version {
-            ui.label(RichText::new(version).small().color(MUTED));
+            ui.label(RichText::new(version).small().color(MUTED()));
         }
         if !item.enabled {
-            ui.label(RichText::new(tr.t("mods_disabled")).small().color(WARNING));
+            ui.label(RichText::new(tr.t("mods_disabled")).small().color(WARNING()));
         }
-        ui.label(RichText::new(&item.file_name).small().color(MUTED));
+        ui.label(RichText::new(&item.file_name).small().color(MUTED()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("🗑").on_hover_text("Supprimer").clicked() {
                 actions.push(ModsAction::LocalDelete(
@@ -526,7 +526,7 @@ fn local_pack_row(
         }
         ui.label(&pack.name);
         if !pack.enabled {
-            ui.label(RichText::new(tr.t("mods_disabled")).small().color(WARNING));
+            ui.label(RichText::new(tr.t("mods_disabled")).small().color(WARNING()));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("🗑").on_hover_text("Supprimer").clicked() {

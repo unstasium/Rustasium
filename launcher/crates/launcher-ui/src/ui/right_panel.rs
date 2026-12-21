@@ -46,7 +46,7 @@ impl LauncherApp {
             egui::Rect::from_center_size(center, egui::vec2(84.0, 84.0)),
             egui::CornerRadius::same(2),
             if icon_resp.hovered() && summary.is_some() {
-                SURFACE_HOVER
+                SURFACE_HOVER()
             } else {
                 Color32::TRANSPARENT
             },
@@ -66,7 +66,7 @@ impl LauncherApp {
         };
         let name_resp = ui
             .add(
-                egui::Label::new(RichText::new(&display_name).size(12.5).strong().color(TEXT))
+                egui::Label::new(RichText::new(&display_name).size(12.5).strong().color(TEXT()))
                     .sense(Sense::click())
                     .wrap(),
             )
@@ -91,13 +91,13 @@ impl LauncherApp {
                         truncate(&s.loader, 18)
                     ))
                     .small()
-                    .color(MUTED),
+                    .color(MUTED()),
                 );
                 if s.play_seconds > 0 {
                     ui.label(
                         RichText::new(format!("⏱ {}", format_play_time(s.play_seconds)))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 }
             });
@@ -115,7 +115,7 @@ impl LauncherApp {
             Some(Icon::Rename),
             tr.t("prism_rename"),
             has_selection,
-            TEXT,
+            TEXT(),
         )
         .clicked()
         {
@@ -128,7 +128,7 @@ impl LauncherApp {
             Some(Icon::IconPicker),
             tr.t("prism_change_icon"),
             has_selection,
-            TEXT,
+            TEXT(),
         )
         .clicked()
         {
@@ -145,7 +145,7 @@ impl LauncherApp {
             Some(Icon::Launch),
             tr.t("prism_launch"),
             can_launch,
-            ACCENT_COLOR,
+            accent_color(),
         )
         .on_hover_text(tr.t("prism_launch"))
         .clicked()
@@ -157,7 +157,7 @@ impl LauncherApp {
             Some(Icon::Kill),
             tr.t("prism_kill"),
             has_selection && active,
-            TEXT,
+            TEXT(),
         )
         .on_hover_text(tr.t("prism_kill"))
         .clicked()
@@ -174,7 +174,7 @@ impl LauncherApp {
             Some(Icon::Edit),
             tr.t("prism_edit"),
             has_selection,
-            TEXT,
+            TEXT(),
         )
         .on_hover_text(tr.t("instance_edit_hint"))
         .clicked()
@@ -186,7 +186,7 @@ impl LauncherApp {
             Some(Icon::Group),
             tr.t("prism_change_group"),
             has_selection,
-            TEXT,
+            TEXT(),
         )
         .clicked()
         {
@@ -198,7 +198,7 @@ impl LauncherApp {
             Some(Icon::Folder),
             tr.t("prism_folder"),
             has_selection,
-            TEXT,
+            TEXT(),
         );
         if has_selection {
             egui::Popup::menu(&folder_resp).show(|ui| {
@@ -235,7 +235,7 @@ impl LauncherApp {
             Some(Icon::Export),
             tr.t("prism_export"),
             has_selection,
-            TEXT,
+            TEXT(),
         );
         if has_selection {
             egui::Popup::menu(&export_resp).show(|ui| {
@@ -254,7 +254,7 @@ impl LauncherApp {
             Some(Icon::Copy),
             tr.t("prism_copy"),
             has_selection,
-            TEXT,
+            TEXT(),
         )
         .clicked()
         {
@@ -265,7 +265,7 @@ impl LauncherApp {
             Some(Icon::Delete),
             tr.t("prism_delete"),
             has_selection,
-            ERROR,
+            ERROR(),
         )
         .on_hover_text("Retour en arrière")
         .clicked()
@@ -277,7 +277,7 @@ impl LauncherApp {
             Some(Icon::Shortcut),
             tr.t("prism_create_shortcut"),
             has_selection,
-            TEXT,
+            TEXT(),
         )
         .clicked()
         {
@@ -325,7 +325,7 @@ impl LauncherApp {
     }
 }
 
-const ACCENT_COLOR: Color32 = crate::ui::ACCENT;
+fn accent_color() -> Color32 { crate::ui::ACCENT() }
 
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {

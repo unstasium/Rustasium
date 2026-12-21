@@ -58,12 +58,12 @@ impl LauncherApp {
                     if self.state.instances.is_empty() {
                         ui.add_space((ui.available_height() * 0.35).max(24.0));
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(tr.t("sidebar_empty")).color(MUTED));
+                            ui.label(RichText::new(tr.t("sidebar_empty")).color(MUTED()));
                         });
                     } else {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(tr.t("sidebar_no_results")).color(MUTED));
+                            ui.label(RichText::new(tr.t("sidebar_no_results")).color(MUTED()));
                         });
                     }
                     return;
@@ -99,21 +99,21 @@ impl LauncherApp {
                         } else {
                             Icon::ChevronDown
                         },
-                        if head_resp.hovered() { ACCENT } else { MUTED },
+                        if head_resp.hovered() { ACCENT() } else { MUTED() },
                     );
                     painter.text(
                         egui::pos2(head_rect.left() + 22.0, head_rect.center().y),
                         Align2::LEFT_CENTER,
                         &group_label,
                         FontId::proportional(12.0),
-                        if head_resp.hovered() { TEXT } else { MUTED },
+                        if head_resp.hovered() { TEXT() } else { MUTED() },
                     );
                     painter.text(
                         egui::pos2(head_rect.left() + 30.0 + group_label.chars().count() as f32 * 6.6, head_rect.center().y),
                         Align2::LEFT_CENTER,
                         format!("({})", instances.len()),
                         FontId::proportional(11.0),
-                        DISABLED,
+                        DISABLED(),
                     );
                     if head_resp.clicked() {
                         self.state.toggle_group_collapsed(group.as_deref());
@@ -177,7 +177,7 @@ impl LauncherApp {
                                         paint_instance_icon(ui.painter(), r, &summary.name, icon, false);
                                         ui.vertical(|ui| {
                                             ui.label(RichText::new(&summary.name).strong().size(12.5));
-                                            ui.label(RichText::new(summary.subtitle()).small().color(MUTED));
+                                            ui.label(RichText::new(summary.subtitle()).small().color(MUTED()));
                                         });
                                     });
                                     ui.separator();
@@ -375,7 +375,7 @@ fn instance_tile(
             painter.rect_stroke(
                 icon_rect,
                 egui::CornerRadius::same(2),
-                Stroke::new(1.0, BORDER_LIGHT),
+                Stroke::new(1.0, BORDER_LIGHT()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -387,7 +387,7 @@ fn instance_tile(
             egui::pos2(icon_rect.right() - 2.0, icon_rect.top() + 4.0),
             egui::vec2(12.0, 12.0),
         );
-        prism_icons::paint(painter, badge, Icon::Launch, ACCENT);
+        prism_icons::paint(painter, badge, Icon::Launch, ACCENT());
     }
 
     // Texte centré, surligné en vert Prism uniquement autour du texte.
@@ -397,21 +397,21 @@ fn instance_tile(
         egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
     );
     if selected {
-        painter.rect_filled(text_rect, egui::CornerRadius::same(1), ACCENT);
+        painter.rect_filled(text_rect, egui::CornerRadius::same(1), ACCENT());
     } else if response.hovered() {
         painter.rect_filled(
             text_rect,
             egui::CornerRadius::same(1),
-            SURFACE_HOVER.gamma_multiply(0.6),
+            SURFACE_HOVER().gamma_multiply(0.6),
         );
     }
     let (line1, line2) = wrap_two_lines(&summary.name, 17);
     let fg = if selected {
-        ON_ACCENT
+        ON_ACCENT()
     } else if response.hovered() {
-        ACCENT_HOVER
+        ACCENT_HOVER()
     } else {
-        TEXT
+        TEXT()
     };
     let font = FontId::proportional(11.5);
     if line2.is_empty() {

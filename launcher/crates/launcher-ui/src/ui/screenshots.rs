@@ -44,23 +44,23 @@ impl LauncherApp {
                 });
 
                 if let Some(error) = &action_error {
-                    ui.colored_label(ERROR, format!("{} : {error}", tr.t("content_action_failed")));
+                    ui.colored_label(ERROR(), format!("{} : {error}", tr.t("content_action_failed")));
                 }
                 if !status.is_empty() {
-                    ui.colored_label(SUCCESS, &status);
+                    ui.colored_label(SUCCESS(), &status);
                 }
 
                 section(ui, tr.t("page_screenshots"));
                 if let Some(error) = &scan_error {
                     ui.colored_label(
-                        ERROR,
+                        ERROR(),
                         format!("{} : {error}", tr.t("screenshots_scan_failed")),
                     );
                 }
                 card(ui, |ui| {
                     if screenshots.is_empty() {
                         if scan_error.is_none() {
-                            ui.label(RichText::new(tr.t("screenshots_empty")).color(MUTED));
+                            ui.label(RichText::new(tr.t("screenshots_empty")).color(MUTED()));
                         }
                     }
                     for shot in &screenshots {
@@ -70,17 +70,17 @@ impl LauncherApp {
                             ui.label(
                                 RichText::new(human_file_size(shot.size_bytes))
                                     .small()
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                             let modified = tr
                                 .t("screenshots_modified")
                                 .replace("{date}", &format_unix_time(shot.modified));
-                            ui.label(RichText::new(modified).small().color(MUTED));
+                            ui.label(RichText::new(modified).small().color(MUTED()));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .small_button(RichText::new(tr.t("screenshots_delete")).color(ERROR))
+                                        .small_button(RichText::new(tr.t("screenshots_delete")).color(ERROR()))
                                         .clicked()
                                     {
                                         actions.push(ScreenshotsAction::Delete(shot.name.clone()));
@@ -95,7 +95,7 @@ impl LauncherApp {
                     RichText::new(screenshots_dir.display().to_string())
                         .monospace()
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
             });
 

@@ -66,27 +66,27 @@ impl LauncherApp {
                 ui.label(
                     RichText::new(tr.t("backups_export_hint"))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
 
                 if let Some(error) = &content_action_error {
-                    ui.colored_label(ERROR, format!("{} : {error}", tr.t("content_action_failed")));
+                    ui.colored_label(ERROR(), format!("{} : {error}", tr.t("content_action_failed")));
                 }
                 if !content_status.is_empty() {
-                    ui.colored_label(SUCCESS, &content_status);
+                    ui.colored_label(SUCCESS(), &content_status);
                 }
                 if !backups_status.is_empty() {
-                    ui.colored_label(INFO, &backups_status);
+                    ui.colored_label(INFO(), &backups_status);
                 }
 
                 section(ui, tr.t("backups_worlds"));
                 if let Some(error) = &worlds_error {
-                    ui.colored_label(ERROR, format!("{} : {error}", tr.t("worlds_scan_failed")));
+                    ui.colored_label(ERROR(), format!("{} : {error}", tr.t("worlds_scan_failed")));
                 }
                 card(ui, |ui| {
                     if worlds.is_empty() {
                         if worlds_error.is_none() {
-                            ui.label(RichText::new(tr.t("worlds_empty")).color(MUTED));
+                            ui.label(RichText::new(tr.t("worlds_empty")).color(MUTED()));
                         }
                     }
                     for world in &worlds {
@@ -100,17 +100,17 @@ impl LauncherApp {
                             ui.label(
                                 RichText::new(human_file_size(world.size_bytes))
                                     .small()
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                             let modified = tr
                                 .t("worlds_modified")
                                 .replace("{date}", &format_unix_time(world.modified));
-                            ui.label(RichText::new(modified).small().color(MUTED));
+                            ui.label(RichText::new(modified).small().color(MUTED()));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .small_button(RichText::new(tr.t("worlds_delete")).color(ERROR))
+                                        .small_button(RichText::new(tr.t("worlds_delete")).color(ERROR()))
                                         .clicked()
                                     {
                                         actions.push(BackupsAction::RequestDeleteWorld(
@@ -127,18 +127,18 @@ impl LauncherApp {
                             ui.label(
                                 RichText::new(tr.t("worlds_backups"))
                                     .small()
-                                    .color(MUTED),
+                                    .color(MUTED()),
                             );
                             if let Some(error) = &world.backups_error {
                                 ui.colored_label(
-                                    ERROR,
+                                    ERROR(),
                                     format!("{} : {error}", tr.t("worlds_backups_failed")),
                                 );
                             } else if world.backups.is_empty() {
                                 ui.label(
                                     RichText::new(tr.t("worlds_backups_empty"))
                                         .small()
-                                        .color(MUTED),
+                                        .color(MUTED()),
                                 );
                             }
                             for backup in &world.backups {
@@ -147,12 +147,12 @@ impl LauncherApp {
                                     ui.label(
                                         RichText::new(human_file_size(backup.size_bytes))
                                             .small()
-                                            .color(MUTED),
+                                            .color(MUTED()),
                                     );
                                     ui.label(
                                         RichText::new(format_unix_time(backup.modified))
                                             .small()
-                                            .color(MUTED),
+                                            .color(MUTED()),
                                     );
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -184,7 +184,7 @@ impl LauncherApp {
                     RichText::new(saves_dir.display().to_string())
                         .monospace()
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                 );
 
                 section(ui, tr.t("backups_instance"));
@@ -196,13 +196,13 @@ impl LauncherApp {
                             self.instance.effective_version(),
                             self.instance.loader
                         ))
-                        .color(INFO),
+                        .color(INFO()),
                     );
                     ui.label(
                         RichText::new(self.instance.effective_id())
                             .monospace()
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 });
 
@@ -253,7 +253,7 @@ fn world_icon(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>) {
             egui::Align2::CENTER_CENTER,
             "🗺",
             egui::FontId::proportional(15.0),
-            MUTED,
+            MUTED(),
         );
     }
 }

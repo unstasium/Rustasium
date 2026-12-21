@@ -39,7 +39,7 @@ impl LauncherApp {
                                     java.source
                                 ))
                                 .small()
-                                .color(MUTED),
+                                .color(MUTED()),
                             );
                         }
                         None => {
@@ -53,7 +53,7 @@ impl LauncherApp {
                         .map(|java| java.warnings.clone())
                         .unwrap_or_default()
                     {
-                        ui.colored_label(WARNING, warning);
+                        ui.colored_label(WARNING(), warning);
                     }
 
                     section(ui, tr.t("settings_java_path"));
@@ -61,7 +61,7 @@ impl LauncherApp {
                     ui.label(
                         RichText::new(tr.t("settings_java_hint"))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 });
 

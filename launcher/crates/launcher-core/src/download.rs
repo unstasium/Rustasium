@@ -133,19 +133,21 @@ pub struct Downloader {
 impl Downloader {
     /// Crée un client avec le parallélisme et la progression donnés.
     pub fn new(concurrency: usize, progress: Arc<dyn Progress>) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(concat!(
-                "mcrs-launcher/",
-                env!("CARGO_PKG_VERSION"),
-                " (+https://piston-meta.mojang.com)"
-            ))
-            .timeout(Duration::from_secs(300))
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|source| Error::Http {
-                url: "client HTTP".into(),
-                source,
-            })?;
+        let client = crate::proxy::apply(
+            reqwest::Client::builder()
+                .user_agent(concat!(
+                    "mcrs-launcher/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (+https://piston-meta.mojang.com)"
+                ))
+                .timeout(Duration::from_secs(300))
+                .connect_timeout(Duration::from_secs(30)),
+        )
+        .build()
+        .map_err(|source| Error::Http {
+            url: "client HTTP".into(),
+            source,
+        })?;
         Ok(Self {
             client,
             concurrency: concurrency.max(1),

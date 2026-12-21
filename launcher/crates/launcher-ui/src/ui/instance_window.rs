@@ -7,7 +7,7 @@ use egui::{Color32, RichText};
 use crate::app::LauncherApp;
 use crate::state::{LocalPackView, LogLevel, ModsKind, Page};
 use crate::ui::prism_icons::{self, Icon};
-use crate::ui::{ALTERNATE, BASE, ERROR, MUTED, SUCCESS, WARNING};
+use crate::ui::{ALTERNATE, BASE, MUTED};
 
 struct NavPage {
     page: Page,
@@ -72,7 +72,7 @@ impl LauncherApp {
             .collapsible(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BASE)
+                    .fill(BASE())
                     .inner_margin(egui::Margin::same(0)),
             )
             .show(ctx, |ui| {
@@ -85,7 +85,7 @@ impl LauncherApp {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     // Liste verticale des pages (PageContainer).
                     egui::Frame::new()
-                        .fill(crate::ui::PANEL)
+                        .fill(crate::ui::PANEL())
                         .inner_margin(egui::Margin::symmetric(4, 6))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -111,13 +111,13 @@ impl LauncherApp {
                                             painter.rect_filled(
                                                 rect,
                                                 egui::CornerRadius::same(2),
-                                                crate::ui::ACCENT.gamma_multiply(0.28),
+                                                crate::ui::ACCENT().gamma_multiply(0.28),
                                             );
                                         } else if resp.hovered() {
                                             painter.rect_filled(
                                                 rect,
                                                 egui::CornerRadius::same(2),
-                                                crate::ui::SURFACE_HOVER,
+                                                crate::ui::SURFACE_HOVER(),
                                             );
                                         }
                                         let icon_rect = egui::Rect::from_center_size(
@@ -128,14 +128,14 @@ impl LauncherApp {
                                             painter,
                                             icon_rect,
                                             entry.icon,
-                                            if active { crate::ui::ACCENT } else { crate::ui::TEXT },
+                                            if active { crate::ui::ACCENT() } else { crate::ui::TEXT() },
                                         );
                                         painter.text(
                                             egui::pos2(rect.left() + 34.0, rect.center().y),
                                             egui::Align2::LEFT_CENTER,
                                             label,
                                             egui::FontId::proportional(12.5),
-                                            crate::ui::TEXT,
+                                            crate::ui::TEXT(),
                                         );
                                         if resp.clicked() && !active {
                                             new_page = Some(entry.page);
@@ -147,7 +147,7 @@ impl LauncherApp {
 
                     // Contenu de la page + en-tête PageContainer.
                     egui::Frame::new()
-                        .fill(BASE)
+                        .fill(BASE())
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -159,7 +159,7 @@ impl LauncherApp {
                                     RichText::new(tr.t(current.prism_label_key()))
                                         .size(16.0)
                                         .strong()
-                                        .color(crate::ui::TEXT),
+                                        .color(crate::ui::TEXT()),
                                 );
                             });
                             ui.add_space(4.0);
@@ -280,9 +280,8 @@ impl LauncherApp {
         let mut scroll_bottom = false;
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.state.console.autoscroll, tr.t("prism_keep_updating"));
-            let mut wrap = self.settings.show_console;
-            ui.checkbox(&mut wrap, tr.t("prism_wrap_lines"));
-            ui.checkbox(&mut wrap, tr.t("prism_color_lines"));
+            ui.checkbox(&mut self.log_wrap, tr.t("prism_wrap_lines"));
+            ui.checkbox(&mut self.log_colorize, tr.t("prism_color_lines"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(tr.t("prism_clear")).clicked() {
                     clear = true;
@@ -299,15 +298,27 @@ impl LauncherApp {
         });
         ui.add_space(4.0);
         let available = ui.available_height() - 72.0;
+        let log_bg = if crate::ui::theme::is_light() {
+            Color32::from_rgb(0xf7, 0xf8, 0xfa)
+        } else {
+            Color32::from_rgb(0x1a, 0x1a, 0x1a)
+        };
+        let wrap = self.log_wrap;
+        let colorize = self.log_colorize;
         egui::Frame::new()
-            .fill(Color32::from_rgb(0x1a, 0x1a, 0x1a))
+            .fill(log_bg)
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 ui.set_min_height(available.max(80.0));
                 ui.set_max_height(available.max(80.0));
                 let filter = self.log_search.trim().to_lowercase();
                 let autoscroll = self.state.console.autoscroll;
-                egui::ScrollArea::vertical()
+                let scroll = if wrap {
+                    egui::ScrollArea::vertical()
+                } else {
+                    egui::ScrollArea::both()
+                };
+                scroll
                     .id_salt("prism-log-scroll")
                     .auto_shrink([false, false])
                     .stick_to_bottom(autoscroll)
@@ -316,18 +327,27 @@ impl LauncherApp {
                             if !filter.is_empty() && !line.text.to_lowercase().contains(&filter) {
                                 continue;
                             }
-                            let color = match line.level {
-                                LogLevel::Info => Color32::from_rgb(220, 220, 220),
-                                LogLevel::Warn => WARNING,
-                                LogLevel::Error => ERROR,
-                                LogLevel::System => SUCCESS,
+                            let color = if !colorize {
+                                crate::ui::TEXT()
+                            } else {
+                                match line.level {
+                                    LogLevel::Info => crate::ui::TEXT(),
+                                    LogLevel::Warn => crate::ui::WARNING(),
+                                    LogLevel::Error => crate::ui::ERROR(),
+                                    LogLevel::System => crate::ui::SUCCESS(),
+                                }
                             };
-                            ui.label(
+                            let label = egui::Label::new(
                                 RichText::new(&line.text)
                                     .monospace()
                                     .size(11.5)
                                     .color(color),
                             );
+                            if wrap {
+                                ui.add(label);
+                            } else {
+                                ui.add(label.extend());
+                            }
                         }
                     });
             });
@@ -472,7 +492,7 @@ impl LauncherApp {
                         self.instance.loader, self.instance.mc_version
                     ))
                     .small()
-                    .color(MUTED),
+                    .color(MUTED()),
                 );
             });
             ui.separator();
@@ -485,7 +505,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_change_version"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -496,7 +516,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_install_loader"),
                     !self.loader_busy,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -508,7 +528,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_open_minecraft"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -519,7 +539,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_reload"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -530,7 +550,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_download_all"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -597,7 +617,7 @@ impl LauncherApp {
         ui.label(
             RichText::new("Les mises à jour de packs gérés sont gérées par le launcher.")
                 .small()
-                .color(MUTED),
+                .color(MUTED()),
         );
     }
 
@@ -670,7 +690,7 @@ impl LauncherApp {
                         .replace("{installed}", &installed.to_string())
                         .replace("{enabled}", &enabled.to_string()),
                 )
-                .color(MUTED),
+                .color(MUTED()),
             );
             if self.state.mods.local_busy {
                 ui.spinner();
@@ -683,7 +703,7 @@ impl LauncherApp {
                 ui.set_min_width((ui.available_width() - 130.0).max(260.0));
                 let list_h = (ui.available_height() - 34.0).max(120.0);
                 egui::Frame::new()
-                    .fill(crate::ui::SURFACE)
+                    .fill(crate::ui::SURFACE())
                     .inner_margin(egui::Margin::same(1))
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
@@ -698,7 +718,7 @@ impl LauncherApp {
                                     ui.label(
                                         RichText::new(tr.t("mods_local_empty"))
                                             .small()
-                                            .color(MUTED),
+                                            .color(MUTED()),
                                     );
                                 }
                                 for (idx, (file, name, version, is_enabled)) in
@@ -715,24 +735,24 @@ impl LauncherApp {
                                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                     let painter = ui.painter();
                                     let fill = if selected {
-                                        crate::ui::ACCENT.gamma_multiply(0.35)
+                                        crate::ui::ACCENT().gamma_multiply(0.35)
                                     } else if resp.hovered() {
-                                        crate::ui::SURFACE_HOVER
+                                        crate::ui::SURFACE_HOVER()
                                     } else if idx % 2 == 0 {
-                                        ALTERNATE
+                                        ALTERNATE()
                                     } else {
-                                        BASE
+                                        BASE()
                                     };
                                     painter.rect_filled(rect, egui::CornerRadius::same(0), fill);
                                     let box_rect = egui::Rect::from_center_size(
                                         egui::pos2(rect.left() + 16.0, rect.center().y),
                                         egui::vec2(14.0, 14.0),
                                     );
-                                    painter.rect_filled(box_rect, egui::CornerRadius::same(2), BASE);
+                                    painter.rect_filled(box_rect, egui::CornerRadius::same(2), BASE());
                                     painter.rect_stroke(
                                         box_rect,
                                         egui::CornerRadius::same(2),
-                                        egui::Stroke::new(1.0, MUTED),
+                                        egui::Stroke::new(1.0, MUTED()),
                                         egui::StrokeKind::Inside,
                                     );
                                     if *is_enabled {
@@ -740,7 +760,7 @@ impl LauncherApp {
                                             painter,
                                             box_rect.shrink(2.0),
                                             Icon::Check,
-                                            crate::ui::ACCENT,
+                                            crate::ui::ACCENT(),
                                         );
                                     }
                                     if resp.clicked() {
@@ -760,9 +780,9 @@ impl LauncherApp {
                                         name,
                                         egui::FontId::proportional(12.5),
                                         if *is_enabled {
-                                            crate::ui::TEXT
+                                            crate::ui::TEXT()
                                         } else {
-                                            MUTED
+                                            MUTED()
                                         },
                                     );
                                     if let Some(version) = version {
@@ -771,7 +791,7 @@ impl LauncherApp {
                                             egui::Align2::LEFT_CENTER,
                                             version,
                                             egui::FontId::proportional(11.0),
-                                            MUTED,
+                                            MUTED(),
                                         );
                                     }
                                     painter.text(
@@ -779,7 +799,7 @@ impl LauncherApp {
                                         egui::Align2::RIGHT_CENTER,
                                         file,
                                         egui::FontId::proportional(10.5),
-                                        MUTED,
+                                        MUTED(),
                                     );
                                 }
                             });
@@ -805,7 +825,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_add_file"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -817,7 +837,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_remove"),
                     has_selected,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -830,7 +850,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_enable"),
                     has_selected,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -841,7 +861,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_disable"),
                     has_selected,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -853,7 +873,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_view_folder"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -864,7 +884,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_refresh"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {
@@ -932,7 +952,7 @@ impl LauncherApp {
                     if ui.button(tr.t("prism_refresh")).clicked() {
                         self.selected_log_file = None;
                     }
-                    ui.label(RichText::new(format!("{} fichiers", files.len())).small().color(MUTED));
+                    ui.label(RichText::new(format!("{} fichiers", files.len())).small().color(MUTED()));
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("other-logs-list")
@@ -964,7 +984,7 @@ impl LauncherApp {
                             ui.label(RichText::new(content).monospace().size(11.0));
                         });
                 } else {
-                    ui.label(RichText::new("Sélectionnez un journal.").small().color(MUTED));
+                    ui.label(RichText::new("Sélectionnez un journal.").small().color(MUTED()));
                 }
             });
             ui.separator();
@@ -976,7 +996,7 @@ impl LauncherApp {
                     None,
                     tr.t("prism_view_folder"),
                     true,
-                    crate::ui::TEXT,
+                    crate::ui::TEXT(),
                 )
                 .clicked()
                 {

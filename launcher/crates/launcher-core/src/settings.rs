@@ -72,6 +72,33 @@ impl UiTheme {
     }
 }
 
+/// Type de proxy réseau du launcher (`ProxyType` Prism).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyType {
+    /// Réglages système / variables d'environnement.
+    System,
+    /// Pas de proxy.
+    #[default]
+    None,
+    /// Proxy SOCKS5.
+    Socks5,
+    /// Proxy HTTP.
+    Http,
+}
+
+impl ProxyType {
+    /// Identifiant Prism (`system`, `none`, `socks5`, `http`).
+    pub fn id(self) -> &'static str {
+        match self {
+            ProxyType::System => "system",
+            ProxyType::None => "none",
+            ProxyType::Socks5 => "socks5",
+            ProxyType::Http => "http",
+        }
+    }
+}
+
 /// Mode de tri des instances (Prism `InstSortMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,6 +150,34 @@ pub struct LauncherSettings {
     pub auto_java_download: bool,
     /// Choisir automatiquement un JRE local compatible.
     pub auto_java_switch: bool,
+    /// Type de proxy réseau (`ProxyType` Prism).
+    #[serde(default)]
+    pub proxy_type: ProxyType,
+    /// Adresse du proxy (`127.0.0.1` par défaut).
+    #[serde(default)]
+    pub proxy_host: String,
+    /// Port du proxy (`8080` par défaut).
+    #[serde(default = "default_proxy_port")]
+    pub proxy_port: u16,
+    /// Nom d'utilisateur du proxy (optionnel).
+    #[serde(default)]
+    pub proxy_user: String,
+    /// Mot de passe du proxy (optionnel, stocké en clair comme Prism).
+    #[serde(default)]
+    pub proxy_pass: String,
+    /// Éditeur de texte externe (page Outils externes).
+    #[serde(default)]
+    pub text_editor: Option<PathBuf>,
+    /// Chemin de JProfiler (page Outils externes).
+    #[serde(default)]
+    pub jprofiler_path: Option<PathBuf>,
+    /// Chemin de VisualVM (page Outils externes).
+    #[serde(default)]
+    pub visualvm_path: Option<PathBuf>,
+}
+
+fn default_proxy_port() -> u16 {
+    8080
 }
 
 impl Default for LauncherSettings {
@@ -145,6 +200,14 @@ impl Default for LauncherSettings {
             show_console: false,
             auto_java_download: true,
             auto_java_switch: true,
+            proxy_type: ProxyType::None,
+            proxy_host: String::new(),
+            proxy_port: default_proxy_port(),
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
+            text_editor: None,
+            jprofiler_path: None,
+            visualvm_path: None,
         }
     }
 }

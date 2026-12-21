@@ -88,6 +88,10 @@ pub struct LauncherApp {
     pub new_instance_tab: AddInstanceTab,
     /// Filtre de recherche de la console (page Journal).
     pub log_search: String,
+    /// Retour à la ligne des lignes du journal (`LogPage` Prism).
+    pub log_wrap: bool,
+    /// Coloration des lignes du journal par niveau (`LogPage` Prism).
+    pub log_colorize: bool,
     /// Filtre local des pages Mods / packs de ressources / shaders.
     pub resource_filter: String,
     /// Fichier sélectionné dans ces pages.
@@ -103,12 +107,13 @@ pub struct LauncherApp {
 impl LauncherApp {
     /// Construit l'application (réglages, chemins, instance, backend).
     pub fn new(cc: &eframe::CreationContext<'_>, dir_override: Option<PathBuf>) -> Self {
-        ui::theme::apply(&cc.egui_ctx);
         let mut warnings = Vec::new();
         let settings = LauncherSettings::load().unwrap_or_else(|e| {
             warnings.push(format!("réglages illisibles ({e}) : valeurs par défaut"));
             LauncherSettings::default()
         });
+        ui::theme::apply(&cc.egui_ctx, settings.ui_theme);
+        launcher_core::proxy::configure(&settings);
         let paths = resolve_paths(&settings, dir_override.as_deref(), &mut warnings);
         let manager = InstanceManager::new(paths.clone());
         let mut summaries = match manager.list() {
@@ -191,6 +196,8 @@ impl LauncherApp {
             instance_window_open: false,
             new_instance_tab: AddInstanceTab::Custom,
             log_search: String::new(),
+            log_wrap: true,
+            log_colorize: true,
             resource_filter: String::new(),
             resource_selected: None,
             selected_log_file: None,
@@ -714,6 +721,7 @@ impl LauncherApp {
     /// Applique les réglages enregistrés et recharge ce qui en dépend.
     pub fn apply_saved_settings(&mut self) {
         self.settings = self.settings_draft.clone();
+        launcher_core::proxy::configure(&self.settings);
         self.tr = Tr::new(self.settings.language);
         let mut warnings = Vec::new();
         self.paths = resolve_paths(&self.settings, None, &mut warnings);
@@ -1037,7 +1045,7 @@ impl LauncherApp {
         if let Some(view) = &self.state.update_available {
             ui.horizontal(|ui| {
                 let text = tr.t("update_available").replace("{version}", &view.version);
-                ui.colored_label(ui::WARNING, text)
+                ui.colored_label(ui::WARNING(), text)
                     .on_hover_text(view.notes.clone().unwrap_or_default());
                 if let Some(size) = view.size {
                     ui.label(
@@ -1076,10 +1084,10 @@ impl LauncherApp {
         }
 
         if self.state.update_applied {
-            ui.colored_label(ui::SUCCESS, tr.t("update_restart"));
+            ui.colored_label(ui::SUCCESS(), tr.t("update_restart"));
         } else if let Some(error) = &self.state.update_error {
             if !self.state.update_busy && self.update_info.is_some() {
-                ui.colored_label(ui::ERROR, format!("{} : {error}", tr.t("err_update")));
+                ui.colored_label(ui::ERROR(), format!("{} : {error}", tr.t("err_update")));
             }
         }
     }
@@ -1732,6 +1740,8 @@ impl eframe::App for LauncherApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         let ctx = ui.ctx().clone();
+        // Repeint toute l'interface si le thème Système/Sombre/Clair change.
+        ui::theme::apply(&ctx, self.settings.ui_theme);
         self.handle_shortcuts(&ctx);
         self.flush_play_session(false);
 
@@ -1739,19 +1749,25 @@ impl eframe::App for LauncherApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(ui::PANEL)
+                    .fill(ui::PANEL())
                     .inner_margin(egui::Margin::symmetric(6, 4))
-                    .stroke(egui::Stroke::new(1.0, ui::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, ui::BORDER())),
             )
-            .show(ui, |ui| self.toolbar(ui));
+            .show(ui, |ui| {
+                if self.settings.menu_bar_instead_of_toolbar {
+                    self.menu_bar(ui);
+                } else {
+                    self.toolbar(ui);
+                }
+            });
 
         egui::Panel::bottom("prism-status-bar")
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(ui::PANEL)
+                    .fill(ui::PANEL())
                     .inner_margin(egui::Margin::symmetric(8, 3))
-                    .stroke(egui::Stroke::new(1.0, ui::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, ui::BORDER())),
             )
             .show(ui, |ui| self.status_bar(ui));
 
@@ -1759,9 +1775,9 @@ impl eframe::App for LauncherApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(ui::PANEL)
+                    .fill(ui::PANEL())
                     .inner_margin(egui::Margin::symmetric(8, 3))
-                    .stroke(egui::Stroke::new(1.0, ui::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, ui::BORDER())),
             )
             .show(ui, |ui| self.news_bar(ui));
 
@@ -1771,16 +1787,16 @@ impl eframe::App for LauncherApp {
             .min_size(156.0)
             .frame(
                 egui::Frame::new()
-                    .fill(ui::PANEL)
+                    .fill(ui::PANEL())
                     .inner_margin(egui::Margin::symmetric(6, 4))
-                    .stroke(egui::Stroke::new(1.0, ui::BORDER)),
+                    .stroke(egui::Stroke::new(1.0, ui::BORDER())),
             )
             .show(ui, |ui| self.right_panel(ui));
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(ui::BASE)
+                    .fill(ui::BASE())
                     .inner_margin(egui::Margin::same(4)),
             )
             .show(ui, |ui| {

@@ -142,33 +142,60 @@ pub fn language_display_name(code: &str) -> String {
     }
 }
 
+/// Nom natif d'une langue lu dans son fichier (`language.name` / `language.region`),
+/// comme `LanguageInfo.toComponent()` du pack Vanilla.
+fn language_own_name(code: &str) -> Option<String> {
+    let text =
+        std::fs::read_to_string(format!("assets/minecraft/lang/{code}.json")).ok()?;
+    let map: std::collections::HashMap<String, String> = serde_json::from_str(&text).ok()?;
+    let name = map.get("language.name")?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let region = map
+        .get("language.region")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    Some(match region {
+        Some(region) => format!("{name} ({region})"),
+        None => name,
+    })
+}
+
 /// Langues disponibles, façon `LanguageManager.getLanguages()` (TreeMap trié
 /// par code) : `(code, libellé « Nom (Région) »)`.
 /// Scanne `assets/minecraft/lang/*.json` ; si seul `en_us` est présent ou si le
 /// dossier est vide/absent, « English (US) » (en_us) est exposée.
+/// Le résultat est mis en cache (les JSON de langue pèsent ~100 Mo au total).
 pub fn available_languages() -> Vec<(String, String)> {
-    let mut codes: Vec<String> = std::fs::read_dir("assets/minecraft/lang")
-        .map(|rd| {
-            rd.filter_map(|e| {
-                let p = e.ok()?.path();
-                let name = p.file_name()?.to_str()?.to_owned();
-                name.strip_suffix(".json").map(str::to_owned)
-            })
-            .collect()
+    static CACHE: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut codes: Vec<String> = std::fs::read_dir("assets/minecraft/lang")
+                .map(|rd| {
+                    rd.filter_map(|e| {
+                        let p = e.ok()?.path();
+                        let name = p.file_name()?.to_str()?.to_owned();
+                        name.strip_suffix(".json").map(str::to_owned)
+                    })
+                    .collect()
+                })
+                .unwrap_or_default();
+            codes.sort();
+            codes.dedup();
+            if codes.is_empty() {
+                codes.push("en_us".to_string());
+            }
+            codes
+                .into_iter()
+                .map(|code| {
+                    let display =
+                        language_own_name(&code).unwrap_or_else(|| language_display_name(&code));
+                    (code, display)
+                })
+                .collect()
         })
-        .unwrap_or_default();
-    codes.sort();
-    codes.dedup();
-    if codes.is_empty() {
-        codes.push("en_us".to_string());
-    }
-    codes
-        .into_iter()
-        .map(|code| {
-            let display = language_display_name(&code);
-            (code, display)
-        })
-        .collect()
+        .clone()
 }
 
 /// Dessine `LanguageSelectScreen` (fond dirt : ouverture depuis le titre).
@@ -428,10 +455,14 @@ mod tests {
     #[test]
     fn available_languages_count() {
         let langs = available_languages();
-        assert_eq!(langs[0].0, "en_us");
-        assert_eq!(langs[0].1, "English (US)");
+        // Avec les assets réels, la liste est triée par code (af_za d'abord).
+        let en = langs
+            .iter()
+            .find(|(code, _)| code == "en_us")
+            .expect("en_us livré");
+        assert_eq!(en.1, "English (United States)");
         assert!(
-            langs.iter().any(|(code, _)| code == "fr_fr"),
+            langs.iter().any(|(code, label)| code == "fr_fr" && label == "Français (France)"),
             "français livré : {langs:?}"
         );
         assert_eq!(language_display_name("en_us"), "English (US)");

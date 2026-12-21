@@ -40,13 +40,16 @@ pub use theme::{
 };
 
 /// Couleur d'information (alias de l'accent).
-pub const INFO: Color32 = ACCENT;
+#[allow(non_snake_case)]
+pub fn INFO() -> Color32 {
+    ACCENT()
+}
 
 /// Carte légère utilisée pour les blocs de contenu.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(egui::Stroke::new(1.0, BORDER))
+        .fill(SURFACE())
+        .stroke(egui::Stroke::new(1.0, BORDER()))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(14, 12))
         .show(ui, |ui| {
@@ -60,10 +63,10 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) -> egui::Response {
     ui.add_space(4.0);
     let response = ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(22.0).strong().color(TEXT));
+        ui.label(RichText::new(title).size(22.0).strong().color(TEXT()));
         if let Some(subtitle) = subtitle {
             ui.add_space(6.0);
-            ui.label(RichText::new(subtitle).small().color(MUTED));
+            ui.label(RichText::new(subtitle).small().color(MUTED()));
         }
     });
     ui.add_space(8.0);
@@ -88,9 +91,9 @@ pub fn paint_instance_icon(
 ) {
     let radius = egui::CornerRadius::same((rect.width() * 0.2).clamp(6.0, 14.0) as u8);
     let fill = if selected {
-        ACCENT.gamma_multiply(0.82)
+        ACCENT().gamma_multiply(0.82)
     } else {
-        SURFACE_HOVER
+        SURFACE_HOVER()
     };
     painter.rect_filled(rect, radius, fill);
     if let Some(texture) = texture {
@@ -125,17 +128,17 @@ pub fn paint_instance_icon(
 /// Affiche la pastille d'état de la session.
 pub fn phase_badge(ui: &mut Ui, state: &AppState, tr: Tr) {
     let (text, color) = match &state.phase {
-        GamePhase::Idle => (tr.t("phase_idle").to_string(), MUTED),
-        GamePhase::Preparing(stage) => (tr.t(stage).to_string(), WARNING),
-        GamePhase::Running { pid } => (format!("{} ({pid})", tr.t("phase_running")), SUCCESS),
-        GamePhase::Stopping => (tr.t("phase_stopping").to_string(), WARNING),
-        GamePhase::Finished(code) => (format!("{} {code}", tr.t("phase_finished")), INFO),
-        GamePhase::Failed(_) => (tr.t("phase_failed").to_string(), ERROR),
+        GamePhase::Idle => (tr.t("phase_idle").to_string(), MUTED()),
+        GamePhase::Preparing(stage) => (tr.t(stage).to_string(), WARNING()),
+        GamePhase::Running { pid } => (format!("{} ({pid})", tr.t("phase_running")), SUCCESS()),
+        GamePhase::Stopping => (tr.t("phase_stopping").to_string(), WARNING()),
+        GamePhase::Finished(code) => (format!("{} {code}", tr.t("phase_finished")), INFO()),
+        GamePhase::Failed(_) => (tr.t("phase_failed").to_string(), ERROR()),
     };
     if state.phase.is_running() {
-        ui.add(egui::Spinner::new().size(14.0).color(SUCCESS));
+        ui.add(egui::Spinner::new().size(14.0).color(SUCCESS()));
     } else if state.phase.is_active() {
-        ui.add(egui::Spinner::new().size(14.0).color(WARNING));
+        ui.add(egui::Spinner::new().size(14.0).color(WARNING()));
     }
     ui.colored_label(color, text);
 }
@@ -152,18 +155,18 @@ pub fn toast_area(ctx: &egui::Context, state: &mut AppState, toast_at: &mut Opti
         return;
     }
     let color = match toast.kind {
-        crate::state::ToastKind::Info => INFO,
-        crate::state::ToastKind::Success => SUCCESS,
-        crate::state::ToastKind::Warning => WARNING,
-        crate::state::ToastKind::Error => ERROR,
+        crate::state::ToastKind::Info => INFO(),
+        crate::state::ToastKind::Success => SUCCESS(),
+        crate::state::ToastKind::Warning => WARNING(),
+        crate::state::ToastKind::Error => ERROR(),
     };
     egui::Area::new(egui::Id::new("mcrs-toast"))
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style())
-                .fill(SURFACE)
-                .stroke(egui::Stroke::new(1.0, BORDER))
+                .fill(SURFACE())
+                .stroke(egui::Stroke::new(1.0, BORDER()))
                 .corner_radius(egui::CornerRadius::same(8))
                 .show(ui, |ui| {
                     ui.set_max_width(460.0);
@@ -176,7 +179,7 @@ pub fn toast_area(ctx: &egui::Context, state: &mut AppState, toast_at: &mut Opti
 /// Titre de section.
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
-    ui.label(RichText::new(title).strong().color(TEXT));
+    ui.label(RichText::new(title).strong().color(TEXT()));
     ui.add_space(2.0);
 }
 

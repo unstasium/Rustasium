@@ -58,21 +58,21 @@ impl LauncherApp {
                         .num_columns(2)
                         .spacing([18.0, 10.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new(tr.t("settings_instance_name")).color(MUTED));
+                            ui.label(RichText::new(tr.t("settings_instance_name")).color(MUTED()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.instance_draft.name)
                                     .desired_width(320.0),
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("memory")).color(MUTED));
+                            ui.label(RichText::new(tr.t("memory")).color(MUTED()));
                             ui.add(
                                 egui::Slider::new(&mut self.instance_draft.memory_mb, 256..=16384)
                                     .custom_formatter(|v, _| crate::ui::human_memory(v as u32)),
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("resolution")).color(MUTED));
+                            ui.label(RichText::new(tr.t("resolution")).color(MUTED()));
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::DragValue::new(&mut self.instance_draft.width)
@@ -87,7 +87,7 @@ impl LauncherApp {
                             });
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("settings_instance_java")).color(MUTED));
+                            ui.label(RichText::new(tr.t("settings_instance_java")).color(MUTED()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut java_text)
                                     .desired_width(360.0)
@@ -95,7 +95,7 @@ impl LauncherApp {
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("settings_jvm_args")).color(MUTED));
+                            ui.label(RichText::new(tr.t("settings_jvm_args")).color(MUTED()));
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.jvm_args_draft)
                                     .desired_rows(2)
@@ -104,7 +104,7 @@ impl LauncherApp {
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("settings_game_args")).color(MUTED));
+                            ui.label(RichText::new(tr.t("settings_game_args")).color(MUTED()));
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.game_args_draft)
                                     .desired_rows(2)
@@ -112,7 +112,7 @@ impl LauncherApp {
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new(tr.t("settings_game_dir")).color(MUTED));
+                            ui.label(RichText::new(tr.t("settings_game_dir")).color(MUTED()));
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(
@@ -171,7 +171,7 @@ impl LauncherApp {
                             self.instance.loader
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                     );
                 });
 
@@ -223,7 +223,7 @@ impl LauncherApp {
                             );
                         });
                         if env_forced {
-                            ui.colored_label(WARNING, tr.t("settings_data_dir_env"));
+                            ui.colored_label(WARNING(), tr.t("settings_data_dir_env"));
                         }
                     });
                     ui.label(
@@ -233,7 +233,7 @@ impl LauncherApp {
                             self.paths.root().display()
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(MUTED()),
                     );
 
                     section(ui, tr.t("settings_language"));
@@ -248,7 +248,7 @@ impl LauncherApp {
                             .desired_width(430.0)
                             .hint_text("00000000-0000-0000-0000-000000000000"),
                     );
-                    ui.label(RichText::new(tr.t("settings_ms_hint")).small().color(MUTED));
+                    ui.label(RichText::new(tr.t("settings_ms_hint")).small().color(MUTED()));
 
                     section(ui, tr.t("settings_curseforge_key"));
                     ui.add(
@@ -260,7 +260,7 @@ impl LauncherApp {
                     ui.label(
                         RichText::new(tr.t("settings_curseforge_hint"))
                             .small()
-                            .color(MUTED),
+                            .color(MUTED()),
                     );
                 });
 

@@ -301,14 +301,16 @@ impl MicrosoftAuth {
                 "client ID Microsoft vide : renseignez-le dans les réglages",
             ));
         }
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("mcrs-launcher/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|source| Error::Http {
-                url: "client HTTP Microsoft".into(),
-                source,
-            })?;
+        let http = crate::proxy::apply(
+            reqwest::Client::builder()
+                .user_agent(concat!("mcrs-launcher/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(60)),
+        )
+        .build()
+        .map_err(|source| Error::Http {
+            url: "client HTTP Microsoft".into(),
+            source,
+        })?;
         Ok(Self {
             client_id: client_id.trim().to_string(),
             http,
