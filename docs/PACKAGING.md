@@ -14,7 +14,7 @@ launcher. Il liste aussi les **limites** connues.
 | `tools/mcrs-java/target/release/mcrs-java` | `cargo build --release -p mcrs-java` (dans `tools/mcrs-java/`, workspace séparé) | import/export de mondes Anvil |
 | `dist/minecraft_rs-portable-<version>-<os>-<arch>.zip` | `scripts/package/package.sh` | paquet portable complet |
 | `dist/minecraft-rust_<version>_<arch>.deb` | `scripts/package/build_deb.sh` | paquet Debian/Ubuntu (binaires strippés) |
-| `dist/io.github.unstasium.MinecraftRust.flatpak` | `scripts/package/build_flatpak.sh` | bundle Flatpak |
+| `dist/io.github.unstasium.Rustasium.flatpak` | `scripts/package/build_flatpak.sh` | bundle Flatpak |
 | `dist/minecraft_rs-<version>-linux-<arch>.AppImage` | `scripts/package/build_appimage.sh` | AppImage Linux |
 | `dist/mcrs-launcher-<version>-linux-x86_64.zip` | `launcher/scripts/package-launcher.sh` | launcher autonome (UI + CLI + scripts) |
 | `latest.json` | `launcher/scripts/package-launcher.sh` / workflow `launcher-release.yml` | manifeste de mise à jour |

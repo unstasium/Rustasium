@@ -63,7 +63,7 @@ jobs:
           files = [
               ".github/workflows/ci.yml",
               ".github/workflows/release.yml",
-              "packaging/flatpak/io.github.unstasium.MinecraftRust.yml",
+              "packaging/flatpak/io.github.unstasium.Rustasium.yml",
           ]
           for path in files:
               with open(path, encoding="utf-8") as fh:

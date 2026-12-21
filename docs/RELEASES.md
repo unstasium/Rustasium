@@ -4,7 +4,7 @@
 |---|---|---|
 | **Portable ZIP Linux/macOS** | `./scripts/package/package.sh --skip-build --no-sounds --no-mojang-assets` (sans `--skip-build` : recompile moteur + lanceur) | `dist/minecraft_rs-portable-<v>-<os>-<arch>.zip` |
 | **Debian/Ubuntu `.deb`** | `./scripts/package/build_deb.sh --no-mojang-assets` | `dist/minecraft-rust_<v>_<arch>.deb` |
-| **Flatpak** | `./scripts/package/build_flatpak.sh --no-mojang-assets` | `dist/io.github.unstasium.MinecraftRust.flatpak` |
+| **Flatpak** | `./scripts/package/build_flatpak.sh --no-mojang-assets` | `dist/io.github.unstasium.Rustasium.flatpak` |
 | **AppImage Linux** | `./scripts/package/build_appimage.sh --no-mojang-assets` | `dist/minecraft_rs-<v>-linux-<arch>.AppImage` |
 | **Windows ZIP + `.exe`** | `powershell -File scripts/package/package_windows.ps1 -NoMojangAssets` | `dist/minecraft_rs-portable-<v>-windows-<arch>.zip` |
 | **macOS `.app` + `.dmg`** | `./scripts/package/build_macos.sh --no-mojang-assets [--target <triple>]` (sur macOS) | `dist/minecraft_rs-<v>-macos-<arch>.dmg` |
@@ -57,7 +57,7 @@ l'opt-in réservé au développement local.
   `squashfs-tools`). Un échec AppImage n'empêche pas la release des autres
   formats. Une étape finale vérifie qu'aucun paquet Linux (ZIP, `.deb`,
   AppImage) ne contient de fichier sous `assets/`.
-- **Flatpak** : bundle `io.github.unstasium.MinecraftRust` (runtime
+- **Flatpak** : bundle `io.github.unstasium.Rustasium` (runtime
   `org.freedesktop.Platform//24.08`) construit avec `--no-mojang-assets` ;
   job `continue-on-error` car le téléchargement des runtimes Flatpak est
   volumineux.

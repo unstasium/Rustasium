@@ -7,8 +7,8 @@
 #   flatpak install flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
 #   sudo apt-get install flatpak-builder       # ou équivalent
 #
-# Produit dist/io.github.unstasium.MinecraftRust.flatpak.
-# Le manifeste est packaging/flatpak/io.github.unstasium.MinecraftRust.yml.
+# Produit dist/io.github.unstasium.Rustasium.flatpak.
+# Le manifeste est packaging/flatpak/io.github.unstasium.Rustasium.yml.
 # L'archive source (assets sans sons + données Prismarine utiles) est écrite
 # dans packaging/flatpak/src.tar.gz (gitignorée) puis consommée par le manifeste.
 #
@@ -30,7 +30,7 @@ SKIP_BUILD=0
 STAGE_ONLY=0
 VERSION=""
 NO_MOJANG_ASSETS=1
-MANIFEST="$ROOT_DIR/packaging/flatpak/io.github.unstasium.MinecraftRust.yml"
+MANIFEST="$ROOT_DIR/packaging/flatpak/io.github.unstasium.Rustasium.yml"
 SRC_TARBALL="$ROOT_DIR/packaging/flatpak/src.tar.gz"
 
 die() { echo "erreur : $*" >&2; exit 1; }
@@ -122,9 +122,9 @@ flatpak-builder --force-clean --disable-rofiles-fuse --repo="$REPO_DIR" \
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
-OUT="$OUT_DIR/io.github.unstasium.MinecraftRust.flatpak"
+OUT="$OUT_DIR/io.github.unstasium.Rustasium.flatpak"
 rm -f "$OUT"
-flatpak build-bundle "$REPO_DIR" "$OUT" io.github.unstasium.MinecraftRust \
+flatpak build-bundle "$REPO_DIR" "$OUT" io.github.unstasium.Rustasium \
     --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
 [[ -s "$OUT" ]] || die "bundle Flatpak vide"
 
