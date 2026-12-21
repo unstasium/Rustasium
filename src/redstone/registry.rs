@@ -70,8 +70,9 @@ pub enum Kind {
     Bell,
     /// Jukebox (`JukeboxBlock` : signal 15 tant qu'un disque joue).
     Jukebox,
-    /// Capteur sculk (`SculkSensorBlock` : `power` 0..15, signal fort vers le
-    /// haut seulement).
+    /// Capteur sculk (`SculkSensorBlock` / `CalibratedSculkSensorBlock` :
+    /// `power` 0..15, signal fort vers le bas seulement ; le calibré exclut en
+    /// plus la direction `facing` en signal faible).
     SculkSensor,
     /// Paratonnerre (`LightningRodBlock` : 15 pendant 8 ticks après impact).
     LightningRod,
@@ -136,6 +137,7 @@ struct Registry {
     bell: u16,
     jukebox: u16,
     sculk_sensor: u16,
+    calibrated_sculk_sensor: u16,
     lightning_rod: u16,
     tripwire: u16,
     tripwire_hook: u16,
@@ -311,6 +313,7 @@ const NON_PUSHABLE_NAMES: &[&str] = &[
     "soul_campfire",
     "daylight_detector",
     "sculk_sensor",
+    "calibrated_sculk_sensor",
     "sculk_shrieker",
     "chiseled_bookshelf",
     "decorated_pot",
@@ -542,6 +545,7 @@ pub fn install_block_registry(
         bell: resolve(id_of, "bell"),
         jukebox: resolve(id_of, "jukebox"),
         sculk_sensor: resolve(id_of, "sculk_sensor"),
+        calibrated_sculk_sensor: resolve(id_of, "calibrated_sculk_sensor"),
         lightning_rod: resolve(id_of, "lightning_rod"),
         tripwire: resolve(id_of, "tripwire"),
         tripwire_hook: resolve(id_of, "tripwire_hook"),
@@ -630,7 +634,9 @@ pub fn kind(block: u16) -> Kind {
         Kind::Bell
     } else if block == reg.jukebox {
         Kind::Jukebox
-    } else if block == reg.sculk_sensor {
+    } else if block == reg.sculk_sensor || block == reg.calibrated_sculk_sensor {
+        // `CalibratedSculkSensorBlock` étend `SculkSensorBlock` (même puissance,
+        // `facing` en plus pour la sortie/filtre comparateur, cf. `power.rs`).
         Kind::SculkSensor
     } else if block == reg.lightning_rod {
         Kind::LightningRod
@@ -776,6 +782,37 @@ pub fn plate_tick_rate(block: u16) -> u8 {
     } else {
         20
     }
+}
+
+/// `WeightedPressurePlateBlock.maxWeight` : 15 pour la plaque dorée
+/// (`light_weighted_pressure_plate`), 150 pour la plaque de fer
+/// (`heavy_weighted_pressure_plate`), `None` pour une plaque booléenne
+/// (`Blocks.java` 1.20.1, l. 509-510).
+pub fn plate_max_weight(block: u16) -> Option<u16> {
+    match name_of(block) {
+        "light_weighted_pressure_plate" => Some(15),
+        "heavy_weighted_pressure_plate" => Some(150),
+        _ => None,
+    }
+}
+
+/// `PressurePlateBlock.Sensitivity.MOBS` : pierre et pierre noire polie ne
+/// réagissent qu'aux `LivingEntity` ; les plaques en bois/autres réagissent à
+/// toutes les entités (`EVERYTHING`). Les plaques pondérées comptent
+/// `Entity.class` (`WeightedPressurePlateBlock.getSignalStrength`).
+pub fn plate_sensitivity_mobs(block: u16) -> bool {
+    matches!(
+        name_of(block),
+        "stone_pressure_plate" | "polished_blackstone_pressure_plate"
+    )
+}
+
+/// Vrai si le bloc est le capteur sculk calibré
+/// (`CalibratedSculkSensorBlock`, sous-classe de `SculkSensorBlock`).
+pub fn is_calibrated_sculk_sensor(block: u16) -> bool {
+    REGISTRY
+        .get()
+        .is_some_and(|reg| reg.calibrated_sculk_sensor != NONE && block == reg.calibrated_sculk_sensor)
 }
 
 /// Vrai si le nom correspond à un bloc à entité (poussée refusée).
@@ -941,6 +978,7 @@ fn is_non_solid_name(name: &str) -> bool {
                 | "fletching_table"
                 | "daylight_detector"
                 | "sculk_sensor"
+                | "calibrated_sculk_sensor"
                 | "sculk_shrieker"
                 | "sculk_vein"
                 | "turtle_egg"

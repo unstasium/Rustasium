@@ -35,7 +35,7 @@
 //! | Torche (`RedstoneTorchBlock`) | au sol : éteinte si le bloc porteur (dessous) émet ; 15 partout sauf vers le bas ; fort vers le haut. Murale : éteinte si le bloc d'accroche (`pos + facing.opposite()`) émet ; 15 partout sauf vers ce bloc (donc aussi vers le bas) ; clignotement 2 ticks ; anti-spam 8 extinctions/60 ticks → brûlée 160 ticks |
 //! | Répéteur (`RepeaterBlock`) | délai `delay * 2` (2/4/6/8) ; `locked` par une porte logique latérale ; entrée devant `facing`, sortie derrière |
 //! | Comparateur (`ComparatorBlock`) | comparaison/soustraction ; sortie = entrée si côté ≤ entrée, sinon 0 (ou entrée − côté) ; lecture des conteneurs via [`ContainerSignal`] (devant, ou derrière un bloc plein) ; délai 2 ticks |
-//! | Levier / Bouton / Plaque | `powered` ; bouton 20 ticks (pierre) / 30 (bois) ; plaque immédiate, re-vérifiée tant que pressée (20/10 ticks) |
+//! | Levier / Bouton / Plaque | `powered` ; bouton 20 ticks (pierre) / 30 (bois) ; plaque : `TOUCH_AABB` (0,0625..0,9375 × 0..0,25 × 0,0625..0,9375), sensibilité `MOBS` (pierre/blackstone : `LivingEntity`) ou `EVERYTHING` (bois), pondérées or `min(15, n)` / fer `ceil(min(150, n) / 150 * 15)` ; re-vérification 20/10 ticks tant qu'elle émet |
 //! | Lampe (`RedstoneLampBlock`) | `lit` = signal reçu > 0 ; allumage immédiat, extinction 4 ticks |
 //! | Observateur (`ObserverBlock`) | changement d'état du bloc devant `facing` ⇒ impulsion 2 ticks derrière |
 //! | Distributeur/Goutteur (`DispenserBlock`) | `triggered` = signal sur le bloc **ou** au-dessus ; front montant ⇒ tick 4 ticks ⇒ `RedstoneWorld::dispense` (comportements d'items côté `block_entity::dispenser`) |
@@ -46,12 +46,12 @@
 //! | Bloc de note (`NoteBlock`) | instrument déduit du bloc dessous (tête au-dessus sinon) ; front montant de `powered` → [`RedstoneWorld::note_block_play`] (note 0-24) |
 //! | Rails | propulsé : `powered` + propagation 8 blocs le long de `shape` ; détecteur : wagonnet → 15 (fort vers le bas, tick 20) ; activateur : wagonnet → [`RedstoneWorld::activate_minecart`] ; hooks [`on_minecart_pass`], [`powered_rail_at`] |
 //! | Cloche (`BellBlock`) | `powered` sur signal, son au front montant ([`RedstoneWorld::bell_ring`]) ; n'émet pas |
-//! | Jukebox | signal faible 15 si `has_record` (approximation de `isRecordPlaying`) |
+//! | Jukebox | signal faible 15 si un disque **joue** (`JukeboxBlock.getSignal` → `isRecordPlaying` via [`RedstoneWorld::jukebox_playing`] ; repli `has_record` par défaut) ; sortie analogique du disque via `ContainerSignal` |
 //! | Paratonnerre (`LightningRodBlock`) | impact → 15 pendant 8 ticks, fort vers `facing` ([`lightning_strike`]) |
-//! | Fil de déclenchement (`TripWireBlock`/`TripWireHookBlock`) | connexions N/E/S/O, chaîne ≤ 42, `attached`/`powered` des deux crochets, passage d'entité ([`on_entity_cross`]) → 10 ticks, cisailles ([`disarm_tripwire`]) ; crochet : 15 faible partout, fort vers `facing` |
+//! | Fil de déclenchement (`TripWireBlock`/`TripWireHookBlock`) | connexions N/E/S/O, chaîne ≤ 42, `attached`/`powered` des deux crochets, passage de toute entité (`Entity.class` hors spectateurs/`ignoringBlockTriggers`) dans l'AABB du fil (attaché 1/16..2,5/16, sinon 0..8/16) ([`on_entity_cross`]) → 10 ticks, cisailles ([`disarm_tripwire`]) ; crochet : 15 faible partout, fort vers `facing` |
 //! | Portes / trappes / portillons (`DoorBlock`, `TrapDoorBlock`, `FenceGateBlock`) | `open`/`powered` suivent le signal ; paire de porte synchronisée ; `in_wall` du portillon ; fer non ouvrable à la main ([`use_openable`]) |
-//! | Composteur / chaudron | sortie analogique directe pour le comparateur (`level`, lave 3) |
-//! | Bureau de lecture (`LecternBlock`) | `powered` → 15 faible / 15 fort vers le haut (impulsion 2 ticks) ; sortie analogique = page courante via [`RedstoneWorld::lectern_analog_output`] (0 sans livre) |
+//! | Composteur / chaudron / cadre de portail de l'End / gâteau / ancre de réapparition | sortie analogique directe pour le comparateur (`level`, lave 3 ; cadre : 15 si `eye` ; gâteau : `(7 - bites) * 2` ; cake à bougie : 14 ; ancre : `floor(charge / 4 * 15)`) |
+//! | Bureau de lecture (`LecternBlock`) | `powered` → 15 faible / 15 fort vers le bas (`direction == UP`, impulsion 2 ticks) ; sortie analogique = page courante via [`RedstoneWorld::lectern_analog_output`] (0 sans livre) |
 //! | Blocs de commande (impulse, chaîne, répétition) | `powered` mis à jour sur voisinage ; front montant → [`RedstoneWorld::command_block_neighbor_changed`] (file `World.command_blocks`, exécution à la phase suivante) ; sortie analogique `successCount` via [`RedstoneWorld::command_block_analog_output`] |
 //!
 //! ## Simplifications documentées
@@ -82,10 +82,23 @@
 //! - `World` n'ayant pas d'horloge, l'intégration dérive l'angle du soleil du
 //!   thread-local jour/nuit (`environment::set_daytime`) ; l'heure fine
 //!   (`sun_angle_from_day_time`) est prête pour une horloge de monde ;
-//! - entités : le fil de déclenchement n'a qu'un hook
-//!   [`RedstoneWorld::entity_on_tripwire`] ; l'intégration y branche le joueur
-//!   (`block_entity::spawner::player_position`), les mobs restent à câbler.
-//!   Sans entité, `on_entity_cross`/`set_entity_present` pilotent l'impulsion ;
+//! - entités des déclencheurs de blocs (plaques de pression, fil de
+//!   déclenchement) : le noyau interroge [`RedstoneWorld::entity_contacts`]
+//!   (AABB monde + `living`/`spectator`/`ignoring_block_triggers`) et applique
+//!   les prédicats Vanilla (`EntitySelector.NO_SPECTATORS`,
+//!   `!isIgnoringBlockTriggers()`, `LivingEntity` pour `PressurePlateBlock.
+//!   Sensitivity.MOBS`). L'adaptateur `WorldRedstone` expose le joueur
+//!   (`block_entity::spawner::player_position`, AABB 0,6 × 1,8) et une liste
+//!   thread-local d'entités supplémentaires
+//!   ([`integration::set_extra_trigger_entities`]) pour mobs/items/armures/
+//!   projectiles ; **l'app n'alimente pas encore cette liste** (écart de
+//!   câblage hors périmètre). Les mondes qui n'implémentent pas
+//!   `entity_contacts` (défaut `None`) gardent l'API booléenne historique
+//!   [`set_pressure_plate`], [`on_entity_cross`], [`set_entity_present`] et
+//!   [`RedstoneWorld::entity_on_tripwire`] ;
+//! - le mode spectateur du joueur n'est pas exposé par
+//!   `spawner::player_position` : le joueur injecté par l'adaptateur est
+//!   toujours considéré non spectateur ;
 //! - les sons d'ouverture/fermeture et la poussée d'entités des portes ne sont
 //!   pas émis par ce module (l'app garde l'audio/les collisions) ;
 
@@ -124,6 +137,68 @@ pub use tripwire::{disarm as disarm_tripwire, on_entity_cross, set_entity_presen
 
 /// Position dans le monde (coordonnées blocs).
 pub type Pos = (i32, i32, i32);
+
+/// Boîte englobante monde en `f64` (Vanilla `AABB`), utilisée pour les
+/// requêtes d'entités des déclencheurs de blocs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityAabb {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+impl EntityAabb {
+    pub fn new(min: [f64; 3], max: [f64; 3]) -> Self {
+        Self { min, max }
+    }
+
+    /// `AABB.intersects` : intersection stricte (deux boîtes qui se touchent
+    /// par une face ne se chevauchent pas).
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.min[0] < other.max[0]
+            && self.max[0] > other.min[0]
+            && self.min[1] < other.max[1]
+            && self.max[1] > other.min[1]
+            && self.min[2] < other.max[2]
+            && self.max[2] > other.min[2]
+    }
+
+    /// `AABB.move(BlockPos)` : boîte locale (dans le bloc) translatée à `pos`.
+    pub fn at_block(pos: Pos, min: [f64; 3], max: [f64; 3]) -> Self {
+        let (x, y, z) = (pos.0 as f64, pos.1 as f64, pos.2 as f64);
+        Self {
+            min: [min[0] + x, min[1] + y, min[2] + z],
+            max: [max[0] + x, max[1] + y, max[2] + z],
+        }
+    }
+}
+
+/// Entité vue par les déclencheurs de blocs (plaques de pression, fil de
+/// déclenchement) : AABB monde + prédicats Vanilla.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityContact {
+    /// AABB de collision de l'entité (`Entity.getBoundingBox()`).
+    pub aabb: EntityAabb,
+    /// `instanceof LivingEntity` (`PressurePlateBlock.Sensitivity.MOBS`).
+    pub living: bool,
+    /// `Entity.isSpectator()` (`EntitySelector.NO_SPECTATORS`).
+    pub spectator: bool,
+    /// `Entity.isIgnoringBlockTriggers()` (armure marqueur, chauve-souris,
+    /// `Marker`, `Display`, `Interaction` en Vanilla).
+    pub ignoring_block_triggers: bool,
+}
+
+impl EntityContact {
+    /// Entité standard (vivante, non spectatrice, n'ignorant pas les
+    /// déclencheurs).
+    pub fn new(aabb: EntityAabb, living: bool) -> Self {
+        Self {
+            aabb,
+            living,
+            spectator: false,
+            ignoring_block_triggers: false,
+        }
+    }
+}
 
 /// Type de wagonnet passant sur un rail (hook `ActivatorRailBlock.onMinecartPass`).
 /// Le moteur ne modélise pas encore les entités wagonnet : l'appelant fournit
@@ -285,9 +360,27 @@ pub trait RedstoneWorld {
         let _ = pos;
     }
 
+    /// Entités intersectant `area` (`Level.getEntities(null, bounds)` sans
+    /// prédicat : le noyau applique ensuite `NO_SPECTATORS` et
+    /// `!isIgnoringBlockTriggers()`). Utilisé par les plaques de pression
+    /// (`BasePressurePlateBlock.getEntityCount`) et le fil de déclenchement
+    /// (`TripWireBlock.checkPressed`).
+    ///
+    /// `None` = monde sans entités exposées : le module retombe sur l'API
+    /// booléenne historique ([`set_pressure_plate`], [`on_entity_cross`],
+    /// [`set_entity_present`], [`RedstoneWorld::entity_on_tripwire`]).
+    /// Défaut : `None`.
+    fn entity_contacts(&self, area: EntityAabb) -> Option<Vec<EntityContact>> {
+        let _ = area;
+        None
+    }
+
     /// Vrai si une entité (hors `ignoringBlockTriggers`) intersecte l'AABB du
-    /// fil de déclenchement à `pos` (`TripWireBlock.checkPressed`). Le monde
-    /// réel y branche au moins le joueur ; les mobs peuvent l'étendre.
+    /// fil de déclenchement à `pos` (`TripWireBlock.checkPressed`). Hook
+    /// historique conservé pour les mondes qui n'implémentent pas
+    /// [`RedstoneWorld::entity_contacts`] ; l'adaptateur `WorldRedstone`
+    /// l'implémente aussi via `entity_contacts` (joueur + entités
+    /// supplémentaires).
     /// Défaut : aucune entité (les tests pilotent l'état par
     /// [`on_entity_cross`]/[`set_entity_present`]).
     fn entity_on_tripwire(&self, pos: Pos) -> bool {
@@ -405,14 +498,14 @@ pub fn press_button(world: &mut impl RedstoneWorld, ticks: &mut RedstoneTicks, p
     pressed
 }
 
-/// Presse/relâche une plaque de pression (immédiat). Les plaques pondérées
-/// reçoivent 15/0 ; pour un signal analogique exact, écrire l'état `power`
-/// puis appeler [`on_neighbor_changed`].
+/// Presse/relâche une plaque de pression **manuellement** (API historique
+/// équivalente à un forçage d'état immédiat ; `true` sature les plaques
+/// pondérées à 15 et planifie la re-vérification 20/10 ticks).
 ///
-/// Écart documenté : Vanilla calcule `ceil(min(maxWeight, nbEntités) /
-/// maxWeight * 15)` (`WeightedPressurePlateBlock.getSignalStrength`) ; cette
-/// API booléenne ne reçoit pas le nombre d'entités et sature donc les plaques
-/// pondérées à 15. Le chemin exact est l'écriture directe de `power`.
+/// Le chemin Vanilla par entités (`BasePressurePlateBlock.entityInside` /
+/// `tick`) est [`pressure_plate_entity_inside`] + le tick planifié, qui lit
+/// [`RedstoneWorld::entity_contacts`] quand le monde l'expose (et retombe sur
+/// cette API booléenne sinon, cf. `plate_scheduled_tick`).
 pub fn set_pressure_plate(
     world: &mut impl RedstoneWorld,
     ticks: &mut RedstoneTicks,
@@ -424,6 +517,28 @@ pub fn set_pressure_plate(
     }
     let mut pending = Pending::new();
     let ok = simple::set_pressure_plate(world, ticks, &mut pending, pos, pressed);
+    flush(world, ticks, &mut pending);
+    ok
+}
+
+/// `BasePressurePlateBlock.entityInside` : une entité contacte la plaque à
+/// `pos`. Ne fait rien si la plaque émet déjà un signal (`getSignalForState !=
+/// 0`) ; sinon `checkPressed` recompte les entités dans `TOUCH_AABB`
+/// (`entity_contacts`), écrit le signal exact (`powered` 15/0 ou `power`
+/// pondéré), notifie le voisinage (plaque + bloc dessous) et planifie la
+/// re-vérification (20/10 ticks). Renvoie `false` si `pos` n'est pas une
+/// plaque. Sans `entity_contacts` (monde de test historique), retombe sur le
+/// forçage booléen `set_pressure_plate(pressed = true)`.
+pub fn pressure_plate_entity_inside(
+    world: &mut impl RedstoneWorld,
+    ticks: &mut RedstoneTicks,
+    pos: Pos,
+) -> bool {
+    if !ready() {
+        return false;
+    }
+    let mut pending = Pending::new();
+    let ok = simple::pressure_plate_entity_inside(world, ticks, &mut pending, pos);
     flush(world, ticks, &mut pending);
     ok
 }
@@ -631,7 +746,7 @@ fn scheduled_tick(
         Kind::MovingPiston => piston::moving_tick(world, ticks, pending, pos),
         Kind::Lamp => simple::lamp_scheduled_tick(world, pending, pos),
         Kind::Button => simple::button_scheduled_tick(world, pending, pos),
-        Kind::Plate => simple::plate_scheduled_tick(world, ticks, pos),
+        Kind::Plate => simple::plate_scheduled_tick(world, ticks, pending, pos),
         Kind::Dispenser | Kind::Dropper => dispense::dispenser_scheduled_tick(world, pos),
         Kind::DaylightDetector => daylight::scheduled_tick(world, ticks, pending, pos),
         Kind::Target => target::scheduled_tick(world, pending, pos),

@@ -83,6 +83,15 @@ const NAMES: &[&str] = &[
     "slime_block",
     "honey_block",
     "orange_glazed_terracotta",
+    "end_portal_frame",
+    "heavy_weighted_pressure_plate",
+    "oak_pressure_plate",
+    "polished_blackstone_pressure_plate",
+    "cake",
+    "candle_cake",
+    "red_candle_cake",
+    "respawn_anchor",
+    "calibrated_sculk_sensor",
 ];
 
 struct Fake {
@@ -217,6 +226,9 @@ struct Grid {
     sun_angle: f32,
     /// `(position, signal)` reçus par `StructureBlock.neighborChanged`.
     structure_updates: Vec<(Pos, bool)>,
+    /// Entités exposées à `entity_contacts` (`None` = monde sans entités,
+    /// comportement historique de l'API booléenne).
+    entities: Option<Vec<EntityContact>>,
 }
 
 impl Default for Grid {
@@ -237,6 +249,7 @@ impl Default for Grid {
             sky_darken: 0,
             sun_angle: 0.0,
             structure_updates: Vec::new(),
+            entities: None,
         }
     }
 }
@@ -316,6 +329,16 @@ impl RedstoneWorld for Grid {
 
     fn structure_block_neighbor_changed(&mut self, pos: Pos, has_signal: bool) {
         self.structure_updates.push((pos, has_signal));
+    }
+
+    fn entity_contacts(&self, area: EntityAabb) -> Option<Vec<EntityContact>> {
+        self.entities.as_ref().map(|contacts| {
+            contacts
+                .iter()
+                .copied()
+                .filter(|contact| contact.aabb.intersects(&area))
+                .collect()
+        })
     }
 }
 
@@ -2397,9 +2420,10 @@ fn comparateur_lit_bureau_de_lecture() {
 }
 
 /// `LecternBlock.getSignal` / `getDirectSignal` : 15 faible pendant
-/// l'impulsion `powered`, fort vers le haut seulement.
+/// l'impulsion `powered`, fort vers le bas seulement
+/// (`direction == Direction.UP` : récepteur sous le bureau ⇒ `dir == Up`).
 #[test]
-fn bureau_de_lecture_emet_15_faible_et_fort_vers_le_haut() {
+fn bureau_de_lecture_emet_15_faible_et_fort_vers_le_bas() {
     setup();
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
@@ -2419,9 +2443,14 @@ fn bureau_de_lecture_emet_15_faible_et_fort_vers_le_haut() {
         "signal faible 15"
     );
     assert_eq!(
-        super::power::strong_power(&world, pos, Dir::Down, true),
+        super::power::strong_power(&world, pos, Dir::Up, true),
         15,
-        "signal fort vers le haut (récepteur au-dessus)"
+        "signal fort vers le bas (récepteur sous le bureau)"
+    );
+    assert_eq!(
+        super::power::strong_power(&world, pos, Dir::Down, true),
+        0,
+        "pas de signal fort vers le haut"
     );
     assert_eq!(
         super::power::strong_power(&world, pos, Dir::North, true),
@@ -3243,9 +3272,10 @@ fn piston_terracotta_vernie_poussable_axe_exact_seulement() {
 }
 
 /// Capteur sculk : `getSignal` = `power` dans toutes les directions,
-/// `getDirectSignal` = `power` uniquement vers le haut.
+/// `getDirectSignal` = `power` uniquement vers le bas
+/// (`direction == Direction.UP` : récepteur sous le capteur ⇒ `dir == Up`).
 #[test]
-fn capteur_sculk_signe_faible_et_fort_vers_le_haut() {
+fn capteur_sculk_signe_faible_et_fort_vers_le_bas() {
     setup();
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
@@ -3265,13 +3295,13 @@ fn capteur_sculk_signe_faible_et_fort_vers_le_haut() {
         9,
         "faible vers le bas"
     );
-    // Récepteur au-dessus ⇒ dir = Down : fort ; ailleurs : 0.
+    // Récepteur sous le capteur ⇒ dir = Up : fort ; ailleurs : 0.
     assert_eq!(
-        power::strong_power(&world, sensor, Dir::Down, true),
+        power::strong_power(&world, sensor, Dir::Up, true),
         9,
-        "fort vers le haut"
+        "fort vers le bas"
     );
-    for dir in [Dir::Up, Dir::North, Dir::South, Dir::East, Dir::West] {
+    for dir in [Dir::Down, Dir::North, Dir::South, Dir::East, Dir::West] {
         assert_eq!(
             power::strong_power(&world, sensor, dir, true),
             0,
@@ -3502,4 +3532,390 @@ fn comparator_use_cycle_le_mode_et_rafraichit_la_sortie() {
 
     // Pas un comparateur → None.
     assert_eq!(comparator_use(&mut world, &mut ticks, (3, 0, 0)), None);
+}
+
+
+// ── Cadre de portail de l'End, gâteau, ancre : sorties analogiques ───────────
+
+/// `EndPortalFrameBlock.getAnalogOutputSignal` (15 si `eye`), `CakeBlock`
+/// (`(7 - bites) * 2`), `CandleCakeBlock` (`FULL_CAKE_SIGNAL` = 14) et
+/// `RespawnAnchorBlock` (`floor(charge / 4 * 15)`) lus directement par le
+/// comparateur (`BlockState.hasAnalogOutputSignal`).
+#[test]
+fn comparateur_lit_cadre_portail_end_gateaux_et_ancre() {
+    let cases: &[(u16, u8, &str)] = &[
+        (
+            st("end_portal_frame", &[("facing", "north"), ("eye", "true")]),
+            15,
+            "cadre avec œil",
+        ),
+        (
+            st("end_portal_frame", &[("facing", "north"), ("eye", "false")]),
+            0,
+            "cadre vide",
+        ),
+        (st("cake", &[("bites", "0")]), 14, "gâteau entier"),
+        (st("cake", &[("bites", "3")]), 8, "gâteau à moitié"),
+        (st("cake", &[("bites", "6")]), 2, "dernière part"),
+        (st("candle_cake", &[]), 14, "gâteau à bougie"),
+        (st("red_candle_cake", &[]), 14, "gâteau à bougie rouge"),
+        (st("respawn_anchor", &[("charge", "0")]), 0, "ancre vide"),
+        (st("respawn_anchor", &[("charge", "1")]), 3, "ancre charge 1"),
+        (st("respawn_anchor", &[("charge", "2")]), 7, "ancre charge 2"),
+        (st("respawn_anchor", &[("charge", "3")]), 11, "ancre charge 3"),
+        (st("respawn_anchor", &[("charge", "4")]), 15, "ancre pleine"),
+    ];
+    for (front, expected, label) in cases {
+        setup();
+        let mut world = Grid::default();
+        let mut ticks = RedstoneTicks::new();
+        place(&mut world, &mut ticks, (1, 0, 0), *front);
+        place(
+            &mut world,
+            &mut ticks,
+            (0, 0, 0),
+            comparator("east", "compare"),
+        );
+        place(&mut world, &mut ticks, (-1, 0, 0), wire(0));
+        run(&mut world, &mut ticks, 2);
+        assert_eq!(
+            power_at(&world, (-1, 0, 0)),
+            *expected,
+            "{label} (sortie analogique)"
+        );
+    }
+}
+
+// ── Plaques de pression : comptage d'entités ─────────────────────────────────
+
+fn contact_box(min: [f64; 3], max: [f64; 3], living: bool) -> EntityContact {
+    EntityContact::new(EntityAabb::new(min, max), living)
+}
+
+/// `n` entités distinctes dont l'AABB intersecte `TOUCH_AABB` d'une plaque à
+/// l'origine (0,0625..0,9375 × 0..0,25 × 0,0625..0,9375).
+fn inside_plate_contacts(n: usize, living: bool) -> Vec<EntityContact> {
+    (0..n)
+        .map(|i| {
+            let x = if i % 2 == 0 { 0.3 } else { 0.5 };
+            let z = if i % 3 == 0 { 0.3 } else { 0.5 };
+            contact_box([x, 0.0, z], [x + 0.12, 0.2, z + 0.12], living)
+        })
+        .collect()
+}
+
+/// `PressurePlateBlock` : `Sensitivity.MOBS` (pierre / pierre noire polie)
+/// ignore les items ; `EVERYTHING` (bois) les compte ; spectateurs et
+/// `ignoringBlockTriggers` sont exclus (`getEntityCount`).
+#[test]
+fn plaque_pression_compte_entites_et_sensibilite() {
+    setup();
+    let plate = (0, 0, 0);
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(
+        &mut world,
+        &mut ticks,
+        plate,
+        st("stone_pressure_plate", &[("powered", "false")]),
+    );
+    place(&mut world, &mut ticks, (1, 0, 0), lamp(false));
+    place(&mut world, &mut ticks, (0, -1, 0), stone());
+    place(&mut world, &mut ticks, (1, -1, 0), wire(0));
+    world.entities = Some(vec![]);
+
+    // Plaque MOBS : un item (non vivant) ne déclenche pas.
+    world.entities = Some(vec![contact_box(
+        [0.3, 0.0, 0.3],
+        [0.5, 0.2, 0.5],
+        false,
+    )]);
+    assert!(pressure_plate_entity_inside(
+        &mut world, &mut ticks, plate
+    ));
+    assert_eq!(prop_of(&world, plate, "powered"), Some("false"));
+
+    // Vivant : pressée immédiatement, 15 faible + 15 fort via le bloc dessous.
+    world.entities = Some(vec![contact_box(
+        [0.3, 0.0, 0.3],
+        [0.5, 1.8, 0.5],
+        true,
+    )]);
+    assert!(pressure_plate_entity_inside(
+        &mut world, &mut ticks, plate
+    ));
+    assert_eq!(prop_of(&world, plate, "powered"), Some("true"));
+    assert_eq!(prop_of(&world, (1, 0, 0), "lit"), Some("true"));
+    assert_eq!(power_at(&world, (1, -1, 0)), 15, "fort sous la plaque");
+    assert!(scheduled_with(&world, plate, 20));
+
+    // Spectateur : la plaque se relâche au tick suivant (20 ticks).
+    let mut spectator = contact_box([0.3, 0.0, 0.3], [0.5, 1.8, 0.5], true);
+    spectator.spectator = true;
+    world.entities = Some(vec![spectator]);
+    run(&mut world, &mut ticks, 20);
+    assert_eq!(
+        prop_of(&world, plate, "powered"),
+        Some("false"),
+        "spectateur ignoré"
+    );
+
+    // `ignoringBlockTriggers` (armure marqueur, chauve-souris…) ignoré.
+    let mut ignoring = contact_box([0.3, 0.0, 0.3], [0.5, 1.8, 0.5], true);
+    ignoring.ignoring_block_triggers = true;
+    world.entities = Some(vec![ignoring]);
+    assert!(pressure_plate_entity_inside(
+        &mut world, &mut ticks, plate
+    ));
+    assert_eq!(prop_of(&world, plate, "powered"), Some("false"));
+
+    // Plaque en bois (EVERYTHING) : un item suffit.
+    let wood = (0, 0, 0);
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(
+        &mut world,
+        &mut ticks,
+        wood,
+        st("oak_pressure_plate", &[("powered", "false")]),
+    );
+    world.entities = Some(vec![contact_box(
+        [0.3, 0.0, 0.3],
+        [0.5, 0.2, 0.5],
+        false,
+    )]);
+    assert!(pressure_plate_entity_inside(
+        &mut world, &mut ticks, wood
+    ));
+    assert_eq!(prop_of(&world, wood, "powered"), Some("true"));
+    assert!(scheduled_with(&world, wood, 20));
+
+    // Pierre noire polie : aussi MOBS.
+    let black = (0, 0, 0);
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(
+        &mut world,
+        &mut ticks,
+        black,
+        st("polished_blackstone_pressure_plate", &[("powered", "false")]),
+    );
+    world.entities = Some(vec![contact_box(
+        [0.3, 0.0, 0.3],
+        [0.5, 0.2, 0.5],
+        false,
+    )]);
+    assert!(pressure_plate_entity_inside(
+        &mut world, &mut ticks, black
+    ));
+    assert_eq!(prop_of(&world, black, "powered"), Some("false"));
+}
+
+/// Plaques pondérées : or `maxWeight = 15` (`min(15, n)`), fer
+/// `maxWeight = 150` (`ceil(min(150, n) / 150 * 15)`) ; comptent toutes les
+/// entités (`Entity.class`, items inclus), hors spectateurs /
+/// `ignoringBlockTriggers` ; `entityInside` ne recompte pas si déjà pressée,
+/// le tick de 10 ticks le fait.
+#[test]
+fn plaques_ponderees_comptage_et_signal_analogique() {
+    setup();
+    let gold = (0, 0, 0);
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(
+        &mut world,
+        &mut ticks,
+        gold,
+        st("light_weighted_pressure_plate", &[("power", "0")]),
+    );
+    place(&mut world, &mut ticks, (1, 0, 0), wire(0));
+    place(&mut world, &mut ticks, (0, -1, 0), stone());
+    place(&mut world, &mut ticks, (1, -1, 0), wire(0));
+    world.entities = Some(vec![]);
+
+    // 1 item (Entity.class, non vivant) : or = 1, fort vers le bas = 1.
+    world.entities = Some(inside_plate_contacts(1, false));
+    assert!(pressure_plate_entity_inside(&mut world, &mut ticks, gold));
+    assert_eq!(prop_of(&world, gold, "power"), Some("1"));
+    assert_eq!(power_at(&world, (1, 0, 0)), 1, "faible");
+    assert_eq!(power_at(&world, (1, -1, 0)), 1, "fort sous la plaque");
+    assert!(scheduled_with(&world, gold, 10));
+
+    // 15 entités pendant que la plaque est déjà pressée : `entityInside` ne
+    // fait rien, le tick de 10 ticks met à jour le signal.
+    world.entities = Some(inside_plate_contacts(15, false));
+    assert!(pressure_plate_entity_inside(&mut world, &mut ticks, gold));
+    assert_eq!(prop_of(&world, gold, "power"), Some("1"));
+    run(&mut world, &mut ticks, 10);
+    assert_eq!(prop_of(&world, gold, "power"), Some("15"));
+    assert_eq!(power_at(&world, (1, 0, 0)), 15);
+
+    // Au-delà de maxWeight : plafonné à 15.
+    world.entities = Some(inside_plate_contacts(20, false));
+    run(&mut world, &mut ticks, 10);
+    assert_eq!(prop_of(&world, gold, "power"), Some("15"));
+
+    // Entité hors `TOUCH_AABB` (pieds à y = 0,3 > 0,25) : ignorée, relâche.
+    world.entities = Some(vec![contact_box(
+        [0.3, 0.3, 0.3],
+        [0.5, 1.8, 0.5],
+        false,
+    )]);
+    run(&mut world, &mut ticks, 10);
+    assert_eq!(prop_of(&world, gold, "power"), Some("0"));
+    assert_eq!(power_at(&world, (1, 0, 0)), 0);
+
+    // Plaque de fer (maxWeight 150) : ceil(min(150, n) / 150 * 15).
+    let heavy = (0, 0, 0);
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(
+        &mut world,
+        &mut ticks,
+        heavy,
+        st("heavy_weighted_pressure_plate", &[("power", "0")]),
+    );
+    world.entities = Some(vec![]);
+    for (count, expected) in [
+        (1usize, 1u8),
+        (10, 1),
+        (11, 2),
+        (20, 2),
+        (21, 3),
+        (149, 15),
+        (150, 15),
+        (200, 15),
+        (0, 0),
+    ] {
+        world.entities = Some(inside_plate_contacts(count, false));
+        if expected == 1 && count == 1 {
+            assert!(pressure_plate_entity_inside(&mut world, &mut ticks, heavy));
+        } else {
+            run(&mut world, &mut ticks, 10);
+        }
+        assert_eq!(
+            prop_of(&world, heavy, "power").and_then(|v| v.parse::<u8>().ok()),
+            Some(expected),
+            "fer : {count} entité(s)"
+        );
+    }
+}
+
+// ── Fil de déclenchement : entités (items, mobs) ─────────────────────────────
+
+/// `TripWireBlock.checkPressed` : toute `Entity` (item inclus) dans l'AABB de
+/// `getShape` déclenche ; spectateurs et `ignoringBlockTriggers` exclus ; la
+/// boîte attachée va de 1/16 à 2,5/16, la non attachée de 0 à 8/16.
+#[test]
+fn tripwire_declenche_par_objet_et_respecte_les_predicats() {
+    setup();
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    build_tripwire(&mut world, &mut ticks);
+    world.entities = Some(vec![]);
+
+    // Spectateur ignoré.
+    let mut spectator = contact_box([2.3, 0.0, 0.3], [2.5, 0.3, 0.5], true);
+    spectator.spectator = true;
+    world.entities = Some(vec![spectator]);
+    assert!(on_entity_cross(&mut world, &mut ticks, (2, 0, 0)));
+    assert_eq!(
+        prop_of(&world, (2, 0, 0), "powered"),
+        Some("false"),
+        "spectateur ignoré"
+    );
+
+    // `ignoringBlockTriggers` (chauve-souris, armure marqueur…) ignoré.
+    let mut ignoring = contact_box([2.3, 0.0, 0.3], [2.5, 0.3, 0.5], true);
+    ignoring.ignoring_block_triggers = true;
+    world.entities = Some(vec![ignoring]);
+    assert!(on_entity_cross(&mut world, &mut ticks, (2, 0, 0)));
+    assert_eq!(prop_of(&world, (2, 0, 0), "powered"), Some("false"));
+
+    // Un item (non vivant) déclenche le fil (`Entity.class`), les 4 fils et
+    // les deux crochets passent à `powered`.
+    world.entities = Some(vec![contact_box(
+        [2.3, 0.0, 0.3],
+        [2.5, 0.3, 0.5],
+        false,
+    )]);
+    assert!(on_entity_cross(&mut world, &mut ticks, (2, 0, 0)));
+    assert_eq!(prop_of(&world, (2, 0, 0), "powered"), Some("true"));
+    assert_eq!(prop_of(&world, (0, 0, 0), "powered"), Some("true"));
+    assert_eq!(prop_of(&world, (4, 0, 0), "powered"), Some("true"));
+    assert!(scheduled_with(&world, (2, 0, 0), 10));
+
+    // Entité trop haute pour un fil attaché (pieds à y = 0,2 > 2,5/16) :
+    // le tick de 10 ticks relâche le fil et les crochets.
+    world.entities = Some(vec![contact_box(
+        [2.3, 0.2, 0.3],
+        [2.5, 1.0, 0.5],
+        false,
+    )]);
+    run(&mut world, &mut ticks, 10);
+    assert_eq!(prop_of(&world, (2, 0, 0), "powered"), Some("false"));
+    assert_eq!(prop_of(&world, (0, 0, 0), "powered"), Some("false"));
+    assert_eq!(prop_of(&world, (4, 0, 0), "powered"), Some("false"));
+
+    // Fil non attaché (sans crochets) : la boîte monte jusqu'à 8/16 = 0,5.
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(&mut world, &mut ticks, (0, 0, 0), tripwire_state());
+    world.entities = Some(vec![contact_box(
+        [0.3, 0.4, 0.3],
+        [0.5, 1.8, 0.5],
+        false,
+    )]);
+    assert!(on_entity_cross(&mut world, &mut ticks, (0, 0, 0)));
+    assert_eq!(
+        prop_of(&world, (0, 0, 0), "powered"),
+        Some("true"),
+        "fil non attaché : contact jusqu'à y = 0,5"
+    );
+
+    // Frontière stricte : une entité dont les pieds sont à y = 0,5 ne
+    // intersecte pas `box(0, 0, 0, 16, 8, 16)`.
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(&mut world, &mut ticks, (0, 0, 0), tripwire_state());
+    world.entities = Some(vec![contact_box(
+        [0.3, 0.5, 0.3],
+        [0.5, 1.8, 0.5],
+        false,
+    )]);
+    assert!(on_entity_cross(&mut world, &mut ticks, (0, 0, 0)));
+    assert_eq!(prop_of(&world, (0, 0, 0), "powered"), Some("false"));
+}
+
+// ── Capteur sculk calibré ────────────────────────────────────────────────────
+
+/// `CalibratedSculkSensorBlock.getSignal` : 0 vers `facing`, `power` ailleurs ;
+/// `getDirectSignal` hérité : fort vers le bas seulement (`dir == Up`).
+#[test]
+fn capteur_sculk_calibre_filtre_la_face() {
+    setup();
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    let sensor = (0, 0, 0);
+    place(
+        &mut world,
+        &mut ticks,
+        sensor,
+        st(
+            "calibrated_sculk_sensor",
+            &[
+                ("facing", "north"),
+                ("power", "9"),
+                ("sculk_sensor_phase", "active"),
+            ],
+        ),
+    );
+    // Récepteur au sud : direction récepteur→émetteur = north == facing ⇒ 0.
+    assert_eq!(power_at(&world, (0, 0, 1)), 0, "face facing exclue");
+    // Récepteur au nord : direction = south != facing ⇒ 9.
+    assert_eq!(power_at(&world, (0, 0, -1)), 9);
+    assert_eq!(power_at(&world, (1, 0, 0)), 9);
+    assert_eq!(power::strong_power(&world, sensor, Dir::Up, true), 9);
+    assert_eq!(power::strong_power(&world, sensor, Dir::Down, true), 0);
+    assert_eq!(power::strong_power(&world, sensor, Dir::South, true), 0);
 }

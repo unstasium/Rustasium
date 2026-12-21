@@ -12,8 +12,16 @@
 //   · `ignite_tnt` → `block_entity::tnt::prime_at` (`PrimedTnt`) ;
 //   · `container_signal` → `block_entity::container_signal_at`
 //     (`AbstractContainerMenu.getRedstoneSignalFromContainer`) : les
-//     comparateurs lisent enfin les conteneurs du monde réel.
-use super::{ContainerSignal, Pos, RedstoneWorld};
+//     comparateurs lisent enfin les conteneurs du monde réel ;
+//   · `entity_contacts` → joueur (`block_entity::spawner::player_position`,
+//     AABB 0,6 × 1,8) + entités supplémentaires thread-local
+//     ([`set_extra_trigger_entities`], pour mobs/items/armures/projectiles
+//     injectés par l'appelant) : plaques de pression et fil de déclenchement.
+//     L'app ne remplit pas encore la liste supplémentaire (écart de câblage
+//     hors périmètre de ce module).
+use std::cell::RefCell;
+
+use super::{ContainerSignal, EntityAabb, EntityContact, Pos, RedstoneWorld};
 use crate::world::world::World;
 
 /// Vue redstone d'un monde + chunks modifiés (à re-mailler par l'appelant).
@@ -40,6 +48,28 @@ impl<'a> WorldRedstone<'a> {
             self.dirty.push((cx, cz));
         }
     }
+}
+
+thread_local! {
+    /// Entités supplémentaires vues par les déclencheurs de blocs (mobs,
+    /// items, armures, projectiles…). Le joueur est ajouté séparément depuis
+    /// `spawner::player_position` : ne pas le dupliquer ici.
+    static EXTRA_TRIGGER_ENTITIES: RefCell<Vec<EntityContact>> = RefCell::new(Vec::new());
+}
+
+/// Remplace la liste thread-local des entités supplémentaires exposées aux
+/// plaques de pression et au fil de déclenchement (`RedstoneWorld::
+/// entity_contacts`). L'app appelante peut y publier un instantané des mobs,
+/// items, armures et projectiles de la dimension courante avant le tick
+/// redstone (câblage app hors périmètre de ce module ; le joueur vient déjà de
+/// `spawner::player_position`).
+pub fn set_extra_trigger_entities(entities: Vec<EntityContact>) {
+    EXTRA_TRIGGER_ENTITIES.with(|slot| *slot.borrow_mut() = entities);
+}
+
+/// Vide la liste thread-local des entités supplémentaires.
+pub fn clear_extra_trigger_entities() {
+    EXTRA_TRIGGER_ENTITIES.with(|slot| slot.borrow_mut().clear());
 }
 
 impl<'a> RedstoneWorld for WorldRedstone<'a> {
@@ -182,30 +212,50 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
         )
     }
 
-    /// `TripWireBlock.checkPressed` : le joueur (AABB 0,6 × 1,8) croise
-    /// l'AABB du fil (0,0625 à 0,15625 pour un fil attaché ; jusqu'à 0,5 pour
-    /// un fil non attaché). Le joueur est posé par l'app
-    /// (`spawner::set_player_position`) ; les mobs ne sont pas encore exposés
-    /// au module redstone (écart documenté).
+    /// `Level.getEntities(null, area)` pour les déclencheurs de blocs :
+    /// entités supplémentaires thread-local
+    /// ([`set_extra_trigger_entities`]) + joueur local (AABB Vanilla 0,6 ×
+    /// 1,8 : ±0,3 en X/Z, pieds à `y`, 1,8 de haut). Toujours `Some` : le
+    /// monde expose les entités (liste éventuellement vide).
+    ///
+    /// Écart documenté : le joueur vient de `spawner::player_position` (pas de
+    /// drapeau spectateur) ; les mobs/items/armures/projectiles de l'app ne
+    /// sont pas encore publiés dans la liste supplémentaire (câblage app hors
+    /// périmètre).
+    fn entity_contacts(&self, area: EntityAabb) -> Option<Vec<EntityContact>> {
+        let mut out = Vec::new();
+        EXTRA_TRIGGER_ENTITIES.with(|slot| {
+            for contact in slot.borrow().iter() {
+                if contact.aabb.intersects(&area) {
+                    out.push(*contact);
+                }
+            }
+        });
+        if let Some(p) = crate::world::block_entity::spawner::player_position() {
+            let player = EntityAabb::new(
+                [p[0] - 0.3, p[1], p[2] - 0.3],
+                [p[0] + 0.3, p[1] + 1.8, p[2] + 0.3],
+            );
+            if player.intersects(&area) {
+                out.push(EntityContact::new(player, true));
+            }
+        }
+        Some(out)
+    }
+
+    /// `TripWireBlock.checkPressed` : le joueur (AABB 0,6 × 1,8) ou une entité
+    /// supplémentaire croise l'AABB du fil (0,0625 à 0,15625 pour un fil
+    /// attaché ; 0 à 0,5 pour un fil non attaché). Délègue à
+    /// [`RedstoneWorld::entity_contacts`] pour rester cohérent avec les
+    /// plaques et les entités injectées.
     fn entity_on_tripwire(&self, pos: Pos) -> bool {
-        let Some(p) = crate::world::block_entity::spawner::player_position() else {
-            return false;
-        };
-        let (x, y, z) = (p[0] as f32, p[1] as f32, p[2] as f32);
-        let (bx, by, bz) = (pos.0 as f32, pos.1 as f32, pos.2 as f32);
         let state = self.world.get_state_world(pos.0, pos.1, pos.2);
-        let max_y = if crate::world::block::property(state, "attached") == Some("true") {
-            by + 0.15625
-        } else {
-            by + 0.5
-        };
-        // AABB joueur : ±0,3 en X/Z, pieds à `y`, 1,8 de haut.
-        x + 0.3 > bx
-            && x - 0.3 < bx + 1.0
-            && z + 0.3 > bz
-            && z - 0.3 < bz + 1.0
-            && y < max_y
-            && y + 1.8 > by + 0.0625
+        let area = super::tripwire::shape_aabb(pos, state);
+        self.entity_contacts(area).is_some_and(|contacts| {
+            contacts
+                .iter()
+                .any(|contact| super::tripwire::contact_triggers(contact, &area))
+        })
     }
 
     /// `StructureBlock.neighborChanged` : met à jour `powered` dans le block
@@ -522,5 +572,43 @@ mod tests {
             );
         }
         block_entity::clear_registry();
+    }
+
+    /// `WorldRedstone::entity_contacts` expose les entités supplémentaires
+    /// thread-local et le joueur (`spawner::player_position`, AABB 0,6 × 1,8) ;
+    /// `entity_on_tripwire` s'appuie sur la même requête.
+    #[test]
+    fn entity_contacts_expose_joueur_et_entites_supplementaires() {
+        data();
+        let _guard = block_entity::test_lock();
+        let mut world = empty_world(3);
+        let area = EntityAabb::new([2000.0, 64.0, 2000.0], [2001.0, 65.0, 2001.0]);
+        let contact = EntityContact::new(
+            EntityAabb::new([2000.2, 64.0, 2000.2], [2000.5, 64.25, 2000.5]),
+            false,
+        );
+        set_extra_trigger_entities(vec![contact]);
+        crate::world::block_entity::spawner::set_player_position(Some([2000.5, 64.0, 2000.5]));
+        {
+            let adapter = WorldRedstone::new(&mut world);
+            let list = adapter
+                .entity_contacts(area)
+                .expect("le monde réel expose les entités");
+            assert!(list.contains(&contact), "entité supplémentaire");
+            assert!(
+                list.iter().any(|c| c.living
+                    && c.aabb.min[0] < 2000.8
+                    && c.aabb.max[0] > 2000.2),
+                "joueur ajouté avec son AABB 0,6 × 1,8"
+            );
+            let far = EntityAabb::new([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+            assert!(adapter.entity_contacts(far).unwrap().is_empty());
+            assert!(
+                adapter.entity_on_tripwire((2000, 64, 2000)),
+                "le joueur intersecte l'AABB d'un fil non attaché"
+            );
+        }
+        crate::world::block_entity::spawner::set_player_position(None);
+        clear_extra_trigger_entities();
     }
 }

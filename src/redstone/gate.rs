@@ -20,9 +20,12 @@
 //
 // Comparateur :
 //   - `getPower` lit d'abord le signal devant, puis la **sortie analogique**
-//     d'un conteneur devant (interface `ContainerSignal` fournie par
-//     l'appelant), ou d'un conteneur derrière un bloc plein (sans cadre
-//     d'objet, non modélisé) ;
+//     d'un bloc (`hasAnalogOutputSignal` : composteur, chaudron, ruche, rail
+//     détecteur, bloc de commande, bureau de lecture, cadre de portail de
+//     l'End, gâteau/bougie, ancre de réapparition) ou d'un conteneur devant
+//     (interface `ContainerSignal` fournie par l'appelant : coffres, hoppers,
+//     fours, jukebox, bibliothèque sculptée, capteur sculk…), ou derrière un
+//     bloc plein (sans cadre d'objet, non modélisé) ;
 //   - comparaison : `sortie = entrée` si côté ≤ entrée, sinon 0 ;
 //     soustraction : `sortie = entrée - côté` si côté ≤ entrée, sinon 0 ;
 //   - `powered = sortie > 0`, mise à jour après 2 ticks ;
@@ -316,16 +319,47 @@ fn container_output(world: &impl RedstoneWorld, pos: Pos) -> Option<u8> {
     signal.analog_output(pos).map(|out| out.min(15))
 }
 
-/// `getAnalogOutputSignal` des blocs sans `BlockEntity` portés ici :
-/// composteur (`level` 0-8), chaudron (niveau, 3 pour la lave) et rail
+/// `getAnalogOutputSignal` des blocs sans état complexe portés ici :
+/// composteur (`level` 0-8), chaudron (niveau, 3 pour la lave), rail
 /// détecteur (`DetectorRailBlock.hasAnalogOutputSignal` : signal du wagonnet
-/// présent, 0 sinon — y compris rail non alimenté).
+/// présent, 0 sinon — y compris rail non alimenté), cadre de portail de l'End
+/// (`EndPortalFrameBlock` : 15 si `eye`, 0 sinon), gâteau
+/// (`CakeBlock` : `(7 - bites) * 2`, 14 pour le gâteau entier), gâteau à
+/// bougie (`CandleCakeBlock` : `FULL_CAKE_SIGNAL` = 14), ancre de
+/// réapparition (`RespawnAnchorBlock.getScaledChargeLevel` :
+/// `floor(charge / 4 * 15)`).
 fn block_analog_output(world: &impl RedstoneWorld, pos: Pos) -> Option<u8> {
     let state = world.get_state(pos);
     let block = world.block_id(state);
+    let name = registry::name_of(block);
     // `BeehiveBlock.getAnalogOutputSignal` = `honey_level` (0..5).
-    if matches!(registry::name_of(block), "beehive" | "bee_nest") {
+    if matches!(name, "beehive" | "bee_nest") {
         return Some(prop_u8(state, "honey_level").unwrap_or(0).min(15));
+    }
+    // `EndPortalFrameBlock.getAnalogOutputSignal` : `HAS_EYE ? 15 : 0`.
+    // Même règle que `world::block::portal::end_portal_frame_analog_output`.
+    if name == "end_portal_frame" {
+        return Some(if prop_bool(state, "eye").unwrap_or(false) {
+            15
+        } else {
+            0
+        });
+    }
+    // `CakeBlock.getAnalogOutputSignal` / `getOutputSignal(bites)`.
+    if name == "cake" {
+        let bites = prop_u8(state, "bites").unwrap_or(0).min(6);
+        return Some((7 - bites) * 2);
+    }
+    // `CandleCakeBlock.getAnalogOutputSignal` = `CakeBlock.FULL_CAKE_SIGNAL`
+    // (`getOutputSignal(0)` = 14) ; noms `candle_cake` et `<color>_candle_cake`.
+    if name == "candle_cake" || name.ends_with("_candle_cake") {
+        return Some(14);
+    }
+    // `RespawnAnchorBlock.getAnalogOutputSignal` =
+    // `getScaledChargeLevel(state, 15)` = `floor(charge / 4.0F * 15.0F)`.
+    if name == "respawn_anchor" {
+        let charge = prop_u8(state, "charge").unwrap_or(0).min(4);
+        return Some((f32::from(charge) / 4.0_f32 * 15.0_f32).floor() as u8);
     }
     // `LecternBlock.getAnalogOutputSignal` : si `has_book`, lit
     // `LecternBlockEntity.getRedstoneSignal` via l'adaptateur

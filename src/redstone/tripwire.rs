@@ -11,21 +11,29 @@
 //     **non désarmé** sous tension. Les deux crochets et tous les fils portent
 //     `attached` ; les crochets portent `powered` ;
 //   - **Passage d'entité** (`TripWireBlock.entityInside`/`checkPressed`) :
-//     [`on_entity_cross`] met le fil sous tension, met à jour les crochets et
-//     planifie une re-vérification à 10 ticks ; [`set_entity_present`] permet à
-//     l'appelant de maintenir/relâcher l'état tant qu'une entité occupe le fil.
-//     Au tick, le module interroge [`RedstoneWorld::entity_on_tripwire`] (le
-//     monde réel y branche le joueur ; les mobs restent à câbler) ;
+//     toute entité (`Entity.class`, hors spectateurs/`ignoringBlockTriggers`)
+//     dont l'AABB intersecte `getShape(state).bounds()` du bloc — fil attaché
+//     `box(0, 1, 0, 16, 2.5, 16)` (y 1/16..2,5/16), non attaché
+//     `box(0, 0, 0, 16, 8, 16)` (y 0..8/16) — déclenche le fil. [`on_entity_cross`]
+//     met le fil sous tension, met à jour les crochets et planifie une
+//     re-vérification à 10 ticks ; au tick, `checkPressed` interroge
+//     [`RedstoneWorld::entity_contacts`] (l'adaptateur expose le joueur +
+//     entités supplémentaires ; hors app : mobs/items à injecter) ;
+//     [`set_entity_present`] reste l'API explicite de maintien/relâchement ;
 //   - **Cisailles** (`playerWillDestroy`) : [`disarm`] passe `disarmed = true`
 //     (le fil reste posé et ne fait plus émettre les crochets) ;
 //   - le crochet émet 15 (faible partout, fort vers `facing`).
 //
-// Sans entités dans le cœur redstone, le crochet n'a pas d'AABB à tester :
-// `on_entity_cross` est le point d'entrée explicite et la re-vérification
-// utilise le hook du monde (défaut : aucune entité).
+// Mondes sans `entity_contacts` (défaut `None`) : `on_entity_cross` et
+// `set_entity_present` pilotent l'impulsion et la re-vérification utilise le
+// hook historique [`RedstoneWorld::entity_on_tripwire`] (défaut : aucune
+// entité).
 use super::props::{prop_bool, prop_dir, with_bool};
 use super::registry::{self, Kind};
-use super::{dir, schedule, set_state_notify, Dir, Pending, Pos, RedstoneTicks, RedstoneWorld};
+use super::{
+    dir, schedule, set_state_notify, Dir, EntityAabb, EntityContact, Pending, Pos, RedstoneTicks,
+    RedstoneWorld,
+};
 
 /// Période de re-vérification d'un fil sous tension
 /// (`TripWireBlock.RECHECK_PERIOD`).
@@ -33,6 +41,42 @@ pub const TRIPWIRE_RECHECK: u8 = 10;
 
 /// Longueur maximale d'une chaîne (`WIRE_DIST_MAX`).
 const WIRE_DIST_MAX: i32 = 42;
+
+/// `TripWireBlock.AABB` : `Block.box(0, 1, 0, 16, 2.5, 16)` (1/16 = 0,0625,
+/// 2,5/16 = 0,15625).
+const ATTACHED_AABB_MIN: [f64; 3] = [0.0, 0.0625, 0.0];
+const ATTACHED_AABB_MAX: [f64; 3] = [1.0, 0.15625, 1.0];
+/// `TripWireBlock.NOT_ATTACHED_AABB` : `Block.box(0, 0, 0, 16, 8, 16)`.
+const NOT_ATTACHED_AABB_MIN: [f64; 3] = [0.0, 0.0, 0.0];
+const NOT_ATTACHED_AABB_MAX: [f64; 3] = [1.0, 0.5, 1.0];
+
+/// `blockstate.getShape(level, pos).bounds().move(pos)` pour un fil.
+pub(crate) fn shape_aabb(pos: Pos, state: u16) -> EntityAabb {
+    if prop_bool(state, "attached").unwrap_or(false) {
+        EntityAabb::at_block(pos, ATTACHED_AABB_MIN, ATTACHED_AABB_MAX)
+    } else {
+        EntityAabb::at_block(pos, NOT_ATTACHED_AABB_MIN, NOT_ATTACHED_AABB_MAX)
+    }
+}
+
+/// `TripWireBlock.getEntities(null, bounds)` + `!entity.isIgnoringBlockTriggers()` :
+/// `getEntities(null, aabb)` applique `EntitySelector.NO_SPECTATORS`.
+pub(crate) fn contact_triggers(contact: &EntityContact, area: &EntityAabb) -> bool {
+    !contact.spectator && !contact.ignoring_block_triggers && contact.aabb.intersects(area)
+}
+
+/// Présence d'une entité sur le fil (`checkPressed`) : liste d'entités du
+/// monde si exposée, sinon hook historique `entity_on_tripwire`.
+fn entity_present(world: &impl RedstoneWorld, pos: Pos, state: u16) -> bool {
+    let area = shape_aabb(pos, state);
+    if let Some(contacts) = world.entity_contacts(area) {
+        contacts
+            .iter()
+            .any(|contact| contact_triggers(contact, &area))
+    } else {
+        world.entity_on_tripwire(pos)
+    }
+}
 
 /// Vrai si le bloc voisin doit être connecté au fil dans la direction `d`
 /// (`TripWireBlock.shouldConnectTo`).
@@ -180,8 +224,34 @@ pub(crate) fn neighbor_update(
     }
 }
 
-/// `TripWireBlock.entityInside` : une entité traverse le fil. Met le fil sous
-/// tension, met à jour les crochets et planifie la re-vérification à 10 ticks.
+/// `TripWireBlock.checkPressed` : recompte les entités, bascule `powered` si
+/// présence ≠ état courant (écrit + `updateSource`), et planifie la
+/// re-vérification à 10 ticks si une entité est présente.
+fn check_pressed(
+    world: &mut impl RedstoneWorld,
+    ticks: &mut RedstoneTicks,
+    pending: &mut Pending,
+    pos: Pos,
+) {
+    let state = world.get_state(pos);
+    let flag = prop_bool(state, "powered").unwrap_or(false);
+    let present = entity_present(world, pos, state);
+    let mut state = state;
+    if present != flag {
+        if let Some(next) = with_bool(state, "powered", present) {
+            set_state_notify(world, pending, pos, next);
+            state = next;
+        }
+        update_source(world, ticks, pending, pos, state);
+    }
+    if present {
+        schedule(world, ticks, pos, TRIPWIRE_RECHECK);
+    }
+}
+
+/// `TripWireBlock.entityInside` : une entité traverse le fil. Si le monde
+/// expose `entity_contacts`, `checkPressed` relit les entités dans l'AABB du
+/// fil (comme Vanilla) ; sinon le fil est forcé sous tension (API historique).
 ///
 /// `pos` peut être un fil ou un crochet ; pour un crochet, le premier fil de
 /// sa chaîne est utilisé. Renvoie `true` si un fil a été trouvé.
@@ -193,7 +263,23 @@ pub fn on_entity_cross(
     if !super::ready() {
         return false;
     }
-    set_entity_present(world, ticks, pos, true)
+    let state = world.get_state(pos);
+    match registry::kind(world.block_id(state)) {
+        Kind::Tripwire => {
+            if world.entity_contacts(shape_aabb(pos, state)).is_some() {
+                if !prop_bool(state, "powered").unwrap_or(false) {
+                    let mut pending = Pending::new();
+                    check_pressed(world, ticks, &mut pending, pos);
+                    super::flush(world, ticks, &mut pending);
+                }
+                true
+            } else {
+                set_entity_present(world, ticks, pos, true)
+            }
+        }
+        Kind::TripwireHook => set_entity_present(world, ticks, pos, true),
+        _ => false,
+    }
 }
 
 /// Maintient/relâche l'état « entité sur le fil » (équivalent
@@ -266,17 +352,7 @@ pub(crate) fn scheduled_tick(
             if !prop_bool(state, "powered").unwrap_or(false) {
                 return;
             }
-            let present = world.entity_on_tripwire(pos);
-            let mut state = state;
-            if !present {
-                if let Some(next) = with_bool(state, "powered", false) {
-                    set_state_notify(world, pending, pos, next);
-                    state = next;
-                }
-                update_source(world, ticks, pending, pos, state);
-            } else if !ticks.is_scheduled(pos) {
-                schedule(world, ticks, pos, TRIPWIRE_RECHECK);
-            }
+            check_pressed(world, ticks, pending, pos);
         }
         Kind::TripwireHook => calculate_state(world, ticks, pending, pos, state),
         _ => {}

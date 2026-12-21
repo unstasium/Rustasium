@@ -14,7 +14,7 @@
 //     repasse à faux ;
 //   - émet 15 en faible partout et 15 en fort vers `facing` (cf. `power.rs`).
 //   - `onPlace` d'un paratonnerre déjà `powered` sans tick planifié le remet à
-//     faux : non modélisé (le moteur ne pose pas d'état `powered` persistant).
+//     faux (`lightning_neighbor_update` sur `source == pos`).
 use super::power::is_receiving_power;
 use super::props::{prop_bool, prop_dir, with_bool};
 use super::registry::{self, Kind};

@@ -145,8 +145,18 @@ pub(crate) fn weak_power(world: &impl RedstoneWorld, pos: Pos, dir: Dir, give: b
             }
         }
         // `SculkSensorBlock.getSignal` : puissance de l'état (0..15), dans
-        // toutes les directions.
-        Kind::SculkSensor => prop_u8(state, "power").unwrap_or(0),
+        // toutes les directions. `CalibratedSculkSensorBlock.getSignal`
+        // renvoie 0 vers `facing` (`direction != FACING ? super : 0`).
+        Kind::SculkSensor => {
+            let power = prop_u8(state, "power").unwrap_or(0);
+            if registry::is_calibrated_sculk_sensor(world.block_id(state))
+                && prop_dir(state, "facing") == Some(dir)
+            {
+                0
+            } else {
+                power
+            }
+        }
         Kind::LightningRod => {
             if prop_bool(state, "powered").unwrap_or(false) {
                 15
@@ -249,19 +259,20 @@ pub(crate) fn strong_power(world: &impl RedstoneWorld, pos: Pos, dir: Dir, give:
                 0
             }
         }
-        // `SculkSensorBlock.getDirectSignal` : fort uniquement vers le haut
-        // (récepteur au-dessus ⇒ `dir == Down`).
+        // `SculkSensorBlock.getDirectSignal` : `direction == UP ? getSignal : 0`
+        // (récepteur sous le capteur ⇒ `dir == Up`, fort vers le bas).
         Kind::SculkSensor => {
-            if dir == Dir::Down {
-                prop_u8(state, "power").unwrap_or(0)
+            if dir == Dir::Up {
+                weak_power(world, pos, dir, give)
             } else {
                 0
             }
         }
-        // `LecternBlock.getDirectSignal` : 15 fort vers le haut seulement
-        // (`direction == Direction.UP`) pendant l'impulsion `powered`.
+        // `LecternBlock.getDirectSignal` : 15 fort vers le bas seulement
+        // (`direction == Direction.UP`, récepteur sous le bureau ⇒
+        // `dir == Up`) pendant l'impulsion `powered`.
         Kind::Lectern => {
-            if prop_bool(state, "powered").unwrap_or(false) && dir == Dir::Down {
+            if prop_bool(state, "powered").unwrap_or(false) && dir == Dir::Up {
                 15
             } else {
                 0
