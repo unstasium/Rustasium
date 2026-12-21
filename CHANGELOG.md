@@ -189,6 +189,27 @@
   correctif `client.jar` des profils loader et golden aligné sur `0.1.3`.
 - **Paquet** : `launcher/scripts/package-launcher.sh` produit le ZIP release
   (UI + CLI + scripts) et `latest.json` avec SHA-256 et taille vérifiés.
+- **Launcher — reproduction 1:1 de Prism Launcher** : coque de fenêtre
+  principale calquée sur Prism 12 (palette sombre exacte `#313131`/`#222222`/
+  `#96db59`, barre d'outils *Ajouter une instance… / Dossiers / Paramètres… /
+  Aide / Mettre à jour… / Miaou / Comptes*, grille `InstanceView` à tuiles
+  48 px groupées/repliables avec badges et menu contextuel complet, barre
+  d'outils d'instance verticale avec icône 80 px, nom cliquable et actions
+  *Lancer / Forcer la fermeture / Modifier / Changer de groupe / Dossier /
+  Exporter / Copier / Supprimer / Créer un raccourci*, barre d'actualités et
+  barre d'état à temps de jeu total) ; fenêtre d'édition séparée
+  `InstanceWindow` (`PageContainer` à catégories Journal, Version, Pack géré,
+  Mods, Packs de ressources/shaders, Notes, Mondes, Serveurs, Captures,
+  Options du jeu, Paramètres, Autres journaux et boutons Aide / Lancer /
+  Redémarrer / Forcer la fermeture / Fermer) ; fenêtre modale *Paramètres* à
+  neuf catégories (Comptes, Apparence, Langue, Java, Minecraft, Launcher,
+  Clés API, Proxy, Outils externes) avec OK/Annuler ; dialogue *Nouvelle
+  instance* façon Prism (icône, Nom, Groupe, Emplacement, pages Personnalisé
+  et Importer, OK/Annuler/Aide) ; dialogues groupe, icône, à propos et
+  confirmations ; raccourcis Prism Ctrl+N/I/K/G/D/Suppr/Ctrl+,/F5/Échap ;
+  tri par nom/dernier lancement/temps de jeu, temps de jeu et dernière
+  session persistés, `MCRS_LAUNCHER_DIR` transmis au moteur et panorama
+  d'abord téléchargé dans les assets ; tests workspace launcher verts.
 
 ### Distribution / licence
 - **Les assets Mojang ne sont plus suivis par git** : `/assets/` est ajouté au

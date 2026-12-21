@@ -4,7 +4,7 @@ use egui::RichText;
 
 use crate::app::LauncherApp;
 use crate::state::{format_unix_time, human_file_size};
-use crate::ui::{card, page_header, section, ERROR, MUTED, SUCCESS};
+use crate::ui::{card, section, ERROR, MUTED, SUCCESS};
 
 /// Action différée de la page Captures.
 enum ScreenshotsAction {
@@ -30,7 +30,6 @@ impl LauncherApp {
             .id_salt("screenshots-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                page_header(ui, tr.t("page_screenshots"), Some(&self.instance.name));
 
                 ui.horizontal(|ui| {
                     if ui.button(tr.t("screenshots_open")).clicked() {

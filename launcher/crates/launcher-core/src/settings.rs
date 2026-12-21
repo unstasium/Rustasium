@@ -48,6 +48,43 @@ impl Language {
     }
 }
 
+/// Thème de l'interface (Prism `ApplicationTheme` : system/dark/bright).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    /// Suit le thème du système (repli sombre).
+    #[default]
+    System,
+    /// Thème sombre Prism.
+    Dark,
+    /// Thème clair Prism.
+    Bright,
+}
+
+impl UiTheme {
+    /// Identifiant Prism (`system`, `dark`, `bright`).
+    pub fn id(self) -> &'static str {
+        match self {
+            UiTheme::System => "system",
+            UiTheme::Dark => "dark",
+            UiTheme::Bright => "bright",
+        }
+    }
+}
+
+/// Mode de tri des instances (Prism `InstSortMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceSort {
+    /// Par nom affiché.
+    Name,
+    /// Par dernière date de lancement.
+    LastLaunched,
+    /// Par temps de jeu cumulé (défaut Prism).
+    #[default]
+    Playtime,
+}
+
 /// Réglages globaux persistés.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +99,30 @@ pub struct LauncherSettings {
     pub microsoft_client_id: String,
     /// Clé API CurseForge (vide = CurseForge désactivé).
     pub curseforge_api_key: String,
+    /// Jeton API Modrinth optionnel.
+    pub modrinth_token: String,
+    /// Thème de l'interface.
+    pub ui_theme: UiTheme,
+    /// Mémoire minimale globale (`MinMemAlloc`, Mo).
+    pub min_memory_mb: u32,
+    /// Mémoire maximale globale (`MaxMemAlloc`, Mo).
+    pub max_memory_mb: u32,
+    /// Ouvrir la fenêtre d'édition au double-clic (au lieu de lancer).
+    pub edit_instance_on_double_click: bool,
+    /// Tri des instances dans la grille principale.
+    pub sort_mode: InstanceSort,
+    /// Afficher le temps de jeu dans la barre d'état.
+    pub show_game_time: bool,
+    /// Chat d'arrière-plan (option `TheCat` de Prism).
+    pub show_cat: bool,
+    /// Remplacer la barre d'outils par une barre de menus.
+    pub menu_bar_instead_of_toolbar: bool,
+    /// Afficher la console du jeu au lancement.
+    pub show_console: bool,
+    /// Télécharger automatiquement les JRE Mojang.
+    pub auto_java_download: bool,
+    /// Choisir automatiquement un JRE local compatible.
+    pub auto_java_switch: bool,
 }
 
 impl Default for LauncherSettings {
@@ -72,6 +133,18 @@ impl Default for LauncherSettings {
             language: Language::Fr,
             microsoft_client_id: String::new(),
             curseforge_api_key: String::new(),
+            modrinth_token: String::new(),
+            ui_theme: UiTheme::System,
+            min_memory_mb: 512,
+            max_memory_mb: 4096,
+            edit_instance_on_double_click: false,
+            sort_mode: InstanceSort::Playtime,
+            show_game_time: true,
+            show_cat: false,
+            menu_bar_instead_of_toolbar: false,
+            show_console: false,
+            auto_java_download: true,
+            auto_java_switch: true,
         }
     }
 }
@@ -220,6 +293,7 @@ mod tests {
             language: Language::En,
             microsoft_client_id: "abc-123".into(),
             curseforge_api_key: "cf-123".into(),
+            ..Default::default()
         };
         settings.save_to(&path).unwrap();
 
@@ -298,4 +372,34 @@ mod tests {
         assert_eq!(Language::from_code("de"), Language::Fr);
         assert_eq!(Language::default().code(), "fr");
     }
+    #[test]
+    fn reglages_prism_par_defaut_et_serde() {
+        let s = LauncherSettings::default();
+        assert_eq!(s.ui_theme, UiTheme::System);
+        assert_eq!(s.sort_mode, InstanceSort::Playtime);
+        assert_eq!(s.min_memory_mb, 512);
+        assert_eq!(s.max_memory_mb, 4096);
+        assert!(s.show_game_time);
+        assert!(s.auto_java_download);
+        assert!(s.auto_java_switch);
+        assert!(!s.edit_instance_on_double_click);
+        assert!(!s.show_cat);
+        assert!(!s.menu_bar_instead_of_toolbar);
+        assert!(!s.show_console);
+        assert!(s.modrinth_token.is_empty());
+        let mut custom = s.clone();
+        custom.ui_theme = UiTheme::Bright;
+        custom.sort_mode = InstanceSort::Name;
+        custom.edit_instance_on_double_click = true;
+        custom.max_memory_mb = 8192;
+        let json = serde_json::to_string(&custom).unwrap();
+        let back: LauncherSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, custom);
+        // Ancien fichier sans les nouveaux champs : valeurs par défaut.
+        let legacy: LauncherSettings = serde_json::from_str("{\"language\":\"en\"}").unwrap();
+        assert_eq!(legacy.language, Language::En);
+        assert_eq!(legacy.ui_theme, UiTheme::System);
+        assert_eq!(legacy.sort_mode, InstanceSort::Playtime);
+    }
+
 }

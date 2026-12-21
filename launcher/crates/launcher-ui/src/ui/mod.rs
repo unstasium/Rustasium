@@ -12,13 +12,16 @@ pub mod console;
 pub mod dialogs;
 pub mod game_options;
 pub mod instances_grid;
+pub mod instance_window;
 pub mod java;
 pub mod mods;
 pub mod overview;
+pub mod prism_icons;
 pub mod right_panel;
 pub mod screenshots;
 pub mod servers;
 pub mod settings;
+pub mod settings_dialog;
 pub mod statusbar;
 pub mod theme;
 pub mod toolbar;
@@ -31,8 +34,9 @@ use crate::i18n::Tr;
 use crate::state::{AppState, GamePhase};
 
 pub use theme::{
-    ACCENT, ACCENT_HOVER, ACCENT_SOFT, BG, BORDER, ERROR, MUTED, PANEL, SUCCESS, SURFACE,
-    SURFACE_HOVER, TEXT, WARNING,
+    ACCENT, ACCENT_HOVER, ACCENT_SOFT, ALTERNATE, BASE, BG, BORDER, BORDER_LIGHT, DISABLED,
+    ERROR, LINK, MUTED, ON_ACCENT, PANEL, SUCCESS, SURFACE, SURFACE_HOVER, TEXT, TOOLTIP,
+    WARNING,
 };
 
 /// Couleur d'information (alias de l'accent).

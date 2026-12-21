@@ -981,6 +981,88 @@ fn lancement_du_moteur_rust_sans_java_par_le_canal() {
 
 #[cfg(unix)]
 #[test]
+fn le_moteur_recupere_la_racine_du_launcher() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = ENGINE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = LauncherPaths::new(dir.path().join("racine launcher personnalisee"));
+    let script = dir.path().join("faux-minecraft_rs");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho \"LDIR=$MCRS_LAUNCHER_DIR\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let engine_data = dir.path().join("engine-data");
+
+    let saved_bin = std::env::var_os("MCRS_ENGINE_BIN");
+    let saved_data = std::env::var_os("MCRS_ENGINE_DATA_DIR");
+    let saved_skip_assets = std::env::var_os("MCRS_SKIP_ASSET_SETUP");
+    let saved_launcher_dir = std::env::var_os("MCRS_LAUNCHER_DIR");
+    std::env::set_var("MCRS_ENGINE_BIN", &script);
+    std::env::set_var("MCRS_ENGINE_DATA_DIR", &engine_data);
+    std::env::set_var("MCRS_SKIP_ASSET_SETUP", "1");
+    // Une racine ambiante différente ne doit pas masquer celle du launcher.
+    std::env::set_var("MCRS_LAUNCHER_DIR", dir.path().join("autre-racine"));
+
+    let mut backend = Backend::new(egui::Context::default()).unwrap();
+    backend.launch(
+        paths.clone(),
+        Instance::default(),
+        LauncherSettings::default(),
+        None,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut lines = Vec::new();
+    let mut exit_code = None;
+    while Instant::now() < deadline && exit_code.is_none() {
+        for message in backend.drain() {
+            match message {
+                UiMessage::Game(launcher_core::launch::GameEvent::Line(line)) => {
+                    lines.push(line);
+                }
+                UiMessage::Game(launcher_core::launch::GameEvent::Exited(code)) => {
+                    exit_code = Some(code);
+                }
+                UiMessage::Game(launcher_core::launch::GameEvent::Error(e)) => {
+                    panic!("erreur du moteur : {e}");
+                }
+                UiMessage::LaunchFailed(e) => panic!("lancement en échec : {e}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    match saved_bin {
+        Some(value) => std::env::set_var("MCRS_ENGINE_BIN", value),
+        None => std::env::remove_var("MCRS_ENGINE_BIN"),
+    }
+    match saved_data {
+        Some(value) => std::env::set_var("MCRS_ENGINE_DATA_DIR", value),
+        None => std::env::remove_var("MCRS_ENGINE_DATA_DIR"),
+    }
+    match saved_skip_assets {
+        Some(value) => std::env::set_var("MCRS_SKIP_ASSET_SETUP", value),
+        None => std::env::remove_var("MCRS_SKIP_ASSET_SETUP"),
+    }
+    match saved_launcher_dir {
+        Some(value) => std::env::set_var("MCRS_LAUNCHER_DIR", value),
+        None => std::env::remove_var("MCRS_LAUNCHER_DIR"),
+    }
+
+    let expected = format!("LDIR={}", paths.root().display());
+    assert_eq!(exit_code, Some(0), "lignes console : {lines:?}");
+    assert!(
+        lines.iter().any(|line| line == &expected),
+        "MCRS_LAUNCHER_DIR attendu « {expected} », lignes console : {lines:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn moteur_introuvable_renvoie_un_message_clair() {
     let _guard = ENGINE_ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();

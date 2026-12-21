@@ -14,7 +14,7 @@ use std::time::Duration;
 use launcher_core::auth::microsoft::{self, MicrosoftAccount, MicrosoftAuth, TokenLocation};
 use launcher_core::download::{DownloadOutcome, Downloader, Progress};
 use launcher_core::engine::{
-    engine_executable, missing_engine_message, prepare_engine_data_dir, spawn_engine,
+    engine_executable, missing_engine_message, prepare_engine_data_dir, spawn_engine_with_env,
 };
 use launcher_core::error::Error;
 use launcher_core::game_options::{ChatVisibility, GameOptions, GraphicsMode};
@@ -561,6 +561,22 @@ impl Backend {
                 .map_err(|e| e.to_string());
             let _ = tx.send(UiMessage::SettingsSaved(settings_result));
             let _ = tx.send(UiMessage::InstanceSaved(instance_result));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Enregistre uniquement les réglages globaux (fenêtre Paramètres Prism).
+    pub fn save_settings(&self, settings: LauncherSettings, settings_path: Option<PathBuf>) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        self.runtime.spawn_blocking(move || {
+            let settings_result = match &settings_path {
+                Some(path) => settings.save_to(path).map_err(|e| e.to_string()),
+                None => settings.save().map_err(|e| e.to_string()),
+            };
+            let _ = tx.send(UiMessage::SettingsSaved(settings_result));
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -1922,6 +1938,13 @@ async fn launch_flow(
     // textures, langues, sons) dans le dossier du launcher — sans JRE ni Java.
     // Non bloquant en cas d'échec réseau : le moteur démarre avec ses replis.
     {
+        let skip = std::env::var_os(launcher_core::engine::ENV_SKIP_ASSET_SETUP).is_some();
+        if !skip && !launcher_core::engine::minecraft_assets_available(paths) {
+            send(UiMessage::Game(GameEvent::Line(format!(
+                "[launcher] téléchargement des ressources Minecraft {} (client, textures, panorama, langues, sons — ~620 Mo)…",
+                launcher_core::SUPPORTED_VERSION
+            ))));
+        }
         let progress = Arc::new(UiProgress::new(tx.clone(), ctx.clone()));
         match launcher_core::engine::ensure_minecraft_assets(paths, progress).await {
             Ok(true) => send(UiMessage::Game(GameEvent::Line(
@@ -1939,7 +1962,17 @@ async fn launch_flow(
         engine.display(),
         data_dir.display()
     ))));
-    let (control, mut events) = spawn_engine(handle, engine, data_dir, log_path, 8192);
+    let (control, mut events) = spawn_engine_with_env(
+        handle,
+        engine,
+        data_dir,
+        log_path,
+        8192,
+        vec![(
+            launcher_core::paths::ENV_DATA_DIR.to_string(),
+            paths.root().display().to_string(),
+        )],
+    );
     // Le PID est renseigné juste après le spawn du processus.
     for _ in 0..100 {
         if control.pid() > 0 {

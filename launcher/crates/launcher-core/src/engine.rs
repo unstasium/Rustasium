@@ -205,6 +205,20 @@ pub fn spawn_engine(
     log_path: impl Into<PathBuf>,
     capacity: usize,
 ) -> (GameControl, broadcast::Receiver<GameEvent>) {
+    spawn_engine_with_env(handle, engine, data_dir, log_path, capacity, Vec::new())
+}
+
+/// Variante de [`spawn_engine`] qui ajoute des variables d'environnement au
+/// processus moteur (par exemple `MCRS_LAUNCHER_DIR` pour lui transmettre la
+/// racine de données du launcher).
+pub fn spawn_engine_with_env(
+    handle: &tokio::runtime::Handle,
+    engine: impl Into<PathBuf>,
+    data_dir: impl Into<PathBuf>,
+    log_path: impl Into<PathBuf>,
+    capacity: usize,
+    envs: Vec<(String, String)>,
+) -> (GameControl, broadcast::Receiver<GameEvent>) {
     let engine = engine.into();
     let spec = ProcessSpec {
         header: format!(
@@ -217,7 +231,7 @@ pub fn spawn_engine(
         args: Vec::new(),
         cwd: data_dir.into(),
         log_path: log_path.into(),
-        envs: Vec::new(),
+        envs,
     };
     spawn_process(handle, spec, ProcessKind::Engine, capacity)
 }
@@ -327,6 +341,13 @@ pub async fn ensure_minecraft_assets(
 
     // 2) Index d'assets et objets (panorama du menu, langues, sons…).
     let index = ensure_asset_index(paths, &downloader, &resolved, false).await?;
+    // 2a) Priorité au panorama du menu : même si le lot complet échoue en
+    // cours de route (un objet en erreur fait échouer `download_batch`), le
+    // vrai fond est déjà sur disque dans le dossier du launcher.
+    let essential = crate::assets::essential_asset_index(&index);
+    let essential_report = install_assets(paths, &downloader, &essential, false).await?;
+    downloaded |= essential_report.files_downloaded > 0;
+    // 2b) Lot complet (textures, langues, sons…).
     let report = install_assets(paths, &downloader, &index, false).await?;
     downloaded |= report.files_downloaded > 0;
 
@@ -584,6 +605,67 @@ mod tests {
         let log = std::fs::read_to_string(&log_path).unwrap();
         assert!(log.contains("bonjour du moteur rust"));
         assert!(log.contains("sortie erreur"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_engine_with_env_transmet_les_variables() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("faux-moteur-env");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"LDIR=$MCRS_LAUNCHER_DIR\"\necho \"AUTRE=$MCRS_AUTRE\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = dir.path().join("data");
+        let log_path = dir.path().join("logs/latest.log");
+        let attendu = dir.path().join("racine launcher");
+
+        let handle = tokio::runtime::Handle::current();
+        let (_control, mut rx) = spawn_engine_with_env(
+            &handle,
+            &script,
+            &data_dir,
+            &log_path,
+            64,
+            vec![
+                (
+                    crate::paths::ENV_DATA_DIR.to_string(),
+                    attendu.display().to_string(),
+                ),
+                ("MCRS_AUTRE".to_string(), "valeur".to_string()),
+            ],
+        );
+        let lines = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut lines = Vec::new();
+            loop {
+                match rx.recv().await {
+                    Ok(GameEvent::Line(line)) => lines.push(line),
+                    Ok(GameEvent::Exited(0)) => break,
+                    Ok(GameEvent::Exited(code)) => panic!("code de sortie inattendu : {code}"),
+                    Ok(GameEvent::Error(e)) => panic!("erreur inattendue du moteur : {e}"),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            lines
+        })
+        .await
+        .expect("le faux moteur n'a pas terminé à temps");
+
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == &format!("LDIR={}", attendu.display())),
+            "MCRS_LAUNCHER_DIR non transmis : {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "AUTRE=valeur"),
+            "variable personnalisée non transmise : {lines:?}"
+        );
     }
 
     #[cfg(unix)]

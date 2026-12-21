@@ -12,7 +12,7 @@ use launcher_core::game_options::{
 
 use crate::app::LauncherApp;
 use crate::i18n::Tr;
-use crate::ui::{card, page_header, section, ERROR, MUTED, SUCCESS, WARNING};
+use crate::ui::{card, section, ERROR, MUTED, SUCCESS, WARNING};
 
 /// Libellé traduit d'un mode graphique.
 fn graphics_label(tr: Tr, mode: GraphicsMode) -> &'static str {
@@ -60,7 +60,6 @@ impl LauncherApp {
             .id_salt("game-options-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                page_header(ui, tr.t("page_game_options"), Some(&self.instance.name));
 
                 card(ui, |ui| {
                     ui.horizontal(|ui| {

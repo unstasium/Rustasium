@@ -17,6 +17,13 @@ les noms d'instances sont ceux de leurs dossiers.
 > ci-dessous conservent l'état constaté lors de l'audit initial ; voir
 > `launcher/README.md` pour l'état courant.
 
+> **Suivi (21/12/2026)** : reproduction 1:1 de la coque Prism Launcher 12
+> livrée dans `launcher/` (fenêtre principale `InstanceView` + barre d'outils
+> d'instance, `InstanceWindow` à `PageContainer`, `PageDialog` Paramètres à
+> 9 catégories, dialogue Nouvelle instance façon Prism, thème sombre Prism
+> exact, raccourcis et tri Prism). Voir `launcher/README.md` et le
+> `CHANGELOG.md` racine. Les écarts ci-dessous décrivent l'audit initial.
+
 ## 1. Installation Prism observée
 
 Racine inspectée :

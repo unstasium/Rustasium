@@ -9,7 +9,7 @@ use crate::app::LauncherApp;
 use crate::state::{
     format_unix_time, human_file_size, ImportKind, PendingBackupDelete,
 };
-use crate::ui::{card, page_header, section, ERROR, INFO, MUTED, SUCCESS};
+use crate::ui::{card, section, ERROR, INFO, MUTED, SUCCESS};
 
 /// Action différée de la page Mondes (évite d'emprunter `self.state` deux fois).
 enum BackupsAction {
@@ -42,7 +42,6 @@ impl LauncherApp {
             .id_salt("backups-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                page_header(ui, tr.t("page_backups"), Some(&self.instance.name));
 
                 ui.horizontal(|ui| {
                     if ui.button(tr.t("backups_open")).clicked() {

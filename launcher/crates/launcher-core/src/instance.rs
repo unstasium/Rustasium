@@ -83,6 +83,12 @@ pub struct Instance {
     /// Temps de jeu cumulé (secondes), mis à jour pendant les sessions.
     #[serde(default)]
     pub play_seconds: u64,
+    /// Dernier lancement (secondes Unix, 0 = jamais lancé).
+    #[serde(default)]
+    pub last_played: u64,
+    /// Durée de la dernière session de jeu (secondes).
+    #[serde(default)]
+    pub last_session_seconds: u64,
     /// Chemin Java propre à l'instance (import Prism `JavaPath`), si défini.
     #[serde(default)]
     pub java_path: Option<PathBuf>,
@@ -133,6 +139,8 @@ impl Default for Instance {
             created_at: 0,
             last_used: 0,
             play_seconds: 0,
+            last_played: 0,
+            last_session_seconds: 0,
             java_path: None,
             managed_pack: None,
         }
@@ -587,14 +595,23 @@ mod tests {
 
         let instance = Instance {
             play_seconds: 4321,
+            last_played: 1_700_000_000,
+            last_session_seconds: 125,
             ..Instance::default()
         };
         instance.save(&paths).unwrap();
-        assert_eq!(Instance::load(&paths).unwrap().play_seconds, 4321);
+        let loaded = Instance::load(&paths).unwrap();
+        assert_eq!(loaded.play_seconds, 4321);
+        assert_eq!(loaded.last_played, 1_700_000_000);
+        assert_eq!(loaded.last_session_seconds, 125);
         let manager = crate::instances::InstanceManager::new(paths.clone());
         let summary = manager.list().unwrap().into_iter().next().unwrap();
         assert_eq!(summary.play_seconds, 4321);
+        assert_eq!(summary.last_played, 1_700_000_000);
+        assert_eq!(summary.last_session_seconds, 125);
         let copy = manager.duplicate("1.20.1", Some("Copie")).unwrap();
         assert_eq!(copy.play_seconds, 0);
+        assert_eq!(copy.last_played, 0);
+        assert_eq!(copy.last_session_seconds, 0);
     }
 }

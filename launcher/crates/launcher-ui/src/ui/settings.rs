@@ -7,7 +7,7 @@ use egui::RichText;
 use launcher_core::settings::{Language, LauncherSettings};
 
 use crate::app::LauncherApp;
-use crate::ui::{card, page_header, section, MUTED, WARNING};
+use crate::ui::{card, section, MUTED, WARNING};
 
 /// Champ texte lié à un `Option<PathBuf>` (vide = `None`).
 pub(crate) fn path_field(ui: &mut egui::Ui, value: &mut Option<PathBuf>, hint: &str) -> bool {
@@ -52,12 +52,6 @@ impl LauncherApp {
             .id_salt("instance-settings-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let subtitle = self
-                    .state
-                    .selected_instance()
-                    .map(|instance| instance.name.clone())
-                    .unwrap_or_default();
-                page_header(ui, tr.t("settings_instance_title"), Some(&subtitle));
 
                 card(ui, |ui| {
                     egui::Grid::new("instance-settings")
@@ -218,8 +212,6 @@ impl LauncherApp {
             .id_salt("settings-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                page_header(ui, tr.t("page_settings"), None);
-
                 card(ui, |ui| {
                     section(ui, tr.t("settings_data_dir"));
                     ui.horizontal(|ui| {

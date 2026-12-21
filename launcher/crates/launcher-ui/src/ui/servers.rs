@@ -3,7 +3,7 @@
 use egui::RichText;
 
 use crate::app::LauncherApp;
-use crate::ui::{card, page_header, section, ERROR, INFO, MUTED, SUCCESS};
+use crate::ui::{card, section, ERROR, INFO, MUTED, SUCCESS};
 
 /// Action différée de la page Serveurs.
 enum ServersAction {
@@ -30,7 +30,6 @@ impl LauncherApp {
             .id_salt("servers-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                page_header(ui, tr.t("page_servers"), Some(&self.instance.name));
 
                 ui.horizontal(|ui| {
                     if ui.button(tr.t("btn_refresh")).clicked() {

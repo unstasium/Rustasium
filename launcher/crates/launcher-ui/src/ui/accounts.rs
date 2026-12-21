@@ -4,7 +4,7 @@ use egui::RichText;
 
 use crate::app::LauncherApp;
 use crate::state::ToastKind;
-use crate::ui::{card, page_header, section, ERROR, INFO, SUCCESS, WARNING};
+use crate::ui::{card, section, ERROR, INFO, SUCCESS, WARNING};
 
 impl LauncherApp {
     /// Contenu de la page Comptes.
@@ -21,7 +21,6 @@ impl LauncherApp {
             .id_salt("accounts-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                page_header(ui, tr.t("page_accounts"), None);
 
                 card(ui, |ui| {
                     section(ui, tr.t("accounts_offline_title"));

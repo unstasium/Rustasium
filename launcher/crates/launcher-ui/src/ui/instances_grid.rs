@@ -1,117 +1,43 @@
-//! Grille principale des instances (vue par défaut) : cartes regroupées par
-//! catégorie, sélection au clic, lancement au double-clic et menu contextuel.
+//! Vue principale des instances : grille `InstanceView` 1:1 Prism Launcher
+//! (tuiles icône 48 px + nom centré, groupes repliables, badges d'état,
+//! double-clic = lancer, menu contextuel complet).
 
-use egui::{Align2, Color32, FontId, RichText, Stroke};
+use std::path::PathBuf;
+
+use egui::{Align2, Color32, FontId, RichText, Sense, Stroke};
 
 use crate::app::LauncherApp;
-use crate::state::{
-    context_menu_actions, format_play_time, grid_columns, ImportKind, InstanceAction,
-    InstanceSummary,
-};
+use crate::state::{InstanceSummary, Page};
+use crate::ui::prism_icons::{self, Icon};
 use crate::ui::{
-    paint_instance_icon, ACCENT, ACCENT_HOVER, ACCENT_SOFT, BORDER, MUTED, SURFACE,
+    paint_instance_icon, ACCENT, ACCENT_HOVER, BORDER_LIGHT, DISABLED, MUTED, ON_ACCENT,
     SURFACE_HOVER, TEXT,
 };
 
-/// Largeur minimale confortable d'une carte d'instance.
-const CARD_MIN_WIDTH: f32 = 176.0;
-/// Espacement horizontal/vertical entre cartes.
-const GRID_GAP: f32 = 12.0;
-/// Hauteur fixe d'une carte.
-const CARD_HEIGHT: f32 = 156.0;
+/// Largeur fixe d'une tuile (`InstanceView::m_itemWidth`).
+const TILE_W: f32 = 100.0;
+/// Hauteur d'une tuile (icône 48 + nom sur deux lignes).
+const TILE_H: f32 = 86.0;
+/// Espacement entre tuiles.
+const TILE_GAP: f32 = 2.0;
+/// Taille de l'icône d'instance (`ListViewDelegate` : 48 px).
+const ICON: f32 = 48.0;
 
-/// Événement différé produit par la grille (évite les doubles emprunts).
 enum GridEvent {
     Select(String),
-    Action(InstanceAction, String),
+    Launch(String),
+    OpenEdit(String),
+    Action(crate::state::InstanceAction, String),
+    ChangeGroup(String),
+    ChangeIcon(String),
+    Shortcut(String),
+    OpenPath(PathBuf),
 }
 
 impl LauncherApp {
-    /// Page principale : en-tête (recherche + filtres + actions) puis grille
-    /// des instances groupées par catégorie.
+    /// Page principale Prism : uniquement la grille des instances groupées.
     pub fn instances_page(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr;
-        let total = self.state.instances.len();
-        let groups_available = self.state.groups();
-        let total_label = tr
-            .t("status_instances")
-            .replace("{count}", &total.to_string());
-        let mut request_add = false;
-        let mut request_import: Option<ImportKind> = None;
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(tr.t("page_instances")).size(22.0).strong().color(TEXT));
-            ui.label(RichText::new(total_label).small().color(MUTED));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(tr.t("toolbar_add_instance"))
-                                .strong()
-                                .color(Color32::from_rgb(0x14, 0x10, 0x0c)),
-                        )
-                        .fill(ACCENT),
-                    )
-                    .on_hover_text(tr.t("add_instance_hint"))
-                    .clicked()
-                {
-                    request_add = true;
-                }
-                ui.menu_button(tr.t("toolbar_import"), |ui| {
-                    for kind in ImportKind::ALL {
-                        if ui.button(kind.label()).clicked() {
-                            request_import = Some(kind);
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(tr.t("import_hint"));
-            });
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.state.instance_search)
-                    .hint_text(tr.t("sidebar_search_hint"))
-                    .desired_width(260.0),
-            );
-            if !self.state.instance_search.is_empty() && ui.small_button("✕").clicked() {
-                self.state.instance_search.clear();
-            }
-            if !groups_available.is_empty() {
-                egui::ComboBox::from_id_salt("grid-group-filter")
-                    .width(170.0)
-                    .selected_text(
-                        self.state
-                            .group_filter
-                            .as_deref()
-                            .unwrap_or(tr.t("sidebar_all_groups")),
-                    )
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.state.group_filter,
-                            None,
-                            tr.t("sidebar_all_groups"),
-                        );
-                        for group in &groups_available {
-                            ui.selectable_value(
-                                &mut self.state.group_filter,
-                                Some(group.clone()),
-                                group,
-                            );
-                        }
-                    });
-            }
-            ui.label(
-                RichText::new(tr.t("instances_hint"))
-                    .small()
-                    .color(MUTED),
-            );
-        });
-        ui.add_space(8.0);
-
         let groups: Vec<(Option<String>, Vec<InstanceSummary>)> = self
             .state
             .grouped_visible_instances()
@@ -120,63 +46,86 @@ impl LauncherApp {
             .collect();
         let selected = self.state.selected_instance.clone();
         let active = self.state.phase.is_active();
-        let instances_empty = self.state.instances.is_empty();
+        let edit_on_double_click = self.settings.edit_instance_on_double_click;
         let ctx = ui.ctx().clone();
         let mut pending: Vec<GridEvent> = Vec::new();
 
         egui::ScrollArea::vertical()
-            .id_salt("instances-grid")
+            .id_salt("prism-instance-view")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if groups.is_empty() {
-                    ui.add_space(32.0);
-                    ui.vertical_centered(|ui| {
-                        let key = if instances_empty {
-                            "sidebar_empty"
-                        } else {
-                            "sidebar_no_results"
-                        };
-                        ui.label(RichText::new(tr.t(key)).color(MUTED));
-                        if instances_empty {
-                            ui.add_space(8.0);
-                            if ui.button(tr.t("toolbar_add_instance")).clicked() {
-                                request_add = true;
-                            }
-                        }
-                    });
+                    if self.state.instances.is_empty() {
+                        ui.add_space((ui.available_height() * 0.35).max(24.0));
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(tr.t("sidebar_empty")).color(MUTED));
+                        });
+                    } else {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(tr.t("sidebar_no_results")).color(MUTED));
+                        });
+                    }
                     return;
                 }
 
-                let available = ui.available_width();
-                let columns = grid_columns(available, CARD_MIN_WIDTH, GRID_GAP);
-                let card_width = ((available
-                    - GRID_GAP * (columns.saturating_sub(1)) as f32)
-                    / columns as f32)
-                    .max(150.0);
+                let columns = ((ui.available_width() + TILE_GAP)
+                    / (TILE_W + TILE_GAP))
+                    .floor()
+                    .max(1.0) as usize;
 
                 for (group, instances) in &groups {
-                    let header = match group {
+                    let collapsed = self.state.is_group_collapsed(group.as_deref());
+                    let group_label = match group {
                         Some(name) => name.clone(),
-                        None => tr.t("instances_ungrouped").to_string(),
+                        None => tr.t("prism_ungrouped").to_string(),
                     };
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(header)
-                                .size(15.0)
-                                .strong()
-                                .color(ACCENT_HOVER),
-                        );
-                        ui.label(
-                            RichText::new(format!("({})", instances.len()))
-                                .small()
-                                .color(MUTED),
-                        );
-                    });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
+                    let (head_rect, head_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 22.0),
+                        Sense::click(),
+                    );
+                    let head_resp = head_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let painter = ui.painter();
+                    let arrow_rect = egui::Rect::from_center_size(
+                        egui::pos2(head_rect.left() + 9.0, head_rect.center().y),
+                        egui::vec2(12.0, 12.0),
+                    );
+                    prism_icons::paint(
+                        painter,
+                        arrow_rect,
+                        if collapsed {
+                            Icon::ChevronRight
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        if head_resp.hovered() { ACCENT } else { MUTED },
+                    );
+                    painter.text(
+                        egui::pos2(head_rect.left() + 22.0, head_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &group_label,
+                        FontId::proportional(12.0),
+                        if head_resp.hovered() { TEXT } else { MUTED },
+                    );
+                    painter.text(
+                        egui::pos2(head_rect.left() + 30.0 + group_label.chars().count() as f32 * 6.6, head_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("({})", instances.len()),
+                        FontId::proportional(11.0),
+                        DISABLED,
+                    );
+                    if head_resp.clicked() {
+                        self.state.toggle_group_collapsed(group.as_deref());
+                    }
+                    if collapsed {
+                        continue;
+                    }
+
+                    ui.add_space(2.0);
                     for row in instances.chunks(columns) {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = GRID_GAP;
+                            ui.spacing_mut().item_spacing.x = TILE_GAP;
                             for summary in row {
                                 let is_selected =
                                     selected.as_deref() == Some(summary.id.as_str());
@@ -184,149 +133,309 @@ impl LauncherApp {
                                     .icon_path
                                     .as_deref()
                                     .and_then(|path| self.icon_texture(&ctx, path));
-                                let response =
-                                    instance_card(ui, summary, is_selected, icon.as_ref(), card_width);
+                                let running = active
+                                    && (self.pending_launch_id.as_deref()
+                                        == Some(summary.id.as_str())
+                                        || self.instance.effective_id() == summary.id);
+                                let response = instance_tile(
+                                    ui,
+                                    summary,
+                                    is_selected,
+                                    icon.as_ref(),
+                                    running,
+                                );
+                                let response = response.on_hover_text(tile_tooltip(summary, &tr));
                                 if response.double_clicked() {
-                                    pending.push(GridEvent::Action(
-                                        InstanceAction::Launch,
-                                        summary.id.clone(),
-                                    ));
+                                    if edit_on_double_click {
+                                        pending.push(GridEvent::OpenEdit(summary.id.clone()));
+                                    } else {
+                                        pending.push(GridEvent::Launch(summary.id.clone()));
+                                    }
                                 } else if response.clicked() {
                                     pending.push(GridEvent::Select(summary.id.clone()));
-                                } else if response.secondary_clicked() && !is_selected {
-                                    pending.push(GridEvent::Select(summary.id.clone()));
+                                } else if response.secondary_clicked() {
+                                    if !is_selected {
+                                        pending.push(GridEvent::Select(summary.id.clone()));
+                                    }
                                 }
+                                let id = summary.id.clone();
+                                let game_dir = self.instance_dir_for_summary(summary);
                                 response.context_menu(|ui| {
-                                    ui.label(RichText::new(&summary.name).strong());
-                                    ui.label(
-                                        RichText::new(summary.subtitle()).small().color(MUTED),
-                                    );
-                                    ui.separator();
-                                    for action in context_menu_actions(active) {
-                                        let text = format!(
-                                            "{}  {}",
-                                            action.icon(),
-                                            tr.t(action.label_key())
+                                    ui.set_min_width(220.0);
+                                    ui.horizontal(|ui| {
+                                        let r = egui::Rect::from_min_size(
+                                            ui.cursor().min,
+                                            egui::vec2(28.0, 28.0),
                                         );
-                                        if ui.button(text).clicked() {
-                                            pending.push(GridEvent::Action(
-                                                action,
-                                                summary.id.clone(),
+                                        ui.allocate_space(egui::vec2(28.0, 28.0));
+                                        paint_instance_icon(ui.painter(), r, &summary.name, icon.as_ref(), false);
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&summary.name).strong().size(12.5));
+                                            ui.label(RichText::new(summary.subtitle()).small().color(MUTED));
+                                        });
+                                    });
+                                    ui.separator();
+                                    if ui.button(format!("▶  {}", tr.t("prism_launch"))).clicked() {
+                                        pending.push(GridEvent::Action(crate::state::InstanceAction::Launch, id.clone()));
+                                        ui.close();
+                                    }
+                                    if active && ui.button(format!("■  {}", tr.t("prism_kill"))).clicked() {
+                                        pending.push(GridEvent::Action(crate::state::InstanceAction::Stop, id.clone()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button(format!("✎  {}", tr.t("prism_edit"))).clicked() {
+                                        pending.push(GridEvent::OpenEdit(id.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr.t("prism_change_group")).clicked() {
+                                        pending.push(GridEvent::ChangeGroup(id.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr.t("prism_change_icon")).clicked() {
+                                        pending.push(GridEvent::ChangeIcon(id.clone()));
+                                        ui.close();
+                                    }
+                                    ui.menu_button(tr.t("prism_folder"), |ui| {
+                                        if ui.button(tr.t("prism_menu_instance_folder")).clicked() {
+                                            pending.push(GridEvent::OpenPath(
+                                                game_dir.parent().unwrap_or(&game_dir).to_path_buf(),
                                             ));
                                             ui.close();
                                         }
+                                        if ui.button(tr.t("prism_menu_minecraft_folder")).clicked() {
+                                            pending.push(GridEvent::OpenPath(game_dir.clone()));
+                                            ui.close();
+                                        }
+                                        if ui.button(tr.t("prism_menu_mods_folder")).clicked() {
+                                            pending.push(GridEvent::OpenPath(game_dir.join("mods")));
+                                            ui.close();
+                                        }
+                                        if ui.button(tr.t("prism_menu_config_folder")).clicked() {
+                                            pending.push(GridEvent::OpenPath(game_dir.join("config")));
+                                            ui.close();
+                                        }
+                                        if ui.button(tr.t("prism_menu_screenshots_folder")).clicked() {
+                                            pending.push(GridEvent::OpenPath(game_dir.join("screenshots")));
+                                            ui.close();
+                                        }
+                                    });
+                                    ui.menu_button(tr.t("prism_export"), |ui| {
+                                        if ui.button(tr.t("prism_export_zip")).clicked() {
+                                            pending.push(GridEvent::Action(crate::state::InstanceAction::Export, id.clone()));
+                                            ui.close();
+                                        }
+                                        ui.add_enabled(false, egui::Button::new(tr.t("prism_export_mrpack")));
+                                        ui.add_enabled(false, egui::Button::new(tr.t("prism_export_flame")));
+                                    });
+                                    if ui.button(tr.t("prism_copy")).clicked() {
+                                        pending.push(GridEvent::Action(crate::state::InstanceAction::Duplicate, id.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr.t("prism_delete")).clicked() {
+                                        pending.push(GridEvent::Action(crate::state::InstanceAction::Delete, id.clone()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button(tr.t("prism_create_shortcut")).clicked() {
+                                        pending.push(GridEvent::Shortcut(id.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button(tr.t("prism_rename")).clicked() {
+                                        pending.push(GridEvent::Action(crate::state::InstanceAction::Rename, id.clone()));
+                                        ui.close();
                                     }
                                 });
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(TILE_GAP);
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                 }
             });
 
-        if request_add {
-            self.request_add_instance();
-        }
-        if let Some(kind) = request_import {
-            self.request_import_instance(kind);
-        }
         for event in pending {
             match event {
                 GridEvent::Select(id) => {
-                    self.select_instance(&id);
+                    if self.state.selected_instance.as_deref() != Some(id.as_str()) {
+                        self.select_instance(&id);
+                    }
                 }
-                GridEvent::Action(action, id) => {
-                    self.perform_instance_action(action, &id);
+                GridEvent::Launch(id) => {
+                    if self.state.selected_instance.as_deref() != Some(id.as_str()) {
+                        self.select_instance(&id);
+                    }
+                    self.launch();
+                }
+                GridEvent::OpenEdit(id) => self.open_instance_window(&id),
+                GridEvent::Action(action, id) => self.perform_instance_action(action, &id),
+                GridEvent::ChangeGroup(id) => self.request_change_group(id),
+                GridEvent::ChangeIcon(id) => {
+                    self.select_instance(&id);
+                    self.request_rename_instance(id);
+                }
+                GridEvent::Shortcut(id) => self.create_instance_shortcut(&id),
+                GridEvent::OpenPath(path) => {
+                    let _ = std::fs::create_dir_all(&path);
+                    self.open_folder(path);
                 }
             }
         }
     }
+
+    fn instance_dir_for_summary(&self, summary: &InstanceSummary) -> PathBuf {
+        // Dossier `game/` de l'instance, dérivé du dossier d'instance.
+        self.paths.instance_dir_for(&summary.id).join("game")
+    }
 }
 
-/// Carte d'instance peinte à la main (icône, nom, version/loader, temps de jeu).
-fn instance_card(
+fn tile_tooltip(summary: &InstanceSummary, tr: &crate::i18n::Tr) -> String {
+    let mut lines = vec![summary.name.clone(), summary.subtitle()];
+    if !summary.group.trim().is_empty() {
+        lines.push(format!("Groupe : {}", summary.group));
+    }
+    lines.push(format!(
+        "{} : {}",
+        tr.t("playtime"),
+        crate::state::format_play_time(summary.play_seconds)
+    ));
+    lines.join("\n")
+}
+
+fn wrap_two_lines(text: &str, max_chars: usize) -> (String, String) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return (text.to_string(), String::new());
+    }
+    let first: String = chars.iter().take(max_chars).collect::<String>().trim_end().to_string();
+    let mut rest: String = chars[max_chars..].iter().collect::<String>().trim_start().to_string();
+    if rest.chars().count() > max_chars {
+        rest = rest.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…";
+    }
+    (first, rest)
+}
+
+/// Tuile d'instance peinte à la main comme `ListViewDelegate::paint`.
+fn instance_tile(
     ui: &mut egui::Ui,
     summary: &InstanceSummary,
     selected: bool,
     icon: Option<&egui::TextureHandle>,
-    width: f32,
+    running: bool,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width, CARD_HEIGHT),
-        egui::Sense::click(),
-    );
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(TILE_W, TILE_H), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hovered = response.hovered();
-
     let painter = ui.painter();
-    let card_rect = rect.shrink(1.0);
-    let fill = if selected {
-        ACCENT_SOFT
-    } else if hovered {
-        SURFACE_HOVER
-    } else {
-        SURFACE
-    };
-    let stroke = if selected {
-        Stroke::new(2.0, ACCENT)
-    } else if hovered {
-        Stroke::new(1.0, ACCENT.gamma_multiply(0.65))
-    } else {
-        Stroke::new(1.0, BORDER)
-    };
-    painter.rect_filled(card_rect, egui::CornerRadius::same(12), fill);
-    painter.rect_stroke(
-        card_rect,
-        egui::CornerRadius::same(12),
-        stroke,
-        egui::StrokeKind::Inside,
-    );
 
+    // Icône 48 px centrée en haut.
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(card_rect.center().x, card_rect.top() + 43.0),
-        egui::vec2(58.0, 58.0),
+        egui::pos2(rect.center().x, rect.top() + 4.0 + ICON * 0.5),
+        egui::vec2(ICON, ICON),
     );
-    paint_instance_icon(painter, icon_rect, &summary.name, icon, selected);
+    if let Some(texture) = icon {
+        painter.image(
+            texture.id(),
+            icon_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        // Icône par défaut : cube isométrique discret façon MultiMC/Prism.
+        let c = icon_rect.center();
+        let r = ICON * 0.32;
+        let top = egui::pos2(c.x, c.y - r);
+        let right = egui::pos2(c.x + r * 0.92, c.y - r * 0.5);
+        let left = egui::pos2(c.x - r * 0.92, c.y - r * 0.5);
+        let bottom = egui::pos2(c.x, c.y + r);
+        let fill_top = Color32::from_rgb(0x9a, 0xd8, 0x6b);
+        let fill_left = Color32::from_rgb(0x5f, 0x9c, 0x4a);
+        let fill_right = Color32::from_rgb(0x79, 0xbd, 0x59);
+        painter.add(egui::Shape::convex_polygon(
+            vec![top, right, bottom, left],
+            fill_left,
+            Stroke::new(1.0, Color32::from_rgb(0x2a, 0x4a, 0x22)),
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            vec![top, right, egui::pos2(c.x, c.y)],
+            fill_top,
+            Stroke::NONE,
+        ));
+        painter.add(egui::Shape::convex_polygon(
+            vec![egui::pos2(c.x, c.y), right, bottom],
+            fill_right,
+            Stroke::NONE,
+        ));
+        if response.hovered() {
+            painter.rect_stroke(
+                icon_rect,
+                egui::CornerRadius::same(2),
+                Stroke::new(1.0, BORDER_LIGHT),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
 
-    let name = fit_text(&summary.name, card_rect.width() - 16.0, 7.2, 6);
-    painter.text(
-        egui::pos2(card_rect.center().x, card_rect.top() + 88.0),
-        Align2::CENTER_CENTER,
-        name,
-        FontId::proportional(14.0),
-        if selected { Color32::WHITE } else { TEXT },
+    // Badge d'état en haut à droite de la tuile.
+    if running {
+        let badge = egui::Rect::from_center_size(
+            egui::pos2(icon_rect.right() - 2.0, icon_rect.top() + 4.0),
+            egui::vec2(12.0, 12.0),
+        );
+        prism_icons::paint(painter, badge, Icon::Launch, ACCENT);
+    }
+
+    // Texte centré, surligné en vert Prism uniquement autour du texte.
+    let text_top = icon_rect.bottom() + 5.0;
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 2.0, text_top),
+        egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
     );
-
-    let subtitle = fit_text(&summary.subtitle(), card_rect.width() - 14.0, 5.6, 6);
-    painter.text(
-        egui::pos2(card_rect.center().x, card_rect.top() + 110.0),
-        Align2::CENTER_CENTER,
-        subtitle,
-        FontId::proportional(11.0),
-        MUTED,
-    );
-
-    let play = format!("⏱ {}", format_play_time(summary.play_seconds));
-    painter.text(
-        egui::pos2(card_rect.center().x, card_rect.top() + 132.0),
-        Align2::CENTER_CENTER,
-        play,
-        FontId::proportional(10.5),
-        if selected { ACCENT_HOVER } else { MUTED },
-    );
-
+    if selected {
+        painter.rect_filled(text_rect, egui::CornerRadius::same(1), ACCENT);
+    } else if response.hovered() {
+        painter.rect_filled(
+            text_rect,
+            egui::CornerRadius::same(1),
+            SURFACE_HOVER.gamma_multiply(0.6),
+        );
+    }
+    let (line1, line2) = wrap_two_lines(&summary.name, 17);
+    let fg = if selected {
+        ON_ACCENT
+    } else if response.hovered() {
+        ACCENT_HOVER
+    } else {
+        TEXT
+    };
+    let font = FontId::proportional(11.5);
+    if line2.is_empty() {
+        painter.text(
+            egui::pos2(rect.center().x, text_top + 12.0),
+            Align2::CENTER_CENTER,
+            line1,
+            font.clone(),
+            fg,
+        );
+    } else {
+        painter.text(
+            egui::pos2(rect.center().x, text_top + 8.0),
+            Align2::CENTER_CENTER,
+            line1,
+            font.clone(),
+            fg,
+        );
+        painter.text(
+            egui::pos2(rect.center().x, text_top + 21.0),
+            Align2::CENTER_CENTER,
+            line2,
+            font,
+            fg,
+        );
+    }
     response
 }
 
-/// Tronque un texte pour tenir dans une largeur approximative.
-fn fit_text(text: &str, max_width: f32, char_width: f32, min_chars: usize) -> String {
-    let max_chars = ((max_width / char_width).floor() as usize).max(min_chars);
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+/// Ouvre la grille principale (utilisé quand on ferme une fenêtre d'édition).
+pub fn home_page() -> Page {
+    Page::Instances
 }

@@ -41,6 +41,16 @@ pub enum Page {
     Servers,
     /// Options du jeu (`options.txt` de l'instance).
     GameOptions,
+    /// Packs de ressources de l'instance.
+    ResourcePacks,
+    /// Packs de shaders de l'instance.
+    ShaderPacks,
+    /// Notes libres de l'instance.
+    Notes,
+    /// Page « Pack géré » (Modrinth/CurseForge) d'une instance importée.
+    ManagedPack,
+    /// Autres journaux de l'instance.
+    OtherLogs,
     /// Comptes hors ligne / Microsoft (global).
     Accounts,
     /// Réglages globaux du launcher.
@@ -64,6 +74,11 @@ impl Page {
                 | Page::Screenshots
                 | Page::Servers
                 | Page::GameOptions
+                | Page::ResourcePacks
+                | Page::ShaderPacks
+                | Page::Notes
+                | Page::ManagedPack
+                | Page::OtherLogs
         )
     }
 
@@ -79,6 +94,11 @@ impl Page {
             Page::Screenshots => "page_screenshots",
             Page::Servers => "page_servers",
             Page::GameOptions => "page_game_options",
+            Page::ResourcePacks => "page_resource_packs",
+            Page::ShaderPacks => "page_shader_packs",
+            Page::Notes => "page_notes",
+            Page::ManagedPack => "page_managed_pack",
+            Page::OtherLogs => "page_other_logs",
             Page::Accounts => "page_accounts",
             Page::Settings => "page_settings",
             Page::Java => "page_java",
@@ -90,6 +110,94 @@ impl Page {
     pub fn instance_home() -> Self {
         Page::Instances
     }
+
+    /// Clé i18n du libellé dans la fenêtre d'édition Prism (`PageContainer`).
+    pub fn prism_label_key(self) -> &'static str {
+        match self {
+            Page::Overview => "prism_page_version",
+            Page::Mods => "prism_page_mods",
+            Page::Logs => "prism_page_log",
+            Page::InstanceSettings => "prism_page_settings",
+            Page::Backups => "prism_page_worlds",
+            Page::Screenshots => "prism_page_screenshots",
+            Page::Servers => "prism_page_servers",
+            Page::GameOptions => "prism_page_game_options",
+            Page::ResourcePacks => "prism_page_resource_packs",
+            Page::ShaderPacks => "prism_page_shader_packs",
+            Page::Notes => "prism_page_notes",
+            Page::ManagedPack => "prism_page_managed_pack",
+            Page::OtherLogs => "prism_page_other_logs",
+            Page::Accounts => "prism_cat_accounts",
+            Page::Settings => "prism_settings_title",
+            Page::Java => "prism_cat_java",
+            Page::About => "prism_about_title",
+            Page::Instances => "page_instances",
+        }
+    }
+}
+
+/// Catégories de la fenêtre « Paramètres » façon Prism (`PageDialog`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    /// Comptes Microsoft / hors ligne.
+    #[default]
+    Accounts,
+    /// Apparence (thème, Miaou, temps de jeu).
+    Appearance,
+    /// Langue de l'interface.
+    Language,
+    /// Java global et options de téléchargement.
+    Java,
+    /// Options Minecraft globales (mémoire min/max…).
+    Minecraft,
+    /// Options du launcher (tri, double-clic, dossier de données).
+    Launcher,
+    /// Clés API (Microsoft, CurseForge, Modrinth).
+    Api,
+    /// Proxy réseau.
+    Proxy,
+    /// Outils externes.
+    Tools,
+}
+
+impl SettingsTab {
+    /// Toutes les catégories dans l'ordre de Prism.
+    pub const ALL: [SettingsTab; 9] = [
+        SettingsTab::Accounts,
+        SettingsTab::Appearance,
+        SettingsTab::Language,
+        SettingsTab::Java,
+        SettingsTab::Minecraft,
+        SettingsTab::Launcher,
+        SettingsTab::Api,
+        SettingsTab::Proxy,
+        SettingsTab::Tools,
+    ];
+
+    /// Clé i18n du libellé.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            SettingsTab::Accounts => "prism_cat_accounts",
+            SettingsTab::Appearance => "prism_cat_appearance",
+            SettingsTab::Language => "prism_cat_language",
+            SettingsTab::Java => "prism_cat_java",
+            SettingsTab::Minecraft => "prism_cat_minecraft",
+            SettingsTab::Launcher => "prism_cat_launcher",
+            SettingsTab::Api => "prism_cat_api",
+            SettingsTab::Proxy => "prism_cat_proxy",
+            SettingsTab::Tools => "prism_cat_tools",
+        }
+    }
+}
+
+/// Page active du dialogue « Nouvelle instance ».
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddInstanceTab {
+    /// Instance personnalisée (version, loader, mémoire).
+    #[default]
+    Custom,
+    /// Importer un ZIP, une instance Prism/MultiMC ou un `.minecraft`.
+    Import,
 }
 
 /// Résumé d'une instance affiché dans la liste latérale.
@@ -825,6 +933,8 @@ impl LoaderChoice {
 pub struct AddInstanceForm {
     /// Nom affiché.
     pub name: String,
+    /// Groupe d'organisation (vide = aucun groupe).
+    pub group: String,
     /// Version Minecraft.
     pub mc_version: String,
     /// Loader choisi.
@@ -845,6 +955,7 @@ impl Default for AddInstanceForm {
     fn default() -> Self {
         Self {
             name: String::new(),
+            group: String::new(),
             mc_version: launcher_core::SUPPORTED_VERSION.to_string(),
             loader: LoaderChoice::Vanilla,
             loader_version: String::new(),
@@ -941,6 +1052,30 @@ pub struct DeleteInstanceForm {
     pub id: String,
     /// Nom affiché.
     pub name: String,
+    /// Erreur éventuelle.
+    pub error: Option<String>,
+}
+
+/// Dialogue « Changer l'icône » (Prism `IconPickerDialog`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IconForm {
+    /// Identifiant de l'instance ciblée.
+    pub id: String,
+    /// Chemin d'icône saisi (vide = icône par défaut).
+    pub path: String,
+    /// Erreur éventuelle.
+    pub error: Option<String>,
+}
+
+/// Dialogue « Changer le groupe » (`Group name` de Prism).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupForm {
+    /// Identifiant ciblé.
+    pub id: String,
+    /// Nom affiché de l'instance (titre informatif).
+    pub instance_name: String,
+    /// Groupe saisi (vide = aucun groupe).
+    pub group: String,
     /// Erreur éventuelle.
     pub error: Option<String>,
 }
@@ -1590,6 +1725,12 @@ pub struct AppState {
     pub rename_form: Option<RenameInstanceForm>,
     /// Confirmation de suppression.
     pub delete_form: Option<DeleteInstanceForm>,
+    /// Dialogue de changement de groupe.
+    pub group_form: Option<GroupForm>,
+    /// Dialogue de changement d'icône.
+    pub icon_form: Option<IconForm>,
+    /// Groupes repliés dans la grille (noms de groupes).
+    pub collapsed_groups: Vec<String>,
     /// État de l'onglet Mods.
     pub mods: ModsState,
     /// État des pages Mondes / Captures / Serveurs.
@@ -1733,6 +1874,22 @@ impl AppState {
             out.push((None, ungrouped));
         }
         out
+    }
+
+    /// Groupe replié dans la vue des instances (`instgroups.json`/Prism).
+    pub fn is_group_collapsed(&self, group: Option<&str>) -> bool {
+        let Some(group) = group else { return false };
+        self.collapsed_groups.iter().any(|g| g == group)
+    }
+
+    /// Bascule l'état replié/déplié d'un groupe.
+    pub fn toggle_group_collapsed(&mut self, group: Option<&str>) {
+        let Some(group) = group else { return };
+        if let Some(pos) = self.collapsed_groups.iter().position(|g| g == group) {
+            self.collapsed_groups.remove(pos);
+        } else {
+            self.collapsed_groups.push(group.to_string());
+        }
     }
 
     /// Temps de jeu enregistré d'une instance (secondes).
@@ -2202,6 +2359,8 @@ mod tests {
             memory_mb: 4096,
             last_used: 0,
             play_seconds: 0,
+            last_played: 0,
+            last_session_seconds: 0,
             game_dir: std::path::PathBuf::from("/tmp/pack"),
         };
         let summary = InstanceSummary::from_core(&core);
@@ -2682,4 +2841,30 @@ mod tests {
             65
         );
     }
+    #[test]
+    fn prism_pages_et_groupes_replies() {
+        let mut state = AppState::default();
+        assert!(Page::ResourcePacks.is_instance());
+        assert!(Page::ShaderPacks.is_instance());
+        assert!(Page::Notes.is_instance());
+        assert!(Page::ManagedPack.is_instance());
+        assert!(Page::OtherLogs.is_instance());
+        assert_eq!(Page::ResourcePacks.prism_label_key(), "prism_page_resource_packs");
+        assert_eq!(Page::ShaderPacks.prism_label_key(), "prism_page_shader_packs");
+        assert_eq!(Page::Notes.prism_label_key(), "prism_page_notes");
+        assert_eq!(Page::ManagedPack.prism_label_key(), "prism_page_managed_pack");
+        assert_eq!(Page::OtherLogs.prism_label_key(), "prism_page_other_logs");
+        assert_eq!(Page::Overview.prism_label_key(), "prism_page_version");
+        assert_eq!(SettingsTab::ALL.len(), 9);
+        assert_eq!(SettingsTab::Appearance.label_key(), "prism_cat_appearance");
+        assert!(!state.is_group_collapsed(Some("Survie")));
+        assert!(!state.is_group_collapsed(None));
+        state.toggle_group_collapsed(Some("Survie"));
+        assert!(state.is_group_collapsed(Some("Survie")));
+        state.toggle_group_collapsed(Some("Survie"));
+        assert!(!state.is_group_collapsed(Some("Survie")));
+        state.toggle_group_collapsed(None);
+        assert!(!state.is_group_collapsed(None));
+    }
+
 }

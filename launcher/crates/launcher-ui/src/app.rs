@@ -13,9 +13,9 @@ use launcher_core::update::{self, UpdateInfo};
 use crate::backend::{world_backup_root, Backend, Stage, UiMessage};
 use crate::i18n::Tr;
 use crate::state::{
-    shortcut_page, AccountView, AddInstanceForm, AppState, DeleteInstanceForm, ImportInstanceForm,
-    ImportKind, InstanceAction, InstanceSummary, LoaderChoice, Page, PlaySession,
-    RenameInstanceForm, ToastKind, UpdateView,
+    AccountView, AddInstanceForm, AddInstanceTab, AppState, DeleteInstanceForm,
+    GroupForm, ImportInstanceForm, ImportKind, InstanceAction, InstanceSummary, LoaderChoice,
+    Page, PlaySession, RenameInstanceForm, SettingsTab, ToastKind, UpdateView,
 };
 use crate::ui;
 
@@ -76,6 +76,28 @@ pub struct LauncherApp {
     pub play_session: Option<PlaySession>,
     /// Instance ciblée par le lancement en cours (avant `GameStarted`).
     pub pending_launch_id: Option<String>,
+    /// Fenêtre modale « Paramètres » ouverte (PageDialog Prism).
+    pub settings_open: bool,
+    /// Catégorie active de la fenêtre Paramètres.
+    pub settings_tab: SettingsTab,
+    /// Fenêtre « À propos de Prism Launcher » ouverte.
+    pub about_open: bool,
+    /// Fenêtre d'édition d'instance (`InstanceWindow` Prism) ouverte.
+    pub instance_window_open: bool,
+    /// Onglet actif du dialogue « Nouvelle instance ».
+    pub new_instance_tab: AddInstanceTab,
+    /// Filtre de recherche de la console (page Journal).
+    pub log_search: String,
+    /// Filtre local des pages Mods / packs de ressources / shaders.
+    pub resource_filter: String,
+    /// Fichier sélectionné dans ces pages.
+    pub resource_selected: Option<(crate::state::ModsKind, String)>,
+    /// Journal sélectionné dans « Autres journaux ».
+    pub selected_log_file: Option<String>,
+    /// Relancer après l'arrêt demandé depuis la fenêtre d'instance.
+    pub restart_after_stop: bool,
+    /// Brouillon de version Minecraft (page Version).
+    pub version_draft: String,
 }
 
 impl LauncherApp {
@@ -90,7 +112,10 @@ impl LauncherApp {
         let paths = resolve_paths(&settings, dir_override.as_deref(), &mut warnings);
         let manager = InstanceManager::new(paths.clone());
         let mut summaries = match manager.list() {
-            Ok(list) => list,
+            Ok(mut list) => {
+                sort_core_summaries(&settings, &mut list);
+                list
+            }
             Err(e) => {
                 warnings.push(format!("liste des instances illisible ({e})"));
                 Vec::new()
@@ -124,6 +149,7 @@ impl LauncherApp {
             }
         };
 
+        let instance_draft_version = instance.effective_version();
         let mut state = AppState::default();
         state.set_instances(summaries.iter().map(InstanceSummary::from_core).collect());
         state.selected_instance = selected_id;
@@ -159,6 +185,17 @@ impl LauncherApp {
             logo: load_logo_texture(&cc.egui_ctx),
             play_session: None,
             pending_launch_id: None,
+            settings_open: false,
+            settings_tab: SettingsTab::Accounts,
+            about_open: false,
+            instance_window_open: false,
+            new_instance_tab: AddInstanceTab::Custom,
+            log_search: String::new(),
+            resource_filter: String::new(),
+            resource_selected: None,
+            selected_log_file: None,
+            restart_after_stop: false,
+            version_draft: instance_draft_version,
         };
         app.backend.load_account(app.paths.root().to_path_buf());
         if app.update_manifest_url.is_some() {
@@ -175,9 +212,23 @@ impl LauncherApp {
         self.toast_at = Some(Instant::now());
     }
 
-    /// Ouvre le dialogue « Ajouter une instance ».
+    /// Ouvre le dialogue « Nouvelle instance » (page Personnalisé).
     pub fn request_add_instance(&mut self) {
         self.state.add_form = Some(AddInstanceForm::default());
+        self.state.import_form = None;
+        self.new_instance_tab = AddInstanceTab::Custom;
+    }
+
+    /// Ouvre le dialogue « Nouvelle instance » directement sur la page Importer.
+    pub fn request_import_instance(&mut self, kind: ImportKind) {
+        if self.state.add_form.is_none() {
+            self.state.add_form = Some(AddInstanceForm::default());
+        }
+        self.new_instance_tab = AddInstanceTab::Import;
+        self.state.import_form = Some(ImportInstanceForm {
+            kind,
+            ..ImportInstanceForm::default()
+        });
     }
 
     /// Crée l'instance décrite dans le dialogue (loader compris).
@@ -202,6 +253,7 @@ impl LauncherApp {
             name: Some(form.suggested_name()),
             mc_version: Some(form.mc_version.trim().to_string()),
             memory_mb: Some(form.memory_mb),
+            group: Some(form.group.clone()).filter(|g| !g.trim().is_empty()),
             ..Default::default()
         };
         if let Some(form) = &mut self.state.add_form {
@@ -210,14 +262,6 @@ impl LauncherApp {
         }
         self.backend
             .create_instance(self.paths.clone(), request, loader);
-    }
-
-    /// Ouvre le dialogue d'import (ZIP, Prism/MultiMC, `.minecraft`).
-    pub fn request_import_instance(&mut self, kind: ImportKind) {
-        self.state.import_form = Some(ImportInstanceForm {
-            kind,
-            ..ImportInstanceForm::default()
-        });
     }
 
     /// Lance l'import décrit dans le dialogue.
@@ -344,10 +388,7 @@ impl LauncherApp {
                 self.state.set_stopping();
             }
             InstanceAction::Edit => {
-                if self.state.selected_instance.as_deref() != Some(id) {
-                    self.select_instance(id);
-                }
-                self.state.open_page(Page::InstanceSettings);
+                self.open_instance_window(id);
             }
             InstanceAction::OpenFolder => self.open_instance_folder_for(id),
             InstanceAction::Duplicate => self.duplicate_instance(id.to_string()),
@@ -357,20 +398,165 @@ impl LauncherApp {
         }
     }
 
-    /// Ouvre le dossier de jeu d'une instance donnée.
-    pub fn open_instance_folder_for(&mut self, id: &str) {
-        let dir = if self.instance.effective_id() == id {
-            self.instance.game_dir(&self.paths)
-        } else {
-            match self.manager.load(id) {
-                Ok(instance) => instance.game_dir(&self.paths),
-                Err(e) => {
-                    self.toast(ToastKind::Error, e.to_string());
-                    return;
-                }
+    /// Ouvre la fenêtre d'édition Prism (`InstanceWindow`) sur le journal.
+    pub fn open_instance_window(&mut self, id: &str) {
+        if self.state.selected_instance.as_deref() != Some(id) {
+            self.select_instance(id);
+        }
+        if self.state.selected_instance.is_none() {
+            return;
+        }
+        self.instance_window_open = true;
+        self.state.page = Page::Logs;
+        self.log_search.clear();
+        self.load_game_options();
+    }
+
+    /// Ferme la fenêtre d'édition en enregistrant les brouillons modifiés.
+    pub fn close_instance_window(&mut self) {
+        self.instance_window_open = false;
+        if self.instance_draft != self.instance || self.instance_draft.notes != self.instance.notes {
+            self.instance_draft.notes = self.state.instance_notes.clone();
+            self.save_instance_quiet();
+        }
+    }
+
+    /// Enregistre l'instance sans toast (fermeture de fenêtre).
+    pub(crate) fn save_instance_quiet(&mut self) {
+        let mut draft = self.instance_draft.clone();
+        draft.jvm_args = crate::state::parse_lines(&self.jvm_args_draft);
+        draft.game_args = crate::state::parse_lines(&self.game_args_draft);
+        draft.notes = self.state.instance_notes.clone();
+        if self.state.selected_instance.is_some() {
+            draft.id = self.instance.effective_id();
+        }
+        self.instance_draft = draft.clone();
+        self.backend.save_instance(self.paths.clone(), draft);
+    }
+
+    /// Ouvre la fenêtre « Paramètres » sur la catégorie demandée.
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_draft = self.settings.clone();
+        self.settings_tab = tab;
+        self.settings_open = true;
+    }
+
+    /// Annule la fenêtre Paramètres sans appliquer.
+    pub fn cancel_settings(&mut self) {
+        self.settings_draft = self.settings.clone();
+        self.settings_open = false;
+    }
+
+    /// Enregistre uniquement les réglages globaux (bouton OK de Prism).
+    pub fn save_settings_only(&mut self) {
+        let paths = match self.settings_draft.resolve_paths() {
+            Ok(paths) => paths,
+            Err(e) => {
+                self.toast(
+                    ToastKind::Error,
+                    format!("{} : {e}", self.tr.t("err_settings")),
+                );
+                return;
             }
         };
-        self.open_folder(dir);
+        self.paths = paths;
+        self.backend
+            .save_settings(self.settings_draft.clone(), self.settings_path.clone());
+    }
+
+    /// Ouvre le dialogue « Changer le groupe ».
+    pub fn request_change_group(&mut self, id: String) {
+        let Some(summary) = self.state.instances.iter().find(|s| s.id == id) else {
+            return;
+        };
+        self.state.group_form = Some(GroupForm {
+            id,
+            instance_name: summary.name.clone(),
+            group: summary.group.clone(),
+            error: None,
+        });
+    }
+
+    /// Applique le nouveau groupe à l'instance (écriture instance.json).
+    pub fn submit_change_group(&mut self) {
+        let Some(form) = self.state.group_form.clone() else {
+            return;
+        };
+        let group = form.group.trim().to_string();
+        match self
+            .manager
+            .update(&form.id, |instance| instance.group = group.clone())
+        {
+            Ok(instance) => {
+                self.state.group_form = None;
+                if self.instance.effective_id() == form.id {
+                    self.set_current_instance(instance);
+                }
+                self.refresh_instances();
+                self.toast(ToastKind::Success, self.tr.t("prism_group_changed"));
+            }
+            Err(e) => {
+                if let Some(form) = &mut self.state.group_form {
+                    form.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    /// Crée un raccourci `.desktop` pour lancer l'instance (CLI `launcher`).
+    pub fn create_instance_shortcut(&mut self, id: &str) {
+        let name = self
+            .state
+            .instances
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        let Some(applications) = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".local/share/applications"))
+        else {
+            self.toast(ToastKind::Error, self.tr.t("prism_shortcut_failed"));
+            return;
+        };
+        let _ = std::fs::create_dir_all(&applications);
+        let cli = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let dir = exe.parent()?;
+                let candidate = dir.join(if cfg!(windows) { "launcher.exe" } else { "launcher" });
+                candidate.is_file().then_some(candidate)
+            })
+            .unwrap_or_else(|| PathBuf::from("launcher"));
+        let exec = format!(
+            "{} --dir {} run --instance {} --offline",
+            shell_quote(&cli.display().to_string()),
+            shell_quote(&self.paths.root().display().to_string()),
+            shell_quote(id)
+        );
+        let safe_id: String = id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let desktop = format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nComment=Launch {name}\nExec={exec}\nTerminal=false\nCategories=Game;\n"
+        );
+        let path = applications.join(format!("prism-{safe_id}.desktop"));
+        match std::fs::write(&path, desktop) {
+            Ok(()) => self.toast(ToastKind::Success, self.tr.t("prism_shortcut_created")),
+            Err(_) => self.toast(ToastKind::Error, self.tr.t("prism_shortcut_failed")),
+        }
+    }
+
+    /// Ouvre le dossier racine d'une instance (action « Dossier » Prism).
+    pub fn open_instance_folder_for(&mut self, id: &str) {
+        if self.manager.load(id).is_err() {
+            self.toast(
+                ToastKind::Error,
+                format!("instance « {id} » introuvable"),
+            );
+            return;
+        }
+        self.open_folder(self.paths.instance_dir_for(id));
     }
 
     /// Démarre le compteur de temps de jeu pour l'instance lancée.
@@ -423,10 +609,30 @@ impl LauncherApp {
         self.persist_play_total(&id, total);
     }
 
-    /// Termine la session de jeu et enregistre définitivement son temps.
+    /// Termine la session de jeu et enregistre définitivement son temps,
+    /// la date du dernier lancement et la durée de la session (Prism).
     fn finish_play_session(&mut self) {
         self.flush_play_session(true);
-        self.play_session = None;
+        let Some(session) = self.play_session.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let total = session.live_total(now);
+        let session_secs = total.saturating_sub(session.base_seconds);
+        let id = session.instance_id;
+        let timestamp = launcher_core::instance::now_unix();
+        self.state.set_play_seconds(&id, total);
+        if self.instance.effective_id() == id {
+            self.instance.play_seconds = total;
+            self.instance.last_played = timestamp;
+            self.instance.last_session_seconds = session_secs;
+            self.instance_draft.play_seconds = total;
+        }
+        let _ = self.manager.update(&id, |instance| {
+            instance.play_seconds = total;
+            instance.last_played = timestamp;
+            instance.last_session_seconds = session_secs;
+        });
     }
 
     /// Temps de jeu affiché pour une instance (inclut la session en cours).
@@ -500,6 +706,7 @@ impl LauncherApp {
             .unwrap_or_default();
         self.jvm_args_draft = instance.jvm_args.join("\n");
         self.game_args_draft = instance.game_args.join("\n");
+        self.version_draft = instance.effective_version();
         self.instance_draft = instance.clone();
         self.instance = instance;
     }
@@ -524,7 +731,8 @@ impl LauncherApp {
     pub fn refresh_instances(&mut self) {
         let previous_selected = self.state.selected_instance.clone();
         match self.manager.list() {
-            Ok(list) => {
+            Ok(mut list) => {
+                sort_core_summaries(&self.settings, &mut list);
                 self.state
                     .set_instances(list.iter().map(InstanceSummary::from_core).collect());
                 if let Some(id) = self.state.selected_instance.clone() {
@@ -894,7 +1102,10 @@ impl LauncherApp {
             self.instance.loader
         ));
         self.state.set_stage(Stage::Launch.key());
-        self.state.open_page(Page::Logs);
+        self.state.page = Page::Logs;
+        if self.settings.show_console {
+            self.instance_window_open = true;
+        }
         self.pending_launch_id = Some(self.instance.effective_id());
         // Le moteur Rust n'utilise ni compte Microsoft, ni JRE, ni manifeste.
         self.backend.launch(
@@ -905,101 +1116,94 @@ impl LauncherApp {
         );
     }
 
-    /// Zone centrale : navigation puis dispatch de la page active.
+    /// Zone centrale : uniquement la grille d'instances Prism. Les pages
+    /// d'instance s'ouvrent dans la fenêtre d'édition et les pages globales
+    /// dans des fenêtres modales, comme dans Prism Launcher.
     pub fn main_panel(&mut self, ui: &mut egui::Ui) {
-        // Navigation : grille des instances toujours accessible, puis pages
-        // de l'instance sélectionnée. Les raccourcis Ctrl+1…8 restent actifs.
-        let current = self.state.page;
-        let mut target = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(egui::Button::selectable(
-                    current == Page::Instances,
-                    format!("🏠 {}", self.tr.t(Page::Instances.label_key())),
-                ))
-                .clicked()
-            {
-                target = Some(Page::Instances);
-            }
-            if self.state.selected_instance.is_some() {
-                ui.separator();
-                for page in [
-                    Page::Overview,
-                    Page::Mods,
-                    Page::Logs,
-                    Page::InstanceSettings,
-                    Page::Backups,
-                    Page::Screenshots,
-                    Page::Servers,
-                    Page::GameOptions,
-                ] {
-                    if ui
-                        .add(egui::Button::selectable(
-                            current == page,
-                            self.tr.t(page.label_key()),
-                        ))
-                        .clicked()
-                    {
-                        target = Some(page);
-                    }
-                }
-            }
-        });
-        ui.add_space(4.0);
-        if let Some(page) = target {
-            self.state.open_page(page);
-        }
-
-        match self.state.page {
-            Page::Instances => self.instances_page(ui),
-            Page::Overview => self.overview_page(ui),
-            Page::Mods => self.mods_page(ui),
-            Page::Logs => self.logs_page(ui),
-            Page::InstanceSettings => self.instance_settings_page(ui),
-            Page::Backups => self.backups_page(ui),
-            Page::Screenshots => self.screenshots_page(ui),
-            Page::Servers => self.servers_page(ui),
-            Page::GameOptions => self.game_options_page(ui),
-            Page::Accounts => self.accounts_page(ui),
-            Page::Settings => self.settings_page(ui),
-            Page::Java => self.java_page(ui),
-            Page::About => self.about_page(ui),
-        }
+        self.instances_page(ui);
     }
 
-    /// Raccourcis clavier : Ctrl+1…8, Ctrl+, et F5 (mise à jour).
+    /// Raccourcis clavier Prism : Ctrl+N, Ctrl+I, Ctrl+K, Ctrl+G, Ctrl+D,
+    /// Ctrl+, Suppr, F5, Échap.
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let mut page = None;
-        let mut refresh_update = false;
-        let mut clear_search = false;
+        let mut add = false;
+        let mut edit = false;
+        let mut kill = false;
+        let mut group = false;
+        let mut copy = false;
+        let mut delete = false;
+        let mut settings = false;
+        let mut update = false;
+        let mut escape = false;
         ctx.input(|input| {
             let command = input.modifiers.command;
-            let digits = [
-                (egui::Key::Num1, 1),
-                (egui::Key::Num2, 2),
-                (egui::Key::Num3, 3),
-                (egui::Key::Num4, 4),
-                (egui::Key::Num5, 5),
-                (egui::Key::Num6, 6),
-                (egui::Key::Num7, 7),
-                (egui::Key::Num8, 8),
-            ];
-            let digit = digits
-                .iter()
-                .find(|(key, _)| input.key_pressed(*key))
-                .map(|(_, digit)| *digit);
-            page = shortcut_page(command, digit, input.key_pressed(egui::Key::Comma));
-            refresh_update = input.key_pressed(egui::Key::F5);
-            clear_search = input.key_pressed(egui::Key::Escape);
+            add = command && input.key_pressed(egui::Key::N);
+            edit = command && input.key_pressed(egui::Key::I);
+            kill = command && input.key_pressed(egui::Key::K);
+            group = command && input.key_pressed(egui::Key::G);
+            copy = command && input.key_pressed(egui::Key::D);
+            delete = input.key_pressed(egui::Key::Delete)
+                || input.key_pressed(egui::Key::Backspace);
+            settings = command && input.key_pressed(egui::Key::Comma);
+            update = input.key_pressed(egui::Key::F5);
+            escape = input.key_pressed(egui::Key::Escape);
         });
-        if let Some(page) = page {
-            self.state.open_page(page);
+        let selected = self.state.selected_instance.clone();
+        if add {
+            self.request_add_instance();
         }
-        if refresh_update {
+        if edit {
+            if let Some(id) = &selected {
+                self.open_instance_window(id);
+            }
+        }
+        if kill && self.state.phase.is_active() {
+            self.backend.stop_game();
+            self.state.set_stopping();
+        }
+        if group {
+            if let Some(id) = selected.clone() {
+                self.request_change_group(id);
+            }
+        }
+        if copy {
+            if let Some(id) = selected.clone() {
+                self.duplicate_instance(id);
+            }
+        }
+        if delete
+            && selected.is_some()
+            && self.state.add_form.is_none()
+            && self.state.rename_form.is_none()
+            && self.state.group_form.is_none()
+        {
+            if let Some(id) = selected.clone() {
+                self.request_delete_instance(id);
+            }
+        }
+        if settings {
+            self.open_settings(SettingsTab::Launcher);
+        }
+        if update {
             self.check_update(true);
         }
-        if clear_search {
-            self.state.instance_search.clear();
+        if escape {
+            if self.state.add_form.is_some() {
+                self.state.add_form = None;
+                self.state.import_form = None;
+            } else if self.settings_open {
+                self.cancel_settings();
+            } else if self.state.rename_form.is_some() {
+                self.state.rename_form = None;
+            } else if self.state.group_form.is_some() {
+                self.state.group_form = None;
+            } else if self.state.icon_form.is_some() {
+                self.state.icon_form = None;
+            } else if self.instance_window_open {
+                self.close_instance_window();
+            } else {
+                self.state.instance_search.clear();
+            }
         }
     }
 
@@ -1056,7 +1260,12 @@ impl LauncherApp {
                         .t("game_exited")
                         .replace("{code}", &code.to_string());
                     self.state.console.push_system(text.clone());
-                    self.toast(ToastKind::Info, text);
+                    if self.restart_after_stop {
+                        self.restart_after_stop = false;
+                        self.launch();
+                    } else {
+                        self.toast(ToastKind::Info, text);
+                    }
                 }
                 launcher_core::launch::GameEvent::Error(e) => {
                     self.finish_play_session();
@@ -1158,6 +1367,7 @@ impl LauncherApp {
             }
             UiMessage::InstanceCreated(Ok(instance)) => {
                 let is_add = self.state.add_form.take().is_some();
+                self.state.import_form = None;
                 self.state.instances_busy = false;
                 self.state.content.reset_for_instance();
                 self.state.game_options.reset_for_instance();
@@ -1243,6 +1453,7 @@ impl LauncherApp {
             }
             UiMessage::InstanceImported(Ok(instance)) => {
                 self.state.import_form = None;
+                self.state.add_form = None;
                 self.state.content.reset_for_instance();
                 self.state.game_options.reset_for_instance();
                 self.state.selected_instance = Some(instance.effective_id());
@@ -1256,10 +1467,15 @@ impl LauncherApp {
                     form.busy = false;
                     form.error = Some(e.clone());
                 }
+                if let Some(form) = &mut self.state.add_form {
+                    form.busy = false;
+                    form.error = Some(e.clone());
+                }
                 self.toast(ToastKind::Error, e);
             }
             UiMessage::PrismImported(Ok(report)) => {
                 self.state.import_form = None;
+                self.state.add_form = None;
                 let imported = report.imported.len();
                 let skipped = report.skipped.len();
                 let details = report
@@ -1293,6 +1509,10 @@ impl LauncherApp {
             }
             UiMessage::PrismImported(Err(e)) => {
                 if let Some(form) = &mut self.state.import_form {
+                    form.busy = false;
+                    form.error = Some(e.clone());
+                }
+                if let Some(form) = &mut self.state.add_form {
                     form.busy = false;
                     form.error = Some(e.clone());
                 }
@@ -1427,10 +1647,12 @@ impl LauncherApp {
                 self.toast(ToastKind::Error, e);
             }
             UiMessage::SettingsSaved(Ok(())) => {
+                self.settings_open = false;
                 self.apply_saved_settings();
                 self.toast(ToastKind::Success, self.tr.t("settings_saved"));
             }
             UiMessage::SettingsSaved(Err(e)) => {
+                self.settings_open = true;
                 self.toast(
                     ToastKind::Error,
                     format!("{} : {e}", self.tr.t("err_settings")),
@@ -1513,34 +1735,44 @@ impl eframe::App for LauncherApp {
         self.handle_shortcuts(&ctx);
         self.flush_play_session(false);
 
-        egui::Panel::top("topbar")
+        egui::Panel::top("prism-main-toolbar")
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(ui::PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .inner_margin(egui::Margin::symmetric(6, 4))
                     .stroke(egui::Stroke::new(1.0, ui::BORDER)),
             )
             .show(ui, |ui| self.toolbar(ui));
 
-        egui::Panel::bottom("statusbar")
+        egui::Panel::bottom("prism-status-bar")
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(ui::PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
                     .stroke(egui::Stroke::new(1.0, ui::BORDER)),
             )
             .show(ui, |ui| self.status_bar(ui));
 
-        egui::Panel::right("instance-details")
-            .resizable(true)
-            .default_size(300.0)
-            .min_size(240.0)
+        egui::Panel::bottom("prism-news-bar")
+            .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(ui::PANEL)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .stroke(egui::Stroke::new(1.0, ui::BORDER)),
+            )
+            .show(ui, |ui| self.news_bar(ui));
+
+        egui::Panel::right("prism-instance-toolbar")
+            .resizable(true)
+            .default_size(172.0)
+            .min_size(156.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui::PANEL)
+                    .inner_margin(egui::Margin::symmetric(6, 4))
                     .stroke(egui::Stroke::new(1.0, ui::BORDER)),
             )
             .show(ui, |ui| self.right_panel(ui));
@@ -1548,13 +1780,18 @@ impl eframe::App for LauncherApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(ui::BG)
-                    .inner_margin(egui::Margin::symmetric(18, 10)),
+                    .fill(ui::BASE)
+                    .inner_margin(egui::Margin::same(4)),
             )
             .show(ui, |ui| {
+                if self.settings.show_cat {
+                    paint_cat_background(ui);
+                }
                 self.main_panel(ui);
             });
 
+        self.instance_window(&ctx);
+        self.settings_dialog(&ctx);
         ui::toast_area(&ctx, &mut self.state, &mut self.toast_at);
         self.dialogs(&ctx);
 
@@ -1567,6 +1804,74 @@ impl eframe::App for LauncherApp {
         self.finish_play_session();
         self.backend.shutdown();
     }
+}
+
+/// Chat d'arrière-plan discret (option `Miaou` de Prism) derrière la grille.
+fn paint_cat_background(ui: &egui::Ui) {
+    let rect = ui.max_rect();
+    let p = ui.painter().clone();
+    let size = 90.0;
+    let base = egui::pos2(rect.right() - size * 1.3, rect.bottom() - size * 1.1);
+    let color = egui::Color32::from_rgba_unmultiplied(150, 150, 150, 26);
+    // Silhouette très discrète : tête + oreilles + corps.
+    p.circle_filled(base, size * 0.42, color);
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            base + egui::vec2(-size * 0.42, -size * 0.1),
+            base + egui::vec2(-size * 0.35, -size * 0.62),
+            base + egui::vec2(-size * 0.08, -size * 0.32),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            base + egui::vec2(size * 0.42, -size * 0.1),
+            base + egui::vec2(size * 0.35, -size * 0.62),
+            base + egui::vec2(size * 0.08, -size * 0.32),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    p.text(
+        base + egui::vec2(0.0, -size * 0.05),
+        egui::Align2::CENTER_CENTER,
+        "=^.^=",
+        egui::FontId::monospace(14.0),
+        egui::Color32::from_rgba_unmultiplied(180, 180, 180, 40),
+    );
+}
+
+/// Trie les instances selon le mode Prism (`InstSortMode`).
+fn sort_core_summaries(
+    settings: &LauncherSettings,
+    list: &mut Vec<launcher_core::instances::InstanceSummary>,
+) {
+    use launcher_core::settings::InstanceSort;
+    match settings.sort_mode {
+        InstanceSort::Name => list.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        }),
+        InstanceSort::LastLaunched => list.sort_by(|a, b| {
+            b.last_played
+                .max(b.last_used)
+                .cmp(&a.last_played.max(a.last_used))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+        InstanceSort::Playtime => list.sort_by(|a, b| {
+            b.play_seconds
+                .cmp(&a.play_seconds)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }),
+    }
+}
+
+/// Échappe une chaîne pour une ligne `Exec=` de fichier `.desktop`.
+fn shell_quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\\\""))
 }
 
 /// Décode et téléverse le logo MCRS embarqué (`LOGO_PNG`, 256×256).

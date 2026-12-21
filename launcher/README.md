@@ -21,6 +21,33 @@ suppression), **Captures**, **Serveurs** (`servers.dat`) et **Options du jeu**
 reste **1.20.1** (`SUPPORTED_VERSION`), mais une instance peut viser une autre
 version publiée par Mojang.
 
+## Interface Prism Launcher 1:1 (21/12/2026)
+
+La coque graphique reproduit désormais Prism Launcher 12 :
+
+- **Fenêtre principale** : barre d'outils *Ajouter une instance…*,
+  *Dossiers*, *Paramètres…*, *Aide*, *Mettre à jour…*, *Miaou* et *Comptes* ;
+  grille `InstanceView` (tuiles 48 px, groupes repliables, badge en cours,
+  double-clic = lancer ou éditer selon les réglages, menu contextuel complet) ;
+  barre d'outils d'instance verticale (icône 80 px, nom, Lancer, Forcer la
+  fermeture, Modifier, Changer de groupe, Dossier, Exporter, Copier,
+  Supprimer, Créer un raccourci) ; barre d'actualités et barre d'état avec le
+  temps de jeu total. Palette sombre Prism (`#313131`, `#222222`, surbrillance
+  `#96db59`) et icônes vectorielles intégrées.
+- **Fenêtre d'édition (`InstanceWindow`)** : navigation verticale façon
+  `PageContainer` (Journal, Version, Pack géré, Mods, Packs de ressources,
+  Packs de shaders, Notes, Mondes, Serveurs, Captures d'écran, Options du jeu,
+  Paramètres, Autres journaux) et boutons Aide / Lancer (ou Redémarrer) /
+  Forcer la fermeture / Fermer.
+- **Paramètres globaux** : `PageDialog` à catégories Comptes, Apparence,
+  Langue, Java, Minecraft, Launcher, Clés API, Proxy, Outils externes.
+- **Nouvelle instance** : dialogue Prism (icône, Nom, Groupe, Emplacement,
+  pages Personnalisé et Importer), dialogues groupe / icône / à propos.
+- **Persistance** : tri Prism (`Name`, `LastLaunched`, `Playtime`), temps de
+  jeu total et durée de la dernière session, date du dernier lancement,
+  préférences d'apparence/console ; `MCRS_LAUNCHER_DIR` transmis au moteur et
+  téléchargement prioritaire du panorama des assets.
+
 Audit de parité avec l'installation Prism Launcher réelle, écarts et roadmap :
 [`docs/LAUNCHER_PRISM_PARITE.md`](../docs/LAUNCHER_PRISM_PARITE.md).
 
