@@ -295,12 +295,12 @@ pub fn draw_screen_title(gui: &mut GuiRenderer, text: &str, scale: f32) {
 }
 
 /// Textes du bas d'écran du menu principal (TitleScreen) :
-/// "Minecraft 1.20.1" à gauche, copyright à droite (y = height-10).
+/// "Rustasium 1.20.1" à gauche, crédit à droite (y = height-10).
 pub fn draw_bottom_texts(gui: &mut GuiRenderer, scale: f32) {
     let (w, h) = gui.screen;
     let y = (h / scale - 10.0) * scale;
     gui.draw_text(
-        "Minecraft 1.20.1",
+        "Rustasium 1.20.1",
         2.0 * scale,
         y,
         scale,

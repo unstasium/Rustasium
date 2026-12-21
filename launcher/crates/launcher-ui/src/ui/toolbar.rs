@@ -20,7 +20,7 @@ impl LauncherApp {
         let mut update: Option<UpdateAction> = None;
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("MCRS").size(17.0).strong().color(ACCENT));
+            ui.label(RichText::new("Rustasium").size(17.0).strong().color(ACCENT));
             ui.label(
                 RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                     .small()

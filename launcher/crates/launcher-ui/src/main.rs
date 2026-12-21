@@ -1,4 +1,4 @@
-//! Binaire `launcher-ui` : interface graphique MCRS (eframe/egui, backend wgpu).
+//! Binaire `launcher-ui` : interface graphique Rustasium (eframe/egui, backend wgpu).
 //!
 //! ```text
 //! launcher-ui [--dir DOSSIER]
@@ -17,7 +17,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 780.0])
         .with_min_inner_size([900.0, 580.0])
-        .with_title("MCRS Launcher");
+        .with_title("Rustasium Launcher");
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -26,13 +26,13 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "MCRS Launcher",
+        "Rustasium Launcher",
         options,
         Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, dir_override)))),
     )
 }
 
-/// Icône de fenêtre : logo MCRS embarqué (`launcher_ui::LOGO_PNG`), décodé en
+/// Icône de fenêtre : logo Rustasium embarqué (`launcher_ui::LOGO_PNG`), décodé en
 /// RGBA pour `egui::IconData` (X11 ; Wayland utilise l'icône du `.desktop`).
 fn window_icon() -> Option<std::sync::Arc<egui::IconData>> {
     let img = image::load_from_memory(launcher_ui::LOGO_PNG)

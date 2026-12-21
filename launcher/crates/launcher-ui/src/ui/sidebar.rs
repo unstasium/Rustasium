@@ -20,14 +20,14 @@ impl LauncherApp {
     pub fn sidebar(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr;
         let mut pending: Option<(InstanceAction, String)> = None;
-        // Marque MCRS : logo du projet (icône embarquée) + nom.
+        // Marque Rustasium : logo du projet (icône embarquée) + nom.
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if let Some(logo) = &self.logo {
                 logo_image(ui, logo, 26.0);
                 ui.add_space(4.0);
             }
-            ui.label(RichText::new("MCRS").size(17.0).strong().color(TEXT));
+            ui.label(RichText::new("Rustasium").size(17.0).strong().color(TEXT));
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -183,7 +183,7 @@ impl LauncherApp {
 }
 
 /// Ligne d'instance peinte à la main (icône, nom, version/loader, groupe).
-/// Dessine le logo MCRS (texture embarquée) à la taille demandée.
+/// Dessine le logo Rustasium (texture embarquée) à la taille demandée.
 fn logo_image(ui: &mut egui::Ui, texture: &egui::TextureHandle, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     ui.painter().image(

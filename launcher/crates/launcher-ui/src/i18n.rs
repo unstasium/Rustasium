@@ -46,7 +46,7 @@ macro_rules! dict {
 
 dict! {
     // --- Général ---
-    "app_title" => "MCRS Launcher" / "MCRS Launcher",
+    "app_title" => "Rustasium Launcher" / "Rustasium Launcher",
     "tab_play" => "Jouer" / "Play",
     "tab_mods" => "Mods" / "Mods",
     "tab_console" => "Console" / "Console",
@@ -87,7 +87,7 @@ dict! {
     "import_source" => "Source" / "Source",
     "import_source_hint" => "Archive ZIP ou dossier" / "ZIP archive or folder",
     "import_name_hint" => "Vide = nom d'origine" / "Empty = original name",
-    "import_hint" => "ZIP MCRS, instance Prism/MultiMC ou dossier .minecraft." / "MCRS ZIP, Prism/MultiMC instance or .minecraft folder.",
+    "import_hint" => "ZIP Rustasium, instance Prism/MultiMC ou dossier .minecraft." / "Rustasium ZIP, Prism/MultiMC instance or .minecraft folder.",
     "import_hint_prism" => "Dossier d'une instance Prism/MultiMC, ou racine PrismLauncher complète (contenant instances/) pour tout importer d'un coup." / "A Prism/MultiMC instance folder, or a full PrismLauncher root (containing instances/) to import everything at once.",
     "import_bulk_done" => "{count} instance(s) Prism importée(s), {skipped} ignorée(s)." / "{count} Prism instance(s) imported, {skipped} skipped.",
     "import_in_progress" => "Import en cours…" / "Importing…",

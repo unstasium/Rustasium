@@ -1,11 +1,18 @@
-# Minecraft_Rust
+# Rustasium
 
-A Rust client for Minecraft **Java Edition 1.20.1**, focused on **lossless
-import/export of real Java worlds** and a playable single-player experience.
+> **Disclaimer:** *Rustasium is an independent open-source project and is **not**
+> affiliated with, endorsed by, or associated with Mojang Studios or Microsoft.
+> "Minecraft" is a trademark of Mojang Synergies AB. This repository does not
+> contain any proprietary game assets; users must provide their own legally
+> obtained copy of Minecraft Java Edition 1.20.1.*
 
-Un client Minecraft écrit en Rust pour **Java Edition 1.20.1**, centré sur
-l'**import/export sans perte de vrais mondes Java** et une expérience solo
-jouable.
+**Rustasium** is a Rust client for Minecraft **Java Edition 1.20.1**, focused on
+**lossless import/export of real Java worlds** and a playable single-player
+experience.
+
+**Rustasium** est un client Minecraft écrit en Rust pour **Java Edition 1.20.1**,
+centré sur l'**import/export sans perte de vrais mondes Java** et une expérience
+solo jouable.
 
 > Status / État : import/export Anvil, entités, block entities, playerdata,
 > UI Java, HUD, effets, parité terrain/features en cours. Version courante :

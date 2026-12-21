@@ -44,7 +44,7 @@ impl LauncherApp {
                         .spacing([18.0, 8.0])
                         .show(ui, |ui| {
                             ui.label(RichText::new(tr.t("update_current")).color(MUTED));
-                            ui.label(format!("MCRS Launcher v{}", env!("CARGO_PKG_VERSION")));
+                            ui.label(format!("Rustasium Launcher v{}", env!("CARGO_PKG_VERSION")));
                             ui.end_row();
                             ui.label(RichText::new(tr.t("about_minecraft")).color(MUTED));
                             ui.label(launcher_core::SUPPORTED_VERSION);

@@ -1,4 +1,4 @@
-// minecraft_rs - moteur Minecraft-like en Rust
+// rustasium - moteur Minecraft-like en Rust
 // Beaucoup d'API "publiques" servent au fur et à mesure du développement : on
 // désactive les avertissements de code mort/imports pour garder la console propre.
 #![allow(dead_code)]

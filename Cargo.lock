@@ -1605,33 +1605,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minecraft_rs"
-version = "0.2.0"
-dependencies = [
- "bytemuck",
- "bytes",
- "cgmath",
- "dirs",
- "flate2",
- "image",
- "mc-anvil",
- "naga",
- "noise",
- "pollster",
- "rayon",
- "rodio",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
- "walkdir",
- "wgpu",
- "winit",
- "zip",
-]
-
-[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2703,6 +2676,33 @@ dependencies = [
  "cpal",
  "hound",
  "lewton",
+]
+
+[[package]]
+name = "rustasium"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+ "bytes",
+ "cgmath",
+ "dirs",
+ "flate2",
+ "image",
+ "mc-anvil",
+ "naga",
+ "noise",
+ "pollster",
+ "rayon",
+ "rodio",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "walkdir",
+ "wgpu",
+ "winit",
+ "zip",
 ]
 
 [[package]]

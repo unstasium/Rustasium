@@ -117,7 +117,7 @@ impl InstanceSummary {
             name: format!("Minecraft {version}"),
             version: version.to_string(),
             loader: loader.to_string(),
-            group: "MCRS".to_string(),
+            group: "Rustasium".to_string(),
             icon_path: None,
         }
     }

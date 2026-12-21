@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Minecraft Rust
+Name=Rustasium
 GenericName=Minecraft Java client
-Comment=Client Minecraft Java 1.20.1 en Rust / Rust Minecraft Java 1.20.1 client
+Comment=Rustasium — client Minecraft Java 1.20.1 en Rust / Rust Minecraft Java 1.20.1 client
 Exec=minecraft-rust
 Icon=minecraft-rust
 Terminal=false

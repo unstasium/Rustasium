@@ -43,7 +43,7 @@ impl ApplicationHandler for App {
         if self.window.is_none() {
             let icon = load_window_icon();
             let mut attributes = WindowAttributes::default()
-                .with_title("Minecraft 1.20.1")
+                .with_title("Rustasium")
                 .with_inner_size(winit::dpi::LogicalSize::new(1280, 720));
             if let Some(icon) = icon.clone() {
                 attributes = attributes.with_window_icon(Some(icon));

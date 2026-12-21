@@ -1,7 +1,13 @@
 [package]
-name = "minecraft_rs"
+name = "rustasium"
 version = "0.2.0"
 edition = "2021"
+
+# Le binaire garde le nom technique `minecraft_rs` (scripts de packaging, CI,
+# docs et wrappers existants) ; le crate et le projet s'appellent Rustasium.
+[[bin]]
+name = "minecraft_rs"
+path = "src/main.rs"
 
 [dependencies]
 wgpu = "0.20"
