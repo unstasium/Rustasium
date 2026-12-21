@@ -24,6 +24,15 @@
   `/worldborder`.
 - **Police** : mapping UV exact (glyphes nets) et glyphes pleine cellule 8 px.
 
+## [0.2.1] - 2026-12-21
+
+### Correctifs
+- **Binaires Linux portables** : `.cargo/config.toml` n'utilise plus
+  `target-cpu=native` (les runners CI produisaient des instructions AVX-512 →
+  `SIGILL` « Instruction non permise » sur les CPU sans AVX-512, ex. Ryzen
+  Zen 3) mais `target-cpu=x86-64-v3` (AVX2/FMA/BMI2, compatible Zen 3 et
+  x86_64 depuis ~2013), restreint à la cible Linux x86_64.
+
 ## [0.2.0] - 2026-12-21
 
 ### Launcher

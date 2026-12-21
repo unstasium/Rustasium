@@ -14,6 +14,11 @@ PKG_CONFIG_PATH = { value = "third_party/alsa-shim", relative = true }
 # possible dans snd_pcm_prepare, même hors cfg(test)).
 MC_NO_AUDIO = "1"
 
-# Optimisation CPU : codegen natif (AVX2/NEON selon la machine).
-[build]
-rustflags = ["-C", "target-cpu=native"]
+# Optimisation CPU portable : `x86-64-v3` (AVX2/FMA/BMI2, compatible Zen 3 et
+# tout x86_64 depuis ~2013). NE PAS remettre `target-cpu=native` : les runners
+# CI (et certaines machines de build) ont AVX-512, ce qui produit des binaires
+# qui crashent en SIGILL (« Instruction non permise ») sur les CPU sans
+# AVX-512 (ex. AMD Ryzen 7 5700G / Zen 3). Restreint à Linux x86_64 pour ne
+# pas casser les builds ARM (macOS) ou Windows.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
