@@ -2023,8 +2023,59 @@ pub struct SavedVillager {
     pub sleeping: bool,
     pub biome: Option<String>,
     pub villager_type: String,
+    /// `Gossips` complet encodé en NBT hexadécimal (`GossipContainer.store`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gossips_nbt: Option<String>,
+    /// `Offers` complet (`MerchantOffers.createTag`) en NBT hexadécimal :
+    /// préserve les offres exactes (usages, prix, tags d'item inconnus).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offers_nbt: Option<String>,
+    /// `Villager.lastGossipDecayTime` / `lastGossipTime` / horloge de jeu.
+    pub last_gossip_decay_time: i64,
+    pub last_gossip_time: i64,
+    pub game_time: i64,
+    /// `AbstractVillager.lastRestockGameTime` / `numberOfRestocksToday` /
+    /// `lastRestockCheckDayTime` (`Villager.restock`).
+    pub last_restock_game_time: i64,
+    pub number_of_restocks_today: i32,
+    pub last_restock_check_day_time: i64,
+    /// `Villager.updateMerchantTimer` et le drapeau de montée de niveau.
+    pub update_merchant_timer: i32,
+    pub increase_profession_level_on_update: bool,
+    /// `AbstractVillager.inventory` (8 slots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inventory: Vec<SavedVehicleStack>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Laisse persistée (`Mob.leash`, NBT `Leash` : UUID joueur ou nœud).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedLeash {
+    /// `Leash.UUID` (UUID Java en quatre entiers) si le support est un joueur.
+    pub uuid: Option<[i32; 4]>,
+    /// `Leash.X/Y/Z` en coordonnées **moteur** (`Y` monde + 64) si c'est un
+    /// nœud de clôture.
+    pub pos: Option<[i32; 3]>,
+}
+
+/// Un emplacement d'équipement de mob persisté (`ArmorItems`/`HandItems`).
+///
+/// `meta` porte les métadonnées connues (`ItemMeta`) ; `raw` le compound
+/// `ItemStack` Java complet en NBT hexadécimal (champs inconnus préservés) ;
+/// `damage` la durabilité restante.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedEquipmentSlot {
+    pub id: u16,
+    pub count: u8,
+    pub item: bool,
+    pub damage: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SavedItemMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
 }
 
 /// Un mob persisté.
@@ -2081,6 +2132,37 @@ pub struct SavedMob {
     pub horse_chest: bool,
     /// `Items` : 15 slots de stockage (slots Java 2..16), index 0..14.
     pub horse_storage: Vec<SavedVehicleStack>,
+    /// Laisse (`Leash`) : joueur ou nœud (`None` = pas de laisse).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leash: Option<SavedLeash>,
+    /// `LivingEntity.absorptionAmount`.
+    pub absorption: f32,
+    /// `LivingEntity.hurtTime` / `deathTime` (Short en NBT).
+    pub hurt_time: i32,
+    pub death_time: i32,
+    /// Butin du cadavre déjà crédité (évite un double drop au rechargement).
+    pub death_loot_dropped: bool,
+    /// `Entity.remainingFireTicks` (`Fire`).
+    pub fire_ticks: i32,
+    /// `ActiveEffects` complet encodé en NBT hexadécimal
+    /// (`ActiveEffects::to_nbt`/`from_nbt` : chaînes `hiddenEffect` et
+    /// `FactorCalculationData` incluses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_effects_nbt: Option<String>,
+    /// Timers d'IA persistants Vanilla (`AngerTime`, `Fuse`/`ignited`,
+    /// `PlayerCreated`, `HivePos`/`FlowerPos`, `carriedBlockState`…) encodés
+    /// via `Mob::write_goal_nbt`/`apply_goal_nbt` (compound NBT hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_nbt: Option<String>,
+    /// Équipement : 6 slots `[pieds, jambes, torse, tête, main, secondaire]`
+    /// (`ArmorItems` + `HandItems`). Vide = aucun équipement (ancien fichier).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equipment: Vec<SavedEquipmentSlot>,
+    /// `ArmorDropChances` / `HandDropChances` (défaut 0.085 Vanilla).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub armor_drop_chances: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hand_drop_chances: Vec<f32>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -2148,6 +2230,18 @@ pub struct SavedArmorStand {
     pub armor: [SavedStandItem; 4],
     /// `HandItems` : main, secondaire.
     pub hands: [SavedStandItem; 2],
+    /// Métadonnées connues par slot (`armor` 4 puis `hands` 2), alignées sur
+    /// `armor`/`hands`. Absent = aucune métadonnée.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub armor_meta: Vec<Option<SavedItemMeta>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hands_meta: Vec<Option<SavedItemMeta>>,
+    /// Compounds `ItemStack` Java bruts par slot (NBT hexadécimal) pour
+    /// préserver les champs inconnus.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub armor_raw: Vec<Option<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hands_raw: Vec<Option<String>>,
     pub uuid: Option<[i32; 4]>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -2213,6 +2307,9 @@ pub struct SavedMinecart {
     pub loot_table: Option<String>,
     /// `AbstractMinecartContainer.lootTableSeed` (`0` = aléatoire).
     pub loot_table_seed: i64,
+    /// `Entity.hasCustomName()` / `CustomName` (`None` = nom par défaut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -2919,6 +3016,37 @@ impl SavedVillager {
             sleeping: state.sleeping,
             biome: state.biome.clone(),
             villager_type: state.villager_type.clone(),
+            gossips_nbt: {
+                let tag = state.gossips.store();
+                let has = tag.as_list().is_some_and(|list| !list.is_empty());
+                has.then(|| crate::minecraft_data::tag_to_hex(&tag))
+            },
+            offers_nbt: {
+                if state.offers.is_empty() {
+                    None
+                } else {
+                    let tag = crate::minecraft_data::merchant_offers_to_nbt(
+                        &state.offers,
+                        &state.uses,
+                        &state.offer_raw,
+                    );
+                    Some(crate::minecraft_data::tag_to_hex(&tag))
+                }
+            },
+            last_gossip_decay_time: state.last_gossip_decay_time,
+            last_gossip_time: state.last_gossip_time,
+            game_time: state.game_time,
+            last_restock_game_time: state.last_restock_game_time,
+            number_of_restocks_today: state.number_of_restocks_today,
+            last_restock_check_day_time: state.last_restock_check_day_time,
+            update_merchant_timer: state.update_merchant_timer,
+            increase_profession_level_on_update: state.increase_profession_level_on_update,
+            inventory: state
+                .inventory
+                .iter()
+                .copied()
+                .map(SavedVehicleStack::from_stack)
+                .collect(),
             extra: HashMap::new(),
         }
     }
@@ -2932,11 +3060,46 @@ impl SavedVillager {
             .level
             .clamp(1, crate::minecraft_data::MAX_VILLAGER_LEVEL);
         state.data.xp = self.xp;
-        // Offres déterministes : régénérées (jamais sérialisées).
-        state.offers = crate::minecraft_data::trades_for(profession, state.data.level, self.seed);
-        state.uses = vec![0; state.offers.len()];
+        // Offres : NBT complet s'il est présent (offres importées/altérées,
+        // usages et compounds inconnus), sinon régénération déterministe.
+        if let Some(tag) = self
+            .offers_nbt
+            .as_deref()
+            .and_then(crate::minecraft_data::hex_to_tag)
+        {
+            state.load_offers_nbt(&tag);
+        } else {
+            state.offers =
+                crate::minecraft_data::trades_for(profession, state.data.level, self.seed);
+            state.uses = vec![0; state.offers.len()];
+        }
+        if state.uses.len() < self.uses.len() {
+            state.uses.resize(self.uses.len(), 0);
+        }
         for (slot, used) in state.uses.iter_mut().zip(self.uses.iter()) {
             *slot = *used;
+        }
+        if let Some(tag) = self
+            .gossips_nbt
+            .as_deref()
+            .and_then(crate::minecraft_data::hex_to_tag)
+        {
+            state.gossips = crate::entity::villager::GossipContainer::new();
+            state.gossips.update(&tag);
+        }
+        state.last_gossip_decay_time = self.last_gossip_decay_time;
+        state.last_gossip_time = self.last_gossip_time;
+        state.game_time = self.game_time;
+        state.last_restock_game_time = self.last_restock_game_time;
+        state.number_of_restocks_today = self.number_of_restocks_today;
+        state.last_restock_check_day_time = self.last_restock_check_day_time;
+        state.update_merchant_timer = self.update_merchant_timer;
+        state.increase_profession_level_on_update = self.increase_profession_level_on_update;
+        if !self.inventory.is_empty() {
+            state.inventory = vec![crate::inventory::ItemStack::EMPTY; self.inventory.len()];
+            for (dst, src) in state.inventory.iter_mut().zip(self.inventory.iter()) {
+                *dst = src.to_stack();
+            }
         }
         state.home = self.home.map(pos_from_array);
         state.job_site = self.job_site.map(pos_from_array);
@@ -3007,6 +3170,64 @@ fn horse_armor_from_item_name(
     }
 }
 
+fn saved_leash(holder: Option<&crate::entity::leash::LeashHolder>) -> Option<SavedLeash> {
+    match holder {
+        Some(crate::entity::leash::LeashHolder::Player { uuid: Some(uuid) }) => Some(SavedLeash {
+            uuid: Some(*uuid),
+            pos: None,
+        }),
+        Some(crate::entity::leash::LeashHolder::Knot { x, y, z }) => Some(SavedLeash {
+            uuid: None,
+            pos: Some([*x, *y, *z]),
+        }),
+        // `Player { uuid: None }` n'est pas persistable sans inventer d'UUID.
+        _ => None,
+    }
+}
+
+fn leash_from_saved(saved: &SavedLeash) -> Option<crate::entity::leash::LeashHolder> {
+    if let Some(uuid) = saved.uuid {
+        Some(crate::entity::leash::LeashHolder::Player { uuid: Some(uuid) })
+    } else {
+        saved.pos.map(|[x, y, z]| crate::entity::leash::LeashHolder::Knot { x, y, z })
+    }
+}
+
+fn saved_equipment_slot(eq: &crate::entity::mob::EquippedItem) -> SavedEquipmentSlot {
+    SavedEquipmentSlot {
+        id: eq.stack.id,
+        count: eq.stack.count,
+        item: eq.stack.item,
+        damage: eq.stack.damage,
+        meta: eq.meta.as_ref().map(SavedItemMeta::from_meta),
+        raw: eq
+            .raw
+            .as_ref()
+            .map(crate::minecraft_data::tag_to_hex),
+    }
+}
+
+fn equipment_slot_from_saved(
+    saved: &SavedEquipmentSlot,
+    drop_chance: f32,
+) -> crate::entity::mob::EquippedItem {
+    crate::entity::mob::EquippedItem {
+        stack: crate::inventory::ItemStack {
+            id: saved.id,
+            count: saved.count,
+            item: saved.item,
+            damage: saved.damage,
+            ..Default::default()
+        },
+        meta: saved.meta.as_ref().map(SavedItemMeta::to_meta),
+        raw: saved
+            .raw
+            .as_deref()
+            .and_then(crate::minecraft_data::hex_to_tag),
+        drop_chance,
+    }
+}
+
 impl SavedMob {
     /// Capture un mob vivant.
     pub fn from_mob(mob: &crate::entity::mob::Mob) -> Self {
@@ -3058,6 +3279,43 @@ impl SavedMob {
                 .copied()
                 .map(SavedVehicleStack::from_stack)
                 .collect(),
+            leash: saved_leash(mob.leash.as_ref()),
+            absorption: mob.absorption,
+            hurt_time: mob.hurt_time,
+            death_time: mob.death_time,
+            death_loot_dropped: mob.death_loot_dropped,
+            fire_ticks: mob.fire_ticks,
+            active_effects_nbt: {
+                let tag = mob.effects.to_nbt();
+                let has = tag.as_list().is_some_and(|list| !list.is_empty());
+                has.then(|| crate::minecraft_data::tag_to_hex(&tag))
+            },
+            goal_nbt: {
+                let mut tag = Tag::Compound(Vec::new());
+                mob.write_goal_nbt(&mut tag);
+                let has = tag
+                    .as_compound()
+                    .is_some_and(|entries| !entries.is_empty());
+                has.then(|| crate::minecraft_data::tag_to_hex(&tag))
+            },
+            equipment: {
+                let e = &mob.equipment;
+                let slots = [
+                    saved_equipment_slot(&e.feet),
+                    saved_equipment_slot(&e.legs),
+                    saved_equipment_slot(&e.chest),
+                    saved_equipment_slot(&e.head),
+                    saved_equipment_slot(&e.main_hand),
+                    saved_equipment_slot(&e.off_hand),
+                ];
+                if e.is_empty() {
+                    Vec::new()
+                } else {
+                    slots.to_vec()
+                }
+            },
+            armor_drop_chances: mob.equipment.armor_drop_chances.to_vec(),
+            hand_drop_chances: mob.equipment.hand_drop_chances.to_vec(),
             extra: HashMap::new(),
         }
     }
@@ -3123,6 +3381,60 @@ impl SavedMob {
             for (dst, src) in mob.horse_storage.iter_mut().zip(self.horse_storage.iter()) {
                 *dst = src.to_stack();
             }
+        }
+        mob.leash = self.leash.as_ref().and_then(leash_from_saved);
+        mob.absorption = self.absorption;
+        mob.hurt_time = self.hurt_time;
+        mob.death_time = self.death_time;
+        mob.death_loot_dropped = self.death_loot_dropped;
+        mob.fire_ticks = self.fire_ticks;
+        if let Some(tag) = self
+            .active_effects_nbt
+            .as_deref()
+            .and_then(crate::minecraft_data::hex_to_tag)
+        {
+            mob.effects = crate::entity::effect::ActiveEffects::from_nbt(&tag);
+        }
+        if let Some(tag) = self
+            .goal_nbt
+            .as_deref()
+            .and_then(crate::minecraft_data::hex_to_tag)
+        {
+            mob.apply_goal_nbt(&tag);
+        }
+        let default_chance = crate::world::java_entity::DEFAULT_EQUIPMENT_DROP_CHANCE;
+        let armor_chance = |i: usize| {
+            self.armor_drop_chances
+                .get(i)
+                .copied()
+                .unwrap_or(default_chance)
+        };
+        let hand_chance = |i: usize| {
+            self.hand_drop_chances
+                .get(i)
+                .copied()
+                .unwrap_or(default_chance)
+        };
+        mob.equipment.armor_drop_chances =
+            [armor_chance(0), armor_chance(1), armor_chance(2), armor_chance(3)];
+        mob.equipment.hand_drop_chances = [hand_chance(0), hand_chance(1)];
+        if !self.equipment.is_empty() {
+            let slot = |i: usize, chance: f32| {
+                self.equipment
+                    .get(i)
+                    .map(|saved| equipment_slot_from_saved(saved, chance))
+                    .unwrap_or_else(|| crate::entity::mob::EquippedItem {
+                        drop_chance: chance,
+                        ..Default::default()
+                    })
+            };
+            mob.equipment.feet = slot(0, armor_chance(0));
+            mob.equipment.legs = slot(1, armor_chance(1));
+            mob.equipment.chest = slot(2, armor_chance(2));
+            mob.equipment.head = slot(3, armor_chance(3));
+            mob.equipment.main_hand = slot(4, hand_chance(0));
+            mob.equipment.off_hand = slot(5, hand_chance(1));
+            mob.equipment.from_java = true;
         }
         // Borne les PV sur la santé max effective (loup apprivoisé = 20,
         // attributs de cheval restaurés, Health Boost éventuel).
@@ -3240,6 +3552,62 @@ impl SavedArmorStand {
                 Self::item_from(&stand.equipment.main_hand),
                 Self::item_from(&stand.equipment.off_hand),
             ],
+            armor_meta: {
+                let metas: Vec<Option<SavedItemMeta>> = [
+                    &stand.equipment.feet,
+                    &stand.equipment.legs,
+                    &stand.equipment.chest,
+                    &stand.equipment.head,
+                ]
+                .iter()
+                .map(|eq| eq.meta.as_ref().map(SavedItemMeta::from_meta))
+                .collect();
+                if metas.iter().all(Option::is_none) {
+                    Vec::new()
+                } else {
+                    metas
+                }
+            },
+            hands_meta: {
+                let metas: Vec<Option<SavedItemMeta>> =
+                    [&stand.equipment.main_hand, &stand.equipment.off_hand]
+                        .iter()
+                        .map(|eq| eq.meta.as_ref().map(SavedItemMeta::from_meta))
+                        .collect();
+                if metas.iter().all(Option::is_none) {
+                    Vec::new()
+                } else {
+                    metas
+                }
+            },
+            armor_raw: {
+                let raws: Vec<Option<String>> = [
+                    &stand.equipment.feet,
+                    &stand.equipment.legs,
+                    &stand.equipment.chest,
+                    &stand.equipment.head,
+                ]
+                .iter()
+                .map(|eq| eq.raw.as_ref().map(crate::minecraft_data::tag_to_hex))
+                .collect();
+                if raws.iter().all(Option::is_none) {
+                    Vec::new()
+                } else {
+                    raws
+                }
+            },
+            hands_raw: {
+                let raws: Vec<Option<String>> =
+                    [&stand.equipment.main_hand, &stand.equipment.off_hand]
+                        .iter()
+                        .map(|eq| eq.raw.as_ref().map(crate::minecraft_data::tag_to_hex))
+                        .collect();
+                if raws.iter().all(Option::is_none) {
+                    Vec::new()
+                } else {
+                    raws
+                }
+            },
             uuid: stand.uuid,
             extra: HashMap::new(),
         }
@@ -3262,12 +3630,53 @@ impl SavedArmorStand {
         for (part, rot) in PosePart::ALL.iter().zip(self.poses) {
             stand.set_pose(*part, Rotations::new(rot[0], rot[1], rot[2]));
         }
-        stand.equipment.feet = Self::item_to(self.armor[0]);
-        stand.equipment.legs = Self::item_to(self.armor[1]);
-        stand.equipment.chest = Self::item_to(self.armor[2]);
-        stand.equipment.head = Self::item_to(self.armor[3]);
-        stand.equipment.main_hand = Self::item_to(self.hands[0]);
-        stand.equipment.off_hand = Self::item_to(self.hands[1]);
+        let restore_slot = |item: SavedStandItem,
+                            meta: Option<&SavedItemMeta>,
+                            raw: Option<&String>| {
+            let mut eq = Self::item_to(item);
+            eq.meta = meta.map(SavedItemMeta::to_meta);
+            eq.raw = raw
+                .map(String::as_str)
+                .and_then(crate::minecraft_data::hex_to_tag);
+            eq
+        };
+        stand.equipment.feet = restore_slot(
+            self.armor[0],
+            self.armor_meta.get(0).and_then(Option::as_ref),
+            self.armor_raw.get(0).and_then(Option::as_ref),
+        );
+        stand.equipment.legs = restore_slot(
+            self.armor[1],
+            self.armor_meta.get(1).and_then(Option::as_ref),
+            self.armor_raw.get(1).and_then(Option::as_ref),
+        );
+        stand.equipment.chest = restore_slot(
+            self.armor[2],
+            self.armor_meta.get(2).and_then(Option::as_ref),
+            self.armor_raw.get(2).and_then(Option::as_ref),
+        );
+        stand.equipment.head = restore_slot(
+            self.armor[3],
+            self.armor_meta.get(3).and_then(Option::as_ref),
+            self.armor_raw.get(3).and_then(Option::as_ref),
+        );
+        stand.equipment.main_hand = restore_slot(
+            self.hands[0],
+            self.hands_meta.get(0).and_then(Option::as_ref),
+            self.hands_raw.get(0).and_then(Option::as_ref),
+        );
+        stand.equipment.off_hand = restore_slot(
+            self.hands[1],
+            self.hands_meta.get(1).and_then(Option::as_ref),
+            self.hands_raw.get(1).and_then(Option::as_ref),
+        );
+        stand.equipment.from_java = self
+            .armor_meta
+            .iter()
+            .any(Option::is_some)
+            || self.hands_meta.iter().any(Option::is_some)
+            || self.armor_raw.iter().any(Option::is_some)
+            || self.hands_raw.iter().any(Option::is_some);
         stand
     }
 }
@@ -3448,6 +3857,7 @@ impl SavedMinecart {
             fuse: cart.fuse,
             loot_table: cart.loot_table.clone(),
             loot_table_seed: cart.loot_table_seed,
+            custom_name: cart.custom_name.clone(),
             extra: HashMap::new(),
         }
     }
@@ -3482,6 +3892,7 @@ impl SavedMinecart {
         cart.fuse = self.fuse;
         cart.loot_table = self.loot_table.clone();
         cart.loot_table_seed = self.loot_table_seed;
+        cart.custom_name = self.custom_name.clone();
         Some(cart)
     }
 }
@@ -5538,4 +5949,249 @@ mod tests {
         let back = saved.to_armor_stand();
         assert_eq!(back, stand);
     }
+    /// Mob natif : laisse, effets actifs, absorption, timers de combat/feu,
+    /// `goal_nbt` (creeper/anger), équipement (pile + `ItemMeta` + compound
+    /// brut + chances de drop) et butin de mort survivent au JSON.
+    #[test]
+    fn saved_mob_persistance_etendue() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::effect::ActiveEffect;
+        use crate::entity::leash::LeashHolder;
+        use crate::entity::mob::{EquippedItem, Mob};
+        use crate::entity::registry::MobKind;
+        let mut rng = 0x1234_5678u32;
+        let mut mob = Mob::new(
+            MobKind::Creeper,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        mob.absorption = 4.5;
+        mob.hurt_time = 7;
+        mob.death_time = 3;
+        mob.death_loot_dropped = true;
+        mob.fire_ticks = 40;
+        mob.leash = Some(LeashHolder::Knot { x: 5, y: 70, z: -2 });
+        mob.effects.add(ActiveEffect {
+            id: "minecraft:weakness".into(),
+            amplifier: 1,
+            duration: 200,
+            ambient: true,
+            show_particles: true,
+            show_icon: false,
+        });
+        mob.ai.anger_ticks = 123;
+        mob.ai.swell = 12;
+        mob.ai.swell_dir = 1;
+        mob.powered = true;
+        mob.explosion_radius = 5.0;
+
+        let sword = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("diamond_sword").unwrap(),
+            1,
+        );
+        let stack = crate::inventory::ItemStack {
+            damage: 7,
+            ..sword
+        };
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        meta.custom_name = Some("Lame".into());
+        meta.damage = 7;
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_sword".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("CustomUnknown".to_string(), Tag::Int(4))]),
+            ),
+        ]);
+        mob.equipment.main_hand = EquippedItem {
+            stack,
+            meta: Some(meta),
+            raw: Some(raw.clone()),
+            drop_chance: 1.0,
+        };
+        mob.equipment.armor_drop_chances = [1.0, 0.5, 0.3, 0.2];
+        mob.equipment.hand_drop_chances = [1.0, 0.25];
+
+        let saved = SavedMob::from_mob(&mob);
+        assert_eq!(saved.leash.as_ref().and_then(|l| l.pos), Some([5, 70, -2]));
+        assert!(saved.active_effects_nbt.is_some());
+        assert!(saved.goal_nbt.is_some());
+        assert_eq!(saved.equipment.len(), 6);
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedMob = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, saved, "JSON mobile identique");
+
+        let back = parsed.to_mob(&mut rng).unwrap();
+        assert_eq!(back.absorption, 4.5);
+        assert_eq!(back.hurt_time, 7);
+        assert_eq!(back.death_time, 3);
+        assert!(back.death_loot_dropped);
+        assert_eq!(back.fire_ticks, 40);
+        assert_eq!(back.leash, Some(LeashHolder::Knot { x: 5, y: 70, z: -2 }));
+        let weakness = back.effects.get("minecraft:weakness").expect("effet relu");
+        assert_eq!(weakness.amplifier, 1);
+        assert_eq!(weakness.duration, 200);
+        assert!(weakness.ambient);
+        assert_eq!(back.ai.anger_ticks, 123);
+        assert_eq!(back.ai.swell, 12);
+        assert_eq!(back.ai.swell_dir, 1);
+        assert!(back.powered);
+        assert!((back.explosion_radius - 5.0).abs() < 1e-4);
+        let hand = &back.equipment.main_hand;
+        assert_eq!(hand.stack.id, saved.equipment[4].id);
+        assert_eq!(hand.stack.damage, 7);
+        assert_eq!(
+            hand.meta.as_ref().and_then(|m| m.custom_name.as_deref()),
+            Some("Lame")
+        );
+        assert_eq!(hand.raw.as_ref(), Some(&raw));
+        assert_eq!(hand.drop_chance, 1.0);
+        assert_eq!(back.equipment.armor_drop_chances, [1.0, 0.5, 0.3, 0.2]);
+        assert_eq!(back.equipment.hand_drop_chances, [1.0, 0.25]);
+
+        // Laisse joueur (UUID) : même persistance.
+        let mut player_leash = saved.clone();
+        player_leash.leash = Some(SavedLeash {
+            uuid: Some([1, 2, 3, 4]),
+            pos: None,
+        });
+        let back = player_leash.to_mob(&mut rng).unwrap();
+        assert_eq!(
+            back.leash,
+            Some(LeashHolder::Player {
+                uuid: Some([1, 2, 3, 4])
+            })
+        );
+    }
+
+    /// Armor stand natif : `ItemMeta` et compound brut d'équipement
+    /// préservés par slot (`armor`/`hands`).
+    #[test]
+    fn armor_stand_meta_et_raw_roundtrip() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::armor_stand::{ArmorStand, EquipSlot};
+        use crate::entity::mob::EquippedItem;
+        let mut stand =
+            ArmorStand::new(cgmath::Vector3::new(1.5, 70.0, 2.5), 180.0, Some([9, 8, 7, 6]));
+        let helmet = crate::inventory::ItemStack {
+            id: crate::minecraft_data::item_id_u16("iron_helmet").unwrap(),
+            count: 1,
+            item: true,
+            damage: 4,
+            ..Default::default()
+        };
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        meta.custom_name = Some("Casque".into());
+        meta.damage = 4;
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:iron_helmet".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("UnknownKeep".to_string(), Tag::Int(8))]),
+            ),
+        ]);
+        stand.equipment.head = EquippedItem {
+            stack: helmet,
+            meta: Some(meta),
+            raw: Some(raw.clone()),
+            drop_chance: 0.085,
+        };
+        stand.equipment.from_java = true;
+        let saved = SavedArmorStand::from_armor_stand(&stand);
+        assert_eq!(saved.armor_meta.len(), 4);
+        assert_eq!(saved.armor_raw.len(), 4);
+        assert!(saved.armor_meta[3].is_some());
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedArmorStand = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, saved);
+        let back = parsed.to_armor_stand();
+        let head = &back.equipment.head;
+        assert_eq!(head.stack.damage, 4);
+        assert_eq!(
+            head.meta.as_ref().and_then(|m| m.custom_name.as_deref()),
+            Some("Casque")
+        );
+        assert_eq!(head.raw.as_ref(), Some(&raw));
+        assert_eq!(back, stand);
+        let _ = EquipSlot::Head;
+    }
+
+    /// Wagonnet natif : `CustomName` persisté.
+    #[test]
+    fn saved_minecart_custom_name_roundtrip() {
+        let mut cart = crate::world::vehicle::Minecart::new(
+            crate::world::vehicle::MinecartKind::Rideable,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+        );
+        cart.custom_name = Some("Express".into());
+        let saved = SavedMinecart::from_minecart(&cart);
+        assert_eq!(saved.custom_name.as_deref(), Some("Express"));
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedMinecart = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, saved);
+        let back = parsed.to_minecart().unwrap();
+        assert_eq!(back.custom_name.as_deref(), Some("Express"));
+    }
+
+    /// Villageois natif : `Gossips`, `Offers` complets (usages et tags
+    /// d'item), compteurs de restock et inventaire survivent au JSON.
+    #[test]
+    fn saved_villager_gossips_offers_et_inventaire() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::villager::VillagerState;
+        use crate::minecraft_data::Profession;
+        let mut state = VillagerState::new(Profession::Librarian, 42);
+        state.gossips.update(&Tag::List {
+            elem_type: 10,
+            items: vec![Tag::Compound(vec![
+                ("Target".to_string(), Tag::IntArray(vec![1, 2, 3, 4])),
+                ("Type".to_string(), Tag::String("major_positive".into())),
+                ("Value".to_string(), Tag::Int(23)),
+            ])],
+        });
+        state.last_gossip_decay_time = 111;
+        state.last_gossip_time = 222;
+        state.game_time = 333;
+        state.last_restock_game_time = 444;
+        state.number_of_restocks_today = 2;
+        state.last_restock_check_day_time = 555;
+        state.update_merchant_timer = 17;
+        state.increase_profession_level_on_update = true;
+        if !state.uses.is_empty() {
+            state.uses[0] = 3;
+        }
+        state.inventory[2] = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("emerald").unwrap(),
+            5,
+        );
+        let saved = SavedVillager::from_state(&state);
+        assert!(saved.gossips_nbt.is_some());
+        assert!(saved.offers_nbt.is_some());
+        assert_eq!(saved.inventory.len(), state.inventory.len());
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedVillager = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, saved);
+        let back = parsed.to_state().expect("villageois relu");
+        assert_eq!(back.gossips.store(), state.gossips.store());
+        assert_eq!(back.offers, state.offers);
+        assert_eq!(back.uses, state.uses);
+        assert_eq!(back.inventory, state.inventory);
+        assert_eq!(back.last_gossip_decay_time, 111);
+        assert_eq!(back.last_gossip_time, 222);
+        assert_eq!(back.game_time, 333);
+        assert_eq!(back.last_restock_game_time, 444);
+        assert_eq!(back.number_of_restocks_today, 2);
+        assert_eq!(back.last_restock_check_day_time, 555);
+        assert_eq!(back.update_merchant_timer, 17);
+        assert!(back.increase_profession_level_on_update);
+    }
+
 }

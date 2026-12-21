@@ -6,16 +6,29 @@
 //! entities, se contente de décoder les champs utiles et garde toujours le tag
 //! d'origine pour un export lossless.
 //!
-//! Les blocs suspects (`minecraft:brushable_block`), les crânes
-//! (`minecraft:skull`), les juke-box (`minecraft:jukebox`), les tables
-//! d'enchantement (`minecraft:enchanting_table`) et les blocs jigsaw
-//! (`minecraft:jigsaw`) sont typés respectivement [`JavaBeKind::Brushable`],
-//! [`JavaBeKind::Skull`], [`JavaBeKind::Jukebox`],
-//! [`JavaBeKind::EnchantingTable`], [`JavaBeKind::Jigsaw`] et
-//! [`JavaBeKind::CommandBlock`]. Les block entities non modélisées (signs et hanging signs, banners, campfires…)
-//! restent [`JavaBeKind::Other`] avec leur NBT intact. L'import/export des
-//! panneaux (droits, muraux, suspendus) lit/écrit directement ce compound
-//! (`minecraft:sign` / `minecraft:hanging_sign`).
+//! Types décodés :
+//!   - [`JavaBeKind::Chest`] (`minecraft:chest`, `minecraft:barrel`) ;
+//!   - [`JavaBeKind::Spawner`] (`minecraft:mob_spawner`) ;
+//!   - [`JavaBeKind::Container`] (`furnace`, `blast_furnace`, `smoker`,
+//!     `hopper`, `dispenser`, `dropper`) ;
+//!   - [`JavaBeKind::Campfire`] (`minecraft:campfire` / `soul_campfire` :
+//!     `Items`, `CookingTimes`, `CookingTotalTimes`) ;
+//!   - [`JavaBeKind::BrewingStand`] (`minecraft:brewing_stand` : 5 `Items`,
+//!     `BrewTime`, `Fuel`) ;
+//!   - [`JavaBeKind::ChiseledBookShelf`], [`JavaBeKind::DecoratedPot`],
+//!     [`JavaBeKind::Lectern`], [`JavaBeKind::ShulkerBox`],
+//!     [`JavaBeKind::Brushable`], [`JavaBeKind::Skull`],
+//!     [`JavaBeKind::Jukebox`], [`JavaBeKind::EnchantingTable`],
+//!     [`JavaBeKind::Jigsaw`] et [`JavaBeKind::CommandBlock`].
+//!
+//! Les autres block entities 1.20.1 (`sign`, `hanging_sign`, `banner`,
+//! `beehive`/`bee_nest`, `end_gateway`, `bell`, `beacon`, `conduit`,
+//! `structure_block`, `sculk_sensor`/`calibrated_sculk_sensor`,
+//! `sculk_shrieker`, `sculk_catalyst`, `comparator`, `daylight_detector`,
+//! `piston`, `ender_chest`, `bed`, `end_portal`, `trapped_chest` — ce dernier
+//! n'ayant pas été importé comme `ChestState` par le moteur) restent
+//! [`JavaBeKind::Other`] avec leur NBT intact : l'import/export Java les relit
+//! ou les réémet depuis ce compound brut (`app/java_import.rs`).
 
 use mc_anvil::nbt::Tag;
 
@@ -71,6 +84,23 @@ pub enum JavaBeKind {
     },
     /// Conteneur à inventaire simple (four, hopper, distributeur…).
     Container { items: Vec<JavaItemStack> },
+    /// Feu de camp (`CampfireBlockEntity`, `minecraft:campfire` ou
+    /// `minecraft:soul_campfire`) : `Items` (4 slots), `CookingTimes` et
+    /// `CookingTotalTimes`. Vanilla écrit ces deux tableaux en `IntArray`
+    /// (`putIntArray`) ; un `List` d'Int est toléré à la lecture.
+    Campfire {
+        items: Vec<JavaItemStack>,
+        cooking_times: Vec<i32>,
+        cooking_total_times: Vec<i32>,
+    },
+    /// Alambic (`BrewingStandBlockEntity`) : `Items` (5 slots : `0..=2`
+    /// fioles, `3` ingrédient, `4` carburant), `BrewTime` (Short) et `Fuel`
+    /// (Byte).
+    BrewingStand {
+        items: Vec<JavaItemStack>,
+        brew_time: i32,
+        fuel: i32,
+    },
     /// Bibliothèque sculptée : 6 livres + `last_interacted_slot`.
     ChiseledBookShelf {
         items: Vec<JavaItemStack>,
@@ -165,6 +195,16 @@ fn items_of(tag: &Tag) -> Vec<JavaItemStack> {
         .and_then(|t| t.as_list())
         .map(parse_items)
         .unwrap_or_default()
+}
+
+/// Tableau d'entiers NBT : `IntArray` (forme Vanilla `putIntArray`) ou
+/// `List` d'entiers (tolérance des outils/anciennes écritures).
+fn ints_of(tag: &Tag, key: &str) -> Vec<i32> {
+    match tag.get(key) {
+        Some(Tag::IntArray(values)) => values.clone(),
+        Some(Tag::List { items, .. }) => items.iter().filter_map(tag_i32).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn loot_table_of(tag: &Tag) -> Option<String> {
@@ -266,6 +306,16 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
             loot_table: loot_table_of(tag),
         },
         "minecraft:mob_spawner" => parse_spawner(tag),
+        "minecraft:campfire" | "minecraft:soul_campfire" => JavaBeKind::Campfire {
+            items: items_of(tag),
+            cooking_times: ints_of(tag, "CookingTimes"),
+            cooking_total_times: ints_of(tag, "CookingTotalTimes"),
+        },
+        "minecraft:brewing_stand" => JavaBeKind::BrewingStand {
+            items: items_of(tag),
+            brew_time: int_field(tag, "BrewTime", 0),
+            fuel: int_field(tag, "Fuel", 0),
+        },
         "minecraft:chiseled_bookshelf" => JavaBeKind::ChiseledBookShelf {
             items: items_of(tag),
             last_interacted_slot: int_field(tag, "last_interacted_slot", -1),
@@ -378,8 +428,7 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
         | "minecraft:smoker"
         | "minecraft:hopper"
         | "minecraft:dispenser"
-        | "minecraft:dropper"
-        | "minecraft:brewing_stand" => JavaBeKind::Container {
+        | "minecraft:dropper" => JavaBeKind::Container {
             items: items_of(tag),
         },
         // ender_chest, signs, banners, campfires…
@@ -786,6 +835,124 @@ mod tests {
                 loot_table: Some("minecraft:chests/simple_dungeon".into()),
             }
         );
+    }
+
+    /// Feu de camp : `CookingTimes`/`CookingTotalTimes` en `IntArray`
+    /// (Vanilla `putIntArray`) ou `List` d'Int (tolérance), `Items` et champs
+    /// inconnus conservés dans le NBT brut.
+    #[test]
+    fn campfire_parse_times_et_items() {
+        let tag = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:campfire".into())),
+            ("x".to_string(), Tag::Int(1)),
+            ("y".to_string(), Tag::Int(2)),
+            ("z".to_string(), Tag::Int(3)),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Slot".to_string(), Tag::Byte(0)),
+                        ("id".to_string(), Tag::String("minecraft:beef".into())),
+                        ("Count".to_string(), Tag::Byte(2)),
+                    ])],
+                },
+            ),
+            ("CookingTimes".to_string(), Tag::IntArray(vec![11, 22, 33, 44])),
+            (
+                "CookingTotalTimes".to_string(),
+                Tag::List {
+                    elem_type: 3,
+                    items: vec![Tag::Int(600), Tag::Int(300)],
+                },
+            ),
+            ("Keep".to_string(), Tag::String("oui".into())),
+        ]);
+        let be = parse_block_entity(&tag).expect("campfire");
+        match be.kind {
+            JavaBeKind::Campfire {
+                items,
+                cooking_times,
+                cooking_total_times,
+            } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].id, "minecraft:beef");
+                assert_eq!(cooking_times, vec![11, 22, 33, 44]);
+                assert_eq!(cooking_total_times, vec![600, 300]);
+            }
+            other => panic!("campfire attendu, obtenu {other:?}"),
+        }
+        assert_eq!(be.raw.get("Keep").and_then(Tag::as_str), Some("oui"));
+
+        let soul = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:soul_campfire".into())),
+            ("x".to_string(), Tag::Int(1)),
+            ("y".to_string(), Tag::Int(2)),
+            ("z".to_string(), Tag::Int(3)),
+        ]);
+        assert!(matches!(
+            parse_block_entity(&soul).expect("soul campfire").kind,
+            JavaBeKind::Campfire { .. }
+        ));
+    }
+
+    /// Alambic : 5 `Items`, `BrewTime` (Short) et `Fuel` (Byte) décodés,
+    /// `Damage`/tag brut conservés par `JavaItemStack`.
+    #[test]
+    fn brewing_stand_parse_champs() {
+        let tag = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:brewing_stand".into()),
+            ),
+            ("x".to_string(), Tag::Int(4)),
+            ("y".to_string(), Tag::Int(5)),
+            ("z".to_string(), Tag::Int(6)),
+            ("BrewTime".to_string(), Tag::Short(123)),
+            ("Fuel".to_string(), Tag::Byte(7)),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        Tag::Compound(vec![
+                            ("Slot".to_string(), Tag::Byte(0)),
+                            ("id".to_string(), Tag::String("minecraft:potion".into())),
+                            ("Count".to_string(), Tag::Byte(1)),
+                            (
+                                "tag".to_string(),
+                                Tag::Compound(vec![(
+                                    "Potion".to_string(),
+                                    Tag::String("minecraft:strong_swiftness".into()),
+                                )]),
+                            ),
+                        ]),
+                        Tag::Compound(vec![
+                            ("Slot".to_string(), Tag::Byte(4)),
+                            (
+                                "id".to_string(),
+                                Tag::String("minecraft:blaze_powder".into()),
+                            ),
+                            ("Count".to_string(), Tag::Byte(2)),
+                        ]),
+                    ],
+                },
+            ),
+        ]);
+        let be = parse_block_entity(&tag).expect("brewing_stand");
+        match be.kind {
+            JavaBeKind::BrewingStand {
+                items,
+                brew_time,
+                fuel,
+            } => {
+                assert_eq!(brew_time, 123);
+                assert_eq!(fuel, 7);
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].raw, tag.get("Items").unwrap().as_list().unwrap()[0]);
+            }
+            other => panic!("brewing_stand attendu, obtenu {other:?}"),
+        }
     }
 
     /// `SpawnPotentials` d'un générateur : clés codec 1.20.1

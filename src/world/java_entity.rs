@@ -34,6 +34,23 @@
 //! les stocke en Int pour `Age`/`InLove` (`AgeableMob`/`Animal`). On conserve la
 //! convention moteur existante pour que l'aller-retour import/export soit
 //! cohérent ; `ItemEntity` stocke bien ces trois champs en Short côté Vanilla.
+//!
+//! Entités hors mobs : item ([`item_entity_nbt`]), bateaux/wagonnets
+//! ([`boat_entity_nbt`], [`minecart_entity_nbt`]), cadre/tableau
+//! ([`decoration_nbt`]), armor stand ([`armor_stand_nbt`]) et cristal de
+//! l'End ([`end_crystal_nbt`]). Les entités Vanilla 1.20.1 non simulées par
+//! le moteur (projectiles, `falling_block`, `experience_orb`, `area_effect_cloud`,
+//! `evoker_fangs`, `eye_of_ender`, `firework_rocket`, `lightning_bolt`,
+//! `marker`, `interaction`, `display`, `tnt`, `leash_knot`, `fishing_bobber`…)
+//! sont réémises **telles quelles** depuis le NBT brut (`app::java_import`) ;
+//! les helpers de conversion ci-dessous couvrent les types dont l'état runtime
+//! existe déjà côté moteur (`FallingBlock`, `XpOrb`, `Projectile`,
+//! `AreaEffectCloud`) pour un câblage ultérieur côté app.
+//! Écarts restants : `MinecartFurnace` (`PushX`/`PushZ`/`Fuel`) reste brut
+//! (défauts Vanilla écrits pour un wagonnet neuf) ; `Passengers` reste brut
+//! (les IDs de passagers moteur ne sont pas des UUID Java) ; `TileEntityData`
+//! d'un `falling_block` et l'`Owner` d'un projectile/`AreaEffectCloud` ne sont
+//! pas modélisés (préservés bruts quand présents).
 
 use mc_anvil::nbt::Tag;
 
@@ -541,6 +558,21 @@ pub fn minecart_entity_nbt(
             "TNTFuse",
             Tag::Int(cart.fuse.map(i32::from).unwrap_or(-1)),
         );
+    }
+    // `MinecartFurnace.addAdditionalSaveData` écrit toujours `PushX`/`PushZ`
+    // (double) et `Fuel` (short). Le moteur ne simule pas ces champs : le NBT
+    // d'origine est conservé tel quel, et un wagonnet-fourneau neuf reçoit les
+    // valeurs par défaut (0.0, 0.0, 0) pour rester relisible par Java.
+    if cart.kind == crate::world::vehicle::MinecartKind::Furnace {
+        if nbt.get("PushX").is_none() {
+            nbt.set("PushX", Tag::Double(0.0));
+        }
+        if nbt.get("PushZ").is_none() {
+            nbt.set("PushZ", Tag::Double(0.0));
+        }
+        if nbt.get("Fuel").is_none() {
+            nbt.set("Fuel", Tag::Short(0));
+        }
     }
     nbt
 }
@@ -1451,7 +1483,7 @@ fn write_horse_tags(nbt: &mut Tag, mob: &Mob) {
 
 /// Noms des 33 effets `MobEffects` 1.20.1, indexés par `Id` − 1.
 ///
-/// `MobEffectInstance.save` écrit l'identifiant **numérique** (`Id`, Byte) en
+/// `MobEffectInstance.save` écrit l'identifiant **numérique** (`Id`, Int) en
 /// 1.20.1 ; ce tableau permet de le relire en clé de registre et de le
 /// réécrire sans perte pour les effets connus.
 const MOB_EFFECT_IDS: [&str; 33] = [
@@ -1600,7 +1632,7 @@ fn apply_zombie_villager_nbt(raw: &Tag, mob: &mut Mob) {
 }
 
 /// Écrit `ActiveEffects` depuis [`Mob::effects`] (format `MobEffectInstance`
-/// 1.20.1 : `Id` Byte, `Amplifier` Byte, `Duration` Int, `Ambient`/
+/// 1.20.1 : `Id` Int, `Amplifier` Byte, `Duration` Int, `Ambient`/
 /// `ShowParticles`/`ShowIcon` Byte).
 fn write_active_effects_nbt(nbt: &mut Tag, mob: &Mob) {
     let items = mob
@@ -1609,7 +1641,7 @@ fn write_active_effects_nbt(nbt: &mut Tag, mob: &Mob) {
         .map(|effect| {
             let mut entries = Vec::new();
             if let Some(id) = mob_effect_id(&effect.id) {
-                entries.push(("Id".to_string(), Tag::Byte(id.clamp(-128, 127) as i8)));
+                entries.push(("Id".to_string(), Tag::Int(id)));
             } else {
                 entries.push(("id".to_string(), Tag::String(effect.id.clone())));
             }
@@ -2867,10 +2899,702 @@ pub fn end_crystal_from_java(
     })
 }
 
+// ── Entités Vanilla hors mobs : blocs tombants, orbes, projectiles ──────────
+//
+// Sources Java 1.20.1 :
+//   - `item/FallingBlockEntity.java:248-286` (`addAdditionalSaveData`/
+//     `readAdditionalSaveData`) ;
+//   - `ExperienceOrb.java:190-202` ;
+//   - `projectile/EyeOfEnder.java:145-155` ;
+//   - `projectile/FireworkRocketEntity.java:249-273` ;
+//   - `projectile/EvokerFangs.java:60-74` ;
+//   - `AreaEffectCloud.java:333-407`.
+//
+// Les positions restent en coordonnées moteur (`y` = `y_Java + 64`) côté
+// runtime et sont converties à l'export, comme le reste du module.
+
+/// Convertit un état de bloc moteur en compound `BlockState` Vanilla
+/// (`NbtUtils.writeBlockState` : `Name` + `Properties` si non vide).
+fn block_state_to_nbt(state: u16, fallback_block: u16) -> Tag {
+    let (name, properties) = match crate::world::java_state::state_to_anvil(state) {
+        Some(value) => value,
+        None => {
+            let block = crate::world::block::block_of_state(state);
+            let block = if block != 0 { block } else { fallback_block };
+            let name = crate::minecraft_data::block_name(block);
+            let name = if name.is_empty() || name == "?" {
+                "minecraft:air".to_string()
+            } else if name.starts_with("minecraft:") {
+                name.to_string()
+            } else {
+                format!("minecraft:{name}")
+            };
+            (name, Vec::new())
+        }
+    };
+    let mut compound = Tag::Compound(vec![(
+        "Name".to_string(),
+        Tag::String(name),
+    )]);
+    if !properties.is_empty() {
+        let mut props = Tag::Compound(Vec::new());
+        for (key, value) in properties {
+            props.set(&key, Tag::String(value));
+        }
+        compound.set("Properties", props);
+    }
+    compound
+}
+
+/// Lit un compound `BlockState` (`Name` + `Properties` éventuel) en état de
+/// bloc moteur. Retombe sur `None` si le compound manque.
+fn block_state_from_nbt(tag: &Tag) -> Option<u16> {
+    let name = tag.get("Name")?.as_str()?;
+    let properties: Vec<(String, String)> = tag
+        .get("Properties")
+        .and_then(Tag::as_compound)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|v| (key.clone(), v.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(crate::world::java_state::state_from_anvil(name, &properties))
+}
+
+/// Vitesse `Motion` (`List` de 3 doubles/floats) ou zéro.
+fn motion_from_nbt(raw: &Tag) -> cgmath::Vector3<f32> {
+    let value = |index: usize| {
+        raw.get("Motion")
+            .and_then(Tag::as_list)
+            .and_then(|list| list.get(index))
+            .and_then(tag_f32_value)
+            .unwrap_or(0.0)
+    };
+    cgmath::Vector3::new(value(0), value(1), value(2))
+}
+
+/// `OnGround` booléen NBT (Byte/Short/Int) ou `false`.
+fn on_ground_from_nbt(raw: &Tag) -> bool {
+    raw.get("OnGround").and_then(nbt_bool).unwrap_or(false)
+}
+
+/// `Rotation` (`[yaw, pitch]` floats) ou `(0, 0)`.
+fn rotation_from_nbt(raw: &Tag) -> (f32, f32) {
+    let value = |index: usize| {
+        raw.get("Rotation")
+            .and_then(Tag::as_list)
+            .and_then(|list| list.get(index))
+            .and_then(tag_f32_value)
+            .unwrap_or(0.0)
+    };
+    (value(0), value(1))
+}
+
+/// NBT Java d'un bloc tombant (`FallingBlockEntity.addAdditionalSaveData`).
+///
+/// `BlockState` (compound `Name`/`Properties`), `Time`, `DropItem`,
+/// `HurtEntities`, `FallHurtAmount`, `FallHurtMax` et `CancelDrop` sont
+/// réécrits depuis l'état moteur ; `TileEntityData` et les autres clés
+/// inconnues du NBT d'origine sont conservés. `DropItem` n'est pas modélisé
+/// (préservé s'il existe, `true` sinon, comme le défaut Vanilla).
+pub fn falling_block_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    falling: &crate::entity::falling_block::FallingBlock,
+) -> Tag {
+    let mut nbt = entity_base(raw, "minecraft:falling_block", uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(falling.position.x, falling.position.y, falling.position.z),
+    );
+    nbt.set(
+        "Motion",
+        motion_tag(falling.velocity.x, falling.velocity.y, falling.velocity.z),
+    );
+    if nbt.get("Rotation").is_none() {
+        nbt.set("Rotation", rotation_tag(0.0, 0.0));
+    }
+    if nbt.get("OnGround").is_none() {
+        nbt.set("OnGround", Tag::Byte(0));
+    }
+    let block_state = block_state_to_nbt(falling.block_state, falling.block_id);
+    nbt.set("BlockState", block_state);
+    nbt.set("Time", Tag::Int(falling.age));
+    let drop_item = raw
+        .and_then(|r| r.get("DropItem"))
+        .and_then(nbt_bool)
+        .unwrap_or(true);
+    nbt.set("DropItem", Tag::Byte(drop_item as i8));
+    nbt.set("HurtEntities", Tag::Byte(falling.hurts_entities as i8));
+    nbt.set(
+        "FallHurtAmount",
+        Tag::Float(falling.fall_damage_per_distance),
+    );
+    nbt.set("FallHurtMax", Tag::Int(falling.fall_damage_max));
+    nbt.set("CancelDrop", Tag::Byte(falling.cancel_drop as i8));
+    nbt.set("FallDistance", Tag::Float(falling.fall_distance));
+    nbt
+}
+
+/// Convertit une entité Java `minecraft:falling_block` en
+/// [`crate::entity::falling_block::FallingBlock`].
+///
+/// `BlockState` absent/inconnu/air retombe sur `minecraft:sand` (Vanilla
+/// `FallingBlockEntity.readAdditionalSaveData`). `HurtEntities` pilote
+/// `fall_damage_*` ; sinon un bloc `#minecraft:anvil` blesse par défaut.
+/// `TileEntityData` et `DropItem` ne sont pas portés par la structure moteur
+/// (écart documenté).
+pub fn falling_block_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::entity::falling_block::FallingBlock> {
+    use crate::entity::falling_block::FallingBlock;
+    if entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id) != "falling_block" {
+        return None;
+    }
+    let sand = crate::minecraft_data::id_by_name("sand")
+        .map(crate::world::block::default_state)
+        .unwrap_or(0);
+    let air = crate::minecraft_data::id_by_name("air")
+        .map(crate::world::block::default_state)
+        .unwrap_or(0);
+    let mut block_state = entity
+        .raw
+        .get("BlockState")
+        .and_then(block_state_from_nbt)
+        .unwrap_or(air);
+    if block_state == air
+        || crate::minecraft_data::block_name(crate::world::block::block_of_state(block_state))
+            == "air"
+    {
+        block_state = sand;
+    }
+    let block_id = crate::world::block::block_of_state(block_state);
+    let age = entity.raw.get("Time").and_then(nbt_int).unwrap_or(0);
+    let has_hurt = entity.raw.get("HurtEntities").is_some();
+    let mut hurts_entities = entity
+        .raw
+        .get("HurtEntities")
+        .and_then(nbt_bool)
+        .unwrap_or(false);
+    let fall_damage_max = if has_hurt {
+        entity.raw.get("FallHurtMax").and_then(nbt_int).unwrap_or(0)
+    } else {
+        40
+    };
+    let fall_damage_per_distance = if has_hurt {
+        entity
+            .raw
+            .get("FallHurtAmount")
+            .and_then(tag_f32_value)
+            .unwrap_or(0.0)
+    } else {
+        let name = crate::minecraft_data::block_name(block_id);
+        if !has_hurt
+            && matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil")
+        {
+            hurts_entities = true;
+        }
+        0.0
+    };
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    Some(FallingBlock {
+        block_id,
+        block_state,
+        position,
+        prev_position: position,
+        velocity: motion_from_nbt(&entity.raw),
+        age,
+        fall_distance: entity
+            .raw
+            .get("FallDistance")
+            .and_then(tag_f32_value)
+            .unwrap_or(0.0),
+        hurts_entities,
+        fall_damage_per_distance,
+        fall_damage_max,
+        cancel_drop: entity
+            .raw
+            .get("CancelDrop")
+            .and_then(nbt_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// NBT Java d'une orbe d'expérience (`ExperienceOrb.addAdditionalSaveData`).
+///
+/// Vanilla écrit `Health`/`Age`/`Value` en Short et `Count` en Int ; le moteur
+/// ne modélise ni `Health` (défaut 5) ni `Count` (défaut 1), conservés du NBT
+/// d'origine s'ils y figurent.
+pub fn experience_orb_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    orb: &crate::entity::xp_orb::XpOrb,
+) -> Tag {
+    let mut nbt = entity_base(raw, "minecraft:experience_orb", uuid);
+    nbt.set("Pos", pos_tag(orb.position.x, orb.position.y, orb.position.z));
+    nbt.set(
+        "Motion",
+        motion_tag(orb.velocity.x, orb.velocity.y, orb.velocity.z),
+    );
+    if nbt.get("Rotation").is_none() {
+        nbt.set("Rotation", rotation_tag(0.0, 0.0));
+    }
+    if nbt.get("OnGround").is_none() {
+        nbt.set("OnGround", Tag::Byte(0));
+    }
+    if nbt.get("Health").is_none() {
+        nbt.set("Health", Tag::Short(5));
+    }
+    if nbt.get("Count").is_none() {
+        nbt.set("Count", Tag::Int(1));
+    }
+    nbt.set(
+        "Age",
+        Tag::Short(orb.age.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
+    nbt.set(
+        "Value",
+        Tag::Short(orb.value.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
+    nbt
+}
+
+/// Convertit une entité Java `minecraft:experience_orb` en
+/// [`crate::entity::xp_orb::XpOrb`]. `Health`/`Count` ne sont pas portés par la
+/// structure moteur (écart documenté, le runtime ne blesse pas les orbes).
+pub fn experience_orb_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::entity::xp_orb::XpOrb> {
+    use crate::entity::xp_orb::XpOrb;
+    if entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id) != "experience_orb" {
+        return None;
+    }
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    Some(XpOrb {
+        value: entity.raw.get("Value").and_then(nbt_int).unwrap_or(0),
+        position,
+        prev_position: position,
+        velocity: motion_from_nbt(&entity.raw),
+        age: entity.raw.get("Age").and_then(nbt_int).unwrap_or(0),
+    })
+}
+
+/// NBT Java d'un œil de l'Ender (`EyeOfEnder.addAdditionalSaveData`) : seul
+/// `Item` (`ItemStack.save` du tag de pile non vide) est propre au type, en
+/// plus des champs d'entité (`Pos`/`Motion`/`Rotation`). Le `Item` d'origine
+/// est conservé tel quel : la métadonnée de pile runtime n'est pas exposée par
+/// `Projectile` (écart documenté).
+pub fn eye_of_ender_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    projectile: &crate::entity::mob::projectile::Projectile,
+) -> Tag {
+    let mut nbt = entity_base(raw, "minecraft:eye_of_ender", uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(
+            projectile.position.x,
+            projectile.position.y,
+            projectile.position.z,
+        ),
+    );
+    nbt.set(
+        "Motion",
+        motion_tag(
+            projectile.velocity.x,
+            projectile.velocity.y,
+            projectile.velocity.z,
+        ),
+    );
+    nbt.set("Rotation", rotation_tag(projectile.yaw, projectile.pitch));
+    nbt
+}
+
+/// Convertit une entité Java `minecraft:eye_of_ender` en
+/// [`crate::entity::mob::projectile::Projectile`]. La cible `tx/ty/tz` n'est pas
+/// sauvée par Vanilla (elle vaut `(0,0,0)` après `readAdditionalSaveData`) ;
+/// `surviveAfterDeath` n'est pas modélisé non plus (écart documenté).
+pub fn eye_of_ender_from_java(
+    entity: &crate::world::java::JavaEntity,
+    rng: &mut u32,
+) -> Option<crate::entity::mob::projectile::Projectile> {
+    use crate::entity::mob::projectile::Projectile;
+    if entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id) != "eye_of_ender" {
+        return None;
+    }
+    let meta = entity
+        .raw
+        .get("Item")
+        .filter(|tag| tag.as_compound().is_some())
+        .and_then(item_meta_from_nbt);
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    let mut projectile = Projectile::eye_of_ender(position, (0, 0, 0), meta, rng);
+    projectile.velocity = motion_from_nbt(&entity.raw);
+    let (yaw, pitch) = rotation_from_nbt(&entity.raw);
+    projectile.yaw = yaw;
+    projectile.pitch = pitch;
+    projectile.life = 0;
+    projectile.eye_target = cgmath::Vector3::new(0.0, 0.0, 0.0);
+    Some(projectile)
+}
+
+/// NBT Java d'une fusée de feu d'artifice
+/// (`FireworkRocketEntity.addAdditionalSaveData`) : `Life`, `LifeTime`,
+/// `FireworksItem` (`ItemStack.save`) et `ShotAtAngle`, plus les champs
+/// d'entité. Le compound `ItemStack` d'origine est réutilisé (champs inconnus
+/// conservés) et seul `tag.Fireworks` est réécrit depuis l'état moteur.
+pub fn firework_rocket_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    projectile: &crate::entity::mob::projectile::Projectile,
+) -> Tag {
+    use crate::minecraft_data::ItemMeta;
+    let mut nbt = entity_base(raw, "minecraft:firework_rocket", uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(
+            projectile.position.x,
+            projectile.position.y,
+            projectile.position.z,
+        ),
+    );
+    nbt.set(
+        "Motion",
+        motion_tag(
+            projectile.velocity.x,
+            projectile.velocity.y,
+            projectile.velocity.z,
+        ),
+    );
+    nbt.set("Rotation", rotation_tag(projectile.yaw, projectile.pitch));
+    nbt.set("Life", Tag::Int(projectile.age));
+    nbt.set("LifeTime", Tag::Int(projectile.lifetime));
+    nbt.set("ShotAtAngle", Tag::Byte(projectile.shot_at_angle as i8));
+    if let Some(fireworks) = &projectile.fireworks {
+        let raw_stack = raw.and_then(|r| r.get("FireworksItem"));
+        let same_id = raw_stack
+            .and_then(|stack| stack.get("id"))
+            .and_then(Tag::as_str)
+            == Some("minecraft:firework_rocket");
+        let mut stack = if same_id {
+            raw_stack.cloned().unwrap_or_else(|| Tag::Compound(Vec::new()))
+        } else {
+            Tag::Compound(vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:firework_rocket".to_string()),
+                ),
+                ("Count".to_string(), Tag::Byte(1)),
+            ])
+        };
+        if stack.as_compound().is_none() {
+            stack = Tag::Compound(Vec::new());
+        }
+        stack.set(
+            "id",
+            Tag::String("minecraft:firework_rocket".to_string()),
+        );
+        stack.set("Count", Tag::Byte(1));
+        let mut tag = match stack.get("tag") {
+            Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
+            _ => Tag::Compound(Vec::new()),
+        };
+        let fireworks_meta = ItemMeta {
+            fireworks: Some(fireworks.clone()),
+            ..Default::default()
+        };
+        let encoded = fireworks_meta.to_nbt();
+        if let Some(fw_tag) = encoded.get("Fireworks") {
+            tag.set("Fireworks", fw_tag.clone());
+        } else {
+            tag.remove("Fireworks");
+        }
+        if tag.as_compound().is_some_and(|entries| !entries.is_empty()) {
+            stack.set("tag", tag);
+        } else {
+            stack.remove("tag");
+        }
+        nbt.set("FireworksItem", stack);
+    } else if raw.and_then(|r| r.get("FireworksItem")).is_none() {
+        nbt.remove("FireworksItem");
+    }
+    nbt
+}
+
+/// Convertit une entité Java `minecraft:firework_rocket` en
+/// [`crate::entity::mob::projectile::Projectile`]. `FireworksItem` fournit
+/// `fireworks` (`Item.tag.Fireworks`) ; `Owner` (UUID) et l'attache à une
+/// entité ne sont pas modélisés côté moteur (écart documenté).
+pub fn firework_rocket_from_java(
+    entity: &crate::world::java::JavaEntity,
+    rng: &mut u32,
+) -> Option<crate::entity::mob::projectile::Projectile> {
+    use crate::entity::mob::projectile::Projectile;
+    use crate::minecraft_data::ItemMeta;
+    if entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id) != "firework_rocket" {
+        return None;
+    }
+    let fireworks = entity
+        .raw
+        .get("FireworksItem")
+        .filter(|stack| stack.as_compound().is_some())
+        .filter(|stack| {
+            stack
+                .get("id")
+                .and_then(Tag::as_str)
+                .is_some_and(|id| !id.contains("air"))
+        })
+        .and_then(|stack| {
+            let tag = stack.get("tag").unwrap_or(stack);
+            ItemMeta::from_nbt(tag).fireworks
+        });
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    let mut projectile = Projectile::firework_placed(position, position, fireworks, rng);
+    projectile.velocity = motion_from_nbt(&entity.raw);
+    let (yaw, pitch) = rotation_from_nbt(&entity.raw);
+    projectile.yaw = yaw;
+    projectile.pitch = pitch;
+    projectile.age = entity.raw.get("Life").and_then(nbt_int).unwrap_or(0);
+    // `readAdditionalSaveData` : `getInt("LifeTime")` (0 si absent), sans
+    // nouveau tirage aléatoire.
+    projectile.lifetime = entity.raw.get("LifeTime").and_then(nbt_int).unwrap_or(0);
+    projectile.shot_at_angle = entity
+        .raw
+        .get("ShotAtAngle")
+        .and_then(nbt_bool)
+        .unwrap_or(false);
+    projectile.prev_position = projectile.position;
+    projectile.prev_yaw = projectile.yaw;
+    projectile.prev_pitch = projectile.pitch;
+    Some(projectile)
+}
+
+/// NBT Java de crocs d'Evoker (`EvokerFangs.addAdditionalSaveData`) :
+/// `Warmup` et `Owner` (UUID, préservé du brut s'il existe) + champs
+/// d'entité. Le moteur ne stocke pas l'UUID du propriétaire.
+pub fn evoker_fangs_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    projectile: &crate::entity::mob::projectile::Projectile,
+) -> Tag {
+    let mut nbt = entity_base(raw, "minecraft:evoker_fangs", uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(
+            projectile.position.x,
+            projectile.position.y,
+            projectile.position.z,
+        ),
+    );
+    nbt.set(
+        "Motion",
+        motion_tag(
+            projectile.velocity.x,
+            projectile.velocity.y,
+            projectile.velocity.z,
+        ),
+    );
+    nbt.set("Rotation", rotation_tag(projectile.yaw, projectile.pitch));
+    nbt.set("Warmup", Tag::Int(projectile.warmup));
+    nbt
+}
+
+/// Convertit une entité Java `minecraft:evoker_fangs` en
+/// [`crate::entity::mob::projectile::Projectile`]. Le lacet Java (degrés) est
+/// converti en radians pour `Projectile::evoker_fangs` ; `Owner` n'est pas
+/// modélisé (écart documenté).
+pub fn evoker_fangs_from_java(
+    entity: &crate::world::java::JavaEntity,
+    rng: &mut u32,
+) -> Option<crate::entity::mob::projectile::Projectile> {
+    use crate::entity::mob::projectile::Projectile;
+    if entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id) != "evoker_fangs" {
+        return None;
+    }
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    let (yaw, pitch) = rotation_from_nbt(&entity.raw);
+    let warmup = entity.raw.get("Warmup").and_then(nbt_int).unwrap_or(0);
+    let mut projectile = Projectile::evoker_fangs(position, yaw.to_radians(), warmup, rng);
+    projectile.velocity = motion_from_nbt(&entity.raw);
+    projectile.pitch = pitch;
+    projectile.prev_position = projectile.position;
+    projectile.prev_yaw = projectile.yaw;
+    projectile.prev_pitch = projectile.pitch;
+    Some(projectile)
+}
+
+/// Nom Vanilla de particule d'un nuage (`ParticleTypes` 1.20.1).
+fn cloud_particle_name(particle: crate::entity::boss::CloudParticle) -> &'static str {
+    use crate::entity::boss::CloudParticle;
+    match particle {
+        CloudParticle::EntityEffect => "minecraft:entity_effect",
+        CloudParticle::DragonBreath => "minecraft:dragon_breath",
+    }
+}
+
+/// Compound `MobEffectInstance.save` d'un effet de nuage. `Id` est un Int
+/// (registre `MobEffects` 1..33) en 1.20.1 ; un effet inconnu du registre
+/// garde `id` sous la clé texte `id` (lecture tolérante du moteur).
+fn cloud_effect_to_nbt(effect: &crate::entity::boss::CloudEffect) -> Tag {
+    let mut compound = Tag::Compound(Vec::new());
+    if let Some(id) = mob_effect_id(&effect.id) {
+        compound.set("Id", Tag::Int(id));
+    } else {
+        compound.set("id", Tag::String(effect.id.clone()));
+    }
+    compound.set(
+        "Amplifier",
+        Tag::Byte(effect.amplifier.clamp(-128, 127) as i8),
+    );
+    compound.set("Duration", Tag::Int(effect.duration));
+    compound.set("Ambient", Tag::Byte(effect.ambient as i8));
+    compound.set("ShowParticles", Tag::Byte(effect.visible as i8));
+    compound.set("ShowIcon", Tag::Byte(effect.visible as i8));
+    compound
+}
+
+/// NBT Java d'un nuage d'effet (`AreaEffectCloud.addAdditionalSaveData`).
+///
+/// `Age`, `Duration`, `WaitTime`, `ReapplicationDelay`, `DurationOnUse`,
+/// `RadiusOnUse`, `RadiusPerTick`, `Radius`, `Particle`, `Effects` et
+/// éventuellement `Color` sont écrits depuis l'état moteur. `Owner`, `Potion`
+/// et les champs inconnus du brut sont conservés ; `Color` n'est écrit que si
+/// le brut en portait un ou si la couleur diffère de la couleur automatique
+/// des effets (le moteur n'expose pas `fixedColor`).
+pub fn area_effect_cloud_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    cloud: &crate::entity::boss::AreaEffectCloud,
+) -> Tag {
+    use crate::entity::boss::{potion_color, CloudEffect};
+    let mut nbt = entity_base(raw, "minecraft:area_effect_cloud", uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(cloud.position().x, cloud.position().y, cloud.position().z),
+    );
+    if nbt.get("Motion").is_none() {
+        nbt.set("Motion", motion_tag(0.0, 0.0, 0.0));
+    }
+    if nbt.get("Rotation").is_none() {
+        nbt.set("Rotation", rotation_tag(0.0, 0.0));
+    }
+    nbt.set("Age", Tag::Int(cloud.tick_count()));
+    nbt.set("Duration", Tag::Int(cloud.duration()));
+    nbt.set("WaitTime", Tag::Int(cloud.wait_time()));
+    nbt.set("ReapplicationDelay", Tag::Int(cloud.reapplication_delay()));
+    nbt.set("DurationOnUse", Tag::Int(cloud.duration_on_use()));
+    nbt.set("RadiusOnUse", Tag::Float(cloud.radius_on_use()));
+    nbt.set("RadiusPerTick", Tag::Float(cloud.radius_per_tick()));
+    nbt.set("Radius", Tag::Float(cloud.radius()));
+    nbt.set("Particle", Tag::String(cloud_particle_name(cloud.particle()).to_string()));
+    let effects: Vec<CloudEffect> = cloud.effects().to_vec();
+    let auto_color = if effects.is_empty() {
+        0
+    } else {
+        potion_color(&effects)
+    };
+    if raw.and_then(|r| r.get("Color")).is_some() || cloud.color() != auto_color {
+        nbt.set("Color", Tag::Int(cloud.color() as i32));
+    } else {
+        nbt.remove("Color");
+    }
+    if effects.is_empty() {
+        nbt.remove("Effects");
+    } else {
+        nbt.set(
+            "Effects",
+            Tag::List {
+                elem_type: 10,
+                items: effects.iter().map(cloud_effect_to_nbt).collect(),
+            },
+        );
+    }
+    nbt
+}
+
+/// Convertit une entité Java `minecraft:area_effect_cloud` en
+/// [`crate::entity::boss::AreaEffectCloud`].
+///
+/// `Age` (`tickCount`), `ReapplicationDelay`, `Owner`, `Potion` et le RNG ne
+/// sont pas restaurables par les setters publics de la structure moteur
+/// (écarts documentés) ; `Duration`, `WaitTime`, `DurationOnUse`,
+/// `Radius`/`RadiusOnUse`/`RadiusPerTick`, `Particle`, `Color` et `Effects`
+/// sont relus fidèlement.
+pub fn area_effect_cloud_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::entity::boss::AreaEffectCloud> {
+    use crate::entity::boss::{
+        AreaEffectCloud, CloudEffect, CloudParticle, CLOUD_DEFAULT_DURATION,
+        CLOUD_DEFAULT_RADIUS, CLOUD_DEFAULT_WAIT_TIME,
+    };
+    if entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id) != "area_effect_cloud" {
+        return None;
+    }
+    let raw = &entity.raw;
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    let mut cloud = AreaEffectCloud::new(position, 1);
+    cloud.set_duration(raw.get("Duration").and_then(nbt_int).unwrap_or(CLOUD_DEFAULT_DURATION));
+    cloud.set_wait_time(raw.get("WaitTime").and_then(nbt_int).unwrap_or(CLOUD_DEFAULT_WAIT_TIME));
+    cloud.set_duration_on_use(raw.get("DurationOnUse").and_then(nbt_int).unwrap_or(0));
+    cloud.set_radius_on_use(raw.get("RadiusOnUse").and_then(tag_f32_value).unwrap_or(0.0));
+    cloud.set_radius_per_tick(raw.get("RadiusPerTick").and_then(tag_f32_value).unwrap_or(0.0));
+    cloud.set_radius(raw.get("Radius").and_then(tag_f32_value).unwrap_or(CLOUD_DEFAULT_RADIUS));
+    cloud.set_particle(match raw.get("Particle").and_then(Tag::as_str) {
+        Some("minecraft:dragon_breath") | Some("dragon_breath") => CloudParticle::DragonBreath,
+        _ => CloudParticle::EntityEffect,
+    });
+    if let Some(items) = raw.get("Effects").and_then(Tag::as_list) {
+        for item in items {
+            // `MobEffectInstance.load` : `Id` (Int, 1..33) ; un `id` texte
+            // (écrit par nos exports d'effets inconnus) est toléré.
+            let effect_id = item
+                .get("Id")
+                .and_then(nbt_int)
+                .or_else(|| {
+                    item.get("id")
+                        .and_then(Tag::as_str)
+                        .and_then(mob_effect_id)
+                });
+            let Some(effect_id) = effect_id else { continue };
+            let Some(name) = crate::minecraft_data::mob_effect_name(effect_id) else {
+                continue;
+            };
+            let visible = item
+                .get("ShowParticles")
+                .and_then(nbt_bool)
+                .unwrap_or(true);
+            cloud.add_effect(CloudEffect {
+                id: format!("minecraft:{name}"),
+                amplifier: item.get("Amplifier").and_then(nbt_int).unwrap_or(0),
+                duration: item.get("Duration").and_then(nbt_int).unwrap_or(0),
+                ambient: item.get("Ambient").and_then(nbt_bool).unwrap_or(false),
+                visible,
+                instant: crate::minecraft_data::mob_effect_is_instant(effect_id),
+                color: crate::minecraft_data::mob_effect_color(effect_id),
+            });
+        }
+    }
+    if let Some(color) = raw.get("Color").and_then(nbt_int) {
+        cloud.set_fixed_color(color as u32);
+    }
+    Some(cloud)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cgmath::Vector3;
+
+    fn pos_list(x: f64, y: f64, z: f64) -> Tag {
+        Tag::List {
+            elem_type: 6,
+            items: vec![Tag::Double(x), Tag::Double(y), Tag::Double(z)],
+        }
+    }
 
     fn data() -> bool {
         crate::minecraft_data::init()
@@ -3701,9 +4425,9 @@ mod tests {
         );
         let effects = out.get("ActiveEffects").and_then(Tag::as_list).unwrap();
         assert_eq!(
-            effects[0].get("Id").and_then(Tag::as_i8),
+            effects[0].get("Id").and_then(Tag::as_i32),
             Some(18),
-            "faiblesse écrite avec l'Id numérique 1.20.1"
+            "faiblesse écrite avec l'Id numérique Int 1.20.1"
         );
 
         // Fin de conversion : villageois, clés de conversion retirées, nausée
@@ -3715,7 +4439,7 @@ mod tests {
         assert!(after.get("ConversionPlayer").is_none());
         assert_eq!(after.get("Xp").and_then(Tag::as_i32), Some(88));
         let effects = after.get("ActiveEffects").and_then(Tag::as_list).unwrap();
-        assert_eq!(effects[0].get("Id").and_then(Tag::as_i8), Some(9), "nausée");
+        assert_eq!(effects[0].get("Id").and_then(Tag::as_i32), Some(9), "nausée");
         let gossips = after.get("Gossips").and_then(Tag::as_list).unwrap();
         assert!(gossips.iter().any(|tag| {
             tag.get("Type").and_then(Tag::as_str) == Some("major_positive")
@@ -5074,4 +5798,410 @@ mod tests {
         let pos = nbt.get("Pos").and_then(Tag::as_list).expect("Pos");
         assert_eq!(pos[1], Tag::Double(16.0), "y Java = 80 − 64");
     }
+    /// Bloc tombant : `BlockState` compound, `Time`, `HurtEntities`,
+    /// `FallHurt*`, `CancelDrop`, champs inconnus préservés ; lecture de
+    /// `BlockState` (et repli `sand` si absent/air).
+    #[test]
+    fn falling_block_nbt_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        use crate::entity::falling_block::FallingBlock;
+        let uuid = [41, 42, 43, 44];
+        let oak_stairs = crate::minecraft_data::id_by_name("oak_stairs").expect("oak_stairs");
+        let state = crate::world::block::state_with(
+            oak_stairs,
+            &[("facing", "east"), ("half", "top")],
+        )
+        .expect("état stairs");
+        let mut falling = FallingBlock::from_state(state, Vector3::new(3.5, 80.0, -1.5));
+        falling.velocity = Vector3::new(0.125, -0.5, 0.25);
+        falling.age = 17;
+        falling.fall_distance = 2.5;
+        falling.hurts_entities = true;
+        falling.fall_damage_per_distance = 0.5;
+        falling.fall_damage_max = 60;
+        falling.cancel_drop = true;
+
+        let raw = Tag::Compound(vec![
+            ("KeepMe".to_string(), Tag::String("ok".into())),
+            (
+                "TileEntityData".to_string(),
+                Tag::Compound(vec![("Custom".to_string(), Tag::Int(9))]),
+            ),
+        ]);
+        let out = falling_block_nbt(Some(&raw), uuid, &falling);
+        assert_eq!(
+            out.get("id").and_then(Tag::as_str),
+            Some("minecraft:falling_block")
+        );
+        assert_eq!(out.get("Time"), Some(&Tag::Int(17)));
+        assert_eq!(out.get("DropItem"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("HurtEntities"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("FallHurtAmount"), Some(&Tag::Float(0.5)));
+        assert_eq!(out.get("FallHurtMax"), Some(&Tag::Int(60)));
+        assert_eq!(out.get("CancelDrop"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("KeepMe").and_then(Tag::as_str), Some("ok"));
+        assert_eq!(
+            out.get("TileEntityData")
+                .and_then(|t| t.get("Custom"))
+                .and_then(Tag::as_i32),
+            Some(9)
+        );
+        let block_state = out.get("BlockState").and_then(Tag::as_compound).expect("BlockState");
+        assert_eq!(
+            block_state
+                .iter()
+                .find(|(k, _)| k == "Name")
+                .and_then(|(_, v)| v.as_str()),
+            Some("minecraft:oak_stairs")
+        );
+        let props = block_state
+            .iter()
+            .find(|(k, _)| k == "Properties")
+            .and_then(|(_, v)| v.as_compound())
+            .expect("Properties");
+        assert_eq!(
+            props
+                .iter()
+                .find(|(k, _)| k == "facing")
+                .and_then(|(_, v)| v.as_str()),
+            Some("east")
+        );
+
+        let entity = crate::world::java::parse_entity(&out).expect("JavaEntity falling");
+        let back = falling_block_from_java(&entity).expect("FallingBlock");
+        assert_eq!(back.block_state, state);
+        assert_eq!(back.block_id, crate::world::block::block_of_state(state));
+        assert_eq!(back.age, 17);
+        assert_eq!(back.fall_distance, 2.5);
+        assert!(back.hurts_entities);
+        assert_eq!(back.fall_damage_per_distance, 0.5);
+        assert_eq!(back.fall_damage_max, 60);
+        assert!(back.cancel_drop);
+        assert!((back.position.x - 3.5).abs() < 1e-4);
+        assert!((back.position.y - 80.0).abs() < 1e-4);
+        assert!((back.velocity.y + 0.5).abs() < 1e-4);
+
+        // Sans `BlockState` : repli `minecraft:sand` (readAdditionalSaveData).
+        let minimal = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:falling_block".into()),
+            ),
+            ("Pos".to_string(), pos_list(0.5, 70.0, 0.5)),
+        ]);
+        let entity = crate::world::java::parse_entity(&minimal).unwrap();
+        let back = falling_block_from_java(&entity).expect("falling minimal");
+        let sand = crate::minecraft_data::id_by_name("sand").unwrap();
+        assert_eq!(
+            crate::world::block::block_of_state(back.block_state),
+            sand
+        );
+        // Un anvil sans `HurtEntities` blesse (BlockTags.ANVIL).
+        let anvil_state = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("anvil").expect("anvil"),
+        );
+        let anvil = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:falling_block".into()),
+            ),
+            ("Pos".to_string(), pos_list(0.5, 70.0, 0.5)),
+            (
+                "BlockState".to_string(),
+                block_state_to_nbt(anvil_state, 0),
+            ),
+        ]);
+        let entity = crate::world::java::parse_entity(&anvil).unwrap();
+        assert!(falling_block_from_java(&entity).unwrap().hurts_entities);
+    }
+
+    /// Orbe d'expérience : `Health`/`Age`/`Value` Short et `Count` Int,
+    /// aller-retour de `Value`/`Age`/`Pos`/`Motion`.
+    #[test]
+    fn experience_orb_nbt_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        use crate::entity::xp_orb::XpOrb;
+        let uuid = [51, 52, 53, 54];
+        let mut orb = XpOrb::new(7, Vector3::new(1.5, 70.0, -2.5));
+        orb.age = 123;
+        orb.velocity = Vector3::new(-0.1, 0.2, 0.3);
+        let raw = Tag::Compound(vec![(
+            "UnknownKeep".to_string(),
+            Tag::String("ok".into()),
+        )]);
+        let out = experience_orb_nbt(Some(&raw), uuid, &orb);
+        assert_eq!(
+            out.get("id").and_then(Tag::as_str),
+            Some("minecraft:experience_orb")
+        );
+        assert_eq!(out.get("Health"), Some(&Tag::Short(5)));
+        assert_eq!(out.get("Age"), Some(&Tag::Short(123)));
+        assert_eq!(out.get("Value"), Some(&Tag::Short(7)));
+        assert_eq!(out.get("Count"), Some(&Tag::Int(1)));
+        assert_eq!(out.get("UnknownKeep").and_then(Tag::as_str), Some("ok"));
+        let pos = out.get("Pos").and_then(Tag::as_list).unwrap();
+        assert_eq!(pos[1], Tag::Double(6.0), "y Java = 70 − 64");
+
+        let entity = crate::world::java::parse_entity(&out).expect("JavaEntity orb");
+        let back = experience_orb_from_java(&entity).expect("XpOrb");
+        assert_eq!(back.value, 7);
+        assert_eq!(back.age, 123);
+        assert!((back.position.x - 1.5).abs() < 1e-4);
+        assert!((back.position.y - 70.0).abs() < 1e-4);
+        assert!((back.velocity.z - 0.3).abs() < 1e-4);
+    }
+
+    /// `MinecartFurnace` : `PushX`/`PushZ`/`Fuel` par défaut pour un wagonnet
+    /// neuf, valeurs du brut préservées ; `Passengers` brut conservé.
+    #[test]
+    fn minecart_furnace_et_passagers_preserves() {
+        let cart = crate::world::vehicle::Minecart::new(
+            crate::world::vehicle::MinecartKind::Furnace,
+            Vector3::new(1.0, 70.0, 2.0),
+        );
+        let fresh = minecart_entity_nbt(None, [1, 2, 3, 4], &cart);
+        assert_eq!(fresh.get("PushX"), Some(&Tag::Double(0.0)));
+        assert_eq!(fresh.get("PushZ"), Some(&Tag::Double(0.0)));
+        assert_eq!(fresh.get("Fuel"), Some(&Tag::Short(0)));
+
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:furnace_minecart".into()),
+            ),
+            ("PushX".to_string(), Tag::Double(0.75)),
+            ("PushZ".to_string(), Tag::Double(-0.25)),
+            ("Fuel".to_string(), Tag::Short(12)),
+            (
+                "Passengers".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![(
+                        "id".to_string(),
+                        Tag::String("minecraft:skeleton".into()),
+                    )])],
+                },
+            ),
+        ]);
+        let kept = minecart_entity_nbt(Some(&raw), [1, 2, 3, 4], &cart);
+        assert_eq!(kept.get("PushX"), Some(&Tag::Double(0.75)));
+        assert_eq!(kept.get("PushZ"), Some(&Tag::Double(-0.25)));
+        assert_eq!(kept.get("Fuel"), Some(&Tag::Short(12)));
+        assert_eq!(kept.get("Passengers"), raw.get("Passengers"));
+    }
+
+    /// Œil de l'Ender : `Item` brut préservé, position/mouvement/rotation
+    /// relus.
+    #[test]
+    fn eye_of_ender_nbt_aller_retour() {
+        let uuid = [61, 62, 63, 64];
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:eye_of_ender".into()),
+            ),
+            ("Pos".to_string(), pos_list(5.5, 6.0, -1.5)),
+            (
+                "Item".to_string(),
+                Tag::Compound(vec![
+                    ("id".to_string(), Tag::String("minecraft:ender_eye".into())),
+                    ("Count".to_string(), Tag::Byte(1)),
+                ]),
+            ),
+            ("KeepMe".to_string(), Tag::Int(3)),
+        ]);
+        let entity = crate::world::java::parse_entity(&raw).expect("JavaEntity eye");
+        let mut rng = 7u32;
+        let mut projectile = eye_of_ender_from_java(&entity, &mut rng).expect("EyeOfEnder");
+        assert_eq!(projectile.kind, crate::entity::mob::projectile::ProjectileKind::EyeOfEnder);
+        assert!((projectile.position.x - 5.5).abs() < 1e-4);
+        assert!((projectile.position.y - 70.0).abs() < 1e-4);
+        assert_eq!(projectile.life, 0);
+        projectile.velocity = Vector3::new(0.2, -0.1, 0.3);
+        projectile.yaw = 33.0;
+        projectile.pitch = -12.0;
+        let out = eye_of_ender_nbt(Some(&raw), uuid, &projectile);
+        assert_eq!(out.get("Item"), raw.get("Item"));
+        assert_eq!(out.get("KeepMe"), Some(&Tag::Int(3)));
+        let rot = out.get("Rotation").and_then(Tag::as_list).unwrap();
+        assert_eq!(rot[0], Tag::Float(33.0));
+        assert_eq!(rot[1], Tag::Float(-12.0));
+        let motion = out.get("Motion").and_then(Tag::as_list).unwrap();
+        assert!(matches!(motion[2], Tag::Double(v) if (v - 0.3).abs() < 1e-6));
+    }
+
+    /// Fusée de feu d'artifice : `Life`/`LifeTime`/`ShotAtAngle` et
+    /// `FireworksItem` avec `tag.Fireworks` (`ItemMeta`), aller-retour.
+    #[test]
+    fn firework_rocket_nbt_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        use crate::entity::mob::projectile::Projectile;
+        use crate::minecraft_data::{Fireworks, ItemMeta};
+        let uuid = [71, 72, 73, 74];
+        let fireworks = Fireworks::new(2, Vec::new());
+        let mut rng = 13u32;
+        let mut projectile = Projectile::firework_placed(
+            Vector3::new(2.5, 70.0, -3.5),
+            Vector3::new(2.5, 70.0, -3.5),
+            Some(fireworks.clone()),
+            &mut rng,
+        );
+        projectile.age = 9;
+        projectile.lifetime = 55;
+        projectile.shot_at_angle = true;
+        projectile.velocity = Vector3::new(0.05, 0.4, -0.05);
+        projectile.yaw = 12.0;
+        projectile.pitch = 20.0;
+
+        let raw = Tag::Compound(vec![(
+            "KeepMe".to_string(),
+            Tag::String("ok".into()),
+        )]);
+        let out = firework_rocket_nbt(Some(&raw), uuid, &projectile);
+        assert_eq!(
+            out.get("id").and_then(Tag::as_str),
+            Some("minecraft:firework_rocket")
+        );
+        assert_eq!(out.get("Life"), Some(&Tag::Int(9)));
+        assert_eq!(out.get("LifeTime"), Some(&Tag::Int(55)));
+        assert_eq!(out.get("ShotAtAngle"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("KeepMe").and_then(Tag::as_str), Some("ok"));
+        let stack = out.get("FireworksItem").expect("FireworksItem");
+        assert_eq!(
+            stack.get("id").and_then(Tag::as_str),
+            Some("minecraft:firework_rocket")
+        );
+        assert_eq!(stack.get("Count"), Some(&Tag::Byte(1)));
+        let tag = stack.get("tag").expect("tag");
+        let fw_tag = tag.get("Fireworks").expect("Fireworks");
+        assert_eq!(fw_tag.get("Flight"), Some(&Tag::Byte(2)));
+        let meta = ItemMeta::from_nbt(tag);
+        assert_eq!(meta.fireworks, Some(fireworks.clone()));
+
+        let entity = crate::world::java::parse_entity(&out).expect("JavaEntity fusée");
+        let back = firework_rocket_from_java(&entity, &mut rng).expect("FireworkRocket");
+        assert_eq!(back.kind, crate::entity::mob::projectile::ProjectileKind::FireworkRocket);
+        assert_eq!(back.age, 9);
+        assert_eq!(back.lifetime, 55);
+        assert!(back.shot_at_angle);
+        assert_eq!(back.fireworks, Some(fireworks));
+        assert!((back.position.x - 2.5).abs() < 1e-4);
+        assert!((back.position.y - 70.0).abs() < 1e-4);
+        assert!((back.velocity.y - 0.4).abs() < 1e-4);
+        assert!((back.yaw - 12.0).abs() < 1e-4);
+        assert!((back.pitch - 20.0).abs() < 1e-4);
+    }
+
+    /// Crocs d'Evoker : `Warmup` et `Owner` brut conservé, lacet converti
+    /// degrés ↔ radians.
+    #[test]
+    fn evoker_fangs_nbt_aller_retour() {
+        let uuid = [81, 82, 83, 84];
+        let mut rng = 21u32;
+        let mut fang = crate::entity::mob::projectile::Projectile::evoker_fangs(
+            Vector3::new(8.5, 70.0, 8.5),
+            std::f32::consts::FRAC_PI_2,
+            14,
+            &mut rng,
+        );
+        assert!((fang.yaw - 90.0).abs() < 1e-3);
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:evoker_fangs".into()),
+            ),
+            ("Owner".to_string(), Tag::IntArray(vec![1, 2, 3, 4])),
+            ("KeepMe".to_string(), Tag::Byte(1)),
+        ]);
+        let out = evoker_fangs_nbt(Some(&raw), uuid, &fang);
+        assert_eq!(
+            out.get("id").and_then(Tag::as_str),
+            Some("minecraft:evoker_fangs")
+        );
+        assert_eq!(out.get("Warmup"), Some(&Tag::Int(14)));
+        assert_eq!(out.get("Owner"), raw.get("Owner"));
+        assert_eq!(out.get("KeepMe"), raw.get("KeepMe"));
+        let rot = out.get("Rotation").and_then(Tag::as_list).unwrap();
+        assert_eq!(rot[0], Tag::Float(90.0));
+
+        let entity = crate::world::java::parse_entity(&out).expect("JavaEntity fangs");
+        let back = evoker_fangs_from_java(&entity, &mut rng).expect("EvokerFangs");
+        assert_eq!(back.kind, crate::entity::mob::projectile::ProjectileKind::EvokerFangs);
+        assert_eq!(back.warmup, 14);
+        assert!((back.yaw - 90.0).abs() < 1e-3);
+        fang.warmup = 0;
+        let _ = fang;
+    }
+
+    /// Nuage d'effet : `Age`/`Duration`/`WaitTime`/rayons/particule/`Effects`
+    /// et couleur fixée, aller-retour des champs modélisés.
+    #[test]
+    fn area_effect_cloud_nbt_aller_retour() {
+        use crate::entity::boss::{AreaEffectCloud, CloudEffect, CloudParticle};
+        let uuid = [91, 92, 93, 94];
+        let mut cloud = AreaEffectCloud::new(Vector3::new(4.5, 70.0, -2.5), 3);
+        cloud.set_duration(420);
+        cloud.set_wait_time(15);
+        cloud.set_duration_on_use(-5);
+        cloud.set_radius_on_use(-0.5);
+        cloud.set_radius_per_tick(0.01);
+        cloud.set_radius(5.0);
+        cloud.set_particle(CloudParticle::DragonBreath);
+        cloud.add_effect(CloudEffect {
+            id: "minecraft:instant_damage".to_string(),
+            amplifier: 1,
+            duration: 1,
+            ambient: false,
+            visible: true,
+            instant: true,
+            color: crate::minecraft_data::mob_effect_color(7),
+        });
+        cloud.set_fixed_color(0x11_2233);
+
+        let raw = Tag::Compound(vec![(
+            "KeepMe".to_string(),
+            Tag::String("ok".into()),
+        )]);
+        let out = area_effect_cloud_nbt(Some(&raw), uuid, &cloud);
+        assert_eq!(
+            out.get("id").and_then(Tag::as_str),
+            Some("minecraft:area_effect_cloud")
+        );
+        assert_eq!(out.get("Duration"), Some(&Tag::Int(420)));
+        assert_eq!(out.get("WaitTime"), Some(&Tag::Int(15)));
+        assert_eq!(out.get("DurationOnUse"), Some(&Tag::Int(-5)));
+        assert_eq!(out.get("RadiusOnUse"), Some(&Tag::Float(-0.5)));
+        assert_eq!(out.get("RadiusPerTick"), Some(&Tag::Float(0.01)));
+        assert_eq!(out.get("Radius"), Some(&Tag::Float(5.0)));
+        assert_eq!(
+            out.get("Particle").and_then(Tag::as_str),
+            Some("minecraft:dragon_breath")
+        );
+        assert_eq!(out.get("Color"), Some(&Tag::Int(0x11_2233)));
+        assert_eq!(out.get("KeepMe").and_then(Tag::as_str), Some("ok"));
+        let effects = out.get("Effects").and_then(Tag::as_list).expect("Effects");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].get("Id"), Some(&Tag::Int(7)));
+        assert_eq!(effects[0].get("Amplifier"), Some(&Tag::Byte(1)));
+        assert_eq!(effects[0].get("Duration"), Some(&Tag::Int(1)));
+        assert_eq!(effects[0].get("ShowParticles"), Some(&Tag::Byte(1)));
+
+        let entity = crate::world::java::parse_entity(&out).expect("JavaEntity cloud");
+        let back = area_effect_cloud_from_java(&entity).expect("AreaEffectCloud");
+        assert_eq!(back.duration(), 420);
+        assert_eq!(back.wait_time(), 15);
+        assert_eq!(back.duration_on_use(), -5);
+        assert!((back.radius_on_use() + 0.5).abs() < 1e-4);
+        assert!((back.radius_per_tick() - 0.01).abs() < 1e-4);
+        assert!((back.radius() - 5.0).abs() < 1e-4);
+        assert_eq!(back.particle(), CloudParticle::DragonBreath);
+        assert_eq!(back.color(), 0x11_2233);
+        assert_eq!(back.effects().len(), 1);
+        assert_eq!(back.effects()[0].id, "minecraft:instant_damage");
+        assert_eq!(back.effects()[0].amplifier, 1);
+        assert!(back.effects()[0].instant);
+        assert!((back.position().x - 4.5).abs() < 1e-4);
+        assert!((back.position().y - 70.0).abs() < 1e-4);
+    }
+
 }

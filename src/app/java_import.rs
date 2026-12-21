@@ -12,8 +12,12 @@ use crate::entity::registry::MobKind;
 use crate::inventory::ItemStack;
 use crate::minecraft_data::ItemMeta;
 use crate::world::block_entity::{
-    self, BarrelState, BeaconState, BlockEntity, BlockEntityKind, ChestState, ChiseledBookShelfState,
-    ConduitState, DispenserState, HopperState, PotDecorations, ShulkerBoxState, SpawnerState,
+    self, BarrelState, BeaconState, BlockEntity, BlockEntityKind, CampfireState, ChestState,
+    ChiseledBookShelfState, ConduitState, DispenserState, HopperState, PotDecorations,
+    ShulkerBoxState, SpawnerState,
+};
+use crate::container::brewing::{
+    has_long, has_strong, BrewedPotion, BrewingState, PotionForm, PotionKind, PotionVariant,
 };
 use crate::world::java_block_entities::{JavaBeKind, JavaBlockEntity};
 use crate::world::java_item::{engine_slot_from_java, java_slot_from_engine, JavaItemStack};
@@ -245,10 +249,225 @@ fn sculk_listener(original: Option<&Tag>, travel_ticks: i32) -> Tag {
     listener
 }
 
+/// Nom court de registre Vanilla (`Potions` 1.20.1) d'une potion moteur.
+fn potion_base_name(kind: PotionKind) -> &'static str {
+    match kind {
+        PotionKind::Water => "water",
+        PotionKind::Mundane => "mundane",
+        PotionKind::Thick => "thick",
+        PotionKind::Awkward => "awkward",
+        PotionKind::NightVision => "night_vision",
+        PotionKind::Invisibility => "invisibility",
+        PotionKind::Leaping => "leaping",
+        PotionKind::Slowness => "slowness",
+        PotionKind::Swiftness => "swiftness",
+        PotionKind::Healing => "healing",
+        PotionKind::Harming => "harming",
+        PotionKind::Poison => "poison",
+        PotionKind::Regeneration => "regeneration",
+        PotionKind::FireResistance => "fire_resistance",
+        PotionKind::WaterBreathing => "water_breathing",
+        PotionKind::Strength => "strength",
+        PotionKind::Weakness => "weakness",
+        PotionKind::Luck => "luck",
+        PotionKind::SlowFalling => "slow_falling",
+        PotionKind::TurtleMaster => "turtle_master",
+    }
+}
+
+/// Nom Vanilla écrit dans `Item.tag.Potion` (`Potions.register`), variante
+/// `long_`/`strong_` seulement si elle existe (sinon potion de base).
+fn potion_java_name(potion: BrewedPotion) -> String {
+    let base = potion_base_name(potion.kind);
+    match potion.variant {
+        PotionVariant::Normal => base.to_string(),
+        PotionVariant::Long if has_long(potion.kind) => format!("long_{base}"),
+        PotionVariant::Strong if has_strong(potion.kind) => format!("strong_{base}"),
+        _ => base.to_string(),
+    }
+}
+
+/// Potion moteur d'une pile Java de fioles (`potion` / `splash_potion` /
+/// `lingering_potion` + `tag.Potion`). `None` si l'item n'est pas une potion
+/// ou si l'identifiant Vanilla est inconnu (`Potions.EMPTY` n'a pas
+/// d'équivalent moteur ; écart documenté).
+fn potion_from_java_item(item: &JavaItemStack) -> Option<BrewedPotion> {
+    let short = item.id.strip_prefix("minecraft:").unwrap_or(&item.id);
+    let form = match short {
+        "potion" => PotionForm::Drink,
+        "splash_potion" => PotionForm::Splash,
+        "lingering_potion" => PotionForm::Lingering,
+        _ => return None,
+    };
+    // `PotionUtils.getPotion` : `tag.getString("Potion")` ; absent = EMPTY.
+    let raw_name = item
+        .raw
+        .get("tag")
+        .and_then(|t| t.get("Potion"))
+        .and_then(Tag::as_str)
+        .unwrap_or("water");
+    let name = raw_name.strip_prefix("minecraft:").unwrap_or(raw_name);
+    let (variant, base) = if let Some(rest) = name.strip_prefix("long_") {
+        (PotionVariant::Long, rest)
+    } else if let Some(rest) = name.strip_prefix("strong_") {
+        (PotionVariant::Strong, rest)
+    } else {
+        (PotionVariant::Normal, name)
+    };
+    let kind = match base {
+        "water" => PotionKind::Water,
+        "mundane" => PotionKind::Mundane,
+        "thick" => PotionKind::Thick,
+        "awkward" => PotionKind::Awkward,
+        "night_vision" => PotionKind::NightVision,
+        "invisibility" => PotionKind::Invisibility,
+        "leaping" => PotionKind::Leaping,
+        "slowness" => PotionKind::Slowness,
+        "swiftness" => PotionKind::Swiftness,
+        "healing" => PotionKind::Healing,
+        "harming" => PotionKind::Harming,
+        "poison" => PotionKind::Poison,
+        "regeneration" => PotionKind::Regeneration,
+        "fire_resistance" => PotionKind::FireResistance,
+        "water_breathing" => PotionKind::WaterBreathing,
+        "strength" => PotionKind::Strength,
+        "weakness" => PotionKind::Weakness,
+        "luck" => PotionKind::Luck,
+        "slow_falling" => PotionKind::SlowFalling,
+        "turtle_master" => PotionKind::TurtleMaster,
+        _ => return None,
+    };
+    if variant == PotionVariant::Long && !has_long(kind) {
+        return None;
+    }
+    if variant == PotionVariant::Strong && !has_strong(kind) {
+        return None;
+    }
+    Some(BrewedPotion {
+        kind,
+        variant,
+        form,
+    })
+}
+
+/// Compound `ItemStack` d'une fiole Java (`Slot`, `id`, `Count`, `tag.Potion`).
+/// Si `original` est le compound du même slot avec le même id d'item, il est
+/// cloné (champs inconnus du tag conservés) et seuls `Count`/`Slot`/`Potion`
+/// sont réécrits, comme `BrewingStandBlockEntity.saveAdditional` +
+/// `ContainerHelper.saveAllItems`.
+fn brewing_potion_stack_nbt(
+    slot: usize,
+    potion: BrewedPotion,
+    original: Option<&Tag>,
+) -> Tag {
+    let id = format!("minecraft:{}", potion.form.item_name());
+    let mut stack = match original.filter(|raw| {
+        raw.as_compound().is_some()
+            && raw.get("id").and_then(Tag::as_str) == Some(id.as_str())
+    }) {
+        Some(raw) => raw.clone(),
+        None => Tag::Compound(vec![
+            ("id".to_string(), Tag::String(id)),
+            ("Count".to_string(), Tag::Byte(1)),
+        ]),
+    };
+    stack.set("Count", Tag::Byte(1));
+    stack.set("Slot", Tag::Byte(slot as i8));
+    let mut tag = match stack.get("tag") {
+        Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
+        _ => Tag::Compound(Vec::new()),
+    };
+    tag.set(
+        "Potion",
+        Tag::String(format!("minecraft:{}", potion_java_name(potion))),
+    );
+    stack.set("tag", tag);
+    stack
+}
+
+/// Compound `ItemStack` brut d'un slot `Items` (`Slot` Byte/Short/Int).
+fn java_item_at_slot(original: Option<&Tag>, slot: usize) -> Option<&Tag> {
+    original?
+        .get("Items")
+        .and_then(Tag::as_list)?
+        .iter()
+        .find(|item| {
+            item.get("Slot").and_then(|t| match t {
+                Tag::Byte(v) => Some(*v as i32),
+                Tag::Short(v) => Some(*v as i32),
+                Tag::Int(v) => Some(*v),
+                _ => None,
+            }) == Some(slot as i32)
+        })
+}
+
+/// Sérialise un alambic (`BrewingStandBlockEntity.saveAdditional`) : `Items`
+/// (5 slots : `0..=2` fioles, `3` ingrédient, `4` carburant), `BrewTime`
+/// (Short) et `Fuel` (Byte). Le compound brut d'origine est cloné
+/// (`merged_base`) pour préserver `CustomName` et tout champ inconnu.
+fn brewing_stand_nbt(
+    pos: (i32, i32, i32),
+    state: &BrewingState,
+    original: Option<&Tag>,
+) -> Tag {
+    let (x, y, z) = pos;
+    let world_y = y - 64;
+    let original = original.filter(|t| t.as_compound().is_some());
+    let mut tag = merged_base("minecraft:brewing_stand", original, x, world_y, z);
+
+    let mut items: Vec<Tag> = Vec::new();
+    for slot in 0..3 {
+        if let Some(potion) = state.bottle(slot) {
+            let raw = java_item_at_slot(original, slot);
+            items.push(brewing_potion_stack_nbt(slot, potion, raw));
+        }
+    }
+    // Ingrédient et carburant : réutilise `items_nbt` (métadonnées latérales,
+    // `Damage`, compound brut d'origine pour une pile inchangée).
+    let mut container_slots = [ItemStack::EMPTY; 5];
+    container_slots[3] = state.ingredient;
+    container_slots[4] = state.fuel;
+    if let Some(list) = items_nbt(&container_slots, original, pos).as_list() {
+        items.extend(list.iter().cloned());
+    }
+    items.sort_by_key(|item| {
+        item.get("Slot").map_or(i32::MAX, |t| match t {
+            Tag::Byte(v) => *v as i32,
+            Tag::Short(v) => *v as i32,
+            Tag::Int(v) => *v,
+            _ => i32::MAX,
+        })
+    });
+    tag.set(
+        "Items",
+        Tag::List {
+            elem_type: 10,
+            items,
+        },
+    );
+    tag.set(
+        "BrewTime",
+        Tag::Short(state.brew_time.min(i16::MAX as u32) as i16),
+    );
+    tag.set("Fuel", Tag::Byte(state.fuel_uses.min(127) as i8));
+    tag
+}
+
 /// Sérialise une block entity moteur connue en compound Anvil. `None` pour les
 /// types non couverts (double coffre, etc.) : leur NBT original est conservé
 /// tel quel.
 fn block_entity_nbt(pos: (i32, i32, i32), be: &BlockEntity, original: Option<&Tag>) -> Option<Tag> {
+    block_entity_nbt_for(pos, be, original, 0)
+}
+
+/// Variante avec l'id du bloc moteur à `pos` (choisit `soul_campfire` pour un
+/// feu de camp créé sans NBT d'origine).
+fn block_entity_nbt_for(
+    pos: (i32, i32, i32),
+    be: &BlockEntity,
+    original: Option<&Tag>,
+    block_id: u16,
+) -> Option<Tag> {
     let (x, y, z) = pos;
     let world_y = y - 64;
     let original = original.filter(|t| t.as_compound().is_some());
@@ -392,14 +611,37 @@ fn block_entity_nbt(pos: (i32, i32, i32), be: &BlockEntity, original: Option<&Ta
             tag.set("Secondary", Tag::Int(state.secondary.unwrap_or(-1)));
             Some(tag)
         }
-        BlockEntity::Campfire(state) => Some(crate::world::block_entity::campfire::to_anvil(
-            original,
-            state,
-            "minecraft:campfire",
-            x,
-            world_y,
-            z,
-        )),
+        // `CampfireBlockEntity.saveAdditional` : `Items` (ContainerHelper,
+        // `Slot` Byte), `CookingTimes` et `CookingTotalTimes` en `IntArray`
+        // (`putIntArray`) ; `lit` vient du blockstate, pas du NBT. L'id
+        // `soul_campfire` est conservé si le bloc/brut le porte.
+        BlockEntity::Campfire(state) => {
+            let default_id = if block_id != 0
+                && crate::minecraft_data::block_name(block_id) == "soul_campfire"
+            {
+                "minecraft:soul_campfire"
+            } else {
+                "minecraft:campfire"
+            };
+            let mut tag = crate::world::block_entity::campfire::to_anvil(
+                original,
+                state,
+                default_id,
+                x,
+                world_y,
+                z,
+            );
+            tag.set("Items", items_nbt(&state.slots, original, pos));
+            tag.set(
+                "CookingTimes",
+                Tag::IntArray(state.cooking_progress.to_vec()),
+            );
+            tag.set(
+                "CookingTotalTimes",
+                Tag::IntArray(state.cooking_time.to_vec()),
+            );
+            Some(tag)
+        }
         BlockEntity::Conduit(state) => {
             let mut tag = base("minecraft:conduit");
             if let Some(uuid) = state.destroy_target_uuid {
@@ -703,6 +945,9 @@ fn imported_be_kind(id: &str) -> Option<BlockEntityKind> {
         }
         "minecraft:sculk_shrieker" => Some(BlockEntityKind::SculkShrieker),
         "minecraft:sculk_catalyst" => Some(BlockEntityKind::SculkCatalyst),
+        "minecraft:campfire" | "minecraft:soul_campfire" => {
+            Some(BlockEntityKind::Campfire)
+        }
         "minecraft:chiseled_bookshelf" => Some(BlockEntityKind::ChiseledBookShelf),
         "minecraft:decorated_pot" => Some(BlockEntityKind::DecoratedPot),
         "minecraft:lectern" => Some(BlockEntityKind::Lectern),
@@ -773,6 +1018,11 @@ fn java_be_block_matches(id: &str, block_id: u16) -> bool {
     }
     if name == "bell" {
         return crate::world::block_entity::bell::is_bell_block(block_id);
+    }
+    // `BlockEntityType.CAMPFIRE` couvre `campfire` et `soul_campfire` ; les
+    // anciens exports pouvaient porter l'id `minecraft:soul_campfire`.
+    if name == "campfire" || name == "soul_campfire" {
+        return crate::world::block_entity::campfire::is_campfire_block(block_id);
     }
     block_id != 0 && crate::minecraft_data::block_name(block_id) == name
 }
@@ -1899,7 +2149,13 @@ impl App {
                 continue;
             };
             let original = self.java_block_entity_raw.get(&pos);
-            if let Some(nbt) = block_entity_nbt(pos, &be, original) {
+            let block_id = self
+                .world
+                .lock()
+                .ok()
+                .map(|world| world.get_block_world(pos.0, pos.1, pos.2))
+                .unwrap_or(0);
+            if let Some(nbt) = block_entity_nbt_for(pos, &be, original, block_id) {
                 edits.push(mc_anvil::world::BlockEntityEdit {
                     x: pos.0,
                     y: pos.1 - 64,
@@ -1908,6 +2164,43 @@ impl App {
                     nbt,
                 });
             }
+        }
+
+        // Alambics : état hors énum `BlockEntity` (`container::brewing`),
+        // export `BrewingStandBlockEntity.saveAdditional` fidèle (`Items`,
+        // `BrewTime` Short, `Fuel` Byte) en conservant le compound brut
+        // d'origine. Un état dont le bloc a été remplacé n'est pas réémis (le
+        // retrait ci-dessous le supprime du monde Java).
+        for saved in crate::container::brewing::export_states() {
+            let pos = (
+                saved.pos[0] as i32,
+                saved.pos[1] as i32,
+                saved.pos[2] as i32,
+            );
+            let Some(state) = crate::container::brewing::state_at(pos) else {
+                continue;
+            };
+            let loaded_block = self.world.lock().ok().and_then(|world| {
+                let (cx, cz) = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+                world
+                    .chunks
+                    .contains_key(&(cx, cz))
+                    .then(|| world.get_block_world(pos.0, pos.1, pos.2))
+            });
+            if let Some(block) = loaded_block {
+                if crate::minecraft_data::block_name(block) != "brewing_stand" {
+                    continue;
+                }
+            }
+            let original = self.java_block_entity_raw.get(&pos);
+            let nbt = brewing_stand_nbt(pos, &state, original);
+            edits.push(mc_anvil::world::BlockEntityEdit {
+                x: pos.0,
+                y: pos.1 - 64,
+                z: pos.2,
+                region: region.clone(),
+                nbt,
+            });
         }
 
         // Blocs de commande : registre du monde (hors registre global), export
@@ -2050,6 +2343,32 @@ impl App {
                             )
                         } else {
                             world.end_gateways.contains_key(&pos)
+                        }
+                    }
+                    None => true,
+                };
+                if !still_there {
+                    removals.push(mc_anvil::world::BlockEntityRemove {
+                        x: pos.0,
+                        y: java_y,
+                        z: pos.2,
+                        region: region.clone(),
+                    });
+                }
+                continue;
+            }
+            if id == "minecraft:brewing_stand" {
+                // `Alambic` : registre dédié `container::brewing` (le bloc
+                // chargé fait foi ; chunk déchargé : l'état enregistré).
+                let still_there = match world.as_ref() {
+                    Some(world) => {
+                        let (cx, cz) = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+                        if world.chunks.contains_key(&(cx, cz)) {
+                            crate::minecraft_data::block_name(
+                                world.get_block_world(pos.0, pos.1, pos.2),
+                            ) == "brewing_stand"
+                        } else {
+                            crate::container::brewing::state_at(pos).is_some()
                         }
                     }
                     None => true,
@@ -2306,8 +2625,8 @@ impl App {
 
     /// Instancie les block entities Java connues (coffres, générateurs,
     /// hoppers, fourneaux, tonneaux, distributeurs, blocs suspects, crânes,
-    /// juke-box, tables d'enchantement, blocs jigsaw et ruches). Les types non
-    /// modélisés restent dans le NBT brut du chunk.
+    /// juke-box, tables d'enchantement, blocs jigsaw, ruches, feux de camp et
+    /// alambics). Les types non modélisés restent dans le NBT brut du chunk.
     ///
     /// Le registre moteur est global et indexé par position ; on n'importe que
     /// l'Overworld (M2) et on convertit `y` monde → `y` moteur (`+ 64`).
@@ -2360,6 +2679,45 @@ impl App {
                 );
                 imported += 1;
                 continue;
+            }
+            if let JavaBeKind::BrewingStand {
+                items,
+                brew_time,
+                fuel,
+            } = &be.kind
+            {
+                if be.id == "minecraft:brewing_stand" {
+                    // `BrewingStandBlockEntity.load` : `Items` (0..=2 fioles,
+                    // 3 ingrédient, 4 carburant), `BrewTime` (Short), `Fuel`
+                    // (Byte). Les fioles sont converties de `Item.tag.Potion`
+                    // vers `BrewedPotion` (effet + variante + forme).
+                    let mut state = BrewingState::new();
+                    for item in items {
+                        match item.slot {
+                            0..=2 => {
+                                if let Some(potion) = potion_from_java_item(item) {
+                                    state.set_bottle(item.slot as usize, Some(potion));
+                                }
+                            }
+                            3 => {
+                                if let Some(stack) = item_stack(item) {
+                                    state.ingredient = stack;
+                                }
+                            }
+                            4 => {
+                                if let Some(stack) = item_stack(item) {
+                                    state.fuel = stack;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    state.brew_time = (*brew_time).clamp(0, i16::MAX as i32) as u32;
+                    state.fuel_uses = (*fuel).clamp(0, 127) as u32;
+                    crate::container::brewing::store_state(pos, state);
+                    imported += 1;
+                    continue;
+                }
             }
             if let JavaBeKind::CommandBlock {
                 command,
@@ -2512,6 +2870,42 @@ impl App {
                         slot_metas(state.slots.len(), items),
                     );
                     BlockEntity::Dispenser(state)
+                }
+                (
+                    JavaBeKind::Campfire {
+                        items,
+                        cooking_times,
+                        cooking_total_times,
+                    },
+                    "minecraft:campfire" | "minecraft:soul_campfire",
+                ) => {
+                    // `CampfireBlockEntity.load` : `Items` (4 slots),
+                    // `CookingTimes`/`CookingTotalTimes` (tableaux d'Int). Le
+                    // blockstate `lit` est la source de vérité (non sauvé dans
+                    // le NBT).
+                    let lit = self
+                        .world
+                        .lock()
+                        .ok()
+                        .and_then(|world| {
+                            let state = world.get_state_world(pos.0, pos.1, pos.2);
+                            crate::world::block::property(state, "lit")
+                                .map(|v| v == "true")
+                        })
+                        .unwrap_or(true);
+                    let mut state = CampfireState::new(lit);
+                    fill_slots(&mut state.slots, items);
+                    for (index, value) in cooking_times.iter().take(4).enumerate() {
+                        state.cooking_progress[index] = *value;
+                    }
+                    for (index, value) in cooking_total_times.iter().take(4).enumerate() {
+                        state.cooking_time[index] = *value;
+                    }
+                    crate::container::store_block_entity_meta(
+                        pos,
+                        slot_metas(state.slots.len(), items),
+                    );
+                    BlockEntity::Campfire(state)
                 }
                 (
                     JavaBeKind::ChiseledBookShelf {
@@ -6646,4 +7040,323 @@ mod tests {
         crate::container::clear_all_block_entity_meta();
         block_entity::clear_registry();
     }
+    /// Feu de camp Java (`minecraft:campfire`) : import des 4 slots et des
+    /// tableaux `CookingTimes`/`CookingTotalTimes`, export Anvil fidèle
+    /// (`IntArray`, `Items`, champs inconnus conservés).
+    #[test]
+    fn campfire_java_import_export_fidele() {
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        let mut app = test_app();
+        let key = (10, 70, 12);
+        let item = |slot: i8, id: &str, count: i8| {
+            Tag::Compound(vec![
+                ("Slot".to_string(), Tag::Byte(slot)),
+                ("id".to_string(), Tag::String(id.to_string())),
+                ("Count".to_string(), Tag::Byte(count)),
+            ])
+        };
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:campfire".into())),
+            ("x".to_string(), Tag::Int(10)),
+            ("y".to_string(), Tag::Int(6)),
+            ("z".to_string(), Tag::Int(12)),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![item(0, "minecraft:beef", 2)],
+                },
+            ),
+            ("CookingTimes".to_string(), Tag::IntArray(vec![15, 0, 0, 0])),
+            (
+                "CookingTotalTimes".to_string(),
+                Tag::IntArray(vec![600, 0, 0, 0]),
+            ),
+            ("UnknownKeep".to_string(), Tag::String("ok".into())),
+        ]);
+        let parsed =
+            crate::world::java_block_entities::parse_block_entity(&raw).expect("campfire");
+        app.java_block_entity_raw = std::iter::once((key, raw.clone())).collect();
+        app.import_java_block_entities(&[parsed]);
+
+        let beef = crate::minecraft_data::item_id_by_name("beef")
+            .and_then(|id| u16::try_from(id).ok())
+            .expect("beef");
+        let mut state = match block_entity::get(key) {
+            Some(BlockEntity::Campfire(state)) => {
+                assert_eq!(state.slots[0].id, beef);
+                assert_eq!(state.slots[0].count, 2);
+                assert_eq!(state.cooking_progress, [15, 0, 0, 0]);
+                assert_eq!(state.cooking_time, [600, 0, 0, 0]);
+                state
+            }
+            other => panic!("feu de camp attendu, obtenu {other:?}"),
+        };
+        state.cooking_progress[0] = 120;
+        state.slots[0].count = 5;
+        block_entity::store(key, BlockEntity::Campfire(state));
+
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.is_empty());
+        let edit = edits
+            .iter()
+            .find(|e| e.x == 10 && e.y == 6 && e.z == 12)
+            .expect("feu de camp exporté");
+        assert_eq!(
+            edit.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:campfire")
+        );
+        assert_eq!(
+            edit.nbt.get("CookingTimes"),
+            Some(&Tag::IntArray(vec![120, 0, 0, 0])),
+            "CookingTimes en IntArray (putIntArray Vanilla)"
+        );
+        assert_eq!(
+            edit.nbt.get("CookingTotalTimes"),
+            Some(&Tag::IntArray(vec![600, 0, 0, 0]))
+        );
+        assert_eq!(
+            edit.nbt.get("UnknownKeep").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let items = edit.nbt.get("Items").and_then(Tag::as_list).expect("Items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get("Slot"), Some(&Tag::Byte(0)));
+        assert_eq!(
+            items[0].get("id").and_then(Tag::as_str),
+            Some("minecraft:beef")
+        );
+        assert_eq!(items[0].get("Count"), Some(&Tag::Byte(5)));
+
+        // Bloc remplacé : le feu de camp importé est retiré.
+        {
+            use crate::world::chunk::Chunk;
+            let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+            let mut world = app.world.lock().unwrap();
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(std::sync::Mutex::new(Chunk::new(0, 0))),
+            );
+            world.set_block_world(10, 70, 12, stone);
+        }
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.iter().any(|r| r.x == 10 && r.y == 6 && r.z == 12));
+        assert!(!edits.iter().any(|e| e.x == 10 && e.y == 6 && e.z == 12));
+        block_entity::clear_registry();
+    }
+
+    /// Alambic Java (`minecraft:brewing_stand`) : import des fioles via
+    /// `Item.tag.Potion`, ingrédient, carburant, `BrewTime`/`Fuel` ; export
+    /// `BrewingStandBlockEntity.saveAdditional` fidèle avec champs inconnus,
+    /// tag d'item inconnu et retrait quand le bloc est remplacé.
+    #[test]
+    fn brewing_stand_java_import_export_fidele() {
+        use crate::container::brewing::{
+            state_at, store_state, BrewedPotion, PotionForm, PotionKind, PotionVariant,
+        };
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        let mut app = test_app();
+        let key = (14, 70, 12);
+
+        let potion_item = |slot: i8, id: &str, potion: &str, extra_unknown: bool| {
+            let mut tag = Tag::Compound(vec![(
+                "Potion".to_string(),
+                Tag::String(format!("minecraft:{potion}")),
+            )]);
+            if extra_unknown {
+                tag.set("CustomDrug", Tag::String("keep".into()));
+            }
+            Tag::Compound(vec![
+                ("Slot".to_string(), Tag::Byte(slot)),
+                ("id".to_string(), Tag::String(id.to_string())),
+                ("Count".to_string(), Tag::Byte(1)),
+                ("tag".to_string(), tag),
+            ])
+        };
+        let simple_item = |slot: i8, id: &str, count: i8| {
+            Tag::Compound(vec![
+                ("Slot".to_string(), Tag::Byte(slot)),
+                ("id".to_string(), Tag::String(id.to_string())),
+                ("Count".to_string(), Tag::Byte(count)),
+            ])
+        };
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:brewing_stand".into()),
+            ),
+            ("x".to_string(), Tag::Int(14)),
+            ("y".to_string(), Tag::Int(6)),
+            ("z".to_string(), Tag::Int(12)),
+            ("BrewTime".to_string(), Tag::Short(321)),
+            ("Fuel".to_string(), Tag::Byte(12)),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        potion_item(0, "minecraft:potion", "strong_swiftness", true),
+                        potion_item(1, "minecraft:splash_potion", "long_poison", false),
+                        potion_item(2, "minecraft:lingering_potion", "water", false),
+                        simple_item(3, "minecraft:nether_wart", 2),
+                        simple_item(4, "minecraft:blaze_powder", 3),
+                    ],
+                },
+            ),
+            ("UnknownKeep".to_string(), Tag::String("ok".into())),
+        ]);
+        let parsed = crate::world::java_block_entities::parse_block_entity(&raw)
+            .expect("brewing_stand");
+        app.java_block_entity_raw = std::iter::once((key, raw.clone())).collect();
+        app.import_java_block_entities(&[parsed]);
+
+        let mut state = state_at(key).expect("état d'alambic importé");
+        assert_eq!(state.brew_time, 321);
+        assert_eq!(state.fuel_uses, 12);
+        assert_eq!(
+            state.bottle(0),
+            Some(BrewedPotion {
+                kind: PotionKind::Swiftness,
+                variant: PotionVariant::Strong,
+                form: PotionForm::Drink,
+            })
+        );
+        assert_eq!(
+            state.bottle(1),
+            Some(BrewedPotion {
+                kind: PotionKind::Poison,
+                variant: PotionVariant::Long,
+                form: PotionForm::Splash,
+            })
+        );
+        assert_eq!(
+            state.bottle(2),
+            Some(BrewedPotion {
+                kind: PotionKind::Water,
+                variant: PotionVariant::Normal,
+                form: PotionForm::Lingering,
+            })
+        );
+        assert_eq!(
+            state.ingredient.count,
+            2,
+            "ingrédient nether_wart importé"
+        );
+        assert_eq!(state.fuel.count, 3, "carburant blaze_powder importé");
+
+        // Modification moteur : progression, carburant, fiole 1 changée,
+        // ingrédient consommé.
+        state.brew_time = 77;
+        state.fuel_uses = 3;
+        state.ingredient.count = 1;
+        state.set_bottle(
+            1,
+            Some(BrewedPotion {
+                kind: PotionKind::Slowness,
+                variant: PotionVariant::Strong,
+                form: PotionForm::Splash,
+            }),
+        );
+        store_state(key, state);
+
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.is_empty());
+        let edit = edits
+            .iter()
+            .find(|e| e.x == 14 && e.y == 6 && e.z == 12)
+            .expect("alambic exporté");
+        assert_eq!(
+            edit.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:brewing_stand")
+        );
+        assert_eq!(edit.nbt.get("BrewTime"), Some(&Tag::Short(77)));
+        assert_eq!(edit.nbt.get("Fuel"), Some(&Tag::Byte(3)));
+        assert_eq!(
+            edit.nbt.get("UnknownKeep").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let items = edit.nbt.get("Items").and_then(Tag::as_list).expect("Items");
+        assert_eq!(items.len(), 5, "3 fioles + ingrédient + carburant");
+        let by_slot = |slot: i8| {
+            items
+                .iter()
+                .find(|item| item.get("Slot") == Some(&Tag::Byte(slot)))
+                .unwrap_or_else(|| panic!("slot {slot} absent"))
+        };
+        let bottle0 = by_slot(0);
+        assert_eq!(
+            bottle0.get("id").and_then(Tag::as_str),
+            Some("minecraft:potion")
+        );
+        assert_eq!(
+            bottle0
+                .get("tag")
+                .and_then(|t| t.get("Potion"))
+                .and_then(Tag::as_str),
+            Some("minecraft:strong_swiftness")
+        );
+        assert_eq!(
+            bottle0
+                .get("tag")
+                .and_then(|t| t.get("CustomDrug"))
+                .and_then(Tag::as_str),
+            Some("keep"),
+            "champ d'item inconnu conservé pour la fiole inchangée"
+        );
+        let bottle1 = by_slot(1);
+        assert_eq!(
+            bottle1.get("id").and_then(Tag::as_str),
+            Some("minecraft:splash_potion")
+        );
+        assert_eq!(
+            bottle1
+                .get("tag")
+                .and_then(|t| t.get("Potion"))
+                .and_then(Tag::as_str),
+            Some("minecraft:strong_slowness")
+        );
+        assert_eq!(
+            by_slot(2)
+                .get("tag")
+                .and_then(|t| t.get("Potion"))
+                .and_then(Tag::as_str),
+            Some("minecraft:water")
+        );
+        let ingredient = by_slot(3);
+        assert_eq!(
+            ingredient.get("id").and_then(Tag::as_str),
+            Some("minecraft:nether_wart")
+        );
+        assert_eq!(ingredient.get("Count"), Some(&Tag::Byte(1)));
+        let fuel = by_slot(4);
+        assert_eq!(
+            fuel.get("id").and_then(Tag::as_str),
+            Some("minecraft:blaze_powder")
+        );
+        assert_eq!(fuel.get("Count"), Some(&Tag::Byte(3)));
+
+        // Bloc remplacé : l'alambic importé est retiré, plus d'édition.
+        {
+            use crate::world::chunk::Chunk;
+            let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+            let mut world = app.world.lock().unwrap();
+            world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(std::sync::Mutex::new(Chunk::new(0, 0))),
+            );
+            world.set_block_world(14, 70, 12, stone);
+        }
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.iter().any(|r| r.x == 14 && r.y == 6 && r.z == 12));
+        assert!(!edits.iter().any(|e| {
+            e.x == 14
+                && e.y == 6
+                && e.z == 12
+                && e.nbt.get("id").and_then(Tag::as_str) == Some("minecraft:brewing_stand")
+        }));
+        block_entity::clear_registry();
+    }
+
 }

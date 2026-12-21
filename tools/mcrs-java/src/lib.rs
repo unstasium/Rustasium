@@ -37,6 +37,14 @@ pub struct WorldInfo {
     pub data_version: i32,
     pub seed: Option<i64>,
     pub game_mode: Option<i32>,
+    /// `Data.hardcore` (monde hardcore).
+    pub hardcore: bool,
+    /// `Data.Difficulty` (0 = peaceful, 1 = easy, 2 = normal, 3 = hard).
+    pub difficulty: Option<i32>,
+    /// `Data.allowCommands` (`LevelSettings.allowCommands`).
+    pub allow_commands: Option<bool>,
+    /// `SpawnX`/`SpawnY`/`SpawnZ` du monde (`None` si absents).
+    pub spawn: Option<(i32, i32, i32)>,
     /// Dimensions déclarées dans `WorldGenSettings.dimensions`.
     pub dimensions: Vec<String>,
     /// Dossiers de régions présents, avec leur nombre de fichiers `.mca`.
@@ -50,6 +58,18 @@ impl WorldInfo {
             Some(1) => "creative",
             Some(2) => "adventure",
             Some(3) => "spectator",
+            Some(_) => "unknown",
+            None => "unknown",
+        }
+    }
+
+    /// Nom du niveau de difficulté Vanilla (`Difficulty.getKey`).
+    pub fn difficulty_name(&self) -> &'static str {
+        match self.difficulty {
+            Some(0) => "peaceful",
+            Some(1) => "easy",
+            Some(2) => "normal",
+            Some(3) => "hard",
             Some(_) => "unknown",
             None => "unknown",
         }
@@ -76,6 +96,28 @@ impl WorldInfo {
                 self.game_mode_name()
             )),
             None => out.push_str("Game mode       : ?\n"),
+        }
+        out.push_str(&format!(
+            "Hardcore        : {}\n",
+            if self.hardcore { "true" } else { "false" }
+        ));
+        match self.difficulty {
+            Some(level) => out.push_str(&format!(
+                "Difficulty      : {level} ({})\n",
+                self.difficulty_name()
+            )),
+            None => out.push_str("Difficulty      : ?\n"),
+        }
+        match self.allow_commands {
+            Some(allowed) => out.push_str(&format!(
+                "Allow commands  : {}\n",
+                if allowed { "true" } else { "false" }
+            )),
+            None => out.push_str("Allow commands  : ?\n"),
+        }
+        match self.spawn {
+            Some((x, y, z)) => out.push_str(&format!("Spawn           : {x}, {y}, {z}\n")),
+            None => out.push_str("Spawn           : ?\n"),
         }
 
         out.push_str("Dimensions      :\n");
@@ -141,6 +183,10 @@ pub fn inspect_world(dir: impl AsRef<Path>) -> Result<WorldInfo, String> {
         data_version: meta.data_version,
         seed: meta.seed,
         game_mode: meta.game_mode,
+        hardcore: meta.hardcore,
+        difficulty: meta.difficulty,
+        allow_commands: meta.allow_commands,
+        spawn: meta.spawn,
         dimensions,
         regions,
     })
@@ -769,6 +815,10 @@ struct LevelMeta {
     data_version: i32,
     seed: Option<i64>,
     game_mode: Option<i32>,
+    hardcore: bool,
+    difficulty: Option<i32>,
+    allow_commands: Option<bool>,
+    spawn: Option<(i32, i32, i32)>,
 }
 
 fn level_data(root: &Root) -> &Tag {
@@ -822,12 +872,35 @@ fn level_meta(root: &Root) -> Result<LevelMeta, String> {
         .or_else(|| data.get("RandomSeed").and_then(tag_i64));
 
     let game_mode = data.get("GameType").and_then(tag_i32);
+    let hardcore = data
+        .get("hardcore")
+        .and_then(|tag| tag_i32(tag))
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    let difficulty = data.get("Difficulty").and_then(tag_i32);
+    let allow_commands = data
+        .get("allowCommands")
+        .or_else(|| data.get("allow_commands"))
+        .and_then(|tag| tag_i32(tag))
+        .map(|v| v != 0);
+    let spawn = match (
+        data.get("SpawnX").and_then(tag_i32),
+        data.get("SpawnY").and_then(tag_i32),
+        data.get("SpawnZ").and_then(tag_i32),
+    ) {
+        (Some(x), Some(y), Some(z)) => Some((x, y, z)),
+        _ => None,
+    };
 
     Ok(LevelMeta {
         name,
         data_version,
         seed,
         game_mode,
+        hardcore,
+        difficulty,
+        allow_commands,
+        spawn,
     })
 }
 
