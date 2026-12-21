@@ -42,6 +42,23 @@ jobs:
         run: ./scripts/package/package.sh --no-sounds --no-mojang-assets --version "${{ steps.version.outputs.version }}"
       - name: Paquet Debian
         run: ./scripts/package/build_deb.sh --skip-build --no-mojang-assets --version "${{ steps.version.outputs.version }}"
+      # Portabilité CPU : refuse AVX-512 (registres zmm) qui provoque SIGILL
+      # (« Instruction non permise ») sur les CPU sans AVX-512 (ex. Zen 3).
+      - name: Vérifier l'absence d'instructions AVX-512 (binaires portables)
+        run: |
+          set -euo pipefail
+          for bin in \
+            target/release/minecraft_rs \
+            launcher/target/release/launcher \
+            launcher/target/release/launcher-ui \
+            tools/mcrs-java/target/release/mcrs-java; do
+            test -f "$bin" || { echo "binaire absent : $bin" >&2; exit 1; }
+            if objdump -d "$bin" | grep -q zmm; then
+              echo "AVX-512 (registre zmm) détecté dans $bin — binaire non portable" >&2
+              exit 1
+            fi
+            echo "ok (aucun zmm) : $bin"
+          done
       # Optionnel : appimagetool est téléchargé si absent. Un échec (réseau,
       # outil indisponible) ne bloque pas la release des autres formats.
       - name: AppImage (optionnel)
