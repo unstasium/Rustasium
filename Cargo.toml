@@ -14,8 +14,13 @@ wgpu = "0.20"
 winit = "0.30"
 bytemuck = { version = "1.15", features = ["derive"] }
 tokio = { version = "1.38", features = ["full"] }
-image = "0.25"
-zip = "0.6"
+# Formats strictement nécessaires (sans avif/exr : rav1e/pulp embarquent du
+# SIMD AVX-512 à dispatch runtime qui fait échouer la garde zmm de la CI).
+# NB : `crc32fast` est épinglé à 1.4.2 dans Cargo.lock (1.5.x embarque
+# calculate_avx512, même si le dispatch est sûr au runtime).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# Deflate/Stored uniquement (pas de zstd/bzip2/aes/time).
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dirs = "5.0"

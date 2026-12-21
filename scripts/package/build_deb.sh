@@ -336,7 +336,7 @@ Priority: optional
 Architecture: $DEB_ARCH
 Installed-Size: $INSTALLED_SIZE
 Maintainer: Eliott <eliott@localhost>
-Depends: libasound2 | libasound2t64, libx11-6, libxi6, libxcursor1, libxrandr2,
+Depends: libasound2 | libasound2t64, zlib1g, libx11-6, libxi6, libxcursor1, libxrandr2,
  libxinerama1, libwayland-client0, libxkbcommon0, libvulkan1, libgl1, libegl1
 Recommends: mesa-vulkan-drivers
 Description: Client Minecraft Java 1.20.1 en Rust

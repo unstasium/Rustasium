@@ -33,7 +33,9 @@ md-5 = "0.10"
 hex = "0.4"
 
 # --- Archives ---
-zip = { version = "2", default-features = false, features = ["deflate"] }
+# `deflate-zlib` (flate2 via zlib) au lieu de `deflate` qui tire zopfli ->
+# crc32fast 1.5.x avec du code AVX-512 (dispatch runtime) qui casse la garde zmm.
+zip = { version = "2", default-features = false, features = ["deflate-zlib"] }
 
 # --- Divers ---
 dirs = "6"

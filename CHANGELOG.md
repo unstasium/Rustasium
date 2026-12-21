@@ -32,6 +32,13 @@
   `SIGILL` « Instruction non permise » sur les CPU sans AVX-512, ex. Ryzen
   Zen 3) mais `target-cpu=x86-64-v3` (AVX2/FMA/BMI2, compatible Zen 3 et
   x86_64 depuis ~2013), restreint à la cible Linux x86_64.
+- **Dépendances sans AVX-512** : `image` restreint à `png`/`jpeg`/`webp`
+  (sans les features par défaut `avif`/`exr`, qui tiraient `rav1e`/`pulp` et
+  du SIMD AVX-512 à dispatch runtime), `zip` à `deflate` uniquement (moteur)
+  et `deflate-zlib` pour le launcher (sans `zopfli`), `crc32fast` épinglé à
+  1.4.2 (1.5.x embarque `calculate_avx512`) ; `zlib1g` ajouté aux `Depends`
+  du `.deb` et `zlib1g-dev` aux workflows ; garde CI : le job Linux échoue si
+  `objdump -d` détecte un registre `zmm` dans un binaire produit.
 
 ## [0.2.0] - 2026-12-21
 
