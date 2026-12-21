@@ -85,6 +85,9 @@ jobs:
             dist/*.AppImage
 
   flatpak:
+    # Désactivé pour accélérer la release (Linux x86_64 uniquement).
+    # Réactiver : supprimer la ligne `if` ci-dessous.
+    if: ${{ false }}
     runs-on: ubuntu-24.04
     continue-on-error: true
     timeout-minutes: 90
@@ -123,6 +126,9 @@ jobs:
           path: dist/*.flatpak
 
   windows:
+    # Désactivé pour accélérer la release (Linux x86_64 uniquement).
+    # Réactiver : supprimer la ligne `if` ci-dessous.
+    if: ${{ false }}
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -153,6 +159,9 @@ jobs:
           path: dist/*.zip
 
   macos:
+    # Désactivé pour accélérer la release (Linux x86_64 uniquement).
+    # Réactiver : supprimer la ligne `if` ci-dessous.
+    if: ${{ false }}
     # Les runners macOS ne sont pas toujours disponibles sur ce dépôt :
     # un échec ne doit pas bloquer la publication Linux/Windows.
     continue-on-error: true
@@ -198,15 +207,13 @@ jobs:
           path: dist/*.dmg
 
   release:
-    # Publie dès que Linux/Windows sont verts. Le job Flatpak a
-    # `continue-on-error` et macOS aussi (runners indisponibles) : leurs échecs
-    # ne doivent pas bloquer la release.
+    # Publie dès que Linux est vert (Windows/macOS/Flatpak sont désactivés
+    # ci-dessus ; leurs jobs sont « skipped » et ne bloquent pas la release).
     if: >-
       always() && startsWith(github.ref, 'refs/tags/v') &&
-      needs.linux.result == 'success' &&
-      needs.windows.result == 'success'
+      needs.linux.result == 'success'
     needs: [linux, flatpak, windows, macos]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
