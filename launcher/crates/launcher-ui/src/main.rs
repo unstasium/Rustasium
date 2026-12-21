@@ -17,7 +17,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([900.0, 640.0])
         .with_min_inner_size([720.0, 500.0])
-        .with_title("Prism Launcher");
+        .with_title("Rustasium Launcher");
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -26,7 +26,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Prism Launcher",
+        "Rustasium Launcher",
         options,
         Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, dir_override)))),
     )

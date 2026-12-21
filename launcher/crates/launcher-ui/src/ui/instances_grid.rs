@@ -129,10 +129,16 @@ impl LauncherApp {
                             for summary in row {
                                 let is_selected =
                                     selected.as_deref() == Some(summary.id.as_str());
-                                let icon = summary
+                                let custom_icon = summary
                                     .icon_path
                                     .as_deref()
                                     .and_then(|path| self.icon_texture(&ctx, path));
+                                let logo_tex = if custom_icon.is_none() {
+                                    self.logo.clone()
+                                } else {
+                                    None
+                                };
+                                let icon = custom_icon.as_ref().or(logo_tex.as_ref());
                                 let running = active
                                     && (self.pending_launch_id.as_deref()
                                         == Some(summary.id.as_str())
@@ -141,7 +147,7 @@ impl LauncherApp {
                                     ui,
                                     summary,
                                     is_selected,
-                                    icon.as_ref(),
+                                    icon,
                                     running,
                                 );
                                 let response = response.on_hover_text(tile_tooltip(summary, &tr));
@@ -168,7 +174,7 @@ impl LauncherApp {
                                             egui::vec2(28.0, 28.0),
                                         );
                                         ui.allocate_space(egui::vec2(28.0, 28.0));
-                                        paint_instance_icon(ui.painter(), r, &summary.name, icon.as_ref(), false);
+                                        paint_instance_icon(ui.painter(), r, &summary.name, icon, false);
                                         ui.vertical(|ui| {
                                             ui.label(RichText::new(&summary.name).strong().size(12.5));
                                             ui.label(RichText::new(summary.subtitle()).small().color(MUTED));

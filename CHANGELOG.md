@@ -210,6 +210,12 @@
   tri par nom/dernier lancement/temps de jeu, temps de jeu et dernière
   session persistés, `MCRS_LAUNCHER_DIR` transmis au moteur et panorama
   d'abord téléchargé dans les assets ; tests workspace launcher verts.
+- **Launcher Rustasium dans la coque Prism** : logo Rustasium intégré
+  (icône de fenêtre, barre d'outils cliquable vers À propos, icône par défaut
+  des instances, dialogue Nouvelle instance et À propos) et palette cuivrée/
+  slate Rustasium (`#101216`, `#171a20`, `#1f242c`, `#2a313c`, accent
+  `#e0863c`/`#f29b50`, états succès/avertissement/erreur) appliquée à tous
+  les panneaux, menus, fenêtres et contrôles de la reproduction Prism 1:1.
 
 ### Distribution / licence
 - **Les assets Mojang ne sont plus suivis par git** : `/assets/` est ajouté au

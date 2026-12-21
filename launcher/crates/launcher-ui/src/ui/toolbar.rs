@@ -25,6 +25,18 @@ impl LauncherApp {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
 
+            // Icône Rustasium : ouvre « À propos de Rustasium ».
+            if let Some(logo) = self.logo.clone() {
+                let resp = logo_button(ui, &logo, 24.0)
+                    .on_hover_text(format!("Rustasium Launcher v{}", env!("CARGO_PKG_VERSION")));
+                if resp.clicked() {
+                    open_about = true;
+                }
+                ui.add_space(3.0);
+                ui.separator();
+                ui.add_space(3.0);
+            }
+
             if prism_icons::tool_button(
                 ui,
                 Icon::New,
@@ -287,4 +299,29 @@ impl LauncherApp {
         }
         let _ = ACCENT;
     }
+}
+
+/// Bouton image du logo Rustasium dans la barre d'outils.
+fn logo_button(ui: &mut egui::Ui, texture: &egui::TextureHandle, size: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(size + 4.0, 26.0),
+        egui::Sense::click(),
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(
+            rect,
+            egui::CornerRadius::same(5),
+            crate::ui::SURFACE_HOVER,
+        );
+    }
+    let img_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(size, size));
+    painter.image(
+        texture.id(),
+        img_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        egui::Color32::WHITE,
+    );
+    response
 }

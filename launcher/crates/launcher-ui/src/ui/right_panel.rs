@@ -25,10 +25,16 @@ impl LauncherApp {
 
         ui.add_space(4.0);
         // Grande icône cliquable (80 px) + nom centré modifiable.
-        let icon = summary
+        let custom_icon = summary
             .as_ref()
             .and_then(|s| s.icon_path.as_deref())
             .and_then(|path| self.icon_texture(&ctx, path));
+        let logo_tex = if custom_icon.is_none() {
+            self.logo.clone()
+        } else {
+            None
+        };
+        let icon = custom_icon.as_ref().or(logo_tex.as_ref());
         let icon_name = summary.as_ref().map(|s| s.name.as_str()).unwrap_or("?");
         let (icon_rect, icon_resp) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().max(80.0), 84.0),
@@ -45,7 +51,7 @@ impl LauncherApp {
                 Color32::TRANSPARENT
             },
         );
-        paint_icon(ui, rect, icon_name, icon.as_ref());
+        paint_icon(ui, rect, icon_name, icon);
         let icon_resp = icon_resp
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(tr.t("prism_change_icon"));

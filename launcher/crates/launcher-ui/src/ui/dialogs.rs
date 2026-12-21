@@ -38,6 +38,7 @@ impl LauncherApp {
         let mut new_tab = tab;
         let name_hint = form.suggested_name();
         let mut name_response = None;
+        let logo_tex = self.logo.clone();
 
         egui::Window::new(tr.t("prism_new_instance"))
             .id(egui::Id::new("prism-new-instance"))
@@ -58,7 +59,19 @@ impl LauncherApp {
                         egui::vec2(84.0, 84.0),
                         egui::Sense::hover(),
                     );
-                    paint_default_instance_icon(ui.painter(), icon_rect.shrink(4.0));
+                    if let Some(logo) = &logo_tex {
+                        ui.painter().image(
+                            logo.id(),
+                            icon_rect.shrink(4.0),
+                            egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            ),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        paint_default_instance_icon(ui.painter(), icon_rect.shrink(4.0));
+                    }
                     ui.add_space(8.0);
                     egui::Grid::new("new-instance-header")
                         .num_columns(2)
@@ -710,11 +723,27 @@ impl LauncherApp {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Prism Launcher").size(26.0).strong().color(ACCENT));
+                    if let Some(logo) = &self.logo {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(104.0, 104.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().image(
+                            logo.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Rustasium Launcher").size(26.0).strong().color(ACCENT));
                     ui.label(
-                        RichText::new(format!("Version 12.0.0 · interface Rust {}", env!("CARGO_PKG_VERSION")))
-                            .small()
-                            .color(MUTED),
+                        RichText::new(format!(
+                            "Version {} · coque Prism Launcher 1:1",
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .small()
+                        .color(MUTED),
                     );
                 });
                 ui.add_space(10.0);
@@ -723,7 +752,7 @@ impl LauncherApp {
                 ui.label(tr.t("prism_about_body"));
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Développé par les contributeurs de Prism Launcher (fork de MultiMC).")
+                    RichText::new("Interface inspirée de Prism Launcher (fork de MultiMC).")
                         .small()
                         .color(MUTED),
                 );

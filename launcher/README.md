@@ -32,8 +32,10 @@ La coque graphique reproduit désormais Prism Launcher 12 :
   barre d'outils d'instance verticale (icône 80 px, nom, Lancer, Forcer la
   fermeture, Modifier, Changer de groupe, Dossier, Exporter, Copier,
   Supprimer, Créer un raccourci) ; barre d'actualités et barre d'état avec le
-  temps de jeu total. Palette sombre Prism (`#313131`, `#222222`, surbrillance
-  `#96db59`) et icônes vectorielles intégrées.
+  temps de jeu total. Identité **Rustasium** : logo intégré (icône de fenêtre,
+  barre d'outils, icône d'instance par défaut, Nouvelle instance, À propos) et
+  palette cuivrée/slate (`#101216`, `#171a20`, `#1f242c`, `#2a313c`, accent
+  `#e0863c`/`#f29b50`) avec icônes vectorielles intégrées.
 - **Fenêtre d'édition (`InstanceWindow`)** : navigation verticale façon
   `PageContainer` (Journal, Version, Pack géré, Mods, Packs de ressources,
   Packs de shaders, Notes, Mondes, Serveurs, Captures d'écran, Options du jeu,
