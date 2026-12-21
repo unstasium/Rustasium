@@ -24,6 +24,12 @@
 //     **directement en blocs/tick** (0.23 → 4.6 m/s pour le zombie). Choix
 //     documenté : le moteur n'a pas le couple accélération/friction de
 //     `LivingEntity.travel`, et cette valeur reproduit la vitesse perçue en jeu ;
+//   - la vitesse de vol (`Attributes.FLYING_SPEED`, `Attributes.java:11`,
+//     défaut 0.4) : surchargée par `Bee` (0.6, Bee.java:526) et `Wither`
+//     (0.6, WitherBoss.java:462), `Parrot` déclare 0.4 (Parrot.java:162) ;
+//     `Bat`, `Ghast`, `Phantom` et `Vex` gardent le défaut 0.4. Elle est lue
+//     par `FlyingMoveControl` quand le mob n'est pas au sol
+//     (`speedModifier × FLYING_SPEED`), `MOVEMENT_SPEED` étant utilisé au sol ;
 //   - les points de vie maximaux (attribut `MAX_HEALTH`) ;
 //   - l'XP de `getExperienceReward()` (bornes `(min, max)` : les animaux
 //     rendent `1 + rand(3)` ; les valeurs bébé/spéciales sont documentées) ;
@@ -307,7 +313,7 @@ impl MobKind {
                 category: MobCategory::Axolotls,
                 model: ModelKind::Axolotl,
             },
-            // Bat : MAX_HEALTH 6 = world/entity/ambient/Bat.java:89 ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7) ; XP Mob.java:284 (xpReward = 0) ; EntityType.java:173 (dimensions, catégorie).
+            // Bat : MAX_HEALTH 6 = world/entity/ambient/Bat.java:89 ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7), FLYING_SPEED = Attributes.java:11 (défaut 0.4, non surchargé Bat.java:88-90) ; XP Mob.java:284 (xpReward = 0) ; EntityType.java:173 (dimensions, catégorie).
             MobKind::Bat => MobInfo {
                 name: "minecraft:bat",
                 display: "Bat",
@@ -319,7 +325,7 @@ impl MobKind {
                 category: MobCategory::Ambient,
                 model: ModelKind::Bat,
             },
-            // Bee : MAX_HEALTH 10 = world/entity/animal/Bee.java:526 ; MOVEMENT_SPEED 0.3 = world/entity/animal/Bee.java:526 ; XP Animal.java:119 / WaterAnimal.java:39 (1 + rand(3)) ; EntityType.java:174 (dimensions, catégorie).
+            // Bee : MAX_HEALTH 10 = world/entity/animal/Bee.java:526 ; FLYING_SPEED 0.6 = Bee.java:526 ; MOVEMENT_SPEED 0.3 = Bee.java:526 ; XP Animal.java:119 / WaterAnimal.java:39 (1 + rand(3)) ; EntityType.java:174 (dimensions, catégorie).
             MobKind::Bee => MobInfo {
                 name: "minecraft:bee",
                 display: "Bee",
@@ -547,7 +553,7 @@ impl MobKind {
                 category: MobCategory::Creature,
                 model: ModelKind::Frog,
             },
-            // Ghast : MAX_HEALTH 10 = world/entity/monster/Ghast.java:93 ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7) ; XP Monster.java:32 ; EntityType.java:209 (dimensions, catégorie).
+            // Ghast : MAX_HEALTH 10 = world/entity/monster/Ghast.java:93 ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7), FLYING_SPEED = Attributes.java:11 (défaut 0.4, non surchargé Ghast.java:92-94) ; XP Monster.java:32 ; EntityType.java:209 (dimensions, catégorie).
             MobKind::Ghast => MobInfo {
                 name: "minecraft:ghast",
                 display: "Ghast",
@@ -739,7 +745,7 @@ impl MobKind {
                 category: MobCategory::Creature,
                 model: ModelKind::Panda,
             },
-            // Parrot : MAX_HEALTH 6 = world/entity/animal/Parrot.java:162 ; MOVEMENT_SPEED 0.2 = world/entity/animal/Parrot.java:162 ; XP Animal.java:119 / WaterAnimal.java:39 (1 + rand(3)) ; EntityType.java:238 (dimensions, catégorie).
+            // Parrot : MAX_HEALTH 6 = world/entity/animal/Parrot.java:162 ; FLYING_SPEED 0.4 = Parrot.java:162 ; MOVEMENT_SPEED 0.2 = Parrot.java:162 ; XP Animal.java:119 / WaterAnimal.java:39 (1 + rand(3)) ; EntityType.java:238 (dimensions, catégorie).
             MobKind::Parrot => MobInfo {
                 name: "minecraft:parrot",
                 display: "Parrot",
@@ -751,7 +757,7 @@ impl MobKind {
                 category: MobCategory::Creature,
                 model: ModelKind::Parrot,
             },
-            // Phantom : MAX_HEALTH = Attributes.java:7 (défaut 20) ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7) ; XP Monster.java:32 ; EntityType.java:239 (dimensions, catégorie).
+            // Phantom : MAX_HEALTH = Attributes.java:7 (défaut 20) ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7), FLYING_SPEED = Attributes.java:11 (défaut 0.4, non surchargé) ; XP Monster.java:32 ; EntityType.java:239 (dimensions, catégorie).
             MobKind::Phantom => MobInfo {
                 name: "minecraft:phantom",
                 display: "Phantom",
@@ -1063,7 +1069,7 @@ impl MobKind {
                 category: MobCategory::Creature,
                 model: ModelKind::Turtle,
             },
-            // Vex : MAX_HEALTH 14 = world/entity/monster/Vex.java:102 ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7) ; XP Vex.java:61 ; EntityType.java:275 (dimensions, catégorie).
+            // Vex : MAX_HEALTH 14 = world/entity/monster/Vex.java:102 ; MOVEMENT_SPEED = Attributes.java:10 (défaut 0.7), FLYING_SPEED = Attributes.java:11 (défaut 0.4, non surchargé Vex.java:101-103) ; XP Vex.java:61 ; EntityType.java:275 (dimensions, catégorie).
             MobKind::Vex => MobInfo {
                 name: "minecraft:vex",
                 display: "Vex",
@@ -1135,7 +1141,7 @@ impl MobKind {
                 category: MobCategory::Monster,
                 model: ModelKind::Witch,
             },
-            // Wither : MAX_HEALTH 300 = world/entity/boss/wither/WitherBoss.java:462 ; MOVEMENT_SPEED 0.6 = world/entity/boss/wither/WitherBoss.java:462 ; XP WitherBoss.java:81 ; EntityType.java:281 (dimensions, catégorie).
+            // Wither : MAX_HEALTH 300 = world/entity/boss/wither/WitherBoss.java:462 ; FLYING_SPEED 0.6 = WitherBoss.java:462 ; MOVEMENT_SPEED 0.6 = WitherBoss.java:462 ; XP WitherBoss.java:81 ; EntityType.java:281 (dimensions, catégorie).
             MobKind::Wither => MobInfo {
                 name: "minecraft:wither",
                 display: "Wither",
@@ -1358,6 +1364,23 @@ impl MobKind {
     /// Vitesse de déplacement en blocs/tick (cf. doc de module).
     pub fn speed(self) -> f32 {
         self.info().speed
+    }
+
+    /// `Attributes.FLYING_SPEED` (attribut `generic.flying_speed`,
+    /// `Attributes.java:11` : défaut 0.4) — utilisé par `FlyingMoveControl`
+    /// hors du sol (`speedModifier × FLYING_SPEED`).
+    ///
+    /// Surcharges relevées dans `createAttributes` :
+    ///   - `Bee` : 0.6 (`Bee.java:526`) ;
+    ///   - `WitherBoss` : 0.6 (`WitherBoss.java:462`) ;
+    ///   - `Parrot` : 0.4 (`Parrot.java:162`, identique au défaut) ;
+    ///   - `Bat`, `Ghast`, `Phantom`, `Vex` ne surchargent pas l'attribut
+    ///     (`createAttributes` sans `FLYING_SPEED`) → défaut 0.4.
+    pub fn flying_speed(self) -> f32 {
+        match self {
+            MobKind::Bee | MobKind::Wither => 0.6,
+            _ => 0.4,
+        }
     }
 
     pub fn max_health(self) -> f32 {

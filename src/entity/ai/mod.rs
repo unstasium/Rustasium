@@ -87,6 +87,7 @@
 //   | `FollowParent`      | `FollowParentGoal.java:332`                      |
 //   | `Swim`              | `AbstractFish.FishSwimGoal` / `RandomSwimmingGoal` / `Squid.SquidRandomMovementGoal` |
 //   | `Wander`            | `RandomStrollGoal.java:452` / `WaterAvoidingRandomStrollGoal.java:394` |
+//   | `FlyingWander`      | `WaterAvoidingRandomFlyingGoal.java:10` / `Parrot.ParrotWanderGoal` / `Bee.BeeWanderGoal` |
 //   | `RandomLookAround`  | `RandomLookAroundGoal.java:605`                  |
 //   | `LookAtPlayer`      | `LookAtPlayerGoal.java:862`                      |
 //   | `TakeBlock`         | `EnderMan.EndermanTakeBlockGoal` (EnderMan.java:544) |
@@ -117,8 +118,16 @@
 //     **non portés** (allay, axolotl, camel, frog, goat, sniffer, villageois,
 //     dragon) gardent une table minimale (`Float`/`Breed`) ou vide ; leurs
 //     écarts sont détaillés dans `tables.rs` ;
-//   - **vol** (bat, perroquet, abeille, ghast, phantom, vex, wither, dragon) :
-//     la physique du moteur n'a pas de vol ;
+//   - **vol** : porté par la physique de `mob.rs` — `noGravity` conditionnel
+//     (`FlyingMoveControl`) + `FlyingMoveControl` générique (perroquet `10,
+//     false`, abeille `20, true`, wither `10, false`), `FlyingMob.travel` sans
+//     gravité (Ghast, Phantom), `GhastMoveControl`, `PhantomMoveControl`,
+//     `VexMoveControl` (`noPhysics`, `noGravity`) et `Bat.customServerAiStep`
+//     (`Mob::tick_bat`) ; `FlyingPathNavigation` simplifiée (ligne de vol
+//     libre) et `HoverRandomPos`/`AirAndWaterRandomPos`/`LandRandomPos` dans
+//     `ai/behaviors.rs`. `EnderDragon` reste dans `entity/boss.rs` ; le
+//     `FlyNodeEvaluator` 3D n'est pas porté (les buts volants vérifient la
+//     ligne directe, cf. `pathfinding.rs`) ;
 //   - **inter-entités** (V1) : le ciblage (`targetSelector`, `EntityView`)
 //     et `AvoidEntityGoal` généralisé (`behaviors::avoid_specs`) sont portés ;
 //     restent hors périmètre : projectiles vers cible mob (`arrow_from_mob`/
@@ -291,6 +300,13 @@ pub enum Goal {
     /// Vanilla `RandomStrollGoal` (`RandomStrollGoal.java:452`) et
     /// `WaterAvoidingRandomStrollGoal` (`WaterAvoidingRandomStrollGoal.java:394`).
     Wander,
+    /// Vanilla `WaterAvoidingRandomFlyingGoal` (`WaterAvoidingRandomFlyingGoal.java:10`),
+    /// `Parrot.ParrotWanderGoal` (`Parrot.java:407`) et
+    /// `Bee.BeeWanderGoal` (`Bee.java:1180`) : errance 3D des mobs volants
+    /// (`FlyingPathNavigation` + `FlyingMoveControl`, `HoverRandomPos` /
+    /// `AirAndWaterRandomPos`, `speedModifier = 1.0`). Drapeau MOVE, sans
+    /// `requiresUpdateEveryTick`.
+    FlyingWander,
     /// Vanilla `RandomLookAroundGoal` (`RandomLookAroundGoal.java:605`).
     RandomLookAround,
     /// Vanilla `LookAtPlayerGoal` (`LookAtPlayerGoal.java:862`).
@@ -336,6 +352,7 @@ impl GoalMeta for Goal {
             Goal::FollowParent => GoalFlags::NONE,
             Goal::Swim => GoalFlags::MOVE,
             Goal::Wander => GoalFlags::MOVE,
+            Goal::FlyingWander => GoalFlags::MOVE, // RandomStrollGoal.setFlags(MOVE)
             Goal::RandomLookAround => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::LookAtPlayer => GoalFlags::LOOK,
             Goal::TakeBlock | Goal::LeaveBlock => GoalFlags::NONE,
@@ -1512,6 +1529,7 @@ mod tests {
             (Goal::FollowParent, GoalFlags::NONE, false), // aucun setFlags Java
             (Goal::Swim, GoalFlags::MOVE, false),
             (Goal::Wander, GoalFlags::MOVE, false),
+            (Goal::FlyingWander, GoalFlags::MOVE, false),
             (Goal::RandomLookAround, GoalFlags::MOVE | GoalFlags::LOOK, true),
             (Goal::LookAtPlayer, GoalFlags::LOOK, false),
             (Goal::TakeBlock, GoalFlags::NONE, false), // aucun setFlags Java
@@ -1533,7 +1551,15 @@ mod tests {
     #[test]
     fn ordre_insertion_des_ex_aequo_vanilla() {
         let parrot = priorities(MobKind::Parrot);
-        assert_eq!(parrot, vec![(0, Goal::Panic), (0, Goal::Float), (1, Goal::LookAtPlayer)]);
+        assert_eq!(
+            parrot,
+            vec![
+                (0, Goal::Panic),
+                (0, Goal::Float),
+                (1, Goal::LookAtPlayer),
+                (2, Goal::FlyingWander),
+            ]
+        );
         let bear = priorities(MobKind::PolarBear);
         assert_eq!(
             &bear[..3],
@@ -1651,6 +1677,39 @@ mod tests {
         // Brain : table minimale moteur (Swim/BreedBehavior) ou vide.
         assert!(priorities(MobKind::Villager).is_empty());
         assert_eq!(priorities(MobKind::Warden), vec![(0, Goal::Float)]);
+        // Vague vol : `FlyingWander` (WaterAvoidingRandomFlyingGoal /
+        // ParrotWanderGoal / BeeWanderGoal) ; bat et phantom sans goal
+        // sélectionneur (automates dédiés) ; cibles d'abeille (HurtBy 1,
+        // Nearest joueur en colère 2, ResetUniversalAnger 3).
+        assert_eq!(
+            priorities(MobKind::Parrot),
+            vec![
+                (0, Goal::Panic),
+                (0, Goal::Float),
+                (1, Goal::LookAtPlayer),
+                (2, Goal::FlyingWander),
+            ]
+        );
+        assert!(priorities(MobKind::Bee).contains(&(8, Goal::FlyingWander)));
+        assert_eq!(
+            priorities(MobKind::Wither),
+            vec![
+                (5, Goal::FlyingWander),
+                (6, Goal::LookAtPlayer),
+                (7, Goal::RandomLookAround),
+            ]
+        );
+        assert_eq!(
+            priorities(MobKind::Vex),
+            vec![(0, Goal::Float), (9, Goal::LookAtPlayer)]
+        );
+        assert!(priorities(MobKind::Bat).is_empty());
+        assert!(priorities(MobKind::Phantom).is_empty());
+        let bee_targets = target_goals_for(MobKind::Bee);
+        assert_eq!(
+            bee_targets.iter().map(|s| s.priority).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
         let camel = priorities(MobKind::Camel);
         assert!(camel.contains(&(0, Goal::Float)));
         assert!(camel.contains(&(1, Goal::Breed)));

@@ -28,7 +28,8 @@
 //     `checkBurnOut` 300/250 → 250/200, chance d'allumage alentour divisée par
 //     2) ; tag résolu via `environment::biome_at` (mêmes biomes que
 //     `worldgen/tags/worldgen/biome/increased_fire_burnout.json`) ;
-//   - `TntBlock` : le TNT brûlé est retiré (pas d'explosion) ;
+//   - `TntBlock` : le TNT consumé par le feu est amorcé via [`edit_world`]
+//     (`TntBlock.explode`, fuse 80) puis retiré ;
 //   - **allumage autour de la lave** : `LavaFluid.randomTick` est porté ici
 //     ([`random_tick_lava`]) ; la propriété `ignitedByLava` des blocs n'est pas
 //     dans les données Prismarine, `isFlammable` est approché par la table de

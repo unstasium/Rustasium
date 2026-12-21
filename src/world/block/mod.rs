@@ -215,7 +215,10 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
 /// réagissent :
 ///   - `pointed_dripstone` : recalcul d'épaisseur / planification de chute ;
 ///   - cristaux d'améthyste : retrait si le support n'est plus plein ;
-///   - `mangrove_propagule` : retrait si le support/les feuilles manquent ;
+///   - pousses (`SaplingBlock`/`MangrovePropaguleBlock`) : retrait si le
+///     support/les feuilles manquent ;
+///   - cultures et tiges attachées : retrait si le `farmland` ou la lumière
+///     manquent (`CropBlock.canSurvive`) ;
 ///   - `bell` : support perdu → air, mur simple ↔ double (`BellBlock.updateShape`) ;
 ///   - blocs suspects (`BrushableBlock.updateShape`) : planification du
 ///     contrôle de chute à 2 ticks (`schedule_fall_check`).
@@ -229,8 +232,16 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         dripstone::neighbor_update(world, pos)
     } else if amethyst::is_amethyst_cluster(block) {
         amethyst::neighbor_update(world, pos)
-    } else if sapling::is_mangrove_propagule(block) {
-        sapling::mangrove_neighbor_update(world, pos)
+    } else if sapling::is_sapling(block) {
+        sapling::neighbor_update(world, pos)
+    } else if crops::crop_of(block).is_some()
+        || crops::is_stem_block(block)
+        || matches!(
+            crate::minecraft_data::block_name(block),
+            "attached_pumpkin_stem" | "attached_melon_stem"
+        )
+    {
+        crops::neighbor_update(world, pos)
     } else if crate::world::block_entity::bell::is_bell_block(block) {
         crate::world::block_entity::bell::neighbor_update(world, pos)
     } else if crate::world::block_entity::brushable::is_brushable_block(block) {

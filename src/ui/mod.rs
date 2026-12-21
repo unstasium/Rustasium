@@ -159,11 +159,24 @@ pub fn draw_generic_dirt_message(gui: &mut GuiRenderer, scale: f32, title: &str)
     gui.draw_text(title, (w - tw) / 2.0, 70.0 * scale, scale, WHITE);
 }
 
-/// Logo principal (texture Vanilla `minecraft.png` : 256×44 à y=30) + petit
-/// sous-titre « RUST EDITION » (remplace `edition.png` « Java Edition » :
-/// 128×14 à y+44-7). Le logo Vanilla n'est pas modifié.
+/// Logo principal : logo personnalisé « MINECRAFT RUST EDITION » (région
+/// `minecraft_textures_gui_title_minecraft_rust`, 1024×215) centré à y=30,
+/// ou repli sur le logo Vanilla `minecraft.png` (256×44) + petit sous-titre
+/// texte « RUST EDITION ».
 pub fn draw_logo(gui: &mut GuiRenderer, scale: f32) {
     let (w, _h) = gui.screen;
+    const RUST_LOGO: &str = "minecraft_textures_gui_title_minecraft_rust";
+    if gui.has_region(RUST_LOGO) {
+        let lw = 256.0 * scale;
+        let lh = lw * 215.0 / 1024.0;
+        gui.draw_region(
+            RUST_LOGO,
+            [w / 2.0 - lw / 2.0, 30.0 * scale, lw, lh],
+            [0.0, 0.0, 1024.0, 215.0],
+            WHITE,
+        );
+        return;
+    }
     let lx = w / 2.0 - 128.0 * scale;
     let ly = 30.0 * scale;
     // Le PNG est la planche ×4 (1024×176) : on échantillonne toute l'image.

@@ -24,6 +24,42 @@
   `/worldborder`.
 - **Police** : mapping UV exact (glyphes nets) et glyphes pleine cellule 8 px.
 
+## [0.2.5] - 2026-12-21
+
+### Correctifs
+- **Logo du menu principal** : retour du logo personnalisé « Minecraft Rust
+  Edition » (`minecraft_rust_edition.png` fourni par le projet, déclinaison
+  1024×215 `packaging/minecraft_rust_logo.png` embarquée dans le binaire) sur
+  l'écran-titre et les crédits ; il s'affiche même sans aucun asset Mojang
+  (dossier `assets/` vide d'un `.deb`), avec repli sur le logo Vanilla +
+  sous-titre « RUST EDITION » si la texture est absente.
+- **Panorama du menu (fond gris)** : le JAR 1.20.1 contient des
+  `panorama_0..5.png` **placeholders 1×1** (< 512 o) qui étaient extraits en
+  premier et bloquaient l'écriture des vrais panoramas (~500 Ko) de l'index
+  d'assets (`dest_path.exists()` → `continue`) — le moteur étirait le pixel
+  1×1. Les vrais objets écrasent désormais les placeholders, tous les index
+  candidats existants sont essayés, les placeholders résiduels sont détectés
+  et supprimés avec un message explicite, et `load_face` ignore les images
+  factices (≤ 16×16) en logguant le chemin exact.
+
+### Portage 1.20.1 — vagues IA / blocs & block entities / import Java
+- **IA V2 (vol et mobs)** : `FlyingMoveControl`/`FlyingPathNavigation`,
+  objectifs `HoverRandomPos`, `AirAndWaterRandomPos`, `LandRandomPos`,
+  `WaterAvoidingRandomFlyingGoal`, `ParrotWanderGoal`, `BeeWanderGoal` ;
+  chauve-souris (repos/vol, `Bat.tick`), wither, phantom, slimes/magma cubes,
+  perroquet, abeille.
+- **Blocs & block entities** : `VineBlock.randomTick`/`copyRandomFaces`,
+  cultures/feu/pousses d'arbre (`growth.rs`, `crops.rs`, `sapling.rs`),
+  dispenser/TNT, bloc de structure (sauvegarde/chargement de templates NBT,
+  déclencheurs redstone), templates de structures (block entities hors
+  registre, command blocks, alambics…), `block_entity_from_nbt`/`to_nbt`.
+- **Import/export Java** : entités runtime non simulées (`FallingBlock`,
+  `XpOrb`, bateaux/wagonnets, cadres/tableaux, armor stands…), block
+  entities étendus (beacon, conteneurs, dispenser, structure block),
+  préservation des `ItemStack`/NBT inconnus dans `saves.rs` et lors des
+  allers-retours import/export (UUID stables, entités hors rayon chargé
+  conservées).
+
 ## [0.2.4] - 2026-12-21
 
 ### Correctifs

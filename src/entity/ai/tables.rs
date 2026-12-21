@@ -248,25 +248,33 @@ const FOX: &[GoalSpec] = &[
     g(12, Goal::LookAtPlayer),
 ];
 
-/// Bee.java:160-177. Non portables : BeeAttackGoal 0 (colère), les buts de
-/// ruche/pollinisation 1-7 (ruches, fleurs, cultures) ; `Wander` 8 porte
-/// `BeeWanderGoal` au sol (le vol n'est pas modélisé).
+/// Bee.java:160-177. `BeeAttackGoal` 0 (colère), `BeeEnterHiveGoal` 1,
+/// `BeePollinateGoal` 4, `BeeLocateHiveGoal` 5 / `BeeGoToHiveGoal` 5 /
+/// `BeeGoToKnownFlowerGoal` 6, `BeeGrowCropGoal` 7 et `BeeWanderGoal` 8 (vol
+/// via `FlyingMoveControl(20, true)`) sont portés par l'automate dédié
+/// `Mob::tick_bee` (hors sélecteur) ; la table garde les buts génériques
+/// (`Breed` 2, `Tempt` 3, `FollowParent` 5, `Float` 9) et `FlyingWander` 8
+/// comme miroir de `BeeWanderGoal`.
 const BEE: &[GoalSpec] = &[
     g(2, Goal::Breed),
     g(3, Goal::Tempt),
     g(5, Goal::FollowParent),
-    g(8, Goal::Wander),
+    g(8, Goal::FlyingWander),
     g(9, Goal::Float),
 ];
 
-/// Parrot.java:150-165. Non portables : SitWhenOrderedGoal 2,
-/// FollowOwnerGoal 2, ParrotWanderGoal 2 (vol), LandOnOwnersShoulderGoal 3,
-/// FollowMobGoal 3 (inter-entités). Ordre d'insertion Java conservé pour la
-/// priorité 0 : `PanicGoal` (l. 151) avant `FloatGoal` (l. 152).
+/// Parrot.java:150-165. `ParrotWanderGoal` 2 (dérive de
+/// `WaterAvoidingRandomFlyingGoal`, `getTreePos()` prioritaire,
+/// `FlyingMoveControl(10, false)`) est porté par `FlyingWander` ; non
+/// portables : SitWhenOrderedGoal 2, FollowOwnerGoal 2,
+/// LandOnOwnersShoulderGoal 3, FollowMobGoal 3 (inter-entités). Ordre
+/// d'insertion Java conservé pour la priorité 0 : `PanicGoal` (l. 151) avant
+/// `FloatGoal` (l. 152).
 const PARROT: &[GoalSpec] = &[
     g(0, Goal::Panic),
     g(0, Goal::Float),
     g(1, Goal::LookAtPlayer),
+    g(2, Goal::FlyingWander),
 ];
 
 /// IronGolem.java:67-83. `GolemRandomStrollInVillageGoal` 4 est porté par
@@ -381,9 +389,12 @@ const SHULKER: &[GoalSpec] = &[
     g(8, Goal::RandomLookAround),
 ];
 
-/// Ghast.java:45-52. `RandomFloatAroundGoal` 5 (vol, `Mob::tick_ghast`) et
+/// Ghast.java:45-52. `RandomFloatAroundGoal` 5 (`GhastMoveControl` +
+/// `FlyingMob.travel`, hors sélecteur dans `Mob::tick_ghast`) et
 /// `GhastShootFireballGoal` 7 (boule de feu, `Mob::tick_ghast`) sont portés
-/// hors sélecteur ; `LookAtPlayer` 7 porte `GhastLookGoal`.
+/// par l'automate dédié ; `LookAtPlayer` 7 est la représentation moteur de
+/// `GhastLookGoal` (regard LOOK, lacet vers la cible ou la vitesse, appliqué
+/// par `tick_ghast`/`update_head`).
 const GHAST: &[GoalSpec] = &[g(7, Goal::LookAtPlayer)];
 
 /// Blaze.java:42-53. `BlazeAttackGoal` 4 (boules de feu, `Mob::tick_blaze`)
@@ -408,19 +419,23 @@ const GUARDIAN: &[GoalSpec] = &[
     g(9, Goal::RandomLookAround),
 ];
 
-/// WitherBoss.java:92-104. Non portables : WitherDoNothingGoal 0,
-/// RangedAttackGoal 2 (crânes) ; `Wander` 5 porte
-/// `WaterAvoidingRandomFlyingGoal` au sol (vol non modélisé).
+/// WitherBoss.java:92-104. `WaterAvoidingRandomFlyingGoal` 5 (vol,
+/// `FlyingMoveControl(10, false)` + `FlyingPathNavigation`) est porté par
+/// `FlyingWander` ; non portables dans `Mob::tick` : WitherDoNothingGoal 0
+/// (invulnérabilité de naissance, gérée par `entity::boss`), RangedAttackGoal
+/// 2 (crânes, `app::mobs`/`entity::boss`).
 const WITHER: &[GoalSpec] = &[
-    g(5, Goal::Wander),
+    g(5, Goal::FlyingWander),
     g(6, Goal::LookAtPlayer),
     g(7, Goal::RandomLookAround),
 ];
 
-/// Vex.java:89-... `VexChargeAttackGoal` 4 et `VexRandomMoveGoal` 8 (vol,
-/// durée de vie limitée, vol sans collision) sont portés par `Mob::tick_vex` ;
-/// `Float` reste en table. Non portables : LookAtPlayerGoal<Mob> 10, cible du
-/// propriétaire (pas d'identité d'entité inter-mobs).
+/// Vex.java:89-... `VexChargeAttackGoal` 4 et `VexRandomMoveGoal` 8 (vol sans
+/// collision `noPhysics`, `setNoGravity(true)`, `VexMoveControl`, durée de vie
+/// limitée) sont portés par l'automate dédié `Mob::tick_vex` (hors sélecteur) ;
+/// `Float` 0 et `LookAtPlayer` 9 restent en table. Non portables :
+/// `LookAtPlayerGoal<Mob>` 10, `VexCopyOwnerTargetGoal` 2 (propriétaire
+/// Evoker, pas d'identité inter-mobs).
 const VEX: &[GoalSpec] = &[g(0, Goal::Float), g(9, Goal::LookAtPlayer)];
 
 /// WanderingTrader.java:57-... Non portables : UseItemGoal 0 (invisibilité),
@@ -701,10 +716,14 @@ const WARDEN: &[GoalSpec] = &[g(0, Goal::Float)];
 /// aux mobs du registre + joueur (`pending_mob_attack` pour les mobs).
 const ZOGLIN: &[GoalSpec] = &[];
 
-/// Aucun but : Giant.java:12-13 n'a **aucune IA** en 1.20.1, Bat.java:117
-/// vole au hasard dans `customServerAiStep` (vol non porté) et
-/// EnderDragon.java pilote ses phases (`customServerAiStep`, pas de
-/// `registerGoals`) ; Phantom.java:66-71 n'a que des attaques en vol.
+/// Aucun but : Giant.java:12-13 n'a **aucune IA** en 1.20.1 ; Bat.java n'a pas
+/// de `registerGoals()` (vol aléatoire/repos dans `customServerAiStep`, porté
+/// par `Mob::tick_bat`) ; Phantom.java:66-71 enregistre trois buts de vol
+/// (`PhantomAttackStrategyGoal` 1, `PhantomSweepAttackGoal` 2,
+/// `PhantomCircleAroundAnchorGoal` 3) portés par l'automate dédié
+/// `Mob::tick_phantom` et son `targetSelector` (`PhantomAttackPlayerTargetGoal`
+/// 1, scan 30 ticks) par le même tick ; EnderDragon pilote ses phases dans
+/// `entity::boss` (pas de `registerGoals`).
 const NO_GOALS: &[GoalSpec] = &[];
 
 /// Table des buts portables du mob en ordre d'insertion (priorités Vanilla,
@@ -1465,10 +1484,32 @@ const T_FOX: &[TargetGoalSpec] = &[];
 /// (`setVariant(EVIL)`) : non câblés.
 const T_RABBIT: &[TargetGoalSpec] = &[];
 
-/// Bee.java:176-178 : buts du Brain/vol (`tick_bee` dédié, hors sélecteur).
-const T_BEE: &[TargetGoalSpec] = &[];
+/// Bee.java:176-178 :
+///   1 `BeeHurtByOtherGoal` (`HurtByTargetGoal.setAlertOthers()`, riposte
+///     ignorée si l'abeille n'est plus en colère) ;
+///   2 `BeeBecomeAngryTargetGoal` (Player, intervalle 10 → 5, `mustSee`,
+///     prédicat `isAngryAt` — porté par `TargetPredicate::AngryAtPlayer`) ;
+///   3 `ResetUniversalAngerTargetGoal<>(true)`.
+/// Table miroir : le tick de l'abeille (`Mob::tick_bee`) gère sa colère et sa
+/// cible avant le sélecteur générique.
+const T_BEE: &[TargetGoalSpec] = &[
+    tg(1, TargetGoalKind::HurtBy(hurt_alert())),
+    tg(
+        2,
+        TargetGoalKind::Nearest(
+            nearest_player(true).predicate(TargetPredicate::AngryAtPlayer),
+        ),
+    ),
+    tg(
+        3,
+        TargetGoalKind::ResetUniversalAnger(ResetAngerSpec {
+            alert_others_of_same_type: true,
+        }),
+    ),
+];
 
-/// Aucun but de ciblage (Brain, boss à tick dédié, passifs, Wither…).
+/// Aucun but de ciblage (Brain, boss à tick dédié, passifs, Wither, Bat et
+/// Phantom dont les scans/ciblages sont portés par `tick_phantom`/`tick_bat`).
 const T_EMPTY: &[TargetGoalSpec] = &[];
 
 /// Table `targetSelector` du mob en ordre d'insertion Vanilla.

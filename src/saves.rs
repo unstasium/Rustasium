@@ -22,6 +22,17 @@
 //   - format 1 (legacy, `blocks.json`) : tableau `[[x, y, z, block_id], …]`.
 //     Au chargement, s'il n'y a pas de `states.json`, les ids de blocs sont
 //     convertis en états par défaut → aucune sauvegarde existante n'est cassée.
+//
+// Écarts de persistance natifs (vérifiés dans ce module) :
+//   · `SavedStack` (slots de block entities) n'a **pas** de champ `Damage` :
+//     les piles endommagées d'un coffre/fourneau ne gardent leur durabilité
+//     que via `metas` (`SavedItemMeta.damage`), et une pile sans métadonnée
+//     latérale revient à `damage: 0` (cf. `inventory.rs`) ;
+//   · `SavedVehicleStack` porte `meta`/`raw` optionnels (format rétrocompatible
+//     `serde(default)`), mais les structures runtime `Boat`/`Minecart`
+//     n'exposent pas d'`ItemMeta` par slot : `from_boat`/`from_minecart` ne
+//     peuvent donc pas les renseigner (limitation côté `world::vehicle`) ;
+//   · `SavedMob.horse_storage`/`inventory` partagent `SavedVehicleStack`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -2188,13 +2199,21 @@ pub struct SavedItemEntity {
 }
 
 /// Pile d'inventaire de véhicule persistée (durabilité incluse).
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(default)]
 pub struct SavedVehicleStack {
     pub id: u16,
     pub count: u8,
     pub item: bool,
     pub damage: u16,
+    /// Métadonnées d'item (`ItemMeta`) si le véhicule en expose : même schéma
+    /// que `SavedBlockEntity.metas` (rétrocompatible, absent = aucune).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SavedItemMeta>,
+    /// Compound `ItemStack` Java brut en NBT hexadécimal (champs inconnus
+    /// préservés) ; absent = pas de compound conservé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
 }
 
 /// Pile d'équipement d'un armor stand persisté (sans NBT Java).
@@ -2705,6 +2724,8 @@ fn write_entities_to(base: &Path, data: &SavedEntities) {
             &[
                 ("mobs", &["kind", "java_uuid"]),
                 ("items", &["java_uuid"]),
+                ("decorations", &["kind", "uuid"]),
+                ("armor_stands", &["uuid"]),
                 ("boats", &["kind"]),
                 ("minecarts", &["kind"]),
                 ("bosses", &["id"]),
@@ -3098,7 +3119,7 @@ impl SavedVillager {
         if !self.inventory.is_empty() {
             state.inventory = vec![crate::inventory::ItemStack::EMPTY; self.inventory.len()];
             for (dst, src) in state.inventory.iter_mut().zip(self.inventory.iter()) {
-                *dst = src.to_stack();
+                *dst = src.clone().to_stack();
             }
         }
         state.home = self.home.map(pos_from_array);
@@ -3133,11 +3154,13 @@ fn horse_item_stack(name: &str) -> Option<SavedVehicleStack> {
         count: 1,
         item: true,
         damage: 0,
+        meta: None,
+        raw: None,
     })
 }
 
 /// Nom Vanilla d'une pile persistée (item ou bloc).
-fn horse_item_name(stack: SavedVehicleStack) -> &'static str {
+fn horse_item_name(stack: &SavedVehicleStack) -> &'static str {
     if stack.item {
         crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("")
     } else {
@@ -3370,6 +3393,7 @@ impl SavedMob {
         mob.horse_saddled = self.horse_saddle.is_some();
         if let Some(armor) = self
             .horse_armor_item
+            .as_ref()
             .and_then(|stack| horse_armor_from_item_name(horse_item_name(stack)))
         {
             mob.variants.horse_armor = Some(armor);
@@ -3379,7 +3403,7 @@ impl SavedMob {
             let n = crate::world::vehicle::HORSE_STORAGE_SLOTS;
             mob.horse_storage = vec![crate::inventory::ItemStack::EMPTY; n];
             for (dst, src) in mob.horse_storage.iter_mut().zip(self.horse_storage.iter()) {
-                *dst = src.to_stack();
+                *dst = src.clone().to_stack();
             }
         }
         mob.leash = self.leash.as_ref().and_then(leash_from_saved);
@@ -3779,6 +3803,27 @@ impl SavedVehicleStack {
             count: stack.count,
             item: stack.item,
             damage: stack.damage,
+            meta: None,
+            raw: None,
+        }
+    }
+
+    /// Variante conservant les métadonnées et le compound brut d'une pile
+    /// (quand l'appelant les possède : inventaires importés/édités).
+    pub fn from_stack_with_meta(
+        stack: crate::inventory::ItemStack,
+        meta: Option<&crate::minecraft_data::ItemMeta>,
+        raw: Option<&Tag>,
+    ) -> Self {
+        Self {
+            id: stack.id,
+            count: stack.count,
+            item: stack.item,
+            damage: meta.map_or(stack.damage, |m| {
+                m.damage.clamp(0, u16::MAX as i32) as u16
+            }),
+            meta: meta.map(|m| SavedItemMeta::from_meta_preserving(m, raw)),
+            raw: raw.map(crate::minecraft_data::tag_to_hex),
         }
     }
 
@@ -3787,8 +3832,25 @@ impl SavedVehicleStack {
             id: self.id,
             count: self.count,
             item: self.item,
-            damage: self.damage,
+            damage: self
+                .meta
+                .as_ref()
+                .map_or(self.damage, |meta| {
+                    meta.to_meta().damage.clamp(0, u16::MAX as i32) as u16
+                }),
         }
+    }
+
+    /// Métadonnées relues (`None` si absentes).
+    pub fn to_meta(&self) -> Option<crate::minecraft_data::ItemMeta> {
+        self.meta.as_ref().map(SavedItemMeta::to_meta)
+    }
+
+    /// Compound brut relu (`None` si absent/illisible).
+    pub fn raw_tag(&self) -> Option<Tag> {
+        self.raw
+            .as_deref()
+            .and_then(crate::minecraft_data::hex_to_tag)
     }
 }
 
@@ -3828,7 +3890,7 @@ impl SavedBoat {
         if self.chest {
             boat.inventory = vec![crate::inventory::ItemStack::EMPTY; 27];
             for (dst, src) in boat.inventory.iter_mut().zip(self.inventory.iter()) {
-                *dst = src.to_stack();
+                *dst = src.clone().to_stack();
             }
         }
         boat.water_ticks = self.water_ticks;
@@ -3883,8 +3945,7 @@ impl SavedMinecart {
             cart.inventory = self
                 .inventory
                 .iter()
-                .copied()
-                .map(|s| s.to_stack())
+                .map(|s| s.clone().to_stack())
                 .collect();
         }
         cart.detector_powered = self.detector_powered;
@@ -5395,6 +5456,15 @@ mod tests {
                 "future_mob_field": [1, 2, 3]
             }],
             "items": [],
+            "decorations": [{
+                "kind": "item_frame",
+                "uuid": [1, 2, 3, 4],
+                "future_deco_field": {"a": 1}
+            }],
+            "armor_stands": [{
+                "uuid": [5, 6, 7, 8],
+                "future_stand_field": "gardé"
+            }],
             "boats": [],
             "minecarts": [],
             "bosses": [],
@@ -5412,6 +5482,14 @@ mod tests {
         assert_eq!(
             value["mobs"][0]["future_mob_field"],
             serde_json::json!([1, 2, 3])
+        );
+        assert_eq!(
+            value["decorations"][0]["future_deco_field"],
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(
+            value["armor_stands"][0]["future_stand_field"],
+            "gardé"
         );
 
         // POI : même garantie.
@@ -6122,6 +6200,59 @@ mod tests {
         assert_eq!(head.raw.as_ref(), Some(&raw));
         assert_eq!(back, stand);
         let _ = EquipSlot::Head;
+    }
+
+    /// `SavedVehicleStack` : `meta`/`raw` optionnels (sérialisés seulement si
+    /// présents), ancien JSON sans ces clés lisible, `Damage` préservé.
+    #[test]
+    fn saved_vehicle_stack_meta_raw_et_compat() {
+        use crate::minecraft_data::ItemMeta;
+        let mut meta = ItemMeta::new();
+        assert!(meta.add("sharpness", 5));
+        meta.custom_name = Some("Lame".into());
+        meta.damage = 9;
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:iron_sword".into())),
+            ("Count".to_string(), Tag::Byte(2)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![(
+                    "ModData".to_string(),
+                    Tag::String("keep".into()),
+                )]),
+            ),
+        ]);
+        let stack = crate::inventory::ItemStack {
+            id: 1,
+            count: 2,
+            item: true,
+            damage: 9,
+        };
+        let saved = SavedVehicleStack::from_stack_with_meta(stack, Some(&meta), Some(&raw));
+        assert_eq!(saved.damage, 9);
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains("\"meta\""), "{json}");
+        assert!(json.contains("\"raw\""), "{json}");
+        let back: SavedVehicleStack = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, saved);
+        let restored_meta = back.to_meta().expect("ItemMeta relue");
+        assert_eq!(restored_meta.level("sharpness"), 5);
+        assert_eq!(restored_meta.custom_name.as_deref(), Some("Lame"));
+        assert_eq!(restored_meta.damage, 9);
+        assert_eq!(back.raw_tag(), Some(raw));
+        assert_eq!(back.clone().to_stack().damage, 9);
+
+        // Sans métadonnées : champs omis du JSON, ancien format compatible.
+        let plain = SavedVehicleStack::from_stack(stack);
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("\"meta\""), "{json}");
+        assert!(!json.contains("\"raw\""), "{json}");
+        let old: SavedVehicleStack =
+            serde_json::from_str(r#"{"id":1,"count":3,"item":false,"damage":7}"#).unwrap();
+        assert!(old.meta.is_none());
+        assert!(old.raw.is_none());
+        assert_eq!(old.count, 3);
+        assert_eq!(old.to_stack().damage, 7);
     }
 
     /// Wagonnet natif : `CustomName` persisté.

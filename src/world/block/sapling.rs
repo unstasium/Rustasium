@@ -45,8 +45,9 @@
 //     registre embarqué : elle est dérivée de `birch` (clone de `TreeConfig`
 //     + décorateur `Beehive { probability: 0.05 }`, seule différence du JSON
 //     `birch_bees_005.json` vs `birch.json`) ;
-//   - les pousses classiques n'ont pas de `canSurvive`/`updateShape` branché
-//     ici (seule la propagule de palétuvier l'est, conformément au lot) ;
+//   - les pousses classiques portent `BushBlock.canSurvive`/`updateShape`
+//     (`SaplingBlock` → `#minecraft:dirt` ou `farmland` en dessous ; retrait
+//     par le hook de voisinage [`neighbor_update`]) ;
 //   - la pose de l'arbre exige les **9 chunks** de la région 3×3 chargés
 //     (comme la décoration) : sinon la croissance échoue et la pousse est
 //     restaurée ;
@@ -167,6 +168,21 @@ pub fn sapling_blocks() -> &'static [u16] {
     })
 }
 
+/// `SaplingBlock` / `BushBlock.canSurvive` : le bloc en dessous appartient à
+/// `#minecraft:dirt` ou est `farmland` (`BushBlock.mayPlaceOn`).
+pub fn sapling_can_survive(world: &World, pos: Pos, state: u16) -> bool {
+    if is_mangrove_propagule(block_of_state(state)) {
+        return mangrove_can_survive(world, pos, state);
+    }
+    if !SAPLING_NAMES.contains(&crate::minecraft_data::block_name(block_of_state(state))) {
+        return false;
+    }
+    let below = world.get_state_world(pos.0, pos.1 - 1, pos.2);
+    let below_block = block_of_state(below);
+    crate::world::gen::tags::is_in_tag("minecraft:dirt", below_block)
+        || crate::minecraft_data::block_name(below_block) == "farmland"
+}
+
 /// `MangrovePropaguleBlock.canSurvive` :
 ///   - suspendue (`hanging=true`) : le bloc au-dessus est `mangrove_leaves` ;
 ///   - sinon : `BushBlock.mayPlaceOn` (`#dirt` ou `farmland`) + `clay`.
@@ -201,6 +217,22 @@ pub fn mangrove_state_for_placement(world: &World, pos: Pos) -> u16 {
         ],
     )
     .unwrap_or(base)
+}
+
+/// Hook `updateShape` commun aux pousses (`SaplingBlock`/`BushBlock` et
+/// `MangrovePropaguleBlock` : suppression dès que `canSurvive` est faux,
+/// quelle que soit la direction modifiée).
+pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    if !is_sapling(block) {
+        return dirty;
+    }
+    if !sapling_can_survive(world, pos, state) {
+        edit_world(world, pos, BLOCK_AIR, &mut dirty);
+    }
+    dirty
 }
 
 /// Hook `updateShape` de `MangrovePropaguleBlock` (via `BushBlock` :
@@ -652,6 +684,8 @@ use std::sync::{Arc, Mutex};
     }
 
     /// Monde à région 3×3 de chunks vides (la pose d'arbre exige les 9 chunks).
+    /// Le sol `y = 299` est de la terre : les pousses classiques exigent
+    /// `#minecraft:dirt` en dessous (`BushBlock.canSurvive`).
     fn empty_world_3x3(seed: u32) -> World {
         let mut world = World::with_seed(seed);
         for dz in -1..=1 {
@@ -659,6 +693,18 @@ use std::sync::{Arc, Mutex};
                 world
                     .chunks
                     .insert((dx, dz), Arc::new(Mutex::new(Chunk::new(dx, dz))));
+            }
+        }
+        let dirt = crate::world::block::default_state(crate::world::chunk::BLOCK_DIRT);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let arc = world.chunks[&(dx, dz)].clone();
+                let mut chunk = arc.lock().unwrap();
+                for z in 0..crate::world::chunk::CHUNK_SIZE_Z {
+                    for x in 0..crate::world::chunk::CHUNK_SIZE_X {
+                        chunk.set_state(x, 299, z, dirt);
+                    }
+                }
             }
         }
         world
@@ -774,6 +820,7 @@ use std::sync::{Arc, Mutex};
             .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
         let pos = (8, 300, 8);
         let sapling = state_with(sapling_id("oak_sapling"), &[("stage", "1")]).unwrap();
+        world.set_block_world(8, 299, 8, crate::world::chunk::BLOCK_DIRT);
         world.set_state_world(8, 300, 8, sapling);
         let mut rng = 0xDEAD_BEEFu32;
         let mut attempts = 0;
@@ -1277,6 +1324,7 @@ use std::sync::{Arc, Mutex};
         let mut world = empty_world_3x3(30);
         let pos = (8, 300, 8);
         let sapling = state_with(sapling_id("oak_sapling"), &[("stage", "1")]).unwrap();
+        world.set_block_world(8, 299, 8, crate::world::chunk::BLOCK_DIRT);
         world.set_state_world(8, 300, 8, sapling);
         world.set_block_world(9, 300, 9, sapling_id("dandelion"));
         assert!(has_flowers(&world, pos));
@@ -1289,4 +1337,28 @@ use std::sync::{Arc, Mutex};
         );
         assert!(count_block(&world, "oak_leaves") > 0);
     }
+    /// Pousses classiques : `SaplingBlock`/`BushBlock.canSurvive` sur
+    /// `#minecraft:dirt` ou `farmland` ; retrait par le hook de voisinage.
+    #[test]
+    fn pousse_classique_survie_support_et_retrait() {
+        data();
+        let oak = state_with(sapling_id("oak_sapling"), &[("stage", "0")]).unwrap();
+        let mut world = empty_world_3x3(14);
+        // `empty_world_3x3` pose de la terre en y=299 : survie.
+        world.set_state_world(8, 300, 8, oak);
+        assert_eq!(world.get_block_world(8, 300, 8), sapling_id("oak_sapling"));
+        assert!(sapling_can_survive(&world, (8, 300, 8), oak));
+        // Support farmland : survie.
+        world.set_block_world(
+            8,
+            299,
+            8,
+            crate::minecraft_data::id_by_name("farmland").unwrap(),
+        );
+        assert!(sapling_can_survive(&world, (8, 300, 8), oak));
+        // Support pierre : retirée par le hook de voisinage.
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
+    }
+
 }

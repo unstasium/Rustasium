@@ -183,17 +183,30 @@ pub fn draw_win_screen(gui: &mut GuiRenderer, scale: f32, lines: &[String], scro
     gui.draw_rect([0.0, 0.0, sw, sh], [0.0, 0.0, 0.0, 1.0]);
 
     // WinScreen.render : pose translatée de (0, −scroll).
-    // Logo : LogoRenderer.renderLogo(width, 1.0, height + 50) — texture
-    // `minecraft.png` + sous-titre « RUST EDITION » (ex-« Java Edition »).
+    // Logo : LogoRenderer.renderLogo(width, 1.0, height + 50) — logo
+    // personnalisé « MINECRAFT RUST EDITION » (1024×215) s'il est disponible,
+    // sinon logo Vanilla `minecraft.png` + sous-titre « RUST EDITION ».
     let logo_y = gh + 50.0 - scroll;
-    let logo_x = ((gw / 2.0).floor() - 128.0) * scale;
-    gui.draw_region(
-        "minecraft_textures_gui_title_minecraft",
-        [logo_x, logo_y * scale, 256.0 * scale, 44.0 * scale],
-        [0.0, 0.0, 1024.0, 176.0],
-        WHITE,
-    );
-    crate::ui::draw_edition_subtitle(gui, scale, logo_y + 37.0);
+    const RUST_LOGO: &str = "minecraft_textures_gui_title_minecraft_rust";
+    if gui.has_region(RUST_LOGO) {
+        let lw = 256.0 * scale;
+        let lh = lw * 215.0 / 1024.0;
+        gui.draw_region(
+            RUST_LOGO,
+            [sw / 2.0 - lw / 2.0, logo_y * scale, lw, lh],
+            [0.0, 0.0, 1024.0, 215.0],
+            WHITE,
+        );
+    } else {
+        let logo_x = ((gw / 2.0).floor() - 128.0) * scale;
+        gui.draw_region(
+            "minecraft_textures_gui_title_minecraft",
+            [logo_x, logo_y * scale, 256.0 * scale, 44.0 * scale],
+            [0.0, 0.0, 1024.0, 176.0],
+            WHITE,
+        );
+        crate::ui::draw_edition_subtitle(gui, scale, logo_y + 37.0);
+    }
 
     // Lignes : k = logo_y + 100, pas de 12 px (translations incluses).
     let left = ((gw / 2.0).floor() - 128.0) * scale;

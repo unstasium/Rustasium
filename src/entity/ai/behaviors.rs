@@ -28,7 +28,7 @@ use crate::physics::collision::{
     block_collision_boxes_for_state, block_collision_boxes_for_state_at,
 };
 use crate::physics::{Aabb, PlayerPhysics};
-use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER, CHUNK_SIZE_Y};
+use crate::world::chunk::{BLOCK_AIR, BLOCK_LAVA, BLOCK_WATER, CHUNK_SIZE_Y};
 use crate::world::world::World;
 
 const TAU: f32 = std::f32::consts::TAU;
@@ -210,6 +210,505 @@ pub fn pick_random_target_away(
         }
     }
     None
+}
+
+// ── Positions aléatoires de vol (`entity.ai.util`) ──────────────────────────
+//
+// Portage de `RandomPos`, `GoalUtils`, `HoverRandomPos`, `AirAndWaterRandomPos`,
+// `AirRandomPos` et `LandRandomPos` (1.20.1) pour les buts volants
+// (`Parrot.ParrotWanderGoal`, `WaterAvoidingRandomFlyingGoal`, `BeeWanderGoal`).
+//
+// Écarts documentés : `GoalUtils.mobRestricted` (restriction/home) et
+// `hasMalus` (table `WalkNodeEvaluator` par bloc) sont simplifiés — le malus
+// rejette uniquement lave et blocs de feu ; `isStableDestination` de
+// `FlyingPathNavigation` est approché par « bloc solide dessous, pieds dans
+// l'air » ; `nextDouble` Vanilla est approché par `rand01` (f32) sans changer
+// l'ordre des tirages.
+
+/// `BlockPos.containing(double, double, double)` : plancher des coordonnées.
+fn block_pos_containing(x: f32, y: f32, z: f32) -> (i32, i32, i32) {
+    (x.floor() as i32, y.floor() as i32, z.floor() as i32)
+}
+
+/// Borne haute de construction (`Level.getMaxBuildHeight`, exclue).
+fn max_build_height(world: &World) -> i32 {
+    world.dimension.min_y() + world.dimension.height()
+}
+
+fn outside_limits(world: &World, p: (i32, i32, i32)) -> bool {
+    p.1 < world.dimension.min_y() || p.1 > max_build_height(world)
+}
+
+fn is_solid_at(world: &World, p: (i32, i32, i32)) -> bool {
+    let state = world.get_state_world(p.0, p.1, p.2);
+    crate::world::chunk::Chunk::is_solid(crate::world::block::block_of_state(state))
+}
+
+fn is_water_at(world: &World, p: (i32, i32, i32)) -> bool {
+    world.get_block_world(p.0, p.1, p.2) == BLOCK_WATER
+}
+
+/// `GoalUtils.hasMalus` simplifié : lave et blocs de feu (cf. écart d'en-tête
+/// du bloc).
+fn has_malus_at(world: &World, p: (i32, i32, i32)) -> bool {
+    let id = world.get_block_world(p.0, p.1, p.2);
+    if id == BLOCK_LAVA {
+        return true;
+    }
+    let name = crate::minecraft_data::block_name(id);
+    name == "fire" || name == "soul_fire"
+}
+
+/// `RandomPos.generateRandomDirectionWithinRadians` (RandomPos.java:24-41).
+/// Retourne un décalage de bloc relatif `(dx, dy, dz)` ou `None` hors bornes.
+fn random_direction_within_radians(
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    y_offset: i32,
+    dir_x: f32,
+    dir_z: f32,
+    max_angle: f32,
+) -> Option<(i32, i32, i32)> {
+    let d0 = (dir_z as f64).atan2(dir_x as f64) - std::f64::consts::FRAC_PI_2;
+    let d1 = d0 + (2.0 * rand01(rng) as f64 - 1.0) * max_angle as f64;
+    let d2 = (rand01(rng) as f64).sqrt() * std::f64::consts::SQRT_2 * xz as f64;
+    let d3 = -d2 * d1.sin();
+    let d4 = d2 * d1.cos();
+    if d3.abs() > xz as f64 || d4.abs() > xz as f64 {
+        return None;
+    }
+    let i = rand_int(rng, (2 * y + 1) as u32) as i32 - y + y_offset;
+    Some((d3.floor() as i32, i, d4.floor() as i32))
+}
+
+/// `RandomPos.generateRandomDirection` (RandomPos.java:14-19).
+fn random_direction(rng: &mut u32, xz: i32, y: i32) -> (i32, i32, i32) {
+    let i = rand_int(rng, (2 * xz + 1) as u32) as i32 - xz;
+    let j = rand_int(rng, (2 * y + 1) as u32) as i32 - y;
+    let k = rand_int(rng, (2 * xz + 1) as u32) as i32 - xz;
+    (i, j, k)
+}
+
+/// `RandomPos.generateRandomPosTowardDirection` (RandomPos.java:94-118) sans
+/// restriction (`hasRestriction() == false`).
+fn random_pos_toward_direction(from: Vector3<f32>, dir: (i32, i32, i32)) -> (i32, i32, i32) {
+    let x = ((dir.0 as f64) + from.x as f64) as f32;
+    let y = ((dir.1 as f64) + from.y as f64) as f32;
+    let z = ((dir.2 as f64) + from.z as f64) as f32;
+    block_pos_containing(x, y, z)
+}
+
+/// `RandomPos.moveUpOutOfSolid` (RandomPos.java:49-60).
+fn move_up_out_of_solid(world: &World, mut p: (i32, i32, i32)) -> (i32, i32, i32) {
+    let max_y = max_build_height(world);
+    if !is_solid_at(world, p) {
+        return p;
+    }
+    p.1 += 1;
+    while p.1 < max_y && is_solid_at(world, p) {
+        p.1 += 1;
+    }
+    p
+}
+
+/// `RandomPos.moveUpToAboveSolid` (RandomPos.java:63-87).
+fn move_up_to_above_solid(
+    world: &World,
+    mut p: (i32, i32, i32),
+    above_solid_amount: i32,
+    max_y: i32,
+) -> (i32, i32, i32) {
+    if above_solid_amount < 0 {
+        return p;
+    }
+    if !is_solid_at(world, p) {
+        return p;
+    }
+    while p.1 < max_y && is_solid_at(world, p) {
+        p.1 += 1;
+    }
+    let base_y = p.1;
+    let mut next = p;
+    while next.1 < max_y && next.1 - base_y < above_solid_amount {
+        let up = (next.0, next.1 + 1, next.2);
+        if is_solid_at(world, up) {
+            break;
+        }
+        next = up;
+    }
+    next
+}
+
+/// `PathfinderMob.getWalkTargetValue` : 0 par défaut ; `Bee` renvoie 10 pour
+/// l'air et 0 sinon (`Bee.java:146-148`).
+fn walk_target_value(kind: MobKind, world: &World, p: (i32, i32, i32)) -> f32 {
+    if kind == MobKind::Bee {
+        if world.get_block_world(p.0, p.1, p.2) == BLOCK_AIR {
+            10.0
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
+
+/// `RandomPos.generateRandomPos` (RandomPos.java:89-108) : 10 essais, garde le
+/// meilleur score `getWalkTargetValue`, convertit en `Vec3.atBottomCenterOf`.
+fn best_random_block(
+    world: &World,
+    kind: MobKind,
+    rng: &mut u32,
+    mut candidate: impl FnMut(&mut u32) -> Option<(i32, i32, i32)>,
+) -> Option<Vector3<f32>> {
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best: Option<(i32, i32, i32)> = None;
+    for _ in 0..10 {
+        if let Some(p) = candidate(rng) {
+            let score = walk_target_value(kind, world, p) as f64;
+            if score > best_score {
+                best_score = score;
+                best = Some(p);
+            }
+        }
+    }
+    best.map(|(x, y, z)| Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5))
+}
+
+/// `HoverRandomPos.getPos` (HoverRandomPos.java:8-30) : direction dans un
+/// cône autour de `(dir_x, dir_z)`, destination remontée au-dessus du sol
+/// (`min_above..=max_above` blocs), hors eau et malus.
+pub fn hover_random_pos(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    dir_x: f32,
+    dir_z: f32,
+    max_angle: f32,
+    min_above_solid: i32,
+    max_above_solid: i32,
+) -> Option<Vector3<f32>> {
+    let max_y = max_build_height(world);
+    let span = (max_above_solid - min_above_solid + 1).max(1) as u32;
+    best_random_block(world, kind, rng, |rng| {
+        let dir = random_direction_within_radians(rng, xz, y, 0, dir_x, dir_z, max_angle)?;
+        let p = random_pos_toward_direction(from, dir);
+        let amount = min_above_solid + rand_int(rng, span) as i32;
+        let p = move_up_to_above_solid(world, p, amount, max_y);
+        if is_water_at(world, p) || has_malus_at(world, p) {
+            None
+        } else {
+            Some(p)
+        }
+    })
+}
+
+/// `AirAndWaterRandomPos.generateRandomPos` (AirAndWaterRandomPos.java:20-38) :
+/// direction dans un cône (`y_offset` décale la plage verticale), remontée
+/// hors du sol, eau autorisée.
+pub fn air_and_water_random_pos(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    y_offset: i32,
+    dir_x: f32,
+    dir_z: f32,
+    max_angle: f32,
+) -> Option<Vector3<f32>> {
+    best_random_block(world, kind, rng, |rng| {
+        let dir =
+            random_direction_within_radians(rng, xz, y, y_offset, dir_x, dir_z, max_angle)?;
+        let p = random_pos_toward_direction(from, dir);
+        if outside_limits(world, p) {
+            return None;
+        }
+        let p = move_up_out_of_solid(world, p);
+        if has_malus_at(world, p) {
+            None
+        } else {
+            Some(p)
+        }
+    })
+}
+
+/// `AirRandomPos.getPosTowards` (AirRandomPos.java:12-21) : comme
+/// `AirAndWaterRandomPos` mais rejette l'eau.
+pub fn air_random_pos_towards(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    y_offset: i32,
+    target: Vector3<f32>,
+    max_angle: f32,
+) -> Option<Vector3<f32>> {
+    let dir = target - from;
+    best_random_block(world, kind, rng, |rng| {
+        let delta =
+            random_direction_within_radians(rng, xz, y, y_offset, dir.x, dir.z, max_angle)?;
+        let p = random_pos_toward_direction(from, delta);
+        if outside_limits(world, p) {
+            return None;
+        }
+        let p = move_up_out_of_solid(world, p);
+        if is_water_at(world, p) || has_malus_at(world, p) {
+            None
+        } else {
+            Some(p)
+        }
+    })
+}
+
+/// `LandRandomPos.getPos` (LandRandomPos.java:14-30) : direction aléatoire
+/// ±`xz`/±`y`, destination remontée hors du sol, hors eau/malus et posée
+/// au-dessus d'un bloc solide (approximation de `isStableDestination`).
+fn land_random_pos_candidate(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    dir: (i32, i32, i32),
+) -> Option<(i32, i32, i32)> {
+    let p = random_pos_toward_direction(from, dir);
+    if outside_limits(world, p) {
+        return None;
+    }
+    let p = move_up_out_of_solid(world, p);
+    if is_water_at(world, p) || has_malus_at(world, p) {
+        return None;
+    }
+    // `FlyingPathNavigation.isStableDestination` simplifié : sol solide
+    // dessous et case des pieds vide.
+    let below = (p.0, p.1 - 1, p.2);
+    if !is_solid_at(world, below) {
+        return None;
+    }
+    Some(p)
+}
+
+/// `LandRandomPos.getPos(mob, xz, y)`.
+pub fn land_random_pos(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+) -> Option<Vector3<f32>> {
+    best_random_block(world, kind, rng, |rng| {
+        let dir = random_direction(rng, xz, y);
+        land_random_pos_candidate(world, kind, from, rng, xz, y, dir)
+    })
+}
+
+/// `LandRandomPos.getPosTowards` / `getPosAway` (via
+/// `RandomPos.generateRandomDirectionWithinRadians`).
+pub fn land_random_pos_towards(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    dir_x: f32,
+    dir_z: f32,
+    max_angle: f32,
+) -> Option<Vector3<f32>> {
+    best_random_block(world, kind, rng, |rng| {
+        let dir = random_direction_within_radians(rng, xz, y, 0, dir_x, dir_z, max_angle)?;
+        land_random_pos_candidate(world, kind, from, rng, xz, y, dir)
+    })
+}
+
+/// `Parrot.ParrotWanderGoal.getTreePos` (Parrot.java:416-439) : première
+/// position vide dont le bloc inférieur est une feuille ou un bois, dans la
+/// boîte `±3 × ±6 × ±3` (hors bloc du perroquet), avec la case supérieure
+/// vide. Approximation : `BlockTags.LOGS` reconnu par suffixe de nom
+/// (`_log`, `_wood`, `_stem`, `_hyphae`).
+pub fn parrot_tree_pos(world: &World, from: Vector3<f32>) -> Option<Vector3<f32>> {
+    let bx = from.x.floor() as i32;
+    let by = from.y.floor() as i32;
+    let bz = from.z.floor() as i32;
+    let is_leaves_or_log = |id: u16| -> bool {
+        let name = crate::minecraft_data::block_name(id);
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        name.ends_with("_leaves")
+            || name == "leaves"
+            || name.ends_with("_log")
+            || name.ends_with("_wood")
+            || name.ends_with("_stem")
+            || name.ends_with("_hyphae")
+    };
+    for x in (bx - 3)..=(bx + 3) {
+        for y in (by - 6)..=(by + 6) {
+            for z in (bz - 3)..=(bz + 3) {
+                if (x, y, z) == (bx, by, bz) {
+                    continue;
+                }
+                let below = world.get_block_world(x, y - 1, z);
+                if !is_leaves_or_log(below) {
+                    continue;
+                }
+                if world.get_block_world(x, y, z) == BLOCK_AIR
+                    && world.get_block_world(x, y + 1, z) == BLOCK_AIR
+                {
+                    return Some(Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `WaterAvoidingRandomFlyingGoal.getPosition` (WaterAvoidingRandomFlyingGoal.java:10-24)
+/// sans le cas eau : `nextFloat() >= 0.001F` → `LandRandomPos(10, 7)`, sinon
+/// `super.getPosition()` (`HoverRandomPos` 8/7 → `AirAndWaterRandomPos`
+/// 8/4/-2). `in_water` est traité par l'appelant (`LandRandomPos(15, 7)`).
+fn water_avoiding_flying_super(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    yaw: f32,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
+    let rad = yaw.to_radians();
+    let dir_x = rad.cos();
+    let dir_z = rad.sin();
+    hover_random_pos(
+        world,
+        kind,
+        from,
+        rng,
+        8,
+        7,
+        dir_x,
+        dir_z,
+        std::f32::consts::FRAC_PI_2,
+        3,
+        1,
+    )
+    .or_else(|| {
+        air_and_water_random_pos(
+            world,
+            kind,
+            from,
+            rng,
+            8,
+            4,
+            -2,
+            dir_x,
+            dir_z,
+            std::f32::consts::FRAC_PI_2,
+        )
+    })
+}
+
+/// `WaterAvoidingRandomFlyingGoal.getPosition` (1.20.1).
+pub fn water_avoiding_random_flying_target(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    in_water: bool,
+    yaw: f32,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
+    if in_water {
+        return land_random_pos(world, kind, from, rng, 15, 7)
+            .or_else(|| water_avoiding_flying_super(world, kind, from, yaw, rng));
+    }
+    if rand01(rng) >= 0.001 {
+        land_random_pos(world, kind, from, rng, 10, 7)
+    } else {
+        water_avoiding_flying_super(world, kind, from, yaw, rng)
+    }
+}
+
+/// `Parrot.ParrotWanderGoal.getPosition` (Parrot.java:407-415) :
+/// `getTreePos()` prioritaire (si `nextFloat() >= 0.001`), sinon
+/// `WaterAvoidingRandomFlyingGoal.getPosition` ; en eau, `LandRandomPos(15,15)`
+/// est d'abord tenté avant l'appel à `getTreePos` (qui l'écrase s'il renvoie
+/// une position).
+pub fn parrot_wander_target(
+    world: &World,
+    kind: MobKind,
+    from: Vector3<f32>,
+    in_water: bool,
+    yaw: f32,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
+    let mut vec = if in_water {
+        land_random_pos(world, kind, from, rng, 15, 15)
+    } else {
+        None
+    };
+    if rand01(rng) >= 0.001 {
+        vec = parrot_tree_pos(world, from);
+    }
+    match vec {
+        Some(v) => Some(v),
+        None => water_avoiding_random_flying_target(world, kind, from, in_water, yaw, rng),
+    }
+}
+
+/// `Bee.BeeWanderGoal.findPos` (Bee.java:1203-1216) : direction vers la ruche
+/// si elle est valide et à plus de 22 blocs (`hive_dir`), sinon regard ;
+/// `HoverRandomPos(8, 7, …, π/2, 3, 1)` puis `AirAndWaterRandomPos(8, 4, -2,
+/// …, π/2)`.
+pub fn bee_wander_target(
+    world: &World,
+    from: Vector3<f32>,
+    yaw: f32,
+    hive_dir: Option<Vector3<f32>>,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
+    let (dir_x, dir_z) = match hive_dir {
+        Some(d) if d.magnitude2() > 1.0e-8 => {
+            let n = d.normalize();
+            (n.x, n.z)
+        }
+        _ => {
+            let rad = yaw.to_radians();
+            (rad.cos(), rad.sin())
+        }
+    };
+    hover_random_pos(
+        world,
+        MobKind::Bee,
+        from,
+        rng,
+        8,
+        7,
+        dir_x,
+        dir_z,
+        std::f32::consts::FRAC_PI_2,
+        3,
+        1,
+    )
+    .or_else(|| {
+        air_and_water_random_pos(
+            world,
+            MobKind::Bee,
+            from,
+            rng,
+            8,
+            4,
+            -2,
+            dir_x,
+            dir_z,
+            std::f32::consts::FRAC_PI_2,
+        )
+    })
 }
 
 // ── Enderman : regard + téléportation ───────────────────────────────────────
@@ -722,6 +1221,14 @@ pub fn follow_range(kind: MobKind) -> f32 {
         MobKind::Ravager => 32.0,  // Ravager.java:1664
         MobKind::PolarBear => 20.0, // PolarBear.java:716
         MobKind::Llama | MobKind::TraderLlama => 40.0, // Llama.java:131
+        // Ghast : `createAttributes` ajoute `FOLLOW_RANGE` 100
+        // (Ghast.java:93) ; le tir reste à 64 blocs (`d² < 4096`).
+        MobKind::Ghast => 100.0,
+        MobKind::Vex => 16.0,
+        // Bee : `FOLLOW_RANGE` 48 (Bee.java:526) ; Wither 40
+        // (WitherBoss.java:462).
+        MobKind::Bee => 48.0,
+        MobKind::Wither => 40.0,
         MobKind::Vindicator => 12.0, // Vindicator.java:1953
         MobKind::Evoker => 12.0,   // Evoker.java:1370
         _ => 16.0,
@@ -1058,5 +1565,94 @@ mod tests {
         assert_eq!(swim_speed(MobKind::Squid), 0.2);
         // `HoglinAi.java:73` : `AnimalMakeLove(HOGLIN, 0.6F)`.
         assert_eq!(breed_speed(MobKind::Hoglin), 0.6);
+        // `createAttributes` : FOLLOW_RANGE 100 Ghast (Ghast.java:93),
+        // 48 Bee (Bee.java:526), 40 Wither (WitherBoss.java:462).
+        assert_eq!(follow_range(MobKind::Ghast), 100.0);
+        assert_eq!(follow_range(MobKind::Bee), 48.0);
+        assert_eq!(follow_range(MobKind::Wither), 40.0);
+    }
+
+    /// Positions aléatoires de vol (`HoverRandomPos`, `AirAndWaterRandomPos`,
+    /// `ParrotWanderGoal.getTreePos`, `WaterAvoidingRandomFlyingGoal`).
+    #[test]
+    fn positions_de_vol_hover_air_et_arbre() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let from = Vector3::new(16.5, 303.0, 16.5);
+        let mut rng = 0x5EEDu32;
+        let target = hover_random_pos(
+            &world,
+            MobKind::Parrot,
+            from,
+            &mut rng,
+            8,
+            7,
+            1.0,
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+            3,
+            1,
+        )
+        .expect("HoverRandomPos doit trouver une cible");
+        assert!(target.y >= 299.0 && target.y <= 312.0, "y={}", target.y);
+        let (tx, ty, tz) = (
+            target.x.floor() as i32,
+            target.y.floor() as i32,
+            target.z.floor() as i32,
+        );
+        assert_ne!(world.get_block_world(tx, ty, tz), BLOCK_WATER);
+        assert!(!is_solid_at(&world, (tx, ty, tz)));
+        assert!(
+            air_and_water_random_pos(
+                &world,
+                MobKind::Bee,
+                from,
+                &mut rng,
+                8,
+                4,
+                -2,
+                1.0,
+                0.0,
+                std::f32::consts::FRAC_PI_2,
+            )
+            .is_some(),
+            "AirAndWaterRandomPos"
+        );
+
+        // Arbre : case vide au-dessus de feuilles.
+        let leaves = crate::minecraft_data::id_by_name("oak_leaves").expect("oak_leaves");
+        world.set_block_world(18, 302, 16, leaves);
+        world.set_block_world(18, 303, 16, BLOCK_AIR);
+        world.set_block_world(18, 304, 16, BLOCK_AIR);
+        let tree = parrot_tree_pos(&world, from).expect("arbre");
+        assert_eq!(tree, Vector3::new(18.5, 303.0, 16.5));
+
+        // Déterminisme : même graine → même cible (avion/land/air).
+        let mut a = 42u32;
+        let mut b = 42u32;
+        assert_eq!(
+            water_avoiding_random_flying_target(
+                &world,
+                MobKind::Wither,
+                from,
+                false,
+                0.0,
+                &mut a
+            ),
+            water_avoiding_random_flying_target(
+                &world,
+                MobKind::Wither,
+                from,
+                false,
+                0.0,
+                &mut b
+            )
+        );
+        let mut a = 7u32;
+        let mut b = 7u32;
+        assert_eq!(
+            land_random_pos(&world, MobKind::Parrot, from, &mut a, 10, 7),
+            land_random_pos(&world, MobKind::Parrot, from, &mut b, 10, 7)
+        );
     }
 }

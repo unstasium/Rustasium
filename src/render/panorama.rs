@@ -13,6 +13,7 @@
 
 use cgmath::{perspective, vec3, Deg, Matrix4, SquareMatrix};
 use image::{imageops::FilterType, RgbaImage};
+use std::path::{Path, PathBuf};
 
 /// Taille (carrée) de chaque face. Les panoramas Vanilla sont en 1024×1024.
 const FACE_SIZE: u32 = 1024;
@@ -409,18 +410,32 @@ fn fallback_face() -> RgbaImage {
     RgbaImage::from_pixel(FACE_SIZE, FACE_SIZE, image::Rgba(FALLBACK_COLOR))
 }
 
-/// Charge `panorama_<index>.png` et le redimensionne en 1024×1024 si besoin.
-fn load_face(index: usize) -> RgbaImage {
-    let path = format!(
-        "./assets/minecraft/textures/gui/title/background/panorama_{}.png",
-        index
-    );
-    let mut img = match image::open(&path) {
-        Ok(img) => img.to_rgba8(),
+/// Une image est un placeholder 1×1 factice (faces panorama du JAR 1.20.1)
+/// quand ses deux dimensions tiennent dans 16 px.
+fn placeholder_too_small(width: u32, height: u32) -> bool {
+    width <= 16 && height <= 16
+}
+
+/// Charge une face depuis un chemin donné et la redimensionne en 1024×1024 si
+/// besoin ; un fichier absent/illisible ou un placeholder 1×1 renvoie la face
+/// de repli.
+fn load_face_from(path: &Path, index: usize) -> RgbaImage {
+    let mut img = match image::open(path) {
+        Ok(img) => {
+            let (w, h) = (img.width(), img.height());
+            if placeholder_too_small(w, h) {
+                eprintln!(
+                    "[PANORAMA] fichier factice (placeholder {w}×{h}) ignoré : {} — fond uni de repli",
+                    path.display()
+                );
+                return fallback_face();
+            }
+            img.to_rgba8()
+        }
         Err(err) => {
             eprintln!(
                 "[PANORAMA] fichier manquant : {} (face {index}, {err}) — fond uni de repli",
-                path
+                path.display()
             );
             return fallback_face();
         }
@@ -429,6 +444,15 @@ fn load_face(index: usize) -> RgbaImage {
         img = image::imageops::resize(&img, FACE_SIZE, FACE_SIZE, FilterType::Triangle);
     }
     img
+}
+
+/// Charge `panorama_<index>.png` et le redimensionne en 1024×1024 si besoin.
+fn load_face(index: usize) -> RgbaImage {
+    let path = PathBuf::from(format!(
+        "./assets/minecraft/textures/gui/title/background/panorama_{}.png",
+        index
+    ));
+    load_face_from(&path, index)
 }
 
 #[cfg(test)]
@@ -468,5 +492,51 @@ mod tests {
         let p = m * cgmath::vec4(0.0, 0.0, 1.0, 1.0);
         assert!(p.w > 0.0);
         assert!(p.y / p.w > 0.0, "face +Z au-dessus du centre : {p:?}");
+    }
+
+    fn write_test_png(tag: &str, width: u32, height: u32, color: [u8; 4]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "mcrs-panorama-{tag}-{}.png",
+            std::process::id()
+        ));
+        let img = RgbaImage::from_pixel(width, height, image::Rgba(color));
+        img.save(&path).expect("écriture PNG temporaire");
+        path
+    }
+
+    #[test]
+    fn placeholder_too_small_detects_tiny_images() {
+        assert!(placeholder_too_small(1, 1));
+        assert!(placeholder_too_small(16, 16));
+        assert!(!placeholder_too_small(17, 17));
+        assert!(!placeholder_too_small(1024, 1024));
+    }
+
+    #[test]
+    fn load_face_from_ignores_placeholder_png() {
+        let path = write_test_png("placeholder", 1, 1, [255, 0, 0, 255]);
+        let face = load_face_from(&path, 0);
+        assert_eq!(face.dimensions(), (FACE_SIZE, FACE_SIZE));
+        assert_eq!(face.get_pixel(0, 0).0, FALLBACK_COLOR);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn load_face_from_loads_valid_panorama() {
+        let path = write_test_png("valid", 1024, 1024, [10, 20, 30, 255]);
+        let face = load_face_from(&path, 1);
+        assert_eq!(face.dimensions(), (FACE_SIZE, FACE_SIZE));
+        assert_eq!(face.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        let _ = std::fs::remove_file(&path);
+
+        // > 16×16 mais pas 1024×1024 : redimensionné (pas de repli).
+        let small_valid = write_test_png("valid-small", 32, 32, [40, 50, 60, 255]);
+        let face = load_face_from(&small_valid, 2);
+        assert_eq!(face.dimensions(), (FACE_SIZE, FACE_SIZE));
+        assert_eq!(
+            face.get_pixel(FACE_SIZE / 2, FACE_SIZE / 2).0,
+            [40, 50, 60, 255]
+        );
+        let _ = std::fs::remove_file(small_valid);
     }
 }

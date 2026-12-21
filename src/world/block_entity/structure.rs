@@ -13,12 +13,18 @@
 //     `showAir`, `showBoundingBox` — exactement les champs sérialisés par
 //     `StructureBlockEntity.saveAdditional` ;
 //   · SAVE : capture la zone du monde dans un `StructureTemplate`
-//     (`template.rs`, `fillFromWorld`) et écrit
-//     `generated/minecraft/structures/<path>.nbt` (GZIP) — avec repli de
-//     lecture sur `structures/<name>.nbt` et les structures du jeu ;
-//   · LOAD : relit le template et le place avec rotation/miroir/intégrité ;
+//     (`template.rs`, `fillFromWorld`). Le bouton SAVE (`saveStructure(true)`)
+//     écrit `generated/minecraft/structures/<path>.nbt` (GZIP) et met le
+//     template dans le dépôt mémoire (`StructureTemplateManager` approché) ;
+//     le déclencheur redstone (`saveStructure(false)`) ne remplit que le dépôt
+//     mémoire, sans écriture disque ; repli de lecture sur
+//     `structures/<name>.nbt` et les structures du jeu ;
+//   · LOAD (`get` du dépôt puis disque, cache du dépôt) : place avec
+//     rotation/miroir/intégrité ;
 //   · CORNER : `detectSize` scanne les blocs de structure voisins (80 blocs)
-//     de même nom et mode CORNER pour en déduire offset + taille ;
+//     de même nom et mode CORNER pour en déduire offset + taille ; le
+//     déclencheur redstone (`unloadStructure`) retire le template du dépôt
+//     mémoire (sans supprimer de fichier disque) ;
 //   · DATA : aucune action de zone (metadata seulement).
 //
 // Le NBT du block entity est exposé par `to_nbt`/`from_nbt` (noms Vanilla
@@ -431,20 +437,24 @@ impl StructureState {
             .find(|path| path.is_file())
     }
 
-    /// `StructureBlockEntity.saveStructure(true)` : capture la zone et écrit
-    /// le fichier. Retourne le chemin écrit.
-    pub fn save_structure_at(
+    /// Capture commune à `saveStructure(true)` et `saveStructure(false)` :
+    /// `StructureTemplateManager.getOrCreate(structureName)` +
+    /// `fillFromWorld` + `setAuthor` (+ répartition du coffre double moteur en
+    /// deux moitiés). Valide le mode SAVE, le nom et la ressource
+    /// (`ResourceLocationException` → `Err`).
+    fn build_template(
         &self,
         world: &crate::world::world::World,
-        world_dir: &Path,
         block_pos: (i32, i32, i32),
-    ) -> Result<PathBuf, String> {
+    ) -> Result<StructureTemplate, String> {
         if self.mode != StructureMode::Save {
             return Err("le bloc n'est pas en mode SAVE".to_string());
         }
         if self.name.is_empty() {
             return Err("aucun nom de structure".to_string());
         }
+        // `ResourceLocation.tryParse` : nom invalide → échec de `saveStructure`.
+        split_name_checked(&self.name)?;
         let start = (
             block_pos.0 + self.pos.0,
             block_pos.1 + self.pos.1,
@@ -459,7 +469,27 @@ impl StructureState {
             ignore,
         );
         capture_double_chest_nbt(world, start, &mut template);
+        Ok(template)
+    }
+
+    /// `StructureBlockEntity.saveStructure(true)` : capture la zone, met le
+    /// template dans le dépôt mémoire et écrit le fichier. Retourne le chemin
+    /// écrit.
+    pub fn save_structure_at(
+        &self,
+        world: &crate::world::world::World,
+        world_dir: &Path,
+        block_pos: (i32, i32, i32),
+    ) -> Result<PathBuf, String> {
+        let template = self.build_template(world, block_pos)?;
         let path = Self::save_path(world_dir, &self.name)?;
+        // `getOrCreate` : le template rempli reste dans le dépôt mémoire même
+        // si l'écriture disque échoue ensuite.
+        crate::world::gen::structure::template::repository_insert(
+            &self.name,
+            template.clone(),
+            &self.author,
+        );
         template.save(&path, &self.author)?;
         Ok(path)
     }
@@ -481,13 +511,28 @@ impl StructureState {
         if self.name.is_empty() {
             return Err("aucun nom de structure".to_string());
         }
-        let path = Self::resolve_load_path(world_dir, &self.name)
-            .ok_or_else(|| format!("structure '{}' introuvable", self.name))?;
-        let template = StructureTemplate::load(&path)?;
-        if let Some(author) = StructureTemplate::read_author(&path) {
-            if !author.is_empty() {
-                self.author = author;
-            }
+        // `StructureTemplateManager.get(structureName)` :
+        // `structureRepository.computeIfAbsent(name, tryLoad)` — le dépôt
+        // mémoire (déclencheur SAVE, lecture précédente) est consulté avant le
+        // disque et le template chargé depuis le disque y est mis en cache.
+        let (template, author) =
+            if let Some(found) = crate::world::gen::structure::template::repository_get(&self.name)
+            {
+                found
+            } else {
+                let path = Self::resolve_load_path(world_dir, &self.name)
+                    .ok_or_else(|| format!("structure '{}' introuvable", self.name))?;
+                let template = StructureTemplate::load(&path)?;
+                let author = StructureTemplate::read_author(&path).unwrap_or_default();
+                crate::world::gen::structure::template::repository_insert(
+                    &self.name,
+                    template.clone(),
+                    &author,
+                );
+                (template, author)
+            };
+        if !author.is_empty() {
+            self.author = author;
         }
         let size = template.size;
         let changed = size != self.size;
@@ -539,22 +584,32 @@ impl StructureState {
                     );
                     let pos = (target.0 + rel.0, target.1 + rel.1, target.2 + rel.2);
                     let block_id = world.get_block_world(pos.0, pos.1, pos.2);
-                    let anvil = crate::world::block_entity::structure::gen_to_anvil(nbt);
-                    if let Some(be) = crate::world::block_entity::structure::block_entity_from_nbt(
-                        pos, &anvil, block_id,
-                    ) {
-                        // `CampfireBlockEntity` : `lit` vit dans l'état de bloc,
-                        // pas dans le NBT ; on aligne le miroir moteur.
-                        let be = match be {
-                            BlockEntity::Campfire(mut campfire) => {
-                                let state = world.get_state_world(pos.0, pos.1, pos.2);
-                                campfire.lit =
-                                    crate::world::block::property(state, "lit") != Some("false");
-                                BlockEntity::Campfire(campfire)
-                            }
-                            other => other,
-                        };
-                        crate::world::block_entity::store(pos, be);
+                    let block_state = world.get_state_world(pos.0, pos.1, pos.2);
+                    let block_name = crate::minecraft_data::block_name(block_id);
+                    if crate::world::command_block::is_command_block_block(block_id) {
+                        // `CommandBlockBlockEntity.load` : registre
+                        // `World::command_blocks` + propriétés `facing`/
+                        // `conditional` de l'état de bloc posé.
+                        let id = crate::world::command_block::mode_for_block_name(block_name)
+                            .map(|mode| mode.java_id())
+                            .unwrap_or("minecraft:command_block");
+                        let anvil = crate::world::block_entity::structure::gen_to_anvil(nbt);
+                        if let Some(mut data) =
+                            crate::world::command_block::from_anvil(id, &anvil)
+                        {
+                            crate::world::command_block::apply_block_state(
+                                &mut data,
+                                block_state,
+                            );
+                            world.command_blocks.register(pos, data);
+                        }
+                    } else {
+                        // `BlockEntity.load(nbt)` pour le registre `BlockEntity`
+                        // (y compris le `CampfireBlockEntity` dont `lit` vit dans
+                        // l'état de bloc) et l'alambic (`container::brewing`).
+                        crate::world::gen::structure::template::materialize_block_entity_nbt(
+                            pos, nbt, block_state,
+                        );
                     }
                 }
             }
@@ -1429,6 +1484,181 @@ fn read_patterns(tag: &AnvilTag) -> Vec<crate::minecraft_data::BannerPatternInst
         .collect()
 }
 
+fn potion_kind_from_base(base: &str) -> Option<crate::container::brewing::PotionKind> {
+    use crate::container::brewing::PotionKind;
+    Some(match base {
+        "water" => PotionKind::Water,
+        "mundane" => PotionKind::Mundane,
+        "thick" => PotionKind::Thick,
+        "awkward" => PotionKind::Awkward,
+        "night_vision" => PotionKind::NightVision,
+        "invisibility" => PotionKind::Invisibility,
+        "leaping" => PotionKind::Leaping,
+        "slowness" => PotionKind::Slowness,
+        "swiftness" => PotionKind::Swiftness,
+        "healing" => PotionKind::Healing,
+        "harming" => PotionKind::Harming,
+        "poison" => PotionKind::Poison,
+        "regeneration" => PotionKind::Regeneration,
+        "fire_resistance" => PotionKind::FireResistance,
+        "water_breathing" => PotionKind::WaterBreathing,
+        "strength" => PotionKind::Strength,
+        "weakness" => PotionKind::Weakness,
+        "luck" => PotionKind::Luck,
+        "slow_falling" => PotionKind::SlowFalling,
+        "turtle_master" => PotionKind::TurtleMaster,
+        _ => return None,
+    })
+}
+
+fn potion_base_java_name(kind: crate::container::brewing::PotionKind) -> &'static str {
+    use crate::container::brewing::PotionKind;
+    match kind {
+        PotionKind::Water => "water",
+        PotionKind::Mundane => "mundane",
+        PotionKind::Thick => "thick",
+        PotionKind::Awkward => "awkward",
+        PotionKind::NightVision => "night_vision",
+        PotionKind::Invisibility => "invisibility",
+        PotionKind::Leaping => "leaping",
+        PotionKind::Slowness => "slowness",
+        PotionKind::Swiftness => "swiftness",
+        PotionKind::Healing => "healing",
+        PotionKind::Harming => "harming",
+        PotionKind::Poison => "poison",
+        PotionKind::Regeneration => "regeneration",
+        PotionKind::FireResistance => "fire_resistance",
+        PotionKind::WaterBreathing => "water_breathing",
+        PotionKind::Strength => "strength",
+        PotionKind::Weakness => "weakness",
+        PotionKind::Luck => "luck",
+        PotionKind::SlowFalling => "slow_falling",
+        PotionKind::TurtleMaster => "turtle_master",
+    }
+}
+
+/// Nom enregistré Vanilla (`PotionUtils.getPotion(stack)` → `Potion.getName`).
+fn potion_java_name(potion: crate::container::brewing::BrewedPotion) -> String {
+    use crate::container::brewing::{has_long, has_strong, PotionVariant};
+    let base = potion_base_java_name(potion.kind);
+    match potion.variant {
+        PotionVariant::Normal => base.to_string(),
+        PotionVariant::Long if has_long(potion.kind) => format!("long_{base}"),
+        PotionVariant::Strong if has_strong(potion.kind) => format!("strong_{base}"),
+        _ => base.to_string(),
+    }
+}
+
+/// `PotionUtils.getPotion(stack)` : nom `<prefix>_<base>` (namespace retiré)
+/// + forme d'item (`potion`/`splash_potion`/`lingering_potion`). `None` si
+/// l'identifiant est inconnu (`Potions.EMPTY` n'a pas d'équivalent moteur).
+fn brewed_potion_from_item(
+    stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+) -> Option<crate::container::brewing::BrewedPotion> {
+    use crate::container::brewing::{has_long, has_strong, PotionVariant};
+    let form = crate::container::brewing::potion_form(stack)?;
+    let raw = meta.and_then(|m| m.potion.as_deref()).unwrap_or("water");
+    let raw = raw.strip_prefix("minecraft:").unwrap_or(raw);
+    let (variant, base) = if let Some(rest) = raw.strip_prefix("long_") {
+        (PotionVariant::Long, rest)
+    } else if let Some(rest) = raw.strip_prefix("strong_") {
+        (PotionVariant::Strong, rest)
+    } else {
+        (PotionVariant::Normal, raw)
+    };
+    let kind = potion_kind_from_base(base)?;
+    if variant == PotionVariant::Long && !has_long(kind) {
+        return None;
+    }
+    if variant == PotionVariant::Strong && !has_strong(kind) {
+        return None;
+    }
+    Some(crate::container::brewing::BrewedPotion {
+        kind,
+        variant,
+        form,
+    })
+}
+
+/// `BrewingStandBlockEntity.load` (`Items` 5 slots, `BrewTime` Short, `Fuel`
+/// Byte) : reconstruit un `BrewingState` depuis le compound Anvil d'un
+/// template ou d'un bloc de commande `/data`. `CustomName` n'est pas porté
+/// par `BrewingState` (écart documenté).
+pub fn brewing_state_from_anvil(
+    tag: &AnvilTag,
+) -> Option<crate::container::brewing::BrewingState> {
+    use crate::container::brewing::BrewingState;
+    let mut state = BrewingState::new();
+    for (slot, stack, meta) in read_items(tag) {
+        match slot {
+            0..=2 => {
+                if let Some(potion) = brewed_potion_from_item(stack, meta.as_ref()) {
+                    state.set_bottle(slot, Some(potion));
+                }
+            }
+            3 => state.ingredient = stack,
+            4 => state.fuel = stack,
+            _ => {}
+        }
+    }
+    state.brew_time = int_field(tag, "BrewTime", 0).clamp(0, i16::MAX as i32) as u32;
+    state.fuel_uses = int_field(tag, "Fuel", 0).clamp(0, 127) as u32;
+    Some(state)
+}
+
+/// `BrewingStandBlockEntity.saveAdditional` : `id`, coordonnées, `Items` (5
+/// slots : `0..=2` fioles avec `tag.Potion`, `3` ingrédient, `4` carburant),
+/// `BrewTime` (Short) et `Fuel` (Byte). Utilisé par `fillFromWorld`/templates.
+pub fn brewing_stand_to_anvil(
+    pos: Pos,
+    state: &crate::container::brewing::BrewingState,
+) -> AnvilTag {
+    let mut tag = block_entity_base("minecraft:brewing_stand", pos);
+    let mut items: Vec<AnvilTag> = Vec::new();
+    for slot in 0..3 {
+        let Some(potion) = state.bottle(slot) else {
+            continue;
+        };
+        let mut item = AnvilTag::Compound(vec![
+            ("Slot".to_string(), AnvilTag::Byte(slot as i8)),
+            (
+                "id".to_string(),
+                AnvilTag::String(format!("minecraft:{}", potion.form.item_name())),
+            ),
+            ("Count".to_string(), AnvilTag::Byte(1)),
+        ]);
+        let mut nested = AnvilTag::Compound(Vec::new());
+        nested.set(
+            "Potion",
+            AnvilTag::String(format!("minecraft:{}", potion_java_name(potion))),
+        );
+        item.set("tag", nested);
+        items.push(item);
+    }
+    for (slot, stack) in [(3usize, state.ingredient), (4usize, state.fuel)] {
+        if stack.is_empty() {
+            continue;
+        }
+        let mut item = super::brushable::item_stack_to_anvil(&stack, None, None);
+        item.set("Slot", AnvilTag::Byte(slot as i8));
+        items.push(item);
+    }
+    tag.set(
+        "Items",
+        AnvilTag::List {
+            elem_type: 10,
+            items,
+        },
+    );
+    tag.set(
+        "BrewTime",
+        AnvilTag::Short(state.brew_time.min(i16::MAX as u32) as i16),
+    );
+    tag.set("Fuel", AnvilTag::Byte(state.fuel_uses.min(127) as i8));
+    tag
+}
+
 /// `BlockEntity.load` d'un compound Anvil capturé dans un template.
 ///
 /// `block_id` est le bloc **posé** à `pos` (couleur de bannière, variantes de
@@ -1745,15 +1975,12 @@ pub fn clear_pending_redstone_triggers() {
 
 /// Exécute les actions en attente (`StructureBlock.trigger`).
 ///
-/// `root` est le chemin **monde** (`crate::saves::world_path`) : SAVE écrit
-/// `generated/<namespace>/structures/<path>.nbt`, LOAD le place, CORNER le
-/// supprime. Renvoie les positions traitées (diagnostic/tests).
-///
-/// Écart documenté : Vanilla `trigger` SAVE appelle `saveStructure(false)`, qui
-/// ne fait que remplir le template **en mémoire** du `StructureTemplateManager`
-/// (pas d'écriture disque). Le moteur n'a pas de gestionnaire de templates en
-/// mémoire : le trigger SAVE écrit donc le fichier généré, comme le bouton
-/// SAVE de l'écran.
+/// `root` est le chemin **monde** (`crate::saves::world_path`) : SAVE remplit
+/// le template **en mémoire** du dépôt (`saveStructure(false)`, aucune écriture
+/// disque), LOAD le place depuis le dépôt ou le disque, CORNER retire le
+/// template du dépôt (`unloadStructure` → `StructureTemplateManager.remove`,
+/// sans supprimer de fichier disque). Renvoie les positions traitées
+/// (diagnostic/tests).
 pub fn process_pending_redstone_triggers(
     world: &mut crate::world::world::World,
     root: &Path,
@@ -1765,23 +1992,25 @@ pub fn process_pending_redstone_triggers(
         };
         let result = match pending.action {
             StructureRedstoneAction::Save => state
-                .save_structure_at(world, root, pending.pos)
-                .map(|_| ()),
+                .build_template(world, pending.pos)
+                .map(|template| {
+                    // `saveStructure(false)` : `getOrCreate` + `fillFromWorld`
+                    // + `setAuthor`, sans `StructureTemplateManager.save`.
+                    crate::world::gen::structure::template::repository_insert(
+                        &state.name,
+                        template,
+                        &state.author,
+                    );
+                }),
             StructureRedstoneAction::Load => state
                 .load_structure(world, root, pending.pos, false)
                 .map(|_| ()),
             StructureRedstoneAction::Unload => {
                 // `StructureBlockEntity.unloadStructure` :
-                // `StructureTemplateManager.remove(structureName)`.
-                match StructureState::save_path(root, &state.name) {
-                    Ok(path) => {
-                        if path.is_file() {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
+                // `StructureTemplateManager.remove(structureName)` (dépôt
+                // mémoire uniquement, le fichier disque n'est pas supprimé).
+                crate::world::gen::structure::template::repository_remove(&state.name);
+                Ok(())
             }
             StructureRedstoneAction::None => Ok(()),
         };
@@ -2401,20 +2630,23 @@ mod tests {
     }
 
     #[test]
-    fn redstone_save_trigger_writes_the_template() {
+    fn redstone_save_trigger_fills_memory_repository_without_file() {
         data();
         clear_pending_redstone_triggers();
+        crate::world::gen::structure::template::repository_remove("test:redstone_save");
         let dir = temp_dir("redstone_save");
         let stone = crate::world::block::default_state(
             crate::minecraft_data::id_by_name("stone").unwrap(),
         );
         let mut world = crate::world::world::World::with_seed(7);
         world.get_or_create_chunk(12, 12);
+        world.get_or_create_chunk(13, 12);
         let pos = (200, 80, 202);
         let start = (200, 80, 202);
         world.set_state_world(start.0, start.1, start.2, stone);
         let mut state = StructureState::default();
         state.name = "test:redstone_save".to_string();
+        state.author = "Redstone".to_string();
         state.mode = StructureMode::Save;
         state.pos = (0, 0, 0);
         state.size = (1, 1, 1);
@@ -2425,13 +2657,240 @@ mod tests {
             Some(StructureRedstoneAction::Save)
         );
         assert_eq!(process_pending_redstone_triggers(&mut world, &dir), vec![pos]);
+        // `saveStructure(false)` : aucun fichier disque, template dans le dépôt
+        // mémoire du `StructureTemplateManager`.
         let path = StructureState::save_path(&dir, "test:redstone_save").unwrap();
-        assert!(path.is_file(), "le trigger SAVE écrit le template");
-        assert_eq!(
-            StructureTemplate::load(&path).expect("relecture").size,
-            (1, 1, 1)
+        assert!(!path.exists(), "le trigger SAVE n'écrit pas de fichier");
+        let (template, author) =
+            crate::world::gen::structure::template::repository_get("test:redstone_save")
+                .expect("template en mémoire");
+        assert_eq!(template.size, (1, 1, 1));
+        assert_eq!(author, "Redstone");
+
+        // LOAD relit le dépôt mémoire (aucun fichier sur disque) et place le bloc.
+        let target = (220, 80, 202);
+        world.set_state_world(
+            target.0,
+            target.1,
+            target.2,
+            crate::world::block::default_state(crate::minecraft_data::id_by_name("air").unwrap()),
         );
+        let mut load = match crate::world::block_entity::take(pos) {
+            Some(BlockEntity::Structure(s)) => s,
+            other => panic!("bloc de structure attendu, obtenu {other:?}"),
+        };
+        load.mode = StructureMode::Load;
+        assert!(load
+            .load_structure(&mut world, &dir, target, false)
+            .expect("chargement depuis le dépôt"));
+        assert_eq!(world.get_state_world(target.0, target.1, target.2), stone);
+        assert_eq!(load.author, "Redstone");
+        crate::world::gen::structure::template::repository_remove("test:redstone_save");
         crate::world::block_entity::forget(pos);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CORNER redstone (`unloadStructure`) retire le template du dépôt mémoire
+    /// sans supprimer le fichier disque (`StructureTemplateManager.remove`).
+    #[test]
+    fn redstone_corner_unloads_memory_without_deleting_file() {
+        data();
+        clear_pending_redstone_triggers();
+        crate::world::gen::structure::template::repository_remove("test:unload");
+        let dir = temp_dir("redstone_unload");
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+        );
+        let mut world = crate::world::world::World::with_seed(8);
+        world.get_or_create_chunk(12, 12);
+        let pos = (201, 80, 203);
+        world.set_state_world(pos.0, pos.1, pos.2, stone);
+        let mut save = StructureState::default();
+        save.name = "test:unload".to_string();
+        save.mode = StructureMode::Save;
+        save.size = (1, 1, 1);
+        let path = save
+            .save_structure_at(&world, &dir, pos)
+            .expect("sauvegarde disque");
+        assert!(path.is_file());
+        assert!(crate::world::gen::structure::template::repository_contains(
+            "test:unload"
+        ));
+
+        let mut corner = save.clone();
+        corner.mode = StructureMode::Corner;
+        crate::world::block_entity::store(pos, BlockEntity::Structure(corner));
+        assert_eq!(
+            redstone_neighbor_changed(pos, true),
+            Some(StructureRedstoneAction::Unload)
+        );
+        assert_eq!(process_pending_redstone_triggers(&mut world, &dir), vec![pos]);
+        assert!(
+            !crate::world::gen::structure::template::repository_contains("test:unload"),
+            "retiré du dépôt mémoire"
+        );
+        assert!(path.is_file(), "le fichier disque est conservé");
+        crate::world::gen::structure::template::repository_remove("test:unload");
+        crate::world::block_entity::forget(pos);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Alambic : NBT `saveAdditional` (`Items` fioles + `tag.Potion`,
+    /// ingrédient, carburant, `BrewTime`, `Fuel`) capturé/relu et matérialisé
+    /// dans `container::brewing` par un template.
+    #[test]
+    fn brewing_stand_nbt_round_trip_and_template_materialization() {
+        use crate::container::brewing::{
+            BrewedPotion, BrewingState, PotionForm, PotionKind, PotionVariant,
+        };
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        let mut state = BrewingState::new();
+        state.set_bottle(
+            0,
+            Some(BrewedPotion {
+                kind: PotionKind::Swiftness,
+                variant: PotionVariant::Long,
+                form: PotionForm::Splash,
+            }),
+        );
+        state.set_bottle(2, Some(BrewedPotion::water()));
+        state.set_ingredient(ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("redstone").unwrap() as u16,
+            2,
+        ));
+        state.set_fuel(ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("blaze_powder").unwrap() as u16,
+            3,
+        ));
+        state.brew_time = 123;
+        state.fuel_uses = 7;
+        let anvil = brewing_stand_to_anvil((1, 2, 3), &state);
+        assert_eq!(
+            anvil.get("id").and_then(|t| t.as_str()),
+            Some("minecraft:brewing_stand")
+        );
+        let items = anvil.get("Items").and_then(|t| t.as_list()).expect("Items");
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            items[0].get("id").and_then(|t| t.as_str()),
+            Some("minecraft:splash_potion")
+        );
+        assert_eq!(
+            items[0]
+                .get("tag")
+                .and_then(|t| t.get("Potion"))
+                .and_then(|t| t.as_str()),
+            Some("minecraft:long_swiftness")
+        );
+        assert_eq!(int_field(&items[1], "Slot", -1), 2);
+        assert_eq!(int_field(&items[2], "Slot", -1), 3);
+        assert_eq!(int_field(&items[3], "Slot", -1), 4);
+        let back = brewing_state_from_anvil(&anvil).expect("alambic relu");
+        assert_eq!(back.brew_time, 123);
+        assert_eq!(back.fuel_uses, 7);
+        assert_eq!(
+            back.bottle(0),
+            Some(BrewedPotion {
+                kind: PotionKind::Swiftness,
+                variant: PotionVariant::Long,
+                form: PotionForm::Splash,
+            })
+        );
+        assert_eq!(back.bottle(1), None);
+        assert_eq!(back.bottle(2), Some(BrewedPotion::water()));
+        assert_eq!(back.ingredient.count, 2);
+        assert_eq!(back.fuel.count, 3);
+
+        // Matérialisation worldgen : NBT Anvil → tag générique → état alambic.
+        let nbt = anvil_to_gen(&anvil);
+        let brewing_state = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("brewing_stand").unwrap(),
+        );
+        let pos = (70, 71, 72);
+        crate::container::brewing::clear_state(pos);
+        assert!(crate::world::gen::structure::template::materialize_block_entity_nbt(
+            pos,
+            &nbt,
+            brewing_state
+        ));
+        assert_eq!(crate::container::brewing::state_at(pos), Some(back.clone()));
+        crate::container::brewing::clear_state(pos);
+
+        // Capture `fillFromWorld` d'un alambic du monde réel (registre
+        // `container::brewing`, hors `BlockEntity`) et relecture du template.
+        let mut world = crate::world::world::World::with_seed(9);
+        world.get_or_create_chunk(4, 4);
+        let src = (70, 71, 72);
+        world.set_state_world(src.0, src.1, src.2, brewing_state);
+        crate::container::brewing::store_state(src, back.clone());
+        let ignore = crate::minecraft_data::id_by_name("structure_void").unwrap_or(0);
+        let template = StructureTemplate::from_world(&world, src, (1, 1, 1), false, ignore);
+        let ignored = template.palettes[0][0]
+            .nbt
+            .as_ref()
+            .expect("NBT d'alambic capturé");
+        assert_eq!(ignored.string("id"), Some("minecraft:brewing_stand"));
+        assert_eq!(
+            crate::world::block_entity::structure::brewing_state_from_anvil(
+                &crate::world::block_entity::structure::gen_to_anvil(ignored)
+            )
+            .expect("relecture"),
+            back
+        );
+        crate::container::brewing::clear_state(src);
+    }
+
+    /// Bloc de commande : capture `fillFromWorld` (`World::command_blocks`) et
+    /// recharge par `load_structure` (`CommandBlockBlockEntity.load` +
+    /// propriétés de bloc `facing`/`conditional`).
+    #[test]
+    fn command_block_template_capture_and_load() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::gen::structure::template::repository_remove("test:command_block");
+        let dir = temp_dir("command_block");
+        let cmd_block = crate::minecraft_data::id_by_name("command_block").unwrap();
+        let air = crate::world::block::default_state(crate::minecraft_data::id_by_name("air").unwrap());
+        let mut world = crate::world::world::World::with_seed(10);
+        world.get_or_create_chunk(4, 4);
+        let src = (64, 70, 66);
+        world.set_block_world(src.0, src.1, src.2, cmd_block);
+        let mut data = crate::world::command_block::CommandBlockData {
+            mode: crate::world::command_block::CommandBlockMode::Impulse,
+            command: "say bonjour".to_string(),
+            track_output: true,
+            last_output: Some("ok".to_string()),
+            success_count: 2,
+            ..Default::default()
+        };
+        crate::world::command_block::apply_block_state(
+            &mut data,
+            world.get_state_world(src.0, src.1, src.2),
+        );
+        world.command_blocks.register(src, data);
+        let mut save = StructureState::default();
+        save.name = "test:command_block".to_string();
+        save.mode = StructureMode::Save;
+        save.pos = (0, 0, 0);
+        save.size = (1, 1, 1);
+        save.save_structure_at(&world, &dir, src).expect("sauvegarde");
+        let target = (66, 70, 66);
+        world.set_state_world(target.0, target.1, target.2, air);
+        let mut load = save.clone();
+        load.mode = StructureMode::Load;
+        assert!(load
+            .load_structure(&mut world, &dir, target, false)
+            .expect("chargement"));
+        let loaded = world
+            .command_blocks
+            .get(&target)
+            .expect("bloc de commande rechargé");
+        assert_eq!(loaded.command, "say bonjour");
+        assert_eq!(loaded.success_count, 2);
+        assert_eq!(loaded.last_output.as_deref(), Some("ok"));
+        world.command_blocks.unregister(&target);
+        crate::world::gen::structure::template::repository_remove("test:command_block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

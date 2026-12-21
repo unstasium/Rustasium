@@ -21,9 +21,15 @@
 //   - `CocoaBlock.randomTick` / `canSurvive` ;
 //   - `WeepingVinesBlock`/`TwistingVinesBlock` + `GrowingPlantHeadBlock`
 //     (`NetherVines.isValidGrowthState` = air) ;
-//   - `VineBlock.randomTick` n'est **pas** porté (règle optionnelle) : ses
-//     directions aléatoires et la copie de faces demandent un modèle de
-//     multiface qui n'existe pas encore ici.
+//   - `VineBlock.randomTick` complet : tirage 1/4, direction `Direction.
+//     getRandom` (ordre DOWN, UP, NORTH, SOUTH, WEST, EAST), croissance sur
+//     une face horizontale (copie de faces, attache diagonale, 5 % de pousse
+//     verticale), pousse vers le haut (support plein au-dessus, copie de
+//     faces vers `pos.above()`), pousse vers le bas (`copyRandomFaces`), et
+//     `canSpread` (moins de 5 vignes dans le cube 9×3×9). La règle de jeu
+//     `doVinesSpread` est portée par un état thread-local
+//     ([`set_do_vines_spread`], vrai par défaut comme Vanilla) ; l'app ne
+//     l'alimente pas encore (`app/**` hors périmètre).
 //
 // Simplifications documentées :
 //   - la canne à sucre et le cactus avancent leur `age` à **chaque** random
@@ -44,6 +50,7 @@
 //     joueur par `app::gameplay::update_environment` ; les mobs ne reçoivent
 //     pas encore ces dégâts (leur `hurt` n'a pas la fenêtre d'invulnérabilité
 //     de 10 ticks).
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::entity::{rand01, rand_int};
@@ -51,6 +58,7 @@ use crate::world::chunk::{Chunk, CHUNK_SIZE_Y};
 use crate::world::fluid::{fluid_of_state, FluidKind};
 use crate::world::gen::tags;
 use crate::world::tick::Pos;
+use crate::world::chunk::Face;
 use crate::world::world::{ChunkKey, World};
 
 use super::{
@@ -87,6 +95,7 @@ const GROWTH_NAMES: &[&str] = &[
     "cocoa",
     "twisting_vines",
     "weeping_vines",
+    "vine",
 ];
 
 /// Une écriture d'état planifiée par une règle de croissance.
@@ -130,6 +139,17 @@ pub trait GrowthView {
     fn is_air_at(&self, pos: Pos) -> bool {
         is_air_state(self.state_at(pos))
     }
+
+    /// Borne basse de construction du monde (`Level.getMinBuildHeight`),
+    /// exprimée en y **local** moteur (0 par défaut).
+    fn min_build_height(&self) -> i32 {
+        i32::MIN
+    }
+
+    /// Borne haute exclusive de construction (`Level.getMaxBuildHeight`).
+    fn max_build_height(&self) -> i32 {
+        i32::MAX
+    }
 }
 
 impl GrowthView for World {
@@ -139,6 +159,14 @@ impl GrowthView for World {
 
     fn brightness_at(&self, pos: Pos) -> u8 {
         super::environment::light_at(self, pos)
+    }
+
+    fn min_build_height(&self) -> i32 {
+        0
+    }
+
+    fn max_build_height(&self) -> i32 {
+        self.dimension.height()
     }
 }
 
@@ -199,6 +227,7 @@ pub fn random_tick_plan<V: GrowthView + ?Sized>(
             "weeping_vines_plant",
             -1,
         ),
+        "vine" => vine_plan(view, pos, state, rng),
         _ => Vec::new(),
     }
 }
@@ -587,6 +616,343 @@ fn nether_vine_plan<V: GrowthView + ?Sized>(
             state: new_head,
         },
     ]
+}
+
+// ───────────────────────────────── Vignes ──────────────────────────────────
+
+thread_local! {
+    /// Règle `GameRules.RULE_DOVINESSPREAD` (défaut Vanilla `true`).
+    static DO_VINES_SPREAD: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Renseigne la règle `doVinesSpread` (`GameRules.RULE_DOVINESSPREAD`).
+/// Défaut : `true` (Vanilla). L'app n'appelle pas encore ce setter.
+pub fn set_do_vines_spread(enabled: bool) {
+    DO_VINES_SPREAD.with(|cell| cell.set(enabled));
+}
+
+/// État courant de la règle `doVinesSpread`.
+pub fn do_vines_spread() -> bool {
+    DO_VINES_SPREAD.with(|cell| cell.get())
+}
+
+/// `Direction.values()` (ordre Java 1.20.1) : DOWN, UP, NORTH, SOUTH, WEST,
+/// EAST.
+const JAVA_DIRECTIONS: [(&str, i32, i32, i32); 6] = [
+    ("down", 0, -1, 0),
+    ("up", 0, 1, 0),
+    ("north", 0, 0, -1),
+    ("south", 0, 0, 1),
+    ("west", -1, 0, 0),
+    ("east", 1, 0, 0),
+];
+
+/// `Direction.Plane.HORIZONTAL` (ordre Java : NORTH, EAST, SOUTH, WEST).
+const HORIZONTAL_DIRECTIONS: [(&str, i32, i32); 4] = [
+    ("north", 0, -1),
+    ("east", 1, 0),
+    ("south", 0, 1),
+    ("west", -1, 0),
+];
+
+fn direction_vec(name: &str) -> (i32, i32, i32) {
+    JAVA_DIRECTIONS
+        .iter()
+        .find(|(dir, ..)| *dir == name)
+        .map(|&(_, dx, dy, dz)| (dx, dy, dz))
+        .unwrap_or((0, 0, 0))
+}
+
+fn direction_opposite(name: &str) -> &'static str {
+    match name {
+        "down" => "up",
+        "up" => "down",
+        "north" => "south",
+        "south" => "north",
+        "west" => "east",
+        _ => "west",
+    }
+}
+
+fn direction_clockwise(name: &str) -> &'static str {
+    match name {
+        "north" => "east",
+        "east" => "south",
+        "south" => "west",
+        _ => "north",
+    }
+}
+
+fn direction_counter_clockwise(name: &str) -> &'static str {
+    match name {
+        "north" => "west",
+        "west" => "south",
+        "south" => "east",
+        _ => "north",
+    }
+}
+
+fn face_of_direction(name: &str) -> Face {
+    match name {
+        "down" => Face::Down,
+        "up" => Face::Up,
+        "north" => Face::North,
+        "south" => Face::South,
+        "west" => Face::West,
+        _ => Face::East,
+    }
+}
+
+fn vine_has_face(state: u16, face: &str) -> bool {
+    property(state, face) == Some("true")
+}
+
+fn vine_with_face(state: u16, face: &str, value: bool) -> Option<u16> {
+    state_with_over(
+        state,
+        &[(face, if value { "true" } else { "false" })],
+    )
+}
+
+fn vine_has_horizontal_connection(state: u16) -> bool {
+    HORIZONTAL_DIRECTIONS
+        .iter()
+        .any(|(dir, ..)| vine_has_face(state, dir))
+}
+
+/// `MultifaceBlock.canAttachTo(level, direction, neighborPos, neighborState)` :
+/// la face **opposée à `direction`** du voisin est pleine dans la forme de
+/// support ou de collision. Les formes de support sont approchées par les
+/// boîtes de collision (+ `soul_sand`/`mud` pleins, comme les autres modules).
+fn vine_can_attach_to(neighbor_state: u16, face: Face) -> bool {
+    let name = crate::minecraft_data::block_name(block_of_state(neighbor_state));
+    if matches!(name, "soul_sand" | "mud") {
+        return true;
+    }
+    if name.ends_with("_leaves") {
+        // `LeavesBlock.getBlockSupportShape` est vide, mais sa forme de
+        // collision est pleine : `canAttachTo` teste le OU des deux.
+        return true;
+    }
+    super::amethyst::is_face_sturdy(neighbor_state, face)
+}
+
+/// `VineBlock.isAcceptableNeighbour(level, neighborPos, direction)`.
+fn vine_is_acceptable_neighbour<V: GrowthView + ?Sized>(
+    view: &V,
+    neighbor_pos: Pos,
+    direction: &str,
+) -> bool {
+    let neighbor_state = view.state_at(neighbor_pos);
+    vine_can_attach_to(
+        neighbor_state,
+        face_of_direction(direction_opposite(direction)),
+    )
+}
+
+/// `VineBlock.canSupportAtFace(level, pos, direction)`.
+fn vine_can_support_at_face<V: GrowthView + ?Sized>(
+    view: &V,
+    pos: Pos,
+    direction: &str,
+) -> bool {
+    if direction == "down" {
+        return false;
+    }
+    let (dx, dy, dz) = direction_vec(direction);
+    let neighbor = offset(pos, dx, dy, dz);
+    if vine_is_acceptable_neighbour(view, neighbor, direction) {
+        return true;
+    }
+    if dy != 0 {
+        return false;
+    }
+    let above_state = view.state_at(above(pos));
+    block_is(above_state, "vine") && vine_has_face(above_state, direction)
+}
+
+/// `VineBlock.canSpread(level, pos)` : recherche de moins de 5 vignes dans
+/// le cube `x±4, y-1..=y+1, z±4` (le cube inclut la position courante).
+fn vine_can_spread<V: GrowthView + ?Sized>(view: &V, pos: Pos) -> bool {
+    let mut remaining = 5;
+    for dy in -1..=1 {
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                let p = offset(pos, dx, dy, dz);
+                if block_is(view.state_at(p), "vine") {
+                    remaining -= 1;
+                    if remaining <= 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// `VineBlock.copyRandomFaces(state, targetState, random)` : copie sur l'état
+/// cible les faces horizontales de `state` retenues par `nextBoolean`.
+fn vine_copy_random_faces(state: u16, target: u16, rng: &mut u32) -> u16 {
+    let mut out = target;
+    for (dir, ..) in HORIZONTAL_DIRECTIONS {
+        if rand_int(rng, 2) != 0 && vine_has_face(state, dir) {
+            if let Some(next) = vine_with_face(out, dir, true) {
+                out = next;
+            }
+        }
+    }
+    out
+}
+
+/// `VineBlock.randomTick` (1.20.1) : règle `doVinesSpread`, tirage 1/4,
+/// direction `Direction.getRandom`, puis croissance/copie de faces sur les
+/// faces horizontales, vers le haut (support plein ou copie de faces) et vers
+/// le bas (`copyRandomFaces`). Les écritures sont des mises à jour d'état
+/// dédoublonnées par rapport à l'état lu (une écriture identique est un no-op
+/// côté Vanilla `setBlock`).
+fn vine_plan<V: GrowthView + ?Sized>(
+    view: &V,
+    pos: Pos,
+    state: u16,
+    rng: &mut u32,
+) -> Vec<BlockUpdate> {
+    if !do_vines_spread() {
+        return Vec::new();
+    }
+    if rand_int(rng, 4) != 0 {
+        return Vec::new();
+    }
+    let direction = JAVA_DIRECTIONS[rand_int(rng, 6) as usize].0;
+    let (dx, dy, dz) = direction_vec(direction);
+    let mut updates: Vec<BlockUpdate> = Vec::new();
+    let mut set_block = |pos_to_set: Pos, next: u16| {
+        if view.state_at(pos_to_set) != next {
+            updates.push(BlockUpdate {
+                pos: pos_to_set,
+                state: next,
+            });
+        }
+    };
+    let horizontal = dy == 0;
+    if horizontal && !vine_has_face(state, direction) {
+        if !vine_can_spread(view, pos) {
+            return updates;
+        }
+        let target = offset(pos, dx, dy, dz);
+        if view.is_air_at(target) {
+            let cw = direction_clockwise(direction);
+            let ccw = direction_counter_clockwise(direction);
+            let flag = vine_has_face(state, cw);
+            let flag1 = vine_has_face(state, ccw);
+            let (cwx, _, cwz) = direction_vec(cw);
+            let (ccwx, _, ccwz) = direction_vec(ccw);
+            let side_cw = offset(target, cwx, 0, cwz);
+            let side_ccw = offset(target, ccwx, 0, ccwz);
+            let default_vine = default_of("vine");
+            if flag && vine_is_acceptable_neighbour(view, side_cw, cw) {
+                if let Some(base) = default_vine {
+                    if let Some(next) = vine_with_face(base, cw, true) {
+                        set_block(target, next);
+                    }
+                }
+            } else if flag1 && vine_is_acceptable_neighbour(view, side_ccw, ccw) {
+                if let Some(base) = default_vine {
+                    if let Some(next) = vine_with_face(base, ccw, true) {
+                        set_block(target, next);
+                    }
+                }
+            } else {
+                let opposite = direction_opposite(direction);
+                let from_cw = offset(pos, cwx, 0, cwz);
+                let from_ccw = offset(pos, ccwx, 0, ccwz);
+                if flag
+                    && view.is_air_at(side_cw)
+                    && vine_is_acceptable_neighbour(view, from_cw, opposite)
+                {
+                    if let Some(base) = default_vine {
+                        if let Some(next) = vine_with_face(base, opposite, true) {
+                            set_block(side_cw, next);
+                        }
+                    }
+                } else if flag1
+                    && view.is_air_at(side_ccw)
+                    && vine_is_acceptable_neighbour(view, from_ccw, opposite)
+                {
+                    if let Some(base) = default_vine {
+                        if let Some(next) = vine_with_face(base, opposite, true) {
+                            set_block(side_ccw, next);
+                        }
+                    }
+                } else if rand01(rng) < 0.05
+                    && vine_is_acceptable_neighbour(view, above(target), "up")
+                {
+                    if let Some(base) = default_vine {
+                        if let Some(next) = vine_with_face(base, "up", true) {
+                            set_block(target, next);
+                        }
+                    }
+                }
+            }
+        } else if vine_is_acceptable_neighbour(view, target, direction) {
+            if let Some(next) = vine_with_face(state, direction, true) {
+                set_block(pos, next);
+            }
+        }
+        return updates;
+    }
+    // Branche verticale (ou face horizontale déjà présente).
+    if direction == "up" && pos.1 < view.max_build_height() - 1 {
+        if vine_can_support_at_face(view, pos, "up") {
+            if let Some(next) = vine_with_face(state, "up", true) {
+                set_block(pos, next);
+            }
+            return updates;
+        }
+        let above_pos = above(pos);
+        if view.is_air_at(above_pos) {
+            if !vine_can_spread(view, pos) {
+                return updates;
+            }
+            let mut state3 = state;
+            for (dir, ddx, ddz) in HORIZONTAL_DIRECTIONS {
+                let clear = rand_int(rng, 2) != 0
+                    || !vine_is_acceptable_neighbour(
+                        view,
+                        offset(above_pos, ddx, 0, ddz),
+                        dir,
+                    );
+                if clear {
+                    if let Some(next) = vine_with_face(state3, dir, false) {
+                        state3 = next;
+                    }
+                }
+            }
+            if vine_has_horizontal_connection(state3) {
+                set_block(above_pos, state3);
+            }
+            return updates;
+        }
+    }
+    if pos.1 > view.min_build_height() {
+        let below_pos = below(pos);
+        let below_state = view.state_at(below_pos);
+        if view.is_air_at(below_pos) || block_is(below_state, "vine") {
+            let state1 = if view.is_air_at(below_pos) {
+                match default_of("vine") {
+                    Some(base) => base,
+                    None => return updates,
+                }
+            } else {
+                below_state
+            };
+            let state2 = vine_copy_random_faces(state, state1, rng);
+            if state1 != state2 && vine_has_horizontal_connection(state2) {
+                set_block(below_pos, state2);
+            }
+        }
+    }
+    updates
 }
 
 #[cfg(test)]
@@ -1004,4 +1370,206 @@ mod tests {
         assert_eq!(property(world.get_state_world(4, 300, 4), "age"), Some("1"));
         assert_eq!(dirty, vec![(0, 0)], "chunk touché, dédupliqué");
     }
+    /// `VineBlock.randomTick` : la règle `doVinesSpread=false` bloque tout
+    /// (sans consommer le RNG), le tirage 1/4 et la direction sont ceux de
+    /// Vanilla ; une face absente s'ajoute sur un support voisin acceptable.
+    #[test]
+    fn vigne_regle_direction_et_face_sur_support() {
+        data();
+        let vine = state("vine");
+        let stone = state("stone");
+        let mut view = TestView::new();
+        // Vigne sur un mur au nord (face sud absente) : direction tirée = sud
+        // -> la face sud de la vigne s'ajoute (VineBlock.randomTick, branche
+        // `blockstate4` non air + `isAcceptableNeighbour`).
+        view.set_state((0, 64, 0), vine);
+        view.set_state((0, 64, 1), stone);
+        let mut rng = 1u32;
+        let mut added = None;
+        for seed in 1..5000u32 {
+            rng = seed;
+            let plan = random_tick_plan(&view, (0, 64, 0), vine, &mut rng);
+            if plan.iter().any(|u| {
+                u.pos == (0, 64, 0) && property(u.state, "south") == Some("true")
+            }) {
+                added = Some(plan);
+                break;
+            }
+        }
+        let plan = added.expect("une graine doit tirer sud sur 1/4×1/6");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].pos, (0, 64, 0));
+        apply(&mut view, &plan);
+
+        // Règle `doVinesSpread=false` : aucun plan, même sur un tirage gagnant.
+        let mut rule_view = TestView::new();
+        rule_view.set_state((0, 64, 0), vine);
+        rule_view.set_state((0, 64, 1), stone);
+        let mut found_seed = None;
+        for seed in 1..5000u32 {
+            let mut r = seed;
+            let plan = random_tick_plan(&rule_view, (0, 64, 0), vine, &mut r);
+            if !plan.is_empty() {
+                found_seed = Some(seed);
+                break;
+            }
+        }
+        let seed = found_seed.expect("tirage gagnant");
+        set_do_vines_spread(false);
+        let mut saved_rng = seed;
+        let before = saved_rng;
+        assert!(random_tick_plan(&rule_view, (0, 64, 0), vine, &mut saved_rng).is_empty());
+        assert_eq!(saved_rng, before, "règle désactivée : aucun tirage");
+        set_do_vines_spread(true);
+    }
+
+    /// Croissance sur une face horizontale : la nouvelle vigne prend la face
+    /// de la direction perpendiculaire (`Plane.HORIZONTAL` : NORTH, EAST,
+    /// SOUTH, WEST) et le côté adjacent acceptable.
+    #[test]
+    fn vigne_pousse_sur_face_et_attache_horizontale() {
+        data();
+        let stone = state("stone");
+        let base = state_with_over(
+            state("vine"),
+            &[("east", "true")],
+        )
+        .unwrap();
+        // Direction tirée = nord : cible (0,64,-1) vide, côté est de la cible
+        // (1,64,-1) plein -> nouvelle vigne `east=true`.
+        let mut view = TestView::new();
+        view.set_state((0, 64, 0), base);
+        view.set_state((1, 64, -1), stone);
+        let mut plan_found = None;
+        for seed in 1..10000u32 {
+            let mut rng = seed;
+            let plan = random_tick_plan(&view, (0, 64, 0), base, &mut rng);
+            if plan
+                .iter()
+                .any(|u| u.pos == (0, 64, -1) && property(u.state, "east") == Some("true"))
+            {
+                plan_found = Some(plan);
+                break;
+            }
+        }
+        let plan = plan_found.expect("tirage nord + flag east");
+        assert_eq!(plan.len(), 1);
+        let new_state = plan[0].state;
+        assert_eq!(property(new_state, "east"), Some("true"));
+        assert_eq!(property(new_state, "north"), Some("false"));
+        assert_eq!(property(new_state, "up"), Some("false"));
+        apply(&mut view, &plan);
+    }
+
+    /// Croissance vers le haut : support plein au-dessus → `up=true` ; sinon
+    /// `pos.above()` air reçoit une copie filtrée des faces (`nextBoolean`).
+    #[test]
+    fn vigne_pousse_vers_le_haut_support_et_copie_de_faces() {
+        data();
+        let stone = state("stone");
+        let base = state("vine");
+        // Support au-dessus : direction up -> up=true sur la vigne.
+        let mut support = TestView::new();
+        support.set_state((0, 64, 0), base);
+        support.set_state((0, 65, 0), stone);
+        let mut found = None;
+        for seed in 1..10000u32 {
+            let mut rng = seed;
+            let plan = random_tick_plan(&support, (0, 64, 0), base, &mut rng);
+            if plan
+                .iter()
+                .any(|u| u.pos == (0, 64, 0) && property(u.state, "up") == Some("true"))
+            {
+                found = Some(plan);
+                break;
+            }
+        }
+        let plan = found.expect("tirage up");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].pos, (0, 64, 0));
+        assert_eq!(property(plan[0].state, "up"), Some("true"));
+
+        // Sans support : `up` -> pose au-dessus d'une copie de faces filtrée.
+        let mut north = TestView::new();
+        let base_north =
+            state_with_over(base, &[("north", "true")]).unwrap();
+        north.set_state((0, 64, 0), base_north);
+        // Support plein au nord de la case au-dessus (`pos.above() + north`) :
+        // la face nord peut être conservée par `copyRandomFaces`-like filtre.
+        north.set_state((0, 65, -1), stone);
+        let mut grown = None;
+        for seed in 1..20000u32 {
+            let mut rng = seed;
+            let plan = random_tick_plan(&north, (0, 64, 0), base_north, &mut rng);
+            if let Some(update) = plan.iter().find(|u| u.pos == (0, 65, 0)) {
+                if property(update.state, "north") == Some("true") {
+                    grown = Some(update.state);
+                    break;
+                }
+            }
+        }
+        let state_above = grown.expect("tirage up + nextBoolean nord conservé");
+        assert_eq!(property(state_above, "north"), Some("true"));
+        assert_eq!(property(state_above, "up"), Some("false"));
+    }
+
+    /// Descente : `copyRandomFaces` copie les faces horizontales de la vigne
+    /// vers la case du dessous (air ou vigne), jamais sans connexion.
+    #[test]
+    fn vigne_descend_par_copie_de_faces() {
+        data();
+        let base = state_with_over(
+            state("vine"),
+            &[("north", "true"), ("east", "true")],
+        )
+        .unwrap();
+        let mut view = TestView::new();
+        view.set_state((0, 64, 0), base);
+        let mut found = None;
+        for seed in 1..20000u32 {
+            let mut rng = seed;
+            let plan = random_tick_plan(&view, (0, 64, 0), base, &mut rng);
+            if let Some(u) = plan.iter().find(|u| u.pos == (0, 63, 0)) {
+                found = Some(u.state);
+                break;
+            }
+        }
+        let below = found.expect("tirage vers le bas avec copie de faces");
+        assert!(
+            property(below, "north") == Some("true")
+                || property(below, "east") == Some("true"),
+            "au moins une face copiée"
+        );
+        assert_eq!(property(below, "up"), Some("false"));
+    }
+
+    /// `canSpread` : le cube 9×3×9 compte les vignes (position incluse) et
+    /// refuse à partir de 5 vignes.
+    #[test]
+    fn vigne_can_spread_limite_a_quatre_vignes_dans_le_cube() {
+        data();
+        let vine = state("vine");
+        let mut view = TestView::new();
+        view.set_state((0, 64, 0), vine);
+        assert!(vine_can_spread(&view, (0, 64, 0)));
+        for (i, (dx, dy, dz)) in [
+            (4, 0, 4),
+            (-4, 0, -4),
+            (0, 1, 0),
+            (4, -1, -4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            view.set_state((dx, 64 + dy, dz), vine);
+            if i < 3 {
+                assert!(vine_can_spread(&view, (0, 64, 0)), "moins de 5 vignes");
+            }
+        }
+        assert!(
+            !vine_can_spread(&view, (0, 64, 0)),
+            "5e vigne dans le cube (position incluse) : refus"
+        );
+    }
+
 }

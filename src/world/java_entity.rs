@@ -38,19 +38,23 @@
 //! Entités hors mobs : item ([`item_entity_nbt`]), bateaux/wagonnets
 //! ([`boat_entity_nbt`], [`minecart_entity_nbt`]), cadre/tableau
 //! ([`decoration_nbt`]), armor stand ([`armor_stand_nbt`]) et cristal de
-//! l'End ([`end_crystal_nbt`]). Les entités Vanilla 1.20.1 non simulées par
-//! le moteur (projectiles, `falling_block`, `experience_orb`, `area_effect_cloud`,
-//! `evoker_fangs`, `eye_of_ender`, `firework_rocket`, `lightning_bolt`,
-//! `marker`, `interaction`, `display`, `tnt`, `leash_knot`, `fishing_bobber`…)
-//! sont réémises **telles quelles** depuis le NBT brut (`app::java_import`) ;
-//! les helpers de conversion ci-dessous couvrent les types dont l'état runtime
-//! existe déjà côté moteur (`FallingBlock`, `XpOrb`, `Projectile`,
-//! `AreaEffectCloud`) pour un câblage ultérieur côté app.
+//! l'End ([`end_crystal_nbt`]), bloc tombant, orbe d'expérience, œil de
+//! l'Ender, fusée de feu d'artifice, crocs d'Évoker et nuage d'effet
+//! ([`falling_block_nbt`], [`experience_orb_nbt`], [`eye_of_ender_nbt`],
+//! [`firework_rocket_nbt`], [`evoker_fangs_nbt`], [`area_effect_cloud_nbt`]).
+//! Les autres entités Vanilla 1.20.1 non simulées par le moteur
+//! (`lightning_bolt`, `marker`, `interaction`, `display`, `tnt`, `leash_knot`,
+//! `fishing_bobber`, flèches…) sont réémises **telles quelles** depuis le NBT
+//! brut (`app::java_import`) ; les helpers ci-dessus sont appelés à l'export
+//! runtime (`app::java_import::java_entity_edits`) et à l'import par
+//! `App::spawn_java_runtime_entities`.
 //! Écarts restants : `MinecartFurnace` (`PushX`/`PushZ`/`Fuel`) reste brut
 //! (défauts Vanilla écrits pour un wagonnet neuf) ; `Passengers` reste brut
 //! (les IDs de passagers moteur ne sont pas des UUID Java) ; `TileEntityData`
-//! d'un `falling_block` et l'`Owner` d'un projectile/`AreaEffectCloud` ne sont
-//! pas modélisés (préservés bruts quand présents).
+//! et `DropItem` d'un `falling_block`, l'`Owner` d'un projectile/nuage,
+//! `Potion`, `fixedColor` (sans getter), `Age`/`ReapplicationDelay` bruts d'un
+//! `AreaEffectCloud` (pas de setter runtime) et les champs inconnus de ses
+//! `Effects` sont préservés depuis le NBT d'origine, sans être modélisés.
 
 use mc_anvil::nbt::Tag;
 
@@ -3439,10 +3443,24 @@ fn cloud_particle_name(particle: crate::entity::boss::CloudParticle) -> &'static
 /// Compound `MobEffectInstance.save` d'un effet de nuage. `Id` est un Int
 /// (registre `MobEffects` 1..33) en 1.20.1 ; un effet inconnu du registre
 /// garde `id` sous la clé texte `id` (lecture tolérante du moteur).
-fn cloud_effect_to_nbt(effect: &crate::entity::boss::CloudEffect) -> Tag {
-    let mut compound = Tag::Compound(Vec::new());
+///
+/// `raw` est le compound d'effet d'origine correspondant : ses champs non
+/// modélisés (`HiddenEffect`, `FactorCalculationData`, `ShowIcon`, clés de
+/// mods) sont conservés ; les champs connus sont réécrits. `ShowIcon` n'ayant
+/// pas de champ dédié dans `CloudEffect`, la valeur brute est préservée si
+/// elle existe, sinon `visible` sert de repli (constructeurs Vanilla où
+/// `showIcon == visible`).
+fn cloud_effect_to_nbt(
+    effect: &crate::entity::boss::CloudEffect,
+    raw: Option<&Tag>,
+) -> Tag {
+    let mut compound = raw
+        .and_then(Tag::as_compound)
+        .map(|entries| Tag::Compound(entries.to_vec()))
+        .unwrap_or_else(|| Tag::Compound(Vec::new()));
     if let Some(id) = mob_effect_id(&effect.id) {
         compound.set("Id", Tag::Int(id));
+        compound.remove("id");
     } else {
         compound.set("id", Tag::String(effect.id.clone()));
     }
@@ -3453,8 +3471,36 @@ fn cloud_effect_to_nbt(effect: &crate::entity::boss::CloudEffect) -> Tag {
     compound.set("Duration", Tag::Int(effect.duration));
     compound.set("Ambient", Tag::Byte(effect.ambient as i8));
     compound.set("ShowParticles", Tag::Byte(effect.visible as i8));
-    compound.set("ShowIcon", Tag::Byte(effect.visible as i8));
+    let show_icon = raw
+        .and_then(|r| r.get("ShowIcon"))
+        .and_then(nbt_bool)
+        .unwrap_or(effect.visible);
+    compound.set("ShowIcon", Tag::Byte(show_icon as i8));
     compound
+}
+
+/// Retrouve le compound d'effet brut correspondant (même `Id` numérique, ou
+/// même `id` texte pour un effet inconnu ; repli sur l'index si le brut ne
+/// porte pas d'identifiant).
+fn matching_raw_cloud_effect<'a>(
+    raw_effects: Option<&'a [Tag]>,
+    effect: &crate::entity::boss::CloudEffect,
+    index: usize,
+) -> Option<&'a Tag> {
+    let list = raw_effects?;
+    let same = |candidate: &Tag| {
+        if let Some(id) = mob_effect_id(&effect.id) {
+            candidate.get("Id").and_then(nbt_int) == Some(id)
+        } else {
+            candidate
+                .get("id")
+                .and_then(Tag::as_str)
+                .is_some_and(|id| id == effect.id)
+        }
+    };
+    list.get(index)
+        .filter(|candidate| same(candidate))
+        .or_else(|| list.iter().find(|candidate| same(candidate)))
 }
 
 /// NBT Java d'un nuage d'effet (`AreaEffectCloud.addAdditionalSaveData`).
@@ -3465,6 +3511,12 @@ fn cloud_effect_to_nbt(effect: &crate::entity::boss::CloudEffect) -> Tag {
 /// et les champs inconnus du brut sont conservés ; `Color` n'est écrit que si
 /// le brut en portait un ou si la couleur diffère de la couleur automatique
 /// des effets (le moteur n'expose pas `fixedColor`).
+///
+/// Écarts documentés : `AreaEffectCloud` n'a pas de setter pour `Age`,
+/// `ReapplicationDelay` ni `Potion` ; `Age` et `ReapplicationDelay` bruts sont
+/// donc préservés tant que le runtime ne les a pas fait avancer
+/// (`tick_count == 0` pour `Age`), et `Potion`/`Owner` restent dans le
+/// compound brut. Les champs inconnus de chaque `Effects[i]` sont conservés.
 pub fn area_effect_cloud_nbt(
     raw: Option<&Tag>,
     uuid: [i32; 4],
@@ -3482,10 +3534,22 @@ pub fn area_effect_cloud_nbt(
     if nbt.get("Rotation").is_none() {
         nbt.set("Rotation", rotation_tag(0.0, 0.0));
     }
-    nbt.set("Age", Tag::Int(cloud.tick_count()));
+    // `Age` : le runtime ne restaure pas `tickCount` à l'import ; tant qu'il
+    // n'a pas tické, on préserve l'âge brut plutôt que d'écrire 0.
+    let raw_age = raw.and_then(|r| r.get("Age")).and_then(nbt_int);
+    let age = if cloud.tick_count() == 0 {
+        raw_age.unwrap_or(0)
+    } else {
+        cloud.tick_count()
+    };
+    nbt.set("Age", Tag::Int(age));
     nbt.set("Duration", Tag::Int(cloud.duration()));
     nbt.set("WaitTime", Tag::Int(cloud.wait_time()));
-    nbt.set("ReapplicationDelay", Tag::Int(cloud.reapplication_delay()));
+    let reapplication = raw
+        .and_then(|r| r.get("ReapplicationDelay"))
+        .and_then(nbt_int)
+        .unwrap_or_else(|| cloud.reapplication_delay());
+    nbt.set("ReapplicationDelay", Tag::Int(reapplication));
     nbt.set("DurationOnUse", Tag::Int(cloud.duration_on_use()));
     nbt.set("RadiusOnUse", Tag::Float(cloud.radius_on_use()));
     nbt.set("RadiusPerTick", Tag::Float(cloud.radius_per_tick()));
@@ -3505,11 +3569,23 @@ pub fn area_effect_cloud_nbt(
     if effects.is_empty() {
         nbt.remove("Effects");
     } else {
+        let raw_effects = raw
+            .and_then(|r| r.get("Effects"))
+            .and_then(Tag::as_list);
         nbt.set(
             "Effects",
             Tag::List {
                 elem_type: 10,
-                items: effects.iter().map(cloud_effect_to_nbt).collect(),
+                items: effects
+                    .iter()
+                    .enumerate()
+                    .map(|(index, effect)| {
+                        cloud_effect_to_nbt(
+                            effect,
+                            matching_raw_cloud_effect(raw_effects, effect, index),
+                        )
+                    })
+                    .collect(),
             },
         );
     }
@@ -6202,6 +6278,180 @@ mod tests {
         assert!(back.effects()[0].instant);
         assert!((back.position().x - 4.5).abs() < 1e-4);
         assert!((back.position().y - 70.0).abs() < 1e-4);
+    }
+
+    /// Nuage d'effet : champs non modélisés (`Age`, `ReapplicationDelay`,
+    /// `Potion`, `Owner`, `ShowIcon`, `HiddenEffect`, `FactorCalculationData`,
+    /// clés inconnues des `Effects`) préservés du NBT brut ; `Age` suit le
+    /// runtime dès qu'il a tické.
+    #[test]
+    fn area_effect_cloud_preserve_champs_bruts_et_effets() {
+        use crate::entity::boss::AreaEffectCloud;
+        let uuid = [101, 102, 103, 104];
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:area_effect_cloud".into()),
+            ),
+            ("Pos".to_string(), pos_list(2.0, 5.0, 3.0)),
+            ("Age".to_string(), Tag::Int(40)),
+            ("Duration".to_string(), Tag::Int(200)),
+            ("WaitTime".to_string(), Tag::Int(10)),
+            ("ReapplicationDelay".to_string(), Tag::Int(7)),
+            ("DurationOnUse".to_string(), Tag::Int(0)),
+            ("Radius".to_string(), Tag::Float(3.0)),
+            ("RadiusPerTick".to_string(), Tag::Float(-0.005)),
+            ("RadiusOnUse".to_string(), Tag::Float(0.0)),
+            ("Particle".to_string(), Tag::String("minecraft:entity_effect".into())),
+            (
+                "Potion".to_string(),
+                Tag::String("minecraft:strong_harming".into()),
+            ),
+            ("Owner".to_string(), Tag::IntArray(vec![9, 8, 7, 6])),
+            ("Color".to_string(), Tag::Int(0x33_4455)),
+            (
+                "Effects".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Id".to_string(), Tag::Int(7)),
+                        ("Amplifier".to_string(), Tag::Byte(1)),
+                        ("Duration".to_string(), Tag::Int(1)),
+                        ("Ambient".to_string(), Tag::Byte(0)),
+                        ("ShowParticles".to_string(), Tag::Byte(0)),
+                        ("ShowIcon".to_string(), Tag::Byte(0)),
+                        (
+                            "HiddenEffect".to_string(),
+                            Tag::Compound(vec![("Id".to_string(), Tag::Int(7))]),
+                        ),
+                        (
+                            "FactorCalculationData".to_string(),
+                            Tag::Compound(vec![("factor".to_string(), Tag::Int(2))]),
+                        ),
+                        ("ModData".to_string(), Tag::String("keep".into())),
+                    ])],
+                },
+            ),
+            ("UnknownCloud".to_string(), Tag::String("ok".into())),
+        ]);
+        let entity = crate::world::java::parse_entity(&raw).expect("JavaEntity");
+        let mut cloud = area_effect_cloud_from_java(&entity).expect("AreaEffectCloud");
+        assert_eq!(cloud.tick_count(), 0);
+        assert_eq!(cloud.effects().len(), 1);
+        assert!(!cloud.effects()[0].visible, "ShowParticles=0 lu");
+
+        let out = area_effect_cloud_nbt(Some(&raw), uuid, &cloud);
+        assert_eq!(out.get("Age"), Some(&Tag::Int(40)), "Age brut préservé");
+        assert_eq!(
+            out.get("ReapplicationDelay"),
+            Some(&Tag::Int(7)),
+            "ReapplicationDelay brut préservé"
+        );
+        assert_eq!(
+            out.get("Potion").and_then(Tag::as_str),
+            Some("minecraft:strong_harming")
+        );
+        assert_eq!(out.get("Owner"), raw.get("Owner"));
+        assert_eq!(out.get("Color"), Some(&Tag::Int(0x33_4455)));
+        assert_eq!(
+            out.get("UnknownCloud").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let effects = out.get("Effects").and_then(Tag::as_list).expect("Effects");
+        let effect = &effects[0];
+        assert_eq!(effect.get("Id"), Some(&Tag::Int(7)));
+        assert_eq!(effect.get("Amplifier"), Some(&Tag::Byte(1)));
+        assert_eq!(effect.get("ShowParticles"), Some(&Tag::Byte(0)));
+        assert_eq!(effect.get("ShowIcon"), Some(&Tag::Byte(0)), "ShowIcon brut");
+        assert_eq!(
+            effect.get("ModData").and_then(Tag::as_str),
+            Some("keep")
+        );
+        assert!(effect.get("HiddenEffect").is_some());
+        assert_eq!(
+            effect
+                .get("FactorCalculationData")
+                .and_then(|t| t.get("factor"))
+                .and_then(Tag::as_i32),
+            Some(2)
+        );
+
+        // Le runtime a tické : `Age` reflète `tickCount` (1).
+        cloud.set_wait_time(100);
+        assert!(cloud.tick(&[]).is_some(), "nuage en attente");
+        assert_eq!(cloud.tick_count(), 1);
+        let out = area_effect_cloud_nbt(Some(&raw), uuid, &cloud);
+        assert_eq!(out.get("Age"), Some(&Tag::Int(1)));
+        assert_eq!(
+            out.get("ReapplicationDelay"),
+            Some(&Tag::Int(7)),
+            "toujours préservé (aucun setter)"
+        );
+    }
+
+    /// `DropItem=false` d'un bloc tombant et `Passengers` d'un bateau sont
+    /// conservés bruts ; `Owner` d'une fusée de feu d'artifice aussi.
+    #[test]
+    fn champs_bruts_bloc_tombant_bateau_et_fusee() {
+        use crate::entity::falling_block::FallingBlock;
+        let uuid = [111, 112, 113, 114];
+        let mut falling = FallingBlock::new(
+            crate::minecraft_data::id_by_name("sand").expect("sand"),
+            Vector3::new(1.0, 70.0, 2.0),
+        );
+        falling.age = 5;
+        let raw = Tag::Compound(vec![
+            ("DropItem".to_string(), Tag::Byte(0)),
+            (
+                "Passengers".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![(
+                        "id".to_string(),
+                        Tag::String("minecraft:zombie".into()),
+                    )])],
+                },
+            ),
+        ]);
+        let out = falling_block_nbt(Some(&raw), uuid, &falling);
+        assert_eq!(out.get("DropItem"), Some(&Tag::Byte(0)));
+        assert_eq!(out.get("Passengers"), raw.get("Passengers"));
+
+        let mut boat = crate::world::vehicle::Boat::new(
+            crate::world::vehicle::BoatKind::Oak,
+            Vector3::new(1.0, 70.0, 2.0),
+        );
+        boat.yaw = 45.0;
+        let raw = Tag::Compound(vec![(
+            "Passengers".to_string(),
+            Tag::List {
+                elem_type: 10,
+                items: vec![Tag::Compound(vec![
+                    ("id".to_string(), Tag::String("minecraft:skeleton".into())),
+                    (
+                        "UUID".to_string(),
+                        Tag::IntArray(vec![1, 2, 3, 4]),
+                    ),
+                ])],
+            },
+        )]);
+        let out = boat_entity_nbt(Some(&raw), uuid, &boat);
+        assert_eq!(out.get("Passengers"), raw.get("Passengers"));
+
+        let mut rng = 3u32;
+        let projectile = crate::entity::mob::projectile::Projectile::firework_placed(
+            Vector3::new(2.0, 70.0, 3.0),
+            Vector3::new(2.0, 70.0, 3.0),
+            None,
+            &mut rng,
+        );
+        let raw = Tag::Compound(vec![
+            ("Owner".to_string(), Tag::IntArray(vec![5, 6, 7, 8])),
+            ("KeepMe".to_string(), Tag::String("ok".into())),
+        ]);
+        let out = firework_rocket_nbt(Some(&raw), uuid, &projectile);
+        assert_eq!(out.get("Owner"), raw.get("Owner"));
+        assert_eq!(out.get("KeepMe").and_then(Tag::as_str), Some("ok"));
     }
 
 }

@@ -7,26 +7,43 @@
 //! d'origine pour un export lossless.
 //!
 //! Types décodés :
-//!   - [`JavaBeKind::Chest`] (`minecraft:chest`, `minecraft:barrel`) ;
+//!   - [`JavaBeKind::Chest`] (`minecraft:chest`, `minecraft:barrel`) : `Items`,
+//!     `LootTable`, `CustomName` et `Lock` (`BaseContainerBlockEntity`) ;
+//!   - [`JavaBeKind::TrappedChest`] (`minecraft:trapped_chest`) : mêmes champs
+//!     (`TrappedChestBlockEntity extends ChestBlockEntity`) — le moteur
+//!     n'importe pas encore ce type comme `ChestState` (NBT brut conservé) ;
 //!   - [`JavaBeKind::Spawner`] (`minecraft:mob_spawner`) ;
 //!   - [`JavaBeKind::Container`] (`furnace`, `blast_furnace`, `smoker`,
-//!     `hopper`, `dispenser`, `dropper`) ;
+//!     `hopper`, `dispenser`, `dropper`) : `Items`, `LootTable`, `CustomName`,
+//!     `Lock` ;
 //!   - [`JavaBeKind::Campfire`] (`minecraft:campfire` / `soul_campfire` :
 //!     `Items`, `CookingTimes`, `CookingTotalTimes`) ;
 //!   - [`JavaBeKind::BrewingStand`] (`minecraft:brewing_stand` : 5 `Items`,
-//!     `BrewTime`, `Fuel`) ;
+//!     `BrewTime`, `Fuel`, `CustomName`, `Lock`) ;
 //!   - [`JavaBeKind::ChiseledBookShelf`], [`JavaBeKind::DecoratedPot`],
-//!     [`JavaBeKind::Lectern`], [`JavaBeKind::ShulkerBox`],
-//!     [`JavaBeKind::Brushable`], [`JavaBeKind::Skull`],
-//!     [`JavaBeKind::Jukebox`], [`JavaBeKind::EnchantingTable`],
-//!     [`JavaBeKind::Jigsaw`] et [`JavaBeKind::CommandBlock`].
+//!     [`JavaBeKind::Lectern`], [`JavaBeKind::ShulkerBox`] (`Items`,
+//!     `LootTable`, `CustomName`, `Lock`), [`JavaBeKind::Brushable`],
+//!     [`JavaBeKind::Skull`], [`JavaBeKind::Jukebox`],
+//!     [`JavaBeKind::EnchantingTable`], [`JavaBeKind::Jigsaw`],
+//!     [`JavaBeKind::CommandBlock`] ;
+//!   - [`JavaBeKind::Banner`] (`Patterns`, `CustomName`),
+//!     [`JavaBeKind::Sign`] (`sign` / `hanging_sign` : texte des deux faces,
+//!     couleurs, lueur, `is_waxed`), [`JavaBeKind::Skull`],
+//!     [`JavaBeKind::Beacon`] (`Levels`, `Primary`, `Secondary`,
+//!     `CustomName`, `Lock`), [`JavaBeKind::Conduit`] (`Target`),
+//!     [`JavaBeKind::SculkSensor`] (`last_vibration_frequency`),
+//!     [`JavaBeKind::SculkShrieker`] (`warning_level`),
+//!     [`JavaBeKind::SculkCatalyst`] (`cursors`), [`JavaBeKind::Comparator`]
+//!     (`OutputSignal`), [`JavaBeKind::Piston`] (`blockState`, `facing`,
+//!     `progress`, `extending`, `source`), [`JavaBeKind::StructureBlock`]
+//!     (état décodé avec les clamps Vanilla) et [`JavaBeKind::Jigsaw`] ;
+//!   - [`JavaBeKind::Bed`], [`JavaBeKind::DaylightDetector`],
+//!     [`JavaBeKind::EnderChest`] et [`JavaBeKind::Bell`] n'ont **aucun
+//!     champ NBT propre** en 1.20.1 (leur état vient du bloc ou est
+//!     transitoire) : seuls `id`/`x`/`y`/`z` existent.
 //!
-//! Les autres block entities 1.20.1 (`sign`, `hanging_sign`, `banner`,
-//! `beehive`/`bee_nest`, `end_gateway`, `bell`, `beacon`, `conduit`,
-//! `structure_block`, `sculk_sensor`/`calibrated_sculk_sensor`,
-//! `sculk_shrieker`, `sculk_catalyst`, `comparator`, `daylight_detector`,
-//! `piston`, `ender_chest`, `bed`, `end_portal`, `trapped_chest` — ce dernier
-//! n'ayant pas été importé comme `ChestState` par le moteur) restent
+//! Les block entities restantes (`beehive`/`bee_nest`, `end_gateway`,
+//! `end_portal`, `command_block` — typé —, mods…) restent
 //! [`JavaBeKind::Other`] avec leur NBT intact : l'import/export Java les relit
 //! ou les réémet depuis ce compound brut (`app/java_import.rs`).
 
@@ -60,13 +77,35 @@ pub struct JavaSpawnPotential {
     pub weight: i32,
 }
 
+/// Motif de bannière décodé (`BannerBlockEntity` `Patterns` : `Pattern` +
+/// `Color` ; une couleur hors 0..=15 retombe sur 0 comme `DyeColor.byId`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JavaBannerPattern {
+    pub pattern: String,
+    pub color: i32,
+}
+
+/// Une face de panneau (`SignText` : 4 messages, couleur, lueur).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JavaSignSide {
+    /// Les 4 lignes (texte brut des composants JSON).
+    pub lines: [String; 4],
+    /// `DyeColor.getSerializedName()` (défaut Vanilla `black`).
+    pub color: Option<String>,
+    /// `has_glowing_text`.
+    pub glowing: bool,
+}
+
 /// Champs décodés d'une block entity Java.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JavaBeKind {
-    /// Coffre ou tonneau : inventaire éventuel + table de butin.
+    /// Coffre ou tonneau : inventaire éventuel + table de butin + champs
+    /// `BaseContainerBlockEntity` (`CustomName` texte brut, `Lock`).
     Chest {
         items: Vec<JavaItemStack>,
         loot_table: Option<String>,
+        custom_name: Option<String>,
+        lock: Option<String>,
     },
     /// Générateur de monstres.
     Spawner {
@@ -82,8 +121,15 @@ pub enum JavaBeKind {
         required_player_range: i32,
         spawn_range: i32,
     },
-    /// Conteneur à inventaire simple (four, hopper, distributeur…).
-    Container { items: Vec<JavaItemStack> },
+    /// Conteneur à inventaire simple (`furnace`, `hopper`, `dispenser`…) :
+    /// `Items`, `LootTable`, `CustomName` et `Lock`
+    /// (`BaseContainerBlockEntity`).
+    Container {
+        items: Vec<JavaItemStack>,
+        loot_table: Option<String>,
+        custom_name: Option<String>,
+        lock: Option<String>,
+    },
     /// Feu de camp (`CampfireBlockEntity`, `minecraft:campfire` ou
     /// `minecraft:soul_campfire`) : `Items` (4 slots), `CookingTimes` et
     /// `CookingTotalTimes`. Vanilla écrit ces deux tableaux en `IntArray`
@@ -100,6 +146,8 @@ pub enum JavaBeKind {
         items: Vec<JavaItemStack>,
         brew_time: i32,
         fuel: i32,
+        custom_name: Option<String>,
+        lock: Option<String>,
     },
     /// Bibliothèque sculptée : 6 livres + `last_interacted_slot`.
     ChiseledBookShelf {
@@ -121,6 +169,8 @@ pub enum JavaBeKind {
         items: Vec<JavaItemStack>,
         loot_table: Option<String>,
         custom_name: Option<String>,
+        /// `Lock` (`LockCode.key`), `None` si absent/vide.
+        lock: Option<String>,
     },
     /// Bloc suspect à brosser (`BrushableBlockEntity`) : `LootTable`,
     /// `LootTableSeed`, `item` (ignoré si `LootTable` présent, comme
@@ -174,6 +224,76 @@ pub enum JavaBeKind {
         condition_met: Option<bool>,
         auto: bool,
     },
+    /// Comparateur (`ComparatorBlockEntity`) : `OutputSignal` (Int).
+    Comparator { output_signal: i32 },
+    /// Détecteur de lumière du jour (`DaylightDetectorBlockEntity`) : aucun
+    /// champ NBT propre (puissance dérivée du bloc/du temps).
+    DaylightDetector,
+    /// Piston en mouvement (`PistonMovingBlockEntity`) : `blockState`,
+    /// `facing` (ordinal `Direction`), `progress`, `extending` et `source`.
+    Piston {
+        block_state: Option<Tag>,
+        facing: i32,
+        progress: f32,
+        extending: bool,
+        source: bool,
+    },
+    /// Coffre piégé (`TrappedChestBlockEntity`, sous-classe de
+    /// `ChestBlockEntity`) : mêmes champs que [`JavaBeKind::Chest`].
+    TrappedChest {
+        items: Vec<JavaItemStack>,
+        loot_table: Option<String>,
+        custom_name: Option<String>,
+        lock: Option<String>,
+    },
+    /// Coffre de l'Ender (`EnderChestBlockEntity`) : aucun champ NBT propre
+    /// (l'inventaire est `Player.EnderItems`).
+    EnderChest,
+    /// Lit (`BedBlockEntity`) : couleur portée par l'état de bloc, aucun
+    /// champ NBT propre.
+    Bed,
+    /// Bannière (`BannerBlockEntity`) : `Patterns` et `CustomName`.
+    Banner {
+        patterns: Vec<JavaBannerPattern>,
+        custom_name: Option<String>,
+    },
+    /// Panneau ou panneau suspendu (`SignBlockEntity` /
+    /// `HangingSignBlockEntity`) : `is_waxed` et les deux faces.
+    Sign {
+        hanging: bool,
+        waxed: bool,
+        front: JavaSignSide,
+        back: JavaSignSide,
+    },
+    /// Cloche (`BellBlockEntity`) : aucun champ NBT propre (le balancement
+    /// est transitoire).
+    Bell,
+    /// Conduit (`ConduitBlockEntity`) : `Target` (UUID de la cible).
+    Conduit { target_uuid: Option<[i32; 4]> },
+    /// Balise (`BeaconBlockEntity`) : `Levels`, `Primary`, `Secondary`
+    /// (validés par `BeaconBlockEntity.getValidEffectById`), `CustomName` et
+    /// `Lock`. Note : `BeaconBlockEntity.load` ne relit pas `Levels` (recalculé
+    /// par le tick) ; la vue typée expose la valeur brute du NBT.
+    Beacon {
+        levels: i32,
+        primary: Option<i32>,
+        secondary: Option<i32>,
+        custom_name: Option<String>,
+        lock: Option<String>,
+    },
+    /// Capteur sculk / calibré (`SculkSensorBlockEntity`) :
+    /// `last_vibration_frequency`.
+    SculkSensor { last_vibration_frequency: i32 },
+    /// Hurleur sculk (`SculkShriekerBlockEntity`) : `warning_level`.
+    SculkShrieker { warning_level: i32 },
+    /// Catalyseur sculk (`SculkCatalystBlockEntity`) : liste brute `cursors`
+    /// du `SculkSpreader` (coordonnées Java).
+    SculkCatalyst { cursors: Vec<Tag> },
+    /// Bloc de structure (`StructureBlockEntity`) : état complet décodé avec
+    /// les clamps Vanilla (`StructureState::from_nbt`).
+    StructureBlock {
+        state: crate::world::block_entity::structure::StructureState,
+    },
     /// Tout le reste : NBT brut uniquement.
     Other,
 }
@@ -211,6 +331,71 @@ fn loot_table_of(tag: &Tag) -> Option<String> {
     tag.get("LootTable")
         .and_then(|t| t.as_str())
         .map(str::to_string)
+}
+
+/// `CustomName` d'un `BaseContainerBlockEntity` / `Nameable` : composant JSON
+/// 1.20.1 (`Component.Serializer.fromJson`), rendu en texte brut par
+/// `component_plain_text` (comme les autres vues typées).
+fn custom_name_of(tag: &Tag) -> Option<String> {
+    tag.get("CustomName")
+        .and_then(Tag::as_str)
+        .map(crate::minecraft_data::component_plain_text)
+}
+
+/// `LockCode.fromTag` : chaîne `Lock` non vide, sinon `NO_LOCK` (`None`).
+fn lock_of(tag: &Tag) -> Option<String> {
+    tag.get("Lock")
+        .and_then(Tag::as_str)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+}
+
+/// `UUID` NBT (`IntArray` de 4 entiers) d'une clé (ou du champ `UUID`).
+fn uuid_of(tag: &Tag, key: &str) -> Option<[i32; 4]> {
+    match tag.get(key)? {
+        Tag::IntArray(values) if values.len() == 4 => {
+            Some([values[0], values[1], values[2], values[3]])
+        }
+        _ => None,
+    }
+}
+
+/// `Float`/`Double`/`Int` NBT → `f32` (tolérance des écritures anciennes).
+fn float_field(tag: &Tag, key: &str, default: f32) -> f32 {
+    match tag.get(key) {
+        Some(Tag::Float(v)) => *v,
+        Some(Tag::Double(v)) => *v as f32,
+        Some(Tag::Int(v)) => *v as f32,
+        _ => default,
+    }
+}
+
+/// `BannerBlockEntity` `Patterns` (`Pattern` + `Color`). Une couleur hors
+/// 0..=15 retombe sur 0 (`DyeColor.byId`), un motif vide est ignoré.
+fn patterns_of(tag: &Tag) -> Vec<JavaBannerPattern> {
+    tag.get("Patterns")
+        .and_then(Tag::as_list)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|entry| {
+                    let pattern = entry.get("Pattern").and_then(Tag::as_str)?;
+                    if pattern.is_empty() {
+                        return None;
+                    }
+                    let raw_color = int_field(entry, "Color", 0);
+                    let color = u8::try_from(raw_color)
+                        .ok()
+                        .filter(|c| *c < 16)
+                        .unwrap_or(0) as i32;
+                    Some(JavaBannerPattern {
+                        pattern: pattern.to_string(),
+                        color,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn tag_bool(tag: &Tag) -> Option<bool> {
@@ -304,6 +489,14 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
         "minecraft:chest" | "minecraft:barrel" => JavaBeKind::Chest {
             items: items_of(tag),
             loot_table: loot_table_of(tag),
+            custom_name: custom_name_of(tag),
+            lock: lock_of(tag),
+        },
+        "minecraft:trapped_chest" => JavaBeKind::TrappedChest {
+            items: items_of(tag),
+            loot_table: loot_table_of(tag),
+            custom_name: custom_name_of(tag),
+            lock: lock_of(tag),
         },
         "minecraft:mob_spawner" => parse_spawner(tag),
         "minecraft:campfire" | "minecraft:soul_campfire" => JavaBeKind::Campfire {
@@ -315,6 +508,8 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
             items: items_of(tag),
             brew_time: int_field(tag, "BrewTime", 0),
             fuel: int_field(tag, "Fuel", 0),
+            custom_name: custom_name_of(tag),
+            lock: lock_of(tag),
         },
         "minecraft:chiseled_bookshelf" => JavaBeKind::ChiseledBookShelf {
             items: items_of(tag),
@@ -330,10 +525,8 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
         "minecraft:shulker_box" => JavaBeKind::ShulkerBox {
             items: items_of(tag),
             loot_table: loot_table_of(tag),
-            custom_name: tag
-                .get("CustomName")
-                .and_then(|t| t.as_str())
-                .map(crate::minecraft_data::component_plain_text),
+            custom_name: custom_name_of(tag),
+            lock: lock_of(tag),
         },
         "minecraft:brushable_block" => {
             let loot_table = loot_table_of(tag);
@@ -430,8 +623,91 @@ pub fn parse_block_entity(tag: &Tag) -> Option<JavaBlockEntity> {
         | "minecraft:dispenser"
         | "minecraft:dropper" => JavaBeKind::Container {
             items: items_of(tag),
+            loot_table: loot_table_of(tag),
+            custom_name: custom_name_of(tag),
+            lock: lock_of(tag),
         },
-        // ender_chest, signs, banners, campfires…
+        "minecraft:comparator" => JavaBeKind::Comparator {
+            output_signal: int_field(tag, "OutputSignal", 0),
+        },
+        "minecraft:daylight_detector" => JavaBeKind::DaylightDetector,
+        "minecraft:piston" => JavaBeKind::Piston {
+            block_state: tag
+                .get("blockState")
+                .filter(|t| t.as_compound().is_some())
+                .cloned(),
+            facing: int_field(tag, "facing", 0),
+            progress: float_field(tag, "progress", 0.0),
+            extending: tag.get("extending").and_then(tag_bool).unwrap_or(false),
+            source: tag.get("source").and_then(tag_bool).unwrap_or(false),
+        },
+        "minecraft:ender_chest" => JavaBeKind::EnderChest,
+        "minecraft:bed" => JavaBeKind::Bed,
+        "minecraft:banner" => JavaBeKind::Banner {
+            patterns: patterns_of(tag),
+            custom_name: custom_name_of(tag),
+        },
+        "minecraft:sign" | "minecraft:hanging_sign" => {
+            let state = crate::world::block_entity::sign::from_anvil(tag);
+            JavaBeKind::Sign {
+                hanging: id == "minecraft:hanging_sign",
+                waxed: state.waxed,
+                front: JavaSignSide {
+                    lines: state.front,
+                    color: Some(state.front_color),
+                    glowing: state.front_glowing,
+                },
+                back: JavaSignSide {
+                    lines: state.back,
+                    color: Some(state.back_color),
+                    glowing: state.back_glowing,
+                },
+            }
+        }
+        "minecraft:bell" => JavaBeKind::Bell,
+        "minecraft:conduit" => JavaBeKind::Conduit {
+            target_uuid: uuid_of(tag, "Target"),
+        },
+        "minecraft:beacon" => JavaBeKind::Beacon {
+            levels: int_field(tag, "Levels", 0),
+            primary: tag
+                .get("Primary")
+                .and_then(tag_i32)
+                .and_then(crate::world::block_entity::beacon::valid_effect),
+            secondary: tag
+                .get("Secondary")
+                .and_then(tag_i32)
+                .and_then(crate::world::block_entity::beacon::valid_effect),
+            custom_name: custom_name_of(tag),
+            lock: lock_of(tag),
+        },
+        "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor" => {
+            JavaBeKind::SculkSensor {
+                last_vibration_frequency: int_field(tag, "last_vibration_frequency", 0),
+            }
+        }
+        "minecraft:sculk_shrieker" => JavaBeKind::SculkShrieker {
+            warning_level: int_field(tag, "warning_level", 0),
+        },
+        "minecraft:sculk_catalyst" => JavaBeKind::SculkCatalyst {
+            cursors: tag
+                .get("cursors")
+                .and_then(Tag::as_list)
+                .map(|list| list.to_vec())
+                .unwrap_or_default(),
+        },
+        "minecraft:structure_block" => {
+            let state = match crate::world::block_entity::structure::block_entity_from_nbt(
+                (0, 0, 0),
+                tag,
+                0,
+            ) {
+                Some(crate::world::block_entity::BlockEntity::Structure(state)) => state,
+                _ => crate::world::block_entity::structure::StructureState::default(),
+            };
+            JavaBeKind::StructureBlock { state }
+        }
+        // end_portal, beehive, entités de mods…
         _ => JavaBeKind::Other,
     };
 
@@ -833,6 +1109,8 @@ mod tests {
             JavaBeKind::Chest {
                 items: Vec::new(),
                 loot_table: Some("minecraft:chests/simple_dungeon".into()),
+                custom_name: None,
+                lock: None,
             }
         );
     }
@@ -945,6 +1223,7 @@ mod tests {
                 items,
                 brew_time,
                 fuel,
+                ..
             } => {
                 assert_eq!(brew_time, 123);
                 assert_eq!(fuel, 7);
@@ -1039,6 +1318,415 @@ mod tests {
                 );
             }
             other => panic!("spawner attendu, obtenu {other:?}"),
+        }
+    }
+
+    fn block_entity_tag(id: &str, extra: Vec<(impl Into<String>, Tag)>) -> Tag {
+        let mut entries = vec![
+            ("id".to_string(), Tag::String(format!("minecraft:{id}"))),
+            ("x".to_string(), Tag::Int(1)),
+            ("y".to_string(), Tag::Int(2)),
+            ("z".to_string(), Tag::Int(3)),
+        ];
+        entries.extend(extra.into_iter().map(|(k, v)| (k.into(), v)));
+        Tag::Compound(entries)
+    }
+
+    /// Types restants décodés : comparateur, détecteur, piston, coffre piégé,
+    /// coffre de l'End, lit, bannière, panneaux, cloche, conduit, balise,
+    /// sculk, bloc de structure ; le NBT brut reste intact.
+    #[test]
+    fn types_restants_decodes_fidelement() {
+        let raw = block_entity_tag(
+            "comparator",
+            vec![("OutputSignal", Tag::Int(12)), ("Keep", Tag::Int(7))],
+        );
+        let be = parse_block_entity(&raw).expect("comparator");
+        assert_eq!(be.kind, JavaBeKind::Comparator { output_signal: 12 });
+        assert_eq!(be.raw.get("Keep").and_then(Tag::as_i32), Some(7));
+
+        let be = parse_block_entity(&block_entity_tag("daylight_detector", Vec::<(&str, Tag)>::new()))
+            .expect("daylight_detector");
+        assert_eq!(be.kind, JavaBeKind::DaylightDetector);
+
+        let piston_state = Tag::Compound(vec![
+            ("Name".to_string(), Tag::String("minecraft:stone".into())),
+            (
+                "Properties".to_string(),
+                Tag::Compound(vec![("axis".to_string(), Tag::String("x".into()))]),
+            ),
+        ]);
+        let raw = block_entity_tag(
+            "piston",
+            vec![
+                ("blockState".to_string(), piston_state.clone()),
+                ("facing".to_string(), Tag::Int(5)),
+                ("progress".to_string(), Tag::Float(0.25)),
+                ("extending".to_string(), Tag::Byte(1)),
+                ("source".to_string(), Tag::Byte(0)),
+            ],
+        );
+        let be = parse_block_entity(&raw).expect("piston");
+        match &be.kind {
+            JavaBeKind::Piston {
+                block_state,
+                facing,
+                progress,
+                extending,
+                source,
+            } => {
+                assert_eq!(block_state.as_ref(), Some(&piston_state));
+                assert_eq!(*facing, 5);
+                assert_eq!(*progress, 0.25);
+                assert!(*extending);
+                assert!(!*source);
+            }
+            other => panic!("piston attendu, obtenu {other:?}"),
+        }
+
+        let trapped = block_entity_tag(
+            "trapped_chest",
+            vec![
+                (
+                    "Items".to_string(),
+                    Tag::List {
+                        elem_type: 10,
+                        items: vec![Tag::Compound(vec![
+                            ("Slot".to_string(), Tag::Byte(2)),
+                            ("id".to_string(), Tag::String("minecraft:gold_ingot".into())),
+                            ("Count".to_string(), Tag::Byte(4)),
+                        ])],
+                    },
+                ),
+                (
+                    "LootTable".to_string(),
+                    Tag::String("minecraft:chests/desert_pyramid".into()),
+                ),
+                (
+                    "CustomName".to_string(),
+                    Tag::String("{\"text\":\"Piège\"}".into()),
+                ),
+                ("Lock".to_string(), Tag::String("cle".into())),
+            ],
+        );
+        match parse_block_entity(&trapped).expect("trapped_chest").kind {
+            JavaBeKind::TrappedChest {
+                items,
+                loot_table,
+                custom_name,
+                lock,
+            } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].slot, 2);
+                assert_eq!(items[0].count, 4);
+                assert_eq!(loot_table.as_deref(), Some("minecraft:chests/desert_pyramid"));
+                assert_eq!(custom_name.as_deref(), Some("Piège"));
+                assert_eq!(lock.as_deref(), Some("cle"));
+            }
+            other => panic!("trapped_chest attendu, obtenu {other:?}"),
+        }
+        assert_eq!(
+            parse_block_entity(&block_entity_tag("ender_chest", Vec::<(&str, Tag)>::new()))
+                .unwrap()
+                .kind,
+            JavaBeKind::EnderChest
+        );
+        assert_eq!(
+            parse_block_entity(&block_entity_tag("bed", Vec::<(&str, Tag)>::new()))
+                .unwrap()
+                .kind,
+            JavaBeKind::Bed
+        );
+
+        let banner = block_entity_tag(
+            "banner",
+            vec![
+                (
+                    "Patterns".to_string(),
+                    Tag::List {
+                        elem_type: 10,
+                        items: vec![
+                            Tag::Compound(vec![
+                                ("Pattern".to_string(), Tag::String("cre".into())),
+                                ("Color".to_string(), Tag::Int(14)),
+                            ]),
+                            // Couleur hors 0..=15 → 0 (`DyeColor.byId`).
+                            Tag::Compound(vec![
+                                ("Pattern".to_string(), Tag::String("bo".into())),
+                                ("Color".to_string(), Tag::Int(99)),
+                            ]),
+                            Tag::Compound(vec![
+                                ("Pattern".to_string(), Tag::String("".into())),
+                                ("Color".to_string(), Tag::Int(1)),
+                            ]),
+                        ],
+                    },
+                ),
+                (
+                    "CustomName".to_string(),
+                    Tag::String("{\"text\":\"Bannière\"}".into()),
+                ),
+            ],
+        );
+        match parse_block_entity(&banner).expect("banner").kind {
+            JavaBeKind::Banner {
+                patterns,
+                custom_name,
+            } => {
+                assert_eq!(
+                    patterns,
+                    vec![
+                        JavaBannerPattern {
+                            pattern: "cre".into(),
+                            color: 14,
+                        },
+                        JavaBannerPattern {
+                            pattern: "bo".into(),
+                            color: 0,
+                        },
+                    ]
+                );
+                assert_eq!(custom_name.as_deref(), Some("Bannière"));
+            }
+            other => panic!("banner attendu, obtenu {other:?}"),
+        }
+
+        let sign = block_entity_tag(
+            "sign",
+            vec![
+                ("is_waxed".to_string(), Tag::Byte(1)),
+                (
+                    "front_text".to_string(),
+                    Tag::Compound(vec![
+                        (
+                            "messages".to_string(),
+                            Tag::List {
+                                elem_type: 8,
+                                items: (0..4)
+                                    .map(|i| {
+                                        Tag::String(format!(r#"{{"text":"Ligne{i}"}}"#))
+                                    })
+                                    .collect(),
+                            },
+                        ),
+                        ("color".to_string(), Tag::String("red".into())),
+                        ("has_glowing_text".to_string(), Tag::Byte(1)),
+                    ]),
+                ),
+                (
+                    "back_text".to_string(),
+                    Tag::Compound(vec![
+                        (
+                            "messages".to_string(),
+                            Tag::List {
+                                elem_type: 8,
+                                items: vec![Tag::String(r#"{"text":"Dos"}"#.into()); 4],
+                            },
+                        ),
+                        ("color".to_string(), Tag::String("blue".into())),
+                        ("has_glowing_text".to_string(), Tag::Byte(0)),
+                    ]),
+                ),
+            ],
+        );
+        match parse_block_entity(&sign).expect("sign").kind {
+            JavaBeKind::Sign {
+                hanging,
+                waxed,
+                front,
+                back,
+            } => {
+                assert!(!hanging);
+                assert!(waxed);
+                assert_eq!(front.lines[0], "Ligne0");
+                assert_eq!(front.lines[3], "Ligne3");
+                assert_eq!(front.color.as_deref(), Some("red"));
+                assert!(front.glowing);
+                assert_eq!(back.lines[0], "Dos");
+                assert_eq!(back.color.as_deref(), Some("blue"));
+                assert!(!back.glowing);
+            }
+            other => panic!("sign attendu, obtenu {other:?}"),
+        }
+        let hanging = block_entity_tag("hanging_sign", Vec::<(&str, Tag)>::new());
+        match parse_block_entity(&hanging).expect("hanging_sign").kind {
+            JavaBeKind::Sign { hanging, .. } => assert!(hanging),
+            other => panic!("hanging_sign attendu, obtenu {other:?}"),
+        }
+
+        assert_eq!(
+            parse_block_entity(&block_entity_tag("bell", Vec::<(&str, Tag)>::new()))
+                .unwrap()
+                .kind,
+            JavaBeKind::Bell
+        );
+
+        let conduit = block_entity_tag(
+            "conduit",
+            vec![("Target", Tag::IntArray(vec![1, 2, 3, 4]))],
+        );
+        assert_eq!(
+            parse_block_entity(&conduit).unwrap().kind,
+            JavaBeKind::Conduit {
+                target_uuid: Some([1, 2, 3, 4]),
+            }
+        );
+
+        let beacon = block_entity_tag(
+            "beacon",
+            vec![
+                ("Levels", Tag::Int(3)),
+                ("Primary", Tag::Int(1)),
+                ("Secondary", Tag::Int(99)),
+                ("CustomName", Tag::String("{\"text\":\"Phare\"}".into())),
+                ("Lock", Tag::String("code".into())),
+            ],
+        );
+        match parse_block_entity(&beacon).unwrap().kind {
+            JavaBeKind::Beacon {
+                levels,
+                primary,
+                secondary,
+                custom_name,
+                lock,
+            } => {
+                assert_eq!(levels, 3);
+                assert_eq!(primary, Some(1));
+                assert_eq!(secondary, None, "effet invalide ignoré");
+                assert_eq!(custom_name.as_deref(), Some("Phare"));
+                assert_eq!(lock.as_deref(), Some("code"));
+            }
+            other => panic!("beacon attendu, obtenu {other:?}"),
+        }
+
+        let sensor = block_entity_tag(
+            "sculk_sensor",
+            vec![
+                ("last_vibration_frequency", Tag::Int(9)),
+                ("listener", Tag::Compound(vec![("x".to_string(), Tag::Int(1))])),
+            ],
+        );
+        assert_eq!(
+            parse_block_entity(&sensor).unwrap().kind,
+            JavaBeKind::SculkSensor {
+                last_vibration_frequency: 9,
+            }
+        );
+        let calibrated = block_entity_tag(
+            "calibrated_sculk_sensor",
+            vec![("last_vibration_frequency", Tag::Int(2))],
+        );
+        assert_eq!(
+            parse_block_entity(&calibrated).unwrap().kind,
+            JavaBeKind::SculkSensor {
+                last_vibration_frequency: 2,
+            }
+        );
+        let shrieker = block_entity_tag(
+            "sculk_shrieker",
+            vec![("warning_level", Tag::Int(2))],
+        );
+        assert_eq!(
+            parse_block_entity(&shrieker).unwrap().kind,
+            JavaBeKind::SculkShrieker { warning_level: 2 }
+        );
+        let catalyst = block_entity_tag(
+            "sculk_catalyst",
+            vec![(
+                "cursors",
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("pos".to_string(), Tag::IntArray(vec![1, 2, 3])),
+                        ("charge".to_string(), Tag::Byte(4)),
+                    ])],
+                },
+            )],
+        );
+        match parse_block_entity(&catalyst).unwrap().kind {
+            JavaBeKind::SculkCatalyst { cursors } => assert_eq!(cursors.len(), 1),
+            other => panic!("sculk_catalyst attendu, obtenu {other:?}"),
+        }
+
+        let structure = block_entity_tag(
+            "structure_block",
+            vec![
+                ("name", Tag::String("minecraft:demo".into())),
+                ("sizeX", Tag::Int(50)),
+                ("mode", Tag::String("SAVE".into())),
+                ("rotation", Tag::String("CLOCKWISE_90".into())),
+                ("showboundingbox", Tag::Byte(1)),
+                ("seed", Tag::Long(99)),
+            ],
+        );
+        match parse_block_entity(&structure).unwrap().kind {
+            JavaBeKind::StructureBlock { state } => {
+                assert_eq!(state.name, "minecraft:demo");
+                assert_eq!(state.size.0, 48, "clamp Vanilla à 48");
+                assert_eq!(state.mode, crate::world::block_entity::StructureMode::Save);
+                assert_eq!(
+                    state.rotation,
+                    crate::world::gen::structure::piece::Rotation::Clockwise90
+                );
+                assert!(state.show_bounding_box);
+                assert_eq!(state.seed, 99);
+            }
+            other => panic!("structure_block attendu, obtenu {other:?}"),
+        }
+    }
+
+    /// `BaseContainerBlockEntity` : `Lock` et `CustomName` décodés pour les
+    /// coffres, conteneurs, alambics et boîtes de shulker.
+    #[test]
+    fn conteneurs_lock_et_custom_name() {
+        for (id, expect_brewing) in [
+            ("chest", false),
+            ("barrel", false),
+            ("furnace", false),
+            ("hopper", false),
+            ("brewing_stand", true),
+            ("shulker_box", false),
+        ] {
+            let tag = block_entity_tag(
+                id,
+                vec![
+                    (
+                        "CustomName".to_string(),
+                        Tag::String("{\"text\":\"Coffre\"}".into()),
+                    ),
+                    ("Lock".to_string(), Tag::String("secret".into())),
+                ],
+            );
+            let be = parse_block_entity(&tag).expect(id);
+            let (custom_name, lock) = match be.kind {
+                JavaBeKind::Chest {
+                    custom_name, lock, ..
+                }
+                | JavaBeKind::Container {
+                    custom_name, lock, ..
+                }
+                | JavaBeKind::BrewingStand {
+                    custom_name, lock, ..
+                }
+                | JavaBeKind::ShulkerBox {
+                    custom_name, lock, ..
+                } => (custom_name, lock),
+                other => panic!("{id}: type conteneur attendu, obtenu {other:?}"),
+            };
+            assert_eq!(custom_name.as_deref(), Some("Coffre"));
+            assert_eq!(lock.as_deref(), Some("secret"));
+            if expect_brewing {
+                assert!(matches!(be.raw.get("id").and_then(Tag::as_str), Some("minecraft:brewing_stand")));
+            }
+            // `Lock` vide = `NO_LOCK`.
+            let empty_lock = block_entity_tag(id, vec![("Lock", Tag::String(String::new()))]);
+            match parse_block_entity(&empty_lock).unwrap().kind {
+                JavaBeKind::Chest { lock, .. }
+                | JavaBeKind::Container { lock, .. }
+                | JavaBeKind::BrewingStand { lock, .. }
+                | JavaBeKind::ShulkerBox { lock, .. } => assert_eq!(lock, None),
+                other => panic!("{id}: type conteneur attendu, obtenu {other:?}"),
+            }
         }
     }
 }

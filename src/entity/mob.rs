@@ -18,7 +18,19 @@
 //     (`AbstractFish.aiStep`, AbstractFish.java:27-36) ;
 //   - **slime/magma cube** : taille (1/2/4) → dimensions × `0.255·taille`
 //     (`Slime.getDimensions`, Slime.java:200-202), vitesse `0.2 + 0.1·taille`
-//     et dégâts = taille (setSize, l. 1784-1791 ; +2 magma, MagmaCube.java:82-84).
+//     et dégâts = taille (setSize, l. 1784-1791 ; +2 magma, MagmaCube.java:82-84) ;
+//   - **vol** : `Entity.noGravity` (`Mob::no_gravity`), `FlyingMoveControl`
+//     (FlyingMoveControl.java) pour le perroquet `(10, false)`, l'abeille
+//     `(20, true)` et le wither `(10, false)` : `noGravity(true)` en MOVE_TO,
+//     `f1 = speedModifier × (onGround ? MOVEMENT_SPEED : FLYING_SPEED)`,
+//     `yya = ±f1`, `zza = f1`, gravité conditionnelle dans
+//     `apply_flying_control_physics` ; `FlyingMob.travel` (Ghast, Phantom)
+//     sans gravité, friction 0.91 sur les 3 axes ; `GhastMoveControl`
+//     (impulsion 0.1 + `canReach`), `PhantomMoveControl` (approche 0.2),
+//     `VexMoveControl` (`noPhysics`, `noGravity`), `Bat.customServerAiStep`
+//     + `Bat.tick` (repos/vol) ; `FlyingPathNavigation` simplifiée (ligne de
+//     vol libre) et `HoverRandomPos`/`AirAndWaterRandomPos`/`LandRandomPos`
+//     dans `ai::behaviors`.
 //
 // IA (V0) : les buts de chaque espèce sont la table `entity::ai::goals_for`
 // (liste de `registerGoals()` 1.20.1, priorités Vanilla, buts non portables
@@ -48,6 +60,7 @@
 // (golem de neige/noyé/lama), `ShulkerAttack`, `ShulkerPeek`,
 // `GuardianAttack`, `EatBlock` (mouton), `Leap`, `SlimeJump`,
 // `FollowParent`, `Swim`, `Wander` (RandomStroll/WaterAvoiding),
+// `FlyingWander` (WaterAvoidingRandomFlyingGoal/ParrotWanderGoal/BeeWanderGoal),
 // `RandomLookAround`, `LookAtPlayer`, `TakeBlock`/`LeaveBlock` (enderman).
 //
 // Écarts documentés de ce portage : `Mob::entity_id` (pas de compteur global
@@ -96,7 +109,19 @@
 // (Résistance au feu vérifiée explicitement) ; **DragonFireball** :
 // `app::mobs::tick_bosses` reconstruit sa vitesse Vanilla depuis l'âge
 // (`BossProjectileRuntime` n'a pas de champ vélocité), l'inertie aquatique
-// 0.8 n'est pas modélisée et le recentrage du nuage ne teste que le joueur.
+// 0.8 n'est pas modélisée et le recentrage du nuage ne teste que le joueur ;
+// **vol** : `FlyingPathNavigation` ne porte pas le `FlyNodeEvaluator` 3D (cible
+// + `speedModifier` + ligne de vol libre, `pathfinding.rs`) ; friction de bloc
+// constante 0.6 (pas de friction par bloc) ; branche eau/lave de
+// `apply_flying_control_physics` simplifiée ; `FloatGoal` garde la poussée
+// 0.04 sans tirage 0.8 ; `Ghast`/`Phantom` `checkFallDamage` vide (le moteur
+// n'inflige pas de dégâts de chute aux mobs) ; `Bat` ne consulte pas
+// `isSilent` et émet `entity.bat.takeoff` au lieu de `levelEvent(1025)` ;
+// `Wither` poursuit le joueur du contexte (proxy de `getAlternativeTarget(0)`),
+// les crânes restent dans `entity::boss`/`app::mobs` ; `Vex` `noPhysics`
+// ignoré par le déplacement direct (`apply_vex_flight`) ; `Phantom` ignore
+// chats/spectateurs et le tri par Y ; `Parrot` `getTreePos` reconnaît les
+// feuilles/bois par nom de bloc.
 //
 // Comportements signature (valeurs citées) :
 //   - **creeper** : mèche 30 ticks = 1.5 s (`maxSwell`, Creeper.java:50),
@@ -304,6 +329,15 @@ const WATER_GRAVITY: f32 = 0.08 / 16.0;
 /// Frictions horizontales (`LivingEntity.travel`) : sol = friction bloc × 0.91.
 const GROUND_FRICTION: f32 = 0.6 * 0.91;
 const AIR_FRICTION: f32 = 0.91;
+/// Friction de bloc par défaut (`Blocks.STONE.getFriction()` = 0.6) ; le
+/// moteur n'a pas de friction par bloc (écart documenté dans
+/// `apply_flying_control_physics`).
+const DEFAULT_BLOCK_FRICTION: f32 = 0.6;
+/// `MoveControl.MIN_SPEED_SQR` = `2.5000003E-7F` (MoveControl.java:15) :
+/// seuil de distance² en dessous duquel `FlyingMoveControl` annule `yya/zza`.
+const MOVE_CONTROL_MIN_SPEED_SQR: f32 = 2.5000003e-7;
+/// Gravité `LivingEntity.travel` (d0 = 0.08, LivingEntity.java:1977).
+const LIVING_GRAVITY: f32 = 0.08;
 /// Portée horizontale d'errance (`RandomStrollGoal` : ±10 blocs,
 /// `RandomStrollGoal.java:481`).
 const WANDER_RANGE: f32 = 10.0;
@@ -588,6 +622,83 @@ pub enum PhantomPhase {
     Swoop,
 }
 
+/// État serveur de la chauve-souris (`Bat.java`) : repos et cible de vol.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatState {
+    /// `Bat.isResting()` (`DATA_ID_FLAGS & 1`, Bat.java:61, 100-107).
+    pub resting: bool,
+    /// `Bat.targetPosition` (Bat.java:66) : bloc visé en vol (coordonnées
+    /// monde du coin inférieur, `BlockPos` Vanilla).
+    pub target_position: Option<Vector3<f32>>,
+}
+
+impl Default for BatState {
+    fn default() -> Self {
+        // `Bat` constructeur l. 73-75 : côté serveur `setResting(true)`.
+        Self {
+            resting: true,
+            target_position: None,
+        }
+    }
+}
+
+/// `FlyingMoveControl` (FlyingMoveControl.java) : contrôle de déplacement
+/// aérien des mobs qui ne sont pas des `FlyingMob` (perroquet `(10, false)`,
+/// abeille `(20, true)`, wither `(10, false)`). Les champs `move_to`,
+/// `wanted`, `speed_modifier`, `yya`, `zza` et `speed` reprennent les champs
+/// de `MoveControl` + `FlyingMoveControl`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlyingMoveControl {
+    /// `FlyingMoveControl.maxTurn` : 10 pour le perroquet et le wither,
+    /// 20 pour l'abeille.
+    pub max_turn: i32,
+    /// `FlyingMoveControl.hoversInPlace` : maintien en vol à l'arrêt. `true`
+    /// pour l'abeille, `false` pour le perroquet et le wither (qui retombent
+    /// quand ils n'ont plus de destination).
+    pub hovers_in_place: bool,
+    /// `MoveControl.operation == Operation.MOVE_TO`.
+    pub move_to: bool,
+    /// `MoveControl.wantedX/Y/Z` (`setWantedPosition`).
+    pub wanted: Vector3<f32>,
+    /// `MoveControl.speedModifier` (multiplicateur de vitesse des buts, p.ex.
+    /// 1.0 pour `RandomStrollGoal`, 1.25 pour `PanicGoal`).
+    pub speed_modifier: f32,
+    /// `Mob.yya` posé par `FlyingMoveControl.tick` (`±f1` selon `dy`).
+    pub yya: f32,
+    /// `Mob.zza` posé par `Mob.setSpeed(f1)` (vitesse avant, `f1`).
+    pub zza: f32,
+    /// Dernière vitesse calculée `f1 = speedModifier × (onGround ?
+    /// MOVEMENT_SPEED : FLYING_SPEED)` (FlyingMoveControl.java:29-33).
+    pub speed: f32,
+}
+
+impl FlyingMoveControl {
+    pub const fn new(max_turn: i32, hovers_in_place: bool) -> Self {
+        Self {
+            max_turn,
+            hovers_in_place,
+            move_to: false,
+            wanted: Vector3::new(0.0, 0.0, 0.0),
+            speed_modifier: 1.0,
+            yya: 0.0,
+            zza: 0.0,
+            speed: 0.0,
+        }
+    }
+
+    /// `MoveControl.hasWanted()` : `operation == MOVE_TO`.
+    pub fn has_wanted(&self) -> bool {
+        self.move_to
+    }
+
+    /// `MoveControl.setWantedPosition(x, y, z, speedModifier)`.
+    pub fn set_wanted_position(&mut self, x: f32, y: f32, z: f32, speed_modifier: f32) {
+        self.wanted = Vector3::new(x, y, z);
+        self.speed_modifier = speed_modifier;
+        self.move_to = true;
+    }
+}
+
 /// État serveur du Phantom (`Phantom.java`) : ancre de vol, cible de
 /// déplacement, phase d'attaque et paramètres du cercle.
 #[derive(Clone, Debug)]
@@ -849,15 +960,6 @@ fn find_nearby_flower(world: &World, position: Vector3<f32>, rng: &mut u32) -> O
     None
 }
 
-/// Vecteur unitaire vers `to` à la vitesse `speed` (vol 3D, `FlyingMoveControl`).
-fn horizontal_toward(from: Vector3<f32>, to: Vector3<f32>, speed: f32) -> Vector3<f32> {
-    let d = to - from;
-    if d.magnitude2() < 1.0e-8 {
-        Vector3::new(0.0, 0.0, 0.0)
-    } else {
-        d.normalize() * speed
-    }
-}
 
 /// Distance horizontale et verticale (blocs) d'une abeille à une position de
 /// bloc (`BlockPos.closerThan` approx. par la distance euclidienne).
@@ -870,30 +972,33 @@ fn bee_pos_distance(position: Vector3<f32>, pos: (i32, i32, i32)) -> f32 {
     d.magnitude()
 }
 
-/// Errance de l'abeille (`BeeWanderGoal`, Bee.java:1180-1216) : cible à
-/// `8` blocs horizontaux, `7` verticaux, renouvelée toutes les ~20-80 ticks.
-fn wander_desire(position: Vector3<f32>, bee: &mut BeeState, rng: &mut u32) -> Vector3<f32> {
+/// Errance de l'abeille (`BeeWanderGoal`, Bee.java:1180-1216) : `findPos`
+/// (`HoverRandomPos` 8/7/π⁄2/3/1 puis `AirAndWaterRandomPos` 8/4/-2) vers la
+/// ruche si elle est valide et à plus de 22 blocs, sinon dans l'axe du regard.
+/// La cible est conservée jusqu'à son atteinte (< 1.5 bloc) ou re-tirée
+/// 1/10 tick (approximation de `canUse`/`start`).
+fn bee_wander_target_update(
+    position: Vector3<f32>,
+    yaw: f32,
+    hive_pos: Option<(i32, i32, i32)>,
+    bee: &mut BeeState,
+    world: &World,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
     let reached = bee
         .wander_target
         .map(|t| (position - t).magnitude() < 1.5)
         .unwrap_or(true);
     if reached || rand_int(rng, 10) == 0 {
-        let dx = rand01(rng) * 16.0 - 8.0;
-        let dy = rand01(rng) * 14.0 - 7.0;
-        let dz = rand01(rng) * 16.0 - 8.0;
-        bee.wander_target = Some(position + Vector3::new(dx, dy, dz));
+        let hive_dir = hive_pos.and_then(|h| {
+            let center = Vector3::new(h.0 as f32 + 0.5, h.1 as f32 + 0.5, h.2 as f32 + 0.5);
+            let d = center - position;
+            (d.magnitude() > 22.0).then_some(d)
+        });
+        bee.wander_target =
+            behaviors::bee_wander_target(world, position, yaw, hive_dir, rng);
     }
-    match bee.wander_target {
-        Some(t) => {
-            let d = t - position;
-            if d.magnitude() < 1.0 {
-                Vector3::new(0.0, 0.0, 0.0)
-            } else {
-                d.normalize() * 0.25
-            }
-        }
-        None => Vector3::new(0.0, 0.0, 0.0),
-    }
+    bee.wander_target
 }
 /// `EatBlockGoal` : `eatAnimationTick = adjustedTickDelay(40)` ; le but ne
 /// demande pas de tick par tick → `reducedTickDelay(40)` = 20 ticks **de
@@ -1250,15 +1355,19 @@ pub const VEX_ATTACK_DAMAGE: f32 = 4.0;
 pub const VEX_STARVE_PERIOD: i32 = 20;
 pub const VEX_LIFE_MIN_TICKS: i32 = 20 * 30;
 pub const VEX_LIFE_RAND_TICKS: i32 = 20 * 90;
-/// `Vex.VexChargeAttackGoal` : `nextInt(reducedTickDelay(7))` (l. 223) et
-/// portée de charge `distanceToSqr > 4` (`< 9` pour la mise à jour du cap).
-pub const VEX_CHARGE_DELAY: u32 = 7;
+/// `Vex.VexChargeAttackGoal` : `nextInt(reducedTickDelay(7))` (l. 223) =
+/// `nextInt(4)` (`reducedTickDelay(7) = ceil(7/2) = 4`) et portée de charge
+/// `distanceToSqr > 4` (`< 9` pour la mise à jour du cap).
+pub const VEX_CHARGE_DELAY: u32 = 4;
 pub const VEX_CHARGE_MIN_SQ: f32 = 4.0;
 pub const VEX_CHARGE_UPDATE_SQ: f32 = 9.0;
-/// `Vex.VexMoveControl` : `Δv = direction × 0.05` par tick, traînée 0.91
-/// (`LivingEntity.travel` sans gravité), 0.25 pour l'errance (l. 301/340).
+/// `Vex.VexMoveControl` (Vex.java:301) : `Δv = direction × speedModifier ×
+/// 0.05` par tick (speedModifier 1.0 en charge `start` l. 236, 0.25 en
+/// errance `VexRandomMoveGoal.tick` l. 340), traînée 0.91 (`LivingEntity.travel`
+/// sans gravité, `noGravity = true` posé par `Vex.tick` l. 82).
 pub const VEX_FLY_ACCEL: f32 = 0.05;
-pub const VEX_RANDOM_FLY_ACCEL: f32 = 0.25;
+pub const VEX_RANDOM_FLY_SPEED_MODIFIER: f32 = 0.25;
+pub const VEX_RANDOM_FLY_ACCEL: f32 = VEX_RANDOM_FLY_SPEED_MODIFIER * VEX_FLY_ACCEL;
 pub const VEX_FLY_DRAG: f32 = 0.91;
 
 /// `Witch.java:64` : `new RangedAttackGoal(this, 1.0, 60, 10.0F)` ;
@@ -1337,6 +1446,11 @@ pub struct VexState {
     pub charging: bool,
     /// `MoveControl` : position voulue (`None` = errance).
     pub wanted: Option<Vector3<f32>>,
+    /// `MoveControl.speedModifier` du `VexMoveControl` : 1.0 pour la charge
+    /// (`VexChargeAttackGoal.start`), 0.25 pour l'errance
+    /// (`VexRandomMoveGoal.tick`) — l'accélération vaut
+    /// `speedModifier × 0.05` (Vex.java:301).
+    pub wanted_speed_modifier: f32,
 }
 
 impl Default for VexState {
@@ -1347,6 +1461,7 @@ impl Default for VexState {
             limited_life: false,
             charging: false,
             wanted: None,
+            wanted_speed_modifier: 1.0,
         }
     }
 }
@@ -2800,6 +2915,16 @@ pub struct Mob {
     /// `on_fire` tous les 20 ticks (`Entity.baseTick`).
     pub fire_ticks: i32,
     pub on_ground: bool,
+    /// `Entity.horizontalCollision` : le dernier `move` a été bloqué
+    /// horizontalement (Phantom : demi-tour + `speed = 0.1`, Phantom.java:372-375 ;
+    /// `PhantomSweepAttackGoal` : retour en CIRCLE, l. 485).
+    pub horizontal_collision: bool,
+    /// `Entity.noGravity` (`isNoGravity`/`setNoGravity`, Entity.java:1098-1102) :
+    /// la gravité de `LivingEntity.travel` est ignorée (`!isNoGravity()` →
+    /// soustraction de 0.08 et `× 0.98` vertical). Piloté par
+    /// `FlyingMoveControl` (`setNoGravity(true)` en MOVE_TO, remis à faux en
+    /// WAIT seulement si `!hoversInPlace`) et forcé à vrai par le Vex.
+    pub no_gravity: bool,
     /// Jour côté monde (`Level.isDay`, 0..12000 sur 24000) : alimenté par
     /// l'app avant `tick_ctx` pour la téléportation au soleil de l'enderman
     /// (`EnderMan.customServerAiStep`, EnderMan.java:238).
@@ -2930,6 +3055,15 @@ pub struct Mob {
     pub phantom: Option<PhantomState>,
     /// État serveur de l'abeille (`Bee.java`) : `None` pour les autres.
     pub bee: Option<BeeState>,
+    /// État serveur de la chauve-souris (`Bat.java`) : `None` pour les autres.
+    pub bat: Option<BatState>,
+    /// `FlyingMoveControl` pour perroquet (`10, false`), abeille (`20, true`)
+    /// et wither (`10, false`) ; configuration par défaut inutilisée pour les
+    /// autres espèces (`FlyingMoveControl.java`, constructeurs des mobs).
+    pub flying_control: FlyingMoveControl,
+    /// `FlyingPathNavigation` simplifiée (cible + `speedModifier`, cf.
+    /// `pathfinding.rs`) pour les buts volants (perroquet, wither).
+    pub fly_nav: super::pathfinding::FlyingPathNavigation,
     /// `Creeper.DATA_IS_POWERED` (Creeper.java:46, 181-183) : foudre.
     pub powered: bool,
     /// `Creeper.explosionRadius` (Creeper.java:51, 103, 114-116).
@@ -4831,6 +4965,18 @@ impl Mob {
         } else {
             None
         };
+        let bat = if kind == MobKind::Bat {
+            Some(BatState::default())
+        } else {
+            None
+        };
+        let flying_control = match kind {
+            // Constructeurs Vanilla : `FlyingMoveControl(this, maxTurn, hovers)`.
+            MobKind::Parrot => FlyingMoveControl::new(10, false), // Parrot.java:130
+            MobKind::Bee => FlyingMoveControl::new(20, true),     // Bee.java:140
+            MobKind::Wither => FlyingMoveControl::new(10, false), // WitherBoss.java:86
+            _ => FlyingMoveControl::new(10, false),
+        };
         let mut mob = Self {
             kind,
             position,
@@ -4848,6 +4994,8 @@ impl Mob {
             death_loot_dropped: false,
             fire_ticks: 0,
             on_ground: false,
+            horizontal_collision: false,
+            no_gravity: false,
             world_daytime: true,
             mob_griefing: true,
             world_raining: false,
@@ -4910,6 +5058,9 @@ impl Mob {
             }),
             phantom,
             bee,
+            bat,
+            flying_control,
+            fly_nav: super::pathfinding::FlyingPathNavigation::new(),
             powered: false,
             explosion_radius: CREEPER_EXPLOSION_RADIUS,
             pending_mob_sounds: Vec::new(),
@@ -5909,6 +6060,11 @@ impl Mob {
         {
             return false;
         }
+        // `Bat.hurt` (Bat.java:173-182) : côté serveur, un coup réveille la
+        // chauve-souris (`setResting(false)`) avant `super.hurt`.
+        if self.kind == MobKind::Bat && self.is_resting() {
+            self.set_resting(false);
+        }
         // `Animal.hurt` (Animal.java:71-78) : `this.inLove = 0` avant
         // `super.hurt` (tout coup non invulnérable annule le love mode).
         self.in_love = 0;
@@ -6604,18 +6760,38 @@ impl Mob {
         if self.kind == MobKind::Shulker {
             self.shulker_tick_state(world, view);
         }
-        // Phantom : `Brain` de vol dédié (`Phantom.java`), hors sélecteur
-        // générique (le mob vole, sans gravité).
+        // Wither : `WitherBoss.aiStep` commence par amortir la vitesse
+        // (`× (1, 0.6, 1)`) puis accélère vers la cible (montée 0.3 si sous la
+        // cible, rapprochement horizontal 0.3 au-delà de 3 blocs,
+        // WitherBoss.java:141-165) avant `super.aiStep()` (buts + moveControl).
+        if self.kind == MobKind::Wither {
+            self.tick_wither_ai_step(player);
+        }
+        // Chauve-souris : `customServerAiStep` + `Bat.tick` (repos/prise de
+        // vol, trajectoire aléatoire vers `targetPosition`, gravité).
+        if self.kind == MobKind::Bat {
+            self.tick_bat(world, player);
+            self.apply_bat_physics(world, in_water);
+            self.update_head(player);
+            return None;
+        }
+        // Phantom : `FlyingMob` dédié (`Phantom.java`), hors sélecteur
+        // générique : `PhantomMoveControl` approche la cible par
+        // `deltaMovement += (voulu - deltaMovement) × 0.2`, puis
+        // `FlyingMob.travel` (friction 0.91, sans gravité).
         if self.kind == MobKind::Phantom {
             let damage = self.tick_phantom(world, player);
-            self.apply_flight(world);
+            self.apply_flying_mob_travel(world, in_water);
             self.update_head(player);
             return damage;
         }
-        // Abeille : ruche/pollinisation/colère (`Bee.java`), vol dédié.
+        // Abeille : ruche/pollinisation/colère (`Bee.java`), vol dédié via
+        // `FlyingMoveControl(20, true)` (`hoversInPlace = true`).
         if self.kind == MobKind::Bee {
             let damage = self.tick_bee(world, player, difficulty);
-            self.apply_flight(world);
+            self.tick_flying_navigation(world);
+            self.tick_flying_move_control();
+            self.apply_flying_control_physics(world, in_water);
             self.update_head(player);
             return damage;
         }
@@ -6628,11 +6804,13 @@ impl Mob {
             self.update_head(player);
             return damage;
         }
-        // Ghast : vol sans gravité (`GhastMoveControl`), errance aléatoire
-        // (`RandomFloatAroundGoal`) et tir chargé (`GhastShootFireballGoal`).
+        // Ghast : `FlyingMob` dédié : `GhastMoveControl` ajoute des impulsions
+        // de 0.1 toutes les 2..6 ticks (après `canReach`), puis
+        // `FlyingMob.travel` (friction 0.91, sans gravité), errance
+        // `RandomFloatAroundGoal` et tir chargé `GhastShootFireballGoal`.
         if self.kind == MobKind::Ghast {
             let damage = self.tick_ghast(world, player);
-            self.apply_flight(world);
+            self.apply_flying_mob_travel(world, in_water);
             self.update_head(player);
             return damage;
         }
@@ -6741,6 +6919,8 @@ impl Mob {
             self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             self.ai.jump = false;
             self.ai.nav.stop();
+            self.fly_nav.stop();
+            self.flying_control.move_to = false;
             None
         } else {
             // `Mob.serverAiStep` : cadence 1 tick/2 selon la parité
@@ -6788,7 +6968,21 @@ impl Mob {
             self.update_head(player);
             return damage;
         }
-        self.apply_physics(world, in_water);
+        // Mobs à `FlyingMoveControl` (perroquet, wither ; l'abeille est
+        // traitée plus haut) : `FlyingPathNavigation.tick` (cible +
+        // speedModifier) → `FlyingMoveControl.tick` → `LivingEntity.travel`
+        // avec gravité conditionnelle (`isNoGravity`).
+        if self.has_flying_move_control() {
+            self.tick_flying_navigation(world);
+            self.tick_flying_move_control();
+            self.apply_flying_control_physics(world, in_water);
+            if self.kind == MobKind::Parrot {
+                // `Parrot.aiStep` → `calculateFlapping` (amortit la chute).
+                self.parrot_fall_drag();
+            }
+        } else {
+            self.apply_physics(world, in_water);
+        }
         // `SnowGolem.aiStep` (l. 84-116) : fonte en biome chaud + traînée de
         // neige (`mobGriefing`) après le déplacement du tick.
         if self.kind == MobKind::SnowGolem {
@@ -6991,17 +7185,179 @@ impl Mob {
         }
     }
 
-    /// Physique de vol (Phantom, abeille) : la vitesse voulue par l'état est
-    /// appliquée directement, sans gravité ni friction au sol
-    /// (`FlyingMob.travel` / `FlyingMoveControl`). Les collisions restent
-    /// résolues par le même balayage que les mobs au sol.
-    fn apply_flight(&mut self, world: &World) {
-        self.velocity = self.ai.desired;
-        let moved = self.move_and_collide(world);
-        let horiz = (moved.x * moved.x + moved.z * moved.z).sqrt();
-        let target = (horiz * 4.0).min(1.0);
-        self.limb_swing_amount += (target - self.limb_swing_amount) * 0.4;
-        self.limb_swing += self.limb_swing_amount;
+    /// `Bat.customServerAiStep` (Bat.java:117-165) : repos (conducteur de
+    /// redstone au-dessus, joueur à ≤ 4 blocs, réveil sinon), choix de
+    /// `targetPosition` aléatoire (`±7`, `-2..+3`, re-tirage 1/30 ou à moins
+    /// de 2 blocs du centre), pilotage `deltaMovement` vers
+    /// `(signum(dx)×0.5, signum(dy)×0.7, signum(dz)×0.5)` par pas de 0.1,
+    /// lacet aligné sur la vitesse et `zza = 0.5`, retour au repos
+    /// `nextInt(100) == 0` sous un plafond conducteur.
+    fn tick_bat(&mut self, world: &World, player: Option<&PlayerPhysics>) {
+        let Some(mut bat) = self.bat.take() else {
+            return;
+        };
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let above_state = world.get_state_world(bx, by + 1, bz);
+        let above_conductor =
+            crate::world::block_entity::ender_chest::is_redstone_conductor(above_state);
+        if bat.resting {
+            if above_conductor {
+                // `random.nextInt(200) == 0`.
+                if rand_int(&mut self.rng, 200) == 0 {
+                    self.head_yaw = rand_int(&mut self.rng, 360) as f32;
+                }
+                // `BAT_RESTING_TARGETING` : `forNonCombat().range(4.0)`.
+                let near_player = player
+                    .map(|p| self.distance_sq_to_player(p) <= 4.0 * 4.0)
+                    .unwrap_or(false);
+                if near_player {
+                    bat.resting = false;
+                    self.pending_sounds.push("entity.bat.takeoff");
+                }
+            } else {
+                bat.resting = false;
+                self.pending_sounds.push("entity.bat.takeoff");
+            }
+        } else {
+            // Rejet d'une cible occupée ou sous la hauteur minimale.
+            if let Some(t) = bat.target_position {
+                let tx = t.x.floor() as i32;
+                let ty = t.y.floor() as i32;
+                let tz = t.z.floor() as i32;
+                if world.get_block_world(tx, ty, tz) != BLOCK_AIR
+                    || ty <= world.dimension.min_y()
+                {
+                    bat.target_position = None;
+                }
+            }
+            let need_new = if bat.target_position.is_none() {
+                true
+            } else if rand_int(&mut self.rng, 30) == 0 {
+                true
+            } else {
+                let t = bat.target_position.unwrap();
+                let center = Vector3::new(
+                    t.x.floor() + 0.5,
+                    t.y.floor() + 0.5,
+                    t.z.floor() + 0.5,
+                );
+                (self.position - center).magnitude2() < 4.0
+            };
+            if need_new {
+                // `BlockPos.containing(x + nextInt(7) - nextInt(7),
+                // y + nextInt(6) - 2, z + nextInt(7) - nextInt(7))` : cinq
+                // tirages dans cet ordre (x1, x2, y, z1, z2).
+                let dx = rand_int(&mut self.rng, 7) as i32 - rand_int(&mut self.rng, 7) as i32;
+                let dy = rand_int(&mut self.rng, 6) as i32 - 2;
+                let dz = rand_int(&mut self.rng, 7) as i32 - rand_int(&mut self.rng, 7) as i32;
+                let tx = (self.position.x + dx as f32).floor() as i32;
+                let ty = (self.position.y + dy as f32).floor() as i32;
+                let tz = (self.position.z + dz as f32).floor() as i32;
+                bat.target_position = Some(Vector3::new(tx as f32, ty as f32, tz as f32));
+            }
+            if let Some(t) = bat.target_position {
+                let d2 = t.x.floor() + 0.5 - self.position.x;
+                let d0 = t.y.floor() + 0.1 - self.position.y;
+                let d1 = t.z.floor() + 0.5 - self.position.z;
+                let v = self.velocity;
+                let nv = Vector3::new(
+                    v.x + (d2.signum() * 0.5 - v.x) * 0.1,
+                    v.y + (d0.signum() * 0.7 - v.y) * 0.1,
+                    v.z + (d1.signum() * 0.5 - v.z) * 0.1,
+                );
+                self.velocity = nv;
+                // `Bat.setYRot(getYRot() + wrapDegrees(f - getYRot()))` :
+                // rotation instantanée vers la vitesse (`f` en convention
+                // Vanilla = atan2(z, x) − 90° ; en convention moteur
+                // `yaw_between` = atan2(z, x)).
+                let target_yaw = nv.z.atan2(nv.x).to_degrees();
+                self.yaw = (self.yaw + wrap_degrees_180(target_yaw - self.yaw)).rem_euclid(360.0);
+                self.flying_control.zza = 0.5;
+                if rand_int(&mut self.rng, 100) == 0 && above_conductor {
+                    bat.resting = true;
+                }
+            }
+        }
+        self.bat = Some(bat);
+    }
+
+    /// Physique de la chauve-souris : `LivingEntity.travel` (gravité 0.08,
+    /// freinage `× 0.98` vertical, friction horizontale 0.91 / 0.546 au sol,
+    /// entrée `zza = 0.5` posée par `customServerAiStep` accélérée de 0.02 en
+    /// l'air), puis `Bat.tick` (Bat.java:114-128) : au repos vitesse nulle et
+    /// accrochage `y = floor(y) + 1 − hauteur` ; en vol `vy × 0.6`.
+    fn apply_bat_physics(&mut self, world: &World, in_water: bool) {
+        if in_water {
+            if self.ai.goal_is_active(Goal::Float) {
+                self.velocity.y += WATER_UP_PUSH;
+            }
+            let input = Vector3::new(0.0, 0.0, self.flying_control.zza * 0.98);
+            self.move_relative_input(0.02, input);
+            let moved = self.move_and_collide(world);
+            self.velocity.x *= 0.8;
+            self.velocity.z *= 0.8;
+            self.velocity.y = (self.velocity.y - WATER_GRAVITY) * 0.8;
+            self.update_walk_animation(moved);
+        } else {
+            let on_ground = self.on_ground;
+            let input = Vector3::new(0.0, 0.0, self.flying_control.zza * 0.98);
+            self.flying_control.zza = 0.0;
+            let input_scale = if on_ground { 0.0 } else { 0.02 };
+            self.move_relative_input(input_scale, input);
+            let moved = self.move_and_collide(world);
+            let mut vy = self.velocity.y;
+            if !self.no_gravity {
+                vy -= LIVING_GRAVITY;
+            }
+            self.velocity.x *= 0.91;
+            self.velocity.z *= 0.91;
+            self.velocity.y = vy * 0.98;
+            self.update_walk_animation(moved);
+        }
+        // `Bat.tick` : accrochage au repos / amortissement vertical en vol.
+        if self.is_resting() {
+            self.velocity = Vector3::new(0.0, 0.0, 0.0);
+            self.position.y = self.position.y.floor() + 1.0 - self.height();
+        } else {
+            self.velocity.y *= 0.6;
+        }
+    }
+
+    /// `WitherBoss.aiStep` (WitherBoss.java:141-165) avant `super.aiStep()` :
+    /// amortit `vy × 0.6`, monte vers la cible (`d0 = max(0, d0) + 0.3 −
+    /// d0 × 0.6` si sous la cible ou non boosté à moins de 5 blocs au-dessus),
+    /// se rapproche horizontalement à 0.3 au-delà de 3 blocs, et aligne le
+    /// lacet sur la vitesse si `horizontalDistanceSqr > 0.05`.
+    /// La cible est le joueur du contexte (proxy de `getAlternativeTarget(0)`,
+    /// les entités n'étant pas résolues par id ici — écart documenté).
+    fn tick_wither_ai_step(&mut self, player: Option<&PlayerPhysics>) {
+        let mut v = self.velocity;
+        v.y *= 0.6;
+        if let Some(p) = player {
+            let powered = self.health <= self.max_health() / 2.0;
+            let ty = p.position.y;
+            let mut d0 = v.y;
+            if self.position.y < ty || (!powered && self.position.y < ty + 5.0) {
+                d0 = d0.max(0.0);
+                d0 += 0.3 - d0 * 0.6;
+            }
+            v.y = d0;
+            let dx = p.position.x - self.position.x;
+            let dz = p.position.z - self.position.z;
+            if dx * dx + dz * dz > 9.0 {
+                let len = (dx * dx + dz * dz).sqrt();
+                let nx = dx / len;
+                let nz = dz / len;
+                v.x += nx * 0.3 - v.x * 0.6;
+                v.z += nz * 0.3 - v.z * 0.6;
+            }
+        }
+        self.velocity = v;
+        if v.x * v.x + v.z * v.z > 0.05 {
+            self.yaw = v.z.atan2(v.x).to_degrees().rem_euclid(360.0);
+        }
     }
 
     /// Vol du Vex (`noPhysics`) : la vitesse voulue est appliquée **sans**
@@ -7011,10 +7367,7 @@ impl Mob {
         let moved = self.ai.desired;
         self.position += moved;
         self.velocity = moved;
-        let horiz = (moved.x * moved.x + moved.z * moved.z).sqrt();
-        let target = (horiz * 4.0).min(1.0);
-        self.limb_swing_amount += (target - self.limb_swing_amount) * 0.4;
-        self.limb_swing += self.limb_swing_amount;
+        self.update_walk_animation(moved);
     }
 
     /// Tick du Phantom (`Phantom.java`) : ciblage (`PhantomAttackPlayerTargetGoal`,
@@ -7122,7 +7475,9 @@ impl Mob {
                             // `levelEvent(1039)` = `entity.phantom.bite`
                             // (Phantom.java:481-483).
                             st.pending_sounds.push(("entity.phantom.bite", 1.0));
-                        } else if self.hurt_time > 0 {
+                        } else if self.hurt_time > 0 || self.horizontal_collision {
+                            // `PhantomSweepAttackGoal.tick` (l. 485-487) :
+                            // `horizontalCollision || hurtTime > 0` → CIRCLE.
                             st.phase = PhantomPhase::Circle;
                         }
                     }
@@ -7173,29 +7528,60 @@ impl Mob {
             }
         }
 
-        // `PhantomMoveControl.tick` (Phantom.java:373-409) : approche de la
-        // cible de déplacement, vitesse 0.1 → 1.8 selon l'alignement.
-        let delta = st.move_target - self.position;
-        let horiz = Vector3::new(delta.x, 0.0, delta.z).magnitude();
-        if horiz > 1.0e-5 {
-            st.speed = if st.phase == PhantomPhase::Swoop {
-                (st.speed + 0.025).min(1.8)
-            } else {
-                (st.speed + 0.005).min(1.8)
-            };
-            let dir = delta.normalize();
-            self.ai.desired = dir * st.speed;
-            self.yaw = dir.x.atan2(dir.z).to_degrees();
-        } else {
-            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
-        }
-        if st.phase == PhantomPhase::Swoop {
-            // Le piqué vise le joueur : la vitesse verticale suit la cible.
-            self.ai.desired.y = self.ai.desired.y.max(delta.y.signum() * st.speed * 0.5);
-        }
+        // `PhantomMoveControl.tick` (Phantom.java:373-409).
+        self.phantom_move_control_tick(&mut st);
+        self.ai.desired = self.velocity;
 
         self.phantom = Some(st);
         damage
+    }
+
+    /// `PhantomMoveControl.tick` (Phantom.java:373-409) :
+    ///   - collision horizontale au tick précédent → lacet + 180°,
+    ///     `speed = 0.1` ;
+    ///   - direction aplatie de `|dy × 0.7| / d3`, lacet approché à 4°/tick
+    ///     vers `atan2(dz, dx)` (convention moteur) ;
+    ///   - `speed` : aligné (< 3°) → approche de 1.8 par
+    ///     `0.005 × (1.8 / speed)` ; sinon approche de 0.2 par 0.025 ;
+    ///   - vitesse voulue `(speed·cos(yaw)·|dx/d5|, speed·sin(pitch)·|dy/d5|,
+    ///     speed·sin(yaw)·|dz/d5|)` puis
+    ///     `deltaMovement += (voulu − deltaMovement) × 0.2` (accélération et
+    ///     amortissement) ; le `FlyingMob.travel` du tick applique ensuite la
+    ///     friction 0.91 et le déplacement.
+    fn phantom_move_control_tick(&mut self, st: &mut PhantomState) {
+        if self.horizontal_collision {
+            self.yaw = (self.yaw + 180.0).rem_euclid(360.0);
+            st.speed = 0.1;
+        }
+        let d0_raw = st.move_target.x - self.position.x;
+        let d1 = st.move_target.y - self.position.y;
+        let d2_raw = st.move_target.z - self.position.z;
+        let d3_raw = (d0_raw * d0_raw + d2_raw * d2_raw).sqrt();
+        if d3_raw.abs() <= 1.0e-5 {
+            return;
+        }
+        let d4 = 1.0 - (d1 * 0.7).abs() / d3_raw;
+        let d0 = d0_raw * d4;
+        let d2 = d2_raw * d4;
+        let d3 = (d0 * d0 + d2 * d2).sqrt();
+        let d5 = (d0 * d0 + d2 * d2 + d1 * d1).sqrt();
+        let old_yaw = self.yaw;
+        let target_yaw = d2.atan2(d0).to_degrees().rem_euclid(360.0);
+        self.yaw = approach_angle(self.yaw, target_yaw, 4.0);
+        let diff = wrap_degrees_180(self.yaw - old_yaw).abs();
+        if diff < 3.0 {
+            st.speed = approach_linear(st.speed, 1.8, 0.005 * (1.8 / st.speed.max(1.0e-4)));
+        } else {
+            st.speed = approach_linear(st.speed, 0.2, 0.025);
+        }
+        let f4 = d1.atan2(d3).to_degrees();
+        self.head_pitch = f4;
+        let yaw_rad = self.yaw.to_radians();
+        let vx = st.speed * yaw_rad.cos() * (d0 / d5.max(1.0e-6)).abs();
+        let vz = st.speed * yaw_rad.sin() * (d2 / d5.max(1.0e-6)).abs();
+        let vy = st.speed * f4.to_radians().sin() * (d1 / d5.max(1.0e-6)).abs();
+        let wanted = Vector3::new(vx, vy, vz);
+        self.velocity = self.velocity + (wanted - self.velocity) * 0.2;
     }
 
     /// Tick de l'abeille (`Bee.java`) : ruche (`BeeLocateHiveGoal` /
@@ -7369,14 +7755,17 @@ impl Mob {
         }
 
         // `Bee.GotoHive` / `GoToKnownFlower` / `BeePollinateGoal` : choix de la
-        // cible de vol.
+        // cible de vol. `FlyingMoveControl` (20, true) consomme cette cible au
+        // tick de physique : `speedModifier` suit les constructeurs/buts
+        // Vanilla (attaque 1.4, navigation 1.0, pollinisation 0.35).
+        let mut flight_wanted: Option<(Vector3<f32>, f32)> = None;
         if bee.entered_hive.is_none() {
             if self.ai.anger_ticks > 0 && !bee.has_stung {
                 // `BeeAttackGoal` (Bee.java:641-653) : poursuite à vitesse
                 // ×1.4 tant que la colère dure et que l'aiguillon est intact.
                 if let Some(p) = player {
                     let target = Vector3::new(p.position.x, p.position.y, p.position.z);
-                    self.ai.desired = horizontal_toward(self.position, target, 1.4 * 0.25);
+                    flight_wanted = Some((target, 1.4));
                 }
             } else if wants_home {
                 if let Some(hive) = bee.hive_pos {
@@ -7385,7 +7774,7 @@ impl Mob {
                         hive.1 as f32 + 0.5,
                         hive.2 as f32 + 0.5,
                     );
-                    self.ai.desired = horizontal_toward(self.position, target, 0.3);
+                    flight_wanted = Some((target, 1.0));
                 }
             } else if bee.has_nectar && bee.crops_grown < BEE_MAX_CROPS_GROWN {
                 // `BeeGrowCropGoal` (Bee.java:870-924) : 1 chance sur
@@ -7396,7 +7785,16 @@ impl Mob {
                 if rand_int(&mut self.rng, (BEE_GROW_CHANCE / 2) as u32) == 0 {
                     bee.crops_grown += 1;
                 }
-                self.ai.desired = wander_desire(self.position, &mut bee, &mut self.rng);
+                if let Some(t) = bee_wander_target_update(
+                    self.position,
+                    self.yaw,
+                    bee.hive_pos,
+                    &mut bee,
+                    world,
+                    &mut self.rng,
+                ) {
+                    flight_wanted = Some((t, 1.0));
+                }
             } else if bee.pollinating {
                 // `BeePollinateGoal.canBeeContinueToUse` (Bee.java:1050-1065) :
                 // au-delà de 400 ticks réussis, 20 % de chance par tick de
@@ -7408,7 +7806,8 @@ impl Mob {
                     bee.pollinating = false;
                     bee.cooldown_flower = BEE_FLOWER_COOLDOWN;
                 } else {
-                    // `BeePollinateGoal.tick` (Bee.java:1101-1145).
+                    // `BeePollinateGoal.tick` (Bee.java:1101-1145) :
+                    // `setWantedPosition(hoverPos, 0.35F)`.
                     bee.pollinating_ticks += 1;
                 if bee.pollinating_ticks > BEE_POLLINATE_MAX_TICKS {
                     bee.saved_flower_pos = None;
@@ -7422,7 +7821,7 @@ impl Mob {
                     let d = hover - self.position;
                     if d.magnitude() > 1.0 {
                         bee.hover_pos = Some(hover);
-                        self.ai.desired = horizontal_toward(self.position, hover, 0.35);
+                        flight_wanted = Some((hover, 0.35));
                     } else {
                         if bee.hover_pos.is_none() {
                             bee.hover_pos = Some(hover);
@@ -7435,11 +7834,8 @@ impl Mob {
                             let off = (rand01(&mut self.rng) * 2.0 - 1.0) * 0.33333334;
                             bee.hover_pos = Some(Vector3::new(hover.x + off, hover.y, hover.z + off));
                         }
-                        self.ai.desired = horizontal_toward(
-                            self.position,
-                            bee.hover_pos.unwrap_or(hover),
-                            0.35,
-                        );
+                        flight_wanted =
+                            Some((bee.hover_pos.unwrap_or(hover), 0.35));
                         bee.successful_pollinating_ticks += 1;
                         if rand01(&mut self.rng) < 0.05
                             && bee.successful_pollinating_ticks
@@ -7461,16 +7857,23 @@ impl Mob {
                 });
                 match target {
                     Some(t) if (self.position - t).magnitude() > 2.0 => {
-                        self.ai.desired = horizontal_toward(self.position, t, 0.3);
+                        flight_wanted = Some((t, 1.0));
                     }
                     _ => {
                         bee.saved_flower_pos =
                             find_nearby_flower(world, self.position, &mut self.rng);
                         if let Some(f) = bee.saved_flower_pos {
                             let t = Vector3::new(f.0 as f32 + 0.5, f.1 as f32 + 0.5, f.2 as f32 + 0.5);
-                            self.ai.desired = horizontal_toward(self.position, t, 0.3);
-                        } else {
-                            self.ai.desired = wander_desire(self.position, &mut bee, &mut self.rng);
+                            flight_wanted = Some((t, 1.0));
+                        } else if let Some(t) = bee_wander_target_update(
+                            self.position,
+                            self.yaw,
+                            bee.hive_pos,
+                            &mut bee,
+                            world,
+                            &mut self.rng,
+                        ) {
+                            flight_wanted = Some((t, 1.0));
                         }
                     }
                 }
@@ -7498,20 +7901,25 @@ impl Mob {
                     bee.cooldown_flower = BEE_FLOWER_COOLDOWN;
                 } else if bee.pollinating {
                     // Poursuit la pollinisation (gérée ci-dessus au tick
-                    // suivant au plus tard).
-                    self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
-                } else {
-                    self.ai.desired = wander_desire(self.position, &mut bee, &mut self.rng);
+                    // suivant au plus tard) : reste sur place.
+                } else if let Some(t) = bee_wander_target_update(
+                    self.position,
+                    self.yaw,
+                    bee.hive_pos,
+                    &mut bee,
+                    world,
+                    &mut self.rng,
+                ) {
+                    flight_wanted = Some((t, 1.0));
                 }
             }
-        } else {
-            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
         }
 
-        // Le vol monte vers la cible (`FlyingMoveControl`), sans gravité.
-        if self.ai.desired.y == 0.0 && self.ai.desired.x == 0.0 && self.ai.desired.z == 0.0 {
-            // Hover : léger flottement vertical (`FlyingAnimal`).
-            self.ai.desired.y = 0.0;
+        // `MoveControl.setWantedPosition` : une destination active passe le
+        // `FlyingMoveControl` en MOVE_TO (`setNoGravity(true)` au tick suivant).
+        if let Some((target, speed_modifier)) = flight_wanted {
+            self.flying_control
+                .set_wanted_position(target.x, target.y, target.z, speed_modifier);
         }
 
         self.bee = Some(bee);
@@ -10641,6 +11049,17 @@ impl Mob {
     /// `stare_ticks`) ne sont pas exportés : Vanilla ne les sauvegarde pas non
     /// plus (le cooldown d'attaque est recalculé depuis `attackStrengthTicker`).
     pub fn write_goal_nbt(&self, nbt: &mut Tag) {
+        // `Entity.addAdditionalSaveData` (Entity.java:1606-1608) : `NoGravity`
+        // n'est écrit que s'il est vrai.
+        if self.no_gravity {
+            nbt.set("NoGravity", Tag::Byte(1));
+        } else {
+            nbt.remove("NoGravity");
+        }
+        // `Bat.addAdditionalSaveData` (Bat.java:189-192) : `BatFlags`.
+        if let Some(bat) = self.bat.as_ref() {
+            nbt.set("BatFlags", Tag::Byte(if bat.resting { 1 } else { 0 }));
+        }
         if self.ai.anger_ticks > 0 {
             nbt.set("AngerTime", Tag::Int(self.ai.anger_ticks));
         } else {
@@ -10775,6 +11194,18 @@ impl Mob {
     /// largement cette fenêtre ; une valeur hors bornes est considérée comme un
     /// timer déjà expiré (0) plutôt que de rendre le mob agressif 39 s.
     pub fn apply_goal_nbt(&mut self, raw: &Tag) {
+        // `Entity.readAdditionalSaveData` (Entity.java:1704).
+        self.no_gravity = raw
+            .get("NoGravity")
+            .and_then(|t| t.as_i8())
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        // `Bat.readAdditionalSaveData` (Bat.java:183-186) : `BatFlags`.
+        if let Some(bat) = self.bat.as_mut() {
+            if let Some(flags) = raw.get("BatFlags").and_then(|t| t.as_i8()) {
+                bat.resting = (flags & 1) != 0;
+            }
+        }
         if let Some(anger) = raw
             .get("AngerTime")
             .and_then(|t| t.as_i32().or_else(|| t.as_i16().map(i32::from)))
@@ -11169,13 +11600,18 @@ impl Mob {
 
     // ── Vex (`Vex.java`) ───────────────────────────────────────────────────
 
-    /// Tick du Vex : durée de vie (famine 1 dégât / 20 ticks), charge vers la
-    /// cible (`VexChargeAttackGoal`) et errance autour de `boundOrigin`.
+    /// Tick du Vex : `Vex.tick` (`setNoGravity(true)`, famine 1 dégât / 20
+    /// ticks), charge vers la cible (`VexChargeAttackGoal`) et errance autour
+    /// de `boundOrigin` (`VexRandomMoveGoal`, 3 essais de bloc vide).
+    /// `VexMoveControl` : accélération `speedModifier × 0.05` vers la position
+    /// voulue, `× 0.5` au contact, yaw aligné sur la vitesse ou la cible.
     /// Retourne les dégâts infligés au joueur ce tick (4).
-    fn tick_vex(&mut self, _world: &World, player: Option<&PlayerPhysics>) -> Option<f32> {
+    fn tick_vex(&mut self, world: &World, player: Option<&PlayerPhysics>) -> Option<f32> {
         let Some(mut st) = self.vex.take() else {
             return None;
         };
+        // `Vex.tick` (Vex.java:77-86) : `setNoGravity(true)` après `super.tick`.
+        self.no_gravity = true;
         // `Vex.tick` (l. 82-85) : famine périodique.
         if st.limited_life {
             st.life_ticks -= 1;
@@ -11196,7 +11632,7 @@ impl Mob {
         });
         let mut damage = None;
         // `VexChargeAttackGoal.canUse` (l. 221-227) : cible à `d² > 4`, pas de
-        // destination voulue, 1 chance sur 7.
+        // destination voulue, 1 chance sur `reducedTickDelay(7)` = 4.
         if let Some((target, eye)) = target {
             let d2 = (target - self.position).magnitude2();
             if !st.charging
@@ -11206,6 +11642,7 @@ impl Mob {
             {
                 st.charging = true;
                 st.wanted = Some(eye);
+                st.wanted_speed_modifier = 1.0;
                 self.pending_sounds.push("entity.vex.charge");
             }
             // `tick` (l. 253-268) : contact → coup, sinon cap sur les yeux à
@@ -11214,7 +11651,6 @@ impl Mob {
                 let pa = player.unwrap();
                 if self.aabb().intersects(&pa.aabb()) {
                     st.charging = false;
-                    st.wanted = None;
                     self.ai.pending_knockback = Some(projectile::knockback_velocity(
                         pa.velocity,
                         pa.on_ground,
@@ -11225,52 +11661,71 @@ impl Mob {
                     damage = Some(VEX_ATTACK_DAMAGE);
                 } else if d2 < VEX_CHARGE_UPDATE_SQ {
                     st.wanted = Some(eye);
+                    st.wanted_speed_modifier = 1.0;
                 }
             }
         } else if st.charging {
             st.charging = false;
-            st.wanted = None;
         }
-        // `VexMoveControl.tick` (l. 293-315) : accélère vers la destination
-        // (0.05/tick de charge, 0.25 d'errance), s'arrête au contact, tourne
-        // vers la cible. La vitesse est directement posée (`ai.desired`).
-        if st.wanted.is_none() && target.is_none() {
-            // `VexRandomMoveGoal` (l. 318-349) : 1/7, point vide autour de
-            // l'origine liée (±7, ±5, ±7), sinon position courante.
-            if rand_int(&mut self.rng, VEX_CHARGE_DELAY) == 0 {
-                let origin = st.bound_origin.unwrap_or(self.position);
+        // `VexRandomMoveGoal` (Vex.java:318-349) : `canUse` = pas de
+        // destination voulue et `nextInt(reducedTickDelay(7)) == 0` ; `tick`
+        // essaie 3 positions autour de l'origine liée (±7, ±5, ±7) et retient
+        // la première vide avec `speedModifier = 0.25`.
+        if st.wanted.is_none() && rand_int(&mut self.rng, VEX_CHARGE_DELAY) == 0 {
+            let origin = st.bound_origin.unwrap_or(self.position);
+            let ox0 = origin.x.floor() as i32;
+            let oy0 = origin.y.floor() as i32;
+            let oz0 = origin.z.floor() as i32;
+            for _ in 0..3 {
                 let ox = rand_int(&mut self.rng, 15) as i32 - 7;
                 let oy = rand_int(&mut self.rng, 11) as i32 - 5;
                 let oz = rand_int(&mut self.rng, 15) as i32 - 7;
-                st.wanted = Some(Vector3::new(
-                    origin.x.floor() + ox as f32 + 0.5,
-                    origin.y.floor() + oy as f32 + 0.5,
-                    origin.z.floor() + oz as f32 + 0.5,
-                ));
+                let bx = ox0 + ox;
+                let by = oy0 + oy;
+                let bz = oz0 + oz;
+                if world.get_block_world(bx, by, bz) == BLOCK_AIR {
+                    st.wanted = Some(Vector3::new(
+                        bx as f32 + 0.5,
+                        by as f32 + 0.5,
+                        bz as f32 + 0.5,
+                    ));
+                    st.wanted_speed_modifier = VEX_RANDOM_FLY_SPEED_MODIFIER;
+                    break;
+                }
             }
         }
-        let mut v = self.velocity * VEX_FLY_DRAG;
+        // `VexMoveControl.tick` (Vex.java:293-315) : accélération
+        // `speedModifier × 0.05` vers la position voulue ; au contact
+        // (`d < taille moyenne de l'AABB = (2×largeur + hauteur) / 3`),
+        // `operation = WAIT` et vitesse × 0.5 ; traînée 0.91 horizontale /
+        // 0.98 verticale (`LivingEntity.travel`, sans gravité). Le résultat est
+        // appliqué par `apply_vex_flight` (noPhysics) via `ai.desired`.
+        let mut v = Vector3::new(
+            self.velocity.x * VEX_FLY_DRAG,
+            self.velocity.y * 0.98,
+            self.velocity.z * VEX_FLY_DRAG,
+        );
         if let Some(wanted) = st.wanted {
             let delta = wanted - self.position;
             let d = delta.magnitude();
-            if d < self.width() {
+            let size = (self.width() * 2.0 + self.height()) / 3.0;
+            if d < size {
                 st.wanted = None;
                 v *= 0.5;
             } else if d > 1.0e-4 {
-                let accel = if st.charging {
-                    VEX_FLY_ACCEL
-                } else {
-                    VEX_RANDOM_FLY_ACCEL
-                };
+                let accel = st.wanted_speed_modifier * VEX_FLY_ACCEL;
                 v += delta / d * accel;
-                self.yaw = (-delta.x.atan2(delta.z)).to_degrees();
+                if target.is_none() {
+                    // `VexMoveControl` sans cible : yaw sur la vitesse
+                    // (convention moteur = atan2(z, x)).
+                    self.yaw = v.z.atan2(v.x).to_degrees().rem_euclid(360.0);
+                }
             }
         }
         self.ai.desired = v;
         if let Some((target, _)) = target {
-            if !st.charging {
-                self.yaw = yaw_between(self.position, target);
-            }
+            // `VexMoveControl` avec cible : yaw vers la cible.
+            self.yaw = yaw_between(self.position, target);
         }
         self.vex = Some(st);
         damage
@@ -11435,11 +11890,14 @@ impl Mob {
         self.ai.ranged.engaged = false;
     }
 
-    /// Tick du Ghast : `RandomFloatAroundGoal` + `GhastMoveControl`
-    /// (accélération 0.1 vers un point aléatoire ±16, une fois toutes les
-    /// 2..6 ticks, traînée 0.91), `GhastLookGoal` et
-    /// `GhastShootFireballGoal` (charge 20 ticks, avertissement à 10, tir
-    /// `LargeFireball` à 4 blocs devant, recharge 40 ticks).
+    /// Tick du Ghast (`Ghast.java`) : `RandomFloatAroundGoal` (cible ±16,
+    /// re-tirée si à moins de 1 bloc ou au-delà de 60), `GhastMoveControl`
+    /// (toutes les `floatDuration` 2..6 ticks : impulsion `0.1` vers la cible
+    /// si `canReach`, sinon `WAIT`), `GhastLookGoal` (lacet vers la cible à
+    /// `d² < 4096`, sinon aligné sur la vitesse) et `GhastShootFireballGoal`
+    /// (charge 20 ticks, avertissement à 10, tir `LargeFireball` à 4 blocs
+    /// devant, recharge 40 ticks). La vitesse est modifiée directement
+    /// (`deltaMovement`) puis `FlyingMob.travel` applique la friction 0.91.
     fn tick_ghast(
         &mut self,
         world: &World,
@@ -11466,16 +11924,29 @@ impl Mob {
                 self.position.z + off(&mut self.rng),
             ));
         }
-        let mut velocity = self.velocity * 0.91;
+        // `GhastMoveControl.tick` (Ghast.java:184-200). `floatDuration-- <= 0`
+        // puis `floatDuration += nextInt(5) + 2` (même ordre de décrément que
+        // Java : 0 initial → 1..5 après le premier tick).
         self.ai.ghast_move_delay -= 1;
         if self.ai.ghast_move_delay <= 0 {
-            self.ai.ghast_move_delay = 2 + rand_int(&mut self.rng, 5) as i32;
+            self.ai.ghast_move_delay += 2 + rand_int(&mut self.rng, 5) as i32;
             if let Some(w) = self.ai.ghast_wander {
                 let delta = w - self.position;
                 let dist = delta.magnitude();
-                if dist > 1.0 {
-                    velocity += delta / dist * 0.1;
+                let dir = if dist > 1.0e-4 {
+                    delta / dist
                 } else {
+                    Vector3::new(0.0, 0.0, 0.0)
+                };
+                if super::pathfinding::can_reach_direction(
+                    world,
+                    &self.aabb(),
+                    dir,
+                    dist.ceil() as i32,
+                ) {
+                    self.velocity += dir * 0.1;
+                } else {
+                    // `operation = WAIT` : nouvelle cible au prochain tick.
                     self.ai.ghast_wander = None;
                 }
             }
@@ -11544,9 +12015,12 @@ impl Mob {
             self.ai.ghast_charge = 0;
             charge = 0;
             self.ai.ranged.engaged = false;
+            // `GhastLookGoal` sans cible : lacet aligné sur la vitesse.
+            let v = self.velocity;
+            self.yaw = v.z.atan2(v.x).to_degrees().rem_euclid(360.0);
         }
         self.ai.ghast_charge = charge;
-        self.ai.desired = velocity;
+        self.ai.desired = self.velocity;
         None
     }
 
@@ -12983,18 +13457,32 @@ impl Mob {
                     return false;
                 }
                 let aquatic = self.is_aquatic();
-                match behaviors::pick_random_target(
-                    world,
-                    self.position,
-                    self.width(),
-                    self.height(),
-                    &mut self.rng,
-                    PANIC_RANGE,
-                    1.0,
-                    PANIC_VERTICAL,
-                    WANDER_TARGET_TRIES,
-                    aquatic,
-                ) {
+                let target = if self.has_flying_move_control() {
+                    // `DefaultRandomPos` sur `FlyingPathNavigation` :
+                    // destination stable (sol solide dessous) à ±5/±4, vol libre.
+                    behaviors::land_random_pos(
+                        world,
+                        self.kind,
+                        self.position,
+                        &mut self.rng,
+                        PANIC_RANGE as i32,
+                        PANIC_VERTICAL,
+                    )
+                } else {
+                    behaviors::pick_random_target(
+                        world,
+                        self.position,
+                        self.width(),
+                        self.height(),
+                        &mut self.rng,
+                        PANIC_RANGE,
+                        1.0,
+                        PANIC_VERTICAL,
+                        WANDER_TARGET_TRIES,
+                        aquatic,
+                    )
+                };
+                match target {
                     Some(target) => {
                         self.ai.walk_target = Some(target);
                         self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
@@ -13283,6 +13771,67 @@ impl Mob {
                     }
                 }
             }
+            Goal::FlyingWander => {
+                // `WaterAvoidingRandomFlyingGoal` / `ParrotWanderGoal` /
+                // `BeeWanderGoal` : tirage `nextInt(reducedTickDelay(120))`
+                // (= 60 ; 10 pour Bee), cible 3D par
+                // `HoverRandomPos`/`AirAndWaterRandomPos` (ou arbre/land).
+                let forced = std::mem::take(&mut self.ai.wander_force_trigger);
+                let interval = if self.kind == MobKind::Bee {
+                    10
+                } else {
+                    ai::reduced_tick_delay(120).max(1) as u32
+                };
+                if !forced && rand_int(&mut self.rng, interval) != 0 {
+                    return false;
+                }
+                let target = match self.kind {
+                    MobKind::Parrot => behaviors::parrot_wander_target(
+                        world,
+                        self.kind,
+                        self.position,
+                        in_water,
+                        self.yaw,
+                        &mut self.rng,
+                    ),
+                    MobKind::Wither => behaviors::water_avoiding_random_flying_target(
+                        world,
+                        self.kind,
+                        self.position,
+                        in_water,
+                        self.yaw,
+                        &mut self.rng,
+                    ),
+                    _ => {
+                        let hive_dir = self.bee.as_ref().and_then(|b| b.hive_pos).and_then(|h| {
+                            let d = Vector3::new(
+                                h.0 as f32 + 0.5 - self.position.x,
+                                h.1 as f32 + 0.5 - self.position.y,
+                                h.2 as f32 + 0.5 - self.position.z,
+                            );
+                            (d.magnitude() > 22.0).then_some(d)
+                        });
+                        behaviors::bee_wander_target(
+                            world,
+                            self.position,
+                            self.yaw,
+                            hive_dir,
+                            &mut self.rng,
+                        )
+                    }
+                };
+                match target {
+                    Some(target) => {
+                        self.ai.walk_target = Some(target);
+                        self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                        true
+                    }
+                    None => {
+                        self.ai.wander_pause = WANDER_PAUSE_MIN;
+                        false
+                    }
+                }
+            }
             Goal::RandomLookAround => {
                 // `RandomLookAroundGoal.canUse` (l. 606) : `nextFloat() < 0.02`.
                 rand01(&mut self.rng) < RANDOM_LOOK_PROBABILITY
@@ -13424,6 +13973,9 @@ impl Mob {
                     && self.ai.walk_target.is_some()
                     && self.ai.walk_timeout > 0
             }
+            Goal::FlyingWander => {
+                self.ai.walk_target.is_some() && self.ai.walk_timeout > 0
+            }
             Goal::RandomLookAround => self.ai.look_ticks >= 0,
             Goal::LookAtPlayer => {
                 player
@@ -13561,12 +14113,14 @@ impl Mob {
                 self.ai.nav.stop();
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
-            Goal::Panic | Goal::Avoid | Goal::Swim | Goal::Wander => {
+            Goal::Panic | Goal::Avoid | Goal::Swim | Goal::Wander | Goal::FlyingWander => {
                 self.ai.walk_target = None;
                 self.ai.walk_timeout = 0;
                 self.ai.avoid_threat = None;
                 self.ai.avoid_speeds = None;
                 self.ai.nav.stop();
+                self.fly_nav.stop();
+                self.flying_control.move_to = false;
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
             Goal::Swell => {}
@@ -13718,6 +14272,11 @@ impl Mob {
                 None
             }
             Goal::Wander => {
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.run_wander(world);
+                None
+            }
+            Goal::FlyingWander => {
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                 self.run_wander(world);
                 None
@@ -14349,6 +14908,20 @@ impl Mob {
             self.ai.walk_target = None;
             self.ai.walk_timeout = 0;
             self.ai.nav.stop();
+            self.fly_nav.stop();
+            return;
+        }
+        if self.has_flying_move_control() {
+            if (target - self.position).magnitude2() < 0.36 {
+                // `canContinueToUse` : navigation terminée (l. 205-207).
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.fly_nav.stop();
+                return;
+            }
+            // `PanicGoal.start` : `navigation.moveTo(pos, speedModifier)`.
+            let speed_modifier = ai::panic_speed(self.kind);
+            self.fly_nav.move_to(target, speed_modifier);
             return;
         }
         let d = Vector3::new(target.x - self.position.x, 0.0, target.z - self.position.z);
@@ -14664,6 +15237,21 @@ impl Mob {
             self.ai.walk_timeout = 0;
             self.ai.wander_pause = WANDER_PAUSE_MIN;
             self.ai.nav.stop();
+            self.fly_nav.stop();
+            return;
+        }
+        if self.has_flying_move_control() {
+            // Vol : `FlyingPathNavigation.moveTo(x, y, z, 1.0)` (le tick de
+            // navigation pose `FlyingMoveControl.setWantedPosition`).
+            if (target - self.position).magnitude2() < 0.36 {
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.fly_nav.stop();
+                self.ai.wander_pause =
+                    WANDER_PAUSE_MIN + rand_int(&mut self.rng, WANDER_PAUSE_SPAN as u32) as i32;
+                return;
+            }
+            self.fly_nav.move_to(target, 1.0);
             return;
         }
         let d = Vector3::new(target.x - self.position.x, 0.0, target.z - self.position.z);
@@ -14776,6 +15364,275 @@ impl Mob {
         behaviors::is_looking_at(world, self.eye_position(), p)
     }
 
+    /// `Attributes.FLYING_SPEED` effectif (blocs/tick) : `MobKind::flying_speed`
+    /// (défaut 0.4 ; Bee/Wither 0.6 ; Parrot 0.4). Lu par `FlyingMoveControl`
+    /// tant que le mob n'est pas au sol (`FlyingMoveControl.java:29-33`).
+    pub fn flying_speed(&self) -> f32 {
+        self.kind.flying_speed()
+    }
+
+    /// `Entity.isNoGravity()` (Entity.java:1098-1100).
+    pub fn is_no_gravity(&self) -> bool {
+        self.no_gravity
+    }
+
+    /// `Entity.setNoGravity(boolean)` (Entity.java:1102-1104).
+    pub fn set_no_gravity(&mut self, no_gravity: bool) {
+        self.no_gravity = no_gravity;
+    }
+
+    /// Espèces pilotées par le `FlyingMoveControl` générique (perroquet
+    /// `(10,false)`, abeille `(20,true)`, wither `(10,false)`). Le Ghast, le
+    /// Phantom et le Vex ont leur propre contrôle (`GhastMoveControl`,
+    /// `PhantomMoveControl`, `VexMoveControl`), la chauve-souris vole par
+    /// `customServerAiStep`.
+    pub fn has_flying_move_control(&self) -> bool {
+        matches!(self.kind, MobKind::Parrot | MobKind::Bee | MobKind::Wither)
+    }
+
+    /// Sous-classe Vanilla `FlyingMob` (Ghast, Phantom) : `travel` surchargé
+    /// sans gravité, friction 0.91 et `checkFallDamage` vide.
+    pub fn is_flying_mob(&self) -> bool {
+        matches!(self.kind, MobKind::Ghast | MobKind::Phantom)
+    }
+
+    /// `Bat.isResting()` (Bat.java:100-102) ; faux pour les autres espèces.
+    pub fn is_resting(&self) -> bool {
+        self.bat.map(|b| b.resting).unwrap_or(false)
+    }
+
+    /// `Bat.setResting(boolean)` (Bat.java:104-112).
+    pub fn set_resting(&mut self, resting: bool) {
+        if let Some(b) = self.bat.as_mut() {
+            b.resting = resting;
+        }
+    }
+
+    /// `FlyingMoveControl.setWantedPosition` (via `MoveControl.java:26-34`).
+    pub fn set_flight_wanted(&mut self, target: Vector3<f32>, speed_modifier: f32) {
+        self.flying_control
+            .set_wanted_position(target.x, target.y, target.z, speed_modifier);
+    }
+
+    /// `FlyingMoveControl.tick` (FlyingMoveControl.java:16-51) : consomme
+    /// `MOVE_TO` → `WAIT`, pose `noGravity(true)`, oriente le lacet (rotlerp
+    /// 90°), calcule `f1 = speedModifier × (onGround ? MOVEMENT_SPEED :
+    /// FLYING_SPEED)`, `setSpeed(f1)` (`zza = f1`), tangage borné `maxTurn` et
+    /// `yya = ±f1`; en `WAIT`, `hoversInPlace == false` remet `noGravity` à
+    /// faux et `yya = zza = 0`.
+    fn tick_flying_move_control(&mut self) {
+        if self.flying_control.move_to {
+            self.flying_control.move_to = false;
+            self.no_gravity = true;
+            let d0 = self.flying_control.wanted.x - self.position.x;
+            let d1 = self.flying_control.wanted.y - self.position.y;
+            let d2 = self.flying_control.wanted.z - self.position.z;
+            let d3 = d0 * d0 + d1 * d1 + d2 * d2;
+            if d3 < MOVE_CONTROL_MIN_SPEED_SQR {
+                self.flying_control.yya = 0.0;
+                self.flying_control.zza = 0.0;
+                return;
+            }
+            let target_yaw = d2.atan2(d0).to_degrees().rem_euclid(360.0);
+            self.yaw = mth_rotlerp(self.yaw, target_yaw, 90.0);
+            let f1 = if self.on_ground {
+                self.flying_control.speed_modifier * self.movement_speed()
+            } else {
+                self.flying_control.speed_modifier * self.flying_speed()
+            };
+            self.flying_control.speed = f1;
+            // `Mob.setSpeed(f1)` : `super.setSpeed(f1)` + `setZza(f1)`.
+            self.flying_control.zza = f1;
+            let d4 = (d0 * d0 + d2 * d2).sqrt();
+            if d1.abs() > 1.0e-5 || d4.abs() > 1.0e-5 {
+                let target_pitch = -(d1.atan2(d4).to_degrees());
+                self.head_pitch = mth_rotlerp(
+                    self.head_pitch,
+                    target_pitch,
+                    self.flying_control.max_turn as f32,
+                );
+                self.flying_control.yya = if d1 > 0.0 { f1 } else { -f1 };
+            }
+        } else {
+            if !self.flying_control.hovers_in_place {
+                self.no_gravity = false;
+            }
+            self.flying_control.yya = 0.0;
+            self.flying_control.zza = 0.0;
+        }
+    }
+
+    /// `FlyingPathNavigation.tick` simplifiée : pousse la cible de `fly_nav`
+    /// dans `FlyingMoveControl.setWantedPosition` (`FlyPathNavigation` →
+    /// `MoveControl`, FlyingPathNavigation.java:53-77).
+    fn tick_flying_navigation(&mut self, world: &World) {
+        let aabb = self.aabb();
+        if let Some((target, speed_modifier)) = self.fly_nav.tick(world, &aabb, self.position) {
+            self.flying_control.set_wanted_position(
+                target.x,
+                target.y,
+                target.z,
+                speed_modifier,
+            );
+        }
+    }
+
+    /// `Entity.moveRelative(amount, input)` (Entity.java:1308-1323) en
+    /// convention de lacet moteur (`yaw_between` : 0 = +X, 90 = +Z).
+    fn move_relative_input(&mut self, amount: f32, input: Vector3<f32>) {
+        let len2 = input.x * input.x + input.y * input.y + input.z * input.z;
+        if len2 < 1.0e-7 {
+            return;
+        }
+        let v = if len2 > 1.0 {
+            input / len2.sqrt()
+        } else {
+            input
+        };
+        let v = v * amount;
+        let rad = self.yaw.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        // `getInputVector` Vanilla avec yRot = yaw_moteur − 90°.
+        self.velocity.x += v.x * sin + v.z * cos;
+        self.velocity.y += v.y;
+        self.velocity.z += v.z * sin - v.x * cos;
+    }
+
+    /// Animation de marche (`LivingEntity.calculateEntityAnimation`).
+    fn update_walk_animation(&mut self, moved: Vector3<f32>) {
+        let horiz = (moved.x * moved.x + moved.z * moved.z).sqrt();
+        let target = (horiz * 4.0).min(1.0);
+        self.limb_swing_amount += (target - self.limb_swing_amount) * 0.4;
+        self.limb_swing += self.limb_swing_amount;
+    }
+
+    /// `LivingEntity.travel` pour les espèces à `FlyingMoveControl`
+    /// (perroquet, abeille, wither) : gravité conditionnelle `!isNoGravity`
+    /// (soustraction 0.08, `× 0.98` vertical), friction horizontale `× 0.91`
+    /// en l'air / `× friction × 0.91` au sol, entrée `yya`/`zza` accélérée par
+    /// `moveRelative` (0.02 en l'air ; `speed × 0.216 / friction³` au sol),
+    /// puis déplacement par le balayage moteur.
+    ///
+    /// Écarts documentés : friction de bloc constante 0.6 (le moteur n'a pas
+    /// de friction par bloc), Lévitation/Vision nocturne non modélisées, branche
+    /// eau/lave simplifiée (traînée 0.8 / 0.5, gravité immergée 0.005, poussée
+    /// `FloatGoal` 0.04).
+    fn apply_flying_control_physics(&mut self, world: &World, in_water: bool) {
+        if in_water {
+            if self.ai.goal_is_active(Goal::Float) {
+                self.velocity.y += WATER_UP_PUSH;
+            }
+            let input = Vector3::new(
+                0.0,
+                self.flying_control.yya,
+                self.flying_control.zza * 0.98,
+            );
+            self.move_relative_input(0.02, input);
+            let moved = self.move_and_collide(world);
+            self.velocity.x *= 0.8;
+            self.velocity.z *= 0.8;
+            self.velocity.y *= 0.8;
+            if !self.no_gravity {
+                self.velocity.y -= WATER_GRAVITY;
+            }
+            self.update_walk_animation(moved);
+            return;
+        }
+        if self.in_lava(world) {
+            let input = Vector3::new(
+                0.0,
+                self.flying_control.yya,
+                self.flying_control.zza * 0.98,
+            );
+            self.move_relative_input(0.02, input);
+            let moved = self.move_and_collide(world);
+            self.velocity.x *= 0.5;
+            self.velocity.z *= 0.5;
+            self.velocity.y = (self.velocity.y - WATER_GRAVITY) * 0.8;
+            self.update_walk_animation(moved);
+            return;
+        }
+        let block_friction = DEFAULT_BLOCK_FRICTION;
+        let on_ground = self.on_ground;
+        let input = Vector3::new(
+            0.0,
+            self.flying_control.yya,
+            self.flying_control.zza * 0.98,
+        );
+        let input_scale = if on_ground {
+            // `LivingEntity.getFrictionInfluencedSpeed` : `speed × 0.216 / f³`
+            // avec `speed = flying_control.speed` posé par `Mob.setSpeed(f1)`.
+            self.flying_control.speed * (0.21600002 / (block_friction * block_friction * block_friction))
+        } else {
+            // `getFlyingSpeed()` : 0.02 (hors cavalier joueur).
+            0.02
+        };
+        self.move_relative_input(input_scale, input);
+        let moved = self.move_and_collide(world);
+        let f3 = if on_ground {
+            block_friction * 0.91
+        } else {
+            0.91
+        };
+        let mut d2 = self.velocity.y;
+        if !self.no_gravity {
+            d2 -= LIVING_GRAVITY;
+        }
+        self.velocity.x *= f3;
+        self.velocity.z *= f3;
+        self.velocity.y = d2 * 0.98;
+        self.update_walk_animation(moved);
+    }
+
+    /// `FlyingMob.travel` (FlyingMob.java:15-39) pour Ghast et Phantom :
+    /// aucune gravité (la vitesse verticale vient de `GhastMoveControl` /
+    /// `PhantomMoveControl`), eau → `moveRelative(0.02)` + `× 0.8`, lave →
+    /// `× 0.5`, sinon `moveRelative(0.02 en l'air / 0.1×f1 au sol)`, `move`,
+    /// puis `× 0.91` (ou `friction × 0.91` au sol) sur les **trois** axes.
+    /// `checkFallDamage` est vide (FlyingMob.java:11-12) : aucune chute
+    /// n'inflige de dégâts (le moteur n'a pas de dégâts de chute pour les
+    /// mobs ; écart documenté).
+    fn apply_flying_mob_travel(&mut self, world: &World, in_water: bool) {
+        let input = Vector3::new(
+            0.0,
+            self.flying_control.yya,
+            self.flying_control.zza * 0.98,
+        );
+        if in_water {
+            self.move_relative_input(0.02, input);
+            let moved = self.move_and_collide(world);
+            self.velocity *= 0.8;
+            self.update_walk_animation(moved);
+        } else if self.in_lava(world) {
+            self.move_relative_input(0.02, input);
+            let moved = self.move_and_collide(world);
+            self.velocity *= 0.5;
+            self.update_walk_animation(moved);
+        } else {
+            let mut f = 0.91f32;
+            if self.on_ground {
+                f = DEFAULT_BLOCK_FRICTION * 0.91;
+            }
+            let f1 = 0.16277137f32 / (f * f * f);
+            let mut f_drag = 0.91f32;
+            if self.on_ground {
+                f_drag = DEFAULT_BLOCK_FRICTION * 0.91;
+            }
+            self.move_relative_input(if self.on_ground { 0.1 * f1 } else { 0.02 }, input);
+            let moved = self.move_and_collide(world);
+            self.velocity *= f_drag;
+            self.update_walk_animation(moved);
+        }
+    }
+
+    /// `Parrot.calculateFlapping` (Parrot.java:200-222, fin de `aiStep`) :
+    /// hors du sol et en descente, la vitesse verticale est amortie `× 0.6`.
+    fn parrot_fall_drag(&mut self) {
+        if !self.on_ground && self.velocity.y < 0.0 {
+            self.velocity.y *= 0.6;
+        }
+    }
+
     /// Physique d'un tick : vitesse horizontale voulue (ou freinage), gravité /
     /// flottabilité, saut demandé par le chemin, déplacement avec balayage +
     /// pas automatique, animation.
@@ -14868,6 +15725,7 @@ impl Mob {
 
         let blocked_x = (delta.x - disp.x).abs() > EPSILON;
         let blocked_z = (delta.z - disp.z).abs() > EPSILON;
+        self.horizontal_collision = blocked_x || blocked_z;
         let mut total = disp;
         let mut stepped = false;
         if self.on_ground && (blocked_x || blocked_z) {
@@ -15442,12 +16300,32 @@ pub fn pitch_between(from: Vector3<f32>, to: Vector3<f32>) -> f32 {
     (-dy).atan2(horiz).to_degrees()
 }
 
-/// Rapproche un angle de `target` d'au plus `max_step` degrés (chemin court).
-fn approach_angle(current: f32, target: f32, max_step: f32) -> f32 {
-    let mut delta = (target - current).rem_euclid(360.0);
-    if delta > 180.0 {
-        delta -= 360.0;
+/// `Mth.rotLerp` borne utilisé par `MoveControl.rotlerp` (MoveControl.java:118-136) :
+/// fait tourner `current` vers `target` d'au plus `max_delta`, résultat dans
+/// `[0, 360)` (angle en convention moteur).
+fn mth_rotlerp(current: f32, target: f32, max_delta: f32) -> f32 {
+    let mut f = wrap_degrees_180(target - current);
+    if f > max_delta {
+        f = max_delta;
     }
+    if f < -max_delta {
+        f = -max_delta;
+    }
+    let mut f1 = current + f;
+    if f1 < 0.0 {
+        f1 += 360.0;
+    } else if f1 > 360.0 {
+        f1 -= 360.0;
+    }
+    f1
+}
+
+/// Rapproche un angle de `target` d'au plus `max_step` degrés (chemin court).
+/// `Mth.wrapDegrees` : la différence de 180° exacte est ramenée à −180°
+/// (`approachDegrees` / `approach_angle` alignés
+/// `PhantomMoveControl` et `LookControl`).
+fn approach_angle(current: f32, target: f32, max_step: f32) -> f32 {
+    let delta = wrap_degrees_180(target - current);
     (current + delta.clamp(-max_step, max_step)).rem_euclid(360.0)
 }
 
@@ -21384,6 +22262,438 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── Vague IA V2 : le vol ───────────────────────────────────────────────
+
+    /// `Attributes.FLYING_SPEED` par espèce : défaut 0.4 (`Attributes.java:11`,
+    /// Bat/Ghast/Phantom/Vex non surchargés), Parrot 0.4 (Parrot.java:162),
+    /// Bee 0.6 (Bee.java:526), Wither 0.6 (WitherBoss.java:462).
+    #[test]
+    fn vitesses_de_vol_vanilla_par_espece() {
+        assert_eq!(MobKind::Bat.flying_speed(), 0.4);
+        assert_eq!(MobKind::Parrot.flying_speed(), 0.4);
+        assert_eq!(MobKind::Bee.flying_speed(), 0.6);
+        assert_eq!(MobKind::Ghast.flying_speed(), 0.4);
+        assert_eq!(MobKind::Phantom.flying_speed(), 0.4);
+        assert_eq!(MobKind::Vex.flying_speed(), 0.4);
+        assert_eq!(MobKind::Wither.flying_speed(), 0.6);
+        let mut rng = 7u32;
+        for kind in [
+            MobKind::Bat,
+            MobKind::Parrot,
+            MobKind::Bee,
+            MobKind::Ghast,
+            MobKind::Phantom,
+            MobKind::Vex,
+            MobKind::Wither,
+        ] {
+            let mob = Mob::new(kind, Vector3::new(8.5, 305.0, 8.5), &mut rng);
+            assert_eq!(mob.flying_speed(), kind.flying_speed(), "{kind:?}");
+        }
+        // Espèce terrestre : FlyingMoveControl non actif.
+        let cow = Mob::new(MobKind::Cow, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        assert!(!cow.has_flying_move_control());
+    }
+
+    /// `FlyingMoveControl.tick` : `f1 = speedModifier × (onGround ?
+    /// MOVEMENT_SPEED : FLYING_SPEED)` ; `MOVE_TO` pose `noGravity(true)` ;
+    /// `hoversInPlace = true` (abeille) garde l'altitude à l'arrêt, `false`
+    /// (perroquet, wither) retire `noGravity` et retombe.
+    #[test]
+    fn flying_move_control_vitesse_hover_et_chute() {
+        let world = flat_world();
+        let mut parrot = spawn_mob(MobKind::Parrot, 8.5, 305.0, 8.5);
+        assert_eq!(parrot.flying_control.max_turn, 10);
+        assert!(!parrot.flying_control.hovers_in_place);
+        assert!(parrot.has_flying_move_control());
+        let mut bee = spawn_mob(MobKind::Bee, 8.5, 305.0, 8.5);
+        assert_eq!(bee.flying_control.max_turn, 20);
+        assert!(bee.flying_control.hovers_in_place);
+        let wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        assert_eq!(wither.flying_control.max_turn, 10);
+        assert!(!wither.flying_control.hovers_in_place);
+
+        // En vol : 1.0 × FLYING_SPEED ; lacet vers +X (0° dans la convention
+        // moteur), MOVE_TO consommé (WAIT) et noGravity(true).
+        parrot.set_flight_wanted(Vector3::new(20.5, 305.0, 8.5), 1.0);
+        parrot.yaw = 90.0;
+        parrot.tick_flying_move_control();
+        assert!(parrot.no_gravity, "setNoGravity(true) en MOVE_TO");
+        assert!(!parrot.flying_control.move_to, "MOVE_TO → WAIT");
+        assert_eq!(parrot.flying_control.speed, 0.4);
+        assert_eq!(parrot.flying_control.zza, 0.4);
+        assert!((parrot.yaw - 0.0).abs() < 1e-3, "rotlerp 90° vers +X : {}", parrot.yaw);
+
+        bee.set_flight_wanted(Vector3::new(20.5, 305.0, 8.5), 1.0);
+        bee.tick_flying_move_control();
+        assert_eq!(bee.flying_control.speed, 0.6);
+        assert!(bee.no_gravity);
+
+        // Au sol : `speedModifier × MOVEMENT_SPEED`.
+        let mut ground_bee = spawn_mob(MobKind::Bee, 8.5, 300.0, 8.5);
+        ground_bee.on_ground = true;
+        ground_bee.set_flight_wanted(Vector3::new(20.5, 300.0, 8.5), 1.25);
+        ground_bee.tick_flying_move_control();
+        assert!(
+            (ground_bee.flying_control.speed - 1.25 * 0.3).abs() < 1e-6,
+            "{}",
+            ground_bee.flying_control.speed
+        );
+
+        // Abeille à l'arrêt (hoversInPlace = true) : altitude constante.
+        bee.velocity = Vector3::new(0.0, 0.0, 0.0);
+        bee.flying_control.move_to = false;
+        let y0 = bee.position.y;
+        for _ in 0..40 {
+            bee.tick_flying_move_control();
+            bee.apply_flying_control_physics(&world, false);
+        }
+        assert!(bee.no_gravity, "hoversInPlace ne remet pas noGravity à faux");
+        assert!(
+            (bee.position.y - y0).abs() < 1e-4,
+            "altitude maintenue : {} vs {y0}",
+            bee.position.y
+        );
+        assert_eq!(bee.velocity, Vector3::new(0.0, 0.0, 0.0));
+
+        // Perroquet à l'arrêt (hoversInPlace = false) : gravité + amortissement
+        // de chute `calculateFlapping` (`vy × 0.6`).
+        let mut parrot_fall = spawn_mob(MobKind::Parrot, 8.5, 305.0, 8.5);
+        let y0 = parrot_fall.position.y;
+        for _ in 0..10 {
+            parrot_fall.tick_flying_move_control();
+            parrot_fall.apply_flying_control_physics(&world, false);
+            parrot_fall.parrot_fall_drag();
+        }
+        assert!(!parrot_fall.no_gravity);
+        assert!(
+            parrot_fall.position.y < y0 - 0.5,
+            "le perroquet retombe : {} vs {y0}",
+            parrot_fall.position.y
+        );
+
+        // Wither en vol : 1.0 × 0.6.
+        let mut wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        wither.set_flight_wanted(Vector3::new(20.5, 305.0, 8.5), 1.0);
+        wither.tick_flying_move_control();
+        assert_eq!(wither.flying_control.speed, 0.6);
+    }
+
+    /// `FlyingMob.travel` (Ghast, Phantom) : aucune gravité, friction 0.91 sur
+    /// les trois axes, aucun dégât de chute (`FlyingMob.checkFallDamage` vide).
+    #[test]
+    fn flying_mob_travel_sans_gravite_ni_degats_de_chute() {
+        let world = flat_world();
+        for kind in [MobKind::Ghast, MobKind::Phantom] {
+            let mut mob = spawn_mob(kind, 16.5, 320.0, 16.5);
+            assert!(mob.is_flying_mob());
+            let hp = mob.health;
+            mob.velocity = Vector3::new(0.0, -1.0, 0.0);
+            mob.apply_flying_mob_travel(&world, false);
+            // Déplacement avec la vitesse avant friction, puis scale 0.91.
+            assert!(
+                (mob.position.y - 319.0).abs() < 1e-3,
+                "{kind:?} position y={}",
+                mob.position.y
+            );
+            assert!(
+                (mob.velocity.y + 0.91).abs() < 1e-5,
+                "{kind:?} vy={} (pas de gravité 0.08)",
+                mob.velocity.y
+            );
+            // Vitesse nulle : altitude strictement conservée.
+            let mut stationary = spawn_mob(kind, 16.5, 320.0, 16.5);
+            for _ in 0..40 {
+                stationary.apply_flying_mob_travel(&world, false);
+            }
+            assert!(
+                (stationary.position.y - 320.0).abs() < 1e-4,
+                "{kind:?} chute en vol : {}",
+                stationary.position.y
+            );
+            // Longue chute : aucun dégât.
+            let mut falling = spawn_mob(kind, 16.5, 320.0, 16.5);
+            for _ in 0..60 {
+                falling.velocity.y = -0.5;
+                falling.apply_flying_mob_travel(&world, false);
+            }
+            assert_eq!(falling.health, hp, "{kind:?} dégâts de chute");
+        }
+    }
+
+    /// `PhantomMoveControl` (Phantom.java:373-409) : vitesse d'approche
+    /// bornée par l'alignement du lacet, formule d'accélération/amortissement
+    /// `v += (voulu - v) × 0.2`, `horizontalCollision` → demi-tour et
+    /// `speed = 0.1`.
+    #[test]
+    fn phantom_move_control_acceleration_et_amortissement() {
+        let mut phantom = spawn_mob(MobKind::Phantom, 8.5, 305.0, 8.5);
+        let mut st = phantom.phantom.take().unwrap();
+        phantom.yaw = 90.0; // perpendiculaire à la cible (+X) → désaligné
+        st.speed = 0.1;
+        st.move_target = Vector3::new(18.5, 305.0, 8.5);
+        phantom.velocity = Vector3::new(0.0, 0.0, 0.0);
+        phantom.phantom_move_control_tick(&mut st);
+        assert!((phantom.yaw - 86.0).abs() < 1e-3, "yaw={}", phantom.yaw);
+        assert!((st.speed - 0.125).abs() < 1e-4, "speed={}", st.speed);
+        let before = phantom.velocity;
+        assert!(before.magnitude() > 0.0 && before.magnitude() < st.speed);
+        phantom.phantom_move_control_tick(&mut st);
+        assert!(
+            phantom.velocity.magnitude() > before.magnitude(),
+            "accélération : {:?} → {:?}",
+            before,
+            phantom.velocity
+        );
+
+        // Amortissement : grande vitesse initiale ramenée vers la vitesse
+        // voulue par `v + (voulu - v) * 0.2`.
+        phantom.yaw = 0.0;
+        phantom.velocity = Vector3::new(5.0, 0.0, 0.0);
+        st.speed = 0.5;
+        st.move_target = Vector3::new(
+            phantom.position.x + 10.0,
+            phantom.position.y,
+            phantom.position.z,
+        );
+        phantom.phantom_move_control_tick(&mut st);
+        let wanted_x = st.speed * phantom.yaw.to_radians().cos();
+        let expected_x = 5.0 + (wanted_x - 5.0) * 0.2;
+        assert!(
+            (phantom.velocity.x - expected_x).abs() < 1e-4,
+            "amortissement : {} vs {expected_x}",
+            phantom.velocity.x
+        );
+
+        // Collision horizontale : demi-tour puis lacet approché à 4°/tick
+        // de la cible, vitesse réinitialisée à 0.1 puis approchée de 0.2.
+        phantom.horizontal_collision = true;
+        st.speed = 1.5;
+        phantom.yaw = 0.0;
+        st.move_target = Vector3::new(18.5, 305.0, 8.5);
+        phantom.phantom_move_control_tick(&mut st);
+        assert!((phantom.yaw - 176.0).abs() < 1e-3, "yaw={}", phantom.yaw);
+        assert!((st.speed - 0.125).abs() < 1e-4, "speed={}", st.speed);
+    }
+
+    /// `Bat` : repos accroché sous un plafond conducteur, réveil par le joueur
+    /// à ≤ 4 blocs / plafond retiré / coup, vol vers `targetPosition` et NBT
+    /// `BatFlags` (Bat.java:73-75, 100-165, 183-192).
+    #[test]
+    fn bat_repos_prise_de_vol_et_retour() {
+        let mut world = flat_world();
+        world.set_block_world(16, 303, 16, BLOCK_STONE);
+        let mut bat = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        assert!(bat.is_resting(), "repos initial côté serveur");
+        bat.tick(&mut world, None);
+        assert!(bat.is_resting(), "reste accrochée sous le plafond sans joueur");
+        assert_eq!(bat.velocity, Vector3::new(0.0, 0.0, 0.0));
+        let rest_y = 302.0f32.floor() + 1.0 - bat.height();
+        assert!((bat.position.y - rest_y).abs() < 1e-4, "y={}", bat.position.y);
+
+        // Prise de vol : joueur à ≤ 4 blocs (2 blocs ici).
+        let player = player_at(18.5, 302.0, 16.5);
+        bat.tick(&mut world, Some(&player));
+        assert!(!bat.is_resting(), "réveillée par le joueur");
+        // La cible est choisie au tick suivant (`customServerAiStep` branche vol).
+        bat.tick(&mut world, Some(&player));
+        assert!(bat.bat.and_then(|b| b.target_position).is_some());
+        let start = bat.position;
+        let mut moved = 0.0f32;
+        for _ in 0..20 {
+            bat.tick(&mut world, Some(&player));
+            moved = moved.max((bat.position - start).magnitude());
+        }
+        assert!(moved > 0.05, "la chauve-souris doit voler : {moved}");
+        assert_eq!(bat.health, 6.0);
+
+        // Plafond retiré : réveil.
+        world.set_block_world(16, 303, 16, BLOCK_AIR);
+        let mut bat2 = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        bat2.tick(&mut world, None);
+        assert!(!bat2.is_resting(), "sans plafond conducteur : réveil");
+
+        // Un coup la réveille (`Bat.hurt`).
+        world.set_block_world(16, 303, 16, BLOCK_STONE);
+        let mut bat3 = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        bat3.hurt(1.0);
+        assert!(!bat3.is_resting());
+
+        // NBT `BatFlags` / `NoGravity`.
+        let mut nbt = Tag::Compound(Vec::new());
+        bat3.set_resting(true);
+        bat3.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("BatFlags").and_then(|t| t.as_i8()), Some(1));
+        let mut loaded = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        loaded.apply_goal_nbt(&nbt);
+        assert!(loaded.is_resting());
+    }
+
+    /// `Vex` : `setNoGravity(true)`, amortissement sans gravité (× 0.98
+    /// vertical, × 0.91 horizontal), accélération `speedModifier × 0.05`
+    /// (0.25 × 0.05 en errance, 1.0 × 0.05 en charge) et taille d'arrêt
+    /// moyenne de l'AABB (Vex.java:77-86, 293-315).
+    #[test]
+    fn vex_sans_gravite_acceleration_et_hover() {
+        let world = flat_world();
+        let mut vex = spawn_mob(MobKind::Vex, 8.5, 305.0, 8.5);
+        {
+            let st = vex.vex.as_mut().unwrap();
+            st.limited_life = false;
+            st.wanted = None;
+        }
+        // Graine dont `rand_int(4) != 0` : pas de `VexRandomMoveGoal` ce tick.
+        let seed = (1..1000u32)
+            .map(|i| i.wrapping_mul(0x9E37_79B9))
+            .find(|s| {
+                let mut r = *s;
+                crate::entity::rand_int(&mut r, VEX_CHARGE_DELAY as u32) != 0
+            })
+            .unwrap();
+        vex.rng = seed;
+        vex.velocity = Vector3::new(0.0, 0.5, 0.0);
+        vex.tick_vex(&world, None);
+        assert!(vex.no_gravity, "noGravity(true) posé par Vex.tick");
+        assert!(
+            (vex.ai.desired.y - 0.5 * 0.98).abs() < 1e-5,
+            "amortissement vertical 0.98 sans gravité : {}",
+            vex.ai.desired.y
+        );
+
+        // Errance : `wanted_speed_modifier = 0.25` → Δv = 0.25 × 0.05.
+        let mut vex = spawn_mob(MobKind::Vex, 8.5, 305.0, 8.5);
+        {
+            let st = vex.vex.as_mut().unwrap();
+            st.limited_life = false;
+            st.wanted = Some(Vector3::new(9.5, 305.0, 8.5));
+            st.wanted_speed_modifier = VEX_RANDOM_FLY_SPEED_MODIFIER;
+        }
+        vex.rng = seed;
+        vex.velocity = Vector3::new(0.0, 0.0, 0.0);
+        vex.tick_vex(&world, None);
+        assert!(
+            (vex.ai.desired.x - VEX_RANDOM_FLY_ACCEL).abs() < 1e-5,
+            "errance : {}",
+            vex.ai.desired.x
+        );
+
+        // Charge : accélération 0.05.
+        {
+            let st = vex.vex.as_mut().unwrap();
+            st.wanted = Some(Vector3::new(9.5, 305.0, 8.5));
+            st.wanted_speed_modifier = 1.0;
+        }
+        vex.rng = seed;
+        vex.velocity = Vector3::new(0.0, 0.0, 0.0);
+        vex.tick_vex(&world, None);
+        assert!(
+            (vex.ai.desired.x - VEX_FLY_ACCEL).abs() < 1e-5,
+            "charge : {}",
+            vex.ai.desired.x
+        );
+
+        // À l'arrêt, vitesse nulle : l'altitude reste constante (pas de gravité).
+        let mut hover = spawn_mob(MobKind::Vex, 8.5, 305.0, 8.5);
+        hover.vex.as_mut().unwrap().limited_life = false;
+        let y0 = hover.position.y;
+        for _ in 0..30 {
+            hover.rng = seed;
+            hover.vex.as_mut().unwrap().wanted = None;
+            hover.velocity = Vector3::new(0.0, 0.0, 0.0);
+            let dmg = hover.tick_vex(&world, None);
+            assert!(dmg.is_none());
+            hover.apply_vex_flight();
+        }
+        assert!(hover.no_gravity);
+        assert!((hover.position.y - y0).abs() < 1e-4, "altitude {}", hover.position.y);
+    }
+
+    /// Perroquet / Wither : vol effectif via `Mob::tick` (sélecteur +
+    /// `FlyingWander`/`PanicGoal`) ; un perroquet en vol monte et se déplace,
+    /// et sans destination le perroquet comme le wither retombent.
+    #[test]
+    fn perroquet_et_wither_vol_et_chute() {
+        let mut world = flat_world();
+        // Perroquet avec cible de vol manuelle via `FlyingPathNavigation`.
+        let mut parrot = spawn_mob(MobKind::Parrot, 8.5, 305.0, 8.5);
+        parrot.ai.clear_goals();
+        parrot
+            .fly_nav
+            .move_to(Vector3::new(16.5, 308.0, 8.5), 1.0);
+        for _ in 0..30 {
+            parrot.tick(&mut world, None);
+        }
+        assert!(parrot.no_gravity, "MOVE_TO actif : noGravity(true)");
+        assert!(
+            parrot.position.x > 9.0 && parrot.position.y > 305.0,
+            "vol vers (+8, +3) : {:?}",
+            parrot.position
+        );
+
+        // Sans destination après arrêt du but : retombée (hoversInPlace false).
+        parrot.fly_nav.stop();
+        parrot.flying_control.move_to = false;
+        parrot.velocity = Vector3::new(0.0, 0.0, 0.0);
+        let y_before = parrot.position.y;
+        for _ in 0..20 {
+            parrot.tick(&mut world, None);
+        }
+        assert!(!parrot.no_gravity);
+        assert!(
+            parrot.position.y < y_before - 0.5,
+            "le perroquet retombe : {} vs {y_before}",
+            parrot.position.y
+        );
+
+        // Wither sans cible : gravité (hoversInPlace = false).
+        let mut wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        wither.ai.clear_goals();
+        let y0 = wither.position.y;
+        for _ in 0..20 {
+            wither.tick(&mut world, None);
+        }
+        assert!(!wither.no_gravity);
+        assert!(
+            wither.position.y < y0 - 0.5,
+            "le wither retombe sans destination : {} vs {y0}",
+            wither.position.y
+        );
+
+        // Wither avec cible (joueur au-dessus) : `WitherBoss.aiStep` accélère
+        // vers le haut et maintient la poursuite ; pas de gravité en vol.
+        let mut wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        wither.ai.clear_goals();
+        let player = player_at(8.5, 315.0, 8.5);
+        let mut max_y = wither.position.y;
+        for _ in 0..20 {
+            wither.tick(&mut world, Some(&player));
+            max_y = max_y.max(wither.position.y);
+        }
+        assert!(max_y > 305.5, "le wither monte vers la cible : {max_y}");
+    }
+
+    /// Wither : `WitherBoss.aiStep` avant `super.aiStep()` — amortissement
+    /// `vy × 0.6`, montée `0.3 - d0 × 0.6` sous la cible, approche horizontale
+    /// `0.3` au-delà de 3 blocs, lacet sur la vitesse si `h² > 0.05`.
+    #[test]
+    fn wither_ai_step_poursuite_verticale_et_horizontale() {
+        let mut wither = spawn_mob(MobKind::Wither, 8.5, 300.0, 8.5);
+        let player = player_at(18.5, 310.0, 8.5);
+        wither.velocity = Vector3::new(0.0, 0.2, 0.0);
+        wither.tick_wither_ai_step(Some(&player));
+        // d0 = 0.2*0.6 = 0.12 ; cible au-dessus → max(0,0.12) + 0.3 - 0.12*0.6.
+        let expected_v = 0.12 + 0.3 - 0.12 * 0.6;
+        assert!((wither.velocity.y - expected_v).abs() < 1e-5, "{}", wither.velocity.y);
+        // dx = 10 > 3 : vx = 0 + 1*0.3 - 0 = 0.3 ; vy reste expected_v.
+        assert!((wither.velocity.x - 0.3).abs() < 1e-5, "{}", wither.velocity.x);
+        assert!(wither.velocity.x.powi(2) + wither.velocity.z.powi(2) > 0.05);
+        assert!((wither.yaw - 0.0).abs() < 1e-3, "lacet vers +X : {}", wither.yaw);
+
+        let bonus_ok = crate::entity::ai::goals_for(MobKind::Wither)
+            .iter()
+            .any(|s| s.priority == 5 && s.goal == Goal::FlyingWander);
+        assert!(bonus_ok, "Wither : WaterAvoidingRandomFlyingGoal 5");
     }
 
 }

@@ -44,9 +44,21 @@
 //! sculptée, pot décoré, …). `LootTableSeed = random.nextLong()` reste
 //! consommé sur le RNG de `placeInWorld` pour tout
 //! `RandomizableContainerBlockEntity` avec NBT ; le tirage du butin reste
-//! paresseux. Les block entities hors registre moteur (alambic `brewing_stand`,
-//! blocs de commande, têtes de dragon… non représentés dans `BlockEntity`)
-//! sont ignorés par cette matérialisation (documenté).
+//! paresseux. Les block entities hors registre `BlockEntity` :
+//!   · **alambic** (`brewing_stand`) : capturé par `fillFromWorld`
+//!     (`BrewingStandBlockEntity.saveAdditional` : `Items`/`BrewTime`/`Fuel`)
+//!     et matérialisé dans `container::brewing` (`store_state`), y compris au
+//!     worldgen ; `CustomName` de l'alambic n'est pas modélisé par
+//!     `BrewingState` (écart documenté) ;
+//!   · **bloc de commande** (`command_block`/`chain_command_block`/
+//!     `repeating_command_block`) : capturé dans les templates et rechargé par
+//!     `StructureState::load_structure` (registre `World::command_blocks` avec
+//!     `apply_block_state`) ; au worldgen (`materialize_pending_block_entity`
+//!     sans `&mut World`), il reste ignoré (documenté) ;
+//!   · `bed` (aucun champ NBT hors couleur dérivée de l'état de bloc),
+//!     `comparator` (`OutputSignal` recalculé par la redstone) et
+//!     `ender_chest` (inventaire par joueur, aucun NBT par position) sont
+//!     ignorés sans perte observable (documenté).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -91,6 +103,7 @@ pub struct StructureEntityInfo {
 }
 
 /// Un template de structure (`data/minecraft/structures/<nom>.nbt`).
+#[derive(Clone)]
 pub struct StructureTemplate {
     pub size: (i32, i32, i32),
     /// Une ou plusieurs palettes (shipwreck : 8 variantes de bois).
@@ -872,11 +885,86 @@ fn block_entity_nbt(
     world: &crate::world::world::World,
     pos: crate::world::block_entity::Pos,
 ) -> Option<Tag> {
-    let be = crate::world::block_entity::get(pos)?;
     let block_id = world.get_block_world(pos.0, pos.1, pos.2);
-    let anvil =
-        crate::world::block_entity::structure::block_entity_to_nbt(pos, &be, block_id)?;
-    Some(crate::world::block_entity::structure::anvil_to_gen(&anvil))
+    if let Some(be) = crate::world::block_entity::get(pos) {
+        let anvil =
+            crate::world::block_entity::structure::block_entity_to_nbt(pos, &be, block_id)?;
+        return Some(crate::world::block_entity::structure::anvil_to_gen(&anvil));
+    }
+    let block_name = crate::minecraft_data::block_name(block_id);
+    if block_name == "brewing_stand" {
+        if let Some(state) = crate::container::brewing::state_at(pos) {
+            let anvil =
+                crate::world::block_entity::structure::brewing_stand_to_anvil(pos, &state);
+            return Some(crate::world::block_entity::structure::anvil_to_gen(&anvil));
+        }
+    }
+    if crate::world::command_block::is_command_block_block(block_id) {
+        if let Some(data) = world.command_blocks.get(&pos) {
+            let anvil = crate::world::command_block::to_anvil(None, pos, data);
+            return Some(crate::world::block_entity::structure::anvil_to_gen(&anvil));
+        }
+    }
+    None
+}
+
+// ─────────────── Gestionnaire de templates en mémoire (Repository) ───────────
+//
+// `StructureTemplateManager.structureRepository` (1.20.1) : cache des
+// templates par `ResourceLocation`, alimenté par `get` (lecture disque
+// paresseuse) et `getOrCreate` (SAVE de bloc de structure / déclencheur
+// redstone), vidé par `remove` (`unloadStructure` = mode CORNER). Le
+// déclencheur redstone SAVE (`StructureBlockEntity.saveStructure(false)`)
+// n'écrit **pas** de fichier : le template reste dans ce dépôt mémoire.
+
+type TemplateRepoEntry = (StructureTemplate, String);
+
+fn template_repository() -> &'static Mutex<HashMap<String, TemplateRepoEntry>> {
+    static REPO: OnceLock<Mutex<HashMap<String, TemplateRepoEntry>>> = OnceLock::new();
+    REPO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `StructureTemplateManager.getOrCreate` + `fillFromWorld` + `setAuthor` :
+/// remplace/insère un template et son auteur dans le dépôt mémoire.
+pub fn repository_insert(name: &str, template: StructureTemplate, author: &str) {
+    if let Ok(mut repo) = template_repository().lock() {
+        repo.insert(name.to_string(), (template, author.to_string()));
+    }
+}
+
+/// `StructureTemplateManager.get` : copie du template en dépôt (clone des
+/// palettes/entités, le dépôt reste la source).
+pub fn repository_get(name: &str) -> Option<(StructureTemplate, String)> {
+    template_repository()
+        .lock()
+        .ok()
+        .and_then(|repo| repo.get(name).cloned())
+}
+
+/// `StructureTemplateManager.remove` : retire le template du dépôt (sans
+/// toucher au fichier disque).
+pub fn repository_remove(name: &str) -> bool {
+    template_repository()
+        .lock()
+        .ok()
+        .map(|mut repo| repo.remove(name).is_some())
+        .unwrap_or(false)
+}
+
+/// Vrai si `name` est présent dans le dépôt mémoire.
+pub fn repository_contains(name: &str) -> bool {
+    template_repository()
+        .lock()
+        .ok()
+        .map(|repo| repo.contains_key(name))
+        .unwrap_or(false)
+}
+
+/// Vide le dépôt mémoire (tests, changement de monde).
+pub fn clear_template_repository() {
+    if let Ok(mut repo) = template_repository().lock() {
+        repo.clear();
+    }
 }
 
 // ───────────────────── Block entities des templates (worldgen) ───────────────
@@ -1014,13 +1102,27 @@ fn template_block_entity_id(block_name: &str) -> Option<&'static str> {
 /// si un `BlockEntity` moteur a été enregistré (les types hors registre —
 /// alambic, bloc de commande… — sont ignorés).
 pub fn materialize_pending_block_entity(pos: (i32, i32, i32), nbt: &Tag, state: u16) -> bool {
+    materialize_block_entity_nbt(pos, nbt, state)
+}
+
+/// Matérialise le NBT d'un block entity de template en `pos` d'après l'état
+/// de bloc posé. Gère le registre `BlockEntity` et l'alambic
+/// (`container::brewing::store_state`) ; le bloc de commande (registre
+/// `World::command_blocks`, nécessite `&mut World`) est traité par
+/// `StructureState::load_structure` et ignoré au worldgen (documenté).
+pub fn materialize_block_entity_nbt(pos: (i32, i32, i32), nbt: &Tag, state: u16) -> bool {
     if crate::world::block::is_air_state(state) {
         return false;
     }
     let block_id = block_of_state(state);
     let block_name = crate::minecraft_data::block_name(block_id);
-    let Some(id) = template_block_entity_id(block_name) else {
-        return false;
+    let id = if block_name == "brewing_stand" {
+        "minecraft:brewing_stand"
+    } else {
+        match template_block_entity_id(block_name) {
+            Some(id) => id,
+            None => return false,
+        }
     };
     let mut tag = nbt.clone();
     if let Tag::Compound(entries) = &mut tag {
@@ -1028,6 +1130,15 @@ pub fn materialize_pending_block_entity(pos: (i32, i32, i32), nbt: &Tag, state: 
         nbt_set(entries, "id", Tag::String(id.to_string()));
     }
     let anvil = crate::world::block_entity::structure::gen_to_anvil(&tag);
+    if id == "minecraft:brewing_stand" {
+        let Some(brew) =
+            crate::world::block_entity::structure::brewing_state_from_anvil(&anvil)
+        else {
+            return false;
+        };
+        crate::container::brewing::store_state(pos, brew);
+        return true;
+    }
     let Some(be) = crate::world::block_entity::structure::block_entity_from_nbt(
         pos, &anvil, block_id,
     ) else {
@@ -3226,9 +3337,10 @@ mod tests {
     /// matérialisation via `BlockEntity.load` dans le registre moteur —
     /// panneau (`front_text`/`back_text`), générateur
     /// (`SpawnData`/`SpawnPotentials`), coffre piégé (`LootTable`/`Items`),
-    /// fourneau (`Items`/`BurnTime`/`CookTime`), crâne (`SkullOwner`). L'`id`
-    /// est déduit de l'état de bloc comme Java ; un bloc hors registre
-    /// (`brewing_stand`) est ignoré sans panic.
+    /// fourneau (`Items`/`BurnTime`/`CookTime`), crâne (`SkullOwner`),
+    /// alambic (`container::brewing`). L'`id` est déduit de l'état de bloc
+    /// comme Java ; un bloc de commande hors `BlockEntity` est ignoré sans
+    /// panic au worldgen (matérialisé par `StructureState::load_structure`).
     #[test]
     fn pending_block_entities_materialize_template_nbt() {
         use crate::world::block_entity::{self, BlockEntity};
@@ -3440,14 +3552,22 @@ mod tests {
             other => panic!("crâne attendu, obtenu {other:?}"),
         }
 
-        // Bloc hors registre `BlockEntity` (`brewing_stand`) : ignoré.
+        // Alambic hors registre `BlockEntity` : matérialisé dans
+        // `container::brewing` (compound vide → `BrewingState::new()`).
         let brewing =
             default_state(crate::minecraft_data::id_by_name("brewing_stand").unwrap());
-        assert!(!materialize_pending_block_entity(
-            (14, 15, 16),
+        let brew_pos = (14, 15, 16);
+        crate::container::brewing::clear_state(brew_pos);
+        assert!(materialize_pending_block_entity(
+            brew_pos,
             &Tag::Compound(Vec::new()),
             brewing
         ));
+        assert_eq!(
+            crate::container::brewing::state_at(brew_pos),
+            Some(crate::container::brewing::BrewingState::new())
+        );
+        crate::container::brewing::clear_state(brew_pos);
         block_entity::clear_registry();
         clear_pending_block_entities();
     }

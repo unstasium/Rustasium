@@ -39,6 +39,29 @@ const INDEX_PREFIXES: [&str; 6] = [
     "minecraft/font/",
 ];
 
+/// Taille maximale (octets) d'un placeholder 1×1 de panorama livré dans le JAR
+/// 1.20.1 : les vraies faces de l'index pèsent ~500 Ko. `panorama_overlay.png`
+/// (86 o réel) n'est pas concerné par ce seuil.
+const PANORAMA_PLACEHOLDER_MAX: u64 = 512;
+
+/// Logo « Minecraft Rust Edition » embarqué dans le binaire : écrit dans
+/// `./assets/minecraft/textures/gui/title/minecraft_rust.png` à chaque
+/// extraction pour être disponible même sans aucun asset Mojang.
+static RUST_LOGO_PNG: &[u8] = include_bytes!("../packaging/minecraft_rust_logo.png");
+
+/// Vrai pour une face de panorama (`.../panorama_0.png` … `panorama_5.png`),
+/// faux pour `panorama_overlay.png`.
+fn is_panorama_face(name: &str) -> bool {
+    let Some(file) = name.rsplit('/').next() else {
+        return false;
+    };
+    file.strip_prefix("panorama_")
+        .and_then(|rest| rest.strip_suffix(".png"))
+        .is_some_and(|digit| {
+            digit.len() == 1 && matches!(digit, "0" | "1" | "2" | "3" | "4" | "5")
+        })
+}
+
 /// Racines candidates d'une installation Minecraft : `~/.minecraft` (client
 /// officiel) puis le dossier de données du launcher Rustasium
 /// (`$MCRS_LAUNCHER_DIR` s'il est défini, sinon `$XDG_DATA_HOME/mcrs-launcher`
@@ -69,6 +92,8 @@ pub fn vanilla_asset_roots(home_dir: &Path) -> Vec<PathBuf> {
 /// jamais pour un asset manquant : elle affiche un message et continue.
 pub fn extract_vanilla_assets() {
     let extract_dir = Path::new("./assets");
+    // Logo du projet toujours disponible, même sans aucun asset Mojang.
+    write_bundled_logo(extract_dir);
     let Some(home_dir) = dirs::home_dir() else {
         crate::vlog!("assets : répertoire personnel introuvable, textures de secours seulement");
         generate_fallback_textures(extract_dir);
@@ -118,9 +143,12 @@ pub fn extract_vanilla_assets() {
     }
 
     // Message explicite (toujours affiché) si le panorama du menu n'a pas pu
-    // être extrait : c'est lui qui donne le fond animé de l'écran-titre.
-    let panorama = extract_dir.join("minecraft/textures/gui/title/background/panorama_0.png");
-    if !panorama.exists() {
+    // être extrait : c'est lui qui donne le fond animé de l'écran-titre. Un
+    // placeholder 1×1 du JAR ne compte pas comme un vrai panorama.
+    let background_dir = extract_dir.join("minecraft/textures/gui/title/background");
+    let panorama = background_dir.join("panorama_0.png");
+    if !panorama_is_present(&panorama) {
+        let placeholders_removed = remove_placeholder_panoramas(&background_dir);
         let mut details = String::new();
         for root in &roots {
             let jar = root.join("versions/1.20.1/1.20.1.jar").exists()
@@ -143,8 +171,13 @@ pub fn extract_vanilla_assets() {
                 if objects_dir.is_dir() { "oui" } else { "non" },
             ));
         }
+        let placeholder_note = if placeholders_removed {
+            "\n  Placeholders 1×1 du JAR présents — index d'assets Minecraft 1.20.1 manquant ou incomplet."
+        } else {
+            ""
+        };
         eprintln!(
-            "assets : panorama du menu introuvable — fichier attendu : {}{details}\n  \
+            "assets : panorama du menu introuvable — fichier attendu : {}{details}{placeholder_note}\n  \
              Installez Minecraft 1.20.1 dans « Rustasium » (le launcher télécharge le client \
              et les assets) ou vérifiez ~/.minecraft ; l'écran-titre utilise un fond uni en attendant.",
             panorama.display()
@@ -159,6 +192,62 @@ pub fn extract_vanilla_assets() {
     {
         generate_fallback_textures(extract_dir);
     }
+}
+
+/// Écrit le logo embarqué dans `./assets/minecraft/textures/gui/title/` s'il
+/// est absent ou de taille différente (jamais de réécriture inutile).
+fn write_bundled_logo(extract_dir: &Path) {
+    let dest = extract_dir.join("minecraft/textures/gui/title/minecraft_rust.png");
+    let same_size = dest
+        .metadata()
+        .map(|meta| meta.len() == RUST_LOGO_PNG.len() as u64)
+        .unwrap_or(false);
+    if same_size {
+        return;
+    }
+    if let Some(parent) = dest.parent() {
+        if let Err(err) = fs::create_dir_all(parent) {
+            crate::vlog!(
+                "assets : impossible de créer {} ({err})",
+                parent.display()
+            );
+            return;
+        }
+    }
+    match fs::write(&dest, RUST_LOGO_PNG) {
+        Ok(()) => crate::vlog!(
+            "assets : logo Rustasium embarqué écrit dans {}",
+            dest.display()
+        ),
+        Err(err) => crate::vlog!(
+            "assets : écriture du logo {} impossible ({err})",
+            dest.display()
+        ),
+    }
+}
+
+/// Un panorama est considéré présent s'il existe et n'est pas un placeholder
+/// 1×1 (< `PANORAMA_PLACEHOLDER_MAX`).
+fn panorama_is_present(path: &Path) -> bool {
+    path.metadata()
+        .map(|meta| meta.len() >= PANORAMA_PLACEHOLDER_MAX)
+        .unwrap_or(false)
+}
+
+/// Supprime les faces de panorama factices (< `PANORAMA_PLACEHOLDER_MAX`) d'un
+/// dossier d'extraction ; les vraies faces et `panorama_overlay.png` ne sont
+/// jamais touchés. Retourne `true` si au moins un placeholder a été supprimé.
+fn remove_placeholder_panoramas(background_dir: &Path) -> bool {
+    let mut removed = false;
+    for index in 0..6 {
+        let path = background_dir.join(format!("panorama_{index}.png"));
+        if let Ok(meta) = path.metadata() {
+            if meta.len() < PANORAMA_PLACEHOLDER_MAX && fs::remove_file(&path).is_ok() {
+                removed = true;
+            }
+        }
+    }
+    removed
 }
 
 /// Extrait les préfixes utiles du JAR vers `extract_dir`. Retourne le nombre de
@@ -189,18 +278,19 @@ fn extract_jar_assets(jar_path: &Path, extract_dir: &Path) -> Result<usize, Stri
             continue;
         };
 
-        // Le JAR 1.20.1 contient des placeholders 1×1 pour le panorama ; ne
-        // jamais écraser un vrai fichier (plus gros) déjà présent.
+        // Le JAR 1.20.1 contient des placeholders 1×1 pour les faces de
+        // panorama : ne jamais écraser une vraie face déjà extraite (>= seuil),
+        // ni un vrai fichier plus gros par une petite entrée.
         if let Ok(meta) = dest_path.metadata() {
             if meta.len() == file.size() {
                 continue;
             }
-            if meta.len() > file.size() && file.size() < 512 {
+            if meta.len() > file.size() && file.size() < PANORAMA_PLACEHOLDER_MAX {
                 continue;
             }
-        }
-        if name.contains("gui/title/background/panorama_") && dest_path.exists() {
-            continue;
+            if is_panorama_face(&name) && meta.len() >= PANORAMA_PLACEHOLDER_MAX {
+                continue;
+            }
         }
 
         if let Some(parent) = dest_path.parent() {
@@ -301,19 +391,27 @@ fn asset_index_candidates(minecraft_dir: &Path, indexes_dir: &Path) -> Vec<PathB
 }
 
 /// Extrait les objets de l'index Mojang (`~/.minecraft/assets/indexes/1.20*.json`).
-/// Chaque objet est vérifié par SHA-1 avant copie ; un objet absent ou corrompu
-/// est ignoré (l'utilisateur peut avoir une installation partielle).
+/// Tous les index candidats existants sont essayés dans l'ordre : un index
+/// invalide ou incomplet ne bloque pas les suivants. Chaque objet est vérifié
+/// par SHA-1 avant copie ; un objet absent ou corrompu est ignoré (l'utilisateur
+/// peut avoir une installation partielle).
 fn extract_index_assets(minecraft_dir: &Path, extract_dir: &Path) -> usize {
     let assets_dir = minecraft_dir.join("assets");
     let indexes_dir = assets_dir.join("indexes");
-    let Some(index_path) = asset_index_candidates(minecraft_dir, &indexes_dir)
-        .into_iter()
-        .find(|path| path.exists())
-    else {
-        return 0;
-    };
+    let mut extracted = 0;
+    for index_path in asset_index_candidates(minecraft_dir, &indexes_dir) {
+        if !index_path.exists() {
+            continue;
+        }
+        extracted += extract_index_file(&assets_dir, &index_path, extract_dir);
+    }
+    extracted
+}
 
-    let index_text = match fs::read_to_string(&index_path) {
+/// Extrait les objets d'un unique fichier d'index. Retourne le nombre de
+/// fichiers écrits (0 si l'index est illisible ou invalide).
+fn extract_index_file(assets_dir: &Path, index_path: &Path, extract_dir: &Path) -> usize {
+    let index_text = match fs::read_to_string(index_path) {
         Ok(text) => text,
         Err(err) => {
             crate::vlog!(
@@ -362,12 +460,9 @@ fn extract_index_assets(minecraft_dir: &Path, extract_dir: &Path) -> usize {
             if meta.len() == size {
                 continue;
             }
-            if meta.len() > size && size < 512 {
+            if meta.len() > size && size < PANORAMA_PLACEHOLDER_MAX {
                 continue;
             }
-        }
-        if name.contains("gui/title/background/panorama_") && dest_path.exists() {
-            continue;
         }
         let Ok(bytes) = fs::read(&source) else {
             continue;
@@ -667,6 +762,14 @@ mod tests {
         zip.finish().expect("finalisation ZIP");
     }
 
+    fn write_index_object(objects: &Path, bytes: &[u8]) -> (String, u64) {
+        let hash = sha1_hex(bytes);
+        let dir = objects.join(&hash[..2]);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(&hash), bytes).unwrap();
+        (hash, bytes.len() as u64)
+    }
+
     #[test]
     fn sha1_matches_known_vector() {
         assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
@@ -859,6 +962,149 @@ mod tests {
         assert!(!out.join("minecraft/lang/bad.json").exists());
         assert!(!out.join("minecraft/sounds/missing.ogg").exists());
         assert!(!out.join("minecraft/textures/block/dirt.png").exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn index_panorama_overwrites_jar_placeholder() {
+        let root = temp_root("panorama-placeholder");
+        let minecraft = root.join(".minecraft");
+        let objects = minecraft.join("assets/objects");
+        fs::create_dir_all(minecraft.join("assets/indexes")).unwrap();
+
+        // Le JAR 1.20.1 livre d'abord un placeholder 1×1 pour chaque face.
+        let placeholder = b"PNG-PLACEHOLDER";
+        let jar = root.join("client.jar");
+        write_jar(
+            &jar,
+            &[(
+                "assets/minecraft/textures/gui/title/background/panorama_0.png",
+                placeholder,
+            )],
+        );
+        let out = root.join("assets");
+        assert_eq!(extract_jar_assets(&jar, &out).unwrap(), 1);
+        let dest = out.join("minecraft/textures/gui/title/background/panorama_0.png");
+        assert_eq!(fs::read(&dest).unwrap(), placeholder);
+
+        // L'index contient la vraie face (~500 Ko dans la réalité).
+        let real: Vec<u8> = b"REAL-PANORAMA-DATA"
+            .iter()
+            .copied()
+            .cycle()
+            .take(4096)
+            .collect();
+        let (hash, size) = write_index_object(&objects, &real);
+        let index = serde_json::json!({
+            "objects": {
+                "minecraft/textures/gui/title/background/panorama_0.png": {
+                    "hash": hash,
+                    "size": size
+                }
+            }
+        });
+        fs::write(
+            minecraft.join("assets/indexes/1.20.1.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(extract_index_assets(&minecraft, &out), 1);
+        assert_eq!(fs::read(&dest).unwrap(), real);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn jar_placeholder_never_overwrites_real_panorama() {
+        let root = temp_root("panorama-real");
+        let out = root.join("assets");
+        let dest = out.join("minecraft/textures/gui/title/background/panorama_0.png");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let real: Vec<u8> = b"REAL-PANORAMA"
+            .iter()
+            .copied()
+            .cycle()
+            .take(4096)
+            .collect();
+        fs::write(&dest, &real).unwrap();
+
+        let jar = root.join("client.jar");
+        write_jar(
+            &jar,
+            &[(
+                "assets/minecraft/textures/gui/title/background/panorama_0.png",
+                b"PNG-PLACEHOLDER",
+            )],
+        );
+        assert_eq!(extract_jar_assets(&jar, &out).unwrap(), 0);
+        assert_eq!(fs::read(&dest).unwrap(), real);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn all_existing_index_candidates_are_tried() {
+        let root = temp_root("index-multi");
+        let minecraft = root.join(".minecraft");
+        let indexes = minecraft.join("assets/indexes");
+        let objects = minecraft.join("assets/objects");
+        fs::create_dir_all(&indexes).unwrap();
+
+        // Premier candidat présent mais invalide : ne doit pas bloquer.
+        fs::write(indexes.join("1.20.1.json"), b"{not json").unwrap();
+
+        let panorama = b"REAL-PANORAMA-4096".repeat(256);
+        let (hash, size) = write_index_object(&objects, &panorama);
+        let index = serde_json::json!({
+            "objects": {
+                "minecraft/textures/gui/title/background/panorama_3.png": {
+                    "hash": hash,
+                    "size": size
+                }
+            }
+        });
+        fs::write(
+            indexes.join("1.20.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        let out = root.join("assets-out");
+        assert_eq!(extract_index_assets(&minecraft, &out), 1);
+        assert_eq!(
+            fs::read(out.join("minecraft/textures/gui/title/background/panorama_3.png")).unwrap(),
+            panorama
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn panorama_placeholders_are_detected_and_removed() {
+        let root = temp_root("panorama-detect");
+        let dir = root.join("background");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Un placeholder 1×1 n'est pas un panorama présent.
+        fs::write(dir.join("panorama_0.png"), b"PNG-PLACEHOLDER").unwrap();
+        fs::write(dir.join("panorama_1.png"), b"PNG-PLACEHOLDER").unwrap();
+        fs::write(dir.join("panorama_overlay.png"), b"OVERLAY").unwrap();
+        assert!(!panorama_is_present(&dir.join("panorama_0.png")));
+        assert!(remove_placeholder_panoramas(&dir));
+        assert!(!dir.join("panorama_0.png").exists());
+        assert!(!dir.join("panorama_1.png").exists());
+        // L'overlay réel (86 o) n'est jamais concerné par le seuil.
+        assert!(dir.join("panorama_overlay.png").exists());
+        assert!(!remove_placeholder_panoramas(&dir));
+
+        // Une vraie face (>= seuil) est présente et n'est jamais supprimée.
+        let real = vec![1u8; PANORAMA_PLACEHOLDER_MAX as usize];
+        fs::write(dir.join("panorama_0.png"), &real).unwrap();
+        assert!(panorama_is_present(&dir.join("panorama_0.png")));
+        assert!(!remove_placeholder_panoramas(&dir));
+        assert_eq!(fs::read(dir.join("panorama_0.png")).unwrap(), real);
 
         fs::remove_dir_all(&root).ok();
     }

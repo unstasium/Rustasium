@@ -1,15 +1,22 @@
 // world/block/crops.rs - Croissance des cultures par **random ticks**.
 //
 // Vanilla fait pousser les cultures par random ticks (3 par section de 16³ et
-// par tick) : `CropBlock.randomTick` avance la propriété `age` d'un stade
-// (sous réserve de lumière ≥ 9 et d'une chance dépendant de la vitesse de
-// croissance — non modélisées ici, comme les autres limites du moteur : chaque
-// random tick tombant sur la culture avance d'un stade).
+// par tick) : `CropBlock.randomTick` exige une lumière brute ≥ 9, calcule
+// `getGrowthSpeed` (ferme humide, densité de la même culture sur les 8
+// voisins — `farmland` humide = 3, sec = 1, voisins ÷ 4, puis ÷ 2 si la même
+// culture borde les deux axes ou un coin) et tire
+// `nextInt(25 / speed + 1) == 0` pour avancer `age` d'un stade.
 //
 // Le passage de random ticks vit dans `world::tick` (`World::random_tick_pass`,
 // alimenté par `World::tick` / `World::tick_random`) ; ce module porte le
 // **comportement des cultures** :
-//   - [`random_tick_crop`] : `CropBlock.randomTick` (dispatch du planificateur) ;
+//   - [`random_tick_crop_in_chunk`] : `CropBlock.randomTick` complet (lumière,
+//     vitesse de croissance, tirage) pour le passage de random ticks ;
+//   - [`random_tick_crop`] : variante locale sans monde du dispatch de
+//     compatibilité `random_tick_state` (âge +1 sans lumière) ;
+//   - [`neighbor_update`] : `BushBlock.updateShape`/`canSurvive` (support
+//     `farmland` ; la condition de lumière de `canSurvive` relève du random
+//     tick) ;
 //   - [`random_tick_stem`] : `StemBlock.randomTick` complet (lumière,
 //     `CropBlock.getGrowthSpeed`, âge < 7 → +1 ; âge 7 → fruit `pumpkin`/
 //     `melon` sur une case d'air horizontale au-dessus de `farmland`/`#dirt`,
@@ -210,11 +217,18 @@ pub fn crop_growth_speed(state: u16, get: &dyn Fn(i32, i32, i32) -> u16) -> f32 
         }
     }
     let same = |s: u16| block_of_state(s) == block;
-    if same(get(-1, 0, 0)) || same(get(1, 0, 0)) {
+    let flag = same(get(-1, 0, 0)) || same(get(1, 0, 0));
+    let flag1 = same(get(0, 0, -1)) || same(get(0, 0, 1));
+    if flag && flag1 {
         f /= 2.0;
-    }
-    if same(get(0, 0, -1)) || same(get(0, 0, 1)) {
-        f /= 2.0;
+    } else {
+        let diagonal = same(get(-1, 0, -1))
+            || same(get(1, 0, -1))
+            || same(get(1, 0, 1))
+            || same(get(-1, 0, 1));
+        if diagonal {
+            f /= 2.0;
+        }
     }
     f
 }
@@ -278,6 +292,38 @@ pub fn random_tick_crop(state: u16) -> Option<u16> {
     }
     let next_age = (age + 1).to_string();
     state_with(block, &[("age", next_age.as_str())])
+}
+
+/// Vrai si `block` est une culture ou une tige attachée (`AttachedStemBlock`),
+/// toutes soumises à `BushBlock.canSurvive` sur `farmland`.
+fn is_tended_crop(block: u16) -> bool {
+    crop_of(block).is_some()
+        || matches!(
+            crate::minecraft_data::block_name(block),
+            "attached_pumpkin_stem" | "attached_melon_stem"
+        )
+}
+
+/// `BushBlock.canSurvive`/`updateShape` des cultures : support `farmland`
+/// exact (`CropBlock.mayPlaceOn` / `StemBlock` / `AttachedStemBlock`). Retire
+/// la culture si le support est perdu. La seconde condition de
+/// `CropBlock.canSurvive` (lumière brute ≥ 8 ou `canSeeSky`) est évaluée par
+/// le random tick (`CropBlock.randomTick`, lumière ≥ 9) et non par ce hook :
+/// le moteur n'a pas de hook d'événement de lumière (écart documenté).
+pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    if !is_tended_crop(block) {
+        return dirty;
+    }
+    let below = world.get_state_world(pos.0, pos.1 - 1, pos.2);
+    let below_ok =
+        crate::minecraft_data::block_name(block_of_state(below)) == "farmland";
+    if !below_ok {
+        edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
+    }
+    dirty
 }
 
 impl World {
@@ -425,6 +471,9 @@ mod tests {
         let mut world = World::with_seed(4);
         world.get_or_create_chunk(0, 0);
         let ripe = state_with(BLOCK_WHEAT, &[("age", "7")]).unwrap();
+        let farmland = crate::minecraft_data::id_by_name("farmland").unwrap();
+        world.set_block_world(4, 299, 4, farmland);
+        world.set_block_world(5, 299, 4, farmland);
         world.set_state_world(4, 300, 4, ripe);
         world.set_state_world(5, 300, 4, ripe);
         let mut rng = 42u32;
@@ -459,6 +508,8 @@ mod tests {
         let mut world = World::with_seed(7);
         world.get_or_create_chunk(0, 0);
         let almost = state_with(BLOCK_WHEAT, &[("age", "6")]).unwrap();
+        let farmland = crate::minecraft_data::id_by_name("farmland").unwrap();
+        world.set_block_world(4, 299, 4, farmland);
         world.set_state_world(4, 300, 4, almost);
         // Le chunk neuf est initialisé à `FULL_SKY` : force l'obscurité.
         {
@@ -512,8 +563,8 @@ mod tests {
 
         let mut world = World::with_seed(8);
         world.get_or_create_chunk(0, 0);
-        world.set_state_world(4, 300, 4, age0);
         world.set_block_world(4, 299, 4, farmland);
+        world.set_state_world(4, 300, 4, age0);
         let mut rng = 0x1234_5678u32;
         let mut grew = false;
         for _ in 0..5_000 {
@@ -564,8 +615,8 @@ mod tests {
         // Obscurité : la tige mûre ne donne aucun fruit.
         let mut dark = World::with_seed(9);
         dark.get_or_create_chunk(0, 0);
-        dark.set_state_world(4, 300, 4, ripe);
         dark.set_block_world(4, 299, 4, farmland);
+        dark.set_state_world(4, 300, 4, ripe);
         {
             let arc = dark.chunks[&(0, 0)].clone();
             arc.lock().unwrap().set_light(4, 300, 4, 0);
@@ -579,4 +630,65 @@ mod tests {
             "tige inchangée dans le noir"
         );
     }
+    /// `CropBlock.getGrowthSpeed` : humidité du farmland, densité de la même
+    /// culture (÷2 une fois si les deux axes ou une diagonale sont bordés).
+    #[test]
+    fn vitesse_de_croissance_formule_vanilla() {
+        data();
+        let wheat = crate::world::block::state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        let farmland_block = crate::minecraft_data::id_by_name("farmland").unwrap();
+        let dry_farmland =
+            crate::world::block::state_with(farmland_block, &[("moisture", "0")]).unwrap();
+        let air = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("air").unwrap(),
+        );
+        let speed = |neighbors: &[(i32, i32)]| {
+            let get = |dx: i32, dy: i32, dz: i32| -> u16 {
+                if dy == -1 {
+                    if dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1 {
+                        return dry_farmland;
+                    }
+                    return air;
+                }
+                if dy == 0 && neighbors.contains(&(dx, dz)) {
+                    wheat
+                } else {
+                    air
+                }
+            };
+            crop_growth_speed(wheat, &get)
+        };
+        // 9 farmlands sèches : centre 1 + 8 × (1/4) = 4.
+        assert!((speed(&[]) - 4.0).abs() < 1e-6);
+        // Même culture à l'est et au nord (deux axes) : ÷2 une seule fois.
+        assert!((speed(&[(1, 0), (0, -1)]) - 2.0).abs() < 1e-6);
+        // Même culture uniquement en diagonale nord-est : ÷2 (ancien code : 4).
+        assert!((speed(&[(1, -1)]) - 2.0).abs() < 1e-6);
+        // Une seule direction bordée sans diagonale : pas de division.
+        assert!((speed(&[(1, 0)]) - 4.0).abs() < 1e-6);
+    }
+
+    /// `CropBlock.canSurvive`/`updateShape` : le retrait par hook de voisinage
+    /// exige un `farmland` en dessous ; avec support, la culture reste.
+    #[test]
+    fn culture_supprimee_sans_farmland_et_conservee_avec() {
+        data();
+        let wheat = crate::world::block::state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        let mut world = World::with_seed(11);
+        world.get_or_create_chunk(0, 0);
+        // Sans farmland : le hook la retire.
+        world.set_state_world(4, 300, 4, wheat);
+        assert_eq!(world.get_block_world(4, 300, 4), crate::world::chunk::BLOCK_AIR);
+        // Avec farmland : elle survit.
+        world.set_block_world(5, 299, 4, crate::minecraft_data::id_by_name("farmland").unwrap());
+        world.set_state_world(5, 300, 4, wheat);
+        assert_eq!(
+            property(world.get_state_world(5, 300, 4), "age"),
+            Some("0")
+        );
+        // Retrait du farmland : le tick de voisinage retire la culture.
+        world.set_block_world(5, 299, 4, BLOCK_STONE);
+        assert_eq!(world.get_block_world(5, 300, 4), crate::world::chunk::BLOCK_AIR);
+    }
+
 }

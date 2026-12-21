@@ -42,7 +42,10 @@
 //   - pas de nœuds « sur dalle/escalier » (pieds non entiers) : le pas
 //     automatique (0.6) les franchit au suivi direct ; le sommet d'un escalier
 //     reste un nœud (hauteur pleine au-dessus de la marche) ;
-//   - pas de diagonales (4 directions) : chemin Manhattan, lissé ensuite.
+//   - pas de diagonales (4 directions) : chemin Manhattan, lissé ensuite ;
+//   - `FlyingPathNavigation` : pas de `FlyNodeEvaluator` 3D ; cible +
+//     `speedModifier` + vérification de ligne de vol libre
+//     (`can_reach_direction`, port de `GhastMoveControl.canReach`).
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -304,6 +307,93 @@ impl Ord for OpenEntry {
 impl PartialOrd for OpenEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+/// `Ghast.GhastMoveControl.canReach` (Ghast.java:202-214) /
+/// `FlyingPathNavigation.canMoveDirectly` (`isClearForMovementBetween`) :
+/// l'AABB balayée le long de `dir` sur `distance` blocs reste libre de toute
+/// boîte de collision de bloc. `for (i = 1; i < distance; i++) aabb = aabb.move(dir)`
+/// — le point de départ n'est pas testé.
+pub fn can_reach_direction(world: &World, aabb: &Aabb, dir: Vector3<f32>, distance: i32) -> bool {
+    let mut moved = *aabb;
+    for _ in 1..distance {
+        moved = moved.offset(dir);
+        if aabb_blocked(world, &moved) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `FlyingPathNavigation` (`FlyingPathNavigation.java`) : navigation des mobs
+/// volants (perroquet, abeille, wither).
+///
+/// Écart documenté : le `FlyNodeEvaluator` 3D (A* 26 directions sur la grille
+/// de blocs) n'est pas porté ; la navigation simplifiée conserve la cible et
+/// le `speedModifier` de `PathNavigation.moveTo(x, y, z, speed)` et vérifie
+/// que la ligne de vol directe est libre (`can_reach_direction`). Le
+/// déplacement réel est assuré par `FlyingMoveControl` (lacet/`yya`/`zza`,
+/// collisions du balayage moteur) ; en cas de blocage la cible est abandonnée
+/// (le but en choisit une nouvelle, comme `PathNavigation` en échec).
+#[derive(Clone, Debug, Default)]
+pub struct FlyingPathNavigation {
+    pub target: Option<Vector3<f32>>,
+    pub speed_modifier: f32,
+    /// Le chemin courant a été jugé bloqué au tick précédent.
+    pub blocked: bool,
+}
+
+impl FlyingPathNavigation {
+    pub fn new() -> Self {
+        Self {
+            target: None,
+            speed_modifier: 1.0,
+            blocked: false,
+        }
+    }
+
+    /// `PathNavigation.moveTo(x, y, z, speed)` : nouvelle cible + vitesse.
+    pub fn move_to(&mut self, target: Vector3<f32>, speed_modifier: f32) {
+        self.target = Some(target);
+        self.speed_modifier = speed_modifier;
+        self.blocked = false;
+    }
+
+    /// `PathNavigation.stop()`.
+    pub fn stop(&mut self) {
+        self.target = None;
+        self.blocked = false;
+    }
+
+    /// `PathNavigation.isDone()` (aucune cible active).
+    pub fn is_done(&self) -> bool {
+        self.target.is_none()
+    }
+
+    /// `FlyingPathNavigation.tick` simplifié : vérifie la ligne de vol directe
+    /// vers la cible depuis `aabb`; retourne `(cible, speedModifier)` si elle
+    /// reste franchissable, sinon arrête la navigation (`None`).
+    pub fn tick(
+        &mut self,
+        world: &World,
+        aabb: &Aabb,
+        pos: Vector3<f32>,
+    ) -> Option<(Vector3<f32>, f32)> {
+        let target = self.target?;
+        let delta = target - pos;
+        let dist = delta.magnitude();
+        if dist < 1.0e-4 {
+            self.stop();
+            return None;
+        }
+        let dir = delta / dist;
+        if can_reach_direction(world, aabb, dir, dist.ceil() as i32 + 1) {
+            Some((target, self.speed_modifier))
+        } else {
+            self.stop();
+            None
+        }
     }
 }
 
@@ -936,5 +1026,55 @@ mod tests {
             "le chemin monte sur les marches : {:?}",
             path.nodes
         );
+    }
+
+    /// `can_reach_direction` (`GhastMoveControl.canReach`) : un mur bloque la
+    /// ligne de vol, l'air libre la laisse passer ; `FlyingPathNavigation`
+    /// s'arrête si la ligne directe est bloquée et conserve cible +
+    /// `speedModifier` sinon.
+    #[test]
+    fn ligne_de_vol_libre_et_flying_path_navigation() {
+        let mut world = flat_world();
+        let aabb = |pos: Vector3<f32>| Aabb::new(Point3::new(pos.x, pos.y, pos.z), 0.9, 0.9);
+        let from: Vector3<f32> = Vector3::new(4.5, 302.0, 8.5);
+        let to: Vector3<f32> = Vector3::new(16.5, 302.0, 8.5);
+        let dir = (to - from).normalize();
+        let dist = (to - from).magnitude().ceil() as i32 + 1;
+        assert!(
+            can_reach_direction(&world, &aabb(from), dir, dist),
+            "air libre"
+        );
+
+        // Mur plein de x=10 (y 300..=303).
+        for y in 300..=303 {
+            for z in 0..32 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        assert!(
+            !can_reach_direction(&world, &aabb(from), dir, dist),
+            "mur bloquant"
+        );
+
+        let mut nav = FlyingPathNavigation::new();
+        nav.move_to(to, 1.5);
+        assert!(!nav.is_done());
+        assert!(
+            nav.tick(&world, &aabb(from), from).is_none(),
+            "ligne bloquée → navigation arrêtée"
+        );
+        assert!(nav.is_done());
+
+        // Au-dessus du mur : ligne libre, cible et speedModifier conservés.
+        let high_from = Vector3::new(4.5, 305.0, 8.5);
+        let high_to = Vector3::new(16.5, 305.0, 8.5);
+        nav.move_to(high_to, 0.75);
+        let (target, speed) = nav
+            .tick(&world, &aabb(high_from), high_from)
+            .expect("ligne libre au-dessus du mur");
+        assert_eq!(target, high_to);
+        assert_eq!(speed, 0.75);
+        nav.stop();
+        assert!(nav.is_done());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "rustasium"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 
 # Le binaire garde le nom technique `minecraft_rs` (scripts de packaging, CI,

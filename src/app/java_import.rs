@@ -5,7 +5,7 @@
 //! toucher au format de sauvegarde. Le monde Java reste en lecture seule.
 
 use mc_anvil::nbt::Tag;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::chatscreen;
 use crate::entity::registry::MobKind;
@@ -484,23 +484,19 @@ fn block_entity_nbt_for(
             }
             if let Some(index) = state.loot_table {
                 // Coffre non ouvert : on conserve le NBT original **tel quel**
-                // (LootTable, LootTableSeed, CustomName…).
+                // (LootTable, LootTableSeed, CustomName…). Vanilla
+                // `trySaveLootTable` court-circuite `saveAllItems` : `Items`
+                // n'est pas réécrit tant que la table est en attente.
                 if original.and_then(|t| t.get("id")).and_then(|t| t.as_str())
                     == Some("minecraft:chest")
                 {
-                    let mut tag = original.cloned()?;
-                    // Des items ont pu être insérés avant l'ouverture (hopper) :
-                    // on les ajoute sans perdre LootTable/LootTableSeed.
-                    if be.slots().iter().any(|stack| !stack.is_empty()) {
-                        tag.set("Items", items_nbt(be.slots(), original, pos));
-                    }
-                    return Some(tag);
+                    return original.cloned();
                 }
                 let mut tag = base("minecraft:chest");
                 if let Some(name) = crate::minecraft_data::loot::table_name(index) {
                     tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
                 }
-                return Some(with_items(tag));
+                return Some(tag);
             }
             Some(with_items(base("minecraft:chest")))
         }
@@ -509,17 +505,13 @@ fn block_entity_nbt_for(
                 if original.and_then(|t| t.get("id")).and_then(|t| t.as_str())
                     == Some("minecraft:barrel")
                 {
-                    let mut tag = original.cloned()?;
-                    if be.slots().iter().any(|stack| !stack.is_empty()) {
-                        tag.set("Items", items_nbt(be.slots(), original, pos));
-                    }
-                    return Some(tag);
+                    return original.cloned();
                 }
                 let mut tag = base("minecraft:barrel");
                 if let Some(name) = crate::minecraft_data::loot::table_name(index) {
                     tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
                 }
-                return Some(with_items(tag));
+                return Some(tag);
             }
             Some(with_items(base("minecraft:barrel")))
         }
@@ -599,7 +591,31 @@ fn block_entity_nbt_for(
             } else {
                 "minecraft:dispenser"
             };
-            Some(with_items(base(id)))
+            let mut tag = base(id);
+            if let Some(index) = state.loot_table {
+                // `DispenserBlockEntity.saveAdditional` : `trySaveLootTable`
+                // court-circuite `saveAllItems` ; `LootTableSeed` brut
+                // n'est conservé que si la table n'a pas changé.
+                let name = crate::minecraft_data::loot::table_name(index)
+                    .map(|name| format!("minecraft:{name}"));
+                if let Some(name) = &name {
+                    let same = original
+                        .and_then(|t| t.get("LootTable"))
+                        .and_then(Tag::as_str)
+                        == Some(name.as_str());
+                    if same {
+                        if let Some(seed) =
+                            original.and_then(|t| t.get("LootTableSeed")).cloned()
+                        {
+                            tag.set("LootTableSeed", seed);
+                        }
+                    }
+                    tag.set("LootTable", Tag::String(name.clone()));
+                }
+                Some(tag)
+            } else {
+                Some(with_items(tag))
+            }
         }
         BlockEntity::Sign(state) => Some(crate::world::block_entity::sign::to_anvil(
             original, state, x, world_y, z,
@@ -607,8 +623,11 @@ fn block_entity_nbt_for(
         BlockEntity::Beacon(state) => {
             let mut tag = base("minecraft:beacon");
             tag.set("Levels", Tag::Int(state.levels));
-            tag.set("Primary", Tag::Int(state.primary.unwrap_or(-1)));
-            tag.set("Secondary", Tag::Int(state.secondary.unwrap_or(-1)));
+            // `BeaconBlockEntity.saveAdditional` :
+            // `MobEffect.getIdFromNullable(null)` = 0 (registre par défaut),
+            // jamais -1.
+            tag.set("Primary", Tag::Int(state.primary.unwrap_or(0)));
+            tag.set("Secondary", Tag::Int(state.secondary.unwrap_or(0)));
             Some(tag)
         }
         // `CampfireBlockEntity.saveAdditional` : `Items` (ContainerHelper,
@@ -900,10 +919,21 @@ fn block_entity_nbt_for(
             let mut tag = base("minecraft:shulker_box");
             if let Some(index) = state.loot_table {
                 if let Some(name) = crate::minecraft_data::loot::table_name(index) {
-                    tag.set(
-                        "LootTable",
-                        Tag::String(format!("minecraft:{name}")),
-                    );
+                    let full = format!("minecraft:{name}");
+                    // `LootTableSeed` non modélisé : préservé du brut si la
+                    // table n'a pas changé.
+                    let same = original
+                        .and_then(|t| t.get("LootTable"))
+                        .and_then(Tag::as_str)
+                        == Some(full.as_str());
+                    if same {
+                        if let Some(seed) =
+                            original.and_then(|t| t.get("LootTableSeed")).cloned()
+                        {
+                            tag.set("LootTableSeed", seed);
+                        }
+                    }
+                    tag.set("LootTable", Tag::String(full));
                 } else {
                     tag.set("Items", items_nbt(be.slots(), original, pos));
                 }
@@ -917,6 +947,10 @@ fn block_entity_nbt_for(
                 ),
                 None => {}
             }
+            // `BaseContainerBlockEntity.saveAdditional` :
+            // `lockKey.addToTag` (ne réécrit `Lock` que si non vide).
+            tag.remove("Lock");
+            state.lock.add_to_anvil(&mut tag);
             Some(tag)
         }
     }
@@ -1147,6 +1181,21 @@ fn entity_pos(tag: &Tag) -> Option<(f64, f64, f64)> {
     Some((f(pos.first()?)?, f(pos.get(1)?)?, f(pos.get(2)?)?))
 }
 
+/// Vrai pour un id d'entité dont le cycle de vie est porté par le moteur
+/// (`mobs`, `items`, cadres/tableaux, armor stands) : dans une sauvegarde Java
+/// elles ne doivent être réémises/retirées qu'à partir de l'état runtime
+/// (`self.mobs`, `self.items`, …), jamais depuis le disque brut (une entité
+/// hors rayon de chargement ne doit pas être supprimée par un export).
+fn is_engine_managed_entity_id(id: &str) -> bool {
+    id == "minecraft:item"
+        || MobKind::from_name(id).is_some()
+        || crate::entity::registry::is_armor_stand(id)
+        || matches!(
+            id.strip_prefix("minecraft:").unwrap_or(id),
+            "item_frame" | "glow_item_frame" | "painting"
+        )
+}
+
 /// UUID Java (`UUID` IntArray de 4) d'un compound d'entité.
 fn entity_uuid(tag: &Tag) -> Option<[i32; 4]> {
     match tag.get("UUID") {
@@ -1155,6 +1204,123 @@ fn entity_uuid(tag: &Tag) -> Option<[i32; 4]> {
         }
         _ => None,
     }
+}
+
+thread_local! {
+    /// UUID des entités runtime exportées (`FallingBlock`, `XpOrb`,
+    /// `Projectile` Œil/Fusée/Crocs, `AreaEffectCloud`) par dossier de monde.
+    /// Ces structures ne portent pas d'UUID Java : on retient les UUID
+    /// attribués/associés pour pouvoir émettre un `EntityRemove` quand elles
+    /// disparaissent entre deux sauvegardes de la même session.
+    static EXPORTED_RUNTIME_ENTITIES: std::cell::RefCell<
+        HashMap<Option<String>, HashSet<[i32; 4]>>,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+/// UUID déterministe (v4) pour une entité runtime sans UUID Java, dérivé du
+/// type, de la position, de l'âge et de l'index dans le registre. Déterministe
+/// pour qu'un export répété sans sauvegarde en place n'accumule pas de
+/// doublons ; `uuid_from_parts` force version 4 et variante RFC 4122.
+fn runtime_entity_uuid(
+    kind: &str,
+    position: (f32, f32, f32),
+    age: i32,
+    index: usize,
+) -> [i32; 4] {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(kind.as_bytes());
+    for word in [
+        position.0.to_bits(),
+        position.1.to_bits(),
+        position.2.to_bits(),
+        age as u32,
+        index as u32,
+    ] {
+        feed(&word.to_le_bytes());
+    }
+    let a = (hash >> 32) as u32;
+    let b = hash as u32;
+    let c = (hash.rotate_left(17) ^ 0x9e37_79b9) as u32;
+    let d = (hash.rotate_left(41) ^ 0x7f4a_7c15) as u32;
+    crate::world::java_entity::uuid_from_parts(a, b, c, d)
+}
+
+/// Cherche l'entité brute la plus proche (même `id`, rayon 16 blocs) non déjà
+/// consommée par une autre entité runtime. `position` est en coordonnées
+/// moteur (`y` = `y_Java + 64`) ; le `Pos` brut est en coordonnées Java.
+fn nearest_runtime_raw(
+    raw_map: &HashMap<[i32; 4], Tag>,
+    used: &HashSet<[i32; 4]>,
+    id: &str,
+    position: (f32, f32, f32),
+) -> Option<([i32; 4], Tag)> {
+    let mut best: Option<([i32; 4], f32, Tag)> = None;
+    for (&uuid, raw) in raw_map {
+        if used.contains(&uuid) {
+            continue;
+        }
+        if raw.get("id").and_then(Tag::as_str) != Some(id) {
+            continue;
+        }
+        let Some((x, y, z)) = entity_pos(raw) else {
+            continue;
+        };
+        let dx = x as f32 - position.0;
+        let dy = (y + 64.0) as f32 - position.1;
+        let dz = z as f32 - position.2;
+        let distance = dx * dx + dy * dy + dz * dz;
+        if distance <= 16.0 * 16.0
+            && best.as_ref().is_none_or(|(_, best_d, _)| distance < *best_d)
+        {
+            best = Some((uuid, distance, raw.clone()));
+        }
+    }
+    best.map(|(uuid, _, raw)| (uuid, raw))
+}
+
+/// Émet l'édition d'une entité runtime (bloc tombant, orbe, projectile, nuage)
+/// : associe le NBT brut proche s'il existe, sinon génère un UUID stable et
+/// appelle le helper de conversion typé (`app::java_import`).
+#[allow(clippy::too_many_arguments)]
+fn push_runtime_entity_edit(
+    edits: &mut Vec<mc_anvil::world::EntityEdit>,
+    current: &mut HashSet<[i32; 4]>,
+    live: &mut HashSet<[i32; 4]>,
+    region: &str,
+    id: &str,
+    position: (f32, f32, f32),
+    age: i32,
+    index: usize,
+    raw_map: &HashMap<[i32; 4], Tag>,
+    build: impl FnOnce(Option<&Tag>, [i32; 4]) -> Tag,
+) {
+    let (uuid, raw) = match nearest_runtime_raw(raw_map, current, id, position) {
+        Some((uuid, raw)) => {
+            current.insert(uuid);
+            (uuid, Some(raw))
+        }
+        None => (
+            runtime_entity_uuid(id, position, age, index),
+            None,
+        ),
+    };
+    live.insert(uuid);
+    let nbt = build(raw.as_ref(), uuid);
+    edits.push(mc_anvil::world::EntityEdit {
+        x: position.0.floor() as i32,
+        // `EntityEdit.y` est en coordonnées Java (`y` moteur − 64).
+        y: (position.1 - 64.0).floor() as i32,
+        z: position.2.floor() as i32,
+        region: region.to_string(),
+        uuid,
+        nbt,
+    });
 }
 
 /// Vrai si un chunk ne contient que de l'air (chunk void d'une dimension
@@ -1692,6 +1858,39 @@ impl App {
     ) {
         let region = self.java_entity_dir();
 
+        // Carte brute unifiée : entités du monde Java source (sur disque ou
+        // en cache) + éditions NBT en mémoire. Le monde Java source peut
+        // contenir des entités que `spawnable_entities_by_key` ne renvoie pas
+        // (blocs tombants, orbes, projectiles, nuages…) : elles doivent être
+        // réémises telles quelles par l'export, comme les entités de mods.
+        let mut raw_map: HashMap<[i32; 4], Tag> = HashMap::new();
+        let key = self.java_dimension_key();
+        let java_entities = self
+            .world
+            .lock()
+            .ok()
+            .and_then(|world| world.java_world.clone())
+            .map(|java| java.all_entities_by_key(key))
+            .unwrap_or_default();
+        for raw in java_entities {
+            // Les entités gérées par le moteur (mobs/items/cadres/armor stands)
+            // hors rayon de chargement ne sont pas dans l'état runtime : les
+            // ajouter ici produirait des retraits à tort. Leur NBT édité est
+            // fourni par `self.java_entity_raw` ; seules les entités non
+            // gérées (blocs tombants, orbes, projectiles, entités de mods…)
+            // sont réémises depuis la source.
+            let raw_id = raw.get("id").and_then(Tag::as_str);
+            if raw_id.is_some_and(is_engine_managed_entity_id) {
+                continue;
+            }
+            if let Some(uuid) = entity_uuid(&raw) {
+                raw_map.entry(uuid).or_insert(raw);
+            }
+        }
+        for (&uuid, raw) in &self.java_entity_raw {
+            raw_map.insert(uuid, raw.clone());
+        }
+
         let mut current: HashSet<[i32; 4]> = HashSet::new();
         let mut edits = Vec::new();
         let mut removals = Vec::new();
@@ -1699,7 +1898,7 @@ impl App {
             let Some(uuid) = mob.java_uuid else {
                 continue;
             };
-            let Some(raw) = self.java_entity_raw.get(&uuid) else {
+            let Some(raw) = raw_map.get(&uuid) else {
                 continue;
             };
             current.insert(uuid);
@@ -1741,7 +1940,7 @@ impl App {
             let Some(uuid) = item.java_uuid else {
                 continue;
             };
-            let raw = self.java_entity_raw.get(&uuid);
+            let raw = raw_map.get(&uuid);
             current.insert(uuid);
             let nbt = item_entity_nbt(raw, uuid, item);
             let nx = item.position.x.floor() as i32;
@@ -1774,7 +1973,7 @@ impl App {
             let Some(uuid) = decoration.uuid() else {
                 continue;
             };
-            let raw = self.java_entity_raw.get(&uuid);
+            let raw = raw_map.get(&uuid);
             current.insert(uuid);
             let nbt =
                 crate::world::java_entity::decoration_nbt(raw, uuid, decoration);
@@ -1809,7 +2008,7 @@ impl App {
             let Some(uuid) = stand.uuid else {
                 continue;
             };
-            let raw = self.java_entity_raw.get(&uuid);
+            let raw = raw_map.get(&uuid);
             current.insert(uuid);
             let nbt = crate::world::java_entity::armor_stand_nbt(raw, uuid, stand);
             let nx = stand.position.x.floor() as i32;
@@ -1836,6 +2035,165 @@ impl App {
             });
         }
 
+        // Entités runtime hors mobs/véhicules (blocs tombants, orbes d'XP,
+        // projectiles Œil de l'Ender / fusée / crocs d'Évoker, nuages d'effet) :
+        // elles n'ont pas d'UUID Java côté moteur. On les associe à un NBT
+        // brut proche (même `id`, rayon 16 blocs) ou on génère un UUID
+        // déterministe, puis on sérialise avec les helpers de
+        // `world::java_entity` (convertisseurs testés en aller-retour).
+        let falling_blocks: Vec<crate::entity::falling_block::FallingBlock> =
+            crate::entity::falling_block::with_falling_blocks(|list| list.clone());
+        let xp_orbs: Vec<crate::entity::xp_orb::XpOrb> =
+            crate::entity::xp_orb::with_xp_orbs(|list| list.clone());
+        let projectiles: Vec<crate::entity::mob::projectile::Projectile> =
+            crate::entity::mob::projectile::with_projectiles(|list| list.clone());
+        let clouds: Vec<crate::entity::boss::AreaEffectCloud> =
+            crate::entity::boss::with_area_effect_clouds(|list| list.to_vec());
+        let mut live_runtime: HashSet<[i32; 4]> = HashSet::new();
+        for (index, falling) in falling_blocks.iter().enumerate() {
+            let position = (falling.position.x, falling.position.y, falling.position.z);
+            push_runtime_entity_edit(
+                &mut edits,
+                &mut current,
+                &mut live_runtime,
+                &region,
+                "minecraft:falling_block",
+                position,
+                falling.age,
+                index,
+                &raw_map,
+                |raw, uuid| {
+                    crate::world::java_entity::falling_block_nbt(raw, uuid, falling)
+                },
+            );
+        }
+        for (index, orb) in xp_orbs.iter().enumerate() {
+            let position = (orb.position.x, orb.position.y, orb.position.z);
+            push_runtime_entity_edit(
+                &mut edits,
+                &mut current,
+                &mut live_runtime,
+                &region,
+                "minecraft:experience_orb",
+                position,
+                orb.age,
+                index,
+                &raw_map,
+                |raw, uuid| crate::world::java_entity::experience_orb_nbt(raw, uuid, orb),
+            );
+        }
+        for (index, projectile) in projectiles.iter().enumerate() {
+            use crate::entity::mob::projectile::ProjectileKind;
+            let id = match projectile.kind {
+                ProjectileKind::EyeOfEnder => "minecraft:eye_of_ender",
+                ProjectileKind::FireworkRocket => "minecraft:firework_rocket",
+                ProjectileKind::EvokerFangs => "minecraft:evoker_fangs",
+                _ => continue,
+            };
+            let position = (
+                projectile.position.x,
+                projectile.position.y,
+                projectile.position.z,
+            );
+            match projectile.kind {
+                ProjectileKind::EyeOfEnder => push_runtime_entity_edit(
+                    &mut edits,
+                    &mut current,
+                    &mut live_runtime,
+                    &region,
+                    id,
+                    position,
+                    projectile.age,
+                    index,
+                    &raw_map,
+                    |raw, uuid| {
+                        crate::world::java_entity::eye_of_ender_nbt(raw, uuid, projectile)
+                    },
+                ),
+                ProjectileKind::FireworkRocket => push_runtime_entity_edit(
+                    &mut edits,
+                    &mut current,
+                    &mut live_runtime,
+                    &region,
+                    id,
+                    position,
+                    projectile.age,
+                    index,
+                    &raw_map,
+                    |raw, uuid| {
+                        crate::world::java_entity::firework_rocket_nbt(raw, uuid, projectile)
+                    },
+                ),
+                ProjectileKind::EvokerFangs => push_runtime_entity_edit(
+                    &mut edits,
+                    &mut current,
+                    &mut live_runtime,
+                    &region,
+                    id,
+                    position,
+                    projectile.age,
+                    index,
+                    &raw_map,
+                    |raw, uuid| {
+                        crate::world::java_entity::evoker_fangs_nbt(raw, uuid, projectile)
+                    },
+                ),
+                _ => {}
+            }
+        }
+        for (index, cloud) in clouds.iter().enumerate() {
+            let position = cloud.position();
+            let position = (position.x, position.y, position.z);
+            push_runtime_entity_edit(
+                &mut edits,
+                &mut current,
+                &mut live_runtime,
+                &region,
+                "minecraft:area_effect_cloud",
+                position,
+                cloud.tick_count(),
+                index,
+                &raw_map,
+                |raw, uuid| {
+                    crate::world::java_entity::area_effect_cloud_nbt(raw, uuid, cloud)
+                },
+            );
+        }
+        // Entités runtime disparues depuis la sauvegarde précédente (même
+        // session) : retrait du monde Java, pas de résurrection par le NBT
+        // brut resté dans la carte.
+        let tracked = EXPORTED_RUNTIME_ENTITIES.with(|tracked| {
+            tracked
+                .borrow()
+                .get(&self.world_dir)
+                .cloned()
+                .unwrap_or_default()
+        });
+        for uuid in tracked.difference(&live_runtime) {
+            if let Some(raw) = raw_map.remove(uuid) {
+                if let Some((x, _, z)) = entity_pos(&raw) {
+                    removals.push(mc_anvil::world::EntityRemove {
+                        x: x.floor() as i32,
+                        z: z.floor() as i32,
+                        region: region.clone(),
+                        uuid: *uuid,
+                    });
+                }
+            }
+        }
+        EXPORTED_RUNTIME_ENTITIES.with(|tracked| {
+            // On conserve aussi les UUID déjà retirés : un `export_java_world`
+            // non mutant relit la source inchangée et doit continuer à retirer
+            // l'entité (idempotent) au lieu de la rééminer depuis son NBT brut.
+            if !live_runtime.is_empty() {
+                tracked
+                    .borrow_mut()
+                    .entry(self.world_dir.clone())
+                    .or_default()
+                    .extend(live_runtime);
+            }
+        });
+
         // Bateaux et wagonnets : l'état moteur est réécrit dans le NBT brut
         // (position, mouvement, inventaire) quand une entité runtime du même
         // type se trouve à proximité. Les véhicules importés sont instanciés
@@ -1846,7 +2204,7 @@ impl App {
         // est restreint au même type et à un rayon de 16 blocs.
         let mut used_boats = vec![false; self.worlds.boats.len()];
         let mut used_carts = vec![false; self.worlds.minecarts.len()];
-        for (&uuid, raw) in &self.java_entity_raw {
+        for (&uuid, raw) in &raw_map {
             if current.contains(&uuid) {
                 continue;
             }
@@ -1959,16 +2317,7 @@ impl App {
             let managed = raw
                 .get("id")
                 .and_then(Tag::as_str)
-                .map(|id| {
-                    id == "minecraft:item"
-                        || MobKind::from_name(id).is_some()
-                        || crate::entity::registry::is_armor_stand(id)
-                        || matches!(
-                            id.strip_prefix("minecraft:").unwrap_or(id),
-                            "item_frame" | "glow_item_frame" | "painting"
-                        )
-                })
-                .unwrap_or(false);
+                .is_some_and(is_engine_managed_entity_id);
             if !managed {
                 if let Some((x, y, z)) = entity_pos(raw) {
                     edits.push(mc_anvil::world::EntityEdit {
@@ -2623,6 +2972,84 @@ impl App {
         imported
     }
 
+    /// Instancie les entités Java runtime hors mobs/items/véhicules :
+    /// `falling_block`, `experience_orb`, `eye_of_ender`, `firework_rocket`,
+    /// `evoker_fangs` et `area_effect_cloud` via les convertisseurs de
+    /// `world::java_entity` (aller-retour NBT testé), dans les registres
+    /// thread-local du moteur (`entity::falling_block`, `entity::xp_orb`,
+    /// `entity::mob::projectile`, `entity::boss`). Le NBT brut est aussi
+    /// conservé dans `java_entity_raw` pour préserver les champs non
+    /// modélisés (`TileEntityData`, `Owner`, `Potion`…).
+    ///
+    /// **Branchement** : à appeler depuis le chargement d'une dimension Java
+    /// (`app::session`, `app::mobs`, hors de ce lot) avec les entités de
+    /// `JavaWorld` ; en attendant, ces entités restent réémises telles quelles
+    /// depuis le NBT brut (aucune perte, mais pas de simulation runtime).
+    pub fn spawn_java_runtime_entities(
+        &mut self,
+        entities: &[crate::world::java::JavaEntity],
+    ) -> usize {
+        let mut spawned = 0usize;
+        for entity in entities {
+            let keep_raw =
+                |app: &mut App| {
+                    if let Some(uuid) = entity.uuid {
+                        app.java_entity_raw
+                            .entry(uuid)
+                            .or_insert_with(|| entity.raw.clone());
+                    }
+                };
+            if let Some(falling) =
+                crate::world::java_entity::falling_block_from_java(entity)
+            {
+                crate::entity::falling_block::spawn_falling_block(falling);
+                keep_raw(self);
+                spawned += 1;
+                continue;
+            }
+            if let Some(orb) =
+                crate::world::java_entity::experience_orb_from_java(entity)
+            {
+                crate::entity::xp_orb::spawn_xp_orb(orb);
+                keep_raw(self);
+                spawned += 1;
+                continue;
+            }
+            if let Some(projectile) =
+                crate::world::java_entity::eye_of_ender_from_java(entity, &mut self.rng)
+            {
+                crate::entity::mob::projectile::spawn_projectile(projectile);
+                keep_raw(self);
+                spawned += 1;
+                continue;
+            }
+            if let Some(projectile) =
+                crate::world::java_entity::firework_rocket_from_java(entity, &mut self.rng)
+            {
+                crate::entity::mob::projectile::spawn_projectile(projectile);
+                keep_raw(self);
+                spawned += 1;
+                continue;
+            }
+            if let Some(projectile) =
+                crate::world::java_entity::evoker_fangs_from_java(entity, &mut self.rng)
+            {
+                crate::entity::mob::projectile::spawn_projectile(projectile);
+                keep_raw(self);
+                spawned += 1;
+                continue;
+            }
+            if let Some(cloud) =
+                crate::world::java_entity::area_effect_cloud_from_java(entity)
+            {
+                crate::entity::boss::push_area_effect_cloud(cloud);
+                keep_raw(self);
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
     /// Instancie les block entities Java connues (coffres, générateurs,
     /// hoppers, fourneaux, tonneaux, distributeurs, blocs suspects, crânes,
     /// juke-box, tables d'enchantement, blocs jigsaw, ruches, feux de camp et
@@ -2684,6 +3111,7 @@ impl App {
                 items,
                 brew_time,
                 fuel,
+                ..
             } = &be.kind
             {
                 if be.id == "minecraft:brewing_stand" {
@@ -2767,28 +3195,34 @@ impl App {
                 }
             }
             let entity = match (&be.kind, be.id.as_str()) {
-                (JavaBeKind::Chest { items, loot_table }, "minecraft:chest") => {
+                (JavaBeKind::Chest { items, loot_table, .. }, "minecraft:chest") => {
                     let mut state = ChestState::single();
-                    fill_slots(&mut state.slots, items);
+                    // `ChestBlockEntity.load` : `tryLoadLootTable` présent ⇒
+                    // `Items` n'est pas lu (table tirée à l'ouverture).
+                    if loot_table.is_none() {
+                        fill_slots(&mut state.slots, items);
+                        crate::container::store_block_entity_meta(
+                            pos,
+                            slot_metas(state.slots.len(), items),
+                        );
+                    }
                     state.loot_table = loot_table
                         .as_deref()
                         .and_then(crate::minecraft_data::loot::index_of);
-                    crate::container::store_block_entity_meta(
-                        pos,
-                        slot_metas(state.slots.len(), items),
-                    );
                     BlockEntity::Chest(state)
                 }
-                (JavaBeKind::Chest { items, loot_table }, "minecraft:barrel") => {
+                (JavaBeKind::Chest { items, loot_table, .. }, "minecraft:barrel") => {
                     let mut state = BarrelState::single();
-                    fill_slots(&mut state.slots, items);
+                    if loot_table.is_none() {
+                        fill_slots(&mut state.slots, items);
+                        crate::container::store_block_entity_meta(
+                            pos,
+                            slot_metas(state.slots.len(), items),
+                        );
+                    }
                     state.loot_table = loot_table
                         .as_deref()
                         .and_then(crate::minecraft_data::loot::index_of);
-                    crate::container::store_block_entity_meta(
-                        pos,
-                        slot_metas(state.slots.len(), items),
-                    );
                     BlockEntity::Barrel(state)
                 }
                 (
@@ -2826,7 +3260,7 @@ impl App {
                         .collect();
                     BlockEntity::Spawner(state)
                 }
-                (JavaBeKind::Container { items }, "minecraft:hopper") => {
+                (JavaBeKind::Container { items, .. }, "minecraft:hopper") => {
                     let mut state = HopperState::default();
                     fill_slots(&mut state.slots, items);
                     crate::container::store_block_entity_meta(
@@ -2836,7 +3270,7 @@ impl App {
                     BlockEntity::Hopper(state)
                 }
                 (
-                    JavaBeKind::Container { items },
+                    JavaBeKind::Container { items, .. },
                     "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker",
                 ) => {
                     use crate::container::furnace::FurnaceKind;
@@ -2862,13 +3296,20 @@ impl App {
                     );
                     BlockEntity::Furnace(state)
                 }
-                (JavaBeKind::Container { items }, "minecraft:dispenser" | "minecraft:dropper") => {
+                (JavaBeKind::Container { items, loot_table, .. }, "minecraft:dispenser" | "minecraft:dropper") => {
                     let mut state = DispenserState::new(be.id == "minecraft:dropper");
-                    fill_slots(&mut state.slots, items);
-                    crate::container::store_block_entity_meta(
-                        pos,
-                        slot_metas(state.slots.len(), items),
-                    );
+                    // `DispenserBlockEntity.load` : `LootTable` présent ⇒
+                    // inventaire laissé vide jusqu'au tirage (`unpackLootTable`).
+                    if loot_table.is_none() {
+                        fill_slots(&mut state.slots, items);
+                        crate::container::store_block_entity_meta(
+                            pos,
+                            slot_metas(state.slots.len(), items),
+                        );
+                    }
+                    state.loot_table = loot_table
+                        .as_deref()
+                        .and_then(crate::minecraft_data::loot::index_of);
                     BlockEntity::Dispenser(state)
                 }
                 (
@@ -3001,7 +3442,7 @@ impl App {
                     }
                     BlockEntity::Jukebox(state)
                 }
-                (JavaBeKind::Other, "minecraft:bell") => {
+                (JavaBeKind::Bell | JavaBeKind::Other, "minecraft:bell") => {
                     BlockEntity::Bell(crate::world::block_entity::BellState::new())
                 }
                 (
@@ -3058,22 +3499,33 @@ impl App {
                         items,
                         loot_table,
                         custom_name,
+                        lock,
                     },
                     "minecraft:shulker_box",
                 ) => {
+                    use crate::world::block_entity::shulker_box::LockCode;
                     let mut state = ShulkerBoxState::new();
-                    fill_slots(&mut state.slots, items);
+                    if loot_table.is_none() {
+                        fill_slots(&mut state.slots, items);
+                        crate::container::store_block_entity_meta(
+                            pos,
+                            slot_metas(state.slots.len(), items),
+                        );
+                    }
                     state.loot_table = loot_table
                         .as_deref()
                         .and_then(crate::minecraft_data::loot::index_of);
                     state.custom_name = custom_name.clone();
-                    crate::container::store_block_entity_meta(
-                        pos,
-                        slot_metas(state.slots.len(), items),
-                    );
+                    state.lock = lock
+                        .as_deref()
+                        .map(LockCode::new)
+                        .unwrap_or_else(LockCode::no_lock);
                     BlockEntity::ShulkerBox(state)
                 }
-                (JavaBeKind::Other, "minecraft:sign" | "minecraft:hanging_sign") => {
+                (
+                    JavaBeKind::Sign { .. } | JavaBeKind::Other,
+                    "minecraft:sign" | "minecraft:hanging_sign",
+                ) => {
                     // Texte, couleurs, glow et cirage lus depuis le NBT brut ;
                     // l'id `minecraft:hanging_sign` marque le panneau suspendu
                     // (`HangingSignBlockEntity`). L'export réutilise ce même
@@ -3084,6 +3536,22 @@ impl App {
                         crate::world::block_entity::sign::from_anvil(&be.raw);
                     state.hanging = be.id == "minecraft:hanging_sign";
                     BlockEntity::Sign(state)
+                }
+                (
+                    JavaBeKind::Beacon {
+                        levels,
+                        primary,
+                        secondary,
+                        ..
+                    },
+                    "minecraft:beacon",
+                ) => {
+                    use crate::world::block_entity::beacon;
+                    let mut state = BeaconState::default();
+                    state.levels = (*levels).clamp(0, beacon::MAX_LEVELS);
+                    state.primary = *primary;
+                    state.secondary = *secondary;
+                    BlockEntity::Beacon(state)
                 }
                 (JavaBeKind::Other, "minecraft:beacon") => {
                     use crate::world::block_entity::beacon;
@@ -3106,6 +3574,11 @@ impl App {
                         .and_then(beacon::valid_effect);
                     BlockEntity::Beacon(state)
                 }
+                (JavaBeKind::Conduit { target_uuid }, "minecraft:conduit") => {
+                    let mut state = ConduitState::default();
+                    state.destroy_target_uuid = *target_uuid;
+                    BlockEntity::Conduit(state)
+                }
                 (JavaBeKind::Other, "minecraft:conduit") => {
                     let mut state = ConduitState::default();
                     state.destroy_target_uuid = match be.raw.get("Target") {
@@ -3115,6 +3588,17 @@ impl App {
                         _ => None,
                     };
                     BlockEntity::Conduit(state)
+                }
+                (
+                    JavaBeKind::SculkSensor {
+                        last_vibration_frequency,
+                    },
+                    "minecraft:sculk_sensor" | "minecraft:calibrated_sculk_sensor",
+                ) => {
+                    let mut state =
+                        crate::world::block_entity::sculk_sensor::SculkSensorState::default();
+                    state.last_frequency = (*last_vibration_frequency).clamp(0, 15);
+                    BlockEntity::SculkSensor(state)
                 }
                 (
                     JavaBeKind::Other,
@@ -3130,6 +3614,14 @@ impl App {
                         .clamp(0, 15);
                     BlockEntity::SculkSensor(state)
                 }
+                (JavaBeKind::SculkShrieker { warning_level }, "minecraft:sculk_shrieker") => {
+                    let mut state =
+                        crate::world::block_entity::sculk_shrieker::SculkShriekerState::default();
+                    state.warning_level = (*warning_level)
+                        .clamp(0, crate::world::block_entity::sculk_shrieker::MAX_WARNING_LEVEL);
+                    state.tracker.warning_level = state.warning_level;
+                    BlockEntity::SculkShrieker(state)
+                }
                 (JavaBeKind::Other, "minecraft:sculk_shrieker") => {
                     let mut state =
                         crate::world::block_entity::sculk_shrieker::SculkShriekerState::default();
@@ -3142,14 +3634,17 @@ impl App {
                     state.tracker.warning_level = state.warning_level;
                     BlockEntity::SculkShrieker(state)
                 }
-                (JavaBeKind::Other, "minecraft:sculk_catalyst") => {
+                (
+                    JavaBeKind::SculkCatalyst { .. } | JavaBeKind::Other,
+                    "minecraft:sculk_catalyst",
+                ) => {
                     let mut state =
                         crate::world::block_entity::sculk_catalyst::SculkCatalystState::default();
                     // Coordonnées moteur = coordonnées Java + 64 (`-64` compensé).
                     state.load_nbt(&be.raw, -64);
                     BlockEntity::SculkCatalyst(state)
                 }
-                (JavaBeKind::Other, "minecraft:banner") => {
+                (JavaBeKind::Banner { .. } | JavaBeKind::Other, "minecraft:banner") => {
                     // Couleur de base : `AbstractBannerBlock.getColor()` vient de
                     // l'état du bloc posé, jamais du NBT. `block_entity_from_nbt`
                     // lit `Patterns` avec les clés Java (`Pattern`/`Color`).
@@ -3170,6 +3665,9 @@ impl App {
                             continue;
                         }
                     }
+                }
+                (JavaBeKind::StructureBlock { state }, "minecraft:structure_block") => {
+                    BlockEntity::Structure(state.clone())
                 }
                 (JavaBeKind::Other, "minecraft:structure_block") => {
                     // `StructureBlockEntity.load` : tous les champs persistés
@@ -7356,6 +7854,687 @@ mod tests {
                 && e.z == 12
                 && e.nbt.get("id").and_then(Tag::as_str) == Some("minecraft:brewing_stand")
         }));
+        block_entity::clear_registry();
+    }
+
+    /// Entités runtime (bloc tombant, orbe, œil de l'Ender, fusée, crocs
+    /// d'Évoker, nuage) : `spawn_java_runtime_entities` utilise les
+    /// convertisseurs `world::java_entity`, `java_entity_edits` les réécrit via
+    /// les helpers NBT en préservant les champs bruts non modélisés, et émet
+    /// un retrait quand une entité disparaît.
+    #[test]
+    fn entites_runtime_import_export_et_preservation() {
+        use mc_anvil::nbt::Tag;
+
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        crate::entity::falling_block::clear_falling_blocks();
+        crate::entity::xp_orb::clear_xp_orbs();
+        crate::entity::mob::projectile::clear_projectiles();
+        crate::entity::boss::clear_area_effect_clouds();
+
+        let mut app = test_app();
+        app.world_dir = Some(format!(
+            "__test_java_runtime_{}__",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pos = |x: f64, y: f64, z: f64| {
+            Tag::List {
+                elem_type: 6,
+                items: vec![Tag::Double(x), Tag::Double(y), Tag::Double(z)],
+            }
+        };
+        let uuid = |a: i32| Tag::IntArray(vec![a, a + 1, a + 2, a + 3]);
+        let stack = |id: &str| {
+            Tag::Compound(vec![
+                ("id".to_string(), Tag::String(id.to_string())),
+                ("Count".to_string(), Tag::Byte(1)),
+            ])
+        };
+        let raws = vec![
+            Tag::Compound(vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:falling_block".into()),
+                ),
+                ("UUID".to_string(), uuid(51)),
+                ("Pos".to_string(), pos(3.5, 6.5, -1.5)),
+                (
+                    "BlockState".to_string(),
+                    Tag::Compound(vec![(
+                        "Name".to_string(),
+                        Tag::String("minecraft:sand".into()),
+                    )]),
+                ),
+                ("Time".to_string(), Tag::Int(4)),
+                (
+                    "TileEntityData".to_string(),
+                    Tag::Compound(vec![("Custom".to_string(), Tag::Int(9))]),
+                ),
+                ("KeepMe".to_string(), Tag::String("ok".into())),
+            ]),
+            Tag::Compound(vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:experience_orb".into()),
+                ),
+                ("UUID".to_string(), uuid(61)),
+                ("Pos".to_string(), pos(1.5, 6.0, 2.5)),
+                ("Value".to_string(), Tag::Short(7)),
+                ("Age".to_string(), Tag::Short(12)),
+                ("Count".to_string(), Tag::Int(1)),
+                ("OrbKeep".to_string(), Tag::String("ok".into())),
+            ]),
+            Tag::Compound(vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:eye_of_ender".into()),
+                ),
+                ("UUID".to_string(), uuid(71)),
+                ("Pos".to_string(), pos(4.5, 6.0, -3.0)),
+                (
+                    "Rotation".to_string(),
+                    Tag::List {
+                        elem_type: 5,
+                        items: vec![Tag::Float(12.0), Tag::Float(-5.0)],
+                    },
+                ),
+                (
+                    "Motion".to_string(),
+                    Tag::List {
+                        elem_type: 6,
+                        items: vec![
+                            Tag::Double(0.1),
+                            Tag::Double(0.2),
+                            Tag::Double(0.3),
+                        ],
+                    },
+                ),
+                ("Item".to_string(), stack("minecraft:ender_eye")),
+                ("KeepEye".to_string(), Tag::String("ok".into())),
+            ]),
+            Tag::Compound(vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:firework_rocket".into()),
+                ),
+                ("UUID".to_string(), uuid(81)),
+                ("Pos".to_string(), pos(5.5, 7.0, 4.5)),
+                ("Life".to_string(), Tag::Int(3)),
+                ("LifeTime".to_string(), Tag::Int(50)),
+                ("ShotAtAngle".to_string(), Tag::Byte(1)),
+                (
+                    "FireworksItem".to_string(),
+                    Tag::Compound(vec![
+                        (
+                            "id".to_string(),
+                            Tag::String("minecraft:firework_rocket".into()),
+                        ),
+                        ("Count".to_string(), Tag::Byte(1)),
+                        (
+                            "tag".to_string(),
+                            Tag::Compound(vec![(
+                                "Fireworks".to_string(),
+                                Tag::Compound(vec![
+                                    ("Flight".to_string(), Tag::Byte(1)),
+                                    (
+                                        "Explosions".to_string(),
+                                        Tag::List {
+                                            elem_type: 10,
+                                            items: Vec::new(),
+                                        },
+                                    ),
+                                ]),
+                            )]),
+                        ),
+                    ]),
+                ),
+                ("Owner".to_string(), uuid(91)),
+                ("KeepRocket".to_string(), Tag::String("ok".into())),
+            ]),
+            Tag::Compound(vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:evoker_fangs".into()),
+                ),
+                ("UUID".to_string(), uuid(101)),
+                ("Pos".to_string(), pos(8.5, 6.0, 8.5)),
+                (
+                    "Rotation".to_string(),
+                    Tag::List {
+                        elem_type: 5,
+                        items: vec![Tag::Float(90.0), Tag::Float(0.0)],
+                    },
+                ),
+                ("Warmup".to_string(), Tag::Int(14)),
+                ("Owner".to_string(), uuid(111)),
+                ("KeepFangs".to_string(), Tag::String("ok".into())),
+            ]),
+            Tag::Compound(vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:area_effect_cloud".into()),
+                ),
+                ("UUID".to_string(), uuid(121)),
+                ("Pos".to_string(), pos(2.5, 6.5, 2.5)),
+                ("Age".to_string(), Tag::Int(40)),
+                ("Duration".to_string(), Tag::Int(200)),
+                ("WaitTime".to_string(), Tag::Int(10)),
+                ("ReapplicationDelay".to_string(), Tag::Int(7)),
+                ("Radius".to_string(), Tag::Float(3.0)),
+                (
+                    "Particle".to_string(),
+                    Tag::String("minecraft:entity_effect".into()),
+                ),
+                (
+                    "Potion".to_string(),
+                    Tag::String("minecraft:strong_harming".into()),
+                ),
+                ("Owner".to_string(), uuid(131)),
+                ("CloudKeep".to_string(), Tag::String("ok".into())),
+            ]),
+        ];
+        let entities: Vec<_> = raws
+            .iter()
+            .map(|raw| crate::world::java::parse_entity(raw).expect("JavaEntity"))
+            .collect();
+        assert_eq!(app.spawn_java_runtime_entities(&entities), 6);
+        assert_eq!(crate::entity::falling_block::falling_block_count(), 1);
+        assert_eq!(crate::entity::xp_orb::xp_orb_count(), 1);
+        assert_eq!(
+            crate::entity::mob::projectile::projectile_count(),
+            3,
+            "œil, fusée et crocs"
+        );
+        assert_eq!(
+            crate::entity::boss::with_area_effect_clouds(|c| c.len()),
+            1
+        );
+        assert_eq!(app.java_entity_raw.len(), 6, "NBT brut conservé");
+
+        let (edits, removals) = app.java_entity_edits();
+        assert!(removals.is_empty());
+        let edit_of = |uuid: [i32; 4]| {
+            edits
+                .iter()
+                .find(|edit| edit.uuid == uuid)
+                .unwrap_or_else(|| panic!("édition absente pour {uuid:?}"))
+        };
+        let falling = edit_of([51, 52, 53, 54]);
+        assert_eq!(
+            falling.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:falling_block")
+        );
+        assert_eq!(
+            falling
+                .nbt
+                .get("TileEntityData")
+                .and_then(|t| t.get("Custom"))
+                .and_then(Tag::as_i32),
+            Some(9)
+        );
+        assert_eq!(
+            falling.nbt.get("KeepMe").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let orb = edit_of([61, 62, 63, 64]);
+        assert_eq!(
+            orb.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:experience_orb")
+        );
+        assert_eq!(orb.nbt.get("Value"), Some(&Tag::Short(7)));
+        assert_eq!(orb.nbt.get("Age"), Some(&Tag::Short(12)));
+        assert_eq!(
+            orb.nbt.get("OrbKeep").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let eye = edit_of([71, 72, 73, 74]);
+        assert_eq!(
+            eye.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:eye_of_ender")
+        );
+        assert!(eye.nbt.get("Item").is_some());
+        assert_eq!(
+            eye.nbt.get("KeepEye").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let rocket = edit_of([81, 82, 83, 84]);
+        assert_eq!(
+            rocket.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:firework_rocket")
+        );
+        assert_eq!(rocket.nbt.get("Life"), Some(&Tag::Int(3)));
+        assert_eq!(rocket.nbt.get("LifeTime"), Some(&Tag::Int(50)));
+        assert_eq!(rocket.nbt.get("Owner"), Some(&Tag::IntArray(vec![91, 92, 93, 94])));
+        assert_eq!(
+            rocket.nbt.get("KeepRocket").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let fangs = edit_of([101, 102, 103, 104]);
+        assert_eq!(fangs.nbt.get("Warmup"), Some(&Tag::Int(14)));
+        assert_eq!(fangs.nbt.get("Owner"), Some(&Tag::IntArray(vec![111, 112, 113, 114])));
+        assert_eq!(
+            fangs.nbt.get("KeepFangs").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let cloud = edit_of([121, 122, 123, 124]);
+        assert_eq!(cloud.nbt.get("Age"), Some(&Tag::Int(40)));
+        assert_eq!(cloud.nbt.get("ReapplicationDelay"), Some(&Tag::Int(7)));
+        assert_eq!(
+            cloud.nbt.get("Potion").and_then(Tag::as_str),
+            Some("minecraft:strong_harming")
+        );
+        assert_eq!(cloud.nbt.get("Owner"), Some(&Tag::IntArray(vec![131, 132, 133, 134])));
+        assert_eq!(
+            cloud.nbt.get("CloudKeep").and_then(Tag::as_str),
+            Some("ok")
+        );
+
+        // Disparition d'un bloc tombant : retrait émis, pas de résurrection.
+        crate::entity::falling_block::clear_falling_blocks();
+        let (edits, removals) = app.java_entity_edits();
+        assert!(removals.iter().any(|remove| remove.uuid == [51, 52, 53, 54]));
+        assert!(!edits.iter().any(|edit| edit.uuid == [51, 52, 53, 54]));
+        assert_eq!(edits.len(), 5);
+        // Rafraîchit la carte brute comme après une sauvegarde en place.
+        for remove in &removals {
+            app.java_entity_raw.remove(&remove.uuid);
+        }
+
+        // Toutes les entités runtime disparues : cinq retraits, aucune édition.
+        crate::entity::xp_orb::clear_xp_orbs();
+        crate::entity::mob::projectile::clear_projectiles();
+        crate::entity::boss::clear_area_effect_clouds();
+        let (edits, removals) = app.java_entity_edits();
+        assert!(edits.is_empty());
+        assert_eq!(removals.len(), 5);
+
+        crate::entity::falling_block::clear_falling_blocks();
+        crate::entity::xp_orb::clear_xp_orbs();
+        crate::entity::mob::projectile::clear_projectiles();
+        crate::entity::boss::clear_area_effect_clouds();
+    }
+
+    /// Block entities typées restantes : balise, conduit, capteurs/hurleur
+    /// sculk, alambic/boîte de shulker avec `Lock`, distributeur à table de
+    /// butin en attente ; les types sans état moteur (comparateur, coffre
+    /// piégé…) restent en NBT brut sans retrait.
+    #[test]
+    fn block_entities_types_etendus_import_export() {
+        use mc_anvil::nbt::Tag;
+
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        crate::container::clear_all_block_entity_meta();
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = test_app();
+        let raw = |id: &str, x: i32, extra: Vec<(String, Tag)>| {
+            let mut entries = vec![
+                ("id".to_string(), Tag::String(format!("minecraft:{id}"))),
+                ("x".to_string(), Tag::Int(x)),
+                ("y".to_string(), Tag::Int(6)),
+                ("z".to_string(), Tag::Int(2)),
+            ];
+            entries.extend(extra);
+            Tag::Compound(entries)
+        };
+        let raws = vec![
+            raw(
+                "beacon",
+                1,
+                vec![
+                    ("Levels".to_string(), Tag::Int(2)),
+                    ("Primary".to_string(), Tag::Int(1)),
+                    ("Secondary".to_string(), Tag::Int(99)),
+                    (
+                        "CustomName".to_string(),
+                        Tag::String("{\"text\":\"Phare\"}".into()),
+                    ),
+                    ("Lock".to_string(), Tag::String("code".into())),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+            raw(
+                "conduit",
+                2,
+                vec![
+                    ("Target".to_string(), Tag::IntArray(vec![1, 2, 3, 4])),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+            raw(
+                "sculk_sensor",
+                3,
+                vec![
+                    ("last_vibration_frequency".to_string(), Tag::Int(9)),
+                    (
+                        "listener".to_string(),
+                        Tag::Compound(vec![("RawListener".to_string(), Tag::Int(5))]),
+                    ),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+            raw(
+                "sculk_shrieker",
+                4,
+                vec![
+                    ("warning_level".to_string(), Tag::Int(2)),
+                    (
+                        "listener".to_string(),
+                        Tag::Compound(vec![("RawListener".to_string(), Tag::Int(6))]),
+                    ),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+            raw(
+                "dispenser",
+                5,
+                vec![
+                    (
+                        "LootTable".to_string(),
+                        Tag::String("minecraft:chests/simple_dungeon".into()),
+                    ),
+                    ("LootTableSeed".to_string(), Tag::Long(42)),
+                    (
+                        "Items".to_string(),
+                        Tag::List {
+                            elem_type: 10,
+                            items: vec![Tag::Compound(vec![
+                                ("Slot".to_string(), Tag::Byte(0)),
+                                ("id".to_string(), Tag::String("minecraft:stone".into())),
+                                ("Count".to_string(), Tag::Byte(3)),
+                            ])],
+                        },
+                    ),
+                    ("Lock".to_string(), Tag::String("disp".into())),
+                    (
+                        "CustomName".to_string(),
+                        Tag::String("{\"text\":\"Distributeur\"}".into()),
+                    ),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+            raw(
+                "shulker_box",
+                6,
+                vec![
+                    (
+                        "Items".to_string(),
+                        Tag::List {
+                            elem_type: 10,
+                            items: vec![Tag::Compound(vec![
+                                ("Slot".to_string(), Tag::Byte(1)),
+                                ("id".to_string(), Tag::String("minecraft:diamond".into())),
+                                ("Count".to_string(), Tag::Byte(1)),
+                            ])],
+                        },
+                    ),
+                    (
+                        "CustomName".to_string(),
+                        Tag::String("{\"text\":\"Boîte\"}".into()),
+                    ),
+                    ("Lock".to_string(), Tag::String("s3cr3t".into())),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+            raw(
+                "comparator",
+                7,
+                vec![
+                    ("OutputSignal".to_string(), Tag::Int(11)),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+            raw(
+                "trapped_chest",
+                8,
+                vec![
+                    (
+                        "Items".to_string(),
+                        Tag::List {
+                            elem_type: 10,
+                            items: vec![Tag::Compound(vec![
+                                ("Slot".to_string(), Tag::Byte(0)),
+                                ("id".to_string(), Tag::String("minecraft:gold_ingot".into())),
+                                ("Count".to_string(), Tag::Byte(2)),
+                            ])],
+                        },
+                    ),
+                    ("Keep".to_string(), Tag::String("ok".into())),
+                ],
+            ),
+        ];
+        let list: Vec<_> = raws
+            .iter()
+            .map(|tag| {
+                let pos = (
+                    tag.get("x").and_then(Tag::as_i32).unwrap(),
+                    tag.get("y").and_then(Tag::as_i32).unwrap(),
+                    tag.get("z").and_then(Tag::as_i32).unwrap(),
+                );
+                crate::world::java_block_entities::parse_block_entity(tag)
+                    .unwrap_or_else(|| panic!("parse BE en {pos:?}"))
+            })
+            .collect();
+        match &list[6].kind {
+            crate::world::java_block_entities::JavaBeKind::Comparator { output_signal } => {
+                assert_eq!(*output_signal, 11)
+            }
+            other => panic!("comparator typé attendu, obtenu {other:?}"),
+        }
+        match &list[7].kind {
+            crate::world::java_block_entities::JavaBeKind::TrappedChest {
+                items,
+                custom_name,
+                lock,
+                ..
+            } => {
+                assert_eq!(items.len(), 1);
+                assert!(custom_name.is_none());
+                assert!(lock.is_none());
+            }
+            other => panic!("trapped_chest typé attendu, obtenu {other:?}"),
+        }
+        app.java_block_entity_raw = raws
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| {
+                (
+                    (
+                        tag.get("x").and_then(Tag::as_i32).unwrap(),
+                        70,
+                        tag.get("z").and_then(Tag::as_i32).unwrap(),
+                    ),
+                    tag.clone(),
+                )
+            })
+            .map(|(pos, tag)| (pos, tag))
+            .collect();
+        // Les positions sont uniques : la map ci-dessus garde chaque entrée.
+        assert_eq!(app.java_block_entity_raw.len(), 8);
+        app.import_java_block_entities(&list);
+
+        match block_entity::get((1, 70, 2)) {
+            Some(BlockEntity::Beacon(state)) => {
+                assert_eq!(state.levels, 2);
+                assert_eq!(state.primary, Some(1));
+                assert_eq!(state.secondary, None, "effet secondaire invalide");
+            }
+            other => panic!("balise attendue, obtenu {other:?}"),
+        }
+        match block_entity::get((2, 70, 2)) {
+            Some(BlockEntity::Conduit(state)) => {
+                assert_eq!(state.destroy_target_uuid, Some([1, 2, 3, 4]))
+            }
+            other => panic!("conduit attendu, obtenu {other:?}"),
+        }
+        match block_entity::get((3, 70, 2)) {
+            Some(BlockEntity::SculkSensor(state)) => assert_eq!(state.last_frequency, 9),
+            other => panic!("capteur sculk attendu, obtenu {other:?}"),
+        }
+        match block_entity::get((4, 70, 2)) {
+            Some(BlockEntity::SculkShrieker(state)) => {
+                assert_eq!(state.warning_level, 2);
+                assert_eq!(state.tracker.warning_level, 2);
+            }
+            other => panic!("hurleur sculk attendu, obtenu {other:?}"),
+        }
+        match block_entity::get((5, 70, 2)) {
+            Some(BlockEntity::Dispenser(state)) => {
+                assert_eq!(
+                    state.loot_table,
+                    crate::minecraft_data::loot::index_of("chests/simple_dungeon")
+                );
+                assert!(
+                    state.slots.iter().all(|s| s.is_empty()),
+                    "LootTable prime sur Items (load Vanilla)"
+                );
+            }
+            other => panic!("distributeur attendu, obtenu {other:?}"),
+        }
+        match block_entity::get((6, 70, 2)) {
+            Some(BlockEntity::ShulkerBox(state)) => {
+                assert_eq!(state.lock.key, "s3cr3t");
+                assert_eq!(state.custom_name.as_deref(), Some("Boîte"));
+                assert_eq!(state.slots[1].count, 1);
+            }
+            other => panic!("boîte de shulker attendue, obtenu {other:?}"),
+        }
+        assert!(block_entity::get((7, 70, 2)).is_none());
+        assert!(block_entity::get((8, 70, 2)).is_none());
+
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.is_empty(), "les BE brutes sans état ne sont pas retirées");
+        let edit_at = |x: i32| {
+            edits
+                .iter()
+                .find(|edit| edit.x == x && edit.z == 2)
+                .unwrap_or_else(|| panic!("édition absente x={x}"))
+        };
+        let beacon = edit_at(1);
+        assert_eq!(beacon.nbt.get("Levels"), Some(&Tag::Int(2)));
+        assert_eq!(beacon.nbt.get("Primary"), Some(&Tag::Int(1)));
+        assert_eq!(
+            beacon.nbt.get("Secondary"),
+            Some(&Tag::Int(0)),
+            "getIdFromNullable(null) = 0 (registre)"
+        );
+        assert_eq!(
+            beacon.nbt.get("CustomName").and_then(Tag::as_str),
+            Some("{\"text\":\"Phare\"}")
+        );
+        assert_eq!(
+            beacon.nbt.get("Lock").and_then(Tag::as_str),
+            Some("code")
+        );
+        assert_eq!(beacon.nbt.get("Keep").and_then(Tag::as_str), Some("ok"));
+        let conduit = edit_at(2);
+        assert_eq!(
+            conduit.nbt.get("Target"),
+            Some(&Tag::IntArray(vec![1, 2, 3, 4]))
+        );
+        let sensor = edit_at(3);
+        assert_eq!(
+            sensor.nbt.get("last_vibration_frequency"),
+            Some(&Tag::Int(9))
+        );
+        assert_eq!(
+            sensor
+                .nbt
+                .get("listener")
+                .and_then(|t| t.get("RawListener"))
+                .and_then(Tag::as_i32),
+            Some(5),
+            "listener brut préservé"
+        );
+        assert_eq!(sensor.nbt.get("Keep").and_then(Tag::as_str), Some("ok"));
+        let shrieker = edit_at(4);
+        assert_eq!(shrieker.nbt.get("warning_level"), Some(&Tag::Int(2)));
+        assert_eq!(
+            shrieker
+                .nbt
+                .get("listener")
+                .and_then(|t| t.get("RawListener"))
+                .and_then(Tag::as_i32),
+            Some(6)
+        );
+        let dispenser = edit_at(5);
+        assert_eq!(
+            dispenser.nbt.get("LootTable").and_then(Tag::as_str),
+            Some("minecraft:chests/simple_dungeon")
+        );
+        assert_eq!(dispenser.nbt.get("LootTableSeed"), Some(&Tag::Long(42)));
+        assert!(
+            dispenser.nbt.get("Items").is_none(),
+            "trySaveLootTable court-circuite Items"
+        );
+        assert_eq!(
+            dispenser.nbt.get("Lock").and_then(Tag::as_str),
+            Some("disp")
+        );
+        assert_eq!(
+            dispenser.nbt.get("Keep").and_then(Tag::as_str),
+            Some("ok")
+        );
+        let shulker = edit_at(6);
+        assert_eq!(shulker.nbt.get("Lock").and_then(Tag::as_str), Some("s3cr3t"));
+        assert_eq!(
+            shulker.nbt.get("CustomName").and_then(Tag::as_str),
+            Some("{\"text\":\"Boîte\"}")
+        );
+        assert_eq!(
+            shulker
+                .nbt
+                .get("Items")
+                .and_then(Tag::as_list)
+                .map(|items| items.len()),
+            Some(1)
+        );
+        assert_eq!(shulker.nbt.get("Keep").and_then(Tag::as_str), Some("ok"));
+
+        // Table tirée côté moteur : Items réécrits, LootTableSeed retiré ;
+        // verrou levé : `Lock` disparaît.
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        block_entity::with_entity_mut((5, 70, 2), |be| {
+            if let BlockEntity::Dispenser(state) = be {
+                state.loot_table = None;
+                state.slots[0] = crate::inventory::ItemStack::new(stone, 5);
+            }
+        });
+        block_entity::with_entity_mut((6, 70, 2), |be| {
+            if let BlockEntity::ShulkerBox(state) = be {
+                state.lock = crate::world::block_entity::shulker_box::LockCode::no_lock();
+            }
+        });
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.is_empty());
+        let dispenser = edits
+            .iter()
+            .find(|edit| edit.x == 5 && edit.z == 2)
+            .expect("distributeur réécrit");
+        assert!(dispenser.nbt.get("LootTable").is_none());
+        assert!(dispenser.nbt.get("LootTableSeed").is_none());
+        let items = dispenser.nbt.get("Items").and_then(Tag::as_list).expect("Items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get("id").and_then(Tag::as_str), Some("minecraft:stone"));
+        assert_eq!(items[0].get("Count"), Some(&Tag::Byte(5)));
+        assert_eq!(
+            dispenser.nbt.get("Lock").and_then(Tag::as_str),
+            Some("disp")
+        );
+        let shulker = edits
+            .iter()
+            .find(|edit| edit.x == 6 && edit.z == 2)
+            .expect("shulker réécrite");
+        assert!(shulker.nbt.get("Lock").is_none(), "NO_LOCK n'écrit pas Lock");
+        assert_eq!(
+            shulker.nbt.get("CustomName").and_then(Tag::as_str),
+            Some("{\"text\":\"Boîte\"}")
+        );
+
+        crate::container::clear_all_block_entity_meta();
         block_entity::clear_registry();
     }
 

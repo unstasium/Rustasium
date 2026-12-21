@@ -188,12 +188,13 @@
 //     `#underwater_bonemeals` = `seagrass` + `#corals` + `#wall_corals`,
 //     réorientation 4× des wall fans, `canSurvive` par type) ;
 //   · **seaux de mobs** : `BucketVariantTag` (axolotl/poisson tropical),
-//     `FromBucket`, `Health`, nom personnalisé et `Age` du têtard ne sont pas
-//     modélisés (`ItemMeta` ne porte pas le tag de la pile,
-//     `Mob` n'a pas de champ `FromBucket`/nom personnalisé ; ses variantes
-//     `variants.axolotl`/`tropical_fish`, `health` et `baby/baby_age`
-//     existent mais ne sont pas alimentés depuis le seau) → variante par
-//     défaut, mob vivant sans état « sorti du seau » ;
+//     `Health`, `Age` et nom personnalisé du seau ne sont pas lisibles depuis
+//     `ItemMeta` (aucun champ de tag brut/bucket dans `ItemMeta`, hors
+//     périmètre `minecraft_data`) ; `Mob` porte désormais `variants.axolotl`/
+//     `tropical_fish`, `health`, `set_age` et `baby`/`baby_age`, mais cette
+//     source NBT manque ; `FromBucket` n'a toujours pas de champ dans `Mob`
+//     (et le nom personnalisé non plus) → variante par défaut, mob vivant
+//     sans état « sorti du seau » ;
 //     `pending_dispenser_spawn_eggs` fait jouer un son d'ambiance par l'app
 //     (comme `EntityType.create` → `Mob.playAmbientSound`, donc conforme au
 //     spawn Vanilla) ;
@@ -5195,9 +5196,14 @@ mod tests {
         data();
         let _guard = super::super::test_lock();
         let mut world = empty_world(6);
-        let pos = (2, 300, 2);
-        let front = (2, 301, 2);
-        world.set_block_world(front.0, front.1 - 1, front.2, BLOCK_STONE);
+        let pos = (1, 300, 2);
+        let front = (2, 300, 2);
+        world.set_block_world(
+            front.0,
+            front.1 - 1,
+            front.2,
+            crate::minecraft_data::id_by_name("farmland").unwrap(),
+        );
         let wheat =
             crate::world::block::state_with(crate::world::chunk::BLOCK_WHEAT, &[("age", "0")])
                 .unwrap();
@@ -5205,7 +5211,7 @@ mod tests {
         let mut be = DispenserState::new(false);
         be.slots[0] =
             ItemStack::new_item(crate::minecraft_data::item_id_u16("bone_meal").unwrap(), 1);
-        place_dispenser(&mut world, pos, "up", false, be);
+        place_dispenser(&mut world, pos, "east", false, be);
 
         let mut dirty = Vec::new();
         assert!(dispense_from(&mut world, pos, &mut dirty));
