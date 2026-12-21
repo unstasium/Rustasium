@@ -217,8 +217,14 @@ pub fn clear_pending_explosion_particles() {
 /// `Explosion.explode` + `finalizeExplosion` (interaction `DESTROY`) : détruit
 /// les blocs, collecte les drops, amorce les TNT en chaîne et calcule les
 /// dégâts des entités **publiées** ([`set_targets`]).
+///
+/// Sans source vive (`Explosion.source = null` → `getIndirectSourceEntity()`
+/// nul) : un TNT détruit par cette explosion naît sans propriétaire. Pour une
+/// source indirecte (creeper, lit, projectile, TNT…), utiliser
+/// [`explode_with_source`] / [`explode_with_decay_source`] /
+/// [`explode_keep_blocks_source`].
 pub fn explode(world: &mut World, center: [f64; 3], radius: f32) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, false)
+    explode_impl(world, center, radius, true, false, None)
 }
 
 /// Variante avec `Explosion.BlockInteraction.DESTROY_WITH_DECAY` (`decay =
@@ -231,13 +237,48 @@ pub fn explode_with_decay(
     radius: f32,
     decay: bool,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, decay)
+    explode_impl(world, center, radius, true, decay, None)
 }
 
 /// Variante `mobGriefing = false` (`Explosion.BlockInteraction.KEEP`) : mêmes
 /// dégâts aux entités et particules, **aucun bloc détruit** ni butin.
 pub fn explode_keep_blocks(world: &mut World, center: [f64; 3], radius: f32) -> ExplosionOutcome {
-    explode_impl(world, center, radius, false, false)
+    explode_impl(world, center, radius, false, false, None)
+}
+
+/// [`explode`] avec la source vive de l'explosion (`Explosion.source`) :
+/// `Explosion.getIndirectSourceEntity()` est propagé aux TNT détruits
+/// (`TntBlock.wasExploded` → `PrimedTnt.owner`). `TntOwner::Player` correspond
+/// à un `Player` source, `TntOwner::Mob(kind)` à un `LivingEntity` source
+/// (creeper, lit actionné par un mob…).
+pub fn explode_with_source(
+    world: &mut World,
+    center: [f64; 3],
+    radius: f32,
+    source: Option<super::tnt::TntOwner>,
+) -> ExplosionOutcome {
+    explode_impl(world, center, radius, true, false, source)
+}
+
+/// [`explode_with_decay`] avec la source vive (`getIndirectSourceEntity`).
+pub fn explode_with_decay_source(
+    world: &mut World,
+    center: [f64; 3],
+    radius: f32,
+    decay: bool,
+    source: Option<super::tnt::TntOwner>,
+) -> ExplosionOutcome {
+    explode_impl(world, center, radius, true, decay, source)
+}
+
+/// [`explode_keep_blocks`] avec la source vive (`getIndirectSourceEntity`).
+pub fn explode_keep_blocks_source(
+    world: &mut World,
+    center: [f64; 3],
+    radius: f32,
+    source: Option<super::tnt::TntOwner>,
+) -> ExplosionOutcome {
+    explode_impl(world, center, radius, false, false, source)
 }
 
 fn explode_impl(
@@ -246,6 +287,7 @@ fn explode_impl(
     radius: f32,
     destroy_blocks: bool,
     decay: bool,
+    source: Option<super::tnt::TntOwner>,
 ) -> ExplosionOutcome {
     let mut rng = world.random_tick_rng;
     let mut to_blow = if destroy_blocks {
@@ -283,7 +325,17 @@ fn explode_impl(
         // `TntBlock.dropFromExplosion` = false + `wasExploded` : un TNT détruit
         // s'amorce avec un fuse court (chaîne), avant la mise à l'air.
         let drops_ok = if super::tnt::is_tnt_block(block) {
-            super::tnt::prime_at(world, pos, super::tnt::TntTrigger::Explosion);
+            // `TntBlock.wasExploded(level, pos, this)` :
+            // `new PrimedTnt(..., explosion.getIndirectSourceEntity())`.
+            // `Explosion.getIndirectSourceEntity` se réduit ici à `source`
+            // (le TNT explosé transmet déjà `self.owner` via
+            // `explode_with_decay_source`, un projectile transmet son tireur).
+            super::tnt::prime_at_by(
+                world,
+                pos,
+                super::tnt::TntTrigger::Explosion,
+                source,
+            );
             false
         } else {
             true

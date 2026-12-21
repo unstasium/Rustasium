@@ -91,22 +91,50 @@
 //     porté et propagé ici, mais `super::explosion` ne transmet pas la source
 //     (`Explosion.getIndirectSourceEntity`) aux dégâts publiés — l'app lit
 //     `owner` (câblage ci-dessus) ;
-//   · propriétaire des TNT amorcés par une explosion **non** amorcée par un
-//     TNT (creeper, lit…) : non modélisé côté `super::explosion`, ces TNT-là
-//     naissent sans propriétaire (`None`) ; les chaînes d'un TNT amorcé par un
-//     joueur **héritent** du propriétaire (porté ici) ;
-//   · `TntBlock.explode` émet aussi `GameEvent.PRIME_FUSE` (et le distributeur
-//     `GameEvent.ENTITY_PLACE`) : non émis par le module — l'app émet déjà
-//     `PrimeFuse` pour le briquet (`app/gameplay.rs`) ;
-//   · `updateInWaterStateAndDoWaterCurrentPushing` : `wasTouchingWater`,
-//     `resetFallDistance`, `clearFire` et `doWaterSplashEffect` (sons
-//     d'éclaboussure, particules BUBBLE/SPLASH) non portés — seule la poussée
-//     par les courants d'eau/lave l'est ;
-//   · `PrimedTnt` : sauvegarde NBT (`Fuse`), `isNoGravity`/`noPhysics`,
-//     `isPickable` (clic/dégâts directs), `getEyeHeight` et
-//     `TntBlock.onProjectileHit` (projet enflammé) non portés ;
+//   · propriétaire des TNT amorcés par une explosion **non-TNT** (creeper,
+//     lit, projectile…) : `super::explosion` porte les variantes
+//     [`explode_with_source`](super::explosion::explode_with_source) /
+//     [`explode_with_decay_source`](super::explosion::explode_with_decay_source) /
+//     [`explode_keep_blocks_source`](super::explosion::explode_keep_blocks_source)
+//     (`Explosion.source` → `getIndirectSourceEntity`), mais les appels de
+//     l'app (`app/mobs.rs`, `app/gameplay.rs` — hors périmètre) utilisent
+//     encore les variantes sans source : les TNT détruit par un creeper/un lit
+//     naissent `owner = None` tant qu'ils ne passent pas la source
+//     (`Some(TntOwner::Mob(mob.kind))` / `Some(TntOwner::Player)` pour le
+//     joueur). Les chaînes d'un TNT amorcé par un joueur **héritent** du
+//     propriétaire (`PrimedTnt::tick` passe `self.owner` à
+//     `explode_with_decay_source`) ;
+//   · `GameEvent.PRIME_FUSE` : émis par [`prime_at_by`]/[`prime_unchecked_by`]
+//     pour les chemins `TntBlock.explode` (redstone, feu, casse joueur,
+//     projectile, `onPlace`) avec le propriétaire comme entité source ;
+//     `FlintAndSteel` est laissé à l'app (`app/gameplay.rs` émet déjà
+//     `PrimeFuse` pour le briquet), `Explosion` (`wasExploded`) et
+//     `Dispenser` n'en émettent pas comme Vanilla. Le distributeur émet
+//     `GameEvent.ENTITY_PLACE` dans `dispenser.rs` ;
+//   · `Entity.updateInWaterStateAndDoWaterCurrentPushing` : la poussée par les
+//     courants d'eau/lave est portée (`physics::fluid::do_fluid_pushing`, qui
+//     renvoie `touching`/`height`). `wasTouchingWater` n'influence ni le tick
+//     ni le rendu de `PrimedTnt` ; `resetFallDistance` n'a pas de champ (le
+//     TNT n'utilise pas `fallDistance`) ; `clearFire` n'a pas d'état (le TNT
+//     n'a pas de ticks de feu : `PrimedTnt.tick` n'appelle pas `baseTick`) ;
+//     `doWaterSplashEffect` n'est appelé par Vanilla que si
+//     `!wasTouchingWater && !firstTick`, or `PrimedTnt.tick` ne passe jamais
+//     par `Entity.baseTick` qui seul remet `firstTick` à faux : `firstTick`
+//     reste vrai pour un TNT, donc Vanilla ne joue jamais l'éclaboussure ;
+//   · `PrimedTnt` : sauvegarde NBT (`Fuse`/`NoGravity`) : le moteur ne
+//     persiste aucune entité `PrimedTnt` (registre de module), donc pas de
+//     sérialisation NBT de `PrimedTnt` ; `isNoGravity` est toujours faux (pas
+//     de champ) ; `noPhysics` non modélisé ; [`PrimedTnt::is_pickable`] et
+//     [`PrimedTnt::eye_height`] (`getEyeHeight` = 0.15) sont exposés pour le
+//     raycast/rendu ;
+//   · `TntBlock.onProjectileHit` (projectile enflammé) : logique pure portée
+//     par [`on_projectile_hit`] ; le hook `Projectile.onHitBlock` de
+//     `entity/projectile.rs` (hors périmètre) ne l'appelle pas encore ;
 //   · `TntBlock.onPlace` (TNT posé sur une case déjà sous signal → amorçage
-//     immédiat) non porté (module redstone) ;
+//     immédiat) : logique pure portée par [`on_place`] (même contrôle
+//     `hasNeighborSignal` que `redstone::dispense::tnt_neighbor_update`), mais
+//     le point de pose `app/gameplay.rs::place_block` (hors périmètre) ne
+//     l'appelle pas encore ;
 //   · **sons en double potentiels** : `app/gameplay.rs` (briquet) et
 //     `block_entity/dispenser.rs` (distributeur) jouent déjà `entity.tnt.primed`
 //     — à retirer quand [`take_pending_fx`] est consommé (le son y est publié à
@@ -132,6 +160,8 @@ pub const TNT_WIDTH: f32 = 0.98;
 pub const TNT_HEIGHT: f32 = 0.98;
 /// Décalage vertical du centre de l'explosion (`getY(0.0625)`).
 pub const TNT_EXPLOSION_OFFSET: f32 = 0.0625;
+/// `PrimedTnt.getEyeHeight` (1.20.1 : `0.15F`).
+pub const TNT_EYE_HEIGHT: f32 = 0.15;
 
 /// Id Prismarine de `minecraft:tnt` (`None` si les données ne sont pas
 /// chargées — aucun repli numérique inventé).
@@ -159,8 +189,11 @@ pub enum TntTrigger {
     /// Cassé par un joueur alors que `unstable=true`
     /// (`TntBlock.playerWillDestroy`).
     PlayerBreak,
-    /// Un autre TNT a explosé (`TntBlock.wasExploded` : fuse 10..29).
+    /// Un autre TNT (ou une explosion) a explosé (`TntBlock.wasExploded` :
+    /// fuse 10..29).
     Explosion,
+    /// Projectile enflammé (`TntBlock.onProjectileHit` : fuse 80).
+    Projectile,
 }
 
 impl TntTrigger {
@@ -224,6 +257,23 @@ impl PrimedTnt {
             TNT_WIDTH,
             TNT_HEIGHT,
         )
+    }
+
+    /// `PrimedTnt.getEyeHeight` (`0.15F`).
+    pub fn eye_height(&self) -> f32 {
+        TNT_EYE_HEIGHT
+    }
+
+    /// `PrimedTnt.isPickable` = `!isRemoved()` : un TNT du registre est vivant
+    /// tant que sa fuse n'est pas échue (`tick_all` retire les `fuse <= 0`).
+    pub fn is_pickable(&self) -> bool {
+        self.fuse > 0
+    }
+
+    /// `Entity.isNoGravity` : faux par défaut (`NoGravity` n'est pas
+    /// persisté/modélisé sur `PrimedTnt` dans le moteur).
+    pub fn is_no_gravity(&self) -> bool {
+        false
     }
 
     /// `TntRenderer` : bloc blanc clignotant quand `fuse / 5 % 2 == 0`.
@@ -291,18 +341,18 @@ impl PrimedTnt {
                 self.position.z as f64,
             ];
             // `TntBlock.wasExploded` : chaque TNT détruit par l'explosion est
-            // amorcé avec le propriétaire de l'explosion
-            // (`Explosion.getIndirectSourceEntity` = `owner` du TNT qui explose).
-            let before = PRIMED.with(|slot| slot.borrow().len());
+            // amorcé avec `Explosion.getIndirectSourceEntity()` = `owner` du
+            // `PrimedTnt` source (`Explosion.source instanceof PrimedTnt` →
+            // `getOwner()`), d'où la propagation par `explode_with_decay_source`.
             let decay = world.tnt_explosion_drop_decay;
-            let outcome =
-                super::explosion::explode_with_decay(world, center, TNT_RADIUS, decay);
+            let outcome = super::explosion::explode_with_decay_source(
+                world,
+                center,
+                TNT_RADIUS,
+                decay,
+                self.owner,
+            );
             dirty.extend(outcome.dirty);
-            PRIMED.with(|slot| {
-                for chained in slot.borrow_mut().iter_mut().skip(before) {
-                    chained.owner = self.owner;
-                }
-            });
         } else {
             // `updateInWaterStateAndDoFluidPushing` : poussée des courants
             // d'eau (0.014) et de lave (0.0023333, 0.007 en dimension
@@ -425,6 +475,34 @@ pub fn prime_unchecked_by(
             })
         });
     }
+    // `TntBlock.explode(level, pos, owner)` : `level.gameEvent(owner,
+    // GameEvent.PRIME_FUSE, pos)` (centre du bloc). `wasExploded` n'émet rien ;
+    // le distributeur passe par `DispenseItemBehavior` (ENTITY_PLACE, émis
+    // dans `dispenser.rs`) ; le briquet joueur est émis par l'app.
+    if !matches!(
+        trigger,
+        TntTrigger::Explosion | TntTrigger::Dispenser | TntTrigger::FlintAndSteel
+    ) {
+        let mut context =
+            crate::world::game_event::GameEventContext::new(false, None);
+        if let Some(owner) = owner {
+            let (kind, is_player) = match owner {
+                TntOwner::Player => (Some("player"), true),
+                TntOwner::Mob(mob) => (Some(mob.path()), false),
+            };
+            context = context.with_entity(
+                crate::world::game_event::GameEventEntity::living(
+                    kind, is_player, true, 0,
+                ),
+            );
+        }
+        crate::world::game_event::emit(
+            world,
+            crate::world::game_event::GameEvent::PrimeFuse,
+            [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+            context,
+        );
+    }
     PRIMED.with(|slot| {
         slot.borrow_mut().push(PrimedTnt {
             position,
@@ -461,6 +539,85 @@ pub fn player_will_destroy(world: &mut World, pos: Pos, creative: bool) -> bool 
         return false;
     }
     prime_at(world, pos, TntTrigger::PlayerBreak)
+}
+
+/// Adaptateur lecture seule pour `hasNeighborSignal(pos)` (`Level` →
+/// `SignalGetter`), comme [`super::skull::has_neighbor_signal`].
+struct SignalView<'a>(&'a World);
+
+impl crate::redstone::RedstoneWorld for SignalView<'_> {
+    fn get_state(&self, pos: Pos) -> u16 {
+        self.0.get_state_world(pos.0, pos.1, pos.2)
+    }
+    fn set_state(&mut self, _pos: Pos, _state: u16) -> bool {
+        false
+    }
+    fn block_id(&self, state: u16) -> u16 {
+        crate::world::block::block_of_state(state)
+    }
+    fn schedule_tick(&mut self, _pos: Pos, _delay: u8) {}
+}
+
+/// `Level.hasNeighborSignal(pos)`.
+fn has_neighbor_signal(world: &World, pos: Pos) -> bool {
+    crate::redstone::power_at(&SignalView(world), pos) > 0
+}
+
+/// `TntBlock.onPlace(state, level, pos, oldState, movedByPiston)` :
+/// si le bloc précédent n'était pas déjà du TNT (`!oldState.is(state.getBlock())`)
+/// et que la position est sous signal voisin, le TNT s'amorce
+/// (`TntBlock.explode(level, pos)` sans propriétaire) et le bloc est retiré
+/// (`removeBlock(pos, false)`, sans drop -> mise à l'air directe, sans repasser
+/// par `edit_world` qui ré-amorcerait une mise à l'air de TNT).
+///
+/// Retourne `true` si un TNT a été amorcé. Appelé par le point de pose après
+/// l'écriture de l'état du bloc (câblage `ui`/`app` hors périmètre).
+pub fn on_place(world: &mut World, pos: Pos, old_block: u16) -> bool {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = crate::world::block::block_of_state(state);
+    if !is_tnt_block(block) || old_block == block {
+        return false;
+    }
+    if !has_neighbor_signal(world, pos) {
+        return false;
+    }
+    if prime_at(world, pos, TntTrigger::Redstone) {
+        world.set_state_world(pos.0, pos.1, pos.2, crate::world::chunk::BLOCK_AIR);
+        return true;
+    }
+    false
+}
+
+/// `TntBlock.onProjectileHit(level, state, hit, projectile)` :
+/// `if (!level.isClientSide)` : si le projectile est **enflammé**
+/// (`projectile.isOnFire()`) et peut interagir avec le bloc
+/// (`projectile.mayInteract(level, blockpos)`), le TNT s'amorce avec le
+/// propriétaire du projectile s'il est vivant (`entity instanceof LivingEntity`)
+/// et le bloc est retiré (`removeBlock(blockpos, false)`).
+///
+/// `owner` est le `TntOwner` du tireur du projectile (`None` pour un
+/// projectile sans propriétaire ou non vivant) ; `may_interact` reproduit
+/// `Projectile.mayInteract` (joueur hors aventure, etc.). Retourne `true` si
+/// le TNT a été amorcé.
+pub fn on_projectile_hit(
+    world: &mut World,
+    pos: Pos,
+    owner: Option<TntOwner>,
+    is_on_fire: bool,
+    may_interact: bool,
+) -> bool {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if !is_tnt_block(crate::world::block::block_of_state(state)) {
+        return false;
+    }
+    if !is_on_fire || !may_interact {
+        return false;
+    }
+    if prime_at_by(world, pos, TntTrigger::Projectile, owner) {
+        world.set_state_world(pos.0, pos.1, pos.2, crate::world::chunk::BLOCK_AIR);
+        return true;
+    }
+    false
 }
 
 /// Un pas de 20 Hz pour tous les TNT amorcés (`PrimedTnt.tick`), explosions et
@@ -548,6 +705,17 @@ mod tests {
             !prime_at(&mut world, (8, 299, 8), TntTrigger::Redstone),
             "pierre : refusé"
         );
+        // `TntBlock.explode` : `gameEvent(owner, GameEvent.PRIME_FUSE, pos)`.
+        assert!(
+            world.vibration_log.iter().any(|(_, event, pos)| {
+                *event == crate::world::game_event::GameEvent::PrimeFuse
+                    && pos[0] == 8.5
+                    && pos[1] == 300.5
+                    && pos[2] == 8.5
+            }),
+            "PRIME_FUSE émis au centre du bloc : {:?}",
+            world.vibration_log
+        );
         clear_primed();
     }
 
@@ -566,6 +734,14 @@ mod tests {
             (10..=29).contains(&tnt.fuse),
             "fuse de chaîne : {}",
             tnt.fuse
+        );
+        // `TntBlock.wasExploded` est muet : aucun `PRIME_FUSE`.
+        assert!(
+            !world
+                .vibration_log
+                .iter()
+                .any(|(_, event, _)| *event == crate::world::game_event::GameEvent::PrimeFuse),
+            "wasExploded n'émet pas PRIME_FUSE"
         );
         clear_primed();
     }
@@ -886,5 +1062,165 @@ mod tests {
         );
         clear_primed();
         clear_pending_fx();
+    }
+
+    /// `Explosion.getIndirectSourceEntity` pour une explosion **non-TNT** :
+    /// `explode_with_decay_source` (creeper, lit…) transmet `source` aux TNT
+    /// détruits (`TntBlock.wasExploded` → `PrimedTnt.owner`), tandis que la
+    /// variante sans source laisse `owner = None`.
+    #[test]
+    fn explosion_source_propagates_owner_to_primed_tnt() {
+        data();
+        let _guard = test_lock();
+        clear_primed();
+        clear_pending_fx();
+        let tnt = tnt_block_id().unwrap();
+        // TNT au sol à 1 bloc du centre (rayon 4) : détruit par l'explosion.
+        let mut world = flat_world(20);
+        world.set_block_world(9, 300, 8, tnt);
+        let source = Some(TntOwner::Mob(MobKind::Creeper));
+        super::super::explosion::explode_with_decay_source(
+            &mut world,
+            [8.5, 300.5, 8.5],
+            4.0,
+            true,
+            source,
+        );
+        let list = take_primed();
+        assert!(!list.is_empty(), "le TNT proche est amorcé en chaîne");
+        assert!(
+            list.iter().all(|primed| primed.owner == source),
+            "tous les TNT détruits héritent de la source indirecte : {list:?}"
+        );
+        assert_eq!(world.get_block_world(9, 300, 8), crate::world::chunk::BLOCK_AIR);
+
+        // Sans source : `owner = None`.
+        clear_primed();
+        let mut world = flat_world(21);
+        world.set_block_world(9, 300, 8, tnt);
+        super::super::explosion::explode_with_decay(
+            &mut world,
+            [8.5, 300.5, 8.5],
+            4.0,
+            true,
+        );
+        let list = take_primed();
+        assert!(!list.is_empty());
+        assert!(list.iter().all(|primed| primed.owner.is_none()));
+        clear_primed();
+        clear_pending_fx();
+    }
+
+    /// `TntBlock.onPlace` : poser un TNT sur une case sous signal l'amorce
+    /// immédiatement et retire le bloc ; sans signal ou si l'ancien bloc était
+    /// déjà du TNT (`!oldState.is(block)`), rien.
+    #[test]
+    fn on_place_primes_tnt_under_signal_only() {
+        data();
+        let _guard = test_lock();
+        clear_primed();
+        clear_pending_fx();
+        let _ = crate::redstone::install_block_registry(
+            crate::minecraft_data::id_by_name,
+            crate::minecraft_data::block_name,
+        );
+        let _ = crate::redstone::install_state_accessors(
+            crate::world::block::property,
+            crate::world::block::state_with_over,
+            crate::world::block::default_state,
+        );
+        let tnt = tnt_block_id().unwrap();
+        let source = crate::minecraft_data::id_by_name("redstone_block")
+            .expect("redstone_block");
+        let mut world = flat_world(22);
+        // TNT posé à côté d'un bloc de redstone : `hasNeighborSignal` vrai.
+        world.set_block_world(9, 300, 8, source);
+        world.set_block_world(8, 300, 8, tnt);
+        assert!(
+            on_place(&mut world, (8, 300, 8), crate::world::chunk::BLOCK_AIR),
+            "signal voisin → amorçage"
+        );
+        assert_eq!(world.get_block_world(8, 300, 8), crate::world::chunk::BLOCK_AIR);
+        let list = take_primed();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].fuse, TNT_FUSE);
+        assert_eq!(list[0].owner, None, "`TntBlock.explode(level, pos)` sans owner");
+        assert_eq!(
+            take_pending_fx(),
+            vec![TntFx::Primed { pos: [8.5, 300.0, 8.5] }]
+        );
+
+        // Sans signal : pas d'amorçage.
+        clear_primed();
+        let mut world = flat_world(23);
+        world.set_block_world(8, 300, 8, tnt);
+        assert!(!on_place(&mut world, (8, 300, 8), crate::world::chunk::BLOCK_AIR));
+        assert_eq!(world.get_block_world(8, 300, 8), tnt);
+        assert!(take_primed().is_empty());
+
+        // Ancien état déjà TNT (`oldState.is(block)`) : pas de ré-amorçage.
+        let mut world = flat_world(24);
+        world.set_block_world(9, 300, 8, source);
+        world.set_block_world(8, 300, 8, tnt);
+        assert!(!on_place(&mut world, (8, 300, 8), tnt));
+        assert_eq!(world.get_block_world(8, 300, 8), tnt);
+        assert!(take_primed().is_empty());
+        clear_primed();
+        clear_pending_fx();
+    }
+
+    /// `TntBlock.onProjectileHit` : projectile enflammé + `mayInteract` →
+    /// amorçage (propriétaire du projectile) et retrait ; projectile éteint ou
+    /// interaction refusée → TNT intact.
+    #[test]
+    fn on_projectile_hit_requires_fire_and_interaction() {
+        data();
+        let _guard = test_lock();
+        clear_primed();
+        clear_pending_fx();
+        let tnt = tnt_block_id().unwrap();
+        let owner = Some(TntOwner::Player);
+
+        let mut world = flat_world(25);
+        world.set_block_world(8, 300, 8, tnt);
+        assert!(!on_projectile_hit(&mut world, (8, 300, 8), owner, false, true));
+        assert!(!on_projectile_hit(&mut world, (8, 300, 8), owner, true, false));
+        assert_eq!(world.get_block_world(8, 300, 8), tnt, "TNT intact");
+        assert!(take_primed().is_empty());
+
+        assert!(on_projectile_hit(&mut world, (8, 300, 8), owner, true, true));
+        assert_eq!(world.get_block_world(8, 300, 8), crate::world::chunk::BLOCK_AIR);
+        let primed = take_primed();
+        assert_eq!(primed.len(), 1);
+        assert_eq!(primed[0].owner, owner);
+        assert_eq!(primed[0].fuse, TNT_FUSE);
+        assert_eq!(
+            take_pending_fx(),
+            vec![TntFx::Primed { pos: [8.5, 300.0, 8.5] }]
+        );
+        // Bloc non-TNT : refusé.
+        assert!(!on_projectile_hit(&mut world, (8, 300, 8), owner, true, true));
+        clear_primed();
+        clear_pending_fx();
+    }
+
+    /// Constantes et prédicats `PrimedTnt` : `getEyeHeight` 0.15, `isPickable`
+    /// (`!isRemoved` = encore vivant), `isNoGravity` faux par défaut.
+    #[test]
+    fn primed_tnt_eye_height_pickable_and_gravity() {
+        let tnt = PrimedTnt {
+            position: Vector3::new(0.0, 0.0, 0.0),
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            fuse: 5,
+            on_ground: false,
+            owner: None,
+        };
+        assert_eq!(tnt.eye_height(), 0.15);
+        assert_eq!(TNT_EYE_HEIGHT, 0.15);
+        assert!(tnt.is_pickable());
+        assert!(!tnt.is_no_gravity());
+        let mut removed = tnt;
+        removed.fuse = 0;
+        assert!(!removed.is_pickable(), "fuse échue = entité retirée");
     }
 }

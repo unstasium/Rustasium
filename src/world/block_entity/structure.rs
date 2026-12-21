@@ -451,13 +451,14 @@ impl StructureState {
             block_pos.2 + self.pos.2,
         );
         let ignore = crate::minecraft_data::id_by_name("structure_void").unwrap_or(0);
-        let template = StructureTemplate::from_world(
+        let mut template = StructureTemplate::from_world(
             world,
             start,
             self.size,
             !self.ignore_entities,
             ignore,
         );
+        capture_double_chest_nbt(world, start, &mut template);
         let path = Self::save_path(world_dir, &self.name)?;
         template.save(&path, &self.author)?;
         Ok(path)
@@ -749,16 +750,20 @@ impl StructureState {
 //   · les champs Anvil des conteneurs, générateurs, balises, conduits,
 //     bannières et capteurs sculk (mêmes noms que `java_import`).
 //
-// Écart documenté : un **coffre double** n'a pas de NBT fidèle possible depuis
-// l'état moteur (une seule entrée de 54 slots au lieu des deux block entities
-// Java de 27 slots). Il est donc omis du template plutôt que reconstruit de
-// façon inventée ; le coffre simple est capturé normalement.
-// De même, les block entities Java **non modélisées** par le moteur (coffre de
-// shulker, tête, etc.) n'ont pas d'état dans le
-// registre : elles ne peuvent pas être capturées. Enfin un générateur porte
-// `SpawnData` (`entity.id`) et `SpawnPotentials` (liste pondérée
-// `{data, weight}`) ; les `custom_spawn_rules` et les autres champs des
-// `SpawnData` ne sont pas modélisés.
+// **Coffre double** : Vanilla capture **deux** `ChestBlockEntity` de 27 slots
+// (`saveWithId` par position) ; le moteur fusionne la paire en un seul
+// `ChestState` de 54 slots à la position canonique (ouest). `save_structure_at`
+// répartit donc l'état fusionné en deux compounds `minecraft:chest` fidèles
+// (27 slots chacun, décalés de 0..27 à l'ouest et 27..54 à l'est, métadonnées
+// d'items et `Lock`/nom inclus) ; au chargement, chaque moitié redevient un
+// `ChestState::single()` à sa position, que `take_chest` fusionne à l'ouverture
+// comme deux `ChestBlockEntity` Vanilla. Un coffre simple reste capturé par
+// [`block_entity_to_nbt`]. Écart mineur : si le couple n'a aucun état au
+// registre (coffre double de structure jamais ouvert, sans table de butin
+// matérialisée), aucune des deux moitiés n'a de NBT à capturer.
+// Enfin un générateur porte `SpawnData` (`entity.id`) et `SpawnPotentials`
+// (liste pondérée `{data, weight}`) ; les `custom_spawn_rules` et les autres
+// champs des `SpawnData` ne sont pas modélisés.
 
 /// Convertit un tag NBT `mc-anvil` en tag du lecteur de structures
 /// (`world::gen::nbt::Tag`, listes sans type d'élément).
@@ -848,14 +853,27 @@ fn stack_name(stack: &ItemStack) -> Option<&'static str> {
 /// préservés), met à jour `id`/`Count`/`Slot`/`Damage` et les métadonnées
 /// connues (`ItemMeta::write_to_nbt`).
 fn stack_to_nbt(pos: Pos, slot: usize, stack: &ItemStack) -> Option<AnvilTag> {
+    stack_to_nbt_at(pos, slot, slot, stack)
+}
+
+/// Variante avec décalage : métadonnées lues au slot `source_slot` de `pos`
+/// (ex. moitié est d'un coffre double : slots 27..54 du `ChestState`
+/// canonique), champ NBT `Slot` écrit avec `written_slot` (0..27 local à la
+/// moitié, comme deux `ChestBlockEntity` Java).
+fn stack_to_nbt_at(
+    pos: Pos,
+    source_slot: usize,
+    written_slot: usize,
+    stack: &ItemStack,
+) -> Option<AnvilTag> {
     let name = stack_name(stack)?;
-    let mut tag = super::raw_item_meta_at(pos, slot)
+    let mut tag = super::raw_item_meta_at(pos, source_slot)
         .filter(|tag| tag.as_compound().is_some())
         .unwrap_or_else(|| AnvilTag::Compound(Vec::new()));
     tag.set("id", AnvilTag::String(format!("minecraft:{name}")));
     tag.set("Count", AnvilTag::Byte(stack.count.min(127) as i8));
-    tag.set("Slot", AnvilTag::Byte(slot as i8));
-    let damage = super::item_meta_at(pos, slot)
+    tag.set("Slot", AnvilTag::Byte(written_slot as i8));
+    let damage = super::item_meta_at(pos, source_slot)
         .map(|meta| meta.damage)
         .unwrap_or(stack.damage as i32);
     if damage != 0 {
@@ -863,7 +881,7 @@ fn stack_to_nbt(pos: Pos, slot: usize, stack: &ItemStack) -> Option<AnvilTag> {
     } else {
         tag.remove("Damage");
     }
-    if let Some(meta) = super::item_meta_at(pos, slot) {
+    if let Some(meta) = super::item_meta_at(pos, source_slot) {
         meta.write_to_nbt(&mut tag);
     }
     Some(tag)
@@ -878,6 +896,92 @@ fn items_to_nbt(pos: Pos, slots: &[ItemStack]) -> AnvilTag {
             .enumerate()
             .filter_map(|(slot, stack)| stack_to_nbt(pos, slot, stack))
             .collect(),
+    }
+}
+
+/// Liste `Items` d'une moitié de coffre double : `slots` sont les 27 piles de
+/// la moitié, leurs métadonnées brutes vivent à `meta_pos` aux indices
+/// `offset..offset+27`, et le NBT `Slot` est réécrit localement 0..27.
+fn items_to_nbt_offset(
+    meta_pos: Pos,
+    offset: usize,
+    slots: &[ItemStack],
+) -> AnvilTag {
+    AnvilTag::List {
+        elem_type: 10,
+        items: slots
+            .iter()
+            .enumerate()
+            .filter_map(|(local, stack)| {
+                stack_to_nbt_at(meta_pos, offset + local, local, stack)
+            })
+            .collect(),
+    }
+}
+
+/// `saveWithId` d'une moitié de coffre double (`minecraft:chest`, 27 slots).
+/// `meta_pos` est la clé canonique du `ChestState` fusionné (métadonnées 54
+/// slots) ; `offset` = 0 pour la moitié ouest, 27 pour l'est. `LootTable` /
+/// `LootTableSeed` ne sont écrits que sur la moitié ouest pour ne pas doubler
+/// le tirage (un coffre de structure à table de butin porte un seul tirage
+/// pour les 54 slots).
+fn chest_half_to_nbt(
+    pos: Pos,
+    meta_pos: Pos,
+    state: &super::ChestState,
+    offset: usize,
+) -> AnvilTag {
+    let mut tag = block_entity_base("minecraft:chest", pos);
+    if offset == 0 {
+        if let Some((key, value)) = loot_table_tag(state.loot_table) {
+            tag.set(key, value);
+        }
+    }
+    let end = (offset + super::CHEST_SLOTS).min(state.slots.len());
+    tag.set(
+        "Items",
+        items_to_nbt_offset(meta_pos, offset, &state.slots[offset..end]),
+    );
+    tag
+}
+
+/// Remplace le `nbt` des deux moitiés d'un coffre double dans la palette d'un
+/// template capturé (`StructureTemplate.fillFromWorld` n'a qu'une clé de
+/// registre canonique et un seul état fusionné 54 slots).
+fn capture_double_chest_nbt(
+    world: &crate::world::world::World,
+    start: (i32, i32, i32),
+    template: &mut StructureTemplate,
+) {
+    let Some(palette) = template.palettes.first_mut() else {
+        return;
+    };
+    for info in palette.iter_mut() {
+        let x = start.0 + info.pos.0;
+        let y = start.1 + info.pos.1;
+        let z = start.2 + info.pos.2;
+        let block = crate::world::block::block_of_state(info.state);
+        if !super::chest::is_chest_block(block) {
+            continue;
+        }
+        let pos = (x, y, z);
+        let partner = super::chest::find_partner(pos, |nx, ny, nz| {
+            world.get_block_world(nx, ny, nz)
+        });
+        let Some(partner) = partner else {
+            continue;
+        };
+        let canonical = super::chest::canonical_pos(pos, Some(partner));
+        let Some(BlockEntity::Chest(state)) = super::get(canonical) else {
+            continue;
+        };
+        if !state.double {
+            continue;
+        }
+        let west = pos.0 <= partner.0;
+        let offset = if west { 0 } else { super::CHEST_SLOTS };
+        let tag = chest_half_to_nbt(pos, canonical, &state, offset);
+        info.nbt = Some(anvil_to_gen(&tag));
     }
 }
 
@@ -920,24 +1024,33 @@ fn block_entity_base(id: &str, pos: Pos) -> AnvilTag {
 /// `BlockEntity.saveWithId()` d'un block entity moteur, pour un template.
 ///
 /// `block_id` est le bloc du monde à `pos` (il choisit `furnace`/`smoker`/
-/// `blast_furnace`, `campfire`/`soul_campfire`, capteur calibré). `None` si le
-/// type n'a pas de NBT fidèle (coffre double) ou si la pile d'items n'est pas
-/// identifiable.
+/// `blast_furnace`, `campfire`/`soul_campfire`, capteur calibré). `None` si la
+/// pile d'items n'est pas identifiable. Pour un coffre double, seul l'état
+/// canonique (ouest, 27 slots) est sérialisé ici ; le template complet est
+/// capturé par [`save_structure_at`] (deux moitiés).
 pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<AnvilTag> {
     let block = crate::minecraft_data::block_name(block_id);
     let mut tag = match be {
         BlockEntity::Chest(state) => {
-            if state.double {
-                return None;
-            }
+            // `pos` est la clé canonique (ouest) : pour un double coffre on
+            // émet la moitié ouest (27 slots) ; `save_structure_at` remplit en
+            // plus la moitié est à sa position dans le template (voir
+            // [`capture_double_chest_nbt`]).
             let mut tag = block_entity_base("minecraft:chest", pos);
             if let Some((key, value)) = loot_table_tag(state.loot_table) {
                 tag.set(key, value);
             }
-            tag.set(
-                "Items",
-                items_to_nbt(pos, &state.slots[..super::CHEST_SLOTS]),
-            );
+            if state.double {
+                tag.set(
+                    "Items",
+                    items_to_nbt_offset(pos, 0, &state.slots[..super::CHEST_SLOTS]),
+                );
+            } else {
+                tag.set(
+                    "Items",
+                    items_to_nbt(pos, &state.slots[..super::CHEST_SLOTS]),
+                );
+            }
             tag
         }
         BlockEntity::Barrel(state) => {
@@ -1212,6 +1325,8 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
         // `Items`) si une table est en attente, sinon `Items` + `CustomName`.
         BlockEntity::ShulkerBox(state) => {
             let mut tag = block_entity_base("minecraft:shulker_box", pos);
+            // `BaseContainerBlockEntity.saveAdditional` : `Lock` d'abord.
+            state.lock.add_to_anvil(&mut tag);
             if let Some((key, value)) = loot_table_tag(state.loot_table) {
                 tag.set(key, value);
             } else {
@@ -1521,6 +1636,7 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
             state.custom_name = tag.get("CustomName").and_then(|t| t.as_str()).map(|raw| {
                 crate::minecraft_data::component_plain_text(raw)
             });
+            state.lock = super::shulker_box::LockCode::from_anvil(tag);
             BlockEntity::ShulkerBox(state)
         }
         "minecraft:brushable_block" => {
@@ -2318,4 +2434,118 @@ mod tests {
         crate::world::block_entity::forget(pos);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Coffre double : la capture écrit **deux** compounds `minecraft:chest`
+    /// (27 slots chacun, ouest 0..27 → moitié ouest, 27..54 → moitié est avec
+    /// `Slot` local 0..27) ; le chargement recrée un coffre simple par moitié,
+    /// que `take_chest` fusionne en 54 slots comme deux `ChestBlockEntity`
+    /// Vanilla.
+    #[test]
+    fn templates_capture_and_restore_double_chest_as_two_halves() {
+        data();
+        let dir = temp_dir("double_chest");
+        let chest_id = crate::minecraft_data::id_by_name("chest").expect("chest");
+        let stone_id = crate::minecraft_data::id_by_name("stone").expect("stone");
+        let dirt_id = crate::minecraft_data::id_by_name("dirt").expect("dirt");
+        let air = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("air").unwrap(),
+        );
+        let mut world = crate::world::world::World::with_seed(7);
+        for cx in [12, 13] {
+            for cz in [12, 13] {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        let source = (200, 80, 200);
+        let target = (220, 80, 200);
+        for dx in 0..2 {
+            world.set_state_world(
+                source.0 + dx,
+                source.1,
+                source.2,
+                crate::world::block::default_state(chest_id),
+            );
+            world.set_state_world(target.0 + dx, target.1, target.2, air);
+        }
+        // État moteur fusionné : moitié ouest slots 0..27, moitié est 27..54.
+        let mut chest = crate::world::block_entity::ChestState::double();
+        chest.slots[0] = ItemStack::new(stone_id, 3);
+        chest.slots[30] = ItemStack::new(dirt_id, 5);
+        crate::world::block_entity::store(source, BlockEntity::Chest(chest));
+
+        let mut save = StructureState::default();
+        save.name = "test:double_chest".to_string();
+        save.author = "Test".to_string();
+        save.mode = StructureMode::Save;
+        save.pos = (0, 0, 0);
+        save.size = (2, 1, 1);
+        let path = save
+            .save_structure_at(&world, &dir, source)
+            .expect("sauvegarde");
+        let template = StructureTemplate::load(&path).expect("relecture template");
+        let palette = &template.palettes[0];
+        assert_eq!(palette.len(), 2);
+        for info in palette {
+            let nbt = info
+                .nbt
+                .as_ref()
+                .unwrap_or_else(|| panic!("block entity NBT attendu à {:?}", info.pos));
+            let anvil = gen_to_anvil(nbt);
+            assert_eq!(
+                anvil.get("id").and_then(|t| t.as_str()),
+                Some("minecraft:chest"),
+                "deux block entities coffre distincts"
+            );
+            let items = anvil
+                .get("Items")
+                .and_then(|t| t.as_list())
+                .expect("Items");
+            assert_eq!(items.len(), 1, "un item par moitié");
+            let item = &items[0];
+            let slot = int_field(item, "Slot", -1);
+            let id = item.get("id").and_then(|t| t.as_str());
+            if info.pos.0 == 0 {
+                assert_eq!(slot, 0, "slot local 0 côté ouest");
+                assert_eq!(id, Some("minecraft:stone"));
+                assert_eq!(int_field(item, "Count", 0), 3);
+            } else {
+                assert_eq!(slot, 3, "slot 30 global → slot local 3 côté est");
+                assert_eq!(id, Some("minecraft:dirt"));
+                assert_eq!(int_field(item, "Count", 0), 5);
+            }
+        }
+
+        let mut load = save.clone();
+        load.mode = StructureMode::Load;
+        assert!(load
+            .load_structure(&mut world, &dir, target, false)
+            .expect("chargement"));
+        // Deux block entities simples aux deux positions cibles.
+        let west = crate::world::block_entity::get(target).expect("ouest restauré");
+        let east = crate::world::block_entity::get((target.0 + 1, target.1, target.2))
+            .expect("est restauré");
+        match (&west, &east) {
+            (BlockEntity::Chest(w), BlockEntity::Chest(e)) => {
+                assert!(!w.double && !e.double, "une moitié simple chacun");
+                assert_eq!(w.slots[0], ItemStack::new(stone_id, 3));
+                assert_eq!(e.slots[3], ItemStack::new(dirt_id, 5));
+            }
+            other => panic!("deux coffres attendus, obtenu {other:?}"),
+        }
+        // Ouverture : fusion Vanilla en 54 slots.
+        let mut merged = crate::world::block_entity::take_chest(
+            target,
+            Some((target.0 + 1, target.1, target.2)),
+        );
+        assert!(merged.double);
+        assert_eq!(merged.slots[0], ItemStack::new(stone_id, 3));
+        assert_eq!(merged.slots[30], ItemStack::new(dirt_id, 5));
+        let _ = &mut merged;
+        crate::world::block_entity::forget(source);
+        crate::world::block_entity::forget((source.0 + 1, source.1, source.2));
+        crate::world::block_entity::forget(target);
+        crate::world::block_entity::forget((target.0 + 1, target.1, target.2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

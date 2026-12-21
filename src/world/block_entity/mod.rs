@@ -769,6 +769,12 @@ impl BlockEntity {
                         serde_json::Value::String(name.clone()),
                     );
                 }
+                if s.lock.is_locked() {
+                    extra.insert(
+                        "lock_key".to_string(),
+                        serde_json::Value::String(s.lock.key.clone()),
+                    );
+                }
                 slots_to_saved(&s.slots)
             }
             BlockEntity::Brushable(b) => {
@@ -1036,6 +1042,12 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
                 .get("custom_name")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            state.lock = saved
+                .extra
+                .get("lock_key")
+                .and_then(|v| v.as_str())
+                .map(shulker_box::LockCode::new)
+                .unwrap_or_else(shulker_box::LockCode::no_lock);
             apply_saved_slots(&mut state.slots, &saved.slots);
             BlockEntity::ShulkerBox(state)
         }
@@ -1818,6 +1830,24 @@ fn merge_slots_into(target: &mut [ItemStack], source: &[ItemStack]) {
     }
 }
 
+/// Fusionne `source` dans `target` en **conservant les index de slots** (une
+/// moitié de coffre garde ses 27 cases à la même place ; seuls les conflits
+/// ou débordements retombent dans `merge_stack_into`). Utilisé pour combiner
+/// deux moitiés simples ou un état double avec une autre moitié comme le font
+/// les deux `ChestBlockEntity` Vanilla.
+fn merge_slots_at_same_indices(target: &mut [ItemStack], source: &[ItemStack]) {
+    for (i, stack) in source.iter().enumerate() {
+        if stack.is_empty() || i >= target.len() {
+            continue;
+        }
+        if target[i].is_empty() {
+            target[i] = *stack;
+        } else {
+            merge_stack_into(target, *stack);
+        }
+    }
+}
+
 /// Fusionne les états trouvés pour les deux moitiés d'un coffre : les états
 /// **doubles** portent déjà 54 slots (moitié ouest en tête, comme
 /// `CompoundContainer`), un état **simple** occupe sa moitié (0..27 à l'ouest,
@@ -1838,11 +1868,14 @@ fn combine_chest_states(canonical: Pos, double: bool, states: &[(Pos, ChestState
             continue;
         }
         if state.double {
-            merge_slots_into(&mut out.slots, &state.slots[..DOUBLE_CHEST_SLOTS]);
+            merge_slots_at_same_indices(&mut out.slots, &state.slots[..DOUBLE_CHEST_SLOTS]);
         } else {
             let offset = if key.0 == canonical.0 { 0 } else { CHEST_SLOTS };
             let end = offset + CHEST_SLOTS;
-            merge_slots_into(&mut out.slots[offset..end], &state.slots[..CHEST_SLOTS]);
+            merge_slots_at_same_indices(
+                &mut out.slots[offset..end],
+                &state.slots[..CHEST_SLOTS],
+            );
         }
     }
     out

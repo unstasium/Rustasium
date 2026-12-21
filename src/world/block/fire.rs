@@ -24,7 +24,10 @@
 //     les biomes secs ne comptent pas ; repli « pluie + ciel visible » sans
 //     worldgen) ;
 //   - **difficulté** : `Difficulty.NORMAL` (id 2, défaut Vanilla) ;
-//   - **biome** `INCREASED_FIRE_BURNOUT` non modélisé (`k = 0`) ;
+//   - **biome** `BiomeTags.INCREASED_FIRE_BURNOUT` : `k = -50` (délais
+//     `checkBurnOut` 300/250 → 250/200, chance d'allumage alentour divisée par
+//     2) ; tag résolu via `environment::biome_at` (mêmes biomes que
+//     `worldgen/tags/worldgen/biome/increased_fire_burnout.json`) ;
 //   - `TntBlock` : le TNT brûlé est retiré (pas d'explosion) ;
 //   - **allumage autour de la lave** : `LavaFluid.randomTick` est porté ici
 //     ([`random_tick_lava`]) ; la propriété `ignitedByLava` des blocs n'est pas
@@ -268,6 +271,42 @@ pub fn tick_delay(rng: &mut u32) -> u32 {
     FIRE_TICK_DELAY_BASE + rand_int(rng, 10)
 }
 
+/// Biomes de `minecraft:increased_fire_burnout`
+/// (`worldgen/tags/worldgen/biome/increased_fire_burnout.json`, 1.20.1).
+pub const INCREASED_FIRE_BURNOUT_BIOMES: &[&str] = &[
+    "minecraft:bamboo_jungle",
+    "minecraft:mushroom_fields",
+    "minecraft:mangrove_swamp",
+    "minecraft:snowy_slopes",
+    "minecraft:frozen_peaks",
+    "minecraft:jagged_peaks",
+    "minecraft:swamp",
+    "minecraft:jungle",
+];
+
+/// Vrai si la clé de biome appartient à `BiomeTags.INCREASED_FIRE_BURNOUT`.
+pub fn biome_increased_fire_burnout(biome_key: &str) -> bool {
+    INCREASED_FIRE_BURNOUT_BIOMES.contains(&biome_key)
+}
+
+/// `Level.getBiome(pos).is(BiomeTags.INCREASED_FIRE_BURNOUT)` : faux si le
+/// biome n'est pas résoluble (dimension custom sans worldgen, repli documenté).
+pub fn has_increased_fire_burnout(world: &World, pos: Pos) -> bool {
+    crate::world::block::environment::biome_at(world, pos)
+        .map(|biome| biome_increased_fire_burnout(biome.key))
+        .unwrap_or(false)
+}
+
+/// `k` de `FireBlock.tick` : `flag1 ? -50 : 0` (soustrait aux délais
+/// `checkBurnOut` 300/250 ; la chance d'allumage est divisée par 2 si vrai).
+pub fn burnout_delay_offset(increased: bool) -> i32 {
+    if increased {
+        -50
+    } else {
+        0
+    }
+}
+
 /// État d'un bloc au niveau monde.
 fn state_at(world: &World, pos: Pos) -> u16 {
     world.get_state_world(pos.0, pos.1, pos.2)
@@ -477,11 +516,15 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         }
     }
 
-    // `checkBurnOut` : east/west/north/south à 300, down/up à 250.
+    // `boolean flag1 = getBiome(pos).is(INCREASED_FIRE_BURNOUT); int k = flag1 ? -50 : 0;`
+    let increased_burnout = has_increased_fire_burnout(world, pos);
+    let k = burnout_delay_offset(increased_burnout);
+
+    // `checkBurnOut` : east/west/north/south à 300 + k, down/up à 250 + k.
     check_burn_out(
         world,
         (pos.0 + 1, pos.1, pos.2),
-        300,
+        300 + k,
         age,
         &mut rng,
         &mut dirty,
@@ -489,7 +532,7 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     check_burn_out(
         world,
         (pos.0 - 1, pos.1, pos.2),
-        300,
+        300 + k,
         age,
         &mut rng,
         &mut dirty,
@@ -497,7 +540,7 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     check_burn_out(
         world,
         (pos.0, pos.1 - 1, pos.2),
-        250,
+        250 + k,
         age,
         &mut rng,
         &mut dirty,
@@ -505,7 +548,7 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     check_burn_out(
         world,
         (pos.0, pos.1 + 1, pos.2),
-        250,
+        250 + k,
         age,
         &mut rng,
         &mut dirty,
@@ -513,7 +556,7 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     check_burn_out(
         world,
         (pos.0, pos.1, pos.2 - 1),
-        300,
+        300 + k,
         age,
         &mut rng,
         &mut dirty,
@@ -521,7 +564,7 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     check_burn_out(
         world,
         (pos.0, pos.1, pos.2 + 1),
-        300,
+        300 + k,
         age,
         &mut rng,
         &mut dirty,
@@ -542,10 +585,13 @@ pub fn tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
                 let target = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
                 let odds = ignite_odds_at(world, target);
                 if odds > 0 {
-                    let chance = (odds as i32 + 40 + DIFFICULTY_NORMAL * 7) / (age + 30);
+                    let mut chance = (odds as i32 + 40 + DIFFICULTY_NORMAL * 7) / (age + 30);
+                    if increased_burnout {
+                        chance /= 2;
+                    }
                     if chance > 0
                         && rand_int(&mut rng, bound as u32) as i32 <= chance
-                        && (!is_raining() || !is_raining_at(world, target))
+                        && (!is_raining() || !is_near_rain(world, target))
                     {
                         let new_age = (age + rand_int(&mut rng, 5) as i32 / 4).min(MAX_AGE as i32);
                         let state = fire_state_with_age(world, target, new_age);
@@ -1006,5 +1052,68 @@ mod tests {
             )
         };
         assert_eq!(run(), run(), "même graine + mêmes poses → même évolution");
+    }
+
+    /// `BiomeTags.INCREASED_FIRE_BURNOUT` : liste 1.20.1 et k = -50.
+    #[test]
+    fn increased_fire_burnout_biome_and_delays() {
+        data();
+        assert!(biome_increased_fire_burnout("minecraft:jungle"));
+        assert!(biome_increased_fire_burnout("minecraft:swamp"));
+        assert!(biome_increased_fire_burnout("minecraft:bamboo_jungle"));
+        assert!(biome_increased_fire_burnout("minecraft:mushroom_fields"));
+        assert!(!biome_increased_fire_burnout("minecraft:plains"));
+        assert!(!biome_increased_fire_burnout("minecraft:desert"));
+        assert_eq!(burnout_delay_offset(true), -50);
+        assert_eq!(burnout_delay_offset(false), 0);
+        assert_eq!(300 + burnout_delay_offset(true), 250);
+        assert_eq!(250 + burnout_delay_offset(true), 200);
+    }
+
+    /// Effet du biome sur le délai : `checkBurnOut` à 250 (jungle, k=-50) vs
+    /// 300 (plains) consomme plus souvent les planches voisines ; et
+    /// `has_increased_fire_burnout` délègue bien à `environment::biome_at`.
+    #[test]
+    fn increased_fire_burnout_tick_delays_and_resolution() {
+        data();
+        crate::world::block::environment::set_raining(false);
+        // `check_burn_out` : planches (burnOdds 20), âge 0, même graine RNG ;
+        // on cherche une graine où `nextInt(250) < 20` mais pas `nextInt(300)`.
+        let mut distinguished = false;
+        for seed in 1..=2000u32 {
+            let mut run = |delay: i32| {
+                let mut w = empty_world(33);
+                w.set_block_world(8, 299, 8, BLOCK_STONE);
+                w.set_block_world(9, 300, 8, BLOCK_OAK_PLANKS);
+                let mut rng = seed;
+                let mut dirty = Vec::new();
+                check_burn_out(&mut w, (9, 300, 8), delay, 0, &mut rng, &mut dirty);
+                w.get_block_world(9, 300, 8) == BLOCK_OAK_PLANKS
+            };
+            let remains_250 = run(300 + burnout_delay_offset(true));
+            let remains_300 = run(300 + burnout_delay_offset(false));
+            if remains_250 != remains_300 {
+                distinguished = true;
+                break;
+            }
+        }
+        assert!(
+            distinguished,
+            "le délai 250 (k=-50) doit différer du délai 300 pour au moins une graine"
+        );
+        // Résolution monde : `has_increased_fire_burnout` suit la clé du biome
+        // retournée par le worldgen.
+        let world = World::with_seed(42);
+        let expected = crate::world::block::environment::biome_at(&world, (8, 300, 8))
+            .map(|b| biome_increased_fire_burnout(b.key));
+        assert_eq!(
+            expected.is_some(),
+            true,
+            "biome résolu pour la graine 42"
+        );
+        assert_eq!(
+            has_increased_fire_burnout(&world, (8, 300, 8)),
+            expected.unwrap_or(false)
+        );
     }
 }

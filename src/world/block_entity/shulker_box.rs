@@ -45,8 +45,14 @@
 //     (`updateNeighbourShapes` des 6 voisins) ;
 //   · block entity : kind persisté `"shulker_box"` dans `block_entities.json`
 //     (slots + métadonnées latérales comme coffre/tonneau + `loot_table` +
-//     `custom_name`) ; NBT Java `minecraft:shulker_box` dans
+//     `custom_name` + `lock_key`) ; NBT Java `minecraft:shulker_box` dans
 //     `java_block_entities` / `java_import` et les templates de structure ;
+//   · `BaseContainerBlockEntity.lockKey` (`net.minecraft.world.LockCode`) :
+//     `LockCode` (`key: String`, `Lock` en NBT, absent/`""` = `NO_LOCK`) et
+//     `BaseContainerBlockEntity.canUnlock` porté par [`LockCode::unlocks_with`]
+//     / [`ShulkerBoxState::can_open_with`] (`canOpen` cadenas : spectateur
+//     toujours autorisé, sinon la main doit porter un item renommé dont le nom
+//     d'affichage est exactement la clé) ;
 //   · comparateur, hopper, distributeur : hopper autorisé (sauf boîte de
 //     shulker en entrée), distributeur `ShulkerBoxDispenseBehavior` (pose
 //     devant, `facing` horizontal si la case sous la cible est vide sinon
@@ -64,8 +70,19 @@
 //     retiré comme les autres block entities ; la boîte ouverte dans une
 //     fenêtre non repliée dans le registre garde l'écart général des fenêtres
 //     ouvertes lors d'une destruction hors casse joueur ;
-//   · `Capability`/`LockCode` (`canOpen` cadenas) non modélisé, comme pour les
-//     coffres/tonneaux existants.
+//   · cadenas : le contrôle `canUnlock` lui-même est porté ([`LockCode`],
+//     [`ShulkerBoxState::can_open_with`], NBT `Lock` dans `block_entities.json`
+//     et les templates), mais le point d'ouverture `App::open_shulker_box`
+//     (`app/containers.rs`, hors périmètre) ne lit pas encore `state.lock` ni
+//     le nom de l'item en main pour refuser l'ouverture (son `CHEST_LOCKED`
+//     et le message `container.isLocked` restent à câbler côté app) ; le
+//     `BlockEntityTag.Lock` d'un item boîte de shulker n'est pas transporté
+//     par `ItemMeta` (champ `Lock` hors périmètre `minecraft_data`, comme pour
+//     les autres conteneurs) ; `JavaBeKind::ShulkerBox`
+//     (`world/java_block_entities.rs`, hors périmètre) conserve le compound
+//     brut (donc `Lock`) mais ne décode pas encore le champ typé ; les
+//     coffres/tonneaux/hoppers gardent leur écart `LockCode` propre (ce module
+//     ne porte le cadenas que pour la boîte de shulker).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -78,6 +95,69 @@ use super::Pos;
 
 /// Slots d'une boîte de shulker (`ShulkerBoxBlockEntity.CONTAINER_SIZE`).
 pub const SHULKER_BOX_SLOTS: usize = 27;
+
+/// `net.minecraft.world.LockCode` (1.20.1) : cadenas d'un conteneur
+/// (`BaseContainerBlockEntity.lockKey`), tag NBT `Lock` (chaîne).
+///
+/// `NO_LOCK` = clé vide. [`LockCode::unlocks_with`] reproduit exactement
+/// `LockCode.unlocksWith(ItemStack)` : clé vide → toujours vrai ; sinon l'item
+/// doit être non vide, avoir un nom personnalisé (`hasCustomHoverName`) et
+/// `getHoverName().getString()` égal à la clé (`item_name` = nom personnalisé
+/// de la pile en main, `None` si la pile est vide ou sans nom).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LockCode {
+    /// Clé (`LockCode.key`) ; vide = `NO_LOCK`.
+    pub key: String,
+}
+
+impl LockCode {
+    /// `LockCode.NO_LOCK` (`""`).
+    pub fn no_lock() -> Self {
+        Self { key: String::new() }
+    }
+
+    /// `new LockCode(key)`.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self { key: key.into() }
+    }
+
+    /// Vrai si une clé non vide verrouille le conteneur.
+    pub fn is_locked(&self) -> bool {
+        !self.key.is_empty()
+    }
+
+    /// `LockCode.unlocksWith(ItemStack)` : `item_custom_name` est
+    /// `Some(hover_name_string)` pour une pile non vide et renommée
+    /// (`ItemStack.hasCustomHoverName() && getHoverName().getString()`), `None`
+    /// sinon.
+    pub fn unlocks_with(&self, item_custom_name: Option<&str>) -> bool {
+        if self.key.is_empty() {
+            true
+        } else {
+            item_custom_name.is_some_and(|name| name == self.key)
+        }
+    }
+
+    /// `LockCode.addToTag(CompoundTag)` : n'écrit `Lock` que si la clé est non
+    /// vide.
+    pub fn add_to_anvil(&self, tag: &mut mc_anvil::nbt::Tag) {
+        if !self.key.is_empty() {
+            tag.set(
+                "Lock",
+                mc_anvil::nbt::Tag::String(self.key.clone()),
+            );
+        }
+    }
+
+    /// `LockCode.fromTag(CompoundTag)` : `Lock` chaîne (type 8) sinon
+    /// `NO_LOCK` (une autre étiquette est ignorée).
+    pub fn from_anvil(tag: &mc_anvil::nbt::Tag) -> Self {
+        match tag.get("Lock") {
+            Some(mc_anvil::nbt::Tag::String(key)) => Self::new(key.clone()),
+            _ => Self::no_lock(),
+        }
+    }
+}
 
 /// Les 17 variantes Vanilla (ordre `DyeColor` : base/null puis les 16
 /// couleurs ; `light_blue`/`light_gray` avant `cyan`).
@@ -389,6 +469,8 @@ pub struct ShulkerBoxState {
     pub loot_table: Option<u16>,
     /// `BaseContainerBlockEntity.CustomName` (`setPlacedBy` / `saveToItem`).
     pub custom_name: Option<String>,
+    /// `BaseContainerBlockEntity.lockKey` (`LockCode`, NBT `Lock`).
+    pub lock: LockCode,
     /// `openCount` (non persisté en Vanilla).
     pub open_count: i32,
     /// Animation serveur (`updateAnimation`), non persistée en Vanilla.
@@ -410,6 +492,7 @@ impl ShulkerBoxState {
             slots: [ItemStack::EMPTY; SHULKER_BOX_SLOTS],
             loot_table: None,
             custom_name: None,
+            lock: LockCode::no_lock(),
             open_count: 0,
             animation_status: AnimationStatus::Closed,
             progress: 0.0,
@@ -488,6 +571,14 @@ impl ShulkerBoxState {
     /// `isClosed()`.
     pub fn is_closed(&self) -> bool {
         self.animation_status == AnimationStatus::Closed
+    }
+
+    /// `BaseContainerBlockEntity.canUnlock(player, lockKey, displayName)` :
+    /// un spectateur ouvre toujours ; sinon `lockKey.unlocksWith(mainHand)`.
+    /// `main_hand_custom_name` = `Some(nom)` si la pile en main est renommée,
+    /// `None` sinon. (L'appel `canOpen` du menu reste à câbler côté app.)
+    pub fn can_open_with(&self, spectator: bool, main_hand_custom_name: Option<&str>) -> bool {
+        spectator || self.lock.unlocks_with(main_hand_custom_name)
     }
 
     /// `triggerEvent(1, count)` : met à jour `openCount` et le statut.
@@ -674,6 +765,10 @@ pub fn apply_item_meta_to_state(
     state.slots = [ItemStack::EMPTY; SHULKER_BOX_SLOTS];
     state.loot_table = None;
     state.custom_name = meta.and_then(|m| m.custom_name.clone());
+    // `BlockEntity.load` lit `Lock` s'il est présent dans `BlockEntityTag` ;
+    // `ItemMeta` ne transporte pas ce champ (écart documenté), donc la pose
+    // d'un item repart sans verrou.
+    state.lock = LockCode::no_lock();
     *metas = vec![None; SHULKER_BOX_SLOTS];
     let Some(meta) = meta else {
         return;
@@ -949,4 +1044,113 @@ mod tests {
         assert_eq!(raw.get("lore").and_then(|t| t.as_str()), Some("gardé"));
         assert_eq!(item.meta.as_deref().and_then(|m| m.custom_name.as_deref()), Some("Lame"));
     }
+
+    /// `LockCode` : `NO_LOCK` ouvre toujours ; une clé exige une pile en main
+    /// renommée exactement pareil (`hasCustomHoverName` + `getHoverName`),
+    /// spectateur toujours autorisé (`BaseContainerBlockEntity.canUnlock`).
+    #[test]
+    fn lock_code_unlocks_like_vanilla() {
+        let no_lock = LockCode::no_lock();
+        assert!(!no_lock.is_locked());
+        assert!(no_lock.unlocks_with(None));
+        assert!(no_lock.unlocks_with(Some("Clé")));
+
+        let lock = LockCode::new("Clé d'or");
+        assert!(lock.is_locked());
+        assert!(!lock.unlocks_with(None), "main vide / sans nom : refusé");
+        assert!(!lock.unlocks_with(Some("Autre")));
+        assert!(lock.unlocks_with(Some("Clé d'or")), "nom exact");
+
+        let mut state = ShulkerBoxState::new();
+        state.lock = lock.clone();
+        assert!(!state.can_open_with(false, None));
+        assert!(!state.can_open_with(false, Some("Mauvais nom")));
+        assert!(state.can_open_with(false, Some("Clé d'or")));
+        assert!(state.can_open_with(true, None), "spectateur autorisé");
+
+        // NBT `Lock` : écrit seulement si non vide, relu comme chaîne type 8.
+        let mut tag = mc_anvil::nbt::Tag::Compound(Vec::new());
+        no_lock.add_to_anvil(&mut tag);
+        assert!(tag.get("Lock").is_none());
+        assert_eq!(LockCode::from_anvil(&tag), no_lock);
+        lock.add_to_anvil(&mut tag);
+        assert_eq!(
+            tag.get("Lock").and_then(|t| t.as_str()),
+            Some("Clé d'or")
+        );
+        assert_eq!(LockCode::from_anvil(&tag), lock);
+        let non_string = mc_anvil::nbt::Tag::Compound(vec![(
+            "Lock".to_string(),
+            mc_anvil::nbt::Tag::Int(7),
+        )]);
+        assert_eq!(LockCode::from_anvil(&non_string), no_lock);
+    }
+
+    /// Persistance du cadenas : `block_entities.json` (`lock_key`) et NBT de
+    /// template (`Lock`) survivent au round-trip, et le verrou n'apparaît pas
+    /// quand il est vide.
+    #[test]
+    fn lock_persists_in_saved_json_and_template_nbt() {
+        data();
+        let mut state = ShulkerBoxState::new();
+        state.lock = LockCode::new("Sésame");
+        state.custom_name = Some("Coffre secret".to_string());
+        state.slots[3] = ItemStack::new(1, 7);
+        let be = super::super::BlockEntity::ShulkerBox(state.clone());
+        let saved = be.to_saved((10, 64, 20));
+        assert_eq!(
+            saved.extra.get("lock_key").and_then(|v| v.as_str()),
+            Some("Sésame")
+        );
+        let (pos, back) = super::super::from_saved(&saved).expect("boîte relue");
+        assert_eq!(pos, (10, 64, 20));
+        match back {
+            super::super::BlockEntity::ShulkerBox(s) => {
+                assert_eq!(s.lock, state.lock);
+                assert_eq!(s.custom_name, state.custom_name);
+                assert_eq!(s.slots[3], state.slots[3]);
+            }
+            other => panic!("boîte attendue, obtenu {other:?}"),
+        }
+
+        // NBT Anvil des templates (`structure.rs`).
+        let tag = crate::world::block_entity::structure::block_entity_to_nbt(
+            (0, 0, 0),
+            &super::super::BlockEntity::ShulkerBox(state.clone()),
+            shulker_box_block_id().unwrap(),
+        )
+        .expect("NBT de boîte");
+        assert_eq!(
+            tag.get("Lock").and_then(|t| t.as_str()),
+            Some("Sésame")
+        );
+        let restored =
+            crate::world::block_entity::structure::block_entity_from_nbt(
+                (3, 65, 4),
+                &tag,
+                shulker_box_block_id().unwrap(),
+            )
+            .expect("block entity relu");
+        match restored {
+            super::super::BlockEntity::ShulkerBox(s) => {
+                assert_eq!(s.lock, LockCode::new("Sésame"));
+                assert_eq!(s.custom_name.as_deref(), Some("Coffre secret"));
+                assert_eq!(s.slots[3], state.slots[3]);
+            }
+            other => panic!("boîte attendue, obtenu {other:?}"),
+        }
+
+        // Verrou vide : pas de clé JSON ni de tag `Lock`.
+        let plain = super::super::BlockEntity::ShulkerBox(ShulkerBoxState::new());
+        let saved = plain.to_saved((1, 2, 3));
+        assert!(!saved.extra.contains_key("lock_key"));
+        let tag = crate::world::block_entity::structure::block_entity_to_nbt(
+            (0, 0, 0),
+            &plain,
+            shulker_box_block_id().unwrap(),
+        )
+        .expect("NBT de boîte");
+        assert!(tag.get("Lock").is_none());
+    }
+
 }

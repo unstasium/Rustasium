@@ -7,10 +7,17 @@
 //   - `lava_cauldron` : plein (pas de `level` ; sortie comparateur 3).
 //
 // Comportements portés :
-//   - **pluie** (`CauldronBlock.handlePrecipitation`) : sous la pluie et à ciel
-//     ouvert, 5 % par échantillon de précipitation → chaudron vide rempli à
-//     l'eau niveau 1, chaudron d'eau niveau < 3 incrémenté d'un niveau. La
-//     neige (neige poudreuse) n'est pas modélisée, comme la météo du moteur ;
+//   - **précipitations** (`CauldronBlock.handlePrecipitation`,
+//     `LayeredCauldronBlock.handlePrecipitation`) : à ciel ouvert et quand il
+//     pleut/neige, `shouldHandlePrecipitation` tire 5 % pour `RAIN` et 10 %
+//     pour `SNOW` (précipitation du biome via `environment::precipitation_at`,
+//     repli pluie si worldgen absent) :
+//       · `cauldron` vide + `RAIN` → `water_cauldron[level=1]`, + `SNOW` →
+//         `powder_snow_cauldron[level=1]` ;
+//       · `water_cauldron[level<3]` + `RAIN` → `level+1` (`SNOW` ignorée) ;
+//       · `powder_snow_cauldron[level<3]` + `SNOW` → `level+1` (`RAIN`
+//         ignorée) ; `lava_cauldron` inchangé ;
+//       · `GameEvent.BLOCK_CHANGE` émis avec l'état résultant ;
 //   - **bouteille d'eau** (`potion`) : vide → eau 1, eau < 3 → +1, eau 3 →
 //     rien ; la bouteille devient `glass_bottle` ;
 //   - **bouteille vide** (`glass_bottle`) : eau > 0 → -1 (vide à 0) et
@@ -32,15 +39,15 @@
 // l'entité est dans le contenu) est porté par `app::gameplay::update_environment`
 // via [`is_entity_inside_content`] et [`handle_entity_on_fire_inside`].
 //
-// Écarts documentés : neige de biome, `Block.pushEntitiesUp` aux conversions
-// de fluides. Les stalactites branchées sur le chaudron sont dans
-// `block::dripstone` et le tick planifié `AbstractCauldronBlock.tick`
-// ci-dessous (`scheduled_tick`).
+// Écarts documentés : `Block.pushEntitiesUp` aux conversions de fluides. Les
+// stalactites branchées sur le chaudron sont dans `block::dripstone` et le
+// tick planifié `AbstractCauldronBlock.tick` ci-dessous (`scheduled_tick`).
 use crate::entity::rand01;
 use crate::world::block::{
     block_of_state, default_state, edit_world, environment, is_installed, property, state_with,
 };
 use crate::world::fluid::FluidKind;
+use crate::world::gen::biome::Precipitation;
 use crate::world::tick::Pos;
 use crate::world::world::{ChunkKey, World};
 
@@ -133,8 +140,36 @@ fn write(world: &mut World, pos: Pos, state: Option<u16>) -> bool {
     edit_world(world, pos, state, &mut dirty)
 }
 
-/// `CauldronBlock.shouldHandlePrecipitation` + `handlePrecipitation` : pluie à
-/// ciel ouvert, 5 % → eau niveau 1 (vide) ou +1 (eau). Renvoie les chunks
+/// `CauldronBlock.POWDER_SNOW_FILL_CHANCE` (10 % pour `Precipitation.SNOW`).
+pub const POWDER_SNOW_FILL_CHANCE: f32 = 0.1;
+
+/// Précipitation du biome au point (`Biome.getPrecipitationAt`) si le ciel est
+/// ouvert et qu'il précipite (`Level.isRaining()`), sinon `None`. Repli pluie
+/// (`RAIN`) si le biome n'est pas résoluble (dimension custom sans worldgen),
+/// comme `environment::is_raining_at_with`.
+fn precipitation_above(world: &World, pos: Pos) -> Option<Precipitation> {
+    if !environment::is_raining() || !environment::sky_open(world, pos) {
+        return None;
+    }
+    Some(environment::precipitation_at(world, pos).unwrap_or(Precipitation::Rain))
+}
+
+/// `CauldronBlock.shouldHandlePrecipitation` : 5 % sous `RAIN`, 10 % sous
+/// `SNOW` (`NONE` → faux sans consommer d'aléa).
+fn should_handle_precipitation(precipitation: Precipitation, rng: &mut u32) -> bool {
+    match precipitation {
+        Precipitation::Rain => rand01(rng) < RAIN_FILL_CHANCE,
+        Precipitation::Snow => rand01(rng) < POWDER_SNOW_FILL_CHANCE,
+        Precipitation::None => false,
+    }
+}
+
+/// `CauldronBlock.handlePrecipitation` / `LayeredCauldronBlock.handlePrecipitation` :
+/// à ciel ouvert et en précipitations, chaudron vide + pluie 5 % → eau niveau 1,
+/// + neige 10 % → neige poudreuse niveau 1 ; chaudron d'eau niveau < 3 + pluie
+/// 5 % → +1 ; chaudron de neige poudreuse niveau < 3 + neige 10 % → +1 (la
+/// pluie n'entre pas dans un chaudron de neige, la neige n'augmente pas un
+/// chaudron d'eau) ; émet `GameEvent.BLOCK_CHANGE`. Renvoie les chunks
 /// modifiés.
 pub fn handle_precipitation(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> {
     let mut dirty = Vec::new();
@@ -142,18 +177,33 @@ pub fn handle_precipitation(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<C
     let Some(kind) = kind(state) else {
         return dirty;
     };
-    if !environment::is_raining_at(world, pos) || rand01(rng) >= RAIN_FILL_CHANCE {
+    let Some(precipitation) = precipitation_above(world, pos) else {
+        return dirty;
+    };
+    if !should_handle_precipitation(precipitation, rng) {
         return dirty;
     }
-    let next = match kind {
-        CauldronKind::Empty => layered_state("water_cauldron", 1),
-        CauldronKind::Water if level(state) < 3 => {
+    let next = match (kind, precipitation) {
+        (CauldronKind::Empty, Precipitation::Rain) => layered_state("water_cauldron", 1),
+        (CauldronKind::Empty, Precipitation::Snow) => {
+            layered_state("powder_snow_cauldron", 1)
+        }
+        (CauldronKind::Water, Precipitation::Rain) if level(state) < 3 => {
             layered_state("water_cauldron", level(state) + 1)
+        }
+        (CauldronKind::PowderSnow, Precipitation::Snow) if level(state) < 3 => {
+            layered_state("powder_snow_cauldron", level(state) + 1)
         }
         _ => None,
     };
     if let Some(next) = next {
         edit_world(world, pos, next, &mut dirty);
+        crate::world::game_event::emit(
+            world,
+            crate::world::game_event::GameEvent::BlockChange,
+            [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5],
+            crate::world::game_event::GameEventContext::new(false, Some(next)),
+        );
     }
     dirty
 }
@@ -600,4 +650,149 @@ mod tests {
         assert_eq!(analog_output(default_state(id("cauldron").unwrap())), 0);
         assert_eq!(analog_output(default_state(BLOCK_STONE)), 0);
     }
+
+    /// Neige de biome : `Precipitation.SNOW` remplit un chaudron vide en neige
+    /// poudreuse (10 %) et incrémente un chaudron de neige poudreuse ; un
+    /// chaudron d'eau n'est pas rempli par la neige, un chaudron de neige n'est
+    /// pas rempli par la pluie.
+    #[test]
+    fn neige_remplit_le_chaudron_de_poudreuse_et_pas_l_eau() {
+        data();
+        use crate::world::gen::biome::Precipitation;
+        assert!(should_handle_precipitation(Precipitation::None, &mut 1) == false);
+        let mut rng = 0x1234_5678u32;
+        let mut rain = 0;
+        let mut snow = 0;
+        for _ in 0..2000 {
+            if should_handle_precipitation(Precipitation::Rain, &mut rng) {
+                rain += 1;
+            }
+            if should_handle_precipitation(Precipitation::Snow, &mut rng) {
+                snow += 1;
+            }
+        }
+        assert!((50..=150).contains(&rain), "~5 % de pluie ({rain})");
+        assert!((120..=280).contains(&snow), "~10 % de neige ({snow})");
+
+        // Résolution monde : on fixe temporairement le biome de la graine via
+        // le générateur ? Non : on vérifie le comportement avec le biome réel
+        // de la graine 1 ; pour rendre le test déterministe on choisit une
+        // position dont la précipitation worldgen est SNOW si elle existe,
+        // sinon on teste le chemin via `should_handle_precipitation` + l'état
+        // intermédiaire. Utilisation de la graine 42 et recherche d'un biome
+        // neigeux (`snowy_plains`).
+        let seed = 42i64;
+        let vanilla_y = crate::world::gen::dimension::Dimension::Overworld.to_vanilla_y(300);
+        let find_precip = |want: Precipitation| -> Option<(i32, i32)> {
+            let mut r: i32 = 0;
+            while r <= 8192 {
+                let step = if r == 0 { 1 } else { 512 };
+                let mut dz = -r;
+                while dz <= r {
+                    let mut dx = -r;
+                    while dx <= r {
+                        if r == 0 || dx.abs() == r || dz.abs() == r {
+                            if let Some(id) =
+                                crate::world::gen::worldgen_biome_at(seed, dx, vanilla_y, dz)
+                            {
+                                if let Some(biome) = crate::world::gen::biome::biome(id) {
+                                    if biome.get_precipitation_at(dx, vanilla_y, dz) == want {
+                                        return Some((dx, dz));
+                                    }
+                                }
+                            }
+                        }
+                        dx += step;
+                    }
+                    dz += step;
+                }
+                r += 512;
+            }
+            None
+        };
+        let (sx, sz) = find_precip(Precipitation::Snow).expect("biome neigeux (graine 42)");
+        environment::set_raining(true);
+        environment::set_daytime(true);
+        let mut world = World::with_seed_i64(seed);
+        let cx = sx.div_euclid(16);
+        let cz = sz.div_euclid(16);
+        world.chunks.insert(
+            (cx, cz),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(cx, cz))),
+        );
+        let pos = (sx, 300, sz);
+        // Vide + neige → powder_snow_cauldron niveau 1.
+        world.set_state_world(sx, 300, sz, default_state(id("cauldron").unwrap()));
+        let mut rng = 1u32;
+        let mut filled = false;
+        for _ in 0..5000 {
+            if !handle_precipitation(&mut world, pos, &mut rng).is_empty() {
+                filled = true;
+                break;
+            }
+            world.set_state_world(sx, 300, sz, default_state(id("cauldron").unwrap()));
+        }
+        assert!(filled, "neige : chaudron vide rempli en ≤ 5000 essais");
+        assert_eq!(
+            kind(world.get_state_world(sx, 300, sz)),
+            Some(CauldronKind::PowderSnow)
+        );
+        assert_eq!(level(world.get_state_world(sx, 300, sz)), 1);
+
+        // Chaudron de neige poudreuse niveau 1 → niveau 2 (max 3).
+        world.set_state_world(
+            sx,
+            300,
+            sz,
+            layered_state("powder_snow_cauldron", 1).unwrap(),
+        );
+        for _ in 0..5000 {
+            if !handle_precipitation(&mut world, pos, &mut rng).is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            level(world.get_state_world(sx, 300, sz)),
+            2,
+            "neige : chaudron de poudreuse incrémenté"
+        );
+        // La neige n'incrémente pas un chaudron d'eau.
+        world.set_state_world(
+            sx,
+            300,
+            sz,
+            layered_state("water_cauldron", 1).unwrap(),
+        );
+        for _ in 0..500 {
+            assert!(
+                handle_precipitation(&mut world, pos, &mut rng).is_empty(),
+                "neige sur chaudron d'eau : ignorée"
+            );
+        }
+        assert_eq!(level(world.get_state_world(sx, 300, sz)), 1);
+
+        // La pluie n'incrémente pas un chaudron de neige poudreuse.
+        let (rx, rz) = find_precip(Precipitation::Rain).expect("biome pluvieux (graine 42)");
+        let rcx = rx.div_euclid(16);
+        let rcz = rz.div_euclid(16);
+        world.chunks.insert(
+            (rcx, rcz),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(rcx, rcz))),
+        );
+        let rpos = (rx, 300, rz);
+        world.set_state_world(
+            rx,
+            300,
+            rz,
+            layered_state("powder_snow_cauldron", 1).unwrap(),
+        );
+        for _ in 0..500 {
+            assert!(
+                handle_precipitation(&mut world, rpos, &mut rng).is_empty(),
+                "pluie sur chaudron de poudreuse : ignorée"
+            );
+        }
+        environment::set_raining(false);
+    }
+
 }

@@ -11,8 +11,12 @@
 //     la pousse est restaurée (`AbstractTreeGrower.growTree`).
 //
 // Mappings pousse → feature (Vanilla `TreeGrowers`) :
-//   - `oak_sapling` → `oak`, 10 % `fancy_oak` (`OakTreeGrower`) ;
-//   - `birch_sapling` → `birch` ; `acacia_sapling` → `acacia` ;
+//   - `AbstractTreeGrower.hasFlowers` (boîte 5×4×5 autour de la pousse,
+//     `BlockTags.FLOWERS`) choisit les variantes `_bees_005` :
+//     `oak_sapling` → `oak`/`oak_bees_005`, 10 % `fancy_oak`/`fancy_oak_bees_005`
+//     (`OakTreeGrower`) ; `birch_sapling` → `birch`/`birch_bees_005` ;
+//     `cherry_sapling` → `cherry`/`cherry_bees_005` ;
+//   - `acacia_sapling` → `acacia` (pas de variante abeille) ;
 //     `cherry_sapling` → `cherry` (repli `cherry_bees_005` : la variante
 //     simple n'est pas référencée par les biomes de l'overworld embarqués) ;
 //   - `spruce_sapling` → `spruce`, 2×2 → `mega_spruce`/`mega_pine`
@@ -37,7 +41,10 @@
 //     dès qu'elle ne peut plus survivre.
 //
 // Simplifications documentées :
-//   - pas de variantes `_bees_*` (`hasFlowers`/abeilles non modélisés) ;
+//   - `birch_bees_005` n'est référencée par aucun biome/placed feature du
+//     registre embarqué : elle est dérivée de `birch` (clone de `TreeConfig`
+//     + décorateur `Beehive { probability: 0.05 }`, seule différence du JSON
+//     `birch_bees_005.json` vs `birch.json`) ;
 //   - les pousses classiques n'ont pas de `canSurvive`/`updateShape` branché
 //     ici (seule la propagule de palétuvier l'est, conformément au lot) ;
 //   - la pose de l'arbre exige les **9 chunks** de la région 3×3 chargés
@@ -50,6 +57,7 @@
 //     de ce lot) est appelé par `block::block_neighbor_update` depuis
 //     `World::on_neighbor_changed` ; il n'y a pas de tick d'eau planifié pour
 //     `waterlogged` (le moteur gère le waterlogging via `world::fluid`).
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use crate::entity::{rand01, rand_int};
@@ -59,7 +67,10 @@ use crate::world::block::{
 use crate::world::chunk::{Chunk, BLOCK_AIR};
 use crate::world::fluid::{fluid_of_state_or_waterlogged, FluidKind};
 use crate::world::gen::carver::CarvingMask;
-use crate::world::gen::feature::{self, Pos as GenPos, WorldGenRegion};
+use crate::world::gen::feature::tree::TreeDecorator;
+use crate::world::gen::feature::{
+    self, ConfiguredFeature, FeatureRegistry, InlineFeature, Pos as GenPos, WorldGenRegion,
+};
 use crate::world::gen::rng::Rng;
 use crate::world::tick::Pos;
 use crate::world::world::{ChunkKey, World};
@@ -76,6 +87,58 @@ const SAPLING_NAMES: &[&str] = &[
     "dark_oak_sapling",
     "cherry_sapling",
 ];
+
+/// `BlockTags.FLOWERS` (1.20.1, `data/minecraft/tags/blocks/flowers.json` =
+/// `#small_flowers` + `#tall_flowers` + `flowering_azalea_leaves`,
+/// `flowering_azalea`, `mangrove_propagule`, `cherry_leaves`, `pink_petals`).
+const FLOWERS: &[&str] = &[
+    "dandelion",
+    "poppy",
+    "blue_orchid",
+    "allium",
+    "azure_bluet",
+    "red_tulip",
+    "orange_tulip",
+    "white_tulip",
+    "pink_tulip",
+    "oxeye_daisy",
+    "cornflower",
+    "lily_of_the_valley",
+    "wither_rose",
+    "torchflower",
+    "sunflower",
+    "lilac",
+    "peony",
+    "rose_bush",
+    "pitcher_plant",
+    "flowering_azalea_leaves",
+    "flowering_azalea",
+    "mangrove_propagule",
+    "cherry_leaves",
+    "pink_petals",
+];
+
+/// Vrai si `block` appartient à `BlockTags.FLOWERS`.
+fn is_flower_block(block: u16) -> bool {
+    block != 0 && FLOWERS.contains(&crate::minecraft_data::block_name(block))
+}
+
+/// `AbstractTreeGrower.hasFlowers(level, pos)` : un bloc de `#minecraft:flowers`
+/// dans `pos.below().north(2).west(2)` … `pos.above().south(2).east(2)`
+/// (inclus, soit `x±2`, `y-1..=y+1`, `z±2`).
+pub fn has_flowers(world: &World, pos: Pos) -> bool {
+    for y in (pos.1 - 1)..=(pos.1 + 1) {
+        for x in (pos.0 - 2)..=(pos.0 + 2) {
+            for z in (pos.2 - 2)..=(pos.2 + 2) {
+                let state = world.get_state_world(x, y, z);
+                if is_flower_block(block_of_state(state)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Vrai si `block` est une pousse (classique ou propagule de palétuvier).
 pub fn is_sapling(block: u16) -> bool {
@@ -289,31 +352,64 @@ pub fn try_bonemeal(
     Some(true)
 }
 
+/// `OakTreeGrower.getConfiguredFeature(random, hasFlowers)`.
+fn oak_feature(fancy: bool, has_flowers: bool) -> &'static str {
+    match (fancy, has_flowers) {
+        (true, true) => "minecraft:fancy_oak_bees_005",
+        (true, false) => "minecraft:fancy_oak",
+        (false, true) => "minecraft:oak_bees_005",
+        (false, false) => "minecraft:oak",
+    }
+}
+
+/// `BirchTreeGrower.getConfiguredFeature(random, hasFlowers)`.
+fn birch_feature(has_flowers: bool) -> &'static str {
+    if has_flowers {
+        "minecraft:birch_bees_005"
+    } else {
+        "minecraft:birch"
+    }
+}
+
+/// `CherryTreeGrower.getConfiguredFeature(random, hasFlowers)`.
+fn cherry_feature(has_flowers: bool) -> &'static str {
+    if has_flowers {
+        "minecraft:cherry_bees_005"
+    } else {
+        "minecraft:cherry"
+    }
+}
+
 /// `AbstractTreeGrower.growTree` (dispatch par pousse).
 fn grow(world: &mut World, pos: Pos, sapling: u16, rng: &mut u32, dirty: &mut Vec<ChunkKey>) {
     let name = crate::minecraft_data::block_name(sapling);
     let seed = world.generator.seed() as i64;
     match name {
         "oak_sapling" => {
-            // `OakTreeGrower` : 1/10 fancy oak (sans les variantes à abeilles).
-            let feature = if rand_int(rng, 10) == 0 {
-                "minecraft:fancy_oak"
-            } else {
-                "minecraft:oak"
-            };
+            // `OakTreeGrower` : `nextInt(10) == 0` → fancy, puis
+            // `hasFlowers` → variante `_bees_005`.
+            let fancy = rand_int(rng, 10) == 0;
+            let flowers = has_flowers(world, pos);
+            let feature = oak_feature(fancy, flowers);
             place_single(world, pos, &[feature], seed, dirty);
         }
-        "birch_sapling" => place_single(world, pos, &["minecraft:birch"], seed, dirty),
+        "birch_sapling" => {
+            let feature = birch_feature(has_flowers(world, pos));
+            place_single(world, pos, &[feature], seed, dirty);
+        }
         "acacia_sapling" => place_single(world, pos, &["minecraft:acacia"], seed, dirty),
-        "cherry_sapling" => place_single(
-            world,
-            pos,
-            // `CherryTreeGrower` : `cherry`, avec repli sur la variante
-            // `cherry_bees_005` (seule chargée par les biomes embarqués).
-            &["minecraft:cherry", "minecraft:cherry_bees_005"],
-            seed,
-            dirty,
-        ),
+        "cherry_sapling" => {
+            let feature = cherry_feature(has_flowers(world, pos));
+            // Repli documenté sur `cherry_bees_005` si `cherry` est absente
+            // des biomes embarqués.
+            place_single(
+                world,
+                pos,
+                &[feature, "minecraft:cherry", "minecraft:cherry_bees_005"],
+                seed,
+                dirty,
+            );
+        }
         "spruce_sapling" | "jungle_sapling" | "dark_oak_sapling" => {
             // `AbstractMegaTreeGrower` : 2×2 d'abord.
             if let Some((corner, cells)) = two_by_two(world, pos, sapling) {
@@ -420,6 +516,106 @@ fn place_mega(
     }
 }
 
+/// Résout une feature d'arbre par nom dans le registre (`configured_all`).
+///
+/// Les variantes `_bees_005` référencées uniquement par un `TreeGrower` et
+/// absentes du registre embarqué (cas de `minecraft:birch_bees_005`) sont
+/// dérivées de l'arbre de base en appliquant le décorateur `Beehive` de
+/// `birch_bees_005.json` (seule différence avec `birch.json` :
+/// `probability = 0.05`, `decorators` vide → `[Beehive]`).
+fn resolve_tree_feature(
+    registry: &FeatureRegistry,
+    name: &str,
+) -> Option<Rc<ConfiguredFeature>> {
+    if let Some(feature) = registry.configured_all.get(name) {
+        return Some(feature.clone());
+    }
+    let base = name.strip_suffix("_bees_005")?;
+    let base_feature = registry
+        .configured_all
+        .get(base)
+        .or_else(|| match base {
+            "minecraft:birch" => registry.configured_all.get("minecraft:birch_bees_0002"),
+            _ => None,
+        })?
+        .clone();
+    match &*base_feature {
+        ConfiguredFeature::Tree(config) => {
+            let mut config = (**config).clone();
+            config.decorators = vec![TreeDecorator::Beehive { probability: 0.05 }];
+            Some(Rc::new(ConfiguredFeature::Tree(Box::new(config))))
+        }
+        _ => Some(base_feature),
+    }
+}
+
+/// Exécute `f` dans une région `WorldGenRegion` 3×3 verrouillée autour de
+/// `origin` (coordonnées **moteur**), avec l'aléa positionnel déterministe
+/// `legacy_positional_at(seed, x, y Vanilla, z)`.
+fn with_feature_region_3x3<R>(
+    world: &mut World,
+    origin: Pos,
+    seed: i64,
+    f: impl FnOnce(&mut WorldGenRegion, &mut Rng, GenPos) -> R,
+) -> Option<(R, Vec<ChunkKey>)> {
+    let generator = crate::world::gen::world_gen_rc_dim(seed, world.dimension)?;
+    let center = (origin.0.div_euclid(16), origin.2.div_euclid(16));
+    let mut arcs: Vec<Arc<Mutex<Chunk>>> = Vec::with_capacity(9);
+    let mut keys = [(0i32, 0i32); 9];
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let key = (center.0 + dx, center.1 + dz);
+            let arc = world.chunks.get(&key)?.clone();
+            keys[((dx + 1) + (dz + 1) * 3) as usize] = key;
+            arcs.push(arc);
+        }
+    }
+    let guards: Vec<_> = arcs.iter().map(|arc| arc.lock().unwrap()).collect();
+    let mask = CarvingMask::new(generator.settings.min_y, generator.settings.height);
+    let vanilla = GenPos::new(origin.0, origin.1 + generator.settings.min_y, origin.2);
+    let mut region = WorldGenRegion::new(guards, keys, center, &generator, &mask);
+    let mut rng = Rng::legacy_positional_at(seed, origin.0, vanilla.y, origin.2);
+    let result = f(&mut region, &mut rng, vanilla);
+    let written = region.written_chunks();
+    drop(region);
+    Some((result, written))
+}
+
+/// Pose une [`ConfiguredFeature`] dans une région 3×3 autour de `origin`
+/// (coordonnées moteur), avec l'aléa positionnel déterministe `seed`.
+///
+/// Renvoie `Some(chunks écrits)` si la feature a été posée, `None` si un chunk
+/// de la région manque ou si la pose échoue (`place_feature` renvoie faux).
+/// Partagé entre la croissance des pousses et la poudre d'os du distributeur
+/// (`world::block_entity::dispenser`).
+pub(crate) fn place_configured_feature_3x3(
+    world: &mut World,
+    origin: Pos,
+    feature: &ConfiguredFeature,
+    seed: i64,
+) -> Option<Vec<ChunkKey>> {
+    let (placed, written) = with_feature_region_3x3(world, origin, seed, |region, rng, vanilla| {
+        feature::place_feature(feature, region, rng, vanilla)
+    })?;
+    placed.then_some(written)
+}
+
+/// Pose une [`InlineFeature`] (feature + placement) dans une région 3×3
+/// autour de `origin`, même aléa positionnel. Utilisé par
+/// `GrassBlock.performBonemeal` (feature interne d'un `RandomPatch` de fleur
+/// du biome) et `grass_bonemeal`.
+pub(crate) fn place_inline_feature_3x3(
+    world: &mut World,
+    origin: Pos,
+    inline: &InlineFeature,
+    seed: i64,
+) -> Option<Vec<ChunkKey>> {
+    let (placed, written) = with_feature_region_3x3(world, origin, seed, |region, rng, vanilla| {
+        feature::place_inline(region, rng, vanilla, inline)
+    })?;
+    placed.then_some(written)
+}
+
 /// Pose une feature configurée (`FeatureRegistry.configured_all`) dans une
 /// région 3×3 verrouillée autour de `origin` (coordonnées **moteur**).
 ///
@@ -433,33 +629,10 @@ fn place_tree_feature(
     seed: i64,
 ) -> Option<Vec<ChunkKey>> {
     let generator = crate::world::gen::world_gen_rc_dim(seed, world.dimension)?;
-    let center = (origin.0.div_euclid(16), origin.2.div_euclid(16));
-    let mut arcs: Vec<Arc<Mutex<Chunk>>> = Vec::with_capacity(9);
-    let mut keys = [(0i32, 0i32); 9];
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let key = (center.0 + dx, center.1 + dz);
-            let arc = world.chunks.get(&key)?.clone();
-            keys[((dx + 1) + (dz + 1) * 3) as usize] = key;
-            arcs.push(arc);
-        }
-    }
     let feature = names
         .iter()
-        .find_map(|name| generator.features.configured_all.get(*name).cloned())?;
-    let guards: Vec<_> = arcs.iter().map(|arc| arc.lock().unwrap()).collect();
-    let mask = CarvingMask::new(generator.settings.min_y, generator.settings.height);
-    let vanilla = GenPos::new(origin.0, origin.1 + generator.settings.min_y, origin.2);
-    let mut region = WorldGenRegion::new(guards, keys, center, &generator, &mask);
-    let mut rng = Rng::legacy_positional_at(seed, origin.0, vanilla.y, origin.2);
-    let placed = feature::place_feature(&feature, &mut region, &mut rng, vanilla);
-    let written = region.written_chunks();
-    drop(region);
-    if placed {
-        Some(written)
-    } else {
-        None
-    }
+        .find_map(|name| resolve_tree_feature(&generator.features, name))?;
+    place_configured_feature_3x3(world, origin, &feature, seed)
 }
 
 #[cfg(test)]
@@ -467,7 +640,8 @@ mod tests {
     use super::*;
     use crate::world::block::{default_state, state_with};
     use crate::world::chunk::{BLOCK_OAK_LOG, BLOCK_STONE};
-    use std::sync::{Arc, Mutex};
+    use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
@@ -979,5 +1153,140 @@ mod tests {
         );
         world.set_block_world(8, 299, 8, BLOCK_STONE);
         assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
+    }
+
+    /// `AbstractTreeGrower.hasFlowers` : boîte `x±2`, `y-1..=y+1`, `z±2`
+    /// (`BlockTags.FLOWERS` 1.20.1), fleurs hautes, feuilles de cerisier,
+    /// azalée fleurie et propagule comprises ; un bloc hors boîte ou une
+    /// plante non fleurie (herbe, spore_blossom absent du tag 1.20.1) non.
+    #[test]
+    fn has_flowers_scan_box_and_flower_tag() {
+        data();
+        let pos = (8, 300, 8);
+        for (name, expected) in [
+            ("dandelion", true),
+            ("sunflower", true),
+            ("lilac", true),
+            ("pitcher_plant", true),
+            ("cherry_leaves", true),
+            ("flowering_azalea", true),
+            ("flowering_azalea_leaves", true),
+            ("mangrove_propagule", true),
+            ("pink_petals", true),
+            ("torchflower", true),
+            ("grass", false),
+            ("spore_blossom", false),
+            ("oak_leaves", false),
+            ("stone", false),
+        ] {
+            let mut world = empty_world_3x3(20);
+            world.set_block_world(8, 299, 8, sapling_id("grass_block"));
+            world.set_block_world(8, 300, 8, sapling_id(name));
+            assert_eq!(
+                has_flowers(&world, pos),
+                expected,
+                "{name} (état {:?})",
+                crate::minecraft_data::block_name(block_of_state(
+                    world.get_state_world(8, 300, 8)
+                ))
+            );
+        }
+        // Bornes incluses : (-2, -1, -2) et (+2, +1, +2) ; dehors refusé.
+        let mut world = empty_world_3x3(21);
+        world.set_block_world(6, 299, 6, sapling_id("poppy"));
+        assert!(has_flowers(&world, pos), "coin inférieur inclus");
+        let mut world = empty_world_3x3(22);
+        world.set_block_world(10, 301, 10, sapling_id("dandelion"));
+        assert!(has_flowers(&world, pos), "coin supérieur inclus");
+        let mut world = empty_world_3x3(23);
+        world.set_block_world(5, 300, 8, sapling_id("poppy"));
+        assert!(!has_flowers(&world, pos), "x-3 hors boîte");
+        let mut world = empty_world_3x3(24);
+        world.set_block_world(8, 302, 8, sapling_id("poppy"));
+        assert!(!has_flowers(&world, pos), "y+2 hors boîte");
+        // `is_flower_block` : `pink_petals` / `mangrove_propagule` uniques
+        // blocs sans collision fleuris (vérification directe du tag).
+        assert!(is_flower_block(sapling_id("pink_petals")));
+        assert!(!is_flower_block(sapling_id("grass")));
+    }
+
+    /// Sélection `hasFlowers` des variantes `_bees_005` (Vanilla `TreeGrowers`).
+    #[test]
+    fn flower_variants_follow_tree_growers() {
+        assert_eq!(oak_feature(false, false), "minecraft:oak");
+        assert_eq!(oak_feature(false, true), "minecraft:oak_bees_005");
+        assert_eq!(oak_feature(true, false), "minecraft:fancy_oak");
+        assert_eq!(oak_feature(true, true), "minecraft:fancy_oak_bees_005");
+        assert_eq!(birch_feature(false), "minecraft:birch");
+        assert_eq!(birch_feature(true), "minecraft:birch_bees_005");
+        assert_eq!(cherry_feature(false), "minecraft:cherry");
+        assert_eq!(cherry_feature(true), "minecraft:cherry_bees_005");
+
+        // Résolution des features : les variantes chargées sont utilisées
+        // telles quelles ; `birch_bees_005` (absente du registre) est dérivée
+        // de `birch` avec le décorateur `Beehive { probability: 0.05 }`.
+        data();
+        let generator = crate::world::gen::world_gen_rc(42).expect("générateur worldgen");
+        for name in [
+            "minecraft:oak_bees_005",
+            "minecraft:fancy_oak_bees_005",
+            "minecraft:cherry_bees_005",
+        ] {
+            assert!(
+                generator.features.configured_all.contains_key(name),
+                "{name} chargée par le registre"
+            );
+            assert!(resolve_tree_feature(&generator.features, name).is_some());
+        }
+        let birch_bee = resolve_tree_feature(&generator.features, "minecraft:birch_bees_005")
+            .expect("birch_bees_005 dérivée");
+        match &*birch_bee {
+            ConfiguredFeature::Tree(config) => {
+                assert_eq!(config.decorators.len(), 1);
+                match &config.decorators[0] {
+                    TreeDecorator::Beehive { probability } => {
+                        assert!((probability - 0.05).abs() < 1e-6);
+                    }
+                    other => panic!("décorateur attendu Beehive, obtenu {other:?}"),
+                }
+            }
+            other => panic!("arbre attendu, obtenu {other:?}"),
+        }
+    }
+
+    /// Croissance avec fleurs : l'arbre posé provient de la variante
+    /// `_bees_005` (clone exact de `oak` + `Beehive`), et non du chêne simple.
+    #[test]
+    fn pousse_avec_fleurs_utilise_la_feature_abeille() {
+        data();
+        crate::world::block::environment::set_daytime(true);
+        let generator = crate::world::gen::world_gen_rc(42).expect("générateur worldgen");
+        let plain = resolve_tree_feature(&generator.features, "minecraft:oak").unwrap();
+        let bees = resolve_tree_feature(&generator.features, "minecraft:oak_bees_005").unwrap();
+        match (&*plain, &*bees) {
+            (ConfiguredFeature::Tree(a), ConfiguredFeature::Tree(b)) => {
+                assert!(!a.decorators.iter().any(|d| matches!(d, TreeDecorator::Beehive { .. })));
+                assert!(b.decorators.iter().any(|d| matches!(
+                    d,
+                    TreeDecorator::Beehive { probability } if (*probability - 0.05).abs() < 1e-6
+                )));
+            }
+            _ => panic!("features arbre attendues"),
+        }
+        // Une fleur dans le rayon déclenche `has_flowers` pendant `grow`.
+        let mut world = empty_world_3x3(30);
+        let pos = (8, 300, 8);
+        let sapling = state_with(sapling_id("oak_sapling"), &[("stage", "1")]).unwrap();
+        world.set_state_world(8, 300, 8, sapling);
+        world.set_block_world(9, 300, 9, sapling_id("dandelion"));
+        assert!(has_flowers(&world, pos));
+        let mut rng = 0x1357_2468u32;
+        grow(&mut world, pos, sapling_id("oak_sapling"), &mut rng, &mut Vec::new());
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            BLOCK_OAK_LOG,
+            "l'arbre à abeilles est posé (même tronc que `oak`)"
+        );
+        assert!(count_block(&world, "oak_leaves") > 0);
     }
 }

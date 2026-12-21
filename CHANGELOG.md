@@ -727,6 +727,16 @@
   biome, traînée de neige, `mobGriefing`) ; `DragonFireball` (physique
   Vanilla 0.1/0.95, nuage `AreaEffectCloud`) ; file de sons avec
   volume/pitch (`take_sound_events`).
+- **Block entities et blocs (finitions)** : distributeur : poudre d'os
+  complète (azalée, champignons, fungus, `moss_block`, `grass_block`,
+  nyliums, glow lichen via `MultifaceSpreader`, dripleaf, `pitcher_crop`) et
+  `growWaterPlant` avec coraux ; TNT : source indirecte (`explode_*_source`),
+  `on_projectile_hit`, `on_place`, `GameEvent.PRIME_FUSE`, `eye_height` /
+  `is_pickable` ; boîtes de shulker : `LockCode` (`Lock` NBT + persistance) ;
+  structures : coffre double capturé/restauré en deux compounds ; pousses :
+  variantes `_bees_005` (`has_flowers`) ; feu : `INCREASED_FIRE_BURNOUT`
+  (`k = -50`) et `isNearRain` ; chaudron : précipitations par biome
+  (pluie/neige).
 
 ### À venir
 - Block entities non modélisées, structures et comportements de blocs encore
