@@ -664,6 +664,23 @@
   `WorldgenRandom` verrouillé par golden ; `LootTableSeed` consommé pour les
   conteneurs de templates ; sortie analogique du cadre de portail de l'End
   (`end_portal_frame_analog_output`, 15 si œil) ; golden worldgen régénéré.
+- **Redstone (finitions P1)** : sortie analogique du cadre de portail de l'End
+  (`eye` → 15) ; plaques de pression (`BasePressurePlateBlock` : `TOUCH_AABB`,
+  comptage d'entités `entity_contacts`, `MOBS`/`EVERYTHING`, pondérées or
+  `ceil(min(15, n)/15 × 15)` / fer `ceil(min(150, n)/150 × 15)`, mise à jour
+  différée) ; fil de déclenchement (entités, AABB attaché/non attaché,
+  relâchement 10 ticks) ; comparateur : gâteau `(7 − bites) × 2`,
+  gâteau-bougie 14, ancre de réapparition `floor(charge/4 × 15)` ; capteur
+  sculk/lectern : sens du signal fort corrigé (vers le bas),
+  `CalibratedSculkSensor`.
+- **Statistiques, équipes et pots décorés** : `Stats.ITEM_USED`
+  (`minecraft:used` par item, colonne « Utilisé », câblé sur une trentaine de
+  sites : arc, composteur, bouclier, consommation, œufs/boules de neige,
+  briquet, seaux, outils, pose de blocs…) ; `Team.CollisionRule`
+  (`Always`/`Never`/`PushOtherTeams`/`PushOwnTeam`, NBT/JSON, poussée via
+  `collision_rule_allows_push`, commande `/team` complète) ;
+  `ItemMeta::sherds` (`BlockEntityTag.sherds`, drop et pose du pot décoré
+  préservant ses 4 décorations).
 
 ### À venir
 - Block entities non modélisées, structures et comportements de blocs encore

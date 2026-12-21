@@ -3116,6 +3116,7 @@ mod sidebar_tests {
             suffix: "!".to_string(),
             color: "red".to_string(),
             members: vec!["Alice".to_string()],
+            ..Default::default()
         });
         let hud = sidebar_hud(&sb, "Alice").expect("sidebar");
         let alice = hud.rows.iter().find(|r| r.text.contains("Alice")).unwrap();
@@ -3143,6 +3144,7 @@ mod sidebar_tests {
             suffix: String::new(),
             color: "red".to_string(),
             members: vec!["Alice".to_string()],
+            ..Default::default()
         });
         let objective = sidebar_objective(&sb, "Alice").expect("sidebar équipe");
         assert_eq!(objective.name, "teams");

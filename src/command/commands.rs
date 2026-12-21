@@ -25,6 +25,8 @@
 //   /particle <nom> [pos] [delta] [speed] [count] [normal|force] [viewers]
 //   /tag <targets> add|remove <nom> | /tag <targets> list
 //   /data get|merge|remove|modify <block|entity|storage> …
+//   /team list|add|remove|empty|join|leave,
+//   /team modify <team> displayName|prefix|suffix|collisionRule …
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
 // Porté : `as`, `at`, `positioned <pos>`, `positioned over <heightmap>`,
@@ -810,6 +812,56 @@ fn build() -> CommandDispatcher {
             d.executes(list, exec_scoreboard_players_list);
             let targets = d.argument(list, "targets", ArgumentType::ScoreHolder);
             d.executes(targets, exec_scoreboard_players_list);
+        }
+    }
+
+    // /team list|add|remove|empty|join|leave|modify … (TeamCommand 1.20.1).
+    {
+        let team = d.literal(root, "team");
+        let list = d.literal(team, "list");
+        d.executes(list, exec_team_list);
+        let team_arg = d.argument(list, "team", ArgumentType::Word);
+        d.executes(team_arg, exec_team_list_members);
+
+        let add = d.literal(team, "add");
+        let team_arg = d.argument(add, "team", ArgumentType::Word);
+        d.executes(team_arg, exec_team_add);
+        let display = d.argument(team_arg, "displayName", ArgumentType::Component);
+        d.executes(display, exec_team_add);
+
+        let remove = d.literal(team, "remove");
+        let team_arg = d.argument(remove, "team", ArgumentType::Word);
+        d.executes(team_arg, exec_team_remove);
+
+        let empty = d.literal(team, "empty");
+        let team_arg = d.argument(empty, "team", ArgumentType::Word);
+        d.executes(team_arg, exec_team_empty);
+
+        let join = d.literal(team, "join");
+        let team_arg = d.argument(join, "team", ArgumentType::Word);
+        d.executes(team_arg, exec_team_join_self);
+        let members = d.argument(team_arg, "members", ArgumentType::ScoreHolder);
+        d.executes(members, exec_team_join);
+
+        let leave = d.literal(team, "leave");
+        let members = d.argument(leave, "members", ArgumentType::ScoreHolder);
+        d.executes(members, exec_team_leave);
+
+        let modify = d.literal(team, "modify");
+        let team_arg = d.argument(modify, "team", ArgumentType::Word);
+        let display = d.literal(team_arg, "displayName");
+        let display_arg = d.argument(display, "displayName", ArgumentType::Component);
+        d.executes(display_arg, exec_team_modify_display_name);
+        let prefix = d.literal(team_arg, "prefix");
+        let prefix_arg = d.argument(prefix, "prefix", ArgumentType::Component);
+        d.executes(prefix_arg, exec_team_modify_prefix);
+        let suffix = d.literal(team_arg, "suffix");
+        let suffix_arg = d.argument(suffix, "suffix", ArgumentType::Component);
+        d.executes(suffix_arg, exec_team_modify_suffix);
+        let collision = d.literal(team_arg, "collisionRule");
+        for rule in ["never", "pushOwnTeam", "pushOtherTeams", "always"] {
+            let r = d.literal(collision, rule);
+            d.executes(r, exec_team_modify_collision);
         }
     }
 
@@ -8568,6 +8620,384 @@ fn exec_scoreboard_players_list(
     }
 }
 
+// ── Team ────────────────────────────────────────────────────────────────────
+
+/// `team.notFound` (`TeamArgument.getTeam`).
+fn team_not_found(name: &str) -> CommandSyntaxException {
+    simple(fmt_msg(
+        "team.notFound",
+        "Unknown team '%s'",
+        &[name.to_string()],
+    ))
+}
+
+/// Texte brut d'un argument `ComponentArgument` (composant JSON 1.20.1).
+fn team_component_text(raw: &str) -> String {
+    crate::command::components::to_plain_text(&crate::command::components::from_json_str(raw))
+}
+
+/// `ScoreHolderArgument.getNamesWithDefaultWildcard` : sélecteurs `@s`/`@p`/
+/// `@a`/`@r`/`*` → joueur local ; noms/`a,b` séparés par des virgules.
+/// Limite du moteur : un seul joueur local (pas de second joueur à nommer).
+fn team_member_names(raw: &str, player_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part {
+            "@s" | "@p" | "@a" | "@r" | "*" => out.push(player_name.to_string()),
+            other => out.push(other.to_string()),
+        }
+    }
+    out
+}
+
+fn exec_team_list(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let Ok(world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    if world.scoreboard.teams.is_empty() {
+        info(
+            ctx,
+            msg("commands.team.list.teams.empty", "There are no teams"),
+        );
+        return Ok(0);
+    }
+    let mut teams: Vec<&crate::world::scoreboard::Team> =
+        world.scoreboard.teams.values().collect();
+    teams.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<String> = teams.iter().map(|t| t.formatted_display_name()).collect();
+    info(
+        ctx,
+        fmt_msg(
+            "commands.team.list.teams.success",
+            "There are %s team(s): %s",
+            &[names.len().to_string(), names.join(", ")],
+        ),
+    );
+    Ok(names.len() as i32)
+}
+
+fn exec_team_list_members(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let Ok(world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team(&name) else {
+        return Err(team_not_found(&name));
+    };
+    let formatted = team.formatted_display_name();
+    if team.members.is_empty() {
+        info(
+            ctx,
+            fmt_msg(
+                "commands.team.list.members.empty",
+                "There are no members on team %s",
+                &[formatted],
+            ),
+        );
+        return Ok(0);
+    }
+    let mut members = team.members.clone();
+    members.sort();
+    info(
+        ctx,
+        fmt_msg(
+            "commands.team.list.members.success",
+            "Team %s has %s member(s): %s",
+            &[
+                formatted,
+                members.len().to_string(),
+                members.join(", "),
+            ],
+        ),
+    );
+    Ok(members.len() as i32)
+}
+
+fn exec_team_add(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let display = ctx
+        .word("displayName")
+        .map(team_component_text)
+        .unwrap_or_else(|| name.clone());
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    if world.scoreboard.team(&name).is_some() {
+        return Err(simple(msg(
+            "commands.team.add.duplicate",
+            "A team already exists by that name",
+        )));
+    }
+    let team = crate::world::scoreboard::Team {
+        name: name.clone(),
+        display_name: display,
+        ..Default::default()
+    };
+    let formatted = team.formatted_display_name();
+    world.scoreboard.add_team(team);
+    let count = world.scoreboard.teams.len() as i32;
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.add.success",
+            "Created team %s",
+            &[formatted],
+        ),
+    );
+    Ok(count)
+}
+
+fn exec_team_remove(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.remove_team(&name) else {
+        return Err(team_not_found(&name));
+    };
+    let count = world.scoreboard.teams.len() as i32;
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.remove.success",
+            "Removed team %s",
+            &[team.formatted_display_name()],
+        ),
+    );
+    Ok(count)
+}
+
+fn exec_team_empty(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team(&name) else {
+        return Err(team_not_found(&name));
+    };
+    let members = team.members.clone();
+    let formatted = team.formatted_display_name();
+    if members.is_empty() {
+        return Err(simple(msg(
+            "commands.team.empty.unchanged",
+            "Nothing changed. That team is already empty",
+        )));
+    }
+    for member in &members {
+        world.scoreboard.remove_player_from_team(member);
+    }
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.empty.success",
+            "Removed %s member(s) from team %s",
+            &[members.len().to_string(), formatted],
+        ),
+    );
+    Ok(members.len() as i32)
+}
+
+fn team_join(
+    app: &mut App,
+    ctx: &mut Context,
+    name: &str,
+    members: &[String],
+) -> Result<i32, CommandSyntaxException> {
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team(name) else {
+        return Err(team_not_found(name));
+    };
+    let formatted = team.formatted_display_name();
+    for member in members {
+        world.scoreboard.add_player_to_team(member, name);
+    }
+    if members.len() == 1 {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.team.join.success.single",
+                "Added %s to team %s",
+                &[members[0].clone(), formatted],
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.team.join.success.multiple",
+                "Added %s members to team %s",
+                &[members.len().to_string(), formatted],
+            ),
+        );
+    }
+    Ok(members.len() as i32)
+}
+
+fn exec_team_join_self(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let member = app.player_name.clone();
+    team_join(app, ctx, &name, std::slice::from_ref(&member))
+}
+
+fn exec_team_join(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let raw = ctx.word("members").unwrap_or("").to_string();
+    let members = team_member_names(&raw, &app.player_name.clone());
+    team_join(app, ctx, &name, &members)
+}
+
+fn exec_team_leave(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = ctx.word("members").unwrap_or("").to_string();
+    let members = team_member_names(&raw, &app.player_name.clone());
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    for member in &members {
+        world.scoreboard.remove_player_from_team(member);
+    }
+    if members.len() == 1 {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.team.leave.success.single",
+                "Removed %s from any team",
+                &[members[0].clone()],
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.team.leave.success.multiple",
+                "Removed %s members from any team",
+                &[members.len().to_string()],
+            ),
+        );
+    }
+    Ok(members.len() as i32)
+}
+
+fn exec_team_modify_collision(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let Some(rule) = crate::world::scoreboard::CollisionRule::by_name(&ctx.last_node_name) else {
+        return Err(simple("Incorrect argument for command"));
+    };
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    if team.collision_rule == rule {
+        return Err(simple(msg(
+            "commands.team.option.collisionRule.unchanged",
+            "Nothing changed. Collision rule is already that value",
+        )));
+    }
+    team.collision_rule = rule;
+    let formatted = team.formatted_display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.option.collisionRule.success",
+            "Collision rule for team %s is now \"%s\"",
+            &[formatted, rule.display_name()],
+        ),
+    );
+    Ok(0)
+}
+
+fn exec_team_modify_display_name(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let display = team_component_text(ctx.word("displayName").unwrap_or(""));
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    if team.display_name == display {
+        return Err(simple(msg(
+            "commands.team.option.name.unchanged",
+            "Nothing changed. That team already has that name",
+        )));
+    }
+    team.display_name = display;
+    let formatted = team.formatted_display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.option.name.success",
+            "Updated the name of team %s",
+            &[formatted],
+        ),
+    );
+    Ok(0)
+}
+
+fn exec_team_modify_prefix(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let prefix = team_component_text(ctx.word("prefix").unwrap_or(""));
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    team.prefix = prefix.clone();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.option.prefix.success",
+            "Team prefix set to %s",
+            &[prefix],
+        ),
+    );
+    Ok(1)
+}
+
+fn exec_team_modify_suffix(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let suffix = team_component_text(ctx.word("suffix").unwrap_or(""));
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    team.suffix = suffix.clone();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.option.suffix.success",
+            "Team suffix set to %s",
+            &[suffix],
+        ),
+    );
+    Ok(1)
+}
+
 // ─────────────────────────── Entrée du chat ──────────────────────────────────
 
 /// Normalise une commande comme `ChatScreen.normalizeChatMessage` :
@@ -9793,6 +10223,98 @@ mod tests {
             let world = app.world.lock().expect("monde");
             assert!(world.scoreboard.objective("deaths").is_none());
         }
+    }
+
+    #[test]
+    fn commande_team_collision_rule_et_membres() {
+        use crate::world::scoreboard::CollisionRule;
+
+        let mut app = test_app();
+        let player = app.player_name.clone();
+
+        let lines = run_command(&mut app, "/team add bleu");
+        assert!(
+            text(&lines).contains("Created team [bleu]"),
+            "{}",
+            text(&lines)
+        );
+        assert!(text(&run_command(&mut app, "/team add bleu")).contains("already exists"));
+        let lines = run_command(&mut app, "/team add rouge {\"text\":\"Rouge\"}");
+        assert!(
+            text(&lines).contains("Created team [Rouge]"),
+            "{}",
+            text(&lines)
+        );
+
+        // `join <team>` sans membres : joueur source.
+        assert!(text(&run_command(&mut app, "/team join bleu")).contains(&player));
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.scoreboard.team("bleu").unwrap().members, vec![player.clone()]);
+        }
+        assert!(text(&run_command(&mut app, "/team list")).contains("[bleu]"));
+        assert!(text(&run_command(&mut app, "/team list bleu")).contains(&player));
+
+        // `modify <team> collisionRule <never|pushOwnTeam|pushOtherTeams|always>`.
+        for (lit, expected) in [
+            ("never", CollisionRule::Never),
+            ("pushOwnTeam", CollisionRule::PushOwnTeam),
+            ("pushOtherTeams", CollisionRule::PushOtherTeams),
+            ("always", CollisionRule::Always),
+        ] {
+            let lines = run_command(
+                &mut app,
+                &format!("/team modify bleu collisionRule {lit}"),
+            );
+            assert!(!lines.is_empty(), "message de succès {lit}");
+            assert!(
+                text(&lines).contains("Collision rule for team [bleu]"),
+                "{}",
+                text(&lines)
+            );
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.scoreboard.team("bleu").unwrap().collision_rule, expected);
+        }
+        // Valeur inchangée : erreur `commands.team.option.collisionRule.unchanged`.
+        let lines = run_command(&mut app, "/team modify bleu collisionRule always");
+        assert!(
+            text(&lines).contains("Nothing changed"),
+            "{}",
+            text(&lines)
+        );
+        let lines = run_command(&mut app, "/team modify absente collisionRule never");
+        assert!(
+            text(&lines).contains("Unknown team 'absente'"),
+            "{}",
+            text(&lines)
+        );
+
+        // `modify … displayName` (composant JSON).
+        let lines = run_command(&mut app, "/team modify bleu displayName {\"text\":\"Bleue\"}");
+        assert!(!lines.is_empty());
+        assert_eq!(
+            app.world.lock().unwrap().scoreboard.team("bleu").unwrap().display_name,
+            "Bleue"
+        );
+
+        // `leave` / `empty` / `remove`.
+        let lines = run_command(&mut app, &format!("/team leave {player}"));
+        assert!(text(&lines).contains("Removed"), "{}", text(&lines));
+        assert!(app
+            .world
+            .lock()
+            .unwrap()
+            .scoreboard
+            .team("bleu")
+            .unwrap()
+            .members
+            .is_empty());
+        let lines = run_command(&mut app, "/team empty bleu");
+        assert!(text(&lines).contains("Nothing changed"), "{}", text(&lines));
+        run_command(&mut app, "/team join bleu");
+        assert!(text(&run_command(&mut app, "/team empty bleu")).contains("Removed"));
+        assert!(text(&run_command(&mut app, "/team remove rouge")).contains("Removed team [Rouge]"));
+        assert!(app.world.lock().unwrap().scoreboard.team("rouge").is_none());
     }
 
     #[test]

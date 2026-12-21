@@ -23,6 +23,8 @@
 //       (bannière : `BannerBlockEntity.TAG_PATTERNS` ; hashname + `DyeColor.id`)
 //   BlockEntityTag: {id:"minecraft:banner", Base:14, Patterns:[…]}
 //       (bouclier décoré : `ShieldItem.TAG_BASE_COLOR` + motifs de la bannière)
+//   BlockEntityTag: {sherds:["minecraft:brick", "minecraft:heart_pottery_sherd", …]}
+//       (pot décoré : `DecoratedPotBlockEntity.Decorations.save` ; ordre back, left, right, front)
 //
 // Les identifiants d'enchantement sont stockés sous forme **courte**
 // (`sharpness`, sans namespace), comme le registre [`super::enchant`]. La
@@ -694,6 +696,12 @@ pub struct ItemMeta {
     /// `BlockEntityTag.note_block_sound` d'un crâne/tête (identifiant de son
     /// personnalisé de bloc de note).
     pub note_block_sound: Option<String>,
+    /// `BlockEntityTag.sherds` d'un **pot décoré**
+    /// (`DecoratedPotBlockEntity.Decorations.save` / `load`) : quatre
+    /// identifiants d'item avec namespace, dans l'ordre du record
+    /// `back, left, right, front` (`minecraft:brick` pour une face nue).
+    /// `None` = champ absent (pot neuf sans NBT de block entity).
+    pub sherds: Option<[String; 4]>,
 }
 
 impl ItemMeta {
@@ -733,6 +741,7 @@ impl ItemMeta {
             && self.block_entity_record.is_none()
             && self.skull_owner_nbt.is_none()
             && self.note_block_sound.is_none()
+            && self.sherds.is_none()
     }
 
     /// `PotionUtils.getMobEffects(stack)` : effets de la potion de base puis
@@ -1289,22 +1298,29 @@ impl ItemMeta {
         let has_note_sound_field = existing_bet
             .as_ref()
             .is_some_and(|v| v.iter().any(|(k, _)| k == "note_block_sound"));
+        let has_sherds_field = existing_bet
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|(k, _)| k == "sherds"));
         let has_banner = !self.patterns.is_empty() || self.shield_base.is_some();
         let has_container_items = !self.block_entity_items.is_empty();
         let has_record = self.block_entity_record.is_some();
         let has_note_sound = self.note_block_sound.is_some();
+        let has_sherds = self.sherds.is_some();
         let banner_removed = !has_banner && (has_patterns_field || has_base_field);
         let items_removed = !has_container_items && has_items_field;
         let record_removed = !has_record && has_record_field;
         let note_sound_removed = !has_note_sound && has_note_sound_field;
+        let sherds_removed = !has_sherds && has_sherds_field;
         if has_banner
             || has_container_items
             || has_record
             || has_note_sound
+            || has_sherds
             || banner_removed
             || items_removed
             || record_removed
             || note_sound_removed
+            || sherds_removed
         {
             let mut bet = Tag::Compound(existing_bet.unwrap_or_default());
             if has_note_sound {
@@ -1433,6 +1449,26 @@ impl ItemMeta {
                         bet.remove("id");
                     }
                 }
+            }
+            // `DecoratedPotBlockEntity.Decorations.save` : liste de 4 chaînes
+            // (`back`, `left`, `right`, `front`) toujours écrite quand le champ
+            // est porté par la pile (loot `copy_nbt` du pot décoré).
+            if has_sherds {
+                if let Some(sherds) = &self.sherds {
+                    let items = sherds
+                        .iter()
+                        .map(|sherd| Tag::String(with_namespace(sherd)))
+                        .collect();
+                    bet.set(
+                        "sherds",
+                        Tag::List {
+                            elem_type: 8, // String
+                            items,
+                        },
+                    );
+                }
+            } else if sherds_removed {
+                bet.remove("sherds");
             }
             if matches!(&bet, Tag::Compound(v) if v.is_empty()) {
                 tag.remove("BlockEntityTag");
@@ -1735,6 +1771,22 @@ impl ItemMeta {
                 .find(|(k, _)| k == "Base")
                 .and_then(|(_, v)| tag_i32(v))
                 .map(dye_by_id);
+            // `DecoratedPotBlockEntity.Decorations.load` : `sherds` est une
+            // liste de chaînes (ordre back, left, right, front) ; une face
+            // manquante ou vide retombe sur `Items.BRICK` (`itemFromTag`).
+            if let Some(Tag::List { items, .. }) =
+                bet.iter().find(|(k, _)| k == "sherds").map(|(_, v)| v)
+            {
+                let sherd = |i: usize| -> String {
+                    items
+                        .get(i)
+                        .and_then(|t| t.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(with_namespace)
+                        .unwrap_or_else(|| "minecraft:brick".to_string())
+                };
+                meta.sherds = Some([sherd(0), sherd(1), sherd(2), sherd(3)]);
+            }
             // `BlockEntityTag.Items` : contenu d'une boîte de shulker
             // (`ContainerHelper.loadAllItems`).
             if let Some(Tag::List { items, .. }) =
@@ -2214,6 +2266,108 @@ mod tests {
                 .and_then(|t| t.get("pattern"))
                 .and_then(|p| p.as_str()),
             Some("minecraft:coast")
+        );
+    }
+
+    #[test]
+    fn pot_decore_sherds_nbt_aller_retour() {
+        // `DecoratedPotBlockEntity.Decorations.save` : `BlockEntityTag.sherds`
+        // = liste de 4 chaînes namespacées (back, left, right, front).
+        let sherds = [
+            "minecraft:heart_pottery_sherd".to_string(),
+            "minecraft:brick".to_string(),
+            "minecraft:skull_pottery_sherd".to_string(),
+            "minecraft:brick".to_string(),
+        ];
+        let meta = ItemMeta {
+            sherds: Some(sherds.clone()),
+            ..ItemMeta::default()
+        };
+        assert!(!meta.is_empty());
+        let nbt = meta.to_nbt();
+        let bet = nbt
+            .get("BlockEntityTag")
+            .and_then(Tag::as_compound)
+            .expect("BlockEntityTag");
+        let list = bet
+            .iter()
+            .find(|(k, _)| k == "sherds")
+            .map(|(_, v)| v)
+            .and_then(Tag::as_list)
+            .expect("sherds");
+        assert_eq!(list.len(), 4);
+        assert_eq!(
+            list.iter()
+                .map(|t| t.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "minecraft:heart_pottery_sherd",
+                "minecraft:brick",
+                "minecraft:skull_pottery_sherd",
+                "minecraft:brick"
+            ]
+        );
+        assert_eq!(ItemMeta::from_nbt(&nbt), meta);
+
+        // Sans namespace dans le champ : `with_namespace` rétablit
+        // `minecraft:` à l'écriture.
+        let short = ItemMeta {
+            sherds: Some([
+                "angler_pottery_sherd".to_string(),
+                "brick".to_string(),
+                "brick".to_string(),
+                "brick".to_string(),
+            ]),
+            ..ItemMeta::default()
+        };
+        let short_nbt = short.to_nbt();
+        let read = ItemMeta::from_nbt(&short_nbt);
+        assert_eq!(
+            read.sherds,
+            Some([
+                "minecraft:angler_pottery_sherd".to_string(),
+                "minecraft:brick".to_string(),
+                "minecraft:brick".to_string(),
+                "minecraft:brick".to_string(),
+            ])
+        );
+
+        // Liste courte ou entrée vide : les faces absentes retombent sur brick
+        // (`Decorations.itemFromTag`).
+        let mut java = Tag::Compound(Vec::new());
+        let mut bet = Tag::Compound(Vec::new());
+        bet.set(
+            "sherds",
+            Tag::List {
+                elem_type: 8,
+                items: vec![
+                    Tag::String("minecraft:prize_pottery_sherd".to_string()),
+                    Tag::String(String::new()),
+                ],
+            },
+        );
+        bet.set("unknown", Tag::Int(3));
+        java.set("BlockEntityTag", bet);
+        let parsed = ItemMeta::from_nbt(&java);
+        assert_eq!(
+            parsed.sherds,
+            Some([
+                "minecraft:prize_pottery_sherd".to_string(),
+                "minecraft:brick".to_string(),
+                "minecraft:brick".to_string(),
+                "minecraft:brick".to_string(),
+            ])
+        );
+
+        // Effacer `sherds` retire la clé sans toucher au reste du compound.
+        let cleared = ItemMeta::default().to_nbt_preserving(&parsed.to_nbt_preserving(&java));
+        assert!(cleared.get("BlockEntityTag").and_then(|b| b.get("sherds")).is_none());
+        assert_eq!(
+            cleared
+                .get("BlockEntityTag")
+                .and_then(|b| b.get("unknown"))
+                .and_then(Tag::as_i32),
+            Some(3)
         );
     }
 

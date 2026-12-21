@@ -37,8 +37,9 @@
 //     slot 18×18 `stats_icons.png` (icône item à +2/+2) et six colonnes
 //     Vanilla (miné, cassé, fabriqué, utilisé, ramassé, jeté) à
 //     `rowLeft + 115 + 40·i`, valeurs alignées à droite — `item_rows`
-//     (Picked Up + Crafted natif) / `item_rows_java` (les cinq catégories
-//     Java). L'ordre reste celui du registre (tri Vanilla par défaut).
+//     (Picked Up + Crafted + Used natif) / `item_rows_java` (les cinq
+//     catégories Java). L'ordre reste celui du registre (tri Vanilla par
+//     défaut).
 //   · Mobs : `MobsStatisticsList` — largeur 220, pas 36 (3 lignes), uniquement
 //     les mobs non nuls ; nom blanc puis « You killed… » et « … killed you… »
 //     en gris (0x909090), ou 0x606060 quand le compteur est nul — `mob_rows`
@@ -51,8 +52,11 @@
 // Les champs d'`App` vivent dans `main.rs` (hors périmètre) : les compteurs
 // sont donc stockés dans [`Statistics`], protégés par un mutex global
 // ([`stats`] / [`snapshot`]) et incrémentés depuis `app/gameplay.rs`
-// (tick de jeu, distance, sauts, minage, ramassages, interactions) et
-// `App::update_statistics_frame` (morts, crafts prélevés d'un conteneur).
+// (tick de jeu, distance, sauts, minage, ramassages, interactions, items
+// utilisés) et `App::update_statistics_frame` (morts, crafts prélevés d'un
+// conteneur). `minecraft:used` natif vit dans `Statistics::used_items`
+// (id d'item `items.json` → u64) ; le monde Java utilise déjà `JavaStats::used`
+// (import/export `stats/<uuid>.json`, colonne « Utilisé »).
 //
 // Câblage prévu (côté App) :
 //   - molette : `App::statistics_scroll_wheel(wheel, gh)` — à appeler dans
@@ -370,6 +374,10 @@ pub struct Statistics {
     /// Items **purs** fabriqués (`minecraft:crafted`), indexés par id d'item
     /// (`items.json`) — les blocs restent dans `crafted_items` (id de bloc).
     pub crafted_items_pure: BTreeMap<u16, u64>,
+    /// Objets utilisés par item (`minecraft:used`, `Stats.ITEM_USED`),
+    /// indexés par id d'item (`items.json`, blocs et items purs confondus
+    /// comme l'onglet Items).
+    pub used_items: BTreeMap<u16, u64>,
     /// Mobs tués par type (clé = `MobKind::name()`, ex. `minecraft:zombie`).
     pub mob_kills_by_kind: BTreeMap<&'static str, u64>,
     /// Dernier état `App.dead` (détection de la transition de mort).
@@ -408,6 +416,7 @@ impl Statistics {
             picked_items: BTreeMap::new(),
             crafted_items: BTreeMap::new(),
             crafted_items_pure: BTreeMap::new(),
+            used_items: BTreeMap::new(),
             mob_kills_by_kind: BTreeMap::new(),
             was_dead: false,
             craft_watch: None,
@@ -524,6 +533,12 @@ impl Statistics {
         }
         self.items_crafted += count as u64;
         *self.crafted_items_pure.entry(item_id).or_insert(0) += count as u64;
+    }
+
+    /// Un item utilisé (`Player.awardStat(Stats.ITEM_USED.get(item))`) :
+    /// incrémente `minecraft:used` pour `item_id` (id d'item `items.json`).
+    pub fn add_item_used(&mut self, item_id: u16) {
+        *self.used_items.entry(item_id).or_insert(0) += 1;
     }
 
     /// Oublie l'observation du conteneur (fenêtre fermée).
@@ -1011,12 +1026,13 @@ fn item_rows_inner(stats: &Statistics, java: Option<&JavaStats>) -> Vec<StatsEnt
                             None => stats.crafted_items_pure.get(&e.item_id).copied(),
                         }
                         .unwrap_or(0);
-                        let value = picked + crafted;
-                        // Le moteur ne suit pas les compteurs par item
-                        // « used/broken/dropped » ni « mined » par bloc.
+                        let used = stats.used_items.get(&e.item_id).copied().unwrap_or(0);
+                        let value = picked + crafted + used;
+                        // Le moteur ne suit pas encore les compteurs par item
+                        // « broken/dropped » ni « mined » par bloc.
                         (
                             value,
-                            vec![0, 0, crafted, 0, picked, 0]
+                            vec![0, 0, crafted, used, picked, 0]
                                 .into_iter()
                                 .map(format_integer)
                                 .collect(),
@@ -1039,8 +1055,8 @@ fn item_rows_inner(stats: &Statistics, java: Option<&JavaStats>) -> Vec<StatsEnt
 }
 
 /// Lignes de l'onglet Items (monde natif) : tout le registre d'items, trié
-/// alphabétiquement, compteur d'obtention à droite (Picked Up + Crafted ;
-/// 0 si jamais obtenu).
+/// alphabétiquement, compteur d'obtention à droite (Picked Up + Crafted +
+/// Used ; 0 si jamais obtenu).
 pub fn item_rows(stats: &Statistics) -> Vec<StatsEntryRow> {
     item_rows_inner(stats, None)
 }
@@ -1211,6 +1227,7 @@ pub fn tab_enabled(tab: usize, stats: &Statistics, java: Option<&JavaStats>) -> 
             stats.picked_items.values().any(|value| *value > 0)
                 || stats.crafted_items.values().any(|value| *value > 0)
                 || stats.crafted_items_pure.values().any(|value| *value > 0)
+                || stats.used_items.values().any(|value| *value > 0)
         }
         (2, Some(java)) => positive_i64(&java.killed) || positive_i64(&java.killed_by),
         (2, None) => {
@@ -2144,6 +2161,70 @@ mod tests {
         assert!(find("Cobblestone").nonzero);
         assert!(!find("Stone").nonzero, "0 → absent de la liste dessinée");
         assert_eq!(find("Coal").columns.len(), 6, "six colonnes Vanilla");
+    }
+
+    /// `Stats.ITEM_USED` natif : compteur par item, colonne « Utilisé »
+    /// (index 3), valeur cumulée et onglet Items activé même par `used` seul.
+    #[test]
+    fn item_used_native_counter_and_column() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut stats = Statistics::new();
+        let bow = crate::minecraft_data::item_id_by_name("bow").unwrap() as u16;
+        stats.add_item_used(bow);
+        stats.add_item_used(bow);
+        assert_eq!(stats.used_items.get(&bow), Some(&2));
+        assert!(tab_enabled(1, &stats, None), "used seul active Items");
+        assert_eq!(visible_row_count_for_tab(1, &stats, None), 1);
+
+        let rows = item_rows(&stats);
+        let row = rows.iter().find(|r| r.label == "Bow").unwrap();
+        assert_eq!(row.columns.len(), 6);
+        assert_eq!(row.columns[3], "2", "colonne Utilisé");
+        assert_eq!(row.value, "2", "valeur cumulée = picked + crafted + used");
+        assert!(row.nonzero);
+
+        // Cumul avec ramassage/craft et item de bloc (id d'item `items.json`).
+        let stone = crate::minecraft_data::item_id_by_name("stone").unwrap() as u16;
+        stats.add_item_used(stone);
+        let rows = item_rows(&stats);
+        let stone_row = rows.iter().find(|r| r.label == "Stone").unwrap();
+        assert_eq!(stone_row.columns[3], "1");
+        assert_eq!(stone_row.value, "1");
+    }
+
+    /// `minecraft:used` Java : aller-retour via l'écriture/lecture du JSON
+    /// `stats/<uuid>.json` (`JavaStats`) et affichage dans la colonne Utilisé.
+    #[test]
+    fn java_used_serialisation_aller_retour() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mcrs_stats_used_{}_{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        let mut java = JavaStats::default();
+        java.used.insert("minecraft:bow".to_string(), 4);
+        java.used.insert("minecraft:flint_and_steel".to_string(), 1);
+        let uuid = [1, 2, 3, 4];
+        let written =
+            crate::world::java_stats::write_stats(&dir, Some(uuid), &java).expect("write_stats");
+        assert!(written.is_file(), "fichier stats écrit");
+        let read = crate::world::java_stats::load_stats(&dir, Some(uuid)).expect("load_stats");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, java);
+
+        let rows = item_rows_java(&Statistics::new(), &read);
+        let bow = rows.iter().find(|r| r.label == "Bow").unwrap();
+        assert_eq!(bow.columns[3], "4", "colonne Utilisé Java");
+        assert_eq!(bow.value, "4");
+        let flint = rows
+            .iter()
+            .find(|r| r.label == "Flint and Steel")
+            .unwrap();
+        assert_eq!(flint.columns[3], "1");
     }
 
     /// `MobsStatisticsList` : seules les lignes non nulles sont dessinées ;

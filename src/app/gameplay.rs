@@ -641,30 +641,34 @@ fn on_climbable_at(
 
 /// `EntitySelector.pushableBy(joueur)` + `LivingEntity.isPushable()` réduits
 /// au joueur seul : mob vivant, AABB qui intersecte celle du joueur (critère
-/// `Level.getEntities(this, getBoundingBox(), …)`), et non accroché à un
-/// bloc grimpable (`LivingEntity.onClimbable` via [`on_climbable_at`]).
-///
-/// Équipes : `isAlliedTo` / `Team.isAlliedTo` est porté pour le balayage
-/// (`scoreboard_allied`). `EntitySelector.pushableBy` évalue la
+/// `Level.getEntities(this, getBoundingBox(), …)`), non accroché à un bloc
+/// grimpable (`LivingEntity.onClimbable` via [`on_climbable_at`]), et
 /// `Team.CollisionRule` des deux camps (`NEVER`, `PUSH_OWN_TEAM`,
-/// `PUSH_OTHER_TEAMS`), mais `crate::world::scoreboard::Team` n'a pas de champ
-/// `collision_rule` : seule la règle par défaut `ALWAYS` est représentable,
-/// donc la poussée reste inchangée (écart documenté, hors périmètre).
+/// `PUSH_OTHER_TEAMS`, défaut `ALWAYS`) via
+/// [`crate::world::scoreboard::collision_rule_allows_push`].
 fn mob_pushable_by_player(
     world: &crate::world::world::World,
     mob: &crate::entity::mob::Mob,
     player_aabb: &crate::physics::collision::Aabb,
+    player_name: &str,
 ) -> bool {
     if !mob.is_alive() || !mob.aabb().intersects(player_aabb) {
         return false;
     }
-    !on_climbable_at(
+    if on_climbable_at(
         world,
         mob.position.x,
         mob.position.y,
         mob.position.z,
         false,
-    )
+    ) {
+        return false;
+    }
+    let scoreboard = &world.scoreboard;
+    let pusher_team = scoreboard.player_team(player_name);
+    let mob_team = mob_scoreboard_name(mob)
+        .and_then(|name| scoreboard.player_team(&name));
+    crate::world::scoreboard::collision_rule_allows_push(pusher_team, mob_team)
 }
 
 /// `Attributes.MOVEMENT_SPEED` de base du joueur (`Player.createAttributes` :
@@ -887,20 +891,6 @@ fn item_use_particles_n(
         .collect()
 }
 
-/// `Scoreboard.getPlayersTeam(scoreboardName)` : équipe scoreboard d'un nom
-/// de membre (`getScoreboardName()` = nom de profil pour `Player`, UUID
-/// Java pour les autres entités).
-fn scoreboard_team_name<'a>(
-    scoreboard: &'a crate::world::scoreboard::Scoreboard,
-    member: &str,
-) -> Option<&'a str> {
-    scoreboard
-        .teams
-        .values()
-        .find(|team| team.members.iter().any(|m| m == member))
-        .map(|team| team.name.as_str())
-}
-
 /// `Entity.isAlliedTo(Entity)` + `Team.isAlliedTo(Team)` : vrai seulement si
 /// les deux entités appartiennent à la **même** équipe (faux si l'une n'en a
 /// pas, comme `Team.isAlliedTo(null)`).
@@ -909,13 +899,7 @@ fn scoreboard_allied(
     member_a: &str,
     member_b: &str,
 ) -> bool {
-    match (
-        scoreboard_team_name(scoreboard, member_a),
-        scoreboard_team_name(scoreboard, member_b),
-    ) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
+    scoreboard.members_allied(member_a, member_b)
 }
 
 /// `Entity.getScoreboardName()` pour un mob : `getStringUUID()` ; l'UUID Java
@@ -3661,18 +3645,9 @@ impl App {
     /// `DecoratedPotBlock.getDrops` (1.20.1) : avec un outil du tag
     /// `breaks_decorated_pots` **sans** soie, la `DynamicLoot` `minecraft:sherds`
     /// remplace le pot et fait tomber les quatre items de décoration (brick
-    /// compris) ; sinon le pot tombe.
-    ///
-    /// Écart documenté (hors périmètre `gameplay.rs`) : la table de butin
-    /// applique `copy_nbt` de `block_entity.sherds` vers
-    /// `BlockEntityTag.sherds` (liste de 4 chaînes) sur la pile du pot, mais
-    /// `ItemMeta` (`src/minecraft_data/item_meta.rs`) n'a pas de champ pour
-    /// `BlockEntityTag.sherds` (`to_nbt`/`from_nbt` ne le lisent ni ne
-    /// l'écrivent). Le pot tombé perd donc ses décorations, et sa pose
-    /// (`register_placed_block_entity`) recrée des `PotDecorations::bricks()`.
-    /// Il faudrait un champ `sherds: Option<[String; 4]>` dans `ItemMeta`
-    /// (sérialisation `BlockEntityTag.sherds` + `BlockItem.updateCustomBlockEntityTag`
-    /// / `DecoratedPotBlockEntity.setFromItem` à la pose).
+    /// compris) ; sinon le pot tombe avec `copy_nbt` de `block_entity.sherds`
+    /// vers `BlockEntityTag.sherds` (quatre chaînes, `back, left, right,
+    /// front`) porté par `ItemMeta::sherds`.
     fn spawn_decorated_pot_drops(
         &mut self,
         tool: crate::minecraft_data::loot::HeldTool<'_>,
@@ -3693,13 +3668,21 @@ impl App {
         } else {
             vec!["decorated_pot".to_string()]
         };
+        let pot_meta = if shatter {
+            None
+        } else {
+            Some(crate::minecraft_data::ItemMeta {
+                sherds: Some(decorations.to_list().map(|sherd| format!("minecraft:{sherd}"))),
+                ..Default::default()
+            })
+        };
         for name in names {
             let Some(item_id) =
                 crate::minecraft_data::item_id_by_name(&name).and_then(|id| u16::try_from(id).ok())
             else {
                 continue;
             };
-            let ent = ItemEntity::spawn_item(
+            let mut ent = ItemEntity::spawn_item(
                 item_id,
                 item_render_block(&name),
                 1,
@@ -3708,6 +3691,7 @@ impl App {
                 bz,
                 &mut self.rng,
             );
+            ent.meta = pot_meta.clone();
             self.items.push(ent);
         }
     }
@@ -4977,7 +4961,7 @@ impl App {
             // les passagers restant dans `list.size()`.
             if self.game_rules.get("maxEntityCramming") > 0 {
                 for mob in &self.mobs {
-                    if mob_pushable_by_player(&world, mob, &aabb) {
+                    if mob_pushable_by_player(&world, mob, &aabb, &self.player_name) {
                         cramming_total += 1;
                         if mob.ai.riding.is_none() {
                             cramming_non_passengers += 1;
@@ -6065,6 +6049,8 @@ impl App {
         if let Some((kind, chest)) = boat_kind_for_item(held_name) {
             if let Some(pos) = self.vehicle_spawn_position() {
                 self.spawn_boat_at(kind, chest, pos);
+                // `BoatItem.use` : `awardStat(Stats.ITEM_USED.get(this))`.
+                self.award_stat_item_used(stack);
                 if !self.game_mode.is_creative_like() {
                     self.inventory.consume_held();
                 }
@@ -6085,7 +6071,11 @@ impl App {
         // vide → la pièce s'équipe, la main se vide ; sinon échange). `fail`
         // Vanilla (pièce identique) consomme aussi le clic.
         if armor_info(stack).is_some() {
-            self.inventory.equip_held_armor();
+            // `Equipable.swapWithEquipmentSlot` :
+            // `awardStat(Stats.ITEM_USED.get(item))` si l'échange réussit.
+            if self.inventory.equip_held_armor() {
+                self.award_stat_item_used(stack);
+            }
             self.hand_main_height = 0.0; // `ItemInHandRenderer.itemUsed`
             return true;
         }
@@ -6108,6 +6098,8 @@ impl App {
         // Longue-vue (`SpyglassItem.use`, durée 1200) : `isScoping` masque la
         // main pendant la visée, comme Vanilla.
         if stack.item && held_name == "spyglass" {
+            // `SpyglassItem.use` : `awardStat(Stats.ITEM_USED.get(this))`.
+            self.award_stat_item_used(stack);
             self.player_health.use_item = Some(ItemUse {
                 item_id: stack.id,
                 is_item: stack.item,
@@ -6131,6 +6123,9 @@ impl App {
                     let proj = projectile::Projectile::firework_attached(&p, fireworks, &mut rng);
                     self.rng = rng;
                     projectile::spawn_projectile(proj);
+                    // `FireworkRocketItem.use` :
+                    // `awardStat(Stats.ITEM_USED.get(this))`.
+                    self.award_stat_item_used(stack);
                     if !self.game_mode.is_creative_like() {
                         self.inventory.consume_held();
                     }
@@ -6252,6 +6247,8 @@ impl App {
                 );
             }
             self.player_health.add_item_cooldown(stack.id, 20);
+            // `EnderpearlItem.use` : `awardStat(Stats.ITEM_USED.get(this))`.
+            self.award_stat_item_used(stack);
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -6289,6 +6286,9 @@ impl App {
                     sound_pitch,
                 );
             }
+            // `ExperienceBottleItem.use` :
+            // `awardStat(Stats.ITEM_USED.get(this))`.
+            self.award_stat_item_used(stack);
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -6371,6 +6371,9 @@ impl App {
                     1.2,
                 );
             }
+            // `EnderEyeItem.use` : `awardStat(Stats.ITEM_USED.get(this))`
+            // seulement quand une cible stronghold existe (lancement effectif).
+            self.award_stat_item_used(stack);
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -6457,6 +6460,10 @@ impl App {
                 ],
             );
         }
+        // `BottleItem.turnBottleIntoItem` :
+        // `awardStat(Stats.ITEM_USED.get(this))`.
+        let held = self.inventory.selected_stack();
+        self.award_stat_item_used(held);
         self.apply_filled_result("potion");
         true
     }
@@ -6533,6 +6540,9 @@ impl App {
                 [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
             );
         }
+        // `BucketItem.use` : `awardStat(Stats.ITEM_USED.get(this))`.
+        let held = self.inventory.selected_stack();
+        self.award_stat_item_used(held);
         self.apply_filled_result(bucket_name);
         self.request_remesh(pos.0, pos.2);
         true
@@ -6754,6 +6764,10 @@ impl App {
                 }
             }
         }
+        // `BucketItem.use` / `SolidBucketItem.useOn` (via `ItemStack.useOn`) :
+        // `awardStat(Stats.ITEM_USED.get(this))` sur l'item utilisé.
+        let held = self.inventory.selected_stack();
+        self.award_stat_item_used(held);
         // `BucketItem.getEmptySuccessItem` / `SolidBucketItem.useOn` : hors
         // créatif la main devient un seau vide ; en créatif le seau est gardé.
         if !self.game_mode.is_creative_like() {
@@ -6953,6 +6967,9 @@ impl App {
                     self.replace_held_with_item("bucket");
                 }
             }
+            // `MilkBucketItem.finishUsingItem` :
+            // `awardStat(Stats.ITEM_USED.get(this))`.
+            self.award_stat_item_used(stack);
             // `consume_item` Vanilla déclenché par `completeUsingItem` (lait).
             self.advancement_item_consumed_stack(stack, meta);
             return;
@@ -6976,6 +6993,9 @@ impl App {
                     self.give_or_drop_item("glass_bottle");
                 }
             }
+            // `PotionItem.finishUsingItem` :
+            // `player.awardStat(Stats.ITEM_USED.get(this))`.
+            self.award_stat_item_used(stack);
             self.advancement_item_consumed_stack(stack, meta);
             return;
         }
@@ -6983,6 +7003,9 @@ impl App {
             return;
         };
         self.player_health.eat(&props);
+        // `Player.eat` : `awardStat(Stats.ITEM_USED.get(item))` (aliments,
+        // miel compris).
+        self.award_stat_item_used(stack);
         // Effets de statut (`Item.finishUsingItem` → `MobEffectInstance`) :
         // chance tirée sur le RNG du monde, durée et amplificateur Vanilla.
         let mut rng = self.rng;
@@ -7198,19 +7221,45 @@ impl App {
         true
     }
 
+    /// Id d'item (`items.json`) d'une pile pour `Stats.ITEM_USED` : un bloc
+    /// tenu est converti en id d'item (`item_for_block`), comme dans l'onglet
+    /// Items (`picked_items`).
+    fn stat_item_id(stack: ItemStack) -> Option<u16> {
+        if stack.is_empty() {
+            None
+        } else if stack.item {
+            Some(stack.id)
+        } else {
+            crate::minecraft_data::item_for_block(stack.id)
+        }
+    }
+
+    /// `Player.awardStat(Stats.ITEM_USED.get(item))` : incrémente
+    /// `minecraft:used` pour l'item de `stack` (une fois par utilisation).
+    pub(crate) fn award_stat_item_used(&self, stack: ItemStack) {
+        if let Some(item_id) = Self::stat_item_id(stack) {
+            statistics::stats().add_item_used(item_id);
+        }
+    }
+
     /// `Player.hurtCurrentlyUsedShield` (l.857-880) : `1 + floor(damage)` de
     /// durabilité si `damage >= 3`, casse de l'item s'il atteint 0
     /// (`broadcastBreakEvent` → `LivingEntity.handleEntityEvent(47/48)` →
     /// `breakItem` : son `item.break` + 5 éclats `ParticleTypes.ITEM` de
     /// l'item cassé, en plus du son `item.shield.break` de
-    /// `hurtCurrentlyUsedShield`), arrêt de l'utilisation.
-    ///
-    /// Écart documenté : `awardStat(Stats.ITEM_USED.get(useItem))` (l.860,
-    /// sur chaque blocage de bouclier réussi) n'est pas enregistrée —
-    /// `Statistics` (`src/statistics.rs`) n'a pas de compteur `used` par item.
+    /// `hurtCurrentlyUsedShield`), arrêt de l'utilisation. Chaque blocage
+    /// réussi enregistre `Stats.ITEM_USED` sur le bouclier (l.860).
     pub fn hurt_used_shield(&mut self, damage: f32) {
         if !self.player_health.is_using_shield() {
             return;
+        }
+        if let Some(use_state) = self.player_health.use_item {
+            self.award_stat_item_used(ItemStack {
+                id: use_state.item_id,
+                count: 1,
+                item: use_state.is_item,
+                ..ItemStack::EMPTY
+            });
         }
         let loss = crate::entity::health::PlayerHealth::shield_durability_loss(damage);
         if loss == 0 || self.game_mode.is_creative_like() {
@@ -7347,6 +7396,10 @@ impl App {
             mob.position.z,
         ];
         self.mobs.push(mob);
+        // `SpawnEggItem.useOnBlock` :
+        // `awardStat(Stats.ITEM_USED.get(this))` après le spawn.
+        let held = self.inventory.selected_stack();
+        self.award_stat_item_used(held);
         if !self.game_mode.is_creative_like() {
             self.inventory.consume_held();
         }
@@ -7418,6 +7471,9 @@ impl App {
         let bobber = eye + forward * 8.0;
         let bobber = cgmath::Vector3::new(bobber.x, bobber.y, bobber.z);
         if self.worlds.fishing.start_cast(bobber) {
+            // `FishingRodItem.use` : `awardStat(Stats.ITEM_USED.get(this))`
+            // au lancer (pas à la remontée).
+            self.award_stat_item_used(self.inventory.selected_stack());
             // `FishingRodItem.use` → `FISHING_BOBBER_THROW`, volume 0,5.
             let pitch = crate::world::fishing::rod_sound_pitch(&mut self.rng);
             if let Some(audio) = &mut self.audio {
@@ -7859,18 +7915,17 @@ impl App {
     /// `use_remaining` à `render/hand.rs::bow_transform` (au repos avant
     /// `process_actions`, la main revient à l'équipement normal).
     ///
-    /// Écart documenté : la statistique `minecraft:used`
-    /// (`player.awardStat(Stats.ITEM_USED.get(this))` en fin de
-    /// `BowItem.releaseUsing`) n'est pas enregistrée — `Statistics`
-    /// (`src/statistics.rs`, hors périmètre) n'a pas de compteur `used` par
-    /// item. Flèches spectrales et trempées (`ItemTags.ARROWS`, NBT `Potion`
+    /// Flèches spectrales et trempées (`ItemTags.ARROWS`, NBT `Potion`
     /// conservé) portées. Le son `BowShoot` est joué ; `ArrowHit` l'est à
-    /// l'impact (`app::mobs::update_projectiles`).
+    /// l'impact (`app::mobs::update_projectiles`). Un tir réussi enregistre
+    /// `Stats.ITEM_USED` sur l'arc (`player.awardStat(Stats.ITEM_USED.get(this))`
+    /// en fin de `BowItem.releaseUsing`).
     fn release_bow(&mut self, use_ticks: i32) {
         let power = bow_power_for_time(use_ticks);
         if power < 0.1 {
             return; // `if (!((double)f < 0.1D))` — tir trop faible : rien
         }
+        let bow_stack = self.inventory.selected_stack();
         let creative = self.game_mode.is_creative_like();
         let (power_level, punch_level, flame_level, infinity_level) =
             self.inventory.held_meta().map_or((0, 0, 0, 0), |meta| {
@@ -7943,19 +7998,18 @@ impl App {
                 self.consume_arrow_slot(slot);
             }
         }
+        self.award_stat_item_used(bow_stack);
     }
 
     /// `EggItem.use` / `SnowballItem.use` (1.20.1) : son de lancer
     /// (`entity.egg.throw`, `SoundSource.PLAYERS`, ou `entity.snowball.throw`,
     /// `SoundSource.NEUTRAL`, volume 0.5, pitch `0.4 / (rand × 0.4 + 0.8)`),
     /// projectile à 1.5 de vitesse, consommation d'1 item hors créatif
-    /// (`instabuild`).
-    ///
-    /// Écart documenté : `player.awardStat(Stats.ITEM_USED.get(this))` n'est
-    /// pas enregistrée — `Statistics` (`src/statistics.rs`) n'a pas de
-    /// compteur `used` par item (même limite que l'arc).
+    /// (`instabuild`), et `Stats.ITEM_USED` sur l'œuf/boule de neige
+    /// (`player.awardStat(Stats.ITEM_USED.get(this))`).
     fn throw_item(&mut self, kind: projectile::ProjectileKind) {
         let Some(player) = self.player else { return };
+        let stack = self.inventory.selected_stack();
         let mut rng = self.rng;
         // `playSound(null, x, y, z, EGG_THROW/SNOWBALL_THROW, …, 0.5F,
         // 0.4F / (rand * 0.4F + 0.8F))` avant `addFreshEntity`.
@@ -7989,6 +8043,7 @@ impl App {
             );
         }
         projectile::spawn_projectile(proj);
+        self.award_stat_item_used(stack);
         if !self.game_mode.is_creative_like() {
             self.inventory.consume_held();
         }
@@ -8002,6 +8057,7 @@ impl App {
     /// projectile ; consommation d'1 item hors créatif.
     fn throw_potion(&mut self, lingering: bool) {
         let Some(player) = self.player else { return };
+        let stack = self.inventory.selected_stack();
         let meta = self.inventory.held_meta();
         let contents = projectile::PotionContents {
             potion: meta.and_then(|m| m.potion.clone()).unwrap_or_default(),
@@ -8042,6 +8098,8 @@ impl App {
                 pitch,
             );
         }
+        // `ThrowablePotionItem.use` : `awardStat(Stats.ITEM_USED.get(this))`.
+        self.award_stat_item_used(stack);
         if !self.game_mode.is_creative_like() {
             self.inventory.consume_held();
         }
@@ -8129,6 +8187,9 @@ impl App {
             crate::world::game_event::GameEventContext::new(player.sneaking, None),
         );
         self.consume_fire_starter(starter, false);
+        // `FlintAndSteelItem.useOn` / `FireChargeItem.useOn` via
+        // `ItemStack.useOn` : `awardStat(Stats.ITEM_USED.get(item))`.
+        self.award_stat_item_used(stack);
         self.request_remesh(target.0, target.2);
         true
     }
@@ -8163,6 +8224,9 @@ impl App {
         projectile::spawn_projectile(proj);
         // `FireworkRocketItem.useOn` fait `itemstack.shrink(1)` **sans**
         // condition `instabuild` (contrairement à `use` en vol plané).
+        // `useOn` renvoie `sidedSuccess` : `ItemStack.useOn` enregistre
+        // `Stats.ITEM_USED`.
+        self.award_stat_item_used(stack);
         self.inventory.consume_held();
         true
     }
@@ -8414,6 +8478,9 @@ impl App {
             );
         }
         self.rng = rng;
+        // `CrossbowItem.onCrossbowShot` :
+        // `awardStat(Stats.ITEM_USED.get(item))` (une fois par salve).
+        self.award_stat_item_used(stack);
         // `onCrossbowShot` → `clearChargedProjectiles` + `setCharged(false)`.
         if let Some(mut m) = self.inventory.held_meta().cloned() {
             m.clear_charged_projectiles();
@@ -8540,6 +8607,9 @@ impl App {
                 self.inventory.set_meta(slot, None);
             }
         }
+        // `TridentItem.releaseUsing` :
+        // `player.awardStat(Stats.ITEM_USED.get(this))`.
+        self.award_stat_item_used(stack);
     }
 
     /// Résout les effets différés des tridents (retour Loyalty / ramassage) et
@@ -10023,6 +10093,9 @@ impl App {
         let mut stand = crate::entity::armor_stand::ArmorStand::new(position, yaw, uuid);
         stand.yaw_prev = yaw;
         self.worlds.armor_stands.push(stand);
+        // `ArmorStandItem.useOn` (sidedSuccess) via `ItemStack.useOn` :
+        // `Stats.ITEM_USED`.
+        self.award_stat_item_used(stack);
         if !self.game_mode.is_creative_like() {
             self.inventory.consume_held();
         }
@@ -10068,6 +10141,9 @@ impl App {
             let frame = ItemFrame::new(tile, hit.face, glow, uuid);
             let position = frame.position();
             self.worlds.decorations.push(Decoration::Frame(frame));
+            // `HangingEntityItem.useOn` (sidedSuccess) via `ItemStack.useOn` :
+            // `Stats.ITEM_USED`.
+            self.award_stat_item_used(stack);
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -10096,6 +10172,9 @@ impl App {
             let position = painting.position();
             self.worlds.decorations
                 .push(Decoration::Painting(painting));
+            // `HangingEntityItem.useOn` (sidedSuccess) via `ItemStack.useOn` :
+            // `Stats.ITEM_USED`.
+            self.award_stat_item_used(stack);
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -10477,11 +10556,18 @@ impl App {
                 ),
             );
         } else if crate::world::block_entity::decorated_pot::is_block(placement.block_id) {
+            // `DecoratedPotBlockEntity.setFromItem` + `BlockItem.updateCustomBlockEntityTag` :
+            // `BlockEntityTag.sherds` de la pile posée remplit les quatre faces
+            // (`Decorations.load` ; absent = quatre briques).
+            let decorations = self
+                .inventory
+                .held_meta()
+                .and_then(|meta| meta.sherds.as_ref())
+                .map(|sherds| crate::world::block_entity::PotDecorations::from_list(sherds))
+                .unwrap_or_else(crate::world::block_entity::PotDecorations::bricks);
             crate::world::block_entity::store(
                 (place_x, place_y, place_z),
-                crate::world::block_entity::BlockEntity::DecoratedPot(
-                    crate::world::block_entity::PotDecorations::bricks(),
-                ),
+                crate::world::block_entity::BlockEntity::DecoratedPot(decorations),
             );
         }
         // `ShulkerBoxBlock.setPlacedBy` + `BlockItem.updateCustomBlockEntityTag` :
@@ -10636,6 +10722,9 @@ impl App {
             }
         }
 
+        // `BlockItem.useOn` (sidedSuccess) via `ItemStack.useOn` :
+        // `awardStat(Stats.ITEM_USED.get(item))` sur le bloc posé.
+        self.award_stat_item_used(held_stack);
         // Survie : consomme 1 item du stack tenu (créatif : illimité).
         if !self.game_mode.is_creative_like() {
             self.inventory.consume_held();
@@ -11065,6 +11154,9 @@ impl App {
                             [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5],
                             crate::world::game_event::GameEventContext::new(sneaking, Some(state)),
                         );
+                        // `SignBlock.use` :
+                        // `awardStat(Stats.ITEM_USED.get(item))`.
+                        self.award_stat_item_used(held);
                         if !self.game_mode.is_creative_like() {
                             self.inventory.consume_held();
                         }
@@ -11191,6 +11283,9 @@ impl App {
                     [bx as f32 + fx as f32 + 0.5, by as f32 + fy as f32 + 0.5, bz as f32 + fz as f32 + 0.5],
                 );
                 self.consume_fire_starter(starter, false);
+                // `FlintAndSteelItem.useOn` / `FireChargeItem.useOn` via
+                // `ItemStack.useOn` : `awardStat(Stats.ITEM_USED.get(item))`.
+                self.award_stat_item_used(held_stack);
                 // Le portail peut couvrir jusqu'à 21×21 blocs : re-mailler le voisinage.
                 for dx in -1..=1 {
                     for dz in -1..=1 {
@@ -11233,6 +11328,9 @@ impl App {
                     ),
                 );
                 self.consume_fire_starter(starter, true);
+                // `TntBlock.use` : `awardStat(Stats.ITEM_USED.get(item))` sur
+                // le briquet / la charge de feu.
+                self.award_stat_item_used(held_stack);
                 return true;
             }
         }
@@ -11303,9 +11401,13 @@ impl App {
                 (by + 1) as f32,
                 bz as f32 + 0.5,
             );
+            let held_crystal = self.inventory.selected_stack();
             if let Some(fight) = self.worlds.end_fight.as_mut() {
                 fight.add_placed_crystal(position);
                 let events = fight.try_respawn();
+                // `EndCrystalItem.useOn` (sidedSuccess) via `ItemStack.useOn` :
+                // `Stats.ITEM_USED`.
+                self.award_stat_item_used(held_crystal);
                 if !self.game_mode.is_creative_like() {
                     self.inventory.consume_held();
                 }
@@ -11766,6 +11868,9 @@ impl App {
         let CauldronUse::Changed { item_out } = cauldron::use_item(world, pos, name) else {
             return false;
         };
+        // `CauldronInteraction` (potion/bouteille/seau) :
+        // `awardStat(Stats.ITEM_USED.get(item))` sur l'interaction réussie.
+        self.award_stat_item_used(held);
         let sound = match name {
             "potion" => crate::audio::SoundEvent::BottleEmpty,
             "glass_bottle" => crate::audio::SoundEvent::BottleFill,
@@ -11985,11 +12090,9 @@ impl App {
         self.rng = rng;
         match result {
             ComposterUse::Consumed { filled } => {
-                // `ComposterBlock.use` : `shrink(1)` sauf
-                // `Abilities.instabuild`. Écart documenté :
-                // `awardStat(Stats.ITEM_USED.get(item))` (l.221) n'est pas
-                // enregistrée — `Statistics` (`src/statistics.rs`) n'a pas de
-                // compteur `used` par item.
+                // `ComposterBlock.use` : `awardStat(Stats.ITEM_USED.get(item))`
+                // (l.221) puis `shrink(1)` sauf `Abilities.instabuild`.
+                self.award_stat_item_used(held);
                 if !self.game_mode.is_creative_like() {
                     self.inventory.consume_held();
                 }
@@ -12562,6 +12665,9 @@ impl App {
                 crate::world::game_event::GameEventContext::new(sneaking, None),
             );
         }
+        // `BeehiveBlock.use` : `awardStat(Stats.ITEM_USED.get(item))` pour les
+        // cisailles comme pour la bouteille de verre.
+        self.award_stat_item_used(held);
         if !Self::beehive_is_smokey(world, pos) {
             let released = crate::world::block_entity::beehive::release_all(hive_pos);
             for mut mob in released {
@@ -12689,6 +12795,10 @@ impl App {
                     ),
                 );
                 self.consume_fire_starter(starter, false);
+                // `FlintAndSteelItem.useOn` / `FireChargeItem.useOn` via
+                // `ItemStack.useOn` : `Stats.ITEM_USED` si le résultat
+                // `shouldAwardStats` (sidedSuccess).
+                self.award_stat_item_used(held);
                 return true;
             }
             return false;
@@ -12774,6 +12884,9 @@ impl App {
                             None,
                         ),
                     );
+                    // `CakeBlock.use` (pose de bougie) :
+                    // `awardStat(Stats.ITEM_USED.get(item))`.
+                    self.award_stat_item_used(held);
                     return true;
                 }
             }
@@ -12981,6 +13094,9 @@ impl App {
             crate::container::store_block_entity_meta(pos, metas);
             let enchanted = crate::minecraft_data::item_name_by_id(held.id as u32)
                 == Some("enchanted_book");
+            // `ChiseledBookShelfBlock.addBook` :
+            // `awardStat(Stats.ITEM_USED.get(item))`.
+            self.award_stat_item_used(held);
             // `Block.popResourceFromFace`/`split(1)` : en créatif la pile est
             // rendue (`grow(1)`), sinon un exemplaire est consommé.
             if !self.game_mode.is_creative_like() {
@@ -13085,6 +13201,9 @@ impl App {
                 crate::world::game_event::GameEventContext::new(sneaking, next_state),
             );
             self.wear_held_tool(1);
+            // `ShovelItem.useOn` via `ItemStack.useOn` :
+            // `awardStat(Stats.ITEM_USED.get(item))` (sidedSuccess).
+            self.award_stat_item_used(held);
             // `levelEvent(1009, 0)` (ShovelItem.java:43 ; LevelRenderer l.2534)
             // + `CampfireBlock.dowse` côté client (l.147-151 : 20 ×
             // `makeParticles(..., signal_fire, true)`).
@@ -13134,6 +13253,9 @@ impl App {
                 ),
             );
             self.consume_fire_starter(starter, false);
+            // `FlintAndSteelItem.useOn` / `FireChargeItem.useOn` via
+            // `ItemStack.useOn` : `Stats.ITEM_USED` (sidedSuccess).
+            self.award_stat_item_used(held);
             consumed = true;
         }
         // Toujours replié : le `take` doit rendre l'état (modifié ou non).
@@ -13156,6 +13278,7 @@ impl App {
         drop_item: Option<&str>,
     ) {
         let (bx, by, bz) = pos;
+        let used_stack = self.inventory.selected_stack();
         world.set_state_world(bx, by, bz, next_state);
         let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
         crate::world::game_event::emit(
@@ -13203,6 +13326,10 @@ impl App {
                 self.items.push(ent);
             }
         }
+        // `HoeItem`/`ShovelItem`/`AxeItem`/`ShearsItem.useOn` via
+        // `ItemStack.useOn` : `awardStat(Stats.ITEM_USED.get(item))`
+        // (sidedSuccess).
+        self.award_stat_item_used(used_stack);
         self.request_remesh(bx, bz);
     }
 
@@ -13584,7 +13711,76 @@ mod tests {
             crate::minecraft_data::item_name_by_id(app.items[0].item_id as u32),
             Some("decorated_pot")
         );
+        // `copy_nbt` de `block_entity.sherds` vers `BlockEntityTag.sherds` :
+        // le pot tombé conserve les quatre décorations.
+        assert_eq!(
+            app.items[0].meta.as_ref().and_then(|m| m.sherds.clone()),
+            Some([
+                "minecraft:heart_pottery_sherd".to_string(),
+                "minecraft:brick".to_string(),
+                "minecraft:skull_pottery_sherd".to_string(),
+                "minecraft:brick".to_string(),
+            ])
+        );
         crate::world::block_entity::forget(pos);
+    }
+
+    /// Pose d'un pot décoré portant `BlockEntityTag.sherds` : le block entity
+    /// recrée les quatre faces (`DecoratedPotBlockEntity.setFromItem`), et la
+    /// pose d'un pot sans NBT conserve les quatre briques par défaut.
+    #[test]
+    fn pose_pot_decore_reprend_les_sherds() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::clear_registry();
+        use crate::world::chunk::{BLOCK_AIR, BLOCK_STONE};
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(4, 100, 4, BLOCK_STONE);
+            w.set_block_world(4, 101, 4, BLOCK_AIR);
+            w.set_block_world(5, 100, 4, BLOCK_STONE);
+            w.set_block_world(5, 101, 4, BLOCK_AIR);
+        }
+        hold_item(&mut app, "decorated_pot", 2);
+        let sherds = [
+            "minecraft:heart_pottery_sherd".to_string(),
+            "minecraft:brick".to_string(),
+            "minecraft:skull_pottery_sherd".to_string(),
+            "minecraft:brick".to_string(),
+        ];
+        app.inventory.set_meta(
+            0,
+            Some(crate::minecraft_data::ItemMeta {
+                sherds: Some(sherds.clone()),
+                ..Default::default()
+            }),
+        );
+        let hit = hit_at((4, 100, 4), Face::Up, Point3::new(4.5, 101.0, 4.5));
+        assert!(place_with_player(&mut app, &hit, 0.0, 0.0, false));
+        match crate::world::block_entity::get((4, 101, 4)) {
+            Some(crate::world::block_entity::BlockEntity::DecoratedPot(d)) => {
+                assert_eq!(d.back, "heart_pottery_sherd");
+                assert_eq!(d.left, "brick");
+                assert_eq!(d.right, "skull_pottery_sherd");
+                assert_eq!(d.front, "brick");
+            }
+            other => panic!("pot décoré attendu, obtenu {other:?}"),
+        }
+        // Pot sans NBT : décoration par défaut (quatre briques).
+        app.inventory.set_meta(0, None);
+        let hit2 = hit_at((5, 100, 4), Face::Up, Point3::new(5.5, 101.0, 4.5));
+        assert!(place_with_player(&mut app, &hit2, 0.0, 0.0, false));
+        match crate::world::block_entity::get((5, 101, 4)) {
+            Some(crate::world::block_entity::BlockEntity::DecoratedPot(d)) => {
+                assert_eq!(d.to_list(), ["brick"; 4]);
+            }
+            other => panic!("pot décoré attendu, obtenu {other:?}"),
+        }
+        crate::world::block_entity::clear_registry();
     }
 
     #[test]
@@ -16828,6 +17024,134 @@ mod tests {
     }
 
     // ── Statistiques (compteurs réels) ───────────────────────────────────────
+
+    /// `Stats.ITEM_USED` câblé dans les interactions : tir à l'arc, œuf/boule
+    /// de neige, consommation, bouclier bloquant, composteur, briquet.
+    #[test]
+    fn statistique_item_used_interactions() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        let mut app = app_avec_arc(1, false);
+        app.audio = None;
+        projectile::clear_projectiles();
+
+        // Arc : un tir réussi (BowItem.releaseUsing).
+        let bow = item_id("bow").unwrap();
+        let before = crate::statistics::snapshot()
+            .used_items
+            .get(&bow)
+            .copied()
+            .unwrap_or(0);
+        app.release_bow(20);
+        let after = crate::statistics::snapshot()
+            .used_items
+            .get(&bow)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "arc : un tir = un used");
+        projectile::clear_projectiles();
+
+        // Œuf (EggItem.use).
+        let egg = item_id("egg").unwrap();
+        hold_item(&mut app, "egg", 1);
+        let before = crate::statistics::snapshot()
+            .used_items
+            .get(&egg)
+            .copied()
+            .unwrap_or(0);
+        app.throw_item(projectile::ProjectileKind::Egg);
+        let after = crate::statistics::snapshot()
+            .used_items
+            .get(&egg)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "œuf : un lancer = un used");
+        projectile::clear_projectiles();
+
+        // Consommation (Player.eat).
+        let apple = item_id("apple").unwrap();
+        hold_item(&mut app, "apple", 1);
+        let before = crate::statistics::snapshot()
+            .used_items
+            .get(&apple)
+            .copied()
+            .unwrap_or(0);
+        app.finish_eating();
+        let after = crate::statistics::snapshot()
+            .used_items
+            .get(&apple)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "pomme mangée : un used");
+
+        // Bouclier bloquant un coup (Player.hurtCurrentlyUsedShield).
+        hold_item(&mut app, "shield", 1);
+        assert!(app.try_use_item(), "bouclier en utilisation");
+        app.player_health.use_item.as_mut().unwrap().remaining = 72000 - 5;
+        let shield = item_id("shield").unwrap();
+        let before = crate::statistics::snapshot()
+            .used_items
+            .get(&shield)
+            .copied()
+            .unwrap_or(0);
+        assert!(app.try_block_damage(3.0, [3.5, 100.0, 0.5], false, false));
+        let after = crate::statistics::snapshot()
+            .used_items
+            .get(&shield)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "blocage au bouclier : un used");
+
+        // Composteur (ComposterBlock.use).
+        let composter = crate::minecraft_data::id_by_name("composter").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(2, 90, 2, composter);
+            w.set_block_world(3, 90, 2, crate::world::chunk::BLOCK_STONE);
+            w.set_block_world(3, 91, 2, crate::world::chunk::BLOCK_AIR);
+        }
+        let wheat_seeds = hold_item(&mut app, "wheat_seeds", 3);
+        let hit = hit_at((2, 90, 2), Face::Up, Point3::new(2.5, 91.0, 2.5));
+        let before = crate::statistics::snapshot()
+            .used_items
+            .get(&wheat_seeds)
+            .copied()
+            .unwrap_or(0);
+        {
+            let world_arc = app.world.clone();
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.use_block(&mut w, &hit));
+        }
+        let after = crate::statistics::snapshot()
+            .used_items
+            .get(&wheat_seeds)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "compostage : un used");
+        app.right_click_delay = 0;
+
+        // Briquet sur un bloc (FlintAndSteelItem.useOn).
+        let flint = hold_item(&mut app, "flint_and_steel", 1);
+        let hit_stone = hit_at((3, 90, 2), Face::Up, Point3::new(3.5, 91.0, 2.5));
+        let before = crate::statistics::snapshot()
+            .used_items
+            .get(&flint)
+            .copied()
+            .unwrap_or(0);
+        {
+            let world_arc = app.world.clone();
+            let mut w = world_arc.lock().unwrap();
+            let player = app.player.clone().unwrap();
+            assert!(app.try_use_fire_starter_on(&mut w, &hit_stone, &player));
+        }
+        let after = crate::statistics::snapshot()
+            .used_items
+            .get(&flint)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(after, before + 1, "briquet : un useOn = un used");
+    }
 
     /// Minage → `blocks_mined` (champ App historique + compteur global) et
     /// ramassage → `picked_up` par item (`items.json`, blocs et items purs —
@@ -21279,6 +21603,80 @@ mod tests {
         );
         // Même nom d'équipe mais membre absent : pas allié.
         assert!(!scoreboard_allied(&app.world.lock().unwrap().scoreboard, "Player", "inconnu"));
+    }
+
+    /// `EntitySelector.pushableBy` (équipes) branché dans
+    /// `mob_pushable_by_player` : `NEVER` bloque, `PUSH_OWN_TEAM` bloque les
+    /// alliés, `PUSH_OTHER_TEAMS` bloque les non-alliés.
+    #[test]
+    fn poussee_mob_selon_collision_rule_des_equipes() {
+        data();
+        use crate::entity::registry::MobKind;
+        use crate::world::scoreboard::{CollisionRule, Team};
+        let player = PlayerPhysics::new(Point3::new(8.5, 64.0, 8.5));
+        let aabb = player.aabb();
+        let uuid = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+        let mob_name = crate::world::java_stats::java_uuid_string(uuid);
+        let mut rng = 9u32;
+        let mut mob = crate::entity::mob::Mob::new(
+            MobKind::Zombie,
+            Vector3::new(8.5, 64.0, 8.5),
+            &mut rng,
+        );
+        mob.java_uuid = Some(uuid);
+        let team = |name: &str, rule: CollisionRule, members: Vec<String>| Team {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            members,
+            collision_rule: rule,
+            ..Default::default()
+        };
+        let make_world = |teams: Vec<Team>| {
+            let mut world = World::new();
+            for team in teams {
+                world.scoreboard.add_team(team);
+            }
+            world
+        };
+
+        // Sans équipe : poussable (ALWAYS).
+        let world = make_world(vec![]);
+        assert!(mob_pushable_by_player(&world, &mob, &aabb, "Player"));
+
+        // NEVER (équipe du joueur ou du mob) : jamais poussable.
+        let world = make_world(vec![team(
+            "p",
+            CollisionRule::Never,
+            vec!["Player".to_string()],
+        )]);
+        assert!(!mob_pushable_by_player(&world, &mob, &aabb, "Player"));
+        let world = make_world(vec![team(
+            "m",
+            CollisionRule::Never,
+            vec![mob_name.clone()],
+        )]);
+        assert!(!mob_pushable_by_player(&world, &mob, &aabb, "Player"));
+
+        // PUSH_OWN_TEAM : alliés (même équipe) refusés.
+        let allied = make_world(vec![team(
+            "same",
+            CollisionRule::PushOwnTeam,
+            vec!["Player".to_string(), mob_name.clone()],
+        )]);
+        assert!(!mob_pushable_by_player(&allied, &mob, &aabb, "Player"));
+        // PUSH_OTHER_TEAMS : même équipe = poussable.
+        let allied = make_world(vec![team(
+            "same",
+            CollisionRule::PushOtherTeams,
+            vec!["Player".to_string(), mob_name.clone()],
+        )]);
+        assert!(mob_pushable_by_player(&allied, &mob, &aabb, "Player"));
+        // PUSH_OTHER_TEAMS : équipes différentes = refusé.
+        let other = make_world(vec![
+            team("p", CollisionRule::PushOtherTeams, vec!["Player".to_string()]),
+            team("m", CollisionRule::Always, vec![mob_name]),
+        ]);
+        assert!(!mob_pushable_by_player(&other, &mob, &aabb, "Player"));
     }
 
     /// Filtres de la boucle de balayage : cible principale, allié, spectateur,

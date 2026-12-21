@@ -12,8 +12,8 @@
 //     ne change que le `SoundType` (`DECORATED_POT_CRACKED`) ;
 //   · `playerWillDestroy` : un outil du tag `breaks_decorated_pots` sans
 //     `silk_touch` fait tomber les **quatre** items de `sherds` (brick inclus) ;
-//     sinon le pot tombe (le NBT d'item `BlockEntityTag.sherds`, copié par la
-//     table Vanilla, n'est pas représenté par `ItemMeta` — écart documenté) ;
+//     sinon le pot tombe avec `BlockEntityTag.sherds` copié dans
+//     `ItemMeta::sherds` (porté par la table de butin `decorated_pot`) ;
 //   · le crafting (`crafting_decorated_pot`) n'est pas modélisé par le moteur :
 //     les items décorés viennent d'un monde Java importé ou du créatif.
 //
