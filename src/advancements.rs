@@ -368,7 +368,8 @@ fn java_done(done: &HashMap<String, bool>, id: &str) -> bool {
 //     n'envoie que le nom du type pour les créatures tuées ;
 //   * `placed_block` : `block_state_property` (bloc + `properties`) et
 //     `any_of`/`all_of`/`location_check` (voisinage immédiat fourni par
-//     `BlockContext`) ;
+//     `BlockContext`, NBT de block entity du bloc posé et des voisins via
+//     `block_nbt_in`) ;
 //   * `enter_block` : `block` + `state` (`StatePropertiesPredicate`) ;
 //   * `location` : `player[].predicate` (`position`, `dimension`, `biome`,
 //     `structure`, `light`, `block` dont `state` et `nbt` de block entity,
@@ -377,7 +378,9 @@ fn java_done(done: &HashMap<String, bool>, id: &str) -> bool {
 //     (`PlayerLocatedFull` : `effects`, `type_specific`, `vehicle`,
 //     `passenger`, `targeted_entity`, `team`) ;
 //   * `effects_changed` : `effects` (`MobEffectsPredicate`) et `source`
-//     (`EntityPredicate`), via la variante `EffectsChanged` ;
+//     (`EntityPredicate`), déclenché par `App::add/remove/clear_player_effect`
+//     (`ServerPlayer.onEffectAdded/onEffectRemoved`) avec `source` absent
+//     (les effets de commande/nourriture n'ont pas d'entité source) ;
 //   * `changed_dimension` : `to` et `from` (le `from` seulement si l'événement
 //     porte la dimension d'origine ; le voyage de portail actuel ne la fournit
 //     pas encore) ;
@@ -415,14 +418,17 @@ fn java_done(done: &HashMap<String, bool>, id: &str) -> bool {
 // Écarts / limites (aucun faux positif ; un prédicat dont la donnée requise
 // est `None` rend faux) :
 //   * `EntitySnapshot` reste l'instantané historique (littéraux externes de
-//     `app/gameplay.rs`) ; les champs étendus sont portés par
+//     `app/gameplay.rs`, `app/mobs.rs`) ; les champs étendus sont portés par
 //     `EntitySnapshotFull` et les variantes `AdvancementTrigger::PlayerLocatedFull`
-//     / `EntityKilledFull` / `EffectsChanged`, prêtes mais pas encore appelées
-//     par le câblage app (celui-ci n'appelle que `PlayerLocated`, et
-//     `EntityKilled(String)` / `ItemConsumed(String)` sans pile) ;
-//   * `LocationSnapshot.block_nbt` n'est pas rempli par `app/gameplay.rs`
-//     (NBT de block entity non câblé au tick) ; `location_check` d'un
-//     `placed_block` reste sans NBT (`BlockContext` sans NBT) ;
+//     / `EntityKilledFull`, prêtes mais pas encore appelées par le câblage app
+//     (`PlayerLocated` est appelé au tick, `EntityKilled(String)` depuis
+//     `app/mobs.rs` ; `ItemConsumedSnapshot` est appelé par la consommation) ;
+//   * `LocationSnapshot.block_nbt` est rempli au tick par `app/gameplay.rs`
+//     (`block_nbt_in` = `saveWithFullMetadata`), mais un block entity non
+//     stocké par le moteur (ex. block entity non instancié) reste absent ;
+//   * `PlayerLocated`/`EntityKilled` ne fournissent toujours pas `effects`/
+//     `type_specific`/`vehicle`/`passenger`/`targeted_entity`/`team` (variantes
+//     `*Full` non câblées) ;
 //   * `LocationPredicate.structure` 1.20.1 est une `ResourceKey<Structure>`
 //     exacte : `LocationPredicate.fromJson` n'accepte pas de tag `#…` (ni de
 //     tag de biome) dans cette version — vérifié dans la source Java ; les
@@ -617,13 +623,18 @@ impl Default for LocationSnapshot {
     }
 }
 
-/// Bloc posé + voisinage immédiat (décalages relatifs en blocs).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Bloc posé + voisinage immédiat (décalages relatifs en blocs) et NBT de
+/// block entity (`BlockInWorld.getEntity().saveWithFullMetadata()`).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlockContext {
     pub block: String,
     pub state: u16,
     /// `(dx, dy, dz, bloc, état)` pour les voisins disponibles.
     pub neighbors: Vec<(i32, i32, i32, String, u16)>,
+    /// NBT (`saveWithFullMetadata`) du block entity du bloc central, si présent.
+    pub nbt: Option<mc_anvil::nbt::Tag>,
+    /// NBT des voisins : `(dx, dy, dz, nbt)` pour ceux qui ont un block entity.
+    pub neighbor_nbt: Vec<(i32, i32, i32, mc_anvil::nbt::Tag)>,
 }
 
 impl BlockContext {
@@ -636,6 +647,17 @@ impl BlockContext {
             .iter()
             .find(|(x, y, z, _, _)| *x == dx && *y == dy && *z == dz)
             .map(|(_, _, _, block, state)| (block.as_str(), *state))
+    }
+
+    /// NBT de block entity au décalage relatif (`None` si absent).
+    pub fn nbt_at(&self, dx: i32, dy: i32, dz: i32) -> Option<&mc_anvil::nbt::Tag> {
+        if dx == 0 && dy == 0 && dz == 0 {
+            return self.nbt.as_ref();
+        }
+        self.neighbor_nbt
+            .iter()
+            .find(|(x, y, z, _)| *x == dx && *y == dy && *z == dz)
+            .map(|(_, _, _, tag)| tag)
     }
 }
 
@@ -2736,7 +2758,7 @@ fn placed_location_matches(obj: &serde_json::Map<String, serde_json::Value>, ev:
     let context = ev.block_context.cloned().unwrap_or_else(|| BlockContext {
         block: block.to_string(),
         state: ev.block_state.unwrap_or(0),
-        neighbors: Vec::new(),
+        ..BlockContext::default()
     });
     array
         .iter()
@@ -2792,6 +2814,7 @@ fn placed_condition_matches(predicate: &serde_json::Value, context: &BlockContex
             let snapshot = LocationSnapshot {
                 block: Some(block.to_string()),
                 block_state: Some(state),
+                block_nbt: context.nbt_at(dx, dy, dz).cloned(),
                 ..LocationSnapshot::default()
             };
             location_predicate_matches_value(location, Some(&snapshot))
@@ -6447,7 +6470,8 @@ mod tests {
             &snapshot.kind,
             Some(&snapshot)
         ));
-        // Tag d'entité non modélisé : faux (aucune table de tags d'entité).
+        // Tag d'entité : zombie n'appartient pas à `#minecraft:raiders`
+        // (table locale `EntityTypeTagsProvider`).
         let tag = serde_json::json!({"type": "#minecraft:raiders"});
         assert!(!entity_predicate_obj_matches(
             tag.as_object().unwrap(),
@@ -6509,6 +6533,7 @@ mod tests {
             block: "chiseled_bookshelf".to_string(),
             state: bookshelf,
             neighbors: vec![(0, 0, 1, comparator_name.to_string(), comparator)],
+            ..BlockContext::default()
         };
         let condition = serde_json::json!({
             "condition": "minecraft:any_of",
@@ -6531,6 +6556,47 @@ mod tests {
             }]
         });
         assert!(!placed_condition_matches(&wrong, &context));
+
+        // NBT de block entity du voisin et du bloc central (`location_check`
+        // `block.nbt`) : comparé au NBT `saveWithFullMetadata` fourni.
+        let nbt_condition = serde_json::json!({
+            "condition": "minecraft:location_check",
+            "offsetZ": 1,
+            "predicate": {"block": {
+                "blocks": ["minecraft:comparator"],
+                "nbt": "{OutputSignal:3}"
+            }}
+        });
+        let context_nbt = BlockContext {
+            block: "chiseled_bookshelf".to_string(),
+            state: bookshelf,
+            neighbors: vec![(0, 0, 1, comparator_name.to_string(), comparator)],
+            nbt: Some(mc_anvil::nbt::Tag::Compound(vec![(
+                "Book".into(),
+                mc_anvil::nbt::Tag::Int(1),
+            )])),
+            neighbor_nbt: vec![(
+                0,
+                0,
+                1,
+                mc_anvil::nbt::Tag::Compound(vec![(
+                    "OutputSignal".into(),
+                    mc_anvil::nbt::Tag::Int(3),
+                )]),
+            )],
+        };
+        assert!(placed_condition_matches(&nbt_condition, &context_nbt));
+        let wrong_nbt = serde_json::json!({
+            "condition": "minecraft:location_check",
+            "offsetZ": 0,
+            "predicate": {"block": {
+                "blocks": ["minecraft:chiseled_bookshelf"],
+                "nbt": "{Book:2}"
+            }}
+        });
+        assert!(!placed_condition_matches(&wrong_nbt, &context_nbt));
+        // Sans NBT fourni, un prédicat `nbt` est faux (aucun faux positif).
+        assert!(!placed_condition_matches(&nbt_condition, &context));
     }
 
     // ── EntityPredicate complet / tags / DamageSourcePredicate ──────────────

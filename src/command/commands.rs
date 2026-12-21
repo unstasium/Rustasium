@@ -18,6 +18,7 @@
 //     [replace [<prédicat>]|keep|outline|hollow|destroy]
 //   /clone <begin> <end> <destination>
 //     [replace|masked|filtered <prédicat>] [force|move|normal]
+//     (+ `from <dim>` / `to <dim>` : seule la dimension chargée est acceptée)
 //   /locate structure <structure>, /locate biome <biome>
 //   /gamerule <règle> [valeur]
 //   /clear [<targets> [<item> [<maxCount>]]], /help [commande], /seed
@@ -29,13 +30,14 @@
 //   /team modify <team> displayName|prefix|suffix|collisionRule …
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
-// Porté : `as`, `at`, `positioned <pos>`, `positioned over <heightmap>`,
-// `positioned in <dimension>`, `on <relation>`, `rotated`, `facing <pos>`,
+// Porté : `as`, `at`, `positioned <pos>`, `positioned as <targets>`,
+// `positioned over <heightmap>`, `positioned in <dimension>`,
+// `rotated`, `rotated as <targets>`, `on <relation>`, `facing <pos>`,
 // `facing entity <targets> <feet|eyes>`, `align`, `anchored`, `run`,
 // `store result|success score|block|entity|storage <…> <path> <type> <scale>`,
 // et `if|unless` pour `block` (prédicat de bloc), `biome`, `loaded`,
-// `dimension`, `blocks` (`all`/`masked`), `entity`, `score` (`=`,`<`,`<=`,
-// `>`,`>=`,`matches`) et `data`.
+// `dimension`, `blocks` (`all`/`masked`, états **et** block entities),
+// `entity`, `score` (`=`,`<`,`<=`,`>`,`>=`,`matches`) et `data`.
 // Limites du modèle (pas de simulation) :
 //   · `as`/`at` ne produisent qu'**une** source : seul le joueur local et les
 //     véhicules qu'il monte existent (pas de fork multi-entités ; `@e` n'est
@@ -70,11 +72,15 @@
 //     des block entities (`block_entity_from_nbt`) — une clé inconnue est
 //     perdue à l'écriture.
 // Sous-commandes **non portées** (documentées) :
-//   · `summon <entité>` ;
+//   · `summon <entité>` (aucune source d'exécution générique pour un mob créé) ;
+//   · `on owner` (`OwnableEntity.getOwner` n'a pas de propriétaire adressable
+//     dans l'état des véhicules du moteur) ;
 //   · `if predicate <id>` (les `predicates/*.json` des data packs ne sont pas
 //     chargés par le moteur, pas de `LootDataManager`) ;
 //   · `store result|success bossbar` (pas de bossbar personnalisée) ;
-//   · `if blocks` compare les **états** de bloc, sans block entity ;
+//   · `if blocks` compare les **états** et les block entities présents
+//     (`block_nbt_in`, NBT sans métadonnées) ; un block entity non stocké par
+//     le moteur compte comme absent ;
 //   · `anchored` ne déplace que l'origine des coordonnées `^` (l'offset des
 //     yeux sert aussi aux `~` relatives, cf. `player_pose`).
 //
@@ -92,6 +98,10 @@
 // clonés (la pré-passe « barrière » de `CloneCommands` rend chaque pose
 // effective).
 // Écarts documentés :
+//   · `/clone` / `from <dim>` / `to <dim>` : la syntaxe Vanilla est acceptée,
+//     mais le moteur ne charge qu'un `World` à la fois ; une dimension autre
+//     que celle du niveau courant échoue explicitement (même limite que
+//     `/execute in`) ;
 //   · `/fill`/`/clone` refusent si **un chunk** de la zone n'est pas chargé
 //     (Vanilla ne vérifie que les positions extrêmes et charge le reste) ;
 //   · `Block.updateFromNeighbourShapes` (formes de connexion) n'est pas
@@ -128,7 +138,10 @@
 // `entity` (joueur : Pos/Motion/Rotation/Health/Tags/Invulnerable/Dimension)
 // et `storage` (registre en mémoire, non persisté), avec chemin NBT
 // (clés/index) et facteur d'échelle. Les tableaux NBT sont rendus
-// `[B; …]`/`[I; …]`/`[L; …]` et comptés comme `CollectionTag`.
+// `[B; …]`/`[I; …]`/`[L; …]`, comptés comme `CollectionTag` et adressables
+// par un chemin (`[n]`, `[]`, `set`/`remove` conversion numérique comme la
+// `CollectionTag` Java ; `append`/`prepend`/`insert` acceptent les valeurs
+// numériques).
 // `block` est lu et écrit en NBT fidèle : lecture via
 // `structure::block_entity_to_nbt` (équivalent `saveWithFullMetadata`, blocs
 // de commande compris depuis `World.command_blocks`) et écriture via
@@ -143,10 +156,9 @@
 // `{…}` racine et les motifs `NbtUtils.compareNbt` ; `modify` agit sur toutes
 // les cibles (`set`, `merge`, `append`/`prepend`/`insert` multi-cibles) et les
 // sources `from`/`string` lisent les chemins avec ces mêmes sélecteurs.
-// Écarts documentés : les tableaux NBT (`ByteArray`/`IntArray`/`LongArray`)
-// ne sont pas adressables par un chemin (listes et compounds seulement), et
-// les erreurs intermédiaires `arguments.nbtpath.nothing_found` sont rendues
-// par les messages de cible (`tag doesn't exist` / `Nothing changed`).
+// Écart documenté : les erreurs intermédiaires
+// `arguments.nbtpath.nothing_found` sont rendues par les messages de cible
+// (`tag doesn't exist` / `Nothing changed`).
 //
 // Les messages sont les clés de traduction Vanilla (`minecraft_data::lang`,
 // repli en dur anglais identique à `en_us.json`), colorés comme le client :
@@ -620,29 +632,14 @@ fn build() -> CommandDispatcher {
     }
 
     // /clone <begin> <end> <destination> [replace|masked|filtered <filter>]
-    //   [force|move|normal] (CloneCommands ; portée multi-dimensions
-    //   `from <dim>` / `to <dim>` non portée).
+    //   [force|move|normal] (+ `from <sourceDimension>` / `to <targetDimension>`
+    //   de CloneCommands ; seule la dimension chargée est acceptée).
     {
         let n = d.literal(root, "clone");
-        let begin = d.argument(n, "begin", ArgumentType::BlockPos);
-        let end = d.argument(begin, "end", ArgumentType::BlockPos);
-        let destination = d.argument(end, "destination", ArgumentType::BlockPos);
-        d.executes(destination, exec_clone);
-        for mode in ["replace", "masked"] {
-            let m = d.literal(destination, mode);
-            d.executes(m, exec_clone);
-            for action in ["force", "move", "normal"] {
-                let a = d.literal(m, action);
-                d.executes(a, exec_clone);
-            }
-        }
-        let filtered = d.literal(destination, "filtered");
-        let f = d.argument(filtered, "filter", ArgumentType::BlockPredicate);
-        d.executes(f, exec_clone);
-        for action in ["force", "move", "normal"] {
-            let a = d.literal(f, action);
-            d.executes(a, exec_clone);
-        }
+        register_clone_body(&mut d, n);
+        let from = d.literal(n, "from");
+        let source_dimension = d.argument(from, "sourceDimension", ArgumentType::Dimension);
+        register_clone_body(&mut d, source_dimension);
     }
 
     // /gamerule <règle> [valeur] — un littéral par règle (comme Vanilla).
@@ -1014,10 +1011,14 @@ fn build() -> CommandDispatcher {
         let targets = d.argument(at_lit, "targets", ArgumentType::Entity);
         d.redirect_with(targets, e, act_at);
 
-        // positioned <pos> | positioned over <heightmap> | positioned in <dimension>
+        // positioned <pos> | positioned as <targets> | positioned over <heightmap>
+        // | positioned in <dimension>
         let positioned = d.literal(e, "positioned");
         let pos = d.argument(positioned, "pos", ArgumentType::Pos);
         d.redirect_with(pos, e, act_positioned);
+        let positioned_as = d.literal(positioned, "as");
+        let targets = d.argument(positioned_as, "targets", ArgumentType::Entity);
+        d.redirect_with(targets, e, act_positioned_as);
         let over = d.literal(positioned, "over");
         let heightmap = d.argument(over, "heightmap", ArgumentType::Heightmap);
         d.redirect_with(heightmap, e, act_positioned_over);
@@ -1046,10 +1047,13 @@ fn build() -> CommandDispatcher {
             d.redirect_with(literal, e, action);
         }
 
-        // rotated <rot>
+        // rotated <rot> | rotated as <targets>
         let rotated = d.literal(e, "rotated");
         let rot = d.argument(rotated, "rot", ArgumentType::Rotation);
         d.redirect_with(rot, e, act_rotated);
+        let rotated_as = d.literal(rotated, "as");
+        let targets = d.argument(rotated_as, "targets", ArgumentType::Entity);
+        d.redirect_with(targets, e, act_rotated_as);
 
         // facing <pos> | facing entity <targets> <anchor>
         let facing = d.literal(e, "facing");
@@ -3216,6 +3220,12 @@ fn act_positioned(ctx: &mut Context) {
     }
 }
 
+fn act_positioned_as(ctx: &mut Context) {
+    if let Some(targets) = arg_entity(ctx, "targets") {
+        ctx.source_ops.push(SourceOp::PositionedAs(targets));
+    }
+}
+
 fn act_positioned_over(ctx: &mut Context) {
     if let Some(heightmap) = arg_str(ctx, "heightmap") {
         ctx.source_ops.push(SourceOp::PositionedOver(heightmap));
@@ -3259,6 +3269,12 @@ fn act_on_passengers(ctx: &mut Context) {
 fn act_rotated(ctx: &mut Context) {
     if let Some((yaw, pitch)) = ctx.rotation("rot") {
         ctx.source_ops.push(SourceOp::Rotated(yaw, pitch));
+    }
+}
+
+fn act_rotated_as(ctx: &mut Context) {
+    if let Some(targets) = arg_entity(ctx, "targets") {
+        ctx.source_ops.push(SourceOp::RotatedAs(targets));
     }
 }
 
@@ -4057,35 +4073,77 @@ pub(super) fn nbt_matches_pattern(pattern: &NbtTag, target: &NbtTag) -> bool {
     }
 }
 
-/// Toutes les valeurs désignées par un chemin (`NbtPath.get`).
-fn nbt_resolve<'a>(tag: &'a NbtTag, path: &[NbtSeg]) -> Vec<&'a NbtTag> {
-    let mut current = vec![tag];
+/// `NumericTag.getAsByte/Int/Long` : conversion numérique d'un tag pour les
+/// tableaux NBT (`ByteArrayTag.setTag`/`addTag` acceptent tout `NumericTag`).
+fn nbt_numeric_i64(tag: &NbtTag) -> Option<i64> {
+    match tag {
+        NbtTag::Byte(v) => Some(i64::from(*v)),
+        NbtTag::Short(v) => Some(i64::from(*v)),
+        NbtTag::Int(v) => Some(i64::from(*v)),
+        NbtTag::Long(v) => Some(*v),
+        NbtTag::Float(v) => Some(*v as i64),
+        NbtTag::Double(v) => Some(*v as i64),
+        _ => None,
+    }
+}
+
+/// `CollectionTag.get(index)` : listes et tableaux NBT (`ByteArray`/`IntArray`/
+/// `LongArray`), avec index négatif depuis la fin (borné par `path_index`).
+fn nbt_collection_get(tag: &NbtTag, index: i32) -> Option<NbtTag> {
+    let len = match tag {
+        NbtTag::List { items, .. } => items.len(),
+        NbtTag::ByteArray(v) => v.len(),
+        NbtTag::IntArray(v) => v.len(),
+        NbtTag::LongArray(v) => v.len(),
+        _ => return None,
+    };
+    let i = path_index(index, len)?;
+    Some(match tag {
+        NbtTag::List { items, .. } => items[i].clone(),
+        NbtTag::ByteArray(v) => NbtTag::Byte(v[i] as i8),
+        NbtTag::IntArray(v) => NbtTag::Int(v[i]),
+        NbtTag::LongArray(v) => NbtTag::Long(v[i]),
+        _ => unreachable!(),
+    })
+}
+
+/// `CollectionTag` énuméré (`AllElementsNode.getTag`).
+fn nbt_collection_all(tag: &NbtTag) -> Vec<NbtTag> {
+    match tag {
+        NbtTag::List { items, .. } => items.clone(),
+        NbtTag::ByteArray(v) => v.iter().map(|b| NbtTag::Byte(*b as i8)).collect(),
+        NbtTag::IntArray(v) => v.iter().map(|n| NbtTag::Int(*n)).collect(),
+        NbtTag::LongArray(v) => v.iter().map(|n| NbtTag::Long(*n)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Toutes les valeurs désignées par un chemin (`NbtPath.get`), en clones
+/// possédés (les tableaux NBT rendent des tags scalaires synthétiques).
+fn nbt_resolve(tag: &NbtTag, path: &[NbtSeg]) -> Vec<NbtTag> {
+    let mut current = vec![tag.clone()];
     for seg in path {
         let mut next = Vec::new();
-        for t in current {
+        for t in &current {
             match seg {
                 NbtSeg::Key(key) => {
                     if let Some(v) = t.get(key) {
-                        next.push(v);
+                        next.push(v.clone());
                     }
                 }
                 NbtSeg::Index(index) => {
-                    if let Some(items) = t.as_list() {
-                        if let Some(i) = path_index(*index, items.len()) {
-                            next.push(&items[i]);
-                        }
+                    if let Some(v) = nbt_collection_get(t, *index) {
+                        next.push(v);
                     }
                 }
                 NbtSeg::AllElements => {
-                    if let Some(items) = t.as_list() {
-                        next.extend(items.iter());
-                    }
+                    next.extend(nbt_collection_all(t));
                 }
                 NbtSeg::MatchElement(pattern) => {
                     if let Some(items) = t.as_list() {
                         for item in items {
                             if nbt_matches_pattern(pattern, item) {
-                                next.push(item);
+                                next.push(item.clone());
                             }
                         }
                     }
@@ -4093,13 +4151,13 @@ fn nbt_resolve<'a>(tag: &'a NbtTag, path: &[NbtSeg]) -> Vec<&'a NbtTag> {
                 NbtSeg::MatchObject(key, pattern) => {
                     if let Some(v) = t.get(key) {
                         if nbt_matches_pattern(pattern, v) {
-                            next.push(v);
+                            next.push(v.clone());
                         }
                     }
                 }
                 NbtSeg::MatchRoot(pattern) => {
                     if matches!(t, NbtTag::Compound(_)) && nbt_matches_pattern(pattern, t) {
-                        next.push(t);
+                        next.push(t.clone());
                     }
                 }
             }
@@ -4148,7 +4206,7 @@ fn nbt_pretty(tag: &NbtTag) -> String {
         NbtTag::Double(v) => format!("{}d", java_float_text(format!("{:?}", v))),
         NbtTag::String(v) => format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
         NbtTag::ByteArray(v) => {
-            let items: Vec<String> = v.iter().map(|b| format!("{}b", b)).collect();
+            let items: Vec<String> = v.iter().map(|b| format!("{}b", *b as i8)).collect();
             format!("[B; {}]", items.join(", "))
         }
         NbtTag::IntArray(v) => {
@@ -4363,7 +4421,7 @@ fn player_nbt(app: &App) -> NbtTag {
 /// (sérialiseurs Anvil fidèles des champs Vanilla connus) ; repli sur la vue
 /// synthétique id/pos/Items/compteurs pour les types sans NBT fidèle (coffre
 /// double).
-pub(super) fn block_nbt_in(
+pub(crate) fn block_nbt_in(
     world: &crate::world::world::World,
     key: (i32, i32, i32),
 ) -> Option<NbtTag> {
@@ -4728,7 +4786,7 @@ fn data_get(
             "This argument accepts a single NBT value",
         )));
     }
-    let tag = values[0];
+    let tag = &values[0];
     match scale {
         None => {
             success(ctx, data_print_message(&view, tag));
@@ -5223,15 +5281,24 @@ where
                 }
             }
         }
-        NbtSeg::Index(index) => {
-            if let NbtTag::List { items, .. } = tag {
+        NbtSeg::Index(index) => match tag {
+            NbtTag::List { items, .. } => {
                 if let Some(i) = path_index(*index, items.len()) {
                     changed += visit(&mut items[i])?;
                 }
             }
-        }
-        NbtSeg::AllElements => {
-            if let NbtTag::List { elem_type, items } = tag {
+            // `CollectionTag.get(j)` d'un tableau rend un tag scalaire neuf :
+            // seule la visite par `getOrCreate` (merge/append sur un scalaire,
+            // qui échoue en `expected_object`/`expected_list`) l'utilise.
+            NbtTag::ByteArray(_) | NbtTag::IntArray(_) | NbtTag::LongArray(_) => {
+                if let Some(mut elem) = nbt_collection_get(tag, *index) {
+                    changed += visit(&mut elem)?;
+                }
+            }
+            _ => {}
+        },
+        NbtSeg::AllElements => match tag {
+            NbtTag::List { elem_type, items } => {
                 if create_supplier.is_some() && items.is_empty() {
                     let supplier = create_supplier.unwrap();
                     let ty = supplier.type_id();
@@ -5246,7 +5313,13 @@ where
                     }
                 }
             }
-        }
+            NbtTag::ByteArray(_) | NbtTag::IntArray(_) | NbtTag::LongArray(_) => {
+                for mut elem in nbt_collection_all(tag) {
+                    changed += visit(&mut elem)?;
+                }
+            }
+            _ => {}
+        },
         NbtSeg::MatchElement(pattern) => {
             if let NbtTag::List { elem_type, items } = tag {
                 let mut matched = false;
@@ -5316,8 +5389,8 @@ fn nbt_node_set_tag(parent: &mut NbtTag, node: &NbtSeg, value: &NbtTag) -> i32 {
             }
             0
         }
-        NbtSeg::Index(index) => {
-            if let NbtTag::List { elem_type, items } = parent {
+        NbtSeg::Index(index) => match parent {
+            NbtTag::List { elem_type, items } => {
                 let Some(i) = path_index(*index, items.len()) else {
                     return 0;
                 };
@@ -5332,12 +5405,53 @@ fn nbt_node_set_tag(parent: &mut NbtTag, node: &NbtSeg, value: &NbtTag) -> i32 {
                     *elem_type = ty;
                 }
                 items[i] = value.clone();
-                return 1;
+                1
             }
-            0
-        }
-        NbtSeg::AllElements => {
-            if let NbtTag::List { elem_type, items } = parent {
+            // `IndexedElementNode.setTag` : `CollectionTag.setTag(j, tag1)`
+            // accepte tout `NumericTag` et le convertit.
+            NbtTag::ByteArray(v) => {
+                let Some(i) = path_index(*index, v.len()) else {
+                    return 0;
+                };
+                if NbtTag::Byte(v[i] as i8) == *value {
+                    return 0;
+                }
+                let Some(num) = nbt_numeric_i64(value) else {
+                    return 0;
+                };
+                v[i] = (num as i8) as u8;
+                1
+            }
+            NbtTag::IntArray(v) => {
+                let Some(i) = path_index(*index, v.len()) else {
+                    return 0;
+                };
+                if NbtTag::Int(v[i]) == *value {
+                    return 0;
+                }
+                let Some(num) = nbt_numeric_i64(value) else {
+                    return 0;
+                };
+                v[i] = num as i32;
+                1
+            }
+            NbtTag::LongArray(v) => {
+                let Some(i) = path_index(*index, v.len()) else {
+                    return 0;
+                };
+                if NbtTag::Long(v[i]) == *value {
+                    return 0;
+                }
+                let Some(num) = nbt_numeric_i64(value) else {
+                    return 0;
+                };
+                v[i] = num;
+                1
+            }
+            _ => 0,
+        },
+        NbtSeg::AllElements => match parent {
+            NbtTag::List { elem_type, items } => {
                 let n = items.len();
                 if n == 0 {
                     let ty = value.type_id();
@@ -5362,10 +5476,77 @@ fn nbt_node_set_tag(parent: &mut NbtTag, node: &NbtSeg, value: &NbtTag) -> i32 {
                 for _ in 0..n {
                     items.push(value.clone());
                 }
-                return changed as i32;
+                changed as i32
             }
-            0
-        }
+            NbtTag::ByteArray(v) => {
+                let n = v.len();
+                let numeric = nbt_numeric_i64(value);
+                if n == 0 {
+                    if let Some(num) = numeric {
+                        v.push((num as i8) as u8);
+                    }
+                    return 1;
+                }
+                let changed = v
+                    .iter()
+                    .filter(|b| NbtTag::Byte(**b as i8) != *value)
+                    .count();
+                if changed == 0 {
+                    return 0;
+                }
+                v.clear();
+                if let Some(num) = numeric {
+                    let b = (num as i8) as u8;
+                    v.extend(std::iter::repeat(b).take(n));
+                }
+                changed as i32
+            }
+            NbtTag::IntArray(v) => {
+                let n = v.len();
+                let numeric = nbt_numeric_i64(value);
+                if n == 0 {
+                    if let Some(num) = numeric {
+                        v.push(num as i32);
+                    }
+                    return 1;
+                }
+                let changed = v
+                    .iter()
+                    .filter(|x| NbtTag::Int(**x) != *value)
+                    .count();
+                if changed == 0 {
+                    return 0;
+                }
+                v.clear();
+                if let Some(num) = numeric {
+                    v.extend(std::iter::repeat(num as i32).take(n));
+                }
+                changed as i32
+            }
+            NbtTag::LongArray(v) => {
+                let n = v.len();
+                let numeric = nbt_numeric_i64(value);
+                if n == 0 {
+                    if let Some(num) = numeric {
+                        v.push(num);
+                    }
+                    return 1;
+                }
+                let changed = v
+                    .iter()
+                    .filter(|x| NbtTag::Long(**x) != *value)
+                    .count();
+                if changed == 0 {
+                    return 0;
+                }
+                v.clear();
+                if let Some(num) = numeric {
+                    v.extend(std::iter::repeat(num).take(n));
+                }
+                changed as i32
+            }
+            _ => 0,
+        },
         NbtSeg::MatchElement(pattern) => {
             if let NbtTag::List { elem_type, items } = parent {
                 let len = items.len();
@@ -5433,8 +5614,8 @@ fn nbt_set_path(tag: &mut NbtTag, path: &[NbtSeg], value: &NbtTag) -> i32 {
 fn nbt_node_remove_tag(parent: &mut NbtTag, node: &NbtSeg) -> i32 {
     match node {
         NbtSeg::Key(key) => i32::from(parent.remove(key).is_some()),
-        NbtSeg::Index(index) => {
-            if let NbtTag::List { elem_type, items } = parent {
+        NbtSeg::Index(index) => match parent {
+            NbtTag::List { elem_type, items } => {
                 let Some(i) = path_index(*index, items.len()) else {
                     return 0;
                 };
@@ -5444,19 +5625,56 @@ fn nbt_node_remove_tag(parent: &mut NbtTag, node: &NbtSeg) -> i32 {
                 }
                 return 1;
             }
-            0
-        }
-        NbtSeg::AllElements => {
-            if let NbtTag::List { elem_type, items } = parent {
+            NbtTag::ByteArray(v) => {
+                if let Some(i) = path_index(*index, v.len()) {
+                    v.remove(i);
+                    return 1;
+                }
+                0
+            }
+            NbtTag::IntArray(v) => {
+                if let Some(i) = path_index(*index, v.len()) {
+                    v.remove(i);
+                    return 1;
+                }
+                0
+            }
+            NbtTag::LongArray(v) => {
+                if let Some(i) = path_index(*index, v.len()) {
+                    v.remove(i);
+                    return 1;
+                }
+                0
+            }
+            _ => 0,
+        },
+        NbtSeg::AllElements => match parent {
+            NbtTag::List { elem_type, items } => {
                 let n = items.len();
                 if n > 0 {
                     items.clear();
                     *elem_type = 0;
                     return n as i32;
                 }
+                0
             }
-            0
-        }
+            NbtTag::ByteArray(v) => {
+                let n = v.len();
+                v.clear();
+                n as i32
+            }
+            NbtTag::IntArray(v) => {
+                let n = v.len();
+                v.clear();
+                n as i32
+            }
+            NbtTag::LongArray(v) => {
+                let n = v.len();
+                v.clear();
+                n as i32
+            }
+            _ => 0,
+        },
         NbtSeg::MatchElement(pattern) => {
             if let NbtTag::List { elem_type, items } = parent {
                 let mut count = 0;
@@ -5545,14 +5763,66 @@ fn nbt_list_insert(
             &[nbt_pretty(tag)],
         ))
     };
+    let invalid_index = |at: i64| {
+        simple(fmt_msg(
+            "commands.data.modify.invalid_index",
+            "Invalid list index: %s",
+            &[at.to_string()],
+        ))
+    };
+    // `CollectionTag.addTag(i, tag)` : les tableaux NBT acceptent tout
+    // `NumericTag` (converti) et ignorent les types incompatibles.
+    fn insert_array<T>(
+        items: &mut Vec<T>,
+        index: i32,
+        values: &[NbtTag],
+        mut convert: impl FnMut(&NbtTag) -> Option<T>,
+    ) -> Result<i32, CommandSyntaxException> {
+        let mut at = if index < 0 {
+            items.len() as i64 + i64::from(index) + 1
+        } else {
+            i64::from(index)
+        };
+        let mut inserted = false;
+        for value in values {
+            let Some(converted) = convert(value) else {
+                continue;
+            };
+            if at < 0 || at > items.len() as i64 {
+                return Err(simple(fmt_msg(
+                    "commands.data.modify.invalid_index",
+                    "Invalid list index: %s",
+                    &[at.to_string()],
+                )));
+            }
+            items.insert(at as usize, converted);
+            at += 1;
+            inserted = true;
+        }
+        Ok(i32::from(inserted))
+    }
+    match tag {
+        NbtTag::ByteArray(items) => {
+            return insert_array(items, index, values, |v| {
+                nbt_numeric_i64(v).map(|n| (n as i8) as u8)
+            });
+        }
+        NbtTag::IntArray(items) => {
+            return insert_array(items, index, values, |v| nbt_numeric_i64(v).map(|n| n as i32));
+        }
+        NbtTag::LongArray(items) => {
+            return insert_array(items, index, values, nbt_numeric_i64);
+        }
+        _ => {}
+    }
     let (elem_type, items) = match tag {
         NbtTag::List { elem_type, items } => (elem_type, items),
         other => return Err(expected_list(other)),
     };
     let mut at = if index < 0 {
-        items.len() as i64 + index as i64 + 1
+        items.len() as i64 + i64::from(index) + 1
     } else {
-        index as i64
+        i64::from(index)
     };
     let mut inserted = false;
     for value in values {
@@ -5561,11 +5831,7 @@ fn nbt_list_insert(
             continue;
         }
         if at < 0 || at > items.len() as i64 {
-            return Err(simple(fmt_msg(
-                "commands.data.modify.invalid_index",
-                "Invalid list index: %s",
-                &[at.to_string()],
-            )));
+            return Err(invalid_index(at));
         }
         if *elem_type == 0 {
             *elem_type = ty;
@@ -5879,7 +6145,7 @@ fn data_modify_source_values(
                     &[raw],
                 )));
             }
-            resolved.into_iter().cloned().collect()
+            resolved
         }
         None => vec![data],
     };
@@ -7487,6 +7753,63 @@ fn boxes_intersect(a: [i32; 6], b: [i32; 6]) -> bool {
     a[0] <= b[3] && a[3] >= b[0] && a[1] <= b[4] && a[4] >= b[1] && a[2] <= b[5] && a[5] >= b[2]
 }
 
+/// Enregistre la fin de `/clone` : `<begin> <end>` puis destination et modes,
+/// avec `to <targetDimension>` optionnel (`CloneCommands.destinationAndModeSuffix`).
+fn register_clone_body(d: &mut CommandDispatcher, parent: usize) {
+    let begin = d.argument(parent, "begin", ArgumentType::BlockPos);
+    let end = d.argument(begin, "end", ArgumentType::BlockPos);
+    register_clone_destination(d, end);
+    let to = d.literal(end, "to");
+    let target_dimension = d.argument(to, "targetDimension", ArgumentType::Dimension);
+    register_clone_destination(d, target_dimension);
+}
+
+/// `<destination> [replace|masked|filtered <filtre>] [force|move|normal]`.
+fn register_clone_destination(d: &mut CommandDispatcher, parent: usize) {
+    let destination = d.argument(parent, "destination", ArgumentType::BlockPos);
+    d.executes(destination, exec_clone);
+    for mode in ["replace", "masked"] {
+        let m = d.literal(destination, mode);
+        d.executes(m, exec_clone);
+        for action in ["force", "move", "normal"] {
+            let a = d.literal(m, action);
+            d.executes(a, exec_clone);
+        }
+    }
+    let filtered = d.literal(destination, "filtered");
+    let f = d.argument(filtered, "filter", ArgumentType::BlockPredicate);
+    d.executes(f, exec_clone);
+    for action in ["force", "move", "normal"] {
+        let a = d.literal(f, action);
+        d.executes(a, exec_clone);
+    }
+}
+
+/// Valide un argument `<dimension>` de `/clone` : seul la dimension chargée
+/// existe dans le moteur (`DimensionArgument.getDimension` côté Vanilla).
+fn check_clone_dimension(app: &App, raw: &str, role: &str) -> Result<(), CommandSyntaxException> {
+    let normalized = if raw.contains(':') {
+        raw.to_string()
+    } else {
+        format!("minecraft:{raw}")
+    };
+    let Some(key) = crate::world::dimension_key::DimensionKey::parse(&normalized) else {
+        return Err(simple(format!("Unknown dimension '{}'", raw)));
+    };
+    let current = app
+        .world
+        .lock()
+        .map(|w| w.dimension_key)
+        .unwrap_or(crate::world::dimension_key::DimensionKey::OVERWORLD);
+    if key != current {
+        return Err(simple(format!(
+            "Cannot clone {} dimension '{}': only '{}' is loaded",
+            role, key, current
+        )));
+    }
+    Ok(())
+}
+
 /// `/clone` (`CloneCommands.clone`) : copie une boîte de blocs (états et
 /// block entities) vers une destination, avec `replace` (défaut) / `masked` /
 /// `filtered <prédicat>` et `normal` (défaut) / `force` / `move`.
@@ -7497,6 +7820,12 @@ fn boxes_intersect(a: [i32; 6], b: [i32; 6]) -> bool {
 /// effective (sauf un état `barrier` lui-même), d'où un compte égal au nombre
 /// de blocs clonés.
 fn exec_clone(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    if let Some(raw) = arg_str(ctx, "sourceDimension") {
+        check_clone_dimension(app, &raw, "from")?;
+    }
+    if let Some(raw) = arg_str(ctx, "targetDimension") {
+        check_clone_dimension(app, &raw, "to")?;
+    }
     let begin = *ctx.pos("begin").ok_or_else(|| simple("Missing position"))?;
     let end = *ctx.pos("end").ok_or_else(|| simple("Missing position"))?;
     let destination = *ctx
@@ -11304,6 +11633,62 @@ mod tests {
     }
 
     #[test]
+    fn execute_positioned_as_et_rotated_as() {
+        let mut app = test_app();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        // `positioned as <targets>` : `withPosition(entity.position())`,
+        // même avec un `positioned` antérieur (le fork l'écrase).
+        {
+            let mut world = app.world.lock().unwrap();
+            world.set_state_world(4, 200, 8, 0);
+            world.set_state_world(9, 200, 8, 0);
+            world.set_state_world(8, 200, 9, 0);
+        }
+        app.player.as_mut().unwrap().position = Point3::new(4.5, 200.0, 8.5);
+        let lines = run_command(
+            &mut app,
+            "/execute positioned 0 0 0 positioned as @s run setblock ~ ~ ~ stone",
+        );
+        assert!(text(&lines).contains("Changed the block"), "{}", text(&lines));
+        assert_eq!(app.world.lock().unwrap().get_block_world(4, 200, 8), stone);
+        assert_ne!(app.world.lock().unwrap().get_block_world(0, 0, 0), stone);
+
+        // `rotated as <targets>` : `withRotation(entity.getRotationVector())`,
+        // même avec une rotation forcée avant. Yaw joueur 0 → `^ ^ ^1` = +X.
+        {
+            let p = app.player.as_mut().unwrap();
+            p.position = Point3::new(8.5, 200.0, 8.5);
+            p.camera.yaw = 0.0;
+            p.camera.pitch = 0.0;
+        }
+        let lines = run_command(
+            &mut app,
+            "/execute rotated 90 0 rotated as @s positioned ^ ^ ^1 run setblock ~ ~ ~ stone",
+        );
+        assert!(text(&lines).contains("Changed the block"), "{}", text(&lines));
+        assert_eq!(app.world.lock().unwrap().get_block_world(9, 200, 8), stone);
+        assert_ne!(app.world.lock().unwrap().get_block_world(8, 200, 9), stone);
+
+        // Sélection vide / non représentable : aucune source, silence.
+        // `@e` avec un mob en plus du joueur = fork multiple non représentable.
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(1.0, 200.0, 1.0),
+            &mut app.rng,
+        ));
+        let lines = run_command(
+            &mut app,
+            "/execute positioned as @e run setblock 1 200 1 stone",
+        );
+        assert_eq!(text(&lines), "");
+        let lines = run_command(
+            &mut app,
+            "/execute rotated as NoSuchPlayer run setblock 1 200 1 stone",
+        );
+        assert_eq!(text(&lines), "");
+    }
+
+    #[test]
     fn execute_if_unless_block_et_entity() {
         let mut app = test_app();
         run_command(&mut app, "/setblock 0 0 0 stone");
@@ -11336,6 +11721,64 @@ mod tests {
     }
 
     #[test]
+    fn clone_from_to_dimension() {
+        let mut app = test_app();
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        run_command(&mut app, "/setblock 0 150 0 stone");
+
+        // Même dimension : la syntaxe Vanilla complète s'exécute.
+        // (`from <sourceDimension>` vient avant `<begin>`, `to <targetDimension>`
+        // après `<end>`.)
+        let lines = run_command(
+            &mut app,
+            "/clone from minecraft:overworld 0 150 0 0 150 0 2 150 0",
+        );
+        assert_eq!(text(&lines), "Successfully cloned 1 block(s)");
+        assert_eq!(app.world.lock().unwrap().get_block_world(2, 150, 0), stone);
+
+        let lines = run_command(
+            &mut app,
+            "/clone 0 150 0 0 150 0 to minecraft:overworld 3 150 0",
+        );
+        assert_eq!(text(&lines), "Successfully cloned 1 block(s)");
+        assert_eq!(app.world.lock().unwrap().get_block_world(3, 150, 0), stone);
+
+        let lines = run_command(
+            &mut app,
+            "/clone from minecraft:overworld 0 150 0 0 150 0 to minecraft:overworld 4 150 0 replace force",
+        );
+        assert_eq!(text(&lines), "Successfully cloned 1 block(s)");
+        assert_eq!(app.world.lock().unwrap().get_block_world(4, 150, 0), stone);
+
+        // Dimension non chargée : échec explicite (un seul `World` en mémoire).
+        let lines = run_command(
+            &mut app,
+            "/clone from minecraft:the_nether 0 150 0 0 150 0 5 150 0",
+        );
+        assert_eq!(
+            text(&lines),
+            "Cannot clone from dimension 'minecraft:the_nether': only 'minecraft:overworld' is loaded"
+        );
+        let lines = run_command(
+            &mut app,
+            "/clone 0 150 0 0 150 0 to minecraft:the_nether 5 150 0",
+        );
+        assert_eq!(
+            text(&lines),
+            "Cannot clone to dimension 'minecraft:the_nether': only 'minecraft:overworld' is loaded"
+        );
+        let lines = run_command(
+            &mut app,
+            "/clone from minecraft:nowhere 0 150 0 0 150 0 5 150 0",
+        );
+        assert_eq!(
+            text(&lines),
+            "Cannot clone from dimension 'minecraft:nowhere': only 'minecraft:overworld' is loaded"
+        );
+        assert_ne!(app.world.lock().unwrap().get_block_world(5, 150, 0), stone);
+    }
+
+    #[test]
     fn execute_if_blocks() {
         let mut app = test_app();
         run_command(&mut app, "/setblock 0 0 0 stone");
@@ -11350,6 +11793,38 @@ mod tests {
         let lines = run_command(
             &mut app,
             "/execute if blocks 0 0 0 0 0 0 1 0 0 all",
+        );
+        assert_eq!(text(&lines), "Test failed");
+
+        // Block entities : `BlockEntity.saveWithoutMetadata()` comparé (même
+        // type + même compound sans id/x/y/z).
+        run_command(
+            &mut app,
+            "/setblock 0 150 0 chest{Items:[{Slot:0b,id:\"minecraft:stone\",Count:2b}]}",
+        );
+        run_command(
+            &mut app,
+            "/setblock 1 150 0 chest{Items:[{Slot:0b,id:\"minecraft:stone\",Count:2b}]}",
+        );
+        let lines = run_command(
+            &mut app,
+            "/execute if blocks 0 150 0 0 150 0 1 150 0 all",
+        );
+        assert_eq!(text(&lines), "Test passed, count: 1");
+        run_command(
+            &mut app,
+            "/setblock 1 150 0 chest{Items:[{Slot:0b,id:\"minecraft:dirt\",Count:1b}]}",
+        );
+        let lines = run_command(
+            &mut app,
+            "/execute if blocks 0 150 0 0 150 0 1 150 0 all",
+        );
+        assert_eq!(text(&lines), "Test failed");
+        // Cible sans block entity alors que la source en a un : faux.
+        run_command(&mut app, "/setblock 2 150 0 chest");
+        let lines = run_command(
+            &mut app,
+            "/execute if blocks 0 150 0 0 150 0 2 150 0 all",
         );
         assert_eq!(text(&lines), "Test failed");
     }
@@ -12157,6 +12632,93 @@ mod tests {
         assert_eq!(text(&lines), "Modified block data of 4, 100, 4");
         assert!(beehive::state(hive_pos).unwrap().occupants.is_empty());
         crate::world::block_entity::clear_registry();
+    }
+
+    /// Chemins NBT sur les tableaux (`ByteArray`/`IntArray`/`LongArray`),
+    /// équivalent `CollectionTag` Java : index, négatif, `[]`, `set` avec
+    /// conversion numérique, `remove`, `append`/`prepend`/`insert`.
+    #[test]
+    fn data_chemins_tableaux_nbt() {
+        let mut app = test_app();
+        let key = "test:arrays_path";
+        run_command(
+            &mut app,
+            &format!(
+                "/data merge storage {key} {{bytes:[B; 1b, 2b], ints:[I; 5, -6], longs:[L; 7L, 8L]}}"
+            ),
+        );
+        let lines = run_command(&mut app, &format!("/data get storage {key} bytes[0]"));
+        assert_eq!(
+            text(&lines),
+            format!("Storage {key} has the following contents: 1b")
+        );
+        let lines = run_command(&mut app, &format!("/data get storage {key} ints[-1]"));
+        assert_eq!(
+            text(&lines),
+            format!("Storage {key} has the following contents: -6")
+        );
+        // `set` sur un index : accepte tout NumericTag et le convertit.
+        let lines = run_command(
+            &mut app,
+            &format!("/data modify storage {key} bytes[1] set value 42"),
+        );
+        assert_eq!(text(&lines), format!("Modified storage {key}"));
+        let lines = run_command(&mut app, &format!("/data get storage {key} bytes"));
+        assert_eq!(
+            text(&lines),
+            format!("Storage {key} has the following contents: [B; 1b, 42b]")
+        );
+        // `[]` : remplace tous les éléments (compté comme le Java).
+        let lines = run_command(
+            &mut app,
+            &format!("/data modify storage {key} ints[] set value 3"),
+        );
+        assert_eq!(text(&lines), format!("Modified storage {key}"));
+        let lines = run_command(&mut app, &format!("/data get storage {key} ints"));
+        assert_eq!(
+            text(&lines),
+            format!("Storage {key} has the following contents: [I; 3, 3]")
+        );
+        // `remove` par index puis `append`/`prepend`/`insert` numériques.
+        let lines = run_command(&mut app, &format!("/data remove storage {key} ints[0]"));
+        assert_eq!(text(&lines), format!("Modified storage {key}"));
+        let lines = run_command(
+            &mut app,
+            &format!("/data modify storage {key} ints append value 7L"),
+        );
+        assert_eq!(text(&lines), format!("Modified storage {key}"));
+        let lines = run_command(&mut app, &format!("/data get storage {key} ints"));
+        assert_eq!(
+            text(&lines),
+            format!("Storage {key} has the following contents: [I; 3, 7]")
+        );
+        let lines = run_command(
+            &mut app,
+            &format!("/data modify storage {key} longs insert 0 value 9"),
+        );
+        assert_eq!(text(&lines), format!("Modified storage {key}"));
+        let lines = run_command(&mut app, &format!("/data get storage {key} longs"));
+        assert_eq!(
+            text(&lines),
+            format!("Storage {key} has the following contents: [L; 9L, 7L, 8L]")
+        );
+        // `[]` en `remove` vide le tableau et renvoie le compte.
+        let lines = run_command(&mut app, &format!("/data remove storage {key} longs[]"));
+        assert_eq!(text(&lines), format!("Modified storage {key}"));
+        let lines = run_command(&mut app, &format!("/data get storage {key} longs"));
+        assert_eq!(
+            text(&lines),
+            format!("Storage {key} has the following contents: [L; ]")
+        );
+        // Valeur non numérique ignorée à l'insertion d'un tableau.
+        let lines = run_command(
+            &mut app,
+            &format!("/data modify storage {key} bytes append value {{a:1}}"),
+        );
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. The specified properties already have these values"
+        );
     }
 
     #[test]

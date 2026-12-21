@@ -122,6 +122,8 @@ pub enum SourceOp {
     At(String),
     /// `positioned <pos>`.
     Positioned(Coordinates),
+    /// `positioned as <targets>` : `withPosition(entity.position())` (fork).
+    PositionedAs(String),
     /// `positioned in <dimension>` (`CommandSourceStack.withLevel`).
     PositionedIn(String),
     /// `positioned over <heightmap>` : Y = première place disponible de la
@@ -131,6 +133,8 @@ pub enum SourceOp {
     On(Relation),
     /// `rotated <rot>`.
     Rotated(crate::command::parser::Coord, crate::command::parser::Coord),
+    /// `rotated as <targets>` : `withRotation(entity.getRotationVector())` (fork).
+    RotatedAs(String),
     /// `facing <pos>`.
     FacingPos(Coordinates),
     /// `facing entity <targets> <anchor>`.
@@ -1801,6 +1805,15 @@ fn resolve_source(
             SourceOp::Positioned(coords) => {
                 source.position = coords.resolve(source.position, source.yaw, source.pitch);
             }
+            SourceOp::PositionedAs(targets) => {
+                let Some(entity) = resolve_selection(app, &source, targets) else {
+                    return Ok(None);
+                };
+                let Some((position, _, _)) = entity_pose(app, &entity) else {
+                    return Ok(None);
+                };
+                source.position = position;
+            }
             SourceOp::PositionedIn(dimension) => {
                 let key = normalize_dimension(dimension);
                 let Some(key) = crate::world::dimension_key::DimensionKey::parse(&key) else {
@@ -1853,6 +1866,16 @@ fn resolve_source(
                 } else {
                     pitch.value() as f32
                 };
+            }
+            SourceOp::RotatedAs(targets) => {
+                let Some(entity) = resolve_selection(app, &source, targets) else {
+                    return Ok(None);
+                };
+                let Some((_, yaw, pitch)) = entity_pose(app, &entity) else {
+                    return Ok(None);
+                };
+                source.yaw = yaw;
+                source.pitch = pitch;
             }
             SourceOp::FacingPos(coords) => {
                 let target = coords.resolve(source.position, source.yaw, source.pitch);
@@ -2269,11 +2292,42 @@ pub fn check_regions_result(
                 if src_state != dst_state {
                     return Ok(None);
                 }
+                // `BlockEntity.saveWithoutMetadata()` : `checkRegions` compare
+                // aussi les block entities (`getBlockEntity` source non nul ⇒
+                // cible non nulle, même type, `saveWithoutMetadata` égal).
+                if let Some(src_nbt) = super::commands::block_nbt_in(&world, src) {
+                    let Some(dst_nbt) = super::commands::block_nbt_in(&world, dst) else {
+                        return Ok(None);
+                    };
+                    let same_type = src_nbt.get("id").and_then(|t| t.as_str())
+                        == dst_nbt.get("id").and_then(|t| t.as_str());
+                    if !same_type
+                        || strip_block_entity_metadata(&src_nbt)
+                            != strip_block_entity_metadata(&dst_nbt)
+                    {
+                        return Ok(None);
+                    }
+                }
                 count += 1;
             }
         }
     }
     Ok(Some(count))
+}
+
+/// `BlockEntity.saveWithoutMetadata()` : retire `id`, `x`, `y`, `z` du
+/// `saveWithFullMetadata` du moteur (`block_nbt_in`).
+fn strip_block_entity_metadata(tag: &mc_anvil::nbt::Tag) -> mc_anvil::nbt::Tag {
+    match tag {
+        mc_anvil::nbt::Tag::Compound(entries) => mc_anvil::nbt::Tag::Compound(
+            entries
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "id" | "x" | "y" | "z"))
+                .cloned()
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// Applique un `/execute store` au résultat de la commande finale.

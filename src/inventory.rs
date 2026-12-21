@@ -11,13 +11,16 @@
 //
 // Écarts documentés :
 // - `SwordItem.getDestroySpeed` (SwordItem.java l.38-44) : le tag
-//   `BlockTags.SWORD_EFFICIENT` (1,5) n'est pas exposé par `minecraft_data`
-//   (seule la toile d'araignée, 15,0, est portée) — [`Inventory::held_destroy_speed`] ;
-// - `Inventory.hurtArmor` (Inventory.java l.489-506) : sans `DamageSource`, le
-//   tag `DamageTypeTags.IS_FIRE` (l.498 : les pièces netherite
-//   `Item.isFireResistant` ne s'usent pas au feu) et la variante
+//   `BlockTags.SWORD_EFFICIENT` (1,5) est recopié localement de
+//   `VanillaBlockTagsProvider` 1.20.1 ([`sword_efficient_block`]) car
+//   `minecraft_data` ne l'expose pas — [`Inventory::held_destroy_speed`] ;
+// - `Inventory.hurtArmor` (Inventory.java l.489-506) avec `DamageSource` :
+//   le tag `DamageTypeTags.IS_FIRE` est porté par la variante explicite
+//   [`Inventory::hurt_armor_typed`] / [`Inventory::hurt_armor_unbreaking_typed`]
+//   (les pièces netherite `Item.isFireResistant` ne s'usent pas au feu) et
 //   `Player.hurtHelmet` (`HELMET_SLOT_ONLY`, dégâts `DAMAGES_HELMET`,
-//   `LivingEntity.hurt` l.1093-1096) ne sont pas portés — [`Inventory::hurt_armor`] ;
+//   `LivingEntity.hurt` l.1093-1096) par [`Inventory::hurt_helmet`] ; les
+//   variantes sans type (`hurt_armor`) gardent le comportement « aucun tag » ;
 // - la canne à pêche (`world::fishing::FishingState::catch_with_rod`, hors de
 //   ce module) appelle encore [`ItemStack::hurt`] sans tag : sa durabilité
 //   ignore donc Solidité/`Unbreakable` (`FishingRodItem.use` →
@@ -243,8 +246,8 @@ pub enum ToolKind {
     Shovel,
     Hoe,
     /// `SwordItem` : n'accélère que la toile d'araignée (15) et
-    /// `SWORD_EFFICIENT` (1,5) — seule la toile est portée (le tag n'est pas
-    /// exposé par `minecraft_data`).
+    /// `SWORD_EFFICIENT` (1,5) — les deux sont portés localement
+    /// ([`sword_efficient_block`]).
     Sword,
 }
 
@@ -959,18 +962,24 @@ impl Inventory {
     /// `item instanceof ArmorItem`) — l'élytre du torse, qui n'en est pas un,
     /// est ignorée.
     ///
-    /// Écarts documentés : sans `DamageSource`, le tag `IS_FIRE` (l.498 : les
-    /// pièces netherite `Item.isFireResistant` ne s'usent pas au feu) et la
-    /// variante `Player.hurtHelmet` (`HELMET_SLOT_ONLY`, dégâts
-    /// `DAMAGES_HELMET`, `LivingEntity.hurt` l.1093-1096) ne sont pas portés.
+    /// Variante sans type de dégâts (aucun tag `IS_FIRE`) ; pour le tag feu,
+    /// voir [`Inventory::hurt_armor_typed`] / [`Inventory::hurt_armor_unbreaking_typed`].
     pub fn hurt_armor(&mut self, raw_damage: f32) {
+        self.hurt_armor_typed(raw_damage, false);
+    }
+
+    /// `Inventory.hurtArmor(DamageSource, amount, ALL_ARMOR_SLOTS)` : variante
+    /// avec le tag `DamageTypeTags.IS_FIRE` (l.498). Quand `is_fire`, une
+    /// pièce dont `Item.isFireResistant` est vrai (les pièces netherite) n'est
+    /// pas usée.
+    pub fn hurt_armor_typed(&mut self, raw_damage: f32, is_fire: bool) {
         let amount = crate::entity::health::armor_durability_damage(raw_damage);
         if amount == 0 {
             return;
         }
         for i in 0..4 {
             let slot = Self::armor_slot(i);
-            if self.armor_piece_in(slot) {
+            if self.armor_piece_in(slot) && !(is_fire && self.armor_is_fire_resistant(slot)) {
                 self.damage_slot(slot, amount);
             }
         }
@@ -982,22 +991,66 @@ impl Inventory {
         self.slots.get(slot).copied().is_some_and(|s| armor_info(s).is_some())
     }
 
+    /// `Item.isFireResistant` d'une pièce d'armure : `Items.java` marque
+    /// `.fireResistant()` sur les pièces netherite (`netherite_*`).
+    fn armor_is_fire_resistant(&self, slot: usize) -> bool {
+        let Some(stack) = self.slots.get(slot).copied() else {
+            return false;
+        };
+        stack.item
+            && crate::minecraft_data::item_name_by_id(stack.id as u32)
+                .is_some_and(|name| name.starts_with("netherite_"))
+    }
+
     /// Comme [`Inventory::hurt_armor`], mais chaque pièce passe ses points
     /// d'usure par la règle **Solidité** (`ItemStack.hurt` :
     /// `unbreaking_damage_for(..., armor = true, rng)`, règle armure de
     /// `DigDurabilityEnchantment.shouldIgnoreDurabilityDrop`). Sans
     /// enchantement, le résultat est identique à [`Inventory::hurt_armor`].
     pub fn hurt_armor_unbreaking(&mut self, raw_damage: f32, rng: &mut u32) {
+        self.hurt_armor_unbreaking_typed(raw_damage, false, rng);
+    }
+
+    /// Variante [`Inventory::hurt_armor_unbreaking`] avec le tag
+    /// `DamageTypeTags.IS_FIRE` (l.498 : les pièces netherite ignifugées ne
+    /// s'usent pas au feu).
+    pub fn hurt_armor_unbreaking_typed(
+        &mut self,
+        raw_damage: f32,
+        is_fire: bool,
+        rng: &mut u32,
+    ) {
         let amount = crate::entity::health::armor_durability_damage(raw_damage);
         if amount == 0 {
             return;
         }
         for i in 0..4 {
             let slot = Self::armor_slot(i);
-            if self.armor_piece_in(slot) {
+            if self.armor_piece_in(slot) && !(is_fire && self.armor_is_fire_resistant(slot)) {
                 self.damage_slot_unbreaking(slot, amount, rng);
             }
         }
+    }
+
+    /// `Player.hurtHelmet` → `Inventory.hurtArmor(source, amount,
+    /// HELMET_SLOT_ONLY)` (`Inventory.java` l.489-506, `LivingEntity.hurt`
+    /// l.1093-1096) : seules une pièce de tête (`ArmorItem`, slot 39) est usée,
+    /// avec `max(1, raw/4)` points et les mêmes exceptions (`IS_FIRE` +
+    /// `Item.isFireResistant`, `Unbreakable`, Solidité).
+    ///
+    /// Retourne `true` si un point d'usure a été appliqué (usage interne/tests).
+    pub fn hurt_helmet(&mut self, raw_damage: f32, is_fire: bool, rng: &mut u32) -> bool {
+        let amount = crate::entity::health::armor_durability_damage(raw_damage);
+        if amount == 0 {
+            return false;
+        }
+        let slot = Self::armor_slot(3);
+        if !self.armor_piece_in(slot) || (is_fire && self.armor_is_fire_resistant(slot)) {
+            return false;
+        }
+        let before = self.slots[slot].damage;
+        self.damage_slot_unbreaking(slot, amount, rng);
+        self.slots[slot].damage > before
     }
 
     // ── Outils tenus (minage / attaque) ─────────────────────────────────────
@@ -1023,7 +1076,8 @@ impl Inventory {
     /// Vitesse de destruction de l'item en main pour un bloc —
     /// `Player.getDestroySpeed` (l.663-699) : `ItemStack.getDestroySpeed`
     /// (outil : `speed` du tier si le bloc est dans son tag, sinon 1,0 ; épée :
-    /// toile d'araignée 15,0), **Efficacité** (`niveau² + 1` si vitesse > 1),
+    /// toile d'araignée 15,0, `SWORD_EFFICIENT` 1,5), **Efficacité**
+    /// (`niveau² + 1` si vitesse > 1),
     /// multiplicateur **Haste / Conduit Power / Mining Fatigue**
     /// (`MobEffectUtil.hasDigSpeed` + table `DIG_SLOWDOWN`, l.673-691,
     /// [`crate::entity::effect::dig_speed_multiplier`]), puis `/5` les **yeux
@@ -1044,11 +1098,13 @@ impl Inventory {
                 Some(tag) if block_has_material(block, tag) => t.speed,
                 Some(_) => 1.0,
                 // `SwordItem.getDestroySpeed` : toile d'araignée (matériau
-                // Prismarine « coweb ») 15,0 ; `SWORD_EFFICIENT` (1,5) non
-                // porté (tag non exposé).
+                // Prismarine « coweb ») 15,0 ; `BlockTags.SWORD_EFFICIENT`
+                // 1,5 ; sinon 1,0.
                 None => {
                     if crate::minecraft_data::material(block) == "coweb" {
                         15.0
+                    } else if sword_efficient_block(block) {
+                        1.5
                     } else {
                         1.0
                     }
@@ -1283,6 +1339,115 @@ impl Inventory {
             crate::minecraft_data::display_name(id)
         }
     }
+}
+
+/// `BlockTags.SWORD_EFFICIENT` 1.20.1 (`VanillaBlockTagsProvider` l.148 :
+/// `#leaves`, `#saplings`, `#small_flowers`, `#crops` + liste explicite).
+/// `minecraft_data` n'expose pas les tags de blocs Vanilla : table locale.
+fn sword_efficient_block(block: u16) -> bool {
+    let name = crate::minecraft_data::block_name(block);
+    const LEAVES: &[&str] = &[
+        "jungle_leaves",
+        "oak_leaves",
+        "spruce_leaves",
+        "dark_oak_leaves",
+        "acacia_leaves",
+        "birch_leaves",
+        "azalea_leaves",
+        "flowering_azalea_leaves",
+        "mangrove_leaves",
+        "cherry_leaves",
+    ];
+    const SAPLINGS: &[&str] = &[
+        "oak_sapling",
+        "spruce_sapling",
+        "birch_sapling",
+        "jungle_sapling",
+        "acacia_sapling",
+        "dark_oak_sapling",
+        "azalea",
+        "flowering_azalea",
+        "mangrove_propagule",
+        "cherry_sapling",
+    ];
+    const SMALL_FLOWERS: &[&str] = &[
+        "dandelion",
+        "poppy",
+        "blue_orchid",
+        "allium",
+        "azure_bluet",
+        "red_tulip",
+        "orange_tulip",
+        "white_tulip",
+        "pink_tulip",
+        "oxeye_daisy",
+        "cornflower",
+        "lily_of_the_valley",
+        "wither_rose",
+        "torchflower",
+    ];
+    const CROPS: &[&str] = &[
+        "beetroots",
+        "carrots",
+        "potatoes",
+        "wheat",
+        "melon_stem",
+        "pumpkin_stem",
+        "torchflower_crop",
+        "pitcher_crop",
+    ];
+    const EXPLICIT: &[&str] = &[
+        "grass",
+        "fern",
+        "dead_bush",
+        "vine",
+        "glow_lichen",
+        "sunflower",
+        "lilac",
+        "rose_bush",
+        "peony",
+        "tall_grass",
+        "large_fern",
+        "hanging_roots",
+        "pitcher_plant",
+        "brown_mushroom",
+        "red_mushroom",
+        "sugar_cane",
+        "pumpkin",
+        "carved_pumpkin",
+        "jack_o_lantern",
+        "melon",
+        "attached_pumpkin_stem",
+        "attached_melon_stem",
+        "lily_pad",
+        "cocoa",
+        "sweet_berry_bush",
+        "cave_vines",
+        "cave_vines_plant",
+        "spore_blossom",
+        "moss_carpet",
+        "pink_petals",
+        "big_dripleaf",
+        "big_dripleaf_stem",
+        "small_dripleaf",
+        "nether_wart",
+        "warped_fungus",
+        "warped_roots",
+        "nether_sprouts",
+        "crimson_fungus",
+        "weeping_vines",
+        "weeping_vines_plant",
+        "twisting_vines",
+        "twisting_vines_plant",
+        "crimson_roots",
+        "chorus_plant",
+        "chorus_flower",
+    ];
+    LEAVES.contains(&name)
+        || SAPLINGS.contains(&name)
+        || SMALL_FLOWERS.contains(&name)
+        || CROPS.contains(&name)
+        || EXPLICIT.contains(&name)
 }
 
 /// Le matériau Prismarine d'un bloc contient-il le tag `mineable/*` de
@@ -2213,6 +2378,80 @@ mod tests {
         assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 2);
         inv.hurt_armor(10.0);
         assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 2, "Unbreakable");
+    }
+
+    /// `SwordItem.getDestroySpeed` : `SWORD_EFFICIENT` local 1,5 (feuilles,
+    /// cultures, liste explicite), toile d'araignée 15,0, sinon 1,0.
+    #[test]
+    fn epee_sword_efficient_et_toile() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let none = ActiveEffects::default();
+        let mut inv = Inventory::new();
+        inv.slots[0] = ItemStack::new_item(item("diamond_sword"), 1);
+        inv.select_slot(0);
+        let block = |n: &str| crate::minecraft_data::id_by_name(n).unwrap_or_else(|| panic!("{n}"));
+        assert_eq!(inv.held_destroy_speed(block("oak_leaves"), false, true, &none), 1.5);
+        assert_eq!(inv.held_destroy_speed(block("melon"), false, true, &none), 1.5);
+        assert_eq!(inv.held_destroy_speed(block("wheat"), false, true, &none), 1.5);
+        assert_eq!(inv.held_destroy_speed(block("torchflower"), false, true, &none), 1.5);
+        assert_eq!(inv.held_destroy_speed(block("chorus_flower"), false, true, &none), 1.5);
+        assert_eq!(inv.held_destroy_speed(block("cobweb"), false, true, &none), 15.0);
+        assert_eq!(inv.held_destroy_speed(block("stone"), false, true, &none), 1.0);
+        // Efficacité : bonus seulement si vitesse de base > 1,0.
+        let mut meta = ItemMeta::new();
+        assert!(meta.add("efficiency", 1));
+        inv.set_meta(0, Some(meta));
+        assert_eq!(inv.held_destroy_speed(block("oak_leaves"), false, true, &none), 3.5);
+        assert_eq!(inv.held_destroy_speed(block("stone"), false, true, &none), 1.0);
+    }
+
+    /// `Inventory.hurtArmor` avec `IS_FIRE` : les pièces netherite
+    /// (`Item.isFireResistant`) ne s'usent pas au feu, les autres si.
+    #[test]
+    fn hurt_armor_feu_et_netherite() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut inv = Inventory::new();
+        inv.slots[Inventory::armor_slot(2)] = ItemStack::new_item(item("diamond_chestplate"), 1);
+        inv.slots[Inventory::armor_slot(3)] = ItemStack::new_item(item("netherite_helmet"), 1);
+        inv.hurt_armor_typed(10.0, true);
+        assert_eq!(inv.slots[Inventory::armor_slot(2)].damage, 2, "diamant usé au feu");
+        assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 0, "netherite ignifugée");
+        // Hors feu : la netherite s'use comme les autres.
+        inv.hurt_armor_typed(10.0, false);
+        assert_eq!(inv.slots[Inventory::armor_slot(2)].damage, 4);
+        assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 2);
+        // Variante Solidité : même filtre feu.
+        let mut rng = 0x1234_5678u32;
+        inv.hurt_armor_unbreaking_typed(10.0, true, &mut rng);
+        assert_eq!(inv.slots[Inventory::armor_slot(2)].damage, 6);
+        assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 2);
+    }
+
+    /// `Player.hurtHelmet` (`HELMET_SLOT_ONLY`) : seul le casque (slot 39)
+    /// s'use, avec le même filtre `IS_FIRE`/netherite et `max(1, brut/4)`.
+    #[test]
+    fn hurt_helmet_slot_unique_et_feu() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut inv = Inventory::new();
+        let mut rng = 0xCAFE_BABEu32;
+        inv.slots[Inventory::armor_slot(0)] = ItemStack::new_item(item("diamond_boots"), 1);
+        inv.slots[Inventory::armor_slot(2)] = ItemStack::new_item(item("diamond_chestplate"), 1);
+        inv.slots[Inventory::armor_slot(3)] = ItemStack::new_item(item("diamond_helmet"), 1);
+        assert!(inv.hurt_helmet(10.0, false, &mut rng));
+        assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 2);
+        assert_eq!(inv.slots[Inventory::armor_slot(2)].damage, 0);
+        assert_eq!(inv.slots[Inventory::armor_slot(0)].damage, 0);
+        // Feu : casque netherite épargné, casque diamant usé.
+        inv.slots[Inventory::armor_slot(3)] = ItemStack::new_item(item("netherite_helmet"), 1);
+        assert!(!inv.hurt_helmet(10.0, true, &mut rng));
+        assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 0);
+        inv.slots[Inventory::armor_slot(3)] = ItemStack::new_item(item("diamond_helmet"), 1);
+        assert!(inv.hurt_helmet(10.0, true, &mut rng));
+        assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 2);
+        // Slot tête non-ArmorItem (citrouille) : rien.
+        inv.slots[Inventory::armor_slot(3)] = ItemStack::new_item(item("carved_pumpkin"), 1);
+        assert!(!inv.hurt_helmet(10.0, false, &mut rng));
+        assert_eq!(inv.slots[Inventory::armor_slot(3)].damage, 0);
     }
 
     #[test]

@@ -2608,9 +2608,10 @@ impl App {
         // Rupture sans drop des blocs suspects (`BrushableBlock.onBrokenAfterFall` :
         // `levelEvent 2001` = son + particules de casse, émis hors verrou).
         let mut fall_breaks: Vec<(u16, [f32; 3])> = Vec::new();
-        // Impact des entités qui blessent (stalactite) : (AABB, dégâts) à
-        // appliquer après libération du verrou du monde (joueur + mobs).
-        let mut impacts: Vec<(crate::physics::Aabb, f32)> = Vec::new();
+        // Impact des entités qui blessent (stalactite) : (AABB, dégâts,
+        // `DAMAGES_HELMET`) à appliquer après libération du verrou du monde
+        // (joueur + mobs).
+        let mut impacts: Vec<(crate::physics::Aabb, f32, bool)> = Vec::new();
 
         if let Ok(mut world) = self.world.lock() {
             for (x, y, z) in due {
@@ -2664,12 +2665,18 @@ impl App {
                             fall_breaks.push((block_id, center));
                             continue;
                         }
-                        // `FallingBlockEntity.causeFallDamage` : blessent les
-                        // entités de l'AABB à l'atterrissage.
-                        let damage = entity.impact_damage();
-                        if damage > 0.0 {
-                            impacts.push((entity.aabb(), damage));
-                        }
+        // `FallingBlockEntity.causeFallDamage` : blessent les entités de l'AABB à
+        // l'atterrissage (`fallingBlock` par défaut, `falling_anvil`/`falling_stalactite`
+        // pour les blocs `AnvilBlock`/`PointedDripstoneBlock`, tag `DAMAGES_HELMET`).
+        let damage = entity.impact_damage();
+        if damage > 0.0 {
+            let name = crate::minecraft_data::block_name(entity.block_id);
+            let damages_helmet = matches!(
+                name,
+                "anvil" | "chipped_anvil" | "damaged_anvil" | "pointed_dripstone"
+            );
+            impacts.push((entity.aabb(), damage, damages_helmet));
+        }
                         let landing_state = entity.block_state;
                         let (action, place_state, block_to_drop) =
                             if crate::world::block::dripstone::is_pointed_dripstone(block_id) {
@@ -2748,7 +2755,7 @@ impl App {
 
         // Dégâts de chute de stalactite (`falling_stalactite`, exhaustion 0,1,
         // armure/résistance normales) : joueur puis mobs vivants dans l'AABB.
-        for (box_, damage) in impacts {
+        for (box_, damage, damages_helmet) in impacts {
             if damage <= 0.0 {
                 continue;
             }
@@ -2757,13 +2764,14 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| p.aabb().intersects(&box_));
             if player_hit {
-                self.apply_environment_damage(
+                self.apply_environment_damage_with_helmet(
                     damage,
                     0.1,
                     true,
                     false,
                     false,
                     crate::entity::enchant_effects::DamageType::Generic,
+                    damages_helmet,
                 );
             }
             for mob in &mut self.mobs {
@@ -3352,6 +3360,7 @@ impl App {
                     light: Some(i32::from(sky.max(block_light))),
                     block: Some(block_name.to_string()),
                     block_state: Some(state),
+                    block_nbt: crate::command::commands::block_nbt_in(&world, (bx, by, bz)),
                     fluid,
                     fluid_state,
                     smokey: Some(smokey),
@@ -3377,6 +3386,10 @@ impl App {
                     dimension: world.dimension_key.as_str().to_string(),
                     block: Some(on_block.to_string()),
                     block_state: Some(on_state),
+                    block_nbt: crate::command::commands::block_nbt_in(
+                        &world,
+                        (bx, on_y, bz),
+                    ),
                     ..crate::advancements::LocationSnapshot::default()
                 });
             }
@@ -4566,6 +4579,7 @@ impl App {
         self.worlds.effects.add(effect);
         self.player_health
             .sync_absorption_effect(&self.worlds.effects);
+        self.advancement_effects_changed();
     }
 
     /// Retire un effet du joueur et retire l'absorption éventuellement
@@ -4575,6 +4589,7 @@ impl App {
         if removed {
             self.player_health
                 .sync_absorption_effect(&self.worlds.effects);
+            self.advancement_effects_changed();
         }
         removed
     }
@@ -4585,6 +4600,33 @@ impl App {
         self.worlds.effects.clear();
         self.player_health
             .sync_absorption_effect(&self.worlds.effects);
+        self.advancement_effects_changed();
+    }
+
+    /// `ServerPlayer.onEffectAdded/onEffectRemoved` →
+    /// `CriteriaTriggers.EFFECTS_CHANGED.trigger(this, source)` avec les
+    /// effets actifs courants (`source` absent : aucun effet de commande/nourriture
+    /// ne porte d'entité source).
+    fn advancement_effects_changed(&mut self) {
+        if self.player.is_none() {
+            return;
+        }
+        let effects = self
+            .worlds
+            .effects
+            .iter()
+            .map(|effect| crate::advancements::ActiveEffectSnapshot {
+                effect: effect.id.clone(),
+                amplifier: effect.amplifier,
+                duration: effect.duration,
+                ambient: effect.ambient,
+                visible: effect.show_particles,
+            })
+            .collect();
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::EffectsChanged {
+            effects,
+            source: None,
+        });
     }
 
     /// Niveau de Respiration du casque équipé (slot 39, tête).
@@ -5441,11 +5483,15 @@ impl App {
     /// Applique un dégât d'environnement : règle de jeu + invulnérabilité,
     /// absorption d'armure + protections enchantées (`final_damage` :
     /// `CombatRules.getDamageAfterAbsorb` puis EPF `/25` plafonné à 20) et
-    /// durabilité d'armure (`Inventory.hurtArmor`, règle Solidité) si la touche
-    /// passe. `bypasses_armor` / `bypasses_invulnerability` = tags
+    /// durabilité d'armure (`Inventory.hurtArmor`, règle Solidité + tag
+    /// `IS_FIRE` : `DamageType::Fire` épargne les pièces netherite) si la
+    /// touche passe. `bypasses_armor` / `bypasses_invulnerability` = tags
     /// `DamageTypeTags.BYPASSES_ARMOR` / `BYPASSES_INVULNERABILITY` (vrais pour
     /// `out_of_world`). `damage_type` choisit les protections qui s'appliquent
-    /// (feu, chute, explosion, projectile, générique).
+    /// (feu, chute, explosion, projectile, générique). La variante
+    /// [`Self::apply_environment_damage_with_helmet`] ajoute `DAMAGES_HELMET`
+    /// (anvil/stalactite : `Player.hurtHelmet`, slot tête seul).
+    #[allow(clippy::too_many_arguments)]
     fn apply_environment_damage(
         &mut self,
         amount: f32,
@@ -5454,6 +5500,31 @@ impl App {
         bypasses_armor: bool,
         bypasses_invulnerability: bool,
         damage_type: crate::entity::enchant_effects::DamageType,
+    ) -> bool {
+        self.apply_environment_damage_with_helmet(
+            amount,
+            exhaustion,
+            enabled,
+            bypasses_armor,
+            bypasses_invulnerability,
+            damage_type,
+            false,
+        )
+    }
+
+    /// Variante de [`Self::apply_environment_damage`] avec `DAMAGES_HELMET`
+    /// (`LivingEntity.hurt` l.1093-1096 : `Player.hurtHelmet` →
+    /// `Inventory.hurtArmor(..., HELMET_SLOT_ONLY)`, slot casque seul).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_environment_damage_with_helmet(
+        &mut self,
+        amount: f32,
+        exhaustion: f32,
+        enabled: bool,
+        bypasses_armor: bool,
+        bypasses_invulnerability: bool,
+        damage_type: crate::entity::enchant_effects::DamageType,
+        damages_helmet: bool,
     ) -> bool {
         if !enabled || amount <= 0.0 {
             return false;
@@ -5494,9 +5565,18 @@ impl App {
             self.player_health
                 .set_damage_bypasses_invulnerability(bypasses_invulnerability);
         }
-        if applied && !bypasses_armor && !self.game_mode.is_creative_like() {
+        if applied && !self.game_mode.is_creative_like() {
             let mut rng = self.rng;
-            self.inventory.hurt_armor_unbreaking(amount, &mut rng);
+            let is_fire = damage_type == crate::entity::enchant_effects::DamageType::Fire;
+            if !bypasses_armor {
+                // `Inventory.hurtArmor` : tag `IS_FIRE` (netherite ignifugée).
+                self.inventory
+                    .hurt_armor_unbreaking_typed(amount, is_fire, &mut rng);
+            }
+            if damages_helmet {
+                // `LivingEntity.hurt` → `Player.hurtHelmet` (slot tête seul).
+                self.inventory.hurt_helmet(amount, is_fire, &mut rng);
+            }
             self.rng = rng;
         }
         applied
@@ -10735,7 +10815,11 @@ impl App {
         let mut context = crate::advancements::BlockContext {
             block: placed_name.to_string(),
             state: placement.state,
-            neighbors: Vec::new(),
+            nbt: crate::command::commands::block_nbt_in(
+                world,
+                (place_x, place_y, place_z),
+            ),
+            ..crate::advancements::BlockContext::default()
         };
         for dx in -1..=1 {
             for dy in -1..=1 {
@@ -10750,6 +10834,12 @@ impl App {
                     context
                         .neighbors
                         .push((dx, dy, dz, name.to_string(), state));
+                    if let Some(nbt) = crate::command::commands::block_nbt_in(
+                        world,
+                        (place_x + dx, place_y + dy, place_z + dz),
+                    ) {
+                        context.neighbor_nbt.push((dx, dy, dz, nbt));
+                    }
                 }
             }
         }
@@ -17310,6 +17400,104 @@ mod tests {
             !criteria.is_empty(),
             "le biome du monde de test doit valider un critère Vanilla"
         );
+    }
+
+    /// `effects_changed` : `ServerPlayer.onEffectAdded` déclenche le critère
+    /// (`nether/all_potions` exige les 13 effets Vanilla simultanément).
+    #[test]
+    fn advancement_effects_changed_all_potions() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(8.0, 100.0, 8.0)));
+        assert!(!app.advancement_done("nether/all_potions"));
+        let ids = [
+            "fire_resistance",
+            "invisibility",
+            "jump_boost",
+            "night_vision",
+            "poison",
+            "regeneration",
+            "resistance",
+            "slow_falling",
+            "slowness",
+            "speed",
+            "strength",
+            "water_breathing",
+            "weakness",
+        ];
+        for (i, id) in ids.iter().enumerate() {
+            app.add_player_effect(crate::entity::effect::ActiveEffect {
+                id: format!("minecraft:{id}"),
+                amplifier: 0,
+                duration: 200,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+            });
+            if i + 1 < ids.len() {
+                assert!(!app.advancement_done("nether/all_potions"), "{id}");
+            }
+        }
+        assert!(app.advancement_done("nether/all_potions"));
+        // Retrait d'un effet : `effects_changed` redéclenché (critère déjà
+        // acquis conservé), aucun panique.
+        assert!(app.remove_player_effect("minecraft:speed"));
+        assert!(app.advancement_done("nether/all_potions"));
+    }
+
+    /// `DAMAGES_HELMET` + `IS_FIRE` côté gameplay : l'anvil/stalactite use le
+    /// casque deux fois (armure + `hurtHelmet`) et le feu épargne la netherite.
+    #[test]
+    fn degats_environnement_casque_et_feu_netherite() {
+        use crate::entity::enchant_effects::DamageType;
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        let head = crate::inventory::Inventory::armor_slot(3);
+        let chest = crate::inventory::Inventory::armor_slot(2);
+        let feet = crate::inventory::Inventory::armor_slot(0);
+        let item = |n: &str| crate::minecraft_data::item_id_by_name(n).unwrap() as u16;
+        app.inventory.slots[head] = ItemStack::new_item(item("diamond_helmet"), 1);
+        app.inventory.slots[chest] = ItemStack::new_item(item("netherite_chestplate"), 1);
+        app.inventory.slots[feet] = ItemStack::new_item(item("diamond_boots"), 1);
+        app.player_health.health = 20.0;
+        app.player_health.invulnerable = 0;
+
+        // Chute d'anvil (`DAMAGES_HELMET`) : armure complète + casque seul.
+        assert!(app.apply_environment_damage_with_helmet(
+            4.0, 0.1, true, false, false, DamageType::Generic, true
+        ));
+        assert_eq!(app.inventory.slots[head].damage, 2, "armure + hurtHelmet");
+        assert_eq!(app.inventory.slots[feet].damage, 1);
+        assert_eq!(app.inventory.slots[chest].damage, 1);
+
+        // Feu : la netherite ignifugée n'est pas usée (ni armure ni casque).
+        app.player_health.invulnerable = 0;
+        app.player_health.health = 20.0;
+        app.inventory.slots[head].damage = 0;
+        app.inventory.slots[feet].damage = 0;
+        app.inventory.slots[chest].damage = 0;
+        app.inventory.slots[head] = ItemStack::new_item(item("netherite_helmet"), 1);
+        app.inventory.slots[feet] = ItemStack::new_item(item("diamond_boots"), 1);
+        assert!(app.apply_environment_damage_with_helmet(
+            4.0, 0.1, true, false, false, DamageType::Fire, true
+        ));
+        assert_eq!(app.inventory.slots[head].damage, 0);
+        assert_eq!(app.inventory.slots[chest].damage, 0);
+        assert_eq!(app.inventory.slots[feet].damage, 1);
+
+        // Hors `DAMAGES_HELMET` : une seule couche d'usure casque.
+        app.player_health.invulnerable = 0;
+        app.player_health.health = 20.0;
+        app.inventory.slots[head] = ItemStack::new_item(item("diamond_helmet"), 1);
+        app.inventory.slots[feet].damage = 0;
+        app.inventory.slots[chest].damage = 0;
+        assert!(app.apply_environment_damage_with_helmet(
+            4.0, 0.1, true, false, false, DamageType::Generic, false
+        ));
+        assert_eq!(app.inventory.slots[head].damage, 1);
+        assert_eq!(app.inventory.slots[feet].damage, 1);
     }
 
     /// États `done` initiaux du fichier Java : conservés et complétés par les

@@ -690,6 +690,32 @@
   `collision_rule_allows_push`, commande `/team` complète) ;
   `ItemMeta::sherds` (`BlockEntityTag.sherds`, drop et pose du pot décoré
   préservant ses 4 décorations).
+- **Commandes, advancements et inventaire (finitions)** : `/execute positioned
+  as` et `rotated as`, `if|unless blocks` comparant aussi les block entities
+  (`saveWithoutMetadata`), `/clone from|to <dim>` (dimension chargée), `/data`
+  sur tableaux NBT (`[n]`, index négatif, `[]`, `set`/`remove`,
+  `append`/`prepend`/`insert`) ; advancements : `block_nbt` renseigné
+  (`location`, `stepping_on`, `placed_block`), `effects_changed` câblé
+  (`nether/all_potions`, `all_effects`) ; inventaire : `SWORD_EFFICIENT`
+  (vitesse 1,5 ; toile 15,0), `hurt_armor` avec `IS_FIRE` (netherite
+  ignifugée), `hurt_helmet` (`DAMAGES_HELMET` enclume/stalactite).
+- **Import/export Java et sauvegardes (finitions)** : block entities feu de
+  camp (`Items`/`CookingTimes`/`CookingTotalTimes`) et alambic (`BrewTime`,
+  `Fuel`, potions `Potion` ↔ `BrewedPotion`) ; entités `falling_block`,
+  `experience_orb`, `eye_of_ender`, `firework_rocket`, `evoker_fangs`,
+  `area_effect_cloud` (aller-retour NBT), `MinecartFurnace`
+  (`PushX`/`PushZ`/`Fuel`), `ActiveEffects.Id` en Int ; sauvegardes natives :
+  laisse, absorption, timers, effets NBT, équipement + chances de drop,
+  métadonnées d'`ArmorStand`, `custom_name` de wagonnet, `Gossips`/`Offers`
+  de villageois complets ; `mcrs-java info` : `hardcore`, difficulté,
+  `allow_commands`, `spawn`.
+- **Worldgen P2 (suite)** : `FixedBiomeSource` complet (`single_biome_surface`
+  branché au chargement : `BiomeSource::Fixed`, caches par source, features et
+  structures filtrées, anneaux de strongholds) ; block entities NBT des
+  templates matérialisées au worldgen (fourneaux, panneaux, générateurs,
+  crânes, bannières, boîtes de shulker, blocs suspects…), `pending_loot`
+  worldgen/local corrigé ; `bonus_chest` et `void_start_platform`, les 55
+  types de `configured_feature` parsés.
 
 ### À venir
 - Block entities non modélisées, structures et comportements de blocs encore
