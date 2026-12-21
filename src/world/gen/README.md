@@ -725,20 +725,19 @@ Aucun panic au smoke test (45 s, 625 chunks, FPS 144).
   → `App::spawn_pending_structure_entities`, villages/animaux/wagonnets de
   butin compris) ; `finalizeSpawn` (variantes aléatoires `Horse`/`Sheep`/`Cat`,
   `leftHanded`, `Villager.assignProfessionWhenSpawned`) n'est pas rejoué.
-  **Block entities** : seuls les conteneurs à butin sont matérialisés
-  (`StructureWorld::set_chest_loot` → attente par position `pending_loot`,
+  **Block entities** : les conteneurs à butin sont en attente par position
+  (`StructureWorld::set_chest_loot` → `pending_loot`,
   `ChestState.loot_table`/`BarrelState`/`DispenserState`/`BrushableState`
   créés à l'insertion du chunk ; `LootTableSeed = random.nextLong()` est
   consommé sur le RNG de `placeInWorld` pour tout NBT de
-  `RandomizableContainerBlockEntity`) ; le NBT des **autres** block entities
-  de templates (texte des panneaux, motifs des bannières, `SpawnerData`,
-  `Items` des fourneaux/tonneaux, crânes, lits, cloches…) n'est pas
-  matérialisé (écart documenté — pas de pipeline de block entities au
-  worldgen). `beehive` est posé sans abeilles (`beehive`/`bee_nest` NBT non
-  transféré) ; `updateLeaves` est porté (P2k) ; **`updateShapeAtEdge` est
-  porté** (P2l, `shape_update.rs`) pour les templates non-jigsaw, les fossils
-  et les arbres (`knownShape = true` pour les templates jigsaw comme
-  `SinglePoolElement`).
+  `RandomizableContainerBlockEntity`) et, depuis **P2m**, le NBT complet des
+  block entities de templates (panneaux, bannières, générateurs, `Items` des
+  fourneaux/tonneaux/distributeurs, crânes, cloches, lits, juke-box…) est
+  matérialisé à l'insertion du chunk (cf. section P2m). `beehive` est posé
+  sans abeilles (`beehive`/`bee_nest` NBT non transféré) ;
+  `updateLeaves` est porté (P2k) ; **`updateShapeAtEdge` est porté** (P2l,
+  `shape_update.rs`) pour les templates non-jigsaw, les fossils et les arbres
+  (`knownShape = true` pour les templates jigsaw comme `SinglePoolElement`).
 - Ordre des starts multiples d'une même structure dans un chunk : trié
   (étape, `l`, chunk) au lieu de l'ordre d'itération `LongSet` de Java (le RNG
   est partagé comme Java, mais la séquence diffère si plusieurs starts).
@@ -1289,10 +1288,147 @@ Les features et placements utilisent `Rng::Worldgen` =
   attente (`pending_loot`), `LootTableSeed` consommé (`nextLong`) pour tout
   `RandomizableContainerBlockEntity` avec NBT ; le tirage reste paresseux à
   l'ouverture.
-- **Écart restant** : le NBT des autres block entities de templates (panneaux,
-  bannières, générateurs, `Items` de fourneaux/tonneaux/brewers, crânes,
-  cloches, lits…) n'est pas matérialisé au worldgen (nécessiterait un canal
-  de block entities en attente par chunk hors de ce module).
+- **Block entities NBT des templates** : porté en **P2m** (canal
+  `StructureWorld::set_block_entity` → file en attente →
+  `World::register_pending_containers` → `block_entity_from_nbt`) ; cf.
+  section P2m. Les block entities hors registre moteur (alambic, lit, bloc de
+  commande, comparateur, coffre de l'Ender) restent ignorés à la
+  matérialisation.
 - Portail de l'End : `portal::end_portal_frame_analog_output` porte
   `EndPortalFrameBlock.getAnalogOutputSignal` (15 si œil) ; le brancher dans
   `redstone/gate.rs::block_analog_output` reste hors périmètre de ce module.
+
+---
+
+# P2m — block entities de templates, `FixedBiomeSource`, finitions
+
+## Block entities NBT des templates (`StructureTemplate.placeInWorld`)
+
+Vanilla crée le block entity du bloc posé puis appelle
+`blockentity.load(nbt)` avec le compound `StructureBlockInfo.nbt` (panneaux
+`front_text`/`back_text`, bannières `Patterns`, générateurs
+`SpawnData`/`SpawnPotentials`, `Items` des fourneaux/tonneaux/distributeurs/
+hoppers, crânes `SkullOwner`, cloches, lits, juke-box, bureau de lecture,
+blocs de structure, bibliothèque sculptée, pot décoré, blocs suspects…).
+
+- **Canal** : `StructureWorld::set_block_entity(x, y, z, nbt)` (défaut sans
+  effet pour les vues de test et `/place`, qui appliquent déjà le NBT) est
+  implémenté par `ChunkStructureWorld` : la position worldgen est convertie
+  en y **local moteur** (`y - min_y`) et le NBT est mis en attente dans
+  `structure/template.rs`, clé `(Dimension, graine, (x, y_local, z))`
+  (même modèle que `pending_loot`, sans contamination entre dimensions/
+  graines). `World::register_pending_containers` consomme la file du chunk à
+  son insertion (chemins synchrone, lot parallèle et asynchrone) et appelle
+  `materialize_pending_block_entity`.
+- **Matérialisation** (`materialize_pending_block_entity`) : l'`id` du block
+  entity est déduit de l'état de bloc posé (`BlockEntity.load` crée l'instance
+  depuis le bloc ; le champ `id` du NBT est remplacé), le compound est
+  converti (`gen_to_anvil`) puis chargé par
+  `world::block_entity::structure::block_entity_from_nbt` (réutilise
+  `BlockEntity.load` : `ChestState`, `BarrelState`, `HopperState`,
+  `FurnaceState`, `SignState`/`HangingSignState`, `CampfireState`,
+  `DispenserState`, `SpawnerState`, `BeaconState`, `ConduitState`,
+  `SkullState`, `JukeboxState`, `BellState`, `LecternState`,
+  `SculkSensorState`/`SculkShriekerState`/`SculkCatalystState`,
+  `EnchantingTableState`, `JigsawState`, `StructureState`, `BannerState`,
+  `ChiseledBookShelfState`, `DecoratedPot`, `ShulkerBoxState`,
+  `BrushableState`). `CampfireBlockEntity.lit` est aligné sur l'état `lit` du
+  bloc comme `StructureState::load_structure`. Les blocs hors registre
+  `BlockEntity` (`brewing_stand`, `bed`, `comparator`, bloc de commande,
+  `ender_chest`) sont ignorés sans erreur.
+- **Butin** : `LootTable` des conteneurs est conservé dans l'état (tirage
+  paresseux à l'ouverture) et `LootTableSeed = random.nextLong()` reste
+  consommé sur le RNG de `placeInWorld` (même pour un NBT sans table) pour
+  garder la séquence d'aléa Vanilla.
+- **Cohérence `pending_loot`** : les tables des pièces procédurales restent
+  stockées en y worldgen (`set_chest_loot`), alors que certains appelants
+  passent un y local. `World::resolve_pending_loot_pos` essaie `y - min_y`
+  puis `y` tel quel en vérifiant le bloc conteneur du chunk : les coffres de
+  structures sont désormais enregistrés à la position moteur correcte (et le
+  test synthétique en y local reste valide).
+- **Tests** : `template::tests::pending_block_entities_materialize_template_nbt`
+  (panneau avant/arrière, générateur, coffre piégé + butin + `Items`,
+  fourneau, crâne, bloc hors registre ignoré),
+  `template::tests::chunk_structure_world_queues_template_block_entity_nbt`
+  (conversion y worldgen → local), et
+  `world::world::tests::register_pending_block_entities_materializes_template_nbt_and_loot`
+  (insertion : NBT de template + table `pending_loot` en y worldgen).
+
+## `FixedBiomeSource` (`single_biome_surface`)
+
+- `biome.rs` : `FixedBiomeSource` (port de `FixedBiomeSource.java`) +
+  variante `BiomeSource::Fixed` : `getNoiseBiome` renvoie toujours le biome,
+  `possibleBiomes = {biome}`, `getBiomesWithin = {biome}`, surcharges
+  `findBiomeHorizontal` (centre si `findClosest`, sinon
+  `x/z ± radius` avec `nextInt(radius * 2 + 1)` ×2 et seulement si le prédicat
+  accepte le biome ; aucun tirage sinon) et `findClosestBiome3d` (position
+  d'origine si accepté).
+- `chunk_gen.rs` : `OverworldGenerator::load_dimension_with_fixed_biome(seed,
+  dim, Option<BiomeId>)` (les autres dims gardent leur source) ;
+  `set_fixed_biome`/`fixed_biome_for` mémorisent le réglage par
+  `(dimension, graine)` comme `generate_structures` (les appelants
+  cross-module — rendu, audio, règles de surface, spawn — ne reçoivent que
+  graine + dimension). `biome_at_quart` délègue à `FixedBiomeSource` ; les
+  caches de colonnes/quart incluent `BiomeSource::cache_tag` (multi-noise 0,
+  End 1, fixe 2 + id) pour ne pas mélanger deux sources de même graine.
+  `possible_biomes` réduit à `[biome]` filtre features et structures comme
+  `ChunkGenerator.createFeatures`/`createStructures` ; le raffinement des
+  anneaux de stronghold utilise la surcharge `FixedBiomeSource.
+  findBiomeHorizontal` (`placement::concentric_ring_chunks_with_biomes`,
+  `fixed_biome: Option<u16>`).
+- `gen/mod.rs` : clé du cache thread-local de générateurs
+  `(dimension, graine, Option<BiomeId>)` +
+  `world_gen_rc_dim_with_fixed_biome`.
+- `world/world.rs` : champ `World::fixed_biome`, `World::set_fixed_biome`
+  (publie le réglage global, invalide l'époque asynchrone) ; la construction
+  d'un `World` sans réglage réinitialise le biome fixe de `(graine,
+  dimension)`.
+- `app/session.rs` : `load_native_dimension_blocking` branche
+  `FixedBiomeSource` pour `world_type == single_biome_surface` (Overworld) avec
+  `WorldSave.single_biome` (`minecraft:plains` par défaut comme
+  `WorldPresets.SINGLE_BIOME_SURFACE`, repli `plains` si clé inconnue).
+- **Tests** : `biome::tests::fixed_biome_source_matches_vanilla_overrides`
+  (RNG et surcharges), `tests_single_biome` (générateur : biomes, features,
+  structures, surface de désert, cache multi-noise/fixe distinct),
+  `app::session::tests::load_world_blocking_single_biome_branche_fixed_biome_source`
+  (branchement session + défaut plains).
+- **Reste hors périmètre** : `LocateCommand.locateBiome` (commandes) garde sa
+  spirale ; en source fixe le premier point testé est trouvé mais la position
+  renvoyée peut différer de l'origine exacte de `findClosestBiome3d`. Les
+  commentaires « pas encore branché » de `saves.rs`/écran de création sont
+  hors de ce module.
+
+## Finitions (`feature/mod.rs`, `fossil.rs`, `tags.rs`, docs)
+
+- `bonus_chest` (`BonusChestFeature`) et `void_start_platform`
+  (`VoidStartPlatformFeature`) portés dans `feature/types.rs` : les **55**
+  types `configured_feature` du jar 1.20.1 se parsent sans
+  `ConfiguredFeature::Unsupported` (test
+  `feature::coverage_tests::all_vanilla_configured_features_parse_without_unsupported`).
+  Tests de pose : `tests_features::bonus_chest_places_chest_loot_table_and_torches`
+  (coffre + table `chests/spawn_bonus_chest` + `nextLong` + 4 torches) et
+  `tests_features::void_start_platform_builds_platform_only_near_origin_chunk`
+  (rayon 16, cobblestone au centre, stone ailleurs, chunks hors `[-1,1]`
+  ignorés).
+- Marqueurs « non porté » des commentaires de `feature/mod.rs` et
+  `fossil.rs` remplacés par « inconnu (datapack) » : tous les types Vanilla
+  1.20.1 (processeurs et features) sont portés ; un type inconnu reste refusé
+  explicitement (fossil) ou listé dans `unsupported_types` (features).
+- `tags.rs` : commentaire de section mis à jour (les features des grottes
+  luxuriantes/géodes/mangrove sont portées ; les tags ne sont plus « parsés
+  quand même »).
+- `structure/mod.rs` : commentaire `is_badlands` corrigé (le tag est livré
+  parmi les 69 fichiers `tags/worldgen/biome`) ; registre complet avant
+  filtre de biomes.
+- `shape_update.rs` : écart toujours documenté (`getBlockSupportShape` non
+  exposé par Prismarine ; `RedStoneWire`/`Repeater`/`NoteBlock.updateShape`
+  ne sont pas atteints par `updateShapeAtEdge` au worldgen : jigsaw
+  `knownShape = true`, arbres/fossils/templates non-jigsaw sans ces blocs) ;
+  `MushroomBlock.canSurvive` approxime la lumière au worldgen.
+- `jigsaw.rs` : `TemplatePoolRegistry::unsupported` ne collecte que des types
+  d'élément/processeur **inconnus** (datapack) ; les écarts documentés restent
+  `feature_pool_element` en vue mono-chunk (écritures hors chunk ignorées) et
+  `finalizeSpawn` non rejoué pour les entités de templates.
+- `template.rs::from_world` : `fillFromWorld` capture toujours les block
+  entities (`block_entity_to_nbt`) ; la liste `entities` reste vide
+  (`World` ne possède pas les entités, qui vivent dans l'app).

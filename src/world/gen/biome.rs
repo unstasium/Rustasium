@@ -2449,14 +2449,92 @@ impl TheEndBiomeSource {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// BiomeSource / MultiNoiseBiomeSource / Climate.Sampler
+// FixedBiomeSource / BiomeSource / MultiNoiseBiomeSource / Climate.Sampler
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `BiomeSource` de Vanilla : multi-noise (Overworld/Nether) ou
-/// `TheEndBiomeSource` (End).
+/// `FixedBiomeSource` (`world/level/biome/FixedBiomeSource.java`) : source à
+/// biome unique du preset `single_biome_surface` (et des mondes « biome
+/// unique » du moteur). Toutes les requêtes renvoient ce biome ; les
+/// surcharges `findBiomeHorizontal`/`getBiomesWithin` de Vanilla sont
+/// portées (elles ne parcourent pas le carré quart et consomment le RNG
+/// différemment).
+#[derive(Clone, Debug)]
+pub struct FixedBiomeSource {
+    pub biome: BiomeId,
+}
+
+impl FixedBiomeSource {
+    pub fn new(biome: BiomeId) -> Self {
+        Self { biome }
+    }
+
+    /// `FixedBiomeSource.getNoiseBiome(quartX, quartY, quartZ)` (ignore les
+    /// coordonnées et l'échantillonneur climatique).
+    pub fn get_noise_biome(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> BiomeId {
+        let _ = (quart_x, quart_y, quart_z);
+        self.biome
+    }
+
+    /// `BiomeSource.getNoiseBiome` à un point **bloc** (`QuartPos.fromBlock`).
+    pub fn biome_at(&self, x: i32, y: i32, z: i32) -> BiomeId {
+        self.get_noise_biome(x >> 2, y >> 2, z >> 2)
+    }
+
+    /// `BiomeSource.possibleBiomes` : l'ensemble à un seul biome.
+    pub fn possible_biomes(&self) -> Vec<BiomeId> {
+        vec![self.biome]
+    }
+
+    /// `FixedBiomeSource.getBiomesWithin` : `Set.of(biome)`.
+    pub fn get_biomes_within(&self) -> Vec<BiomeId> {
+        vec![self.biome]
+    }
+
+    /// `FixedBiomeSource.findBiomeHorizontal` : si le biome fixe satisfait le
+    /// prédicat, renvoie le centre (`findClosest`) ou un point aléatoire du
+    /// carré `x ± radius`, `z ± radius` (`nextInt(radius * 2 + 1)` sur x puis
+    /// z) ; sinon `None`. L'incrément et l'échantillonneur sont ignorés comme
+    /// en Java.
+    pub fn find_biome_horizontal(
+        &self,
+        block_x: i32,
+        block_y: i32,
+        block_z: i32,
+        radius: i32,
+        mut predicate: impl FnMut(BiomeId) -> bool,
+        random: &mut super::rng::Rng,
+        find_closest: bool,
+    ) -> Option<(i32, i32, i32)> {
+        if !predicate(self.biome) {
+            return None;
+        }
+        if find_closest {
+            Some((block_x, block_y, block_z))
+        } else {
+            let dx = random.next_int_bounded(radius * 2 + 1);
+            let dz = random.next_int_bounded(radius * 2 + 1);
+            Some((block_x - radius + dx, block_y, block_z - radius + dz))
+        }
+    }
+
+    /// `FixedBiomeSource.findClosestBiome3d` : `pos` si le prédicat accepte le
+    /// biome fixe, sinon `None` (aucune spirale ni RNG).
+    pub fn find_closest_biome_3d(
+        &self,
+        pos: (i32, i32, i32),
+        mut predicate: impl FnMut(BiomeId) -> bool,
+    ) -> Option<(i32, i32, i32)> {
+        predicate(self.biome).then_some(pos)
+    }
+}
+
+/// `BiomeSource` de Vanilla : multi-noise (Overworld/Nether), `FixedBiomeSource`
+/// (world preset `single_biome_surface`) ou `TheEndBiomeSource` (End).
 pub enum BiomeSource {
     /// `MultiNoiseBiomeSource` (presets `minecraft:overworld`/`nether`).
     MultiNoise(MultiNoiseBiomeSource),
+    /// `FixedBiomeSource` (preset `minecraft:single_biome_surface`).
+    Fixed(FixedBiomeSource),
     /// `TheEndBiomeSource` (dimension `the_end`).
     TheEnd(TheEndBiomeSource),
 }
@@ -2478,19 +2556,52 @@ impl BiomeSource {
         ))
     }
 
+    /// `new FixedBiomeSource(holder)` : source à biome unique.
+    pub fn fixed_biome(biome: BiomeId) -> Self {
+        BiomeSource::Fixed(FixedBiomeSource::new(biome))
+    }
+
     /// Biomes distincts référencés par la source (`BiomeSource.possibleBiomes`).
     pub fn possible_biomes(&self) -> Vec<BiomeId> {
         match self {
             BiomeSource::MultiNoise(source) => source.possible_biomes(),
+            BiomeSource::Fixed(source) => source.possible_biomes(),
             BiomeSource::TheEnd(source) => source.possible_biomes(),
         }
     }
 
-    /// La source multi-noise, si c'en est une (`None` pour l'End).
+    /// `BiomeSource.getNoiseBiome(quartX, quartY, quartZ, sampler)` pour les
+    /// sources sans paramètres propres (End et Fixed) ; `None` pour MultiNoise
+    /// qui exige l'échantillon climatique.
+    pub fn get_noise_biome(
+        &self,
+        quart_x: i32,
+        quart_y: i32,
+        quart_z: i32,
+        erosion: &DfRef,
+    ) -> Option<BiomeId> {
+        match self {
+            BiomeSource::Fixed(source) => Some(source.get_noise_biome(quart_x, quart_y, quart_z)),
+            BiomeSource::TheEnd(source) => {
+                Some(source.get_noise_biome(quart_x, quart_y, quart_z, erosion))
+            }
+            BiomeSource::MultiNoise(_) => None,
+        }
+    }
+
+    /// La source multi-noise, si c'en est une (`None` pour Fixed/End).
     pub fn multi_noise(&self) -> Option<&MultiNoiseBiomeSource> {
         match self {
             BiomeSource::MultiNoise(source) => Some(source),
-            BiomeSource::TheEnd(_) => None,
+            BiomeSource::Fixed(_) | BiomeSource::TheEnd(_) => None,
+        }
+    }
+
+    /// La source à biome unique, si c'en est une.
+    pub fn fixed(&self) -> Option<&FixedBiomeSource> {
+        match self {
+            BiomeSource::Fixed(source) => Some(source),
+            BiomeSource::MultiNoise(_) | BiomeSource::TheEnd(_) => None,
         }
     }
 
@@ -2498,7 +2609,17 @@ impl BiomeSource {
     pub fn the_end(&self) -> Option<&TheEndBiomeSource> {
         match self {
             BiomeSource::TheEnd(source) => Some(source),
-            BiomeSource::MultiNoise(_) => None,
+            BiomeSource::MultiNoise(_) | BiomeSource::Fixed(_) => None,
+        }
+    }
+
+    /// Étiquette de cache (deux sources de même graine mais de type/biome
+    /// différent ne doivent pas partager les caches de biomes).
+    pub fn cache_tag(&self) -> u16 {
+        match self {
+            BiomeSource::MultiNoise(_) => 0,
+            BiomeSource::TheEnd(_) => 1,
+            BiomeSource::Fixed(source) => 2u16.saturating_add(source.biome.0),
         }
     }
 }
@@ -2779,5 +2900,72 @@ impl SpawnFinder {
             location: (x, z),
             fitness: j + k,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::gen::rng::Rng;
+
+    /// `FixedBiomeSource` : toutes les requêtes renvoient le biome unique ;
+    /// `findBiomeHorizontal` suit la surcharge Java (deux `nextInt(2*radius+1)`
+    /// si le prédicat accepte le biome et `findClosest = false`, aucun tirage
+    /// sinon ou si `findClosest = true`).
+    #[test]
+    fn fixed_biome_source_matches_vanilla_overrides() {
+        assert!(crate::minecraft_data::init());
+        let registry = biome_registry().expect("registre des biomes");
+        let desert = registry.id("minecraft:desert").expect("desert");
+        let source = FixedBiomeSource::new(desert);
+        assert_eq!(source.possible_biomes(), vec![desert]);
+        assert_eq!(source.get_biomes_within(), vec![desert]);
+        for (qx, qy, qz) in [(0, 0, 0), (123, -7, 456), (-9999, 90, 3)] {
+            assert_eq!(source.get_noise_biome(qx, qy, qz), desert);
+        }
+        assert_eq!(source.biome_at(8, 64, -9), desert);
+        assert_eq!(
+            source.find_closest_biome_3d((10, 20, 30), |b| b == desert),
+            Some((10, 20, 30))
+        );
+        assert_eq!(
+            source.find_closest_biome_3d((10, 20, 30), |b| b != desert),
+            None
+        );
+
+        // `findClosest = false` : point dans `x/z ± radius` tiré sur le RNG.
+        let mut rng = Rng::legacy_seed(42);
+        let mut oracle = Rng::legacy_seed(42);
+        let dx = oracle.next_int_bounded(112 * 2 + 1);
+        let dz = oracle.next_int_bounded(112 * 2 + 1);
+        assert_eq!(
+            source.find_biome_horizontal(100, 5, -50, 112, |b| b == desert, &mut rng, false),
+            Some((100 - 112 + dx, 5, -50 - 112 + dz))
+        );
+        assert_eq!(rng.next_long(), oracle.next_long());
+
+        // Prédicat faux : `None`, aucun tirage.
+        let mut rng = Rng::legacy_seed(7);
+        let mut oracle = Rng::legacy_seed(7);
+        assert_eq!(
+            source.find_biome_horizontal(1, 2, 3, 112, |b| b != desert, &mut rng, false),
+            None
+        );
+        assert_eq!(rng.next_long(), oracle.next_long());
+
+        // `findClosest = true` : centre direct, aucun tirage.
+        let mut rng = Rng::legacy_seed(7);
+        let mut oracle = Rng::legacy_seed(7);
+        assert_eq!(
+            source.find_biome_horizontal(1, 2, 3, 112, |b| b == desert, &mut rng, true),
+            Some((1, 2, 3))
+        );
+        assert_eq!(rng.next_long(), oracle.next_long());
+
+        let bs = BiomeSource::fixed_biome(desert);
+        assert_eq!(bs.possible_biomes(), vec![desert]);
+        assert_eq!(bs.fixed().map(|s| s.biome), Some(desert));
+        assert_eq!(bs.cache_tag(), 2 + desert.0);
+        assert!(bs.multi_noise().is_none() && bs.the_end().is_none());
     }
 }

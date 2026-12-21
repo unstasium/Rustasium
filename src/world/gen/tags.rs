@@ -346,8 +346,7 @@ fn tag_names(tag: &str) -> Option<&'static [&'static str]> {
             "cherry_sapling",
             "mangrove_propagule",
         ],
-        // ── Grottes luxuriantes / géodes / mangrove (features non portées,
-        //    tags parsés quand même pour ne pas échouer au chargement) ────────
+        // ── Grottes luxuriantes / géodes / mangrove ──────────────────────────
         "azalea_grows_on" => &[
             "grass_block",
             "dirt",

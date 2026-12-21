@@ -643,6 +643,20 @@ pub trait StructureWorld {
         let _ = (name, rng, pos);
         false
     }
+    /// `StructureTemplate.placeInWorld` : NBT de block entity porté par un
+    /// bloc posé (`StructureBlockInfo.nbt`, compound `saveWithId`). Le
+    /// `StructureWorld` du worldgen le met en attente pour matérialiser le
+    /// `BlockEntity` à l'insertion du chunk (`BlockEntity.load`). Défaut :
+    /// sans effet (vues de test / `/place`, qui appliquent eux-mêmes le NBT).
+    fn set_block_entity(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        nbt: &super::super::nbt::Tag,
+    ) {
+        let _ = (x, y, z, nbt);
+    }
     /// `StructureTemplate.placeEntities` / `createChest` : entité créée par la
     /// structure (`addFreshEntityWithPassengers`), en coordonnées worldgen
     /// Vanilla. Défaut : sans effet (vues de test / chargement de bloc de

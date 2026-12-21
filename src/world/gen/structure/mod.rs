@@ -220,8 +220,9 @@ fn resolve_tag(
         return Err(format!("tag de biome cyclique : {key}"));
     }
     let Some(values) = raw.get(&key) else {
-        // Tag absent (par ex. `is_badlands` n'est pas livré par le jar) :
-        // ensemble vide, comme une résolution sans données.
+        // Tag absent du datapack : ensemble vide, comme une résolution sans
+        // données (les 69 tags de `worldgen/tags/worldgen/biome` du jar sont
+        // normalement tous présents).
         return Ok(Vec::new());
     };
     visiting.push(key.clone());
@@ -295,8 +296,9 @@ impl StructureRegistry {
             .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
             .collect();
         files.sort();
-        // Toutes les structures du registre (y compris Nether/End et les types
-        // non portés) : l'index `l` de `setFeatureSeed` est calculé sur cette
+        // Toutes les structures du registre (y compris Nether/End, portées ;
+        // `StructureKind::Unsupported` reste le repli d'un type inconnu d'un
+        // datapack) : l'index `l` de `setFeatureSeed` est calculé sur cette
         // liste **complète**, avant le filtre de biomes (Vanilla
         // `ChunkGenerator.applyBiomeDecoration` : `Map<step, List<Structure>>`
         // construit depuis le registre entier).
@@ -539,6 +541,7 @@ impl StructureRegistry {
         spread: i32,
         count: i32,
         preferred: &[u16],
+        fixed_biome: Option<u16>,
         biome_at_quart: impl FnMut(i32, i32) -> u16,
     ) -> Vec<(i32, i32)> {
         if let Some(v) = self.rings.borrow().get(&(set_index, true)) {
@@ -550,6 +553,7 @@ impl StructureRegistry {
             spread,
             count,
             preferred,
+            fixed_biome,
             biome_at_quart,
         );
         // Vanilla garde un `List<ChunkPos>` (doublons possibles après

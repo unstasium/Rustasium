@@ -236,9 +236,9 @@ impl App {
         //   · difficulté (0..3) : conservée, pas encore simulée (aucun dégât) ;
         //   · allow_cheats : conservée, aucun système de permission ;
         //   · world_type : le plat aplatit aussi les chunks générés plus tard
-        //     (`frame.rs`) ; les autres types retombent sur le worldgen normal
-        //     (large_biomes/amplified/single_biome ne sont pas encore branchés,
-        //     cf. docs) ;
+        //     (`frame.rs`) ; `single_biome_surface` branche `FixedBiomeSource`
+        //     à la génération native (`load_native_dimension_blocking`) ;
+        //     `large_biomes`/`amplified` restent sur le worldgen normal ;
         //   · generate_structures : appliqué par le worldgen (registre de
         //     structures vide, cf. `load_native_dimension_blocking`) ;
         //   · bonus_chest / data_packs / experiments : persistés et relus,
@@ -1254,6 +1254,40 @@ fn load_native_dimension_blocking(
     } else {
         None
     });
+    // Preset `single_biome_surface` (Overworld) : `FixedBiomeSource` avec le
+    // biome choisi à la création (`WorldSave.single_biome`), `minecraft:plains`
+    // par défaut comme `WorldPresets.SINGLE_BIOME_SURFACE`, ou repli `plains`
+    // si la clé est inconnue/absente. Les autres types de monde (et le Nether/
+    // l'End) gardent la source multi-noise de leur dimension.
+    let single_biome = dimension == Dimension::Overworld
+        && save.world_type < saves::WORLD_TYPES.len()
+        && saves::WORLD_TYPES[save.world_type] == "single_biome_surface";
+    let fixed_biome = if single_biome {
+        match crate::world::gen::biome::biome_registry() {
+            Ok(registry) => {
+                let requested = save.single_biome.as_deref().unwrap_or("minecraft:plains");
+                let key = if requested.contains(':') {
+                    requested.to_string()
+                } else {
+                    format!("minecraft:{requested}")
+                };
+                let id = registry.id(&key).or_else(|| registry.id("minecraft:plains"));
+                if id.is_none() {
+                    eprintln!(
+                        "[WORLDGEN] biome unique inconnu '{requested}' et 'minecraft:plains' absent du registre"
+                    );
+                }
+                id
+            }
+            Err(error) => {
+                eprintln!("[WORLDGEN] registre des biomes indisponible : {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    world.set_fixed_biome(fixed_biome);
     let is_nether = dimension == Dimension::Nether;
     let is_end = dimension == Dimension::End;
 
@@ -2044,6 +2078,100 @@ mod tests {
         assert!(top_solid_at(&loaded.world, sx, sz) > 0);
         assert!(loaded.spawn_pos.y > 0.0);
         cleanup(&dir);
+    }
+
+    /// Preset **biome unique** (`world_type = single_biome_surface`) :
+    /// `load_world_blocking` branche `FixedBiomeSource` (biome sauvegardé
+    /// `single_biome`, `minecraft:plains` par défaut) ; tous les chunks
+    /// préchargés et le spawn voient ce biome, les blocs de surface suivent
+    /// ses règles.
+    #[test]
+    fn load_world_blocking_single_biome_branche_fixed_biome_source() {
+        use crate::world::gen::biome::biome_registry;
+        use crate::world::gen::dimension::Dimension;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let registry = biome_registry().expect("registre des biomes");
+        let desert = registry.id("minecraft:desert").expect("desert");
+        let plains = registry.id("minecraft:plains").expect("plains");
+        let single_type = saves::WORLD_TYPES
+            .iter()
+            .position(|t| *t == "single_biome_surface")
+            .expect("type single_biome_surface");
+        let seed = 812_345_678_i64;
+
+        let mut save = saves::WorldSave {
+            name: "SingleBiomeTest".into(),
+            seed,
+            world_type: single_type,
+            single_biome: Some("minecraft:desert".into()),
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("single_biome", &mut save);
+        let loaded = load_world_blocking(save, 1);
+        assert_eq!(loaded.world.fixed_biome, Some(desert));
+        assert!(
+            loaded.world.chunks.len() >= 25,
+            "zone préchargée autour du spawn ({})",
+            loaded.world.chunks.len()
+        );
+        // Les appelants cross-module (rendu/audio/surface/spawn) résolvent le
+        // générateur par (graine, dimension) : ils voient le biome fixe.
+        let biome = crate::world::gen::with_world_gen(seed, |g| {
+            assert_eq!(g.biomes.possible_biomes(), vec![desert]);
+            assert!(g.biomes.multi_noise().is_none());
+            g.biome_at(8, 64, 8)
+        })
+        .expect("générateur worldgen");
+        assert_eq!(biome, desert);
+        assert_eq!(
+            crate::world::gen::worldgen_biome_at_fiddled(seed, 8, 64, 8),
+            Some(desert)
+        );
+        assert_eq!(
+            crate::world::gen::worldgen_biome_at(seed, 100, 70, -100),
+            Some(desert)
+        );
+        // Surface du chunk de spawn : sable/grès du désert, pas d'herbe.
+        let (sx, sz) = (
+            loaded.spawn_pos.x.floor() as i32,
+            loaded.spawn_pos.z.floor() as i32,
+        );
+        let top_y = top_solid_at(&loaded.world, sx, sz);
+        assert!(top_y > 0, "colonne de spawn non vide");
+        let top_block = crate::world::block::block_of_state(
+            loaded.world.get_state_world(sx, top_y, sz),
+        );
+        let top_name = crate::minecraft_data::block_name(top_block);
+        assert!(
+            !matches!(
+                top_name,
+                "grass_block" | "dirt" | "snow_block" | "ice" | "podzol" | "mycelium"
+            ),
+            "surface de spawn en désert : {top_name}"
+        );
+        cleanup(&dir);
+
+        // `single_biome: None` sur un preset biome unique : `minecraft:plains`
+        // par défaut (`WorldPresets.SINGLE_BIOME_SURFACE`).
+        let seed_default = 812_345_679_i64;
+        let mut save_default = saves::WorldSave {
+            name: "SingleBiomeDefault".into(),
+            seed: seed_default,
+            world_type: single_type,
+            single_biome: None,
+            ..saves::WorldSave::default()
+        };
+        let dir2 = temp_world("single_biome_default", &mut save_default);
+        let loaded2 = load_world_blocking(save_default, 0);
+        assert_eq!(loaded2.world.fixed_biome, Some(plains));
+        assert_eq!(
+            crate::world::gen::worldgen_biome_at(seed_default, 0, 64, 0),
+            Some(plains)
+        );
+        cleanup(&dir2);
+        // Nettoyage des réglages globaux de graine.
+        crate::world::gen::chunk_gen::set_fixed_biome(seed, Dimension::Overworld, None);
+        crate::world::gen::chunk_gen::set_fixed_biome(seed_default, Dimension::Overworld, None);
     }
 
     /// **Dimension Nether** (P7) : `load_dimension_blocking` génère 5×5 chunks

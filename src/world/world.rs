@@ -289,6 +289,12 @@ pub struct World {
     /// et du joueur consulte ce champ via `physics::sweep_axis`).
     pub border_collision: Option<crate::world::world_border::BorderCollision>,
     pub generator: TerrainGenerator,
+    /// Biome fixe du preset `single_biome_surface`
+    /// (`FixedBiomeSource`, Overworld uniquement ; `None` = source de la
+    /// dimension). Synchronisé avec le réglage global de `gen::chunk_gen` par
+    /// [`World::set_fixed_biome`] (les appelants cross-module qui ne reçoivent
+    /// que graine + dimension le lisent).
+    pub fixed_biome: Option<crate::world::gen::biome::BiomeId>,
     /// Compteur global monotone des révisions de mesh (jamais réutilisé :
     /// une même valeur ne désigne qu'un seul état de mesh).
     next_mesh_revision: u64,
@@ -683,6 +689,11 @@ impl World {
         // Les teintes de biome du maillage ont besoin de la graine (le chunk
         // ne la stocke pas) : cf. `mesher::set_world_seed`.
         crate::world::mesher::set_world_seed(seed as u64);
+        // Un monde créé sans réglage explicite repart sans biome fixe (évite
+        // qu'un `single_biome_surface` précédent de même graine fuite dans un
+        // autre monde ; `set_fixed_biome` est appelé après construction par
+        // le chargement d'un monde « biome unique »).
+        crate::world::gen::chunk_gen::set_fixed_biome(seed, dimension, None);
         Self {
             dimension,
             dimension_key: DimensionKey::from_builtin(dimension),
@@ -703,6 +714,7 @@ impl World {
             stream_margin: 0,
             border_collision: None,
             generator: TerrainGenerator::new(seed),
+            fixed_biome: None,
             next_mesh_revision: 0,
             edit_revision: Arc::new(AtomicU64::new(0)),
             decorated: HashSet::new(),
@@ -851,6 +863,26 @@ impl World {
             return;
         }
         self.flat_layers = next;
+        self.generation_epoch = self.generation_epoch.wrapping_add(1);
+        self.async_generator = None;
+    }
+
+    /// Active le preset **`single_biome_surface`** : `FixedBiomeSource` avec le
+    /// biome donné pour l'Overworld (`None` = source multi-noise normale).
+    /// Le réglage est publié dans `gen::chunk_gen::set_fixed_biome` (graine +
+    /// dimension) pour que tous les appelants worldgen/rendu/audio qui
+    /// résolvent le générateur par graine voient la même source ; l'époque de
+    /// génération est invalidée comme pour [`World::set_superflat`].
+    pub fn set_fixed_biome(&mut self, biome: Option<crate::world::gen::biome::BiomeId>) {
+        if self.fixed_biome == biome {
+            return;
+        }
+        self.fixed_biome = biome;
+        crate::world::gen::chunk_gen::set_fixed_biome(
+            self.generator.seed(),
+            self.dimension,
+            biome,
+        );
         self.generation_epoch = self.generation_epoch.wrapping_add(1);
         self.async_generator = None;
     }
@@ -1061,16 +1093,45 @@ impl World {
         fresh
     }
 
-    /// Enregistre les coffres/distributeurs/blocs suspects de **structure** de
-    /// ce chunk dès son insertion : Vanilla les crée au worldgen
-    /// (`ChestBlockEntity`, `BrushableBlockEntity`), alors qu'ici la table de
-    /// butin restait en attente jusqu'à la première ouverture — le bloc
-    /// (`ENTITYBLOCK_ANIMATED`) n'était donc jamais rendu.
+    /// Enregistre les block entities de **structure** de ce chunk dès son
+    /// insertion : Vanilla les crée au worldgen (`ChestBlockEntity`,
+    /// `BrushableBlockEntity`, panneaux, générateurs, fourneaux, crânes…).
+    ///
+    /// Deux files globales sont consommées :
+    /// 1. `gen::structure::template::take_pending_block_entities_in_chunk` :
+    ///    NBT complet des blocs de templates (`BlockEntity.load` via
+    ///    `block_entity_from_nbt`) ;
+    /// 2. `block_entity::pending_loot` : tables `LootTable` posées par les
+    ///    pièces procédurales (`set_chest_loot`), créées ici comme coffres /
+    ///    distributeurs / blocs suspects portant la table.
+    ///
+    /// Les positions de `pending_loot` sont historiquement en y **worldgen**
+    /// pour les structures (`min_y..max_y`) mais en y local pour certains
+    /// appelants : [`Self::resolve_pending_loot_pos`] essaie la conversion
+    /// `y - min_y` puis le y tel quel, en vérifiant le bloc réel du chunk.
     pub fn register_pending_containers(&mut self, key: ChunkKey) {
+        let pending_block_entities =
+            crate::world::gen::structure::template::take_pending_block_entities_in_chunk(
+                self.dimension,
+                self.generator.seed(),
+                key.0,
+                key.1,
+            );
+        for ((x, y, z), nbt) in pending_block_entities {
+            let state = self.get_state_world(x, y, z);
+            crate::world::gen::structure::template::materialize_pending_block_entity(
+                (x, y, z),
+                &nbt,
+                state,
+            );
+        }
         if crate::world::block_entity::pending_chest_loot_count() == 0 {
             return;
         }
         for (pos, table) in crate::world::block_entity::pending_entries_in_chunk(key.0, key.1) {
+            let Some(pos) = self.resolve_pending_loot_pos(pos) else {
+                continue;
+            };
             // La table reste aussi dans la carte d'attente (les tests et le
             // drop la consultent) ; le coffre enregistré porte déjà la sienne.
             if crate::world::block_entity::is_registered(pos) {
@@ -1128,6 +1189,35 @@ impl World {
                 );
             }
         }
+    }
+
+    /// Convertit une position de `pending_loot` en position **moteur**
+    /// (`y` local 0..height) : les structures stockent le y worldgen
+    /// (`y - min_y`), les tests/appels directs un y local. On vérifie lequel
+    /// des deux candidats porte un bloc conteneur dans le chunk chargé.
+    fn resolve_pending_loot_pos(&self, pos: crate::world::block_entity::Pos) -> Option<crate::world::block_entity::Pos> {
+        let min_y = self.dimension.min_y();
+        let height = self.dimension.height();
+        let is_pending_container = |block: u16| -> bool {
+            crate::world::block_entity::chest::is_chest_block(block)
+                || matches!(crate::world::chunk::block_name(block), "dispenser" | "dropper")
+                || crate::world::block_entity::brushable::is_brushable_block(block)
+        };
+        let candidates = [(pos.0, pos.1 - min_y, pos.2), pos];
+        for (i, cand) in candidates.iter().enumerate() {
+            // Si `min_y == 0` les deux candidats coïncident.
+            if i == 1 && cand.1 == candidates[0].1 {
+                continue;
+            }
+            if !(0..height).contains(&cand.1) {
+                continue;
+            }
+            let state = self.get_state_world(cand.0, cand.1, cand.2);
+            if is_pending_container(crate::world::block::block_of_state(state)) {
+                return Some(*cand);
+            }
+        }
+        None
     }
 
     /// Starts de village visibles depuis `(cx, cz)` (lecture seule).
@@ -5492,5 +5582,68 @@ mod tests {
                 "seule une section non vide est salie : {sk:?}"
             );
         }
+    }
+
+    /// `World::register_pending_containers` consomme les deux files de block
+    /// entities de structure : NBT de templates (canal
+    /// `gen::structure::template`) et tables `pending_loot` (y worldgen
+    /// converti en y local moteur).
+    #[test]
+    fn register_pending_block_entities_materializes_template_nbt_and_loot() {
+        use crate::world::block_entity;
+        use crate::world::gen::nbt::Tag;
+        use crate::world::gen::structure::template;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        block_entity::clear_pending_chest_loot();
+        template::clear_pending_block_entities();
+
+        let seed = 7_654_321_i64;
+        let mut world = World::with_seed_i64(seed);
+        let key = (0, 0);
+        world
+            .chunks
+            .insert(key, Arc::new(Mutex::new(Chunk::new(key.0, key.1))));
+        let sign = crate::minecraft_data::id_by_name("oak_sign").unwrap();
+        let chest = crate::minecraft_data::id_by_name("chest").unwrap();
+        world.set_state_world(5, 200, 6, crate::world::block::default_state(sign));
+        world.set_state_world(1, 100, 1, crate::world::block::default_state(chest));
+
+        let nbt = Tag::Compound(vec![(
+            "front_text".to_string(),
+            Tag::Compound(vec![(
+                "messages".to_string(),
+                Tag::List(vec![Tag::String("{\"text\":\"Salut\"}".into())]),
+            )]),
+        )]);
+        template::set_pending_block_entity(
+            Dimension::Overworld,
+            seed,
+            (5, 200, 6),
+            nbt,
+        );
+        // Coffre procédural : table en y **worldgen** (`min_y = -64`, y local
+        // 100 => y worldgen 36).
+        block_entity::set_pending_chest_loot((1, 36, 1), "chests/desert_pyramid");
+        world.register_pending_containers(key);
+
+        match block_entity::get((5, 200, 6)) {
+            Some(block_entity::BlockEntity::Sign(s)) => {
+                assert_eq!(s.front[0], "Salut");
+            }
+            other => panic!("panneau attendu, obtenu {other:?}"),
+        }
+        match block_entity::get((1, 100, 1)) {
+            Some(block_entity::BlockEntity::Chest(c)) => {
+                let expected = crate::minecraft_data::loot::index_of("chests/desert_pyramid")
+                    .expect("table");
+                assert_eq!(c.loot_table, Some(expected));
+            }
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+        block_entity::clear_registry();
+        block_entity::clear_pending_chest_loot();
+        template::clear_pending_block_entities();
     }
 }

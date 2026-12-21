@@ -55,11 +55,12 @@ use super::chunk_gen::{is_leaves_state, HeightmapKind, Heightmaps, OverworldGene
 use super::mth;
 use super::profile;
 use super::rng::Rng;
-use super::state_provider::{parse_state_provider, BlockStateProvider};
+use super::state_provider::parse_state_provider;
+pub use super::state_provider::BlockStateProvider;
 use super::tags;
+pub use super::value_providers::{FloatProvider, HeightProvider, IntProvider};
 use super::value_providers::{
-    parse_float_provider, parse_height_provider, parse_int_provider, FloatProvider, HeightProvider,
-    IntProvider, WorldGenContext,
+    parse_float_provider, parse_height_provider, parse_int_provider, WorldGenContext,
 };
 use crate::world::block::block_of_state;
 use crate::world::chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Z};
@@ -179,7 +180,8 @@ pub enum PlacementModifier {
     },
     /// `CountOnEveryLayerPlacement`.
     CountOnEveryLayer(IntProvider),
-    /// Modifier non porté (aucun dans les biomes de l'overworld).
+    /// Modifier inconnu (les 15 modifiers des biomes 1.20.1 sont portés ;
+    /// un type de datapack inconnu est ignoré à l'évaluation).
     Unsupported(String),
 }
 
@@ -752,7 +754,16 @@ pub enum ConfiguredFeature {
     EndSpike(end::EndSpikeConfig),
     /// `EndGatewayFeature` (bloc `end_gateway` + cadre de bedrock).
     EndGateway(end::EndGatewayConfig),
-    /// Type non porté (aucun dans les biomes de l'overworld ; liste dans le README).
+    /// `BonusChestFeature` (`bonus_chest` : coffre + torches au-dessus du
+    /// heightmap le plus proche, table `chests/spawn_bonus_chest`).
+    BonusChest,
+    /// `VoidStartPlatformFeature` (`void_start_platform` : plateforme de
+    /// cobblestone/stone du monde debug, chunks autour de (0,0)).
+    VoidStartPlatform,
+    /// Type inconnu (les 55 types `configured_feature` du jar 1.20.1 sont
+    /// portés, dont `bonus_chest` et `void_start_platform` ; un type de
+    /// datapack inconnu est ignoré à la pose et listé dans
+    /// `FeatureRegistry::unsupported_types`).
     Unsupported(String),
 }
 
@@ -782,7 +793,7 @@ pub struct FeatureRegistry {
     pub steps: Vec<StepFeatureData>,
     /// Indices globaux par biome et par étape (`biome_steps[biome][step]`).
     pub biome_steps: Vec<Vec<Vec<usize>>>,
-    /// Types de features non portés rencontrés (diagnostic).
+    /// Types de features inconnus rencontrés (diagnostic).
     pub unsupported_types: Vec<String>,
     /// Toutes les placed features chargées (biomes **et** références inline
     /// des `random_selector`/`random_patch`/…), par nom.
@@ -998,8 +1009,9 @@ impl ConfiguredLoader {
                 self.mark_unsupported(&short, None);
                 Ok(Rc::new(ConfiguredFeature::Unsupported(short)))
             }
-            // Un sous-type non porté (state provider à bruit, placer inconnu…)
-            // rend la feature entière non supportée plutôt que fatale.
+            // Un sous-type inconnu (state provider ou placer d'un datapack
+            // 1.21+, config malformée…) rend la feature entière non supportée
+            // plutôt que fatale.
             Err(error) => {
                 self.mark_unsupported(&short, Some(&error));
                 Ok(Rc::new(ConfiguredFeature::Unsupported(short)))
@@ -1007,7 +1019,7 @@ impl ConfiguredLoader {
         }
     }
 
-    /// Enregistre un type non porté (une seule fois par type).
+    /// Enregistre un type inconnu (une seule fois par type).
     fn mark_unsupported(&mut self, short: &str, error: Option<&str>) {
         let entry = match error {
             Some(error) => format!("{short} ({error})"),
@@ -1529,6 +1541,9 @@ impl ConfiguredLoader {
                     exit,
                 })
             }
+            // ── Divers (`NoneFeatureConfiguration`) ───────────────────────
+            "bonus_chest" => ConfiguredFeature::BonusChest,
+            "void_start_platform" => ConfiguredFeature::VoidStartPlatform,
             _ => return Ok(None),
         };
         Ok(Some(feature))
@@ -3146,6 +3161,10 @@ pub fn place_feature(
         ConfiguredFeature::EndGateway(config) => {
             end::place_end_gateway(region, rng, origin, config)
         }
+        ConfiguredFeature::BonusChest => types::place_bonus_chest(region, rng, origin),
+        ConfiguredFeature::VoidStartPlatform => {
+            types::place_void_start_platform(region, origin)
+        }
         ConfiguredFeature::RandomSelector(config) => {
             // `RandomSelectorFeature` : premier tirage < chance, sinon default.
             for (chance, inline) in &config.features {
@@ -3233,4 +3252,54 @@ pub fn place_inline(
         );
     }
     any
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    /// Tous les `configured_feature/*.json` du jar 1.20.1 se parsent : leurs
+    /// 55 types (dont `bonus_chest` et `void_start_platform`) sont portés et
+    /// aucun ne retombe sur `ConfiguredFeature::Unsupported`.
+    #[test]
+    fn all_vanilla_configured_features_parse_without_unsupported() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let root = std::path::PathBuf::from(super::super::router::DEFAULT_DATA_ROOT);
+        let dir = root.join("configured_feature");
+        let mut loader = ConfiguredLoader {
+            root: root.clone(),
+            cache: HashMap::new(),
+            in_progress: Vec::new(),
+            placed_cache: HashMap::new(),
+            placed_in_progress: Vec::new(),
+            unsupported: Vec::new(),
+        };
+        let mut files: Vec<_> = walkdir::WalkDir::new(&dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "configured_feature introuvables");
+        let mut parsed = 0usize;
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("lecture configured_feature");
+            let json: Value = serde_json::from_str(&text).expect("JSON configured_feature");
+            let feature = loader.parse(&json).expect("parse configured_feature");
+            assert!(
+                !matches!(*feature, ConfiguredFeature::Unsupported(_)),
+                "type non reconnu dans {}",
+                path.display()
+            );
+            parsed += 1;
+        }
+        assert!(
+            loader.unsupported.is_empty(),
+            "types non portés : {:?}",
+            loader.unsupported
+        );
+        assert!(parsed >= 50, "fichiers parsés : {parsed}");
+    }
 }

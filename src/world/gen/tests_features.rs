@@ -129,6 +129,8 @@ fn kind_of(feature: &feature::ConfiguredFeature) -> &'static str {
         F::EndIsland(_) => "end_island",
         F::EndSpike(_) => "end_spike",
         F::EndGateway(_) => "end_gateway",
+        F::BonusChest => "bonus_chest",
+        F::VoidStartPlatform => "void_start_platform",
         F::Unsupported(_) => "unsupported",
     }
 }
@@ -1671,5 +1673,125 @@ fn fossil_diamonds_replaces_coal_with_diamond_ore() {
     assert!(
         diamonds > 0,
         "l'overlay fossil_diamonds pose du deepslate_diamond_ore ({diamonds})"
+    );
+}
+
+/// `BonusChestFeature` (`bonus_chest`) : coffre au premier emplacement
+/// `MOTION_BLOCKING_NO_LEAVES` disponible, table `chests/spawn_bonus_chest`
+/// mise en attente (et `nextLong` consommé), 4 torches posées autour sur sol
+/// plein.
+#[test]
+fn bonus_chest_places_chest_loot_table_and_torches() {
+    use crate::world::block_entity;
+    let _guard = block_entity::test_lock();
+    let gen = generator(42);
+    let (arcs, keys) = synthetic_chunks();
+    fill_world(&arcs, keys, &gen, gen.settings.min_y, 100, |_, y, _| {
+        if y < 80 {
+            stone()
+        } else {
+            air()
+        }
+    });
+    let mask = CarvingMask::new(gen.settings.min_y, gen.settings.height);
+    let placed = {
+        let guards: Vec<_> = arcs.iter().map(|arc| arc.lock().unwrap()).collect();
+        let mut region = WorldGenRegion::new(guards, keys, (0, 0), &gen, &mask);
+        let mut rng = Rng::worldgen_seed(1234);
+        feature::place_feature(
+            &feature::ConfiguredFeature::BonusChest,
+            &mut region,
+            &mut rng,
+            super::feature::Pos::new(5, 70, 5),
+        )
+    };
+    assert!(placed, "bonus_chest posé");
+    let chest_id = crate::minecraft_data::id_by_name("chest").unwrap();
+    let mut chest_pos = None;
+    for (i, arc) in arcs.iter().enumerate() {
+        let chunk = arc.lock().unwrap();
+        let (cx, cz) = keys[i];
+        for x in 0..CHUNK_SIZE_X {
+            for z in 0..CHUNK_SIZE_Z {
+                if chunk.get_block(x, (80 - gen.settings.min_y) as usize, z) == chest_id {
+                    chest_pos = Some((cx * 16 + x as i32, 80, cz * 16 + z as i32));
+                }
+            }
+        }
+    }
+    let pos = chest_pos.expect("coffre du bonus chest");
+    let expected =
+        crate::minecraft_data::loot::index_of("chests/spawn_bonus_chest").expect("table");
+    assert_eq!(block_entity::pending_chest_loot(pos), Some(expected));
+    assert_eq!(count_all(&arcs, "torch"), 4, "4 torches autour du coffre");
+    assert_eq!(block_entity::pending_chest_loot(pos), Some(expected));
+    let _ = block_entity::take_pending_chest_loot(pos);
+}
+
+/// `VoidStartPlatformFeature` (`void_start_platform`) : plateforme Tchebychev
+/// de rayon 16 autour de `(8, origin.y + 3, 8)` (cobblestone au centre, stone
+/// ailleurs), écrite pour la part du chunk de l'origine ; aucun effet hors de
+/// `[-1,1]` en chunks.
+#[test]
+fn void_start_platform_builds_platform_only_near_origin_chunk() {
+    let gen = generator(42);
+    let min_y = gen.settings.min_y;
+    let feature = feature::ConfiguredFeature::VoidStartPlatform;
+    let run = |origin: super::feature::Pos, arcs: &[Arc<Mutex<Chunk>>], keys: [(i32, i32); 9]| {
+        let mask = CarvingMask::new(min_y, gen.settings.height);
+        let guards: Vec<_> = arcs.iter().map(|arc| arc.lock().unwrap()).collect();
+        let mut region = WorldGenRegion::new(guards, keys, (0, 0), &gen, &mask);
+        let mut rng = Rng::worldgen_seed(1);
+        feature::place_feature(&feature, &mut region, &mut rng, origin)
+    };
+    let ly = (13 - min_y) as usize;
+
+    // Chunk d'origine (0,0) : tout le chunk est dans le rayon 16 autour de
+    // (8,8) ; centre en cobblestone, reste en stone.
+    let (arcs, keys) = synthetic_chunks();
+    assert!(run(super::feature::Pos::new(8, 10, 8), &arcs, keys));
+    {
+        let chunk = arcs[4].lock().unwrap();
+        assert_eq!(keys[4], (0, 0));
+        let cobble = block_of_state(chunk.get_state(8, ly, 8));
+        let stone = block_of_state(chunk.get_state(8, ly, 9));
+        let corner = block_of_state(chunk.get_state(0, ly, 0));
+        assert_eq!(crate::minecraft_data::block_name(cobble), "cobblestone");
+        assert_eq!(crate::minecraft_data::block_name(stone), "stone");
+        assert_eq!(crate::minecraft_data::block_name(corner), "stone");
+    }
+
+    // Chunk (1,0) : seule la part x ∈ [16, 24] (distance ≤ 16 de x=8) est
+    // posée ; x = 25 reste vide.
+    let (arcs, keys) = synthetic_chunks();
+    assert!(run(super::feature::Pos::new(20, 10, 8), &arcs, keys));
+    {
+        let chunk0 = arcs[5].lock().unwrap();
+        assert_eq!(keys[5], (1, 0));
+        assert_eq!(
+            crate::minecraft_data::block_name(block_of_state(chunk0.get_state(0, ly, 0))),
+            "stone",
+            "x=16 dans le rayon"
+        );
+        assert_eq!(
+            crate::minecraft_data::block_name(block_of_state(chunk0.get_state(8, ly, 8))),
+            "stone",
+            "x=24 dans le rayon"
+        );
+        assert_eq!(
+            crate::minecraft_data::block_name(block_of_state(chunk0.get_state(9, ly, 8))),
+            "air",
+            "x=25 hors rayon"
+        );
+    }
+
+    // Chunk (2,0) : hors du carré [-1,1], aucun bloc posé (renvoie `true`).
+    let (arcs, keys) = synthetic_chunks();
+    assert!(run(super::feature::Pos::new(40, 10, 8), &arcs, keys));
+    let chunk0 = arcs[4].lock().unwrap();
+    assert_eq!(
+        block_of_state(chunk0.get_state(8, ly, 8)),
+        0,
+        "aucun bloc hors rayon (air = 0)"
     );
 }

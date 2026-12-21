@@ -272,7 +272,8 @@ impl TemplatePool {
 /// Registre des `template_pool` (+ résolution des `processor_list`).
 pub struct TemplatePoolRegistry {
     pools: HashMap<String, Rc<TemplatePool>>,
-    /// Types d'éléments/processeurs non portés rencontrés (diagnostic).
+    /// Types d'éléments/processeurs inconnus (datapack) rencontrés
+    /// (diagnostic ; tous les types Vanilla 1.20.1 sont portés).
     pub unsupported: Vec<String>,
     /// Cache des blocs `jigsaw` d'un template par (pointeur, rotation) — liste
     /// **non mélangée** : le mélange consomme l'aléa à chaque appel.

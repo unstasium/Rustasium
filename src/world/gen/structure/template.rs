@@ -31,17 +31,28 @@
 //! vivent dans l'app ; la liste `entities` écrite est vide. `finalizeSpawn`
 //! des entités de templates (variantes aléatoires `Horse`/`Sheep`/`Cat`,
 //! `leftHanded`, `Villager.assignProfessionWhenSpawned`) n'est pas rejoué : le
-//! NBT du template est appliqué tel quel par l'app. Le NBT des block entities
-//! hors conteneurs à butin (panneaux, bannières, générateurs, `Items` des
-//! fourneaux/tonneaux/brewers, crânes, cloches…) n'est pas matérialisé au
-//! worldgen (pas de canal de block entities en attente par chunk dans ce
-//! module) ; seule la table `LootTable` est transmise via
-//! `StructureWorld::set_chest_loot`.
+//! NBT du template est appliqué tel quel par l'app.
+//!
+//! Le NBT des block entities des templates (`StructureBlockInfo.nbt`) est
+//! transmis par [`StructureWorld::set_block_entity`] au worldgen : la vue
+//! `ChunkStructureWorld` le met en attente par `(dimension, graine, position
+//! monde moteur)` et `World::register_pending_containers` le matérialise à
+//! l'insertion du chunk via `block_entity_from_nbt` (panneaux
+//! `front_text`/`back_text`, bannières, générateurs `SpawnData`/
+//! `SpawnPotentials`, `Items` des fourneaux/tonneaux/distributeurs, crânes
+//! `SkullOwner`, cloches, lits, juke-box, blocs de structure, bibliothèque
+//! sculptée, pot décoré, …). `LootTableSeed = random.nextLong()` reste
+//! consommé sur le RNG de `placeInWorld` pour tout
+//! `RandomizableContainerBlockEntity` avec NBT ; le tirage du butin reste
+//! paresseux. Les block entities hors registre moteur (alambic `brewing_stand`,
+//! blocs de commande, têtes de dragon… non représentés dans `BlockEntity`)
+//! sont ignorés par cette matérialisation (documenté).
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -614,6 +625,14 @@ impl StructureTemplate {
             }
             let state = rotate_state(mirror_state(info.state, settings.mirror), settings.rotation);
             world.set_state(info.pos.0, info.pos.1, info.pos.2, state);
+            // `StructureTemplate.placeInWorld` : le `nbt` des blocs est
+            // transmis au block entity créé par `setBlock` puis `load(nbt)`
+            // (après avoir éventuellement posé `LootTableSeed`). La vue de
+            // worldgen met ce NBT en attente, matérialisé à l'insertion du
+            // chunk.
+            if let Some(nbt) = &info.nbt {
+                world.set_block_entity(info.pos.0, info.pos.1, info.pos.2, nbt);
+            }
             // Coffres du template portant leur table dans leur NBT
             // (`LootTable` du `ChestBlockEntity`, ex. `chests/ruined_portal`) :
             // `StructureTemplate.placeInWorld` crée le block entity avec sa
@@ -858,6 +877,172 @@ fn block_entity_nbt(
     let anvil =
         crate::world::block_entity::structure::block_entity_to_nbt(pos, &be, block_id)?;
     Some(crate::world::block_entity::structure::anvil_to_gen(&anvil))
+}
+
+// ───────────────────── Block entities des templates (worldgen) ───────────────
+//
+// Même modèle que `world::block_entity::pending_loot` : le placement de
+// structure écrit les blocs dans un chunk pas encore inséré (aucun
+// `BlockEntity` n'existe encore). La vue `ChunkStructureWorld` met le NBT des
+// blocs en attente, clé par `(dimension, graine, position monde moteur)` ;
+// `World::register_pending_containers` le consomme à l'insertion du chunk et
+// appelle [`materialize_pending_block_entity`] (`BlockEntity.load` 1.20.1).
+// La graine et la dimension dans la clé évitent qu'un chunk généré hors monde
+// (tests, autre dimension) ne pollue un autre monde.
+
+type PendingBlockEntityKey = (
+    super::super::dimension::Dimension,
+    i64,
+    (i32, i32, i32),
+);
+
+fn pending_block_entities() -> &'static Mutex<HashMap<PendingBlockEntityKey, Tag>> {
+    static PENDING: OnceLock<Mutex<HashMap<PendingBlockEntityKey, Tag>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Met en attente le NBT (`saveWithId`) d'un block entity de template en
+/// `pos` **monde moteur** (`y` local 0..height).
+pub fn set_pending_block_entity(
+    dimension: super::super::dimension::Dimension,
+    seed: i64,
+    pos: (i32, i32, i32),
+    nbt: Tag,
+) {
+    if let Ok(mut map) = pending_block_entities().lock() {
+        map.insert((dimension, seed, pos), nbt);
+    }
+}
+
+/// Retire et renvoie les NBT en attente du chunk `(cx, cz)` pour cette
+/// dimension/graine (triés par position : ordre d'insertion déterministe).
+pub fn take_pending_block_entities_in_chunk(
+    dimension: super::super::dimension::Dimension,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+) -> Vec<((i32, i32, i32), Tag)> {
+    let Ok(mut map) = pending_block_entities().lock() else {
+        return Vec::new();
+    };
+    let keys: Vec<PendingBlockEntityKey> = map
+        .keys()
+        .copied()
+        .filter(|(dim, s, pos)| {
+            *dim == dimension
+                && *s == seed
+                && pos.0.div_euclid(16) == cx
+                && pos.2.div_euclid(16) == cz
+        })
+        .collect();
+    let mut out: Vec<((i32, i32, i32), Tag)> = keys
+        .into_iter()
+        .filter_map(|key| map.remove(&key).map(|nbt| (key.2, nbt)))
+        .collect();
+    out.sort_by_key(|(pos, _)| *pos);
+    out
+}
+
+/// Nombre de NBT de block entities de templates en attente (diagnostic).
+pub fn pending_block_entity_count() -> usize {
+    pending_block_entities()
+        .lock()
+        .map(|map| map.len())
+        .unwrap_or(0)
+}
+
+/// Vide la file d'attente (tests, changement de monde).
+pub fn clear_pending_block_entities() {
+    if let Ok(mut map) = pending_block_entities().lock() {
+        map.clear();
+    }
+}
+
+/// `BlockEntity` Java (`BuiltInRegistries.BLOCK_ENTITY_TYPE`) correspondant à
+/// un bloc du moteur, d'après son nom Prismarine (`BlockEntity.load` crée
+/// l'instance depuis l'état de bloc, pas depuis le champ `id` du NBT).
+fn template_block_entity_id(block_name: &str) -> Option<&'static str> {
+    if block_name.ends_with("_hanging_sign") {
+        return Some("minecraft:hanging_sign");
+    }
+    if block_name.ends_with("_sign") {
+        return Some("minecraft:sign");
+    }
+    if block_name.ends_with("_banner") {
+        return Some("minecraft:banner");
+    }
+    if block_name.ends_with("_shulker_box") {
+        return Some("minecraft:shulker_box");
+    }
+    if block_name.ends_with("_head") || block_name.ends_with("_skull") {
+        return Some("minecraft:skull");
+    }
+    Some(match block_name {
+        "chest" | "trapped_chest" => "minecraft:chest",
+        "barrel" => "minecraft:barrel",
+        "hopper" => "minecraft:hopper",
+        "furnace" => "minecraft:furnace",
+        "blast_furnace" => "minecraft:blast_furnace",
+        "smoker" => "minecraft:smoker",
+        "campfire" => "minecraft:campfire",
+        "soul_campfire" => "minecraft:soul_campfire",
+        "dispenser" => "minecraft:dispenser",
+        "dropper" => "minecraft:dropper",
+        "spawner" => "minecraft:mob_spawner",
+        "beacon" => "minecraft:beacon",
+        "conduit" => "minecraft:conduit",
+        "jukebox" => "minecraft:jukebox",
+        "bell" => "minecraft:bell",
+        "lectern" => "minecraft:lectern",
+        "sculk_catalyst" => "minecraft:sculk_catalyst",
+        "sculk_sensor" => "minecraft:sculk_sensor",
+        "calibrated_sculk_sensor" => "minecraft:calibrated_sculk_sensor",
+        "sculk_shrieker" => "minecraft:sculk_shrieker",
+        "enchanting_table" => "minecraft:enchanting_table",
+        "jigsaw" => "minecraft:jigsaw",
+        "structure_block" => "minecraft:structure_block",
+        "chiseled_bookshelf" => "minecraft:chiseled_bookshelf",
+        "decorated_pot" => "minecraft:decorated_pot",
+        "suspicious_sand" | "suspicious_gravel" => "minecraft:brushable_block",
+        _ => return None,
+    })
+}
+
+/// Matérialise le block entity d'un template en `pos` **monde moteur** :
+/// `BlockEntity.load(nbt)` après création par `setBlock`. L'`id` est déduit du
+/// bloc posé (`state`) et remplace celui du NBT, comme Java. Renvoie `true`
+/// si un `BlockEntity` moteur a été enregistré (les types hors registre —
+/// alambic, bloc de commande… — sont ignorés).
+pub fn materialize_pending_block_entity(pos: (i32, i32, i32), nbt: &Tag, state: u16) -> bool {
+    if crate::world::block::is_air_state(state) {
+        return false;
+    }
+    let block_id = block_of_state(state);
+    let block_name = crate::minecraft_data::block_name(block_id);
+    let Some(id) = template_block_entity_id(block_name) else {
+        return false;
+    };
+    let mut tag = nbt.clone();
+    if let Tag::Compound(entries) = &mut tag {
+        nbt_remove(entries, "id");
+        nbt_set(entries, "id", Tag::String(id.to_string()));
+    }
+    let anvil = crate::world::block_entity::structure::gen_to_anvil(&tag);
+    let Some(be) = crate::world::block_entity::structure::block_entity_from_nbt(
+        pos, &anvil, block_id,
+    ) else {
+        return false;
+    };
+    // `CampfireBlockEntity` : `lit` vit dans l'état de bloc, pas dans le NBT.
+    let be = match be {
+        crate::world::block_entity::BlockEntity::Campfire(mut campfire) => {
+            campfire.lit = crate::world::block::property(state, "lit") != Some("false");
+            crate::world::block_entity::BlockEntity::Campfire(campfire)
+        }
+        other => other,
+    };
+    crate::world::block_entity::store(pos, be);
+    true
 }
 
 /// `NbtUtils.writeBlockState` : `{Name, Properties}` d'un état moteur.
@@ -3035,6 +3220,286 @@ mod tests {
         let _ = rng_b.next_long();
         assert!(chest_template.place_in_world(&mut w, (0, 0, 0), (0, 0, 0), &settings, &mut rng_a));
         assert_eq!(rng_a.next_long(), rng_b.next_long());
+    }
+
+    /// NBT des block entities de templates (`StructureBlockInfo.nbt`) :
+    /// matérialisation via `BlockEntity.load` dans le registre moteur —
+    /// panneau (`front_text`/`back_text`), générateur
+    /// (`SpawnData`/`SpawnPotentials`), coffre piégé (`LootTable`/`Items`),
+    /// fourneau (`Items`/`BurnTime`/`CookTime`), crâne (`SkullOwner`). L'`id`
+    /// est déduit de l'état de bloc comme Java ; un bloc hors registre
+    /// (`brewing_stand`) est ignoré sans panic.
+    #[test]
+    fn pending_block_entities_materialize_template_nbt() {
+        use crate::world::block_entity::{self, BlockEntity};
+        assert!(crate::minecraft_data::init());
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        clear_pending_block_entities();
+
+        let sign_state =
+            default_state(crate::minecraft_data::id_by_name("oak_sign").unwrap());
+        let sign_nbt = Tag::Compound(vec![
+            (
+                "front_text".to_string(),
+                Tag::Compound(vec![
+                    (
+                        "messages".to_string(),
+                        Tag::List(vec![
+                            Tag::String("{\"text\":\"Bonjour\"}".to_string()),
+                            Tag::String("{\"text\":\"monde\"}".to_string()),
+                            Tag::String("{\"text\":\"\"}".to_string()),
+                            Tag::String("{\"text\":\"\"}".to_string()),
+                        ]),
+                    ),
+                    ("color".to_string(), Tag::String("red".to_string())),
+                    ("has_glowing_text".to_string(), Tag::Byte(1)),
+                ]),
+            ),
+            (
+                "back_text".to_string(),
+                Tag::Compound(vec![
+                    (
+                        "messages".to_string(),
+                        Tag::List(vec![Tag::String(
+                            "{\"text\":\"arrière\"}".to_string(),
+                        )]),
+                    ),
+                    ("color".to_string(), Tag::String("blue".to_string())),
+                ]),
+            ),
+            ("is_waxed".to_string(), Tag::Byte(1)),
+        ]);
+        assert!(materialize_pending_block_entity(
+            (10, 70, -3),
+            &sign_nbt,
+            sign_state
+        ));
+        match block_entity::get((10, 70, -3)) {
+            Some(BlockEntity::Sign(s)) => {
+                assert_eq!(s.front[0], "Bonjour");
+                assert_eq!(s.front[1], "monde");
+                assert_eq!(s.front_color, "red");
+                assert!(s.front_glowing);
+                assert_eq!(s.back[0], "arrière");
+                assert_eq!(s.back_color, "blue");
+                assert!(s.waxed);
+                assert!(!s.hanging);
+            }
+            other => panic!("panneau attendu, obtenu {other:?}"),
+        }
+
+        let spawner_state =
+            default_state(crate::minecraft_data::id_by_name("spawner").unwrap());
+        let spawner_nbt = Tag::Compound(vec![
+            ("Delay".to_string(), Tag::Short(42)),
+            ("MinSpawnDelay".to_string(), Tag::Short(100)),
+            (
+                "SpawnData".to_string(),
+                Tag::Compound(vec![(
+                    "entity".to_string(),
+                    Tag::Compound(vec![(
+                        "id".to_string(),
+                        Tag::String("minecraft:zombie".into()),
+                    )]),
+                )]),
+            ),
+            (
+                "SpawnPotentials".to_string(),
+                Tag::List(vec![Tag::Compound(vec![
+                    ("weight".to_string(), Tag::Int(3)),
+                    (
+                        "data".to_string(),
+                        Tag::Compound(vec![(
+                            "entity".to_string(),
+                            Tag::Compound(vec![(
+                                "id".to_string(),
+                                Tag::String("minecraft:skeleton".into()),
+                            )]),
+                        )]),
+                    ),
+                ])]),
+            ),
+        ]);
+        assert!(materialize_pending_block_entity(
+            (1, 2, 3),
+            &spawner_nbt,
+            spawner_state
+        ));
+        match block_entity::get((1, 2, 3)) {
+            Some(BlockEntity::Spawner(s)) => {
+                assert_eq!(s.spawn_delay, 42);
+                assert_eq!(s.min_spawn_delay, 100);
+                assert_eq!(
+                    s.entity,
+                    Some(crate::entity::registry::MobKind::Zombie)
+                );
+                assert_eq!(s.potentials.len(), 1);
+                assert_eq!(s.potentials[0].weight, 3);
+                assert_eq!(
+                    s.potentials[0].entity,
+                    Some(crate::entity::registry::MobKind::Skeleton)
+                );
+            }
+            other => panic!("générateur attendu, obtenu {other:?}"),
+        }
+
+        let chest_state =
+            default_state(crate::minecraft_data::id_by_name("trapped_chest").unwrap());
+        let chest_nbt = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:trapped_chest".into()),
+            ),
+            (
+                "LootTable".to_string(),
+                Tag::String("minecraft:chests/ruined_portal".into()),
+            ),
+            (
+                "Items".to_string(),
+                Tag::List(vec![Tag::Compound(vec![
+                    ("Slot".to_string(), Tag::Byte(0)),
+                    ("id".to_string(), Tag::String("minecraft:diamond".into())),
+                    ("Count".to_string(), Tag::Byte(2)),
+                ])]),
+            ),
+        ]);
+        assert!(materialize_pending_block_entity(
+            (4, 5, 6),
+            &chest_nbt,
+            chest_state
+        ));
+        match block_entity::get((4, 5, 6)) {
+            Some(BlockEntity::Chest(c)) => {
+                let table =
+                    crate::minecraft_data::loot::index_of("chests/ruined_portal").unwrap();
+                assert_eq!(c.loot_table, Some(table));
+                assert_eq!(c.slots[0].count, 2);
+            }
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+
+        let furnace_state =
+            default_state(crate::minecraft_data::id_by_name("furnace").unwrap());
+        let furnace_nbt = Tag::Compound(vec![
+            ("BurnTime".to_string(), Tag::Short(200)),
+            ("CookTime".to_string(), Tag::Short(55)),
+            ("CookTimeTotal".to_string(), Tag::Short(200)),
+            (
+                "Items".to_string(),
+                Tag::List(vec![Tag::Compound(vec![
+                    ("Slot".to_string(), Tag::Byte(0)),
+                    ("id".to_string(), Tag::String("minecraft:raw_iron".into())),
+                    ("Count".to_string(), Tag::Byte(4)),
+                ])]),
+            ),
+        ]);
+        assert!(materialize_pending_block_entity(
+            (7, 8, 9),
+            &furnace_nbt,
+            furnace_state
+        ));
+        match block_entity::get((7, 8, 9)) {
+            Some(BlockEntity::Furnace(f)) => {
+                assert_eq!(f.lit_time, 200);
+                assert_eq!(f.cooking_progress, 55);
+                assert_eq!(f.cooking_total_time, 200);
+                assert_eq!(f.slots[0].count, 4);
+            }
+            other => panic!("fourneau attendu, obtenu {other:?}"),
+        }
+
+        let skull_state =
+            default_state(crate::minecraft_data::id_by_name("skeleton_skull").unwrap());
+        let skull_nbt = Tag::Compound(vec![
+            (
+                "SkullOwner".to_string(),
+                Tag::Compound(vec![(
+                    "Name".to_string(),
+                    Tag::String("Steve".into()),
+                )]),
+            ),
+            (
+                "note_block_sound".to_string(),
+                Tag::String("minecraft:entity.piglin.ambient".into()),
+            ),
+        ]);
+        assert!(materialize_pending_block_entity(
+            (11, 12, 13),
+            &skull_nbt,
+            skull_state
+        ));
+        match block_entity::get((11, 12, 13)) {
+            Some(BlockEntity::Skull(s)) => {
+                assert!(s.owner.is_some());
+                assert_eq!(
+                    s.note_block_sound.as_deref(),
+                    Some("minecraft:entity.piglin.ambient")
+                );
+            }
+            other => panic!("crâne attendu, obtenu {other:?}"),
+        }
+
+        // Bloc hors registre `BlockEntity` (`brewing_stand`) : ignoré.
+        let brewing =
+            default_state(crate::minecraft_data::id_by_name("brewing_stand").unwrap());
+        assert!(!materialize_pending_block_entity(
+            (14, 15, 16),
+            &Tag::Compound(Vec::new()),
+            brewing
+        ));
+        block_entity::clear_registry();
+        clear_pending_block_entities();
+    }
+
+    /// La vue `ChunkStructureWorld` convertit la position worldgen en y local
+    /// moteur (`y - min_y`) et met le NBT en attente pour l'insertion du chunk.
+    #[test]
+    fn chunk_structure_world_queues_template_block_entity_nbt() {
+        use super::super::super::dimension::Dimension;
+        assert!(crate::minecraft_data::init());
+        clear_pending_block_entities();
+        let seed = 987_654_i64;
+        let gen = crate::world::gen::chunk_gen::OverworldGenerator::load(seed)
+            .expect("générateur Overworld");
+        let mut chunk = crate::world::chunk::Chunk::new(0, 0);
+        let stone = block_state("stone");
+        let sign = block_state("oak_sign");
+        // Support du panneau (y worldgen 69 -> y local 133).
+        chunk.set_state(5, (69 - gen.settings.min_y) as usize, 6, stone);
+        let nbt = Tag::Compound(vec![(
+            "front_text".to_string(),
+            Tag::Compound(vec![(
+                "messages".to_string(),
+                Tag::List(vec![Tag::String("{\"text\":\"Salut\"}".into())]),
+            )]),
+        )]);
+        let template = StructureTemplate {
+            size: (1, 1, 1),
+            palettes: vec![vec![StructureBlockInfo {
+                pos: (0, 0, 0),
+                state: sign,
+                nbt: Some(nbt),
+            }]],
+            entities: Vec::new(),
+        };
+        {
+            let mut world = super::super::manager::ChunkStructureWorld::new(&mut chunk, &gen);
+            let settings = StructurePlaceSettings::default();
+            let mut rng = Rng::legacy_seed(1);
+            assert!(template.place_in_world(
+                &mut world,
+                (5, 70, 6),
+                (5, 70, 6),
+                &settings,
+                &mut rng
+            ));
+        }
+        let entries = take_pending_block_entities_in_chunk(Dimension::Overworld, seed, 0, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, (5, 70 - gen.settings.min_y, 6));
+        assert!(entries[0].1.get("front_text").is_some());
+        clear_pending_block_entities();
     }
 
 }

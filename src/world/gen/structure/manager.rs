@@ -200,6 +200,27 @@ impl StructureWorld for ChunkStructureWorld<'_> {
         ok
     }
 
+    /// `StructureTemplate.placeInWorld` : NBT d'un bloc du template. La vue
+    /// du chunk le convertit en coordonnées monde moteur (`y - min_y`) et le
+    /// met en attente pour `World::register_pending_containers`.
+    fn set_block_entity(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        nbt: &super::super::nbt::Tag,
+    ) {
+        if y < self.min_y || y >= self.max_y || !self.in_chunk(x, z) {
+            return;
+        }
+        super::template::set_pending_block_entity(
+            self.gen.dimension,
+            self.gen.seed,
+            (x, y - self.min_y, z),
+            nbt.clone(),
+        );
+    }
+
     /// `StructureTemplate.placeEntities` / `MineShaftCorridor.createChest` :
     /// collecte l'entité pour le chunk courant. La position worldgen Vanilla
     /// est convertie en coordonnées monde moteur (`y - min_y`, comme
@@ -448,12 +469,14 @@ impl OverworldGenerator {
         };
         let preferred: Vec<u16> = preferred_biomes.clone();
         let gen = self;
+        let fixed_biome = gen.biomes.fixed().map(|source| source.biome.0);
         self.structures.ring_chunks_refined(
             set_index,
             *distance,
             *spread,
             *count,
             &preferred,
+            fixed_biome,
             |quart_x, quart_z| gen.biome_at_quart(quart_x, 0, quart_z).0,
         )
     }

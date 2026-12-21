@@ -9,14 +9,16 @@
 //! `DesertWellFeature`, `MonsterRoomFeature`, `UnderwaterMagmaFeature`,
 //! `MultifaceGrowthFeature` (propagation `MultifaceSpreader` comprise),
 //! `VegetationPatchFeature`/`WaterloggedVegetationPatchFeature`,
-//! `BlueIceFeature`, `IceSpikeFeature`, `FossilFeature` (templates NBT
+//! `BlueIceFeature`, `IceSpikeFeature`, `BonusChestFeature`,
+//! `VoidStartPlatformFeature`, `FossilFeature` (templates NBT
 //! `fossil/*` + overlays `fossil_coal`/`fossil_diamonds`).
 //!
-//! Il ne reste aucun type des biomes 1.20.1 non porté : les types non reconnus
-//! sont ignorés à la pose (`ConfiguredFeature::Unsupported`) et listés dans le
-//! README. Les autres types (géode, dripstone, sculk, racines, coraux, iceberg)
-//! sont dans leurs modules dédiés (`geode`, `dripstone`, `sculk`,
-//! `root_system`, `corals`, `iceberg`).
+//! Tous les types `configured_feature` des biomes 1.20.1 et du jar (55 types,
+//! dont `bonus_chest` et `void_start_platform`) sont portés ; un type inconnu
+//! (datapack) est ignoré à la pose (`ConfiguredFeature::Unsupported`) et
+//! listé dans le README. Les autres types (géode, dripstone, sculk, racines,
+//! coraux, iceberg) sont dans leurs modules dédiés (`geode`, `dripstone`,
+//! `sculk`, `root_system`, `corals`, `iceberg`).
 
 use super::super::block_predicate::{can_survive, BlockGetter, Dir};
 use super::super::blocks::{BLOCK_AIR, BLOCK_LAVA, BLOCK_WATER};
@@ -32,7 +34,7 @@ use super::{
 use crate::world::block::{
     block_of_state, default_state, state_properties, state_with, state_with_over,
 };
-use crate::world::chunk::Chunk;
+use crate::world::chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Z};
 
 /// `BLOCK_CAVE_AIR` (Prismarine) : posé par `LakeFeature` et `MonsterRoomFeature`.
 fn cave_air_state() -> u16 {
@@ -2986,4 +2988,106 @@ pub fn place_replace_blobs(
         }
     }
     flag
+}
+
+/// `Util.toShuffledList(IntStream.rangeClosed(min, max), random)` : liste
+/// ordonnée mélangée par Fisher-Yates (`nextInt(j)` de `j = n` à `2`).
+fn shuffled_range(min: i32, max: i32, rng: &mut Rng) -> Vec<i32> {
+    let mut list: Vec<i32> = (min..=max).collect();
+    let n = list.len();
+    for j in (2..=n).rev() {
+        let k = rng.next_int_bounded(j as i32) as usize;
+        list.swap(j - 1, k);
+    }
+    list
+}
+
+/// `BonusChestFeature.place` (`bonus_chest`) : parcourt les 16×16 colonnes du
+/// chunk dans un ordre mélangé (`xs` puis `zs`, deux
+/// `Util.toShuffledList`), s'arrête à la première colonne dont le heightmap
+/// `MOTION_BLOCKING_NO_LEAVES` est vide ou sans collision, y pose un coffre et
+/// sa table `chests/spawn_bonus_chest` (`RandomizableContainerBlockEntity.
+/// setLootTable` consomme `random.nextLong()`), puis une torche sur chaque
+/// côté horizontal (`TorchBlock.canSurvive` : support plein dessous).
+pub fn place_bonus_chest(region: &mut WorldGenRegion, rng: &mut Rng, origin: Pos) -> bool {
+    let min_x = (origin.x >> 4) * CHUNK_SIZE_X as i32;
+    let max_x = min_x + CHUNK_SIZE_X as i32 - 1;
+    let min_z = (origin.z >> 4) * CHUNK_SIZE_Z as i32;
+    let max_z = min_z + CHUNK_SIZE_Z as i32 - 1;
+    let xs = shuffled_range(min_x, max_x, rng);
+    let zs = shuffled_range(min_z, max_z, rng);
+    let chest = crate::minecraft_data::id_by_name("chest").map(default_state);
+    let torch = crate::minecraft_data::id_by_name("torch").map(default_state);
+    let (chest, torch) = match (chest, torch) {
+        (Some(c), Some(t)) => (c, t),
+        _ => return false,
+    };
+    for x in xs {
+        for &z in &zs {
+            let y = region.get_height(
+                super::super::chunk_gen::HeightmapKind::MotionBlockingNoLeaves,
+                x,
+                z,
+            );
+            let state = region.get_state(x, y, z);
+            if crate::world::block::is_air_state(state)
+                || !Chunk::is_solid(block_of_state(state))
+            {
+                region.set_state(x, y, z, chest);
+                // `RandomizableContainerBlockEntity.setLootTable(level, random,
+                // pos, BuiltInLootTables.SPAWN_BONUS_CHEST)` : graine tirée
+                // sur le RNG de la feature.
+                crate::world::block_entity::pending_loot::set_pending_chest_loot(
+                    (x, y, z),
+                    "chests/spawn_bonus_chest",
+                );
+                let _ = rng.next_long();
+                // `Direction.Plane.HORIZONTAL` = NORTH, EAST, SOUTH, WEST.
+                for dir in [Dir::North, Dir::East, Dir::South, Dir::West] {
+                    let (dx, dy, dz) = dir.step();
+                    let (tx, ty, tz) = (x + dx, y + dy, z + dz);
+                    let below = block_of_state(region.get_state(tx, ty - 1, tz));
+                    if Chunk::is_solid(below)
+                        && can_survive(torch, region, tx, ty, tz)
+                    {
+                        region.set_state(tx, ty, tz, torch);
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `VoidStartPlatformFeature.place` (`void_start_platform`) : rien hors du
+/// carré de chunks `[-1, 1]` autour de (0,0) ; sinon plateforme de rayon 16
+/// (distance Tchebychev) autour de `(8, origin.y + 3, 8)` : cobblestone au
+/// centre, stone ailleurs, uniquement pour la part du chunk d'origine.
+pub fn place_void_start_platform(region: &mut WorldGenRegion, origin: Pos) -> bool {
+    let chunk_x = origin.x >> 4;
+    let chunk_z = origin.z >> 4;
+    if chunk_x.abs().max(chunk_z.abs()) > 1 {
+        return true;
+    }
+    let (Some(cobble), Some(stone)) = (
+        crate::minecraft_data::id_by_name("cobblestone").map(default_state),
+        crate::minecraft_data::id_by_name("stone").map(default_state),
+    ) else {
+        return true;
+    };
+    let y = origin.y + 3;
+    let min_x = chunk_x * CHUNK_SIZE_X as i32;
+    let max_x = min_x + CHUNK_SIZE_X as i32 - 1;
+    let min_z = chunk_z * CHUNK_SIZE_Z as i32;
+    let max_z = min_z + CHUNK_SIZE_Z as i32 - 1;
+    for z in min_z..=max_z {
+        for x in min_x..=max_x {
+            if (x - 8).abs().max((z - 8).abs()) <= 16 {
+                let state = if x == 8 && z == 8 { cobble } else { stone };
+                region.set_state(x, y, z, state);
+            }
+        }
+    }
+    true
 }

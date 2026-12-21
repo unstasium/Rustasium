@@ -225,7 +225,7 @@ pub fn concentric_ring_chunks(
     spread: i32,
     count: i32,
 ) -> Vec<(i32, i32)> {
-    concentric_ring_chunks_with_biomes(seed, distance, spread, count, &[], |_, _| u16::MAX)
+    concentric_ring_chunks_with_biomes(seed, distance, spread, count, &[], None, |_, _| u16::MAX)
 }
 
 /// `ChunkGeneratorStructureState.generateRingPositions` complet :
@@ -242,6 +242,7 @@ pub fn concentric_ring_chunks_with_biomes(
     spread: i32,
     count: i32,
     preferred: &[u16],
+    fixed_biome: Option<u16>,
     mut biome_at_quart: impl FnMut(i32, i32) -> u16,
 ) -> Vec<(i32, i32)> {
     if count == 0 {
@@ -272,17 +273,32 @@ pub fn concentric_ring_chunks_with_biomes(
         } else {
             let mut ring_random = Rng::legacy_seed(ring_seed);
             let preferred = preferred.to_vec();
-            find_biome_horizontal(
-                k1 * 16 + 8,
-                0,
-                l1 * 16 + 8,
-                112,
-                1,
-                |biome| preferred.contains(&biome),
-                &mut ring_random,
-                false,
-                |qx, _qy, qz| biome_at_quart(qx, qz),
-            )
+            match fixed_biome {
+                // `FixedBiomeSource.findBiomeHorizontal` (surcharge Vanilla) :
+                // pas de parcours quart ; si le biome fixe satisfait le
+                // prédicat, point aléatoire dans `x/z ± radius` avec deux
+                // `nextInt(radius * 2 + 1)`, sinon `None` (position brute).
+                Some(biome) => {
+                    if preferred.contains(&biome) {
+                        let dx = ring_random.next_int_bounded(112 * 2 + 1);
+                        let dz = ring_random.next_int_bounded(112 * 2 + 1);
+                        Some((k1 * 16 + 8 - 112 + dx, 0, l1 * 16 + 8 - 112 + dz))
+                    } else {
+                        None
+                    }
+                }
+                None => find_biome_horizontal(
+                    k1 * 16 + 8,
+                    0,
+                    l1 * 16 + 8,
+                    112,
+                    1,
+                    |biome| preferred.contains(&biome),
+                    &mut ring_random,
+                    false,
+                    |qx, _qy, qz| biome_at_quart(qx, qz),
+                ),
+            }
         };
         match refined {
             Some((x, _, z)) => out.push((x.div_euclid(16), z.div_euclid(16))),
@@ -669,6 +685,7 @@ mod tests {
                 3,
                 4,
                 &preferred,
+                None,
                 |qx, qz| biome(qx, qz),
             );
             assert_eq!(got, want.to_vec(), "rings seed={seed}");

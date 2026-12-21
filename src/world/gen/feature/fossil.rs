@@ -120,21 +120,16 @@ fn load_processor_list(root: &Path, name: &str) -> Result<Vec<Processor>, String
     let mut unsupported = Vec::new();
     if let Some(list) = json.get("processors").and_then(|v| v.as_array()) {
         for processor in list {
-            match parse_processor(processor, &mut unsupported)? {
-                Some(p) => out.push(p),
-                None => {
-                    let ty = processor
-                        .get("processor_type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("?");
-                    return Err(format!("fossil : processeur non porté `{ty}`"));
-                }
+            if let Some(p) = parse_processor(processor, &mut unsupported)? {
+                out.push(p);
             }
         }
     }
     if !unsupported.is_empty() {
+        // Tous les `StructureProcessor` Vanilla 1.20.1 sont portés : un type
+        // ici est inconnu du format 1.20.1 (datapack) et refusé explicitement.
         return Err(format!(
-            "fossil : processeurs non portés : {}",
+            "fossil : processeur(s) inconnu(s) : {}",
             unsupported.join(", ")
         ));
     }

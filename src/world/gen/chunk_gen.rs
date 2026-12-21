@@ -544,9 +544,12 @@ impl Heightmaps {
 /// est un simple accélérateur : le vider ne change aucun résultat.
 const BIOME_COLUMN_CACHE_MAX: usize = 16_384;
 
-/// Cache partagé des colonnes de biomes quart (`region_biomes`).
-fn biome_column_cache() -> &'static Mutex<HashMap<(Dimension, i64, i32, i32), Arc<Vec<BiomeId>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(Dimension, i64, i32, i32), Arc<Vec<BiomeId>>>>> =
+/// Cache partagé des colonnes de biomes quart (`region_biomes`). La clé porte
+/// le **type de source** (`BiomeSource::cache_tag` : multi-noise, End ou biome
+/// fixe) pour qu'un changement de `FixedBiomeSource` sur une même graine ne
+/// relise pas une colonne d'une autre source.
+fn biome_column_cache() -> &'static Mutex<HashMap<(Dimension, i64, u16, i32, i32), Arc<Vec<BiomeId>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<(Dimension, i64, u16, i32, i32), Arc<Vec<BiomeId>>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -571,7 +574,8 @@ pub struct OverworldGenerator {
     pub settings: NoiseSettings,
     pub gen_settings: NoiseGeneratorSettings,
     /// Source de biomes de la dimension (`MultiNoiseBiomeSource` pour
-    /// l'Overworld/le Nether, `TheEndBiomeSource` pour l'End).
+    /// l'Overworld/le Nether, `FixedBiomeSource` pour le preset
+    /// `single_biome_surface`, `TheEndBiomeSource` pour l'End).
     pub biomes: BiomeSource,
     pub biome_sampler: ClimateSampler,
     pub fluid_picker: GlobalFluidPicker,
@@ -649,6 +653,41 @@ pub fn generate_structures_enabled(seed: i64, dimension: Dimension) -> bool {
         .unwrap_or(true)
 }
 
+/// Biome fixe actif par `(dimension, graine)` : `Some(biome)` quand le monde
+/// courant est un preset `single_biome_surface` (Overworld). Même mécanisme que
+/// `generate_structures` : les appelants cross-module (`with_world_gen_dim`,
+/// rendu, audio, règles de surface) ne reçoivent que la graine et la
+/// dimension ; le cache de générateurs (`gen::world_gen_rc_dim`) inclut ce
+/// biome dans sa clé. `None` (défaut) = `MultiNoiseBiomeSource`.
+fn fixed_biomes() -> &'static Mutex<HashMap<(u8, i64), BiomeId>> {
+    static BIOMES: OnceLock<Mutex<HashMap<(u8, i64), BiomeId>>> = OnceLock::new();
+    BIOMES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Définit (ou efface avec `None`) le biome fixe (`FixedBiomeSource`) du
+/// monde `(dimension, graine)` pour les prochains chargements de générateur.
+pub fn set_fixed_biome(seed: i64, dimension: Dimension, biome: Option<BiomeId>) {
+    if let Ok(mut map) = fixed_biomes().lock() {
+        let key = (dimension_flag_key(dimension), seed);
+        match biome {
+            Some(id) => {
+                map.insert(key, id);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+/// Biome fixe défini pour `(dimension, graine)`, s'il y en a un.
+pub fn fixed_biome_for(seed: i64, dimension: Dimension) -> Option<BiomeId> {
+    fixed_biomes()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&(dimension_flag_key(dimension), seed)).copied())
+}
+
 impl OverworldGenerator {
     /// Charge l'Overworld (`noise_settings/overworld.json`).
     pub fn load(seed: i64) -> Result<Self, String> {
@@ -660,6 +699,20 @@ impl OverworldGenerator {
     /// aquifer/ore/vertical_gradient, **Legacy** pour le Nether), les carvers,
     /// les features et les structures de ses biomes.
     pub fn load_dimension(seed: i64, dimension: Dimension) -> Result<Self, String> {
+        Self::load_dimension_with_fixed_biome(seed, dimension, None)
+    }
+
+    /// Variante de [`Self::load_dimension`] avec `FixedBiomeSource` : quand
+    /// `fixed_biome == Some(b)`, la source de biomes est
+    /// `new FixedBiomeSource(holder(b))` (preset `single_biome_surface`) au
+    /// lieu du `MultiNoiseBiomeSource` de la dimension. Les `possible_biomes`
+    /// se réduisent à `[b]` (features et structures filtrés comme Vanilla
+    /// `ChunkGenerator.createFeatures`/`createStructures`).
+    pub fn load_dimension_with_fixed_biome(
+        seed: i64,
+        dimension: Dimension,
+        fixed_biome: Option<BiomeId>,
+    ) -> Result<Self, String> {
         // Le registre d'états de blocs (`blocks.json`) doit être installé
         // **avant** de résoudre le moindre ID d'état : `default_state` dépend
         // de sa présence, et une installation en cours de génération
@@ -673,7 +726,10 @@ impl OverworldGenerator {
         let settings = router.noise_settings;
         let gen_settings = NoiseGeneratorSettings::load(root, dimension.noise_settings())?;
         let registry = biome_registry()?;
-        let biomes = BiomeSource::load(root, dimension.biome_preset(), registry)?;
+        let biomes = match fixed_biome {
+            Some(biome) => BiomeSource::Fixed(super::biome::FixedBiomeSource::new(biome)),
+            None => BiomeSource::load(root, dimension.biome_preset(), registry)?,
+        };
 
         // `RandomState.random` (positional, Legacy si `legacy_random_source`)
         // puis les fabriques dérivées (`getOrCreateRandomFactory`).
@@ -1214,6 +1270,7 @@ impl OverworldGenerator {
     /// `BiomeSource.getNoiseBiome` à un point bloc (quantifié quart).
     ///
     /// Multi-noise : `MultiNoiseBiomeSource.getNoiseBiome(TargetPoint)` ;
+    /// Fixed : `FixedBiomeSource.getNoiseBiome(quart)` (toujours le biome) ;
     /// End : `TheEndBiomeSource.getNoiseBiome(quart, sampler)` (position du
     /// chunk + `erosion` au centre du chunk).
     pub fn biome_at(&self, x: i32, y: i32, z: i32) -> BiomeId {
@@ -1229,11 +1286,18 @@ impl OverworldGenerator {
     pub fn biome_at_quart_cached(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> BiomeId {
         thread_local! {
             static CACHE: std::cell::RefCell<
-                HashMap<(Dimension, i64, i32, i32, i32), BiomeId>,
+                HashMap<(Dimension, i64, u16, i32, i32, i32), BiomeId>,
             > = std::cell::RefCell::new(HashMap::new());
         }
         const MAX: usize = 8192;
-        let key = (self.dimension, self.seed, quart_x, quart_y, quart_z);
+        let key = (
+            self.dimension,
+            self.seed,
+            self.biomes.cache_tag(),
+            quart_x,
+            quart_y,
+            quart_z,
+        );
         if let Some(value) = CACHE.with(|cache| cache.borrow().get(&key).copied()) {
             return value;
         }
@@ -1254,6 +1318,7 @@ impl OverworldGenerator {
                 let target = self.biome_sampler.sample(quart_x, quart_y, quart_z);
                 source.biome_at(&target)
             }
+            BiomeSource::Fixed(source) => source.get_noise_biome(quart_x, quart_y, quart_z),
             BiomeSource::TheEnd(source) => {
                 source.get_noise_biome(quart_x, quart_y, quart_z, &self.router.erosion)
             }
@@ -1272,7 +1337,7 @@ impl OverworldGenerator {
     /// borné : au-delà de [`BIOME_COLUMN_CACHE_MAX`] colonnes il est vidé, ce
     /// qui ne coûte que du temps, jamais de correction.
     pub fn biome_quart_column(&self, quart_x: i32, quart_z: i32) -> Arc<Vec<BiomeId>> {
-        let key = (self.dimension, self.seed, quart_x, quart_z);
+        let key = (self.dimension, self.seed, self.biomes.cache_tag(), quart_x, quart_z);
         if let Ok(cache) = biome_column_cache().lock() {
             if let Some(column) = cache.get(&key) {
                 return column.clone();
