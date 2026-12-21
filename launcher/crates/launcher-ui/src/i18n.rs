@@ -71,6 +71,7 @@ dict! {
     "instance_name" => "Nom" / "Name",
     "instance_rename" => "Renommer" / "Rename",
     "instance_duplicate" => "Dupliquer" / "Duplicate",
+    "instance_copy" => "Copier (dupliquer)" / "Copy (duplicate)",
     "instance_delete" => "Supprimer" / "Delete",
     "instance_export" => "Exporter (ZIP)" / "Export (ZIP)",
     "instance_created" => "Instance créée" / "Instance created",
@@ -94,8 +95,12 @@ dict! {
     "install_in_progress" => "Installation en cours…" / "Installing…",
     "loader_version" => "Version du loader" / "Loader version",
     "loader_version_hint" => "latest / stable / version exacte" / "latest / stable / exact version",
-    "toolbar_import" => "Importer" / "Import",
+    "toolbar_import" => "⇩ Importer" / "⇩ Import",
     "no_instance_selected" => "Aucune instance sélectionnée." / "No instance selected.",
+    "instance_edit" => "Éditer" / "Edit",
+    "instance_open_folder" => "Ouvrir le dossier" / "Open folder",
+    "instances_hint" => "Clic : sélectionner · Double-clic : lancer · Clic droit : actions" / "Click: select · Double-click: launch · Right-click: actions",
+    "instances_ungrouped" => "Sans groupe" / "Ungrouped",
     // --- Jouer ---
     "memory" => "Mémoire" / "Memory",
     "resolution" => "Résolution" / "Resolution",
@@ -218,6 +223,8 @@ dict! {
     "toolbar_update" => "⟳ Mettre à jour" / "⟳ Update",
     "toolbar_java" => "Java" / "Java",
     "toolbar_about" => "À propos" / "About",
+    "toolbar_help" => "ℹ Aide" / "ℹ Help",
+    "toolbar_folder_hint" => "Ouvrir le dossier des instances" / "Open the instances folder",
     "add_instance_pending" => "La gestion multi-instances arrivera dans une prochaine version." / "Multi-instance management is coming in a future version.",
     "folder_opened" => "Dossier ouvert" / "Folder opened",
     "folder_open_failed" => "Impossible d'ouvrir le dossier" / "Could not open folder",
@@ -229,6 +236,7 @@ dict! {
     "sidebar_empty" => "Aucune instance. Créez-en une avec +." / "No instance yet. Create one with +.",
     "sidebar_global" => "Launcher" / "Launcher",
     // --- Pages ---
+    "page_instances" => "Instances" / "Instances",
     "page_overview" => "Vue d'ensemble" / "Overview",
     "page_mods" => "Mods" / "Mods",
     "page_logs" => "Journaux" / "Logs",
@@ -349,6 +357,18 @@ dict! {
     "java_warnings" => "Avertissements" / "Warnings",
     "java_page_hint" => "Chemin forcé, sinon JRE Mojang puis java du PATH." / "Forced path, otherwise Mojang JRE then PATH java.",
     "java_open_dir" => "Ouvrir le dossier Java" / "Open Java folder",
+    "settings_java_legacy" => "Page Java (hérité)" / "Java page (legacy)",
+    // --- Panneau droit / barre de statut ---
+    "right_panel_title" => "Instance sélectionnée" / "Selected instance",
+    "right_panel_no_selection" => "Sélectionnez une instance dans la grille." / "Select an instance in the grid.",
+    "right_panel_actions" => "Actions" / "Actions",
+    "right_panel_pages" => "Pages de l'instance" / "Instance pages",
+    "playtime" => "Temps de jeu" / "Play time",
+    "status_instances" => "{count} instance(s)" / "{count} instance(s)",
+    "status_selected" => "Sélection : {name}" / "Selected: {name}",
+    "status_no_selection" => "Aucune sélection" / "No selection",
+    "status_version" => "Rustasium v{version}" / "Rustasium v{version}",
+    "status_progress" => "{done} / {total} fichiers" / "{done} / {total} files",
     // --- À propos ---
     "about_title" => "À propos" / "About",
     "about_tagline" => "Launcher Minecraft expérimental en Rust." / "Experimental Minecraft launcher in Rust.",
@@ -356,7 +376,7 @@ dict! {
     "about_update_section" => "Mises à jour" / "Updates",
     "about_paths" => "Chemins de données" / "Data paths",
     "about_shortcuts" => "Raccourcis" / "Shortcuts",
-    "about_shortcuts_hint" => "Ctrl+1…8 pages d'instance · Ctrl+, réglages · F5 mise à jour" / "Ctrl+1…8 instance pages · Ctrl+, settings · F5 update",
+    "about_shortcuts_hint" => "Ctrl+1…8 pages d'instance · Ctrl+, réglages · F5 mise à jour · double-clic lance l'instance" / "Ctrl+1…8 instance pages · Ctrl+, settings · F5 update · double-click launches the instance",
 }
 
 #[cfg(test)]
@@ -392,6 +412,16 @@ mod tests {
             "servers_err_ip_spaces",
             "game_options_err_language",
             "game_options_packs_hint",
+            "page_instances",
+            "toolbar_help",
+            "instance_edit",
+            "instance_open_folder",
+            "instance_copy",
+            "right_panel_title",
+            "playtime",
+            "status_instances",
+            "status_selected",
+            "status_progress",
         ];
         for key in keys {
             assert!(lookup(Lang::Fr, key).is_some(), "clé fr manquante : {key}");

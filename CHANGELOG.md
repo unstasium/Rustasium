@@ -24,6 +24,39 @@
   `/worldborder`.
 - **Police** : mapping UV exact (glyphes nets) et glyphes pleine cellule 8 px.
 
+## [0.2.4] - 2026-12-21
+
+### Correctifs
+- **Logo du menu principal** : retour du vrai logo Vanilla (`minecraft.png`,
+  texture extraite des assets) sur l'écran-titre et les crédits ; le bandeau
+  « Java Edition » (`edition.png`) est remplacé par un sous-titre discret
+  « RUST EDITION » en texte pixel art sous le logo.
+- **Panorama du menu** : extraction renforcée (tout `assets/indexes/*.json`
+  pris en dernier recours) et diagnostics explicites — chemin exact du fichier
+  manquant (`[PANORAMA] fichier manquant : ./assets/...`) et état de chaque
+  racine testée (`~/.minecraft`, dossier du launcher). Le launcher télécharge
+  désormais automatiquement le client 1.20.1 et les assets officiels (textures,
+  panorama, langues, sons) dans `~/.local/share/mcrs-launcher` au lancement
+  s'ils ne sont pas déjà exploitables (`launcher-core::engine::ensure_minecraft_assets`,
+  sans JRE/Java) ; le moteur n'affiche plus de fond gris sur un PC sans
+  `~/.minecraft` complet.
+
+### Launcher (`launcher-ui`)
+- **Interface façon Prism Launcher** : barre d'outils supérieure avec icônes
+  (Ajouter une instance, Importer, Dossier, Comptes, Réglages, Aide,
+  Lancer/Arrêter, Mise à jour), zone centrale en grille d'instances groupées
+  par catégorie (sélection au clic, lancement au double-clic, menu contextuel au
+  clic droit), panneau latéral droit avec résumé de l'instance sélectionnée
+  (icône, nom, version/loader, groupe, temps de jeu) et boutons d'action
+  verticaux (Lancer, Éditer, Ouvrir le dossier, Copier, Supprimer, Exporter,
+  Renommer), barre de statut inférieure (phase, progression, nombre
+  d'instances, sélection, version).
+- **Thème sombre cuivré** (orange/copper Rust, graphite/slate, coins arrondis)
+  à la place de l'ancien thème, toujours **moteur Rust uniquement** (zéro
+  Java/JRE au lancement).
+- **Temps de jeu** par instance (`play_seconds` persistant dans `instance.json`,
+  incrémenté pendant les sessions du moteur, remis à zéro à la duplication).
+
 ## [0.2.3] - 2026-12-21
 
 ### Correctifs

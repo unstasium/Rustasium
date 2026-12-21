@@ -418,9 +418,9 @@ fn load_face(index: usize) -> RgbaImage {
     let mut img = match image::open(&path) {
         Ok(img) => img.to_rgba8(),
         Err(err) => {
-            crate::vlog!(
-                "[PANORAMA] Face {} introuvable ou illisible ({}), repli sur une face unie : {}",
-                index, path, err
+            eprintln!(
+                "[PANORAMA] fichier manquant : {} (face {index}, {err}) — fond uni de repli",
+                path
             );
             return fallback_face();
         }

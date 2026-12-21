@@ -121,11 +121,32 @@ pub fn extract_vanilla_assets() {
     // être extrait : c'est lui qui donne le fond animé de l'écran-titre.
     let panorama = extract_dir.join("minecraft/textures/gui/title/background/panorama_0.png");
     if !panorama.exists() {
+        let mut details = String::new();
+        for root in &roots {
+            let jar = root.join("versions/1.20.1/1.20.1.jar").exists()
+                || root.join("versions/1.20/1.20.jar").exists();
+            let indexes_dir = root.join("assets/indexes");
+            let objects_dir = root.join("assets/objects");
+            let json_count = fs::read_dir(&indexes_dir)
+                .map(|e| {
+                    e.filter_map(|x| x.ok())
+                        .filter(|x| x.path().extension().is_some_and(|ext| ext == "json"))
+                        .count()
+                })
+                .unwrap_or(0);
+            details.push_str(&format!(
+                "\n  - {} : jar={} index_assets={} ({} json) objets={}",
+                root.display(),
+                if jar { "oui" } else { "non" },
+                if indexes_dir.is_dir() { "oui" } else { "non" },
+                json_count,
+                if objects_dir.is_dir() { "oui" } else { "non" },
+            ));
+        }
         eprintln!(
-            "assets : panorama du menu introuvable ({}) — aucun index d'assets Minecraft 1.20.1 \
-             exploitable dans : {tried}. Installez Minecraft 1.20.1 via « Rustasium » \
-             (mcrs-launcher-cli install) ou vérifiez ~/.minecraft ; l'écran-titre utilise \
-             un fond uni en attendant.",
+            "assets : panorama du menu introuvable — fichier attendu : {}{details}\n  \
+             Installez Minecraft 1.20.1 dans « Rustasium » (le launcher télécharge le client \
+             et les assets) ou vérifiez ~/.minecraft ; l'écran-titre utilise un fond uni en attendant.",
             panorama.display()
         );
     }
@@ -258,6 +279,21 @@ fn asset_index_candidates(minecraft_dir: &Path, indexes_dir: &Path) -> Vec<PathB
                 if !candidates.contains(&candidate) {
                     candidates.push(candidate);
                 }
+            }
+        }
+    }
+    // Dernier recours : n'importe quel index présent dans `assets/indexes/`
+    // (installation dont les métadonnées de version sont absentes ou
+    // renommées) — ordre déterministe.
+    if let Ok(entries) = fs::read_dir(indexes_dir) {
+        let mut extras: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        extras.sort();
+        for extra in extras {
+            if !candidates.contains(&extra) {
+                candidates.push(extra);
             }
         }
     }

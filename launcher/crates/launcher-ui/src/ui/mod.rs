@@ -1,7 +1,9 @@
-//! Modules d'interface : barre d'outils, liste latérale, pages, thème.
+//! Modules d'interface : barre d'outils, grille d'instances, panneau latéral,
+//! pages, barre de statut et thème.
 //!
-//! Le style reprend les codes de Prism Launcher : barre d'outils supérieure,
-//! liste d'instances à gauche et pages dédiées (instance ou globales).
+//! L'ergonomie reprend celle de Prism Launcher (barre d'outils supérieure,
+//! grille d'instances groupées, panneau de détail et pages dédiées) avec un
+//! thème sombre cuivré propre à Rustasium.
 
 pub mod about;
 pub mod accounts;
@@ -9,13 +11,15 @@ pub mod backups;
 pub mod console;
 pub mod dialogs;
 pub mod game_options;
+pub mod instances_grid;
 pub mod java;
 pub mod mods;
 pub mod overview;
+pub mod right_panel;
 pub mod screenshots;
 pub mod servers;
 pub mod settings;
-pub mod sidebar;
+pub mod statusbar;
 pub mod theme;
 pub mod toolbar;
 
@@ -27,8 +31,8 @@ use crate::i18n::Tr;
 use crate::state::{AppState, GamePhase};
 
 pub use theme::{
-    ACCENT, ACCENT_HOVER, BG, BORDER, ERROR, MUTED, PANEL, SUCCESS, SURFACE, SURFACE_HOVER, TEXT,
-    WARNING,
+    ACCENT, ACCENT_HOVER, ACCENT_SOFT, BG, BORDER, ERROR, MUTED, PANEL, SUCCESS, SURFACE,
+    SURFACE_HOVER, TEXT, WARNING,
 };
 
 /// Couleur d'information (alias de l'accent).
@@ -66,31 +70,52 @@ pub fn page_header(ui: &mut Ui, title: &str, subtitle: Option<&str>) -> egui::Re
 pub fn instance_icon(ui: &mut Ui, summary: &crate::state::InstanceSummary, selected: bool) {
     let size = egui::vec2(38.0, 38.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    paint_instance_icon(ui.painter(), rect, &summary.name, None, selected);
+}
+
+/// Peint une icône d'instance dans `rect` : texture réelle si disponible,
+/// sinon initiales sur fond arrondi.
+pub fn paint_instance_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    name: &str,
+    texture: Option<&egui::TextureHandle>,
+    selected: bool,
+) {
+    let radius = egui::CornerRadius::same((rect.width() * 0.2).clamp(6.0, 14.0) as u8);
     let fill = if selected {
-        ACCENT.gamma_multiply(0.75)
+        ACCENT.gamma_multiply(0.82)
     } else {
         SURFACE_HOVER
     };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(8), fill);
-    let initials: String = summary
-        .name
-        .split_whitespace()
-        .filter_map(|word| word.chars().next())
-        .take(2)
-        .collect::<String>()
-        .to_uppercase();
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        if initials.is_empty() {
-            "?"
-        } else {
-            initials.as_str()
-        },
-        egui::FontId::proportional(16.0),
-        Color32::WHITE,
-    );
+    painter.rect_filled(rect, radius, fill);
+    if let Some(texture) = texture {
+        painter.image(
+            texture.id(),
+            rect.shrink(1.0),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let initials: String = name
+            .split_whitespace()
+            .filter_map(|word| word.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        let font_size = (rect.height() * 0.42).clamp(11.0, 30.0);
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if initials.is_empty() {
+                "?"
+            } else {
+                initials.as_str()
+            },
+            egui::FontId::proportional(font_size),
+            Color32::WHITE,
+        );
+    }
 }
 
 /// Affiche la pastille d'état de la session.

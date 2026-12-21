@@ -16,7 +16,7 @@ solo jouable.
 
 > Status / État : import/export Anvil, entités, block entities, playerdata,
 > UI Java, HUD, effets, parité terrain/features en cours. Version courante :
-> `0.2.3` (`Cargo.toml` racine) ; lanceur : workspace séparé `0.1.3`.
+> `0.2.4` (`Cargo.toml` racine) ; lanceur : workspace séparé `0.2.4`.
 > Tests moteur (basse priorité) :
 > `nice -n 19 ionice -c 3 cargo test --bin minecraft_rs --profile test -j 2 -- --test-threads=4` ;
 > `mc-anvil` : `53` tests (`cargo test -p mc-anvil`).

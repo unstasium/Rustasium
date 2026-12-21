@@ -51,6 +51,9 @@ pub struct InstanceSummary {
     pub memory_mb: u32,
     /// Dernière utilisation (secondes Unix, 0 = jamais).
     pub last_used: u64,
+    /// Temps de jeu cumulé (secondes).
+    #[serde(default)]
+    pub play_seconds: u64,
     /// Dossier de jeu absolu.
     pub game_dir: PathBuf,
 }
@@ -66,6 +69,7 @@ impl InstanceSummary {
             icon: instance.icon.clone(),
             memory_mb: instance.memory_mb,
             last_used: instance.last_used,
+            play_seconds: instance.play_seconds,
             game_dir: instance.game_dir(paths),
         }
     }
@@ -293,6 +297,7 @@ impl InstanceManager {
         copy.name = name;
         copy.created_at = now_unix();
         copy.last_used = 0;
+        copy.play_seconds = 0;
 
         let dest_dir = self.paths.instance_dir_for(&new_id);
         if dest_dir.exists() {
@@ -1092,6 +1097,7 @@ mod tests {
         assert_eq!(manifest.instances.len(), 1);
         assert_eq!(manifest.instances[0].id, "1.20.1");
         assert_eq!(manifest.instances[0].memory_mb, 3072);
+        assert_eq!(manifest.instances[0].play_seconds, 0);
         let json = serde_json::to_string(&manifest).unwrap();
         assert!(json.contains("\"format\":1"));
         let loaded: InstancesManifest = serde_json::from_str(&json).unwrap();

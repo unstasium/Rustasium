@@ -211,6 +211,7 @@ impl LauncherApp {
     pub fn settings_page(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr;
         let mut save = false;
+        let mut open_java = false;
         let env_forced = LauncherSettings::data_dir_forced_by_env();
 
         egui::ScrollArea::vertical()
@@ -272,16 +273,24 @@ impl LauncherApp {
                 });
 
                 ui.add_space(12.0);
-                if ui
-                    .button(RichText::new(tr.t("btn_save")).strong())
-                    .clicked()
-                {
-                    save = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new(tr.t("btn_save")).strong())
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button(tr.t("settings_java_legacy")).clicked() {
+                        open_java = true;
+                    }
+                });
             });
 
         if save {
             self.save_all();
+        }
+        if open_java {
+            self.state.open_page(crate::state::Page::Java);
         }
     }
 }

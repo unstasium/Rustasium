@@ -25,6 +25,8 @@ use crate::launch::{spawn_process, GameControl, GameEvent, ProcessKind, ProcessS
 pub const ENV_ENGINE_BIN: &str = "MCRS_ENGINE_BIN";
 /// Variable d'environnement qui surcharge le dossier de données du moteur.
 pub const ENV_ENGINE_DATA_DIR: &str = "MCRS_ENGINE_DATA_DIR";
+/// Désactive le provisionnement réseau des assets Minecraft (tests hors ligne).
+pub const ENV_SKIP_ASSET_SETUP: &str = "MCRS_SKIP_ASSET_SETUP";
 /// Nom du binaire moteur (suffixe `.exe` ajouté sous Windows).
 pub const ENGINE_BINARY_NAME: &str = "minecraft_rs";
 /// Nom du dossier de données du moteur sous `dirs::data_dir()`.
@@ -218,6 +220,117 @@ pub fn spawn_engine(
         envs: Vec::new(),
     };
     spawn_process(handle, spec, ProcessKind::Engine, capacity)
+}
+
+/// Vérifie qu'une racine d'installation (`~/.minecraft` ou dossier du
+/// launcher) contient de quoi alimenter le moteur : client.jar 1.20.1/1.20 et
+/// un index d'assets dont l'objet panorama du menu est présent sur disque.
+pub fn root_has_engine_assets(root: &Path) -> bool {
+    let jar = ["versions/1.20.1/1.20.1.jar", "versions/1.20/1.20.jar"]
+        .iter()
+        .any(|rel| root.join(rel).is_file());
+    if !jar {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root.join("assets/indexes")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(hash) = json
+            .get("objects")
+            .and_then(|o| o.get("minecraft/textures/gui/title/background/panorama_0.png"))
+            .and_then(|o| o.get("hash"))
+            .and_then(|h| h.as_str())
+        else {
+            continue;
+        };
+        let prefix = hash.get(..2).unwrap_or("00");
+        if root.join("assets/objects").join(prefix).join(hash).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ressources Minecraft 1.20.1 déjà exploitables par le moteur ?
+///
+/// Vrai si `~/.minecraft` ou le dossier du launcher contient le client et le
+/// panorama du menu, ou si le dossier de données du moteur a déjà extrait le
+/// panorama lors d'un lancement précédent. Évite de retélécharger ~300 Mo
+/// d'assets quand tout est déjà là.
+pub fn minecraft_assets_available(paths: &crate::LauncherPaths) -> bool {
+    if root_has_engine_assets(paths.root()) {
+        return true;
+    }
+    if dirs::home_dir().is_some_and(|home| root_has_engine_assets(&home.join(".minecraft"))) {
+        return true;
+    }
+    engine_data_dir().is_ok_and(|dir| {
+        dir.join("assets/minecraft/textures/gui/title/background/panorama_0.png")
+            .is_file()
+    })
+}
+
+/// Télécharge (si absents) le client 1.20.1 et les assets officiels dans le
+/// dossier du launcher (`paths`) afin que le moteur Rust dispose des textures,
+/// du panorama du menu, des langues et des sons.
+///
+/// Aucune JRE/Java n'est requise : seuls `meta/versions/1.20.1.json`,
+/// `versions/1.20.1/1.20.1.jar` et `assets/{indexes,objects}` sont récupérés
+/// depuis les serveurs officiels Mojang — le moteur lit ces emplacements via
+/// `meta/versions` (racine du launcher, cf. `src/assets.rs`).
+///
+/// Retourne `true` si au moins un fichier a été téléchargé (ou `false` si les
+/// ressources sont déjà exploitables ou si [`ENV_SKIP_ASSET_SETUP`] est
+/// défini). En cas d'échec réseau, renvoie l'erreur (l'appelant peut lancer
+/// le moteur sans).
+pub async fn ensure_minecraft_assets(
+    paths: &crate::LauncherPaths,
+    progress: std::sync::Arc<dyn crate::download::Progress>,
+) -> Result<bool> {
+    use crate::assets::{ensure_asset_index, install_assets};
+    use crate::download::{DownloadTask, Downloader};
+    use crate::install::{ensure_manifest, resolve_version};
+    use crate::meta::resolve::client_download;
+
+    if std::env::var_os(ENV_SKIP_ASSET_SETUP).is_some() || minecraft_assets_available(paths) {
+        return Ok(false);
+    }
+
+    let version_id = crate::SUPPORTED_VERSION;
+    let downloader = Downloader::new(8, progress)?;
+    let manifest = ensure_manifest(paths, &downloader, false).await?;
+    let resolved = resolve_version(paths, &downloader, &manifest, version_id, false).await?;
+    let mut downloaded = false;
+
+    // 1) client.jar (textures, modèles, blockstates, polices…).
+    let jar = paths.client_jar(version_id);
+    if !jar.is_file() {
+        if let Some(client) = client_download(&resolved) {
+            let task = DownloadTask::new(client.url.clone(), jar)
+                .with_integrity(Some(client.sha1.clone()), Some(client.size))
+                .with_label(format!("client {version_id}"));
+            let (outcome, _) = downloader.download_one(&task, false).await?;
+            downloaded |= outcome.transferred();
+        }
+    }
+
+    // 2) Index d'assets et objets (panorama du menu, langues, sons…).
+    let index = ensure_asset_index(paths, &downloader, &resolved, false).await?;
+    let report = install_assets(paths, &downloader, &index, false).await?;
+    downloaded |= report.files_downloaded > 0;
+
+    Ok(downloaded)
 }
 
 #[cfg(test)]
@@ -497,5 +610,38 @@ mod tests {
             }
             other => panic!("événement inattendu : {other:?}"),
         }
+    }
+
+    #[test]
+    fn root_has_engine_assets_exige_jar_et_objet_panorama() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(!root_has_engine_assets(root), "racine vide");
+
+        // Un index sans objet panorama présent sur disque ne suffit pas.
+        let hash = "ab0123456789abcdef0123456789abcdef012345";
+        let indexes = root.join("assets/indexes");
+        let objects = root.join("assets/objects/ab");
+        let jar = root.join("versions/1.20.1/1.20.1.jar");
+        std::fs::create_dir_all(&indexes).unwrap();
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(&jar, b"jar").unwrap();
+        std::fs::write(
+            indexes.join("5.json"),
+            format!(
+                "{{\"objects\":{{\"minecraft/textures/gui/title/background/panorama_0.png\":{{\"hash\":\"{hash}\",\"size\":1}}}}}}"
+            ),
+        )
+        .unwrap();
+        assert!(!root_has_engine_assets(root), "objet panorama absent");
+
+        std::fs::write(objects.join(hash), b"png").unwrap();
+        assert!(root_has_engine_assets(root), "jar + index + objet panorama");
+        assert!(minecraft_assets_available(&crate::LauncherPaths::new(root)));
+
+        // Sans JAR, rien n'est exploitable.
+        std::fs::remove_file(&jar).unwrap();
+        assert!(!root_has_engine_assets(root), "jar absent");
     }
 }

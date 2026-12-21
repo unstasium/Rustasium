@@ -80,6 +80,9 @@ pub struct Instance {
     /// Dernière utilisation (secondes Unix, 0 = jamais).
     #[serde(default)]
     pub last_used: u64,
+    /// Temps de jeu cumulé (secondes), mis à jour pendant les sessions.
+    #[serde(default)]
+    pub play_seconds: u64,
     /// Chemin Java propre à l'instance (import Prism `JavaPath`), si défini.
     #[serde(default)]
     pub java_path: Option<PathBuf>,
@@ -129,6 +132,7 @@ impl Default for Instance {
             loader: default_loader(),
             created_at: 0,
             last_used: 0,
+            play_seconds: 0,
             java_path: None,
             managed_pack: None,
         }
@@ -566,5 +570,31 @@ mod tests {
         let loaded = Instance::load_from_dir(&paths.instance_dir_for("mon-pack")).unwrap();
         assert_eq!(loaded.mc_version, "1.21.4");
         assert_eq!(loaded.loader, "fabric 0.16.9");
+    }
+
+    #[test]
+    fn temps_de_jeu_persiste_et_ancien_format_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LauncherPaths::new(dir.path());
+        let legacy = dir.path().join("instances/1.20.1");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            legacy.join(INSTANCE_FILE),
+            r#"{"memory_mb":2048,"offline_username":"Alex"}"#,
+        )
+        .unwrap();
+        assert_eq!(Instance::load(&paths).unwrap().play_seconds, 0);
+
+        let instance = Instance {
+            play_seconds: 4321,
+            ..Instance::default()
+        };
+        instance.save(&paths).unwrap();
+        assert_eq!(Instance::load(&paths).unwrap().play_seconds, 4321);
+        let manager = crate::instances::InstanceManager::new(paths.clone());
+        let summary = manager.list().unwrap().into_iter().next().unwrap();
+        assert_eq!(summary.play_seconds, 4321);
+        let copy = manager.duplicate("1.20.1", Some("Copie")).unwrap();
+        assert_eq!(copy.play_seconds, 0);
     }
 }

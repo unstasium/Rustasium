@@ -902,8 +902,11 @@ fn lancement_du_moteur_rust_sans_java_par_le_canal() {
 
     let saved_bin = std::env::var_os("MCRS_ENGINE_BIN");
     let saved_data = std::env::var_os("MCRS_ENGINE_DATA_DIR");
+    let saved_skip_assets = std::env::var_os("MCRS_SKIP_ASSET_SETUP");
     std::env::set_var("MCRS_ENGINE_BIN", &script);
     std::env::set_var("MCRS_ENGINE_DATA_DIR", &engine_data);
+    // Le lancement ne doit pas tenter de télécharger les assets Mojang ici.
+    std::env::set_var("MCRS_SKIP_ASSET_SETUP", "1");
 
     let mut backend = Backend::new(egui::Context::default()).unwrap();
     backend.launch(
@@ -954,6 +957,10 @@ fn lancement_du_moteur_rust_sans_java_par_le_canal() {
     match saved_data {
         Some(value) => std::env::set_var("MCRS_ENGINE_DATA_DIR", value),
         None => std::env::remove_var("MCRS_ENGINE_DATA_DIR"),
+    }
+    match saved_skip_assets {
+        Some(value) => std::env::set_var("MCRS_SKIP_ASSET_SETUP", value),
+        None => std::env::remove_var("MCRS_SKIP_ASSET_SETUP"),
     }
 
     assert!(saw_stage, "étape Stage::Launch attendue");

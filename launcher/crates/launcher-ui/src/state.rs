@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use launcher_core::game_options::{
     ChatVisibility, GameOptions, GraphicsMode, DEFAULT_FOV, DEFAULT_GUI_SCALE, DEFAULT_LANGUAGE,
@@ -21,8 +22,10 @@ use crate::backend::{ContentSnapshot, GameOptionsSnapshot};
 /// que la sélection, pas les pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
-    /// Résumé de l'instance (nom, version, dossier, notes).
+    /// Grille principale des instances (vue par défaut, façon Prism).
     #[default]
+    Instances,
+    /// Résumé de l'instance (nom, version, dossier, notes).
     Overview,
     /// Mods de l'instance (recherche Modrinth/CurseForge et contenu local).
     Mods,
@@ -67,6 +70,7 @@ impl Page {
     /// Clé de traduction du libellé de la page.
     pub fn label_key(self) -> &'static str {
         match self {
+            Page::Instances => "page_instances",
             Page::Overview => "page_overview",
             Page::Mods => "page_mods",
             Page::Logs => "page_logs",
@@ -82,9 +86,9 @@ impl Page {
         }
     }
 
-    /// Page d'instance ouverte par défaut au changement de sélection.
+    /// Page d'accueil des instances (grille principale).
     pub fn instance_home() -> Self {
-        Page::Overview
+        Page::Instances
     }
 }
 
@@ -104,6 +108,8 @@ pub struct InstanceSummary {
     pub loader: String,
     /// Groupe libre (affiché comme badge).
     pub group: String,
+    /// Temps de jeu cumulé en secondes.
+    pub play_seconds: u64,
     /// Chemin absolu de l'icône locale de l'instance, si un fichier image
     /// valide est associé (`icon.webp`, `icon.png`…).
     pub icon_path: Option<PathBuf>,
@@ -118,6 +124,7 @@ impl InstanceSummary {
             version: version.to_string(),
             loader: loader.to_string(),
             group: "Rustasium".to_string(),
+            play_seconds: 0,
             icon_path: None,
         }
     }
@@ -158,6 +165,7 @@ impl InstanceSummary {
             version: summary.mc_version.clone(),
             loader: summary.loader.clone(),
             group: summary.group.clone(),
+            play_seconds: summary.play_seconds,
             icon_path,
         }
     }
@@ -194,6 +202,162 @@ pub fn filter_instances<'a>(
         .iter()
         .filter(|instance| instance.matches(query))
         .collect()
+}
+
+/// Nombre de colonnes d'une grille responsive de cartes.
+///
+/// Au moins une colonne, même si la largeur disponible est très faible.
+pub fn grid_columns(available_width: f32, card_min_width: f32, spacing: f32) -> usize {
+    if !available_width.is_finite() || available_width <= 0.0 {
+        return 1;
+    }
+    let min_width = card_min_width.max(1.0);
+    let gap = spacing.max(0.0);
+    (((available_width + gap) / (min_width + gap)).floor() as usize).max(1)
+}
+
+/// Formate un temps de jeu en secondes (`45 s`, `12 min`, `2 h 05 min`).
+pub fn format_play_time(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds} s")
+    } else if seconds < 3600 {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{} h {:02} min", seconds / 3600, (seconds % 3600) / 60)
+    }
+}
+
+/// Action applicable à une instance (menu contextuel ou panneau latéral).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceAction {
+    /// Lancer l'instance avec le moteur Rust.
+    Launch,
+    /// Arrêter la session en cours.
+    Stop,
+    /// Ouvrir les réglages de l'instance.
+    Edit,
+    /// Ouvrir le dossier de jeu de l'instance.
+    OpenFolder,
+    /// Dupliquer l'instance.
+    Duplicate,
+    /// Exporter l'instance en ZIP.
+    Export,
+    /// Renommer l'instance.
+    Rename,
+    /// Supprimer l'instance (avec confirmation).
+    Delete,
+}
+
+impl InstanceAction {
+    /// Actions du panneau latéral droit (hors arrêt dynamique).
+    pub const PANEL: [InstanceAction; 5] = [
+        InstanceAction::Launch,
+        InstanceAction::Edit,
+        InstanceAction::OpenFolder,
+        InstanceAction::Duplicate,
+        InstanceAction::Delete,
+    ];
+
+    /// Actions du menu contextuel d'une carte d'instance.
+    pub const CONTEXT_MENU: [InstanceAction; 7] = [
+        InstanceAction::Launch,
+        InstanceAction::Edit,
+        InstanceAction::Duplicate,
+        InstanceAction::Export,
+        InstanceAction::OpenFolder,
+        InstanceAction::Rename,
+        InstanceAction::Delete,
+    ];
+
+    /// Clé i18n du libellé.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            InstanceAction::Launch => "btn_launch",
+            InstanceAction::Stop => "btn_stop",
+            InstanceAction::Edit => "instance_edit",
+            InstanceAction::OpenFolder => "instance_open_folder",
+            InstanceAction::Duplicate => "instance_copy",
+            InstanceAction::Export => "instance_export",
+            InstanceAction::Rename => "instance_rename",
+            InstanceAction::Delete => "instance_delete",
+        }
+    }
+
+    /// Glyphe/emoji affiché devant le libellé.
+    pub fn icon(self) -> &'static str {
+        match self {
+            InstanceAction::Launch => "▶",
+            InstanceAction::Stop => "■",
+            InstanceAction::Edit => "✎",
+            InstanceAction::OpenFolder => "📂",
+            InstanceAction::Duplicate => "⧉",
+            InstanceAction::Export => "📦",
+            InstanceAction::Rename => "✎",
+            InstanceAction::Delete => "🗑",
+        }
+    }
+}
+
+/// Actions verticales du panneau droit selon l'état de la session.
+///
+/// Le premier bouton devient « Arrêter » lorsqu'un lancement est actif.
+pub fn panel_actions(active: bool) -> Vec<InstanceAction> {
+    InstanceAction::PANEL
+        .iter()
+        .map(|action| match action {
+            InstanceAction::Launch if active => InstanceAction::Stop,
+            other => *other,
+        })
+        .collect()
+}
+
+/// Actions du menu contextuel selon l'état de la session.
+pub fn context_menu_actions(active: bool) -> Vec<InstanceAction> {
+    InstanceAction::CONTEXT_MENU
+        .iter()
+        .map(|action| match action {
+            InstanceAction::Launch if active => InstanceAction::Stop,
+            other => *other,
+        })
+        .collect()
+}
+
+/// Session de jeu en cours pour le compteur de temps de jeu.
+#[derive(Debug, Clone)]
+pub struct PlaySession {
+    /// Instance lancée.
+    pub instance_id: String,
+    /// Instant de démarrage du compteur.
+    pub started_at: Instant,
+    /// Temps de jeu déjà enregistré avant cette session (secondes).
+    pub base_seconds: u64,
+    /// Dernière valeur totale persistée (secondes).
+    pub last_saved_seconds: u64,
+    /// Dernière écriture disque/summary.
+    pub last_flush: Instant,
+}
+
+impl PlaySession {
+    /// Démarre une session à partir du total déjà enregistré.
+    pub fn new(instance_id: impl Into<String>, base_seconds: u64, now: Instant) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            started_at: now,
+            base_seconds,
+            last_saved_seconds: base_seconds,
+            last_flush: now,
+        }
+    }
+
+    /// Secondes écoulées depuis le début de la session.
+    pub fn elapsed_seconds(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started_at).as_secs()
+    }
+
+    /// Total courant (base + session en cours).
+    pub fn live_total(&self, now: Instant) -> u64 {
+        self.base_seconds + self.elapsed_seconds(now)
+    }
 }
 
 /// Action déclenchée par le bouton « Mettre à jour » de la barre d'outils.
@@ -447,6 +611,35 @@ impl GamePhase {
     pub fn is_running(&self) -> bool {
         matches!(self, GamePhase::Running { .. })
     }
+}
+
+/// Clé i18n et détail optionnel décrivant une phase de jeu.
+pub fn phase_status(phase: &GamePhase) -> (&'static str, Option<String>) {
+    match phase {
+        GamePhase::Idle => ("phase_idle", None),
+        GamePhase::Preparing(stage) => (stage, None),
+        GamePhase::Running { pid } => ("phase_running", Some(pid.to_string())),
+        GamePhase::Stopping => ("phase_stopping", None),
+        GamePhase::Finished(code) => ("phase_finished", Some(code.to_string())),
+        GamePhase::Failed(message) => ("phase_failed", Some(message.clone())),
+    }
+}
+
+/// Instantané testable de la barre de statut (bas de fenêtre).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBarSnapshot {
+    /// Clé i18n de l'état courant (`phase_idle`, étape de préparation, etc.).
+    pub phase_key: &'static str,
+    /// Détail (PID, code de sortie, message d'erreur).
+    pub phase_detail: Option<String>,
+    /// Une session est-elle active (préparation, jeu, arrêt) ?
+    pub active: bool,
+    /// Progression `(faits, total)` si un lot est en cours.
+    pub progress: Option<(u64, u64)>,
+    /// Nombre total d'instances.
+    pub instances: usize,
+    /// Instance sélectionnée (nom affiché).
+    pub selected: Option<String>,
 }
 
 /// Notification éphémère.
@@ -1470,18 +1663,14 @@ impl AppState {
         }
     }
 
-    /// Sélectionne une instance ; ouvre sa vue d'ensemble si la sélection change.
+    /// Sélectionne une instance sans quitter la page courante.
     ///
     /// Renvoie `false` si l'identifiant est inconnu.
     pub fn select_instance(&mut self, id: &str) -> bool {
         if !self.instances.iter().any(|instance| instance.id == id) {
             return false;
         }
-        let changed = self.selected_instance.as_deref() != Some(id);
         self.selected_instance = Some(id.to_string());
-        if changed {
-            self.page = Page::instance_home();
-        }
         true
     }
 
@@ -1518,10 +1707,96 @@ impl AppState {
         groups
     }
 
-    /// Ouvre une page ; une page d'instance sans sélection retombe sur l'accueil.
+    /// Instances visibles regroupées pour la grille, groupes triés
+    /// alphabétiquement puis instances sans groupe en dernier (`None`).
+    pub fn grouped_visible_instances(&self) -> Vec<(Option<String>, Vec<&InstanceSummary>)> {
+        let mut named: Vec<(String, Vec<&InstanceSummary>)> = Vec::new();
+        let mut ungrouped: Vec<&InstanceSummary> = Vec::new();
+        for instance in self.visible_instances() {
+            let group = instance.group.trim();
+            if group.is_empty() {
+                ungrouped.push(instance);
+                continue;
+            }
+            if let Some((_, list)) = named.iter_mut().find(|(name, _)| name == group) {
+                list.push(instance);
+            } else {
+                named.push((group.to_string(), vec![instance]));
+            }
+        }
+        named.sort_by_key(|(name, _)| name.to_lowercase());
+        let mut out: Vec<(Option<String>, Vec<&InstanceSummary>)> = named
+            .into_iter()
+            .map(|(name, list)| (Some(name), list))
+            .collect();
+        if !ungrouped.is_empty() {
+            out.push((None, ungrouped));
+        }
+        out
+    }
+
+    /// Temps de jeu enregistré d'une instance (secondes).
+    pub fn play_seconds(&self, id: &str) -> Option<u64> {
+        self.instances
+            .iter()
+            .find(|instance| instance.id == id)
+            .map(|instance| instance.play_seconds)
+    }
+
+    /// Remplace le temps de jeu d'une instance dans les résumés.
+    pub fn set_play_seconds(&mut self, id: &str, seconds: u64) -> bool {
+        if let Some(instance) = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == id)
+        {
+            instance.play_seconds = seconds;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ajoute des secondes au temps de jeu d'une instance.
+    pub fn add_play_seconds(&mut self, id: &str, delta: u64) -> bool {
+        if let Some(instance) = self
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == id)
+        {
+            instance.play_seconds = instance.play_seconds.saturating_add(delta);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Instantané de la barre de statut.
+    pub fn status_bar_snapshot(&self) -> StatusBarSnapshot {
+        let (phase_key, phase_detail) = phase_status(&self.phase);
+        let active = self.phase.is_active();
+        let progress = if self.progress.files_total > 0
+            && (active || !self.progress.finished)
+        {
+            Some((self.progress.files_done, self.progress.files_total))
+        } else {
+            None
+        };
+        StatusBarSnapshot {
+            phase_key,
+            phase_detail,
+            active,
+            progress,
+            instances: self.instances.len(),
+            selected: self.selected_instance().map(|instance| instance.name.clone()),
+        }
+    }
+
+    /// Ouvre une page ; une page d'instance sans sélection retombe sur la
+    /// grille des instances.
     pub fn open_page(&mut self, page: Page) {
         if page.is_instance() && self.selected_instance.is_none() {
-            self.page = Page::Overview;
+            self.page = Page::Instances;
         } else {
             self.page = page;
         }
@@ -1721,6 +1996,7 @@ mod tests {
                 version: "1.20.1".into(),
                 loader: "Vanilla".into(),
                 group: "Survie".into(),
+                play_seconds: 0,
                 icon_path: None,
             },
             InstanceSummary {
@@ -1729,6 +2005,7 @@ mod tests {
                 version: "1.20.1".into(),
                 loader: "Fabric".into(),
                 group: "Tests".into(),
+                play_seconds: 0,
                 icon_path: None,
             },
         ]
@@ -1772,32 +2049,36 @@ mod tests {
     }
 
     #[test]
-    fn pages_et_changement_d_instance() {
+    fn pages_et_selection_d_instance() {
         let mut state = AppState::default();
+        assert_eq!(state.page, Page::Instances);
         state.set_instances(example_instances());
-        assert_eq!(state.page, Page::Overview);
+        assert_eq!(state.page, Page::Instances);
 
         state.page = Page::Mods;
         // Même instance : la page est conservée.
         assert!(state.select_instance("vanilla"));
         assert_eq!(state.page, Page::Mods);
-        // Nouvelle instance : retour à la vue d'ensemble.
+        // Un simple clic de sélection ne quitte pas la page courante.
         assert!(state.select_instance("fabric"));
-        assert_eq!(state.page, Page::Overview);
+        assert_eq!(state.page, Page::Mods);
+        assert_eq!(state.selected_instance.as_deref(), Some("fabric"));
 
         // Les pages globales restent accessibles sans sélection.
         state.selected_instance = None;
         state.open_page(Page::Settings);
         assert_eq!(state.page, Page::Settings);
         state.open_page(Page::Mods);
-        assert_eq!(state.page, Page::Overview);
+        assert_eq!(state.page, Page::Instances);
 
+        assert!(!Page::Instances.is_instance());
         assert!(Page::Overview.is_instance());
         assert!(Page::Backups.is_instance());
         assert!(Page::Screenshots.is_instance());
         assert!(Page::Servers.is_instance());
         assert!(Page::GameOptions.is_instance());
         assert!(!Page::Accounts.is_instance());
+        assert_eq!(Page::Instances.label_key(), "page_instances");
         assert_eq!(Page::About.label_key(), "page_about");
         assert_eq!(Page::Backups.label_key(), "page_backups");
         assert_eq!(Page::Screenshots.label_key(), "page_screenshots");
@@ -1920,11 +2201,13 @@ mod tests {
             icon: None,
             memory_mb: 4096,
             last_used: 0,
+            play_seconds: 0,
             game_dir: std::path::PathBuf::from("/tmp/pack"),
         };
         let summary = InstanceSummary::from_core(&core);
         assert_eq!(summary.id, "pack");
         assert_eq!(summary.subtitle(), "1.20.1 · fabric 0.16.9");
+        assert_eq!(summary.play_seconds, 0);
 
         let mut state = AppState::default();
         state.add_form = Some(AddInstanceForm::default());
@@ -2230,5 +2513,173 @@ mod tests {
         assert!(!state.loaded);
         assert!(!state.exists);
         assert_eq!(state.form, GameOptionsForm::default());
+    }
+
+    #[test]
+    fn grille_responsive_et_groupes() {
+        assert_eq!(grid_columns(600.0, 180.0, 12.0), 3);
+        assert_eq!(grid_columns(300.0, 180.0, 12.0), 1);
+        assert_eq!(grid_columns(0.0, 180.0, 12.0), 1);
+
+        let make = |id: &str, name: &str, group: &str| InstanceSummary {
+            id: id.into(),
+            name: name.into(),
+            version: "1.20.1".into(),
+            loader: "Vanilla".into(),
+            group: group.into(),
+            play_seconds: 0,
+            icon_path: None,
+        };
+        let mut state = AppState::default();
+        state.set_instances(vec![
+            make("b", "Beta", "Zeta"),
+            make("u", "Sans groupe", ""),
+            make("a", "Alpha", "Alpha"),
+            make("a2", "Alpha bis", "Alpha"),
+            make("z", "Zeta 2", "Zeta"),
+        ]);
+        let groups = state.grouped_visible_instances();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].0.as_deref(), Some("Alpha"));
+        assert_eq!(groups[0].1.len(), 2);
+        assert_eq!(groups[1].0.as_deref(), Some("Zeta"));
+        assert_eq!(groups[1].1.len(), 2);
+        assert_eq!(groups[2].0, None);
+        assert_eq!(groups[2].1[0].id, "u");
+
+        // Filtre par groupe puis recherche conservés dans la grille.
+        state.group_filter = Some("Alpha".into());
+        let groups = state.grouped_visible_instances();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 2);
+        state.instance_search = "alpha bis".into();
+        let groups = state.grouped_visible_instances();
+        assert_eq!(groups[0].1.len(), 1);
+        assert_eq!(groups[0].1[0].id, "a2");
+    }
+
+    #[test]
+    fn actions_du_panneau_droit_et_du_menu() {
+        let idle = panel_actions(false);
+        assert_eq!(idle[0], InstanceAction::Launch);
+        for required in [
+            InstanceAction::Launch,
+            InstanceAction::Edit,
+            InstanceAction::OpenFolder,
+            InstanceAction::Duplicate,
+            InstanceAction::Delete,
+        ] {
+            assert!(idle.contains(&required), "action manquante : {required:?}");
+        }
+        let active = panel_actions(true);
+        assert_eq!(active[0], InstanceAction::Stop);
+        assert!(!active.contains(&InstanceAction::Launch));
+        assert_eq!(active[1], InstanceAction::Edit);
+
+        let menu = context_menu_actions(false);
+        for required in [
+            InstanceAction::Launch,
+            InstanceAction::Edit,
+            InstanceAction::Duplicate,
+            InstanceAction::Export,
+            InstanceAction::OpenFolder,
+            InstanceAction::Rename,
+            InstanceAction::Delete,
+        ] {
+            assert!(menu.contains(&required), "action manquante : {required:?}");
+        }
+        assert_eq!(context_menu_actions(true)[0], InstanceAction::Stop);
+        assert_eq!(InstanceAction::Launch.icon(), "▶");
+        assert_eq!(InstanceAction::Stop.icon(), "■");
+        assert_eq!(InstanceAction::Edit.label_key(), "instance_edit");
+        assert_eq!(InstanceAction::OpenFolder.label_key(), "instance_open_folder");
+    }
+
+    #[test]
+    fn etat_de_la_barre_de_statut() {
+        let mut state = AppState::default();
+        let snapshot = state.status_bar_snapshot();
+        assert_eq!(snapshot.phase_key, "phase_idle");
+        assert!(snapshot.phase_detail.is_none());
+        assert!(!snapshot.active);
+        assert!(snapshot.progress.is_none());
+        assert_eq!(snapshot.instances, 0);
+        assert!(snapshot.selected.is_none());
+
+        state.set_instances(example_instances());
+        let snapshot = state.status_bar_snapshot();
+        assert_eq!(snapshot.instances, 2);
+        assert_eq!(snapshot.selected.as_deref(), Some("Vanilla 1.20.1"));
+
+        state.set_stage("stage_launch");
+        state.apply_progress(&crate::backend::ProgressEvent {
+            files_total: 10,
+            files_done: 4,
+            bytes_expected: 1000,
+            bytes_downloaded: 400,
+            current: "x".into(),
+            message: String::new(),
+            finished: false,
+        });
+        let snapshot = state.status_bar_snapshot();
+        assert_eq!(snapshot.phase_key, "stage_launch");
+        assert!(snapshot.active);
+        assert_eq!(snapshot.progress, Some((4, 10)));
+
+        state.set_running(4242);
+        let snapshot = state.status_bar_snapshot();
+        assert_eq!(snapshot.phase_key, "phase_running");
+        assert_eq!(snapshot.phase_detail.as_deref(), Some("4242"));
+        assert!(snapshot.active);
+
+        state.set_finished(0);
+        state.apply_progress(&crate::backend::ProgressEvent {
+            files_total: 10,
+            files_done: 10,
+            bytes_expected: 1000,
+            bytes_downloaded: 1000,
+            current: String::new(),
+            message: String::new(),
+            finished: true,
+        });
+        let snapshot = state.status_bar_snapshot();
+        assert_eq!(snapshot.phase_key, "phase_finished");
+        assert_eq!(snapshot.phase_detail.as_deref(), Some("0"));
+        assert!(!snapshot.active);
+        assert!(snapshot.progress.is_none());
+
+        state.set_failed("moteur introuvable");
+        let snapshot = state.status_bar_snapshot();
+        assert_eq!(snapshot.phase_key, "phase_failed");
+        assert_eq!(snapshot.phase_detail.as_deref(), Some("moteur introuvable"));
+    }
+
+    #[test]
+    fn temps_de_jeu_et_session() {
+        assert_eq!(format_play_time(0), "0 s");
+        assert_eq!(format_play_time(45), "45 s");
+        assert_eq!(format_play_time(60), "1 min");
+        assert_eq!(format_play_time(3600 + 5 * 60), "1 h 05 min");
+
+        let mut state = AppState::default();
+        state.set_instances(example_instances());
+        assert_eq!(state.play_seconds("vanilla"), Some(0));
+        assert!(state.add_play_seconds("vanilla", 125));
+        assert_eq!(state.play_seconds("vanilla"), Some(125));
+        assert!(state.set_play_seconds("vanilla", 3600));
+        assert_eq!(state.play_seconds("vanilla"), Some(3600));
+        assert!(!state.set_play_seconds("inconnue", 10));
+
+        let start = Instant::now();
+        let session = PlaySession::new("vanilla", 3600, start);
+        assert_eq!(session.live_total(start), 3600);
+        assert_eq!(
+            session.live_total(start + std::time::Duration::from_secs(65)),
+            3665
+        );
+        assert_eq!(
+            session.elapsed_seconds(start + std::time::Duration::from_secs(65)),
+            65
+        );
     }
 }

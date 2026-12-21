@@ -14,7 +14,8 @@ use crate::backend::{world_backup_root, Backend, Stage, UiMessage};
 use crate::i18n::Tr;
 use crate::state::{
     shortcut_page, AccountView, AddInstanceForm, AppState, DeleteInstanceForm, ImportInstanceForm,
-    ImportKind, InstanceSummary, LoaderChoice, Page, RenameInstanceForm, ToastKind, UpdateView,
+    ImportKind, InstanceAction, InstanceSummary, LoaderChoice, Page, PlaySession,
+    RenameInstanceForm, ToastKind, UpdateView,
 };
 use crate::ui;
 
@@ -71,6 +72,10 @@ pub struct LauncherApp {
     /// Logo MCRS (icône du projet, embarquée) pour la barre latérale et la
     /// page À propos.
     pub logo: Option<egui::TextureHandle>,
+    /// Session de jeu en cours (compteur de temps de jeu).
+    pub play_session: Option<PlaySession>,
+    /// Instance ciblée par le lancement en cours (avant `GameStarted`).
+    pub pending_launch_id: Option<String>,
 }
 
 impl LauncherApp {
@@ -152,6 +157,8 @@ impl LauncherApp {
             manual_update_check: false,
             icon_textures: std::collections::HashMap::new(),
             logo: load_logo_texture(&cc.egui_ctx),
+            play_session: None,
+            pending_launch_id: None,
         };
         app.backend.load_account(app.paths.root().to_path_buf());
         if app.update_manifest_url.is_some() {
@@ -309,12 +316,133 @@ impl LauncherApp {
         let Some(id) = self.state.selected_instance.clone() else {
             return;
         };
+        self.export_instance_id(id);
+    }
+
+    /// Exporte une instance donnée dans `<données>/exports/<id>.zip`.
+    pub fn export_instance_id(&mut self, id: String) {
         let dest = self.paths.root().join("exports").join(format!("{id}.zip"));
         self.state.backups_status = self
             .tr
             .t("export_started")
             .replace("{path}", &dest.display().to_string());
         self.backend.export_instance(self.paths.clone(), id, dest);
+    }
+
+    /// Exécute une action d'instance (menu contextuel, panneau droit ou
+    /// double-clic). Chaque action réutilise le chemin existant.
+    pub fn perform_instance_action(&mut self, action: InstanceAction, id: &str) {
+        match action {
+            InstanceAction::Launch => {
+                if self.state.selected_instance.as_deref() != Some(id) {
+                    self.select_instance(id);
+                }
+                self.launch();
+            }
+            InstanceAction::Stop => {
+                self.backend.stop_game();
+                self.state.set_stopping();
+            }
+            InstanceAction::Edit => {
+                if self.state.selected_instance.as_deref() != Some(id) {
+                    self.select_instance(id);
+                }
+                self.state.open_page(Page::InstanceSettings);
+            }
+            InstanceAction::OpenFolder => self.open_instance_folder_for(id),
+            InstanceAction::Duplicate => self.duplicate_instance(id.to_string()),
+            InstanceAction::Export => self.export_instance_id(id.to_string()),
+            InstanceAction::Rename => self.request_rename_instance(id.to_string()),
+            InstanceAction::Delete => self.request_delete_instance(id.to_string()),
+        }
+    }
+
+    /// Ouvre le dossier de jeu d'une instance donnée.
+    pub fn open_instance_folder_for(&mut self, id: &str) {
+        let dir = if self.instance.effective_id() == id {
+            self.instance.game_dir(&self.paths)
+        } else {
+            match self.manager.load(id) {
+                Ok(instance) => instance.game_dir(&self.paths),
+                Err(e) => {
+                    self.toast(ToastKind::Error, e.to_string());
+                    return;
+                }
+            }
+        };
+        self.open_folder(dir);
+    }
+
+    /// Démarre le compteur de temps de jeu pour l'instance lancée.
+    fn start_play_session(&mut self, id: String) {
+        let base = self
+            .state
+            .play_seconds(&id)
+            .unwrap_or_else(|| {
+                if self.instance.effective_id() == id {
+                    self.instance.play_seconds
+                } else {
+                    0
+                }
+            });
+        self.play_session = Some(PlaySession::new(id, base, Instant::now()));
+    }
+
+    /// Enregistre le total de temps de jeu dans l'état, l'instance en mémoire
+    /// et `instance.json`.
+    fn persist_play_total(&mut self, id: &str, total: u64) {
+        self.state.set_play_seconds(id, total);
+        if self.instance.effective_id() == id {
+            self.instance.play_seconds = total;
+            self.instance_draft.play_seconds = total;
+        }
+        let _ = self
+            .manager
+            .update(id, |instance| instance.play_seconds = total);
+    }
+
+    /// Persiste la session en cours (périodiquement tant que le moteur
+    /// tourne, et toujours lors de `force`).
+    fn flush_play_session(&mut self, force: bool) {
+        let Some(session) = self.play_session.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        let total = session.live_total(now);
+        let should_flush = force
+            || (total != session.last_saved_seconds
+                && now.saturating_duration_since(session.last_flush) >= Duration::from_secs(30));
+        if !should_flush {
+            return;
+        }
+        let id = session.instance_id.clone();
+        if let Some(session) = self.play_session.as_mut() {
+            session.last_saved_seconds = total;
+            session.last_flush = now;
+        }
+        self.persist_play_total(&id, total);
+    }
+
+    /// Termine la session de jeu et enregistre définitivement son temps.
+    fn finish_play_session(&mut self) {
+        self.flush_play_session(true);
+        self.play_session = None;
+    }
+
+    /// Temps de jeu affiché pour une instance (inclut la session en cours).
+    pub fn displayed_play_seconds(&self, id: &str) -> u64 {
+        if let Some(session) = &self.play_session {
+            if session.instance_id == id {
+                return session.live_total(Instant::now());
+            }
+        }
+        self.state.play_seconds(id).unwrap_or_else(|| {
+            if self.instance.effective_id() == id {
+                self.instance.play_seconds
+            } else {
+                0
+            }
+        })
     }
 
     /// Sélectionne une instance et recharge ses données.
@@ -767,6 +895,7 @@ impl LauncherApp {
         ));
         self.state.set_stage(Stage::Launch.key());
         self.state.open_page(Page::Logs);
+        self.pending_launch_id = Some(self.instance.effective_id());
         // Le moteur Rust n'utilise ni compte Microsoft, ni JRE, ni manifeste.
         self.backend.launch(
             self.paths.clone(),
@@ -776,16 +905,24 @@ impl LauncherApp {
         );
     }
 
-    /// Zone centrale : dispatch de la page active.
+    /// Zone centrale : navigation puis dispatch de la page active.
     pub fn main_panel(&mut self, ui: &mut egui::Ui) {
-        // Navigation des pages de l'instance sélectionnée. Les raccourcis
-        // Ctrl+1…8 restent disponibles, mais chaque page doit aussi être
-        // accessible à la souris. Le retour à la ligne garde la barre lisible
-        // quand la fenêtre est étroite.
-        if self.state.selected_instance.is_some() {
-            let current = self.state.page;
-            let mut target = None;
-            ui.horizontal_wrapped(|ui| {
+        // Navigation : grille des instances toujours accessible, puis pages
+        // de l'instance sélectionnée. Les raccourcis Ctrl+1…8 restent actifs.
+        let current = self.state.page;
+        let mut target = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(egui::Button::selectable(
+                    current == Page::Instances,
+                    format!("🏠 {}", self.tr.t(Page::Instances.label_key())),
+                ))
+                .clicked()
+            {
+                target = Some(Page::Instances);
+            }
+            if self.state.selected_instance.is_some() {
+                ui.separator();
                 for page in [
                     Page::Overview,
                     Page::Mods,
@@ -806,14 +943,15 @@ impl LauncherApp {
                         target = Some(page);
                     }
                 }
-            });
-            ui.add_space(4.0);
-            if let Some(page) = target {
-                self.state.open_page(page);
             }
+        });
+        ui.add_space(4.0);
+        if let Some(page) = target {
+            self.state.open_page(page);
         }
 
         match self.state.page {
+            Page::Instances => self.instances_page(ui),
             Page::Overview => self.overview_page(ui),
             Page::Mods => self.mods_page(ui),
             Page::Logs => self.logs_page(ui),
@@ -898,6 +1036,11 @@ impl LauncherApp {
             }
             UiMessage::GameStarted(pid) => {
                 self.state.set_running(pid);
+                let id = self
+                    .pending_launch_id
+                    .take()
+                    .unwrap_or_else(|| self.instance.effective_id());
+                self.start_play_session(id);
                 let text = self.tr.t("game_started").replace("{pid}", &pid.to_string());
                 self.state.console.push_system(text);
             }
@@ -906,6 +1049,7 @@ impl LauncherApp {
                     self.state.console.push(line);
                 }
                 launcher_core::launch::GameEvent::Exited(code) => {
+                    self.finish_play_session();
                     self.state.set_finished(code);
                     let text = self
                         .tr
@@ -915,6 +1059,7 @@ impl LauncherApp {
                     self.toast(ToastKind::Info, text);
                 }
                 launcher_core::launch::GameEvent::Error(e) => {
+                    self.finish_play_session();
                     self.state.set_failed(e.clone());
                     self.toast(ToastKind::Error, e);
                 }
@@ -926,6 +1071,8 @@ impl LauncherApp {
                 self.toast(ToastKind::Warning, e);
             }
             UiMessage::LaunchFailed(e) => {
+                self.pending_launch_id = None;
+                self.finish_play_session();
                 self.state.set_failed(e.clone());
                 self.toast(
                     ToastKind::Error,
@@ -1064,6 +1211,13 @@ impl LauncherApp {
                 self.state.delete_form = None;
                 if self.state.selected_instance.as_deref() == Some(id.as_str()) {
                     self.state.selected_instance = None;
+                }
+                if self
+                    .play_session
+                    .as_ref()
+                    .is_some_and(|session| session.instance_id == id)
+                {
+                    self.play_session = None;
                 }
                 self.refresh_instances();
                 self.toast(ToastKind::Success, self.tr.t("instance_deleted"));
@@ -1357,6 +1511,7 @@ impl eframe::App for LauncherApp {
         self.poll();
         let ctx = ui.ctx().clone();
         self.handle_shortcuts(&ctx);
+        self.flush_play_session(false);
 
         egui::Panel::top("topbar")
             .resizable(false)
@@ -1368,22 +1523,33 @@ impl eframe::App for LauncherApp {
             )
             .show(ui, |ui| self.toolbar(ui));
 
-        egui::Panel::left("instance-sidebar")
-            .resizable(true)
-            .default_size(272.0)
+        egui::Panel::bottom("statusbar")
+            .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(ui::PANEL)
-                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .inner_margin(egui::Margin::symmetric(12, 5))
                     .stroke(egui::Stroke::new(1.0, ui::BORDER)),
             )
-            .show(ui, |ui| self.sidebar(ui));
+            .show(ui, |ui| self.status_bar(ui));
+
+        egui::Panel::right("instance-details")
+            .resizable(true)
+            .default_size(300.0)
+            .min_size(240.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui::PANEL)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .stroke(egui::Stroke::new(1.0, ui::BORDER)),
+            )
+            .show(ui, |ui| self.right_panel(ui));
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(ui::BG)
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
+                    .inner_margin(egui::Margin::symmetric(18, 10)),
             )
             .show(ui, |ui| {
                 self.main_panel(ui);
@@ -1392,12 +1558,13 @@ impl eframe::App for LauncherApp {
         ui::toast_area(&ctx, &mut self.state, &mut self.toast_at);
         self.dialogs(&ctx);
 
-        if self.state.phase.is_active() {
+        if self.state.phase.is_active() || self.play_session.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
     fn on_exit(&mut self) {
+        self.finish_play_session();
         self.backend.shutdown();
     }
 }

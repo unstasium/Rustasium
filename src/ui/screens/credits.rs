@@ -183,9 +183,17 @@ pub fn draw_win_screen(gui: &mut GuiRenderer, scale: f32, lines: &[String], scro
     gui.draw_rect([0.0, 0.0, sw, sh], [0.0, 0.0, 0.0, 1.0]);
 
     // WinScreen.render : pose translatée de (0, −scroll).
-    // Logo Rustasium (remplace le logo Vanilla « Minecraft / Java Edition »).
+    // Logo : LogoRenderer.renderLogo(width, 1.0, height + 50) — texture
+    // `minecraft.png` + sous-titre « RUST EDITION » (ex-« Java Edition »).
     let logo_y = gh + 50.0 - scroll;
-    crate::ui::draw_rustasium_logo(gui, scale, logo_y * scale);
+    let logo_x = ((gw / 2.0).floor() - 128.0) * scale;
+    gui.draw_region(
+        "minecraft_textures_gui_title_minecraft",
+        [logo_x, logo_y * scale, 256.0 * scale, 44.0 * scale],
+        [0.0, 0.0, 1024.0, 176.0],
+        WHITE,
+    );
+    crate::ui::draw_edition_subtitle(gui, scale, logo_y + 37.0);
 
     // Lignes : k = logo_y + 100, pas de 12 px (translations incluses).
     let left = ((gw / 2.0).floor() - 128.0) * scale;

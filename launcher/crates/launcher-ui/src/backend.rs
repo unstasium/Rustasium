@@ -1918,6 +1918,22 @@ async fn launch_flow(
     instance.ensure_game_dirs(paths)?;
     let _ = InstanceManager::new(paths.clone()).touch(&instance.effective_id());
 
+    // Ressources Minecraft 1.20.1 (client.jar + assets : panorama du menu,
+    // textures, langues, sons) dans le dossier du launcher — sans JRE ni Java.
+    // Non bloquant en cas d'échec réseau : le moteur démarre avec ses replis.
+    {
+        let progress = Arc::new(UiProgress::new(tx.clone(), ctx.clone()));
+        match launcher_core::engine::ensure_minecraft_assets(paths, progress).await {
+            Ok(true) => send(UiMessage::Game(GameEvent::Line(
+                "[launcher] ressources Minecraft 1.20.1 téléchargées (client.jar + assets)".into(),
+            ))),
+            Ok(false) => {}
+            Err(e) => send(UiMessage::Game(GameEvent::Line(format!(
+                "[launcher] ressources Minecraft 1.20.1 indisponibles ({e}) — textures/panorama de secours"
+            )))),
+        }
+    }
+
     send(UiMessage::Game(GameEvent::Line(format!(
         "[launcher] moteur Rust : {} (données : {})",
         engine.display(),

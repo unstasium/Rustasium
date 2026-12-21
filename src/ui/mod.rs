@@ -159,37 +159,38 @@ pub fn draw_generic_dirt_message(gui: &mut GuiRenderer, scale: f32, title: &str)
     gui.draw_text(title, (w - tw) / 2.0, 70.0 * scale, scale, WHITE);
 }
 
-/// Logo **Rustasium** du menu principal (remplace le logo Vanilla
-/// « Minecraft / Java Edition » : y=30, logo 256×44, edition 128×14 à
-/// y+44-7 — mêmes encombrements). Toujours dessiné en texte pixel art doré
-/// « RUSTASIUM » + sous-titre « 1.20.1 » (aucune mention « Java Edition »).
+/// Logo principal (texture Vanilla `minecraft.png` : 256×44 à y=30) + petit
+/// sous-titre « RUST EDITION » (remplace `edition.png` « Java Edition » :
+/// 128×14 à y+44-7). Le logo Vanilla n'est pas modifié.
 pub fn draw_logo(gui: &mut GuiRenderer, scale: f32) {
-    // Toujours le logo Rustasium (aucune texture Vanilla « Minecraft / Java
-    // Edition » ni logo dérivé « Minecraft Rust Edition »).
-    draw_rustasium_logo(gui, scale, 33.0 * scale);
+    let (w, _h) = gui.screen;
+    let lx = w / 2.0 - 128.0 * scale;
+    let ly = 30.0 * scale;
+    // Le PNG est la planche ×4 (1024×176) : on échantillonne toute l'image.
+    gui.draw_region(
+        "minecraft_textures_gui_title_minecraft",
+        [lx, ly, 256.0 * scale, 44.0 * scale],
+        [0.0, 0.0, 1024.0, 176.0],
+        WHITE,
+    );
+    draw_edition_subtitle(gui, scale, 30.0 + 37.0);
 }
 
-/// Dessine « RUSTASIUM » ( texte pixel art doré, ombre portée Vanilla via
-/// `draw_text`) et le sous-titre « 1.20.1 » centrés horizontalement, à partir
-/// de `top_y` (coordonnées écran). Utilisé par l'écran-titre, l'accueil et les
-/// crédits.
-pub fn draw_rustasium_logo(gui: &mut GuiRenderer, scale: f32, top_y: f32) {
+/// Sous-titre discret sous le logo — remplace le bandeau Vanilla
+/// « JAVA EDITION » (`edition.png`) par le texte pixel art « RUST EDITION »
+/// (même encombrement : ~128×14 px GUI, police 8 px à l'échelle 2).
+/// `y_logical` = ligne (coordonnées GUI) où commence le texte.
+pub fn draw_edition_subtitle(gui: &mut GuiRenderer, scale: f32, y_logical: f32) {
     let (w, _h) = gui.screen;
-    let title = "RUSTASIUM";
-    let s = 4.0 * scale; // 8 px × 4 = 32 px de haut (logo Vanilla : 44 px)
-    let tw = gui.text_width(title, s);
-    let x = ((w - tw) / 2.0).floor();
-    // Or/cuivre assorti à l'icône du projet.
-    gui.draw_text(title, x, top_y, s, [1.0, 0.80, 0.34, 1.0]);
-    let sub = "1.20.1";
-    let ss = 2.0 * scale;
-    let sw = gui.text_width(sub, ss);
+    let text = "RUST EDITION";
+    let s = 2.0 * scale;
+    let tw = gui.text_width(text, s);
     gui.draw_text(
-        sub,
-        ((w - sw) / 2.0).floor(),
-        top_y + 36.0 * scale,
-        ss,
-        WHITE,
+        text,
+        ((w - tw) / 2.0).floor(),
+        y_logical * scale,
+        s,
+        [0.93, 0.91, 0.86, 1.0],
     );
 }
 
