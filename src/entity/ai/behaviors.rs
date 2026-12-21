@@ -1,0 +1,1061 @@
+// entity/ai/behaviors.rs — Fragments de comportements Vanilla (1.20.1)
+// réutilisés par `mob.rs`, purs ou quasi purs (monde + rng en entrée) :
+//
+//   - cibles aléatoires `DefaultRandomPos.getPos` / `getPosAway`
+//     (`DefaultRandomPos.java`) validées par A* (`pathfinding`) ;
+//   - ligne de vue (`Entity.hasLineOfSight`/`Level.clip`) échantillonnée sur
+//     les boîtes de collision d'état, utilisée par l'enderman et le squelette ;
+//   - aggro au regard de l'enderman (`EnderMan.isLookingAtMe`,
+//     EnderMan.java:200-210) et destinations de téléportation
+//     (`EnderMan.teleport` l. 249-295, `LivingEntity.randomTeleport`
+//     l. 3030-3070) ;
+//   - formule de dégâts d'explosion (`Explosion.java:186-198`) ;
+//   - constantes de vitesse/taille par mob (constructeurs des buts) ;
+//   - helpers slime (`Slime.getJumpDelay` l. 149-151, `setSize` l. 1784-1791,
+//     `MagmaCube.java:60-84`).
+//
+// Chaque fonction cite sa source ; les simplifications (échantillonnage de
+// ligne de vue, visibilité d'explosion = 1, verticalité limitée) sont
+// documentées au point d'usage.
+
+use cgmath::{InnerSpace, Point3, Vector3};
+
+use crate::entity::pathfinding::{find_path_budget, Node, MAX_EXPLORED_NODES};
+use crate::entity::registry::MobKind;
+use super::targeting::{TargetClass, TargetPredicate};
+use crate::entity::{rand01, rand_int};
+use crate::physics::collision::{
+    block_collision_boxes_for_state, block_collision_boxes_for_state_at,
+};
+use crate::physics::{Aabb, PlayerPhysics};
+use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER, CHUNK_SIZE_Y};
+use crate::world::world::World;
+
+const TAU: f32 = std::f32::consts::TAU;
+
+// ── Ligne de vue ────────────────────────────────────────────────────────────
+
+/// `Entity.hasLineOfSight` / `Level.clip` (1.20.1) : le segment des yeux
+/// `from`→`to` traverse-t-il une **boîte de collision** de bloc ?
+///
+/// Échantillonnage déterministe tous les `LOS_SAMPLE` blocs (0.1) : les formes
+/// pleines, dalles, escaliers, clôtures et portes fermées bloquent la vue ;
+/// l'air, l'eau, l'herbe haute et une porte **ouverte** la laissent passer.
+/// Limite documentée : un rayon qui ne ferait qu'effleurer un coin de boîte
+/// entre deux échantillons peut être considéré comme dégagé (pas de clip
+/// exact `VoxelShape`).
+pub fn has_line_of_sight(world: &World, from: Vector3<f32>, to: Vector3<f32>) -> bool {
+    const LOS_SAMPLE: f32 = 0.1;
+    let delta = to - from;
+    let len = delta.magnitude();
+    if len < 1.0e-4 {
+        return true;
+    }
+    let steps = (len / LOS_SAMPLE).ceil() as i32;
+    for i in 1..steps {
+        let t = i as f32 / steps as f32;
+        let p = from + delta * t;
+        let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            continue;
+        }
+        // Formes **connectées** (barrières, murets, vitres) comme la physique :
+        // un rayon ne traverse pas les bras d'une barrière.
+        for b in block_collision_boxes_for_state_at(world, x, y, z) {
+            let inside = p.x >= x as f32 + b[0]
+                && p.x <= x as f32 + b[3]
+                && p.y >= y as f32 + b[1]
+                && p.y <= y as f32 + b[4]
+                && p.z >= z as f32 + b[2]
+                && p.z <= z as f32 + b[5];
+            if inside {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// ── Cibles aléatoires ───────────────────────────────────────────────────────
+
+/// Point candidat `DefaultRandomPos.getPos(mob, horizontal, vertical)` :
+/// distance horizontale ∈ [min, range], hauteur ∈ ±vertical.
+fn random_candidate(
+    from: Vector3<f32>,
+    rng: &mut u32,
+    range: f32,
+    min_dist: f32,
+    vertical: i32,
+) -> Vector3<f32> {
+    let ang = rand01(rng) * TAU;
+    let dist = min_dist + rand01(rng) * (range - min_dist).max(0.0);
+    let dy = if vertical <= 0 {
+        0.0
+    } else {
+        rand_int(rng, (2 * vertical + 1) as u32) as f32 - vertical as f32
+    };
+    Vector3::new(
+        from.x + ang.cos() * dist,
+        from.y + dy,
+        from.z + ang.sin() * dist,
+    )
+}
+
+/// Cible d'errance/fuite **atteignable** (A*, `pathfinding::find_path_budget`) :
+/// jusqu'à `tries` candidats, rejetés s'ils ne sont pas du bon type de terrain
+/// (`allow_water` : cible dans l'eau pour la nage, hors de l'eau sinon) —
+/// équivalent moteur de `LandRandomPos.getPos` / `BehaviorUtils.getRandomSwimmablePos`.
+pub fn pick_random_target(
+    world: &World,
+    from: Vector3<f32>,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+    range: f32,
+    min_dist: f32,
+    vertical: i32,
+    tries: u32,
+    allow_water: bool,
+) -> Option<Vector3<f32>> {
+    let start = Node::from_pos(from);
+    for _ in 0..tries {
+        let target = random_candidate(from, rng, range, min_dist, vertical);
+        let (bx, by, bz) = (
+            target.x.floor() as i32,
+            target.y.floor() as i32,
+            target.z.floor() as i32,
+        );
+        let feet = world.get_block_world(bx, by, bz);
+        let above = world.get_block_world(bx, by + 1, bz);
+        let below = world.get_block_world(bx, by - 1, bz);
+        if feet == BLOCK_LAVA || above == BLOCK_LAVA || below == BLOCK_LAVA {
+            continue;
+        }
+        let water = feet == BLOCK_WATER || above == BLOCK_WATER;
+        if allow_water != water {
+            continue;
+        }
+        if !allow_water && below == BLOCK_WATER {
+            continue;
+        }
+        if find_path_budget(
+            world,
+            width,
+            height,
+            start,
+            Node::from_pos(target),
+            MAX_EXPLORED_NODES,
+        )
+        .is_some()
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// Cible **à l'opposé** de `away` — `DefaultRandomPos.getPosAway(mob, 16, 7,
+/// away)` + garde d'`AvoidEntityGoal.canUse` (AvoidEntityGoal.java:278-286) :
+/// la cible doit être plus loin de `away` que le mob. `allow_water` choisit le
+/// type de terrain comme [`pick_random_target`] : les poissons/calmars fuient
+/// **dans l'eau** (`SquidFleeGoal`, Squid.java:51-54), les autres à terre.
+pub fn pick_random_target_away(
+    world: &World,
+    from: Vector3<f32>,
+    away: Vector3<f32>,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+    range: f32,
+    vertical: i32,
+    tries: u32,
+    allow_water: bool,
+) -> Option<Vector3<f32>> {
+    let start = Node::from_pos(from);
+    for _ in 0..tries {
+        let target = random_candidate(from, rng, range, 0.0, vertical);
+        // `toAvoid.distanceToSqr(vec3) < toAvoid.distanceToSqr(mob)` → rejet.
+        if (target - away).magnitude2() < (from - away).magnitude2() {
+            continue;
+        }
+        let (bx, by, bz) = (
+            target.x.floor() as i32,
+            target.y.floor() as i32,
+            target.z.floor() as i32,
+        );
+        let feet = world.get_block_world(bx, by, bz);
+        let above = world.get_block_world(bx, by + 1, bz);
+        let below = world.get_block_world(bx, by - 1, bz);
+        if feet == BLOCK_LAVA || above == BLOCK_LAVA || below == BLOCK_LAVA {
+            continue;
+        }
+        let water = feet == BLOCK_WATER || above == BLOCK_WATER;
+        if allow_water != water {
+            continue;
+        }
+        if !allow_water && below == BLOCK_WATER {
+            continue;
+        }
+        if find_path_budget(
+            world,
+            width,
+            height,
+            start,
+            Node::from_pos(target),
+            MAX_EXPLORED_NODES,
+        )
+        .is_some()
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+// ── Enderman : regard + téléportation ───────────────────────────────────────
+
+/// `EnderMan.isLookingAtMe(Player)` (EnderMan.java:200-210) : le vecteur de
+/// regard du joueur pointe vers les yeux de l'enderman (`dot > 1 - 0.025/d`)
+/// **et** la ligne de vue est dégagée (`player.hasLineOfSight`, l. 210, porté
+/// par [`has_line_of_sight`]). La casquette de citrouille (l. 201-204) n'est
+/// pas modélisée — documenté.
+pub fn is_looking_at(world: &World, eye: Vector3<f32>, player: &PlayerPhysics) -> bool {
+    let view = player.camera.forward_vector();
+    let pe = player.eye_position();
+    let to = Vector3::new(eye.x - pe.x, eye.y - pe.y, eye.z - pe.z);
+    let d = to.magnitude();
+    if d < 1.0e-4 {
+        return true;
+    }
+    view.dot(to / d) > 1.0 - 0.025 / d
+        && has_line_of_sight(world, Vector3::new(pe.x, pe.y, pe.z), eye)
+}
+
+/// Destination valide d'une téléportation : scan vers le bas jusqu'au premier
+/// bloc qui bloque le mouvement (`EnderMan.teleport`, EnderMan.java:270-283),
+/// puis AABB libre de collision et sans liquide
+/// (`LivingEntity.randomTeleport`, LivingEntity.java:3030-3070).
+/// Renvoie la hauteur des pieds, ou `None` si la destination est invalide.
+fn valid_teleport(world: &World, x: f32, y: f32, z: f32, width: f32, height: f32) -> Option<f32> {
+    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+    let mut by = y.floor() as i32;
+    while by > 1 && block_collision_boxes_for_state(world.get_state_world(bx, by, bz)).is_empty() {
+        by -= 1;
+    }
+    if by <= 1 || by >= CHUNK_SIZE_Y as i32 - 1 {
+        return None;
+    }
+    if block_collision_boxes_for_state(world.get_state_world(bx, by, bz)).is_empty() {
+        return None; // pas de sol sous la colonne
+    }
+    if world.get_block_world(bx, by, bz) == BLOCK_WATER {
+        return None; // `blockstate.getFluidState().is(WATER)` (l. 279)
+    }
+    let feet = by as f32 + 1.0;
+    let aabb = Aabb::new(Point3::new(x, feet, z), width, height);
+    if aabb_blocked(world, &aabb) {
+        return None;
+    }
+    // `!level.containsAnyLiquid(this.getBoundingBox())` (l. 3056).
+    let mid = (feet + height * 0.5).floor() as i32;
+    if world.get_block_world(bx, feet.floor() as i32, bz) == BLOCK_WATER
+        || world.get_block_world(bx, mid, bz) == BLOCK_WATER
+    {
+        return None;
+    }
+    Some(feet)
+}
+
+/// L'AABB touche-t-elle une boîte de collision de bloc ? (duplicata local de
+/// `pathfinding::aabb_blocked`, privé).
+fn aabb_blocked(world: &World, aabb: &Aabb) -> bool {
+    let min_x = (aabb.min.x - 1.0e-4).floor() as i32;
+    let max_x = (aabb.max.x + 1.0e-4).floor() as i32;
+    let min_y = (aabb.min.y - 1.0e-4).floor() as i32;
+    let max_y = (aabb.max.y + 1.0e-4).floor() as i32;
+    let min_z = (aabb.min.z - 1.0e-4).floor() as i32;
+    let max_z = (aabb.max.z + 1.0e-4).floor() as i32;
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                for b in block_collision_boxes_for_state(world.get_state_world(x, y, z)) {
+                    let block_aabb = Aabb {
+                        min: Point3::new(x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]),
+                        max: Point3::new(x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]),
+                    };
+                    if aabb.intersects(&block_aabb) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `EnderMan.teleport()` (EnderMan.java:249-258) : destination aléatoire à
+/// ±32 blocs en X/Z et ±32 en Y (`(rand-0.5)*64`, `randInt(64)-32`).
+pub fn random_teleport_destination(
+    world: &World,
+    from: Vector3<f32>,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
+    let x = from.x + (rand01(rng) - 0.5) * 64.0;
+    let y = from.y + (rand_int(rng, 64) as f32 - 32.0);
+    let z = from.z + (rand01(rng) - 0.5) * 64.0;
+    valid_teleport(world, x, y, z, width, height).map(|feet| Vector3::new(x, feet, z))
+}
+
+/// `ChorusFruitItem.finishUsingItem` : 16 tentatives de téléportation
+/// aléatoire (`LivingEntity.randomTeleport(x, y, z, true)`), ±8 en X/Z et
+/// ±8 en Y autour de la position, Y borné au monde, destination sur un sol
+/// solide sans collision ni liquide. Retourne les pieds de la destination.
+pub fn chorus_destination(
+    world: &World,
+    from: Vector3<f32>,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
+    let min_y = world.dimension.min_y();
+    let max_y = min_y + crate::world::chunk::CHUNK_SIZE_Y as i32 - 1;
+    for _ in 0..16 {
+        let x = from.x + (rand01(rng) - 0.5) * 16.0;
+        let y = (from.y + (rand_int(rng, 16) as f32 - 8.0))
+            .clamp(min_y as f32, max_y as f32);
+        let z = from.z + (rand01(rng) - 0.5) * 16.0;
+        if let Some(feet) = valid_teleport(
+            world,
+            x,
+            y,
+            z,
+            crate::physics::PLAYER_WIDTH,
+            crate::physics::PLAYER_HEIGHT,
+        ) {
+            return Some(Vector3::new(x, feet, z));
+        }
+    }
+    None
+}
+
+/// `EnderMan.teleportTowards(Entity)` (EnderMan.java:260-268) : 16 blocs vers
+/// la cible, ±4 en X/Z et ±8 en Y autour de ce point.
+pub fn teleport_towards_destination(
+    world: &World,
+    from: Vector3<f32>,
+    target: Vector3<f32>,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+) -> Option<Vector3<f32>> {
+    let mut dir = from - target;
+    let len = dir.magnitude();
+    if len < 1.0e-4 {
+        return None;
+    }
+    dir /= len;
+    let x = from.x + (rand01(rng) - 0.5) * 8.0 - dir.x * 16.0;
+    let y = from.y + (rand_int(rng, 16) as f32 - 8.0) - dir.y * 16.0;
+    let z = from.z + (rand01(rng) - 0.5) * 8.0 - dir.z * 16.0;
+    valid_teleport(world, x, y, z, width, height).map(|feet| Vector3::new(x, feet, z))
+}
+
+// ── Explosion du creeper ────────────────────────────────────────────────────
+
+/// Dégâts d'explosion sur le joueur — `Explosion.java:186-198` :
+/// `d12 = dist / (2·r)`, `d10 = (1 − d12) × visibilité`, dégâts =
+/// `(int)((d10² + d10)/2 × 7 × 2r + 1)`. La visibilité (`getSeenPercent`,
+/// l. 90) vaut 1 ici : pas d'occlusion de bloc modélisée — documenté.
+pub fn explosion_damage(center: Vector3<f32>, player: &PlayerPhysics, radius: f32) -> f32 {
+    let dist = Vector3::new(
+        player.position.x - center.x,
+        player.position.y - center.y,
+        player.position.z - center.z,
+    )
+    .magnitude();
+    let f2 = radius * 2.0;
+    let d12 = dist / f2;
+    if d12 > 1.0 {
+        return 0.0;
+    }
+    let d10 = 1.0 - d12;
+    let raw = (d10 * d10 + d10) / 2.0 * 7.0 * f2 + 1.0;
+    (raw as i32) as f32 // `(int)` Java : troncature vers zéro.
+}
+
+// ── Slime / MagmaCube ───────────────────────────────────────────────────────
+
+/// `Slime.getJumpDelay()` (Slime.java:149-151) : `rand(20) + 10` ; divisé par
+/// 3 en attaque (`SlimeMoveControl`, l. 458-463) ; × 4 pour le magma cube
+/// (`MagmaCube.getJumpDelay`, MagmaCube.java:60-62).
+pub fn slime_jump_delay(rng: &mut u32, magma: bool, aggressive: bool) -> i32 {
+    let base = rand_int(rng, 20) as i32 + 10;
+    let base = if aggressive { base / 3 } else { base };
+    if magma {
+        base * 4
+    } else {
+        base
+    }
+}
+
+/// `LivingEntity.getJumpPower()` (LivingEntity.java:1941-1943) : 0.42 ;
+/// `MagmaCube.jumpFromGround` (MagmaCube.java:64-68) ajoute `taille × 0.1`.
+pub fn slime_jump_power(magma: bool, size: i32) -> f32 {
+    let base = 0.42;
+    if magma {
+        base + size as f32 * 0.1
+    } else {
+        base
+    }
+}
+
+/// `Slime.setSize` (Slime.java:1784-1791) : `MOVEMENT_SPEED = 0.2 + 0.1·taille`.
+pub fn slime_speed(size: i32) -> f32 {
+    0.2 + 0.1 * size as f32
+}
+
+/// `Slime.setSize` (Slime.java:1784-1791) : `ATTACK_DAMAGE = taille` ;
+/// `MagmaCube.getAttackDamage` (MagmaCube.java:82-84) : +2.
+pub fn slime_attack_damage(magma: bool, size: i32) -> f32 {
+    let dmg = size as f32;
+    if magma {
+        dmg + 2.0
+    } else {
+        dmg
+    }
+}
+
+/// `Slime.getDimensions` (Slime.java:200-202) : dimensions × `0.255·taille`
+/// (appliqué aux dimensions `EntityType` du registre, 2.04).
+pub fn slime_scale(size: i32) -> f32 {
+    0.255 * size as f32
+}
+
+// ── Vitesses et portées par mob (constructeurs des buts) ────────────────────
+
+/// Multiplicateur de vitesse de `PanicGoal` (constructeurs, cf. commentaires).
+pub fn panic_speed(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Cow | MobKind::Mooshroom => 2.0, // Cow.java:40
+        MobKind::Chicken => 1.4,                  // Chicken.java:55
+        MobKind::Sheep => 1.25,                   // Sheep.java:110
+        MobKind::Pig => 1.25,                     // Pig.java:61
+        MobKind::Rabbit => 2.2,                   // Rabbit.java:94 (RabbitPanicGoal)
+        MobKind::Strider => 1.65,                 // Strider.java:150
+        MobKind::TraderLlama => 2.0,              // TraderLlama.java:55
+        MobKind::Llama => 1.2,                    // Llama.java:118
+        MobKind::Horse | MobKind::Donkey | MobKind::Mule => 1.2, // AbstractHorse.java:147
+        MobKind::SkeletonHorse | MobKind::ZombieHorse => 1.2, // AbstractHorse.java:147
+        MobKind::Fox => 2.2,                      // Fox.java:341 (FoxPanicGoal)
+        MobKind::Panda => 2.0,                    // Panda.java:578
+        MobKind::Turtle => 1.2,                   // Turtle.java:946 (TurtlePanicGoal)
+        MobKind::PolarBear => 2.0,                // PolarBear.java:322 (PolarBearPanicGoal)
+        MobKind::WanderingTrader => 0.5,          // WanderingTrader.java:73
+        MobKind::Parrot => 1.25,                  // Parrot.java:618
+        MobKind::Cat => 1.5,                      // Cat.java:101
+        MobKind::Wolf => 1.5,                     // Wolf.java:100 (WolfPanicGoal)
+        _ => 1.2,                                 // AbstractHorse.java:147 (défaut)
+    }
+}
+
+/// Multiplicateur de `FollowParentGoal` (constructeurs).
+pub fn follow_parent_speed(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Cow | MobKind::Mooshroom => 1.25, // Cow.java:253
+        MobKind::Chicken => 1.1,                   // Chicken.java:212
+        MobKind::Pig => 1.1,                       // Pig.java:664
+        MobKind::Sheep => 1.1,                     // Sheep.java:828
+        MobKind::Strider => 1.0,                   // Strider.java:1851
+        MobKind::Llama | MobKind::TraderLlama => 1.0, // Llama.java:420
+        MobKind::Horse | MobKind::Donkey | MobKind::Mule => 1.0, // AbstractHorse.java:375
+        MobKind::SkeletonHorse | MobKind::ZombieHorse => 1.0,
+        MobKind::Fox => 1.25,       // Fox.java:357
+        MobKind::Panda => 1.25,     // Panda.java:591
+        MobKind::PolarBear => 1.25, // PolarBear.java:704
+        MobKind::Bee => 1.25,       // Bee.java:91
+        _ => 1.0,
+    }
+}
+
+/// `(marche, sprint)` d'`AvoidEntityGoal` (constructeurs) : la vitesse sprint
+/// s'applique quand l'entité évitée est à moins de 7 blocs
+/// (AvoidEntityGoal.java:302-308).
+pub fn avoid_speeds(kind: MobKind) -> (f32, f32) {
+    match kind {
+        // AbstractFish.java:88 — aussi Tadpole (extends AbstractFish).
+        MobKind::Cod
+        | MobKind::Salmon
+        | MobKind::TropicalFish
+        | MobKind::Pufferfish
+        | MobKind::Tadpole => (1.6, 1.4),
+        // SquidFleeGoal : `setWantedPosition(..., 3.0)` (Squid.java:51-54).
+        MobKind::Squid | MobKind::GlowSquid => (3.0, 3.0),
+        MobKind::Rabbit => (2.2, 2.2),  // Rabbit.java:787-789
+        MobKind::Fox => (1.6, 1.4),     // Fox.java:343
+        MobKind::Panda => (2.0, 2.0),   // Panda.java:582
+        MobKind::Evoker => (0.6, 1.0),  // Evoker.java:1356
+        MobKind::Ocelot => (0.8, 1.33), // Ocelot.java:92-105 (AvoidEntityGoal<Player>)
+        _ => (1.0, 1.0),
+    }
+}
+
+/// Portée d'activation d'`AvoidEntityGoal` (constructeurs).
+pub fn avoid_range(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Fox => 16.0,    // Fox.java:343
+        MobKind::Ocelot => 16.0, // Ocelot.java:92-105 (AvoidEntityGoal<Player>)
+        _ => 8.0, // AbstractFish.java:88, Rabbit.java:787, Panda.java:582, Evoker.java:1356
+    }
+}
+
+/// Spécification d'un `AvoidEntityGoal<T>` : classe cible, portée de
+/// recherche (AABB `inflate(maxDist, 3, maxDist)`), prédicat et vitesses
+/// marche/sprint.
+///
+/// Écarts documentés : conditions `isWorried()/canPerformAction()` du panda,
+/// confiance/`isDefending()` du renard, `getStrength()` du lama face au loup
+/// et `canScare` ne sont pas modélisées ; la fuite utilise les vitesses
+/// déclarées ici et la cible active la plus proche par `TargetingConditions`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvoidSpec {
+    pub class: TargetClass,
+    pub range: f32,
+    pub predicate: TargetPredicate,
+    pub walk_speed: f32,
+    pub sprint_speed: f32,
+}
+
+const fn avoid(
+    class: TargetClass,
+    range: f32,
+    predicate: TargetPredicate,
+    walk_speed: f32,
+    sprint_speed: f32,
+) -> AvoidSpec {
+    AvoidSpec {
+        class,
+        range,
+        predicate,
+        walk_speed,
+        sprint_speed,
+    }
+}
+
+const AVOID_FISH: &[AvoidSpec] = &[avoid(
+    TargetClass::Player,
+    8.0,
+    TargetPredicate::Any,
+    1.6,
+    1.4,
+)];
+
+/// Rabbit.java:99-101 : joueur 8, loup 10, monstre 4 (vitesses 2.2/2.2) ;
+/// désactivé pour le lapin tueur (variante EVIL).
+const AVOID_RABBIT: &[AvoidSpec] = &[
+    avoid(TargetClass::Player, 8.0, TargetPredicate::Any, 2.2, 2.2),
+    avoid(TargetClass::Wolf, 10.0, TargetPredicate::Any, 2.2, 2.2),
+    avoid(TargetClass::Monster, 4.0, TargetPredicate::Any, 2.2, 2.2),
+];
+
+/// Fox.java:161-168 : joueur 16, loup non apprivoisé 8, ours polaire 8.
+const AVOID_FOX: &[AvoidSpec] = &[
+    avoid(TargetClass::Player, 16.0, TargetPredicate::Any, 1.6, 1.4),
+    avoid(
+        TargetClass::Wolf,
+        8.0,
+        TargetPredicate::UntamedWolf,
+        1.6,
+        1.4,
+    ),
+    avoid(TargetClass::Polarbear, 8.0, TargetPredicate::Any, 1.6, 1.4),
+];
+
+/// Panda.java:263-264 : joueur 8, monstre 4 (2.0/2.0) ; condition
+/// `isWorried() && canPerformAction()` non modélisée (écart documenté).
+const AVOID_PANDA: &[AvoidSpec] = &[
+    avoid(TargetClass::Player, 8.0, TargetPredicate::Any, 2.0, 2.0),
+    avoid(TargetClass::Monster, 4.0, TargetPredicate::Any, 2.0, 2.0),
+];
+
+/// Ocelot : joueur 16 (0.8/1.33), désactivé si `trusting`.
+const AVOID_OCELOT: &[AvoidSpec] = &[avoid(
+    TargetClass::Player,
+    16.0,
+    TargetPredicate::Any,
+    0.8,
+    1.33,
+)];
+
+/// Evoker.java:54 : joueur 8 (0.6/1.0).
+const AVOID_EVOKER: &[AvoidSpec] = &[avoid(
+    TargetClass::Player,
+    8.0,
+    TargetPredicate::Any,
+    0.6,
+    1.0,
+)];
+
+/// Wolf.java:103 : lama 24 (1.5/1.5), loups non apprivoisés seulement.
+const AVOID_WOLF: &[AvoidSpec] = &[avoid(
+    TargetClass::Llama,
+    24.0,
+    TargetPredicate::Any,
+    1.5,
+    1.5,
+)];
+
+/// Creeper.java:60-61 : ocelot 6, chat 6 (1.0/1.2).
+const AVOID_CREEPER: &[AvoidSpec] = &[
+    avoid(TargetClass::Ocelot, 6.0, TargetPredicate::Any, 1.0, 1.2),
+    avoid(TargetClass::Cat, 6.0, TargetPredicate::Any, 1.0, 1.2),
+];
+
+/// AbstractSkeleton.java:70 : loup 6 (1.0/1.2).
+const AVOID_SKELETON: &[AvoidSpec] = &[avoid(
+    TargetClass::Wolf,
+    6.0,
+    TargetPredicate::Any,
+    1.0,
+    1.2,
+)];
+
+/// WanderingTrader.java:66-72 : zombi 8, évocateur 12, vindicateur 8, vex 8,
+/// pilleur 15, illusionniste 12, zoglin 10 (0.5/0.5).
+const AVOID_WANDERING_TRADER: &[AvoidSpec] = &[
+    avoid(TargetClass::Zombie, 8.0, TargetPredicate::Any, 0.5, 0.5),
+    avoid(TargetClass::Evoker, 12.0, TargetPredicate::Any, 0.5, 0.5),
+    avoid(TargetClass::Vindicator, 8.0, TargetPredicate::Any, 0.5, 0.5),
+    avoid(TargetClass::Vex, 8.0, TargetPredicate::Any, 0.5, 0.5),
+    avoid(TargetClass::Pillager, 15.0, TargetPredicate::Any, 0.5, 0.5),
+    avoid(TargetClass::Illusioner, 12.0, TargetPredicate::Any, 0.5, 0.5),
+    avoid(TargetClass::Zoglin, 10.0, TargetPredicate::Any, 0.5, 0.5),
+];
+
+/// SquidFleeGoal : joueur 8, vitesse 3.0 (cible aquatique).
+const AVOID_SQUID: &[AvoidSpec] = &[avoid(
+    TargetClass::Player,
+    8.0,
+    TargetPredicate::Any,
+    3.0,
+    3.0,
+)];
+
+/// Liste ordonnée des `AvoidEntityGoal` enregistrés par l'espèce
+/// (`registerGoals()` Java) : le premier qui trouve une cible gagne (même
+/// priorité/drapeau `MOVE`).
+pub fn avoid_specs(kind: MobKind) -> &'static [AvoidSpec] {
+    match kind {
+        MobKind::Cod
+        | MobKind::Salmon
+        | MobKind::TropicalFish
+        | MobKind::Pufferfish
+        | MobKind::Tadpole => AVOID_FISH,
+        MobKind::Rabbit => AVOID_RABBIT,
+        MobKind::Fox => AVOID_FOX,
+        MobKind::Panda => AVOID_PANDA,
+        MobKind::Ocelot => AVOID_OCELOT,
+        MobKind::Evoker => AVOID_EVOKER,
+        MobKind::Wolf => AVOID_WOLF,
+        MobKind::Creeper => AVOID_CREEPER,
+        MobKind::Skeleton | MobKind::Stray | MobKind::WitherSkeleton => AVOID_SKELETON,
+        MobKind::WanderingTrader => AVOID_WANDERING_TRADER,
+        MobKind::Squid | MobKind::GlowSquid => AVOID_SQUID,
+        _ => &[],
+    }
+}
+
+/// Vitesses `(marche, sprint)` de la spécification d'évitement.
+pub fn avoid_speeds_for(_kind: MobKind, spec: AvoidSpec) -> (f32, f32) {
+    (spec.walk_speed, spec.sprint_speed)
+}
+
+/// Vitesse verticale initiale de `LeapAtTargetGoal` (`yd` du constructeur).
+pub fn leap_velocity(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Cat | MobKind::Ocelot => 0.3, // Cat.java:176, Ocelot.java:539
+        _ => 0.4,                              // Spider.java:1805, Wolf.java:991, Fox.java:360
+    }
+}
+
+/// Multiplicateur de `TemptGoal` (constructeurs ; le blé est le seul item du
+/// moteur, cf. `breeding`).
+pub fn tempt_speed(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Cow | MobKind::Mooshroom => 1.25, // Cow.java:252
+        MobKind::Sheep => 1.1,                     // Sheep.java:827
+        MobKind::Chicken => 1.0,                   // Chicken.java:211
+        MobKind::Pig => 1.2,                       // Pig.java:662
+        MobKind::Rabbit => 1.0,                    // Rabbit.java:786
+        MobKind::Cat | MobKind::Ocelot => 0.6,     // Cat.java:167, Ocelot.java:536
+        MobKind::Bee => 1.25,                      // Bee.java:88
+        MobKind::Turtle => 1.1,                    // Turtle.java:949
+        MobKind::Strider => 1.4,                   // Strider.java:1848
+        MobKind::Llama | MobKind::TraderLlama => 1.25, // Llama.java:419
+        MobKind::Horse | MobKind::Donkey | MobKind::Mule => 1.25, // AbstractHorse.java:388
+        MobKind::Panda => 1.0,                     // Panda.java:581
+        _ => 1.25,                                 // défaut moteur (P5c)
+    }
+}
+
+/// Multiplicateur de `BreedGoal` (constructeurs) / `AnimalMakeLove` (Brain).
+pub fn breed_speed(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Cat | MobKind::Ocelot | MobKind::Rabbit => 0.8, // Cat.java:178, Ocelot.java:541, Rabbit.java:785
+        // `HoglinAi.java:73` : `new AnimalMakeLove(EntityType.HOGLIN, 0.6F)`.
+        MobKind::Hoglin => 0.6,
+        _ => 1.0, // Cow.java:251, Chicken.java:210, Pig.java:661, Sheep.java:826, Wolf.java:994, Fox.java:342, Panda.java:579, Bee.java:87, Turtle.java:947, Strider.java:1847, Llama.java:418, AbstractHorse.java:374
+    }
+}
+
+/// Portée de poursuite `FOLLOW_RANGE` (`Mob.createMobAttributes`,
+/// Mob.java:1072 : 16 par défaut) — utilisée pour l'acquisition de cible.
+pub fn follow_range(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Enderman => 64.0, // EnderMan.java:109
+        MobKind::Blaze => 48.0,    // Blaze.java:1199
+        MobKind::Zombie
+        | MobKind::Husk
+        | MobKind::Drowned
+        | MobKind::ZombieVillager
+        | MobKind::ZombifiedPiglin => 35.0, // Zombie.java:2068
+        MobKind::Pillager => 32.0, // Pillager.java:1613
+        MobKind::Ravager => 32.0,  // Ravager.java:1664
+        MobKind::PolarBear => 20.0, // PolarBear.java:716
+        MobKind::Vindicator => 12.0, // Vindicator.java:1953
+        MobKind::Evoker => 12.0,   // Evoker.java:1370
+        _ => 16.0,
+    }
+}
+
+/// Portée de `LookAtPlayerGoal` (constructeurs ; 8.0 par défaut).
+pub fn look_at_player_range(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Fox => 24.0,                                     // Fox.java:363
+        MobKind::Pillager => 15.0,                                // Pillager.java:1604
+        MobKind::Cat | MobKind::Ocelot | MobKind::Rabbit => 10.0, // Cat.java:180, Ocelot.java:543, Rabbit.java:792
+        MobKind::Evoker | MobKind::Vindicator => 3.0, // Evoker.java:1361, Vindicator.java:1939
+        MobKind::Cow
+        | MobKind::Mooshroom
+        | MobKind::Chicken
+        | MobKind::Pig
+        | MobKind::Sheep
+        | MobKind::Horse
+        | MobKind::Donkey
+        | MobKind::Mule
+        | MobKind::SkeletonHorse
+        | MobKind::ZombieHorse
+        | MobKind::Llama
+        | MobKind::TraderLlama
+        | MobKind::PolarBear
+        | MobKind::SnowGolem
+        | MobKind::IronGolem
+        | MobKind::Dolphin
+        | MobKind::Ravager => 6.0,
+        _ => 8.0, // Blaze.java:1192, Spider.java:1808, Zombie.java:2051, Guardian.java:1440…
+    }
+}
+
+/// Probabilité par tick de sélecteur de `LookAtPlayerGoal`
+/// (`LookAtPlayerGoal.DEFAULT_PROBABILITY = 0.02F`, LookAtPlayerGoal.java:20) ;
+/// surchargée à `1.0F` par `Pillager` (Pillager.java:71), `Vex`
+/// (Vex.java:94), `Vindicator` (Vindicator.java:74), `Evoker`
+/// (Evoker.java:59) et `Illusioner` (Illusioner.java:69).
+pub fn look_at_player_probability(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Pillager
+        | MobKind::Vex
+        | MobKind::Vindicator
+        | MobKind::Evoker
+        | MobKind::Illusioner => 1.0,
+        _ => 0.02,
+    }
+}
+
+/// Vitesse absolue de nage (blocs/tick) : `FishSwimGoal` =
+/// `RandomSwimmingGoal(1.0)` (AbstractFish.java:190) ; le calmar applique un
+/// vecteur `(cos×0.2, −0.1..0.1, sin×0.2)` (Squid.java:287-290) → 0.2.
+pub fn swim_speed(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Squid | MobKind::GlowSquid => 0.2,
+        _ => kind.speed(),
+    }
+}
+
+/// Intervalle de re-choix de cible de nage (ticks) : poissons 40
+/// (AbstractFish.java:190), dauphin 10 (Dolphin.java:294), calmar 50
+/// (Squid.java:286).
+pub fn swim_interval(kind: MobKind) -> i32 {
+    match kind {
+        MobKind::Squid | MobKind::GlowSquid => 50,
+        MobKind::Dolphin => 10,
+        _ => 40,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::{BLOCK_AIR, BLOCK_OAK_DOOR, BLOCK_STONE};
+
+    /// Sol de pierre à y=299 sur 32×32 (4 chunks), au-dessus du terrain généré.
+    fn flat_world() -> World {
+        let mut world = World::with_seed(21);
+        for cx in 0..=1 {
+            for cz in 0..=1 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        for x in 0..32 {
+            for z in 0..32 {
+                world.set_block_world(x, 299, z, BLOCK_STONE);
+                for y in 300..=305 {
+                    world.set_block_world(x, y, z, BLOCK_AIR);
+                }
+            }
+        }
+        world
+    }
+
+    /// `EnderMan.isLookingAtMe` : le joueur qui pointe ses yeux vers les yeux
+    /// de l'enderman est détecté, un regard à côté non (EnderMan.java:200-210).
+    #[test]
+    fn regard_vers_les_yeux() {
+        let world = flat_world();
+        let mob_eye = Vector3::new(8.5, 302.465, 8.5);
+        let mut player = PlayerPhysics::new(Point3::new(14.5, 300.0, 8.5));
+        // Regarde vers l'ouest (−X) et précisément vers les yeux (2.9 de haut).
+        let pe = Vector3::new(
+            player.position.x,
+            player.position.y + crate::physics::PLAYER_EYE_HEIGHT,
+            player.position.z,
+        );
+        let dy = mob_eye.y - pe.y;
+        let dxz = ((mob_eye.x - pe.x).powi(2) + (mob_eye.z - pe.z).powi(2)).sqrt();
+        player.camera.yaw = 180.0;
+        player.camera.pitch = -dy.atan2(dxz).to_degrees();
+        assert!(
+            is_looking_at(&world, mob_eye, &player),
+            "regard dans l'axe des yeux"
+        );
+        player.camera.yaw = 0.0; // regarde à l'opposé
+        assert!(!is_looking_at(&world, mob_eye, &player));
+        // Distance : le seuil `1 - 0.025/d` tolère le bruit près des yeux.
+        player.camera.pitch = 0.0;
+        let near_eye = Vector3::new(14.5 + 0.05, 301.62, 8.5);
+        assert!(is_looking_at(&world, near_eye, &player));
+    }
+
+    /// `has_line_of_sight` : un mur plein coupe la vue, une porte ouverte ou
+    /// l'air la laisse passer (`Level.clip`/`Entity.hasLineOfSight`).
+    #[test]
+    fn ligne_de_vue_bloquee_par_un_mur() {
+        let mut world = flat_world();
+        let eye = |x: f32, z: f32| Vector3::new(x, 301.6, z);
+        let from = eye(2.5, 8.5);
+        let to = eye(14.5, 8.5);
+        assert!(has_line_of_sight(&world, from, to), "ciel dégagé");
+
+        for y in 300..=302 {
+            for z in 0..16 {
+                world.set_block_world(8, y, z, BLOCK_STONE);
+            }
+        }
+        assert!(!has_line_of_sight(&world, from, to), "mur plein devant");
+
+        // Au-dessus du mur (3 blocs de haut, yeux à 301.6) : la vue passe.
+        let above = Vector3::new(2.5, 303.6, 8.5);
+        let above_to = Vector3::new(14.5, 303.6, 8.5);
+        assert!(has_line_of_sight(&world, above, above_to));
+
+        // Porte fermée : opaque ; ouverte : transparente.
+        let mut door_world = flat_world();
+        let door = crate::world::block::state_with(
+            BLOCK_OAK_DOOR,
+            &[("half", "lower"), ("facing", "east"), ("open", "false")],
+        )
+        .unwrap();
+        let door_upper = crate::world::block::state_with(
+            BLOCK_OAK_DOOR,
+            &[("half", "upper"), ("facing", "east"), ("open", "false")],
+        )
+        .unwrap();
+        door_world.set_state_world(8, 300, 8, door);
+        door_world.set_state_world(8, 301, 8, door_upper);
+        let door_from = Vector3::new(6.5, 301.5, 8.5);
+        let door_to = Vector3::new(10.5, 301.5, 8.5);
+        assert!(!has_line_of_sight(&door_world, door_from, door_to));
+        let open = crate::world::block::state_with_over(door, &[("open", "true")]).unwrap();
+        let open_upper =
+            crate::world::block::state_with_over(door_upper, &[("open", "true")]).unwrap();
+        door_world.set_state_world(8, 300, 8, open);
+        door_world.set_state_world(8, 301, 8, open_upper);
+        assert!(has_line_of_sight(&door_world, door_from, door_to));
+    }
+
+    /// `random_teleport_destination` : ±32 blocs, atterrit sur un sol valide
+    /// (EnderMan.java:249-258, LivingEntity.java:3030-3070).
+    #[test]
+    fn teleportation_aleatoire_32_blocs() {
+        let world = flat_world();
+        let from = Vector3::new(16.0, 300.0, 16.0);
+        let mut rng = 0xC0FFEEu32;
+        let mut landed = 0;
+        for _ in 0..64 {
+            if let Some(dest) = random_teleport_destination(&world, from, 0.6, 2.9, &mut rng) {
+                landed += 1;
+                assert!((dest.x - from.x).abs() <= 32.0 + 1.0, "x={}", dest.x);
+                assert!((dest.z - from.z).abs() <= 32.0 + 1.0, "z={}", dest.z);
+                // Le scan vers le bas pose les pieds sur le sol de pierre (299).
+                assert!((dest.y - 300.0).abs() < 1e-3, "y={}", dest.y);
+            }
+        }
+        assert!(landed > 0, "au moins une destination valide attendue");
+    }
+
+    /// `teleport_towards_destination` : se rapproche de la cible de ~16 blocs.
+    #[test]
+    fn teleportation_vers_la_cible() {
+        let world = flat_world();
+        let from = Vector3::new(2.0, 300.0, 2.0);
+        let target = Vector3::new(26.0, 300.0, 2.0);
+        let mut rng = 0xABCDu32;
+        let mut moved_closer = false;
+        for _ in 0..32 {
+            if let Some(dest) =
+                teleport_towards_destination(&world, from, target, 0.6, 2.9, &mut rng)
+            {
+                let before = (from - target).magnitude();
+                let after = (dest - target).magnitude();
+                assert!(after < before, "doit se rapprocher : {before} → {after}");
+                moved_closer = true;
+            }
+        }
+        assert!(moved_closer);
+    }
+
+    /// Formule d'explosion (Explosion.java:186-198) : décroît avec la
+    /// distance, nulle au-delà de `2 × rayon`, tronquée (cast `(int)`).
+    #[test]
+    fn degats_explosion_formule_vanilla() {
+        let center = Vector3::new(0.0, 300.0, 0.0);
+        let player = PlayerPhysics::new(Point3::new(0.0, 300.0, 0.0));
+        let point_blank = explosion_damage(center, &player, 3.0);
+        // d10 = 1 → (1+1)/2 × 7 × 6 + 1 = 43.
+        assert!((point_blank - 43.0).abs() < 1e-3, "{point_blank}");
+        let player_mid = PlayerPhysics::new(Point3::new(1.5, 300.0, 0.0));
+        // d12 = 1.5/6 = 0.25, d10 = 0.75 → (0.5625+0.75)/2×42+1 = 28.58 → 28.
+        assert_eq!(explosion_damage(center, &player_mid, 3.0), 28.0);
+        let player_far = PlayerPhysics::new(Point3::new(6.0, 300.0, 0.0));
+        // d12 = 1.0 → `d12 <= 1` (Java) : 1 dégât à la limite exacte du rayon.
+        assert_eq!(explosion_damage(center, &player_far, 3.0), 1.0);
+        let player_out = PlayerPhysics::new(Point3::new(6.1, 300.0, 0.0));
+        assert_eq!(explosion_damage(center, &player_out, 3.0), 0.0);
+    }
+
+    /// Helpers slime : formules de `Slime.setSize` / `getJumpDelay` et
+    /// `MagmaCube`.
+    #[test]
+    fn helpers_slime() {
+        assert_eq!(slime_speed(4), 0.6); // 0.2 + 0.4 (Slime.java:1785)
+        assert_eq!(slime_speed(1), 0.3);
+        assert_eq!(slime_attack_damage(false, 4), 4.0); // taille (Slime.java:1786)
+        assert_eq!(slime_attack_damage(true, 4), 6.0); // +2 (MagmaCube.java:82-84)
+        assert!((slime_scale(4) - 1.02).abs() < 1e-6); // 0.255 × 4 (Slime.java:200-202)
+        assert!((slime_jump_power(false, 4) - 0.42).abs() < 1e-6); // LivingEntity.java:1942
+        assert!((slime_jump_power(true, 4) - 0.82).abs() < 1e-6); // + 0.4 (MagmaCube.java:64-68)
+        let mut rng = 7u32;
+        for _ in 0..64 {
+            let d = slime_jump_delay(&mut rng, false, false);
+            assert!((10..=29).contains(&d), "{d}"); // rand(20)+10
+            let dm = slime_jump_delay(&mut rng, true, true);
+            assert!(dm >= 12 && dm <= 116, "{dm}"); // (rand(20)+10)/3 × 4
+        }
+    }
+
+    /// Cible aléatoire atteignable : terrain sec pour l'errance, cible dans
+    /// l'eau pour la nage.
+    #[test]
+    fn cibles_aleatoires_par_type_de_terrain() {
+        let mut world = flat_world();
+        // Piscine de 3 blocs de profondeur à l'est.
+        for x in 18..28 {
+            for z in 12..20 {
+                for y in 296..=299 {
+                    world.set_block_world(x, y, z, BLOCK_WATER);
+                }
+            }
+        }
+        let from = Vector3::new(8.5, 300.0, 8.5);
+        let mut rng = 42u32;
+        let land = pick_random_target(&world, from, 0.9, 1.4, &mut rng, 10.0, 4.0, 0, 8, false);
+        assert!(land.is_some(), "cible terrestre attendue");
+        let land = land.unwrap();
+        assert_ne!(
+            world.get_block_world(
+                land.x.floor() as i32,
+                land.y.floor() as i32,
+                land.z.floor() as i32
+            ),
+            BLOCK_WATER
+        );
+
+        let water = pick_random_target(
+            &world,
+            Vector3::new(20.0, 299.0, 15.0),
+            0.5,
+            0.3,
+            &mut rng,
+            10.0,
+            1.0,
+            0,
+            10,
+            true,
+        );
+        assert!(water.is_some(), "cible aquatique attendue");
+        let water = water.unwrap();
+        let feet = world.get_block_world(
+            water.x.floor() as i32,
+            water.y.floor() as i32,
+            water.z.floor() as i32,
+        );
+        assert_eq!(feet, BLOCK_WATER);
+    }
+
+    /// `pick_random_target_away` : la cible s'éloigne du point évité
+    /// (AvoidEntityGoal.java:278-286).
+    #[test]
+    fn cible_a_l_oppose() {
+        let world = flat_world();
+        let from = Vector3::new(16.5, 300.0, 16.5);
+        let threat = Vector3::new(10.5, 300.0, 16.5);
+        let mut rng = 99u32;
+        let target =
+            pick_random_target_away(&world, from, threat, 0.9, 1.4, &mut rng, 16.0, 7, 10, false);
+        assert!(target.is_some());
+        let target = target.unwrap();
+        assert!(
+            (target - threat).magnitude2() >= (from - threat).magnitude2(),
+            "la cible doit être plus loin de la menace"
+        );
+    }
+
+    /// Vitesses/portées citées : quelques valeurs Vanilla ponctuelles.
+    #[test]
+    fn vitesses_par_mob_vanilla() {
+        assert_eq!(panic_speed(MobKind::Cow), 2.0);
+        assert_eq!(panic_speed(MobKind::WanderingTrader), 0.5);
+        assert_eq!(tempt_speed(MobKind::Cat), 0.6);
+        assert_eq!(follow_range(MobKind::Enderman), 64.0);
+        assert_eq!(follow_range(MobKind::Zombie), 35.0);
+        assert_eq!(look_at_player_range(MobKind::Fox), 24.0);
+        assert_eq!(avoid_speeds(MobKind::Evoker), (0.6, 1.0));
+        assert_eq!(avoid_speeds(MobKind::Squid), (3.0, 3.0));
+        assert_eq!(avoid_speeds(MobKind::Ocelot), (0.8, 1.33));
+        assert_eq!(avoid_range(MobKind::Ocelot), 16.0);
+        assert_eq!(leap_velocity(MobKind::Cat), 0.3);
+        assert_eq!(swim_interval(MobKind::Dolphin), 10);
+        assert_eq!(swim_speed(MobKind::Squid), 0.2);
+        // `HoglinAi.java:73` : `AnimalMakeLove(HOGLIN, 0.6F)`.
+        assert_eq!(breed_speed(MobKind::Hoglin), 0.6);
+    }
+}

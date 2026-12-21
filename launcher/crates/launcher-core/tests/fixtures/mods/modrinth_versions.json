@@ -1,0 +1,91 @@
+[
+  {
+    "id": "root-v2",
+    "project_id": "rootproj",
+    "name": "Root 2.0",
+    "version_number": "2.0",
+    "version_type": "release",
+    "game_versions": ["1.20.1"],
+    "loaders": ["fabric"],
+    "dependencies": [
+      {
+        "version_id": null,
+        "project_id": "dep",
+        "file_name": null,
+        "dependency_type": "required"
+      },
+      {
+        "version_id": null,
+        "project_id": "optionalproj",
+        "file_name": null,
+        "dependency_type": "optional"
+      },
+      {
+        "version_id": null,
+        "project_id": "incompat",
+        "file_name": null,
+        "dependency_type": "incompatible"
+      }
+    ],
+    "files": [
+      {
+        "url": "__BASE__/files/root-2.0.jar",
+        "filename": "root-2.0.jar",
+        "hashes": {
+          "sha1": "0000000000000000000000000000000000000000",
+          "sha512": "__ROOT_SHA__"
+        },
+        "size": __ROOT_SIZE__,
+        "primary": true,
+        "file_type": "required-resource-pack"
+      }
+    ],
+    "date_published": "2024-03-01T00:00:00Z"
+  },
+  {
+    "id": "root-v2-beta",
+    "project_id": "rootproj",
+    "name": "Root 2.1 bêta",
+    "version_number": "2.1-beta",
+    "version_type": "beta",
+    "game_versions": ["1.20.1"],
+    "loaders": ["fabric"],
+    "dependencies": [],
+    "files": [
+      {
+        "url": "__BASE__/files/root-2.1-beta.jar",
+        "filename": "root-2.1-beta.jar",
+        "hashes": {
+          "sha1": "0000000000000000000000000000000000000000",
+          "sha512": "__BETA_SHA__"
+        },
+        "size": 4,
+        "primary": true
+      }
+    ],
+    "date_published": "2024-04-01T00:00:00Z"
+  },
+  {
+    "id": "root-v1",
+    "project_id": "rootproj",
+    "name": "Root 1.0",
+    "version_number": "1.0",
+    "version_type": "release",
+    "game_versions": ["1.20.1"],
+    "loaders": ["fabric"],
+    "dependencies": [],
+    "files": [
+      {
+        "url": "__BASE__/files/root-1.0.jar",
+        "filename": "root-1.0.jar",
+        "hashes": {
+          "sha1": "0000000000000000000000000000000000000000",
+          "sha512": "__ROOT1_SHA__"
+        },
+        "size": 4,
+        "primary": true
+      }
+    ],
+    "date_published": "2024-01-01T00:00:00Z"
+  }
+]

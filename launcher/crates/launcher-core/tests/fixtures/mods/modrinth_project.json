@@ -1,0 +1,12 @@
+{
+  "id": "rootproj",
+  "slug": "root-mod",
+  "title": "Root Mod",
+  "description": "Mod racine de test",
+  "project_type": "mod",
+  "icon_url": null,
+  "categories": ["fabric"],
+  "game_versions": ["1.20.1"],
+  "loaders": ["fabric"],
+  "versions": ["root-v2", "root-v1"]
+}

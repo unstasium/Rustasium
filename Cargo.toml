@@ -1,0 +1,57 @@
+[package]
+name = "minecraft_rs"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+wgpu = "0.20"
+winit = "0.30"
+bytemuck = { version = "1.15", features = ["derive"] }
+tokio = { version = "1.38", features = ["full"] }
+image = "0.25"
+zip = "0.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs = "5.0"
+pollster = "0.3"
+cgmath = "0.18"
+noise = "0.8"
+walkdir = "2.4"
+rodio = { version = "0.17", default-features = false, features = ["vorbis", "wav"] }
+rayon = "1.10"
+# Cache de lumière `light.bin` (zlib, même codec que les régions Anvil).
+flate2 = "1.0"
+
+# Couche de compatibilité des mondes Java (NBT + Anvil), crate local.
+mc-anvil = { path = "tools/mc-anvil" }
+
+# Protocole réseau Minecraft (TCP, paquets VarInt, sérialisation).
+bytes = "1.7"
+tokio-util = { version = "0.7", features = ["codec"] }
+
+[dev-dependencies]
+# Dossiers temporaires uniques par test (source et sortie d'export Java).
+tempfile = "3"
+# Validation des shaders WGSL (même version que wgpu 0.20).
+naga = { version = "0.20", features = ["wgsl-in"] }
+
+# ── Profils d'optimisation ────────────────────────────────────────────────────
+# Release : LTO + un seul codegen-unit (meilleur inlining inter-modules).
+[profile.release]
+opt-level = 3
+debug = 1
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+# Debug : on optimise les dépendances (wgpu/winit/image…) → FPS utilisables en dev
+# tout en gardant la compilation rapide de notre crate.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+
+# ── Outils de compatibilité (crates autonomes, testables sans GPU) ───────────
+[workspace]
+members = ["tools/mc-anvil"]
+resolver = "2"

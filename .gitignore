@@ -1,0 +1,51 @@
+# ── Artefacts de build ────────────────────────────────────────────────────────
+/target/
+/launcher/target/
+/tools/*/target/
+
+# ── Paquets générés ───────────────────────────────────────────────────────────
+/dist/
+
+# ── Données d'exécution locales ───────────────────────────────────────────────
+/options.txt
+/servers.json
+/onboarding_done
+/backups/
+/saves/__test_*/
+/packaging/flatpak/src.tar.gz
+/packaging/flatpak/build/
+/packaging/flatpak/repo/
+
+# ── Corpus de mondes Java (données utilisateur, jamais versionnées) ───────────
+/test_worlds/
+
+# ── Dépendances externes (clones avec leur propre dépôt git) ──────────────────
+/mcp_reborn/
+/minecraft_data_json/
+
+# ── Divers ────────────────────────────────────────────────────────────────────
+.DS_Store
+*.tmp
+
+# ── Assets Mojang (textures, modèles, blockstates, lang, sons, polices…) ──────
+# Propriété de Mojang : JAMAIS versionnés, JAMAIS redistribués dans les paquets.
+# Présents uniquement en local pour le développement, récupérés par
+# `scripts/fetch_assets.py` / `scripts/fetch_sounds.py` ou extraits d'une
+# installation Minecraft 1.20.1 possédée par l'utilisateur (JAR + index d'assets).
+# L'icône du projet, `packaging/minecraft-rust.png`, n'est PAS concernée.
+/assets/
+
+# ── Sons Vanilla (529 Mo, re-téléchargeables) ─────────────────────────────────
+# Récupérés par `scripts/fetch_sounds.py` (index d'assets Mojang).
+# (Déjà couverts par /assets/ ci-dessus, conservé pour documentation.)
+/assets/minecraft/sounds/**/*.ogg
+/assets/minecraft/sounds.json
+
+# Captures/feedback locales
+/images/
+
+# ── Données locales de développement (non redistribuées) ──────────────────────
+/saves/
+/investigation.cany/
+/docs/conversations/
+/minecraft_rust_edition.png

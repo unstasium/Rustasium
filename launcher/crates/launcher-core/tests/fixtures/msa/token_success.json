@@ -1,0 +1,8 @@
+{
+  "token_type": "Bearer",
+  "scope": "XboxLive.signin offline_access",
+  "expires_in": 3600,
+  "ext_expires_in": 3600,
+  "access_token": "MSA_ACCESS_TOKEN_EwBAA8l6BAAU",
+  "refresh_token": "MSA_REFRESH_TOKEN_M.C531_BAY"
+}

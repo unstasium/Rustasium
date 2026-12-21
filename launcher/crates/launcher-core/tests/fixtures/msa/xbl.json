@@ -1,0 +1,12 @@
+{
+  "IssueInstant": "2026-10-11T19:00:00.0000000Z",
+  "NotAfter": "2026-10-25T19:00:00.0000000Z",
+  "Token": "XBL_TOKEN",
+  "DisplayClaims": {
+    "xui": [
+      {
+        "uhs": "UHASH123"
+      }
+    ]
+  }
+}

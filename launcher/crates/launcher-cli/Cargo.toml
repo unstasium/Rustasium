@@ -1,0 +1,19 @@
+[package]
+name = "launcher-cli"
+description = "Interface en ligne de commande du launcher MCRS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "launcher"
+path = "src/main.rs"
+
+[dependencies]
+launcher-core = { path = "../launcher-core" }
+anyhow.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+tokio.workspace = true

@@ -1,0 +1,5077 @@
+//! Conversion entité moteur ↔ NBT Java 1.20.1 (M3 v3).
+//!
+//! Helpers **purs** (aucune dépendance à `App`) qui réécrivent le NBT d'une
+//! entité Java à partir de l'entité moteur, en préservant tout champ inconnu
+//! du NBT d'origine. Prévu pour être câblé dans `src/app/java_import.rs`.
+//!
+//! Sources Java 1.20.1 (décompilées, `mcp_reborn/…`) :
+//!   - `world/entity/Mob.java:359-431` (`addAdditionalSaveData`) : écrit
+//!     `PersistenceRequired` (booléen = Byte), `ArmorItems` (liste de 4
+//!     `CompoundTag`, vide si la case l'est), `HandItems` (liste de 2),
+//!     `ArmorDropChances`/`HandDropChances` (listes de `FloatTag`) ;
+//!   - `world/entity/LivingEntity.java:661` : `Health` = `putFloat` ;
+//!   - `world/entity/Entity.java` : `Pos`/`Motion` (3 doubles), `Rotation`
+//!     (2 floats, `[yaw, pitch]`), `OnGround` (booléen = Byte), `UUID`
+//!     (`IntArray` de 4) ;
+//!   - `world/entity/AgeableMob.java:99` : `Age` (`putInt`) ;
+//!   - `world/entity/animal/Animal.java:86` : `InLove` (`putInt`) ;
+//!   - `world/entity/monster/Slime.java:98` : `Size` (`putInt`, `getSize()-1`) ;
+//!   - `world/entity/item/ItemEntity.java:276-291` (`addAdditionalSaveData`) :
+//!     `Health`/`Age`/`PickupDelay` = `putShort`, `Item` = `ItemStack.save` ;
+//!   - `world/entity/vehicle/Boat.java:725` (`Type`), `ChestBoat` /
+//!     `AbstractMinecartContainer` (`ContainerEntity.addChestVehicleSaveData` →
+//!     `Items`), `MinecartTNT` (`TNTFuse`) ;
+//!   - `world/entity/player/Inventory.java:387-…` / `ItemStack.save` : `id`
+//!     (String, `minecraft:`), `Count` (Byte), `tag` (Compound), `Damage`
+//!     (`tag` → Int).
+//!
+//! Le moteur rend la rotation avec un décalage de −90° (`yaw - 90`), cf.
+//! `src/app/java_import.rs` (`java_entity_edits`) et `src/app/mobs.rs`
+//! (import : `mob.yaw = rot[0] + 90.0`).
+//!
+//! Note de compatibilité : le moteur lit/écrit `Age`, `InLove` et `PickupDelay`
+//! en **Short** (cf. `app/mobs.rs` : `as_i16()`), alors que la Vanilla 1.20.1
+//! les stocke en Int pour `Age`/`InLove` (`AgeableMob`/`Animal`). On conserve la
+//! convention moteur existante pour que l'aller-retour import/export soit
+//! cohérent ; `ItemEntity` stocke bien ces trois champs en Short côté Vanilla.
+
+use mc_anvil::nbt::Tag;
+
+use crate::entity::mob::{EquippedItem, EquippedItems, Mob, MooshroomVariant};
+use crate::entity::registry::MobKind;
+use crate::entity::ItemEntity;
+use crate::minecraft_data::ItemMeta;
+use crate::world::chunk::Face;
+use crate::render::entity::variants::{
+    AxolotlVariant, CatVariant, FoxVariant, HorseArmor, HorseColor, HorseMarking, LlamaColor,
+    LlamaDecor, ParrotVariant, RabbitVariant, SheepColor, TropicalFishPattern, TropicalFishShape,
+    TropicalFishVariant, VillagerLevel, VillagerProfession, VillagerType,
+};
+
+/// Yaw moteur → yaw Java (le moteur rend `yaw - 90`).
+///
+/// Le moteur mesure le yaw depuis +X (0 = +X, 90 = +Z) ; Java depuis +Z
+/// (0 = sud/+Z). L'export retire donc l'offset (`app/java_import.rs`).
+pub fn engine_yaw_to_java(yaw: f32) -> f32 {
+    yaw - 90.0
+}
+
+/// Yaw Java → yaw moteur (réciproque de [`engine_yaw_to_java`]) ; l'import
+/// ajoute +90 (`app/mobs.rs`).
+pub fn java_yaw_to_engine(yaw: f32) -> f32 {
+    yaw + 90.0
+}
+
+/// Construit un UUID v4 (`[i32; 4]`, ordre NBT `UUID`) depuis 4 `u32`.
+///
+/// Le 3e groupe formaté porte la version (`0100` dans `xxxx-xxxx-4xxx-…`), le
+/// 4e la variante RFC 4122 (`10xx` dans `…-yxxx-…`). La disposition des `i32`
+/// est celle de [`uuid_to_java_string`] / `app/java_import.rs` :
+/// `[msb >> 32, msb, lsb >> 32, lsb]`.
+pub fn uuid_from_parts(a: u32, b: u32, c: u32, d: u32) -> [i32; 4] {
+    // `b` porte le 3e groupe : on force la version 4 (nibble bits 12-15).
+    let b = (b & 0xFFFF_0FFF) | 0x0000_4000;
+    // `c` porte le 4e groupe : on force la variante RFC 4122 (bits 30-31 = 10).
+    let c = (c & 0x3FFF_FFFF) | 0x8000_0000;
+    [a as i32, b as i32, c as i32, d as i32]
+}
+
+/// UUID Java « formaté » (`8-4-4-4-12`) depuis les 4 `i32` NBT (complément à
+/// deux) — même disposition que `world/java_stats.rs::java_uuid_string`.
+pub fn uuid_to_java_string(uuid: [i32; 4]) -> String {
+    let [a, b, c, d] = uuid.map(|v| v as u32);
+    format!(
+        "{a:08x}-{:04x}-{:04x}-{:04x}-{:04x}{d:08x}",
+        b >> 16,
+        b & 0xffff,
+        c >> 16,
+        c & 0xffff,
+    )
+}
+
+/// Nom moteur d'un item (sans namespace) : le bloc de rendu prime s'il existe
+/// (`ItemEntity.block_id`), sinon l'id d'item réel (`ItemEntity.item_id`).
+///
+/// Même résolution que `app/java_import.rs::item_name` (préférence bloc) ; on
+/// garde ce comportement pour que l'export existant reste identique.
+fn engine_item_name(item_id: u16, block_id: u16) -> Option<String> {
+    if block_id != 0 {
+        let name = crate::minecraft_data::block_name(block_id);
+        if !name.is_empty() && name != "?" {
+            return Some(name.to_string());
+        }
+    }
+    crate::minecraft_data::item_name_by_id(item_id as u32).map(str::to_string)
+}
+
+/// Id d'item Java complet (`minecraft:…`), ou `None` si le registre ne
+/// connaît ni le bloc de rendu ni l'id d'item.
+fn item_java_id(item_id: u16, block_id: u16) -> Option<String> {
+    engine_item_name(item_id, block_id).map(|name| {
+        if name.starts_with("minecraft:") {
+            name
+        } else {
+            format!("minecraft:{name}")
+        }
+    })
+}
+
+/// Métadonnées d'une pile Java : `tag` du compound `ItemStack`
+/// (`Enchantments`, `display.Name`, `Damage`, `Trim`, `RepairCost`, champs
+/// inconnus). `None` si la pile n'en porte pas. Le NBT brut reste la source de
+/// vérité : cette vue typée est portée par `ItemEntity.meta` et réécrite à
+/// l'export Java.
+pub fn item_meta_from_nbt(stack: &Tag) -> Option<ItemMeta> {
+    let tag = stack.get("tag").unwrap_or(stack);
+    let meta = ItemMeta::from_nbt(tag);
+    (!meta.is_empty()).then_some(meta)
+}
+
+/// Écrit les métadonnées connues dans le `tag` d'un compound `ItemStack` en
+/// préservant tous les champs inconnus (`ItemMeta::write_to_nbt`).
+pub fn write_item_meta(stack: &mut Tag, meta: &ItemMeta) {
+    let mut tag = match stack.get("tag") {
+        Some(Tag::Compound(_)) => stack.get("tag").cloned().unwrap_or(Tag::End),
+        _ => Tag::Compound(Vec::new()),
+    };
+    meta.write_to_nbt(&mut tag);
+    if matches!(&tag, Tag::Compound(v) if v.is_empty()) {
+        stack.remove("tag");
+    } else {
+        stack.set("tag", tag);
+    }
+}
+
+/// Convertit un item moteur en compound `ItemStack` Java (`id`, `Count`, plus
+/// `tag`/`Damage` si `raw` est fourni et de même id).
+///
+/// `raw` est le **compound `ItemStack` d'origine** (`raw["Item"]`), pas le NBT
+/// de l'entité. S'il porte le même `id` que l'item moteur, il est conservé
+/// tel quel (enchantements, `tag`, `Damage`, nom, lore…) et seul `Count` est
+/// réécrit (`ItemStack.save`, `ItemStack.java:259-262`). Sinon on repart d'un
+/// compound neuf `{id, Count}`. `Count` est borné à `0..=127` (Byte signé).
+pub fn item_stack_nbt(item_id: u16, block_id: u16, count: u32, raw: Option<&Tag>) -> Tag {
+    let count = count.min(127) as i8;
+    let id = item_java_id(item_id, block_id);
+    if let Some(raw) = raw {
+        let same = match &id {
+            Some(id) => raw.get("id").and_then(Tag::as_str) == Some(id.as_str()),
+            // Identité moteur inconnue : on ne peut pas contredire le `raw`.
+            None => raw.get("id").is_some(),
+        };
+        if same && raw.as_compound().is_some() {
+            let mut stack = raw.clone();
+            stack.set("Count", Tag::Byte(count));
+            return stack;
+        }
+    }
+    Tag::Compound(vec![
+        (
+            "id".to_string(),
+            Tag::String(id.unwrap_or_else(|| "minecraft:air".to_string())),
+        ),
+        ("Count".to_string(), Tag::Byte(count)),
+    ])
+}
+
+/// `Pos` (3 doubles, y monde = y moteur − 64).
+fn pos_tag(x: f32, y: f32, z: f32) -> Tag {
+    Tag::List {
+        elem_type: 6,
+        items: vec![
+            Tag::Double(x as f64),
+            Tag::Double((y - 64.0) as f64),
+            Tag::Double(z as f64),
+        ],
+    }
+}
+
+/// `Motion` (3 doubles).
+fn motion_tag(vx: f32, vy: f32, vz: f32) -> Tag {
+    Tag::List {
+        elem_type: 6,
+        items: vec![
+            Tag::Double(vx as f64),
+            Tag::Double(vy as f64),
+            Tag::Double(vz as f64),
+        ],
+    }
+}
+
+/// `Rotation` (2 floats : `[yaw Java, pitch]`).
+fn rotation_tag(yaw_java: f32, pitch: f32) -> Tag {
+    Tag::List {
+        elem_type: 5,
+        items: vec![Tag::Float(yaw_java), Tag::Float(pitch)],
+    }
+}
+
+/// Base d'entité commune : clone le NBT d'origine (si compound) sinon un
+/// compound vide, puis réécrit `id`, `UUID`, `Pos`, `Motion`, `OnGround`.
+fn entity_base(raw: Option<&Tag>, id: &str, uuid: [i32; 4]) -> Tag {
+    let mut nbt = raw
+        .filter(|t| t.as_compound().is_some())
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(vec![]));
+    nbt.set("id", Tag::String(id.to_string()));
+    nbt.set("UUID", Tag::IntArray(uuid.to_vec()));
+    nbt
+}
+
+/// NBT complet d'une entité item ; `raw` (NBT d'origine importé) est cloné puis
+/// seuls `Pos`/`Motion`/`Age`/`PickupDelay`/`OnGround`/`Rotation`/`Item` sont
+/// réécrits (`ItemEntity.java:276-291`). `Health` est conservé s'il existe,
+/// sinon initialisé à `5` (valeur Vanilla par défaut, stockée en Short).
+pub fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &ItemEntity) -> Tag {
+    let mut nbt = entity_base(raw, "minecraft:item", uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(item.position.x, item.position.y, item.position.z),
+    );
+    nbt.set(
+        "Motion",
+        motion_tag(item.velocity.x, item.velocity.y, item.velocity.z),
+    );
+    nbt.set(
+        "Age",
+        Tag::Short(item.age.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+    );
+    nbt.set(
+        "PickupDelay",
+        Tag::Short(item.pickup_delay.clamp(0, i16::MAX as i32) as i16),
+    );
+    nbt.set("OnGround", Tag::Byte(item.on_ground as i8));
+    nbt.set("Rotation", rotation_tag(item.yaw, 0.0));
+    // `ItemEntity` porte un champ `health` (Short, défaut 5) ; le moteur ne le
+    // simule pas, on préserve celui du NBT d'origine.
+    if nbt.get("Health").is_none() {
+        nbt.set("Health", Tag::Short(5));
+    }
+    // `raw["Item"]` est le compound `ItemStack` d'origine (cf. `item_stack_nbt`).
+    let raw_item = raw.and_then(|t| t.get("Item"));
+    let mut stack = item_stack_nbt(item.item_id, item.block_id, item.count, raw_item);
+    // Métadonnées typées (`ItemMeta`) : enchantements/nom/dégâts/trim. Les
+    // champs inconnus du `tag` d'origine restent intacts.
+    if let Some(meta) = &item.meta {
+        write_item_meta(&mut stack, meta);
+    }
+    nbt.set("Item", stack);
+    nbt
+}
+
+// ── Véhicules (bateaux, wagonnets) ─────────────────────────────────────────
+//
+// Références : `Boat.addAdditionalSaveData` (clé `Type` = variante),
+// `ChestBoat`/`AbstractMinecartContainer` (`ContainerEntity.addChestVehicleSaveData`
+// → `ContainerHelper.saveAllItems`, clé `Items`), `MinecartTNT` (`TNTFuse`),
+// `MinecartFurnace` (`PushX`/`PushZ`/`Fuel`, non modélisés : préservés bruts),
+// `MinecartHopper` (`Enabled`, préservé), `MinecartSpawner`/`MinecartCommandBlock`
+// (données propres, préservées).
+//
+// Les variantes de bois ne sont **pas** des ids d'entité en 1.20.1 : l'id
+// Vanilla est `minecraft:boat` / `minecraft:chest_boat`, la variante vit dans
+// `Type` (`oak`, `spruce`, …, `bamboo`). Les ids historiques `*_boat` restent
+// acceptés à l'import/export pour ne pas casser les mondes déjà convertis.
+
+/// Vrai pour un id d'entité de bateau (Vanilla ou variante historique).
+pub fn is_boat_entity_id(id: &str) -> bool {
+    let id = id.strip_prefix("minecraft:").unwrap_or(id);
+    id == "boat"
+        || id == "chest_boat"
+        || id.ends_with("_boat")
+        || id.ends_with("_chest_boat")
+        || id.ends_with("_raft")
+        || id.ends_with("_chest_raft")
+}
+
+/// Vrai pour un id d'entité de wagonnet (les sept variantes Vanilla).
+pub fn is_minecart_entity_id(id: &str) -> bool {
+    matches!(
+        id.strip_prefix("minecraft:").unwrap_or(id),
+        "minecart"
+            | "chest_minecart"
+            | "furnace_minecart"
+            | "hopper_minecart"
+            | "tnt_minecart"
+            | "spawner_minecart"
+            | "command_block_minecart"
+    )
+}
+
+/// `Boat.Type.getSerializedName()` d'une variante moteur.
+fn boat_type_name(kind: crate::world::vehicle::BoatKind) -> &'static str {
+    use crate::world::vehicle::BoatKind;
+    match kind {
+        BoatKind::Oak => "oak",
+        BoatKind::Spruce => "spruce",
+        BoatKind::Birch => "birch",
+        BoatKind::Jungle => "jungle",
+        BoatKind::Acacia => "acacia",
+        BoatKind::DarkOak => "dark_oak",
+        BoatKind::Mangrove => "mangrove",
+        BoatKind::Cherry => "cherry",
+        BoatKind::Bamboo => "bamboo",
+    }
+}
+
+/// Variante de bateau depuis `Type`, sinon depuis le suffixe de l'id
+/// (`oak_boat`, `oak_chest_boat`, `bamboo_raft`, `bamboo_chest_raft`).
+fn boat_kind_from_java(id: &str, raw: &Tag) -> Option<crate::world::vehicle::BoatKind> {
+    use crate::world::vehicle::BoatKind;
+    let name = raw
+        .get("Type")
+        .and_then(Tag::as_str)
+        .map(|s| s.strip_prefix("minecraft:").unwrap_or(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let short = id.strip_prefix("minecraft:").unwrap_or(id);
+            short
+                .strip_suffix("_chest_boat")
+                .or_else(|| short.strip_suffix("_chest_raft"))
+                .or_else(|| short.strip_suffix("_boat"))
+                .or_else(|| short.strip_suffix("_raft"))
+                .unwrap_or(short)
+                .to_string()
+        });
+    Some(match name.as_str() {
+        "oak" => BoatKind::Oak,
+        "spruce" => BoatKind::Spruce,
+        "birch" => BoatKind::Birch,
+        "jungle" => BoatKind::Jungle,
+        "acacia" => BoatKind::Acacia,
+        "dark_oak" => BoatKind::DarkOak,
+        "mangrove" => BoatKind::Mangrove,
+        "cherry" => BoatKind::Cherry,
+        "bamboo" => BoatKind::Bamboo,
+        _ => return None,
+    })
+}
+
+/// Vrai si l'id décrit un bateau à coffre (`chest_boat` ou variante).
+pub fn is_chest_boat_id(id: &str) -> bool {
+    let id = id.strip_prefix("minecraft:").unwrap_or(id);
+    id.contains("chest_boat") || id.contains("chest_raft")
+}
+
+/// Wagonnet Vanilla depuis son id d'entité.
+fn minecart_kind_from_id(id: &str) -> Option<crate::world::vehicle::MinecartKind> {
+    use crate::world::vehicle::MinecartKind;
+    Some(match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "minecart" => MinecartKind::Rideable,
+        "chest_minecart" => MinecartKind::Chest,
+        "furnace_minecart" => MinecartKind::Furnace,
+        "hopper_minecart" => MinecartKind::Hopper,
+        "tnt_minecart" => MinecartKind::Tnt,
+        "spawner_minecart" => MinecartKind::Spawner,
+        "command_block_minecart" => MinecartKind::CommandBlock,
+        _ => return None,
+    })
+}
+
+/// Slot Java (`Slot` Byte/Short/Int) d'une entrée `Items`.
+fn item_slot_number(tag: &Tag) -> Option<i32> {
+    match tag.get("Slot")? {
+        Tag::Byte(v) => Some(*v as i32),
+        Tag::Short(v) => Some(*v as i32),
+        Tag::Int(v) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Liste `Items` d'un conteneur de véhicule, dans l'ordre des slots moteur.
+///
+/// Les piles inchangées (même id au même slot) reprennent leur compound brut :
+/// `tag` (enchantements, nom, `Damage` dans le tag…), champs inconnus et
+/// `Damage` de haut niveau sont donc conservés. `Slot` est toujours réécrit en
+/// Byte, comme `ContainerHelper.saveAllItems`.
+pub fn vehicle_items_nbt(
+    slots: &[crate::inventory::ItemStack],
+    raw_items: Option<&Tag>,
+) -> Tag {
+    let raw = raw_items.and_then(Tag::as_list);
+    let mut items = Vec::new();
+    for (slot, stack) in slots.iter().enumerate() {
+        if stack.is_empty() {
+            continue;
+        }
+        let (item_id, block_id) = stack_ids(stack);
+        let original = raw.and_then(|list| {
+            list.iter()
+                .find(|entry| item_slot_number(entry) == Some(slot as i32))
+        });
+        let mut compound = item_stack_nbt(item_id, block_id, stack.count as u32, original);
+        compound.set("Slot", Tag::Byte(slot as i8));
+        if stack.damage != 0 {
+            compound.set("Damage", Tag::Int(stack.damage as i32));
+        }
+        items.push(compound);
+    }
+    Tag::List {
+        elem_type: 10,
+        items,
+    }
+}
+
+/// NBT d'un bateau : `Pos`/`Motion`/`Rotation`/`Type` réécrits depuis l'état
+/// moteur ; `Items` (27 slots) pour un `ChestBoat`. Les autres clés (dont
+/// `Passengers`, non modélisé) restent celles du NBT d'origine.
+pub fn boat_entity_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    boat: &crate::world::vehicle::Boat,
+) -> Tag {
+    let mut nbt = raw
+        .filter(|t| t.as_compound().is_some())
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(vec![]));
+    if nbt.get("id").and_then(Tag::as_str).is_none() {
+        nbt.set(
+            "id",
+            Tag::String(if boat.chest {
+                "minecraft:chest_boat".to_string()
+            } else {
+                "minecraft:boat".to_string()
+            }),
+        );
+    }
+    nbt.set("UUID", Tag::IntArray(uuid.to_vec()));
+    nbt.set(
+        "Pos",
+        pos_tag(boat.position.x, boat.position.y, boat.position.z),
+    );
+    if nbt.get("Motion").is_some()
+        || boat.velocity.x != 0.0
+        || boat.velocity.y != 0.0
+        || boat.velocity.z != 0.0
+    {
+        nbt.set(
+            "Motion",
+            motion_tag(boat.velocity.x, boat.velocity.y, boat.velocity.z),
+        );
+    }
+    nbt.set(
+        "Rotation",
+        rotation_tag(engine_yaw_to_java(boat.yaw), 0.0),
+    );
+    nbt.set(
+        "Type",
+        Tag::String(boat_type_name(boat.kind).to_string()),
+    );
+    if boat.chest {
+        let raw_items = raw.and_then(|t| t.get("Items"));
+        nbt.set("Items", vehicle_items_nbt(&boat.inventory, raw_items));
+    } else {
+        nbt.remove("Items");
+    }
+    nbt
+}
+
+/// NBT d'un wagonnet : `Pos`/`Motion` et `Items` (conteneur) réécrits ; pour un
+/// wagonnet de TNT, `TNTFuse` (Int, `-1` = non amorcé). Les champs non
+/// modélisés (`PushX`/`PushZ`/`Fuel`, `Enabled`, données de spawner/commande)
+/// restent ceux du NBT d'origine.
+pub fn minecart_entity_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    cart: &crate::world::vehicle::Minecart,
+) -> Tag {
+    let mut nbt = raw
+        .filter(|t| t.as_compound().is_some())
+        .cloned()
+        .unwrap_or_else(|| Tag::Compound(vec![]));
+    if nbt.get("id").and_then(Tag::as_str).is_none() {
+        nbt.set(
+            "id",
+            Tag::String(format!("minecraft:{}", cart.kind.entity_name())),
+        );
+    }
+    nbt.set("UUID", Tag::IntArray(uuid.to_vec()));
+    nbt.set(
+        "Pos",
+        pos_tag(cart.position.x, cart.position.y, cart.position.z),
+    );
+    if nbt.get("Motion").is_some()
+        || cart.velocity.x != 0.0
+        || cart.velocity.y != 0.0
+        || cart.velocity.z != 0.0
+    {
+        nbt.set(
+            "Motion",
+            motion_tag(cart.velocity.x, cart.velocity.y, cart.velocity.z),
+        );
+    }
+    // Seuls `MinecartChest`/`MinecartHopper` sont des
+    // `AbstractMinecartContainer` et sauvegardent `Items` **ou** la table de
+    // butin (`ContainerEntity.addChestVehicleSaveData` : si `lootTable != null`,
+    // écrit `LootTable` + `LootTableSeed` (si non nul), sinon `Items`). Le
+    // wagonnet-fourneau Vanilla n'a **pas** d'inventaire Java
+    // (`MinecartFurnace.save` n'écrit que `PushX`/`PushZ`/`Fuel`) : ses 3 slots
+    // moteur ne doivent pas produire un faux `Items`.
+    if matches!(
+        cart.kind,
+        crate::world::vehicle::MinecartKind::Chest
+            | crate::world::vehicle::MinecartKind::Hopper
+    ) {
+        if let Some(table) = &cart.loot_table {
+            let full = if table.contains(':') {
+                table.clone()
+            } else {
+                format!("minecraft:{table}")
+            };
+            nbt.set("LootTable", Tag::String(full));
+            if cart.loot_table_seed != 0 {
+                nbt.set("LootTableSeed", Tag::Long(cart.loot_table_seed));
+            } else {
+                nbt.remove("LootTableSeed");
+            }
+            nbt.remove("Items");
+        } else {
+            nbt.remove("LootTable");
+            nbt.remove("LootTableSeed");
+            let raw_items = raw.and_then(|t| t.get("Items"));
+            nbt.set("Items", vehicle_items_nbt(&cart.inventory, raw_items));
+        }
+    } else {
+        nbt.remove("Items");
+        nbt.remove("LootTable");
+        nbt.remove("LootTableSeed");
+    }
+    if cart.kind == crate::world::vehicle::MinecartKind::Tnt {
+        nbt.set(
+            "TNTFuse",
+            Tag::Int(cart.fuse.map(i32::from).unwrap_or(-1)),
+        );
+    }
+    nbt
+}
+
+/// Construit un bateau moteur depuis une entité Java (`boat`/`chest_boat`).
+/// `None` si l'id ou la variante (`Type`) est inconnue.
+pub fn boat_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::world::vehicle::Boat> {
+    use crate::world::vehicle::Boat;
+    if !is_boat_entity_id(&entity.id) {
+        return None;
+    }
+    let kind = boat_kind_from_java(&entity.id, &entity.raw)?;
+    let chest = is_chest_boat_id(&entity.id);
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    let mut boat = if chest {
+        Boat::with_chest(kind, position)
+    } else {
+        Boat::new(kind, position)
+    };
+    // `Motion` est stocké en double côté Vanilla.
+    if let Some(motion) = entity.raw.get("Motion").and_then(Tag::as_list) {
+        let value = |i: usize| {
+            motion
+                .get(i)
+                .and_then(|t| match t {
+                    Tag::Double(v) => Some(*v as f32),
+                    Tag::Float(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(0.0)
+        };
+        boat.velocity = cgmath::Vector3::new(value(0), value(1), value(2));
+    }
+    if let Some(rot) = entity.raw.get("Rotation").and_then(Tag::as_list) {
+        let yaw = rot
+            .first()
+            .and_then(tag_f32_value)
+            .map(java_yaw_to_engine)
+            .unwrap_or(90.0);
+        boat.yaw = yaw;
+    }
+    if chest {
+        if let Some(items) = entity.raw.get("Items").and_then(Tag::as_list) {
+            for item in items {
+                let Some(slot) = item_slot_number(item) else {
+                    continue;
+                };
+                if let Some(target) = boat.inventory.get_mut(slot.max(0) as usize) {
+                    *target = item_stack_from_tag(item);
+                }
+            }
+        }
+    }
+    Some(boat)
+}
+
+/// Construit un wagonnet moteur depuis une entité Java. `None` si l'id est
+/// inconnu. Le contenu (`Items`) est lu dans les slots propres au type.
+pub fn minecart_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::world::vehicle::Minecart> {
+    use crate::world::vehicle::Minecart;
+    if !is_minecart_entity_id(&entity.id) {
+        return None;
+    }
+    let kind = minecart_kind_from_id(&entity.id)?;
+    let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+    let mut cart = Minecart::new(kind, position);
+    if let Some(motion) = entity.raw.get("Motion").and_then(Tag::as_list) {
+        let value = |i: usize| {
+            motion
+                .get(i)
+                .and_then(|t| match t {
+                    Tag::Double(v) => Some(*v as f32),
+                    Tag::Float(v) => Some(*v),
+                    _ => None,
+                })
+                .unwrap_or(0.0)
+        };
+        cart.velocity = cgmath::Vector3::new(value(0), value(1), value(2));
+    }
+    // `ContainerEntity.readChestVehicleSaveData` : `LootTable` présent ⇒
+    // table en attente et inventaire vidé, sinon lecture de `Items`.
+    if let Some(table) = entity.raw.get("LootTable").and_then(Tag::as_str) {
+        cart.loot_table =
+            Some(table.strip_prefix("minecraft:").unwrap_or(table).to_string());
+        cart.loot_table_seed = entity
+            .raw
+            .get("LootTableSeed")
+            .and_then(Tag::as_i64)
+            .unwrap_or(0);
+        for slot in &mut cart.inventory {
+            *slot = crate::inventory::ItemStack::EMPTY;
+        }
+    } else if let Some(items) = entity.raw.get("Items").and_then(Tag::as_list) {
+        for item in items {
+            let Some(slot) = item_slot_number(item) else {
+                continue;
+            };
+            if let Some(target) = cart.inventory.get_mut(slot.max(0) as usize) {
+                *target = item_stack_from_tag(item);
+            }
+        }
+    }
+    if kind == crate::world::vehicle::MinecartKind::Tnt {
+        cart.fuse = entity
+            .raw
+            .get("TNTFuse")
+            .and_then(Tag::as_i32)
+            .filter(|fuse| *fuse >= 0)
+            .map(|fuse| fuse.min(u8::MAX as i32) as u8);
+    }
+    Some(cart)
+}
+
+/// `Age` d'un mob : négatif si bébé (`-baby_age`), sinon `breed_cooldown`
+/// (`AgeableMob.setAge`). Vanilla 1.20.1 stocke `Age` en **Int** (`putInt`,
+/// AgeableMob.java:99).
+fn mob_age(mob: &Mob) -> i32 {
+    if mob.baby {
+        -mob.baby_age.max(1)
+    } else {
+        mob.breed_cooldown.max(0)
+    }
+}
+
+/// Écrit `VillagerData` (`type`, `profession`, `level`) et `Xp` d'un
+/// villageois. Le compound existant est cloné : les clés inconnues (datapacks,
+/// mods) sont conservées. Vanilla écrit `Xp` **à la racine**
+/// (`Villager.addAdditionalSaveData`), pas dans `VillagerData`.
+///
+/// `Offers` est réécrit depuis l'état moteur (`MerchantOffers.createTag`) :
+/// `uses`, `demand`, `specialPrice` et les montées de niveau y sont persistés.
+/// Les compounds de recette et les tags d'item d'origine sont réutilisés
+/// (`offer_raw`), donc les champs inconnus ne sont pas écrasés. Un villageois
+/// sans offre (Nitwit) n'écrit pas `Offers`, comme `AbstractVillager` qui
+/// n'ajoute la clé que si la liste est non vide. `RestocksToday`/`LastRestock`
+/// sont réécrits depuis l'état moteur (horloge de restock Vanilla).
+fn write_villager_data(nbt: &mut Tag, mob: &Mob) {
+    let (villager_type, profession, level, xp) = match &mob.villager {
+        Some(state) => (
+            state.villager_type.as_str(),
+            state.data.profession.id(),
+            state.data.level,
+            state.data.xp,
+        ),
+        // Villageois créé sans état (`/summon` brut) : données Vanilla par
+        // défaut (`plains:farmer:1`, XP 0) pour rester lisible par Java.
+        None => (
+            crate::entity::villager::DEFAULT_VILLAGER_TYPE,
+            crate::minecraft_data::Profession::Farmer.id(),
+            1,
+            0,
+        ),
+    };
+    // Les variantes importées (`VillagerData` typé) priment sur l'état moteur.
+    let villager_type = mob
+        .variants
+        .villager_type
+        .map(|t| villager_type_name(t))
+        .unwrap_or(villager_type);
+    let profession = mob
+        .variants
+        .villager_profession
+        .map(|p| p.name())
+        .unwrap_or(profession);
+    let level = mob
+        .variants
+        .villager_level
+        .map(villager_level_number)
+        .unwrap_or(level as u32);
+    let mut data = match nbt.get("VillagerData") {
+        Some(Tag::Compound(v)) => Tag::Compound(v.clone()),
+        _ => Tag::Compound(Vec::new()),
+    };
+    data.set("type", Tag::String(format!("minecraft:{villager_type}")));
+    data.set("profession", Tag::String(format!("minecraft:{profession}")));
+    data.set("level", Tag::Int(level as i32));
+    nbt.set("VillagerData", data);
+    nbt.set("Xp", Tag::Int(xp.min(i32::MAX as u32) as i32));
+    if let Some(state) = &mob.villager {
+        // `Villager.addAdditionalSaveData` : `Gossips`, `LastGossipDecay`,
+        // `LastRestock` et `RestocksToday` (deux restocks quotidiens).
+        nbt.set("Gossips", state.gossips.store());
+        nbt.set("LastGossipDecay", Tag::Long(state.last_gossip_decay_time));
+        nbt.set("LastRestock", Tag::Long(state.last_restock_game_time));
+        nbt.set(
+            "RestocksToday",
+            Tag::Int(state.number_of_restocks_today),
+        );
+        // `AbstractVillager.addAdditionalSaveData` : `Offers` seulement si la
+        // liste est non vide (`MerchantOffers.createTag`).
+        if state.offers.is_empty() {
+            nbt.remove("Offers");
+        } else {
+            nbt.set(
+                "Offers",
+                crate::minecraft_data::merchant_offers_to_nbt(
+                    &state.offers,
+                    &state.uses,
+                    &state.offer_raw,
+                ),
+            );
+        }
+    }
+    // Villageois issu d'une guérison : le NBT brut provient du zombie et porte
+    // encore `ConversionTime`/`ConversionPlayer`/`ActiveEffects` (faiblesse).
+    // Vanilla ne les conserve pas sur le villageois final.
+    if nbt.get("ConversionTime").is_some() || nbt.get("ConversionPlayer").is_some() {
+        nbt.remove("ConversionTime");
+        nbt.remove("ConversionPlayer");
+        write_active_effects_nbt(nbt, mob);
+    }
+}
+
+/// Nom court d'un [`VillagerType`] (`VillagerData.type`).
+fn villager_type_name(kind: VillagerType) -> &'static str {
+    match kind {
+        VillagerType::Plains => "plains",
+        VillagerType::Desert => "desert",
+        VillagerType::Jungle => "jungle",
+        VillagerType::Savanna => "savanna",
+        VillagerType::Snow => "snow",
+        VillagerType::Swamp => "swamp",
+        VillagerType::Taiga => "taiga",
+    }
+}
+
+/// `VillagerData.type` → [`VillagerType`] (inconnu → `Plains`).
+pub(crate) fn villager_type_from_name(name: &str) -> VillagerType {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    VillagerType::ALL
+        .iter()
+        .copied()
+        .find(|kind| villager_type_name(*kind) == name)
+        .unwrap_or(VillagerType::Plains)
+}
+
+/// Numéro de niveau Vanilla 1..5 d'un [`VillagerLevel`].
+fn villager_level_number(level: VillagerLevel) -> u32 {
+    match level {
+        VillagerLevel::Novice => 1,
+        VillagerLevel::Apprentice => 2,
+        VillagerLevel::Journeyman => 3,
+        VillagerLevel::Expert => 4,
+        VillagerLevel::Master => 5,
+    }
+}
+
+// ── Variantes Vanilla (NBT ↔ `MobVariantData`) ───────────────────────────────
+//
+// Clés 1.20.1 (cf. entités décompilées) :
+//   - chat : `variant` (String `minecraft:tabby`…), `CollarColor` (Byte) ;
+//   - loup : `CollarColor` (Byte) ;
+//   - mouton : `Sheared` (Byte/bool), `Color` (Byte, `DyeColor`) ;
+//   - cheval : `Variant` (Int : couleur | marques << 8), `ArmorItem`
+//     (compound `ItemStack`) ; `HorseType` accepté en repli ;
+//   - perroquet / axolotl : `Variant` (Int 0..4) ;
+//   - poisson tropical : `Variant` (Int empaqueté motif | couleurs) ;
+//   - renard : `Type` (String `red`/`snow`), `Sleeping` (Byte/bool) ;
+//   - lapin : `RabbitType` (Int, 99 = tueur) ;
+//   - lama : `Variant` (Int 0..3), `DecorItem` (compound `ItemStack`) ;
+//   - vache champignon : `Type` (String `red`/`brown`) ;
+//   - villageois : `VillagerData.{type,profession,level}`.
+//
+// Toute valeur inconnue est ignorée (champ laissé `None`) : le NBT brut reste
+// la source de vérité et l'export ne réécrit que les champs explicitement
+// portés par le mob.
+
+/// Entier NBT quelconque (Byte/Short/Int/Long) → `i32`.
+fn nbt_int(tag: &Tag) -> Option<i32> {
+    match tag {
+        Tag::Byte(v) => Some(*v as i32),
+        Tag::Short(v) => Some(*v as i32),
+        Tag::Int(v) => Some(*v),
+        Tag::Long(v) => Some(*v as i32),
+        _ => None,
+    }
+}
+
+/// Booléen NBT (Byte/Short/Int en 1.20.1, String `true`/`false` en secours).
+fn nbt_bool(tag: &Tag) -> Option<bool> {
+    match tag {
+        Tag::Byte(v) => Some(*v != 0),
+        Tag::Short(v) => Some(*v != 0),
+        Tag::Int(v) => Some(*v != 0),
+        Tag::String(s) => Some(s.eq_ignore_ascii_case("true")),
+        _ => None,
+    }
+}
+
+/// Nom court d'une couleur de teinture (`DyeColor.getSerializedName`).
+fn dye_name(color: SheepColor) -> &'static str {
+    match color {
+        SheepColor::White => "white",
+        SheepColor::Orange => "orange",
+        SheepColor::Magenta => "magenta",
+        SheepColor::LightBlue => "light_blue",
+        SheepColor::Yellow => "yellow",
+        SheepColor::Lime => "lime",
+        SheepColor::Pink => "pink",
+        SheepColor::Gray => "gray",
+        SheepColor::LightGray => "light_gray",
+        SheepColor::Cyan => "cyan",
+        SheepColor::Purple => "purple",
+        SheepColor::Blue => "blue",
+        SheepColor::Brown => "brown",
+        SheepColor::Green => "green",
+        SheepColor::Red => "red",
+        SheepColor::Black => "black",
+    }
+}
+
+/// `DyeColor` depuis son id 0..15 (`ByIdMap.continuous` : clamp Vanilla, ici
+/// `None` si hors bornes pour préserver le NBT brut).
+fn dye_by_id(id: i32) -> Option<SheepColor> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| SheepColor::ALL.get(i).copied())
+}
+
+/// `DyeColor` depuis un nom court ou complet (`minecraft:light_blue`).
+fn dye_by_name(name: &str) -> Option<SheepColor> {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    SheepColor::ALL
+        .iter()
+        .copied()
+        .find(|c| dye_name(*c) == name)
+}
+
+/// Couleur NBT (`Color`/`CollarColor`) : Byte/Int ou String (`DyeColor`).
+fn dye_from_tag(tag: &Tag) -> Option<SheepColor> {
+    if let Some(name) = tag.as_str() {
+        dye_by_name(name)
+    } else {
+        nbt_int(tag).and_then(dye_by_id)
+    }
+}
+
+/// Id NBT `DyeColor` d'une couleur.
+fn dye_id(color: SheepColor) -> i8 {
+    SheepColor::ALL
+        .iter()
+        .position(|c| *c == color)
+        .unwrap_or(0) as i8
+}
+
+/// Robe de chat depuis `variant` (String `minecraft:tabby`, nom court, ou
+/// index numérique des anciennes versions).
+fn cat_variant_from_tag(tag: &Tag) -> Option<CatVariant> {
+    if let Some(name) = tag.as_str() {
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        CatVariant::ALL.iter().copied().find(|v| v.name() == name)
+    } else {
+        usize::try_from(nbt_int(tag)?)
+            .ok()
+            .and_then(|i| CatVariant::ALL.get(i).copied())
+    }
+}
+
+/// Couleur de cheval (0..6, `Variant & 255`).
+fn horse_color_by_id(id: i32) -> Option<HorseColor> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| HorseColor::ALL.get(i).copied())
+}
+
+/// Marques de cheval (0..4, `Variant >> 8 & 255`).
+fn horse_marking_by_id(id: i32) -> Option<HorseMarking> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| HorseMarking::ALL.get(i).copied())
+}
+
+/// Armure de cheval depuis l'id d'item (`minecraft:iron_horse_armor`).
+fn horse_armor_from_item(id: &str) -> Option<HorseArmor> {
+    match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "leather_horse_armor" => Some(HorseArmor::Leather),
+        "iron_horse_armor" => Some(HorseArmor::Iron),
+        "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
+        "diamond_horse_armor" => Some(HorseArmor::Diamond),
+        _ => None,
+    }
+}
+
+/// Id d'item d'une armure de cheval.
+fn horse_armor_item(armor: HorseArmor) -> &'static str {
+    match armor {
+        HorseArmor::Leather => "minecraft:leather_horse_armor",
+        HorseArmor::Iron => "minecraft:iron_horse_armor",
+        HorseArmor::Gold => "minecraft:golden_horse_armor",
+        HorseArmor::Diamond => "minecraft:diamond_horse_armor",
+    }
+}
+
+/// Variante de lama 0..3 (`Llama.Variant` : creamy, white, brown, gray).
+fn llama_color_by_id(id: i32) -> Option<LlamaColor> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| LlamaColor::ALL.get(i).copied())
+}
+
+/// Décor de lama depuis `DecorItem.id` (`*_carpet`, `trader_llama`).
+fn llama_decor_from_item(id: &str) -> Option<LlamaDecor> {
+    let id = id.strip_prefix("minecraft:").unwrap_or(id);
+    if id.contains("trader") {
+        return Some(LlamaDecor::Trader);
+    }
+    id.strip_suffix("_carpet")
+        .and_then(dye_by_name)
+        .map(LlamaDecor::Carpet)
+}
+
+/// Id d'item d'un décor de lama.
+fn llama_decor_item(decor: LlamaDecor) -> Option<String> {
+    match decor {
+        LlamaDecor::None => None,
+        LlamaDecor::Trader => Some("minecraft:trader_llama_spawn_egg".to_string()),
+        LlamaDecor::Carpet(color) => Some(format!("minecraft:{}_carpet", dye_name(color))),
+    }
+}
+
+/// Perroquet 0..4 (`Parrot.Variant`).
+fn parrot_by_id(id: i32) -> Option<ParrotVariant> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| ParrotVariant::ALL.get(i).copied())
+}
+
+/// Axolotl 0..4 (`Axolotl.Variant`).
+fn axolotl_by_id(id: i32) -> Option<AxolotlVariant> {
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| AxolotlVariant::ALL.get(i).copied())
+}
+
+/// Lapin (`Rabbit.Variant` : 0..5, 99 = tueur). `Toast` n'a pas d'id NBT
+/// (Vanilla le réserve au nom personnalisé) : jamais produit à la lecture.
+fn rabbit_by_id(id: i32) -> Option<RabbitVariant> {
+    Some(match id {
+        0 => RabbitVariant::Brown,
+        1 => RabbitVariant::White,
+        2 => RabbitVariant::Black,
+        3 => RabbitVariant::WhiteSplotched,
+        4 => RabbitVariant::Gold,
+        5 => RabbitVariant::Salt,
+        99 => RabbitVariant::Killer,
+        _ => return None,
+    })
+}
+
+/// Id NBT d'un lapin (`Toast` → 0, non représentable).
+fn rabbit_id(variant: RabbitVariant) -> i32 {
+    match variant {
+        RabbitVariant::Brown | RabbitVariant::Toast => 0,
+        RabbitVariant::White => 1,
+        RabbitVariant::Black => 2,
+        RabbitVariant::WhiteSplotched => 3,
+        RabbitVariant::Gold => 4,
+        RabbitVariant::Salt => 5,
+        RabbitVariant::Killer => 99,
+    }
+}
+
+/// Poisson tropical depuis l'entier empaqueté
+/// (`Pattern.getPackedId() | base << 16 | motif << 24`).
+fn tropical_fish_from_packed(packed: i32) -> TropicalFishVariant {
+    let packed = packed as u32;
+    let shape = if packed & 1 == 0 {
+        TropicalFishShape::Small
+    } else {
+        TropicalFishShape::Large
+    };
+    let pattern = TropicalFishPattern::ALL
+        .get(((packed >> 8) & 0x0f) as usize)
+        .copied()
+        .unwrap_or_default();
+    let base_color = SheepColor::ALL
+        .get(((packed >> 16) & 0xff) as usize)
+        .copied()
+        .unwrap_or_default();
+    let pattern_color = SheepColor::ALL
+        .get(((packed >> 24) & 0xff) as usize)
+        .copied()
+        .unwrap_or_default();
+    TropicalFishVariant {
+        shape,
+        pattern,
+        base_color,
+        pattern_color,
+    }
+}
+
+/// Entier empaqueté d'un poisson tropical (réciproque de
+/// [`tropical_fish_from_packed`]).
+fn tropical_fish_packed(v: &TropicalFishVariant) -> i32 {
+    let base = match v.shape {
+        TropicalFishShape::Small => 0,
+        TropicalFishShape::Large => 1,
+    };
+    let pattern = TropicalFishPattern::ALL
+        .iter()
+        .position(|p| *p == v.pattern)
+        .unwrap_or(0) as i32;
+    base | (pattern << 8)
+        | ((dye_id(v.base_color) as i32) << 16)
+        | ((dye_id(v.pattern_color) as i32) << 24)
+}
+
+/// Chance de drop d'un slot (`ArmorDropChances`/`HandDropChances`), ou la
+/// valeur Vanilla `Mob.DEFAULT_EQUIPMENT_DROP_CHANCE`.
+fn drop_chance_at(raw: &Tag, key: &str, index: usize) -> f32 {
+    raw.get(key)
+        .and_then(Tag::as_list)
+        .and_then(|list| list.get(index))
+        .and_then(|t| match t {
+            Tag::Float(v) => Some(*v),
+            Tag::Double(v) => Some(*v as f32),
+            _ => None,
+        })
+        .unwrap_or(DEFAULT_EQUIPMENT_DROP_CHANCE)
+}
+
+/// Lit un `ItemStack` Java (`{id, Count, tag}`) d'un slot d'équipement.
+///
+/// Un compound vide = slot vide. Un item inconnu du registre garde son NBT
+/// brut (`raw`) mais aucune pile moteur : il ne sera pas rendu, et l'export le
+/// réémettra à l'identique (aucune perte).
+pub(crate) fn parse_equipped_item(stack: &Tag, drop_chance: f32) -> EquippedItem {
+    let Some(entries) = stack.as_compound() else {
+        return EquippedItem {
+            drop_chance,
+            ..EquippedItem::default()
+        };
+    };
+    if entries.is_empty() {
+        return EquippedItem {
+            drop_chance,
+            ..EquippedItem::default()
+        };
+    }
+    let raw = Some(stack.clone());
+    let count = raw
+        .as_ref()
+        .and_then(|s| s.get("Count"))
+        .and_then(nbt_int)
+        .unwrap_or(1);
+    let item_id = raw
+        .as_ref()
+        .and_then(|s| s.get("id"))
+        .and_then(Tag::as_str)
+        .and_then(|id| {
+            let id = id.strip_prefix("minecraft:").unwrap_or(id);
+            crate::minecraft_data::item_id_u16(id)
+        })
+        .filter(|_| count > 0);
+    let mut meta = item_meta_from_nbt(stack);
+    // `Damage` de haut niveau (écrit par certaines versions/outils) quand le
+    // `tag` n'en porte pas.
+    if let Some(meta) = meta.as_mut() {
+        if meta.damage == 0 {
+            meta.damage = raw
+                .as_ref()
+                .and_then(|s| s.get("Damage"))
+                .and_then(nbt_int)
+                .unwrap_or(0);
+        }
+    }
+    let stack = item_id
+        .map(|id| crate::inventory::ItemStack::new_item(id, count.clamp(0, 127) as u8))
+        .unwrap_or(crate::inventory::ItemStack::EMPTY);
+    EquippedItem {
+        stack,
+        meta,
+        raw,
+        drop_chance,
+    }
+}
+
+/// Lit `ArmorItems`/`HandItems` (et leurs chances de drop) dans
+/// [`Mob::equipment`]. Préserve chaque compound d'item d'origine dans
+/// [`EquippedItem::raw`] pour un export sans perte.
+///
+/// Appelé par [`apply_variant_nbt`] ; peut aussi être appelé seul par l'import
+/// (`app/mobs.rs`) pour un mob sans variante. Les listes absentes laissent les
+/// slots vides (Vanilla : un mob sans équipement n'a pas ces clés).
+pub fn apply_equipment_nbt(raw: &Tag, mob: &mut Mob) {
+    let armor_chance = |index: usize| drop_chance_at(raw, "ArmorDropChances", index);
+    let hand_chance = |index: usize| drop_chance_at(raw, "HandDropChances", index);
+    let armor_slot = |index: usize| {
+        raw.get("ArmorItems")
+            .and_then(Tag::as_list)
+            .and_then(|list| list.get(index))
+            .map(|stack| parse_equipped_item(stack, armor_chance(index)))
+            .unwrap_or_else(|| EquippedItem {
+                drop_chance: armor_chance(index),
+                ..EquippedItem::default()
+            })
+    };
+    let hand_slot = |index: usize| {
+        raw.get("HandItems")
+            .and_then(Tag::as_list)
+            .and_then(|list| list.get(index))
+            .map(|stack| parse_equipped_item(stack, hand_chance(index)))
+            .unwrap_or_else(|| EquippedItem {
+                drop_chance: hand_chance(index),
+                ..EquippedItem::default()
+            })
+    };
+
+    mob.equipment = EquippedItems {
+        feet: armor_slot(0),
+        legs: armor_slot(1),
+        chest: armor_slot(2),
+        head: armor_slot(3),
+        main_hand: hand_slot(0),
+        off_hand: hand_slot(1),
+        armor_drop_chances: [
+            armor_chance(0),
+            armor_chance(1),
+            armor_chance(2),
+            armor_chance(3),
+        ],
+        hand_drop_chances: [hand_chance(0), hand_chance(1)],
+        from_java: true,
+    };
+}
+
+/// `ItemStack` d'un compound Java (`{id, Count, tag}`), ou vide si l'id est
+/// inconnu.
+///
+/// Le moteur de monture ne stocke que les piles (`Mob::horse_storage`), sans
+/// `ItemMeta` : à l'export, un slot **inchangé** reprend son compound brut
+/// (enchantements/durabilité conservés, cf. `write_horse_tags`) ; une pile
+/// déplacée ou remplacée depuis l'inventaire cheval perd son `tag`, faute de
+/// vue typée côté moteur (écart documenté).
+fn item_stack_from_tag(tag: &Tag) -> crate::inventory::ItemStack {
+    let Some(name) = tag.get("id").and_then(Tag::as_str) else {
+        return crate::inventory::ItemStack::EMPTY;
+    };
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    let count = tag
+        .get("Count")
+        .and_then(nbt_int)
+        .unwrap_or(1)
+        .clamp(0, 127) as u8;
+    match crate::minecraft_data::item_id_u16(name) {
+        Some(id) if count > 0 => crate::inventory::ItemStack::new_item(id, count),
+        _ => crate::inventory::ItemStack::EMPTY,
+    }
+}
+
+/// NBT d'une pile moteur (`AbstractHorse.inventory` → `SaddleItem`,
+/// `ArmorItem`, `Items`). Les items purs passent par `item_stack_nbt`.
+fn horse_stack_tag(stack: crate::inventory::ItemStack) -> Tag {
+    let item_id = if stack.item {
+        stack.id
+    } else {
+        crate::minecraft_data::item_for_block(stack.id)
+            .or_else(|| {
+                let name = crate::minecraft_data::block_name(stack.id);
+                crate::minecraft_data::item_id_by_name(name).and_then(|id| u16::try_from(id).ok())
+            })
+            .unwrap_or(0)
+    };
+    let block_id = if stack.item {
+        crate::minecraft_data::item_block_item_of(stack.id).unwrap_or(0)
+    } else {
+        stack.id
+    };
+    item_stack_nbt(item_id, block_id, stack.count as u32, None)
+}
+
+/// Attribut `HorseArmor` depuis le nom d'item (`Horse.isArmor`).
+fn horse_armor_from_item_name(name: &str) -> Option<HorseArmor> {
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "leather_horse_armor" => Some(HorseArmor::Leather),
+        "iron_horse_armor" => Some(HorseArmor::Iron),
+        "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
+        "diamond_horse_armor" => Some(HorseArmor::Diamond),
+        _ => None,
+    }
+}
+
+/// UUID NBT (`IntArray` de 4, ou chaîne `8-4-4-4-12` héritée des anciennes
+/// versions / `OldUsersConverter`).
+fn uuid_from_nbt(tag: &Tag) -> Option<[i32; 4]> {
+    match tag {
+        Tag::IntArray(parts) if parts.len() == 4 => {
+            Some([parts[0], parts[1], parts[2], parts[3]])
+        }
+        Tag::String(s) => uuid_from_java_string(s),
+        _ => None,
+    }
+}
+
+fn uuid_from_java_string(s: &str) -> Option<[i32; 4]> {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let part = |i: usize| u32::from_str_radix(&hex[i..i + 8], 16).ok().map(|v| v as i32);
+    Some([part(0)?, part(8)?, part(16)?, part(24)?])
+}
+
+/// `AbstractHorse.readAdditionalSaveData` / `AbstractChestedHorse` :
+/// `Tame`, `Owner`, `Temper`, `SaddleItem`, `ArmorItem`, `ChestedHorse`,
+/// `Items`.
+fn apply_horse_nbt(raw: &Tag, mob: &mut Mob) {
+    if !crate::entity::mob::is_horse_like(mob.kind) {
+        return;
+    }
+    if let Some(tamed) = raw.get("Tame").and_then(nbt_bool) {
+        mob.horse_tamed = tamed;
+    }
+    if let Some(owner) = raw.get("Owner").and_then(uuid_from_nbt) {
+        mob.horse_owner = Some(owner);
+    }
+    if let Some(temper) = raw.get("Temper").and_then(nbt_int) {
+        mob.horse_temper = temper.max(0);
+    }
+    // `Attributes` (`AttributeInstance.save` : `{Name, Base}`) : vitesse,
+    // saut et santé de base du cheval.
+    if let Some(list) = raw.get("Attributes").and_then(Tag::as_list) {
+        for entry in list {
+            let Some(name) = entry.get("Name").and_then(Tag::as_str) else {
+                continue;
+            };
+            let base = entry.get("Base").and_then(|tag| match tag {
+                Tag::Double(v) => Some(*v as f32),
+                Tag::Float(v) => Some(*v),
+                Tag::Int(v) => Some(*v as f32),
+                Tag::Long(v) => Some(*v as f32),
+                Tag::Short(v) => Some(*v as f32),
+                Tag::Byte(v) => Some(*v as f32),
+                _ => None,
+            });
+            let Some(base) = base else { continue };
+            match name.strip_prefix("minecraft:").unwrap_or(name) {
+                "generic.max_health" => mob.horse_max_health = base,
+                "generic.movement_speed" => mob.horse_movement_speed = base,
+                "horse.jump_strength" => mob.horse_jump_strength = base,
+                _ => {}
+            }
+        }
+    }
+    // `SaddleItem` : uniquement une selle (`AbstractHorse.java:835-840`).
+    if let Some(tag) = raw.get("SaddleItem") {
+        let stack = item_stack_from_tag(tag);
+        let name = if stack.is_empty() {
+            ""
+        } else {
+            crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("")
+        };
+        if name == "saddle" {
+            mob.horse_saddled = true;
+        }
+    }
+    // `ArmorItem` (Horse.java:66-80) ; `ArmorItems[2]` pour un import d'une
+    // version antérieure.
+    let armor = raw
+        .get("ArmorItem")
+        .or_else(|| {
+            raw.get("ArmorItems")
+                .and_then(Tag::as_list)
+                .and_then(|list| list.get(2))
+        })
+        .and_then(|stack| stack.get("id"))
+        .and_then(Tag::as_str)
+        .and_then(horse_armor_from_item_name);
+    if armor.is_some() {
+        mob.variants.horse_armor = armor;
+    }
+    // `ChestedHorse` + `Items` : slots Java 2..16 → index 0..14.
+    if let Some(chest) = raw.get("ChestedHorse").and_then(nbt_bool) {
+        mob.horse_chest = chest;
+    }
+    mob.horse_storage = vec![
+        crate::inventory::ItemStack::EMPTY;
+        crate::world::vehicle::HORSE_STORAGE_SLOTS
+    ];
+    if let Some(list) = raw.get("Items").and_then(Tag::as_list) {
+        for entry in list {
+            let slot = entry.get("Slot").and_then(nbt_int).unwrap_or(-1);
+            if (2..17).contains(&slot) {
+                mob.horse_storage[(slot - 2) as usize] = item_stack_from_tag(entry);
+            }
+        }
+    }
+}
+
+/// Écrit `Tame`, `Owner`, `SaddleItem`, `ArmorItem`, `ChestedHorse` et
+/// `Items` (slots non vides uniquement, comme Vanilla).
+fn write_horse_tags(nbt: &mut Tag, mob: &Mob) {
+    if !crate::entity::mob::is_horse_like(mob.kind) {
+        return;
+    }
+    // `Attributes` : ne réécrit que les trois attributs du cheval, en
+    // conservant les modificateurs et attributs inconnus du compound importé.
+    let mut attributes = match nbt.get("Attributes") {
+        Some(Tag::List { items, .. }) => items.clone(),
+        _ => Vec::new(),
+    };
+    for (name, value) in [
+        ("minecraft:generic.max_health", mob.horse_max_health),
+        ("minecraft:horse.jump_strength", mob.horse_jump_strength),
+        ("minecraft:generic.movement_speed", mob.horse_movement_speed),
+    ] {
+        let mut found = false;
+        for entry in attributes.iter_mut() {
+            if entry.get("Name").and_then(Tag::as_str) == Some(name) {
+                entry.set("Base", Tag::Double(value as f64));
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            attributes.push(Tag::Compound(vec![
+                ("Name".to_string(), Tag::String(name.to_string())),
+                ("Base".to_string(), Tag::Double(value as f64)),
+            ]));
+        }
+    }
+    nbt.set(
+        "Attributes",
+        Tag::List {
+            elem_type: 10,
+            items: attributes,
+        },
+    );
+    nbt.set("Tame", Tag::Byte(mob.horse_tamed as i8));
+    nbt.set("Temper", Tag::Int(mob.horse_temper.max(0)));
+    if let Some(owner) = mob.horse_owner {
+        nbt.set("Owner", Tag::IntArray(owner.to_vec()));
+    } else {
+        nbt.remove("Owner");
+    }
+    if mob.horse_saddled {
+        if let Some(id) = crate::minecraft_data::item_id_by_name("saddle") {
+            if let Ok(id) = u16::try_from(id) {
+                // Le compound d'origine (tag éventuel) est conservé quand la
+                // selle n'a pas changé, comme les slots d'équipement.
+                nbt.set(
+                    "SaddleItem",
+                    item_stack_nbt(id, 0, 1, nbt.get("SaddleItem")),
+                );
+            }
+        }
+    } else {
+        nbt.remove("SaddleItem");
+    }
+    // `ArmorItem` est écrit par `write_variant_tags` (Horse.java:54-60) en
+    // conservant le compound d'origine ; ne pas l'écraser ici.
+    // `ChestedHorse` n'existe que pour les espèces à coffre ; les autres
+    // chevaux ignorent la clé (Vanilla `AbstractChestedHorse` uniquement).
+    if mob.can_have_horse_chest() {
+        nbt.set("ChestedHorse", Tag::Byte(mob.horse_chest as i8));
+        if mob.horse_chest {
+            // Les entrées d'origine (`Items`) servent de base : un item
+            // inchangé conserve son `tag` (enchantements, durabilité dans le
+            // tag, nom…) et ses champs inconnus. La durabilité moteur est
+            // réécrite en `Damage` de haut niveau.
+            let raw_items = nbt.get("Items").and_then(Tag::as_list);
+            let items: Vec<Tag> = mob
+                .horse_storage
+                .iter()
+                .enumerate()
+                .filter(|(_, stack)| !stack.is_empty())
+                .map(|(i, stack)| {
+                    let slot = (i + 2) as i32;
+                    let original = raw_items.and_then(|list| {
+                        list.iter().find(|entry| {
+                            item_slot_number(entry) == Some(slot)
+                        })
+                    });
+                    let (item_id, block_id) = stack_ids(stack);
+                    let mut compound = if original.is_some() {
+                        item_stack_nbt(
+                            item_id,
+                            block_id,
+                            stack.count as u32,
+                            original,
+                        )
+                    } else {
+                        horse_stack_tag(*stack)
+                    };
+                    compound.set("Slot", Tag::Byte(slot as i8));
+                    if stack.damage != 0 {
+                        compound.set("Damage", Tag::Int(stack.damage as i32));
+                    }
+                    compound
+                })
+                .collect();
+            nbt.set(
+                "Items",
+                Tag::List {
+                    elem_type: 10,
+                    items,
+                },
+            );
+        } else {
+            nbt.remove("Items");
+        }
+    }
+}
+
+/// Noms des 33 effets `MobEffects` 1.20.1, indexés par `Id` − 1.
+///
+/// `MobEffectInstance.save` écrit l'identifiant **numérique** (`Id`, Byte) en
+/// 1.20.1 ; ce tableau permet de le relire en clé de registre et de le
+/// réécrire sans perte pour les effets connus.
+const MOB_EFFECT_IDS: [&str; 33] = [
+    "speed",
+    "slowness",
+    "haste",
+    "mining_fatigue",
+    "strength",
+    "instant_health",
+    "instant_damage",
+    "jump_boost",
+    "nausea",
+    "regeneration",
+    "resistance",
+    "fire_resistance",
+    "water_breathing",
+    "invisibility",
+    "blindness",
+    "night_vision",
+    "hunger",
+    "weakness",
+    "poison",
+    "wither",
+    "health_boost",
+    "absorption",
+    "saturation",
+    "glowing",
+    "levitation",
+    "luck",
+    "unluck",
+    "slow_falling",
+    "conduit_power",
+    "dolphins_grace",
+    "bad_omen",
+    "hero_of_the_village",
+    "darkness",
+];
+
+/// `MobEffect` numérique 1.20.1 → clé de registre (`minecraft:weakness`).
+/// Les ids inconnus (mods) restent `minecraft:effect_<id>`.
+fn mob_effect_name(id: i32) -> String {
+    if id >= 1 {
+        if let Some(name) = MOB_EFFECT_IDS.get((id - 1) as usize) {
+            return format!("minecraft:{name}");
+        }
+    }
+    format!("minecraft:effect_{id}")
+}
+
+/// Clé de registre → `MobEffect` numérique 1.20.1 (si connue).
+fn mob_effect_id(name: &str) -> Option<i32> {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    MOB_EFFECT_IDS
+        .iter()
+        .position(|candidate| *candidate == short)
+        .map(|index| index as i32 + 1)
+        .or_else(|| {
+            short
+                .strip_prefix("effect_")
+                .and_then(|id| id.parse::<i32>().ok())
+        })
+}
+
+/// Lit `ActiveEffects` (`LivingEntity.addAdditionalSaveData`) dans
+/// [`Mob::effects`]. Utilisé pour les villageois zombies importés (faiblesse),
+/// afin que la pomme dorée puisse démarrer la guérison.
+fn apply_active_effects_nbt(raw: &Tag, mob: &mut Mob) {
+    let Some(items) = raw.get("ActiveEffects").and_then(Tag::as_list) else {
+        return;
+    };
+    let mut effects = crate::entity::effect::ActiveEffects::default();
+    for item in items {
+        let id = item
+            .get("id")
+            .and_then(Tag::as_str)
+            .map(|name| {
+                let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                format!("minecraft:{short}")
+            })
+            .or_else(|| item.get("Id").and_then(nbt_int).map(mob_effect_name));
+        let Some(id) = id else {
+            continue;
+        };
+        effects.add(crate::entity::effect::ActiveEffect {
+            id,
+            amplifier: item.get("Amplifier").and_then(nbt_int).unwrap_or(0),
+            duration: item.get("Duration").and_then(nbt_int).unwrap_or(0),
+            ambient: item.get("Ambient").and_then(nbt_bool).unwrap_or(false),
+            show_particles: item
+                .get("ShowParticles")
+                .and_then(nbt_bool)
+                .unwrap_or(true),
+            show_icon: item.get("ShowIcon").and_then(nbt_bool).unwrap_or(true),
+        });
+    }
+    mob.effects = effects;
+}
+
+/// `ZombieVillager.readAdditionalSaveData` : `VillagerData` (déjà lu dans
+/// `variants`), `Offers`, `Gossips`, `ConversionTime`, `ConversionPlayer` et
+/// `Xp`. L'état complet est conservé pour la fin de conversion.
+fn apply_zombie_villager_nbt(raw: &Tag, mob: &mut Mob) {
+    let Some(state) = mob.zombie_conversion.as_mut() else {
+        return;
+    };
+    if let Some(data) = raw.get("VillagerData") {
+        if let Some(name) = data.get("type").and_then(Tag::as_str) {
+            state.villager_type =
+                villager_type_name(villager_type_from_name(name)).to_string();
+        }
+        if let Some(name) = data.get("profession").and_then(Tag::as_str) {
+            if let Some(profession) =
+                crate::minecraft_data::Profession::from_id(name.strip_prefix("minecraft:").unwrap_or(name))
+            {
+                state.profession = profession;
+            }
+        }
+        if let Some(level) = data.get("level").and_then(nbt_int) {
+            state.level = level.clamp(1, crate::minecraft_data::MAX_VILLAGER_LEVEL as i32) as u8;
+        }
+    }
+    if let Some(offers) = raw.get("Offers") {
+        state.trade_offers = Some(offers.clone());
+    }
+    if let Some(gossips) = raw.get("Gossips") {
+        state.gossips = Some(gossips.clone());
+    }
+    if let Some(xp) = raw.get("Xp").and_then(nbt_int) {
+        state.villager_xp = xp;
+    }
+    apply_active_effects_nbt(raw, mob);
+    // `readAdditionalSaveData` démarre la conversion si `ConversionTime > -1`.
+    if let Some(time) = raw.get("ConversionTime").and_then(nbt_int) {
+        if time > -1 {
+            let starter = raw.get("ConversionPlayer").and_then(|tag| match tag {
+                Tag::IntArray(values) if values.len() == 4 => {
+                    Some([values[0], values[1], values[2], values[3]])
+                }
+                _ => None,
+            });
+            if let Some(state) = mob.zombie_conversion.as_mut() {
+                state.start(starter, time);
+            }
+        }
+    }
+}
+
+/// Écrit `ActiveEffects` depuis [`Mob::effects`] (format `MobEffectInstance`
+/// 1.20.1 : `Id` Byte, `Amplifier` Byte, `Duration` Int, `Ambient`/
+/// `ShowParticles`/`ShowIcon` Byte).
+fn write_active_effects_nbt(nbt: &mut Tag, mob: &Mob) {
+    let items = mob
+        .effects
+        .iter()
+        .map(|effect| {
+            let mut entries = Vec::new();
+            if let Some(id) = mob_effect_id(&effect.id) {
+                entries.push(("Id".to_string(), Tag::Byte(id.clamp(-128, 127) as i8)));
+            } else {
+                entries.push(("id".to_string(), Tag::String(effect.id.clone())));
+            }
+            entries.push((
+                "Amplifier".to_string(),
+                Tag::Byte(effect.amplifier.clamp(-128, 127) as i8),
+            ));
+            entries.push(("Duration".to_string(), Tag::Int(effect.duration)));
+            entries.push(("Ambient".to_string(), Tag::Byte(effect.ambient as i8)));
+            entries.push((
+                "ShowParticles".to_string(),
+                Tag::Byte(effect.show_particles as i8),
+            ));
+            entries.push(("ShowIcon".to_string(), Tag::Byte(effect.show_icon as i8)));
+            Tag::Compound(entries)
+        })
+        .collect();
+    nbt.set(
+        "ActiveEffects",
+        Tag::List {
+            elem_type: 10,
+            items,
+        },
+    );
+}
+
+/// Écrit les données propres à `ZombieVillager` : `VillagerData`, `Xp`,
+/// `Gossips`, `Offers` (conservés), `ConversionTime` et `ConversionPlayer`.
+fn write_zombie_villager_data(nbt: &mut Tag, mob: &Mob) {
+    let Some(state) = mob.zombie_conversion.as_ref() else {
+        return;
+    };
+    // Les champs typés importés (`variants`) gardent la valeur NBT d'origine,
+    // y compris une profession `none` que `Profession` du moteur ne représente
+    // pas ; l'état de conversion sert de repli pour un zombie natif.
+    let villager_type = mob
+        .variants
+        .villager_type
+        .map(villager_type_name)
+        .unwrap_or(state.villager_type.as_str());
+    let profession = mob
+        .variants
+        .villager_profession
+        .map(|p| p.name())
+        .unwrap_or(state.profession.id());
+    let level = mob
+        .variants
+        .villager_level
+        .map(villager_level_number)
+        .unwrap_or(state.level as u32);
+    let mut data = match nbt.get("VillagerData") {
+        Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
+        _ => Tag::Compound(Vec::new()),
+    };
+    data.set("type", Tag::String(format!("minecraft:{villager_type}")));
+    data.set(
+        "profession",
+        Tag::String(format!("minecraft:{profession}")),
+    );
+    data.set("level", Tag::Int(level as i32));
+    nbt.set("VillagerData", data);
+    nbt.set("Xp", Tag::Int(state.villager_xp));
+    if let Some(gossips) = &state.gossips {
+        nbt.set("Gossips", gossips.clone());
+    }
+    if let Some(offers) = &state.trade_offers {
+        nbt.set("Offers", offers.clone());
+    }
+    nbt.set(
+        "ConversionTime",
+        Tag::Int(if state.converting {
+            state.conversion_time
+        } else {
+            -1
+        }),
+    );
+    if let Some(starter) = state.conversion_starter {
+        nbt.set("ConversionPlayer", Tag::IntArray(starter.to_vec()));
+    } else {
+        nbt.remove("ConversionPlayer");
+    }
+    write_active_effects_nbt(nbt, mob);
+}
+
+/// `AgeableMob`/`Animal`/`TamableAnimal`/`Ocelot` : état d'âge, love mode,
+/// apprivoisement et assise (NBT `Age`, `ForcedAge`, `InLove`, `LoveCause`,
+/// `Owner`, `Tame`, `Sitting`, `Trusting`). Les valeurs numériques sont lues
+/// en Byte/Short/Int/Long (Vanilla écrit Int pour Age/ForcedAge/InLove).
+fn apply_breeding_state_nbt(raw: &Tag, mob: &mut Mob) {
+    if let Some(age) = raw.get("Age").and_then(nbt_int) {
+        if age < 0 {
+            mob.baby = true;
+            mob.baby_age = (-age).max(1);
+            mob.breed_cooldown = 0;
+        } else {
+            mob.baby = false;
+            mob.baby_age = 0;
+            mob.breed_cooldown = age.max(0);
+        }
+    }
+    if let Some(forced) = raw.get("ForcedAge").and_then(nbt_int) {
+        mob.forced_age = forced;
+    }
+    if let Some(in_love) = raw.get("InLove").and_then(nbt_int) {
+        mob.in_love = in_love.max(0);
+    }
+    if let Some(uuid) = raw.get("LoveCause").and_then(uuid_from_nbt) {
+        mob.love_cause = Some(uuid);
+    }
+    match mob.kind {
+        MobKind::Wolf | MobKind::Cat | MobKind::Parrot => {
+            if let Some(tame) = raw.get("Tame").and_then(nbt_bool) {
+                mob.tame = tame;
+            }
+            if let Some(owner) = raw.get("Owner").and_then(uuid_from_nbt) {
+                mob.owner = Some(owner);
+                mob.tame = true;
+            }
+            if let Some(sitting) = raw.get("Sitting").and_then(nbt_bool) {
+                mob.sitting = sitting;
+            }
+            if mob.tame {
+                // `CollarColor` par défaut rouge (Wolf/Cat defineSynchedData).
+                match mob.kind {
+                    MobKind::Wolf => {
+                        if mob.variants.wolf_collar.is_none() {
+                            mob.variants.wolf_collar = Some(SheepColor::Red);
+                        }
+                    }
+                    MobKind::Cat => {
+                        if mob.variants.cat.is_none() {
+                            mob.variants.cat = Some(CatVariant::Black);
+                        }
+                        if mob.variants.cat_collar.is_none() {
+                            mob.variants.cat_collar = Some(SheepColor::Red);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        MobKind::Ocelot => {
+            if let Some(trusting) = raw.get("Trusting").and_then(nbt_bool) {
+                mob.trusting = trusting;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Écrit `Owner`/`Sitting` (TamableAnimal), `Trusting` (Ocelot).
+fn write_breeding_state_nbt(nbt: &mut Tag, mob: &Mob) {
+    match mob.kind {
+        MobKind::Wolf | MobKind::Cat | MobKind::Parrot => {
+            if let Some(owner) = mob.owner {
+                nbt.set("Owner", Tag::IntArray(owner.to_vec()));
+            } else {
+                nbt.remove("Owner");
+            }
+            nbt.set("Sitting", Tag::Byte(mob.sitting as i8));
+        }
+        MobKind::Ocelot => {
+            nbt.set("Trusting", Tag::Byte(mob.trusting as i8));
+        }
+        _ => {}
+    }
+}
+
+/// Remplit [`Mob::variants`] depuis le NBT Java d'une entité **du type du
+/// mob**, ainsi que [`Mob::equipment`] (`ArmorItems`/`HandItems`). Appelé par
+/// l'import (`app/mobs.rs`) ; ne touche pas au NBT brut, qui reste la source
+/// de vérité pour les clés inconnues.
+pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
+    // L'équipement est commun à tous les types et doit être lu avant les
+    // branches de variante (certaines retournent tôt, ex. villageois).
+    apply_equipment_nbt(raw, mob);
+    apply_horse_nbt(raw, mob);
+    apply_breeding_state_nbt(raw, mob);
+    let v = &mut mob.variants;
+    match mob.kind {
+        MobKind::Cat => {
+            if let Some(tag) = raw.get("variant") {
+                v.cat = cat_variant_from_tag(tag);
+            }
+            if let Some(color) = raw.get("CollarColor").and_then(dye_from_tag) {
+                v.cat_collar = Some(color);
+            }
+        }
+        MobKind::Wolf => {
+            if let Some(color) = raw.get("CollarColor").and_then(dye_from_tag) {
+                v.wolf_collar = Some(color);
+            }
+        }
+        MobKind::Sheep => {
+            if let Some(sheared) = raw.get("Sheared").and_then(nbt_bool) {
+                v.sheep_sheared = Some(sheared);
+            }
+            if let Some(color) = raw.get("Color").and_then(dye_from_tag) {
+                v.sheep_color = Some(color);
+            }
+        }
+        MobKind::Horse | MobKind::SkeletonHorse | MobKind::ZombieHorse => {
+            let variant = raw
+                .get("Variant")
+                .or_else(|| raw.get("HorseType"))
+                .and_then(nbt_int);
+            if let Some(packed) = variant {
+                v.horse_color = horse_color_by_id(packed & 255);
+                v.horse_marking = horse_marking_by_id((packed >> 8) & 255);
+            }
+            let armor = raw
+                .get("ArmorItem")
+                .or_else(|| {
+                    raw.get("ArmorItems")
+                        .and_then(Tag::as_list)
+                        .and_then(|list| list.get(2))
+                })
+                .and_then(|stack| stack.get("id"))
+                .and_then(Tag::as_str)
+                .and_then(horse_armor_from_item);
+            if armor.is_some() {
+                v.horse_armor = armor;
+            }
+        }
+        MobKind::Parrot => {
+            if let Some(id) = raw.get("Variant").and_then(nbt_int) {
+                v.parrot = parrot_by_id(id);
+            }
+        }
+        MobKind::Axolotl => {
+            if let Some(id) = raw.get("Variant").and_then(nbt_int) {
+                v.axolotl = axolotl_by_id(id);
+            }
+        }
+        MobKind::TropicalFish => {
+            if let Some(packed) = raw.get("Variant").and_then(nbt_int) {
+                v.tropical_fish = Some(tropical_fish_from_packed(packed));
+            }
+        }
+        MobKind::Fox => {
+            if let Some(name) = raw.get("Type").and_then(Tag::as_str) {
+                v.fox = Some(match name.strip_prefix("minecraft:").unwrap_or(name) {
+                    "snow" => FoxVariant::Snow,
+                    _ => FoxVariant::Red,
+                });
+            }
+            if let Some(sleeping) = raw.get("Sleeping").and_then(nbt_bool) {
+                v.fox_sleeping = Some(sleeping);
+            }
+        }
+        MobKind::Rabbit => {
+            if let Some(id) = raw.get("RabbitType").and_then(nbt_int) {
+                v.rabbit = rabbit_by_id(id);
+            }
+        }
+        MobKind::Llama | MobKind::TraderLlama => {
+            if let Some(id) = raw.get("Variant").and_then(nbt_int) {
+                v.llama_color = llama_color_by_id(id);
+            }
+            if let Some(decor) = raw
+                .get("DecorItem")
+                .and_then(|stack| stack.get("id"))
+                .and_then(Tag::as_str)
+                .and_then(llama_decor_from_item)
+            {
+                v.llama_decor = Some(decor);
+            }
+            v.llama_trader = Some(mob.kind == MobKind::TraderLlama);
+        }
+        MobKind::Mooshroom => {
+            if let Some(name) = raw.get("Type").and_then(Tag::as_str) {
+                v.mooshroom = Some(MooshroomVariant::from_name(name));
+            }
+        }
+        MobKind::SnowGolem => {
+            if let Some(pumpkin) = raw.get("Pumpkin").and_then(nbt_bool) {
+                v.snow_golem_pumpkin = Some(pumpkin);
+            }
+        }
+        MobKind::Villager | MobKind::ZombieVillager => {
+            if let Some(data) = raw.get("VillagerData") {
+                if let Some(name) = data.get("type").and_then(Tag::as_str) {
+                    v.villager_type = Some(villager_type_from_name(name));
+                }
+                if let Some(name) = data.get("profession").and_then(Tag::as_str) {
+                    v.villager_profession = Some(crate::entity::mob::villager_profession(name));
+                }
+                if let Some(level) = data.get("level").and_then(nbt_int) {
+                    v.villager_level = Some(VillagerLevel::from_level(level.clamp(0, 255) as u8));
+                }
+            }
+        }
+        _ => {}
+    }
+    if mob.kind == MobKind::ZombieVillager {
+        apply_zombie_villager_nbt(raw, mob);
+    }
+}
+
+/// Écrit les clés de variante connues dans `nbt`. Avec `fill_defaults`, les
+/// valeurs Vanilla par défaut sont écrites pour le type du mob (templates de
+/// mobs générés) ; sinon seuls les champs explicitement portés par le mob sont
+/// réécrits, ce qui **préserve** les clés inconnues du NBT importé.
+fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
+    let v = &mob.variants;
+    match mob.kind {
+        MobKind::Cat => {
+            let cat = v.cat.or(fill_defaults.then_some(CatVariant::Black));
+            if let Some(cat) = cat {
+                nbt.set("variant", Tag::String(format!("minecraft:{}", cat.name())));
+            }
+            let collar = v
+                .cat_collar
+                .or_else(|| mob.tame.then_some(SheepColor::Red))
+                .or(fill_defaults.then_some(SheepColor::Red));
+            if let Some(collar) = collar {
+                nbt.set("CollarColor", Tag::Byte(dye_id(collar)));
+            }
+        }
+        MobKind::Wolf => {
+            let collar = v
+                .wolf_collar
+                .or_else(|| mob.tame.then_some(SheepColor::Red))
+                .or(fill_defaults.then_some(SheepColor::Red));
+            if let Some(collar) = collar {
+                nbt.set("CollarColor", Tag::Byte(dye_id(collar)));
+            }
+        }
+        MobKind::Sheep => {
+            if let Some(sheared) = v.sheep_sheared.or(fill_defaults.then_some(false)) {
+                nbt.set("Sheared", Tag::Byte(sheared as i8));
+            }
+            if let Some(color) = v.sheep_color.or(fill_defaults.then_some(SheepColor::White)) {
+                nbt.set("Color", Tag::Byte(dye_id(color)));
+            }
+        }
+        MobKind::SnowGolem => {
+            if fill_defaults || v.snow_golem_pumpkin.is_some() {
+                nbt.set(
+                    "Pumpkin",
+                    Tag::Byte(v.snow_golem_pumpkin.unwrap_or(true) as i8),
+                );
+            }
+        }
+        MobKind::Horse | MobKind::SkeletonHorse | MobKind::ZombieHorse => {
+            if fill_defaults || v.horse_color.is_some() || v.horse_marking.is_some() {
+                let color = v.horse_color.unwrap_or_default();
+                let marking = v.horse_marking.unwrap_or_default();
+                let color_id = HorseColor::ALL
+                    .iter()
+                    .position(|c| *c == color)
+                    .unwrap_or(0) as i32;
+                let marking_id = HorseMarking::ALL
+                    .iter()
+                    .position(|m| *m == marking)
+                    .unwrap_or(0) as i32;
+                nbt.set("Variant", Tag::Int(color_id | marking_id << 8));
+            }
+            // `Horse.addAdditionalSaveData` écrit `ArmorItem` à la racine ;
+            // le compound d'origine (tag inconnu) est conservé. Pas d'armure
+            // par défaut : un cheval Vanilla généré est nu.
+            if let Some(armor) = v.horse_armor {
+                let mut stack = match nbt.get("ArmorItem") {
+                    Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
+                    _ => Tag::Compound(vec![]),
+                };
+                stack.set("id", Tag::String(horse_armor_item(armor).to_string()));
+                stack.set("Count", Tag::Byte(1));
+                nbt.set("ArmorItem", stack);
+            } else {
+                // Armure retirée : supprimer `ArmorItem` **si** l'id d'origine
+                // est une armure de cheval connue (un item moddé/inconnu reste
+                // intact, faute d'état moteur qui le contredise).
+                let known_armor = nbt
+                    .get("ArmorItem")
+                    .and_then(|stack| stack.get("id"))
+                    .and_then(Tag::as_str)
+                    .is_some_and(|id| horse_armor_from_item_name(id).is_some());
+                if known_armor {
+                    nbt.remove("ArmorItem");
+                }
+            }
+        }
+        MobKind::Parrot => {
+            if fill_defaults || v.parrot.is_some() {
+                let id = ParrotVariant::ALL
+                    .iter()
+                    .position(|p| Some(*p) == v.parrot)
+                    .unwrap_or(0) as i32;
+                nbt.set("Variant", Tag::Int(id));
+            }
+        }
+        MobKind::Axolotl => {
+            if fill_defaults || v.axolotl.is_some() {
+                let id = AxolotlVariant::ALL
+                    .iter()
+                    .position(|a| Some(*a) == v.axolotl)
+                    .unwrap_or(0) as i32;
+                nbt.set("Variant", Tag::Int(id));
+            }
+        }
+        MobKind::TropicalFish => {
+            if fill_defaults || v.tropical_fish.is_some() {
+                let packed = v
+                    .tropical_fish
+                    .map(|fish| tropical_fish_packed(&fish))
+                    .unwrap_or(0);
+                nbt.set("Variant", Tag::Int(packed));
+            }
+        }
+        MobKind::Fox => {
+            if fill_defaults || v.fox.is_some() {
+                let name = match v.fox.unwrap_or_default() {
+                    FoxVariant::Red => "red",
+                    FoxVariant::Snow => "snow",
+                };
+                nbt.set("Type", Tag::String(name.to_string()));
+            }
+            if let Some(sleeping) = v.fox_sleeping.or(fill_defaults.then_some(false)) {
+                nbt.set("Sleeping", Tag::Byte(sleeping as i8));
+            }
+        }
+        MobKind::Rabbit => {
+            if fill_defaults || v.rabbit.is_some() {
+                let id = rabbit_id(v.rabbit.unwrap_or_default());
+                nbt.set("RabbitType", Tag::Int(id));
+            }
+        }
+        MobKind::Llama | MobKind::TraderLlama => {
+            if fill_defaults || v.llama_color.is_some() {
+                let id = LlamaColor::ALL
+                    .iter()
+                    .position(|c| Some(*c) == v.llama_color)
+                    .unwrap_or(0) as i32;
+                nbt.set("Variant", Tag::Int(id));
+            }
+            let decor = v
+                .llama_decor
+                .or_else(|| (mob.kind == MobKind::TraderLlama).then_some(LlamaDecor::Trader));
+            if let Some(item) = decor.and_then(llama_decor_item) {
+                let mut stack = match nbt.get("DecorItem") {
+                    Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
+                    _ => Tag::Compound(vec![]),
+                };
+                stack.set("id", Tag::String(item));
+                stack.set("Count", Tag::Byte(1));
+                nbt.set("DecorItem", stack);
+            } else {
+                // Tapis retiré : ne supprimer que si l'id d'origine est un
+                // décor de lama Vanilla connu.
+                let known = nbt
+                    .get("DecorItem")
+                    .and_then(|stack| stack.get("id"))
+                    .and_then(Tag::as_str)
+                    .is_some_and(|id| llama_decor_from_item(id).is_some());
+                if known {
+                    nbt.remove("DecorItem");
+                }
+            }
+        }
+        MobKind::Mooshroom => {
+            if fill_defaults || v.mooshroom.is_some() {
+                nbt.set(
+                    "Type",
+                    Tag::String(v.mooshroom.unwrap_or_default().name().to_string()),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Réécrit un slot d'équipement depuis l'état moteur.
+///
+/// - slot vide : `{}` Vanilla (ou le compound d'origine pour un item inconnu) ;
+/// - item connu : `item_stack_nbt` préserve le compound d'origine quand l'id
+///   n'a pas changé (enchantements, `display`, `Trim`, clés inconnues…), puis
+///   [`write_item_meta`] applique les métadonnées typées en conservant les
+///   champs inconnus.
+fn equipped_item_tag(item: &EquippedItem) -> Tag {
+    if item.stack.is_empty() {
+        // Item Java inconnu du registre : NBT d'origine réémis à l'identique.
+        if let Some(raw) = &item.raw {
+            return raw.clone();
+        }
+        return Tag::Compound(vec![]);
+    }
+    let block_id = if item.stack.item {
+        crate::minecraft_data::item_block_item_of(item.stack.id).unwrap_or(0)
+    } else {
+        item.stack.id
+    };
+    let item_id = if item.stack.item {
+        item.stack.id
+    } else {
+        crate::minecraft_data::item_for_block(item.stack.id)
+            .or_else(|| {
+                let name = crate::minecraft_data::block_name(item.stack.id);
+                if name.is_empty() || name == "?" {
+                    None
+                } else {
+                    crate::minecraft_data::item_id_by_name(name)
+                        .and_then(|id| u16::try_from(id).ok())
+                }
+            })
+            .unwrap_or(0)
+    };
+    let mut stack = item_stack_nbt(
+        item_id,
+        block_id,
+        item.stack.count as u32,
+        item.raw.as_ref(),
+    );
+    let meta = item.meta.clone().or_else(|| {
+        (item.stack.damage != 0).then(|| crate::minecraft_data::ItemMeta {
+            damage: item.stack.damage as i32,
+            ..Default::default()
+        })
+    });
+    if let Some(meta) = meta {
+        write_item_meta(&mut stack, &meta);
+    }
+    stack
+}
+
+/// Écrit `ArmorItems`/`HandItems` + chances de drop depuis
+/// [`Mob::equipment`]. `fill_defaults` = mob généré (aucun `raw`). Pour un
+/// import dont l'équipement n'a pas été chargé, les listes brutes restent
+/// intactes (aucune perte).
+fn write_equipment_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
+    let eq = &mob.equipment;
+    if !fill_defaults && !eq.from_java {
+        return;
+    }
+    let armor = eq.armor_slots().map(equipped_item_tag);
+    let hands = eq.hand_slots().map(equipped_item_tag);
+    nbt.set(
+        "ArmorItems",
+        Tag::List {
+            elem_type: 10,
+            items: armor.to_vec(),
+        },
+    );
+    nbt.set(
+        "HandItems",
+        Tag::List {
+            elem_type: 10,
+            items: hands.to_vec(),
+        },
+    );
+    nbt.set(
+        "ArmorDropChances",
+        Tag::List {
+            elem_type: 5,
+            items: eq
+                .armor_drop_chances
+                .iter()
+                .map(|chance| Tag::Float(*chance))
+                .collect(),
+        },
+    );
+    nbt.set(
+        "HandDropChances",
+        Tag::List {
+            elem_type: 5,
+            items: eq
+                .hand_drop_chances
+                .iter()
+                .map(|chance| Tag::Float(*chance))
+                .collect(),
+        },
+    );
+}
+
+/// NBT d'un mob ; `raw` cloné puis `Pos`/`Motion`/`Rotation`/`Health`/
+/// `OnGround`/`Age`/`InLove` (+ `Size` pour Slime/MagmaCube) réécrits.
+/// `ArmorItems`/`HandItems` + chances de drop sont réécrits depuis
+/// [`Mob::equipment`] si l'équipement a été chargé (`apply_equipment_nbt`) ou
+/// pour un mob généré ; sinon les listes brutes restent intactes.
+/// `CustomName`/`PersistenceRequired`/`Brain`/`Attributes` restent intacts.
+///
+/// Villageois : `VillagerData` et `Xp` sont réécrits depuis l'état moteur
+/// (profession/niveau/XP/type), les autres clés étant préservées. Boss
+/// (`ender_dragon`/`wither`) : les tags de phase (`DragonPhase`,
+/// `DragonDeathTime`, `Invul`…) ne sont jamais supprimés ; le moteur n'écrit
+/// que `Health`/`Pos`/`Motion`/`Rotation`, donc aucune duplication d'XP ou de
+/// butin n'est introduite par l'export.
+pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
+    let mut nbt = entity_base(raw, mob.kind.name(), uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(mob.position.x, mob.position.y, mob.position.z),
+    );
+    nbt.set(
+        "Motion",
+        motion_tag(mob.velocity.x, mob.velocity.y, mob.velocity.z),
+    );
+    nbt.set(
+        "Rotation",
+        rotation_tag(engine_yaw_to_java(mob.yaw), mob.head_pitch),
+    );
+    nbt.set("Health", Tag::Float(mob.health));
+    nbt.set("OnGround", Tag::Byte(mob.on_ground as i8));
+    nbt.set("Age", Tag::Int(mob_age(mob)));
+    nbt.set("ForcedAge", Tag::Int(mob.forced_age));
+    nbt.set(
+        "InLove",
+        Tag::Int(mob.in_love.clamp(0, i32::MAX)),
+    );
+    if let Some(cause) = mob.love_cause {
+        nbt.set("LoveCause", Tag::IntArray(cause.to_vec()));
+    } else {
+        nbt.remove("LoveCause");
+    }
+    if matches!(mob.kind, MobKind::Slime | MobKind::MagmaCube) {
+        nbt.set("Size", Tag::Int(mob.size));
+    }
+    // Variantes : jamais réécrites pour un import sans donnée typée (les clés
+    // inconnues du `raw` restent intactes) ; valeurs Vanilla par défaut pour
+    // un mob généré (`raw == None`, cf. `new_mob_nbt`).
+    write_variant_tags(&mut nbt, mob, raw.is_none());
+    // Équipement : listes vides/chances Vanilla pour un mob généré, ou
+    // réécriture depuis l'état moteur si l'import les a chargées.
+    write_equipment_tags(&mut nbt, mob, raw.is_none());
+    // Cheval (`AbstractHorse`/`AbstractChestedHorse`) : `Tame`, `Owner`,
+    // `SaddleItem`, `ArmorItem`, `ChestedHorse`, `Items`.
+    write_horse_tags(&mut nbt, mob);
+    // TamableAnimal (`Owner`/`Sitting`) et Ocelot (`Trusting`).
+    write_breeding_state_nbt(&mut nbt, mob);
+    // Laisse (`Mob.addAdditionalSaveData`, `Leash`) : UUID ou BlockPos moteur
+    // → Y Java, ou retrait si le mob n'est plus attaché.
+    mob.write_leash_nbt(&mut nbt);
+    if mob.kind == MobKind::Villager {
+        write_villager_data(&mut nbt, mob);
+    } else if mob.kind == MobKind::ZombieVillager {
+        write_zombie_villager_data(&mut nbt, mob);
+    }
+    nbt
+}
+
+/// Liste `elem_type` répétant `item` `n` fois.
+fn repeated_list(elem_type: u8, item: Tag, n: usize) -> Tag {
+    Tag::List {
+        elem_type,
+        items: vec![item; n],
+    }
+}
+
+/// Template minimal par type pour un nouveau mob (aucun `raw`) : base NBT de
+/// [`mob_entity_nbt`] + `PersistenceRequired`.
+///
+/// [`mob_entity_nbt`] écrit déjà `ArmorItems` (4 compounds vides) /
+/// `HandItems` (2 compounds vides) et `ArmorDropChances`/`HandDropChances`
+/// (0.085), comme `Mob.java:359-405` (`addAdditionalSaveData`), y compris
+/// l'équipement runtime éventuel. `PersistenceRequired` = 0
+/// (`Mob.java:362`).
+pub fn new_mob_nbt(uuid: [i32; 4], mob: &Mob) -> Tag {
+    let mut nbt = mob_entity_nbt(None, uuid, mob);
+    nbt.set("PersistenceRequired", Tag::Byte(0));
+    // Boss générés (`/summon`/œuf) : phase initiale Vanilla. Les compteurs de
+    // mort/phase seront réécrits par le runtime Java s'il les modélise un jour ;
+    // l'import les préserve tels quels.
+    match mob.kind {
+        MobKind::EnderDragon => {
+            nbt.set("DragonPhase", Tag::Int(0));
+            nbt.set("DragonDeathTime", Tag::Int(0));
+        }
+        MobKind::Wither => {
+            nbt.set("Invul", Tag::Short(0));
+        }
+        _ => {}
+    }
+    nbt
+}
+
+/// Chance de drop d'équipement par défaut (`Mob.DEFAULT_EQUIPMENT_DROP_CHANCE`
+/// = 0.085F, `Mob.java:117`) — utilisée quand les listes de chances manquent.
+pub const DEFAULT_EQUIPMENT_DROP_CHANCE: f32 = 0.085;
+
+/// Nouvel UUID v4 pour un mob **natif** créé pendant une partie Java
+/// (`/summon`, reproduction, œufs), même source que les items
+/// ([`crate::entity::new_java_uuid`]). Les mondes natifs n'en reçoivent pas
+/// (un UUID Java protégerait le mob du déséspawn).
+pub fn new_mob_uuid(rng: &mut u32) -> [i32; 4] {
+    crate::entity::new_java_uuid(rng)
+}
+
+/// Lit un slot d'équipement (`HandItems`/`ArmorItems`) + sa chance de drop
+/// (`HandDropChances`/`ArmorDropChances`). `None` si le slot est vide/absent.
+fn equipment_slot(raw: &Tag, hand: bool, index: usize) -> Option<(Tag, f32)> {
+    let (items_key, chances_key) = if hand {
+        ("HandItems", "HandDropChances")
+    } else {
+        ("ArmorItems", "ArmorDropChances")
+    };
+    let stack = raw.get(items_key)?.as_list()?.get(index).cloned()?;
+    if stack.as_compound().map(|c| c.is_empty()).unwrap_or(true) {
+        return None;
+    }
+    let chance = raw
+        .get(chances_key)
+        .and_then(Tag::as_list)
+        .and_then(|list| list.get(index))
+        .and_then(|t| match t {
+            Tag::Float(v) => Some(*v),
+            Tag::Double(v) => Some(*v as f32),
+            _ => None,
+        })
+        .unwrap_or(DEFAULT_EQUIPMENT_DROP_CHANCE);
+    Some((stack, chance))
+}
+
+/// Vrai si la pile porte la malédiction de disparition
+/// (`EnchantmentHelper.hasVanishingCurse`, `Mob.java:879`) : elle n'est alors
+/// jamais larguée.
+fn has_vanishing_curse(stack: &Tag) -> bool {
+    stack
+        .get("tag")
+        .and_then(|t| t.get("Enchantments"))
+        .and_then(Tag::as_list)
+        .map(|list| {
+            list.iter()
+                .any(|e| e.get("id").and_then(Tag::as_str) == Some("minecraft:vanishing_curse"))
+        })
+        .unwrap_or(false)
+}
+
+/// Équipement largué à la mort d'un mob — `Mob.dropCustomDeathLoot`
+/// (`Mob.java:872-889`).
+///
+/// Parcourt les slots dans l'ordre de `EquipmentSlot.values()` (main,
+/// off-hand, bottes, jambières, plastron, casque) et tire chaque pile non vide
+/// avec `rand01 < chance` (Vanilla `Math.max(nextFloat() - looting*0.01, 0) <
+/// f` ; le moteur ne modélise ni looting ni les dégâts d'usure). `recently_hit`
+/// correspond à `lastHurtByPlayerTime > 0` ; une chance `> 1.0`
+/// (`setGuaranteedDrop`) garantit le drop même sans coup récent.
+///
+/// Retourne les compounds `ItemStack` **d'origine** (en préservant `tag`/
+/// `Damage`) dans l'ordre d'itération Vanilla.
+pub fn equipment_drops(raw: &Tag, rng: &mut u32, recently_hit: bool) -> Vec<Tag> {
+    // `true` = main (`HandItems`), `false` = armure (`ArmorItems`).
+    const SLOTS: [(bool, usize); 6] = [
+        (true, 0),  // MAINHAND
+        (true, 1),  // OFFHAND
+        (false, 0), // FEET
+        (false, 1), // LEGS
+        (false, 2), // CHEST
+        (false, 3), // HEAD
+    ];
+    let mut out = Vec::new();
+    for (hand, index) in SLOTS {
+        let Some((stack, chance)) = equipment_slot(raw, hand, index) else {
+            continue;
+        };
+        let guaranteed = chance > 1.0;
+        if (!recently_hit && !guaranteed) || has_vanishing_curse(&stack) {
+            continue;
+        }
+        if crate::entity::rand01(rng) < chance {
+            out.push(stack);
+        }
+    }
+    out
+}
+
+// ── Entités décoratives (cadres d'objet, tableaux) ──────────────────────────
+//
+// Références : `ItemFrame.addAdditionalSaveData`/`readAdditionalSaveData`,
+// `HangingEntity` (`TileX/TileY/TileZ`), `Painting.storeVariant`.
+// Les Y NBT sont monde (`moteur − 64`), comme tout le module.
+
+/// Lecture d'un float NBT (`Float`/`Double`/`Int`), pour les champs Vanilla
+/// écrits en `putFloat` mais parfois relus depuis un `Int`.
+fn tag_f32_value(tag: &Tag) -> Option<f32> {
+    match tag {
+        Tag::Float(v) => Some(*v),
+        Tag::Double(v) => Some(*v as f32),
+        Tag::Int(v) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+/// Item à réécrire dans `Item` d'un cadre : `(item_id, block_id, name)`.
+fn stack_ids(stack: &crate::inventory::ItemStack) -> (u16, u16) {
+    if stack.item {
+        (stack.id, 0)
+    } else {
+        (
+            crate::minecraft_data::item_for_block(stack.id).unwrap_or(0),
+            stack.id,
+        )
+    }
+}
+
+/// NBT complet d'une entité décorative (`raw` : compound d'origine importé,
+/// cloné pour préserver les champs inconnus).
+pub fn decoration_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    decoration: &crate::entity::decoration::Decoration,
+) -> Tag {
+    use crate::entity::decoration::{face_2d_data, face_3d_data, Decoration};
+    let mut nbt = entity_base(raw, decoration.entity_id(), uuid);
+    let position = decoration.position();
+    nbt.set("Pos", pos_tag(position.x, position.y, position.z));
+    nbt.set("Motion", motion_tag(0.0, 0.0, 0.0));
+    let direction = decoration.direction();
+    let (yaw, pitch) = match direction {
+        Face::North | Face::South | Face::West | Face::East => {
+            (face_2d_data(direction) as f32 * 90.0, 0.0)
+        }
+        Face::Up => (0.0, -90.0),
+        Face::Down => (0.0, 90.0),
+    };
+    nbt.set("Rotation", rotation_tag(yaw, pitch));
+    let tile = decoration.tile();
+    nbt.set("TileX", Tag::Int(tile[0]));
+    nbt.set("TileY", Tag::Int(tile[1] - 64));
+    nbt.set("TileZ", Tag::Int(tile[2]));
+    match decoration {
+        Decoration::Frame(frame) => {
+            nbt.set("Facing", Tag::Byte(face_3d_data(frame.direction)));
+            if !frame.item.is_empty() {
+                let (item_id, block_id) = stack_ids(&frame.item);
+                let stack = item_stack_nbt(
+                    item_id,
+                    block_id,
+                    1,
+                    frame.item_raw.as_ref().or_else(|| raw.and_then(|r| r.get("Item"))),
+                );
+                nbt.set("Item", stack);
+                nbt.set("ItemRotation", Tag::Byte(frame.rotation as i8));
+                nbt.set("ItemDropChance", Tag::Float(frame.drop_chance));
+            } else {
+                // Cadre vidé : Vanilla n'écrit ces clés que si `Item` existe.
+                nbt.remove("Item");
+                nbt.remove("ItemRotation");
+                nbt.remove("ItemDropChance");
+            }
+            nbt.set("Invisible", Tag::Byte(frame.invisible as i8));
+            nbt.set("Fixed", Tag::Byte(frame.fixed as i8));
+        }
+        Decoration::Painting(painting) => {
+            nbt.set("Facing", Tag::Byte(face_2d_data(painting.direction)));
+            nbt.set(
+                "variant",
+                Tag::String(format!("minecraft:{}", painting.variant)),
+            );
+        }
+    }
+    nbt
+}
+
+/// Lit une pile `Item` d'un cadre en préservant son compound brut.
+fn frame_item_from_nbt(tag: &Tag) -> (crate::inventory::ItemStack, Option<Tag>) {
+    use crate::inventory::ItemStack;
+    let Some(stack) = tag.get("Item") else {
+        return (ItemStack::EMPTY, None);
+    };
+    let Some(name) = stack.get("id").and_then(Tag::as_str) else {
+        return (ItemStack::EMPTY, None);
+    };
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    let count = stack
+        .get("Count")
+        .and_then(Tag::as_i8)
+        .map(|v| v.max(0) as u8)
+        .unwrap_or(1);
+    let item = ItemStack {
+        id: crate::minecraft_data::item_id_by_name(short)
+            .and_then(|id| u16::try_from(id).ok())
+            .or_else(|| crate::minecraft_data::id_by_name(short))
+            .unwrap_or(0),
+        count,
+        item: crate::minecraft_data::item_id_by_name(short).is_some(),
+        ..Default::default()
+    };
+    (item, stack.as_compound().map(|_| stack.clone()))
+}
+
+/// Convertit une entité Java (`item_frame`, `glow_item_frame`, `painting`) en
+/// entité décorative moteur. `None` pour les autres ids ou un NBT invalide.
+pub fn decoration_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::entity::decoration::Decoration> {
+    use crate::entity::decoration::{Decoration, ItemFrame, Painting};
+    let id = entity.id.strip_prefix("minecraft:").unwrap_or(&entity.id);
+    let tile = match (
+        entity.raw.get("TileX").and_then(Tag::as_i32),
+        entity.raw.get("TileY").and_then(Tag::as_i32),
+        entity.raw.get("TileZ").and_then(Tag::as_i32),
+    ) {
+        (Some(x), Some(y), Some(z)) => [x, y + 64, z],
+        _ => [
+            entity.pos.x.floor() as i32,
+            entity.pos.y.floor() as i32,
+            entity.pos.z.floor() as i32,
+        ],
+    };
+    match id {
+        "item_frame" | "glow_item_frame" => {
+            let direction = crate::entity::decoration::face_from_3d_data(
+                entity.raw.get("Facing").and_then(Tag::as_i8).unwrap_or(3),
+            );
+            let mut frame = ItemFrame::new(tile, direction, id == "glow_item_frame", entity.uuid);
+            let (item, raw) = frame_item_from_nbt(&entity.raw);
+            frame.item = item;
+            frame.item_raw = raw;
+            frame.set_rotation(
+                entity
+                    .raw
+                    .get("ItemRotation")
+                    .and_then(Tag::as_i8)
+                    .map(|v| v as u8)
+                    .unwrap_or(0),
+            );
+            frame.drop_chance = entity
+                .raw
+                .get("ItemDropChance")
+                .and_then(tag_f32_value)
+                .unwrap_or(1.0);
+            frame.invisible = entity
+                .raw
+                .get("Invisible")
+                .and_then(Tag::as_i8)
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            frame.fixed = entity
+                .raw
+                .get("Fixed")
+                .and_then(Tag::as_i8)
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            Some(Decoration::Frame(frame))
+        }
+        "painting" => {
+            let direction = crate::entity::decoration::face_from_2d_data(
+                entity.raw.get("Facing").and_then(Tag::as_i8).unwrap_or(0),
+            );
+            let variant = entity
+                .raw
+                .get("variant")
+                .and_then(Tag::as_str)
+                .map(|v| v.strip_prefix("minecraft:").unwrap_or(v))
+                .filter(|v| crate::render::entity::decoration::variant_pixels(v).is_some())
+                .unwrap_or("kebab");
+            Painting::new(tile, direction, variant, entity.uuid).map(Decoration::Painting)
+        }
+        _ => None,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Armor stand (`ArmorStand.java`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Liste `Pose` d'une `Rotations` (`{X, Y, Z}` Float) — `Rotations.save`.
+fn rotations_tag(rot: crate::entity::armor_stand::Rotations) -> Tag {
+    Tag::List {
+        elem_type: 5,
+        items: vec![Tag::Float(rot.x), Tag::Float(rot.y), Tag::Float(rot.z)],
+    }
+}
+
+/// Lit une `Rotations` NBT (`List` de 3 floats), sinon la valeur par défaut
+/// Vanilla (`ArmorStand.readPose`).
+fn rotations_from_tag(tag: Option<&Tag>, default: crate::entity::armor_stand::Rotations) -> crate::entity::armor_stand::Rotations {
+    let Some(list) = tag.and_then(Tag::as_list) else {
+        return default;
+    };
+    if list.is_empty() {
+        return default;
+    }
+    let value = |index: usize| list.get(index).and_then(tag_f32_value).unwrap_or(0.0);
+    crate::entity::armor_stand::Rotations::new(value(0), value(1), value(2))
+}
+
+/// Écrit la liste d'équipement d'un armor stand (`ArmorItems` ou `HandItems`) :
+/// 4/2 compounds, vides pour les slots vides (`ArmorStand.addAdditionalSaveData`).
+fn armor_stand_items_tag(items: &[&EquippedItem]) -> Tag {
+    Tag::List {
+        elem_type: 10,
+        items: items.iter().map(|item| equipped_item_tag(item)).collect(),
+    }
+}
+
+/// NBT d'un armor stand : `Pos`/`Motion`/`Rotation`/`Health`/`OnGround` +
+/// `ArmorItems`/`HandItems`, `Invisible`, `Small`, `ShowArms`,
+/// `DisabledSlots`, `NoBasePlate`, `Marker` (si vrai) et `Pose`.
+///
+/// `raw` (NBT importé) est cloné : `CustomName`, `NoGravity`, `Tags`, etc.
+/// restent intacts.
+pub fn armor_stand_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    stand: &crate::entity::armor_stand::ArmorStand,
+) -> Tag {
+    use crate::entity::armor_stand::{
+        DEFAULT_BODY_POSE, DEFAULT_HEAD_POSE, DEFAULT_LEFT_ARM_POSE, DEFAULT_LEFT_LEG_POSE,
+        DEFAULT_RIGHT_ARM_POSE, DEFAULT_RIGHT_LEG_POSE, PosePart,
+    };
+    let mut nbt = entity_base(raw, "minecraft:armor_stand", uuid);
+    nbt.set("Pos", pos_tag(stand.position.x, stand.position.y, stand.position.z));
+    nbt.set(
+        "Motion",
+        motion_tag(stand.velocity.x, stand.velocity.y, stand.velocity.z),
+    );
+    nbt.set(
+        "Rotation",
+        rotation_tag(engine_yaw_to_java(stand.yaw), stand.pitch),
+    );
+    nbt.set("Health", Tag::Float(stand.health));
+    nbt.set("OnGround", Tag::Byte(stand.on_ground as i8));
+    if stand.no_gravity {
+        nbt.set("NoGravity", Tag::Byte(1));
+    }
+    // `ArmorItems` (pieds → tête) / `HandItems` (main → secondaire).
+    nbt.set(
+        "ArmorItems",
+        armor_stand_items_tag(&[
+            &stand.equipment.feet,
+            &stand.equipment.legs,
+            &stand.equipment.chest,
+            &stand.equipment.head,
+        ]),
+    );
+    nbt.set(
+        "HandItems",
+        armor_stand_items_tag(&[&stand.equipment.main_hand, &stand.equipment.off_hand]),
+    );
+    nbt.set("Invisible", Tag::Byte(stand.invisible as i8));
+    nbt.set("Small", Tag::Byte(stand.small as i8));
+    nbt.set("ShowArms", Tag::Byte(stand.show_arms as i8));
+    nbt.set("DisabledSlots", Tag::Int(stand.disabled_slots));
+    nbt.set("NoBasePlate", Tag::Byte(stand.no_base_plate as i8));
+    if stand.marker {
+        nbt.set("Marker", Tag::Byte(1));
+    }
+    // `writePose` : seules les poses non par défaut sont écrites.
+    let mut pose = Tag::Compound(vec![]);
+    let defaults = [
+        DEFAULT_HEAD_POSE,
+        DEFAULT_BODY_POSE,
+        DEFAULT_LEFT_ARM_POSE,
+        DEFAULT_RIGHT_ARM_POSE,
+        DEFAULT_LEFT_LEG_POSE,
+        DEFAULT_RIGHT_LEG_POSE,
+    ];
+    for part in PosePart::ALL {
+        let rot = stand.pose(part);
+        if rot != defaults[part as usize] {
+            pose.set(part.nbt_key(), rotations_tag(rot));
+        }
+    }
+    nbt.set("Pose", pose);
+    nbt
+}
+
+/// Convertit une entité Java `minecraft:armor_stand` en armor stand moteur.
+/// `None` pour un autre id.
+pub fn armor_stand_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::entity::armor_stand::ArmorStand> {
+    use crate::entity::armor_stand::{
+        ArmorStand, PosePart, DEFAULT_BODY_POSE, DEFAULT_HEAD_POSE, DEFAULT_LEFT_ARM_POSE,
+        DEFAULT_LEFT_LEG_POSE, DEFAULT_RIGHT_ARM_POSE, DEFAULT_RIGHT_LEG_POSE,
+    };
+    if !crate::entity::registry::is_armor_stand(&entity.id) {
+        return None;
+    }
+    let raw = &entity.raw;
+    let yaw = raw
+        .get("Rotation")
+        .and_then(Tag::as_list)
+        .and_then(|list| list.first())
+        .and_then(tag_f32_value)
+        .map(java_yaw_to_engine)
+        .unwrap_or(90.0);
+    let pitch = raw
+        .get("Rotation")
+        .and_then(Tag::as_list)
+        .and_then(|list| list.get(1))
+        .and_then(tag_f32_value)
+        .unwrap_or(0.0);
+    let mut stand = ArmorStand::new(
+        cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z),
+        yaw,
+        entity.uuid,
+    );
+    stand.pitch = pitch;
+    stand.health = entity.health.unwrap_or(20.0);
+    stand.on_ground = raw
+        .get("OnGround")
+        .and_then(Tag::as_i8)
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    stand.no_gravity = raw
+        .get("NoGravity")
+        .and_then(Tag::as_i8)
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    stand.velocity = raw
+        .get("Motion")
+        .and_then(Tag::as_list)
+        .map(|list| {
+            cgmath::Vector3::new(
+                list.first().and_then(tag_f32_value).unwrap_or(0.0),
+                list.get(1).and_then(tag_f32_value).unwrap_or(0.0),
+                list.get(2).and_then(tag_f32_value).unwrap_or(0.0),
+            )
+        })
+        .unwrap_or_else(|| cgmath::Vector3::new(0.0, 0.0, 0.0));
+    let flag = |key: &str| {
+        raw.get(key)
+            .and_then(Tag::as_i8)
+            .map(|v| v != 0)
+            .unwrap_or(false)
+    };
+    stand.invisible = flag("Invisible");
+    stand.small = flag("Small");
+    stand.show_arms = flag("ShowArms");
+    stand.no_base_plate = flag("NoBasePlate");
+    stand.marker = flag("Marker");
+    stand.disabled_slots = raw.get("DisabledSlots").and_then(nbt_int).unwrap_or(0);
+
+    let slot = |key: &str, index: usize| {
+        raw.get(key)
+            .and_then(Tag::as_list)
+            .and_then(|list| list.get(index))
+            .map(|tag| parse_equipped_item(tag, DEFAULT_EQUIPMENT_DROP_CHANCE))
+            .unwrap_or_default()
+    };
+    stand.equipment.feet = slot("ArmorItems", 0);
+    stand.equipment.legs = slot("ArmorItems", 1);
+    stand.equipment.chest = slot("ArmorItems", 2);
+    stand.equipment.head = slot("ArmorItems", 3);
+    stand.equipment.main_hand = slot("HandItems", 0);
+    stand.equipment.off_hand = slot("HandItems", 1);
+    stand.equipment.from_java = true;
+
+    let pose = raw.get("Pose");
+    let read = |part: PosePart, default| {
+        rotations_from_tag(pose.and_then(|p| p.get(part.nbt_key())), default)
+    };
+    stand.set_pose(PosePart::Head, read(PosePart::Head, DEFAULT_HEAD_POSE));
+    stand.set_pose(PosePart::Body, read(PosePart::Body, DEFAULT_BODY_POSE));
+    stand.set_pose(
+        PosePart::LeftArm,
+        read(PosePart::LeftArm, DEFAULT_LEFT_ARM_POSE),
+    );
+    stand.set_pose(
+        PosePart::RightArm,
+        read(PosePart::RightArm, DEFAULT_RIGHT_ARM_POSE),
+    );
+    stand.set_pose(
+        PosePart::LeftLeg,
+        read(PosePart::LeftLeg, DEFAULT_LEFT_LEG_POSE),
+    );
+    stand.set_pose(
+        PosePart::RightLeg,
+        read(PosePart::RightLeg, DEFAULT_RIGHT_LEG_POSE),
+    );
+    Some(stand)
+}
+
+// ── Cristaux de l'End (`EndCrystal.java`) ────────────────────────────────────
+//
+// Références : `EndCrystal.addAdditionalSaveData` écrit `BeamTarget` (compound
+// `X`/`Y`/`Z` de `NbtUtils.writeBlockPos`, uniquement si non nul) puis
+// `ShowBottom` (`putBoolean`, toujours écrit). `readAdditionalSaveData` ne lit
+// `BeamTarget` que si c'est un compound (type 10) et `ShowBottom` que si c'est
+// un Byte (type 1) ; défauts de `defineSynchedData` : aucun faisceau, base
+// visible (`true`). `EndCrystal.time` n'est pas persisté par Vanilla : il est
+// initialisé aléatoirement à la création (`EndCrystal.<init>`), l'import
+// repart donc de 0 comme les cristaux reconstruits.
+//
+// Comme tout le module, les Y NBT sont en coordonnées Vanilla : `Pos` et
+// `BeamTarget` sont convertis `y_moteur = y_Java + 64` à l'import et
+// `y_Java = y_moteur − 64` à l'export.
+
+/// Id Java d'un cristal de l'End (`EntityType.END_CRYSTAL`).
+pub fn is_end_crystal_id(id: &str) -> bool {
+    id.strip_prefix("minecraft:").unwrap_or(id) == "end_crystal"
+}
+
+/// NBT Java d'un `EndCrystal` : clone `raw` (champs inconnus préservés) puis
+/// réécrit `id`, `UUID`, `Pos`, `BeamTarget` (retiré si `beam_target` est
+/// `None`, comme `addAdditionalSaveData`) et `ShowBottom`.
+pub fn end_crystal_nbt(
+    raw: Option<&Tag>,
+    uuid: [i32; 4],
+    crystal: &crate::entity::boss::EndCrystal,
+) -> Tag {
+    let mut nbt = entity_base(raw, "minecraft:end_crystal", uuid);
+    nbt.set(
+        "Pos",
+        pos_tag(crystal.position.x, crystal.position.y, crystal.position.z),
+    );
+    if let Some([x, y, z]) = crystal.beam_target {
+        nbt.set(
+            "BeamTarget",
+            Tag::Compound(vec![
+                ("X".to_string(), Tag::Int(x)),
+                ("Y".to_string(), Tag::Int(y - 64)),
+                ("Z".to_string(), Tag::Int(z)),
+            ]),
+        );
+    } else {
+        nbt.remove("BeamTarget");
+    }
+    nbt.set("ShowBottom", Tag::Byte(crystal.show_bottom as i8));
+    nbt
+}
+
+/// Lit `BeamTarget` (`NbtUtils.readBlockPos` : compound `X`/`Y`/`Z`, Int) en
+/// coordonnées moteur. `None` si absent ou d'un autre type (`load` Java
+/// n'accepte que le type compound 10).
+fn beam_target_from_nbt(raw: &Tag) -> Option<[i32; 3]> {
+    let tag = raw.get("BeamTarget")?;
+    if tag.as_compound().is_none() {
+        return None;
+    }
+    // `CompoundTag.getInt` : 0 pour une clé absente ou d'un autre type.
+    let x = tag.get("X").and_then(nbt_int).unwrap_or(0);
+    let y = tag.get("Y").and_then(nbt_int).unwrap_or(0);
+    let z = tag.get("Z").and_then(nbt_int).unwrap_or(0);
+    Some([x, y + 64, z])
+}
+
+/// Convertit une entité Java `minecraft:end_crystal` en `EndCrystal` moteur.
+/// `None` pour un autre id.
+///
+/// `Pos` est déjà en coordonnées moteur dans [`crate::world::java::JavaEntity`]
+/// (`y = y_Java + 64`) ; `BeamTarget` est converti de la même façon. Sans
+/// `ShowBottom`, `defineSynchedData` impose `true`.
+pub fn end_crystal_from_java(
+    entity: &crate::world::java::JavaEntity,
+) -> Option<crate::entity::boss::EndCrystal> {
+    if !is_end_crystal_id(&entity.id) {
+        return None;
+    }
+    let show_bottom = entity
+        .raw
+        .get("ShowBottom")
+        .and_then(nbt_bool)
+        .unwrap_or(true);
+    Some(crate::entity::boss::EndCrystal {
+        position: cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z),
+        alive: true,
+        beam_target: beam_target_from_nbt(&entity.raw),
+        show_bottom,
+        time: 0,
+        invulnerable: false,
+        removed: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgmath::Vector3;
+
+    fn data() -> bool {
+        crate::minecraft_data::init()
+    }
+
+    fn zombie() -> Mob {
+        let mut rng = 0x1234_5678u32;
+        Mob::new(MobKind::Zombie, Vector3::new(1.5, 70.0, -3.25), &mut rng)
+    }
+
+    /// 1. UUID v4 : version + variante forcées, forme `8-4-4-4-12`.
+    #[test]
+    fn uuid_from_parts_version_et_variante() {
+        let uuid = uuid_from_parts(0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00);
+        let b = uuid[1] as u32;
+        let c = uuid[2] as u32;
+        // Version 4 dans le 3e groupe (nibble bits 12-15).
+        assert_eq!((b >> 12) & 0xF, 0x4, "version v4");
+        // Variante RFC 4122 dans le 4e groupe (bits 30-31 = 10).
+        assert_eq!((c >> 30) & 0x3, 0b10, "variante RFC 4122");
+        // Les autres bits sont conservés.
+        assert_eq!(uuid[0] as u32, 0x1122_3344);
+        assert_eq!(b & 0xFFFF_0FFF, 0x5566_0788);
+        assert_eq!(c & 0x3FFF_FFFF, 0x19AA_BBCC);
+        assert_eq!(uuid[3] as u32, 0xDDEE_FF00);
+
+        let s = uuid_to_java_string(uuid);
+        assert_eq!(s.len(), 36, "8-4-4-4-12 = 36 caractères");
+        let dashes: Vec<usize> = s
+            .char_indices()
+            .filter(|(_, c)| *c == '-')
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(dashes, vec![8, 13, 18, 23], "tirets aux bonnes positions");
+        let groups: Vec<&str> = s.split('-').collect();
+        assert!(groups[2].starts_with('4'), "3e groupe = version 4");
+        assert!(
+            matches!(groups[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'),
+            "4e groupe = variante 10xx : {}",
+            groups[3]
+        );
+    }
+
+    /// 2. Aller-retour du yaw à ±epsilon.
+    #[test]
+    fn yaw_round_trip() {
+        for x in [-180.0f32, -37.5, 0.0, 12.34, 90.0, 359.0] {
+            let back = engine_yaw_to_java(java_yaw_to_engine(x));
+            assert!((back - x).abs() < 1e-4, "x={x} back={back}");
+        }
+        // Offset exact : moteur 90° (+Z) = Java 0° (sud).
+        assert_eq!(engine_yaw_to_java(90.0), 0.0);
+        assert_eq!(java_yaw_to_engine(0.0), 90.0);
+    }
+
+    /// 3. `item_stack_nbt` : `tag`/`Damage` préservés pour le même id, `Count`
+    /// mis à jour ; compound neuf si l'id diffère.
+    #[test]
+    fn item_stack_preserve_ou_reinitialise() {
+        assert!(data(), "données Prismarine requises");
+        let stone = crate::minecraft_data::id_by_name("stone").expect("stone");
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:stone".to_string())),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("Damage".to_string(), Tag::Int(7))]),
+            ),
+        ]);
+        let out = item_stack_nbt(stone, stone, 64, Some(&raw));
+        // `tag` (donc `Damage`) préservé à l'identique, `Count` réécrit.
+        assert_eq!(out.get("tag"), raw.get("tag"));
+        assert_eq!(
+            out.get("tag")
+                .and_then(|t| t.get("Damage"))
+                .and_then(Tag::as_i32),
+            Some(7)
+        );
+        assert_eq!(out.get("Count").and_then(Tag::as_i8), Some(64));
+        assert_eq!(out.get("id").and_then(Tag::as_str), Some("minecraft:stone"));
+
+        // Id différent → compound neuf sans `tag`.
+        let other = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:dirt".to_string())),
+            ("Count".to_string(), Tag::Byte(3)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("Damage".to_string(), Tag::Int(9))]),
+            ),
+        ]);
+        let out = item_stack_nbt(stone, stone, 2, Some(&other));
+        assert!(out.get("tag").is_none(), "id différent = tag abandonné");
+        assert_eq!(out.get("Count").and_then(Tag::as_i8), Some(2));
+        assert_eq!(out.get("id").and_then(Tag::as_str), Some("minecraft:stone"));
+
+        // `Count` borné à 127.
+        assert_eq!(
+            item_stack_nbt(stone, stone, 999, None)
+                .get("Count")
+                .and_then(Tag::as_i8),
+            Some(127)
+        );
+    }
+
+    /// 4. `item_entity_nbt(None, …)` contient tous les champs attendus.
+    #[test]
+    fn item_entity_none_contient_les_champs() {
+        assert!(data(), "données Prismarine requises");
+        let mut rng = 0xABCD_EF01u32;
+        let item = ItemEntity::spawn_item(1, 1, 3, 10, 70, 10, &mut rng);
+        let uuid = uuid_from_parts(1, 2, 3, 4);
+        let nbt = item_entity_nbt(None, uuid, &item);
+        for key in [
+            "id",
+            "UUID",
+            "Item",
+            "Pos",
+            "Motion",
+            "Age",
+            "PickupDelay",
+            "Health",
+            "OnGround",
+            "Rotation",
+        ] {
+            assert!(nbt.get(key).is_some(), "champ manquant : {key}");
+        }
+        assert_eq!(nbt.get("id").and_then(Tag::as_str), Some("minecraft:item"));
+        assert!(matches!(nbt.get("UUID"), Some(Tag::IntArray(v)) if v.len() == 4));
+        // Pos.y = y moteur − 64.
+        match nbt.get("Pos").and_then(|t| t.as_list()) {
+            Some(items) => {
+                assert_eq!(items[1], Tag::Double((item.position.y - 64.0) as f64));
+                assert_eq!(items.len(), 3);
+            }
+            None => panic!("Pos absent"),
+        }
+        assert!(matches!(
+            nbt.get("Item").and_then(|t| t.as_compound()),
+            Some(_)
+        ));
+        assert!(matches!(nbt.get("Age"), Some(Tag::Short(_))));
+        assert!(matches!(nbt.get("PickupDelay"), Some(Tag::Short(_))));
+        assert!(matches!(nbt.get("Health"), Some(Tag::Short(5))));
+    }
+
+    /// 5. `mob_entity_nbt` : équipement/`CustomName` byte-identiques, mais
+    /// `Pos`/`Rotation`/`Age` réécrits.
+    #[test]
+    fn mob_entity_preserve_equipement_et_reecrit_position() {
+        assert!(data(), "données Prismarine requises");
+        let raw = Tag::Compound(vec![
+            (
+                "ArmorItems".to_string(),
+                repeated_list(10, Tag::Compound(vec![]), 4),
+            ),
+            (
+                "HandItems".to_string(),
+                repeated_list(10, Tag::Compound(vec![]), 2),
+            ),
+            (
+                "CustomName".to_string(),
+                Tag::String("\"Gérard\"".to_string()),
+            ),
+            ("Brain".to_string(), Tag::Compound(vec![])),
+            ("Pos".to_string(), pos_tag(0.0, 0.0, 0.0)),
+            ("Rotation".to_string(), rotation_tag(0.0, 0.0)),
+            ("Age".to_string(), Tag::Short(1234)),
+        ]);
+        let mut mob = zombie();
+        mob.position = Vector3::new(10.0, 80.0, 20.0);
+        mob.yaw = 180.0;
+        mob.head_pitch = 25.0;
+        mob.breed_cooldown = 6000;
+        let uuid = uuid_from_parts(9, 8, 7, 6);
+        let out = mob_entity_nbt(Some(&raw), uuid, &mob);
+
+        // Champs préservés à l'identique.
+        for key in ["ArmorItems", "HandItems", "CustomName", "Brain"] {
+            assert_eq!(out.get(key), raw.get(key), "{key} doit être intact");
+        }
+        // Champs réécrits.
+        assert_ne!(out.get("Pos"), raw.get("Pos"));
+        assert_ne!(out.get("Rotation"), raw.get("Rotation"));
+        assert_ne!(out.get("Age"), raw.get("Age"));
+        assert_eq!(out.get("Age"), Some(&Tag::Int(6000)));
+        assert_eq!(out.get("ForcedAge"), Some(&Tag::Int(0)));
+        // Rotation Java = yaw − 90.
+        match out.get("Rotation").and_then(|t| t.as_list()) {
+            Some(items) => {
+                assert_eq!(items[0], Tag::Float(90.0));
+                assert_eq!(items[1], Tag::Float(25.0));
+            }
+            None => panic!("Rotation absente"),
+        }
+        assert_eq!(
+            out.get("id").and_then(Tag::as_str),
+            Some("minecraft:zombie")
+        );
+
+        // Bébé : Age négatif.
+        let mut baby = zombie();
+        baby.baby = true;
+        baby.baby_age = 24_000;
+        let out = mob_entity_nbt(None, uuid, &baby);
+        assert_eq!(out.get("Age"), Some(&Tag::Int(-24_000)));
+    }
+
+    /// 6. `new_mob_nbt` : listes d'équipement vides + chances de drop.
+    #[test]
+    fn new_mob_nbt_equipement_et_drops() {
+        let mob = zombie();
+        let uuid = uuid_from_parts(1, 1, 1, 1);
+        let nbt = new_mob_nbt(uuid, &mob);
+
+        match nbt.get("ArmorItems") {
+            Some(Tag::List { elem_type, items }) => {
+                assert_eq!(*elem_type, 10);
+                assert_eq!(items.len(), 4, "4 slots d'armure");
+                assert!(items
+                    .iter()
+                    .all(|t| t.as_compound().is_some_and(|v| v.is_empty())));
+            }
+            other => panic!("ArmorItems = {other:?}"),
+        }
+        match nbt.get("HandItems") {
+            Some(Tag::List { items, .. }) => assert_eq!(items.len(), 2, "2 mains"),
+            other => panic!("HandItems = {other:?}"),
+        }
+        match nbt.get("ArmorDropChances") {
+            Some(Tag::List { elem_type, items }) => {
+                assert_eq!(*elem_type, 5);
+                assert_eq!(items.len(), 4);
+                assert!(items.iter().all(|t| *t == Tag::Float(0.085)));
+            }
+            other => panic!("ArmorDropChances = {other:?}"),
+        }
+        match nbt.get("HandDropChances") {
+            Some(Tag::List { items, .. }) => {
+                assert_eq!(items.len(), 2);
+                assert!(items.iter().all(|t| *t == Tag::Float(0.085)));
+            }
+            other => panic!("HandDropChances = {other:?}"),
+        }
+        assert_eq!(nbt.get("PersistenceRequired"), Some(&Tag::Byte(0)));
+
+        // Slime : `Size` présent.
+        let mut rng = 7u32;
+        let mut slime = Mob::new(MobKind::Slime, Vector3::new(0.0, 64.0, 0.0), &mut rng);
+        slime.size = 2;
+        let nbt = new_mob_nbt(uuid, &slime);
+        assert_eq!(nbt.get("Size"), Some(&Tag::Int(2)));
+        assert_eq!(nbt.get("id").and_then(Tag::as_str), Some("minecraft:slime"));
+    }
+
+    /// Pile d'`ItemStack` Java minimale.
+    fn java_stack(id: &str, count: i8, tag: Option<Tag>) -> Tag {
+        let mut stack = Tag::Compound(vec![
+            ("id".to_string(), Tag::String(format!("minecraft:{id}"))),
+            ("Count".to_string(), Tag::Byte(count)),
+        ]);
+        if let Some(tag) = tag {
+            stack.set("tag", tag);
+        }
+        stack
+    }
+
+    /// 6b. `apply_equipment_nbt` : 4 armures + 2 mains, métadonnées et chances
+    /// lues, puis export sans perte ni duplication.
+    #[test]
+    fn equipement_java_parse_et_round_trip() {
+        assert!(data(), "données Prismarine requises");
+        let head_tag = Tag::Compound(vec![
+            (
+                "Enchantments".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        (
+                            "id".to_string(),
+                            Tag::String("minecraft:protection".to_string()),
+                        ),
+                        ("lvl".to_string(), Tag::Short(3)),
+                    ])],
+                },
+            ),
+            ("MyModData".to_string(), Tag::String("keep-me".to_string())),
+        ]);
+        let sword_tag = Tag::Compound(vec![
+            ("Damage".to_string(), Tag::Int(12)),
+            ("RepairCost".to_string(), Tag::Int(4)),
+        ]);
+        let raw = Tag::Compound(vec![
+            (
+                "ArmorItems".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        java_stack("iron_boots", 1, None),
+                        Tag::Compound(vec![]),
+                        java_stack("diamond_chestplate", 1, None),
+                        java_stack("turtle_helmet", 1, Some(head_tag.clone())),
+                    ],
+                },
+            ),
+            (
+                "HandItems".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        java_stack("diamond_sword", 1, Some(sword_tag)),
+                        java_stack("shield", 1, None),
+                    ],
+                },
+            ),
+            (
+                "ArmorDropChances".to_string(),
+                Tag::List {
+                    elem_type: 5,
+                    items: vec![
+                        Tag::Float(0.0),
+                        Tag::Float(0.085),
+                        Tag::Float(0.1),
+                        Tag::Float(1.5),
+                    ],
+                },
+            ),
+            (
+                "HandDropChances".to_string(),
+                Tag::List {
+                    elem_type: 5,
+                    items: vec![Tag::Float(2.0), Tag::Float(0.05)],
+                },
+            ),
+        ]);
+        let mut mob = zombie();
+        apply_equipment_nbt(&raw, &mut mob);
+        assert!(mob.equipment.from_java);
+        assert!(!mob.equipment.is_empty());
+        // Ordre ArmorItems : pieds, jambes, torse, tête.
+        assert_eq!(
+            mob.equipment.feet.stack.id,
+            crate::minecraft_data::item_id_by_name("iron_boots").unwrap() as u16
+        );
+        assert!(mob.equipment.legs.stack.is_empty());
+        assert_eq!(
+            mob.equipment.chest.stack.id,
+            crate::minecraft_data::item_id_by_name("diamond_chestplate").unwrap() as u16
+        );
+        assert_eq!(mob.equipment.armor_drop_chances, [0.0, 0.085, 0.1, 1.5]);
+        assert_eq!(mob.equipment.hand_drop_chances, [2.0, 0.05]);
+        // Métadonnées typées (enchantement, dégâts) + NBT brut conservé.
+        let head = mob.equipment.head.meta.as_ref().expect("meta casque");
+        assert_eq!(head.level("protection"), 3);
+        assert_eq!(
+            mob.equipment.head.raw.as_ref().and_then(|s| s.get("tag")),
+            Some(&head_tag)
+        );
+        let sword = mob.equipment.main_hand.meta.as_ref().expect("meta épée");
+        assert_eq!(sword.damage, 12);
+        assert_eq!(sword.repair_cost, 4);
+
+        // Export : listes réécrites, aucun compound dupliqué/perdu.
+        let uuid = uuid_from_parts(1, 2, 3, 4);
+        let out = mob_entity_nbt(Some(&raw), uuid, &mob);
+        assert_eq!(out.get("ArmorItems"), raw.get("ArmorItems"));
+        assert_eq!(out.get("HandItems"), raw.get("HandItems"));
+        assert_eq!(out.get("ArmorDropChances"), raw.get("ArmorDropChances"));
+        assert_eq!(out.get("HandDropChances"), raw.get("HandDropChances"));
+        for key in ["ArmorItems", "HandItems"] {
+            match out.get(key).and_then(Tag::as_list) {
+                Some(items) => assert!(items.len() <= 4, "{key} non dupliquée"),
+                None => panic!("{key} absente à l'export"),
+            }
+        }
+        assert_eq!(
+            out.get("ArmorItems")
+                .and_then(Tag::as_list)
+                .and_then(|l| l.get(3))
+                .and_then(|s| s.get("tag"))
+                .and_then(|t| t.get("MyModData"))
+                .and_then(Tag::as_str),
+            Some("keep-me"),
+            "clé inconnue du tag d'item préservée"
+        );
+
+        // Un second export est idempotent (pas d'accumulation de listes).
+        let out2 = mob_entity_nbt(Some(&out), uuid, &mob);
+        assert_eq!(out2.get("ArmorItems"), out.get("ArmorItems"));
+        assert_eq!(out2.get("HandItems"), out.get("HandItems"));
+
+        // Ré-import : mêmes piles et mêmes chances.
+        let mut again = zombie();
+        apply_equipment_nbt(&out, &mut again);
+        assert_eq!(again.equipment, mob.equipment);
+    }
+
+    /// 6c. Un item Java inconnu (mod) n'est pas rendu mais reste intact à
+    /// l'export ; aucun panic, l'équipement est considéré non vide.
+    #[test]
+    fn equipement_item_inconnu_preserve() {
+        assert!(data(), "données Prismarine requises");
+        let unknown = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("mod:jetpack".to_string())),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("Thrust".to_string(), Tag::Int(9))]),
+            ),
+        ]);
+        let raw = Tag::Compound(vec![
+            (
+                "ArmorItems".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        Tag::Compound(vec![]),
+                        Tag::Compound(vec![]),
+                        unknown.clone(),
+                        Tag::Compound(vec![]),
+                    ],
+                },
+            ),
+            (
+                "HandItems".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![unknown.clone(), Tag::Compound(vec![])],
+                },
+            ),
+        ]);
+        let mut mob = zombie();
+        apply_equipment_nbt(&raw, &mut mob);
+        assert!(mob.equipment.chest.stack.is_empty());
+        assert!(!mob.equipment.chest.is_empty(), "NBT inconnu conservé");
+        assert_eq!(mob.equipment.chest.raw, Some(unknown.clone()));
+        // Rendu : aucune pièce d'armure, aucun objet tenu, pas de panic.
+        let visuals = mob.render_visuals();
+        assert!(!visuals.equipment.has_armor());
+        assert!(!visuals.equipment.has_items());
+
+        let out = mob_entity_nbt(Some(&raw), uuid_from_parts(4, 3, 2, 1), &mob);
+        let armor = out
+            .get("ArmorItems")
+            .and_then(Tag::as_list)
+            .expect("ArmorItems");
+        let hands = out
+            .get("HandItems")
+            .and_then(Tag::as_list)
+            .expect("HandItems");
+        assert_eq!(armor.get(2), Some(&unknown));
+        assert_eq!(hands.first(), Some(&unknown));
+        assert_eq!(armor.len(), 4);
+        assert_eq!(hands.len(), 2);
+    }
+
+    /// 7. `equipment_drops` : chance garantie (> 1) largue la pile d'origine
+    /// (`tag`/`Damage` préservés), chance nulle ne largue rien.
+    #[test]
+    fn equipment_drops_garantie_et_chance_nulle() {
+        let sword = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_sword".to_string()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("Damage".to_string(), Tag::Int(7))]),
+            ),
+        ]);
+        let empty = Tag::Compound(vec![]);
+        // Main droite garantie (chance 2.0), off-hand chance 0.0.
+        let raw = Tag::Compound(vec![
+            (
+                "HandItems".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![sword.clone(), empty.clone()],
+                },
+            ),
+            (
+                "HandDropChances".to_string(),
+                Tag::List {
+                    elem_type: 5,
+                    items: vec![Tag::Float(2.0), Tag::Float(0.0)],
+                },
+            ),
+            ("ArmorItems".to_string(), repeated_list(10, empty, 4)),
+        ]);
+        let mut rng = 0x1234u32;
+        // `recently_hit = false` suffit : la chance > 1 garantit le drop.
+        let out = equipment_drops(&raw, &mut rng, false);
+        assert_eq!(out.len(), 1, "un seul slot garanti");
+        assert_eq!(out[0], sword, "pile d'origine byte-identique (tag/Damage)");
+        // Le tag est bien conservé.
+        assert_eq!(
+            out[0]
+                .get("tag")
+                .and_then(|t| t.get("Damage"))
+                .and_then(Tag::as_i32),
+            Some(7)
+        );
+    }
+
+    /// 8. `equipment_drops` : la malédiction de disparition bloque le drop,
+    /// et sans « coup récent » une chance normale ne largue rien.
+    #[test]
+    fn equipment_drops_malediction_et_non_recent() {
+        let cursed = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:netherite_helmet".to_string()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![(
+                    "Enchantments".to_string(),
+                    Tag::List {
+                        elem_type: 10,
+                        items: vec![Tag::Compound(vec![(
+                            "id".to_string(),
+                            Tag::String("minecraft:vanishing_curse".to_string()),
+                        )])],
+                    },
+                )]),
+            ),
+        ]);
+        let raw = Tag::Compound(vec![
+            (
+                "ArmorItems".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        Tag::Compound(vec![]),
+                        Tag::Compound(vec![]),
+                        Tag::Compound(vec![]),
+                        cursed,
+                    ],
+                },
+            ),
+            (
+                "ArmorDropChances".to_string(),
+                repeated_list(5, Tag::Float(2.0), 4),
+            ),
+        ]);
+        let mut rng = 0x99u32;
+        assert!(
+            equipment_drops(&raw, &mut rng, true).is_empty(),
+            "vanishing curse : jamais largué"
+        );
+
+        // Chance normale sans coup récent : condition `(recently_hit || flag)`.
+        let normal = Tag::Compound(vec![
+            (
+                "ArmorItems".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        Tag::Compound(vec![]),
+                        Tag::Compound(vec![]),
+                        Tag::Compound(vec![]),
+                        Tag::Compound(vec![(
+                            "id".to_string(),
+                            Tag::String("minecraft:golden_helmet".to_string()),
+                        )]),
+                    ],
+                },
+            ),
+            (
+                "ArmorDropChances".to_string(),
+                repeated_list(5, Tag::Float(0.085), 4),
+            ),
+        ]);
+        assert!(equipment_drops(&normal, &mut rng, false).is_empty());
+        // Avec coup récent et chance 1.0 (< 1 toujours vrai) : largué.
+        let raw_chance_un = {
+            let mut t = normal.clone();
+            t.set("ArmorDropChances", repeated_list(5, Tag::Float(1.0), 4));
+            t
+        };
+        assert_eq!(equipment_drops(&raw_chance_un, &mut rng, true).len(), 1);
+    }
+
+    /// 9. `new_mob_uuid` : v4 valide et distincte à chaque appel.
+    #[test]
+    fn new_mob_uuid_est_v4() {
+        let mut rng = 42u32;
+        let a = new_mob_uuid(&mut rng);
+        let b = new_mob_uuid(&mut rng);
+        assert_ne!(a, b, "deux tirages distincts");
+        for uuid in [a, b] {
+            assert_eq!((uuid[1] as u32 >> 12) & 0xF, 0x4, "version 4");
+            assert_eq!((uuid[2] as u32 >> 30) & 0x3, 0b10, "variante RFC 4122");
+        }
+    }
+
+    /// Aller-retour Java d'un villageois : `VillagerData` (`type`, `profession`,
+    /// `level`) + `Xp`, position/UUID/Health, champs inconnus (`Brain`,
+    /// `CustomOffer`, clé custom) préservés ; `Offers` relu et réécrit.
+    #[test]
+    fn villageois_round_trip_villager_data() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = uuid_from_parts(1, 2, 3, 4);
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:villager".to_string()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "VillagerData".to_string(),
+                Tag::Compound(vec![
+                    (
+                        "type".to_string(),
+                        Tag::String("minecraft:taiga".to_string()),
+                    ),
+                    (
+                        "profession".to_string(),
+                        Tag::String("minecraft:librarian".to_string()),
+                    ),
+                    ("level".to_string(), Tag::Int(4)),
+                    ("CustomKey".to_string(), Tag::String("gardée".to_string())),
+                ]),
+            ),
+            ("Xp".to_string(), Tag::Int(321)),
+            ("Health".to_string(), Tag::Float(17.0)),
+            ("Brain".to_string(), Tag::Compound(vec![])),
+            (
+                "Offers".to_string(),
+                compound(&[(
+                    "Recipes",
+                    Tag::List {
+                        elem_type: 10,
+                        items: vec![compound(&[
+                            ("buy", stack("minecraft:emerald")),
+                            ("sell", stack("minecraft:emerald")),
+                            ("buyB", Tag::Compound(vec![])),
+                            ("uses", Tag::Int(2)),
+                            ("maxUses", Tag::Int(12)),
+                            ("rewardExp", Tag::Byte(1)),
+                            ("xp", Tag::Int(5)),
+                            ("priceMultiplier", Tag::Float(0.05)),
+                            ("specialPrice", Tag::Int(0)),
+                            ("demand", Tag::Int(0)),
+                            ("CustomOffer", Tag::String("gardé".to_string())),
+                        ])],
+                    },
+                )]),
+            ),
+        ]);
+        let mut rng = 0x5678u32;
+        let mut mob = Mob::new(MobKind::Villager, Vector3::new(12.5, 70.0, -3.5), &mut rng);
+        mob.villager = Some(crate::entity::villager::state_from_java(
+            &raw,
+            mob.position,
+            &mut rng,
+        ));
+        mob.health = 17.0;
+        mob.yaw = 135.0;
+        let out = mob_entity_nbt(Some(&raw), uuid, &mob);
+
+        assert_eq!(
+            out.get("id").and_then(Tag::as_str),
+            Some("minecraft:villager")
+        );
+        assert_eq!(out.get("Health"), Some(&Tag::Float(17.0)));
+        assert_eq!(out.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
+        assert!(out.get("Pos").is_some(), "Pos réécrit");
+        assert!(out.get("Motion").is_some(), "Motion présent");
+        assert!(out.get("Rotation").is_some(), "Rotation présente");
+
+        let data_tag = out.get("VillagerData").expect("VillagerData");
+        assert_eq!(
+            data_tag.get("type").and_then(Tag::as_str),
+            Some("minecraft:taiga")
+        );
+        assert_eq!(
+            data_tag.get("profession").and_then(Tag::as_str),
+            Some("minecraft:librarian"),
+            "profession réécrite avec namespace"
+        );
+        assert_eq!(data_tag.get("level").and_then(Tag::as_i32), Some(4));
+        assert_eq!(
+            data_tag.get("CustomKey").and_then(Tag::as_str),
+            Some("gardée"),
+            "clé inconnue de VillagerData préservée"
+        );
+        assert_eq!(out.get("Xp").and_then(Tag::as_i32), Some(321));
+        assert_eq!(out.get("Brain"), raw.get("Brain"), "Brain intact");
+        assert_eq!(out.get("Offers"), raw.get("Offers"), "Offers brut intact");
+
+        // Import : l'état moteur relit type/profession/niveau/XP.
+        let parsed = crate::world::java::parse_entity(&out).expect("JavaEntity");
+        assert_eq!(parsed.id, "minecraft:villager");
+        let state = crate::entity::villager::state_from_java(
+            &parsed.raw,
+            cgmath::Vector3::new(parsed.pos.x, parsed.pos.y, parsed.pos.z),
+            &mut rng,
+        );
+        assert_eq!(
+            state.profession(),
+            crate::minecraft_data::Profession::Librarian
+        );
+        assert_eq!(state.level(), 4);
+        assert_eq!(state.xp(), 321);
+        assert_eq!(state.villager_type, "taiga");
+        assert_eq!(state.offers.len(), 1, "offre Java relue, pas régénérée");
+        assert_eq!(state.uses, vec![2], "uses Java relus");
+        assert!(matches!(state.offer_raw.as_slice(), [Some(_)]));
+        // `uses` et `specialPrice` réécrits à l'export, champ inconnu préservé.
+        let recipes = out
+            .get("Offers")
+            .and_then(|o| o.get("Recipes"))
+            .and_then(Tag::as_list)
+            .expect("Offers.Recipes exporté");
+        assert_eq!(recipes[0].get("uses").and_then(Tag::as_i32), Some(2));
+        assert_eq!(
+            recipes[0].get("specialPrice").and_then(Tag::as_i32),
+            Some(0)
+        );
+        assert_eq!(
+            recipes[0].get("CustomOffer").and_then(Tag::as_str),
+            Some("gardé"),
+            "champ d'offre inconnu préservé"
+        );
+    }
+
+    /// Aller-retour Java d'un villageois zombie : `VillagerData`, `Xp`,
+    /// `ConversionTime`/`ConversionPlayer`, `Offers`/`Gossips` et
+    /// `ActiveEffects` (faiblesse) ; la fin de conversion transfère tout au
+    /// villageois et supprime les clés de conversion à l'export.
+    #[test]
+    fn villageois_zombie_conversion_round_trip() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = uuid_from_parts(9, 8, 7, 6);
+        let starter = uuid_from_parts(1, 1, 2, 2);
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:zombie_villager".to_string()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "VillagerData".to_string(),
+                Tag::Compound(vec![
+                    (
+                        "type".to_string(),
+                        Tag::String("minecraft:taiga".to_string()),
+                    ),
+                    (
+                        "profession".to_string(),
+                        Tag::String("minecraft:librarian".to_string()),
+                    ),
+                    ("level".to_string(), Tag::Int(3)),
+                ]),
+            ),
+            ("Xp".to_string(), Tag::Int(88)),
+            ("ConversionTime".to_string(), Tag::Int(120)),
+            (
+                "ConversionPlayer".to_string(),
+                Tag::IntArray(starter.to_vec()),
+            ),
+            (
+                "Gossips".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Target".to_string(), Tag::IntArray(starter.to_vec())),
+                        (
+                            "Type".to_string(),
+                            Tag::String("major_positive".to_string()),
+                        ),
+                        ("Value".to_string(), Tag::Int(3)),
+                    ])],
+                },
+            ),
+            (
+                "Offers".to_string(),
+                Tag::Compound(vec![(
+                    "Recipes".to_string(),
+                    Tag::List {
+                        elem_type: 10,
+                        items: vec![Tag::Compound(vec![])],
+                    },
+                )]),
+            ),
+            (
+                "ActiveEffects".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Id".to_string(), Tag::Byte(18)),
+                        ("Amplifier".to_string(), Tag::Byte(0)),
+                        ("Duration".to_string(), Tag::Int(600)),
+                        ("ShowParticles".to_string(), Tag::Byte(1)),
+                    ])],
+                },
+            ),
+        ]);
+
+        let mut mob = mob_of(MobKind::ZombieVillager);
+        apply_variant_nbt(&raw, &mut mob);
+        assert!(mob.is_converting());
+        assert!(mob.has_effect("minecraft:weakness"));
+        let conversion = mob.zombie_conversion.as_ref().unwrap();
+        assert_eq!(conversion.villager_type, "taiga");
+        assert_eq!(conversion.profession, crate::minecraft_data::Profession::Librarian);
+        assert_eq!(conversion.level, 3);
+        assert_eq!(conversion.villager_xp, 88);
+        assert_eq!(conversion.conversion_starter, Some(starter));
+
+        // Export avant fin : conversion et effets réécrits, Offers/Gossips
+        // préservés.
+        let out = mob_entity_nbt(Some(&raw), uuid, &mob);
+        assert_eq!(out.get("ConversionTime").and_then(Tag::as_i32), Some(120));
+        assert_eq!(
+            out.get("ConversionPlayer"),
+            Some(&Tag::IntArray(starter.to_vec()))
+        );
+        assert_eq!(out.get("Offers"), raw.get("Offers"));
+        assert_eq!(out.get("Gossips"), raw.get("Gossips"));
+        assert_eq!(
+            out.get("VillagerData")
+                .and_then(|d| d.get("profession"))
+                .and_then(Tag::as_str),
+            Some("minecraft:librarian")
+        );
+        let effects = out.get("ActiveEffects").and_then(Tag::as_list).unwrap();
+        assert_eq!(
+            effects[0].get("Id").and_then(Tag::as_i8),
+            Some(18),
+            "faiblesse écrite avec l'Id numérique 1.20.1"
+        );
+
+        // Fin de conversion : villageois, clés de conversion retirées, nausée
+        // écrite, potin de guérison transféré.
+        assert!(mob.finish_zombie_villager_conversion());
+        let after = mob_entity_nbt(Some(&out), uuid, &mob);
+        assert_eq!(after.get("id").and_then(Tag::as_str), Some("minecraft:villager"));
+        assert!(after.get("ConversionTime").is_none());
+        assert!(after.get("ConversionPlayer").is_none());
+        assert_eq!(after.get("Xp").and_then(Tag::as_i32), Some(88));
+        let effects = after.get("ActiveEffects").and_then(Tag::as_list).unwrap();
+        assert_eq!(effects[0].get("Id").and_then(Tag::as_i8), Some(9), "nausée");
+        let gossips = after.get("Gossips").and_then(Tag::as_list).unwrap();
+        assert!(gossips.iter().any(|tag| {
+            tag.get("Type").and_then(Tag::as_str) == Some("major_positive")
+                && tag.get("Value").and_then(Tag::as_i32) == Some(23)
+        }));
+        // `ZombieVillager.finishConversion` transfère `tradeOffers` : l'offre du
+        // zombie est relue par le villageois final (défauts Vanilla écrits).
+        let recipes = after
+            .get("Offers")
+            .and_then(|o| o.get("Recipes"))
+            .and_then(Tag::as_list)
+            .expect("Offers transféré au villageois");
+        assert_eq!(recipes.len(), 1);
+        assert_eq!(recipes[0].get("maxUses").and_then(Tag::as_i32), Some(4));
+        assert_eq!(recipes[0].get("xp").and_then(Tag::as_i32), Some(1));
+        assert_eq!(recipes[0].get("uses").and_then(Tag::as_i32), Some(0));
+    }
+
+    /// Aller-retour Java d'un dragon / wither : id Vanilla, UUID, Health,
+    /// Pos/Motion/Rotation, tags de phase inconnus conservés. L'export
+    /// n'ajoute ni XP ni table de butin (pas de duplication).
+    #[test]
+    fn boss_round_trip_phase_preservee() {
+        assert!(data(), "données Prismarine requises");
+        for (kind, id, phase_key, phase_val) in [
+            (
+                MobKind::EnderDragon,
+                "minecraft:ender_dragon",
+                "DragonPhase",
+                Tag::Int(5),
+            ),
+            (
+                MobKind::Wither,
+                "minecraft:wither",
+                "Invul",
+                Tag::Short(120),
+            ),
+        ] {
+            let uuid = uuid_from_parts(7, 8, 9, 10);
+            let raw = Tag::Compound(vec![
+                ("id".to_string(), Tag::String(id.to_string())),
+                ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+                ("Pos".to_string(), pos_tag(0.0, 70.0, 0.0)),
+                ("Health".to_string(), Tag::Float(123.0)),
+                ("Motion".to_string(), motion_tag(0.1, -0.2, 0.3)),
+                ("Rotation".to_string(), rotation_tag(45.0, -10.0)),
+                (phase_key.to_string(), phase_val.clone()),
+                (
+                    "CustomPhaseData".to_string(),
+                    Tag::Compound(vec![("Ticks".to_string(), Tag::Int(77))]),
+                ),
+            ]);
+            let mut rng = 0x99u32;
+            let mut mob = Mob::new(kind, Vector3::new(0.0, 70.0, 0.0), &mut rng);
+            mob.health = 123.0;
+            mob.yaw = 135.0;
+            let out = mob_entity_nbt(Some(&raw), uuid, &mob);
+
+            assert_eq!(out.get("id").and_then(Tag::as_str), Some(id));
+            assert_eq!(out.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
+            assert_eq!(out.get("Health"), Some(&Tag::Float(123.0)));
+            assert_eq!(out.get("Pos"), raw.get("Pos"));
+            assert!(
+                out.get("Motion").is_some(),
+                "Motion réécrit depuis le runtime"
+            );
+            assert!(out.get("Rotation").is_some());
+            assert_eq!(
+                out.get(phase_key),
+                raw.get(phase_key),
+                "{phase_key} préservé"
+            );
+            assert_eq!(
+                out.get("CustomPhaseData"),
+                raw.get("CustomPhaseData"),
+                "données de phase inconnues préservées"
+            );
+            // Aucun champ d'XP/butin ajouté par l'export.
+            for forbidden in ["Xp", "DeathLootTable", "DeathLootTableSeed", "Offers"] {
+                assert!(
+                    out.get(forbidden).is_none(),
+                    "{forbidden} ne doit pas être inventé"
+                );
+            }
+            let parsed = crate::world::java::parse_entity(&out).expect("JavaEntity boss");
+            assert_eq!(parsed.id, id);
+            assert_eq!(parsed.health, Some(123.0));
+        }
+
+        // Templates générés : UUID et tags de phase initiaux.
+        let mut rng = 3u32;
+        for (kind, marker) in [
+            (MobKind::EnderDragon, "DragonPhase"),
+            (MobKind::Wither, "Invul"),
+        ] {
+            let mut mob = Mob::new(kind, Vector3::new(0.0, 70.0, 0.0), &mut rng);
+            let uuid = uuid_from_parts(4, 5, 6, 7);
+            mob.health = kind.max_health();
+            let nbt = new_mob_nbt(uuid, &mob);
+            assert_eq!(nbt.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
+            assert_eq!(nbt.get("id").and_then(Tag::as_str), Some(kind.name()));
+            assert!(nbt.get(marker).is_some(), "template {marker}");
+            assert!(nbt.get("Health").is_some());
+        }
+    }
+
+    /// Aller-retour d'une entité item enchantée : `ItemMeta` (enchantements,
+    /// nom, dégâts, trim) écrit dans `Item.tag` via `write_to_nbt`, champs
+    /// inconnus de l'item préservés, et métadonnées restaurées à l'import.
+    #[test]
+    fn item_entity_round_trip_meta() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = uuid_from_parts(11, 12, 13, 14);
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:item".to_string())),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            ("Pos".to_string(), pos_tag(0.0, 70.0, 0.0)),
+            (
+                "Item".to_string(),
+                Tag::Compound(vec![
+                    (
+                        "id".to_string(),
+                        Tag::String("minecraft:diamond_sword".to_string()),
+                    ),
+                    ("Count".to_string(), Tag::Byte(1)),
+                    (
+                        "tag".to_string(),
+                        Tag::Compound(vec![
+                            (
+                                "Enchantments".to_string(),
+                                Tag::List {
+                                    elem_type: 10,
+                                    items: vec![Tag::Compound(vec![
+                                        (
+                                            "id".to_string(),
+                                            Tag::String("minecraft:sharpness".to_string()),
+                                        ),
+                                        ("lvl".to_string(), Tag::Short(5)),
+                                    ])],
+                                },
+                            ),
+                            (
+                                "display".to_string(),
+                                Tag::Compound(vec![(
+                                    "Name".to_string(),
+                                    Tag::String("\"Excalibur\"".to_string()),
+                                )]),
+                            ),
+                            ("Damage".to_string(), Tag::Int(12)),
+                            (
+                                "Trim".to_string(),
+                                Tag::Compound(vec![
+                                    (
+                                        "pattern".to_string(),
+                                        Tag::String("minecraft:sentry".to_string()),
+                                    ),
+                                    (
+                                        "material".to_string(),
+                                        Tag::String("minecraft:gold".to_string()),
+                                    ),
+                                ]),
+                            ),
+                            (
+                                "ModUnknown".to_string(),
+                                Tag::String("à garder".to_string()),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let parsed = crate::world::java::parse_entity(&raw).expect("JavaEntity item");
+        let meta = parsed.item_meta.clone().expect("ItemMeta importée");
+        assert_eq!(meta.level("sharpness"), 5);
+        assert_eq!(meta.custom_name.as_deref(), Some("Excalibur"));
+        assert_eq!(meta.damage, 12);
+        assert_eq!(
+            meta.trim.as_ref().map(|t| t.pattern.as_str()),
+            Some("minecraft:sentry")
+        );
+
+        let mut rng = 0xABCDu32;
+        let sword_id = crate::minecraft_data::item_id_by_name("diamond_sword")
+            .and_then(|id| u16::try_from(id).ok())
+            .expect("diamond_sword");
+        let mut item = ItemEntity::spawn_item(sword_id, 0, 1, 0, 0, 0, &mut rng);
+        item.java_uuid = Some(uuid);
+        item.meta = Some(meta.clone());
+        let out = item_entity_nbt(Some(&raw), uuid, &item);
+        let stack = out.get("Item").expect("Item");
+        assert_eq!(
+            stack.get("id").and_then(Tag::as_str),
+            Some("minecraft:diamond_sword")
+        );
+        let tag = stack.get("tag").expect("tag");
+        assert_eq!(
+            tag.get("ModUnknown").and_then(Tag::as_str),
+            Some("à garder"),
+            "champ inconnu préservé"
+        );
+        assert_eq!(tag.get("Damage").and_then(Tag::as_i32), Some(12));
+        assert!(tag.get("Enchantments").is_some());
+        assert!(tag.get("Trim").is_some());
+
+        // Ré-import : mêmes métadonnées.
+        let again = crate::world::java::parse_entity(&out).expect("ré-import");
+        assert_eq!(again.item_meta.as_ref(), Some(&meta));
+    }
+
+    // ── Variantes Vanilla (NBT ↔ MobVariantData) ─────────────────────────────
+
+    fn mob_of(kind: MobKind) -> Mob {
+        let mut rng = 0x2468_ACE0u32;
+        Mob::new(kind, Vector3::new(1.5, 70.0, -3.25), &mut rng)
+    }
+
+    fn compound(entries: &[(&str, Tag)]) -> Tag {
+        Tag::Compound(
+            entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect(),
+        )
+    }
+
+    fn stack(id: &str) -> Tag {
+        compound(&[("id", Tag::String(id.to_string())), ("Count", Tag::Byte(1))])
+    }
+
+    /// Chat (`variant` String ou index, `CollarColor`) : aller-retour NBT sans
+    /// perdre les clés inconnues.
+    #[test]
+    fn variante_chat_parse_et_round_trip() {
+        let mut cat = mob_of(MobKind::Cat);
+        let raw = compound(&[
+            ("variant", Tag::String("minecraft:jellie".to_string())),
+            ("CollarColor", Tag::Byte(12)),
+            ("ModUnknown", Tag::String("à garder".to_string())),
+        ]);
+        apply_variant_nbt(&raw, &mut cat);
+        assert_eq!(cat.variants.cat, Some(CatVariant::Jellie));
+        assert_eq!(cat.variants.cat_collar, Some(SheepColor::Brown));
+
+        let out = mob_entity_nbt(Some(&raw), [1, 2, 3, 4], &cat);
+        assert_eq!(
+            out.get("variant").and_then(Tag::as_str),
+            Some("minecraft:jellie")
+        );
+        assert_eq!(out.get("CollarColor").and_then(Tag::as_i8), Some(12));
+        assert_eq!(
+            out.get("ModUnknown").and_then(Tag::as_str),
+            Some("à garder"),
+            "clé inconnue préservée"
+        );
+
+        // Ré-import idempotent.
+        let mut again = mob_of(MobKind::Cat);
+        apply_variant_nbt(&out, &mut again);
+        assert_eq!(again.variants, cat.variants);
+
+        // Ancienne forme numérique (`variant` Int 3 = siamois).
+        let legacy = compound(&[("variant", Tag::Int(3))]);
+        let mut old_cat = mob_of(MobKind::Cat);
+        apply_variant_nbt(&legacy, &mut old_cat);
+        assert_eq!(old_cat.variants.cat, Some(CatVariant::Siamese));
+    }
+
+    /// Mouton, loup, cheval : couleurs, tonte, marques et armure.
+    #[test]
+    fn variantes_mouton_loup_cheval() {
+        let mut sheep = mob_of(MobKind::Sheep);
+        apply_variant_nbt(
+            &compound(&[("Sheared", Tag::Byte(1)), ("Color", Tag::Byte(14))]),
+            &mut sheep,
+        );
+        assert_eq!(sheep.variants.sheep_sheared, Some(true));
+        assert_eq!(sheep.variants.sheep_color, Some(SheepColor::Red));
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &sheep);
+        assert_eq!(out.get("Sheared").and_then(Tag::as_i8), Some(1));
+        assert_eq!(out.get("Color").and_then(Tag::as_i8), Some(14));
+
+        let mut wolf = mob_of(MobKind::Wolf);
+        apply_variant_nbt(&compound(&[("CollarColor", Tag::Byte(9))]), &mut wolf);
+        assert_eq!(wolf.variants.wolf_collar, Some(SheepColor::Cyan));
+
+        // `Variant` empaqueté : couleur 4 (noir) | marques 3 (white dots) << 8.
+        let mut horse = mob_of(MobKind::Horse);
+        let raw = compound(&[
+            ("Variant", Tag::Int(4 | 3 << 8)),
+            ("ArmorItem", stack("minecraft:diamond_horse_armor")),
+        ]);
+        apply_variant_nbt(&raw, &mut horse);
+        assert_eq!(horse.variants.horse_color, Some(HorseColor::Black));
+        assert_eq!(horse.variants.horse_marking, Some(HorseMarking::WhiteDots));
+        assert_eq!(horse.variants.horse_armor, Some(HorseArmor::Diamond));
+        let out = mob_entity_nbt(Some(&raw), [1, 2, 3, 4], &horse);
+        assert_eq!(out.get("Variant").and_then(Tag::as_i32), Some(4 | 3 << 8));
+        assert_eq!(
+            out.get("ArmorItem")
+                .and_then(|s| s.get("id"))
+                .and_then(Tag::as_str),
+            Some("minecraft:diamond_horse_armor")
+        );
+    }
+
+    /// Perroquet, axolotl, poisson tropical, lapin, renard, lama, mooshroom et
+    /// villageois : clés numériques/chaînes et valeurs par défaut Vanilla.
+    #[test]
+    fn variantes_numeriques_et_templates() {
+        let mut parrot = mob_of(MobKind::Parrot);
+        apply_variant_nbt(&compound(&[("Variant", Tag::Int(4))]), &mut parrot);
+        assert_eq!(parrot.variants.parrot, Some(ParrotVariant::Gray));
+
+        let mut axolotl = mob_of(MobKind::Axolotl);
+        apply_variant_nbt(&compound(&[("Variant", Tag::Int(3))]), &mut axolotl);
+        assert_eq!(axolotl.variants.axolotl, Some(AxolotlVariant::Cyan));
+
+        // Poisson tropical : motif `spotty` (id 5, base large) + couleurs
+        // bleue (11) et rouge (14).
+        let fish = TropicalFishVariant {
+            shape: TropicalFishShape::Large,
+            pattern: TropicalFishPattern::Spotty,
+            base_color: SheepColor::Blue,
+            pattern_color: SheepColor::Red,
+        };
+        let packed = tropical_fish_packed(&fish);
+        let mut tropical = mob_of(MobKind::TropicalFish);
+        apply_variant_nbt(&compound(&[("Variant", Tag::Int(packed))]), &mut tropical);
+        assert_eq!(tropical.variants.tropical_fish, Some(fish));
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &tropical);
+        assert_eq!(out.get("Variant").and_then(Tag::as_i32), Some(packed));
+
+        let mut rabbit = mob_of(MobKind::Rabbit);
+        apply_variant_nbt(&compound(&[("RabbitType", Tag::Int(99))]), &mut rabbit);
+        assert_eq!(rabbit.variants.rabbit, Some(RabbitVariant::Killer));
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &rabbit);
+        assert_eq!(out.get("RabbitType").and_then(Tag::as_i32), Some(99));
+
+        let mut fox = mob_of(MobKind::Fox);
+        apply_variant_nbt(
+            &compound(&[
+                ("Type", Tag::String("snow".to_string())),
+                ("Sleeping", Tag::Byte(1)),
+            ]),
+            &mut fox,
+        );
+        assert_eq!(fox.variants.fox, Some(FoxVariant::Snow));
+        assert_eq!(fox.variants.fox_sleeping, Some(true));
+
+        let mut llama = mob_of(MobKind::Llama);
+        apply_variant_nbt(
+            &compound(&[
+                ("Variant", Tag::Int(3)),
+                ("DecorItem", stack("minecraft:red_carpet")),
+            ]),
+            &mut llama,
+        );
+        assert_eq!(llama.variants.llama_color, Some(LlamaColor::Gray));
+        assert_eq!(
+            llama.variants.llama_decor,
+            Some(LlamaDecor::Carpet(SheepColor::Red))
+        );
+        assert_eq!(llama.variants.llama_trader, Some(false));
+
+        let mut trader = mob_of(MobKind::TraderLlama);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &trader);
+        assert_eq!(
+            out.get("DecorItem")
+                .and_then(|s| s.get("id"))
+                .and_then(Tag::as_str)
+                .map(|id| id.contains("trader")),
+            Some(true),
+            "template lama marchand : décor trader"
+        );
+        apply_variant_nbt(&out, &mut trader);
+        assert_eq!(trader.variants.llama_decor, Some(LlamaDecor::Trader));
+        assert_eq!(trader.variants.llama_trader, Some(true));
+
+        let mut mooshroom = mob_of(MobKind::Mooshroom);
+        apply_variant_nbt(
+            &compound(&[("Type", Tag::String("brown".to_string()))]),
+            &mut mooshroom,
+        );
+        assert_eq!(mooshroom.variants.mooshroom, Some(MooshroomVariant::Brown));
+
+        // Villageois : `VillagerData` typé, prioritaire à l'export.
+        let mut villager = mob_of(MobKind::Villager);
+        apply_variant_nbt(
+            &compound(&[(
+                "VillagerData",
+                compound(&[
+                    ("type", Tag::String("minecraft:desert".to_string())),
+                    ("profession", Tag::String("minecraft:librarian".to_string())),
+                    ("level", Tag::Int(5)),
+                ]),
+            )]),
+            &mut villager,
+        );
+        assert_eq!(villager.variants.villager_type, Some(VillagerType::Desert));
+        assert_eq!(
+            villager.variants.villager_profession,
+            Some(VillagerProfession::Librarian)
+        );
+        assert_eq!(
+            villager.variants.villager_level,
+            Some(VillagerLevel::Master)
+        );
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &villager);
+        let data = out.get("VillagerData").expect("VillagerData");
+        assert_eq!(
+            data.get("type").and_then(Tag::as_str),
+            Some("minecraft:desert")
+        );
+        assert_eq!(
+            data.get("profession").and_then(Tag::as_str),
+            Some("minecraft:librarian")
+        );
+        assert_eq!(data.get("level").and_then(Tag::as_i32), Some(5));
+    }
+
+    /// Variantes inconnues : aucun panic, champ laissé vide et NBT brut
+    /// (y compris la valeur inconnue) préservé à l'export.
+    #[test]
+    fn variante_inconnue_sans_panic_et_preservee() {
+        let mut cat = mob_of(MobKind::Cat);
+        let raw = compound(&[
+            (
+                "variant",
+                Tag::String("minecraft:robe_inexistante".to_string()),
+            ),
+            ("CollarColor", Tag::Byte(99)),
+        ]);
+        apply_variant_nbt(&raw, &mut cat);
+        assert_eq!(cat.variants.cat, None);
+        assert_eq!(cat.variants.cat_collar, None);
+        let out = mob_entity_nbt(Some(&raw), [1, 2, 3, 4], &cat);
+        assert_eq!(
+            out.get("variant").and_then(Tag::as_str),
+            Some("minecraft:robe_inexistante"),
+            "valeur inconnue non réécrite"
+        );
+        assert_eq!(out.get("CollarColor").and_then(Tag::as_i8), Some(99));
+
+        let mut horse = mob_of(MobKind::Horse);
+        apply_variant_nbt(&compound(&[("Variant", Tag::Int(i32::MAX))]), &mut horse);
+        assert_eq!(horse.variants.horse_color, None);
+        assert_eq!(horse.variants.horse_marking, None);
+
+        let mut rabbit = mob_of(MobKind::Rabbit);
+        apply_variant_nbt(&compound(&[("RabbitType", Tag::Int(12345))]), &mut rabbit);
+        assert_eq!(rabbit.variants.rabbit, None);
+
+        // Poisson tropical : entier arbitraire → valeurs par défaut, sans panic.
+        let mut tropical = mob_of(MobKind::TropicalFish);
+        apply_variant_nbt(&compound(&[("Variant", Tag::Int(-1))]), &mut tropical);
+        assert!(tropical.variants.tropical_fish.is_some());
+
+        // Mouton avec un id de couleur hors bornes.
+        let mut sheep = mob_of(MobKind::Sheep);
+        apply_variant_nbt(&compound(&[("Color", Tag::Byte(-1))]), &mut sheep);
+        assert_eq!(sheep.variants.sheep_color, None);
+    }
+
+    /// Templates de mobs générés (`new_mob_nbt`, aucun `raw`) : clés Vanilla
+    /// par défaut pour que Java reconnaisse la variante.
+    #[test]
+    fn templates_generes_ecrivent_les_variantes() {
+        let cat = mob_of(MobKind::Cat);
+        let nbt = new_mob_nbt([1, 2, 3, 4], &cat);
+        assert_eq!(
+            nbt.get("variant").and_then(Tag::as_str),
+            Some("minecraft:black"),
+            "robe par défaut Vanilla (`Cat.defineSynchedData`)"
+        );
+        assert_eq!(nbt.get("CollarColor").and_then(Tag::as_i8), Some(14));
+
+        let sheep = mob_of(MobKind::Sheep);
+        let nbt = new_mob_nbt([1, 2, 3, 4], &sheep);
+        assert_eq!(nbt.get("Sheared").and_then(Tag::as_i8), Some(0));
+        assert_eq!(nbt.get("Color").and_then(Tag::as_i8), Some(0));
+
+        let horse = mob_of(MobKind::Horse);
+        let nbt = new_mob_nbt([1, 2, 3, 4], &horse);
+        assert_eq!(nbt.get("Variant").and_then(Tag::as_i32), Some(0));
+        assert!(nbt.get("ArmorItem").is_none(), "cheval généré sans armure");
+
+        let fox = mob_of(MobKind::Fox);
+        let nbt = new_mob_nbt([1, 2, 3, 4], &fox);
+        assert_eq!(nbt.get("Type").and_then(Tag::as_str), Some("red"));
+        assert_eq!(nbt.get("Sleeping").and_then(Tag::as_i8), Some(0));
+
+        let mooshroom = mob_of(MobKind::Mooshroom);
+        assert_eq!(
+            new_mob_nbt([1, 2, 3, 4], &mooshroom)
+                .get("Type")
+                .and_then(Tag::as_str),
+            Some("red")
+        );
+
+        let parrot = mob_of(MobKind::Parrot);
+        assert_eq!(
+            new_mob_nbt([1, 2, 3, 4], &parrot)
+                .get("Variant")
+                .and_then(Tag::as_i32),
+            Some(0)
+        );
+
+        // Un cheval importé sans donnée typée ne voit pas ses clés réécrites.
+        let raw = compound(&[("Variant", Tag::Int(513))]);
+        let out = mob_entity_nbt(Some(&raw), [1, 2, 3, 4], &horse);
+        assert_eq!(out.get("Variant").and_then(Tag::as_i32), Some(513));
+    }
+
+    /// Cadre d'objet : NBT aller-retour (`Pos`, `Tile*`, `Facing`, `Item`,
+    /// `ItemRotation`, UUID) et conservation de l'item.
+    #[test]
+    fn cadre_item_nbt_aller_retour() {
+        use crate::entity::decoration::{Decoration, ItemFrame};
+        use crate::world::chunk::Face;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let uuid = [11, 22, 33, 44];
+        let mut frame = ItemFrame::new([4, 70, -3], Face::West, true, Some(uuid));
+        frame.rotation = 5;
+        frame.item = crate::inventory::ItemStack {
+            id: crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16,
+            count: 1,
+            item: true,
+            ..Default::default()
+        };
+        let decoration = Decoration::Frame(frame.clone());
+        let nbt = decoration_nbt(None, uuid, &decoration);
+        assert_eq!(nbt.get("TileX").and_then(Tag::as_i32), Some(4));
+        assert_eq!(nbt.get("TileY").and_then(Tag::as_i32), Some(6), "Y Java = 70−64");
+        assert_eq!(nbt.get("Facing").and_then(Tag::as_i8), Some(4), "WEST");
+        assert_eq!(nbt.get("ItemRotation").and_then(Tag::as_i8), Some(5));
+
+        let entity = crate::world::java::JavaEntity {
+            id: "minecraft:glow_item_frame".to_string(),
+            pos: cgmath::Point3::new(4.5, 70.5, -3.5),
+            health: None,
+            item: None,
+            item_meta: None,
+            uuid: Some(uuid),
+            raw: nbt,
+        };
+        let back = decoration_from_java(&entity).expect("cadre relu");
+        let Decoration::Frame(back) = back else {
+            panic!("type relu");
+        };
+        assert_eq!(back.tile, frame.tile);
+        assert_eq!(back.direction, frame.direction);
+        assert_eq!(back.rotation, frame.rotation);
+        assert_eq!(back.item, frame.item);
+        assert_eq!(back.glow, frame.glow);
+        assert_eq!(back.uuid, frame.uuid);
+        assert!(back.item_raw.is_some(), "compound Item préservé");
+    }
+
+    /// Tableau : variante + direction + UUID aller-retour, dimensions
+    /// retrouvées depuis la table Vanilla.
+    #[test]
+    fn tableau_nbt_aller_retour() {
+        use crate::entity::decoration::{Decoration, Painting};
+        use crate::world::chunk::Face;
+        let uuid = [91, 92, 93, 94];
+        let painting = Painting::new(
+            [0, 64, 0],
+            Face::North,
+            "donkey_kong",
+            Some(uuid),
+        )
+        .unwrap();
+        let decoration = Decoration::Painting(painting.clone());
+        let nbt = decoration_nbt(None, uuid, &decoration);
+        assert_eq!(nbt.get("Facing").and_then(Tag::as_i8), Some(2), "NORTH");
+        assert_eq!(
+            nbt.get("variant").and_then(Tag::as_str),
+            Some("minecraft:donkey_kong")
+        );
+        let entity = crate::world::java::JavaEntity {
+            id: "minecraft:painting".to_string(),
+            pos: cgmath::Point3::new(0.5, 64.5, 0.03125),
+            health: None,
+            item: None,
+            item_meta: None,
+            uuid: Some(uuid),
+            raw: nbt,
+        };
+        let back = decoration_from_java(&entity).expect("tableau relu");
+        assert_eq!(back, decoration);
+    }
+
+    /// Armor stand : flags, poses non par défaut, équipement et aller-retour.
+    #[test]
+    fn armor_stand_nbt_round_trip() {
+        use crate::entity::armor_stand::{ArmorStand, EquipSlot, PosePart, Rotations};
+        assert!(data(), "données Prismarine requises");
+        let uuid = [1, 2, 3, 4];
+        let mut stand = ArmorStand::new(Vector3::new(4.5, 70.0, -2.5), 135.0, Some(uuid));
+        stand.small = true;
+        stand.show_arms = true;
+        stand.no_base_plate = true;
+        stand.invisible = true;
+        stand.disabled_slots = (1 << 8) | (1 << 20);
+        stand.set_pose(PosePart::Head, Rotations::new(10.0, 20.0, 30.0));
+        stand.set_pose(PosePart::LeftArm, Rotations::new(0.0, 0.0, 0.0));
+        let helmet = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("iron_helmet").unwrap(),
+            1,
+        );
+        stand.set_item(EquipSlot::Head, helmet);
+        stand.set_item(
+            EquipSlot::MainHand,
+            crate::inventory::ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("stick").unwrap(),
+                1,
+            ),
+        );
+        let nbt = armor_stand_nbt(None, uuid, &stand);
+        assert_eq!(nbt.get("id").and_then(Tag::as_str), Some("minecraft:armor_stand"));
+        assert_eq!(nbt.get("Small").and_then(Tag::as_i8), Some(1));
+        assert_eq!(nbt.get("ShowArms").and_then(Tag::as_i8), Some(1));
+        assert_eq!(nbt.get("NoBasePlate").and_then(Tag::as_i8), Some(1));
+        assert_eq!(nbt.get("Invisible").and_then(Tag::as_i8), Some(1));
+        assert_eq!(nbt.get("DisabledSlots").and_then(Tag::as_i32), Some(stand.disabled_slots));
+        assert_eq!(
+            nbt.get("ArmorItems").and_then(Tag::as_list).map(<[Tag]>::len),
+            Some(4)
+        );
+        assert_eq!(
+            nbt.get("HandItems").and_then(Tag::as_list).map(<[Tag]>::len),
+            Some(2)
+        );
+        // Seules les poses non par défaut sont écrites.
+        let pose = nbt.get("Pose").and_then(|t| t.as_compound()).unwrap();
+        assert!(pose.iter().any(|(k, _)| k == "Head"));
+        assert!(!pose.iter().any(|(k, _)| k == "Body"));
+        assert!(pose.iter().any(|(k, _)| k == "LeftArm"));
+
+        let entity = crate::world::java::JavaEntity {
+            id: "minecraft:armor_stand".to_string(),
+            pos: cgmath::Point3::new(4.5, 70.0, -2.5),
+            health: Some(20.0),
+            item: None,
+            item_meta: None,
+            uuid: Some(uuid),
+            raw: nbt,
+        };
+        let back = armor_stand_from_java(&entity).expect("armor stand relu");
+        assert!((back.yaw - 135.0).abs() < 1e-4, "yaw {}", back.yaw);
+        assert!(back.small && back.show_arms && back.no_base_plate && back.invisible);
+        assert_eq!(back.disabled_slots, stand.disabled_slots);
+        assert_eq!(back.pose(PosePart::Head), Rotations::new(10.0, 20.0, 30.0));
+        assert_eq!(back.pose(PosePart::Body), crate::entity::armor_stand::DEFAULT_BODY_POSE);
+        assert_eq!(back.item(EquipSlot::Head).stack, helmet);
+        assert!(back.has_item_in_slot(EquipSlot::MainHand));
+    }
+
+    /// Cheval : `Tame`/`Owner`/`SaddleItem`/`ArmorItem`/`ChestedHorse`/
+    /// `Items` sont lus puis réécrits par `mob_entity_nbt`.
+    #[test]
+    fn horse_nbt_roundtrip_equipment_and_chest() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 3u32;
+        let saddle = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:saddle".to_string())),
+            ("Count".to_string(), Tag::Byte(1)),
+        ]);
+        let armor = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_horse_armor".to_string()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+        ]);
+        let attr = |name: &str, base: f64| {
+            Tag::Compound(vec![
+                ("Name".to_string(), Tag::String(name.to_string())),
+                ("Base".to_string(), Tag::Double(base)),
+            ])
+        };
+        let horse_raw = Tag::Compound(vec![
+            ("Tame".to_string(), Tag::Byte(1)),
+            ("Owner".to_string(), Tag::IntArray(vec![10, 20, 30, 40])),
+            ("SaddleItem".to_string(), saddle.clone()),
+            ("ArmorItem".to_string(), armor),
+            (
+                "Attributes".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        attr("minecraft:generic.max_health", 24.0),
+                        attr("minecraft:generic.movement_speed", 0.2814),
+                        attr("minecraft:horse.jump_strength", 0.7351),
+                    ],
+                },
+            ),
+        ]);
+        let mut horse = Mob::new(MobKind::Horse, Vector3::new(2.0, 64.0, 3.0), &mut rng);
+        apply_variant_nbt(&horse_raw, &mut horse);
+        assert!(horse.horse_tamed);
+        assert_eq!(horse.horse_owner, Some([10, 20, 30, 40]));
+        assert!(horse.horse_saddled);
+        assert_eq!(horse.variants.horse_armor, Some(HorseArmor::Diamond));
+        assert!((horse.horse_max_health - 24.0).abs() < 1e-6);
+        assert!((horse.horse_movement_speed - 0.2814).abs() < 1e-6);
+        assert!((horse.horse_jump_strength - 0.7351).abs() < 1e-6);
+
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &horse);
+        assert_eq!(
+            out.get("Attributes").and_then(Tag::as_list).map(<[Tag]>::len),
+            Some(3),
+            "trois attributs de cheval"
+        );
+        assert_eq!(out.get("Tame").and_then(Tag::as_i8), Some(1));
+        assert_eq!(
+            out.get("Owner"),
+            Some(&Tag::IntArray(vec![10, 20, 30, 40]))
+        );
+        assert!(out.get("SaddleItem").is_some());
+        assert!(out.get("ArmorItem").is_some());
+
+        let mut again = Mob::new(MobKind::Horse, Vector3::new(0.0, 64.0, 0.0), &mut rng);
+        apply_variant_nbt(&out, &mut again);
+        assert_eq!(again.horse_owner, horse.horse_owner);
+        assert!(again.horse_saddled);
+        assert_eq!(again.variants.horse_armor, Some(HorseArmor::Diamond));
+        assert!((again.horse_max_health - 24.0).abs() < 1e-6);
+        assert!((again.horse_movement_speed - 0.2814).abs() < 1e-6);
+        assert!((again.horse_jump_strength - 0.7351).abs() < 1e-6);
+
+        // Âne : `ChestedHorse` + `Items` (slots Java 2..16).
+        let stone = Tag::Compound(vec![
+            ("Slot".to_string(), Tag::Byte(2)),
+            ("id".to_string(), Tag::String("minecraft:stone".to_string())),
+            ("Count".to_string(), Tag::Byte(12)),
+        ]);
+        let donkey_raw = Tag::Compound(vec![
+            ("Tame".to_string(), Tag::Byte(1)),
+            ("ChestedHorse".to_string(), Tag::Byte(1)),
+            ("SaddleItem".to_string(), saddle),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![stone],
+                },
+            ),
+        ]);
+        let mut donkey = Mob::new(MobKind::Donkey, Vector3::new(4.0, 64.0, 3.0), &mut rng);
+        apply_variant_nbt(&donkey_raw, &mut donkey);
+        assert!(donkey.horse_chest);
+        assert_eq!(donkey.horse_storage[0].count, 12);
+        let out = mob_entity_nbt(None, [5, 6, 7, 8], &donkey);
+        assert_eq!(out.get("ChestedHorse").and_then(Tag::as_i8), Some(1));
+        assert_eq!(
+            out.get("Items").and_then(Tag::as_list).map(<[Tag]>::len),
+            Some(1),
+            "un seul slot non vide"
+        );
+        let mut donkey2 = Mob::new(MobKind::Donkey, Vector3::new(0.0, 64.0, 0.0), &mut rng);
+        apply_variant_nbt(&out, &mut donkey2);
+        assert!(donkey2.horse_chest);
+        assert_eq!(donkey2.horse_storage[0].count, 12);
+    }
+
+    /// Bateau-coffre : `Type`, `Items` (avec `tag` complet) et position sont
+    /// importés puis réécrits sans perdre les enchantements/durabilité de la
+    /// pile inchangée.
+    #[test]
+    fn bateau_coffre_items_et_tag_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = [1, 2, 3, 4];
+        let enchant = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:sharpness".into())),
+            ("lvl".to_string(), Tag::Short(3)),
+        ]);
+        let sword_tag = Tag::Compound(vec![
+            (
+                "Enchantments".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![enchant.clone()],
+                },
+            ),
+            ("Damage".to_string(), Tag::Int(7)),
+            ("CustomModelData".to_string(), Tag::Int(42)),
+        ]);
+        let sword = Tag::Compound(vec![
+            ("Slot".to_string(), Tag::Byte(0)),
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_sword".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            ("tag".to_string(), sword_tag.clone()),
+        ]);
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:chest_boat".into())),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![
+                        Tag::Double(1.5),
+                        Tag::Double(2.0),
+                        Tag::Double(-3.5),
+                    ],
+                },
+            ),
+            ("Type".to_string(), Tag::String("oak".into())),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![sword.clone()],
+                },
+            ),
+        ]);
+        let entity = crate::world::java::parse_entity(&raw).expect("entité bateau");
+        let mut boat = boat_from_java(&entity).expect("bateau moteur");
+        assert!(boat.chest);
+        assert_eq!(boat.kind, crate::world::vehicle::BoatKind::Oak);
+        assert_eq!(boat.inventory[0].count, 1);
+        // Le joueur ajoute une pile dans un autre slot.
+        boat.inventory[2] = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16,
+            3,
+        );
+        boat.position.x += 2.0;
+        boat.velocity = Vector3::new(0.1, -0.2, 0.3);
+        let out = boat_entity_nbt(Some(&raw), uuid, &boat);
+        assert_eq!(out.get("Type").and_then(Tag::as_str), Some("oak"));
+        let pos = out.get("Pos").and_then(Tag::as_list).unwrap();
+        assert_eq!(pos[0], Tag::Double(3.5));
+        let items = out.get("Items").and_then(Tag::as_list).unwrap();
+        assert_eq!(items.len(), 2, "deux piles non vides");
+        assert_eq!(
+            items[0].get("tag"),
+            Some(&sword_tag),
+            "tag complet de la pile inchangée préservé"
+        );
+        assert_eq!(items[0].get("Slot"), Some(&Tag::Byte(0)));
+        assert_eq!(
+            items[1].get("id").and_then(Tag::as_str),
+            Some("minecraft:diamond")
+        );
+        assert_eq!(items[1].get("Slot"), Some(&Tag::Byte(2)));
+        assert_eq!(items[1].get("Count"), Some(&Tag::Byte(3)));
+    }
+
+    /// Wagonnet-conteneur : `Items` réécrits ; wagonnet de TNT : `TNTFuse`
+    /// Int (-1 quand désamorcé).
+    #[test]
+    fn wagonnet_items_et_tntfuse_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = [9, 8, 7, 6];
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:chest_minecart".into()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![
+                        Tag::Double(0.5),
+                        Tag::Double(10.0),
+                        Tag::Double(0.5),
+                    ],
+                },
+            ),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Slot".to_string(), Tag::Byte(4)),
+                        ("id".to_string(), Tag::String("minecraft:emerald".into())),
+                        ("Count".to_string(), Tag::Byte(5)),
+                        (
+                            "tag".to_string(),
+                            Tag::Compound(vec![("Damage".to_string(), Tag::Int(2))]),
+                        ),
+                    ])],
+                },
+            ),
+        ]);
+        let entity = crate::world::java::parse_entity(&raw).expect("entité wagonnet");
+        let mut cart = minecart_from_java(&entity).expect("wagonnet moteur");
+        assert_eq!(cart.kind, crate::world::vehicle::MinecartKind::Chest);
+        assert_eq!(cart.inventory[4].count, 5);
+        cart.inventory[0] = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("stone").unwrap() as u16,
+            1,
+        );
+        let out = minecart_entity_nbt(Some(&raw), uuid, &cart);
+        let items = out.get("Items").and_then(Tag::as_list).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|item| {
+            item.get("Slot") == Some(&Tag::Byte(4))
+                && item.get("tag").and_then(|t| t.get("Damage")) == Some(&Tag::Int(2))
+        }), "tag de la pile inchangée préservé");
+
+        let tnt_raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:tnt_minecart".into()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![Tag::Double(0.0), Tag::Double(0.0), Tag::Double(0.0)],
+                },
+            ),
+            ("TNTFuse".to_string(), Tag::Int(40)),
+        ]);
+        let tnt_entity = crate::world::java::parse_entity(&tnt_raw).expect("tnt");
+        let mut tnt = minecart_from_java(&tnt_entity).expect("wagonnet TNT");
+        assert_eq!(tnt.fuse, Some(40));
+        tnt.fuse = None;
+        let tnt_out = minecart_entity_nbt(Some(&tnt_raw), uuid, &tnt);
+        assert_eq!(tnt_out.get("TNTFuse"), Some(&Tag::Int(-1)));
+
+        // Le wagonnet-fourneau Vanilla n'écrit pas `Items` : ses 3 slots
+        // moteur ne doivent pas produire un faux inventaire Java.
+        let furnace_raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:furnace_minecart".into()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![Tag::Double(0.0), Tag::Double(0.0), Tag::Double(0.0)],
+                },
+            ),
+            ("PushX".to_string(), Tag::Double(0.5)),
+            ("Fuel".to_string(), Tag::Short(12)),
+        ]);
+        let furnace_entity =
+            crate::world::java::parse_entity(&furnace_raw).expect("fourneau");
+        let mut furnace = minecart_from_java(&furnace_entity).expect("wagonnet fourneau");
+        furnace.inventory[0] = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("coal").unwrap() as u16,
+            1,
+        );
+        let furnace_out = minecart_entity_nbt(Some(&furnace_raw), uuid, &furnace);
+        assert!(furnace_out.get("Items").is_none());
+        assert_eq!(
+            furnace_out.get("PushX"),
+            Some(&Tag::Double(0.5)),
+            "champ non modélisé préservé"
+        );
+    }
+
+    /// Wagonnet de butin (`MinecartChest` de mineshaft) : `LootTable` +
+    /// `LootTableSeed` écrits à l'export (`ContainerEntity.addChestVehicleSaveData`),
+    /// `Items` omis tant que la table est en attente, relus par
+    /// `minecart_from_java` (inventaire vidé) ; seed nul omis.
+    #[test]
+    fn wagonnet_loot_table_et_seed_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = [1, 2, 3, 4];
+        let mut cart = crate::world::vehicle::Minecart::new(
+            crate::world::vehicle::MinecartKind::Chest,
+            cgmath::Vector3::new(10.5, 66.5, 12.5),
+        );
+        cart.loot_table = Some("chests/abandoned_mineshaft".to_string());
+        cart.loot_table_seed = 0x1122_3344_5566_7788;
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:chest_minecart".into()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![Tag::Double(10.5), Tag::Double(2.5), Tag::Double(12.5)],
+                },
+            ),
+        ]);
+        let out = minecart_entity_nbt(Some(&raw), uuid, &cart);
+        assert_eq!(
+            out.get("LootTable").and_then(Tag::as_str),
+            Some("minecraft:chests/abandoned_mineshaft")
+        );
+        assert_eq!(
+            out.get("LootTableSeed").and_then(Tag::as_i64),
+            Some(0x1122_3344_5566_7788)
+        );
+        assert!(
+            out.get("Items").is_none(),
+            "ContainerEntity : LootTable présent ⇒ pas d'Items"
+        );
+        let entity = crate::world::java::parse_entity(&out).expect("entité wagonnet");
+        let back = minecart_from_java(&entity).expect("wagonnet moteur");
+        assert_eq!(
+            back.loot_table.as_deref(),
+            Some("chests/abandoned_mineshaft")
+        );
+        assert_eq!(back.loot_table_seed, 0x1122_3344_5566_7788);
+        assert!(back.inventory.iter().all(|s| s.is_empty()));
+
+        // Seed 0 : `LootTableSeed` n'est pas écrit (Vanilla).
+        cart.loot_table_seed = 0;
+        let out0 = minecart_entity_nbt(Some(&raw), uuid, &cart);
+        assert!(out0.get("LootTableSeed").is_none());
+        assert_eq!(
+            out0.get("LootTable").and_then(Tag::as_str),
+            Some("minecraft:chests/abandoned_mineshaft")
+        );
+        // Sans table : `Items` réécrits et `LootTable` retiré.
+        cart.loot_table = None;
+        cart.inventory[0] = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("gold_ingot").unwrap() as u16,
+            2,
+        );
+        let out_plain = minecart_entity_nbt(Some(&raw), uuid, &cart);
+        assert!(out_plain.get("LootTable").is_none());
+        assert!(out_plain.get("LootTableSeed").is_none());
+        assert!(out_plain.get("Items").is_some(), "inventaire exporté");
+    }
+
+    /// Slots cheval : `SaddleItem`, `ArmorItem` et `Items` 2..16 conservent le
+    /// compound brut (enchantements/durabilité) ; une armure retirée est
+    /// supprimée.
+    #[test]
+    fn cheval_slots_conservent_le_tag_et_retirent_armure() {
+        assert!(data(), "données Prismarine requises");
+        let mut rng = 7u32;
+        let saddle = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:saddle".into())),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("CustomModelData".to_string(), Tag::Int(9))]),
+            ),
+        ]);
+        let armor = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_horse_armor".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("Damage".to_string(), Tag::Int(4))]),
+            ),
+        ]);
+        let stored = Tag::Compound(vec![
+            ("Slot".to_string(), Tag::Byte(2)),
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_sword".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![
+                    ("Damage".to_string(), Tag::Int(11)),
+                    (
+                        "Enchantments".to_string(),
+                        Tag::List {
+                            elem_type: 10,
+                            items: vec![Tag::Compound(vec![
+                                (
+                                    "id".to_string(),
+                                    Tag::String("minecraft:unbreaking".into()),
+                                ),
+                                ("lvl".to_string(), Tag::Short(2)),
+                            ])],
+                        },
+                    ),
+                ]),
+            ),
+        ]);
+        let raw = Tag::Compound(vec![
+            ("Tame".to_string(), Tag::Byte(1)),
+            ("SaddleItem".to_string(), saddle.clone()),
+            ("ArmorItem".to_string(), armor.clone()),
+            ("ChestedHorse".to_string(), Tag::Byte(1)),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![stored.clone()],
+                },
+            ),
+        ]);
+        let mut horse = Mob::new(MobKind::Horse, Vector3::new(0.0, 64.0, 0.0), &mut rng);
+        apply_variant_nbt(&raw, &mut horse);
+        assert!(horse.horse_saddled);
+        assert_eq!(horse.variants.horse_armor, Some(HorseArmor::Diamond));
+        let out = mob_entity_nbt(Some(&raw), [3, 3, 3, 3], &horse);
+        assert_eq!(out.get("SaddleItem"), Some(&saddle));
+        assert_eq!(out.get("ArmorItem"), Some(&armor));
+        let items = out.get("Items").and_then(Tag::as_list).unwrap();
+        assert_eq!(items, &[stored]);
+
+        horse.variants.horse_armor = None;
+        let out = mob_entity_nbt(Some(&raw), [3, 3, 3, 3], &horse);
+        assert!(out.get("ArmorItem").is_none(), "armure retirée");
+    }
+
+    /// Cadre vidé : `Item`/`ItemRotation`/`ItemDropChance` ne doivent pas
+    /// survivre dans le NBT exporté.
+    #[test]
+    fn cadre_vide_retire_les_cles_item() {
+        assert!(data(), "données Prismarine requises");
+        use crate::entity::decoration::{Decoration, ItemFrame};
+        use crate::world::chunk::Face;
+        let uuid = [4, 5, 6, 7];
+        let frame = ItemFrame::new([0, 64, 0], Face::North, false, Some(uuid));
+        let raw = Tag::Compound(vec![
+            (
+                "Item".to_string(),
+                Tag::Compound(vec![
+                    ("id".to_string(), Tag::String("minecraft:stone".into())),
+                    ("Count".to_string(), Tag::Byte(1)),
+                ]),
+            ),
+            ("ItemRotation".to_string(), Tag::Byte(4)),
+            ("ItemDropChance".to_string(), Tag::Float(1.0)),
+        ]);
+        let out = decoration_nbt(Some(&raw), uuid, &Decoration::Frame(frame));
+        assert!(out.get("Item").is_none());
+        assert!(out.get("ItemRotation").is_none());
+        assert!(out.get("ItemDropChance").is_none());
+    }
+
+    /// Apprivoisement / amour / âge : `Owner`/`Sitting`/`Trusting`/`Temper`,
+    /// `Age`/`ForcedAge`/`InLove`/`LoveCause` (Int Vanilla) aller-retour.
+    #[test]
+    fn etat_reproduction_et_apprivoisement_nbt() {
+        assert!(data(), "données Prismarine requises");
+        let owner = [10, 20, 30, 40];
+        let cause = [1, -2, 3, -4];
+        let raw = compound(&[
+            ("Owner", Tag::IntArray(owner.to_vec())),
+            ("Sitting", Tag::Byte(1)),
+            ("CollarColor", Tag::Byte(9)),
+            ("Age", Tag::Int(-24_000)),
+            ("ForcedAge", Tag::Int(2_400)),
+            ("InLove", Tag::Int(0)),
+            ("LoveCause", Tag::IntArray(cause.to_vec())),
+        ]);
+        let mut wolf = mob_of(MobKind::Wolf);
+        apply_variant_nbt(&raw, &mut wolf);
+        assert!(wolf.tame);
+        assert_eq!(wolf.owner, Some(owner));
+        assert!(wolf.sitting);
+        assert!(wolf.baby);
+        assert_eq!(wolf.baby_age, 24_000);
+        assert_eq!(wolf.forced_age, 2_400);
+        assert_eq!(wolf.love_cause, Some(cause));
+        assert_eq!(wolf.variants.wolf_collar, Some(SheepColor::Cyan));
+        wolf.in_love = 600;
+        let out = mob_entity_nbt(Some(&raw), [4, 3, 2, 1], &wolf);
+        assert_eq!(out.get("Age"), Some(&Tag::Int(-24_000)));
+        assert_eq!(out.get("ForcedAge"), Some(&Tag::Int(2_400)));
+        assert_eq!(out.get("InLove"), Some(&Tag::Int(600)));
+        assert_eq!(
+            out.get("LoveCause"),
+            Some(&Tag::IntArray(cause.to_vec()))
+        );
+        assert_eq!(
+            out.get("Owner"),
+            Some(&Tag::IntArray(owner.to_vec()))
+        );
+        assert_eq!(out.get("Sitting").and_then(Tag::as_i8), Some(1));
+        assert_eq!(out.get("CollarColor").and_then(Tag::as_i8), Some(9));
+        let mut again = mob_of(MobKind::Wolf);
+        apply_variant_nbt(&out, &mut again);
+        assert!(again.tame && again.sitting && again.baby);
+        assert_eq!(again.owner, Some(owner));
+        assert_eq!(again.in_love, 600);
+        assert_eq!(again.love_cause, Some(cause));
+        assert_eq!(again.forced_age, 2_400);
+        assert_eq!(again.baby_age, 24_000);
+
+        // Ancien Owner en chaîne UUID (OldUsersConverter).
+        let mut legacy = mob_of(MobKind::Cat);
+        apply_variant_nbt(
+            &compound(&[("Owner", Tag::String("0a141e28-323c-4650-5a64-6e78829cad00".into()))]),
+            &mut legacy,
+        );
+        assert!(legacy.tame);
+        assert_eq!(legacy.owner, Some([0x0a14_1e28, 0x323c_4650, 0x5a64_6e78, 0x829c_ad00u32 as i32]));
+
+        // Ocelot : Trusting.
+        let mut ocelot = mob_of(MobKind::Ocelot);
+        apply_variant_nbt(&compound(&[("Trusting", Tag::Byte(1))]), &mut ocelot);
+        assert!(ocelot.trusting);
+        let nbt = mob_entity_nbt(None, [1, 2, 3, 4], &ocelot);
+        assert_eq!(nbt.get("Trusting").and_then(Tag::as_i8), Some(1));
+        let mut ocelot2 = mob_of(MobKind::Ocelot);
+        apply_variant_nbt(&nbt, &mut ocelot2);
+        assert!(ocelot2.trusting);
+
+        // Cheval : Temper.
+        let mut horse = mob_of(MobKind::Horse);
+        apply_variant_nbt(
+            &compound(&[
+                ("Tame", Tag::Byte(1)),
+                ("Owner", Tag::IntArray(owner.to_vec())),
+                ("Temper", Tag::Int(42)),
+            ]),
+            &mut horse,
+        );
+        assert!(horse.horse_tamed);
+        assert_eq!(horse.horse_owner, Some(owner));
+        assert_eq!(horse.horse_temper, 42);
+        let nbt = mob_entity_nbt(None, [5, 6, 7, 8], &horse);
+        assert_eq!(nbt.get("Temper"), Some(&Tag::Int(42)));
+        assert_eq!(nbt.get("Tame").and_then(Tag::as_i8), Some(1));
+        assert_eq!(
+            nbt.get("Owner"),
+            Some(&Tag::IntArray(owner.to_vec()))
+        );
+        let mut horse2 = mob_of(MobKind::Horse);
+        apply_variant_nbt(&nbt, &mut horse2);
+        assert_eq!(horse2.horse_temper, 42);
+        assert_eq!(horse2.horse_owner, Some(owner));
+    }
+
+    /// Cristal de l'End : `Pos`, `BeamTarget` (optionnel), `ShowBottom` et
+    /// UUID relus puis réécrits à l'identique (`EndCrystal.java`) ; défauts
+    /// Vanilla sans `BeamTarget`/`ShowBottom` ; `BeamTarget` retiré à l'export
+    /// quand il est nul.
+    #[test]
+    fn end_crystal_nbt_import_export_round_trip() {
+        let uuid = uuid_from_parts(1, 2, 3, 4);
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:end_crystal".to_string()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            ("Pos".to_string(), pos_tag(10.5, 100.0, -4.5)),
+            (
+                "BeamTarget".to_string(),
+                Tag::Compound(vec![
+                    ("X".to_string(), Tag::Int(3)),
+                    ("Y".to_string(), Tag::Int(80)),
+                    ("Z".to_string(), Tag::Int(-2)),
+                ]),
+            ),
+            ("ShowBottom".to_string(), Tag::Byte(0)),
+            (
+                "CustomName".to_string(),
+                Tag::String("{\"text\":\"Cristal\"}".to_string()),
+            ),
+        ]);
+        let entity =
+            crate::world::java::parse_entity(&raw).expect("JavaEntity cristal");
+        let crystal = end_crystal_from_java(&entity).expect("EndCrystal");
+        assert!((crystal.position.x - 10.5).abs() < 1e-4);
+        assert!((crystal.position.y - 100.0).abs() < 1e-4, "y moteur");
+        assert!((crystal.position.z + 4.5).abs() < 1e-4);
+        assert!(crystal.alive);
+        assert_eq!(
+            crystal.beam_target,
+            Some([3, 144, -2]),
+            "BeamTarget converti en y moteur (+64)"
+        );
+        assert!(!crystal.show_bottom);
+        assert_eq!(crystal.time, 0);
+        assert!(!crystal.invulnerable && !crystal.removed);
+
+        let out = end_crystal_nbt(Some(&raw), uuid, &crystal);
+        assert_eq!(
+            out, raw,
+            "aller-retour NBT identique (Pos/BeamTarget/ShowBottom/UUID, champs inconnus préservés)"
+        );
+        let again_entity =
+            crate::world::java::parse_entity(&out).expect("ré-import");
+        let again = end_crystal_from_java(&again_entity).expect("cristal relu");
+        assert_eq!(again, crystal);
+
+        // Sans `BeamTarget`/`ShowBottom` : défauts Vanilla (`None`, `true`).
+        let no_beam = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:end_crystal".to_string()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            ("Pos".to_string(), pos_tag(0.5, 77.0, 0.5)),
+        ]);
+        let entity =
+            crate::world::java::parse_entity(&no_beam).expect("cristal minimal");
+        let mut crystal = end_crystal_from_java(&entity).expect("cristal minimal");
+        assert_eq!(crystal.beam_target, None);
+        assert!(crystal.show_bottom, "show_bottom par défaut true");
+        crystal.beam_target = Some([1, 70, 2]);
+        let exported = end_crystal_nbt(Some(&no_beam), uuid, &crystal);
+        assert_eq!(
+            exported.get("BeamTarget"),
+            Some(&Tag::Compound(vec![
+                ("X".to_string(), Tag::Int(1)),
+                ("Y".to_string(), Tag::Int(6)),
+                ("Z".to_string(), Tag::Int(2)),
+            ]))
+        );
+        assert_eq!(exported.get("ShowBottom"), Some(&Tag::Byte(1)));
+        // Retour à `None` : la clé disparaît (Vanilla n'écrit BeamTarget que
+        // non nul).
+        crystal.beam_target = None;
+        let exported = end_crystal_nbt(Some(&exported), uuid, &crystal);
+        assert!(exported.get("BeamTarget").is_none());
+
+        // `BeamTarget` non compound ignoré (Vanilla : `contains("BeamTarget", 10)`).
+        let bad_beam = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:end_crystal".to_string()),
+            ),
+            ("Pos".to_string(), pos_tag(0.5, 77.0, 0.5)),
+            ("BeamTarget".to_string(), Tag::Int(5)),
+        ]);
+        let bad = crate::world::java::parse_entity(&bad_beam).unwrap();
+        assert_eq!(end_crystal_from_java(&bad).unwrap().beam_target, None);
+
+        // Autre id : ignoré.
+        let stand = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:armor_stand".to_string()),
+            ),
+            ("Pos".to_string(), pos_tag(0.0, 64.0, 0.0)),
+        ]);
+        assert!(
+            end_crystal_from_java(&crate::world::java::parse_entity(&stand).unwrap())
+                .is_none()
+        );
+
+        // Export d'un cristal neuf (sans brut) : champs Vanilla requis.
+        let fresh = crate::entity::boss::EndCrystal::new(Vector3::new(2.5, 80.0, -1.5));
+        let nbt = end_crystal_nbt(None, uuid, &fresh);
+        assert_eq!(
+            nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:end_crystal")
+        );
+        assert_eq!(nbt.get("UUID"), Some(&Tag::IntArray(uuid.to_vec())));
+        assert_eq!(nbt.get("ShowBottom"), Some(&Tag::Byte(1)));
+        assert!(nbt.get("BeamTarget").is_none());
+        let pos = nbt.get("Pos").and_then(Tag::as_list).expect("Pos");
+        assert_eq!(pos[1], Tag::Double(16.0), "y Java = 80 − 64");
+    }
+}

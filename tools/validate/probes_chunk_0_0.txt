@@ -1,0 +1,21 @@
+# Probes for the Java 1.20.1 corpus world: test_worlds/Minecraft_Rust
+# Chunk (0,0), overworld.  Coordinates are block coordinates and were read
+# directly from region/r.0.0.mca (level.dat DataVersion 3465).
+#
+# Note: the illustrative "(0,38,0) is tuff" guess is wrong for this corpus;
+# (0,38,0) is minecraft:stone.  The real tuff is deep underground.
+#
+# Format: x y z minecraft:block
+# Lines starting with # are comments.
+
+# tuff (deepslate layer)
+13 -62 0 minecraft:tuff
+
+# granite / diorite / andesite blobs in the stone layer
+6 -1 6 minecraft:granite
+11 3 4 minecraft:diorite
+10 5 15 minecraft:andesite
+
+# deepslate and stone sanity checks
+9 -63 0 minecraft:deepslate
+0 38 0 minecraft:stone

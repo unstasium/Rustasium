@@ -1,0 +1,495 @@
+// app/mod.rs (impl App decoupee par theme)
+mod click;
+mod click_misc;
+mod click_multiplayer;
+mod click_options;
+mod click_title;
+mod click_worlds;
+mod containers;
+mod events;
+mod frame;
+mod gameplay;
+mod gui;
+mod java_import;
+mod keyboard;
+mod mobs;
+mod session;
+mod settings;
+#[cfg(test)]
+mod shulker_ender_tests;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use cgmath::Point3;
+
+use crate::input::InputState;
+use crate::inventory::Inventory;
+use crate::load_splash;
+use crate::world::world::World;
+use crate::{
+    audio, chatscreen, credits, gamerules, options, sharetolan, social, App, ConfirmAction,
+    GameState, WorldsUi,
+};
+
+// Ré-export de la résolution item → bloc des drops (`/give`, `/summon item`) :
+// `gameplay` est privé, mais `commands` (module frère) a besoin de cette règle.
+pub(crate) use gameplay::item_render_block;
+// Même principe pour la résolution `<mob>_spawn_egg` → `MobKind` utilisée par
+// le comportement des œufs de spawn du distributeur.
+pub(crate) use gameplay::spawn_egg_kind;
+
+impl App {
+    /// Construit l'etat initial de l'application.
+    pub fn new() -> Self {
+        Self {
+            window: None,
+            renderer: None,
+            world: Arc::new(Mutex::new(World::new())),
+            mesher: None,
+            decorator: None,
+            player: None,
+            mvp_matrix: [[0.0; 4]; 4],
+            proj_matrix: [[0.0; 4]; 4],
+            hand_proj_matrix: [[0.0; 4]; 4],
+            hand_main_height: 1.0,
+            hand_o_main_height: 1.0,
+            hand_main_item: None,
+            vignette_brightness: 1.0,
+            tool_highlight_timer: 0,
+            tool_highlight: crate::inventory::ItemStack::EMPTY,
+            tool_highlight_name: String::new(),
+            tool_highlight_color: [1.0, 1.0, 1.0, 1.0],
+            frame_count: 0,
+            last_fps_time: Instant::now(),
+            input_state: InputState::new(),
+            prev_input_state: InputState::new(),
+            mouse_grabbed: false,
+            inventory: Inventory::new(),
+            last_rebuild_time: Instant::now(),
+            targeted_block: None,
+            targeted_face: None,
+            fov: 1.0,
+            prev_fov: 1.0,
+            death_time: 0,
+            game_state: GameState::MainMenu,
+            prev_game_state: None,
+            menu_selected: 0,
+            settings_selected: 0,
+            render_distance: 3,
+            menu_cam_angle: 0.0,
+            last_frame_time: Instant::now(),
+            next_redraw_at: None,
+            perf_frames: std::collections::VecDeque::new(),
+            perf_update_ms: 0.0,
+            perf_tick_max_ms: 0.0,
+            tick_accumulator: 0.0,
+            player_walk: Default::default(),
+            mesh_requests: std::collections::HashSet::new(),
+            debug_open: false,
+            f3_held: false,
+            debug_key_handled: false,
+            alt_held: false,
+            drop_key_held: false,
+            gm_switcher_open: false,
+            gm_hovered: 0,
+            camera_mode: 0,
+            chat_open: false,
+            chat_input: String::new(),
+            chat_messages: chatscreen::ChatLog::default(),
+            chat_history: Vec::new(),
+            chat_history_pos: 0,
+            chat_history_buffer: String::new(),
+            tab_open: false,
+            player_name: "Player".to_string(),
+            spectator_menu: Default::default(),
+            splash: load_splash(),
+            opts: options::OptionsState::default(),
+            options_sub: options::SubScreen::Sound,
+            options_scroll: 0.0,
+            world_search: String::new(),
+            world_search_focused: false,
+            last_fullscreen: false,
+            world_saves: Vec::new(),
+            world_selected: None,
+            world_entries: Vec::new(),
+            worlds: WorldsUi::default(),
+            create_name: "New World".to_string(),
+            create_seed: String::new(),
+            create_gamemode: 0,
+            create_focus: 1,
+            create_tab: 0,
+            create_difficulty: 2,
+            create_allow_cheats: false,
+            create_structures: true,
+            create_bonus: false,
+            modified_blocks: std::collections::HashMap::new(),
+            world_dir: None,
+            servers: Vec::new(),
+            server_selected: None,
+            server_entries: Vec::new(),
+            edit_name: String::new(),
+            edit_ip: String::new(),
+            edit_pack: 1,
+            edit_focus: 1,
+            edit_index: None,
+            direct_ip: String::new(),
+            game_rules: gamerules::GameRules::default(),
+            rules_scroll: 0.0,
+            rules_focus: None,
+            rules_edit: String::new(),
+            confirm_title: String::new(),
+            confirm_lines: Vec::new(),
+            confirm_yes: String::new(),
+            confirm_no: String::new(),
+            confirm_action: ConfirmAction::None,
+            confirm_prev: None,
+            keybinds_scroll: 0.0,
+            keybinds_selected: None,
+            keybinds_prev: GameState::OptionsSub,
+            language_selected: 0,
+            language_scroll: 0.0,
+            language_prev: GameState::Settings,
+            packs_return: GameState::CreateWorld,
+            packs_available: Vec::new(),
+            packs_selected: Vec::new(),
+            packs_title: "Select Data Packs".to_string(),
+            credits_lines: credits::load_credits(),
+            credits_scroll: 0.0,
+            credits_prev: GameState::Settings,
+            telemetry_level: 1,
+            telemetry_prev: GameState::Settings,
+            experiments_packs: Vec::new(),
+            experiments_prev: GameState::CreateWorld,
+            lan_state: sharetolan::ShareToLanState::new(0, false),
+            chat_unread: false,
+            last_pressure_plate: None,
+            portal_state: crate::world::block::portal::PortalTravelState::new(),
+            chat_scroll: 0,
+            stats_scroll: 0.0,
+            stats_tab: 0,
+            stat_blocks_mined: 0,
+            stat_items_picked: 0,
+            onboarding_done: std::path::Path::new("./onboarding_done").exists(),
+            dragging_slider: None,
+            popup_title: String::new(),
+            popup_lines: Vec::new(),
+            popup_b1: String::new(),
+            popup_b2: String::new(),
+            popup_prev: GameState::OptionsSub,
+            adv_tab: 0,
+            adv_empty: true,
+            adv_prev: GameState::Paused,
+            social_prev: GameState::Paused,
+            social_tab: social::TAB_ALL,
+            social_scroll: 0.0,
+            social_search: String::new(),
+            social_search_focused: false,
+            social_selected: None,
+            social_players: Vec::new(),
+            social_manager: social::PlayerSocialManager::default(),
+            spawn_pos: Point3::new(8.0, 100.0, 8.0),
+            needs_rebuild: false,
+            // En tests, cpal/ALSA+PipeWire peut bloquer dans `snd_pcm_prepare`
+            // (pas de serveur audio ou device occupé) : pas de sortie audio.
+            audio: if cfg!(test) || std::env::var("MC_NO_AUDIO").is_ok() {
+                None
+            } else {
+                audio::AudioEngine::new()
+            },
+            step_timer: 0.0,
+            mining_target: None,
+            mining_progress: 0.0,
+            destroy_cooldown: 0.0,
+            game_mode: gamerules::GameMode::Survival, // survie par défaut
+            fly_toggle_window: 0,
+            prev_jump: false,
+            mob_spawning_purged: false,
+            right_click_delay: 0,
+            rng: 0x1234_5678,
+            container: None,
+            items: Vec::new(),
+            mobs: Vec::new(),
+            mob_spawn_cooldown: crate::entity::spawn::SPAWN_INTERVAL_TICKS,
+            world_time: 0,
+            weather: 0,
+            weather_time: -1,
+            weather_levels: crate::render::weather::WeatherLevels::new(),
+            level_render_ticks: 0,
+            rain_sound: crate::audio::RainSoundState::new(),
+            world_border: crate::world::world_border::WorldBorder::new(),
+            sleep: crate::entity::sleep::SleepState::new(),
+            sleep_last_hurt: 0,
+            player_health: crate::entity::health::PlayerHealth::new(),
+            java_player_source: None,
+            java_block_entity_raw: std::collections::HashMap::new(),
+            java_entity_raw: std::collections::HashMap::new(),
+            ender_chests: crate::world::block_entity::ender_chest::EnderChestRegistry::new(),
+            dead: false,
+            death_ticks: 0,
+            title_display: crate::ui::hud::TitleDisplay::default(),
+        }
+    }
+
+    /// Change le mode de jeu (**application immédiate**, `ServerPlayer.setGameMode`) :
+    ///
+    ///   - **vol coupé** en quittant le créatif/spectateur (`abilities.flying`)
+    ///     et **activé** en entrant en spectateur (vol permanent) ;
+    ///   - **inventaire conservé** : aucun mode ne droppe les items ;
+    ///   - en spectateur, la cible/minage en cours est abandonnée et plus
+    ///     aucune interaction n'est possible (`can_interact`).
+    ///
+    /// (`start_world` branche `save.game_mode` sur ce champ via
+    /// `GameMode::from_index`.)
+    pub fn set_game_mode(&mut self, mode: gamerules::GameMode) {
+        self.game_mode = mode;
+        if let Some(player) = &mut self.player {
+            if mode.can_fly() {
+                // Spectateur : vol permanent ; créatif : vol disponible mais
+                // désactivé jusqu'au double-tap (Vanilla `mayfly`).
+                player.flying = mode == gamerules::GameMode::Spectator;
+            } else {
+                player.flying = false;
+            }
+        }
+        // Plus d'interaction : on relâche la cible et la progression de minage.
+        if !mode.can_interact() {
+            self.targeted_block = None;
+            self.targeted_face = None;
+            self.mining_target = None;
+            self.mining_progress = 0.0;
+            self.destroy_cooldown = 0.0;
+        }
+        self.fly_toggle_window = 0;
+    }
+
+    /// Respawn après l'écran de mort (`ServerPlayer.respawn`) : retour à une
+    /// colonne dégagée près du spawn, vélocité nulle, **vie remise à plein**
+    /// (`PlayerHealth.reset`).
+    pub fn respawn_player(&mut self) {
+        self.dead = false;
+        self.death_ticks = 0;
+        self.death_time = 0;
+        self.player_health.reset();
+        let spawn = self.spawn_pos;
+        let x = spawn.x.floor();
+        let z = spawn.z.floor();
+        let y = self
+            .world
+            .lock()
+            .map(|w| {
+                let sx = spawn.x.floor() as i32;
+                let sy = spawn.y.floor() as i32;
+                let sz = spawn.z.floor() as i32;
+                // Point de spawn explicite (lit, ancre, `/setworldspawn`)
+                // s'il est dans un espace libre ; sinon hauteur du terrain.
+                let free = crate::world::block::is_air_state(w.get_state_world(sx, sy, sz))
+                    && crate::world::block::is_air_state(w.get_state_world(sx, sy + 1, sz));
+                if free {
+                    spawn.y
+                } else {
+                    w.get_height(spawn.x, spawn.z) as f32 + 1.0
+                }
+            })
+            .unwrap_or(spawn.y);
+        if let Some(player) = &mut self.player {
+            let pos = Point3::new(x + 0.5, y, z + 0.5);
+            player.position = pos;
+            player.prev_position = pos;
+            player.prev_yaw = player.camera.yaw;
+            player.prev_pitch = player.camera.pitch;
+            player.velocity = cgmath::Vector3::new(0.0, 0.0, 0.0);
+            player.on_ground = false;
+            // Nouvelle entité côté client : bobbing/dégâts remis à zéro.
+            player.walk_dist = 0.0;
+            player.prev_walk_dist = 0.0;
+            player.bob = 0.0;
+            player.prev_bob = 0.0;
+            player.hurt_time = 0;
+            player.last_hurt_event = self.player_health.hurt_events;
+        }
+    }
+
+    /// Avance l'horloge du monde d'un tick (`doDaylightCycle`) et l'échéance
+    /// météo (`doWeatherCycle`) — appelé à chaque pas de la boucle à tick fixe
+    /// (`app/frame.rs`). `/time` et `/weather` restent les seuls setters.
+    pub fn tick_world_clock(&mut self) {
+        // `ServerLevel.tick` → `getWorldBorder().tick()` : l'interpolation de
+        // taille arrivée à échéance devient statique (même horloge murale que
+        // `Util.getMillis`).
+        self.world_border
+            .tick(crate::world::world_border::now_ms());
+        if self.game_rules.get("doDaylightCycle") != 0 {
+            self.world_time += 1;
+        }
+        if self.game_rules.get("doWeatherCycle") != 0 && self.weather_time > 0 {
+            self.weather_time -= 1;
+            if self.weather_time == 0 {
+                // Fin de la météo (`ServerLevel.advanceWeatherCycle`) : retour
+                // au temps clair, durée réarmée « par défaut » (-1).
+                self.weather = 0;
+                self.weather_time = -1;
+            }
+        }
+        // `LevelRenderer.tick` : `++this.ticks` à chaque tick de jeu (graine de
+        // `tickRain`, indépendante de `world_time` et de `doDaylightCycle`).
+        self.level_render_ticks = self.level_render_ticks.wrapping_add(1);
+        // `ServerLevel.advanceWeatherCycle` : `oRainLevel/rainLevel` et
+        // `oThunderLevel/thunderLevel` varient de ±0.01 par tick.
+        self.weather_levels
+            .tick(self.weather >= 1, self.weather == 2);
+    }
+
+    /// Ouvre l'écran de mort si les PV sont à 0 (dégâts des mobs, `/kill`) —
+    /// effets partagés avec la commande : curseur libéré, cible/minage
+    /// abandonnés, vélocité nulle. **Idempotent** : sans effet si déjà mort.
+    pub fn check_player_death(&mut self) {
+        if self.dead || !self.player_health.is_dead() {
+            return;
+        }
+        self.dead = true;
+        self.death_ticks = 0;
+        // `entity_killed_player` (Vanilla `ServerPlayer.die` →
+        // `CriteriaTriggers.ENTITY_KILLED_PLAYER`) : la garde ci-dessus rend
+        // l'appel unique par mort (pas de doublon de critère).
+        self.advancement_player_died();
+        // `ServerPlayer.die` émet `GameEvent.ENTITY_DIE` (joueur = LivingEntity) :
+        // un catalyseur sculk à moins de 8 blocs consomme l'XP de mort
+        // (`Player.getExperienceReward` : `level * 7` plafonné à 100, 0 si
+        // `keepInventory` ou spectateur) et fait bloomer son bloc.
+        let keep_inventory = self.game_rules.get("keepInventory") != 0;
+        let spectator = self.game_mode == gamerules::GameMode::Spectator;
+        let reward = if !keep_inventory && !spectator {
+            (self.worlds.experience.level * 7).clamp(0, 100)
+        } else {
+            0
+        };
+        if let Some(player_pos) = self.player.as_ref().map(|p| p.position) {
+            if let Ok(mut world) = self.world.lock() {
+                let entity = crate::world::game_event::GameEventEntity::living(
+                    Some("player"),
+                    true,
+                    true,
+                    reward,
+                );
+                let _ = crate::world::game_event::emit_detailed(
+                    &mut world,
+                    crate::world::game_event::GameEvent::EntityDie,
+                    [player_pos.x as f64, player_pos.y as f64, player_pos.z as f64],
+                    crate::world::game_event::GameEventContext::default()
+                        .with_entity(entity),
+                );
+            }
+        }
+        self.targeted_block = None;
+        self.mining_target = None;
+        self.mining_progress = 0.0;
+        // Le DeathScreen est un écran : le curseur redevient visible (Vanilla).
+        self.release_mouse();
+        if let Some(player) = self.player.as_mut() {
+            player.velocity = cgmath::Vector3::new(0.0, 0.0, 0.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Les dégâts des mobs (appliqués via `PlayerHealth`) mènent à l'écran de
+    /// mort idempotent, et le respawn remet la vie à plein (P5b).
+    #[test]
+    fn degats_mort_et_respawn_branches() {
+        let mut app = App::new();
+        for _ in 0..10 {
+            assert!(app.player_health.apply_damage(2.0));
+            for _ in 0..crate::entity::health::HURT_INVULNERABILITY_TICKS {
+                app.player_health.tick();
+            }
+        }
+        assert!(app.player_health.is_dead());
+        app.check_player_death();
+        assert!(app.dead, "écran de mort ouvert à 0 PV");
+        assert_eq!(app.death_ticks, 0);
+        // `entity_killed_player` : le critère est validé et recopié dans la
+        // liste Java (écran + export suivent immédiatement).
+        assert!(
+            app.advancement_done("adventure/root"),
+            "mort du joueur → advancement racine aventure"
+        );
+        let java_done = app
+            .worlds
+            .java_advancements
+            .iter()
+            .find(|entry| entry.id == "minecraft:adventure/root")
+            .expect("advancement écrit dans la liste Java");
+        assert!(java_done.done);
+        assert!(java_done.criteria.contains_key("killed_by_something"));
+        // Idempotent : un second appel ne relance pas le minuteur de l'écran.
+        app.death_ticks = 5;
+        app.check_player_death();
+        assert_eq!(app.death_ticks, 5);
+        assert_eq!(
+            app.worlds
+                .java_advancements
+                .iter()
+                .filter(|entry| entry.id == "minecraft:adventure/root")
+                .count(),
+            1,
+            "pas de doublon de déclencheur"
+        );
+        // Respawn : plus de mort en attente, PV pleins.
+        app.respawn_player();
+        assert!(!app.dead);
+        assert_eq!(
+            app.player_health.health,
+            crate::entity::health::PLAYER_MAX_HEALTH,
+            "vie remise à plein"
+        );
+    }
+
+    /// Horloge du monde (`doDaylightCycle`) et expiration de la météo
+    /// (`doWeatherCycle`) : avancées au tick fixe, gelées par les règles.
+    #[test]
+    fn horloge_du_monde_et_fin_de_meteo() {
+        let mut app = App::new();
+        let t0 = app.world_time;
+        app.tick_world_clock();
+        assert_eq!(app.world_time, t0 + 1, "l'heure avance d'un tick");
+
+        app.weather = 1;
+        app.weather_time = 2;
+        app.tick_world_clock();
+        assert_eq!(app.weather_time, 1, "météo décrémentée");
+        app.tick_world_clock();
+        assert_eq!(app.weather, 0, "retour au temps clair");
+        assert_eq!(app.weather_time, -1, "durée réarmée");
+
+        app.game_rules.set("doDaylightCycle", 0);
+        let t1 = app.world_time;
+        app.tick_world_clock();
+        assert_eq!(app.world_time, t1, "règle éteinte : horloge gelée");
+    }
+
+    /// `ServerLevel.advanceWeatherCycle` (±0.01/tick) et `LevelRenderer.ticks`
+    /// (graine de `tickRain`, indépendante de `world_time`).
+    #[test]
+    fn niveaux_de_pluie_et_ticks_de_rendu() {
+        let mut app = App::new();
+        assert_eq!(app.weather_levels.rain_level(), 0.0);
+        assert_eq!(app.level_render_ticks, 0);
+        app.game_rules.set("doDaylightCycle", 0);
+        app.weather = 1;
+        app.weather_time = -1;
+        for _ in 0..100 {
+            app.tick_world_clock();
+        }
+        assert!((app.weather_levels.rain_level() - 1.0).abs() < 1e-4);
+        assert_eq!(app.level_render_ticks, 100);
+        assert_eq!(app.world_time, 0, "horloge du jour gelée");
+        app.weather = 0;
+        app.tick_world_clock();
+        assert!(app.weather_levels.rain_level() < 1.0);
+        assert!(app.weather_levels.get_rain_level(0.0) > 0.99);
+        assert!(app.weather_levels.get_rain_level(1.0) < 1.0);
+    }
+}

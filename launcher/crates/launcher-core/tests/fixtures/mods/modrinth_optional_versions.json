@@ -1,0 +1,25 @@
+[
+  {
+    "id": "optional-v1",
+    "project_id": "optionalproj",
+    "name": "Optionnel 1.0",
+    "version_number": "1.0",
+    "version_type": "release",
+    "game_versions": ["1.20.1"],
+    "loaders": ["fabric"],
+    "dependencies": [],
+    "files": [
+      {
+        "url": "__BASE__/files/optional-1.0.jar",
+        "filename": "optional-1.0.jar",
+        "hashes": {
+          "sha1": "0000000000000000000000000000000000000000",
+          "sha512": "__OPTIONAL_SHA__"
+        },
+        "size": __OPTIONAL_SIZE__,
+        "primary": true
+      }
+    ],
+    "date_published": "2024-02-15T00:00:00Z"
+  }
+]

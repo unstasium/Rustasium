@@ -1,0 +1,13 @@
+{
+  "IssueInstant": "2026-10-11T19:00:01.0000000Z",
+  "NotAfter": "2026-10-11T20:00:01.0000000Z",
+  "Token": "XSTS_TOKEN",
+  "DisplayClaims": {
+    "xui": [
+      {
+        "uhs": "UHASH123",
+        "xid": "2535412345678901"
+      }
+    ]
+  }
+}

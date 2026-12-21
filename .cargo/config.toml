@@ -1,0 +1,19 @@
+# Configuration Cargo du projet.
+#
+# Ce projet utilise rodio (audio) qui, sur Linux, depend de la bibliotheque
+# ALSA. Les en-tetes de developpement (libasound2-dev) ne sont pas toujours
+# installes, mais la bibliotheque runtime `libasound.so.2` est presente.
+#
+# On fournit donc un petit fichier `alsa.pc` local (third_party/alsa-shim)
+# qui pointe directement vers la bibliotheque systeme, et on l'ajoute au
+# PKG_CONFIG_PATH pour que la crate `alsa-sys` trouve ALSA sans avoir besoin
+# des paquets -dev.
+[env]
+PKG_CONFIG_PATH = { value = "third_party/alsa-shim", relative = true }
+# Les tests d'intégration ne doivent jamais ouvrir ALSA/PipeWire (blocage
+# possible dans snd_pcm_prepare, même hors cfg(test)).
+MC_NO_AUDIO = "1"
+
+# Optimisation CPU : codegen natif (AVX2/NEON selon la machine).
+[build]
+rustflags = ["-C", "target-cpu=native"]

@@ -1,0 +1,8 @@
+[package]
+name = "mc-anvil"
+version = "0.1.0"
+edition = "2021"
+description = "Lecteur/écrivain NBT + Anvil pour la compatibilité des mondes Minecraft Java 1.20.1"
+
+[dependencies]
+flate2 = "1.1"

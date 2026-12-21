@@ -1,0 +1,1919 @@
+// entity/spawn.rs — Apparition et disparition naturelles des mobs (P5a, P5d).
+//
+// Port structuré de `NaturalSpawner` (1.20.1) :
+//
+//   - **caps Vanilla par catégorie** (`MobCategory.getMaxInstancesPerChunk`,
+//     `MobCategory.java:7-14`) : 70 monstres, 10 créatures, 15 ambiants,
+//     5 axolotls, 5 créatures aquatiques souterraines, 5 créatures aquatiques,
+//     20 ambiants aquatiques, `MISC` = −1 → cap 0 ; simplification documentée
+//     de la formule Vanilla `max × chunks spawnables / 289` (`289` =
+//     `NaturalSpawner.MAGIC_NUMBER`) en plafond absolu par joueur ;
+//     `category_counts` = `SpawnState.mobCategoryCounts` (`afterSpawn`,
+//     `NaturalSpawner.java:463-482`) ;
+//   - **algorithme** (`NaturalSpawner.spawnForChunk` → `spawnCategoryForChunk`
+//     → `spawnCategoryForPosition`, `NaturalSpawner.java:102-195`) : par cycle
+//     (1 s), chaque catégorie de spawn (`SPAWNING_CATEGORIES`, `MISC` exclue)
+//     est traitée indépendamment ; une position de départ est tirée par
+//     **section 16³** (`getRandomPosWithin`, `NaturalSpawner.java:273-280` :
+//     x/z dans une colonne 16×16 à 24-48 blocs du joueur, y uniforme entre le
+//     fond et la surface + 1) ; à partir de là, 3 tentatives de marche
+//     aléatoire (±6 en x/z), groupe de `SpawnerData.minCount..=maxCount`
+//     (`MobSpawnSettings.SpawnerData`), plafond `getMaxSpawnClusterSize`
+//     (`Mob.java:819-821`) ; les mobs apparaissent autour de la position de
+//     départ, jamais à moins de 24 blocs du joueur (`isRightDistanceToPlayer`,
+//     `NaturalSpawner.java:197-205`) ;
+//   - **table de spawn par biome** : `Biome.getMobSettings().getMobs(cat)`
+//     (`MobSpawnSettings`) lue directement dans `spawners` des JSON
+//     `worldgen/biome/*.json` (données `OverworldBiomes`/`NetherBiomes`),
+//     avec repli sur une **table de référence par mob** (`spawn_profile`)
+//     quand les données worldgen ne sont pas disponibles ;
+//   - **table par mob** (`spawn_profile`) : groupe/poids de référence,
+//     catégorie de spawn (l'ocelot est dans `monster` du `jungle.json` —
+//     quirk Vanilla), placement (`SpawnPlacements.Type`,
+//     `SpawnPlacements.java:67-140`), contrainte de lumière, bloc porteur
+//     (`*Entity.checkSpawnRules`) et taille de cluster ;
+//   - **checkSpawnRules simplifiés** : `placement_ok` (`isSpawnPositionOk`,
+//     `NaturalSpawner.java:296-321` : sol porteur + pieds/tête libres + AABB
+//     sans collision), `light_rule_ok` (`Monster.java:81-102`,
+//     `Animal.java:103-109`, `Bat.java:199-213`, `GlowSquid.java:88-90`,
+//     `Husk.java:24-26`, `Stray.java:24-32`), `biome_allows` ;
+//   - **désépawn** : au-delà de 128 blocs, une chance sur 800 par tick ; au-delà
+//     de 160 blocs, désépawn instantané. Vanilla (`Mob.checkDespawn`,
+//     `Mob.java:690-712`) : 128 blocs instantané et 1/800 au-delà de 32 blocs
+//     après 600 ticks sans action — le moteur ne suit pas `noActionTime`.
+//
+// Simplifications documentées :
+//   - **pas de moteur de lumière** : la lumière est approchée par `daytime`
+//     (`App::world_time`, 0 = aube, 12000 = crépuscule) + « ciel visible »
+//     (`y >= surface` : la position est au-dessus du dernier bloc non-air de
+//     la colonne, lu dans le chunk chargé — équivalent heightmap
+//     `WORLD_SURFACE`, repli `World::get_height` hors chunk chargé).
+//     Conséquences : sous un arbre ou un plafond le ciel est considéré caché ;
+//     les torches ne comptent pas ; `Bright` (Vanilla `getRawBrightness > 8`)
+//     = plein jour à ciel ouvert, `Dark` (Vanilla `isDarkEnoughToSpawn`) =
+//     nuit ou hors du ciel ;
+//   - **pas de génération de structures** : `isInNetherFortressBounds` et les
+//     listes de mobs de structure sont ignorées ;
+//   - **pas de `mobSpawnCost`** (`PotentialCalculator`/`MobSpawnCost`) ;
+//   - **`finalizeSpawn` simplifié** : pas de bébés ni de `SpawnGroupData` ;
+//   - **règles de biome minimales** (`BiomeRule::Only`, ensembles exacts de
+//     clés issues des JSON) ; sans données worldgen le filtre est désactivé ;
+//     les tags secondaires (`more_frequent_drowned_spawns`,
+//     `allows_surface_slime_spawns`, blocs alternatifs des ours polaires,
+//     poissons tropicaux à toute hauteur) sont ignorés ; en revanche
+//     `REDUCED_WATER_AMBIENT_SPAWNS` (98 % de refus en rivière,
+//     `NaturalSpawner.java:251-254`) est appliqué ;
+//   - **placement aquatique simplifié** : toute profondeur d'eau
+//     (`checkSurfaceWaterAnimalSpawnRules` exige `sea_level − 13 .. sea_level`)
+//     et pas de « redstone conductor » au-dessus ;
+//   - les tags de blocs Vanilla sont approchés par les blocs disponibles du
+//     registre moteur (`GroundRule`) : podzol, terre stérile, mycélium, argile,
+//     poudreuse et glace sont absents → replis documentés (`Solid`,
+//     `GrassSnow`, `StoneSnow`…) ;
+//   - l'aléatoire vient du RNG du monde (`App::rng`) : cycles déterministes.
+//
+// Outil de test : `autoplay_mobs` fait apparaître 3 mobs devant le spawn quand
+// `MC_AUTOPLAY` est défini (cf. `app`), sans effet hors de ce mode.
+
+use cgmath::{InnerSpace, Point3, Vector3};
+use serde_json::Value;
+
+use crate::physics::collision::is_passable;
+use crate::world::chunk::{
+    BLOCK_AIR, BLOCK_DIRT, BLOCK_GRASS_BLOCK, BLOCK_LAVA, BLOCK_SAND, BLOCK_SNOW, BLOCK_SNOW_BLOCK,
+    BLOCK_STONE, BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
+};
+use crate::world::gen::biome::Biome;
+use crate::world::gen::dimension::Dimension;
+use crate::world::world::World;
+
+use super::mob::Mob;
+use super::registry::{MobCategory, MobKind};
+use super::{rand01, rand_int};
+
+/// Plafond Vanilla : monstres par joueur (70).
+pub const MONSTER_CAP_PER_PLAYER: usize = 70;
+/// Plafond Vanilla : créatures par joueur (10).
+pub const CREATURE_CAP_PER_PLAYER: usize = 10;
+/// Plafond Vanilla : ambiants par joueur (15).
+pub const AMBIENT_CAP_PER_PLAYER: usize = 15;
+/// Plafond Vanilla : axolotls par joueur (5).
+pub const AXOLOTL_CAP_PER_PLAYER: usize = 5;
+/// Plafond Vanilla : créatures aquatiques souterraines par joueur (5).
+pub const UNDERGROUND_WATER_CREATURE_CAP_PER_PLAYER: usize = 5;
+/// Plafond Vanilla : créatures aquatiques par joueur (5).
+pub const WATER_CREATURE_CAP_PER_PLAYER: usize = 5;
+/// Plafond Vanilla : ambiants aquatiques par joueur (20).
+pub const WATER_AMBIENT_CAP_PER_PLAYER: usize = 20;
+/// Un cycle de spawn par seconde (20 ticks).
+pub const SPAWN_INTERVAL_TICKS: i32 = 20;
+/// Sections de 16³ tirées par cycle et par catégorie. Vanilla
+/// (`NaturalSpawner.spawnForChunk`) tente 3 positions par chunk **et par
+/// tick** sur tous les chunks simulés (jusqu'à 289) ; le moteur échantillonne
+/// 16 sections par seconde pour rester léger.
+pub const SPAWN_ATTEMPTS_PER_CYCLE: u32 = 16;
+/// Rayon de spawn minimal autour du joueur (blocs) — Vanilla 24
+/// (`isRightDistanceToPlayerAndSpawnPoint` : 576).
+pub const SPAWN_MIN_DISTANCE: f32 = 24.0;
+/// Rayon de spawn maximal autour du joueur (blocs).
+pub const SPAWN_MAX_DISTANCE: f32 = 48.0;
+/// Distance de désépawn « douce » : au-delà, 1 chance sur 800 par tick.
+pub const DESPAWN_DISTANCE: f32 = 128.0;
+/// Distance de désépawn instantané (blocs).
+pub const DESPAWN_DISTANCE_HARD: f32 = 160.0;
+/// Probabilité de désépawn par tick au-delà de `DESPAWN_DISTANCE`.
+const FAR_DESPAWN_ROLL: u32 = 800;
+/// Niveau de la mer en y **local** du moteur : Vanilla 63 + 64 (le moteur
+/// indexe les chunks de 0 à 383, `min_y` = −64).
+pub const SEA_LEVEL: i32 = 127;
+
+/// Catégories de spawn (`NaturalSpawner.SPAWNING_CATEGORIES` : `MISC` exclue).
+pub const SPAWNING_CATEGORIES: [MobCategory; 7] = [
+    MobCategory::Monster,
+    MobCategory::Creature,
+    MobCategory::Ambient,
+    MobCategory::Axolotls,
+    MobCategory::UndergroundWaterCreature,
+    MobCategory::WaterCreature,
+    MobCategory::WaterAmbient,
+];
+
+/// Les 8 catégories Vanilla (`MobCategory.values()`).
+const ALL_CATEGORIES: [MobCategory; 8] = [
+    MobCategory::Monster,
+    MobCategory::Creature,
+    MobCategory::Ambient,
+    MobCategory::Axolotls,
+    MobCategory::UndergroundWaterCreature,
+    MobCategory::WaterCreature,
+    MobCategory::WaterAmbient,
+    MobCategory::Misc,
+];
+
+/// Index d'une catégorie dans les tableaux de comptage.
+fn category_index(category: MobCategory) -> usize {
+    match category {
+        MobCategory::Monster => 0,
+        MobCategory::Creature => 1,
+        MobCategory::Ambient => 2,
+        MobCategory::Axolotls => 3,
+        MobCategory::UndergroundWaterCreature => 4,
+        MobCategory::WaterCreature => 5,
+        MobCategory::WaterAmbient => 6,
+        MobCategory::Misc => 7,
+    }
+}
+
+/// Nom sérialisé d'une catégorie (`MobCategory.getSerializedName`), clé des
+/// `spawners` des JSON de biome (`monster`, `water_ambient`…).
+pub fn category_name(category: MobCategory) -> &'static str {
+    match category {
+        MobCategory::Monster => "monster",
+        MobCategory::Creature => "creature",
+        MobCategory::Ambient => "ambient",
+        MobCategory::Axolotls => "axolotls",
+        MobCategory::UndergroundWaterCreature => "underground_water_creature",
+        MobCategory::WaterCreature => "water_creature",
+        MobCategory::WaterAmbient => "water_ambient",
+        MobCategory::Misc => "misc",
+    }
+}
+
+/// Plafond de population d'une catégorie (`MobCategory.getMaxInstancesPerChunk`,
+/// `MobCategory.java:7-14` ; `MISC` = −1 → cap 0, jamais de spawn naturel).
+pub fn category_cap(category: MobCategory) -> usize {
+    match category {
+        MobCategory::Monster => MONSTER_CAP_PER_PLAYER,
+        MobCategory::Creature => CREATURE_CAP_PER_PLAYER,
+        MobCategory::Ambient => AMBIENT_CAP_PER_PLAYER,
+        MobCategory::Axolotls => AXOLOTL_CAP_PER_PLAYER,
+        MobCategory::UndergroundWaterCreature => UNDERGROUND_WATER_CREATURE_CAP_PER_PLAYER,
+        MobCategory::WaterCreature => WATER_CREATURE_CAP_PER_PLAYER,
+        MobCategory::WaterAmbient => WATER_AMBIENT_CAP_PER_PLAYER,
+        MobCategory::Misc => 0,
+    }
+}
+
+/// Nombre de mobs vivants d'une catégorie.
+pub fn count_category(mobs: &[Mob], category: MobCategory) -> usize {
+    mobs.iter()
+        .filter(|m| m.kind.category() == category)
+        .count()
+}
+
+/// Comptage des 8 catégories (`SpawnState.mobCategoryCounts`) : indexé par
+/// [`category_index`]. Le moteur ne conserve pas d'état entre les cycles, les
+/// compteurs sont reconstruits à chaque cycle (même résultat).
+pub fn category_counts(mobs: &[Mob]) -> [usize; 8] {
+    let mut counts = [0usize; 8];
+    for category in ALL_CATEGORIES {
+        counts[category_index(category)] = count_category(mobs, category);
+    }
+    counts
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Table par mob (`SpawnPlacements` + `*Entity.checkSpawnRules`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Placement de spawn (`SpawnPlacements.Type`). `NO_RESTRICTIONS` (renard,
+/// panda, évocateur…) est replié sur `OnGround` + leur règle de bloc : les
+/// seuls mobs `NO_RESTRICTIONS` du spawn naturel (`Fox`, `Panda`) vérifient de
+/// toute façon un tag de bloc dans leur prédicat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnPlacement {
+    /// `ON_GROUND` : sol porteur sous les pieds, pieds/tête libres.
+    OnGround,
+    /// `IN_WATER` : bloc d'eau aux pieds, pas de solide au-dessus.
+    InWater,
+    /// `IN_LAVA` : bloc de lave aux pieds (strider).
+    InLava,
+}
+
+/// Contrainte de lumière simplifiée (pas de moteur de lumière, cf. doc de
+/// module) : `daytime` + ciel visible + y local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnLight {
+    /// `Monster.checkMonsterSpawnRules` : sombre (nuit ou hors du ciel).
+    Dark,
+    /// `Monster.checkAnyLightMonsterSpawnRules` (blaze, piglins, magma cube…).
+    Any,
+    /// `Animal.checkAnimalSpawnRules` : lumineux (jour + ciel).
+    Bright,
+    /// `Bat.checkBatSpawnRules` : sous le niveau de la mer et sombre.
+    BatDark,
+    /// `GlowSquid.checkGlowSquideSpawnRules` : profondeur (mer − 33) et sombre.
+    GlowDeep,
+    /// `Husk`/`Stray` : monstre sombre + ciel visible.
+    DarkSky,
+}
+
+/// Blocs porteurs simplifiés : les tags Vanilla sont approchés par les blocs
+/// disponibles dans le registre moteur (podzol, terre stérile, mycélium,
+/// argile, poudreuse et glace n'y figurent pas).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroundRule {
+    /// Tout bloc porteur (`BlockState.isValidSpawn` générique : pierre, terre…).
+    Solid,
+    /// `BlockTags.ANIMALS_SPAWNABLE_ON` (1.20.1 : bloc d'herbe).
+    Grass,
+    /// `RABBITS_SPAWNABLE_ON`/`FOXES_SPAWNABLE_ON`/`WOLVES_SPAWNABLE_ON` :
+    /// herbe, neige, bloc de neige.
+    GrassSnow,
+    /// `GOATS_SPAWNABLE_ON` : pierre, neige, bloc de neige.
+    StoneSnow,
+    /// `FROGS_SPAWNABLE_ON` : herbe, terre.
+    GrassDirt,
+    /// Tortue : sable (`TurtleEggBlock.onSand`).
+    Sand,
+}
+
+impl GroundRule {
+    /// Vrai si le bloc sous les pieds est porteur pour cette règle.
+    fn allows(self, block: u16) -> bool {
+        match self {
+            GroundRule::Solid => true,
+            GroundRule::Grass => block == BLOCK_GRASS_BLOCK,
+            GroundRule::GrassSnow => {
+                matches!(block, BLOCK_GRASS_BLOCK | BLOCK_SNOW | BLOCK_SNOW_BLOCK)
+            }
+            GroundRule::StoneSnow => matches!(block, BLOCK_STONE | BLOCK_SNOW | BLOCK_SNOW_BLOCK),
+            GroundRule::GrassDirt => matches!(block, BLOCK_GRASS_BLOCK | BLOCK_DIRT),
+            GroundRule::Sand => block == BLOCK_SAND,
+        }
+    }
+}
+
+/// Règle de biome minimale. `Only` = ensemble exact de clés (`Biome.getKey`)
+/// tiré des `spawners` des JSON de biome ; sans données worldgen le filtre est
+/// désactivé (repli documenté).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiomeRule {
+    /// Toutes les clés (le filtre de biome vient de la table du biome).
+    Any,
+    /// Uniquement ces clés (`minecraft:plains`…).
+    Only(&'static [&'static str]),
+}
+
+/// Fiche de spawn d'un mob : groupe/poids de référence, placement, lumière,
+/// bloc porteur, cluster et biome. `None` (`spawn_profile`) = aucun spawn
+/// naturel en Vanilla.
+#[derive(Clone, Copy, Debug)]
+pub struct SpawnProfile {
+    /// `minCount..=maxCount` de référence (`MobSpawnSettings.SpawnerData`).
+    pub group: (u8, u8),
+    /// Poids de référence (table la plus commune, cf. `BiomeDefaultFeatures`).
+    pub weight: u16,
+    /// Catégorie de la liste de spawn (l'ocelot est listé en `monster`).
+    pub spawn_category: MobCategory,
+    /// Placement (`SpawnPlacements.Type`).
+    pub placement: SpawnPlacement,
+    /// Contrainte de lumière.
+    pub light: SpawnLight,
+    /// Bloc porteur (`ON_GROUND` seulement).
+    pub ground: GroundRule,
+    /// `Mob.getMaxSpawnClusterSize` (défaut 4, loup 8, poissons 8, chevaux 6,
+    /// ghast 1).
+    pub cluster: u8,
+    /// Règle de biome minimale.
+    pub biome: BiomeRule,
+    /// Dimension du spawn naturel.
+    pub dimension: Dimension,
+}
+
+/// Entrée de table de spawn (`MobSpawnSettings.SpawnerData`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnerData {
+    pub kind: MobKind,
+    pub weight: u32,
+    pub min: u8,
+    pub max: u8,
+}
+
+// Ensembles de biomes exacts (`spawners` des JSON `worldgen/biome/*.json`).
+const SNOWY_PLAINS_BIOMES: BiomeRule =
+    BiomeRule::Only(&["minecraft:snowy_plains", "minecraft:ice_spikes"]);
+const POLAR_BEAR_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:snowy_plains",
+    "minecraft:ice_spikes",
+    "minecraft:frozen_ocean",
+    "minecraft:deep_frozen_ocean",
+]);
+const JUNGLE_BIOMES: BiomeRule = BiomeRule::Only(&["minecraft:jungle", "minecraft:bamboo_jungle"]);
+const SWAMP_BIOMES: BiomeRule = BiomeRule::Only(&["minecraft:swamp", "minecraft:mangrove_swamp"]);
+const HORSE_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:plains",
+    "minecraft:sunflower_plains",
+    "minecraft:savanna",
+    "minecraft:savanna_plateau",
+    "minecraft:windswept_savanna",
+]);
+const DONKEY_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:plains",
+    "minecraft:sunflower_plains",
+    "minecraft:meadow",
+    "minecraft:savanna",
+    "minecraft:savanna_plateau",
+    "minecraft:windswept_savanna",
+]);
+const LLAMA_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:savanna_plateau",
+    "minecraft:windswept_hills",
+    "minecraft:windswept_forest",
+    "minecraft:windswept_gravelly_hills",
+]);
+const FOX_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:taiga",
+    "minecraft:snowy_taiga",
+    "minecraft:old_growth_pine_taiga",
+    "minecraft:old_growth_spruce_taiga",
+    "minecraft:grove",
+]);
+const WOLF_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:forest",
+    "minecraft:taiga",
+    "minecraft:snowy_taiga",
+    "minecraft:old_growth_pine_taiga",
+    "minecraft:old_growth_spruce_taiga",
+    "minecraft:grove",
+]);
+const GOAT_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:frozen_peaks",
+    "minecraft:jagged_peaks",
+    "minecraft:snowy_slopes",
+]);
+const OCEAN_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:ocean",
+    "minecraft:deep_ocean",
+    "minecraft:lukewarm_ocean",
+    "minecraft:deep_lukewarm_ocean",
+    "minecraft:warm_ocean",
+]);
+const SQUID_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:ocean",
+    "minecraft:deep_ocean",
+    "minecraft:cold_ocean",
+    "minecraft:deep_cold_ocean",
+    "minecraft:frozen_ocean",
+    "minecraft:deep_frozen_ocean",
+    "minecraft:lukewarm_ocean",
+    "minecraft:deep_lukewarm_ocean",
+    "minecraft:warm_ocean",
+    "minecraft:river",
+    "minecraft:frozen_river",
+]);
+const COD_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:cold_ocean",
+    "minecraft:deep_cold_ocean",
+    "minecraft:deep_lukewarm_ocean",
+    "minecraft:deep_ocean",
+    "minecraft:lukewarm_ocean",
+    "minecraft:ocean",
+]);
+const SALMON_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:cold_ocean",
+    "minecraft:deep_cold_ocean",
+    "minecraft:deep_frozen_ocean",
+    "minecraft:frozen_ocean",
+    "minecraft:frozen_river",
+    "minecraft:river",
+]);
+const PUFFERFISH_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:lukewarm_ocean",
+    "minecraft:deep_lukewarm_ocean",
+    "minecraft:warm_ocean",
+]);
+const TROPICAL_FISH_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:lukewarm_ocean",
+    "minecraft:deep_lukewarm_ocean",
+    "minecraft:warm_ocean",
+    "minecraft:lush_caves",
+    "minecraft:mangrove_swamp",
+]);
+const DROWNED_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:cold_ocean",
+    "minecraft:deep_cold_ocean",
+    "minecraft:deep_frozen_ocean",
+    "minecraft:deep_lukewarm_ocean",
+    "minecraft:deep_ocean",
+    "minecraft:dripstone_caves",
+    "minecraft:frozen_ocean",
+    "minecraft:frozen_river",
+    "minecraft:lukewarm_ocean",
+    "minecraft:ocean",
+    "minecraft:river",
+    "minecraft:warm_ocean",
+]);
+const GHAST_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:basalt_deltas",
+    "minecraft:nether_wastes",
+    "minecraft:soul_sand_valley",
+]);
+const MAGMA_CUBE_BIOMES: BiomeRule =
+    BiomeRule::Only(&["minecraft:basalt_deltas", "minecraft:nether_wastes"]);
+const PIGLIN_BIOMES: BiomeRule =
+    BiomeRule::Only(&["minecraft:crimson_forest", "minecraft:nether_wastes"]);
+const HOGLIN_BIOMES: BiomeRule = BiomeRule::Only(&["minecraft:crimson_forest"]);
+const STRIDER_BIOMES: BiomeRule = BiomeRule::Only(&[
+    "minecraft:basalt_deltas",
+    "minecraft:crimson_forest",
+    "minecraft:nether_wastes",
+    "minecraft:soul_sand_valley",
+    "minecraft:warped_forest",
+]);
+
+// Bases partagées (les entrées surchargent poids/groupe/placement/règles).
+const BASE_MONSTER: SpawnProfile = SpawnProfile {
+    group: (4, 4),
+    weight: 100,
+    spawn_category: MobCategory::Monster,
+    placement: SpawnPlacement::OnGround,
+    light: SpawnLight::Dark,
+    ground: GroundRule::Solid,
+    cluster: 4,
+    biome: BiomeRule::Any,
+    dimension: Dimension::Overworld,
+};
+const BASE_ANIMAL: SpawnProfile = SpawnProfile {
+    group: (4, 4),
+    weight: 10,
+    spawn_category: MobCategory::Creature,
+    placement: SpawnPlacement::OnGround,
+    light: SpawnLight::Bright,
+    ground: GroundRule::Grass,
+    cluster: 4,
+    biome: BiomeRule::Any,
+    dimension: Dimension::Overworld,
+};
+const BASE_WATER: SpawnProfile = SpawnProfile {
+    group: (1, 4),
+    weight: 10,
+    spawn_category: MobCategory::WaterCreature,
+    placement: SpawnPlacement::InWater,
+    light: SpawnLight::Any,
+    ground: GroundRule::Solid,
+    cluster: 4,
+    biome: BiomeRule::Any,
+    dimension: Dimension::Overworld,
+};
+const BASE_NETHER: SpawnProfile = SpawnProfile {
+    group: (4, 4),
+    weight: 100,
+    spawn_category: MobCategory::Monster,
+    placement: SpawnPlacement::OnGround,
+    light: SpawnLight::Any,
+    ground: GroundRule::Solid,
+    cluster: 4,
+    biome: BiomeRule::Any,
+    dimension: Dimension::Nether,
+};
+
+/// Fiche de spawn d'un mob. `None` = aucun spawn naturel via `NaturalSpawner`
+/// en 1.20.1 (boss, structures, invocations, reproduction) — cf. bras `_`.
+///
+/// Poids et groupes de référence : `BiomeDefaultFeatures` (`farmAnimals`
+/// 399-404, `caveSpawns` 406-409, `oceanSpawns` 416-421, `warmOceanSpawns`
+/// 423-429, `snowySpawns` 438-444, `desertSpawns` 446-451, `monsters` 460-469,
+/// `mooshroomSpawns` 471-474, `baseJungleSpawns` 476-480) et
+/// `OverworldBiomes`/`NetherBiomes` (loup, renard, cheval, lama, chèvre,
+/// grenouille, tortue, panda, perroquet, axolotl, poulpe, poissons, nether).
+pub fn spawn_profile(kind: MobKind) -> Option<SpawnProfile> {
+    match kind {
+        // ── Monstres de l'Overworld (`commonSpawns` → `monsters(95,5,100)`) ──
+        MobKind::Spider => Some(BASE_MONSTER),
+        MobKind::Zombie => Some(SpawnProfile {
+            weight: 95,
+            ..BASE_MONSTER
+        }),
+        MobKind::ZombieVillager => Some(SpawnProfile {
+            group: (1, 1),
+            weight: 5,
+            ..BASE_MONSTER
+        }),
+        MobKind::Skeleton => Some(BASE_MONSTER),
+        MobKind::Creeper => Some(BASE_MONSTER),
+        MobKind::Slime => Some(BASE_MONSTER),
+        MobKind::Enderman => Some(SpawnProfile {
+            group: (1, 4),
+            weight: 10,
+            ..BASE_MONSTER
+        }),
+        MobKind::Witch => Some(SpawnProfile {
+            group: (1, 1),
+            weight: 5,
+            ..BASE_MONSTER
+        }),
+        // Désert/neige : `Husk.checkHuskSpawnRules`/`Stray.checkStraySpawnRules`
+        // (sombre + ciel visible ; poudreuse ignorée).
+        MobKind::Husk => Some(SpawnProfile {
+            weight: 80,
+            light: SpawnLight::DarkSky,
+            biome: BiomeRule::Only(&["minecraft:desert"]),
+            ..BASE_MONSTER
+        }),
+        MobKind::Stray => Some(SpawnProfile {
+            weight: 80,
+            light: SpawnLight::DarkSky,
+            biome: SNOWY_PLAINS_BIOMES,
+            ..BASE_MONSTER
+        }),
+        // `Drowned.checkDrownedSpawnRules` : dans l'eau et sombre (les tirages
+        // 1/15 et 1/40 de profondeur sont ignorés, simplification).
+        MobKind::Drowned => Some(SpawnProfile {
+            group: (1, 1),
+            weight: 5,
+            placement: SpawnPlacement::InWater,
+            biome: DROWNED_BIOMES,
+            ..BASE_MONSTER
+        }),
+        // Ocelot : listé en `monster` dans `jungle.json` (quirk Vanilla),
+        // `checkOcelotSpawnRules` = 2/3 de chance, sans test de lumière
+        // (simplifié : pas de tirage).
+        MobKind::Ocelot => Some(SpawnProfile {
+            group: (1, 3),
+            weight: 2,
+            spawn_category: MobCategory::Monster,
+            light: SpawnLight::Any,
+            biome: JUNGLE_BIOMES,
+            ..BASE_ANIMAL
+        }),
+
+        // ── Créatures de l'Overworld ──
+        MobKind::Sheep => Some(SpawnProfile {
+            weight: 12,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Pig => Some(SpawnProfile {
+            weight: 10,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Chicken => Some(SpawnProfile {
+            weight: 10,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Cow => Some(SpawnProfile {
+            weight: 8,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Horse => Some(SpawnProfile {
+            group: (2, 6),
+            weight: 5,
+            cluster: 6,
+            biome: HORSE_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Donkey => Some(SpawnProfile {
+            group: (1, 3),
+            weight: 1,
+            cluster: 6,
+            biome: DONKEY_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Llama => Some(SpawnProfile {
+            group: (4, 6),
+            weight: 5,
+            cluster: 6,
+            biome: LLAMA_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Wolf => Some(SpawnProfile {
+            weight: 8,
+            cluster: 8,
+            ground: GroundRule::GrassSnow,
+            biome: WOLF_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Rabbit => Some(SpawnProfile {
+            group: (2, 3),
+            weight: 4,
+            ground: GroundRule::GrassSnow,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Fox => Some(SpawnProfile {
+            group: (2, 4),
+            weight: 8,
+            ground: GroundRule::GrassSnow,
+            biome: FOX_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::PolarBear => Some(SpawnProfile {
+            group: (1, 2),
+            weight: 1,
+            ground: GroundRule::GrassSnow,
+            biome: POLAR_BEAR_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Goat => Some(SpawnProfile {
+            group: (1, 3),
+            weight: 5,
+            ground: GroundRule::StoneSnow,
+            biome: GOAT_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Frog => Some(SpawnProfile {
+            group: (2, 5),
+            weight: 10,
+            ground: GroundRule::GrassDirt,
+            biome: SWAMP_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Turtle => Some(SpawnProfile {
+            group: (2, 5),
+            weight: 5,
+            ground: GroundRule::Sand,
+            biome: BiomeRule::Only(&["minecraft:beach"]),
+            ..BASE_ANIMAL
+        }),
+        // Mycélium absent du registre de blocs du moteur → repli `Solid`.
+        MobKind::Mooshroom => Some(SpawnProfile {
+            group: (4, 8),
+            weight: 8,
+            ground: GroundRule::Solid,
+            biome: BiomeRule::Only(&["minecraft:mushroom_fields"]),
+            ..BASE_ANIMAL
+        }),
+        MobKind::Panda => Some(SpawnProfile {
+            group: (1, 2),
+            weight: 1,
+            biome: JUNGLE_BIOMES,
+            ..BASE_ANIMAL
+        }),
+        MobKind::Parrot => Some(SpawnProfile {
+            group: (1, 2),
+            weight: 40,
+            biome: JUNGLE_BIOMES,
+            ..BASE_ANIMAL
+        }),
+
+        // ── Ambiants (`caveSpawns`) ──
+        MobKind::Bat => Some(SpawnProfile {
+            group: (8, 8),
+            weight: 10,
+            spawn_category: MobCategory::Ambient,
+            light: SpawnLight::BatDark,
+            ..BASE_MONSTER
+        }),
+
+        // ── Aquatiques (`oceanSpawns`, `warmOceanSpawns`, `caveSpawns`) ──
+        MobKind::Squid => Some(SpawnProfile {
+            weight: 1,
+            biome: SQUID_BIOMES,
+            ..BASE_WATER
+        }),
+        MobKind::Cod => Some(SpawnProfile {
+            group: (3, 6),
+            weight: 10,
+            cluster: 8,
+            biome: COD_BIOMES,
+            ..BASE_WATER
+        }),
+        MobKind::Salmon => Some(SpawnProfile {
+            group: (1, 5),
+            weight: 15,
+            cluster: 8,
+            biome: SALMON_BIOMES,
+            ..BASE_WATER
+        }),
+        MobKind::Pufferfish => Some(SpawnProfile {
+            group: (1, 3),
+            weight: 15,
+            cluster: 8,
+            biome: PUFFERFISH_BIOMES,
+            ..BASE_WATER
+        }),
+        MobKind::TropicalFish => Some(SpawnProfile {
+            group: (8, 8),
+            weight: 25,
+            cluster: 8,
+            biome: TROPICAL_FISH_BIOMES,
+            ..BASE_WATER
+        }),
+        MobKind::Dolphin => Some(SpawnProfile {
+            group: (1, 2),
+            weight: 1,
+            biome: OCEAN_BIOMES,
+            ..BASE_WATER
+        }),
+        MobKind::GlowSquid => Some(SpawnProfile {
+            group: (4, 6),
+            weight: 10,
+            spawn_category: MobCategory::UndergroundWaterCreature,
+            light: SpawnLight::GlowDeep,
+            ..BASE_WATER
+        }),
+        MobKind::Axolotl => Some(SpawnProfile {
+            group: (4, 6),
+            weight: 10,
+            spawn_category: MobCategory::Axolotls,
+            biome: BiomeRule::Only(&["minecraft:lush_caves"]),
+            ..BASE_WATER
+        }),
+
+        // ── Nether (`NetherBiomes`) ──
+        MobKind::Ghast => Some(SpawnProfile {
+            weight: 50,
+            cluster: 1,
+            biome: GHAST_BIOMES,
+            ..BASE_NETHER
+        }),
+        MobKind::ZombifiedPiglin => Some(SpawnProfile {
+            weight: 100,
+            biome: PIGLIN_BIOMES,
+            ..BASE_NETHER
+        }),
+        MobKind::MagmaCube => Some(SpawnProfile {
+            weight: 2,
+            biome: MAGMA_CUBE_BIOMES,
+            ..BASE_NETHER
+        }),
+        MobKind::Piglin => Some(SpawnProfile {
+            weight: 15,
+            biome: PIGLIN_BIOMES,
+            ..BASE_NETHER
+        }),
+        MobKind::Hoglin => Some(SpawnProfile {
+            group: (3, 4),
+            weight: 9,
+            biome: HOGLIN_BIOMES,
+            ..BASE_NETHER
+        }),
+        MobKind::Strider => Some(SpawnProfile {
+            group: (1, 2),
+            weight: 60,
+            spawn_category: MobCategory::Creature,
+            placement: SpawnPlacement::InLava,
+            biome: STRIDER_BIOMES,
+            ..BASE_NETHER
+        }),
+
+        // ── Aucun spawn naturel (`NaturalSpawner`) ──
+        // Boss : `EnderDragon`, `Wither`. Structures : `Cat` (village/cabane),
+        // `Camel` (village du désert), `Guardian`/`ElderGuardian` (monument),
+        // `Pillager` (avant-poste/patrouille), `Ravager`/`Evoker`/`Vindicator`/
+        // `Illusioner`/`Vex` (raid/manoir), `Shulker` (cité de l'End), `Warden`
+        // (deep dark), `Blaze`/`WitherSkeleton` (forteresse), `PiglinBrute`
+        // (bastion), `Zoglin` (hoglin converti), `SkeletonHorse`/`ZombieHorse`
+        // (pièges), `Silverfish`/`CaveSpider` (spawner de structure),
+        // `Endermite` (perle de l'Ender), `Villager`/`WanderingTrader`/
+        // `TraderLlama` (village/errance), `IronGolem`/`SnowGolem` (construits),
+        // `Allay` (cage d'avant-poste/manoir), `Bee` (nids à la génération),
+        // `Phantom` (`PhantomSpawner`), `Sniffer` (œuf), `Tadpole` (têtard),
+        // `Mule` (croisement), `Giant` (inutilisé en Vanilla).
+        _ => None,
+    }
+}
+
+/// Vrai si la règle de biome autorise la clé donnée.
+pub fn biome_allows(rule: BiomeRule, key: &str) -> bool {
+    match rule {
+        BiomeRule::Any => true,
+        BiomeRule::Only(keys) => keys.contains(&key),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// checkSpawnRules simplifiés (`isSpawnPositionOk` + prédicats des entités)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Bloc sans collision (`Level.noCollision` : l'eau et la lave n'ont pas de
+/// forme de collision) — air, eau, lave, plantes.
+fn is_open_block(block: u16) -> bool {
+    is_passable(block) || block == BLOCK_LAVA
+}
+
+/// `NaturalSpawner.isValidEmptySpawnBlock` simplifié : sans collision pleine
+/// et sans fluide (air ou plante ; eau/lave exclues).
+fn is_empty_spawn_block(block: u16) -> bool {
+    is_passable(block) && block != BLOCK_WATER && block != BLOCK_LAVA
+}
+
+/// L'AABB du mob ne doit intersecter aucune forme de collision
+/// (`isValidSpawnPostitionForType` : `level.noCollision(type.getAABB(...))`).
+fn collision_free(world: &World, kind: MobKind, x: i32, y: i32, z: i32) -> bool {
+    let half = kind.width() / 2.0;
+    let x0 = (x as f32 + 0.5 - half).floor() as i32;
+    let x1 = (x as f32 + 0.5 + half).floor() as i32;
+    let z0 = (z as f32 + 0.5 - half).floor() as i32;
+    let z1 = (z as f32 + 0.5 + half).floor() as i32;
+    let y1 = (y as f32 + kind.height() - 1.0e-4).floor() as i32;
+    for by in y..=y1 {
+        for bx in x0..=x1 {
+            for bz in z0..=z1 {
+                if !is_open_block(world.get_block_world(bx, by, bz)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Placement (`isSpawnPositionOk`, `NaturalSpawner.java:296-321`) : sol porteur
+/// + pieds/tête libres (`ON_GROUND`), eau/lave aux pieds avec au-dessus
+/// traversable, puis AABB sans collision.
+pub fn placement_ok(world: &World, kind: MobKind, x: i32, y: i32, z: i32) -> bool {
+    let Some(profile) = spawn_profile(kind) else {
+        return false;
+    };
+    match profile.placement {
+        SpawnPlacement::OnGround => {
+            let below = world.get_block_world(x, y - 1, z);
+            if is_passable(below) || !profile.ground.allows(below) {
+                return false;
+            }
+            if !is_empty_spawn_block(world.get_block_world(x, y, z)) {
+                return false;
+            }
+            if !is_empty_spawn_block(world.get_block_world(x, y + 1, z)) {
+                return false;
+            }
+        }
+        SpawnPlacement::InWater => {
+            if world.get_block_world(x, y, z) != BLOCK_WATER {
+                return false;
+            }
+            if !is_open_block(world.get_block_world(x, y + 1, z)) {
+                return false;
+            }
+        }
+        SpawnPlacement::InLava => {
+            if world.get_block_world(x, y, z) != BLOCK_LAVA {
+                return false;
+            }
+            if !is_open_block(world.get_block_world(x, y + 1, z)) {
+                return false;
+            }
+        }
+    }
+    collision_free(world, kind, x, y, z)
+}
+
+/// Contrainte de lumière pure (testable sans monde) : `sky_visible` = la
+/// position est au-dessus du dernier bloc non-air de la colonne.
+pub fn light_rule_ok(light: SpawnLight, y: i32, sky_visible: bool, daytime: bool) -> bool {
+    match light {
+        SpawnLight::Any => true,
+        SpawnLight::Dark => !daytime || !sky_visible,
+        SpawnLight::Bright => daytime && sky_visible,
+        SpawnLight::BatDark => y < SEA_LEVEL && (!daytime || !sky_visible),
+        SpawnLight::GlowDeep => y <= SEA_LEVEL - 33 && (!daytime || !sky_visible),
+        SpawnLight::DarkSky => !daytime && sky_visible,
+    }
+}
+
+/// `Mob.isSunBurnTick` : ciel visible à une position (heightmap
+/// `WORLD_SURFACE` moteur). Exposé pour la combustion au soleil des mobs
+/// (Phantom).
+pub fn sky_visible_at(world: &World, x: i32, y: i32, z: i32) -> bool {
+    y >= column_surface(world, x, z)
+}
+
+/// Hauteur (y local) du dernier bloc non-air de la colonne, lue dans le chunk
+/// chargé : équivalent moteur de la heightmap `WORLD_SURFACE` pour le critère
+/// de ciel, sans le coût du bruit worldgen (`World::get_height` ≈ 1,7 ms).
+/// Repli worldgen si le chunk n'est pas chargé.
+fn column_surface(world: &World, x: i32, z: i32) -> i32 {
+    let cx = x.div_euclid(CHUNK_SIZE_X as i32);
+    let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
+    if let Some(chunk) = world.get_chunk(cx, cz) {
+        if let Ok(chunk) = chunk.lock() {
+            let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+            let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+            for y in (1..CHUNK_SIZE_Y).rev() {
+                if chunk.get_block(lx, y, lz) != BLOCK_AIR {
+                    return y as i32;
+                }
+            }
+            return 0;
+        }
+    }
+    world.get_height(x as f32 + 0.5, z as f32 + 0.5)
+}
+
+/// Règle de spawn complète pour un mob à une position : placement, lumière
+/// (`daytime` + ciel visible) et biome (si connu). Équivalent simplifié de
+/// `isValidSpawnPostitionForType` + `isValidPositionForMob`.
+pub fn can_spawn_at(world: &World, kind: MobKind, x: i32, y: i32, z: i32, daytime: bool) -> bool {
+    let Some(profile) = spawn_profile(kind) else {
+        return false;
+    };
+    if !placement_ok(world, kind, x, y, z) {
+        return false;
+    }
+    let sky_visible = y >= column_surface(world, x, z);
+    if !light_rule_ok(profile.light, y, sky_visible, daytime) {
+        return false;
+    }
+    if let Some(key) = biome_key_at(world, x, y, z) {
+        if !biome_allows(profile.biome, key) {
+            return false;
+        }
+    }
+    true
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Table du biome (`Biome.getMobSettings` : `spawners` des JSON)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Enregistrement de biome au point bloc, si les données worldgen sont
+/// chargées. `y` moteur (local) → `y + settings.min_y` Vanilla (le générateur
+/// indexe en coordonnées Vanilla, `min_y` = −64 dans l'Overworld).
+fn biome_record_at(world: &World, x: i32, y: i32, z: i32) -> Option<&'static Biome> {
+    let seed = world.generator.seed() as i64;
+    let id = crate::world::gen::with_world_gen_dim(seed, world.dimension, |g| {
+        g.biome_at(x, y + g.settings.min_y, z)
+    })?;
+    crate::world::gen::biome::biome(id)
+}
+
+/// Clé de biome (`minecraft:plains`) au point bloc, si connue.
+fn biome_key_at(world: &World, x: i32, y: i32, z: i32) -> Option<&'static str> {
+    biome_record_at(world, x, y, z).map(|b| b.key)
+}
+
+/// Lit `spawners[catégorie]` (`MobSpawnSettings.SpawnerData` : `type`,
+/// `weight`, `minCount`, `maxCount`). Les entités non implémentées sont
+/// ignorées ; une entrée absente ou vide donne une liste vide (catégorie
+/// silencieuse dans ce biome).
+fn parse_spawners(spawners: &Value, category: MobCategory) -> Vec<SpawnerData> {
+    let mut out = Vec::new();
+    let Some(list) = spawners
+        .get(category_name(category))
+        .and_then(|v| v.as_array())
+    else {
+        return out;
+    };
+    for entry in list {
+        let Some(kind) = entry
+            .get("type")
+            .and_then(|v| v.as_str())
+            .and_then(MobKind::from_name)
+        else {
+            continue;
+        };
+        let weight = entry.get("weight").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+        let min = entry
+            .get("minCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .clamp(1, u8::MAX as u64) as u8;
+        let max = entry
+            .get("maxCount")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(min as u64)
+            .clamp(min as u64, u8::MAX as u64) as u8;
+        out.push(SpawnerData {
+            kind,
+            weight,
+            min,
+            max,
+        });
+    }
+    out
+}
+
+/// Table de référence (repli sans données worldgen) : les mobs de la catégorie
+/// et de la dimension, dans l'ordre du registre.
+fn fallback_spawners(category: MobCategory, dimension: Dimension) -> Vec<SpawnerData> {
+    MobKind::ALL
+        .iter()
+        .filter_map(|&kind| {
+            let profile = spawn_profile(kind)?;
+            if profile.spawn_category != category || profile.dimension != dimension {
+                return None;
+            }
+            Some(SpawnerData {
+                kind,
+                weight: profile.weight as u32,
+                min: profile.group.0,
+                max: profile.group.1,
+            })
+        })
+        .collect()
+}
+
+/// Liste de spawn d'une catégorie à une position : table du biome (VÉRITÉ
+/// `Biome.getMobSettings`), sinon table de référence filtrée par la règle de
+/// biome. En rivière, 98 % des `water_ambient` sont refusés
+/// (`BiomeTags.REDUCED_WATER_AMBIENT_SPAWNS`, `NaturalSpawner.java:251-254`).
+fn spawners_at(
+    world: &World,
+    x: i32,
+    y: i32,
+    z: i32,
+    category: MobCategory,
+    rng: &mut u32,
+) -> Vec<SpawnerData> {
+    let record = biome_record_at(world, x, y, z);
+    if let Some(biome) = record {
+        if !biome.spawners.is_null() {
+            if category == MobCategory::WaterAmbient
+                && matches!(biome.key, "minecraft:river" | "minecraft:frozen_river")
+                && rand01(rng) < 0.98
+            {
+                return Vec::new();
+            }
+            return parse_spawners(&biome.spawners, category);
+        }
+    }
+    fallback_spawners(category, world.dimension)
+        .into_iter()
+        .filter(|entry| {
+            record.map_or(true, |biome| {
+                spawn_profile(entry.kind).map_or(false, |p| biome_allows(p.biome, biome.key))
+            })
+        })
+        .collect()
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Algorithme de spawn (`NaturalSpawner.spawnForChunk` → `spawnCategoryForPosition`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Taille de groupe tirée (`SpawnerData.minCount + random.nextInt(1 + max −
+/// min)`, `NaturalSpawner.java:164`).
+pub fn group_size(min: u8, max: u8, rng: &mut u32) -> u32 {
+    debug_assert!(min >= 1 && min <= max);
+    min as u32 + rand_int(rng, 1 + (max - min) as u32)
+}
+
+/// Tirage pondéré (`WeightedRandomList.getRandom` : total puis soustraction).
+pub fn weighted_pick(rng: &mut u32, list: &[SpawnerData]) -> Option<SpawnerData> {
+    let total: u32 = list.iter().map(|entry| entry.weight).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut roll = rand_int(rng, total);
+    for entry in list {
+        if roll < entry.weight {
+            return Some(*entry);
+        }
+        roll -= entry.weight;
+    }
+    list.last().copied()
+}
+
+/// Position de départ d'une section : `getRandomPosWithin`
+/// (`NaturalSpawner.java:273-280`) — x/z d'une colonne (section 16×16
+/// implicite) à 24-48 blocs du joueur, y uniforme entre le fond et la
+/// surface + 1.
+fn random_spawn_pos(world: &World, player: Vector3<f32>, rng: &mut u32) -> (i32, i32, i32) {
+    let angle = rand01(rng) * std::f32::consts::TAU;
+    let dist = SPAWN_MIN_DISTANCE + rand01(rng) * (SPAWN_MAX_DISTANCE - SPAWN_MIN_DISTANCE);
+    let x = (player.x + angle.cos() * dist).floor() as i32;
+    let z = (player.z + angle.sin() * dist).floor() as i32;
+    let surface = column_surface(world, x, z);
+    let span = (surface + 1).max(1) as u32;
+    let y = 1 + rand_int(rng, span) as i32;
+    (x, y, z)
+}
+
+/// `spawnCategoryForPosition` (`NaturalSpawner.java:129-195`) : 3 tentatives de
+/// marche aléatoire (±6), type tiré dans la table du biome, groupe de
+/// `minCount..=maxCount`, plafonds `getMaxSpawnClusterSize` et par catégorie.
+#[allow(clippy::too_many_arguments)]
+fn spawn_category_for_position(
+    category: MobCategory,
+    mobs: &mut Vec<Mob>,
+    world: &World,
+    player: Vector3<f32>,
+    daytime: bool,
+    pos: (i32, i32, i32),
+    rng: &mut u32,
+    counts: &mut [usize; 8],
+) -> usize {
+    let (start_x, y, start_z) = pos;
+    // `!blockstate.isRedstoneConductor` : le bloc de départ ne doit pas être
+    // plein (approximé par « sans collision »).
+    if !is_open_block(world.get_block_world(start_x, y, start_z)) {
+        return 0;
+    }
+    let idx = category_index(category);
+    let cap = category_cap(category);
+    let mut spawned = 0usize;
+    for _ in 0..3 {
+        let mut x = start_x;
+        let mut z = start_z;
+        let mut data: Option<SpawnerData> = None;
+        let mut attempts = rand_int(rng, 4) + 1; // Mth.ceil(random.nextFloat() * 4.0F)
+        let mut i = 0u32;
+        while i < attempts {
+            i += 1;
+            x += rand_int(rng, 6) as i32 - rand_int(rng, 6) as i32;
+            z += rand_int(rng, 6) as i32 - rand_int(rng, 6) as i32;
+            let dx = x as f32 + 0.5 - player.x;
+            let dy = y as f32 - player.y;
+            let dz = z as f32 + 0.5 - player.z;
+            if dx * dx + dy * dy + dz * dz <= SPAWN_MIN_DISTANCE * SPAWN_MIN_DISTANCE {
+                continue; // trop près du joueur (`isRightDistanceToPlayer`)
+            }
+            if data.is_none() {
+                let list = spawners_at(world, x, y, z, category, rng);
+                match weighted_pick(rng, &list) {
+                    Some(entry) => {
+                        attempts = group_size(entry.min, entry.max, rng);
+                        data = Some(entry);
+                    }
+                    None => break, // aucun mob de cette catégorie dans ce biome
+                }
+            }
+            let entry = data.expect("données de spawn choisies");
+            if counts[idx] >= cap {
+                return spawned; // plafond par catégorie (`canSpawnForCategory`)
+            }
+            if !can_spawn_at(world, entry.kind, x, y, z, daytime) {
+                continue;
+            }
+            let cluster = spawn_profile(entry.kind).map_or(4, |p| p.cluster) as usize;
+            mobs.push(Mob::new(
+                entry.kind,
+                Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
+                rng,
+            ));
+            counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
+            spawned += 1;
+            if spawned >= cluster {
+                return spawned; // `j >= mob.getMaxSpawnClusterSize()`
+            }
+        }
+    }
+    spawned
+}
+
+/// Un cycle de spawn : pour chaque catégorie de `SPAWNING_CATEGORIES`,
+/// `SPAWN_ATTEMPTS_PER_CYCLE` sections autour du joueur (structure
+/// `spawnForChunk` → `spawnCategoryForChunk`). `daytime` = `world_time` dans
+/// [0, 12000). Retourne le nombre de mobs apparus.
+pub fn spawn_tick(
+    mobs: &mut Vec<Mob>,
+    world: &World,
+    player: Vector3<f32>,
+    daytime: bool,
+    rng: &mut u32,
+) -> usize {
+    let mut counts = category_counts(mobs);
+    let mut spawned = 0;
+    for category in SPAWNING_CATEGORIES {
+        let idx = category_index(category);
+        for _ in 0..SPAWN_ATTEMPTS_PER_CYCLE {
+            if counts[idx] >= category_cap(category) {
+                break; // `canSpawnForCategory`
+            }
+            let pos = random_spawn_pos(world, player, rng);
+            spawned += spawn_category_for_position(
+                category,
+                mobs,
+                world,
+                player,
+                daytime,
+                pos,
+                rng,
+                &mut counts,
+            );
+        }
+    }
+    spawned
+}
+
+/// Désépawn des mobs trop loin du joueur (cf. doc de module). Retourne le
+/// nombre de mobs retirés.
+pub fn despawn_far(mobs: &mut Vec<Mob>, player: Vector3<f32>, rng: &mut u32) -> usize {
+    let before = mobs.len();
+    mobs.retain(|m| {
+        // Les mobs importés d'un monde Java ne sont jamais déséspawnés par
+        // l'IA : leur suppression serait persistée à la sauvegarde. Les
+        // villageois (`MobCategory.Misc`, Vanilla `removeWhenFarAway` false)
+        // sont eux aussi persistants, même sans UUID Java.
+        if m.java_uuid.is_some() || m.villager.is_some() {
+            return true;
+        }
+        let d2 = (m.position - player).magnitude2();
+        if d2 > DESPAWN_DISTANCE_HARD * DESPAWN_DISTANCE_HARD {
+            return false; // instantané au-delà de 160 blocs
+        }
+        if d2 > DESPAWN_DISTANCE * DESPAWN_DISTANCE {
+            return rand_int(rng, FAR_DESPAWN_ROLL) != 0; // 1/800 par tick
+        }
+        true
+    });
+    before - mobs.len()
+}
+
+/// Cherche une hauteur d'apparition valide : sol porteur en dessous, deux
+/// blocs d'air au-dessus (pieds + tête), dans une fenêtre autour de la hauteur
+/// de surface du générateur. Utilisé par `autoplay_mobs`.
+pub fn ground_y(world: &World, x: i32, z: i32) -> Option<i32> {
+    let h = world.get_height(x as f32 + 0.5, z as f32 + 0.5);
+    for y in (h - 3..=h + 2).rev() {
+        if y <= 1 {
+            continue;
+        }
+        let below = world.get_block_world(x, y - 1, z);
+        if is_passable(below) {
+            continue; // pas de sol porteur (air, eau, plantes)
+        }
+        if world.get_block_world(x, y, z) != BLOCK_AIR {
+            continue;
+        }
+        if world.get_block_world(x, y + 1, z) != BLOCK_AIR {
+            continue;
+        }
+        return Some(y);
+    }
+    None
+}
+
+/// Outil de test `MC_AUTOPLAY` : 3 mobs (vache, cochon, zombie) devant le
+/// spawn (+X, direction du joueur au yaw 0) pour valider le rendu au
+/// démarrage. Sans effet hors `MC_AUTOPLAY` (l'appelant filtre).
+pub fn autoplay_mobs(world: &World, origin: Point3<f32>, rng: &mut u32) -> Vec<Mob> {
+    const SPECS: [(MobKind, f32, f32); 3] = [
+        (MobKind::Cow, 2.5, 0.0),
+        (MobKind::Pig, 4.5, 1.5),
+        (MobKind::Zombie, 6.5, -1.0),
+    ];
+    let mut out = Vec::with_capacity(SPECS.len());
+    for (kind, dx, dz) in SPECS {
+        let x = origin.x + dx;
+        let z = origin.z + dz;
+        let y = ground_y(world, x.floor() as i32, z.floor() as i32)
+            .map(|y| y as f32)
+            .unwrap_or(origin.y);
+        out.push(Mob::new(kind, Vector3::new(x, y, z), rng));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::{BLOCK_AIR, BLOCK_GRASS_BLOCK, BLOCK_LAVA, BLOCK_WATER};
+
+    /// Monde réel : 7×7 chunks chargés (terrain généré), pour que les
+    /// tentatives de spawn (rayon 24-48) tombent dans des chunks chargés.
+    fn big_world() -> World {
+        let mut world = World::with_seed(31);
+        for cx in -3..=3 {
+            for cz in -3..=3 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        world
+    }
+
+    /// Plateforme pleine à `y = 200` (au-dessus du terrain, herbe + air) sur
+    /// tout l'anneau de spawn autour de `(8, 8)`. Hauteur fixe : pas de bruit
+    /// worldgen (le critère de ciel lit les blocs chargés).
+    fn flat_surface(world: &mut World, block: u16) {
+        for x in -40..=56 {
+            for z in -40..=56 {
+                world.set_block_world(x, 200, z, block);
+                world.set_block_world(x, 201, z, BLOCK_AIR);
+                world.set_block_world(x, 202, z, BLOCK_AIR);
+            }
+        }
+    }
+
+    /// Caps Vanilla des 8 catégories (`MobCategory.java:7-14`), comptage
+    /// (`mobCategoryCounts`) et présence des fiches de spawn.
+    #[test]
+    fn caps_vanilla_et_profils() {
+        assert_eq!(category_cap(MobCategory::Monster), 70);
+        assert_eq!(category_cap(MobCategory::Creature), 10);
+        assert_eq!(category_cap(MobCategory::Ambient), 15);
+        assert_eq!(category_cap(MobCategory::Axolotls), 5);
+        assert_eq!(category_cap(MobCategory::UndergroundWaterCreature), 5);
+        assert_eq!(category_cap(MobCategory::WaterCreature), 5);
+        assert_eq!(category_cap(MobCategory::WaterAmbient), 20);
+        assert_eq!(category_cap(MobCategory::Misc), 0);
+
+        // Les 44 mobs à spawn naturel (spawners des JSON 1.20.1) ont une fiche.
+        const NATURAL: [MobKind; 44] = [
+            MobKind::Axolotl,
+            MobKind::Bat,
+            MobKind::Chicken,
+            MobKind::Cod,
+            MobKind::Cow,
+            MobKind::Creeper,
+            MobKind::Dolphin,
+            MobKind::Donkey,
+            MobKind::Drowned,
+            MobKind::Enderman,
+            MobKind::Fox,
+            MobKind::Frog,
+            MobKind::Ghast,
+            MobKind::GlowSquid,
+            MobKind::Goat,
+            MobKind::Hoglin,
+            MobKind::Horse,
+            MobKind::Husk,
+            MobKind::Llama,
+            MobKind::MagmaCube,
+            MobKind::Mooshroom,
+            MobKind::Ocelot,
+            MobKind::Panda,
+            MobKind::Parrot,
+            MobKind::Pig,
+            MobKind::Piglin,
+            MobKind::PolarBear,
+            MobKind::Pufferfish,
+            MobKind::Rabbit,
+            MobKind::Salmon,
+            MobKind::Sheep,
+            MobKind::Skeleton,
+            MobKind::Slime,
+            MobKind::Spider,
+            MobKind::Squid,
+            MobKind::Stray,
+            MobKind::Strider,
+            MobKind::TropicalFish,
+            MobKind::Turtle,
+            MobKind::Witch,
+            MobKind::Wolf,
+            MobKind::Zombie,
+            MobKind::ZombieVillager,
+            MobKind::ZombifiedPiglin,
+        ];
+        for kind in MobKind::ALL {
+            assert_eq!(
+                spawn_profile(kind).is_some(),
+                NATURAL.contains(&kind),
+                "{kind:?}"
+            );
+        }
+        // Boss, structures et invocations : aucun spawn naturel.
+        assert!(spawn_profile(MobKind::EnderDragon).is_none());
+        assert!(spawn_profile(MobKind::Wither).is_none());
+        assert!(spawn_profile(MobKind::Giant).is_none());
+        assert!(spawn_profile(MobKind::Cat).is_none());
+        assert!(spawn_profile(MobKind::Silverfish).is_none());
+        assert!(spawn_profile(MobKind::Villager).is_none());
+        assert!(spawn_profile(MobKind::Guardian).is_none());
+        assert!(spawn_profile(MobKind::Phantom).is_none());
+        assert!(spawn_profile(MobKind::Shulker).is_none());
+        assert!(spawn_profile(MobKind::Warden).is_none());
+    }
+
+    /// Groupes/poids/clusters de référence par mob (`BiomeDefaultFeatures`).
+    #[test]
+    fn profils_groupes_poids_et_clusters() {
+        let cow = spawn_profile(MobKind::Cow).unwrap();
+        assert_eq!((cow.group, cow.weight, cow.cluster), ((4, 4), 8, 4));
+        assert_eq!(cow.ground, GroundRule::Grass);
+        assert_eq!(cow.light, SpawnLight::Bright);
+        assert_eq!(cow.placement, SpawnPlacement::OnGround);
+        assert_eq!(cow.spawn_category, MobCategory::Creature);
+        assert_eq!(cow.dimension, Dimension::Overworld);
+
+        let sheep = spawn_profile(MobKind::Sheep).unwrap();
+        assert_eq!((sheep.group, sheep.weight), ((4, 4), 12));
+        let bat = spawn_profile(MobKind::Bat).unwrap();
+        assert_eq!(
+            (bat.group, bat.weight, bat.light, bat.spawn_category),
+            ((8, 8), 10, SpawnLight::BatDark, MobCategory::Ambient)
+        );
+        let axolotl = spawn_profile(MobKind::Axolotl).unwrap();
+        assert_eq!(
+            (
+                axolotl.group,
+                axolotl.weight,
+                axolotl.placement,
+                axolotl.spawn_category
+            ),
+            ((4, 6), 10, SpawnPlacement::InWater, MobCategory::Axolotls)
+        );
+        let glow = spawn_profile(MobKind::GlowSquid).unwrap();
+        assert_eq!(
+            (glow.group, glow.weight, glow.light, glow.spawn_category),
+            (
+                (4, 6),
+                10,
+                SpawnLight::GlowDeep,
+                MobCategory::UndergroundWaterCreature
+            )
+        );
+        let strider = spawn_profile(MobKind::Strider).unwrap();
+        assert_eq!(
+            (
+                strider.group,
+                strider.weight,
+                strider.placement,
+                strider.dimension
+            ),
+            ((1, 2), 60, SpawnPlacement::InLava, Dimension::Nether)
+        );
+        let ghast = spawn_profile(MobKind::Ghast).unwrap();
+        assert_eq!((ghast.weight, ghast.cluster), (50, 1));
+        let wolf = spawn_profile(MobKind::Wolf).unwrap();
+        assert_eq!((wolf.group, wolf.weight, wolf.cluster), ((4, 4), 8, 8));
+        let horse = spawn_profile(MobKind::Horse).unwrap();
+        assert_eq!((horse.group, horse.weight, horse.cluster), ((2, 6), 5, 6));
+        let cod = spawn_profile(MobKind::Cod).unwrap();
+        assert_eq!((cod.group, cod.weight, cod.cluster), ((3, 6), 10, 8));
+        let husk = spawn_profile(MobKind::Husk).unwrap();
+        assert_eq!((husk.weight, husk.light), (80, SpawnLight::DarkSky));
+        // Quirk Vanilla : l'ocelot est listé en `monster` dans `jungle.json`.
+        let ocelot = spawn_profile(MobKind::Ocelot).unwrap();
+        assert_eq!(ocelot.spawn_category, MobCategory::Monster);
+        assert_eq!(ocelot.light, SpawnLight::Any);
+
+        // Invariants de la table.
+        for kind in MobKind::ALL {
+            if let Some(p) = spawn_profile(kind) {
+                assert!(p.group.0 >= 1 && p.group.0 <= p.group.1, "{kind:?}");
+                assert!(p.weight >= 1, "{kind:?}");
+                assert!(p.cluster >= 1, "{kind:?}");
+            }
+        }
+    }
+
+    /// `ground_y` : sol porteur sous les pieds, air aux pieds et à la tête.
+    #[test]
+    fn ground_y_trouve_le_sol() {
+        let world = big_world();
+        let mut found = None;
+        for x in 0..16 {
+            for z in 0..16 {
+                if let Some(y) = ground_y(&world, x, z) {
+                    found = Some((x, z, y));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (x, z, y) = found.expect("au moins une colonne doit avoir un sol");
+        assert!(!is_passable(world.get_block_world(x, y - 1, z)));
+        assert_eq!(world.get_block_world(x, y, z), BLOCK_AIR);
+        assert_eq!(world.get_block_world(x, y + 1, z), BLOCK_AIR);
+    }
+
+    /// Refus dans l'eau/la lave pour 6 mobs représentatifs : créature et
+    /// monstre terrestres (herbe), aquatiques (eau), strider (lave).
+    #[test]
+    fn refus_dans_leau_et_placement() {
+        let mut world = big_world();
+        let (x, z) = (8, 8);
+        let h = world.get_height(x as f32 + 0.5, z as f32 + 0.5);
+        // Colonne témoin : herbe à h, air au-dessus.
+        world.set_block_world(x, h, z, BLOCK_GRASS_BLOCK);
+        world.set_block_world(x, h + 1, z, BLOCK_AIR);
+        world.set_block_world(x, h + 2, z, BLOCK_AIR);
+        assert!(
+            placement_ok(&world, MobKind::Cow, x, h + 1, z),
+            "vache sur herbe"
+        );
+        assert!(
+            placement_ok(&world, MobKind::Zombie, x, h + 1, z),
+            "zombie sur sol"
+        );
+        assert!(
+            !placement_ok(&world, MobKind::Squid, x, h + 1, z),
+            "squid hors de l'eau"
+        );
+
+        // Colonne d'eau : les terrestres sont refusés, les aquatiques acceptés.
+        world.set_block_world(x, h, z, BLOCK_WATER);
+        world.set_block_world(x, h + 1, z, BLOCK_WATER);
+        world.set_block_world(x, h + 2, z, BLOCK_AIR);
+        assert!(
+            !placement_ok(&world, MobKind::Cow, x, h + 1, z),
+            "vache dans l'eau"
+        );
+        assert!(
+            !placement_ok(&world, MobKind::Zombie, x, h + 1, z),
+            "zombie dans l'eau"
+        );
+        assert!(
+            placement_ok(&world, MobKind::Squid, x, h + 1, z),
+            "squid dans l'eau"
+        );
+        assert!(
+            placement_ok(&world, MobKind::Axolotl, x, h + 1, z),
+            "axolotl dans l'eau"
+        );
+        assert!(
+            placement_ok(&world, MobKind::Cod, x, h + 1, z),
+            "morue dans l'eau"
+        );
+
+        // Colonne de lave : seul le strider y apparaît.
+        world.set_block_world(x, h, z, BLOCK_LAVA);
+        world.set_block_world(x, h + 1, z, BLOCK_LAVA);
+        assert!(
+            placement_ok(&world, MobKind::Strider, x, h + 1, z),
+            "strider dans la lave"
+        );
+        assert!(
+            !placement_ok(&world, MobKind::Zombie, x, h + 1, z),
+            "zombie dans la lave"
+        );
+        assert!(
+            !placement_ok(&world, MobKind::Squid, x, h + 1, z),
+            "squid dans la lave"
+        );
+    }
+
+    /// Lumière : monstre (nuit/souterrain), créature (jour + ciel), chauve-
+    /// souris (sous la mer et sombre), calmar lumineux (profondeur), husk/stray
+    /// (sombre + ciel).
+    #[test]
+    fn lumiere_jour_nuit_et_profondeur() {
+        use SpawnLight::*;
+        // Monstre : `Monster.isDarkEnoughToSpawn` simplifié.
+        assert!(!light_rule_ok(Dark, 70, true, true));
+        assert!(light_rule_ok(Dark, 70, true, false));
+        assert!(light_rule_ok(Dark, 40, false, true));
+        // Créature : `Animal.isBrightEnoughToSpawn` simplifié (jour + ciel).
+        assert!(light_rule_ok(Bright, 70, true, true));
+        assert!(!light_rule_ok(Bright, 70, true, false));
+        assert!(!light_rule_ok(Bright, 40, false, true));
+        // Chauve-souris : sous le niveau de la mer et sombre.
+        assert!(light_rule_ok(BatDark, SEA_LEVEL - 1, true, false));
+        assert!(!light_rule_ok(BatDark, SEA_LEVEL, true, false));
+        assert!(!light_rule_ok(BatDark, SEA_LEVEL - 1, true, true));
+        assert!(light_rule_ok(BatDark, SEA_LEVEL - 1, false, true));
+        // Calmar lumineux : mer − 33 et sombre.
+        assert!(light_rule_ok(GlowDeep, SEA_LEVEL - 33, false, true));
+        assert!(!light_rule_ok(GlowDeep, SEA_LEVEL - 32, false, true));
+        assert!(!light_rule_ok(GlowDeep, SEA_LEVEL - 40, true, true));
+        // Husk/Stray : sombre + ciel.
+        assert!(light_rule_ok(DarkSky, 70, true, false));
+        assert!(!light_rule_ok(DarkSky, 70, true, true));
+        assert!(!light_rule_ok(DarkSky, 40, false, false));
+        // Sans contrainte.
+        assert!(light_rule_ok(Any, 10, true, true));
+    }
+
+    /// Intégration monde : `can_spawn_at` combine placement, lumière et biome
+    /// (jour/nuit, eau profonde pour le calmar lumineux).
+    #[test]
+    fn can_spawn_at_combine_les_regles() {
+        let mut world = big_world();
+        let (x, z) = (8, 8);
+        let h = world.get_height(x as f32 + 0.5, z as f32 + 0.5);
+        world.set_block_world(x, h, z, BLOCK_GRASS_BLOCK);
+        world.set_block_world(x, h + 1, z, BLOCK_AIR);
+        world.set_block_world(x, h + 2, z, BLOCK_AIR);
+        assert!(can_spawn_at(&world, MobKind::Cow, x, h + 1, z, true));
+        assert!(!can_spawn_at(&world, MobKind::Cow, x, h + 1, z, false));
+        assert!(!can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, true));
+        assert!(can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, false));
+
+        // Eau profonde : `y = min(surface − 1, mer − 33)` (sous le ciel).
+        let deep = (h - 1).min(SEA_LEVEL - 33);
+        world.set_block_world(x, deep, z, BLOCK_WATER);
+        world.set_block_world(x, deep + 1, z, BLOCK_WATER);
+        assert!(deep < h);
+        assert!(can_spawn_at(&world, MobKind::GlowSquid, x, deep, z, true));
+        assert!(!can_spawn_at(
+            &world,
+            MobKind::GlowSquid,
+            x,
+            deep + 1,
+            z,
+            true
+        ));
+        assert!(
+            !can_spawn_at(&world, MobKind::Squid, x, deep, z, true),
+            "squid : biome océan/rivière"
+        );
+        assert!(
+            !can_spawn_at(&world, MobKind::Axolotl, x, deep, z, true),
+            "axolotl : lush caves"
+        );
+    }
+
+    /// Règles de biome minimales (ensembles exacts des JSON).
+    #[test]
+    fn regles_de_biome_minimales() {
+        let stray = spawn_profile(MobKind::Stray).unwrap().biome;
+        assert!(biome_allows(stray, "minecraft:snowy_plains"));
+        assert!(biome_allows(stray, "minecraft:ice_spikes"));
+        assert!(!biome_allows(stray, "minecraft:desert"));
+        let husk = spawn_profile(MobKind::Husk).unwrap().biome;
+        assert!(biome_allows(husk, "minecraft:desert"));
+        assert!(!biome_allows(husk, "minecraft:plains"));
+        let frog = spawn_profile(MobKind::Frog).unwrap().biome;
+        assert!(biome_allows(frog, "minecraft:swamp"));
+        assert!(biome_allows(frog, "minecraft:mangrove_swamp"));
+        assert!(!biome_allows(frog, "minecraft:jungle"));
+        let axolotl = spawn_profile(MobKind::Axolotl).unwrap().biome;
+        assert!(biome_allows(axolotl, "minecraft:lush_caves"));
+        assert!(!biome_allows(axolotl, "minecraft:plains"));
+        let hoglin = spawn_profile(MobKind::Hoglin).unwrap().biome;
+        assert!(biome_allows(hoglin, "minecraft:crimson_forest"));
+        assert!(!biome_allows(hoglin, "minecraft:nether_wastes"));
+        let any = spawn_profile(MobKind::Cow).unwrap().biome;
+        assert!(biome_allows(any, "minecraft:whatever"));
+    }
+
+    /// Lecture de `MobSpawnSettings.SpawnerData` depuis un JSON de biome.
+    #[test]
+    fn table_de_spawn_du_biome_lue_dans_le_json() {
+        let json: Value = serde_json::from_str(
+            r#"{
+                "monster": [
+                    {"type": "minecraft:zombie", "weight": 95, "minCount": 4, "maxCount": 4},
+                    {"type": "minecraft:husk", "weight": 80, "minCount": 4, "maxCount": 4},
+                    {"type": "minecraft:armadillo", "weight": 10, "minCount": 1, "maxCount": 2}
+                ],
+                "creature": []
+            }"#,
+        )
+        .unwrap();
+        let monsters = parse_spawners(&json, MobCategory::Monster);
+        assert_eq!(monsters.len(), 2, "entité non implémentée ignorée");
+        assert_eq!(monsters[0].kind, MobKind::Zombie);
+        assert_eq!(
+            (monsters[0].weight, monsters[0].min, monsters[0].max),
+            (95, 4, 4)
+        );
+        assert_eq!(monsters[1].kind, MobKind::Husk);
+        assert!(parse_spawners(&json, MobCategory::Creature).is_empty());
+        assert!(parse_spawners(&json, MobCategory::WaterAmbient).is_empty());
+    }
+
+    /// Données réelles du dépôt : `plains` a la vache (8, 4-4) sans axolotl ;
+    /// `lush_caves` a l'axolotl (10, 4-6).
+    #[test]
+    fn table_de_spawn_reelle_par_biome() {
+        let registry = crate::world::gen::biome::biome_registry().expect("données worldgen");
+        let plains = registry
+            .biome(registry.id("minecraft:plains").expect("biome plains"))
+            .unwrap();
+        let creatures = parse_spawners(&plains.spawners, MobCategory::Creature);
+        let cow = creatures
+            .iter()
+            .find(|e| e.kind == MobKind::Cow)
+            .expect("vache des plaines");
+        assert_eq!((cow.weight, cow.min, cow.max), (8, 4, 4));
+        assert!(parse_spawners(&plains.spawners, MobCategory::Axolotls).is_empty());
+        let lush = registry
+            .biome(
+                registry
+                    .id("minecraft:lush_caves")
+                    .expect("biome lush_caves"),
+            )
+            .unwrap();
+        let axolotls = parse_spawners(&lush.spawners, MobCategory::Axolotls);
+        assert_eq!(axolotls.len(), 1);
+        assert_eq!(
+            (
+                axolotls[0].kind,
+                axolotls[0].weight,
+                axolotls[0].min,
+                axolotls[0].max
+            ),
+            (MobKind::Axolotl, 10, 4, 6)
+        );
+    }
+
+    /// Tirages : `group_size` borné (`min + rand(1 + max − min)`), tirage
+    /// pondéré proportionnel aux poids.
+    #[test]
+    fn tirage_pondere_et_taille_de_groupe() {
+        let mut rng = 3u32;
+        for _ in 0..200 {
+            assert_eq!(group_size(4, 4, &mut rng), 4);
+            let n = group_size(2, 6, &mut rng);
+            assert!((2..=6).contains(&n), "groupe {n}");
+            let n = group_size(1, 2, &mut rng);
+            assert!((1..=2).contains(&n));
+        }
+        let list = [
+            SpawnerData {
+                kind: MobKind::Cow,
+                weight: 1,
+                min: 1,
+                max: 1,
+            },
+            SpawnerData {
+                kind: MobKind::Pig,
+                weight: 3,
+                min: 1,
+                max: 1,
+            },
+        ];
+        let (mut cows, mut pigs) = (0, 0);
+        for _ in 0..1000 {
+            match weighted_pick(&mut rng, &list).unwrap().kind {
+                MobKind::Cow => cows += 1,
+                MobKind::Pig => pigs += 1,
+                other => panic!("mob inattendu {other:?}"),
+            }
+        }
+        assert_eq!(cows + pigs, 1000);
+        assert!(cows > 150 && cows < 350, "≈ 1/4 de vaches : {cows}");
+        assert!(weighted_pick(&mut rng, &[]).is_none());
+    }
+
+    /// Caps : jamais plus de N mobs par catégorie, même après de nombreux
+    /// cycles (alternance jour/nuit) ; les monstres de jour restent sous le
+    /// ciel (grottes).
+    #[test]
+    fn caps_par_categorie_respectes() {
+        let mut world = big_world();
+        flat_surface(&mut world, BLOCK_GRASS_BLOCK);
+        let player = Vector3::new(8.0, 80.0, 8.0);
+        let mut mobs: Vec<Mob> = Vec::new();
+        let mut rng = 0xC0FFEEu32;
+        for cycle in 0..200 {
+            let daytime = cycle % 2 == 0;
+            let before = mobs.len();
+            spawn_tick(&mut mobs, &world, player, daytime, &mut rng);
+            for category in ALL_CATEGORIES {
+                assert!(
+                    count_category(&mobs, category) <= category_cap(category),
+                    "cap {:?} dépassé",
+                    category
+                );
+            }
+            for mob in &mobs[before..] {
+                if mob.kind.category() == MobCategory::Monster {
+                    let surface = column_surface(
+                        &world,
+                        mob.position.x.floor() as i32,
+                        mob.position.z.floor() as i32,
+                    );
+                    assert!(
+                        !daytime || mob.position.y < surface as f32,
+                        "monstre de jour à ciel ouvert : {:?}",
+                        mob.kind
+                    );
+                }
+            }
+        }
+        assert!(
+            count_category(&mobs, MobCategory::Monster) > 0,
+            "des monstres apparaissent (grottes ou nuit)"
+        );
+        // Le biome de spawn (forêt, graine 31) a des créatures : le jour, la
+        // plateforme d'herbe doit en produire.
+        assert!(
+            count_category(&mobs, MobCategory::Creature) > 0,
+            "des créatures apparaissent sur l'herbe le jour"
+        );
+    }
+
+    /// Plafond : une catégorie déjà pleine ne reçoit plus aucun mob.
+    #[test]
+    fn plafond_bloque_la_categorie() {
+        let mut world = big_world();
+        flat_surface(&mut world, BLOCK_GRASS_BLOCK);
+        let player = Vector3::new(8.0, 80.0, 8.0);
+        let mut rng = 7u32;
+        let mut mobs: Vec<Mob> = (0..MONSTER_CAP_PER_PLAYER)
+            .map(|_| Mob::new(MobKind::Zombie, Vector3::new(0.0, 80.0, 0.0), &mut rng))
+            .collect();
+        for _ in 0..50 {
+            spawn_tick(&mut mobs, &world, player, false, &mut rng);
+        }
+        assert_eq!(
+            count_category(&mobs, MobCategory::Monster),
+            MONSTER_CAP_PER_PLAYER
+        );
+    }
+
+    /// Déterminisme : même graine de monde + même RNG → mêmes apparitions.
+    #[test]
+    fn determinisme_du_spawn() {
+        let mut world_a = big_world();
+        let mut world_b = big_world();
+        flat_surface(&mut world_a, BLOCK_GRASS_BLOCK);
+        flat_surface(&mut world_b, BLOCK_GRASS_BLOCK);
+        let player = Vector3::new(8.0, 80.0, 8.0);
+        let run = |world: &World| {
+            let mut rng = 0xDEADBEEFu32;
+            let mut mobs: Vec<Mob> = Vec::new();
+            for cycle in 0..200 {
+                spawn_tick(&mut mobs, world, player, cycle % 2 == 0, &mut rng);
+            }
+            mobs.iter()
+                .map(|m| (m.kind, m.position.x, m.position.y, m.position.z))
+                .collect::<Vec<_>>()
+        };
+        let a = run(&world_a);
+        let b = run(&world_b);
+        assert_eq!(a, b, "même graine + même RNG → mêmes apparitions");
+        assert!(!a.is_empty(), "au moins un mob apparaît");
+    }
+
+    /// Désépawn : instantané au-delà de 160 blocs, aucun au-delà de rien de
+    /// proche, et > 128 blocs finit par disparaître (1/800 par tick).
+    #[test]
+    fn despawn_a_distance() {
+        let mut rng = 0xABCDu32;
+        let player = Vector3::new(0.0, 64.0, 0.0);
+        let mut mobs = vec![
+            Mob::new(MobKind::Cow, Vector3::new(50.0, 64.0, 0.0), &mut rng), // proche : reste
+            Mob::new(MobKind::Pig, Vector3::new(200.0, 64.0, 0.0), &mut rng), // > 160 : part
+            Mob::new(MobKind::Zombie, Vector3::new(130.0, 64.0, 0.0), &mut rng), // > 128 : aléatoire
+        ];
+        let removed = despawn_far(&mut mobs, player, &mut rng);
+        assert_eq!(removed, 1, "seul le mob à 200 blocs part instantanément");
+        assert_eq!(mobs.len(), 2);
+        assert_eq!(mobs[0].kind, MobKind::Cow);
+
+        // Le mob à 130 blocs finit par disparaître (probabilité 1/800/tick).
+        let mut ticks = 0;
+        while mobs.len() > 1 && ticks < 20_000 {
+            despawn_far(&mut mobs, player, &mut rng);
+            ticks += 1;
+        }
+        assert_eq!(
+            mobs.len(),
+            1,
+            "le mob à 130 blocs doit finir par disparaître"
+        );
+        assert_eq!(mobs[0].kind, MobKind::Cow);
+    }
+
+    /// Les villageois sont persistants (`MobCategory.Misc`,
+    /// `removeWhenFarAway` false) : jamais de désépawn, même à 200 blocs.
+    #[test]
+    fn villageois_ne_despawn_pas() {
+        use crate::entity::villager::spawn_villager;
+        use crate::minecraft_data::Profession;
+
+        let mut rng = 0x5151u32;
+        let villager = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(200.0, 64.0, 0.0),
+            &mut rng,
+        );
+        let mut mobs = vec![villager];
+        let player = Vector3::new(0.0, 64.0, 0.0);
+        for _ in 0..1000 {
+            despawn_far(&mut mobs, player, &mut rng);
+        }
+        assert_eq!(mobs.len(), 1, "un villageois ne désépawn jamais");
+        assert!(mobs[0].villager.is_some());
+    }
+
+    /// Outil `MC_AUTOPLAY` : 3 mobs (vache, cochon, zombie) au sol devant le
+    /// spawn.
+    #[test]
+    fn autoplay_trois_mobs_devant_le_spawn() {
+        let world = big_world();
+        let mut rng = 7u32;
+        let h = world.get_height(8.5, 8.5) as f32;
+        let origin = Point3::new(8.5, h + 1.0, 8.5);
+        let mobs = autoplay_mobs(&world, origin, &mut rng);
+        assert_eq!(mobs.len(), 3);
+        assert_eq!(mobs[0].kind, MobKind::Cow);
+        assert_eq!(mobs[1].kind, MobKind::Pig);
+        assert_eq!(mobs[2].kind, MobKind::Zombie);
+        for m in &mobs {
+            assert!(m.position.x > origin.x, "devant le spawn (+X)");
+            assert!(
+                m.position.y >= h - 3.0 && m.position.y <= h + 4.0,
+                "au sol près du spawn : y={} (surface {h})",
+                m.position.y
+            );
+        }
+    }
+}

@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dépendances système
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libx11-dev libxi-dev libxcursor-dev \
+            libxrandr-dev libxinerama-dev libwayland-dev libxkbcommon-dev \
+            zip unzip squashfs-tools
+      - name: Données Prismarine
+        run: |
+          git clone --depth 1 https://github.com/PrismarineJS/minecraft-data.git minecraft_data_json
+          test -f minecraft_data_json/data/pc/1.20/blocks.json
+      - name: Version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="$(grep -m1 -E '^version[[:space:]]*=' Cargo.toml | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Paquet portable ZIP
+        run: ./scripts/package/package.sh --no-sounds --no-mojang-assets --version "${{ steps.version.outputs.version }}"
+      - name: Paquet Debian
+        run: ./scripts/package/build_deb.sh --skip-build --no-mojang-assets --version "${{ steps.version.outputs.version }}"
+      # Optionnel : appimagetool est téléchargé si absent. Un échec (réseau,
+      # outil indisponible) ne bloque pas la release des autres formats.
+      - name: AppImage (optionnel)
+        continue-on-error: true
+        run: ./scripts/package/build_appimage.sh --skip-build --no-mojang-assets --version "${{ steps.version.outputs.version }}"
+      - name: Vérifier l'absence d'assets Mojang
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          zips=(dist/*.zip)
+          debs=(dist/*.deb)
+          images=(dist/*.AppImage)
+          (( ${#zips[@]} > 0 )) || { echo "aucun ZIP produit" >&2; exit 1; }
+          (( ${#debs[@]} > 0 )) || { echo "aucun .deb produit" >&2; exit 1; }
+          for zip in "${zips[@]}"; do
+            if unzip -Z1 "$zip" | grep -E '^assets/.+' >/dev/null; then
+              echo "assets Mojang détectés dans $zip" >&2
+              exit 1
+            fi
+          done
+          for deb in "${debs[@]}"; do
+            if dpkg-deb -c "$deb" | grep -E 'opt/minecraft-rust/assets/.+' >/dev/null; then
+              echo "assets Mojang détectés dans $deb" >&2
+              exit 1
+            fi
+          done
+          for image in "${images[@]}"; do
+            if unsquashfs -l "$image" | grep -E 'usr/share/minecraft-rust/assets/.+' >/dev/null; then
+              echo "assets Mojang détectés dans $image" >&2
+              exit 1
+            fi
+          done
+          echo "ok : aucun asset Mojang dans les paquets Linux"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.deb
+            dist/*.AppImage
+
+  flatpak:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dépendances
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder \
+            libasound2-dev libx11-dev libxi-dev libxcursor-dev \
+            libxrandr-dev libxinerama-dev libwayland-dev libxkbcommon-dev
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive -y flathub \
+            org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+      - name: Données Prismarine
+        run: |
+          git clone --depth 1 https://github.com/PrismarineJS/minecraft-data.git minecraft_data_json
+          test -f minecraft_data_json/data/pc/1.20/blocks.json
+      - name: Version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="$(grep -m1 -E '^version[[:space:]]*=' Cargo.toml | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Bundle Flatpak
+        run: ./scripts/package/build_flatpak.sh --no-mojang-assets --version "${{ steps.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          if-no-files-found: ignore
+          path: dist/*.flatpak
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Données Prismarine
+        shell: bash
+        run: |
+          git clone --depth 1 https://github.com/PrismarineJS/minecraft-data.git minecraft_data_json
+          test -f minecraft_data_json/data/pc/1.20/blocks.json
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="$(grep -m1 -E '^version[[:space:]]*=' Cargo.toml | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Paquet Windows
+        shell: pwsh
+        run: ./scripts/package/package_windows.ps1 -NoMojangAssets -Version "${{ steps.version.outputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          if-no-files-found: error
+          path: dist/*.zip
+
+  macos:
+    # Les runners macOS ne sont pas toujours disponibles sur ce dépôt :
+    # un échec ne doit pas bloquer la publication Linux/Windows.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: macos-14
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Données Prismarine
+        run: |
+          git clone --depth 1 https://github.com/PrismarineJS/minecraft-data.git minecraft_data_json
+          test -f minecraft_data_json/data/pc/1.20/blocks.json
+      - name: Version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="$(grep -m1 -E '^version[[:space:]]*=' Cargo.toml | sed -E 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: DMG macOS
+        run: |
+          chmod +x scripts/package/build_macos.sh
+          ./scripts/package/build_macos.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --target "${{ matrix.target }}" \
+            --no-mojang-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.target }}
+          if-no-files-found: error
+          path: dist/*.dmg
+
+  release:
+    # Publie dès que Linux/Windows sont verts. Le job Flatpak a
+    # `continue-on-error` et macOS aussi (runners indisponibles) : leurs échecs
+    # ne doivent pas bloquer la release.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.linux.result == 'success' &&
+      needs.windows.result == 'success'
+    needs: [linux, flatpak, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publier la release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

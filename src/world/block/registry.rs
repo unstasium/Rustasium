@@ -1,0 +1,423 @@
+// world/block/registry.rs - Registre global des états de blocs.
+//
+// Construit une fois depuis `blocks.json` (via `minecraft_data::init`) :
+//   - `state → bloc`            (`block_of_state`) ;
+//   - `bloc → état par défaut`  (`default_state`) ;
+//   - `état → propriétés`       (`state_properties` / `property`) ;
+//   - `bloc + propriétés → état`(`state_with`).
+//
+// Repli sûr : sans données chargées (ou pour un état inconnu), un état est
+// traité comme un ID de bloc et aucune fonction ne panique.
+use std::sync::OnceLock;
+
+use super::state::BlockStatesDef;
+
+/// Sentinelle « pas d'état » : les trous éventuels de la table retombent sur
+/// l'identité (état inconnu → traité comme bloc).
+const UNKNOWN_BLOCK: u16 = u16::MAX;
+
+/// Tables immuables du registre (construites une seule fois).
+struct StateRegistry {
+    /// état → bloc (`UNKNOWN_BLOCK` = état absent des données).
+    block_of_state: Vec<u16>,
+    /// état → propriétés (nom, valeur), dans l'ordre de `blocks.json`.
+    props_of_state: Vec<Vec<(String, String)>>,
+    /// bloc → définition complète de ses états.
+    blocks_by_id: Vec<Option<BlockStatesDef>>,
+    /// Nombre d'états couverts (maxStateId + 1).
+    state_count: usize,
+}
+
+static REGISTRY: OnceLock<StateRegistry> = OnceLock::new();
+
+/// Installe le registre depuis les définitions de `blocks.json`.
+///
+/// Idempotent : seul le premier appel gagne (les suivants renvoient `false`).
+/// Renvoie `true` si le registre vient d'être construit.
+pub fn install(blocks: Vec<BlockStatesDef>) -> bool {
+    if blocks.is_empty() {
+        return false;
+    }
+    let max_state = blocks
+        .iter()
+        .map(|b| b.max_state as usize)
+        .max()
+        .unwrap_or(0);
+    let max_block = blocks
+        .iter()
+        .map(|b| b.block_id as usize)
+        .max()
+        .unwrap_or(0);
+    let mut reg = StateRegistry {
+        block_of_state: vec![UNKNOWN_BLOCK; max_state + 1],
+        props_of_state: vec![Vec::new(); max_state + 1],
+        blocks_by_id: (0..=max_block).map(|_| None).collect(),
+        state_count: max_state + 1,
+    };
+    for def in blocks {
+        // Remplit chaque état de la plage [minStateId, maxStateId].
+        for state in (def.min_state as u32)..=(def.max_state as u32) {
+            let i = state as usize;
+            if let Some(slot) = reg.block_of_state.get_mut(i) {
+                *slot = def.block_id;
+            }
+            if let Some(slot) = reg.props_of_state.get_mut(i) {
+                *slot = def.decode(state as u16);
+            }
+        }
+        if let Some(slot) = reg.blocks_by_id.get_mut(def.block_id as usize) {
+            *slot = Some(def);
+        }
+    }
+    REGISTRY.set(reg).is_ok()
+}
+
+/// Vrai si les données d'états ont été chargées.
+pub fn is_installed() -> bool {
+    REGISTRY.get().is_some()
+}
+
+/// Nombre d'états connus (0 sans données).
+pub fn state_count() -> usize {
+    REGISTRY.get().map(|r| r.state_count).unwrap_or(0)
+}
+
+/// Vrai si le bloc est une **porte** (`DoorBlock` 1.20.1) : toutes les
+/// essences de bois et le fer. Le nom Prismarine se termine par `_door` ;
+/// repli sur `BLOCK_OAK_DOOR` quand les données ne sont pas chargées (tests).
+pub fn is_door(block: u16) -> bool {
+    block == crate::world::chunk::BLOCK_OAK_DOOR
+        || crate::minecraft_data::block_name(block).ends_with("_door")
+}
+
+/// Vrai si le bloc est une porte **en bois** (`BlockTags.WOODEN_DOORS`) :
+/// cassable par un zombie en difficulté hard (`BreakDoorGoal`) et ouvrable par
+/// un villageois/vindicator (`OpenDoorGoal`). Les portes en fer, qui exigent
+/// un signal de redstone, sont exclues.
+pub fn is_wooden_door(block: u16) -> bool {
+    is_door(block) && crate::minecraft_data::block_name(block) != "iron_door"
+}
+
+/// Bloc auquel appartient un état.
+///
+/// État inconnu ou registre absent → l'état est traité comme un ID de bloc
+/// (repli sûr, jamais de panic).
+pub fn block_of_state(state: u16) -> u16 {
+    match REGISTRY
+        .get()
+        .and_then(|r| r.block_of_state.get(state as usize))
+    {
+        Some(&block) if block != UNKNOWN_BLOCK => block,
+        _ => state,
+    }
+}
+
+/// État par défaut d'un bloc.
+///
+/// Bloc inconnu ou registre absent → l'ID de bloc est renvoyé tel quel.
+pub fn default_state(block_id: u16) -> u16 {
+    REGISTRY
+        .get()
+        .and_then(|r| r.blocks_by_id.get(block_id as usize))
+        .and_then(|def| def.as_ref())
+        .map(|def| def.default_state)
+        .unwrap_or(block_id)
+}
+
+/// État du bloc `block_id` avec les propriétés demandées appliquées **par
+/// dessus** son état par défaut.
+///
+/// Renvoie `None` si le bloc est inconnu ou si une propriété (nom ou valeur)
+/// n'existe pas pour ce bloc. Registre absent : `Some(block_id)` si aucune
+/// propriété n'est demandée, `None` sinon.
+pub fn state_with(block_id: u16, props: &[(&str, &str)]) -> Option<u16> {
+    let Some(def) = REGISTRY
+        .get()
+        .and_then(|r| r.blocks_by_id.get(block_id as usize))
+        .and_then(|def| def.as_ref())
+    else {
+        return if props.is_empty() {
+            Some(block_id)
+        } else {
+            None
+        };
+    };
+
+    let mut indices = def.default_indices.clone();
+    for (name, value) in props {
+        let i = def.properties.iter().position(|p| p.name == *name)?;
+        indices[i] = def.properties[i].index_of(value)?;
+    }
+    Some(def.encode(&indices))
+}
+
+/// Valeur textuelle d'une propriété d'un état (`None` si absente).
+pub fn property(state: u16, name: &str) -> Option<&'static str> {
+    state_properties(state)
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// État dérivé d'un état **existant** avec des propriétés surchargées : les
+/// autres propriétés sont conservées (contrairement à [`state_with`], qui part
+/// de l'état par défaut du bloc).
+///
+/// Indispensable pour les bascules de comportement : ouvrir une porte
+/// (`open=true`) doit garder son `facing`/`half`/`hinge`, une trappe son
+/// `facing`/`half`, etc.
+///
+/// Renvoie `None` si le bloc est inconnu ou si une propriété demandée n'existe
+/// pas pour ce bloc.
+pub fn state_with_over(state: u16, props: &[(&str, &str)]) -> Option<u16> {
+    let block = block_of_state(state);
+    let mut pairs: Vec<(String, String)> = state_properties(state).to_vec();
+    if pairs.is_empty() {
+        // Bloc sans propriétés (ou registre absent) : repli sur `state_with`.
+        return state_with(block, props);
+    }
+    for (name, value) in props {
+        match pairs.iter_mut().find(|(n, _)| n == *name) {
+            Some(pair) => pair.1 = (*value).to_string(),
+            None => return None,
+        }
+    }
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    state_with(block, &refs)
+}
+
+/// Toutes les propriétés d'un état : `&[(nom, valeur)]` dans l'ordre de
+/// `blocks.json`. Tranche vide si l'état est inconnu ou sans propriétés.
+pub fn state_properties(state: u16) -> &'static [(String, String)] {
+    match REGISTRY.get() {
+        Some(reg) => reg
+            .props_of_state
+            .get(state as usize)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]),
+        None => &[],
+    }
+}
+
+/// Nom technique d'un état (debug) :
+/// `minecraft:oak_stairs[facing=east,half=bottom]`.
+pub fn state_name(state: u16) -> String {
+    let name = crate::minecraft_data::block_name(block_of_state(state));
+    let props = state_properties(state);
+    if props.is_empty() {
+        format!("minecraft:{name}")
+    } else {
+        let joined: Vec<String> = props.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        format!("minecraft:{name}[{}]", joined.join(","))
+    }
+}
+
+/// Vrai si l'état est de l'air (`air`, `cave_air`, `void_air`).
+pub fn is_air_state(state: u16) -> bool {
+    let block = block_of_state(state);
+    block == crate::world::chunk::BLOCK_AIR
+        || matches!(
+            crate::minecraft_data::block_name(block),
+            "air" | "cave_air" | "void_air"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::{
+        BLOCK_AIR, BLOCK_OAK_LOG, BLOCK_OAK_STAIRS, BLOCK_STONE, BLOCK_WATER,
+    };
+
+    fn data() {
+        // Charge blocks.json (idempotent) — installe le registre d'états.
+        assert!(
+            crate::minecraft_data::init(),
+            "minecraft_data_json/data/pc/1.20 absent"
+        );
+        assert!(is_installed());
+    }
+
+    /// État → bloc → état par défaut, sur des cas réels.
+    #[test]
+    fn round_trip_state_block_default() {
+        data();
+
+        // Escalier en chêne : l'état par défaut est facing=north, half=bottom.
+        let stairs = default_state(BLOCK_OAK_STAIRS);
+        assert_eq!(stairs, 2885);
+        assert_eq!(block_of_state(stairs), BLOCK_OAK_STAIRS);
+        assert_eq!(property(stairs, "facing"), Some("north"));
+        assert_eq!(property(stairs, "half"), Some("bottom"));
+        assert_eq!(property(stairs, "shape"), Some("straight"));
+        assert_eq!(property(stairs, "waterlogged"), Some("false"));
+
+        // Bûche : axe Y par défaut.
+        let log = default_state(BLOCK_OAK_LOG);
+        assert_eq!(block_of_state(log), BLOCK_OAK_LOG);
+        assert_eq!(property(log, "axis"), Some("y"));
+
+        // Eau : niveau 0 par défaut.
+        let water = default_state(BLOCK_WATER);
+        assert_eq!(water, 80);
+        assert_eq!(block_of_state(water), BLOCK_WATER);
+        assert_eq!(property(water, "level"), Some("0"));
+
+        // Pierre : bloc sans propriétés, un seul état.
+        let stone = default_state(BLOCK_STONE);
+        assert_eq!(block_of_state(stone), BLOCK_STONE);
+        assert_eq!(state_properties(stone), &[]);
+        assert_eq!(property(stone, "facing"), None);
+    }
+
+    /// `state_with` applique les propriétés par-dessus l'état par défaut.
+    #[test]
+    fn state_with_builds_real_states() {
+        data();
+
+        // Escalier facing=east : half reste bottom (défaut), pas top.
+        let east = state_with(BLOCK_OAK_STAIRS, &[("facing", "east")]).unwrap();
+        assert_eq!(block_of_state(east), BLOCK_OAK_STAIRS);
+        assert_eq!(property(east, "facing"), Some("east"));
+        assert_eq!(property(east, "half"), Some("bottom"));
+        assert_eq!(property(east, "shape"), Some("straight"));
+
+        // Escalier facing=east + half=top : état complet demandé.
+        let east_top =
+            state_with(BLOCK_OAK_STAIRS, &[("facing", "east"), ("half", "top")]).unwrap();
+        assert_eq!(block_of_state(east_top), BLOCK_OAK_STAIRS);
+        assert_eq!(property(east_top, "facing"), Some("east"));
+        assert_eq!(property(east_top, "half"), Some("top"));
+
+        // Bûche axis=x.
+        let x_log = state_with(BLOCK_OAK_LOG, &[("axis", "x")]).unwrap();
+        assert_eq!(block_of_state(x_log), BLOCK_OAK_LOG);
+        assert_eq!(property(x_log, "axis"), Some("x"));
+
+        // Eau level=5.
+        let water5 = state_with(BLOCK_WATER, &[("level", "5")]).unwrap();
+        assert_eq!(block_of_state(water5), BLOCK_WATER);
+        assert_eq!(property(water5, "level"), Some("5"));
+
+        // Aucune propriété : renvoie l'état par défaut.
+        assert_eq!(
+            state_with(BLOCK_OAK_STAIRS, &[]),
+            Some(default_state(BLOCK_OAK_STAIRS))
+        );
+
+        // Propriété ou valeur inconnue → None (jamais de panic).
+        assert_eq!(state_with(BLOCK_OAK_STAIRS, &[("couleur", "bleu")]), None);
+        assert_eq!(state_with(BLOCK_OAK_STAIRS, &[("facing", "up")]), None);
+        assert_eq!(state_with(BLOCK_OAK_LOG, &[("level", "3")]), None);
+        assert_eq!(state_with(9999, &[("facing", "east")]), None);
+    }
+
+    /// Aller-retour complet sur **tous** les états : décodage → ré-encodage.
+    #[test]
+    fn all_states_decode_encode_round_trip() {
+        data();
+        let count = state_count();
+        assert!(count > 20_000, "les données 1.20.1 ont ~24 000 états");
+
+        for state in 0..count as u32 {
+            let state = state as u16;
+            let block = block_of_state(state);
+            let props = state_properties(state);
+            let pairs: Vec<(&str, &str)> = props
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            assert_eq!(
+                state_with(block, &pairs),
+                Some(state),
+                "état {state} ({}) ne se ré-encode pas à l'identique",
+                state_name(state)
+            );
+        }
+    }
+
+    /// `state_with_over` conserve les propriétés de l'état existant (ouvrir une
+    /// porte garde `facing`/`half`/`hinge`) ; `state_with` repart du défaut.
+    #[test]
+    fn state_with_over_conserve_les_autres_proprietes() {
+        data();
+        use crate::world::chunk::BLOCK_OAK_DOOR;
+
+        // Porte haute `facing=south`, `hinge=right` : ouvrir ne doit changer
+        // que `open`.
+        let door = state_with(
+            BLOCK_OAK_DOOR,
+            &[
+                ("facing", "south"),
+                ("half", "upper"),
+                ("hinge", "right"),
+                ("open", "false"),
+            ],
+        )
+        .unwrap();
+        let opened = state_with_over(door, &[("open", "true")]).expect("bascule open");
+        assert_eq!(property(opened, "open"), Some("true"));
+        assert_eq!(property(opened, "facing"), Some("south"), "facing conservé");
+        assert_eq!(property(opened, "half"), Some("upper"), "half conservé");
+        assert_eq!(property(opened, "hinge"), Some("right"), "hinge conservé");
+        // `state_with` (base = état par défaut) aurait remis facing=north/half=lower.
+        let naive = state_with(BLOCK_OAK_DOOR, &[("open", "true")]).unwrap();
+        assert_eq!(property(naive, "half"), Some("lower"));
+
+        // Aller-retour : re-basculer rend l'état initial.
+        assert_eq!(state_with_over(opened, &[("open", "false")]), Some(door));
+
+        // Propriété inconnue du bloc → None (jamais de panic).
+        assert_eq!(state_with_over(door, &[("couleur", "bleu")]), None);
+    }
+
+    /// `default_state` est idempotent et cohérent avec `block_of_state`.
+    #[test]
+    fn default_state_is_idempotent() {
+        data();
+        for block in 0..crate::minecraft_data::block_count() as u16 {
+            let state = default_state(block);
+            assert_eq!(block_of_state(state), block, "bloc {block}");
+            assert_eq!(default_state(block_of_state(state)), state, "bloc {block}");
+            assert_eq!(state_with(block, &[]), Some(state), "bloc {block}");
+        }
+    }
+
+    /// Noms de debug et air.
+    #[test]
+    fn state_name_and_air_detection() {
+        data();
+        assert_eq!(
+            state_name(default_state(BLOCK_OAK_STAIRS)),
+            "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"
+        );
+        assert_eq!(state_name(default_state(BLOCK_STONE)), "minecraft:stone");
+
+        assert!(is_air_state(default_state(BLOCK_AIR)));
+        assert!(is_air_state(0));
+        assert!(!is_air_state(default_state(BLOCK_STONE)));
+        // cave_air / void_air sont de l'air au sens Vanilla.
+        let cave_air = crate::minecraft_data::id_by_name("cave_air").expect("cave_air");
+        assert!(is_air_state(default_state(cave_air)));
+    }
+
+    /// Sans données, tout retombe proprement sur l'identité — testé sur une
+    /// copie du registre non installée (le registre global peut déjà l'être).
+    #[test]
+    fn fallback_is_identity_when_unknown() {
+        // Un état au-delà des données est traité comme un bloc.
+        let beyond = if is_installed() {
+            state_count() as u16 + 10
+        } else {
+            1234
+        };
+        assert_eq!(block_of_state(beyond), beyond);
+        assert_eq!(state_properties(beyond), &[]);
+        assert_eq!(property(beyond, "facing"), None);
+        // Un bloc inconnu garde son ID.
+        assert_eq!(default_state(9999), 9999);
+    }
+}

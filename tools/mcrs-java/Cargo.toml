@@ -1,0 +1,16 @@
+[package]
+name = "mcrs-java"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone import/export CLI for Minecraft Java 1.20.1 worlds (DataVersion 3465)"
+
+[dependencies]
+mc-anvil = { path = "../mc-anvil" }
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# This crate is intentionally standalone: it can be built/tested on its own
+# (`cd tools/mcrs-java && cargo test`) without affecting the game workspace.
+[workspace]

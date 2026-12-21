@@ -1,0 +1,2041 @@
+// world/mesher/models.rs - Meshing des blocs non-cubiques à partir des modèles JSON
+//
+// Deux apports par rapport au modèle « un bloc = un modèle » :
+//   1. **sélection de variante par état** (`blockstates/<bloc>.json`) : la clé
+//      de variante (`facing=east,half=bottom,shape=straight`) est comparée aux
+//      propriétés de l'état (`state_properties`) ; repli sur le modèle par
+//      défaut du bloc si aucune clé ne matche (ou `multipart`) ;
+//   2. **rotation de blockstate** (`x`/`y` en degrés, convention Java
+//      `Ry(-y)·Rx(-x)` autour du centre [8,8,8] en unités modèle), appliquée
+//      après la rotation d'élément du modèle — comme Vanilla.
+//
+// Le greedy meshing des blocs **pleins** profite aussi de la sélection : les
+// directions de faces du modèle tourné sont remappées dans le repère monde
+// (`state_face_uv`), ce qui oriente les bûches `axis=x/z` sans sortir du
+// greedy. `uvlock` est ignoré (les UV d'atlas sont des rectangles par face ; la
+// géométrie reste exacte) — limitation documentée.
+use super::atlas::texture_uv;
+use super::biome_color::ChunkBiomeTints;
+use super::greedy::{GreedyMesher, GreedyVertex, MeshCtx};
+use crate::render::atlas_dynamic::UvRect;
+use crate::world::block::{block_of_state, state_properties};
+use crate::world::block_model::{self, ResolvedModel};
+use crate::world::chunk::{is_cross, is_cutout, Face, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+impl GreedyMesher {
+    /// Émet la géométrie d'un bloc non-cubique à partir de son modèle JSON
+    /// résolu, en sélectionnant la variante (ou les **parties** multipart) de
+    /// son **état**, rotations comprises. La teinte vient de la colonne
+    /// (`ChunkBiomeTints`) pour les blocs teintés Vanilla (herbe haute,
+    /// fougères, lianes…), sinon du registre.
+    pub(super) fn emit_model_block(
+        ctx: &MeshCtx,
+        x: usize,
+        y: usize,
+        z: usize,
+        state: u16,
+        tints: &ChunkBiomeTints,
+        vertices: &mut Vec<GreedyVertex>,
+        indices: &mut Vec<u32>,
+    ) {
+        // Barrières/murets/vitres : l'état virtuel connecté (propriétés
+        // `north`/`east`/`south`/`west`/`up` lues dans le voisinage) choisit
+        // les parties multipart, comme `updateShape` côté serveur.
+        let state = virtual_state(ctx, x, y, z, state);
+        let id = block_of_state(state);
+        let entries = variant_entries(id, state);
+        if entries.is_empty() {
+            // Pas de variante (blockstate absent) : repli sur le modèle de
+            // **code** par état (coffre, lit, shulker… — blocs rendus par
+            // entité en Vanilla), puis sur le modèle par défaut du bloc, sans
+            // rotation.
+            let name = crate::minecraft_data::block_name(id);
+            let props = state_properties(state);
+            if let Some(m) = block_model::code_model(name, props) {
+                let m = Arc::new(m);
+                Self::emit_model_part(ctx, x, y, z, id, &m, 0.0, 0.0, false, tints, vertices, indices);
+            } else if let Some(m) = block_model::block_model(id) {
+                Self::emit_model_part(ctx, x, y, z, id, m, 0.0, 0.0, false, tints, vertices, indices);
+            }
+            return;
+        }
+        for entry in entries.iter() {
+            Self::emit_model_part(
+                ctx,
+                x,
+                y,
+                z,
+                id,
+                &entry.model,
+                entry.rot_x,
+                entry.rot_y,
+                entry.uvlock,
+                tints,
+                vertices,
+                indices,
+            );
+        }
+    }
+
+    /// Émet une **partie** de modèle (une variante, ou une entrée multipart) :
+    /// toutes ses boîtes/faces, tournées par la rotation de blockstate de la
+    /// partie. `double_sided` (croix) et l'AO dépendent du **bloc**.
+    fn emit_model_part(
+        ctx: &MeshCtx,
+        x: usize,
+        y: usize,
+        z: usize,
+        id: u16,
+        model: &ResolvedModel,
+        rot_x: f32,
+        rot_y: f32,
+        uvlock: bool,
+        tints: &ChunkBiomeTints,
+        vertices: &mut Vec<GreedyVertex>,
+        indices: &mut Vec<u32>,
+    ) {
+        let base_x = (ctx.chunk.chunk_x * CHUNK_SIZE_X as i32 + x as i32) as f32;
+        let base_y = y as f32;
+        let base_z = (ctx.chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32) as f32;
+        let double_sided = is_cross(id);
+        let cutout = is_cutout(id);
+
+        for b in &model.boxes {
+            for face in &b.faces {
+                let dir = face_dir_from_index(face.dir);
+
+                // Direction **monde** de la face après rotation de blockstate :
+                // sert à l'AO (voisins monde) et au face-shading du shader.
+                let world_dir_idx = if rot_x != 0.0 || rot_y != 0.0 {
+                    rotate_face_dir(face.dir, rot_x, rot_y)
+                } else {
+                    face.dir
+                };
+                let world_dir = face_dir_from_index(world_dir_idx);
+
+                // 4 coins de la face dans l'espace modèle (0..16)
+                let mut corners = box_face_corners(b.from, b.to, dir);
+
+                // Rotation d'élément du modèle (« croix » en X, etc.).
+                if let Some(rot) = &b.rotation {
+                    for c in corners.iter_mut() {
+                        *c = apply_rotation(*c, rot);
+                    }
+                }
+
+                // Rotation de blockstate (variante/partie), après la rotation d'élément.
+                if rot_x != 0.0 || rot_y != 0.0 {
+                    for c in corners.iter_mut() {
+                        *c = rotate_blockstate(*c, rot_x, rot_y);
+                    }
+                }
+
+                // Convertir en coordonnées monde (1 bloc = 16 unités modèle)
+                let mut world: [[f32; 3]; 4] = corners.map(|c| {
+                    [
+                        base_x + c[0] / 16.0,
+                        base_y + c[1] / 16.0,
+                        base_z + c[2] / 16.0,
+                    ]
+                });
+
+                // Décalage déterministe Vanilla des plantes (`OffsetType` XZ/XYZ) :
+                // hash `Mth.getSeed(x, 0, z)`, appliqué à tout le modèle.
+                let block_name = crate::minecraft_data::block_name(id);
+                let offset = block_model::plant_offset(
+                    &block_name,
+                    base_x.floor() as i32,
+                    base_z.floor() as i32,
+                );
+                if offset != [0.0; 3] {
+                    for c in world.iter_mut() {
+                        c[0] += offset[0];
+                        c[1] += offset[1];
+                        c[2] += offset[2];
+                    }
+                }
+
+                let uvs = texture_uv(&face.texture)
+                    .unwrap_or_else(|| UvRect::new(0, 0, 16, 16, 4096, 4096));
+                let min = [uvs.u_min, uvs.v_min];
+                let max = [uvs.u_max, uvs.v_max];
+
+                // `uvlock` : Vanilla `FaceBakery.recomputeUVs` contre-tourne le
+                // rectangle UV et recalcule la rotation de la face.
+                let (face_uv, face_rotation) = if uvlock && (rot_x != 0.0 || rot_y != 0.0) {
+                    block_model::uv_lock_uv(
+                        face.uv,
+                        face.rotation,
+                        face.dir,
+                        rot_x,
+                        rot_y,
+                    )
+                } else {
+                    (face.uv, face.rotation)
+                };
+                let (u1, v1, u2, v2) = (face_uv[0], face_uv[1], face_uv[2], face_uv[3]);
+                let base_uv = [
+                    [u1 / 16.0, v2 / 16.0], // v0 bas-gauche
+                    [u2 / 16.0, v2 / 16.0], // v1 bas-droit
+                    [u2 / 16.0, v1 / 16.0], // v2 haut-droit
+                    [u1 / 16.0, v1 / 16.0], // v3 haut-gauche
+                ];
+                // `BlockFaceUV.getShiftedIndex(i) = (i + rotation/90) % 4` : la
+                // rotation UV décale l'assignation des 4 coins (0/90/180/270).
+                let r = (face_rotation & 3) as usize;
+                let corner_uv = [
+                    base_uv[r % 4],
+                    base_uv[(1 + r) % 4],
+                    base_uv[(2 + r) % 4],
+                    base_uv[(3 + r) % 4],
+                ];
+
+                // AO : échantillonnée autour de la face **monde** ; l'ordre des
+                // coins reste celui du modèle (approximation documentée pour les
+                // modèles tournés).
+                let ao = if cutout {
+                    1.0
+                } else {
+                    face_ao_at(ctx, x, y, z, world_dir)
+                };
+
+                // Lumière par coin (smooth lighting), autour de la face monde :
+                // sans cela les modèles (escaliers, dalles, clôtures…) étaient
+                // éclairés en plein ciel fixe (`FULL_SKY`) et ignoraient les
+                // torches. Vanilla `ModelBlockRenderer` échantillonne de même.
+                let light = if cutout {
+                    let (nx, ny, nz) = world_dir.normal();
+                    let l = ctx.light_color(
+                        x as i32 + nx,
+                        y as i32 + ny,
+                        z as i32 + nz,
+                    );
+                    [l; 4]
+                } else {
+                    super::greedy::GreedyMesher::face_light(ctx, x, y, z, world_dir)
+                };
+
+                // Teinte biome de la colonne (herbe haute, fougères, lianes…),
+                // sinon teinte du registre.
+                let tint = tints.face_tint(id, x, z, world_dir).unwrap_or_else(|| {
+                    crate::registry::tint(id, super::biome_color::registry_tint_index(world_dir))
+                });
+
+                // Face avant
+                let base = vertices.len() as u32;
+                for i in 0..4usize {
+                    let mut v = GreedyVertex::new_packed_light_at(
+                        ctx.origin,
+                        world[i],
+                        corner_uv[i],
+                        min,
+                        max,
+                        tint,
+                        ao,
+                        light[i],
+                        id,
+                        world_dir_idx,
+                        [1, 1],
+                    );
+                    // `elements[].shade == false` : pas d'ombrage directionnel.
+                    v.set_no_shade(!b.shade);
+                    vertices.push(v);
+                }
+                indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+
+                // Face arrière (double-face pour les croix, afin d'être visible des deux côtés)
+                if double_sided {
+                    let base = vertices.len() as u32;
+                    for i in [0usize, 3, 2, 1] {
+                        let mut v = GreedyVertex::new_packed_light_at(
+                            ctx.origin,
+                            world[i],
+                            corner_uv[i],
+                            min,
+                            max,
+                            tint,
+                            ao,
+                            light[i],
+                            id,
+                            world_dir_idx,
+                            [1, 1],
+                        );
+                        v.set_no_shade(!b.shade);
+                        vertices.push(v);
+                    }
+                    indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
+                }
+            }
+        }
+    }
+}
+
+/// État **virtuel connecté** d'un bloc au point de maillage : barrières,
+/// murets et vitres/barreaux lisent leurs 4 voisins (et le bloc au-dessus pour
+/// les murets) et reçoivent les propriétés de connexion Vanilla (`updateShape`)
+/// via `block_model::connected_state`. Les autres blocs sont renvoyés
+/// inchangés.
+///
+/// Limitation documentée (héritée de [`MeshCtx::state`]) : un voisin hors du
+/// chunk maillé est lu au niveau **bloc** (état par défaut) — une barrière de
+/// bordure de chunk se connecte donc correctement par tag, mais la variante
+/// exacte d'un voisin orienté (barrière de clôture) n'est pas connue.
+fn virtual_state(ctx: &MeshCtx, x: usize, y: usize, z: usize, state: u16) -> u16 {
+    if block_model::connect_family(block_of_state(state)).is_none() {
+        return state;
+    }
+    block_model::connected_state(state, |dx, dy, dz| {
+        ctx.state(x as i32 + dx, y as i32 + dy, z as i32 + dz)
+    })
+}
+
+// ─────────────────── Sélection de variante par état ──────────────────────────
+
+#[derive(Deserialize, Default)]
+struct RawBlockstate {
+    variants: Option<HashMap<String, VariantValue>>,
+    multipart: Option<Vec<RawMultiPart>>,
+}
+
+/// Entrée `multipart` (clôtures, murets, vitres, barrières) : `apply` (un ou
+/// plusieurs modèles) sous la condition `when` optionnelle.
+#[derive(Deserialize)]
+struct RawMultiPart {
+    apply: VariantValue,
+    #[serde(default)]
+    when: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VariantValue {
+    One(RawVariant),
+    Many(Vec<RawVariant>),
+}
+
+impl VariantValue {
+    /// Tous les modèles d'un `apply` (un seul en général).
+    fn raw_variants(&self) -> &[RawVariant] {
+        match self {
+            VariantValue::One(v) => std::slice::from_ref(v),
+            VariantValue::Many(list) => list,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RawVariant {
+    model: String,
+    /// Rotation du modèle autour de X (degrés, convention Java).
+    #[serde(default)]
+    x: f32,
+    /// Rotation du modèle autour de Y (degrés, convention Java).
+    #[serde(default)]
+    y: f32,
+    /// `uvlock` : contre-rotation des UV (`FaceBakery.recomputeUVs`).
+    #[serde(default)]
+    uvlock: bool,
+}
+
+/// Variante résolue d'un état : modèle + rotation + texture de chaque
+/// direction **monde** après rotation.
+struct VariantEntry {
+    model: Arc<ResolvedModel>,
+    rot_x: f32,
+    rot_y: f32,
+    /// `uvlock` de la variante (contre-rotation des UV).
+    uvlock: bool,
+    /// Indexé par direction de face (`Face` : North=0 … Up=5).
+    face_textures: [Option<String>; 6],
+}
+
+/// Variante publique d'un état (modèle partagé + rotation Java en degrés).
+pub struct StateVariant {
+    pub model: Arc<ResolvedModel>,
+    pub rot_x: f32,
+    pub rot_y: f32,
+    pub uvlock: bool,
+}
+
+static VARIANTS: OnceLock<Mutex<HashMap<(u16, u16), Arc<Vec<Arc<VariantEntry>>>>>> =
+    OnceLock::new();
+static MODELS: OnceLock<Mutex<HashMap<String, Option<Arc<ResolvedModel>>>>> = OnceLock::new();
+static ROTATED_BLOCKS: OnceLock<Mutex<HashMap<u16, bool>>> = OnceLock::new();
+
+fn blockstates_path(name: &str) -> PathBuf {
+    Path::new("./assets/minecraft/blockstates").join(format!("{}.json", name))
+}
+
+/// Lit le blockstate d'un bloc (`None` si fichier absent ou illisible).
+fn read_blockstate(name: &str) -> Option<RawBlockstate> {
+    let data = std::fs::read_to_string(blockstates_path(name)).ok()?;
+    serde_json::from_str::<RawBlockstate>(&data).ok()
+}
+
+/// Modèle résolu d'un nom (`block/oak_stairs`), mémoïsé.
+fn load_model_cached(name: &str) -> Option<Arc<ResolvedModel>> {
+    let cache = MODELS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(entry) = map.get(name) {
+            return entry.clone();
+        }
+    }
+    let loaded = block_model::load_block_model(name).map(Arc::new);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(name.to_string(), loaded.clone());
+    }
+    loaded
+}
+
+/// Score d'une clé de variante (`"facing=east,half=bottom"`) contre les
+/// propriétés d'un état : `Some(nb de paires)` si **toutes** matchent, `None`
+/// sinon. La clé vide (`""`, variante par défaut) matche tout avec un score 0.
+fn variant_key_score(key: &str, props: &[(String, String)]) -> Option<usize> {
+    if key.is_empty() {
+        return Some(0);
+    }
+    let mut n = 0usize;
+    for pair in key.split(',') {
+        let (k, v) = pair.split_once('=')?;
+        if !props.iter().any(|(pn, pv)| pn == k && pv == v) {
+            return None;
+        }
+        n += 1;
+    }
+    Some(n)
+}
+
+/// Vrai si une condition `when` de `multipart` est satisfaite par les
+/// propriétés d'un état (Vanilla `MultiPartBlockStateModel`).
+///
+/// Formes gérées :
+/// - chaîne `"north=true"` : ET sur les paires séparées par `,`, OU sur les
+///   valeurs séparées par `|` (`"facing=north|south"`) ;
+/// - objet : clés `AND`/`OR` (sous-conditions, chaînes ou objets imbriqués) et
+///   **noms de propriétés** (`{"up": "true"}`, `{"north": ["low", "tall"]}`).
+fn when_matches(when: &serde_json::Value, props: &[(String, String)]) -> bool {
+    use serde_json::Value;
+    match when {
+        Value::Null => true,
+        Value::String(s) => condition_matches(s, props),
+        // Tableau nu = ET implicite (robustesse).
+        Value::Array(list) => list.iter().all(|v| when_matches(v, props)),
+        Value::Object(map) => map.iter().all(|(key, value)| {
+            let sub = sub_conditions(value);
+            match key.as_str() {
+                "AND" => sub.iter().all(|v| when_matches(v, props)),
+                "OR" => sub.iter().any(|v| when_matches(v, props)),
+                // Condition sur une propriété : `key=valeur` (OU sur `|`).
+                prop => property_values(value)
+                    .iter()
+                    .any(|v| props.iter().any(|(pn, pv)| pn == prop && pv == v)),
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// Sous-conditions d'une clé `AND`/`OR` (valeur unique ou tableau).
+fn sub_conditions(value: &serde_json::Value) -> Vec<&serde_json::Value> {
+    match value {
+        serde_json::Value::Array(list) => list.iter().collect(),
+        other => vec![other],
+    }
+}
+
+/// Valeurs candidates d'une condition d'objet : `"true"`, `"north|south"` ou
+/// un tableau de telles chaînes.
+fn property_values(value: &serde_json::Value) -> Vec<&str> {
+    sub_conditions(value)
+        .into_iter()
+        .filter_map(|v| v.as_str())
+        .flat_map(|s| s.split('|'))
+        .collect()
+}
+
+/// Condition unique `"propriété=valeur"` (ET sur `,`, OU sur `|` dans la valeur).
+fn condition_matches(cond: &str, props: &[(String, String)]) -> bool {
+    if cond.trim().is_empty() {
+        return true;
+    }
+    cond.split(',').all(|pair| {
+        let Some((k, v)) = pair.trim().split_once('=') else {
+            return false;
+        };
+        props
+            .iter()
+            .any(|(pn, pv)| pn == k && v.split('|').any(|alt| alt == pv))
+    })
+}
+
+/// Construit la variante d'un état depuis `variants` : meilleure clé (le plus de
+/// propriétés satisfaites, tie-break lexicographique pour être déterministe).
+///
+/// Le modèle JSON peut être **vide** (bloc rendu par entité en Vanilla : les
+/// assets n'ont qu'une texture `particle`) : la géométrie vient alors de la
+/// table de code (`block_model::code_model`, MCP-Reborn) pour cet état.
+fn build_variant_entry(
+    raw: &RawVariant,
+    block_name: &str,
+    props: &[(String, String)],
+) -> Option<Arc<VariantEntry>> {
+    let model = match load_model_cached(&raw.model) {
+        Some(m) if !m.boxes.is_empty() => m,
+        _ => Arc::new(block_model::code_model(block_name, props)?),
+    };
+    let face_textures = rotated_face_textures(&model, raw.x, raw.y);
+    Some(Arc::new(VariantEntry {
+        model,
+        rot_x: raw.x,
+        rot_y: raw.y,
+        uvlock: raw.uvlock,
+        face_textures,
+    }))
+}
+
+/// Construit les **parties** d'un état :
+/// - blockstate à `variants` : une seule partie (meilleure clé) ;
+/// - blockstate à `multipart` : **toutes** les parties dont la condition `when`
+///   est satisfaite par l'état (post de clôture, côtés connectés, vitre…).
+fn build_variants(block_id: u16, state: u16) -> Vec<Arc<VariantEntry>> {
+    let name = crate::minecraft_data::block_name(block_id);
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let Some(bs) = read_blockstate(name) else {
+        return Vec::new();
+    };
+    let props: Vec<(String, String)> = state_properties(state).to_vec();
+    let mut out: Vec<Arc<VariantEntry>> = Vec::new();
+
+    if let Some(variants) = bs.variants.as_ref().filter(|v| !v.is_empty()) {
+        let mut best: Option<(usize, &String, &RawVariant)> = None;
+        for (key, value) in variants {
+            let Some(score) = variant_key_score(key, &props) else {
+                continue;
+            };
+            let Some(raw) = value.raw_variants().first() else {
+                continue;
+            };
+            if best.map_or(true, |(s, k, _)| score > s || (score == s && key < k)) {
+                best = Some((score, key, raw));
+            }
+        }
+        if let Some((_, _, raw)) = best {
+            if let Some(entry) = build_variant_entry(raw, name, &props) {
+                out.push(entry);
+            }
+        }
+        return out;
+    }
+
+    if let Some(parts) = bs.multipart.as_ref() {
+        for part in parts {
+            if let Some(when) = &part.when {
+                if !when_matches(when, &props) {
+                    continue;
+                }
+            }
+            for raw in part.apply.raw_variants() {
+                if let Some(entry) = build_variant_entry(raw, name, &props) {
+                    out.push(entry);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parties mémoïsées d'un état (liste vide mémoïsée aussi : pas de relecture
+/// disque ; sans registre d'états, rien n'est mémoïsé pour laisser l'appelant
+/// retomber sur le modèle par défaut du bloc).
+fn variant_entries(block_id: u16, state: u16) -> Arc<Vec<Arc<VariantEntry>>> {
+    if !crate::world::block::is_installed() {
+        return Arc::new(Vec::new());
+    }
+    let cache = VARIANTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(entry) = map.get(&(block_id, state)) {
+            return entry.clone();
+        }
+    }
+    let built = Arc::new(build_variants(block_id, state));
+    if let Ok(mut map) = cache.lock() {
+        map.insert((block_id, state), built.clone());
+    }
+    built
+}
+
+/// Variante de blockstate d'un état : modèle + rotation (degrés Java).
+///
+/// Pour un bloc **multipart**, c'est la **première partie** satisfaite qui est
+/// renvoyée (représentative : post de clôture, post de vitre…). Le maillage, lui,
+/// émet **toutes** les parties (`emit_model_block`) ; `None` = blockstate absent
+/// → repli sur le modèle par défaut du bloc (`block_model::block_model`).
+pub fn state_variant(block_id: u16, state: u16) -> Option<StateVariant> {
+    let entries = variant_entries(block_id, state);
+    let e = entries.first()?;
+    Some(StateVariant {
+        model: e.model.clone(),
+        rot_x: e.rot_x,
+        rot_y: e.rot_y,
+        uvlock: e.uvlock,
+    })
+}
+
+/// Vrai si le blockstate du bloc contient au moins une variante **tournée**
+/// (`x`/`y` non nuls) : seuls ces blocs ont besoin du remappage par état dans
+/// le greedy meshing (bûches `axis`, fourneaux `facing`…).
+pub fn block_has_rotated_variants(block_id: u16) -> bool {
+    let cache = ROTATED_BLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(&has) = map.get(&block_id) {
+            return has;
+        }
+    }
+    let rotated = |v: &RawVariant| v.x % 360.0 != 0.0 || v.y % 360.0 != 0.0;
+    let has = read_blockstate(crate::minecraft_data::block_name(block_id))
+        .map(|bs| {
+            let in_variants = bs
+                .variants
+                .as_ref()
+                .map(|vars| {
+                    vars.values()
+                        .any(|value| value.raw_variants().iter().any(rotated))
+                })
+                .unwrap_or(false);
+            let in_multipart = bs
+                .multipart
+                .as_ref()
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .any(|p| p.apply.raw_variants().iter().any(rotated))
+                })
+                .unwrap_or(false);
+            in_variants || in_multipart
+        })
+        .unwrap_or(false);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(block_id, has);
+    }
+    has
+}
+
+/// UV d'atlas de la face **monde** `face` d'un état dont la variante est
+/// tournée : les directions de faces du modèle sont tournées dans le repère
+/// monde (bûche `axis=x` → texture de bout sur est/ouest).
+///
+/// `None` si l'état n'a pas de variante tournée (l'appelant garde alors
+/// `block_atlas_uv(block_id, …)`) ou si la texture n'est pas dans l'atlas.
+pub fn state_face_uv(state: u16, face: Face) -> Option<UvRect> {
+    let block = block_of_state(state);
+    let entries = variant_entries(block, state);
+    let e = entries.first()?;
+    if e.rot_x == 0.0 && e.rot_y == 0.0 {
+        return None;
+    }
+    let name = e.face_textures[face as usize].as_deref()?;
+    texture_uv(name)
+}
+
+/// Texture de chaque direction monde d'un modèle après rotation de blockstate.
+fn rotated_face_textures(model: &ResolvedModel, rot_x: f32, rot_y: f32) -> [Option<String>; 6] {
+    let mut out: [Option<String>; 6] = std::array::from_fn(|_| None);
+    for b in &model.boxes {
+        for f in &b.faces {
+            let dir = rotate_face_dir(f.dir, rot_x, rot_y) as usize;
+            if out[dir].is_none() {
+                out[dir] = Some(f.texture.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Rotation Java d'un modèle : `Ry(-y) · Rx(-x)` (JOML `rotateYXZ(-y, -x, 0)`),
+/// autour du centre [8,8,8] en unités modèle.
+fn rotate_blockstate(p: [f32; 3], rot_x: f32, rot_y: f32) -> [f32; 3] {
+    let v = rotate_model_vec([p[0] - 8.0, p[1] - 8.0, p[2] - 8.0], rot_x, rot_y);
+    [v[0] + 8.0, v[1] + 8.0, v[2] + 8.0]
+}
+
+/// Vecteur tourné par la rotation de blockstate (même convention que la géométrie).
+fn rotate_model_vec(v: [f32; 3], rot_x: f32, rot_y: f32) -> [f32; 3] {
+    let (sx, cx) = (-rot_x.to_radians()).sin_cos();
+    let v = [v[0], v[1] * cx - v[2] * sx, v[1] * sx + v[2] * cx];
+    let (sy, cy) = (-rot_y.to_radians()).sin_cos();
+    [v[0] * cy + v[2] * sy, v[1], -v[0] * sy + v[2] * cy]
+}
+
+/// Direction de face (index `Face`) tournée par la rotation de blockstate,
+/// ré-arrondie au cardinal le plus proche.
+pub(crate) fn rotate_face_dir(dir: u8, rot_x: f32, rot_y: f32) -> u8 {
+    if rot_x == 0.0 && rot_y == 0.0 {
+        return dir;
+    }
+    let v = match dir {
+        0 => [0.0, 0.0, -1.0], // North
+        1 => [0.0, 0.0, 1.0],  // South
+        2 => [-1.0, 0.0, 0.0], // West
+        3 => [1.0, 0.0, 0.0],  // East
+        4 => [0.0, -1.0, 0.0], // Down
+        _ => [0.0, 1.0, 0.0],  // Up
+    };
+    let r = rotate_model_vec(v, rot_x, rot_y);
+    let (ax, ay, az) = (r[0].abs(), r[1].abs(), r[2].abs());
+    if ax >= ay && ax >= az {
+        if r[0] > 0.0 {
+            3
+        } else {
+            2
+        }
+    } else if ay >= az {
+        if r[1] > 0.0 {
+            5
+        } else {
+            4
+        }
+    } else if r[2] > 0.0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// AO d'une face d'un bloc (utilise la valeur du premier sommet, suffisant pour ces modèles).
+fn face_ao_at(ctx: &MeshCtx, x: usize, y: usize, z: usize, face: Face) -> f32 {
+    GreedyMesher::face_ao(ctx, x, y, z, face)[0]
+}
+
+/// Indice de direction (0..5) → `Face`.
+fn face_dir_from_index(idx: u8) -> Face {
+    match idx {
+        0 => Face::North,
+        1 => Face::South,
+        2 => Face::West,
+        3 => Face::East,
+        4 => Face::Down,
+        _ => Face::Up,
+    }
+}
+
+/// Les 4 coins (CCW) d'une face d'une boîte `from`/`to` (unités modèle 0..16).
+fn box_face_corners(from: [f32; 3], to: [f32; 3], face: Face) -> [[f32; 3]; 4] {
+    let (fx, fy, fz) = (from[0], from[1], from[2]);
+    let (tx, ty, tz) = (to[0], to[1], to[2]);
+    match face {
+        Face::Up => [[fx, ty, tz], [tx, ty, tz], [tx, ty, fz], [fx, ty, fz]],
+        Face::Down => [[fx, fy, fz], [tx, fy, fz], [tx, fy, tz], [fx, fy, tz]],
+        Face::North => [[tx, fy, fz], [fx, fy, fz], [fx, ty, fz], [tx, ty, fz]],
+        Face::South => [[fx, fy, tz], [tx, fy, tz], [tx, ty, tz], [fx, ty, tz]],
+        Face::West => [[fx, fy, fz], [fx, fy, tz], [fx, ty, tz], [fx, ty, fz]],
+        Face::East => [[tx, fy, tz], [tx, fy, fz], [tx, ty, fz], [tx, ty, tz]],
+    }
+}
+
+/// Applique la rotation d'un élément de modèle (axe X/Y/Z, avec rescale optionnel).
+fn apply_rotation(p: [f32; 3], rot: &block_model::ModelRotation) -> [f32; 3] {
+    let o = rot.origin;
+    let mut v = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+    let a = rot.angle.to_radians();
+    let (s, c) = a.sin_cos();
+    if rot.rescale {
+        let f = 1.0 / c.abs().max(1e-4);
+        v = [v[0] * f, v[1] * f, v[2] * f];
+    }
+    let r = match rot.axis {
+        0 => [v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c], // X
+        2 => [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]], // Z
+        _ => [v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c], // Y
+    };
+    [r[0] + o[0], r[1] + o[1], r[2] + o[2]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::block::{default_state, property, state_with};
+    use crate::world::chunk::{Chunk, BLOCK_OAK_LOG, BLOCK_OAK_STAIRS};
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// Identifiant de bloc par nom (les familles multipart n'ont pas de
+    /// constante dédiée).
+    fn id(name: &str) -> u16 {
+        crate::minecraft_data::id_by_name(name).unwrap_or_else(|| panic!("bloc {name}"))
+    }
+
+    /// Positions (en 1/16 de bloc, locales au bloc (8,10,8)) des sommets émis
+    /// par le chemin **modèle** pour l'état `state`, dédupliquées et triées.
+    ///
+    /// Passe directement par `emit_model_block` : le registre de rendu (qui
+    /// décide *quel* bloc passe par le chemin modèle) n'est construit qu'au
+    /// démarrage du renderer, indisponible en test.
+    fn model_positions(state: u16) -> Vec<[i32; 3]> {
+        let chunk = Chunk::new(0, 0);
+        let nb = crate::world::world::NeighborBorders::default();
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb,
+            origin: [0.0; 3],
+        };
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let tints = ChunkBiomeTints::new(&chunk, None);
+        GreedyMesher::emit_model_block(&ctx, 8, 10, 8, state, &tints, &mut verts, &mut indices);
+        assert!(!verts.is_empty(), "aucune géométrie émise");
+        assert_eq!(indices.len() % 6, 0, "deux triangles par quad");
+        let mut v: Vec<[i32; 3]> = verts
+            .iter()
+            .map(|v| {
+                [
+                    (v.world_position([0.0; 3])[0] * 16.0).round() as i32 - 8 * 16,
+                    (v.world_position([0.0; 3])[1] * 16.0).round() as i32 - 10 * 16,
+                    (v.world_position([0.0; 3])[2] * 16.0).round() as i32 - 8 * 16,
+                ]
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Sommets (1/16 locaux au bloc `(x, y, z)`) du chemin modèle pour l'état
+    /// de ce bloc dans un **chunk** donné : le voisinage est lu par
+    /// `emit_model_block`, connexions virtuelles des barrières/murets/vitres
+    /// comprises.
+    fn positions_in(chunk: &Chunk, x: usize, y: usize, z: usize, state: u16) -> Vec<[i32; 3]> {
+        let nb = crate::world::world::NeighborBorders::default();
+        let ctx = MeshCtx {
+            chunk,
+            nb: &nb,
+            origin: [
+                chunk.chunk_x as f32 * CHUNK_SIZE_X as f32,
+                0.0,
+                chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
+            ],
+        };
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let tints = ChunkBiomeTints::new(chunk, None);
+        GreedyMesher::emit_model_block(&ctx, x, y, z, state, &tints, &mut verts, &mut indices);
+        assert!(!verts.is_empty(), "aucune géométrie émise");
+        assert_eq!(indices.len() % 6, 0, "deux triangles par quad");
+        let mut v: Vec<[i32; 3]> = verts
+            .iter()
+            .map(|v| {
+                [
+                    (v.world_position([0.0; 3])[0] * 16.0).round() as i32 - x as i32 * 16,
+                    (v.world_position([0.0; 3])[1] * 16.0).round() as i32 - y as i32 * 16,
+                    (v.world_position([0.0; 3])[2] * 16.0).round() as i32 - z as i32 * 16,
+                ]
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// État virtuel connecté d'un bloc `(x, y, z)` d'un chunk (barrières,
+    /// murets, vitres) — le même que celui utilisé par `emit_model_block`.
+    fn virtual_of(chunk: &Chunk, x: usize, y: usize, z: usize, state: u16) -> u16 {
+        let nb = crate::world::world::NeighborBorders::default();
+        let ctx = MeshCtx {
+            chunk,
+            nb: &nb,
+            origin: [
+                chunk.chunk_x as f32 * CHUNK_SIZE_X as f32,
+                0.0,
+                chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
+            ],
+        };
+        virtual_state(&ctx, x, y, z, state)
+    }
+
+    /// Directions de faces après rotation de blockstate (convention Java
+    /// `Ry(-y)·Rx(-x)`) : bout de bûche `axis=x` → est/ouest, `axis=z` →
+    /// nord/sud, marche d'escalier `facing=south` → +Z.
+    #[test]
+    fn directions_de_faces_tournees() {
+        // Bûche axis=x (x=90, y=90) : le bout (face Up du modèle) part à l'est.
+        assert_eq!(rotate_face_dir(5, 90.0, 90.0), Face::East as u8);
+        assert_eq!(rotate_face_dir(4, 90.0, 90.0), Face::West as u8);
+        // Bûche axis=z (x=90) : bout → nord/sud.
+        assert_eq!(rotate_face_dir(5, 90.0, 0.0), Face::North as u8);
+        assert_eq!(rotate_face_dir(4, 90.0, 0.0), Face::South as u8);
+        // Escalier facing=south (y=90) : marche +X → +Z.
+        assert_eq!(rotate_face_dir(3, 0.0, 90.0), Face::South as u8);
+        // Sans rotation : identité.
+        assert_eq!(rotate_face_dir(5, 0.0, 0.0), Face::Up as u8);
+    }
+
+    /// Sélection de variante : la bûche `axis=y/x/z` choisit le bon modèle et la
+    /// bonne rotation (axis=y : aucun ; axis=x : x=90,y=90 ; axis=z : x=90).
+    #[test]
+    fn variante_buche_par_axe() {
+        data();
+        let y = default_state(BLOCK_OAK_LOG);
+        let x = state_with(BLOCK_OAK_LOG, &[("axis", "x")]).unwrap();
+        let z = state_with(BLOCK_OAK_LOG, &[("axis", "z")]).unwrap();
+
+        let vy = state_variant(BLOCK_OAK_LOG, y).expect("variante axis=y");
+        assert_eq!((vy.rot_x, vy.rot_y), (0.0, 0.0));
+        let vx = state_variant(BLOCK_OAK_LOG, x).expect("variante axis=x");
+        assert_eq!((vx.rot_x, vx.rot_y), (90.0, 90.0));
+        let vz = state_variant(BLOCK_OAK_LOG, z).expect("variante axis=z");
+        assert_eq!((vz.rot_x, vz.rot_y), (90.0, 0.0));
+
+        // Le bloc est détecté comme ayant des variantes tournées (greedy).
+        assert!(block_has_rotated_variants(BLOCK_OAK_LOG));
+        // Gravel : une seule variante, aucune rotation.
+        assert!(!block_has_rotated_variants(
+            crate::minecraft_data::id_by_name("gravel").unwrap()
+        ));
+        // Pierre : variantes de *variété de texture* (y=90/180/270) mais un seul
+        // état (= l'état par défaut) → le greedy ne consulte jamais le remappage.
+        assert!(block_has_rotated_variants(crate::world::chunk::BLOCK_STONE));
+        let stone = default_state(crate::world::chunk::BLOCK_STONE);
+        let sv = state_variant(crate::world::chunk::BLOCK_STONE, stone).expect("variante stone");
+        assert_eq!(
+            (sv.rot_x, sv.rot_y),
+            (0.0, 0.0),
+            "1re variante de pierre : sans rotation"
+        );
+    }
+
+    /// **Textures orientées par état** (greedy) : le bout de la bûche suit
+    /// `axis` (nord/sud pour z, est/ouest pour x) et les flancs restent sur les
+    /// autres faces. Atlas minimal posé par le test (noms de textures Vanilla).
+    #[test]
+    fn textures_buche_orientes_par_axe() {
+        data();
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "minecraft_textures_block_oak_log_top".to_string(),
+            UvRect::new(0, 0, 16, 16, 4096, 4096),
+        );
+        map.insert(
+            "minecraft_textures_block_oak_log".to_string(),
+            UvRect::new(16, 0, 16, 16, 4096, 4096),
+        );
+        crate::world::mesher::set_texture_atlas(map);
+
+        let end = UvRect::new(0, 0, 16, 16, 4096, 4096).u_min;
+        let side = UvRect::new(16, 0, 16, 16, 4096, 4096).u_min;
+
+        let y = default_state(BLOCK_OAK_LOG);
+        let x = state_with(BLOCK_OAK_LOG, &[("axis", "x")]).unwrap();
+        let z = state_with(BLOCK_OAK_LOG, &[("axis", "z")]).unwrap();
+
+        // axis=y (état par défaut) : pas de remappage → l'appelant garde les
+        // faces du bloc (identiques au modèle vertical).
+        assert!(state_face_uv(y, Face::Up).is_none());
+
+        // axis=z : bout de bûche au nord/sud, flanc en haut.
+        assert_eq!(state_face_uv(z, Face::North).unwrap().u_min, end);
+        assert_eq!(state_face_uv(z, Face::South).unwrap().u_min, end);
+        assert_eq!(state_face_uv(z, Face::Up).unwrap().u_min, side);
+        // axis=x : bout à l'est/ouest.
+        assert_eq!(state_face_uv(x, Face::East).unwrap().u_min, end);
+        assert_eq!(state_face_uv(x, Face::West).unwrap().u_min, end);
+        assert_eq!(state_face_uv(x, Face::North).unwrap().u_min, side);
+    }
+
+    /// **Les 4 orientations d'escalier produisent 4 géométries distinctes**
+    /// (mêmes sommets pour deux maillages identiques).
+    #[test]
+    fn quatre_orientations_escaliers() {
+        data();
+        crate::world::mesher::greedy::init_test_registry();
+
+        let mesh_of = |state: u16| -> Vec<[f32; 3]> {
+            let mut chunk = Chunk::new(0, 0);
+            chunk.set_state(8, 10, 8, state);
+            chunk.dirty = false;
+            let mut v: Vec<[f32; 3]> = GreedyMesher::mesh_chunk(&chunk)
+                .opaque_vertices
+                .iter()
+                .map(|v| v.world_position([0.0; 3]))
+                .collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v.dedup();
+            v
+        };
+
+        let states: Vec<u16> = ["north", "south", "west", "east"]
+            .iter()
+            .map(|f| state_with(BLOCK_OAK_STAIRS, &[("facing", *f)]).unwrap())
+            .collect();
+        let meshes: Vec<Vec<[f32; 3]>> = states.iter().map(|&s| mesh_of(s)).collect();
+        assert!(
+            !meshes[0].is_empty(),
+            "l'escalier doit produire des sommets"
+        );
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(
+                    meshes[i],
+                    meshes[j],
+                    "facing={} et facing={} doivent différer",
+                    ["north", "south", "west", "east"][i],
+                    ["north", "south", "west", "east"][j]
+                );
+            }
+        }
+        // Déterminisme : même état → même géométrie.
+        assert_eq!(meshes[0], mesh_of(states[0]));
+
+        // La marche (boîte haute) est du bon côté : facing=east → x ∈ [0.5, 1],
+        // facing=north → z ∈ [0, 0.5] (en coordonnées locales du bloc 8,10,8).
+        let east_high = meshes[3].iter().any(|p| p[1] > 10.5 && p[0] >= 8.5);
+        let north_low_z = meshes[0].iter().any(|p| p[1] > 10.5 && p[2] <= 8.5);
+        assert!(east_high, "facing=east : marche à l'est");
+        assert!(north_low_z, "facing=north : marche au nord");
+    }
+
+    // ── Multipart : clôtures, murets, vitres ────────────────────────────────
+
+    /// Conditions `when` de multipart : ET sur `,`, OU sur `|`, objets
+    /// `AND`/`OR` (Vanilla `MultiPartBlockStateModel`).
+    #[test]
+    fn conditions_multipart_and_or() {
+        let props: Vec<(String, String)> = vec![
+            ("north".to_string(), "true".to_string()),
+            ("east".to_string(), "false".to_string()),
+            ("facing".to_string(), "south".to_string()),
+        ];
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+
+        assert!(when_matches(&json("\"north=true\""), &props));
+        assert!(!when_matches(&json("\"north=false\""), &props));
+        // ET : les deux paires doivent matcher.
+        assert!(when_matches(&json("\"north=true,east=false\""), &props));
+        assert!(!when_matches(&json("\"north=true,east=true\""), &props));
+        // OU dans une valeur.
+        assert!(when_matches(&json("\"facing=north|south\""), &props));
+        assert!(!when_matches(&json("\"facing=north|west\""), &props));
+        // Objets AND / OR (imbrication comprise).
+        assert!(when_matches(
+            &json("{\"OR\": [{\"north\": \"false\"}, {\"east\": \"false\"}]}"),
+            &props
+        ));
+        assert!(!when_matches(
+            &json("{\"AND\": [{\"north\": \"true\"}, {\"east\": \"true\"}]}"),
+            &props
+        ));
+        assert!(when_matches(
+            &json("{\"OR\": [{\"AND\": [{\"north\": \"true\"}, {\"east\": \"false\"}]}, {\"facing\": \"north\"}]}"),
+            &props
+        ));
+        // Pas de condition → toujours vrai ; propriété inconnue → faux.
+        assert!(when_matches(&json("null"), &props));
+        assert!(!when_matches(&json("\"up=true\""), &props));
+        // Objet à clé de propriété (forme la plus courante des multipart).
+        assert!(when_matches(&json("{\"north\": \"true\"}"), &props));
+        assert!(!when_matches(&json("{\"north\": \"false\"}"), &props));
+        assert!(when_matches(&json("{\"east\": \"false\"}"), &props));
+        // Tableau de valeurs = OU.
+        assert!(when_matches(
+            &json("{\"north\": [\"true\", \"false\"]}"),
+            &props
+        ));
+        assert!(!when_matches(
+            &json("{\"up\": [\"true\", \"false\"]}"),
+            &props
+        ));
+        assert!(when_matches(&json("{\"facing\": \"east|south\"}"), &props));
+    }
+
+    /// **Clôture** (`oak_fence`) : post seul sans connexion, + un côté par
+    /// direction connectée (`north/south/east/west`, rotations 0/180/90/270).
+    #[test]
+    fn multipart_cloture_post_et_cotes() {
+        data();
+        let fence = id("oak_fence");
+
+        // État par défaut : aucune connexion → post seul (boîte 6..10 × 0..16).
+        let alone = variant_entries(fence, default_state(fence));
+        assert_eq!(alone.len(), 1, "clôture seule = post");
+        assert_eq!(alone[0].model.boxes.len(), 1);
+        assert_eq!(alone[0].model.boxes[0].from, [6.0, 0.0, 6.0]);
+        assert_eq!(alone[0].model.boxes[0].to, [10.0, 16.0, 10.0]);
+        assert_eq!((alone[0].rot_x, alone[0].rot_y), (0.0, 0.0));
+
+        // Connectée au nord : post + côté (barre qui part vers z=0).
+        let north = state_with(fence, &[("north", "true")]).unwrap();
+        let with_north = variant_entries(fence, north);
+        assert_eq!(with_north.len(), 2, "post + côté nord");
+        assert_eq!(with_north[1].model.boxes.len(), 2, "deux barres");
+        assert_eq!(with_north[1].model.boxes[0].from, [7.0, 12.0, 0.0]);
+        assert_eq!((with_north[1].rot_x, with_north[1].rot_y), (0.0, 0.0));
+
+        // Connectée à l'est : même modèle, tourné de 90° (Java) autour de Y.
+        let east = state_with(fence, &[("east", "true")]).unwrap();
+        let with_east = variant_entries(fence, east);
+        assert_eq!(with_east.len(), 2);
+        assert_eq!((with_east[1].rot_x, with_east[1].rot_y), (0.0, 90.0));
+        // Sud → 180°, ouest → 270°.
+        let south = state_with(fence, &[("south", "true")]).unwrap();
+        assert_eq!(variant_entries(fence, south)[1].rot_y, 180.0);
+        let west = state_with(fence, &[("west", "true")]).unwrap();
+        assert_eq!(variant_entries(fence, west)[1].rot_y, 270.0);
+
+        // Les 4 connexions : post + 4 côtés.
+        let all = state_with(
+            fence,
+            &[
+                ("north", "true"),
+                ("south", "true"),
+                ("east", "true"),
+                ("west", "true"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(variant_entries(fence, all).len(), 5);
+
+        // Géométrie : la barre du côté nord atteint z=0 (le post commence à 6).
+        let alone_pos = model_positions(default_state(fence));
+        assert!(
+            alone_pos.iter().all(|p| p[2] >= 6),
+            "clôture seule : rien au nord du post"
+        );
+        // Avec une clôture voisine au nord, l'état **virtuel** émet le côté
+        // (aucune propriété posée manuellement).
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(8, 10, 8, default_state(fence));
+        chunk.set_state(8, 10, 7, default_state(fence));
+        let north_pos = positions_in(&chunk, 8, 10, 8, default_state(fence));
+        assert!(
+            north_pos
+                .iter()
+                .any(|p| p[2] == 0 && (12..=15).contains(&p[1])),
+            "côté nord : barre jusqu'à z=0 en y 12..15"
+        );
+    }
+
+    /// **Muret** (`cobblestone_wall`) : `up=true` → post central, `north=low` →
+    /// côté bas, `north=tall` → côté haut (16 de haut).
+    #[test]
+    fn multipart_muret_post_et_cotes() {
+        data();
+        let wall = id("cobblestone_wall");
+
+        // Sans `up` : aucun post.
+        let none = state_with(wall, &[("up", "false")]).unwrap();
+        assert!(
+            variant_entries(wall, none).is_empty(),
+            "up=false : pas de post"
+        );
+
+        let up = state_with(wall, &[("up", "true")]).unwrap();
+        let post = variant_entries(wall, up);
+        assert_eq!(post.len(), 1);
+        assert_eq!(post[0].model.boxes[0].from, [4.0, 0.0, 4.0]);
+        assert_eq!(post[0].model.boxes[0].to, [12.0, 16.0, 12.0]);
+
+        // `up=true` + connexion basse au nord : post + côté 0..14.
+        let low = state_with(wall, &[("up", "true"), ("north", "low")]).unwrap();
+        let entries = variant_entries(wall, low);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[1].model.boxes[0].to[1], 14.0,
+            "côté bas : 14 de haut"
+        );
+
+        // `tall` : côté plein (16), modèle distinct.
+        let tall = state_with(wall, &[("up", "true"), ("north", "tall")]).unwrap();
+        let entries = variant_entries(wall, tall);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].model.boxes[0].to[1], 16.0, "côté haut : 16");
+        assert_ne!(
+            entries[1].model.boxes[0].to,
+            variant_entries(wall, low)[1].model.boxes[0].to
+        );
+
+        // Un muret à 4 connexions basses : post + 4 côtés (rotations 0/90/180/270).
+        let all = state_with(
+            wall,
+            &[
+                ("up", "true"),
+                ("north", "low"),
+                ("south", "low"),
+                ("east", "low"),
+                ("west", "low"),
+            ],
+        )
+        .unwrap();
+        let entries = variant_entries(wall, all);
+        assert_eq!(entries.len(), 5);
+        let rots: Vec<f32> = entries[1..].iter().map(|e| e.rot_y).collect();
+        assert_eq!(rots, vec![0.0, 90.0, 180.0, 270.0]);
+    }
+
+    /// **Vitre** (`glass_pane`) : panneau plein (post + 4 plans) sans
+    /// connexion ; connectée au nord, le plan nord devient un bord (`edge`) et
+    /// les faces internes apparaissent.
+    #[test]
+    fn multipart_vitre_seule_vs_connectee() {
+        data();
+        let pane = id("glass_pane");
+
+        // Seule : post (2 faces) + 4 plans d'un seul côté.
+        let alone = variant_entries(pane, default_state(pane));
+        assert_eq!(alone.len(), 5, "post + 4 plans");
+        assert_eq!(alone[0].model.boxes.len(), 1, "post de vitre");
+        let face_count =
+            |e: &VariantEntry| -> usize { e.model.boxes.iter().map(|b| b.faces.len()).sum() };
+        assert_eq!(face_count(&alone[0]), 2, "post : dessus/dessous seulement");
+        assert!(
+            alone[1..].iter().all(|e| face_count(e) == 1),
+            "plans : 1 face"
+        );
+
+        // Connectée au nord : le plan nord est remplacé par un bord à 5 faces.
+        let north = state_with(pane, &[("north", "true")]).unwrap();
+        let connected = variant_entries(pane, north);
+        assert_eq!(connected.len(), 5, "post + bord nord + 3 plans");
+        assert_eq!(
+            face_count(&connected[1]),
+            5,
+            "bord : bord + 2 panneaux + haut/bas"
+        );
+        // Le côté connecté garde la boîte 7..9 × 0..7 (du post vers le nord).
+        assert_eq!(connected[1].model.boxes[0].from, [7.0, 0.0, 0.0]);
+        assert_eq!(connected[1].model.boxes[0].to, [9.0, 16.0, 7.0]);
+
+        // Géométrie : la vitre connectée produit plus de faces (le bord a 5
+        // faces contre 1 pour le plan) que la vitre seule.
+        let alone_faces: usize = alone
+            .iter()
+            .map(|e| e.model.boxes.iter().map(|b| b.faces.len()).sum::<usize>())
+            .sum();
+        let connected_faces: usize = connected
+            .iter()
+            .map(|e| e.model.boxes.iter().map(|b| b.faces.len()).sum::<usize>())
+            .sum();
+        assert!(
+            connected_faces > alone_faces,
+            "vitre connectée : plus de faces ({connected_faces} vs {alone_faces})"
+        );
+        // Les deux passent bien par le chemin modèle (sommets émis).
+        assert!(!model_positions(default_state(pane)).is_empty());
+        // Vitre voisine d'une pierre : l'état virtuel émet le bord nord (z=0) ;
+        // voisine d'une plante, elle reste « seule » (aucun sommet à z=0).
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(8, 10, 8, default_state(pane));
+        chunk.set_state(
+            8,
+            10,
+            7,
+            default_state(crate::world::chunk::BLOCK_GRASS_PLANT),
+        );
+        let plant_pos = positions_in(&chunk, 8, 10, 8, default_state(pane));
+        assert!(
+            plant_pos.iter().all(|p| p[2] >= 7),
+            "plante au nord : pas de connexion"
+        );
+        chunk.set_state(8, 10, 7, default_state(crate::world::chunk::BLOCK_STONE));
+        let stone_pos = positions_in(&chunk, 8, 10, 8, default_state(pane));
+        assert!(
+            stone_pos.iter().any(|p| p[2] == 0),
+            "pierre au nord : bord à z=0"
+        );
+    }
+
+    // ── Connexions par voisinage (état virtuel `updateShape`) ───────────────
+
+    /// **Barrières** : droite (nord-sud), coin (nord-est), T et croix — les
+    /// connexions sont déduites des voisins (aucune propriété posée à la main).
+    #[test]
+    fn multipart_barriere_droite_coin_t_croix() {
+        data();
+        let fence = id("oak_fence");
+        let state = default_state(fence);
+
+        let build = |cells: &[(usize, usize)]| -> Chunk {
+            let mut chunk = Chunk::new(0, 0);
+            chunk.set_state(8, 10, 8, state);
+            for (x, z) in cells {
+                chunk.set_state(*x, 10, *z, state);
+            }
+            chunk
+        };
+        let has_bar = |pos: &[[i32; 3]], axis: usize, value: i32| {
+            pos.iter()
+                .any(|p| p[axis] == value && (12..=15).contains(&p[1]))
+        };
+
+        // Droite nord-sud : post + 2 côtés (z=0 et z=16).
+        let straight = build(&[(8, 7), (8, 9)]);
+        let vs = virtual_of(&straight, 8, 10, 8, state);
+        assert_eq!(
+            (property(vs, "north"), property(vs, "south")),
+            (Some("true"), Some("true"))
+        );
+        assert_eq!(
+            (property(vs, "east"), property(vs, "west")),
+            (Some("false"), Some("false"))
+        );
+        assert_eq!(variant_entries(fence, vs).len(), 3, "post + 2 côtés");
+        let pos = positions_in(&straight, 8, 10, 8, state);
+        assert!(has_bar(&pos, 2, 0), "droite : côté nord à z=0");
+        assert!(has_bar(&pos, 2, 16), "droite : côté sud à z=16");
+
+        // Coin nord-est : côtés nord et est.
+        let corner = build(&[(8, 7), (9, 8)]);
+        let vs = virtual_of(&corner, 8, 10, 8, state);
+        assert_eq!(
+            (property(vs, "north"), property(vs, "east")),
+            (Some("true"), Some("true"))
+        );
+        assert_eq!(
+            (property(vs, "south"), property(vs, "west")),
+            (Some("false"), Some("false"))
+        );
+        let pos = positions_in(&corner, 8, 10, 8, state);
+        assert!(has_bar(&pos, 2, 0) && has_bar(&pos, 0, 16), "coin nord-est");
+
+        // T nord-est-sud : post + 3 côtés.
+        let t = build(&[(8, 7), (9, 8), (8, 9)]);
+        let vs = virtual_of(&t, 8, 10, 8, state);
+        assert_eq!(variant_entries(fence, vs).len(), 4, "post + 3 côtés");
+        let pos = positions_in(&t, 8, 10, 8, state);
+        assert!(
+            has_bar(&pos, 2, 0) && has_bar(&pos, 0, 16) && has_bar(&pos, 2, 16),
+            "T"
+        );
+
+        // Croix : post + 4 côtés.
+        let cross = build(&[(8, 7), (9, 8), (8, 9), (7, 8)]);
+        let vs = virtual_of(&cross, 8, 10, 8, state);
+        for p in ["north", "east", "south", "west"] {
+            assert_eq!(property(vs, p), Some("true"), "croix : {p}");
+        }
+        assert_eq!(variant_entries(fence, vs).len(), 5, "post + 4 côtés");
+        let pos = positions_in(&cross, 8, 10, 8, state);
+        assert!(
+            has_bar(&pos, 2, 0)
+                && has_bar(&pos, 0, 16)
+                && has_bar(&pos, 2, 16)
+                && has_bar(&pos, 0, 0),
+            "croix : 4 côtés"
+        );
+    }
+
+    /// **Muret** : le bloc au-dessus décide `up` (poste) et la hauteur des
+    /// côtés (`low`/`tall`) ; le voisin latéral plein décide la connexion.
+    #[test]
+    fn multipart_muret_up_et_cotes_par_voisinage() {
+        data();
+        let wall = id("cobblestone_wall");
+        let state = default_state(wall);
+        let stone = default_state(crate::world::chunk::BLOCK_STONE);
+
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(8, 10, 8, state);
+        chunk.set_state(8, 10, 7, stone);
+
+        // Air au-dessus : côté bas + poste (connexion asymétrique).
+        let vs = virtual_of(&chunk, 8, 10, 8, state);
+        assert_eq!(property(vs, "north"), Some("low"));
+        assert_eq!(property(vs, "up"), Some("true"));
+        let pos = positions_in(&chunk, 8, 10, 8, state);
+        assert!(
+            pos.iter().any(|p| p[2] == 0 && p[1] == 14),
+            "côté bas à 14/16"
+        );
+
+        // Bloc plein au-dessus : côté haut, poste conservé.
+        chunk.set_state(8, 11, 8, stone);
+        let vs = virtual_of(&chunk, 8, 10, 8, state);
+        assert_eq!(property(vs, "north"), Some("tall"));
+        assert_eq!(property(vs, "up"), Some("true"));
+        let pos = positions_in(&chunk, 8, 10, 8, state);
+        assert!(
+            pos.iter().any(|p| p[2] == 0 && p[1] == 16),
+            "côté haut à 16/16"
+        );
+
+        // Segment droit nord-sud, air au-dessus : deux côtés bas, pas de poste
+        // (`shouldRaisePost` : côtés opposés symétriques).
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(8, 10, 8, state);
+        chunk.set_state(8, 10, 7, stone);
+        chunk.set_state(8, 10, 9, stone);
+        let vs = virtual_of(&chunk, 8, 10, 8, state);
+        assert_eq!(
+            (property(vs, "north"), property(vs, "south")),
+            (Some("low"), Some("low"))
+        );
+        assert_eq!(
+            property(vs, "up"),
+            Some("false"),
+            "segment droit : pas de poste"
+        );
+        let entries = variant_entries(wall, vs);
+        assert_eq!(entries.len(), 2, "deux côtés, aucun poste");
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.model.boxes.iter().any(|b| b.from == [4.0, 0.0, 4.0])),
+            "aucun poste central"
+        );
+    }
+
+    /// **Vitre / barreaux** : connexion déduite du voisinage — pierre,
+    /// barreaux et murets connectent ; air, plante et barrières non.
+    #[test]
+    fn multipart_vitre_et_barreaux_par_voisinage() {
+        data();
+        let pane = id("glass_pane");
+        let state = default_state(pane);
+
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(8, 10, 8, state);
+
+        // Air : poteau + 4 plans, aucun sommet à z=0.
+        let pos = positions_in(&chunk, 8, 10, 8, state);
+        assert!(pos.iter().all(|p| p[2] >= 7), "air : pas de connexion");
+        assert_eq!(
+            property(virtual_of(&chunk, 8, 10, 8, state), "north"),
+            Some("false")
+        );
+
+        // Plante : pas de connexion non plus.
+        chunk.set_state(
+            8,
+            10,
+            7,
+            default_state(crate::world::chunk::BLOCK_GRASS_PLANT),
+        );
+        assert_eq!(
+            property(virtual_of(&chunk, 8, 10, 8, state), "north"),
+            Some("false")
+        );
+        let pos = positions_in(&chunk, 8, 10, 8, state);
+        assert!(pos.iter().all(|p| p[2] >= 7), "plante : pas de connexion");
+
+        // Barreaux (`IronBarsBlock`) : connexion, bord jusqu'à z=0.
+        chunk.set_state(8, 10, 7, default_state(id("iron_bars")));
+        assert_eq!(
+            property(virtual_of(&chunk, 8, 10, 8, state), "north"),
+            Some("true")
+        );
+        let pos = positions_in(&chunk, 8, 10, 8, state);
+        assert!(pos.iter().any(|p| p[2] == 0), "barreaux : bord à z=0");
+
+        // Barrière : pas de connexion (ni tag WALLS ni `IronBarsBlock`).
+        chunk.set_state(8, 10, 7, default_state(id("oak_fence")));
+        assert_eq!(
+            property(virtual_of(&chunk, 8, 10, 8, state), "north"),
+            Some("false")
+        );
+
+        // Muret : connexion (tag WALLS).
+        chunk.set_state(8, 10, 7, default_state(id("cobblestone_wall")));
+        assert_eq!(
+            property(virtual_of(&chunk, 8, 10, 8, state), "north"),
+            Some("true")
+        );
+    }
+
+    // ── Portes, trappes, neige ──────────────────────────────────────────────
+
+    /// **Porte** (`oak_door`) : `half` choisit le modèle bas/haut, `open` le
+    /// modèle ouvert, `facing` la rotation de blockstate.
+    #[test]
+    fn variantes_porte_par_etat() {
+        data();
+        let door = id("oak_door");
+        let model_boxes = |state: u16| -> (usize, f32, f32) {
+            let e = variant_entries(door, state);
+            assert_eq!(e.len(), 1, "une seule variante par état de porte");
+            (e[0].model.boxes.len(), e[0].rot_x, e[0].rot_y)
+        };
+
+        let closed_lower = state_with(
+            door,
+            &[("half", "lower"), ("open", "false"), ("facing", "north")],
+        )
+        .unwrap();
+        let open_lower = state_with(
+            door,
+            &[("half", "lower"), ("open", "true"), ("facing", "north")],
+        )
+        .unwrap();
+        let closed_upper = state_with(
+            door,
+            &[("half", "upper"), ("open", "false"), ("facing", "north")],
+        )
+        .unwrap();
+
+        assert_eq!(model_boxes(closed_lower).0, 1, "porte : 1 boîte");
+        assert_eq!(model_boxes(closed_upper).0, 1);
+        // Modèles distincts entre bas/haut et ouvert/fermé.
+        let a = variant_entries(door, closed_lower)[0].model.clone();
+        let b = variant_entries(door, open_lower)[0].model.clone();
+        let c = variant_entries(door, closed_upper)[0].model.clone();
+        assert!(!Arc::ptr_eq(&a, &b), "ouvert ≠ fermé");
+        assert!(!Arc::ptr_eq(&a, &c), "bas ≠ haut");
+        // facing=north fermée : rotation Java y=270 (panneau au sud) ; facing=east : y=0.
+        assert_eq!(
+            (model_boxes(closed_lower).1, model_boxes(closed_lower).2),
+            (0.0, 270.0)
+        );
+        let east = state_with(
+            door,
+            &[("half", "lower"), ("open", "false"), ("facing", "east")],
+        )
+        .unwrap();
+        assert_eq!(model_boxes(east).2, 0.0);
+        // Ouverte au nord : pas de rotation (modèle ouvert déjà aligné).
+        assert_eq!(model_boxes(open_lower).2, 0.0);
+
+        // Géométrie : la porte fermée `facing=north` occupe le bord sud du bloc
+        // (modèle 0..3 tourné de 270° → z 13..16, conforme à la collision
+        // Prismarine de cet état) ; ouverte, elle bascule sur le bord ouest.
+        let closed_pos = model_positions(closed_lower);
+        assert!(
+            closed_pos.iter().all(|p| (13..=16).contains(&p[2])),
+            "fermée au nord : panneau z 13..16"
+        );
+        let open_pos = model_positions(open_lower);
+        assert!(
+            open_pos.iter().all(|p| (0..=3).contains(&p[0])),
+            "ouverte au nord : panneau x 0..3"
+        );
+    }
+
+    /// **Trappe** (`oak_trapdoor`) : `half=top/bottom` (modèle haut/bas) et
+    /// `open=true` (modèle ouvert + rotation selon `facing`).
+    #[test]
+    fn variantes_trappe_par_etat() {
+        data();
+        let trap = id("oak_trapdoor");
+        let bottom = state_with(
+            trap,
+            &[("half", "bottom"), ("open", "false"), ("facing", "north")],
+        )
+        .unwrap();
+        let top = state_with(
+            trap,
+            &[("half", "top"), ("open", "false"), ("facing", "north")],
+        )
+        .unwrap();
+        let open = state_with(
+            trap,
+            &[("half", "bottom"), ("open", "true"), ("facing", "north")],
+        )
+        .unwrap();
+        let open_east = state_with(
+            trap,
+            &[("half", "bottom"), ("open", "true"), ("facing", "east")],
+        )
+        .unwrap();
+
+        let model_of = |state: u16| variant_entries(trap, state)[0].model.clone();
+        assert!(
+            !Arc::ptr_eq(&model_of(bottom), &model_of(top)),
+            "haut ≠ bas"
+        );
+        assert!(
+            !Arc::ptr_eq(&model_of(bottom), &model_of(open)),
+            "ouvert ≠ fermé"
+        );
+        assert_eq!(variant_entries(trap, open_east)[0].rot_y, 90.0);
+
+        // Fermée basse : dalle pleine y 0..3 ; ouverte `facing=north` : panneau
+        // vertical z 13..16 (modèle `oak_trapdoor_open`, sans rotation).
+        let bottom_pos = model_positions(bottom);
+        assert!(
+            bottom_pos.iter().all(|p| (0..=3).contains(&p[1])),
+            "trappe basse : y 0..3"
+        );
+        let open_pos = model_positions(open);
+        assert!(
+            open_pos.iter().all(|p| (13..=16).contains(&p[2])),
+            "ouverte au nord : z 13..16"
+        );
+    }
+
+    /// **Neige** : `layers` 1..8 → hauteurs 2/16 … 16/16 (le dernier état est le
+    /// cube plein `snow_block`).
+    #[test]
+    fn variantes_neige_hauteurs_par_couche() {
+        data();
+        let snow = id("snow");
+        let mut heights = Vec::new();
+        for layers in 1..=8 {
+            let state = state_with(snow, &[("layers", &layers.to_string())]).unwrap();
+            let e = variant_entries(snow, state);
+            assert_eq!(e.len(), 1, "neige : une variante");
+            assert_eq!(e[0].model.boxes.len(), 1, "neige : une boîte");
+            let b = &e[0].model.boxes[0];
+            assert_eq!(b.from, [0.0, 0.0, 0.0]);
+            assert_eq!(b.to[0], 16.0);
+            assert_eq!(b.to[2], 16.0);
+            heights.push(b.to[1] / 16.0);
+        }
+        let expected: Vec<f32> = (1..=8).map(|l| l as f32 * 2.0 / 16.0).collect();
+        assert_eq!(heights, expected, "hauteurs 0.125 … 1.0");
+        assert_eq!(heights[0], 0.125);
+        assert_eq!(heights[7], 1.0);
+
+        // Géométrie : la couche 1 monte à 2/16, la couche 8 remplit le bloc.
+        let low = model_positions(state_with(snow, &[("layers", "1")]).unwrap());
+        assert!(
+            low.iter().all(|p| (0..=2).contains(&p[1])),
+            "couche 1 : 2/16"
+        );
+        let high = model_positions(state_with(snow, &[("layers", "8")]).unwrap());
+        assert!(high.iter().any(|p| p[1] == 16), "couche 8 : 16/16");
+    }
+
+    /// **Bout-en-bout dans un chunk** : le chemin modèle est bien choisi par le
+    /// registre (`is_non_cube`) pour les familles multipart et pour le cactus
+    /// (classé cube à tort à cause de sa boîte pleine interne).
+    #[test]
+    fn chunk_maillage_multipart_et_cactus() {
+        data();
+        crate::world::mesher::greedy::init_test_registry();
+
+        // Clôture connectée au nord (clôture voisine) : le côté part jusqu'à
+        // z=0 (local) en y 12..15 — connexion calculée par le voisinage.
+        let fence = id("oak_fence");
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(8, 10, 8, default_state(fence));
+        chunk.set_state(8, 10, 7, default_state(fence));
+        chunk.dirty = false;
+        let mesh = GreedyMesher::mesh_chunk(&chunk);
+        assert!(
+            !mesh.opaque_vertices.is_empty(),
+            "clôture : géométrie émise"
+        );
+        assert!(
+            mesh.opaque_vertices.iter().any(|v| {
+                let z = (v.world_position([0.0; 3])[2] * 16.0).round() as i32 - 8 * 16;
+                let y = (v.world_position([0.0; 3])[1] * 16.0).round() as i32 - 10 * 16;
+                z == 0 && (12..=15).contains(&y)
+            }),
+            "côté nord : barre jusqu'à z=0"
+        );
+
+        // Cactus : faces latérales **en retrait** de 1/16 (15/16 de large), et
+        // non au bord de la cellule comme un cube plein.
+        let cactus = crate::world::chunk::BLOCK_CACTUS;
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_state(8, 10, 8, default_state(cactus));
+        chunk.dirty = false;
+        let mesh = GreedyMesher::mesh_chunk(&chunk);
+        // Cactus = `RenderType.cutout` Vanilla (couche LOD 0).
+        assert!(
+            !mesh.cutout_vertices.is_empty(),
+            "cactus : géométrie cutout émise"
+        );
+        let east = Face::East as u8;
+        let xs: Vec<i32> = mesh
+            .cutout_vertices
+            .iter()
+            .filter(|v| v.face_id() == east)
+            .map(|v| (v.world_position([0.0; 3])[0] * 16.0).round() as i32 - 8 * 16)
+            .collect();
+        assert!(xs.contains(&15), "cactus : face est à 15/16");
+        assert!(
+            !xs.contains(&16),
+            "cactus : pas de face est au bord (cube plein)"
+        );
+        // Le cœur fournit le dessus/dessous (faces 4/5).
+        assert!(mesh
+            .cutout_vertices
+            .iter()
+            .any(|v| v.face_id() == Face::Up as u8));
+        assert!(mesh
+            .cutout_vertices
+            .iter()
+            .any(|v| v.face_id() == Face::Down as u8));
+    }
+
+    // ── Blocs à entité (géométrie de code, assets sans `elements`) ──────────
+
+    /// Maillage brut du chemin modèle pour un état : (sommets, indices).
+    fn model_mesh(state: u16) -> (Vec<GreedyVertex>, Vec<u32>) {
+        let chunk = Chunk::new(0, 0);
+        let nb = crate::world::world::NeighborBorders::default();
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb,
+            origin: [0.0; 3],
+        };
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let tints = ChunkBiomeTints::new(&chunk, None);
+        GreedyMesher::emit_model_block(&ctx, 8, 10, 8, state, &tints, &mut verts, &mut indices);
+        (verts, indices)
+    }
+
+    /// **Coffre** : visible (sommets > 0), 3 boîtes (bas + couvercle + loquet),
+    /// et le loquet suit `facing` (au sud sans rotation, au nord/est/ouest
+    /// après rotation de blockstate).
+    #[test]
+    fn coffre_visible_et_oriente_par_facing() {
+        data();
+        let chest = id("chest");
+        let state = |f: &str| state_with(chest, &[("facing", f)]).unwrap();
+
+        for f in ["north", "south", "west", "east"] {
+            let (v, i) = model_mesh(state(f));
+            assert_eq!(v.len(), 72, "coffre facing={f} : 3 boîtes × 6 faces");
+            assert_eq!(i.len(), 108, "coffre facing={f} : 18 quads");
+        }
+
+        // facing=south : loquet au sud (z local 15..16), bas 1..15.
+        let south = model_positions(state("south"));
+        assert!(south.iter().any(|p| p[2] == 16), "loquet au sud");
+        assert_eq!(
+            south.iter().map(|p| p[2]).min(),
+            Some(1),
+            "bas reculé de 1/16"
+        );
+        // facing=north : loquet au nord (z 0..1).
+        let north = model_positions(state("north"));
+        assert!(north.iter().any(|p| p[2] == 0), "loquet au nord");
+        assert_eq!(north.iter().map(|p| p[2]).max(), Some(15));
+        // facing=east / west : loquet à l'est / à l'ouest.
+        assert!(model_positions(state("east")).iter().any(|p| p[0] == 16));
+        assert!(model_positions(state("west")).iter().any(|p| p[0] == 0));
+        // Le coffre double (type=left/right) change la boîte (15 de large).
+        let left = state_with(chest, &[("facing", "south"), ("type", "left")]).unwrap();
+        let right = state_with(chest, &[("facing", "south"), ("type", "right")]).unwrap();
+        assert_eq!(model_mesh(left).0.len(), 72);
+        assert_eq!(model_mesh(right).0.len(), 72);
+        assert_ne!(model_positions(left), model_positions(right));
+        assert_ne!(model_positions(left), model_positions(state("south")));
+    }
+
+    /// **Lit** : tête et pied orientés — jambes distinctes, emprise identique,
+    /// et `facing=west` = `facing=south` tourné de +90° autour du bloc.
+    #[test]
+    fn lit_tete_pied_et_orientations() {
+        data();
+        let bed = id("red_bed");
+        let st = |part: &str, facing: &str| {
+            state_with(bed, &[("part", part), ("facing", facing)]).unwrap()
+        };
+
+        let head_s = model_positions(st("head", "south"));
+        let foot_s = model_positions(st("foot", "south"));
+        assert_eq!(model_mesh(st("head", "south")).0.len(), 72, "3 boîtes");
+        assert_eq!(model_mesh(st("foot", "south")).0.len(), 72, "3 boîtes");
+        assert_ne!(head_s, foot_s, "tête ≠ pied (jambes)");
+        // Jambes au sol, matelas entre 3 et 9 (16ièmes).
+        assert!(head_s.iter().any(|p| p[1] == 0), "jambe au sol");
+        assert!(
+            head_s.iter().all(|p| (0..=9).contains(&p[1])),
+            "rien au-dessus du matelas"
+        );
+        assert!(head_s.iter().any(|p| p[1] == 9), "dessus du matelas à 9/16");
+
+        // Rotations autour du centre (16ièmes locaux) : est = sud +90°
+        // (Ry : x' = z, z' = 16 - x), ouest = sud -90° (x' = 16 - z, z' = x),
+        // nord = sud 180°.
+        let rot_east = |p: [i32; 3]| [p[2], p[1], 16 - p[0]];
+        let rot_west = |p: [i32; 3]| [16 - p[2], p[1], p[0]];
+        let rot_180 = |p: [i32; 3]| [16 - p[0], p[1], 16 - p[2]];
+        let rotated = |src: &[[i32; 3]], f: &dyn Fn([i32; 3]) -> [i32; 3]| -> Vec<[i32; 3]> {
+            let mut v: Vec<[i32; 3]> = src.iter().map(|p| f(*p)).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        assert_eq!(
+            model_positions(st("head", "east")),
+            rotated(&head_s, &rot_east),
+            "est = sud tourné +90°"
+        );
+        assert_eq!(
+            model_positions(st("head", "west")),
+            rotated(&head_s, &rot_west),
+            "ouest = sud tourné -90°"
+        );
+        assert_eq!(
+            model_positions(st("head", "north")),
+            rotated(&head_s, &rot_180),
+            "nord = sud tourné 180°"
+        );
+        // Les 16 lits partagent la même géométrie par couleur.
+        let black = id("black_bed");
+        let black_head = state_with(black, &[("part", "head"), ("facing", "south")]).unwrap();
+        assert_eq!(
+            model_positions(black_head),
+            head_s,
+            "même géométrie, texture différente"
+        );
+    }
+
+    /// **Boîte de shulker** : base + couvercle (2 boîtes), orientée par
+    /// `facing` — le couvercle est du côté `facing` (`up` → dessus, `north` →
+    /// nord, `down` → dessous).
+    #[test]
+    fn shulker_oriente_par_facing() {
+        data();
+        let shulker = id("black_shulker_box");
+        let st = |f: &str| state_with(shulker, &[("facing", f)]).unwrap();
+
+        let (v, _) = model_mesh(st("up"));
+        assert_eq!(v.len(), 48, "base + couvercle");
+        let up = model_positions(st("up"));
+        assert!(up.iter().any(|p| p[1] == 0), "base au sol");
+        assert!(up.iter().any(|p| p[1] == 16), "couvercle au sommet");
+
+        // facing=north : couvercle au nord (z 0..12), base au sud (z 8..16).
+        let north = model_positions(st("north"));
+        assert_ne!(up, north, "orientation prise en compte");
+        assert!(north.iter().any(|p| p[2] == 0), "couvercle au nord");
+        assert!(north.iter().any(|p| p[2] == 16), "base au sud");
+        // facing=down : couvercle sous la base.
+        let down = model_positions(st("down"));
+        assert!(down.iter().any(|p| p[1] == 0), "couvercle en bas");
+        assert!(down.iter().any(|p| p[1] == 16), "base en haut");
+        // facing=east : couvercle à l'est.
+        assert!(model_positions(st("east")).iter().any(|p| p[0] == 16));
+    }
+
+    /// **Panneaux** : debout (planche + pied, rotation 0..15 × 22,5°) vs mural
+    /// (planche seule, contre la face `facing`) — géométries et compteurs
+    /// distincts.
+    #[test]
+    fn panneaux_debout_vs_mural() {
+        data();
+        let sign = id("oak_sign");
+        let wall = id("oak_wall_sign");
+        let standing = state_with(sign, &[("rotation", "0")]).unwrap();
+        let wall_north = state_with(wall, &[("facing", "north")]).unwrap();
+
+        assert_eq!(model_mesh(standing).0.len(), 48, "planche + pied");
+        assert_eq!(model_mesh(wall_north).0.len(), 24, "planche seule");
+        let p0 = model_positions(standing);
+        assert!(
+            p0.iter().any(|p| p[1] > 16),
+            "planche debout au-dessus du bloc"
+        );
+        assert!(p0.iter().any(|p| p[1] == 0), "pied au sol");
+        assert!(
+            p0.iter().any(|p| p[0] == 0) && p0.iter().any(|p| p[0] == 16),
+            "planche large en x (rotation 0)"
+        );
+        assert!(
+            p0.iter().all(|p| (7..=9).contains(&p[2])),
+            "planche fine en z"
+        );
+
+        // Mural `facing=north` : contre le bord sud, sous le plafond.
+        let pw = model_positions(wall_north);
+        assert!(
+            pw.iter().all(|p| (14..=16).contains(&p[2])),
+            "planche murale au sud"
+        );
+        assert!(
+            pw.iter().all(|p| (0..=13).contains(&p[1])),
+            "sous le plafond"
+        );
+        assert!(pw.iter().all(|p| p[0] >= 0 && p[0] <= 16));
+
+        // rotation 4 (90°) : planche large en z, fine en x.
+        let p4 = model_positions(state_with(sign, &[("rotation", "4")]).unwrap());
+        assert!(
+            p4.iter().any(|p| p[2] == 0) && p4.iter().any(|p| p[2] == 16),
+            "rotation 4 : large en z"
+        );
+        assert!(
+            p4.iter().all(|p| (7..=9).contains(&p[0])),
+            "rotation 4 : fine en x"
+        );
+        // Mural facing=east : contre le bord ouest.
+        let east = state_with(wall, &[("facing", "east")]).unwrap();
+        assert!(
+            model_positions(east)
+                .iter()
+                .all(|p| (0..=2).contains(&p[0])),
+            "mural à l'est : planche à l'ouest"
+        );
+    }
+
+    /// **Panneaux suspendus** : mural (planche + 4 chaînes) vs plafond
+    /// (`normalChains` non attaché, `vChains` attaché) — compteurs exacts.
+    #[test]
+    fn panneaux_suspendus_mural_et_plafond() {
+        data();
+        let wall = id("oak_wall_hanging_sign");
+        let ceil = id("oak_hanging_sign");
+        let wall_n = state_with(wall, &[("facing", "north")]).unwrap();
+        // 2 boîtes pleines (24×2) + 4 chaînes plates (2 faces × 4).
+        assert_eq!(
+            model_mesh(wall_n).0.len(),
+            80,
+            "planche + planchette + 4 chaînes"
+        );
+        let free = state_with(ceil, &[("attached", "false"), ("rotation", "0")]).unwrap();
+        assert_eq!(model_mesh(free).0.len(), 32, "4 chaînes plates");
+        let attached = state_with(ceil, &[("attached", "true"), ("rotation", "0")]).unwrap();
+        assert_eq!(model_mesh(attached).0.len(), 8, "chaînes en V");
+        assert_ne!(model_positions(free), model_positions(attached));
+        // Le mural est sous le plafond (au plus jusqu'en haut du bloc).
+        assert!(model_positions(wall_n).iter().all(|p| p[1] <= 16));
+    }
+
+    /// **Bannières** : debout (drapeau + barre + mât) vs murale (sans mât).
+    #[test]
+    fn bannieres_debout_vs_murale() {
+        data();
+        let banner = id("white_banner");
+        let wall = id("white_wall_banner");
+        let standing = state_with(banner, &[("rotation", "0")]).unwrap();
+        let wall_n = state_with(wall, &[("facing", "north")]).unwrap();
+        assert_eq!(model_mesh(standing).0.len(), 72, "drapeau + barre + mât");
+        assert_eq!(model_mesh(wall_n).0.len(), 48, "drapeau + barre");
+        assert_ne!(model_positions(standing), model_positions(wall_n));
+        // Murale : contre le bord sud, mât absent (rien au-dessus de y=16).
+        assert!(model_positions(wall_n).iter().all(|p| p[2] >= 14));
+        assert!(model_positions(wall_n).iter().all(|p| p[1] <= 16));
+    }
+
+    /// **Crânes / têtes** : sol (`rotation`) et mural (`facing`), modèles par
+    /// type (crâne mobile, humanoïde + chapeau, piglin + oreilles, dragon).
+    #[test]
+    fn cranes_sol_et_mural() {
+        data();
+        let skull = id("skeleton_skull");
+        let wall = id("skeleton_wall_skull");
+        // Sol rotation 0 : face texturée (région (8,8)-(16,16) de la texture,
+        // soit [2,4,4,8] en 16ièmes) au nord ; rotation 8 : au sud.
+        let r0 = state_with(skull, &[("rotation", "0")]).unwrap();
+        let r8 = state_with(skull, &[("rotation", "8")]).unwrap();
+        assert_eq!(model_mesh(r0).0.len(), 24);
+        let face_dir = |state: u16| -> u8 {
+            variant_entries(skull, state)[0].model.boxes[0]
+                .faces
+                .iter()
+                .find(|f| f.uv == [2.0, 4.0, 4.0, 8.0])
+                .map(|f| f.dir)
+                .expect("face texturée du crâne")
+        };
+        assert_eq!(face_dir(r0), Face::North as u8, "rotation 0 : face au nord");
+        assert_eq!(face_dir(r8), Face::South as u8, "rotation 8 : face au sud");
+        // Le crâne est cubique : la rotation ne change pas les positions.
+        assert_eq!(model_positions(r0), model_positions(r8));
+
+        // Mural facing=north : centré vers le mur sud (z local 8..16),
+        // surélevé de 0.25 (y local 4..12).
+        let wall_n = model_positions(state_with(wall, &[("facing", "north")]).unwrap());
+        assert!(wall_n.iter().any(|p| p[2] >= 12), "décalé vers le mur");
+        assert!(wall_n.iter().all(|p| p[1] >= 4), "surélevé (0.25)");
+        // facing=east : décalé vers le mur ouest (x local 0..8).
+        let wall_e = model_positions(state_with(wall, &[("facing", "east")]).unwrap());
+        assert!(
+            wall_e.iter().all(|p| p[0] <= 8),
+            "mural à l'est : vers l'ouest"
+        );
+        // Tête humanoïde : chapeau (2 boîtes) ; piglin : 6 boîtes ; dragon : 7.
+        let player = id("player_head");
+        assert_eq!(
+            model_mesh(default_state(player)).0.len(),
+            48,
+            "tête + chapeau"
+        );
+        let piglin = id("piglin_head");
+        assert_eq!(
+            model_mesh(default_state(piglin)).0.len(),
+            144,
+            "tête + oreilles"
+        );
+        let dragon = id("dragon_head");
+        assert_eq!(
+            model_mesh(default_state(dragon)).0.len(),
+            168,
+            "tête + mâchoire"
+        );
+    }
+
+    /// **Conduit** et **pot décoré** : visibles, compteurs exacts.
+    #[test]
+    fn conduit_et_pot_decore_visibles() {
+        data();
+        let conduit = id("conduit");
+        assert_eq!(
+            model_mesh(default_state(conduit)).0.len(),
+            24,
+            "coquille 6³"
+        );
+        let c = model_positions(default_state(conduit));
+        assert_eq!(c.iter().map(|p| p[0]).min(), Some(5));
+        assert_eq!(c.iter().map(|p| p[0]).max(), Some(11));
+
+        let pot = id("decorated_pot");
+        // col (2 cubes) + couvercle + fond (2 plans) + 4 faces d'un seul quad.
+        assert_eq!(
+            model_mesh(default_state(pot)).0.len(),
+            80,
+            "col + plans + faces"
+        );
+        let p = model_positions(default_state(pot));
+        assert!(p.iter().all(|v| (0..=16).contains(&v[0])));
+        assert!(p.iter().any(|v| v[1] == 16), "couvercle au sommet");
+    }
+
+    /// **Compteurs de sommets par état** des familles à entité : déterministes
+    /// et distincts quand l'état change (aucun maillage vide).
+    #[test]
+    fn compteurs_de_sommets_des_familles_a_entite() {
+        data();
+        let counts: Vec<(&str, u16, usize)> = vec![
+            ("chest", id("chest"), 72),
+            ("trapped_chest", id("trapped_chest"), 72),
+            ("ender_chest", id("ender_chest"), 72),
+            ("red_bed", id("red_bed"), 72),
+            ("shulker_box", id("shulker_box"), 48),
+            ("oak_sign", id("oak_sign"), 48),
+            ("oak_wall_sign", id("oak_wall_sign"), 24),
+            ("oak_hanging_sign", id("oak_hanging_sign"), 32),
+            ("oak_wall_hanging_sign", id("oak_wall_hanging_sign"), 80),
+            ("white_banner", id("white_banner"), 72),
+            ("white_wall_banner", id("white_wall_banner"), 48),
+            ("skeleton_skull", id("skeleton_skull"), 24),
+            ("skeleton_wall_skull", id("skeleton_wall_skull"), 24),
+            ("zombie_head", id("zombie_head"), 48),
+            ("player_head", id("player_head"), 48),
+            ("creeper_head", id("creeper_head"), 24),
+            ("dragon_head", id("dragon_head"), 168),
+            ("piglin_head", id("piglin_head"), 144),
+            ("conduit", id("conduit"), 24),
+            ("decorated_pot", id("decorated_pot"), 80),
+        ];
+        for (name, block, expected) in counts {
+            let state = default_state(block);
+            let (v, i) = model_mesh(state);
+            assert_eq!(v.len(), expected, "{name} : compteur de sommets");
+            assert_eq!(i.len() % 6, 0, "{name} : deux triangles par quad");
+            // Déterminisme : même état → même géométrie.
+            assert_eq!(model_mesh(state).0.len(), v.len(), "{name} : déterministe");
+        }
+        // Les 16 variantes de lits / 17 shulkers / 22 panneaux partagent les
+        // mêmes compteurs (texture seule).
+        for color in ["white", "orange", "black"] {
+            let bed = id(&format!("{color}_bed"));
+            assert_eq!(model_mesh(default_state(bed)).0.len(), 72, "lit {color}");
+        }
+    }
+}

@@ -1,0 +1,1227 @@
+// world/chunk.rs - Structure de Chunk Vanilla 16x384x16 avec palette compacte
+//
+// Le chunk stocke des **IDs d'états de blocs** (`u16`, cf. `world::block`) :
+// un état = un bloc + ses propriétés (`facing`, `half`, `axis`, `level`…).
+// Les IDs d'états Prismarine sont globaux et contigus (~24 000 en 1.20.1) et
+// tiennent dans un `u16` — le format de stockage est donc inchangé.
+// L'API `get_block`/`set_block` reste au niveau **bloc** (conversion via le
+// registre) pour ne rien casser chez les appelants existants.
+//
+// Mémoire par chunk :
+//   AVANT : Box<[u16; 16*384*16]> = 98 304 entrées * 2 octets = 192 Kio (196 608 octets)
+//           pour un tas de chunks typique (dizaines de chunks), c'était le poste dominant.
+//   APRÈS : stockage palette + indices bit-packés
+//           - indices   : 98 304 entrées * 1 octet = 96 Kio (1 octet par voxel)
+//           - palette   : 2 octets par valeur distincte présente (typiquement < 20 blocs
+//                         dans un chunk vanilla-like, soit < 40 octets)
+//           - HashMap<u16, u8> valeur -> index de palette (recherche O(1) au set_state)
+//           Soit ~96 Kio + palette par chunk : environ 50 % d'économie.
+//   FALLBACK : si un chunk dépasse 256 valeurs distinctes, bascule automatique
+//           (sans panic) vers des indices 16 bits (`indices16`), soit ~192 Kio
+//           comme avant. La palette reste alors partagée par tous les voxels.
+use crate::render::atlas::UvRect;
+use crate::world::block::{block_of_state, default_state, is_air_state};
+use std::collections::HashMap;
+use std::fmt;
+// Moteur de lumière (`world/light.rs`) : déclaré depuis `chunk.rs` (son
+// stockage) avec `#[path]`, pour ne pas toucher `world/mod.rs` (hors
+// périmètre) — chemin public : `crate::world::chunk::light`.
+#[path = "light.rs"]
+pub mod light;
+
+use self::light::{light_props_differ, FULL_SKY};
+
+/// Dimensions Vanilla d'un chunk
+pub const CHUNK_SIZE_X: usize = 16;
+pub const CHUNK_SIZE_Y: usize = 384; // 1.20.1: -64 à 319 = 384 blocs de hauteur
+pub const CHUNK_SIZE_Z: usize = 16;
+
+/// Nombre de voxels par chunk (98 304)
+const VOXEL_COUNT: usize = CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z;
+
+/// IDs officiels de blocs (Prismarine / minecraft-data = index de blocks.json)
+pub const BLOCK_AIR: u16 = 0;
+pub const BLOCK_STONE: u16 = 1;
+pub const BLOCK_GRASS_BLOCK: u16 = 8;
+pub const BLOCK_DIRT: u16 = 9;
+pub const BLOCK_COBBLESTONE: u16 = 12;
+pub const BLOCK_OAK_PLANKS: u16 = 13;
+pub const BLOCK_WATER: u16 = 32;
+pub const BLOCK_LAVA: u16 = 33;
+/// `minecraft:obsidian` (état unique).
+pub const BLOCK_OBSIDIAN: u16 = 170;
+pub const BLOCK_SAND: u16 = 34;
+pub const BLOCK_GOLD_ORE: u16 = 39;
+pub const BLOCK_IRON_ORE: u16 = 41;
+pub const BLOCK_COAL_ORE: u16 = 43;
+pub const BLOCK_OAK_LOG: u16 = 46;
+pub const BLOCK_OAK_LEAVES: u16 = 82;
+pub const BLOCK_GLASS: u16 = 94;
+pub const BLOCK_GRASS_PLANT: u16 = 123; // herbe haute (cross-model)
+pub const BLOCK_DANDELION: u16 = 147; // pissenlit
+pub const BLOCK_POPPY: u16 = 149; // coquelicot
+pub const BLOCK_TORCH: u16 = 171; // torche (sol)
+pub const BLOCK_WALL_TORCH: u16 = 172; // torche murale (facing)
+pub const BLOCK_OAK_STAIRS: u16 = 176;
+pub const BLOCK_DIAMOND_ORE: u16 = 179;
+pub const BLOCK_CRAFTING_TABLE: u16 = 182;
+pub const BLOCK_WHEAT: u16 = 183; // cultures (age 0..7, cross)
+pub const BLOCK_FURNACE: u16 = 185;
+/// `minecraft:smoker` et `minecraft:blast_furnace` (états `facing` + `lit`),
+/// variantes de fourneau (`SmokerBlock` / `BlastFurnaceBlock`).
+pub const BLOCK_SMOKER: u16 = 775;
+pub const BLOCK_BLAST_FURNACE: u16 = 776;
+pub const BLOCK_OAK_DOOR: u16 = 195; // porte (half/facing/open/hinge)
+pub const BLOCK_LADDER: u16 = 196; // échelle (facing)
+pub const BLOCK_OAK_PRESSURE_PLATE: u16 = 233;
+pub const BLOCK_STONE_BUTTON: u16 = 246;
+pub const BLOCK_LEVER: u16 = 230;
+pub const BLOCK_REDSTONE_ORE: u16 = 242;
+pub const BLOCK_SNOW: u16 = 247; // couche de neige (layers 1..8)
+pub const BLOCK_SNOW_BLOCK: u16 = 249;
+pub const BLOCK_CACTUS: u16 = 250;
+pub const BLOCK_SUGAR_CANE: u16 = 252;
+pub const BLOCK_OAK_FENCE: u16 = 254;
+pub const BLOCK_OAK_TRAPDOOR: u16 = 285;
+pub const BLOCK_CHAIN: u16 = 310;
+pub const BLOCK_GLASS_PANE: u16 = 311;
+pub const BLOCK_NETHER_BRICK_FENCE: u16 = 326;
+pub const BLOCK_COBBLESTONE_WALL: u16 = 353;
+pub const BLOCK_RED_BED: u16 = 117;
+pub const BLOCK_OAK_SLAB: u16 = 539;
+pub const BLOCK_LANTERN: u16 = 784;
+/// `minecraft:redstone_lamp` (état `lit`) — émission 15 allumée (Vanilla
+/// `litBlockEmission(15)`), 0 éteinte.
+pub const BLOCK_REDSTONE_LAMP: u16 = 339;
+
+/// Nom (technique) d'un bloc, depuis les données officielles.
+pub fn block_name(id: u16) -> &'static str {
+    crate::minecraft_data::block_name(id)
+}
+
+/// Blocs dont le **modèle JSON** doit être maillé explicitement alors que le
+/// registre les classe « cube » : leur modèle contient une boîte pleine (cœur
+/// 16³) **et** des boîtes plus petites qui font la forme réelle (cactus, large
+/// de 15/16). Le registre ne cherche que la boîte pleine ; sans cette table, le
+/// cactus serait rendu comme un cube plein.
+pub const MODEL_MESHED_CUBES: &[u16] = &[BLOCK_CACTUS];
+
+/// Le bloc a-t-il un modèle non-cubique (escalier, dalle, croix, clôture…) ?
+#[inline]
+pub fn is_non_cube(id: u16) -> bool {
+    crate::registry::has_model(id) || MODEL_MESHED_CUBES.contains(&id)
+}
+
+/// Le bloc est-il un cube plein (remplit toute la cellule) ?
+#[inline]
+pub fn is_full_cube(id: u16) -> bool {
+    crate::registry::is_full_cube(id)
+}
+
+/// Le bloc **occulte-t-il** les faces voisines (et l'AO) ? Les blocs maillés en
+/// modèle — cactus compris — ne sont pas pleins : ils n'occultent rien.
+#[inline]
+pub fn is_occluding(id: u16) -> bool {
+    crate::registry::is_opaque(id) && !MODEL_MESHED_CUBES.contains(&id)
+}
+
+/// Le bloc est-il en alpha-cutout (feuilles, croix, verre) ?
+#[inline]
+pub fn is_cutout(id: u16) -> bool {
+    crate::registry::is_cutout(id)
+}
+
+/// Le bloc est-il un modèle "croix" (herbe/fleur : modèle sans collision) ?
+#[inline]
+pub fn is_cross(id: u16) -> bool {
+    is_non_cube(id)
+        && crate::minecraft_data::collision_boxes(id)
+            .map(|b| b.is_empty())
+            .unwrap_or(false)
+}
+
+/// Face direction pour le greedy meshing
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    North, // -Z
+    South, // +Z
+    West,  // -X
+    East,  // +X
+    Down,  // -Y
+    Up,    // +Y
+}
+
+impl Face {
+    pub const ALL: [Face; 6] = [
+        Face::North,
+        Face::South,
+        Face::West,
+        Face::East,
+        Face::Down,
+        Face::Up,
+    ];
+
+    pub fn normal(&self) -> (i32, i32, i32) {
+        match self {
+            Face::North => (0, 0, -1),
+            Face::South => (0, 0, 1),
+            Face::West => (-1, 0, 0),
+            Face::East => (1, 0, 0),
+            Face::Down => (0, -1, 0),
+            Face::Up => (0, 1, 0),
+        }
+    }
+
+    /// Retourne les axes locaux (u, v) pour le mapping UV sur cette face
+    pub fn uv_axes(&self) -> ((i32, i32, i32), (i32, i32, i32)) {
+        match self {
+            Face::North => ((1, 0, 0), (0, 1, 0)),  // u=+X, v=+Y
+            Face::South => ((-1, 0, 0), (0, 1, 0)), // u=-X, v=+Y
+            Face::West => ((0, 0, 1), (0, 1, 0)),   // u=+Z, v=+Y
+            Face::East => ((0, 0, -1), (0, 1, 0)),  // u=-Z, v=+Y
+            Face::Down => ((1, 0, 0), (0, 0, -1)),  // u=+X, v=-Z
+            Face::Up => ((1, 0, 0), (0, 0, 1)),     // u=+X, v=+Z
+        }
+    }
+}
+
+/// Chunk de blocs 16x384x16 avec stockage compact (palette + indices 8 bits,
+/// fallback 16 bits au-delà de 256 valeurs distinctes).
+///
+/// Les valeurs stockées sont des **IDs d'états** (`world::block`) ; l'état
+/// d'air (`BLOCK_AIR` = 0) est toujours en index 0 de la palette.
+pub struct Chunk {
+    /// États présents dans le chunk ; l'index 0 est toujours l'état d'air
+    /// (`BLOCK_AIR` = 0 dans les données Prismarine), ce qui rend le
+    /// remplissage initial (indices à 0) trivial.
+    palette: Vec<u16>,
+    /// état -> index de palette (mode 8 bits, recherche O(1))
+    palette_index: HashMap<u16, u8>,
+    /// 1 octet par voxel : index dans `palette` (mode 8 bits, palette <= 256)
+    indices: Vec<u8>,
+    /// Fallback 16 bits, activé si la palette dépasse 256 valeurs distinctes
+    /// (les valeurs référencées restent des index dans `palette`).
+    indices16: Option<Vec<u16>>,
+    /// état -> index de palette (mode 16 bits)
+    palette_index16: HashMap<u16, u16>,
+
+    /// **Lumière** par voxel, 1 octet par bloc : `skylight << 4 | blocklight`
+    /// (deux nibbles comme Vanilla, cf. `world::light`). Indexé comme les
+    /// voxels (`(y*16 + z)*16 + x`). Non persistée (`saves.json` ne stocke que
+    /// les états) : elle est recalculée au chargement/chargement de chunk
+    /// (`World::flush_light`) et mise à jour à chaque édition.
+    light: Box<[u8]>,
+    /// Bit `sy` à 1 si la section 16³ contient au moins un bloc non-air.
+    /// Évite de scanner 98 304 voxels pour trouver les sections vides.
+    section_non_air: u32,
+    /// La lumière du chunk a-t-elle déjà été **calculée** (`flush_light`) ?
+    /// `false` = la valeur par défaut (`FULL_SKY`) n'est qu'un provisoire.
+    light_init: bool,
+    /// Une écriture hors moteur de lumière (`Chunk::set_state` direct :
+    /// worldgen, décoration, aplatissement superflat…) a changé les propriétés
+    /// de lumière : le chunk doit être **entièrement recalculé** au prochain
+    /// `World::flush_light`.
+    light_stale: bool,
+
+    /// Position du chunk en coordonnées de chunk (pas de blocs)
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+
+    /// Indique si le mesh doit être régénéré
+    pub dirty: bool,
+
+    /// Données Java **brutes** préservées lors d'un import Anvil (block
+    /// entities, ticks, heightmaps, biomes…). `None` pour un chunk natif.
+    pub java: Option<Box<crate::world::java_chunk::JavaChunkData>>,
+
+    /// Spawns d'entités de structures (sorcière/chat, illagers, shulkers,
+    /// gardiens…) produits avec ce chunk, en coordonnées monde moteur (`y`
+    /// local 0..384). Vidés par `World::collect_structure_spawns` à
+    /// l'insertion pour être instanciés par l'app.
+    pub structure_entity_spawns: Vec<((i32, i32, i32), &'static str)>,
+    /// Objets de structures (élytre des cités de l'End) à instancier.
+    pub structure_item_spawns: Vec<((i32, i32, i32), &'static str)>,
+    /// Entités de templates de structures (villageois, animaux, piglins…) et
+    /// wagonnets de butin, en coordonnées monde moteur (`y` local 0..384),
+    /// produites avec ce chunk ; vidées par `World::collect_structure_spawns`
+    /// pour être instanciées par l'app.
+    pub structure_template_entity_spawns:
+        Vec<crate::world::gen::structure::StructureEntitySpawn>,
+    /// Configurations de passerelles de l'End posées par `EndGatewayFeature`
+    /// pendant la décoration : `(origine Vanilla x/y/z, exit, exact)`. Le
+    /// `World` les adopte dans `World::end_gateways` après la décoration
+    /// (`end_gateway::adopt_pending_gateways`). Vide pour un chunk natif/Java
+    /// sans feature `end_gateway`.
+    pub pending_end_gateways: Vec<((i32, i32, i32), Option<(i32, i32, i32)>, bool)>,
+}
+
+impl Chunk {
+    pub fn new(chunk_x: i32, chunk_z: i32) -> Self {
+        // Tous les voxels sont de l'air : indices à 0, palette = [air]
+        let mut palette = Vec::with_capacity(32);
+        palette.push(BLOCK_AIR);
+        let mut palette_index = HashMap::with_capacity(32);
+        palette_index.insert(BLOCK_AIR, 0u8);
+        Self {
+            palette,
+            palette_index,
+            indices: vec![0u8; VOXEL_COUNT],
+            indices16: None,
+            palette_index16: HashMap::new(),
+            // Provisoire : plein ciel (un chunk non encore éclairé reste
+            // lisible plutôt que noir) ; `light_init = false` force le
+            // recalcul au premier `flush_light`.
+            light: vec![FULL_SKY; VOXEL_COUNT].into_boxed_slice(),
+            section_non_air: 0,
+            light_init: false,
+            light_stale: false,
+            chunk_x,
+            chunk_z,
+            dirty: true,
+            java: None,
+            structure_entity_spawns: Vec::new(),
+            structure_item_spawns: Vec::new(),
+            structure_template_entity_spawns: Vec::new(),
+            pending_end_gateways: Vec::new(),
+        }
+    }
+
+    /// Construit un chunk complet depuis un tableau d'**états** (index =
+    /// `(y*16 + z)*16 + x`, y moteur `0..383`).
+    ///
+    /// Utilisé par l'import Anvil (`world::java`) : la palette et les indices
+    /// sont construits en une passe, sans 98 304 appels à `set_state`.
+    /// L'état d'air est toujours à l'index 0 de la palette (invariant du
+    /// stockage) ; la lumière est initialisée à zéro et doit être importée
+    /// séparément (`set_light_all` + `mark_light_initialized`).
+    pub fn from_states(chunk_x: i32, chunk_z: i32, states: &[u16]) -> Self {
+        assert_eq!(
+            states.len(),
+            VOXEL_COUNT,
+            "Chunk::from_states : {} états au lieu de {VOXEL_COUNT}",
+            states.len()
+        );
+
+        let mut unique: HashMap<u16, u16> = HashMap::with_capacity(64);
+        let mut palette: Vec<u16> = Vec::with_capacity(64);
+        unique.insert(BLOCK_AIR, 0);
+        palette.push(BLOCK_AIR);
+        for &state in states {
+            if !unique.contains_key(&state) {
+                let idx = palette.len() as u16;
+                unique.insert(state, idx);
+                palette.push(state);
+            }
+        }
+
+        let use16 = palette.len() > u8::MAX as usize + 1;
+        let mut indices = if use16 {
+            Vec::new()
+        } else {
+            vec![0u8; VOXEL_COUNT]
+        };
+        let mut indices16 = if use16 {
+            Some(vec![0u16; VOXEL_COUNT])
+        } else {
+            None
+        };
+        for (i, &state) in states.iter().enumerate() {
+            let idx = unique[&state];
+            if let Some(v) = indices16.as_mut() {
+                v[i] = idx;
+            } else {
+                indices[i] = idx as u8;
+            }
+        }
+        let (palette_index, palette_index16) = if use16 {
+            (HashMap::new(), unique)
+        } else {
+            (
+                unique
+                    .into_iter()
+                    .map(|(state, idx)| (state, idx as u8))
+                    .collect(),
+                HashMap::new(),
+            )
+        };
+
+        let mut section_non_air = 0u32;
+        for (i, &state) in states.iter().enumerate() {
+            if crate::world::block::block_of_state(state) != 0 {
+                section_non_air |= 1u32 << (i / (16 * 16 * 16));
+            }
+        }
+        Self {
+            palette,
+            palette_index,
+            indices,
+            indices16,
+            palette_index16,
+            section_non_air,
+            light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
+            light_init: false,
+            light_stale: false,
+            chunk_x,
+            chunk_z,
+            dirty: true,
+            java: None,
+            structure_entity_spawns: Vec::new(),
+            structure_item_spawns: Vec::new(),
+            structure_template_entity_spawns: Vec::new(),
+            pending_end_gateways: Vec::new(),
+        }
+    }
+
+    /// Données Java brutes (si le chunk vient d'Anvil).
+    pub fn java_data(&self) -> Option<&crate::world::java_chunk::JavaChunkData> {
+        self.java.as_deref()
+    }
+
+    /// Attache les données brutes d'un chunk Java importé.
+    pub fn set_java_data(&mut self, data: crate::world::java_chunk::JavaChunkData) {
+        self.java = Some(Box::new(data));
+    }
+
+    /// Convertit coordonnées locales (0-15, 0-383, 0-15) en index linéaire
+    #[inline]
+    fn index(x: usize, y: usize, z: usize) -> usize {
+        (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x
+    }
+
+    /// Convertit index linéaire en coordonnées locales (inverse de `index`)
+    #[inline]
+    fn coords(index: usize) -> (usize, usize, usize) {
+        let x = index % CHUNK_SIZE_X;
+        let yz = index / CHUNK_SIZE_X;
+        let z = yz % CHUNK_SIZE_Z;
+        let y = yz / CHUNK_SIZE_Z;
+        (x, y, z)
+    }
+
+    /// Lecture d'un état de voxel par index linéaire (via la palette)
+    #[inline]
+    fn get_at(&self, i: usize) -> u16 {
+        match &self.indices16 {
+            Some(indices16) => self.palette[indices16[i] as usize],
+            None => self.palette[self.indices[i] as usize],
+        }
+    }
+
+    /// Écriture d'un état de voxel par index linéaire (gère palette et bascule 16 bits)
+    fn set_at(&mut self, i: usize, state: u16) {
+        if crate::world::block::block_of_state(state) != 0 {
+            self.section_non_air |= 1u32 << (i / (16 * 16 * 16));
+        }
+        if self.indices16.is_some() {
+            let idx = self.index16_or_insert(state);
+            self.indices16.as_mut().unwrap()[i] = idx;
+            return;
+        }
+
+        if let Some(&idx) = self.palette_index.get(&state) {
+            self.indices[i] = idx;
+        } else if self.palette.len() <= u8::MAX as usize {
+            // Nouvelle valeur : on l'ajoute à la palette (256 entrées max en 8 bits)
+            let idx = self.palette.len() as u8;
+            self.palette.push(state);
+            self.palette_index.insert(state, idx);
+            self.indices[i] = idx;
+        } else {
+            // Palette pleine : bascule automatique en 16 bits puis ré-écriture
+            self.expand_to_16bit();
+            self.set_at(i, state);
+        }
+    }
+
+    /// Index de palette d'un état en mode 16 bits, en l'insérant si besoin.
+    fn index16_or_insert(&mut self, state: u16) -> u16 {
+        if let Some(&idx) = self.palette_index16.get(&state) {
+            return idx;
+        }
+        // Une palette ne peut pas dépasser 65 536 valeurs distinctes (u16),
+        // donc cet index tient toujours dans un u16.
+        let idx = self.palette.len() as u16;
+        self.palette.push(state);
+        self.palette_index16.insert(state, idx);
+        idx
+    }
+
+    /// Bascule vers des indices 16 bits (> 256 valeurs distinctes).
+    /// Les valeurs existantes sont préservées à l'identique.
+    fn expand_to_16bit(&mut self) {
+        let indices16: Vec<u16> = self.indices.iter().map(|&idx| idx as u16).collect();
+        self.indices16 = Some(indices16);
+        self.palette_index16 = self
+            .palette
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| (value, i as u16))
+            .collect();
+        // Libère le stockage 8 bits devenu inutile
+        self.indices = Vec::new();
+        self.palette_index = HashMap::new();
+    }
+
+    /// Obtient l'**état** à une position locale (avec bounds checking).
+    /// Hors bornes → 0, l'état d'air (`BLOCK_AIR` dans les données Prismarine).
+    #[inline]
+    /// Une section verticale (16³) est-elle entièrement d'air ? Utilisé pour
+    /// ne pas allouer ni mailler les sections vides.
+    pub fn section_is_empty(&self, sy: usize) -> bool {
+        sy < 32 && self.section_non_air & (1u32 << sy) == 0
+    }
+
+    pub fn get_state(&self, x: usize, y: usize, z: usize) -> u16 {
+        if x >= CHUNK_SIZE_X || y >= CHUNK_SIZE_Y || z >= CHUNK_SIZE_Z {
+            return 0;
+        }
+        self.get_at(Self::index(x, y, z))
+    }
+
+    /// Définit l'**état** à une position locale.
+    /// Renvoie `true` si l'écriture a eu lieu (position dans les bornes).
+    ///
+    /// Si les **propriétés de lumière** de l'état changent (filtre ou
+    /// émission, cf. `world::light::light_props_differ`), le chunk est marqué
+    /// `light_stale` : l'appelant qui n'est pas le moteur de lumière (worldgen,
+    /// décoration, `Chunk::set_state` direct) déclenche ainsi un recalcul
+    /// complet au prochain `World::flush_light` ; le moteur, lui, fait une mise
+    /// à jour incrémentale et lève le drapeau.
+    #[inline]
+    pub fn set_state(&mut self, x: usize, y: usize, z: usize, state: u16) -> bool {
+        if x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z {
+            let i = Self::index(x, y, z);
+            let old = self.get_at(i);
+            if old != state {
+                self.set_at(i, state);
+                if light_props_differ(old, state) {
+                    self.light_stale = true;
+                }
+            }
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Obtient le **bloc** à une position locale (niveau bloc, bounds checking).
+    #[inline]
+    pub fn get_block(&self, x: usize, y: usize, z: usize) -> u16 {
+        if x >= CHUNK_SIZE_X || y >= CHUNK_SIZE_Y || z >= CHUNK_SIZE_Z {
+            return BLOCK_AIR;
+        }
+        block_of_state(self.get_at(Self::index(x, y, z)))
+    }
+
+    /// Définit le **bloc** à une position locale : écrit son état par défaut.
+    #[inline]
+    pub fn set_block(&mut self, x: usize, y: usize, z: usize, block_id: u16) {
+        self.set_state(x, y, z, default_state(block_id));
+    }
+
+    /// Obtient l'état en coordonnées monde
+    pub fn get_state_world(&self, wx: i32, wy: i32, wz: i32) -> u16 {
+        let lx = wx - self.chunk_x * CHUNK_SIZE_X as i32;
+        let lz = wz - self.chunk_z * CHUNK_SIZE_Z as i32;
+        if lx < 0
+            || lx >= CHUNK_SIZE_X as i32
+            || lz < 0
+            || lz >= CHUNK_SIZE_Z as i32
+            || wy < 0
+            || wy >= CHUNK_SIZE_Y as i32
+        {
+            return 0;
+        }
+        self.get_state(lx as usize, wy as usize, lz as usize)
+    }
+
+    /// Définit l'état en coordonnées monde
+    pub fn set_state_world(&mut self, wx: i32, wy: i32, wz: i32, state: u16) {
+        let lx = wx - self.chunk_x * CHUNK_SIZE_X as i32;
+        let lz = wz - self.chunk_z * CHUNK_SIZE_Z as i32;
+        if lx >= 0
+            && lx < CHUNK_SIZE_X as i32
+            && lz >= 0
+            && lz < CHUNK_SIZE_Z as i32
+            && wy >= 0
+            && wy < CHUNK_SIZE_Y as i32
+        {
+            self.set_state(lx as usize, wy as usize, lz as usize, state);
+        }
+    }
+
+    /// Obtient le bloc en coordonnées monde
+    pub fn get_block_world(&self, wx: i32, wy: i32, wz: i32) -> u16 {
+        let lx = wx - self.chunk_x * CHUNK_SIZE_X as i32;
+        let lz = wz - self.chunk_z * CHUNK_SIZE_Z as i32;
+        if lx < 0
+            || lx >= CHUNK_SIZE_X as i32
+            || lz < 0
+            || lz >= CHUNK_SIZE_Z as i32
+            || wy < 0
+            || wy >= CHUNK_SIZE_Y as i32
+        {
+            return BLOCK_AIR;
+        }
+        self.get_block(lx as usize, wy as usize, lz as usize)
+    }
+
+    /// Définit le bloc en coordonnées monde
+    pub fn set_block_world(&mut self, wx: i32, wy: i32, wz: i32, block_id: u16) {
+        let lx = wx - self.chunk_x * CHUNK_SIZE_X as i32;
+        let lz = wz - self.chunk_z * CHUNK_SIZE_Z as i32;
+        if lx >= 0
+            && lx < CHUNK_SIZE_X as i32
+            && lz >= 0
+            && lz < CHUNK_SIZE_Z as i32
+            && wy >= 0
+            && wy < CHUNK_SIZE_Y as i32
+        {
+            self.set_block(lx as usize, wy as usize, lz as usize, block_id);
+        }
+    }
+
+    // ─────────────────────────── Lumière ───────────────────────────
+    //
+    // Une valeur `u8` par voxel : `skylight << 4 | blocklight` (deux nibbles,
+    // comme les `DataLayer` Vanilla). Voir `world::light` pour le moteur.
+
+    /// Lumière packée à une position locale. Hors bornes : `FULL_SKY`
+    /// (au-dessus du monde) — même convention que le mesher.
+    #[inline]
+    pub fn get_light(&self, x: usize, y: usize, z: usize) -> u8 {
+        if x >= CHUNK_SIZE_X || y >= CHUNK_SIZE_Y || z >= CHUNK_SIZE_Z {
+            return FULL_SKY;
+        }
+        self.light[Self::index(x, y, z)]
+    }
+
+    /// Définit la lumière packée à une position locale (`false` hors bornes).
+    #[inline]
+    pub fn set_light(&mut self, x: usize, y: usize, z: usize, value: u8) -> bool {
+        if x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z {
+            self.light[Self::index(x, y, z)] = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Lumière packée par index linéaire (index = `(y*16 + z)*16 + x`).
+    #[inline]
+    pub fn light_at_index(&self, i: usize) -> u8 {
+        if i < VOXEL_COUNT {
+            self.light[i]
+        } else {
+            FULL_SKY
+        }
+    }
+
+    /// Écriture de la lumière par index linéaire.
+    #[inline]
+    pub fn set_light_at_index(&mut self, i: usize, value: u8) {
+        if i < VOXEL_COUNT {
+            self.light[i] = value;
+        }
+    }
+
+    /// Skylight (nibble haut) à une position locale.
+    #[inline]
+    pub fn sky_light(&self, x: usize, y: usize, z: usize) -> u8 {
+        self.get_light(x, y, z) >> 4
+    }
+
+    /// Blocklight (nibble bas) à une position locale.
+    #[inline]
+    pub fn block_light(&self, x: usize, y: usize, z: usize) -> u8 {
+        self.get_light(x, y, z) & 0x0F
+    }
+
+    /// La lumière du chunk a-t-elle été calculée au moins une fois ?
+    #[inline]
+    pub fn light_init(&self) -> bool {
+        self.light_init
+    }
+
+    /// Le chunk doit-il être entièrement recalculé (écriture hors moteur) ?
+    #[inline]
+    pub fn light_stale(&self) -> bool {
+        self.light_stale
+    }
+
+    /// Marque le chunk comme à recalculer (utilisé par le moteur de lumière
+    /// après une mise à jour incrémentale complète, ou par les appelants qui
+    /// écrivent des blocs hors `World`).
+    #[inline]
+    pub fn mark_light_stale(&mut self) {
+        self.light_stale = true;
+    }
+
+    /// Lève le drapeau `light_stale` (mise à jour incrémentale effectuée).
+    #[inline]
+    pub fn clear_light_stale(&mut self) {
+        self.light_stale = false;
+    }
+
+    /// Marque la lumière comme calculée (`World::flush_light`).
+    #[inline]
+    pub fn mark_light_initialized(&mut self) {
+        self.light_init = true;
+        self.light_stale = false;
+    }
+
+    /// Vue brute sur les 98 304 octets de lumière (moteur de lumière).
+    #[inline]
+    pub fn light_slice(&self) -> &[u8] {
+        &self.light
+    }
+
+    /// Remplace toute la lumière du chunk (recalcul complet).
+    pub fn set_light_all(&mut self, light: &[u8]) {
+        debug_assert_eq!(light.len(), VOXEL_COUNT);
+        self.light.copy_from_slice(&light[..VOXEL_COUNT]);
+    }
+
+    /// Remet la lumière à zéro (base d'un recalcul complet).
+    pub fn reset_light(&mut self) {
+        self.light.fill(0);
+    }
+
+    /// États de la palette (index de palette → état).
+    #[inline]
+    pub fn palette_states(&self) -> &[u16] {
+        &self.palette
+    }
+
+    /// Index de palette d'un voxel par index linéaire (chemin rapide du moteur
+    /// de lumière : les propriétés sont précalculées par palette).
+    #[inline]
+    pub fn palette_index_at(&self, i: usize) -> usize {
+        match &self.indices16 {
+            Some(indices16) => indices16[i] as usize,
+            None => self.indices[i] as usize,
+        }
+    }
+
+    /// Remplit le chunk avec un terrain basique Vanilla-like
+    pub fn generate_basic_terrain(&mut self) {
+        // Y=0 à Y=60 : Stone
+        // Y=61 à Y=63 : Dirt
+        // Y=64 : Grass Block
+        // Y>64 : Air
+
+        for x in 0..CHUNK_SIZE_X {
+            for z in 0..CHUNK_SIZE_Z {
+                for y in 0..=60 {
+                    self.set_block(x, y, z, BLOCK_STONE);
+                }
+                for y in 61..=63 {
+                    self.set_block(x, y, z, BLOCK_DIRT);
+                }
+                self.set_block(x, 64, z, BLOCK_GRASS_BLOCK);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Itère sur tous les blocs non-air avec callback (niveau **bloc** : les
+    /// états d'un même bloc sont fusionnés en son ID de bloc).
+    pub fn for_each_block<F>(&self, mut f: F)
+    where
+        F: FnMut(usize, usize, usize, u16),
+    {
+        for i in 0..VOXEL_COUNT {
+            let state = self.get_at(i);
+            if !is_air_state(state) {
+                let (x, y, z) = Self::coords(i);
+                f(x, y, z, block_of_state(state));
+            }
+        }
+    }
+
+    /// Lecture d'un **bloc** par index linéaire (index = (y*16 + z)*16 + x).
+    /// Remplace l'ancien accès direct `chunk.blocks[i]` ; renvoie l'air hors bornes.
+    #[inline]
+    pub fn block_at_index(&self, i: usize) -> u16 {
+        if i < VOXEL_COUNT {
+            block_of_state(self.get_at(i))
+        } else {
+            BLOCK_AIR
+        }
+    }
+
+    /// Lecture d'un **état** par index linéaire (index = (y*16 + z)*16 + x).
+    /// Renvoie l'état d'air (0) hors bornes.
+    #[inline]
+    pub fn state_at_index(&self, i: usize) -> u16 {
+        if i < VOXEL_COUNT {
+            self.get_at(i)
+        } else {
+            0
+        }
+    }
+
+    /// Nombre de blocs non-air du chunk (remplace l'ancien parcours de `blocks`).
+    pub fn non_air_count(&self) -> usize {
+        match &self.indices16 {
+            Some(indices16) => indices16
+                .iter()
+                .filter(|&&idx| !is_air_state(self.palette[idx as usize]))
+                .count(),
+            None => self
+                .indices
+                .iter()
+                .filter(|&&idx| !is_air_state(self.palette[idx as usize]))
+                .count(),
+        }
+    }
+
+    /// Le chunk contient-il au moins un **état** du bloc `block_id` ?
+    ///
+    /// Test O(palette) (≤ 256 entrées) : pré-filtre bon marché pour éviter un
+    /// parcours des 98 304 voxels (tick des cultures, recherches de blocs…).
+    #[inline]
+    pub fn contains_block(&self, block_id: u16) -> bool {
+        self.palette
+            .iter()
+            .any(|&state| block_of_state(state) == block_id)
+    }
+
+    /// Vérifie si un bloc est solide (possède une boîte de collision)
+    #[inline]
+    pub fn is_solid(block_id: u16) -> bool {
+        crate::minecraft_data::collision_boxes(block_id)
+            .map(|b| !b.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Vérifie si un bloc est transparent (eau, lave) → passe transparente
+    #[inline]
+    pub fn is_transparent(block_id: u16) -> bool {
+        crate::minecraft_data::is_fluid(block_id)
+    }
+
+    /// Vérifie si une face doit être rendue (voisin est air ou hors chunk).
+    ///
+    /// Comparaison au niveau **bloc** : deux états d'un même bloc s'occultent
+    /// mutuellement (pas encore de culling par état).
+    pub fn should_render_face(&self, x: usize, y: usize, z: usize, face: Face) -> bool {
+        let block_id = self.get_block(x, y, z);
+        if block_id == BLOCK_AIR {
+            return false;
+        }
+
+        let (dx, dy, dz) = face.normal();
+        let nx = x as i32 + dx;
+        let ny = y as i32 + dy;
+        let nz = z as i32 + dz;
+
+        // Hors limites du chunk = face visible (le chunk voisin gérera sa propre bordure)
+        if nx < 0
+            || nx >= CHUNK_SIZE_X as i32
+            || ny < 0
+            || ny >= CHUNK_SIZE_Y as i32
+            || nz < 0
+            || nz >= CHUNK_SIZE_Z as i32
+        {
+            return true;
+        }
+
+        let neighbor_id = self.get_block(nx as usize, ny as usize, nz as usize);
+
+        // Règle de culling :
+        //  - même bloc           → face cachée
+        //  - voisin opaque plein → face cachée (il l'occulte)
+        //  - sinon (air, eau, feuilles, croix, modèle) → face visible
+        if neighbor_id == block_id {
+            return false;
+        }
+        if is_occluding(neighbor_id) {
+            return false;
+        }
+        true
+    }
+
+    /// Nombre total de blocs dans le chunk
+    pub const fn block_count() -> usize {
+        CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z
+    }
+
+    /// Récupère les UVs d'atlas pour un bloc et une face
+    pub fn get_atlas_uvs(&self, block_id: u16, face_name: &str) -> UvRect {
+        // Mapping statique des UVs basé sur l'ordre dans l'atlas
+        // L'atlas est généré dans l'ordre: dirt, grass_top, grass_side, stone, water
+        // Grille 2x2 + 1: (0,0)=dirt, (16,0)=grass_top, (0,16)=grass_side, (16,16)=stone, (0,32)=water
+        let (atlas_x, atlas_y) = match (block_id, face_name) {
+            (1, _) => (0, 0),        // Dirt - toutes faces
+            (2, "top") => (16, 0),   // Grass top
+            (2, "side") => (0, 16),  // Grass side
+            (2, "bottom") => (0, 0), // Grass bottom = dirt
+            (3, _) => (16, 16),      // Stone - toutes faces
+            (4, _) => (0, 32),       // Water - toutes faces
+            _ => (0, 0),             // Fallback
+        };
+
+        UvRect::new(atlas_x, atlas_y, 32, 48)
+    }
+}
+
+impl fmt::Debug for Chunk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Chunk")
+            .field("position", &format!("({}, {})", self.chunk_x, self.chunk_z))
+            .field("non_air_blocks", &self.non_air_count())
+            .field("dirty", &self.dirty)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round-trip set_block/get_block sur les 98 304 voxels.
+    #[test]
+    fn palette_round_trip_all_voxels() {
+        let ids = [
+            BLOCK_STONE,
+            BLOCK_AIR,
+            BLOCK_DIRT,
+            BLOCK_GRASS_BLOCK,
+            BLOCK_WATER,
+        ];
+        let mut chunk = Chunk::new(0, 0);
+
+        for i in 0..Chunk::block_count() {
+            let (x, y, z) = Chunk::coords(i);
+            chunk.set_block(x, y, z, ids[i % ids.len()]);
+        }
+        for i in 0..Chunk::block_count() {
+            let (x, y, z) = Chunk::coords(i);
+            let expected = ids[i % ids.len()];
+            assert_eq!(chunk.get_block(x, y, z), expected, "get_block en {i}");
+            assert_eq!(chunk.block_at_index(i), expected, "block_at_index en {i}");
+        }
+
+        // Deuxième passe : tout en pierre, puis vérification complète
+        for i in 0..Chunk::block_count() {
+            let (x, y, z) = Chunk::coords(i);
+            chunk.set_block(x, y, z, BLOCK_STONE);
+        }
+        for i in 0..Chunk::block_count() {
+            let (x, y, z) = Chunk::coords(i);
+            assert_eq!(chunk.get_block(x, y, z), BLOCK_STONE);
+        }
+        assert_eq!(chunk.non_air_count(), Chunk::block_count());
+        assert!(
+            chunk.indices16.is_none(),
+            "5 valeurs distinctes doivent tenir en 8 bits"
+        );
+    }
+
+    /// La bascule > 256 valeurs distinctes préserve toutes les valeurs.
+    #[test]
+    fn palette_fallback_beyond_256_values() {
+        let mut chunk = Chunk::new(0, 0);
+        // La palette démarre avec l'air (index 0) : 255 valeurs ajoutées = 256 entrées,
+        // la 256e valeur distincte supplémentaire force la bascule 16 bits.
+        let max_8bit = 255u16;
+        for v in 1..=max_8bit {
+            let (x, y, z) = Chunk::coords(v as usize);
+            chunk.set_block(x, y, z, v);
+        }
+        assert!(
+            chunk.indices16.is_none(),
+            "256 entrées de palette = encore en 8 bits"
+        );
+
+        let trigger = max_8bit + 1;
+        let (x, y, z) = Chunk::coords(trigger as usize);
+        chunk.set_block(x, y, z, trigger);
+        assert!(
+            chunk.indices16.is_some(),
+            "257e valeur distincte = bascule 16 bits"
+        );
+        assert_eq!(chunk.palette.len(), 257);
+
+        // Toutes les valeurs écrites avant la bascule sont préservées
+        for v in 1..=trigger {
+            let (x, y, z) = Chunk::coords(v as usize);
+            assert_eq!(chunk.get_block(x, y, z), v);
+        }
+        assert_eq!(chunk.block_at_index(0), BLOCK_AIR);
+
+        // Le chunk reste pleinement fonctionnel après la bascule
+        let (x, y, z) = Chunk::coords(1000);
+        chunk.set_block(x, y, z, BLOCK_OAK_STAIRS);
+        assert_eq!(chunk.get_block(x, y, z), BLOCK_OAK_STAIRS);
+        chunk.set_block(x, y, z, BLOCK_AIR);
+        assert_eq!(chunk.get_block(x, y, z), BLOCK_AIR);
+        assert_eq!(chunk.non_air_count(), trigger as usize);
+
+        // Encore plus de valeurs distinctes : aucun panic
+        for v in (trigger + 1)..=(trigger + 500) {
+            let (x, y, z) = Chunk::coords(v as usize);
+            chunk.set_block(x, y, z, v);
+        }
+        // palette = air (index 0) + les 756 valeurs distinctes 1..=756
+        assert_eq!(chunk.palette.len(), 1 + 756);
+        let (x, y, z) = Chunk::coords(756);
+        assert_eq!(chunk.get_block(x, y, z), 756);
+    }
+
+    /// `from_states` construit palette + indices en une passe (import Anvil).
+    #[test]
+    fn from_states_builds_palette_and_16bit() {
+        let stone = default_state(BLOCK_STONE);
+        let mut states = vec![BLOCK_AIR; VOXEL_COUNT];
+        states[0] = stone;
+        states[1] = stone;
+        states[2] = default_state(BLOCK_DIRT);
+        let chunk = Chunk::from_states(2, 3, &states);
+        assert_eq!((chunk.chunk_x, chunk.chunk_z), (2, 3));
+        assert_eq!(chunk.palette[0], BLOCK_AIR);
+        assert_eq!(chunk.get_state(0, 0, 0), stone);
+        assert_eq!(chunk.get_state(1, 0, 0), stone);
+        assert_eq!(chunk.get_state(2, 0, 0), default_state(BLOCK_DIRT));
+        assert_eq!(chunk.get_state(3, 0, 0), BLOCK_AIR);
+        assert!(chunk.indices16.is_none());
+
+        // > 256 états distincts → bascule automatique en 16 bits.
+        let mut many = vec![BLOCK_AIR; VOXEL_COUNT];
+        for (i, slot) in many.iter_mut().take(300).enumerate() {
+            *slot = 1000 + i as u16;
+        }
+        let chunk = Chunk::from_states(0, 0, &many);
+        assert!(chunk.indices16.is_some());
+        let (x, y, z) = Chunk::coords(299);
+        assert_eq!(chunk.get_state(x, y, z), 1299);
+    }
+
+    /// La lumière importée est stockée telle quelle et marquée initialisée.
+    #[test]
+    fn imported_light_is_stored_and_marked_initialized() {
+        let mut chunk = Chunk::from_states(0, 0, &vec![BLOCK_AIR; VOXEL_COUNT]);
+        let mut light = vec![0u8; VOXEL_COUNT];
+        light[Chunk::index(1, 2, 3)] = (15 << 4) | 7;
+        chunk.set_light_all(&light);
+        chunk.mark_light_initialized();
+        assert_eq!(chunk.get_light(1, 2, 3), (15 << 4) | 7);
+        assert_eq!(chunk.sky_light(1, 2, 3), 15);
+        assert_eq!(chunk.block_light(1, 2, 3), 7);
+        assert!(chunk.light_init());
+        assert!(!chunk.light_stale());
+    }
+
+    /// Le drapeau `dirty` est posé par set_block et préservé sinon.
+    #[test]
+    fn dirty_flag_is_preserved_and_set() {
+        let mut chunk = Chunk::new(0, 0);
+        assert!(chunk.dirty, "un chunk neuf est sale");
+
+        chunk.dirty = false;
+        chunk.set_block(0, 0, 0, BLOCK_STONE);
+        assert!(chunk.dirty, "set_block doit salir le chunk");
+
+        chunk.dirty = false;
+        assert_eq!(chunk.get_block(0, 0, 0), BLOCK_STONE);
+        assert!(!chunk.dirty, "get_block ne doit pas salir le chunk");
+
+        chunk.dirty = false;
+        chunk.set_block(999, 0, 0, BLOCK_STONE); // hors bornes : ignoré
+        assert!(!chunk.dirty, "set_block hors bornes ne doit rien changer");
+        assert_eq!(chunk.get_block(999, 0, 0), BLOCK_AIR);
+
+        chunk.dirty = false;
+        chunk.generate_basic_terrain();
+        assert!(chunk.dirty, "generate_basic_terrain doit salir le chunk");
+    }
+
+    /// Les indices occupent au plus 1 octet par voxel (et bien ≤ l'ancien u16/voxel).
+    #[test]
+    fn packed_indices_use_one_byte_per_voxel() {
+        let mut chunk = Chunk::new(0, 0);
+        chunk.generate_basic_terrain();
+
+        assert!(
+            chunk.indices16.is_none(),
+            "le terrain basique tient en 8 bits"
+        );
+        assert_eq!(
+            chunk.indices.len(),
+            Chunk::block_count(),
+            "1 slot par voxel"
+        );
+
+        let packed_bytes = chunk.indices.len() * std::mem::size_of::<u8>();
+        let old_bytes = Chunk::block_count() * std::mem::size_of::<u16>();
+        assert!(packed_bytes <= Chunk::block_count(), "≤ 1 octet/voxel");
+        assert!(
+            packed_bytes * 2 <= old_bytes,
+            "au moins 2x plus compact que u16/voxel"
+        );
+    }
+
+    /// Palette : air en index 0, valeurs uniques, et index cohérents.
+    #[test]
+    fn palette_is_unique_and_air_is_index_zero() {
+        let mut chunk = Chunk::new(0, 0);
+        let values = [
+            BLOCK_STONE,
+            BLOCK_DIRT,
+            BLOCK_STONE,
+            BLOCK_AIR,
+            BLOCK_GRASS_BLOCK,
+        ];
+        for (i, id) in values.iter().copied().enumerate() {
+            let (x, y, z) = Chunk::coords(i);
+            chunk.set_block(x, y, z, id);
+        }
+
+        assert_eq!(chunk.palette[0], BLOCK_AIR);
+        let mut unique = chunk.palette.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            chunk.palette.len(),
+            "aucun doublon dans la palette"
+        );
+
+        if chunk.indices16.is_none() {
+            for (idx, &value) in chunk.palette.iter().enumerate() {
+                assert_eq!(chunk.palette_index.get(&value), Some(&(idx as u8)));
+            }
+        } else {
+            for (idx, &value) in chunk.palette.iter().enumerate() {
+                assert_eq!(chunk.palette_index16.get(&value), Some(&(idx as u16)));
+            }
+        }
+    }
+
+    /// `for_each_block` et `non_air_count` sont cohérents avec le contenu.
+    #[test]
+    fn for_each_block_matches_non_air_count() {
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_block(1, 2, 3, BLOCK_STONE);
+        chunk.set_block(15, 383, 15, BLOCK_GRASS_BLOCK);
+        chunk.set_block(0, 0, 0, BLOCK_WATER);
+
+        let mut seen = Vec::new();
+        chunk.for_each_block(|x, y, z, id| seen.push((x, y, z, id)));
+        seen.sort_unstable();
+
+        assert_eq!(
+            seen,
+            vec![
+                (0, 0, 0, BLOCK_WATER),
+                (1, 2, 3, BLOCK_STONE),
+                (15, 383, 15, BLOCK_GRASS_BLOCK)
+            ]
+        );
+        assert_eq!(chunk.non_air_count(), 3);
+
+        let debug = format!("{:?}", chunk);
+        assert!(debug.contains("non_air_blocks"));
+        assert!(debug.contains("3"));
+    }
+
+    /// Round-trip **état** sur les 98 304 voxels : `get_state`/`state_at_index`
+    /// rendent l'état écrit, `get_block` rend son bloc.
+    #[test]
+    fn state_round_trip_all_voxels() {
+        // États réels Prismarine : air, eau level=0, bûche axis=y, escalier
+        // par défaut, dalle par défaut, dernier état des données.
+        let states = [0u16, 80, 131, 2885, 11024, 24134];
+        let mut chunk = Chunk::new(0, 0);
+
+        for i in 0..Chunk::block_count() {
+            let (x, y, z) = Chunk::coords(i);
+            assert!(chunk.set_state(x, y, z, states[i % states.len()]));
+        }
+        for i in 0..Chunk::block_count() {
+            let (x, y, z) = Chunk::coords(i);
+            let expected = states[i % states.len()];
+            assert_eq!(chunk.get_state(x, y, z), expected, "get_state en {i}");
+            assert_eq!(chunk.state_at_index(i), expected, "state_at_index en {i}");
+            assert_eq!(
+                chunk.get_block(x, y, z),
+                block_of_state(expected),
+                "get_block en {i}"
+            );
+            assert_eq!(chunk.block_at_index(i), block_of_state(expected));
+        }
+        assert!(
+            chunk.indices16.is_none(),
+            "6 états distincts tiennent en 8 bits"
+        );
+
+        // Hors bornes : état d'air, écriture refusée, dirty inchangé.
+        chunk.dirty = false;
+        assert_eq!(chunk.get_state(999, 0, 0), 0);
+        assert_eq!(chunk.state_at_index(Chunk::block_count()), 0);
+        assert!(!chunk.set_state(999, 0, 0, 2885));
+        assert!(!chunk.dirty, "set_state hors bornes ne doit rien changer");
+    }
+
+    /// `set_block` écrit l'état **par défaut** du bloc et `get_block` le relit.
+    #[test]
+    fn set_block_stores_default_state() {
+        let mut chunk = Chunk::new(0, 0);
+        chunk.set_block(1, 2, 3, BLOCK_OAK_STAIRS);
+        assert_eq!(chunk.get_state(1, 2, 3), default_state(BLOCK_OAK_STAIRS));
+        assert_eq!(chunk.get_block(1, 2, 3), BLOCK_OAK_STAIRS);
+
+        // Écraser par un état explicite puis revenir au bloc : l'état par
+        // défaut est réécrit.
+        let other = default_state(BLOCK_STONE);
+        chunk.set_state(1, 2, 3, other);
+        assert_eq!(chunk.get_state(1, 2, 3), other);
+        assert_eq!(chunk.get_block(1, 2, 3), BLOCK_STONE);
+        chunk.set_block(1, 2, 3, BLOCK_OAK_STAIRS);
+        assert_eq!(chunk.get_state(1, 2, 3), default_state(BLOCK_OAK_STAIRS));
+    }
+
+    /// La bascule > 256 **états** distincts préserve tous les états (le format
+    /// 16 bits est inchangé).
+    #[test]
+    fn state_fallback_beyond_256_values() {
+        let mut chunk = Chunk::new(0, 0);
+        for v in 1..=255u16 {
+            let (x, y, z) = Chunk::coords(v as usize);
+            chunk.set_state(x, y, z, v);
+        }
+        assert!(
+            chunk.indices16.is_none(),
+            "256 entrées de palette = encore en 8 bits"
+        );
+
+        let trigger = 256u16;
+        let (x, y, z) = Chunk::coords(trigger as usize);
+        chunk.set_state(x, y, z, trigger);
+        assert!(
+            chunk.indices16.is_some(),
+            "257e état distinct = bascule 16 bits"
+        );
+        assert_eq!(chunk.palette.len(), 257);
+
+        for v in 1..=trigger {
+            let (x, y, z) = Chunk::coords(v as usize);
+            assert_eq!(chunk.get_state(x, y, z), v);
+            assert_eq!(chunk.state_at_index(v as usize), v);
+        }
+        assert_eq!(chunk.state_at_index(0), 0);
+
+        // Encore plus d'états distincts : aucun panic, tout est préservé.
+        for v in (trigger + 1)..=756u16 {
+            let (x, y, z) = Chunk::coords(v as usize);
+            chunk.set_state(x, y, z, v);
+        }
+        assert_eq!(chunk.palette.len(), 1 + 756);
+        let (x, y, z) = Chunk::coords(756);
+        assert_eq!(chunk.get_state(x, y, z), 756);
+        assert_eq!(chunk.get_block(x, y, z), block_of_state(756));
+        assert_eq!(chunk.non_air_count(), 756);
+    }
+}

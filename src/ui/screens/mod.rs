@@ -1,0 +1,24 @@
+// ui/screens/mod.rs (un fichier par ecran)
+pub mod advancements;
+pub mod alert;
+pub mod command_block;
+pub mod create_world;
+pub mod credits;
+pub mod edit_world;
+pub mod flat_world;
+pub mod game_rules;
+pub mod jigsaw;
+pub mod keybinds;
+pub mod lectern;
+pub mod multiplayer;
+pub mod onboarding;
+pub mod options;
+pub mod packs;
+pub mod popup;
+pub mod select_world;
+pub mod sharetolan;
+pub mod single_biome;
+pub mod spectator;
+pub mod structure;
+pub mod telemetry;
+pub mod title;

@@ -1,0 +1,3805 @@
+// render/particles.rs - Fondation pure du système de particules (Vanilla 1.20.1).
+//
+// Ce module ne touche ni wgpu ni l'UI : il ne fait que simuler des particules
+// et produire des `ParticleRenderData` prêtes pour un futur pass GPU. Il est
+// volontairement déterministe (RNG xorshift32 ensemencé) afin que les tests et
+// les replays soient reproductibles.
+//
+// Références Java (client 1.20.1, décompilé) :
+// - `net.minecraft.client.particle.ParticleEngine` : registre des types,
+//   `createParticle`, limite et tick global ;
+// - `net.minecraft.client.particle.Particle` : champs `x/y/z`, `xd/yd/zd`,
+//   `age`, `lifetime`, `gravity`, `rCol/gCol/bCol/alpha`, `quadSize` ;
+// - `net.minecraft.client.particle.TextureSheetParticle` : quad texturé,
+//   taille `0.1` par défaut, fondu (`alpha`) en fin de vie ;
+// - `net.minecraft.client.particle.TerrainParticle` (casse/dust de bloc),
+//   `CritParticle`, `ExplodeParticle`, `HugeExplosionParticle`,
+//   `SplashParticle`, `BubbleParticle`, `SmokeParticle`, `LargeSmokeParticle`,
+//   `FlameParticle`, `LavaParticle`, `PortalParticle`, `NoteParticle`,
+//   `HeartParticle`, `HappyVillagerParticle`, `AngryVillagerParticle`,
+//   `EnchantmentTableParticle`, `DripParticle`, `RainParticle`,
+//   `SnowflakeParticle`, `AshParticle`, `SoulParticle`, `GlowParticle`,
+//   `CampfireSmokeParticle`, `WaxOnParticle`, `WaxOffParticle`,
+//   `SculkSoulParticle`, `ElectricSparkParticle`, `TotemParticle`,
+//   `DragonBreathParticle`, `AttackSweepParticle`, `DustParticle`,
+//   `BreakingItemParticle` (`ParticleTypes.ITEM`).
+//
+// Les intervalles de durée/taille et les constantes `gravity`/`friction`
+// ci-dessous sont dérivés des constructeurs Java (formules `random.nextFloat()`
+// bornées), pas inventés : par exemple `8 / (r·0.8 + 0.2)` donne [8, 40]
+// ticks, `quadSize = 0.1·(r·0.5 + 0.5)·2` donne [0.1, 0.2] (demi-largeur).
+// Le quad Rust allant de -0.5 à +0.5, `Particle.size` stocke la **largeur
+// totale** (`2 × quadSize`), d'où des plages deux fois plus grandes.
+//
+// Écarts assumés par rapport à Vanilla :
+// - pas de collision avec les blocs ni de `move()` complet : intégration
+//   balistique (gravité + friction par type). Les types à trajectoire
+//   paramétrique (`PortalParticle`, `EnchantmentTableParticle`) utilisent
+//   l'intégration balistique au lieu de leur formule ; la traînée
+//   supplémentaire de `SnowflakeParticle` (`×0.95`/`×0.9`) et le
+//   assombrissement de `CritParticle` (`gCol ×0.96`, `bCol ×0.9`) ne sont pas
+//   simulés ;
+// - les particules ne sont pas éclairées par la lumière du monde (pas de
+//   `getLightColor`, ni émissivité `Flame`/`Lava`/`Glow`) ;
+// - la casse de bloc échantillonne bien la texture du bloc (`TerrainParticle`,
+//   cellule 4×4), via l'atlas dynamique et son second bind group ; la teinte
+//   biome de l'herbe/des feuilles n'est pas appliquée (0.6 de Vanilla) ;
+// - `BlockDust` n'a pas d'état de bloc (`BlockParticleOption`) ;
+// - l'émetteur `ExplosionEmitter` (`HugeExplosionSeedParticle`, NoRender) ne
+//   génère pas ses particules filles : il n'est simplement pas rendu ;
+// - l'animation des sprites utilise la fraction d'âge (`age/lifetime`), alors
+//   que Vanilla indexe les frames via `SpriteSet.get(age, lifetime)` ;
+// - le nombre de particules est plafonné (`MAX_PARTICLES`, identique à
+//   `ParticleEngine.MAX_PARTICLES_PER_LAYER`).
+
+use cgmath::Vector3;
+
+use crate::minecraft_data::{FireworkExplosion, FireworkShape, Fireworks};
+
+/// Plafond dur du système (particules vivantes). Identique à
+/// `ParticleEngine.MAX_PARTICLES_PER_LAYER` (1.20.1).
+pub const MAX_PARTICLES: usize = 16_384;
+
+/// Plafond par appel de `spawn` (limite moteur, pas Vanilla : Vanilla n'a pas
+/// de plafond par appel). Quatre appels saturent déjà `MAX_PARTICLES`.
+pub const MAX_SPAWN_PER_CALL: usize = 4_096;
+
+/// Nombre maximal de ticks simulés par appel de `tick` (borne moteur du pire
+/// cas, sans équivalent Vanilla).
+const MAX_TICK_STEP: u32 = 1_000;
+
+/// Traînée par défaut (`Particle.friction = 0.98F`).
+const DEFAULT_FRICTION: f32 = 0.98;
+
+/// Accélération verticale Vanilla par unité de gravité (`Particle.tick` :
+/// `yd -= 0.04 * gravity`). Les classes qui appliquent `gravity` directement
+/// (`WaterDropParticle`, `SplashParticle`, `DripParticle`) stockent une
+/// gravité équivalente (`accélération / 0.04`).
+const GRAVITY_PER_TICK: f32 = 0.04;
+
+/// Types de particules courantes de Vanilla 1.20.1.
+///
+/// `BlockBreak` porte l'id moteur du bloc (0..1002) pour dériver sa teinte ;
+/// les autres variantes n'ont pas besoin de contexte de bloc. `BlockDust`
+/// correspond à `TerrainParticle` sans état de bloc (teinte neutre) ; il sera
+/// enrichi en `BlockParticleOption` quand le contexte bloc sera disponible.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ParticleKind {
+    /// Casse de bloc : `TerrainParticle` (`LevelRenderer.addDestroyBlockEffect`).
+    /// `u`/`v` sélectionnent une cellule 4×4 de la texture du bloc
+    /// (`TerrainParticle.getU0/getU1`, `uo/vo = random.nextFloat() * 3`).
+    BlockBreak { block_id: u16, u: u8, v: u8 },
+    /// Poussière de bloc : `TerrainParticle`, teinte neutre.
+    BlockDust,
+    /// Coup critique : `CritParticle`.
+    CriticalHit,
+    /// Explosion normale : `ExplodeParticle`.
+    Explosion,
+    /// Émetteur de grosse explosion : `HugeExplosionParticle`.
+    ExplosionEmitter,
+    /// Éclaboussure d'eau : `SplashParticle`.
+    Splash,
+    /// Bulle d'eau : `BubbleParticle`.
+    Bubble,
+    /// Fumée : `SmokeParticle`.
+    Smoke,
+    /// Grosse fumée : `LargeSmokeParticle`.
+    LargeSmoke,
+    /// Flamme : `FlameParticle`.
+    Flame,
+    /// Lave : `LavaParticle`.
+    Lava,
+    /// Portail du Nether : `PortalParticle`.
+    Portal,
+    /// Note de jukebox : `NoteParticle` (couleur aléatoire par note).
+    Note,
+    /// Cœur : `HeartParticle`.
+    Heart,
+    /// Villageois heureux : `HappyVillagerParticle`.
+    HappyVillager,
+    /// Composteur rempli : `SuspendedTownParticle.ComposterFillProvider`
+    /// (`ParticleTypes.COMPOSTER`, sprite `glint`, durée 3..7 ticks).
+    Composter,
+    /// Villageois en colère : `AngryVillagerParticle`.
+    AngryVillager,
+    /// Table d'enchantement : `EnchantmentTableParticle`.
+    Enchantment,
+    /// Goutte d'eau qui tombe : `DripParticle.DrippingWaterHangParticle`.
+    DrippingWater,
+    /// Pluie : `RainParticle`.
+    Rain,
+    /// Flocon : `SnowflakeParticle`.
+    Snowflake,
+    /// Cendre : `AshParticle`.
+    Ash,
+    /// Âme (sable des âmes, feu d'âme) : `SoulParticle`.
+    Soul,
+    /// Lichen lumineux : `GlowParticle`.
+    Glow,
+    /// Fumée de feu de camp : `CampfireSmokeParticle`.
+    CampfireSmoke,
+    /// Cire appliquée : `WaxOnParticle`.
+    WaxOn,
+    /// Cire retirée : `WaxOffParticle`.
+    WaxOff,
+    /// Âme sculk : `SculkSoulParticle`.
+    SculkSoul,
+    /// Signal de vibration : `VibrationSignalParticle` (trajet vers le
+    /// capteur, durée = temps d'arrivée).
+    Vibration,
+    /// Hurlement sculk : `ShriekParticle` (`ParticleTypes.SHRIEK`, 10 émissions
+    /// différées côté Vanilla ; ici toutes créées au même tick).
+    Shriek,
+    /// Électricité (paratonnerre) : `ElectricSparkParticle`.
+    ElectricSpark,
+    /// Totem d'immortalité : `TotemParticle`.
+    Totem,
+    /// Souffle de dragon : `DragonBreathParticle`.
+    DragonBreath,
+    /// Effet d'entité : `ParticleTypes.ENTITY_EFFECT` (`SpellParticle.MobProvider`,
+    /// `EntityEffect`/nuage de potion) — teinté par la couleur passée au spawn.
+    EntityEffect,
+    /// Indicateur de dégâts : `CritParticle.DamageIndicatorProvider`
+    /// (`textures/particle/damage`).
+    DamageIndicator,
+    /// Grosse explosion : `HugeExplosionParticle` (`ParticleTypes.EXPLOSION`
+    /// dans `ParticleEngine`, et enfant de `HugeExplosionSeedParticle`).
+    HugeExplosion,
+    /// Flamme d'âme : `FlameParticle` avec le sprite `soul_fire_flame`
+    /// (`ParticleTypes.SOUL_FIRE_FLAME`, torches d'âme).
+    SoulFlame,
+    /// Petite flamme : `FlameParticle.SmallFlameProvider` (`scale(0.5)`,
+    /// bougies).
+    SmallFlame,
+    /// Fumée de feu de camp « signal » : `CampfireSmokeParticle.SignalProvider`
+    /// (`lifetime = nextInt(50) + 280`, alpha 0.95).
+    CampfireSignalSmoke,
+    /// Attaque circulaire à l'épée : `AttackSweepParticle`
+    /// (`ParticleTypes.SWEEP_ATTACK`, 8 frames `sweep_0..7`).
+    SweepAttack,
+    /// Poussière colorée : `DustParticle` (`DustParticleOptions`, couleur
+    /// packed `0xRRGGBB`, torche de redstone `REDSTONE = (1, 0, 0)`).
+    Dust { rgb: u32 },
+    /// Éclat d'item : `BreakingItemParticle` (`ParticleTypes.ITEM`,
+    /// `ItemParticleOption`). `u`/`v` sélectionnent une cellule 4×4 de
+    /// l'icône (`getU0/getU1` : `uo/4..(uo+1)/4`).
+    Item { item_id: u16, u: u8, v: u8 },
+    /// Étincelle de feu d'artifice : `FireworkParticles.SparkParticle`
+    /// (`ParticleTypes.FIREWORK`, sprites `spark_0..7`). `trail` et `flicker`
+    /// viennent du NBT `Explosions` ; `fade` est la couleur `FadeColors`.
+    Firework {
+        trail: bool,
+        flicker: bool,
+        fade: Option<u32>,
+    },
+    /// Éclair d'explosion : `FireworkParticles.OverlayParticle`
+    /// (`ParticleTypes.FLASH`, sprite `flash`, durée 4).
+    FireworkFlash,
+}
+
+/// Courbe de taille d'un type (`getQuadSize`, 1.20.1).
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum SizeCurve {
+    /// `quadSize` constant.
+    Constant,
+    /// `quadSize · (1 - k·t²)` (`FlameParticle` k=0.5, `LavaParticle` k=1).
+    Shrink(f32),
+    /// `quadSize · clamp(t · 32, 0, 1)` (`BaseAshSmokeParticle`,
+    /// `CritParticle`, `NoteParticle`, `HeartParticle`, `DragonBreathParticle`).
+    Grow32,
+    /// `quadSize · (1 - (1 - (1 - t)²))` (`PortalParticle`).
+    Portal,
+}
+
+impl SizeCurve {
+    fn scale(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            SizeCurve::Constant => 1.0,
+            SizeCurve::Shrink(k) => 1.0 - k * t * t,
+            SizeCurve::Grow32 => (t * 32.0).clamp(0.0, 1.0),
+            SizeCurve::Portal => {
+                let f = 1.0 - t;
+                1.0 - f * f
+            }
+        }
+    }
+}
+
+/// Propriétés de base d'un type de particule.
+#[derive(Copy, Clone, Debug)]
+struct KindSpec {
+    /// Durée de vie en ticks, intervalle [min, max] inclus.
+    lifetime: (i32, i32),
+    /// Largeur totale du quad en blocs (2 × `quadSize`), intervalle [min, max].
+    size: (f32, f32),
+    /// Couleur RGBA linéaire (alpha inclus).
+    color: [f32; 4],
+    /// Multiplicateur de gravité (`Particle.gravity`), appliqué via
+    /// `yd -= 0.04 · gravity`.
+    gravity: f32,
+    /// `Particle.friction` (traînée par tick).
+    friction: f32,
+    /// Évolution de la taille avec l'âge.
+    curve: SizeCurve,
+}
+
+/// Table des propriétés, dérivées des constructeurs Java (voir l'en-tête).
+fn kind_spec(kind: ParticleKind) -> KindSpec {
+    use ParticleKind::*;
+    let gray = |v: f32| [v, v, v, 1.0];
+    match kind {
+        // `TerrainParticle` : `gravity = 1.0`, `quadSize /= 2`, couleur 0.6
+        // multipliée par la teinte du bloc, durée de base `4/(r·0.9+0.1)`.
+        BlockBreak { .. } | BlockDust => KindSpec {
+            lifetime: (4, 40),
+            size: (0.1, 0.2),
+            color: gray(0.6),
+            gravity: 1.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `CritParticle` : `friction 0.7`, `gravity 0.5`, `quadSize *= 0.75`,
+        // `lifetime = max(6/(r·0.8+0.6), 1)`.
+        CriticalHit => KindSpec {
+            lifetime: (4, 10),
+            size: (0.15, 0.3),
+            color: gray(0.75),
+            gravity: 0.5,
+            friction: 0.7,
+            curve: SizeCurve::Grow32,
+        },
+        // `ExplodeParticle` (POOF, `ParticleTypes.EXPLODE`) :
+        // `gravity -0.1`, `friction 0.9`,
+        // `quadSize = 0.1·(r·r·6 + 1)`, `lifetime = 16/(r·0.8+0.2)+2`.
+        // `ParticleTypes.EXPLOSION` (utilisé par `Explosion`) est
+        // `HugeExplosion` ci-dessous.
+        Explosion => KindSpec {
+            lifetime: (18, 82),
+            size: (0.2, 1.4),
+            color: gray(0.85),
+            gravity: -0.1,
+            friction: 0.9,
+            curve: SizeCurve::Constant,
+        },
+        // `HugeExplosionSeedParticle` : NoRender ; `tick_explosion_emitters`
+        // génère ses 6 enfants `HugeExplosion` par tick pendant 8 ticks.
+        ExplosionEmitter => KindSpec {
+            lifetime: (8, 10),
+            size: (0.2, 0.4),
+            color: gray(1.0),
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SplashParticle`/`WaterDropParticle` : `gravity = 0.04` appliquée
+        // directement (`yd -= gravity`), soit 0.04·1.0 ; pas de `setColor`.
+        Splash => KindSpec {
+            lifetime: (8, 40),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 1.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `BubbleParticle` : `yd += 0.002` puis `*0.85` ; `quadSize` multiplié
+        // par `r·0.6+0.2`.
+        Bubble => KindSpec {
+            lifetime: (8, 40),
+            size: (0.04, 0.32),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: -0.05, // +0.002/tick via -0.04·(-0.05)
+            friction: 0.85,
+            curve: SizeCurve::Constant,
+        },
+        // `BaseAshSmokeParticle` (scale 1.0) : `gravity -0.1`, `friction 0.96`,
+        // couleur grise `r·0.3`, `quadSize *= 0.75`, `lifetime 8/(r·0.8+0.2)`.
+        Smoke => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: gray(0.18),
+            gravity: -0.1,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `LargeSmokeParticle` : même chose avec `scale = 2.5`.
+        LargeSmoke => KindSpec {
+            lifetime: (20, 100),
+            size: (0.375, 0.75),
+            color: gray(0.18),
+            gravity: -0.1,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `RisingParticle`/`FlameParticle` : `friction 0.96`, gravité 0,
+        // `lifetime = 8/(r·0.8+0.2)+4`, taille `1 - 0.5·t²`. Pas de couleur
+        // explicite (le sprite `flame` porte la teinte).
+        Flame => KindSpec {
+            lifetime: (12, 44),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Shrink(0.5),
+        },
+        // `LavaParticle` : `gravity 0.75`, `friction 0.999`,
+        // `quadSize *= r·2+0.2`, `lifetime 16/(r·0.8+0.2)`, taille `1 - t²`.
+        Lava => KindSpec {
+            lifetime: (16, 80),
+            size: (0.04, 0.88),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.75,
+            friction: 0.999,
+            curve: SizeCurve::Shrink(1.0),
+        },
+        // `PortalParticle` : `quadSize = 0.1·(r·0.2+0.5)`,
+        // `lifetime = r·10+40`, couleur `(0.9f, 0.3f, f)`.
+        Portal => KindSpec {
+            lifetime: (40, 50),
+            size: (0.1, 0.14),
+            color: [0.63, 0.21, 0.70, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Portal,
+        },
+        // `NoteParticle` : `friction 0.66`, `lifetime 6`, `quadSize *= 1.5`,
+        // couleur calculée depuis la note (voir `next_note_color`).
+        Note => KindSpec {
+            lifetime: (6, 6),
+            size: (0.3, 0.6),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.66,
+            curve: SizeCurve::Grow32,
+        },
+        // `HeartParticle` : `friction 0.86`, `lifetime 16`, `quadSize *= 1.5`.
+        Heart => KindSpec {
+            lifetime: (16, 16),
+            size: (0.3, 0.6),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.86,
+            curve: SizeCurve::Grow32,
+        },
+        // `SuspendedTownParticle` (happy villager) : couleur blanche forcée,
+        // `quadSize *= r·0.6+0.5`, `lifetime 20/(r·0.8+0.2)`.
+        HappyVillager => KindSpec {
+            lifetime: (20, 100),
+            size: (0.1, 0.44),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedTownParticle.ComposterFillProvider` : couleur blanche
+        // (`setColor(1,1,1)`), `lifetime = 3 + nextInt(5)`, `quadSize *= r·0.6+0.5`,
+        // `friction 0.99` (override `tick`), sans gravité.
+        Composter => KindSpec {
+            lifetime: (3, 7),
+            size: (0.1, 0.44),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.99,
+            curve: SizeCurve::Constant,
+        },
+        // `HeartParticle.AngryVillagerProvider` : cœur avec sprite `angry`.
+        AngryVillager => KindSpec {
+            lifetime: (16, 16),
+            size: (0.3, 0.6),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.86,
+            curve: SizeCurve::Grow32,
+        },
+        // `EnchantmentTableParticle` : `quadSize = 0.1·(r·0.5+0.2)`,
+        // `lifetime = r·10+30`, couleur `(0.9f, 0.9f, f)`.
+        Enchantment => KindSpec {
+            lifetime: (30, 40),
+            size: (0.04, 0.14),
+            color: [0.63, 0.63, 0.70, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `DripParticle.createWaterHangParticle` : `gravity = 0.06·0.02`
+        // appliquée directement, `lifetime 40`, couleur (0.2, 0.3, 1.0).
+        DrippingWater => KindSpec {
+            lifetime: (40, 40),
+            size: (0.2, 0.4),
+            color: [0.2, 0.3, 1.0, 1.0],
+            gravity: 0.03, // 0.06·0.02 / 0.04
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `WaterDropParticle` : `gravity 0.06` appliquée directement,
+        // `lifetime 8/(r·0.8+0.2)`, pas de couleur explicite.
+        Rain => KindSpec {
+            lifetime: (8, 40),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 1.5, // 0.06 / 0.04
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SnowflakeParticle` : `gravity 0.225`, `friction 1.0`,
+        // `quadSize = 0.1·(r·r+1)`, `lifetime 16/(r·0.8+0.2)+2`.
+        Snowflake => KindSpec {
+            lifetime: (18, 82),
+            size: (0.2, 0.4),
+            color: [0.923, 0.964, 0.999, 1.0],
+            gravity: 0.225,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `AshParticle` : BaseAsh scale 0.5, `gravity 0.1`, `lifetime
+        // 20/(r·0.8+0.2)·0.5`, couleur grise `r·0.5`.
+        Ash => KindSpec {
+            lifetime: (10, 50),
+            size: (0.075, 0.15),
+            color: gray(0.25),
+            gravity: 0.1,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `SoulParticle` : RisingParticle `scale(1.5)`, gravité 0,
+        // `friction 0.96`, `lifetime 8/(r·0.8+0.2)+4``.
+        Soul => KindSpec {
+            lifetime: (12, 44),
+            size: (0.3, 0.6),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `GlowParticle` : `friction 0.96`, `quadSize *= 0.75`,
+        // `lifetime 8/(r·0.8+0.2)`.
+        Glow => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `CampfireSmokeParticle` (Cosy) : `scale(3.0)`, `gravity 3e-6`,
+        // `lifetime nextInt(50)+80`, alpha 0.9 (fondu des 60 derniers ticks).
+        CampfireSmoke => KindSpec {
+            lifetime: (80, 130),
+            size: (0.6, 1.2),
+            color: [1.0, 1.0, 1.0, 0.9],
+            gravity: 0.000_003,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `GlowParticle.WaxOnProvider` : couleur (0.91, 0.55, 0.08).
+        WaxOn => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: [0.91, 0.55, 0.08, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `GlowParticle.WaxOffProvider` : couleur (1.0, 0.9, 1.0).
+        WaxOff => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: [1.0, 0.9, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `SoulParticle.EmissiveProvider` : même géométrie que `Soul`.
+        SculkSoul => KindSpec {
+            lifetime: (12, 44),
+            size: (0.3, 0.6),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `VibrationSignalParticle` : `quadSize = 0.3` (donc largeur 0.6 dans
+        // ce moteur), durée fixée par `VibrationParticleOption` (temps de
+        // trajet). Le sprite `vibration` porte la teinte : aucune couleur par
+        // fréquence dans la référence 1.20.1.
+        Vibration => KindSpec {
+            lifetime: (1, 20),
+            size: (0.6, 0.6),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `ShriekParticle` : `quadSize = 0.85` (largeur 1.7), `lifetime = 30`,
+        // `gravity = 0`, `yd = 0.1`, `friction` par défaut.
+        Shriek => KindSpec {
+            lifetime: (30, 31),
+            size: (1.7, 1.7),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `GlowParticle.ElectricSparkProvider` : `lifetime nextInt(2)+2`,
+        // couleur (1.0, 0.9, 1.0), `quadSize *= 0.75`.
+        ElectricSpark => KindSpec {
+            lifetime: (2, 3),
+            size: (0.15, 0.3),
+            color: [1.0, 0.9, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Constant,
+        },
+        // `TotemParticle` : `friction 0.6`, `quadSize *= 0.75`,
+        // `lifetime 60 + nextInt(12)`, couleur tirée par particule
+        // (`next_totem_color`, voir `TotemParticle`).
+        Totem => KindSpec {
+            lifetime: (60, 71),
+            size: (0.15, 0.3),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.6,
+            curve: SizeCurve::Constant,
+        },
+        // `DragonBreathParticle` : `friction 0.96`, `quadSize *= 0.75`,
+        // `lifetime 20/(r·0.8+0.2)`, couleur `(r, 0, b)` violette.
+        DragonBreath => KindSpec {
+            lifetime: (20, 100),
+            size: (0.15, 0.3),
+            color: [0.80, 0.0, 0.90, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `SpellParticle` (`ENTITY_EFFECT`, `SpellParticle.MobProvider`) :
+        // friction 0.96, gravité -0.1, `quadSize *= 0.75`, durée
+        // `8 / (r·0.8 + 0.2)`, couleur fournie par la potion.
+        EntityEffect => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.3),
+            color: [0.5, 0.2, 0.9, 1.0],
+            gravity: -0.1,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `CritParticle.DamageIndicatorProvider` : `setLifetime(20)`, sprite
+        // `damage`, couleur blanche (le sprite est déjà rouge).
+        DamageIndicator => KindSpec {
+            lifetime: (20, 20),
+            size: (0.15, 0.3),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.5,
+            friction: 0.7,
+            curve: SizeCurve::Grow32,
+        },
+        // `HugeExplosionParticle` : `lifetime = 6 + nextInt(4)`,
+        // `quadSize = 2.0·(1 − v·0.5)` (`v` = vitesse/âge passé par
+        // `HugeExplosionSeedParticle`), couleur grise `r·0.6 + 0.4`. La taille
+        // réelle est calculée par `spawn_huge_explosion` ; cette entrée sert de
+        // repli pour un `spawn` générique.
+        HugeExplosion => KindSpec {
+            lifetime: (6, 9),
+            size: (2.0, 4.0),
+            color: gray(0.7),
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `ParticleTypes.SOUL_FIRE_FLAME` : même `FlameParticle` que `Flame`.
+        SoulFlame => KindSpec {
+            lifetime: (12, 44),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Shrink(0.5),
+        },
+        // `FlameParticle.SmallFlameProvider` : `scale(0.5)`.
+        SmallFlame => KindSpec {
+            lifetime: (12, 44),
+            size: (0.1, 0.2),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Shrink(0.5),
+        },
+        // `CampfireSmokeParticle.SignalProvider` : `nextInt(50) + 280`,
+        // alpha 0.95, sinon même géométrie que `CampfireSmoke`.
+        CampfireSignalSmoke => KindSpec {
+            lifetime: (280, 330),
+            size: (0.6, 1.2),
+            color: [1.0, 1.0, 1.0, 0.95],
+            gravity: 0.000_003,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `AttackSweepParticle` : `lifetime = 4`, `quadSize = 1.0 − speed·0.5`
+        // (largeur totale ×2), couleur grise `r·0.6 + 0.4`, pas de gravité.
+        SweepAttack => KindSpec {
+            lifetime: (4, 4),
+            size: (2.0, 2.0),
+            color: gray(0.7),
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `DustParticleBase` (scale 1.0) : `friction 0.96`,
+        // `quadSize *= 0.75` (largeur 0.15), `lifetime = 8/(r·0.8+0.2)`,
+        // courbe `clamp(t·32)`. La couleur est fixée par `spawn_dust`.
+        Dust { .. } => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.15),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `BreakingItemParticle` (1.20.1, `ParticleTypes.ITEM`) : `gravity
+        // 1.0`, friction par défaut 0.98, `quadSize` par défaut
+        // `0.1·(r·0.5+0.5)·2` puis `/2` (largeur 0.1..0.2), durée par défaut
+        // `4/(r·0.9+0.1)` (4..40), couleur blanche.
+        Item { .. } => KindSpec {
+            lifetime: (4, 40),
+            size: (0.1, 0.2),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 1.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SparkParticle` (SimpleAnimatedParticle) : `friction 0.91`,
+        // `gravity 0.1`, `lifetime 48 + nextInt(12)`, `quadSize *= 0.75`
+        // (0.1 → largeur 0.15). Couleur imposée par l'explosion.
+        Firework { .. } => KindSpec {
+            lifetime: (48, 59),
+            size: (0.15, 0.15),
+            color: [1.0, 1.0, 1.0, 0.99],
+            gravity: 0.1,
+            friction: 0.91,
+            curve: SizeCurve::Constant,
+        },
+        // `OverlayParticle` : `lifetime = 4`, alpha `0.6 − (age−1)·0.125`,
+        // `getQuadSize = 7.1 × sin((age−1)·π/4)` (largeur maximale 14.2).
+        FireworkFlash => KindSpec {
+            lifetime: (4, 4),
+            size: (14.2, 14.2),
+            color: [1.0, 1.0, 1.0, 0.6],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+    }
+}
+
+/// Une particule vivante. Les champs reprennent `Particle`/`TextureSheetParticle`
+/// (position, vitesse, âge, durée de vie, taille, couleur, gravité, friction).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Particle {
+    pub kind: ParticleKind,
+    pub position: Vector3<f32>,
+    pub velocity: Vector3<f32>,
+    pub age: i32,
+    pub max_age: i32,
+    /// Largeur totale du quad (`2 × quadSize`).
+    pub size: f32,
+    pub color: [f32; 4],
+    pub gravity: f32,
+    /// `Particle.friction` appliquée à la vitesse à chaque tick.
+    pub friction: f32,
+}
+
+/// Signal de vibration (`VibrationSignalParticle`) : la particule voyage en
+/// ligne droite vers le capteur sur `max_age` ticks (`Mth.lerp(1/(lifetime-age))`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VibrationSignal {
+    pub position: Vector3<f32>,
+    pub target: Vector3<f32>,
+    pub age: i32,
+    pub max_age: i32,
+    pub color: [f32; 4],
+    /// Fréquence de l'événement (1..15), conservée pour diagnostics/rendu
+    /// futur. La référence 1.20.1 ne teinte pas la particule par fréquence.
+    pub frequency: u8,
+}
+
+/// Données aplaties destinées à un futur pass GPU (instances de quads)./// `age01` vaut `age / max_age` borné à `[0, 1]` : il servira au fondu
+/// (`TextureSheetParticle` réduit l'alpha en fin de vie) et à l'animation UV.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ParticleRenderData {
+    pub kind: ParticleKind,
+    pub position: Vector3<f32>,
+    pub size: f32,
+    pub color: [f32; 4],
+    pub age01: f32,
+}
+
+/// Système de particules pur, sans dépendance GPU.
+///
+/// Le RNG est un xorshift32 : rapide, sans allocation et parfaitement
+/// déterministe. Une graine nulle est remplacée par une constante non nulle
+/// (0 est un point fixe de xorshift).
+#[derive(Clone, Debug)]
+pub struct ParticleSystem {
+    pub particles: Vec<Particle>,
+    pub rng: u32,
+    /// RNG **séparé** des émetteurs ambiants (`animateTick`). Il ne perturbe
+    /// pas la suite visuelle de `spawn`, ce qui garde les tests d'émission
+    /// ambiante indépendants des particules déjà présentes.
+    pub ambient_rng: u32,
+    /// Signaux de vibration vivants (trajet paramétrique vers leur capteur).
+    pub vibrations: Vec<VibrationSignal>,
+}
+
+impl Default for ParticleSystem {
+    fn default() -> Self {
+        Self::new(0x1234_5678)
+    }
+}
+
+impl ParticleSystem {
+    pub fn new(seed: u32) -> Self {
+        Self {
+            particles: Vec::new(),
+            rng: if seed == 0 { 0x9E37_79B9 } else { seed },
+            // Suite indépendante : une graine nulle reste évitée.
+            ambient_rng: if seed == 0 {
+                0x9E37_79B9
+            } else {
+                seed ^ 0xA5A5_5A5A
+            },
+            vibrations: Vec::new(),
+        }
+    }
+
+    /// Xorshift32. Les opérations 32 bits sont explicites (pas de panic en
+    /// debug sur un décalage ou un débordement).
+    fn next_u32(&mut self) -> u32 {
+        next_u32_state(&mut self.rng)
+    }
+
+    /// `[0, 1)` avec 24 bits de mantisse, comme `BitRandomSource.nextFloat`.
+    fn next_f32(&mut self) -> f32 {
+        (self.next_u32() >> 8) as f32 / 16_777_216.0
+    }
+
+    fn next_f32_range(&mut self, min: f32, max: f32) -> f32 {
+        if !min.is_finite() || !max.is_finite() || max <= min {
+            return if min.is_finite() { min } else { 0.0 };
+        }
+        min + (max - min) * self.next_f32()
+    }
+
+    fn next_i32_range(&mut self, min: i32, max: i32) -> i32 {
+        if max <= min {
+            return min;
+        }
+        let span = (max as i64 - min as i64 + 1) as u64;
+        min + (self.next_u32() as u64 % span) as i32
+    }
+
+    /// Direction uniforme sur la sphère unité (coordonnées sphériques).
+    /// Évite toute normalisation de vecteur nul (donc tout NaN).
+    fn next_direction(&mut self) -> Vector3<f32> {
+        let z = self.next_f32() * 2.0 - 1.0;
+        let theta = self.next_f32() * std::f32::consts::TAU;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        Vector3::new(r * theta.cos(), z, r * theta.sin())
+    }
+
+    /// Loi normale centrée réduite (Box-Muller), pour les dispersions
+    /// gaussiennes de `FireworkParticles` (`nextGaussian`). La suite n'est pas
+    /// identique à `RandomSource.nextGaussian` de Java (distribution
+    /// équivalente, déterminisme propre au moteur).
+    fn next_gaussian(&mut self) -> f32 {
+        let u1 = self.next_f32().max(1.0e-7);
+        let u2 = self.next_f32();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+
+    /// Couleur vive pseudo-aléatoire d'une note (`NoteParticle`).
+    fn next_note_color(&mut self) -> [f32; 4] {
+        // Teinte répartie sur le cercle chromatique, saturation/luminosité
+        // proches de `NoteParticle` (couleurs pastel vives).
+        let hue = self.next_f32();
+        let (r, g, b) = hue_to_rgb(hue.rem_euclid(1.0) * 6.0);
+        [0.45 + 0.55 * r, 0.45 + 0.55 * g, 0.45 + 0.55 * b, 1.0]
+    }
+
+    /// Couleur tirée au constructeur de certaines particules Vanilla ; `None`
+    /// quand la couleur est constante (`KindSpec::color`).
+    fn next_particle_color(&mut self, kind: ParticleKind) -> Option<[f32; 4]> {
+        Some(match kind {
+            // `TotemParticle` : 1 cas sur 4 couleur « claire », sinon sombre.
+            ParticleKind::Totem => self.next_totem_color(),
+            // `PortalParticle` : `f = r·0.6+0.4`, `(0.9f, 0.3f, f)`.
+            ParticleKind::Portal => {
+                let f = self.next_f32() * 0.6 + 0.4;
+                [f * 0.9, f * 0.3, f, 1.0]
+            }
+            // `EnchantmentTableParticle` : même `f`, `(0.9f, 0.9f, f)`.
+            ParticleKind::Enchantment => {
+                let f = self.next_f32() * 0.6 + 0.4;
+                [f * 0.9, f * 0.9, f, 1.0]
+            }
+            // `DragonBreathParticle` : rouge/bleu dans les bornes des constantes.
+            ParticleKind::DragonBreath => [
+                self.next_f32_range(0.717_647_1, 0.874_509_8),
+                0.0,
+                self.next_f32_range(0.823_529_4, 0.976_470_6),
+                1.0,
+            ],
+            // `CritParticle` (et `DamageIndicatorProvider`) : gris `r·0.3+0.6`.
+            ParticleKind::CriticalHit | ParticleKind::DamageIndicator => {
+                let f = self.next_f32() * 0.3 + 0.6;
+                [f, f, f, 1.0]
+            }
+            // `AttackSweepParticle` : gris `r·0.6+0.4`.
+            ParticleKind::SweepAttack => {
+                let f = self.next_f32() * 0.6 + 0.4;
+                [f, f, f, 1.0]
+            }
+            _ => return None,
+        })
+    }
+
+    /// `TotemParticle` : couleur aléatoire exacte du constructeur Java.
+    fn next_totem_color(&mut self) -> [f32; 4] {
+        if self.next_u32() % 4 == 0 {
+            [
+                0.6 + self.next_f32() * 0.2,
+                0.6 + self.next_f32() * 0.3,
+                self.next_f32() * 0.2,
+                1.0,
+            ]
+        } else {
+            [
+                0.1 + self.next_f32() * 0.2,
+                0.4 + self.next_f32() * 0.3,
+                self.next_f32() * 0.2,
+                1.0,
+            ]
+        }
+    }
+
+    /// Fait apparaître `count` particules autour de `pos`.
+    ///
+    /// - `spread` : demi-arête du cube de dispersion (en blocs) ;
+    /// - `speed` : vitesse initiale maximale (en blocs/tick), atténuée
+    ///   aléatoirement entre 50 % et 100 %.
+    ///
+    /// `count` est plafonné à `MAX_SPAWN_PER_CALL`, puis au budget restant
+    /// (`MAX_PARTICLES`). Les valeurs non finies de `spread`/`speed` sont
+    /// traitées comme 0 : un appel pathologique ne doit jamais paniquer.
+    pub fn spawn(
+        &mut self,
+        kind: ParticleKind,
+        pos: Vector3<f32>,
+        count: usize,
+        spread: f32,
+        speed: f32,
+    ) {
+        let spread = if spread.is_finite() {
+            spread.abs()
+        } else {
+            0.0
+        };
+        let speed = if speed.is_finite() { speed.abs() } else { 0.0 };
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        let count = count.min(MAX_SPAWN_PER_CALL).min(room);
+
+        for _ in 0..count {
+            let spec = kind_spec(kind);
+            let max_age = self.next_i32_range(spec.lifetime.0, spec.lifetime.1);
+            let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+
+            let offset = Vector3::new(
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+                self.next_f32_range(-spread, spread),
+            );
+            let direction = self.next_direction();
+            let speed_scale = self.next_f32_range(0.5, 1.0);
+            let velocity = direction * (speed * speed_scale);
+
+            let color = match kind {
+                ParticleKind::Note => self.next_note_color(),
+                ParticleKind::BlockBreak { block_id, .. } => block_break_color(block_id),
+                _ => self.next_particle_color(kind).unwrap_or(spec.color),
+            };
+
+            self.particles.push(Particle {
+                kind,
+                position: pos + offset,
+                velocity,
+                age: 0,
+                max_age: max_age.max(1),
+                size,
+                color,
+                gravity: spec.gravity,
+                friction: spec.friction,
+            });
+        }
+    }
+
+    /// `VibrationSignalParticle` : signal émis à `from`, voyageant vers `to`
+    /// en `arrival_ticks` ticks (durée = temps de trajet Vanilla).
+    ///
+    /// La taille est `0.3` de demi-quad dans la référence (`quadSize`) ; ce
+    /// moteur stocke la largeur totale (`0.6`). La couleur reste blanche : le
+    /// sprite `vibration` porte la teinte et 1.20.1 n'a pas de coloration par
+    /// fréquence. La fréquence est conservée dans [`VibrationSignal`].
+    pub fn spawn_vibration(
+        &mut self,
+        from: Vector3<f32>,
+        to: Vector3<f32>,
+        arrival_ticks: i32,
+        frequency: u8,
+    ) {
+        if self.vibrations.len() >= MAX_PARTICLES {
+            return;
+        }
+        self.vibrations.push(VibrationSignal {
+            position: from,
+            target: to,
+            age: 0,
+            max_age: arrival_ticks.max(1),
+            color: [1.0, 1.0, 1.0, 1.0],
+            frequency,
+        });
+    }
+
+    /// `ShriekParticle` (`LevelRenderer` événement 3007) : particule statique
+    /// qui monte lentement (`yd = 0.1`, `lifetime = 30`).
+    ///
+    /// Vanilla crée 10 particules avec un délai `j * 5` ; le moteur ne porte
+    /// pas de champ `delay` sur `Particle`, l'appelant échelonne les créations
+    /// (le délai est conservé dans `ShriekParticleSpawn`).
+    pub fn spawn_shriek(&mut self, pos: Vector3<f32>) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        self.particles.push(Particle {
+            kind: ParticleKind::Shriek,
+            position: pos,
+            velocity: Vector3::new(0.0, 0.1, 0.0),
+            age: 0,
+            max_age: 30,
+            size: 1.7,
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+        });
+    }
+
+    /// Avance les signaux de vibration d'un tick
+    /// (`VibrationSignalParticle.tick` : `Mth.lerp(1/(lifetime-age), pos, target)`).
+    fn tick_vibrations(&mut self) {
+        for signal in &mut self.vibrations {
+            signal.age = signal.age.saturating_add(1);
+            if signal.age >= signal.max_age {
+                continue;
+            }
+            let remaining = (signal.max_age - signal.age).max(1) as f32;
+            let t = 1.0 / remaining;
+            signal.position = signal.position + (signal.target - signal.position) * t;
+        }
+        self.vibrations
+            .retain(|signal| signal.age >= 0 && signal.age < signal.max_age);
+    }
+
+    /// `WaterDropParticle` (1.20.1) : goutte de pluie créée par
+    /// `LevelRenderer.tickRain` (`ParticleTypes.RAIN`).
+    ///
+    /// Constructeur : `xd *= 0.3` (l'appelant passe 0), `yd = rand·0.2 + 0.1`,
+    /// `zd *= 0.3`, `setSize(0.01, 0.01)` (le quad garde `quadSize = 0.1`),
+    /// `gravity = 0.06` appliquée directement (`yd -= 0.06`), donc `1.5` dans
+    /// l'intégration `yd -= 0.04·gravity`, et `lifetime = 8/(r·0.8+0.2)`.
+    pub fn spawn_water_drop(&mut self, position: Vector3<f32>) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let yd = self.next_f32() * 0.2 + 0.1;
+        let lifetime = (8.0 / (self.next_f32() * 0.8 + 0.2)) as i32;
+        self.particles.push(Particle {
+            kind: ParticleKind::Rain,
+            position,
+            velocity: Vector3::new(0.0, yd, 0.0),
+            age: 0,
+            max_age: lifetime.max(1),
+            // `quadSize = 0.1` → largeur totale 0.2.
+            size: 0.2,
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 1.5,
+            friction: DEFAULT_FRICTION,
+        });
+    }
+
+    /// Totem d'immortalité : `TrackingEmitter` (30 ticks, 16 essais/tick).
+    ///
+    /// `ClientPacketListener.handleEntityEvent` (événement 35) crée
+    /// `particleEngine.createTrackingEmitter(entity, TOTEM_OF_UNDYING, 30)`.
+    /// Chaque tick du `TrackingEmitter` tente 16 points dans le cube
+    /// `[-1, 1]³`, rejette ceux hors de la sphère unité, puis émet à
+    /// `(x + d0/4, y + 0.5·hauteur + d1/4, z + d2/4)` avec la vitesse
+    /// `(d0, d1 + 0.2, d2)`. Le moteur n'a pas d'émetteur persistant : les 30
+    /// ticks sont émis d'un coup à l'activation (`pos` = centre du joueur).
+    pub fn spawn_totem_activation(&mut self, pos: Vector3<f32>) {
+        const TICKS: usize = 30;
+        for _ in 0..TICKS {
+            for _ in 0..16 {
+                let d0 = self.next_f32() * 2.0 - 1.0;
+                let d1 = self.next_f32() * 2.0 - 1.0;
+                let d2 = self.next_f32() * 2.0 - 1.0;
+                if d0 * d0 + d1 * d1 + d2 * d2 > 1.0 {
+                    continue;
+                }
+                if self.particles.len() >= MAX_PARTICLES {
+                    return;
+                }
+                let position = pos + Vector3::new(d0 / 4.0, d1 / 4.0, d2 / 4.0);
+                let velocity = Vector3::new(d0, d1 + 0.2, d2);
+
+                // `TotemParticle` : friction 0.6, `quadSize *= 0.75` (déjà
+                // inclus dans `KindSpec::size`), durée 60 + nextInt(12),
+                // couleur aléatoire (1 cas sur 4 clair).
+                let spec = kind_spec(ParticleKind::Totem);
+                let max_age = self.next_i32_range(spec.lifetime.0, spec.lifetime.1);
+                let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+                let color = self.next_totem_color();
+                self.particles.push(Particle {
+                    kind: ParticleKind::Totem,
+                    position,
+                    velocity,
+                    age: 0,
+                    max_age: max_age.max(1),
+                    size,
+                    color,
+                    gravity: spec.gravity,
+                    friction: spec.friction,
+                });
+            }
+        }
+    }
+
+    /// Casse de bloc : réplique `ParticleEngine.destroy` pour un cube plein.
+    ///
+    /// Vanilla découpe la `VoxelShape` en cellules de 0.25 bloc :
+    /// `i = max(2, ceil(1.0/0.25)) = 4` par axe, soit **4×4×4 = 64**
+    /// `TerrainParticle`. Chaque particule naît à `bloc + (d4, d5, d6)` avec
+    /// `d = (l + 0.5)/4`, et la vitesse `(d4-0.5, d5-0.5, d6-0.5)` passe par
+    /// le constructeur `Particle(x, y, z, xd, yd, zd)` (perturbation puis
+    /// normalisation `·0.4` et `+0.1` en y).
+    pub fn spawn_block_break(&mut self, block_id: u16, pos: Vector3<f32>) {
+        self.spawn_block_break_tinted(block_id, pos, [1.0, 1.0, 1.0]);
+    }
+
+    /// Variante avec teinte de bloc (`BlockColors.getColor`) : `TerrainParticle`
+    /// multiplie `rCol/gCol/bCol = 0.6` par la couleur du bloc (herbe/feuilles
+    /// du biome, herbe haute…), sauf `grass_block` dont le sprite est `dirt`.
+    pub fn spawn_block_break_tinted(
+        &mut self,
+        block_id: u16,
+        pos: Vector3<f32>,
+        tint: [f32; 3],
+    ) {
+        let spec = kind_spec(ParticleKind::BlockBreak {
+            block_id,
+            u: 0,
+            v: 0,
+        });
+        let color = [0.6 * tint[0], 0.6 * tint[1], 0.6 * tint[2], 1.0];
+        const N: usize = 4;
+        for l in 0..N {
+            for i in 0..N {
+                for j in 0..N {
+                    if self.particles.len() >= MAX_PARTICLES {
+                        return;
+                    }
+                    let d4 = (l as f32 + 0.5) / N as f32;
+                    let d5 = (i as f32 + 0.5) / N as f32;
+                    let d6 = (j as f32 + 0.5) / N as f32;
+
+                    // `Particle(ClientLevel, x, y, z, xd, yd, zd)` :
+                    // `xd = xd + (rand*2-1)*0.4`, puis normalisation.
+                    let mut xd = (d4 - 0.5) + (self.next_f32() * 2.0 - 1.0) * 0.4;
+                    let mut yd = (d5 - 0.5) + (self.next_f32() * 2.0 - 1.0) * 0.4;
+                    let mut zd = (d6 - 0.5) + (self.next_f32() * 2.0 - 1.0) * 0.4;
+                    let d0 = (self.next_f32() + self.next_f32() + 1.0) * 0.15;
+                    let d1 = (xd * xd + yd * yd + zd * zd).sqrt();
+                    if d1 > 1e-6 {
+                        xd = xd / d1 * d0 * 0.4;
+                        yd = yd / d1 * d0 * 0.4 + 0.1;
+                        zd = zd / d1 * d0 * 0.4;
+                    }
+
+                    let max_age = self
+                        .next_i32_range(spec.lifetime.0, spec.lifetime.1)
+                        .max(1);
+                    let size = self
+                        .next_f32_range(spec.size.0, spec.size.1)
+                        .max(0.0);
+                    // `uo/vo = random.nextFloat() * 3.0F` : cellule 4×4 de la
+                    // texture du bloc, comme `TerrainParticle.getU0`.
+                    let u = (self.next_f32() * 4.0).floor().min(3.0) as u8;
+                    let v = (self.next_f32() * 4.0).floor().min(3.0) as u8;
+                    self.particles.push(Particle {
+                        kind: ParticleKind::BlockBreak { block_id, u, v },
+                        // Centre du bloc + (d - 0.5).
+                        position: pos + Vector3::new(d4 - 0.5, d5 - 0.5, d6 - 0.5),
+                        velocity: Vector3::new(xd, yd, zd),
+                        age: 0,
+                        max_age,
+                        size,
+                        color,
+                        gravity: spec.gravity,
+                        friction: spec.friction,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Crée **une** particule avec une vitesse donnée : utilisé par les
+    /// `animateTick` de blocs (`Level.addParticle(type, x, y, z, xd, yd, zd)`),
+    /// où Vanilla fournit la vitesse explicitement. La durée de vie et la
+    /// taille restent tirées du constructeur Java correspondant (`kind_spec`).
+    pub fn spawn_with_velocity(
+        &mut self,
+        kind: ParticleKind,
+        pos: Vector3<f32>,
+        velocity: Vector3<f32>,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let spec = kind_spec(kind);
+        let max_age = self
+            .next_i32_range(spec.lifetime.0, spec.lifetime.1)
+            .max(1);
+        let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+        let color = match kind {
+            ParticleKind::Note => self.next_note_color(),
+            ParticleKind::BlockBreak { block_id, .. } => block_break_color(block_id),
+            _ => self.next_particle_color(kind).unwrap_or(spec.color),
+        };
+        self.particles.push(Particle {
+            kind,
+            position: pos,
+            velocity,
+            age: 0,
+            max_age,
+            size,
+            color,
+            gravity: spec.gravity,
+            friction: spec.friction,
+        });
+    }
+
+    /// Variante de [`Self::spawn_with_velocity`] avec une couleur imposée
+    /// (`AreaEffectCloud` : `DATA_COLOR` passée à `ENTITY_EFFECT`, comme
+    /// `SpellParticle.MobProvider.setColor`).
+    pub fn spawn_with_velocity_colored(
+        &mut self,
+        kind: ParticleKind,
+        pos: Vector3<f32>,
+        velocity: Vector3<f32>,
+        rgb: u32,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let spec = kind_spec(kind);
+        let max_age = self
+            .next_i32_range(spec.lifetime.0, spec.lifetime.1)
+            .max(1);
+        let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+        let color = [
+            ((rgb >> 16) & 255) as f32 / 255.0,
+            ((rgb >> 8) & 255) as f32 / 255.0,
+            (rgb & 255) as f32 / 255.0,
+            1.0,
+        ];
+        self.particles.push(Particle {
+            kind,
+            position: pos,
+            velocity,
+            age: 0,
+            max_age,
+            size,
+            color,
+            gravity: spec.gravity,
+            friction: spec.friction,
+        });
+    }
+
+    /// Note de bloc (`NoteBlock.triggerEvent`) : `NoteParticle` avec la couleur
+    /// exacte dérivée de la note. Vanilla passe `xd = note / 24.0` et calcule
+    /// `r = max(0, sin(note/24·2π)·0.65 + 0.35)`, idem pour g/b décalés de
+    /// 1/3 et 2/3 de tour. Durée 6 ticks, `quadSize *= 1.5` (largeur 0.3).
+    pub fn spawn_note(&mut self, pos: Vector3<f32>, note: u8, velocity: Vector3<f32>) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let t = note as f32 / 24.0;
+        let tau = std::f32::consts::TAU;
+        let channel = |offset: f32| ((t + offset) * tau).sin() * 0.65 + 0.35;
+        let color = [
+            channel(0.0).max(0.0),
+            channel(1.0 / 3.0).max(0.0),
+            channel(2.0 / 3.0).max(0.0),
+            1.0,
+        ];
+        self.particles.push(Particle {
+            kind: ParticleKind::Note,
+            position: pos,
+            velocity,
+            age: 0,
+            max_age: 6,
+            size: 0.3,
+            color,
+            gravity: 0.0,
+            friction: 0.66,
+        });
+    }
+
+    /// `AttackSweepParticle` (`ParticleTypes.SWEEP_ATTACK`) : une particule
+    /// unique, durée 4 ticks, largeur 2.0 (`quadSize = 1.0 − speed·0.5` avec
+    /// `speed = 0` dans `Player.sweepAttack`), couleur grise aléatoire
+    /// `nextFloat()·0.6 + 0.4`.
+    pub fn spawn_sweep_attack(&mut self, pos: Vector3<f32>) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let f = self.next_f32() * 0.6 + 0.4;
+        self.particles.push(Particle {
+            kind: ParticleKind::SweepAttack,
+            position: pos,
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            age: 0,
+            max_age: 4,
+            size: 2.0,
+            color: [f, f, f, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+        });
+    }
+
+    /// `DustParticle` (`DustParticleOptions`, scale 1.0) : couleur packed
+    /// `0xRRGGBB`. `DustParticleBase` applique
+    /// `f = rand·0.4 + 0.6` puis, par canal,
+    /// `(rand·0.2 + 0.8) · couleur · f`, `friction 0.96`,
+    /// `quadSize *= 0.75`, `lifetime = 8/(rand·0.8 + 0.2)`.
+    pub fn spawn_dust(&mut self, pos: Vector3<f32>, rgb: u32) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let f = self.next_f32() * 0.4 + 0.6;
+        let channel = |value: u8, rng: &mut Self| {
+            let c = value as f32 / 255.0;
+            (rng.next_f32() * 0.2 + 0.8) * c * f
+        };
+        let r = channel((rgb >> 16) as u8, self);
+        let g = channel((rgb >> 8) as u8, self);
+        let b = channel(rgb as u8, self);
+        let max_age = (8.0 / (self.next_f32() * 0.8 + 0.2)) as i32;
+        self.particles.push(Particle {
+            kind: ParticleKind::Dust { rgb },
+            position: pos,
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            age: 0,
+            max_age: max_age.max(1),
+            size: 0.15,
+            color: [r, g, b, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+        });
+    }
+
+    /// `BreakingItemParticle` (`ParticleTypes.ITEM`) : éclat d'item.
+    ///
+    /// Le constructeur Java prend `quadSize` par défaut (`0.1·(r·0.5+0.5)·2`)
+    /// puis le divise par 2, `gravity = 1.0`, `friction = 0.98`, durée par
+    /// défaut `4/(r·0.9+0.1)` et une cellule d'icône aléatoire
+    /// `uo/vo = nextFloat()*3` (`getU0` : `uo/4..(uo+1)/4`). La vitesse passée
+    /// est appliquée telle quelle (`xd *= 0.1` sur une base nulle puis ajout).
+    pub fn spawn_item_particle(
+        &mut self,
+        item_id: u16,
+        pos: Vector3<f32>,
+        velocity: Vector3<f32>,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let spec = kind_spec(ParticleKind::Item {
+            item_id,
+            u: 0,
+            v: 0,
+        });
+        let max_age = self
+            .next_i32_range(spec.lifetime.0, spec.lifetime.1)
+            .max(1);
+        let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+        // `uo/vo = random.nextFloat() * 3.0F` ; quantifié sur les 4 cellules
+        // de 4 px de l'icône (16×16).
+        let u = (self.next_f32() * 4.0).floor().min(3.0) as u8;
+        let v = (self.next_f32() * 4.0).floor().min(3.0) as u8;
+        self.particles.push(Particle {
+            kind: ParticleKind::Item { item_id, u, v },
+            position: pos,
+            velocity,
+            age: 0,
+            max_age,
+            size,
+            color: spec.color,
+            gravity: spec.gravity,
+            friction: spec.friction,
+        });
+    }
+
+    /// `TrackingEmitter` (3 ticks par défaut) : 16 essais par tick dans le cube
+    /// `[-1, 1]³`, rejet hors sphère, particules à `centre + d/4` avec la
+    /// vitesse `(d0, d1 + 0.2, d2)`. Utilisé par `CriticalHit`
+    /// (`ClientPacketListener.handleAnimate` action 4 → `Player.crit`).
+    pub fn spawn_tracking_emitter(
+        &mut self,
+        kind: ParticleKind,
+        center: Vector3<f32>,
+        ticks: usize,
+    ) {
+        for _ in 0..ticks {
+            for _ in 0..16 {
+                let d0 = self.next_f32() * 2.0 - 1.0;
+                let d1 = self.next_f32() * 2.0 - 1.0;
+                let d2 = self.next_f32() * 2.0 - 1.0;
+                if d0 * d0 + d1 * d1 + d2 * d2 > 1.0 {
+                    continue;
+                }
+                if self.particles.len() >= MAX_PARTICLES {
+                    return;
+                }
+                let spec = kind_spec(kind);
+                let max_age = self
+                    .next_i32_range(spec.lifetime.0, spec.lifetime.1)
+                    .max(1);
+                let size = self.next_f32_range(spec.size.0, spec.size.1).max(0.0);
+                let color = match kind {
+                    ParticleKind::Note => self.next_note_color(),
+                    ParticleKind::BlockBreak { block_id, .. } => block_break_color(block_id),
+                    _ => self.next_particle_color(kind).unwrap_or(spec.color),
+                };
+                self.particles.push(Particle {
+                    kind,
+                    position: center + Vector3::new(d0 / 4.0, d1 / 4.0, d2 / 4.0),
+                    velocity: Vector3::new(d0, d1 + 0.2, d2),
+                    age: 0,
+                    max_age,
+                    size,
+                    color,
+                    gravity: spec.gravity,
+                    friction: spec.friction,
+                });
+            }
+        }
+    }
+
+    /// `HugeExplosionParticle` : `lifetime = 6 + nextInt(4)`, couleur grise
+    /// `r·0.6 + 0.4`, `quadSize = 2·(1 − shape·0.5)` (largeur totale ×2).
+    /// `shape` est la vitesse passée par Vanilla (`life / lifeTime` pour les
+    /// enfants de l'émetteur, `1.0` pour une explosion directe).
+    fn spawn_huge_explosion(&mut self, pos: Vector3<f32>, shape: f32) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let max_age = 6 + self.next_i32_range(0, 3);
+        let f = self.next_f32() * 0.6 + 0.4;
+        let quad = (2.0 * (1.0 - shape.clamp(0.0, 1.0) * 0.5)).max(0.0);
+        self.particles.push(Particle {
+            kind: ParticleKind::HugeExplosion,
+            position: pos,
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            age: 0,
+            max_age,
+            size: quad * 2.0,
+            color: [f, f, f, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+        });
+    }
+
+    /// `Explosion.finalizeExplosion` : `EXPLOSION_EMITTER` si
+    /// `radius >= 2.0` et interaction avec les blocs (toujours vrai dans ce
+    /// moteur : TNT et lit utilisent `DESTROY`), sinon `HugeExplosionParticle`
+    /// directe.
+    pub fn spawn_explosion(&mut self, center: Vector3<f32>, emitter: bool) {
+        if emitter {
+            if self.particles.len() >= MAX_PARTICLES {
+                return;
+            }
+            self.particles.push(Particle {
+                kind: ParticleKind::ExplosionEmitter,
+                position: center,
+                velocity: Vector3::new(1.0, 0.0, 0.0),
+                age: 0,
+                max_age: 8,
+                size: 0.2,
+                color: [1.0, 1.0, 1.0, 1.0],
+                gravity: 0.0,
+                friction: DEFAULT_FRICTION,
+            });
+        } else {
+            self.spawn_huge_explosion(center, 1.0);
+        }
+    }
+
+    /// `FireworkParticles.Starter` + `SparkParticle` : une explosion par entrée
+    /// `Explosions` (Vanilla les espace de 2 ticks ; ici toutes au même tick,
+    /// écart documenté), formes et couleurs exactes, plus un `FLASH`.
+    pub fn spawn_firework_explosion(
+        &mut self,
+        center: Vector3<f32>,
+        motion: Vector3<f32>,
+        fireworks: &Fireworks,
+    ) {
+        for explosion in &fireworks.explosions {
+            let colors = explosion.colors_or_black();
+            let fade = &explosion.fade_colors;
+            match explosion.shape() {
+                FireworkShape::SmallBall => {
+                    self.spawn_firework_ball(center, 0.25, 2, &colors, fade, explosion);
+                }
+                FireworkShape::LargeBall => {
+                    self.spawn_firework_ball(center, 0.5, 4, &colors, fade, explosion);
+                }
+                FireworkShape::Star => {
+                    self.spawn_firework_shape(
+                        center,
+                        0.5,
+                        &[
+                            (0.0, 1.0),
+                            (0.3455, 0.309),
+                            (0.9511, 0.309),
+                            (0.379_591_84, -0.126_530_61),
+                            (0.612_244_9, -0.804_081_6),
+                            (0.0, -0.359_183_67),
+                        ],
+                        &colors,
+                        fade,
+                        explosion,
+                        false,
+                    );
+                }
+                FireworkShape::Creeper => {
+                    self.spawn_firework_shape(
+                        center,
+                        0.5,
+                        &[
+                            (0.0, 0.2),
+                            (0.2, 0.2),
+                            (0.2, 0.6),
+                            (0.6, 0.6),
+                            (0.6, 0.2),
+                            (0.2, 0.2),
+                            (0.2, 0.0),
+                            (0.4, 0.0),
+                            (0.4, -0.6),
+                            (0.2, -0.6),
+                            (0.2, -0.4),
+                            (0.0, -0.4),
+                        ],
+                        &colors,
+                        fade,
+                        explosion,
+                        true,
+                    );
+                }
+                FireworkShape::Burst => {
+                    self.spawn_firework_burst(center, motion, &colors, fade, explosion);
+                }
+            }
+            // `ParticleTypes.FLASH` coloré par la première couleur.
+            let color = colors[0];
+            if self.particles.len() < MAX_PARTICLES {
+                self.particles.push(Particle {
+                    kind: ParticleKind::FireworkFlash,
+                    position: center,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                    age: 0,
+                    max_age: 4,
+                    size: 14.2,
+                    color: [
+                        ((color >> 16) & 255) as f32 / 255.0,
+                        ((color >> 8) & 255) as f32 / 255.0,
+                        (color & 255) as f32 / 255.0,
+                        0.6,
+                    ],
+                    gravity: 0.0,
+                    friction: DEFAULT_FRICTION,
+                });
+            }
+        }
+    }
+
+    /// `Starter.createParticle` : couleur principale tirée dans `colors`,
+    /// `FadeColors` tirée dans `fade_colors`.
+    fn spawn_firework_spark(
+        &mut self,
+        position: Vector3<f32>,
+        velocity: Vector3<f32>,
+        colors: &[i32],
+        fade_colors: &[i32],
+        explosion: &FireworkExplosion,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES || colors.is_empty() {
+            return;
+        }
+        let color = colors[(self.next_u32() as usize) % colors.len()];
+        let fade = if fade_colors.is_empty() {
+            None
+        } else {
+            Some(fade_colors[(self.next_u32() as usize) % fade_colors.len()] as u32)
+        };
+        let max_age = 48 + self.next_i32_range(0, 11);
+        self.particles.push(Particle {
+            kind: ParticleKind::Firework {
+                trail: explosion.trail,
+                flicker: explosion.flicker,
+                fade,
+            },
+            position,
+            velocity,
+            age: 0,
+            max_age,
+            size: 0.15,
+            color: [
+                ((color >> 16) & 255) as f32 / 255.0,
+                ((color >> 8) & 255) as f32 / 255.0,
+                (color & 255) as f32 / 255.0,
+                0.99,
+            ],
+            gravity: 0.1,
+            friction: 0.91,
+        });
+    }
+
+    /// `Starter.createParticleBall` (petite/grande sphère).
+    fn spawn_firework_ball(
+        &mut self,
+        center: Vector3<f32>,
+        radius: f32,
+        steps: i32,
+        colors: &[i32],
+        fade: &[i32],
+        explosion: &FireworkExplosion,
+    ) {
+        for i in -steps..=steps {
+            for j in -steps..=steps {
+                let mut k = -steps;
+                while k <= steps {
+                    let d3 = j as f32 + (self.next_f32() - self.next_f32()) * 0.5;
+                    let d4 = i as f32 + (self.next_f32() - self.next_f32()) * 0.5;
+                    let d5 = k as f32 + (self.next_f32() - self.next_f32()) * 0.5;
+                    let d6 = (d3 * d3 + d4 * d4 + d5 * d5).sqrt() / radius
+                        + self.next_gaussian() * 0.05;
+                    if d6.abs() > 1.0e-6 {
+                        self.spawn_firework_spark(
+                            center,
+                            Vector3::new(d3 / d6, d4 / d6, d5 / d6),
+                            colors,
+                            fade,
+                            explosion,
+                        );
+                    }
+                    if i != -steps && i != steps && j != -steps && j != steps {
+                        k += steps * 2 - 1;
+                    }
+                    k += 1;
+                }
+            }
+        }
+    }
+
+    /// `Starter.createParticleShape` (étoile, creeper) : contour tourné de
+    /// `i × π × d2` (`d2 = 0.34`, `0.034` pour le creeper), symétrique en Z.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_firework_shape(
+        &mut self,
+        center: Vector3<f32>,
+        scale: f32,
+        points: &[(f32, f32)],
+        colors: &[i32],
+        fade: &[i32],
+        explosion: &FireworkExplosion,
+        creeper: bool,
+    ) {
+        let (d0, d1) = points[0];
+        self.spawn_firework_spark(
+            center,
+            Vector3::new(d0 * scale, d1 * scale, 0.0),
+            colors,
+            fade,
+            explosion,
+        );
+        let f = self.next_f32() * std::f32::consts::PI;
+        let d2 = if creeper { 0.034 } else { 0.34 };
+        for i in 0..3 {
+            let d3 = f + (i as f32 * std::f32::consts::PI) * d2;
+            let mut d4 = d0;
+            let mut d5 = d1;
+            for point in points.iter().skip(1) {
+                let d6 = point.0;
+                let d7 = point.1;
+                let mut d8 = 0.25;
+                while d8 <= 1.0 {
+                    let d9 = (d4 + (d6 - d4) * d8) * scale;
+                    let d10 = (d5 + (d7 - d5) * d8) * scale;
+                    let d11 = d9 * d3.sin();
+                    let d9 = d9 * d3.cos();
+                    for d12 in [-1.0, 1.0] {
+                        self.spawn_firework_spark(
+                            center,
+                            Vector3::new(d9 * d12, d10, d11 * d12),
+                            colors,
+                            fade,
+                            explosion,
+                        );
+                    }
+                    d8 += 0.25;
+                }
+                d4 = d6;
+                d5 = d7;
+            }
+        }
+    }
+
+    /// `Starter.createParticleBurst` : 70 étincelles autour de la vitesse de
+    /// la fusée (`xd/zd × 0.5 + gauss × 0.15 + d0/d1`, `yd × 0.5 + rand × 0.5`).
+    fn spawn_firework_burst(
+        &mut self,
+        center: Vector3<f32>,
+        motion: Vector3<f32>,
+        colors: &[i32],
+        fade: &[i32],
+        explosion: &FireworkExplosion,
+    ) {
+        let d0 = self.next_gaussian() * 0.05;
+        let d1 = self.next_gaussian() * 0.05;
+        for _ in 0..70 {
+            let d2 = motion.x * 0.5 + self.next_gaussian() * 0.15 + d0;
+            let d3 = motion.z * 0.5 + self.next_gaussian() * 0.15 + d1;
+            let d4 = motion.y * 0.5 + self.next_f32() * 0.5;
+            self.spawn_firework_spark(
+                center,
+                Vector3::new(d2, d4, d3),
+                colors,
+                fade,
+                explosion,
+            );
+        }
+    }
+
+    /// Enfants de `HugeExplosionSeedParticle` : à chaque tick, 6 explosions
+    /// dans un cube `±4` avec la vitesse `(life / 8, 0, 0)`.
+    fn tick_explosion_emitters(&mut self) {
+        let mut children: Vec<Particle> = Vec::new();
+        let mut rng = self.rng;
+        for p in &self.particles {
+            if p.kind != ParticleKind::ExplosionEmitter || p.age >= 8 {
+                continue;
+            }
+            for _ in 0..6 {
+                let d0 = (next_u32_state(&mut rng) as f32 / 4_294_967_296.0
+                    - next_u32_state(&mut rng) as f32 / 4_294_967_296.0)
+                    * 4.0;
+                let d1 = (next_u32_state(&mut rng) as f32 / 4_294_967_296.0
+                    - next_u32_state(&mut rng) as f32 / 4_294_967_296.0)
+                    * 4.0;
+                let d2 = (next_u32_state(&mut rng) as f32 / 4_294_967_296.0
+                    - next_u32_state(&mut rng) as f32 / 4_294_967_296.0)
+                    * 4.0;
+                let pos = p.position + Vector3::new(d0, d1, d2);
+                let shape = p.age as f32 / 8.0;
+                let max_age = 6 + (next_u32_state(&mut rng) % 4) as i32;
+                let f = (next_u32_state(&mut rng) as f32 / 4_294_967_296.0) * 0.6 + 0.4;
+                let quad = (2.0 * (1.0 - shape * 0.5)).max(0.0);
+                children.push(Particle {
+                    kind: ParticleKind::HugeExplosion,
+                    position: pos,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                    age: 0,
+                    max_age,
+                    size: quad * 2.0,
+                    color: [f, f, f, 1.0],
+                    gravity: 0.0,
+                    friction: DEFAULT_FRICTION,
+                });
+            }
+        }
+        self.rng = rng;
+        let room = MAX_PARTICLES.saturating_sub(self.particles.len());
+        children.truncate(room);
+        self.particles.extend(children);
+    }
+
+    /// Avance la simulation de `dt_ticks` ticks (au plus `MAX_TICK_STEP`).
+    ///
+    /// Intégration par tick, comme `Particle.tick` : âge +1, gravité, position
+    /// += vitesse, puis friction du type (`0.98` par défaut). Les particules
+    /// expirées sont retirées à chaque tick (comportement de
+    /// `ParticleEngine.tick`).
+    pub fn tick(&mut self, dt_ticks: u32) {
+        let steps = dt_ticks.min(MAX_TICK_STEP);
+        for _ in 0..steps {
+            // `HugeExplosionSeedParticle.tick` : les enfants naissent **avant**
+            // l'âge des particules existantes (Vanilla les ajoute à la file du
+            // moteur). 6 par tick pendant 8 ticks.
+            self.tick_explosion_emitters();
+            self.tick_vibrations();
+            for p in &mut self.particles {
+                p.age = p.age.saturating_add(1);
+                if p.gravity != 0.0 && p.gravity.is_finite() {
+                    p.velocity.y -= GRAVITY_PER_TICK * p.gravity;
+                }
+                p.position += p.velocity;
+                p.velocity *= p.friction;
+                // `SimpleAnimatedParticle.tick` : alpha et `FadeColors` après
+                // la moitié de la vie.
+                if let ParticleKind::Firework { fade, .. } = p.kind {
+                    if p.age > p.max_age / 2 {
+                        let t = (p.age - p.max_age / 2) as f32 / p.max_age as f32;
+                        p.color[3] = (1.0 - t).max(0.0);
+                        if let Some(fade) = fade {
+                            let target = [
+                                ((fade >> 16) & 255) as f32 / 255.0,
+                                ((fade >> 8) & 255) as f32 / 255.0,
+                                (fade & 255) as f32 / 255.0,
+                            ];
+                            for c in 0..3 {
+                                p.color[c] += (target[c] - p.color[c]) * 0.2;
+                            }
+                        }
+                    }
+                } else if p.kind == ParticleKind::FireworkFlash {
+                    // `OverlayParticle.render` : alpha `0.6 − (age−1)·0.125`,
+                    // `getQuadSize = 7.1·sin((age−1)·π/4)`.
+                    let t = (p.age as f32 - 1.0) * 0.25 * std::f32::consts::PI;
+                    p.size = (7.1 * t.sin()).abs() * 2.0;
+                    p.color[3] = (0.6 - (p.age as f32 - 1.0) * 0.125).max(0.0);
+                }
+            }
+            // `SparkParticle.tick` : une étincelle de traînée tous les 2 ticks
+            // tant que `age < lifetime / 2`, à la même couleur, âge forcé à
+            // `lifetime / 2`.
+            let trails: Vec<Particle> = self
+                .particles
+                .iter()
+                .filter_map(|p| {
+                    if let ParticleKind::Firework { trail: true, .. } = p.kind {
+                        if p.age < p.max_age / 2 && (p.age + p.max_age) % 2 == 0 {
+                            let mut child = p.clone();
+                            child.age = child.max_age / 2;
+                            child.velocity = Vector3::new(0.0, 0.0, 0.0);
+                            return Some(child);
+                        }
+                    }
+                    None
+                })
+                .collect();
+            for child in trails {
+                if self.particles.len() >= MAX_PARTICLES {
+                    break;
+                }
+                self.particles.push(child);
+            }
+            self.retain_alive();
+        }
+    }
+
+    /// Retire les particules expirées ou corrompues (position/taille non
+    /// finies, âge négatif ou nul). Utilisé par `tick` après chaque pas.
+    pub fn retain_alive(&mut self) {
+        self.particles.retain(|p| {
+            p.age >= 0
+                && p.age < p.max_age
+                && p.size.is_finite()
+                && p.position.x.is_finite()
+                && p.position.y.is_finite()
+                && p.position.z.is_finite()
+                && p.velocity.x.is_finite()
+                && p.velocity.y.is_finite()
+                && p.velocity.z.is_finite()
+        });
+    }
+
+    /// Filtre libre (même sémantique que `Vec::retain`).
+    pub fn retain<F>(&mut self, f: F)
+    where
+        F: FnMut(&Particle) -> bool,
+    {
+        self.particles.retain(f);
+    }
+
+    /// Culling spatial : ne garde que les particules dans la sphère
+    /// `center`/`radius`. Un rayon non fini est ignoré (on ne cule pas).
+    pub fn cull(&mut self, center: Vector3<f32>, radius: f32) {
+        if !radius.is_finite() {
+            return;
+        }
+        let r2 = radius.max(0.0) * radius.max(0.0);
+        self.particles.retain(|p| {
+            let d = p.position - center;
+            d.x * d.x + d.y * d.y + d.z * d.z <= r2
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.particles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.particles.is_empty()
+    }
+
+    /// Itère sur les particules vivantes dans l'ordre d'apparition
+    /// (déterministe).
+    pub fn iter(&self) -> impl Iterator<Item = &Particle> {
+        self.particles.iter()
+    }
+
+    /// Itère mutablement sur les particules (effets ad hoc : attraction,
+    /// collision approximative…).
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Particle> {
+        self.particles.iter_mut()
+    }
+
+    /// Aplatit l'état courant pour le futur pass GPU.
+    ///
+    /// L'ordre est celui de `particles` (déterministe). `age01` est borné et
+    /// `size`/`color.a` intègrent déjà `getQuadSize` et le fondu de
+    /// `CampfireSmokeParticle` : un consommateur GPU n'a plus qu'à dessiner
+    /// le quad. Les types `NoRender` (`ExplosionEmitter`) sont omis.
+    pub fn render_data(&self) -> Vec<ParticleRenderData> {
+        let mut out: Vec<ParticleRenderData> = self
+            .particles
+            .iter()
+            .filter(|p| {
+                if p.kind == ParticleKind::ExplosionEmitter {
+                    return false;
+                }
+                // `SparkParticle.render` : un `Flicker` n'est visible que
+                // pendant le premier tiers, puis une frame sur deux.
+                if let ParticleKind::Firework { flicker: true, .. } = p.kind {
+                    return p.age < p.max_age / 3 || (p.age + p.max_age) / 3 % 2 == 0;
+                }
+                true
+            })
+            .map(|p| {
+                let denom = p.max_age.max(1) as f32;
+                let age01 = (p.age.max(0) as f32 / denom).clamp(0.0, 1.0);
+                let spec = kind_spec(p.kind);
+                ParticleRenderData {
+                    kind: p.kind,
+                    position: p.position,
+                    size: (p.size * spec.curve.scale(age01)).max(0.0),
+                    color: [p.color[0], p.color[1], p.color[2], render_alpha(p)],
+                    age01,
+                }
+            })
+            .collect();
+        // `VibrationSignalParticle` : rendue comme une particule ordinaire, à
+        // sa position de trajet courante.
+        for signal in &self.vibrations {
+            let denom = signal.max_age.max(1) as f32;
+            out.push(ParticleRenderData {
+                kind: ParticleKind::Vibration,
+                position: signal.position,
+                size: 0.6,
+                color: signal.color,
+                age01: (signal.age.max(0) as f32 / denom).clamp(0.0, 1.0),
+            });
+        }
+        out
+    }
+}
+
+/// Alpha de rendu d'une particule.
+///
+/// La plupart des types gardent l'alpha de leur couleur ; seul
+/// `CampfireSmokeParticle` réduit `alpha` de `0.015` par tick à partir de
+/// `lifetime - 60` (1.20.1).
+fn render_alpha(p: &Particle) -> f32 {
+    let base = p.color[3].clamp(0.0, 1.0);
+    if matches!(
+        p.kind,
+        ParticleKind::CampfireSmoke | ParticleKind::CampfireSignalSmoke
+    ) {
+        let fade_start = p.max_age - 60;
+        // Vanilla incrémente `age` avant le test `age >= lifetime - 60`, puis
+        // retire 0.015 par tick tant que `alpha > 0.01`.
+        let steps = (p.age - fade_start + 1).max(0) as f32;
+        (base - steps * 0.015).clamp(0.0, 1.0)
+    } else {
+        base
+    }
+}
+
+/// Couleur de casse d'un bloc, déterministe.
+///
+/// Vanilla échantillonne la texture du bloc (`TerrainParticle` / `BlockParticleOption`)
+/// via l'atlas ; ici, sans GPU, on approxime par une palette par mot-clé du nom
+/// du bloc (`minecraft_data::block_name`), puis une variation de luminosité
+/// issue d'un hash FNV-1a du nom et de l'id. Le résultat ne dépend que de
+/// `block_id` (et du registre chargé), jamais du RNG ni de l'ordre des appels.
+pub fn block_break_color(block_id: u16) -> [f32; 4] {
+    let name = crate::minecraft_data::block_name(block_id);
+    let name = if name == "unknown" { "" } else { name };
+    block_break_color_for_name(name, block_id)
+}
+
+/// Variante pure de [`block_break_color`], testable sans registre de blocs.
+fn block_break_color_for_name(name: &str, block_id: u16) -> [f32; 4] {
+    // L'ordre compte : les mots-clés les plus spécifiques d'abord.
+    const PALETTE: &[(&str, [f32; 3])] = &[
+        ("sandstone", [0.86, 0.80, 0.58]),
+        ("red_sand", [0.78, 0.45, 0.24]),
+        ("sand", [0.86, 0.82, 0.60]),
+        ("grass", [0.38, 0.60, 0.25]),
+        ("leaves", [0.30, 0.50, 0.20]),
+        ("moss", [0.35, 0.52, 0.24]),
+        ("dirt", [0.47, 0.34, 0.22]),
+        ("mud", [0.36, 0.30, 0.25]),
+        ("clay", [0.62, 0.64, 0.68]),
+        ("snow", [0.88, 0.92, 0.95]),
+        ("ice", [0.62, 0.78, 0.92]),
+        ("water", [0.25, 0.42, 0.72]),
+        ("lava", [0.95, 0.38, 0.08]),
+        ("magma", [0.55, 0.20, 0.10]),
+        ("netherrack", [0.42, 0.20, 0.20]),
+        ("soul", [0.30, 0.42, 0.42]),
+        ("obsidian", [0.18, 0.14, 0.26]),
+        ("purpur", [0.62, 0.42, 0.60]),
+        ("quartz", [0.88, 0.86, 0.82]),
+        ("copper", [0.55, 0.72, 0.62]),
+        ("gold", [0.88, 0.72, 0.24]),
+        ("iron", [0.62, 0.62, 0.62]),
+        ("diamond", [0.40, 0.80, 0.82]),
+        ("emerald", [0.30, 0.72, 0.40]),
+        ("redstone", [0.72, 0.16, 0.16]),
+        ("lapis", [0.22, 0.32, 0.68]),
+        ("amethyst", [0.60, 0.42, 0.78]),
+        ("wood", [0.58, 0.43, 0.26]),
+        ("planks", [0.62, 0.47, 0.28]),
+        ("log", [0.40, 0.30, 0.18]),
+        ("stem", [0.45, 0.30, 0.32]),
+        ("hyphae", [0.42, 0.30, 0.26]),
+        ("bamboo", [0.66, 0.68, 0.32]),
+        ("cactus", [0.32, 0.52, 0.24]),
+        ("pumpkin", [0.82, 0.52, 0.14]),
+        ("melon", [0.42, 0.65, 0.22]),
+        ("hay", [0.78, 0.68, 0.24]),
+        ("stone", [0.52, 0.52, 0.52]),
+        ("cobble", [0.46, 0.46, 0.46]),
+        ("brick", [0.62, 0.34, 0.28]),
+        ("terracotta", [0.62, 0.40, 0.30]),
+        ("concrete", [0.48, 0.48, 0.48]),
+        ("glass", [0.78, 0.85, 0.88]),
+        ("wool", [0.75, 0.75, 0.75]),
+        ("deepslate", [0.28, 0.28, 0.30]),
+        ("blackstone", [0.20, 0.18, 0.20]),
+        ("basalt", [0.30, 0.30, 0.32]),
+        ("tuff", [0.36, 0.36, 0.32]),
+        ("calcite", [0.78, 0.77, 0.72]),
+        ("dripstone", [0.48, 0.38, 0.32]),
+        ("sculk", [0.10, 0.20, 0.22]),
+    ];
+
+    let base = PALETTE
+        .iter()
+        .find(|(key, _)| name.contains(key))
+        .map(|(_, c)| *c)
+        // Bloc inconnu (registre non chargé) : gris-brun neutre.
+        .unwrap_or([0.55, 0.51, 0.44]);
+
+    // Hash FNV-1a sur le nom + id : variation de luminosité 0.72..1.0.
+    let mut hash = 0x811C_9DC5u32;
+    for b in name.bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash ^= (block_id as u32).wrapping_mul(0x9E37_79B9);
+    let shade = 0.72 + ((hash & 0xFF) as f32 / 255.0) * 0.28;
+    [base[0] * shade, base[1] * shade, base[2] * shade, 1.0]
+}
+
+/// Xorshift32 pur, partagé par `ParticleSystem::next_u32` et par les émetteurs
+/// qui doivent tirer plusieurs nombres sans emprunter `&mut self` (émetteur
+/// d'explosion pendant l'itération des particules).
+fn next_u32_state(state: &mut u32) -> u32 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = if x == 0 { 0x9E37_79B9 } else { x };
+    *state
+}
+
+/// Conversion teinte `[0, 6)` → RGB `[0, 1]` (roue chromatique).
+fn hue_to_rgb(h: f32) -> (f32, f32, f32) {    let x = 1.0 - (h.rem_euclid(2.0) - 1.0).abs();
+    match h as i32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pass GPU : atlas `textures/particle/*` + quads instanciés billboard
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Taille d'une cellule de l'atlas de particules (les PNG sources font 8×8,
+/// 16×16 ou 32×32 ; redimensionnement « nearest » comme Vanilla).
+pub const PARTICLE_ATLAS_CELL: u32 = 16;
+/// Colonnes de l'atlas (195 PNG → 13 lignes de 16).
+pub const PARTICLE_ATLAS_COLUMNS: u32 = 16;
+
+/// Nom de texture Vanilla (`textures/particle/<nom>.png`) de la première
+/// frame d'un type de particule. Utilisé pour les tests et comme repli.
+pub fn kind_texture_name(kind: ParticleKind) -> &'static str {
+    kind_texture_frames(kind)[0]
+}
+
+/// Frames d'animation d'un type, dans l'ordre de `assets/minecraft/particles/
+/// <type>.json` (1.20.1).
+///
+/// Les types qui utilisent `pickSprite` (Portal, Splash, CampfireSmoke,
+/// Enchantment) n'ont qu'une frame ici : le choix Vanilla est aléatoire par
+/// particule, que `ParticleRenderData` ne transporte pas.
+fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
+    use ParticleKind::*;
+    match kind {
+        // `TerrainParticle` échantillonne `TextureAtlas.LOCATION_BLOCKS` ;
+        // sans atlas de blocs ici, on garde un sprite neutre (écart documenté).
+        BlockBreak { .. } | BlockDust => &["generic_0"],
+        CriticalHit => &["critical_hit"],
+        Explosion => &[
+            "explosion_0",
+            "explosion_1",
+            "explosion_2",
+            "explosion_3",
+            "explosion_4",
+            "explosion_5",
+            "explosion_6",
+            "explosion_7",
+            "explosion_8",
+            "explosion_9",
+            "explosion_10",
+            "explosion_11",
+            "explosion_12",
+            "explosion_13",
+            "explosion_14",
+            "explosion_15",
+        ],
+        // `HugeExplosionSeedParticle` est NoRender ; le sprite n'est jamais tiré.
+        ExplosionEmitter => &["explosion_0"],
+        Splash => &["splash_0"],
+        Bubble => &["bubble"],
+        // `smoke.json` / `large_smoke.json` : generic_7 → generic_0.
+        Smoke | LargeSmoke => &[
+            "generic_7",
+            "generic_6",
+            "generic_5",
+            "generic_4",
+            "generic_3",
+            "generic_2",
+            "generic_1",
+            "generic_0",
+        ],
+        Flame => &["flame"],
+        Lava => &["lava"],
+        // `portal.json` : generic_0..generic_7, tiré au hasard par particule.
+        Portal => &["generic_0"],
+        Note => &["note"],
+        Heart => &["heart"],
+        // `happy_villager.json` : glint.png.
+        HappyVillager => &["glint"],
+        // `composter.json` : glint.png.
+        Composter => &["glint"],
+        AngryVillager => &["angry"],
+        // `enchant.json` : sga_a..sga_z, tiré au hasard par particule.
+        Enchantment => &["sga_a"],
+        // `DrippingWater` = `DripHangParticle` (suspendu) → drip_hang.
+        DrippingWater => &["drip_hang"],
+        Rain => &["splash_0"],
+        // `snowflake.json` : generic_7 → generic_0.
+        Snowflake => &[
+            "generic_7",
+            "generic_6",
+            "generic_5",
+            "generic_4",
+            "generic_3",
+            "generic_2",
+            "generic_1",
+            "generic_0",
+        ],
+        Ash => &["generic_0"],
+        Soul => &[
+            "soul_0", "soul_1", "soul_2", "soul_3", "soul_4", "soul_5", "soul_6", "soul_7",
+            "soul_8", "soul_9", "soul_10",
+        ],
+        Glow | WaxOn | WaxOff | ElectricSpark => &["glow"],
+        CampfireSmoke => &["big_smoke_0"],
+        SculkSoul => &[
+            "sculk_soul_0",
+            "sculk_soul_1",
+            "sculk_soul_2",
+            "sculk_soul_3",
+            "sculk_soul_4",
+            "sculk_soul_5",
+            "sculk_soul_6",
+            "sculk_soul_7",
+            "sculk_soul_8",
+            "sculk_soul_9",
+            "sculk_soul_10",
+        ],
+        // `vibration.json` : un seul sprite `vibration`.
+        Vibration => &["vibration"],
+        // `shriek.json` : un seul sprite `shriek`.
+        Shriek => &["shriek"],
+        // `totem_of_undying.json` : glitter_7 → glitter_0.
+        Totem => &[
+            "glitter_7",
+            "glitter_6",
+            "glitter_5",
+            "glitter_4",
+            "glitter_3",
+            "glitter_2",
+            "glitter_1",
+            "glitter_0",
+        ],
+        // `dragon_breath.json` : generic_5..generic_7.
+        DragonBreath => &["generic_5", "generic_6", "generic_7"],
+        // `entity_effect.json` : generic_0..generic_7 (SpellParticle).
+        EntityEffect => &[
+            "generic_0",
+            "generic_1",
+            "generic_2",
+            "generic_3",
+            "generic_4",
+            "generic_5",
+            "generic_6",
+            "generic_7",
+        ],
+        DamageIndicator => &["damage"],
+        // `ParticleTypes.EXPLOSION` (`HugeExplosionParticle`) : même atlas que
+        // `EXPLODE`, 16 frames explosion_0..explosion_15.
+        HugeExplosion => &[
+            "explosion_0",
+            "explosion_1",
+            "explosion_2",
+            "explosion_3",
+            "explosion_4",
+            "explosion_5",
+            "explosion_6",
+            "explosion_7",
+            "explosion_8",
+            "explosion_9",
+            "explosion_10",
+            "explosion_11",
+            "explosion_12",
+            "explosion_13",
+            "explosion_14",
+            "explosion_15",
+        ],
+        // `soul_fire_flame.json` : sprite `soul_fire_flame`.
+        SoulFlame => &["soul_fire_flame"],
+        // `small_flame.json` : même sprite `flame`, moitié de taille.
+        SmallFlame => &["flame"],
+        // `campfire_signal_smoke.json` : mêmes frames que la fumée de camp.
+        CampfireSignalSmoke => &["big_smoke_0"],
+        // `sweep_attack.json` : 8 frames `sweep_0..sweep_7`.
+        SweepAttack => &[
+            "sweep_0", "sweep_1", "sweep_2", "sweep_3", "sweep_4", "sweep_5", "sweep_6",
+            "sweep_7",
+        ],
+        // `dust.json` : generic_7 → generic_0 (même atlas que `smoke`).
+        Dust { .. } => &[
+            "generic_7",
+            "generic_6",
+            "generic_5",
+            "generic_4",
+            "generic_3",
+            "generic_2",
+            "generic_1",
+            "generic_0",
+        ],
+        // `ParticleTypes.ITEM` : la texture est l'icône de l'item dans
+        // l'atlas dynamique ; ce sprite n'est qu'un repli/test (aucun
+        // `particles/item.json` dans les assets).
+        Item { .. } => &["generic_0"],
+        // `firework.json` : spark_7 → spark_0 (`setSpriteFromAge`).
+        Firework { .. } => &[
+            "spark_7", "spark_6", "spark_5", "spark_4", "spark_3", "spark_2", "spark_1",
+            "spark_0",
+        ],
+        // `flash.json` : unique sprite `flash`.
+        FireworkFlash => &["flash"],
+    }
+}
+
+/// Cellule 4×4 d'une icône d'item (`BreakingItemParticle.getU0/getU1`) :
+/// `uo/4..(uo+1)/4` de la sous-région d'atlas.
+fn item_uv_subrect(
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+    u: u8,
+    v: u8,
+) -> ([f32; 2], [f32; 2]) {
+    let u = (u.min(3) as f32) / 4.0;
+    let v = (v.min(3) as f32) / 4.0;
+    let du = uv_max[0] - uv_min[0];
+    let dv = uv_max[1] - uv_min[1];
+    (
+        [uv_min[0] + du * u, uv_min[1] + dv * v],
+        [uv_min[0] + du * (u + 0.25), uv_min[1] + dv * (v + 0.25)],
+    )
+}
+
+/// Frame courante pour `age01 ∈ [0, 1]` (indexation linéaire, comme
+/// `SpriteSet.get(age, lifetime)`).
+fn kind_texture_name_at(kind: ParticleKind, age01: f32) -> &'static str {
+    let frames = kind_texture_frames(kind);
+    if frames.len() <= 1 {
+        return frames[0];
+    }
+    let idx = ((age01.clamp(0.0, 1.0) * frames.len() as f32) as usize).min(frames.len() - 1);
+    frames[idx]
+}
+
+/// Atlas CPU des textures `assets/minecraft/textures/particle/*.png`.
+struct ParticleAtlas {
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    regions: std::collections::HashMap<String, ([f32; 2], [f32; 2])>,
+    fallback: ([f32; 2], [f32; 2]),
+}
+
+impl ParticleAtlas {
+    fn load(device: &wgpu::Device, queue: &wgpu::Queue, assets_root: &std::path::Path) -> Self {
+        let dir = assets_root.join("minecraft/textures/particle");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .map(|it| {
+                it.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        let columns = PARTICLE_ATLAS_COLUMNS.max(1);
+        let rows = ((files.len().max(1) as u32).div_ceil(columns)).max(1);
+        let cell = PARTICLE_ATLAS_CELL;
+        let width = columns * cell;
+        let height = rows * cell;
+        let mut atlas =
+            image::RgbaImage::from_pixel(width, height, image::Rgba([255, 0, 255, 255]));
+        let mut regions = std::collections::HashMap::new();
+        let mut fallback = (
+            [0.0, 0.0],
+            [cell as f32 / width as f32, cell as f32 / height as f32],
+        );
+        for (i, path) in files.iter().enumerate() {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(img) = image::open(path) else {
+                continue;
+            };
+            let rgba = image::imageops::resize(
+                &img.to_rgba8(),
+                cell,
+                cell,
+                image::imageops::FilterType::Nearest,
+            );
+            let col = i as u32 % columns;
+            let row = i as u32 / columns;
+            image::imageops::replace(
+                &mut atlas,
+                &rgba,
+                col as i64 * cell as i64,
+                row as i64 * cell as i64,
+            );
+            let uv_min = [
+                (col * cell) as f32 / width as f32,
+                (row * cell) as f32 / height as f32,
+            ];
+            let uv_max = [
+                ((col + 1) * cell) as f32 / width as f32,
+                ((row + 1) * cell) as f32 / height as f32,
+            ];
+            if i == 0 {
+                fallback = (uv_min, uv_max);
+            }
+            regions.insert(stem.to_string(), (uv_min, uv_max));
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Particle Atlas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            atlas.as_raw(),
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Particle Sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        Self {
+            view,
+            sampler,
+            regions,
+            fallback,
+        }
+    }
+
+    /// UV de la frame courante (`age01`) ; repli sur la première texture
+    /// chargée si le PNG est absent.
+    fn uv_at(&self, kind: ParticleKind, age01: f32) -> ([f32; 2], [f32; 2]) {
+        self.regions
+            .get(kind_texture_name_at(kind, age01))
+            .copied()
+            .unwrap_or(self.fallback)
+    }
+}
+
+/// Instance de quad billboard envoyée au vertex shader.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParticleInstance {
+    /// Position **relative à la caméra** (évite les grandes coordonnées).
+    position: [f32; 3],
+    size: f32,
+    color: [f32; 4],
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
+}
+
+impl ParticleInstance {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Self>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 12,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 40,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParticleUniforms {
+    /// `mvp · T(caméra)` : les instances sont relatives à la caméra.
+    mvp: [[f32; 4]; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    fog_color: [f32; 4],
+    fog_start: f32,
+    fog_end: f32,
+    day_light: f32,
+    _pad: f32,
+}
+
+/// Pass GPU des particules : un quad static + un buffer d'instances reconstruit
+/// depuis [`ParticleSystem::render_data`]. Plafonné par `MAX_PARTICLES`.
+pub struct ParticleRenderer {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    /// Bind group de l'atlas dynamique pour les éclats d'item
+    /// (`ParticleKind::Item`) : leur icône n'existe pas dans l'atlas
+    /// `textures/particle`.
+    item_bind_group: wgpu::BindGroup,
+    /// UV des icônes d'item, clé = nom d'atlas (`minecraft_textures_item_*`).
+    item_uvs: std::collections::HashMap<String, ([f32; 2], [f32; 2])>,
+    item_fallback: ([f32; 2], [f32; 2]),
+    ubo: wgpu::Buffer,
+    quad_vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    instance_buffer: wgpu::Buffer,
+    instance_capacity: usize,
+    /// Instances normales (atlas particules), puis éclats d'item.
+    normal_count: u32,
+    item_count: u32,
+    count: u32,
+    atlas: ParticleAtlas,
+}
+
+impl ParticleRenderer {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        assets_root: &std::path::Path,
+        texture_atlas: &crate::render::atlas_dynamic::DynamicTextureAtlas,
+    ) -> Self {
+        use wgpu::util::DeviceExt;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Particle Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
+        });
+        let atlas = ParticleAtlas::load(device, queue, assets_root);
+        // Icônes d'items : l'atlas dynamique global contient déjà
+        // `textures/item/*.png` (et les icônes de blocs) sous leurs noms
+        // `minecraft_textures_*`.
+        let item_uvs: std::collections::HashMap<String, ([f32; 2], [f32; 2])> = texture_atlas
+            .entries
+            .iter()
+            .map(|(name, entry)| {
+                (
+                    name.clone(),
+                    (
+                        [entry.uv.u_min, entry.uv.v_min],
+                        [entry.uv.u_max, entry.uv.v_max],
+                    ),
+                )
+            })
+            .collect();
+        let item_fallback = item_uvs
+            .values()
+            .next()
+            .copied()
+            .unwrap_or(([0.0, 0.0], [1.0, 1.0]));
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Particle Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<ParticleUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Particle Pipeline Layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let ubo = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Particle UBO"),
+            size: std::mem::size_of::<ParticleUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Particle Bind Group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&atlas.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ubo.as_entire_binding(),
+                },
+            ],
+        });
+        let item_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Particle Item Bind Group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture_atlas.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&texture_atlas.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: ubo.as_entire_binding(),
+                },
+            ],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Particle Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                buffers: &[
+                    // Quad unité : 4 coins en (x, y).
+                    wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x2,
+                        }],
+                    },
+                    ParticleInstance::desc(),
+                ],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_main",
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                // `ParticleRenderType.*.begin` : `depthMask(true)` pour toutes
+                // les couches de particules (TERRAIN_SHEET, OPAQUE, LIT,
+                // TRANSLUCENT).
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+        });
+
+        let quad = [[-0.5f32, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+        let quad_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Particle Quad Vertex Buffer"),
+            contents: bytemuck::cast_slice(&quad),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index = [0u32, 1, 2, 0, 2, 3];
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Particle Index Buffer"),
+            contents: bytemuck::cast_slice(&index),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let instance_capacity = 256;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Particle Instance Buffer"),
+            size: (instance_capacity * std::mem::size_of::<ParticleInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            pipeline,
+            bind_group,
+            item_bind_group,
+            item_uvs,
+            item_fallback,
+            ubo,
+            quad_vertex_buffer,
+            index_buffer,
+            instance_buffer,
+            instance_capacity,
+            normal_count: 0,
+            item_count: 0,
+            count: 0,
+            atlas,
+        }
+    }
+
+    /// Nombre d'instances du dernier `prepare`.
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// UV d'une instance : atlas des particules, sauf `Item` (icône de
+    /// l'atlas dynamique + cellule 4×4).
+    fn instance_uv(&self, d: &ParticleRenderData) -> ([f32; 2], [f32; 2]) {
+        match d.kind {
+            // `TerrainParticle` échantillonne la texture du bloc (atlas des
+            // blocs), pas `particle/generic_0` : une cellule 4×4 opaque au
+            // lieu d'un seul texel visible (particules « minuscules »).
+            ParticleKind::BlockBreak { block_id, u, v } => {
+                // `BlockModelShaper.getParticleIcon` : les blocs d'herbe/terre
+                // utilisent le modèle `block/dirt` (particule `block/dirt`),
+                // pas leur icône de dessus (`grass_block_top` en niveaux de
+                // gris, qui donnait des éclats gris non teintés).
+                let name = crate::minecraft_data::block_name(block_id);
+                let key = match name {
+                    "grass_block" | "mycelium" | "podzol" | "dirt_path" | "farmland" => {
+                        "minecraft_textures_block_dirt"
+                    }
+                    _ => crate::registry::icon(block_id).unwrap_or(""),
+                };
+                let (uv_min, uv_max) = self
+                    .item_uvs
+                    .get(key)
+                    .copied()
+                    .unwrap_or(self.item_fallback);
+                item_uv_subrect(uv_min, uv_max, u, v)
+            }
+            ParticleKind::Item { item_id, u, v } => {
+                let key = crate::minecraft_data::item_icon(item_id);
+                let (uv_min, uv_max) = self
+                    .item_uvs
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(self.item_fallback);
+                item_uv_subrect(uv_min, uv_max, u, v)
+            }
+            _ => self.atlas.uv_at(d.kind, d.age01),
+        }
+    }
+
+    /// Reconstruit le buffer d'instances depuis `render_data` (déterministe,
+    /// ordre du `ParticleSystem`, plafonné à `MAX_PARTICLES`).
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mvp: &[[f32; 4]; 4],
+        camera: [f32; 3],
+        data: &[ParticleRenderData],
+        fog_color: [f32; 3],
+        fog_start: f32,
+        fog_end: f32,
+    ) {
+        let limit = data.len().min(MAX_PARTICLES);
+        let mut normal: Vec<ParticleInstance> = Vec::new();
+        let mut items: Vec<ParticleInstance> = Vec::new();
+        for d in data.iter().take(limit) {
+            let (uv_min, uv_max) = self.instance_uv(d);
+            // L'alpha est déjà calculé par `ParticleSystem::render_data`
+            // (fondu du feu de camp) : plus de fondu générique inventé.
+            let alpha = d.color[3].clamp(0.0, 1.0);
+            let instance = ParticleInstance {
+                position: [
+                    d.position.x - camera[0],
+                    d.position.y - camera[1],
+                    d.position.z - camera[2],
+                ],
+                size: d.size.max(0.0),
+                color: [d.color[0], d.color[1], d.color[2], alpha],
+                uv_min,
+                uv_max,
+            };
+            // `Item` et `BlockBreak` échantillonnent l'atlas des blocs/items
+            // (deuxième bind group) ; les autres restent sur l'atlas de
+            // `textures/particle/*`.
+            if matches!(
+                d.kind,
+                ParticleKind::Item { .. } | ParticleKind::BlockBreak { .. }
+            ) {
+                items.push(instance);
+            } else {
+                normal.push(instance);
+            }
+        }
+        self.normal_count = normal.len() as u32;
+        self.item_count = items.len() as u32;
+        self.count = self.normal_count + self.item_count;
+        if self.count == 0 {
+            return;
+        }
+        let instances: Vec<ParticleInstance> =
+            normal.into_iter().chain(items.into_iter()).collect();
+        if instances.len() > self.instance_capacity {
+            self.instance_capacity = instances.len().next_power_of_two();
+            self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Particle Instance Buffer (grown)"),
+                size: (self.instance_capacity * std::mem::size_of::<ParticleInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        // Base caméra : colonnes 0..2 de `mvp` (rotation × projection) ; les
+        // lignes correspondantes donnent les axes écran en espace monde.
+        let row = |r: usize| {
+            let v = [mvp[0][r], mvp[1][r], mvp[2][r]];
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            if len > 1e-6 {
+                [v[0] / len, v[1] / len, v[2] / len, 0.0]
+            } else {
+                [1.0, 0.0, 0.0, 0.0]
+            }
+        };
+        let right = row(0);
+        let up = row(1);
+        let uniforms = ParticleUniforms {
+            mvp: super::mvp_relative_to(mvp, camera),
+            right,
+            up,
+            fog_color: [fog_color[0], fog_color[1], fog_color[2], 1.0],
+            fog_start,
+            fog_end,
+            day_light: 1.0,
+            _pad: 0.0,
+        };
+        queue.write_buffer(&self.ubo, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if self.count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_vertex_buffer(0, self.quad_vertex_buffer.slice(..));
+        pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        if self.normal_count > 0 {
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw_indexed(0..6, 0, 0..self.normal_count);
+        }
+        if self.item_count > 0 {
+            pass.set_bind_group(0, &self.item_bind_group, &[]);
+            pass.draw_indexed(
+                0..6,
+                0,
+                self.normal_count..self.normal_count + self.item_count,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgmath::InnerSpace;
+
+    fn v(x: f32, y: f32, z: f32) -> Vector3<f32> {
+        Vector3::new(x, y, z)
+    }
+
+    fn manual_particle(kind: ParticleKind, pos: Vector3<f32>) -> Particle {
+        Particle {
+            kind,
+            position: pos,
+            velocity: v(0.0, 0.0, 0.0),
+            age: 0,
+            max_age: 100,
+            size: 0.2,
+            color: [0.5, 0.5, 0.5, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
+        }
+    }
+
+    #[test]
+    fn spawn_count_and_position_bounds() {
+        let mut ps = ParticleSystem::new(42);
+        let center = v(10.0, 64.0, -3.0);
+        ps.spawn(ParticleKind::Smoke, center, 128, 0.5, 0.2);
+
+        assert_eq!(ps.len(), 128);
+        assert!(!ps.is_empty());
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::Smoke);
+            assert!((p.position.x - center.x).abs() <= 0.5 + 1e-6);
+            assert!((p.position.y - center.y).abs() <= 0.5 + 1e-6);
+            assert!((p.position.z - center.z).abs() <= 0.5 + 1e-6);
+            assert_eq!(p.age, 0);
+            assert!(p.max_age > 0);
+            assert!(p.size > 0.0);
+            assert!(p.gravity == kind_spec(ParticleKind::Smoke).gravity);
+            for c in p.color {
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+            // Vitesse bornée par `speed` (facteur 0.5..1.0).
+            assert!(p.velocity.magnitude() <= 0.2 + 1e-6);
+        }
+    }
+
+    #[test]
+    fn spawn_handles_absurd_arguments() {
+        let mut ps = ParticleSystem::new(7);
+        // Arguments non finis : traités comme 0, aucune panic.
+        ps.spawn(
+            ParticleKind::Flame,
+            v(0.0, 0.0, 0.0),
+            3,
+            f32::NAN,
+            f32::INFINITY,
+        );
+        assert_eq!(ps.len(), 3);
+        for p in ps.iter() {
+            assert!(p.position.x.is_finite() && p.velocity.x.is_finite());
+        }
+
+        // Un count énorme est tronqué par appel puis par le plafond global.
+        ps.spawn(ParticleKind::Flame, v(0.0, 0.0, 0.0), usize::MAX, 1.0, 1.0);
+        assert_eq!(ps.len(), 3 + MAX_SPAWN_PER_CALL);
+        for _ in 0..8 {
+            ps.spawn(ParticleKind::Flame, v(0.0, 0.0, 0.0), usize::MAX, 1.0, 1.0);
+        }
+        assert_eq!(ps.len(), MAX_PARTICLES);
+        assert!(ps.len() <= MAX_PARTICLES);
+    }
+
+    #[test]
+    fn tick_ages_then_removes() {
+        let mut ps = ParticleSystem::new(1);
+        ps.particles
+            .push(manual_particle(ParticleKind::Smoke, v(0.0, 0.0, 0.0)));
+        ps.particles[0].max_age = 5;
+
+        ps.tick(0);
+        assert_eq!(ps.particles[0].age, 0);
+
+        ps.tick(2);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.particles[0].age, 2);
+
+        // age 2 -> 5 : la particule expire et est retirée.
+        ps.tick(3);
+        assert_eq!(ps.len(), 0);
+        assert!(ps.is_empty());
+
+        // Les particules expirées ne reviennent pas.
+        ps.tick(10);
+        assert!(ps.is_empty());
+    }
+
+    #[test]
+    fn gravity_and_drag_integrate_velocity() {
+        let mut ps = ParticleSystem::new(3);
+        let mut p = manual_particle(ParticleKind::BlockDust, v(0.0, 10.0, 0.0));
+        p.gravity = 1.0;
+        p.velocity = v(1.0, 0.0, 0.0);
+        ps.particles.push(p);
+
+        ps.tick(1);
+        let p = &ps.particles[0];
+        // gravité : yd -= 0.04 ; position += vitesse ; puis friction 0.98.
+        // La vitesse stockée est donc post-friction (-0.04 * 0.98).
+        assert!(
+            (p.velocity.y + 0.04 * DEFAULT_FRICTION).abs() < 1e-6,
+            "vy = {}",
+            p.velocity.y
+        );
+        assert!((p.velocity.x - 0.98).abs() < 1e-6, "vx = {}", p.velocity.x);
+        assert!((p.position.x - 1.0).abs() < 1e-6);
+        assert!((p.position.y - (10.0 - 0.04)).abs() < 1e-6);
+
+        // Deuxième tick : la gravité s'ajoute à la vitesse déjà amortie, puis
+        // la friction est appliquée de nouveau.
+        ps.tick(1);
+        let p = &ps.particles[0];
+        assert!((p.velocity.y + (0.04 + 0.04 * DEFAULT_FRICTION) * DEFAULT_FRICTION).abs() < 1e-6);
+        assert!((p.position.y - (10.0 - 0.04 - (0.04 + 0.04 * DEFAULT_FRICTION))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn block_break_color_is_deterministic() {
+        // Même id -> même couleur, sans dépendre du RNG ni de l'ordre.
+        let a = block_break_color(1);
+        let b = block_break_color(1);
+        assert_eq!(a, b);
+        assert_eq!(a[3], 1.0);
+        for c in a {
+            assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+        }
+
+        // La palette par nom est bien utilisée (et reste distincte d'un bloc
+        // neutre), sans dépendre du registre chargé.
+        let grass = block_break_color_for_name("grass_block", 8);
+        let stone = block_break_color_for_name("stone", 1);
+        assert_ne!(grass, stone);
+        assert!(
+            grass[1] > grass[0] && grass[1] > grass[2],
+            "teinte herbe = {:?}",
+            grass
+        );
+        let red_sandstone = block_break_color_for_name("red_sandstone", 1);
+        assert!(red_sandstone[0] > red_sandstone[2]);
+        let neutral = block_break_color_for_name("", 1);
+        for c in neutral {
+            assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+        }
+
+        // Y compris pour un id hors registre (repli neutre).
+        let unknown = block_break_color(u16::MAX);
+        assert_eq!(unknown, block_break_color(u16::MAX));
+
+        // Le spawn block-break reproduit `ParticleEngine.destroy` (cube plein :
+        // 4×4×4 = 64 particules), couleur `TerrainParticle` 0.6 et cellule
+        // 4×4 de la texture du bloc.
+        let center = v(1.0, 2.0, 3.0);
+        let mut p1 = ParticleSystem::new(11);
+        let mut p2 = ParticleSystem::new(99);
+        p1.spawn_block_break(7, center);
+        p2.spawn_block_break(7, v(4.0, 5.0, 6.0));
+        assert_eq!(p1.len(), 64);
+        assert_eq!(p2.len(), 64);
+        for p in p1.iter() {
+            assert_eq!(p.color, [0.6, 0.6, 0.6, 1.0]);
+            match p.kind {
+                ParticleKind::BlockBreak { block_id, u, v } => {
+                    assert_eq!(block_id, 7);
+                    assert!(u < 4 && v < 4, "cellule 4×4 : {u}/{v}");
+                }
+                other => panic!("BlockBreak attendu, obtenu {other:?}"),
+            }
+            assert_eq!(p.gravity, 1.0);
+            // Largeur totale du quad = 2 × quadSize ; `TerrainParticle` divise
+            // `quadSize` par 2 : 0.05..0.1 de demi-largeur → 0.1..0.2.
+            assert!((0.1..=0.2).contains(&p.size), "taille {}", p.size);
+            assert!((p.position.x - center.x).abs() <= 0.5 + 1e-6);
+            assert!((p.position.y - center.y).abs() <= 0.5 + 1e-6);
+            assert!((p.position.z - center.z).abs() <= 0.5 + 1e-6);
+        }
+        for p in p2.iter() {
+            assert_eq!(p.color, [0.6, 0.6, 0.6, 1.0]);
+            assert!(matches!(
+                p.kind,
+                ParticleKind::BlockBreak { block_id: 7, .. }
+            ));
+        }
+        // Variante teintée biome : `0.6 × BlockColors.getColor` par canal.
+        let mut tinted = ParticleSystem::new(12);
+        tinted.spawn_block_break_tinted(7, center, [0.25, 0.75, 0.5]);
+        assert_eq!(tinted.len(), 64);
+        for p in tinted.iter() {
+            assert!((p.color[0] - 0.15).abs() < 1e-6);
+            assert!((p.color[1] - 0.45).abs() < 1e-6);
+            assert!((p.color[2] - 0.30).abs() < 1e-6);
+            assert_eq!(p.color[3], 1.0);
+        }
+    }
+
+    #[test]
+    fn rng_is_deterministic_and_not_stuck() {
+        let mut a = ParticleSystem::new(0xDEAD_BEEF);
+        let mut b = ParticleSystem::new(0xDEAD_BEEF);
+        for (pa, pb) in [
+            (ParticleKind::Note, ParticleKind::Note),
+            (ParticleKind::Enchantment, ParticleKind::Enchantment),
+            (ParticleKind::DragonBreath, ParticleKind::DragonBreath),
+        ] {
+            a.spawn(pa, v(0.5, 70.0, 0.5), 32, 1.0, 0.4);
+            b.spawn(pb, v(0.5, 70.0, 0.5), 32, 1.0, 0.4);
+        }
+        assert_eq!(a.particles, b.particles);
+
+        // Graine différente -> état différent.
+        let mut c = ParticleSystem::new(0xDEAD_BEEE);
+        c.spawn(ParticleKind::Note, v(0.5, 70.0, 0.5), 32, 1.0, 0.4);
+        assert_ne!(a.particles[..32], c.particles[..]);
+
+        // Graine 0 : point fixe de xorshift évité.
+        let mut z = ParticleSystem::new(0);
+        let first = z.next_u32();
+        let second = z.next_u32();
+        assert_ne!(first, 0);
+        assert_ne!(first, second);
+
+        // La suite de tirages reste dans [0, 1).
+        for _ in 0..1_000 {
+            let f = z.next_f32();
+            assert!((0.0..1.0).contains(&f));
+        }
+    }
+
+    #[test]
+    fn render_data_is_deterministic_and_bounded() {
+        let mut ps = ParticleSystem::new(5);
+        assert!(ps.render_data().is_empty());
+
+        ps.spawn(ParticleKind::Portal, v(0.0, 64.0, 0.0), 20, 0.5, 0.1);
+        ps.tick(3);
+        let data = ps.render_data();
+        assert_eq!(data.len(), 20);
+        for (d, p) in data.iter().zip(ps.iter()) {
+            assert_eq!(d.kind, p.kind);
+            assert_eq!(d.position, p.position);
+            // `PortalParticle.getQuadSize` : la taille rendue est <= taille de base.
+            assert!(d.size > 0.0 && d.size <= p.size + 1e-6);
+            assert_eq!(d.color, p.color);
+            assert!((0.0..=1.0).contains(&d.age01));
+            assert!((d.age01 - p.age as f32 / p.max_age as f32).abs() < 1e-6);
+        }
+
+        // Deux systèmes identiques produisent exactement les mêmes données.
+        let mut same = ParticleSystem::new(5);
+        same.spawn(ParticleKind::Portal, v(0.0, 64.0, 0.0), 20, 0.5, 0.1);
+        same.tick(3);
+        assert_eq!(data, same.render_data());
+    }
+
+    #[test]
+    fn culling_and_custom_retain() {
+        let mut ps = ParticleSystem::new(8);
+        ps.particles
+            .push(manual_particle(ParticleKind::Smoke, v(1.0, 0.0, 0.0)));
+        ps.particles
+            .push(manual_particle(ParticleKind::Smoke, v(5.0, 0.0, 0.0)));
+        ps.particles
+            .push(manual_particle(ParticleKind::Smoke, v(20.0, 0.0, 0.0)));
+        assert_eq!(ps.len(), 3);
+
+        ps.cull(v(0.0, 0.0, 0.0), 10.0);
+        assert_eq!(ps.len(), 2);
+        assert!(ps.iter().all(|p| p.position.x <= 10.0));
+
+        // Rayon nul : ne garde que le centre exact.
+        ps.cull(v(5.0, 0.0, 0.0), 0.0);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.iter().next().unwrap().position, v(5.0, 0.0, 0.0));
+
+        // Rayon non fini : culling ignoré (pas de vidage accidentel).
+        ps.cull(v(0.0, 0.0, 0.0), f32::INFINITY);
+        assert_eq!(ps.len(), 1);
+
+        ps.particles
+            .push(manual_particle(ParticleKind::Flame, v(0.0, 0.0, 0.0)));
+        ps.retain(|p| p.kind == ParticleKind::Flame);
+        assert_eq!(ps.len(), 1);
+
+        ps.particles[0].age = ps.particles[0].max_age;
+        ps.retain_alive();
+        assert!(ps.is_empty());
+    }
+
+    /// Chaque type de particule pointe une texture `particle/*.png` existante
+    /// (mapping déterministe, sans allocation).
+    #[test]
+    fn kinds_map_to_existing_particle_textures() {
+        let dir = std::path::Path::new("assets/minecraft/textures/particle");
+        let kinds = [
+            ParticleKind::BlockDust,
+            ParticleKind::CriticalHit,
+            ParticleKind::Explosion,
+            ParticleKind::Splash,
+            ParticleKind::Bubble,
+            ParticleKind::Smoke,
+            ParticleKind::LargeSmoke,
+            ParticleKind::Flame,
+            ParticleKind::Lava,
+            ParticleKind::Portal,
+            ParticleKind::Note,
+            ParticleKind::Heart,
+            ParticleKind::HappyVillager,
+            ParticleKind::Composter,
+            ParticleKind::AngryVillager,
+            ParticleKind::Enchantment,
+            ParticleKind::DrippingWater,
+            ParticleKind::Rain,
+            ParticleKind::Snowflake,
+            ParticleKind::Ash,
+            ParticleKind::Soul,
+            ParticleKind::Glow,
+            ParticleKind::CampfireSmoke,
+            ParticleKind::WaxOn,
+            ParticleKind::WaxOff,
+            ParticleKind::SculkSoul,
+            ParticleKind::ElectricSpark,
+            ParticleKind::Totem,
+            ParticleKind::DragonBreath,
+            ParticleKind::DamageIndicator,
+            ParticleKind::HugeExplosion,
+            ParticleKind::SoulFlame,
+            ParticleKind::SmallFlame,
+            ParticleKind::CampfireSignalSmoke,
+            ParticleKind::SweepAttack,
+            ParticleKind::Dust { rgb: 0xFF0000 },
+            ParticleKind::Item {
+                item_id: 0,
+                u: 0,
+                v: 0,
+            },
+        ];
+        for kind in kinds {
+            let name = kind_texture_name(kind);
+            let path = dir.join(format!("{name}.png"));
+            assert!(path.is_file(), "texture manquante pour {kind:?} : {name}");
+        }
+    }
+
+    /// Toutes les frames d'animation référencées existent (pas seulement la
+    /// première) et l'ordre suit `assets/minecraft/particles/*.json`.
+    #[test]
+    fn toutes_les_frames_animees_existent() {
+        let dir = std::path::Path::new("assets/minecraft/textures/particle");
+        let kinds = [
+            ParticleKind::Explosion,
+            ParticleKind::Smoke,
+            ParticleKind::LargeSmoke,
+            ParticleKind::Snowflake,
+            ParticleKind::Soul,
+            ParticleKind::SculkSoul,
+            ParticleKind::Totem,
+            ParticleKind::DragonBreath,
+        ];
+        for kind in kinds {
+            let frames = kind_texture_frames(kind);
+            assert!(frames.len() >= 2, "{kind:?} devrait être animé");
+            for name in frames {
+                let path = dir.join(format!("{name}.png"));
+                assert!(path.is_file(), "frame manquante pour {kind:?} : {name}");
+            }
+        }
+        // Ordres Vanilla (particles/*.json).
+        assert_eq!(kind_texture_frames(ParticleKind::Smoke)[0], "generic_7");
+        assert_eq!(kind_texture_frames(ParticleKind::Smoke)[7], "generic_0");
+        assert_eq!(kind_texture_frames(ParticleKind::Totem)[0], "glitter_7");
+        assert_eq!(kind_texture_frames(ParticleKind::Explosion).len(), 16);
+        assert_eq!(kind_texture_frames(ParticleKind::Soul).len(), 11);
+    }
+
+    #[test]
+    fn damage_indicator_spawns_and_expires() {
+        assert_eq!(kind_texture_name(ParticleKind::DamageIndicator), "damage");
+        let mut ps = ParticleSystem::new(11);
+        ps.spawn(
+            ParticleKind::DamageIndicator,
+            v(3.0, 64.0, 3.0),
+            6,
+            0.4,
+            0.05,
+        );
+        assert_eq!(ps.len(), 6);
+        for p in ps.iter() {
+            assert_eq!(p.kind, ParticleKind::DamageIndicator);
+            // `DamageIndicatorProvider` : `setLifetime(20)`, sprite rouge ;
+            // couleur héritée de `CritParticle` (gris `r·0.3+0.6`).
+            assert_eq!(p.max_age, 20);
+            assert_eq!(p.gravity, 0.5);
+            assert_eq!(p.friction, 0.7);
+            assert!((0.6..=0.9).contains(&p.color[0]));
+            assert_eq!(p.color[0], p.color[1]);
+            assert_eq!(p.color[1], p.color[2]);
+            assert_eq!(p.color[3], 1.0);
+        }
+        // Durée de vie de 20 ticks : plus rien après 21 ticks.
+        ps.tick(21);
+        ps.retain_alive();
+        assert!(ps.is_empty());
+    }
+
+    /// Tailles totales dérivées du `quadSize` Java (`2 × quadSize`).
+    #[test]
+    fn tailles_de_quad_vanilla() {
+        let default = kind_spec(ParticleKind::Flame);
+        assert_eq!(default.size, (0.2, 0.4)); // 2 × [0.1, 0.2]
+        assert_eq!(kind_spec(ParticleKind::BlockDust).size, (0.1, 0.2));
+        assert_eq!(kind_spec(ParticleKind::Smoke).size, (0.15, 0.3)); // ×0.75
+        assert_eq!(kind_spec(ParticleKind::LargeSmoke).size, (0.375, 0.75)); // ×0.75×2.5
+        assert_eq!(kind_spec(ParticleKind::CampfireSmoke).size, (0.6, 1.2)); // ×3
+        assert_eq!(kind_spec(ParticleKind::Portal).size, (0.1, 0.14));
+        assert_eq!(kind_spec(ParticleKind::Enchantment).size, (0.04, 0.14));
+        assert_eq!(kind_spec(ParticleKind::Snowflake).size, (0.2, 0.4));
+
+        // Le quad Rust va de -0.5 à +0.5 : une taille de 0.2..0.4 donne bien
+        // une demi-largeur de 0.1..0.2, identique à `quadSize`.
+        for kind in [
+            ParticleKind::Flame,
+            ParticleKind::Splash,
+            ParticleKind::Rain,
+            ParticleKind::Snowflake,
+        ] {
+            let mut ps = ParticleSystem::new(3);
+            ps.spawn(kind, v(0.0, 0.0, 0.0), 16, 0.0, 0.0);
+            for p in ps.iter() {
+                let half = p.size * 0.5;
+                assert!((0.1..=0.2).contains(&half), "demi-largeur = {half}");
+            }
+        }
+    }
+
+    /// Gravité/friction issues des classes Java (accélération = 0.04·gravity).
+    #[test]
+    fn gravite_et_friction_vanilla() {
+        // `Particle.tick` : 0.04·gravity.
+        let cases = [
+            (ParticleKind::BlockDust, 1.0, 0.98),
+            (ParticleKind::CriticalHit, 0.5, 0.7),
+            (ParticleKind::Smoke, -0.1, 0.96),
+            (ParticleKind::Lava, 0.75, 0.999),
+            (ParticleKind::Snowflake, 0.225, 1.0),
+            (ParticleKind::Note, 0.0, 0.66),
+            (ParticleKind::Heart, 0.0, 0.86),
+            (ParticleKind::Flame, 0.0, 0.96),
+            (ParticleKind::Ash, 0.1, 0.96),
+            (ParticleKind::Totem, 0.0, 0.6),
+        ];
+        for (kind, gravity, friction) in cases {
+            let spec = kind_spec(kind);
+            assert_eq!(spec.gravity, gravity, "{kind:?}");
+            assert_eq!(spec.friction, friction, "{kind:?}");
+        }
+
+        // `WaterDropParticle`/`SplashParticle` appliquent `gravity` directement :
+        // l'accélération équivalente est 0.06 et 0.04 bloc/tick².
+        assert!((0.04 * kind_spec(ParticleKind::Rain).gravity - 0.06).abs() < 1e-6);
+        assert!((0.04 * kind_spec(ParticleKind::Splash).gravity - 0.04).abs() < 1e-6);
+        // `BubbleParticle` : `yd += 0.002` par tick.
+        assert!((0.04 * kind_spec(ParticleKind::Bubble).gravity - (-0.002)).abs() < 1e-6);
+
+        // Vérification dynamique d'un tick de pluie : vy = -0.06 · friction.
+        let mut ps = ParticleSystem::new(4);
+        ps.spawn(ParticleKind::Rain, v(0.0, 100.0, 0.0), 1, 0.0, 0.0);
+        ps.tick(1);
+        let p = ps.iter().next().unwrap();
+        assert!((p.velocity.y + 0.06 * 0.98).abs() < 1e-6, "vy = {}", p.velocity.y);
+    }
+
+    /// Textures/mapping conformes à `assets/minecraft/particles/*.json`.
+    #[test]
+    fn textures_vanilla_et_animation() {
+        assert_eq!(kind_texture_name(ParticleKind::Smoke), "generic_7");
+        assert_eq!(kind_texture_name(ParticleKind::LargeSmoke), "generic_7");
+        assert_eq!(kind_texture_name(ParticleKind::Portal), "generic_0");
+        assert_eq!(kind_texture_name(ParticleKind::HappyVillager), "glint");
+        assert_eq!(kind_texture_name(ParticleKind::Enchantment), "sga_a");
+        assert_eq!(kind_texture_name(ParticleKind::DrippingWater), "drip_hang");
+        assert_eq!(kind_texture_name(ParticleKind::Snowflake), "generic_7");
+        assert_eq!(kind_texture_name(ParticleKind::Ash), "generic_0");
+        assert_eq!(kind_texture_name(ParticleKind::WaxOn), "glow");
+        assert_eq!(kind_texture_name(ParticleKind::WaxOff), "glow");
+        assert_eq!(kind_texture_name(ParticleKind::ElectricSpark), "glow");
+        assert_eq!(kind_texture_name(ParticleKind::DragonBreath), "generic_5");
+        assert_eq!(kind_texture_name(ParticleKind::Totem), "glitter_7");
+
+        // Animation par âge : smoke 7→0, explosion 0→15, soul 0→10.
+        assert_eq!(
+            kind_texture_name_at(ParticleKind::Smoke, 0.0),
+            "generic_7"
+        );
+        assert_eq!(
+            kind_texture_name_at(ParticleKind::Smoke, 0.99),
+            "generic_0"
+        );
+        assert_eq!(
+            kind_texture_name_at(ParticleKind::Explosion, 1.0),
+            "explosion_15"
+        );
+        assert_eq!(
+            kind_texture_name_at(ParticleKind::Soul, 1.0),
+            "soul_10"
+        );
+        assert_eq!(
+            kind_texture_name_at(ParticleKind::DragonBreath, 1.0),
+            "generic_7"
+        );
+
+        // `ExplosionEmitter` est NoRender : aucune instance GPU.
+        let mut ps = ParticleSystem::new(2);
+        ps.spawn(ParticleKind::ExplosionEmitter, v(0.0, 0.0, 0.0), 8, 0.0, 0.0);
+        assert_eq!(ps.len(), 8);
+        assert!(ps.render_data().is_empty());
+    }
+
+    /// Fondu d'alpha du feu de camp (60 derniers ticks, -0.015/tick).
+    #[test]
+    fn fondu_alpha_feu_de_camp() {
+        let mut p = manual_particle(ParticleKind::CampfireSmoke, v(0.0, 0.0, 0.0));
+        p.max_age = 100;
+        p.color[3] = 0.9;
+        assert!((render_alpha(&p) - 0.9).abs() < 1e-6);
+        p.age = 39; // avant lifetime - 60
+        assert!((render_alpha(&p) - 0.9).abs() < 1e-6);
+        p.age = 40; // premier tick de fondu (age incrémenté)
+        assert!((render_alpha(&p) - (0.9 - 0.015)).abs() < 1e-6);
+        p.age = 50; // 11 ticks de fondu
+        assert!((render_alpha(&p) - (0.9 - 11.0 * 0.015)).abs() < 1e-6);
+        p.age = 99; // 60 ticks : alpha nul (à la tolérance f32 près)
+        assert!(render_alpha(&p).abs() < 1e-6);
+
+        // Aucun autre type ne subit ce fondu inventé auparavant.
+        let mut smoke = manual_particle(ParticleKind::Smoke, v(0.0, 0.0, 0.0));
+        smoke.age = 99;
+        assert_eq!(render_alpha(&smoke), smoke.color[3]);
+    }
+
+    /// Totem : `TrackingEmitter` déterministe (même graine → mêmes particules),
+    /// 30 ticks × 16 essais rejetés hors sphère, vitesse `(d0, d1+0.2, d2)`.
+    #[test]
+    fn totem_activation_deterministe() {
+        let mut a = ParticleSystem::new(0x1234_5678);
+        let mut b = ParticleSystem::new(0x1234_5678);
+        let pos = v(10.0, 64.0, -3.0);
+        a.spawn_totem_activation(pos);
+        b.spawn_totem_activation(pos);
+
+        assert_eq!(a.len(), b.len());
+        assert!(a.len() > 0, "le totem doit émettre des particules");
+        // 30 × 16 = 480 essais au plus ; le rejet sphérique en garde ~52 %.
+        assert!(a.len() <= 480);
+        assert!(a.len() > 200, "{} particules", a.len());
+        for (pa, pb) in a.iter().zip(b.iter()) {
+            assert_eq!(pa.kind, ParticleKind::Totem);
+            assert_eq!(pa.position, pb.position);
+            assert_eq!(pa.velocity, pb.velocity);
+            assert_eq!(pa.max_age, pb.max_age);
+            assert!((60..=71).contains(&pa.max_age), "60 + nextInt(12)");
+            assert_eq!(pa.friction, 0.6);
+            // `quadSize *= 0.75` : largeur totale 0.15..0.3 (Vanilla).
+            assert!((0.15..=0.3).contains(&pa.size), "size = {}", pa.size);
+        }
+    }
+
+    #[test]
+    fn corrupted_particles_are_removed() {
+        let mut ps = ParticleSystem::new(9);
+        let mut nan = manual_particle(ParticleKind::Smoke, v(f32::NAN, 0.0, 0.0));
+        nan.max_age = 50;
+        ps.particles.push(nan);
+        ps.particles
+            .push(manual_particle(ParticleKind::Smoke, v(0.0, 0.0, 0.0)));
+        ps.retain_alive();
+        assert_eq!(ps.len(), 1);
+    }
+
+    /// `NoteParticle` : couleur exacte de `NoteBlock.triggerEvent`
+    /// (`sin(note/24·2π)`), durée 6, vitesse `(note/24, 0, 0)`.
+    #[test]
+    fn note_particle_couleur_et_vitesse() {
+        let mut ps = ParticleSystem::new(3);
+        ps.spawn_note(v(1.0, 2.0, 3.0), 0, v(0.0, 0.0, 0.0));
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::Note);
+        assert_eq!(p.max_age, 6);
+        assert_eq!(p.size, 0.3);
+        assert_eq!(p.velocity, v(0.0, 0.0, 0.0));
+        // note 0 -> t = 0 : r = sin(0)·0.65+0.35 = 0.35,
+        // g = sin(2π/3)·0.65+0.35 ≈ 0.913,
+        // b = sin(4π/3)·0.65+0.35 → négatif, borné à 0.
+        assert!((p.color[0] - 0.35).abs() < 1e-5);
+        assert!((p.color[1] - (0.35 + 0.65 * (2.0 * std::f32::consts::PI / 3.0).sin())).abs() < 1e-5);
+        assert_eq!(p.color[2], 0.0);
+        assert_eq!(p.color[3], 1.0);
+
+        // note 12 (t = 0.5) : rouge .35, vert 0, bleu ≈ .913.
+        let mut ps = ParticleSystem::new(3);
+        ps.spawn_note(v(0.0, 0.0, 0.0), 12, v(0.5, 0.0, 0.0));
+        let p = &ps.particles[0];
+        assert_eq!(p.velocity, v(0.5, 0.0, 0.0));
+        assert!((p.color[0] - 0.35).abs() < 1e-5);
+        assert_eq!(p.color[1], 0.0);
+        assert!((p.color[2] - (0.35 + 0.65 * (std::f32::consts::PI / 3.0).sin())).abs() < 1e-5);
+    }
+
+    /// `EXPLOSION_EMITTER` : NoRender pendant 8 ticks, 6 `HugeExplosion` par
+    /// tick, puis disparition (48 enfants au total).
+    #[test]
+    fn explosion_emitter_genere_ses_enfants() {
+        let mut ps = ParticleSystem::new(13);
+        ps.spawn_explosion(v(4.0, 64.0, 4.0), true);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.particles[0].kind, ParticleKind::ExplosionEmitter);
+        assert!(ps.render_data().is_empty(), "l'émetteur n'est pas rendu");
+
+        ps.tick(1);
+        let children = ps
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::HugeExplosion)
+            .count();
+        assert_eq!(children, 6, "6 explosions au premier tick");
+        // Les enfants naissent autour du centre, dans un cube ±4.
+        for p in ps
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::HugeExplosion)
+        {
+            assert!((p.position.x - 4.0).abs() <= 4.0);
+            assert!((p.position.y - 64.0).abs() <= 4.0);
+            assert!((p.position.z - 4.0).abs() <= 4.0);
+            assert!((6..=9).contains(&p.max_age));
+        }
+
+        ps.tick(7);
+        assert!(
+            ps.particles
+                .iter()
+                .all(|p| p.kind != ParticleKind::ExplosionEmitter),
+            "l'émetteur disparaît après 8 ticks"
+        );
+        let total_children = ps
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::HugeExplosion)
+            .count();
+        // Certains enfants de 6 ticks ont expiré ; il en reste au moins ceux
+        // des derniers ticks.
+        assert!(total_children > 0);
+        assert!(total_children <= 48);
+    }
+
+    /// Explosion directe (`rayon < 2` ou `!interactsWithBlocks`) : une seule
+    /// `HugeExplosionParticle`, sans émetteur.
+    #[test]
+    fn explosion_directe_sans_emetteur() {
+        let mut ps = ParticleSystem::new(17);
+        ps.spawn_explosion(v(0.0, 0.0, 0.0), false);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.particles[0].kind, ParticleKind::HugeExplosion);
+        assert!((6..=9).contains(&ps.particles[0].max_age));
+        assert!(ps.particles[0].size >= 2.0);
+    }
+
+    /// `AttackSweepParticle` : durée 4, largeur 2, couleur grise aléatoire.
+    #[test]
+    fn sweep_attack_particule() {
+        let mut ps = ParticleSystem::new(21);
+        ps.spawn_sweep_attack(v(1.0, 2.0, 3.0));
+        assert_eq!(ps.len(), 1);
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::SweepAttack);
+        assert_eq!(p.max_age, 4);
+        assert_eq!(p.size, 2.0);
+        assert_eq!(p.velocity, v(0.0, 0.0, 0.0));
+        assert_eq!(p.gravity, 0.0);
+        assert!((0.4..=1.0).contains(&p.color[0]));
+        assert_eq!(p.color[0], p.color[1]);
+        assert_eq!(p.color[1], p.color[2]);
+    }
+
+    /// `DustParticle` rouge (`DustParticleOptions.REDSTONE`) : canaux g/b nuls,
+    /// friction 0.96, largeur 0.15, durée 8..40.
+    #[test]
+    fn dust_particle_rouge() {
+        let mut ps = ParticleSystem::new(23);
+        ps.spawn_dust(v(0.5, 64.0, 0.5), 0xFF0000);
+        assert_eq!(ps.len(), 1);
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::Dust { rgb: 0xFF0000 });
+        assert_eq!(p.friction, 0.96);
+        assert_eq!(p.gravity, 0.0);
+        assert_eq!(p.size, 0.15);
+        assert!((8..=40).contains(&p.max_age));
+        assert!(p.color[0] > 0.0 && p.color[0] <= 1.0);
+        assert_eq!(p.color[1], 0.0);
+        assert_eq!(p.color[2], 0.0);
+        assert_eq!(p.color[3], 1.0);
+    }
+
+    /// `BreakingItemParticle` : éclat d'item avec icône/cellule 4×4, gravité
+    /// 1.0, friction 0.98, largeur 0.1..0.2, durée 4..40.
+    #[test]
+    fn item_particle_vanille() {
+        let mut ps = ParticleSystem::new(29);
+        let pos = v(1.0, 2.0, 3.0);
+        let vel = v(0.1, 0.2, -0.1);
+        ps.spawn_item_particle(264, pos, vel); // diamond
+        assert_eq!(ps.len(), 1);
+        let p = &ps.particles[0];
+        match p.kind {
+            ParticleKind::Item { item_id, u, v } => {
+                assert_eq!(item_id, 264);
+                assert!(u <= 3 && v <= 3);
+            }
+            other => panic!("Item attendu, obtenu {other:?}"),
+        }
+        assert_eq!(p.position, pos);
+        assert_eq!(p.velocity, vel);
+        assert_eq!(p.gravity, 1.0);
+        assert_eq!(p.friction, 0.98);
+        assert!((0.1..=0.2).contains(&p.size));
+        assert!((4..=40).contains(&p.max_age));
+        assert_eq!(p.color, [1.0, 1.0, 1.0, 1.0]);
+        // La cellule 4×4 est déterministe pour une graine.
+        let mut same = ParticleSystem::new(29);
+        same.spawn_item_particle(264, pos, vel);
+        assert_eq!(p.kind, same.particles[0].kind);
+        assert_eq!(p.max_age, same.particles[0].max_age);
+        assert_eq!(p.size, same.particles[0].size);
+    }
+
+    /// Une icône d'item est découpée en 4×4 cellules (`getU0..getV1`).
+    #[test]
+    fn item_uv_subcellules() {
+        let (min, max) = item_uv_subrect([0.25, 0.5], [0.5, 0.75], 1, 2);
+        assert!((min[0] - 0.3125).abs() < 1e-6);
+        assert!((max[0] - 0.375).abs() < 1e-6);
+        assert!((min[1] - 0.625).abs() < 1e-6);
+        assert!((max[1] - 0.6875).abs() < 1e-6);
+        // Bornes : une cellule invalide est écrêtée à 3.
+        let clamped = item_uv_subrect([0.0, 0.0], [1.0, 1.0], 9, 9);
+        assert!((clamped.0[0] - 0.75).abs() < 1e-6);
+        assert!((clamped.1[0] - 1.0).abs() < 1e-6);
+    }
+
+    /// L'icône d'item vient de l'atlas dynamique (`minecraft_textures_*`),
+    /// pas de l'atlas `textures/particle`.
+    #[test]
+    fn item_particle_texture_par_item() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let diamond = crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16;
+        let key = crate::minecraft_data::item_icon(diamond);
+        assert!(key.starts_with("minecraft_textures_"), "{key}");
+        assert!(crate::minecraft_data::item_has_icon_texture(diamond));
+        let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+        assert_ne!(
+            crate::minecraft_data::item_icon(sword),
+            crate::minecraft_data::item_icon(diamond),
+            "chaque item garde son icône"
+        );
+        // Le sprite de repli de `kind_texture_frames(Item)` existe.
+        assert!(
+            std::path::Path::new("assets/minecraft/textures/particle/generic_0.png").is_file()
+        );
+    }
+
+    /// `VibrationSignalParticle` : trajet paramétrique vers la cible, durée
+    /// d'arrivée, fréquence conservée, sprite `vibration`.
+    #[test]
+    fn vibration_signal_travels_to_target() {
+        let mut ps = ParticleSystem::new(7);
+        let from = v(1.0, 2.0, 3.0);
+        let to = v(5.0, 2.0, 3.0);
+        ps.spawn_vibration(from, to, 4, 9);
+        assert_eq!(ps.vibrations.len(), 1);
+        assert_eq!(ps.vibrations[0].frequency, 9);
+        assert_eq!(ps.vibrations[0].max_age, 4);
+        assert_eq!(kind_texture_name(ParticleKind::Vibration), "vibration");
+
+        let mut previous = from;
+        for _ in 0..3 {
+            ps.tick(1);
+            let signal = &ps.vibrations[0];
+            assert!(signal.position.x > previous.x, "avance vers le capteur");
+            assert!(signal.position.x <= to.x);
+            previous = signal.position;
+        }
+        // 4e tick : arrivée, puis retrait (`age >= lifetime`).
+        ps.tick(1);
+        assert!(ps.vibrations.is_empty());
+        assert!(
+            ps.render_data()
+                .iter()
+                .all(|p| p.kind != ParticleKind::Vibration)
+        );
+        // La particule est visible pendant le trajet dans `render_data`.
+        let mut ps = ParticleSystem::new(7);
+        ps.spawn_vibration(from, to, 4, 1);
+        ps.tick(1);
+        assert!(ps
+            .render_data()
+            .iter()
+            .any(|p| p.kind == ParticleKind::Vibration && (p.size - 0.6).abs() < 1e-6));
+    }
+
+    // ── Feux d'artifice (`FireworkParticles`) ───────────────────────────────
+
+    fn firework_explosion_test(
+        shape: FireworkShape,
+        colors: Vec<i32>,
+        fade: Vec<i32>,
+        trail: bool,
+        flicker: bool,
+    ) -> FireworkExplosion {
+        FireworkExplosion::new(shape, colors, fade, trail, flicker)
+    }
+
+    #[test]
+    fn feu_artifice_formes_et_couleurs() {
+        let colors = vec![0x112233, 0x445566];
+        let fade = vec![0x778899];
+        let fireworks = Fireworks::new(
+            0,
+            vec![
+                firework_explosion_test(FireworkShape::SmallBall, colors.clone(), fade.clone(), true, true),
+                firework_explosion_test(FireworkShape::LargeBall, colors.clone(), fade.clone(), false, false),
+                firework_explosion_test(FireworkShape::Star, colors.clone(), fade.clone(), false, false),
+                firework_explosion_test(FireworkShape::Creeper, colors.clone(), fade.clone(), false, false),
+                firework_explosion_test(FireworkShape::Burst, colors.clone(), fade.clone(), false, false),
+            ],
+        );
+        let mut ps = ParticleSystem::new(123);
+        ps.spawn_firework_explosion(
+            Vector3::new(1.0, 2.0, 3.0),
+            Vector3::new(0.0, 0.3, 0.0),
+            &fireworks,
+        );
+        // Une étincelle au moins par forme + le FLASH de chaque forme.
+        let sparks: Vec<&Particle> = ps
+            .particles
+            .iter()
+            .filter(|p| matches!(p.kind, ParticleKind::Firework { .. }))
+            .collect();
+        let flash = ps
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::FireworkFlash)
+            .count();
+        assert!(!sparks.is_empty());
+        assert_eq!(flash, fireworks.explosions.len());
+        // Toutes les couleurs principales viennent de `Colors`.
+        for p in &sparks {
+            let rgb = ((p.color[0] * 255.0).round() as i32) << 16
+                | ((p.color[1] * 255.0).round() as i32) << 8
+                | (p.color[2] * 255.0).round() as i32;
+            assert!(colors.contains(&rgb), "couleur {rgb:#x}");
+        }
+        // `Trail` et `Flicker` sont portés par la particule (NBT).
+        assert!(sparks.iter().any(|p| matches!(
+            p.kind,
+            ParticleKind::Firework { trail: true, flicker: true, fade: Some(0x778899) }
+        )));
+        // `Burst` = 70 étincelles exactement (createParticleBurst).
+        let mut burst_only = ParticleSystem::new(7);
+        burst_only.spawn_firework_explosion(
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, 0.0),
+            &Fireworks::new(
+                0,
+                vec![firework_explosion_test(
+                    FireworkShape::Burst,
+                    vec![0xFFFFFF],
+                    vec![],
+                    false,
+                    false,
+                )],
+            ),
+        );
+        assert_eq!(burst_only.particles.len(), 71, "70 + FLASH");
+    }
+
+    #[test]
+    fn feu_artifice_trainee_fondu_et_determinisme() {
+        let fireworks = Fireworks::new(
+            0,
+            vec![firework_explosion_test(
+                FireworkShape::LargeBall,
+                vec![0xFF0000],
+                vec![0x0000FF],
+                true,
+                false,
+            )],
+        );
+        let run = || {
+            let mut ps = ParticleSystem::new(99);
+            ps.spawn_firework_explosion(
+                Vector3::new(0.0, 64.0, 0.0),
+                Vector3::new(0.0, 0.2, 0.0),
+                &fireworks,
+            );
+            ps
+        };
+        let a = run();
+        let b = run();
+        assert_eq!(a.particles, b.particles, "déterminisme à graine égale");
+
+        let mut ps = run();
+        let before = ps.particles.len();
+        // La traînée ajoute des enfants (`age = lifetime/2`) au fil des ticks.
+        ps.tick(6);
+        assert!(ps.particles.len() > before, "étincelles de traînée");
+        assert!(ps.particles.iter().any(|p| matches!(
+            p.kind,
+            ParticleKind::Firework { trail: true, .. }
+        ) && p.age >= p.max_age / 2));
+        // Le FLASH dure 4 ticks et disparaît (retiré par `retain_alive`).
+        ps.tick(10);
+        assert!(
+            ps.particles
+                .iter()
+                .all(|p| p.kind != ParticleKind::FireworkFlash),
+            "FlashParticle lifetime 4"
+        );
+        // `FadeColors` : la couleur converge vers le bleu après la moitié.
+        let mut ps = run();
+        ps.tick(40);
+        let spark = ps
+            .particles
+            .iter()
+            .find(|p| matches!(p.kind, ParticleKind::Firework { .. }))
+            .expect("étincelle vivante");
+        assert!(spark.color[2] > 0.2, "fondu vers FadeColors (bleu)");
+        assert_eq!(kind_texture_name(ParticleKind::Firework { trail: false, flicker: false, fade: None }), "spark_7");
+        assert_eq!(kind_texture_name(ParticleKind::FireworkFlash), "flash");
+    }
+}

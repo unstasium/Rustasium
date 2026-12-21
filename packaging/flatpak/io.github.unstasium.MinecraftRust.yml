@@ -1,0 +1,41 @@
+app-id: io.github.unstasium.MinecraftRust
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: minecraft-rust
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  # Lecture de ~/.minecraft (textures/sons du JAR 1.20.1) et des mondes Java.
+  # Le jeu écrit uniquement dans son dossier de données privé du sandbox
+  # (~/.var/app/<app-id>/data/minecraft-rust), toujours inscriptible.
+  - --filesystem=home:ro
+
+modules:
+  - name: minecraft-rust
+    buildsystem: simple
+    build-options:
+      strip: true
+    sources:
+      - type: archive
+        path: src.tar.gz
+      - type: file
+        path: ../minecraft-rust.desktop
+      - type: file
+        path: ../minecraft-rust-256.png
+    build-commands:
+      - install -Dm755 minecraft_rs /app/share/minecraft-rust/minecraft_rs
+      - install -Dm755 launcher-ui /app/share/minecraft-rust/launcher-ui
+      - cp -a assets /app/share/minecraft-rust/
+      - cp -a minecraft_data_json /app/share/minecraft-rust/
+      - install -Dm755 run.sh /app/bin/minecraft-rust
+      - install -Dm755 launcher-run.sh /app/bin/mcrs-launcher
+      - install -Dm644 README.md /app/share/doc/minecraft-rust/README.md
+      - install -Dm644 minecraft-rust.desktop /app/share/applications/io.github.unstasium.MinecraftRust.desktop
+      # Le nom de l'icône doit correspondre à `Icon=` du .desktop
+      # (`minecraft-rust`), pas à l'app-id.
+      - install -Dm644 minecraft-rust-256.png /app/share/icons/hicolor/256x256/apps/minecraft-rust.png

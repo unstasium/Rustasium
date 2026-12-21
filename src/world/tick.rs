@@ -1,0 +1,1665 @@
+// world/tick.rs — Planificateur de ticks unifié (Vanilla `LevelTicks`).
+//
+// **[`World::tick`]** est le point d'entrée unique de la simulation : il exécute
+// les phases suivantes, dans l'ordre Vanilla :
+//
+//   1. **ticks planifiés** : une **file unique** partagée par les fluides
+//      (`TickKind::Fluid`) et les blocs (`TickKind::Block`), ordonnée par
+//      échéance (`due_tick`), puis priorité Vanilla (`HIGH` avant `NORMAL`),
+//      puis ordre d'insertion (`seq`) ; dédupliquée par `(position, kind)`
+//      tant que le tick est en attente (Vanilla
+//      `LevelChunkTicks.ticksPerPosition`) ;
+//   2. **neighbor updates** : file de positions éditées, alimentée par
+//      [`World::set_state_world`] et drainée par le cascade existant
+//      [`World::on_neighbor_changed`] (conversions lave/eau + planification
+//      des fluides voisins) ; flood borné (`MAX_NEIGHBOR_UPDATES_PER_FLUSH`)
+//      et dédupliqué ;
+//   3. **random ticks** (Vanilla `ServerLevel.tickChunk`) : `randomTickSpeed`
+//      positions tirées par **section de 16³** et par tick, dans les chunks
+//      chargés proches du joueur (rayon de simulation) ; chaque random tick
+//      tombant sur un bloc réagissant l'active : cultures (changement local
+//      `age`), feu (planification du premier tick), feuilles (distance BFS,
+//      décomposition), glace/neige (fonte), farmland (hydratation/séchage),
+//      herbe (extension), pousses (croissance → feature d'arbre). Les
+//      comportements locaux sont écrits sous le verrou du chunk ; les
+//      comportements **monde** (voisins, colonne de ciel, worldgen) sont
+//      différés après libération du verrou (`block::random_tick_world`) ;
+//      la **précipitation** (chaudrons, 5 % par cauldron exposé) est servie
+//      dans la même phase (`block::precipitation_tick`) ;
+//   4. **fluides** : les ticks de fluides échus de la file unifiée
+//      ([`World::tick_fluids`], conservé en wrapper de compatibilité) ;
+//   5. **redstone** : la file [`crate::redstone::RedstoneTicks`] du monde
+//      (cascade existante `redstone::tick`) ;
+//   6. **TNT amorcé** : les `PrimedTnt` du registre de module
+//      (`block_entity::tnt::tick_all` — gravité, fuse 80, explosion rayon 4
+//      à fuse 0), après les blocs/fluides comme les entités de Vanilla.
+//
+// L'horloge du monde (`TickScheduler::now`) avance d'**un pas par tick de
+// monde** : les ticks de blocs et de fluides la partagent, comme les deux
+// `LevelTicks` (blocs/fluides) d'un `ServerLevel`. `World::tick_fluids()` reste
+// appelable seul (boucle de jeu pas encore recâblée) : il avance l'horloge puis
+// sert les ticks de fluides — **ne pas** l'appeler en plus de `World::tick`.
+//
+// Les phases « planifié / neighbor / random » de `World::tick` **groupent** les
+// notifications de voisinage des éditions qui y ont lieu (dédup) ; les phases
+// fluides/redstone notifient de façon synchrone (comportement historique : un
+// fluide qui s'écoule planifie son successeur sans décalage d'un tick).
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
+
+use crate::entity::rand_int;
+use crate::world::block::{block_of_state, is_installed};
+use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use crate::world::command_block::CommandSource;
+use crate::world::fluid::FluidKind;
+use crate::world::world::{ChunkKey, World};
+
+/// Position monde (coordonnées blocs).
+pub type Pos = (i32, i32, i32);
+
+/// `randomTickSpeed` du moteur : random ticks par **section de 16³** et par
+/// tick (règle de jeu Vanilla `randomTickSpeed`, défaut 3).
+pub const DEFAULT_RANDOM_TICK_SPEED: u32 = 3;
+
+/// Borne de ticks planifiés servis par tick de monde, par nature (Vanilla
+/// `ServerLevel` : 65 536 ticks de blocs et 65 536 ticks de fluides).
+pub const MAX_SCHEDULED_TICKS_PER_TICK: usize = 65_536;
+
+/// Borne de neighbor updates traitées par drain : garde-fou anti-boucle quand
+/// une cascade d'éditions se réveille en chaîne ; le reste de la file est
+/// traité au drain suivant (aucune position n'est perdue).
+pub const MAX_NEIGHBOR_UPDATES_PER_FLUSH: usize = 65_536;
+
+/// Hauteur d'une section de chunk (Vanilla : sections de 16³).
+const SECTION_HEIGHT: usize = 16;
+
+/// Nombre de sections d'un chunk (`CHUNK_SIZE_Y / 16`).
+const SECTIONS_PER_CHUNK: usize = CHUNK_SIZE_Y / SECTION_HEIGHT;
+
+/// Clé de chunk d'une position monde.
+#[inline]
+pub(crate) fn chunk_key_of(pos: Pos) -> ChunkKey {
+    (
+        pos.0.div_euclid(CHUNK_SIZE_X as i32),
+        pos.2.div_euclid(CHUNK_SIZE_Z as i32),
+    )
+}
+
+/// Ajoute `src` à `dst` en dédupliquant (listes de chunks sales par tick :
+/// parcours linéaire suffisant).
+fn extend_unique(dst: &mut Vec<ChunkKey>, src: impl IntoIterator<Item = ChunkKey>) {
+    for key in src {
+        if !dst.contains(&key) {
+            dst.push(key);
+        }
+    }
+}
+
+/// Priorité d'un tick planifié (Vanilla `TickPriority`) : une valeur **plus
+/// faible** est servie en premier à échéance égale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TickPriority {
+    /// `TickPriority.HIGH` (-1) : servi avant `NORMAL`.
+    High = -1,
+    /// `TickPriority.NORMAL` (0) : priorité par défaut (fluides planifiés,
+    /// ticks de blocs).
+    Normal = 0,
+}
+
+/// Nature d'un tick planifié (la déduplication se fait par `(position, kind)`,
+/// comme Vanilla déduplique par `(position, type de tick)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TickKind {
+    /// Tick d'un fluide (Vanilla `LevelTicks<Fluid>`), servi par la phase
+    /// fluides de [`World::tick`].
+    Fluid(FluidKind),
+    /// Tick planifié d'un **bloc**, identifié par son ID de bloc (Vanilla
+    /// `LevelTicks<Block>`). Le comportement planifié est dispatché par
+    /// [`crate::world::block::scheduled_tick`] (aujourd'hui le feu, qui se
+    /// ré-arme lui-même) ; la redstone a sa propre file, les fluides leur
+    /// `TickKind::Fluid`.
+    Block(u16),
+}
+
+/// Tick planifié en attente ou servi (Vanilla `ScheduledTick`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduledTick {
+    /// Tick du monde à partir duquel le tick peut être servi (`triggerTick`).
+    pub due_tick: u64,
+    /// Priorité Vanilla (servi avant les valeurs plus grandes).
+    pub priority: TickPriority,
+    /// Ordre d'insertion (`subTickOrder`) : départage échéance/priorité égales.
+    pub seq: u64,
+    pub pos: Pos,
+    pub kind: TickKind,
+}
+
+impl Ord for ScheduledTick {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.due_tick, self.priority, self.seq).cmp(&(other.due_tick, other.priority, other.seq))
+    }
+}
+
+impl PartialOrd for ScheduledTick {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// **File unique** des ticks planifiés (Vanilla `LevelTicks`), partagée par les
+/// fluides et les blocs : une horloge, un compteur d'ordre d'insertion, un
+/// ensemble de déduplication `(position, kind)`.
+///
+/// Ordre de service (Vanilla) : échéance → priorité → ordre d'insertion.
+#[derive(Default)]
+pub struct TickScheduler {
+    /// Ticks en attente (tas min par échéance/priorité/insertion).
+    queue: BinaryHeap<Reverse<ScheduledTick>>,
+    /// `(position, kind)` déjà planifiés tant que le tick est en attente.
+    pending: HashSet<(Pos, TickKind)>,
+    /// Horloge du monde : un pas par tick de monde.
+    now: u64,
+    /// Compteur monotone d'ordre d'insertion (`subTickOrder`).
+    seq: u64,
+}
+
+impl TickScheduler {
+    /// File vide, horloge à 0.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Tick courant de l'horloge du monde (`LevelTicks` partagent l'horloge du
+    /// `ServerLevel`).
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
+    /// Avance l'horloge d'un pas (un tick de monde).
+    pub fn advance(&mut self) {
+        self.now += 1;
+    }
+
+    /// Planifie `kind` à `pos` dans `delay` ticks, avec `priority`.
+    ///
+    /// Renvoie `false` si `(pos, kind)` est déjà en attente (Vanilla
+    /// `LevelChunkTicks.schedule` : pas de doublon tant que le tick est en
+    /// file).
+    pub fn schedule(
+        &mut self,
+        pos: Pos,
+        kind: TickKind,
+        delay: u32,
+        priority: TickPriority,
+    ) -> bool {
+        if !self.pending.insert((pos, kind)) {
+            return false;
+        }
+        self.seq += 1;
+        self.queue.push(Reverse(ScheduledTick {
+            due_tick: self.now + u64::from(delay),
+            priority,
+            seq: self.seq,
+            pos,
+            kind,
+        }));
+        true
+    }
+
+    /// Nombre de ticks en attente.
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Vrai si aucun tick n'est en attente.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Extrait jusqu'à `limit` ticks **échus** (`due_tick <= now`) acceptés par
+    /// `keep`, dans l'ordre Vanilla. Les ticks échus refusés **restent en
+    /// file** (un seul parcours des échus par appel : les ticks refusés sont
+    /// remis en tas).
+    pub fn take_due_where(
+        &mut self,
+        limit: usize,
+        mut keep: impl FnMut(&TickKind) -> bool,
+    ) -> Vec<ScheduledTick> {
+        let mut taken: Vec<ScheduledTick> = Vec::new();
+        let mut kept_back: Vec<ScheduledTick> = Vec::new();
+        while let Some(Reverse(next)) = self.queue.peek().copied() {
+            if next.due_tick > self.now {
+                break;
+            }
+            self.queue.pop();
+            if taken.len() >= limit || !keep(&next.kind) {
+                kept_back.push(next);
+            } else {
+                self.pending.remove(&(next.pos, next.kind));
+                taken.push(next);
+            }
+        }
+        for tick in kept_back {
+            self.queue.push(Reverse(tick));
+        }
+        taken
+    }
+
+    /// Retire le **prochain** tick échu si `keep` l'accepte (les ticks échus
+    /// refusés restent en file). `None` si le prochain échu est refusé ou si
+    /// aucun tick n'est échu : c'est la primitive O(1) du drain des fluides.
+    pub fn pop_due_where(&mut self, keep: impl FnOnce(&TickKind) -> bool) -> Option<ScheduledTick> {
+        let Reverse(next) = *self.queue.peek()?;
+        if next.due_tick > self.now || !keep(&next.kind) {
+            return None;
+        }
+        self.queue.pop();
+        self.pending.remove(&(next.pos, next.kind));
+        Some(next)
+    }
+}
+
+/// File des **neighbor updates** : positions **éditées** en attente de
+/// notification de leur voisinage (Vanilla `Level.updateNeighborsAt`).
+///
+/// Dédupliquée tant qu'une position est en attente (FIFO : l'ordre Vanilla des
+/// éditions est conservé) ; drainée par [`World::flush_neighbor_updates`],
+/// bornée par [`MAX_NEIGHBOR_UPDATES_PER_FLUSH`].
+#[derive(Default)]
+pub struct NeighborQueue {
+    queue: VecDeque<Pos>,
+    queued: HashSet<Pos>,
+    /// Notifications traitées depuis la création du monde (diagnostic/tests).
+    pub processed: u64,
+}
+
+impl NeighborQueue {
+    /// Enfile `pos` (renvoie `false` si elle est déjà en attente).
+    pub fn push(&mut self, pos: Pos) -> bool {
+        if !self.queued.insert(pos) {
+            return false;
+        }
+        self.queue.push_back(pos);
+        true
+    }
+
+    /// Retire la plus ancienne position en attente (FIFO).
+    pub fn pop(&mut self) -> Option<Pos> {
+        let pos = self.queue.pop_front()?;
+        self.queued.remove(&pos);
+        Some(pos)
+    }
+
+    /// Nombre de positions en attente.
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Vrai si aucune position n'est en attente.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+/// Phase d'un tick de monde, dans l'ordre d'exécution Vanilla
+/// (`World::phase_log`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickPhase {
+    /// Ticks planifiés (échéance + priorité) — blocs.
+    Scheduled,
+    /// Neighbor updates en attente.
+    NeighborUpdates,
+    /// Random ticks (`random_tick_speed` par section de 16³).
+    RandomTicks,
+    /// Ticks de fluides échus.
+    Fluids,
+    /// Ticks redstone (file du monde).
+    Redstone,
+    /// Capteurs sculk : sélection/trajet des vibrations et phases
+    /// active/cooldown (`VibrationSystem.Ticker` + `SculkSensorBlock.tick`).
+    SculkSensors,
+    /// Entités légères du monde : **TNT amorcé** (`PrimedTnt.tick`), après les
+    /// blocs/fluides comme les entités de `ServerLevel.tick`.
+    Tnt,
+    /// Blocs de commande (impulse, chain, repeating) : s'activent à 20 Hz.
+    CommandBlocks,
+}
+
+impl World {
+    /// Plafond de commandes en attente (`maxCommandChainLength` Vanilla).
+    pub const MAX_PENDING_COMMANDS: usize = 65_536;
+
+    /// **Un tick de monde** : point d'entrée unique de la simulation.
+    ///
+    /// Phases, dans l'ordre Vanilla :
+    ///   1. ticks planifiés de blocs (priorité `HIGH` avant `NORMAL`) ;
+    ///   2. neighbor updates (file alimentée par `set_state_world`) ;
+    ///   3. random ticks (`random_tick_speed` par section 16³, rayon de
+    ///      simulation autour du joueur) ;
+    ///   4. fluides ([`World::tick_fluids`] sans l'avancée d'horloge) ;
+    ///   5. redstone (`redstone::tick` sur la file du monde) ;
+    ///   6. TNT amorcé (`PrimedTnt.tick` : gravité, fuse, explosion rayon 4) —
+    ///      les entités Vanilla tickent après les blocs/fluides ;
+    ///   7. blocs de commande et fonctions de data packs : les commandes sont
+    ///      collectées dans `pending_commands` pour l'application.
+    ///
+    /// L'horloge unifiée avance d'**un pas par appel** (ne pas appeler
+    /// `tick_fluids()` en plus). Renvoie l'**union dédupliquée** des chunks
+    /// dont un bloc a changé (à re-mailler par l'appelant) et renseigne
+    /// [`World::phase_log`] / [`World::last_served_ticks`].
+    pub fn tick(&mut self) -> Vec<ChunkKey> {
+        // Les éditions du tick notifient la redstone (`Level.setBlock(..., 3)`) ;
+        // la génération et le hors-tick ne sont pas concernés.
+        self.tick_redstone_notify = true;
+        let out = self.tick_inner();
+        self.tick_redstone_notify = false;
+        out
+    }
+
+    fn tick_inner(&mut self) -> Vec<ChunkKey> {
+        self.phase_log.clear();
+        self.last_served_ticks.clear();
+        let mut dirty: Vec<ChunkKey> = Vec::new();
+
+        // Un pas d'horloge par tick de monde : blocs et fluides la partagent.
+        self.ticks.advance();
+
+        // Phase 1 : ticks planifiés de blocs. Les notifications de voisinage
+        // de cette phase sont **groupées** et traitées par la phase 2.
+        self.phase_log.push(TickPhase::Scheduled);
+        self.defer_neighbor_updates = true;
+        extend_unique(&mut dirty, self.serve_due_block_ticks());
+
+        // Phase 2 : neighbor updates (éditions groupées, dédupliquées).
+        self.phase_log.push(TickPhase::NeighborUpdates);
+        extend_unique(&mut dirty, self.flush_neighbor_updates());
+
+        // Phase 3 : random ticks, puis précipitation (un échantillon par
+        // section de 16³ : chaudrons à ciel ouvert).
+        self.phase_log.push(TickPhase::RandomTicks);
+        extend_unique(&mut dirty, self.tick_random());
+        extend_unique(&mut dirty, self.tick_precipitation());
+        extend_unique(&mut dirty, self.tick_ice_and_snow());
+
+        // Les phases fluides/redstone/TNT notifient immédiatement (comportement
+        // historique : une eau qui s'écoule planifie son successeur sans
+        // décalage) ; plus de groupement au-delà de la phase 3.
+        self.defer_neighbor_updates = false;
+
+        // Phase 4 : fluides (ticks de fluides échus de la file unifiée).
+        self.phase_log.push(TickPhase::Fluids);
+        extend_unique(&mut dirty, self.drain_due_fluid_ticks());
+
+        // Phase 5 : redstone (file `RedstoneTicks` du monde).
+        self.phase_log.push(TickPhase::Redstone);
+        extend_unique(&mut dirty, self.tick_redstone());
+
+        // Phase 5b : capteurs sculk (`VibrationSystem.Ticker` + ticks de phase).
+        self.phase_log.push(TickPhase::SculkSensors);
+        extend_unique(
+            &mut dirty,
+            crate::world::block_entity::sculk_sensor::tick_world(self),
+        );
+        // Phase 5c : hurleurs sculk (`SculkShriekerBlockEntity` + tracker).
+        extend_unique(
+            &mut dirty,
+            crate::world::block_entity::sculk_shrieker::tick_world(self),
+        );
+        // Phase 5c' : catalyseurs sculk (`SculkCatalystBlockEntity.serverTick`
+        // → `SculkSpreader.updateCursors`).
+        extend_unique(
+            &mut dirty,
+            crate::world::block_entity::sculk_catalyst::tick_world(self),
+        );
+
+        // Phase 6 : TNT amorcé (entités — `PrimedTnt.tick`, explosions
+        // comprises : blocs détruits + drops en attente pour l'app).
+        self.phase_log.push(TickPhase::Tnt);
+        extend_unique(&mut dirty, crate::world::block_entity::tnt::tick_all(self));
+
+        // Phase 7 : Blocs de commande (impulse, chain, repeating).
+        // Les repeating s'activent à chaque tick ; les chain/impulse via la
+        // file d'exécution remplie par le système redstone.
+        self.phase_log.push(TickPhase::CommandBlocks);
+        extend_unique(&mut dirty, self.tick_command_blocks());
+
+        dirty
+    }
+
+    /// Tick des blocs de commande (appelé à 20 Hz).
+    ///
+    /// - les blocs `repeating` « Always Active » s'exécutent chaque tick ;
+    /// - la file d'exécution (impulse armés par la redstone) est vidée ;
+    /// - les fonctions de data pack demandées sont dépliées en commandes.
+    ///
+    /// Les commandes ne sont **pas** exécutées ici (le monde est verrouillé
+    /// par l'application) : elles sont poussées dans [`World::pending_commands`]
+    /// et l'application les exécute après le tick, puis renvoie le résultat via
+    /// [`World::report_command_result`] (chaînes conditionnelles).
+    fn tick_command_blocks(&mut self) -> Vec<ChunkKey> {
+        let mut dirty: Vec<ChunkKey> = Vec::new();
+
+        // Cohérence registre ↔ blocs du monde : un bloc placé/remplacé par
+        // `/setblock`, un monde généré ou une explosion met à jour
+        // `facing`/`conditional`, remplace l'état si la variante change, ou
+        // retire l'entrée si le bloc n'est plus un bloc de commande. Les
+        // chunks déchargés sont laissés intacts (non tickés).
+        let positions: Vec<Pos> = self.command_blocks.blocks.keys().copied().collect();
+        for pos in positions {
+            let key = (pos.0.div_euclid(16), pos.2.div_euclid(16));
+            if !self.chunks.contains_key(&key) {
+                continue;
+            }
+            let state = self.get_state_world(pos.0, pos.1, pos.2);
+            match crate::world::command_block::data_for_state(state) {
+                Some(live) => {
+                    let same_mode = self
+                        .command_blocks
+                        .get(&pos)
+                        .is_some_and(|data| data.mode == live.mode);
+                    if same_mode {
+                        if let Some(data) = self.command_blocks.get_mut(&pos) {
+                            data.facing = live.facing;
+                            data.conditional = live.conditional;
+                        }
+                    } else {
+                        // Nouvelle variante : `newBlockEntity` recrée l'état.
+                        self.command_blocks.register(pos, live);
+                    }
+                }
+                None => self.command_blocks.unregister(&pos),
+            }
+        }
+
+        for pos in self.command_blocks.due_executions() {
+            dirty.push(crate::world::tick::chunk_key_of(pos));
+            if let Some(command) = self.command_blocks.command_at(pos) {
+                // `BaseCommandBlock.performCommand` : `successCount` repart à
+                // 0 avant chaque exécution.
+                self.command_blocks.begin_command(pos);
+                self.push_pending_command(CommandSource::CommandBlock(pos), command);
+            }
+        }
+
+        // Fonctions `/function` : dépliées ici, exécutées après le tick.
+        let commands = self
+            .data_packs
+            .take_tick_commands(crate::world::data_pack::MAX_FUNCTION_COMMANDS_PER_TICK);
+        for command in commands {
+            if !command.trim().is_empty() {
+                self.push_pending_command(CommandSource::Function, command);
+            }
+        }
+
+        dirty.sort();
+        dirty.dedup();
+        dirty
+    }
+
+    /// Ajoute une commande à exécuter après le tick, sous plafond.
+    fn push_pending_command(
+        &mut self,
+        source: crate::world::command_block::CommandSource,
+        command: String,
+    ) {
+        if self.pending_commands.len() < Self::MAX_PENDING_COMMANDS {
+            self.pending_commands
+                .push(crate::world::command_block::PendingCommand { source, command });
+        }
+    }
+
+    /// Retire jusqu'à `max` commandes en attente. À appeler **hors** du verrou
+    /// du monde : l'exécution (`/give`, `/setblock`…) peut le reprendre.
+    pub fn drain_pending_commands(
+        &mut self,
+        max: usize,
+    ) -> Vec<crate::world::command_block::PendingCommand> {
+        let take = self.pending_commands.len().min(max);
+        self.pending_commands.drain(..take).collect()
+    }
+
+    /// Résultat d'un bloc de commande : compteurs (`successCount`) puis
+    /// propagation au bloc `chain` suivant s'il est dans la direction du bloc
+    /// et que sa condition est remplie.
+    pub fn report_command_result(&mut self, pos: Pos, success: bool) {
+        self.command_blocks.record_result(pos, success);
+        if let Some(next) = self.command_blocks.next_chain_block(pos, success) {
+            if let Some(command) = self.command_blocks.command_at(next) {
+                self.push_pending_command(CommandSource::CommandBlock(next), command);
+            }
+        }
+    }
+
+    /// Planifie un tick de **bloc** (Vanilla `LevelTicks<Block>`) à `pos` dans
+    /// `delay` ticks, avec `priority` (dédupliqué par `(position, bloc)`).
+    ///
+    /// Le tick servi est dispatché par [`crate::world::block::scheduled_tick`]
+    /// (aujourd'hui le feu, qui se ré-arme lui-même) puis notifie le voisinage
+    /// de sa position (Vanilla `neighborChanged`).
+    pub fn schedule_block_tick(
+        &mut self,
+        pos: Pos,
+        block: u16,
+        delay: u32,
+        priority: TickPriority,
+    ) -> bool {
+        self.ticks
+            .schedule(pos, TickKind::Block(block), delay, priority)
+    }
+
+    /// Phase « ticks planifiés » : sert les ticks de blocs échus (les fluides
+    /// sont servis par la phase fluides, même file) et renvoie les chunks dont
+    /// un état a changé (comportements planifiés, ex. le feu).
+    ///
+    /// Chaque tick servi est tracé dans [`World::last_served_ticks`] ; les
+    /// ticks orphelins (chunk déchargé, bloc remplacé depuis) sont ignorés.
+    fn serve_due_block_ticks(&mut self) -> Vec<ChunkKey> {
+        let mut dirty: Vec<ChunkKey> = Vec::new();
+        let served = self
+            .ticks
+            .take_due_where(MAX_SCHEDULED_TICKS_PER_TICK, |kind| {
+                !matches!(kind, TickKind::Fluid(_))
+            });
+        for tick in served {
+            self.last_served_ticks.push(tick);
+            if !self.chunks.contains_key(&chunk_key_of(tick.pos)) {
+                continue;
+            }
+            let TickKind::Block(block) = tick.kind else {
+                continue;
+            };
+            let state = self.get_state_world(tick.pos.0, tick.pos.1, tick.pos.2);
+            if block_of_state(state) != block {
+                continue; // le bloc a changé depuis la planification
+            }
+            // Comportement planifié du bloc (Vanilla `Block.tick`), puis
+            // notification de son voisinage (Vanilla `neighborChanged`).
+            extend_unique(
+                &mut dirty,
+                crate::world::block::scheduled_tick(self, tick.pos, block),
+            );
+            self.queue_neighbor_update(tick.pos);
+        }
+        dirty
+    }
+
+    /// Sert les ticks planifiés du **bureau de lecture** lorsque son écran
+    /// gèle la boucle de ticks du monde (`GameState::Furnace` : le monde ne
+    /// tick plus tant qu'un conteneur est ouvert). Avance l'horloge d'un pas
+    /// et n'exécute que les ticks de bloc `lectern` échus (retour de
+    /// `powered=false` après 2 ticks) ; les autres ticks échus restent en file
+    /// pour le prochain `World::tick`, comme les autres systèmes gelés par un
+    /// écran ouvert. Renvoie les chunks modifiés (à re-mailler).
+    pub fn tick_lectern_screen(&mut self) -> Vec<ChunkKey> {
+        let block_id = crate::world::block::lectern::lectern_block();
+        if block_id == 0 {
+            return Vec::new();
+        }
+        let mut dirty: Vec<ChunkKey> = Vec::new();
+        self.ticks.advance();
+        let served = self
+            .ticks
+            .take_due_where(MAX_SCHEDULED_TICKS_PER_TICK, |kind| {
+                matches!(kind, TickKind::Block(id) if *id == block_id)
+            });
+        for tick in served {
+            self.last_served_ticks.push(tick);
+            if !self.chunks.contains_key(&chunk_key_of(tick.pos)) {
+                continue;
+            }
+            let TickKind::Block(block) = tick.kind else {
+                continue;
+            };
+            let state = self.get_state_world(tick.pos.0, tick.pos.1, tick.pos.2);
+            if block_of_state(state) != block {
+                continue;
+            }
+            extend_unique(
+                &mut dirty,
+                crate::world::block::lectern::scheduled_tick(self, tick.pos),
+            );
+            self.queue_neighbor_update(tick.pos);
+        }
+        extend_unique(&mut dirty, self.flush_neighbor_updates());
+        dirty
+    }
+
+    /// Enfile la notification de voisinage d'une **édition** à `pos` (Vanilla
+    /// `Level.updateNeighborsAt`).
+    ///
+    /// Hors tick de monde, la file est drainée **immédiatement** (comportement
+    /// historique de [`World::set_state_world`] : conversions lave/eau et
+    /// planification des fluides voisins synchrones) ; pendant [`World::tick`],
+    /// elle est drainée par la phase neighbor updates (éditions groupées et
+    /// dédupliquées). Les positions hors chunk chargé sont ignorées.
+    pub fn queue_neighbor_update(&mut self, pos: Pos) -> bool {
+        if !self.chunks.contains_key(&chunk_key_of(pos)) {
+            return false;
+        }
+        let inserted = self.neighbor_updates.push(pos);
+        if inserted && !self.defer_neighbor_updates {
+            let _ = self.flush_neighbor_updates();
+        }
+        inserted
+    }
+
+    /// Draine la file des neighbor updates (bornée, FIFO) : chaque position
+    /// éditée passe par le cascade existant [`World::on_neighbor_changed`]
+    /// (conversions lave/eau + planification des fluides voisins).
+    ///
+    /// Renvoie les chunks dont un état a changé pendant le drain (l'édition
+    /// elle-même a déjà marqué son chunk sale). Au-delà de
+    /// [`MAX_NEIGHBOR_UPDATES_PER_FLUSH`] positions, le reste de la file est
+    /// traité au drain suivant (pas de boucle infinie possible : chaque drain
+    /// en consomme au moins une).
+    pub fn flush_neighbor_updates(&mut self) -> Vec<ChunkKey> {
+        let mut dirty: Vec<ChunkKey> = Vec::new();
+        let mut processed = 0usize;
+        while processed < MAX_NEIGHBOR_UPDATES_PER_FLUSH {
+            let Some(pos) = self.neighbor_updates.pop() else {
+                break;
+            };
+            processed += 1;
+            self.neighbor_updates.processed += 1;
+            extend_unique(&mut dirty, self.on_neighbor_changed(pos));
+        }
+        dirty
+    }
+
+    /// Phase « random ticks » (Vanilla `ServerLevel.tickChunk`) : renvoie les
+    /// chunks dont un bloc a changé. Utilise le PRNG du monde.
+    pub fn tick_random(&mut self) -> Vec<ChunkKey> {
+        let mut rng = self.random_tick_rng;
+        let dirty = self.random_tick_pass(&mut rng, false);
+        self.random_tick_rng = rng;
+        dirty
+    }
+
+    /// Phase de **précipitation** (`ServerLevel.tickChunk`, après les random
+    /// ticks) : chaque chunk contenant un chaudron est parcouru et chaque
+    /// chaudron exposé à la pluie reçoit son tirage de remplissage (5 %).
+    /// Retourne les chunks modifiés.
+    pub fn tick_precipitation(&mut self) -> Vec<ChunkKey> {
+        let mut rng = self.random_tick_rng;
+        let dirty = crate::world::block::precipitation_tick(self, &mut rng);
+        self.random_tick_rng = rng;
+        dirty
+    }
+
+    /// `ServerLevel.tickChunk` — `iceandsnow` (un échantillon 1/16 par chunk) :
+    /// congélation de l'eau et accumulation de neige.
+    pub fn tick_ice_and_snow(&mut self) -> Vec<ChunkKey> {
+        let mut rng = self.random_tick_rng;
+        let dirty = crate::world::block::environment::ice_and_snow_tick(self, &mut rng);
+        self.random_tick_rng = rng;
+        dirty
+    }
+
+    /// Un passage de random ticks : `random_tick_speed` positions tirées par
+    /// **section de 16³** et par tick, sur les chunks chargés dans le rayon de
+    /// simulation ([`World::simulation_center`] ; tous les chunks chargés si
+    /// aucun joueur n'est connu).
+    ///
+    /// `crop_only` restreint le passage aux cultures, sur **tous** les chunks
+    /// chargés : c'est le wrapper de compatibilité [`World::tick_crops`]
+    /// (ancien tick planifié 1/100 remplacé par les random ticks).
+    ///
+    /// Dispatch ([`crate::world::block::random_tick_dispatch`]) :
+    ///   - comportements **locaux** (`InPlace`) écrits directement sous le
+    ///     verrou du chunk échantillonné (cultures) ;
+    ///   - comportements **monde** (`World`) différés après libération du
+    ///     verrou : feu, feuilles, glace/neige, farmland, herbe, pousses
+    ///     ([`crate::world::block::random_tick_world`]) — ils accèdent aux
+    ///     chunks voisins, à la colonne de ciel ou au worldgen, ce qui
+    ///     interdirait de tenir le verrou du chunk courant.
+    ///
+    /// Le **pré-filtre par palette** (équivalent `LevelChunkSection.maybeHas`)
+    /// évite de tirer des positions dans un chunk sans bloc réagissant aux
+    /// random ticks ; [`World::random_tick_samples`] compte les positions
+    /// réellement tirées (diagnostic et tests de taux).
+    pub(crate) fn random_tick_pass(&mut self, rng: &mut u32, crop_only: bool) -> Vec<ChunkKey> {
+        let mut dirty: Vec<ChunkKey> = Vec::new();
+        if !is_installed() || self.random_tick_speed == 0 {
+            return dirty;
+        }
+        let candidates: &[u16] = if crop_only {
+            crate::world::block::crops::crop_blocks()
+        } else {
+            crate::world::block::random_tick_candidate_blocks()
+        };
+        // Ordre trié : le tirage est indépendant de l'ordre des chunks, mais
+        // les chunks renvoyés/compteurs doivent être déterministes.
+        let mut keys: Vec<ChunkKey> = self.chunks.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            if !crop_only && !self.chunk_in_simulation_range(key) {
+                continue;
+            }
+            let Some(arc) = self.chunks.get(&key).cloned() else {
+                continue;
+            };
+            let mut changed = false;
+            let mut samples = 0u64;
+            // Positions à comportement monde, traitées verrou relâché.
+            let mut world_ticks: Vec<(usize, usize, usize)> = Vec::new();
+            // Écritures `InPlace` : elles écrivent **directement** dans le chunk
+            // (verrou tenu) sans passer par `set_state_world`, donc sans marquer
+            // la section exacte ; l'appelant remaillait alors toute la colonne
+            // (~24 sections) pour un seul bloc. Positions marquées après
+            // libération du verrou.
+            let mut in_place_changes: Vec<(usize, usize, usize)> = Vec::new();
+            if let Ok(mut chunk) = arc.lock() {
+                // Vanilla `LevelChunkSection.maybeHas` : un chunk sans bloc
+                // réagissant aux random ticks est ignoré en O(palette).
+                if !candidates.iter().any(|&id| chunk.contains_block(id)) {
+                    continue;
+                }
+                for section in 0..SECTIONS_PER_CHUNK {
+                    for _ in 0..self.random_tick_speed {
+                        let x = rand_int(rng, CHUNK_SIZE_X as u32) as usize;
+                        let y = section * SECTION_HEIGHT
+                            + rand_int(rng, SECTION_HEIGHT as u32) as usize;
+                        let z = rand_int(rng, CHUNK_SIZE_Z as u32) as usize;
+                        samples += 1;
+                        let state = chunk.get_state(x, y, z);
+                        if crop_only {
+                            if crate::world::block::crops::is_stem_block(
+                                crate::world::block::block_of_state(state),
+                            ) {
+                                // `StemBlock.randomTick` a besoin du monde
+                                // (fruit voisin) : traité verrou relâché.
+                                world_ticks.push((x, y, z));
+                                continue;
+                            }
+                            if let Some(next) =
+                                crate::world::block::crops::random_tick_crop_in_chunk(
+                                    state, x, y, z, &chunk, rng,
+                                )
+                            {
+                                chunk.set_state(x, y, z, next);
+                                changed = true;
+                                in_place_changes.push((x, y, z));
+                            }
+                            continue;
+                        }
+                        match crate::world::block::random_tick_dispatch(state) {
+                            crate::world::block::RandomTickKind::Crop => {
+                                if let Some(next) =
+                                    crate::world::block::crops::random_tick_crop_in_chunk(
+                                        state, x, y, z, &chunk, rng,
+                                    )
+                                {
+                                    chunk.set_state(x, y, z, next);
+                                    changed = true;
+                                    in_place_changes.push((x, y, z));
+                                }
+                            }
+                            crate::world::block::RandomTickKind::InPlace(next) => {
+                                chunk.set_state(x, y, z, next);
+                                changed = true;
+                                in_place_changes.push((x, y, z));
+                            }
+                            crate::world::block::RandomTickKind::World => {
+                                world_ticks.push((x, y, z));
+                            }
+                            crate::world::block::RandomTickKind::None => {}
+                        }
+                    }
+                }
+            }
+            self.random_tick_samples += samples;
+            for (lx, ly, lz) in in_place_changes {
+                // Cultures/feuilles/plantes : modèles non fusionnés en runs
+                // verticaux → une seule section à re-mailler (pas 4).
+                self.mark_block_section_shallow(
+                    key.0 * CHUNK_SIZE_X as i32 + lx as i32,
+                    ly as i32,
+                    key.1 * CHUNK_SIZE_Z as i32 + lz as i32,
+                );
+            }
+            // Comportements monde : le verrou du chunk est relâché (accès
+            // voisins / colonne de ciel / worldgen).
+            for (lx, ly, lz) in world_ticks {
+                let pos = (
+                    key.0 * CHUNK_SIZE_X as i32 + lx as i32,
+                    ly as i32,
+                    key.1 * CHUNK_SIZE_Z as i32 + lz as i32,
+                );
+                extend_unique(
+                    &mut dirty,
+                    crate::world::block::random_tick_world(self, pos, rng),
+                );
+            }
+            if changed {
+                // Le chunk devient sale pour l'AsyncMesher ; la clé est aussi
+                // renvoyée à l'appelant (`World::tick`) qui demandera le
+                // re-maillage.
+                self.touch_chunk_dirty(key);
+                if !dirty.contains(&key) {
+                    dirty.push(key);
+                }
+            }
+        }
+        dirty
+    }
+
+    /// Vrai si `key` reçoit des random ticks : dans le rayon
+    /// [`World::simulation_distance`] (carré, en chunks) autour du chunk du
+    /// joueur ([`World::simulation_center`], renseigné par
+    /// [`World::update_around_player`]). Sans joueur connu, tous les chunks
+    /// chargés sont simulés (tests, mondes sans joueur).
+    fn chunk_in_simulation_range(&self, key: ChunkKey) -> bool {
+        match self.simulation_center {
+            None => true,
+            Some(center) => {
+                (key.0 - center.0).abs() <= self.simulation_distance
+                    && (key.1 - center.1).abs() <= self.simulation_distance
+            }
+        }
+    }
+
+    /// Règle de jeu `randomTickSpeed` : nombre de random ticks par section de
+    /// 16³ et par tick.
+    ///
+    /// La boucle de jeu peut le brancher sur la règle de jeu (hors périmètre de
+    /// ce module, tenu par `gamerules.rs`) :
+    /// `world.set_random_tick_speed(game_rules.get("randomTickSpeed") as u32)`.
+    pub fn set_random_tick_speed(&mut self, speed: u32) {
+        self.random_tick_speed = speed;
+    }
+
+    /// Rayon (en chunks, carré) des random ticks autour du joueur (Vanilla
+    /// `simulationDistance`).
+    pub fn set_simulation_distance(&mut self, distance: i32) {
+        self.simulation_distance = distance.max(0);
+    }
+
+    /// Phase « redstone » : un tick de la file [`crate::redstone::RedstoneTicks`]
+    /// du monde, via le module existant (`redstone::tick`) et son adaptateur.
+    /// Renvoie les chunks dont un état a changé (à re-mailler).
+    fn tick_redstone(&mut self) -> Vec<ChunkKey> {
+        // La file est prise par valeur puis restituée : l'adaptateur emprunte
+        // le monde entier.
+        let mut ticks = std::mem::take(&mut self.redstone_ticks);
+        let dirty;
+        {
+            let mut adapter = crate::redstone::integration::WorldRedstone::new(self);
+            crate::redstone::tick(&mut adapter, &mut ticks);
+            dirty = std::mem::take(&mut adapter.dirty);
+        }
+        self.redstone_ticks = ticks;
+        dirty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::block::{property, state_with};
+    use crate::world::chunk::{BLOCK_OAK_LEAVES, BLOCK_OBSIDIAN, BLOCK_STONE, BLOCK_WHEAT};
+    use crate::world::fluid::fluid_source_state;
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// Sol de pierre à y=299 sur tout le chunk `(cx, 0)` : les fluides posés à
+    /// y=300 s'étalent horizontalement.
+    fn flat_chunk(world: &mut World, cx: i32) {
+        world.get_or_create_chunk(cx, 0);
+        for x in 0..CHUNK_SIZE_X as i32 {
+            for z in 0..CHUNK_SIZE_Z as i32 {
+                world.set_block_world(cx * CHUNK_SIZE_X as i32 + x, 299, z, BLOCK_STONE);
+            }
+        }
+    }
+
+    /// Somme des `age` et âge maximal observé dans le chunk.
+    fn age_stats(world: &World, key: ChunkKey) -> (u64, u64) {
+        let arc = world.chunks[&key].clone();
+        let chunk = arc.lock().unwrap();
+        let (mut total, mut max_seen) = (0u64, 0u64);
+        for y in 0..CHUNK_SIZE_Y {
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    if let Some(age) = property(chunk.get_state(x, y, z), "age")
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        total += age;
+                        max_seen = max_seen.max(age);
+                    }
+                }
+            }
+        }
+        (total, max_seen)
+    }
+
+    /// Nombre de cultures à l'âge `age` dans le chunk.
+    fn count_age(world: &World, key: ChunkKey, age: &str) -> u64 {
+        let arc = world.chunks[&key].clone();
+        let chunk = arc.lock().unwrap();
+        let mut count = 0u64;
+        for y in 0..CHUNK_SIZE_Y {
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    if property(chunk.get_state(x, y, z), "age") == Some(age) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Remplit une section de 16³ du chunk `key` avec `state`.
+    fn fill_section(world: &World, key: ChunkKey, state: u16, section: usize) {
+        let arc = world.chunks[&key].clone();
+        let mut chunk = arc.lock().unwrap();
+        for y in section * SECTION_HEIGHT..(section + 1) * SECTION_HEIGHT {
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    chunk.set_state(x, y, z, state);
+                }
+            }
+        }
+    }
+
+    /// Ordre de service : échéance, puis priorité (`HIGH` avant `NORMAL`), puis
+    /// ordre d'insertion ; déduplication par `(position, kind)`.
+    #[test]
+    fn scheduler_ordre_priorite_et_dedup() {
+        let mut s = TickScheduler::new();
+        // Même échéance, priorités et ordres d'insertion différents.
+        assert!(s.schedule((1, 0, 0), TickKind::Block(1), 1, TickPriority::Normal));
+        assert!(s.schedule((2, 0, 0), TickKind::Block(1), 1, TickPriority::High));
+        // Dédup par (position, kind) — même position, kind différent : accepté.
+        assert!(!s.schedule((1, 0, 0), TickKind::Block(1), 5, TickPriority::High));
+        assert!(s.schedule(
+            (1, 0, 0),
+            TickKind::Fluid(FluidKind::Water),
+            1,
+            TickPriority::Normal
+        ));
+        assert_eq!(s.len(), 3);
+
+        // Échéance non atteinte : rien n'est servi.
+        assert!(s.take_due_where(8, |_| true).is_empty());
+        s.advance();
+        let served = s.take_due_where(8, |_| true);
+        assert_eq!(
+            served.iter().map(|t| t.pos).collect::<Vec<_>>(),
+            vec![(2, 0, 0), (1, 0, 0), (1, 0, 0)],
+            "HIGH d'abord, puis NORMAL dans l'ordre d'insertion"
+        );
+        assert_eq!(served[1].kind, TickKind::Block(1));
+        assert_eq!(served[2].kind, TickKind::Fluid(FluidKind::Water));
+        assert!(s.is_empty(), "les 3 ticks sont sortis de la file");
+
+        // Une fois servi, le même (position, kind) peut être replanifié.
+        assert!(s.schedule((1, 0, 0), TickKind::Block(1), 0, TickPriority::Normal));
+        // La borne `limit` laisse le reste en file pour l'appel suivant.
+        assert!(s.schedule((3, 0, 0), TickKind::Block(1), 0, TickPriority::Normal));
+        let un = s.take_due_where(1, |_| true);
+        assert_eq!(un.len(), 1);
+        assert_eq!(s.len(), 1, "le tick au-delà de la borne reste en file");
+    }
+
+    /// Le filtre de `take_due_where` laisse passer les ticks d'une autre nature
+    /// (phase blocs / phase fluides partagent la file).
+    #[test]
+    fn scheduler_filtre_par_nature() {
+        let mut s = TickScheduler::new();
+        s.schedule((1, 1, 1), TickKind::Block(7), 0, TickPriority::Normal);
+        s.schedule(
+            (2, 2, 2),
+            TickKind::Fluid(FluidKind::Lava),
+            0,
+            TickPriority::Normal,
+        );
+        s.advance();
+        let blocs = s.take_due_where(8, |k| !matches!(k, TickKind::Fluid(_)));
+        assert_eq!(blocs.len(), 1);
+        assert_eq!(blocs[0].kind, TickKind::Block(7));
+        let fluide = s
+            .pop_due_where(|k| matches!(k, TickKind::Fluid(_)))
+            .unwrap();
+        assert_eq!(fluide.kind, TickKind::Fluid(FluidKind::Lava));
+        assert!(s.is_empty());
+    }
+
+    /// `World::tick` exécute les phases dans l'ordre Vanilla, sert les ticks de
+    /// blocs échus par priorité et groupe les neighbor updates en phase 2.
+    #[test]
+    fn world_tick_ordre_des_phases_et_priorite() {
+        data();
+        let mut world = World::with_seed(11);
+        world.get_or_create_chunk(0, 0);
+        world.set_block_world(1, 300, 1, BLOCK_STONE);
+        world.set_block_world(2, 300, 2, BLOCK_STONE);
+        world.set_random_tick_speed(0);
+        let processed_before = world.neighbor_updates.processed;
+
+        // Même échéance : NORMAL planifié avant HIGH (l'ordre de service ne
+        // doit rien au hasard de l'insertion).
+        assert!(world.schedule_block_tick((1, 300, 1), BLOCK_STONE, 1, TickPriority::Normal));
+        assert!(world.schedule_block_tick((2, 300, 2), BLOCK_STONE, 1, TickPriority::High));
+        assert!(
+            !world.schedule_block_tick((1, 300, 1), BLOCK_STONE, 1, TickPriority::High),
+            "dédup (position, bloc)"
+        );
+
+        let dirty = world.tick();
+        assert_eq!(
+            world.phase_log,
+            vec![
+                TickPhase::Scheduled,
+                TickPhase::NeighborUpdates,
+                TickPhase::RandomTicks,
+                TickPhase::Fluids,
+                TickPhase::Redstone,
+                TickPhase::SculkSensors,
+                TickPhase::Tnt,
+                TickPhase::CommandBlocks,
+            ],
+            "ordre Vanilla des phases (planifié avant random)"
+        );
+        assert_eq!(
+            world
+                .last_served_ticks
+                .iter()
+                .map(|t| t.pos)
+                .collect::<Vec<_>>(),
+            vec![(2, 300, 2), (1, 300, 1)],
+            "priorité HIGH avant NORMAL"
+        );
+        assert_eq!(
+            world.neighbor_updates.processed - processed_before,
+            2,
+            "les notifications de la phase planifiée passent par la file (phase 2)"
+        );
+        assert!(world.neighbor_updates.is_empty());
+        assert!(dirty.is_empty(), "aucun état de bloc n'a changé");
+        assert!(world.ticks.is_empty());
+    }
+
+    /// Taux de random ticks : `speed` positions par section de 16³ et par tick.
+    /// La croissance suit `CropBlock.randomTick` (stochastique) ; `speed = 0`
+    /// ne tire rien.
+    #[test]
+    fn random_tick_taux_par_section() {
+        data();
+        let mut world = World::with_seed(7);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        // Chunk entier en blé age 0 : tout échantillon tombe sur une culture
+        // mûrissable (3 échantillons par section au plus : pas de saturation
+        // dans le tick).
+        let seed_state = state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        for section in 0..SECTIONS_PER_CHUNK {
+            fill_section(&world, key, seed_state, section);
+        }
+        world.set_random_tick_speed(3);
+        world.simulation_center = Some(key);
+        world.simulation_distance = 0;
+
+        let sections = SECTIONS_PER_CHUNK as u64;
+        let samples_before = world.random_tick_samples;
+        let (ages_before, _) = age_stats(&world, key);
+        let dirty = world.tick_random();
+        assert_eq!(
+            world.random_tick_samples - samples_before,
+            3 * sections,
+            "speed = 3 par section ({sections} sections)"
+        );
+        // Croissance stochastique (`CropBlock.randomTick`) : au plus un stade
+        // par échantillon ; le chunk n'est sale que si une culture a poussé.
+        let grown = age_stats(&world, key).0 - ages_before;
+        assert!(grown <= 3 * sections, "{grown} stades pour {sections} sections");
+        assert!(
+            (grown == 0 && dirty.is_empty()) || dirty == vec![key],
+            "dirty cohérent avec la croissance"
+        );
+
+        // speed = 0 : aucun échantillon, aucune croissance.
+        world.set_random_tick_speed(0);
+        let samples = world.random_tick_samples;
+        let (ages, _) = age_stats(&world, key);
+        assert!(world.tick_random().is_empty());
+        assert_eq!(
+            world.random_tick_samples, samples,
+            "speed = 0 → aucun tirage"
+        );
+        assert_eq!(
+            age_stats(&world, key).0,
+            ages,
+            "speed = 0 → aucune croissance"
+        );
+    }
+
+    /// Le taux est **par section de 16³** : le chunk reçoit 3 × sections
+    /// tirages ; seuls ceux des sections cultivées peuvent faire pousser une
+    /// culture (croissance stochastique de `CropBlock.randomTick`).
+    #[test]
+    fn random_tick_taux_par_section_partiel() {
+        data();
+        let mut world = World::with_seed(8);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        let seed_state = state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        for section in 0..2 {
+            fill_section(&world, key, seed_state, section);
+        }
+        world.set_random_tick_speed(3);
+        world.simulation_center = Some(key);
+        world.simulation_distance = 0;
+
+        let (ages_before, _) = age_stats(&world, key);
+        let samples_before = world.random_tick_samples;
+        let dirty = world.tick_random();
+        let grown = age_stats(&world, key).0 - ages_before;
+        assert!(grown <= 3 * 2, "3 stades maximum par section cultivée (N = 2)");
+        assert!(
+            (grown == 0 && dirty.is_empty()) || dirty == vec![key],
+            "dirty cohérent avec la croissance"
+        );
+        assert_eq!(
+            world.random_tick_samples - samples_before,
+            3 * SECTIONS_PER_CHUNK as u64,
+            "3 tirages par section du chunk"
+        );
+    }
+
+    /// Random ticks de cultures : stades gagnés un par un, saturation à l'âge
+    /// max (aucune croissance ensuite), chunk renvoyé sale.
+    #[test]
+    fn random_tick_culture_sature_a_l_age_max() {
+        data();
+        let mut world = World::with_seed(9);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        // Section 0 pleine de blé à l'avant-dernier stade (6) : un random tick
+        // la sature (7).
+        let almost = state_with(BLOCK_WHEAT, &[("age", "6")]).unwrap();
+        fill_section(&world, key, almost, 0);
+        world.set_random_tick_speed(3);
+        world.simulation_center = Some(key);
+        world.simulation_distance = 0;
+
+        let mut grew = 0usize;
+        // ~1 % de chance par random tick (`getGrowthSpeed` en culture dense).
+        for _ in 0..500 {
+            grew += world.tick_random().len();
+        }
+        assert!(grew > 0, "des cultures doivent mûrir");
+        let (total, max_seen) = age_stats(&world, key);
+        assert_eq!(max_seen, 7, "l'âge ne dépasse jamais le maximum");
+        assert!(total > 0, "des stades ont été gagnés");
+        let ripe = count_age(&world, key, "7");
+        let green = count_age(&world, key, "6");
+        assert!(ripe >= 1, "{ripe} tiges mûres après 1500 random ticks");
+        assert_eq!(
+            ripe + green,
+            4096,
+            "seules les cultures de la section 0 existent"
+        );
+
+        // Section entièrement saturée : plus aucune croissance, aucun chunk sale.
+        let mature = state_with(BLOCK_WHEAT, &[("age", "7")]).unwrap();
+        fill_section(&world, key, mature, 0);
+        for _ in 0..50 {
+            assert!(
+                world.tick_random().is_empty(),
+                "âge max atteint : plus de random tick"
+            );
+        }
+        assert_eq!(max(&world, key), 7);
+        assert!(world.chunks[&key].lock().unwrap().dirty);
+    }
+
+    /// Âge maximal observé (utilitaire du test de saturation).
+    fn max(world: &World, key: ChunkKey) -> u64 {
+        age_stats(world, key).1
+    }
+
+    /// Le rayon de simulation borne les chunks random-tickés : un chunk loin du
+    /// joueur n'est pas simulé.
+    #[test]
+    fn random_ticks_bornees_par_le_rayon_de_simulation() {
+        data();
+        let mut world = World::with_seed(10);
+        let presque = state_with(BLOCK_WHEAT, &[("age", "6")]).unwrap();
+        for key in [(0, 0), (4, 0)] {
+            world.get_or_create_chunk(key.0, key.1);
+            fill_section(&world, key, presque, 0);
+        }
+        world.set_random_tick_speed(3);
+        world.simulation_center = Some((0, 0));
+        world.simulation_distance = 1;
+
+        let mut dirty = Vec::new();
+        for _ in 0..500 {
+            dirty.extend(world.tick_random());
+        }
+        assert!(dirty.contains(&(0, 0)), "le chunk du joueur est simulé");
+        assert!(
+            !dirty.contains(&(4, 0)),
+            "un chunk hors rayon de simulation ne reçoit pas de random tick"
+        );
+        assert_eq!(
+            count_age(&world, (4, 0), "7"),
+            0,
+            "culture du chunk lointain intacte"
+        );
+        assert!(count_age(&world, (0, 0), "7") > 0);
+    }
+
+    /// Dédup de la file de neighbor updates et borne du drain.
+    #[test]
+    fn neighbor_updates_dedup_et_borne() {
+        let mut world = World::with_seed(12);
+        // Dédup : trois fois la même position → une seule notification.
+        assert!(world.neighbor_updates.push((4, 300, 4)));
+        assert!(!world.neighbor_updates.push((4, 300, 4)));
+        assert!(!world.neighbor_updates.push((4, 300, 4)));
+        assert_eq!(world.neighbor_updates.len(), 1);
+        world.flush_neighbor_updates();
+        assert_eq!(world.neighbor_updates.processed, 1);
+        assert!(world.neighbor_updates.is_empty());
+
+        // Borne : au-delà de MAX_NEIGHBOR_UPDATES_PER_FLUSH, le drain s'arrête
+        // et le reste est traité au drain suivant (terminaison garantie).
+        for i in 0..(MAX_NEIGHBOR_UPDATES_PER_FLUSH + 3) as i32 {
+            world.neighbor_updates.push((i, 300, 0));
+        }
+        assert_eq!(
+            world.neighbor_updates.len(),
+            MAX_NEIGHBOR_UPDATES_PER_FLUSH + 3
+        );
+        world.flush_neighbor_updates();
+        assert_eq!(world.neighbor_updates.len(), 3, "drain borné");
+        world.flush_neighbor_updates();
+        assert!(
+            world.neighbor_updates.is_empty(),
+            "le drain suivant vide la file"
+        );
+    }
+
+    /// Une grille de redstone éditée de proche en proche ne boucle pas : la file
+    /// se vide, le nombre de notifications reste borné, `World::tick` termine.
+    #[test]
+    fn neighbor_updates_grille_redstone_sans_boucle() {
+        data();
+        let mut world = World::with_seed(13);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        let dust = crate::minecraft_data::id_by_name("redstone_wire")
+            .expect("bloc redstone_wire dans les données");
+        for x in 0..CHUNK_SIZE_X as i32 {
+            for z in 0..CHUNK_SIZE_Z as i32 {
+                world.set_state_world(x, 300, z, crate::world::block::default_state(dust));
+            }
+        }
+        assert!(world.neighbor_updates.is_empty(), "file drainée hors tick");
+        let processed = world.neighbor_updates.processed;
+        assert_eq!(processed, (CHUNK_SIZE_X * CHUNK_SIZE_Z) as u64);
+        for _ in 0..20 {
+            world.tick();
+            assert!(
+                world.neighbor_updates.len() < MAX_NEIGHBOR_UPDATES_PER_FLUSH,
+                "la file ne s'emballe pas"
+            );
+        }
+        assert!(world.neighbor_updates.processed >= processed);
+    }
+
+    /// Compatibilité `set_state_world` : hors tick, la notification reste
+    /// synchrone (eau + lave adjacentes → obsidienne immédiate).
+    #[test]
+    fn edition_notifie_immediatement_hors_tick() {
+        data();
+        let mut world = World::with_seed(21);
+        flat_chunk(&mut world, 0);
+        world.set_state_world(8, 300, 8, fluid_source_state(FluidKind::Lava));
+        world.set_state_world(9, 300, 8, fluid_source_state(FluidKind::Water));
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            BLOCK_OBSIDIAN,
+            "conversion synchrone hors tick"
+        );
+        assert!(world.neighbor_updates.is_empty());
+        assert!(world.neighbor_updates.processed >= 2);
+    }
+
+    /// `World::tick` renvoie l'union dédupliquée des chunks sales (ici deux
+    /// chunks touchés par les fluides).
+    #[test]
+    fn world_tick_union_des_chunks_sales() {
+        data();
+        let mut world = World::with_seed(20);
+        flat_chunk(&mut world, 0);
+        flat_chunk(&mut world, 1);
+        world.set_state_world(8, 300, 8, fluid_source_state(FluidKind::Water));
+        world.set_state_world(24, 300, 8, fluid_source_state(FluidKind::Water));
+
+        let mut union: Vec<ChunkKey> = Vec::new();
+        let mut un_tick_complet = false;
+        for _ in 0..10 {
+            let dirty = world.tick();
+            let mut dedup = dirty.clone();
+            dedup.sort_unstable();
+            dedup.dedup();
+            assert_eq!(dedup, dirty, "un tick ne renvoie chaque chunk qu'une fois");
+            if dedup == vec![(0, 0), (1, 0)] {
+                un_tick_complet = true;
+            }
+            union.extend(dirty);
+        }
+        let mut dedup = union.clone();
+        dedup.sort_unstable();
+        dedup.dedup();
+        assert_eq!(
+            dedup,
+            vec![(0, 0), (1, 0)],
+            "les deux chunks touchés sont renvoyés"
+        );
+        assert!(
+            un_tick_complet,
+            "au moins un tick renvoie l'union des deux chunks dans le même tick"
+        );
+    }
+
+    /// Horloge unique : `World::tick` comme `tick_fluids()` (wrapper de
+    /// compatibilité) avancent l'horloge d'exactement un pas.
+    #[test]
+    fn horloge_avance_d_un_pas_par_tick() {
+        let mut world = World::with_seed(15);
+        world.get_or_create_chunk(0, 0);
+        assert_eq!(world.ticks.now(), 0);
+        world.tick_fluids();
+        assert_eq!(world.ticks.now(), 1, "tick_fluids autonome = un pas");
+        world.tick();
+        assert_eq!(world.ticks.now(), 2, "World::tick = un pas");
+        world.tick();
+        assert_eq!(world.ticks.now(), 3);
+    }
+
+    /// Nombre de blocs d'un **nom** dans le chunk (diagnostic des random ticks
+    /// monde : feuilles, glace, eau…).
+    fn count_block_name(world: &World, key: ChunkKey, name: &str) -> u64 {
+        let arc = world.chunks[&key].clone();
+        let chunk = arc.lock().unwrap();
+        let mut count = 0u64;
+        for y in 0..CHUNK_SIZE_Y {
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    if crate::minecraft_data::block_name(block_of_state(chunk.get_state(x, y, z)))
+                        == name
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Random ticks **monde** : une section de feuilles sans bûche se
+    /// décompose (distance recalculée à 7), le chunk est renvoyé sale.
+    #[test]
+    fn random_tick_monde_feuilles_se_decomposent() {
+        data();
+        let mut world = World::with_seed(16);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        fill_section(
+            &world,
+            key,
+            crate::world::block::default_state(BLOCK_OAK_LEAVES),
+            0,
+        );
+        let before = count_block_name(&world, key, "oak_leaves");
+        assert_eq!(
+            before,
+            (CHUNK_SIZE_X * CHUNK_SIZE_Z * SECTION_HEIGHT) as u64
+        );
+
+        let mut dirty = Vec::new();
+        for _ in 0..50 {
+            dirty.extend(world.tick_random());
+        }
+        let after = count_block_name(&world, key, "oak_leaves");
+        assert!(
+            after < before,
+            "des feuilles se décomposent ({before} → {after})"
+        );
+        assert!(dirty.contains(&key), "le chunk est renvoyé sale");
+    }
+
+    /// Random ticks **monde** : la glace à ciel ouvert fond en eau au jour
+    /// (lumière approchée 15 > 11).
+    #[test]
+    fn random_tick_monde_glace_fond() {
+        data();
+        crate::world::block::environment::set_daytime(true);
+        let mut world = World::with_seed(17);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        let ice = crate::minecraft_data::id_by_name("ice").expect("ice");
+        // Section haute (au-dessus du terrain généré) : ciel ouvert.
+        fill_section(&world, key, crate::world::block::default_state(ice), 19);
+        world.set_random_tick_speed(64);
+        let before = count_block_name(&world, key, "water");
+
+        let mut dirty = Vec::new();
+        for _ in 0..50 {
+            dirty.extend(world.tick_random());
+        }
+        assert!(
+            count_block_name(&world, key, "water") > before,
+            "de la glace a fondu en eau ({before} → {})",
+            count_block_name(&world, key, "water")
+        );
+        assert!(dirty.contains(&key));
+    }
+
+    /// Random ticks **monde** : le farmland sec près d'une eau s'hydrate à 7
+    /// (comportement dispatché après libération du verrou du chunk).
+    #[test]
+    fn random_tick_monde_farmland_s_hydrate() {
+        data();
+        crate::world::block::environment::set_raining(false);
+        let mut world = World::with_seed(18);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        let farmland = crate::minecraft_data::id_by_name("farmland").expect("farmland");
+        let dry = state_with(farmland, &[("moisture", "0")]).unwrap();
+        // Section 0 pleine de farmland sec ; l'eau à (8, 1, 8) hydrate la zone
+        // `dx/dz <= 4` à `y = 0` (une fois hydratée, elle ne sèche plus).
+        fill_section(&world, key, dry, 0);
+        world.set_state_world(
+            8,
+            1,
+            8,
+            crate::world::fluid::fluid_source_state(crate::world::fluid::FluidKind::Water),
+        );
+        world.set_random_tick_speed(64);
+        let moisture_seven = |world: &World| -> u64 {
+            let arc = world.chunks[&key].clone();
+            let chunk = arc.lock().unwrap();
+            let mut count = 0u64;
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    if property(chunk.get_state(x, 0, z), "moisture") == Some("7") {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+        let mut hydrated = false;
+        for _ in 0..50 {
+            world.tick_random();
+            if moisture_seven(&world) > 0 {
+                hydrated = true;
+                break;
+            }
+        }
+        assert!(hydrated, "du farmland proche de l'eau passe à moisture 7");
+    }
+
+    #[test]
+    fn tick_collecte_la_commande_d_un_bloc_repeating() {
+        data();
+        let mut world = World::with_seed(5);
+        world.set_random_tick_speed(0);
+        world.command_blocks.register(
+            (3, 64, 3),
+            crate::world::command_block::CommandBlockData {
+                command: "/say hello".to_string(),
+                mode: crate::world::command_block::CommandBlockMode::Repeating,
+                always_active: true,
+                ..Default::default()
+            },
+        );
+
+        world.tick();
+        let pending = world.drain_pending_commands(8);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].command, "say hello", "`/` retiré");
+        assert_eq!(
+            pending[0].source,
+            crate::world::command_block::CommandSource::CommandBlock((3, 64, 3))
+        );
+        // Le tick suivant ne rejoue pas la commande déjà drainée.
+        assert!(world.drain_pending_commands(8).is_empty());
+    }
+
+    #[test]
+    fn chaine_de_blocs_de_commande_propage_le_succes() {
+        data();
+        let mut world = World::with_seed(6);
+        use crate::world::command_block::{CommandBlockData, CommandBlockMode, DIRECTION_EAST};
+        world.command_blocks.register(
+            (0, 64, 0),
+            CommandBlockData {
+                mode: CommandBlockMode::Impulse,
+                facing: DIRECTION_EAST,
+                command: "say a".to_string(),
+                ..Default::default()
+            },
+        );
+        world.command_blocks.register(
+            (1, 64, 0),
+            CommandBlockData {
+                mode: CommandBlockMode::Chain,
+                conditional: true,
+                command: "say b".to_string(),
+                ..Default::default()
+            },
+        );
+
+        // Échec : la chaîne conditionnelle ne part pas.
+        world.report_command_result((0, 64, 0), false);
+        assert!(world.drain_pending_commands(8).is_empty());
+
+        world.report_command_result((0, 64, 0), true);
+        let pending = world.drain_pending_commands(8);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].command, "say b");
+    }
+
+    /// Le tick des blocs de commande resynchronise le registre sur l'état des
+    /// blocs chargés : `facing`/`conditional`, variante remplacée → nouvel
+    /// état, bloc supprimé → entrée retirée ; chunks déchargés intacts.
+    #[test]
+    fn tick_command_blocks_suit_l_etat_des_blocs() {
+        data();
+        use crate::world::block::state_with;
+        use crate::world::command_block::{
+            CommandBlockData, CommandBlockMode, DIRECTION_EAST, DIRECTION_SOUTH,
+            DIRECTION_WEST,
+        };
+        use crate::world::chunk::BLOCK_AIR;
+        let mut world = World::with_seed(7);
+        world.set_random_tick_speed(0);
+        world.get_or_create_chunk(0, 0);
+        let pos = (3, 64, 3);
+        let impulse = crate::minecraft_data::id_by_name("command_block").unwrap();
+        let repeating =
+            crate::minecraft_data::id_by_name("repeating_command_block").unwrap();
+        world.set_state_world(
+            pos.0,
+            pos.1,
+            pos.2,
+            state_with(impulse, &[("facing", "east")]).unwrap(),
+        );
+        world.command_blocks.register(
+            pos,
+            CommandBlockData {
+                command: "say x".into(),
+                ..Default::default()
+            },
+        );
+        world.tick();
+        {
+            let data = world.command_blocks.get(&pos).expect("bloc conservé");
+            assert_eq!(data.facing, DIRECTION_EAST);
+            assert!(!data.conditional);
+            assert_eq!(data.command, "say x");
+        }
+        world.set_state_world(
+            pos.0,
+            pos.1,
+            pos.2,
+            state_with(
+                impulse,
+                &[("facing", "west"), ("conditional", "true")],
+            )
+            .unwrap(),
+        );
+        world.tick();
+        {
+            let data = world.command_blocks.get(&pos).expect("bloc conservé");
+            assert_eq!(data.facing, DIRECTION_WEST);
+            assert!(data.conditional);
+            assert_eq!(data.command, "say x", "état conservé sur même variante");
+        }
+        // Variante changée : `newBlockEntity` recrée un état par défaut.
+        world.set_state_world(
+            pos.0,
+            pos.1,
+            pos.2,
+            state_with(repeating, &[("facing", "south")]).unwrap(),
+        );
+        world.tick();
+        {
+            let data = world.command_blocks.get(&pos).expect("nouvelle variante");
+            assert_eq!(data.mode, CommandBlockMode::Repeating);
+            assert_eq!(data.facing, DIRECTION_SOUTH);
+            assert_eq!(data.command, "");
+            assert!(!data.conditional);
+        }
+        // Bloc retiré (setblock air, explosion…) : entrée retirée au tick.
+        world.set_block_world(pos.0, pos.1, pos.2, BLOCK_AIR);
+        world.tick();
+        assert!(world.command_blocks.get(&pos).is_none());
+
+        // Chunk déchargé : le registre est conservé (non tické).
+        let unloaded = (40, 64, 40);
+        world.command_blocks.register(
+            unloaded,
+            CommandBlockData {
+                command: "say garde".into(),
+                ..Default::default()
+            },
+        );
+        world.tick();
+        assert_eq!(
+            world
+                .command_blocks
+                .get(&unloaded)
+                .map(|d| d.command.as_str()),
+            Some("say garde")
+        );
+    }
+}

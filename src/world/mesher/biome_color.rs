@@ -1,0 +1,977 @@
+// world/mesher/biome_color.rs - Couleurs de biome Vanilla 1.20.1 (herbe,
+// feuillage, eau) pour la teinte du maillage.
+//
+// Port fidèle de :
+//   - `net.minecraft.world.level.GrassColor` / `FoliageColor` : tables 256×256
+//     `assets/minecraft/textures/colormap/{grass,foliage}.png` — les mêmes
+//     fichiers que le client Vanilla, chargés une fois (`setColorMap`) ;
+//   - `Biome.getGrassColor(x, z)` / `getFoliageColor()` / `getWaterColor()` :
+//     override explicite des JSON (`effects.grass_color`, `effects.foliage_color`,
+//     `effects.water_color`) sinon table colormap (température/downfall clampés) ;
+//   - `BiomeSpecialEffects.GrassColorModifier` : `dark_forest` et `swamp`,
+//     ce dernier utilisant `Biome.BIOME_INFO_NOISE` (graine 2345, déjà porté
+//     par `gen::biome`) — comme `Biome.getGrassColor` applique le modificateur
+//     **après** l'override.
+//   - `BiomeColors` / `BlockColors.createDefault()` : groupes de blocs teintés
+//     (bloc d'herbe : dessus seulement dans ce moteur, herbe haute/fougères,
+//     feuilles, lianes, eau). Les feuilles de sapin/bouleau et le nénuphar sont
+//     des constantes Vanilla (`FoliageColor.getEvergreenColor`…), sans biome.
+//
+// Les couleurs sont stockées en `[0, 1]` (`#RRGGBB / 255`), comme le reste du
+// moteur : le vertex shader multiplie directement la texture par cette teinte.
+// La quantification `Unorm8 × TINT_SCALE` introduit une erreur ≤ ~0.003.
+//
+// Biomes des chunks importés :
+//   - un chunk portant `JavaChunkData` lit sa **palette Anvil** (section de la
+//     surface, quart 4×4×4) au lieu de la génération procédurale : les teintes
+//     correspondent au monde Java d'origine, même si la graine du moteur ne
+//     reproduit pas ses biomes ;
+//   - l'import normalise toutes les dimensions sur `y Java + 64`, donc
+//     `y Java = local_y - 64` (cf. `ChunkBiomeTints::java_biome`) ;
+//   - `JavaChunkData` ne conserve pas les `Y` bruts des sections : la base est
+//     déduite du nombre de sections (24 → -4 Overworld, 16 → 0 Nether/End),
+//     l'ancien `i - 4` restant le repli pour les tailles non standard.
+//
+// Mélange des biomes (`Options.biomeBlendRadius`, 0..7, défaut 2) : port de
+// `ClientLevel.calculateBlockTint` (moyenne **uniforme** des (2r+1)² colonnes
+// de la grille `Cursor3D`, division entière par canal par (2r+1)² ; rayon 0 =
+// biome de la colonne). En 1.20.1 il n'y a **pas** de pondération triangulaire
+// ni de poids par distance : c'est le Cursor3D qui parcourt le carré. Le rayon
+// est publié par `set_biome_blend_radius` (branché sur `Opt::BiomeBlend` dans
+// `App::apply_options`, avec remesh des sections comme
+// `levelRenderer.allChanged()`).
+//
+// Écarts documentés :
+//   - chunks importés de Java (palette Anvil) : les palettes des chunks
+//     voisins ne sont pas exposées au mesher, le mélange est donc désactivé
+//     pour ces chunks (colonne exacte de la palette locale) ;
+//   - si les PNG colormap sont absents, les biomes sans override ne peuvent
+//     pas être calculés : le mesher retombe sur les teintes du registre
+//     (`render::init::tint_for`) ;
+//   - une clé de palette Java inconnue du registre retombe sur la génération
+//     procédurale (et sur le registre sans graine) ;
+//   - un échantillon de la grille non résolu (worldgen indisponible) annule le
+//     mélange et renvoie `None` (repli registre), là où Java a toujours un
+//     biome.
+
+use std::cell::OnceCell;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// `Options.biomeBlendRadius` par défaut (0..7, défaut 2) : rayon du mélange
+/// (2r+1)² des couleurs de biome (`ClientLevel.calculateBlockTint`).
+pub const BIOME_BLEND_RADIUS: i32 = 2;
+/// Borne de `OptionInstance.IntRange(0, 7)` (`Options.biomeBlendRadius`).
+pub const MAX_BIOME_BLEND_RADIUS: i32 = 7;
+
+static BIOME_BLEND_RADIUS_SETTING: AtomicI32 = AtomicI32::new(BIOME_BLEND_RADIUS);
+
+/// Rayon de mélange courant (`Options.biomeBlendRadius().get()`), 0..=7.
+pub fn biome_blend_radius() -> i32 {
+    BIOME_BLEND_RADIUS_SETTING.load(Ordering::Relaxed)
+}
+
+/// Publie le rayon de mélange (clampé 0..=7) et vide le cache des colonnes
+/// natives (les couleurs dépendent du rayon). L'appelant remaile les sections
+/// déjà maillées, comme le callback `levelRenderer.allChanged()` de Vanilla.
+pub fn set_biome_blend_radius(radius: i32) {
+    let radius = radius.clamp(0, MAX_BIOME_BLEND_RADIUS);
+    if BIOME_BLEND_RADIUS_SETTING.swap(radius, Ordering::Relaxed) != radius {
+        if let Ok(mut cache) = native_column_cache().lock() {
+            cache.clear();
+        }
+    }
+}
+
+/// Cache global des colonnes **natives** (graine, x, z, y de surface, rayon) :
+/// `ChunkBiomeTints` est recréé par section (24× par chunk) ; sans ce cache le
+/// blending (2r+1)² était recalculé à chaque section, ce qui bloquait le
+/// premier meshing plusieurs dizaines de secondes.
+type NativeColumnKey = (i64, i32, i32, i32, i32);
+
+fn native_column_cache() -> &'static Mutex<HashMap<NativeColumnKey, ColumnTint>> {
+    static CACHE: OnceLock<Mutex<HashMap<NativeColumnKey, ColumnTint>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+const NATIVE_COLUMN_CACHE_MAX: usize = 131_072;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use crate::world::chunk::{Chunk, Face, BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use crate::world::gen::biome::{self, Biome};
+use crate::world::java_biomes::{self, JavaBiomeSection, MIN_BUILD_HEIGHT};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Constantes Vanilla (référence : BiomeSpecialEffects / FoliageColor)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `BiomeSpecialEffects` : couleur d'eau par défaut (`water_color` absent).
+pub const DEFAULT_WATER_COLOR: u32 = 4_159_204; // 0x3F76E4
+
+/// `GrassColorModifier.SWAMP` : couleur sans le bruit (0x6A7039).
+pub const SWAMP_GRASS_COLOR: u32 = 6_975_545;
+/// `GrassColorModifier.SWAMP` : couleur des taches (`< -0.1`, 0x4C763C).
+pub const SWAMP_GRASS_COLOR_DARK: u32 = 5_011_004;
+
+/// `FoliageColor.getEvergreenColor()` : feuilles de sapin (0x619961).
+pub const EVERGREEN_FOLIAGE_COLOR: u32 = 6_396_257;
+/// `FoliageColor.getBirchColor()` : feuilles de bouleau (0x80A755).
+pub const BIRCH_FOLIAGE_COLOR: u32 = 8_431_445;
+/// `BlockColors` : nénuphar (0x208030).
+pub const LILY_PAD_COLOR: u32 = 2_129_968;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Tables colormap (`GrassColor.init` / `FoliageColor.init`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `GrassColor.pixels` : table 256×256 de `textures/colormap/grass.png`.
+static GRASS_MAP: OnceLock<Option<[u32; 65536]>> = OnceLock::new();
+/// `FoliageColor.pixels` : table 256×256 de `textures/colormap/foliage.png`.
+static FOLIAGE_MAP: OnceLock<Option<[u32; 65536]>> = OnceLock::new();
+
+fn load_colormap(name: &str) -> Option<[u32; 65536]> {
+    let path = format!("./assets/minecraft/textures/colormap/{name}.png");
+    let img = image::open(&path).ok()?.to_rgba8();
+    if img.dimensions() != (256, 256) {
+        return None;
+    }
+    let mut map = [0u32; 65536];
+    for (i, px) in img.pixels().enumerate() {
+        map[i] = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32;
+    }
+    Some(map)
+}
+
+fn grass_map() -> Option<&'static [u32; 65536]> {
+    GRASS_MAP.get_or_init(|| load_colormap("grass")).as_ref()
+}
+
+fn foliage_map() -> Option<&'static [u32; 65536]> {
+    FOLIAGE_MAP
+        .get_or_init(|| load_colormap("foliage"))
+        .as_ref()
+}
+
+/// `GrassColor.get(temperature, downfall)` : indexation de la table
+/// (`downfall *= temperature; i = (1 - temperature) * 255; j = (1 - downfall)
+/// * 255; k = j << 8 | i`). `None` si la table est absente ou l'index hors
+/// bornes (le Java lit alors hors du tableau : ici, refus explicite).
+pub fn grass_color_from_table(temperature: f64, downfall: f64) -> Option<u32> {
+    table_get(grass_map()?, temperature, downfall)
+}
+
+/// `FoliageColor.get(temperature, downfall)` (même formule).
+pub fn foliage_color_from_table(temperature: f64, downfall: f64) -> Option<u32> {
+    table_get(foliage_map()?, temperature, downfall)
+}
+
+fn table_get(map: &[u32; 65536], temperature: f64, downfall: f64) -> Option<u32> {
+    let adjusted = downfall * temperature;
+    let i = ((1.0 - temperature) * 255.0) as i32;
+    let j = ((1.0 - adjusted) * 255.0) as i32;
+    let k = (j << 8) | i;
+    map.get(k as usize).map(|c| c & 0x00FF_FFFF)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Couleurs d'un biome (`Biome.getGrassColor` / `getFoliageColor` / `getWaterColor`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// `Biome.getGrassColor(x, z)` : override JSON sinon table (température et
+/// downfall clampés), puis `GrassColorModifier` (`dark_forest`, `swamp`).
+/// `None` si le biome n'a pas d'override et que la table colormap manque.
+pub fn grass_color_of(biome: &Biome, x: i32, z: i32) -> Option<u32> {
+    let base = match biome.effects.grass_color {
+        Some(color) => color,
+        None => {
+            let t = biome.temperature.clamp(0.0, 1.0) as f64;
+            let d = biome.downfall.clamp(0.0, 1.0) as f64;
+            grass_color_from_table(t, d)?
+        }
+    };
+    // `BiomeSpecialEffects.GrassColorModifier.modifyColor`.
+    Some(match biome.effects.grass_color_modifier.as_deref() {
+        Some("dark_forest") => ((base & 0x00FE_FEFE) + 2_634_762) >> 1,
+        Some("swamp") => {
+            let n =
+                biome::biome_info_noise().get_value(x as f64 * 0.0225, z as f64 * 0.0225, false);
+            if n < -0.1 {
+                SWAMP_GRASS_COLOR_DARK
+            } else {
+                SWAMP_GRASS_COLOR
+            }
+        }
+        _ => base,
+    })
+}
+
+/// `Biome.getFoliageColor()` : override JSON sinon table colormap.
+pub fn foliage_color_of(biome: &Biome) -> Option<u32> {
+    match biome.effects.foliage_color {
+        Some(color) => Some(color),
+        None => {
+            let t = biome.temperature.clamp(0.0, 1.0) as f64;
+            let d = biome.downfall.clamp(0.0, 1.0) as f64;
+            foliage_color_from_table(t, d)
+        }
+    }
+}
+
+/// `Biome.getWaterColor()` : couleur du JSON (`effects.water_color`), repli
+/// documenté sur `BiomeSpecialEffects` par défaut (bleu-vert) si absente.
+pub fn water_color_of(biome: &Biome) -> u32 {
+    if biome.effects.water_color == 0 {
+        DEFAULT_WATER_COLOR
+    } else {
+        biome.effects.water_color
+    }
+}
+
+/// `#RRGGBB` → teinte `[0, 1]` (convention du moteur : `Unorm8` × shader).
+#[inline]
+pub fn color_tint(color: u32) -> [f32; 3] {
+    [
+        ((color >> 16) & 0xFF) as f32 / 255.0,
+        ((color >> 8) & 0xFF) as f32 / 255.0,
+        (color & 0xFF) as f32 / 255.0,
+    ]
+}
+
+/// `ClientLevel.calculateBlockTint(BlockPos, ColorResolver)` (1.20.1,
+/// `ClientLevel.java:722-742`) : moyenne des couleurs de biome sur la grille
+/// `Cursor3D` de `(2r+1)²` colonnes autour de `(0, 0)`, division entière par
+/// canal par `j = (2r+1)²` ; rayon 0 → une seule colonne.
+///
+/// `color_at(dx, dz)` est le `ColorResolver.getColor(biome(x+dx, z+dz), x+dx,
+/// z+dz)` de Java. En 1.20.1 la moyenne est **uniforme** : `Cursor3D` parcourt
+/// le carré sans pondération (pas de poids triangulaire).
+pub(crate) fn calculate_block_tint<F>(radius: i32, mut color_at: F) -> Option<u32>
+where
+    F: FnMut(i32, i32) -> Option<u32>,
+{
+    let radius = radius.clamp(0, MAX_BIOME_BLEND_RADIUS);
+    if radius == 0 {
+        return color_at(0, 0);
+    }
+    let side = radius * 2 + 1;
+    let total = (side * side) as u32;
+    let mut r = 0u32;
+    let mut g = 0u32;
+    let mut b = 0u32;
+    // `Cursor3D` : x varie le plus vite, puis z (y fixe). L'ordre n'influe pas
+    // sur la somme, on garde la boucle dz/dx de Java.
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
+            let color = color_at(dx, dz)?;
+            r += (color >> 16) & 0xFF;
+            g += (color >> 8) & 0xFF;
+            b += color & 0xFF;
+        }
+    }
+    Some(((r / total) << 16) | ((g / total) << 8) | (b / total))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Groupes de blocs teintés (`BlockColors.createDefault`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Classe de teinte Vanilla d'un bloc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TintClass {
+    /// Bloc non teinté (la teinte du registre s'applique).
+    None,
+    /// `grass_block` : le **dessus** seulement (le moteur n'applique pas
+    /// l'overlay de côté ; les côtés gardent la teinte du registre).
+    GrassTop,
+    /// Groupe herbe : herbe haute/fougères/canne/pétales (toutes faces).
+    Grass,
+    /// Feuilles/lianes teintées par le feuillage du biome.
+    Foliage,
+    /// `spruce_leaves` : constante 0x619961.
+    Evergreen,
+    /// `birch_leaves` : constante 0x80A755.
+    Birch,
+    /// Eau : couleur du biome (toutes faces).
+    Water,
+    /// `lily_pad` : constante 0x208030.
+    LilyPad,
+}
+
+/// Classe d'un nom de bloc Prismarine (mêmes blocs que `BlockColors`).
+fn classify_block(name: &str) -> TintClass {
+    match name {
+        "grass_block" => TintClass::GrassTop,
+        "grass" | "fern" | "tall_grass" | "large_fern" | "potted_fern" | "sugar_cane"
+        | "pink_petals" => TintClass::Grass,
+        "spruce_leaves" => TintClass::Evergreen,
+        "birch_leaves" => TintClass::Birch,
+        "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves"
+        | "mangrove_leaves" | "vine" => TintClass::Foliage,
+        "water" | "bubble_column" | "water_cauldron" => TintClass::Water,
+        "lily_pad" => TintClass::LilyPad,
+        _ => TintClass::None,
+    }
+}
+
+/// Classe de teinte d'un bloc (cache par id, comme `block_has_rotated_variants`).
+/// Sans données Prismarine chargées, renvoie `None` sans figer le cache.
+#[inline]
+pub fn tint_class(block_id: u16) -> TintClass {
+    static CACHE: OnceLock<Mutex<HashMap<u16, TintClass>>> = OnceLock::new();
+    if crate::minecraft_data::block_count() == 0 {
+        return TintClass::None;
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(&class) = map.get(&block_id) {
+            return class;
+        }
+    }
+    let class = classify_block(crate::minecraft_data::block_name(block_id));
+    if let Ok(mut map) = cache.lock() {
+        map.insert(block_id, class);
+    }
+    class
+}
+
+/// Indice de face des teintes du registre (`[top, side, bottom]`), même
+/// convention que le maillage greedy.
+#[inline]
+pub(super) fn registry_tint_index(face: Face) -> usize {
+    match face {
+        Face::Up => 0,
+        Face::Down => 2,
+        _ => 1,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Cache de teintes par chunk (16×16 colonnes)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Couleurs d'une colonne (biome échantillonné à la surface de la colonne).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColumnTint {
+    /// `Biome.getGrassColor` (None si table absente et pas d'override).
+    pub grass: Option<[f32; 3]>,
+    /// `Biome.getFoliageColor` (None si table absente et pas d'override).
+    pub foliage: Option<[f32; 3]>,
+    /// `Biome.getWaterColor`.
+    pub water: [f32; 3],
+    /// Clé Vanilla du biome effectivement résolu (`minecraft:plains`, …).
+    pub biome: &'static str,
+}
+
+/// Teintes de biome d'un chunk, calculées **une fois par colonne** (le biome
+/// coûte un échantillonnage `MultiNoise` + recherche floue sur les 8 coins
+/// quart : jamais par bloc).
+///
+/// La colonne est résolue au premier accès (`OnceCell`) avec le biome du
+/// **premier bloc non-air en partant du haut** :
+///
+/// - chunk importé (`chunk.java_data()` présent) : biome lu dans la palette
+///   Anvil de la section contenant la surface (données Java = vérité) ;
+/// - chunk natif : `worldgen_biome_at_fiddled` converti en y Vanilla
+///   (`min_y` du générateur).
+///
+/// C'est l'équivalent du `BiomeManager.getBiome` du client aux positions de
+/// surface.
+pub struct ChunkBiomeTints<'a> {
+    chunk: &'a Chunk,
+    seed: Option<i64>,
+    /// Sections de biomes Java décodées **une seule fois** par chunk.
+    java_sections: OnceCell<Vec<JavaBiomeSection>>,
+    columns: [OnceCell<Option<ColumnTint>>; CHUNK_SIZE_X * CHUNK_SIZE_Z],
+    /// Mémo des biomes de génération par `(x, y local, z)` : les fenêtres 5×5
+    /// des colonnes voisines partagent la majorité de leurs 25 échantillons
+    /// (et les trois teintes herbe/feuillage/eau réutilisent le même biome).
+    biome_memo: std::cell::RefCell<HashMap<(i32, i32, i32), Option<&'static Biome>>>,
+}
+
+impl<'a> ChunkBiomeTints<'a> {
+    /// `seed = None` (aucun monde créé) ⇒ aucune teinte `worldgen` ; un chunk
+    /// Java reste toutefois teinté par sa propre palette de biomes.
+    pub fn new(chunk: &'a Chunk, seed: Option<i64>) -> Self {
+        Self {
+            chunk,
+            seed,
+            java_sections: OnceCell::new(),
+            columns: std::array::from_fn(|_| OnceCell::new()),
+            biome_memo: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Teintes de la colonne `(x, z)` locales au chunk (cache paresseux).
+    pub fn column(&self, x: usize, z: usize) -> Option<&ColumnTint> {
+        let (x, z) = (x & (CHUNK_SIZE_X - 1), z & (CHUNK_SIZE_Z - 1));
+        self.columns[z * CHUNK_SIZE_X + x]
+            .get_or_init(|| self.resolve(x, z))
+            .as_ref()
+    }
+
+    fn resolve(&self, x: usize, z: usize) -> Option<ColumnTint> {
+        // Surface de la colonne = premier bloc non-air en partant du haut
+        // (l'eau compte comme un bloc, comme le heightmap `WORLD_SURFACE`).
+        let local_y = (0..CHUNK_SIZE_Y)
+            .rev()
+            .find(|&y| self.chunk.get_block(x, y, z) != BLOCK_AIR)?;
+        let wx = self.chunk.chunk_x * CHUNK_SIZE_X as i32 + x as i32;
+        let wz = self.chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32;
+        // `ClientLevel.calculateBlockTint` : rayon de mélange de l'option
+        // `biomeBlendRadius` (0..7). Les chunks Java (palette Anvil) ne peuvent
+        // pas échantillonner les chunks voisins : `blend = false`.
+        let blend = self.chunk.java_data().is_none();
+        let radius = if blend { biome_blend_radius() } else { 0 };
+        // Cache global des colonnes natives (une fois par colonne, pas par
+        // section) : la teinte ne dépend que de la graine, de la colonne et du
+        // rayon de mélange.
+        let native_key = if blend {
+            self.seed.map(|seed| (seed, wx, wz, local_y as i32, radius))
+        } else {
+            None
+        };
+        if let Some(key) = native_key {
+            if let Ok(cache) = native_column_cache().lock() {
+                if let Some(tint) = cache.get(&key) {
+                    return Some(*tint);
+                }
+            }
+        }
+
+        // Données Java prioritaires ; génération procédurale en repli (chunk
+        // natif, ou clé de palette inconnue du registre).
+        let biome: &'static Biome = self
+            .java_biome(x, z, local_y)
+            .or_else(|| self.worldgen_biome(local_y, wx, wz))?;
+
+        // `ClientLevel.calculateBlockTint` : moyenne (2r+1)² uniforme des
+        // couleurs de biome autour de la colonne, r = `biomeBlendRadius`
+        // (défaut 2 → 5×5 ; 0 → colonne seule). Limite : les chunks Java
+        // n'exposent pas les palettes des chunks voisins ; on garde alors la
+        // colonne exacte (pas de mélange) plutôt que d'utiliser la graine du
+        // moteur (biomes potentiellement faux).
+        let blended_color = |resolver: &dyn Fn(&Biome, i32, i32) -> Option<u32>| {
+            if !blend {
+                return resolver(biome, wx, wz);
+            }
+            if radius == 0 {
+                // Rayon 0 : `getColor(getBiome(pos), x, z)` (biome de la colonne).
+                return resolver(biome, wx, wz);
+            }
+            calculate_block_tint(radius, |dx, dz| {
+                let b = self.worldgen_biome(local_y, wx + dx, wz + dz)?;
+                resolver(b, wx + dx, wz + dz)
+            })
+        };
+        let tint = ColumnTint {
+            grass: blended_color(&|b, x, z| grass_color_of(b, x, z)).map(color_tint),
+            foliage: blended_color(&|b, _, _| foliage_color_of(b)).map(color_tint),
+            water: color_tint(
+                blended_color(&|b, _, _| Some(water_color_of(b)))
+                    .unwrap_or_else(|| water_color_of(biome)),
+            ),
+            biome: biome.key,
+        };
+        if let Some(key) = native_key {
+            if let Ok(mut cache) = native_column_cache().lock() {
+                if cache.len() >= NATIVE_COLUMN_CACHE_MAX {
+                    cache.clear();
+                }
+                cache.insert(key, tint);
+            }
+        }
+        Some(tint)
+    }
+
+    /// Biome lu dans la palette Anvil du chunk importé (si présent), à la
+    /// section et au quart contenant la surface de la colonne.
+    ///
+    /// L'import Anvil du moteur normalise **toutes** les dimensions sur
+    /// `y local = y Java + 64` (`world::java::import_chunk`), donc
+    /// `y Java = local_y + MIN_BUILD_HEIGHT` même pour le Nether et l'End.
+    /// L'index de palette suit l'ordre Vanilla `y`, `z`, `x` d'une section
+    /// 4×4×4 : `(y * 16 + z * 4 + x)` avec `x`/`z` par quart.
+    fn java_biome(&self, x: usize, z: usize, local_y: usize) -> Option<&'static Biome> {
+        let data = self.chunk.java_data()?;
+        let sections = self
+            .java_sections
+            .get_or_init(|| java_biomes::parse_biomes(data));
+        let world_y = local_y as i32 + MIN_BUILD_HEIGHT;
+        let section_y = world_y.div_euclid(16);
+        let section = sections.iter().find(|s| s.section_y == section_y)?;
+        let y_in_section = (world_y.rem_euclid(16) / 4) as usize;
+        let index = y_in_section * 16 + (z / 4) * 4 + (x / 4);
+        let value = *section.values.get(index)?;
+        let key = section.palette.get(value as usize)?;
+        // Tolère les palettes sans préfixe (données anciennes).
+        let registry = biome::biome_registry().ok()?;
+        let id = registry
+            .id(key)
+            .or_else(|| registry.id(&format!("minecraft:{key}")))?;
+        registry.biome(id)
+    }
+
+    /// Biome de génération procédurale (chunk natif ou repli Java).
+    fn worldgen_biome(&self, local_y: usize, wx: i32, wz: i32) -> Option<&'static Biome> {
+        let seed = self.seed?;
+        let key = (wx, local_y as i32, wz);
+        if let Some(cached) = self.biome_memo.borrow().get(&key).copied() {
+            return cached;
+        }
+        // `biome_at_fiddled` attend un y **Vanilla** (-64..319) ; les chunks du
+        // moteur sont indexés de 0 à 383 (`min_y`).
+        let min_y = crate::world::gen::world_gen_rc(seed)?.settings.min_y;
+        let biome_id =
+            crate::world::gen::worldgen_biome_at_fiddled(seed, wx, local_y as i32 + min_y, wz)?;
+        let biome = biome::biome(biome_id);
+        self.biome_memo.borrow_mut().insert(key, biome);
+        biome
+    }
+
+    /// Teinte de biome d'une face de bloc, `None` = garder la teinte du
+    /// registre (bloc non teinté, colonne sans biome résolu, ou face non
+    /// concernée — le dessus du bloc d'herbe).
+    pub fn face_tint(&self, block_id: u16, x: usize, z: usize, face: Face) -> Option<[f32; 3]> {
+        match tint_class(block_id) {
+            TintClass::None => None,
+            TintClass::GrassTop if face != Face::Up => None,
+            TintClass::GrassTop => self.column(x, z).and_then(|c| c.grass),
+            TintClass::Grass => self.column(x, z).and_then(|c| c.grass),
+            TintClass::Foliage => self.column(x, z).and_then(|c| c.foliage),
+            TintClass::Water => self.column(x, z).map(|c| c.water),
+            TintClass::Evergreen => Some(color_tint(EVERGREEN_FOLIAGE_COLOR)),
+            TintClass::Birch => Some(color_tint(BIRCH_FOLIAGE_COLOR)),
+            TintClass::LilyPad => Some(color_tint(LILY_PAD_COLOR)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn biome_of(key: &str) -> &'static Biome {
+        let id = biome::biome_registry()
+            .expect("registre de biomes")
+            .id(key)
+            .unwrap_or_else(|| panic!("biome {key}"));
+        biome::biome(id).expect("biome")
+    }
+
+    /// **Tables colormap Vanilla** : `GrassColor.get` sur `grass.png`, valeurs
+    /// attendues des biomes 1.20.1 (température/downfall des JSON).
+    #[test]
+    fn table_herbe_valeurs_vanilla() {
+        // (température, downfall, valeur attendue issue de grass.png Vanilla)
+        for (t, d, want) in [
+            (0.8, 0.4, 0x91BD59),  // plaines
+            (0.95, 0.9, 0x59C93C), // jungle
+            (0.7, 0.8, 0x79C05A),  // forêt
+            (1.0, 0.0, 0xBFB755),  // désert/savane (2.0/0.0 clampé)
+            (0.25, 0.8, 0x86B783), // taïga
+            (0.0, 0.5, 0x80B497),  // plaines enneigées
+            (0.5, 1.0, 0x7CBD6B),  // `GrassColor.getDefaultColor()`
+        ] {
+            assert_eq!(
+                grass_color_from_table(t, d),
+                Some(want),
+                "herbe ({t}, {d}) → #{want:06X}"
+            );
+        }
+    }
+
+    /// **Tables colormap Vanilla** : `FoliageColor.get` sur `foliage.png`.
+    #[test]
+    fn table_feuillage_valeurs_vanilla() {
+        for (t, d, want) in [
+            (0.8, 0.4, 0x77AB2F),  // plaines
+            (0.95, 0.9, 0x30BB0B), // jungle
+            (0.7, 0.8, 0x59AE30),  // forêt
+            (1.0, 0.0, 0xAEA42A),  // désert/savane
+            (0.25, 0.8, 0x68A464), // taïga
+            (0.0, 0.5, 0x60A17B),  // plaines enneigées
+        ] {
+            assert_eq!(
+                foliage_color_from_table(t, d),
+                Some(want),
+                "feuillage ({t}, {d}) → #{want:06X}"
+            );
+        }
+    }
+
+    /// Mélange des biomes (`ClientLevel.calculateBlockTint`) sur un mock
+    /// déterministe : rayon 0 = colonne seule, rayon 1 = 3×3, rayon 2 = 5×5,
+    /// moyenne **uniforme** avec division entière par (2r+1)².
+    #[test]
+    fn melange_biomes_rayon_0_1_2_mock() {
+        let sample = |dx: i32, dz: i32| -> Option<u32> {
+            Some(match (dx, dz) {
+                (0, 0) => 0x640000,  // 100, 0, 0
+                (1, 0) => 0x00C800,  // 0, 200, 0
+                (-1, 0) => 0x000064, // 0, 0, 100
+                (0, 1) => 0x646464,  // 100, 100, 100
+                (0, -1) => 0xC8C8C8, // 200, 200, 200
+                (1, 1) => 0x0A141E,  // 10, 20, 30
+                (-1, -1) => 0x28323C, // 40, 50, 60
+                (2, 0) => 0x0F1E2D,  // 15, 30, 45
+                _ => 0x000000,
+            })
+        };
+        // Rayon 0 : `getBiome(pos)` + `getColor` sans moyenne.
+        assert_eq!(calculate_block_tint(0, sample), Some(0x640000));
+        // Rayon 1 (3×3) : sommes (450, 570, 490) / 9 = (50, 63, 54).
+        assert_eq!(calculate_block_tint(1, sample), Some(0x323F36));
+        // Rayon 2 (5×5) : + (15, 30, 45) aux sommes → /25 = (18, 24, 21).
+        assert_eq!(calculate_block_tint(2, sample), Some(0x121815));
+    }
+
+    /// Rayon borné à 0..=7 (comme `OptionInstance.IntRange(0, 7)`) et
+    /// échantillon manquant → pas de mélange (`None`).
+    #[test]
+    fn melange_biomes_bornes_et_echantillon_manquant() {
+        let mut calls = 0usize;
+        let center = calculate_block_tint(-3, |_, _| {
+            calls += 1;
+            Some(0xABCDEF)
+        });
+        assert_eq!(center, Some(0xABCDEF));
+        assert_eq!(calls, 1, "rayon négatif borné à 0");
+
+        let mut calls = 0usize;
+        let _ = calculate_block_tint(99, |_, _| {
+            calls += 1;
+            Some(0x010203)
+        });
+        assert_eq!(calls, 15 * 15, "rayon > 7 borné à 7 → (2·7+1)² échantillons");
+
+        let missing = calculate_block_tint(1, |dx, dz| {
+            if (dx, dz) == (1, -1) {
+                None
+            } else {
+                Some(0xFFFFFF)
+            }
+        });
+        assert_eq!(missing, None);
+    }
+
+    /// `Biome.getGrassColor` par biome (JSON 1.20.1) : table + overrides.
+    #[test]
+    fn couleur_herbe_par_biome() {
+        let cases = [
+            ("minecraft:plains", 0x91BD59),
+            ("minecraft:jungle", 0x59C93C),
+            ("minecraft:forest", 0x79C05A),
+            ("minecraft:desert", 0xBFB755),
+            ("minecraft:savanna", 0xBFB755),
+            ("minecraft:taiga", 0x86B783),
+            ("minecraft:snowy_plains", 0x80B497),
+            // Override explicite du JSON (`effects.grass_color`).
+            ("minecraft:badlands", 0x90814D),
+            ("minecraft:eroded_badlands", 0x90814D),
+            ("minecraft:wooded_badlands", 0x90814D),
+            ("minecraft:cherry_grove", 0xB6DB61),
+            // Modificateur Vanilla appliqué après le calcul : forêt sombre.
+            ("minecraft:dark_forest", 0x507A32),
+        ];
+        for (key, want) in cases {
+            let biome = biome_of(key);
+            assert_eq!(
+                grass_color_of(biome, 0, 0),
+                Some(want),
+                "herbe {key} → #{want:06X}"
+            );
+        }
+    }
+
+    /// `GrassColorModifier.SWAMP` : deux valeurs selon `BIOME_INFO_NOISE`
+    /// (graine 2345), comme Vanilla — jamais la couleur de la table.
+    #[test]
+    fn modificateur_marais_deux_valeurs() {
+        for key in ["minecraft:swamp", "minecraft:mangrove_swamp"] {
+            let biome = biome_of(key);
+            let mut seen = std::collections::HashSet::new();
+            for x in (0..2048).step_by(37) {
+                let c = grass_color_of(biome, x, x / 3).unwrap();
+                assert!(
+                    c == SWAMP_GRASS_COLOR || c == SWAMP_GRASS_COLOR_DARK,
+                    "{key} : #{c:06X} hors des deux couleurs du marais"
+                );
+                seen.insert(c);
+            }
+            assert_eq!(seen.len(), 2, "{key} : les deux taches doivent apparaître");
+        }
+    }
+
+    /// `Biome.getFoliageColor` : overrides (`swamp`, `mangrove_swamp`,
+    /// badlands) sinon table.
+    #[test]
+    fn couleur_feuillage_par_biome() {
+        let cases = [
+            ("minecraft:plains", 0x77AB2F),
+            ("minecraft:forest", 0x59AE30),
+            ("minecraft:dark_forest", 0x59AE30),
+            ("minecraft:swamp", 0x6A7039),
+            ("minecraft:mangrove_swamp", 0x8DB127),
+            ("minecraft:badlands", 0x9E814D),
+            ("minecraft:cherry_grove", 0xB6DB61),
+        ];
+        for (key, want) in cases {
+            assert_eq!(
+                foliage_color_of(biome_of(key)),
+                Some(want),
+                "feuillage {key} → #{want:06X}"
+            );
+        }
+    }
+
+    /// `Biome.getWaterColor` : les overrides des JSON (océans, marais, …).
+    #[test]
+    fn couleur_eau_par_biome() {
+        assert_eq!(
+            water_color_of(biome_of("minecraft:plains")),
+            DEFAULT_WATER_COLOR
+        );
+        assert_eq!(
+            water_color_of(biome_of("minecraft:ocean")),
+            DEFAULT_WATER_COLOR
+        );
+        assert_eq!(water_color_of(biome_of("minecraft:warm_ocean")), 0x43D5EE);
+        assert_eq!(water_color_of(biome_of("minecraft:frozen_ocean")), 0x3938C9);
+        assert_eq!(water_color_of(biome_of("minecraft:swamp")), 0x617B64);
+    }
+
+    /// Groupes de blocs `BlockColors` : herbe (dessus seulement pour le bloc
+    /// d'herbe), feuillage, constantes sapin/bouleau/nénuphar, eau.
+    #[test]
+    fn classes_de_teinte_par_bloc() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = |name: &str| crate::minecraft_data::id_by_name(name).unwrap();
+        assert_eq!(tint_class(id("grass_block")), TintClass::GrassTop);
+        assert_eq!(tint_class(id("grass")), TintClass::Grass);
+        assert_eq!(tint_class(id("tall_grass")), TintClass::Grass);
+        assert_eq!(tint_class(id("fern")), TintClass::Grass);
+        assert_eq!(tint_class(id("large_fern")), TintClass::Grass);
+        assert_eq!(tint_class(id("sugar_cane")), TintClass::Grass);
+        assert_eq!(tint_class(id("oak_leaves")), TintClass::Foliage);
+        assert_eq!(tint_class(id("jungle_leaves")), TintClass::Foliage);
+        assert_eq!(tint_class(id("vine")), TintClass::Foliage);
+        assert_eq!(tint_class(id("spruce_leaves")), TintClass::Evergreen);
+        assert_eq!(tint_class(id("birch_leaves")), TintClass::Birch);
+        assert_eq!(tint_class(id("water")), TintClass::Water);
+        assert_eq!(tint_class(id("lily_pad")), TintClass::LilyPad);
+        // Non teintés (textures déjà colorées, comme Vanilla).
+        assert_eq!(tint_class(id("cherry_leaves")), TintClass::None);
+        assert_eq!(tint_class(id("stone")), TintClass::None);
+        // Déterministe (cache).
+        assert_eq!(tint_class(id("oak_leaves")), TintClass::Foliage);
+    }
+
+    /// Teintes d'une colonne : `ChunkBiomeTints` = couleurs du biome résolu à
+    /// la surface, et `None` sans graine (repli registre).
+    #[test]
+    fn cache_de_colonne_resout_le_biome_de_surface() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = crate::world::world::World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        let chunk = arc.lock().unwrap();
+
+        let tints = ChunkBiomeTints::new(&chunk, Some(42));
+        // Surface Vanilla de la colonne (premier bloc non-air).
+        let min_y = crate::world::gen::world_gen_rc(42).unwrap().settings.min_y;
+        let y = (0..CHUNK_SIZE_Y)
+            .rev()
+            .find(|&y| chunk.get_block(3, y, 5) != BLOCK_AIR)
+            .unwrap();
+        let biome = crate::world::gen::worldgen_biome_at_fiddled(42, 3, y as i32 + min_y, 5)
+            .and_then(biome::biome)
+            .unwrap();
+        let col = tints.column(3, 5).expect("colonne résolue");
+        // `ClientLevel.calculateBlockTint` : moyenne 5×5 (`biomeBlendRadius`
+        // par défaut 2) des couleurs autour de la colonne.
+        let avg = |resolver: &dyn Fn(&Biome, i32, i32) -> Option<u32>| -> Option<u32> {
+            let mut sums = [0u32; 3];
+            let mut n = 0u32;
+            for dz in -2..=2i32 {
+                for dx in -2..=2i32 {
+                    let (x, z) = (3 + dx, 5 + dz);
+                    let b = crate::world::gen::worldgen_biome_at_fiddled(
+                        42,
+                        x,
+                        y as i32 + min_y,
+                        z,
+                    )
+                    .and_then(biome::biome)?;
+                    let Some(color) = resolver(b, x, z) else {
+                        continue;
+                    };
+                    sums[0] += (color >> 16) & 0xFF;
+                    sums[1] += (color >> 8) & 0xFF;
+                    sums[2] += color & 0xFF;
+                    n += 1;
+                }
+            }
+            (n > 0).then(|| {
+                ((sums[0] / n) << 16) | ((sums[1] / n) << 8) | (sums[2] / n)
+            })
+        };
+        let grass = avg(&|b, x, z| grass_color_of(b, x, z)).map(color_tint);
+        let foliage = avg(&|b, _, _| foliage_color_of(b)).map(color_tint);
+        let water = avg(&|b, _, _| Some(water_color_of(b)))
+            .map(color_tint)
+            .expect("eau");
+        assert_eq!(col.grass, grass);
+        assert_eq!(col.foliage, foliage);
+        assert_eq!(col.water, water);
+        assert_eq!(col.biome, biome.key);
+
+        // Sans graine : aucune teinte de biome (repli registre).
+        let none = ChunkBiomeTints::new(&chunk, None);
+        assert!(none.column(3, 5).is_none());
+        assert_eq!(none.face_tint(BLOCK_AIR, 3, 5, Face::Up), None);
+    }
+
+    use std::path::PathBuf;
+
+    use crate::world::gen::dimension::Dimension;
+    use crate::world::java::JavaWorld;
+    use crate::world::java_chunk::{JavaChunkData, JavaChunkSource};
+
+    fn corpus_dir(name: &str) -> Option<PathBuf> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("test_worlds")
+            .join(name);
+        dir.join("level.dat").is_file().then_some(dir)
+    }
+
+    /// Données Java du chunk (0,0) d'une région, reconstruites via le chemin de
+    /// production `JavaChunkData::from_root`.
+    fn java_data_0_0(dir: &std::path::Path, region_rel: &str) -> JavaChunkData {
+        let path = mc_anvil::region::region_path(&dir.join(region_rel), 0, 0);
+        let region = mc_anvil::region::RegionFile::open(&path).expect("région");
+        let record = region.read_chunk(0, 0).expect("lecture").expect("chunk");
+        JavaChunkData::from_root(&record.nbt.tag, JavaChunkSource::default())
+    }
+
+    fn index_quart(x: usize, z: usize, world_y: i32) -> usize {
+        let y = (world_y.rem_euclid(16) / 4) as usize;
+        y * 16 + (z / 4) * 4 + (x / 4)
+    }
+
+    /// **Chunk Java Overworld** : les teintes viennent de la palette Anvil, pas
+    /// de la génération du moteur (ici sans graine, donc `worldgen` impossible).
+    #[test]
+    fn teintes_biome_java_overworld_utilisent_la_palette() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let Some(dir) = corpus_dir("Minecraft_Rust") else {
+            eprintln!("corpus absent — test ignoré");
+            return;
+        };
+        let java = JavaWorld::open(&dir).expect("ouverture du monde Java");
+        let mut chunk = java
+            .load_chunk(0, 0, Dimension::Overworld)
+            .expect("chunk (0,0) Overworld");
+        chunk.set_java_data(java_data_0_0(&dir, "region"));
+
+        // Sans graine : seule la palette Java peut résoudre une teinte.
+        let tints = ChunkBiomeTints::new(&chunk, None);
+        let mut counts: HashMap<&'static str, usize> = HashMap::new();
+        let mut resolved = 0usize;
+        for x in 0..CHUNK_SIZE_X {
+            for z in 0..CHUNK_SIZE_Z {
+                let Some(col) = tints.column(x, z) else {
+                    continue;
+                };
+                resolved += 1;
+                *counts.entry(col.biome).or_insert(0) += 1;
+
+                let biome = biome_of(col.biome);
+                let wx = chunk.chunk_x * CHUNK_SIZE_X as i32 + x as i32;
+                let wz = chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32;
+                assert_eq!(col.grass, grass_color_of(biome, wx, wz).map(color_tint));
+                assert_eq!(col.foliage, foliage_color_of(biome).map(color_tint));
+                assert_eq!(col.water, color_tint(water_color_of(biome)));
+            }
+        }
+        assert!(resolved > 0, "aucune colonne résolue");
+        let (dominant, _) = counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+            .expect("biome dominant");
+        assert!(
+            dominant == "minecraft:frozen_ocean" || dominant == "minecraft:cold_ocean",
+            "biome dominant = {dominant}"
+        );
+    }
+
+    /// **Chunk Java Nether** (corpus multidimensionnel) : le `section_y` déduit
+    /// correspond au vrai `sections[].Y` du NBT, et le biome résolu est celui de
+    /// la palette à la section de surface — pas une section décalée.
+    #[test]
+    fn teintes_biome_java_nether_sections_non_decalees() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let Some(dir) = corpus_dir("Minecraft_Rust_Multidim") else {
+            eprintln!("corpus multidimensionnel absent — test ignoré");
+            return;
+        };
+        let java = JavaWorld::open(&dir).expect("ouverture du monde Java");
+        let Some(chunk) = java.load_chunk(0, 0, Dimension::Nether) else {
+            eprintln!("chunk Nether (0,0) absent — test ignoré");
+            return;
+        };
+        let data = java_data_0_0(&dir, "DIM-1/region");
+        let raw_sections = data_root_sections(&dir, "DIM-1/region");
+        let real = java_biomes::parse_biomes_from_sections(&raw_sections);
+        assert!(!real.is_empty(), "sections Nether décodées");
+        assert_eq!(real.first().unwrap().section_y, 0, "Nether commence à Y=0");
+        assert_eq!(
+            real.iter().map(|s| s.section_y).collect::<Vec<_>>(),
+            java_biomes::parse_biomes(&data)
+                .iter()
+                .map(|s| s.section_y)
+                .collect::<Vec<_>>(),
+            "section_y déduit = Y réel du NBT"
+        );
+
+        let tints = ChunkBiomeTints::new(&chunk, None);
+        let mut checked = 0usize;
+        for x in 0..CHUNK_SIZE_X {
+            for z in 0..CHUNK_SIZE_Z {
+                let Some(col) = tints.column(x, z) else {
+                    continue;
+                };
+                let local_y = (0..CHUNK_SIZE_Y)
+                    .rev()
+                    .find(|&y| chunk.get_block(x, y, z) != BLOCK_AIR)
+                    .expect("surface");
+                let world_y = local_y as i32 + MIN_BUILD_HEIGHT;
+                let section = real
+                    .iter()
+                    .find(|s| s.section_y == world_y.div_euclid(16))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "section {} absente (y Java {world_y})",
+                            world_y.div_euclid(16)
+                        )
+                    });
+                let value = section.values[index_quart(x, z, world_y)] as usize;
+                let expected = &section.palette[value];
+                assert_eq!(col.biome, expected, "colonne ({x}, {z})");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "aucune colonne Nether résolue");
+    }
+
+    /// Liste brute `sections` du NBT du chunk (0,0) d'une région.
+    fn data_root_sections(dir: &std::path::Path, region_rel: &str) -> Vec<mc_anvil::nbt::Tag> {
+        let path = mc_anvil::region::region_path(&dir.join(region_rel), 0, 0);
+        let region = mc_anvil::region::RegionFile::open(&path).expect("région");
+        let record = region.read_chunk(0, 0).expect("lecture").expect("chunk");
+        record
+            .nbt
+            .tag
+            .get("sections")
+            .and_then(|t| t.as_list())
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
+    }
+}

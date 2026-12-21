@@ -1,0 +1,181 @@
+[
+  {
+    "loader": {
+      "maven": "org.quiltmc:quilt-loader:0.20.0-beta.9",
+      "version": "0.20.0-beta.9",
+      "build": 9,
+      "separator": ".",
+      "file_size": 1550096,
+      "hashes": {
+        "sha1": "5f092442b79a6511f6b25c8d175ae76393444db7",
+        "sha256": "a475689ac9a5b9718c045972bb0f41381ce22315a87273a99f30ec1fa3aacb8a",
+        "sha512": "6f2e2c0f47afeee5812bf979b19372a9384661e896a0278f2183a5494ea0db962dff7afc401738c469d37f2e506261fb971e0831ddf12efa219e4f875d0b9e45"
+      }
+    },
+    "hashed": {
+      "maven": "org.quiltmc:hashed:1.20.1",
+      "version": "1.20.1",
+      "file_size": 798778,
+      "hashes": {
+        "sha1": "2348b0ec7955c354ecb49f700b8a7b3f78e65a75",
+        "sha256": "d2ab4201725967733660c28af7a296c9a4bf86b3a62ac2a9cebedd26bd06bf16",
+        "sha512": "2c79736e627c3511b7e7351e8d32f3e53f9b535eada63b9c7c268538307c07d4f4841d9979dd9fd5bdc05718a059b0e555bd3479dcab84012095f5650d37dae6"
+      }
+    },
+    "intermediary": {
+      "maven": "net.fabricmc:intermediary:1.20.1",
+      "version": "1.20.1"
+    },
+    "launcherMeta": {
+      "version": 1,
+      "libraries": {
+        "client": [],
+        "common": [
+          {
+            "name": "net.fabricmc:tiny-mappings-parser:0.3.0+build.17",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "net.fabricmc:sponge-mixin:0.12.5+mixin.0.8.5",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "net.fabricmc:tiny-remapper:0.8.6",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "net.fabricmc:access-widener:2.1.0",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.quiltmc:quilt-json5:1.0.4+final",
+            "url": "https://maven.quiltmc.org/repository/release/"
+          },
+          {
+            "name": "org.ow2.asm:asm:9.5",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-analysis:9.5",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-commons:9.5",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-tree:9.5",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-util:9.5",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.quiltmc:quilt-config:1.1.0-beta.3",
+            "url": "https://maven.quiltmc.org/repository/release/"
+          }
+        ],
+        "server": []
+      },
+      "mainClass": {
+        "client": "org.quiltmc.loader.impl.launch.knot.KnotClient",
+        "server": "org.quiltmc.loader.impl.launch.knot.KnotServer",
+        "serverLauncher": "org.quiltmc.loader.impl.launch.server.QuiltServerLauncher"
+      }
+    }
+  },
+  {
+    "loader": {
+      "maven": "org.quiltmc:quilt-loader:0.23.1",
+      "version": "0.23.1",
+      "build": 1,
+      "separator": ".",
+      "file_size": 1785932,
+      "hashes": {
+        "sha1": "4d5638a6b04136f46e87002c362201c8b672777e",
+        "sha256": "d2f77f38b16b3097174847b98a7c86dd870dc1525d820992933cdc3c47264a92",
+        "sha512": "c6b66d410742f3b5ebafb3c7c7b428baf623bb789a365129664f136b9eaf0fd643e3141b33d1be141aaef64b474a0a4d2d419bd28b4fb658a3be1c3be07af0e2"
+      }
+    },
+    "hashed": {
+      "maven": "org.quiltmc:hashed:1.20.1",
+      "version": "1.20.1",
+      "file_size": 798778,
+      "hashes": {
+        "sha1": "2348b0ec7955c354ecb49f700b8a7b3f78e65a75",
+        "sha256": "d2ab4201725967733660c28af7a296c9a4bf86b3a62ac2a9cebedd26bd06bf16",
+        "sha512": "2c79736e627c3511b7e7351e8d32f3e53f9b535eada63b9c7c268538307c07d4f4841d9979dd9fd5bdc05718a059b0e555bd3479dcab84012095f5650d37dae6"
+      }
+    },
+    "intermediary": {
+      "maven": "net.fabricmc:intermediary:1.20.1",
+      "version": "1.20.1"
+    },
+    "launcherMeta": {
+      "version": 2,
+      "libraries": {
+        "client": [],
+        "common": [
+          {
+            "name": "net.fabricmc:tiny-mappings-parser:0.3.0+build.17",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "net.fabricmc:sponge-mixin:0.12.5+mixin.0.8.5",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "net.fabricmc:tiny-remapper:0.8.6",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "net.fabricmc:access-widener:2.1.0",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.quiltmc:quilt-json5:1.0.4+final",
+            "url": "https://maven.quiltmc.org/repository/release/"
+          },
+          {
+            "name": "org.ow2.asm:asm:9.6",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-analysis:9.6",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-commons:9.6",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-tree:9.6",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.ow2.asm:asm-util:9.6",
+            "url": "https://maven.fabricmc.net/"
+          },
+          {
+            "name": "org.quiltmc:quilt-config:1.1.0",
+            "url": "https://maven.quiltmc.org/repository/release/"
+          }
+        ],
+        "server": [],
+        "development": [
+          {
+            "name": "io.github.llamalad7:mixinextras-fabric:0.3.2",
+            "url": "https://maven.fabricmc.net/"
+          }
+        ]
+      },
+      "mainClass": {
+        "client": "org.quiltmc.loader.impl.launch.knot.KnotClient",
+        "server": "org.quiltmc.loader.impl.launch.knot.KnotServer",
+        "serverLauncher": "org.quiltmc.loader.impl.launch.server.QuiltServerLauncher"
+      },
+      "min_java_version": 8
+    }
+  }
+]

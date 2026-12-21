@@ -1,0 +1,9 @@
+{
+  "user_code": "ABCD-EFGH",
+  "device_code": "DEVICECODE1234567890abcdef",
+  "verification_uri": "https://microsoft.com/link",
+  "expires_in": 900,
+  "interval": 5,
+  "message": "To sign in, use a web browser to open the page https://microsoft.com/link and enter the code ABCD-EFGH to authenticate.",
+  "verification_uri_complete": "https://microsoft.com/link?otc=ABCD-EFGH"
+}

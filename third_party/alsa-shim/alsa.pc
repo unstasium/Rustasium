@@ -1,0 +1,9 @@
+prefix=third_party/alsa-shim
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: alsa
+Description: Shim ALSA pour lier libasound.so.2 fournie par le systeme (pas d'en-tetes de dev requis)
+Version: 1.2.0
+Libs: -L${libdir} -lasound
+Cflags:

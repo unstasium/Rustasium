@@ -1,0 +1,1634 @@
+// render/entity/mod.rs - Entités articulées (modèles Vanilla 1.20.1).
+//
+// Portage de `net.minecraft.client.model` :
+//   - `geom/ModelPart.java`                                  → `model.rs`
+//   - `HumanoidModel`/`ZombieModel`/`SkeletonModel`          → `models/humanoid.rs`
+//   - `CreeperModel`                                         → `models/creeper.rs`
+//   - `QuadrupedModel`/`CowModel`/`PigModel`/`SheepModel`    → `models/quadruped.rs`
+//   - `AnimationUtils` + `setupAnim`                         → `animate.rs`
+//   - textures `assets/minecraft/textures/entity/**`         → `texture.rs`
+//   - `entity.wgsl` : sommet monde + UV + teinte, fragment échantillonnant la
+//     texture du modèle (une texture et un bind group par `ModelKind`).
+//
+// **Registre COMPLET des familles 1.20.1** : chaque mob du registre a son
+// `ModelKind` (texture Vanilla exacte, chemin du `*Renderer.java` client) et
+// sa géométrie portée dans `models/<famille>.rs` (`// MCP: XxxModel.java`).
+// `models::builder` reste l'ancien chemin de secours pour l'aperçu ; le rendu
+// principal passe par `models::build(kind)` et `animate.rs`.
+//
+// Couches : `entity_layers_ext` empile la couche de base, les overlays de
+// variante puis l'équipement. Trois overlays ont une géométrie propre :
+// la laine du mouton (`SheepFurModel`), l'armure de cheval (`HORSE_ARMOR`,
+// +0.1) et le décor de lama (`LLAMA_DECOR`, +0.5).
+//
+// Interface gelée pour `app/**` et `entity/**` : `ModelKind`, `EntityRenderData`
+// et `Renderer::set_entities`.
+pub mod animate;
+pub mod animation;
+pub mod armor_stand;
+pub mod baby;
+pub mod decoration;
+pub mod equipment;
+pub mod glint;
+pub mod guardian_beam;
+pub mod leash;
+pub mod model;
+pub mod models;
+pub mod projectile;
+pub mod texture;
+pub mod variants;
+pub mod vehicle;
+
+use bytemuck::{Pod, Zeroable};
+
+pub use animation::{
+    AxolotlRotationValues, EntityAnimationState, HumanoidArmPose, IllagerArmPose, PiglinArmPose,
+    WardenRenderPose,
+};
+pub use baby::{BabyGroup, BabyPartTransform};
+pub use equipment::{EntityEquipment, EntityLayer, HeldItem};
+pub use variants::{EntityVariant, EntityVisualData};
+
+/// Famille de modèle articulé (une texture Vanilla par famille).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModelKind {
+    Zombie,
+    Skeleton,
+    Creeper,
+    Cow,
+    Pig,
+    Sheep,
+    Spider,
+    CaveSpider,
+    Enderman,
+    Chicken,
+    Rabbit,
+    Wolf,
+    Fox,
+    Cat,
+    Ocelot,
+    Villager,
+    WanderingTrader,
+    IronGolem,
+    SnowGolem,
+    Slime,
+    MagmaCube,
+    Bat,
+    Squid,
+    GlowSquid,
+    Cod,
+    Salmon,
+    Pufferfish,
+    TropicalFish,
+    Horse,
+    Donkey,
+    Mule,
+    SkeletonHorse,
+    ZombieHorse,
+    Llama,
+    Ghast,
+    Blaze,
+    Phantom,
+    Guardian,
+    ElderGuardian,
+    Hoglin,
+    Zoglin,
+    Piglin,
+    PiglinBrute,
+    ZombifiedPiglin,
+    Strider,
+    Tadpole,
+    Allay,
+    Bee,
+    Axolotl,
+    Goat,
+    Panda,
+    Parrot,
+    PolarBear,
+    Dolphin,
+    Turtle,
+    Frog,
+    Warden,
+    EnderDragon,
+    Wither,
+    Silverfish,
+    Endermite,
+    Vex,
+    Illusioner,
+    Evoker,
+    Vindicator,
+    Pillager,
+    Ravager,
+    Witch,
+    Shulker,
+    Drowned,
+    Husk,
+    Stray,
+    WitherSkeleton,
+    ZombieVillager,
+    Camel,
+    Sniffer,
+    Mooshroom,
+}
+
+impl ModelKind {
+    /// Nombre de familles (taille des tables indexées par `index()`).
+    pub const COUNT: usize = 77;
+
+    /// Toutes les familles, dans l'ordre des `index()` (et des bind groups).
+    pub const ALL: [ModelKind; Self::COUNT] = [
+        ModelKind::Zombie,
+        ModelKind::Skeleton,
+        ModelKind::Creeper,
+        ModelKind::Cow,
+        ModelKind::Pig,
+        ModelKind::Sheep,
+        ModelKind::Spider,
+        ModelKind::CaveSpider,
+        ModelKind::Enderman,
+        ModelKind::Chicken,
+        ModelKind::Rabbit,
+        ModelKind::Wolf,
+        ModelKind::Fox,
+        ModelKind::Cat,
+        ModelKind::Ocelot,
+        ModelKind::Villager,
+        ModelKind::WanderingTrader,
+        ModelKind::IronGolem,
+        ModelKind::SnowGolem,
+        ModelKind::Slime,
+        ModelKind::MagmaCube,
+        ModelKind::Bat,
+        ModelKind::Squid,
+        ModelKind::GlowSquid,
+        ModelKind::Cod,
+        ModelKind::Salmon,
+        ModelKind::Pufferfish,
+        ModelKind::TropicalFish,
+        ModelKind::Horse,
+        ModelKind::Donkey,
+        ModelKind::Mule,
+        ModelKind::SkeletonHorse,
+        ModelKind::ZombieHorse,
+        ModelKind::Llama,
+        ModelKind::Ghast,
+        ModelKind::Blaze,
+        ModelKind::Phantom,
+        ModelKind::Guardian,
+        ModelKind::ElderGuardian,
+        ModelKind::Hoglin,
+        ModelKind::Zoglin,
+        ModelKind::Piglin,
+        ModelKind::PiglinBrute,
+        ModelKind::ZombifiedPiglin,
+        ModelKind::Strider,
+        ModelKind::Tadpole,
+        ModelKind::Allay,
+        ModelKind::Bee,
+        ModelKind::Axolotl,
+        ModelKind::Goat,
+        ModelKind::Panda,
+        ModelKind::Parrot,
+        ModelKind::PolarBear,
+        ModelKind::Dolphin,
+        ModelKind::Turtle,
+        ModelKind::Frog,
+        ModelKind::Warden,
+        ModelKind::EnderDragon,
+        ModelKind::Wither,
+        ModelKind::Silverfish,
+        ModelKind::Endermite,
+        ModelKind::Vex,
+        ModelKind::Illusioner,
+        ModelKind::Evoker,
+        ModelKind::Vindicator,
+        ModelKind::Pillager,
+        ModelKind::Ravager,
+        ModelKind::Witch,
+        ModelKind::Shulker,
+        ModelKind::Drowned,
+        ModelKind::Husk,
+        ModelKind::Stray,
+        ModelKind::WitherSkeleton,
+        ModelKind::ZombieVillager,
+        ModelKind::Camel,
+        ModelKind::Sniffer,
+        ModelKind::Mooshroom,
+    ];
+
+    /// Index de la famille (bind group, modèle partagé).
+    pub fn index(self) -> usize {
+        match self {
+            ModelKind::Zombie => 0,
+            ModelKind::Skeleton => 1,
+            ModelKind::Creeper => 2,
+            ModelKind::Cow => 3,
+            ModelKind::Pig => 4,
+            ModelKind::Sheep => 5,
+            ModelKind::Spider => 6,
+            ModelKind::CaveSpider => 7,
+            ModelKind::Enderman => 8,
+            ModelKind::Chicken => 9,
+            ModelKind::Rabbit => 10,
+            ModelKind::Wolf => 11,
+            ModelKind::Fox => 12,
+            ModelKind::Cat => 13,
+            ModelKind::Ocelot => 14,
+            ModelKind::Villager => 15,
+            ModelKind::WanderingTrader => 16,
+            ModelKind::IronGolem => 17,
+            ModelKind::SnowGolem => 18,
+            ModelKind::Slime => 19,
+            ModelKind::MagmaCube => 20,
+            ModelKind::Bat => 21,
+            ModelKind::Squid => 22,
+            ModelKind::GlowSquid => 23,
+            ModelKind::Cod => 24,
+            ModelKind::Salmon => 25,
+            ModelKind::Pufferfish => 26,
+            ModelKind::TropicalFish => 27,
+            ModelKind::Horse => 28,
+            ModelKind::Donkey => 29,
+            ModelKind::Mule => 30,
+            ModelKind::SkeletonHorse => 31,
+            ModelKind::ZombieHorse => 32,
+            ModelKind::Llama => 33,
+            ModelKind::Ghast => 34,
+            ModelKind::Blaze => 35,
+            ModelKind::Phantom => 36,
+            ModelKind::Guardian => 37,
+            ModelKind::ElderGuardian => 38,
+            ModelKind::Hoglin => 39,
+            ModelKind::Zoglin => 40,
+            ModelKind::Piglin => 41,
+            ModelKind::PiglinBrute => 42,
+            ModelKind::ZombifiedPiglin => 43,
+            ModelKind::Strider => 44,
+            ModelKind::Tadpole => 45,
+            ModelKind::Allay => 46,
+            ModelKind::Bee => 47,
+            ModelKind::Axolotl => 48,
+            ModelKind::Goat => 49,
+            ModelKind::Panda => 50,
+            ModelKind::Parrot => 51,
+            ModelKind::PolarBear => 52,
+            ModelKind::Dolphin => 53,
+            ModelKind::Turtle => 54,
+            ModelKind::Frog => 55,
+            ModelKind::Warden => 56,
+            ModelKind::EnderDragon => 57,
+            ModelKind::Wither => 58,
+            ModelKind::Silverfish => 59,
+            ModelKind::Endermite => 60,
+            ModelKind::Vex => 61,
+            ModelKind::Illusioner => 62,
+            ModelKind::Evoker => 63,
+            ModelKind::Vindicator => 64,
+            ModelKind::Pillager => 65,
+            ModelKind::Ravager => 66,
+            ModelKind::Witch => 67,
+            ModelKind::Shulker => 68,
+            ModelKind::Drowned => 69,
+            ModelKind::Husk => 70,
+            ModelKind::Stray => 71,
+            ModelKind::WitherSkeleton => 72,
+            ModelKind::ZombieVillager => 73,
+            ModelKind::Camel => 74,
+            ModelKind::Sniffer => 75,
+            ModelKind::Mooshroom => 76,
+        }
+    }
+
+    /// Builder géométrique provisoire de la famille (`models::builder`).
+    pub fn builder(self) -> models::BuilderKind {
+        models::builder(self)
+    }
+
+    /// Chemin de la texture Vanilla, relatif à `./assets`.
+    pub fn texture_path(self) -> &'static str {
+        models::texture_path(self)
+    }
+
+    /// Couleur de repli (texture absente) : teinte unie du modèle, documentée
+    /// pour que le pipeline reste fonctionnel sans le JAR Vanilla.
+    pub fn fallback_color(self) -> [u8; 4] {
+        match self {
+            ModelKind::Zombie => [62, 105, 45, 255],
+            ModelKind::Skeleton => [188, 188, 188, 255],
+            ModelKind::Creeper => [90, 175, 80, 255],
+            ModelKind::Cow => [68, 54, 38, 255],
+            ModelKind::Pig => [240, 150, 145, 255],
+            ModelKind::Sheep => [225, 225, 225, 255],
+            ModelKind::Spider => [40, 30, 30, 255],
+            ModelKind::CaveSpider => [30, 45, 90, 255],
+            ModelKind::Enderman => [16, 16, 20, 255],
+            ModelKind::Chicken => [225, 225, 225, 255],
+            ModelKind::Rabbit => [140, 105, 80, 255],
+            ModelKind::Wolf => [200, 200, 200, 255],
+            ModelKind::Fox => [200, 110, 50, 255],
+            ModelKind::Cat => [220, 180, 140, 255],
+            ModelKind::Ocelot => [220, 170, 90, 255],
+            ModelKind::Villager => [150, 110, 80, 255],
+            ModelKind::WanderingTrader => [80, 100, 140, 255],
+            ModelKind::IronGolem => [190, 180, 160, 255],
+            ModelKind::SnowGolem => [240, 240, 240, 255],
+            ModelKind::Slime => [100, 190, 100, 255],
+            ModelKind::MagmaCube => [80, 40, 20, 255],
+            ModelKind::Bat => [60, 50, 45, 255],
+            ModelKind::Squid => [50, 60, 100, 255],
+            ModelKind::GlowSquid => [60, 200, 190, 255],
+            ModelKind::Cod => [180, 150, 120, 255],
+            ModelKind::Salmon => [200, 110, 90, 255],
+            ModelKind::Pufferfish => [220, 190, 90, 255],
+            ModelKind::TropicalFish => [230, 150, 60, 255],
+            ModelKind::Horse => [150, 110, 70, 255],
+            ModelKind::Donkey => [130, 110, 90, 255],
+            ModelKind::Mule => [110, 90, 70, 255],
+            ModelKind::SkeletonHorse => [200, 200, 190, 255],
+            ModelKind::ZombieHorse => [90, 140, 90, 255],
+            ModelKind::Llama => [220, 200, 170, 255],
+            ModelKind::Ghast => [240, 240, 240, 255],
+            ModelKind::Blaze => [220, 180, 60, 255],
+            ModelKind::Phantom => [40, 60, 90, 255],
+            ModelKind::Guardian => [80, 140, 130, 255],
+            ModelKind::ElderGuardian => [90, 150, 140, 255],
+            ModelKind::Hoglin => [200, 140, 120, 255],
+            ModelKind::Zoglin => [180, 120, 110, 255],
+            ModelKind::Piglin => [190, 140, 120, 255],
+            ModelKind::PiglinBrute => [170, 120, 100, 255],
+            ModelKind::ZombifiedPiglin => [110, 160, 110, 255],
+            ModelKind::Strider => [180, 80, 80, 255],
+            ModelKind::Tadpole => [90, 70, 50, 255],
+            ModelKind::Allay => [90, 150, 220, 255],
+            ModelKind::Bee => [220, 180, 60, 255],
+            ModelKind::Axolotl => [230, 150, 190, 255],
+            ModelKind::Goat => [190, 180, 160, 255],
+            ModelKind::Panda => [230, 230, 230, 255],
+            ModelKind::Parrot => [200, 60, 60, 255],
+            ModelKind::PolarBear => [230, 230, 220, 255],
+            ModelKind::Dolphin => [130, 150, 180, 255],
+            ModelKind::Turtle => [90, 140, 90, 255],
+            ModelKind::Frog => [110, 160, 80, 255],
+            ModelKind::Warden => [40, 80, 90, 255],
+            ModelKind::EnderDragon => [20, 20, 30, 255],
+            ModelKind::Wither => [50, 50, 55, 255],
+            ModelKind::Silverfish => [140, 140, 150, 255],
+            ModelKind::Endermite => [90, 60, 110, 255],
+            ModelKind::Vex => [120, 160, 190, 255],
+            ModelKind::Illusioner => [150, 180, 200, 255],
+            ModelKind::Evoker => [140, 130, 120, 255],
+            ModelKind::Vindicator => [130, 130, 130, 255],
+            ModelKind::Pillager => [120, 120, 120, 255],
+            ModelKind::Ravager => [100, 80, 70, 255],
+            ModelKind::Witch => [60, 50, 60, 255],
+            ModelKind::Shulker => [160, 120, 160, 255],
+            ModelKind::Drowned => [70, 140, 120, 255],
+            ModelKind::Husk => [140, 120, 80, 255],
+            ModelKind::Stray => [180, 190, 200, 255],
+            ModelKind::WitherSkeleton => [40, 40, 45, 255],
+            ModelKind::ZombieVillager => [110, 150, 110, 255],
+            ModelKind::Camel => [220, 190, 130, 255],
+            ModelKind::Sniffer => [180, 90, 80, 255],
+            ModelKind::Mooshroom => [150, 60, 60, 255],
+        }
+    }
+}
+
+/// Données de rendu d'une entité articulée (interface gelée pour `app/**`).
+///
+/// Les données optionnelles ajoutées dans cette vague (variante de texture,
+/// équipement, état d'animation, proportions bébé) vivent dans
+/// [`EntityVisualData`] : l'interface historique garde exactement les mêmes
+/// champs, donc les littéraux de `entity/mob.rs`/`app/frame.rs` compilent sans
+/// modification. L'app branchera `Renderer::set_entities` sur
+/// [`entity_layers_ext`] et remplira `EntityVisualData` quand elle le pourra.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityRenderData {
+    /// Famille de modèle.
+    pub model: ModelKind,
+    /// Pieds de l'entité (le modèle repose exactement dessus).
+    pub position: [f32; 3],
+    /// Lacet du corps en degrés (0 = +Z comme Vanilla).
+    pub yaw: f32,
+    /// Lacet de la tête en degrés, relatif au corps.
+    pub head_yaw: f32,
+    /// Tangage de la tête en degrés.
+    pub head_pitch: f32,
+    /// Phase de marche 0..1 (un cycle complet = deux pas).
+    pub limb_swing: f32,
+    /// Amplitude de marche 0..1.
+    pub limb_swing_amount: f32,
+    /// Échelle (1.0 adulte, 0.5 bébé).
+    pub scale: f32,
+}
+
+/// Sommet d'un modèle d'entité : position **monde**, UV de la texture et teinte.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct EntityVertex {
+    pub position: [f32; 3], // offset 0
+    pub uv: [f32; 2],       // offset 12
+    pub tint: [f32; 4],     // offset 20 (blanc ; flash de dégâts Vanilla)
+    /// `[block_light, sky_light]` 0..15 (lightmap `LightTexture`).
+    pub light: [f32; 2], // offset 36
+}
+
+impl EntityVertex {
+    /// Disposition des attributs (`offset_of!` garantit le layout décrit).
+    pub fn desc() -> wgpu::VertexBufferLayout<'static> {
+        wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<EntityVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: std::mem::offset_of!(EntityVertex, position) as wgpu::BufferAddress,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::offset_of!(EntityVertex, uv) as wgpu::BufferAddress,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::offset_of!(EntityVertex, tint) as wgpu::BufferAddress,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: std::mem::offset_of!(EntityVertex, light) as wgpu::BufferAddress,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        }
+    }
+}
+
+/// Géométrie d'une entité : modèle + animation (`setupAnim`) + transformation
+/// monde. Pure, testable sans GPU.
+pub fn entity_vertices(data: &EntityRenderData) -> (Vec<EntityVertex>, Vec<u32>) {
+    let model = models::template(data.model);
+    let transform = model::world_transform(data);
+    let pose = animate::pose(data);
+    model::model_vertices(model, models::tex_size(data.model), transform, &pose)
+}
+
+/// Bascule de mort Vanilla, en degrés autour de l'axe Z local de l'entité.
+///
+/// `LivingEntityRenderer.setupRotations` (l. 184-191) :
+/// `f = ((deathTime + partialTick - 1) / 20) * 1.6`, `f = sqrt(f)` borné à 1,
+/// puis `mulPose(Axis.ZP.rotationDegrees(f * getFlipDegrees()))` — `90°` par
+/// défaut (`LivingEntityRenderer.getFlipDegrees`, l. 213-215). `death_time`
+/// est ici en **ticks** ; le `partialTick` n'est pas encore interpolé pour les
+/// mobs (`EntityRenderData` ne porte que la pose du tick).
+pub fn death_tilt_degrees(death_time: f32) -> f32 {
+    let f = (((death_time - 1.0) / 20.0) * 1.6).max(0.0).sqrt().min(1.0);
+    f * 90.0
+}
+
+/// Matrice monde de la bascule de mort, appliquée autour des **pieds** de
+/// l'entité et de l'axe `Ry(yaw) * +Z` (l'ordre `T · Ry · Rz · S · T0` de
+/// `LivingEntityRenderer.render`/`setupRotations`).
+fn death_tilt_transform(
+    data: &EntityRenderData,
+    death_time: f32,
+) -> Option<cgmath::Matrix4<f32>> {
+    let degrees = death_tilt_degrees(death_time);
+    if degrees <= 0.0 {
+        return None;
+    }
+    let yaw = (180.0 - data.yaw).to_radians();
+    let axis = cgmath::Vector3::new(yaw.sin(), 0.0, yaw.cos());
+    let pos = cgmath::Vector3::new(data.position[0], data.position[1], data.position[2]);
+    Some(
+        cgmath::Matrix4::from_translation(pos)
+            * cgmath::Matrix4::from_axis_angle(axis, cgmath::Rad(degrees.to_radians()))
+            * cgmath::Matrix4::from_translation(-pos),
+    )
+}
+
+/// Couches étendues d'une entité : modèle de base (variante de texture),
+/// overlay de variante (laine, profession, motif…) et équipement (armures,
+/// objets tenus). Chaque couche porte sa texture ; l'app peut les lier dans
+/// l'ordre retourné (base puis overlays puis équipement).
+///
+/// Les variantes/états sont optionnels : `EntityVisualData::default()` produit
+/// exactement la couche de base historique de `entity_vertices`.
+pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
+    let model = models::template(data.model);
+    let transform = model::world_transform(data);
+    let pose = animation::pose_ext(data, &visuals.animation);
+    let tex_size = models::tex_size(data.model);
+    let (vertices, indices) = model::model_vertices_ext(model, tex_size, transform, &pose);
+
+    let mut layers = Vec::new();
+    let base_path = if visuals.variant.matches_kind(data.model) {
+        // Renard endormi : texture `*_sleep.png` dédiée.
+        if visuals.animation.sleeping {
+            if let EntityVariant::Fox(fox) = visuals.variant {
+                fox.sleep_texture_path()
+            } else {
+                visuals.texture_path(data.model)
+            }
+        } else {
+            visuals.texture_path(data.model)
+        }
+    } else {
+        data.model.texture_path()
+    };
+    layers.push(EntityLayer {
+        texture_path: base_path.to_string(),
+        tint: if visuals.variant.matches_kind(data.model) {
+            visuals.variant.tint()
+        } else {
+            variants::NO_TINT
+        },
+        vertices: vertices.clone(),
+        indices: indices.clone(),
+        item_atlas: false,
+    });
+
+    // `EnderEyesLayer` (EndermanRenderer.java:27-29) : seconde passe avec la
+    // texture `enderman_eyes.png` (RenderType.eyes émissif en Vanilla ; pas de
+    // shader émissif dédié ici, la couche est dessinée avec la géométrie de
+    // base et sa texture).
+    if data.model == ModelKind::Enderman {
+        layers.push(EntityLayer {
+            texture_path: "minecraft/textures/entity/enderman/enderman_eyes.png".to_string(),
+            tint: variants::NO_TINT,
+            vertices: vertices.clone(),
+            indices: indices.clone(),
+            item_atlas: false,
+        });
+    }
+
+    // `CreeperPowerLayer` (CreeperRenderer.java:29-33) : un creeper chargé
+    // superpose `creeper_armor.png` (`EnergySwirlLayer`, décalage UV
+    // `age × 0.01`). Le moteur n'a pas de shader EnergySwirl : la couche est
+    // dessinée avec la géométrie de base et sa texture, sans le swirl animé
+    // (écart documenté).
+    if data.model == ModelKind::Creeper && visuals.animation.creeper_powered {
+        layers.push(EntityLayer {
+            texture_path: "minecraft/textures/entity/creeper/creeper_armor.png".to_string(),
+            tint: variants::NO_TINT,
+            vertices: vertices.clone(),
+            indices: indices.clone(),
+            item_atlas: false,
+        });
+    }
+
+    for (path, tint) in visuals.overlays(data.model) {
+        // Trois couches ont leur **propre géométrie** (comme les
+        // `RenderLayer`/`ModelLayers` Vanilla) :
+        //   - laine du mouton (`SheepFurModel`, 0.6/1.75/0.5) ;
+        //   - armure de cheval (`HORSE_ARMOR` = `createBodyMesh(0.1)`) ;
+        //   - décor de lama (`LLAMA_DECOR` = `createBodyLayer(0.5)`).
+        // Les autres overlays (collier, marques, profession…) réutilisent la
+        // géométrie de base, comme les `RenderLayer` Vanilla concernés.
+        let (layer_vertices, layer_indices) = if path == variants::SheepColor::fur_texture() {
+            model::model_vertices_ext(
+                models::sheep_fur_template(),
+                models::sheep_fur_tex_size(),
+                transform,
+                &pose,
+            )
+        } else if path.starts_with("minecraft/textures/entity/horse/armor/") {
+            model::model_vertices_ext(
+                models::horse_armor_template(),
+                models::horse_armor_tex_size(),
+                transform,
+                &pose,
+            )
+        } else if path.starts_with("minecraft/textures/entity/llama/decor/") {
+            model::model_vertices_ext(
+                models::llama_decor_template(),
+                models::llama_decor_tex_size(),
+                transform,
+                &pose,
+            )
+        } else {
+            (vertices.clone(), indices.clone())
+        };
+        layers.push(EntityLayer {
+            texture_path: path.to_string(),
+            tint,
+            vertices: layer_vertices,
+            indices: layer_indices,
+            item_atlas: false,
+        });
+    }
+
+    layers.extend(equipment::equipment_layers_with_animation(
+        data,
+        &visuals.equipment,
+        &visuals.animation,
+    ));
+    // Lightmap (`LightTexture`) : une lumière par entité, appliquée à toutes ses
+    // couches (modèle, overlays, équipement). `None` = plein ciel (défauts des
+    // vertices), pour ne pas modifier les tests de parité par défaut.
+    if let Some(packed) = visuals.light {
+        let block = crate::world::chunk::light::block_light_of(packed) as f32;
+        let sky = crate::world::chunk::light::sky_light_of(packed) as f32;
+        for layer in &mut layers {
+            for v in &mut layer.vertices {
+                v.light = [block, sky];
+            }
+        }
+    }
+    // Bascule de mort (`setupRotations`) : `EntityAnimationState::death_time`
+    // est normalisé `deathTime / 20`, la formule Vanilla travaille en ticks.
+    if let Some(tilt) = death_tilt_transform(data, visuals.animation.death_time * 20.0) {
+        use cgmath::Transform as _;
+        for layer in &mut layers {
+            for v in &mut layer.vertices {
+                let p = tilt.transform_point(cgmath::Point3::new(
+                    v.position[0],
+                    v.position[1],
+                    v.position[2],
+                ));
+                v.position = [p.x, p.y, p.z];
+            }
+        }
+    }
+    // Overlay rouge de dégâts (`LivingEntityRenderer.getOverlayCoords`,
+    // l. 148-150 : `hurtTime > 0 || deathTime > 0`) : texel 0xB20000FF, G/B
+    // multipliés par `1 − 178/255` (même facteur que le joueur,
+    // `render::models::apply_hurt_tint`). Le rouge domine donc la texture.
+    if visuals.animation.hurt_time > 0.0 || visuals.animation.death_time > 0.0 {
+        const RED_OVERLAY_FACTOR: f32 = 1.0 - 178.0 / 255.0;
+        for layer in &mut layers {
+            for v in &mut layer.vertices {
+                v.tint[1] *= RED_OVERLAY_FACTOR;
+                v.tint[2] *= RED_OVERLAY_FACTOR;
+            }
+        }
+    }
+    layers
+}
+
+/// Une plage de dessin GPU dont toutes les couches partagent la même texture.
+///
+/// Les sommets d'une plage sont contigus (`first_vertex..first_vertex +
+/// vertex_count`) et les indices aussi : le renderer peut lier **une** texture
+/// par plage et dessiner `first_index..first_index + index_count`. Les couches
+/// `item_atlas` utilisent une clé d'atlas GUI (objet tenu) : le renderer remappe
+/// leurs UV dans la région avant l'upload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityTextureBatch {
+    /// Chemin `assets/` de la texture, ou clé d'atlas GUI si `item_atlas`.
+    pub texture_path: String,
+    /// `true` pour une icône d'atlas (`HeldItem::icon_key`).
+    pub item_atlas: bool,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub first_index: u32,
+    pub index_count: u32,
+}
+
+/// Regroupe des couches par texture (première apparition = ordre stable) et
+/// concatène leur géométrie. Pur, sans GPU : testable et utilisé à la fois par
+/// le chemin entités et par l'aperçu du joueur.
+///
+/// Le groupement évite un bind group par entité : un cheval + ses marques +
+/// son armure, ou 10 chats Jellie, ne changent la texture qu'une fois par
+/// chemin distinct.
+pub fn batch_entity_layers(
+    layers: Vec<EntityLayer>,
+) -> (Vec<EntityVertex>, Vec<u32>, Vec<EntityTextureBatch>) {
+    use std::collections::HashMap;
+
+    let mut order: Vec<(String, bool)> = Vec::new();
+    let mut grouped: HashMap<(String, bool), Vec<EntityLayer>> = HashMap::new();
+    for layer in layers {
+        let key = (layer.texture_path.clone(), layer.item_atlas);
+        if !grouped.contains_key(&key) {
+            order.push(key.clone());
+        }
+        grouped.entry(key).or_default().push(layer);
+    }
+
+    let mut vertices: Vec<EntityVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut batches: Vec<EntityTextureBatch> = Vec::with_capacity(order.len());
+    for key in order {
+        let Some(group) = grouped.remove(&key) else {
+            continue;
+        };
+        let first_vertex = vertices.len() as u32;
+        let first_index = indices.len() as u32;
+        for layer in group {
+            let base = vertices.len() as u32;
+            vertices.extend(layer.vertices);
+            indices.extend(layer.indices.into_iter().map(|i| i + base));
+        }
+        let vertex_count = vertices.len() as u32 - first_vertex;
+        let index_count = indices.len() as u32 - first_index;
+        if vertex_count > 0 && index_count > 0 {
+            batches.push(EntityTextureBatch {
+                texture_path: key.0,
+                item_atlas: key.1,
+                first_vertex,
+                vertex_count,
+                first_index,
+                index_count,
+            });
+        }
+    }
+    (vertices, indices, batches)
+}
+
+/// Toutes les couches de toutes les entités, **groupées par texture**.
+///
+/// Remplace le groupement historique par `ModelKind` : les variantes (chat,
+/// cheval, mouton, villageois…), les overlays et l'équipement sont réellement
+/// dessinés, chaque plage portant son chemin de texture.
+pub fn entity_layer_batches(
+    entities: &[EntityRenderData],
+    visuals: &[EntityVisualData],
+) -> (Vec<EntityVertex>, Vec<u32>, Vec<EntityTextureBatch>) {
+    let mut layers = Vec::new();
+    for (index, data) in entities.iter().enumerate() {
+        let visual = visuals.get(index).copied().unwrap_or_default();
+        layers.extend(entity_layers_ext(data, &visual));
+    }
+    batch_entity_layers(layers)
+}
+
+/// Géométrie étendue concaténée (toutes couches confondues). Pratique pour
+/// les tests et pour un renderer mono-texture ; l'app doit préférer
+/// [`entity_layers_ext`] pour lier une texture par couche.
+pub fn entity_vertices_ext(
+    data: &EntityRenderData,
+    visuals: &EntityVisualData,
+) -> (Vec<EntityVertex>, Vec<u32>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for layer in entity_layers_ext(data, visuals) {
+        let base = vertices.len() as u32;
+        vertices.extend(layer.vertices);
+        indices.extend(layer.indices.into_iter().map(|i| i + base));
+    }
+    (vertices, indices)
+}
+
+/// Géométrie de toutes les entités, **groupée par `ModelKind`** : les entités
+/// d'une même famille sont contiguës dans les buffers pour qu'un seul bind
+/// group (texture) suffise par famille.
+///
+/// Retourne `(sommets, indices, plages)` avec `plages[k] = (premier index,
+/// nombre d'index)` pour `ModelKind::ALL[k]` (`(0, 0)` = rien à dessiner).
+pub fn entities_vertices(
+    entities: &[EntityRenderData],
+) -> (Vec<EntityVertex>, Vec<u32>, [(u32, u32); ModelKind::COUNT]) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut ranges = [(0u32, 0u32); ModelKind::COUNT];
+
+    for kind in ModelKind::ALL {
+        let first = indices.len() as u32;
+        for data in entities.iter().filter(|e| e.model == kind) {
+            let (v, i) = entity_vertices(data);
+            let base = vertices.len() as u32;
+            vertices.extend_from_slice(&v);
+            indices.extend(i.iter().map(|index| index + base));
+        }
+        ranges[kind.index()] = if indices.len() as u32 == first {
+            (0, 0)
+        } else {
+            (first, indices.len() as u32 - first)
+        };
+    }
+    (vertices, indices, ranges)
+}
+
+/// Variante étendue de [`entities_vertices`] : applique `EntityVisualData`
+/// (animation, variante) **couche de base uniquement**, groupée par
+/// `ModelKind` comme le chemin historique. Le GPU lie actuellement une texture
+/// par famille (`entity_bind_groups`) : les couches overlay/équipement restent
+/// donc des hooks (voir [`entity_layers_ext`]) et ne sont pas concaténées ici.
+///
+/// `EntityVisualData::default()` produit exactement les mêmes sommets/indices
+/// que [`entities_vertices`].
+pub fn entities_vertices_ext(
+    entities: &[EntityRenderData],
+    visuals: &[EntityVisualData],
+) -> (Vec<EntityVertex>, Vec<u32>, [(u32, u32); ModelKind::COUNT]) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut ranges = [(0u32, 0u32); ModelKind::COUNT];
+
+    for kind in ModelKind::ALL {
+        let first = indices.len() as u32;
+        for (index, data) in entities.iter().enumerate().filter(|(_, e)| e.model == kind) {
+            let visual = visuals.get(index).copied().unwrap_or_default();
+            let layers = entity_layers_ext(data, &visual);
+            // Couche de base : même texture que la famille pour un visual par
+            // défaut, donc géométrie strictement identique au chemin historique.
+            let Some(layer) = layers.first() else {
+                continue;
+            };
+            let base = vertices.len() as u32;
+            vertices.extend_from_slice(&layer.vertices);
+            indices.extend(layer.indices.iter().map(|i| i + base));
+        }
+        ranges[kind.index()] = if indices.len() as u32 == first {
+            (0, 0)
+        } else {
+            (first, indices.len() as u32 - first)
+        };
+    }
+    (vertices, indices, ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::entity::model::UNITS_PER_BLOCK;
+    use cgmath::Transform;
+
+    fn data(model: ModelKind) -> EntityRenderData {
+        EntityRenderData {
+            model,
+            position: [0.0; 3],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+        }
+    }
+
+    /// Nombre de sommets/indices **constant et attendu** par builder : chaque
+    /// cube émet 6 faces × 4 sommets (24) et 36 indices.
+    #[test]
+    fn nombre_de_sommets_par_modele() {
+        // (modèle, builder, cubes) — cubes = boîtes Vanilla portées.
+        let attendu = [
+            (ModelKind::Zombie, 7),
+            (ModelKind::Skeleton, 7),
+            (ModelKind::Creeper, 6),
+            (ModelKind::Cow, 9),
+            (ModelKind::Pig, 7),
+            (ModelKind::Sheep, 6),
+            (ModelKind::Spider, 11),
+            (ModelKind::CaveSpider, 11),
+            (ModelKind::Enderman, 7),
+            (ModelKind::Chicken, 8),
+            (ModelKind::Rabbit, 12),
+            (ModelKind::Wolf, 11),
+            (ModelKind::Fox, 10),
+            (ModelKind::Cat, 11),
+            (ModelKind::Ocelot, 11),
+            (ModelKind::Villager, 11),
+            (ModelKind::WanderingTrader, 11),
+            (ModelKind::IronGolem, 8),
+            (ModelKind::SnowGolem, 5),
+            (ModelKind::Slime, 5),
+            (ModelKind::MagmaCube, 9),
+            (ModelKind::Bat, 9),
+            (ModelKind::Squid, 9),
+            (ModelKind::GlowSquid, 9),
+            (ModelKind::Cod, 7),
+            (ModelKind::Salmon, 8),
+            (ModelKind::Pufferfish, 13),
+            (ModelKind::TropicalFish, 5),
+            (ModelKind::Horse, 23),
+            (ModelKind::Donkey, 25),
+            (ModelKind::Mule, 25),
+            (ModelKind::SkeletonHorse, 23),
+            (ModelKind::ZombieHorse, 23),
+            (ModelKind::Llama, 11),
+            (ModelKind::Ghast, 10),
+            (ModelKind::Blaze, 13),
+            (ModelKind::Phantom, 8),
+            (ModelKind::Guardian, 22),
+            (ModelKind::ElderGuardian, 22),
+            (ModelKind::Hoglin, 11),
+            (ModelKind::Zoglin, 11),
+            (ModelKind::Piglin, 16),
+            (ModelKind::PiglinBrute, 16),
+            (ModelKind::ZombifiedPiglin, 16),
+            (ModelKind::Strider, 9),
+            (ModelKind::Tadpole, 2),
+            (ModelKind::Allay, 7),
+            (ModelKind::Bee, 9),
+            (ModelKind::Axolotl, 11),
+            (ModelKind::Goat, 12),
+            (ModelKind::Panda, 9),
+            (ModelKind::Parrot, 11),
+            (ModelKind::PolarBear, 10),
+            (ModelKind::Dolphin, 8),
+            (ModelKind::Turtle, 8),
+            (ModelKind::Frog, 16),
+            (ModelKind::Warden, 10),
+            (ModelKind::EnderDragon, 33),
+            (ModelKind::Wither, 9),
+            (ModelKind::Silverfish, 10),
+            (ModelKind::Endermite, 4),
+            (ModelKind::Vex, 7),
+            (ModelKind::Illusioner, 12),
+            (ModelKind::Evoker, 12),
+            (ModelKind::Vindicator, 12),
+            (ModelKind::Pillager, 12),
+            (ModelKind::Ravager, 12),
+            (ModelKind::Witch, 15),
+            (ModelKind::Shulker, 3),
+            (ModelKind::Drowned, 7),
+            (ModelKind::Husk, 7),
+            (ModelKind::Stray, 7),
+            (ModelKind::WitherSkeleton, 7),
+            (ModelKind::ZombieVillager, 10),
+            (ModelKind::Camel, 23),
+            (ModelKind::Sniffer, 15),
+            (ModelKind::Mooshroom, 9),
+        ];
+        for (kind, cubes) in attendu {
+            let (v, i) = entity_vertices(&data(kind));
+            assert_eq!(v.len(), cubes * 24, "{:?} : sommets", kind);
+            assert_eq!(i.len(), cubes * 36, "{:?} : indices", kind);
+            assert!(i.iter().all(|&k| (k as usize) < v.len()));
+        }
+        // Valeurs exactes des six familles historiques (référence P5a/P5b).
+        assert_eq!(entity_vertices(&data(ModelKind::Zombie)).0.len(), 168);
+        assert_eq!(entity_vertices(&data(ModelKind::Skeleton)).0.len(), 168);
+        assert_eq!(entity_vertices(&data(ModelKind::Creeper)).0.len(), 144);
+        assert_eq!(entity_vertices(&data(ModelKind::Cow)).0.len(), 216);
+        assert_eq!(entity_vertices(&data(ModelKind::Pig)).0.len(), 168);
+        assert_eq!(entity_vertices(&data(ModelKind::Sheep)).0.len(), 144);
+    }
+
+    /// Le nombre de sommets ne dépend pas de la pose (même modèle).
+    #[test]
+    fn nombre_de_sommets_independant_de_la_pose() {
+        let idle = entity_vertices(&data(ModelKind::Cow)).0.len();
+        let marche = entity_vertices(&EntityRenderData {
+            limb_swing: 0.37,
+            limb_swing_amount: 1.0,
+            head_yaw: 42.0,
+            head_pitch: -12.0,
+            scale: 0.5,
+            ..data(ModelKind::Cow)
+        })
+        .0
+        .len();
+        assert_eq!(idle, marche);
+    }
+
+    /// Le zombie repose sur ses pieds : hauteur 2 blocs, tête au-dessus du corps,
+    /// bébé (échelle 0.5) deux fois plus petit.
+    #[test]
+    fn zombie_pieds_sur_la_position_et_tete_au_dessus() {
+        let d = EntityRenderData {
+            position: [10.0, 64.0, -3.0],
+            ..data(ModelKind::Zombie)
+        };
+        let (v, _) = entity_vertices(&d);
+        let (min_y, max_y) = bounds(&v, 1);
+        // Les jambes sont légèrement pincées (0.005 rad, Vanilla) : les pieds
+        // s'écartent de ~0.013 bloc de la position (inclinaison correcte).
+        assert!((min_y - 64.0).abs() < 0.02, "pieds : {}", min_y);
+        // 2 blocs de haut ; le chapeau (gonflé de 0.5 unité modèle) dépasse d'un rien.
+        assert!(
+            max_y >= 66.0 && max_y <= 66.0 + 0.5 / UNITS_PER_BLOCK + 1e-4,
+            "sommet : {}",
+            max_y
+        );
+
+        // La tête (partie "head") est au-dessus du corps : le sommet des cubes
+        // de tête est plus haut que celui des cubes de corps.
+        let model = models::template(ModelKind::Zombie);
+        let head = model.get("head").unwrap();
+        let body = model.get("body").unwrap();
+        let head_top = cube_max_world_y(head, &d);
+        let body_top = cube_max_world_y(body, &d);
+        assert!(
+            head_top > body_top,
+            "tête {} > corps {}",
+            head_top,
+            body_top
+        );
+        // Tête : 1.5..2.0 blocs au-dessus des pieds (y = −8..0 en unités modèle).
+        assert!((head_top - (64.0 + 2.0)).abs() < 1e-4);
+        assert!((body_top - (64.0 + 1.5)).abs() < 1e-4);
+
+        // Bébé : moitié de la hauteur, pieds toujours sur la position.
+        let baby = EntityRenderData { scale: 0.5, ..d };
+        let (v, _) = entity_vertices(&baby);
+        let (min_y, max_y) = bounds(&v, 1);
+        assert!((min_y - 64.0).abs() < 0.02, "pieds bébé : {min_y}");
+        // Tête à 65.0 + le chapeau gonflé (0.5 unité modèle), moitié de l'adulte.
+        let sommet = 65.0 + 0.5 / UNITS_PER_BLOCK * 0.5;
+        assert!((max_y - sommet).abs() < 1e-3, "bébé : {}", max_y);
+    }
+
+    /// Toutes les familles rendues restent près de la position de l'entité :
+    /// une translation de modèle erronée (ex. +1,5 bloc de la racine appliqué
+    /// deux fois) rendrait le mob invisible sous le sol ou dans le ciel.
+    #[test]
+    fn tous_les_modeles_restent_autour_de_leur_position() {
+        let base = EntityRenderData {
+            position: [10.0, 64.0, -3.0],
+            ..data(ModelKind::Zombie)
+        };
+        for model in ModelKind::ALL {
+            let d = EntityRenderData { model, ..base };
+            let (v, _) = entity_vertices(&d);
+            assert!(!v.is_empty(), "{model:?} : aucun sommet");
+            let (min_x, max_x) = bounds(&v, 0);
+            let (min_y, max_y) = bounds(&v, 1);
+            let (min_z, max_z) = bounds(&v, 2);
+            for value in [min_x, max_x, min_y, max_y, min_z, max_z] {
+                assert!(value.is_finite(), "{model:?} : coordonnée non finie");
+            }
+            assert!(
+                (max_x - min_x) < 40.0 && (max_z - min_z) < 40.0,
+                "{model:?} : largeur démesurée"
+            );
+            assert!(
+                min_y > 60.0 && max_y < 84.0,
+                "{model:?} : hauteur hors du monde autour des pieds ({min_y}..{max_y})"
+            );
+            assert!(
+                max_y - min_y > 0.05,
+                "{model:?} : modèle dégénéré ({min_y}..{max_y})"
+            );
+        }
+    }
+
+    /// Sommets d'une partie aux bornes monde (via la transformation du modèle).
+    fn cube_max_world_y(
+        part: &crate::render::entity::model::ModelPart,
+        d: &EntityRenderData,
+    ) -> f32 {
+        let transform = crate::render::entity::model::world_transform(d);
+        let m = part.local_transform(transform);
+        let cube = &part.cubes[0];
+        let mut max = f32::NEG_INFINITY;
+        for face in crate::render::entity::model::Face::ALL {
+            for (p, _) in cube.face_vertices(face, [64, 64]) {
+                // Les sommets sont en unités modèle : division par 16 comme `Cube::emit`.
+                let w = m.transform_point(cgmath::Point3::new(
+                    p[0] / UNITS_PER_BLOCK,
+                    p[1] / UNITS_PER_BLOCK,
+                    p[2] / UNITS_PER_BLOCK,
+                ));
+                max = max.max(w.y);
+            }
+        }
+        max
+    }
+
+    fn bounds(v: &[EntityVertex], axis: usize) -> (f32, f32) {
+        v.iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), s| {
+                (min.min(s.position[axis]), max.max(s.position[axis]))
+            })
+    }
+
+    /// Le groupement par famille place les entités contiguës : les plages
+    /// couvrent tous les indices, dans l'ordre de `ModelKind::ALL`.
+    #[test]
+    fn groupement_par_famille() {
+        let entities = [
+            EntityRenderData {
+                model: ModelKind::Cow,
+                position: [1.0, 0.0, 0.0],
+                ..data(ModelKind::Cow)
+            },
+            EntityRenderData {
+                model: ModelKind::Zombie,
+                position: [0.0, 0.0, 0.0],
+                ..data(ModelKind::Zombie)
+            },
+            EntityRenderData {
+                model: ModelKind::Cow,
+                position: [2.0, 0.0, 0.0],
+                ..data(ModelKind::Cow)
+            },
+        ];
+        let (v, i, ranges) = entities_vertices(&entities);
+        // 2 vaches + 1 zombie.
+        assert_eq!(v.len(), 2 * 216 + 168);
+        assert_eq!(i.len(), 2 * 324 + 252);
+        // Ordre de `ModelKind::ALL` : le zombie d'abord, puis les vaches.
+        assert_eq!(ranges[ModelKind::Zombie.index()], (0, 252));
+        assert_eq!(ranges[ModelKind::Cow.index()], (252, 648));
+        assert_eq!(ranges[ModelKind::Pig.index()], (0, 0));
+        // Aucun index hors bornes et pas de trou entre les plages.
+        assert!(i.iter().all(|&k| (k as usize) < v.len()));
+        let total: u32 = ranges.iter().map(|r| r.1).sum();
+        assert_eq!(total as usize, i.len());
+        // Les deux vaches sont à des positions différentes (contiguës).
+        let (first, count) = ranges[ModelKind::Cow.index()];
+        let cow_x: Vec<f32> = i[first as usize..(first + count) as usize]
+            .iter()
+            .map(|&k| v[k as usize].position[0])
+            .collect();
+        assert!(cow_x.iter().cloned().fold(f32::INFINITY, f32::min) < 1.5);
+        assert!(cow_x.iter().cloned().fold(f32::NEG_INFINITY, f32::max) < 2.5);
+    }
+
+    /// L'unité modèle vaut 1/16 bloc : un cube de 16 unités fait 1 bloc.
+    #[test]
+    fn unite_modele_16_par_bloc() {
+        assert_eq!(UNITS_PER_BLOCK, 16.0);
+        let d = data(ModelKind::Creeper);
+        let (v, _) = entity_vertices(&d);
+        // Le creeper fait 1.625 bloc de haut : pattes 6 + corps 12 + tête 8
+        // (pivot de tête à y = 6, boîte −8..0) = 26 unités.
+        let (min_y, max_y) = bounds(&v, 1);
+        assert!(min_y.abs() < 1e-4);
+        assert!(
+            (max_y - 26.0 / UNITS_PER_BLOCK).abs() < 1e-4,
+            "creeper : {}",
+            max_y
+        );
+    }
+
+    /// Chaque `ModelKind` a une texture et une couleur de repli documentées.
+    #[test]
+    fn textures_et_replis() {
+        assert_eq!(ModelKind::ALL.len(), ModelKind::COUNT);
+        for kind in ModelKind::ALL {
+            assert!(kind
+                .texture_path()
+                .starts_with("minecraft/textures/entity/"));
+            assert!(kind.texture_path().ends_with(".png"));
+            let c = kind.fallback_color();
+            assert_eq!(c[3], 255, "{:?} : repli opaque", kind);
+            assert_eq!(kind.index(), ModelKind::ALL[kind.index()].index());
+        }
+        assert_eq!(
+            ModelKind::Zombie.texture_path(),
+            models::humanoid::ZOMBIE_TEXTURE
+        );
+        assert_eq!(
+            ModelKind::Sheep.texture_path(),
+            models::quadruped::SHEEP_TEXTURE
+        );
+    }
+
+    /// Familles dont le `setupAnim` Vanilla est **non neutre au repos** :
+    /// le chemin étendu applique désormais la pose par défaut exacte de Java
+    /// (`ageInTicks = 0`, `limbSwing = 0`), alors que le chemin historique
+    /// test-only garde la pose de construction du mesh.
+    ///
+    /// - `SnowGolem`, `Horse`/`SkeletonHorse`/`ZombieHorse`,
+    ///   `Donkey`/`Mule`, `Llama`, `Hoglin`/`Zoglin` : rotations de repos des
+    ///   pattes/tête/cou posées par `setupAnim` ;
+    /// - `Ghast`, `Phantom`, `Silverfish`, `Endermite` : oscillation d'âge
+    ///   (`sin/cos(age)`) non nulle à `age = 0` ;
+    /// - `Guardian`/`ElderGuardian` : épines rétractées (`spikesAnimation = 0`)
+    ///   et œil orienté au repos ;
+    /// - `Piglin`/`PiglinBrute` : oreilles (`±0.08` d'oscillation à l'arrêt) ;
+    /// - `Strider`, `Bee`, `Turtle`, `Frog`, `Warden`, `Wither`, `Camel` :
+    ///   `setupAnim`/keyframes Vanilla non neutres au repos ;
+    /// - `Illusioner`/`Evoker`/`Vindicator`/`Pillager` : `hat.visible = false`
+    ///   par défaut dans `IllagerModel` (seul `IllusionerRenderer` le réaffiche) ;
+    /// - `Ravager` : cou de repos (`neck.xRot`) posé par `setupAnim`.
+    fn defaut_vanilla_non_neutre(kind: ModelKind) -> bool {
+        matches!(
+            kind,
+            ModelKind::SnowGolem
+                | ModelKind::Horse
+                | ModelKind::Donkey
+                | ModelKind::Mule
+                | ModelKind::SkeletonHorse
+                | ModelKind::ZombieHorse
+                | ModelKind::Llama
+                | ModelKind::Ghast
+                | ModelKind::Phantom
+                | ModelKind::Guardian
+                | ModelKind::ElderGuardian
+                | ModelKind::Hoglin
+                | ModelKind::Zoglin
+                | ModelKind::Piglin
+                | ModelKind::PiglinBrute
+                | ModelKind::Strider
+                | ModelKind::Bee
+                | ModelKind::Turtle
+                | ModelKind::Frog
+                | ModelKind::Warden
+                | ModelKind::Wither
+                | ModelKind::Silverfish
+                | ModelKind::Endermite
+                | ModelKind::Illusioner
+                | ModelKind::Evoker
+                | ModelKind::Vindicator
+                | ModelKind::Pillager
+                | ModelKind::Ravager
+                | ModelKind::Camel
+        )
+    }
+
+    /// Le chemin étendu par défaut reproduit la géométrie historique pour
+    /// toutes les familles dont le repos Vanilla est neutre. L'Enderman est
+    /// exclu ici : sa couche de base est identique (cf. test groupé) mais
+    /// `entity_vertices_ext` concatène aussi la couche `enderman_eyes.png`.
+    #[test]
+    fn chemin_etendu_par_defaut_identique() {
+        for kind in ModelKind::ALL {
+            if defaut_vanilla_non_neutre(kind) || kind == ModelKind::Enderman {
+                continue;
+            }
+            let d = data(kind);
+            let (old_v, old_i) = entity_vertices(&d);
+            let (new_v, new_i) = entity_vertices_ext(&d, &EntityVisualData::default());
+            assert_eq!(old_v, new_v, "{:?} : sommets", kind);
+            assert_eq!(old_i, new_i, "{:?} : indices", kind);
+        }
+    }
+
+    /// Le chemin groupé étendu, avec les visuels par défaut, reproduit la
+    /// géométrie historique (sommets, indices et plages) pour les familles à
+    /// repos neutre ; `entities_vertices_ext` ne concatène que la couche de
+    /// base, l'Enderman y reste donc identique malgré sa couche d'yeux.
+    #[test]
+    fn chemin_etendu_groupe_par_defaut_identique() {
+        for kind in ModelKind::ALL {
+            if defaut_vanilla_non_neutre(kind) {
+                continue;
+            }
+            let d = data(kind);
+            let (old_v, old_i, old_ranges) = entities_vertices(&[d]);
+            let (new_v, new_i, new_ranges) =
+                entities_vertices_ext(&[d], &[EntityVisualData::default()]);
+            assert_eq!(old_v, new_v, "{:?} : sommets", kind);
+            assert_eq!(old_i, new_i, "{:?} : indices", kind);
+            assert_eq!(old_ranges, new_ranges, "{:?} : plages", kind);
+        }
+    }
+
+    /// Variantes + équipement produisent des couches avec les bonnes textures.
+    #[test]
+    fn couches_variantes_et_equipement() {
+        use crate::render::entity::equipment::{ArmorMaterial, ArmorPiece, ArmorSlot, HeldItem};
+        use crate::render::entity::variants::{EntityVariant, SheepColor};
+
+        let sheep = data(ModelKind::Sheep);
+        let visuals = EntityVisualData {
+            variant: EntityVariant::Sheep {
+                color: SheepColor::Red,
+                sheared: false,
+            },
+            ..EntityVisualData::default()
+        };
+        let layers = entity_layers_ext(&sheep, &visuals);
+        assert_eq!(
+            layers[0].texture_path,
+            "minecraft/textures/entity/sheep/sheep.png"
+        );
+        assert_eq!(
+            layers[1].texture_path,
+            "minecraft/textures/entity/sheep/sheep_fur.png"
+        );
+        assert_eq!(layers[0].tint, variants::NO_TINT, "peau non teintée");
+        assert_eq!(layers[1].tint, SheepColor::Red.wool_tint());
+        // La couche de laine a la géométrie de `SheepFurModel` (tête +0.6,
+        // corps +1.75, pattes de hauteur 6 gonflées de 0.5) : elle déborde
+        // latéralement la peau (le corps gonflé est plus large).
+        assert_ne!(
+            layers[0].vertices, layers[1].vertices,
+            "laine = géométrie gonflée, pas la peau"
+        );
+        let width = |v: &[EntityVertex]| {
+            v.iter()
+                .map(|v| v.position[0])
+                .fold(f32::NEG_INFINITY, f32::max)
+                - v.iter()
+                    .map(|v| v.position[0])
+                    .fold(f32::INFINITY, f32::min)
+        };
+        assert!(
+            width(&layers[1].vertices) > width(&layers[0].vertices),
+            "la toison déborde la peau en largeur"
+        );
+        for layer in &layers {
+            assert!(layer
+                .indices
+                .iter()
+                .all(|&i| (i as usize) < layer.vertices.len()));
+        }
+
+        // Mouton tondu : une seule couche (pas de `sheep_fur`).
+        let sheared = EntityVisualData {
+            variant: EntityVariant::Sheep {
+                color: SheepColor::Red,
+                sheared: true,
+            },
+            ..EntityVisualData::default()
+        };
+        let layers = entity_layers_ext(&sheep, &sheared);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(
+            layers[0].texture_path,
+            "minecraft/textures/entity/sheep/sheep.png"
+        );
+
+        let zombie = data(ModelKind::Zombie);
+        let visuals = EntityVisualData {
+            equipment: EntityEquipment {
+                helmet: Some(ArmorPiece::new(ArmorMaterial::Diamond, ArmorSlot::Helmet)),
+                main_hand: HeldItem { item_id: 1, foil: false, ..HeldItem::default() },
+                ..EntityEquipment::default()
+            },
+            ..EntityVisualData::default()
+        };
+        let layers = entity_layers_ext(&zombie, &visuals);
+        assert_eq!(layers.len(), 3, "base + casque + objet tenu");
+        assert_eq!(
+            layers[1].texture_path,
+            "minecraft/textures/models/armor/diamond_layer_1.png"
+        );
+        assert!(layers[2].item_atlas);
+    }
+
+    /// Bébé : proportions Java (`HumanoidModel` tête 0.75, corps/chapeau 0.5).
+    #[test]
+    fn bebe_echelle_globale() {
+        let baby = EntityRenderData {
+            scale: 0.5,
+            ..data(ModelKind::Zombie)
+        };
+        let (v, _) = entity_vertices_ext(&baby, &EntityVisualData::default());
+        let adult = data(ModelKind::Zombie);
+        let (a, _) = entity_vertices(&adult);
+        // Largeur de la tête (autour de x = 0, au-dessus du corps).
+        let head_width = |verts: &[EntityVertex]| {
+            let ys: Vec<f32> = verts.iter().map(|s| s.position[1]).collect();
+            let (min_y, max_y) = (
+                ys.iter().cloned().fold(f32::INFINITY, f32::min),
+                ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+            );
+            let seuil = min_y + (max_y - min_y) * 0.8;
+            let xs: Vec<f32> = verts
+                .iter()
+                .filter(|s| s.position[1] >= seuil)
+                .map(|s| s.position[0])
+                .collect();
+            xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+                - xs.iter().cloned().fold(f32::INFINITY, f32::min)
+        };
+        // `HumanoidModel` : crâne bébé 0.75, chapeau (dans `bodyParts`) 0.5.
+        // La largeur maximale du haut vaut 8·0.75 = 6 contre 9 pour le chapeau
+        // adulte gonflé (+0.5), soit exactement 2/3.
+        let ratio = head_width(&v) / head_width(&a);
+        assert!(
+            (ratio - 2.0 / 3.0).abs() < 1e-4,
+            "ratio tête bébé = {}",
+            ratio
+        );
+    }
+
+    /// Les couches variantes sont regroupées par texture : un mouton rouge
+    /// produit deux plages (base + laine), et l'équipement d'un zombie une plage
+    /// d'armure + une plage d'atlas d'objet tenu.
+    #[test]
+    fn couches_regroupees_par_texture() {
+        use crate::render::entity::equipment::{ArmorMaterial, ArmorPiece, ArmorSlot, HeldItem};
+        use crate::render::entity::variants::{EntityVariant, SheepColor};
+
+        let sheep = EntityRenderData {
+            model: ModelKind::Sheep,
+            ..data(ModelKind::Sheep)
+        };
+        let cat = EntityRenderData {
+            model: ModelKind::Cat,
+            position: [1.0, 0.0, 0.0],
+            ..data(ModelKind::Cat)
+        };
+        let visuals = [
+            EntityVisualData {
+                variant: EntityVariant::Sheep {
+                    color: SheepColor::Red,
+                    sheared: false,
+                },
+                ..EntityVisualData::default()
+            },
+            EntityVisualData {
+                variant: EntityVariant::Cat {
+                    variant: crate::render::entity::variants::CatVariant::Jellie,
+                    collar: Some(crate::render::entity::variants::SheepColor::Red),
+                },
+                ..EntityVisualData::default()
+            },
+        ];
+        let (v, i, batches) = entity_layer_batches(&[sheep, cat], &visuals);
+        assert!(batches.len() >= 4, "base + laine + chat + collier");
+        let paths: Vec<&str> = batches.iter().map(|b| b.texture_path.as_str()).collect();
+        assert!(paths.contains(&"minecraft/textures/entity/sheep/sheep.png"));
+        assert!(paths.contains(&"minecraft/textures/entity/sheep/sheep_fur.png"));
+        assert!(paths.contains(&"minecraft/textures/entity/cat/jellie.png"));
+        // Chaque plage couvre des sommets contigus et des indices valides.
+        for b in &batches {
+            assert!(b.vertex_count > 0 && b.index_count > 0);
+            let end = (b.first_vertex + b.vertex_count) as usize;
+            assert!(end <= v.len());
+            let idx = &i[b.first_index as usize..(b.first_index + b.index_count) as usize];
+            assert!(idx.iter().all(|&k| (k as usize) < v.len()));
+        }
+
+        let zombie = data(ModelKind::Zombie);
+        let armed = EntityVisualData {
+            equipment: EntityEquipment {
+                helmet: Some(ArmorPiece::new(ArmorMaterial::Diamond, ArmorSlot::Helmet)),
+                main_hand: HeldItem { item_id: 1, foil: false, ..HeldItem::default() },
+                ..EntityEquipment::default()
+            },
+            ..EntityVisualData::default()
+        };
+        let (_, _, batches) = entity_layer_batches(&[zombie], &[armed]);
+        let armor = batches
+            .iter()
+            .find(|b| b.texture_path.ends_with("diamond_layer_1.png"))
+            .expect("couche d'armure");
+        assert!(!armor.item_atlas);
+        let held = batches
+            .iter()
+            .find(|b| b.item_atlas)
+            .expect("objet tenu dans l'atlas");
+        assert!(!held.texture_path.is_empty());
+    }
+
+    /// Les visuels par défaut produisent la géométrie historique plage par
+    /// plage pour les familles à repos neutre ; l'Enderman ajoute sa couche
+    /// d'yeux (deux passes, même géométrie de base), les familles à
+    /// `setupAnim` Vanilla non neutre sont couvertes par leurs tests dédiés.
+    #[test]
+    fn plages_par_defaut_identiques() {
+        for kind in ModelKind::ALL {
+            if defaut_vanilla_non_neutre(kind) {
+                continue;
+            }
+            let d = data(kind);
+            let (old_v, old_i) = entity_vertices(&d);
+            let (v, i, batches) = entity_layer_batches(&[d], &[EntityVisualData::default()]);
+            if kind == ModelKind::Enderman {
+                let layers = entity_layers_ext(&d, &EntityVisualData::default());
+                assert_eq!(layers.len(), 2, "Enderman : base + yeux");
+                assert_eq!(layers[0].texture_path, kind.texture_path());
+                assert_eq!(
+                    layers[1].texture_path,
+                    "minecraft/textures/entity/enderman/enderman_eyes.png"
+                );
+                for layer in &layers {
+                    assert_eq!(layer.vertices, old_v, "Enderman : sommets de base");
+                    assert_eq!(layer.indices, old_i, "Enderman : indices de base");
+                }
+                assert_eq!(batches.len(), 2, "Enderman : deux plages");
+                assert_eq!(batches[0].index_count as usize, old_i.len());
+                assert_eq!(batches[1].index_count as usize, old_i.len());
+                assert_eq!(v.len(), old_v.len() * 2);
+                assert_eq!(i.len(), old_i.len() * 2);
+                continue;
+            }
+            assert_eq!(v, old_v, "{:?} : sommets", kind);
+            assert_eq!(i, old_i, "{:?} : indices", kind);
+            assert_eq!(batches.len(), 1, "{:?} : une texture", kind);
+            assert_eq!(batches[0].texture_path, kind.texture_path());
+            assert_eq!(batches[0].index_count as usize, old_i.len());
+        }
+    }
+
+    /// Une variante dont la texture n'existe pas reste une simple chaîne de
+    /// chemin : la génération CPU ne panique jamais (le repli est fait à
+    /// l'upload GPU, cf. `entity::texture`).
+    #[test]
+    fn variante_texture_absente_ne_panique_pas() {
+        use crate::render::entity::variants::{
+            VillagerLevel, VillagerProfession, VillagerType, VillagerVariant,
+        };
+        let d = data(ModelKind::Villager);
+        let visuals = EntityVisualData {
+            variant: EntityVariant::Villager(VillagerVariant {
+                kind: VillagerType::Snow,
+                profession: VillagerProfession::Weaponsmith,
+                level: VillagerLevel::Master,
+            }),
+            ..EntityVisualData::default()
+        };
+        let (v, i, batches) = entity_layer_batches(&[d], &[visuals]);
+        assert!(!v.is_empty() && !i.is_empty());
+        assert_eq!(batches.len(), 4, "base + type + profession + niveau");
+    }
+
+    /// Bascule de mort : `setupRotations` donne `0°` à `deathTime` 0/1,
+    /// `sqrt(((t−1)/20)·1.6)·90°` ensuite, bornée à 90° (`getFlipDegrees`).
+    #[test]
+    fn bascule_de_mort_formule_vanilla() {
+        assert_eq!(death_tilt_degrees(0.0), 0.0);
+        assert_eq!(death_tilt_degrees(1.0), 0.0);
+        let at5 = death_tilt_degrees(5.0);
+        assert!((at5 - 90.0 * 0.32f32.sqrt()).abs() < 1e-5, "5 ticks = {at5}");
+        assert!((death_tilt_degrees(20.0) - 90.0).abs() < 1e-5);
+        assert_eq!(death_tilt_degrees(40.0), 90.0, "borné à 90°");
+    }
+
+    /// La bascule traverse `entity_layers_ext` : à la fin de la mort, le
+    /// zombie couché n'a plus de hauteur verticale (rotation autour des pieds).
+    #[test]
+    fn bascule_de_mort_traverse_les_couches() {
+        let d = data(ModelKind::Zombie);
+        let (debout, _) = entity_vertices_ext(&d, &EntityVisualData::default());
+        let max_y = |v: &[EntityVertex]| {
+            v.iter().fold(f32::MIN, |m, s| m.max(s.position[1]))
+        };
+        assert!(max_y(&debout) > 1.5, "zombie debout ≈ 2 blocs");
+
+        let visuals = EntityVisualData {
+            animation: EntityAnimationState {
+                death_time: 1.0, // 20 ticks
+                ..EntityAnimationState::default()
+            },
+            ..EntityVisualData::default()
+        };
+        let (couche, _) = entity_vertices_ext(&d, &visuals);
+        // Couché, la hauteur restante est l'épaisseur du modèle (≈ 0.5 bloc),
+        // plus la hauteur debout (≈ 2 blocs).
+        assert!(
+            max_y(&couche) < 0.6,
+            "couché : max y = {} (debout : {})",
+            max_y(&couche),
+            max_y(&debout)
+        );
+    }
+
+    /// Overlay rouge de dégâts (`hurtTime > 0 || deathTime > 0`) : G/B sont
+    /// multipliés par `1 − 178/255`, comme la teinte joueur.
+    #[test]
+    fn teinte_de_degats_appliquee_aux_mobs() {
+        let d = data(ModelKind::Zombie);
+        let factor = 1.0 - 178.0 / 255.0;
+        for (hurt, death) in [(1.0, 0.0), (0.0, 1.0)] {
+            let visuals = EntityVisualData {
+                animation: EntityAnimationState {
+                    hurt_time: hurt,
+                    death_time: death,
+                    ..EntityAnimationState::default()
+                },
+                ..EntityVisualData::default()
+            };
+            let (v, _) = entity_vertices_ext(&d, &visuals);
+            assert!(!v.is_empty());
+            assert!(
+                v.iter()
+                    .all(|s| (s.tint[1] - factor).abs() < 1e-6
+                        && (s.tint[2] - factor).abs() < 1e-6),
+                "hurt={hurt} death={death} : teinte rouge"
+            );
+        }
+        // Sans dégât : aucune modification (non-régression).
+        let (sain, _) = entity_vertices_ext(&d, &EntityVisualData::default());
+        assert!(sain.iter().all(|s| s.tint == [1.0; 4]));
+    }
+
+    /// Les UV de chaque famille tombent sur la texture Vanilla : au moins la
+    /// moitié des quads échantillonne un texel opaque (un modèle invisible
+    /// échantillonnerait uniquement les zones transparentes de sa texture).
+    #[test]
+    fn textures_des_modeles_alignees() {
+        let root = std::path::Path::new("./assets");
+        for kind in ModelKind::ALL {
+            let img = image::open(root.join(kind.texture_path()))
+                .unwrap_or_else(|e| panic!("{kind:?}: {e}"))
+                .to_rgba8();
+            let (w, h) = img.dimensions();
+            let (v, _) = entity_vertices_ext(&data(kind), &EntityVisualData::default());
+            let mut opaque = 0usize;
+            let mut quads = 0usize;
+            for quad in v.chunks_exact(4) {
+                quads += 1;
+                let mut visible = false;
+                for p in quad {
+                    // Centre + coins rentrés : un quad « plein » peut avoir un
+                    // centre transparent (trou de texture), l'inverse aussi.
+                    for (du, dv) in [
+                        (0.0, 0.0),
+                        (0.25, 0.25),
+                        (-0.25, 0.25),
+                        (0.25, -0.25),
+                        (-0.25, -0.25),
+                    ] {
+                        let u = (p.uv[0] + du).clamp(0.0, 0.999);
+                        let vv = (p.uv[1] + dv).clamp(0.0, 0.999);
+                        let x = (u * w as f32) as u32;
+                        let y = (vv * h as f32) as u32;
+                        if img.get_pixel(x, y)[3] > 25 {
+                            visible = true;
+                        }
+                    }
+                }
+                if visible {
+                    opaque += 1;
+                }
+            }
+            let ratio = opaque as f32 / quads.max(1) as f32;
+            assert!(
+                ratio > 0.5,
+                "{kind:?} : seulement {opaque}/{quads} quads opaques — modèle et texture désalignés"
+            );
+        }
+    }
+}

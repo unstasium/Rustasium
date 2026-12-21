@@ -1,0 +1,37 @@
+{
+  "data": [
+    {
+      "id": 9001,
+      "modId": 123,
+      "displayName": "Curse Mod 1.0",
+      "fileName": "curse-mod-1.0.jar",
+      "fileDate": "2024-01-01T00:00:00Z",
+      "fileLength": __CURSE_SIZE__,
+      "releaseType": 1,
+      "downloadUrl": "__BASE__/curse/files/curse-mod-1.0.jar",
+      "gameVersions": ["1.20.1", "Fabric"],
+      "dependencies": [],
+      "hashes": {
+        "sha1": "0000000000000000000000000000000000000000",
+        "sha256": "__CURSE_SHA256__"
+      }
+    },
+    {
+      "id": 9002,
+      "modId": 123,
+      "displayName": "Curse Mod 1.1 bêta",
+      "fileName": "curse-mod-1.1-beta.jar",
+      "fileDate": "2024-02-01T00:00:00Z",
+      "fileLength": 4,
+      "releaseType": 2,
+      "downloadUrl": "__BASE__/curse/files/curse-mod-1.1-beta.jar",
+      "gameVersions": ["1.20.1", "Fabric"],
+      "dependencies": [],
+      "hashes": {
+        "sha1": "0000000000000000000000000000000000000000",
+        "sha256": "__CURSE_BETA_SHA256__"
+      }
+    }
+  ],
+  "pagination": { "index": 0, "pageSize": 20, "totalCount": 2 }
+}

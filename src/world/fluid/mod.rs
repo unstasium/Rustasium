@@ -1,0 +1,421 @@
+// world/fluid - Fluides Vanilla : états, constantes et helpers (1.20.1).
+//
+// Le chunk stocke des **états** : `water[level=0..15]` et `lava[level=0..15]`.
+// Encodage Vanilla (`LiquidBlock.getFluidState` / `FlowingFluid.getLegacyLevel`) :
+//   - `level == 0`    → source (amount 8, plein) ;
+//   - `level == 1..7` → fluide qui coule (amount = 8 - level) ;
+//   - `level >= 8`    → fluide en chute (`falling`, amount 8) ;
+//   - `level 9..15`   → inutilisés (traités comme `falling`).
+//
+// Les données Prismarine n'exposent pas de propriété `falling` : elle est
+// encodée dans `level >= 8`, exactement comme `getLegacyLevel` de Vanilla.
+//
+// La simulation (`FlowingFluid.spread`/`getSpread`, source infinie, mélange
+// eau/lave, ticks planifiés) est dans [`sim`]. Ce module ne contient que les
+// helpers d'état purs, partagés par la simulation, le mesher et la physique.
+//
+// API (câblage par la boucle de jeu) :
+//   - `World::tick()` : **point d'entrée unique** du tick de monde (phases
+//     Vanilla : ticks planifiés → neighbor updates → random ticks → fluides →
+//     redstone) — c'est lui qui sert les ticks de fluides ;
+//   - `World::tick_fluids()` : wrapper de compatibilité (un pas d'horloge puis
+//     les ticks de fluides échus), renvoie les chunks touchés (à re-mailler) ;
+//   - `World::on_neighbor_changed(pos)` : notification d'une édition de bloc
+//     (appelée par la file de neighbor updates alimentée par
+//     `World::set_state_world`) ;
+//   - `World::schedule_fluid_tick(pos, kind, delay)` : planification manuelle
+//     dans la **file unifiée** (`world::tick::TickScheduler`, `TickKind::Fluid`) ;
+//   - helpers d'état : [`fluid_of_state`], [`state_level`], [`state_amount`],
+//     [`state_is_source`], [`state_is_falling`], [`fluid_own_height`]…
+//
+// Waterlogging (`SimpleWaterloggedBlock`, 1.20.1) :
+//   - un état `waterlogged=true` expose une **source d'eau** Vanilla
+//     (`BlockBehaviour.getFluidState` des blocs waterloggables renvoie
+//     `Fluids.WATER.getSource(false)`), cf.
+//     [`is_waterlogged`]/[`fluid_of_state_or_waterlogged`] ;
+//   - cette source participe à la propagation (`FlowingFluid.spread`), compte
+//     comme source voisine, et est rendue par `mesher::fluid` à la hauteur
+//     `getHeight` (8/9) sans les faces couvertes par le bloc hôte ;
+//   - `waterlogged=false` (retrait par [`crate::world::block::waterlog`]) ou le
+//     remplacement/casse du bloc hôte retire l'eau (l'état n'en porte plus).
+//
+// Limites documentées :
+//   - les snapshots de bordures de chunks sont au niveau **bloc** (cf.
+//     `world::world::NeighborBorders`) : un fluide qui coule en bordure de
+//     chunk est vu avec l'état par défaut (source) par le mesher ;
+//   - `getFlow` est porté ([`flow::get_flow`]) et partagé par la poussée des
+//     entités (`physics::fluid`) et les UV animées du mesher ; les particules
+//     `animateTick` (lave/eau) et `shouldRenderBackwardUpFace` restent hors
+//     périmètre.
+
+pub mod flow;
+pub mod sim;
+
+pub use flow::{fluid_height, get_flow};
+
+use crate::world::block::{block_of_state, property, state_with};
+use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER};
+
+/// Hauteur de la surface d'une source / d'un fluide en chute
+/// (`FlowingFluid.getOwnHeight` = `amount / 9` = 8/9 pour une source).
+pub const SOURCE_HEIGHT: f32 = 8.0 / 9.0;
+
+/// Hauteur Vanilla maximale d'un fluide (`LiquidBlockRenderer.MAX_FLUID_HEIGHT`).
+pub const MAX_FLUID_HEIGHT: f32 = 8.0 / 9.0;
+
+/// Seuil `LavaFluid.MIN_LEVEL_CUTOFF` : une lave dont la hauteur est ≥ 0.4444
+/// peut être remplacée par de l'eau qui s'y écoule.
+pub const LAVA_MIN_LEVEL_CUTOFF: f32 = 0.444_444_45;
+
+/// Type de fluide simulé (`Fluids.WATER`/`Fluids.LAVA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FluidKind {
+    Water,
+    Lava,
+}
+
+impl FluidKind {
+    /// Fluide d'un **bloc** (`water`/`lava`), `None` sinon.
+    ///
+    /// Comparaison d'ID de bloc : correcte avec ou sans registre d'états
+    /// (sans données, un état est son ID de bloc).
+    pub fn of_block(block: u16) -> Option<Self> {
+        if block == BLOCK_WATER {
+            Some(FluidKind::Water)
+        } else if block == BLOCK_LAVA {
+            Some(FluidKind::Lava)
+        } else {
+            None
+        }
+    }
+
+    /// Fluide d'un **état** de bloc (`None` pour l'air et les blocs normaux).
+    pub fn of_state(state: u16) -> Option<Self> {
+        Self::of_block(block_of_state(state))
+    }
+
+    /// ID du bloc porteur (`water`/`lava`).
+    pub fn block(self) -> u16 {
+        match self {
+            FluidKind::Water => BLOCK_WATER,
+            FluidKind::Lava => BLOCK_LAVA,
+        }
+    }
+
+    /// Nom technique Prismarine.
+    pub fn name(self) -> &'static str {
+        match self {
+            FluidKind::Water => "water",
+            FluidKind::Lava => "lava",
+        }
+    }
+
+    /// Décroissance par distance (`getDropOff`) : eau 1, lave 2.
+    pub fn drop_off(self) -> u8 {
+        match self {
+            FluidKind::Water => 1,
+            FluidKind::Lava => 2,
+        }
+    }
+
+    /// `getDropOff` dans une dimension **ultra-chaude** (Nether) : lave 1,
+    /// eau 1 (`LavaFluid.getDropOff` : `ultraWarm() ? 1 : 2`).
+    pub fn drop_off_in(self, ultra_warm: bool) -> u8 {
+        if ultra_warm {
+            1
+        } else {
+            self.drop_off()
+        }
+    }
+
+    /// Délai de tick planifié (`getTickDelay`) : eau 5, lave 30.
+    pub fn tick_delay(self) -> u32 {
+        match self {
+            FluidKind::Water => 5,
+            FluidKind::Lava => 30,
+        }
+    }
+
+    /// `getTickDelay` dans une dimension **ultra-chaude** (Nether) : lave 10,
+    /// eau 5 (`LavaFluid.getTickDelay` : `ultraWarm() ? 10 : 30`).
+    pub fn tick_delay_in(self, ultra_warm: bool) -> u32 {
+        match (self, ultra_warm) {
+            (FluidKind::Lava, true) => 10,
+            _ => self.tick_delay(),
+        }
+    }
+
+    /// Distance de recherche de pente (`getSlopeFindDistance`) : eau 4, lave 2.
+    pub fn slope_find_distance(self) -> i32 {
+        match self {
+            FluidKind::Water => 4,
+            FluidKind::Lava => 2,
+        }
+    }
+
+    /// `getSlopeFindDistance` dans une dimension **ultra-chaude** (Nether) :
+    /// lave 4 (`LavaFluid.getSlopeFindDistance` : `ultraWarm() ? 4 : 2`).
+    pub fn slope_find_distance_in(self, ultra_warm: bool) -> i32 {
+        match (self, ultra_warm) {
+            (FluidKind::Lava, true) => 4,
+            _ => self.slope_find_distance(),
+        }
+    }
+
+    /// Conversion en source (`canConvertToSource`) : règle de jeu Vanilla par
+    /// défaut — eau oui, lave non.
+    pub fn can_convert_to_source(self) -> bool {
+        matches!(self, FluidKind::Water)
+    }
+
+    /// L'état est-il un état de ce fluide ?
+    pub fn matches_state(self, state: u16) -> bool {
+        Self::of_state(state) == Some(self)
+    }
+}
+
+/// Fluide d'un état (`FluidState.getType`), `None` pour un état non fluide.
+///
+/// Un bloc **waterloggé** n'est pas un bloc liquide : c'est
+/// [`fluid_of_state_or_waterlogged`] qui expose sa source d'eau.
+pub fn fluid_of_state(state: u16) -> Option<FluidKind> {
+    FluidKind::of_state(state)
+}
+
+/// `BlockStateProperties.WATERLOGGED` : l'état porte `waterlogged=true`
+/// (`SimpleWaterloggedBlock`).
+pub fn is_waterlogged(state: u16) -> bool {
+    property(state, "waterlogged") == Some("true")
+}
+
+/// Vrai si l'état est un `SimpleWaterloggedBlock` (la propriété
+/// `waterlogged` existe, quelle que soit sa valeur).
+pub fn has_waterlogged_property(state: u16) -> bool {
+    property(state, "waterlogged").is_some()
+}
+
+/// `FluidState.getType` en tenant compte du waterlogging : un état
+/// `waterlogged=true` expose une **source d'eau** (`Fluids.WATER`, cf.
+/// `TrapDoorBlock.getFluidState`/`SlabBlock.getFluidState` :
+/// `waterlogged ? Fluids.WATER.getSource(false) : super.getFluidState()`).
+pub fn fluid_of_state_or_waterlogged(state: u16) -> Option<FluidKind> {
+    match fluid_of_state(state) {
+        Some(kind) => Some(kind),
+        None if is_waterlogged(state) => Some(FluidKind::Water),
+        None => None,
+    }
+}
+
+/// Hauteur **propre** de la surface d'eau d'un état, waterlogging compris :
+/// un bloc waterloggé est une source (`getOwnHeight` = 8/9).
+pub fn fluid_own_height_or_waterlogged(state: u16) -> f32 {
+    if is_waterlogged(state) {
+        SOURCE_HEIGHT
+    } else {
+        fluid_own_height(state)
+    }
+}
+
+/// Vrai si le bloc est un **bloc liquide** (`water`/`lava`, Vanilla `LiquidBlock`).
+pub fn is_liquid_state(state: u16) -> bool {
+    fluid_of_state(state).is_some()
+}
+
+/// `level` d'un état fluide (0..15, borné) ; 0 (source) si la propriété est absente.
+pub fn state_level(state: u16) -> u8 {
+    property(state, "level")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0)
+        .min(15)
+}
+
+/// `FluidState.isSource()` : `level == 0` (à n'utiliser que sur un état fluide).
+pub fn state_is_source(state: u16) -> bool {
+    state_level(state) == 0
+}
+
+/// `FluidState.getAmount()` : 8 pour une source ou une chute, `8 - level` sinon.
+pub fn state_amount(state: u16) -> u8 {
+    match state_level(state) {
+        0 => 8,
+        1..=7 => 8 - state_level(state),
+        _ => 8, // falling (8..15)
+    }
+}
+
+/// `FluidState.getValue(FALLING)` : `level >= 8` (encodage `getLegacyLevel`).
+pub fn state_is_falling(state: u16) -> bool {
+    state_level(state) >= 8
+}
+
+/// État d'un fluide à un `level` donné (`level` 0..15, borné).
+///
+/// Sans registre d'états (pas de données), l'état retombe sur l'ID de bloc.
+pub fn fluid_state(kind: FluidKind, level: u8) -> u16 {
+    let level = level.min(15).to_string();
+    state_with(kind.block(), &[("level", level.as_str())]).unwrap_or(kind.block())
+}
+
+/// État source (`level = 0`) d'un fluide.
+pub fn fluid_source_state(kind: FluidKind) -> u16 {
+    fluid_state(kind, 0)
+}
+
+/// État en chute (`falling`, `level = 8`) d'un fluide.
+pub fn fluid_falling_state(kind: FluidKind) -> u16 {
+    fluid_state(kind, 8)
+}
+
+/// État qui coule d'`amount` (1..7) → `level = 8 - amount` (Vanilla
+/// `getFlowing(amount, false)`).
+pub fn fluid_flowing_state(kind: FluidKind, amount: u8) -> u16 {
+    fluid_state(kind, 8 - amount.clamp(1, 7))
+}
+
+/// Hauteur **propre** de la surface d'un état fluide (Vanilla
+/// `FluidRenderer.getHeight` sur le bloc seul) :
+///   - source (`level = 0`) : 8/9 ;
+///   - `level` 1..7 : `(8 - level) / 9` ;
+///   - chute (`level >= 8`) : 8/9 (la colonne est couverte par le fluide
+///     du dessus, la hauteur visible vaut alors 1.0, cf. mesher).
+pub fn fluid_own_height(state: u16) -> f32 {
+    match state_level(state) {
+        0 => SOURCE_HEIGHT,
+        1..=7 => (8 - state_level(state)) as f32 / 9.0,
+        _ => SOURCE_HEIGHT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// Les états Prismarine `water`/`lava` portent la propriété `level` 0..15 et
+    /// l'encodage Vanilla source / qui-coule / chute est reproduit.
+    #[test]
+    fn etats_fluides_et_encodage_vanilla() {
+        data();
+        let water_source = fluid_source_state(FluidKind::Water);
+        assert_eq!(block_of_state(water_source), BLOCK_WATER);
+        assert_eq!(state_level(water_source), 0);
+        assert!(state_is_source(water_source));
+        assert!(!state_is_falling(water_source));
+        assert_eq!(state_amount(water_source), 8);
+
+        // level 1..7 : amount 7..1, non en chute.
+        for level in 1..=7u8 {
+            let s = fluid_state(FluidKind::Water, level);
+            assert_eq!(block_of_state(s), BLOCK_WATER, "level {level}");
+            assert_eq!(state_level(s), level);
+            assert!(!state_is_source(s));
+            assert!(!state_is_falling(s));
+            assert_eq!(state_amount(s), 8 - level);
+            assert_eq!(fluid_flowing_state(FluidKind::Water, 8 - level), s);
+        }
+
+        // level 8..15 : chute, amount 8.
+        for level in 8..=15u8 {
+            let s = fluid_state(FluidKind::Water, level);
+            assert!(state_is_falling(s), "level {level}");
+            assert!(!state_is_source(s));
+            assert_eq!(state_amount(s), 8);
+        }
+        assert_eq!(
+            fluid_falling_state(FluidKind::Water),
+            fluid_state(FluidKind::Water, 8)
+        );
+
+        // Lave : mêmes règles, IDs distincts.
+        let lava_source = fluid_source_state(FluidKind::Lava);
+        assert_eq!(block_of_state(lava_source), BLOCK_LAVA);
+        assert_ne!(lava_source, water_source);
+        assert_eq!(state_amount(fluid_state(FluidKind::Lava, 6)), 2);
+    }
+
+    /// Constantes Vanilla par fluide (décroissance, délai, pente, conversion).
+    #[test]
+    fn constantes_par_fluide() {
+        assert_eq!(FluidKind::Water.drop_off(), 1);
+        assert_eq!(FluidKind::Lava.drop_off(), 2);
+        assert_eq!(FluidKind::Water.tick_delay(), 5);
+        assert_eq!(FluidKind::Lava.tick_delay(), 30);
+        assert_eq!(FluidKind::Water.slope_find_distance(), 4);
+        assert_eq!(FluidKind::Lava.slope_find_distance(), 2);
+        assert!(FluidKind::Water.can_convert_to_source());
+        assert!(!FluidKind::Lava.can_convert_to_source());
+
+        // Dimension ultra-chaude (Nether) : lave 10 ticks, décroissance 1,
+        // pente 4 (`LavaFluid.getTickDelay/getDropOff/getSlopeFindDistance`).
+        assert_eq!(FluidKind::Lava.tick_delay_in(true), 10);
+        assert_eq!(FluidKind::Lava.drop_off_in(true), 1);
+        assert_eq!(FluidKind::Lava.slope_find_distance_in(true), 4);
+        // Eau inchangée en ultra-chaud.
+        assert_eq!(FluidKind::Water.tick_delay_in(true), 5);
+        assert_eq!(FluidKind::Water.drop_off_in(true), 1);
+        // Hors ultra-chaud : valeurs par défaut.
+        assert_eq!(FluidKind::Lava.tick_delay_in(false), 30);
+        assert_eq!(FluidKind::Lava.drop_off_in(false), 2);
+        assert_eq!(FluidKind::Lava.slope_find_distance_in(false), 2);
+    }
+
+    /// Hauteurs Vanilla : source 8/9, `level` n → `(8 - n) / 9`.
+    #[test]
+    fn hauteurs_vanilla_par_niveau() {
+        data();
+        assert_eq!(
+            fluid_own_height(fluid_source_state(FluidKind::Water)),
+            8.0 / 9.0
+        );
+        assert_eq!(
+            fluid_own_height(fluid_falling_state(FluidKind::Water)),
+            8.0 / 9.0
+        );
+        for level in 1..=7u8 {
+            let s = fluid_state(FluidKind::Water, level);
+            let expected = (8 - level) as f32 / 9.0;
+            assert!(
+                (fluid_own_height(s) - expected).abs() < 1e-6,
+                "level {level} : {} vs {expected}",
+                fluid_own_height(s)
+            );
+        }
+        // La source est plus haute que n'importe quel niveau qui coule.
+        assert!(
+            fluid_own_height(fluid_source_state(FluidKind::Water))
+                > fluid_own_height(fluid_state(FluidKind::Water, 1))
+        );
+        // Lave idem.
+        assert_eq!(
+            fluid_own_height(fluid_source_state(FluidKind::Lava)),
+            8.0 / 9.0
+        );
+        assert!((fluid_own_height(fluid_state(FluidKind::Lava, 6)) - 2.0 / 9.0).abs() < 1e-6);
+    }
+
+    /// `fluid_of_state` ne reconnaît que l'eau et la lave.
+    #[test]
+    fn detection_fluides() {
+        data();
+        assert_eq!(
+            fluid_of_state(fluid_source_state(FluidKind::Water)),
+            Some(FluidKind::Water)
+        );
+        assert_eq!(
+            fluid_of_state(fluid_state(FluidKind::Lava, 3)),
+            Some(FluidKind::Lava)
+        );
+        assert_eq!(fluid_of_state(0), None, "air");
+        assert_eq!(
+            fluid_of_state(crate::world::block::default_state(
+                crate::world::chunk::BLOCK_STONE
+            )),
+            None
+        );
+        assert!(is_liquid_state(fluid_source_state(FluidKind::Water)));
+        assert!(!is_liquid_state(0));
+    }
+}

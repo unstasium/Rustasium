@@ -1,0 +1,1631 @@
+// entity/ai/mod.rs — IA des mobs 1.20.1 : socle GoalSelector (V0) + buts Vanilla par espèce + `targetSelector` (V1).
+//
+// Source de vérité : `mcp_reborn/src/main/java/net/minecraft/world/entity/`
+// (Minecraft Java 1.20.1) : `ai/goal/{Goal,WrappedGoal,GoalSelector}.java`,
+// `Mob.java` (`serverAiStep` l. 717-747, `tick`/`updateControlFlags`
+// l. 329-347, `registerGoals`) et les classes `*Entity.java`.
+//
+// ── Socle V0 (`ai::goal`, `ai::selector`) ────────────────────────────────────
+//   - `GoalFlags` : `MOVE=1`, `LOOK=2`, `JUMP=4`, `TARGET=8` (`Goal.Flag`,
+//     ordre ordinal conservé par `iter()`) ;
+//   - `GoalMeta` : `flags()`, `is_interruptable()` (défaut `true`),
+//     `requires_update_every_tick()` (défaut `false`), implémentés pour `Goal`
+//     selon les classes Java (cf. `impl GoalMeta for Goal`) ;
+//   - `WrappedGoal` : `priority`, `is_running`, `start`/`stop` idempotents,
+//     `can_be_replaced_by(other) = self.isInterruptable() && other.priority <
+//     self.priority` (**priorité strictement inférieure**) ;
+//   - `GoalSelector` : `available: Vec<WrappedGoal>` en **ordre d'insertion**
+//     (jamais trié par priorité), `locked: [Option<usize>; 4]` (un but actif
+//     verrouille chacun de ses drapeaux : exclusivité par flag, remplacement
+//     stop/start dans le même goalUpdate), `disabled_flags` (`disableControlFlag`
+//     / `enableControlFlag` / `setControlFlag`) ; `tick()` = goalCleanup
+//     (`canContinueToUse` faux ou drapeau désactivé → `stop()`) + purge des
+//     verrous inactifs + goalUpdate (parcours en ordre d'insertion :
+//     drapeaux autorisés, `canBeReplacedBy` vrai pour tous les drapeaux,
+//     `canUse()` vrai → `stop()` des verrouilleurs, pose des verrous, `start()`)
+//     + `tickRunningGoals(true)` ; `tickRunningGoals(all=false)` ne tick que
+//     les buts actifs `requiresUpdateEveryTick` ;
+//   - `adjusted_tick_delay` : `d` si `requiresUpdateEveryTick`, sinon
+//     `reduced_tick_delay(d) = ceil(d/2)` (`Mth.positiveCeilDiv`) ;
+//   - cadence Vanilla (`Mob.serverAiStep`, Mob.java:721-738) :
+//     `i = tick_monde + entity_id` (`World.ticks.now() + Mob::entity_id`) ;
+//     si `i % 2 != 0 && age_ticks > 1`, `tickRunningGoals(false)` sur les deux
+//     sélecteurs (`goalSelector` + `targetSelector`), sinon `tick()` complet ;
+//     `updateControlFlags` tous les 5 ticks (`Mob.tick`) ;
+//   - `AiState::target_selector: GoalSelector<TargetGoal>` (V1, sous-module
+//     `targeting`) : buts de ciblage Vanilla (`TargetGoal`,
+//     `NearestAttackableTargetGoal`, `HurtByTargetGoal`,
+//     `ResetUniversalAngerTargetGoal`, `NonTameRandomTargetGoal`,
+//     `OwnerHurtByTargetGoal`, `OwnerHurtTargetGoal`,
+//     `DefendVillageTargetGoal`) alimentés par `tables::target_goals_for`
+//     (priorités/ordre Vanilla), tickés avant le `goal_selector` à la même
+//     cadence `serverAiStep` ; cible active dans `AiState::target`
+//     (`EntityId` stable : `EntityId::PLAYER` ou `EntityId::mob(uid)`),
+//     `EntityView` capturé par tick (`entity_view`) et cache `Sensing` par
+//     tick. Les passes `assign_*` existantes restent en compatibilité (golem
+//     de fer/neige, Brains) ;
+//   - `AiState::active` reste un miroir de compatibilité : but actif de plus
+//     petite priorité parmi les buts actifs du `goal_selector` (à égalité le
+//     premier inséré), ou choix manuel des Brains hors sélecteur.
+//
+// Écarts documentés du socle : `Mob::entity_id` n'est pas un compteur global
+// d'IDs d'entités (0 par défaut, modifiable) ; le moteur ne suit ni les
+// passagers `Mob` génériques ni les véhicules `Boat` d'un mob, donc
+// `updateControlFlags` ne coupe MOVE/LOOK/JUMP/TARGET que pour le Ravager
+// (`ravager_rider` non raider) ; les drapeaux d'un but sont statiques
+// (`GoalMeta`) au lieu d'un `EnumSet` modifiable après construction ; les buts
+// `SlimeJump` (fusion de 4 buts) et `Swim` (fusion de `FishSwimGoal`/Squid)
+// portent des drapeaux/fréquences de tick documentés dans `impl GoalMeta`.
+//
+// ── Table des buts par espèce (`goals_for`, sous-module `tables`) ───────────
+// Pour chaque mob du registre (79), la liste de buts de `registerGoals()`
+// (classe `*Entity.java`) est portée avec les **priorités Vanilla** de
+// `GoalSelector.addGoal` (plus petit = plus prioritaire) et l'**ordre
+// d'insertion** de la table (significatif pour les ex æquo de priorité, ex.
+// Parrot Panic/Float 0, PolarBear Melee/Panic 1, Drowned Ranged/Melee 2) :
+// `AiState::new` alimente `GoalSelector::from_iter` dans cet ordre.
+//
+// Buts portés (classes réelles de `world/entity/ai/goal` + classes internes) :
+//
+//   | `Goal`              | Classe Vanilla                                   |
+//   |---------------------|--------------------------------------------------|
+//   | `Float`             | `FloatGoal.java:520`                             |
+//   | `Stare`             | `EnderMan.EndermanFreezeWhenLookedAt` (EnderMan.java:383) |
+//   | `MeleeAttack`       | `MeleeAttackGoal.java` / `ZombieAttackGoal` / `Spider.SpiderAttackGoal` |
+//   | `Breed`             | `BreedGoal.java:766`                             |
+//   | `Tempt`             | `TemptGoal.java:665` (blé — seul item du moteur, cf. `breeding`) |
+//   | `Panic`             | `PanicGoal.java:158`                             |
+//   | `Avoid`             | `AvoidEntityGoal.java:271` (cible **joueur** uniquement) |
+//   | `Swell`             | `SwellGoal.java:19`                              |
+//   | `RangedAttack`      | `RangedAttackGoal.java:10` (golem de neige, noyé) |
+//   | `EatBlock`          | `EatBlockGoal.java:63` (mouton)                  |
+//   | `Leap`              | `LeapAtTargetGoal.java:553`                      |
+//   | `SlimeJump`         | `Slime.Slime{Float,Attack,RandomDirection,KeepOnJumping}Goal` |
+//   | `FollowParent`      | `FollowParentGoal.java:332`                      |
+//   | `Swim`              | `AbstractFish.FishSwimGoal` / `RandomSwimmingGoal` / `Squid.SquidRandomMovementGoal` |
+//   | `Wander`            | `RandomStrollGoal.java:452` / `WaterAvoidingRandomStrollGoal.java:394` |
+//   | `RandomLookAround`  | `RandomLookAroundGoal.java:605`                  |
+//   | `LookAtPlayer`      | `LookAtPlayerGoal.java:862`                      |
+//   | `TakeBlock`         | `EnderMan.EndermanTakeBlockGoal` (EnderMan.java:544) |
+//   | `LeaveBlock`        | `EnderMan.EndermanLeaveBlockGoal` (EnderMan.java:412) |
+//
+// Mais il y a des classes non portables (voir aussi les commentaires par mob
+// dans `tables.rs`) :
+//   - **projectiles** : crachat de lama, flèches de shulker, rayon du gardien
+//     (`GuardianAttackGoal`) — les boules de feu (blaze, ghast), les potions
+//     de sorcière, les boules de neige du golem de neige et le trident du
+//     noyé sont portés dans `entity::projectile` (`Mob::ranged_goal_tick`,
+//     tické par le but `RangedAttack` du sélecteur), comme l'arc du
+//     squelette/stray (`RangedBowAttackGoal`) et l'arbalète du
+//     piglin/pillager (`CrossbowAttack`/`RangedCrossbowAttackGoal`,
+//     `Mob::crossbow_attack_tick`, encore hors sélecteur) ;
+//   - **Brain** (`XxxAi.makeBrain`) : les Brains **portés** ont un tick dédié
+//     hors sélecteur de buts (`Mob::tick_warden`, `tick_zoglin`,
+//     `tick_hoglin`, `tick_piglin_brute`, `piglin_tick`/
+//     `piglin_activity_tick`, et le contexte inter-entités
+//     `ai::assign_brain_contexts`/`assign_piglin_context`) — le Brain n'a ni
+//     priorités numériques ni `GoalSelector`, leur table ne garde que le
+//     strict nécessaire moteur (`Float` = port de `Swim.java`, `Breed` =
+//     port de `AnimalMakeLove.java`) documenté par mob. Les Brains encore
+//     **non portés** (allay, axolotl, camel, frog, goat, sniffer, villageois,
+//     dragon) gardent une table minimale (`Float`/`Breed`) ou vide ; leurs
+//     écarts sont détaillés dans `tables.rs` ;
+//   - **vol** (bat, perroquet, abeille, ghast, phantom, vex, wither, dragon) :
+//     la physique du moteur n'a pas de vol ;
+//   - **inter-entités** (V1) : le ciblage (`targetSelector`, `EntityView`)
+//     et `AvoidEntityGoal` généralisé (`behaviors::avoid_specs`) sont portés ;
+//     restent hors périmètre : projectiles vers cible mob (`arrow_from_mob`/
+//     `trident_from_mob`/arbalète n'acceptent que `PlayerPhysics`), cibles
+//     conditionnelles de Fox/Rabbit tueur, `VexCopyOwnerTargetGoal`,
+//     `NearestHealableRaiderTargetGoal` (raids), `VindicatorJohnnyAttackGoal`
+//     (nom personnalisé), `ShulkerDefenseAttackGoal` (équipes), Brains ;
+//   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
+//     `PathfindToRaidGoal`), dressage (`SitWhenOrderedToGoal`,
+//     `FollowOwnerGoal`), lit, commerce, jardinage, œufs de tortue, pillage
+//     de blocs (enderman), caravane de lamas, marcher sur la lave (strider),
+//     éviter le soleil (squelette), home/restriction ; les portes sont portées
+//     dans `mob.rs` (casse zombie en hard, ouverture villageois/vindicator/
+//     piglin) ;
+//   - **regard** : `LookAtPlayerGoal` cible le joueur seulement (les variantes
+//     `<Mob>` sont non portables) ; les portées par mob sont portées
+//     (`look_at_player_range`) et la probabilité par tick de sélecteur est
+//     celle de Java (`look_at_player_probability` : 0.02 par défaut, 1.0 pour
+//     pillager/evoker/vindicator/vex/illusioner) ; le variant Shulker
+//     `onlyHorizontal` n'est pas modélisé.
+//
+// `goals_for(kind)` renvoie `&'static [GoalSpec]` (but + priorité Vanilla) —
+// l'esquisse `&[Goal]` ne portait pas les priorités par mob (un même but a des
+// priorités différentes selon l'espèce : `Wander` 5 pour la vache, 7 pour le
+// zombie). `AiState::new` construit ses deux `GoalSelector` depuis cette table
+// dans l'ordre d'insertion.
+//
+// Aide au câblage : [`assign_parents`] remplit `ai.parent_pos`
+// (`FollowParentGoal`) selon le même schéma que `breeding::assign_mates`
+// (appelée avant les ticks) — le branchement dans `app/mobs.rs` n'est pas
+// fait par cette étape (fichier hors périmètre).
+
+pub mod behaviors;
+pub mod entity_view;
+pub mod goal;
+pub mod selector;
+mod tables;
+pub mod targeting;
+
+pub use entity_view::{EntityId, EntitySnapshot, EntityView};
+pub use goal::{
+    adjusted_tick_delay, reduced_tick_delay, GoalFlags, GoalMeta, WrappedGoal,
+};
+pub use selector::{GoalRuntime, GoalSelector};
+pub use targeting::{
+    Sensing, TargetAlert, TargetClass, TargetGoal, TargetGoalKind, TargetGoalSpec,
+    TargetGoalState, TargetPredicate, TargetingConditions,
+};
+
+/// Table `targetSelector` du mob (ordre d'insertion Vanilla, cf. `tables.rs`).
+pub fn target_goals_for(kind: MobKind) -> &'static [TargetGoalSpec] {
+    tables::target_goals_for(kind)
+}
+
+/// Applique les alertes inter-mobs émises par le `targetSelector` pendant la
+/// boucle des ticks (`HurtByTargetGoal.alertOthers`, `ResetUniversalAngerTargetGoal`) :
+/// `SetTarget` → `other.setTarget(victime)` (si l'autre n'a toujours pas de
+/// cible), `StopBeingAngry` → `NeutralMob.stopBeingAngry()`. Appelée par
+/// `app::mobs::update_mobs` après la boucle (et par les tests).
+pub fn apply_target_alerts(mobs: &mut [Mob]) {
+    let mut alerts: Vec<(EntityId, TargetAlert)> = Vec::new();
+    for mob in mobs.iter_mut() {
+        if !mob.ai.pending_target_alerts.is_empty() {
+            alerts.append(&mut mob.ai.pending_target_alerts);
+        }
+    }
+    for (dest, alert) in alerts {
+        let Some(index) = mobs
+            .iter()
+            .position(|m| EntityId::mob(m.uid) == dest)
+        else {
+            continue;
+        };
+        if !mobs[index].is_alive() {
+            continue;
+        }
+        match alert {
+            TargetAlert::SetTarget(target_id) => {
+                if mobs[index].ai.target.is_some() {
+                    continue;
+                }
+                let valid = target_id.is_player()
+                    || mobs.iter().any(|m| {
+                        EntityId::mob(m.uid) == target_id && m.is_alive()
+                    });
+                if valid {
+                    mobs[index].ai.target = Some(target_id);
+                }
+            }
+            TargetAlert::StopBeingAngry => mobs[index].stop_being_angry(),
+        }
+    }
+}
+
+use cgmath::{InnerSpace, Vector3};
+
+use crate::entity::mob::{
+    is_enemy_kind, is_raider_kind, is_zombified_kind, BrainBroadcast, BrainTarget,
+    IronGolemTarget, Mob,
+};
+use crate::entity::rand_int;
+use crate::entity::registry::MobKind;
+use crate::render::entity::variants::SheepColor;
+
+pub use behaviors::{
+    avoid_range, avoid_speeds, breed_speed, follow_parent_speed, follow_range,
+    look_at_player_probability, look_at_player_range, panic_speed, tempt_speed,
+};
+
+/// Buts d'IA portés depuis `net.minecraft.world.entity.ai.goal` (1.20.1).
+/// Plus la **priorité** Vanilla est petite, plus le but est prioritaire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goal {
+    /// Vanilla `FloatGoal` : nage vers la surface (`FloatGoal.java:520`).
+    Float,
+    /// Vanilla `EnderMan.EndermanFreezeWhenLookedAt` (`EnderMan.java:383`) :
+    /// l'enderman se fige tant que le joueur le regarde (≤ 16 blocs).
+    Stare,
+    /// Vanilla `MeleeAttackGoal` (et variantes `ZombieAttackGoal`,
+    /// `Spider.SpiderAttackGoal`) : poursuite + attaque au contact.
+    MeleeAttack,
+    /// Vanilla `BreedGoal` (`BreedGoal.java:766`).
+    Breed,
+    /// Vanilla `TemptGoal` (`TemptGoal.java:665`) : suit le joueur au blé.
+    Tempt,
+    /// Vanilla `PanicGoal` (`PanicGoal.java:158`) : fuite après blessure.
+    Panic,
+    /// Vanilla `AvoidEntityGoal<Player>` (`AvoidEntityGoal.java:271`) —
+    /// cible joueur uniquement (cf. doc de module).
+    Avoid,
+    /// Vanilla `SwellGoal` (`SwellGoal.java:19`) + mèche du creeper.
+    Swell,
+    /// Vanilla `RangedAttackGoal` (`RangedAttackGoal.java:10`, construit par
+    /// `SnowGolem` 1/20/10 et `DrownedTridentAttackGoal` 2/40/10) : poursuite
+    /// jusqu'à `attackRadius`, arrêt si `seeTime >= 5`, tir à `attackTime == 0`
+    /// avec ligne de vue — porté par `Mob::ranged_goal_tick`.
+    RangedAttack,
+    /// Vanilla `EatBlockGoal` (`EatBlockGoal.java:63`) : le mouton broute.
+    EatBlock,
+    /// Vanilla `LeapAtTargetGoal` (`LeapAtTargetGoal.java:553`).
+    Leap,
+    /// Vanilla `Slime.SlimeFloatGoal` + `SlimeAttackGoal` +
+    /// `SlimeRandomDirectionGoal` + `SlimeKeepOnJumpingGoal` (Slime.java:379-505)
+    /// fusionnés : saut périodique, direction aléatoire ou vers la cible.
+    SlimeJump,
+    /// Vanilla `FollowParentGoal` (`FollowParentGoal.java:332`) — cible
+    /// `ai.parent_pos`, remplie par [`assign_parents`].
+    FollowParent,
+    /// Vanilla `AbstractFish.FishSwimGoal` (`AbstractFish.java:186`),
+    /// `RandomSwimmingGoal`, `Squid.SquidRandomMovementGoal`
+    /// (`Squid.java:271`) : nage aléatoire en eau.
+    Swim,
+    /// Vanilla `RandomStrollGoal` (`RandomStrollGoal.java:452`) et
+    /// `WaterAvoidingRandomStrollGoal` (`WaterAvoidingRandomStrollGoal.java:394`).
+    Wander,
+    /// Vanilla `RandomLookAroundGoal` (`RandomLookAroundGoal.java:605`).
+    RandomLookAround,
+    /// Vanilla `LookAtPlayerGoal` (`LookAtPlayerGoal.java:862`).
+    LookAtPlayer,
+    /// Vanilla `EnderMan.EndermanTakeBlockGoal` (`EnderMan.java:544-579`) :
+    /// ramasse un bloc `ENDERMAN_HOLDABLE` et le porte (`carriedBlock`).
+    TakeBlock,
+    /// Vanilla `EnderMan.EndermanLeaveBlockGoal` (`EnderMan.java:412-454`) :
+    /// repose le bloc porté sur un sol valide.
+    LeaveBlock,
+}
+
+/// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
+/// chaque but porté, tels que déclarés par les constructeurs/surcharges Java
+/// (`Goal.setFlags`, `Goal.isInterruptable`, `Goal.requiresUpdateEveryTick`).
+///
+/// `SlimeJump` fusionne quatre buts Vanilla (`SlimeFloatGoal` JUMP|MOVE,
+/// `SlimeAttackGoal` LOOK, `SlimeRandomDirectionGoal` LOOK,
+/// `SlimeKeepOnJumpingGoal` JUMP|MOVE) → union MOVE|LOOK|JUMP et tick par
+/// tick (la fusion absorbe `SlimeMoveControl.tick`). `Swim` fusionne
+/// `RandomSwimmingGoal` (MOVE) et `SquidRandomMovementGoal` (aucun drapeau
+/// Java) → MOVE documenté. `FollowParentGoal` et
+/// `EnderMan{Take,Leave}BlockGoal` ne posent **aucun** drapeau en Java
+/// (`EnumSet.noneOf`) : conservé tel quel.
+impl GoalMeta for Goal {
+    fn flags(&self) -> GoalFlags {
+        match self {
+            Goal::Float => GoalFlags::JUMP,                 // FloatGoal.java:12
+            Goal::Stare => GoalFlags::JUMP | GoalFlags::MOVE, // EnderMan.java:390
+            Goal::MeleeAttack => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::Breed => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::Tempt => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::Panic => GoalFlags::MOVE,
+            Goal::Avoid => GoalFlags::MOVE,
+            Goal::Swell => GoalFlags::MOVE,
+            Goal::RangedAttack => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::EatBlock => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
+            Goal::Leap => GoalFlags::JUMP | GoalFlags::MOVE,
+            Goal::SlimeJump => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
+            Goal::FollowParent => GoalFlags::NONE,
+            Goal::Swim => GoalFlags::MOVE,
+            Goal::Wander => GoalFlags::MOVE,
+            Goal::RandomLookAround => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::LookAtPlayer => GoalFlags::LOOK,
+            Goal::TakeBlock | Goal::LeaveBlock => GoalFlags::NONE,
+        }
+    }
+
+    fn requires_update_every_tick(&self) -> bool {
+        // FloatGoal.java:20, MeleeAttackGoal.java:86, SwellGoal.java:32,
+        // RandomLookAroundGoal.java:32, RangedAttackGoal.java:62 ;
+        // SlimeJump fusionne aussi `SlimeMoveControl.tick` (chaque tick).
+        matches!(
+            self,
+            Goal::Float
+                | Goal::MeleeAttack
+                | Goal::Swell
+                | Goal::RandomLookAround
+                | Goal::RangedAttack
+                | Goal::SlimeJump
+        )
+    }
+}
+
+/// Entrée de la table [`goals_for`] : but + priorité Vanilla
+/// (`GoalSelector.addGoal(priorité, but)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoalSpec {
+    pub priority: i32,
+    pub goal: Goal,
+}
+
+/// Sucre syntaxique des tables : `g(0, Goal::Float)`.
+const fn g(priority: i32, goal: Goal) -> GoalSpec {
+    GoalSpec { priority, goal }
+}
+
+/// Liste des buts portables du mob en ordre d'insertion Vanilla
+/// (`registerGoals()`) ; cf. `tables.rs` : chaque arm cite la classe Java
+/// (fichier + ligne) et documente les buts non portables. L'ordre de la table
+/// est significatif (ex æquo de priorité dans `GoalSelector::goalUpdate`).
+pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
+    tables::goals_for(kind)
+}
+
+/// Remplit le contexte des Evokers avant les ticks :
+///   - `nearby_vex` : Vex à ≤ 16 blocs (`EvokerSummonSpellGoal.canUse`
+///     compte les Vex dans `getBoundingBox().inflate(16.0)`, Evoker.java:226) ;
+///   - `wololo_target` : mouton **bleu** à ≤ 16×4×16, tiré au hasard avec le
+///     PRNG de l'Evoker (`EvokerWololoSpellGoal.canUse`, l. 267-287). La cible
+///     courante est conservée tant qu'elle reste valide (pas de scintillement
+///     d'un tick de contexte à l'autre).
+///
+/// Appelée par `app::mobs::update_mobs` après `assign_parents`.
+pub fn assign_evoker_context(mobs: &mut [Mob]) {
+    let snapshot: Vec<(MobKind, Vector3<f32>, Option<SheepColor>)> = mobs
+        .iter()
+        .map(|m| (m.kind, m.position, m.variants.sheep_color))
+        .collect();
+    for (i, mob) in mobs.iter_mut().enumerate() {
+        if mob.kind != MobKind::Evoker {
+            continue;
+        }
+        let Some(mut st) = mob.evoker else { continue };
+        // Vex proches (distance euclidienne ≤ 16, approximation de l'AABB).
+        st.nearby_vex = snapshot
+            .iter()
+            .enumerate()
+            .filter(|(j, (kind, pos, _))| {
+                *j != i
+                    && *kind == MobKind::Vex
+                    && (*pos - mob.position).magnitude2() <= EVOKER_SUMMON_RANGE * EVOKER_SUMMON_RANGE
+            })
+            .count() as i32;
+        // Cible WOLOLO : mouton bleu dans 16×4×16 autour de l'Evoker.
+        let valid = |pos: Vector3<f32>| {
+            (pos.x - mob.position.x).abs() <= 16.0
+                && (pos.y - mob.position.y).abs() <= 4.0
+                && (pos.z - mob.position.z).abs() <= 16.0
+        };
+        let keep = st.wololo_target.filter(|index| {
+            snapshot.get(*index).is_some_and(|(kind, pos, color)| {
+                *kind == MobKind::Sheep
+                    && *color == Some(SheepColor::Blue)
+                    && valid(*pos)
+            })
+        });
+        st.wololo_target = keep.or_else(|| {
+            let candidates: Vec<usize> = snapshot
+                .iter()
+                .enumerate()
+                .filter(|(_, (kind, pos, color))| {
+                    *kind == MobKind::Sheep
+                        && *color == Some(SheepColor::Blue)
+                        && valid(*pos)
+                })
+                .map(|(j, _)| j)
+                .collect();
+            if candidates.is_empty() {
+                None
+            } else {
+                let pick = rand_int(&mut mob.rng, candidates.len() as u32) as usize;
+                Some(candidates[pick.min(candidates.len() - 1)])
+            }
+        });
+        mob.evoker = Some(st);
+    }
+}
+
+/// Constante de portée du comptage de Vex (`EvokerSummonSpellGoal`, l. 220).
+const EVOKER_SUMMON_RANGE: f32 = 16.0;
+
+/// Ciblage monstre du golem de fer — `NearestAttackableTargetGoal<Mob>`
+/// (`IronGolem.registerGoals`, l. 76-78) : `Mob.class`, intervalle aléatoire 5,
+/// prédicat `instanceof Enemy && !(instanceof Creeper)`, portée
+/// `FOLLOW_RANGE` 16 et zone de recherche gonflée de `(16, 4, 16)`.
+///
+/// Un golem en colère (`remainingPersistentAngerTime > 0`) vise le **joueur**
+/// (but `MeleeAttack`), pas un monstre : sa cible monstre est effacée. La
+/// cible courante est conservée tant qu'elle est vivante et à portée (comme
+/// `NearestAttackableTargetGoal.canContinueToUse`), sinon la plus proche est
+/// choisie. Le tick d'un mob ne voit pas les autres entités : cette passe est
+/// appelée par `app::mobs::update_mobs` avant la boucle, comme
+/// [`assign_evoker_context`].
+pub fn assign_iron_golem_targets(mobs: &mut [Mob]) {
+    let snapshot: Vec<(MobKind, Vector3<f32>, f32, f32, Vector3<f32>, bool, bool)> = mobs
+        .iter()
+        .map(|m| {
+            (
+                m.kind,
+                m.position,
+                m.width(),
+                m.eye_position().y - m.position.y,
+                m.velocity,
+                m.on_ground,
+                m.is_alive(),
+            )
+        })
+        .collect();
+    for (i, mob) in mobs.iter_mut().enumerate() {
+        if mob.kind != MobKind::IronGolem {
+            continue;
+        }
+        if !mob.is_alive() || mob.ai.anger_ticks > 0 {
+            mob.ai.iron_golem_target = None;
+            continue;
+        }
+        let in_range = |pos: Vector3<f32>| {
+            (pos.x - mob.position.x).abs() <= crate::entity::mob::IRON_GOLEM_TARGET_RANGE
+                && (pos.z - mob.position.z).abs() <= crate::entity::mob::IRON_GOLEM_TARGET_RANGE
+                && (pos.y - mob.position.y).abs() <= crate::entity::mob::IRON_GOLEM_TARGET_RANGE_Y
+        };
+        let keep = mob.ai.iron_golem_target.and_then(|current| {
+            let (kind, pos, ..) = *snapshot.get(current.index)?;
+            (is_enemy_kind(kind) && in_range(pos)).then_some(current.index)
+        });
+        let index = keep.or_else(|| {
+            // `randomInterval` 5 (IronGolem.java:77) : Vanilla re-tire avec une
+            // probabilité 1/5 par tick ; le moteur scanne une fois tous les
+            // 5 ticks (déterministe, écart documenté).
+            if mob.age_ticks.rem_euclid(crate::entity::mob::IRON_GOLEM_TARGET_INTERVAL) != 0 {
+                return None;
+            }
+            let mut best: Option<(usize, f32)> = None;
+            for (j, (kind, pos, ..)) in snapshot.iter().enumerate() {
+                if j == i || !is_enemy_kind(*kind) || !in_range(*pos) {
+                    continue;
+                }
+                let d2 = (*pos - mob.position).magnitude2();
+                if best.map_or(true, |(_, bd)| d2 < bd) {
+                    best = Some((j, d2));
+                }
+            }
+            best.map(|(j, _)| j)
+        });
+        mob.ai.iron_golem_target = index.map(|j| {
+            let (_, pos, width, eye_height, velocity, on_ground, _) = snapshot[j];
+            IronGolemTarget {
+                index: j,
+                position: pos,
+                width,
+                eye_height,
+                velocity,
+                on_ground,
+            }
+        });
+    }
+}
+
+/// Ciblage monstre du **golem de neige** — `NearestAttackableTargetGoal<Mob>`
+/// (`SnowGolem.registerGoals`, l. 57-59) : `Mob.class`, `randomInterval` 10,
+/// `mustSee = true`, `mustReachAnywhere = false`, prédicat
+/// `instanceof Enemy` (tout `MobCategory::Monster` du registre), portée
+/// `FOLLOW_RANGE` 16 et zone de recherche gonflée de `(16, 4, 16)` (comme
+/// `assign_iron_golem_targets`). Le golem de neige ne cible **pas** le joueur
+/// (écart du modèle mono-joueur : la cible est un autre mob, index dans la
+/// slice `mobs` ; la boule de neige produite hérite de `owner_index` pour
+/// pouvoir toucher les mobs dans `entity::projectile`).
+///
+/// Conserve la cible courante tant qu'elle est vivante, dans la boîte et
+/// visible (`hasLineOfSight`), sinon choisit la plus proche au scan suivant
+/// (tous les 10 ticks, approximation déterministe du `randomInterval`).
+pub fn assign_snow_golem_targets(mobs: &mut [Mob], world: &crate::world::world::World) {
+    let snapshot: Vec<(
+        MobKind,
+        Vector3<f32>,
+        f32,
+        f32,
+        Vector3<f32>,
+        bool,
+        bool,
+    )> = mobs
+        .iter()
+        .map(|m| {
+            (
+                m.kind,
+                m.position,
+                m.width(),
+                m.eye_position().y - m.position.y,
+                m.velocity,
+                m.on_ground,
+                m.is_alive(),
+            )
+        })
+        .collect();
+    for (i, mob) in mobs.iter_mut().enumerate() {
+        if mob.kind != MobKind::SnowGolem {
+            continue;
+        }
+        mob.ai.self_index = Some(i);
+        if !mob.is_alive() {
+            mob.ai.snow_golem_target = None;
+            continue;
+        }
+        let range = crate::entity::mob::SNOW_GOLEM_TARGET_RANGE;
+        let in_box = |pos: Vector3<f32>| {
+            (pos.x - mob.position.x).abs() <= range
+                && (pos.z - mob.position.z).abs() <= range
+                && (pos.y - mob.position.y).abs()
+                    <= crate::entity::mob::SNOW_GOLEM_TARGET_RANGE_Y
+        };
+        let visible = |j: usize| {
+            let (_, pos, _, eye_height, ..) = snapshot[j];
+            crate::entity::ai::behaviors::has_line_of_sight(
+                world,
+                mob.eye_position(),
+                Vector3::new(pos.x, pos.y + eye_height, pos.z),
+            )
+        };
+        let keep = mob.ai.snow_golem_target.and_then(|current| {
+            let (kind, pos, ..) = *snapshot.get(current.index)?;
+            (current.index != i
+                && crate::entity::mob::is_enemy_instance(kind)
+                && snapshot[current.index].6
+                && in_box(pos)
+                && visible(current.index))
+            .then_some(current.index)
+        });
+        let index = keep.or_else(|| {
+            if mob
+                .age_ticks
+                .rem_euclid(crate::entity::mob::SNOW_GOLEM_TARGET_INTERVAL)
+                != 0
+            {
+                return None;
+            }
+            let mut best: Option<(usize, f32)> = None;
+            for (j, (kind, pos, ..)) in snapshot.iter().enumerate() {
+                if j == i
+                    || !snapshot[j].6
+                    || !crate::entity::mob::is_enemy_instance(*kind)
+                    || !in_box(*pos)
+                    || !visible(j)
+                {
+                    continue;
+                }
+                let d2 = (*pos - mob.position).magnitude2();
+                if best.map_or(true, |(_, bd)| d2 < bd) {
+                    best = Some((j, d2));
+                }
+            }
+            best.map(|(j, _)| j)
+        });
+        mob.ai.snow_golem_target = index.map(|j| {
+            let (_, pos, width, eye_height, velocity, on_ground, _) = snapshot[j];
+            IronGolemTarget {
+                index: j,
+                position: pos,
+                width,
+                eye_height,
+                velocity,
+                on_ground,
+            }
+        });
+    }
+}
+
+/// Remplit le contexte des piglins avant les ticks : le Brain Vanilla voit
+/// les autres entités par ses senseurs, pas le tick d'un mob du moteur.
+/// Portée de `PiglinSpecificSensor` (PiglinSpecificSensor.java:34-104) :
+///   - `NEAREST_VISIBLE_HUNTABLE_HOGLIN` : hoglin adulte vivant, visible,
+///     à ≤ `FOLLOW_RANGE` 16 (l. 55-59, 95) ;
+///   - `NEAREST_VISIBLE_BABY_HOGLIN` (l. 53-54, 96) ;
+///   - `NEAREST_VISIBLE_ZOMBIFIED` (l. 78-79, 97) ;
+///   - `NEAREST_VISIBLE_ADULT_PIGLINS`/`VISIBLE_ADULT_PIGLIN_COUNT` (piglins
+///     et brutes adultes, l. 61-68, 101-102) et `NEARBY_ADULT_PIGLINS`
+///     (sans ligne de vue, l. 86-92, 100) ;
+///   - `VISIBLE_ADULT_HOGLIN_COUNT` (l. 54-56, 103).
+///
+/// Met aussi à jour la cible de chasse courante (`RememberIfHoglinWasKilled`
+/// quand elle meurt) et le lien de monture (`Ravager.updateControlFlags`).
+pub fn assign_piglin_context(mobs: &mut [Mob], world: &crate::world::world::World) {
+    #[derive(Clone, Copy)]
+    struct Snap {
+        kind: MobKind,
+        position: Vector3<f32>,
+        width: f32,
+        height: f32,
+        velocity: Vector3<f32>,
+        on_ground: bool,
+        baby: bool,
+        alive: bool,
+        panicked: bool,
+        cannot_be_hunted: bool,
+    }
+    let snapshot: Vec<Snap> = mobs
+        .iter()
+        .map(|m| Snap {
+            kind: m.kind,
+            position: m.position,
+            width: m.width(),
+            height: m.height(),
+            velocity: m.velocity,
+            on_ground: m.on_ground,
+            baby: m.baby,
+            alive: m.is_alive(),
+            panicked: m.ai.panic_ticks > 0,
+            cannot_be_hunted: m.hoglin.as_ref().is_some_and(|h| h.cannot_be_hunted),
+        })
+        .collect();
+    let range = follow_range(MobKind::Piglin);
+    let range_sq = range * range;
+    let visible = |from: Vector3<f32>, j: usize| -> bool {
+        let s = snapshot[j];
+        if !s.alive {
+            return false;
+        }
+        let d = s.position - from;
+        if d.magnitude2() > range_sq {
+            return false;
+        }
+        let eye = Vector3::new(
+            s.position.x,
+            s.position.y + s.height * 0.85,
+            s.position.z,
+        );
+        behaviors::has_line_of_sight(
+            world,
+            Vector3::new(
+                from.x,
+                from.y + crate::entity::mob::PIGLIN_EYE_HEIGHT,
+                from.z,
+            ),
+            eye,
+        )
+    };
+    for i in 0..mobs.len() {
+        let mob = &mobs[i];
+        if mob.kind != MobKind::Piglin {
+            continue;
+        }
+        let pos = mob.position;
+        let mut nearest_hoglin: Option<(usize, f32)> = None;
+        let mut nearest_baby_hoglin: Option<(usize, f32)> = None;
+        let mut nearest_zombified: Option<(usize, f32)> = None;
+        let mut visible_adults: Vec<usize> = Vec::new();
+        let mut nearby_adults: Vec<usize> = Vec::new();
+        let mut adult_hoglin_count = 0;
+        for j in 0..snapshot.len() {
+            if i == j || !snapshot[j].alive {
+                continue;
+            }
+            let s = snapshot[j];
+            let d2 = (s.position - pos).magnitude2();
+            if is_zombified_kind(s.kind) && visible(pos, j) {
+                if nearest_zombified.map_or(true, |(_, bd)| d2 < bd) {
+                    nearest_zombified = Some((j, d2));
+                }
+            }
+            if s.kind == MobKind::Hoglin {
+                if s.baby {
+                    if visible(pos, j) && nearest_baby_hoglin.map_or(true, |(_, bd)| d2 < bd) {
+                        nearest_baby_hoglin = Some((j, d2));
+                    }
+                } else if visible(pos, j) {
+                    adult_hoglin_count += 1;
+                    if !s.cannot_be_hunted && nearest_hoglin.map_or(true, |(_, bd)| d2 < bd) {
+                        nearest_hoglin = Some((j, d2));
+                    }
+                }
+            }
+            if matches!(s.kind, MobKind::Piglin | MobKind::PiglinBrute) && !s.baby {
+                let near = (s.position - pos).magnitude2() <= range_sq;
+                if near {
+                    nearby_adults.push(j);
+                }
+                if visible(pos, j) {
+                    visible_adults.push(j);
+                }
+            }
+        }
+        let target = |j: usize| -> crate::entity::mob::PiglinTarget {
+            let s = snapshot[j];
+            crate::entity::mob::PiglinTarget {
+                index: j,
+                position: s.position,
+                width: s.width,
+                velocity: s.velocity,
+                on_ground: s.on_ground,
+            }
+        };
+        let mob = &mut mobs[i];
+        mob.ai.piglin_nearest_huntable_hoglin = nearest_hoglin.map(|(j, _)| target(j));
+        mob.ai.piglin_nearest_baby_hoglin = nearest_baby_hoglin.map(|(j, _)| target(j));
+        mob.ai.piglin_nearest_zombified = nearest_zombified.map(|(j, _)| target(j));
+        mob.ai.piglin_visible_adult_piglin_count = visible_adults.len() as i32;
+        mob.ai.piglin_visible_adult_piglins = visible_adults;
+        mob.ai.piglin_nearby_adult_piglins = nearby_adults;
+        mob.ai.piglin_visible_adult_hoglin_count = adult_hoglin_count;
+        // Cible de chasse courante : rafraîchie même hors ligne de vue
+        // (`ANGRY_AT` persiste) ; sa mort pose `HUNTED_RECENTLY`.
+        if let Some(current) = mob.ai.piglin_hunt_target {
+            let j = current.index;
+            if snapshot.get(j).is_some_and(|s| s.alive && s.kind == MobKind::Hoglin) {
+                mob.ai.piglin_hunt_target = Some(target(j));
+            } else {
+                mob.ai.piglin_hunt_target = None;
+                mob.ai.piglin_hunt_killed = true;
+            }
+        }
+        // Cible de fuite : met à jour sa position, ou la retire si morte /
+        // remplacée (`wantsToStopFleeing`).
+        if let Some(current) = mob.ai.piglin_avoid_target {
+            let j = current.index;
+            if snapshot
+                .get(j)
+                .is_some_and(|s| s.alive && is_zombified_kind(s.kind))
+            {
+                mob.ai.piglin_avoid_target = Some(target(j));
+            } else {
+                mob.ai.piglin_avoid_target = None;
+                mob.ai.piglin_avoid_ticks = 0;
+            }
+        }
+        // Monture de bébé : la cible doit rester un bébé hoglin vivant.
+        if let Some(current) = mob.ai.piglin_ride_target {
+            let j = current.index;
+            if snapshot
+                .get(j)
+                .is_some_and(|s| {
+                    s.alive && s.kind == MobKind::Hoglin && s.baby && !s.panicked
+                })
+            {
+                mob.ai.piglin_ride_target = Some(target(j));
+            } else {
+                mob.ai.piglin_ride_target = None;
+                mob.ai.piglin_ride_ticks = 0;
+                if mob.ai.riding == Some(j) {
+                    mob.stop_riding();
+                }
+            }
+        }
+    }
+    // `Ravager.updateControlFlags` : premier passager (index) et catégorie.
+    for mob in mobs.iter_mut() {
+        if mob.kind == MobKind::Ravager {
+            mob.ai.ravager_rider = None;
+            mob.ai.ravager_rider_is_raider = false;
+        }
+    }
+    for i in 0..mobs.len() {
+        let Some(v) = mobs[i].ai.riding else { continue };
+        if v >= mobs.len() || v == i || !mobs[v].is_alive() {
+            mobs[i].stop_riding();
+            continue;
+        }
+        // `DismountOrSkipMounting`/`wantsToStopRiding` : un bébé piglin
+        // descend si sa monture a été blessée récemment (`HURT_BY` 100 ticks)
+        // ou n'est plus un bébé (la cible est validée plus haut).
+        if mobs[i].kind == MobKind::Piglin
+            && mobs[v].ai.panic_ticks > 0
+            && mobs[i].ai.riding.is_some()
+        {
+            mobs[i].stop_riding();
+            continue;
+        }
+        if mobs[v].kind == MobKind::Ravager && mobs[v].ai.ravager_rider.is_none() {
+            mobs[v].ai.ravager_rider = Some(i);
+            mobs[v].ai.ravager_rider_is_raider = is_raider_kind(mobs[i].kind);
+        }
+    }
+}
+/// Contexte inter-entités des **Brains de combat** (1.20.1) avant les ticks :
+/// remplace les senseurs (`NearestLivingEntitySensor`, `PlayerSensor`,
+/// `HoglinSpecificSensor`, `PiglinBruteSpecificSensor`) que le tick d'un mob
+/// ne peut pas exécuter (il ne voit pas les autres entités).
+///
+/// Traite :
+///   - `Zoglin` : `NEAREST_VISIBLE_LIVING_ENTITIES` filtré par `isTargetable`
+///     (vivant attaquable hors Zoglin/Creeper/Ghast, ≤ 16 blocs, ligne de vue
+///     œil → œil) et rafraîchissement de `ATTACK_TARGET` ;
+///   - `Hoglin` : `HoglinSpecificSensor` (`NEAREST_VISIBLE_ADULT_PIGLIN`,
+///     `VISIBLE_ADULT_PIGLIN_COUNT`, `VISIBLE_ADULT_HOGLINS`,
+///     `VISIBLE_ADULT_HOGLIN_COUNT`, `NEAREST_VISIBLE_ADULT`,
+///     `NEAREST_REPELLENT` toutes les 20 ticks) et ripostes/retraites
+///     différées ;
+///   - `PiglinBrute` : `NEAREST_VISIBLE_NEMESIS` (Wither squelette / Wither),
+///     paire visible ≤ 8 (`InteractWith`), riposte `ANGRY_AT` différée ;
+///   - diffusions (`BrainBroadcast`) émises au tick précédent :
+///     `HoglinAi.broadcastAttackTarget`/`broadcastRetreat` et
+///     `PiglinAi.broadcastAngerTarget`.
+///
+/// Les cibles « joueur » restent des booléens + timers dans les états (le
+/// joueur n'est pas dans `mobs`) ; `tick_ctx` lit `Option<&PlayerPhysics>`.
+/// Écart documenté : la visibilité filtre par sphère de rayon 16 autour des
+/// positions (approximation de l'AABB gonflée de `NearestLivingEntitySensor`)
+/// et la résistance au recul des victimes mobs vaut 0.
+pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::World) {
+    use crate::entity::mob::{
+        BRAIN_SENSOR_RANGE, HOGLIN_RETREAT_MIN, HOGLIN_RETREAT_SAMPLE,
+        PIGLIN_BRUTE_ANGER_DURATION,
+    };
+
+    #[derive(Clone, Copy)]
+    struct Snap {
+        kind: MobKind,
+        position: Vector3<f32>,
+        width: f32,
+        eye_height: f32,
+        eye: Vector3<f32>,
+        velocity: Vector3<f32>,
+        on_ground: bool,
+        baby: bool,
+        alive: bool,
+    }
+    let snapshot: Vec<Snap> = mobs
+        .iter()
+        .map(|m| {
+            let eye = m.eye_position();
+            Snap {
+                kind: m.kind,
+                position: m.position,
+                width: m.width(),
+                eye_height: eye.y - m.position.y,
+                eye,
+                velocity: m.velocity,
+                on_ground: m.on_ground,
+                baby: m.baby,
+                alive: m.is_alive(),
+            }
+        })
+        .collect();
+    let target_of = |j: usize| -> BrainTarget {
+        let s = snapshot[j];
+        BrainTarget {
+            index: j,
+            kind: s.kind,
+            position: s.position,
+            width: s.width,
+            eye_height: s.eye_height,
+            velocity: s.velocity,
+            on_ground: s.on_ground,
+            baby: s.baby,
+        }
+    };
+    // `Sensor.isEntityTargetable` (non-combat, portée 16) : vivant, ≤ 16
+    // blocs, ligne de vue œil du mob → œil de la cible.
+    let visible_between = |i: usize, j: usize| -> bool {
+        if i == j || !snapshot[j].alive {
+            return false;
+        }
+        let d = snapshot[j].position - snapshot[i].position;
+        if d.magnitude2() > BRAIN_SENSOR_RANGE * BRAIN_SENSOR_RANGE {
+            return false;
+        }
+        behaviors::has_line_of_sight(world, snapshot[i].eye, snapshot[j].eye)
+    };
+
+    // ── Diffusions émises au tick précédent ────────────────────────────────
+    let mut broadcasts = Vec::new();
+    for i in 0..mobs.len() {
+        if !mobs[i].ai.brain_broadcasts.is_empty() {
+            for b in mobs[i].ai.brain_broadcasts.drain(..) {
+                broadcasts.push((i, b));
+            }
+        }
+    }
+    for (source, broadcast) in broadcasts {
+        match broadcast {
+            BrainBroadcast::HoglinAttackPlayer { position }
+            | BrainBroadcast::HoglinAttackMob { position, .. } => {
+                let target_mob = match broadcast {
+                    BrainBroadcast::HoglinAttackMob { index, .. } => {
+                        if index < snapshot.len() && snapshot[index].alive {
+                            Some(index)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let is_player = matches!(broadcast, BrainBroadcast::HoglinAttackPlayer { .. });
+                for j in 0..mobs.len() {
+                    if j == source
+                        || snapshot[j].kind != MobKind::Hoglin
+                        || snapshot[j].baby
+                        || !snapshot[j].alive
+                    {
+                        continue;
+                    }
+                    if !visible_between(source, j) {
+                        continue;
+                    }
+                    let new_d2 = (position - snapshot[j].position).magnitude2();
+                    let current_d2 = {
+                        let Some(hs) = mobs[j].hoglin.as_ref() else {
+                            continue;
+                        };
+                        if hs.pacified_ticks > 0 {
+                            continue;
+                        }
+                        hs.target_mob
+                            .map(|t| (t.position - snapshot[j].position).magnitude2())
+                            .or_else(|| {
+                                if hs.target_player {
+                                    Some(new_d2)
+                                } else {
+                                    None
+                                }
+                            })
+                    };
+                    if current_d2.map_or(true, |c| new_d2 <= c) {
+                        if let Some(hs) = mobs[j].hoglin.as_mut() {
+                            if is_player {
+                                hs.target_player = true;
+                                hs.target_mob = None;
+                            } else if let Some(idx) = target_mob {
+                                hs.target_mob = Some(target_of(idx));
+                                hs.target_player = false;
+                            }
+                            hs.unreachable_ticks = 0;
+                        }
+                    }
+                }
+            }
+            BrainBroadcast::HoglinRetreatMob { index, position } => {
+                if index >= snapshot.len() || !snapshot[index].alive {
+                    continue;
+                }
+                for j in 0..mobs.len() {
+                    if j == source
+                        || snapshot[j].kind != MobKind::Hoglin
+                        || snapshot[j].baby
+                        || !snapshot[j].alive
+                    {
+                        continue;
+                    }
+                    if !visible_between(source, j) {
+                        continue;
+                    }
+                    let recv_pos = snapshot[j].position;
+                    let mut chosen_index = index;
+                    let mut chosen_d2 = (position - recv_pos).magnitude2();
+                    if let Some(hs) = mobs[j].hoglin.as_ref() {
+                        if let Some(t) = hs.avoid_mob {
+                            let d2 = (t.position - recv_pos).magnitude2();
+                            if d2 < chosen_d2 {
+                                chosen_d2 = d2;
+                                chosen_index = t.index;
+                            }
+                        }
+                        if let Some(t) = hs.target_mob {
+                            let d2 = (t.position - recv_pos).magnitude2();
+                            if d2 < chosen_d2 {
+                                chosen_index = t.index;
+                            }
+                        }
+                    }
+                    let mut rng = mobs[j].rng;
+                    let ticks = HOGLIN_RETREAT_MIN
+                        + crate::entity::rand_int(&mut rng, HOGLIN_RETREAT_SAMPLE) as i32;
+                    mobs[j].rng = rng;
+                    mobs[j].ai.walk_target = None;
+                    mobs[j].ai.nav.stop();
+                    if let Some(hs) = mobs[j].hoglin.as_mut() {
+                        hs.avoid_mob = (chosen_index < snapshot.len())
+                            .then(|| target_of(chosen_index));
+                        hs.avoid_player = false;
+                        hs.avoid_ticks = ticks;
+                        hs.target_mob = None;
+                        hs.target_player = false;
+                        hs.unreachable_ticks = 0;
+                        hs.walk_mult = 0.0;
+                    }
+                }
+            }
+            BrainBroadcast::PiglinAngerPlayer { position }
+            | BrainBroadcast::PiglinAngerMob { position, .. } => {
+                let is_player = matches!(broadcast, BrainBroadcast::PiglinAngerPlayer { .. });
+                let target_index = match broadcast {
+                    BrainBroadcast::PiglinAngerMob { index, .. }
+                        if index < snapshot.len() && snapshot[index].alive =>
+                    {
+                        Some(index)
+                    }
+                    BrainBroadcast::PiglinAngerMob { .. } => None,
+                    _ => None,
+                };
+                for j in 0..mobs.len() {
+                    if j == source || !snapshot[j].alive || snapshot[j].baby {
+                        continue;
+                    }
+                    let kind = snapshot[j].kind;
+                    if !matches!(kind, MobKind::Piglin | MobKind::PiglinBrute) {
+                        continue;
+                    }
+                    if (snapshot[j].position - snapshot[source].position).magnitude2()
+                        > BRAIN_SENSOR_RANGE * BRAIN_SENSOR_RANGE
+                    {
+                        continue;
+                    }
+                    let new_d2 = (position - snapshot[j].position).magnitude2();
+                    if kind == MobKind::Piglin {
+                        if !is_player {
+                            // Cible mob : seul le hoglin est modélisé pour un
+                            // piglin (chasse) ; un hoglin ne peut être ciblé
+                            // que par un piglin qui peut chasser.
+                            let Some(idx) = target_index else { continue };
+                            if snapshot[idx].kind != MobKind::Hoglin
+                                || snapshot[idx].baby
+                                || mobs[j].ai.piglin_cannot_hunt
+                                || mobs[idx].hoglin.as_ref().is_some_and(|h| h.cannot_be_hunted)
+                            {
+                                continue;
+                            }
+                            let current_d2 = if mobs[j].ai.piglin_angry {
+                                Some(0.0)
+                            } else {
+                                mobs[j]
+                                    .ai
+                                    .piglin_hunt_target
+                                    .map(|t| (t.position - snapshot[j].position).magnitude2())
+                            };
+                            if current_d2.map_or(true, |c| new_d2 <= c) {
+                                let s = snapshot[idx];
+                                mobs[j].ai.piglin_hunt_target =
+                                    Some(crate::entity::mob::PiglinTarget {
+                                        index: idx,
+                                        position: s.position,
+                                        width: s.width,
+                                        velocity: s.velocity,
+                                        on_ground: s.on_ground,
+                                    });
+                                mobs[j].ai.piglin_angry = false;
+                            }
+                        } else {
+                            let current_d2 = if mobs[j].ai.piglin_angry {
+                                Some(new_d2)
+                            } else {
+                                mobs[j]
+                                    .ai
+                                    .piglin_hunt_target
+                                    .map(|t| (t.position - snapshot[j].position).magnitude2())
+                            };
+                            if current_d2.map_or(true, |c| new_d2 <= c) {
+                                mobs[j].ai.piglin_angry = true;
+                                mobs[j].ai.anger_ticks = crate::entity::mob::PIGLIN_ANGER_DURATION;
+                                mobs[j].ai.piglin_hunt_target = None;
+                            }
+                        }
+                    } else if let Some(st) = mobs[j].piglin_brute.as_mut() {
+                        if !is_player {
+                            let Some(idx) = target_index else { continue };
+                            // `canHunt()` est faux pour un PiglinBrute : un
+                            // hoglin ne lui est pas attribué par la diffusion.
+                            if snapshot[idx].kind == MobKind::Hoglin {
+                                continue;
+                            }
+                            let current_d2 = if st.angry_player_ticks > 0 {
+                                Some(0.0)
+                            } else {
+                                st.angry_mob
+                                    .map(|t| (t.position - snapshot[j].position).magnitude2())
+                            };
+                            if current_d2.map_or(true, |c| new_d2 <= c) {
+                                st.angry_mob = Some(target_of(idx));
+                                st.angry_mob_ticks = PIGLIN_BRUTE_ANGER_DURATION;
+                                st.angry_player_ticks = 0;
+                            }
+                        } else {
+                            let current_d2 = if st.angry_player_ticks > 0 {
+                                Some(new_d2)
+                            } else {
+                                st.angry_mob
+                                    .map(|t| (t.position - snapshot[j].position).magnitude2())
+                            };
+                            if current_d2.map_or(true, |c| new_d2 <= c) {
+                                st.angry_player_ticks = PIGLIN_BRUTE_ANGER_DURATION;
+                                st.angry_mob = None;
+                                st.angry_mob_ticks = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Senseurs et cibles par mob ─────────────────────────────────────────
+    for i in 0..mobs.len() {
+        match snapshot[i].kind {
+            MobKind::Zoglin => {
+                let Some(mut st) = mobs[i].zoglin.take() else {
+                    continue;
+                };
+                // Riposte sur blessure par un mob (`Zoglin.hurt`).
+                if let Some(att) = st.pending_retaliate_mob.take() {
+                    if att < snapshot.len() && snapshot[att].alive {
+                        let current_d2 = st
+                            .target_mob
+                            .map(|t| (t.position - snapshot[i].position).magnitude2());
+                        let new_d2 =
+                            (snapshot[att].position - snapshot[i].position).magnitude2();
+                        if current_d2.map_or(true, |c| new_d2 <= c + 16.0) {
+                            st.target_mob = Some(target_of(att));
+                            st.target_mob_ticks =
+                                crate::entity::mob::ZOGLIN_ATTACK_TARGET_EXPIRY;
+                            st.target_player = false;
+                            st.target_player_ticks = 0;
+                            st.unreachable_ticks = 0;
+                        }
+                    }
+                }
+                if let Some(t) = st.target_mob {
+                    let valid = t.index < snapshot.len()
+                        && snapshot[t.index].alive
+                        && !matches!(
+                            snapshot[t.index].kind,
+                            MobKind::Zoglin | MobKind::Creeper
+                        );
+                    if valid {
+                        st.target_mob = Some(target_of(t.index));
+                    } else {
+                        st.target_mob = None;
+                        st.target_mob_ticks = 0;
+                    }
+                }
+                // `NEAREST_VISIBLE_LIVING_ENTITIES.findClosest(isTargetable)`.
+                let mut nearest: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i || !snapshot[j].alive {
+                        continue;
+                    }
+                    if matches!(
+                        snapshot[j].kind,
+                        MobKind::Zoglin | MobKind::Creeper | MobKind::Ghast
+                    ) {
+                        continue;
+                    }
+                    if !visible_between(i, j) {
+                        continue;
+                    }
+                    let d2 = (snapshot[j].position - snapshot[i].position).magnitude2();
+                    if nearest.map_or(true, |(_, bd)| d2 < bd) {
+                        nearest = Some((j, d2));
+                    }
+                }
+                st.nearest_target = nearest.map(|(j, _)| target_of(j));
+                mobs[i].zoglin = Some(st);
+            }
+            MobKind::Hoglin => {
+                let Some(mut st) = mobs[i].hoglin.take() else {
+                    continue;
+                };
+                // `HoglinSpecificSensor` : `NEAREST_REPELLENT` toutes les 20
+                // ticks (`Sensor.DEFAULT_SCAN_RATE`).
+                if st.repellent_scan <= 0 {
+                    st.repellent = crate::entity::mob::find_nearest_hoglin_repellent(
+                        world,
+                        snapshot[i].position,
+                    );
+                    st.repellent_scan = 20;
+                } else {
+                    st.repellent_scan -= 1;
+                }
+                // Bébé blessé par un mob : retraite immédiate.
+                if let Some(att) = st.pending_retreat_mob.take() {
+                    if snapshot.get(att).is_some_and(|s| s.alive) {
+                        let mut rng = mobs[i].rng;
+                        let ticks = HOGLIN_RETREAT_MIN
+                            + crate::entity::rand_int(&mut rng, HOGLIN_RETREAT_SAMPLE) as i32;
+                        mobs[i].rng = rng;
+                        st.avoid_mob = Some(target_of(att));
+                        st.avoid_player = false;
+                        st.avoid_ticks = ticks;
+                        st.target_mob = None;
+                        st.target_player = false;
+                        st.unreachable_ticks = 0;
+                        st.walk_mult = 0.0;
+                        mobs[i].ai.walk_target = None;
+                        mobs[i].ai.nav.stop();
+                    }
+                }
+                // Adulte blessé par un mob : `maybeRetaliate`.
+                if let Some(att) = st.pending_retaliate_mob.take() {
+                    if let Some(s) = snapshot.get(att).filter(|s| s.alive) {
+                        let has_avoid = st.avoid_mob.is_some() || st.avoid_player;
+                        let skip_avoid_piglin = has_avoid && s.kind == MobKind::Piglin;
+                        if !skip_avoid_piglin
+                            && !matches!(s.kind, MobKind::Hoglin | MobKind::Ghast)
+                            && visible_between(i, att)
+                        {
+                            let new_d2 = (s.position - snapshot[i].position).magnitude2();
+                            let current_d2 = st
+                                .target_mob
+                                .map(|t| (t.position - snapshot[i].position).magnitude2());
+                            if current_d2.map_or(true, |c| new_d2 <= c + 16.0) {
+                                st.target_mob = Some(target_of(att));
+                                st.target_player = false;
+                                st.unreachable_ticks = 0;
+                                mobs[i].ai.brain_broadcasts.push(
+                                    BrainBroadcast::HoglinAttackMob {
+                                        index: att,
+                                        position: s.position,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                // `HoglinSpecificSensor` : piglins/hoglins adultes visibles.
+                let mut adult_piglins = 0;
+                let mut nearest_piglin: Option<(usize, f32)> = None;
+                let mut adult_hoglins = 0;
+                let mut visible_hoglins = Vec::new();
+                let mut nearest_adult_hoglin: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i || !snapshot[j].alive || snapshot[j].baby {
+                        continue;
+                    }
+                    if !visible_between(i, j) {
+                        continue;
+                    }
+                    let d2 = (snapshot[j].position - snapshot[i].position).magnitude2();
+                    match snapshot[j].kind {
+                        MobKind::Piglin => {
+                            adult_piglins += 1;
+                            if nearest_piglin.map_or(true, |(_, bd)| d2 < bd) {
+                                nearest_piglin = Some((j, d2));
+                            }
+                        }
+                        MobKind::Hoglin => {
+                            adult_hoglins += 1;
+                            visible_hoglins.push(j);
+                            if nearest_adult_hoglin.map_or(true, |(_, bd)| d2 < bd) {
+                                nearest_adult_hoglin = Some((j, d2));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                st.visible_adult_piglin_count = adult_piglins;
+                st.visible_adult_hoglin_count = adult_hoglins;
+                st.nearest_visible_adult_piglin = nearest_piglin.map(|(j, _)| target_of(j));
+                st.visible_adult_hoglins = visible_hoglins;
+                st.nearest_visible_adult = nearest_adult_hoglin.map(|(j, _)| target_of(j));
+                // Rafraîchit les cibles mobs existantes.
+                if let Some(t) = st.target_mob {
+                    if t.index < snapshot.len()
+                        && snapshot[t.index].alive
+                        && snapshot[t.index].kind != MobKind::Ghast
+                    {
+                        st.target_mob = Some(target_of(t.index));
+                    } else {
+                        st.target_mob = None;
+                        st.unreachable_ticks = 0;
+                    }
+                }
+                if let Some(t) = st.avoid_mob {
+                    if t.index < snapshot.len() && snapshot[t.index].alive {
+                        st.avoid_mob = Some(target_of(t.index));
+                    } else {
+                        st.avoid_mob = None;
+                        st.avoid_ticks = 0;
+                        st.avoid_player = false;
+                    }
+                }
+                mobs[i].hoglin = Some(st);
+            }
+            MobKind::PiglinBrute => {
+                let Some(mut st) = mobs[i].piglin_brute.take() else {
+                    continue;
+                };
+                // `wasHurtBy` → `maybeRetaliate` (mob) : les AbstractPiglin
+                // sont ignorés (`!(entity instanceof AbstractPiglin)`).
+                if let Some(att) = st.pending_anger_mob.take() {
+                    if let Some(s) = snapshot.get(att).filter(|s| s.alive) {
+                        if !matches!(s.kind, MobKind::Piglin | MobKind::PiglinBrute | MobKind::Ghast)
+                        {
+                            let d2 = (s.position - snapshot[i].position).magnitude2();
+                            if d2 <= BRAIN_SENSOR_RANGE * BRAIN_SENSOR_RANGE {
+                                st.angry_mob = Some(target_of(att));
+                                st.angry_mob_ticks =
+                                    crate::entity::mob::PIGLIN_BRUTE_ANGER_DURATION;
+                                st.angry_player_ticks = 0;
+                                mobs[i].ai.brain_broadcasts.push(
+                                    BrainBroadcast::PiglinAngerMob {
+                                        index: att,
+                                        position: s.position,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = st.target_mob {
+                    if t.index < snapshot.len() && snapshot[t.index].alive {
+                        st.target_mob = Some(target_of(t.index));
+                    } else {
+                        st.target_mob = None;
+                        st.unreachable_ticks = 0;
+                    }
+                }
+                if let Some(t) = st.angry_mob {
+                    if t.index < snapshot.len()
+                        && snapshot[t.index].alive
+                        && snapshot[t.index].kind != MobKind::Ghast
+                    {
+                        st.angry_mob = Some(target_of(t.index));
+                    } else {
+                        st.angry_mob = None;
+                        st.angry_mob_ticks = 0;
+                    }
+                }
+                // `PiglinBruteSpecificSensor` + `InteractWith`.
+                let mut nemesis: Option<(usize, f32)> = None;
+                let mut peer: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i || !snapshot[j].alive {
+                        continue;
+                    }
+                    let kind = snapshot[j].kind;
+                    if matches!(kind, MobKind::Wither | MobKind::WitherSkeleton)
+                        && visible_between(i, j)
+                    {
+                        let d2 = (snapshot[j].position - snapshot[i].position).magnitude2();
+                        if nemesis.map_or(true, |(_, bd)| d2 < bd) {
+                            nemesis = Some((j, d2));
+                        }
+                    }
+                    if matches!(kind, MobKind::Piglin | MobKind::PiglinBrute)
+                        && !snapshot[j].baby
+                        && visible_between(i, j)
+                    {
+                        let d2 = (snapshot[j].position - snapshot[i].position).magnitude2();
+                        if d2 <= 8.0 * 8.0 && peer.map_or(true, |(_, bd)| d2 < bd) {
+                            peer = Some((j, d2));
+                        }
+                    }
+                }
+                st.nemesis = nemesis.map(|(j, _)| target_of(j));
+                st.interact_peer = peer.map(|(j, _)| target_of(j));
+                mobs[i].piglin_brute = Some(st);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Remplit `ai.parent_pos` (`FollowParentGoal`, `FollowParentGoal.java:332`) :
+/// pour chaque bébé, l'adulte **de même espèce** le plus proche dans la boîte
+/// 8×4×8 (`canUse`, l. 336), retenu si la distance² > 9 (« ne pas suivre si
+/// plus proche que 3 blocs », l. 352). Le suivi s'arrête au-delà de 16 blocs
+/// (`canContinueToUse` : d² < 256, l. 368).
+///
+/// Même schéma que `breeding::assign_mates` : à appeler avant les ticks des
+/// mobs. Non branché dans `app/mobs.rs` par cette étape (hors périmètre) ; les
+/// tests l'exercent directement.
+pub fn assign_parents(mobs: &mut [Mob]) {
+    let snapshot: Vec<(MobKind, Vector3<f32>, bool)> =
+        mobs.iter().map(|m| (m.kind, m.position, m.baby)).collect();
+    for (i, mob) in mobs.iter_mut().enumerate() {
+        if !mob.baby {
+            mob.ai.parent_pos = None;
+            continue;
+        }
+        let mut best: Option<(f32, Vector3<f32>)> = None;
+        for (j, (kind, pos, baby)) in snapshot.iter().enumerate() {
+            if i == j || *baby || *kind != mob.kind {
+                continue;
+            }
+            let d = *pos - mob.position;
+            if d.x.abs() > 8.0 || d.y.abs() > 4.0 || d.z.abs() > 8.0 {
+                continue;
+            }
+            let d2 = d.magnitude2();
+            if d2 < 9.0 {
+                continue;
+            }
+            if best.map_or(true, |(bd, _)| d2 < bd) {
+                best = Some((d2, *pos));
+            }
+        }
+        mob.ai.parent_pos = best.map(|(_, p)| p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn priorities(kind: MobKind) -> Vec<(i32, Goal)> {
+        goals_for(kind)
+            .iter()
+            .map(|s| (s.priority, s.goal))
+            .collect()
+    }
+
+    /// Les 79 mobs ont une table triée par priorité, sans doublon de but.
+    #[test]
+    fn tables_couvrent_les_79_mobs() {
+        for kind in MobKind::ALL {
+            let table = goals_for(kind);
+            assert!(
+                table.windows(2).all(|w| w[0].priority <= w[1].priority),
+                "{kind:?} : table non triée par priorité"
+            );
+            let mut goals: Vec<Goal> = table.iter().map(|s| s.goal).collect();
+            let n = goals.len();
+            goals.dedup();
+            assert_eq!(goals.len(), n, "{kind:?} : but dupliqué");
+        }
+    }
+
+    /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick`
+    /// des buts portés, tels que déclarés par les classes Java.
+    #[test]
+    fn flags_et_requires_every_tick_vanilla() {
+        use crate::entity::ai::{GoalFlags, GoalMeta};
+        let cases: &[(Goal, GoalFlags, bool)] = &[
+            (Goal::Float, GoalFlags::JUMP, true), // FloatGoal.java:12,20
+            (Goal::Stare, GoalFlags::JUMP | GoalFlags::MOVE, false), // EnderMan.java:390
+            (Goal::MeleeAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
+            (Goal::Breed, GoalFlags::MOVE | GoalFlags::LOOK, false),
+            (Goal::Tempt, GoalFlags::MOVE | GoalFlags::LOOK, false),
+            (Goal::Panic, GoalFlags::MOVE, false),
+            (Goal::Avoid, GoalFlags::MOVE, false),
+            (Goal::Swell, GoalFlags::MOVE, true), // SwellGoal.java:21,32
+            (Goal::RangedAttack, GoalFlags::MOVE | GoalFlags::LOOK, true),
+            (
+                Goal::EatBlock,
+                GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
+                false,
+            ),
+            (Goal::Leap, GoalFlags::JUMP | GoalFlags::MOVE, false),
+            (
+                Goal::SlimeJump,
+                GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
+                true,
+            ),
+            (Goal::FollowParent, GoalFlags::NONE, false), // aucun setFlags Java
+            (Goal::Swim, GoalFlags::MOVE, false),
+            (Goal::Wander, GoalFlags::MOVE, false),
+            (Goal::RandomLookAround, GoalFlags::MOVE | GoalFlags::LOOK, true),
+            (Goal::LookAtPlayer, GoalFlags::LOOK, false),
+            (Goal::TakeBlock, GoalFlags::NONE, false), // aucun setFlags Java
+            (Goal::LeaveBlock, GoalFlags::NONE, false), // aucun setFlags Java
+        ];
+        for (goal, flags, every_tick) in cases {
+            assert_eq!(goal.flags(), *flags, "flags de {goal:?}");
+            assert_eq!(
+                goal.requires_update_every_tick(),
+                *every_tick,
+                "requiresUpdateEveryTick de {goal:?}"
+            );
+            assert!(goal.is_interruptable(), "{goal:?} reste interruptible");
+        }
+    }
+
+    /// Ordre d'insertion des tables aligné sur `registerGoals()` pour les
+    /// partages de priorité (Parrot 0/0, PolarBear 1/1).
+    #[test]
+    fn ordre_insertion_des_ex_aequo_vanilla() {
+        let parrot = priorities(MobKind::Parrot);
+        assert_eq!(parrot, vec![(0, Goal::Panic), (0, Goal::Float), (1, Goal::LookAtPlayer)]);
+        let bear = priorities(MobKind::PolarBear);
+        assert_eq!(
+            &bear[..3],
+            &[(0, Goal::Float), (1, Goal::MeleeAttack), (1, Goal::Panic)]
+        );
+    }
+
+    /// Priorités Vanilla ponctuelles (cf. tables.rs pour les citations).
+    #[test]
+    fn priorites_vanilla_par_mob() {
+        // Cow.java:39-52.
+        assert_eq!(
+            priorities(MobKind::Cow),
+            vec![
+                (0, Goal::Float),
+                (1, Goal::Panic),
+                (2, Goal::Breed),
+                (3, Goal::Tempt),
+                (4, Goal::FollowParent),
+                (5, Goal::Wander),
+                (6, Goal::LookAtPlayer),
+                (7, Goal::RandomLookAround),
+            ]
+        );
+        // Zombie.java:96-112 (ZombieAttackGoal 2, WaterAvoidingRandomStroll 7).
+        assert_eq!(
+            priorities(MobKind::Zombie),
+            vec![
+                (2, Goal::MeleeAttack),
+                (7, Goal::Wander),
+                (8, Goal::LookAtPlayer),
+                (8, Goal::RandomLookAround),
+            ]
+        );
+        // Creeper.java:58-71 : SwellGoal priorité 2, MeleeAttackGoal priorité 4.
+        let creeper = priorities(MobKind::Creeper);
+        assert!(creeper.contains(&(2, Goal::Swell)));
+        assert!(creeper.contains(&(4, Goal::MeleeAttack)));
+        // EnderMan.java:93-104 : EndermanFreezeWhenLookedAt priorité 1.
+        let enderman = priorities(MobKind::Enderman);
+        assert!(enderman.contains(&(1, Goal::Stare)));
+        assert!(enderman.contains(&(2, Goal::MeleeAttack)));
+        assert!(enderman.contains(&(10, Goal::LeaveBlock)));
+        assert!(enderman.contains(&(11, Goal::TakeBlock)));
+        // PiglinAi (Brain) projeté : combat/errance/regards.
+        let piglin = priorities(MobKind::Piglin);
+        assert!(piglin.contains(&(1, Goal::MeleeAttack)));
+        assert!(piglin.contains(&(5, Goal::Wander)));
+        // Sheep.java:109-123 : EatBlockGoal priorité 5.
+        assert!(priorities(MobKind::Sheep).contains(&(5, Goal::EatBlock)));
+        // Slime.java:60-70 : les 4 buts de slime fusionnés (priorité 1).
+        assert_eq!(priorities(MobKind::Slime), vec![(1, Goal::SlimeJump)]);
+        assert_eq!(priorities(MobKind::MagmaCube), vec![(1, Goal::SlimeJump)]);
+        // Squid.java:51-54 : SquidRandomMovementGoal 0 + SquidFleeGoal 1
+        // (porté par Avoid).
+        assert_eq!(
+            priorities(MobKind::Squid),
+            vec![(0, Goal::Swim), (1, Goal::Avoid)]
+        );
+        // Ocelot.java:92-105 : AvoidEntityGoal<Player> priorité 4.
+        assert!(priorities(MobKind::Ocelot).contains(&(4, Goal::Avoid)));
+        // AbstractSkeleton.java:68-79 : le squelette n'a PAS de mêlée (arc non
+        // portable) — cf. `reassessWeaponGoal` (l. 153-176).
+        assert!(!priorities(MobKind::Skeleton).contains(&(4, Goal::MeleeAttack)));
+        assert!(!priorities(MobKind::Stray).contains(&(4, Goal::MeleeAttack)));
+        // WitherSkeleton.java:80 : réévalué avec une épée de pierre → mêlée 4.
+        assert!(priorities(MobKind::WitherSkeleton).contains(&(4, Goal::MeleeAttack)));
+        assert_eq!(priorities(MobKind::Giant), vec![]);
+        // SnowGolem.java:52-60 : RangedAttackGoal 1 (boules de neige).
+        assert_eq!(
+            priorities(MobKind::SnowGolem),
+            vec![
+                (1, Goal::RangedAttack),
+                (2, Goal::Wander),
+                (3, Goal::LookAtPlayer),
+                (4, Goal::RandomLookAround),
+            ]
+        );
+        // Drowned.java:70-83 : TridentAttackGoal 2 + DrownedAttackGoal 2.
+        assert!(priorities(MobKind::Drowned).contains(&(2, Goal::RangedAttack)));
+        assert!(priorities(MobKind::Drowned).contains(&(2, Goal::MeleeAttack)));
+        // Giant : aucune IA en 1.20.1 (Giant.java:12-13, pas de registerGoals).
+        assert!(goals_for(MobKind::Giant).is_empty());
+        // Bat : aucun but (vol aléatoire dans `customServerAiStep`, Bat.java:117).
+        assert!(goals_for(MobKind::Bat).is_empty());
+        // Brain : table minimale moteur (Swim/BreedBehavior) ou vide.
+        assert!(priorities(MobKind::Villager).is_empty());
+        assert_eq!(priorities(MobKind::Warden), vec![(0, Goal::Float)]);
+        let camel = priorities(MobKind::Camel);
+        assert!(camel.contains(&(0, Goal::Float)));
+        assert!(camel.contains(&(1, Goal::Breed)));
+        // Brains de combat portés hors GoalSelector (`tick_*` dédié) : les
+        // tables restent le strict nécessaire moteur Vanilla.
+        assert!(priorities(MobKind::Zoglin).is_empty());
+        assert!(priorities(MobKind::PiglinBrute).is_empty());
+        assert_eq!(priorities(MobKind::Hoglin), vec![(0, Goal::Breed)]);
+    }
+
+    /// `assign_parents` : le bébé suit l'adulte de même espèce le plus proche
+    /// (pas les autres espèces, pas les bébés), et rien à moins de 3 blocs.
+    #[test]
+    fn assign_parents_choisit_l_adulte_le_plus_proche() {
+        let mut rng = 7u32;
+        let mut mobs = vec![
+            Mob::new_baby(MobKind::Cow, Vector3::new(0.5, 300.0, 0.5), &mut rng),
+            Mob::new(MobKind::Pig, Vector3::new(2.5, 300.0, 0.5), &mut rng), // autre espèce
+            Mob::new(MobKind::Cow, Vector3::new(5.5, 300.0, 0.5), &mut rng), // adulte
+            Mob::new(MobKind::Cow, Vector3::new(3.5, 300.0, 0.5), &mut rng), // adulte + proche
+            Mob::new_baby(MobKind::Cow, Vector3::new(3.0, 300.0, 0.5), &mut rng), // bébé ignoré
+        ];
+        assign_parents(&mut mobs);
+        assert_eq!(mobs[0].ai.parent_pos, Some(Vector3::new(3.5, 300.0, 0.5)));
+        assert_eq!(mobs[1].ai.parent_pos, None, "espèce différente");
+        assert_eq!(mobs[4].ai.parent_pos, None, "trop proche (< 3 blocs)");
+
+        // Adulte : pas de parent ; bébé seul : aucun parent.
+        assert_eq!(mobs[2].ai.parent_pos, None);
+        assert_eq!(mobs[3].ai.parent_pos, None);
+        let mut alone = vec![Mob::new_baby(
+            MobKind::Cow,
+            Vector3::new(0.5, 300.0, 0.5),
+            &mut rng,
+        )];
+        assign_parents(&mut alone);
+        assert_eq!(alone[0].ai.parent_pos, None);
+    }
+}

@@ -1,0 +1,545 @@
+// world/block - Registre d'états de blocs (Prismarine / minecraft-data).
+//
+// Le chunk stocke des **IDs d'états** (u16) ; ce module fait le pont entre
+// états et blocs, et expose les propriétés (`facing`, `axis`, `level`…).
+//
+// Comportements de blocs (random ticks et ticks planifiés) :
+//   - `crops`       : cultures (`CropBlock.randomTick`) ;
+//   - `fire`        : feu (`FireBlock` : propagation, extinction, âge) ;
+//   - `growth`      : plantes hautes (canne, cactus, bambou, varech, verrue
+//                     du Nether, cabosse, lianes du Nether : `randomTick`) ;
+//   - `leaves`      : feuilles (`LeavesBlock` : distance BFS, décomposition) ;
+//   - `environment` : glace/neige/farmland/herbe (`IceBlock`, `SnowLayerBlock`,
+//                     `FarmBlock`, `SpreadingSnowyDirtBlock`) + lumière/pluie
+//                     approchées (pas de light engine) ;
+//   - `sapling`     : pousses (`SaplingBlock` → features d'arbre existantes) ;
+//   - `portal`      : bloc `nether_portal` et activation/voyage des portails ;
+//   - `composter`   : composteur (`ComposterBlock` : niveaux, maturation 20
+//                     ticks, récolte, insertion hopper) ;
+//   - `brushable`   : reset du brossage des blocs suspects (module
+//                     `world::block_entity::brushable::scheduled_tick`) ;
+//   - `cauldron`    : chaudrons (`CauldronBlock`/`LayeredCauldronBlock` :
+//                     bouteilles, seaux, pluie 5 %, sortie analogique) ;
+//   - `copper`      : oxydation du cuivre (`WeatheringCopper` /
+//                     `ChangeOverTimeBlock`) ;
+//   - `waterlog`    : rétention de `waterlogged` (le moteur de fluides ne
+//                     simule pas encore les blocs waterloggés) ;
+//   - `amethyst`    : `budding_amethyst` (croissance des cristaux, support) ;
+//   - `dripstone`   : `pointed_dripstone` (croissance, fusion, chute, fluide
+//                     vers chaudron/argile, dégâts de stalagmite) ;
+//   - `sapling`     : inclut `mangrove_propagule` (âge suspendu, arbre).
+//
+// Le passage de random ticks (`world::tick::World::random_tick_pass`) consomme
+// [`random_tick_dispatch`] : les changements **locaux** (`InPlace`) sont écrits
+// sous le verrou du chunk échantillonné ; les comportements **monde** (`World`,
+// accès aux voisins, à la colonne de ciel ou au worldgen) sont différés après
+// libération du verrou et exécutés par [`random_tick_world`].
+pub mod amethyst;
+pub mod cauldron;
+pub mod composter;
+pub mod copper;
+pub mod crops;
+pub mod dripstone;
+pub mod environment;
+pub mod fire;
+pub mod growth;
+pub mod leaves;
+pub mod lectern;
+pub mod portal;
+pub mod registry;
+pub mod sapling;
+pub mod state;
+pub mod waterlog;
+
+use crate::world::chunk::{BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use crate::world::tick::{chunk_key_of, Pos, TickPriority};
+use crate::world::world::{ChunkKey, World};
+
+pub use registry::{
+    block_of_state, default_state, install, is_air_state, is_door, is_installed, is_wooden_door,
+    property, state_count, state_name, state_properties, state_with, state_with_over,
+};
+pub use state::{BlockStatesDef, PropertyKind, StatePropertyDef};
+
+/// Nature du random tick d'un **état** (Vanilla `BlockState.randomTick` +
+/// `isRandomlyTicking`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RandomTickKind {
+    /// L'état ne réagit pas au random tick.
+    None,
+    /// Changement d'état **local au chunk** (aucun accès voisin) : écrit
+    /// directement sous le verrou du chunk échantillonné.
+    InPlace(u16),
+    /// Culture à `age` : `CropBlock.randomTick` (lumière + tirage de
+    /// croissance), traité par le tick avec l'état du chunk et le RNG.
+    Crop,
+    /// Comportement au niveau **monde** (voisins, colonne de ciel, worldgen) :
+    /// exécuté par [`random_tick_world`] après libération du verrou.
+    World,
+}
+
+/// Dispatch du random tick d'un état : cultures (locales), puis blocs à
+/// comportement monde (feu, feuilles, glace/neige, farmland, herbe, pousses).
+pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
+    let block = block_of_state(state);
+    // Les tiges ont un random tick **monde** (fruit sur une case voisine).
+    if crops::is_stem_block(block) {
+        return RandomTickKind::World;
+    }
+    if crops::crop_of(block).is_some() {
+        return RandomTickKind::Crop;
+    }
+    if fire::is_fire(block)
+        || fire::is_lava(block)
+        || leaves::is_leaves(block)
+        || copper::is_randomly_ticking(block)
+        || environment::is_environment_block(block)
+        || sapling::is_sapling(block)
+        || amethyst::is_budding_amethyst(block)
+        || dripstone::is_pointed_dripstone(block)
+        || growth::is_growth_block(block)
+    {
+        return RandomTickKind::World;
+    }
+    RandomTickKind::None
+}
+
+/// Random tick d'un **état** (compatibilité) : `Some(nouvel état)` pour les
+/// comportements locaux (cultures), `None` sinon.
+///
+/// Les comportements monde passent par [`random_tick_dispatch`] +
+/// [`random_tick_world`] (dispatch du planificateur `world::tick`).
+pub fn random_tick_state(state: u16) -> Option<u16> {
+    if crops::crop_of(block_of_state(state)).is_some() {
+        return crops::random_tick_crop(state);
+    }
+    match random_tick_dispatch(state) {
+        RandomTickKind::InPlace(next) => Some(next),
+        _ => None,
+    }
+}
+
+/// Blocs susceptibles de réagir à un **random tick** (Vanilla
+/// `LevelChunkSection.maybeHas`) : sert de pré-filtre par palette au passage de
+/// random ticks (`World::random_tick_pass`) pour ignorer en O(palette) un chunk
+/// sans bloc concerné.
+///
+/// Union des cultures, du feu, des feuilles, des blocs d'environnement
+/// (glace/neige/farmland/herbe) et des pousses.
+pub fn random_tick_candidate_blocks() -> &'static [u16] {
+    static BLOCKS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    if !is_installed() {
+        return &[];
+    }
+    BLOCKS.get_or_init(|| {
+        let mut blocks: Vec<u16> = crops::crop_blocks().to_vec();
+        blocks.extend_from_slice(fire::candidate_blocks());
+        blocks.extend_from_slice(leaves::leaves_blocks());
+        blocks.extend_from_slice(copper::candidate_blocks());
+        blocks.extend_from_slice(environment::candidate_blocks());
+        blocks.extend_from_slice(sapling::sapling_blocks());
+        blocks.extend_from_slice(amethyst::candidate_blocks());
+        blocks.extend_from_slice(dripstone::candidate_blocks());
+        blocks.extend_from_slice(growth::candidate_blocks());
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
+    })
+}
+
+/// Exécute le random tick **monde** d'un état à `pos` (feu, feuilles,
+/// glace/neige, farmland, herbe, pousses) et renvoie les chunks dont un état a
+/// changé.
+///
+/// Appelé par le passage de random ticks **après** libération du verrou du
+/// chunk échantillonné (les comportements lisent/écrivent les chunks voisins,
+/// la colonne de ciel ou passent par le worldgen).
+pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    if crops::is_stem_block(block) {
+        crops::random_tick_stem(world, pos, rng)
+    } else if fire::is_fire(block) {
+        fire::random_tick(world, pos, rng)
+    } else if fire::is_lava(block) {
+        // `LavaFluid.randomTick` : allumage autour de la lave.
+        fire::random_tick_lava(world, pos, rng)
+    } else if leaves::is_leaves(block) {
+        leaves::random_tick(world, pos)
+    } else if copper::is_randomly_ticking(block) {
+        copper::random_tick(world, pos, rng)
+    } else if environment::is_environment_block(block) {
+        environment::random_tick(world, pos, rng)
+    } else if sapling::is_sapling(block) {
+        sapling::random_tick(world, pos, rng)
+    } else if amethyst::is_budding_amethyst(block) {
+        amethyst::random_tick(world, pos, rng)
+    } else if dripstone::is_pointed_dripstone(block) {
+        dripstone::random_tick(world, pos, rng)
+    } else if growth::is_growth_block(block) {
+        growth::random_tick(world, pos, state, rng)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Exécute le **tick planifié** d'un bloc (Vanilla `Block.tick`) servi par la
+/// phase planifiée de [`World::tick`]. Aujourd'hui : le feu
+/// (`FireBlock.tick`, ré-armé à chaque tick), le bureau de lecture et le
+/// reset des blocs suspects (`BrushableBlock.tick` → `checkReset`). Renvoie
+/// les chunks dont un état a changé.
+pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> {
+    if fire::is_fire(block) {
+        fire::tick(world, pos)
+    } else if composter::is_composter(block) {
+        composter::scheduled_tick(world, pos)
+    } else if lectern::is_lectern(block) {
+        lectern::scheduled_tick(world, pos)
+    } else if crate::world::block_entity::sculk_catalyst::is_catalyst_block(block) {
+        // `SculkCatalystBlock.tick` : `bloom=true` → `bloom=false` après 8 ticks.
+        crate::world::block_entity::sculk_catalyst::scheduled_tick(world, pos)
+    } else if dripstone::is_pointed_dripstone(block) {
+        dripstone::scheduled_tick(world, pos)
+    } else if cauldron::is_cauldron(block) {
+        cauldron::scheduled_tick(world, pos)
+    } else if crate::world::block_entity::brushable::is_brushable_block(block) {
+        crate::world::block_entity::brushable::scheduled_tick(world, pos)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Hook de voisinage **bloc** (`updateShape`/`neighborChanged` approchés) :
+/// appelé par `World::on_neighbor_changed` (dans `world::fluid::sim`) pour la
+/// position éditée et ses 6 voisins. Seuls les blocs portés par ce lot
+/// réagissent :
+///   - `pointed_dripstone` : recalcul d'épaisseur / planification de chute ;
+///   - cristaux d'améthyste : retrait si le support n'est plus plein ;
+///   - `mangrove_propagule` : retrait si le support/les feuilles manquent ;
+///   - `bell` : support perdu → air, mur simple ↔ double (`BellBlock.updateShape`) ;
+///   - blocs suspects (`BrushableBlock.updateShape`) : planification du
+///     contrôle de chute à 2 ticks (`schedule_fall_check`).
+pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    if !is_installed() {
+        return Vec::new();
+    }
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    if dripstone::is_pointed_dripstone(block) {
+        dripstone::neighbor_update(world, pos)
+    } else if amethyst::is_amethyst_cluster(block) {
+        amethyst::neighbor_update(world, pos)
+    } else if sapling::is_mangrove_propagule(block) {
+        sapling::mangrove_neighbor_update(world, pos)
+    } else if crate::world::block_entity::bell::is_bell_block(block) {
+        crate::world::block_entity::bell::neighbor_update(world, pos)
+    } else if crate::world::block_entity::brushable::is_brushable_block(block) {
+        // `BrushableBlock.updateShape` : `scheduleTick(pos, this, 2)` ; la
+        // chute est ensuite exécutée par la file des blocs tombants
+        // (`FallingBlockEntity.fall` + `disableDrop`).
+        crate::entity::falling_block::schedule_fall_check(pos.0, pos.1, pos.2, 2);
+        Vec::new()
+    } else {
+        Vec::new()
+    }
+}
+
+/// `ServerLevel.tickChunk` — phase de **précipitation** : Vanilla tire un
+/// échantillon par section de 16³ et applique `handlePrecipitation` au bloc
+/// sous la hauteur de pluie. Ici, chaque chunk contenant un chaudron est
+/// parcouru et chaque chaudron exposé reçoit son tirage (5 %), ce qui approxime
+/// l'échantillon par section sans heightmap. Seuls les blocs portés par
+/// [`cauldron`] réagissent (remplissage à la pluie) ; renvoie les chunks
+/// modifiés.
+///
+/// Appelée par [`World::tick`] juste après les random ticks. Les chunks sans
+/// chaudron sont ignorés en O(palette) (`Chunk::contains_block`).
+pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
+    if !is_installed() || !environment::is_raining() {
+        return Vec::new();
+    }
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let mut keys: Vec<ChunkKey> = world.chunks.keys().copied().collect();
+    keys.sort_unstable();
+    for key in keys {
+        let Some(arc) = world.get_chunk(key.0, key.1) else {
+            continue;
+        };
+        let positions: Vec<(i32, i32, i32)> = {
+            let Ok(chunk) = arc.lock() else {
+                continue;
+            };
+            let has = crate::minecraft_data::id_by_name("cauldron")
+                .into_iter()
+                .chain(crate::minecraft_data::id_by_name("water_cauldron"))
+                .chain(crate::minecraft_data::id_by_name("lava_cauldron"))
+                .chain(crate::minecraft_data::id_by_name("powder_snow_cauldron"))
+                .any(|id| chunk.contains_block(id));
+            if !has {
+                continue;
+            }
+            let mut out = Vec::new();
+            for y in 0..CHUNK_SIZE_Y {
+                for z in 0..CHUNK_SIZE_Z {
+                    for x in 0..CHUNK_SIZE_X {
+                        if cauldron::is_cauldron(chunk.get_block(x, y, z)) {
+                            out.push((
+                                key.0 * CHUNK_SIZE_X as i32 + x as i32,
+                                y as i32,
+                                key.1 * CHUNK_SIZE_Z as i32 + z as i32,
+                            ));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for pos in positions {
+            for key in cauldron::handle_precipitation(world, pos, rng) {
+                if !dirty.contains(&key) {
+                    dirty.push(key);
+                }
+            }
+        }
+    }
+    dirty
+}
+
+/// Écrit `state` à `pos` via le monde (Vanilla `setBlock(..., 3)`) et
+/// enregistre le chunk touché dans `dirty` (dédupliqué).
+///
+/// Même comportement que [`World::set_state_world`] (notification de voisinage
+/// groupée pendant [`World::tick`], synchrone sinon) ; renvoie `true` si
+/// l'écriture a eu lieu.
+///
+/// **Allumage du TNT par le feu** : quand le feu consume un bloc
+/// (`FireBlock.checkBurnOut` → mise à l'air), `TntBlock` s'**amorce** au lieu
+/// de disparaître (`TntBlock.explode` — le feu est le seul chemin de mise à
+/// l'air d'un TNT qui passe par ici).
+pub(crate) fn edit_world(
+    world: &mut World,
+    pos: Pos,
+    state: u16,
+    dirty: &mut Vec<ChunkKey>,
+) -> bool {
+    if state == BLOCK_AIR {
+        let current = world.get_state_world(pos.0, pos.1, pos.2);
+        if crate::world::block_entity::tnt::is_tnt_block(block_of_state(current)) {
+            crate::world::block_entity::tnt::prime_at(
+                world,
+                pos,
+                crate::world::block_entity::tnt::TntTrigger::Fire,
+            );
+        }
+    }
+    if world.set_state_world_no_update(pos.0, pos.1, pos.2, state) {
+        world.queue_neighbor_update(pos);
+        let key = chunk_key_of(pos);
+        if !dirty.contains(&key) {
+            dirty.push(key);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// `BaseFireBlock.canBePlacedAt` + `getState` : pose un feu à `pos` si la case
+/// est vide et qu'il peut survivre (sol plein dessous ou voisin inflammable).
+/// Utilisé par le comportement de briquet d'un distributeur
+/// (`DispenseItemBehavior` de `Items.FLINT_AND_STEEL`).
+///
+/// L'état posé est celui de `FireBlock.getStateForPlacement` : état par défaut
+/// si le sol est inflammable ou plein, sinon propriétés directionnelles
+/// marquées pour les voisins inflammables. Le premier tick planifié est posé
+/// ici (Vanilla `onPlace`), la suite est ré-armée par le tick lui-même.
+pub fn place_fire_at(world: &mut World, pos: Pos) -> bool {
+    let target = world.get_state_world(pos.0, pos.1, pos.2);
+    if !is_air_state(target) {
+        return false;
+    }
+    let below = world.get_state_world(pos.0, pos.1 - 1, pos.2);
+    let below_solid = crate::world::chunk::Chunk::is_solid(block_of_state(below));
+    let near_fuel = [
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 1, 0),
+        (0, -1, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ]
+    .iter()
+    .any(|d| fire::can_burn(world.get_state_world(pos.0 + d.0, pos.1 + d.1, pos.2 + d.2)));
+    // `canSurvive` : `isFaceSturdy(below, UP) || isValidFireLocation`.
+    if !(below_solid || near_fuel) {
+        return false;
+    }
+    let below_name =
+        crate::minecraft_data::block_name(block_of_state(below));
+    let soul = matches!(below_name, "soul_sand" | "soul_soil");
+    // `BaseFireBlock.getState` : feu d'âme sur sable/terre des âmes, sinon
+    // `FireBlock.getStateForPlacement` (propriétés directionnelles).
+    let mut state = if soul {
+        crate::minecraft_data::id_by_name("soul_fire")
+            .map(default_state)
+            .unwrap_or_else(|| default_state(fire::fire_block()))
+    } else {
+        default_state(fire::fire_block())
+    };
+    if !soul && !fire::can_burn(below) && !below_solid {
+        for (delta, name) in [
+            ((-1, 0, 0), "west"),
+            ((1, 0, 0), "east"),
+            ((0, 0, -1), "north"),
+            ((0, 0, 1), "south"),
+            ((0, 1, 0), "up"),
+        ] {
+            let neighbor = world.get_state_world(pos.0 + delta.0, pos.1 + delta.1, pos.2 + delta.2);
+            let value = if fire::can_burn(neighbor) {
+                "true"
+            } else {
+                "false"
+            };
+            state = state_with_over(state, &[(name, value)]).unwrap_or(state);
+        }
+    }
+    world.set_state_world(pos.0, pos.1, pos.2, state);
+    // Vanilla `FireBlock.onPlace` : premier tick dans 30 + rand(10) ticks.
+    let mut rng = world.random_tick_rng;
+    let delay = fire::tick_delay(&mut rng);
+    world.random_tick_rng = rng;
+    world.schedule_block_tick(pos, fire::fire_block(), delay, TickPriority::Normal);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::{BLOCK_OAK_LEAVES, BLOCK_STONE, BLOCK_WHEAT};
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// Le dispatch couvre les cultures (local) et les blocs à comportement
+    /// monde ; la compatibilité `random_tick_state` ne rend que le local.
+    #[test]
+    fn dispatch_et_compatibilite() {
+        data();
+        let wheat = state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        let advanced = random_tick_state(wheat).expect("culture locale");
+        assert_eq!(property(advanced, "age"), Some("1"));
+        assert_eq!(random_tick_state(default_state(BLOCK_STONE)), None);
+
+        let leaves = default_state(BLOCK_OAK_LEAVES);
+        assert_eq!(random_tick_dispatch(leaves), RandomTickKind::World);
+        assert_eq!(random_tick_state(leaves), None);
+    }
+
+    /// Le pré-filtre couvre tous les blocs dispatchés en `World`.
+    #[test]
+    fn candidats_couvrent_le_dispatch_monde() {
+        data();
+        let candidates = random_tick_candidate_blocks();
+        for name in [
+            "fire",
+            "oak_leaves",
+            "ice",
+            "snow",
+            "farmland",
+            "grass_block",
+            "mycelium",
+            "oak_sapling",
+        ] {
+            let id = crate::minecraft_data::id_by_name(name).unwrap();
+            assert!(candidates.contains(&id), "{name} candidat");
+            let state = default_state(id);
+            assert_eq!(
+                random_tick_dispatch(state),
+                RandomTickKind::World,
+                "{name} dispatché monde"
+            );
+        }
+    }
+
+    /// `edit_world` écrit et enregistre le chunk touché (dédupliqué).
+    #[test]
+    fn edit_world_trace_le_chunk() {
+        data();
+        let mut world = World::with_seed(1);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(0, 0))),
+        );
+        let mut dirty = Vec::new();
+        assert!(edit_world(
+            &mut world,
+            (8, 300, 8),
+            default_state(BLOCK_STONE),
+            &mut dirty
+        ));
+        assert_eq!(dirty, vec![(0, 0)]);
+        // Deuxième écriture même chunk : pas de doublon.
+        assert!(edit_world(
+            &mut world,
+            (9, 300, 8),
+            default_state(BLOCK_STONE),
+            &mut dirty
+        ));
+        assert_eq!(dirty, vec![(0, 0)]);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_STONE);
+    }
+
+    /// **Allumage du TNT par le feu** : `edit_world` met le bloc à l'air (le
+    /// feu consume le TNT) mais **amorce** d'abord un `PrimedTnt`
+    /// (`TntBlock.explode`), fuse 80.
+    #[test]
+    fn edit_world_primes_tnt_instead_of_removing() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::tnt::clear_primed();
+        let mut world = World::with_seed(2);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(0, 0))),
+        );
+        let tnt = crate::minecraft_data::id_by_name("tnt").expect("tnt");
+        world.set_block_world(8, 300, 8, tnt);
+        let mut dirty = Vec::new();
+        assert!(edit_world(&mut world, (8, 300, 8), BLOCK_AIR, &mut dirty));
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            BLOCK_AIR,
+            "le TNT brûlé disparaît"
+        );
+        assert_eq!(
+            crate::world::block_entity::tnt::primed_count(),
+            1,
+            "et s'amorce"
+        );
+        let primed = crate::world::block_entity::tnt::take_primed();
+        assert_eq!(primed[0].fuse, crate::world::block_entity::tnt::TNT_FUSE);
+        crate::world::block_entity::tnt::clear_primed();
+    }
+
+    /// `place_fire_at` : feu posé sur un sol solide (état par défaut + premier
+    /// tick planifié) ; refusé sur une case occupée ou sans support.
+    #[test]
+    fn place_fire_at_requires_air_and_support() {
+        data();
+        let mut world = World::with_seed(3);
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(0, 0))),
+        );
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        assert!(place_fire_at(&mut world, (8, 300, 8)), "sol solide : posé");
+        assert!(fire::is_fire(world.get_block_world(8, 300, 8)));
+        assert_eq!(world.ticks.len(), 1, "premier tick du feu planifié");
+
+        // Case occupée : refusé.
+        assert!(!place_fire_at(&mut world, (8, 300, 8)), "case occupée");
+        // En l'air sans support ni voisin inflammable : refusé.
+        assert!(!place_fire_at(&mut world, (5, 305, 5)), "sans support");
+    }
+}

@@ -1,0 +1,141 @@
+name: Launcher Release
+
+# Publie le launcher autonome (interface + CLI) comme asset de release GitHub.
+#
+# Déclencheurs :
+#   - tag `launcher-v*` (ex. launcher-v0.1.0) : release du tag ;
+#   - lancement manuel : release `launcher-v<cargo version>` sur le commit choisi.
+#
+# L'asset ZIP et `latest.json` sont générés par
+# launcher/scripts/package-launcher.sh ; le manifeste contient la version de
+# launcher/Cargo.toml, le SHA-256 et la taille de l'archive. Le launcher lit
+# par défaut :
+#   https://github.com/<repo>/releases/latest/download/latest.json
+on:
+  push:
+    tags:
+      - "launcher-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: launcher-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish launcher (Linux x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Dépendances système (eframe/egui, wgpu, X11/Wayland)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config zip unzip \
+            libasound2-dev libudev-dev libdbus-1-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev \
+            libxinerama-dev libwayland-dev libxkbcommon-dev
+
+      - name: Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher -> target
+
+      - name: Lire la version Cargo
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(awk '
+            /^\[workspace\.package\]/ { section = 1; next }
+            /^\[/ { section = 0 }
+            section && /^version[[:space:]]*=/ {
+              sub(/^[^=]*=[[:space:]]*"/, ""); sub(/".*$/, ""); print; exit
+            }
+          ' launcher/Cargo.toml)"
+          [[ -n "$version" ]] || { echo "version Cargo introuvable" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+            if [[ "$tag" != "launcher-v$version" ]]; then
+              echo "tag $tag incohérent avec launcher/Cargo.toml ($version)" >&2
+              echo "attendu : launcher-v$version" >&2
+              exit 1
+            fi
+          else
+            tag="launcher-v$version"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Empaqueter (ZIP + latest.json)
+        shell: bash
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          ./launcher/scripts/package-launcher.sh \
+            --version "${{ steps.meta.outputs.version }}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --out dist \
+            --notes "Launcher MCRS ${{ steps.meta.outputs.version }} — mise à jour automatique via GitHub Releases."
+
+      - name: Vérifier les artefacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          manifests = list(Path("dist").glob("latest.json"))
+          zips = list(Path("dist").glob("mcrs-launcher-*.zip"))
+          assert len(manifests) == 1, f"latest.json attendu une fois : {manifests}"
+          assert len(zips) == 1, f"ZIP launcher attendu une fois : {zips}"
+          data = json.loads(manifests[0].read_text())
+          for field in ("version", "url", "sha256", "size"):
+              assert field in data, f"champ {field} absent"
+          assert data["url"].endswith(zips[0].name), "URL du manifeste incohérente"
+          print("manifeste valide :", json.dumps(data, ensure_ascii=False))
+          PY
+          unzip -l dist/mcrs-launcher-*.zip
+
+      - name: Téléverser les artefacts de build
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-linux-x86_64
+          path: |
+            dist/mcrs-launcher-*.zip
+            dist/latest.json
+          if-no-files-found: error
+
+      - name: Publier la release GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Launcher MCRS ${{ steps.meta.outputs.version }}
+          body: |
+            Launcher autonome MCRS ${{ steps.meta.outputs.version }} (Linux x86_64).
+
+            - `mcrs-launcher-${{ steps.meta.outputs.version }}-linux-x86_64.zip` :
+              interface `launcher-ui`, CLI `launcher`, scripts `run.sh`/`run.bat`.
+            - `latest.json` : manifeste d'auto-update (SHA-256 de l'archive).
+
+            Le launcher vérifie `latest.json` au démarrage et propose la mise à
+            jour ; `launcher update apply` l'applique manuellement.
+          files: |
+            dist/mcrs-launcher-*.zip
+            dist/latest.json
+          make_latest: true
+          fail_on_unmatched_files: true
+          generate_release_notes: false

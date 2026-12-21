@@ -1,0 +1,1300 @@
+// world/block/environment.rs — Blocs sensibles à l'**environnement** :
+// glace, neige, farmland et herbe (Vanilla `IceBlock`, `SnowLayerBlock`,
+// `FarmBlock`, `SpreadingSnowyDirtBlock`, 1.20.1).
+//
+// Port fidèle des random ticks :
+//   - `IceBlock.randomTick` : `getBrightness(BLOCK, pos) > 11 - getLightBlock`
+//     → `melt` (eau source, ou retrait en dimension ultra-chaude) ;
+//   - `SnowLayerBlock.randomTick` : `getBrightness(BLOCK, pos) > 11` → le bloc
+//     est retiré (Vanilla retire la couche entière, pas un niveau) ;
+//   - `FarmBlock.randomTick` : hydratation (`isNearWater` : eau dans
+//     `pos(-4,0,-4)..=pos(4,1,4)`, ou pluie) → `moisture = 7` ; sinon
+//     séchage (`moisture - 1`) et retour en terre si `moisture == 0` et
+//     qu'aucune culture ne « maintient » le farmland (`#maintains_farmland`) ;
+//   - `SpreadingSnowyDirtBlock.randomTick` : herbe/mycelium → terre si
+//     `canBeGrass` est faux (bloc plein au-dessus / eau) ; sinon, si la
+//     lumière au-dessus est ≥ 9, 4 tentatives d'extension sur une terre
+//     voisine (offsets `rand(3)-1, rand(5)-3, rand(3)-1`).
+//
+// **Lumière approchée (pas de light engine)** : le moteur n'a ni skylight ni
+// block light. La lumière est approchée par « colonne ouverte au ciel +
+// heure du jour » ([`light_at`]) : 15 le jour, 4 la nuit, 0 sous un bloc
+// occultant ou dans une dimension sans ciel. Vanilla lit la **block light**
+// (`LightLayer.BLOCK`) pour la fonte — l'approximation par ciel visible +
+// heure du jour est documentée (elle rend la fonte diurne, pas la fonte à la
+// torche) ; `getLightBlock` de la glace est pris à 0.
+//
+// **Météo / horloge** : `World` ne porte ni heure ni météo (elles vivent dans
+// la boucle de jeu) ; l'état est **thread-local** ([`set_daytime`],
+// [`set_raining`]) — `App::update_environment` le pousse depuis `App.weather`
+// et `App.world_time` à chaque tick.
+//
+// **Précipitations par biome** (`Level.isRainingAt` / `Biome.getPrecipitationAt`,
+// 1.20.1) : `is_raining_at` exige pluie active + ciel ouvert + précipitation
+// **RAIN** du biome au point considéré (`has_precipitation` et température
+// ajustée ≥ 0,15 ; la neige `SNOW` et les biomes secs `NONE` ne comptent pas).
+// Le biome est résolu par le worldgen (`worldgen_biome_at` sur la grille quart,
+// y converti en y Vanilla via `Dimension::to_vanilla_y`) et mis en cache par
+// position ; sans données worldgen (dimension custom), repli documenté sur
+// l'ancienne approximation « il pleut et le ciel est visible ».
+//
+// **Blocs traversés** (`Entity.checkInsideBlocks` → `entityInside`) :
+// facteurs `makeStuckInBlock` purs de `SweetBerryBushBlock` (0,8/0,75/0,8,
+// toute LivingEntity sauf renard/abeille) et `PowderSnowBlock` (0,9/1,5/0,9,
+// toute entité mais pour une LivingEntity seulement si son bloc aux pieds est
+// de la poudreuse), consommés par `Entity.move` ; règle de destruction de la
+// poudreuse par une entité en feu (`mobGriefing` ou joueur, `mayInteract`).
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use cgmath::Vector3;
+
+use crate::entity::{rand01, rand_int};
+use crate::physics::Aabb;
+use crate::world::block::{
+    block_of_state, default_state, edit_world, is_installed, property, state_with, state_with_over,
+};
+use crate::world::chunk::{BLOCK_DIRT, BLOCK_GRASS_BLOCK, CHUNK_SIZE_Y};
+use crate::world::fluid::{fluid_of_state, state_amount, FluidKind};
+use crate::world::gen::biome::{Biome, Precipitation};
+use crate::world::gen::dimension::Dimension;
+use crate::world::tick::Pos;
+use crate::world::world::{ChunkKey, World};
+
+// ─────────────────────────── État d'environnement ────────────────────────────
+
+thread_local! {
+    /// Jour (15) / nuit (4) pour la lumière du ciel approchée.
+    static DAYTIME: Cell<bool> = const { Cell::new(true) };
+    /// Pluie : état de `Level.isRaining()` (poussé par l'app).
+    static RAINING: Cell<bool> = const { Cell::new(false) };
+    /// Cache de `Biome.getPrecipitationAt` par `(graine, dimension, x, y
+    /// Vanilla, z)` — les biomes ne changent jamais ; borné et vidé au-delà.
+    static PRECIPITATION_CACHE: RefCell<HashMap<(i64, u8, i32, i32, i32), Precipitation>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Règle l'heure (jour/nuit) de la simulation d'environnement.
+pub fn set_daytime(daytime: bool) {
+    DAYTIME.with(|c| c.set(daytime));
+}
+
+/// Vrai s'il fait jour (défaut : vrai).
+pub fn daytime() -> bool {
+    DAYTIME.with(|c| c.get())
+}
+
+/// Règle l'état de pluie de la simulation d'environnement.
+pub fn set_raining(raining: bool) {
+    RAINING.with(|c| c.set(raining));
+}
+
+/// Vrai s'il pleut (défaut : faux).
+pub fn is_raining() -> bool {
+    RAINING.with(|c| c.get())
+}
+
+/// Seuil de température de `Biome.warmEnoughToRain` (`getTemperature >= 0.15`).
+pub const RAIN_MIN_TEMPERATURE: f32 = 0.15;
+
+/// `Biome.getPrecipitationAt` réduit à `(has_precipitation, température)` :
+/// `NONE` sans précipitations, `SNOW` sous 0,15, `RAIN` sinon.
+pub fn precipitation(has_precipitation: bool, temperature: f32) -> Precipitation {
+    if !has_precipitation {
+        Precipitation::None
+    } else if temperature < RAIN_MIN_TEMPERATURE {
+        Precipitation::Snow
+    } else {
+        Precipitation::Rain
+    }
+}
+
+/// `Level.isRainingAt` **pur** : pluie active, ciel visible et précipitation
+/// du biome égale à `RAIN` (la neige et les biomes secs ne comptent pas).
+pub fn is_raining_at_biome(raining: bool, sky_open: bool, precip: Precipitation) -> bool {
+    raining && sky_open && precip == Precipitation::Rain
+}
+
+fn dimension_cache_key(dim: Dimension) -> u8 {
+    match dim {
+        Dimension::Overworld => 0,
+        Dimension::Nether => 1,
+        Dimension::End => 2,
+    }
+}
+
+/// `Biome` du monde à une position **moteur** (`y` local 0..384 converti en
+/// y Vanilla par `Dimension::to_vanilla_y`) : équivalent `Level.getBiome`.
+pub fn biome_at(world: &World, pos: Pos) -> Option<&'static Biome> {
+    let seed = world.generator.seed();
+    let vanilla_y = world.dimension.to_vanilla_y(pos.1);
+    let id = crate::world::gen::with_world_gen_dim(seed, world.dimension, |g| {
+        g.biome_at(pos.0, vanilla_y, pos.2)
+    })?;
+    crate::world::gen::biome::biome(id)
+}
+
+/// `Biome.getPrecipitationAt` au point (cache borné par graine/dimension/y
+/// Vanilla) ; `None` si le worldgen n'est pas disponible.
+pub fn precipitation_at(world: &World, pos: Pos) -> Option<Precipitation> {
+    let seed = world.generator.seed();
+    let dim_key = dimension_cache_key(world.dimension);
+    let vanilla_y = world.dimension.to_vanilla_y(pos.1);
+    let key = (seed, dim_key, pos.0, vanilla_y, pos.2);
+    if let Some(p) = PRECIPITATION_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return Some(p);
+    }
+    let value = crate::world::gen::with_world_gen_dim(seed, world.dimension, |g| {
+        let id = g.biome_at(pos.0, vanilla_y, pos.2);
+        crate::world::gen::biome::biome(id)
+            .map(|b| b.get_precipitation_at(pos.0, vanilla_y, pos.2))
+    })
+    .flatten()?;
+    PRECIPITATION_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.insert(key, value);
+    });
+    Some(value)
+}
+
+/// `Level.isRainingAt(pos)` avec un état de pluie explicite : pluie active,
+/// ciel ouvert **et** précipitation `RAIN` du biome (repli « pluie + ciel
+/// ouvert » si le biome n'est pas résoluble, ex. dimension custom).
+pub fn is_raining_at_with(world: &World, pos: Pos, raining: bool) -> bool {
+    if !raining || !sky_open(world, pos) {
+        return false;
+    }
+    match precipitation_at(world, pos) {
+        Some(p) => p == Precipitation::Rain,
+        None => true,
+    }
+}
+
+/// `Level.isRainingAt(pos)` : pluie thread-local + ciel ouvert + biome `RAIN`.
+pub fn is_raining_at(world: &World, pos: Pos) -> bool {
+    is_raining_at_with(world, pos, is_raining())
+}
+
+// ───────────────────── Facteurs `makeStuckInBlock` / poudreuse ───────────────
+
+/// `SweetBerryBushBlock.entityInside` : `(0.8F, 0.75D, 0.8F)` pour toute
+/// `LivingEntity` sauf le renard et l'abeille.
+pub const SWEET_BERRY_BUSH_STUCK_SPEED: Vector3<f32> = Vector3::new(0.8, 0.75, 0.8);
+/// `PowderSnowBlock.entityInside` : `(0.9F, 1.5D, 0.9F)`.
+pub const POWDER_SNOW_STUCK_SPEED: Vector3<f32> = Vector3::new(0.9, 1.5, 0.9);
+/// Seuil de `Entity.move` (`stuckSpeedMultiplier.lengthSqr() > 1.0E-7D`).
+pub const STUCK_SPEED_EPSILON: f32 = 1.0e-7;
+
+/// Facteur `makeStuckInBlock` d'un bloc traversé, si `entityInside` l'appelle.
+///
+/// `SweetBerryBushBlock` : `is_living && !is_fox_or_bee`. `PowderSnowBlock` :
+/// `!(entity instanceof LivingEntity) || entity.getFeetBlockState().is(this)`
+/// — pour une LivingEntity, le bloc de ses pieds doit donc être de la poudreuse.
+pub fn stuck_multiplier_for_block(
+    block_name: &str,
+    is_living: bool,
+    is_fox_or_bee: bool,
+    feet_block_is_powder_snow: bool,
+) -> Option<Vector3<f32>> {
+    match block_name {
+        "sweet_berry_bush" if is_living && !is_fox_or_bee => Some(SWEET_BERRY_BUSH_STUCK_SPEED),
+        "powder_snow" if !is_living || feet_block_is_powder_snow => Some(POWDER_SNOW_STUCK_SPEED),
+        _ => None,
+    }
+}
+
+/// Variante état de bloc de [`stuck_multiplier_for_block`].
+pub fn stuck_multiplier_for_state(
+    state: u16,
+    is_living: bool,
+    is_fox_or_bee: bool,
+    feet_block_is_powder_snow: bool,
+) -> Option<Vector3<f32>> {
+    stuck_multiplier_for_block(
+        crate::minecraft_data::block_name(block_of_state(state)),
+        is_living,
+        is_fox_or_bee,
+        feet_block_is_powder_snow,
+    )
+}
+
+/// Parcourt les cellules de l'AABB (mêmes bornes que `Entity.checkInsideBlocks` :
+/// `+1e-7` aux min, `-1e-7` aux max, ordre x/y/z croissant) et renvoie le
+/// **dernier** facteur `makeStuckInBlock` rencontré (Vanilla : chaque
+/// `entityInside` écrase `stuckSpeedMultiplier`).
+pub fn stuck_multiplier_in_aabb(
+    world: &World,
+    aabb: &Aabb,
+    feet: Pos,
+    is_living: bool,
+    is_fox_or_bee: bool,
+) -> Option<Vector3<f32>> {
+    let feet_is_powder_snow =
+        crate::minecraft_data::block_name(world.get_block_world(feet.0, feet.1, feet.2))
+            == "powder_snow";
+    let x0 = (aabb.min.x as f64 + 1.0e-7).floor() as i32;
+    let y0 = (aabb.min.y as f64 + 1.0e-7).floor() as i32;
+    let z0 = (aabb.min.z as f64 + 1.0e-7).floor() as i32;
+    let x1 = (aabb.max.x as f64 - 1.0e-7).floor() as i32;
+    let y1 = (aabb.max.y as f64 - 1.0e-7).floor() as i32;
+    let z1 = (aabb.max.z as f64 - 1.0e-7).floor() as i32;
+    let mut result = None;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let state = world.get_state_world(x, y, z);
+                if let Some(factor) = stuck_multiplier_for_state(
+                    state,
+                    is_living,
+                    is_fox_or_bee,
+                    feet_is_powder_snow,
+                ) {
+                    result = Some(factor);
+                }
+            }
+        }
+    }
+    result
+}
+
+/// `Entity.move` : si `stuckSpeedMultiplier.lengthSqr() > 1.0E-7D`, multiplie
+/// le déplacement (`delta`) par le facteur puis remet le facteur à zéro
+/// (l'appelant remet aussi `deltaMovement` à zéro, comme Vanilla). Renvoie
+/// vrai si le facteur a été consommé.
+pub fn consume_stuck_speed(delta: &mut Vector3<f32>, stuck: &mut Vector3<f32>) -> bool {
+    if stuck.x * stuck.x + stuck.y * stuck.y + stuck.z * stuck.z > STUCK_SPEED_EPSILON {
+        delta.x *= stuck.x;
+        delta.y *= stuck.y;
+        delta.z *= stuck.z;
+        *stuck = Vector3::new(0.0, 0.0, 0.0);
+        true
+    } else {
+        false
+    }
+}
+
+/// `PowderSnowBlock.entityInside` : détruit le bloc de poudreuse traversé si
+/// l'entité est en feu, que `mobGriefing` est vrai ou qu'elle est le joueur
+/// (`entity instanceof Player`), et que `entity.mayInteract(level, pos)`.
+pub fn powder_snow_breaks_on_fire(
+    is_on_fire: bool,
+    is_player: bool,
+    mob_griefing: bool,
+    may_interact: bool,
+) -> bool {
+    is_on_fire && (mob_griefing || is_player) && may_interact
+}
+
+// ─────────────────────────────── Lumière ─────────────────────────────────────
+
+/// Un bloc occulte-t-il le ciel ?
+///
+/// Registre de rendu s'il est installé (`opaque` : air/eau/verre/feuilles ne
+/// bloquent pas) ; repli sur la boîte de collision sinon (tests sans rendu).
+fn blocks_sky(block: u16) -> bool {
+    if crate::registry::is_ready() {
+        crate::registry::is_opaque(block)
+    } else {
+        crate::minecraft_data::collision_boxes(block)
+            .map(|boxes| !boxes.is_empty())
+            .unwrap_or(false)
+    }
+}
+
+/// La colonne au-dessus de `pos` (dans le chunk, jusqu'au sommet) est-elle
+/// ouverte au ciel ? Un chunk non chargé → faux (repli sûr).
+pub fn sky_open(world: &World, pos: Pos) -> bool {
+    let (x, y, z) = pos;
+    if y + 1 >= CHUNK_SIZE_Y as i32 {
+        return true;
+    }
+    let cx = x.div_euclid(16);
+    let cz = z.div_euclid(16);
+    let Some(arc) = world.get_chunk(cx, cz) else {
+        return false;
+    };
+    let Ok(chunk) = arc.lock() else {
+        return false;
+    };
+    let lx = x.rem_euclid(16) as usize;
+    let lz = z.rem_euclid(16) as usize;
+    for ly in (y + 1)..CHUNK_SIZE_Y as i32 {
+        if blocks_sky(chunk.get_block(lx, ly as usize, lz)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lumière approchée à `pos` (0..15) : ciel visible + heure du jour, la
+/// lumière des blocs (torches) n'étant pas modélisée.
+pub fn light_at(world: &World, pos: Pos) -> u8 {
+    if !world.dimension.has_skylight() {
+        return 0;
+    }
+    if !sky_open(world, pos) {
+        return 0;
+    }
+    if daytime() {
+        15
+    } else {
+        4
+    }
+}
+
+// ─────────────────────────── Blocs et pré-filtre ─────────────────────────────
+
+/// Bloc `ice`.
+fn ice_block() -> u16 {
+    static ID: OnceLock<u16> = OnceLock::new();
+    *ID.get_or_init(|| crate::minecraft_data::id_by_name("ice").unwrap_or(0))
+}
+
+/// Bloc `snow` (couche).
+fn snow_block() -> u16 {
+    static ID: OnceLock<u16> = OnceLock::new();
+    *ID.get_or_init(|| crate::minecraft_data::id_by_name("snow").unwrap_or(0))
+}
+
+/// Bloc `farmland`.
+fn farmland_block() -> u16 {
+    static ID: OnceLock<u16> = OnceLock::new();
+    *ID.get_or_init(|| crate::minecraft_data::id_by_name("farmland").unwrap_or(0))
+}
+
+/// Vrai si `block` est un bloc d'environnement à random tick.
+pub fn is_environment_block(block: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block),
+        "ice" | "snow" | "farmland" | "grass_block" | "mycelium"
+    )
+}
+
+/// Pré-filtre par palette du passage de random ticks.
+pub fn candidate_blocks() -> &'static [u16] {
+    static BLOCKS: OnceLock<Vec<u16>> = OnceLock::new();
+    if !is_installed() {
+        return &[];
+    }
+    BLOCKS.get_or_init(|| {
+        ["ice", "snow", "farmland", "grass_block", "mycelium"]
+            .iter()
+            .filter_map(|n| crate::minecraft_data::id_by_name(n))
+            .collect()
+    })
+}
+
+/// Random tick monde d'un bloc d'environnement (dispatch par bloc).
+pub fn random_tick(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    match crate::minecraft_data::block_name(block_of_state(state)) {
+        "ice" => melt_ice(world, pos),
+        "snow" => melt_snow(world, pos),
+        "farmland" => tick_farmland(world, pos),
+        "grass_block" | "mycelium" => tick_grass(world, pos, rng),
+        _ => Vec::new(),
+    }
+}
+
+// ───────────────────────────── Glace / neige ─────────────────────────────────
+
+/// `IceBlock.randomTick` + `melt` : lumière > 11 → eau source (retrait en
+/// dimension ultra-chaude, `dimensionType().ultraWarm()` = Nether).
+pub fn melt_ice(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if block_of_state(state) != ice_block() {
+        return dirty;
+    }
+    // `getLightBlock` de la glace = 0 (bloc translucide).
+    if light_at(world, pos) > 11 {
+        if world.dimension == crate::world::gen::dimension::Dimension::Nether {
+            edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
+        } else {
+            edit_world(
+                world,
+                pos,
+                crate::world::fluid::fluid_source_state(FluidKind::Water),
+                &mut dirty,
+            );
+        }
+    }
+    dirty
+}
+
+/// `SnowLayerBlock.randomTick` : lumière > 11 → le bloc de couche est retiré
+/// (Vanilla retire la couche entière).
+pub fn melt_snow(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if block_of_state(state) != snow_block() {
+        return dirty;
+    }
+    if light_at(world, pos) > 11 {
+        edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
+    }
+    dirty
+}
+
+// ──────────────────────────────── Farmland ───────────────────────────────────
+
+/// `FarmBlock.isNearWater` : eau (source ou qui coule) dans
+/// `pos(-4, 0, -4)..=pos(4, 1, 4)`.
+fn is_near_water(world: &World, pos: Pos) -> bool {
+    for dy in 0..=1 {
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                let state = world.get_state_world(pos.0 + dx, pos.1 + dy, pos.2 + dz);
+                if fluid_of_state(state) == Some(FluidKind::Water) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `#minecraft:maintains_farmland` (liste officielle 1.20.1 : cultures et
+/// tiges, attachées comprises).
+fn maintains_farmland(state: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block_of_state(state)),
+        "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroots"
+            | "pumpkin_stem"
+            | "melon_stem"
+            | "attached_pumpkin_stem"
+            | "attached_melon_stem"
+    )
+}
+
+/// `FarmBlock.randomTick` : hydratation à 7 près de l'eau / sous la pluie,
+/// séchage sinon, retour en terre si sec et sans culture au-dessus.
+pub fn tick_farmland(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if block_of_state(state) != farmland_block() {
+        return dirty;
+    }
+    let moisture = property(state, "moisture")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let above = (pos.0, pos.1 + 1, pos.2);
+    if !is_near_water(world, pos) && !is_raining_at(world, above) {
+        if moisture > 0 {
+            let value = (moisture - 1).to_string();
+            if let Some(next) = state_with_over(state, &[("moisture", value.as_str())]) {
+                edit_world(world, pos, next, &mut dirty);
+            }
+        } else if !maintains_farmland(world.get_state_world(above.0, above.1, above.2)) {
+            edit_world(world, pos, default_state(BLOCK_DIRT), &mut dirty);
+        }
+    } else if moisture < 7 {
+        if let Some(next) = state_with_over(state, &[("moisture", "7")]) {
+            edit_world(world, pos, next, &mut dirty);
+        }
+    }
+    dirty
+}
+
+/// `FarmBlock.turnToDirt` : farmland → terre (les cultures au-dessus ne sont
+/// pas retirées par ce module ; l'appelant peut les casser).
+pub fn turn_to_dirt(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if block_of_state(state) == farmland_block() {
+        edit_world(world, pos, default_state(BLOCK_DIRT), &mut dirty);
+    }
+    dirty
+}
+
+/// `FarmBlock.fallOn` : une entité vivante qui tombe de plus de 0,5 bloc
+/// (`random < fall_distance - 0.5`) et dont le volume `largeur² × hauteur` est
+/// supérieur à 0,512 tasse le farmland en terre. Le joueur est toujours
+/// autorisé, les mobs seulement si `mob_griefing` est vrai (paramètre
+/// `mob_griefing`, Vanilla `RULE_MOBGRIEFING`).
+///
+/// Sans entités dans ce module, l'app branche son `fallOn` ici ; renvoie les
+/// chunks modifiés (vide si la condition ou le tirage échoue).
+pub fn try_trample_farmland(
+    world: &mut World,
+    pos: Pos,
+    fall_distance: f32,
+    is_living: bool,
+    is_player: bool,
+    mob_griefing: bool,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+) -> Vec<ChunkKey> {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if block_of_state(state) != farmland_block() {
+        return Vec::new();
+    }
+    if !is_living
+        || fall_distance <= 0.5
+        || (!is_player && !mob_griefing)
+        || width * width * height <= 0.512
+        || rand01(rng) >= fall_distance - 0.5
+    {
+        return Vec::new();
+    }
+    turn_to_dirt(world, pos)
+}
+
+// ─────────────────────────────── Herbe / mycelium ────────────────────────────
+
+/// `SpreadingSnowyDirtBlock.canBeGrass` approché : une couche de neige
+/// (`layers == 1`) au-dessus → vrai ; une eau pleine (`amount == 8`) → faux ;
+/// sinon la lumière approchée à la position (le bloc au-dessus occulte le
+/// ciel ou non) doit rester ≥ 4 (seuil documenté, cf. doc de module).
+fn can_be_grass(world: &World, pos: Pos) -> bool {
+    let above = (pos.0, pos.1 + 1, pos.2);
+    let state = world.get_state_world(above.0, above.1, above.2);
+    let block = block_of_state(state);
+    if block == snow_block() && property(state, "layers") == Some("1") {
+        return true;
+    }
+    if fluid_of_state(state) == Some(FluidKind::Water) && state_amount(state) == 8 {
+        return false;
+    }
+    light_at(world, pos) >= 4
+}
+
+/// `canPropagate` : `canBeGrass` sur la cible et pas d'eau (même partielle)
+/// au-dessus d'elle.
+fn can_propagate(world: &World, pos: Pos) -> bool {
+    let above = (pos.0, pos.1 + 1, pos.2);
+    let state = world.get_state_world(above.0, above.1, above.2);
+    can_be_grass(world, pos) && fluid_of_state(state) != Some(FluidKind::Water)
+}
+
+/// `SpreadingSnowyDirtBlock.randomTick` : retour en terre si `canBeGrass` est
+/// faux ; sinon extension (lumière ≥ 9 au-dessus, 4 tentatives) aux terres
+/// voisines, avec la propriété `snowy` recalculée (neige au-dessus).
+pub fn tick_grass(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    if !matches!(
+        crate::minecraft_data::block_name(block),
+        "grass_block" | "mycelium"
+    ) {
+        return dirty;
+    }
+    if !can_be_grass(world, pos) {
+        edit_world(world, pos, default_state(BLOCK_DIRT), &mut dirty);
+        return dirty;
+    }
+    let above = (pos.0, pos.1 + 1, pos.2);
+    if light_at(world, above) >= 9 {
+        for _ in 0..4 {
+            let dx = rand_int(rng, 3) as i32 - 1;
+            let dy = rand_int(rng, 5) as i32 - 3;
+            let dz = rand_int(rng, 3) as i32 - 1;
+            let target = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+            if block_of_state(world.get_state_world(target.0, target.1, target.2)) != BLOCK_DIRT {
+                continue;
+            }
+            if !can_propagate(world, target) {
+                continue;
+            }
+            let snowy = crate::minecraft_data::block_name(block_of_state(world.get_state_world(
+                target.0,
+                target.1 + 1,
+                target.2,
+            ))) == "snow";
+            let snowy = if snowy { "true" } else { "false" };
+            if let Some(next) = state_with(block, &[("snowy", snowy)]) {
+                edit_world(world, target, next, &mut dirty);
+            }
+        }
+    }
+    dirty
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::block::{random_tick_dispatch, state_with, RandomTickKind};
+    use crate::world::chunk::{
+        Chunk, BLOCK_AIR, BLOCK_OAK_LEAVES, BLOCK_SNOW, BLOCK_STONE, BLOCK_WATER, BLOCK_WHEAT,
+    };
+    use crate::world::fluid::fluid_source_state;
+    use std::sync::{Arc, Mutex};
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    fn empty_world(seed: u32) -> World {
+        let mut world = World::with_seed(seed);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        world
+    }
+
+    /// Sol de pierre sous la ligne `y = 299` pour `x in ..` (supporte l'eau).
+    fn stone_floor(world: &mut World, y: i32, x0: i32, x1: i32) {
+        for x in x0..=x1 {
+            world.set_block_world(x, y, 8, BLOCK_STONE);
+        }
+    }
+
+    fn ice_state() -> u16 {
+        crate::world::block::default_state(ice_block())
+    }
+
+    /// La glace fond au random tick quand le ciel est visible et qu'il fait
+    /// jour (lumière 15 > 11), pas la nuit ni sous un toit.
+    #[test]
+    fn glace_fond_au_jour_pas_la_nuit() {
+        data();
+        set_daytime(true);
+        set_raining(false);
+        let mut world = empty_world(1);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, ice_state());
+        let dirty = random_tick(&mut world, (8, 300, 8), &mut 7);
+        assert_eq!(dirty, vec![(0, 0)]);
+        let state = world.get_state_world(8, 300, 8);
+        assert_eq!(fluid_of_state(state), Some(FluidKind::Water), "eau");
+        assert_eq!(state_amount(state), 8, "eau source (level 0)");
+
+        // Nuit : lumière 4 → pas de fonte.
+        set_daytime(false);
+        let mut world = empty_world(2);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, ice_state());
+        assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
+        assert_eq!(world.get_block_world(8, 300, 8), ice_block());
+        set_daytime(true);
+    }
+
+    /// Glace sous un toit : le ciel est masqué → pas de fonte.
+    #[test]
+    fn glace_sous_un_toit_ne_fond_pas() {
+        data();
+        set_daytime(true);
+        let mut world = empty_world(3);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, ice_state());
+        world.set_block_world(8, 301, 8, BLOCK_STONE);
+        assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
+        assert_eq!(world.get_block_world(8, 300, 8), ice_block());
+    }
+
+    /// La neige disparaît au jour, reste la nuit.
+    #[test]
+    fn neige_fond_au_jour() {
+        data();
+        set_daytime(true);
+        let mut world = empty_world(4);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        let snow = state_with(BLOCK_SNOW, &[("layers", "3")]).unwrap();
+        world.set_state_world(8, 300, 8, snow);
+        assert_eq!(random_tick(&mut world, (8, 300, 8), &mut 7), vec![(0, 0)]);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
+
+        set_daytime(false);
+        let mut world = empty_world(5);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, snow);
+        assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_SNOW);
+        set_daytime(true);
+    }
+
+    /// Farmland : hydratation à 7 si de l'eau est à ≤ 4 blocs, sinon séchage
+    /// d'un niveau puis retour en terre à 0.
+    #[test]
+    fn farmland_hydratation_et_sechage() {
+        data();
+        set_raining(false);
+        let dry = state_with(farmland_block(), &[("moisture", "0")]).unwrap();
+
+        // Eau à 3 blocs (dans la boîte 9×2×9) → moisture 7.
+        let mut world = empty_world(6);
+        stone_floor(&mut world, 299, 4, 12);
+        world.set_state_world(8, 300, 8, dry);
+        world.set_state_world(11, 300, 8, fluid_source_state(FluidKind::Water));
+        assert_eq!(random_tick(&mut world, (8, 300, 8), &mut 7), vec![(0, 0)]);
+        assert_eq!(
+            property(world.get_state_world(8, 300, 8), "moisture"),
+            Some("7")
+        );
+        // Borne : l'hydratation ne dépasse pas 7 et reste stable.
+        assert!(random_tick(&mut world, (8, 300, 8), &mut 7).is_empty());
+        assert_eq!(
+            property(world.get_state_world(8, 300, 8), "moisture"),
+            Some("7")
+        );
+
+        // Eau à 5 blocs (hors boîte) → séchage : 3 → 2.
+        let mut world = empty_world(7);
+        stone_floor(&mut world, 299, 4, 14);
+        let wet3 = state_with(farmland_block(), &[("moisture", "3")]).unwrap();
+        world.set_state_world(8, 300, 8, wet3);
+        world.set_state_world(13, 300, 8, fluid_source_state(FluidKind::Water));
+        random_tick(&mut world, (8, 300, 8), &mut 7);
+        assert_eq!(
+            property(world.get_state_world(8, 300, 8), "moisture"),
+            Some("2")
+        );
+
+        // Sec (0) sans eau et sans culture au-dessus → terre.
+        let mut world = empty_world(8);
+        world.set_state_world(8, 300, 8, dry);
+        random_tick(&mut world, (8, 300, 8), &mut 7);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_DIRT);
+    }
+
+    /// Une culture au-dessus « maintient » le farmland sec (pas de retour en
+    /// terre) ; la pluie hydrate à 7.
+    #[test]
+    fn farmland_maintenu_par_une_culture() {
+        data();
+        set_raining(false);
+        let dry = state_with(farmland_block(), &[("moisture", "0")]).unwrap();
+        let mut world = empty_world(9);
+        world.set_state_world(8, 300, 8, dry);
+        world.set_state_world(8, 301, 8, state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap());
+        random_tick(&mut world, (8, 300, 8), &mut 7);
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            farmland_block(),
+            "maintenu"
+        );
+
+        // Pluie + ciel visible au-dessus → hydratation à 7. Le biome au point
+        // doit être pluvieux (`RAIN`) : on choisit une position/graine dont le
+        // biome n'est ni enneigé ni sec (un biome froid ou désertique ne
+        // déclenche pas `isRainingAt`).
+        set_raining(true);
+        let (rain_seed, rx, rz) = [0u32, 1, 2, 3, 4, 5, 42, 10, 12345]
+            .into_iter()
+            .find_map(|seed| {
+                let probe = empty_world(seed);
+                (0..16).find_map(|x| {
+                    (0..16).find_map(|z| {
+                        if precipitation_at(&probe, (x, 301, z))
+                            == Some(Precipitation::Rain)
+                        {
+                            Some((seed, x, z))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            })
+            .expect("une position de biome pluvieux");
+        let mut world = empty_world(rain_seed);
+        world.set_state_world(rx, 300, rz, dry);
+        world.set_state_world(rx, 301, rz, state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap());
+        random_tick(&mut world, (rx, 300, rz), &mut 7);
+        assert_eq!(
+            property(world.get_state_world(rx, 300, rz), "moisture"),
+            Some("7")
+        );
+        set_raining(false);
+    }
+
+    /// `FarmBlock.fallOn` : une chute > 0,5 d'un joueur tasse le farmland en
+    /// terre ; sans chute, avec un volume insuffisant ou en mode sans
+    /// griefing pour un mob, rien ne change.
+    #[test]
+    fn farmland_trample_par_une_chute() {
+        data();
+        let farmland = state_with(farmland_block(), &[("moisture", "7")]).unwrap();
+        let mut world = empty_world(31);
+        world.set_state_world(8, 300, 8, farmland);
+
+        // Chute de 0,5 : pas de tassement (seuil strict).
+        let mut rng = 1;
+        assert!(try_trample_farmland(
+            &mut world,
+            (8, 300, 8),
+            0.5,
+            true,
+            true,
+            true,
+            0.6,
+            1.8,
+            &mut rng
+        )
+        .is_empty());
+        assert_eq!(world.get_block_world(8, 300, 8), farmland_block());
+
+        // Joueur qui tombe de 3 blocs : tassement en terre.
+        world.set_state_world(8, 300, 8, farmland);
+        let mut rng = 1;
+        let dirty = try_trample_farmland(
+            &mut world,
+            (8, 300, 8),
+            3.0,
+            true,
+            true,
+            true,
+            0.6,
+            1.8,
+            &mut rng,
+        );
+        assert_eq!(dirty, vec![(0, 0)]);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_DIRT);
+
+        // Mob sans griefing : farmland intact.
+        world.set_state_world(8, 300, 8, farmland);
+        assert!(try_trample_farmland(
+            &mut world,
+            (8, 300, 8),
+            3.0,
+            true,
+            false,
+            false,
+            0.6,
+            1.8,
+            &mut rng
+        )
+        .is_empty());
+        assert_eq!(world.get_block_world(8, 300, 8), farmland_block());
+
+        // Petit mob (volume ≤ 0,512) : intact même avec griefing.
+        assert!(try_trample_farmland(
+            &mut world,
+            (8, 300, 8),
+            3.0,
+            true,
+            false,
+            true,
+            0.5,
+            2.0,
+            &mut rng
+        )
+        .is_empty());
+        assert_eq!(world.get_block_world(8, 300, 8), farmland_block());
+    }
+
+    /// L'herbe s'étend sur la terre voisine le jour, pas la nuit ; recouverte
+    /// d'un bloc plein, elle redevient de la terre.
+    #[test]
+    fn herbe_s_etend_et_se_retracte() {
+        data();
+        set_daytime(true);
+        set_raining(false);
+        let mut world = empty_world(11);
+        world.set_block_world(8, 300, 8, BLOCK_GRASS_BLOCK);
+        // Anneau de terre autour (sans la colonne au-dessus de l'herbe, sinon
+        // le ciel est masqué et l'herbe redevient de la terre).
+        for dx in -1..=1 {
+            for dy in -3..=0 {
+                for dz in -1..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    world.set_block_world(8 + dx, 300 + dy, 8 + dz, BLOCK_DIRT);
+                }
+            }
+        }
+        let mut rng = 0xC0FF_EE00u32;
+        let mut spread = false;
+        for _ in 0..50 {
+            if !tick_grass(&mut world, (8, 300, 8), &mut rng).is_empty() {
+                spread = true;
+                break;
+            }
+        }
+        assert!(spread, "l'herbe s'étend sur la terre en ≤ 50 random ticks");
+        let mut grown = false;
+        for dx in -1..=1 {
+            for dy in -3..=1 {
+                for dz in -1..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    if world.get_block_world(8 + dx, 300 + dy, 8 + dz) == BLOCK_GRASS_BLOCK {
+                        grown = true;
+                    }
+                }
+            }
+        }
+        assert!(grown, "au moins une terre voisine est devenue de l'herbe");
+
+        // Nuit : la lumière au-dessus (4) < 9 → pas d'extension.
+        set_daytime(false);
+        let mut world = empty_world(12);
+        world.set_block_world(8, 300, 8, BLOCK_GRASS_BLOCK);
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if dx != 0 || dz != 0 {
+                    world.set_block_world(8 + dx, 300, 8 + dz, BLOCK_DIRT);
+                }
+            }
+        }
+        let mut rng = 0xC0FF_EE00u32;
+        for _ in 0..50 {
+            assert!(tick_grass(&mut world, (8, 300, 8), &mut rng).is_empty());
+        }
+        for (x, z) in [(7, 8), (9, 8), (8, 7), (8, 9)] {
+            assert_eq!(world.get_block_world(x, 300, z), BLOCK_DIRT);
+        }
+        set_daytime(true);
+
+        // Recouverte d'un bloc plein : retour en terre.
+        let mut world = empty_world(13);
+        world.set_block_world(8, 300, 8, BLOCK_GRASS_BLOCK);
+        world.set_block_world(8, 301, 8, BLOCK_STONE);
+        tick_grass(&mut world, (8, 300, 8), &mut 0x1234);
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_DIRT);
+    }
+
+    /// Ciel / lumière : la colonne est ouverte sur un chunk vide, un bloc plein
+    /// la ferme ; la nuit la lumière du ciel tombe à 4.
+    #[test]
+    fn lumiere_du_ciel_approchee() {
+        data();
+        let mut world = empty_world(14);
+        assert!(sky_open(&world, (8, 300, 8)));
+        assert_eq!(light_at(&world, (8, 300, 8)), 15);
+        world.set_block_world(8, 320, 8, BLOCK_STONE);
+        assert!(!sky_open(&world, (8, 300, 8)));
+        assert_eq!(light_at(&world, (8, 300, 8)), 0);
+        set_daytime(false);
+        assert_eq!(light_at(&world, (9, 319, 8)), 4);
+        set_daytime(true);
+        // Chunk non chargé → repli sûr.
+        assert!(!sky_open(&world, (100, 300, 100)));
+    }
+
+    /// Le dispatch : les 5 blocs sont candidats et classés « comportement
+    /// monde ».
+    #[test]
+    fn dispatch_et_candidats() {
+        data();
+        for (name, state) in [
+            ("ice", ice_state()),
+            ("snow", state_with(BLOCK_SNOW, &[("layers", "1")]).unwrap()),
+            (
+                "farmland",
+                state_with(farmland_block(), &[("moisture", "0")]).unwrap(),
+            ),
+            (
+                "grass_block",
+                crate::world::block::default_state(BLOCK_GRASS_BLOCK),
+            ),
+        ] {
+            let _ = name;
+            assert_eq!(random_tick_dispatch(state), RandomTickKind::World);
+        }
+        let candidates = candidate_blocks();
+        for name in ["ice", "snow", "farmland", "grass_block", "mycelium"] {
+            let id = crate::minecraft_data::id_by_name(name).unwrap();
+            assert!(candidates.contains(&id), "{name} candidat");
+        }
+        assert!(
+            !candidates.contains(&BLOCK_OAK_LEAVES),
+            "les feuilles ont leur module"
+        );
+        assert_eq!(
+            random_tick_dispatch(crate::world::block::default_state(BLOCK_STONE)),
+            RandomTickKind::None
+        );
+    }
+
+    /// L'eau placée dans le monde n'est pas confondue avec un bloc solide
+    /// (garde-fou de `is_near_water`).
+    #[test]
+    fn eau_pleine_reconnue() {
+        data();
+        let mut world = empty_world(15);
+        world.set_state_world(4, 300, 4, fluid_source_state(FluidKind::Water));
+        assert!(is_near_water(&world, (8, 300, 8)));
+        assert_eq!(
+            fluid_of_state(world.get_state_world(4, 300, 4)),
+            Some(FluidKind::Water)
+        );
+        let _ = BLOCK_WATER;
+    }
+
+    /// `Biome.getPrecipitationAt` / `Level.isRainingAt` : pluie, neige, biome
+    /// sec et seuil de température 0,15 ; helper pur `is_raining_at_biome`.
+    #[test]
+    fn precipitations_par_biome_pluie_neige_sec() {
+        data();
+        assert_eq!(precipitation(true, 0.149), Precipitation::Snow);
+        assert_eq!(precipitation(true, 0.15), Precipitation::Rain);
+        assert_eq!(precipitation(true, -0.7), Precipitation::Snow);
+        assert_eq!(precipitation(false, 2.0), Precipitation::None);
+        assert_eq!(precipitation(false, -0.7), Precipitation::None);
+
+        let reg = crate::world::gen::biome::biome_registry().expect("registre de biomes");
+        let biome_of = |key: &str| {
+            crate::world::gen::biome::biome(reg.id(key).unwrap_or_else(|| panic!("{key}")))
+                .unwrap_or_else(|| panic!("biome {key}"))
+        };
+        let plains = biome_of("minecraft:plains");
+        let snowy = biome_of("minecraft:snowy_plains");
+        let desert = biome_of("minecraft:desert");
+        // y 64 (Vanilla) : sous le seuil d'altitude 80.
+        assert_eq!(plains.get_precipitation_at(0, 64, 0), Precipitation::Rain);
+        assert_eq!(snowy.get_precipitation_at(0, 64, 0), Precipitation::Snow);
+        assert_eq!(desert.get_precipitation_at(0, 64, 0), Precipitation::None);
+        assert!(plains.warm_enough_to_rain(0, 64, 0));
+        assert!(!snowy.warm_enough_to_rain(0, 64, 0));
+        assert!(!desert.has_precipitation);
+
+        // `Level.isRainingAt` : uniquement RAIN, pluie active et ciel ouvert.
+        assert!(is_raining_at_biome(true, true, Precipitation::Rain));
+        assert!(!is_raining_at_biome(true, true, Precipitation::Snow));
+        assert!(!is_raining_at_biome(true, true, Precipitation::None));
+        assert!(!is_raining_at_biome(false, true, Precipitation::Rain));
+        assert!(!is_raining_at_biome(true, false, Precipitation::Rain));
+
+        // Résolution monde : `biome_at` convertit y moteur → y Vanilla.
+        let mut world = World::with_seed(42);
+        world.chunks.insert(
+            (0, 0),
+            Arc::new(Mutex::new(Chunk::new(0, 0))),
+        );
+        let pos = (8, 64, 8);
+        let vanilla_y = world.dimension.to_vanilla_y(64);
+        let expected = crate::world::gen::worldgen_biome_at(42, 8, vanilla_y, 8)
+            .and_then(crate::world::gen::biome::biome)
+            .map(|b| b.key);
+        assert_eq!(biome_at(&world, pos).map(|b| b.key), expected);
+        let precip = precipitation_at(&world, pos).expect("précipitation worldgen");
+        assert_eq!(
+            is_raining_at_with(&world, pos, true),
+            sky_open(&world, pos) && precip == Precipitation::Rain
+        );
+    }
+
+    /// Facteurs `makeStuckInBlock` : buisson à baies (0,8/0,75/0,8, toute
+    /// LivingEntity sauf renard/abeille) et poudreuse (0,9/1,5/0,9 ; pour une
+    /// LivingEntity seulement si le bloc aux pieds est de la poudreuse) ;
+    /// consommation `Entity.move` et scan d'AABB.
+    #[test]
+    fn facteurs_make_stuck_in_block_vanilla() {
+        let bush = stuck_multiplier_for_block("sweet_berry_bush", true, false, false);
+        assert_eq!(
+            bush,
+            Some(Vector3::new(0.8, 0.75, 0.8)),
+            "SweetBerryBushBlock : 0,8/0,75/0,8"
+        );
+        assert_eq!(
+            stuck_multiplier_for_block("sweet_berry_bush", true, true, false),
+            None,
+            "renard/abeille exclus du buisson"
+        );
+        assert_eq!(
+            stuck_multiplier_for_block("sweet_berry_bush", false, false, false),
+            None
+        );
+        assert_eq!(
+            stuck_multiplier_for_block("powder_snow", true, false, true),
+            Some(Vector3::new(0.9, 1.5, 0.9)),
+            "PowderSnowBlock : 0,9/1,5/0,9"
+        );
+        assert_eq!(
+            stuck_multiplier_for_block("powder_snow", true, false, false),
+            None,
+            "LivingEntity : exigé que le bloc aux pieds soit de la poudreuse"
+        );
+        assert_eq!(
+            stuck_multiplier_for_block("powder_snow", false, false, false),
+            Some(Vector3::new(0.9, 1.5, 0.9)),
+            "non-LivingEntity : toujours ralentie"
+        );
+
+        // `Entity.move` : multiplication puis remise à zéro du facteur.
+        let mut delta = Vector3::new(0.5, -0.2, 0.25);
+        let mut stuck = Vector3::new(0.8, 0.75, 0.8);
+        assert!(consume_stuck_speed(&mut delta, &mut stuck));
+        assert!((delta.x - 0.4).abs() < 1e-6);
+        assert!((delta.y - -0.15).abs() < 1e-6);
+        assert!((delta.z - 0.2).abs() < 1e-6);
+        assert_eq!(stuck, Vector3::new(0.0, 0.0, 0.0));
+        // Facteur nul ou sous 1e-7 : inchangé, pas consommé.
+        let mut unchanged = Vector3::new(0.5, 0.0, 0.0);
+        assert!(!consume_stuck_speed(&mut unchanged, &mut stuck));
+        assert_eq!(unchanged, Vector3::new(0.5, 0.0, 0.0));
+        let mut tiny = Vector3::new(0.0, 0.0, 1.0e-5);
+        assert!(!consume_stuck_speed(&mut unchanged, &mut tiny));
+        assert!((tiny.z - 1.0e-5).abs() < 1e-12);
+
+        // Scan d'AABB : buisson au pied du joueur, puis poudreuse.
+        data();
+        let mut world = empty_world(41);
+        let aabb = crate::physics::Aabb::new(
+            cgmath::Point3::new(8.5, 300.0, 8.5),
+            0.6,
+            1.8,
+        );
+        let bush_id = crate::minecraft_data::id_by_name("sweet_berry_bush").unwrap();
+        world.set_state_world(8, 300, 8, default_state(bush_id));
+        assert_eq!(
+            stuck_multiplier_in_aabb(&world, &aabb, (8, 300, 8), true, false),
+            Some(Vector3::new(0.8, 0.75, 0.8))
+        );
+        assert_eq!(
+            stuck_multiplier_in_aabb(&world, &aabb, (8, 300, 8), true, true),
+            None,
+            "renard/abeille : pas ralenti par le buisson"
+        );
+        // Cellule voisine (hors AABB) : ignorée.
+        world.set_state_world(8, 300, 8, BLOCK_AIR);
+        world.set_state_world(9, 300, 8, default_state(bush_id));
+        assert_eq!(
+            stuck_multiplier_in_aabb(&world, &aabb, (8, 300, 8), true, false),
+            None
+        );
+        // Poudreuse : le facteur n'est posé que si les pieds sont dans la
+        // poudreuse ; la tête seule ne suffit pas pour une LivingEntity.
+        let powder = crate::minecraft_data::id_by_name("powder_snow").unwrap();
+        world.set_state_world(8, 301, 8, default_state(powder));
+        assert_eq!(
+            stuck_multiplier_in_aabb(&world, &aabb, (8, 300, 8), true, false),
+            None,
+            "poudreuse à la tête seulement : pas de stuck"
+        );
+        world.set_state_world(8, 300, 8, default_state(powder));
+        assert_eq!(
+            stuck_multiplier_in_aabb(&world, &aabb, (8, 300, 8), true, false),
+            Some(Vector3::new(0.9, 1.5, 0.9))
+        );
+    }
+
+    /// `PowderSnowBlock.entityInside` : destruction si en feu et
+    /// (`mobGriefing` ou joueur) et `mayInteract`.
+    #[test]
+    fn destruction_poudreuse_par_entite_en_feu() {
+        assert!(powder_snow_breaks_on_fire(true, true, false, true));
+        assert!(powder_snow_breaks_on_fire(true, true, true, true));
+        assert!(powder_snow_breaks_on_fire(true, false, true, true));
+        assert!(!powder_snow_breaks_on_fire(true, false, false, true));
+        assert!(!powder_snow_breaks_on_fire(false, true, true, true));
+        assert!(!powder_snow_breaks_on_fire(true, true, true, false));
+    }
+}
+
+/// `ServerLevel.tickChunk` — phase `iceandsnow` : un échantillon 1/16 par chunk
+/// (`getHeightmapPos(MOTION_BLOCKING)` + `Biome.shouldFreeze/shouldSnow`).
+///
+/// - `shouldFreeze` : biome froid, bloc de lumière < 10, eau au sol → glace ;
+/// - `shouldSnow` : biome froid + règle `snowAccumulationHeight` (≤ 8) → couche
+///   de neige (ou incrément des `layers` existants).
+///
+/// Le sommet est le premier air au-dessus du bloc non-air le plus haut de la
+/// colonne (équivalent `MOTION_BLOCKING` sur un chunk chargé).
+pub fn ice_and_snow_tick(
+    world: &mut crate::world::world::World,
+    rng: &mut u32,
+) -> Vec<crate::world::world::ChunkKey> {
+    use crate::world::chunk::{BLOCK_AIR, BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+    let mut dirty = Vec::new();
+    if !is_installed() || !is_raining() {
+        return dirty;
+    }
+    let snow_max = world.snow_accumulation_height.clamp(0, 8) as u32;
+    let water = crate::minecraft_data::id_by_name("water").unwrap_or(BLOCK_WATER);
+    let ice = ice_block();
+    let snow = snow_block();
+    let snow_default = crate::world::block::default_state(snow);
+
+    let mut keys: Vec<crate::world::world::ChunkKey> = world.chunks.keys().copied().collect();
+    keys.sort_unstable();
+    for key in keys {
+        if crate::entity::rand_int(rng, 16) != 0 {
+            continue;
+        }
+        let lx = crate::entity::rand_int(rng, CHUNK_SIZE_X as u32) as i32;
+        let lz = crate::entity::rand_int(rng, CHUNK_SIZE_Z as u32) as i32;
+        let x = key.0 * CHUNK_SIZE_X as i32 + lx;
+        let z = key.1 * CHUNK_SIZE_Z as i32 + lz;
+        let Some(arc) = world.get_chunk(key.0, key.1) else {
+            continue;
+        };
+        let mut ground: Option<i32> = None;
+        {
+            let Ok(chunk) = arc.lock() else {
+                continue;
+            };
+            // `Heightmap.Types.MOTION_BLOCKING` : blocs **solides** ou fluides
+            // uniquement (le feu, les plantes, la neige fine ne bloquent pas).
+            for y in (0..CHUNK_SIZE_Y).rev() {
+                let b = chunk.get_block(lx as usize, y, lz as usize);
+                if b == BLOCK_AIR {
+                    continue;
+                }
+                let solid = crate::minecraft_data::collision_boxes(b)
+                    .map(|boxes| !boxes.is_empty())
+                    .unwrap_or(false);
+                if solid || crate::minecraft_data::is_fluid(b) {
+                    ground = Some(y as i32);
+                    break;
+                }
+            }
+        }
+        let Some(gy) = ground else {
+            continue;
+        };
+        let ay = gy + 1;
+        if ay < 0 || ay >= CHUNK_SIZE_Y as i32 {
+            continue;
+        }
+        let Some(biome) = biome_at(world, (x, ay, z)) else {
+            continue;
+        };
+        // `Biome.shouldFreeze`/`shouldSnow` : température du biome au point
+        // (y Vanilla ; `warmEnoughToRain` = ≥ 0,15) ; `has_precipitation` fait
+        // partie de `getPrecipitationAt` mais `shouldSnow` ne teste que la
+        // température, aussi c'est `cold_enough_to_snow` qui décide ici.
+        let vanilla_y = world.dimension.to_vanilla_y(ay);
+        if !biome.cold_enough_to_snow(x, vanilla_y, z) {
+            continue;
+        }
+        // `Biome.shouldFreeze` : `getBrightness(BLOCK) < 10` et eau au sol.
+        let light = crate::world::chunk::light::block_light_of(world.get_light_world(x, gy, z));
+        if light < 10 && world.get_block_world(x, gy, z) == water {
+            world.set_state_world(x, gy, z, crate::world::block::default_state(ice));
+            dirty.push(key);
+        }
+        // `Biome.shouldSnow` : sur un bloc supportant la neige (pas d'eau).
+        // La pluie globale (`is_raining()`) est déjà vérifiée en tête ; le
+        // biome froid peut produire de la **neige** (`isRainingAt` ne compte
+        // que `RAIN` et ne doit donc pas être utilisé ici).
+        if snow_max > 0
+            && world.get_block_world(x, ay, z) == BLOCK_AIR
+            && world.get_block_world(x, gy, z) != water
+        {
+            world.set_state_world(x, ay, z, snow_default);
+            dirty.push(key);
+        } else if snow_max > 0
+            && crate::world::block::block_of_state(world.get_state_world(x, ay, z)) == snow
+        {
+            let state = world.get_state_world(x, ay, z);
+            if let Some(layers) = crate::world::block::property(state, "layers")
+                .and_then(|v| v.parse::<u32>().ok())
+            {
+                if layers < snow_max.min(8) {
+                    if let Some(next) = crate::world::block::state_with(
+                        snow,
+                        &[("layers", (layers + 1).to_string().as_str())],
+                    ) {
+                        world.set_state_world(x, ay, z, next);
+                        dirty.push(key);
+                    }
+                }
+            }
+        }
+    }
+    dirty.sort_unstable();
+    dirty.dedup();
+    dirty
+}

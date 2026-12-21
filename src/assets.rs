@@ -1,0 +1,754 @@
+use image::{Rgba, RgbaImage};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::BufReader;
+use std::path::{Component, Path, PathBuf};
+use zip::ZipArchive;
+
+/// Préfixes du client JAR dont le chemin est déjà celui lu par le moteur :
+/// `assets/minecraft/textures/block/dirt.png` → `./assets/minecraft/textures/block/dirt.png`.
+/// Les noms `models`, `blockstates`, `font`… sont volontairement exhaustifs :
+/// un JAR récent peut en contenir certains et pas d'autres, l'absence est
+/// simplement ignorée.
+const JAR_PREFIXES: [&str; 11] = [
+    "assets/minecraft/textures/",
+    "assets/minecraft/models/",
+    "assets/minecraft/blockstates/",
+    "assets/minecraft/font/",
+    "assets/minecraft/texts/",
+    "assets/minecraft/shaders/",
+    "assets/minecraft/particles/",
+    "assets/minecraft/atlases/",
+    "assets/minecraft/lang/",
+    "assets/minecraft/sounds/",
+    "assets/minecraft/icons/",
+];
+
+/// Index d'assets Mojang connus pour 1.20.1 (le même index sert 1.20).
+const ASSET_INDEX_NAMES: [&str; 2] = ["1.20.1.json", "1.20.json"];
+
+/// Préfixes d'objets récupérés depuis l'index (les sons/langues ne sont plus
+/// dans le client JAR depuis 1.19, de même que l'unifont, les panoramas du
+/// menu et les icônes de fenêtre).
+const INDEX_PREFIXES: [&str; 6] = [
+    "minecraft/sounds/",
+    "minecraft/lang/",
+    "minecraft/texts/",
+    "minecraft/textures/gui/title/background/panorama_",
+    "minecraft/icons/",
+    "minecraft/font/",
+];
+
+/// Extrait les ressources Vanilla vers les chemins **exacts** lus par le
+/// moteur : `./assets/minecraft/textures/…`, `models/`, `blockstates/`… Les
+/// sons et les langues viennent de l'index d'assets de l'installation
+/// (`~/.minecraft/assets`), car ils ne sont plus dans le JAR depuis 1.19.
+///
+/// Sans JAR ni index, seules des textures de secours sont générées ; le moteur
+/// audio synthétise alors ses sons (`audio::synth`). Cette fonction ne panique
+/// jamais pour un asset manquant : elle affiche un message et continue.
+pub fn extract_vanilla_assets() {
+    let extract_dir = Path::new("./assets");
+    let Some(home_dir) = dirs::home_dir() else {
+        eprintln!("assets : répertoire personnel introuvable, textures de secours seulement");
+        generate_fallback_textures(extract_dir);
+        return;
+    };
+
+    let minecraft_dir = home_dir.join(".minecraft");
+    let jar_candidates = [
+        minecraft_dir.join("versions/1.20.1/1.20.1.jar"),
+        minecraft_dir.join("versions/1.20/1.20.jar"),
+    ];
+
+    let mut jar_found = false;
+    for jar_path in &jar_candidates {
+        if !jar_path.exists() {
+            continue;
+        }
+        jar_found = true;
+        match extract_jar_assets(jar_path, extract_dir) {
+            Ok(count) => {
+                if count == 0 {
+                    eprintln!(
+                        "assets : {} déjà extrait ou sans fichier utile",
+                        jar_path.display()
+                    );
+                }
+            }
+            Err(err) => eprintln!("assets : impossible de lire {} ({err})", jar_path.display()),
+        }
+        // Le premier JAR trouvé gagne (1.20.1 prioritaire sur 1.20).
+        break;
+    }
+
+    if !jar_found {
+        eprintln!(
+            "assets : client JAR 1.20.1/1.20 introuvable sous {} ; \
+             utilisation des textures de secours (installez Minecraft ou lancez le launcher)",
+            minecraft_dir.display()
+        );
+    }
+
+    let index_count = extract_index_assets(&minecraft_dir, extract_dir);
+    if index_count > 0 {
+        eprintln!("assets : {index_count} objet(s) extrait(s) de l'index Mojang");
+    }
+
+    // Les textures de secours ne complètent que les fichiers absents : un
+    // asset légitime déjà présent (dépôt ou JAR) n'est jamais écrasé.
+    if !extract_dir
+        .join("minecraft/textures/block/dirt.png")
+        .exists()
+    {
+        generate_fallback_textures(extract_dir);
+    }
+}
+
+/// Extrait les préfixes utiles du JAR vers `extract_dir`. Retourne le nombre de
+/// fichiers écrits ; une entrée invalide (chemin absolu, `..`) est refusée sans
+/// interrompre les autres.
+fn extract_jar_assets(jar_path: &Path, extract_dir: &Path) -> Result<usize, String> {
+    let file = File::open(jar_path).map_err(|e| format!("ouverture : {e}"))?;
+    let reader = BufReader::new(file);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("archive ZIP : {e}"))?;
+
+    fs::create_dir_all(extract_dir).map_err(|e| format!("dossier assets : {e}"))?;
+
+    let mut extracted_count = 0;
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("entrée ZIP {i} : {e}"))?;
+        let name = file.name().to_string();
+        if name.ends_with('/') || !JAR_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+
+        let Some(relative) = name.strip_prefix("assets/") else {
+            continue;
+        };
+        let Some(dest_path) = safe_join(extract_dir, relative) else {
+            eprintln!("assets : chemin ZIP refusé (traversée) : {name}");
+            continue;
+        };
+
+        // Le JAR 1.20.1 contient des placeholders 1×1 pour le panorama ; ne
+        // jamais écraser un vrai fichier (plus gros) déjà présent.
+        if let Ok(meta) = dest_path.metadata() {
+            if meta.len() == file.size() {
+                continue;
+            }
+            if meta.len() > file.size() && file.size() < 512 {
+                continue;
+            }
+        }
+        if name.contains("gui/title/background/panorama_") && dest_path.exists() {
+            continue;
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+
+        let Ok(mut outfile) = File::create(&dest_path) else {
+            eprintln!("assets : impossible de créer {}", dest_path.display());
+            continue;
+        };
+        if std::io::copy(&mut file, &mut outfile).is_err() {
+            eprintln!("assets : écriture incomplète {}", dest_path.display());
+            continue;
+        }
+        extracted_count += 1;
+    }
+
+    // `sounds.json` vit hors du dossier `sounds/` : table des événements
+    // sonores Vanilla, miroir de `audio::footsteps`.
+    if let Ok(mut sound_list) = archive.by_name("assets/minecraft/sounds.json") {
+        let dest = extract_dir.join("minecraft/sounds.json");
+        let same_size = dest
+            .metadata()
+            .map(|m| m.len() == sound_list.size())
+            .unwrap_or(false);
+        if !same_size {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).ok();
+            }
+            if let Ok(mut out) = File::create(dest) {
+                std::io::copy(&mut sound_list, &mut out).ok();
+                extracted_count += 1;
+            }
+        }
+    }
+
+    Ok(extracted_count)
+}
+
+/// Candidats d'index, du plus explicite au plus générique : noms `1.20.1`/`1.20`
+/// puis l'identifiant réel (`assetIndex.id`, par exemple `5.json`) déclaré
+/// dans le manifeste de version de l'installation officielle.
+fn asset_index_candidates(minecraft_dir: &Path, indexes_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = ASSET_INDEX_NAMES
+        .iter()
+        .map(|name| indexes_dir.join(name))
+        .collect();
+    for version in ["1.20.1", "1.20"] {
+        let metadata = minecraft_dir
+            .join("versions")
+            .join(version)
+            .join(format!("{version}.json"));
+        let Ok(text) = fs::read_to_string(metadata) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(id) = value
+            .get("assetIndex")
+            .and_then(|index| index.get("id"))
+            .and_then(Value::as_str)
+        {
+            candidates.push(indexes_dir.join(format!("{id}.json")));
+        }
+    }
+    candidates
+}
+
+/// Extrait les objets de l'index Mojang (`~/.minecraft/assets/indexes/1.20*.json`).
+/// Chaque objet est vérifié par SHA-1 avant copie ; un objet absent ou corrompu
+/// est ignoré (l'utilisateur peut avoir une installation partielle).
+fn extract_index_assets(minecraft_dir: &Path, extract_dir: &Path) -> usize {
+    let assets_dir = minecraft_dir.join("assets");
+    let indexes_dir = assets_dir.join("indexes");
+    let Some(index_path) = asset_index_candidates(minecraft_dir, &indexes_dir)
+        .into_iter()
+        .find(|path| path.exists())
+    else {
+        return 0;
+    };
+
+    let index_text = match fs::read_to_string(&index_path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!(
+                "assets : lecture de {} impossible ({err})",
+                index_path.display()
+            );
+            return 0;
+        }
+    };
+    let index: Value = match serde_json::from_str(&index_text) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("assets : index invalide {} ({err})", index_path.display());
+            return 0;
+        }
+    };
+    let Some(objects) = index.get("objects").and_then(Value::as_object) else {
+        return 0;
+    };
+
+    let mut extracted = 0;
+    for (name, object) in objects {
+        if !INDEX_PREFIXES.iter().any(|p| name.starts_with(p)) && name != "minecraft/sounds.json" {
+            continue;
+        }
+        let Some(hash) = object.get("hash").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(size) = object.get("size").and_then(Value::as_u64) else {
+            continue;
+        };
+        // Un hash SHA-1 valide fait 40 caractères hexadécimaux ; le préfixe de
+        // deux caractères sert d'arborescence dans `objects/`.
+        if hash.len() != 40 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let source = assets_dir.join("objects").join(&hash[..2]).join(hash);
+        if !source.exists() {
+            continue;
+        }
+        let Some(dest_path) = safe_join(extract_dir, name) else {
+            eprintln!("assets : objet d'index refusé (traversée) : {name}");
+            continue;
+        };
+        if let Ok(meta) = dest_path.metadata() {
+            if meta.len() == size {
+                continue;
+            }
+            if meta.len() > size && size < 512 {
+                continue;
+            }
+        }
+        if name.contains("gui/title/background/panorama_") && dest_path.exists() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&source) else {
+            continue;
+        };
+        if bytes.len() as u64 != size || !sha1_hex(&bytes).eq_ignore_ascii_case(hash) {
+            eprintln!("assets : SHA-1 invalide pour {name}, objet ignoré");
+            continue;
+        }
+        if let Some(parent) = dest_path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        if fs::write(&dest_path, &bytes).is_ok() {
+            extracted += 1;
+        }
+    }
+    extracted
+}
+
+/// Joint un chemin relatif sous `base` en refusant tout composant qui
+/// permettrait de sortir de l'arborescence (absolu, `..`, préfixe Windows).
+fn safe_join(base: &Path, relative: &str) -> Option<PathBuf> {
+    if relative.is_empty() || relative.contains('\0') {
+        return None;
+    }
+    let rel = Path::new(relative);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut out = base.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir => return None,
+            _ => return None,
+        }
+    }
+    // Ceinture et bretelles : le résultat doit rester sous `base`.
+    out.starts_with(base).then_some(out)
+}
+
+/// Petit SHA-1 local (pas de dépendance supplémentaire) pour vérifier les
+/// objets de l'index avant de les copier.
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in message.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (i, word) in chunk.chunks_exact(4).take(16).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = if i < 20 {
+                ((b & c) | ((!b) & d), 0x5A82_7999)
+            } else if i < 40 {
+                (b ^ c ^ d, 0x6ED9_EBA1)
+            } else if i < 60 {
+                ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC)
+            } else {
+                (b ^ c ^ d, 0xCA62_C1D6)
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+fn generate_fallback_textures(extract_dir: &Path) {
+    // Chemin lu par le moteur. L'ancien chemin plat `assets/block/` est
+    // conservé pour les intégrations existantes, mais uniquement complété.
+    generate_block_fallbacks(&extract_dir.join("minecraft/textures/block"));
+    generate_block_fallbacks(&extract_dir.join("block"));
+}
+
+fn generate_block_fallbacks(block_dir: &Path) {
+    if fs::create_dir_all(block_dir).is_err() {
+        eprintln!("assets : impossible de créer {}", block_dir.display());
+        return;
+    }
+
+    write_if_missing(&block_dir.join("dirt.png"), create_dirt_texture);
+    write_if_missing(
+        &block_dir.join("grass_block_top.png"),
+        create_grass_top_texture,
+    );
+    write_if_missing(
+        &block_dir.join("grass_block_side.png"),
+        create_grass_side_texture,
+    );
+    write_if_missing(&block_dir.join("stone.png"), create_stone_texture);
+    // Overlay de minage : les 10 stades de fissures (destroy_stage_0..9), pour
+    // que les cracks restent visibles même sans JAR Vanilla.
+    create_destroy_stage_textures(block_dir);
+}
+
+fn write_if_missing(path: &Path, create: fn(&Path)) {
+    if !path.exists() {
+        create(path);
+    }
+}
+
+/// Texture Minecraft Dirt classique 16x16
+fn create_dirt_texture(path: &Path) {
+    let mut img = RgbaImage::new(16, 16);
+    // Palette dirt Minecraft classique (brun foncé, moyen, clair)
+    let palette = [
+        Rgba([134, 96, 67, 255]),
+        Rgba([121, 85, 58, 255]),
+        Rgba([148, 106, 74, 255]),
+        Rgba([110, 78, 53, 255]),
+        Rgba([97, 67, 44, 255]),
+    ];
+    for y in 0..16 {
+        for x in 0..16 {
+            let seed = (x * 37 + y * 59 + (x ^ y) * 17) % palette.len();
+            img.put_pixel(x as u32, y as u32, palette[seed]);
+        }
+    }
+    img.save(path).expect("Impossible d'enregistrer dirt.png");
+}
+
+/// Texture Minecraft Grass Top classique 16x16
+fn create_grass_top_texture(path: &Path) {
+    let mut img = RgbaImage::new(16, 16);
+    // Palette vert herbe vive Minecraft
+    let palette = [
+        Rgba([89, 155, 45, 255]),
+        Rgba([100, 168, 52, 255]),
+        Rgba([79, 142, 39, 255]),
+        Rgba([115, 185, 60, 255]),
+        Rgba([71, 130, 34, 255]),
+    ];
+    for y in 0..16 {
+        for x in 0..16 {
+            let seed = (x * 43 + y * 67 + (x ^ y) * 23) % palette.len();
+            img.put_pixel(x as u32, y as u32, palette[seed]);
+        }
+    }
+    img.save(path)
+        .expect("Impossible d'enregistrer grass_block_top.png");
+}
+
+/// Texture Minecraft Grass Side classique 16x16 (herbe au-dessus avec frange qui descend sur la terre)
+fn create_grass_side_texture(path: &Path) {
+    let mut img = RgbaImage::new(16, 16);
+    let dirt_palette = [
+        Rgba([134, 96, 67, 255]),
+        Rgba([121, 85, 58, 255]),
+        Rgba([148, 106, 74, 255]),
+        Rgba([110, 78, 53, 255]),
+    ];
+    let grass_palette = [
+        Rgba([89, 155, 45, 255]),
+        Rgba([100, 168, 52, 255]),
+        Rgba([79, 142, 39, 255]),
+        Rgba([115, 185, 60, 255]),
+    ];
+
+    // Hauteur de l'herbe sur le côté par colonne x (forme de frange en zigzag Minecraft)
+    let fringe_depth = [3, 4, 3, 5, 4, 3, 4, 5, 3, 4, 5, 4, 3, 4, 5, 3];
+
+    for y in 0..16 {
+        for x in 0..16 {
+            let is_grass = y < fringe_depth[x];
+            let color = if is_grass {
+                let seed = (x * 43 + y * 67 + (x ^ y) * 23) % grass_palette.len();
+                grass_palette[seed]
+            } else {
+                let seed = (x * 37 + y * 59 + (x ^ y) * 17) % dirt_palette.len();
+                dirt_palette[seed]
+            };
+            img.put_pixel(x as u32, y as u32, color);
+        }
+    }
+    img.save(path)
+        .expect("Impossible d'enregistrer grass_block_side.png");
+}
+
+/// Texture Minecraft Stone classique 16x16
+fn create_stone_texture(path: &Path) {
+    let mut img = RgbaImage::new(16, 16);
+    // Palette roche grise avec du grain Minecraft
+    let palette = [
+        Rgba([128, 128, 128, 255]),
+        Rgba([112, 112, 112, 255]),
+        Rgba([140, 140, 140, 255]),
+        Rgba([100, 100, 100, 255]),
+        Rgba([155, 155, 155, 255]),
+        Rgba([88, 88, 88, 255]),
+    ];
+    for y in 0..16 {
+        for x in 0..16 {
+            let seed = (x * 29 + y * 71 + (x ^ y) * 31) % palette.len();
+            img.put_pixel(x as u32, y as u32, palette[seed]);
+        }
+    }
+    img.save(path).expect("Impossible d'enregistrer stone.png");
+}
+
+/// Textures de secours des 10 stades de fissures (`destroy_stage_0..9`) :
+/// motif craquelé gris avec alpha, de plus en plus dense quand le stade avance.
+/// Utilisées uniquement si le JAR Vanilla est absent (`assets.rs`) ; l'overlay
+/// lui-même ne panique jamais si un PNG manque (`render::destroy`).
+fn create_destroy_stage_textures(block_dir: &Path) {
+    for stage in 0..10u32 {
+        let path = block_dir.join(format!("destroy_stage_{}.png", stage));
+        if path.exists() {
+            continue;
+        }
+        let mut img = RgbaImage::new(16, 16);
+        let cracks = 3 + stage * 3;
+        for i in 0..cracks {
+            // Pseudo-aléatoire déterministe (LCG) : motif reproductible.
+            let seed = i
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(stage.wrapping_mul(97));
+            let x0 = (seed % 16) as i32;
+            let y0 = ((seed >> 4) % 16) as i32;
+            let dx = ((seed >> 8) % 3) as i32 - 1;
+            let dy = ((seed >> 12) % 3) as i32 - 1;
+            let len = 4 + ((seed >> 16) % 6) as i32;
+            for t in 0..len {
+                let x = x0 + dx * t;
+                let y = y0 + dy * t;
+                if (0..16).contains(&x) && (0..16).contains(&y) {
+                    let alpha = (160 + stage * 10) as u8;
+                    img.put_pixel(x as u32, y as u32, Rgba([40, 40, 40, alpha]));
+                }
+            }
+        }
+        img.save(block_dir.join(format!("destroy_stage_{}.png", stage)))
+            .expect("Impossible d'enregistrer une texture destroy_stage");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_ID: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("mcrs-assets-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("dossier temporaire");
+        root
+    }
+
+    fn write_jar(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).expect("création JAR");
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            zip.start_file(*name, options).expect("entrée ZIP");
+            zip.write_all(bytes).expect("écriture ZIP");
+        }
+        zip.finish().expect("finalisation ZIP");
+    }
+
+    #[test]
+    fn sha1_matches_known_vector() {
+        assert_eq!(sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn jar_entries_go_to_namespaced_engine_paths() {
+        let root = temp_root("jar");
+        let jar = root.join("fake.jar");
+        write_jar(
+            &jar,
+            &[
+                ("assets/minecraft/textures/block/dirt.png", b"PNG-DIRT"),
+                ("assets/minecraft/models/block/stone.json", b"{}"),
+                ("assets/minecraft/lang/en_us.json", b"{\"a\":\"b\"}"),
+                ("assets/minecraft/sounds/random/click.ogg", b"OggS"),
+                ("assets/minecraft/ignored.txt", b"nope"),
+            ],
+        );
+        let out = root.join("assets");
+        let count = extract_jar_assets(&jar, &out).expect("extraction JAR");
+        assert_eq!(count, 4);
+
+        assert_eq!(
+            fs::read(out.join("minecraft/textures/block/dirt.png")).unwrap(),
+            b"PNG-DIRT"
+        );
+        assert_eq!(
+            fs::read(out.join("minecraft/models/block/stone.json")).unwrap(),
+            b"{}"
+        );
+        assert!(out.join("minecraft/lang/en_us.json").exists());
+        assert!(out.join("minecraft/sounds/random/click.ogg").exists());
+        assert!(!out.join("minecraft/ignored.txt").exists());
+        // Plus d'écriture dans l'ancien chemin plat pour les textures du JAR.
+        assert!(!out.join("block/dirt.png").exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn missing_jar_does_not_panic_and_fallback_is_namespaced() {
+        let root = temp_root("missing");
+        let out = root.join("assets");
+        assert!(extract_jar_assets(&root.join("absent.jar"), &out).is_err());
+
+        generate_fallback_textures(&out);
+        assert!(out.join("minecraft/textures/block/dirt.png").exists());
+        assert!(out.join("minecraft/textures/block/stone.png").exists());
+        assert!(out
+            .join("minecraft/textures/block/destroy_stage_9.png")
+            .exists());
+        // Compatibilité de l'ancien chemin plat.
+        assert!(out.join("block/dirt.png").exists());
+
+        // Un fallback ne remplace pas un fichier existant.
+        let custom = b"custom";
+        fs::write(out.join("minecraft/textures/block/dirt.png"), custom).unwrap();
+        generate_fallback_textures(&out);
+        assert_eq!(
+            fs::read(out.join("minecraft/textures/block/dirt.png")).unwrap(),
+            custom
+        );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn index_objects_are_verified_and_extracted() {
+        let root = temp_root("index");
+        let minecraft = root.join(".minecraft");
+        let objects = minecraft.join("assets/objects");
+        fs::create_dir_all(minecraft.join("assets/indexes")).unwrap();
+
+        let sound = b"OggS-fake-sound";
+        let lang = b"{\"key\":\"value\"}";
+        let bad = b"corrupted";
+        let sound_hash = sha1_hex(sound);
+        let lang_hash = sha1_hex(lang);
+
+        for (hash, bytes) in [(&sound_hash, sound.as_slice()), (&lang_hash, lang)] {
+            let dir = objects.join(&hash[..2]);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(hash), bytes).unwrap();
+        }
+        let bad_hash = sha1_hex(b"expected");
+        fs::create_dir_all(objects.join(&bad_hash[..2])).unwrap();
+        fs::write(objects.join(&bad_hash[..2]).join(&bad_hash), bad).unwrap();
+
+        let index = serde_json::json!({
+            "objects": {
+                "minecraft/sounds/random/click.ogg": {
+                    "hash": sound_hash,
+                    "size": sound.len()
+                },
+                "minecraft/lang/en_us.json": {
+                    "hash": lang_hash,
+                    "size": lang.len()
+                },
+                // Hash qui ne correspond pas au contenu : doit être ignoré.
+                "minecraft/lang/bad.json": {
+                    "hash": bad_hash,
+                    "size": bad.len()
+                },
+                // Absent de objects/ : ignoré sans panique.
+                "minecraft/sounds/missing.ogg": {
+                    "hash": "0000000000000000000000000000000000000000",
+                    "size": 1
+                },
+                // Hors des préfixes indexés : ignoré.
+                "minecraft/textures/block/dirt.png": {
+                    "hash": sound_hash,
+                    "size": sound.len()
+                }
+            }
+        });
+        fs::write(
+            minecraft.join("assets/indexes/1.20.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        let out = root.join("assets");
+        let count = extract_index_assets(&minecraft, &out);
+        assert_eq!(count, 2);
+        assert_eq!(
+            fs::read(out.join("minecraft/sounds/random/click.ogg")).unwrap(),
+            sound
+        );
+        assert_eq!(
+            fs::read(out.join("minecraft/lang/en_us.json")).unwrap(),
+            lang
+        );
+        assert!(!out.join("minecraft/lang/bad.json").exists());
+        assert!(!out.join("minecraft/sounds/missing.ogg").exists());
+        assert!(!out.join("minecraft/textures/block/dirt.png").exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn path_traversal_is_refused() {
+        let root = temp_root("traversal");
+        assert!(safe_join(&root, "../evil.png").is_none());
+        assert!(safe_join(&root, "minecraft/../../evil.png").is_none());
+        assert!(safe_join(&root, "/tmp/evil.png").is_none());
+        assert_eq!(
+            safe_join(&root, "minecraft/textures/block/dirt.png"),
+            Some(root.join("minecraft/textures/block/dirt.png"))
+        );
+
+        let jar = root.join("bad.jar");
+        write_jar(
+            &jar,
+            &[
+                ("assets/minecraft/textures/../../../evil.png", b"malicious"),
+                ("assets/minecraft/textures/block/dirt.png", b"PNG"),
+            ],
+        );
+        let out = root.join("assets");
+        let count = extract_jar_assets(&jar, &out).expect("extraction JAR");
+        assert_eq!(count, 1);
+        assert!(!root.join("evil.png").exists());
+        assert!(!out.join("evil.png").exists());
+        assert!(out.join("minecraft/textures/block/dirt.png").exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+}

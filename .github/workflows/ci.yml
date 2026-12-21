@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Dépendances système (audio/X11/wayland)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libx11-dev libxi-dev libxcursor-dev \
+            libxrandr-dev libxinerama-dev libwayland-dev libxkbcommon-dev
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Compilation du client
+        run: cargo check -p minecraft_rs
+
+      - name: Tests mc-anvil (NBT/Anvil)
+        run: cargo test -p mc-anvil
+
+  packaging-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntaxe des scripts
+        run: |
+          set -euo pipefail
+          for f in scripts/package/*.sh; do
+            bash -n "$f"
+            echo "ok  $f"
+          done
+
+      - name: Validation YAML (workflows + manifeste Flatpak)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-yaml
+          python3 - <<'PY'
+          import sys
+          import yaml
+          files = [
+              ".github/workflows/ci.yml",
+              ".github/workflows/release.yml",
+              "packaging/flatpak/io.github.unstasium.MinecraftRust.yml",
+          ]
+          for path in files:
+              with open(path, encoding="utf-8") as fh:
+                  yaml.safe_load(fh)
+              print("ok ", path)
+          PY
+
+      - name: ShellCheck (informatif)
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck -x scripts/package/*.sh
+
+  # AppImage optionnel : construit un bundle réel sur push/main. Un échec
+  # (téléchargement d'appimagetool, FUSE, réseau) ne doit pas casser la CI.
+  appimage:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dépendances
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libx11-dev libxi-dev libxcursor-dev \
+            libxrandr-dev libxinerama-dev libwayland-dev libxkbcommon-dev \
+            squashfs-tools
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: appimage-${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Données Prismarine
+        run: |
+          git clone --depth 1 https://github.com/PrismarineJS/minecraft-data.git minecraft_data_json
+          test -f minecraft_data_json/data/pc/1.20/blocks.json
+      - name: Build AppImage
+        run: ./scripts/package/build_appimage.sh --no-mojang-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          if-no-files-found: ignore
+          path: dist/*.AppImage

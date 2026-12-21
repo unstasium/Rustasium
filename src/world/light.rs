@@ -1,0 +1,1871 @@
+// world/light.rs - Moteur de lumière (skylight + blocklight) Vanilla 1.20.1
+//
+// **Vérité** : `mcp_reborn` (`LevelLightEngine`, `LightEngine`, `SkyLightEngine`,
+// `BlockLightEngine`, `ChunkSkyLightSources`, `ModelBlockRenderer.
+// AmbientOcclusionFace`). Ce module en est une transcription simplifiée mais
+// fidèle sur les points qui comptent :
+//
+//   - **Stockage** : un octet par voxel dans `Chunk::light`
+//     (`skylight << 4 | blocklight`), deux nibbles comme les `DataLayer`
+//     Vanilla. `saves` stocke les états *et* un cache de lumière
+//     (`light.bin`, zlib, invalidé par empreinte des états/level) : au
+//     chargement le BFS n'est refait que pour les chunks absents du cache.
+//   - **Skylight** : 15 du haut de colonne jusqu'au **premier bloc occultant**
+//     (`getLightBlock != 0`, Vanilla `ChunkSkyLightSources.lowestSourceY`),
+//     0 en dessous ; la diffusion horizontale/verticale reprend ensuite par BFS
+//     (atténuation `niveau - max(1, filtre)` comme `LightEngine.getOpacity`).
+//   - **Blocklight** : sources = `getLightEmission` de l'état (table
+//     `blocks.json` `emitLight`, plus les états `lit=true` du fourneau (13) et
+//     de la lampe de redstone (15), Vanilla `litBlockEmission`), diffusion BFS
+//     d'atténuation 1 (par filtre).
+//   - **Mises à jour** : `set_state_world` fait une mise à jour **incrémentale**
+//     (retrait BFS de la lumière dérivée + re-diffusion), jamais un recalcul
+//     complet ; le recalcul complet est réservé au chargement/décoration/
+//     écritures hors `World` (drapeau `Chunk::light_stale`).
+//
+// Simplifications documentées (assumées) :
+//   - pas de files `enqueue` différées : le BFS est exécuté immédiatement
+//     (borné par l'atténuation ≤ 15 blocs autour de chaque changement) ;
+//   - la forme exacte des blocs (`useShapeForLightOcclusion`) n'est pas
+//     évaluée : le filtre est celui du **bloc** (`filterLight` de
+//     `blocks.json` : 0/1/15) — un escalier/dalle laisse passer la lumière
+//     comme sa table l'indique ;
+//   - les bordures inter-chunks échangent le **bloc** (pas l'état) : un
+//     fourneau allumé en bordure de chunk est vu éteint par le voisin ;
+//   - un recalcul complet de chunk ne propage que des **augmentations** vers
+//     les voisins (les baisses passent par le chemin incrémental des éditions ;
+//     décoration/aplatissement ne font que dégager le ciel).
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+
+use rayon::prelude::*;
+
+use crate::world::block::{block_of_state, property};
+use crate::world::chunk::{
+    BLOCK_BLAST_FURNACE, BLOCK_FURNACE, BLOCK_REDSTONE_LAMP, BLOCK_SMOKER, CHUNK_SIZE_X,
+    CHUNK_SIZE_Y, CHUNK_SIZE_Z,
+};
+use crate::world::world::{ChunkKey, NeighborBorders, World};
+
+/// Niveau de lumière maximal (Vanilla `LightEngine.MAX_LEVEL`).
+pub const LIGHT_MAX: u8 = 15;
+/// Lumière par défaut d'une cellule **hors** données : plein ciel (au-dessus du
+/// monde, ou voisin de chunk non chargé — comportement historique du mesher :
+/// un voisin absent compte comme de l'air).
+pub const FULL_SKY: u8 = LIGHT_MAX << 4;
+/// Pleine luminosité (ciel + blocs), comme le `0xF000F0` de Vanilla.
+pub const FULL_BRIGHT: u8 = (LIGHT_MAX << 4) | LIGHT_MAX;
+
+/// Packe `(skylight, blocklight)` en un octet (nibbles).
+#[inline]
+pub fn pack_light(sky: u8, block: u8) -> u8 {
+    ((sky & LIGHT_MAX) << 4) | (block & LIGHT_MAX)
+}
+
+/// Nibble **skylight** d'une valeur packée.
+#[inline]
+pub fn sky_light_of(packed: u8) -> u8 {
+    packed >> 4
+}
+
+/// Nibble **blocklight** d'une valeur packée.
+#[inline]
+pub fn block_light_of(packed: u8) -> u8 {
+    packed & LIGHT_MAX
+}
+
+/// Remplace le nibble skylight d'une valeur packée.
+#[inline]
+pub fn with_sky_light(packed: u8, sky: u8) -> u8 {
+    (packed & LIGHT_MAX) | ((sky & LIGHT_MAX) << 4)
+}
+
+/// Remplace le nibble blocklight d'une valeur packée.
+#[inline]
+pub fn with_block_light(packed: u8, block: u8) -> u8 {
+    (packed & (LIGHT_MAX << 4)) | (block & LIGHT_MAX)
+}
+
+// ─────────────────────── Propriétés de lumière des états ────────────────────
+
+/// Filtre de lumière d'un **bloc** (Vanilla `getLightBlock`, 0..15) : depuis
+/// `blocks.json` (`filterLight`, 0/1/15) ; repli registre (bloc occultant → 15)
+/// tant que les données Prismarine ne sont pas chargées.
+pub fn block_light_filter(block_id: u16) -> u8 {
+    match crate::minecraft_data::block_by_id(block_id) {
+        Some(info) => (info.filter_light as u8).min(LIGHT_MAX),
+        None => {
+            if crate::world::chunk::is_occluding(block_id) {
+                LIGHT_MAX
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Émission de lumière d'un **bloc** (Vanilla `getLightEmission`, 0..15),
+/// depuis `blocks.json` (`emitLight`) — l'état par défaut du bloc.
+pub fn block_light_emission(block_id: u16) -> u8 {
+    crate::minecraft_data::block_by_id(block_id)
+        .map(|info| (info.emit_light as u8).min(LIGHT_MAX))
+        .unwrap_or(0)
+}
+
+/// Filtre de lumière d'un **état** : le filtre est porté par le bloc.
+#[inline]
+pub fn state_light_filter(state: u16) -> u8 {
+    block_light_filter(block_of_state(state))
+}
+
+/// Émission de lumière d'un **état** (Vanilla `BlockState.getLightEmission`) :
+/// table par bloc, plus les émissions variables par état de 1.20.1 —
+/// `AbstractFurnaceBlock`/`RedstoneLampBlock` (`litBlockEmission(13/15)`,
+/// `lit=true`). `blocks.json` ne donne que l'état par défaut (éteint).
+pub fn state_light_emission(state: u16) -> u8 {
+    let block = block_of_state(state);
+    let base = block_light_emission(block);
+    match (block, property(state, "lit")) {
+        (BLOCK_FURNACE | BLOCK_SMOKER | BLOCK_BLAST_FURNACE, Some("true")) => base.max(13),
+        (BLOCK_REDSTONE_LAMP, Some("true")) => base.max(15),
+        _ => base,
+    }
+}
+
+/// Deux états ont-ils des **propriétés de lumière** différentes ? (Vanilla
+/// `LightEngine.hasDifferentLightProperties` : `getLightBlock` ou
+/// `getLightEmission` changent.)
+#[inline]
+pub fn light_props_differ(old_state: u16, new_state: u16) -> bool {
+    old_state != new_state
+        && (state_light_filter(old_state) != state_light_filter(new_state)
+            || state_light_emission(old_state) != state_light_emission(new_state))
+}
+
+// ─────────────────────────── Moteur de propagation ──────────────────────────
+
+/// Les deux couches Vanilla (`SkyLightEngine` / `BlockLightEngine`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Layer {
+    Sky,
+    Block,
+}
+
+/// Résultat d'une passe de recalcul parallèle.
+#[derive(Default)]
+struct LightPass {
+    /// Chunks dont la lumière a changé (à re-mailler).
+    touched: HashSet<ChunkKey>,
+    /// Chunks ayant reçu une écriture de bordure pendant la passe (candidats
+    /// à la seconde passe).
+    received: HashSet<ChunkKey>,
+}
+
+thread_local! {
+    /// Cache `light.bin` chargé par la session, consommé par le prochain
+    /// `flush_light` (même thread que le chargement du monde). Volontairement
+    /// local au thread : deux chargements concurrents (tests) ne se marchent
+    /// pas dessus.
+    static PENDING_LIGHT_CACHE: RefCell<Option<crate::saves::LightCache>> =
+        const { RefCell::new(None) };
+}
+
+/// Installe un cache de lumière pour le prochain flush du thread courant.
+pub fn install_light_cache(cache: crate::saves::LightCache) {
+    PENDING_LIGHT_CACHE.with(|slot| {
+        *slot.borrow_mut() = Some(cache);
+    });
+}
+
+/// Jette un éventuel cache non consommé (ex. flush sans chunk en attente).
+pub fn clear_light_cache() {
+    PENDING_LIGHT_CACHE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn take_light_cache() -> Option<crate::saves::LightCache> {
+    PENDING_LIGHT_CACHE.with(|slot| slot.borrow_mut().take())
+}
+
+/// Les 6 directions de propagation (Vanilla `PROPAGATION_DIRECTIONS`).
+const DIRS: [(i32, i32, i32); 6] = [
+    (0, -1, 0),
+    (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
+    (-1, 0, 0),
+    (1, 0, 0),
+];
+
+/// Clé de chunk d'une position monde (division euclidienne).
+#[inline]
+fn chunk_key_of(x: i32, z: i32) -> ChunkKey {
+    (
+        x.div_euclid(CHUNK_SIZE_X as i32),
+        z.div_euclid(CHUNK_SIZE_Z as i32),
+    )
+}
+
+/// Coordonnées locales (0..16) d'une position monde.
+#[inline]
+fn local_coords(x: i32, z: i32) -> (usize, usize) {
+    (
+        x.rem_euclid(CHUNK_SIZE_X as i32) as usize,
+        z.rem_euclid(CHUNK_SIZE_Z as i32) as usize,
+    )
+}
+
+/// État **autonome** d'un recalcul complet de chunk, sans aucune référence au
+/// `World` : la préparation copie la palette (filtre/émission par voxel) et
+/// les 4 bordures voisines, puis le calcul BFS tourne entièrement dans ce
+/// buffer. Les écritures vers les chunks voisins sont **enregistrées** dans
+/// `writes` et appliquées plus tard, sur le thread principal : c'est ce qui
+/// permet de paralléliser sans verrou ni ordre non déterministe.
+struct FocusGrid {
+    key: ChunkKey,
+    sky_enabled: bool,
+    light: Box<[u8]>,
+    filter: Box<[u8]>,
+    emission: Box<[u8]>,
+    nb: NeighborBorders,
+    /// `(chunk voisin, index local dans ce chunk, couche, niveau)`.
+    writes: Vec<(ChunkKey, usize, Layer, u8)>,
+}
+
+/// Accès « grille » **incrémental** à la lumière du monde : lit/écrit une
+/// cellule en verrouillant **un chunk à la fois** (même invariant anti-
+/// interblocage que `World::neighbor_borders` : jamais deux verrous de chunk
+/// simultanés).
+struct LightGrid<'w> {
+    world: &'w World,
+    /// Chunks touchés : à re-mailler.
+    touched: HashSet<ChunkKey>,
+}
+
+impl<'w> LightGrid<'w> {
+    fn new(world: &'w World) -> Self {
+        Self {
+            world,
+            touched: HashSet::new(),
+        }
+    }
+
+    /// Verrou bref en **lecture** sur le chunk contenant `(x, z)`.
+    fn with_chunk<R>(
+        &self,
+        key: ChunkKey,
+        f: impl FnOnce(&crate::world::chunk::Chunk) -> R,
+    ) -> Option<R> {
+        let arc = self.world.chunks.get(&key)?.clone();
+        let chunk = arc.lock().ok()?;
+        Some(f(&chunk))
+    }
+
+    /// Verrou bref en **écriture** sur le chunk contenant `(x, z)`.
+    fn with_chunk_mut<R>(
+        &self,
+        key: ChunkKey,
+        f: impl FnOnce(&mut crate::world::chunk::Chunk) -> R,
+    ) -> Option<R> {
+        let arc = self.world.chunks.get(&key)?.clone();
+        let mut chunk = arc.lock().ok()?;
+        Some(f(&mut chunk))
+    }
+
+    /// Filtre de lumière d'une cellule (`None` = pas de propagation possible :
+    /// hors monde, chunk non chargé).
+    fn filter_at(&self, x: i32, y: i32, z: i32) -> Option<u8> {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return None;
+        }
+        let (lx, lz) = local_coords(x, z);
+        self.with_chunk(chunk_key_of(x, z), |c| {
+            block_light_filter(c.get_block(lx, y as usize, lz))
+        })
+    }
+
+    /// Émission de lumière d'une cellule (pour re-allumer une source retirée
+    /// par un `decrease`).
+    fn emission_at(&self, x: i32, y: i32, z: i32) -> u8 {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return 0;
+        }
+        let (lx, lz) = local_coords(x, z);
+        self.with_chunk(chunk_key_of(x, z), |c| {
+            state_light_emission(c.get_state(lx, y as usize, lz))
+        })
+        .unwrap_or(0)
+    }
+
+    /// Niveau d'une couche dans une cellule (0 hors données).
+    fn get(&self, x: i32, y: i32, z: i32, layer: Layer) -> u8 {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return 0;
+        }
+        let (lx, lz) = local_coords(x, z);
+        self.with_chunk(chunk_key_of(x, z), |c| {
+            let l = c.get_light(lx, y as usize, lz);
+            match layer {
+                Layer::Sky => sky_light_of(l),
+                Layer::Block => block_light_of(l),
+            }
+        })
+        .unwrap_or(0)
+    }
+
+    /// Écrit une couche d'une cellule sous verrou bref ; les chunks touchés
+    /// sont tracés pour le re-maillage.
+    ///
+    /// Renvoie `false` si l'écriture n'a pas eu lieu (chunk non chargé) : la
+    /// propagation BFS **ne doit pas** ré-empiler ces cellules, sinon elle
+    /// tourne à l'infini dans le vide (get = 0, set = no-op → re-push sans fin).
+    fn set(&mut self, x: i32, y: i32, z: i32, layer: Layer, value: u8) -> bool {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return false;
+        }
+        let key = chunk_key_of(x, z);
+        let (lx, lz) = local_coords(x, z);
+        let mut wrote = false;
+        self.with_chunk_mut(key, |c| {
+            let cur = c.get_light(lx, y as usize, lz);
+            let new = match layer {
+                Layer::Sky => with_sky_light(cur, value),
+                Layer::Block => with_block_light(cur, value),
+            };
+            if new != cur && c.set_light(lx, y as usize, lz, new) {
+                wrote = true;
+            }
+        });
+        if wrote {
+            self.touched.insert(key);
+        }
+        wrote
+    }
+
+    /// Diffusion d'augmentation (Vanilla `LightEngine.propagateIncrease`) :
+    /// `nouveau = niveau - max(1, filtre)` dans les 6 directions.
+    fn increase(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
+        let mut queue: VecDeque<(i32, i32, i32, u8)> = seeds.into();
+        while let Some((x, y, z, level)) = queue.pop_front() {
+            if level <= 1 {
+                continue;
+            }
+            for (dx, dy, dz) in DIRS {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                let Some(filter) = self.filter_at(nx, ny, nz) else {
+                    continue;
+                };
+                let new = level.saturating_sub(filter.max(1));
+                if new == 0 || new <= self.get(nx, ny, nz, layer) {
+                    continue;
+                }
+                // `set` échoue hors des chunks chargés / des bordures connues :
+                // ne pas empiler, sinon la diffusion tourne à l'infini.
+                if !self.set(nx, ny, nz, layer, new) {
+                    continue;
+                }
+                if new > 1 {
+                    queue.push_back((nx, ny, nz, new));
+                }
+            }
+        }
+    }
+
+    /// Après retrait, une cellule **source** se rallume à sa propre émission
+    /// (Vanilla `BlockLightEngine.propagateDecrease` : `if (l > 0)
+    /// enqueueIncrease(increaseLightFromEmission(l, ...))`).
+    fn restore_emission(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        layer: Layer,
+        increases: &mut Vec<(i32, i32, i32, u8)>,
+    ) {
+        if layer != Layer::Block {
+            return;
+        }
+        let e = self.emission_at(x, y, z);
+        if e > 0 {
+            self.set(x, y, z, layer, e);
+            increases.push((x, y, z, e));
+        }
+    }
+
+    /// Retrait de lumière (Vanilla `LightEngine.propagateDecrease`) : retire la
+    /// descendance des cellules en tête (niveau stocké avant retrait) et
+    /// re-diffuse depuis les voisins restés plus forts.
+    fn decrease(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
+        let mut queue: VecDeque<(i32, i32, i32, u8)> = VecDeque::new();
+        let mut increases: Vec<(i32, i32, i32, u8)> = Vec::new();
+        for (x, y, z, level) in seeds {
+            if level == 0 {
+                continue;
+            }
+            if !self.set(x, y, z, layer, 0) {
+                continue;
+            }
+            queue.push_back((x, y, z, level));
+            self.restore_emission(x, y, z, layer, &mut increases);
+        }
+        while let Some((x, y, z, level)) = queue.pop_front() {
+            for (dx, dy, dz) in DIRS {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                let nl = self.get(nx, ny, nz, layer);
+                if nl == 0 {
+                    continue;
+                }
+                if nl < level {
+                    if !self.set(nx, ny, nz, layer, 0) {
+                        continue;
+                    }
+                    queue.push_back((nx, ny, nz, nl));
+                    self.restore_emission(nx, ny, nz, layer, &mut increases);
+                } else {
+                    increases.push((nx, ny, nz, nl));
+                }
+            }
+        }
+        self.increase(layer, increases);
+    }
+
+    /// Rescan d'une **colonne de ciel** après un changement d'opacité à
+    /// `(x, edited_y, z)` (Vanilla `SkyLightEngine.checkNode` →
+    /// `updateSourcesInColumn`) : 15 du haut jusqu'au premier bloc occultant,
+    /// retrait des 15 devenus occultés (+ re-diffusion), puis diffusion des
+    /// nouveaux 15.
+    fn update_sky_column(&mut self, x: i32, edited_y: i32, z: i32) {
+        // Pas de bloc occultant dans la colonne → ciel jusqu'en bas (0).
+        let mut run_bottom = 0i32;
+        for y in (0..CHUNK_SIZE_Y as i32).rev() {
+            match self.filter_at(x, y, z) {
+                Some(f) if f == 0 => {}
+                _ => {
+                    run_bottom = y + 1;
+                    break;
+                }
+            }
+        }
+        let mut decreases: Vec<(i32, i32, i32, u8)> = Vec::new();
+        let mut increases: Vec<(i32, i32, i32, u8)> = Vec::new();
+        for y in run_bottom..CHUNK_SIZE_Y as i32 {
+            if self.get(x, y, z, Layer::Sky) != LIGHT_MAX {
+                self.set(x, y, z, Layer::Sky, LIGHT_MAX);
+                increases.push((x, y, z, LIGHT_MAX));
+            }
+        }
+        for y in 0..run_bottom {
+            let l = self.get(x, y, z, Layer::Sky);
+            // Les 15 de l'ancienne colonne sont retirés ; la cellule éditée
+            // l'est aussi si elle porte une lumière dérivée (Vanilla
+            // `checkNode` : `setStoredLevel(0)` + `enqueueDecrease`).
+            if l == LIGHT_MAX || (y == edited_y && l > 0) {
+                decreases.push((x, y, z, l));
+            }
+        }
+        self.decrease(Layer::Sky, decreases);
+        self.increase(Layer::Sky, increases);
+    }
+}
+
+impl FocusGrid {
+    /// Index linéaire d'une cellule **du chunk focus** (`None` si hors focus).
+    #[inline]
+    fn local_index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return None;
+        }
+        let lx = x - self.key.0 * CHUNK_SIZE_X as i32;
+        let lz = z - self.key.1 * CHUNK_SIZE_Z as i32;
+        if lx < 0 || lx >= CHUNK_SIZE_X as i32 || lz < 0 || lz >= CHUNK_SIZE_Z as i32 {
+            return None;
+        }
+        Some((y as usize * CHUNK_SIZE_X + lz as usize) * CHUNK_SIZE_X + lx as usize)
+    }
+
+    /// `(bloc, lumière)` d'une cellule d'une **bordure voisine** du focus
+    /// (indexation de `NeighborBorders` : colonnes `[z*384+y]`, lignes
+    /// `[x*384+y]`). `None` = pas de données (diagonale de coin, voisin non
+    /// chargé, hors monde).
+    fn border_cell(&self, x: i32, y: i32, z: i32) -> Option<(u16, u8)> {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return None;
+        }
+        let lx = x - self.key.0 * CHUNK_SIZE_X as i32;
+        let lz = z - self.key.1 * CHUNK_SIZE_Z as i32;
+        let yi = y as usize;
+        let (blocks, lights, idx) =
+            if lz >= 0 && lz < CHUNK_SIZE_Z as i32 && (lx == -1 || lx == CHUNK_SIZE_X as i32) {
+                let idx = lz as usize * CHUNK_SIZE_Y + yi;
+                if lx < 0 {
+                    (&self.nb.neg_x, &self.nb.neg_x_light, idx)
+                } else {
+                    (&self.nb.pos_x, &self.nb.pos_x_light, idx)
+                }
+            } else if lx >= 0 && lx < CHUNK_SIZE_X as i32 && (lz == -1 || lz == CHUNK_SIZE_Z as i32)
+            {
+                let idx = lx as usize * CHUNK_SIZE_Y + yi;
+                if lz < 0 {
+                    (&self.nb.neg_z, &self.nb.neg_z_light, idx)
+                } else {
+                    (&self.nb.pos_z, &self.nb.pos_z_light, idx)
+                }
+            } else {
+                return None;
+            };
+        let block = blocks.as_ref()?[idx];
+        let light = lights.as_ref().map_or(0, |l| l[idx]);
+        Some((block, light))
+    }
+
+    /// Filtre de lumière d'une cellule (`None` = pas de propagation possible).
+    fn filter_at(&self, x: i32, y: i32, z: i32) -> Option<u8> {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return None;
+        }
+        if let Some(i) = self.local_index(x, y, z) {
+            return Some(self.filter[i]);
+        }
+        if let Some((block, _)) = self.border_cell(x, y, z) {
+            return Some(block_light_filter(block));
+        }
+        None // diagonale de coin / voisin absent : pas d'échange
+    }
+
+    /// Niveau d'une couche dans une cellule (0 hors données).
+    fn get(&self, x: i32, y: i32, z: i32, layer: Layer) -> u8 {
+        if let Some(i) = self.local_index(x, y, z) {
+            let l = self.light[i];
+            return match layer {
+                Layer::Sky => sky_light_of(l),
+                Layer::Block => block_light_of(l),
+            };
+        }
+        if let Some((_, light)) = self.border_cell(x, y, z) {
+            return match layer {
+                Layer::Sky => sky_light_of(light),
+                Layer::Block => block_light_of(light),
+            };
+        }
+        0
+    }
+
+    /// Écrit une couche : buffer local pour le focus, **enregistrement** pour
+    /// une cellule de bordure (appliqué après le calcul, hors rayon).
+    fn set(&mut self, x: i32, y: i32, z: i32, layer: Layer, value: u8) -> bool {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return false;
+        }
+        if let Some(i) = self.local_index(x, y, z) {
+            self.light[i] = match layer {
+                Layer::Sky => with_sky_light(self.light[i], value),
+                Layer::Block => with_block_light(self.light[i], value),
+            };
+            return true;
+        }
+        if self.border_cell(x, y, z).is_none() {
+            return false; // diagonale de coin : pas de données d'échange
+        }
+        let (lx, lz) = local_coords(x, z);
+        let idx = (y as usize * CHUNK_SIZE_X + lz) * CHUNK_SIZE_X + lx;
+        self.writes.push((chunk_key_of(x, z), idx, layer, value));
+        true
+    }
+
+    /// Diffusion d'augmentation (Vanilla `LightEngine.propagateIncrease`) :
+    /// `nouveau = niveau - max(1, filtre)` dans les 6 directions.
+    fn increase(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
+        let mut queue: VecDeque<(i32, i32, i32, u8)> = seeds.into();
+        while let Some((x, y, z, level)) = queue.pop_front() {
+            if level <= 1 {
+                continue;
+            }
+            for (dx, dy, dz) in DIRS {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                let Some(filter) = self.filter_at(nx, ny, nz) else {
+                    continue;
+                };
+                let new = level.saturating_sub(filter.max(1));
+                if new == 0 || new <= self.get(nx, ny, nz, layer) {
+                    continue;
+                }
+                if !self.set(nx, ny, nz, layer, new) {
+                    continue;
+                }
+                // Cellules de **bordure** (hors focus) : terminales. On
+                // enregistre l'écriture vers le voisin sans poursuivre le BFS
+                // dans son plan — `get` y lit un instantané figé, donc les
+                // cycles de la bordure feraient exploser la file.
+                if new > 1 && self.local_index(nx, ny, nz).is_some() {
+                    queue.push_back((nx, ny, nz, new));
+                }
+            }
+        }
+    }
+
+    /// **Recalcul complet du chunk focus** (Vanilla
+    /// `SkyLightEngine.propagateLightSources` + `BlockLightEngine.
+    /// propagateLightSources`) : colonnes de ciel, sources de blocklight,
+    /// apport des bordures voisines, puis diffusion BFS.
+    fn compute_focus(&mut self) {
+        let mut sky_seeds: Vec<(i32, i32, i32, u8)> = Vec::new();
+        let mut block_seeds: Vec<(i32, i32, i32, u8)> = Vec::new();
+        let (cx, cz) = self.key;
+
+        // 1) Skylight : colonnes. `run_bottom[x][z]` = plus bas y de la colonne
+        //    encore « source » (15 du haut jusqu'au premier bloc occultant).
+        if self.sky_enabled {
+            let mut run_bottom = [[CHUNK_SIZE_Y as i32; CHUNK_SIZE_Z]; CHUNK_SIZE_X];
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    // Pas de bloc occultant → ciel 15 jusqu'en bas (0), pas 384.
+                    let mut rb = 0i32;
+                    for y in (0..CHUNK_SIZE_Y as i32).rev() {
+                        let i = (y as usize * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                        if self.filter[i] != 0 {
+                            rb = y + 1;
+                            break;
+                        }
+                    }
+                    run_bottom[x][z] = rb;
+                    for y in rb..CHUNK_SIZE_Y as i32 {
+                        let i = (y as usize * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                        self.light[i] = with_sky_light(self.light[i], LIGHT_MAX);
+                    }
+                }
+            }
+            // Graines : bas de colonne, cellules dont une colonne voisine est
+            // plus courte (Vanilla `j4 < i4`), bordures de chunk (le voisin est
+            // peut-être plus sombre).
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    let rb = run_bottom[x][z];
+                    if rb >= CHUNK_SIZE_Y as i32 {
+                        continue;
+                    }
+                    for y in rb..CHUNK_SIZE_Y as i32 {
+                        let mut seed = y == rb;
+                        if !seed {
+                            for (dx, dz) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                                let nx = x as i32 + dx;
+                                let nz = z as i32 + dz;
+                                if nx >= 0
+                                    && nx < CHUNK_SIZE_X as i32
+                                    && nz >= 0
+                                    && nz < CHUNK_SIZE_Z as i32
+                                {
+                                    if run_bottom[nx as usize][nz as usize] > y {
+                                        seed = true;
+                                        break;
+                                    }
+                                } else {
+                                    let wx = cx * CHUNK_SIZE_X as i32 + nx;
+                                    let wz = cz * CHUNK_SIZE_Z as i32 + nz;
+                                    if let Some((_, l)) = self.border_cell(wx, y, wz) {
+                                        if sky_light_of(l) < LIGHT_MAX {
+                                            seed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if seed {
+                            sky_seeds.push((
+                                cx * CHUNK_SIZE_X as i32 + x as i32,
+                                y,
+                                cz * CHUNK_SIZE_Z as i32 + z as i32,
+                                LIGHT_MAX,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Blocklight : sources (émission > 0).
+        let count = crate::world::chunk::Chunk::block_count();
+        for i in 0..count {
+            let e = self.emission[i];
+            if e == 0 {
+                continue;
+            }
+            self.light[i] = with_block_light(self.light[i], e);
+            let x = i % CHUNK_SIZE_X;
+            let z = (i / CHUNK_SIZE_X) % CHUNK_SIZE_Z;
+            let y = i / (CHUNK_SIZE_X * CHUNK_SIZE_Z);
+            block_seeds.push((
+                cx * CHUNK_SIZE_X as i32 + x as i32,
+                y as i32,
+                cz * CHUNK_SIZE_Z as i32 + z as i32,
+                e,
+            ));
+        }
+
+        // 3) Apport des bordures voisines : toute cellule voisine plus claire
+        //    que la nôtre peut diffuser chez nous (re-check des sections de
+        //    bordure, Vanilla `queueSectionData`/`retainData` côté client).
+        {
+            let mut pull_sky: Vec<(i32, i32, i32, u8)> = Vec::new();
+            let mut pull_block: Vec<(i32, i32, i32, u8)> = Vec::new();
+            let mut push_side =
+                |lights: &Option<Box<[u8]>>,
+                 our_index: &dyn Fn(usize, usize) -> usize,
+                 world_pos: &dyn Fn(usize, usize) -> (i32, i32, i32)| {
+                    let Some(lights) = lights else { return };
+                    for a in 0..CHUNK_SIZE_X {
+                        for y in 0..CHUNK_SIZE_Y {
+                            let idx = a * CHUNK_SIZE_Y + y;
+                            let l = lights[idx];
+                            if l <= 1 {
+                                continue;
+                            }
+                            let our = self.light[our_index(a, y)];
+                            let (sky_l, block_l) = (sky_light_of(l), block_light_of(l));
+                            let (px, py, pz) = world_pos(a, y);
+                            if sky_l > sky_light_of(our) {
+                                pull_sky.push((px, py, pz, sky_l));
+                            }
+                            if block_l > block_light_of(our) {
+                                pull_block.push((px, py, pz, block_l));
+                            }
+                        }
+                    }
+                };
+            // Colonnes voisines : index `[z * 384 + y]`, notre cellule à x=0/15.
+            push_side(
+                &self.nb.neg_x_light,
+                &|a, y| (y * CHUNK_SIZE_X + a) * CHUNK_SIZE_X,
+                &|a, y| {
+                    (
+                        cx * CHUNK_SIZE_X as i32 - 1,
+                        y as i32,
+                        cz * CHUNK_SIZE_Z as i32 + a as i32,
+                    )
+                },
+            );
+            push_side(
+                &self.nb.pos_x_light,
+                &|a, y| (y * CHUNK_SIZE_X + a) * CHUNK_SIZE_X + CHUNK_SIZE_X - 1,
+                &|a, y| {
+                    (
+                        (cx + 1) * CHUNK_SIZE_X as i32,
+                        y as i32,
+                        cz * CHUNK_SIZE_Z as i32 + a as i32,
+                    )
+                },
+            );
+            // Lignes voisines : index `[x * 384 + y]`, notre cellule à z=0/15.
+            push_side(
+                &self.nb.neg_z_light,
+                &|a, y| (y * CHUNK_SIZE_X) * CHUNK_SIZE_X + a,
+                &|a, y| {
+                    (
+                        cx * CHUNK_SIZE_X as i32 + a as i32,
+                        y as i32,
+                        cz * CHUNK_SIZE_Z as i32 - 1,
+                    )
+                },
+            );
+            push_side(
+                &self.nb.pos_z_light,
+                &|a, y| (y * CHUNK_SIZE_X + CHUNK_SIZE_Z - 1) * CHUNK_SIZE_X + a,
+                &|a, y| {
+                    (
+                        cx * CHUNK_SIZE_X as i32 + a as i32,
+                        y as i32,
+                        (cz + 1) * CHUNK_SIZE_Z as i32,
+                    )
+                },
+            );
+            sky_seeds.extend(pull_sky);
+            block_seeds.extend(pull_block);
+        }
+
+        // 4) Diffusion (les deux couches, comme `LevelLightEngine` :
+        //    blocklight puis skylight).
+        self.increase(Layer::Block, block_seeds);
+        self.increase(Layer::Sky, sky_seeds);
+    }
+}
+
+// ─────────────────────────── Intégration au monde ───────────────────────────
+
+/// Budget **moteur** du flush de lumière du chemin chaud, en nombre de chunks.
+///
+/// Ce n'est pas une valeur de gameplay : c'est la borne du travail de lumière
+/// accepté sur le thread principal par frame quand le streaming est actif
+/// (`World::chunk_budget = Some`). Les chunks non traités restent dans
+/// `light_pending` et sont éclairés aux frames suivantes : la lumière finale
+/// est exactement la même, seule sa latence change. Huit chunks représentent
+/// deux lots de calcul parallèle (`LIGHT_FLUSH_BATCH`), assez pour suivre
+/// l'insertion asynchrone (2 chunks/frame) tout en laissant ~1 ms au reste de
+/// la frame à 144 Hz.
+pub const ENGINE_LIGHT_FLUSH_MAX_CHUNKS: usize = 8;
+
+/// Budget **temps** (ms) associé : vérifié **entre deux lots** de
+/// [`LIGHT_FLUSH_BATCH`] chunks. Le premier lot est toujours traité (progression
+/// garantie) ; les suivants s'arrêtent dès le dépassement. Un lot de 4 chunks
+/// garde la parallélisation rayon des BFS tout en bornant la latence.
+pub const ENGINE_LIGHT_FLUSH_MAX_MS: f32 = 2.0;
+
+/// Taille d'un lot du flush de lumière budgété (voir
+/// [`ENGINE_LIGHT_FLUSH_MAX_MS`]). Distinct de la taille des lots de
+/// `compute_light_pass` (256) qui, elle, borne uniquement la mémoire.
+const LIGHT_FLUSH_BATCH: usize = 4;
+
+/// Budget effectif d'un flush de lumière (chemin chaud uniquement).
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct LightFlushBudget {
+    max_chunks: usize,
+    max_ms: Option<f32>,
+}
+
+impl World {
+    /// Budget effectif : explicite s'il est configuré, sinon limites moteur en
+    /// mode streaming, sinon aucun budget (flush complet historique).
+    fn effective_light_flush_budget(&self) -> Option<LightFlushBudget> {
+        let explicit =
+            self.light_flush_budget_chunks.is_some() || self.light_flush_budget_ms.is_some();
+        if explicit {
+            return Some(LightFlushBudget {
+                max_chunks: self.light_flush_budget_chunks.unwrap_or(usize::MAX).max(1),
+                max_ms: self
+                    .light_flush_budget_ms
+                    .filter(|ms| ms.is_finite() && *ms >= 0.0),
+            });
+        }
+        if self.chunk_budget.is_some() {
+            return Some(LightFlushBudget {
+                max_chunks: ENGINE_LIGHT_FLUSH_MAX_CHUNKS,
+                max_ms: Some(ENGINE_LIGHT_FLUSH_MAX_MS),
+            });
+        }
+        None
+    }
+}
+
+impl World {
+    /// Vrai si le chunk `key` est chargé et attend un recalcul de lumière.
+    fn chunk_light_pending(&self, key: ChunkKey) -> bool {
+        self.chunks
+            .get(&key)
+            .and_then(|arc| arc.lock().ok())
+            .map_or(false, |chunk| !chunk.light_init() || chunk.light_stale())
+    }
+
+    /// Chunks dont la lumière doit être (re)calculée (`light_init == false` ou
+    /// `light_stale`), triés (déterminisme).
+    ///
+    /// **Scan complet** : API publique et filet de sécurité pour les écrivains
+    /// directs (tests, session). Le chemin chaud (`update_around_player`,
+    /// `neighbor_borders`) utilise [`World::flush_light_tracked`], qui ne
+    /// verrouille que les clés connues.
+    pub fn light_pending_chunks(&self) -> Vec<ChunkKey> {
+        let mut keys: Vec<ChunkKey> = self
+            .chunks
+            .keys()
+            .copied()
+            .filter(|&key| self.chunk_light_pending(key))
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Traite une liste de chunks en attente.
+    ///
+    /// **Parallélisation sûre (deux passes, type red-black Jacobi)** : les
+    /// chunks en attente sont d'abord remis à zéro, puis calculés **en
+    /// parallèle** (rayon) à partir d'un instantané de leurs 4 bordures. Le
+    /// calcul d'un chunk est autonome : les écritures vers les voisins sont
+    /// mises en file dans `FocusGrid::writes` puis appliquées sur ce thread,
+    /// un verrou de chunk à la fois, dans l'ordre trié des clés (aucune course,
+    /// résultat déterministe). Une seconde passe recalcule uniquement les
+    /// chunks ayant reçu de la lumière d'un voisin pendant la première : la
+    /// portée maximale de la lumière (15 blocs < 16 = largeur d'un chunk)
+    /// garantit alors l'exactitude inter-chunks, sans passe supplémentaire.
+    fn flush_light_pending(&mut self, pending: Vec<ChunkKey>) -> usize {
+        self.flush_light_pending_budgeted(pending, None, true)
+    }
+
+    /// Implémentation commune avec budget optionnel.
+    ///
+    /// `complete_list` indique que `pending` couvre **toute** la file de
+    /// lumière (flush complet ou `flush_light_tracked`) : on peut alors vider
+    /// `light_pending` quand tout est traité. `flush_light_near` passe `false`
+    /// (seule une région 3×3 est traitée : le reste de la file doit survivre).
+    ///
+    /// Budget : les chunks sont traités par lots de [`LIGHT_FLUSH_BATCH`] ; le
+    /// budget temps est vérifié **avant** chaque lot après le premier, le budget
+    /// nombre avant de constituer la liste. Les clés non traitées retournent
+    /// dans `light_pending` sans perte : un appel ultérieur les éclairera. Pour
+    /// un chunk donné, la passe complète (remise à zéro + deux passes BFS) est
+    /// toujours exécutée : un chunk éclairé l'est exactement comme sans budget.
+    fn flush_light_pending_budgeted(
+        &mut self,
+        pending: Vec<ChunkKey>,
+        budget: Option<LightFlushBudget>,
+        complete_list: bool,
+    ) -> usize {
+        if pending.is_empty() {
+            // Un flush local (`flush_light_near`) ne possède qu'une région 3×3 :
+            // une liste vide ne signifie pas que **toute** la file est traitée.
+            if complete_list {
+                self.finish_light_sync();
+            }
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let mut pending = pending;
+        // Cache `light.bin` : les chunks restaurés ne sont ni remis à zéro ni
+        // recalculés (la validité de l'empreinte a été vérifiée au chargement).
+        let (restored, restored_keys) = self.restore_light_from_cache(&mut pending);
+        if pending.is_empty() {
+            for key in &restored_keys {
+                self.light_pending.remove(key);
+            }
+            if complete_list && self.light_pending.is_empty() {
+                self.finish_light_sync();
+            } else {
+                self.light_dirty =
+                    !self.light_pending.is_empty() || self.light_scan_needed;
+            }
+            return restored;
+        }
+        let sky_enabled = self.dimension.has_skylight();
+
+        let Some(budget) = budget else {
+            for &key in &pending {
+                if let Some(arc) = self.chunks.get(&key).cloned() {
+                    if let Ok(mut chunk) = arc.lock() {
+                        chunk.reset_light();
+                    }
+                }
+            }
+            let first = self.compute_light_pass(&pending, sky_enabled);
+            // Seconde passe : seuls les chunks qui ont reçu une écriture de
+            // bordure peuvent avoir manqué la lumière d'un voisin (les autres
+            // ont déjà leur état final : leur instantané de bordures ne
+            // changera plus).
+            let second: Vec<ChunkKey> = pending
+                .iter()
+                .copied()
+                .filter(|key| first.received.contains(key))
+                .collect();
+            if !second.is_empty() {
+                self.compute_light_pass(&second, sky_enabled);
+            }
+            self.finish_light_sync();
+            return restored + pending.len();
+        };
+
+        // Liste bornée par le nombre de chunks. `pending` est trié : on garde
+        // les plus petites clés (ordre déterministe) et on diffère le reste.
+        let cap = budget.max_chunks.min(pending.len());
+        let mut deferred: Vec<ChunkKey> = pending.split_off(cap);
+        let mut processed: Vec<ChunkKey> = Vec::with_capacity(pending.len());
+        let mut idx = 0usize;
+        while idx < pending.len() {
+            if idx > 0 {
+                if let Some(max_ms) = budget.max_ms {
+                    if started.elapsed().as_secs_f32() * 1000.0 >= max_ms {
+                        break;
+                    }
+                }
+            }
+            let end = (idx + LIGHT_FLUSH_BATCH).min(pending.len());
+            let batch = &pending[idx..end];
+            for &key in batch {
+                if let Some(arc) = self.chunks.get(&key).cloned() {
+                    if let Ok(mut chunk) = arc.lock() {
+                        chunk.reset_light();
+                    }
+                }
+            }
+            let first = self.compute_light_pass(batch, sky_enabled);
+            let second: Vec<ChunkKey> = batch
+                .iter()
+                .copied()
+                .filter(|key| first.received.contains(key))
+                .collect();
+            if !second.is_empty() {
+                self.compute_light_pass(&second, sky_enabled);
+            }
+            processed.extend_from_slice(batch);
+            idx = end;
+        }
+        // Le reliquat de la liste bornée rejoint celui au-delà du plafond.
+        deferred.extend_from_slice(&pending[idx..]);
+
+        // Retire de la file ce qui a été éclairé (y compris restauré par le
+        // cache) et réinsère le reliquat, qui reste en attente.
+        for key in processed.iter().chain(restored_keys.iter()) {
+            self.light_pending.remove(key);
+        }
+        for key in &deferred {
+            self.light_pending.insert(*key);
+        }
+        self.light_scan_needed = false;
+        self.light_known_len = self.chunks.len();
+        if complete_list && self.light_pending.is_empty() {
+            self.finish_light_sync();
+        } else {
+            self.light_dirty = !self.light_pending.is_empty() || self.light_scan_needed;
+        }
+        restored + processed.len()
+    }
+
+    fn compute_light_pass(&mut self, keys: &[ChunkKey], sky_enabled: bool) -> LightPass {
+        // Lots bornés : un `FocusGrid` pèse ~3×98 Kio (lumière + filtre +
+        // émission) ; calculer 6 000 chunks d'un coup coûterait ~2 Gio. Les
+        // lots sont traités séquentiellement, le BFS interne restant parallèle.
+        const BATCH: usize = 256;
+        let mut pass = LightPass::default();
+        for batch in keys.chunks(BATCH) {
+            // 1) Préparation séquentielle : palette + instantané des bordures
+            //    (verrous brefs, un chunk à la fois).
+            let grids: Vec<FocusGrid> = batch
+                .iter()
+                .filter_map(|&key| self.prepare_focus(key, sky_enabled))
+                .collect();
+            // 2) Calcul BFS parallèle, entièrement hors verrous du monde.
+            let grids: Vec<FocusGrid> = grids
+                .into_par_iter()
+                .map(|mut grid| {
+                    grid.compute_focus();
+                    grid
+                })
+                .collect();
+            // 3) Application déterministe : buffers des chunks calculés
+            //    d'abord, puis écritures de bordure (max par couche). Le lot
+            //    suivant voit ainsi les bordures déjà mises à jour.
+            for grid in &grids {
+                let Some(arc) = self.chunks.get(&grid.key).cloned() else {
+                    continue;
+                };
+                let Ok(mut chunk) = arc.lock() else { continue };
+                if chunk.light_slice() != &grid.light[..] {
+                    chunk.set_light_all(&grid.light);
+                    pass.touched.insert(grid.key);
+                }
+                chunk.mark_light_initialized();
+            }
+            for grid in &grids {
+                for &(key, idx, layer, value) in &grid.writes {
+                    let Some(arc) = self.chunks.get(&key).cloned() else {
+                        continue;
+                    };
+                    let Ok(mut chunk) = arc.lock() else { continue };
+                    let cur = chunk.light_at_index(idx);
+                    let new = match layer {
+                        Layer::Sky => with_sky_light(cur, value),
+                        Layer::Block => with_block_light(cur, value),
+                    };
+                    if new != cur {
+                        chunk.set_light_at_index(idx, new);
+                        pass.touched.insert(key);
+                        pass.received.insert(key);
+                    }
+                }
+            }
+        }
+        for key in pass.touched.iter() {
+            self.touch_chunk_dirty(*key);
+            // Une lumière modifiée change l'éclairage des faces du mesh : sans
+            // re-demande, les sections déjà maillées gardaient l'ancienne
+            // lumière jusqu'à une édition. `prepare_changed_sections` ne salit
+            // que les sections déjà maillées (les nouvelles le seront par la
+            // file de décoration/le balayage, déjà à jour).
+            let _ = self.prepare_changed_sections(*key);
+        }
+        pass
+    }
+
+    /// Prépare le recalcul autonome de `key` : propriétés de lumière par voxel
+    /// (palette) + copie des 4 bordures. Aucun verrou n'est tenu en sortie.
+    fn prepare_focus(&self, key: ChunkKey, sky_enabled: bool) -> Option<FocusGrid> {
+        let arc = self.chunks.get(&key)?.clone();
+        let count = crate::world::chunk::Chunk::block_count();
+        let (filter, emission) = {
+            let chunk = arc.lock().ok()?;
+            let states = chunk.palette_states();
+            let pfilter: Vec<u8> = states.iter().map(|&s| state_light_filter(s)).collect();
+            let pemission: Vec<u8> = states.iter().map(|&s| state_light_emission(s)).collect();
+            let mut filter = vec![0u8; count].into_boxed_slice();
+            let mut emission = vec![0u8; count].into_boxed_slice();
+            for i in 0..count {
+                let pi = chunk.palette_index_at(i);
+                filter[i] = pfilter[pi];
+                emission[i] = pemission[pi];
+            }
+            (filter, emission)
+        };
+        let nb = self.neighbor_borders_raw(key);
+        Some(FocusGrid {
+            key,
+            sky_enabled,
+            light: vec![0u8; count].into_boxed_slice(),
+            filter,
+            emission,
+            nb,
+            writes: Vec::new(),
+        })
+    }
+
+    /// Applique le cache de lumière en attente (installé au chargement) aux
+    /// chunks de `pending` qu'il contient. Renvoie `(nombre restauré, clés
+    /// restaurées)` : les clés sont retirées de `pending` et doivent aussi
+    /// sortir de `light_pending`.
+    fn restore_light_from_cache(&mut self, pending: &mut Vec<ChunkKey>) -> (usize, Vec<ChunkKey>) {
+        let Some(cache) = take_light_cache() else {
+            return (0, Vec::new());
+        };
+        let mut restored_keys: Vec<ChunkKey> = Vec::new();
+        pending.retain(|&key| {
+            let Some(data) = cache.chunk(key) else {
+                return true;
+            };
+            let Some(arc) = self.chunks.get(&key).cloned() else {
+                return true;
+            };
+            let Ok(mut chunk) = arc.lock() else {
+                return true;
+            };
+            chunk.set_light_all(&data);
+            chunk.mark_light_initialized();
+            restored_keys.push(key);
+            false
+        });
+        (restored_keys.len(), restored_keys)
+    }
+
+    /// Écrit le cache de lumière `light.bin` d'une dimension à partir des
+    /// chunks **chargés et initialisés** (atomique tmp + rename).
+    pub fn write_light_cache(
+        &self,
+        dir: &str,
+        dim: crate::world::gen::dimension::Dimension,
+        fingerprint: u64,
+    ) -> Option<usize> {
+        let mut writer = crate::saves::LightCacheWriter::new(fingerprint);
+        let mut keys: Vec<ChunkKey> = self.chunks.keys().copied().collect();
+        keys.sort_unstable();
+        for key in keys {
+            let Some(arc) = self.chunks.get(&key).cloned() else {
+                continue;
+            };
+            let Ok(chunk) = arc.lock() else { continue };
+            if chunk.light_init() && !chunk.light_stale() {
+                writer.add(key, chunk.light_slice());
+            }
+        }
+        writer
+            .write_at(&crate::saves::dimension_path(dir, dim))
+            .ok()
+    }
+
+    /// Clôt un flush : plus rien en attente, file suivie vidée et resynchronisée
+    /// sur le nombre de chunks courant.
+    fn finish_light_sync(&mut self) {
+        clear_light_cache();
+        self.light_dirty = false;
+        self.light_scan_needed = false;
+        self.light_pending.clear();
+        self.light_known_len = self.chunks.len();
+    }
+
+    /// Traite les chunks en attente de lumière : recalcul complet (colonnes de
+    /// ciel + sources + diffusion) puis re-maillage des chunks dont la lumière
+    /// a changé. Appelé au chargement (`World::update_around_player`), avant
+    /// chaque copie de bordures (`World::neighbor_borders` : un maillage ne
+    /// voit jamais une lumière périmée) et après la décoration.
+    ///
+    /// Version **scan complet** (comportement historique) : utilisée au
+    /// chargement, par les tests et par les écrivains directs. Le jeu passe
+    /// par [`World::flush_light_tracked`].
+    pub fn flush_light(&mut self) -> usize {
+        self.light_full_scans += 1;
+        let pending = self.light_pending_chunks();
+        self.flush_light_pending(pending)
+    }
+
+    /// Version **suivie** du flush (chemin chaud) : ne verrouille que les
+    /// chunks de la file `light_pending`, sans scan de tous les chunks.
+    ///
+    /// Un scan complet n'a lieu que si :
+    /// - `light_scan_needed` est armé (un écrivain direct a signalé une
+    ///   modification via [`World::mark_light_dirty`]) ;
+    /// - `chunks.len()` ne correspond plus au compte suivi (insertion directe
+    ///   `chunks.insert` hors des points de passage : session, tests).
+    ///
+    /// Flush **local** pour un chunk dont on va copier les bordures : traite au
+    /// plus les 9 chunks de sa région 3×3 au lieu de toute la file. Évite qu'un
+    /// gros lot de chunks streamés ne bloque le verrou du monde pendant le
+    /// calcul de lumière de centaines de colonnes (FPS 10–30 en déplacement).
+    ///
+    /// En mode streaming (`chunk_budget = Some`), un état non synchronisé
+    /// (insertion directe, écrivain externe) **ne déclenche pas** de scan
+    /// complet : cet appel vient du coordinateur de l'`AsyncMesher`, qui tient
+    /// le verrou du monde et bloquerait la frame. La réconciliation est faite
+    /// par le thread principal dans `update_around_player`.
+    pub(crate) fn flush_light_near(&mut self, key: ChunkKey) -> usize {
+        let synced = !self.light_scan_needed && self.light_known_len == self.chunks.len();
+        if !synced {
+            if self.chunk_budget.is_some() {
+                return 0;
+            }
+            return self.flush_light_tracked();
+        }
+        if !self.light_dirty {
+            return 0;
+        }
+        let mut keys: Vec<ChunkKey> = (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dz| (key.0 + dx, key.1 + dz)))
+            .filter(|k| self.light_pending.contains(k) && self.chunk_light_pending(*k))
+            .collect();
+        keys.sort_unstable();
+        // Le chunk dont on copie les bordures passe en tête : si le budget
+        // tronque la région 3×3 (9 clés > budget moteur de 8), son propre mesh
+        // voit une lumière à jour ; le voisin différé déclenchera un re-mesh
+        // par `touch_chunk_dirty` dès son éclairage.
+        if let Some(position) = keys.iter().position(|&k| k == key) {
+            keys.swap(0, position);
+        }
+        let budget = self.effective_light_flush_budget();
+        self.flush_light_pending_budgeted(keys, budget, false)
+    }
+
+    /// Version **suivie** du flush (chemin chaud) : ne verrouille que les
+    /// chunks de la file `light_pending`, sans scan de tous les chunks.
+    ///
+    /// Un scan complet n'a lieu que si :
+    /// - `light_scan_needed` est armé (un écrivain direct a signalé une
+    ///   modification via [`World::mark_light_dirty`]) ;
+    /// - `chunks.len()` ne correspond plus au compte suivi (insertion directe
+    ///   `chunks.insert` hors des points de passage : session, tests).
+    ///
+    /// En mode streaming (`chunk_budget = Some`), le nombre de chunks traités
+    /// par appel est borné par les budgets moteur
+    /// ([`ENGINE_LIGHT_FLUSH_MAX_CHUNKS`], [`ENGINE_LIGHT_FLUSH_MAX_MS`]) :
+    /// le reliquat reste en file et est éclairé aux frames suivantes.
+    ///
+    /// Renvoie le nombre de chunks recalculés (0 si rien à faire, O(1)).
+    pub(crate) fn flush_light_tracked(&mut self) -> usize {
+        let synced = !self.light_scan_needed && self.light_known_len == self.chunks.len();
+        if !self.light_dirty && synced {
+            return 0;
+        }
+        let pending: Vec<ChunkKey> = if synced {
+            let mut keys: Vec<ChunkKey> = self
+                .light_pending
+                .iter()
+                .copied()
+                .filter(|&key| self.chunk_light_pending(key))
+                .collect();
+            // Priorité au joueur, comme le `ChunkTaskPriorityQueueSorter` de
+            // Vanilla : le budget par frame éclaire d'abord les chunks qui
+            // vont entrer dans le champ, pas la couronne arrière. Ordre
+            // déterministe (distance² puis clé).
+            if let Some(center) = self.streaming_center() {
+                crate::world::streaming::sort_by_distance(&mut keys, center);
+            } else {
+                keys.sort_unstable();
+            }
+            keys
+        } else {
+            // Réconciliation unique (insertion directe ou écrivain externe) :
+            // même résultat que l'ancien flush systématique. La file suivie est
+            // remplacée par l'état réel : aucune clé fantôme ne peut y rester
+            // (un déchargement direct, hors `update_around_player`, ne notifie
+            // pas `light_pending`).
+            self.light_full_scans += 1;
+            self.light_scan_needed = false;
+            let mut pending = self.light_pending_chunks();
+            if let Some(center) = self.streaming_center() {
+                crate::world::streaming::sort_by_distance(&mut pending, center);
+            }
+            self.light_pending.clear();
+            pending
+        };
+        let budget = self.effective_light_flush_budget();
+        self.flush_light_pending_budgeted(pending, budget, true)
+    }
+
+    /// Mise à jour **incrémentale** après l'écriture d'un état à `(x, y, z)`
+    /// (Vanilla `LevelLightEngine.checkBlock` → `checkNode` des deux moteurs) :
+    /// retrait BFS de la lumière dérivée, re-diffusion, et rescan de la colonne
+    /// de ciel si le filtre a changé. Jamais de recalcul complet.
+    pub fn update_light_on_edit(&mut self, x: i32, y: i32, z: i32, old_state: u16, new_state: u16) {
+        if !light_props_differ(old_state, new_state) {
+            return;
+        }
+        let sky_enabled = self.dimension.has_skylight();
+        let old_filter = state_light_filter(old_state);
+        let new_filter = state_light_filter(new_state);
+        let new_emission = state_light_emission(new_state);
+        let mut grid = LightGrid::new(self);
+
+        // Blocklight (Vanilla `BlockLightEngine.checkNode`).
+        let cur = grid.get(x, y, z, Layer::Block);
+        if new_emission < cur {
+            grid.decrease(Layer::Block, vec![(x, y, z, cur)]);
+        } else {
+            // « Pull » : la lumière des voisins revient dans la cellule
+            // (bloc devenu moins occultant), Vanilla `PULL_LIGHT_IN_ENTRY`.
+            let mut seeds = Vec::new();
+            for (dx, dy, dz) in DIRS {
+                let l = grid.get(x + dx, y + dy, z + dz, Layer::Block);
+                if l > 0 {
+                    seeds.push((x + dx, y + dy, z + dz, l));
+                }
+            }
+            grid.increase(Layer::Block, seeds);
+        }
+        if new_emission > 0 {
+            let level = grid.get(x, y, z, Layer::Block).max(new_emission);
+            grid.set(x, y, z, Layer::Block, level);
+            grid.increase(Layer::Block, vec![(x, y, z, level)]);
+        }
+
+        // Skylight : la colonne est rescannée si l'opacité a changé (Vanilla
+        // `SkyLightEngine.checkNode` → `updateSourcesInColumn`).
+        if sky_enabled && old_filter != new_filter {
+            grid.update_sky_column(x, y, z);
+        }
+
+        let touched: Vec<ChunkKey> = grid.touched.drain().collect();
+        drop(grid);
+        for k in touched {
+            self.touch_chunk_dirty(k);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::{BLOCK_AIR, BLOCK_GLASS, BLOCK_STONE, BLOCK_TORCH};
+    use crate::world::world::World;
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        crate::world::mesher::greedy::init_test_registry();
+    }
+
+    /// Chunk **vide** (sans terrain généré) : les scénarios de lumière sont
+    /// construits à la main (torche en l'air, plafond percé…). Avec
+    /// `get_or_create_chunk`, le worldgen remplit le chunk et les blocs posés à
+    /// y=50/100 se retrouvent enterrés (lumière bloquée → attentes fausses).
+    fn empty_chunk(
+        world: &mut World,
+        cx: i32,
+        cz: i32,
+    ) -> std::sync::Arc<std::sync::Mutex<crate::world::chunk::Chunk>> {
+        let arc = std::sync::Arc::new(std::sync::Mutex::new(crate::world::chunk::Chunk::new(
+            cx, cz,
+        )));
+        world.chunks.insert((cx, cz), arc.clone());
+        arc
+    }
+
+    /// Colonne ouverte : 15 du haut jusqu'au sol ; sous une dalle pleine : 0 ;
+    /// le verre (filtre 0) laisse la colonne à 15.
+    #[test]
+    fn skylight_colonne_sous_bloc_et_verre() {
+        data();
+        let mut world = World::with_seed(1);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    chunk.set_block(x, 100, z, BLOCK_STONE);
+                }
+            }
+        }
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            // Au-dessus : plein ciel.
+            assert_eq!(chunk.sky_light(0, 383, 0), 15);
+            assert_eq!(chunk.sky_light(0, 101, 0), 15);
+            // Le bloc occultant lui-même : 0.
+            assert_eq!(chunk.sky_light(0, 100, 0), 0);
+            // Sous la **dalle pleine** (aucune ouverture dans le chunk) : 0.
+            assert_eq!(chunk.sky_light(0, 99, 0), 0);
+            assert_eq!(chunk.sky_light(15, 0, 15), 0);
+        }
+        // Verre (filtre 0) et trou dans la dalle : la colonne reste ouverte.
+        {
+            let mut chunk = arc.lock().unwrap();
+            chunk.set_block(4, 100, 4, BLOCK_GLASS);
+            chunk.set_block(5, 100, 5, BLOCK_AIR);
+        }
+        world.flush_light();
+        let chunk = arc.lock().unwrap();
+        assert_eq!(chunk.sky_light(4, 100, 4), 15);
+        assert_eq!(chunk.sky_light(4, 50, 4), 15);
+        assert_eq!(chunk.sky_light(5, 50, 5), 15);
+    }
+
+    /// Diffusion horizontale : le ciel s'étale sous un plafond avec une
+    /// atténuation de 1 par bloc (Vanilla `SkyLightEngine.propagateIncrease`).
+    #[test]
+    fn skylight_diffusion_horizontale_sous_plafond() {
+        data();
+        let mut world = World::with_seed(2);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    chunk.set_block(x, 100, z, BLOCK_STONE);
+                }
+            }
+            chunk.set_block(8, 100, 8, BLOCK_AIR); // trou d'un bloc
+        }
+        world.flush_light();
+        let chunk = arc.lock().unwrap();
+        // La colonne du trou est ouverte de bout en bout.
+        assert_eq!(chunk.sky_light(8, 99, 8), 15);
+        // Diffusion sous le plafond : 14, 13, … à chaque pas horizontal.
+        assert_eq!(chunk.sky_light(7, 99, 8), 14);
+        assert_eq!(chunk.sky_light(6, 99, 8), 13);
+        assert_eq!(chunk.sky_light(0, 99, 8), 7);
+        // Le plafond lui-même reste sombre (bloc occultant).
+        assert_eq!(chunk.sky_light(7, 100, 8), 0);
+        // Diagonale : propagation par pas de 1 dans les 6 directions
+        // (Manhattan, pas Chebyshev) → 2 pas = 13, 4 pas = 11.
+        assert_eq!(chunk.sky_light(7, 99, 7), 13);
+        assert_eq!(chunk.sky_light(6, 99, 6), 11);
+    }
+
+    /// Blocklight : une torche (émission 14) éclaire à 14 blocs, atténuation 1
+    /// par bloc (Vanilla `BlockLightEngine`).
+    #[test]
+    fn blocklight_torche_rayon_14() {
+        data();
+        let mut world = World::with_seed(3);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            chunk.set_block(0, 50, 8, BLOCK_TORCH);
+        }
+        world.flush_light();
+        let chunk = arc.lock().unwrap();
+        assert_eq!(chunk.block_light(0, 50, 8), 14, "émission de la torche");
+        assert_eq!(chunk.block_light(1, 50, 8), 13);
+        assert_eq!(chunk.block_light(13, 50, 8), 1);
+        assert_eq!(
+            chunk.block_light(14, 50, 8),
+            0,
+            "rayon 14 : éteint à 14 blocs"
+        );
+        // Le skylight de la torche n'est pas affecté (plein ciel au-dessus).
+        assert_eq!(chunk.sky_light(0, 51, 8), 15);
+        assert_eq!(chunk.block_light(0, 64, 8), 0);
+    }
+
+    /// Émission par état : fourneau/fumoir/haut-fourneau `lit=true` → 13,
+    /// lampe de redstone `lit=true` → 15 (Vanilla `litBlockEmission`), éteints → 0.
+    #[test]
+    fn emission_par_etat_fourneau_et_lampe() {
+        data();
+        use crate::world::block::state_with;
+        for block in [BLOCK_FURNACE, BLOCK_SMOKER, BLOCK_BLAST_FURNACE] {
+            let off = crate::world::block::default_state(block);
+            let on = state_with(block, &[("lit", "true")]).unwrap();
+            assert_eq!(state_light_emission(off), 0);
+            assert_eq!(state_light_emission(on), 13);
+        }
+        let lamp_off = crate::world::block::default_state(BLOCK_REDSTONE_LAMP);
+        let lamp_on = state_with(BLOCK_REDSTONE_LAMP, &[("lit", "true")]).unwrap();
+        assert_eq!(state_light_emission(lamp_off), 0);
+        assert_eq!(state_light_emission(lamp_on), 15);
+        // Table par bloc : lave 15, lanterne 15, torche 14, magma 3.
+        use crate::world::chunk::{BLOCK_LANTERN, BLOCK_LAVA};
+        assert_eq!(block_light_emission(BLOCK_LAVA), 15);
+        assert_eq!(block_light_emission(BLOCK_LANTERN), 15);
+        assert_eq!(block_light_emission(BLOCK_TORCH), 14);
+        assert_eq!(block_light_emission(607), 3); // magma_block
+                                                  // Filtres : pierre 15, eau 1, verre 0, air 0.
+        assert_eq!(block_light_filter(BLOCK_STONE), 15);
+        assert_eq!(block_light_filter(crate::world::chunk::BLOCK_WATER), 1);
+        assert_eq!(block_light_filter(BLOCK_GLASS), 0);
+        assert_eq!(block_light_filter(BLOCK_AIR), 0);
+    }
+
+    /// Pose/casse **incrémentale** d'une torche (sans recalcul complet) :
+    /// la source s'allume puis s'éteint, avec la bonne propagation.
+    #[test]
+    fn pose_et_casse_de_torche_mise_a_jour_incrementale() {
+        data();
+        let mut world = World::with_seed(4);
+        let arc = empty_chunk(&mut world, 0, 0);
+        world.flush_light();
+        assert_eq!(arc.lock().unwrap().block_light(8, 50, 8), 0);
+
+        // Pose : émission 14 + diffusion immédiate (aucun flush).
+        world.set_block_world(8, 50, 8, BLOCK_TORCH);
+        {
+            let chunk = arc.lock().unwrap();
+            assert!(chunk.light_init(), "le chunk reste initialisé");
+            assert_eq!(chunk.block_light(8, 50, 8), 14);
+            assert_eq!(chunk.block_light(8 + 5, 50, 8), 9);
+            assert_eq!(chunk.block_light(8 + 14, 50, 8), 0);
+        }
+        assert_eq!(
+            world.light_pending_chunks(),
+            Vec::new(),
+            "pas de recalcul en attente"
+        );
+
+        // Casse : la lumière dérivée est retirée (le ciel reste).
+        world.set_block_world(8, 50, 8, BLOCK_AIR);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.block_light(8, 50, 8), 0);
+            assert_eq!(chunk.block_light(8 + 5, 50, 8), 0);
+            assert_eq!(chunk.sky_light(8, 50, 8), 15, "plein ciel retrouvé");
+        }
+    }
+
+    /// Édition de la **colonne de ciel** : poser un bloc occultant éteint la
+    /// colonne en dessous (diffusion comprise), le retirer la rallume.
+    #[test]
+    fn colonne_de_ciel_pose_et_casse() {
+        data();
+        let mut world = World::with_seed(5);
+        let arc = empty_chunk(&mut world, 0, 0);
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.sky_light(8, 100, 8), 15);
+            assert_eq!(chunk.sky_light(8, 0, 8), 15);
+        }
+        // Dalle **pleine** (recalcul complet) : la colonne s'arrête, tout le
+        // dessous s'éteint (un seul bloc ne suffirait pas : la lumière
+        // contourne par diffusion horizontale).
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    chunk.set_block(x, 100, z, BLOCK_STONE);
+                }
+            }
+        }
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.sky_light(8, 100, 8), 0);
+            assert_eq!(chunk.sky_light(8, 99, 8), 0);
+            assert_eq!(chunk.sky_light(8, 0, 8), 0);
+            assert_eq!(
+                chunk.sky_light(8, 101, 8),
+                15,
+                "au-dessus : toujours ouvert"
+            );
+        }
+        // Casse **d'un bloc** (mise à jour incrémentale) : la colonne du trou
+        // est rétablie jusqu'en bas.
+        world.set_block_world(8, 100, 8, BLOCK_AIR);
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.sky_light(8, 100, 8), 15);
+            assert_eq!(chunk.sky_light(8, 99, 8), 15);
+            assert_eq!(chunk.sky_light(8, 0, 8), 15);
+        }
+    }
+
+    /// Le skylight **traverse** un bloc de verre posé dans une colonne ouverte
+    /// (filtre 0) et s'atténue sous l'eau (filtre 1).
+    #[test]
+    fn skylight_verre_et_eau() {
+        data();
+        use crate::world::chunk::BLOCK_WATER;
+        let mut world = World::with_seed(6);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    chunk.set_block(x, 100, z, BLOCK_STONE);
+                }
+            }
+            // Puits : verre en (2, 100, 2), eau en (4, 100, 4) et (4, 99, 4).
+            chunk.set_block(2, 100, 2, BLOCK_GLASS);
+            chunk.set_block(4, 100, 4, BLOCK_WATER);
+            chunk.set_block(4, 99, 4, BLOCK_WATER);
+        }
+        world.flush_light();
+        let chunk = arc.lock().unwrap();
+        assert_eq!(chunk.sky_light(2, 100, 2), 15, "verre : colonne intacte");
+        assert_eq!(chunk.sky_light(2, 99, 2), 15);
+        assert_eq!(chunk.sky_light(4, 100, 4), 14, "eau : atténuation 1");
+        assert_eq!(chunk.sky_light(4, 99, 4), 13);
+    }
+
+    /// Le Nether (pas de skylight) : aucune lumière de ciel, blocklight intact.
+    #[test]
+    fn dimension_sans_skylight() {
+        data();
+        use crate::world::gen::dimension::Dimension;
+        let mut world = World::with_seed_and_dimension(7, Dimension::Nether);
+        let arc = empty_chunk(&mut world, 0, 0);
+        world.flush_light();
+        {
+            let mut chunk = arc.lock().unwrap();
+            chunk.set_block(8, 60, 8, BLOCK_TORCH);
+        }
+        world.flush_light();
+        let chunk = arc.lock().unwrap();
+        assert_eq!(
+            chunk.sky_light(8, 61, 8),
+            0,
+            "the_nether : has_skylight = false"
+        );
+        assert_eq!(chunk.block_light(8, 60, 8), 14);
+        assert_eq!(chunk.block_light(9, 60, 8), 13);
+    }
+
+    /// Diffusion **inter-chunks** : une torche en bordure de chunk éclaire le
+    /// chunk voisin (bordures de lumière + push du BFS).
+    #[test]
+    fn blocklight_inter_chunks() {
+        data();
+        let mut world = World::with_seed(8);
+        let a = empty_chunk(&mut world, 0, 0);
+        let b = empty_chunk(&mut world, 1, 0);
+        world.flush_light();
+        // Torche à x=15 du chunk A (voisine de x=0 du chunk B).
+        world.set_block_world(15, 50, 8, BLOCK_TORCH);
+        {
+            let ca = a.lock().unwrap();
+            let cb = b.lock().unwrap();
+            assert_eq!(ca.block_light(15, 50, 8), 14);
+            assert_eq!(cb.block_light(0, 50, 8), 13, "le voisin reçoit 13");
+            assert_eq!(cb.block_light(5, 50, 8), 8);
+            assert_eq!(cb.block_light(0, 50, 8 + 13), 0);
+        }
+        // Casse : la lumière du voisin est retirée aussi.
+        world.set_block_world(15, 50, 8, BLOCK_AIR);
+        {
+            let cb = b.lock().unwrap();
+            assert_eq!(cb.block_light(0, 50, 8), 0);
+            assert_eq!(cb.block_light(5, 50, 8), 0);
+        }
+    }
+
+    /// Un chunk neuf (lumière provisoire plein ciel) est bien recalculé :
+    /// `light_pending_chunks` le liste tant que `flush_light` n'a pas tourné.
+    #[test]
+    fn flush_light_initialise_les_chunks_neufs() {
+        data();
+        let mut world = World::with_seed(9);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    for y in 0..80 {
+                        chunk.set_block(x, y, z, BLOCK_STONE);
+                    }
+                }
+            }
+        }
+        assert_eq!(world.light_pending_chunks(), vec![(0, 0)]);
+        assert_eq!(world.flush_light(), 1);
+        assert!(world.light_pending_chunks().is_empty());
+        let chunk = arc.lock().unwrap();
+        assert!(chunk.light_init());
+        assert_eq!(chunk.sky_light(8, 79, 8), 0, "sous 80 blocs de pierre");
+        assert_eq!(chunk.sky_light(8, 80, 8), 15);
+    }
+
+    /// Une écriture directe (`Chunk::set_state`, worldgen/décoration) marque le
+    /// chunk `light_stale` → recalcul complet au flush suivant.
+    #[test]
+    fn ecriture_directe_marque_stale() {
+        data();
+        let mut world = World::with_seed(10);
+        let arc = empty_chunk(&mut world, 0, 0);
+        world.flush_light();
+        assert!(world.light_pending_chunks().is_empty());
+        // Écriture directe : pose d'un plafond (le chunk n'est plus à jour).
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    chunk.set_block(x, 100, z, BLOCK_STONE);
+                }
+            }
+            assert!(chunk.light_stale());
+        }
+        assert_eq!(world.light_pending_chunks(), vec![(0, 0)]);
+        world.flush_light();
+        let chunk = arc.lock().unwrap();
+        assert!(!chunk.light_stale());
+        assert_eq!(chunk.sky_light(8, 99, 8), 0);
+        // Une écriture **sans** effet sur la lumière ne marque pas stale.
+        drop(chunk);
+        world.flush_light();
+        let water =
+            crate::world::block::state_with(crate::world::chunk::BLOCK_WATER, &[("level", "3")])
+                .unwrap();
+        let water2 =
+            crate::world::block::state_with(crate::world::chunk::BLOCK_WATER, &[("level", "5")])
+                .unwrap();
+        // L'air → eau change le filtre : stale, puis recalcul complet.
+        {
+            let mut chunk = arc.lock().unwrap();
+            chunk.set_state(8, 200, 8, water);
+        }
+        world.flush_light();
+        {
+            let mut chunk = arc.lock().unwrap();
+            chunk.set_state(8, 200, 8, water2);
+            assert!(
+                !chunk.light_stale(),
+                "deux états d'eau : même filtre/émission"
+            );
+        }
+    }
+
+    /// **Deux passes parallèles** : une torche dans un chunk voisin, les deux
+    /// chunks étant recalculés dans le même flush, éclaire bien le premier
+    /// (la passe 1 voit le voisin remis à zéro, la passe 2 récupère sa lumière).
+    #[test]
+    fn flush_parallele_propage_entre_chunks() {
+        data();
+        let mut world = World::with_seed(11);
+        let a = empty_chunk(&mut world, 0, 0);
+        let b = empty_chunk(&mut world, 1, 0);
+        {
+            let mut cb = b.lock().unwrap();
+            cb.set_block(0, 50, 8, BLOCK_TORCH); // x monde 16, bord de B
+        }
+        world.flush_light();
+        {
+            let ca = a.lock().unwrap();
+            assert_eq!(ca.block_light(15, 50, 8), 13, "voisin immédiat");
+            assert_eq!(ca.block_light(10, 50, 8), 8, "propagation dans A");
+            assert_eq!(ca.block_light(0, 50, 8), 0, "portée 14");
+        }
+        assert!(world.light_pending_chunks().is_empty());
+    }
+
+    /// Cache `light.bin` : la lumière calculée est restaurée sans BFS au flush
+    /// suivant (chunk remis à zéro + `light_stale`), et le cache est consommé.
+    #[test]
+    fn cache_light_restaure_sans_recalcul() {
+        data();
+        let mut world = World::with_seed(12);
+        let arc = empty_chunk(&mut world, 0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            for x in 0..CHUNK_SIZE_X {
+                for z in 0..CHUNK_SIZE_Z {
+                    chunk.set_block(x, 100, z, BLOCK_STONE);
+                }
+            }
+            chunk.set_block(8, 100, 8, BLOCK_AIR); // trou → diffusion sous plafond
+        }
+        world.flush_light();
+        let expected = arc.lock().unwrap().light_slice().to_vec();
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base =
+            std::env::temp_dir().join(format!("mc_light_cache_{}_{nanos}", std::process::id()));
+        let fp = crate::saves::light_cache_fingerprint(12, 0, true, world.dimension, &[]);
+        let mut writer = crate::saves::LightCacheWriter::new(fp);
+        writer.add((0, 0), &expected);
+        writer.write_at(&base).unwrap();
+        let cache = crate::saves::load_light_cache_at(&base, fp).expect("cache valide");
+        assert_eq!(cache.chunk((0, 0)).unwrap(), expected);
+
+        // Chunk sali artificiellement : seul le cache peut retrouver la lumière.
+        {
+            let mut chunk = arc.lock().unwrap();
+            chunk.reset_light();
+            chunk.mark_light_stale();
+        }
+        install_light_cache(cache);
+        world.flush_light();
+        {
+            let chunk = arc.lock().unwrap();
+            assert_eq!(chunk.light_slice(), &expected[..]);
+            assert!(chunk.light_init());
+            assert!(!chunk.light_stale());
+        }
+        assert!(world.light_pending_chunks().is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **Budget de lumière** : le flush chaud ne traite qu'un nombre borné de
+    /// chunks par appel, sans jamais laisser un chunk à moitié éclairé. Le
+    /// reliquat reste dans `light_pending` et progresse aux appels suivants
+    /// jusqu'à l'état identique au flush complet.
+    #[test]
+    fn light_flush_budget_finishes_progressively() {
+        data();
+        let mut world = World::with_seed(40);
+        let mut arcs = Vec::new();
+        for cx in 0..6 {
+            arcs.push(empty_chunk(&mut world, cx, 0));
+        }
+        world.set_light_flush_budget(Some(2), None);
+
+        let first = world.flush_light_tracked();
+        assert_eq!(first, 2, "deux chunks maximum par appel");
+        assert!(world.light_dirty, "du travail reste en attente");
+        assert!(!world.light_pending.is_empty());
+        let initialized = arcs
+            .iter()
+            .filter(|arc| arc.lock().unwrap().light_init())
+            .count();
+        assert_eq!(initialized, 2, "les autres ne sont pas à moitié éclairés");
+
+        // Les appels suivants progressent et finissent par tout éclairer.
+        let mut total = first;
+        for _ in 0..8 {
+            total += world.flush_light_tracked();
+        }
+        assert_eq!(total, arcs.len(), "chaque chunk est éclairé une seule fois");
+        assert!(!world.light_dirty);
+        assert!(world.light_pending.is_empty());
+        assert!(world.light_pending_chunks().is_empty());
+        for arc in &arcs {
+            assert!(arc.lock().unwrap().light_init());
+        }
+    }
+
+    /// Budget **temps** : même avec un budget nul, le premier lot est toujours
+    /// traité (progression garantie) puis l'appel rend la main. Le reliquat est
+    /// éclairé sans perte.
+    #[test]
+    fn light_flush_time_budget_makes_progress() {
+        data();
+        let mut world = World::with_seed(41);
+        for cx in 0..6 {
+            empty_chunk(&mut world, cx, 0);
+        }
+        world.set_light_flush_budget(None, Some(0.0));
+
+        let first = world.flush_light_tracked();
+        assert!(
+            first >= LIGHT_FLUSH_BATCH,
+            "le premier lot est toujours traité ({first})"
+        );
+        assert!(first < 6, "le budget temps arrête l'appel ({first})");
+        let mut total = first;
+        for _ in 0..8 {
+            total += world.flush_light_tracked();
+        }
+        assert_eq!(total, 6);
+        assert!(world.light_pending_chunks().is_empty());
+    }
+}

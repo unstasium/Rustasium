@@ -1,0 +1,18 @@
+{
+  "data": [
+    {
+      "id": 123,
+      "name": "Curse Mod",
+      "slug": "curse-mod",
+      "summary": "Mod CurseForge de test",
+      "downloadCount": 42,
+      "categories": [{ "id": 1, "name": "Fabric", "slug": "fabric" }],
+      "latestFiles": [],
+      "links": {
+        "websiteUrl": "https://example.invalid/curse-mod",
+        "iconUrl": null
+      }
+    }
+  ],
+  "pagination": { "index": 0, "pageSize": 20, "totalCount": 1 }
+}

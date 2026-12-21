@@ -1,0 +1,940 @@
+// entity/pathfinding.rs — Recherche de chemin A* bornée + suivi (P5b).
+//
+// Portage simplifié de `net.minecraft.world.level.pathfinder` (1.20.1) :
+//
+//   - **grille de nœuds** au pas de 1 bloc `(x, y, z)`, `y` = bloc des pieds
+//     (`floor(position.y)`). Un nœud est valide si l'AABB du mob (dimensions
+//     réelles × échelle, centrée en `(x+0.5, y, z+0.5)`) ne touche aucune
+//     **boîte de collision d'état** (`physics::collision::block_collision_boxes_for_state`)
+//     et s'il repose sur un support solide — ou flotte (eau, `FloatGoal`) ;
+//   - **voisins** : 4 directions horizontales. Montée ≤ `MAX_CLIMB` (1 bloc :
+//     le mob saute, `LivingEntity.jumpFromGround`) ; descente ≤
+//     `MAX_FALL_DISTANCE` (4) — Vanilla `WalkNodeEvaluator` refuse les chutes
+//     trop profondes, donc le fond d'un trou de plus de 4 blocs n'est pas un
+//     nœud atteignable (le chemin vers ce nœud est introuvable) ;
+//   - **coût** : 1.0 par pas, + `WATER_MALUS` (8.0, `BlockPathTypes.WATER`
+//     Vanilla) dans l'eau ; heuristique de Manhattan pondérée
+//     `HEURISTIC_WEIGHT` (1.5 : recherche dirigée, chemin plausible non
+//     optimal — documenté) ;
+//   - **lave** : jamais un nœud (`hazard_at`), ni un support : un mob terrestre
+//     ne « marche » pas sur la surface d'une lave pleine (la lave du moteur a
+//     une boîte de collision pleine, mais Vanilla `BlockPathTypes.LAVA` est un
+//     danger) ; le strider reste hors de ce chemin (cf. `tables.rs`) ;
+//   - **budget borné** : `MAX_EXPLORED_NODES` (200, consigne P5b) nœuds
+//     développés par recherche ; si le premier essai échoue (budget épuisé),
+//     un **second essai élargi** (`MAX_EXPLORED_NODES_RETRY` = 512) couvre les
+//     détours réels — mesuré : mur de 20 blocs ≈ 207 nœuds, couloir en U ≈ 214
+//     (heuristique pondérée 1.5), un but enfermé échoue en 200 + 512 sans
+//     dépasser le plafond ; `MAX_PATH_NODES` (128) nœuds par chemin
+//     reconstruit ; en cas d'échec définitif → `None` : les buts retombent sur
+//     la poursuite directe ;
+//   - **chemin lissé** : les nœuds intermédiaires alignés et libres sont
+//     retirés (`straight_walkable`, uniquement à hauteur constante —
+//     simplification documentée) ;
+//   - `PathNavigation` (équivalent `PathNavigation`) : suit le chemin (avance
+//     au nœud suivant quand il est atteint à `ARRIVE_DISTANCE`, demande un
+//     saut si le nœud suivant est au-dessus), détecte le **blocage**
+//     (`STUCK_LIMIT_TICKS` ticks sans progression → chemin abandonné) et
+//     **recalcule** au plus une fois par `RECALC_COOLDOWN_TICKS` ticks, ou dès
+//     que la cible a bougé de plus de 2 blocs (`PathNavigation.moveTo`).
+//
+// Simplifications documentées :
+//   - pas de nœuds « sur dalle/escalier » (pieds non entiers) : le pas
+//     automatique (0.6) les franchit au suivi direct ; le sommet d'un escalier
+//     reste un nœud (hauteur pleine au-dessus de la marche) ;
+//   - pas de diagonales (4 directions) : chemin Manhattan, lissé ensuite.
+
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+
+use cgmath::{InnerSpace, Point3, Vector3};
+
+use crate::physics::collision::block_collision_boxes_for_state;
+use crate::physics::{Aabb, EPSILON};
+use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER};
+use crate::world::world::World;
+
+/// Nœuds développés au maximum par recherche (budget A*, « max ~200 »).
+pub const MAX_EXPLORED_NODES: usize = 200;
+/// Second essai élargi quand le premier épuise son budget : couvre les détours
+/// réels (mur de 20 blocs ≈ 207 nœuds, couloir en U ≈ 214 — mesuré) tout en
+/// restant borné.
+pub const MAX_EXPLORED_NODES_RETRY: usize = 512;
+/// Chute maximale acceptée entre deux nœuds (blocs) : pas de nœud au-delà.
+pub const MAX_FALL_DISTANCE: i32 = 4;
+/// Montée maximale acceptée entre deux nœuds (blocs) : le mob saute.
+pub const MAX_CLIMB: i32 = 1;
+/// Malus de coût d'un nœud dans l'eau (`BlockPathTypes.WATER` = 8.0).
+pub const WATER_MALUS: f32 = 8.0;
+/// Poids de l'heuristique (Manhattan) : > 1 accélère la recherche.
+pub const HEURISTIC_WEIGHT: f32 = 1.5;
+/// Nœuds maximaux d'un chemin reconstruit.
+pub const MAX_PATH_NODES: usize = 128;
+/// Recalcul d'un chemin : au plus une fois tous les N ticks.
+pub const RECALC_COOLDOWN_TICKS: i32 = 10;
+/// Ticks sans progression horizontale avant d'abandonner le chemin.
+pub const STUCK_LIMIT_TICKS: i32 = 40;
+/// Marge d'atteinte d'un nœud : avance au suivant quand le centre du nœud est
+/// à moins de `width / 2 + ARRIVE_MARGIN` (un mob bloqué par le bloc du nœud
+/// s'arrête à `width / 2 + 0.5` du centre : il doit pouvoir avancer pour
+/// déclencher le saut, comme Vanilla qui avance à `width²` de distance²).
+pub const ARRIVE_MARGIN: f32 = 0.7;
+/// Déplacement horizontal minimal par tick considéré comme une progression.
+const STUCK_MIN_MOVE: f32 = 0.005;
+/// La cible a bougé si la distance Manhattan (blocs) dépasse cette valeur.
+const GOAL_MOVED_DISTANCE: i32 = 2;
+/// Les 4 directions horizontales explorées.
+const DIRECTIONS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+/// Un nœud de la grille : bloc des pieds du mob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Node {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+impl Node {
+    pub fn new(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
+    }
+
+    /// Nœud du bloc contenant `pos` (pieds).
+    pub fn from_pos(pos: Vector3<f32>) -> Self {
+        Self {
+            x: pos.x.floor() as i32,
+            y: pos.y.floor() as i32,
+            z: pos.z.floor() as i32,
+        }
+    }
+
+    /// Centre du bloc (pieds au sol du nœud).
+    pub fn center(self) -> Vector3<f32> {
+        Vector3::new(self.x as f32 + 0.5, self.y as f32, self.z as f32 + 0.5)
+    }
+
+    /// Distance Manhattan (heuristique admissible pour 4 directions).
+    pub fn manhattan(self, other: Node) -> i32 {
+        (self.x - other.x).abs() + (self.y - other.y).abs() + (self.z - other.z).abs()
+    }
+}
+
+/// Chemin ordonné de nœuds (sans le nœud de départ) + curseur de suivi.
+#[derive(Clone, Debug, Default)]
+pub struct Path {
+    pub nodes: Vec<Node>,
+    /// Index du nœud visé.
+    pub index: usize,
+}
+
+impl Path {
+    pub fn new(nodes: Vec<Node>) -> Self {
+        Self { nodes, index: 0 }
+    }
+
+    /// Nœud visé (`None` = chemin terminé).
+    pub fn current(&self) -> Option<Node> {
+        self.nodes.get(self.index).copied()
+    }
+
+    /// Chemin terminé (tous les nœuds atteints).
+    pub fn is_done(&self) -> bool {
+        self.index >= self.nodes.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Dernier nœud (destination).
+    pub fn last(&self) -> Option<Node> {
+        self.nodes.last().copied()
+    }
+
+    /// Passe au nœud suivant.
+    pub fn advance(&mut self) {
+        if self.index < self.nodes.len() {
+            self.index += 1;
+        }
+    }
+}
+
+/// Suivi de chemin d'un mob (équivalent simplifié `PathNavigation`).
+#[derive(Clone, Debug, Default)]
+pub struct PathNavigation {
+    pub path: Option<Path>,
+    /// Dernière cible demandée (détection du déplacement).
+    pub last_goal: Option<Node>,
+    /// Ticks avant de pouvoir recalculer.
+    pub recalc_cooldown: i32,
+    /// Ticks sans progression horizontale.
+    pub stuck_ticks: i32,
+    /// Position au tick précédent (détection de blocage).
+    pub last_pos: Option<Vector3<f32>>,
+}
+
+impl PathNavigation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Garantit un chemin vers `goal` : recalcule s'il n'y en a pas, s'il est
+    /// bloqué, ou si la cible a bougé de plus de 2 blocs (au plus une fois par
+    /// `RECALC_COOLDOWN_TICKS` ticks). Vrai si un chemin actif reste à suivre.
+    pub fn ensure_path(
+        &mut self,
+        world: &World,
+        width: f32,
+        height: f32,
+        pos: Vector3<f32>,
+        goal: Node,
+    ) -> bool {
+        if self.recalc_cooldown > 0 {
+            self.recalc_cooldown -= 1;
+        }
+        let goal_moved = self
+            .last_goal
+            .map(|g| g.manhattan(goal) > GOAL_MOVED_DISTANCE)
+            .unwrap_or(true);
+        let stuck = self.stuck_ticks >= STUCK_LIMIT_TICKS;
+        let needs_recalc = self.path.is_none() || stuck || goal_moved;
+        if needs_recalc && self.recalc_cooldown <= 0 {
+            self.path = find_path(world, width, height, Node::from_pos(pos), goal);
+            self.last_goal = Some(goal);
+            self.stuck_ticks = 0;
+            self.recalc_cooldown = RECALC_COOLDOWN_TICKS;
+        }
+        matches!(&self.path, Some(p) if !p.is_done())
+    }
+
+    /// Un tick de suivi : vitesse horizontale voulue + saut demandé.
+    /// Avance dans le chemin quand le nœud visé est atteint ; abandonne le
+    /// chemin après `STUCK_LIMIT_TICKS` ticks sans progression.
+    pub fn follow(
+        &mut self,
+        pos: Vector3<f32>,
+        on_ground: bool,
+        speed: f32,
+        width: f32,
+    ) -> (Vector3<f32>, bool) {
+        // Détection de blocage (indépendante du nœud visé).
+        let moved = match self.last_pos {
+            Some(p) => (pos.x - p.x).abs() + (pos.z - p.z).abs(),
+            None => 0.0,
+        };
+        self.last_pos = Some(pos);
+        if moved < STUCK_MIN_MOVE {
+            self.stuck_ticks += 1;
+        } else {
+            self.stuck_ticks = 0;
+        }
+        if self.stuck_ticks >= STUCK_LIMIT_TICKS {
+            self.path = None;
+            self.stuck_ticks = 0;
+            return (Vector3::new(0.0, 0.0, 0.0), false);
+        }
+
+        let zero = Vector3::new(0.0, 0.0, 0.0);
+        let arrive = width * 0.5 + ARRIVE_MARGIN;
+        // Avance tant que le nœud visé est atteint.
+        let node = loop {
+            let Some(path) = &mut self.path else {
+                return (zero, false);
+            };
+            let Some(node) = path.current() else {
+                return (zero, false);
+            };
+            let target = node.center();
+            let dx = target.x - pos.x;
+            let dz = target.z - pos.z;
+            if dx * dx + dz * dz >= arrive * arrive {
+                break node;
+            }
+            path.advance();
+        };
+
+        let target = node.center();
+        let d = Vector3::new(target.x - pos.x, 0.0, target.z - pos.z);
+        let desired = if d.magnitude2() > 1.0e-6 {
+            let dir = d.normalize();
+            Vector3::new(dir.x * speed, 0.0, dir.z * speed)
+        } else {
+            zero
+        };
+        // Saut : nœud suivant au-dessus des pieds, au sol.
+        let jump = on_ground && node.y > pos.y.floor() as i32;
+        (desired, jump)
+    }
+
+    /// Abandonne le chemin courant.
+    pub fn stop(&mut self) {
+        self.path = None;
+        self.last_goal = None;
+        self.stuck_ticks = 0;
+    }
+}
+
+/// Entrée de la frontière A* (min-heap par `f`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OpenEntry {
+    f: f32,
+    node: Node,
+}
+
+impl Eq for OpenEntry {}
+
+impl Ord for OpenEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Inversé : `BinaryHeap` est un max-heap, on veut le plus petit `f`.
+        other
+            .f
+            .partial_cmp(&self.f)
+            .unwrap_or(Ordering::Equal)
+            // Départage stable par nœud (déterminisme du résultat).
+            .then_with(|| other.node.y.cmp(&self.node.y))
+            .then_with(|| other.node.x.cmp(&self.node.x))
+            .then_with(|| other.node.z.cmp(&self.node.z))
+    }
+}
+
+impl PartialOrd for OpenEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// L'AABB (dimensions du mob) touche-t-elle une boîte de collision de bloc ?
+fn aabb_blocked(world: &World, aabb: &Aabb) -> bool {
+    let min_x = (aabb.min.x - EPSILON).floor() as i32;
+    let max_x = (aabb.max.x + EPSILON).floor() as i32;
+    let min_y = (aabb.min.y - EPSILON).floor() as i32;
+    let max_y = (aabb.max.y + EPSILON).floor() as i32;
+    let min_z = (aabb.min.z - EPSILON).floor() as i32;
+    let max_z = (aabb.max.z + EPSILON).floor() as i32;
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                let state = world.get_state_world(x, y, z);
+                // Vanilla `WalkNodeEvaluator.getBlockPathType` : une porte
+                // fermée est `BLOCKED` (elle bloque le nœud quelle que soit
+                // l'épaisseur de sa forme), une porte ouverte est franchissable.
+                // Toutes les portes (`DoorBlock`) sont concernées, pas seulement
+                // le chêne : villages (essences de biome) et forteresses (fer).
+                if crate::world::block::is_door(crate::world::block::block_of_state(state)) {
+                    if crate::world::block::property(state, "open") != Some("true") {
+                        let door_cell = Aabb {
+                            min: Point3::new(x as f32, y as f32, z as f32),
+                            max: Point3::new(x as f32 + 1.0, y as f32 + 1.0, z as f32 + 1.0),
+                        };
+                        if aabb.intersects(&door_cell) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                for b in block_collision_boxes_for_state(state) {
+                    let block_aabb = Aabb {
+                        min: Point3::new(x as f32 + b[0], y as f32 + b[1], z as f32 + b[2]),
+                        max: Point3::new(x as f32 + b[3], y as f32 + b[4], z as f32 + b[5]),
+                    };
+                    if aabb.intersects(&block_aabb) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// L'AABB du mob (pieds en `(x+0.5, y, z+0.5)`) est-elle libre ?
+fn node_valid(world: &World, width: f32, height: f32, x: i32, y: i32, z: i32) -> bool {
+    let aabb = Aabb::new(
+        Point3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
+        width,
+        height,
+    );
+    !aabb_blocked(world, &aabb)
+}
+
+/// Le bloc sous le nœud est-il porteur (boîte de collision non vide, hors
+/// lave) ?
+fn has_support(world: &World, x: i32, y: i32, z: i32) -> bool {
+    let below = world.get_state_world(x, y - 1, z);
+    crate::world::block::block_of_state(below) != BLOCK_LAVA
+        && !block_collision_boxes_for_state(below).is_empty()
+}
+
+/// Un bloc dangereux occupe-t-il les pieds ou la tête du nœud ? La lave du
+/// moteur a une boîte pleine : sans ce garde, le nœud **au-dessus** de la lave
+/// serait valide (support non vide) et un mob terrestre la traverserait.
+fn hazard_at(world: &World, x: i32, y: i32, z: i32) -> bool {
+    world.get_block_world(x, y, z) == BLOCK_LAVA || world.get_block_world(x, y + 1, z) == BLOCK_LAVA
+}
+
+/// Le nœud est-il dans l'eau (pieds ou au-dessus) ? (flottaison autorisée)
+fn water_at(world: &World, x: i32, y: i32, z: i32) -> bool {
+    world.get_block_world(x, y, z) == BLOCK_WATER
+        || world.get_block_world(x, y + 1, z) == BLOCK_WATER
+}
+
+/// Nœud franchissable **et** reposant sur quelque chose (sol ou eau), hors
+/// lave.
+fn standable(world: &World, width: f32, height: f32, x: i32, y: i32, z: i32) -> bool {
+    if y <= 1 || y >= crate::world::chunk::CHUNK_SIZE_Y as i32 - 1 {
+        return false;
+    }
+    if hazard_at(world, x, y, z) {
+        return false;
+    }
+    if !node_valid(world, width, height, x, y, z) {
+        return false;
+    }
+    has_support(world, x, y, z) || water_at(world, x, y, z)
+}
+
+/// Cherche le nœud le plus proche de `from_y` en `(x, z)` : hauteur libre
+/// (`node_valid`) + support (sol/eau). Fenêtre ±`MAX_FALL_DISTANCE`, en
+/// préférant la hauteur la plus proche puis la plus haute.
+pub fn floor_node(
+    world: &World,
+    width: f32,
+    height: f32,
+    x: i32,
+    z: i32,
+    from_y: i32,
+) -> Option<Node> {
+    for d in 0..=MAX_FALL_DISTANCE {
+        for y in [from_y + d, from_y - d] {
+            if standable(world, width, height, x, y, z) {
+                return Some(Node::new(x, y, z));
+            }
+        }
+    }
+    None
+}
+
+/// Recherche A* bornée d'un chemin de `start` vers `goal` (les deux ajustés
+/// sur la grille par `floor_node`) : premier essai à `MAX_EXPLORED_NODES`,
+/// second essai élargi à `MAX_EXPLORED_NODES_RETRY` si le budget a été épuisé.
+/// `None` si le but est inatteignable.
+pub fn find_path(world: &World, width: f32, height: f32, start: Node, goal: Node) -> Option<Path> {
+    find_path_budget(world, width, height, start, goal, MAX_EXPLORED_NODES)
+        .or_else(|| find_path_budget(world, width, height, start, goal, MAX_EXPLORED_NODES_RETRY))
+}
+
+/// A* borné à `budget` nœuds développés (cœur de `find_path`).
+pub fn find_path_budget(
+    world: &World,
+    width: f32,
+    height: f32,
+    start: Node,
+    goal: Node,
+    budget: usize,
+) -> Option<Path> {
+    let start = floor_node(world, width, height, start.x, start.z, start.y)?;
+    let goal = floor_node(world, width, height, goal.x, goal.z, goal.y)?;
+    if start == goal {
+        return Some(Path::new(vec![goal]));
+    }
+
+    let h = |n: Node| n.manhattan(goal) as f32 * HEURISTIC_WEIGHT;
+    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::new();
+    let mut g: HashMap<Node, f32> = HashMap::new();
+    let mut parent: HashMap<Node, Node> = HashMap::new();
+    g.insert(start, 0.0);
+    open.push(OpenEntry {
+        f: h(start),
+        node: start,
+    });
+
+    let mut explored = 0usize;
+    while let Some(OpenEntry { node, .. }) = open.pop() {
+        if node == goal {
+            let mut nodes = reconstruct(&parent, node, start);
+            nodes.remove(0); // le nœud de départ n'est pas une étape
+            if nodes.len() > MAX_PATH_NODES {
+                nodes.truncate(MAX_PATH_NODES);
+            }
+            smooth(world, width, height, &mut nodes);
+            return Some(Path::new(nodes));
+        }
+        explored += 1;
+        if explored > budget {
+            return None;
+        }
+        let g_node = *g.get(&node).unwrap_or(&f32::INFINITY);
+        for (dx, dz) in DIRECTIONS {
+            let (nx, nz) = (node.x + dx, node.z + dz);
+            let Some(next) = floor_node(world, width, height, nx, nz, node.y) else {
+                continue;
+            };
+            let dy = next.y - node.y;
+            if dy > MAX_CLIMB || dy < -MAX_FALL_DISTANCE {
+                continue; // montée impossible / chute trop profonde
+            }
+            let mut cost = 1.0;
+            if water_at(world, next.x, next.y, next.z) {
+                cost += WATER_MALUS;
+            }
+            let ng = g_node + cost;
+            if ng + 1.0e-4 < *g.get(&next).unwrap_or(&f32::INFINITY) {
+                g.insert(next, ng);
+                parent.insert(next, node);
+                open.push(OpenEntry {
+                    f: ng + h(next),
+                    node: next,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Remonte la chaîne des parents jusqu'au départ (chemin départ → but).
+fn reconstruct(parent: &HashMap<Node, Node>, mut cur: Node, start: Node) -> Vec<Node> {
+    let mut out = vec![cur];
+    while cur != start {
+        match parent.get(&cur) {
+            Some(&p) => {
+                cur = p;
+                out.push(cur);
+            }
+            None => break, // ne devrait pas arriver (garde-fou)
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Lissage : retire les nœuds intermédiaires si la ligne droite entre deux
+/// nœuds de même hauteur est libre (échantillonnage par nœuds).
+fn smooth(world: &World, width: f32, height: f32, nodes: &mut Vec<Node>) {
+    if nodes.len() <= 2 {
+        return;
+    }
+    let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
+    let mut i = 0usize;
+    out.push(nodes[0]);
+    while i + 1 < nodes.len() {
+        let mut j = nodes.len() - 1;
+        while j > i + 1 && !straight_walkable(world, width, height, nodes[i], nodes[j]) {
+            j -= 1;
+        }
+        out.push(nodes[j]);
+        i = j;
+    }
+    *nodes = out;
+}
+
+/// Ligne droite franchissable entre `a` et `b` (même hauteur uniquement).
+fn straight_walkable(world: &World, width: f32, height: f32, a: Node, b: Node) -> bool {
+    if a.y != b.y {
+        return false;
+    }
+    let steps = (b.x - a.x).abs().max((b.z - a.z).abs());
+    for s in 1..steps {
+        let t = s as f32 / steps as f32;
+        let x = a.x + ((b.x - a.x) as f32 * t).round() as i32;
+        let z = a.z + ((b.z - a.z) as f32 * t).round() as i32;
+        if !standable(world, width, height, x, a.y, z) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::{BLOCK_AIR, BLOCK_LAVA, BLOCK_OAK_STAIRS, BLOCK_STONE};
+
+    const W: f32 = 0.6;
+    const H: f32 = 1.95;
+
+    /// Sol de pierre à y=299 sur 32×32 (4 chunks), au-dessus du terrain généré.
+    fn flat_world() -> World {
+        let mut world = World::with_seed(21);
+        for cx in 0..=1 {
+            for cz in 0..=1 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        for x in 0..32 {
+            for z in 0..32 {
+                world.set_block_world(x, 299, z, BLOCK_STONE);
+            }
+        }
+        world
+    }
+
+    fn path_len(path: &Path) -> usize {
+        path.nodes.len()
+    }
+
+    /// Le lissage peut réduire un chemin à très peu de nœuds : ce test fixe le
+    /// nombre de nœuds d'un chemin lissé simple (documentation du lissage).
+    #[test]
+    fn lissage_compte_les_noeuds() {
+        let world = flat_world();
+        let path = find_path(&world, W, H, Node::new(4, 300, 4), Node::new(10, 300, 4)).unwrap();
+        assert_eq!(path_len(&path), 2);
+    }
+
+    /// A* : chemin autour d'un mur (le chemin direct est bloqué). Le chemin est
+    /// lissé : il peut ne garder que quelques nœuds, mais doit passer par le
+    /// sud du mur (z > 8).
+    #[test]
+    fn chemin_autour_d_un_mur() {
+        let mut world = flat_world();
+        // Mur plein de z=0 à z=8 à x=10 (bloquant, hauteur 3).
+        for y in 300..=302 {
+            for z in 0..=8 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        let path = find_path(&world, W, H, Node::new(5, 300, 4), Node::new(15, 300, 4))
+            .expect("un chemin doit exister autour du mur");
+
+        assert_eq!(path.last(), Some(Node::new(15, 300, 4)));
+        assert!(
+            path.nodes.iter().any(|n| n.z > 8),
+            "le chemin doit passer au sud du mur : {:?}",
+            path.nodes
+        );
+        // Tous les nœuds sont franchissables et le mur n'est jamais traversé.
+        for n in &path.nodes {
+            assert!(
+                standable(&world, W, H, n.x, n.y, n.z),
+                "{n:?} non franchissable"
+            );
+            assert_ne!((n.x, n.z), (10, 4), "le chemin traverse le mur : {n:?}");
+        }
+    }
+
+    /// Chute > 4 : le fond d'un trou de 5 blocs n'est pas atteignable (le nœud
+    /// du fond existe mais aucune arête ne descend de plus de 4 blocs).
+    #[test]
+    fn pas_de_chemin_vers_un_trou_profond() {
+        let mut world = flat_world();
+        // Trou de 5 blocs en (10, 8) : sol de 295 à 299 retiré, fond à 294.
+        for y in 295..=299 {
+            world.set_block_world(10, y, 8, 0);
+        }
+        world.set_block_world(10, 294, 8, BLOCK_STONE); // fond du trou
+                                                        // Le nœud du fond est valide (hauteur libre + support)…
+        assert!(standable(&world, W, H, 10, 295, 8));
+        // … mais inaccessible : la chute de 5 blocs est refusée.
+        assert!(
+            find_path(&world, W, H, Node::new(5, 300, 8), Node::new(10, 295, 8)).is_none(),
+            "un trou de 5 blocs doit être inaccessible"
+        );
+    }
+
+    /// Chute de 4 blocs : autorisée (limite Vanilla).
+    #[test]
+    fn trou_de_4_blocs_autorise() {
+        let mut world = flat_world();
+        // Trou de 4 blocs en (10, 8) : sol de 296 à 299 retiré, fond à 295.
+        for y in 296..=299 {
+            world.set_block_world(10, y, 8, 0);
+        }
+        world.set_block_world(10, 295, 8, BLOCK_STONE); // fond du trou
+        let goal = Node::new(10, 296, 8);
+        let path = find_path(&world, W, H, Node::new(5, 300, 8), goal)
+            .expect("une chute de 4 blocs doit être autorisée");
+        assert_eq!(path.last(), Some(goal));
+    }
+
+    /// Lissage : une ligne droite dégagée se réduit à deux nœuds (le premier
+    /// pas et l'arrivée).
+    #[test]
+    fn lissage_supprime_les_noeuds_intermediaires() {
+        let world = flat_world();
+        let path = find_path(&world, W, H, Node::new(4, 300, 4), Node::new(14, 300, 4)).unwrap();
+        assert_eq!(
+            path.nodes,
+            vec![Node::new(5, 300, 4), Node::new(14, 300, 4)],
+            "chemin lissé"
+        );
+    }
+
+    /// But enfermé : aucun chemin (recherche bornée, pas de panique).
+    #[test]
+    fn but_enferme_renvoie_none() {
+        let mut world = flat_world();
+        // Coque de pierre autour de (20, 300, 20) sur toute la hauteur utile.
+        for x in 19..=21 {
+            for z in 19..=21 {
+                for y in 300..=302 {
+                    if (x, z) != (20, 20) {
+                        world.set_block_world(x, y, z, BLOCK_STONE);
+                    }
+                }
+            }
+        }
+        assert!(
+            find_path(&world, W, H, Node::new(5, 300, 5), Node::new(20, 300, 20)).is_none(),
+            "but enfermé : pas de chemin"
+        );
+    }
+
+    /// Marche d'un bloc : le chemin monte par saut (nœud à y+1).
+    #[test]
+    fn montee_d_un_bloc() {
+        let mut world = flat_world();
+        for z in 0..32 {
+            world.set_block_world(10, 300, z, BLOCK_STONE);
+        }
+        let goal = Node::new(13, 300, 4);
+        let path = find_path(&world, W, H, Node::new(8, 300, 4), goal)
+            .expect("la marche d'un bloc doit être franchie");
+        assert_eq!(path.last(), Some(goal));
+        assert!(
+            path.nodes.iter().any(|n| n.y == 301),
+            "le chemin doit passer au-dessus de la marche : {:?}",
+            path.nodes
+        );
+    }
+
+    /// Mur long (20 blocs) : le détour (~207 nœuds) dépasse le budget de base
+    /// (200) — le second essai élargi le trouve ; un budget minuscule échoue.
+    #[test]
+    fn mur_long_detour_par_second_essai() {
+        let mut world = flat_world();
+        for y in 300..=302 {
+            for z in 0..=19 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        let start = Node::new(5, 300, 4);
+        let goal = Node::new(15, 300, 4);
+        // Budget minuscule : échec borné (pas de panique, pas de boucle).
+        assert!(find_path_budget(&world, W, H, start, goal, 8).is_none());
+        // `find_path` (deux essais bornés) contourne le mur.
+        let path = find_path(&world, W, H, start, goal).expect("détour long");
+        assert_eq!(path.last(), Some(goal));
+        assert!(
+            path.nodes.iter().any(|n| n.z >= 20),
+            "le détour doit passer au sud du mur : {:?}",
+            path.nodes
+        );
+    }
+
+    /// `PathNavigation` : suit le chemin et avance au fur et à mesure.
+    #[test]
+    fn navigation_suit_le_chemin() {
+        let world = flat_world();
+        let mut nav = PathNavigation::new();
+        let mut pos = Vector3::new(4.5, 300.0, 4.5);
+        let goal = Node::new(14, 300, 4);
+        assert!(nav.ensure_path(&world, W, H, pos, goal));
+        let mut ticks = 0;
+        while ticks < 300 {
+            if !nav.ensure_path(&world, W, H, pos, goal) {
+                break;
+            }
+            let (desired, jump) = nav.follow(pos, true, 0.23, W);
+            assert!(!jump, "pas de saut sur du plat");
+            if desired.magnitude2() < 1.0e-9 {
+                break;
+            }
+            pos += desired;
+            ticks += 1;
+        }
+        assert!(ticks < 300, "le suivi doit se terminer");
+        assert!(
+            (pos.x - 14.5).abs() < 1.05 && (pos.z - 4.5).abs() < 1.05,
+            "arrivé près du but (rayon d'avance) : {pos:?}"
+        );
+    }
+
+    /// Blocage : un chemin dont le mob ne peut pas bouger est abandonné.
+    #[test]
+    fn blocage_abandonne_le_chemin() {
+        let world = flat_world();
+        let mut nav = PathNavigation::new();
+        let pos = Vector3::new(4.5, 300.0, 4.5);
+        assert!(nav.ensure_path(&world, W, H, pos, Node::new(14, 300, 4)));
+        // Position figée (mob bloqué) : après STUCK_LIMIT_TICKS, chemin nul.
+        for _ in 0..STUCK_LIMIT_TICKS {
+            nav.follow(pos, true, 0.23, W);
+        }
+        assert!(nav.path.is_none(), "le chemin doit être abandonné");
+    }
+
+    /// Nœud valide selon les boîtes de collision : un bloc plein aux pieds
+    /// invalide le nœud, l'air au-dessus est valide.
+    #[test]
+    fn validite_des_noeuds_selon_les_boites() {
+        let mut world = flat_world();
+        world.set_block_world(8, 300, 8, BLOCK_STONE); // cube dans l'espace des pieds
+        assert!(!standable(&world, W, H, 8, 300, 8), "cube aux pieds");
+        assert!(standable(&world, W, H, 8, 301, 8), "sur le cube");
+        // Un nœud sans support (colonne vide) n'est pas un nœud.
+        for y in 295..=299 {
+            world.set_block_world(20, y, 20, 0);
+        }
+        assert!(!standable(&world, W, H, 20, 299, 20), "pas de support");
+    }
+
+    /// Lave : aucun nœud au-dessus (le support lave est refusé) ni dedans, donc
+    /// aucune traversée — un mob terrestre ne marche pas sur la lave
+    /// (`BlockPathTypes.LAVA`).
+    #[test]
+    fn lave_infranchissable() {
+        let mut world = flat_world();
+        for x in 12..=14 {
+            for z in 0..32 {
+                world.set_block_world(x, 299, z, BLOCK_LAVA);
+                world.set_block_world(x, 300, z, BLOCK_LAVA);
+            }
+        }
+        assert!(!standable(&world, W, H, 13, 301, 4), "au-dessus de la lave");
+        assert!(
+            find_path(&world, W, H, Node::new(8, 300, 4), Node::new(18, 300, 4)).is_none(),
+            "la tranchée de lave doit être infranchissable"
+        );
+    }
+
+    /// Largeur d'entité : une ouverture de 1 bloc laisse passer la poule
+    /// (0.4) mais pas l'araignée (1.4) — `node_valid` teste l'AABB réelle.
+    #[test]
+    fn largeur_d_entite_limite_le_passage() {
+        let mut world = flat_world();
+        // Mur x=10 sur toute la profondeur, ouverture 1×2 en z=16.
+        for z in 0..32 {
+            for y in 300..=302 {
+                let open = z == 16 && y <= 301;
+                world.set_block_world(10, y, z, if open { BLOCK_AIR } else { BLOCK_STONE });
+            }
+        }
+        let start = Node::new(5, 300, 16);
+        let goal = Node::new(15, 300, 16);
+        let chicken_w = 0.4;
+        let chicken_h = 0.7;
+        assert!(
+            find_path(&world, chicken_w, chicken_h, start, goal).is_some(),
+            "la poule passe par l'ouverture d'un bloc"
+        );
+        let spider_w = 1.4;
+        let spider_h = 0.9;
+        assert!(
+            find_path(&world, spider_w, spider_h, start, goal).is_none(),
+            "l'araignée (1.4 de large) ne passe pas"
+        );
+    }
+
+    /// Hauteur d'entité : une ouverture d'un bloc de haut passe la poule mais
+    /// pas la vache (1.4) — l'AABB de tête est testée.
+    #[test]
+    fn hauteur_d_entite_limite_le_passage() {
+        let mut world = flat_world();
+        for z in 0..32 {
+            for y in 300..=302 {
+                let open = z == 16 && y == 300;
+                world.set_block_world(10, y, z, if open { BLOCK_AIR } else { BLOCK_STONE });
+            }
+        }
+        let start = Node::new(5, 300, 16);
+        let goal = Node::new(15, 300, 16);
+        assert!(find_path(&world, 0.4, 0.7, start, goal).is_some(), "poule");
+        assert!(
+            find_path(&world, 0.9, 1.4, start, goal).is_none(),
+            "vache : 1.4 de haut"
+        );
+    }
+
+    /// Toutes les portes (`DoorBlock`) bloquent fermées et laissent passer
+    /// ouvertes — pas seulement le chêne (villages d'essences variées,
+    /// forteresses en fer).
+    #[test]
+    fn portes_de_toutes_essences() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let spruce = crate::minecraft_data::id_by_name("spruce_door").expect("spruce_door");
+        let iron = crate::minecraft_data::id_by_name("iron_door").expect("iron_door");
+        let mut world = flat_world();
+        for z in 0..32 {
+            for y in 300..=302 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        let start = Node::new(7, 300, 8);
+        let goal = Node::new(17, 300, 8);
+        let door = |block, open: bool| {
+            let open = if open { "true" } else { "false" };
+            let lower = crate::world::block::state_with(
+                block,
+                &[("half", "lower"), ("facing", "east"), ("open", open)],
+            )
+            .unwrap();
+            let upper = crate::world::block::state_with(
+                block,
+                &[("half", "upper"), ("facing", "east"), ("open", open)],
+            )
+            .unwrap();
+            (lower, upper)
+        };
+
+        let (lower, upper) = door(spruce, false);
+        world.set_state_world(10, 300, 16, lower);
+        world.set_state_world(10, 301, 16, upper);
+        assert!(
+            find_path(&world, W, H, start, goal).is_none(),
+            "porte en sapin fermée : bloquante"
+        );
+        let (lower, upper) = door(spruce, true);
+        world.set_state_world(10, 300, 16, lower);
+        world.set_state_world(10, 301, 16, upper);
+        assert!(
+            find_path(&world, W, H, start, goal).is_some(),
+            "porte en sapin ouverte : franchissable"
+        );
+
+        let (lower, upper) = door(iron, false);
+        world.set_state_world(10, 300, 16, lower);
+        world.set_state_world(10, 301, 16, upper);
+        assert!(
+            find_path(&world, W, H, start, goal).is_none(),
+            "porte en fer fermée : bloquante"
+        );
+        let (lower, upper) = door(iron, true);
+        world.set_state_world(10, 300, 16, lower);
+        world.set_state_world(10, 301, 16, upper);
+        assert!(
+            find_path(&world, W, H, start, goal).is_some(),
+            "porte en fer ouverte : franchissable"
+        );
+        assert!(crate::world::block::is_door(iron));
+        assert!(
+            !crate::world::block::is_wooden_door(iron),
+            "le fer n'est ni cassable ni ouvrable par l'IA"
+        );
+    }
+
+    /// Escalier en pierre : le sommet de chaque marche est un nœud (hauteur
+    /// pleine), la montée puis la descente sont franchissables.
+    #[test]
+    fn escalier_est_franchissable() {
+        let mut world = flat_world();
+        // Crête continue sur z : le passage doit monter puis descendre.
+        for z in 0..32 {
+            for (x, y) in [(10, 300), (11, 301), (12, 302), (13, 301), (14, 300)] {
+                world.set_block_world(x, y, z, BLOCK_OAK_STAIRS);
+            }
+        }
+        let goal = Node::new(17, 300, 8);
+        let path = find_path(&world, W, H, Node::new(7, 300, 8), goal)
+            .expect("l'escalier doit être franchissable");
+        assert_eq!(path.last(), Some(goal));
+        assert!(
+            path.nodes.iter().any(|n| n.y > 300),
+            "le chemin monte sur les marches : {:?}",
+            path.nodes
+        );
+    }
+}

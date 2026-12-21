@@ -1,0 +1,10660 @@
+// app/mobs.rs — Intégration des mobs (P5a/P5b) et des projectiles dans la
+// boucle de jeu.
+//
+// `update_mobs` est appelé **dans la même boucle à tick fixe 20 Hz** que la
+// physique joueur (`app/frame.rs`, avec `update_items` et `update_projectiles`) :
+// un pas = un tick pour chaque mob (physique + IA), puis :
+//   1. **nourrissage** (P5c) : clic droit avec du blé en main → le mob
+//      reproductible le plus proche (≤ 3.5 blocs) passe en love mode ;
+//   2. **morts** (P5b) : PV ≤ 0 → XP créditée au joueur
+//      (`self.worlds.experience`, table `MobKind::xp_points_sized`), puis
+//      butin (`entity::drops`) sous forme d'`ItemEntity`, le mob est retiré
+//      (les bébés ne droppent ni XP ni butin) ;
+//   3. **reproduction** (P5c) : partenaires assignés puis naissances
+//      (`entity::breeding::resolve_breeding`, bébés à l'échelle 0.5) ;
+//   4. désépawn à distance et cycle de spawn (1 s) ;
+//   5. répulsion joueur↔mobs ;
+//   6. **tirs** : `Mob::take_pending_projectile` (flèches de squelette/stray,
+//      `RangedBowAttackGoal`) entre dans le registre `entity::projectile`.
+//
+// `update_projectiles` (tick fixe, appelé **avant** `update_mobs` dans
+// `frame.rs`) : physique + impacts des projectiles (mobs/joueur), ramassage des
+// flèches plantées (1 flèche), ponte des œufs (1/8), désépawn hors portée. Une
+// flèche qui tue un mob laisse son butin et ses statistiques au **même tick**
+// (`update_mobs` traite les morts juste après).
+//
+// Collision joueur↔mob : `physics/player.rs` ne prend que les blocs comme
+// obstacles (`resolve_collision` balaye le monde). La séparation joueur↔mobs
+// est donc faite après le tick : joueur en mouvement → repoussé hors de l'AABB
+// du mob (il ne peut pas traverser) ; joueur immobile → c'est le mob qui est
+// repoussé (séparation mutuelle façon Vanilla `Entity.push`, qui évite qu'un
+// mob collé au joueur le fasse dériver sans fin). Choix documenté — le balayage
+// complet devrait vivre dans `physics/**`, hors périmètre de cette étape.
+//
+// ── Branchement des PV joueur (P5b) ─────────────────────────────────────────
+// `Mob::tick` retourne les dégâts du tick ; `update_mobs` **retourne leur
+// somme** (`Option<f32>`, `None` = aucun coup) au lieu de les ignorer comme en
+// P5a. La santé vit dans `entity::PlayerHealth` (hors périmètre main.rs) ;
+// l'appelant la câble ainsi :
+//
+// ```ignore
+// // main.rs : ajouter le champ à `App` :
+// player_health: entity::PlayerHealth,
+//
+// // app/frame.rs, dans la boucle à tick fixe (après `update_mobs`) :
+// if let Some(dmg) = self.update_mobs() {
+//     self.player_health.apply_damage(dmg); // invulnérabilité 10 ticks intégrée
+// }
+// self.player_health.tick();                // régénération lente (1 PV / 4 s)
+// if self.player_health.is_dead() && !self.dead {
+//     self.dead = true;                     // écran de mort existant (`death.rs`)
+//     self.death_ticks = 0;
+//     self.targeted_block = None;
+//     self.mining_target = None;
+//     self.mining_progress = 0.0;
+//     self.release_mouse();
+//     if let Some(player) = self.player.as_mut() {
+//         player.velocity = Vector3::new(0.0, 0.0, 0.0);
+//     }
+// }
+// // `App::respawn_player` : `self.player_health.reset();`
+// ```
+//
+// Le rendu (`renderer.set_entities`) consomme `Mob::render_data()` construit
+// par `frame.rs` à chaque frame.
+
+use cgmath::{InnerSpace, Point3, Vector3};
+use winit::event::MouseButton;
+
+use mc_anvil::nbt::Tag;
+
+use crate::entity::breeding;
+use crate::entity::drops;
+use crate::entity::leash::{self, LeashHolder};
+use crate::entity::lightning::{self, LightningBolt};
+use crate::entity::mob::projectile::{self, ProjectileKind, TickOutcome};
+use crate::entity::mob::{EquippedItem, Mob};
+use crate::entity::registry::MobKind;
+use crate::entity::spawn;
+use crate::entity::villager;
+use crate::entity::ItemEntity;
+use crate::inventory::ItemStack;
+use crate::minecraft_data::Profession;
+use crate::world::gen::feature::Pos;
+use crate::world::poi::PoiManager;
+use crate::world::world::World;
+use crate::*;
+
+use crate::entity::boss::{
+    Boss, BossContext, BossEvent, BossItem, BossProjectile, BossSound, BossTarget, DragonFight,
+    DragonPart, EnderDragon, FightEvent, FightSpike, Wither, DRAGON_RESPAWN_XP,
+    DRAGON_SPAWN_Y, WITHER_DECAY_AMPLIFIER, WITHER_DECAY_HARD_TICKS,
+};
+use crate::world::fishing::FishingEvent;
+use crate::world::raid::{
+    ominous_banner_meta, BadOmen, Difficulty, HeroOfTheVillage, RaidStatus, RaidWave,
+    BAD_OMEN_DURATION_TICKS,
+};
+use crate::world::vehicle::{
+    Boat, BoatKind, Minecart, MinecartKind, VehicleEvent, VehicleRef,
+    PLAYER_MY_RIDING_OFFSET,
+};
+
+impl App {
+    /// Un tick (20 Hz) pour chaque mob + nourrissage + butin + reproduction +
+    /// désépawn + cycle de spawn + répulsion. Retourne les dégâts infligés au
+    /// joueur ce tick (`None` = aucun coup) — à appliquer via
+    /// `entity::PlayerHealth` (cf. doc de module).
+    ///
+    /// **`doMobSpawning`** (défaut **false** ici, écart documenté) : règle
+    /// éteinte → le **cycle de spawn est sauté** et les mobs existants sont
+    /// **retirés une fois** (au chargement / au changement de règle, cf.
+    /// `sync_mob_spawning_rule`). Les mobs invoqués ensuite (`/summon`) restent.
+    ///
+    /// **Modes** : le spectateur est **ignoré par l'IA** (aucune cible passée
+    /// aux buts, comme `EntitySelector.ATTACK_ALLOWED`) ; en créatif et
+    /// spectateur, les dégâts sont **filtrés** (`is_invulnerable`).
+    pub fn update_mobs(&mut self) -> Option<f32> {
+        // `ClientLevel.tickEntities` : chaque entité mémorise sa pose de rendu
+        // (`setOldPosAndRot`) **avant** le tick du monde. Les boss, véhicules
+        // et IA ci-dessous déplacent les mobs : l'instantané doit être pris
+        // avant eux pour que le rendu interpole tout le tick.
+        for mob in &mut self.mobs {
+            mob.begin_render_tick();
+        }
+        // Structures : sorcière/chat de la hutte des marais, illagers du
+        // manoir, shulkers des cités de l'End, gardiens du monument, élytre et
+        // entités des templates (villageois/animaux des villages, wagonnets de
+        // butin). Créées avant les villageois heuristiques du village pour que
+        // la déduplication de `spawn_pending_village_villagers` évite les
+        // doublons.
+        self.spawn_pending_structure_entities();
+        // Villages : les chunks chargés depuis le dernier tick ont mis leurs
+        // starts en attente (`World::register_village_chunk`). On les
+        // instancie avant le cycle de spawn naturel (les villageois sont
+        // persistants et indépendants de `doMobSpawning`).
+        self.spawn_pending_village_villagers();
+        // Hurleurs sculk : Wardens dont le placement a été validé au tick
+        // monde (`pending_warden_spawns`).
+        self.spawn_pending_wardens();
+
+        // ── Nouvelles mécaniques (boss / raids / véhicules / pêche) ─────────
+        // Elles partagent le tick fixe 20 Hz de `update_mobs` : `frame.rs`
+        // (hors périmètre) n'appelle que `update_mobs`, donc tous les systèmes
+        // sont avancés ici, dans l'ordre : boss → raids → véhicules → pêche.
+        self.tick_bosses();
+        self.tick_raids();
+        self.tick_vehicles();
+        self.tick_fishing();
+        self.tick_decorations();
+        self.tick_armor_stands();
+
+        // ── `doMobSpawning` ─────────────────────────────────────────────────
+        // Vanilla : la règle ne coupe que `NaturalSpawner` (`ServerLevel.tick`),
+        // elle ne retire **jamais** les entités existantes. Une purge au
+        // premier tick supprimait tous les mobs restaurés d'une sauvegarde
+        // native (vaches, moutons, golems…) qui n'ont pas d'UUID Java.
+        let spawning = self.game_rules.do_mob_spawning();
+        if spawning {
+            self.mob_spawning_purged = false;
+        } else if !self.mob_spawning_purged {
+            // Règle vue éteinte : plus aucun spawn naturel. Aucune entité
+            // existante n'est retirée (Vanilla `NaturalSpawner` seulement).
+            self.mob_spawning_purged = true;
+        }
+
+        let Some(player) = self.player else {
+            return None;
+        };
+
+        // Ciblage : le spectateur n'est jamais une cible de l'IA (le créatif
+        // reste poursuivi, ses dégâts sont filtrés plus bas).
+        let targetable = self.game_mode.targetable();
+        let invulnerable = self.game_mode.is_invulnerable();
+
+        // Blé en main (`wheat`, bloc 183 — pas d'item blé dans l'inventaire) ;
+        // le spectateur n'interagit avec rien (pas de nourrissage).
+        let holding_wheat =
+            self.game_mode.can_interact() && breeding::is_feed_stack(&self.inventory.selected_stack());
+        self.feed_mobs(holding_wheat);
+        // Troc des piglins (`PiglinAi.mobInteract`, PiglinAi.java:444-455) :
+        // clic droit avec un lingot d'or sur un piglin adulte à portée.
+        self.piglin_barter_interact();
+        // Item tenu courant (après consommation éventuelle du nourrissage) :
+        // `TemptGoal` par espèce (`is_tempt_item`).
+        let held_stack = self.inventory.selected_stack();
+        let can_interact = self.game_mode.can_interact();
+
+        // Partenaires de reproduction (P5c) : assignés avant les ticks pour que
+        // `BreedGoal` les voie ce tick.
+        breeding::assign_mates(&mut self.mobs);
+        // Parents → enfants (`FollowParentGoal`), comme `assign_mates`.
+        crate::entity::ai::assign_parents(&mut self.mobs);
+
+        let mut damage = 0.0f32;
+        let mut player_knockback: Option<Vector3<f32>> = None;
+        // Dégâts de mêlée du tick et dernier attaquant : source position pour
+        // `isDamageSourceBlocked` + hache (`canDisableShield`).
+        let mut melee_damage = 0.0f32;
+        let mut melee_source: Option<[f32; 3]> = None;
+        let mut melee_axe = false;
+        // Éclairs (`LightningBolt.tick` + `ServerLevel.tickChunk` branche
+        // thunder) : flash de ciel, feu, dégâts 5.0, sons, apparition pendant
+        // l'orage. Le flash est décrémenté avant les ticks d'éclair (comme
+        // `ClientLevel.tick`), puis remis à 2 par un éclair vivant.
+        damage += self.tick_lightning(Vector3::new(
+            player.position.x,
+            player.position.y,
+            player.position.z,
+        ));
+
+        let mut mobs = std::mem::take(&mut self.mobs);
+        // Contexte Evoker (Vex proches, mouton bleu WOLOLO) avant les ticks,
+        // comme `assign_mates`/`assign_parents`.
+        crate::entity::ai::assign_evoker_context(&mut mobs);
+        // Golem de fer : `NearestAttackableTargetGoal<Mob>` (IronGolem.java:76-78)
+        // — la cible monstre (Enemy hors creeper, ≤ 16 blocs, ±4 en Y) est
+        // choisie avant les ticks, le tick d'un mob ne voyant pas les autres.
+        crate::entity::ai::assign_iron_golem_targets(&mut mobs);
+        // Difficulté du monde (id Vanilla 0..3) : inaccuracy des flèches de
+        // squelette (`14 − 4 × difficulté`, AbstractSkeleton.java:181).
+        let difficulty = self.worlds.difficulty.min(3) as i32;
+        // Nuit Vanilla (`world_time` 12000..24000) : poussée dans l'état des
+        // villageois pour qu'ils rejoignent leur lit (cf. `entity::villager`).
+        let night = self.world_time.rem_euclid(24000) >= 12000;
+        // `PiglinAi.isWearingGold` (PiglinAi.java:550-559) : pièces d'armure en
+        // or du joueur (slots 36..40 de l'inventaire, pieds → tête).
+        let player_wears_gold = (36..40).any(|i| {
+            let stack = self.inventory.slots[i];
+            stack.count > 0
+                && stack.item
+                && crate::minecraft_data::item_name_by_id(stack.id as u32)
+                    .is_some_and(crate::entity::mob::is_gold_armor_name)
+        });
+        // `PiglinAi.isPlayerHoldingLovedItem` (PiglinAi.java:737-739) : le
+        // joueur tient un item `PIGLIN_LOVED` en main ou en secondaire (la
+        // pile peut être un bloc, ex. bloc d'or). Sert au son
+        // `entity.piglin.jealous`.
+        let selected = self.inventory.selected_slot();
+        let player_holding_loved = targetable
+            && [selected, 40].iter().any(|&slot| {
+            let held_stack = self.inventory.slots[slot];
+            if held_stack.count == 0 {
+                return false;
+            }
+            let held_name = if held_stack.item {
+                crate::minecraft_data::item_name_by_id(held_stack.id as u32).unwrap_or("")
+            } else {
+                crate::minecraft_data::block_name(held_stack.id)
+            };
+            crate::entity::mob::is_piglin_loved_name(held_name)
+        });
+        let daytime = self.world_time.rem_euclid(24000) < 12000;
+        let mob_griefing = self.game_rules.get("mobGriefing") != 0;
+        // Règle `universalAnger` (`ResetUniversalAngerTargetGoal`/`HurtByTargetGoal`).
+        let universal_anger = self.game_rules.get("universalAnger") != 0;
+        // Effets (sons/particules) à jouer après la boucle : `renderer` et
+        // `audio` sont empruntés hors du verrou du monde.
+        let mut mob_sounds: Vec<(&'static str, Vector3<f32>, f32)> = Vec::new();
+        let mut mob_portals: Vec<Vector3<f32>> = Vec::new();
+        // Invocations d'Evoker (Vex) créées après la boucle : `mobs` est emprunté.
+        let mut summoned_mobs: Vec<Mob> = Vec::new();
+        // WOLOLO : (index du mouton, couleur rouge) appliqué après la boucle.
+        let mut wololo_targets: Vec<usize> = Vec::new();
+        // Particules différées (sorts, sorcière, rugissement du Ravager).
+        let mut mob_particles: Vec<crate::entity::mob::MobParticle> = Vec::new();
+        // Blocs de poudreuse détruits par un mob en feu
+        // (`PowderSnowBlock.entityInside`, `mobGriefing`) : positions pour le
+        // son de casse et les particules hors verrou.
+        let mut powder_snow_breaks: Vec<(i32, i32, i32)> = Vec::new();
+        // `OfferFlowerGoal` (priorité 5, IronGolem.java:72) : le tick d'un mob
+        // ne voit pas les villageois → leurs positions sont collectées avant
+        // la boucle ; le tirage 1/8000 et la portée (6, 2, 6) sont dans
+        // `Mob::tick_offer_flower` (OfferFlowerGoal.java:19-28).
+        let villager_positions: Vec<Vector3<f32>> = mobs
+            .iter()
+            .filter(|m| m.villager.is_some() && !m.is_dead())
+            .map(|m| m.position)
+            .collect();
+        for mob in mobs.iter_mut() {
+            if mob.kind == MobKind::IronGolem {
+                mob.tick_offer_flower(&villager_positions, daytime);
+            }
+        }
+        if let Ok(mut world) = self.world.lock() {
+            // `VillagerHostilesSensor` : monstres visibles dans le rayon
+            // d'alerte (`NEAREST_HOSTILE`) avant les ticks.
+            crate::entity::villager::assign_hostiles(&mut mobs, &world);
+            // `PiglinSpecificSensor` : hoglins chassables, zombifiés fuis,
+            // adultes visibles/proches et feux des âmes (le tick d'un mob ne
+            // voit pas les autres entités).
+            crate::entity::ai::assign_piglin_context(&mut mobs, &world);
+            // `NearestAttackableTargetGoal<Mob>` du golem de neige (Enemy,
+            // ≤ 16 blocs, ligne de vue) : le tick d'un mob ne voit pas les
+            // autres entités.
+            crate::entity::ai::assign_snow_golem_targets(&mut mobs, &world);
+            // Brains de combat Zoglin/Hoglin/PiglinBrute : senseurs
+            // (`NearestLivingEntitySensor`, `HoglinSpecificSensor`,
+            // `PiglinBruteSpecificSensor`) + diffusions inter-mobs.
+            crate::entity::ai::assign_brain_contexts(&mut mobs, &world);
+            // Passagers : la position suit le véhicule du tick précédent avant
+            // le tick (le pilier du Ravager et le bébé piglin sur le hoglin).
+            Mob::sync_mob_riders(&mut mobs);
+            // Snapshot par tick pour le `targetSelector` (identifiants stables
+            // `EntityId`, cf. `entity::ai::entity_view`) : joueur + tous les
+            // mobs, capturé après les passes `assign_*` de compatibilité.
+            let entity_view = crate::entity::ai::EntityView::capture(
+                &mobs,
+                if targetable { Some(&player) } else { None },
+                Some(&world),
+                difficulty,
+            );
+            let mut player_hurt_by_uid: Option<u64> = None;
+            let world_tick = world.ticks.now() as i32;
+            for (mob_index, mob) in mobs.iter_mut().enumerate() {
+                // `ServerLevel.tickNonPassenger` (`EntityTickList`) n'avance que
+                // les entités des chunks **chargés**. Sans ce test, un mob
+                // laissé derrière le joueur continuait à tomber dans les chunks
+                // déchargés (`get_block` = air) jusqu'à -15 000 : il disparaissait
+                // définitivement (« plein d'entités que je ne vois pas »).
+                let cx = (mob.position.x.floor() as i32).div_euclid(
+                    crate::world::chunk::CHUNK_SIZE_X as i32,
+                );
+                let cz = (mob.position.z.floor() as i32).div_euclid(
+                    crate::world::chunk::CHUNK_SIZE_Z as i32,
+                );
+                // Exception : un cadavre (`is_dead`) continue son animation de
+                // mort de 20 ticks (`LivingEntity.tickDeath`) sans physique,
+                // même si son chunk n'est plus chargé — sinon le retrait
+                // n'arriverait jamais et la sauvegarde garderait un cadavre.
+                if !mob.is_dead() && world.get_chunk(cx, cz).is_none() {
+                    continue;
+                }
+                mob.world_daytime = daytime;
+                mob.world_raining = self.weather >= 1;
+                mob.mob_griefing = mob_griefing;
+                mob.ai.piglin_player_wearing_gold = player_wears_gold;
+                mob.ai.piglin_player_holding_loved = player_holding_loved;
+                mob.ai.universal_anger = universal_anger;
+                if let Some(state) = mob.villager.as_mut() {
+                    state.night = night;
+                    state.day_time = self.world_time.rem_euclid(24000);
+                    // `LookAndFollowTradingPlayerSink` : le joueur a le menu
+                    // de commerce de **ce** villageois ouvert.
+                    state.trading = self.worlds.open_villager == Some(mob_index);
+                    crate::entity::villager::sync_app_context(
+                        state,
+                        self.worlds.hero_of_village,
+                        held_stack,
+                        &self.worlds.raids,
+                        mob.position,
+                    );
+                }
+                let target = if targetable { Some(&player) } else { None };
+                // Les boss sont pilotés par `entity::boss` (`tick_bosses`) :
+                // l'IA générique (gravité, errance) ne doit pas les déplacer.
+                // Un cheval monté est piloté par `tick_vehicles` (cavalier) :
+                // son IA est suspendue ce tick. Un passager de mob (pillager
+                // sur Ravager, bébé piglin sur hoglin) n'a ni physique ni
+                // déplacement : `tick_rider` ne fait que l'arbalète/mémoires.
+                let ridden_here = player.riding == Some(VehicleRef::Horse(mob_index));
+                if mob.boss_id.is_none() && !ridden_here && mob.ai.riding.is_some() {
+                    if let Some(dmg) = mob.tick_rider(&mut world, target, difficulty) {
+                        damage += dmg;
+                        melee_damage += dmg;
+                        melee_source = Some([mob.position.x, mob.position.y, mob.position.z]);
+                    }
+                } else if mob.boss_id.is_none() && !ridden_here {
+                    // `TemptGoal` : l'item tenu doit être la tentation de
+                    // l'espèce (Variable `holding_wheat` Vanilla par mob).
+                    let holding_wheat =
+                        can_interact && breeding::is_tempt_item(mob.kind, &held_stack);
+                    if let Some(dmg) = mob.tick_ctx_with_view(
+                        &mut world,
+                        target,
+                        holding_wheat,
+                        difficulty,
+                        Some(&entity_view),
+                    ) {
+                        damage += dmg;
+                        if dmg > 0.0 {
+                            player_hurt_by_uid = Some(mob.uid);
+                        }
+                        melee_damage += dmg;
+                        melee_source = Some([mob.position.x, mob.position.y, mob.position.z]);
+                        let name = if mob.equipment.main_hand.stack.item {
+                            crate::minecraft_data::item_name_by_id(
+                                mob.equipment.main_hand.stack.id as u32,
+                            )
+                            .unwrap_or("")
+                        } else {
+                            ""
+                        };
+                        melee_axe = name.ends_with("_axe");
+                    }
+                }
+                // `PowderSnowBlock.entityInside` : blocs de poudreuse traversés
+                // par un mob en feu avec `mobGriefing` → `destroyBlock(pos, false)`
+                // (air, sans drop ; son/particules différés).
+                for (bx, by, bz) in mob.take_powder_snow_breaks() {
+                    if crate::minecraft_data::block_name(world.get_block_world(bx, by, bz))
+                        == "powder_snow"
+                    {
+                        world.set_state_world(
+                            bx,
+                            by,
+                            bz,
+                            crate::world::chunk::BLOCK_AIR,
+                        );
+                        powder_snow_breaks.push((bx, by, bz));
+                    }
+                }
+                // `Warden.applyDarknessAround` : l'effet Darkness s'ajoute au
+                // joueur via `MobEffectUtil.addEffectToPlayersAround` (rayon 20,
+                // rafraîchi seulement si l'instance restante est ≤ 199 ticks).
+                if mob.take_pending_warden_darkness()
+                    && self.worlds.effects.should_refresh_darkness()
+                {
+                    self.worlds
+                        .effects
+                        .add(crate::entity::effect::darkness_instance());
+                    self.player_health
+                        .sync_absorption_effect(&self.worlds.effects);
+                }
+                // Abeille : `BeeEnterHiveGoal.start` (Bee.java:701-707) —
+                // la ruche stocke une copie de l'abeille, le mob est retiré.
+                if let Some(hive) = mob.take_entered_hive() {
+                    let pos = crate::world::gen::feature::Pos::new(hive.0, hive.1, hive.2);
+                    let has_nectar = mob.has_nectar();
+                    if crate::world::block_entity::beehive::add_occupant(
+                        pos,
+                        mob.clone(),
+                        has_nectar,
+                    ) {
+                        mob.discarded = true;
+                    }
+                }
+                // Piqûre d'abeille (`Bee.doHurtTarget`, Bee.java:219-242) :
+                // Poison 10 s (Normal) / 18 s (Hard), amplificateur 0.
+                if targetable && !invulnerable && mob.take_bee_sting() {
+                    let duration = mob.bee_poison_ticks(difficulty);
+                    if duration > 0 {
+                        self.worlds.effects.add(crate::entity::effect::ActiveEffect {
+                            id: "minecraft:poison".to_string(),
+                            amplifier: 0,
+                            duration,
+                            ambient: false,
+                            show_particles: true,
+                            show_icon: true,
+                        });
+                        self.player_health
+                            .sync_absorption_effect(&self.worlds.effects);
+                    }
+                }
+                // Sons propres au tick (`entity.creeper.primed`,
+                // `entity.phantom.swoop`, `entity.bee.*`).
+                for (name, volume) in mob.take_pending_mob_sounds() {
+                    mob_sounds.push((
+                        name,
+                        Vector3::new(mob.position.x, mob.position.y + 0.8, mob.position.z),
+                        volume,
+                    ));
+                }
+                // Tir à distance (`RangedBowAttackGoal`) : la flèche produite ce
+                // tick entre dans le registre (`Level.addFreshEntity`).
+                if let Some(arrow) = mob.take_pending_projectile() {
+                    projectile::spawn_projectile(arrow);
+                }
+                // Crocs d'Evoker (`EvokerAttackSpellGoal`).
+                for fang in mob.take_pending_fangs() {
+                    let mut fang_rng = mob.rng;
+                    projectile::spawn_projectile(projectile::Projectile::evoker_fangs(
+                        fang.position,
+                        fang.yaw,
+                        fang.warmup,
+                        &mut fang_rng,
+                    ));
+                    mob.rng = fang_rng;
+                }
+                // Invocations de Vex (`EvokerSummonSpellGoal`).
+                for spawn in mob.take_pending_summons() {
+                    let mut summon_rng = mob.rng;
+                    let mut vex = Mob::new(spawn.kind, spawn.position, &mut summon_rng);
+                    mob.rng = summon_rng;
+                    if let Some(state) = vex.vex.as_mut() {
+                        state.limited_life = true;
+                        state.life_ticks = spawn.life_ticks;
+                        state.bound_origin = Some(spawn.position);
+                    }
+                    summoned_mobs.push(vex);
+                }
+                // Sons d'illagers (`entity.evoker.*`, `entity.vex.charge`,
+                // `entity.witch.*`, `entity.ravager.*`).
+                for name in mob.take_pending_sounds() {
+                    mob_sounds.push((
+                        name,
+                        Vector3::new(mob.position.x, mob.position.y + 1.2, mob.position.z),
+                        1.0,
+                    ));
+                }
+                mob_particles.extend(mob.take_pending_particles());
+                if let Some(sheep) = mob.take_pending_wololo_target() {
+                    wololo_targets.push(sheep);
+                }
+                // `ZombieVillager.finishConversion` : `levelEvent(1027)` →
+                // `entity.zombie_villager.converted`, volume 2.0, pitch
+                // `(rand − rand) × 0.2 + 1`.
+                if mob.take_pending_villager_converted() {
+                    let pos = mob.position;
+                    let r1 = crate::entity::rand01(&mut mob.rng);
+                    let r2 = crate::entity::rand01(&mut mob.rng);
+                    let pitch = (r1 - r2) * 0.2 + 1.0;
+                    if let Some(audio) = &mut self.audio {
+                        audio.play_named(
+                            "entity.zombie_villager.converted",
+                            crate::audio::SoundCategory::Hostile,
+                            [pos.x, pos.y + 1.0, pos.z],
+                            2.0,
+                            pitch,
+                        );
+                    }
+                }
+                // Timers d'IA persistants : tient à jour le NBT Java d'origine
+                // (monde importé) pour que l'export réécrive `Fuse`/`AngerTime`
+                // avec l'état courant au lieu d'une valeur périmée.
+                if let Some(uuid) = mob.java_uuid {
+                    if let Some(raw) = self.java_entity_raw.get_mut(&uuid) {
+                        mob.write_goal_nbt(raw);
+                    }
+                }
+                // Recul de mêlée (`LivingEntity.knockback(0.4)`) : appliqué au
+                // joueur après la boucle (le joueur est emprunté en lecture par
+                // `tick_ctx`).
+                if let Some(kb) = mob.take_pending_knockback() {
+                    player_knockback = Some(kb);
+                }
+                // Sons propres au Warden (`entity.warden.*` : émergence, dig,
+                // rugissement, reniflement, sonic boom, battements, tendrils).
+                for sound in mob.take_warden_sounds() {
+                    mob_sounds.push((
+                        sound.name,
+                        Vector3::new(mob.position.x, mob.position.y + 1.9, mob.position.z),
+                        sound.volume,
+                    ));
+                }
+                // `EnderMan.teleport` (EnderMan.java:285-288) : son
+                // `entity.enderman.teleport` + particules `PORTAL` aux deux
+                // positions ; `playStareSound` (l. 158-166) est espacé de 400
+                // ticks.
+                if mob.take_enderman_teleported() {
+                    // `Entity.moveTo` → `setOldPosAndRot` : la téléportation
+                    // ne doit pas être interpolée à travers le monde.
+                    mob.begin_render_tick();
+                    mob_portals.push(mob.position);
+                    mob_sounds.push((
+                        "entity.enderman.teleport",
+                        Vector3::new(mob.position.x, mob.position.y + 1.0, mob.position.z),
+                        1.0,
+                    ));
+                }
+                if mob.take_enderman_stare_sound() {
+                    mob_sounds.push((
+                        "entity.enderman.stare",
+                        Vector3::new(mob.position.x, mob.position.y + 2.0, mob.position.z),
+                        2.5,
+                    ));
+                }
+                // Troc (`PiglinAi` 120 ticks) : les réponses de la table
+                // `gameplay/piglin_bartering` tombent au sol devant le piglin.
+                for drop in mob.take_pending_barter_drops() {
+                    if drop.count == 0 {
+                        continue;
+                    }
+                    let name = crate::minecraft_data::item_name_by_id(drop.id as u32)
+                        .unwrap_or("air");
+                    let block_id = crate::app::gameplay::item_render_block(name);
+                    let mut drop_rng = self.rng;
+                    let entity = crate::entity::ItemEntity::spawn_item(
+                        drop.id,
+                        block_id,
+                        drop.count as u32,
+                        mob.position.x.floor() as i32,
+                        mob.position.y.floor() as i32,
+                        mob.position.z.floor() as i32,
+                        &mut drop_rng,
+                    );
+                    self.rng = drop_rng;
+                    self.items.push(entity);
+                }
+                // Ambiance du mob (`entity.<mob>.ambient`) : tirage rare par
+                // tick (~1/200), comme les `ambientSoundInterval` Vanilla.
+                // Générateur local (mob + âge) pour ne pas perturber le RNG
+                // global des drops/spawns. L'enderman « creepy » crie
+                // (`getAmbientSound` → `ENDERMAN_SCREAM`, EnderMan.java:297-299)
+                // et le piglin suit son activité (`PiglinAi.java:513-535`).
+                // Le Warden gère lui-même son ambiance (`getAmbientSound`
+                // dépend du niveau de colère, `Warden.tick_warden`) : pas de
+                // tirage générique `entity.warden.ambient` en double.
+                // Le villageois suit `Mob.ambientSoundTime` exactement dans
+                // `entity::villager::run_brain` (80 ticks, silence en dormant).
+                if !mob.is_dead() && mob.kind != MobKind::Warden && mob.kind != MobKind::Villager {
+                    let mut seed = mob.rng
+                        ^ (mob.age_ticks as u32).wrapping_mul(0x9E37_79B9)
+                        ^ mob.kind.path().len() as u32;
+                    if crate::entity::rand01(&mut seed) < 0.005 {
+                        let pos = [mob.position.x, mob.position.y + 0.8, mob.position.z];
+                        let special = if mob.kind == MobKind::Enderman && mob.is_creepy() {
+                            Some("entity.enderman.scream")
+                        } else {
+                            mob.piglin_activity_sound()
+                        };
+                        if let Some(name) = special {
+                            mob_sounds.push((
+                                name,
+                                Vector3::new(pos[0], pos[1], pos[2]),
+                                1.0,
+                            ));
+                        } else if let Some(a) = &mut self.audio {
+                            let ev = crate::audio::mob_event(
+                                mob.kind.path(),
+                                crate::audio::MobSoundAction::Ambient,
+                            )
+                            .unwrap_or(crate::audio::SoundEvent::MobAmbient);
+                            a.play_at(ev, pos);
+                        }
+                    }
+                }
+            }
+            // `LivingEntity.aiStep` → `pushEntities` pour chaque mob :
+            // cramming entre mobs (`maxEntityCramming`, tirage 1/4, 6,0 dégâts
+            // `cramming` `BYPASSES_ARMOR`). Le joueur (cible de ses propres
+            // dégâts de cramming) est compté s'il est poussable dans l'AABB.
+            let max_cramming = self.game_rules.get("maxEntityCramming");
+            if max_cramming > 0 {
+                let player_alive = !self.dead && !self.player_health.is_dead();
+                let player_spectator =
+                    self.game_mode == gamerules::GameMode::Spectator;
+                for i in 0..mobs.len() {
+                    let mob = &mobs[i];
+                    if mob.is_dead()
+                        || mob.discarded
+                        || mob.ai.riding.is_some()
+                        || mob.kind == MobKind::Bat
+                    {
+                        continue;
+                    }
+                    let (total, non_passengers) =
+                        crate::entity::mob::count_cramming_neighbors(
+                            &mobs,
+                            i,
+                            &world,
+                            self.player.as_ref(),
+                            player_alive,
+                            player_spectator,
+                        );
+                    mobs[i].apply_cramming(max_cramming, total, non_passengers);
+                }
+            }
+            // Alertes inter-mobs des buts de ciblage (`HurtByTargetGoal`
+            // `alertOthers`, `ResetUniversalAngerTargetGoal`) : appliquées
+            // après la boucle (le tick d'un mob ne voit pas les autres).
+            crate::entity::ai::apply_target_alerts(&mut mobs);
+            // Mémoire du propriétaire (`OwnerHurtByTargetGoal`) : le dernier
+            // mob ayant blessé le joueur ce tick est mémorisé sur les animaux
+            // apprivoisés (le joueur n'a pas d'`AiState`).
+            if let Some(uid) = player_hurt_by_uid {
+                let id = crate::entity::ai::EntityId::mob(uid);
+                for m in mobs.iter_mut() {
+                    if m.tame {
+                        m.ai.owner_last_hurt_by = Some((id, world_tick));
+                    }
+                }
+            }
+        }
+        // Effets des blocs de poudreuse détruits par les mobs (hors verrou).
+        if let Some(id) = crate::minecraft_data::id_by_name("powder_snow") {
+            for (x, y, z) in powder_snow_breaks {
+                let center = [x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5];
+                if let Some(a) = &mut self.audio {
+                    a.dig_block(id, center);
+                }
+                if let Some(r) = &mut self.renderer {
+                    r.particles_mut().spawn_block_break(
+                        id,
+                        Vector3::new(center[0], center[1], center[2]),
+                    );
+                }
+            }
+        }
+        // Positions des passagers après le déplacement des véhicules.
+        Mob::sync_mob_riders(&mut mobs);
+        self.mobs = mobs;
+        // `PiglinAi.broadcastAngerTarget` / `StartHuntingHoglin` : la chasse
+        // lancée par un piglin est propagée aux adultes proches (le tick d'un
+        // mob ne voit pas les autres).
+        self.apply_piglin_hunt_broadcasts();
+        self.piglin_pickup_items();
+        // Coups de mêlée inter-mobs (golem, chasse au hoglin du piglin,
+        // Zoglin/Hoglin/PiglinBrute) : dégâts, recul et **attaquant** sont
+        // posés par le tick, puis appliqués ici (le mob ne peut pas emprunter
+        // `self.mobs` pendant la boucle). Un coup par mob et par tick.
+        let mut mob_attacks = Vec::new();
+        for (i, mob) in self.mobs.iter_mut().enumerate() {
+            if let Some(attack) = mob.take_pending_mob_attack() {
+                mob_attacks.push((i, attack));
+            }
+        }
+        for (attacker, attack) in mob_attacks {
+            let attacker_kind = self
+                .mobs
+                .get(attacker)
+                .map(|mob| mob.kind)
+                .unwrap_or(MobKind::Zombie);
+            let attacker_uid = self.mobs.get(attacker).map(|m| m.uid);
+            if let Some(victim) = self.mobs.get_mut(attack.target) {
+                if victim.is_alive() {
+                    match attacker_uid {
+                        Some(uid) => {
+                            victim.hurt_from_mob_entity(
+                                attack.damage,
+                                attacker_kind,
+                                attacker,
+                                crate::entity::ai::EntityId::mob(uid),
+                            );
+                        }
+                        None => {
+                            victim.hurt_from_mob_index(attack.damage, attacker_kind, attacker);
+                        }
+                    }
+                    victim.velocity = attack.knockback;
+                }
+            }
+        }
+        // WOLOLO : `Sheep.setColor(DyeColor.RED)` (Evoker.java:300-306) sur les
+        // moutons bleus désignés par l'automate.
+        for index in wololo_targets {
+            if let Some(sheep) = self.mobs.get_mut(index) {
+                if sheep.kind == MobKind::Sheep {
+                    sheep.variants.sheep_color =
+                        Some(crate::render::entity::variants::SheepColor::Red);
+                }
+            }
+        }
+        // Les Vex invoqués entrent dans le monde après la boucle (emprunt de
+        // `self.mobs` pendant les ticks).
+        self.mobs.extend(summoned_mobs);
+        // `Digging.stop` : un Warden qui a fini de creuser est retiré sans
+        // animation de mort ni butin (`remove(DISCARDED)`).
+        self.mobs.retain(|mob| !mob.is_discarded());
+        // `BeehiveBlockEntity.serverTick` (l. 269-279) : les abeilles dont
+        // l'occupation est terminée sortent de la ruche (hors nuit/pluie).
+        let (hive_releases, hive_dirty) = if let Ok(mut world) = self.world.lock() {
+            let releases = crate::world::block_entity::beehive::tick_all(
+                &world,
+                daytime,
+                self.weather >= 1,
+            );
+            // Le miel livré monte dans le registre de la ruche : recopier
+            // `honey_level` dans l'état du bloc (rendu + comparateur).
+            let dirty =
+                crate::world::block_entity::beehive::sync_block_states(&mut world);
+            (releases, dirty)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if let Some(mesher) = &self.mesher {
+            for key in hive_dirty {
+                mesher.request_mesh(key);
+            }
+        }
+        for (pos, mut mob, honey_delivered) in hive_releases {
+            // `releaseOccupant` (l. 207-212) : sortie sur la face de la ruche,
+            // au centre du bloc, à `0.55 + largeur / 2` (face +X simplifiée,
+            // l'orientation du bloc n'est pas exposée par le registre).
+            let width = mob.width();
+            mob.position = Vector3::new(
+                pos.x as f32 + 1.0 + 0.55 + width / 2.0,
+                pos.y as f32 + 0.5 - mob.height() / 2.0,
+                pos.z as f32 + 0.5,
+            );
+            self.mobs.push(mob);
+            mob_sounds.push((
+                "block.beehive.exit",
+                Vector3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5),
+                1.0,
+            ));
+            if honey_delivered {
+                mob_sounds.push((
+                    "block.beehive.work",
+                    Vector3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5),
+                    1.0,
+                ));
+            }
+        }
+        // Sons/particules différés (emprunts du renderer/audio hors verrou).
+        for (name, pos, volume) in mob_sounds {
+            if let Some(a) = &mut self.audio {
+                // `block.beehive.*` → BLOCKS ; cris de mobs → HOSTILE
+                // (`Monster.getSoundSource`).
+                let category = if name.starts_with("block.") {
+                    crate::audio::SoundCategory::Blocks
+                } else {
+                    crate::audio::SoundCategory::Hostile
+                };
+                a.play_named(
+                    name,
+                    category,
+                    [pos.x, pos.y, pos.z],
+                    volume,
+                    1.0,
+                );
+            }
+        }
+        if let Some(renderer) = &mut self.renderer {
+            use crate::entity::mob::MobParticleKind;
+            use crate::render::particles::ParticleKind;
+            let particles = renderer.particles_mut();
+            for p in mob_particles {
+                match p.kind {
+                    MobParticleKind::EntityEffect => {
+                        particles.spawn_with_velocity_colored(
+                            ParticleKind::EntityEffect,
+                            p.position,
+                            Vector3::new(0.0, 0.0, 0.0),
+                            p.color,
+                        );
+                    }
+                    MobParticleKind::Poof => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::LargeSmoke,
+                            p.position,
+                            Vector3::new(0.0, 0.0, 0.0),
+                        );
+                    }
+                    MobParticleKind::Witch => {
+                        particles.spawn_with_velocity_colored(
+                            ParticleKind::EntityEffect,
+                            p.position,
+                            Vector3::new(0.0, 0.0, 0.0),
+                            0x80_00_80,
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(renderer) = &mut self.renderer {
+            use crate::render::particles::ParticleKind;
+            let particles = renderer.particles_mut();
+            let mut portal_rng = self.rng;
+            for pos in mob_portals {
+                // `EnderMan.aiStep` (EnderMan.java:218-223) : 2 particules
+                // `PORTAL` par tick côté client, vitesse aléatoire ±1.
+                for _ in 0..2 {
+                    let v = Vector3::new(
+                        (crate::entity::rand01(&mut portal_rng) - 0.5) * 2.0,
+                        -crate::entity::rand01(&mut portal_rng),
+                        (crate::entity::rand01(&mut portal_rng) - 0.5) * 2.0,
+                    );
+                    particles.spawn_with_velocity(ParticleKind::Portal, pos, v);
+                }
+            }
+            self.rng = portal_rng;
+        }
+        // Laisses rompues pendant le tick (`distance > 10`) → item `lead`.
+        self.spawn_pending_leash_drops();
+
+        let mut rng = self.rng;
+        // Morts → butin (`entity::drops`) : les bébés ne droppent rien.
+        //
+        // `LivingEntity.die` crédite le butin dès la mort, tandis que le
+        // cadavre reste `DEATH_TICKS` ticks (`deathTime` 0→20, `tickDeath`)
+        // pour l'animation. Le drapeau `death_loot_dropped` garantit un drop
+        // unique ; le retrait n'a lieu qu'à `death_time >= 20`.
+        let mut i = 0;
+        // Positions des villageois tués par le joueur, pour les témoins
+        // (`Villager.die` → `tellWitnessesThatIWasMurdered`). Traité après la
+        // boucle pour éviter d'emprunter deux fois `self.mobs`.
+        let mut murdered_villagers: Vec<Vector3<f32>> = Vec::new();
+        // Enfants issus de la division des slimes/magma cubes retirés morts
+        // (`Slime.remove`), ajoutés après la boucle (pas de mutation pendant
+        // l'itération).
+        let mut split_mobs: Vec<Mob> = Vec::new();
+        while i < self.mobs.len() {
+            let (dead, death_time, loot_dropped) = {
+                let m = &self.mobs[i];
+                (m.is_dead(), m.death_time, m.death_loot_dropped)
+            };
+            if dead && !loot_dropped {
+                self.mobs[i].death_loot_dropped = true;
+                let (kind, mob_pos, exploded, boss_linked, had_leash) = {
+                    let m = &self.mobs[i];
+                    (
+                        m.kind,
+                        m.position,
+                        m.kind == MobKind::Creeper
+                            && m.ai.swell >= crate::entity::mob::CREEPER_MAX_SWELL,
+                        m.boss_id.is_some(),
+                        m.leash.is_some(),
+                    )
+                };
+                // Copie du cadavre : le corps ci-dessous appelle des méthodes
+                // `&mut self` tout en lisant ses champs.
+                let mob = self.mobs[i].clone();
+                let mob_loot = self.game_rules.get("doMobLoot") != 0;
+                // `Mob.tickLeash` : un mob mort lâche sa laisse (`dropLeash`).
+                if had_leash {
+                    self.spawn_lead_drop(mob_pos, &mut rng);
+                }
+                // Son de mort (ou explosion du creeper, `entity.generic.explode`).
+                if let Some(a) = &mut self.audio {
+                    let ev = if exploded {
+                        crate::audio::SoundEvent::Explosion
+                    } else {
+                        crate::audio::mob_event(kind.path(), crate::audio::MobSoundAction::Death)
+                            .unwrap_or(crate::audio::SoundEvent::MobDeath)
+                    };
+                    a.play_at(ev, [mob_pos.x, mob_pos.y + 0.8, mob_pos.z]);
+                }
+                self.stat_mob_kill(mob.kind);
+                // `player_killed_entity` : kill_a_mob / kill_all_mobs / root…
+                self.advancement_mob_killed(mob.kind.path());
+                // XP de `Mob.getExperienceReward` : Vanilla `ExperienceOrb
+                // .award(level, position, xp)` → orbes au sol, ramassées par
+                // le joueur (`update_experience_orbs`). Bébés : 0
+                // (`shouldDropExperience`) ; slime/magma cube : `size`.
+                // Un désépawn (`spawn::despawn_far`) ne passe jamais ici : 0 XP.
+                // Boss : l'XP vient de `BossEvent::Die` (évite un double crédit).
+                // `Creeper.explodeCreeper` fait `discard()` sans passer par
+                // `die()` : ni XP, ni butin, ni événement `ENTITY_DIE`.
+                let xp = if boss_linked || exploded {
+                    0
+                } else {
+                    xp_reward_for(&mob)
+                };
+                // `LivingEntity.die` émet `GameEvent.ENTITY_DIE` avant
+                // `dropAllDeathLoot` : un catalyseur sculk dans le rayon 8
+                // consomme l'XP (`skipDropExperience`) et le convertit en
+                // curseurs de propagation ; les orbes ne tombent alors pas.
+                let mut xp_consumed = false;
+                if !exploded {
+                    if let Ok(mut world) = self.world.lock() {
+                        let entity = crate::world::game_event::GameEventEntity::living(
+                            Some(mob.kind.path()),
+                            false,
+                            !mob.baby,
+                            xp,
+                        );
+                        let outcome = crate::world::game_event::emit_detailed(
+                            &mut world,
+                            crate::world::game_event::GameEvent::EntityDie,
+                            [
+                                mob_pos.x as f64,
+                                mob_pos.y as f64,
+                                mob_pos.z as f64,
+                            ],
+                            crate::world::game_event::GameEventContext::default()
+                                .with_entity(entity),
+                        );
+                        xp_consumed = outcome.experience_consumed;
+                    }
+                }
+                if xp > 0 && !xp_consumed && mob_loot {
+                    crate::entity::xp_orb::spawn_xp_orbs(crate::entity::xp_orb::award(
+                        xp,
+                        mob.position,
+                        &mut rng,
+                    ));
+                }
+                // `LivingEntity.dropAllDeathLoot` : `doMobLoot` conditionne le
+                // butin de table et `dropCustomDeathLoot` (équipement Java,
+                // inventaire piglin, bannière funeste). L'XP est filtrée plus
+                // haut, la laisse et Bad Omen restent indépendants.
+                if mob_loot {
+                    // Équipement Java (`Mob.dropCustomDeathLoot`,
+                    // Mob.java:872-889). Seuls les mobs importés portent
+                    // `ArmorItems`/`HandItems` dans leur NBT.
+                    if let Some(uuid) = mob.java_uuid {
+                        if let Some(raw) = self.java_entity_raw.get(&uuid).cloned() {
+                            // Le moteur ne tue que par attaque/projectile : le
+                            // coup est toujours « récent » (`recently_hit = true`).
+                            for stack in
+                                crate::world::java_entity::equipment_drops(&raw, &mut rng, true)
+                            {
+                                if let Some(entity) =
+                                    item_from_java_stack(&stack, mob.position, &mut rng)
+                                {
+                                    if let Some(item_uuid) = entity.java_uuid {
+                                        // La pile exacte (`tag`/`Damage`) est conservée
+                                        // comme NBT d'origine pour l'export.
+                                        self.java_entity_raw.insert(
+                                            item_uuid,
+                                            Tag::Compound(vec![(
+                                                "Item".to_string(),
+                                                stack,
+                                            )]),
+                                        );
+                                    }
+                                    self.items.push(entity);
+                                }
+                            }
+                        }
+                    }
+                }
+                // `Piglin.dropCustomDeathLoot` (Piglin.java:108-120) :
+                // l'inventaire de 8 slots et la main secondaire tombent au
+                // sol uniquement avec `doMobLoot` (toujours vidé de l'état).
+                for drop in self.mobs[i].take_piglin_death_drops() {
+                    if !mob_loot || drop.count == 0 {
+                        continue;
+                    }
+                    let name = crate::minecraft_data::item_name_by_id(drop.id as u32)
+                        .unwrap_or("air");
+                    let block_id = crate::app::gameplay::item_render_block(name);
+                    let entity = ItemEntity::spawn_item(
+                        drop.id,
+                        block_id,
+                        drop.count as u32,
+                        mob.position.x.floor() as i32,
+                        mob.position.y.floor() as i32,
+                        mob.position.z.floor() as i32,
+                        &mut rng,
+                    );
+                    self.items.push(entity);
+                }
+                // Bannière funeste du chef (`Raid.setLeader` /
+                // `PatrollingMonster.finalizeSpawn`) : `setDropChance(HEAD, 2)`
+                // ⇒ toujours lâchée à la mort si `doMobLoot` ; l'item est une
+                // `WHITE_BANNER` portant `BlockEntityTag.Patterns` +
+                // `HideFlags`. Bad Omen (`Raider.die`) ne dépend pas du butin.
+                if mob.patrol_leader
+                    && mob
+                        .equipment
+                        .head
+                        .meta
+                        .as_ref()
+                        .is_some_and(crate::world::raid::is_ominous_banner_meta)
+                {
+                    if mob_loot {
+                        if let (Some(item_id), Some(block_id)) = (
+                            crate::minecraft_data::item_id_u16("white_banner"),
+                            crate::minecraft_data::id_by_name("white_banner"),
+                        ) {
+                            let mut banner = ItemEntity::spawn_item(
+                                item_id,
+                                block_id,
+                                1,
+                                mob.position.x.floor() as i32,
+                                mob.position.y.floor() as i32,
+                                mob.position.z.floor() as i32,
+                                &mut rng,
+                            );
+                            banner.meta = Some(ominous_banner_meta());
+                            self.items.push(banner);
+                        }
+                    }
+                    // `Raider.die` : un chef de patrouille tué par un joueur
+                    // (hors raid) applique Bad Omen, en empilant l'amplificateur
+                    // existant puis en le consommant (`removeEffectNoUpdate`).
+                    if !mob.raid && mob.hurt_by_player {
+                        self.apply_bad_omen_from_captain();
+                    }
+                }
+                // `LivingEntity.dropAllDeathLoot` (l.1337-1343) :
+                // `EnchantmentHelper.getMobLooting(killer)` lit l'item tenu en
+                // main par le joueur qui a porté le coup mortel. Le moteur
+                // crédite le joueur via `Mob::hurt_by_player` (mêlée et
+                // projectiles du joueur).
+                let looting = if mob.hurt_by_player {
+                    self.inventory.held_enchant_level("looting").max(0)
+                } else {
+                    0
+                };
+                if !mob.baby && !boss_linked && !exploded && mob_loot {
+                    // Contexte de mort (`dropFromLootTable` / `dropAllDeathLoot`) :
+                    // tueur identifié, source de dégâts, arme tenue, état de la
+                    // victime (taille de slime, laine/tonte, brûlure).
+                    let killer = match (mob.last_attacker_kind, mob.last_attacker_charged_creeper) {
+                        (Some(MobKind::Frog), _) => Some(drops::DeathKiller::Frog(
+                            mob.last_frog_variant.unwrap_or_default(),
+                        )),
+                        (Some(MobKind::Creeper), true) => {
+                            Some(drops::DeathKiller::ChargedCreeper)
+                        }
+                        (Some(kind), _) => Some(drops::DeathKiller::Mob(kind)),
+                        (None, _) if mob.hurt_by_player => {
+                            Some(drops::DeathKiller::Player)
+                        }
+                        (None, _) => None,
+                    };
+                    let held = self.inventory.selected_stack();
+                    let weapon = if held.is_empty() {
+                        None
+                    } else {
+                        crate::minecraft_data::item_name_by_id(held.id as u32)
+                    };
+                    let death_ctx = drops::MobDeathContext {
+                        killed_by_player: mob.hurt_by_player,
+                        killer,
+                        damage: drops::DamageSourceInfo {
+                            is_lightning: mob.last_damage_kind
+                                == crate::entity::mob::DamageKind::Lightning,
+                            is_fire: mob.is_on_fire(),
+                            ..Default::default()
+                        },
+                        weapon,
+                        slime_size: mob.size,
+                        sheep_color: mob.variants.sheep_color.unwrap_or_default(),
+                        sheep_sheared: mob.variants.sheep_sheared.unwrap_or(false),
+                        on_fire: mob.is_on_fire(),
+                        // Compteur `Creeper.droppedSkulls` : le contexte de
+                        // mort ne référence pas l'instance du creeper tueur
+                        // (`last_attacker_charged_creeper` est un booléen) ;
+                        // le compteur `CreeperSkullDrops` est porté par le
+                        // contexte (`Cell`), ici sans partage inter-morts.
+                        charged_creeper_skulls: None,
+                    };
+                    for d in drops::roll_mob_drops_with_context(
+                        mob.kind,
+                        looting,
+                        &death_ctx,
+                        &mut rng,
+                    ) {
+                        let mut entity = crate::entity::ItemEntity::spawn_item(
+                            d.item_id,
+                            d.block_id,
+                            d.count,
+                            mob.position.x.floor() as i32,
+                            mob.position.y.floor() as i32,
+                            mob.position.z.floor() as i32,
+                            &mut rng,
+                        );
+                        // `SetPotionFunction` (`set_potion` du Stray) :
+                        // `ItemMeta.potion` porte l'effet de la flèche trempée.
+                        if let Some(potion) = d.potion {
+                            let mut meta = crate::minecraft_data::ItemMeta::new();
+                            meta.potion = Some(potion.to_string());
+                            entity.meta = Some(meta);
+                        }
+                        self.items.push(entity);
+                    }
+                }
+                // Raids : relaie la mort au raid le plus proche (le mob a pu
+                // s'éloigner du chunk du centre, donc on ne filtre pas par
+                // `on_*_at(pos)` seul).
+                if is_raid_illager(kind) {
+                    self.relay_raid_illager_death(mob_pos, mob.hurt_by_player);
+                } else if kind == MobKind::Villager {
+                    if mob.hurt_by_player {
+                        murdered_villagers.push(mob_pos);
+                    }
+                    self.relay_raid_villager_death(mob_pos);
+                }
+            }
+            // `LivingEntity.tickDeath` : retrait seulement après 20 ticks
+            // (`death_time` déjà incrémenté par `tick_ctx` pour les mobs
+            // ordinaires ; un creeper qui explose passe directement à 20).
+            if dead && death_time >= crate::entity::mob::DEATH_TICKS {
+                // `Slime.remove` (Slime.java:156-183) : à la mort d'un slime
+                // ou magma cube de taille > 1, crée 2..=4 enfants de taille
+                // `size / 2` (même type), décalés de `size / 4`, à y + 0,5,
+                // yaw aléatoire, PV pleins (`setSize(j, true)`).
+                let split = {
+                    let m = &self.mobs[i];
+                    if m.is_slime() && m.size > 1 {
+                        Some((m.kind, m.size, m.position))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((kind, size, pos)) = split {
+                    let f = size as f32 / 4.0;
+                    let child_size = size / 2;
+                    let count = 2 + crate::entity::rand_int(&mut rng, 3) as usize;
+                    for l in 0..count {
+                        let f1 = ((l % 2) as f32 - 0.5) * f;
+                        let f2 = ((l / 2) as f32 - 0.5) * f;
+                        let mut child = Mob::new(
+                            kind,
+                            Vector3::new(pos.x + f1, pos.y + 0.5, pos.z + f2),
+                            &mut rng,
+                        );
+                        child.set_slime_size(child_size, true);
+                        let yaw = crate::entity::rand01(&mut rng) * 360.0;
+                        child.yaw = yaw;
+                        child.prev_yaw = yaw;
+                        child.head_yaw = yaw;
+                        child.prev_head_yaw = yaw;
+                        split_mobs.push(child);
+                    }
+                }
+                self.mobs.swap_remove(i);
+                continue;
+            }
+            i += 1;
+        }
+        self.mobs.extend(split_mobs);
+
+        // Potins de meurtre : chaque villageois témoin (≤ 16 blocs) ajoute
+        // `MAJOR_NEGATIVE 25` envers le joueur tueur
+        // (`Villager.tellWitnessesThatIWasMurdered`).
+        if !murdered_villagers.is_empty() {
+            let killer = self
+                .java_player_source
+                .as_ref()
+                .and_then(|p| p.uuid)
+                .unwrap_or(villager::LOCAL_PLAYER_UUID);
+            let radius_sqr = villager::GOSSIP_WITNESS_RADIUS * villager::GOSSIP_WITNESS_RADIUS;
+            for murder_pos in &murdered_villagers {
+                for witness in self.mobs.iter_mut() {
+                    if witness.is_dead() {
+                        continue;
+                    }
+                    let Some(state) = witness.villager.as_mut() else {
+                        continue;
+                    };
+                    let delta = witness.position - *murder_pos;
+                    if delta.x * delta.x + delta.z * delta.z <= radius_sqr
+                        && delta.y.abs() <= villager::GOSSIP_WITNESS_RADIUS
+                    {
+                        state.on_reputation_event(villager::ReputationEvent::VillagerKilled, killer);
+                    }
+                }
+            }
+        }
+
+        // Partage de potins entre villageois proches (`Villager.gossip` :
+        // `TradeWithVillager`/socialisation). Le cooldown de 1200 ticks est
+        // porté par chaque état ; la passe est échantillonnée à 1 Hz.
+        if self.world_time.rem_euclid(20) == 0 {
+            self.share_villager_gossip();
+            // `Villager.gossip` → `spawnGolemIfNeeded` (Villager.java:790-822).
+            self.tick_village_golems();
+        }
+
+        // Reproduction (P5c) : les couples d'adultes en love assez proches
+        // donnent un bébé (cooldown 60 s pour les parents).
+        let babies_before = self.mobs.iter().filter(|m| m.baby).count();
+        let mob_len_before = self.mobs.len();
+        breeding::resolve_breeding(&mut self.mobs, &mut rng);
+        let babies_after = self.mobs.iter().filter(|m| m.baby).count();
+        for _ in babies_before..babies_after {
+            self.stat_animal_bred();
+        }
+        self.inherit_new_horse_foals(mob_len_before);
+
+        let player_pos = Vector3::new(player.position.x, player.position.y, player.position.z);
+        spawn::despawn_far(&mut self.mobs, player_pos, &mut rng);
+
+        self.mob_spawn_cooldown -= 1;
+        if spawning && self.mob_spawn_cooldown <= 0 {
+            self.mob_spawn_cooldown = spawn::SPAWN_INTERVAL_TICKS;
+            let daytime = self.world_time.rem_euclid(24000) < 12000;
+            let spawned_before = self.mobs.len();
+            if let Ok(world) = self.world.lock() {
+                spawn::spawn_tick(&mut self.mobs, &world, player_pos, daytime, &mut rng);
+            }
+            // `PatrollingMonster.finalizeSpawn` : hors PATROL/EVENT/STRUCTURE,
+            // 6 % des pillagers/vindicators naturellement apparus sont chefs.
+            for mob in &mut self.mobs[spawned_before..] {
+                if mob.can_be_patrol_leader()
+                    && crate::entity::rand01(&mut rng) < 0.06
+                {
+                    equip_ominous_banner(mob);
+                }
+            }
+        }
+        self.rng = rng;
+
+        // M3 v3 — nouveaux mobs dans un monde Java : `/summon`, reproduction et
+        // œufs créent des mobs natifs sans UUID Java ; on leur en attribue un et
+        // un template NBT pour qu'ils soient exportés (`new_mob_nbt`).
+        self.assign_java_uuids_to_new_mobs();
+
+        // Le spectateur traverse les mobs : aucune répulsion mutuelle.
+        if self.game_mode.has_collision() {
+            self.push_player_out_of_mobs();
+        }
+        // `LivingEntity.hurt` : un coup de mêlée dans le cône avant est
+        // entièrement annulé par le bouclier (durabilité + son + désactivation
+        // à la hache). Les dégâts environnementaux du même tick (éclair)
+        // restent appliqués.
+        if melee_damage > 0.0 && !invulnerable {
+            if let Some(source) = melee_source {
+                if self.try_block_damage(melee_damage, source, false, melee_axe) {
+                    damage = (damage - melee_damage).max(0.0);
+                    player_knockback = None;
+                    // `LivingEntity.blockedByShield` :
+                    // `attacker.knockback(0.5, attacker.x − player.x,
+                    // attacker.z − player.z)`.
+                    if let Some(pl) = self.player {
+                        let mut best: Option<(usize, f32)> = None;
+                        for (i, mob) in self.mobs.iter().enumerate() {
+                            let d = (mob.position.x - source[0]).powi(2)
+                                + (mob.position.z - source[2]).powi(2);
+                            if d <= 4.0 && best.map_or(true, |(_, bd)| d < bd) {
+                                best = Some((i, d));
+                            }
+                        }
+                        if let Some((i, _)) = best {
+                            let mob = &mut self.mobs[i];
+                            if mob.kind == MobKind::Ravager {
+                                // `Ravager.blockedByShield` (Ravager.java:200-214).
+                                match mob.ravager_blocked_by_shield(Vector3::new(
+                                    pl.position.x,
+                                    pl.position.y,
+                                    pl.position.z,
+                                )) {
+                                    crate::entity::mob::RavagerBlocked::Stunned => {
+                                        if let Some(a) = &mut self.audio {
+                                            a.play_named(
+                                                "entity.ravager.stunned",
+                                                crate::audio::SoundCategory::Hostile,
+                                                [mob.position.x, mob.position.y + 1.2, mob.position.z],
+                                                1.0,
+                                                1.0,
+                                            );
+                                        }
+                                    }
+                                    crate::entity::mob::RavagerBlocked::Knockback(push) => {
+                                        if let Some(pl) = self.player.as_mut() {
+                                            pl.velocity += push;
+                                        }
+                                    }
+                                    crate::entity::mob::RavagerBlocked::None => {}
+                                }
+                            } else {
+                                mob.velocity = projectile::knockback_velocity(
+                                    mob.velocity,
+                                    mob.on_ground,
+                                    0.5,
+                                    mob.position.x - pl.position.x,
+                                    mob.position.z - pl.position.z,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if damage > 0.0 && !invulnerable {
+            self.stat_damage_taken(damage);
+            // Recul du joueur (même helper que les projectiles) : une seule
+            // impulsion par tick, la dernière attaque gagne.
+            if let Some(kb) = player_knockback {
+                if let Some(pl) = self.player.as_mut() {
+                    pl.velocity = kb;
+                }
+            }
+            if let Some(a) = &mut self.audio {
+                a.play_at(
+                    crate::audio::SoundEvent::PlayerHurt,
+                    [
+                        player.position.x,
+                        player.position.y + 1.0,
+                        player.position.z,
+                    ],
+                );
+            }
+            Some(damage)
+        } else {
+            None
+        }
+    }
+
+    /// Un tick (20 Hz) pour chaque projectile du registre (`entity::projectile` :
+    /// flèches du joueur et des squelettes, œufs, boules de neige) :
+    ///   1. physique + impacts (`Projectile::tick`) — mobs (`hurt` + recul) et
+    ///      joueur (dégâts + recul, filtrés en créatif/spectateur comme
+    ///      `update_mobs`) ;
+    ///   2. ponte des œufs (`ThrownEgg.onHit` : 1/8 de poussin, 1/32 ×4) ;
+    ///   3. ramassage des flèches plantées (`AbstractArrow.playerTouch`,
+    ///      1 flèche, `Inventory.add`) ;
+    ///   4. désépawn hors portée (128 blocs, chunks déchargés).
+    ///
+    /// Appelé dans la boucle à tick fixe (`app/frame.rs`) **avant**
+    /// `update_mobs` : une flèche qui tue un mob laisse butin et statistiques au
+    /// même tick (traitement des morts dans `update_mobs`).
+    pub fn update_projectiles(&mut self) {
+        let Some(player) = self.player else {
+            projectile::clear_projectiles();
+            return;
+        };
+        let targetable = self.game_mode.targetable();
+        let invulnerable = self.game_mode.is_invulnerable();
+        let can_pick_up = self.game_mode.can_pick_up_items();
+        let creative_like = self.game_mode.is_creative_like();
+        let player_pos = Vector3::new(player.position.x, player.position.y, player.position.z);
+        // AABB joueur gonflée (1.0, 0.5, 1.0) — `Player.touch`
+        // (Player.java:501-518), même volume que le ramassage des items.
+        let pickup_box = {
+            let b = player.aabb();
+            crate::physics::Aabb {
+                min: Point3::new(b.min.x - 1.0, b.min.y - 0.5, b.min.z - 1.0),
+                max: Point3::new(b.max.x + 1.0, b.max.y + 0.5, b.max.z + 1.0),
+            }
+        };
+
+        let mut list = projectile::take_projectiles();
+        let mut mobs = std::mem::take(&mut self.mobs);
+        let mut applied_damage = 0.0f32;
+        let mut hatched: Vec<Vector3<f32>> = Vec::new();
+        // Impacts de flèches du tick (`entity.arrow.hit`).
+        let mut arrow_hits: Vec<[f32; 3]> = Vec::new();
+        // Impacts des projectiles (`GameEvent.PROJECTILE_LAND`, fréquence 2) :
+        // la distinction bloc/entité de `Projectile.onHitBlock/onHitEntity`
+        // n'est pas exposée par `TickOutcome::Hit` — écart documenté.
+        let mut projected_landings: Vec<[f64; 3]> = Vec::new();
+        // Projectiles bloqués par le bouclier : (dégâts, position source) à
+        // résoudre après la boucle (durabilité + son), une fois l'emprunt des
+        // champs de `self` refermé.
+        let mut shield_blocks: Vec<(f32, [f32; 3])> = Vec::new();
+        // Feux d'artifice : sons de lancement, traînées `FIREWORK`, explosions
+        // (`FireworkRocketEntity.tick` / `handleEntityEvent(17)`).
+        let mut firework_launches: Vec<[f32; 3]> = Vec::new();
+        let mut firework_trails: Vec<[f32; 3]> = Vec::new();
+        let mut firework_explosions: Vec<projectile::FireworkExplosionEvent> = Vec::new();
+        // Impacts de potions (effets joueur, extinction des feux, particules).
+        let mut potion_impacts: Vec<projectile::PotionImpact> = Vec::new();
+        // Effets des flèches trempées/spectrales sur le joueur.
+        let mut arrow_effect_impacts: Vec<projectile::ArrowHitEffects> = Vec::new();
+        // Impacts de perles de l'Ender et de bouteilles d'expérience.
+        let mut pearl_hits: Vec<Vector3<f32>> = Vec::new();
+        let mut bottle_hits: Vec<Vector3<f32>> = Vec::new();
+        // Fins de vie d'yeux de l'Ender (son, butin 4/5, particules 2003).
+        let mut eye_deaths: Vec<projectile::EyeOfEnderDeath> = Vec::new();
+        // Boules de feu : explosions (`LargeFireball`) et blocs enflammés
+        // (`SmallFireball`), traités hors du verrou de lecture du monde.
+        let mut fireball_explosions: Vec<projectile::FireballExplosionEvent> = Vec::new();
+        let mut fireball_block_fires: Vec<((i32, i32, i32), (i32, i32, i32))> = Vec::new();
+        // Sons différés des projectiles (crocs d'Evoker).
+        let mut projectile_sounds: Vec<(&'static str, [f32; 3])> = Vec::new();
+
+        let world_arc = self.world.clone();
+        if let Ok(world) = world_arc.lock() {
+            let player_target = if targetable { Some(&player) } else { None };
+            let health = &mut self.player_health;
+            let player_mut = &mut self.player;
+            let inventory = &mut self.inventory;
+            let rng = &mut self.rng;
+            let mut kept = Vec::with_capacity(list.len());
+            for mut p in list.drain(..) {
+                // Désépawn hors portée : un projectile à plus de 128 blocs du
+                // joueur est retiré **avant** le test de chunk chargé (sinon
+                // un projectile laissé dans un chunk déchargé resterait
+                // éternellement dans la liste).
+                let d2 = (p.position - player_pos).magnitude2();
+                if d2
+                    > projectile::PROJECTILE_DESPAWN_DISTANCE
+                        * projectile::PROJECTILE_DESPAWN_DISTANCE
+                {
+                    continue;
+                }
+                // `EntityTickList` : un projectile d'un chunk déchargé ne tick
+                // pas (il tomberait à travers le vide). Les fusées attachées au
+                // joueur suivent le joueur et restent tickées. Un monde sans
+                // aucun chunk chargé (tests headless, démarrage) laisse ticker
+                // comme avant : seul un chunk réellement déchargé gèle.
+                let cx = (p.position.x.floor() as i32).div_euclid(16);
+                let cz = (p.position.z.floor() as i32).div_euclid(16);
+                let attached = p.kind == ProjectileKind::FireworkRocket
+                    && p.attached_to_player;
+                if !attached
+                    && !world.chunks.is_empty()
+                    && world.get_chunk(cx, cz).is_none()
+                {
+                    kept.push(p);
+                    continue;
+                }
+                // `DamageSource.getSourcePosition` du projectile au moment de
+                // l'impact (`isDamageSourceBlocked`, l.1245-1264).
+                let source = [p.position.x, p.position.y, p.position.z];
+                let view = player.camera.forward_vector();
+                let blocked_by_shield = p.kind != ProjectileKind::EvokerFangs
+                    && health.is_damage_source_blocked(
+                        source,
+                        [player.position.x, player.position.y, player.position.z],
+                        [view.x, view.y, view.z],
+                        false,
+                    );
+                let outcome = if p.kind == ProjectileKind::FireworkRocket && p.attached_to_player {
+                    match player_mut.as_mut() {
+                        Some(pl) => p.tick_attached(pl),
+                        None => TickOutcome::None,
+                    }
+                } else {
+                    p.tick(&world, player_target, &mut mobs, &mut |dmg, kb, on_fire| {
+                        if invulnerable {
+                            return false; // `isInvulnerableTo` (créatif/spectateur)
+                        }
+                        if dmg > 0.0 && blocked_by_shield {
+                            // `LivingEntity.hurt` renvoie faux quand le
+                            // bouclier annule tous les dégâts (`flag2 = !flag
+                            // || pAmount > 0` avec `pAmount` mis à 0) :
+                            // `AbstractArrow.onHitEntity` prend alors la
+                            // branche rebond (`×-0.1`), ne joue pas d'effet
+                            // de potion/spectral, n'embrase pas et ne retire
+                            // pas la flèche. La durabilité et le son du
+                            // bouclier sont traités après la boucle.
+                            shield_blocks.push((dmg, source));
+                            return false;
+                        }
+                        // `LivingEntity.hurt` (LivingEntity.java:1038-1182) : à
+                        // 0 dégât (lancés) `hurt` réussit quand même si la fenêtre
+                        // d'invulnérabilité est écoulée.
+                        let applied = if dmg > 0.0 {
+                            // `DamageTypes.ARROW` : famille Projectile (EPF
+                            // Protection + Projectile), exhaustion 0,1.
+                            health.apply_damage_typed(
+                                dmg,
+                                crate::entity::enchant_effects::DamageType::Projectile,
+                                0.1,
+                            )
+                        } else {
+                            health.invulnerable <= 0
+                        };
+                        if applied {
+                            applied_damage += dmg;
+                            // `AbstractArrow.onHitEntity` : flèche Flamme →
+                            // `entity.setSecondsOnFire(5)`.
+                            if on_fire && dmg > 0.0 {
+                                health.set_seconds_on_fire(5);
+                            }
+                            // Recul du joueur (`LivingEntity.knockback`).
+                            if let Some(pl) = player_mut.as_mut() {
+                                pl.velocity = projectile::knockback_velocity(
+                                    pl.velocity,
+                                    pl.on_ground,
+                                    0.4,
+                                    kb.x,
+                                    kb.z,
+                                );
+                            }
+                        }
+                        applied
+                    })
+                };
+                if let Some(impact) = p.take_potion_impact() {
+                    potion_impacts.push(impact);
+                }
+                if let Some(impact) = p.take_player_arrow_effects() {
+                    arrow_effect_impacts.push(impact);
+                }
+                if let Some(pos) = p.take_ender_pearl_hit() {
+                    pearl_hits.push(pos);
+                }
+                if let Some(pos) = p.take_experience_bottle_hit() {
+                    bottle_hits.push(pos);
+                }
+                if let Some(death) = p.take_eye_death() {
+                    eye_deaths.push(death);
+                }
+                if let Some(ev) = p.take_fireball_explosion() {
+                    fireball_explosions.push(ev);
+                }
+                if let Some(fire) = p.take_fireball_block_fire() {
+                    fireball_block_fires.push(fire);
+                }
+                if let Some(name) = p.take_pending_sound() {
+                    projectile_sounds.push((
+                        name,
+                        [p.position.x, p.position.y + 0.5, p.position.z],
+                    ));
+                }
+                if p.kind == ProjectileKind::FireworkRocket {
+                    if p.take_launch_sound() {
+                        firework_launches.push([p.position.x, p.position.y, p.position.z]);
+                    }
+                    if !p.is_removed() {
+                        firework_trails.push([p.position.x, p.position.y, p.position.z]);
+                    }
+                    if let Some(ev) = p.take_firework_explosion() {
+                        firework_explosions.push(ev);
+                    }
+                }
+                if outcome == TickOutcome::Hit && p.kind.is_arrow() {
+                    arrow_hits.push([p.position.x, p.position.y, p.position.z]);
+                }
+                if outcome == TickOutcome::Hit {
+                    projected_landings.push([
+                        p.position.x as f64,
+                        p.position.y as f64,
+                        p.position.z as f64,
+                    ]);
+                }
+                if outcome == TickOutcome::Hit && p.kind == ProjectileKind::Egg {
+                    // `ThrownEgg.onHit` (ThrownEgg.java:43-66) : 1/8 poussin.
+                    for _ in 0..projectile::egg_hatch_count(rng) {
+                        hatched.push(p.position);
+                    }
+                }
+                if p.is_removed() {
+                    continue;
+                }
+                // Ramassage — `AbstractArrow.playerTouch` (l. 476-495) : flèche
+                // plantée, secousse finie, 1 flèche ajoutée (`tryPickup`).
+                if can_pick_up
+                    && p.is_pickup_allowed(creative_like)
+                    && p.can_be_picked_up()
+                    && pickup_box.intersects(&p.aabb())
+                {
+                    if let Some((id, meta)) = p.pickup_arrow_stack() {
+                        let stack = crate::inventory::ItemStack::new_item(id, 1);
+                        let taken = match meta {
+                            Some(meta) => inventory.add_stack_with_meta(stack, Some(meta)),
+                            None => inventory.add_stack(stack),
+                        };
+                        if taken {
+                            continue;
+                        }
+                    }
+                }
+                kept.push(p);
+            }
+            // `FireworkRocketEntity.dealExplosionDamage` : force
+            // `5 + 2 × Explosions.size()`, rayon 5, dégâts
+            // `f × sqrt((5 − distance) / 5)` après clip de visibilité
+            // (pieds et mi-hauteur). Une fusée attachée blesse son porteur de
+            // la force pleine, puis l'explosion de zone l'exclut.
+            for ev in &firework_explosions {
+                let visible = |target: Vector3<f32>| -> bool {
+                    let origin = Point3::new(ev.center.x, ev.center.y, ev.center.z);
+                    for i in 0..2 {
+                        let dest = Vector3::new(
+                            target.x,
+                            target.y + 0.5 * i as f32,
+                            target.z,
+                        );
+                        let delta = dest - ev.center;
+                        let len = delta.magnitude();
+                        if len < 1.0e-5 {
+                            return true;
+                        }
+                        if crate::world::raycast::raycast(&world, origin, delta / len, len)
+                            .is_none()
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if ev.attached_to_player {
+                    if ev.strength > 0.0 && !invulnerable && health.apply_damage(ev.strength) {
+                        applied_damage += ev.strength;
+                    }
+                } else if let Some(p) = player_target {
+                    let target = Vector3::new(p.position.x, p.position.y, p.position.z);
+                    let distance = (target - ev.center).magnitude();
+                    if distance <= projectile::FIREWORK_EXPLOSION_RADIUS
+                        && !invulnerable
+                        && visible(target)
+                    {
+                        let dmg = ev.damage_at(distance);
+                        if dmg > 0.0 && health.apply_damage(dmg) {
+                            applied_damage += dmg;
+                        }
+                    }
+                }
+                for mob in mobs.iter_mut() {
+                    if mob.is_dead() {
+                        continue;
+                    }
+                    let distance = (mob.position - ev.center).magnitude();
+                    if distance <= projectile::FIREWORK_EXPLOSION_RADIUS && visible(mob.position) {
+                        let dmg = ev.damage_at(distance);
+                        if dmg > 0.0 {
+                            mob.hurt(dmg);
+                        }
+                    }
+                }
+            }
+            list = kept;
+        }
+        projectile::put_projectiles(list);
+        self.mobs = mobs;
+        // `LargeFireball.onHit` (`Level.explode(..., mobGriefing, MOB)`) et
+        // `SmallFireball.onHitBlock` (`BaseFireBlock.getState` dans la case
+        // devant le bloc touché, si `mobGriefing`). Les files d'explosion
+        // (dégâts, drops, particules) sont drainées par la boucle de tick.
+        if !fireball_explosions.is_empty() || !fireball_block_fires.is_empty() {
+            let mob_griefing = self.game_rules.get("mobGriefing") != 0;
+            let mob_decay = self.game_rules.get("mobExplosionDropDecay") != 0;
+            if let Ok(mut world) = world_arc.lock() {
+                for ev in fireball_explosions {
+                    let center = [
+                        ev.position.x as f64,
+                        ev.position.y as f64,
+                        ev.position.z as f64,
+                    ];
+                    let radius = ev.power.max(1) as f32;
+                    if mob_griefing {
+                        crate::world::block_entity::explosion::explode_with_decay(
+                            &mut world, center, radius, mob_decay,
+                        );
+                    } else {
+                        crate::world::block_entity::explosion::explode_keep_blocks(
+                            &mut world, center, radius,
+                        );
+                    }
+                }
+                if mob_griefing {
+                    for (block, normal) in fireball_block_fires {
+                        crate::world::block::place_fire_at(
+                            &mut world,
+                            (block.0 + normal.0, block.1 + normal.1, block.2 + normal.2),
+                        );
+                    }
+                }
+            }
+        }
+        // Effets des flèches trempées/spectrales sur le joueur.
+        for impact in arrow_effect_impacts {
+            for effect in impact.effects {
+                self.add_player_effect(effect);
+            }
+            if impact.damage > 0.0 && targetable && !invulnerable {
+                // Vanilla ajoute les effets instantanés (`Harming`) en
+                // `MobEffectInstance` durée 1 puis les applique au tick suivant
+                // via `MobEffect.applyEffectTick` (`LivingEntity.hurt`, dégâts
+                // magiques) — pas dans le même appel `hurt` que la flèche.
+                // `PlayerHealth.invulnerable` est une garde booléenne
+                // simplifiée qui bloquerait ici l'i-frame tout juste posée par
+                // la flèche ; on la neutralise le temps d'appliquer ce montant
+                // instantané (même simplification documentée dans
+                // `projectile.rs`), puis on restaure si l'application échoue.
+                let previous = self.player_health.invulnerable;
+                if previous > 0 {
+                    self.player_health.invulnerable = 0;
+                }
+                let applied = self.player_health.apply_damage_armored_epf_res(
+                    impact.damage, 0.0, 0.0, 0.0, 0, false,
+                );
+                if applied {
+                    applied_damage += impact.damage;
+                } else if previous > 0 && self.player_health.invulnerable == 0 {
+                    self.player_health.invulnerable = previous;
+                }
+            }
+            if impact.heal > 0.0 && !self.player_health.is_dead() {
+                self.player_health.heal(impact.heal);
+            }
+            if impact.saturation > 0 {
+                self.player_health.food.eat(impact.saturation, 1.0);
+            }
+        }
+        // Perles de l'Ender (`ThrownEnderpearl.onHit`) : téléportation du
+        // lanceur à la position d'impact, `resetFallDistance`, 5 dégâts de
+        // chute, et 5 % d'Endermite à l'ancienne position si `doMobSpawning`.
+        if !pearl_hits.is_empty() {
+            let mut pearl_rng = self.rng;
+            let mut mites: Vec<Mob> = Vec::new();
+            for pos in pearl_hits {
+                let old = self.player.map(|p| {
+                    Vector3::new(p.position.x, p.position.y, p.position.z)
+                });
+                if let Some(pl) = self.player.as_mut() {
+                    pl.position = Point3::new(pos.x, pos.y, pos.z);
+                    pl.snap_render_state();
+                    pl.on_ground = false;
+                    pl.fall_distance = 0.0;
+                }
+                if self.game_rules.get("doMobSpawning") != 0
+                    && crate::entity::rand01(&mut pearl_rng) < 0.05
+                {
+                    if let Some(old) = old {
+                        mites.push(Mob::new(MobKind::Endermite, old, &mut pearl_rng));
+                    }
+                }
+                if targetable
+                    && !invulnerable
+                    && self.player_health.apply_damage_typed(
+                        5.0,
+                        crate::entity::enchant_effects::DamageType::Fall,
+                        0.0,
+                    )
+                {
+                    applied_damage += 5.0;
+                }
+            }
+            for mite in mites {
+                self.mobs.push(mite);
+            }
+            self.rng = pearl_rng;
+        }
+        // Bouteilles d'expérience (`ThrownExperienceBottle.onHit`) : événement
+        // 2002 (son d'éclaboussure) et `ExperienceOrb.award` de 3..=11 XP.
+        if !bottle_hits.is_empty() {
+            let mut orb_rng = self.rng;
+            for pos in bottle_hits {
+                let value = 3
+                    + crate::entity::rand_int(&mut orb_rng, 5) as i32
+                    + crate::entity::rand_int(&mut orb_rng, 5) as i32;
+                crate::entity::xp_orb::spawn_xp_orbs(crate::entity::xp_orb::award(
+                    value,
+                    pos,
+                    &mut orb_rng,
+                ));
+                if let Some(a) = &mut self.audio {
+                    let pitch = crate::entity::rand01(&mut orb_rng) as f32 * 0.1 + 0.9;
+                    a.play_named(
+                        "entity.splash_potion.break",
+                        crate::audio::SoundCategory::Neutral,
+                        [pos.x, pos.y, pos.z],
+                        1.0,
+                        pitch,
+                    );
+                }
+            }
+            self.rng = orb_rng;
+        }
+        // Yeux de l'Ender (`EyeOfEnder.tick`, `life > 80`) : son
+        // `entity.ender_eye.death` (toujours), œil relâché 4 fois sur 5 en
+        // `ItemEntity` (pile d'origine avec ses métadonnées), sinon événement
+        // de niveau 2003 (anneau de particules `PORTAL` ; les 8 `ITEM` de
+        // l'œil ne sont pas émis, aucun type de particule d'item dans le
+        // moteur).
+        if !eye_deaths.is_empty() {
+            let mut eye_rng = self.rng;
+            for death in &eye_deaths {
+                if let Some(a) = &mut self.audio {
+                    a.play_named(
+                        "entity.ender_eye.death",
+                        crate::audio::SoundCategory::Neutral,
+                        [death.position.x, death.position.y, death.position.z],
+                        1.0,
+                        1.0,
+                    );
+                }
+                if death.survive {
+                    let block_id = crate::app::gameplay::item_render_block("ender_eye");
+                    if let (Some(item_id), true) =
+                        (crate::minecraft_data::item_id_u16("ender_eye"), block_id != 0)
+                    {
+                        let mut entity = ItemEntity::spawn_item(
+                            item_id,
+                            block_id,
+                            1,
+                            death.position.x.floor() as i32,
+                            death.position.y.floor() as i32,
+                            death.position.z.floor() as i32,
+                            &mut eye_rng,
+                        );
+                        entity.position = death.position;
+                        entity.prev_position = death.position;
+                        entity.meta = death.meta.clone();
+                        self.items.push(entity);
+                    }
+                }
+            }
+            if let Some(renderer) = &mut self.renderer {
+                use crate::render::particles::ParticleKind;
+                let particles = renderer.particles_mut();
+                for death in eye_deaths.iter().filter(|death| !death.survive) {
+                    let cx = death.position.x.floor() as f64 + 0.5;
+                    let cy = death.position.y.floor() as f64 - 0.4;
+                    let cz = death.position.z.floor() as f64 + 0.5;
+                    let mut angle = 0.0f64;
+                    while angle < std::f64::consts::TAU {
+                        let (sin, cos) = angle.sin_cos();
+                        for speed in [5.0f64, 7.0] {
+                            particles.spawn_with_velocity(
+                                ParticleKind::Portal,
+                                Vector3::new(
+                                    (cx + cos * 5.0) as f32,
+                                    cy as f32,
+                                    (cz + sin * 5.0) as f32,
+                                ),
+                                Vector3::new(
+                                    (-cos * speed) as f32,
+                                    0.0,
+                                    (-sin * speed) as f32,
+                                ),
+                            );
+                        }
+                        angle += 0.157_079_632_679_489_66;
+                    }
+                }
+            }
+            self.rng = eye_rng;
+        }
+        // Sons d'impact de projectiles (crocs d'Evoker) : `playLocalSound`
+        // (EvokerFangs.handleEntityEvent(4), EvokerFangs.java:128-135).
+        for (name, pos) in projectile_sounds {
+            if let Some(a) = &mut self.audio {
+                a.play_named(
+                    name,
+                    crate::audio::SoundCategory::Hostile,
+                    pos,
+                    1.0,
+                    0.85,
+                );
+            }
+        }
+
+        // Impacts de potions (`ThrownPotion.onHit`) : effets du joueur, eau
+        // (extinction des feux), particules 2002/2007 et son de casse.
+        let mut potion_rng = self.rng;
+        let potion_item = crate::minecraft_data::item_id_by_name("splash_potion")
+            .and_then(|id| u16::try_from(id).ok());
+        for impact in &potion_impacts {
+            if impact.water {
+                if let Some((block_pos, normal)) = impact.block {
+                    if let Ok(mut world) = world_arc.lock() {
+                        douse_fire_area(&mut world, block_pos, normal);
+                    }
+                }
+                if impact.player_extinguish {
+                    self.player_health.extinguish_fire();
+                }
+            }
+            for effect in &impact.player_effects {
+                if let Some(name) = effect.name() {
+                    self.worlds
+                        .effects
+                        .add(crate::entity::effect::ActiveEffect {
+                            id: format!("minecraft:{name}"),
+                            amplifier: effect.amplifier,
+                            duration: effect.duration,
+                            ambient: effect.ambient,
+                            show_particles: effect.show_particles,
+                            show_icon: effect.show_icon,
+                        });
+                }
+            }
+            if impact.player_damage > 0.0 && targetable && !invulnerable {
+                use crate::entity::enchant_effects::DamageType;
+                let epf = self.player_health.epf(DamageType::Generic);
+                if self.player_health.apply_damage_armored_epf(
+                    impact.player_damage,
+                    0.0,
+                    0.0,
+                    0.0,
+                    epf,
+                ) {
+                    applied_damage += impact.player_damage;
+                }
+            }
+            if impact.player_heal > 0.0 {
+                self.player_health.heal(impact.player_heal);
+            }
+            if let Some(a) = &mut self.audio {
+                let pitch = crate::entity::rand01(&mut potion_rng) as f32 * 0.1 + 0.9;
+                a.play_named(
+                    "entity.splash_potion.break",
+                    crate::audio::SoundCategory::Neutral,
+                    [impact.position.x, impact.position.y, impact.position.z],
+                    1.0,
+                    pitch,
+                );
+            }
+            if let Some(renderer) = &mut self.renderer {
+                use crate::render::particles::ParticleKind;
+                let particles = renderer.particles_mut();
+                if let Some(id) = potion_item {
+                    for _ in 0..8 {
+                        let velocity = Vector3::new(
+                            (crate::entity::rand01(&mut potion_rng) - 0.5) * 0.3,
+                            crate::entity::rand01(&mut potion_rng) * 0.2,
+                            (crate::entity::rand01(&mut potion_rng) - 0.5) * 0.3,
+                        );
+                        particles.spawn_item_particle(id, impact.position, velocity);
+                    }
+                }
+                for _ in 0..100 {
+                    let distance = crate::entity::rand01(&mut potion_rng) * 4.0;
+                    let angle = crate::entity::rand01(&mut potion_rng)
+                        * std::f32::consts::TAU;
+                    let vx = angle.cos() * distance;
+                    let vz = angle.sin() * distance;
+                    let vy = 0.01 + crate::entity::rand01(&mut potion_rng) * 0.5;
+                    let position = Vector3::new(
+                        impact.position.x + vx * 0.1,
+                        impact.position.y + 0.3,
+                        impact.position.z + vz * 0.1,
+                    );
+                    let kind = if impact.instant_event {
+                        // `INSTANT_EFFECT` n'a pas de variante moteur : même
+                        // sprite `ENTITY_EFFECT`, couleur de la potion.
+                        ParticleKind::EntityEffect
+                    } else {
+                        ParticleKind::EntityEffect
+                    };
+                    particles.spawn_with_velocity_colored(
+                        kind,
+                        position,
+                        Vector3::new(vx, vy, vz),
+                        impact.color,
+                    );
+                }
+            }
+        }
+        self.rng = potion_rng;
+
+        // Feux d'artifice : sons `entity.firework_rocket.*` (registre réel) et
+        // particules `FIREWORK`/`FLASH` (`FireworkParticles`). Catégorie
+        // `SoundSource.AMBIENT`, volume 3 au lancement et 20 à l'explosion.
+        let mut fx_rng = self.rng;
+        let listener = self.player.map(|p| p.eye_position());
+        if let Some(a) = &mut self.audio {
+            for pos in &firework_launches {
+                a.play_named(
+                    "entity.firework_rocket.launch",
+                    crate::audio::SoundCategory::Ambient,
+                    *pos,
+                    3.0,
+                    1.0,
+                );
+            }
+            for ev in &firework_explosions {
+                if !ev.has_explosion() {
+                    continue; // pas de `Starter` : seulement les `POOF`
+                }
+                let pos = [ev.center.x, ev.center.y, ev.center.z];
+                let far = listener.is_some_and(|p| {
+                    let dx = p.x - ev.center.x;
+                    let dy = p.y - ev.center.y;
+                    let dz = p.z - ev.center.z;
+                    dx * dx + dy * dy + dz * dz >= 256.0
+                });
+                let large = ev.fireworks.as_ref().is_some_and(|fw| {
+                    fw.explosions.len() >= 3
+                        || fw
+                            .explosions
+                            .iter()
+                            .any(|e| e.shape() == crate::minecraft_data::FireworkShape::LargeBall)
+                });
+                let name = match (large, far) {
+                    (true, true) => "entity.firework_rocket.large_blast_far",
+                    (true, false) => "entity.firework_rocket.large_blast",
+                    (false, true) => "entity.firework_rocket.blast_far",
+                    (false, false) => "entity.firework_rocket.blast",
+                };
+                let pitch = 0.95 + crate::entity::rand01(&mut fx_rng) as f32 * 0.1;
+                a.play_named(name, crate::audio::SoundCategory::Ambient, pos, 20.0, pitch);
+                if ev.fireworks.as_ref().is_some_and(|fw| {
+                    fw.explosions.iter().any(|e| e.flicker)
+                }) {
+                    let pitch = 0.9 + crate::entity::rand01(&mut fx_rng) as f32 * 0.15;
+                    a.play_named(
+                        if far {
+                            "entity.firework_rocket.twinkle_far"
+                        } else {
+                            "entity.firework_rocket.twinkle"
+                        },
+                        crate::audio::SoundCategory::Ambient,
+                        pos,
+                        20.0,
+                        pitch,
+                    );
+                }
+            }
+        }
+        if let Some(renderer) = &mut self.renderer {
+            use crate::render::particles::ParticleKind;
+            let particles = renderer.particles_mut();
+            for pos in &firework_trails {
+                particles.spawn_with_velocity(
+                    ParticleKind::Firework {
+                        trail: false,
+                        flicker: false,
+                        fade: None,
+                    },
+                    Vector3::new(pos[0], pos[1], pos[2]),
+                    Vector3::new(0.0, 0.0, 0.0),
+                );
+            }
+            for ev in &firework_explosions {
+                if let Some(fw) = ev.fireworks.as_ref().filter(|fw| fw.has_explosion()) {
+                    particles.spawn_firework_explosion(ev.center, ev.motion, fw);
+                } else {
+                    // `!hasExplosion` : `nextInt(3) + 2` particules `POOF`
+                    // (`ParticleTypes.EXPLODE`) avec une vitesse gaussienne de
+                    // 0.05 et `yd = 0.005` (l. 235-237).
+                    let count = crate::entity::rand_int(&mut fx_rng, 3) as usize + 2;
+                    for _ in 0..count {
+                        particles.spawn_with_velocity(
+                            ParticleKind::Explosion,
+                            ev.center,
+                            Vector3::new(0.0, 0.005, 0.0),
+                        );
+                    }
+                }
+            }
+        }
+        self.rng = fx_rng;
+        // Vibrations d'atterrissage des projectiles (après le verrou de tick).
+        if !projected_landings.is_empty() {
+            if let Ok(mut world) = world_arc.lock() {
+                for pos in projected_landings {
+                    crate::world::game_event::emit(
+                        &mut world,
+                        crate::world::game_event::GameEvent::ProjectileLand,
+                        pos,
+                        crate::world::game_event::GameEventContext::new(
+                            self.player.map(|p| p.sneaking).unwrap_or(false),
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
+        // Bouclier : `hurtCurrentlyUsedShield` + `item.shield.block` par
+        // projectile bloqué (les flèches ne désactivent pas le bouclier).
+        for (amount, source) in shield_blocks {
+            self.try_block_damage(amount, source, false, false);
+        }
+        // Impact de flèche spatialisé (Vanilla `entity.arrow.hit`).
+        if let Some(a) = &mut self.audio {
+            for pos in arrow_hits {
+                a.play_at(crate::audio::SoundEvent::ArrowHit, pos);
+            }
+        }
+        // Poussins d'œufs (`Chicken.setAge(-24000)` → bébé moteur).
+        for pos in hatched {
+            self.mobs.push(Mob::new_baby(
+                crate::entity::registry::MobKind::Chicken,
+                pos,
+                &mut self.rng,
+            ));
+        }
+        if applied_damage > 0.0 {
+            self.stat_damage_taken(applied_damage);
+        }
+    }
+
+    /// Attaque au clic gauche (`Player.attack` simplifié, P5b) : cherche le mob
+    /// le plus proche **dans l'axe du regard** (rayon → AABB), applique 1 dégât
+    /// de poing et un recul horizontal. Retourne vrai si un mob a été touché —
+    /// l'appelant (`update_mining`) ignore alors le minage de ce frame, comme
+    /// `MultiPlayerGameMode.attack` prioritaire sur `startDestroyBlock`.
+    ///
+    /// Portée Vanilla : 3,0 blocs (survie) / 5,0 (créatif).
+    pub fn attack_mob(&mut self) -> bool {
+        let Some(player) = &self.player else {
+            return false;
+        };
+        let eye = player.eye_position();
+        let dir = player.camera.forward_vector();
+        let reach = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.is_dead() {
+                continue;
+            }
+            if let Some(t) = ray_aabb(eye, dir, mob.aabb(), reach) {
+                if best.map_or(true, |(_, bt)| t < bt) {
+                    best = Some((i, t));
+                }
+            }
+        }
+        let Some((index, _)) = best else { return false };
+
+        let mob = &mut self.mobs[index];
+        if !mob.hurt_from_player(1.0) {
+            return false;
+        }
+        // `LivingEntity.hurt` → `knockback(0.4, attaquant − victime)` :
+        // demi-vitesse courante + impulsion, verticale seulement au sol
+        // (`min(0.4, v/2 + 0.4)`).
+        mob.velocity = projectile::knockback_velocity(
+            mob.velocity,
+            mob.on_ground,
+            0.4,
+            eye.x - mob.position.x,
+            eye.z - mob.position.z,
+        );
+        let (kind, mob_pos, dead) = (mob.kind, mob.position, mob.is_dead());
+        if let Some(a) = &mut self.audio {
+            let action = if dead {
+                crate::audio::MobSoundAction::Death
+            } else {
+                crate::audio::MobSoundAction::Hurt
+            };
+            let ev = crate::audio::mob_event(kind.path(), action).unwrap_or(if dead {
+                crate::audio::SoundEvent::MobDeath
+            } else {
+                crate::audio::SoundEvent::MobHurt
+            });
+            a.play_at(ev, [mob_pos.x, mob_pos.y + 0.8, mob_pos.z]);
+        }
+        true
+    }
+
+    /// Tick des éclairs (`LightningBolt.tick`) + apparition pendant l'orage
+    /// (`ServerLevel.tickChunk`, `random.nextInt(100000) == 0` par chunk).
+    ///
+    /// Retourne les dégâts d'éclair infligés au joueur ce tick (5.0, une seule
+    /// fois par éclair via `hit_done` ; l'invulnérabilité Vanilla de 10 ticks
+    /// est appliquée en aval par `PlayerHealth::apply_damage`). Les mobs dans
+    /// l'AABB `±3 / −3..+9` encaissent aussi 5.0 (`Entity.thunderHit`).
+    pub fn tick_lightning(&mut self, player_pos: Vector3<f32>) -> f32 {
+        // Les éclairs n'existent que dans l'Overworld (météo) : un changement
+        // de dimension (portail) purge l'état comme `ServerLevel` ne tick plus
+        // ces entités.
+        let dimension = self
+            .world
+            .lock()
+            .map(|w| w.dimension)
+            .unwrap_or(crate::world::gen::dimension::Dimension::Overworld);
+        if dimension != crate::world::gen::dimension::Dimension::Overworld {
+            self.worlds.lightnings.clear();
+            self.worlds.sky_flash_time = 0;
+            return 0.0;
+        }
+
+        // `ClientLevel.tick` : `if (skyFlashTime > 0) skyFlashTime--`.
+        lightning::tick_sky_flash(&mut self.worlds.sky_flash_time);
+
+        let mut rng = self.rng;
+        let mut damage = 0.0f32;
+        let mut alive: Vec<LightningBolt> = Vec::with_capacity(self.worlds.lightnings.len() + 1);
+        let bolts = std::mem::take(&mut self.worlds.lightnings);
+        let fire_allowed = self.worlds.difficulty >= 2
+            && self.game_rules.get("doFireTick") != 0;
+
+        for mut bolt in bolts {
+            let tick = bolt.tick(&mut rng);
+            let pos = [bolt.position.x, bolt.position.y, bolt.position.z];
+
+            // Client : tonnerre 10000 + impact 2.0 au premier tick
+            // (`playLocalSound`), même si le serveur est en difficulté Easy.
+            if tick.first_tick {
+                if let Some(a) = &mut self.audio {
+                    a.play_at(crate::audio::SoundEvent::WeatherThunder, pos);
+                    a.play_at(crate::audio::SoundEvent::LightningImpact, pos);
+                }
+            }
+
+            if tick.flash {
+                self.worlds.sky_flash_time = 2;
+            }
+
+            // Feu : `spawnFire(4)` au premier tick (Normal/Hard + doFireTick),
+            // `spawnFire(0)` à chaque reprise (`life = 1`).
+            if let Some(count) = tick.fire {
+                if fire_allowed {
+                    if let Ok(mut world) = self.world.lock() {
+                        bolt.spawn_fire(&mut world, count, &mut rng);
+                    }
+                }
+            }
+
+            // Dégâts `thunderHit` : joueur + mobs vivants dans l'AABB.
+            if tick.damage && !self.game_mode.is_invulnerable() {
+                let player_center = player_pos + Vector3::new(0.0, 0.9, 0.0);
+                if bolt.hits(player_center) {
+                    damage += lightning::LIGHTNING_DAMAGE;
+                }
+                for mob in &mut self.mobs {
+                    if mob.is_dead() {
+                        continue;
+                    }
+                    let center = Vector3::new(
+                        mob.position.x,
+                        mob.position.y + mob.height() * 0.5,
+                        mob.position.z,
+                    );
+                    if bolt.hits(center) {
+                        // `Entity.thunderHit` : le creeper est chargé
+                        // (`Creeper.thunderHit`, Creeper.java:197-200).
+                        mob.thunder_hit();
+                        mob.hurt_kind(
+                            lightning::LIGHTNING_DAMAGE,
+                            crate::entity::mob::DamageKind::Lightning,
+                        );
+                    }
+                }
+            }
+
+            if !tick.finished {
+                alive.push(bolt);
+            }
+        }
+
+        // Apparition : un éclair par tick au plus (débit agrégé par chunk).
+        if self.weather >= 2 {
+            if let Ok(world) = self.world.lock() {
+                if let Some(bolt) = lightning::try_spawn(&world, player_pos, self.weather, &mut rng)
+                {
+                    alive.push(bolt);
+                }
+            }
+        }
+
+        self.worlds.lightnings = alive;
+        self.rng = rng;
+        damage
+    }
+
+    /// Réagit au changement de la règle **`doMobSpawning`** (appelé par
+    /// `/gamerule`) : comme Vanilla, seule la génération naturelle est
+    /// coupée/rallumée ; **aucun mob existant n'est retiré** (sinon les
+    /// animaux d'une sauvegarde disparaîtraient au premier tick ou au
+    /// changement de règle).
+    pub fn sync_mob_spawning_rule(&mut self) {
+        if self.game_rules.do_mob_spawning() {
+            self.mob_spawning_purged = false;
+        }
+    }
+
+    /// Item `lead` tenu en main (`ItemStack.is(Items.LEAD)`).
+    pub fn holding_lead(&self) -> bool {
+        let stack = self.inventory.selected_stack();
+        stack.item
+            && crate::minecraft_data::item_name_by_id(stack.id as u32) == Some("lead")
+    }
+
+    /// Fait apparaître une laisse lâchée (`Mob.spawnAtLocation(Items.LEAD)`).
+    fn spawn_lead_drop(&mut self, position: Vector3<f32>, rng: &mut u32) {
+        let Some(item_id) = crate::minecraft_data::item_id_u16("lead") else {
+            return;
+        };
+        let block_id = crate::app::gameplay::item_render_block("lead");
+        let mut entity = ItemEntity::spawn_item(item_id, block_id, 1, 0, 0, 0, rng);
+        entity.position = position + Vector3::new(0.0, 0.5, 0.0);
+        entity.velocity = Vector3::new(0.0, 0.0, 0.0);
+        entity.pickup_delay = 10;
+        self.items.push(entity);
+    }
+
+    /// `Mob.interact` (l. 1073-1095) + `checkAndHandleImportantInteractions`
+    /// (l. 1097-1126) pour la laisse : clic droit sur un mob à portée.
+    ///
+    /// - mob déjà tenu par le joueur → `dropLeash(true, !instabuild)` ;
+    /// - `lead` en main et `canBeLeashed` → `setLeashedTo(player, true)` et
+    ///   consommation d'une laisse ;
+    /// - sinon `PASS` (l'app continue vers les blocs).
+    ///
+    /// `block_distance` borne la sélection : un mob derrière le bloc visé
+    /// n'est pas interactif (`EntityHitResult` le plus proche).
+    pub fn try_leash_interaction(&mut self, block_distance: f32) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let Some(player) = &self.player else {
+            return false;
+        };
+        let eye = player.eye_position();
+        let dir = player.camera.forward_vector();
+        let reach: f32 = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let max_dist = reach.min(block_distance.max(0.0));
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.is_dead() {
+                continue;
+            }
+            if let Some(t) = ray_aabb(eye, dir, mob.aabb(), max_dist) {
+                if best.map_or(true, |(_, bt)| t < bt) {
+                    best = Some((i, t));
+                }
+            }
+        }
+        let Some((index, _)) = best else {
+            return false;
+        };
+        let holding_lead = self.holding_lead();
+        let creative = self.game_mode.is_creative_like();
+        let mob = &mut self.mobs[index];
+        let held_by_player = matches!(mob.leash, Some(LeashHolder::Player { .. }));
+        let drop_position = mob.position;
+        if held_by_player {
+            mob.drop_leash(!creative);
+        } else if holding_lead && mob.can_be_leashed() {
+            mob.set_leashed_to(LeashHolder::Player { uuid: None });
+            self.inventory.consume_held();
+        } else {
+            return false;
+        }
+        if !creative && held_by_player {
+            let mut rng = self.rng;
+            self.spawn_lead_drop(drop_position, &mut rng);
+            self.rng = rng;
+        }
+        true
+    }
+
+    /// `LeadItem.bindPlayerMobs` (l. 36-61) : attache au nœud de la clôture
+    /// cliquée tous les mobs tenus par le joueur dans l'AABB ±7 du bloc.
+    /// Renvoie vrai si le clic est consommé (`LeadItem.useOn` sur `FENCES`),
+    /// même sans mob attaché (`InteractionResult.SUCCESS`).
+    pub fn leash_mobs_to_fence(&mut self, bx: i32, by: i32, bz: i32) -> bool {
+        if !self.holding_lead() || !self.game_mode.can_interact() {
+            return false;
+        }
+        let mut bound = false;
+        for mob in &mut self.mobs {
+            if !matches!(mob.leash, Some(LeashHolder::Player { .. })) {
+                continue;
+            }
+            let p = mob.position;
+            let in_box = p.x >= bx as f32 - leash::LEASH_BIND_RADIUS
+                && p.x <= bx as f32 + leash::LEASH_BIND_RADIUS
+                && p.y >= by as f32 - leash::LEASH_BIND_RADIUS
+                && p.y <= by as f32 + leash::LEASH_BIND_RADIUS
+                && p.z >= bz as f32 - leash::LEASH_BIND_RADIUS
+                && p.z <= bz as f32 + leash::LEASH_BIND_RADIUS;
+            if in_box {
+                mob.set_leashed_to(LeashHolder::Knot { x: bx, y: by, z: bz });
+                bound = true;
+            }
+        }
+        let _ = bound;
+        true
+    }
+
+    /// Récolte les laisses lâchées pendant le tick des mobs (`distance > 10`,
+    /// mort) en items `lead` au sol.
+    fn spawn_pending_leash_drops(&mut self) {
+        let mut rng = self.rng;
+        let mut drops: Vec<Vector3<f32>> = Vec::new();
+        for mob in &mut self.mobs {
+            if mob.take_pending_lead_drop() {
+                drops.push(mob.position);
+            }
+        }
+        for position in drops {
+            self.spawn_lead_drop(position, &mut rng);
+        }
+        self.rng = rng;
+    }
+
+    /// `PiglinAi.broadcastAngerTarget` (PiglinAi.java:573-579) et
+    /// `StartHuntingHoglin` (l. 20-23) : un piglin qui lance une chasse pose
+    /// la cible sur les adultes **proches** (`NEARBY_ADULT_PIGLINS`, sans
+    /// exigence de ligne de vue) si le hoglin est plus proche que leur cible
+    /// courante, et `HUNTED_RECENTLY` sur les adultes **visibles** pour
+    /// qu'ils ne relancent pas une chasse.
+    fn apply_piglin_hunt_broadcasts(&mut self) {
+        for i in 0..self.mobs.len() {
+            let Some(hoglin) = self.mobs[i].ai.piglin_hunt_broadcast.take() else {
+                continue;
+            };
+            if self.mobs[i].kind != MobKind::Piglin {
+                continue;
+            }
+            let nearby = self.mobs[i].ai.piglin_nearby_adult_piglins.clone();
+            let visible = self.mobs[i].ai.piglin_visible_adult_piglins.clone();
+            for j in nearby {
+                if j == i || j >= self.mobs.len() {
+                    continue;
+                }
+                if self.mobs[j].kind != MobKind::Piglin || self.mobs[j].baby {
+                    continue;
+                }
+                let closer = self.mobs[j]
+                    .ai
+                    .piglin_hunt_target
+                    .map_or(true, |current| {
+                        (current.position - self.mobs[j].position).magnitude2()
+                            > (hoglin.position - self.mobs[j].position).magnitude2()
+                    });
+                if closer {
+                    let target = crate::entity::mob::PiglinTarget {
+                        index: hoglin.index,
+                        position: hoglin.position,
+                        width: hoglin.width,
+                        velocity: hoglin.velocity,
+                        on_ground: hoglin.on_ground,
+                    };
+                    self.mobs[j].ai.piglin_hunt_target = Some(target);
+                }
+            }
+            for j in visible {
+                if j == i || j >= self.mobs.len() {
+                    continue;
+                }
+                if self.mobs[j].kind == MobKind::Piglin {
+                    let mut rng = self.mobs[j].rng;
+                    self.mobs[j].ai.piglin_hunted_recently =
+                        crate::entity::mob::PIGLIN_HUNT_COOLDOWN_MIN
+                            + crate::entity::rand_int(
+                                &mut rng,
+                                crate::entity::mob::PIGLIN_HUNT_COOLDOWN_SAMPLE as u32,
+                            ) as i32;
+                    self.mobs[j].rng = rng;
+                }
+            }
+        }
+    }
+
+    /// `PiglinAi.pickUpItem` (PiglinAi.java:221-245) : les piglins ramassent
+    /// les items au contact (`Mob.aiStep` : AABB gonflée de 1.0). L'or va en
+    /// main secondaire, la nourriture est mangée, le reste est équipé ou rangé
+    /// dans les 8 slots ; le surplus est lâché par `pending_barter_drops`.
+    /// Les métadonnées de l'`ItemEntity` ne sont pas conservées dans
+    /// l'inventaire (limitation documentée du modèle `ItemStack` du moteur).
+    fn piglin_pickup_items(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut items = std::mem::take(&mut self.items);
+        for mob in self.mobs.iter_mut() {
+            if mob.kind != MobKind::Piglin || mob.is_dead() {
+                continue;
+            }
+            for item in items.iter_mut() {
+                if item.count == 0 || item.pickup_delay > 0 {
+                    continue;
+                }
+                let d = mob.position - item.position;
+                if d.x.abs() > 1.0 + mob.width() * 0.5
+                    || d.z.abs() > 1.0 + mob.width() * 0.5
+                    || d.y.abs() > mob.height()
+                {
+                    continue;
+                }
+                if item.item_id == 0 {
+                    continue;
+                }
+                let count = item.count.min(u8::MAX as u32) as u8;
+                let mut stack = ItemStack::new_item(item.item_id, count);
+                if mob.piglin_pick_up_item(&mut stack) {
+                    item.count = item.count.saturating_sub((count - stack.count) as u32);
+                }
+            }
+        }
+        items.retain(|item| item.count > 0);
+        self.items = items;
+    }
+
+    /// `PiglinAi.mobInteract` (PiglinAi.java:444-455) : clic droit avec un
+    /// lingot d'or sur un piglin adulte (≤ 4 blocs) → le lingot est pris en
+    /// main secondaire, admiré 120 ticks puis troqué. Un seul lingot par clic
+    /// (`itemstack.split(1)`), même cadence que les autres interactions
+    /// (`rightClickDelay` 4 ticks).
+    fn piglin_barter_interact(&mut self) {
+        if self.right_click_delay > 0
+            || self.inventory.open
+            || self.chat_open
+            || !self.input_state.is_mouse_pressed(MouseButton::Right)
+        {
+            return;
+        }
+        let slot = self.inventory.selected_slot();
+        let mut held = self.inventory.slots[slot];
+        if !crate::entity::mob::is_barter_currency(&held) {
+            return;
+        }
+        let Some(player) = self.player else { return };
+        let player_pos = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let mut best: Option<usize> = None;
+        let mut best_d2 = 4.0f32 * 4.0;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.kind != MobKind::Piglin || mob.is_dead() {
+                continue;
+            }
+            let d2 = (mob.position - player_pos).magnitude2();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else { return };
+        if self.mobs[i].piglin_interact(&mut held) {
+            self.inventory.slots[slot] = held;
+            self.right_click_delay = 4;
+        }
+    }
+
+    /// Nourrissage/Apprivoisement au clic droit maintenu : délègue à
+    /// [`App::try_interact_nearest_mob`] (même API que `try_use_item`),
+    /// consomme la pile tenue et partage le délai de clic droit Vanilla
+    /// (4 ticks) avec la pose de bloc (`app/gameplay.rs`).
+    fn feed_mobs(&mut self, holding_food: bool) {
+        if !holding_food
+            || self.right_click_delay > 0
+            || self.inventory.open
+            || self.chat_open
+            || !self.input_state.is_mouse_pressed(MouseButton::Right)
+        {
+            return;
+        }
+        if self.try_interact_nearest_mob() {
+            self.right_click_delay = 4; // même cadence que `rightClickDelay`
+        }
+    }
+
+    /// Interaction clic droit avec le mob le plus proche à portée
+    /// (`mobInteract` + `Item.interactLivingEntity` Vanilla 1.20.1) :
+    /// nourrissage/apprivoisement (loups, chats, ocelots, perroquets,
+    /// chevaux/lamas/chameaux, animaux génériques), bascule assis main vide,
+    /// teinture de collier/mouton, cookie du perroquet, et monture d'un
+    /// équidé sauvage main vide (domptage par ruades dans `tick_vehicles`).
+    /// La logique est dans `entity::breeding::interact_with_item_ctx` ; l'app
+    /// applique la pile, les sons et le délai de clic. Retourne vrai si le
+    /// clic a eu un effet.
+    pub fn try_interact_nearest_mob(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        if player.riding.is_some() {
+            return false;
+        }
+        let player_pos = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let sneaking = player.sneaking;
+        let player_uuid = self
+            .java_player_source
+            .as_ref()
+            .and_then(|p| p.uuid)
+            .unwrap_or(villager::LOCAL_PLAYER_UUID);
+        let creative = self.game_mode.is_creative_like();
+        let reach = if creative { 5.0 } else { breeding::FEED_RANGE };
+        let slot = self.inventory.selected_slot();
+        let original = self.inventory.slots[slot];
+        let mut candidates: Vec<(usize, f32)> = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, mob)| !mob.is_dead())
+            .filter_map(|(i, mob)| {
+                let d2 = (mob.position - player_pos).magnitude2();
+                (d2 <= reach * reach).then_some((i, d2))
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (i, _) in candidates {
+            // `AbstractHorse.mobInteract` (`!isVehicle && !isBaby` + main
+            // vide) : monter un équidé sauvage pour le dompter par ruades
+            // (`RunAroundLikeCrazyGoal`, Tick dans `tick_vehicles`).
+            if original.is_empty() && !sneaking {
+                let mob = &self.mobs[i];
+                let mountable = matches!(
+                    mob.kind,
+                    MobKind::Horse
+                        | MobKind::Donkey
+                        | MobKind::Mule
+                        | MobKind::Llama
+                        | MobKind::TraderLlama
+                ) && !mob.baby
+                    && !mob.horse_tamed
+                    && mob.health > 0.0;
+                if mountable {
+                    if let Some(p) = &mut self.player {
+                        p.riding = Some(VehicleRef::Horse(i));
+                    }
+                    return true;
+                }
+            }
+            let mut stack = original;
+            let outcome = breeding::interact_with_item_ctx(
+                &mut self.mobs[i],
+                &mut stack,
+                player_uuid,
+                creative,
+                sneaking,
+            );
+            if outcome.changed() {
+                self.inventory.slots[slot] = stack;
+                if let Some(cue) = outcome.sound {
+                    if let Some(a) = &mut self.audio {
+                        let category = if cue.name.starts_with("item.") {
+                            crate::audio::SoundCategory::Player
+                        } else {
+                            crate::audio::SoundCategory::Neutral
+                        };
+                        let mob = &self.mobs[i];
+                        a.play_named(
+                            cue.name,
+                            category,
+                            [
+                                mob.position.x,
+                                mob.position.y + mob.height() * 0.5,
+                                mob.position.z,
+                            ],
+                            cue.volume,
+                            cue.pitch,
+                        );
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Le joueur ne traverse pas les mobs : en mouvement, s'il intersecte
+    /// l'AABB d'un mob, il est repoussé le long de la plus petite pénétration
+    /// horizontale et la composante de vitesse correspondante est annulée.
+    /// Joueur **immobile** (poussé par un mob qui avance) : c'est le mob qui
+    /// est repoussé — séparation mutuelle façon Vanilla `Entity.push`, qui
+    /// évite qu'un mob colle au joueur le fasse dériver sans fin.
+    pub fn push_player_out_of_mobs(&mut self) {
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        let player_moving = player.velocity.x.abs() + player.velocity.z.abs() > 0.01;
+        for mob in &mut self.mobs {
+            let m = mob.aabb();
+            let p = player.aabb();
+            if !p.intersects(&m) {
+                continue;
+            }
+            // Pénétration nécessaire pour pousser le joueur dans chaque
+            // direction cardinale (du côté du joueur qui entre dans le mob) :
+            //   -X : le bord max du joueur doit sortir du bord min du mob ;
+            //   +X : le bord min du joueur doit sortir du bord max du mob.
+            // L'ancienne version inversait ces deux paires : elle rapprochait
+            // le joueur du centre du mob (« aspiration ») au lieu de le repousser.
+            let candidates = [
+                (p.max.x - m.min.x, Vector3::new(-1.0, 0.0, 0.0)),
+                (m.max.x - p.min.x, Vector3::new(1.0, 0.0, 0.0)),
+                (p.max.z - m.min.z, Vector3::new(0.0, 0.0, -1.0)),
+                (m.max.z - p.min.z, Vector3::new(0.0, 0.0, 1.0)),
+            ];
+            let mut best = f32::INFINITY;
+            let mut push = Vector3::new(0.0, 0.0, 0.0);
+            for (penetration, dir) in candidates {
+                if penetration > 0.0 && penetration < best {
+                    best = penetration;
+                    push = dir * penetration;
+                }
+            }
+            if !best.is_finite() {
+                continue;
+            }
+            if player_moving {
+                player.position.x += push.x;
+                player.position.z += push.z;
+                if push.x != 0.0 {
+                    player.velocity.x = 0.0;
+                }
+                if push.z != 0.0 {
+                    player.velocity.z = 0.0;
+                }
+            } else {
+                mob.position.x -= push.x;
+                mob.position.z -= push.z;
+            }
+        }
+    }
+
+    /// Fait apparaître 3 mobs (vache, cochon, zombie) devant le spawn quand
+    /// `MC_AUTOPLAY` est défini — outil de test du rendu des entités, sans
+    /// effet hors de ce mode. **`doMobSpawning` false (défaut) prime** : dans
+    /// ce cas les mobs sont retirés (le smoke test vérifie leur disparition).
+    pub fn spawn_autoplay_mobs(&mut self, world: &World, origin: Point3<f32>) {
+        if std::env::var("MC_AUTOPLAY").is_ok() && self.game_rules.do_mob_spawning() {
+            self.mobs = spawn::autoplay_mobs(world, origin, &mut self.rng);
+        } else {
+            self.mobs.clear();
+        }
+    }
+
+    /// **Hook villages** : fait apparaître `count` villageois autour de
+    /// `center` et réserve leurs POI (lit / établi / cloche) dans `pois`.
+    ///
+    /// Appelable par l'agent structures après la génération d'un village :
+    /// `professions` fixe les métiers dans l'ordre (vide → tirage selon le
+    /// biome via [`villager::profession_for_biome`]). Retourne le nombre de
+    /// villageois ajoutés. Aucun POI n'est requis : sans POI, ils erront
+    /// simplement dans le rayon du village.
+    pub fn spawn_village_villagers(
+        &mut self,
+        center: Vector3<f32>,
+        count: usize,
+        biome: Option<&str>,
+        professions: &[Profession],
+        pois: &mut PoiManager,
+    ) -> usize {
+        let from = Pos::new(
+            center.x.floor() as i32,
+            center.y.floor() as i32,
+            center.z.floor() as i32,
+        );
+        let mut rng = self.rng;
+        for i in 0..count {
+            let profession = professions.get(i).copied();
+            let mut mob =
+                villager::spawn_village_villager(center, 4.0, biome, profession, &mut rng);
+            if let Some(state) = mob.villager.as_mut() {
+                villager::acquire_pois(state, from, pois);
+            }
+            self.mobs.push(mob);
+        }
+        self.rng = rng;
+        count
+    }
+
+    /// **Villages générés** : instancie les villageois en attente dans le monde
+    /// (`World::drain_pending_village_spawns`) et leur réserve les POI du
+    /// village (lit/établi/cloche) via [`villager::acquire_pois`].
+    ///
+    /// Appelé à chaque tick fixe par [`App::update_mobs`] : les chunks chargés
+    /// en streaming alimentent la file sans blocage. Les villageois sont
+    /// persistants (`MobCategory.Misc` : `spawn::despawn_far` et la purge
+    /// `doMobSpawning=false` les conservent) et ne sont jamais dupliqués : la
+    /// déduplication par start vit dans [`World`]. Retourne le nombre créé.
+    pub fn spawn_pending_village_villagers(&mut self) -> usize {
+        let world_arc = self.world.clone();
+        let pending = match world_arc.lock() {
+            Ok(mut world) => world.drain_pending_village_spawns(),
+            Err(_) => return 0,
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+        let mut rng = self.rng;
+        let mut spawned = 0usize;
+        let bounds = |v: &crate::world::gen::structure::manager::VillageStartInfo| {
+            let b = v.bounds;
+            (
+                b.min_x as f32 - VILLAGE_RESTORE_RADIUS,
+                b.max_x as f32 + VILLAGE_RESTORE_RADIUS,
+                b.min_z as f32 - VILLAGE_RESTORE_RADIUS,
+                b.max_z as f32 + VILLAGE_RESTORE_RADIUS,
+            )
+        };
+        for village in pending {
+            let (bx, by, bz) = village.center;
+            let center = Vector3::new(bx as f32 + 0.5, by as f32, bz as f32 + 0.5);
+            // Rechargement : les villageois persistés (`entities.json`) sont
+            // déjà restaurés à proximité du centre avant cet appel. Ne pas
+            // faire apparaître une seconde population worldgen (doublons).
+            // Les villageois/zombie-villageois réels des templates
+            // (`village/*/villagers/*.nbt`), désormais instanciés par
+            // `spawn_pending_structure_entities`, comptent aussi : la
+            // population heuristique ne sert que de repli quand aucun n'est
+            // présent dans la boîte du village.
+            let (min_x, max_x, min_z, max_z) = bounds(&village);
+            if self.mobs.iter().any(|mob| {
+                let is_villager = mob.villager.is_some()
+                    || mob.kind == MobKind::Villager
+                    || mob.kind == MobKind::ZombieVillager;
+                is_villager
+                    && ((mob.position - center).magnitude2()
+                        <= VILLAGE_RESTORE_RADIUS * VILLAGE_RESTORE_RADIUS
+                        || (mob.position.x >= min_x
+                            && mob.position.x <= max_x
+                            && mob.position.z >= min_z
+                            && mob.position.z <= max_z))
+            }) {
+                continue;
+            }
+            let biome = village.biome.as_deref();
+            for _ in 0..village.villagers {
+                let mut mob = villager::spawn_village_villager(center, 4.0, biome, None, &mut rng);
+                if let Some(state) = mob.villager.as_mut() {
+                    // Les POI sont des positions **locales moteur** (même
+                    // convention que `villager::block_pos`).
+                    let from = villager::block_pos(mob.position);
+                    if let Ok(mut world) = world_arc.lock() {
+                        villager::acquire_pois(state, from, &mut world.pois);
+                    }
+                }
+                self.mobs.push(mob);
+                spawned += 1;
+            }
+        }
+        self.rng = rng;
+        spawned
+    }
+
+    /// Instancie les entités et objets repères des structures générées
+    /// (`World::drain_pending_structure_entity_spawns` / `_item_spawns`) :
+    ///   · hutte des marais : `witch` + `cat` (`SwampHutPiece`) ;
+    ///   · manoir : `evoker` / `vindicator` (`WoodlandMansionPieces`) ;
+    ///   · cité de l'End : `shulker` + cadre contenant l'élytre
+    ///     (`EndCityPieces.handleDataMarker`) ;
+    ///   · monument océanique : `guardian` / `elder_guardian`.
+    ///
+    /// Les mobs de structure sont persistants (`setPersistenceRequired`) :
+    /// UUID Java pour les sauvegardes/export, ou UUID attribué par
+    /// `assign_java_uuids_to_new_mobs` dans un monde Java. La position est
+    /// déjà en coordonnées monde moteur (`y - min_y`). Déduplication au
+    /// rechargement : un mob de même type déjà présent au même endroit est
+    /// conservé. Retourne le nombre d'entités créées.
+    pub fn spawn_pending_structure_entities(&mut self) -> usize {
+        let world_arc = self.world.clone();
+        let (spawns, items, template_spawns) = match world_arc.lock() {
+            Ok(mut world) => (
+                world.drain_pending_structure_entity_spawns(),
+                world.drain_pending_structure_item_spawns(),
+                world.drain_pending_structure_template_spawns(),
+            ),
+            Err(_) => return 0,
+        };
+        if spawns.is_empty() && items.is_empty() && template_spawns.is_empty() {
+            return 0;
+        }
+        let mut rng = self.rng;
+        let mut spawned = 0usize;
+        let java_world = self.is_java_world();
+        // Mobs déjà présents avant ce tick (déduplication au rechargement : deux
+        // entités d'un même template peuvent partager la même position, ex.
+        // les deux allays de la cage du pillager outpost — elles doivent être
+        // créées toutes les deux dans le même lot).
+        let preexisting = self.mobs.len();
+        for ((x, y, z), kind_name) in spawns {
+            let Some(kind) = MobKind::from_name(kind_name) else {
+                continue;
+            };
+            let position = Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+            // Rechargement : les entités sauvegardées sont déjà restaurées.
+            if self.mobs.iter().any(|mob| {
+                !mob.is_dead()
+                    && mob.kind == kind
+                    && (mob.position - position).magnitude2() < 0.01
+            }) {
+                continue;
+            }
+            let mut mob = Mob::new(kind, position, &mut rng);
+            if !java_world {
+                mob.java_uuid = Some(crate::entity::new_java_uuid(&mut rng));
+            }
+            self.mobs.push(mob);
+            spawned += 1;
+        }
+        let elytra_id = crate::minecraft_data::item_id_by_name("elytra")
+            .and_then(|id| u16::try_from(id).ok());
+        for ((x, y, z), item) in items {
+            if item != "elytra" {
+                continue;
+            }
+            let Some(item_id) = elytra_id else {
+                continue;
+            };
+            // `EndCityPieces.handleDataMarker("Elytra")` : ItemFrame avec
+            // l'élytre (pas un item au sol).
+            let already = self.worlds.decorations.iter().any(|dec| {
+                matches!(
+                    dec,
+                    crate::entity::decoration::Decoration::Frame(frame)
+                        if frame.tile == [x, y, z]
+                            && frame.item.item
+                            && frame.item.id == item_id
+                )
+            });
+            if already {
+                continue;
+            }
+            let uuid = Some(crate::entity::new_java_uuid(&mut rng));
+            let mut frame = crate::entity::decoration::ItemFrame::new(
+                [x, y, z],
+                crate::world::chunk::Face::South,
+                false,
+                uuid,
+            );
+            frame.insert_item(ItemStack {
+                id: item_id,
+                count: 1,
+                item: true,
+                ..Default::default()
+            });
+            self.worlds
+                .decorations
+                .push(crate::entity::decoration::Decoration::Frame(frame));
+            spawned += 1;
+        }
+        // Entités de templates de structures (`StructureTemplate.placeEntities`) :
+        // villageois/animaux des villages, igloo, avant-poste, bastion ; et
+        // wagonnets de butin des mineshafts (`MinecartChest`). Position exacte
+        // et rotation déjà calculées côté worldgen (coordonnées monde moteur).
+        for record in template_spawns {
+            let position = Vector3::new(record.pos.0 as f32, record.pos.1 as f32, record.pos.2 as f32);
+            let entity_id = record.id.strip_prefix("minecraft:").unwrap_or(&record.id);
+            let raw = crate::world::block_entity::structure::gen_to_anvil(&record.nbt);
+            if entity_id == "chest_minecart" {
+                // Wagonnet de butin (`MineShaftCorridor.createChest` →
+                // `MinecartChest.setLootTable(ABANDONED_MINESHAFT, seed)`).
+                let loot_table = raw
+                    .get("LootTable")
+                    .and_then(Tag::as_str)
+                    .map(|s| s.strip_prefix("minecraft:").unwrap_or(s).to_string());
+                let loot_seed = raw.get("LootTableSeed").and_then(Tag::as_i64).unwrap_or(0);
+                // Déduplication au rechargement : un wagonnet déjà présent au
+                // même endroit n'est pas recréé.
+                let already = self.worlds.minecarts.iter().any(|cart| {
+                    cart.kind == crate::world::vehicle::MinecartKind::Chest
+                        && (cart.position - position).magnitude2() < 0.01
+                });
+                if already {
+                    continue;
+                }
+                let mut cart = crate::world::vehicle::Minecart::new(
+                    crate::world::vehicle::MinecartKind::Chest,
+                    position,
+                );
+                cart.loot_table = loot_table;
+                cart.loot_table_seed = loot_seed;
+                self.worlds.minecarts.push(cart);
+                spawned += 1;
+                continue;
+            }
+            if entity_id == "armor_stand" {
+                let already = self.worlds.armor_stands.iter().any(|stand| {
+                    (stand.position - position).magnitude2() < 0.01
+                });
+                if already {
+                    continue;
+                }
+                // UUID retiré par `placeEntities` : nouvelle entité → nouvel
+                // UUID (comme `Entity` Java), nécessaire à la persistance.
+                let uuid = if java_world {
+                    None
+                } else {
+                    Some(crate::entity::new_java_uuid(&mut rng))
+                };
+                let java_entity = crate::world::java::JavaEntity {
+                    id: format!("minecraft:{entity_id}"),
+                    pos: cgmath::Point3::new(position.x, position.y, position.z),
+                    health: raw
+                        .get("Health")
+                        .and_then(tag_f32_value)
+                        .map(|h| h.min(20.0)),
+                    item: None,
+                    item_meta: None,
+                    uuid,
+                    raw: raw.clone(),
+                };
+                if let Some(stand) =
+                    crate::world::java_entity::armor_stand_from_java(&java_entity)
+                {
+                    self.worlds.armor_stands.push(stand);
+                    spawned += 1;
+                }
+                continue;
+            }
+            let Some(kind) = MobKind::from_name(entity_id) else {
+                continue;
+            };
+            // Rechargement : entité déjà restaurée au même endroit.
+            if self.mobs[..preexisting].iter().any(|mob| {
+                !mob.is_dead()
+                    && mob.kind == kind
+                    && (mob.position - position).magnitude2() < 0.01
+            }) {
+                continue;
+            }
+            let mut mob = Mob::new(kind, position, &mut rng);
+            // Variantes/équipement/âge/état de reproduction du NBT du template
+            // (villageois, chat, cheval, mouton, piglins, zombie-villageois…).
+            crate::world::java_entity::apply_variant_nbt(&raw, &mut mob);
+            if let Some(health) = raw.get("Health").and_then(tag_f32_value) {
+                mob.health = health.min(mob.max_health()).max(0.0);
+            }
+            if let Some(motion) = raw.get("Motion").and_then(Tag::as_list) {
+                let axis = |i: usize| match motion.get(i) {
+                    Some(Tag::Double(v)) => Some(*v as f32),
+                    Some(Tag::Float(v)) => Some(*v),
+                    _ => None,
+                };
+                if let (Some(x), Some(y), Some(z)) = (axis(0), axis(1), axis(2)) {
+                    mob.velocity = Vector3::new(x, y, z);
+                }
+            }
+            if let Some(on_ground) = raw.get("OnGround").and_then(Tag::as_i8) {
+                mob.on_ground = on_ground != 0;
+            }
+            // Java stocke le yaw monde ; le moteur ajoute +90 à l'affichage
+            // (`JavaEntity` : `java_yaw_to_engine`).
+            let yaw = crate::world::java_entity::java_yaw_to_engine(record.yaw);
+            mob.yaw = yaw;
+            mob.prev_yaw = yaw;
+            mob.head_yaw = yaw;
+            mob.prev_head_yaw = yaw;
+            mob.head_pitch = record.pitch;
+            mob.prev_head_pitch = record.pitch;
+            // Villageois : état complet (`VillagerData` type/profession/niveau,
+            // Xp, offres, potins) ; la profession `minecraft:none` retombe sur
+            // `farmer` (limitation `Profession` moteur, documentée).
+            if kind == MobKind::Villager {
+                let state = villager::state_from_java(&raw, position, &mut rng);
+                mob.villager = Some(state);
+            }
+            if !java_world {
+                mob.java_uuid = Some(crate::entity::new_java_uuid(&mut rng));
+            }
+            // POI du village : le villageois de template réserve lit/établi/
+            // cloche comme les villageois d'`App::spawn_pending_village_villagers`.
+            if let Some(state) = mob.villager.as_mut() {
+                let from = villager::block_pos(position);
+                if let Ok(mut world) = world_arc.lock() {
+                    villager::acquire_pois(state, from, &mut world.pois);
+                }
+            }
+            self.mobs.push(mob);
+            spawned += 1;
+        }
+        self.rng = rng;
+        spawned
+    }
+
+    /// Libère les tickets POI de tous les villageois (déchargement d'un
+    /// village, conversion, arrêt propre). Retourne le nombre de tickets
+    /// libérés. Les villageois restent dans `self.mobs`.
+    pub fn release_villager_pois(&mut self, pois: &mut PoiManager) -> usize {
+        self.mobs
+            .iter_mut()
+            .filter_map(|mob| mob.villager.as_mut())
+            .map(|state| villager::release_pois(state, pois))
+            .sum()
+    }
+
+    /// Instancie les entités sauvegardées d'un monde Java (M2) : mobs connus
+    /// (`MobKind::from_name`), items au sol (avec `ItemMeta`), entités
+    /// `Villager`/boss, bateaux et wagonnets (inventaire Java conservé). Le
+    /// bouchon de pêche et les entités inconnues ne sont pas simulés : leur
+    /// NBT brut est enregistré pour être réémis à l'identique à l'export
+    /// (aucun doublon, aucun retrait).
+    pub fn spawn_java_entities(&mut self, entities: &[crate::world::java::JavaEntity]) {
+        let mobs_before = self.mobs.len();
+        let items_before = self.items.len();
+        for entity in entities {
+            if entity.id == "minecraft:item" {
+                let Some((name, count)) = &entity.item else {
+                    continue;
+                };
+                // Anvil préfixe les ids (`minecraft:azalea`) ; le registre
+                // Prismarine attend le nom sans namespace.
+                let lookup = name.strip_prefix("minecraft:").unwrap_or(name);
+                let Some(item_id) = crate::minecraft_data::item_id_by_name(lookup)
+                    .and_then(|id| u16::try_from(id).ok())
+                else {
+                    // Item inconnu du registre : on préserve son NBT brut
+                    // plutôt que de le retirer du monde à l'export.
+                    if let Some(uuid) = entity.uuid {
+                        self.java_entity_raw
+                            .entry(uuid)
+                            .or_insert_with(|| entity.raw.clone());
+                    }
+                    continue;
+                };
+                let block_id = crate::minecraft_data::id_by_name(lookup).unwrap_or(0);
+                let mut item =
+                    ItemEntity::spawn_item(item_id, block_id, *count, 0, 0, 0, &mut self.rng);
+                item.position = Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
+                item.prev_position = item.position;
+                item.velocity = raw_f64s(entity.raw.get("Motion"))
+                    .map(|m| Vector3::new(m[0] as f32, m[1] as f32, m[2] as f32))
+                    .unwrap_or_else(|| Vector3::new(0.0, 0.0, 0.0));
+                item.age = entity
+                    .raw
+                    .get("Age")
+                    .and_then(|t| t.as_i16())
+                    .map(i32::from)
+                    .unwrap_or(0);
+                item.pickup_delay = entity
+                    .raw
+                    .get("PickupDelay")
+                    .and_then(|t| t.as_i16())
+                    .map(i32::from)
+                    .unwrap_or(10);
+                item.on_ground = entity
+                    .raw
+                    .get("OnGround")
+                    .and_then(|t| t.as_i8())
+                    .map(|v| v != 0)
+                    .unwrap_or(true);
+                item.java_uuid = entity.uuid;
+                // Métadonnées typées (`ItemMeta`) : enchantements/nom/dégâts/
+                // trim, le NBT brut reste la source de vérité pour l'export.
+                item.meta = entity.item_meta.clone();
+                // Conserve le compound d'entité d'origine (champs inconnus de
+                // l'`ItemStack` inclus) pour un export lossless.
+                if let Some(uuid) = entity.uuid {
+                    self.java_entity_raw
+                        .entry(uuid)
+                        .or_insert_with(|| entity.raw.clone());
+                }
+                self.items.push(item);
+            } else if let Some(decoration) =
+                crate::world::java_entity::decoration_from_java(entity)
+            {
+                if let Some(uuid) = entity.uuid {
+                    self.java_entity_raw
+                        .entry(uuid)
+                        .or_insert_with(|| entity.raw.clone());
+                }
+                self.worlds.decorations.push(decoration);
+            } else if let Some(stand) =
+                crate::world::java_entity::armor_stand_from_java(entity)
+            {
+                if let Some(uuid) = entity.uuid {
+                    self.java_entity_raw
+                        .entry(uuid)
+                        .or_insert_with(|| entity.raw.clone());
+                }
+                self.worlds.armor_stands.push(stand);
+            } else if let Some(kind) = MobKind::from_name(&entity.id) {
+                let mut mob = Mob::new(
+                    kind,
+                    Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z),
+                    &mut self.rng,
+                );
+                // Variantes/équipement Java (chat, cheval, armure, main…).
+                crate::world::java_entity::apply_variant_nbt(&entity.raw, &mut mob);
+                // Timers d'IA persistants (`AngerTime`, `Fuse`/`ignited`).
+                mob.apply_goal_nbt(&entity.raw);
+                // Laisse (`Leash` : UUID joueur ou X/Y/Z du nœud).
+                mob.apply_leash_nbt(&entity.raw);
+                if let Some(health) = entity.health {
+                    mob.health = health;
+                }
+                // Java stocke le yaw monde ; le moteur ajoute +90 à l'affichage.
+                if let Some(rot) = raw_f32s(entity.raw.get("Rotation")) {
+                    mob.yaw = rot[0] + 90.0;
+                    mob.head_yaw = mob.yaw;
+                    mob.head_pitch = rot[1];
+                }
+                if let Some(motion) = raw_f64s(entity.raw.get("Motion")) {
+                    mob.velocity =
+                        Vector3::new(motion[0] as f32, motion[1] as f32, motion[2] as f32);
+                }
+                if let Some(on_ground) = entity.raw.get("OnGround").and_then(|t| t.as_i8()) {
+                    mob.on_ground = on_ground != 0;
+                }
+                if let Some(age) = entity.raw.get("Age").and_then(|t| t.as_i16()) {
+                    if age < 0 {
+                        mob.baby = true;
+                        mob.baby_age = (-age as i32).max(1);
+                    } else {
+                        mob.baby = false;
+                        mob.baby_age = 0;
+                        mob.breed_cooldown = age as i32;
+                    }
+                }
+                if let Some(in_love) = entity.raw.get("InLove").and_then(|t| t.as_i16()) {
+                    mob.in_love = in_love as i32;
+                }
+                if let Some(size) = entity.raw.get("Size").and_then(|t| t.as_i32()) {
+                    mob.size = size.clamp(1, 127);
+                }
+                // Villageois importé : métier/niveau/XP lus depuis
+                // `VillagerData` (les offres sont régénérées, le NBT brut
+                // reste intact pour l'export).
+                if kind == MobKind::Villager {
+                    let mut state = villager::state_from_java(
+                        &entity.raw,
+                        mob.position,
+                        &mut self.rng,
+                    );
+                    // Joueur Java importé : ses potins sont rangés sous son
+                    // UUID réel (`Villager.getPlayerReputation`).
+                    if let Some(uuid) = self.java_player_source.as_ref().and_then(|p| p.uuid) {
+                        state.set_player_uuid(uuid);
+                    }
+                    mob.villager = Some(state);
+                }
+                mob.java_uuid = entity.uuid;
+                self.mobs.push(mob);
+            } else if let Some(boat) = crate::world::java_entity::boat_from_java(entity) {
+                // Bateau (simple ou à coffre) : état runtime pour la physique,
+                // la montée et l'inventaire ; le NBT brut reste suivi pour
+                // l'export (`boat_entity_nbt` y réécrit l'inventaire).
+                if let Some(uuid) = entity.uuid {
+                    self.java_entity_raw
+                        .entry(uuid)
+                        .or_insert_with(|| entity.raw.clone());
+                }
+                self.worlds.boats.push(boat);
+            } else if let Some(cart) =
+                crate::world::java_entity::minecart_from_java(entity)
+            {
+                // Wagonnet : même traitement (inventaire coffre/entonnoir/four).
+                if let Some(uuid) = entity.uuid {
+                    self.java_entity_raw
+                        .entry(uuid)
+                        .or_insert_with(|| entity.raw.clone());
+                }
+                self.worlds.minecarts.push(cart);
+            } else {
+                // Entité non simulée mais persistante (bouchon de pêche,
+                // entité de mod) : on conserve son NBT brut pour que l'export
+                // la réémette à l'identique. Aucun état runtime n'est créé,
+                // donc aucune duplication.
+                if let Some(uuid) = entity.uuid {
+                    self.java_entity_raw
+                        .entry(uuid)
+                        .or_insert_with(|| entity.raw.clone());
+                }
+            }
+        }
+        eprintln!(
+            "[JAVA] entités instanciées : {} mobs, {} items",
+            self.mobs.len() - mobs_before,
+            self.items.len() - items_before
+        );
+    }
+
+    /// Le monde courant est-il un monde Java 1.20.1 importé ? Sert à décider si
+    /// les nouveaux mobs doivent recevoir un UUID Java.
+    pub fn is_java_world(&self) -> bool {
+        let Some(dir) = self.world_dir.as_deref() else {
+            return false;
+        };
+        self.world_saves
+            .iter()
+            .any(|s| s.dir.as_str() == dir && s.is_java())
+            || crate::saves::is_java_world(dir)
+    }
+
+    /// Attribue un UUID Java + un template NBT aux mobs **natifs** apparus
+    /// pendant une partie Java (`/summon`, reproduction, œufs), pour qu'ils
+    /// soient exportés (`new_mob_nbt`). Sans effet dans un monde natif : un UUID
+    /// Java protégerait le mob du déséspawn (`spawn::despawn_far`) et de la
+    /// purge `doMobSpawning=false`.
+    pub fn assign_java_uuids_to_new_mobs(&mut self) {
+        if !self.is_java_world() {
+            return;
+        }
+        let mut rng = self.rng;
+        let mut created: Vec<([i32; 4], Tag)> = Vec::new();
+        for mob in &mut self.mobs {
+            if mob.java_uuid.is_some() {
+                continue;
+            }
+            let uuid = crate::world::java_entity::new_mob_uuid(&mut rng);
+            mob.java_uuid = Some(uuid);
+            let mut nbt = crate::world::java_entity::new_mob_nbt(uuid, mob);
+            // Timers d'IA Vanilla (`AngerTime`, `Fuse`/`ignited`) : conservés
+            // dans le template pour un export Java fidèle.
+            mob.write_goal_nbt(&mut nbt);
+            created.push((uuid, nbt));
+        }
+        self.rng = rng;
+        for (uuid, nbt) in created {
+            self.java_entity_raw.insert(uuid, nbt);
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Intégration gameplay : boss, raids, véhicules, pêche
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Tous ces systèmes sont avancés par [`App::update_mobs`] (un pas = 20 Hz,
+// `app/frame.rs` n'appelle que ce point d'entrée). Les modules `entity::boss`,
+// `world::raid`, `world::vehicle` et `world::fishing` restent purs : ils ne
+// voient ni `World`, ni `App`, ni le rendu. Ce bloc est la seule couche de
+// câblage, et n'ajoute aucun élément d'interface.
+
+/// Rayon (blocs) dans lequel un villageois persisté empêche la re-création de
+/// la population worldgen d'un village au rechargement.
+const VILLAGE_RESTORE_RADIUS: f32 = 32.0;
+
+/// Identifiant du joueur local dans `Raid.heroesOfTheVillage` : moteur solo,
+/// un seul joueur peut être crédité (`Raider.die` → `addHeroOfTheVillage`).
+const LOCAL_PLAYER_HERO_ID: u64 = 0;
+
+impl App {
+    /// PV des boss actifs, pour un futur HUD (`BossBar`).
+    pub fn boss_health_bars(&self) -> Vec<(String, f32, f32)> {
+        let player_pos = self
+            .player
+            .as_ref()
+            .map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let fight = self.worlds.end_fight.as_ref();
+        let mut bars: Vec<(String, f32, f32)> = Vec::new();
+        for runtime in &self.worlds.bosses {
+            match &runtime.boss {
+                Boss::Dragon(_) => {
+                    // `EndDragonFight.dragonEvent` (`ServerBossEvent`) :
+                    // visible tant que `!dragonKilled`, joueur dans les 192
+                    // blocs de `(origin.x, 128 + origin.y, origin.z)`.
+                    // (Couleur rose, musique et brouillard de monde : le HUD
+                    // `draw_boss_bars` n'expose pas encore ces champs.)
+                    if let Some(fight) = fight {
+                        if fight.dragon_killed {
+                            continue;
+                        }
+                    }
+                    let Some(pos) = player_pos else {
+                        continue;
+                    };
+                    let origin = fight.map(|f| f.origin).unwrap_or([0, 0, 0]);
+                    let center = Vector3::new(
+                        origin[0] as f32,
+                        (origin[1] + DRAGON_SPAWN_Y) as f32,
+                        origin[2] as f32,
+                    );
+                    if (pos - center).magnitude2() > 192.0 * 192.0 {
+                        continue;
+                    }
+                    bars.push((
+                        "Ender Dragon".to_string(),
+                        runtime.boss.health(),
+                        runtime.boss.max_health(),
+                    ));
+                }
+                Boss::Wither(_) => {
+                    bars.push((
+                        "Wither".to_string(),
+                        runtime.boss.health(),
+                        runtime.boss.max_health(),
+                    ));
+                }
+            }
+        }
+        // `Raid.raidEvent` (`ServerBossEvent`, rouge / NOTCHED_10) : la barre
+        // de raid est exposée comme une barre de boss à 100 points.
+        for raid in self.worlds.raids.active() {
+            let bar = raid.boss_bar();
+            if bar.visible {
+                bars.push((bar.name, bar.progress * 100.0, 100.0));
+            }
+        }
+        bars
+    }
+
+    /// Attache un boss runtime aux mobs `EnderDragon`/`Wither` qui n'en ont
+    /// pas encore, puis avance chaque boss d'un tick.
+    ///
+    /// Le `Mob` reste la représentation rendue : sa position et ses PV sont
+    /// synchronisés depuis le modèle de boss. Un dragon/wither invoqué via
+    /// `/summon` est donc automatiquement piloté, sans seconde entité.
+    pub fn tick_bosses(&mut self) {
+        let mut rng = self.rng;
+
+        // 0) Combat de l'End (`EndDragonFight`) : créé à la première visite,
+        // puis tické comme `ServerLevel.tick` (cristaux, respawn, portail).
+        let dimension = self
+            .world
+            .lock()
+            .ok()
+            .map(|world| world.dimension)
+            .unwrap_or(crate::world::gen::dimension::Dimension::Overworld);
+        let is_end = dimension == crate::world::gen::dimension::Dimension::End;
+        if is_end && self.worlds.end_fight.is_none() {
+            let has_dragon = self
+                .mobs
+                .iter()
+                .any(|mob| mob.kind == MobKind::EnderDragon && !mob.is_dead());
+            let fight_result = self.world.lock().ok().map(|world| {
+                let seed = world.generator.seed();
+                let origin_y = crate::world::gen::with_world_gen_dim(
+                    seed,
+                    crate::world::gen::dimension::Dimension::End,
+                    |generator| generator.end_podium_y(),
+                )
+                .unwrap_or(64);
+                let portal_location = [0, origin_y, 0];
+                let spikes = crate::world::gen::chunk_gen::end_spikes(seed)
+                    .into_iter()
+                    .map(|spike| {
+                        FightSpike::new(
+                            spike.center_x,
+                            spike.center_z,
+                            spike.height,
+                            spike.radius,
+                            spike.guarded,
+                        )
+                    })
+                    .collect();
+                // `scanState` : `hasActiveExitPortal()` + indices de mise à
+                // mort antérieure. Le générateur Rust pose le podium **actif**
+                // dès la génération (`chunk_gen::place_end_exit_podium`, écart
+                // documenté) alors que Vanilla le crée inactif ; un podium
+                // actif sans œuf ni passerelle est donc traité comme neuf puis
+                // normalisé inactif (`spawnExitPortal(false)`).
+                let egg_id = crate::minecraft_data::id_by_name("dragon_egg").unwrap_or(0);
+                let has_egg = crate::world::block::block_of_state(
+                    world.get_state_world(0, origin_y + crate::entity::boss::DRAGON_EGG_HEIGHT, 0),
+                ) == egg_id;
+                let gateway_id = crate::world::block::portal::end_gateway_block_id();
+                let has_gateway = (0..crate::entity::boss::GATEWAY_COUNT as i32).any(|i| {
+                    let angle = 2.0
+                        * (-std::f64::consts::PI
+                            + 0.157_079_632_679_489_66 * i as f64);
+                    let x = (crate::entity::boss::GATEWAY_DISTANCE * angle.cos()).floor() as i32;
+                    let z = (crate::entity::boss::GATEWAY_DISTANCE * angle.sin()).floor() as i32;
+                    crate::world::block::block_of_state(world.get_state_world(x, 75, z))
+                        == gateway_id
+                });
+                let active_portal =
+                    end_fight_has_active_exit_portal(&world, portal_location);
+                let has_active_exit_portal = active_portal && (has_egg || has_gateway);
+                let mut fight = DragonFight::new(seed, [0, 0, 0], portal_location, spikes);
+                let mut events = fight.scan_state(has_active_exit_portal, has_dragon);
+                if active_portal && !has_active_exit_portal {
+                    events.insert(0, FightEvent::SpawnExitPortal { active: false });
+                }
+                (fight, events)
+            });
+            if let Some((fight, events)) = fight_result {
+                self.worlds.end_fight = Some(fight);
+                self.apply_fight_events(events);
+            }
+        }
+        if is_end {
+            let events = self
+                .worlds
+                .end_fight
+                .as_mut()
+                .map(DragonFight::tick)
+                .unwrap_or_default();
+            self.apply_fight_events(events);
+            // `EndCrystal.tick` : si le combat existe et que le bloc du cristal
+            // est de l'air, `setBlockAndUpdate(blockpos, BaseFireBlock.getState)`.
+            let crystal_positions: Vec<[i32; 3]> = self
+                .worlds
+                .end_fight
+                .as_ref()
+                .map(|fight| {
+                    fight
+                        .crystals
+                        .iter()
+                        .filter(|c| c.alive)
+                        .map(|c| c.block_position())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !crystal_positions.is_empty() {
+                if let Ok(mut world) = self.world.lock() {
+                    for pos in crystal_positions {
+                        if crate::world::block::is_air_state(
+                            world.get_state_world(pos[0], pos[1], pos[2]),
+                        ) {
+                            crate::world::block::place_fire_at(
+                                &mut world,
+                                (pos[0], pos[1], pos[2]),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Cristaux vivants fournis au modèle du dragon (`checkCrystals`).
+        let fight_crystals = if is_end {
+            self.worlds
+                .end_fight
+                .as_ref()
+                .map(DragonFight::active_crystals)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // `EndDragonFight.getCrystalsAlive()` (cristaux des piliers seulement)
+        // pour `DragonHoldingPatternPhase.findNewTarget`.
+        let fight_crystals_alive = if is_end {
+            self.worlds
+                .end_fight
+                .as_ref()
+                .map(|fight| fight.crystals_alive)
+        } else {
+            None
+        };
+
+        // 1) Attache les nouveaux boss (ids stables dans `Mob::boss_id`).
+        let mut next_id = self.worlds.next_boss_id;
+        let mut new_bosses: Vec<BossRuntime> = Vec::new();
+        let fight_previously_killed = self
+            .worlds
+            .end_fight
+            .as_ref()
+            .map(DragonFight::has_previously_killed_dragon)
+            .unwrap_or(false);
+        for mob in self.mobs.iter_mut() {
+            if mob.boss_id.is_some() || !is_boss_kind(mob.kind) {
+                continue;
+            }
+            let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) + 1;
+            let boss = match mob.kind {
+                MobKind::EnderDragon => Boss::Dragon(EnderDragon::new(mob.position, seed)),
+                MobKind::Wither => Boss::Wither(Wither::new(mob.position, seed)),
+                _ => continue,
+            };
+            // La santé déjà entamée du mob (import Java) sert de point de départ.
+            let boss = match boss {
+                Boss::Dragon(mut d) => {
+                    d.set_health(mob.health);
+                    if is_end && fight_previously_killed {
+                        d.set_xp_reward(DRAGON_RESPAWN_XP);
+                    } else if !is_end {
+                        // `tickDeath` : `i = 500` si `dragonFight == null`.
+                        d.set_xp_reward(DRAGON_RESPAWN_XP);
+                    } else {
+                        d.set_xp_reward(crate::entity::boss::DRAGON_FIRST_KILL_XP);
+                    }
+                    if is_end {
+                        if let Some(fight) = self.worlds.end_fight.as_mut() {
+                            let uuid = fight
+                                .get_dragon_uuid()
+                                .or(mob.java_uuid)
+                                .unwrap_or_else(|| crate::entity::new_java_uuid(&mut rng));
+                            mob.java_uuid = Some(uuid);
+                            fight.set_dragon_uuid(Some(uuid));
+                            fight.ticks_since_dragon_seen = 0;
+                        }
+                    }
+                    Boss::Dragon(d)
+                }
+                Boss::Wither(mut w) => {
+                    w.set_health(mob.health);
+                    Boss::Wither(w)
+                }
+            };
+            let id = next_id;
+            next_id = next_id.wrapping_add(1);
+            mob.boss_id = Some(id);
+            new_bosses.push(BossRuntime {
+                id,
+                last_phase: boss.phase(),
+                boss,
+            });
+        }
+        self.worlds.next_boss_id = next_id;
+        self.worlds.bosses.extend(new_bosses);
+        self.rng = rng;
+
+        // 2) Tick des boss, avec la cible joueur (si à portée/visible).
+        let player_pos = self
+            .player
+            .map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let targetable = self.game_mode.targetable();
+        let invulnerable = self.game_mode.is_invulnerable();
+        let mut runtimes = std::mem::take(&mut self.worlds.bosses);
+        let mut projectiles = std::mem::take(&mut self.worlds.boss_projectiles);
+        let mut sounds: Vec<(BossSound, Vector3<f32>)> = Vec::new();
+        let mut xp_drops: Vec<(i32, Vector3<f32>)> = Vec::new();
+        let mut item_drops: Vec<(BossItem, Vector3<f32>)> = Vec::new();
+        let mut explosions: Vec<(Vector3<f32>, f32)> = Vec::new();
+        let mut newly_dead: Vec<u32> = Vec::new();
+        let mut fight_death_events: Vec<FightEvent> = Vec::new();
+        let mut max_projectiles = 64;
+        let mob_loot = self.game_rules.get("doMobLoot") != 0;
+        let mob_griefing = self.game_rules.get("mobGriefing") != 0;
+
+        for runtime in runtimes.iter_mut() {
+            let mob_index = self
+                .mobs
+                .iter()
+                .position(|mob| mob.boss_id == Some(runtime.id));
+            let Some(index) = mob_index else {
+                // Le mob a été retiré (purge, désépawn, mort) : le runtime suit.
+                newly_dead.push(runtime.id);
+                continue;
+            };
+
+            // PV du mob → modèle (les coups reçus via `attack_mob`/projectiles
+            // passent par `Mob::health`). Le modèle reste la référence.
+            {
+                let mob_health = self.mobs[index].health;
+                if mob_health < runtime.boss.health() {
+                    runtime.boss.apply_host_health(mob_health);
+                }
+            }
+
+            let boss_pos = self.mobs[index].position;
+            let mob_uuid = self.mobs[index].java_uuid;
+            let is_dragon = matches!(runtime.boss, Boss::Dragon(_));
+            let target = match player_pos {
+                Some(pos) if targetable && (pos - boss_pos).magnitude2() <= 128.0 * 128.0 => {
+                    Some(BossTarget::new(pos))
+                }
+                _ => None,
+            };
+            let ctx = BossContext {
+                target,
+                crystals: &fight_crystals,
+                arena_crystals: fight_crystals_alive,
+            };
+            let events = runtime.boss.tick(&ctx);
+            runtime.last_phase = runtime.boss.phase();
+
+            if is_dragon && is_end {
+                // `EndDragonFight.updateDragon` : remet `ticksSinceDragonSeen`
+                // à 0 quand le dragon tické est celui du combat (UUID égal).
+                if let Some(fight) = self.worlds.end_fight.as_mut() {
+                    if mob_uuid.is_some() && fight.get_dragon_uuid() == mob_uuid {
+                        fight.ticks_since_dragon_seen = 0;
+                    }
+                }
+            }
+
+            // `EnderDragon.checkWalls` (tête, cou, corps) : casse les blocs
+            // non `dragon_immune` si `mobGriefing`, sinon marque `inWall`.
+            if let Boss::Dragon(dragon) = &mut runtime.boss {
+                if let Ok(mut world) = self.world.lock() {
+                    let boxes = [
+                        dragon.part_aabb(DragonPart::Head),
+                        dragon.part_aabb(DragonPart::Neck),
+                        dragon.part_aabb(DragonPart::Body),
+                    ];
+                    let mut blocked = false;
+                    for aabb in &boxes {
+                        let (flag, flag1) =
+                            dragon_check_walls(&mut world, aabb, mob_griefing, &mut rng);
+                        blocked |= flag;
+                        // `levelEvent(2008, pos)` : particule `EXPLOSION`
+                        // cliente uniquement (pas de bus de level events ici).
+                        let _ = flag1;
+                    }
+                    dragon.set_in_wall(blocked);
+                }
+            }
+
+            for event in events {
+                self.worlds.boss_events.push(event);
+                match event {
+                    BossEvent::PhaseChanged { .. } | BossEvent::Heal { .. } => {}
+                    BossEvent::Experience { amount } => {
+                        // `EnderDragon.tickDeath` : orbes fractionnés
+                        // (`floor(i × 0.08)` puis `floor(i × 0.2)`), sous
+                        // `doMobLoot` comme dans `tickDeath`.
+                        if mob_loot && amount > 0 {
+                            xp_drops.push((amount, boss_pos));
+                        }
+                    }
+                    BossEvent::Sound { sound, position } => sounds.push((sound, position)),
+                    BossEvent::SpawnProjectile {
+                        projectile,
+                        origin,
+                        direction,
+                    } => {
+                        if projectiles.len() < max_projectiles {
+                            projectiles.push(BossProjectileRuntime {
+                                kind: projectile,
+                                position: origin,
+                                prev_position: origin,
+                                direction,
+                                life: 100,
+                            });
+                        }
+                    }
+                    BossEvent::Explosion { position, power } => {
+                        explosions.push((position, power));
+                    }
+                    BossEvent::BreathAttack { origin, direction } => {
+                        // `DragonSittingFlamingPhase.doServerTick` (l.75-98) : le
+                        // nuage naît 2,5 blocs devant la tête, à la surface du
+                        // sol trouvée en descendant depuis `head.getY(0.5)`.
+                        let mut xz = Vector3::new(direction.x, 0.0, direction.z);
+                        if xz.magnitude2() > 1e-6 {
+                            xz = xz.normalize();
+                        }
+                        let x = origin.x + xz.x * 5.0 / 2.0;
+                        let z = origin.z + xz.z * 5.0 / 2.0;
+                        let start_y = origin.y + 0.5;
+                        let mut y = start_y;
+                        if let Ok(world) = self.world.lock() {
+                            let bx = x.floor() as i32;
+                            let bz = z.floor() as i32;
+                            while y >= 0.0 && world.get_block_world(bx, y.floor() as i32, bz) == 0
+                            {
+                                y -= 1.0;
+                            }
+                            if y < 0.0 {
+                                y = start_y;
+                            }
+                        }
+                        let cloud_pos =
+                            Vector3::new(x, y.floor() + 1.0, z);
+                        let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) + 1;
+                        crate::entity::boss::push_area_effect_cloud(
+                            crate::entity::boss::dragon_breath_cloud(cloud_pos, seed),
+                        );
+                    }
+                    BossEvent::CollisionDamage {
+                        target,
+                        amount,
+                        knockback: _,
+                    } => {
+                        if targetable && !invulnerable {
+                            let d = (target - player_pos.unwrap_or(target)).magnitude2();
+                            if d <= 4.0 {
+                                self.player_health.apply_damage(amount);
+                            }
+                        }
+                    }
+                    BossEvent::DropItem { item, position } => {
+                        // Dans l'End, l'œuf est posé **en bloc** par le combat
+                        // (`setDragonKilled` → `PlaceDragonEgg`), pas en item.
+                        // L'étoile du Nether (`WitherBoss.dropCustomDeathLoot`)
+                        // est soumise à `doMobLoot` ; l'œuf du dragon
+                        // (`EndDragonFight.setDragonKilled`) ne l'est pas.
+                        if !(is_dragon && is_end && item == BossItem::DragonEgg)
+                            && (item == BossItem::DragonEgg || mob_loot)
+                        {
+                            item_drops.push((item, position));
+                        }
+                    }
+                    BossEvent::Die { xp } => {
+                        // `EnderDragon.tickDeath` et `LivingEntity.dropExperience`
+                        // conditionnent l'XP à `doMobLoot` ; la fin du combat
+                        // (portail, œuf, passerelles) reste indépendante.
+                        if mob_loot {
+                            xp_drops.push((xp, boss_pos));
+                        }
+                        if is_dragon && is_end {
+                            if let Some(fight) = self.worlds.end_fight.as_mut() {
+                                fight_death_events.extend(fight.set_dragon_killed());
+                            }
+                        }
+                        newly_dead.push(runtime.id);
+                    }
+                }
+            }
+
+            // Modèle → mob rendu (position, vitesse, PV).
+            if let Some(mob) = self.mobs.iter_mut().find(|m| m.boss_id == Some(runtime.id)) {
+                mob.position = runtime.boss.position();
+                mob.velocity = runtime.boss.velocity();
+                if runtime.boss.is_dead() {
+                    mob.health = 0.0;
+                    // Le boss porte sa propre animation de mort (`runtime`) :
+                    // le cadavre-mob est retiré au même tick qu'avant, sans
+                    // passer par les 20 ticks de `deathTime` (`tick_bosses`
+                    // ne ticke pas `Mob::tick_ctx`).
+                    mob.death_time = crate::entity::mob::DEATH_TICKS;
+                } else if runtime.boss.health() <= 0.0 {
+                    // Animation de mort du modèle (200 ticks) : le mob ne doit
+                    // pas être retiré par la boucle de mort avant `Die`, sinon
+                    // l'XP/le butin de l'événement seraient perdus.
+                    mob.health = 0.01;
+                } else {
+                    mob.health = runtime.boss.health();
+                }
+            }
+        }
+
+        // 2 bis) Combat de l'End : portail de sortie, œuf, passerelle.
+        if !fight_death_events.is_empty() {
+            self.apply_fight_events(fight_death_events);
+        }
+
+        // 3) Consommation : sons, explosions (dégâts de zone), XP, butin.
+        for (sound, position) in sounds {
+            if let Some(a) = &mut self.audio {
+                a.play_at(
+                    boss_sound_event(sound),
+                    [position.x, position.y, position.z],
+                );
+            }
+        }
+        for (position, power) in explosions {
+            if targetable && !invulnerable {
+                if let Some(pos) = player_pos {
+                    let d = (pos - position).magnitude2();
+                    let radius = (power * 2.0).max(1.0);
+                    if d <= radius * radius {
+                        self.player_health.apply_damage(power);
+                    }
+                }
+            }
+        }
+        let mut rng = self.rng;
+        for (xp, _position) in xp_drops {
+            if xp > 0 {
+                self.worlds.experience.add_points(xp);
+            }
+        }
+        for (item, position) in item_drops {
+            // Butin hors table (`dropCustomDeathLoot`) : étoile du Nether du
+            // Wither, œuf du dragon. L'œuf est un bloc posable/ramassable
+            // (Vanilla le pose sur le portail de sortie ; ici il tombe en item).
+            let (name, block_id) = match item {
+                BossItem::NetherStar => ("nether_star", 0),
+                BossItem::DragonEgg => ("dragon_egg", drops::render_block("dragon_egg")),
+            };
+            if let Some(id) =
+                crate::minecraft_data::item_id_by_name(name).and_then(|i| u16::try_from(i).ok())
+            {
+                let entity = ItemEntity::spawn_item(
+                    id,
+                    block_id,
+                    1,
+                    position.x.floor() as i32,
+                    position.y.floor() as i32,
+                    position.z.floor() as i32,
+                    &mut rng,
+                );
+                self.items.push(entity);
+            }
+        }
+        self.rng = rng;
+
+        // 4) Retire les runtimes terminés et détache les mobs morts.
+        for id in &newly_dead {
+            if let Some(mob) = self.mobs.iter_mut().find(|m| m.boss_id == Some(*id)) {
+                mob.health = 0.0;
+            }
+        }
+        runtimes.retain(|runtime| !runtime.boss.is_dead() && !newly_dead.contains(&runtime.id));
+        if self.worlds.boss_events.len() > 128 {
+            let drain = self.worlds.boss_events.len() - 128;
+            self.worlds.boss_events.drain(0..drain);
+        }
+        self.worlds.bosses = runtimes;
+
+        // 5) Projectiles de boss : ligne droite, impacts joueur, expiration.
+        projectiles.retain_mut(|p| {
+            p.prev_position = p.position;
+            p.life -= 1;
+            if p.life <= 0 {
+                return false;
+            }
+            p.position += p.direction * boss_projectile_speed(p.kind);
+            // `AbstractHurtingProjectile.onHit` sur un bloc : la boule de feu
+            // du dragon crée son nuage à la position d'impact (elle n'a pas de
+            // dégâts propres). Les crânes du Wither gardent leur comportement
+            // historique (pas de destruction de bloc).
+            if p.kind == BossProjectile::DragonFireball
+                && self.world.lock().ok().is_some_and(|world| {
+                    world.get_block_world(
+                        p.position.x.floor() as i32,
+                        p.position.y.floor() as i32,
+                        p.position.z.floor() as i32,
+                    ) != 0
+                })
+            {
+                let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) + 1;
+                crate::entity::boss::push_area_effect_cloud(
+                    crate::entity::boss::dragon_fireball_cloud(p.position, seed),
+                );
+                return false;
+            }
+            if let Some(pos) = player_pos {
+                let hit = (pos + Vector3::new(0.0, 1.0, 0.0)) - p.position;
+                if hit.magnitude2() <= 1.5 * 1.5 {
+                    // `DragonFireball.onHit` : aucun dégât direct, un
+                    // `AreaEffectCloud` (rayon 3, 600 ticks, HARM II) naît à
+                    // la position de la cible vivante la plus proche
+                    // (distance² < 16) — ici le joueur touché.
+                    if p.kind == BossProjectile::DragonFireball {
+                        let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) + 1;
+                        crate::entity::boss::push_area_effect_cloud(
+                            crate::entity::boss::dragon_fireball_cloud(pos, seed),
+                        );
+                        return false;
+                    }
+                    if targetable && !invulnerable {
+                        self.player_health.apply_damage(p.kind.damage());
+                        let ticks = p.kind.wither_ticks();
+                        // `WitherSkull.onHitEntity` : Wither II 10 s en normal,
+                        // 40 s en hard, aucun effet en easy/peaceful.
+                        if ticks > 0 && self.worlds.difficulty >= 2 {
+                            let duration = if self.worlds.difficulty >= 3 {
+                                WITHER_DECAY_HARD_TICKS
+                            } else {
+                                ticks
+                            };
+                            self.worlds
+                                .effects
+                                .add(crate::entity::effect::ActiveEffect {
+                                    id: "minecraft:wither".to_string(),
+                                    amplifier: WITHER_DECAY_AMPLIFIER,
+                                    duration,
+                                    ambient: false,
+                                    show_particles: true,
+                                    show_icon: true,
+                                });
+                        }
+                    }
+                    return false;
+                }
+            }
+            true
+        });
+        self.worlds.boss_projectiles = projectiles;
+
+        // 6) Nuages d'effet (`AreaEffectCloud.tick`) : joueur (id 0) et mobs
+        // (id = index + 1). Les effets instantanés suivent
+        // `applyInstantenousEffect` (d = 0.5), avec l'inversion mort-vivant ;
+        // la magie contourne l'armure mais pas les enchantements de protection.
+        let mut cloud_targets: Vec<crate::entity::boss::CloudTarget> = player_pos
+            .map(|pos| crate::entity::boss::CloudTarget {
+                id: 0,
+                position: pos,
+                affected_by_potions: targetable && !invulnerable,
+            })
+            .into_iter()
+            .collect();
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.is_dead() {
+                continue;
+            }
+            cloud_targets.push(crate::entity::boss::CloudTarget {
+                id: i as u64 + 1,
+                position: mob.position,
+                affected_by_potions: true,
+            });
+        }
+        for hit in crate::entity::boss::tick_area_effect_clouds(&cloud_targets) {
+            if hit.target_id == 0 {
+                if hit.is_instant() {
+                    if !targetable || invulnerable {
+                        continue;
+                    }
+                    let (damage, heal) = crate::minecraft_data::instant_effect_values(
+                        &hit.effect.id,
+                        hit.effect.amplifier,
+                        0.5,
+                        false,
+                    );
+                    if heal > 0.0 {
+                        self.player_health.heal(heal);
+                    }
+                    if damage > 0.0 {
+                        use crate::entity::enchant_effects::DamageType;
+                        let epf = self.player_health.epf(DamageType::Generic);
+                        self.player_health.apply_damage_armored_epf(
+                            damage, 0.0, 0.0, 0.0, epf,
+                        );
+                    }
+                } else {
+                    self.worlds
+                        .effects
+                        .add(crate::entity::effect::ActiveEffect {
+                            id: hit.effect.id.clone(),
+                            amplifier: hit.effect.amplifier,
+                            duration: hit.effect.duration,
+                            ambient: hit.effect.ambient,
+                            show_particles: hit.effect.visible,
+                            show_icon: true,
+                        });
+                }
+                continue;
+            }
+            let Some(mob) = self.mobs.get_mut(hit.target_id as usize - 1) else {
+                continue;
+            };
+            if mob.is_dead() {
+                continue;
+            }
+            if hit.is_instant() {
+                let (damage, heal) = crate::minecraft_data::instant_effect_values(
+                    &hit.effect.id,
+                    hit.effect.amplifier,
+                    0.5,
+                    projectile::is_undead_kind(mob.kind),
+                );
+                if damage > 0.0 {
+                    mob.hurt(damage);
+                }
+                if heal > 0.0 && !mob.is_dead() {
+                    let max = if crate::entity::mob::is_horse_like(mob.kind) {
+                        mob.horse_max_health
+                    } else {
+                        mob.kind.max_health()
+                    };
+                    mob.health = (mob.health + heal).min(max);
+                }
+            } else {
+                mob.add_effect(crate::entity::effect::ActiveEffect {
+                    id: hit.effect.id.clone(),
+                    amplifier: hit.effect.amplifier,
+                    duration: hit.effect.duration,
+                    ambient: hit.effect.ambient,
+                    show_particles: hit.effect.visible,
+                    show_icon: true,
+                });
+            }
+        }
+    }
+
+    /// Applique les événements du combat de l'End au monde :
+    /// `EndPodiumFeature` (portail actif/inactif), œuf, passerelle, piliers
+    /// reconstruits, explosions de cristaux et dragon recréé.
+    pub fn apply_fight_events(&mut self, events: Vec<FightEvent>) {
+        // `portal_location == None` : résoudre la hauteur du podium depuis le
+        // générateur de l'End (`EndDragonFight.findExitPortal`/`spawnExitPortal`).
+        let missing_portal = self
+            .worlds
+            .end_fight
+            .as_ref()
+            .is_some_and(|fight| fight.portal_location.is_none());
+        if missing_portal {
+            let podium_y = self
+                .world
+                .lock()
+                .ok()
+                .and_then(|world| {
+                    (world.dimension == crate::world::gen::dimension::Dimension::End).then(|| {
+                        crate::world::gen::with_world_gen_dim(
+                            world.generator.seed(),
+                            crate::world::gen::dimension::Dimension::End,
+                            |generator| generator.end_podium_y(),
+                        )
+                        .unwrap_or(64)
+                    })
+                })
+                .unwrap_or(64);
+            if let Some(fight) = self.worlds.end_fight.as_mut() {
+                fight.portal_location = Some([0, podium_y, 0]);
+            }
+        }
+        let origin = self
+            .worlds
+            .end_fight
+            .as_ref()
+            .map(|fight| fight.portal_location.unwrap_or(fight.origin))
+            .unwrap_or([0, 0, 0]);
+        let block_decay = self.game_rules.get("blockExplosionDropDecay") != 0;
+        for event in events {
+            match event {
+                FightEvent::LevelEvent { .. } | FightEvent::SetBeam { .. } => {}
+                FightEvent::ClearExitPortal { position } => {
+                    if let Ok(mut world) = self.world.lock() {
+                        clear_exit_portal_pattern(&mut world, position);
+                    }
+                }
+                FightEvent::DiscardDragon => {
+                    // `enderdragon.discard()` : retire le premier dragon vivant
+                    // et son runtime de combat.
+                    if let Some(index) = self
+                        .mobs
+                        .iter()
+                        .position(|mob| mob.kind == MobKind::EnderDragon && !mob.is_dead())
+                    {
+                        let boss_id = self.mobs[index].boss_id;
+                        self.mobs.remove(index);
+                        if let Some(id) = boss_id {
+                            self.worlds.bosses.retain(|runtime| runtime.id != id);
+                        }
+                    }
+                    if let Some(fight) = self.worlds.end_fight.as_mut() {
+                        fight.set_dragon_uuid(None);
+                        fight.ticks_since_dragon_seen = 0;
+                    }
+                }
+                FightEvent::ExplodeCrystal {
+                    position, power, ..
+                } => {
+                    if power > 0.0 {
+                        if let Ok(mut world) = self.world.lock() {
+                            crate::world::block_entity::explosion::explode_with_decay(
+                                &mut world,
+                                [position[0] as f64, position[1] as f64, position[2] as f64],
+                                power,
+                                block_decay,
+                            );
+                        }
+                        // `Explosion.finalizeExplosion` : dégâts au joueur dans
+                        // la boîte `rayon × 2 + 1` (rayon = puissance).
+                        if self.game_mode.targetable() && !self.game_mode.is_invulnerable() {
+                            if let Some(player) = &self.player {
+                                let d = (Vector3::new(
+                                    player.position.x,
+                                    player.position.y,
+                                    player.position.z,
+                                ) - Vector3::new(position[0], position[1], position[2]))
+                                .magnitude2();
+                                let radius = (power * 2.0).max(1.0);
+                                if d <= radius * radius {
+                                    self.player_health.apply_damage(power);
+                                }
+                            }
+                        }
+                    }
+                }
+                FightEvent::RebuildSpike { spike } => {
+                    let Some(spike_data) = self
+                        .worlds
+                        .end_fight
+                        .as_ref()
+                        .and_then(|fight| fight.spikes.get(spike).copied())
+                    else {
+                        continue;
+                    };
+                    if let Ok(mut world) = self.world.lock() {
+                        // `DragonRespawnAnimation.SUMMONING_PILLARS` : explosion
+                        // de puissance 5 centrée sur le pilier, puis
+                        // `Feature.END_SPIKE.place` (obsidienne + cage + bedrock).
+                        crate::world::block_entity::explosion::explode_with_decay(
+                            &mut world,
+                            [
+                                spike_data.center_x as f64 + 0.5,
+                                spike_data.height as f64,
+                                spike_data.center_z as f64 + 0.5,
+                            ],
+                            5.0,
+                            block_decay,
+                        );
+                        place_fight_spike(&mut world, &spike_data);
+                    }
+                }
+                FightEvent::SpawnExitPortal { active } => {
+                    if let Ok(mut world) = self.world.lock() {
+                        place_fight_exit_portal(&mut world, origin, active);
+                    }
+                }
+                FightEvent::PlaceDragonEgg { position } => {
+                    if let Some(egg) = crate::minecraft_data::id_by_name("dragon_egg") {
+                        if let Ok(mut world) = self.world.lock() {
+                            // `setDragonKilled` : `getHeightmapPos(MOTION_BLOCKING,
+                            // EndPodiumFeature.getLocation(origin))` — premier air
+                            // au-dessus du bloc bloquant le plus haut de la colonne.
+                            let y = motion_blocking_heightmap_y(&world, position[0], position[2])
+                                .unwrap_or(position[1]);
+                            world.set_block_world(position[0], y, position[2], egg);
+                        }
+                    }
+                }
+                FightEvent::SpawnGateway { position } => {
+                    if let Ok(mut world) = self.world.lock() {
+                        place_fight_gateway(&mut world, position);
+                    }
+                }
+                FightEvent::SpawnDragon { position } => {
+                    // `EndDragonFight.findOrCreateDragon` : si un dragon existe
+                    // déjà dans l'arène, adopter son UUID au lieu d'en créer un.
+                    if let Some(index) = self
+                        .mobs
+                        .iter()
+                        .position(|mob| mob.kind == MobKind::EnderDragon && !mob.is_dead())
+                    {
+                        let mut rng = self.rng;
+                        let uuid = self.mobs[index]
+                            .java_uuid
+                            .unwrap_or_else(|| crate::entity::new_java_uuid(&mut rng));
+                        self.mobs[index].java_uuid = Some(uuid);
+                        self.rng = rng;
+                        if let Some(fight) = self.worlds.end_fight.as_mut() {
+                            fight.set_dragon_uuid(Some(uuid));
+                            fight.ticks_since_dragon_seen = 0;
+                        }
+                        continue;
+                    }
+                    let seed = crate::entity::rand_int(&mut self.rng, u32::MAX - 1) + 1;
+                    let mut dragon = EnderDragon::new(
+                        Vector3::new(position[0], position[1], position[2]),
+                        seed,
+                    );
+                    let already_killed = self
+                        .worlds
+                        .end_fight
+                        .as_ref()
+                        .map(DragonFight::has_previously_killed_dragon)
+                        .unwrap_or(false);
+                    dragon.set_xp_reward(if already_killed {
+                        DRAGON_RESPAWN_XP
+                    } else {
+                        crate::entity::boss::DRAGON_FIRST_KILL_XP
+                    });
+                    let mut rng = self.rng;
+                    let mut mob = Mob::new(
+                        MobKind::EnderDragon,
+                        Vector3::new(position[0], position[1], position[2]),
+                        &mut rng,
+                    );
+                    let id = self.worlds.next_boss_id;
+                    self.worlds.next_boss_id = id.wrapping_add(1);
+                    mob.boss_id = Some(id);
+                    // `EndDragonFight.setDragonUUID` : UUID stable pour la
+                    // sauvegarde (`DragonFight.Dragon` de `level.dat`).
+                    let uuid = crate::entity::new_java_uuid(&mut rng);
+                    mob.java_uuid = Some(uuid);
+                    if let Some(fight) = self.worlds.end_fight.as_mut() {
+                        fight.set_dragon_uuid(Some(uuid));
+                        fight.ticks_since_dragon_seen = 0;
+                    }
+                    self.mobs.push(mob);
+                    self.worlds.bosses.push(BossRuntime {
+                        id,
+                        last_phase: crate::entity::boss::BossPhase::Dragon(dragon.phase()),
+                        boss: Boss::Dragon(dragon),
+                    });
+                    self.rng = rng;
+                }
+                FightEvent::DragonHurt { amount } => {
+                    for runtime in &mut self.worlds.bosses {
+                        if let Boss::Dragon(dragon) = &mut runtime.boss {
+                            // `onCrystalDestroyed` : `damageSources().explosion(...)`
+                            // (tag `ALWAYS_HURTS_ENDER_DRAGONS`).
+                            dragon.hurt_part_with_source(
+                                DragonPart::Head,
+                                amount,
+                                crate::entity::boss::DragonHurtSource::Explosion,
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attaque au clic gauche d'un cristal de l'End (`EndCrystal.hurt`).
+    ///
+    /// Portée et sélection identiques à [`Self::attack_mob_with_item`] ; un
+    /// cristal détruit explose (puissance 6) et blesse le dragon de 10 si
+    /// c'était son cristal le plus proche (`EnderDragon.onCrystalDestroyed`).
+    pub fn attack_end_crystal_with_item(&mut self) -> bool {
+        let Some(player) = self.player else {
+            return false;
+        };
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let eye = player.eye_position();
+        let dir = player.camera.forward_vector();
+        let reach = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let Some(fight) = self.worlds.end_fight.as_ref() else {
+            return false;
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (index, crystal) in fight.crystals.iter().enumerate() {
+            if !crystal.alive {
+                continue;
+            }
+            if let Some(t) = ray_aabb(eye, dir, crystal.aabb(), reach) {
+                if best.map_or(true, |(_, bt)| t < bt) {
+                    best = Some((index, t));
+                }
+            }
+        }
+        let Some((index, _)) = best else {
+            return false;
+        };
+        let dragon_position = self.worlds.bosses.iter().find_map(|runtime| {
+            matches!(runtime.boss, Boss::Dragon(_)).then_some(runtime.boss.position())
+        });
+        let events = self
+            .worlds
+            .end_fight
+            .as_mut()
+            .map(|fight| fight.on_crystal_destroyed(index, false, false, dragon_position))
+            .unwrap_or_default();
+        self.apply_fight_events(events);
+        true
+    }
+
+    /// `Raider.die` : Bad Omen appliqué au joueur qui tue un capitaine de
+    /// patrouille. L'amplificateur existant est additionné puis l'effet est
+    /// remplacé (`removeEffectNoUpdate` + `addEffect`), durée 120 000 ticks.
+    fn apply_bad_omen_from_captain(&mut self) {
+        let existing = self
+            .worlds
+            .effects
+            .get("minecraft:bad_omen")
+            .map(|effect| effect.amplifier);
+        self.worlds.effects.remove("minecraft:bad_omen");
+        let omen = BadOmen::from_captain_kill(existing);
+        self.worlds.bad_omen = self.worlds.bad_omen.max(omen.level);
+        self.worlds
+            .effects
+            .add(crate::entity::effect::ActiveEffect {
+                id: "minecraft:bad_omen".to_string(),
+                amplifier: omen.amplifier(),
+                duration: BAD_OMEN_DURATION_TICKS as i32,
+                ambient: false,
+                // `new MobEffectInstance(BAD_OMEN, 120000, i, false, false, true)`
+                // : visible=false, showIcon=true.
+                show_particles: false,
+                show_icon: true,
+            });
+    }
+
+    /// Tick des raids + déclenchement depuis Bad Omen à proximité d'un village.
+    pub fn tick_raids(&mut self) {
+        // `GameRules.RULE_DISABLE_RAIDS` : `Raids.tick` arrête chaque raid.
+        let raids_disabled = self.game_rules.get("disableRaids") != 0;
+        if raids_disabled {
+            self.worlds.raids.stop_all();
+        }
+
+        // Bad Omen vient de l'effet de statut (import Java ou buvage de
+        // bouteille funeste) ; le niveau est l'amplificateur + 1.
+        if let Some(effect) = self.worlds.effects.get("minecraft:bad_omen") {
+            let level = (effect.amplifier.max(0) as u8).saturating_add(1).min(5);
+            self.worlds.bad_omen = self.worlds.bad_omen.max(level);
+        }
+        if let Some(hero) = &mut self.worlds.hero_of_village {
+            if !hero.tick(1) {
+                self.worlds.hero_of_village = None;
+            }
+        }
+
+        // Déclenchement : Bad Omen actif, aucun raid en cours, joueur près
+        // d'un village (centre réel, sinon centre déterministe du chunk).
+        if !raids_disabled && self.worlds.bad_omen > 0 && self.worlds.raids.active_count() == 0 {
+            if let Some(player) = self.player {
+                let pos = Vector3::new(player.position.x, player.position.y, player.position.z);
+                let center = self.village_center_near(pos);
+                let (cx, cz) = (pos.x as i32, pos.z as i32);
+                let near = (center.x - cx).abs() <= 128 && (center.z - cz).abs() <= 128;
+                if near {
+                    let level = self.worlds.bad_omen;
+                    let difficulty =
+                        Difficulty::from_u8(self.worlds.difficulty.min(3) as u8);
+                    if difficulty == Difficulty::Peaceful {
+                        // `Raid.getNumGroups(PEACEFUL) == 0` : l'omen est
+                        // absorbé puis le raid s'arrête immédiatement.
+                        self.worlds.bad_omen = 0;
+                        self.worlds.effects.remove("minecraft:bad_omen");
+                    } else if let Some(omen) = BadOmen::new(level) {
+                        let seed = if self.worlds.raid_seed != 0 {
+                            self.worlds.raid_seed
+                        } else {
+                            let mut rng = self.rng;
+                            let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) as u64 + 1;
+                            self.rng = rng;
+                            self.worlds.raid_seed = seed;
+                            seed
+                        };
+                        if let Some(wave) = self
+                            .worlds
+                            .raids
+                            .start_from_bad_omen_with_difficulty(center, omen, difficulty, seed)
+                        {
+                            self.spawn_raid_wave(&wave);
+                            self.worlds.raid_events.push(RaidEvent::Started {
+                                center: [center.x, center.y, center.z],
+                                level,
+                                total_waves: wave.total_waves,
+                            });
+                            // L'effet est consommé par le raid.
+                            self.worlds.bad_omen = 0;
+                            self.worlds.effects.remove("minecraft:bad_omen");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Vagues suivantes (délai de 300 ticks géré par `raid.rs`).
+        for (_, wave) in self.worlds.raids.tick_all() {
+            self.spawn_raid_wave(&wave);
+            self.worlds.raid_events.push(RaidEvent::Wave {
+                wave: wave.wave,
+                total: wave.total_waves,
+                mobs: wave.len() as u32,
+            });
+        }
+
+        // Victoires / défaites survenues pendant ce tick.
+        let finished: Vec<(Pos, RaidStatus, u8, bool)> = self
+            .worlds
+            .raids
+            .raids()
+            .values()
+            .filter(|raid| raid.status.is_finished())
+            .map(|raid| {
+                (
+                    raid.center,
+                    raid.status,
+                    raid.bad_omen_level,
+                    raid.heroes.contains(&LOCAL_PLAYER_HERO_ID),
+                )
+            })
+            .collect();
+        for (center, status, level, is_hero) in finished {
+            match status {
+                RaidStatus::Victory => {
+                    self.worlds.raid_events.push(RaidEvent::Victory { level });
+                    // `Raid.tick` : effet appliqué aux seuls `heroesOfTheVillage`
+                    // (`MobEffects.HERO_OF_THE_VILLAGE, 48000, level - 1`).
+                    if is_hero {
+                        self.worlds.hero_of_village = HeroOfTheVillage::new(level);
+                        // `adventure/hero_of_the_village` (critère du même nom).
+                        self.advancement_raid_victory();
+                        self.worlds
+                            .effects
+                            .add(crate::entity::effect::ActiveEffect {
+                                id: "minecraft:hero_of_the_village".to_string(),
+                                amplifier: level.saturating_sub(1) as i32,
+                                duration: crate::world::raid::HERO_DURATION_TICKS as i32,
+                                // `new MobEffectInstance(HERO_OF_THE_VILLAGE,
+                                // 48000, level - 1, false, false, true)` :
+                                // ambient=false, visible=false, showIcon=true.
+                                ambient: false,
+                                show_particles: false,
+                                show_icon: true,
+                            });
+                    }
+                }
+                RaidStatus::Loss => {
+                    self.worlds.raid_events.push(RaidEvent::Loss);
+                }
+                RaidStatus::Ongoing => {}
+            }
+            let _ = center;
+        }
+        // Retire aussi les raids arrêtés (`stop` : timeout, `disableRaids`,
+        // difficulté paisible) qui ne produisent aucun événement.
+        self.worlds.raids.remove_finished();
+        if self.worlds.raid_events.len() > 128 {
+            let drain = self.worlds.raid_events.len() - 128;
+            self.worlds.raid_events.drain(0..drain);
+        }
+    }
+
+    /// Centre du village le plus proche du joueur (rayon 4 chunks), sinon
+    /// centre déterministe du chunk courant (le raid reste local et reproductible).
+    fn village_center_near(&self, pos: Vector3<f32>) -> Pos {
+        let cx = pos.x.floor() as i32 >> 4;
+        let cz = pos.z.floor() as i32 >> 4;
+        let mut best: Option<Pos> = None;
+        let mut best_d2 = f32::INFINITY;
+        if let Ok(world) = self.world.lock() {
+            for dx in -4..=4 {
+                for dz in -4..=4 {
+                    for village in world.village_starts_for_chunk(cx + dx, cz + dz) {
+                        let (vx, vy, vz) = village.center;
+                        let d2 = (vx as f32 - pos.x).powi(2) + (vz as f32 - pos.z).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best = Some(Pos::new(vx, vy, vz));
+                        }
+                    }
+                }
+            }
+        }
+        best.unwrap_or_else(|| {
+            Pos::new(
+                pos.x.floor() as i32,
+                pos.y.floor() as i32,
+                pos.z.floor() as i32,
+            )
+        })
+    }
+
+/// Fait apparaître les illagers d'une vague via le chemin de spawn normal
+    /// (`Mob::new`). `Raid.spawnGroup` place **tout le groupe sur le même
+    /// bloc** : on n'applique donc pas la déduplication de position utilisée
+    /// pour les spawns naturels (`addFreshEntityWithPassengers` accepte
+    /// plusieurs entités superposées).
+    fn spawn_raid_wave(&mut self, wave: &RaidWave) {
+        let mut rng = self.rng;
+        let spawn_start = self.mobs.len();
+        for spawn in wave.spawns.iter() {
+            let Some(kind) = MobKind::from_name(&spawn.kind) else {
+                continue;
+            };
+            let position = Vector3::new(
+                spawn.pos.x as f32 + 0.5,
+                spawn.pos.y as f32,
+                spawn.pos.z as f32 + 0.5,
+            );
+            let mut mob = Mob::new(kind, position, &mut rng);
+            mob.raid = true;
+            if spawn.captain {
+                equip_ominous_banner(&mut mob);
+            }
+            self.mobs.push(mob);
+        }
+        let spawn_end = self.mobs.len();
+        for spawn in wave.passengers.iter() {
+            let Some(kind) = MobKind::from_name(&spawn.kind) else {
+                continue;
+            };
+            let position = Vector3::new(
+                spawn.pos.x as f32 + 0.5,
+                spawn.pos.y as f32,
+                spawn.pos.z as f32 + 0.5,
+            );
+            let mut mob = Mob::new(kind, position, &mut rng);
+            mob.raid = true;
+            if spawn.captain {
+                equip_ominous_banner(&mut mob);
+            }
+            self.mobs.push(mob);
+        }
+        // `Raid.spawnGroup` (Raid.java:525-534) : `raider1.startRiding(raider)`
+        // — les cavaliers de `wave.passengers` montent les Ravagers de la
+        // vague, dans l'ordre de création.
+        let ravagers: Vec<usize> = (spawn_start..spawn_end)
+            .filter(|i| self.mobs[*i].kind == MobKind::Ravager)
+            .collect();
+        let riders: Vec<usize> = (spawn_end..self.mobs.len())
+            .filter(|i| {
+                crate::entity::mob::is_raider_kind(self.mobs[*i].kind)
+                    && self.mobs[*i].kind != MobKind::Ravager
+            })
+            .collect();
+        for (mounted, rider) in ravagers.iter().zip(riders) {
+            self.mobs[rider].ai.riding = Some(*mounted);
+            self.mobs[*mounted].ai.ravager_rider = Some(rider);
+            self.mobs[*mounted].ai.ravager_rider_is_raider = true;
+            let pos = Mob::riding_position_on(
+                self.mobs[*mounted].position,
+                &self.mobs[*mounted],
+                &self.mobs[rider],
+            );
+            self.mobs[rider].position = pos;
+        }
+        self.rng = rng;
+    }
+
+    /// Démarre un raid à `center` depuis un niveau de Bad Omen (tests/admin).
+    /// Renvoie la première vague, ou `None` si un raid est déjà en cours.
+    pub fn start_raid_at(&mut self, center: Pos, bad_omen_level: u8) -> Option<RaidWave> {
+        let mut rng = self.rng;
+        let seed = crate::entity::rand_int(&mut rng, u32::MAX - 1) as u64 + 1;
+        self.rng = rng;
+        let difficulty = Difficulty::from_u8(self.worlds.difficulty.min(3) as u8);
+        let wave = self
+            .worlds
+            .raids
+            .start_raid_with_difficulty(center, bad_omen_level, difficulty, seed)?;
+        self.spawn_raid_wave(&wave);
+        self.worlds.raid_events.push(RaidEvent::Started {
+            center: [center.x, center.y, center.z],
+            level: bad_omen_level.min(crate::world::raid::MAX_BAD_OMEN_LEVEL),
+            total_waves: wave.total_waves,
+        });
+        Some(wave)
+    }
+
+    /// Relaie la mort d'un illager au raid actif le plus proche.
+    ///
+    /// `Raider.die` ajoute le joueur tueur à `heroesOfTheVillage` ; c'est cette
+    /// liste (et non tous les joueurs) qui reçoit `Hero of the Village` à la
+    /// victoire.
+    fn relay_raid_illager_death(&mut self, position: Vector3<f32>, by_player: bool) {
+        if let Some(center) = self.nearest_active_raid_center(position) {
+            if let Some(raid) = self.worlds.raids.raid_at_mut(center) {
+                if by_player {
+                    raid.add_hero(LOCAL_PLAYER_HERO_ID);
+                }
+                raid.on_illager_killed();
+            }
+            self.worlds.raid_events.push(RaidEvent::IllagerKilled);
+        }
+    }
+
+    /// Relaie la mort d'un villageois (défaite immédiate du raid).
+    fn relay_raid_villager_death(&mut self, position: Vector3<f32>) {
+        if let Some(center) = self.nearest_active_raid_center(position) {
+            if self.worlds.raids.on_villager_killed_at(center) {
+                self.worlds.raid_events.push(RaidEvent::VillagerKilled);
+            }
+        }
+    }
+
+    fn nearest_active_raid_center(&self, position: Vector3<f32>) -> Option<Pos> {
+        self.worlds
+            .raids
+            .active()
+            .map(|raid| raid.center)
+            .min_by(|a, b| {
+                let da = (a.x as f32 - position.x).powi(2) + (a.z as f32 - position.z).powi(2);
+                let db = (b.x as f32 - position.x).powi(2) + (b.z as f32 - position.z).powi(2);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
+    /// `AbstractHorse.setOffspringAttributes` : les poulains nés depuis
+    /// `mob_len_before` héritent vitesse/jump/santé de leurs deux parents avec
+    /// mutation. `breeding::resolve_breeding` place le bébé au milieu exact des
+    /// parents, ce qui permet de retrouver la paire sans modifier ce module.
+    fn inherit_new_horse_foals(&mut self, mob_len_before: usize) {
+        for bi in mob_len_before..self.mobs.len() {
+            if !self.mobs[bi].baby
+                || !crate::entity::mob::is_horse_like(self.mobs[bi].kind)
+            {
+                continue;
+            }
+            let baby_pos = self.mobs[bi].position;
+            let baby_kind = self.mobs[bi].kind;
+            let mut pair = None;
+            for i in 0..mob_len_before {
+                if !crate::entity::mob::is_horse_like(self.mobs[i].kind)
+                    || self.mobs[i].baby
+                    || self.mobs[i].breed_cooldown != breeding::BREED_COOLDOWN_TICKS
+                {
+                    continue;
+                }
+                for j in (i + 1)..mob_len_before {
+                    if !crate::entity::mob::is_horse_like(self.mobs[j].kind)
+                        || self.mobs[j].baby
+                        || self.mobs[j].breed_cooldown != breeding::BREED_COOLDOWN_TICKS
+                    {
+                        continue;
+                    }
+                    if breeding::offspring_kind(self.mobs[i].kind, self.mobs[j].kind)
+                        != Some(baby_kind)
+                    {
+                        continue;
+                    }
+                    let mid = Vector3::new(
+                        (self.mobs[i].position.x + self.mobs[j].position.x) * 0.5,
+                        self.mobs[i].position.y.max(self.mobs[j].position.y),
+                        (self.mobs[i].position.z + self.mobs[j].position.z) * 0.5,
+                    );
+                    if (mid - baby_pos).magnitude2() < 1.0e-4 {
+                        pair = Some((i, j));
+                        break;
+                    }
+                }
+                if pair.is_some() {
+                    break;
+                }
+            }
+            if let Some((i, j)) = pair {
+                let (max_a, speed_a, jump_a) = (
+                    self.mobs[i].horse_max_health,
+                    self.mobs[i].horse_movement_speed,
+                    self.mobs[i].horse_jump_strength,
+                );
+                let (max_b, speed_b, jump_b) = (
+                    self.mobs[j].horse_max_health,
+                    self.mobs[j].horse_movement_speed,
+                    self.mobs[j].horse_jump_strength,
+                );
+                // `setOffspringAttribute` utilise `this.random` (parent
+                // initiateur) ; le PRNG du parent `i` est avancé une fois.
+                let mut seed = self.mobs[i].rng;
+                let (max, speed, jump) = crate::entity::mob::inherit_horse_attributes(
+                    max_a, speed_a, jump_a, max_b, speed_b, jump_b, &mut seed,
+                );
+                self.mobs[i].rng = seed;
+                self.mobs[bi].horse_max_health = max;
+                self.mobs[bi].horse_movement_speed = speed;
+                self.mobs[bi].horse_jump_strength = jump;
+                self.mobs[bi].health = max;
+            }
+        }
+    }
+
+    /// Un tick pour les bateaux et wagonnets, avec lecture du monde.
+    ///
+    /// Porte aussi la **monte** : `LocalPlayer.rideTick` pose les entrées du
+    /// bateau (`Boat.setInput`), `LivingEntity.travel` pilote le cheval
+    /// (`getRiddenInput`/`tickRidden`) et `Entity.positionRider` replace le
+    /// cavalier après le tick de la monture.
+    pub fn tick_vehicles(&mut self) {
+        // `HorseInventoryMenu` ouvert : les slots selle/armure/coffre sont
+        // réécrits dans le mob chaque tick (l'écran reste la source de vérité
+        // tant qu'il est ouvert ; aucune dépendance à `close_container`).
+        if let Some(container) = &self.container {
+            if let (Some(index), Some(state)) = (container.horse_entity, &container.horse) {
+                if let Some(mob) = self.mobs.get_mut(index) {
+                    mob.horse_saddled = !state.saddle.is_empty();
+                    mob.horse_storage.clone_from(&state.storage);
+                    mob.variants.horse_armor = if state.armor.is_empty() {
+                        None
+                    } else {
+                        let name = if state.armor.item {
+                            crate::minecraft_data::item_name_by_id(state.armor.id as u32)
+                                .unwrap_or("")
+                        } else {
+                            crate::minecraft_data::block_name(state.armor.id)
+                        };
+                        use crate::render::entity::variants::HorseArmor;
+                        match name {
+                            "leather_horse_armor" => Some(HorseArmor::Leather),
+                            "iron_horse_armor" => Some(HorseArmor::Iron),
+                            "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
+                            "diamond_horse_armor" => Some(HorseArmor::Diamond),
+                            _ => None,
+                        }
+                    };
+                }
+            }
+        }
+        // `ChestBoat` / wagonnet-conteneur ouverts : les slots du menu sont
+        // réécrits dans l'entité chaque tick (la fenêtre reste la source de
+        // vérité tant qu'elle est ouverte).
+        if let Some(c) = self.container.as_mut() {
+            if let Some(i) = c.boat_entity {
+                if let Some(boat) = self.worlds.boats.get_mut(i) {
+                    if boat.chest {
+                        boat.inventory = c.chest.slots.to_vec();
+                    }
+                }
+            }
+            if let Some(i) = c.minecart_entity {
+                if let Some(cart) = self.worlds.minecarts.get_mut(i) {
+                    match c.kind {
+                        crate::container::ContainerKind::Chest => {
+                            cart.inventory = c.chest.slots[..27].to_vec();
+                        }
+                        crate::container::ContainerKind::Hopper => {
+                            cart.inventory = c.hopper.slots.to_vec();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // `LocalPlayer.rideTick` : accroupi = descente (`Entity.stopRiding`).
+        if self
+            .player
+            .as_ref()
+            .is_some_and(|p| p.riding.is_some() && p.last_input.sneak)
+        {
+            self.dismount_vehicle();
+        }
+        let riding = self.player.and_then(|p| p.riding);
+        let last_input = self.player.map(|p| p.last_input).unwrap_or_default();
+        let camera_yaw = self.player.map(|p| p.camera.yaw).unwrap_or(0.0);
+        let camera_pitch = self.player.map(|p| p.camera.pitch).unwrap_or(0.0);
+        let horse_jump = self.player.and_then(|p| p.pending_horse_jump);
+        if let Some(p) = &mut self.player {
+            p.pending_horse_jump = None;
+        }
+
+        // Entrées du bateau avant son tick (`Boat.controlBoat`).
+        if let Some(VehicleRef::Boat(i)) = riding {
+            if let Some(boat) = self.worlds.boats.get_mut(i) {
+                boat.set_input(
+                    last_input.left,
+                    last_input.right,
+                    last_input.forward,
+                    last_input.backward,
+                );
+            }
+        }
+
+        let mut events: Vec<VehicleEvent> = Vec::new();
+        let mut rider_world_pos: Option<(f32, f32, f32, bool)> = None;
+        let player_uuid = self
+            .java_player_source
+            .as_ref()
+            .and_then(|p| p.uuid)
+            .unwrap_or(villager::LOCAL_PLAYER_UUID);
+        // Équidé sauvage monté : ruades (`RunAroundLikeCrazyGoal`).
+        let mut untamed_eject: Option<(Vector3<f32>, Option<&'static str>)> = None;
+        let mut untamed_tamed: Option<Vector3<f32>> = None;
+        if let Ok(world) = self.world.lock() {
+            // Même règle que les mobs : une entité d'un chunk déchargé n'est
+            // pas tickée (Vanilla `EntityTickList`). Sinon le bateau/wagonnet
+            // laissé derrière tombait à travers le vide.
+            let loaded = |p: cgmath::Vector3<f32>| {
+                let cx = (p.x.floor() as i32)
+                    .div_euclid(crate::world::chunk::CHUNK_SIZE_X as i32);
+                let cz = (p.z.floor() as i32)
+                    .div_euclid(crate::world::chunk::CHUNK_SIZE_Z as i32);
+                world.get_chunk(cx, cz).is_some()
+            };
+            for boat in &mut self.worlds.boats {
+                if !loaded(boat.position) {
+                    continue;
+                }
+                events.extend(boat.tick(&world));
+            }
+            for minecart in &mut self.worlds.minecarts {
+                if !loaded(minecart.position) {
+                    continue;
+                }
+                events.extend(minecart.tick(&world));
+            }
+            // Cheval monté : `LivingEntity.travel` (branche montée). L'IA
+            // générique du mob est court-circuitée plus bas.
+            if let Some(VehicleRef::Horse(i)) = riding {
+                if let Some(horse) = self.mobs.get_mut(i) {
+                    // `RunAroundLikeCrazyGoal` : monture sauvage, tirage
+                    // 1/50 par tick ; `nextInt(maxTemper) < temper` →
+                    // `tameWithName`, sinon `modifyTemper(5)` + éjection +
+                    // `makeMad()`. Le déplacement de panique du cheval sauvage
+                    // n'est pas simulé (écart documenté).
+                    if !horse.horse_tamed {
+                        if crate::entity::rand_int(&mut horse.rng, breeding::HORSE_BUCK_CHANCE)
+                            == 0
+                        {
+                            let max_temper = breeding::horse_max_temper(horse.kind);
+                            if max_temper > 0
+                                && crate::entity::rand_int(&mut horse.rng, max_temper as u32)
+                                    < horse.horse_temper.max(0) as u32
+                            {
+                                horse.horse_tamed = true;
+                                horse.horse_owner = Some(player_uuid);
+                                untamed_tamed = Some(horse.position);
+                            } else {
+                                horse.horse_temper = (horse.horse_temper
+                                    + breeding::HORSE_BUCK_TEMPER_GAIN)
+                                    .min(max_temper);
+                                untamed_eject = Some((
+                                    horse.position,
+                                    breeding::horse_angry_sound(horse.kind),
+                                ));
+                            }
+                        }
+                    }
+                    let controlled = horse.horse_tamed && horse.horse_saddled;
+                    if !controlled {
+                        // Pas de contrôle sans selle/apprivoisement : le
+                        // cheval reste sur place (gravité/collision déjà
+                        // portées par le sol du monde).
+                        horse.velocity = Vector3::new(0.0, 0.0, 0.0);
+                    } else {
+                    // `AbstractHorse.getRiddenRotation` : lacet du cavalier,
+                    // pitch divisé par deux.
+                    horse.yaw = camera_yaw;
+                    horse.head_yaw = camera_yaw;
+                    horse.head_pitch = camera_pitch * 0.5;
+                    horse.yaw = camera_yaw.rem_euclid(360.0);
+
+                    let forward = if last_input.forward {
+                        1.0
+                    } else if last_input.backward {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let strafe = if last_input.left {
+                        -1.0
+                    } else if last_input.right {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let input = crate::world::vehicle::horse_ridden_input(forward, strafe);
+
+                    if horse.on_ground {
+                        horse.horse_jumping = false;
+                        if let Some(scale) = horse_jump {
+                            horse.execute_horse_jump(scale, input.z);
+                        }
+                    }
+
+                    let before = horse.position;
+                    let friction = 0.6;
+                    horse.horse_travel_ridden(input, horse.on_ground, friction);
+                    horse.position += horse.velocity;
+
+                    // Collision verticale minimale : sol sous les pieds, et
+                    // refus du déplacement horizontal dans un bloc plein.
+                    let feet_y = horse.position.y.floor() as i32;
+                    let bx = horse.position.x.floor() as i32;
+                    let bz = horse.position.z.floor() as i32;
+                    let below = world.get_block_world(bx, feet_y - 1, bz);
+                    let inside = world.get_block_world(bx, feet_y, bz);
+                    if inside != crate::world::chunk::BLOCK_AIR
+                        && inside != crate::world::chunk::BLOCK_WATER
+                    {
+                        horse.position.x = before.x;
+                        horse.position.z = before.z;
+                        horse.velocity.x = 0.0;
+                        horse.velocity.z = 0.0;
+                    }
+                    if below != crate::world::chunk::BLOCK_AIR
+                        && below != crate::world::chunk::BLOCK_WATER
+                    {
+                        let ground = feet_y as f32;
+                        if horse.position.y <= ground {
+                            horse.position.y = ground;
+                            horse.velocity.y = 0.0;
+                            horse.on_ground = true;
+                        }
+                    } else {
+                        horse.on_ground = false;
+                    }
+                    if horse.position.y < -64.0 {
+                        horse.position.y = -64.0;
+                        horse.velocity.y = 0.0;
+                    }
+                    }
+                }
+            }
+
+            // `Entity.positionRider` : le passager suit la monture.
+            match riding {
+                Some(VehicleRef::Boat(i)) => {
+                    if let Some(boat) = self.worlds.boats.get(i) {
+                        let seat = boat
+                            .passengers
+                            .iter()
+                            .position(|s| *s == Some(0))
+                            .unwrap_or(0);
+                        let off = boat.seat_x_offset(seat);
+                        let rad = boat.yaw.to_radians();
+                        rider_world_pos = Some((
+                            boat.position.x + rad.sin() * off,
+                            boat.position.y
+                                + boat.passengers_riding_offset()
+                                + PLAYER_MY_RIDING_OFFSET,
+                            boat.position.z - rad.cos() * off,
+                            false,
+                        ));
+                    }
+                }
+                Some(VehicleRef::Minecart(i)) => {
+                    if let Some(cart) = self.worlds.minecarts.get(i) {
+                        rider_world_pos = Some((
+                            cart.position.x,
+                            cart.position.y
+                                + cart.passengers_riding_offset()
+                                + PLAYER_MY_RIDING_OFFSET,
+                            cart.position.z,
+                            false,
+                        ));
+                    }
+                }
+                Some(VehicleRef::Horse(i)) => {
+                    if let Some(horse) = self.mobs.get(i) {
+                        rider_world_pos = Some((
+                            horse.position.x,
+                            horse.position.y + horse.horse_riding_offset() + PLAYER_MY_RIDING_OFFSET,
+                            horse.position.z,
+                            horse.on_ground,
+                        ));
+                    }
+                }
+                None => {}
+            }
+        }
+        if let (Some(p), Some((x, y, z, on_ground))) = (&mut self.player, rider_world_pos) {
+            p.position = Point3::new(x, y, z);
+            p.velocity = Vector3::new(0.0, 0.0, 0.0);
+            p.on_ground = on_ground;
+        }
+        // Ruade d'un équidé sauvage : éjection + `makeMad` (son).
+        if let Some((pos, sound)) = untamed_eject {
+            self.dismount_vehicle();
+            if let (Some(sound), Some(a)) = (sound, &mut self.audio) {
+                a.play_named(
+                    sound,
+                    crate::audio::SoundCategory::Neutral,
+                    [pos.x, pos.y + 1.0, pos.z],
+                    0.8,
+                    1.0,
+                );
+            }
+        }
+        // Domptage réussi (`tameWithName` : `Owner` + `Tame`, événement 7) :
+        // le cavalier reste en place, le cheval est apprivoisé.
+        if let Some(pos) = untamed_tamed {
+            if let Some(i) = match riding {
+                Some(VehicleRef::Horse(i)) => Some(i),
+                _ => None,
+            } {
+                if let Some(horse) = self.mobs.get_mut(i) {
+                    // `broadcastEntityEvent(7)` : cœurs (particules non
+                    // portées ici, cf. doc breeding.rs).
+                    let _ = pos;
+                    horse.velocity = Vector3::new(0.0, 0.0, 0.0);
+                }
+            }
+        }
+        // Consommation : on conserve un journal borné (rendu/sons futurs).
+        // `MinecartTNT.explode` → `Level.explode` : la vraie explosion Vanilla
+        // (blocs, drops, dégâts/recul des cibles publiées par `frame`). Les
+        // files `explosion::take_*` sont drainées plus loin dans le tick.
+        let blasts: Vec<(Vector3<f32>, f32)> = events
+            .iter()
+            .filter_map(|event| match event {
+                VehicleEvent::Explode { position, radius } => Some((*position, *radius)),
+                _ => None,
+            })
+            .collect();
+        let tnt_decay = self.game_rules.get("tntExplosionDropDecay") != 0;
+        for (position, radius) in blasts {
+            if let Ok(mut world) = self.world.lock() {
+                crate::world::block_entity::explosion::explode_with_decay(
+                    &mut world,
+                    [position.x as f64, position.y as f64, position.z as f64],
+                    radius,
+                    tnt_decay,
+                );
+            }
+        }
+        self.worlds.vehicle_events.extend(events);
+        if self.worlds.vehicle_events.len() > 128 {
+            let drain = self.worlds.vehicle_events.len() - 128;
+            self.worlds.vehicle_events.drain(0..drain);
+        }
+    }
+
+    /// Fait apparaître un bateau (item utilisé, `/summon` futur, test).
+    pub fn spawn_boat_at(&mut self, kind: BoatKind, chest: bool, position: Vector3<f32>) -> usize {
+        let boat = if chest {
+            Boat::with_chest(kind, position)
+        } else {
+            Boat::new(kind, position)
+        };
+        self.worlds.boats.push(boat);
+        self.worlds.boats.len() - 1
+    }
+
+    /// Fait apparaître un wagonnet (item utilisé, test).
+    pub fn spawn_minecart_at(&mut self, kind: MinecartKind, position: Vector3<f32>) -> usize {
+        self.worlds.minecarts.push(Minecart::new(kind, position));
+        self.worlds.minecarts.len() - 1
+    }
+
+    /// `ZombieVillager.mobInteract` : pomme dorée en main sur un villageois
+    /// zombie **affaibli** (`WEAKNESS`) → lance la guérison
+    /// (`startConverting(player, random.nextInt(2401) + 3600)`), consomme la
+    /// pomme hors créatif et joue `entity.zombie_villager.cure`.
+    ///
+    /// Sans faiblesse, l'interaction est `CONSUME` : le clic est absorbé (la
+    /// pomme n'est pas consommée) pour ne pas poser de bloc derrière.
+    /// La pomme dorée enchantée n'est **pas** acceptée (`Items.GOLDEN_APPLE`).
+    pub fn try_cure_zombie_villager(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let stack = self.inventory.selected_stack();
+        if !stack.item
+            || crate::minecraft_data::item_name_by_id(stack.id as u32) != Some("golden_apple")
+        {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let reach: f32 = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.kind != MobKind::ZombieVillager || mob.is_dead() {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= reach * reach && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        // Pas de faiblesse : `InteractionResult.CONSUME`, aucun item consommé.
+        if !self.mobs[i].has_effect("minecraft:weakness") {
+            return true;
+        }
+        let creative = self.game_mode.is_creative_like();
+        if !creative {
+            self.inventory.consume_held();
+        }
+        let starter = self
+            .java_player_source
+            .as_ref()
+            .and_then(|p| p.uuid)
+            .unwrap_or(villager::LOCAL_PLAYER_UUID);
+        let duration =
+            crate::entity::rand_int(&mut self.rng, 2401) as i32 + villager::VILLAGER_CONVERSION_WAIT_MIN;
+        let difficulty = self.worlds.difficulty.min(3) as i32;
+        let started = self.mobs[i].start_converting(Some(starter), duration, difficulty);
+        if started {
+            // `handleEntityEvent(16)` : `ZOMBIE_VILLAGER_CURE`, volume
+            // `1 + rand`, pitch `rand × 0.7 + 0.3`.
+            let pos = self.mobs[i].position;
+            let volume = 1.0 + crate::entity::rand01(&mut self.rng);
+            let pitch = crate::entity::rand01(&mut self.rng) * 0.7 + 0.3;
+            if let Some(audio) = &mut self.audio {
+                audio.play_named(
+                    "entity.zombie_villager.cure",
+                    crate::audio::SoundCategory::Hostile,
+                    [pos.x, pos.y + 1.0, pos.z],
+                    volume,
+                    pitch,
+                );
+            }
+        }
+        true
+    }
+
+    /// `IronGolem.mobInteract` (IronGolem.java:220-238) : clic droit avec un
+    /// **lingot de fer** sur le golem le plus proche (≤ 3 blocs) → `heal(25)`
+    /// et `entity.iron_golem.repair` (pitch `1 + (rand − rand) × 0.2`).
+    /// `PASS` (retourne faux, rien de consommé) si l'item n'est pas un lingot
+    /// de fer ou si le golem est déjà à PV plein, comme Vanilla.
+    pub fn try_repair_iron_golem(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let stack = self.inventory.selected_stack();
+        if !stack.item
+            || crate::minecraft_data::item_name_by_id(stack.id as u32) != Some("iron_ingot")
+        {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let reach: f32 = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.kind != MobKind::IronGolem || mob.is_dead() {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= reach * reach && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        let before = self.mobs[i].health;
+        self.mobs[i].heal(crate::entity::mob::IRON_GOLEM_HEAL_AMOUNT);
+        if self.mobs[i].health == before {
+            return false;
+        }
+        let pos = self.mobs[i].position;
+        let r1 = crate::entity::rand01(&mut self.rng);
+        let r2 = crate::entity::rand01(&mut self.rng);
+        let pitch = 1.0 + (r1 - r2) * 0.2;
+        if let Some(audio) = &mut self.audio {
+            audio.play_named(
+                "entity.iron_golem.repair",
+                crate::audio::SoundCategory::Hostile,
+                [pos.x, pos.y + 1.0, pos.z],
+                1.0,
+                pitch,
+            );
+        }
+        if !self.game_mode.is_creative_like() {
+            self.inventory.consume_held();
+        }
+        // `InteractionResult.sidedSuccess` : la main est animée côté client.
+        true
+    }
+
+    /// Ouvre le commerce du villageois le plus proche (≤ 3 blocs), comme
+    /// `Villager.interact` / `MerchantMenu`.
+    pub fn interact_nearest_villager(&mut self) -> bool {
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.villager.is_none() || mob.is_dead() || mob.baby {
+                continue;
+            }
+            // `Villager.mobInteract` : impossible de commercer avec un
+            // villageois endormi ou sans offres.
+            if mob
+                .villager
+                .as_ref()
+                .is_some_and(|state| state.sleeping || state.offers().is_empty())
+            {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= villager::TRADE_RANGE * villager::TRADE_RANGE
+                && best.map_or(true, |(_, bd)| d2 < bd)
+            {
+                best = Some((i, d2));
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        let Some(mut state) = self.mobs[i].villager.clone() else {
+            return false;
+        };
+        if let Some(uuid) = self.java_player_source.as_ref().and_then(|p| p.uuid) {
+            state.set_player_uuid(uuid);
+        }
+        self.worlds.open_villager = Some(i);
+        self.open_villager(state);
+        true
+    }
+
+    /// Partage de potins entre villageois proches (`Villager.gossip`, appelé
+    /// par `TradeWithVillager`). Deux villageois à ≤ 4 blocs échangent jusqu'à
+    /// 10 potins, au plus toutes les 1200 ticks (`lastGossipTime`).
+    fn share_villager_gossip(&mut self) {
+        let mut rng = self.rng;
+        let len = self.mobs.len();
+        for i in 0..len {
+            for j in (i + 1)..len {
+                let (pos_i, has_i) = (self.mobs[i].position, self.mobs[i].villager.is_some());
+                let (pos_j, has_j) = (self.mobs[j].position, self.mobs[j].villager.is_some());
+                if !has_i || !has_j {
+                    continue;
+                }
+                let delta = pos_i - pos_j;
+                if delta.magnitude2() > 4.0 * 4.0 {
+                    continue;
+                }
+                // Horloge du villageois (même valeur pour deux natifs ; pour
+                // un import, `LastGossipDecay` sert de base).
+                let time = self.mobs[i]
+                    .villager
+                    .as_ref()
+                    .map_or(0, |villager| villager.game_time);
+                let (before, after) = self.mobs.split_at_mut(j);
+                if let (Some(a), Some(b)) = (
+                    before[i].villager.as_mut(),
+                    after[0].villager.as_mut(),
+                ) {
+                    a.gossip(b, &mut rng, time);
+                }
+            }
+        }
+        self.rng = rng;
+    }
+
+    /// `Villager.spawnGolemIfNeeded` (Villager.java:811-822) : au moins
+    /// `HOW_MANY_VILLAGERS_NEED_TO_AGREE_TO_SPAWN_A_GOLEM` = 5 villageois
+    /// consentants dans `AABB.inflate(10)` (le premier scanne, les autres sont
+    /// comptés) → `SpawnUtil.trySpawnMob(IRON_GOLEM, MOB_SUMMONED, pos, 10, 8, 6,
+    /// LEGACY_IRON_GOLEM)` (10 essais, ±8 en X/Z, +6/−6 en Y), puis
+    /// `GolemSensor.golemDetected` (mémoire 600 ticks) : aucun nouveau golem
+    /// tant qu'un golem est à ≤ 16 blocs.
+    ///
+    /// Écarts documentés : `MemoryModuleType.LAST_SLEPT` n'est pas suivi par
+    /// [`crate::entity::villager::VillagerState`] → « veut un golem » est
+    /// approximé par « possède un lit (`home`) », et `GolemSensor` est
+    /// approximé par la proximité d'un golem (≤ 16 blocs). La stratégie
+    /// `LEGACY_IRON_GOLEM` est réduite à « sol solide + 3 blocs d'air ».
+    fn tick_village_golems(&mut self) {
+        let villagers: Vec<Vector3<f32>> = self
+            .mobs
+            .iter()
+            .filter(|m| {
+                m.is_alive()
+                    && m.villager
+                        .as_ref()
+                        .is_some_and(|v| v.home.is_some())
+            })
+            .map(|m| m.position)
+            .collect();
+        if villagers.len() < 5 {
+            return;
+        }
+        let golems: Vec<Vector3<f32>> = self
+            .mobs
+            .iter()
+            .filter(|m| m.kind == MobKind::IronGolem && m.is_alive())
+            .map(|m| m.position)
+            .collect();
+        let mut rng = self.rng;
+        for anchor in &villagers {
+            let anchor = *anchor;
+            let agreeing = villagers
+                .iter()
+                .filter(|p| {
+                    (p.x - anchor.x).abs() <= 10.0
+                        && (p.y - anchor.y).abs() <= 10.0
+                        && (p.z - anchor.z).abs() <= 10.0
+                })
+                .count();
+            if agreeing < 5 {
+                continue;
+            }
+            if golems
+                .iter()
+                .any(|g| (*g - anchor).magnitude2() <= 16.0 * 16.0)
+            {
+                continue;
+            }
+            if self.try_spawn_village_golem(anchor, &mut rng) {
+                self.rng = rng;
+                return;
+            }
+        }
+        self.rng = rng;
+    }
+
+    /// `SpawnUtil.trySpawnMob` (SpawnUtil.java:19-42) pour le golem de village.
+    fn try_spawn_village_golem(&mut self, anchor: Vector3<f32>, rng: &mut u32) -> bool {
+        use crate::entity::rand_int;
+        use crate::world::chunk::{Chunk, BLOCK_AIR};
+        let base = (
+            anchor.x.floor() as i32,
+            anchor.y.floor() as i32,
+            anchor.z.floor() as i32,
+        );
+        let spawn = {
+            let Ok(world) = self.world.lock() else {
+                return false;
+            };
+            (0..10).find_map(|_| {
+                let dx = rand_int(rng, 17) as i32 - 8;
+                let dz = rand_int(rng, 17) as i32 - 8;
+                let (x, z) = (base.0 + dx, base.2 + dz);
+                // `moveToPossibleSpawnPosition` : +6 puis descente sur 6 blocs.
+                (0..=12).find_map(|step| {
+                    let y = base.1 + 6 - step;
+                    let below = world.get_block_world(x, y - 1, z);
+                    let feet = world.get_block_world(x, y, z);
+                    let head1 = world.get_block_world(x, y + 1, z);
+                    let head2 = world.get_block_world(x, y + 2, z);
+                    (feet == BLOCK_AIR
+                        && head1 == BLOCK_AIR
+                        && head2 == BLOCK_AIR
+                        && Chunk::is_solid(below))
+                    .then_some(Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5))
+                })
+            })
+        };
+        let Some(position) = spawn else {
+            return false;
+        };
+        let mut golem = Mob::new(MobKind::IronGolem, position, rng);
+        // `MobSpawnType.MOB_SUMMONED` : golem de village, pas construit par un
+        // joueur (`isPlayerCreated` faux).
+        golem.set_player_created(false);
+        self.mobs.push(golem);
+        true
+    }
+
+    pub fn board_nearest_vehicle(&mut self) -> bool {
+        if self.player.is_some_and(|p| p.riding.is_some()) {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        // 0 = bateau, 1 = wagonnet, 2 = cheval sellé.
+        let mut best: Option<(u8, usize, f32)> = None;
+        for (i, boat) in self.worlds.boats.iter().enumerate() {
+            if boat.passenger_count() >= 2 {
+                continue;
+            }
+            let d2 = (boat.position - p).magnitude2();
+            if d2 <= 3.0 * 3.0 && best.map_or(true, |(_, _, bd)| d2 < bd) {
+                best = Some((0, i, d2));
+            }
+        }
+        for (i, minecart) in self.worlds.minecarts.iter().enumerate() {
+            if minecart.passenger_count() >= 1 {
+                continue;
+            }
+            let d2 = (minecart.position - p).magnitude2();
+            if d2 <= 3.0 * 3.0 && best.map_or(true, |(_, _, bd)| d2 < bd) {
+                best = Some((1, i, d2));
+            }
+        }
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if !mob.is_horse_saddleable() || !mob.horse_saddled {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= 3.0 * 3.0 && best.map_or(true, |(_, _, bd)| d2 < bd) {
+                best = Some((2, i, d2));
+            }
+        }
+        let Some((kind, i, _)) = best else {
+            return false;
+        };
+        let boarded = match kind {
+            0 => self.worlds.boats[i].add_passenger(0),
+            1 => self.worlds.minecarts[i].add_passenger(0),
+            _ => true,
+        };
+        if boarded {
+            if let Some(p) = &mut self.player {
+                p.riding = Some(match kind {
+                    0 => VehicleRef::Boat(i),
+                    1 => VehicleRef::Minecart(i),
+                    _ => VehicleRef::Horse(i),
+                });
+            }
+        }
+        boarded
+    }
+
+    /// `Entity.stopRiding` (accroupi) : éjecte le passager et le pose à côté
+    /// de la monture. `true` si le joueur était monté.
+    pub fn dismount_vehicle(&mut self) -> bool {
+        let Some(mut player) = self.player else {
+            return false;
+        };
+        let Some(vehicle) = player.riding.take() else {
+            return false;
+        };
+        let mut exit = (player.position.x, player.position.y, player.position.z);
+        match vehicle {
+            VehicleRef::Boat(i) => {
+                if let Some(boat) = self.worlds.boats.get_mut(i) {
+                    boat.eject_passenger(0);
+                    let rad = boat.yaw.to_radians();
+                    exit = (
+                        boat.position.x - rad.sin() * 1.0,
+                        boat.position.y,
+                        boat.position.z + rad.cos() * 1.0,
+                    );
+                }
+            }
+            VehicleRef::Minecart(i) => {
+                if let Some(cart) = self.worlds.minecarts.get_mut(i) {
+                    cart.eject_passenger(0);
+                    exit = (cart.position.x, cart.position.y, cart.position.z);
+                }
+            }
+            VehicleRef::Horse(i) => {
+                if let Some(horse) = self.mobs.get_mut(i) {
+                    horse.horse_jump_pending = 0.0;
+                    exit = (horse.position.x, horse.position.y, horse.position.z);
+                }
+            }
+        }
+        player.riding = None;
+        player.position = Point3::new(exit.0, exit.1, exit.2);
+        player.velocity = Vector3::new(0.0, 0.0, 0.0);
+        self.player = Some(player);
+        true
+    }
+
+    /// Interaction cheval (`AbstractHorse.mobInteract`) : selle l'animal avec
+    /// une selle, monte s'il est sellé, ou ouvre `HorseInventoryMenu` en
+    /// s'accroupissant. `true` si le clic droit est consommé.
+    pub fn interact_nearest_horse(&mut self) -> bool {
+        if self.player.is_some_and(|p| p.riding.is_some()) {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let Some(i) = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_horse_saddleable() && m.health > 0.0)
+            .filter(|(_, m)| (m.position - p).magnitude2() <= 9.0)
+            .min_by(|a, b| {
+                (a.1.position - p)
+                    .magnitude2()
+                    .partial_cmp(&(b.1.position - p).magnitude2())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+
+        let held = self.inventory.selected_stack();
+        let held_name = if held.is_empty() {
+            ""
+        } else if held.item {
+            crate::minecraft_data::item_name_by_id(held.id as u32).unwrap_or("")
+        } else {
+            crate::minecraft_data::block_name(held.id)
+        };
+
+        // Selle (`SaddleItem`): équipe le slot 0, consommation hors créatif.
+        if held_name == "saddle" && !self.mobs[i].horse_saddled {
+            self.mobs[i].horse_saddled = true;
+            if !self.game_mode.is_creative_like() {
+                self.inventory.consume_held();
+            }
+            return true;
+        }
+
+        // Coffre (âne/mule/lama) : `AbstractChestedHorse` ajoute 15 slots.
+        if held_name == "chest"
+            && self.mobs[i].can_have_horse_chest()
+            && !self.mobs[i].horse_chest
+        {
+            self.mobs[i].horse_chest = true;
+            if !self.game_mode.is_creative_like() {
+                self.inventory.consume_held();
+            }
+            return true;
+        }
+
+        // Armure de cheval : équipe le slot 1.
+        if held_name.ends_with("_horse_armor")
+            && self.mobs[i].kind == MobKind::Horse
+            && self.mobs[i].variants.horse_armor.is_none()
+        {
+            use crate::render::entity::variants::HorseArmor;
+            let armor = match held_name {
+                "leather_horse_armor" => Some(HorseArmor::Leather),
+                "iron_horse_armor" => Some(HorseArmor::Iron),
+                "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
+                "diamond_horse_armor" => Some(HorseArmor::Diamond),
+                _ => None,
+            };
+            if let Some(armor) = armor {
+                self.mobs[i].variants.horse_armor = Some(armor);
+                if !self.game_mode.is_creative_like() {
+                    self.inventory.consume_held();
+                }
+                return true;
+            }
+        }
+
+        if self.mobs[i].horse_saddled {
+            // `Player.isSecondaryUseActive` : accroupi → inventaire du cheval.
+            if player.sneaking {
+                return self.open_horse_inventory(i);
+            }
+            if let Some(p) = &mut self.player {
+                p.riding = Some(VehicleRef::Horse(i));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// `Sheep.mobInteract` (Sheep.java:234-250) : cisailles sur le mouton le
+    /// plus proche à portée (≤ 3 blocs, 5 en créatif).
+    ///
+    /// Adulte non tondu (`readyForShearing`) → `shear` : `sheared=true`,
+    /// 1 + rand(3) laines de sa couleur lâchées au sol (une entité chacune),
+    /// son `entity.sheep.shear` (`SoundSource.PLAYERS`), `GameEvent.SHEAR`,
+    /// durabilité −1. Mouton déjà tondu ou bébé → `InteractionResult.CONSUME`
+    /// (clic consommé sans effet, sans usure). `false` si aucune cible ou item
+    /// différent de cisailles.
+    pub fn try_shear_nearest_sheep(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let stack = self.inventory.selected_stack();
+        if !stack.item
+            || crate::minecraft_data::item_name_by_id(stack.id as u32) != Some("shears")
+        {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let reach: f32 = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.kind != MobKind::Sheep || mob.is_dead() {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= reach * reach && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        let ready = !self.mobs[i].baby
+            && !self.mobs[i].variants.sheep_sheared.unwrap_or(false);
+        if !ready {
+            // `InteractionResult.CONSUME` : clic absorbé, aucun changement.
+            return true;
+        }
+        let pos = self.mobs[i].position;
+        let color = self.mobs[i].variants.sheep_color.unwrap_or_default();
+        self.mobs[i].variants.sheep_sheared = Some(true);
+        if let Some(a) = &mut self.audio {
+            a.play_named(
+                "entity.sheep.shear",
+                crate::audio::SoundCategory::Player,
+                [pos.x, pos.y + 0.5, pos.z],
+                1.0,
+                1.0,
+            );
+        }
+        let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
+        if let Ok(mut world) = self.world.lock() {
+            crate::world::game_event::emit(
+                &mut world,
+                crate::world::game_event::GameEvent::Shear,
+                [pos.x as f64, pos.y as f64, pos.z as f64],
+                crate::world::game_event::GameEventContext::new(sneaking, None),
+            );
+        }
+        // `shear` : `i = 1 + random.nextInt(3)`, chaque laine lâchée à
+        // `spawnAtLocation(item, 1)` avec une petite vitesse aléatoire.
+        let wool = color.wool_name();
+        if let Some(item_id) = crate::minecraft_data::item_id_u16(wool) {
+            let block_id = crate::app::gameplay::item_render_block(wool);
+            let mut rng = self.rng;
+            let count = 1 + crate::entity::rand_int(&mut rng, 3);
+            for _ in 0..count {
+                let mut ent =
+                    ItemEntity::spawn_item(item_id, block_id, 1, 0, 0, 0, &mut rng);
+                ent.position = Vector3::new(pos.x, pos.y + 1.0, pos.z);
+                ent.prev_position = ent.position;
+                ent.pickup_delay = crate::entity::DEFAULT_PICKUP_DELAY;
+                let dx = crate::entity::rand01(&mut rng) - crate::entity::rand01(&mut rng);
+                let dy = crate::entity::rand01(&mut rng);
+                let dz = crate::entity::rand01(&mut rng) - crate::entity::rand01(&mut rng);
+                ent.velocity = ent.velocity
+                    + Vector3::new(dx * 0.1, dy * 0.05, dz * 0.1);
+                self.items.push(ent);
+            }
+            self.rng = rng;
+        }
+        self.wear_held_tool(1);
+        true
+    }
+
+    /// `Cow.mobInteract` (Cow.java:74-84) : seau vide sur une vache (`Cow`)
+    /// ou un mooshroom (`MushroomCow` hérite de `Cow`) adulte à portée → son
+    /// `entity.cow.milk` joué par le joueur (1,0/1,0) puis `milk_bucket` via
+    /// `ItemUtils.createFilledResult` (`apply_filled_result`). Bébé ou autre
+    /// item → `PASS` (`false`).
+    pub fn try_milk_nearest_cow(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let stack = self.inventory.selected_stack();
+        if !stack.item
+            || crate::minecraft_data::item_name_by_id(stack.id as u32) != Some("bucket")
+        {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let reach: f32 = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if !matches!(mob.kind, MobKind::Cow | MobKind::Mooshroom) || mob.is_dead() {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= reach * reach && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        if self.mobs[i].baby {
+            return false;
+        }
+        let pp = player.position;
+        if let Some(a) = &mut self.audio {
+            a.play_named(
+                "entity.cow.milk",
+                crate::audio::SoundCategory::Player,
+                [pp.x, pp.y + 1.5, pp.z],
+                1.0,
+                1.0,
+            );
+        }
+        self.apply_filled_result("milk_bucket");
+        true
+    }
+
+    /// `MushroomCow.mobInteract` (MushroomCow.java:80-105) : bol sur un
+    /// mooshroom adulte à portée → `mushroom_stew` via
+    /// `ItemUtils.createFilledResult` (sans changer la variante en 1.20.1) et
+    /// son `entity.mooshroom.milk` (source NEUTRE, 1,0/1,0). Enfant ou autre
+    /// item → `PASS` (`false`).
+    pub fn try_bowl_nearest_mooshroom(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let stack = self.inventory.selected_stack();
+        if !stack.item
+            || crate::minecraft_data::item_name_by_id(stack.id as u32) != Some("bowl")
+        {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let reach: f32 = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.kind != MobKind::Mooshroom || mob.is_dead() {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= reach * reach && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        if self.mobs[i].baby {
+            return false;
+        }
+        let pos = self.mobs[i].position;
+        if let Some(a) = &mut self.audio {
+            a.play_named(
+                "entity.mooshroom.milk",
+                crate::audio::SoundCategory::Neutral,
+                [pos.x, pos.y + 0.5, pos.z],
+                1.0,
+                1.0,
+            );
+        }
+        self.apply_filled_result("mushroom_stew");
+        true
+    }
+
+    /// Ouvre `HorseInventoryMenu` pour le cheval `i` (`HorseInventoryScreen`,
+    /// texture `horse.png`). L'index est conservé dans le `Container` pour
+    /// réécrire selle/armure/coffre à la fermeture.
+    pub fn open_horse_inventory(&mut self, i: usize) -> bool {
+        let Some(mob) = self.mobs.get(i) else {
+            return false;
+        };
+        if !crate::entity::mob::is_horse_like(mob.kind) {
+            return false;
+        }
+        let saddle = if mob.horse_saddled {
+            crate::minecraft_data::item_id_by_name("saddle")
+                .map(|id| ItemStack::new(id as u16, 1))
+                .unwrap_or(ItemStack::EMPTY)
+        } else {
+            ItemStack::EMPTY
+        };
+        let armor = mob
+            .variants
+            .horse_armor
+            .and_then(|a| {
+                let name = match a {
+                    crate::render::entity::variants::HorseArmor::Leather => "leather_horse_armor",
+                    crate::render::entity::variants::HorseArmor::Iron => "iron_horse_armor",
+                    crate::render::entity::variants::HorseArmor::Gold => "golden_horse_armor",
+                    crate::render::entity::variants::HorseArmor::Diamond => "diamond_horse_armor",
+                };
+                crate::minecraft_data::item_id_by_name(name)
+            })
+            .map(|id| ItemStack::new(id as u16, 1))
+            .unwrap_or(ItemStack::EMPTY);
+        let state = crate::container::HorseState {
+            saddle,
+            armor,
+            storage: mob.horse_storage.clone(),
+            has_chest: mob.horse_chest,
+            saddleable: mob.is_horse_saddleable(),
+            // `Horse.canWearArmor` seulement (`Llama` porte un tapis, non
+            // modélisé ici).
+            can_wear_armor: mob.kind == MobKind::Horse,
+            name: mob.kind.display_name(),
+        };
+        if self.container.is_some() {
+            self.close_container();
+        }
+        let mut container = crate::container::Container::new_horse(state);
+        container.horse_entity = Some(i);
+        self.container = Some(container);
+        self.inventory.open = true;
+        // Fenêtre de block entity générique (routage clavier/souris/rendu).
+        self.game_state = GameState::Furnace;
+        self.release_mouse();
+        true
+    }
+
+    /// Un tick pour la pêche en cours (lecture de l'eau, touche).
+    pub fn tick_fishing(&mut self) {
+        if !self.worlds.fishing.cast {
+            return;
+        }
+        // `FishingRodItem.use` → `EnchantmentHelper.getFishingSpeedBonus`
+        // (`lure`) et `getFishingLuckBonus` (`luck_of_the_sea`) : relus depuis
+        // la canne tenue à chaque tick (la canne peut être échangée).
+        let lure = self.inventory.held_enchant_level("lure").clamp(0, 3) as u8;
+        let luck = self
+            .inventory
+            .held_enchant_level("luck_of_the_sea")
+            .clamp(0, 3) as u8;
+        self.worlds
+            .fishing
+            .sync_rod_enchantments(lure, luck);
+
+        let mut events = Vec::new();
+        if let Ok(world) = self.world.lock() {
+            events = self.worlds.fishing.tick(&world);
+        }
+        // `FishingHook.catchingFish` : `FISHING_BOBBER_SPLASH` au moment où le
+        // poisson mord (`Bite` = fin de `timeUntilHooked`). Pitch Vanilla
+        // `1,0 + (rand − rand) × 0,4`.
+        if events.iter().any(|e| matches!(e, FishingEvent::Bite)) {
+            if let Some(audio) = &mut self.audio {
+                let pos = self.worlds.fishing.bobber_pos;
+                audio.play_at(
+                    crate::audio::SoundEvent::FishingBobberSplash,
+                    [pos.x, pos.y, pos.z],
+                );
+            }
+        }
+        self.worlds.fishing_events.extend(events);
+        if self.worlds.fishing_events.len() > 128 {
+            let drain = self.worlds.fishing_events.len() - 128;
+            self.worlds.fishing_events.drain(0..drain);
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Persistance de l'état dynamique natif (`entities.json` / `poi.json`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+impl App {
+    /// Capture l'état dynamique du monde natif courant (mobs, items, véhicules,
+    /// boss, raids/Bad Omen/Héros, pêche). Les mondes Java n'appellent jamais
+    /// cette fonction : ils passent par l'export Anvil.
+    pub fn native_entities_snapshot(&self) -> saves::SavedEntities {
+        saves::SavedEntities {
+            mobs: self
+                .mobs
+                .iter()
+                .filter(|mob| mob.health > 0.0)
+                .map(saves::SavedMob::from_mob)
+                .collect(),
+            items: self
+                .items
+                .iter()
+                .map(saves::SavedItemEntity::from_item)
+                .collect(),
+            decorations: self
+                .worlds
+                .decorations
+                .iter()
+                .map(saves::SavedDecoration::from_decoration)
+                .collect(),
+            armor_stands: self
+                .worlds
+                .armor_stands
+                .iter()
+                .map(saves::SavedArmorStand::from_armor_stand)
+                .collect(),
+            boats: self
+                .worlds
+                .boats
+                .iter()
+                .map(saves::SavedBoat::from_boat)
+                .collect(),
+            minecarts: self
+                .worlds
+                .minecarts
+                .iter()
+                .map(saves::SavedMinecart::from_minecart)
+                .collect(),
+            bosses: self
+                .worlds
+                .bosses
+                .iter()
+                .filter(|runtime| !runtime.boss.is_dead())
+                .map(saved_boss_from_runtime)
+                .collect(),
+            next_boss_id: self.worlds.next_boss_id,
+            raids: saves::SavedRaidState::from_app(
+                self.worlds.bad_omen,
+                self.worlds.hero_of_village,
+                &self.worlds.raids,
+                self.worlds.raid_seed,
+            ),
+            fishing: saves::SavedFishing::from_state(&self.worlds.fishing),
+            fishing_xp: self.worlds.fishing_xp,
+            // Le combat n'existe que dans l'End ; ne jamais l'écrire dans le
+            // `entities.json` d'une autre dimension.
+            dragon_fight: if self
+                .world
+                .lock()
+                .ok()
+                .is_some_and(|world| {
+                    world.dimension == crate::world::gen::dimension::Dimension::End
+                })
+            {
+                self.worlds
+                    .end_fight
+                    .as_ref()
+                    .map(saves::SavedDragonFight::from_fight)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Restaure l'état dynamique natif relu de `entities.json`.
+    ///
+    /// Append-only pour les mobs/items/véhicules (le chargement a déjà vidé
+    /// les listes), remplacement pour les boss/raids/pêche. Aucun doublon :
+    /// les listes sont remplacées ou vidées avant l'appel.
+    pub fn restore_native_entities(&mut self, data: &saves::SavedEntities) {
+        let mut rng = self.rng;
+        for saved in &data.mobs {
+            if let Some(mob) = saved.to_mob(&mut rng) {
+                self.mobs.push(mob);
+            }
+        }
+        for saved in &data.items {
+            self.items.push(saved.to_item(&mut rng));
+        }
+        for saved in &data.decorations {
+            if let Some(decoration) = saved.to_decoration() {
+                self.worlds.decorations.push(decoration);
+            }
+        }
+        for saved in &data.armor_stands {
+            self.worlds.armor_stands.push(saved.to_armor_stand());
+        }
+        for saved in &data.boats {
+            if let Some(boat) = saved.to_boat() {
+                self.worlds.boats.push(boat);
+            }
+        }
+        for saved in &data.minecarts {
+            if let Some(cart) = saved.to_minecart() {
+                self.worlds.minecarts.push(cart);
+            }
+        }
+        self.worlds.bosses = data
+            .bosses
+            .iter()
+            .filter_map(saved_boss_to_runtime)
+            .collect();
+        self.worlds.next_boss_id = data.next_boss_id.max(
+            self.worlds
+                .bosses
+                .iter()
+                .map(|b| b.id + 1)
+                .max()
+                .unwrap_or(0),
+        );
+        self.worlds.raids = data.raids.to_manager();
+        // La difficulté est une propriété du niveau, pas du raid sauvegardé.
+        self.worlds
+            .raids
+            .set_difficulty_all(Difficulty::from_u8(self.worlds.difficulty.min(3) as u8));
+        self.worlds.bad_omen = data
+            .raids
+            .bad_omen
+            .min(crate::world::raid::MAX_BAD_OMEN_LEVEL);
+        self.worlds.hero_of_village = data.raids.hero_state();
+        self.worlds.raid_seed = data.raids.raid_seed;
+        self.worlds.fishing = data
+            .fishing
+            .as_ref()
+            .map(saves::SavedFishing::to_state)
+            .unwrap_or_default();
+        self.worlds.fishing_xp = data.fishing_xp;
+        let mut fight_scan_events: Vec<FightEvent> = Vec::new();
+        self.worlds.end_fight = data.dragon_fight.as_ref().map(|saved| {
+            let mut fight = saved.to_fight();
+            if fight.needs_state_scanning {
+                let has_dragon = self
+                    .mobs
+                    .iter()
+                    .any(|mob| mob.kind == MobKind::EnderDragon && !mob.is_dead());
+                let world_info = self
+                    .world
+                    .lock()
+                    .ok()
+                    .map(|world| {
+                        let origin_y = crate::world::gen::with_world_gen_dim(
+                            world.generator.seed(),
+                            crate::world::gen::dimension::Dimension::End,
+                            |generator| generator.end_podium_y(),
+                        )
+                        .unwrap_or(64);
+                        let portal = fight.portal_location.unwrap_or([0, origin_y, 0]);
+                        if fight.portal_location.is_none() {
+                            fight.portal_location = Some(portal);
+                        }
+                        let egg_id =
+                            crate::minecraft_data::id_by_name("dragon_egg").unwrap_or(0);
+                        let has_egg = crate::world::block::block_of_state(world.get_state_world(
+                            portal[0],
+                            portal[1] + crate::entity::boss::DRAGON_EGG_HEIGHT,
+                            portal[2],
+                        )) == egg_id;
+                        let gateway_id =
+                            crate::world::block::portal::end_gateway_block_id();
+                        let has_gateway =
+                            (0..crate::entity::boss::GATEWAY_COUNT as i32).any(|i| {
+                                let angle = 2.0
+                                    * (-std::f64::consts::PI
+                                        + 0.157_079_632_679_489_66 * i as f64);
+                                let x = (crate::entity::boss::GATEWAY_DISTANCE * angle.cos())
+                                    .floor() as i32;
+                                let z = (crate::entity::boss::GATEWAY_DISTANCE * angle.sin())
+                                    .floor() as i32;
+                                crate::world::block::block_of_state(
+                                    world.get_state_world(x, 75, z),
+                                ) == gateway_id
+                            });
+                        let active_portal = end_fight_has_active_exit_portal(&world, portal);
+                        (active_portal, has_egg, has_gateway)
+                    })
+                    .unwrap_or((false, false, false));
+                let (active_portal, has_egg, has_gateway) = world_info;
+                let has_active_exit_portal = active_portal && (has_egg || has_gateway);
+                let events = fight.scan_state(has_active_exit_portal, has_dragon);
+                if active_portal && !has_active_exit_portal {
+                    fight_scan_events.push(FightEvent::SpawnExitPortal { active: false });
+                }
+                fight_scan_events.extend(events);
+                if has_dragon && has_active_exit_portal {
+                    if let Some(uuid) = self
+                        .mobs
+                        .iter()
+                        .find(|mob| {
+                            mob.kind == MobKind::EnderDragon && !mob.is_dead()
+                        })
+                        .and_then(|mob| mob.java_uuid)
+                    {
+                        fight.set_dragon_uuid(Some(uuid));
+                    }
+                }
+            }
+            fight
+        });
+        if !fight_scan_events.is_empty() {
+            self.apply_fight_events(fight_scan_events);
+        }
+        self.rng = rng;
+    }
+
+    /// Remet à zéro l'état dynamique **avant** de charger un autre monde : un
+    /// nouveau monde ne doit hériter ni des boss, ni des raids, ni des
+    /// véhicules, ni de la pêche du précédent.
+    pub fn reset_native_dynamic_state(&mut self) {
+        self.worlds.bosses.clear();
+        self.worlds.boss_projectiles.clear();
+        self.worlds.boss_events.clear();
+        // Nuages de souffle (`AreaEffectCloud`) : registre thread-local, comme
+        // les projectiles de boss ; aucun ne doit survivre au changement de monde.
+        crate::entity::boss::clear_area_effect_clouds();
+        self.worlds.next_boss_id = 0;
+        self.worlds.end_fight = None;
+        self.worlds.raids = crate::world::raid::RaidManager::new();
+        self.worlds.bad_omen = 0;
+        self.worlds.hero_of_village = None;
+        self.worlds.raid_events.clear();
+        self.worlds.raid_seed = 0;
+        self.worlds.boats.clear();
+        self.worlds.minecarts.clear();
+        self.worlds.decorations.clear();
+        self.worlds.armor_stands.clear();
+        self.worlds.vehicle_events.clear();
+        self.worlds.fishing = Default::default();
+        self.worlds.fishing_events.clear();
+        self.worlds.fishing_xp = 0;
+    }
+}
+
+fn boss_phase_name(phase: crate::entity::boss::BossPhase) -> &'static str {
+    use crate::entity::boss::{BossPhase, DragonPhase, WitherPhase};
+    match phase {
+        // Noms historiques conservés pour `saved_boss_to_runtime` (les 7
+        // anciennes phases condensées) ; les 4 phases distinctes ajoutées
+        // (D9) utilisent leur nom Vanilla.
+        BossPhase::Dragon(DragonPhase::HoldingPattern) => "Hover",
+        BossPhase::Dragon(DragonPhase::StrafePlayer) => "Strafe",
+        BossPhase::Dragon(DragonPhase::LandingApproach) => "FlyToPortal",
+        BossPhase::Dragon(DragonPhase::Landing) => "Landing",
+        BossPhase::Dragon(DragonPhase::Takeoff) => "Takeoff",
+        BossPhase::Dragon(DragonPhase::SittingFlaming) => "BreathAttack",
+        BossPhase::Dragon(DragonPhase::SittingScanning) => "SittingScanning",
+        BossPhase::Dragon(DragonPhase::SittingAttacking) => "SittingAttacking",
+        BossPhase::Dragon(DragonPhase::ChargingPlayer) => "ChargingPlayer",
+        BossPhase::Dragon(DragonPhase::Dying) => "Die",
+        BossPhase::Dragon(DragonPhase::Hovering) => "Hovering",
+        BossPhase::Wither(WitherPhase::Chase) => "Chase",
+        BossPhase::Wither(WitherPhase::Hover) => "Hover",
+        BossPhase::Wither(WitherPhase::Flee) => "Flee",
+    }
+}
+
+fn saved_boss_from_runtime(runtime: &BossRuntime) -> saves::SavedBoss {
+    let (kind, seed) = match &runtime.boss {
+        Boss::Dragon(_) => ("dragon", 0x5EED_0001u32),
+        Boss::Wither(_) => ("wither", 0x5EED_0002u32),
+    };
+    save_boss_parts(
+        runtime.id,
+        kind,
+        runtime.boss.health(),
+        runtime.boss.position(),
+        runtime.boss.velocity(),
+        boss_phase_name(runtime.boss.phase()),
+        boss_phase_name(runtime.last_phase),
+        seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_boss_parts(
+    id: u32,
+    kind: &str,
+    health: f32,
+    position: Vector3<f32>,
+    velocity: Vector3<f32>,
+    phase: &str,
+    last_phase: &str,
+    seed: u32,
+) -> saves::SavedBoss {
+    saves::SavedBoss {
+        id,
+        kind: kind.to_string(),
+        health,
+        position: saves::SavedVec3::from_vec(position),
+        velocity: saves::SavedVec3::from_vec(velocity),
+        phase: phase.to_string(),
+        phase_ticks: 0,
+        seed,
+        last_phase: last_phase.to_string(),
+        extra: Default::default(),
+    }
+}
+
+fn saved_boss_to_runtime(saved: &saves::SavedBoss) -> Option<BossRuntime> {
+    use crate::entity::boss::{DragonPhase, WitherPhase};
+    let position = saved.position.to_vec();
+    let mut boss = match saved.kind.as_str() {
+        "dragon" => Boss::Dragon(EnderDragon::new(position, saved.seed.max(1))),
+        "wither" => Boss::Wither(Wither::new(position, saved.seed.max(1))),
+        _ => return None,
+    };
+    if saved.health <= 0.0 {
+        return None;
+    }
+    match &mut boss {
+        Boss::Dragon(dragon) => {
+            dragon.set_health(saved.health);
+            let phase = match saved.phase.as_str() {
+                "Strafe" => Some(DragonPhase::Strafe),
+                "FlyToPortal" => Some(DragonPhase::FlyToPortal),
+                "Landing" => Some(DragonPhase::Landing),
+                "Takeoff" => Some(DragonPhase::Takeoff),
+                "BreathAttack" => Some(DragonPhase::BreathAttack),
+                "Die" => Some(DragonPhase::Die),
+                _ => Some(DragonPhase::Hover),
+            };
+            if let Some(phase) = phase {
+                dragon.set_phase(phase);
+            }
+        }
+        Boss::Wither(wither) => {
+            wither.set_health(saved.health);
+            let phase = match saved.phase.as_str() {
+                "Hover" => Some(WitherPhase::Hover),
+                "Flee" => Some(WitherPhase::Flee),
+                _ => Some(WitherPhase::Chase),
+            };
+            if let Some(phase) = phase {
+                wither.set_phase(phase);
+            }
+        }
+    }
+    Some(BossRuntime {
+        id: saved.id,
+        last_phase: boss.phase(),
+        boss,
+    })
+}
+
+fn is_boss_kind(kind: MobKind) -> bool {
+    matches!(kind, MobKind::EnderDragon | MobKind::Wither)
+}
+
+fn is_raid_illager(kind: MobKind) -> bool {
+    matches!(
+        kind,
+        MobKind::Pillager
+            | MobKind::Vindicator
+            | MobKind::Evoker
+            | MobKind::Ravager
+            | MobKind::Witch
+            | MobKind::Illusioner
+    )
+}
+
+/// `Raid.setLeader` / `PatrollingMonster.finalizeSpawn` : équipe la tête avec
+/// la bannière funeste (`WHITE_BANNER` + motifs) et `setDropChance(HEAD, 2.0)`.
+fn equip_ominous_banner(mob: &mut Mob) {
+    let Some(block_id) = crate::minecraft_data::id_by_name("white_banner") else {
+        return;
+    };
+    mob.set_patrol_leader(true);
+    mob.equipment.head = EquippedItem {
+        stack: ItemStack::new(block_id, 1),
+        meta: Some(ominous_banner_meta()),
+        raw: None,
+        drop_chance: 2.0,
+    };
+    // Index 3 = `EquipmentSlot.HEAD` dans `ArmorDropChances` (pieds→tête).
+    mob.equipment.armor_drop_chances[3] = 2.0;
+    mob.equipment.from_java = true;
+}
+
+fn boss_projectile_speed(kind: BossProjectile) -> f32 {
+    match kind {
+        BossProjectile::DragonFireball => 0.9,
+        BossProjectile::WitherSkull | BossProjectile::BlueWitherSkull => 0.7,
+    }
+}
+
+/// `ThrownPotion.onHitBlock` → `dowseFire` (l.194-206) : le bloc devant la
+/// face, son opposé et les quatre voisins horizontaux. Le moteur éteint `fire`
+/// / `soul_fire` (suppression du bloc) et les feux de camp/bougies allumés
+/// (`lit = false`). Le son Vanilla `block.fire.extinguish` (événement 1009)
+/// n'est pas émis : écart documenté.
+fn douse_fire_area(world: &mut World, block_pos: (i32, i32, i32), normal: (i32, i32, i32)) {
+    let front = (block_pos.0 + normal.0, block_pos.1 + normal.1, block_pos.2 + normal.2);
+    douse_fire_at(world, front);
+    douse_fire_at(
+        world,
+        (front.0 - normal.0, front.1 - normal.1, front.2 - normal.2),
+    );
+    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        douse_fire_at(world, (front.0 + dx, front.1, front.2 + dz));
+    }
+}
+
+/// `ThrownPotion.dowseFire` : `BlockTags.FIRE` → retrait ; bougie/feu de camp
+/// allumés → `lit = false`.
+fn douse_fire_at(world: &mut World, pos: (i32, i32, i32)) {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = crate::world::block::block_of_state(state);
+    let name = crate::minecraft_data::block_name(block);
+    if name == "fire" || name == "soul_fire" {
+        world.set_block_world(pos.0, pos.1, pos.2, crate::world::chunk::BLOCK_AIR);
+        return;
+    }
+    let is_candle = name == "candle" || name.ends_with("_candle");
+    let is_campfire = name == "campfire" || name == "soul_campfire";
+    if (is_candle || is_campfire)
+        && crate::world::block::property(state, "lit") == Some("true")
+    {
+        if let Some(unlit) = crate::world::block::state_with_over(state, &[("lit", "false")]) {
+            world.set_state_world(pos.0, pos.1, pos.2, unlit);
+        }
+    }
+}
+
+fn boss_sound_event(sound: BossSound) -> crate::audio::SoundEvent {
+    use crate::audio::SoundEvent;
+    match sound {
+        BossSound::DragonGrowl => SoundEvent::MobAmbient,
+        BossSound::DragonFlap => SoundEvent::MobAmbient,
+        BossSound::DragonFireball => SoundEvent::BowShoot,
+        BossSound::DragonBreath => SoundEvent::MobAmbient,
+        BossSound::DragonDeath => SoundEvent::MobDeath,
+        BossSound::WitherAmbient => SoundEvent::MobAmbient,
+        BossSound::WitherShoot => SoundEvent::BowShoot,
+        BossSound::WitherSpawn => SoundEvent::MobAmbient,
+        BossSound::WitherDeath => SoundEvent::MobDeath,
+    }
+}
+
+/// `EndDragonFight.hasActiveExitPortal()` : présence d'un bloc `end_portal`
+/// (`TheEndPortalBlockEntity`) dans la zone du podium. Le monde Vanilla scanne
+/// les chunks `-8..8` autour de l'origine ; le moteur vérifie le volume du
+/// podium (seul portail de l'End généré).
+fn end_fight_has_active_exit_portal(world: &World, portal: [i32; 3]) -> bool {
+    let portal_id = crate::world::block::portal::end_portal_block_id();
+    for y in (portal[1] - 1)..=(portal[1] + 1) {
+        for x in (portal[0] - 4)..=(portal[0] + 4) {
+            for z in (portal[2] - 4)..=(portal[2] + 4) {
+                let state = world.get_state_world(x, y, z);
+                if crate::world::block::block_of_state(state) == portal_id {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `EndDragonFight.respawnDragon` : convertit en `end_stone` les blocs
+/// `bedrock`/`end_portal` du motif `exitPortalPattern` centré sur `origin`
+/// (colonne de 3 blocs au-dessus, anneau au niveau du portail, disque de
+/// bedrock en dessous) avant `spawnExitPortal(false)`.
+fn clear_exit_portal_pattern(world: &mut World, origin: [i32; 3]) {
+    use crate::world::gen::blocks::{BLOCK_BEDROCK, BLOCK_END_PORTAL, BLOCK_END_STONE};
+    let (ox, oy, oz) = (origin[0], origin[1], origin[2]);
+    let end_stone = crate::world::block::default_state(BLOCK_END_STONE);
+    let mut positions: Vec<[i32; 3]> = Vec::new();
+    // Couche k=4 (sous l'anneau) : disque `closerThan(origin, 2.5)`.
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            if dx * dx + dz * dz <= 6 {
+                positions.push([ox + dx, oy - 1, oz + dz]);
+            }
+        }
+    }
+    // Couche k=3 (anneau + centre) : `closerThan(2.5) || closerThan(3.5)`.
+    for dx in -3i32..=3 {
+        for dz in -3i32..=3 {
+            let d2 = (dx * dx + dz * dz) as f64;
+            if (d2 >= 6.25 && d2 < 12.25) || (dx == 0 && dz == 0) {
+                positions.push([ox + dx, oy, oz + dz]);
+            }
+        }
+    }
+    // Couches k=0..2 : colonne de 3 blocs au-dessus du centre.
+    for dy in 1i32..=3 {
+        positions.push([ox, oy + dy, oz]);
+    }
+    for [x, y, z] in positions {
+        let state = world.get_state_world(x, y, z);
+        let block = crate::world::block::block_of_state(state);
+        if block == BLOCK_BEDROCK || block == BLOCK_END_PORTAL {
+            world.set_state_world(x, y, z, end_stone);
+        }
+    }
+}
+
+/// `Heightmap.Types.MOTION_BLOCKING` : premier y d'air au-dessus du bloc
+/// solide ou fluide le plus haut de la colonne `(x, z)` (coordonnées locales
+/// de la dimension, identiques aux coordonnées Vanilla dans l'End).
+fn motion_blocking_heightmap_y(world: &World, x: i32, z: i32) -> Option<i32> {
+    let dim = world.dimension;
+    let min_y = dim.min_y();
+    let max_y = min_y + dim.height() - 1;
+    for y in (min_y..=max_y).rev() {
+        let state = world.get_state_world(x, y, z);
+        let block = crate::world::block::block_of_state(state);
+        let solid = crate::minecraft_data::collision_boxes(block)
+            .map(|boxes| !boxes.is_empty())
+            .unwrap_or(false);
+        if solid || crate::minecraft_data::is_fluid(block) {
+            return Some(y + 1);
+        }
+    }
+    Some(min_y)
+}
+
+/// `BlockTags.DRAGON_IMMUNE` (1.20.1, client.jar `data/minecraft/tags/blocks/
+/// dragon_immune.json`).
+fn dragon_immune_block(block: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block),
+        "barrier"
+            | "bedrock"
+            | "end_portal"
+            | "end_portal_frame"
+            | "end_gateway"
+            | "command_block"
+            | "repeating_command_block"
+            | "chain_command_block"
+            | "structure_block"
+            | "jigsaw"
+            | "moving_piston"
+            | "obsidian"
+            | "crying_obsidian"
+            | "end_stone"
+            | "iron_bars"
+            | "respawn_anchor"
+            | "reinforced_deepslate"
+    )
+}
+
+/// `BlockTags.DRAGON_TRANSPARENT` (1.20.1 : `light` + `#minecraft:fire`).
+fn dragon_transparent_block(block: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block),
+        "light" | "fire" | "soul_fire"
+    )
+}
+
+/// `EnderDragon.checkWalls(AABB)` : parcourt les blocs de la boîte.
+///
+/// - bloc non air et non `dragon_transparent` :
+///   - `mobGriefing` et non `dragon_immune` → retiré (`removeBlock`),
+///     `flag1 = true` ;
+///   - sinon `flag = true` (bloc bloquant, `inWall`).
+///
+/// Retourne `(flag, flag1)`. Le `levelEvent(2008, pos)` associé à `flag1` est
+/// une particule cliente (`ParticleTypes.EXPLOSION`) sans bus ici.
+fn dragon_check_walls(
+    world: &mut World,
+    aabb: &crate::physics::Aabb,
+    mob_griefing: bool,
+    rng: &mut u32,
+) -> (bool, bool) {
+    let min_x = aabb.min.x.floor() as i32;
+    let min_y = aabb.min.y.floor() as i32;
+    let min_z = aabb.min.z.floor() as i32;
+    let max_x = aabb.max.x.floor() as i32;
+    let max_y = aabb.max.y.floor() as i32;
+    let max_z = aabb.max.z.floor() as i32;
+    let mut flag = false;
+    let mut flag1 = false;
+    let air = crate::world::block::default_state(crate::world::gen::blocks::BLOCK_AIR);
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                let state = world.get_state_world(x, y, z);
+                if crate::world::block::is_air_state(state) {
+                    continue;
+                }
+                let block = crate::world::block::block_of_state(state);
+                if dragon_transparent_block(block) {
+                    continue;
+                }
+                if mob_griefing && !dragon_immune_block(block) {
+                    if world.set_state_world_no_update(x, y, z, air) {
+                        world.queue_neighbor_update((x, y, z));
+                        flag1 = true;
+                    }
+                } else {
+                    flag = true;
+                }
+            }
+        }
+    }
+    if flag1 {
+        // Position aléatoire dans l'AABB pour `levelEvent(2008, pos, 0)`.
+        let nx = (max_x - min_x + 1).max(1) as u32;
+        let ny = (max_y - min_y + 1).max(1) as u32;
+        let nz = (max_z - min_z + 1).max(1) as u32;
+        let _event_pos = (
+            min_x + crate::entity::rand_int(rng, nx) as i32,
+            min_y + crate::entity::rand_int(rng, ny) as i32,
+            min_z + crate::entity::rand_int(rng, nz) as i32,
+        );
+    }
+    (flag, flag1)
+}
+
+/// `EndPodiumFeature.place` (actif : `end_portal` au centre, inactif : air).
+///
+/// Reproduit exactement la boucle de `EndPodiumFeature` (`PODIUM_RADIUS = 4`,
+/// `closerThan(origin, 2.5)` / `3.5`, colonne de bedrock de 4 et 4 torches).
+fn place_fight_exit_portal(world: &mut World, origin: [i32; 3], active: bool) {
+    use crate::world::gen::blocks::{
+        BLOCK_AIR, BLOCK_BEDROCK, BLOCK_END_PORTAL, BLOCK_END_STONE, BLOCK_WALL_TORCH,
+    };
+    let (ox, oy, oz) = (origin[0], origin[1], origin[2]);
+    let bedrock = crate::world::block::default_state(BLOCK_BEDROCK);
+    let end_stone = crate::world::block::default_state(BLOCK_END_STONE);
+    let air = crate::world::block::default_state(BLOCK_AIR);
+    let portal = crate::world::block::default_state(BLOCK_END_PORTAL);
+
+    // Blocs de la coquille (`betweenClosed((x-4, y-1, z-4), (x+4, y+32, z+4))`).
+    for y in (oy - 1)..=(oy + 32) {
+        for x in (ox - 4)..=(ox + 4) {
+            for z in (oz - 4)..=(oz + 4) {
+                let dx = x - ox;
+                let dy = y - oy;
+                let dz = z - oz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                let inner = d2 <= 6;
+                let outer = d2 <= 12;
+                if !inner && !outer {
+                    continue;
+                }
+                let state = if y < oy {
+                    if inner {
+                        bedrock
+                    } else {
+                        end_stone
+                    }
+                } else if y > oy {
+                    air
+                } else if !inner {
+                    bedrock
+                } else if active {
+                    portal
+                } else {
+                    air
+                };
+                world.set_state_world(x, y, z, state);
+            }
+        }
+    }
+    for i in 0..4 {
+        world.set_state_world(ox, oy + i, oz, bedrock);
+    }
+    // `blockpos2 = origin.above(2)` : torches murales dans les 4 directions.
+    for (dx, dz, facing) in [(0, 1, "south"), (-1, 0, "west"), (0, -1, "north"), (1, 0, "east")] {
+        let state = crate::world::block::state_with(BLOCK_WALL_TORCH, &[("facing", facing)])
+            .unwrap_or_else(|| crate::world::block::default_state(BLOCK_WALL_TORCH));
+        world.set_state_world(ox + dx, oy + 2, oz + dz, state);
+    }
+}
+
+/// `SpikeFeature.placeSpike` (utilisé par `DragonRespawnAnimation`).
+fn place_fight_spike(world: &mut World, spike: &FightSpike) {
+    use crate::world::gen::blocks::{
+        BLOCK_AIR, BLOCK_BEDROCK, BLOCK_IRON_BARS, BLOCK_OBSIDIAN,
+    };
+    let obsidian = crate::world::block::default_state(BLOCK_OBSIDIAN);
+    let air = crate::world::block::default_state(BLOCK_AIR);
+    let i = spike.radius;
+    for y in 0..=(spike.height + 10) {
+        for x in (spike.center_x - i)..=(spike.center_x + i) {
+            for z in (spike.center_z - i)..=(spike.center_z + i) {
+                let dx = x - spike.center_x;
+                let dz = z - spike.center_z;
+                let d2 = dx * dx + dz * dz;
+                if d2 <= i * i + 1 && y < spike.height {
+                    world.set_state_world(x, y, z, obsidian);
+                } else if y > 65 {
+                    world.set_state_world(x, y, z, air);
+                }
+            }
+        }
+    }
+    if spike.guarded {
+        for k in -2i32..=2 {
+            for l in -2i32..=2 {
+                for i1 in 0..=3i32 {
+                    let flag = k.abs() == 2;
+                    let flag1 = l.abs() == 2;
+                    let flag2 = i1 == 3;
+                    if !(flag || flag1 || flag2) {
+                        continue;
+                    }
+                    let flag3 = k == -2 || k == 2 || flag2;
+                    let flag4 = l == -2 || l == 2 || flag2;
+                    let b = |v: bool| if v { "true" } else { "false" };
+                    let state = crate::world::block::state_with(
+                        BLOCK_IRON_BARS,
+                        &[
+                            ("north", b(flag3 && l != -2)),
+                            ("south", b(flag3 && l != 2)),
+                            ("west", b(flag4 && k != -2)),
+                            ("east", b(flag4 && k != 2)),
+                        ],
+                    )
+                    .unwrap_or_else(|| crate::world::block::default_state(BLOCK_IRON_BARS));
+                    world.set_state_world(spike.center_x + k, spike.height + i1, spike.center_z + l, state);
+                }
+            }
+        }
+    }
+    world.set_state_world(
+        spike.center_x,
+        spike.height,
+        spike.center_z,
+        crate::world::block::default_state(BLOCK_BEDROCK),
+    );
+}
+
+/// `EndGatewayFeature.place` : cadre de bedrock + bloc `end_gateway` central.
+fn place_fight_gateway(world: &mut World, origin: [i32; 3]) {
+    use crate::world::gen::blocks::{BLOCK_AIR, BLOCK_BEDROCK, BLOCK_END_GATEWAY};
+    let gateway = crate::world::block::default_state(BLOCK_END_GATEWAY);
+    let bedrock = crate::world::block::default_state(BLOCK_BEDROCK);
+    let air = crate::world::block::default_state(BLOCK_AIR);
+    let (ox, oy, oz) = (origin[0], origin[1], origin[2]);
+    for y in (oy - 2)..=(oy + 2) {
+        for x in (ox - 1)..=(ox + 1) {
+            for z in (oz - 1)..=(oz + 1) {
+                let flag = x == ox;
+                let flag1 = y == oy;
+                let flag2 = z == oz;
+                let flag3 = (y - oy).abs() == 2;
+                let state = if flag && flag1 && flag2 {
+                    gateway
+                } else if flag1 {
+                    air
+                } else if flag3 && flag && flag2 {
+                    bedrock
+                } else if (flag || flag2) && !flag3 {
+                    bedrock
+                } else {
+                    air
+                };
+                world.set_state_world(x, y, z, state);
+            }
+        }
+    }
+}
+
+/// XP d'un mob tué (`Mob.getExperienceReward` / `Mob.xpReward`).
+///
+/// * bébé → **0** (`shouldDropExperience`, demandé pour cette étape) ;
+/// * slime/magma cube → `size` (`Slime.setSize` : `xpReward = i`) ;
+/// * sinon → table Vanilla du registre ([`MobKind::xp_points_sized`]).
+///
+/// Valeur déterministe (borne haute pour les animaux `1 + rand(3)`) : le
+/// tirage Vanilla et les orbes d'XP viendront avec `entity::xp_orb`.
+fn xp_reward_for(mob: &Mob) -> i32 {
+    if mob.baby {
+        0
+    } else {
+        mob.kind.xp_points_sized(mob.size)
+    }
+}
+
+/// Convertit un compound `ItemStack` Java (equipement d'un mob) en
+/// [`ItemEntity`] moteur ; l'UUID Java est généré à la création. `None` si
+/// l'item n'est pas dans le registre d'items.
+fn item_from_java_stack(stack: &Tag, position: Vector3<f32>, rng: &mut u32) -> Option<ItemEntity> {
+    let name = stack.get("id")?.as_str()?;
+    let lookup = name.strip_prefix("minecraft:").unwrap_or(name);
+    let item_id =
+        crate::minecraft_data::item_id_by_name(lookup).and_then(|id| u16::try_from(id).ok())?;
+    let block_id = crate::minecraft_data::id_by_name(lookup).unwrap_or(0);
+    let count = stack
+        .get("Count")
+        .and_then(Tag::as_i8)
+        .map(|v| v.max(0) as u32)
+        .unwrap_or(1)
+        .max(1);
+    let mut item = ItemEntity::spawn_item(
+        item_id,
+        block_id,
+        count,
+        position.x.floor() as i32,
+        position.y.floor() as i32,
+        position.z.floor() as i32,
+        rng,
+    );
+    // `LivingEntity.spawnAtLocation` : le drop apparaît au centre du mob.
+    item.position = Vector3::new(position.x, position.y + 0.5, position.z);
+    item.prev_position = item.position;
+    item.pickup_delay = crate::entity::DEFAULT_PICKUP_DELAY;
+    item.meta = crate::world::java_entity::item_meta_from_nbt(stack);
+    Some(item)
+}
+
+fn raw_f64s(tag: Option<&Tag>) -> Option<[f64; 3]> {
+    let list = tag?.as_list()?;
+    let f = |t: &Tag| match t {
+        Tag::Double(v) => Some(*v),
+        Tag::Float(v) => Some(f64::from(*v)),
+        _ => None,
+    };
+    Some([f(list.first()?)?, f(list.get(1)?)?, f(list.get(2)?)?])
+}
+
+fn raw_f32s(tag: Option<&Tag>) -> Option<[f32; 2]> {
+    let list = tag?.as_list()?;
+    let f = |t: &Tag| match t {
+        Tag::Float(v) => Some(*v),
+        Tag::Double(v) => Some(*v as f32),
+        _ => None,
+    };
+    Some([f(list.first()?)?, f(list.get(1)?)?])
+}
+
+/// Valeur flottante d'un tag NBT numérique (Float/Double/Int…), pour les
+/// champs `Health`/`Motion` des entités de templates de structures.
+fn tag_f32_value(tag: &Tag) -> Option<f32> {
+    match tag {
+        Tag::Float(v) => Some(*v),
+        Tag::Double(v) => Some(*v as f32),
+        Tag::Int(v) => Some(*v as f32),
+        Tag::Long(v) => Some(*v as f32),
+        Tag::Short(v) => Some(*v as f32),
+        Tag::Byte(v) => Some(*v as f32),
+        _ => None,
+    }
+}
+
+/// Id d'item `arrow` (`items.json` : 761 en 1.20.1) — `Items.ARROW`
+/// (`AbstractArrow.getPickupItem`). `None` sans registre d'items chargé.
+pub(crate) fn arrow_item_id() -> Option<u16> {
+    crate::minecraft_data::item_id_by_name("arrow").and_then(|id| u16::try_from(id).ok())
+}
+
+/// Intersection rayon → AABB (slab method) : distance d'entrée si elle tombe
+/// dans `[0, max_dist]`, sinon `None`. Utilisé par l'attaque (`attack_mob`).
+fn ray_aabb(
+    origin: Point3<f32>,
+    dir: Vector3<f32>,
+    aabb: crate::physics::collision::Aabb,
+    max_dist: f32,
+) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_dist;
+    for axis in 0..3 {
+        let (o, d) = match axis {
+            0 => (origin.x, dir.x),
+            1 => (origin.y, dir.y),
+            _ => (origin.z, dir.z),
+        };
+        let (lo, hi) = match axis {
+            0 => (aabb.min.x, aabb.max.x),
+            1 => (aabb.min.y, aabb.max.y),
+            _ => (aabb.min.z, aabb.max.z),
+        };
+        if d.abs() < 1e-6 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let (mut t1, mut t2) = ((lo - o) * inv, (hi - o) * inv);
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::mob::{Goal, Mob};
+    use crate::entity::registry::MobKind;
+    use crate::inventory::ItemStack;
+    use crate::physics::PlayerPhysics;
+    use crate::world::chunk::BLOCK_STONE;
+    use crate::world::world::World;
+    use std::sync::{Arc, Mutex};
+
+    fn flat_app() -> App {
+        let mut app = App::new();
+        app.audio = None;
+        // Les tests historiques de spawn/mobs travaillent avec la règle
+        // `doMobSpawning` **active** ; le défaut false (et sa purge) est testé
+        // par `do_mob_spawning_false_*` et `do_mob_spawning_reactive_*`.
+        app.game_rules.set("doMobSpawning", 1);
+        app.mob_spawning_purged = false;
+        let mut world = World::with_seed(41);
+        for cx in -3..=3 {
+            for cz in -3..=3 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        // Plateforme de pierre **à la hauteur du générateur**, couvrant tout le
+        // rayon de spawn (24-48) : le test ne dépend ni du terrain réellement
+        // généré (mer, montagnes) ni de la cohérence de `get_height`.
+        let h = world.get_height(8.5, 8.5);
+        for x in -40..=56 {
+            for z in -40..=56 {
+                world.set_block_world(x, h, z, BLOCK_STONE);
+                world.set_block_world(x, h + 1, z, 0);
+                world.set_block_world(x, h + 2, z, 0);
+            }
+        }
+        app.world = Arc::new(Mutex::new(world));
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, (h + 1) as f32, 8.5)));
+        app
+    }
+
+    /// Import Java : l'id d'item Anvil (`minecraft:azalea`) est converti en
+    /// id Prismarine sans namespace.
+    #[test]
+    fn spawn_java_item_avec_namespace() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = App::new();
+        app.audio = None;
+        let entities = vec![crate::world::java::JavaEntity {
+            id: "minecraft:item".to_string(),
+            pos: Point3::new(0.5, 100.0, 0.5),
+            health: None,
+            item: Some(("minecraft:azalea".to_string(), 2)),
+            item_meta: None,
+            uuid: None,
+            raw: mc_anvil::nbt::Tag::End,
+        }];
+        app.spawn_java_entities(&entities);
+        assert_eq!(app.items.len(), 1);
+        let expected = crate::minecraft_data::item_id_by_name("azalea").unwrap() as u16;
+        assert_eq!(app.items[0].item_id, expected);
+        assert_eq!(app.items[0].count, 2);
+    }
+
+    /// Import Java : un cadre d'objet NBT (UUID + `Item`) est instancié dans
+    /// `WorldsUi::decorations` et son NBT brut est conservé pour l'export.
+    #[test]
+    fn spawn_java_item_frame() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::decoration::{Decoration, ItemFrame};
+        use crate::world::chunk::Face;
+        let uuid = [7, 8, 9, 10];
+        let mut frame = ItemFrame::new([2, 70, 3], Face::North, false, Some(uuid));
+        frame.set_rotation(4);
+        frame.item = ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16,
+            1,
+        );
+        let decoration = Decoration::Frame(frame);
+        let raw = crate::world::java_entity::decoration_nbt(None, uuid, &decoration);
+        let entities = vec![crate::world::java::JavaEntity {
+            id: "minecraft:item_frame".to_string(),
+            pos: Point3::new(2.5, 70.5, 3.5),
+            health: None,
+            item: None,
+            item_meta: None,
+            uuid: Some(uuid),
+            raw,
+        }];
+        let mut app = App::new();
+        app.audio = None;
+        app.spawn_java_entities(&entities);
+        assert_eq!(app.worlds.decorations.len(), 1);
+        let Decoration::Frame(frame) = &app.worlds.decorations[0] else {
+            panic!("cadre attendu");
+        };
+        assert_eq!(frame.tile, [2, 70, 3]);
+        assert_eq!(frame.direction, Face::North);
+        assert_eq!(frame.rotation, 4);
+        assert!(app.java_entity_raw.contains_key(&uuid));
+    }
+
+    /// Attaque au clic gauche (P5b) : le mob droit devant prend 1 dégât + du
+    /// recul ; un mob hors de portée n'est pas touché.
+    #[test]
+    fn attaque_touche_le_mob_devant_et_respecte_la_portee() {
+        let mut app = flat_app();
+        let player = app.player.expect("joueur");
+        let eye = player.eye_position();
+        let dir = player.camera.forward_vector();
+        let front = Vector3::new(eye.x + dir.x * 2.0, player.position.y, eye.z + dir.z * 2.0);
+        app.mobs
+            .push(Mob::new(MobKind::Zombie, front, &mut app.rng));
+        let before = app.mobs[0].health;
+        assert!(app.attack_mob(), "mob à 2 blocs : touché");
+        assert!(app.mobs[0].health < before, "dégâts appliqués");
+        assert!(
+            app.mobs[0].velocity.x.abs() + app.mobs[0].velocity.z.abs() > 0.0,
+            "recul horizontal appliqué"
+        );
+
+        // Un mob à 10 blocs (hors portée survie) n'est pas touché.
+        app.mobs.clear();
+        let far = Vector3::new(
+            eye.x + dir.x * 10.0,
+            player.position.y,
+            eye.z + dir.z * 10.0,
+        );
+        app.mobs.push(Mob::new(MobKind::Cow, far, &mut app.rng));
+        assert!(!app.attack_mob(), "hors portée (10 blocs) : rien");
+    }
+
+    /// **`doMobSpawning` éteinte (défaut)** : aucun nouveau spawn naturel,
+    /// mais les mobs existants (sauvegardés, invoqués…) restent.
+    #[test]
+    fn do_mob_spawning_false_bloque_le_spawn_sans_purger() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0); // règle éteinte (défaut projet)
+        app.mob_spawn_cooldown = 1; // un cycle de spawn dès le prochain tick
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 5u32;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        ));
+        for _ in 0..60 {
+            app.update_mobs();
+        }
+        assert_eq!(
+            app.mobs.len(),
+            1,
+            "le mob existant survit, aucun spawn naturel"
+        );
+
+        // `/summon` règle éteinte : le mob est conservé.
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        ));
+        for _ in 0..60 {
+            app.update_mobs();
+        }
+        assert_eq!(app.mobs.len(), 2, "un mob invoqué règle éteinte reste");
+    }
+
+    /// **`doMobSpawning` rallumée** : le cycle de spawn repart ; repassée à
+    /// false, les mobs existants restent (Vanilla ne les retire pas).
+    #[test]
+    fn do_mob_spawning_reactive_sans_purge_au_changement() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        app.sync_mob_spawning_rule();
+        app.mob_spawn_cooldown = 1;
+        app.rng = 0xDEAD_BEEFu32;
+        for _ in 0..40 {
+            app.update_mobs();
+        }
+        assert!(app.mobs.is_empty(), "règle éteinte : aucun spawn");
+
+        // `/gamerule doMobSpawning true` → spawn à nouveau.
+        app.game_rules.set("doMobSpawning", 1);
+        app.sync_mob_spawning_rule();
+        for _ in 0..40 {
+            app.update_mobs();
+        }
+        let before = app.mobs.len();
+        assert!(before > 0, "règle rallumée : les mobs spawnent");
+
+        // `/gamerule doMobSpawning false` → plus de spawn, mobs conservés.
+        app.game_rules.set("doMobSpawning", 0);
+        app.sync_mob_spawning_rule();
+        assert_eq!(app.mobs.len(), before, "mobs conservés au changement");
+    }
+
+    /// **Spectateur** : l'IA ignore le joueur (pas de `MeleeAttack`) et aucun
+    /// dégât ne remonte, même avec la règle de spawn active.
+    #[test]
+    fn spectateur_ignore_par_l_ia_et_invulnerable() {
+        let mut app = flat_app();
+        app.set_game_mode(gamerules::GameMode::Spectator);
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 7u32;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 0.9, p.y, p.z),
+            &mut rng,
+        ));
+        app.mob_spawn_cooldown = i32::MAX;
+        let mut total = 0.0f32;
+        for _ in 0..60 {
+            if let Some(d) = app.update_mobs() {
+                total += d;
+            }
+        }
+        assert_eq!(total, 0.0, "le spectateur ne prend aucun dégât");
+        assert_ne!(
+            app.mobs[0].ai.active,
+            Some(Goal::MeleeAttack),
+            "l'IA ignore le spectateur (pas de cible)"
+        );
+    }
+
+    /// **Créatif** : le monstre poursuit toujours mais ses coups ne blessent
+    /// pas le joueur (`is_invulnerable`, mission « aucun dégât »).
+    #[test]
+    fn creatif_ne_prend_pas_de_degats_des_mobs() {
+        let mut app = flat_app();
+        app.set_game_mode(gamerules::GameMode::Creative);
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 9u32;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 0.9, p.y, p.z),
+            &mut rng,
+        ));
+        app.mob_spawn_cooldown = i32::MAX;
+        let mut total = 0.0f32;
+        for _ in 0..60 {
+            if let Some(d) = app.update_mobs() {
+                total += d;
+            }
+        }
+        assert_eq!(total, 0.0, "créatif : aucun dégât");
+        assert_eq!(
+            app.mobs[0].ai.active,
+            Some(Goal::MeleeAttack),
+            "le zombie poursuit quand même un joueur créatif"
+        );
+    }
+
+    /// Collision joueur↔mob : le joueur en mouvement est repoussé hors de
+    /// l'AABB (pas de traversée) ; un joueur immobile n'est pas dérivé, c'est
+    /// le mob qui est repoussé.
+    #[test]
+    fn collision_joueur_mob_repousse_le_mobile() {
+        let mut app = flat_app();
+        let mut rng = 3u32;
+        // 1) Joueur en mouvement : il est repoussé hors du mob.
+        app.player.as_mut().unwrap().velocity = Vector3::new(0.2, 0.0, 0.0);
+        let p0 = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p0.x, p0.y, p0.z),
+            &mut rng,
+        ));
+        app.push_player_out_of_mobs();
+        let player = app.player.as_ref().unwrap();
+        assert!(
+            !player.aabb().intersects(&app.mobs[0].aabb()),
+            "plus d'intersection"
+        );
+        let moved = (player.position.x - p0.x).abs() + (player.position.z - p0.z).abs();
+        assert!(moved > 0.3, "le joueur doit être décalé : {moved}");
+
+        // Direction du rejet : joueur à gauche du mob (x - 0.45), il doit être
+        // poussé vers la gauche (−X), pas aspiré à travers le mob (+X).
+        let mut app2 = flat_app();
+        {
+            let p = app2.player.as_mut().unwrap();
+            p.position.x = 0.0;
+            p.position.z = 0.0;
+            p.prev_position = p.position;
+            p.velocity = Vector3::new(0.2, 0.0, 0.0);
+        }
+        let mut rng2 = 7u32;
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(0.45, 0.0, 0.0), &mut rng2);
+        cow.position.y = app2.player.as_ref().unwrap().position.y;
+        app2.mobs.push(cow);
+        app2.push_player_out_of_mobs();
+        let px2 = app2.player.as_ref().unwrap().position.x;
+        assert!(px2 < -0.1, "le joueur doit être repoussé vers −X, reçu x={px2}");
+        assert!(
+            !app2.player.as_ref().unwrap().aabb().intersects(&app2.mobs[0].aabb()),
+            "plus d'intersection après rejet"
+        );
+
+        // 2) Joueur immobile : c'est le mob qui est repoussé (aucune dérive).
+        app.player.as_mut().unwrap().velocity = Vector3::new(0.0, 0.0, 0.0);
+        let px = app.player.as_ref().unwrap().position;
+        app.mobs[0].position = Vector3::new(px.x, px.y, px.z);
+        app.push_player_out_of_mobs();
+        let player = app.player.as_ref().unwrap();
+        assert_eq!(player.position, px, "le joueur immobile ne bouge pas");
+        assert!(!player.aabb().intersects(&app.mobs[0].aabb()));
+        let mob_moved =
+            (app.mobs[0].position.x - px.x).abs() + (app.mobs[0].position.z - px.z).abs();
+        assert!(mob_moved > 0.3, "le mob doit être repoussé : {mob_moved}");
+    }
+
+    /// `update_mobs` : physique + IA + cycle de spawn tournent sans panique et
+    /// les mobs proches restent dans le monde.
+    #[test]
+    fn update_mobs_tick_et_spawn() {
+        let mut app = flat_app();
+        // Horloge de spawn à 1 tick : un cycle au prochain tick.
+        app.mob_spawn_cooldown = 1;
+        app.rng = 0xDEAD_BEEFu32;
+        for _ in 0..40 {
+            app.update_mobs();
+        }
+        // Le cycle de spawn a tourné (jour → créatures autour du joueur).
+        assert!(!app.mobs.is_empty(), "des mobs doivent apparaître");
+        for m in &app.mobs {
+            assert!(m.position.y.is_finite() && m.position.y >= 0.0);
+        }
+    }
+
+    /// **Chunk déchargé** : un mob laissé derrière le joueur ne doit plus être
+    /// tické (Vanilla `EntityTickList` : seuls les chunks chargés avancent
+    /// leurs entités). Sans ce test, la gravité le faisait tomber à travers le
+    /// vide (`get_block` = air hors chunk) jusqu'à disparaître sous le monde.
+    #[test]
+    fn mob_hors_chunk_charge_ne_tombe_pas() {
+        let mut app = flat_app();
+        let mut rng = 3u32;
+        let start = Vector3::new(400.5, 70.0, 400.5); // chunk (25, 25) non chargé
+        // UUID Java : le mob est persistant (`despawn_far` ne le retire pas),
+        // comme les entités importées/villageois de la sauvegarde du joueur.
+        let mut mob = Mob::new(MobKind::Zombie, start, &mut rng);
+        mob.java_uuid = Some([1, 2, 3, 4]);
+        mob.prev_position = mob.position;
+        app.mobs.push(mob);
+        for _ in 0..40 {
+            app.update_mobs();
+        }
+        let mob = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::Zombie && (m.position.x - start.x).abs() < 1e-3)
+            .expect("le mob persistant lointain est conservé");
+        assert!(
+            (mob.position.y - start.y).abs() < 1e-4,
+            "mob hors chunk tické : y = {} (chute)",
+            mob.position.y
+        );
+        assert_eq!(mob.age_ticks, 0, "aucun tick d'âge hors chunk chargé");
+    }
+
+    /// **Dégâts joueur (P5b)** : un zombie au contact fait remonter sa somme de
+    /// dégâts par `update_mobs` (à appliquer via `entity::PlayerHealth`).
+    #[test]
+    fn update_mobs_retourne_les_degats_du_zombie() {
+        let mut app = flat_app();
+        let mut rng = 7u32;
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 0.9, p.y, p.z),
+            &mut rng,
+        ));
+        let mut total = 0.0f32;
+        for _ in 0..60 {
+            if let Some(d) = app.update_mobs() {
+                total += d;
+            }
+        }
+        assert!(total >= 2.0, "le zombie doit infliger des dégâts : {total}");
+    }
+
+    /// **Butin (P5b)** : un mob tué laisse ses drops dès la mort, puis son
+    /// cadavre reste 20 ticks (`deathTime`) avant retrait — sans second drop.
+    #[test]
+    fn mort_du_mob_laisse_le_butin() {
+        let mut app = flat_app();
+        let mut rng = 11u32;
+        let p = app.player.as_ref().unwrap().position;
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        assert!(cow.hurt(100.0));
+        app.mobs.push(cow);
+        app.mob_spawn_cooldown = i32::MAX; // pas de spawn parasite
+        app.update_mobs();
+        // Le butin tombe dès le premier tick mort (`LivingEntity.die`).
+        let drop_count = app.items.len();
+        assert!(drop_count > 0, "le butin doit apparaître");
+        for it in &app.items {
+            assert!(it.count >= 1 && it.block_id != 0);
+        }
+        // Le cadavre reste pour l'animation de mort : 1 tick écoulé.
+        assert_eq!(app.mobs.len(), 1, "le cadavre reste 20 ticks");
+        assert_eq!(app.mobs[0].death_time, 1);
+        // 18 ticks de plus : encore présent à 19.
+        for _ in 0..18 {
+            app.update_mobs();
+        }
+        assert_eq!(app.mobs[0].death_time, 19);
+        assert_eq!(app.mobs.len(), 1, "retrait seulement à deathTime == 20");
+        // 20ᵉ tick : retrait, sans dupliquer le butin.
+        app.update_mobs();
+        assert!(app.mobs.is_empty(), "le mob mort est retiré à 20 ticks");
+        assert_eq!(app.items.len(), drop_count, "un seul drop par mort");
+    }
+
+    /// Catalyseur sculk : `LivingEntity.die` émet `ENTITY_DIE` ; un
+    /// catalyseur à moins de 8 blocs consomme l'XP de la vache (curseur) et
+    /// fait bloomer son bloc.
+    #[test]
+    fn mort_du_mob_declenche_le_catalyseur_sculk() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let cow_pos = Vector3::new(p.x + 6.0, p.y, p.z);
+        let catalyst_pos = (
+            cow_pos.x.floor() as i32,
+            cow_pos.y.floor() as i32 + 2,
+            cow_pos.z.floor() as i32,
+        );
+        {
+            let mut world = app.world.lock().unwrap();
+            assert!(crate::world::block_entity::sculk_catalyst::install(
+                &mut world,
+                catalyst_pos
+            ));
+        }
+        let mut rng = 13u32;
+        let mut cow = Mob::new(MobKind::Cow, cow_pos, &mut rng);
+        assert!(cow.hurt(100.0));
+        app.mobs.push(cow);
+        app.mob_spawn_cooldown = i32::MAX;
+        app.update_mobs();
+        {
+            let mut world = app.world.lock().unwrap();
+            let state = world.get_state_world(
+                catalyst_pos.0,
+                catalyst_pos.1,
+                catalyst_pos.2,
+            );
+            assert!(
+                crate::world::block_entity::sculk_catalyst::is_bloom(state),
+                "bloom=true après la mort du mob"
+            );
+            let st = crate::world::block_entity::sculk_catalyst::state_at(
+                &world,
+                catalyst_pos,
+            )
+            .expect("état du catalyseur");
+            let charge: i32 = st.spreader.cursors.iter().map(|c| c.charge).sum();
+            assert!(charge > 0, "XP du mob convertie en charge de propagation");
+            let effects = world.take_sculk_catalyst_effects();
+            assert!(effects
+                .iter()
+                .any(|e| e.sound == crate::world::block_entity::sculk_catalyst::SOUND_BLOOM));
+            crate::world::block_entity::sculk_catalyst::forget(&mut world, catalyst_pos);
+        }
+    }
+
+    /// Looting (`LivingEntity.dropAllDeathLoot`) : l'épée tenue en main avec
+    /// Looting III augmente le butin des vaches tuées par le joueur ; sans
+    /// crédit de mise à mort au joueur, le butin reste dans les bornes de base.
+    #[test]
+    fn butin_looting_du_joueur_et_credit_de_mort() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let equip_looting_sword = |app: &mut App| {
+            let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+            app.inventory.select_slot(0);
+            app.inventory.slots[0] = ItemStack::new_item(sword, 1);
+            let mut meta = crate::minecraft_data::ItemMeta::new();
+            assert!(meta.add("looting", 3));
+            app.inventory.set_meta(0, Some(meta));
+        };
+        let leather = drops::item_id("leather").unwrap();
+        let beef = drops::item_id("beef").unwrap();
+
+        // 48 vaches tuées par le joueur avec Looting III : les quantités
+        // dépassent forcément les bornes sans Looting (cuir ≤ 2, bœuf ≤ 3).
+        let mut app = flat_app();
+        equip_looting_sword(&mut app);
+        app.mob_spawn_cooldown = i32::MAX;
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x0A11_0C47u32;
+        for i in 0..48 {
+            let mut cow = Mob::new(
+                MobKind::Cow,
+                Vector3::new(p.x + 5.0 + (i % 8) as f32 * 0.4, p.y, p.z + (i / 8) as f32 * 0.4),
+                &mut rng,
+            );
+            assert!(cow.hurt_from_player(100.0));
+            app.mobs.push(cow);
+        }
+        app.update_mobs();
+        let (mut max_leather, mut max_beef) = (0u32, 0u32);
+        for it in &app.items {
+            if it.item_id == leather {
+                assert!(it.count <= 5, "cuir {} avec Looting III", it.count);
+                max_leather = max_leather.max(it.count);
+            } else if it.item_id == beef {
+                assert!(it.count <= 6, "bœuf {} avec Looting III", it.count);
+                max_beef = max_beef.max(it.count);
+            }
+        }
+        assert!(
+            max_leather >= 3 || max_beef >= 4,
+            "Looting III doit dépasser les bornes : cuir {max_leather}, bœuf {max_beef}"
+        );
+
+        // Mêmes vaches tuées hors crédit joueur (`hurt` direct, pas
+        // `hurt_from_player`) : le Looting tenu ne s'applique pas.
+        let mut app = flat_app();
+        equip_looting_sword(&mut app);
+        app.mob_spawn_cooldown = i32::MAX;
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x0B22_0D58u32;
+        for i in 0..64 {
+            let mut cow = Mob::new(
+                MobKind::Cow,
+                Vector3::new(p.x + 5.0 + (i % 8) as f32 * 0.4, p.y, p.z + (i / 8) as f32 * 0.4),
+                &mut rng,
+            );
+            assert!(cow.hurt(100.0));
+            assert!(!cow.hurt_by_player);
+            app.mobs.push(cow);
+        }
+        app.update_mobs();
+        assert!(!app.items.is_empty());
+        for it in &app.items {
+            if it.item_id == leather {
+                assert!(it.count <= 2, "sans crédit joueur : cuir {}", it.count);
+            } else if it.item_id == beef {
+                assert!(it.count <= 3, "sans crédit joueur : bœuf {}", it.count);
+            }
+        }
+    }
+
+    /// **XP au kill** : un zombie adulte crédite 5 XP (`Monster.xpReward`),
+    /// deux zombies passent au niveau 1 (7 XP requis) ; un bébé et un mob
+    /// désépawné ne donnent rien ; un slime crédite sa `size`.
+    #[test]
+    fn mort_credite_l_xp_vanilla_et_ignore_bebes_deseapwn() {
+        let mut app = flat_app();
+        let mut rng = 17u32;
+        let p = app.player.as_ref().unwrap().position;
+        app.mob_spawn_cooldown = i32::MAX;
+        let spawn = |app: &mut App, kind, dx: f32, baby: bool, rng: &mut u32| {
+            let pos = Vector3::new(p.x + dx, p.y, p.z);
+            let mut mob = if baby {
+                Mob::new_baby(kind, pos, rng)
+            } else {
+                Mob::new(kind, pos, rng)
+            };
+            assert!(mob.hurt(10_000.0));
+            app.mobs.push(mob);
+        };
+        // XP Vanilla : des orbes tombent au sol ; le joueur les ramasse
+        // (`ExperienceOrb.award` + `update_experience_orbs`).
+        let orb_total =
+            || crate::entity::xp_orb::with_xp_orbs(|l| l.iter().map(|o| o.value).sum::<i32>());
+        let mut pickup = |app: &mut App| {
+            // Toutes les orbes du tirage sont à la même position (award) :
+            // une passe les ramasse toutes.
+            let saved = app.player.as_ref().unwrap().position;
+            for _ in 0..64 {
+                let Some(pos) =
+                    crate::entity::xp_orb::with_xp_orbs(|l| l.first().map(|o| o.position))
+                else {
+                    break;
+                };
+                app.player.as_mut().unwrap().position = Point3::new(pos.x, pos.y, pos.z);
+                app.update_experience_orbs();
+            }
+            app.player.as_mut().unwrap().position = saved;
+        };
+
+        assert_eq!(app.worlds.experience.total, 0);
+        spawn(&mut app, MobKind::Zombie, 6.0, false, &mut rng);
+        app.update_mobs();
+        assert_eq!(orb_total(), 5, "zombie adulte : orbes totalisant 5 XP");
+        assert_eq!(app.worlds.experience.total, 0, "XP au ramassage seulement");
+        pickup(&mut app);
+        assert_eq!(app.worlds.experience.total, 5, "zombie adulte : 5 XP");
+        assert_eq!(app.worlds.experience.level, 0, "5 XP < 7 (niveau 1)");
+
+        spawn(&mut app, MobKind::Zombie, 6.0, false, &mut rng);
+        app.update_mobs();
+        assert_eq!(orb_total(), 5);
+        pickup(&mut app);
+        assert_eq!(app.worlds.experience.total, 10);
+        assert_eq!(app.worlds.experience.level, 1, "10 XP ≥ 7 : niveau 1");
+
+        // Bébé : 0 XP (même un zombie, dont Vanilla multiplie pourtant par 2,5).
+        spawn(&mut app, MobKind::Zombie, 6.0, true, &mut rng);
+        app.update_mobs();
+        assert_eq!(orb_total(), 0, "bébé : aucune orbe");
+        assert_eq!(app.worlds.experience.total, 10, "bébé : aucune XP");
+
+        // Désépawn (> 160 blocs) : retiré sans XP.
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(p.x + 200.0, p.y, p.z), &mut rng);
+        cow.health = cow.health.max(1.0);
+        app.mobs.push(cow);
+        app.update_mobs();
+        assert!(
+            app.mobs.iter().all(|m| m.kind != MobKind::Cow),
+            "la vache lointaine est désépawnée"
+        );
+        assert_eq!(orb_total(), 0, "désépawn : aucune orbe");
+        assert_eq!(app.worlds.experience.total, 10, "désépawn : aucune XP");
+
+        // Slime : XP = taille (`Slime.setSize`), pas la valeur du registre.
+        let mut slime = Mob::new(MobKind::Slime, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        slime.size = 2;
+        assert!(slime.hurt(10_000.0));
+        app.mobs.push(slime);
+        app.update_mobs();
+        assert_eq!(orb_total(), 2, "slime taille 2 : orbe de 2 XP");
+        pickup(&mut app);
+        assert_eq!(app.worlds.experience.total, 12, "slime taille 2 : 2 XP");
+    }
+
+    /// **`doMobLoot`** : coupe le butin de table, `dropCustomDeathLoot`
+    /// (bannière funeste), l'XP des mobs et le butin/XP du Wither ; Bad Omen
+    /// reste appliqué et l'œuf du dragon n'est pas concerné par la règle.
+    #[test]
+    fn do_mob_loot_conditionne_butin_et_xp() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let orb_count =
+            || crate::entity::xp_orb::with_xp_orbs(|l| l.len());
+        crate::entity::xp_orb::clear_xp_orbs();
+        let mut app = flat_app();
+        app.mob_spawn_cooldown = i32::MAX;
+        app.game_rules.set("doMobLoot", 0);
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 23u32;
+
+        // Vache : ni butin, ni orbe d'XP.
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        cow.hurt_by_player = true;
+        assert!(cow.hurt(10_000.0));
+        app.mobs.push(cow);
+        app.update_mobs();
+        assert!(app.items.is_empty(), "aucun butin de vache");
+        assert_eq!(orb_count(), 0, "aucune orbe d'XP de vache");
+
+        // Chef de patrouille : la bannière ne tombe pas, Bad Omen s'applique.
+        let mut patrol = Mob::new(
+            MobKind::Pillager,
+            Vector3::new(p.x + 7.0, p.y, p.z),
+            &mut rng,
+        );
+        equip_ominous_banner(&mut patrol);
+        patrol.hurt_by_player = true;
+        patrol.health = 0.0;
+        app.mobs.push(patrol);
+        app.update_mobs();
+        assert!(
+            !app.items
+                .iter()
+                .any(|item| item.meta.as_ref().is_some_and(
+                    crate::world::raid::is_ominous_banner_meta
+                )),
+            "bannière funeste retenue par doMobLoot=false"
+        );
+        assert!(
+            app.worlds.effects.get("minecraft:bad_omen").is_some(),
+            "Bad Omen indépendant de doMobLoot"
+        );
+
+        // Wither : ni étoile du Nether, ni XP.
+        let mut boss_app = combat_app();
+        boss_app.game_rules.set("doMobLoot", 0);
+        let p = boss_app.player.as_ref().unwrap().position;
+        boss_app.mobs.push(Mob::new(
+            MobKind::Wither,
+            Vector3::new(p.x + 4.0, p.y + 6.0, p.z),
+            &mut rng,
+        ));
+        boss_app.update_mobs();
+        let xp_before = boss_app.worlds.experience.total;
+        boss_app.mobs[0].health = 0.0;
+        boss_app.update_mobs();
+        assert!(boss_app.worlds.bosses.is_empty());
+        assert_eq!(
+            boss_app.worlds.experience.total, xp_before,
+            "XP du Wither retirée"
+        );
+        assert!(
+            !boss_app.items.iter().any(|item| {
+                crate::minecraft_data::item_name_by_id(item.item_id as u32)
+                    == Some("nether_star")
+            }),
+            "étoile du Nether retirée"
+        );
+
+        // Dragon : l'œuf reste indépendant de la règle, l'XP est retirée.
+        let mut dragon_app = combat_app();
+        dragon_app.game_rules.set("doMobLoot", 0);
+        let p = dragon_app.player.as_ref().unwrap().position;
+        dragon_app.mobs.push(Mob::new(
+            MobKind::EnderDragon,
+            Vector3::new(p.x + 6.0, p.y + 10.0, p.z),
+            &mut rng,
+        ));
+        dragon_app.update_mobs();
+        let xp_before = dragon_app.worlds.experience.total;
+        dragon_app.mobs[0].health = 0.0;
+        for _ in 0..(crate::entity::boss::DRAGON_DEATH_TICKS + 5) {
+            dragon_app.update_mobs();
+        }
+        assert_eq!(
+            dragon_app.worlds.experience.total, xp_before,
+            "XP du dragon retirée"
+        );
+        assert!(
+            dragon_app.items.iter().any(|item| {
+                crate::minecraft_data::item_name_by_id(item.item_id as u32)
+                    == Some("dragon_egg")
+            }),
+            "œuf du dragon toujours déposé"
+        );
+
+        // Règle réactivée : le butin et l'XP reviennent.
+        let p = app.player.as_ref().unwrap().position;
+        app.game_rules.set("doMobLoot", 1);
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(p.x + 8.0, p.y, p.z), &mut rng);
+        cow.hurt_by_player = true;
+        assert!(cow.hurt(10_000.0));
+        app.mobs.push(cow);
+        app.update_mobs();
+        assert!(!app.items.is_empty(), "butin rétabli");
+        assert!(orb_count() > 0, "orbe d'XP rétabli");
+        crate::entity::xp_orb::clear_xp_orbs();
+    }
+
+    /// **Nourrissage (P5c)** : clic droit avec du blé en main → love mode du
+    /// mob le plus proche.
+    #[test]
+    fn clic_droit_au_ble_nourrit_le_mob() {
+        let mut app = flat_app();
+        let mut rng = 13u32;
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        ));
+        // Blé en main (bloc `wheat`, slot 0).
+        app.inventory.slots[0] = crate::inventory::ItemStack::new(breeding::WHEAT_BLOCK_ID, 3);
+        app.input_state.pressed_mouse.insert(MouseButton::Right);
+        app.mob_spawn_cooldown = i32::MAX;
+        app.update_mobs();
+        // Le nourrissage a lieu avant le tick du mob : `in_love` vaut
+        // `LOVE_TICKS - 1` après le tick de ce même appel.
+        assert_eq!(
+            app.mobs[0].in_love,
+            breeding::LOVE_TICKS - 1,
+            "le mob doit être en love"
+        );
+        assert_eq!(app.right_click_delay, 4, "délai de clic droit partagé");
+        // Sans blé : rien ne se passe.
+        app.inventory.slots[0] = crate::inventory::ItemStack::EMPTY;
+        app.mobs[0].in_love = 0;
+        app.right_click_delay = 0;
+        app.update_mobs();
+        assert_eq!(app.mobs[0].in_love, 0);
+    }
+
+    /// **Recul de mêlée** : un coup de zombie (`Mob::tick` → dégâts) pousse le
+    /// joueur via `update_mobs` (`LivingEntity.knockback(0.4)`), dans l'axe
+    /// mob → joueur. Vérifie le câblage de `take_pending_knockback`.
+    #[test]
+    fn coup_de_zombie_applique_le_recul_au_joueur() {
+        let mut app = flat_app();
+        let mut rng = 21u32;
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 1.0, p.y, p.z),
+            &mut rng,
+        ));
+        app.mob_spawn_cooldown = i32::MAX;
+        let mut hurt = false;
+        for _ in 0..5 {
+            if app.update_mobs().is_some() {
+                hurt = true;
+                break;
+            }
+        }
+        assert!(hurt, "le zombie doit frapper");
+        let v = app.player.as_ref().unwrap().velocity;
+        assert!(v.x < -0.2, "le joueur recule vers -X : {v:?}");
+    }
+
+    /// Bouclier face au zombie : le coup de mêlée est annulé (aucun PV perdu),
+    /// la durabilité baisse et le zombie est repoussé (`blockedByShield`).
+    #[test]
+    fn bouclier_annule_le_coup_de_zombie() {
+        let mut app = flat_app();
+        let id = crate::minecraft_data::item_id_by_name("shield").unwrap() as u16;
+        app.inventory.select_slot(0);
+        app.inventory.slots[0] = crate::inventory::ItemStack::new_item(id, 1);
+        assert!(app.try_use_item(), "blocage démarré");
+        app.player_health.use_item.as_mut().unwrap().remaining = 72000 - 5;
+        let mut rng = 21u32;
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 1.0, p.y, p.z),
+            &mut rng,
+        ));
+        app.mob_spawn_cooldown = i32::MAX;
+        let hp = app.player_health.health;
+        let mut hit = false;
+        for _ in 0..5 {
+            if app.update_mobs().is_some() {
+                hit = true;
+                break;
+            }
+        }
+        assert!(!hit, "dégâts entièrement bloqués");
+        assert_eq!(app.player_health.health, hp);
+        // `hurtCurrentlyUsedShield` n'use la durabilité que si `damage >= 3`
+        // (le zombie inflige 2..3) ; la casse est couverte par le test dédié.
+        assert!(app.inventory.slots[0].damage == 0 || app.inventory.slots[0].damage >= 4);
+        // `blockedByShield` passe `attacker.x − player.x` à `knockback`, qui
+        // **soustrait** la direction : le zombie recule vers −X (formule
+        // Vanilla, l.1190-1191).
+        let v = app.mobs[0].velocity;
+        assert!(v.x < -0.1, "recul Vanilla du zombie vers −X : {v:?}");
+    }
+
+    // ── Projectiles (flèches, œufs, boules de neige) ─────────────────────────
+
+    /// **Ramassage** (`AbstractArrow.playerTouch`) : une flèche plantée dans la
+    /// boîte joueur gonflée (1.0, 0.5, 1.0) est ramassée — 1 flèche d'inventaire
+    /// — et retirée du registre ; une flèche lointaine reste au sol.
+    #[test]
+    fn fleche_plantee_ramassee_une_fois() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 42u32;
+        let mut arrow = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 1.0, p.y + 1.62, p.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        // Plantée **dans** le sol (sinon `shouldFall` la fait retomber).
+        arrow.position = Vector3::new(p.x + 1.0, p.y - 0.2, p.z);
+        arrow.in_ground = true;
+        arrow.shake_time = 0;
+        projectile::spawn_projectile(arrow);
+        // Flèche hors de la boîte de ramassage : reste.
+        let mut far = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 10.0, p.y + 1.62, p.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        far.position = Vector3::new(p.x + 10.0, p.y - 0.2, p.z);
+        far.in_ground = true;
+        projectile::spawn_projectile(far);
+
+        app.update_projectiles();
+        assert_eq!(projectile::projectile_count(), 1, "une seule ramassée");
+        assert_eq!(app.count_arrows(), 1, "1 flèche ajoutée");
+        let left = projectile::with_projectiles(|l| l[0].position.x);
+        assert!(left > p.x + 9.0, "la flèche lointaine reste au sol");
+        projectile::clear_projectiles();
+    }
+
+    /// Ramassage des flèches spéciales : spectrale → `spectral_arrow` ;
+    /// trempée → `tipped_arrow` avec son NBT `Potion`.
+    #[test]
+    fn fleches_speciales_ramassees_avec_type_et_nbt() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 43u32;
+        let mut spectral = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 1.0, p.y + 1.62, p.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        spectral.apply_arrow_item("spectral_arrow", None);
+        spectral.position = Vector3::new(p.x + 1.0, p.y - 0.2, p.z);
+        spectral.in_ground = true;
+        spectral.shake_time = 0;
+        projectile::spawn_projectile(spectral);
+        app.update_projectiles();
+        let spectral_id =
+            crate::minecraft_data::item_id_by_name("spectral_arrow").unwrap() as u16;
+        assert!(
+            app.inventory
+                .slots
+                .iter()
+                .any(|s| s.id == spectral_id && s.count == 1),
+            "flèche spectrale ramassée"
+        );
+        assert_eq!(projectile::projectile_count(), 0);
+        projectile::clear_projectiles();
+
+        let tipped_id = crate::minecraft_data::item_id_by_name("tipped_arrow").unwrap() as u16;
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        meta.potion = Some("poison".to_string());
+        meta.custom_potion_effects
+            .push(crate::minecraft_data::PotionEffectInstance::new(
+                24, 80, 0, false, true,
+            ));
+        meta.custom_potion_color = Some(0x445566);
+        let mut tipped = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 1.0, p.y + 1.62, p.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        tipped.apply_arrow_item("tipped_arrow", Some(&meta));
+        tipped.position = Vector3::new(p.x + 1.0, p.y - 0.2, p.z);
+        tipped.in_ground = true;
+        tipped.shake_time = 0;
+        projectile::spawn_projectile(tipped);
+        app.update_projectiles();
+        let slot = (0..app.inventory.slots.len())
+            .find(|&i| app.inventory.slots[i].id == tipped_id)
+            .expect("flèche trempée ramassée");
+        assert_eq!(app.inventory.meta(slot), Some(&meta));
+        assert_eq!(projectile::projectile_count(), 0);
+        projectile::clear_projectiles();
+    }
+
+    /// Flèche trempée touchant le joueur via `update_projectiles` : les
+    /// effets de base sont réduits `/8` et ajoutés à `worlds.effects`.
+    #[test]
+    fn fleche_trempee_applique_ses_effets_au_joueur() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.unwrap();
+        let mut rng = 47u32;
+        let shooter = Mob::new(
+            MobKind::Skeleton,
+            Vector3::new(p.position.x - 4.0, p.position.y, p.position.z),
+            &mut rng,
+        );
+        let mut arrow = projectile::Projectile::arrow_from_mob(&shooter, &p, 2, &mut rng);
+        arrow.position = Vector3::new(p.position.x - 2.0, p.position.y + 0.6, p.position.z);
+        arrow.velocity = Vector3::new(1.6, 0.0, 0.0);
+        arrow.apply_tipped_arrow_contents(Some("swiftness"), &[], None);
+        projectile::spawn_projectile(arrow);
+        app.player_health.health = 20.0;
+        for _ in 0..20 {
+            app.update_projectiles();
+            if app.worlds.effects.get("minecraft:speed").is_some() {
+                break;
+            }
+        }
+        let speed = app
+            .worlds
+            .effects
+            .get("minecraft:speed")
+            .expect("vitesse appliquée");
+        assert_eq!(speed.duration, 450, "3600 / 8");
+        assert!(
+            app.player_health.health < 20.0,
+            "la flèche blessante touche le joueur"
+        );
+        projectile::clear_projectiles();
+    }
+
+    /// Flèche trempée Harming touchant le joueur via `update_projectiles` :
+    /// les 4 dégâts de la flèche et les 6 dégâts instantanés de Harming I
+    /// s'appliquent (le montant instantané ne doit pas être annulé par
+    /// l'i-frame que la flèche vient de poser).
+    #[test]
+    fn fleche_trempee_harming_blesse_le_joueur() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.unwrap();
+        let mut rng = 53u32;
+        let shooter = Mob::new(
+            MobKind::Skeleton,
+            Vector3::new(p.position.x - 4.0, p.position.y, p.position.z),
+            &mut rng,
+        );
+        let mut arrow = projectile::Projectile::arrow_from_mob(&shooter, &p, 2, &mut rng);
+        arrow.position = Vector3::new(p.position.x - 2.0, p.position.y + 0.6, p.position.z);
+        arrow.velocity = Vector3::new(1.6, 0.0, 0.0);
+        arrow.crit = false;
+        arrow.base_damage = 2.0; // ceil(1.6 × 2) = 4 dégâts de flèche
+        arrow.apply_tipped_arrow_contents(Some("harming"), &[], None);
+        projectile::spawn_projectile(arrow);
+        app.player_health.health = 20.0;
+        app.player_health.invulnerable = 0;
+        for _ in 0..20 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(projectile::projectile_count(), 0, "flèche consommée");
+        assert!(
+            (app.player_health.health - 10.0).abs() < 1e-4,
+            "20 − 4 (flèche) − 6 (Harming I) = 10, obtenu {}",
+            app.player_health.health
+        );
+        projectile::clear_projectiles();
+    }
+
+    /// Flèche spectrale touchant le joueur via `update_projectiles` : Glowing
+    /// 200 ticks est ajouté aux effets du joueur (`worlds.effects`).
+    #[test]
+    fn fleche_spectrale_applique_glowing_au_joueur() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.unwrap();
+        let mut rng = 59u32;
+        let shooter = Mob::new(
+            MobKind::Skeleton,
+            Vector3::new(p.position.x - 4.0, p.position.y, p.position.z),
+            &mut rng,
+        );
+        let mut arrow = projectile::Projectile::arrow_from_mob(&shooter, &p, 2, &mut rng);
+        arrow.position = Vector3::new(p.position.x - 2.0, p.position.y + 0.6, p.position.z);
+        arrow.velocity = Vector3::new(1.6, 0.0, 0.0);
+        arrow.crit = false;
+        arrow.base_damage = 2.0;
+        arrow.apply_arrow_item("minecraft:spectral_arrow", None);
+        projectile::spawn_projectile(arrow);
+        app.player_health.health = 20.0;
+        app.player_health.invulnerable = 0;
+        for _ in 0..20 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(projectile::projectile_count(), 0, "flèche consommée");
+        let glowing = app
+            .worlds
+            .effects
+            .get("minecraft:glowing")
+            .expect("Glowing appliqué au joueur");
+        assert_eq!((glowing.duration, glowing.amplifier), (200, 0));
+        assert!(
+            (app.player_health.health - 16.0).abs() < 1e-4,
+            "20 − 4 (flèche spectrale) = 16, obtenu {}",
+            app.player_health.health
+        );
+        projectile::clear_projectiles();
+    }
+
+    /// Bouclier face à une flèche trempée : dégâts annulés, aucun effet de
+    /// potion appliqué et la flèche rebondit (`hurt` faux → `bounce`,
+    /// AbstractArrow.onHitEntity l. 375-387) au lieu d'être consommée.
+    #[test]
+    fn fleche_trempee_bloquee_par_bouclier_sans_effet() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let id = crate::minecraft_data::item_id_by_name("shield").unwrap() as u16;
+        app.inventory.select_slot(0);
+        app.inventory.slots[0] = crate::inventory::ItemStack::new_item(id, 1);
+        assert!(app.try_use_item(), "blocage démarré");
+        app.player_health.use_item.as_mut().unwrap().remaining = 72000 - 5;
+        let p = app.player.unwrap();
+        let mut rng = 61u32;
+        let shooter = Mob::new(
+            MobKind::Skeleton,
+            Vector3::new(p.position.x + 4.0, p.position.y, p.position.z),
+            &mut rng,
+        );
+        let mut arrow = projectile::Projectile::arrow_from_mob(&shooter, &p, 2, &mut rng);
+        arrow.position = Vector3::new(p.position.x + 2.0, p.position.y + 0.6, p.position.z);
+        arrow.velocity = Vector3::new(-1.6, 0.0, 0.0);
+        arrow.crit = false;
+        arrow.base_damage = 2.0;
+        arrow.apply_tipped_arrow_contents(Some("swiftness"), &[], None);
+        projectile::spawn_projectile(arrow);
+        app.player_health.health = 20.0;
+        app.player_health.invulnerable = 0;
+        for _ in 0..2 {
+            app.update_projectiles();
+        }
+        assert_eq!(app.player_health.health, 20.0, "dégâts bloqués");
+        assert!(
+            app.worlds.effects.get("minecraft:speed").is_none(),
+            "aucun effet de flèche trempée à travers le bouclier"
+        );
+        assert!(
+            projectile::projectile_count() == 1,
+            "la flèche bloquée rebondit au lieu d'être retirée"
+        );
+        let vx = projectile::with_projectiles(|l| l[0].velocity.x);
+        assert!(vx > 0.0, "rebond ×-0.1 : vélocité inversée ({vx})");
+        projectile::clear_projectiles();
+    }
+
+    /// Perle de l'Ender : impact → téléportation du lanceur, `fallDistance`
+    /// remis à zéro, 5 dégâts de chute, projectile retiré.
+    #[test]
+    fn perle_de_l_ender_teleporte_et_blesse() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.unwrap();
+        let mut rng = 51u32;
+        let mut pearl = projectile::Projectile::thrown(
+            projectile::ProjectileKind::EnderPearl,
+            Point3::new(p.position.x + 1.0, p.position.y + 1.62, p.position.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        pearl.position = Vector3::new(p.position.x + 1.0, p.position.y + 0.5, p.position.z);
+        pearl.velocity = Vector3::new(0.0, -1.0, 0.0);
+        projectile::spawn_projectile(pearl);
+        app.player_health.health = 20.0;
+        for _ in 0..20 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(projectile::projectile_count(), 0);
+        let pl = app.player.unwrap();
+        assert!(
+            (pl.position.x - (p.position.x + 1.0)).abs() < 0.6,
+            "téléporté près de la perle : {:?}",
+            pl.position
+        );
+        assert_eq!(pl.fall_distance, 0.0, "resetFallDistance");
+        assert!(
+            (app.player_health.health - 15.0).abs() < 0.01,
+            "5 dégâts de chute : {}",
+            app.player_health.health
+        );
+        projectile::clear_projectiles();
+    }
+
+    /// Bouteille d'expérience : impact → orbes d'expérience (3..=11 XP),
+    /// projectile retiré.
+    #[test]
+    fn bouteille_d_experience_donne_des_orbes() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        crate::entity::xp_orb::clear_xp_orbs();
+        let p = app.player.unwrap();
+        let mut rng = 57u32;
+        let mut bottle = projectile::Projectile::thrown(
+            projectile::ProjectileKind::ExperienceBottle,
+            Point3::new(p.position.x + 1.0, p.position.y + 1.62, p.position.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        bottle.position = Vector3::new(p.position.x + 1.0, p.position.y + 0.5, p.position.z);
+        bottle.velocity = Vector3::new(0.0, -1.0, 0.0);
+        projectile::spawn_projectile(bottle);
+        for _ in 0..20 {
+            app.update_projectiles();
+            if projectile::projectile_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(projectile::projectile_count(), 0);
+        let total: i32 =
+            crate::entity::xp_orb::with_xp_orbs(|l| l.iter().map(|o| o.value).sum());
+        assert!((3..=11).contains(&total), "XP 3..=11 : {total}");
+        assert!(
+            crate::entity::xp_orb::xp_orb_count() >= 1,
+            "au moins une orbe créée"
+        );
+        crate::entity::xp_orb::clear_xp_orbs();
+        projectile::clear_projectiles();
+    }
+
+    /// `SmallFireball.onHitBlock` : le projectile du Blaze enflamme la case
+    /// d'air devant le bloc touché (si `mobGriefing`) et est retiré.
+    #[test]
+    fn petite_boule_de_feu_enflamme_le_sol() {
+        let mut app = flat_app();
+        app.game_rules.set("mobGriefing", 1);
+        projectile::clear_projectiles();
+        let h = {
+            let mut w = app.world.lock().unwrap();
+            w.get_height(8.5, 8.5)
+        };
+        let mut rng = 19u32;
+        let mut fireball = projectile::Projectile::small_fireball_from_mob(
+            Vector3::new(11.5, h as f32 + 2.0, 8.5),
+            0.0,
+            -1.0,
+            0.0,
+            &mut rng,
+        );
+        fireball.velocity = Vector3::new(0.0, -3.0, 0.0);
+        projectile::spawn_projectile(fireball);
+        app.update_projectiles();
+        assert_eq!(projectile::projectile_count(), 0, "boule de feu retirée");
+        let fire = crate::world::block::fire::fire_block();
+        let w = app.world.lock().unwrap();
+        assert_eq!(
+            w.get_block_world(11, h + 1, 8),
+            fire,
+            "feu posé au-dessus du sol touché"
+        );
+    }
+
+    /// **Flèche de squelette** : le squelette tire (`update_mobs` → registre),
+    /// puis la flèche blesse le joueur (`update_projectiles`, dégâts + recul) —
+    /// intégration `app/frame.rs` (projectiles avant les mobs).
+    #[test]
+    fn fleche_de_squelette_blesse_le_joueur() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 7u32;
+        app.mobs.push(Mob::new(
+            MobKind::Skeleton,
+            Vector3::new(p.x + 8.0, p.y, p.z),
+            &mut rng,
+        ));
+        app.mob_spawn_cooldown = i32::MAX;
+        let hp0 = app.player_health.health;
+        for _ in 0..200 {
+            app.update_projectiles();
+            app.update_mobs();
+        }
+        assert!(
+            app.player_health.health < hp0,
+            "le joueur doit être touché par une flèche : {} PV",
+            app.player_health.health
+        );
+        projectile::clear_projectiles();
+    }
+
+    /// **Ponte d'œuf** (`ThrownEgg.onHit`, 1/8) : l'œuf lancé contre le sol
+    /// éclot sur une graine qui tire un poussin ; un poussin (`Chicken`,
+    /// `setAge(-24000)`) rejoint la liste des mobs.
+    #[test]
+    fn oeuf_pond_un_poussin() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        // Graine dont le premier tirage `nextInt(8)` vaut 0 (1/8).
+        let mut seed = 1u32;
+        loop {
+            let mut s = seed;
+            if projectile::egg_hatch_count(&mut s) > 0 {
+                break;
+            }
+            seed += 1;
+        }
+        app.rng = seed;
+        let p = app.player.as_ref().unwrap().position;
+        let egg = projectile::Projectile::thrown(
+            ProjectileKind::Egg,
+            Point3::new(p.x + 2.0, p.y + 3.0, p.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut app.rng,
+        );
+        projectile::spawn_projectile(egg);
+        for _ in 0..40 {
+            app.update_projectiles();
+        }
+        assert_eq!(
+            projectile::projectile_count(),
+            0,
+            "l'œuf est retiré à l'impact"
+        );
+        assert!(
+            app.mobs
+                .iter()
+                .any(|m| m.kind == MobKind::Chicken && m.baby),
+            "un poussin doit éclore (1/8)"
+        );
+        projectile::clear_projectiles();
+    }
+
+    /// **Désépawn hors portée** : un projectile à plus de 128 blocs est retiré
+    /// (chunks déchargés, `spawn::DESPAWN_DISTANCE`).
+    #[test]
+    fn projectile_hors_portee_despawn() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 3u32;
+        let mut arrow = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 200.0, p.y + 1.62, p.z),
+            Vector3::new(1.0, 0.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow.position = Vector3::new(p.x + 200.0, p.y + 1.0, p.z);
+        projectile::spawn_projectile(arrow);
+        app.update_projectiles();
+        assert_eq!(projectile::projectile_count(), 0, "désépawné hors portée");
+        projectile::clear_projectiles();
+    }
+
+    /// **Créatif** : les flèches du joueur créatif ne se ramassent qu'en
+    /// créatif (`Pickup.CREATIVE_ONLY`, AbstractArrow.setOwner l. 468-474).
+    #[test]
+    fn fleche_creative_ramassee_en_creatif_seulement() {
+        let mut app = flat_app();
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 5u32;
+        let mut arrow = projectile::Projectile::arrow_from_player(
+            Point3::new(p.x + 1.0, p.y + 1.62, p.z),
+            Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+            true, // créatif
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow.position = Vector3::new(p.x + 1.0, p.y - 0.2, p.z);
+        arrow.in_ground = true;
+        projectile::spawn_projectile(arrow);
+        // Survie : pas de ramassage.
+        app.update_projectiles();
+        assert_eq!(projectile::projectile_count(), 1, "survie : non ramassée");
+        // Créatif : ramassée.
+        app.set_game_mode(gamerules::GameMode::Creative);
+        app.update_projectiles();
+        assert_eq!(projectile::projectile_count(), 0);
+        assert_eq!(app.count_arrows(), 1);
+        projectile::clear_projectiles();
+    }
+
+    /// **Hook villages** : les villageois apparaissent avec leur métier et
+    /// réservent lit + établi ; la libération rend les tickets.
+    #[test]
+    fn village_villagers_reservent_les_poi() {
+        use crate::minecraft_data::Profession;
+        use crate::world::gen::feature::Pos;
+        use crate::world::poi::{PoiManager, PoiType};
+
+        let mut app = flat_app();
+        app.mobs.clear();
+        let center = Vector3::new(8.5, 66.0, 8.5);
+        let mut pois = PoiManager::new();
+        let home = Pos::new(10, 66, 8);
+        let job = Pos::new(6, 66, 8);
+        pois.add_default(home, PoiType::Home).unwrap();
+        pois.add_default(job, PoiType::JobSite).unwrap();
+
+        let n = app.spawn_village_villagers(
+            center,
+            1,
+            Some("plains"),
+            &[Profession::Librarian],
+            &mut pois,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(app.mobs.len(), 1);
+        let state = app.mobs[0].villager.as_ref().expect("état villageois");
+        assert_eq!(state.profession(), Profession::Librarian);
+        assert_eq!(state.home, Some(home));
+        assert_eq!(state.job_site, Some(job));
+        assert_eq!(pois.get(home).unwrap().free_tickets, 0);
+        assert_eq!(pois.get(job).unwrap().free_tickets, 0);
+
+        assert_eq!(app.release_villager_pois(&mut pois), 2);
+        assert_eq!(pois.get(home).unwrap().free_tickets, 1);
+        assert_eq!(pois.get(job).unwrap().free_tickets, 1);
+    }
+
+    /// Les villageois restent dans la liste avec `doMobSpawning=false`
+    /// (persistants, aucun retrait des entités existantes).
+    #[test]
+    fn villageois_persistants_do_mob_spawning_false() {
+        use crate::minecraft_data::Profession;
+
+        let mut app = flat_app();
+        app.mobs.clear();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 11u32;
+        let mut mob = villager::spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        );
+        mob.villager.as_mut().unwrap().night = false;
+        app.mobs.push(mob);
+        app.game_rules.set("doMobSpawning", 0);
+        app.mob_spawning_purged = false;
+        app.update_mobs();
+        assert!(
+            app.mobs.iter().any(|m| m.villager.is_some()),
+            "le villageois ne doit pas être purgé"
+        );
+    }
+
+    /// **Villages générés** : le drain des starts en attente crée des
+    /// villageois munis de profession/biome/POI, sans doublon au second appel,
+    /// et la purge `doMobSpawning=false` les conserve.
+    #[test]
+    fn villages_generes_creent_villageois_et_poi() {
+        use crate::world::gen::structure::manager::VillageStartInfo;
+
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let village: VillageStartInfo = crate::world::gen::with_world_gen(42, |gen| {
+            let set = *gen
+                .structures
+                .set_by_short
+                .get("villages")
+                .expect("set villages");
+            let spacing = gen.structures.sets[set].placement.spacing().max(1);
+            for i in -8..=8 {
+                for j in -8..=8 {
+                    let (cx, cz) = gen.structures.sets[set].placement.potential_chunk(
+                        gen.structures.seed,
+                        i * spacing,
+                        j * spacing,
+                    );
+                    let Some(start) = gen.structure_start_for_set(set, cx, cz) else {
+                        continue;
+                    };
+                    if !gen.structures.structures[start.structure]
+                        .short
+                        .starts_with("village_")
+                    {
+                        continue;
+                    }
+                    if let Some(info) = gen
+                        .village_starts_for_chunk(cx, cz)
+                        .into_iter()
+                        .find(|v| v.start_chunk == (cx, cz))
+                    {
+                        return info;
+                    }
+                }
+            }
+            panic!("aucun village pour la graine 42");
+        })
+        .expect("données worldgen");
+
+        let mut world = World::with_seed(42);
+        let b = village.bounds;
+        for cx in b.min_x.div_euclid(16)..=b.max_x.div_euclid(16) {
+            for cz in b.min_z.div_euclid(16)..=b.max_z.div_euclid(16) {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        world.get_or_create_chunk(village.start_chunk.0, village.start_chunk.1);
+
+        let mut app = App::new();
+        app.audio = None;
+        app.world = Arc::new(Mutex::new(world));
+        app.player = None;
+
+        let created = app.spawn_pending_village_villagers();
+        assert!(created >= 1, "au moins un villageois créé");
+        assert_eq!(app.mobs.len(), created);
+        assert!(
+            app.mobs
+                .iter()
+                .filter_map(|m| m.villager.as_ref())
+                .all(|s| s.biome.is_some()),
+            "biome renseigné"
+        );
+        assert!(
+            app.mobs
+                .iter()
+                .filter_map(|m| m.villager.as_ref())
+                .any(|s| s.home.is_some() || s.job_site.is_some() || s.meeting.is_some()),
+            "au moins un POI réservé"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            assert!(!world.pois().is_empty(), "POI du village enregistrés");
+        }
+
+        // Deuxième tick : aucun doublon.
+        assert_eq!(app.spawn_pending_village_villagers(), 0);
+        assert_eq!(app.mobs.len(), created);
+
+        // Persistants malgré `doMobSpawning=false` (purge + pas de joueur).
+        // `update_mobs` instancie aussi les entités réelles des templates
+        // villageois (`village/*/villagers/*.nbt`, animaux…) : on vérifie la
+        // conservation des villageois (heuristiques + templates).
+        let villagers_before = app
+            .mobs
+            .iter()
+            .filter(|m| m.villager.is_some())
+            .count();
+        assert!(villagers_before >= created, "villageois créés ({villagers_before})");
+        app.game_rules.set("doMobSpawning", 0);
+        app.mob_spawning_purged = false;
+        app.update_mobs();
+        let villagers_after = app
+            .mobs
+            .iter()
+            .filter(|m| m.villager.is_some())
+            .count();
+        assert!(
+            villagers_after >= villagers_before,
+            "villageois persistants ({villagers_after} >= {villagers_before})"
+        );
+    }
+
+    // ── Intégration boss / raids / véhicules / pêche ──────────────────────
+
+    fn combat_app() -> App {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        app.mob_spawn_cooldown = i32::MAX; // pas de spawn naturel parasite
+        app
+    }
+
+    #[test]
+    fn boss_runtime_tick_from_summoned_dragon_and_wither() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x1234_5678u32;
+        app.mobs.push(Mob::new(
+            MobKind::EnderDragon,
+            Vector3::new(p.x + 12.0, p.y + 30.0, p.z),
+            &mut rng,
+        ));
+        app.mobs.push(Mob::new(
+            MobKind::Wither,
+            Vector3::new(p.x - 12.0, p.y + 20.0, p.z),
+            &mut rng,
+        ));
+        app.update_mobs();
+        assert_eq!(app.worlds.bosses.len(), 2, "un runtime par boss");
+        let bars = app.boss_health_bars();
+        assert_eq!(bars.len(), 2);
+        assert!(bars.iter().any(|(name, hp, max)| name == "Ender Dragon"
+            && (*hp - 200.0).abs() < 1.0
+            && (*max - 200.0).abs() < 1.0));
+        assert!(bars.iter().any(|(name, hp, max)| name == "Wither"
+            && (*hp - 300.0).abs() < 1.0
+            && (*max - 300.0).abs() < 1.0));
+
+        // Dégâts sur le mob hôte → modèle synchronisé au tick suivant.
+        let idx = app
+            .mobs
+            .iter()
+            .position(|m| m.kind == MobKind::EnderDragon)
+            .unwrap();
+        app.mobs[idx].health = 150.0;
+        app.update_mobs();
+        let dragon_hp = app
+            .worlds
+            .bosses
+            .iter()
+            .find(|r| matches!(r.boss, Boss::Dragon(_)))
+            .map(|r| r.boss.health())
+            .unwrap();
+        assert!((dragon_hp - 150.0).abs() < 1.0, "PV dragon = {dragon_hp}");
+    }
+
+    #[test]
+    fn boss_death_credits_xp_and_drops_nether_star() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 7u32;
+        app.mobs.push(Mob::new(
+            MobKind::Wither,
+            Vector3::new(p.x + 4.0, p.y + 6.0, p.z),
+            &mut rng,
+        ));
+        app.update_mobs(); // attache le runtime
+        assert_eq!(app.worlds.bosses.len(), 1);
+        let before = app.worlds.experience.total;
+        let items_before = app.items.len();
+        // PV du mob hôte à 0 : le wither meurt et émet DropItem/Die au tick.
+        app.mobs[0].health = 0.0;
+        app.update_mobs();
+        assert!(app.worlds.bosses.is_empty(), "runtime retiré après Die");
+        assert!(
+            app.worlds.experience.total >= before + 50,
+            "XP du wither créditée"
+        );
+        assert!(
+            app.items.len() > items_before,
+            "Nether Star déposée par BossEvent::DropItem"
+        );
+        assert!(app
+            .items
+            .iter()
+            .any(
+                |item| crate::minecraft_data::item_name_by_id(item.item_id as u32)
+                    == Some("nether_star")
+            ));
+    }
+
+    /// Fin de l'animation de mort du dragon (200 ticks) : un **unique** œuf de
+    /// dragon tombe en item hors combat de l'End (dans l'End,
+    /// `EndDragonFight.setDragonKilled` le pose en bloc sur le podium).
+    #[test]
+    fn dragon_death_drops_one_dragon_egg() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 13u32;
+        app.mobs.push(Mob::new(
+            MobKind::EnderDragon,
+            Vector3::new(p.x + 6.0, p.y + 10.0, p.z),
+            &mut rng,
+        ));
+        app.update_mobs(); // attache le runtime
+        app.mobs[0].health = 0.0;
+        for _ in 0..(crate::entity::boss::DRAGON_DEATH_TICKS + 5) {
+            app.update_mobs();
+        }
+        assert!(app.worlds.bosses.is_empty(), "runtime dragon retiré");
+        let eggs = app
+            .items
+            .iter()
+            .filter(|item| {
+                crate::minecraft_data::item_name_by_id(item.item_id as u32) == Some("dragon_egg")
+            })
+            .count();
+        assert_eq!(eggs, 1, "un seul œuf de dragon");
+    }
+
+    fn end_combat_app(seed: u32) -> (App, i32) {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = App::new();
+        app.audio = None;
+        app.mob_spawn_cooldown = i32::MAX;
+        app.game_rules.set("doMobSpawning", 0);
+        app.mob_spawning_purged = false;
+        let mut world = World::with_seed_and_dimension(
+            seed,
+            crate::world::gen::dimension::Dimension::End,
+        );
+        world.get_or_create_chunk(0, 0);
+        let origin_y = crate::world::gen::with_world_gen_dim(
+            seed as i64,
+            crate::world::gen::dimension::Dimension::End,
+            |generator| generator.end_podium_y(),
+        )
+        .unwrap_or(64);
+        app.world = Arc::new(Mutex::new(world));
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 100.0, 0.5)));
+        (app, origin_y)
+    }
+
+    /// Entrée dans l'End : le combat est créé, les dix cristaux des piliers
+    /// sont présents et le dragon initial est instancié (`findOrCreateDragon`).
+    #[test]
+    fn end_fight_initializes_crystals_and_dragon() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = App::new();
+        app.audio = None;
+        app.mob_spawn_cooldown = i32::MAX;
+        app.game_rules.set("doMobSpawning", 0);
+        app.mob_spawning_purged = false;
+        let mut world = World::with_seed_and_dimension(
+            41,
+            crate::world::gen::dimension::Dimension::End,
+        );
+        world.get_or_create_chunk(0, 0);
+        let origin_y = crate::world::gen::with_world_gen_dim(
+            41,
+            crate::world::gen::dimension::Dimension::End,
+            |generator| generator.end_podium_y(),
+        )
+        .unwrap_or(64);
+        app.world = Arc::new(Mutex::new(world));
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 100.0, 0.5)));
+
+        app.update_mobs();
+        let fight = app
+            .worlds
+            .end_fight
+            .as_ref()
+            .expect("combat de l'End créé");
+        assert_eq!(fight.crystals.len(), 10, "dix cristaux de piliers");
+        assert_eq!(fight.crystals_alive, 10);
+        assert!(fight.portal_location.is_some());
+        assert_eq!(fight.portal_location.unwrap()[1], origin_y);
+        assert!(
+            app.mobs.iter().any(|mob| mob.kind == MobKind::EnderDragon),
+            "dragon initial créé"
+        );
+        assert!(
+            fight.crystals.iter().all(|c| (0..100_000).contains(&c.time)),
+            "time initialisé dans [0, 100000)"
+        );
+        // Le podium worldgen (actif) est normalisé inactif sur un monde neuf
+        // comme `scanState().spawnExitPortal(false)`.
+        if let Ok(world) = app.world.lock() {
+            let inner = world.get_state_world(1, origin_y, 0);
+            assert!(
+                crate::world::block::is_air_state(inner),
+                "podium inactif sur monde neuf"
+            );
+        };
+    }
+
+    /// `EndDragonFight.findOrCreateDragon` : dragon orphelin `discard()`, et
+    /// recréation après `MAX_TICKS_BEFORE_DRAGON_RESPAWN` (1200 ticks) quand
+    /// le dragon du combat a disparu sans `setDragonKilled`.
+    #[test]
+    fn end_fight_discards_orphan_and_recreates_missing_dragon() {
+        // Dragon orphelin sans portail actif : `scanState` le discard puis le
+        // combat crée le dragon initial.
+        let (mut app, _) = end_combat_app(41);
+        let mut rng = 5u32;
+        let mut orphan = Mob::new(
+            MobKind::EnderDragon,
+            Vector3::new(0.5, 100.0, 0.5),
+            &mut rng,
+        );
+        orphan.java_uuid = Some([9, 9, 9, 9]);
+        app.mobs.push(orphan);
+        app.update_mobs();
+        assert_eq!(
+            app.mobs
+                .iter()
+                .filter(|m| m.kind == MobKind::EnderDragon && !m.is_dead())
+                .count(),
+            1,
+            "dragon orphelin remplacé par un seul dragon"
+        );
+        assert!(
+            app.mobs.iter().all(|m| m.java_uuid != Some([9, 9, 9, 9])),
+            "dragon orphelin discard()"
+        );
+
+        // Dragon vivant : `updateDragon` remet `ticksSinceDragonSeen` à 0.
+        let (mut app, _) = end_combat_app(41);
+        app.update_mobs();
+        app.worlds.end_fight.as_mut().unwrap().ticks_since_dragon_seen = 500;
+        app.update_mobs();
+        assert_eq!(
+            app.worlds.end_fight.as_ref().unwrap().ticks_since_dragon_seen,
+            0,
+            "updateDragon remet ticksSinceDragonSeen à 0"
+        );
+
+        // Dragon disparu (retiré sans setDragonKilled) : recréé au seuil 1200.
+        let idx = app
+            .mobs
+            .iter()
+            .position(|m| m.kind == MobKind::EnderDragon)
+            .unwrap();
+        app.mobs.remove(idx);
+        app.worlds.bosses.clear();
+        let fight = app.worlds.end_fight.as_mut().unwrap();
+        assert!(!fight.dragon_killed);
+        fight.ticks_since_dragon_seen = crate::entity::boss::DRAGON_RESPAWN_TIMEOUT - 1;
+        app.update_mobs();
+        assert_eq!(
+            app.mobs
+                .iter()
+                .filter(|m| m.kind == MobKind::EnderDragon && !m.is_dead())
+                .count(),
+            1,
+            "dragon recréé au 1200e tick"
+        );
+        assert_eq!(
+            app.worlds.end_fight.as_ref().unwrap().ticks_since_dragon_seen,
+            0
+        );
+    }
+
+    /// `EndDragonFight.tryRespawn` collecte tous les cristaux par côté par
+    /// intersection AABB (testé en pur), et `apply_fight_events` applique
+    /// `ClearExitPortal` (motif bedrock/end_portal → end_stone) puis
+    /// `SpawnExitPortal(false)` ; `setDragonKilled` place l'œuf sur
+    /// `getHeightmapPos(MOTION_BLOCKING)`.
+    #[test]
+    fn end_fight_clear_exit_portal_and_egg_heightmap() {
+        let (mut app, origin_y) = end_combat_app(41);
+        app.update_mobs();
+        let portal = app
+            .worlds
+            .end_fight
+            .as_ref()
+            .unwrap()
+            .portal_location
+            .unwrap();
+        assert_eq!(portal, [0, origin_y, 0]);
+
+        // Active le podium puis vérifie la conversion du motif.
+        app.apply_fight_events(vec![FightEvent::SpawnExitPortal { active: true }]);
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(
+                crate::world::block::block_of_state(world.get_state_world(1, origin_y, 0)),
+                crate::world::block::portal::end_portal_block_id(),
+                "portail actif"
+            );
+        }
+        app.apply_fight_events(vec![FightEvent::ClearExitPortal { position: portal }]);
+        {
+            let world = app.world.lock().unwrap();
+            let block = |x, y, z| {
+                crate::world::block::block_of_state(world.get_state_world(x, y, z))
+            };
+            let end_stone = crate::minecraft_data::id_by_name("end_stone").unwrap();
+            assert_eq!(block(3, origin_y, 0), end_stone, "anneau converti");
+            assert_eq!(block(1, origin_y - 1, 0), end_stone, "disque inférieur converti");
+            assert_eq!(block(0, origin_y + 1, 0), end_stone, "colonne convertie");
+            assert_eq!(
+                block(1, origin_y, 0),
+                crate::world::block::portal::end_portal_block_id(),
+                "disque intérieur hors motif inchangé"
+            );
+        }
+
+        // Œuf : bloc bloquant ajouté au-dessus du podium → hauteur dynamique.
+        let obsidian = crate::minecraft_data::id_by_name("obsidian").unwrap();
+        if let Ok(mut world) = app.world.lock() {
+            world.set_block_world(0, origin_y + 8, 0, obsidian);
+        }
+        let events = app.worlds.end_fight.as_mut().unwrap().set_dragon_killed();
+        app.apply_fight_events(events);
+        let egg_id = crate::minecraft_data::id_by_name("dragon_egg").unwrap();
+        let world = app.world.lock().unwrap();
+        assert_eq!(
+            crate::world::block::block_of_state(
+                world.get_state_world(0, origin_y + 9, 0)
+            ),
+            egg_id,
+            "œuf sur getHeightmapPos(MOTION_BLOCKING)"
+        );
+        drop(world);
+
+        // `try_respawn` émet d'abord ClearExitPortal puis SpawnExitPortal(false).
+        let fight = app.worlds.end_fight.as_mut().unwrap();
+        let portal = fight.portal_location.unwrap();
+        let east = fight.add_placed_crystal(Vector3::new(
+            portal[0] as f32 + 2.5,
+            portal[1] as f32 + 1.0,
+            portal[2] as f32 + 0.5,
+        ));
+        let _ = east;
+        for (dx, dz) in [(0, -2), (0, 2), (-2, 0)] {
+            fight.add_placed_crystal(Vector3::new(
+                portal[0] as f32 + dx as f32 + 0.5,
+                portal[1] as f32 + 1.0,
+                portal[2] as f32 + dz as f32 + 0.5,
+            ));
+        }
+        let events = fight.try_respawn();
+        assert!(matches!(
+            events.first(),
+            Some(FightEvent::ClearExitPortal { position }) if *position == portal
+        ));
+        assert!(matches!(
+            events.get(1),
+            Some(FightEvent::SpawnExitPortal { active: false })
+        ));
+    }
+
+    /// `EndCrystal.tick` : feu posé au bloc du cristal si le combat existe et
+    /// que le bloc est de l'air (`BaseFireBlock.getState`).
+    #[test]
+    fn end_crystal_tick_places_fire() {
+        let (mut app, _) = end_combat_app(41);
+        app.update_mobs();
+        let (pos, time_before) = {
+            let fight = app.worlds.end_fight.as_ref().unwrap();
+            let crystal = &fight.crystals[0];
+            (crystal.block_position(), crystal.time)
+        };
+        let cx = pos[0].div_euclid(16);
+        let cz = pos[2].div_euclid(16);
+        let bedrock = crate::minecraft_data::id_by_name("bedrock").unwrap();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.get_or_create_chunk(cx, cz);
+            world.set_block_world(pos[0], pos[1] - 1, pos[2], bedrock);
+            world.set_block_world(pos[0], pos[1], pos[2], 0);
+        }
+        app.update_mobs();
+        {
+            let world = app.world.lock().unwrap();
+            let block = crate::world::block::block_of_state(
+                world.get_state_world(pos[0], pos[1], pos[2]),
+            );
+            let name = crate::minecraft_data::block_name(block);
+            assert!(
+                name == "fire" || name == "soul_fire",
+                "feu sous le cristal attendu, trouvé {name}"
+            );
+        }
+        assert_eq!(
+            app.worlds.end_fight.as_ref().unwrap().crystals[0].time,
+            time_before.wrapping_add(1)
+        );
+    }
+
+    /// `DragonRespawnAnimation` ne doit pas casser : la séquence complète
+    /// conserve son total d'XP fractionné (`tickDeath`) à la mort du dragon.
+    #[test]
+    fn dragon_death_xp_split_over_ticks() {
+        let (mut app, _) = end_combat_app(41);
+        app.update_mobs();
+        let xp_before = app.worlds.experience.total;
+        let idx = app
+            .mobs
+            .iter()
+            .position(|m| m.kind == MobKind::EnderDragon)
+            .unwrap();
+        app.mobs[idx].health = 0.0;
+        let mut samples = std::collections::HashMap::new();
+        for tick in 1..=crate::entity::boss::DRAGON_DEATH_TICKS {
+            app.update_mobs();
+            if matches!(tick, 154 | 155 | 199 | 200) {
+                samples.insert(tick, app.worlds.experience.total - xp_before);
+            }
+        }
+        assert_eq!(samples[&154], 0, "aucun orbe avant le tick 155");
+        assert_eq!(samples[&155], 960, "floor(12000 × 0.08)");
+        assert_eq!(samples[&199], 9 * 960, "9 orbes intermédiaires");
+        assert_eq!(samples[&200], 12_000, "total 12000 au tick 200");
+        assert!(app.worlds.bosses.is_empty(), "runtime dragon retiré");
+    }
+
+    /// `checkWalls` : `mobGriefing` casse les blocs non `dragon_immune`, les
+    /// blocs `dragon_immune` bloquent, `dragon_transparent` est ignoré.
+    #[test]
+    fn dragon_check_walls_tags_and_griefing() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed_and_dimension(
+            41,
+            crate::world::gen::dimension::Dimension::Overworld,
+        );
+        world.get_or_create_chunk(0, 0);
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let obsidian = crate::minecraft_data::id_by_name("obsidian").unwrap();
+        let fire = crate::minecraft_data::id_by_name("fire").unwrap();
+        let mut rng = 7u32;
+        let box_at = |x: f32, y: f32, z: f32| crate::physics::Aabb {
+            min: Point3::new(x, y, z),
+            max: Point3::new(x + 0.5, y + 0.5, z + 0.5),
+        };
+
+        // Pierre + mobGriefing : cassée, `inWall` faux.
+        world.set_block_world(2, 100, 2, stone);
+        let (flag, flag1) =
+            dragon_check_walls(&mut world, &box_at(2.0, 100.0, 2.0), true, &mut rng);
+        assert!(!flag && flag1);
+        assert_eq!(world.get_block_world(2, 100, 2), 0);
+
+        // Obsidienne (`dragon_immune`) : jamais cassée, bloc bloquant.
+        world.set_block_world(3, 100, 2, obsidian);
+        let (flag, flag1) =
+            dragon_check_walls(&mut world, &box_at(3.0, 100.0, 2.0), true, &mut rng);
+        assert!(flag && !flag1);
+        assert_eq!(world.get_block_world(3, 100, 2), obsidian);
+
+        // Feu (`dragon_transparent`) : ignoré.
+        world.set_block_world(4, 100, 2, fire);
+        let (flag, flag1) =
+            dragon_check_walls(&mut world, &box_at(4.0, 100.0, 2.0), true, &mut rng);
+        assert!(!flag && !flag1);
+        assert_eq!(world.get_block_world(4, 100, 2), fire);
+
+        // Pierre sans mobGriefing : conservée, bloc bloquant.
+        world.set_block_world(5, 100, 2, stone);
+        let (flag, flag1) =
+            dragon_check_walls(&mut world, &box_at(5.0, 100.0, 2.0), false, &mut rng);
+        assert!(flag && !flag1);
+        assert_eq!(world.get_block_world(5, 100, 2), stone);
+    }
+
+    /// Mort du dragon → sauvegarde native → rechargement : le combat reste
+    /// « tué » (pas de nouveau dragon), et portail/œuf/passerelle sont toujours
+    /// dans le monde.
+    #[test]
+    fn end_fight_persists_killed_state_and_blocks() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = App::new();
+        app.audio = None;
+        app.mob_spawn_cooldown = i32::MAX;
+        app.game_rules.set("doMobSpawning", 0);
+        app.mob_spawning_purged = false;
+        let mut world = World::with_seed_and_dimension(
+            41,
+            crate::world::gen::dimension::Dimension::End,
+        );
+        world.get_or_create_chunk(0, 0);
+        let origin_y = crate::world::gen::with_world_gen_dim(
+            41,
+            crate::world::gen::dimension::Dimension::End,
+            |generator| generator.end_podium_y(),
+        )
+        .unwrap_or(64);
+        app.world = Arc::new(Mutex::new(world));
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 100.0, 0.5)));
+        app.update_mobs(); // crée le combat + le dragon initial
+
+        // Position de la prochaine passerelle : le chunk doit être chargé pour
+        // que le bloc soit écrit.
+        let gateway_position = {
+            let fight = app.worlds.end_fight.as_ref().unwrap();
+            let i = *fight.gateways.last().unwrap() as f64;
+            let angle = 2.0
+                * (-std::f64::consts::PI + 0.157_079_632_679_489_66 * i);
+            [
+                (crate::entity::boss::GATEWAY_DISTANCE * angle.cos()).floor() as i32,
+                75,
+                (crate::entity::boss::GATEWAY_DISTANCE * angle.sin()).floor() as i32,
+            ]
+        };
+        if let Ok(mut world) = app.world.lock() {
+            world.get_or_create_chunk(gateway_position[0] >> 4, gateway_position[2] >> 4);
+        }
+
+        // Simule la mort (les 200 ticks d'animation ne changent pas les blocs).
+        let events = app
+            .worlds
+            .end_fight
+            .as_mut()
+            .unwrap()
+            .set_dragon_killed();
+        app.apply_fight_events(events);
+        app.mobs.clear();
+        app.worlds.bosses.clear();
+
+        // Sauvegarde → rechargement de l'état dynamique.
+        let snapshot = app.native_entities_snapshot();
+        assert!(
+            snapshot.dragon_fight.is_some(),
+            "combat présent dans entities.json de l'End"
+        );
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let reread: crate::saves::SavedEntities = serde_json::from_str(&json).unwrap();
+        app.reset_native_dynamic_state();
+        app.restore_native_entities(&reread);
+
+        let fight = app.worlds.end_fight.as_ref().expect("combat restauré");
+        assert!(fight.dragon_killed, "dragon tué conservé");
+        assert!(fight.previously_killed);
+        assert_eq!(fight.gateways.len(), crate::entity::boss::GATEWAY_COUNT - 1);
+        assert_eq!(fight.portal_location, Some([0, origin_y, 0]));
+
+        // Blocs persistés par le monde (podium actif, œuf, passerelle).
+        if let Ok(world) = app.world.lock() {
+            // La colonne centrale (0,0) est du bedrock ; le portail occupe le
+            // disque intérieur autour d'elle.
+            let portal = crate::world::block::block_of_state(
+                world.get_state_world(1, origin_y, 0),
+            );
+            assert_eq!(
+                portal,
+                crate::world::block::portal::end_portal_block_id(),
+                "portail de sortie actif"
+            );
+            let egg = crate::world::block::block_of_state(world.get_state_world(
+                0,
+                origin_y + crate::entity::boss::DRAGON_EGG_HEIGHT,
+                0,
+            ));
+            assert_eq!(
+                egg,
+                crate::minecraft_data::id_by_name("dragon_egg").unwrap_or(0),
+                "œuf conservé"
+            );
+            let gateway = crate::world::block::block_of_state(
+                world.get_state_world(gateway_position[0], 75, gateway_position[2]),
+            );
+            assert_eq!(
+                gateway,
+                crate::world::block::portal::end_gateway_block_id(),
+                "passerelle conservée"
+            );
+        }
+
+        // Un tick de plus ne recrée pas de dragon (`dragonKilled`).
+        app.update_mobs();
+        assert!(
+            !app.mobs.iter().any(|mob| mob.kind == MobKind::EnderDragon),
+            "aucun dragon ne réapparaît après rechargement"
+        );
+    }
+
+    #[test]
+    fn raid_captain_carries_and_drops_ominous_banner() {
+        let mut app = combat_app();
+        app.worlds.difficulty = 2; // NORMAL : un raid démarre
+        app.worlds.bad_omen = 1;
+        app.update_mobs();
+        let captains: Vec<usize> = app
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, mob)| mob.patrol_leader)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(captains.len(), 1, "un capitaine pour la vague 1");
+        let captain = &app.mobs[captains[0]];
+        let head = &captain.equipment.head;
+        assert_eq!(
+            head.item_id(),
+            crate::minecraft_data::item_id_u16("white_banner").unwrap()
+        );
+        let meta = head.meta.as_ref().expect("métadonnées de la bannière");
+        assert!(crate::world::raid::is_ominous_banner_meta(meta));
+        assert_eq!(head.drop_chance, 2.0);
+
+        // Mort du capitaine : la bannière tombe (drop chance 2.0 ⇒ toujours).
+        app.mobs[captains[0]].health = 0.0;
+        app.update_mobs();
+        let dropped = app
+            .items
+            .iter()
+            .find(|item| {
+                item.meta
+                    .as_ref()
+                    .is_some_and(crate::world::raid::is_ominous_banner_meta)
+            })
+            .expect("bannière funeste au sol");
+        assert_eq!(dropped.count, 1);
+        assert_eq!(
+            dropped.item_id,
+            crate::minecraft_data::item_id_u16("white_banner").unwrap()
+        );
+        // En raid, `Raider.die` n'applique **pas** Bad Omen.
+        assert!(app.worlds.effects.get("minecraft:bad_omen").is_none());
+
+        // Chef de patrouille hors raid tué par le joueur : Bad Omen I (sans
+        // effet courant), appliqué par la boucle de mort.
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 9u32;
+        let mut patrol = Mob::new(
+            MobKind::Pillager,
+            Vector3::new(p.x + 5.0, p.y, p.z),
+            &mut rng,
+        );
+        equip_ominous_banner(&mut patrol);
+        patrol.hurt_by_player = true;
+        patrol.health = 0.0;
+        app.mobs.push(patrol);
+        app.update_mobs();
+        let applied = app
+            .worlds
+            .effects
+            .get("minecraft:bad_omen")
+            .expect("Bad Omen I");
+        assert_eq!(applied.amplifier, 0);
+        assert_eq!(applied.duration, BAD_OMEN_DURATION_TICKS as i32);
+    }
+
+    #[test]
+    fn patrol_leader_killed_by_player_applies_and_stacks_bad_omen() {
+        let mut app = combat_app();
+        // Effet Bad Omen II existant (amplificateur 1).
+        app.worlds.effects.add(crate::entity::effect::ActiveEffect {
+            id: "minecraft:bad_omen".to_string(),
+            amplifier: 1,
+            duration: 100,
+            ambient: false,
+            show_particles: false,
+            show_icon: true,
+        });
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 7u32;
+        let mut leader = Mob::new(
+            MobKind::Pillager,
+            Vector3::new(p.x + 3.0, p.y, p.z),
+            &mut rng,
+        );
+        equip_ominous_banner(&mut leader);
+        assert!(leader.patrol_leader);
+        leader.hurt_by_player = true;
+        leader.health = 0.0;
+        app.mobs.push(leader);
+        // `tick_raids` consommerait l'effet en démarrant un raid ; on appelle
+        // directement la règle de `Raider.die`.
+        app.apply_bad_omen_from_captain();
+
+        // `Raider.die` : 1 + amplificateur(1) = amplificateur 2, clamp 0..=4 → III.
+        let effect = app
+            .worlds
+            .effects
+            .get("minecraft:bad_omen")
+            .expect("Bad Omen appliqué");
+        assert_eq!(effect.amplifier, 2);
+        assert_eq!(effect.duration, BAD_OMEN_DURATION_TICKS as i32);
+        assert!(!effect.show_particles);
+        assert!(effect.show_icon);
+        assert_eq!(app.worlds.bad_omen, 3);
+    }
+
+    #[test]
+    fn bad_omen_effect_triggers_raid_with_amplifier_plus_one() {
+        let mut app = combat_app();
+        app.worlds.difficulty = 2; // NORMAL
+        app.worlds.effects.add(crate::entity::effect::ActiveEffect {
+            id: "minecraft:bad_omen".to_string(),
+            amplifier: 2, // Bad Omen III
+            duration: 120_000,
+            ambient: false,
+            show_particles: false,
+            show_icon: true,
+        });
+        app.update_mobs();
+        let raids: Vec<_> = app.worlds.raids.active().collect();
+        assert_eq!(raids.len(), 1, "le raid démarre à l'entrée du village");
+        assert_eq!(raids[0].bad_omen_level, 3, "niveau = amplificateur + 1");
+        // Difficulté NORMAL : 5 groupes + vague bonus (Bad Omen III > 1).
+        assert_eq!(raids[0].total_waves(), 6);
+        assert!(
+            app.worlds.effects.get("minecraft:bad_omen").is_none(),
+            "l'effet est consommé par le raid"
+        );
+        assert_eq!(app.worlds.bad_omen, 0);
+    }
+
+    #[test]
+    fn disable_raids_and_peaceful_block_raid_start() {
+        // `disableRaids` : le déclenchement est bloqué, Bad Omen conservé.
+        let mut app = combat_app();
+        app.worlds.difficulty = 2;
+        app.game_rules.set("disableRaids", 1);
+        app.worlds.bad_omen = 1;
+        app.update_mobs();
+        assert_eq!(app.worlds.raids.active_count(), 0);
+        assert_eq!(app.worlds.bad_omen, 1);
+
+        // Règle réactivée : le raid démarre et consomme l'omen.
+        app.game_rules.set("disableRaids", 0);
+        app.update_mobs();
+        assert_eq!(app.worlds.raids.active_count(), 1);
+        assert_eq!(app.worlds.bad_omen, 0);
+
+        // Difficulté paisible : `getNumGroups` = 0, l'omen est absorbé mais
+        // aucun raid ne reste actif.
+        let mut app = combat_app();
+        app.worlds.difficulty = 0;
+        app.worlds.bad_omen = 3;
+        app.update_mobs();
+        assert_eq!(app.worlds.raids.active_count(), 0);
+        assert_eq!(app.worlds.bad_omen, 0);
+        assert!(app.worlds.effects.get("minecraft:bad_omen").is_none());
+    }
+
+    #[test]
+    fn raid_triggers_waves_and_ends_with_hero() {
+        let mut app = combat_app();
+        app.worlds.difficulty = 2; // NORMAL
+        // Bad Omen actif : le tick déclenche un raid au centre déterministe
+        // (aucun village garanti dans le monde de test).
+        app.worlds.bad_omen = 1;
+        app.update_mobs();
+        assert_eq!(app.worlds.raids.active_count(), 1, "raid démarré");
+        assert!(
+            app.mobs.iter().any(|m| m.raid),
+            "première vague instanciée via les mobs normaux"
+        );
+        assert!(
+            app.worlds
+                .raid_events
+                .iter()
+                .any(|e| matches!(e, RaidEvent::Started { .. })),
+            "événement Started exposé"
+        );
+
+        let mut victory = false;
+        for _ in 0..4000 {
+            for mob in &mut app.mobs {
+                if mob.raid {
+                    mob.health = 0.0;
+                    // `Raider.die` crédite le tueur joueur comme héros.
+                    mob.hurt_by_player = true;
+                }
+            }
+            app.update_mobs();
+            if app.worlds.hero_of_village.is_some() {
+                victory = true;
+                break;
+            }
+        }
+        assert!(victory, "les 3 vagues éliminées → victoire");
+        assert!(app
+            .worlds
+            .raid_events
+            .iter()
+            .any(|e| matches!(e, RaidEvent::Victory { .. })));
+        assert!(app
+            .worlds
+            .effects
+            .get("minecraft:hero_of_the_village")
+            .is_some());
+        assert_eq!(app.worlds.raids.active_count(), 0);
+        assert!(
+            app.advancement_done("adventure/hero_of_the_village"),
+            "victoire de raid → advancement"
+        );
+    }
+
+    /// Mort d'un mob → `player_killed_entity` (`adventure/kill_a_mob`) et
+    /// `done` recopié dans la liste Java.
+    #[test]
+    fn mob_kill_declenche_advancement_et_java_done() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 13u32;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        ));
+        app.mobs[0].health = 0.0;
+        app.update_mobs();
+        assert!(app.advancement_done("adventure/kill_a_mob"));
+        assert!(app.advancement_done("adventure/root"));
+        let entry = app
+            .worlds
+            .java_advancements
+            .iter()
+            .find(|entry| entry.id == "minecraft:adventure/kill_a_mob")
+            .expect("entrée Java kill_a_mob");
+        assert!(entry.done);
+        assert!(entry.criteria.contains_key("minecraft:zombie"));
+    }
+
+    #[test]
+    fn vehicles_spawn_from_items_tick_and_board() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+
+        // Bateau lointain : physique + siège (id joueur local 0).
+        app.spawn_boat_at(BoatKind::Oak, false, Vector3::new(p.x + 10.0, p.y, p.z));
+        app.tick_vehicles();
+        assert_eq!(app.worlds.boats.len(), 1);
+        assert!(app.worlds.boats[0].add_passenger(0));
+        assert_eq!(app.worlds.boats[0].passenger_count(), 1);
+
+        // Wagonnet posé via l'item tenu (clic droit).
+        let id = crate::minecraft_data::item_id_by_name("minecart")
+            .and_then(|i| u16::try_from(i).ok())
+            .expect("minecart");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(id, 1);
+        assert!(app.try_use_item(), "l'item wagonnet est utilisé");
+        assert_eq!(app.worlds.minecarts.len(), 1);
+        assert_eq!(app.inventory.slots[0].count, 0, "item consommé");
+        app.tick_vehicles();
+        assert_eq!(app.worlds.minecarts.len(), 1);
+        assert!(app.worlds.minecarts[0].on_rail == false);
+
+        // Bateau à portée : le clic droit fait monter le joueur.
+        app.worlds.boats.clear();
+        app.worlds
+            .boats
+            .push(Boat::new(BoatKind::Birch, Vector3::new(p.x, p.y, p.z)));
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!(app.board_nearest_vehicle());
+        assert_eq!(app.worlds.boats[0].passenger_count(), 1);
+        // Caméra : `positionRider` place les pieds à
+        // `boat.getY() − 0.1 − 0.35`, les yeux 1.62 au-dessus.
+        app.tick_vehicles();
+        let boat = &app.worlds.boats[0];
+        let rider = app.player.unwrap();
+        assert!(
+            (rider.position.y - (boat.position.y - 0.1 - 0.35)).abs() < 1.0e-4,
+            "hauteur du cavalier de bateau"
+        );
+        assert!(
+            (rider.eye_position().y - (rider.position.y + 1.62)).abs() < 1.0e-4,
+            "caméra aux yeux du cavalier"
+        );
+    }
+
+    /// Monture cheval : selle → monte → `positionRider` place le cavalier,
+    /// accroupi → descente, inventaire 2 + 15 slots.
+    #[test]
+    fn horse_saddle_mount_ride_dismount_and_inventory() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 21u32;
+        let mut horse = Mob::new(MobKind::Horse, Vector3::new(p.x, p.y, p.z), &mut rng);
+        horse.on_ground = true;
+        horse.horse_tamed = true;
+        app.mobs.push(horse);
+
+        // Selle : `SaddleItem` équipe le slot 0 et est consommé.
+        let saddle = crate::minecraft_data::item_id_by_name("saddle")
+            .and_then(|i| u16::try_from(i).ok())
+            .expect("saddle");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(saddle, 1);
+        assert!(app.interact_nearest_horse());
+        assert!(app.mobs[0].horse_saddled);
+        assert_eq!(app.inventory.slots[0].count, 0);
+
+        // Main vide : monte (`Player.vehicle`).
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!(app.interact_nearest_horse());
+        assert!(matches!(
+            app.player.unwrap().riding,
+            Some(VehicleRef::Horse(0))
+        ));
+
+        // Contrôles : le lacet du cheval suit la caméra et le cavalier est
+        // repositionné sur la monture (`getPassengersRidingOffset` + −0.35).
+        {
+            let p = app.player.as_mut().unwrap();
+            p.camera.yaw = 90.0;
+            p.last_input.forward = true;
+            p.jump_riding_scale = 1.0;
+            p.pending_horse_jump = Some(1.0);
+        }
+        app.tick_vehicles();
+        assert!((app.mobs[0].yaw - 90.0).abs() < 1.0e-4);
+        let rider = app.player.unwrap();
+        assert!(rider.position.z > p.z, "avance vers +Z (lacet 90)");
+        assert!(
+            (rider.position.y - (app.mobs[0].position.y + 1.2 - 0.35)).abs() < 1.0e-4,
+            "hauteur du cavalier"
+        );
+
+        // Accroupi : descente (`Entity.stopRiding`).
+        app.player.as_mut().unwrap().last_input.sneak = true;
+        app.tick_vehicles();
+        assert!(app.player.unwrap().riding.is_none());
+        app.player.as_mut().unwrap().last_input.sneak = false;
+
+        // Inventaire : `HorseInventoryMenu`, 2 + 15 slots si coffre.
+        app.mobs[0].horse_chest = true;
+        assert!(app.open_horse_inventory(0));
+        let c = app.container.as_ref().expect("conteneur cheval");
+        assert_eq!(c.container_slots(), 17);
+        assert_eq!(c.menu_slots().len(), 17 + 36);
+    }
+
+    /// Poulain : âge −24000, taille 0.5, stats héritées des deux parents avec
+    /// mutation (`setOffspringAttributes`), déterministe.
+    #[test]
+    fn poulain_herite_des_attributs_des_parents() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 77u32;
+        let mut a = Mob::new(MobKind::Horse, Vector3::new(p.x, p.y, p.z), &mut rng);
+        let mut b = Mob::new(
+            MobKind::Horse,
+            Vector3::new(p.x + 1.0, p.y, p.z),
+            &mut rng,
+        );
+        a.horse_max_health = 20.0;
+        a.horse_movement_speed = 0.2;
+        a.horse_jump_strength = 0.6;
+        b.horse_max_health = 26.0;
+        b.horse_movement_speed = 0.3;
+        b.horse_jump_strength = 0.8;
+        a.horse_tamed = true;
+        b.horse_tamed = true;
+        a.health = a.horse_max_health;
+        b.health = b.horse_max_health;
+        a.in_love = breeding::LOVE_TICKS;
+        b.in_love = breeding::LOVE_TICKS;
+        a.breed_cooldown = 0;
+        b.breed_cooldown = 0;
+        app.mobs.push(a);
+        app.mobs.push(b);
+
+        let before = app.mobs.len();
+        let mut breed_rng = 0x5151u32;
+        assert_eq!(
+            breeding::resolve_breeding(&mut app.mobs, &mut breed_rng),
+            1,
+            "un poulain"
+        );
+        app.inherit_new_horse_foals(before);
+        let foal = &app.mobs[before];
+        assert_eq!(foal.kind, MobKind::Horse);
+        assert!(foal.baby);
+        assert_eq!(foal.baby_age, breeding::BABY_GROW_TICKS);
+        assert!((foal.scale() - 0.5).abs() < 1e-6, "taille poulain");
+        assert!(
+            (15.0..=30.0).contains(&foal.horse_max_health),
+            "santé {}",
+            foal.horse_max_health
+        );
+        assert!(
+            (crate::entity::mob::MIN_HORSE_MOVEMENT_SPEED
+                ..=crate::entity::mob::MAX_HORSE_MOVEMENT_SPEED)
+                .contains(&foal.horse_movement_speed)
+        );
+        assert!(
+            (crate::entity::mob::MIN_HORSE_JUMP_STRENGTH
+                ..=crate::entity::mob::MAX_HORSE_JUMP_STRENGTH)
+                .contains(&foal.horse_jump_strength)
+        );
+        assert_eq!(foal.health, foal.horse_max_health);
+        // Mutation : le poulain n'est pas la moyenne exacte dans ce cas.
+        assert!(
+            (foal.horse_movement_speed - 0.25).abs() > 1e-6
+                || (foal.horse_jump_strength - 0.7).abs() > 1e-6
+        );
+    }
+
+    /// E sur une monture : cheval → `HorseInventoryMenu`, bateau-coffre et
+    /// wagonnet de stockage → `ChestMenu` 27 slots ; à pied → aucun conteneur.
+    #[test]
+    fn mounted_inventory_key_opens_matching_container() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 31u32;
+        let mut horse = Mob::new(MobKind::Horse, Vector3::new(p.x, p.y, p.z), &mut rng);
+        horse.horse_saddled = true;
+        horse.horse_chest = true;
+        app.mobs.push(horse);
+        app.player.as_mut().unwrap().riding = Some(VehicleRef::Horse(0));
+        assert!(app.open_mounted_inventory());
+        let c = app.container.as_ref().expect("inventaire cheval");
+        assert_eq!(c.kind, crate::container::ContainerKind::Horse);
+        assert_eq!(c.horse_entity, Some(0));
+        assert_eq!(c.container_slots(), 17);
+        if let Some(c) = app.container.as_mut() {
+            if let Some(h) = c.horse.as_mut() {
+                h.storage[4] = ItemStack::new(1, 3);
+            }
+        }
+        app.close_container();
+        assert_eq!(app.mobs[0].horse_storage[4].count, 3, "fermeture → mob");
+
+        // Bateau simple : pas d'inventaire ; bateau-coffre : 27 slots.
+        app.worlds.boats.push(Boat::new(
+            BoatKind::Oak,
+            Vector3::new(p.x, p.y, p.z),
+        ));
+        app.player.as_mut().unwrap().riding = Some(VehicleRef::Boat(0));
+        assert!(!app.open_mounted_inventory(), "bateau sans coffre");
+        app.worlds.boats[0] = Boat::with_chest(
+            BoatKind::Oak,
+            Vector3::new(p.x, p.y, p.z),
+        );
+        app.worlds.boats[0].inventory[3] = ItemStack::new(1, 5);
+        assert!(app.open_mounted_inventory());
+        let c = app.container.as_ref().expect("coffre de bateau");
+        assert_eq!(c.kind, crate::container::ContainerKind::Chest);
+        assert_eq!(c.boat_entity, Some(0));
+        assert_eq!(c.container_slots(), 27);
+        assert_eq!(c.slot_stack(crate::container::SlotRef::Chest(3), &app.inventory).count, 5);
+        if let Some(c) = app.container.as_mut() {
+            c.chest.slots[3] = ItemStack::new(2, 4);
+        }
+        app.close_container();
+        assert_eq!(app.worlds.boats[0].inventory[3].count, 4, "fermeture → bateau");
+
+        // Wagonnet de stockage : 27 slots ; wagonnet vide : refus.
+        app.worlds.minecarts.push(Minecart::new(
+            MinecartKind::Rideable,
+            Vector3::new(p.x, p.y, p.z),
+        ));
+        app.player.as_mut().unwrap().riding = Some(VehicleRef::Minecart(0));
+        assert!(!app.open_mounted_inventory(), "wagonnet vide");
+        app.worlds.minecarts[0] = Minecart::new(
+            MinecartKind::Chest,
+            Vector3::new(p.x, p.y, p.z),
+        );
+        app.worlds.minecarts[0].inventory[2] = ItemStack::new(1, 9);
+        assert!(app.open_mounted_inventory());
+        let c = app.container.as_ref().expect("coffre de wagonnet");
+        assert_eq!(c.kind, crate::container::ContainerKind::Chest);
+        assert_eq!(c.minecart_entity, Some(0));
+        assert_eq!(c.container_slots(), 27);
+        assert_eq!(c.slot_stack(crate::container::SlotRef::Chest(2), &app.inventory).count, 9);
+        if let Some(c) = app.container.as_mut() {
+            c.chest.slots[2] = ItemStack::new(3, 8);
+        }
+        app.close_container();
+        assert_eq!(app.worlds.minecarts[0].inventory[2].count, 8, "fermeture → wagonnet");
+
+        // Non-régression : à pied, aucun conteneur de monture.
+        app.player.as_mut().unwrap().riding = None;
+        assert!(!app.open_mounted_inventory());
+        assert!(app.container.is_none());
+    }
+
+    #[test]
+    fn fishing_rod_cast_tick_and_catch() {
+        let mut app = combat_app();
+        let id = crate::minecraft_data::item_id_by_name("fishing_rod")
+            .and_then(|i| u16::try_from(i).ok())
+            .expect("fishing_rod");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(id, 1);
+
+        assert!(app.try_use_item(), "lancer la ligne");
+        assert!(app.worlds.fishing.cast);
+        assert!(app
+            .worlds
+            .fishing_events
+            .iter()
+            .any(|e| matches!(e, FishingEvent::Cast)));
+
+        // Force la touche (pas d'attente de 100-600 ticks dans le test).
+        app.worlds.fishing.wait_ticks = 0;
+        app.worlds.fishing.bite_ticks = 0;
+        assert!(app.worlds.fishing.is_biting());
+        let xp_before = app.worlds.experience.total;
+        assert!(app.try_use_item(), "ferrer la touche");
+        assert!(!app.worlds.fishing.cast, "ligne remontée");
+        assert_eq!(app.inventory.slots[0].damage, 1, "durabilité consommée");
+        assert!(app
+            .worlds
+            .fishing_events
+            .iter()
+            .any(|e| matches!(e, FishingEvent::Catch(_))));
+        assert!(app.worlds.experience.total > xp_before, "XP de pêche");
+        assert!(app.worlds.fishing_xp >= 1);
+    }
+
+    /// `ZombieVillager.mobInteract` : pomme dorée sur un zombie **affaibli**
+    /// lance la guérison et consomme l'item ; sans faiblesse le clic est
+    /// seulement consommé (aucun item perdu).
+    #[test]
+    fn pomme_doree_guerit_un_zombie_villager_affaibli() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        let golden = crate::minecraft_data::item_id_by_name("golden_apple")
+            .and_then(|id| u16::try_from(id).ok())
+            .expect("golden_apple");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(golden, 2);
+        let player = app.player.expect("joueur");
+        let pos = Vector3::new(player.position.x, player.position.y, player.position.z + 1.0);
+        app.mobs
+            .push(Mob::new(MobKind::ZombieVillager, pos, &mut app.rng));
+
+        // Sans faiblesse : `CONSUME`, rien n'est consommé ni lancé.
+        assert!(app.try_cure_zombie_villager());
+        assert_eq!(app.inventory.slots[0].count, 2);
+        assert!(!app.mobs[0].is_converting());
+
+        // Faiblesse : la pomme est consommée et le timer démarre.
+        app.mobs[0].add_effect(crate::entity::effect::ActiveEffect {
+            id: "minecraft:weakness".to_string(),
+            amplifier: 0,
+            duration: 1800,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        assert!(app.try_cure_zombie_villager());
+        assert_eq!(app.inventory.slots[0].count, 1, "pomme consommée");
+        assert!(app.mobs[0].is_converting());
+        let conversion = app.mobs[0].zombie_conversion.as_ref().unwrap();
+        assert!(
+            (villager::VILLAGER_CONVERSION_WAIT_MIN..=villager::VILLAGER_CONVERSION_WAIT_MAX)
+                .contains(&conversion.conversion_time)
+        );
+        assert!(conversion.conversion_starter.is_some());
+        assert!(!app.mobs[0].has_effect("minecraft:weakness"));
+        assert!(app.mobs[0].has_effect("minecraft:strength"));
+    }
+
+    /// `ThrownPotion.dowseFire` : l'eau éteint le feu (bloc retiré) et les
+    /// feux de camp/bougies (`lit = false`).
+    #[test]
+    fn eau_eteint_les_feux() {
+        let app = flat_app();
+        let fire = crate::minecraft_data::id_by_name("fire").unwrap();
+        let campfire = crate::minecraft_data::id_by_name("campfire").unwrap();
+        let mut world = app.world.lock().unwrap();
+        let fire_state = crate::world::block::default_state(fire);
+        world.set_state_world(5, 300, 5, fire_state);
+        let lit = crate::world::block::state_with(campfire, &[("lit", "true")])
+            .expect("campfire allumé");
+        world.set_state_world(6, 300, 5, lit);
+
+        // Impact sur la face supérieure du bloc (5,299,5) : le feu devant est
+        // en (5,300,5) et le feu de camp en (6,300,5) est horizontal.
+        douse_fire_area(&mut world, (5, 299, 5), (0, 1, 0));
+        assert_eq!(world.get_block_world(5, 300, 5), crate::world::chunk::BLOCK_AIR);
+        let after = world.get_state_world(6, 300, 5);
+        assert_eq!(crate::world::block::property(after, "lit"), Some("false"));
+    }
+
+    /// `IronGolem.mobInteract` (IronGolem.java:220-238) : lingot de fer →
+    /// `heal(25)`, consommation hors créatif, `PASS` à PV pleins.
+    #[test]
+    fn iron_golem_reparation_au_lingot() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x600Du32;
+        let mut golem = Mob::new(
+            MobKind::IronGolem,
+            Vector3::new(p.x + 1.0, p.y, p.z),
+            &mut rng,
+        );
+        golem.health = 30.0;
+        app.mobs.push(golem);
+        let ingot = crate::minecraft_data::item_id_u16("iron_ingot").expect("lingot");
+        app.inventory.slots[0] = ItemStack::new_item(ingot, 2);
+        assert!(app.try_repair_iron_golem());
+        assert_eq!(app.mobs[0].health, 55.0, "30 + 25");
+        assert_eq!(app.inventory.slots[0].count, 1, "un lingot consommé");
+        // PV pleins : `pass`, rien n'est consommé.
+        app.mobs[0].health = 100.0;
+        assert!(!app.try_repair_iron_golem());
+        assert_eq!(app.inventory.slots[0].count, 1);
+        // Sans lingot : `pass`.
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        app.mobs[0].health = 50.0;
+        assert!(!app.try_repair_iron_golem());
+        assert_eq!(app.mobs[0].health, 50.0);
+    }
+
+    /// Intégration `update_mobs` : le golem cible et frappe le zombie proche
+    /// (`NearestAttackableTargetGoal<Mob>` → `MeleeAttackGoal` →
+    /// `IronGolem.doHurtTarget`), sans toucher au joueur.
+    #[test]
+    fn app_iron_golem_attaque_un_zombie() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x9001u32;
+        let mut golem = Mob::new(
+            MobKind::IronGolem,
+            Vector3::new(p.x + 6.0, p.y, p.z),
+            &mut rng,
+        );
+        let zombie = Mob::new(
+            MobKind::Zombie,
+            Vector3::new(p.x + 8.0, p.y, p.z),
+            &mut rng,
+        );
+        let zombie_health = zombie.health;
+        golem.health = 100.0;
+        app.mobs.push(golem);
+        app.mobs.push(zombie);
+        app.mob_spawn_cooldown = i32::MAX;
+        let mut touched = false;
+        for _ in 0..60 {
+            app.update_mobs();
+            if app
+                .mobs
+                .iter()
+                .find(|m| m.kind == MobKind::Zombie)
+                .map(|z| z.health < zombie_health)
+                .unwrap_or(true)
+            {
+                touched = true;
+                break;
+            }
+        }
+        assert!(touched, "le golem doit frapper le zombie");
+        assert!(
+            app.mobs.iter().any(|m| m.kind == MobKind::IronGolem),
+            "le golem survit"
+        );
+    }
+
+    /// `Villager.spawnGolemIfNeeded` (Villager.java:811-822) : 5 villageois
+    /// consentants (ici avec un lit) à ≤ 10 blocs → un golem de village à
+    /// proximité, une seule fois tant qu'il est à ≤ 16 blocs.
+    #[test]
+    fn village_golem_apparait_avec_cinq_villageois() {
+        use crate::minecraft_data::Profession;
+        use crate::world::gen::feature::Pos;
+
+        let mut app = combat_app();
+        app.mobs.clear();
+        let p = app.player.as_ref().unwrap().position;
+        // Sol dégagé sur 3 blocs de haut autour du joueur.
+        if let Ok(mut world) = app.world.lock() {
+            let y = p.y.floor() as i32;
+            for x in -10..=10 {
+                for z in -10..=10 {
+                    for dy in 0..3 {
+                        world.set_block_world(
+                            p.x.floor() as i32 + x,
+                            y + dy,
+                            p.z.floor() as i32 + z,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+        let mut rng = 0x900Du32;
+        for i in 0..5 {
+            let mut villager = Mob::new(
+                MobKind::Villager,
+                Vector3::new(p.x + i as f32 * 0.5, p.y, p.z),
+                &mut rng,
+            );
+            let mut state = villager::VillagerState::new(Profession::Farmer, i as u64 + 1);
+            state.home = Some(Pos::new(p.x as i32 + i, p.y as i32, p.z as i32));
+            villager.villager = Some(state);
+            app.mobs.push(villager);
+        }
+        app.tick_village_golems();
+        let golems = app
+            .mobs
+            .iter()
+            .filter(|m| m.kind == MobKind::IronGolem)
+            .count();
+        assert_eq!(golems, 1, "un golem de village");
+        let golem = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::IronGolem)
+            .unwrap();
+        assert!(!golem.is_player_created());
+        // GolemSensor : pas de second golem à ≤ 16 blocs.
+        app.tick_village_golems();
+        assert_eq!(
+            app.mobs
+                .iter()
+                .filter(|m| m.kind == MobKind::IronGolem)
+                .count(),
+            1
+        );
+    }
+
+    /// `Raid.spawnGroup` (Raid.java:525-534) : le pillager de
+    /// `wave.passengers` monte le Ravager de la vague (`startRiding`), sa
+    /// position de rendu est `Ravager.getPassengersRidingOffset()` = 2.1.
+    #[test]
+    fn raid_lie_le_pillager_au_ravager() {
+        let mut app = flat_app();
+        let p = app.player.unwrap().position;
+        let pos = crate::world::gen::feature::Pos::new(
+            p.x.floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+        );
+        let wave = crate::world::raid::RaidWave {
+            wave: 1,
+            total_waves: 1,
+            spawns: vec![crate::world::raid::RaidSpawn {
+                kind: "minecraft:ravager".to_string(),
+                pos,
+                wave: 1,
+                captain: false,
+            }],
+            passengers: vec![crate::world::raid::RaidSpawn {
+                kind: "minecraft:pillager".to_string(),
+                pos,
+                wave: 1,
+                captain: false,
+            }],
+            bonus_wave: false,
+        };
+        app.spawn_raid_wave(&wave);
+        assert_eq!(app.mobs.len(), 2);
+        assert_eq!(app.mobs[0].kind, MobKind::Ravager);
+        assert_eq!(app.mobs[1].kind, MobKind::Pillager);
+        assert_eq!(app.mobs[1].ai.riding, Some(0));
+        assert_eq!(app.mobs[0].ai.ravager_rider, Some(1));
+        assert!(app.mobs[0].ai.ravager_rider_is_raider);
+        assert!(
+            (app.mobs[1].position.y - (app.mobs[0].position.y + 2.1)).abs() < 1e-4,
+            "offset 2.1 : {}",
+            app.mobs[1].position.y - app.mobs[0].position.y
+        );
+        // Le Ravager garde son IA (cavalier raider : MOVE/LOOK/TARGET actifs).
+        assert!(app.mobs[0].ravager_ai_enabled());
+    }
+
+    /// `PiglinAi.broadcastAngerTarget`/`StartHuntingHoglin` : la chasse
+    /// lancée est propagée aux adultes proches et `HUNTED_RECENTLY` aux
+    /// adultes visibles.
+    #[test]
+    fn piglin_propage_la_chasse() {
+        let mut app = flat_app();
+        let p = app.player.unwrap().position;
+        let mut rng = 0x55u32;
+        let mut a = Mob::new(
+            MobKind::Piglin,
+            Vector3::new(p.x, p.y, p.z),
+            &mut rng,
+        );
+        let mut b = Mob::new(
+            MobKind::Piglin,
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        );
+        b.ai.piglin_hunted_recently = 0;
+        let hoglin = crate::entity::mob::PiglinTarget {
+            index: 2,
+            position: Vector3::new(p.x + 4.0, p.y, p.z),
+            width: 1.4,
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            on_ground: true,
+        };
+        a.ai.piglin_nearby_adult_piglins = vec![1];
+        a.ai.piglin_visible_adult_piglins = vec![1];
+        a.ai.piglin_hunt_broadcast = Some(hoglin);
+        app.mobs.push(a);
+        app.mobs.push(b);
+        app.apply_piglin_hunt_broadcasts();
+        assert_eq!(
+            app.mobs[1].ai.piglin_hunt_target.map(|t| t.index),
+            Some(2)
+        );
+        assert!(
+            (crate::entity::mob::PIGLIN_HUNT_COOLDOWN_MIN
+                ..crate::entity::mob::PIGLIN_HUNT_COOLDOWN_MIN
+                    + crate::entity::mob::PIGLIN_HUNT_COOLDOWN_SAMPLE)
+                .contains(&app.mobs[1].ai.piglin_hunted_recently)
+        );
+    }
+
+    /// `PiglinAi.pickUpItem` via `update_mobs` : un lingot d'or au sol à
+    /// portée passe en main secondaire (admiration 120 ticks).
+    #[test]
+    fn piglin_ramasse_un_lingot_au_sol() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut app = flat_app();
+        let p = app.player.unwrap().position;
+        let mut rng = 0x77u32;
+        let mut piglin = Mob::new(
+            MobKind::Piglin,
+            Vector3::new(p.x + 1.5, p.y, p.z),
+            &mut rng,
+        );
+        piglin.ai.piglin_offhand = None;
+        piglin.ai.piglin_admiring_ticks = 0;
+        piglin.ai.piglin_inventory = vec![crate::inventory::ItemStack::EMPTY; 8];
+        app.mobs.push(piglin);
+        let gold = crate::minecraft_data::item_id_by_name("gold_ingot").unwrap() as u16;
+        let mut ent = ItemEntity::spawn_item(
+            gold,
+            crate::app::gameplay::item_render_block("gold_ingot"),
+            2,
+            (p.x + 1.5).floor() as i32,
+            p.y.floor() as i32,
+            p.z.floor() as i32,
+            &mut rng,
+        );
+        ent.position = Vector3::new(p.x + 1.5, p.y, p.z);
+        ent.pickup_delay = 0;
+        app.items.push(ent);
+        app.piglin_pickup_items();
+        assert_eq!(app.mobs[0].ai.piglin_offhand, Some(gold));
+        assert_eq!(
+            app.mobs[0].ai.piglin_admiring_ticks,
+            crate::entity::mob::PIGLIN_ADMIRE_DURATION
+        );
+        assert_eq!(app.items[0].count, 1, "un lingot pris sur deux");
+    }
+
+    /// Spawns de structures : entités et cadre à élytre drainés du `World`,
+    /// instanciés par l'app, persistants (UUID), puis dédupliqués au
+    /// rechargement (mêmes positions déjà présentes).
+    #[test]
+    fn structures_spawn_entites_et_elytre_depuis_les_chunks() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut app = flat_app();
+        app.mobs.clear();
+        app.worlds.decorations.clear();
+        let key = (50, 50);
+        let base = (800i32, 64i32, 800i32);
+        let mut chunk = crate::world::chunk::Chunk::new(key.0, key.1);
+        let kinds = [
+            "witch",
+            "cat",
+            "evoker",
+            "vindicator",
+            "shulker",
+            "guardian",
+            "elder_guardian",
+        ];
+        for (i, kind) in kinds.iter().enumerate() {
+            chunk
+                .structure_entity_spawns
+                .push(((base.0 + i as i32, base.1, base.2), kind));
+        }
+        chunk
+            .structure_item_spawns
+            .push(((base.0 + 20, base.1, base.2), "elytra"));
+        {
+            let mut world = app.world.lock().unwrap();
+            world.drain_pending_structure_entity_spawns();
+            world.drain_pending_structure_item_spawns();
+            world.chunks.insert(key, Arc::new(Mutex::new(chunk)));
+            world.collect_structure_spawns(key);
+        }
+        app.mobs.clear();
+        app.worlds.decorations.clear();
+        let created = app.spawn_pending_structure_entities();
+        assert_eq!(created, kinds.len() + 1, "7 mobs + cadre à élytre");
+        for (i, kind_name) in kinds.iter().enumerate() {
+            let kind = MobKind::from_name(kind_name).unwrap();
+            let mob = app
+                .mobs
+                .iter()
+                .find(|m| m.kind == kind)
+                .unwrap_or_else(|| panic!("mob {kind_name} absent"));
+            assert!((mob.position.x - (base.0 + i as i32) as f32 - 0.5).abs() < 1e-4);
+            assert!((mob.position.y - base.1 as f32).abs() < 1e-4);
+            assert!(mob.java_uuid.is_some(), "mob de structure persistant");
+        }
+        let elytra = crate::minecraft_data::item_id_by_name("elytra").unwrap() as u16;
+        assert!(
+            app.worlds.decorations.iter().any(|dec| matches!(
+                dec,
+                crate::entity::decoration::Decoration::Frame(frame)
+                    if frame.tile == [base.0 + 20, base.1, base.2]
+                        && frame.item.item
+                        && frame.item.id == elytra
+            )),
+            "cadre avec élytre dans le vaisseau"
+        );
+
+        // Rechargement : les mêmes spawns rejoués ne créent aucun doublon.
+        let mut again = crate::world::chunk::Chunk::new(key.0, key.1);
+        for (i, kind) in kinds.iter().enumerate() {
+            again
+                .structure_entity_spawns
+                .push(((base.0 + i as i32, base.1, base.2), kind));
+        }
+        again
+            .structure_item_spawns
+            .push(((base.0 + 20, base.1, base.2), "elytra"));
+        {
+            let mut world = app.world.lock().unwrap();
+            world.chunks.insert(key, Arc::new(Mutex::new(again)));
+            world.collect_structure_spawns(key);
+        }
+        assert_eq!(
+            app.spawn_pending_structure_entities(),
+            0,
+            "aucune duplication au rechargement"
+        );
+        assert_eq!(app.mobs.len(), kinds.len());
+        assert_eq!(app.worlds.decorations.len(), 1);
+    }
+
+    /// Entités de templates de structures (`StructureTemplate.placeEntities`) :
+    /// villageois NBT (type/profession/âge), position exacte, rotation
+    /// (`yaw` Java → yaw moteur, pitch), UUID persistant, puis wagonnet de
+    /// butin `chest_minecart` (`LootTable`/`LootTableSeed`) ; dédupliqué au
+    /// rechargement.
+    #[test]
+    fn structures_spawn_entites_de_templates_et_wagonnet_de_butin() {
+        use crate::entity::registry::MobKind;
+        use crate::world::gen::nbt::Tag as GenTag;
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut app = flat_app();
+        app.mobs.clear();
+        app.worlds.minecarts.clear();
+        let key = (70, 70);
+        let villager = crate::world::gen::structure::StructureEntitySpawn {
+            pos: (1110.5, 70.25, 1120.75),
+            yaw: 180.0,
+            pitch: 5.0,
+            id: "villager".to_string(),
+            nbt: GenTag::Compound(vec![
+                (
+                    "id".to_string(),
+                    GenTag::String("minecraft:villager".to_string()),
+                ),
+                (
+                    "VillagerData".to_string(),
+                    GenTag::Compound(vec![
+                        (
+                            "type".to_string(),
+                            GenTag::String("minecraft:desert".to_string()),
+                        ),
+                        (
+                            "profession".to_string(),
+                            GenTag::String("minecraft:nitwit".to_string()),
+                        ),
+                        ("level".to_string(), GenTag::Int(1)),
+                    ]),
+                ),
+                ("Age".to_string(), GenTag::Int(-100)),
+                ("Health".to_string(), GenTag::Float(20.0)),
+            ]),
+        };
+        let cart = crate::world::gen::structure::StructureEntitySpawn {
+            pos: (1120.5, 65.5, 1130.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            id: "chest_minecart".to_string(),
+            nbt: GenTag::Compound(vec![
+                (
+                    "id".to_string(),
+                    GenTag::String("minecraft:chest_minecart".to_string()),
+                ),
+                (
+                    "LootTable".to_string(),
+                    GenTag::String("minecraft:chests/abandoned_mineshaft".to_string()),
+                ),
+                ("LootTableSeed".to_string(), GenTag::Long(0x1234_5678)),
+            ]),
+        };
+        let mut chunk = crate::world::chunk::Chunk::new(key.0, key.1);
+        chunk.structure_template_entity_spawns.push(villager.clone());
+        chunk.structure_template_entity_spawns.push(cart.clone());
+        {
+            let mut world = app.world.lock().unwrap();
+            world.chunks.insert(key, Arc::new(Mutex::new(chunk)));
+            world.collect_structure_spawns(key);
+        }
+        let created = app.spawn_pending_structure_entities();
+        assert_eq!(created, 2, "villageois + wagonnet");
+        let mob = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::Villager)
+            .expect("villageois du template");
+        assert!((mob.position.x - 1110.5).abs() < 1e-4);
+        assert!((mob.position.y - 70.25).abs() < 1e-4);
+        assert!((mob.position.z - 1120.75).abs() < 1e-4);
+        assert!((mob.yaw - 270.0).abs() < 1e-4, "yaw Java 180 → moteur 270");
+        assert!((mob.head_pitch - 5.0).abs() < 1e-4);
+        assert!(mob.baby, "Age -100 conserve bébé");
+        let state = mob.villager.as_ref().expect("état villageois");
+        assert_eq!(state.villager_type, "desert", "VillagerData.type");
+        assert_eq!(
+            state.data.profession,
+            crate::minecraft_data::Profession::Nitwit,
+            "VillagerData.profession"
+        );
+        assert!(mob.java_uuid.is_some(), "mob de structure persistant");
+        assert_eq!(app.worlds.minecarts.len(), 1, "wagonnet de butin créé");
+        let minecart = &app.worlds.minecarts[0];
+        assert_eq!(minecart.kind, crate::world::vehicle::MinecartKind::Chest);
+        assert_eq!(
+            minecart.position,
+            Vector3::new(1120.5, 65.5, 1130.5)
+        );
+        assert_eq!(
+            minecart.loot_table.as_deref(),
+            Some("chests/abandoned_mineshaft")
+        );
+        assert_eq!(minecart.loot_table_seed, 0x1234_5678);
+
+        // Rechargement : mêmes spawns rejoués → aucun doublon.
+        let mut again = crate::world::chunk::Chunk::new(key.0, key.1);
+        again.structure_template_entity_spawns.push(villager);
+        again.structure_template_entity_spawns.push(cart);
+        {
+            let mut world = app.world.lock().unwrap();
+            world.chunks.insert(key, Arc::new(Mutex::new(again)));
+            world.collect_structure_spawns(key);
+        }
+        assert_eq!(
+            app.spawn_pending_structure_entities(),
+            0,
+            "aucune duplication au rechargement"
+        );
+        assert_eq!(app.mobs.len(), 1);
+        assert_eq!(app.worlds.minecarts.len(), 1);
+    }
+
+    fn hold_item_for_test(app: &mut App, name: &str, count: u8) -> u16 {
+        let id = crate::minecraft_data::item_id_u16(name)
+            .unwrap_or_else(|| panic!("item {name}"));
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(id, count);
+        app.inventory.set_meta(0, None);
+        id
+    }
+
+    fn held_item_for_test(app: &App) -> Option<&'static str> {
+        let stack = app.inventory.selected_stack();
+        if stack.is_empty() {
+            None
+        } else if stack.item {
+            crate::minecraft_data::item_name_by_id(stack.id as u32)
+        } else {
+            Some(crate::minecraft_data::block_name(stack.id))
+        }
+    }
+
+    /// `Sheep.mobInteract` (Sheep.java:234-268) : cisailles sur un mouton
+    /// adulte non tondu → `sheared=true`, 1..3 laines de sa couleur, son
+    /// `entity.sheep.shear`, `GameEvent.SHEAR`, durabilité −1. Mouton déjà
+    /// tondu ou bébé → `CONSUME` (clic consommé, aucun effet).
+    #[test]
+    fn cisailles_tondent_mouton_adulte() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5517u32;
+        let mut sheep = Mob::new(
+            MobKind::Sheep,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        );
+        sheep.variants.sheep_color =
+            Some(crate::render::entity::variants::SheepColor::LightBlue);
+        sheep.variants.sheep_sheared = Some(false);
+        app.mobs.push(sheep);
+        hold_item_for_test(&mut app, "shears", 1);
+
+        let before = app.items.len();
+        assert!(app.try_use_item(), "tonte : clic consommé");
+        assert_eq!(app.mobs[0].variants.sheep_sheared, Some(true));
+        assert_eq!(
+            app.mobs[0].variants.sheep_color,
+            Some(crate::render::entity::variants::SheepColor::LightBlue),
+            "couleur conservée"
+        );
+        let wool_id = crate::minecraft_data::item_id_u16("light_blue_wool").unwrap();
+        let drops = &app.items[before..];
+        assert!(
+            (1..=3).contains(&drops.len()),
+            "1 à 3 laines lâchées, obtenu {}",
+            drops.len()
+        );
+        assert!(
+            drops.iter().all(|d| d.item_id == wool_id && d.count == 1),
+            "chaque drop est 1 laine bleu clair"
+        );
+        assert_eq!(app.inventory.selected_stack().damage, 1);
+        assert_eq!(app.inventory.selected_stack().count, 1, "cisailles gardées");
+
+        // Mouton déjà tondu : `CONSUME`, pas de nouveau drop ni d'usure.
+        let before_again = app.items.len();
+        assert!(app.try_use_item(), "déjà tondu : CONSUME");
+        assert_eq!(app.items.len(), before_again);
+        assert_eq!(app.inventory.selected_stack().damage, 1);
+
+        // Couleur par défaut (None → blanc) pour un mouton neuf.
+        let mut app2 = combat_app();
+        let p2 = app2.player.as_ref().unwrap().position;
+        let mut white = Mob::new(
+            MobKind::Sheep,
+            Vector3::new(p2.x, p2.y, p2.z + 1.0),
+            &mut rng,
+        );
+        white.variants.sheep_color = None;
+        white.variants.sheep_sheared = None;
+        app2.mobs.push(white);
+        hold_item_for_test(&mut app2, "shears", 1);
+        assert!(app2.try_use_item());
+        let white_wool = crate::minecraft_data::item_id_u16("white_wool").unwrap();
+        assert!(
+            !app2.items.is_empty()
+                && app2.items.iter().all(|d| d.item_id == white_wool)
+        );
+        assert_eq!(app2.mobs[0].variants.sheep_sheared, Some(true));
+
+        // Mouton bébé : `CONSUME` sans tonte, sans drop, sans usure.
+        let mut app3 = combat_app();
+        let p3 = app3.player.as_ref().unwrap().position;
+        let baby = Mob::new_baby(
+            MobKind::Sheep,
+            Vector3::new(p3.x, p3.y, p3.z + 1.0),
+            &mut rng,
+        );
+        app3.mobs.push(baby);
+        hold_item_for_test(&mut app3, "shears", 1);
+        assert!(app3.try_use_item(), "bébé : CONSUME");
+        assert_eq!(app3.mobs[0].variants.sheep_sheared, None);
+        assert!(app3.items.is_empty());
+        assert_eq!(app3.inventory.selected_stack().damage, 0);
+    }
+
+    /// `Cow.mobInteract` (Cow.java:74-84) et `MushroomCow.mobInteract`
+    /// (MushroomCow.java:80-105) : seau vide sur vache/mooshroom adulte →
+    /// `milk_bucket` (createFilledResult), bol sur mooshroom adulte →
+    /// `mushroom_stew` sans changer la variante en 1.20.1 ; bébés → PASS.
+    #[test]
+    fn traite_vache_mooshroom_et_bol() {
+        // Vache adulte + seau vide → milk_bucket.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xCAFEu32;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "bucket", 1);
+        assert!(app.try_use_item(), "traite consommée");
+        assert_eq!(held_item_for_test(&app), Some("milk_bucket"));
+        assert_eq!(app.inventory.selected_stack().count, 1);
+        assert!(app.inventory.selected_stack().item);
+
+        // Mooshroom adulte + seau vide → milk_bucket aussi (`super.mobInteract`).
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut mooshroom = Mob::new(
+            MobKind::Mooshroom,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        );
+        mooshroom.variants.mooshroom = Some(crate::entity::mob::MooshroomVariant::Brown);
+        app.mobs.push(mooshroom);
+        hold_item_for_test(&mut app, "bucket", 1);
+        assert!(app.try_use_item(), "traite du mooshroom");
+        assert_eq!(held_item_for_test(&app), Some("milk_bucket"));
+        assert_eq!(
+            app.mobs[0].variants.mooshroom,
+            Some(crate::entity::mob::MooshroomVariant::Brown)
+        );
+
+        // Bébé vache : pas de traite (`PASS`), seau inchangé.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new_baby(
+            MobKind::Cow,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "bucket", 1);
+        assert!(!app.try_use_item(), "bébé : PASS");
+        assert_eq!(held_item_for_test(&app), Some("bucket"));
+
+        // Créatif : le seau reste en main, le `milk_bucket` est ajouté à
+        // l'inventaire (`ItemUtils.createFilledResult` + `instabuild`).
+        let mut app = combat_app();
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "bucket", 1);
+        assert!(app.try_use_item());
+        assert_eq!(held_item_for_test(&app), Some("bucket"));
+        let milk_id = crate::minecraft_data::item_id_u16("milk_bucket").unwrap();
+        assert!(app
+            .inventory
+            .slots
+            .iter()
+            .any(|s| s.item && s.id == milk_id && s.count == 1));
+
+        // Mooshroom adulte + bol → mushroom_stew, variante inchangée.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut mooshroom = Mob::new(
+            MobKind::Mooshroom,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        );
+        mooshroom.variants.mooshroom = Some(crate::entity::mob::MooshroomVariant::Brown);
+        app.mobs.push(mooshroom);
+        hold_item_for_test(&mut app, "bowl", 1);
+        assert!(app.try_use_item(), "bol sur mooshroom");
+        assert_eq!(held_item_for_test(&app), Some("mushroom_stew"));
+        assert_eq!(app.inventory.selected_stack().count, 1);
+        assert_eq!(
+            app.mobs[0].variants.mooshroom,
+            Some(crate::entity::mob::MooshroomVariant::Brown),
+            "MushroomCow 1.20.1 ne change pas la variante au bol"
+        );
+
+        // Bébé mooshroom + bol : PASS, bol inchangé.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new_baby(
+            MobKind::Mooshroom,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "bowl", 1);
+        assert!(!app.try_use_item(), "bébé mooshroom : PASS");
+        assert_eq!(held_item_for_test(&app), Some("bowl"));
+
+        // Vache ordinaire + bol : PASS (pas de ragoût).
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "bowl", 1);
+        assert!(!app.try_use_item(), "vache + bol : PASS");
+        assert_eq!(held_item_for_test(&app), Some("bowl"));
+    }
+
+    /// Division des slimes/magma cubes (`Slime.remove`) : `size > 1` laisse
+    /// 2..=4 enfants de taille `size/2`, PV `size²`, sans dupliquer XP/butin ;
+    /// un slime de taille 1 ne se divise pas et lâche sa slimeball.
+    #[test]
+    fn division_slime_et_magma_cube_a_la_mort() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let orb_total =
+            || crate::entity::xp_orb::with_xp_orbs(|l| l.iter().map(|o| o.value).sum::<i32>());
+        let slime_ball = drops::item_id("slime_ball").unwrap();
+
+        let mut app = combat_app();
+        crate::entity::xp_orb::clear_xp_orbs();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5111_0001u32;
+        let mut slime = Mob::new(MobKind::Slime, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        slime.set_slime_size(4, true);
+        let parent_pos = slime.position;
+        assert!(slime.hurt(10_000.0));
+        app.mobs.push(slime);
+        // Premier tick : butin/XP du parent (taille 4 = aucun drop de slimeball).
+        app.update_mobs();
+        assert_eq!(orb_total(), 4, "slime taille 4 : 4 XP");
+        assert!(
+            app.items.iter().all(|it| it.item_id != slime_ball),
+            "un gros slime ne droppe pas de slimeball"
+        );
+        // 19 ticks restants : retrait à deathTime == 20 + division.
+        for _ in 0..19 {
+            app.update_mobs();
+        }
+        assert_eq!(orb_total(), 4, "la division ne duplique pas l'XP");
+        assert!(
+            (2..=4).contains(&app.mobs.len()),
+            "2 à 4 enfants slimes : {}",
+            app.mobs.len()
+        );
+        for child in &app.mobs {
+            assert_eq!(child.kind, MobKind::Slime);
+            assert_eq!(child.size, 2);
+            assert_eq!(child.health, 4.0);
+            assert_eq!(child.max_health(), 4.0);
+            assert!(
+                child.velocity.x.abs() < 1e-6
+                    && child.velocity.y.abs() < 1e-6
+                    && child.velocity.z.abs() < 1e-6,
+                "vitesse initiale nulle"
+            );
+            assert!(((child.position.x - parent_pos.x).abs() - 0.5).abs() < 1e-5);
+            assert!(((child.position.z - parent_pos.z).abs() - 0.5).abs() < 1e-5);
+            assert!((child.position.y - (parent_pos.y + 0.5)).abs() < 1e-5);
+        }
+        // Un enfant tué plus tard donne son propre XP (taille 2).
+        let before = orb_total();
+        let mut child = app.mobs.remove(0);
+        assert_eq!(child.size, 2);
+        assert!(child.hurt(10_000.0));
+        app.mobs.push(child);
+        app.update_mobs();
+        assert_eq!(orb_total(), before + 2, "petit slime : 2 XP plus tard");
+
+        // Slime taille 1 : pas de division, et slimeball éventuelle (0-2).
+        let mut app = combat_app();
+        crate::entity::xp_orb::clear_xp_orbs();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5111_0002u32;
+        let mut tiny = Mob::new(MobKind::Slime, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        tiny.set_slime_size(1, true);
+        assert_eq!(tiny.max_health(), 1.0);
+        assert!(tiny.hurt(10_000.0));
+        app.mobs.push(tiny);
+        for _ in 0..20 {
+            app.update_mobs();
+        }
+        assert!(app.mobs.is_empty(), "un slime taille 1 ne se divise pas");
+        assert_eq!(orb_total(), 1, "slime taille 1 : 1 XP");
+
+        // Magma cube taille 2 → enfants taille 1 de type MagmaCube.
+        let mut app = combat_app();
+        crate::entity::xp_orb::clear_xp_orbs();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5111_0003u32;
+        let mut cube =
+            Mob::new(MobKind::MagmaCube, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        cube.set_slime_size(2, true);
+        assert!(cube.hurt(10_000.0));
+        app.mobs.push(cube);
+        for _ in 0..20 {
+            app.update_mobs();
+        }
+        assert_eq!(orb_total(), 2, "magma cube taille 2 : 2 XP");
+        assert!((2..=4).contains(&app.mobs.len()));
+        for child in &app.mobs {
+            assert_eq!(child.kind, MobKind::MagmaCube);
+            assert_eq!(child.size, 1);
+            assert_eq!(child.health, 1.0);
+            assert_eq!(child.max_health(), 1.0);
+        }
+    }
+
+    /// Intégration du contexte de mort dans `app::mobs` : disques de creeper
+    /// (squelette vs joueur), tête par creeper chargé, explosion sans butin.
+    #[test]
+    fn butin_creeper_contexte_tueur_et_explosion() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let disc_ids: Vec<u16> = drops::CREEPER_DROP_MUSIC_DISCS
+            .iter()
+            .map(|n| drops::item_id(n).unwrap())
+            .collect();
+        let head = drops::item_id("creeper_head").unwrap();
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xC2EE_1001u32;
+
+        // Tué par une flèche de squelette → un disque.
+        let mut creeper = Mob::new(MobKind::Creeper, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        creeper.powered = true; // le JSON 1.20.1 n'exige pas powered
+        assert!(creeper.hurt_from_mob_projectile(10_000.0, MobKind::Skeleton));
+        app.mobs.push(creeper);
+        app.update_mobs();
+        assert_eq!(
+            app.items
+                .iter()
+                .filter(|it| disc_ids.contains(&it.item_id))
+                .count(),
+            1,
+            "creeper tué par un squelette : un disque"
+        );
+        app.mobs.clear();
+        app.items.clear();
+
+        // Tué par le joueur → pas de disque.
+        let mut creeper = Mob::new(MobKind::Creeper, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        assert!(creeper.hurt_from_player(10_000.0));
+        app.mobs.push(creeper);
+        app.update_mobs();
+        assert!(app.items.iter().all(|it| !disc_ids.contains(&it.item_id)));
+        app.mobs.clear();
+        app.items.clear();
+
+        // Creeper chargé → tête de creeper.
+        let mut creeper = Mob::new(MobKind::Creeper, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        assert!(creeper.hurt_from_charged_creeper(10_000.0));
+        app.mobs.push(creeper);
+        app.update_mobs();
+        assert!(app.items.iter().any(|it| it.item_id == head && it.count == 1));
+        app.mobs.clear();
+        app.items.clear();
+
+        // Creeper qui explose (`explodeCreeper` → discard) : ni butin ni XP.
+        crate::entity::xp_orb::clear_xp_orbs();
+        let mut creeper = Mob::new(MobKind::Creeper, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        creeper.health = 0.0;
+        creeper.death_time = crate::entity::mob::DEATH_TICKS;
+        creeper.ai.swell = crate::entity::mob::CREEPER_MAX_SWELL;
+        app.mobs.push(creeper);
+        app.update_mobs();
+        assert!(app.items.is_empty(), "explosion : aucun butin");
+        assert_eq!(
+            crate::entity::xp_orb::with_xp_orbs(|l| l.iter().map(|o| o.value).sum::<i32>()),
+            0,
+            "explosion : aucune XP"
+        );
+    }
+
+    /// Intégration mouton (couleur/tonte), tortue (éclair), magma cube
+    /// (grenouille) et grand gardien (wet_sponge conditionné joueur).
+    #[test]
+    fn butin_contexte_mouton_tortue_grenouille_gardien() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5EE9_2001u32;
+
+        // Mouton rouge non tondu : laine rouge + mutton.
+        let mut sheep = Mob::new(MobKind::Sheep, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        sheep.variants.sheep_color = Some(crate::render::entity::variants::SheepColor::Red);
+        sheep.variants.sheep_sheared = Some(false);
+        assert!(sheep.hurt(10_000.0));
+        app.mobs.push(sheep);
+        app.update_mobs();
+        let red_wool = drops::item_id("red_wool").unwrap();
+        let mutton = drops::item_id("mutton").unwrap();
+        assert!(app.items.iter().any(|it| it.item_id == red_wool));
+        assert!(app.items.iter().any(|it| it.item_id == mutton));
+        app.mobs.clear();
+        app.items.clear();
+
+        // Mouton bleu tondu : pas de laine, mutton seulement.
+        let mut sheep = Mob::new(MobKind::Sheep, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        sheep.variants.sheep_color = Some(crate::render::entity::variants::SheepColor::Blue);
+        sheep.variants.sheep_sheared = Some(true);
+        assert!(sheep.hurt(10_000.0));
+        app.mobs.push(sheep);
+        app.update_mobs();
+        assert!(app
+            .items
+            .iter()
+            .all(|it| it.item_id != drops::item_id("blue_wool").unwrap()));
+        assert!(app.items.iter().any(|it| it.item_id == mutton));
+        app.mobs.clear();
+        app.items.clear();
+
+        // Tortue tuée par un éclair → bol.
+        let bowl = drops::item_id("bowl").unwrap();
+        let mut turtle = Mob::new(MobKind::Turtle, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        turtle.health = 1.0;
+        assert!(turtle.hurt_kind(5.0, crate::entity::mob::DamageKind::Lightning));
+        app.mobs.push(turtle);
+        app.update_mobs();
+        assert_eq!(
+            app.items.iter().filter(|it| it.item_id == bowl).count(),
+            1,
+            "tortue foudroyée : un bol"
+        );
+        app.mobs.clear();
+        app.items.clear();
+
+        // Magma cube tué par une grenouille froide → verdant_froglight.
+        let verdant = drops::item_id("verdant_froglight").unwrap();
+        let mut cube =
+            Mob::new(MobKind::MagmaCube, Vector3::new(p.x + 6.0, p.y, p.z), &mut rng);
+        cube.set_slime_size(2, true);
+        assert!(cube.hurt_from_frog(10_000.0, drops::FrogVariant::Cold));
+        app.mobs.push(cube);
+        app.update_mobs();
+        assert_eq!(
+            app.items
+                .iter()
+                .filter(|it| it.item_id == verdant && it.count == 1)
+                .count(),
+            1
+        );
+        app.mobs.clear();
+        app.items.clear();
+
+        // Grand gardien tué hors joueur : pas de wet_sponge ; tué par le
+        // joueur : wet_sponge.
+        let sponge = drops::item_id("wet_sponge").unwrap();
+        let mut elder = Mob::new(
+            MobKind::ElderGuardian,
+            Vector3::new(p.x + 6.0, p.y, p.z),
+            &mut rng,
+        );
+        assert!(elder.hurt(10_000.0));
+        app.mobs.push(elder);
+        app.update_mobs();
+        assert!(app.items.iter().all(|it| it.item_id != sponge));
+        app.mobs.clear();
+        app.items.clear();
+        let mut elder = Mob::new(
+            MobKind::ElderGuardian,
+            Vector3::new(p.x + 6.0, p.y, p.z),
+            &mut rng,
+        );
+        assert!(elder.hurt_from_player(10_000.0));
+        app.mobs.push(elder);
+        app.update_mobs();
+        assert!(
+            app.items.iter().any(|it| it.item_id == sponge),
+            "wet_sponge si tué par le joueur"
+        );
+    }
+
+    fn seed_for_rand_int(denom: u32, want_zero: bool) -> u32 {
+        for seed in 1..100_000u32 {
+            let mut r = seed;
+            let zero = crate::entity::rand_int(&mut r, denom) == 0;
+            if zero == want_zero {
+                return seed;
+            }
+        }
+        panic!("graine introuvable");
+    }
+
+    /// Interaction clic droit (`try_use_item` → `try_interact_nearest_mob`) :
+    /// bonne/mauvaise nourriture, consommation survie/créatif, entrée en love
+    /// 600 ticks, bébé nourri (`ageUp` 10 %).
+    #[test]
+    fn interaction_nourrissage_espece_consommation_et_bebe() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x2211u32;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "wheat", 2);
+        assert!(app.try_use_item(), "vache + blé : consommé");
+        assert_eq!(app.mobs[0].in_love, breeding::LOVE_TICKS);
+        assert_eq!(
+            app.mobs[0].love_cause,
+            Some(villager::LOCAL_PLAYER_UUID)
+        );
+        assert_eq!(app.inventory.slots[0].count, 1, "1 blé consommé");
+        // Déjà en love : PAS, pas de consommation.
+        assert!(!app.try_use_item());
+        assert_eq!(app.inventory.slots[0].count, 1);
+
+        // Créatif : pas de consommation mais mise en love.
+        let mut app = combat_app();
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Sheep,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "wheat", 1);
+        assert!(app.try_use_item());
+        assert_eq!(app.mobs[0].in_love, breeding::LOVE_TICKS);
+        assert_eq!(app.inventory.slots[0].count, 1, "créatif : conservé");
+
+        // Mauvaise espèce : blé sur un cochon → PASS sans consommation.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Pig,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "wheat", 1);
+        assert!(!app.try_use_item(), "cochon + blé : PASS");
+        assert_eq!(app.inventory.slots[0].count, 1);
+        assert_eq!(app.mobs[0].in_love, 0);
+
+        // Bébé vache + blé : consommation et croissance accélérée.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new_baby(
+            MobKind::Cow,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "wheat", 2);
+        assert!(app.try_use_item(), "bébé + blé : consommé");
+        assert_eq!(app.inventory.slots[0].count, 1);
+        assert_eq!(app.mobs[0].in_love, 0);
+        assert_eq!(app.mobs[0].baby_age, 24_000 - 2_400);
+    }
+
+    /// App : domptage loup au clic droit (`try_use_item`), chat, teinture de
+    /// mouton, assise main vide propriétaire.
+    #[test]
+    fn interaction_app_loup_chat_teinture_et_assise() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x3301u32;
+        let mut wolf = Mob::new(MobKind::Wolf, Vector3::new(p.x, p.y, p.z + 1.0), &mut rng);
+        wolf.rng = seed_for_rand_int(3, true);
+        app.mobs.push(wolf);
+        hold_item_for_test(&mut app, "bone", 1);
+        assert!(app.try_use_item(), "os sur loup");
+        assert!(app.mobs[0].tame);
+        assert_eq!(app.mobs[0].owner, Some(villager::LOCAL_PLAYER_UUID));
+        assert!(app.mobs[0].sitting);
+        assert_eq!(app.mobs[0].max_health(), 20.0);
+        assert_eq!(app.mobs[0].health, 20.0);
+        assert!(held_item_for_test(&app).is_none(), "os consommé");
+        // Main vide, propriétaire : bascule assis.
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!(app.try_use_item(), "main vide : bascule assis");
+        assert!(!app.mobs[0].sitting);
+
+        // Chat : poisson cru (1/3), dompté + assis.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut cat = Mob::new(MobKind::Cat, Vector3::new(p.x, p.y, p.z + 1.0), &mut rng);
+        cat.rng = seed_for_rand_int(3, true);
+        app.mobs.push(cat);
+        hold_item_for_test(&mut app, "cod", 1);
+        assert!(app.try_use_item(), "poisson sur chat");
+        assert!(app.mobs[0].tame);
+        assert_eq!(app.mobs[0].owner, Some(villager::LOCAL_PLAYER_UUID));
+        assert!(app.mobs[0].sitting);
+        assert!(held_item_for_test(&app).is_none());
+
+        // Mouton : teinture en rouge.
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Sheep,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "red_dye", 1);
+        assert!(app.try_use_item(), "teinture mouton");
+        assert_eq!(
+            app.mobs[0].variants.sheep_color,
+            Some(crate::render::entity::variants::SheepColor::Red)
+        );
+        assert!(held_item_for_test(&app).is_none());
+    }
+
+    /// Monture sauvage (`AbstractHorse.mobInteract` main vide) : ruade
+    /// (`RunAroundLikeCrazyGoal`) → tempérament +5 + éjection, puis domptage
+    /// quand `nextInt(maxTemper) < temper`.
+    #[test]
+    fn equide_sauvage_ruade_puis_domptage() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x4401u32;
+        let mut horse = Mob::new(MobKind::Horse, Vector3::new(p.x, p.y, p.z + 1.0), &mut rng);
+        horse.on_ground = true;
+        horse.horse_tamed = false;
+        app.mobs.push(horse);
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!(app.try_interact_nearest_mob(), "monte le cheval sauvage");
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Horse(0)));
+
+        // Ruade ratée : tirage 1/50 réussi, `nextInt(100) < 0` impossible.
+        app.mobs[0].rng = seed_for_rand_int(50, true);
+        app.tick_vehicles();
+        assert_eq!(app.mobs[0].horse_temper, 5);
+        assert!(app.player.unwrap().riding.is_none(), "éjecté");
+        assert!(!app.mobs[0].horse_tamed);
+
+        // Remonte, tempérament max : `nextInt(100) < 100` toujours vrai.
+        app.mobs[0].horse_temper = 100;
+        app.mobs[0].rng = seed_for_rand_int(50, true);
+        assert!(app.try_interact_nearest_mob());
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Horse(0)));
+        app.tick_vehicles();
+        assert!(app.mobs[0].horse_tamed);
+        assert_eq!(app.mobs[0].horse_owner, Some(villager::LOCAL_PLAYER_UUID));
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Horse(0)));
+    }
+
+    /// Intégration `update_mobs` des Brains de combat : Zoglin, Hoglin et
+    /// PiglinBrute (hooks `assign_brain_contexts` + tick dédié) ciblent et
+    /// blessent réellement le joueur.
+    #[test]
+    fn app_brains_de_combat_blessent_le_joueur() {
+        let mut rng = 0x4242u32;
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Zoglin,
+            Vector3::new(p.x + 1.5, p.y, p.z),
+            &mut rng,
+        ));
+        let mut damage = 0.0f32;
+        for _ in 0..20 {
+            if let Some(d) = app.update_mobs() {
+                damage += d;
+            }
+        }
+        assert!(
+            (3.0..=8.0).contains(&damage),
+            "Zoglin : 3..8 dégâts attendus, reçu {damage}"
+        );
+
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::Hoglin,
+            Vector3::new(p.x + 1.5, p.y, p.z),
+            &mut rng,
+        ));
+        let mut damage = 0.0f32;
+        for _ in 0..20 {
+            if let Some(d) = app.update_mobs() {
+                damage += d;
+            }
+        }
+        assert!(
+            (3.0..=8.0).contains(&damage),
+            "Hoglin : 3..8 dégâts attendus, reçu {damage}"
+        );
+
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.mobs.push(Mob::new(
+            MobKind::PiglinBrute,
+            Vector3::new(p.x + 1.1, p.y, p.z),
+            &mut rng,
+        ));
+        let mut damage = 0.0f32;
+        for _ in 0..20 {
+            if let Some(d) = app.update_mobs() {
+                damage += d;
+            }
+        }
+        assert!(
+            (damage - 13.0).abs() < 1e-4,
+            "PiglinBrute : 13 dégâts attendus (7 + hache en or), reçu {damage}"
+        );
+    }
+}

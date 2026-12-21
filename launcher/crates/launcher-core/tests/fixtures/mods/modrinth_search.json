@@ -1,0 +1,19 @@
+{
+  "hits": [
+    {
+      "project_id": "rootproj",
+      "slug": "root-mod",
+      "title": "Root Mod",
+      "description": "Mod racine de test",
+      "project_type": "mod",
+      "downloads": 1234,
+      "icon_url": null,
+      "categories": ["fabric"],
+      "versions": ["1.20.1"],
+      "loaders": ["fabric"]
+    }
+  ],
+  "offset": 0,
+  "limit": 20,
+  "total_hits": 1
+}

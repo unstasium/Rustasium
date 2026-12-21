@@ -1,0 +1,715 @@
+# Changelog
+
+## [0.1.1] - 2026-12-02
+
+### Fidélité 1.20.1 — gros lot de portages
+- **HUD/UI** : indicateur d'attaque, cœurs (secousse/absorption/régénération),
+  infobulles complètes, nom de l'item tenu, menu spectateur, ateliers
+  (meule, métier à tisser, table de cartographie), balise, écran des progrès.
+- **Caméra** : `bobView`/`bobHurt`, FOV, warp nausée/portail, sommeil dans un lit.
+- **Entités** : armure sur porte-armure, laisse, bateaux/wagonnets, montures
+  (cheval, inventaire, stats/élevage), cadres d'objet/tableaux, projectiles
+  (flèches, items, boules de feu, shulker, crâne du wither, canne à pêche),
+  blocs tombants, orbes d'XP, éclair, dragon de l'End (cristaux, respawn, œuf).
+- **Rendu** : reflet d'enchantement (main, armure, items), élytre/cape/cuir
+  teinté/têtes, cartes en main et décorations, motifs de bannière, piston en
+  mouvement, overlays feu/viseur/bloc-dans-la-tête, pluie/neige éclairées,
+  particules ambiantes et d'item, F3+B/G/2.
+- **Gameplay** : waterlogging, racines de mangrove, fossiles, bouclier,
+  balayage, totem, arbalète chargée, trident/riptide, bloc de structure,
+  cartes persistantes, bordure du monde.
+- **Commandes** : `/xp`, `/enchant`, `/title`, `/playsound`, `/execute`,
+  `/particle`, `/tag`, `/data get`, `/advancement`, `/loot`, `/place`,
+  `/setworldspawn`, `/spawnpoint`, `/difficulty`, `/forceload`,
+  `/worldborder`.
+- **Police** : mapping UV exact (glyphes nets) et glyphes pleine cellule 8 px.
+
+## [0.2.0] - 2026-12-21
+
+### Launcher
+- **Identité visuelle** : icône du projet (`icon.png`, 1024×1024) intégrée au
+  launcher — icône de fenêtre (`ViewportBuilder::with_icon`), logo dans la
+  barre latérale et la page À propos, accent cuivré assorti ; `packaging/`
+  fournit aussi une déclinaison 256 px et un `.ico` multi-tailles (16..256)
+  pour Windows (raccourci « Minecraft Rust.lnk »).
+- **Multi-instances façon Prism/MultiMC** : création, renommage, duplication,
+  suppression, groupes, notes, import Prism/MultiMC, `.minecraft` ou ZIP,
+  export ZIP portable (sans credentials) en CLI et dans l'interface.
+- **Loaders Java** : Fabric, Quilt, Forge et NeoForge (version stable ou
+  exacte), avec progression d'installation.
+- **Mods** : recherche Modrinth/CurseForge, versions compatibles, dépendances,
+  mises à jour suivies et gestion des mods, packs de ressources et shaders
+  locaux.
+- **Interface** : navigation par onglets cliquables (Ctrl+1…8), icônes
+  réelles PNG/JPEG/WebP, filtre par groupe, pages Mondes/Captures/Serveurs et
+  Options du jeu, sauvegardes, import/export d'instance, chaînes i18n
+  complètes et mise à jour automatique via `latest.json`.
+- **Import Prism complet** : `instances import <racine PrismLauncher>` (CLI et
+  dialogue UI) importe toutes les instances en une fois en conservant groupes
+  (`instgroups.json`), icônes WebP, `JavaPath`, modpacks gérés (`ManagedPack*`),
+  notes, arguments, mémoire et résolution (avec repli sur les valeurs globales
+  de `prismlauncher.cfg`), tout en excluant strictement comptes/tokens/logs.
+- **JRE locaux Prism** : découverte des runtimes (`release`, 8/17/21/25),
+  sélection par version majeure et utilisation du Java d'instance au
+  lancement (UI et CLI) et pour les installateurs Forge/NeoForge.
+- **Contenu local** : scan des mondes, sauvegardes ZIP/restauration sûre avec
+  préservation de l'ancien monde, suppression confirmée ; galerie de captures
+  avec suppression ; lecture/écriture `servers.dat` compatible NBT Vanilla en
+  préservant les champs inconnus ; éditeur `options.txt` préservant les lignes
+  inconnues et les options non éditées.
+- **Modpacks Modrinth `.mrpack`** : lecture/validation de `modrinth.index.json`,
+  vérification SHA-1/SHA-512, planification et installation/mise à jour
+  idempotente avec téléchargements atomiques et overrides client/serveur.
+- **Lancement** : CLI `run --instance` aligné sur le flux UI (loader
+  vérifié/installé, Java d'instance, compte Microsoft avec repli hors ligne
+  `--offline`, résolution des chemins commune), `install`/`verify --version`,
+  correctif `client.jar` des profils loader et golden aligné sur `0.1.3`.
+- **Paquet** : `launcher/scripts/package-launcher.sh` produit le ZIP release
+  (UI + CLI + scripts) et `latest.json` avec SHA-256 et taille vérifiés.
+
+### Distribution / licence
+- **Les assets Mojang ne sont plus suivis par git** : `/assets/` est ajouté au
+  `.gitignore` et les 10 129 fichiers (textures, modèles, blockstates, langues,
+  textes, shaders, sons, polices, particules, atlas, `.mcassetsroot`) sont
+  retirés de l'index. Ils restent présents en local pour le développement et
+  sont récupérés par `scripts/fetch_assets.py` / `scripts/fetch_sounds.py`, ou
+  extraits d'une installation Minecraft 1.20.1 possédée (JAR + index d'assets).
+- **Aucune release ne redistribue d'assets Mojang** : l'exclusion
+  (`--no-mojang-assets`, `-NoMojangAssets` sous Windows) est désormais le
+  **défaut** de tous les scripts d'empaquetage. Les scripts créent et
+  vérifient un `assets/` vide (même si le dossier est absent du checkout), puis
+  le moteur extrait les ressources de l'installation de l'utilisateur au
+  premier lancement ou génère ses textures de secours.
+- `--with-mojang-assets` (`-WithMojangAssets` sous Windows) est l'opt-in
+  explicite réservé aux paquets de développement locaux ; `--no-mojang-assets`
+  reste accepté pour rendre les commandes de publication auto-documentées.
+- L'icône du projet `packaging/minecraft-rust.png` reste versionnée (fichier
+  original, hors assets Mojang).
+- **Réserve** : l'historique git contient encore les assets dans les anciens
+  commits ; une réécriture d'historique serait nécessaire pour les purger
+  complètement. Aucun nouveau commit ne les suit.
+
+### Paquets
+- **`.deb` durci** : `mcrs-java` embarqué à côté du launcher (l'import/export
+  Java fonctionne après installation), wrappers `/usr/bin/mcrs-launcher-cli`
+  et `/usr/bin/mcrs-java`, `strip --strip-unneeded` des binaires, permissions
+  0755/0644, `copyright` DEP-5 et `changelog.Debian.gz` générés,
+  `Installed-Size` hors `DEBIAN/`, `Depends: libasound2 | libasound2t64` +
+  `libgl1`/`libegl1`, `scripts/fetch_assets.py` embarqué, vérifications
+  d'absence d'assets Mojang et de modes dans `build_deb.sh` ; `package.sh`
+  embarque aussi `mcrs-java` dans le ZIP portable.
+- **Auto-update du launcher** : `update apply` refuse proprement, avant tout
+  téléchargement, un dossier binaire non inscriptible (paquet `.deb` sous
+  `/opt`).
+- Ajout d'un build **AppImage** Linux (`scripts/package/build_appimage.sh`) :
+  AppDir, `AppRun`, `.desktop`/icône, fusion des données dans
+  `$XDG_DATA_HOME`, `appimagetool` téléchargé au besoin.
+- Paquets `.deb`/Flatpak/AppImage : données Prismarine limitées aux dossiers
+  lus (`data/pc/1.20`, `vanilla`, `worldgen`, `loot_tables`, `advancements`) ;
+  le `.deb` passe d'environ 546 Mo à 161 Mo installés.
+- Wrappers Linux/macOS : fusion versionnée des assets/données dans
+  `$XDG_DATA_HOME` (ou Application Support), sans supprimer les mondes ;
+  marqueur `.mcrs-bundle-version`.
+- Flatpak : `--share=network`, icône alignée sur `Icon=`, wrapper `@VERSION@`.
+- CI : job de lint packaging, AppImage optionnelle (`continue-on-error`,
+  construite avec `--no-mojang-assets`) et release publiée si
+  Linux/Windows/macOS réussissent. Les jobs partent d'un checkout sans
+  `assets/`, clonent `minecraft_data_json/` et vérifient qu'aucun paquet Linux
+  ne contient de fichier sous `assets/`.
+
+### Gameplay
+- **Portages intermédiaires (4–15 décembre 2026)** :
+  - **Mobs/IA/monde** : Warden (états, colère, vibrations sonores, Darkness),
+    Enderman/Piglin, illagers (Evoker, Vex, Witch, Ravager, crocs), creeper
+    chargé, Phantom, abeille/ruche, golem de fer, pêche (tables, Luck/Lure,
+    butin), raids, échanges villageois, enchantement réel, prédicats de
+    progrès et `/execute in|on`, sculk shrieker/sensor, structure (NBT +
+    redstone), fluides (`getFlow`), bouclier 3D, cartes, cadres/bannières NBT.
+  - **Combat/objets** : effets de statut manquants et absorption, œil de
+    l'Ender (recherche de stronghold), perle de l'Ender, bouteille
+    d'expérience, fruit du chorus, cooldowns, flèches spectrales/trempées,
+    percement d'arbalète, combat mêlée (charge, critiques, durabilité),
+    enchantements d'arc, consommation (potions, miel, lait, ragoûts avec
+    contenants), Looting sur quantités/chances, dégâts environnementaux des
+    mobs, boules de feu des Blazes/Ghasts, briquet et charge de feu (TNT, feu
+    de camp, bougies, feu au sol), gâteau (bouchées, bougies, gâteau-bougie),
+    ragoût suspect (effets NBT des fleurs).
+  - **Corrections/rendu** : attaque au clic gauche, collision joueur-mobs,
+    riposte des mobs neutres, superflat natif sans décoration, particules de
+    casse teintées par biome, identité des items créatifs, support de pose et
+    orientation des blocs, aperçu joueur d'inventaire, limiteur de framerate,
+    sons d'ambiance, interpolation, main 1ʳᵉ personne, panorama et menus.
+- **Chaudrons** : bouteilles d'eau / vides et seaux d'eau, de lave et de neige
+  poudreuse (`CauldronInteraction` : niveaux 1-3, sons dédiés,
+  `GameEvent.FLUID_*`, potion d'eau `Potions.WATER`, contenant rendu via
+  `ItemUtils.createFilledResult` y compris en créatif).
+- **Composteurs** : dépôt d'objets compostables (montée garantie au niveau 0,
+  objet consommé même si le tirage échoue), maturation 7 → 8 en 20 ticks
+  (`block.composter.ready`), récolte du bone meal, sons et particules
+  `COMPOSTER`, alimentation par un hopper au-dessus (`InputContainer`).
+- **Seaux et bouteille dans le monde** : prélèvement et pose de sources d'eau
+  et de lave, neige poudreuse, waterlogging d'un bloc, évaporation de l'eau
+  dans le Nether, bouteille de verre remplie en potion d'eau sans assécher la
+  source (`BottleItem`, `BucketItem`).
+- **Interactions de blocs** : portillons au clic droit (`FenceGateBlock`),
+  blocs de note (cycle 25 notes, instrument recalculé à la pose et au clic,
+  sons/particules, tête posée au-dessus), cloches (coup « correct » selon
+  l'attache et la face), pots de fleurs (pose/retrait, azaléas), récolte des
+  buissons à baies et lianes lumineuses, ancres de réapparition (glowstone,
+  explosion hors du Nether, point de réapparition), répéteurs et comparateurs
+  (cycle délai/mode + sortie rafraîchie, son `block.comparator.click`) ;
+  câblage redstone du bloc de note, de la cloche et des diodes ; sons dédiés
+  (`sweet_berry_bush.pick_berries`, `cave_vines.pick_berries`,
+  `respawn_anchor.charge` / `set_spawn`).
+- **Dégâts de gel** (`LivingEntity.aiStep`) : 1,0 toutes les 40 ticks une fois
+  entièrement gelé (140 ticks dans la poudreuse), règle `freezeDamage`, armure
+  en cuir immunisée, réduction par l'armure et Protection (type de dégâts
+  `Freeze`).
+- **Réapparition** : `respawn_player` utilise enfin `spawn_pos` (lit, ancre du
+  Nether, `/setworldspawn`) au lieu d'une colonne fixe ; les lits et l'ancre
+  du Nether fixent ce point de réapparition.
+- **Nettoyage au chaudron** : laver une bannière de son dernier motif
+  (`BANNER`), décolorer une boîte de shulker colorée en `shulker_box` en
+  conservant son tag (`SHULKER_BOX`), retirer la teinte d'une pièce en cuir
+  (`DYED_ITEM`), un niveau d'eau consommé (`lower_level`), remise de la
+  bannière lavée en main / inventaire / au sol, comportement créatif.
+- **Distributeurs et goutteurs** : bouteille de verre (miel sur ruche pleine
+  avec abeilles libérées, potion d'eau sur source d'eau, ajout au conteneur ou
+  éjection), cisailles (3 rayons de miel + 1 de durabilité sur ruche pleine,
+  échec sans éjection sinon), rayon de miel (cirage des blocs de cuivre en
+  conservant leurs propriétés d'état, son `item.honeycomb.wax_on`), pierre
+  lumineuse (charge d'une ancre de réapparition 0..4, échec sans consommation
+  si pleine), seau de neige poudreuse (pose dans un air strict), briquet
+  (feu, allumage des feux de camp et bougies, TNT, durabilité −1), potions
+  jetables/persistantes (projectile `ThrownPotion`, contenu NBT conservé,
+  lingering), bouteille d'expérience (`ExperienceBottle`), potion d'eau sur
+  terre/terre grossière/terre racinaire → boue avec bouteille vide rendue ;
+  sons `block.dispenser.{dispense,fail,launch}` et sons dédiés ; les items
+  éjectés sont enfin ajoutés au monde et les abeilles des ruches vidées
+  sortent.
+- **Ruches et nids** : bouteille de verre sur miel niveau 5 → `honey_bottle`,
+  cisailles → 3 rayons de miel + 1 de durabilité (`shears` : 238 pts), son
+  `block.beehive.shear`, abeilles relâchées sauf feu de camp enfumé dessous
+  (`CampfireBlock.isSmokeyPos`), `honey_level` recopié dans l'état du bloc
+  (rendu + sortie analogique du comparateur) au fil du miel livré.
+- **Persistance des ruches et nids** : `BeehiveBlockEntity.saveAdditional` /
+  `load` (`Bees` avec `EntityData` sans UUID ni clés ignorées,
+  `TicksInHive`/`MinOccupationTicks`, `FlowerPos` en Y Java ± 64) en NBT
+  natif `"beehive"` de `block_entities.json` et en import/export Java (retrait
+  quand le bloc n'est plus une ruche, champs inconnus conservés) ; ruche posée
+  enregistrée à la pose, `/data get|merge|modify|remove block` lit/écrit son
+  NBT en conservant `honey_level` et PRNG ; nectar, âge, santé, fleur et
+  durées des occupants arrondis en aller-retour.
+- **Outils et interactions d'entités** : houe (`HoeItem.useOn` :
+  `grass_block`/`dirt`/`dirt_path` → `farmland`, `coarse_dirt` → `dirt`,
+  `rooted_dirt` → `dirt` + drop `hanging_roots`, son `item.hoe.till`), pelle
+  (les 6 blocs `FLATTENABLES` → `dirt_path`, feu de camp allumé prioritaire,
+  son `item.shovel.flatten`), hache (21 blocs écorçables → `stripped_*` avec
+  `axis`, dés-oxydation du cuivre, retrait de la cire des `waxed_*` en
+  conservant les propriétés, sons `item.axe.*`), cisailles sur têtes de
+  plantes grimpantes (`kelp`, `cave_vines`, `twisting_vines`,
+  `weeping_vines` → âge max, son `block.growing_plant.crop`), tonte manuelle
+  des moutons (laine `1..3` de la couleur, `sheared`, son
+  `entity.sheep.shear`, `GameEvent.Shear`, durabilité −1), traite des
+  vaches/mooshrooms (`milk_bucket`) et bol sur mooshroom (`mushroom_stew`) ;
+  durabilité −1 hors créatif, clics consommés.
+- **Générateurs et distributeurs** : `SpawnPotentials` pondérés (tirage au
+  délai et à la vague, persistance `block_entities.json` compatible avec les
+  anciennes sauvegardes, import/export NBT Java et structures) ; œufs de spawn
+  au distributeur (`<mob>_spawn_egg` → mob devant le bloc, son
+  `block.dispenser.dispense`, file dédiée distincte des abeilles de ruche,
+  repli en éjection pour les mobs inconnus) ; cisailles sur mouton au
+  distributeur (demande différée résolue par l'app : mouton tondu, laine
+  `1..3` de sa couleur, son, durabilité +1, échec sans usure sinon).
+- **Écran distributeur/goutteur** : `DispenserMenu` 3×3 + inventaire du joueur
+  (`dispenser.png`, titres `Dispenser`/`Dropper`), ouverture au clic droit sur
+  `dispenser`/`dropper`, aller-retour block entity et métadonnées par slot,
+  transferts hoppers, tirage unique de la `loot_table`, casse du bloc ouvert
+  sans résurrection.
+- **Bureau de lecture (`lectern`)** : pose et retrait de
+  `written_book`/`writable_book` (clic PASS/CONSUME, `split(1)`, son
+  `item.book.put`), écran de lecture (`book.png`, pages, boutons et clavier,
+  `Take Book`, fermeture Échap), changement de page avec `powered=true`
+  pendant 2 ticks et son `item.book.page_turn`, sortie analogique = page,
+  signaux redstone, drop du livre à la casse, persistance du block entity,
+  `ItemMeta` de livre (pages/titre/auteur NBT) et import/export Java.
+- **Dégâts environnementaux** : buisson à baies (`SweetBerryBushBlock`,
+  déplacement horizontal ≥ 0,003 et âge > 0 → 1,0 + exhaustion 0,1),
+  `cramming` (`maxEntityCramming`, 24 entités, tirage 1/4, 6,0 contournant
+  l'armure), étouffement `in_wall` (1,0 contournant l'armure, un coup toutes
+  les 10 ticks), `fly_into_wall` contourne désormais l'armure, extinction du
+  feu par pluie ou poudreuse, EPF appliqué même avec `BYPASSES_ARMOR` (hors
+  `BYPASSES_INVULNERABILITY`).
+- **Fumoirs et hauts-fourneaux** : variantes de fourneau (`smoker`,
+  `blast_furnace`) avec leurs recettes `smoking`/`blasting`, cuisson en
+  100 ticks (contre 200 au four) et carburant consommé deux fois moins vite,
+  clic droit et écrans dédiés (`smoker.png`, `blast_furnace.png`, titres
+  localisés), livre de recettes filtré, statistiques `interact_with_smoker`
+  et `interact_with_blast_furnace`, persistance du type dans le block entity
+  et import/export Java/structures, lumière `lit` (13), sons et particules
+  `animateTick`, tick ouvert/fermé, hoppers et goutteurs fonctionnels.
+- **Catalyseur sculk** : `SculkCatalystBlockEntity`/`SculkSpreader`, réaction
+  `ENTITY_DIE`, bloom sur 8 ticks, propagation et conversion en sculk,
+  sons/particules dédiés.
+- **Oxydation du cuivre** : paliers `WeatheringCopper` par random tick,
+  blocs cirés exclus, propriétés d'état conservées.
+- **Flèches** : percement, flèches trempées avec effets de potion et flèche
+  spectrale (`Glowing` 200 ticks).
+- **Améthyste, dripstone et propagule** : croissance du `budding_amethyst`,
+  stalactites/stalagmites (croissance, fusion, chute, remplissage des
+  chaudrons), `mangrove_propagule` et croissance/supports associés.
+- **Butin et drops** : conditions creeper/tortue/gardien/grand gardien/mouton,
+  division des slimes et règles de butin associées.
+- **Distributeurs étendus** : fusées de feu d'artifice, bateaux, armures,
+  golems de citrouille/fer, têtes de wither, tonte des champignons-vache et
+  des golems, comportements et items éjectés complétés.
+- **Reproduction et apprivoisement** : nourrissage, mode amour, bébés,
+  loups/chats/chevaux et persistance NBT associée.
+- **IA Brain** : Zoglin, Hoglin, PiglinBrute et Warden complets (riposte,
+  colère, diffusion, états et objectifs), avec correctif du suivi de
+  `disturbance` du Warden.
+- **Panneaux suspendus et traitement du texte** : panneaux suspendus plafond
+  et muraux, chaînage, waterlogging, cirage au miel, teinture, encre
+  lumineuse/noire et édition, avec rendu et import/export NBT.
+- **Worldgen** : fossiles (coal/diamond et Nether), jigsaw et gabarits
+  associés, feuilles avec propriété `distance`, `end gateway` (recherche de
+  sortie et téléportation).
+- **Boîtes de shulker et coffre de l'Ender** : 17 variantes, 27 slots, butin
+  de structure, drop du contenu via `BlockEntityTag`, interactions
+  hopper/distributeur, coffre de l'Ender par joueur, NBT et sons.
+- **Blocs suspects au pinceau** : `suspicious_sand`/`suspicious_gravel`,
+  brossage progressif (`dusted`, reset planifié), particules de poussière,
+  butin `archaeology/*`, processeurs de ruines océaniques et persistance
+  Java/native.
+- **Environnement et physique** : `makeStuckInBlock` (buissons à baies et
+  poudreuse), destruction de la poudreuse par les entités en feu, cramming
+  entre mobs, précipitations par biome (`RAIN`/`SNOW`/`NONE`) et
+  respiration/apnée liées.
+- **Crânes et têtes** : 7 types sol et muraux (`SkullBlock`/`WallSkullBlock`,
+  `StandingAndWallBlockItem`), rotation 16 segments, `SkullBlockEntity`
+  (`SkullOwner`, legacy `ExtraType`, `note_block_sound`), import/export Java
+  avec champs inconnus préservés, drop `PlayerHead` avec `SkullOwner` et son
+  `BlockEntityTag`, et apparition du Wither à la pose de la 3ᵉ tête
+  (motif complet). Écarts documentés : animation cliente dragon/piglin et
+  textures de skin des têtes de joueur.
+- **Juke-box** : `JukeboxBlockEntity` avec table des 16 disques 1.20.1
+  (durée, sortie comparateur, clé audio), minuterie de fin de morceau,
+  événements `JUKEBOX_PLAY`/`JUKEBOX_STOP_PLAY`, particules `NOTE`, sortie
+  analogique et signal 15 tant que le disque joue, arrêt du sink audio dédié,
+  transferts hopper (insertion/aspiration), persistance native, import/export
+  Java (`RecordItem` + compteurs), conservation des métadonnées du disque et
+  pose depuis un item portant `BlockEntityTag.RecordItem` (disque chargé sans
+  lecture, `has_record=true`, état sauvegardé).
+- **Cloche** : `BellBlockEntity` (balancement 50 ticks, résonance 5+40 ticks,
+  `Glowing` 60 ticks sur les raiders à moins de 48 blocs, particules
+  `ENTITY_EFFECT` colorées, son `block.bell.resonate`), attachements sol /
+  plafond / mur simple / double mur, support et `updateShape`, rendu BER
+  `BellRenderer` (angle `sin(f/π)/(4+f/3)` et axe) et import/export Java.
+- **Alambic** : état enregistré dès la pose, drops complets à la casse
+  (fioles, ingrédient, carburant), synchronisation des propriétés de bloc
+  `has_bottle_0..2` (y compris alambic ouvert) et sortie analogique du
+  comparateur sur les 5 slots.
+- **Table d'enchantement** : `EnchantmentTableBlockEntity` créé à la pose,
+  nom personnalisé repris de l'item (`setPlacedBy`) et affiché en titre du
+  menu, animation 20 Hz du livre (`bookAnimationTick` : ouverture/fermeture
+  à 3 blocs, orientation vers le joueur, battement des pages), bibliothèques
+  valides filtrées par support d'air, rendu BER interpolé complet
+  (`rot/oRot`, `flip/oFlip`, `open/oOpen`, phase `time`), persistance native,
+  import/export Java (`CustomName` + champs inconnus) et templates.
+- **Bloc jigsaw** : `JigsawBlockEntity` (`name`, `target`, `pool`,
+  `final_state`, `joint` rollable/aligned), pose orientée `ORIENTATION`
+  (12 valeurs `front_top`), BE créé à la pose et retiré à la casse,
+  persistance native et import/export Java avec champs inconnus préservés,
+  templates de structure ; écarts documentés : GUI d'édition et repli
+  `joint` dépendant de l'axe de la face avant.
+- **Commandes `/data`** : `get`, `merge`, `remove` et `modify`
+  (`set|merge|append|prepend|insert`) couvrent `block` et `storage` ;
+  `modify` accepte `value <nbt>`, `from <block|entity|storage> … [sourcePath]`
+  et `string <block|entity|storage> … [sourcePath] [start [end]]` (source lue
+  avant l'accès à la cible, texte brut des tags valeurs, sous-chaîne en unités
+  UTF-16 avec indices négatifs et erreurs Vanilla), et crée les cibles
+  manquantes de `merge`/`append`/`prepend`/`insert` par `getOrCreate`.
+  `block` lit et réécrit le block entity en NBT fidèle `saveWithFullMetadata` /
+  `BlockEntity.load` (conteneurs, fourneaux, panneaux, juke-box, bureau de
+  lecture, catalyseur sculk, blocs de commande via `World.command_blocks`,
+  jigsaw, tables, etc.) en conservant l'état de bloc et le type existant
+  lorsqu'on édite `id` ; le coffre double, sans NBT fidèle dans le registre,
+  reste en lecture seule. `entity` échoue comme en Vanilla pour le joueur
+  (`commands.data.entity.invalid`). `NbtPath` porte les clés simples/quotées,
+  index `[n]` (négatifs compris), `[]`, `[{…}]`, `clé{…}` et `{…}` racine
+  (motifs `NbtUtils.compareNbt`), avec `get` multi-valeurs, `set`/`merge`/
+  `append`/`prepend`/`insert`/`remove` multi-cibles et lecture des motifs
+  SNBT avec espaces ; écarts documentés : tableaux NBT non adressables par un
+  chemin et erreurs intermédiaires `arguments.nbtpath.nothing_found` rendues
+  par les messages de cible. Les erreurs de position
+  reprennent `argument.pos.outofworld` / `argument.pos.unloaded`, les messages
+  `commands.data.block.modified` et le reste brut des arguments `GreedyString`
+  est analysé comme SNBT.
+- **Blocs de commande** : état enregistré à la pose (`mode` impulse/chaîne/
+  répétition, `facing`, `conditional`, `auto` du bloc chaîne, nom
+  personnalisé), retiré à la casse ; `neighbor_changed` redstone avec
+  `powered`, front montant impulse, `conditionMet` (succès du bloc derrière)
+  et repeating actif si `powered`/Always Active ; sortie analogique
+  `successCount` pour le comparateur ; persistance native dans
+  `block_entities.json` et import/export Java (`CommandBlockEntity` +
+  `BaseCommandBlock`, champs inconnus et retraits) ; au tick, le registre est
+  resynchronisé sur l'état des blocs chargés (`facing`/`conditional`, variante
+  remplacée ou entrée retirée si le bloc disparaît) ; écart documenté : pas
+  d'écran d'édition.
+- **Têtes et blocs de note** : `NoteBlock.getCustomSoundId` lit
+  `note_block_sound` de la `SkullBlockEntity` au-dessus d'un bloc de note pour
+  l'instrument `custom_head` (`player_head`) et joue le son personnalisé
+  (source `RECORDS`, volume 3.0, pitch 1.0) ; une tête absente ou sans son
+  laisse le bloc silencieux, les instruments normaux restent inchangés.
+- **Minage et blocs infestés** : la règle `doTileDrops` conditionne les
+  drops de blocs (`spawn_drops_state`), les contenus de block entities et
+  l'XP de minage (états retirés même sans drop ; le disque du juke-box reste
+  lâché comme `popOutRecord`) ; XP sculk (capteur/hurleur/catalyseur 5),
+  générateur en deux tirages `15 + nextInt(15) + nextInt(15)`, Silk Touch
+  supprimant l'XP des minerais et blocs sculk (sauf générateur) ; les blocs
+  `infested_*` libèrent un silverfish à `(x+0.5, y, z+0.5)` sans Silk Touch
+  et avec `doTileDrops`, et le bloc hôte tombe avec soie (animation
+  d'apparition cliente non portée).
+- **Règles `doMobLoot` et `doEntityDrops`** : `doMobLoot` conditionne le
+  butin de table, le butin personnalisé (équipement Java, inventaire piglin,
+  bannière funeste), l'XP des mobs ainsi que l'XP et l'étoile du Nether du
+  Wither ; Bad Omen et l'œuf du dragon restent indépendants. `doEntityDrops`
+  conditionne les drops des cadres/tableaux (item retiré, destruction,
+  support perdu) et des blocs tombants (casse à l'atterrissage ou retrait par
+  âge/vide).
+- **Explosions et block entities** : les drops passent par `roll_block_drops`
+  et transportent un `ItemMeta` (fusion uniquement à métadonnées égales) ;
+  les contenus de conteneurs, alambic, feu de camp, bureau de lecture,
+  juke-box (disque avec son tag) et bibliothèque sculptée tombent en piles
+  séparées ; une boîte de shulker détruite conserve `BlockEntityTag.Items` et
+  son nom personnalisé ; bannières (motifs), têtes de joueur et table
+  d'enchantement (nom) recopient leur NBT avant l'oubli de l'état.
+- **Décroissance du butin d'explosion** : `survives_explosion` et
+  `explosion_decay` reçoivent `EXPLOSION_RADIUS` en `DESTROY_WITH_DECAY`
+  (chance `1/rayon` par condition et par élément de pile) ; règles
+  `blockExplosionDropDecay` (lits, ancres de réapparition, cristaux et
+  piliers de l'End), `mobExplosionDropDecay` (boules de feu, crânes du
+  Wither) et `tntExplosionDropDecay` (TNT amorcée, wagonnets de TNT,
+  synchronisée dans `World`).
+- **Drops d'explosion et `doTileDrops`** : les drops de table, contenus de
+  conteneurs et boîtes de shulker sont supprimés quand la règle est à faux ;
+  seuls le disque du juke-box (`popOutRecord`) et le livre du bureau
+  (`popBook`, entités d'item directes) restent lâchés.
+- **Chaudrons (`entityInside`)** : joueur en feu dans l'eau → extinction et
+  niveau d'eau −1 ; dans la neige poudreuse → extinction et conversion en
+  `water_cauldron` de même niveau ; chaudron de lave → 4,0 dégâts `lava` +
+  15 s de feu (sans `isInLava`, donc pas de réduction de chute) ; au-dessus
+  du contenu, aucun effet.
+- **Tiges de citrouille et melon** : `StemBlock.randomTick` complet (lumière
+  ≥ 9, vitesse de croissance `CropBlock.getGrowthSpeed`, âge 0..7) ; à l'âge
+  7, pose du fruit `pumpkin`/`melon` sur une case d'air horizontale (ordre
+  `Plane.HORIZONTAL` NORTH/EAST/SOUTH/WEST) au-dessus de `farmland` ou
+  `#minecraft:dirt`, et remplacement de la tige par `attached_*_stem` avec
+  `facing` vers le fruit ; le random tick des tiges passe par le chemin monde
+  (voisins), y compris le wrapper `tick_crops`.
+- **Blocs suspects qui tombent** : `BrushableBlock` (`suspicious_sand`,
+  `suspicious_gravel`) implémente `Fallable` ; `block_neighbor_update` et la
+  pose planifient le contrôle de chute à 2 ticks (`FallingBlockEntity.fall`
+  + `disableDrop`), la source passe à l'air et sa block entity est oubliée,
+  l'entité transporte l'état complet (`dusted` conservé) avec `cancel_drop` ;
+  à l'atterrissage le bloc se brise sans se poser ni lâcher d'item
+  (`onBrokenAfterFall` : son/particules de casse et
+  `GameEvent.BLOCK_DESTROY`), sur support plein il reste en place.
+- **Rendu des boîtes de shulker** : `ShulkerBoxRenderer` branché dans
+  `app/frame.rs` avec couleur des 17 variantes, `FACING` six directions
+  (`Direction.getRotation`), animation `progressOld`→`progress` interpolée
+  (`getProgress(partial)`), transition ouverture/fermeture rendue dans
+  `render/block_entity.rs` ; `canOpen` refuse l'ouverture si la zone balayée
+  par le couvercle (0→0.5 dans `facing`) heurte un bloc, sauf si la boîte est
+  déjà en mouvement ; `updateAnimation` signale les ticks `OPENING` (poussée
+  `moveCollidedEntities` : zone `[1+min, 1+max]` le long de `facing`, delta
+  `(taille + 0.01) × facing`, appliqué avec balayage de collision au joueur,
+  aux items, mobs, armor stands — marqueur ignoré —, orbes d'XP, projectiles,
+  blocs tombants, bateaux et wagonnets) et les arrivées `OPENED`/`CLOSED`
+  (`doNeighborUpdates` : hook de forme des 6 voisins). Écarts documentés :
+  cadres/tableaux et entités de boss non retirés par la poussée.
+- **Pistons collants** : `PistonStructureResolver` complet — chaînes de blocs
+  collants (`slime_block`/`honey_block` : slime↔slime, honey↔honey,
+  collant↔quelconque, slime↔honey non collants), propagation en ligne et
+  branchement (`addBlockLine`/`addBranchingBlocks`), limite de 12 blocs,
+  réordonnancement des collisions, traction de la structure collée entière à
+  la rétraction, terracotta vernie poussable uniquement dans son axe
+  (`PUSH_ONLY`), blocs à entité détruits (`DESTROY`) ; conflit de structure →
+  piston bloqué.
+- **Mélange des biomes et fluides (mesher)** : `ClientLevel.calculateBlockTint`
+  — grille `(2r+1)²` centrée sur la colonne, moyenne uniforme par canal, rayon
+  `0..=7` (défaut 2) piloté par `biomeBlendRadius` (`Opt::BiomeBlend`), cache
+  par colonne vidé au changement de rayon, sections remaillées ; rendu des
+  fluides `LiquidBlockRenderer.tesselate` — rotation UV du dessus selon
+  `getFlow`, courbure de surface (`getHeight`/`calculateAverageHeight`), dessus
+  muté `-0.001`, côtés rentrés `0.001` avec UV `[0,1/2]`, face arrière du
+  dessus, `water_overlay` devant verre/feuilles, occultation des faces par
+  voisin/forme (`Shapes.blockOccudes`) et auto-occultation des blocs
+  waterloggés.
+- **Effets cachés et métadonnées de troc** : `MobEffectInstance.update` /
+  `tick` / `setDetailsFrom` — chaîne `hiddenEffect` (amplificateur supérieur
+  plus court, mise à jour récursive, relais à l'expiration, ticks, drapeaux),
+  sérialisation NBT `HiddenEffect` + `FactorCalculationData` ;
+  `SuspiciousStewItem.saveMobEffect` (`Effects: [{EffectId, EffectDuration}]`)
+  sur les six ragoûts du fermier ; `DyeableLeatherItem.dyeArmor` (formule RGB,
+  ordre des tirages RNG, seules les pièces `DyeableArmorItem`) ; cartes au
+  trésor `filled_map.monument`/`mansion` avec `Decorations` et report dans
+  `MapItemSavedData` ; tags NBT des piles de troc dans `MerchantOffer`.
+- **Passerelles de l'End (`TheEndGatewayBlockEntity`)** : état par bloc
+  (`age`, `teleportCooldown`, `exitPortal`, `exactTeleport`) dans `World`,
+  tick (cooldown 100→40, palier 2400, âge réel pour le faisceau), sortie
+  exacte (`x+0.5, y, z+0.5`) ou différée
+  (`find_or_create_valid_teleport_pos`, île `end_island` avec graine
+  `BlockPos.asLong`, `knownExit(pos, false)`), perle de l'Ender → propriétaire
+  téléporté et perle retirée, choix aléatoire des entités du bloc, persistance
+  `block_entities.json` + NBT (`Age`/`ExitPortal`/`ExactTeleport`), config de la
+  feature `end_gateway_return` enregistrée dans le chunk ; docs obsolètes
+  `dimension.rs`/`README.md` corrigées (dragon, cristaux, œuf et yeux déjà
+  portés).
+- **Durabilité et vitesse de minage** : **Solidité**
+  (`DigDurabilityEnchantment.shouldIgnoreDurabilityDrop` : `1/(niveau+1)` par
+  point pour outils/armes, `0,6 + 0,4/(niveau+1)` pour les `ArmorItem`) et
+  `Unbreakable` dans `ItemStack::hurt_with`/`Inventory::damage_slot` ;
+  `hurt_armor` limité aux pièces d'armure ; **Haste / Conduit Power / Mining
+  Fatigue** dans `Inventory::held_destroy_speed` (`MobEffectUtil.hasDigSpeed`
+  et facteurs `DIG_SLOWDOWN`, avant l'eau et le hors-sol).
+- **Faim et sons de repas** : régénération de faim en Peaceful
+  (`FoodData.tick_peaceful` : +1 toutes les 10 ticks) ; sons de consommation
+  `LivingEntity.triggerItemUseEffects` (éclats tous les 4 ticks) et événement
+  miel exact `item.honey_bottle.drink` ; effets `FoodProperties.effects`
+  (`addEatEffect`, probabilité `chance`) et restes de conteneurs vérifiés
+  ligne à ligne contre Java.
+- **Projectiles de mobs : golem de neige et noyé** : `RangedAttackGoal`
+  générique (`Goal::RangedAttack`, `Mob::ranged_goal_tick` : `attackTime`
+  initial au lerp, cycle, `seeTime`, tir perdu sans LOS) ; golem de neige
+  (`RangedAttackGoal(1.25, 20, 10)` + ciblage `Enemy` à 16 blocs,
+  `snowball_from_mob` vitesse 1.6 / inaccuracy 12, 0 dégât + recul 0,4, 3,0
+  sur blaze, collision mob→mob) ; noyé (équipement de spawn trident/canne
+  10 %, nautile 3 % garanti, `trident_from_mob` 1.6 /
+  `14 − 4 × difficulté`, `DrownedTridentAttackGoal` conditionné au trident,
+  impact 8,0 fixes + `dealt_damage`, cohabitation avec la mêlée).
+- **Fidélité `EndDragonFight` / `EnderDragon`** : `findOrCreateDragon`
+  (dragon recréé après 1200 ticks sans dragon), `tryRespawn` par intersection
+  AABB (tous les cristaux par côté), `respawnDragon` convertit le podium en
+  `end_stone` (`ClearExitPortal`) avant `SpawnExitPortal(false)`,
+  `update_crystal_count` borné aux boîtes des piliers (cristaux du joueur
+  ignorés), `scan_state` fidèle (`DiscardDragon`, podium inactif), œuf à
+  `getHeightmapPos`, `check_walls` (`dragon_immune`/`dragon_transparent`,
+  `mobGriefing`), sources de dégâts filtrées (`is_sitting` = `BreathAttack`
+  seul), XP de mort fractionnée (10 × 8 % + 20 %), `EndCrystal.time`
+  aléatoire et feu sous le cristal, barre de boss dans un rayon de 192 blocs
+  quand le dragon est vivant.
+- **Distributeur / goutteur** : poudre d'os complète (`BoneMealItem.growCrop` :
+  cultures, tiges, baies, cacao, algues, pickles, kelp, lianes, cave vines,
+  herbes, fleurs, terre racinaire, pousses, bambou, pétales, propagule ;
+  `levelEvent 1505` + son, échec = pile conservée + `fail`), boîtes de shulker
+  (contenu `BlockEntityTag`, facing, son de pose), flèches tipped/spectral
+  (`apply_arrow_item`), seaux de mobs (6 items → spawn, sons
+  `item.bucket.empty_*`, seau vide rendu), seau de poudreuse et ramassage
+  (`levelEvent 2001`), eau/lave (sons, `gameEvent`), équipement de mobs (file
+  `take_dispenser_mob_armor`, `equip_sound`), noms personnalisés sur armor
+  stands et wagonnets, événements 2000/2001 mis en file, `BlockActivate`
+  quand vide.
+- **TNT** : allumage par casse joueur hors créatif si `unstable=true`
+  (`TntBlock.playerWillDestroy`, fuse 80, butin selon la table) ; propriétaire
+  `TntOwner { Player, Mob }` propagé depuis le briquet et hérité par les
+  explosions en chaîne (`death_killer`) ; `TNT_PRIMED` + fumée via
+  `take_pending_fx` (`wasExploded` silencieux) ; poussée par courants de
+  fluides dans l'ordre Java ; `wasExploded` fuse courte 10..29.
+- **Feu de camp** : `entityInside` (1,0 `campfire` / 2,0 `soul_campfire`,
+  Frost Walker, Fire Resistance, cadence 10 ticks), waterlogging (extinction,
+  `canLight`), extinction à la pelle (`ToolKind::Shovel`, items conservés,
+  `levelEvent 1009`, usure 1), `getStateForPlacement` complet (facing corrigé),
+  fumée `makeParticles` + 4 colonnes de cuisson, sons d'extinction par l'eau.
+- **Animations des modèles d'entités** : machine à états complète de l'axolotl
+  (`setupAnim` : mort simulée, nage, vol stationnaire aquatique, reptation au
+  sol, `rotLerp`, miroir des pattes, mémoire de rotations par entité) ;
+  `isAutoSpinAttack` (Riptide) câblé ; couche des yeux d'enderman ; liste
+  explicite des familles à `setupAnim` non neutre au repos ; nombreux
+  commentaires « non porté » obsolètes corrigés (warden, ravager, illager,
+  parrot, piglin, sniffer, polar bear, pufferfish, ghast, blaze, wither…).
+- **Import Java `EndCrystal` et `end_gateway`** : mapper `EndCrystal`
+  (`Pos`, `BeamTarget`, `ShowBottom`, UUID ; export symétrique préservant le
+  NBT inconnu) ; `load_java_dragon_fight` lit les entités
+  `minecraft:end_crystal` de `DIM1/entities` (repli sur les 10 piliers si
+  aucune) ; import/export Anvil des block entities `minecraft:end_gateway`
+  (`Age`/`ExitPortal`/`ExactTeleport`, bornes `isInSpawnableBounds`, retrait
+  du NBT quand le bloc change).
+- **Commandes** : `BlockInput`/`BlockPredicate` (`<bloc>[états]{nbt}`,
+  `#tag`, comparaison NBT) ; `/fill replace <filter>` (comptes exacts) ;
+  `/clone filtered <filter>` (`masked`/`replace`, `force`/`move`/`normal`,
+  `ERROR_OVERLAP`, block entities) ; `/teleport` rotation absolue/relative et
+  `facing <pos>`/`facing entity [feet|eyes]` ; `/execute if|unless
+  block|biome|loaded|dimension` et `store (result|success)
+  score|block|entity|storage`.
+- **Prédicats d'advancements** : `EntityPredicate` complet (`effects`,
+  `type_specific` : lightning, fishing hook, player, slime, variantes
+  cat/frog/axolotl/boat/fox/mooshroom/painting/rabbit/horse/llama/villager/
+  parrot/tropical_fish, `vehicle`, `passenger`, `targeted_entity`, `team`,
+  tags d'entités) ; `BlockPredicate.nbt` (NBT de block entity) ;
+  `FluidPredicate.tag` ; `ItemPredicate` (`potion`, `nbt`, `enchantments`,
+  `stored_enchantments`, cas vides) ; `DamageSourcePredicate` sur
+  `killing_blow` ; `EntityFlagsPredicate` ; déclencheur `EffectsChanged`.
+- **Block entities (coffres, têtes, panneaux, hurleur sculk)** :
+  `ChestLidController` exact (lissage 20 Hz, `getOpenness(partial)`, double
+  coffre fusionné, `trigger_event`/sons), coffre de l'Ender (couvercle dédié +
+  3 particules `PORTAL`), `SculkShriekerBlockEntity.tryRespond` → Darkness
+  260 ticks à 40 blocs (rafraîchi), panneaux : `clickEvent` `run_command`
+  exécuté au clic sur la face regardée avant `isWaxed`, édition des deux faces
+  (`front_text`/`back_text`), têtes : animation dragon/piglin sous redstone
+  (`getAnimation(partial)`).
+- **Structures et butin (P1)** : entités des templates
+  (`StructureTemplate.placeEntities` : position/rotation/mirroir, NBT
+  `entities`, `UUID` retiré ; villageois réels des villages instanciés via
+  `World::pending_structure_template_spawns`, l'heuristique reste en repli) ;
+  wagonnet de butin de mineshaft (`chest_minecart` + rail,
+  `LootTable`/`LootTableSeed` déballé à la première ouverture, import/export
+  Java et persistance native) ; Stray : flèche empoisonnée `slowness` ;
+  `Creeper.droppedSkulls` (une seule tête par creeper chargé).
+- **IA V0 — socle `Goal`/`GoalSelector` Vanilla** : `GoalFlags`
+  (`MOVE|LOOK|JUMP|TARGET`), `WrappedGoal` (préemption stricte par priorité,
+  `is_interruptable`), `GoalSelector` en ordre d'insertion avec verrouillage
+  par drapeaux et buts multiples simultanés, `adjustedTickDelay`
+  (`positiveCeilDiv(d,2)`), cadence `serverAiStep` 1 tick/2 (parité
+  `tick + entity_id`, `requiresUpdateEveryTick`), `update_control_flags`
+  tous les 5 ticks, suppression du `rescan_in` inventé ; 19 buts migrés avec
+  leurs flags et probabilités Vanilla (`Wander`/`Swim`
+  `reducedTickDelay`, `LookAtPlayer` 0,02/espèce, `EatBlock` 1/1000,
+  `Take`/`Leave`), `targetSelector` en place pour la suite.
+- **Gel, critiques, équipes et bouclier (gameplay)** : `LivingEntity.tryAddFrost`
+  (vitesse `1 − 0,5 × percentFrozen`, `removeFrost` hors sol), coups critiques
+  excluant `onClimbable`/`isPassenger` (`on_climbable_at` : `CLIMBABLE` +
+  trappe-échelle, poudreuse exclue), balayage excluant les alliés de la même
+  équipe scoreboard (`isAlliedTo`), bouclier cassé : son `entity.item.break` +
+  5 éclats `ITEM` (au lieu d'une casse de bloc), `triggerItemUseEffects(16)`
+  en fin de consommation, sons de lancer d'œuf/boule de neige, cramming des
+  passagers ; écarts `Team.CollisionRule`, `Stats.ITEM_USED`,
+  `BlockEntityTag.sherds` précisés.
+- **Audio, météo et debug F3** : `MusicManager`/`Musics` 1.20.1 sans fondu
+  (arrêt net, `replaceCurrentMusic`, bornes 20–600 / 12 000–24 000 /
+  End 6 000–24 000, premier morceau au 101ᵉ tick) ; `WeatherLevels`
+  (`oRainLevel`/`rainLevel`, `oThunderLevel`/`thunderLevel`,
+  `advanceWeatherCycle` ±0,01/tick, `getRainLevel(partial)` interpolés,
+  `LevelRenderer.ticks`) ; `tickRain` unifié (RNG `ticks × 312987231`,
+  particules et son `weather.rain`/`weather.rain.above` via `rainSoundTime`) ;
+  hitboxes excluant les entités invisibles, notes F3+Maj/pie chart.
+- **Projectiles : crachat de lama, flèches de shulker, faisceau du gardien** :
+  `LlamaSpit` (gravité 0,06, traînée 0,99, 0,25×0,25, discard eau/bloc plein,
+  1,0 dégât + recul 0,4, `llama_spit_from_mob` avec offset `yBodyRot`) ;
+  `ShulkerBullet` (0,3125, vol guidé par segments `target_delta`/`flightSteps`,
+  re-sélection, 4,0 dégâts + Lévitation 200, destructible, discard en
+  Peaceful) ; rendu `guardian_beam.rs` (`GuardianRenderer` : échelle
+  d'animation 80/60, couleur dynamique, UV défilantes, quads croisés) et
+  branchement `build_projectile_geometry_with_beams`.
+- **Dragon D9/D10 — phases distinctes** : 11 `DragonPhase` aux ids Vanilla
+  exacts (0..10) avec `begin`/`end`, `fly_speed`/`turn_speed`/`on_hurt` par
+  phase, graphe de vol à 24 nœuds + A* (`findPath`), phases `HoldingPattern`
+  (décisions cristaux/strafe/landing), `StrafePlayer` (boule de feu
+  `DragonFireball`), `LandingApproach`/`Landing`, `SittingScanning`
+  (`scanningTime` 25/100), `SittingAttacking` (rugissement 41 ticks),
+  `SittingFlaming` (`flameCount` ×4), `ChargingPlayer`, `Takeoff`,
+  `Hovering`, `Dying` ; `onHurt` par phase ; `BossBarState`
+  (`BossBarColor`/`Overlay`, 192 blocs, 20 ticks) ; `boss_phase_name`
+  étendu dans `app/mobs.rs`.
+- **IA V1 — `targetSelector`** : `TargetingConditions` (portée, visibilité,
+  alliances, LOS via `Sensing` en cache par tick), `EntityView`/`EntityId`
+  stable par tick, `TargetGoal` (`mustSee`, `unseenMemoryTicks` 60→30 et
+  300→150, `stop → setTarget(null)`), `NearestAttackableTargetGoal`
+  (`reducedTickDelay(10)=5`, AABB `inflate(range, 4, range)`),
+  `HurtByTargetGoal` (`alertOthers`, `universalAnger`, `toIgnoreDamage`),
+  `ResetUniversalAngerTargetGoal`, `OwnerHurtByTargetGoal`/
+  `OwnerHurtTargetGoal`, `DefendVillageTargetGoal`,
+  `NonTameRandomTargetGoal`, `AvoidEntityGoal` généralisé (joueur et mobs) ;
+  tables `targetSelector` pour ~39 mobs ; `MeleeAttack`, `RangedAttack`,
+  `Swell`, `Leap`, `SlimeJump` utilisent `AiState::target`.
+- **Superflat, biome unique et Reset Icon** : `CreateFlatWorldScreen`/
+  `PresetFlatWorldScreen` (`FlatLevelGeneratorSettings`/`FlatLayerInfo`,
+  format JSON Vanilla, presets, export/import `couches;biome`, bornage 384),
+  `CreateBuffetWorldScreen` (`single_biome.rs`), câblage `CreateWorldScreen`
+  (Customize, modales, molette, Échap), persistance `flat_settings`/
+  `single_biome` dans `WorldSave`, `World::set_flat_layers` + `AsyncGenerator`
+  (couches superflat transmises à `generate_chunk`), `Reset Icon` dans
+  `EditWorldScreen` (suppression de `icon.png`, bouton grisé après clic,
+  lecture seule pour les mondes Java). Écarts : biome unique persisté mais
+  `FixedBiomeSource` pas encore branché côté worldgen ; `Optimize World`
+  grisé (pas de DataFixerUpper).
+- **Options, touches, créatif, lectern et écrans bloc de commande / jigsaw** :
+  `Options` : `forceUnicodeFont`, `resourcePacks`/`incompatibleResourcePacks`,
+  `hideServerAddress`, `overrideWidth/Height`, `useNativeTransport`,
+  `tutorialStep`, `glDebugVerbosity`, `skipMultiplayerWarning`,
+  `skipRealms32bitWarning`, `joinedFirstServer`, `hideBundleTutorial`,
+  `syncChunkWrites`, `telemetryOptInExtra`, `onboardAccessibility` (ordre et
+  défauts Vanilla) ; touches : `scancode.<n>` distinct de
+  `key.keyboard.<n>` ; créatif : variantes générées (26 peintures placeables
+  + 4 OP, 16 niveaux de `light`) ; lectern : texte stylé (couleurs, gras,
+  italique, souligné, barré, `StringSplitter`), `clickEvent`
+  `change_page`/`run_command` ; écrans `CommandBlockEditScreen` et
+  `JigsawBlockEditScreen` (champs, boutons, validité, Generate).
+- **Villageois (métiers, IA et commerce)** : inventaire à 8 emplacements,
+  `WorkAtComposter` (pain 3 blé → 1 pain ≤ 36, compostage 20 ops, niveau 8
+  → bone meal, `levelEvent 1500`), `WorkAtPoi`/`useWorkstation`,
+  `HarvestFarmland` (récolte + replantation, `GameEvent.BLOCK_DESTROY`),
+  `UseBonemeal` (growCrops, cycle 40), commerce (réputation, remise Héros du
+  Village, `rewardTradeXp`, montée différée, potins, `ShowTradesToPlayer`,
+  `GiveGiftToHero`, `TradeWithVillager`), professions/POI
+  (`Profession::None`, `AssignProfessionFromJobSite`, `ResetProfession`,
+  `YieldJobSite`), mémoire de raid/pré-raid (cloche, célébration).
+- **Worldgen P2** : `updateShapeAtEdge`/`updateFromNeighbourShapes`/
+  `updateShape` (`shape_update.rs` : ordre des faces/directions, barrières,
+  murets, escaliers, coffres doubles, portes, plantes, multifaces, torches,
+  panneaux, cloches, feux de camp, etc.), appliqué aux templates non-jigsaw,
+  arbres et fossiles (templates jigsaw en `knownShape` comme Vanilla) ;
+  `findBiomeHorizontal` complet (8 paramètres, `findClosest`, réservoir)
+  utilisé par les anneaux de strongholds avec goldens Java ; RNG
+  `WorldgenRandom` verrouillé par golden ; `LootTableSeed` consommé pour les
+  conteneurs de templates ; sortie analogique du cadre de portail de l'End
+  (`end_portal_frame_analog_output`, 15 si œil) ; golden worldgen régénéré.
+
+### À venir
+- Block entities non modélisées, structures et comportements de blocs encore
+  hors périmètre.
+- Stockage par sections et LOD 128 (génération asynchrone et mipmaps de
+  l'atlas dynamique déjà en place).
+- Effets et rendus encore partiels (invisibilité, glowing…).
+- Installeur Windows (NSIS/MSI), signature/notarisation macOS.
+- Chat/system messages bilingues (l'UI l'est déjà).
+
+## [0.1.0] — 2026-10-26
+
+### Import/export Java 1.20.1
+- Import Anvil en lecture seule (chunks `full`, blocs, lumière, entités,
+  block entities, playerdata, biomes, heightmaps, ticks).
+- Sauvegarde en place sous `./saves/` avec backup ZIP obligatoire,
+  `session.lock`, écritures atomiques ; export pour les mondes externes.
+- Import de dossiers **ou d'archives `.zip`** ; `level.dat_old` en repli.
+- `DataVersion 3465` strict ; refus des mondes moddés/datapacks non vanilla.
+- Préservation NBT inconnu, suppression des block entities cassées.
+
+### Entités et joueur
+- Mobs/items avec UUID stables, équipement droppé à la mort, passagers,
+  nouveaux mobs, positions/rotations/âge/santé aller-retour.
+- Inventaire complet (armure 100..103, off-hand 150), slot de hotbar, XP,
+  effets actifs.
+- Effets : vitesse/lenteur, saut, apnée, résistance au feu, poison/wither,
+  régénération.
+
+### Interface
+- Import/export Java, statistiques et advancements réels, barre d'XP, effets.
+- Bilingue **anglais/français** (Vanilla `en_us`/`fr_fr`), `/lang en_us|fr_fr`.
+- Thème/teintes de biomes Java dans le mesher.
+
+### Worldgen
+- Terrain noyau exact vs Java (0 mismatch sur stone/deepslate/bedrock/eau).
+- Features : chunk (0,0) décoré à **274/98304** divergences, dont **35** hors
+  artefacts de tick ; `tuff`/`granite`/`diorite`/`andesite` exacts.
+- Corrections `setDecorationSeed`, flux de placement par position et
+  `next_long` (moitiés 32 bits signées).
+
+### Performance
+- Budget de génération 16 chunks + 6 ms/frame, distance de rendu **1..128**,
+  fast-path quand le joueur ne bouge pas.
+- Tests : **2146 verts**, 0 échec, 5 ignorés (perf) ; `mc-anvil` 45 verts.
+
+### Paquets
+- ZIP portable Linux/macOS, `.deb`, Flatpak, AppImage, ZIP Windows, DMG macOS.
+- CI GitHub Actions : build multi-plateformes et release sur tag `v*`.

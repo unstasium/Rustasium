@@ -1,0 +1,5541 @@
+// saves.rs - Sauvegardes de mondes (dossier ./saves).
+//
+// Chaque monde est un sous-dossier de `./saves` contenant un `level.json` —
+// format simplifié s'inspirant de `level.dat`/`LevelSettings` + `WorldOptions` :
+//   nom, graine, mode de jeu, dernière partie (historique), puis les réglages
+//   de CreateWorld persistés depuis l'audit :
+//   `difficulty` (Difficulty.values(), défaut 2 = Normal), `allow_cheats`
+//   (`LevelSettings.allowCommands`), `generate_structures` / `bonus_chest`
+//   (`WorldOptions`), `world_type` (index du tag NORMAL des world presets),
+//   `game_rules` (`GameRules` de `level.dat`), `data_packs` (`DataPackConfig`),
+//   `experiments` (`FeatureFlags`), `flat_settings`
+//   (`FlatLevelGeneratorSettings` : `structure_overrides`/`layers`/`lakes`/
+//   `features`/`biome`, appliqué à la génération superflat native) et
+//   `single_biome` (biome fixe du preset `single_biome_surface`, persisté —
+//   `FixedBiomeSource` n'est pas encore branché dans le worldgen). Tous ont des
+//   `serde(default)` aux défauts Vanilla : les anciens `level.json` restent
+//   lisibles.
+//
+// Modifications de blocs :
+//   - format 2 (`states.json`) : `{"format": 2, "blocks": [[x, y, z, state_id], …]}`
+//     où `state_id` est un ID d'état global Prismarine (`world::block`) ;
+//   - format 1 (legacy, `blocks.json`) : tableau `[[x, y, z, block_id], …]`.
+//     Au chargement, s'il n'y a pas de `states.json`, les ids de blocs sont
+//     convertis en états par défaut → aucune sauvegarde existante n'est cassée.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use mc_anvil::nbt::{self, Tag};
+
+use crate::world::block::{block_of_state, default_state};
+use crate::world::gen::dimension::Dimension;
+
+const SAVES_DIR: &str = "./saves";
+/// Dossier des sauvegardes (`LevelStorageSource.getBackupPath()`).
+const BACKUPS_DIR: &str = "./backups";
+
+/// Types de monde, dans l'ordre du tag `world_preset` **NORMAL** de 1.20.1
+/// (`normal`, `flat`, `large_biomes`, `amplified`, `single_biome_surface`).
+pub const WORLD_TYPES: [&str; 5] = [
+    "normal",
+    "flat",
+    "large_biomes",
+    "amplified",
+    "single_biome_surface",
+];
+
+/// Clés de traduction des types de monde (`WorldPreset` → `generator.minecraft.*`).
+pub const WORLD_TYPE_KEYS: [&str; 5] = [
+    "generator.minecraft.normal",
+    "generator.minecraft.flat",
+    "generator.minecraft.large_biomes",
+    "generator.minecraft.amplified",
+    "generator.minecraft.single_biome_surface",
+];
+
+/// Replis si `language.json` est absent (`generator.minecraft.*` d'en_us.json).
+pub const WORLD_TYPE_FALLBACKS: [&str; 5] = [
+    "Default",
+    "Superflat",
+    "Large Biomes",
+    "AMPLIFIED",
+    "Single Biome",
+];
+
+/// Index du type `flat` (seul type réellement généré, cf. `fill_flat_chunk`).
+pub const WORLD_TYPE_FLAT: usize = 1;
+
+/// Nom anglais d'un type de monde (`generator.minecraft.*`).
+pub fn world_type_name(i: usize) -> &'static str {
+    let i = i.min(WORLD_TYPES.len() - 1);
+    let s = crate::minecraft_data::lang(WORLD_TYPE_KEYS[i]);
+    if s.is_empty() {
+        WORLD_TYPE_FALLBACKS[i]
+    } else {
+        s
+    }
+}
+
+/// Format d'origine d'un monde.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorldFormat {
+    /// Monde du moteur (`level.json` + sidecars JSON).
+    #[default]
+    Native,
+    /// Monde Minecraft Java 1.20.1 (`level.dat` + régions Anvil), **lecture
+    /// seule** dans cette version.
+    Java,
+}
+
+/// Un monde sauvegardé (`level.json` ou `level.dat`).
+///
+/// Les champs ajoutés après coup ont des **défauts Vanilla** (`serde(default)`),
+/// donc un ancien `level.json` reste lisible sans migration : les valeurs
+/// manquantes retombent sur `LevelSettings`/`WorldOptions` par défaut.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WorldSave {
+    pub name: String,
+    pub seed: i64,
+    /// 0 = Survie, 1 = Créatif, 2 = Aventure, 3 = Spectateur.
+    pub game_mode: usize,
+    #[serde(default)]
+    pub last_played: u64,
+    /// Difficulté : 0 = Paisible, 1 = Facile, 2 = Normal, 3 = Difficile
+    /// (`Difficulty.values()`, défaut Vanilla = Normal).
+    #[serde(default = "default_difficulty")]
+    pub difficulty: usize,
+    /// `LevelSettings.allowCommands()` (défaut Vanilla : false).
+    #[serde(default)]
+    pub allow_cheats: bool,
+    /// `WorldOptions.generateStructures()` (défaut Vanilla : true).
+    #[serde(default = "default_true")]
+    pub generate_structures: bool,
+    /// `WorldOptions.generateBonusChest()` (défaut Vanilla : false).
+    #[serde(default)]
+    pub bonus_chest: bool,
+    /// Type de monde (index de [`WORLD_TYPES`] ; défaut = `normal`).
+    #[serde(default)]
+    pub world_type: usize,
+    /// Réglages superflat (`FlatLevelGeneratorSettings`, format JSON Vanilla :
+    /// `structure_overrides`, `layers`, `lakes`, `features`, `biome`) pour
+    /// `world_type == WORLD_TYPE_FLAT`. `None` = preset par défaut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_settings: Option<crate::ui::screens::flat_world::FlatGeneratorSettings>,
+    /// Biome fixe (`FixedBiomeSource`) pour `world_type == single_biome_surface`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_biome: Option<String>,
+    /// Règles de jeu du monde (`GameRules` de `level.dat`) ; vide = défauts.
+    #[serde(default)]
+    pub game_rules: HashMap<String, i64>,
+    /// Data packs activés (`DataPackConfig` ; défaut = pack vanilla).
+    #[serde(default = "default_data_packs")]
+    pub data_packs: Vec<String>,
+    /// Expériences activées (`FeatureFlags` ; ids des packs expérimentaux).
+    #[serde(default)]
+    pub experiments: Vec<String>,
+    /// Bordure du monde (`WorldBorder.Settings` de `level.dat` : clés
+    /// `BorderCenterX/Z`, `BorderSize`, `BorderSafeZone`, …).
+    #[serde(default)]
+    pub border: crate::world::world_border::WorldBorderSettings,
+    /// Format d'origine (défaut `Native` : anciens `level.json` lisibles).
+    #[serde(default)]
+    pub format: WorldFormat,
+    /// `DataVersion` Java (0 pour un monde natif).
+    #[serde(default)]
+    pub data_version: i32,
+    /// Chemin résolu du dossier (non sérialisé ; rempli par [`list_in`]).
+    #[serde(skip)]
+    pub path: PathBuf,
+    /// Nom du dossier (non sérialisé).
+    #[serde(skip)]
+    pub dir: String,
+}
+
+fn default_difficulty() -> usize {
+    2
+}
+fn default_true() -> bool {
+    true
+}
+fn default_data_packs() -> Vec<String> {
+    vec!["vanilla".to_string()]
+}
+
+impl Default for WorldSave {
+    /// Défauts Vanilla (utilisé par les tests et `Re-Create`).
+    fn default() -> Self {
+        Self {
+            name: "New World".to_string(),
+            seed: 0,
+            game_mode: 0,
+            last_played: 0,
+            difficulty: 2,
+            allow_cheats: false,
+            generate_structures: true,
+            bonus_chest: false,
+            world_type: 0,
+            flat_settings: None,
+            single_biome: None,
+            game_rules: HashMap::new(),
+            data_packs: default_data_packs(),
+            experiments: Vec::new(),
+            border: crate::world::world_border::WorldBorderSettings::default(),
+            format: WorldFormat::Native,
+            data_version: 0,
+            path: PathBuf::new(),
+            dir: String::new(),
+        }
+    }
+}
+
+impl WorldSave {
+    pub fn game_mode_name(&self) -> &'static str {
+        match self.game_mode {
+            1 => "Creative",
+            2 => "Adventure",
+            3 => "Spectator",
+            _ => "Survival",
+        }
+    }
+    /// Ligne d'info secondaire (mode + graine).
+    pub fn info(&self) -> String {
+        format!("{} - seed {}", self.game_mode_name(), self.seed)
+    }
+
+    /// Monde Java (Anvil) en lecture seule.
+    pub fn is_java(&self) -> bool {
+        self.format == WorldFormat::Java
+    }
+}
+
+/// Options de création d'un monde (CreateWorldScreen → `level.json`).
+#[derive(Clone)]
+pub struct WorldCreation {
+    pub name: String,
+    pub seed: i64,
+    pub game_mode: usize,
+    pub difficulty: usize,
+    pub allow_cheats: bool,
+    pub generate_structures: bool,
+    pub bonus_chest: bool,
+    pub world_type: usize,
+    pub game_rules: HashMap<String, i64>,
+    pub data_packs: Vec<String>,
+    pub experiments: Vec<String>,
+    /// Réglages superflat appliqués dans CreateWorld (cf.
+    /// [`WorldSave::flat_settings`]).
+    pub flat_settings: Option<crate::ui::screens::flat_world::FlatGeneratorSettings>,
+    /// Biome fixe appliqué dans CreateWorld (cf. [`WorldSave::single_biome`]).
+    pub single_biome: Option<String>,
+}
+
+impl Default for WorldCreation {
+    fn default() -> Self {
+        let save = WorldSave::default();
+        Self {
+            name: save.name,
+            seed: save.seed,
+            game_mode: save.game_mode,
+            difficulty: save.difficulty,
+            allow_cheats: save.allow_cheats,
+            generate_structures: save.generate_structures,
+            bonus_chest: save.bonus_chest,
+            world_type: save.world_type,
+            game_rules: save.game_rules,
+            data_packs: save.data_packs,
+            experiments: save.experiments,
+            flat_settings: None,
+            single_biome: None,
+        }
+    }
+}
+
+/// Remplit `out` à partir d'un `WorldSave` (Re-Create : mêmes réglages).
+pub fn creation_from_save(save: &WorldSave) -> WorldCreation {
+    WorldCreation {
+        name: save.name.clone(),
+        seed: save.seed,
+        game_mode: save.game_mode,
+        difficulty: save.difficulty,
+        allow_cheats: save.allow_cheats,
+        generate_structures: save.generate_structures,
+        bonus_chest: save.bonus_chest,
+        world_type: save.world_type,
+        game_rules: save.game_rules.clone(),
+        data_packs: save.data_packs.clone(),
+        experiments: save.experiments.clone(),
+        flat_settings: save.flat_settings.clone(),
+        single_biome: save.single_biome.clone(),
+    }
+}
+
+// ─────────────────────────── Graine (`WorldOptions`) ────────────────────────
+
+/// Hachage Java `String.hashCode()` : `h = 31·h + c` sur les **unités UTF-16**
+/// (les caractères hors BMP comptent donc comme leur paire de substituts).
+pub fn java_hash_code(s: &str) -> i32 {
+    let mut h: i32 = 0;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h
+}
+
+/// `WorldOptions.parseSeed` : chaîne vide → graine aléatoire ; décimale signée
+/// → valeur ; sinon `String.hashCode()` (le Java retombe sur le hachage dès que
+/// `Long.parseLong` échoue, y compris sur un débordement).
+pub fn parse_seed(s: &str) -> i64 {
+    let t = s.trim();
+    if t.is_empty() {
+        return random_seed();
+    }
+    match t.parse::<i64>() {
+        Ok(v) => v,
+        Err(_) => java_hash_code(t) as i64,
+    }
+}
+
+/// `WorldOptions.randomSeed()` (`RandomSource.create().nextLong()`) — équivalent
+/// pratique : hachage du temps courant.
+pub fn random_seed() -> i64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h = nanos as u64 ^ 0x9E37_79B9_7F4A_7C15;
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h as i64
+}
+
+/// Transforme un nom en nom de dossier sûr.
+pub fn slugify(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.trim_matches('_').is_empty() {
+        s = "world".to_string();
+    }
+    s
+}
+
+pub fn saves_root() -> PathBuf {
+    PathBuf::from(SAVES_DIR)
+}
+
+/// Liste les mondes sauvegardés (triés par dernier joué décroissant).
+pub fn list() -> Vec<WorldSave> {
+    list_in(&saves_root())
+}
+
+/// Liste les mondes d'un dossier : natifs (`level.json`) **et** Java
+/// (`level.dat`). Les mondes Java sont en lecture seule.
+pub fn list_in(root: &Path) -> Vec<WorldSave> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let dir = e.file_name().to_string_lossy().to_string();
+
+        // Monde natif : `level.json` prioritaire.
+        if let Ok(txt) = std::fs::read_to_string(path.join("level.json")) {
+            if let Ok(mut save) = serde_json::from_str::<WorldSave>(&txt) {
+                save.dir = dir;
+                save.path = path.clone();
+                out.push(save);
+                continue;
+            }
+        }
+
+        // Monde Java : `level.dat` (NBT gzip).
+        if path.join("level.dat").is_file() {
+            if let Some(save) = parse_java_save(&path, &dir) {
+                out.push(save);
+            }
+        }
+    }
+    out.sort_by(|a, b| b.last_played.cmp(&a.last_played));
+    out
+}
+
+/// Ouvre un monde Java par son chemin (import direct, hors `./saves`).
+pub fn java_save_at(path: &Path) -> Option<WorldSave> {
+    if !path.join("level.dat").is_file() {
+        return None;
+    }
+    let dir = path.file_name()?.to_string_lossy().to_string();
+    parse_java_save(path, &dir)
+}
+
+/// Vrai si `dir` (relatif à `./saves`) est un monde Java.
+pub fn is_java_world(dir: &str) -> bool {
+    let path = saves_root().join(dir);
+    path.join("level.dat").is_file() && !path.join("level.json").is_file()
+}
+
+/// Lit les métadonnées d'un monde Java (`level.dat`) pour l'écran de
+/// sélection. Les champs non couverts retombent sur les défauts natifs.
+fn parse_java_save(path: &Path, dir: &str) -> Option<WorldSave> {
+    // Repli sur `level.dat_old` si `level.dat` est tronqué (crash).
+    let root = std::fs::read(path.join("level.dat"))
+        .ok()
+        .and_then(|bytes| nbt::read_gzip(&bytes).ok())
+        .or_else(|| {
+            std::fs::read(path.join("level.dat_old"))
+                .ok()
+                .and_then(|bytes| nbt::read_gzip(&bytes).ok())
+        })?;
+    let data = root.tag.get("Data").unwrap_or(&root.tag);
+
+    let name = data
+        .get("LevelName")
+        .and_then(|t| t.as_str())
+        .unwrap_or(dir)
+        .to_string();
+    let seed = data
+        .get("WorldGenSettings")
+        .and_then(|w| w.get("seed"))
+        .and_then(|t| t.as_i64())
+        .unwrap_or(0);
+    let data_version = data
+        .get("DataVersion")
+        .and_then(|t| t.as_i32())
+        .unwrap_or(0);
+    let game_mode = data
+        .get("GameType")
+        .and_then(|t| t.as_i32())
+        .unwrap_or(0)
+        .clamp(0, 3) as usize;
+    let difficulty = data
+        .get("Difficulty")
+        .and_then(|t| t.as_i8())
+        .unwrap_or(2)
+        .clamp(0, 3) as usize;
+    let allow_cheats = data
+        .get("allowCommands")
+        .and_then(|t| t.as_i8())
+        .unwrap_or(0)
+        != 0;
+    let last_played = data
+        .get("LastPlayed")
+        .and_then(|t| t.as_i64())
+        .unwrap_or(0)
+        .max(0) as u64
+        / 1000;
+
+    let world_type = if data
+        .get("WorldGenSettings")
+        .and_then(|w| w.get("dimensions"))
+        .and_then(|d| d.get("minecraft:overworld"))
+        .and_then(|o| o.get("generator"))
+        .and_then(|g| g.get("type"))
+        .and_then(|t| t.as_str())
+        == Some("minecraft:flat")
+    {
+        WORLD_TYPE_FLAT
+    } else {
+        0
+    };
+
+    let generate_structures = data
+        .get("WorldGenSettings")
+        .and_then(|w| w.get("generate_features"))
+        .and_then(|t| t.as_i8())
+        .map(|v| v != 0)
+        .unwrap_or(true);
+    let bonus_chest = data
+        .get("WorldGenSettings")
+        .and_then(|w| w.get("bonus_chest"))
+        .and_then(|t| t.as_i8())
+        .map(|v| v != 0)
+        .unwrap_or(false);
+
+    let game_rules = parse_game_rules(data.get("GameRules"));
+    let data_packs = data
+        .get("DataPacks")
+        .and_then(|d| d.get("Enabled"))
+        .and_then(|t| t.as_list())
+        .map(|list| {
+            list.iter()
+                .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_else(default_data_packs);
+
+    // `WorldDataConfiguration` (Data racine) : `enabled_features` est un
+    // frère de `DataPacks`, pas un champ de `WorldGenSettings`.
+    let experiments = data
+        .get("enabled_features")
+        .and_then(|t| t.as_list())
+        .map(|list| {
+            list.iter()
+                .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Bordure du monde (`WorldBorder.Settings.read`, `PrimaryLevelData`) :
+    // champs absents → défauts Vanilla.
+    let border = crate::world::world_border::WorldBorderSettings::default()
+        .with_nbt(|key| border_number(data, key));
+
+    Some(WorldSave {
+        name,
+        seed,
+        game_mode,
+        last_played,
+        difficulty,
+        allow_cheats,
+        generate_structures,
+        bonus_chest,
+        world_type,
+        flat_settings: None,
+        single_biome: None,
+        game_rules,
+        data_packs,
+        experiments,
+        border,
+        format: WorldFormat::Java,
+        data_version,
+        path: path.to_path_buf(),
+        dir: dir.to_string(),
+    })
+}
+
+/// Lit `Data.DragonFight` d'un `level.dat` Java (lecture seule).
+///
+/// Champs Vanilla relus : `DragonKilled`, `PreviouslyKilled`, `DragonUUID`
+/// (ou `Dragon`), `Gateways`, `ExitPortalLocation`. Les cristaux ne sont pas
+/// dans `level.dat` : ils sont importés des entités `minecraft:end_crystal`
+/// de l'End Java (`DIM1/entities`, `Pos`/`BeamTarget`/`ShowBottom`/`UUID`),
+/// avec repli sur les piliers de la graine
+/// (`SpikeFeature.getSpikesForLevel`, tous vivants) quand la sauvegarde ne
+/// contient aucune entité cristal (compatibilité).
+pub fn load_java_dragon_fight(world_path: &Path, seed: i64) -> Option<SavedDragonFight> {
+    let root = std::fs::read(world_path.join("level.dat"))
+        .ok()
+        .and_then(|bytes| nbt::read_gzip(&bytes).ok())
+        .or_else(|| {
+            std::fs::read(world_path.join("level.dat_old"))
+                .ok()
+                .and_then(|bytes| nbt::read_gzip(&bytes).ok())
+        })?;
+    let data = root.tag.get("Data").unwrap_or(&root.tag);
+    let fight = data.get("DragonFight")?;
+
+    let flag = |key: &str| {
+        fight
+            .get(key)
+            .and_then(|tag| tag.as_i8())
+            .map(|value| value != 0)
+            .unwrap_or(false)
+    };
+    let uuid = fight
+        .get("Dragon")
+        .or_else(|| fight.get("DragonUUID"))
+        .and_then(|tag| match tag {
+            Tag::IntArray(values) if values.len() == 4 => {
+                Some([values[0], values[1], values[2], values[3]])
+            }
+            _ => None,
+        });
+    let exit_portal_location = fight
+        .get("ExitPortalLocation")
+        .and_then(|tag| match tag {
+            Tag::IntArray(values) if values.len() == 3 => {
+                Some([values[0], values[1], values[2]])
+            }
+            Tag::List { items, .. } if items.len() == 3 => Some([
+                items[0].as_i32().unwrap_or(0),
+                items[1].as_i32().unwrap_or(0),
+                items[2].as_i32().unwrap_or(0),
+            ]),
+            _ => None,
+        });
+    let gateways = fight
+        .get("Gateways")
+        .and_then(|tag| tag.as_list())
+        .map(|list| list.iter().filter_map(|tag| tag.as_i32()).collect())
+        .unwrap_or_else(|| (0..20).collect());
+
+    let spikes: Vec<SavedFightSpike> = crate::world::gen::chunk_gen::end_spikes(seed)
+        .into_iter()
+        .map(|spike| SavedFightSpike {
+            center_x: spike.center_x,
+            center_z: spike.center_z,
+            height: spike.height,
+            radius: spike.radius,
+            guarded: spike.guarded,
+        })
+        .collect();
+    let mut crystals = spikes
+        .iter()
+        .map(|spike| SavedDragonCrystal {
+            position: SavedVec3::new(
+                spike.center_x as f32 + 0.5,
+                (spike.height + 1) as f32,
+                spike.center_z as f32 + 0.5,
+            ),
+            alive: true,
+            beam_target: None,
+            show_bottom: true,
+            time: 0,
+            invulnerable: false,
+            removed: false,
+            uuid: None,
+        })
+        .collect::<Vec<_>>();
+    // Entités `EndCrystal` réellement présentes dans l'End Java : elles font
+    // foi (un cristal de pilier détruit a disparu de `DIM1/entities`). Repli
+    // sur les piliers seulement si aucune entité cristal n'est présente.
+    let imported = java_dragon_crystals(world_path);
+    if !imported.is_empty() {
+        crystals = imported;
+    }
+
+    Some(SavedDragonFight {
+        origin: [0, 0, 0],
+        exit_portal_location,
+        dragon_killed: flag("DragonKilled"),
+        previously_killed: flag("PreviouslyKilled"),
+        needs_state_scanning: false,
+        dragon_uuid: uuid,
+        gateways,
+        crystals,
+        spikes,
+        respawn_stage: None,
+        respawn_time: 0,
+        respawn_crystals: Vec::new(),
+        seed,
+    })
+}
+
+/// Entités brutes de l'End Java (`DIM1/entities/*.mca`), ordre stable (régions
+/// triées). Lecture seule, silencieuse si le dossier ou les régions manquent.
+fn java_end_entity_tags(world_path: &Path) -> Vec<Tag> {
+    let dir = world_path.join("DIM1").join("entities");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().map(|ext| ext == "mca").unwrap_or(false))
+        .collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(region) = mc_anvil::region::RegionFile::open(&path) else {
+            continue;
+        };
+        let Ok(records) = region.read_all() else {
+            continue;
+        };
+        for record in records {
+            if let Some(entities) = record.nbt.tag.get("Entities").and_then(|t| t.as_list()) {
+                out.extend(entities.iter().cloned());
+            }
+        }
+    }
+    out
+}
+
+/// Importe les entités `minecraft:end_crystal` de l'End Java en cristaux
+/// persistés (`EndCrystal.java` : `Pos`, `BeamTarget`, `ShowBottom`, UUID).
+fn java_dragon_crystals(world_path: &Path) -> Vec<SavedDragonCrystal> {
+    java_end_entity_tags(world_path)
+        .iter()
+        .filter_map(crate::world::java::parse_entity)
+        .filter_map(|entity| {
+            let crystal = crate::world::java_entity::end_crystal_from_java(&entity)?;
+            Some((entity.uuid, crystal))
+        })
+        .map(|(uuid, crystal)| SavedDragonCrystal {
+            position: SavedVec3::new(
+                crystal.position.x,
+                crystal.position.y,
+                crystal.position.z,
+            ),
+            alive: crystal.alive,
+            beam_target: crystal.beam_target,
+            show_bottom: crystal.show_bottom,
+            time: crystal.time,
+            invulnerable: crystal.invulnerable,
+            removed: crystal.removed,
+            uuid,
+        })
+        .collect()
+}
+
+/// Lit une clé numérique de bordure (`Double`/`Float`/`Int`/`Long`) dans le
+/// compound `Data` de `level.dat`.
+fn border_number(data: &Tag, key: &str) -> Option<f64> {
+    match data.get(key)? {
+        Tag::Double(v) => Some(*v),
+        Tag::Float(v) => Some(*v as f64),
+        Tag::Int(v) => Some(*v as f64),
+        Tag::Long(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+fn parse_game_rules(tag: Option<&Tag>) -> HashMap<String, i64> {
+    let mut out = HashMap::new();
+    let Some(Tag::Compound(entries)) = tag else {
+        return out;
+    };
+    for (key, value) in entries {
+        let parsed = match value {
+            Tag::String(s) => s.parse::<i64>().ok().or_else(|| match s.as_str() {
+                "true" => Some(1),
+                "false" => Some(0),
+                _ => None,
+            }),
+            Tag::Byte(v) => Some(*v as i64),
+            Tag::Int(v) => Some(*v as i64),
+            Tag::Long(v) => Some(*v),
+            _ => None,
+        };
+        if let Some(v) = parsed {
+            out.insert(key.clone(), v);
+        }
+    }
+    out
+}
+
+/// Nom de dossier libre (`FileUtil.findAvailableName`) : « X », puis « X (1) »,
+/// « X (2) »… Le nom est d'abord `slugify`é (le portage remplace déjà tous les
+/// caractères non alphanumériques, donc la reprise du compteur Java sur
+/// « X (n) » ne s'applique pas ici).
+pub fn find_available_dir(name: &str) -> Option<String> {
+    find_available_dir_in(&saves_root(), name)
+}
+
+fn find_available_dir_in(root: &Path, name: &str) -> Option<String> {
+    let base = slugify(name);
+    for i in 0..1000 {
+        let candidate = if i == 0 {
+            base.clone()
+        } else {
+            format!("{} ({})", base, i)
+        };
+        if !root.join(&candidate).exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Crée un monde sur le disque à partir des réglages de `CreateWorldScreen`.
+///
+/// Le dossier est **choisi libre** (`find_available_dir`) : créer un monde qui
+/// porte le nom d'un monde existant ne l'écrase plus (comportement Vanilla de
+/// « Re-Create », qui produit « X (1) »).
+pub fn create_from(c: &WorldCreation) -> Option<WorldSave> {
+    let dir = find_available_dir(&c.name)?;
+    let path = saves_root().join(&dir);
+    std::fs::create_dir_all(&path).ok()?;
+    let save = WorldSave {
+        name: c.name.clone(),
+        seed: c.seed,
+        game_mode: c.game_mode.min(3),
+        last_played: now_secs(),
+        difficulty: c.difficulty.min(3),
+        allow_cheats: c.allow_cheats,
+        generate_structures: c.generate_structures,
+        bonus_chest: c.bonus_chest,
+        world_type: c.world_type.min(WORLD_TYPES.len() - 1),
+        flat_settings: c.flat_settings.clone(),
+        single_biome: c.single_biome.clone(),
+        game_rules: c.game_rules.clone(),
+        data_packs: c.data_packs.clone(),
+        experiments: c.experiments.clone(),
+        border: crate::world::world_border::WorldBorderSettings::default(),
+        format: WorldFormat::Native,
+        data_version: 0,
+        path,
+        dir,
+    };
+    write(&save).ok()?;
+    Some(save)
+}
+
+/// Crée (ou écrase) un monde sur le disque — raccourci de [`create_from`].
+pub fn create(name: &str, seed: i64, game_mode: usize) -> Option<WorldSave> {
+    create_from(&WorldCreation {
+        name: name.to_string(),
+        seed,
+        game_mode,
+        ..WorldCreation::default()
+    })
+}
+
+/// Renomme un monde : dossier renommé (si le nom change) puis `level.json`
+/// réécrit (`LevelStorageAccess.renameLevel`). `None` en cas de collision de
+/// dossier ou d'échec disque (l'appelant garde l'ancien nom).
+pub fn rename(save: &WorldSave, new_name: &str) -> Option<WorldSave> {
+    rename_in(&saves_root(), save, new_name)
+}
+
+fn rename_in(root: &Path, save: &WorldSave, new_name: &str) -> Option<WorldSave> {
+    // Monde Java : lecture seule (pas de renommage de dossier).
+    if save.format == WorldFormat::Java {
+        return None;
+    }
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return None;
+    }
+    let new_dir = slugify(new_name);
+    let mut updated = save.clone();
+    if new_dir != save.dir {
+        let old_path = root.join(&save.dir);
+        let new_path = root.join(&new_dir);
+        if new_path.exists() {
+            return None;
+        }
+        std::fs::rename(&old_path, &new_path).ok()?;
+        updated.dir = new_dir;
+    }
+    updated.name = new_name.to_string();
+    write_in(root, &updated).ok()?;
+    Some(updated)
+}
+
+/// Chemin du dossier des sauvegardes d'un monde.
+pub fn world_path(dir: &str) -> PathBuf {
+    saves_root().join(dir)
+}
+
+/// Dossier des sauvegardes (`./backups`).
+pub fn backups_root() -> PathBuf {
+    PathBuf::from(BACKUPS_DIR)
+}
+
+/// `EditWorldScreen.makeBackupAndShowToast` : archive zip du dossier du monde
+/// dans `./backups/<dossier>-<horodatage>.zip`. Renvoie (chemin, taille en o).
+pub fn backup(save: &WorldSave) -> Option<(PathBuf, u64)> {
+    // Un monde ouvert hors de `./saves` doit être sauvegardé depuis son vrai
+    // chemin, pas depuis `./saves/<basename>` (qui peut être un autre monde).
+    let dir = if save.path.as_os_str().is_empty() {
+        saves_root().join(&save.dir)
+    } else {
+        save.path.clone()
+    };
+    backup_dir(&dir, &backups_root(), &save.dir)
+}
+
+fn backup_in(saves: &Path, backups: &Path, save: &WorldSave) -> Option<(PathBuf, u64)> {
+    backup_dir(&saves.join(&save.dir), backups, &save.dir)
+}
+
+fn backup_dir(dir: &Path, backups: &Path, name: &str) -> Option<(PathBuf, u64)> {
+    if !dir.is_dir() {
+        return None;
+    }
+    std::fs::create_dir_all(backups).ok()?;
+    let stamp = timestamp();
+    let mut zip_path = backups.join(format!("{name}-{stamp}.zip"));
+    let mut suffix = 1u32;
+    while zip_path.exists() {
+        zip_path = backups.join(format!("{name}-{stamp}-{suffix}.zip"));
+        suffix += 1;
+        if suffix > 1000 {
+            return None;
+        }
+    }
+    let tmp = zip_path.with_extension("zip.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let file = std::fs::File::create(&tmp).ok()?;
+    let mut zip = zip::ZipWriter::new(file);
+    let opts =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        // Le verrou de session n'a rien à faire dans une archive.
+        if entry.file_name() == "session.lock" {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(dir).ok()?;
+        let entry_name = rel.to_string_lossy().replace('\\', "/");
+        zip.start_file(entry_name, opts).ok()?;
+        let bytes = std::fs::read(entry.path()).ok()?;
+        use std::io::Write;
+        zip.write_all(&bytes).ok()?;
+    }
+    zip.finish().ok()?;
+    if std::fs::rename(&tmp, &zip_path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    let size = std::fs::metadata(&zip_path).ok()?.len();
+    Some((zip_path, size))
+}
+
+/// Chemin réel d'un monde (`save.path` s'il est connu, sinon `./saves/<dir>`).
+pub fn save_source_path(save: &WorldSave) -> PathBuf {
+    if save.path.as_os_str().is_empty() {
+        world_path(&save.dir)
+    } else {
+        save.path.clone()
+    }
+}
+
+/// Autorise une écriture **en place** seulement pour un monde 1.20.1 vanilla
+/// non moddé et sans datapack non-vanilla.
+pub fn java_write_allowed(path: &Path) -> Result<(), String> {
+    let level = path.join("level.dat");
+    let bytes = std::fs::read(&level).map_err(|e| format!("{} : {e}", level.display()))?;
+    let root = nbt::read_gzip(&bytes).map_err(|e| format!("level.dat : {e}"))?;
+    let data = root.tag.get("Data").unwrap_or(&root.tag);
+    let dv = data
+        .get("DataVersion")
+        .and_then(|t| t.as_i32())
+        .unwrap_or(0);
+    if dv != 3465 {
+        return Err(format!(
+            "DataVersion {dv} non supportée pour l'écriture (attendu 3465)"
+        ));
+    }
+    if data.get("WasModded").and_then(|t| t.as_i8()) == Some(1) {
+        return Err("monde marqué moddé (WasModded=1) : sauvegarde en place refusée".into());
+    }
+    if let Some(Tag::List { items, .. }) =
+        data.get("DataPacks").and_then(|packs| packs.get("Enabled"))
+    {
+        for pack in items {
+            if pack.as_str() != Some("vanilla") {
+                return Err(format!(
+                    "datapack non-vanilla activé ({:?}) : sauvegarde en place refusée",
+                    pack.as_str()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Vrai si `path` est sous `./saves` (chemins canonisés, composants).
+pub fn is_under_saves(path: &Path) -> bool {
+    let root = std::fs::canonicalize(saves_root()).unwrap_or_else(|_| saves_root());
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path.starts_with(&root)
+}
+
+// ───────────────────── Import / export Java (UI) ────────────────────────────
+
+/// Résout un chemin saisi par l'utilisateur (import/export de mondes Java).
+///
+/// Règles : espaces et guillemets (`"` / `'`) retirés, `~` / `~/…` développé
+/// vers le dossier personnel, chemin absolu conservé tel quel, sinon
+/// `base.join(input)` s'il existe, avec repli sur le chemin relatif au
+/// répertoire courant. Ne vérifie **pas** l'existence : [`copy_java_world`] le
+/// fait (message d'erreur explicite).
+pub fn resolve_world_path(input: &str, base: &Path) -> Result<PathBuf, String> {
+    let trimmed = input.trim();
+    let unquoted = trimmed.trim_matches(|c| c == '"' || c == '\'').trim();
+    if unquoted.is_empty() {
+        return Err("chemin vide".to_string());
+    }
+    let expanded = if unquoted == "~" {
+        home_dir().ok_or_else(|| "dossier personnel introuvable".to_string())?
+    } else if let Some(rest) = unquoted.strip_prefix("~/") {
+        home_dir()
+            .ok_or_else(|| "dossier personnel introuvable".to_string())?
+            .join(rest)
+    } else {
+        PathBuf::from(unquoted)
+    };
+    if expanded.is_absolute() {
+        return Ok(expanded);
+    }
+    let joined = base.join(&expanded);
+    if joined.exists() {
+        Ok(joined)
+    } else {
+        // Repli : chemin relatif au répertoire courant.
+        Ok(expanded)
+    }
+}
+
+/// Dossier personnel (`HOME`, puis `USERPROFILE` sous Windows).
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Rend un fichier copié inscriptible (le corpus est souvent en lecture seule).
+fn make_writable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o200);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Copie récursive d'un dossier de monde, en **sautant `session.lock`** (le
+/// verrou d'une session Java ne doit jamais être recopié).
+fn copy_tree(src: &Path, dest: &Path) -> Result<(), String> {
+    // Ne jamais ignorer silencieusement une erreur de parcours ou un lien
+    // symbolique : ce serait une perte de données silencieuse à l'import.
+    for entry in walkdir::WalkDir::new(src) {
+        let entry = entry.map_err(|e| format!("parcours de {} : {e}", src.display()))?;
+        let rel = entry.path().strip_prefix(src).map_err(|e| e.to_string())?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        if entry.file_name() == "session.lock" {
+            continue;
+        }
+        let target = dest.join(rel);
+        if entry.file_type().is_symlink() {
+            return Err(format!(
+                "lien symbolique non supporté dans le monde : {}",
+                entry.path().display()
+            ));
+        }
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+            // `fs::copy` conserve le mode du corpus (souvent lecture seule) :
+            // la copie importée doit rester modifiable pour la sauvegarde en place.
+            make_writable(&target);
+        }
+    }
+    Ok(())
+}
+
+/// Importe un monde Java **externe** dans `saves_root` (jamais d'écriture dans
+/// la source) : valide un `level.dat` lisible, choisit un dossier unique
+/// (`find_available_dir_in`), puis copie l'arborescence en sautant
+/// `session.lock`. Refuse une destination à l'intérieur de la source.
+pub fn copy_java_world(src: &Path, saves_root: &Path) -> Result<WorldSave, String> {
+    if src.is_file() {
+        return copy_java_archive(src, saves_root);
+    }
+    if !src.is_dir() {
+        return Err(format!("dossier introuvable : {}", src.display()));
+    }
+    let level = src.join("level.dat");
+    let bytes = std::fs::read(&level).map_err(|e| format!("{} : {e}", level.display()))?;
+    nbt::read_gzip(&bytes).map_err(|e| format!("level.dat illisible : {e}"))?;
+
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Java World".to_string());
+    let dest_name = find_available_dir_in(saves_root, &name)
+        .ok_or_else(|| "aucun nom de dossier disponible".to_string())?;
+    let dest = saves_root.join(&dest_name);
+
+    // Refuse une destination située à l'intérieur de la source (copie infinie).
+    let src_canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let dest_canon = std::fs::canonicalize(saves_root)
+        .map(|r| r.join(&dest_name))
+        .unwrap_or_else(|_| dest.clone());
+    if dest_canon.starts_with(&src_canon) {
+        return Err("la destination serait à l'intérieur de la source".to_string());
+    }
+
+    std::fs::create_dir_all(saves_root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    if let Err(e) = copy_tree(src, &dest) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e);
+    }
+    parse_java_save(&dest, &dest_name)
+        .ok_or_else(|| "la copie n'est pas un monde Java lisible".to_string())
+}
+
+/// Importe un monde Java depuis une archive `.zip` (téléchargement courant) :
+/// trouve le `level.dat` le plus haut, extrait son dossier en refusant les
+/// chemins `..`/absolus et `session.lock`, puis valide la copie.
+fn copy_java_archive(src: &Path, saves_root: &Path) -> Result<WorldSave, String> {
+    use std::io::Read;
+    use std::path::Component;
+
+    let file = std::fs::File::open(src).map_err(|e| format!("{} : {e}", src.display()))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("archive illisible : {e}"))?;
+
+    // Racine = préfixe le plus court menant à un `level.dat`.
+    let mut root_prefix: Option<String> = None;
+    for i in 0..archive.len() {
+        let name = archive
+            .by_index(i)
+            .map_err(|e| format!("archive : {e}"))?
+            .name()
+            .replace('\\', "/");
+        if let Some(prefix) = name.strip_suffix("level.dat") {
+            if !prefix.is_empty() && !prefix.ends_with('/') {
+                continue;
+            }
+            if root_prefix
+                .as_ref()
+                .map(|p| prefix.len() < p.len())
+                .unwrap_or(true)
+            {
+                root_prefix = Some(prefix.to_string());
+            }
+        }
+    }
+    let prefix =
+        root_prefix.ok_or_else(|| format!("{} : aucun level.dat dans l'archive", src.display()))?;
+
+    let name = src
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Java World".to_string());
+    let dest_name = find_available_dir_in(saves_root, &name)
+        .ok_or_else(|| "aucun nom de dossier disponible".to_string())?;
+    let dest = saves_root.join(&dest_name);
+    std::fs::create_dir_all(saves_root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+
+    let mut extract = || -> Result<(), String> {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| format!("archive : {e}"))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let raw = entry.name().replace('\\', "/");
+            let Some(rel) = raw.strip_prefix(&prefix) else {
+                continue;
+            };
+            if rel.is_empty() || rel == "session.lock" {
+                continue;
+            }
+            let rel_path = Path::new(rel);
+            if rel_path.is_absolute()
+                || rel_path.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(format!("chemin d'archive refusé : {rel}"));
+            }
+            let target = dest.join(rel_path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut bytes = Vec::new();
+            entry
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("lecture de {rel} : {e}"))?;
+            std::fs::write(&target, bytes).map_err(|e| format!("{} : {e}", target.display()))?;
+            make_writable(&target);
+        }
+        Ok(())
+    };
+    if let Err(e) = extract() {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e);
+    }
+    match parse_java_save(&dest, &dest_name) {
+        Some(save) => Ok(save),
+        None => {
+            let _ = std::fs::remove_dir_all(&dest);
+            Err("l'archive ne contient pas un monde Java lisible".to_string())
+        }
+    }
+}
+
+/// Exporte une **copie** d'un monde vers `dest_dir` sous le nom
+/// `<dossier>_rustexport` (jamais d'écrasement : suffixes `_1`, `_2`…). La
+/// source n'est jamais modifiée.
+pub fn export_copy(save: &WorldSave, dest_dir: &Path) -> Result<PathBuf, String> {
+    let src = save_source_path(save);
+    if !src.is_dir() {
+        return Err(format!("dossier source introuvable : {}", src.display()));
+    }
+    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+    let base = format!("{}_rustexport", save.dir);
+    let mut dest = dest_dir.join(&base);
+    let mut n = 1u32;
+    while dest.exists() {
+        dest = dest_dir.join(format!("{base}_{n}"));
+        n += 1;
+        if n > 1000 {
+            return Err("trop de copies d'export".to_string());
+        }
+    }
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    if let Err(e) = copy_tree(&src, &dest) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e);
+    }
+    Ok(dest)
+}
+
+/// Horodatage `yyyy-MM-dd_HH-mm-ss` (nom des sauvegardes Vanilla).
+fn timestamp() -> String {
+    let secs = now_secs();
+    // Conversion calendaire simple (UTC) sans dépendance.
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}-{mo:02}-{d:02}_{h:02}-{m:02}-{s:02}")
+}
+
+/// `LocalDate.ofEpochDay` (algorithme de Howard Hinnant) : jours → (année, mois, jour).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Écrit un fichier JSON de façon **atomique** : contenu écrit dans un
+/// temporaire `*.json.tmp` puis `rename` par-dessus la destination. Un crash en
+/// cours d'écriture ne peut donc jamais tronquer un fichier existant.
+///
+/// Windows : `rename` refuse d'écraser une destination existante → on la
+/// supprime d'abord. Linux : `rename` écrase atomiquement, aucun cas spécial.
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, content)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if cfg!(windows) && path.exists() {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&tmp, path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Réécrit le `level.json` d'un monde.
+pub fn write(save: &WorldSave) -> std::io::Result<()> {
+    write_in(&saves_root(), save)
+}
+
+fn write_in(root: &Path, save: &WorldSave) -> std::io::Result<()> {
+    // Ne jamais créer de `level.json` dans un monde Java.
+    if save.format == WorldFormat::Java {
+        return Ok(());
+    }
+    let path = root.join(&save.dir).join("level.json");
+    let txt = serde_json::to_string_pretty(save).unwrap_or_default();
+    write_atomic(&path, &txt)
+}
+
+/// Supprime un monde. Les mondes Java sont protégés (lecture seule).
+pub fn delete(save: &WorldSave) {
+    if save.format == WorldFormat::Java {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(saves_root().join(&save.dir));
+}
+
+// ─────────────────── Stockage par dimension (P7/P8) ─────────────────────────
+//
+// Chaque dimension a son propre dossier de données :
+//   · Overworld : la **racine** du monde (`saves/<monde>/states.json`, …) —
+//     compatibilité totale avec les sauvegardes existantes (migration
+//     implicite : les fichiers racine *sont* l'Overworld) ;
+//   · Nether : `saves/<monde>/dimensions/nether/{states.json,
+//     block_entities.json}` (comme le dossier `dimensions/` de Vanilla) ;
+//   · End : `saves/<monde>/dimensions/end/{states.json,
+//     block_entities.json}`.
+
+/// Dossier des données de `dim` dans le dossier de monde résolu `base`.
+fn dimension_dir_in(base: &Path, dim: Dimension) -> PathBuf {
+    match dim {
+        Dimension::Overworld => base.to_path_buf(),
+        Dimension::Nether | Dimension::End => base.join("dimensions").join(dim.dir_name()),
+    }
+}
+
+/// Dossier des données d'une dimension d'un monde (`saves/<dir>/…` ou
+/// `saves/<dir>/dimensions/nether/`).
+pub fn dimension_path(dir: &str, dim: Dimension) -> PathBuf {
+    dimension_dir_in(&world_path(dir), dim)
+}
+
+/// Chemin du fichier des états modifiés (format 2) d'un dossier de dimension.
+fn states_path_at(base: &Path) -> PathBuf {
+    base.join("states.json")
+}
+
+/// Chemin de l'ancien fichier des blocs modifiés (format 1, ids de blocs).
+fn blocks_path_at(base: &Path) -> PathBuf {
+    base.join("blocks.json")
+}
+
+/// Format 2 de `states.json`.
+#[derive(Serialize, Deserialize)]
+struct StatesFile {
+    format: u32,
+    blocks: Vec<[i64; 4]>,
+}
+
+/// Lit `states.json` d'un dossier de dimension : format 2 structuré, ou
+/// tableau brut toléré.
+fn read_states_file_at(base: &Path) -> Option<Vec<[i64; 4]>> {
+    let txt = std::fs::read_to_string(states_path_at(base)).ok()?;
+    if let Ok(file) = serde_json::from_str::<StatesFile>(&txt) {
+        return Some(file.blocks);
+    }
+    serde_json::from_str::<Vec<[i64; 4]>>(&txt).ok()
+}
+
+/// Lit l'ancien `blocks.json` (format 1, ids de blocs).
+fn read_legacy_blocks_at(base: &Path) -> Vec<[i64; 4]> {
+    std::fs::read_to_string(blocks_path_at(base))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<[i64; 4]>>(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Charge les états d'un dossier de dimension (format 2, sinon migration
+/// format 1 → états par défaut).
+fn load_states_from(base: &Path) -> Vec<[i64; 4]> {
+    if let Some(states) = read_states_file_at(base) {
+        return states;
+    }
+    read_legacy_blocks_at(base)
+        .into_iter()
+        .map(|[x, y, z, block]| [x, y, z, default_state(block as u16) as i64])
+        .collect()
+}
+
+fn write_states_to(base: &Path, states: &[[i64; 4]]) {
+    let file = StatesFile {
+        format: 2,
+        blocks: states.to_vec(),
+    };
+    if let Ok(t) = serde_json::to_string(&file) {
+        if let Some(parent) = base.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::create_dir_all(base);
+        let _ = write_atomic(&states_path_at(base), &t);
+    }
+}
+
+/// Charge les **états** modifiés d'une dimension : `states.json` (format 2)
+/// s'il existe, sinon migration de `blocks.json` (ids de blocs → états par
+/// défaut). Un dossier absent (Nether jamais visité) donne une liste vide.
+pub fn load_states_dim(dir: &str, dim: Dimension) -> Vec<[i64; 4]> {
+    load_states_from(&dimension_path(dir, dim))
+}
+
+/// Écrit les **états** modifiés d'une dimension (`states.json`, format 2).
+pub fn write_states_dim(dir: &str, dim: Dimension, states: &[[i64; 4]]) {
+    write_states_to(&dimension_path(dir, dim), states);
+}
+
+/// Charge les **blocs** modifiés d'une dimension (niveau bloc, compatibilité).
+pub fn load_blocks_dim(dir: &str, dim: Dimension) -> Vec<[i64; 4]> {
+    load_states_dim(dir, dim)
+        .into_iter()
+        .map(|[x, y, z, state]| [x, y, z, block_of_state(state as u16) as i64])
+        .collect()
+}
+
+/// Écrit les blocs modifiés d'une dimension (convertis en états par défaut).
+pub fn write_blocks_dim(dir: &str, dim: Dimension, blocks: &[[i64; 4]]) {
+    let states: Vec<[i64; 4]> = blocks
+        .iter()
+        .map(|&[x, y, z, block]| [x, y, z, default_state(block as u16) as i64])
+        .collect();
+    write_states_dim(dir, dim, &states);
+}
+
+/// Charge les **états** modifiés de l'Overworld (`states.json` racine du
+/// monde, format 2 ; sinon migration de `blocks.json`).
+pub fn load_states(dir: &str) -> Vec<[i64; 4]> {
+    load_states_in(&saves_root(), dir)
+}
+
+fn load_states_in(root: &Path, dir: &str) -> Vec<[i64; 4]> {
+    load_states_from(&root.join(dir))
+}
+
+/// Écrit les **états** modifiés de l'Overworld (`states.json`, format 2).
+pub fn write_states(dir: &str, states: &[[i64; 4]]) {
+    write_states_in(&saves_root(), dir, states);
+}
+
+fn write_states_in(root: &Path, dir: &str, states: &[[i64; 4]]) {
+    write_states_to(&root.join(dir), states);
+}
+
+/// Charge les **blocs** modifiés de l'Overworld (niveau bloc, compatibilité) :
+/// chaque état est ramené à son ID de bloc.
+pub fn load_blocks(dir: &str) -> Vec<[i64; 4]> {
+    load_blocks_in(&saves_root(), dir)
+}
+
+fn load_blocks_in(root: &Path, dir: &str) -> Vec<[i64; 4]> {
+    load_states_in(root, dir)
+        .into_iter()
+        .map(|[x, y, z, state]| [x, y, z, block_of_state(state as u16) as i64])
+        .collect()
+}
+
+/// Écrit les blocs modifiés d'un monde : convertis en états par défaut et
+/// enregistrés au format 2 (`states.json`).
+pub fn write_blocks(dir: &str, blocks: &[[i64; 4]]) {
+    let states: Vec<[i64; 4]> = blocks
+        .iter()
+        .map(|&[x, y, z, block]| [x, y, z, default_state(block as u16) as i64])
+        .collect();
+    write_states(dir, &states);
+}
+
+// ─────────────────────── Cache de lumière (`light.bin`) ─────────────────────
+//
+// La lumière n'est pas stockée dans `states.json` (elle est dérivée des états
+// et du level). Recalculer 6 000 chunks au démarrage coûte ~150 s ; le cache
+// `light.bin` (zlib, un blob compressé par chunk) rend le chargement chaud
+// quasi gratuit. Format **versionné** et **auto-invalidant** :
+//
+//   magic `MCRLGT01` (8) | version u32 | empreinte u64 | count u32
+//   count × { cx i32, cz i32, comp_len u32, raw_len u32 }
+//   puis les blobs zlib concaténés (un par chunk, dans l'ordre de l'index).
+//
+// L'empreinte (FNV-1a 64) couvre la graine, la dimension, le type de monde,
+// `generateStructures` et l'intégralité de `states.json` trié : toute
+// modification d'état ou du level invalide le cache (recalcul complet).
+
+/// Nom du fichier de cache de lumière dans le dossier d'une dimension.
+pub const LIGHT_CACHE_FILE: &str = "light.bin";
+const LIGHT_CACHE_MAGIC: &[u8; 8] = b"MCRLGT01";
+const LIGHT_CACHE_VERSION: u32 = 1;
+
+/// FNV-1a 64 bits (stable, sans dépendance).
+fn fnv1a64(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+/// Empreinte d'identité d'un cache de lumière : graine, dimension, type de
+/// monde, structures et **états modifiés** (triés pour être indépendants de
+/// l'ordre d'écriture). Toute différence ⇒ cache rejeté.
+pub fn light_cache_fingerprint(
+    seed: i64,
+    world_type: usize,
+    generate_structures: bool,
+    dim: Dimension,
+    states: &[[i64; 4]],
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    fnv1a64(&mut h, &seed.to_le_bytes());
+    fnv1a64(&mut h, &(world_type as u64).to_le_bytes());
+    fnv1a64(&mut h, &[generate_structures as u8]);
+    fnv1a64(&mut h, dim.dir_name().as_bytes());
+    let mut sorted: Vec<[i64; 4]> = states.to_vec();
+    sorted.sort_unstable();
+    fnv1a64(&mut h, &(sorted.len() as u64).to_le_bytes());
+    for s in &sorted {
+        for v in s {
+            fnv1a64(&mut h, &v.to_le_bytes());
+        }
+    }
+    h
+}
+
+/// Index immuable d'un cache de lumière : les blobs restent compressés en
+/// mémoire et ne sont décompressés qu'au moment d'appliquer le chunk.
+pub struct LightCache {
+    /// Empreinte de l'état du monde ayant produit le cache.
+    pub fingerprint: u64,
+    index: HashMap<(i32, i32), (u32, u32)>,
+    data: Vec<u8>,
+}
+
+impl LightCache {
+    /// Nombre de chunks présents dans le cache.
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+    /// Lumière packée d'un chunk (98 304 octets), décompressée à la demande.
+    /// `None` si absent ou corrompu (le chunk sera simplement recalculé).
+    pub fn chunk(&self, key: (i32, i32)) -> Option<Vec<u8>> {
+        let &(off, comp_len) = self.index.get(&key)?;
+        let start = off as usize;
+        let end = start.checked_add(comp_len as usize)?;
+        let slice = self.data.get(start..end)?;
+        let mut out = Vec::new();
+        let mut dec = flate2::read::ZlibDecoder::new(slice);
+        std::io::Read::read_to_end(&mut dec, &mut out).ok()?;
+        if out.len() == crate::world::chunk::Chunk::block_count() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+/// Chemin du cache de lumière d'une dimension.
+pub fn light_cache_path_at(base: &Path) -> PathBuf {
+    base.join(LIGHT_CACHE_FILE)
+}
+
+/// Lit et valide le cache de lumière d'un dossier de dimension. `None` si le
+/// fichier est absent, d'une autre version, ou si l'empreinte ne correspond
+/// pas au monde courant (cache invalidé).
+pub fn load_light_cache_at(base: &Path, fingerprint: u64) -> Option<LightCache> {
+    let bytes = std::fs::read(light_cache_path_at(base)).ok()?;
+    if bytes.len() < 24 || &bytes[..8] != LIGHT_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if version != LIGHT_CACHE_VERSION {
+        return None;
+    }
+    let fp = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
+    if fp != fingerprint {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[20..24].try_into().ok()?) as usize;
+    let index_end = 24usize.checked_add(count.checked_mul(16)?)?;
+    if index_end > bytes.len() {
+        return None;
+    }
+    let mut index = HashMap::with_capacity(count);
+    let mut off = 0u32;
+    for i in 0..count {
+        let p = 24 + i * 16;
+        let cx = i32::from_le_bytes(bytes[p..p + 4].try_into().ok()?);
+        let cz = i32::from_le_bytes(bytes[p + 4..p + 8].try_into().ok()?);
+        let comp_len = u32::from_le_bytes(bytes[p + 8..p + 12].try_into().ok()?);
+        let raw_len = u32::from_le_bytes(bytes[p + 12..p + 16].try_into().ok()?);
+        if raw_len as usize != crate::world::chunk::Chunk::block_count() {
+            return None;
+        }
+        index.insert((cx, cz), (off, comp_len));
+        off = off.checked_add(comp_len)?;
+    }
+    if index_end.checked_add(off as usize)? > bytes.len() {
+        return None;
+    }
+    Some(LightCache {
+        fingerprint: fp,
+        index,
+        data: bytes[index_end..].to_vec(),
+    })
+}
+
+/// Cache de lumière d'une dimension (`saves/<dir>/…`).
+pub fn load_light_cache(dir: &str, dim: Dimension, fingerprint: u64) -> Option<LightCache> {
+    load_light_cache_at(&dimension_path(dir, dim), fingerprint)
+}
+
+/// Constructeur incrémental du cache : les chunks sont compressés au fil de
+/// l'eau (pas de copie globale des 600 Mo de lumière).
+pub struct LightCacheWriter {
+    fingerprint: u64,
+    /// `(cx, cz, longueur_compressée)` — les blobs sont concaténés dans cet
+    /// ordre, l'offset est donc cumulatif (calculé à la lecture).
+    index: Vec<(i32, i32, u32)>,
+    data: Vec<u8>,
+}
+
+impl LightCacheWriter {
+    pub fn new(fingerprint: u64) -> Self {
+        Self {
+            fingerprint,
+            index: Vec::new(),
+            data: Vec::new(),
+        }
+    }
+
+    /// Ajoute la lumière packée d'un chunk (`VOXEL_COUNT` octets).
+    pub fn add(&mut self, key: (i32, i32), light: &[u8]) {
+        if light.len() != crate::world::chunk::Chunk::block_count() {
+            return;
+        }
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        if std::io::Write::write_all(&mut enc, light).is_err() {
+            return;
+        }
+        let Ok(comp) = enc.finish() else { return };
+        let comp_len = comp.len() as u32;
+        self.data.extend_from_slice(&comp);
+        self.index.push((key.0, key.1, comp_len));
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    /// Sérialise (header + index + blobs) et écrit de façon atomique
+    /// (`light.bin.tmp` puis rename). Renvoie la taille du fichier.
+    pub fn write_at(self, base: &Path) -> std::io::Result<usize> {
+        let mut out = Vec::with_capacity(24 + self.index.len() * 16 + self.data.len());
+        out.extend_from_slice(LIGHT_CACHE_MAGIC);
+        out.extend_from_slice(&LIGHT_CACHE_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.fingerprint.to_le_bytes());
+        out.extend_from_slice(&(self.index.len() as u32).to_le_bytes());
+        for &(cx, cz, comp_len) in &self.index {
+            out.extend_from_slice(&cx.to_le_bytes());
+            out.extend_from_slice(&cz.to_le_bytes());
+            out.extend_from_slice(&comp_len.to_le_bytes());
+            out.extend_from_slice(
+                &(crate::world::chunk::Chunk::block_count() as u32).to_le_bytes(),
+            );
+        }
+        out.extend_from_slice(&self.data);
+        std::fs::create_dir_all(base)?;
+        let path = light_cache_path_at(base);
+        let tmp = base.join(format!("{LIGHT_CACHE_FILE}.tmp"));
+        std::fs::write(&tmp, &out)?;
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => Ok(out.len()),
+            Err(e) => {
+                // Windows : remplacement atomique via suppression préalable.
+                if cfg!(windows) && path.exists() {
+                    let _ = std::fs::remove_file(&path);
+                    if std::fs::rename(&tmp, &path).is_ok() {
+                        return Ok(out.len());
+                    }
+                }
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+}
+
+// ─────────────────────── Block entities (`block_entities.json`) ──────────────
+//
+// Format 1 : `{"format": 1, "block_entities": [{pos, kind, slots, data}, …]}`.
+// `slots[i]` est `null` (slot vide) ou `{"id", "count", "item"}` — l'index du
+// tableau est l'index du slot ; `data` porte les compteurs propres au type
+// (`lit_time`, `cooking_progress`, `cooldown`, `powered`, `double`…).
+//
+// **Migration** : un fichier absent (ou illisible) donne une liste vide —
+// jamais d'erreur, les mondes d'avant les block entities restent lisibles.
+
+/// Pile sauvegardée d'un slot de block entity.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SavedStack {
+    /// Id de bloc, ou id d'item pur quand `item` est vrai.
+    pub id: u16,
+    pub count: u8,
+    /// `true` si `id` est un id d'item (`items.json`, cf. `ItemStack.item`).
+    #[serde(default)]
+    pub item: bool,
+}
+
+/// Un block entity persisté (`block_entities.json`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct SavedBlockEntity {
+    /// Position du bloc `[x, y, z]`.
+    pub pos: [i64; 3],
+    /// `"chest"`, `"hopper"` ou `"furnace"` (type inconnu → entrée ignorée).
+    pub kind: String,
+    /// Un slot par index (`null` = vide) ; absent = tous vides.
+    #[serde(default)]
+    pub slots: Vec<Option<SavedStack>>,
+    /// Compteurs propres au type (absents = défauts du type).
+    #[serde(default)]
+    pub data: HashMap<String, i64>,
+    /// Métadonnées d'item par slot (`ItemMeta` : enchantements, nom, dégâts,
+    /// trim, incassable), indexées comme `slots`. Absent = aucune métadonnée.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metas: Vec<Option<SavedItemMeta>>,
+    /// Champs JSON inconnus d'une version future : conservés à l'aller-retour.
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Métadonnées d'item persistées (`ItemMeta` + champs NBT inconnus).
+///
+/// Les champs connus sont écrits en clair (JSON lisible, compatible avec
+/// `minecraft_data::ItemMeta`) ; `nbt` conserve le **compound NBT complet**
+/// encodé en hexadécimal, ce qui préserve les champs non modélisés (`lore`,
+/// `AttributeModifiers`, `CustomModelData`…) à l'aller-retour.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+pub struct SavedItemMeta {
+    /// `(id court, niveau)` des enchantements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enchantments: Vec<(String, i32)>,
+    /// Nom personnalisé (`display.Name`, texte brut du composant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
+    /// Dégâts accumulés (`Damage`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub damage: i32,
+    /// Pénalité de travail (`RepairCost`).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub repair_cost: i32,
+    /// Ornementation (`Trim`) : `(pattern, material)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<(String, String)>,
+    /// `Unbreakable`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unbreakable: bool,
+    /// Compound NBT complet (hex) : préserve les champs inconnus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbt: Option<String>,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+impl SavedItemMeta {
+    /// Convertit un `ItemMeta` en forme persistée (champs connus + NBT).
+    pub fn from_meta(meta: &crate::minecraft_data::ItemMeta) -> Self {
+        Self::from_meta_preserving(meta, None)
+    }
+
+    /// Variante qui repart d'un compound NBT existant : les champs connus sont
+    /// réécrits et les champs inconnus conservés (`ItemMeta::write_to_nbt`).
+    pub fn from_meta_preserving(
+        meta: &crate::minecraft_data::ItemMeta,
+        base: Option<&Tag>,
+    ) -> Self {
+        let tag = match base {
+            Some(base) => meta.to_nbt_preserving(base),
+            None => meta.to_nbt(),
+        };
+        Self {
+            enchantments: meta
+                .enchantments
+                .iter()
+                .map(|e| (e.id.clone(), e.level))
+                .collect(),
+            custom_name: meta.custom_name.clone(),
+            damage: meta.damage,
+            repair_cost: meta.repair_cost,
+            trim: meta
+                .trim
+                .as_ref()
+                .map(|t| (t.pattern.clone(), t.material.clone())),
+            unbreakable: meta.unbreakable,
+            nbt: Some(hex_encode(&nbt::write(&nbt::Root::new(tag)))),
+        }
+    }
+
+    /// Relit le compound NBT préservé (`None` si absent/illisible).
+    pub fn raw_tag(&self) -> Option<Tag> {
+        let bytes = hex_decode(self.nbt.as_deref()?)?;
+        nbt::parse(&bytes).ok().map(|root| root.tag)
+    }
+
+    /// Reconstruit le `ItemMeta` : le NBT complet prime (champs inconnus
+    /// ignorés par `from_nbt`), puis les champs en clair servent de repli.
+    pub fn to_meta(&self) -> crate::minecraft_data::ItemMeta {
+        let mut meta = match self.raw_tag() {
+            Some(tag) if tag.as_compound().is_some() => {
+                crate::minecraft_data::ItemMeta::from_nbt(&tag)
+            }
+            _ => crate::minecraft_data::ItemMeta::default(),
+        };
+        if meta.enchantments.is_empty() && !self.enchantments.is_empty() {
+            meta.enchantments = self
+                .enchantments
+                .iter()
+                .map(|(id, level)| crate::minecraft_data::EnchantmentInstance::new(id, *level))
+                .collect();
+        }
+        if meta.custom_name.is_none() {
+            meta.custom_name = self.custom_name.clone();
+        }
+        if meta.damage == 0 {
+            meta.damage = self.damage;
+        }
+        if meta.repair_cost == 0 {
+            meta.repair_cost = self.repair_cost;
+        }
+        if meta.trim.is_none() {
+            meta.trim =
+                self.trim
+                    .as_ref()
+                    .map(|(pattern, material)| crate::minecraft_data::ArmorTrim {
+                        pattern: pattern.clone(),
+                        material: material.clone(),
+                    });
+        }
+        meta.unbreakable |= self.unbreakable;
+        meta
+    }
+}
+
+/// Encode des octets en hexadécimal minuscule (sans dépendance externe).
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Décode une chaîne hexadécimale (`None` si longueur impaire ou caractère
+/// invalide).
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+/// Format 1 de `block_entities.json`.
+#[derive(Serialize, Deserialize)]
+struct BlockEntitiesFile {
+    #[serde(default = "default_format_1")]
+    format: u32,
+    #[serde(default)]
+    block_entities: Vec<SavedBlockEntity>,
+}
+
+fn default_format_1() -> u32 {
+    1
+}
+
+/// Chemin du fichier des block entities d'un dossier de dimension.
+fn block_entities_path_at(base: &Path) -> PathBuf {
+    base.join("block_entities.json")
+}
+
+/// Lit les block entities d'un dossier de dimension : `block_entities.json`
+/// (format 1, ou tableau brut toléré). Fichier absent ou illisible → vide.
+fn load_block_entities_from(base: &Path) -> Vec<SavedBlockEntity> {
+    let Ok(txt) = std::fs::read_to_string(block_entities_path_at(base)) else {
+        return Vec::new();
+    };
+    if let Ok(file) = serde_json::from_str::<BlockEntitiesFile>(&txt) {
+        return file.block_entities;
+    }
+    serde_json::from_str::<Vec<SavedBlockEntity>>(&txt).unwrap_or_default()
+}
+
+fn write_block_entities_to(base: &Path, list: &[SavedBlockEntity]) {
+    let file = BlockEntitiesFile {
+        format: 1,
+        block_entities: list.to_vec(),
+    };
+    if let Ok(t) = serde_json::to_string(&file) {
+        if let Some(parent) = base.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::create_dir_all(base);
+        let _ = write_atomic(&block_entities_path_at(base), &t);
+    }
+}
+
+/// Lit les block entities d'une dimension (`block_entities.json`, format 1).
+pub fn load_block_entities_dim(dir: &str, dim: Dimension) -> Vec<SavedBlockEntity> {
+    load_block_entities_from(&dimension_path(dir, dim))
+}
+
+/// Écrit les block entities d'une dimension (`block_entities.json`, format 1).
+pub fn write_block_entities_dim(dir: &str, dim: Dimension, list: &[SavedBlockEntity]) {
+    write_block_entities_to(&dimension_path(dir, dim), list);
+}
+
+/// Lit les block entities de l'Overworld (racine du monde).
+pub fn load_block_entities(dir: &str) -> Vec<SavedBlockEntity> {
+    load_block_entities_in(&saves_root(), dir)
+}
+
+fn load_block_entities_in(root: &Path, dir: &str) -> Vec<SavedBlockEntity> {
+    load_block_entities_from(&root.join(dir))
+}
+
+/// Écrit les block entities de l'Overworld (`block_entities.json`, format 1).
+pub fn write_block_entities(dir: &str, list: &[SavedBlockEntity]) {
+    write_block_entities_in(&saves_root(), dir, list);
+}
+
+fn write_block_entities_in(root: &Path, dir: &str, list: &[SavedBlockEntity]) {
+    write_block_entities_to(&root.join(dir), list);
+}
+
+// ─────────────── Entités dynamiques (`entities.json`, format 1) ──────────────
+//
+// Format 1 : `{"format": 1, "mobs": [...], "items": [...], "boats": [...],
+// "minecarts": [...], "bosses": [...], "raids": {...}, "fishing": {...}}`.
+//
+// **Monde natif uniquement** : les mondes Java utilisent l'export Anvil
+// (`level.dat`/région) et ces sidecars ne sont jamais lus ni écrits pour eux.
+// Fichier absent/illisible → état vide (mondes d'avant cette fonctionnalité
+// toujours lisibles). Écriture atomique (`.json.tmp` → rename).
+//
+// Champs inconnus : chaque enregistrement porte un `extra` (`serde(flatten)`)
+// et l'écriture fusionne les clés inconnues de l'ancien fichier (niveau
+// supérieur et par enregistrement, identifié par `kind`/uuid) pour ne jamais
+// perdre un champ d'une version future.
+
+/// Un vecteur 3D sérialisé (`f32`).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub struct SavedVec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl SavedVec3 {
+    pub fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn from_vec(v: cgmath::Vector3<f32>) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+
+    pub fn to_vec(self) -> cgmath::Vector3<f32> {
+        cgmath::Vector3::new(self.x, self.y, self.z)
+    }
+}
+
+/// Variantes d'apparence d'un mob (toutes optionnelles).
+///
+/// Les valeurs sont les noms `Debug` stables des énumérations de
+/// `render::entity::variants` ; une valeur inconnue est ignorée au chargement
+/// (le rendu garde la texture de famille) au lieu de faire échouer le monde.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedMobVariants {
+    pub cat: Option<String>,
+    pub cat_collar: Option<String>,
+    pub horse_color: Option<String>,
+    pub horse_marking: Option<String>,
+    pub horse_armor: Option<String>,
+    pub sheep_color: Option<String>,
+    pub sheep_sheared: Option<bool>,
+    pub parrot: Option<String>,
+    pub villager_type: Option<String>,
+    pub villager_profession: Option<String>,
+    pub villager_level: Option<String>,
+    pub axolotl: Option<String>,
+    pub tropical_fish: Option<SavedTropicalFish>,
+    pub fox: Option<String>,
+    pub fox_sleeping: Option<bool>,
+    pub rabbit: Option<String>,
+    pub llama_color: Option<String>,
+    pub llama_decor: Option<String>,
+    pub llama_trader: Option<bool>,
+    pub wolf_collar: Option<String>,
+    pub mooshroom: Option<String>,
+    pub snow_golem_pumpkin: Option<bool>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Poisson tropical persisté (forme + motif + couleurs).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedTropicalFish {
+    pub shape: String,
+    pub pattern: String,
+    pub base_color: String,
+    pub pattern_color: String,
+}
+
+/// État villageois persisté (métier, niveau, XP, réservations POI).
+///
+/// Les `offers` ne sont pas écrites : elles sont **déterministes** à partir de
+/// `(profession, level, seed)` et sont régénérées par `trades_for` ; seuls les
+/// compteurs `uses` (utilisations déjà consommées) sont conservés.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedVillager {
+    pub profession: String,
+    pub level: u8,
+    pub xp: u32,
+    pub seed: u64,
+    pub uses: Vec<u32>,
+    pub home: Option<[i32; 3]>,
+    pub job_site: Option<[i32; 3]>,
+    pub meeting: Option<[i32; 3]>,
+    pub anchor: SavedVec3,
+    pub activity: String,
+    pub target: Option<SavedVec3>,
+    pub target_ticks: i32,
+    pub wander_pause: i32,
+    pub night: bool,
+    pub sleeping: bool,
+    pub biome: Option<String>,
+    pub villager_type: String,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Un mob persisté.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedMob {
+    pub kind: String,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub yaw: f32,
+    pub head_yaw: f32,
+    pub head_pitch: f32,
+    pub health: f32,
+    pub on_ground: bool,
+    pub baby: bool,
+    pub baby_age: i32,
+    pub age_ticks: i32,
+    pub size: i32,
+    pub rng: u32,
+    pub in_love: i32,
+    pub breed_cooldown: i32,
+    /// `Animal.loveCause` (UUID Java) et `AgeableMob.forcedAge`.
+    pub love_cause: Option<[i32; 4]>,
+    pub forced_age: i32,
+    /// `TamableAnimal` (loup/chat/perroquet) : `Tame`/`Owner`/`Sitting`.
+    pub tame: bool,
+    pub owner: Option<[i32; 4]>,
+    pub sitting: bool,
+    /// `Ocelot.Trusting`.
+    pub trusting: bool,
+    /// `AbstractHorse.Temper`.
+    pub horse_temper: i32,
+    pub java_uuid: Option<[i32; 4]>,
+    pub boss_id: Option<u32>,
+    pub raid: bool,
+    pub variants: SavedMobVariants,
+    pub villager: Option<SavedVillager>,
+    // ── Cheval (`AbstractHorse` / `AbstractChestedHorse`) ────────────────
+    /// Attributs de base du cheval (`Attributes.MOVEMENT_SPEED`,
+    /// `JUMP_STRENGTH`, `MAX_HEALTH`). `0.0` = ancien save, la valeur de
+    /// naissance est conservée.
+    pub horse_movement_speed: f32,
+    pub horse_jump_strength: f32,
+    pub horse_max_health: f32,
+    /// `Tame` (booléen, `AbstractHorse.java:806`).
+    pub horse_tamed: bool,
+    /// `Owner` (UUID Java en 4 `i32`, `AbstractHorse.java:807-808`).
+    pub horse_owner: Option<[i32; 4]>,
+    /// Slot 0 `SaddleItem` (`AbstractHorse.java:810-813`).
+    pub horse_saddle: Option<SavedVehicleStack>,
+    /// Slot 1 `ArmorItem` (`Horse.java:57-60`).
+    pub horse_armor_item: Option<SavedVehicleStack>,
+    /// `ChestedHorse` (`AbstractChestedHorse.java:74`).
+    pub horse_chest: bool,
+    /// `Items` : 15 slots de stockage (slots Java 2..16), index 0..14.
+    pub horse_storage: Vec<SavedVehicleStack>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Une entité item persistée (pile + métadonnées complètes).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedItemEntity {
+    pub item_id: u16,
+    pub block_id: u16,
+    pub count: u32,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub on_ground: bool,
+    pub age: i32,
+    pub pickup_delay: i32,
+    pub bob_offs: f32,
+    pub yaw: f32,
+    pub java_uuid: Option<[i32; 4]>,
+    pub meta: Option<SavedItemMeta>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Pile d'inventaire de véhicule persistée (durabilité incluse).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedVehicleStack {
+    pub id: u16,
+    pub count: u8,
+    pub item: bool,
+    pub damage: u16,
+}
+
+/// Pile d'équipement d'un armor stand persisté (sans NBT Java).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedStandItem {
+    pub id: u16,
+    pub count: u8,
+    pub item: bool,
+    pub damage: u16,
+}
+
+/// Armor stand persisté (`entities.json` natif).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedArmorStand {
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    pub no_gravity: bool,
+    pub health: f32,
+    pub invisible: bool,
+    pub small: bool,
+    pub show_arms: bool,
+    pub no_base_plate: bool,
+    pub marker: bool,
+    pub disabled_slots: i32,
+    /// `[Head, Body, LeftArm, RightArm, LeftLeg, RightLeg]` (degrés).
+    pub poses: [[f32; 3]; 6],
+    /// `ArmorItems` : pieds, jambes, torse, tête.
+    pub armor: [SavedStandItem; 4],
+    /// `HandItems` : main, secondaire.
+    pub hands: [SavedStandItem; 2],
+    pub uuid: Option<[i32; 4]>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Cadre d'objet ou tableau persisté (`entities.json` natif).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedDecoration {
+    /// `item_frame`, `glow_item_frame` ou `painting`.
+    pub kind: String,
+    /// `BlockPos` ancre (Y moteur).
+    pub tile: [i32; 3],
+    /// `Direction.get3DDataValue()`.
+    pub direction: i8,
+    pub rotation: u8,
+    pub item_id: u16,
+    pub item: bool,
+    pub item_count: u8,
+    /// Métadonnées de l'item exposé (`Item.tag` du cadre) : enchantements,
+    /// `Damage`, nom, champs inconnus via `SavedItemMeta::nbt`. Absent = cadre
+    /// vide ou item sans métadonnée (ou ancienne sauvegarde).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_meta: Option<SavedItemMeta>,
+    pub variant: String,
+    pub uuid: Option<[i32; 4]>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Bateau persisté (sièges, variante coffre, état de flottaison).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedBoat {
+    pub kind: String,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub yaw: f32,
+    pub passengers: [Option<u32>; 2],
+    pub chest: bool,
+    /// `ChestBoat` : 27 slots (vide pour un bateau ordinaire).
+    pub inventory: Vec<SavedVehicleStack>,
+    pub water_ticks: u32,
+    pub water_surface: Option<f32>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Wagonnet persisté (siège, inventaire, mèche TNT).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedMinecart {
+    pub kind: String,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub on_rail: bool,
+    pub passengers: [Option<u32>; 1],
+    pub inventory: Vec<SavedVehicleStack>,
+    pub detector_powered: bool,
+    pub activator_powered: bool,
+    pub fuse: Option<u8>,
+    /// `AbstractMinecartContainer.lootTable` (nom court `chests/…`).
+    pub loot_table: Option<String>,
+    /// `AbstractMinecartContainer.lootTableSeed` (`0` = aléatoire).
+    pub loot_table_seed: i64,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Partie de pêche active (aucune écriture si `fishing` est `null`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedFishing {
+    pub cast: bool,
+    pub wait_ticks: u32,
+    pub bite_ticks: u32,
+    /// Fenêtre de touche restante (`FishingHook.nibble`, `20..=40`).
+    pub nibble_ticks: u32,
+    /// Niveau de Lure utilisé pour l'attente en cours.
+    pub wait_lure: u8,
+    pub bobber_pos: SavedVec3,
+    pub lure: u8,
+    pub luck: u8,
+    pub in_open_water: bool,
+    pub rod_damage: u16,
+    pub rod_max_damage: u16,
+    pub rod_broken: bool,
+    pub rng: u32,
+    pub last_category: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Un illager de raid encore vivant.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedRaidSpawn {
+    pub kind: String,
+    pub pos: [i32; 3],
+    pub wave: u32,
+    /// `RaidSpawn.captain` (`Raid.setLeader`), absent des anciennes sauvegardes.
+    pub captain: bool,
+}
+
+/// Un raid persisté.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedRaid {
+    pub center: [i32; 3],
+    pub bad_omen_level: u8,
+    pub wave: u32,
+    pub ticks: u32,
+    pub status: String,
+    pub heroes: Vec<u64>,
+    pub spawned: Vec<SavedRaidSpawn>,
+    pub seed: u64,
+    pub started: bool,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Bad Omen / Héros du village / raids.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedRaidState {
+    pub bad_omen: u8,
+    pub hero: Option<SavedHero>,
+    pub raids: Vec<SavedRaid>,
+    pub raid_seed: u64,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Effet Héros du village persisté.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedHero {
+    pub level: u8,
+    pub remaining_ticks: u32,
+}
+
+/// Boss runtime persisté (phase et PV).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedBoss {
+    pub id: u32,
+    pub kind: String,
+    pub health: f32,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub phase: String,
+    pub phase_ticks: i32,
+    pub seed: u32,
+    pub last_phase: String,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Cristal de l'End persisté (état du combat du dragon).
+///
+/// `uuid` : UUID Java de l'entité `minecraft:end_crystal` d'origine (import
+/// Java uniquement ; absent des sauvegardes natives et des cristaux
+/// reconstruits depuis les piliers).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedDragonCrystal {
+    pub position: SavedVec3,
+    pub alive: bool,
+    pub beam_target: Option<[i32; 3]>,
+    pub show_bottom: bool,
+    pub time: i32,
+    pub invulnerable: bool,
+    pub removed: bool,
+    #[serde(default)]
+    pub uuid: Option<[i32; 4]>,
+}
+
+/// Pilier de l'End persisté (`SpikeFeature.EndSpike`).
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedFightSpike {
+    pub center_x: i32,
+    pub center_z: i32,
+    pub height: i32,
+    pub radius: i32,
+    pub guarded: bool,
+}
+
+/// Combat du dragon de l'End persisté (`EndDragonFight.Data` + état de
+/// `DragonRespawnAnimation`).
+///
+/// Équivalent natif du compound `Data.DragonFight` de `level.dat`
+/// (`DragonKilled`, `PreviouslyKilled`, `DragonUUID`, `Gateways`,
+/// `ExitPortalLocation`) ; les cristaux, piliers et l'étape de respawn sont des
+/// compléments propres au moteur pour reconstruire exactement l'arène.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedDragonFight {
+    /// `EndDragonFight.origin` (toujours `(0, 0, 0)` pour l'île centrale).
+    pub origin: [i32; 3],
+    /// `ExitPortalLocation` (`Option` tant que le podium n'est pas localisé).
+    pub exit_portal_location: Option<[i32; 3]>,
+    pub dragon_killed: bool,
+    pub previously_killed: bool,
+    pub needs_state_scanning: bool,
+    /// `DragonUUID` (UUID Java en quatre entiers).
+    pub dragon_uuid: Option<[i32; 4]>,
+    /// Indices de passerelles **restants** (`Gateways` Vanilla).
+    pub gateways: Vec<i32>,
+    pub crystals: Vec<SavedDragonCrystal>,
+    pub spikes: Vec<SavedFightSpike>,
+    /// `DragonRespawnAnimation.name()` en cours (`None` hors séquence).
+    pub respawn_stage: Option<String>,
+    pub respawn_time: i32,
+    pub respawn_crystals: Vec<usize>,
+    /// Graine du niveau (utilisée pour reconstruire passerelles/piliers d'un
+    /// monde Java, dont `DragonFight` ne stocke pas ces données).
+    pub seed: i64,
+}
+
+impl SavedDragonFight {
+    /// Capture l'état pur du combat (les blocs — podium, œuf, passerelles —
+    /// restent dans `states.json`).
+    pub fn from_fight(fight: &crate::entity::boss::DragonFight) -> Self {
+        Self {
+            origin: fight.origin,
+            exit_portal_location: fight.portal_location,
+            dragon_killed: fight.dragon_killed,
+            previously_killed: fight.previously_killed,
+            needs_state_scanning: fight.needs_state_scanning,
+            dragon_uuid: fight.dragon_uuid,
+            gateways: fight.gateways.clone(),
+            crystals: fight
+                .crystals
+                .iter()
+                .map(|crystal| SavedDragonCrystal {
+                    position: SavedVec3::from_vec(crystal.position),
+                    alive: crystal.alive,
+                    beam_target: crystal.beam_target,
+                    show_bottom: crystal.show_bottom,
+                    time: crystal.time,
+                    invulnerable: crystal.invulnerable,
+                    removed: crystal.removed,
+                    uuid: None,
+                })
+                .collect(),
+            spikes: fight
+                .spikes
+                .iter()
+                .map(|spike| SavedFightSpike {
+                    center_x: spike.center_x,
+                    center_z: spike.center_z,
+                    height: spike.height,
+                    radius: spike.radius,
+                    guarded: spike.guarded,
+                })
+                .collect(),
+            respawn_stage: fight.respawn_stage.map(|stage| stage.name().to_string()),
+            respawn_time: fight.respawn_time,
+            respawn_crystals: fight.respawn_crystals.clone(),
+            seed: fight.seed,
+        }
+    }
+
+    /// Reconstruit le combat pur relu de `entities.json`/`level.dat`.
+    pub fn to_fight(&self) -> crate::entity::boss::DragonFight {
+        use crate::entity::boss::{
+            DragonFight, DragonRespawnAnimation, EndCrystal, FightSpike,
+        };
+        let crystal = |saved: &SavedDragonCrystal| EndCrystal {
+            position: saved.position.to_vec(),
+            alive: saved.alive,
+            beam_target: saved.beam_target,
+            show_bottom: saved.show_bottom,
+            time: saved.time,
+            invulnerable: saved.invulnerable,
+            removed: saved.removed,
+        };
+        let crystals: Vec<EndCrystal> = self.crystals.iter().map(crystal).collect();
+        let spikes: Vec<FightSpike> = self
+            .spikes
+            .iter()
+            .map(|spike| {
+                FightSpike::new(
+                    spike.center_x,
+                    spike.center_z,
+                    spike.height,
+                    spike.radius,
+                    spike.guarded,
+                )
+            })
+            .collect();
+        let crystals_alive = crystals.iter().filter(|crystal| crystal.alive).count() as i32;
+        DragonFight {
+            origin: self.origin,
+            portal_location: self.exit_portal_location,
+            crystals,
+            spikes,
+            gateways: self.gateways.clone(),
+            previously_killed: self.previously_killed,
+            dragon_killed: self.dragon_killed,
+            respawn_stage: self
+                .respawn_stage
+                .as_deref()
+                .and_then(DragonRespawnAnimation::from_name),
+            respawn_time: self.respawn_time,
+            respawn_crystals: self.respawn_crystals.clone(),
+            needs_state_scanning: self.needs_state_scanning,
+            dragon_uuid: self.dragon_uuid,
+            crystals_alive,
+            ticks_since_crystal_scan: 0,
+            ticks_since_dragon_seen: 0,
+            seed: self.seed,
+        }
+    }
+}
+
+/// État dynamique complet d'une dimension native (`entities.json`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct SavedEntities {
+    pub mobs: Vec<SavedMob>,
+    pub items: Vec<SavedItemEntity>,
+    pub decorations: Vec<SavedDecoration>,
+    pub armor_stands: Vec<SavedArmorStand>,
+    pub boats: Vec<SavedBoat>,
+    pub minecarts: Vec<SavedMinecart>,
+    pub bosses: Vec<SavedBoss>,
+    pub next_boss_id: u32,
+    pub raids: SavedRaidState,
+    pub fishing: Option<SavedFishing>,
+    pub fishing_xp: u32,
+    /// Combat du dragon de l'End (`None` hors de l'End).
+    pub dragon_fight: Option<SavedDragonFight>,
+}
+
+/// Format 1 de `entities.json`.
+#[derive(Serialize, Deserialize)]
+struct EntitiesFile {
+    #[serde(default = "default_format_1")]
+    format: u32,
+    #[serde(flatten)]
+    data: SavedEntities,
+}
+
+fn entities_path_at(base: &Path) -> PathBuf {
+    base.join("entities.json")
+}
+
+fn read_json_value(path: &Path) -> Option<serde_json::Value> {
+    let txt = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&txt).ok()
+}
+
+/// Fusionne les clés **inconnues** de l'ancien fichier dans le nouveau document.
+///
+/// Niveau supérieur : toute clé absente du nouveau document est recopiée.
+/// Tableaux (`mobs`, `items`, …) : pour chaque nouvel enregistrement, un ancien
+/// enregistrement est retrouvé par ses champs d'identité (`kind`, `java_uuid`,
+/// `id`, `center`), sinon par index quand le `kind` coïncide ; ses clés
+/// inconnues sont recopiées. Le fichier reste ainsi lisible par une version
+/// plus récente sans perdre ses champs.
+fn merge_unknown_fields(
+    old: &serde_json::Value,
+    new: &mut serde_json::Value,
+    arrays: &[(&str, &[&str])],
+) {
+    let (Some(old_obj), Some(new_obj)) = (old.as_object(), new.as_object_mut()) else {
+        return;
+    };
+    for (key, value) in old_obj {
+        if !new_obj.contains_key(key) {
+            new_obj.insert(key.clone(), value.clone());
+        }
+    }
+    for (key, identity) in arrays {
+        let (Some(old_arr), Some(new_arr)) = (
+            old_obj.get(*key).and_then(|v| v.as_array()),
+            new_obj.get_mut(*key).and_then(|v| v.as_array_mut()),
+        ) else {
+            continue;
+        };
+        let mut used = vec![false; old_arr.len()];
+        for (index, new_rec) in new_arr.iter_mut().enumerate() {
+            let Some(new_obj_rec) = new_rec.as_object_mut() else {
+                continue;
+            };
+            // 1) même identité (premier candidat libre).
+            let mut candidate = None;
+            for (i, old_rec) in old_arr.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let Some(old_obj_rec) = old_rec.as_object() else {
+                    continue;
+                };
+                if identity
+                    .iter()
+                    .all(|field| old_obj_rec.get(*field) == new_obj_rec.get(*field))
+                {
+                    candidate = Some(i);
+                    break;
+                }
+            }
+            // 2) repli par index si le `kind` (1er champ d'identité) coïncide.
+            if candidate.is_none() {
+                if let Some(old_rec) =
+                    old_arr
+                        .get(index)
+                        .and_then(|v| v.as_object())
+                        .filter(|old_rec| {
+                            identity
+                                .first()
+                                .is_none_or(|field| old_rec.get(*field) == new_obj_rec.get(*field))
+                        })
+                {
+                    let _ = old_rec;
+                    candidate = Some(index);
+                }
+            }
+            let Some(i) = candidate else { continue };
+            used[i] = true;
+            let Some(old_obj_rec) = old_arr[i].as_object() else {
+                continue;
+            };
+            for (field, value) in old_obj_rec {
+                if !new_obj_rec.contains_key(field) {
+                    new_obj_rec.insert(field.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Lit `entities.json` d'un dossier de dimension (absent/illisible → vide).
+fn load_entities_from(base: &Path) -> SavedEntities {
+    let Some(value) = read_json_value(&entities_path_at(base)) else {
+        return SavedEntities::default();
+    };
+    serde_json::from_value::<EntitiesFile>(value)
+        .map(|file| file.data)
+        .unwrap_or_default()
+}
+
+fn write_entities_to(base: &Path, data: &SavedEntities) {
+    let path = entities_path_at(base);
+    let file = EntitiesFile {
+        format: 1,
+        data: data.clone(),
+    };
+    let Ok(mut value) = serde_json::to_value(&file) else {
+        return;
+    };
+    if let Some(old) = read_json_value(&path) {
+        merge_unknown_fields(
+            &old,
+            &mut value,
+            &[
+                ("mobs", &["kind", "java_uuid"]),
+                ("items", &["java_uuid"]),
+                ("boats", &["kind"]),
+                ("minecarts", &["kind"]),
+                ("bosses", &["id"]),
+            ],
+        );
+    }
+    if let Ok(text) = serde_json::to_string(&value) {
+        if let Some(parent) = base.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::create_dir_all(base);
+        let _ = write_atomic(&path, &text);
+    }
+}
+
+/// Lit les entités dynamiques d'une dimension native (`entities.json`).
+pub fn load_entities_dim(dir: &str, dim: Dimension) -> SavedEntities {
+    load_entities_from(&dimension_path(dir, dim))
+}
+
+/// Écrit les entités dynamiques d'une dimension native (`entities.json`).
+pub fn write_entities_dim(dir: &str, dim: Dimension, data: &SavedEntities) {
+    write_entities_to(&dimension_path(dir, dim), data);
+}
+
+/// Lit les entités dynamiques de l'Overworld (`entities.json`).
+pub fn load_entities(dir: &str) -> SavedEntities {
+    load_entities_from(&saves_root().join(dir))
+}
+
+/// Écrit les entités dynamiques de l'Overworld (`entities.json`).
+pub fn write_entities(dir: &str, data: &SavedEntities) {
+    write_entities_to(&saves_root().join(dir), data);
+}
+
+// ─────────────────────────── POI (`poi.json`, format 1) ─────────────────────
+
+/// Un point d'intérêt persisté (état des tickets inclus).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedPoi {
+    pub pos: [i32; 3],
+    pub kind: String,
+    pub free_tickets: u8,
+    pub max_tickets: u8,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Format 1 de `poi.json`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedPoiFile {
+    pub pois: Vec<SavedPoi>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PoiDiskFile {
+    #[serde(default = "default_format_1")]
+    format: u32,
+    #[serde(flatten)]
+    data: SavedPoiFile,
+}
+
+fn poi_path_at(base: &Path) -> PathBuf {
+    base.join("poi.json")
+}
+
+fn load_pois_from(base: &Path) -> Vec<SavedPoi> {
+    let Some(value) = read_json_value(&poi_path_at(base)) else {
+        return Vec::new();
+    };
+    serde_json::from_value::<PoiDiskFile>(value)
+        .map(|file| file.data.pois)
+        .unwrap_or_default()
+}
+
+fn write_pois_to(base: &Path, pois: &[SavedPoi]) {
+    let path = poi_path_at(base);
+    let file = PoiDiskFile {
+        format: 1,
+        data: SavedPoiFile {
+            pois: pois.to_vec(),
+        },
+    };
+    let Ok(mut value) = serde_json::to_value(&file) else {
+        return;
+    };
+    if let Some(old) = read_json_value(&path) {
+        merge_unknown_fields(&old, &mut value, &[("pois", &["pos", "kind"])]);
+    }
+    if let Ok(text) = serde_json::to_string(&value) {
+        if let Some(parent) = base.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::create_dir_all(base);
+        let _ = write_atomic(&path, &text);
+    }
+}
+
+/// Lit les POI d'une dimension native (`poi.json`).
+pub fn load_pois_dim(dir: &str, dim: Dimension) -> Vec<SavedPoi> {
+    load_pois_from(&dimension_path(dir, dim))
+}
+
+/// Écrit les POI d'une dimension native (`poi.json`).
+pub fn write_pois_dim(dir: &str, dim: Dimension, pois: &[SavedPoi]) {
+    write_pois_to(&dimension_path(dir, dim), pois);
+}
+
+/// Lit les POI de l'Overworld (`poi.json`).
+pub fn load_pois(dir: &str) -> Vec<SavedPoi> {
+    load_pois_from(&saves_root().join(dir))
+}
+
+/// Écrit les POI de l'Overworld (`poi.json`).
+pub fn write_pois(dir: &str, pois: &[SavedPoi]) {
+    write_pois_to(&saves_root().join(dir), pois);
+}
+
+// ─────────── Conversions runtime ↔ formes persistées ─────────────────────────
+
+fn debug_name<T: std::fmt::Debug>(value: T) -> String {
+    format!("{value:?}")
+}
+
+fn debug_from_all<T: Copy + PartialEq + std::fmt::Debug>(all: &[T], name: &str) -> Option<T> {
+    all.iter()
+        .copied()
+        .find(|candidate| debug_name(*candidate) == name)
+}
+
+fn sheep_color_name(c: crate::render::entity::variants::SheepColor) -> String {
+    debug_name(c)
+}
+
+fn sheep_color_from(name: &str) -> Option<crate::render::entity::variants::SheepColor> {
+    use crate::render::entity::variants::SheepColor;
+    debug_from_all(&SheepColor::ALL, name)
+}
+
+impl SavedMobVariants {
+    /// Extrait les variantes d'un mob.
+    pub fn from_variants(v: &crate::entity::mob::MobVariantData) -> Self {
+        use crate::render::entity::variants as rv;
+        Self {
+            cat: v.cat.map(debug_name),
+            cat_collar: v.cat_collar.map(sheep_color_name),
+            horse_color: v.horse_color.map(debug_name),
+            horse_marking: v.horse_marking.map(debug_name),
+            horse_armor: v.horse_armor.map(debug_name),
+            sheep_color: v.sheep_color.map(sheep_color_name),
+            sheep_sheared: v.sheep_sheared,
+            parrot: v.parrot.map(debug_name),
+            villager_type: v.villager_type.map(debug_name),
+            villager_profession: v.villager_profession.map(debug_name),
+            villager_level: v.villager_level.map(debug_name),
+            axolotl: v.axolotl.map(debug_name),
+            tropical_fish: v.tropical_fish.map(|fish| SavedTropicalFish {
+                shape: debug_name(fish.shape),
+                pattern: debug_name(fish.pattern),
+                base_color: sheep_color_name(fish.base_color),
+                pattern_color: sheep_color_name(fish.pattern_color),
+            }),
+            fox: v.fox.map(debug_name),
+            fox_sleeping: v.fox_sleeping,
+            rabbit: v.rabbit.map(debug_name),
+            llama_color: v.llama_color.map(debug_name),
+            llama_decor: v.llama_decor.map(debug_name),
+            llama_trader: v.llama_trader,
+            wolf_collar: v.wolf_collar.map(sheep_color_name),
+            mooshroom: v.mooshroom.map(|m| m.name().to_string()),
+            snow_golem_pumpkin: v.snow_golem_pumpkin,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit les variantes (valeurs inconnues ignorées).
+    pub fn to_variants(&self) -> crate::entity::mob::MobVariantData {
+        use crate::entity::mob::MooshroomVariant;
+        use crate::render::entity::variants as rv;
+        let mut out = crate::entity::mob::MobVariantData::default();
+        out.cat = self
+            .cat
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::CatVariant::ALL, s));
+        out.cat_collar = self.cat_collar.as_deref().and_then(sheep_color_from);
+        out.horse_color = self
+            .horse_color
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::HorseColor::ALL, s));
+        out.horse_marking = self
+            .horse_marking
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::HorseMarking::ALL, s));
+        out.horse_armor = self
+            .horse_armor
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::HorseArmor::ALL, s));
+        out.sheep_color = self.sheep_color.as_deref().and_then(sheep_color_from);
+        out.sheep_sheared = self.sheep_sheared;
+        out.parrot = self
+            .parrot
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::ParrotVariant::ALL, s));
+        out.villager_type = self
+            .villager_type
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::VillagerType::ALL, s));
+        out.villager_profession = self
+            .villager_profession
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::VillagerProfession::ALL, s));
+        out.villager_level = self
+            .villager_level
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::VillagerLevel::ALL, s));
+        out.axolotl = self
+            .axolotl
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::AxolotlVariant::ALL, s));
+        out.tropical_fish = self.tropical_fish.as_ref().and_then(|fish| {
+            let shape = match fish.shape.as_str() {
+                "Small" => rv::TropicalFishShape::Small,
+                "Large" => rv::TropicalFishShape::Large,
+                _ => return None,
+            };
+            let pattern = debug_from_all(&rv::TropicalFishPattern::ALL, &fish.pattern)?;
+            let base_color = sheep_color_from(&fish.base_color)?;
+            let pattern_color = sheep_color_from(&fish.pattern_color)?;
+            Some(rv::TropicalFishVariant {
+                shape,
+                pattern,
+                base_color,
+                pattern_color,
+            })
+        });
+        out.fox = match self.fox.as_deref() {
+            Some("Red") => Some(rv::FoxVariant::Red),
+            Some("Snow") => Some(rv::FoxVariant::Snow),
+            _ => None,
+        };
+        out.fox_sleeping = self.fox_sleeping;
+        out.rabbit = self
+            .rabbit
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::RabbitVariant::ALL, s));
+        out.llama_color = self
+            .llama_color
+            .as_deref()
+            .and_then(|s| debug_from_all(&rv::LlamaColor::ALL, s));
+        out.llama_decor = self.llama_decor.as_deref().and_then(|name| {
+            if name == "None" {
+                Some(rv::LlamaDecor::None)
+            } else if name == "Trader" {
+                Some(rv::LlamaDecor::Trader)
+            } else if let Some(color) = name
+                .strip_prefix("Carpet(")
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
+                sheep_color_from(color).map(rv::LlamaDecor::Carpet)
+            } else {
+                None
+            }
+        });
+        out.llama_trader = self.llama_trader;
+        out.wolf_collar = self.wolf_collar.as_deref().and_then(sheep_color_from);
+        out.mooshroom = self.mooshroom.as_deref().map(MooshroomVariant::from_name);
+        out.snow_golem_pumpkin = self.snow_golem_pumpkin;
+        out
+    }
+}
+
+fn pos_to_array(pos: crate::world::gen::feature::Pos) -> [i32; 3] {
+    [pos.x, pos.y, pos.z]
+}
+
+fn pos_from_array(pos: [i32; 3]) -> crate::world::gen::feature::Pos {
+    crate::world::gen::feature::Pos::new(pos[0], pos[1], pos[2])
+}
+
+impl SavedVillager {
+    /// Capture l'état complet d'un villageois.
+    pub fn from_state(state: &crate::entity::villager::VillagerState) -> Self {
+        let activity = match state.activity {
+            crate::entity::villager::VillagerActivity::Idle => "idle",
+            crate::entity::villager::VillagerActivity::Wander => "wander",
+            crate::entity::villager::VillagerActivity::GoToBed => "go_to_bed",
+            crate::entity::villager::VillagerActivity::GoToWork => "go_to_work",
+            crate::entity::villager::VillagerActivity::Restock => "restock",
+            crate::entity::villager::VillagerActivity::Panic => "panic",
+            crate::entity::villager::VillagerActivity::Trade => "trade",
+        };
+        Self {
+            profession: state.data.profession.id().to_string(),
+            level: state.data.level,
+            xp: state.data.xp,
+            seed: state.seed,
+            uses: state.uses.clone(),
+            home: state.home.map(pos_to_array),
+            job_site: state.job_site.map(pos_to_array),
+            meeting: state.meeting.map(pos_to_array),
+            anchor: SavedVec3::from_vec(state.anchor),
+            activity: activity.to_string(),
+            target: state.target.map(SavedVec3::from_vec),
+            target_ticks: state.target_ticks,
+            wander_pause: state.wander_pause,
+            night: state.night,
+            sleeping: state.sleeping,
+            biome: state.biome.clone(),
+            villager_type: state.villager_type.clone(),
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit l'état (`None` si la profession est inconnue).
+    pub fn to_state(&self) -> Option<crate::entity::villager::VillagerState> {
+        use crate::entity::villager::VillagerActivity;
+        let profession = crate::minecraft_data::Profession::from_id(&self.profession)?;
+        let mut state = crate::entity::villager::VillagerState::new(profession, self.seed);
+        state.data.level = self
+            .level
+            .clamp(1, crate::minecraft_data::MAX_VILLAGER_LEVEL);
+        state.data.xp = self.xp;
+        // Offres déterministes : régénérées (jamais sérialisées).
+        state.offers = crate::minecraft_data::trades_for(profession, state.data.level, self.seed);
+        state.uses = vec![0; state.offers.len()];
+        for (slot, used) in state.uses.iter_mut().zip(self.uses.iter()) {
+            *slot = *used;
+        }
+        state.home = self.home.map(pos_from_array);
+        state.job_site = self.job_site.map(pos_from_array);
+        state.meeting = self.meeting.map(pos_from_array);
+        state.anchor = self.anchor.to_vec();
+        state.activity = match self.activity.as_str() {
+            "wander" => VillagerActivity::Wander,
+            "go_to_bed" => VillagerActivity::GoToBed,
+            "go_to_work" => VillagerActivity::GoToWork,
+            "restock" => VillagerActivity::Restock,
+            "panic" => VillagerActivity::Panic,
+            "trade" => VillagerActivity::Trade,
+            _ => VillagerActivity::Idle,
+        };
+        state.target = self.target.map(SavedVec3::to_vec);
+        state.target_ticks = self.target_ticks;
+        state.wander_pause = self.wander_pause;
+        state.night = self.night;
+        state.sleeping = self.sleeping;
+        state.biome = self.biome.clone();
+        state.villager_type = self.villager_type.clone();
+        Some(state)
+    }
+}
+
+/// Pile d'un item Vanilla par nom (`saddle`, `iron_horse_armor`…).
+fn horse_item_stack(name: &str) -> Option<SavedVehicleStack> {
+    let id = crate::minecraft_data::item_id_by_name(name)?;
+    Some(SavedVehicleStack {
+        id: u16::try_from(id).ok()?,
+        count: 1,
+        item: true,
+        damage: 0,
+    })
+}
+
+/// Nom Vanilla d'une pile persistée (item ou bloc).
+fn horse_item_name(stack: SavedVehicleStack) -> &'static str {
+    if stack.item {
+        crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("")
+    } else {
+        crate::minecraft_data::block_name(stack.id)
+    }
+}
+
+/// Nom d'item de l'armure de cheval (`Horse.getArmor`).
+fn horse_armor_item_name(armor: crate::render::entity::variants::HorseArmor) -> &'static str {
+    use crate::render::entity::variants::HorseArmor;
+    match armor {
+        HorseArmor::Leather => "leather_horse_armor",
+        HorseArmor::Iron => "iron_horse_armor",
+        HorseArmor::Gold => "golden_horse_armor",
+        HorseArmor::Diamond => "diamond_horse_armor",
+    }
+}
+
+/// `Horse.isArmor(ItemStack)` : seules les quatre armures de cheval.
+fn horse_armor_from_item_name(
+    name: &str,
+) -> Option<crate::render::entity::variants::HorseArmor> {
+    use crate::render::entity::variants::HorseArmor;
+    match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "leather_horse_armor" => Some(HorseArmor::Leather),
+        "iron_horse_armor" => Some(HorseArmor::Iron),
+        "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
+        "diamond_horse_armor" => Some(HorseArmor::Diamond),
+        _ => None,
+    }
+}
+
+impl SavedMob {
+    /// Capture un mob vivant.
+    pub fn from_mob(mob: &crate::entity::mob::Mob) -> Self {
+        Self {
+            kind: mob.kind.info().name.to_string(),
+            position: SavedVec3::from_vec(mob.position),
+            velocity: SavedVec3::from_vec(mob.velocity),
+            yaw: mob.yaw,
+            head_yaw: mob.head_yaw,
+            head_pitch: mob.head_pitch,
+            health: mob.health,
+            on_ground: mob.on_ground,
+            baby: mob.baby,
+            baby_age: mob.baby_age,
+            age_ticks: mob.age_ticks,
+            size: mob.size,
+            rng: mob.rng,
+            in_love: mob.in_love,
+            breed_cooldown: mob.breed_cooldown,
+            love_cause: mob.love_cause,
+            forced_age: mob.forced_age,
+            tame: mob.tame,
+            owner: mob.owner,
+            sitting: mob.sitting,
+            trusting: mob.trusting,
+            horse_temper: mob.horse_temper,
+            java_uuid: mob.java_uuid,
+            boss_id: mob.boss_id,
+            raid: mob.raid,
+            variants: SavedMobVariants::from_variants(&mob.variants),
+            villager: mob.villager.as_ref().map(SavedVillager::from_state),
+            horse_movement_speed: mob.horse_movement_speed,
+            horse_jump_strength: mob.horse_jump_strength,
+            horse_max_health: mob.horse_max_health,
+            horse_tamed: mob.horse_tamed,
+            horse_owner: mob.horse_owner,
+            horse_saddle: mob
+                .horse_saddled
+                .then(|| horse_item_stack("saddle"))
+                .flatten(),
+            horse_armor_item: mob
+                .variants
+                .horse_armor
+                .and_then(|a| horse_item_stack(horse_armor_item_name(a))),
+            horse_chest: mob.horse_chest,
+            horse_storage: mob
+                .horse_storage
+                .iter()
+                .copied()
+                .map(SavedVehicleStack::from_stack)
+                .collect(),
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit le mob (`None` si le `kind` est inconnu du registre).
+    pub fn to_mob(&self, rng: &mut u32) -> Option<crate::entity::mob::Mob> {
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        let kind = MobKind::from_name(&self.kind)?;
+        let mut mob = Mob::new(kind, self.position.to_vec(), rng);
+        mob.velocity = self.velocity.to_vec();
+        mob.yaw = self.yaw;
+        mob.head_yaw = self.head_yaw;
+        mob.head_pitch = self.head_pitch;
+        // Nouvelle entité chargée : aucun balayage d'interpolation.
+        mob.prev_position = mob.position;
+        mob.prev_yaw = mob.yaw;
+        mob.prev_head_yaw = mob.head_yaw;
+        mob.prev_head_pitch = mob.head_pitch;
+        mob.health = self.health.max(0.0);
+        mob.on_ground = self.on_ground;
+        mob.baby = self.baby;
+        mob.baby_age = self.baby_age;
+        mob.age_ticks = self.age_ticks;
+        mob.size = self.size.max(1);
+        mob.rng = if self.rng == 0 { mob.rng } else { self.rng };
+        mob.in_love = self.in_love;
+        mob.breed_cooldown = self.breed_cooldown;
+        mob.love_cause = self.love_cause;
+        mob.forced_age = self.forced_age;
+        mob.tame = self.tame;
+        mob.owner = self.owner;
+        mob.sitting = self.sitting;
+        mob.trusting = self.trusting;
+        mob.horse_temper = self.horse_temper;
+        mob.java_uuid = self.java_uuid;
+        mob.boss_id = self.boss_id;
+        mob.raid = self.raid;
+        mob.variants = self.variants.to_variants();
+        mob.villager = self.villager.as_ref().and_then(SavedVillager::to_state);
+        if self.horse_max_health > 0.0 {
+            mob.horse_max_health = self.horse_max_health;
+        }
+        if self.horse_movement_speed > 0.0 {
+            mob.horse_movement_speed = self.horse_movement_speed;
+        }
+        if self.horse_jump_strength > 0.0 {
+            mob.horse_jump_strength = self.horse_jump_strength;
+        }
+        mob.horse_tamed = self.horse_tamed;
+        mob.horse_owner = self.horse_owner;
+        mob.horse_saddled = self.horse_saddle.is_some();
+        if let Some(armor) = self
+            .horse_armor_item
+            .and_then(|stack| horse_armor_from_item_name(horse_item_name(stack)))
+        {
+            mob.variants.horse_armor = Some(armor);
+        }
+        mob.horse_chest = self.horse_chest;
+        if crate::entity::mob::is_horse_like(kind) && !self.horse_storage.is_empty() {
+            let n = crate::world::vehicle::HORSE_STORAGE_SLOTS;
+            mob.horse_storage = vec![crate::inventory::ItemStack::EMPTY; n];
+            for (dst, src) in mob.horse_storage.iter_mut().zip(self.horse_storage.iter()) {
+                *dst = src.to_stack();
+            }
+        }
+        // Borne les PV sur la santé max effective (loup apprivoisé = 20,
+        // attributs de cheval restaurés, Health Boost éventuel).
+        mob.health = mob.health.min(mob.max_health());
+        Some(mob)
+    }
+}
+
+impl SavedItemEntity {
+    /// Capture une entité item (pile + `ItemMeta`, jamais perdue).
+    pub fn from_item(item: &crate::entity::ItemEntity) -> Self {
+        Self {
+            item_id: item.item_id,
+            block_id: item.block_id,
+            count: item.count,
+            position: SavedVec3::from_vec(item.position),
+            velocity: SavedVec3::from_vec(item.velocity),
+            on_ground: item.on_ground,
+            age: item.age,
+            pickup_delay: item.pickup_delay,
+            bob_offs: item.bob_offs,
+            yaw: item.yaw,
+            java_uuid: item.java_uuid,
+            meta: item.meta.as_ref().map(SavedItemMeta::from_meta),
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit l'entité item.
+    pub fn to_item(&self, rng: &mut u32) -> crate::entity::ItemEntity {
+        let mut item = crate::entity::ItemEntity::spawn_item(
+            self.item_id,
+            self.block_id,
+            self.count,
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+            rng,
+        );
+        item.position = self.position.to_vec();
+        item.prev_position = self.position.to_vec();
+        item.velocity = self.velocity.to_vec();
+        item.on_ground = self.on_ground;
+        item.age = self.age;
+        item.pickup_delay = self.pickup_delay;
+        item.bob_offs = self.bob_offs;
+        item.yaw = self.yaw;
+        item.java_uuid = self.java_uuid;
+        item.meta = self.meta.as_ref().map(SavedItemMeta::to_meta);
+        item
+    }
+}
+
+impl SavedArmorStand {
+    fn item_from(item: &crate::entity::mob::EquippedItem) -> SavedStandItem {
+        SavedStandItem {
+            id: item.stack.id,
+            count: item.stack.count,
+            item: item.stack.item,
+            damage: item.stack.damage,
+        }
+    }
+
+    fn item_to(saved: SavedStandItem) -> crate::entity::mob::EquippedItem {
+        if saved.count == 0 || saved.id == 0 {
+            return crate::entity::mob::EquippedItem::default();
+        }
+        crate::entity::mob::EquippedItem {
+            stack: crate::inventory::ItemStack {
+                id: saved.id,
+                count: saved.count,
+                item: saved.item,
+                damage: saved.damage,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn from_armor_stand(stand: &crate::entity::armor_stand::ArmorStand) -> Self {
+        use crate::entity::armor_stand::PosePart;
+        let pose = |part: PosePart| {
+            let r = stand.pose(part);
+            [r.x, r.y, r.z]
+        };
+        Self {
+            position: SavedVec3::from_vec(stand.position),
+            velocity: SavedVec3::from_vec(stand.velocity),
+            yaw: stand.yaw,
+            pitch: stand.pitch,
+            on_ground: stand.on_ground,
+            no_gravity: stand.no_gravity,
+            health: stand.health,
+            invisible: stand.invisible,
+            small: stand.small,
+            show_arms: stand.show_arms,
+            no_base_plate: stand.no_base_plate,
+            marker: stand.marker,
+            disabled_slots: stand.disabled_slots,
+            poses: [
+                pose(PosePart::Head),
+                pose(PosePart::Body),
+                pose(PosePart::LeftArm),
+                pose(PosePart::RightArm),
+                pose(PosePart::LeftLeg),
+                pose(PosePart::RightLeg),
+            ],
+            armor: [
+                Self::item_from(&stand.equipment.feet),
+                Self::item_from(&stand.equipment.legs),
+                Self::item_from(&stand.equipment.chest),
+                Self::item_from(&stand.equipment.head),
+            ],
+            hands: [
+                Self::item_from(&stand.equipment.main_hand),
+                Self::item_from(&stand.equipment.off_hand),
+            ],
+            uuid: stand.uuid,
+            extra: HashMap::new(),
+        }
+    }
+
+    pub fn to_armor_stand(&self) -> crate::entity::armor_stand::ArmorStand {
+        use crate::entity::armor_stand::{ArmorStand, PosePart, Rotations};
+        let mut stand = ArmorStand::new(self.position.to_vec(), self.yaw, self.uuid);
+        stand.velocity = self.velocity.to_vec();
+        stand.pitch = self.pitch;
+        stand.on_ground = self.on_ground;
+        stand.no_gravity = self.no_gravity;
+        stand.health = if self.health > 0.0 { self.health } else { 20.0 };
+        stand.invisible = self.invisible;
+        stand.small = self.small;
+        stand.show_arms = self.show_arms;
+        stand.no_base_plate = self.no_base_plate;
+        stand.marker = self.marker;
+        stand.disabled_slots = self.disabled_slots;
+        for (part, rot) in PosePart::ALL.iter().zip(self.poses) {
+            stand.set_pose(*part, Rotations::new(rot[0], rot[1], rot[2]));
+        }
+        stand.equipment.feet = Self::item_to(self.armor[0]);
+        stand.equipment.legs = Self::item_to(self.armor[1]);
+        stand.equipment.chest = Self::item_to(self.armor[2]);
+        stand.equipment.head = Self::item_to(self.armor[3]);
+        stand.equipment.main_hand = Self::item_to(self.hands[0]);
+        stand.equipment.off_hand = Self::item_to(self.hands[1]);
+        stand
+    }
+}
+
+/// `Item.tag` d'un cadre (`ItemFrame.item_raw` est le compound `Item`).
+///
+/// Le compound complet est conservé (`SavedItemMeta::nbt`), donc les champs
+/// non modélisés (`map`, `display`, `AttributeModifiers`…) survivent à
+/// l'aller-retour natif, pas seulement les enchantements et `Damage`.
+fn frame_item_meta(
+    frame: &crate::entity::decoration::ItemFrame,
+) -> Option<SavedItemMeta> {
+    let tag = frame.item_raw.as_ref()?.get("tag")?;
+    if tag.as_compound().is_none() {
+        return None;
+    }
+    let meta = crate::minecraft_data::ItemMeta::from_nbt(tag);
+    Some(SavedItemMeta::from_meta_preserving(&meta, Some(tag)))
+}
+
+impl SavedDecoration {
+    pub fn from_decoration(
+        decoration: &crate::entity::decoration::Decoration,
+    ) -> Self {
+        use crate::entity::decoration::Decoration;
+        match decoration {
+            Decoration::Frame(frame) => Self {
+                kind: if frame.glow {
+                    "glow_item_frame".to_string()
+                } else {
+                    "item_frame".to_string()
+                },
+                tile: frame.tile,
+                direction: crate::entity::decoration::face_3d_data(frame.direction),
+                rotation: frame.rotation,
+                item_id: frame.item.id,
+                item: frame.item.item,
+                item_count: frame.item.count,
+                item_meta: frame_item_meta(frame),
+                variant: String::new(),
+                uuid: frame.uuid,
+                extra: HashMap::new(),
+            },
+            Decoration::Painting(painting) => Self {
+                kind: "painting".to_string(),
+                tile: painting.tile,
+                direction: crate::entity::decoration::face_3d_data(painting.direction),
+                rotation: 0,
+                item_id: 0,
+                item: false,
+                item_count: 0,
+                item_meta: None,
+                variant: painting.variant.clone(),
+                uuid: painting.uuid,
+                extra: HashMap::new(),
+            },
+        }
+    }
+
+    pub fn to_decoration(&self) -> Option<crate::entity::decoration::Decoration> {
+        use crate::entity::decoration::{Decoration, ItemFrame, Painting};
+        let direction = crate::entity::decoration::face_from_3d_data(self.direction);
+        match self.kind.as_str() {
+            "item_frame" | "glow_item_frame" => {
+                let mut frame =
+                    ItemFrame::new(self.tile, direction, self.kind == "glow_item_frame", self.uuid);
+                frame.set_rotation(self.rotation);
+                if self.item_id != 0 && self.item_count != 0 {
+                    frame.item = crate::inventory::ItemStack {
+                        id: self.item_id,
+                        count: self.item_count,
+                        item: self.item,
+                        ..Default::default()
+                    };
+                    if let Some(saved_meta) = &self.item_meta {
+                        // Reconstruit `id`/`Count`/`tag` comme `ItemFrame.set_item_meta`,
+                        // puis réécrit `tag` avec le compound exact sauvegardé
+                        // (aucun champ inconnu perdu).
+                        frame.set_item_meta(&saved_meta.to_meta());
+                        if let (Some(tag), Some(raw)) =
+                            (saved_meta.raw_tag(), frame.item_raw.as_mut())
+                        {
+                            raw.set("tag", tag);
+                        }
+                    }
+                }
+                Some(Decoration::Frame(frame))
+            }
+            "painting" => Painting::new(self.tile, direction, &self.variant, self.uuid)
+                .map(Decoration::Painting),
+            _ => None,
+        }
+    }
+}
+
+impl SavedVehicleStack {
+    fn from_stack(stack: crate::inventory::ItemStack) -> Self {
+        Self {
+            id: stack.id,
+            count: stack.count,
+            item: stack.item,
+            damage: stack.damage,
+        }
+    }
+
+    fn to_stack(self) -> crate::inventory::ItemStack {
+        crate::inventory::ItemStack {
+            id: self.id,
+            count: self.count,
+            item: self.item,
+            damage: self.damage,
+        }
+    }
+}
+
+impl SavedBoat {
+    /// Capture un bateau.
+    pub fn from_boat(boat: &crate::world::vehicle::Boat) -> Self {
+        Self {
+            kind: boat.kind.item_name().to_string(),
+            position: SavedVec3::from_vec(boat.position),
+            velocity: SavedVec3::from_vec(boat.velocity),
+            yaw: boat.yaw,
+            passengers: boat.passengers,
+            chest: boat.chest,
+            inventory: boat
+                .inventory
+                .iter()
+                .copied()
+                .map(SavedVehicleStack::from_stack)
+                .collect(),
+            water_ticks: boat.water_ticks,
+            water_surface: boat.water_surface,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit un bateau (`None` si l'essence est inconnue).
+    pub fn to_boat(&self) -> Option<crate::world::vehicle::Boat> {
+        use crate::world::vehicle::{Boat, BoatKind};
+        let kind = BoatKind::ALL
+            .into_iter()
+            .find(|k| k.item_name() == self.kind)?;
+        let mut boat = Boat::new(kind, self.position.to_vec());
+        boat.velocity = self.velocity.to_vec();
+        boat.yaw = self.yaw;
+        boat.passengers = self.passengers;
+        boat.chest = self.chest;
+        if self.chest {
+            boat.inventory = vec![crate::inventory::ItemStack::EMPTY; 27];
+            for (dst, src) in boat.inventory.iter_mut().zip(self.inventory.iter()) {
+                *dst = src.to_stack();
+            }
+        }
+        boat.water_ticks = self.water_ticks;
+        boat.water_surface = self.water_surface;
+        Some(boat)
+    }
+}
+
+impl SavedMinecart {
+    /// Capture un wagonnet (inventaire + mèche).
+    pub fn from_minecart(cart: &crate::world::vehicle::Minecart) -> Self {
+        Self {
+            kind: cart.kind.entity_name().to_string(),
+            position: SavedVec3::from_vec(cart.position),
+            velocity: SavedVec3::from_vec(cart.velocity),
+            on_rail: cart.on_rail,
+            passengers: cart.passengers,
+            inventory: cart
+                .inventory
+                .iter()
+                .copied()
+                .map(SavedVehicleStack::from_stack)
+                .collect(),
+            detector_powered: cart.detector_powered,
+            activator_powered: cart.activator_powered,
+            fuse: cart.fuse,
+            loot_table: cart.loot_table.clone(),
+            loot_table_seed: cart.loot_table_seed,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit un wagonnet (`None` si le type est inconnu).
+    pub fn to_minecart(&self) -> Option<crate::world::vehicle::Minecart> {
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        const KINDS: [MinecartKind; 7] = [
+            MinecartKind::Rideable,
+            MinecartKind::Chest,
+            MinecartKind::Furnace,
+            MinecartKind::Hopper,
+            MinecartKind::Tnt,
+            MinecartKind::Spawner,
+            MinecartKind::CommandBlock,
+        ];
+        let kind = KINDS.into_iter().find(|k| k.entity_name() == self.kind)?;
+        let mut cart = Minecart::new(kind, self.position.to_vec());
+        cart.velocity = self.velocity.to_vec();
+        cart.on_rail = self.on_rail;
+        cart.passengers = self.passengers;
+        if cart.inventory.len() == self.inventory.len() {
+            cart.inventory = self
+                .inventory
+                .iter()
+                .copied()
+                .map(|s| s.to_stack())
+                .collect();
+        }
+        cart.detector_powered = self.detector_powered;
+        cart.activator_powered = self.activator_powered;
+        cart.fuse = self.fuse;
+        cart.loot_table = self.loot_table.clone();
+        cart.loot_table_seed = self.loot_table_seed;
+        Some(cart)
+    }
+}
+
+impl SavedFishing {
+    fn category_name(category: crate::world::fishing::FishingCategory) -> &'static str {
+        use crate::world::fishing::FishingCategory;
+        match category {
+            FishingCategory::Fish => "fish",
+            FishingCategory::Treasure => "treasure",
+            FishingCategory::Junk => "junk",
+        }
+    }
+
+    fn category_from(name: &str) -> Option<crate::world::fishing::FishingCategory> {
+        use crate::world::fishing::FishingCategory;
+        Some(match name {
+            "fish" => FishingCategory::Fish,
+            "treasure" => FishingCategory::Treasure,
+            "junk" => FishingCategory::Junk,
+            _ => return None,
+        })
+    }
+
+    /// Capture la partie de pêche (seulement si une ligne est lancée ou cassée).
+    pub fn from_state(state: &crate::world::fishing::FishingState) -> Option<Self> {
+        if !state.cast && !state.rod_broken {
+            return None;
+        }
+        Some(Self {
+            cast: state.cast,
+            wait_ticks: state.wait_ticks,
+            bite_ticks: state.bite_ticks,
+            nibble_ticks: state.nibble_ticks,
+            wait_lure: state.wait_lure,
+            bobber_pos: SavedVec3::from_vec(state.bobber_pos),
+            lure: state.lure,
+            luck: state.luck,
+            in_open_water: state.in_open_water,
+            rod_damage: state.rod_damage,
+            rod_max_damage: state.rod_max_damage,
+            rod_broken: state.rod_broken,
+            rng: state.rng,
+            last_category: state
+                .last_category
+                .map(|c| Self::category_name(c).to_string()),
+            extra: HashMap::new(),
+        })
+    }
+
+    /// Reconstruit la partie de pêche.
+    pub fn to_state(&self) -> crate::world::fishing::FishingState {
+        let mut state = crate::world::fishing::FishingState::new(self.lure, self.luck, self.rng);
+        state.cast = self.cast;
+        state.wait_ticks = self.wait_ticks;
+        state.bite_ticks = self.bite_ticks;
+        state.nibble_ticks = self.nibble_ticks;
+        state.wait_lure = self.wait_lure;
+        state.bobber_pos = self.bobber_pos.to_vec();
+        state.in_open_water = self.in_open_water;
+        state.rod_damage = self.rod_damage;
+        state.rod_max_damage = self.rod_max_damage.max(1);
+        state.rod_broken = self.rod_broken;
+        state.last_category = self.last_category.as_deref().and_then(Self::category_from);
+        state
+    }
+}
+
+impl SavedRaid {
+    fn status_name(status: crate::world::raid::RaidStatus) -> &'static str {
+        use crate::world::raid::RaidStatus;
+        match status {
+            RaidStatus::Ongoing => "ongoing",
+            RaidStatus::Victory => "victory",
+            RaidStatus::Loss => "loss",
+        }
+    }
+
+    fn status_from(name: &str) -> crate::world::raid::RaidStatus {
+        use crate::world::raid::RaidStatus;
+        match name {
+            "victory" => RaidStatus::Victory,
+            "loss" => RaidStatus::Loss,
+            _ => RaidStatus::Ongoing,
+        }
+    }
+
+    /// Capture un raid.
+    pub fn from_raid(raid: &crate::world::raid::Raid) -> Self {
+        Self {
+            center: pos_to_array(raid.center),
+            bad_omen_level: raid.bad_omen_level,
+            wave: raid.wave,
+            ticks: raid.ticks,
+            status: Self::status_name(raid.status).to_string(),
+            heroes: raid.heroes.clone(),
+            spawned: raid
+                .spawned
+                .iter()
+                .map(|s| SavedRaidSpawn {
+                    kind: s.kind.clone(),
+                    pos: pos_to_array(s.pos),
+                    wave: s.wave,
+                    captain: s.captain,
+                })
+                .collect(),
+            seed: raid.seed(),
+            started: raid.started(),
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit un raid dans `manager`.
+    ///
+    /// Limitation documentée : `next_wave_in` (privé dans `world::raid`) n'est
+    /// pas persisté ; un raid dont la vague courante est vide redémarre la
+    /// suivante sans le délai de 300 ticks. Les raids jamais démarrés sont
+    /// ignorés (l'API publique n'insère un raid qu'en le démarrant).
+    pub fn apply(&self, manager: &mut crate::world::raid::RaidManager) -> bool {
+        use crate::world::raid::RaidStatus;
+        if !self.started {
+            return false;
+        }
+        let center = pos_from_array(self.center);
+        if manager
+            .start_raid(center, self.bad_omen_level, self.seed)
+            .is_none()
+        {
+            return false;
+        }
+        let Some(raid) = manager.raid_at_mut(center) else {
+            return false;
+        };
+        raid.center = center;
+        raid.bad_omen_level = self.bad_omen_level;
+        raid.wave = self.wave;
+        raid.ticks = self.ticks;
+        raid.status = Self::status_from(&self.status);
+        raid.heroes = self.heroes.clone();
+        raid.spawned = self
+            .spawned
+            .iter()
+            .map(|s| crate::world::raid::RaidSpawn {
+                kind: s.kind.clone(),
+                pos: pos_from_array(s.pos),
+                wave: s.wave,
+                captain: s.captain,
+            })
+            .collect();
+        if raid.status != RaidStatus::Ongoing {
+            raid.spawned.clear();
+        }
+        true
+    }
+}
+
+impl SavedRaidState {
+    /// Capture l'état raids/Bad Omen/Héros.
+    pub fn from_app(
+        bad_omen: u8,
+        hero: Option<crate::world::raid::HeroOfTheVillage>,
+        raids: &crate::world::raid::RaidManager,
+        raid_seed: u64,
+    ) -> Self {
+        let mut list: Vec<SavedRaid> = raids.raids().values().map(SavedRaid::from_raid).collect();
+        list.sort_by_key(|raid| (raid.center[0], raid.center[1], raid.center[2]));
+        Self {
+            bad_omen,
+            hero: hero.map(|h| SavedHero {
+                level: h.level,
+                remaining_ticks: h.remaining_ticks,
+            }),
+            raids: list,
+            raid_seed,
+            extra: HashMap::new(),
+        }
+    }
+
+    /// Reconstruit le gestionnaire de raids.
+    pub fn to_manager(&self) -> crate::world::raid::RaidManager {
+        let mut manager = crate::world::raid::RaidManager::new();
+        for raid in &self.raids {
+            raid.apply(&mut manager);
+        }
+        manager
+    }
+
+    /// Effet Héros reconstruit (`None` si expiré).
+    pub fn hero_state(&self) -> Option<crate::world::raid::HeroOfTheVillage> {
+        let hero = self.hero?;
+        if hero.remaining_ticks == 0 {
+            return None;
+        }
+        Some(crate::world::raid::HeroOfTheVillage {
+            level: hero.level.min(crate::world::raid::MAX_BAD_OMEN_LEVEL),
+            remaining_ticks: hero.remaining_ticks,
+        })
+    }
+}
+
+/// Capture les POI d'un monde.
+pub fn snapshot_pois(pois: &crate::world::poi::PoiManager) -> Vec<SavedPoi> {
+    use crate::world::poi::PoiType;
+    let mut out: Vec<SavedPoi> = pois
+        .iter()
+        .filter(|record| PoiType::ALL.contains(&record.kind))
+        .map(|record| SavedPoi {
+            pos: [record.pos.x, record.pos.y, record.pos.z],
+            kind: record.kind.id().to_string(),
+            free_tickets: record.free_tickets,
+            max_tickets: record.max_tickets,
+            extra: HashMap::new(),
+        })
+        .collect();
+    out.sort_by_key(|poi| (poi.pos[0], poi.pos[1], poi.pos[2], poi.kind.clone()));
+    out
+}
+
+/// Restaure les POI dans un registre (réutilise le registre existant, sans
+/// doublon : `restore` remplace l'entrée de même position).
+pub fn restore_pois(pois: &mut crate::world::poi::PoiManager, saved: &[SavedPoi]) -> usize {
+    use crate::world::poi::{PoiRecord, PoiType};
+    let mut restored = 0;
+    for poi in saved {
+        let Some(kind) = PoiType::from_id(&poi.kind) else {
+            continue;
+        };
+        let record = PoiRecord {
+            pos: pos_from_array(poi.pos),
+            kind,
+            free_tickets: poi.free_tickets.min(kind.max_tickets()),
+            max_tickets: poi.max_tickets.clamp(1, kind.max_tickets()),
+        };
+        if pois.restore(record).is_ok() {
+            restored += 1;
+        }
+    }
+    restored
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::block::{default_state, state_with};
+
+    #[test]
+    fn slug_and_info() {
+        assert_eq!(slugify("My World!"), "My_World_");
+        assert_eq!(slugify("///"), "world");
+        let s = WorldSave {
+            name: "W".into(),
+            seed: 42,
+            game_mode: 1,
+            dir: "w".into(),
+            ..WorldSave::default()
+        };
+        assert_eq!(s.game_mode_name(), "Creative");
+        assert!(s.info().contains("seed 42"));
+    }
+
+    /// L'écriture en place est refusée hors 1.20.1 ou monde moddé.
+    #[test]
+    fn java_write_allowed_refuse_version_et_modde() {
+        let src = Path::new("test_worlds/Minecraft_Rust/level.dat");
+        if !src.is_file() {
+            eprintln!("corpus Java absent — test ignoré");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "mc-java-write-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `fs::copy` conserve le mode lecture seule du corpus : on récrit.
+        std::fs::write(dir.join("level.dat"), std::fs::read(src).unwrap()).unwrap();
+        assert!(java_write_allowed(&dir).is_ok());
+
+        let bytes = std::fs::read(dir.join("level.dat")).unwrap();
+        let mut root = nbt::read_gzip(&bytes).unwrap();
+        if let Some(data) = root.tag.get_mut("Data") {
+            data.set("DataVersion", Tag::Int(3464));
+        }
+        std::fs::write(dir.join("level.dat"), nbt::write_gzip(&root).unwrap()).unwrap();
+        assert!(java_write_allowed(&dir).is_err());
+
+        if let Ok(back) = nbt::read_gzip(&std::fs::read(dir.join("level.dat")).unwrap()) {
+            let mut root = back;
+            if let Some(data) = root.tag.get_mut("Data") {
+                data.set("DataVersion", Tag::Int(3465));
+                data.set("WasModded", Tag::Byte(1));
+            }
+            std::fs::write(dir.join("level.dat"), nbt::write_gzip(&root).unwrap()).unwrap();
+        }
+        assert!(java_write_allowed(&dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `parse_java_save` retombe sur `level.dat_old` si le principal est corrompu.
+    #[test]
+    fn parse_java_save_replie_sur_level_dat_old() {
+        let src = Path::new("test_worlds/Minecraft_Rust/level.dat");
+        if !src.is_file() {
+            eprintln!("corpus Java absent — test ignoré");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "mc-java-save-old-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("level.dat"), b"tronque").unwrap();
+        std::fs::write(dir.join("level.dat_old"), std::fs::read(src).unwrap()).unwrap();
+        let save = parse_java_save(&dir, "repli").expect("repli level.dat_old");
+        assert_eq!(save.name, "Minecraft_Rust");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Les `enabled_features` de `WorldGenSettings` sont exposés (experiments).
+    #[test]
+    fn parse_java_save_lit_les_experiments() {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-java-experiments-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = Tag::Compound(vec![
+            ("LevelName".to_string(), Tag::String("Exp".into())),
+            ("DataVersion".to_string(), Tag::Int(3465)),
+            (
+                "WorldGenSettings".to_string(),
+                Tag::Compound(vec![("seed".to_string(), Tag::Long(1))]),
+            ),
+            (
+                "enabled_features".to_string(),
+                Tag::List {
+                    elem_type: 8,
+                    items: vec![
+                        Tag::String("minecraft:vanilla".into()),
+                        Tag::String("minecraft:bundle".into()),
+                    ],
+                },
+            ),
+        ]);
+        let root = Tag::Compound(vec![("Data".to_string(), data)]);
+        std::fs::write(
+            dir.join("level.dat"),
+            nbt::write_gzip(&nbt::Root::new(root)).unwrap(),
+        )
+        .unwrap();
+        let save = parse_java_save(&dir, "exp").expect("level.dat lisible");
+        assert_eq!(
+            save.experiments,
+            vec![
+                "minecraft:vanilla".to_string(),
+                "minecraft:bundle".to_string()
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Un monde Java ne doit jamais recevoir de `level.json`.
+    #[test]
+    fn write_java_ne_cree_pas_level_json() {
+        let root = std::env::temp_dir().join(format!(
+            "mc-java-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("w")).unwrap();
+        let save = WorldSave {
+            dir: "w".into(),
+            format: WorldFormat::Java,
+            ..WorldSave::default()
+        };
+        write_in(&root, &save).unwrap();
+        assert!(!root.join("w/level.json").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `rename` et `delete` refusent un monde Java.
+    #[test]
+    fn java_rename_et_delete_sont_refuses() {
+        let dir = format!("__test_java_guard_{}", std::process::id());
+        let path = world_path(&dir);
+        std::fs::create_dir_all(&path).unwrap();
+        let save = WorldSave {
+            dir: dir.clone(),
+            format: WorldFormat::Java,
+            ..WorldSave::default()
+        };
+        assert!(rename(&save, "AutreNom").is_none());
+        delete(&save);
+        assert!(path.exists(), "le dossier Java doit rester intact");
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    /// `MC_OPEN_WORLD` passe par `java_save_at` (chemin direct, hors `./saves`).
+    #[test]
+    fn java_save_at_ouvre_le_corpus() {
+        let path = Path::new("test_worlds/Minecraft_Rust");
+        if !path.join("level.dat").is_file() {
+            eprintln!("corpus Java absent — test ignoré");
+            return;
+        }
+        let save = java_save_at(path).expect("monde Java");
+        assert!(save.is_java());
+        assert_eq!(save.name, "Minecraft_Rust");
+        assert_eq!(save.seed, 2283676330622849061);
+        assert_eq!(save.path, path);
+    }
+
+    /// Un dossier `level.dat` est listé comme monde Java, en lecture seule.
+    #[test]
+    fn list_detects_java_world() {
+        let root = Path::new("test_worlds");
+        if !root.join("Minecraft_Rust/level.dat").is_file() {
+            eprintln!("corpus Java absent — test ignoré");
+            return;
+        }
+        let saves = list_in(root);
+        let java = saves
+            .iter()
+            .find(|s| s.dir == "Minecraft_Rust")
+            .expect("monde Java listé");
+        assert_eq!(java.format, WorldFormat::Java);
+        assert!(java.is_java());
+        assert_eq!(java.name, "Minecraft_Rust");
+        assert_eq!(java.seed, 2283676330622849061);
+        assert_eq!(java.data_version, 3465);
+        assert_eq!(java.game_mode, 1);
+        assert!(!java.info().contains("[Java]"));
+        assert!(java.path.ends_with("Minecraft_Rust"));
+    }
+
+    /// Les **4 modes de jeu** (`GameType.getId` : 0 survie … 3 spectateur)
+    /// survivent à l'aller-retour `level.json` et s'affichent dans la liste.
+    #[test]
+    fn game_mode_roundtrip_et_noms() {
+        for (i, name) in [
+            (0usize, "Survival"),
+            (1, "Creative"),
+            (2, "Adventure"),
+            (3, "Spectator"),
+        ] {
+            let save = WorldSave {
+                game_mode: i,
+                ..WorldSave::default()
+            };
+            assert_eq!(save.game_mode_name(), name);
+            let txt = serde_json::to_string(&save).unwrap();
+            let back: WorldSave = serde_json::from_str(&txt).unwrap();
+            assert_eq!(back.game_mode, i);
+            assert!(back.info().starts_with(name), "info = {}", back.info());
+        }
+    }
+
+    /// `WorldOptions.parseSeed` : numérique → valeur, sinon `String.hashCode()`.
+    #[test]
+    fn seed_parsing_matches_java() {
+        // Valeurs vérifiées avec `String.hashCode()` de la JVM.
+        assert_eq!(java_hash_code(""), 0);
+        assert_eq!(java_hash_code("a"), 97);
+        assert_eq!(java_hash_code("A"), 65);
+        assert_eq!(java_hash_code("hello"), 99162322);
+        assert_eq!(java_hash_code("test"), 3556498);
+        assert_eq!(java_hash_code("North Carolina"), -343522682);
+        assert_eq!(java_hash_code("é"), 233);
+        // Hors BMP : paire de substituts UTF-16 (D83D DE00).
+        assert_eq!(java_hash_code("\u{1F600}"), 1772899);
+        assert_eq!(java_hash_code("minecraft"), 695073197);
+        assert_eq!(java_hash_code("Glacier"), 1772835215);
+        assert_eq!(java_hash_code("Blep"), 2073237);
+
+        // parseSeed : décimal signé accepté, espaces ignorés.
+        assert_eq!(parse_seed("42"), 42);
+        assert_eq!(parse_seed("-7"), -7);
+        assert_eq!(parse_seed("+7"), 7);
+        assert_eq!(parse_seed("  42  "), 42);
+        // Non numérique (ou débordement i64) → hachage de la chaîne *trimmée*.
+        assert_eq!(parse_seed("hello"), 99162322);
+        assert_eq!(parse_seed(" hello "), 99162322);
+        assert_eq!(parse_seed("Glacier"), java_hash_code("Glacier") as i64);
+        assert_eq!(
+            parse_seed("99999999999999999999"),
+            java_hash_code("99999999999999999999") as i64
+        );
+        // Chaîne vide → graine aléatoire (deux tirages consécutifs diffèrent).
+        let a = parse_seed("");
+        let b = parse_seed("");
+        assert_ne!(a, b, "une graine vide doit être aléatoire");
+    }
+
+    /// Création avec réglages étendus : `level.json` les relit à l'identique.
+    #[test]
+    fn extended_settings_roundtrip() {
+        let root = tmp_root("settings");
+        let creation = WorldCreation {
+            name: "Settings".into(),
+            seed: 1234,
+            game_mode: 1,
+            difficulty: 3,
+            allow_cheats: true,
+            generate_structures: false,
+            bonus_chest: true,
+            world_type: WORLD_TYPE_FLAT,
+            game_rules: HashMap::from([
+                ("keepInventory".to_string(), 1),
+                ("randomTickSpeed".to_string(), 0),
+            ]),
+            data_packs: vec!["vanilla".into(), "bundle".into()],
+            experiments: vec!["bundle".into()],
+            flat_settings: None,
+            single_biome: None,
+        };
+        let dir = find_available_dir_in(&root, &creation.name).unwrap();
+        std::fs::create_dir_all(root.join(&dir)).unwrap();
+        let mut save = WorldSave {
+            name: creation.name.clone(),
+            seed: creation.seed,
+            game_mode: creation.game_mode,
+            difficulty: creation.difficulty,
+            allow_cheats: creation.allow_cheats,
+            generate_structures: creation.generate_structures,
+            bonus_chest: creation.bonus_chest,
+            world_type: creation.world_type,
+            game_rules: creation.game_rules.clone(),
+            data_packs: creation.data_packs.clone(),
+            experiments: creation.experiments.clone(),
+            dir: dir.clone(),
+            ..WorldSave::default()
+        };
+        save.last_played = 99;
+        write_in(&root, &save).unwrap();
+        // Le monde est bien listable depuis ce root (`list` lit `saves_root()`).
+        assert_eq!(
+            find_available_dir_in(&root, "Settings").unwrap(),
+            "Settings (1)"
+        );
+
+        // Relecture JSON brute (aucune valeur perdue).
+        let txt = std::fs::read_to_string(root.join(&dir).join("level.json")).unwrap();
+        let back: WorldSave = serde_json::from_str(&txt).unwrap();
+        assert_eq!(back.name, "Settings");
+        assert_eq!(back.seed, 1234);
+        assert_eq!(back.game_mode, 1);
+        assert_eq!(back.difficulty, 3);
+        assert!(back.allow_cheats);
+        assert!(!back.generate_structures);
+        assert!(back.bonus_chest);
+        assert_eq!(back.world_type, WORLD_TYPE_FLAT);
+        assert_eq!(back.game_rules.get("keepInventory"), Some(&1));
+        assert_eq!(back.game_rules.get("randomTickSpeed"), Some(&0));
+        assert_eq!(
+            back.data_packs,
+            vec!["vanilla".to_string(), "bundle".to_string()]
+        );
+        assert_eq!(back.experiments, vec!["bundle".to_string()]);
+
+        // Ancien `level.json` (champs absents) → défauts Vanilla.
+        let legacy = r#"{"name":"Old","seed":5,"game_mode":0,"last_played":0}"#;
+        let old: WorldSave = serde_json::from_str(legacy).unwrap();
+        assert_eq!(old.difficulty, 2, "défaut Vanilla = Normal");
+        assert!(!old.allow_cheats);
+        assert!(old.generate_structures);
+        assert!(!old.bonus_chest);
+        assert_eq!(old.world_type, 0, "défaut = normal");
+        assert!(old.game_rules.is_empty());
+        assert_eq!(old.data_packs, vec!["vanilla".to_string()]);
+        assert!(old.experiments.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Réglages de personnalisation (`flat_settings` au format
+    /// `FlatLevelGeneratorSettings` + `single_biome`) : sérialisés dans
+    /// `level.json` et relus ; absents des anciens fichiers → `None`.
+    #[test]
+    fn world_customization_settings_roundtrip() {
+        use crate::ui::screens::flat_world::{FlatGeneratorSettings, FlatLayerInfo};
+        let flat = FlatGeneratorSettings {
+            structure_overrides: Some(vec!["minecraft:villages".to_string()]),
+            layers: vec![
+                FlatLayerInfo::new(1, "minecraft:bedrock"),
+                FlatLayerInfo::new(4, "minecraft:sand"),
+            ],
+            lakes: false,
+            features: true,
+            biome: "minecraft:desert".to_string(),
+        };
+        let save = WorldSave {
+            name: "FlatCfg".into(),
+            world_type: WORLD_TYPE_FLAT,
+            flat_settings: Some(flat.clone()),
+            single_biome: Some("minecraft:desert".to_string()),
+            ..WorldSave::default()
+        };
+        let txt = serde_json::to_string(&save).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(raw["flat_settings"]["biome"], "minecraft:desert");
+        assert_eq!(raw["flat_settings"]["layers"][0]["height"], 1);
+        assert_eq!(raw["flat_settings"]["layers"][0]["block"], "minecraft:bedrock");
+        assert_eq!(raw["flat_settings"]["structure_overrides"][0], "minecraft:villages");
+        assert_eq!(raw["single_biome"], "minecraft:desert");
+        let back: WorldSave = serde_json::from_str(&txt).unwrap();
+        assert_eq!(back.flat_settings, Some(flat));
+        assert_eq!(back.single_biome.as_deref(), Some("minecraft:desert"));
+        // `creation_from_save` (Re-Create) transporte les personnalisations.
+        let c = creation_from_save(&back);
+        assert_eq!(c.flat_settings, back.flat_settings);
+        assert_eq!(c.single_biome, back.single_biome);
+        // `structure_overrides` accepte la forme chaîne unique (JSON 1.20.1)
+        // comme la forme liste.
+        let one = r#"{"name":"X","seed":1,"game_mode":0,"flat_settings":{"structure_overrides":"minecraft:villages","layers":[{"height":1,"block":"minecraft:stone"}],"biome":"minecraft:plains"}}"#;
+        let parsed: WorldSave = serde_json::from_str(one).unwrap();
+        let fs = parsed.flat_settings.unwrap();
+        assert_eq!(fs.structure_overrides, Some(vec!["minecraft:villages".to_string()]));
+        assert!(!fs.features && !fs.lakes);
+        assert_eq!(fs.layers[0].height, 1);
+    }
+
+    /// `findAvailableName` : « X », puis « X (1) », « X (2) »…
+    #[test]
+    fn available_dir_names() {
+        let root = tmp_root("avail");
+        assert_eq!(find_available_dir_in(&root, "World").unwrap(), "World");
+        std::fs::create_dir_all(root.join("World")).unwrap();
+        assert_eq!(find_available_dir_in(&root, "World").unwrap(), "World (1)");
+        std::fs::create_dir_all(root.join("World (1)")).unwrap();
+        assert_eq!(find_available_dir_in(&root, "World").unwrap(), "World (2)");
+        // Le nom passe par `slugify` (les caractères illégaux deviennent `_`).
+        assert_eq!(
+            find_available_dir_in(&root, "World (1)").unwrap(),
+            "World__1_"
+        );
+        // Nom vide → « world ».
+        assert_eq!(find_available_dir_in(&root, "///").unwrap(), "world");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Renommage : dossier déplacé, `level.json` réécrit, collision refusée.
+    #[test]
+    fn rename_moves_folder() {
+        let root = tmp_root("rename");
+        let mut save = WorldSave {
+            name: "Alpha".into(),
+            seed: 7,
+            dir: "Alpha".into(),
+            ..WorldSave::default()
+        };
+        std::fs::create_dir_all(root.join("Alpha")).unwrap();
+        write_in(&root, &save).unwrap();
+        std::fs::write(root.join("Alpha").join("states.json"), "[]").unwrap();
+
+        let renamed = rename_in(&root, &save, "Beta World!").unwrap();
+        assert_eq!(renamed.name, "Beta World!");
+        assert_eq!(renamed.dir, "Beta_World_");
+        assert!(!root.join("Alpha").exists());
+        assert!(root.join("Beta_World_").join("level.json").exists());
+        assert!(
+            root.join("Beta_World_").join("states.json").exists(),
+            "les données du monde suivent le renommage"
+        );
+        let back: WorldSave = serde_json::from_str(
+            &std::fs::read_to_string(root.join("Beta_World_").join("level.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.name, "Beta World!");
+
+        // Collision : un dossier cible existant refuse le renommage.
+        std::fs::create_dir_all(root.join("Gamma")).unwrap();
+        save.dir = "Beta_World_".into();
+        save.name = "Beta World!".into();
+        assert!(rename_in(&root, &save, "Gamma").is_none());
+        // Nom vide refusé.
+        assert!(rename_in(&root, &save, "   ").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Sauvegarde zip (`EditWorldScreen.makeBackupAndShowToast`).
+    #[test]
+    fn backup_creates_zip() {
+        let root = tmp_root("backup");
+        let save = WorldSave {
+            name: "Zip".into(),
+            seed: 3,
+            dir: "Zip".into(),
+            ..WorldSave::default()
+        };
+        std::fs::create_dir_all(root.join("Zip")).unwrap();
+        write_in(&root, &save).unwrap();
+        std::fs::write(root.join("Zip").join("states.json"), "[[1,2,3,1]]").unwrap();
+        // Le verrou de session ne doit jamais être archivé.
+        std::fs::write(root.join("Zip").join("session.lock"), "123").unwrap();
+
+        let (zip_path, size) = backup_in(&root, &root.join("backups"), &save).unwrap();
+        assert!(zip_path.exists());
+        assert!(size > 0);
+        // L'archive contient bien level.json et states.json.
+        let file = std::fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.iter().any(|n| n == "level.json"), "{names:?}");
+        assert!(names.iter().any(|n| n == "states.json"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "session.lock"), "{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_missing_blocks_is_empty() {
+        assert!(load_blocks("__nonexistent_world__").is_empty());
+        assert!(load_states("__nonexistent_world__").is_empty());
+        assert!(load_block_entities("__nonexistent_world__").is_empty());
+    }
+
+    /// Block entities : écriture/relecture fidèle (slots + compteurs), fichier
+    /// absent → vide, fichier corrompu toléré, tableau brut accepté.
+    #[test]
+    fn block_entities_round_trip() {
+        let root = tmp_root("be");
+        let dir = "w";
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        // Fichier absent : liste vide, jamais d'erreur (migration).
+        assert!(load_block_entities_in(&root, dir).is_empty());
+
+        let list = vec![
+            SavedBlockEntity {
+                pos: [8, 64, 8],
+                kind: "chest".into(),
+                slots: vec![
+                    Some(SavedStack {
+                        id: 1,
+                        count: 64,
+                        item: false,
+                    }),
+                    None,
+                ],
+                data: HashMap::from([("double".to_string(), 1)]),
+                metas: Vec::new(),
+                extra: HashMap::new(),
+            },
+            SavedBlockEntity {
+                pos: [9, 64, 8],
+                kind: "hopper".into(),
+                slots: vec![
+                    None,
+                    Some(SavedStack {
+                        id: 762,
+                        count: 3,
+                        item: true,
+                    }),
+                ],
+                data: HashMap::from([("cooldown".to_string(), 5), ("powered".to_string(), 0)]),
+                metas: Vec::new(),
+                extra: HashMap::new(),
+            },
+            SavedBlockEntity {
+                pos: [10, 64, 8],
+                kind: "furnace".into(),
+                slots: vec![Some(SavedStack {
+                    id: 41,
+                    count: 1,
+                    item: false,
+                })],
+                data: HashMap::from([
+                    ("lit_time".to_string(), 1600),
+                    ("cooking_progress".to_string(), 42),
+                ]),
+                metas: Vec::new(),
+                extra: HashMap::new(),
+            },
+        ];
+        write_block_entities_in(&root, dir, &list);
+        let back = load_block_entities_in(&root, dir);
+        assert_eq!(back, list, "contenu et compteurs conservés");
+
+        // Le fichier est bien le format 1 structuré.
+        let raw = std::fs::read_to_string(root.join(dir).join("block_entities.json")).unwrap();
+        let file: BlockEntitiesFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(file.format, 1);
+        assert_eq!(file.block_entities.len(), 3);
+
+        // Fichier corrompu → liste vide (jamais d'erreur).
+        std::fs::write(root.join(dir).join("block_entities.json"), "{oops").unwrap();
+        assert!(load_block_entities_in(&root, dir).is_empty());
+
+        // Tableau brut toléré (comme `states.json`).
+        std::fs::write(
+            root.join(dir).join("block_entities.json"),
+            r#"[{"pos":[1,2,3],"kind":"chest"}]"#,
+        )
+        .unwrap();
+        let raw_back = load_block_entities_in(&root, dir);
+        assert_eq!(raw_back.len(), 1);
+        assert_eq!(raw_back[0].kind, "chest");
+        assert!(raw_back[0].slots.is_empty(), "slots absents = tous vides");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Métadonnées d'item (`ItemMeta`) dans `block_entities.json` : écriture,
+    /// relecture et compatibilité d'un ancien fichier sans `metas`.
+    #[test]
+    fn block_entities_preserve_item_meta() {
+        let root = tmp_root("bemeta");
+        let dir = "w";
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        assert!(meta.add("sharpness", 5));
+        meta.custom_name = Some("Lame".into());
+        meta.damage = 12;
+        meta.repair_cost = 2;
+        meta.unbreakable = true;
+        let saved_meta = SavedItemMeta::from_meta(&meta);
+        assert_eq!(saved_meta.to_meta(), meta, "ItemMeta JSON fidèle");
+        assert_eq!(
+            saved_meta.raw_tag().and_then(|t| t
+                .as_compound()
+                .map(|c| { c.iter().any(|(k, _)| k == "Enchantments") })),
+            Some(true),
+            "le NBT complet est conservé"
+        );
+
+        let list = vec![SavedBlockEntity {
+            pos: [1, 2, 3],
+            kind: "chest".into(),
+            slots: vec![Some(SavedStack {
+                id: 1,
+                count: 1,
+                item: true,
+            })],
+            data: HashMap::new(),
+            metas: vec![Some(saved_meta.clone())],
+            extra: HashMap::new(),
+        }];
+        write_block_entities_in(&root, dir, &list);
+        assert_eq!(load_block_entities_in(&root, dir), list);
+
+        // Champ inconnu au niveau de l'entrée : conservé à la relecture.
+        let raw = std::fs::read_to_string(root.join(dir).join("block_entities.json")).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value["block_entities"][0]["unknown_future_field"] = serde_json::json!("gardé");
+        std::fs::write(
+            root.join(dir).join("block_entities.json"),
+            serde_json::to_string(&value).unwrap(),
+        )
+        .unwrap();
+        let back = load_block_entities_in(&root, dir);
+        assert_eq!(back[0].metas[0].as_ref(), Some(&saved_meta));
+        assert_eq!(
+            back[0].extra.get("unknown_future_field"),
+            Some(&serde_json::json!("gardé"))
+        );
+        write_block_entities_in(&root, dir, &back);
+        let raw = std::fs::read_to_string(root.join(dir).join("block_entities.json")).unwrap();
+        assert!(raw.contains("unknown_future_field"), "{raw}");
+        assert!(raw.contains("gardé"), "{raw}");
+
+        // Ancien fichier (sans `metas` ni `slots`) : toujours lisible.
+        std::fs::write(
+            root.join(dir).join("block_entities.json"),
+            r#"{"format":1,"block_entities":[{"pos":[4,5,6],"kind":"hopper"}]}"#,
+        )
+        .unwrap();
+        let old = load_block_entities_in(&root, dir);
+        assert_eq!(old.len(), 1);
+        assert!(old[0].metas.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Dossier temporaire unique (les tests tournent en parallèle).
+    fn tmp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("mc_saves_{tag}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// Migration : une sauvegarde legacy (`blocks.json`, ids de blocs) est relue
+    /// en **états par défaut** ; le niveau bloc reste identique.
+    #[test]
+    fn legacy_blocks_migrate_to_default_states() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let root = tmp_root("legacy");
+        let dir = "w";
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        // Format 1 : pierre, bûche, escalier en chêne (ids de blocs).
+        std::fs::write(
+            root.join(dir).join("blocks.json"),
+            "[[1,70,2,1],[3,70,4,46],[5,70,6,176]]",
+        )
+        .unwrap();
+
+        let states = load_states_in(&root, dir);
+        assert_eq!(
+            states,
+            vec![
+                [1, 70, 2, default_state(1) as i64],
+                [3, 70, 4, default_state(46) as i64],
+                [5, 70, 6, default_state(176) as i64],
+            ],
+            "les ids de blocs legacy doivent devenir des états par défaut"
+        );
+        // L'escalier migré est bien l'état par défaut réel (facing=north).
+        assert_eq!(
+            crate::world::block::property(states[2][3] as u16, "facing"),
+            Some("north")
+        );
+        // Niveau bloc : exactement les ids d'origine.
+        assert_eq!(
+            load_blocks_in(&root, dir),
+            vec![[1, 70, 2, 1], [3, 70, 4, 46], [5, 70, 6, 176]]
+        );
+
+        // Écriture au format 2 puis relecture fidèle des états.
+        write_states_in(&root, dir, &states);
+        let raw = std::fs::read_to_string(root.join(dir).join("states.json")).unwrap();
+        let file: StatesFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(file.format, 2);
+        assert_eq!(load_states_in(&root, dir), states);
+        assert_eq!(
+            load_blocks_in(&root, dir),
+            vec![[1, 70, 2, 1], [3, 70, 4, 46], [5, 70, 6, 176]]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `write_blocks` (API bloc utilisée par la session) écrit `states.json`
+    /// au format 2 avec les états par défaut.
+    #[test]
+    fn write_blocks_writes_state_format() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let root = tmp_root("write");
+        let dir = "w";
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+
+        write_states_in(&root, dir, &[[8, 64, 8, default_state(176) as i64]]);
+        assert!(root.join(dir).join("states.json").exists());
+        assert_eq!(
+            load_states_in(&root, dir),
+            vec![[8, 64, 8, default_state(176) as i64]]
+        );
+        assert_eq!(load_blocks_in(&root, dir), vec![[8, 64, 8, 176]]);
+
+        // Un état explicite (escalier facing=east) survit au format 2.
+        let east = state_with(176, &[("facing", "east")]).unwrap() as i64;
+        assert_ne!(east, default_state(176) as i64);
+        write_states_in(&root, dir, &[[1, 2, 3, east]]);
+        assert_eq!(load_states_in(&root, dir), vec![[1, 2, 3, east]]);
+        assert_eq!(load_blocks_in(&root, dir), vec![[1, 2, 3, 176]]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **Stockage par dimension** (P7) : `dimensions/nether/{states.json,
+    /// block_entities.json}` ; l'Overworld reste à la racine du monde
+    /// (migration implicite : les fichiers racine *sont* l'Overworld).
+    #[test]
+    fn dimension_storage_is_separate_with_migration() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let dir = format!(
+            "__test_dim_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        std::fs::create_dir_all(world_path(&dir)).unwrap();
+
+        // Dossier du Nether : `saves/<monde>/dimensions/nether`.
+        let nether = dimension_path(&dir, Dimension::Nether);
+        assert!(
+            nether.ends_with("dimensions/nether"),
+            "{}",
+            nether.display()
+        );
+        assert_eq!(dimension_path(&dir, Dimension::Overworld), world_path(&dir));
+        // Dossier de l'End (P8) : `saves/<monde>/dimensions/end`.
+        let end = dimension_path(&dir, Dimension::End);
+        assert!(end.ends_with("dimensions/end"), "{}", end.display());
+
+        // Un monde sans données : aucune dimension n'a d'état.
+        assert!(load_states_dim(&dir, Dimension::Overworld).is_empty());
+        assert!(load_states_dim(&dir, Dimension::Nether).is_empty());
+        assert!(load_states_dim(&dir, Dimension::End).is_empty());
+        assert!(load_block_entities_dim(&dir, Dimension::Nether).is_empty());
+        assert!(load_block_entities_dim(&dir, Dimension::End).is_empty());
+
+        // Écriture par dimension : chacune chez elle.
+        write_blocks_dim(&dir, Dimension::Overworld, &[[1, 64, 2, 1]]);
+        write_blocks_dim(&dir, Dimension::Nether, &[[3, 70, 4, 256]]);
+        write_blocks_dim(&dir, Dimension::End, &[[5, 64, 6, 337]]);
+        assert_eq!(
+            load_blocks_dim(&dir, Dimension::Overworld),
+            vec![[1, 64, 2, 1]]
+        );
+        assert_eq!(
+            load_blocks_dim(&dir, Dimension::Nether),
+            vec![[3, 70, 4, 256]]
+        );
+        assert_eq!(load_blocks_dim(&dir, Dimension::End), vec![[5, 64, 6, 337]]);
+        assert!(
+            world_path(&dir).join("states.json").exists(),
+            "Overworld à la racine"
+        );
+        assert!(
+            nether.join("states.json").exists(),
+            "Nether dans dimensions/"
+        );
+        assert!(end.join("states.json").exists(), "End dans dimensions/");
+        // Les trois dimensions sont bien séparées (aucun écrasement).
+        assert_ne!(
+            world_path(&dir).join("states.json"),
+            end.join("states.json")
+        );
+
+        // **Migration** : un `states.json` racine (sauvegarde d'avant P7) est
+        // lu comme l'Overworld et laisse le Nether vide ; le Nether déjà écrit
+        // n'affecte pas la lecture de l'Overworld.
+        assert_eq!(load_states_dim(&dir, Dimension::Overworld).len(), 1);
+        assert_eq!(load_states_dim(&dir, Dimension::Nether).len(), 1);
+        // Un second monde (racine seule, format d'avant P7) : Nether vide.
+        let legacy_dir = format!("{dir}_legacy");
+        std::fs::create_dir_all(world_path(&legacy_dir)).unwrap();
+        std::fs::write(
+            world_path(&legacy_dir).join("states.json"),
+            r#"{"format":2,"blocks":[[9,9,9,1]]}"#,
+        )
+        .unwrap();
+        assert_eq!(load_states_dim(&legacy_dir, Dimension::Overworld).len(), 1);
+        assert!(load_states_dim(&legacy_dir, Dimension::Nether).is_empty());
+        let _ = std::fs::remove_dir_all(world_path(&legacy_dir));
+
+        // Block entities par dimension (format 1, fichier absent → vide).
+        let entities = vec![SavedBlockEntity {
+            pos: [4, 70, 4],
+            kind: "chest".into(),
+            slots: vec![Some(SavedStack {
+                id: 1,
+                count: 3,
+                item: false,
+            })],
+            data: HashMap::new(),
+            metas: Vec::new(),
+            extra: HashMap::new(),
+        }];
+        write_block_entities_dim(&dir, Dimension::Nether, &entities);
+        assert_eq!(load_block_entities_dim(&dir, Dimension::Nether), entities);
+        assert!(load_block_entities_dim(&dir, Dimension::Overworld).is_empty());
+        assert!(nether.join("block_entities.json").exists());
+
+        let _ = std::fs::remove_dir_all(world_path(&dir));
+    }
+
+    /// Écrit un faux `level.dat` (NBT gzip minimal) : un monde Java lisible.
+    fn write_fake_java(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let data = Tag::Compound(vec![
+            ("LevelName".to_string(), Tag::String(name.to_string())),
+            ("DataVersion".to_string(), Tag::Int(3465)),
+        ]);
+        let root = nbt::Root::new(Tag::Compound(vec![("Data".to_string(), data)]));
+        std::fs::write(dir.join("level.dat"), nbt::write_gzip(&root).unwrap()).unwrap();
+    }
+
+    /// `resolve_world_path` : guillemets, `~`, absolu, base, repli cwd.
+    #[test]
+    fn resolve_world_path_regles() {
+        let root = tmp_root("resolve");
+        std::fs::create_dir_all(root.join("Sub")).unwrap();
+        // Guillemets et espaces retirés.
+        assert_eq!(
+            resolve_world_path("  \"Sub\"  ", &root).unwrap(),
+            root.join("Sub")
+        );
+        assert_eq!(
+            resolve_world_path("'Sub'", &root).unwrap(),
+            root.join("Sub")
+        );
+        // Chemin absolu conservé tel quel.
+        let abs = root.join("Sub");
+        assert_eq!(
+            resolve_world_path(abs.to_str().unwrap(), &root).unwrap(),
+            abs
+        );
+        // Vide refusé.
+        assert!(resolve_world_path("   ", &root).is_err());
+        // Repli relatif au cwd quand `base` ne contient pas le chemin.
+        assert_eq!(
+            resolve_world_path("no_such_dir_xyz", &root).unwrap(),
+            PathBuf::from("no_such_dir_xyz")
+        );
+        // `~` développé (dossier personnel absolu) si HOME est défini.
+        if std::env::var_os("HOME").is_some() {
+            assert!(resolve_world_path("~", &root).unwrap().is_absolute());
+            assert!(resolve_world_path("~/x", &root).unwrap().is_absolute());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Import : copie dans `saves`, ignore `session.lock`, dossier unique,
+    /// source jamais modifiée.
+    #[test]
+    fn copy_java_world_importe_et_ignore_session_lock() {
+        let root = tmp_root("javacopy");
+        let saves = root.join("saves");
+        let src = root.join("ExternalWorld");
+        write_fake_java(&src, "External");
+        std::fs::write(src.join("session.lock"), b"lock").unwrap();
+        std::fs::create_dir_all(src.join("region")).unwrap();
+        std::fs::write(src.join("region/r.0.0.mca"), b"mca").unwrap();
+
+        let save = copy_java_world(&src, &saves).unwrap();
+        assert!(save.is_java());
+        assert_eq!(save.dir, "ExternalWorld");
+        assert_eq!(save.name, "External");
+        assert_eq!(save.data_version, 3465);
+        assert!(saves.join(&save.dir).join("level.dat").is_file());
+        assert!(saves.join(&save.dir).join("region/r.0.0.mca").is_file());
+        assert!(
+            !saves.join(&save.dir).join("session.lock").exists(),
+            "session.lock ignoré à la copie"
+        );
+        // La source n'est jamais écrite : son verrou reste en place.
+        assert!(src.join("session.lock").exists());
+        assert!(src.join("region/r.0.0.mca").exists());
+
+        // Second import : le dossier reçoit un nom unique.
+        let save2 = copy_java_world(&src, &saves).unwrap();
+        assert_eq!(save2.dir, "ExternalWorld (1)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Import depuis une archive `.zip` (dossier racine détecté, `session.lock`
+    /// ignoré, nom issu du fichier zip).
+    #[test]
+    fn copy_java_world_depuis_zip() {
+        use std::io::Write;
+        let root = tmp_root("javazip");
+        let saves = root.join("saves");
+        let src = root.join("ZipWorld");
+        write_fake_java(&src, "Zippy");
+        std::fs::write(src.join("session.lock"), b"lock").unwrap();
+
+        let zip_path = root.join("MyDownload.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("MyDownload/level.dat", opts).unwrap();
+            zw.write_all(&std::fs::read(src.join("level.dat")).unwrap())
+                .unwrap();
+            zw.start_file("MyDownload/session.lock", opts).unwrap();
+            zw.write_all(b"lock").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let save = copy_java_world(&zip_path, &saves).unwrap();
+        assert_eq!(save.dir, "MyDownload");
+        assert_eq!(save.name, "Zippy");
+        assert!(saves.join(&save.dir).join("level.dat").is_file());
+        assert!(
+            !saves.join(&save.dir).join("session.lock").exists(),
+            "session.lock de l'archive ignoré"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Import : source sans `level.dat` refusée ; destination dans la source
+    /// refusée.
+    #[test]
+    fn copy_java_world_refuse_source_invalide_et_destination_interne() {
+        let root = tmp_root("javabad");
+        let saves = root.join("saves");
+        let src = root.join("NotAWorld");
+        std::fs::create_dir_all(&src).unwrap();
+        assert!(copy_java_world(&src, &saves).is_err(), "level.dat requis");
+
+        // Destination à l'intérieur de la source (copie infinie).
+        write_fake_java(&src, "Inside");
+        let inside = src.join("saves");
+        let err = match copy_java_world(&src, &inside) {
+            Err(e) => e,
+            Ok(_) => panic!("destination à l'intérieur de la source acceptée"),
+        };
+        assert!(err.contains("intérieur"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Export : copie vers `<dossier>_rustexport`, jamais d'écrasement.
+    #[test]
+    fn export_copy_n_ecrase_pas() {
+        let root = tmp_root("exportcopy");
+        let saves = root.join("saves");
+        let src = saves.join("MyWorld");
+        write_fake_java(&src, "MyWorld");
+        let save = WorldSave {
+            dir: "MyWorld".into(),
+            path: src.clone(),
+            format: WorldFormat::Java,
+            ..WorldSave::default()
+        };
+        let backups = root.join("backups");
+        let p1 = export_copy(&save, &backups).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "MyWorld_rustexport");
+        assert!(p1.join("level.dat").is_file());
+        let p2 = export_copy(&save, &backups).unwrap();
+        assert_eq!(p2.file_name().unwrap(), "MyWorld_rustexport_1");
+        assert!(p2.join("level.dat").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Aller-retour `entities.json` : villageois (métier/niveau/XP), item
+    /// enchanté (ItemMeta), bateau, boss (phase/PV), raid, pêche.
+    #[test]
+    fn entities_round_trip_villager_item_boat_boss() {
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        use crate::entity::villager::VillagerState;
+        use crate::entity::ItemEntity;
+        use crate::minecraft_data::{ItemMeta, Profession};
+        use crate::world::vehicle::{Boat, BoatKind};
+
+        assert!(
+            crate::minecraft_data::init(),
+            "données Prismarine requises pour régénérer les offres"
+        );
+
+        let base = tmp_root("entities").join("w");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut rng = 0x1234_5678u32;
+        let mut villager = Mob::new(
+            MobKind::Villager,
+            cgmath::Vector3::new(4.5, 70.0, -2.5),
+            &mut rng,
+        );
+        villager.health = 17.0;
+        villager.baby = true;
+        villager.baby_age = 1234;
+        villager.variants.villager_type =
+            Some(crate::render::entity::variants::VillagerType::Desert);
+        let mut state = VillagerState::new(Profession::Librarian, 0xDEAD_BEEF);
+        state.data.level = 3;
+        state.data.xp = 42;
+        state.uses = vec![1, 0, 2];
+        state.home = Some(crate::world::gen::feature::Pos::new(1, 64, 2));
+        villager.villager = Some(state);
+
+        let mut item = ItemEntity::spawn_item(764, 764, 1, 3, 70, 3, &mut rng);
+        let mut meta = ItemMeta::default();
+        assert!(meta.add("sharpness", 5));
+        meta.custom_name = Some("Épée test".to_string());
+        meta.damage = 7;
+        meta.unbreakable = true;
+        item.meta = Some(meta.clone());
+        item.pickup_delay = 5;
+
+        let mut boat = Boat::with_chest(BoatKind::Bamboo, cgmath::Vector3::new(1.0, 62.0, 5.0));
+        boat.passengers[0] = Some(9);
+        boat.yaw = 91.0;
+
+        let entities = SavedEntities {
+            mobs: vec![SavedMob::from_mob(&villager)],
+            items: vec![SavedItemEntity::from_item(&item)],
+            decorations: Vec::new(),
+            armor_stands: Vec::new(),
+            boats: vec![SavedBoat::from_boat(&boat)],
+            minecarts: Vec::new(),
+            bosses: vec![SavedBoss {
+                id: 3,
+                kind: "wither".into(),
+                health: 150.0,
+                position: SavedVec3::new(0.0, 80.0, 0.0),
+                velocity: SavedVec3::new(0.1, 0.0, 0.2),
+                phase: "Flee".into(),
+                phase_ticks: 12,
+                seed: 77,
+                last_phase: "Flee".into(),
+                extra: HashMap::new(),
+            }],
+            next_boss_id: 4,
+            raids: SavedRaidState {
+                bad_omen: 3,
+                hero: Some(SavedHero {
+                    level: 2,
+                    remaining_ticks: 900,
+                }),
+                raids: Vec::new(),
+                raid_seed: 0xFEED,
+                extra: HashMap::new(),
+            },
+            fishing: Some(SavedFishing {
+                cast: true,
+                wait_ticks: 40,
+                bite_ticks: 0,
+                nibble_ticks: 25,
+                wait_lure: 2,
+                bobber_pos: SavedVec3::new(8.0, 61.0, 8.0),
+                lure: 2,
+                luck: 1,
+                in_open_water: true,
+                rod_damage: 13,
+                rod_max_damage: 64,
+                rod_broken: false,
+                rng: 123,
+                last_category: Some("treasure".into()),
+                extra: HashMap::new(),
+            }),
+            fishing_xp: 9,
+            dragon_fight: None,
+        };
+        write_entities_to(&base, &entities);
+        let back = load_entities_from(&base);
+        assert_eq!(back, entities, "aller-retour exact (hors extras)");
+
+        // Métadonnées d'item : enchantement, nom, dégâts et incassable.
+        let restored_item = back.items[0].to_item(&mut rng);
+        let restored_meta = restored_item.meta.as_ref().expect("ItemMeta conservée");
+        assert_eq!(restored_meta.level("sharpness"), 5);
+        assert_eq!(restored_meta.custom_name.as_deref(), Some("Épée test"));
+        assert_eq!(restored_meta.damage, 7);
+        assert!(restored_meta.unbreakable);
+
+        // Villageois : profession, niveau, XP et POI.
+        let restored_villager = back.mobs[0].to_mob(&mut rng).expect("mob relu");
+        let state = restored_villager
+            .villager
+            .as_ref()
+            .expect("villageois relu");
+        assert_eq!(state.data.profession, Profession::Librarian);
+        assert_eq!(state.level(), 3);
+        assert_eq!(state.xp(), 42);
+        assert_eq!(
+            state.home,
+            Some(crate::world::gen::feature::Pos::new(1, 64, 2))
+        );
+        // Offres accumulées par niveau (Vanilla `updateTrades` : 2 par niveau) :
+        // les trois compteurs sauvegardés sont conservés en tête de liste.
+        assert_eq!(&state.uses[..3], &[1, 0, 2]);
+        assert!(state.uses[3..].iter().all(|used| *used == 0));
+
+        let restored_boat = back.boats[0].to_boat().expect("bateau relu");
+        assert_eq!(restored_boat.kind, BoatKind::Bamboo);
+        assert!(restored_boat.chest);
+        assert_eq!(restored_boat.passengers[0], Some(9));
+
+        assert_eq!(back.bosses[0].phase, "Flee");
+        assert_eq!(back.bosses[0].health, 150.0);
+        assert_eq!(back.raids.bad_omen, 3);
+        assert_eq!(back.fishing.as_ref().unwrap().rod_damage, 13);
+        std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// Cheval : `Tame`, `Owner`, selle, armure et coffre 15 slots font
+    /// l'aller-retour `SavedMob`.
+    #[test]
+    fn horse_equipment_roundtrip_native() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 5u32;
+        let mut horse = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Donkey,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        horse.horse_tamed = true;
+        horse.horse_owner = Some([1, -2, 3, -4]);
+        horse.horse_max_health = 23.0;
+        horse.horse_movement_speed = 0.2814;
+        horse.horse_jump_strength = 0.7351;
+        horse.horse_saddled = true;
+        horse.horse_chest = true;
+        horse.variants.horse_armor =
+            Some(crate::render::entity::variants::HorseArmor::Diamond);
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap() as u16;
+        horse.horse_storage[0] = crate::inventory::ItemStack::new(stone, 32);
+        horse.horse_storage[14] = crate::inventory::ItemStack::new(stone, 7);
+
+        let saved = SavedMob::from_mob(&horse);
+        assert_eq!(saved.horse_owner, Some([1, -2, 3, -4]));
+        assert!((saved.horse_movement_speed - 0.2814).abs() < 1e-6);
+        assert!(saved.horse_saddle.is_some());
+        assert!(saved.horse_armor_item.is_some());
+        assert_eq!(saved.horse_storage.len(), 15);
+        assert_eq!(saved.horse_storage[14].count, 7);
+
+        let back = saved.to_mob(&mut rng).expect("cheval relu");
+        assert!(back.horse_tamed);
+        assert_eq!(back.horse_owner, Some([1, -2, 3, -4]));
+        assert!((back.horse_max_health - 23.0).abs() < 1e-6);
+        assert!((back.horse_movement_speed - 0.2814).abs() < 1e-6);
+        assert!((back.horse_jump_strength - 0.7351).abs() < 1e-6);
+        assert!(back.horse_saddled);
+        assert!(back.horse_chest);
+        assert_eq!(
+            back.variants.horse_armor,
+            Some(crate::render::entity::variants::HorseArmor::Diamond)
+        );
+        assert_eq!(back.horse_storage[0].count, 32);
+        assert_eq!(back.horse_storage[14].count, 7);
+        assert!(back.horse_storage[1].is_empty(), "slots vides conservés");
+    }
+
+    /// Champs de reproduction/apprivoisement : `SavedMob` JSON aller-retour
+    /// (love_cause, forced_age, tame/owner/sitting, trusting, horse_temper),
+    /// y compris 20 PV du loup apprivoisé.
+    #[test]
+    fn breeding_tamable_fields_roundtrip_native() {
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        let mut rng = 31u32;
+        let owner = [11, -22, 33, -44];
+        let cause = [1, 2, 3, 4];
+        let mut wolf = Mob::new(MobKind::Wolf, cgmath::Vector3::new(1.0, 64.0, 2.0), &mut rng);
+        wolf.tame = true;
+        wolf.owner = Some(owner);
+        wolf.sitting = true;
+        wolf.health = 20.0;
+        wolf.in_love = 123;
+        wolf.love_cause = Some(cause);
+        wolf.forced_age = 2400;
+        let saved = SavedMob::from_mob(&wolf);
+        assert_eq!(saved.love_cause, Some(cause));
+        assert_eq!(saved.forced_age, 2400);
+        assert!(saved.tame);
+        assert_eq!(saved.owner, Some(owner));
+        assert!(saved.sitting);
+        // Aller-retour JSON texte (serde) puis reconstruction.
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedMob = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, saved);
+        let back = parsed.to_mob(&mut rng).expect("loup relu");
+        assert!(back.tame);
+        assert_eq!(back.owner, Some(owner));
+        assert!(back.sitting);
+        assert_eq!(back.health, 20.0, "santé max du loup apprivoisé");
+        assert_eq!(back.in_love, 123);
+        assert_eq!(back.love_cause, Some(cause));
+        assert_eq!(back.forced_age, 2400);
+
+        let mut ocelot = Mob::new(MobKind::Ocelot, cgmath::Vector3::new(1.0, 64.0, 2.0), &mut rng);
+        ocelot.trusting = true;
+        let back = SavedMob::from_mob(&ocelot).to_mob(&mut rng).unwrap();
+        assert!(back.trusting);
+
+        let mut horse = Mob::new(MobKind::Horse, cgmath::Vector3::new(1.0, 64.0, 2.0), &mut rng);
+        horse.horse_tamed = true;
+        horse.horse_owner = Some(owner);
+        horse.horse_temper = 77;
+        let back = SavedMob::from_mob(&horse).to_mob(&mut rng).unwrap();
+        assert!(back.horse_tamed);
+        assert_eq!(back.horse_owner, Some(owner));
+        assert_eq!(back.horse_temper, 77);
+    }
+
+    /// Les champs JSON inconnus (fichier et enregistrements) survivent à un
+    /// chargement puis réécriture.
+    #[test]
+    fn entities_preserve_unknown_fields() {
+        let base = tmp_root("entities_extra").join("w");
+        std::fs::create_dir_all(&base).unwrap();
+        let raw = serde_json::json!({
+            "format": 1,
+            "future_top": {"x": 1},
+            "mobs": [{
+                "kind": "minecraft:pig",
+                "position": {"x": 1.0, "y": 2.0, "z": 3.0},
+                "velocity": {"x": 0.0, "y": 0.0, "z": 0.0},
+                "yaw": 0.0,
+                "head_yaw": 0.0,
+                "head_pitch": 0.0,
+                "health": 10.0,
+                "future_mob_field": [1, 2, 3]
+            }],
+            "items": [],
+            "boats": [],
+            "minecarts": [],
+            "bosses": [],
+            "raids": {},
+            "fishing": null
+        });
+        std::fs::write(base.join("entities.json"), raw.to_string()).unwrap();
+        let loaded = load_entities_from(&base);
+        assert_eq!(loaded.mobs.len(), 1);
+        write_entities_to(&base, &loaded);
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("entities.json")).unwrap())
+                .unwrap();
+        assert_eq!(value["future_top"]["x"], 1);
+        assert_eq!(
+            value["mobs"][0]["future_mob_field"],
+            serde_json::json!([1, 2, 3])
+        );
+
+        // POI : même garantie.
+        let raw = serde_json::json!({
+            "format": 1,
+            "future_poi_top": true,
+            "pois": [{
+                "pos": [0, 64, 0],
+                "kind": "home",
+                "free_tickets": 0,
+                "max_tickets": 1,
+                "future_poi_field": "gardé"
+            }]
+        });
+        std::fs::write(base.join("poi.json"), raw.to_string()).unwrap();
+        let pois = load_pois_from(&base);
+        assert_eq!(pois.len(), 1);
+        write_pois_to(&base, &pois);
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(base.join("poi.json")).unwrap()).unwrap();
+        assert_eq!(value["future_poi_top"], true);
+        assert_eq!(value["pois"][0]["future_poi_field"], "gardé");
+        std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// POI : aller-retour des tickets et restauration idempotente (aucun
+    /// doublon quand un chunk régénère les mêmes POI).
+    #[test]
+    fn poi_round_trip_and_restore_is_idempotent() {
+        use crate::world::gen::feature::Pos;
+        use crate::world::poi::{PoiManager, PoiType};
+
+        let base = tmp_root("poi").join("w");
+        let mut manager = PoiManager::new();
+        manager
+            .add_default(Pos::new(3, 64, 4), PoiType::Home)
+            .unwrap();
+        manager
+            .add(Pos::new(5, 64, 5), PoiType::Meeting, 10)
+            .unwrap();
+        manager.reserve(Pos::new(3, 64, 4)).unwrap();
+        let saved = snapshot_pois(&manager);
+        write_pois_to(&base, &saved);
+        let back = load_pois_from(&base);
+        assert_eq!(back, saved);
+        let mut restored = PoiManager::new();
+        restore_pois(&mut restored, &back);
+        restore_pois(&mut restored, &back);
+        assert_eq!(restored.len(), manager.len(), "aucun doublon");
+        assert_eq!(
+            restored.get(Pos::new(3, 64, 4)).unwrap().free_tickets,
+            0,
+            "tickets réservés conservés"
+        );
+        assert_eq!(restored.get(Pos::new(5, 64, 5)).unwrap().free_tickets, 10);
+        std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// Cache de lumière : aller-retour zlib, atomicité et invalidation par
+    /// empreinte (états/level) ou version.
+    #[test]
+    fn light_cache_round_trip_and_invalidation() {
+        let count = crate::world::chunk::Chunk::block_count();
+        let states = vec![[1i64, 64, 2, 3], [-5, 70, 9, 12]];
+        let fp = light_cache_fingerprint(42, 0, true, Dimension::Overworld, &states);
+        // Toute variation de level ou d'état change l'empreinte.
+        assert_ne!(
+            fp,
+            light_cache_fingerprint(43, 0, true, Dimension::Overworld, &states)
+        );
+        assert_ne!(
+            fp,
+            light_cache_fingerprint(42, 1, true, Dimension::Overworld, &states)
+        );
+        assert_ne!(
+            fp,
+            light_cache_fingerprint(42, 0, false, Dimension::Overworld, &states)
+        );
+        assert_ne!(
+            fp,
+            light_cache_fingerprint(42, 0, true, Dimension::Nether, &states)
+        );
+        assert_ne!(
+            fp,
+            light_cache_fingerprint(
+                42,
+                0,
+                true,
+                Dimension::Overworld,
+                &[[1, 64, 2, 4], [-5, 70, 9, 12]]
+            )
+        );
+
+        let a = vec![0x5Au8; count];
+        let b = vec![0xA5u8; count];
+        let base = tmp_root("lightcache");
+        let mut writer = LightCacheWriter::new(fp);
+        writer.add((0, 0), &a);
+        writer.add((-3, 7), &b);
+        let size = writer.write_at(&base).unwrap();
+        assert!(size > 0);
+        assert!(light_cache_path_at(&base).is_file());
+        assert!(!base.join("light.bin.tmp").exists(), "écriture atomique");
+
+        let cache = load_light_cache_at(&base, fp).expect("cache valide");
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.chunk((0, 0)).unwrap(), a);
+        assert_eq!(cache.chunk((-3, 7)).unwrap(), b);
+        assert!(cache.chunk((99, 99)).is_none());
+        // Empreinte différente (états/level modifiés) : cache rejeté.
+        assert!(load_light_cache_at(&base, fp ^ 1).is_none());
+        // Version inconnue : cache rejeté.
+        let path = light_cache_path_at(&base);
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[8] = 0xFF;
+        std::fs::write(&path, &raw).unwrap();
+        assert!(load_light_cache_at(&base, fp).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Cadre/tableau natif : capture JSON → reconstruction identique.
+    #[test]
+    fn saved_decoration_round_trip() {
+        use crate::entity::decoration::{Decoration, ItemFrame, Painting};
+        use crate::world::chunk::Face;
+        let mut frame = ItemFrame::new([1, 70, 2], Face::East, true, Some([1, 2, 3, 4]));
+        frame.rotation = 3;
+        frame.item = crate::inventory::ItemStack {
+            id: 264,
+            count: 1,
+            item: true,
+            ..Default::default()
+        };
+        let decoration = Decoration::Frame(frame.clone());
+        let saved = SavedDecoration::from_decoration(&decoration);
+        assert_eq!(saved.kind, "glow_item_frame");
+        assert_eq!(saved.to_decoration(), Some(decoration));
+
+        let painting =
+            Painting::new([4, 64, 4], Face::North, "bust", None).expect("variante");
+        let decoration = Decoration::Painting(painting);
+        let saved = SavedDecoration::from_decoration(&decoration);
+        assert_eq!(saved.kind, "painting");
+        assert_eq!(saved.to_decoration(), Some(decoration));
+    }
+
+    /// `Item.tag` d'un cadre : enchantement, `Damage` et champ inconnu
+    /// conservés à l'aller-retour JSON, fichier natif et ancien format.
+    #[test]
+    fn saved_decoration_conserve_item_tag() {
+        use crate::entity::decoration::{Decoration, ItemFrame};
+        use crate::minecraft_data::{EnchantmentInstance, ItemMeta};
+        use crate::world::chunk::Face;
+        let mut frame = ItemFrame::new([1, 70, 2], Face::North, false, Some([5, 6, 7, 8]));
+        frame.item = crate::inventory::ItemStack {
+            id: 264,
+            count: 1,
+            item: true,
+            ..Default::default()
+        };
+        let mut meta = ItemMeta::default();
+        meta.enchantments
+            .push(EnchantmentInstance::new("minecraft:sharpness", 3));
+        meta.damage = 42;
+        frame.set_item_meta(&meta);
+        // Champ non modélisé (`CustomModelData`) : doit survivre aussi.
+        if let Some(Tag::Compound(outer)) = frame.item_raw.as_mut() {
+            if let Some(Tag::Compound(tag)) =
+                outer.iter_mut().find(|(k, _)| k == "tag").map(|(_, v)| v)
+            {
+                tag.push(("CustomModelData".to_string(), Tag::Int(1234)));
+            }
+        }
+        let decoration = Decoration::Frame(frame.clone());
+        let saved = SavedDecoration::from_decoration(&decoration);
+        let saved_meta = saved.item_meta.as_ref().expect("tag conservé");
+        assert_eq!(saved_meta.damage, 42);
+        assert!(saved_meta
+            .enchantments
+            .iter()
+            .any(|(id, level)| id.contains("sharpness") && *level == 3));
+        assert!(saved_meta.nbt.is_some(), "compound complet encodé");
+
+        // JSON : le champ est écrit et relu.
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(json.contains("item_meta"), "{json}");
+        let reread: SavedDecoration = serde_json::from_str(&json).unwrap();
+        assert_eq!(reread, saved);
+
+        // Fichier natif réel (`entities.json`).
+        let base = tmp_root("decoration_tag");
+        let entities = SavedEntities {
+            decorations: vec![saved.clone()],
+            ..Default::default()
+        };
+        write_entities_to(&base, &entities);
+        let from_disk = load_entities_from(&base);
+        assert_eq!(from_disk.decorations, vec![saved.clone()]);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Reconstruction : `item_raw` et `ItemMeta` restaurés à l'identique.
+        let Some(Decoration::Frame(back)) = saved.to_decoration() else {
+            panic!("cadre attendu");
+        };
+        let back_meta = back.item_meta().expect("métadonnée restaurée");
+        assert_eq!(back_meta.damage, 42);
+        assert_eq!(back_meta.enchantments, meta.enchantments);
+        assert_eq!(back, frame, "compound `Item` identique");
+
+        // Ancien format (sans `item_meta`) : lisible, cadre intact.
+        let old: SavedDecoration = serde_json::from_str(
+            r#"{"kind":"item_frame","tile":[1,70,2],"direction":2,"rotation":0,
+                "item_id":264,"item":true,"item_count":1,"variant":"","uuid":null}"#,
+        )
+        .unwrap();
+        assert!(old.item_meta.is_none());
+        let Some(Decoration::Frame(old_frame)) = old.to_decoration() else {
+            panic!("ancien cadre relu");
+        };
+        assert_eq!(old_frame.item.id, 264);
+        assert!(old_frame.item_raw.is_none());
+    }
+
+    /// `DragonFight` natif : état complet relu à l'identique, et absence du
+    /// champ (ancien `entities.json`) sans erreur.
+    #[test]
+    fn dragon_fight_native_round_trip() {
+        use crate::entity::boss::{
+            DragonFight, DragonRespawnAnimation, FightSpike,
+        };
+        let spikes = (0..10)
+            .map(|i| FightSpike::new(40 - i * 5, i * 6 - 20, 80 + i, 2 + i, i == 1))
+            .collect();
+        let mut fight = DragonFight::new(0x1234_5678, [0, 0, 0], [0, 61, 0], spikes);
+        fight.set_dragon_killed();
+        fight.dragon_killed = true;
+        fight.dragon_uuid = Some([1, 2, 3, 4]);
+        fight.needs_state_scanning = false;
+        fight.crystals[0].alive = false;
+        fight.update_crystal_count();
+        fight.crystals[1].beam_target = Some([10, 90, -4]);
+        fight.crystals[1].time = 321;
+        fight.respawn_stage = Some(DragonRespawnAnimation::SummoningPillars);
+        fight.respawn_time = 37;
+        fight.respawn_crystals = vec![1, 2, 3, 4];
+        fight.gateways.truncate(17);
+
+        let saved = SavedDragonFight::from_fight(&fight);
+        assert_eq!(saved.dragon_killed, fight.dragon_killed);
+        assert_eq!(saved.previously_killed, fight.previously_killed);
+        assert_eq!(saved.dragon_uuid, Some([1, 2, 3, 4]));
+        assert_eq!(saved.gateways.len(), 17);
+        assert_eq!(saved.respawn_stage.as_deref(), Some("SUMMONING_PILLARS"));
+        assert_eq!(saved.crystals.len(), 10);
+        assert!(!saved.crystals[0].alive);
+
+        let back = saved.to_fight();
+        assert_eq!(back, fight, "état pur du combat identique");
+
+        // `entities.json` : sérialisation complète (nouveau champ).
+        let entities = SavedEntities {
+            dragon_fight: Some(saved.clone()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&entities).unwrap();
+        assert!(json.contains("dragon_fight"), "{json}");
+        let reread: SavedEntities = serde_json::from_str(&json).unwrap();
+        assert_eq!(reread.dragon_fight, Some(saved.clone()));
+        assert_eq!(reread.dragon_fight.unwrap().to_fight(), fight);
+
+        // Fichier natif réel (`entities.json`) : même état après écriture.
+        let base = tmp_root("dragon_fight_entities");
+        write_entities_to(&base, &entities);
+        let from_disk = load_entities_from(&base);
+        assert_eq!(from_disk.dragon_fight, Some(saved));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Non-régression : ancien fichier sans `dragon_fight`.
+        let old: SavedEntities = serde_json::from_str("{}").unwrap();
+        assert!(old.dragon_fight.is_none());
+    }
+
+    /// `Data.DragonFight` d'un `level.dat` Java : champs Vanilla relus,
+    /// cristaux/piliers reconstruits depuis la graine (lecture seule).
+    #[test]
+    fn java_dragon_fight_is_read_from_level_dat() {
+        let dir = tmp_root("java_dragon_fight");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dragon_fight = Tag::Compound(vec![
+            ("DragonKilled".to_string(), Tag::Byte(1)),
+            ("PreviouslyKilled".to_string(), Tag::Byte(1)),
+            ("Dragon".to_string(), Tag::IntArray(vec![11, 22, 33, 44])),
+            (
+                "Gateways".to_string(),
+                Tag::List {
+                    elem_type: 3,
+                    items: vec![Tag::Int(3), Tag::Int(7), Tag::Int(19)],
+                },
+            ),
+            (
+                "ExitPortalLocation".to_string(),
+                Tag::IntArray(vec![0, 61, 0]),
+            ),
+        ]);
+        let data = Tag::Compound(vec![
+            ("LevelName".to_string(), Tag::String("java".to_string())),
+            ("DataVersion".to_string(), Tag::Int(3465)),
+            ("DragonFight".to_string(), dragon_fight),
+        ]);
+        let root = nbt::Root::new(Tag::Compound(vec![("Data".to_string(), data)]));
+        std::fs::write(dir.join("level.dat"), nbt::write_gzip(&root).unwrap()).unwrap();
+
+        let saved = load_java_dragon_fight(&dir, 42).expect("DragonFight lu");
+        assert!(saved.dragon_killed);
+        assert!(saved.previously_killed);
+        assert_eq!(saved.dragon_uuid, Some([11, 22, 33, 44]));
+        assert_eq!(saved.gateways, vec![3, 7, 19]);
+        assert_eq!(saved.exit_portal_location, Some([0, 61, 0]));
+        assert_eq!(saved.crystals.len(), 10, "cristaux reconstruits");
+        assert_eq!(saved.spikes.len(), 10);
+        assert!(saved.crystals.iter().all(|crystal| crystal.alive));
+        assert!(!saved.needs_state_scanning);
+
+        // Monde sans compound : `None` (pas de combat inventé).
+        let other = tmp_root("java_no_dragon_fight");
+        write_fake_java(&other, "plain");
+        assert!(load_java_dragon_fight(&other, 42).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// Monde Java avec des entités `minecraft:end_crystal` dans `DIM1/entities`
+    /// : 9 cristaux importés quand un pilier a été détruit (pas 10 reconstruits),
+    /// `Pos`/`BeamTarget`/`ShowBottom`/UUID relus ; sans entité cristal, repli
+    /// sur les 10 piliers de la graine (compatibilité).
+    #[test]
+    fn java_dragon_fight_imports_end_crystal_entities() {
+        let dir = tmp_root("java_dragon_crystals");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dragon_fight = Tag::Compound(vec![
+            ("DragonKilled".to_string(), Tag::Byte(0)),
+            (
+                "ExitPortalLocation".to_string(),
+                Tag::IntArray(vec![0, 61, 0]),
+            ),
+        ]);
+        let data = Tag::Compound(vec![
+            ("LevelName".to_string(), Tag::String("java".to_string())),
+            ("DataVersion".to_string(), Tag::Int(3465)),
+            ("DragonFight".to_string(), dragon_fight),
+        ]);
+        let root = nbt::Root::new(Tag::Compound(vec![("Data".to_string(), data)]));
+        let level_bytes = nbt::write_gzip(&root).unwrap();
+        std::fs::write(dir.join("level.dat"), &level_bytes).unwrap();
+
+        let spikes = crate::world::gen::chunk_gen::end_spikes(42);
+        let entities_dir = dir.join("DIM1").join("entities");
+        std::fs::create_dir_all(&entities_dir).unwrap();
+        let mut entities = Vec::new();
+        for (index, spike) in spikes.iter().take(9).enumerate() {
+            let engine_x = spike.center_x as f32 + 0.5;
+            let engine_y = (spike.height + 1) as f32;
+            let engine_z = spike.center_z as f32 + 0.5;
+            let mut fields: Vec<(String, Tag)> = vec![
+                (
+                    "id".to_string(),
+                    Tag::String("minecraft:end_crystal".to_string()),
+                ),
+                (
+                    "UUID".to_string(),
+                    Tag::IntArray(vec![100 + index as i32, 2, 3, 4]),
+                ),
+                (
+                    "Pos".to_string(),
+                    Tag::List {
+                        elem_type: 6,
+                        items: vec![
+                            Tag::Double(engine_x as f64),
+                            // `Pos` Java = y moteur − 64 (convention entités).
+                            Tag::Double((engine_y - 64.0) as f64),
+                            Tag::Double(engine_z as f64),
+                        ],
+                    },
+                ),
+                (
+                    "ShowBottom".to_string(),
+                    Tag::Byte(if index == 0 { 0 } else { 1 }),
+                ),
+            ];
+            if index == 0 {
+                // `BeamTarget` Java y=80 → moteur 144.
+                fields.push((
+                    "BeamTarget".to_string(),
+                    Tag::Compound(vec![
+                        ("X".to_string(), Tag::Int(3)),
+                        ("Y".to_string(), Tag::Int(80)),
+                        ("Z".to_string(), Tag::Int(-7)),
+                    ]),
+                ));
+            }
+            entities.push(Tag::Compound(fields));
+        }
+        // Entité d'un autre type : ignorée.
+        entities.push(Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:zombie".to_string()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(vec![9, 9, 9, 9])),
+            (
+                "Pos".to_string(),
+                Tag::List {
+                    elem_type: 6,
+                    items: vec![
+                        Tag::Double(0.0),
+                        Tag::Double(64.0),
+                        Tag::Double(0.0),
+                    ],
+                },
+            ),
+        ]));
+        mc_anvil::region::write_region(
+            entities_dir.join("r.0.0.mca"),
+            &[mc_anvil::region::ChunkRecord {
+                local_x: 0,
+                local_z: 0,
+                timestamp: 1,
+                nbt: nbt::Root::new(Tag::Compound(vec![
+                    ("DataVersion".to_string(), Tag::Int(3465)),
+                    ("Position".to_string(), Tag::IntArray(vec![0, 0])),
+                    (
+                        "Entities".to_string(),
+                        Tag::List {
+                            elem_type: 10,
+                            items: entities,
+                        },
+                    ),
+                ])),
+            }],
+        )
+        .unwrap();
+
+        let saved = load_java_dragon_fight(&dir, 42).expect("DragonFight lu");
+        assert_eq!(
+            saved.crystals.len(),
+            9,
+            "9 cristaux importés (un pilier détruit), pas 10 reconstruits"
+        );
+        assert!(saved.crystals.iter().all(|crystal| crystal.alive));
+        assert!(
+            saved.crystals.iter().all(|crystal| crystal.uuid.is_some()),
+            "UUID relu"
+        );
+        let first = &saved.crystals[0];
+        assert_eq!(first.beam_target, Some([3, 144, -7]), "BeamTarget relu");
+        assert!(!first.show_bottom, "ShowBottom relu");
+        assert_eq!(first.uuid, Some([100, 2, 3, 4]));
+        assert!((first.position.x - (spikes[0].center_x as f32 + 0.5)).abs() < 1e-3);
+        assert!((first.position.y - (spikes[0].height + 1) as f32).abs() < 1e-3);
+        assert!((first.position.z - (spikes[0].center_z as f32 + 0.5)).abs() < 1e-3);
+        assert!(saved.crystals[1].beam_target.is_none());
+        assert!(saved.crystals[1].show_bottom);
+        assert_eq!(saved.crystals[1].uuid, Some([101, 2, 3, 4]));
+        assert_eq!(saved.spikes.len(), 10, "piliers de la graine toujours présents");
+
+        // Repli : seule une entité non-cristal est présente → 10 piliers.
+        let fallback = tmp_root("java_dragon_crystals_fallback");
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::write(fallback.join("level.dat"), &level_bytes).unwrap();
+        let fb_entities = fallback.join("DIM1").join("entities");
+        std::fs::create_dir_all(&fb_entities).unwrap();
+        mc_anvil::region::write_region(
+            fb_entities.join("r.0.0.mca"),
+            &[mc_anvil::region::ChunkRecord {
+                local_x: 0,
+                local_z: 0,
+                timestamp: 1,
+                nbt: nbt::Root::new(Tag::Compound(vec![
+                    ("DataVersion".to_string(), Tag::Int(3465)),
+                    (
+                        "Entities".to_string(),
+                        Tag::List {
+                            elem_type: 10,
+                            items: vec![Tag::Compound(vec![
+                                (
+                                    "id".to_string(),
+                                    Tag::String("minecraft:zombie".to_string()),
+                                ),
+                                (
+                                    "Pos".to_string(),
+                                    Tag::List {
+                                        elem_type: 6,
+                                        items: vec![
+                                            Tag::Double(0.0),
+                                            Tag::Double(64.0),
+                                            Tag::Double(0.0),
+                                        ],
+                                    },
+                                ),
+                            ])],
+                        },
+                    ),
+                ])),
+            }],
+        )
+        .unwrap();
+        let fallback_saved =
+            load_java_dragon_fight(&fallback, 42).expect("DragonFight repli");
+        assert_eq!(fallback_saved.crystals.len(), 10, "repli sur les piliers");
+        assert!(fallback_saved.crystals.iter().all(|crystal| {
+            crystal.alive
+                && crystal.uuid.is_none()
+                && crystal.beam_target.is_none()
+                && crystal.show_bottom
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fallback);
+    }
+
+    #[test]
+    fn armor_stand_sauvegarde_native() {
+        use crate::entity::armor_stand::{ArmorStand, EquipSlot, PosePart, Rotations};
+        let mut stand = ArmorStand::new(cgmath::Vector3::new(1.5, 70.0, 2.5), 180.0, Some([9, 8, 7, 6]));
+        stand.small = true;
+        stand.show_arms = true;
+        stand.disabled_slots = 1 << 9;
+        stand.set_pose(PosePart::Head, Rotations::new(1.0, 2.0, 3.0));
+        stand.set_item(
+            EquipSlot::Head,
+            crate::inventory::ItemStack::new_item(42, 1),
+        );
+        let saved = SavedArmorStand::from_armor_stand(&stand);
+        let back = saved.to_armor_stand();
+        assert_eq!(back, stand);
+    }
+}

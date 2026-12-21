@@ -1,0 +1,4423 @@
+// app/frame.rs - traitement d'une frame de rendu (WindowEvent::RedrawRequested).
+use crate::*;
+
+/// Essence d'un panneau depuis le nom de bloc (`oak_sign`, `oak_wall_sign`,
+/// `oak_hanging_sign`, `oak_wall_hanging_sign`…).
+/// Inconnue → `Oak` (repli documenté, jamais de panic).
+fn sign_wood_from_block(name: &str) -> crate::render::block_entity::SignWood {
+    use crate::render::block_entity::SignWood;
+    let base = name
+        .strip_suffix("_wall_hanging_sign")
+        .or_else(|| name.strip_suffix("_hanging_sign"))
+        .or_else(|| name.strip_suffix("_wall_sign"))
+        .or_else(|| name.strip_suffix("_sign"))
+        .unwrap_or(name);
+    match base {
+        "spruce" => SignWood::Spruce,
+        "birch" => SignWood::Birch,
+        "acacia" => SignWood::Acacia,
+        "jungle" => SignWood::Jungle,
+        "dark_oak" => SignWood::DarkOak,
+        "mangrove" => SignWood::Mangrove,
+        "cherry" => SignWood::Cherry,
+        "bamboo" => SignWood::Bamboo,
+        "crimson" => SignWood::Crimson,
+        "warped" => SignWood::Warped,
+        _ => SignWood::Oak,
+    }
+}
+
+/// Lacet de rendu (modèle face +Z) pour une direction Vanilla `facing`.
+fn facing_yaw_degrees(facing: &str) -> f32 {
+    match facing {
+        // +Z (sud) = 0°, +X (est) = 90°, −Z (nord) = 180°, −X (ouest) = 270°.
+        "east" => 90.0,
+        "north" => 180.0,
+        "west" => 270.0,
+        _ => 0.0,
+    }
+}
+
+/// Lacet du pot décoré : `DecoratedPotRenderer` applique
+/// `180 - facing.toYRot()` ; `facing_yaw_degrees` renvoie `toYRot`.
+fn pot_yaw_degrees(facing: &str) -> f32 {
+    (facing_yaw_degrees(facing) + 180.0).rem_euclid(360.0)
+}
+
+/// Lacet du livre d'un bureau de lecture : `LecternRenderer` applique
+/// `Axis.YP.rotationDegrees(-f)` avec `f = facing.getClockWise().toYRot()`.
+fn lectern_book_yaw(facing: &str) -> f32 {
+    let clockwise = match facing {
+        "north" => "east",
+        "east" => "south",
+        "south" => "west",
+        "west" => "north",
+        _ => "north",
+    };
+    let to_y_rot: f32 = match clockwise {
+        "south" => 0.0,
+        "west" => 90.0,
+        "north" => 180.0,
+        "east" => 270.0,
+        _ => 0.0,
+    };
+    (-to_y_rot).rem_euclid(360.0)
+}
+
+/// Lacet d'un panneau : `rotation` (0..15 × 22,5°) pour un panneau droit ou
+/// suspendu de plafond, `facing` pour un panneau mural (droit ou suspendu,
+/// même convention que le modèle, face +Z).
+fn sign_yaw_degrees(name: &str, state: u16) -> f32 {
+    if name.ends_with("_wall_sign") || name.ends_with("_wall_hanging_sign") {
+        let facing = crate::world::block::property(state, "facing").unwrap_or("south");
+        facing_yaw_degrees(facing)
+    } else {
+        crate::world::block::property(state, "rotation")
+            .and_then(|r| r.parse::<f32>().ok())
+            .map(|r| (r * 22.5).rem_euclid(360.0))
+            .unwrap_or(0.0)
+    }
+}
+
+/// Lacet d'une bannière : `rotation` (0..15 × 22,5°) pour une bannière
+/// debout, `facing` pour une bannière murale (même convention que le modèle).
+fn banner_yaw_degrees(name: &str, state: u16) -> f32 {
+    if name.ends_with("_wall_banner") {
+        let facing = crate::world::block::property(state, "facing").unwrap_or("south");
+        facing_yaw_degrees(facing)
+    } else {
+        crate::world::block::property(state, "rotation")
+            .and_then(|r| r.parse::<f32>().ok())
+            .map(|r| (r * 22.5).rem_euclid(360.0))
+            .unwrap_or(0.0)
+    }
+}
+
+/// Résout le hashname NBT (`cre`) vers le motif de rendu : le hashname est
+/// relié à sa texture par `container::loom`, puis la texture à l'enum de
+/// rendu. Un hashname inconnu (datapack) est ignoré, sans panique.
+fn banner_pattern_kind(
+    hash: &str,
+) -> Option<crate::render::block_entity::BannerPatternKind> {
+    use crate::render::block_entity::BannerPatternKind;
+    let def = crate::container::loom::pattern_def(hash)?;
+    BannerPatternKind::ALL
+        .into_iter()
+        .find(|kind| kind.texture_name() == def.texture)
+}
+
+/// Copie les 4 lignes d'un panneau vers l'interface de rendu, avec la couleur
+/// et le `glow` exposés par [`crate::world::block_entity::SignState`].
+fn render_sign_text(
+    lines: &[String; crate::world::block_entity::SIGN_LINES],
+    color: [f32; 4],
+    glow: bool,
+) -> crate::render::block_entity::SignText {
+    crate::render::block_entity::SignText {
+        lines: (*lines).clone(),
+        color,
+        glow,
+    }
+}
+
+/// Construit les données de rendu des entités décoratives (cadres d'objet,
+/// tableaux) : lumière packée échantillonnée à la position de chaque entité,
+/// item/rotation/variante tels quels. `world` absent → plein ciel.
+fn build_decoration_render_data(
+    decorations: &[crate::entity::decoration::Decoration],
+    world: Option<&World>,
+) -> Vec<crate::render::entity::decoration::DecorationRenderData> {
+    use crate::entity::decoration::Decoration;
+    use crate::render::entity::decoration as rd;
+
+    decorations
+        .iter()
+        .map(|decoration| {
+            let position = decoration.position();
+            let light = world
+                .map(|w| {
+                    w.get_light_world(
+                        position.x.floor() as i32,
+                        position.y.floor() as i32,
+                        position.z.floor() as i32,
+                    )
+                })
+                .unwrap_or(crate::world::chunk::light::FULL_SKY);
+            match decoration {
+                Decoration::Frame(frame) => {
+                    let item = (!frame.item.is_empty()).then_some(frame.item);
+                    let item_name = item
+                        .map(|stack| {
+                            if stack.item {
+                                crate::minecraft_data::item_name_by_id(stack.id as u32)
+                                    .unwrap_or("")
+                            } else {
+                                crate::minecraft_data::block_name(stack.id)
+                            }
+                        })
+                        .unwrap_or("");
+                    let map = item_name == "filled_map";
+                    // `ItemStack.hasFoil()` : métadonnées `tag` de la pile
+                    // préservées dans `ItemFrame.item_raw` (import Java ou
+                    // insertion joueur), plus les items toujours foil.
+                    let foil = item.is_some_and(|_| {
+                        let meta = frame.item_meta();
+                        crate::render::entity::glint::is_foil(
+                            Some(item_name),
+                            meta.as_ref(),
+                        )
+                    });
+                    // `ItemFrame.getFramedMapId()` → `MapItemSavedData.colors`
+                    // et `decorations` (`MapRenderer.renderOnFrame = true`).
+                    let map_data = if map {
+                        crate::world::map::map_id_from_nbt(frame.item_raw.as_ref())
+                            .and_then(crate::world::map::map_data)
+                    } else {
+                        None
+                    };
+                    let map_colors = map_data.as_ref().map(|data| data.colors.clone());
+                    let map_decorations = map_data
+                        .as_ref()
+                        .map(|data| data.decorations.values().cloned().collect())
+                        .unwrap_or_default();
+                    rd::DecorationRenderData::Frame(rd::ItemFrameRenderData {
+                        position: [position.x, position.y, position.z],
+                        direction: frame.direction,
+                        rotation: frame.rotation,
+                        item,
+                        foil,
+                        glow: frame.glow,
+                        map,
+                        map_texture: None,
+                        map_colors,
+                        map_decorations,
+                        light,
+                    })
+                }
+                Decoration::Painting(painting) => {
+                    rd::DecorationRenderData::Painting(rd::PaintingRenderData {
+                        position: [position.x, position.y, position.z],
+                        direction: painting.direction,
+                        variant: painting.variant.clone(),
+                        width: painting.width,
+                        height: painting.height,
+                        light,
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+/// Construit les données de rendu des armor stands : poses, flags, équipement
+/// et lumière packée à la position de chaque entité. `world` absent → plein ciel.
+fn build_armor_stand_render_data(
+    stands: &[crate::entity::armor_stand::ArmorStand],
+    world: Option<&World>,
+    partial: f32,
+) -> Vec<crate::render::entity::armor_stand::ArmorStandRenderData> {
+    use crate::render::entity::armor_stand as rd;
+    stands
+        .iter()
+        .map(|stand| {
+            let light = world
+                .map(|w| {
+                    w.get_light_world(
+                        stand.position.x.floor() as i32,
+                        (stand.position.y + 1.0).floor() as i32,
+                        stand.position.z.floor() as i32,
+                    )
+                })
+                .unwrap_or(crate::world::chunk::light::FULL_SKY);
+            let elapsed = (crate::entity::armor_stand::WOBBLE_TIME - stand.hit_ticks) as f32;
+            let wobble = if stand.hit_ticks > 0 && elapsed < 5.0 {
+                (elapsed / 1.5 * std::f32::consts::PI).sin() * 3.0
+            } else {
+                0.0
+            };
+            let armor = [
+                stand.equipment.feet.stack,
+                stand.equipment.legs.stack,
+                stand.equipment.chest.stack,
+                stand.equipment.head.stack,
+            ];
+            let hands = [
+                stand.equipment.main_hand.stack,
+                stand.equipment.off_hand.stack,
+            ];
+            let position = crate::render::models::lerp_render_position(
+                [
+                    stand.prev_position.x,
+                    stand.prev_position.y,
+                    stand.prev_position.z,
+                ],
+                [stand.position.x, stand.position.y, stand.position.z],
+                partial,
+            );
+            rd::ArmorStandRenderData {
+                position,
+                // `ArmorStand.yRotO` → `Mth.rotLerp` : `LivingEntityRenderer`
+                // interpole le corps (le stand n'a pas de tête articulée).
+                yaw: crate::render::models::lerp_render_yaw(
+                    stand.yaw_prev,
+                    stand.yaw,
+                    partial,
+                ),
+                wobble_degrees: wobble,
+                small: stand.small,
+                show_arms: stand.show_arms,
+                no_base_plate: stand.no_base_plate,
+                invisible: stand.invisible,
+                marker: stand.marker,
+                poses: stand.poses,
+                equipment: rd::equipment_from_stacks(armor, hands),
+                light: Some(light),
+            }
+        })
+        .collect()
+}
+
+/// Blocs `end_portal` / `end_gateway` : le portail n'a pas de block entity
+/// dans le registre générique ; la passerelle porte son état dans
+/// `World::end_gateways` (`world::block_entity::end_gateway`). On les retrouve
+/// par palette de chunk (`contains_block`, O(palette)) puis on ne parcourt que
+/// les rares chunks concernés (`for_each_block`). Les faces de la passerelle
+/// viennent de `Chunk::should_render_face` (`Block.shouldRenderFace`) et
+/// l'âge réel (`TheEndGatewayBlockEntity.age`) est transmis pour l'animation
+/// de spawn/cooldown.
+fn build_end_portal_render_data(
+    world: &World,
+) -> Vec<crate::render::block_entity::BlockEntityRenderData> {
+    use crate::render::block_entity as rb;
+    use crate::world::chunk::Face;
+
+    let portal_id = crate::world::block::portal::end_portal_block_id();
+    let gateway_id = crate::world::block::portal::end_gateway_block_id();
+    let mut out = Vec::new();
+    for chunk_arc in world.chunks.values() {
+        let Ok(chunk) = chunk_arc.lock() else {
+            continue;
+        };
+        let has_portal = chunk.contains_block(portal_id);
+        let has_gateway = chunk.contains_block(gateway_id);
+        if !has_portal && !has_gateway {
+            continue;
+        }
+        chunk.for_each_block(|x, y, z, block| {
+            let kind = if block == portal_id && has_portal {
+                rb::BlockEntityKind::EndPortal {
+                    layers: rb::END_PORTAL_LAYERS,
+                }
+            } else if block == gateway_id && has_gateway {
+                let mut faces = 0u8;
+                for (face, bit) in [
+                    (Face::Down, rb::END_GATEWAY_FACE_DOWN),
+                    (Face::Up, rb::END_GATEWAY_FACE_UP),
+                    (Face::North, rb::END_GATEWAY_FACE_NORTH),
+                    (Face::South, rb::END_GATEWAY_FACE_SOUTH),
+                    (Face::West, rb::END_GATEWAY_FACE_WEST),
+                    (Face::East, rb::END_GATEWAY_FACE_EAST),
+                ] {
+                    if chunk.should_render_face(x, y, z, face) {
+                        faces |= bit;
+                    }
+                }
+                let wx = chunk.chunk_x * 16 + x as i32;
+                let wz = chunk.chunk_z * 16 + z as i32;
+                rb::BlockEntityKind::EndGatewayFaces {
+                    age: crate::world::block_entity::end_gateway::age_at(
+                        world,
+                        (wx, y as i32, wz),
+                    ) as f32,
+                    faces,
+                }
+            } else {
+                return;
+            };
+            out.push(rb::BlockEntityRenderData {
+                kind,
+                position: [
+                    (chunk.chunk_x * 16 + x as i32) as f32,
+                    y as f32,
+                    (chunk.chunk_z * 16 + z as i32) as f32,
+                ],
+                yaw: 0.0,
+                light: chunk.get_light(x, y, z),
+            });
+        });
+    }
+    out
+}
+
+/// Construit les données de rendu des block entities depuis un **snapshot**
+/// lecture seule du registre. `world` (facultatif) affine variante/orientation
+/// et élague les entrées dont le bloc a disparu. Toute donnée absente est
+/// ignorée : aucun accès destructeur, aucune panique.
+///
+/// Variante historique sans fraction de tick (`partial = 0.0`).
+#[cfg(test)]
+fn build_block_entity_render_data(
+    snapshot: &[(
+        crate::world::block_entity::Pos,
+        crate::world::block_entity::BlockEntity,
+    )],
+    world: Option<&World>,
+) -> Vec<crate::render::block_entity::BlockEntityRenderData> {
+    build_block_entity_render_data_partial(snapshot, world, 0.0)
+}
+
+/// Comme [`build_block_entity_render_data`], avec `partial` pour
+/// `ChestLidController.getOpenness(partial)` et
+/// `SkullBlockEntity.getAnimation(partial)`.
+fn build_block_entity_render_data_partial(
+    snapshot: &[(
+        crate::world::block_entity::Pos,
+        crate::world::block_entity::BlockEntity,
+    )],
+    world: Option<&World>,
+    partial: f32,
+) -> Vec<crate::render::block_entity::BlockEntityRenderData> {
+    use crate::render::block_entity as rb;
+    use crate::world::block_entity as wb;
+
+    let mut out = Vec::new();
+    for (pos, be) in snapshot {
+        let (x, y, z) = *pos;
+        let block = world.map(|w| w.get_block_world(x, y, z));
+        let name = block
+            .map(crate::minecraft_data::block_name)
+            .unwrap_or_default();
+
+        // Entrée périmée (bloc cassé/remplacé) : ne rien dessiner. Les coffres
+        // piégés/de l'End restent des coffres pour le rendu même si le registre
+        // ne modélise que le coffre normal.
+        if let Some(id) = block {
+            if id == crate::world::chunk::BLOCK_AIR {
+                continue;
+            }
+            let chest_like = matches!(be, wb::BlockEntity::Chest(_))
+                && matches!(name, "chest" | "trapped_chest" | "ender_chest");
+            if !be.kind().matches_block(id) && !chest_like {
+                continue;
+            }
+        }
+
+        let state = world.map(|w| w.get_state_world(x, y, z)).unwrap_or(0);
+        let position = [x as f32, y as f32, z as f32];
+        let (kind, yaw) = match be {
+            wb::BlockEntity::Chest(c) => {
+                let variant = match name {
+                    "trapped_chest" => rb::ChestVariant::Trapped,
+                    "ender_chest" => rb::ChestVariant::Ender,
+                    _ => rb::ChestVariant::Normal,
+                };
+                let facing = crate::world::block::property(state, "facing").unwrap_or("north");
+                let yaw = facing_yaw_degrees(facing);
+                // Double coffre : Vanilla rend deux moitiés (`DoubleChestRenderer`)
+                // orientées par le même `facing`. On n'émet le couple qu'une
+                // fois, depuis la moitié canonique (min x, puis z) ; l'autre
+                // entrée du registre est ignorée.
+                // Même règle que `block_entity::chest::find_partner` : la paire
+                // se forme uniquement sur l'axe X (les tonneaux/coffres
+                // voisins en Z ne doivent pas être fusionnés au rendu).
+                let partner = world.and_then(|w| {
+                    [(1, 0), (-1, 0)]
+                        .into_iter()
+                        .map(|(dx, dz)| (x + dx, y, z + dz))
+                        .find(|(px, py, pz)| {
+                            crate::minecraft_data::block_name(w.get_block_world(
+                                *px, *py, *pz,
+                            )) == name
+                        })
+                });
+                if let Some(p) = partner {
+                    if (x, z) < (p.0, p.2) {
+                        for (pp, side) in [
+                            ((x, y, z), rb::ChestSide::Left),
+                            (p, rb::ChestSide::Right),
+                        ] {
+                            out.push(rb::BlockEntityRenderData {
+                                kind: rb::BlockEntityKind::DoubleChest {
+                                    variant,
+                                    lid_open: c.lid_open_at(partial),
+                                    side,
+                                },
+                                position: [pp.0 as f32, pp.1 as f32, pp.2 as f32],
+                                yaw,
+                                light: world
+                                    .map(|w| w.get_light_world(pp.0, pp.1, pp.2))
+                                    .unwrap_or(
+                                        crate::world::chunk::light::FULL_SKY,
+                                    ),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                (
+                    rb::BlockEntityKind::Chest {
+                        variant,
+                        lid_open: c.lid_open_at(partial),
+                    },
+                    yaw,
+                )
+            }
+            wb::BlockEntity::Sign(s) => {
+                let wood = sign_wood_from_block(&name);
+                let front = render_sign_text(&s.front, s.text_color(), s.is_glowing());
+                let back = render_sign_text(
+                    &s.back,
+                    s.back_text_color(),
+                    s.is_back_glowing(),
+                );
+                let kind = if name.ends_with("_hanging_sign") {
+                    let wall = name.ends_with("_wall_hanging_sign");
+                    let attached =
+                        crate::world::block::property(state, "attached") == Some("true");
+                    rb::BlockEntityKind::HangingSign {
+                        wood,
+                        front,
+                        back,
+                        wall,
+                        attached,
+                    }
+                } else if name.ends_with("_wall_sign") {
+                    // `*_wall_sign` : planche sans poteau (`SignRenderer` murale).
+                    rb::BlockEntityKind::WallSign { wood, front, back }
+                } else {
+                    rb::BlockEntityKind::Sign { wood, front, back }
+                };
+                (kind, sign_yaw_degrees(&name, state))
+            }
+            wb::BlockEntity::Campfire(c) => (
+                rb::BlockEntityKind::Campfire {
+                    soul: name == "soul_campfire",
+                    lit: c.is_lit(),
+                },
+                0.0,
+            ),
+            wb::BlockEntity::Spawner(_) => (rb::BlockEntityKind::Spawner { spin: 0.0 }, 0.0),
+            wb::BlockEntity::Beacon(b) => {
+                // `getBeamSections` : aucun faisceau à niveau 0 (ou bloqué).
+                if !b.beam_active() {
+                    continue;
+                }
+                (
+                    rb::BlockEntityKind::Beacon {
+                        beam_height: b.render_height(),
+                        color: b.beam_color(),
+                        // `getBeamSections` : une section par verre, hauteur
+                        // scannée et couleur `getTextureDiffuseColors`.
+                        sections: b
+                            .beam_sections
+                            .iter()
+                            .map(|s| rb::BeaconBeamSection {
+                                height: s.height as f32,
+                                color: s.color,
+                            })
+                            .collect(),
+                    },
+                    0.0,
+                )
+            }
+            wb::BlockEntity::Conduit(c) => {
+                // `ConduitRenderer` : `isActive()` choisit la coquille ou la
+                // cage + vent + œil ; `isHunting()` ouvre l'œil.
+                (
+                    rb::BlockEntityKind::Conduit {
+                        active: c.is_active,
+                        eye_open: if c.is_hunting { 1.0 } else { 0.0 },
+                        tick_count: c.tick_count,
+                        active_rotation: c.active_rotation,
+                    },
+                    0.0,
+                )
+            }
+            wb::BlockEntity::Banner(b) => {
+                // `BannerRenderer.renderPatterns` : base teintée puis une
+                // couche par motif ; la couleur vient de `DyeColor`.
+                let patterns = b
+                    .patterns
+                    .iter()
+                    .filter_map(|p| {
+                        banner_pattern_kind(&p.pattern).map(|pattern| rb::BannerPatternLayer {
+                            pattern,
+                            color: crate::container::loom::dye_rgb(p.color),
+                        })
+                    })
+                    .collect();
+                (
+                    rb::BlockEntityKind::Banner {
+                        base_color: crate::container::loom::dye_rgb(b.base_color),
+                        patterns,
+                        standing: !name.ends_with("_wall_banner"),
+                    },
+                    banner_yaw_degrees(&name, state),
+                )
+            }
+            // Crâne / tête (`SkullBlockRenderer`) : `getAnimation(partialTick)`
+            // pour la mâchoire du dragon et les oreilles du piglin ; les autres
+            // têtes gardent le modèle humanoïde. L'animation est l'état client
+            // suivi par `skull::animation_at` (ticker 20 Hz).
+            wb::BlockEntity::Skull(_) => {
+                let id = block.unwrap_or(0);
+                let Some(skull_kind) =
+                    crate::world::block_entity::skull::kind_of_block(id)
+                else {
+                    continue;
+                };
+                let kind = match skull_kind {
+                    crate::world::block_entity::skull::SkullKind::Skeleton => {
+                        rb::SkullType::Skeleton
+                    }
+                    crate::world::block_entity::skull::SkullKind::WitherSkeleton => {
+                        rb::SkullType::WitherSkeleton
+                    }
+                    crate::world::block_entity::skull::SkullKind::Zombie => {
+                        rb::SkullType::Zombie
+                    }
+                    crate::world::block_entity::skull::SkullKind::Player => {
+                        rb::SkullType::Player
+                    }
+                    crate::world::block_entity::skull::SkullKind::Creeper => {
+                        rb::SkullType::Creeper
+                    }
+                    crate::world::block_entity::skull::SkullKind::Dragon => {
+                        rb::SkullType::Dragon
+                    }
+                    crate::world::block_entity::skull::SkullKind::Piglin => {
+                        rb::SkullType::Piglin
+                    }
+                };
+                let wall =
+                    crate::world::block_entity::skull::is_wall_skull_block(id);
+                let yaw = if wall {
+                    facing_yaw_degrees(
+                        crate::world::block::property(state, "facing").unwrap_or("north"),
+                    )
+                } else {
+                    crate::world::block::property(state, "rotation")
+                        .and_then(|r| r.parse::<f32>().ok())
+                        .map(|r| (r * 22.5).rem_euclid(360.0))
+                        .unwrap_or(0.0)
+                };
+                let animation =
+                    crate::world::block_entity::skull::animation_at((x, y, z), partial);
+                (
+                    rb::BlockEntityKind::Skull {
+                        kind,
+                        wall,
+                        animation,
+                    },
+                    yaw,
+                )
+            }
+            // Bloc de structure : indicateur de mode + boîte englobante
+            // (`StructureBlockRenderer`).
+            wb::BlockEntity::Structure(s) => {
+                let mode = match s.mode {
+                    crate::world::block_entity::StructureMode::Save => {
+                        rb::StructureModeRender::Save
+                    }
+                    crate::world::block_entity::StructureMode::Load => {
+                        rb::StructureModeRender::Load
+                    }
+                    crate::world::block_entity::StructureMode::Corner => {
+                        rb::StructureModeRender::Corner
+                    }
+                    crate::world::block_entity::StructureMode::Data => {
+                        rb::StructureModeRender::Data
+                    }
+                };
+                (
+                    rb::BlockEntityKind::Structure {
+                        mode,
+                        offset: [s.pos.0, s.pos.1, s.pos.2],
+                        size: [s.size.0, s.size.1, s.size.2],
+                        show_bounding_box: s.show_bounding_box,
+                    },
+                    0.0,
+                )
+            }
+            // Pot décoré : `DecoratedPotRenderer` rend la base puis une texture
+            // de motif par face. La base (col/plans/faces briques) vient du
+            // modèle de bloc ; ce BER ne superpose que les faces non-briques.
+            wb::BlockEntity::DecoratedPot(p) => {
+                let facing = crate::world::block::property(state, "facing").unwrap_or("north");
+                let suffix = crate::world::block_entity::decorated_pot::pattern_texture;
+                (
+                    rb::BlockEntityKind::DecoratedPot {
+                        back: suffix(&p.back).to_string(),
+                        left: suffix(&p.left).to_string(),
+                        right: suffix(&p.right).to_string(),
+                        front: suffix(&p.front).to_string(),
+                    },
+                    pot_yaw_degrees(facing),
+                )
+            }
+            // Cloche : `BellRenderer` (BER) dessine le corps suspendu ; le
+            // modèle de bloc ne porte que le support/barre. `swing` = `f3`
+            // exact (`ticks + partial` non interpolé ici).
+            wb::BlockEntity::Bell(b) => {
+                let axis = match b.click_direction {
+                    Some(crate::world::chunk::Face::East)
+                    | Some(crate::world::chunk::Face::West) => rb::BellAxis::Z,
+                    _ => rb::BellAxis::X,
+                };
+                (
+                    rb::BlockEntityKind::Bell {
+                        swing: b.swing_radians(),
+                        axis,
+                    },
+                    0.0,
+                )
+            }
+            // Table d'enchantement : `EnchantTableRenderer` (`BookModel`)
+            // dessine le livre flottant ; l'état d'animation complet est
+            // exposé pour reproduire `rot/oRot`, `flip/oFlip` et `open/oOpen`.
+            wb::BlockEntity::EnchantingTable(e) => (
+                rb::BlockEntityKind::EnchantingTableBook {
+                    time: e.time,
+                    rot: e.rot,
+                    o_rot: e.o_rot,
+                    flip: e.flip,
+                    o_flip: e.o_flip,
+                    open: e.open,
+                    o_open: e.o_open,
+                },
+                0.0,
+            ),
+            // Boîte de shulker : `ShulkerBoxRenderer` (couleur du bloc,
+            // `FACING` six directions, animation `progressOld`→`progress`
+            // interpolée par le renderer).
+            wb::BlockEntity::ShulkerBox(s) => {
+                let color = rb::ShulkerColor::from_block_name(&name)
+                    .unwrap_or(rb::ShulkerColor::Default);
+                let facing = rb::ShulkerFacing::from_property(
+                    crate::world::block::property(state, "facing").unwrap_or("up"),
+                );
+                (
+                    rb::BlockEntityKind::Shulker {
+                        color,
+                        facing,
+                        progress: s.progress,
+                        progress_old: s.progress_old,
+                    },
+                    0.0,
+                )
+            }
+            // Bureau de lecture : `LecternRenderer` ne rend le livre que si
+            // la propriété de bloc `has_book` est vraie (le bloc seul suffit
+            // sinon).
+            wb::BlockEntity::Lectern(l) => {
+                let has_book = if world.is_some() {
+                    crate::world::block::property(state, "has_book") == Some("true")
+                } else {
+                    l.has_book()
+                };
+                if !has_book {
+                    continue;
+                }
+                let facing =
+                    crate::world::block::property(state, "facing").unwrap_or("north");
+                (rb::BlockEntityKind::LecternBook, lectern_book_yaw(facing))
+            }
+            // Hopper, fourneau, tonneau et distributeur n'ont pas de
+            // `BlockEntityRenderer` propre dans cette passe (le bloc suffit) ;
+            // le feu de camp suit son modèle de bloc.
+            _ => continue,
+        };
+        out.push(rb::BlockEntityRenderData {
+            kind,
+            position,
+            yaw,
+            // Lightmap : lumière du bloc de la block entity.
+            light: world
+                .map(|w| w.get_light_world(x, y, z))
+                .unwrap_or(crate::world::chunk::light::FULL_SKY),
+        });
+    }
+    // `end_portal`/`end_gateway` n'ont pas d'entrée dans le registre générique
+    // de block entities du port (l'état de la passerelle est dans
+    // `World::end_gateways`) : on les scanne par palette (cf. helper).
+    if let Some(world) = world {
+        out.extend(build_end_portal_render_data(world));
+    }
+    out
+}
+
+/// Données de rendu des blocs **déplacés par piston** pendant les 2 ticks de
+/// `moving_piston` (`PistonMovingBlockEntity` + `PistonHeadRenderer`).
+///
+/// `redstone::ticks` porte déjà l'état final, le sens et la direction ; la
+/// progression est reconstruite depuis le tick de création (`progress` /
+/// `progressO`) et interpolée par `partialTick` (`Mth.lerp`). La position
+/// renvoyée est le coin de la cellule **interpolée** ; le renderer de block
+/// entity y dessine le cube texturé du bloc (ou la tête).
+fn build_piston_render_data(
+    world: &World,
+    partial: f32,
+) -> Vec<crate::render::block_entity::BlockEntityRenderData> {
+    use crate::render::block_entity as rb;
+    use crate::render::piston as rp;
+
+    let ticks = &world.redstone_ticks;
+    let now = ticks.now();
+    let mut out = Vec::new();
+    for (pos, moving) in ticks.moving_snapshot() {
+        let progress = rp::render_progress(&moving, now, partial);
+        let position =
+            rp::render_position(pos, moving.facing, moving.extending, moving.head, progress);
+        let state = world.get_state_world(pos.0, pos.1, pos.2);
+        // `moving_piston[facing, type]` : le type (collant) n'est porté que par
+        // l'état du bloc temporaire, la tête rétractée étant résolue en air.
+        let sticky = crate::world::block::property(state, "type") == Some("sticky");
+        let block_id = if moving.head {
+            crate::minecraft_data::id_by_name("piston_head").unwrap_or(0)
+        } else {
+            crate::world::block::block_of_state(moving.final_state)
+        };
+        out.push(rb::BlockEntityRenderData {
+            kind: rb::BlockEntityKind::MovingPiston {
+                block_id,
+                head: moving.head,
+                sticky,
+                short: moving.head && rp::head_short(moving.extending, progress),
+            },
+            position,
+            yaw: if moving.head { rp::head_yaw(moving.facing) } else { 0.0 },
+            light: world.get_light_world(pos.0, pos.1, pos.2),
+        });
+        // Rétraction avec bloc tiré : le module pose **un seul**
+        // `moving_piston` à `front` (le bloc tiré), alors que Vanilla anime
+        // aussi la tête depuis `front` vers la base (`PistonMovingBlockEntity`
+        // source sur la base). On ajoute la tête dérivée de la même
+        // progression ; le cas sans bloc tiré porte déjà `head = true`.
+        if !moving.head && !moving.extending {
+            let base = moving.piston;
+            let base_name =
+                crate::minecraft_data::block_name(world.get_block_world(base.0, base.1, base.2));
+            if matches!(base_name, "piston" | "sticky_piston") {
+                let head_pos = rp::render_position(pos, moving.facing, false, true, progress);
+                out.push(rb::BlockEntityRenderData {
+                    kind: rb::BlockEntityKind::MovingPiston {
+                        block_id: crate::minecraft_data::id_by_name("piston_head").unwrap_or(0),
+                        head: true,
+                        sticky,
+                        short: rp::head_short(false, progress),
+                    },
+                    position: head_pos,
+                    yaw: rp::head_yaw(moving.facing),
+                    light: world.get_light_world(base.0, base.1, base.2),
+                });
+            }
+        }
+    }
+    out
+}
+
+impl App {
+    /// Traite une frame : chat, actions, physique, camera, GUI, rendu, FPS.
+    pub fn on_redraw(&mut self) {
+        // Durée de frame réelle (pour le rendu/visuel + l'accumulateur de ticks)
+        let now = Instant::now();
+        let frame_dt = (now - self.last_frame_time).as_secs_f32().clamp(0.0, 0.25);
+        self.last_frame_time = now;
+        // Échantillon du graphe F3+2 (même horloge que la boucle de rendu).
+        if let Some(renderer) = &mut self.renderer {
+            renderer.record_debug_frame(frame_dt * 1000.0);
+        }
+        if std::env::var("MC_PERF").is_ok() {
+            self.perf_frames.push_back((now, frame_dt * 1000.0));
+            while self
+                .perf_frames
+                .front()
+                .is_some_and(|(t, _)| now.duration_since(*t).as_secs_f32() > 30.0)
+            {
+                self.perf_frames.pop_front();
+            }
+        }
+
+        // Messages de chat : décroissance du temps d'affichage + délai
+        // (`chatDelay` : les messages récents attendent avant d'apparaître).
+        let chat_opts = chatscreen::ChatOptions::from_options(&self.opts);
+        self.chat_messages.set_chat_delay(chat_opts.delay);
+        self.chat_messages.tick(frame_dt);
+        for line in self.chat_messages.iter_mut() {
+            line.time -= frame_dt;
+        }
+        self.chat_messages.retain(|l| l.time > 0.0);
+
+        // Écran de mort : délai des boutons (compté en frames, cf. death.rs).
+        if self.dead {
+            self.death_ticks = self.death_ticks.saturating_add(1);
+            // `LocalPlayer.tick` : `++deathTime` plafonné à 20 (animation).
+            self.death_time = (self.death_time + 1).min(20);
+            // `LivingEntity.die` : les effets de statut sont retirés à la mort
+            // (couvre aussi `/kill`, qui n'appelle pas la boucle de ticks).
+            self.clear_active_effects();
+        }
+
+        // Fourneaux : la cuisson continue même quand un écran de conteneur gèle
+        // la boucle de ticks 20 Hz (fourneau ouvert → tick par frame, sans cumul).
+        if matches!(
+            self.game_state,
+            GameState::Playing | GameState::Inventory | GameState::Crafting | GameState::Furnace
+        ) {
+            self.tick_furnaces_frame(frame_dt);
+        }
+
+        // Bibliothèque sculptée : `ChiseledBookShelfBlockEntity.updateState`
+        // reporte l'occupation des 6 slots sur les propriétés `slot_N_occupied`
+        // (le modèle multipart dessine alors les livres). Les hoppers modifient
+        // les piles sans passer par `Level.setBlock` : cette passe réaligne
+        // l'état après le tick des block entities et remaaille les sections
+        // touchées.
+        if matches!(
+            self.game_state,
+            GameState::Playing | GameState::Inventory | GameState::Crafting | GameState::Furnace
+        ) {
+            if self.mesher.is_some() {
+                if let Ok(mut world) = self.world.lock() {
+                    crate::world::block_entity::chiseled_bookshelf::sync_block_states(
+                        &mut world,
+                    );
+                    // Les sections salies ici sont demandées par le budget de
+                    // maillage de la frame (`take_dirty_sections_prioritized`
+                    // ci-dessous/au tick), jamais toutes d'un coup.
+                }
+            }
+        }
+
+        // Écrans de mondes : snapshot GameRules, annulation EditWorld, écran de
+        // chargement (monde prêt récupéré par canal, sans bloquer la frame).
+        self.update_world_screens();
+
+        // Mode test : exécute `MC_AUTOPLAY_CMDS` (commandes séparées par `;`)
+        // dès la première frame en jeu — utile pour tester sans interaction.
+        self.maybe_run_autoplay_commands();
+
+        // Musique des menus (`MusicManager` : pistes aléatoires + silences).
+        if let Some(a) = &mut self.audio {
+            if matches!(self.game_state, GameState::MainMenu | GameState::Onboarding) {
+                a.tick_music_situation(
+                    frame_dt,
+                    crate::audio::MusicSituation::Menu,
+                );
+            }
+        }
+
+        // Crédits : défilement continu (0.75 px/frame comme Vanilla)
+        if self.game_state == GameState::Credits {
+            let (sw, sh) = self
+                .renderer
+                .as_ref()
+                .map(|r| r.screen_size())
+                .unwrap_or((1280, 720));
+            let scale = menu::gui_scale(sw, sh);
+            let gh = sh as f32 / scale;
+            let end = credits::end_scroll(&self.credits_lines, gh);
+            self.credits_scroll =
+                (self.credits_scroll + frame_dt as f64 * credits::SCROLL_SPEED as f64).min(end);
+        }
+
+        // Handle input actions when playing OR in inventory
+        let actions = if (self.game_state == GameState::Playing
+            || self.game_state == GameState::Inventory)
+            && !self.chat_open
+            && !self.dead
+        {
+            let actions = input_to_actions(&self.input_state, &self.prev_input_state);
+            self.prev_input_state = self.input_state.clone();
+            actions
+        } else {
+            vec![]
+        };
+
+        // Scroll hotbar (toujours actif quand on joue ou dans l'inventaire)
+        // Défilement du chat (molette ±1 ligne, `ChatScreen.mouseScrolled`) —
+        // prioritaire sur la hotbar quand le chat est ouvert.
+        if self.chat_open {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (total, page) = match &self.renderer {
+                    Some(r) => {
+                        let (sw, sh) = r.screen_size();
+                        let scale = menu::gui_scale(sw, sh);
+                        let gh = sh as f32 / scale;
+                        let opts = chatscreen::ChatOptions::from_options(&self.opts);
+                        chatscreen::chat_scroll_bounds(
+                            &r.gui,
+                            self.chat_messages.lines(),
+                            gh,
+                            &opts,
+                        )
+                    }
+                    None => (0, 1),
+                };
+                chatscreen::scroll_chat(
+                    &mut self.chat_scroll,
+                    &mut self.chat_unread,
+                    scroll as i32,
+                    total,
+                    page,
+                );
+            }
+        }
+
+        // Inventaire créatif : molette = défilement de la grille (1 ligne par
+        // cran) ; le glissement de la barre suit la souris tant qu'elle est
+        // maintenue (pas d'événement `CursorMoved` dédié dans ce module).
+        if self.creative_open() {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                self.on_creative_scroll(scroll);
+            }
+            let pressed = self
+                .input_state
+                .is_mouse_pressed(winit::event::MouseButton::Left);
+            let my = self.input_state.mouse_position.1 as f32;
+            let (tab, has_search) = match self.container.as_ref().and_then(|c| c.creative.as_ref())
+            {
+                Some(state) => (state.tab, !state.search.is_empty()),
+                None => (crate::container::CreativeTab::AllItems, false),
+            };
+            let (sw, sh) = self
+                .renderer
+                .as_ref()
+                .map(|r| r.screen_size())
+                .unwrap_or((1280, 720));
+            let scale = menu::gui_scale(sw, sh);
+            let layout = menu::creative::creative_layout(
+                tab,
+                has_search,
+                sw as f32 / scale,
+                sh as f32 / scale,
+                scale,
+            );
+            if let Some(state) = self.container.as_mut().and_then(|c| c.creative.as_mut()) {
+                if state.dragging_scrollbar && !pressed {
+                    state.dragging_scrollbar = false;
+                }
+                if state.dragging_scrollbar {
+                    if let Some(track) = layout.scrollbar {
+                        let travel = crate::ui::creative::scroll_travel(track);
+                        let fraction = ((my - track[1]) / travel).clamp(0.0, 1.0);
+                        state.scroll_to_fraction(fraction);
+                    }
+                }
+            }
+        }
+
+        if (self.game_state == GameState::Playing || self.game_state == GameState::Inventory)
+            && !self.chat_open
+        {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                // Commerce villageois (liste d'offres) ; sinon hotbar.
+                if !self.on_container_scroll(scroll) {
+                    self.inventory.scroll(-scroll); // -scroll : scroll bas → slot suivant
+                }
+            }
+        }
+
+        // Scroll de la liste d'options (sous-écrans Options)
+        if self.game_state == GameState::OptionsSub {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (sw, sh) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.screen_size())
+                    .unwrap_or((1280, 720));
+                let scale = menu::gui_scale(sw, sh);
+                let height = (sh as f32 / scale) as i32;
+                let n = options::build(self.options_sub, &self.opts).len();
+                let ms = options::max_scroll(n, height);
+                self.options_scroll = (self.options_scroll
+                    - scroll as f64 * options::ITEM_HEIGHT as f64 / 2.0)
+                    .clamp(0.0, ms);
+            }
+        }
+
+        // Scroll de la liste sociale (`SocialInteractionsScreen` →
+        // `AbstractSelectionList.mouseScrolled`, itemHeight/2 = 18 px).
+        if self.game_state == GameState::SocialInteractions {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (_sw, sh) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.screen_size())
+                    .unwrap_or((1280, 720));
+                let scale = menu::gui_scale(_sw, sh);
+                self.social_scroll_wheel(scroll, sh as f32 / scale);
+            }
+        }
+
+        // Scroll de la liste des mondes (SelectWorld) : molette de `itemHeight/2`
+        // = 18 px par cran, borné à `AbstractSelectionList.getMaxScroll`.
+        if self.game_state == GameState::SelectWorld && self.worlds.edit_world.is_none() {
+            let scroll = self.input_state.consume_scroll();
+            let (_sw, sh) = self
+                .renderer
+                .as_ref()
+                .map(|r| r.screen_size())
+                .unwrap_or((1280, 720));
+            let scale = menu::gui_scale(_sw, sh);
+            let gh = sh as f32 / scale;
+            let max = menu::select_world_max_scroll(self.world_entries.len(), gh);
+            if scroll != 0.0 {
+                self.worlds.scroll -= scroll as f64 * menu::scroll_step();
+            }
+            self.worlds.scroll = self.worlds.scroll.clamp(0.0, max);
+        }
+
+        // Scroll des listes de personnalisation CreateWorld (superflat /
+        // presets / biome unique) : `itemHeight / 2` par cran, borné à
+        // `AbstractSelectionList.getMaxScroll`.
+        if self.game_state == GameState::CreateWorld {
+            let scroll = self.input_state.consume_scroll();
+            let (_sw, sh) = self
+                .renderer
+                .as_ref()
+                .map(|r| r.screen_size())
+                .unwrap_or((1280, 720));
+            let scale = menu::gui_scale(_sw, sh);
+            let gh = sh as f32 / scale;
+            if let Some(state) = self.worlds.create_flat_presets.as_mut() {
+                if scroll != 0.0 {
+                    state.scroll_by(scroll, gh);
+                } else {
+                    let max = state.max_scroll(gh);
+                    state.scroll = state.scroll.clamp(0.0, max);
+                }
+            } else if let Some(state) = self.worlds.create_flat_editor.as_mut() {
+                if scroll != 0.0 {
+                    state.scroll_by(scroll, gh);
+                } else {
+                    let max = state.max_scroll(gh);
+                    state.scroll = state.scroll.clamp(0.0, max);
+                }
+            } else if let Some(state) = self.worlds.create_biome_editor.as_mut() {
+                if scroll != 0.0 {
+                    state.scroll_by(scroll, gh);
+                } else {
+                    let max = state.max_scroll(gh);
+                    state.scroll = state.scroll.clamp(0.0, max);
+                }
+            }
+        }
+
+        // Scroll des listes Resource/Data Packs (`itemHeight / 2` par cran,
+        // `AbstractSelectionList.mouseScrolled`).
+        if self.game_state == GameState::DataPacks {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (sw, sh) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.screen_size())
+                    .unwrap_or((1280, 720));
+                let scale = menu::gui_scale(sw, sh);
+                let (mx, my) = self.input_state.mouse_position;
+                menu::scroll_pack_selection(
+                    mx as f32,
+                    my as f32,
+                    scroll,
+                    scale,
+                    sw as f32 / scale,
+                    sh as f32 / scale,
+                );
+            }
+        }
+
+        // Scroll de l'écran Statistiques (pas de 5 px, `StatsScreen`).
+        if self.game_state == GameState::Statistics {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (sw, sh) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.screen_size())
+                    .unwrap_or((1280, 720));
+                let scale = menu::gui_scale(sw, sh);
+                let gh = sh as f32 / scale;
+                self.statistics_scroll_wheel(scroll, gh);
+            }
+        }
+
+        // Scroll de l'arbre de l'onglet courant (molette : `delta · 12.0`,
+        // `AdvancementTab.mouseScrolled`).
+        if self.game_state == GameState::Advancements {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                if let Some(root) = advancements::tab_roots().get(self.adv_tab) {
+                    advancements::scroll_tab(root, 0.0, scroll as f64 * 12.0);
+                }
+            }
+        }
+
+        // Scroll de la liste des serveurs (molette, `AbstractSelectionList`).
+        if self.game_state == GameState::Multiplayer {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (sw, sh) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.screen_size())
+                    .unwrap_or((1280, 720));
+                let scale = menu::gui_scale(sw, sh);
+                let gh = sh as f32 / scale;
+                let rows = menu::multiplayer_row_count(self.server_entries.len());
+                menu::multiplayer_scroll_wheel(scroll, rows, gh);
+            }
+        }
+
+        // Scroll de la liste des règles de jeu (pas de 24)
+        if self.game_state == GameState::GameRules {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (sw, sh) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.screen_size())
+                    .unwrap_or((1280, 720));
+                let scale = menu::gui_scale(sw, sh);
+                let height = (sh as f32 / scale) as i32;
+                let n = menu::game_rules_rows(&self.game_rules).len();
+                let inner = (height - 32 - 43) - 4;
+                let ms = ((n as i32) * 24 - inner).max(0) as f64;
+                self.rules_scroll = (self.rules_scroll - scroll as f64 * 12.0).clamp(0.0, ms);
+            }
+        }
+
+        // Scroll des touches (pas de 20 → molette 10) et des langues (pas de 18 → 9)
+        if self.game_state == GameState::KeyBinds || self.game_state == GameState::Language {
+            let scroll = self.input_state.consume_scroll();
+            if scroll != 0.0 {
+                let (sw, sh) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.screen_size())
+                    .unwrap_or((1280, 720));
+                let scale = menu::gui_scale(sw, sh);
+                let height = (sh as f32 / scale) as i32;
+                if self.game_state == GameState::KeyBinds {
+                    let ms = keybinds::max_scroll(keybinds::row_count(), height);
+                    self.keybinds_scroll =
+                        (self.keybinds_scroll - scroll as f64 * 10.0).clamp(0.0, ms);
+                } else {
+                    let n = language::available_languages().len();
+                    let inner = (height - 61 - 32) - 4;
+                    let ms = ((n as i32) * 18 - inner).max(0) as f64;
+                    self.language_scroll =
+                        (self.language_scroll - scroll as f64 * 9.0).clamp(0.0, ms);
+                }
+            }
+        }
+
+        // Traitement des actions inventaire (communes Playing + Inventory)
+        for action in &actions {
+            match action {
+                Action::HotbarSlot(i) => {
+                    self.inventory.select_slot(*i);
+                }
+                // L'ouverture de l'inventaire (E) est gérée dans les événements clavier.
+                _ => {}
+            }
+        }
+
+        if self.game_state == GameState::Playing && !self.dead {
+            // ===== Physique à TICK FIXE (20 TPS, comme Minecraft) =====
+            self.tick_accumulator += frame_dt;
+            let mut steps = 0;
+            while self.tick_accumulator >= physics::TICK_SECONDS && steps < 5 {
+                // `GameRenderer.tick` → `tickFov` : lissage 20 Hz du FOV.
+                self.tick_fov();
+                self.update_physics(&actions);
+                // `LocalPlayer.handleNetherPortalClient` : warp nausée /
+                // portail (intensité lue par `camera_spinning_matrix`).
+                self.update_spinning_effect();
+                // Animation de marche : distance parcourue ce tick
+                // (`LivingEntity.calculateEntityAnimation` → `updateWalkAnimation` :
+                // `min(distance × 4, 1)` lissé à 0.4). Le joueur n'est pas un
+                // `FlyingAnimal` : seul le déplacement horizontal compte
+                // (`calculateEntityAnimation(false)`).
+                if let Some(p) = &self.player {
+                    let dx = p.position.x - p.prev_position.x;
+                    let dz = p.position.z - p.prev_position.z;
+                    self.player_walk.update((dx * dx + dz * dz).sqrt());
+                }
+                // Dégâts environnementaux + air/noyade (`LivingEntity.baseTick`
+                // + `Entity.checkInsideBlocks`) : chute, feu, lave, cactus,
+                // vide, apnée — armure/résistance et règles de jeu incluses.
+                self.update_environment();
+                self.update_items(); // physique + ramassage des drops
+                // `MapItem.inventoryTick` : cartes portées (main/secondaire).
+                self.tick_held_maps();
+                // Blocs qui tombent (`FallingBlockEntity`) : contrôles
+                // planifiés (sable/gravier sans support) puis physique.
+                self.update_falling_blocks();
+                // Orbes d'expérience (`ExperienceOrb`) : attraction, physique
+                // et ramassage par le joueur.
+                self.update_experience_orbs();
+                                     // Projectiles (flèches, œufs, boules de neige) : physique,
+                                     // impacts (mobs/joueur), ramassage, ponte des œufs — avant les
+                                     // mobs pour qu'une flèche qui tue laisse butin/stats au même tick.
+                self.update_projectiles();
+                // Dégâts des mobs → vie du joueur (P5b) : le créatif/spectateur
+                // est invulnérable en amont (`update_mobs` renvoie `None`).
+                if let Some(dmg) = self.update_mobs() {
+                    self.player_health.apply_damage(dmg);
+                }
+                // Effets de statut (1.20.1) : Poison/Wither/Régénération se
+                // déclenchent une fois par tick de jeu (`tickEffects`), puis
+                // les durées finies décrémentent (une durée Vanilla est en
+                // ticks, 20/s) ; les effets infinis restent.
+                self.player_health.tick_effects(&self.worlds.effects);
+                self.worlds.effects.tick();
+                // `LivingEntity.tickEffects` : un effet expiré dans
+                // `MobEffectInstance.tick` déclenche `onEffectRemoved` au même
+                // tick (retrait de l'absorption d'`AbsoptionMobEffect`).
+                self.player_health
+                    .sync_absorption_effect(&self.worlds.effects);
+                // Faim + régénération Vanilla (`FoodData.tick`) : invulnérabilité,
+                // effet de l'exhaustion, régén rapide (saturation) / lente
+                // (faim ≥ 18), famine — difficulté du monde et règle
+                // `naturalRegeneration` lues ici (l'App n'est pas modifiable
+                // par ce lot).
+                let difficulty = entity::hunger::Difficulty::from_index(self.worlds.difficulty);
+                let natural_regen = self.game_rules.get("naturalRegeneration") != 0;
+                let can_starve = !self.game_mode.is_invulnerable();
+                self.player_health
+                    .tick_survival(difficulty, natural_regen, can_starve);
+                // `LivingEntity.hurt` : le tilt de dégâts suit les coups
+                // réellement encaissés ce tick (mobs, environnement, famine).
+                {
+                    let events = self.player_health.hurt_events;
+                    if let Some(p) = &mut self.player {
+                        p.sync_hurt(events);
+                    }
+                }
+                // `LivingEntity.checkTotemDeathProtection` : un totem en main
+                // (principale ou secondaire) annule la mort et relève à 1 PV.
+                if self.check_totem_death_protection() {
+                    // `ClientPacketListener.handleEntityEvent(35)` →
+                    // `GameRenderer.displayItemActivation(totem)` (40 ticks).
+                    if let Some(renderer) = &mut self.renderer {
+                        if let Some(id) =
+                            crate::minecraft_data::item_id_by_name("totem_of_undying")
+                        {
+                            renderer.display_item_activation(id as u16);
+                        }
+                    }
+                }
+                self.check_player_death(); // 0 PV → écran de mort (comme /kill)
+                if self.dead {
+                    // `LivingEntity.die` : les effets de statut sont retirés à
+                    // la mort (le respawn repart donc sans effet).
+                    self.clear_active_effects();
+                    self.tick_accumulator = 0.0;
+                    break; // mort : tick interrompu, l'écran de mort prend la main
+                }
+                // `ChestBlockEntity.lidAnimateTick` / `skull::tick_animations`
+                // sont avancés à 20 Hz par le tick des block entities
+                // (`tick_block_entity_step`), pas dans la boucle de physique.
+                self.update_pressure_plates(); // plaques sous le joueur (redstone)
+                // `Gui.tick` : compte à rebours du nom d'item tenu (20 Hz).
+                self.tick_tool_highlight();
+                self.tick_world_clock(); // heure du monde + fin de météo
+                // Critères automatiques (`ServerPlayer.tick`/`doTick`) :
+                // `tick` à chaque tick, `location` (20 ticks), `enter_block`.
+                self.tick_advancement_triggers();
+                // Sommeil (`Player.tick` / `ServerLevel.tick`) : compteur,
+                // réveil au jour, saut de nuit et fondu de sortie.
+                self.tick_sleep();
+                // `GameRenderer.tick` → `LevelRenderer.tickRain` : éclaboussures
+                // de pluie au sol (20 Hz ; la neige n'a pas de particule sol).
+                self.tick_rain_particles();
+                // `ClientLevel.animateTick` : flammes/fumées des torches,
+                // feux de camp, bougies, portails, lave, tables d'enchantement.
+                self.tick_ambient_particles();
+                // `LevelRenderer.tickRain` (sons) + `UnderwaterAmbientSoundHandler`
+                // + `BiomeAmbientSoundsHandler` (20 Hz).
+                self.tick_ambient_sounds();
+                // `AreaEffectCloud` (tick client) + traînée `DRAGON_BREATH`
+                // des boules de feu du dragon (`AbstractHurtingProjectile`).
+                self.tick_boss_cloud_particles();
+                                         // Portail : le joueur dans un bloc de portail voyage (÷8 / ×8).
+                if self.try_portal_travel() {
+                    self.tick_accumulator = 0.0;
+                    break; // le monde a changé : tick interrompu
+                }
+                // Entités ciblables pour les explosions (`Explosion.explode`
+                // lit cette liste : TNT, lit du Nether/End).
+                {
+                    use crate::world::block_entity::explosion::{
+                        DamageTarget, ExplosionTarget,
+                    };
+                    let mut targets = Vec::with_capacity(self.mobs.len() + 1);
+                    for (i, m) in self.mobs.iter().enumerate() {
+                        let aabb = m.aabb();
+                        targets.push(ExplosionTarget {
+                            target: DamageTarget::Mob(i),
+                            position: [m.position.x, m.position.y, m.position.z],
+                            eye_height: m.eye_position().y - m.position.y,
+                            aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                            aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                        });
+                    }
+                    if let Some(p) = &self.player {
+                        let aabb = crate::physics::Aabb::new(
+                            p.position,
+                            crate::physics::PLAYER_WIDTH,
+                            crate::physics::PLAYER_HEIGHT,
+                        );
+                        targets.push(ExplosionTarget {
+                            target: DamageTarget::Player,
+                            position: [p.position.x, p.position.y, p.position.z],
+                            eye_height: p.eye_position().y - p.position.y,
+                            aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                            aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                        });
+                    }
+                    crate::world::block_entity::explosion::set_targets(targets);
+                }
+                // Ticks unifiés (Vanilla) : planifiés → voisins → random ticks →
+                // fluides → redstone ; renvoie l'union des chunks à re-mailler.
+                let mut fluid_drops = Vec::new();
+                let mut fluid_fizz = Vec::new();
+                let mut dispenser_mobs: Vec<((i32, i32, i32), crate::entity::mob::Mob)> =
+                    Vec::new();
+                let mut dispenser_egg_mobs: Vec<crate::entity::mob::Mob> = Vec::new();
+                let mut dispenser_sounds:
+                    Vec<((i32, i32, i32), &'static str, f32, f32)> = Vec::new();
+                let mut dispenser_shears: Vec<
+                    crate::world::block_entity::dispenser::DispenserShearRequest,
+                > = Vec::new();
+                let mut dispenser_boats: Vec<crate::world::vehicle::Boat> = Vec::new();
+                let mut dispenser_minecarts: Vec<crate::world::vehicle::Minecart> =
+                    Vec::new();
+                let mut dispenser_armor_stands: Vec<
+                    crate::entity::armor_stand::ArmorStand,
+                > = Vec::new();
+                let mut dispenser_pattern_mobs: Vec<crate::entity::mob::Mob> = Vec::new();
+                let mut dispenser_armor: Vec<
+                    crate::world::block_entity::dispenser::DispenserArmorRequest,
+                > = Vec::new();
+                let mut dispenser_mob_equip: Vec<
+                    crate::world::block_entity::dispenser::DispenserMobEquipRequest,
+                > = Vec::new();
+                if let Ok(mut world) = self.world.lock() {
+                    // `randomTickSpeed` (règle de jeu) → random ticks par section 16³.
+                    let speed = self.game_rules.get("randomTickSpeed").clamp(0, 4096) as u32;
+                    world.set_random_tick_speed(speed);
+                    world.snow_accumulation_height =
+                        self.game_rules.get("snowAccumulationHeight").clamp(0, 8) as i32;
+                    // `GameRules.RULE_DOFIRETICK` (feu + `LavaFluid.randomTick`).
+                    world.do_fire_tick = self.game_rules.get("doFireTick") != 0;
+                    // `GameRules.RULE_TNT_EXPLOSION_DROP_DECAY` (TNT amorcée et
+                    // wagonnet de TNT, tickés dans le monde).
+                    world.tnt_explosion_drop_decay =
+                        self.game_rules.get("tntExplosionDropDecay") != 0;
+                    // `SculkShriekerBlockEntity.canRespond` : difficulté et
+                    // `doWardenSpawning`.
+                    world.difficulty = self.worlds.difficulty.min(3) as u8;
+                    world.do_warden_spawning =
+                        self.game_rules.get("doWardenSpawning") != 0;
+                    let t_tick = std::time::Instant::now();
+                    let keys = world.tick();
+                    self.perf_tick_max_ms = self
+                        .perf_tick_max_ms
+                        .max(t_tick.elapsed().as_secs_f32() * 1000.0);
+                    if let Some(mesher) = &self.mesher {
+                        // Sections marquées **précisément** par une édition
+                        // (toutes les écritures de blocs passent par
+                        // `mark_block_sections_dirty`). Budget par tick : un
+                        // tick de fluides/random ticks peut en salir des
+                        // centaines ; les demander toutes d'un coup créait un
+                        // lot géant dans l'AsyncMesher (verrou du monde tenu
+                        // pendant la copie des bordures). Le reliquat reste en
+                        // file et sort aux ticks/frames suivants.
+                        let center = world
+                            .streaming_center()
+                            .unwrap_or((0, 0));
+                        let all_dirty_chunks: std::collections::HashSet<
+                            crate::world::world::ChunkKey,
+                        > = world
+                            .dirty_sections
+                            .iter()
+                            .map(|s| s.chunk_key())
+                            .collect();
+                        let precise = world.take_dirty_sections_prioritized(
+                            center,
+                            crate::world::streaming::MESH_REQUESTS_PER_FRAME,
+                        );
+                        // Repli : un chunk signalé par le tick **sans** section
+                        // précise (écriture directe dans le chunk) doit être
+                        // remaillé sur toute la colonne déjà maillée, sinon il
+                        // resterait visuellement figé. On teste la file
+                        // **entière** (pas seulement le lot prélevé) : une
+                        // section précise encore en attente suffit à éviter le
+                        // re-maillage massif de la colonne.
+                        for key in &keys {
+                            if all_dirty_chunks.contains(key) {
+                                continue;
+                            }
+                            for section in world.prepare_changed_sections(*key) {
+                                mesher.request_mesh(section);
+                            }
+                        }
+                        for section in precise {
+                            mesher.request_mesh(section);
+                        }
+                    }
+                    // Audio redstone : blocs de note (`NoteBlock.playNote`,
+                    // instrument + pitch) et cloches (`BellBlock.attemptToRing`).
+                    let notes = world.take_note_block_events();
+                    let custom_notes = world.take_note_block_custom_events();
+                    let bells = world.take_bell_events();
+                    // Distributeurs/goutteurs : sons (`levelEvent` 1000/1001/
+                    // 1002, cire, ruche, ancre) et abeilles libérées.
+                    dispenser_sounds = world.take_dispenser_sounds();
+                    dispenser_shears = world.take_dispenser_shears();
+                    dispenser_boats = world.take_dispenser_boats();
+                    dispenser_minecarts = world.take_dispenser_minecarts();
+                    dispenser_armor_stands = world.take_dispenser_armor_stands();
+                    dispenser_pattern_mobs = world.take_dispenser_pattern_mobs();
+                    dispenser_armor = world.take_dispenser_armor();
+                    dispenser_mob_equip = world.take_dispenser_mob_equip();
+                    dispenser_mobs = world.take_dispenser_mobs();
+                    dispenser_egg_mobs = world.take_dispenser_spawn_eggs();
+                    // Capteurs sculk : clics (`block.sculk_sensor.clicking[_stop]`)
+                    // et particules `vibration` (trajet vers le capteur).
+                    let sculk_clicks = world.take_sculk_clicks();
+                    let vibration_particles = world.take_vibration_particles();
+                    let shrieker_effects = world.take_sculk_shrieker_effects();
+                    let shrieker_darkness = world.take_sculk_shrieker_darkness();
+                    let shriek_particles = world.take_sculk_shriek_particles();
+                    let catalyst_effects = world.take_sculk_catalyst_effects();
+                    let catalyst_particles = world.take_sculk_catalyst_particles();
+                    if let Some(renderer) = &mut self.renderer {
+                        for p in vibration_particles {
+                            renderer.particles_mut().spawn_vibration(
+                                cgmath::Vector3::new(p.from[0], p.from[1], p.from[2]),
+                                cgmath::Vector3::new(p.to[0], p.to[1], p.to[2]),
+                                p.arrival_ticks,
+                                p.frequency,
+                            );
+                        }
+                        // Hurlement sculk : `ShriekParticle` à
+                        // `(x+0.5, y+0.5, z+0.5)` (événement 3007).
+                        for p in shriek_particles {
+                            renderer.particles_mut().spawn_shriek(cgmath::Vector3::new(
+                                p.pos.0 as f32 + 0.5,
+                                p.pos.1 as f32 + 0.5,
+                                p.pos.2 as f32 + 0.5,
+                            ));
+                        }
+                        // Bloom du catalyseur sculk : 2 particules
+                        // `SCULK_SOUL` à `(x+0.5, y+1.15, z+0.5)`.
+                        for p in catalyst_particles {
+                            renderer.particles_mut().spawn_with_velocity(
+                                crate::render::particles::ParticleKind::SculkSoul,
+                                cgmath::Vector3::new(p.pos[0], p.pos[1], p.pos[2]),
+                                cgmath::Vector3::new(0.0, 0.0, 0.0),
+                            );
+                        }
+                    }
+                    // `SculkShriekerBlockEntity.tryRespond` →
+                    // `Warden.applyDarknessAround(..., 40)` : demandes publiées
+                    // à la fin des 90 ticks de hurlement. L'effet s'applique au
+                    // joueur en survie/aventure (`MobEffectUtil.
+                    // addEffectToPlayersAround`), à moins de 40 blocs du centre
+                    // du bloc, si l'instance restante est ≤ 199 ticks.
+                    if let Some(player) = &self.player {
+                        let survival = matches!(
+                            self.game_mode,
+                            crate::gamerules::GameMode::Survival
+                                | crate::gamerules::GameMode::Adventure
+                        );
+                        if survival {
+                            for request in &shrieker_darkness {
+                                let dx =
+                                    player.position.x - (request.center.0 as f32 + 0.5);
+                                let dy =
+                                    player.position.y - (request.center.1 as f32 + 0.5);
+                                let dz =
+                                    player.position.z - (request.center.2 as f32 + 0.5);
+                                let r = crate::entity::effect::SCULK_SHRIEKER_DARKNESS_RADIUS;
+                                if dx * dx + dy * dy + dz * dz < r * r
+                                    && self.worlds.effects.should_refresh_darkness()
+                                {
+                                    self.worlds
+                                        .effects
+                                        .add(crate::entity::effect::darkness_instance());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(a) = &mut self.audio {
+                        for click in sculk_clicks {
+                            let event = if click.stop {
+                                crate::audio::SoundEvent::SculkSensorClickingStop
+                            } else {
+                                crate::audio::SoundEvent::SculkSensorClicking
+                            };
+                            a.play_at(
+                                event,
+                                [
+                                    click.pos.0 as f32 + 0.5,
+                                    click.pos.1 as f32 + 0.5,
+                                    click.pos.2 as f32 + 0.5,
+                                ],
+                            );
+                        }
+                        // Hurleurs sculk : `block.sculk_shrieker.shriek`,
+                        // réponses de Warden (`entity.warden.nearby_*`,
+                        // `listening_angry`) et émergence (`entity.warden.emerge`).
+                        for effect in shrieker_effects {
+                            let category = if effect.sound.starts_with("block.") {
+                                crate::audio::SoundCategory::Blocks
+                            } else {
+                                crate::audio::SoundCategory::Hostile
+                            };
+                            a.play_named(
+                                effect.sound,
+                                category,
+                                [
+                                    effect.pos.0 as f32 + 0.5,
+                                    effect.pos.1 as f32 + 0.5,
+                                    effect.pos.2 as f32 + 0.5,
+                                ],
+                                effect.volume,
+                                effect.pitch,
+                            );
+                        }
+                        // Catalyseurs sculk : `block.sculk_catalyst.bloom`,
+                        // `block.sculk.spread`, poses de pousses sculk.
+                        for effect in catalyst_effects {
+                            a.play_named(
+                                effect.sound,
+                                crate::audio::SoundCategory::Blocks,
+                                [
+                                    effect.pos.0 as f32 + 0.5,
+                                    effect.pos.1 as f32 + 0.5,
+                                    effect.pos.2 as f32 + 0.5,
+                                ],
+                                effect.volume,
+                                effect.pitch,
+                            );
+                        }
+                    }
+                    // `NoteBlock.triggerEvent` : `NoteParticle` à
+                    // `(x+0.5, y+1.2, z+0.5)` pour les instruments accordables
+                    // (seuls les `BASE_BLOCK` en émettent).
+                    for (pos, instrument, note) in &notes {
+                        if crate::render::particles_ambient::note_block_is_tunable(instrument) {
+                            if let Some(renderer) = &mut self.renderer {
+                                renderer.particles_mut().spawn_note(
+                                    cgmath::Vector3::new(
+                                        pos.0 as f32 + 0.5,
+                                        pos.1 as f32 + 1.2,
+                                        pos.2 as f32 + 0.5,
+                                    ),
+                                    *note,
+                                    cgmath::Vector3::new(*note as f32 / 24.0, 0.0, 0.0),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(a) = &mut self.audio {
+                        for (pos, instrument, note) in notes {
+                            a.play_at(
+                                crate::audio::SoundEvent::NoteBlockInstrument {
+                                    instrument,
+                                    note,
+                                },
+                                [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                            );
+                        }
+                        // `NoteBlock.triggerEvent` : tête personnalisée
+                        // (`note_block_sound`), source RECORDS, volume 3.0,
+                        // pitch 1.0 (`CUSTOM_HEAD` non accordable).
+                        for (pos, sound) in custom_notes {
+                            a.play_named(
+                                &sound,
+                                crate::audio::SoundCategory::Records,
+                                [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                                3.0,
+                                1.0,
+                            );
+                        }
+                        for pos in bells {
+                            a.play_at(
+                                crate::audio::SoundEvent::BellUse,
+                                [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                            );
+                        }
+                    }
+                    // Blocs détruits par un fluide (`WaterFluid.beforeDestroyingBlock`)
+                    // et fizz de la lave (`levelEvent(1501)`) : traités hors verrou.
+                    fluid_drops = world.take_fluid_drops();
+                    fluid_fizz = world.take_fluid_fizz();
+                }
+                // Abeilles relâchées par un distributeur (ruche vidée par une
+                // bouteille ou des cisailles) : sortie sur la face +X.
+                for (pos, mut mob) in dispenser_mobs {
+                    let width = mob.width();
+                    mob.position = cgmath::Vector3::new(
+                        pos.0 as f32 + 1.0 + 0.55 + width / 2.0,
+                        pos.1 as f32 + 0.5 - mob.height() / 2.0,
+                        pos.2 as f32 + 0.5,
+                    );
+                    self.mobs.push(mob);
+                    if let Some(a) = &mut self.audio {
+                        a.play_named(
+                            "block.beehive.exit",
+                            crate::audio::SoundCategory::Blocks,
+                            [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                            1.0,
+                            1.0,
+                        );
+                    }
+                }
+                // Entités posées/invoquées par les distributeurs : bateaux,
+                // wagonnets, armor stands et golems/withers des motifs
+                // (`CarvedPumpkinBlock`/`WitherSkullBlock`).
+                self.apply_dispenser_spawns(
+                    dispenser_boats,
+                    dispenser_minecarts,
+                    dispenser_armor_stands,
+                    dispenser_pattern_mobs,
+                );
+                // Équipements différés (armor stands, montures) : résolus
+                // avant la lecture des sons pour permettre le remplacement
+                // `block.dispenser.fail` → `block.dispenser.dispense`.
+                self.resolve_dispenser_armor(dispenser_armor, &mut dispenser_sounds);
+                self.resolve_dispenser_mob_equip(dispenser_mob_equip);
+                // Cisailles distribuées : la demande de tonte est résolue ici
+                // (les mobs vivent dans `App::mobs`) ; un succès corrige le son
+                // d'échec en `block.dispenser.dispense` avant lecture audio.
+                self.resolve_dispenser_shears(dispenser_shears, &mut dispenser_sounds);
+                if let Some(a) = &mut self.audio {
+                    for (pos, name, volume, pitch) in dispenser_sounds {
+                        a.play_named(
+                            name,
+                            crate::audio::SoundCategory::Blocks,
+                            [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                            volume,
+                            pitch,
+                        );
+                    }
+                }
+                // Œufs de spawn distribués (`DispenseItemBehavior` des
+                // `SpawnEggItem`) : le mob est déjà positionné au centre du
+                // bloc devant (`EntityType.spawn`), on l'ajoute tel quel et on
+                // joue son ambiance (`Mob.playAmbientSound` dans
+                // `EntityType.create`).
+                for mob in dispenser_egg_mobs {
+                    let center = [
+                        mob.position.x,
+                        mob.position.y + mob.height() * 0.5,
+                        mob.position.z,
+                    ];
+                    let kind = mob.kind;
+                    self.mobs.push(mob);
+                    if let Some(a) = &mut self.audio {
+                        let ev = crate::audio::mob_event(
+                            kind.path(),
+                            crate::audio::MobSoundAction::Ambient,
+                        )
+                        .unwrap_or(crate::audio::SoundEvent::MobAmbient);
+                        a.play_at(ev, center);
+                    }
+                }
+                // `WaterFluid.beforeDestroyingBlock` → `Block.dropResources` :
+                // items réels du bloc remplacé, comme une casse.
+                for (pos, state) in fluid_drops {
+                    let id = crate::world::block::block_of_state(state);
+                    self.spawn_drops_state(id, state, None, pos.0, pos.1, pos.2);
+                }
+                // `levelEvent(1501)` : quelques `LargeSmoke` + `block.lava.extinguish`.
+                for pos in fluid_fizz {
+                    let center = cgmath::Vector3::new(
+                        pos.0 as f32 + 0.5,
+                        pos.1 as f32 + 0.5,
+                        pos.2 as f32 + 0.5,
+                    );
+                    if let Some(renderer) = &mut self.renderer {
+                        for _ in 0..8 {
+                            let vx = crate::entity::rand01(&mut self.rng) as f32 - 0.5;
+                            let vy = crate::entity::rand01(&mut self.rng) as f32 - 0.5;
+                            let vz = crate::entity::rand01(&mut self.rng) as f32 - 0.5;
+                            renderer.particles_mut().spawn_with_velocity(
+                                crate::render::particles::ParticleKind::LargeSmoke,
+                                center,
+                                cgmath::Vector3::new(vx, vy, vz),
+                            );
+                        }
+                    }
+                    if let Some(a) = &mut self.audio {
+                        a.lava_extinguish_at([center.x, center.y, center.z]);
+                    }
+                }
+                // Dégâts/recul des explosions (TNT, lit) puis butin des blocs
+                // détruits — appliqués hors du verrou du monde.
+                for dmg in
+                    crate::world::block_entity::explosion::take_pending_entity_damage()
+                {
+                    let kb = cgmath::Vector3::new(
+                        dmg.knockback[0],
+                        dmg.knockback[1],
+                        dmg.knockback[2],
+                    );
+                    match dmg.target {
+                        crate::world::block_entity::explosion::DamageTarget::Player => {
+                            // `Explosion.hurt` : la source est le centre de
+                            // l'explosion. Le recul pointe du centre vers le
+                            // joueur, on reconstruit la direction opposée.
+                            let player_pos = self
+                                .player
+                                .map(|p| [p.position.x, p.position.y, p.position.z]);
+                            let len = (kb.x * kb.x + kb.z * kb.z).sqrt();
+                            let blocked = match player_pos {
+                                Some(pos) if len > 1.0e-6 => {
+                                    let source = [
+                                        pos[0] - kb.x / len * 10.0,
+                                        pos[1],
+                                        pos[2] - kb.z / len * 10.0,
+                                    ];
+                                    self.try_block_damage(dmg.damage, source, false, false)
+                                }
+                                _ => false,
+                            };
+                            if !blocked {
+                                self.player_health.apply_damage(dmg.damage);
+                                if let Some(p) = self.player.as_mut() {
+                                    p.velocity += kb;
+                                    p.on_ground = false;
+                                }
+                            }
+                        }
+                        crate::world::block_entity::explosion::DamageTarget::Mob(i) => {
+                            if let Some(m) = self.mobs.get_mut(i) {
+                                m.hurt(dmg.damage);
+                                m.velocity += kb;
+                            }
+                        }
+                    }
+                }
+                let tile_drops = self.game_rules.get("doTileDrops") != 0;
+                for drop in
+                    crate::world::block_entity::explosion::take_explosion_drops()
+                {
+                    // `Block.popResource` (drops de table, contenus de
+                    // conteneurs, shulker) est conditionné par `doTileDrops`.
+                    if !tile_drops && !drop.bypasses_do_tile_drops {
+                        continue;
+                    }
+                    let stack = drop.stack;
+                    let (item_id, block_id) = if stack.item {
+                        let name = crate::minecraft_data::item_name_by_id(stack.id as u32)
+                            .unwrap_or("");
+                        (stack.id, crate::container::furnace::visual_block(name))
+                    } else {
+                        (
+                            crate::minecraft_data::item_for_block(stack.id).unwrap_or(stack.id),
+                            stack.id,
+                        )
+                    };
+                    let mut ent = crate::entity::ItemEntity::spawn_item(
+                        item_id,
+                        block_id,
+                        stack.count as u32,
+                        drop.pos.0,
+                        drop.pos.1,
+                        drop.pos.2,
+                        &mut self.rng,
+                    );
+                    ent.meta = drop.meta;
+                    self.items.push(ent);
+                }
+                // `Explosion.finalizeExplosion` : `EXPLOSION_EMITTER`
+                // (rayon >= 2, TNT/lit) ou `EXPLOSION` directe.
+                for ev in
+                    crate::world::block_entity::explosion::take_pending_explosion_particles()
+                {
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.particles_mut().spawn_explosion(
+                            cgmath::Vector3::new(
+                                ev.center[0] as f32,
+                                ev.center[1] as f32,
+                                ev.center[2] as f32,
+                            ),
+                            ev.emitter,
+                        );
+                    }
+                }
+                // Blocs de commande et fonctions de data packs : le tick a
+                // collecté les commandes, on les exécute hors du verrou (une
+                // seule fois par pas de simulation).
+                self.run_pending_world_commands();
+                // Particules : un tick Vanilla (spawns câblés côté gameplay).
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.tick_particles(1);
+                }
+                self.tick_accumulator -= physics::TICK_SECONDS;
+                steps += 1;
+            }
+
+            // Audio : auditeur = yeux du joueur (sons spatialisés) + musique de
+            // jeu (silences Vanilla, pistes aléatoires).
+            if let (Some(a), Some(p)) = (&mut self.audio, &self.player) {
+                let e = p.eye_position();
+                a.set_listener([e.x, e.y, e.z], p.camera.yaw);
+                // `MusicSituations` : sous l'eau > End > créatif > jeu.
+                let dimension = self
+                    .world
+                    .lock()
+                    .map(|w| w.dimension)
+                    .unwrap_or(crate::world::gen::dimension::Dimension::Overworld);
+                let situation = if p.in_water {
+                    crate::audio::MusicSituation::UnderWater
+                } else if dimension == crate::world::gen::dimension::Dimension::End {
+                    crate::audio::MusicSituation::End
+                } else if self.game_mode.is_creative_like() {
+                    crate::audio::MusicSituation::Creative
+                } else {
+                    crate::audio::MusicSituation::Game
+                };
+                a.tick_music_situation(frame_dt, situation);
+            }
+
+            // Ciel : heure du monde, phase de lune, météo, nuages, graine et
+            // distance de rendu (jour/nuit, soleil/lune/étoiles, pluie/neige).
+            if let Some(renderer) = &mut self.renderer {
+                // `LightTexture` : échelle de vision nocturne de la frame.
+                let partial = (self.tick_accumulator / physics::TICK_SECONDS)
+                    .clamp(0.0, 1.0);
+                let nv = self
+                    .worlds
+                    .effects
+                    .get("minecraft:night_vision")
+                    .map(|e| {
+                        let duration = if e.is_infinite() { 400 } else { e.duration };
+                        crate::render::lightmap::night_vision_scale(duration, partial)
+                    })
+                    .unwrap_or(0.0);
+                renderer.set_night_vision(nv);
+                // Darkness : `FogRenderer` (facteur interpolé) + `LightTexture`
+                // (`f3 = factor × darknessEffectScale`,
+                // `f4 = calculateDarknessScale(...) × scale`).
+                let darkness_factor = self.worlds.effects.darkness_factor(partial);
+                let darkness_option =
+                    self.opts.get(options::Opt::DarknessEffectScale) as f32;
+                let darkness_gamma = darkness_factor * darkness_option;
+                let darkness_scale = (((self.player_walk.age_ticks - partial)
+                    * std::f32::consts::PI
+                    * 0.025)
+                    .cos()
+                    .max(0.0))
+                    * 0.45
+                    * darkness_gamma
+                    * darkness_option;
+                renderer.set_darkness(darkness_factor, darkness_gamma, darkness_scale);
+                renderer.set_time_of_day(self.world_time.rem_euclid(24000) as f32 / 24000.0);
+                renderer.set_moon_phase(self.world_time.div_euclid(24000).rem_euclid(8) as u8);
+                renderer.set_weather_mode(self.weather);
+                // `ClientLevel.getRainLevel(partialTick)` / `getThunderLevel` :
+                // niveaux interpolés (`WeatherLevels`) pour le ciel, le
+                // brouillard et `renderSnowAndRain`.
+                let rain_level = self.weather_levels.get_rain_level(partial);
+                let thunder_level = self.weather_levels.get_thunder_level(partial);
+                renderer.set_weather_levels(rain_level, thunder_level);
+                renderer.set_sky_flash_time(self.worlds.sky_flash_time);
+                renderer.set_lightning_bolts(&self.worlds.lightnings);
+                renderer.set_clouds(self.opts.index(options::Opt::Clouds) as u8);
+                // `WorldBorder.getSize()` interpole au temps mural ; l'app
+                // publie l'état rendu chaque frame (`LevelRenderer`).
+                let border_now = crate::world::world_border::now_ms();
+                renderer.set_world_border(
+                    self.world_border.center_x(),
+                    self.world_border.center_z(),
+                    self.world_border.size(border_now),
+                    self.world_border.status().color(),
+                );
+                if let Ok(world) = self.world.lock() {
+                    renderer.set_world_seed(world.generator.seed() as i64);
+                    renderer.set_render_distance(world.render_distance);
+                    renderer.set_dimension(world.dimension);
+                }
+                // Éclairage des colonnes de pluie/neige (`getLightColor`) : le
+                // `Renderer` ne porte pas le `World`, on publie donc le handle.
+                crate::render::weather::bind_world(&self.world);
+            }
+
+            // `ScreenEffectRenderer.renderScreenEffect` n'est appelé que par
+            // `GameRenderer.renderItemInHand` : `renderFire` exige la 1ʳᵉ
+            // personne et un joueur non spectateur (`!isSpectator`).
+            // (`underwater` pilote aussi le brouillard : il n'est pas gaté ici,
+            // comme `FogRenderer` qui s'applique dans toutes les caméras.)
+            let first_person = self.camera_mode == 0;
+            let on_fire = first_person
+                && self.game_mode != gamerules::GameMode::Spectator
+                && self.player_health.is_on_fire();
+            // `getViewBlockingState` : `!player.noPhysics` (`Player.noPhysics =
+            // isSpectator()`), donc jamais en spectateur.
+            let seek_head_block = first_person && self.game_mode != gamerules::GameMode::Spectator;
+            // `getFov(camera, partialTick, false)` : projection de la main et des
+            // overlays de `renderScreenEffect` (bloc dans la tête, feu) — base
+            // fixe 70°, modificateurs mort/fluide.
+            let effect_fov = if first_person {
+                let partial = (self.tick_accumulator / physics::TICK_SECONDS).clamp(0.0, 1.0);
+                self.screen_effect_fov(partial)
+            } else {
+                70.0
+            };
+            // `Player.isScoping` : longue-vue utilisée en 1ʳᵉ personne (même
+            // condition que `tick_fov`, donc que le zoom du FOV).
+            let scoping = first_person
+                && self.player_health.use_item.is_some_and(|u| {
+                    u.is_item
+                        && crate::minecraft_data::item_name_by_id(u.item_id as u32)
+                            == Some("spyglass")
+                });
+            // `Gui.render` : `getInventory().getArmor(3)` = citrouille sculptée,
+            // 1ʳᵉ personne et **pas** en longue-vue (`else` du `isScoping`).
+            let pumpkin_blur = first_person
+                && !scoping
+                && {
+                    let stack = self.inventory.slots
+                        [crate::inventory::Inventory::armor_slot(3)];
+                    !stack.is_empty()
+                        && if stack.item {
+                            crate::minecraft_data::item_name_by_id(stack.id as u32)
+                                == Some("carved_pumpkin")
+                        } else {
+                            crate::minecraft_data::block_name(stack.id) == "carved_pumpkin"
+                        }
+                };
+
+            // Environnement (fluides/portail/vignette/feu/longue-vue) : mêmes
+            // conditions que `FogRenderer` / `Gui.render`.
+            if let (Some(renderer), Some(p)) = (&mut self.renderer, &self.player) {
+                if let Ok(world) = self.world.lock() {
+                    let eye = p.eye_position();
+                    let b = world.get_block_world(
+                        eye.x.floor() as i32,
+                        eye.y.floor() as i32,
+                        eye.z.floor() as i32,
+                    );
+                    let light = world.get_light_world(
+                        eye.x.floor() as i32,
+                        eye.y.floor() as i32,
+                        eye.z.floor() as i32,
+                    );
+                    let sky_level = (crate::world::chunk::light::sky_light_of(light) as f32
+                        * renderer.sky_darken())
+                    .round() as u8;
+                    let level = crate::world::chunk::light::block_light_of(light).max(sky_level);
+                    let under_light = crate::render::lightmap::get_brightness(
+                        world.dimension.ambient_light(),
+                        level,
+                    );
+                    // `Gui.tick` : `vignetteBrightness` suit la lumière locale
+                    // (0.1/tick), et la vignette n'existe qu'en Fancy.
+                    let fancy = crate::world::mesher::fancy_graphics();
+                    let target = if fancy { under_light } else { 0.0 };
+                    let k = (0.1 * (frame_dt * 20.0)).clamp(0.0, 1.0);
+                    self.vignette_brightness +=
+                        (target - self.vignette_brightness) * k;
+                    // `getViewBlockingState` : bloc `isViewBlocking` autour de la
+                    // tête (échantillons aux positions de tick, comme Vanilla).
+                    let head_block = if seek_head_block {
+                        super::gameplay::view_blocking_state(
+                            &world,
+                            p.position.x,
+                            p.eye_position().y,
+                            p.position.z,
+                            physics::PLAYER_WIDTH,
+                        )
+                    } else {
+                        None
+                    };
+                    renderer.set_environment(crate::render::EnvironmentOverlay {
+                        underwater: b == crate::world::chunk::BLOCK_WATER,
+                        lava: crate::world::block::fire::is_lava(b),
+                        powder_snow: b == crate::world::gen::blocks::BLOCK_POWDER_SNOW,
+                        // `Gui.render` : overlay poudreuse si `getTicksFrozen > 0`.
+                        ticks_frozen: self.player_health.breath.ticks_frozen(),
+                        // `Mth.lerp(partialTick, oSpinning, spinning)` puis
+                        // `!hasEffect(CONFUSION)` (`Gui.render`).
+                        portal_intensity: if self
+                            .worlds
+                            .effects
+                            .get("minecraft:nausea")
+                            .is_some()
+                        {
+                            0.0
+                        } else {
+                            let partial = (self.tick_accumulator / physics::TICK_SECONDS)
+                                .clamp(0.0, 1.0);
+                            p.render_spinning_intensity(partial)
+                        },
+                        head_block,
+                        on_fire,
+                        effect_fov,
+                        scoping,
+                        pumpkin_blur,
+                        frame_dt,
+                        vignette: self.vignette_brightness,
+                        underwater_scroll: [-p.camera.yaw / 64.0, p.camera.pitch / 64.0],
+                        underwater_light: under_light,
+                    });
+                }
+            }
+
+            // Bruits de pas (calés sur les déplacements au sol)
+            self.update_footsteps(&actions, frame_dt);
+
+            // Génération de terrain hors du thread principal : workers dédiés,
+            // le thread principal n'insère que les chunks terminés (budgets de
+            // `update_world`). Activé uniquement ici (jamais dans `World::new`)
+            // pour que tests et appels directs gardent le chemin synchrone.
+            if let Ok(mut world) = self.world.lock() {
+                world.set_async_generation(true);
+            }
+
+            // Mise à jour monde (chargement/déchargement chunks)
+            self.update_world();
+
+            // Demander le maillage des sections (sections vides incluses : elles
+            // sont marquées maillées sans allocation).
+            if let Some(mesher) = &self.mesher {
+                if let Ok(mut world) = self.world.lock() {
+                    // Budget **par frame** : les sections sont maillées par
+                    // l'AsyncMesher, puis uploadées sous budget par frame.
+                    // Backpressure : sans plafond, un rendu à 400 FPS demandait
+                    // 128 sections/frame (≈ 50 000/s) alors que le maillage en
+                    // produit ~1 000/s : la file atteignait 35 000 sections et
+                    // le coordinateur constituait des lots géants qui
+                    // bloquaient le verrou du monde (frames de 100–200 ms).
+                    // Second étage : l'upload GPU est budgété ; produire plus
+                    // vite accumulerait des meshes CPU en attente et ferait
+                    // exploser le coût de `sync_chunk_meshes`.
+                    //
+                    // Priorité (Vanilla `LevelRenderer.compileChunks` trie par
+                    // distance) : sections **sales** d'abord (édition,
+                    // décoration, lumière), puis sections jamais maillées, les
+                    // plus proches du joueur d'abord. Le reliquat reste en
+                    // file, jamais perdu.
+                    let upload_backlog = self
+                        .renderer
+                        .as_ref()
+                        .map(|r| r.pending_uploads())
+                        .unwrap_or(0);
+                    // Backpressure serrée (cible 144 Hz) : 32 sections en vol et
+                    // 32 en attente d'upload suffisent. À 512/256, un
+                    // téléport/déplacement rapide empilait des milliers de
+                    // sections et faisait tomber le jeu à 10–30 FPS.
+                    if mesher.in_flight() < 32 && upload_backlog < 32 {
+                        let center = world.streaming_center().unwrap_or((0, 0));
+                        let mut budget = crate::world::streaming::MESH_REQUESTS_PER_FRAME;
+                        for section in world.take_dirty_sections_prioritized(center, budget) {
+                            mesher.request_mesh(section);
+                            budget = budget.saturating_sub(1);
+                        }
+                        if budget > 0 {
+                            for section in world.sections_without_mesh_limited(budget) {
+                                mesher.request_mesh(section);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Raycasting pour le bloc visé
+            self.update_targeted_block();
+
+            // Minage à maintien (durée selon la dureté). Le clic d'attaque
+            // (front montant) vient des actions calculées avant la copie de
+            // `prev_input_state`, comme `Minecraft.startAttack`.
+            let attack_just = actions.contains(&Action::BreakBlock);
+            self.update_mining_input(frame_dt, attack_just);
+
+            // Traiter les actions (poser bloc)
+            self.process_actions(&actions);
+            // Commandes `run_command` des panneaux cliqués (exécutées hors du
+            // verrou du monde, une fois `process_actions` terminé).
+            self.run_pending_sign_commands();
+
+            // Traiter les meshes asynchrones terminés : `collect_finished` les
+            // stocke dans le monde avec une nouvelle révision de mesh.
+            if let Some(mesher) = &self.mesher {
+                if let Ok(mut world) = self.world.lock() {
+                    mesher.collect_finished_limited(&mut world, 128);
+                }
+            }
+
+            // Synchronisation INCRÉMENTALE des buffers GPU (remplace l'ancien
+            // rebuild global à chaque vague de maillage) : seuls les chunks dont
+            // la révision de mesh a changé sont (re)uploadés, et les chunks
+            // déchargés libèrent leurs buffers. Les meshes **CPU** des chunks
+            // uploadés sont libérés au passage (le GPU en garde une copie — iGPU
+            // → même RAM : ~380 Ko/chunk économisés). Un chunk dont le mesh CPU
+            // manquerait (libéré, puis re-upload demandé) est signalé par
+            // `needs_mesh` : il est re-maillé au lieu de rester invisible.
+            // Appelée à chaque frame en jeu : `update_world` ci-dessus peut
+            // décharger des chunks n'importe quand et le parcours est O(chunks
+            // chargés) sans le moindre travail GPU quand rien n'a bougé.
+            if std::env::var("MC_NO_SYNC_MESH").is_err() {
+                if let (Some(renderer), Ok(mut world)) = (&mut self.renderer, self.world.lock()) {
+                    let sync = renderer.sync_chunk_meshes(&mut world);
+                    if !sync.needs_mesh.is_empty() {
+                        if let Some(mesher) = &self.mesher {
+                            for key in sync.needs_mesh {
+                                // `dirty` est requis : le coordinateur de
+                                // l'AsyncMesher ignore les chunks propres.
+                                if world.prepare_section_remesh(key) {
+                                    mesher.request_mesh(key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Mise à jour matrice MVP (caméra = yeux du joueur) — visuel, frame_dt
+            self.update_camera(frame_dt);
+        }
+
+        // Appliquer les options des menus au moteur
+        self.apply_options();
+
+        // Publier les valeurs des écrans de mondes dont le dessin est appelé par
+        // `gui.rs` avec des paramètres figés (fichier hors périmètre) : scroll
+        // de la liste SelectWorld et type de monde de CreateWorld.
+        crate::ui::screens::select_world::set_world_scroll(self.worlds.scroll);
+        crate::ui::screens::create_world::set_world_type_index(self.worlds.create_world_type);
+
+        // Construire l'interface 2D (menus / HUD)
+        self.build_gui();
+
+        // Aperçu du joueur de l'inventaire (Vanilla `InventoryScreen.renderBg`) :
+        // cadre (left+51, top+75, 30) et équipement réel de l'inventaire. Aucun
+        // nouveau texte/bouton ; le renderer projette le modèle 3D dans le GUI.
+        // `take_player_preview_split` est la frontière fond/avant enregistrée par
+        // `draw_container` : l'aperçu s'insère entre les deux couches GUI.
+        let preview_split = crate::ui::container::take_player_preview_split();
+        if let Some(renderer) = &mut self.renderer {
+            let (sw, sh) = renderer.screen_size();
+            let scale = menu::gui_scale(sw, sh);
+            let preview = if matches!(
+                self.game_state,
+                GameState::Inventory | GameState::Crafting | GameState::Furnace
+            ) {
+                self.container.as_ref().and_then(|c| {
+                    crate::ui::container::player_preview_rect(c, sw as f32, sh as f32, scale)
+                })
+            } else {
+                None
+            };
+            renderer.set_player_preview_mouse((
+                self.input_state.mouse_position.0 as f32,
+                self.input_state.mouse_position.1 as f32,
+            ));
+            if preview.is_some() {
+                renderer.set_player_preview(
+                    preview,
+                    player_preview_equipment(&self.inventory),
+                    preview_split,
+                );
+            } else {
+                renderer.set_player_preview(None, Default::default(), None);
+            }
+        }
+
+        // XP + effets de statut par-dessus le HUD, **uniquement en jeu** : Vanilla
+        // masque le HUD complet (hotbar, cœurs, faim, XP, effets) derrière un
+        // écran de conteneur. L'XP importée est affichée telle quelle.
+        if self.game_state == GameState::Playing {
+            let xp = self.worlds.experience;
+            let effects = self.worlds.effects.clone();
+            let boss_bars = self.boss_health_bars();
+            if let Some(renderer) = &mut self.renderer {
+                let (sw, sh) = renderer.screen_size();
+                let scale = menu::gui_scale(sw, sh);
+                if !self.game_mode.is_creative_like()
+                    && self.game_mode != gamerules::GameMode::Spectator
+                {
+                    crate::ui::hud::draw_xp_bar(&mut renderer.gui, scale, &xp);
+                }
+                crate::ui::hud::draw_active_effects(&mut renderer.gui, scale, &effects);
+                crate::ui::hud::draw_boss_bars(&mut renderer.gui, scale, &boss_bars);
+            }
+        }
+
+        // Écran de mort (`/kill`) : dessiné par-dessus le HUD via `death.rs`.
+        // Les clics souris ne sont pas câblés (app/events.rs hors périmètre) :
+        // Entrée/R = respawn, Échap = Title Screen (cf. app/keyboard.rs).
+        if self.dead {
+            if let Some(renderer) = &mut self.renderer {
+                let (sw, sh) = renderer.screen_size();
+                let scale = menu::gui_scale(sw, sh);
+                let layout = death::death_layout(sw as f32 / scale, sh as f32 / scale, scale);
+                let mouse = (
+                    self.input_state.mouse_position.0 as f32,
+                    self.input_state.mouse_position.1 as f32,
+                );
+                death::draw_death(
+                    &mut renderer.gui,
+                    scale,
+                    &layout,
+                    false,
+                    0,
+                    None,
+                    self.death_ticks >= death::BUTTON_DELAY,
+                    mouse,
+                );
+            }
+        }
+
+        // Écrans de mondes modaux, dessinés par-dessus (même mécanisme que le
+        // DeathScreen) : GenericDirtMessageScreen pendant le chargement, puis
+        // EditWorldScreen. `gui.rs` (hors périmètre) ne les connaît pas.
+        if let Some(title) = self.worlds.loading.as_ref().map(|l| l.title.clone()) {
+            if let Some(renderer) = &mut self.renderer {
+                let (sw, sh) = renderer.screen_size();
+                let scale = menu::gui_scale(sw, sh);
+                menu::draw_generic_dirt_message(&mut renderer.gui, scale, &title);
+            }
+        } else if self.worlds.edit_world.is_some() {
+            let status = self
+                .worlds
+                .edit_world
+                .as_ref()
+                .and_then(|s| s.visible_status())
+                .map(|s| s.to_string());
+            let name = self.world_search.clone();
+            let save_active = !name.trim().is_empty();
+            if let Some(renderer) = &mut self.renderer {
+                let (sw, sh) = renderer.screen_size();
+                let scale = menu::gui_scale(sw, sh);
+                let (gw, gh) = (sw as f32 / scale, sh as f32 / scale);
+                let l = crate::ui::screens::edit_world::edit_world_layout(gw, gh, scale);
+                let mouse = (
+                    self.input_state.mouse_position.0 as f32,
+                    self.input_state.mouse_position.1 as f32,
+                );
+                let reset_icon_active = self
+                    .worlds
+                    .edit_world
+                    .as_ref()
+                    .is_some_and(|s| s.reset_icon_active);
+                crate::ui::screens::edit_world::draw_edit_world(
+                    &mut renderer.gui,
+                    scale,
+                    &l,
+                    &name,
+                    save_active,
+                    status.as_deref(),
+                    reset_icon_active,
+                    mouse,
+                );
+            }
+        }
+
+        // Écrans de personnalisation CreateWorld modaux (superflat / presets /
+        // biome unique), dessinés par-dessus CreateWorld comme EditWorld.
+        if self.game_state == GameState::CreateWorld && self.worlds.loading.is_none() {
+            if let Some(renderer) = &mut self.renderer {
+                let (sw, sh) = renderer.screen_size();
+                let scale = menu::gui_scale(sw, sh);
+                let (gw, gh) = (sw as f32 / scale, sh as f32 / scale);
+                let mouse = (
+                    self.input_state.mouse_position.0 as f32,
+                    self.input_state.mouse_position.1 as f32,
+                );
+                if let Some(state) = self.worlds.create_flat_presets.as_ref() {
+                    let l =
+                        crate::ui::screens::flat_world::flat_preset_layout(gw, gh, scale);
+                    crate::ui::screens::flat_world::draw_flat_presets(
+                        &mut renderer.gui,
+                        scale,
+                        gw,
+                        &l,
+                        state,
+                        mouse,
+                    );
+                } else if let Some(state) = self.worlds.create_flat_editor.as_ref() {
+                    let l =
+                        crate::ui::screens::flat_world::flat_world_layout(gw, gh, scale);
+                    crate::ui::screens::flat_world::draw_flat_world(
+                        &mut renderer.gui,
+                        scale,
+                        gw,
+                        gh,
+                        &l,
+                        state,
+                        mouse,
+                    );
+                } else if let Some(state) = self.worlds.create_biome_editor.as_ref() {
+                    let l = crate::ui::screens::single_biome::single_biome_layout(
+                        gw, gh, scale,
+                    );
+                    crate::ui::screens::single_biome::draw_single_biome(
+                        &mut renderer.gui,
+                        scale,
+                        gw,
+                        &l,
+                        state,
+                        mouse,
+                    );
+                }
+            }
+        }
+
+        // Rendu : fraction de tick commune à la caméra, aux entités et à la
+        // main (`GameRenderer.renderLevel` / `renderItemInHand`).
+        let partial = (self.tick_accumulator / physics::TICK_SECONDS).clamp(0.0, 1.0);
+        let camera_pos = self
+            .sleeping_camera()
+            .map(|(p, _)| p)
+            .or_else(|| {
+                self.player
+                    .as_ref()
+                    .map(|p| p.render_eye_position(partial))
+            })
+            .unwrap_or(Point3::new(0.0, 0.0, 0.0));
+        let (camera_view_yaw, camera_view_pitch) = if let Some((_, yaw)) = self.sleeping_camera() {
+            (yaw - 90.0, 0.0)
+        } else {
+            self.player
+                .as_ref()
+                .map(|p| (p.camera.yaw - 90.0, p.camera.pitch))
+                .unwrap_or((0.0, 0.0))
+        };
+        // L'état du conteneur ouvert vit dans la fenêtre, pas dans le
+        // registre : le replier avant le snapshot, sinon le bloc disparaît
+        // dès l'ouverture (coffre, fourneau, tonneau, hopper, panneau).
+        // Appelé hors de l'emprunt `&mut self.renderer` (méthode `&mut self`).
+        if self.renderer.is_some() {
+            self.flush_open_block_entity();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.update_uniforms(&self.mvp_matrix, [camera_pos.x, camera_pos.y, camera_pos.z]);
+            renderer.set_camera_view(camera_view_yaw, camera_view_pitch);
+
+            // Contour uniquement en jeu
+            renderer.set_targeted_block(if self.game_state == GameState::Playing
+                && !self.sleep.sleeping
+            {
+                self.targeted_block
+            } else {
+                None
+            });
+
+            // Overlay de minage (destroy_stage_0..9) : cible + progression.
+            // L'ID du bloc vient du monde (verrou bref) ; repli sur le
+            // side-channel du raycast si le verrou est empoisonné (l'overlay
+            // n'est jamais dessiné sans cible ni sans progression).
+            let destroy_target = if self.game_state == GameState::Playing {
+                self.mining_target.map(|(x, y, z)| {
+                    let id = self
+                        .world
+                        .lock()
+                        .map(|world| world.get_block_world(x, y, z))
+                        .unwrap_or_else(|_| {
+                            crate::world::raycast::last_hit_block_id((x, y, z))
+                                .unwrap_or(crate::world::chunk::BLOCK_AIR)
+                        });
+                    (x, y, z, id)
+                })
+            } else {
+                None
+            };
+            renderer.set_destroy_overlay(destroy_target, self.mining_progress);
+
+            // Modèle de joueur visible en vue 3ème personne (skin + animation
+            // Vanilla) : position interpolée (`render_position`, fraction de
+            // tick), phase de marche `walkAnimation.position/speed(partialTick)`
+            // (`LivingEntityRenderer`), tête alignée sur le regard interpolé
+            // (`getViewYRot/X`).
+            // `LivingEntity.hurtTime` (10 ticks, remis par `sync_hurt`) :
+            // teinte rouge du modèle (`LivingEntityRenderer.getOverlayProgress`).
+            let hurt_time = self.player.as_ref().map_or(0.0, |p| p.render_hurt(partial));
+            let holding_item = self.inventory.held_block_id() != 0
+                || self.inventory.held_item_icon().is_some();
+            let (pvis, player_pose) = match &self.player {
+                Some(p) if self.game_state == GameState::Playing => {
+                    let body_yaw = p.render_body_yaw(partial);
+                    let eye = p.render_eye_position(partial);
+                    if self.camera_mode != 0 {
+                        let pos = p.render_position(partial);
+                        (
+                            true,
+                            crate::render::models::PlayerRenderData {
+                                position: [pos.x, pos.y, pos.z],
+                                // Convention Vanilla du modèle : yaw 0 = +Z (le
+                                // lacet caméra Rust vaut 0 = +X). Le corps suit
+                                // la caméra avec un léger retard, la tête mène
+                                // le virage (`head_yaw` relatif, écrêté).
+                                yaw: body_yaw - 90.0,
+                                head_yaw: crate::render::models::wrap_degrees(
+                                    p.render_view_yaw(partial) - body_yaw,
+                                ),
+                                head_pitch: p.render_view_pitch(partial),
+                                limb_swing: self.player_walk.position(partial),
+                                limb_swing_amount: self.player_walk.speed(partial),
+                                sneaking: p.sneaking,
+                                swim_amount: p.render_swim_amount(partial),
+                                visually_swimming: p.swimming,
+                                in_water: p.in_water,
+                                age_in_ticks: self.player_walk.age_ticks + partial,
+                                attack_time: p.render_attack(partial),
+                                hurt_time,
+                                airborne: p.render_airborne(partial),
+                                first_person: false,
+                                holding_item,
+                                using_shield: self.player_health.is_using_shield(),
+                                // `getFallFlyingTicks() + partialTick`, drapeau 7
+                                // et `getDeltaMovement()` pour la pose de vol.
+                                fall_flying: p.fall_flying,
+                                fall_fly_ticks: p.fall_fly_ticks as f32 + partial,
+                                delta_movement: [p.velocity.x, p.velocity.y, p.velocity.z],
+                                auto_spin_attack: super::gameplay::riptide_spin_active(),
+                            },
+                        )
+                    } else {
+                        // 1ʳᵉ personne : bras droit en espace caméra (skin),
+                        // position = yeux ; le corps n'est pas émis.
+                        (
+                            true,
+                            crate::render::models::PlayerRenderData {
+                                position: [eye.x, eye.y, eye.z],
+                                yaw: p.render_view_yaw(partial),
+                                head_yaw: 0.0,
+                                head_pitch: p.render_view_pitch(partial),
+                                limb_swing: self.player_walk.position(partial),
+                                limb_swing_amount: self.player_walk.speed(partial),
+                                sneaking: p.sneaking,
+                                swim_amount: p.render_swim_amount(partial),
+                                visually_swimming: p.swimming,
+                                in_water: p.in_water,
+                                age_in_ticks: self.player_walk.age_ticks + partial,
+                                attack_time: p.render_attack(partial),
+                                hurt_time,
+                                airborne: p.render_airborne(partial),
+                                first_person: true,
+                                holding_item,
+                                using_shield: self.player_health.is_using_shield(),
+                                fall_flying: p.fall_flying,
+                                fall_fly_ticks: p.fall_fly_ticks as f32 + partial,
+                                delta_movement: [p.velocity.x, p.velocity.y, p.velocity.z],
+                                auto_spin_attack: super::gameplay::riptide_spin_active(),
+                            },
+                        )
+                    }
+                }
+                _ => (false, crate::render::models::PlayerRenderData::default()),
+            };
+            // Lightmap du joueur : échantillonnée aux yeux (main + modèle 3ᵉ).
+            let player_light = match &self.player {
+                Some(p) if self.game_state == GameState::Playing => {
+                    let eye = p.render_eye_position(partial);
+                    match self.world.lock() {
+                        Ok(world) => world.get_light_world(
+                            eye.x.floor() as i32,
+                            eye.y.floor() as i32,
+                            eye.z.floor() as i32,
+                        ),
+                        Err(_) => crate::world::chunk::light::FULL_SKY,
+                    }
+                }
+                _ => crate::world::chunk::light::FULL_SKY,
+            };
+            renderer.set_player_pose(pvis, &player_pose, player_light);
+            // Équipement visible sur le modèle 3ᵉ personne : armure réelle +
+            // objets tenus main principale/secondaire (`HumanoidArmorLayer`,
+            // `ItemInHandLayer`).
+            let player_equipment = if self.game_state == GameState::Playing
+                && self.camera_mode != 0
+            {
+                player_preview_equipment(&self.inventory)
+            } else {
+                crate::render::entity::EntityEquipment::default()
+            };
+            let equipment_layers = if self.game_state == GameState::Playing
+                && self.camera_mode != 0
+            {
+                crate::render::models::player_extra_layers(
+                    &player_pose,
+                    &player_equipment,
+                    player_light,
+                )
+            } else {
+                Vec::new()
+            };
+            renderer.set_player_layers(equipment_layers);
+            // Reflet d'enchantement des pièces d'armure du joueur.
+            renderer.set_player_glint(&player_pose, &player_equipment);
+
+            // Bloc/item tenu en main (1ère personne) + animations Vanilla
+            // (`ItemInHandRenderer` : coup, équipement, manger/boire, arc,
+            // arbalète, bouclier, carte, longue-vue).
+            let hand_pose = hand_pose_for(
+                &self.inventory,
+                &self.player_health,
+                self.player.as_ref(),
+                self.camera_mode,
+                partial,
+                self.hand_o_main_height,
+                self.hand_main_height,
+            );
+            let hand_hidden = hand_pose.scoping;
+            // `MapItem.getMapId` → `MapItemSavedData` : une carte tenue a sa
+            // propre pose (`renderMap`, mesh en pixels) et son propre contenu.
+            let hand_map = self
+                .inventory
+                .held_meta()
+                .and_then(|meta| meta.map_id)
+                .and_then(|id| crate::world::map::map_data(id).map(|data| (id, data)));
+            let hand_anim = match &hand_map {
+                Some(_) => crate::render::hand::hand_map_array(&hand_pose),
+                None => crate::render::hand::hand_pose_array(&hand_pose),
+            }
+            .unwrap_or(crate::render::MAT4_IDENTITY);
+            let hand_visible = self.game_state == GameState::Playing
+                && self.camera_mode == 0
+                && !self.chat_open
+                && !hand_hidden
+                // `GameRenderer.renderItemInHand` : pas de main si
+                // `cameraEntity.isSleeping()` ni sur une monture
+                // (`LocalPlayer.isHandsBusy` / bateau aux rames).
+                && !self.sleep.sleeping
+                && !self.player.as_ref().is_some_and(|p| p.riding.is_some());
+            renderer.set_hand_mvp(self.hand_proj_matrix);
+            renderer.set_hand_transform(hand_anim);
+            renderer.set_hand(self.inventory.held_block_id(), hand_visible, player_light);
+            let hand_foil = self.inventory.held_item_icon().is_some_and(|id| {
+                crate::render::entity::glint::is_foil(
+                    crate::minecraft_data::item_name_by_id(id as u32),
+                    self.inventory.held_meta(),
+                )
+            });
+            if let Some((map_id, data)) = &hand_map {
+                let decorations: Vec<crate::world::map::MapDecoration> =
+                    data.decorations.values().cloned().collect();
+                renderer.set_hand_map(
+                    *map_id,
+                    &data.colors,
+                    &decorations,
+                    hand_visible,
+                    player_light,
+                );
+            } else {
+                if let Some(item_id) = self.inventory.held_item_icon() {
+                    // Overrides d'état (`ItemProperties`) : arbalète en cours
+                    // d'armement / chargée (flèche ou fusée), arc tendu.
+                    let icon = crate::render::item_atlas::stack_icon_for_state(
+                        self.inventory.selected_stack(),
+                        self.inventory.held_meta(),
+                        hand_pose.using,
+                        hand_pose.use_remaining,
+                        hand_pose.use_duration,
+                        hand_pose.crossbow_charge_duration,
+                    )
+                    .unwrap_or_else(|| crate::minecraft_data::item_icon(item_id));
+                    let is_shield =
+                        crate::minecraft_data::item_name_by_id(item_id as u32) == Some("shield");
+                    let shield = if is_shield {
+                        crate::render::entity::equipment::ShieldDecoration::from_meta(
+                            self.inventory.held_meta(),
+                        )
+                    } else {
+                        None
+                    };
+                    if is_shield {
+                        // `UseAnim.BLOCK` → modèle `item/shield_blocking`.
+                        let blocking = hand_pose.using
+                            && hand_pose.use_anim == crate::render::hand::UseAnim::Block;
+                        renderer.set_hand_item_key_shield(
+                            item_id,
+                            &icon,
+                            shield.as_ref(),
+                            blocking,
+                            hand_visible,
+                            player_light,
+                            hand_foil,
+                        );
+                    } else {
+                        renderer.set_hand_item_key(
+                            item_id,
+                            &icon,
+                            hand_visible,
+                            player_light,
+                            hand_foil,
+                        );
+                    }
+                } else {
+                    renderer.set_hand_item(0, hand_visible, player_light, hand_foil);
+                }
+            }
+
+            // Entités d'items au sol (drops) — même fraction de tick que le joueur.
+            // Lightmap : lumière du bloc à la position de chaque pile.
+            let item_lights: Vec<u8> = match self.world.lock() {
+                Ok(world) => self
+                    .items
+                    .iter()
+                    .map(|it| {
+                        world.get_light_world(
+                            it.position.x.floor() as i32,
+                            (it.position.y + 0.25).floor() as i32,
+                            it.position.z.floor() as i32,
+                        )
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            renderer.set_items_lit(&self.items, partial, &item_lights);
+
+            // Mobs vivants (P5a) : pose du tick interpolée
+            // (`Entity.getPosition(partialTick)` + `Mth.rotLerp` de
+            // `LivingEntityRenderer`) → modèles (`render::entity`).
+            let entity_data: Vec<crate::render::entity::EntityRenderData> =
+                self.mobs.iter().map(|m| m.render_data_at(partial)).collect();
+            // Variantes/animation étendues (villageois, creeper, nage, repas…)
+            // sans changer `EntityRenderData` : `EntityVisualData::default()`
+            // reproduit exactement l'ancienne géométrie pour les autres mobs.
+            let mut entity_visuals: Vec<crate::render::entity::EntityVisualData> =
+                self.mobs.iter().map(|m| m.render_visuals_at(partial)).collect();
+            // Warden : état d'animation keyframé (`WardenState` serveur →
+            // `EntityAnimationState`, consommé par `WardenModel.setupAnim`).
+            // `pose_ticks`/`attack_animation` sont en ticks (20 t/s, comme
+            // `AnimationState.start(tickCount)`).
+            for (visual, mob) in entity_visuals.iter_mut().zip(self.mobs.iter()) {
+                let Some(w) = mob.warden_state() else {
+                    continue;
+                };
+                use crate::entity::mob::{WardenPose, WARDEN_MELEE_ATTACK_COOLDOWN};
+                use crate::render::entity::animation::WardenRenderPose;
+                visual.animation.warden_pose = match w.pose {
+                    WardenPose::Standing => WardenRenderPose::Standing,
+                    WardenPose::Emerging => WardenRenderPose::Emerging,
+                    WardenPose::Digging => WardenRenderPose::Digging,
+                    WardenPose::Roaring => WardenRenderPose::Roaring,
+                    WardenPose::Sniffing => WardenRenderPose::Sniffing,
+                    WardenPose::SonicBoom => WardenRenderPose::SonicBoom,
+                };
+                visual.animation.warden_pose_ticks = w.pose_ticks.max(0) as f32;
+                visual.animation.warden_attack_ticks =
+                    (WARDEN_MELEE_ATTACK_COOLDOWN - w.attack_animation).max(0) as f32;
+                visual.animation.warden_tendril_animation =
+                    w.tendril_animation.max(0) as f32 / 10.0;
+                visual.animation.warden_heart_animation = w.heart_animation.max(0) as f32 / 10.0;
+            }
+            // Lightmap : un échantillon par mob (corps, pas les pieds), à la
+            // position interpolée (`getLightProbePosition(partialTick)`).
+            if let Ok(world) = self.world.lock() {
+                for ((visual, data), _mob) in entity_visuals
+                    .iter_mut()
+                    .zip(entity_data.iter())
+                    .zip(self.mobs.iter())
+                {
+                    let p = data.position;
+                    visual.light = Some(world.get_light_world(
+                        p[0].floor() as i32,
+                        (p[1] + 1.0).floor() as i32,
+                        p[2].floor() as i32,
+                    ));
+                }
+            }
+            let armor_stand_data = {
+                let world = self.world.lock().ok();
+                build_armor_stand_render_data(
+                    &self.worlds.armor_stands,
+                    world.as_deref(),
+                    partial,
+                )
+            };
+            renderer.set_armor_stands(&armor_stand_data);
+            renderer.set_entities_layers(&entity_data, &entity_visuals);
+
+            // Aides de débogage F3 : hitboxes (F3+B) et bordures de chunks
+            // (F3+G). Géométrie en coordonnées monde ; construite uniquement
+            // quand le toggle correspondant est actif.
+            let show_hitboxes = renderer.debug_hitboxes_enabled();
+            let show_chunk_borders = renderer.debug_chunk_borders_enabled();
+            if show_hitboxes || show_chunk_borders {
+                let mut hitboxes: Vec<crate::render::debug::EntityHitbox> = Vec::new();
+                if show_hitboxes {
+                    for mob in &self.mobs {
+                        let aabb = mob.aabb();
+                        hitboxes.push(crate::render::debug::EntityHitbox {
+                            min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                            max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                            eye_height: mob.height() * 0.85,
+                            view: crate::render::debug::view_vector(
+                                mob.head_yaw,
+                                mob.head_pitch,
+                            ),
+                            living: true,
+                            invisible: crate::entity::effect::is_invisible(&mob.effects),
+                        });
+                    }
+                    // Joueur local : seulement en 3ᵉ personne (l'entité caméra
+                    // n'est pas rendue en 1ʳᵉ personne, cf. `LevelRenderer`).
+                    if self.camera_mode != 0 && self.game_state == GameState::Playing {
+                        if let Some(p) = &self.player {
+                            let aabb = p.aabb();
+                            let v = p.camera.forward_vector();
+                            hitboxes.push(crate::render::debug::EntityHitbox {
+                                min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                                max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                                eye_height: p.eye_height(),
+                                view: [v.x, v.y, v.z],
+                                living: true,
+                                invisible: crate::entity::effect::is_invisible(
+                                    &self.worlds.effects,
+                                ),
+                            });
+                        }
+                    }
+                }
+                let chunk = if show_chunk_borders {
+                    self.player.as_ref().map(|p| {
+                        let (min_y, height) = match self.world.lock() {
+                            Ok(world) => (world.dimension.min_y(), world.dimension.height()),
+                            Err(_) => (-64, 384),
+                        };
+                        crate::render::debug::ChunkBorderParams {
+                            chunk_min_x: (p.position.x.floor() as i32).div_euclid(16) * 16,
+                            chunk_min_z: (p.position.z.floor() as i32).div_euclid(16) * 16,
+                            min_y,
+                            max_y: min_y + height,
+                        }
+                    })
+                } else {
+                    None
+                };
+                renderer.set_debug_geometry(&hitboxes, chunk.as_ref());
+            } else {
+                renderer.clear_debug_geometry();
+            }
+
+            // L'état du conteneur ouvert est replié avant le snapshot (cf.
+            // appel hors emprunt du renderer, avant cette boucle).
+            // Block entities dynamiques : snapshot lecture seule du registre
+            // (coffres, panneaux, feux de camp, générateurs). Le verrou du monde
+            // n'est pris que pour lire l'état/orientation des blocs.
+            let block_entities = crate::world::block_entity::snapshot_all();
+            let mut block_entity_data = {
+                let world = self.world.lock().ok();
+                let mut data = build_block_entity_render_data_partial(
+                    &block_entities,
+                    world.as_deref(),
+                    partial,
+                );
+                // Blocs déplacés par piston : même passe (atlas dynamique),
+                // position interpolée par `partialTick`.
+                if let Some(world) = world.as_deref() {
+                    data.extend(build_piston_render_data(world, partial));
+                    // Coffre de l'Ender : `EnderChestBlockEntity.getOpenNess`
+                    // (couvercle suivi hors registre, cf. `ender_chest.rs`).
+                    for pos in crate::world::block_entity::ender_chest::lid_positions() {
+                        let id = world.get_block_world(pos.0, pos.1, pos.2);
+                        if !crate::world::block_entity::ender_chest::is_ender_chest_block(id)
+                        {
+                            continue;
+                        }
+                        let lid_open =
+                            crate::world::block_entity::ender_chest::lid_open_at(pos, partial);
+                        let state = world.get_state_world(pos.0, pos.1, pos.2);
+                        let yaw = facing_yaw_degrees(
+                            crate::world::block::property(state, "facing").unwrap_or("north"),
+                        );
+                        let position = [pos.0 as f32, pos.1 as f32, pos.2 as f32];
+                        if let Some(existing) =
+                            data.iter_mut().find(|d| d.position == position)
+                        {
+                            match &mut existing.kind {
+                                crate::render::block_entity::BlockEntityKind::Chest {
+                                    lid_open: l,
+                                    ..
+                                }
+                                | crate::render::block_entity::BlockEntityKind::DoubleChest {
+                                    lid_open: l,
+                                    ..
+                                } => *l = lid_open,
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        data.push(crate::render::block_entity::BlockEntityRenderData {
+                            kind: crate::render::block_entity::BlockEntityKind::Chest {
+                                variant: crate::render::block_entity::ChestVariant::Ender,
+                                lid_open,
+                            },
+                            position,
+                            yaw,
+                            light: world.get_light_world(pos.0, pos.1, pos.2),
+                        });
+                    }
+                }
+                data
+            };
+            renderer.set_block_entities(&block_entity_data);
+
+            // Cadres d'objet et tableaux (état monde `WorldsUi`) : même passe
+            // que les block entities, lumière échantillonnée à leur position.
+            let mut decoration_data = {
+                let world = self.world.lock().ok();
+                build_decoration_render_data(&self.worlds.decorations, world.as_deref())
+            };
+            // Cristaux de l'End (`EndCrystalRenderer` + faisceau) : état du
+            // combat (`WorldsUi::end_fight`), rendu via la passe décorative.
+            if let Some(fight) = &self.worlds.end_fight {
+                if let Ok(world) = self.world.lock() {
+                    for crystal in fight.crystals.iter().filter(|c| c.alive) {
+                        let light = world.get_light_world(
+                            crystal.position.x.floor() as i32,
+                            (crystal.position.y + 1.0).floor() as i32,
+                            crystal.position.z.floor() as i32,
+                        );
+                        decoration_data.push(
+                            crate::render::entity::decoration::DecorationRenderData::EndCrystal(
+                                crate::render::entity::decoration::EndCrystalRenderData {
+                                    position: [
+                                        crystal.position.x,
+                                        crystal.position.y,
+                                        crystal.position.z,
+                                    ],
+                                    beam_target: crystal.beam_target.map(|b| {
+                                        [b[0] as f32 + 0.5, b[1] as f32 + 0.5, b[2] as f32 + 0.5]
+                                    }),
+                                    show_bottom: crystal.show_bottom,
+                                    time: crystal.time,
+                                    light,
+                                },
+                            ),
+                        );
+                    }
+                    // `EnderDragonRenderer` : faisceau du dragon vers son
+                    // `nearestCrystal` (distinct du `BeamTarget` du cristal).
+                    for runtime in &self.worlds.bosses {
+                        let crate::entity::boss::Boss::Dragon(_) = &runtime.boss else {
+                            continue;
+                        };
+                        let dragon_pos = runtime.boss.position();
+                        let Some(index) = fight.nearest_crystal(dragon_pos) else {
+                            continue;
+                        };
+                        let crystal = &fight.crystals[index];
+                        let light = world.get_light_world(
+                            dragon_pos.x.floor() as i32,
+                            (dragon_pos.y + 2.0).floor() as i32,
+                            dragon_pos.z.floor() as i32,
+                        );
+                        decoration_data.push(
+                            crate::render::entity::decoration::DecorationRenderData::EndCrystalBeam(
+                                crate::render::entity::decoration::EndCrystalBeamRenderData {
+                                    start: [dragon_pos.x, dragon_pos.y + 2.0, dragon_pos.z],
+                                    end: [
+                                        crystal.position.x,
+                                        crystal.position.y
+                                            + crate::render::entity::decoration::end_crystal_y(
+                                                crystal.time as f32,
+                                            ),
+                                        crystal.position.z,
+                                    ],
+                                    time: crystal.time as f32,
+                                    light,
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+            renderer.set_decorations(&decoration_data);
+
+            // Entités non-vivantes : projectiles (flèches/spectrales, œufs,
+            // boules de neige, perles, potions…), TNT amorcé et blocs tombants.
+            // `Projectile::render_data()` porte la pose Vanilla (position,
+            // yaw/pitch, secousse d'impact) ; la position et les rotations du
+            // tick sont interpolées comme `LevelRenderer.renderEntity`
+            // (`Mth.lerp(partial, xOld, getX())`, `yRotO`/`xRotO`).
+            let mut projectile_data: Vec<crate::entity::mob::projectile::ProjectileRenderData> =
+                crate::entity::mob::projectile::with_projectiles(|list| {
+                    list.iter()
+                        .map(|p| {
+                            let mut data = p.render_data();
+                            // Avant le premier tick, `prev_*` n'est pas encore
+                            // posé : la pose de spawn est exacte.
+                            if p.age > 0 {
+                                data.position = crate::render::models::lerp_render_position(
+                                    [
+                                        p.prev_position.x,
+                                        p.prev_position.y,
+                                        p.prev_position.z,
+                                    ],
+                                    [p.position.x, p.position.y, p.position.z],
+                                    partial,
+                                );
+                                data.yaw = crate::render::models::lerp_render_yaw(
+                                    p.prev_yaw,
+                                    p.yaw,
+                                    partial,
+                                );
+                                data.pitch = p.prev_pitch
+                                    + (p.pitch - p.prev_pitch) * partial.clamp(0.0, 1.0);
+                            }
+                            data
+                        })
+                        .collect()
+                });
+            // Projectiles de boss (dragon, wither) : runtime `app::mobs`, pas le
+            // registre `entity::projectile`. `DragonFireballRenderer` et
+            // `WitherSkullRenderer` consomment la même pose (position + yaw/pitch).
+            for bp in &self.worlds.boss_projectiles {
+                use crate::entity::boss::BossProjectile;
+                use crate::entity::mob::projectile::ProjectileKind;
+                let kind = match bp.kind {
+                    BossProjectile::DragonFireball => ProjectileKind::DragonFireball,
+                    BossProjectile::WitherSkull => ProjectileKind::WitherSkull,
+                    BossProjectile::BlueWitherSkull => ProjectileKind::WitherSkullDangerous,
+                };
+                let horiz = (bp.direction.x * bp.direction.x
+                    + bp.direction.z * bp.direction.z)
+                    .sqrt();
+                let pos = crate::render::models::lerp_render_position(
+                    [bp.prev_position.x, bp.prev_position.y, bp.prev_position.z],
+                    [bp.position.x, bp.position.y, bp.position.z],
+                    partial,
+                );
+                projectile_data.push(
+                    crate::entity::mob::projectile::ProjectileRenderData {
+                        kind,
+                        position: pos,
+                        yaw: bp.direction.x.atan2(bp.direction.z).to_degrees(),
+                        pitch: bp.direction.y.atan2(horiz).to_degrees(),
+                        shake_time: 0.0,
+                        crit: false,
+                        age: 0.0,
+                    },
+                );
+            }
+            // Fil de pêche (`FishingHookRenderer`) : flotteur + ligne si la
+            // canne est lancée. Les positions joueur sont interpolées ici.
+            let fishing_cast = self.worlds.fishing.cast;
+            let bobber_pos = self.worlds.fishing.bobber_pos;
+            let camera_mode = self.camera_mode;
+            let (screen_w, screen_h) = renderer.screen_size();
+            let fishing_aspect = screen_w as f32 / screen_h.max(1) as f32;
+            // `getFov` sans effets de sprint/visée : le FOV de base de la
+            // caméra (les effets ne déplacent pas le fil de façon perceptible).
+            let fishing_fov = self
+                .player
+                .as_ref()
+                .map(|p| p.camera.settings.fov_base as f32)
+                .unwrap_or(70.0);
+            let fishing_data = if fishing_cast {
+                self.player.as_ref().map(|p| {
+                    let feet = p.render_position(partial);
+                    crate::render::entity::projectile::FishingRenderData {
+                        bobber: [bobber_pos.x, bobber_pos.y, bobber_pos.z],
+                        player_feet: [feet.x, feet.y, feet.z],
+                        eye_height: p.eye_height(),
+                        // `EntityRenderData` utilise `body_yaw − 90` : même
+                        // conversion vers la convention Vanilla (0 = +Z).
+                        body_yaw: p.render_body_yaw(partial) - 90.0,
+                        attack: p.render_attack(partial),
+                        sneaking: p.sneaking,
+                        first_person: camera_mode == 0,
+                        fov: fishing_fov,
+                        aspect: fishing_aspect,
+                    }
+                })
+            } else {
+                None
+            };
+            // TNT amorcé (`TntRenderer`) : registre lecture seule (`World::tick`).
+            let primed_tnt: Vec<crate::world::block_entity::tnt::PrimedTnt> =
+                crate::world::block_entity::tnt::with_primed(|list| list.to_vec());
+            // Blocs tombants (`FallingBlockRenderer`) : registre tické par
+            // `app::gameplay::update_falling_blocks`.
+            let falling_blocks: Vec<crate::entity::falling_block::FallingBlock> =
+                crate::entity::falling_block::with_falling_blocks(|list| {
+                    list.iter()
+                        .cloned()
+                        .map(|mut falling| {
+                            let p = crate::render::models::lerp_render_position(
+                                [
+                                    falling.prev_position.x,
+                                    falling.prev_position.y,
+                                    falling.prev_position.z,
+                                ],
+                                [
+                                    falling.position.x,
+                                    falling.position.y,
+                                    falling.position.z,
+                                ],
+                                partial,
+                            );
+                            falling.position = cgmath::Vector3::new(p[0], p[1], p[2]);
+                            falling
+                        })
+                        .collect()
+                });
+            // Orbes d'expérience (`ExperienceOrbRenderer`) : registre tické par
+            // `app::gameplay::update_experience_orbs`.
+            let xp_orbs: Vec<crate::entity::xp_orb::XpOrb> =
+                crate::entity::xp_orb::with_xp_orbs(|list| {
+                    list.iter()
+                        .cloned()
+                        .map(|mut orb| {
+                            let p = crate::render::models::lerp_render_position(
+                                [
+                                    orb.prev_position.x,
+                                    orb.prev_position.y,
+                                    orb.prev_position.z,
+                                ],
+                                [orb.position.x, orb.position.y, orb.position.z],
+                                partial,
+                            );
+                            orb.position = cgmath::Vector3::new(p[0], p[1], p[2]);
+                            orb
+                        })
+                        .collect()
+                });
+            let mut projectile_lights = Vec::with_capacity(projectile_data.len());
+            let mut tnt_lights = Vec::with_capacity(primed_tnt.len());
+            let mut falling_lights = Vec::with_capacity(falling_blocks.len());
+            let mut xp_orb_lights = Vec::with_capacity(xp_orbs.len());
+            let mut boat_lights = Vec::with_capacity(self.worlds.boats.len());
+            let mut minecart_lights = Vec::with_capacity(self.worlds.minecarts.len());
+            // Laisses : corde depuis `leashOffset` du mob vers le point de
+            // corde du support (`getRopeHoldPosition`). Positions de mobs et
+            // du joueur interpolées par `partialTick`.
+            let mut leash_data: Vec<crate::render::entity::leash::LeashRenderData> = Vec::new();
+            for mob in &self.mobs {
+                let Some(holder) = mob.leash.as_ref() else {
+                    continue;
+                };
+                let (holder_pos, knot) = match holder {
+                    crate::entity::leash::LeashHolder::Player { .. } => {
+                        let Some(p) = self.player.as_ref() else {
+                            continue;
+                        };
+                        let feet = p.render_position(partial);
+                        // `Player.getRopeHoldPosition` (l. 1961-1980), bras
+                        // droit (`d0 = -0.22`), pas de vol plané/nage.
+                        let body = (p.render_body_yaw(partial) - 90.0).to_radians();
+                        let (s, c) = body.sin_cos();
+                        let d0 = -0.22;
+                        let d5 = (if p.sneaking { 1.5 } else { 1.8 }) - 1.0;
+                        let d6 = if p.sneaking { -0.2 } else { 0.07 };
+                        (
+                            [
+                                feet.x + d0 * c + d6 * s,
+                                feet.y + d5,
+                                feet.z - d0 * s + d6 * c,
+                            ],
+                            false,
+                        )
+                    }
+                    crate::entity::leash::LeashHolder::Knot { .. } => {
+                        let Some(anchor) = holder.rope_hold(None) else {
+                            continue;
+                        };
+                        ([anchor.x, anchor.y, anchor.z], true)
+                    }
+                };
+                // Point d'attache relatif au mob (`leashOffset`), reporté sur
+                // la position interpolée du tick (`getPosition(partialTick)`).
+                let attached = {
+                    let offset = mob.leash_attached_position() - mob.position;
+                    let p = mob.render_data_at(partial).position;
+                    cgmath::Vector3::new(p[0], p[1], p[2]) + offset
+                };
+                leash_data.push(crate::render::entity::leash::LeashRenderData {
+                    attached: [attached.x, attached.y, attached.z],
+                    holder: holder_pos,
+                    knot,
+                    light_attached: 0xF0,
+                    light_holder: 0xF0,
+                });
+            }
+            if let Ok(world) = self.world.lock() {
+                for p in &projectile_data {
+                    projectile_lights.push(world.get_light_world(
+                        p.position[0].floor() as i32,
+                        p.position[1].floor() as i32,
+                        p.position[2].floor() as i32,
+                    ));
+                }
+                for rope in &mut leash_data {
+                    rope.light_attached = world.get_light_world(
+                        rope.attached[0].floor() as i32,
+                        rope.attached[1].floor() as i32,
+                        rope.attached[2].floor() as i32,
+                    );
+                    rope.light_holder = world.get_light_world(
+                        rope.holder[0].floor() as i32,
+                        rope.holder[1].floor() as i32,
+                        rope.holder[2].floor() as i32,
+                    );
+                }
+                for tnt in &primed_tnt {
+                    tnt_lights.push(world.get_light_world(
+                        tnt.position.x.floor() as i32,
+                        (tnt.position.y + 0.5).floor() as i32,
+                        tnt.position.z.floor() as i32,
+                    ));
+                }
+                for falling in &falling_blocks {
+                    falling_lights.push(world.get_light_world(
+                        falling.position.x.floor() as i32,
+                        (falling.position.y + 0.5).floor() as i32,
+                        falling.position.z.floor() as i32,
+                    ));
+                }
+                for orb in &xp_orbs {
+                    xp_orb_lights.push(world.get_light_world(
+                        orb.position.x.floor() as i32,
+                        (orb.position.y + 0.25).floor() as i32,
+                        orb.position.z.floor() as i32,
+                    ));
+                }
+                for boat in &self.worlds.boats {
+                    boat_lights.push(world.get_light_world(
+                        boat.position.x.floor() as i32,
+                        (boat.position.y + 0.5).floor() as i32,
+                        boat.position.z.floor() as i32,
+                    ));
+                }
+                for cart in &self.worlds.minecarts {
+                    minecart_lights.push(world.get_light_world(
+                        cart.position.x.floor() as i32,
+                        (cart.position.y + 0.5).floor() as i32,
+                        cart.position.z.floor() as i32,
+                    ));
+                }
+            }
+            let camera = self
+                .player
+                .as_ref()
+                .map(|p| {
+                    let f = p.camera.forward_vector();
+                    crate::render::entity::projectile::CameraBasis::from_forward([f.x, f.y, f.z])
+                })
+                .unwrap_or_default();
+            renderer.set_projectiles(
+                &crate::render::entity::projectile::ProjectileFrame {
+                    projectiles: &projectile_data,
+                    primed_tnt: &primed_tnt,
+                    falling_blocks: &falling_blocks,
+                    experience_orbs: &xp_orbs,
+                    projectile_lights: &projectile_lights,
+                    tnt_lights: &tnt_lights,
+                    falling_lights: &falling_lights,
+                    xp_orb_lights: &xp_orb_lights,
+                    boats: &self.worlds.boats,
+                    boat_lights: &boat_lights,
+                    minecarts: &self.worlds.minecarts,
+                    minecart_lights: &minecart_lights,
+                    fishing: fishing_data,
+                    leashes: &leash_data,
+                    partial,
+                    camera,
+                },
+            );
+
+            // Fond panorama dans le menu principal
+            renderer.set_panorama(matches!(
+                self.game_state,
+                GameState::MainMenu | GameState::Onboarding
+            ));
+
+            // Animation du panorama : temps de frame + rapport d'aspect
+            let (screen_w, screen_h) = renderer.screen_size();
+            renderer.tick_panorama(frame_dt, screen_w as f32 / screen_h.max(1) as f32);
+
+            // Rendu principal (inclut le contour + l'interface)
+            if let Err(e) = renderer.render(&self.mvp_matrix) {
+                eprintln!("Erreur rendu: {:?}", e);
+            }
+        }
+
+        // FPS counter (écran F3 ouvert, ou mesure MC_PERF=1 pour les benchmarks)
+        self.frame_count += 1;
+        if self.last_fps_time.elapsed().as_secs_f32() >= 1.0 {
+            let perf = std::env::var("MC_PERF").is_ok();
+            if self.debug_open || perf {
+                let fps = self.frame_count as f32 / self.last_fps_time.elapsed().as_secs_f32();
+                if let (Some(player), Ok(world)) = (&self.player, self.world.lock()) {
+                    let chunk_count = world.loaded_chunk_count();
+                    if perf {
+                        let rss_kb = std::fs::read_to_string("/proc/self/status")
+                            .ok()
+                            .and_then(|s| {
+                                s.lines()
+                                    .find(|l| l.starts_with("VmRSS:"))
+                                    .map(|l| l.to_string())
+                            })
+                            .and_then(|l| {
+                                l.split_whitespace()
+                                    .nth(1)
+                                    .and_then(|v| v.parse::<u64>().ok())
+                            })
+                            .unwrap_or(0);
+                        let drawn = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| r.chunks_drawn())
+                            .unwrap_or(0);
+                        let uploads = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| r.mesh_upload_count())
+                            .unwrap_or(0);
+                        // Budget d'upload/culling de la dernière frame (PERF).
+                        let (up_frame, up_bytes, pending, culled, order_rebuilds) = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| {
+                                (
+                                    r.uploads_last_frame(),
+                                    r.upload_bytes_last_frame(),
+                                    r.pending_uploads(),
+                                    r.culled_chunks(),
+                                    r.chunk_order_rebuilds(),
+                                )
+                            })
+                            .unwrap_or((0, 0, 0, 0, 0));
+                        let (meshed, inflight) = self
+                            .mesher
+                            .as_ref()
+                            .map(|m| (m.meshed_count(), m.in_flight()))
+                            .unwrap_or((0, 0));
+                        // Culling spatial, batching et timings CPU de la frame.
+                        let (ecull, becull, odraws, cull_ms, terrain_ms, entity_ms, up_ms) = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| {
+                                let (cull_ms, terrain_ms, entity_ms) = r.frame_encode_ms();
+                                (
+                                    r.culled_entities(),
+                                    r.culled_block_entities(),
+                                    r.opaque_draws(),
+                                    cull_ms,
+                                    terrain_ms,
+                                    entity_ms,
+                                    r.upload_ms_last_frame(),
+                                )
+                            })
+                            .unwrap_or((0, 0, 0, 0.0, 0.0, 0.0, 0.0));
+                        // Occupation de l'arène opaque (Mo utilisés / capacité).
+                        let (arena_v, arena_vcap, arena_i, arena_icap) = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| r.opaque_arena_bytes())
+                            .unwrap_or((0, 0, 0, 0));
+                        // Sommets des meshes **CPU** encore conservés : doit
+                        // rester proche de 0 une fois le streaming terminé
+                        // (les meshes sont libérés après upload GPU).
+                        let cpu_verts = world.cpu_mesh_vertex_count();
+                        let released_mb = world.cpu_mesh_bytes_released() / (1024 * 1024);
+                        let (idx_saved_kb, idx16, idx32) = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| {
+                                (
+                                    r.chunk_index_bytes_saved() / 1024,
+                                    r.chunk_index_u16_buffers(),
+                                    r.chunk_index_u32_buffers(),
+                                )
+                            })
+                            .unwrap_or((0, 0, 0));
+                        // Origine des temps : premier échantillon PERF (≈ démarrage de la boucle).
+                        static PERF_START: std::sync::OnceLock<Instant> =
+                            std::sync::OnceLock::new();
+                        static PERF_STREAM_DONE: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        let t0 = *PERF_START.get_or_init(Instant::now);
+                        let t = t0.elapsed().as_secs_f32();
+                        let mut ft: Vec<f32> = self.perf_frames.iter().map(|(_, ms)| *ms).collect();
+                        let ft50 = if ft.is_empty() {
+                            0.0
+                        } else {
+                            let n = ft.len();
+                            *ft.select_nth_unstable_by(n / 2, f32::total_cmp).1
+                        };
+                        let ft99 = if ft.is_empty() {
+                            0.0
+                        } else {
+                            let n = ft.len();
+                            *ft.select_nth_unstable_by((n * 99 / 100).min(n - 1), f32::total_cmp)
+                                .1
+                        };
+                        let atlas_ms = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| r.atlas_tick_ms())
+                            .unwrap_or(0.0);
+                        let present_mode = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| format!("{:?}", r.present_mode()))
+                            .unwrap_or_default();
+                        let tick_max_ms = self.perf_tick_max_ms;
+                        self.perf_tick_max_ms = 0.0;
+                        let (acquire_ms, drawlists_ms, encode_ms, submit_ms, present_ms, gpu_ms) =
+                            self.renderer
+                                .as_ref()
+                                .map(|r| r.perf_phases())
+                                .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+                        let (tdraws, tsections, rsections) = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| {
+                                (
+                                    r.transparent_draws(),
+                                    r.transparent_sections(),
+                                    r.render_sections(),
+                                )
+                            })
+                            .unwrap_or((0, 0, 0));
+                        println!(
+                            "[PERF] t={:.0}s fps={:.1} chunks={} drawn={} rss={}MB meshed={} inflight={} uploads={} up_frame={} up_kb={} pending={} culled={} order_rebuilds={} mobs={} cpuverts={} released={}MB idx_save={}KB idx16={} idx32={} pos={:.1},{:.1},{:.1} | cull_ms={:.2} terrain_ms={:.2} entity_ms={:.2} up_ms={:.2} odraws={} ecull={} becull={} arena_v={}/{}KB arena_i={}/{}KB ft50={:.2} ft99={:.2} tdraws={} tsections={} sections={} upd_ms={:.2} acq_ms={:.2} dl_ms={:.2} enc_ms={:.2} subm_ms={:.2} pres_ms={:.2} gpu_ms={:.2} tick_max_ms={:.2} atlas_ms={:.2} pmode={}",
+                            t, fps, chunk_count, drawn, rss_kb / 1024, meshed, inflight, uploads,
+                            up_frame, up_bytes / 1024, pending, culled, order_rebuilds,
+                            self.mobs.len(), cpu_verts, released_mb, idx_saved_kb, idx16, idx32,
+                            player.position.x, player.position.y, player.position.z,
+                            cull_ms, terrain_ms, entity_ms, up_ms, odraws, ecull, becull,
+                            arena_v / 1024, arena_vcap / 1024, arena_i / 1024, arena_icap / 1024,
+                            ft50, ft99, tdraws, tsections, rsections,
+                            self.perf_update_ms, acquire_ms, drawlists_ms, encode_ms,
+                            submit_ms, present_ms, gpu_ms, tick_max_ms, atlas_ms, present_mode
+                        );
+                        if inflight == 0
+                            && meshed > 0
+                            && !PERF_STREAM_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                        {
+                            println!("[PERF] stream_done t={:.1}s meshed={}", t, meshed);
+                        }
+                    } else {
+                        println!(
+                            "🎮 FPS: {:.1} | Chunks: {} | Mobs: {} | Pos: ({:.1}, {:.1}, {:.1})",
+                            fps,
+                            chunk_count,
+                            self.mobs.len(),
+                            player.position.x,
+                            player.position.y,
+                            player.position.z
+                        );
+                    }
+                }
+            }
+            self.frame_count = 0;
+            self.last_fps_time = Instant::now();
+        }
+
+        // Demander la prochaine frame. Limite de framerate Vanilla :
+        // `Minecraft.getFramerateLimit()` utilise `options.framerateLimit`
+        // quand un monde est chargé, sinon 60 (menus/écrans) ; 260 = Unlimited.
+        // Sans limite, on redemande tout de suite (`Poll`) ; sinon `events::about_to_wait`
+        // programme `WaitUntil(next_redraw_at)`.
+        let limit = if self.world_dir.is_some() {
+            self.opts.get(options::Opt::MaxFramerate) as i32
+        } else {
+            60
+        };
+        match crate::app::events::framerate_interval(limit) {
+            Some(interval) => {
+                self.next_redraw_at = Some(Instant::now() + interval);
+            }
+            None => {
+                self.next_redraw_at = None;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    /// Retire tous les effets de statut (`ActiveEffects` n'expose pas de
+    /// `clear`, on retire par identifiant). Utilisé à la mort
+    /// (`LivingEntity.die` : `removeAllEffects`).
+    fn clear_active_effects(&mut self) {
+        if self.worlds.effects.iter().next().is_none() {
+            return;
+        }
+        self.worlds.effects.clear();
+        // `AbsoptionMobEffect.removeAttributeModifiers` : plus d'absorption.
+        self.player_health
+            .sync_absorption_effect(&self.worlds.effects);
+        self.player_health.set_absorption(0.0);
+        // Retrait de Health Boost / Résistance (`removeAttributeModifiers`).
+        self.player_health
+            .set_max_health(crate::entity::health::PLAYER_MAX_HEALTH);
+        self.player_health.set_resistance_multiplier(1.0);
+        // `LocalPlayer.removeEffectNoUpdate(CONFUSION)` : le warp retombe
+        // immédiatement (mort, lait, `/effect clear`).
+        if let Some(player) = &mut self.player {
+            player.reset_spinning_effect();
+        }
+    }
+
+    /// Gestion par frame des écrans de mondes (hors `gui.rs`, hors périmètre) :
+    ///   · `EditGameRulesScreen` édite une **copie** : sortir autrement que par
+    ///     « Done » (Échap, géré par `keyboard.rs`) annule les modifications ;
+    ///   · EditWorld est modal : Échap (→ MainMenu) l'annule et revient à
+    ///     SelectWorld (`EditWorldScreen.onClose`) ;
+    ///   · GenericDirtMessageScreen : `shouldCloseOnEsc() = false` (l'état
+    ///     d'origine est réimposé) et le monde prêt est récupéré sans bloquer.
+    pub fn update_world_screens(&mut self) {
+        if self.game_state != GameState::GameRules {
+            if let Some(snapshot) = self.worlds.rules_snapshot.take() {
+                self.game_rules = snapshot;
+            }
+        }
+        if self.worlds.edit_world.is_some() && self.game_state != GameState::SelectWorld {
+            self.close_edit_world();
+            self.game_state = GameState::SelectWorld;
+        }
+        if self.game_state != GameState::CreateWorld {
+            self.close_create_customize_screens();
+        }
+        if let Some(origin) = self.worlds.loading.as_ref().map(|l| l.origin) {
+            if self.game_state != origin {
+                self.game_state = origin;
+            }
+            match self.worlds.loading.as_ref().map(|l| l.rx.try_recv()) {
+                Some(Ok(loaded)) => {
+                    let elapsed = self.worlds.loading.take().map(|l| l.started.elapsed());
+                    if std::env::var("MC_PERF").is_ok() || std::env::var("MC_STATS").is_ok() {
+                        eprintln!(
+                            "[LOAD] monde prêt en {:?} (écran de chargement)",
+                            elapsed.unwrap_or_default()
+                        );
+                    }
+                    self.finish_world_load(loaded);
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    eprintln!("[LOAD] échec : le worker de génération s'est arrêté");
+                    self.worlds.loading = None;
+                    self.game_state = GameState::MainMenu;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Exécute une fois `MC_AUTOPLAY_CMDS` (commandes séparées par `;`) dès que
+    /// le jeu est en cours — bonus de test sans interaction.
+    ///
+    /// Exécute les commandes différées du monde (blocs de commande, fonctions
+    /// de data packs) **hors** du verrou, puis renvoie le résultat aux blocs
+    /// pour propager les chaînes conditionnelles. Plafond Vanilla
+    /// `maxCommandChainLength` (65 536 commandes par tick).
+    fn run_pending_world_commands(&mut self) {
+        const MAX_COMMANDS_PER_TICK: usize = 65_536;
+        let mut executed = 0usize;
+        while executed < MAX_COMMANDS_PER_TICK {
+            let batch = match self.world.lock() {
+                Ok(mut world) => world.drain_pending_commands(MAX_COMMANDS_PER_TICK - executed),
+                Err(_) => return,
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for pending in batch {
+                executed += 1;
+                // Sortie silencieuse : le retour d'un bloc n'inonde pas le chat.
+                let success = crate::command::run_command_silent(self, &pending.command);
+                if let crate::world::command_block::CommandSource::CommandBlock(pos) =
+                    pending.source
+                {
+                    if let Ok(mut world) = self.world.lock() {
+                        world.report_command_result(pos, success);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `MC_AUTOPLAY_CREATIVE=1` (outil de test, comme `MC_AUTOPLAY`) passe le
+    /// joueur en créatif et ouvre l'**inventaire créatif** dès la première frame
+    /// en jeu : le smoke test de release exerce ainsi le rendu du picker
+    /// (onglets `tabs.png`, icônes d'items de l'atlas, grille) sans interaction.
+    fn maybe_run_autoplay_commands(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static DONE: AtomicBool = AtomicBool::new(false);
+        if DONE.load(Ordering::Relaxed) || self.game_state != GameState::Playing {
+            return;
+        }
+        if let Ok(script) = std::env::var("MC_AUTOPLAY_CMDS") {
+            for command in script.split(';') {
+                let command = command.trim();
+                if command.is_empty() {
+                    continue;
+                }
+                let messages = crate::command::run_command(self, command);
+                self.chat_messages.extend(messages);
+            }
+        }
+        if std::env::var("MC_AUTOPLAY_CREATIVE").is_ok() {
+            self.set_game_mode(gamerules::GameMode::Creative);
+            self.open_creative_inventory();
+        }
+        DONE.store(true, Ordering::Relaxed);
+    }
+
+    /// `ClientLevel.animateTick` (667 × 2 positions aléatoires autour des
+    /// yeux) : particules de flammes/fumées, portails, lave, enchantement,
+    /// feux de camp et bougies. Les sons locaux existants (`LAVA_POP`,
+    /// `PORTAL_AMBIENT`, `CAMPFIRE_CRACKLE`…) sont joués par l'audio.
+    fn tick_ambient_particles(&mut self) {
+        let camera = match &self.player {
+            Some(p) => {
+                let eye = p.eye_position();
+                cgmath::Vector3::new(eye.x, eye.y, eye.z)
+            }
+            None => return,
+        };
+        let mut sounds = Vec::new();
+        if let Ok(world) = self.world.lock() {
+            if let Some(renderer) = &mut self.renderer {
+                sounds = crate::render::particles_ambient::tick(
+                    &world,
+                    renderer.particles_mut(),
+                    camera,
+                );
+            }
+            // `EnderChestBlock.animateTick` : balayage `ClientLevel.animateTick`
+            // rejoué pour les coffres de l'Ender (3 particules `PORTAL` par
+            // évaluation du bloc dans le rayon 16/32).
+            if let Some(renderer) = &mut self.renderer {
+                let particles = renderer.particles_mut();
+                let mut rng = particles.ambient_rng;
+                let spawns = crate::world::block_entity::ender_chest::client_animate_tick(
+                    &world,
+                    [camera.x, camera.y, camera.z],
+                    &mut rng,
+                );
+                particles.ambient_rng = rng;
+                for p in spawns {
+                    particles.spawn_with_velocity(
+                        crate::render::particles::ParticleKind::Portal,
+                        cgmath::Vector3::new(
+                            p.position[0] as f32,
+                            p.position[1] as f32,
+                            p.position[2] as f32,
+                        ),
+                        cgmath::Vector3::new(
+                            p.velocity[0] as f32,
+                            p.velocity[1] as f32,
+                            p.velocity[2] as f32,
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(audio) = &mut self.audio {
+            use crate::render::particles_ambient::AmbientSound;
+            for ev in sounds {
+                let event = match ev.sound {
+                    AmbientSound::LavaPop => crate::audio::SoundEvent::LavaPop,
+                    AmbientSound::LavaAmbient => crate::audio::SoundEvent::LavaAmbient,
+                    AmbientSound::PortalAmbient => crate::audio::SoundEvent::PortalAmbient,
+                    AmbientSound::CampfireCrackle => crate::audio::SoundEvent::CampfireCrackle,
+                    AmbientSound::FurnaceFireCrackle => {
+                        crate::audio::SoundEvent::FurnaceFireCrackle
+                    }
+                    AmbientSound::BlastFurnaceFireCrackle => {
+                        crate::audio::SoundEvent::BlastFurnaceFireCrackle
+                    }
+                    AmbientSound::SmokerSmoke => crate::audio::SoundEvent::SmokerSmoke,
+                    AmbientSound::FireAmbient => crate::audio::SoundEvent::FireAmbient,
+                    AmbientSound::CandleAmbient => crate::audio::SoundEvent::CandleAmbient,
+                };
+                audio.play_at(event, ev.position);
+            }
+        }
+    }
+
+    /// `AreaEffectCloud` : particules du tick client (file produite par
+    /// `entity::boss`) et traînée `DRAGON_BREATH` des boules de feu du dragon
+    /// (`AbstractHurtingProjectile.tick` : une particule par tick à
+    /// `y + 0.5`, vitesse nulle).
+    fn tick_boss_cloud_particles(&mut self) {
+        use crate::entity::boss::{BossProjectile, CloudParticle};
+        use crate::render::particles::ParticleKind;
+
+        let cloud_particles = crate::entity::boss::take_cloud_particles();
+        let fireballs: Vec<cgmath::Vector3<f32>> = self
+            .worlds
+            .boss_projectiles
+            .iter()
+            .filter(|p| p.kind == BossProjectile::DragonFireball)
+            .map(|p| p.position)
+            .collect();
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let particles = renderer.particles_mut();
+        for p in cloud_particles {
+            let kind = match p.particle {
+                CloudParticle::EntityEffect => ParticleKind::EntityEffect,
+                CloudParticle::DragonBreath => ParticleKind::DragonBreath,
+            };
+            particles.spawn_with_velocity_colored(kind, p.position, p.velocity, p.color);
+        }
+        for pos in fireballs {
+            particles.spawn_with_velocity(
+                ParticleKind::DragonBreath,
+                cgmath::Vector3::new(pos.x, pos.y + 0.5, pos.z),
+                cgmath::Vector3::new(0.0, 0.0, 0.0),
+            );
+        }
+    }
+
+    /// `UnderwaterAmbientSoundHandler` et `BiomeAmbientSoundsHandler` : un tick
+    /// 20 Hz. Le moteur audio contient les compteurs (fondus de 40 ticks,
+    /// moodiness) ; cette méthode ne fournit que le contexte (données du monde
+    /// déjà verrouillées). La pluie (`LevelRenderer.tickRain`) est traitée par
+    /// [`Self::tick_rain_particles`] avec l'état de rendu `rainSoundTime`.
+    fn tick_ambient_sounds(&mut self) {
+        let Some(p) = &self.player else {
+            return;
+        };
+        let eye = p.eye_position();
+        let feet = p.position;
+        let Ok(world) = self.world.lock() else {
+            return;
+        };
+        if let Some(audio) = &mut self.audio {
+            audio.tick_ambient(&world, [feet.x, feet.y, feet.z], [eye.x, eye.y, eye.z]);
+        }
+    }
+
+    /// `GameRenderer.tick` → `LevelRenderer.tickRain` : éclaboussures
+    /// `ParticleTypes.RAIN` (ou `SMOKE`) sur les colonnes de pluie, et son
+    /// `weather.rain` / `weather.rain.above` (via `rainSoundTime`). Aucune
+    /// particule sol pour la neige (Vanilla `tickRain` ne traite que `RAIN`) ;
+    /// les colonnes de neige restent rendues par `renderSnowAndRain`.
+    ///
+    /// La position caméra est celle des yeux (`Camera.getPosition`), le niveau
+    /// de pluie `getRainLevel(1.0F)` (`WeatherLevels`), la graine
+    /// `LevelRenderer.ticks` (`App::level_render_ticks`), et le statut
+    /// `Options.particles` divise le compte par deux (`DECREASED`) ou coupe
+    /// après la première colonne trouvée (`MINIMAL`).
+    fn tick_rain_particles(&mut self) {
+        let Some(p) = &self.player else {
+            return;
+        };
+        let eye = p.eye_position();
+        let camera = [eye.x, eye.y, eye.z];
+        let fancy = crate::world::mesher::fancy_graphics();
+        let status = self.opts.index(options::Opt::Particles);
+        let rain_level = self.weather_levels.rain_level();
+        if rain_level <= 0.0 {
+            return;
+        }
+        let outcome = {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            if world.dimension != crate::world::gen::dimension::Dimension::Overworld {
+                return;
+            }
+            crate::render::weather::tick_rain_world_full(
+                &world,
+                &mut self.rain_sound,
+                self.level_render_ticks,
+                camera,
+                rain_level,
+                fancy,
+                status == 1,
+                status == 2,
+            )
+        };
+        if let Some(play) = outcome.sound {
+            if let Some(audio) = &mut self.audio {
+                audio.play_rain_sound(play);
+            }
+        }
+        let splashes = outcome.splashes;
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let particles = renderer.particles_mut();
+        for splash in splashes {
+            let pos = cgmath::Vector3::new(
+                splash.position[0],
+                splash.position[1],
+                splash.position[2],
+            );
+            match splash.kind {
+                crate::render::weather::SplashKind::Rain => particles.spawn_water_drop(pos),
+                crate::render::weather::SplashKind::Smoke => particles.spawn(
+                    crate::render::particles::ParticleKind::Smoke,
+                    pos,
+                    1,
+                    0.0,
+                    0.0,
+                ),
+            }
+        }
+    }
+
+}
+
+/// Entrées de pose de la main 1ʳᵉ personne (`ItemInHandRenderer`).
+/// Aucune valeur inventée : `attackAnim`, `useItemRemaining`, durée d'usage et
+/// hauteur d'équipement viennent des états Vanilla déjà portés. Fonction libre
+/// pour ne pas emprunter tout `App` pendant le `&mut self.renderer`.
+fn hand_pose_for(
+    inventory: &crate::inventory::Inventory,
+    health: &crate::entity::health::PlayerHealth,
+    player: Option<&crate::physics::player::PlayerPhysics>,
+    camera_mode: u8,
+    partial: f32,
+    o_height: f32,
+    height: f32,
+) -> crate::render::hand::HandPose {
+    let stack = inventory.selected_stack();
+    let (name, is_item) = if stack.is_empty() {
+        ("", false)
+    } else if stack.item {
+        (
+            crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or(""),
+            true,
+        )
+    } else {
+        (crate::minecraft_data::block_name(stack.id), false)
+    };
+    let use_anim = crate::render::hand::UseAnim::of_item(name, is_item);
+    let item_meta = inventory.held_meta();
+    let quick_charge = item_meta.map_or(0, |m| m.level("quick_charge"));
+    let use_state = health
+        .use_item
+        .filter(|u| u.remaining > 0 && u.item_id == stack.id && u.is_item == stack.item);
+    let mut pose = crate::render::hand::HandPose {
+        partial,
+        equip: 1.0 - crate::render::hand::lerp(partial, o_height, height),
+        using: use_state.is_some(),
+        use_anim,
+        use_remaining: use_state.map_or(0, |u| u.remaining),
+        use_duration: use_state.map_or(0, |u| u.duration),
+        crossbow_charge_duration:
+            crate::render::hand::crossbow_charge_duration_with_quick_charge(quick_charge),
+        crossbow_charged: is_item
+            && name == "crossbow"
+            && item_meta.is_some_and(|m| m.crossbow_charged()),
+        auto_spin: super::gameplay::riptide_spin_active(),
+        // `AbstractClientPlayer.isScoping` : longue-vue utilisée en 1ʳᵉ
+        // personne → aucune main rendue.
+        scoping: is_item && name == "spyglass" && use_state.is_some() && camera_mode == 0,
+        map_in_hand: is_item && name == "filled_map",
+        two_handed_map: is_item
+            && name == "filled_map"
+            && inventory.slots[crate::inventory::OFFHAND_SLOT].is_empty(),
+        ..Default::default()
+    };
+    if let Some(p) = player {
+        pose.attack = p.render_attack(partial);
+        // `ItemInHandRenderer.renderHandsWithItems` (l. 307-312) :
+        // `getViewXRot(partialTick)` / `getViewYRot(partialTick)` (yRotO→yRot),
+        // pas la rotation courante de la souris.
+        pose.view_pitch = p.render_view_pitch(partial);
+        // Convention Rust (0 = +X) : le delta avec `y_bob` (même convention)
+        // est identique au delta Vanilla.
+        pose.view_yaw = p.render_view_yaw(partial);
+        pose.x_bob = p.render_x_bob(partial);
+        pose.y_bob = p.render_y_bob(partial);
+    }
+    pose
+}
+
+/// Équipement porté lu dans l'inventaire (pas d'invention) : les 4 emplacements
+/// d'armure (`armor_info`) et les objets tenus (main/off-hand) quand ce sont
+/// réellement des items. Sert uniquement à l'aperçu de l'inventaire.
+fn player_preview_equipment(
+    inv: &crate::inventory::Inventory,
+) -> crate::render::entity::EntityEquipment {
+    use crate::render::entity::equipment::{
+        ArmorMaterial, ArmorPiece, ArmorSlot, EntityEquipment, HeldItem,
+    };
+
+    let mut equipment = EntityEquipment::default();
+    for index in 0..4 {
+        let stack = inv.slots[crate::inventory::Inventory::armor_slot(index)];
+        if stack.is_empty() {
+            continue;
+        }
+        let Some(info) = crate::inventory::armor_info(stack) else {
+            continue;
+        };
+        let Some(name) = crate::minecraft_data::item_name_by_id(stack.id as u32) else {
+            continue;
+        };
+        let material = if name.starts_with("leather") {
+            ArmorMaterial::Leather
+        } else if name.starts_with("chainmail") {
+            ArmorMaterial::Chainmail
+        } else if name.starts_with("iron") {
+            ArmorMaterial::Iron
+        } else if name.starts_with("golden") || name.starts_with("gold") {
+            ArmorMaterial::Gold
+        } else if name.starts_with("diamond") {
+            ArmorMaterial::Diamond
+        } else if name.starts_with("netherite") {
+            ArmorMaterial::Netherite
+        } else if name.starts_with("turtle") {
+            ArmorMaterial::Turtle
+        } else {
+            continue;
+        };
+        let slot = match info.slot {
+            0 => ArmorSlot::Boots,
+            1 => ArmorSlot::Leggings,
+            2 => ArmorSlot::Chestplate,
+            _ => ArmorSlot::Helmet,
+        };
+        let meta = inv.meta(crate::inventory::Inventory::armor_slot(index));
+        let foil = crate::render::entity::glint::is_foil(Some(name), meta);
+        let mut armor = ArmorPiece::new(material, slot).with_foil(foil);
+        armor.color = meta.and_then(|meta| meta.display_color);
+        let piece = Some(armor);
+        match slot {
+            ArmorSlot::Boots => equipment.boots = piece,
+            ArmorSlot::Leggings => equipment.leggings = piece,
+            ArmorSlot::Chestplate => equipment.chestplate = piece,
+            ArmorSlot::Helmet => equipment.helmet = piece,
+        }
+    }
+
+    let main = inv.selected_stack();
+    if !main.is_empty() && main.item {
+        equipment.main_hand = HeldItem::from_stack_with_meta(main, inv.held_meta());
+    }
+    let off = inv.slots[40];
+    if !off.is_empty() && off.item {
+        equipment.off_hand = HeldItem::from_stack_with_meta(off, inv.meta(40));
+    }
+    // `ElytraLayer` (torse `elytra`) et `CustomHeadLayer` (tête/crâne, y
+    // compris les piles de **bloc** que `armor_info` ignore).
+    equipment.elytra = crate::render::entity::equipment::is_elytra(
+        inv.slots[crate::inventory::Inventory::armor_slot(2)],
+    );
+    equipment.head_skull = crate::render::entity::equipment::skull_from_stack(
+        inv.slots[crate::inventory::Inventory::armor_slot(3)],
+    );
+    equipment
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::block_entity::{BlockEntityKind, ChestVariant};
+    use crate::world::block_entity::{BlockEntity, CampfireState, ChestState, Pos, SignState};
+
+    /// Coffre (couvercle fermé), panneau (texte recto/verso) et feu de camp
+    /// (allumé) sont convertis en données de rendu, sans monde (données
+    /// absentes → valeurs Vanilla par défaut).
+    #[test]
+    fn block_entity_render_data_maps_chest_sign_and_campfire() {
+        let chest_pos = (1300, 64, 0);
+        let sign_pos = (1301, 64, 0);
+        let fire_pos = (1302, 64, 0);
+        let mut sign = SignState::default();
+        sign.set_line(true, 0, "avant");
+        sign.set_line(false, 1, "arriere");
+        let snapshot = vec![
+            (chest_pos, BlockEntity::Chest(ChestState::single())),
+            (sign_pos, BlockEntity::Sign(sign)),
+            (fire_pos, BlockEntity::Campfire(CampfireState::new(true))),
+        ];
+
+        let data = build_block_entity_render_data(&snapshot, None);
+        assert_eq!(data.len(), 3);
+
+        match &data[0].kind {
+            BlockEntityKind::Chest { variant, lid_open } => {
+                assert_eq!(*variant, ChestVariant::Normal);
+                assert_eq!(*lid_open, 0.0, "couvercle fermé (ChestLidController à 0)");
+            }
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+        assert_eq!(data[0].position, [1300.0, 64.0, 0.0]);
+
+        match &data[1].kind {
+            BlockEntityKind::Sign { wood, front, back } => {
+                assert_eq!(*wood, crate::render::block_entity::SignWood::Oak);
+                assert_eq!(front.lines[0], "avant");
+                assert_eq!(back.lines[1], "arriere");
+                assert_eq!(front.color, [0.0, 0.0, 0.0, 1.0]);
+                assert!(!front.glow && !back.glow);
+            }
+            other => panic!("panneau attendu, obtenu {other:?}"),
+        }
+
+        match &data[2].kind {
+            BlockEntityKind::Campfire { soul, lit } => {
+                assert!(!soul);
+                assert!(*lit, "feu allumé conservé");
+            }
+            other => panic!("feu de camp attendu, obtenu {other:?}"),
+        }
+    }
+
+    /// Panneau suspendu : genre `HangingSign` (plafond `attached`/mural
+    /// `wall`), essence, couleur/glow distincts avant/arrière, lacet rotation
+    /// ou facing.
+    #[test]
+    fn block_entity_render_data_maps_hanging_sign() {
+        let mut world = World::with_seed(3);
+        world.get_or_create_chunk(0, 0);
+        let ceiling_id = crate::minecraft_data::id_by_name("oak_hanging_sign").unwrap();
+        let wall_id = crate::minecraft_data::id_by_name("oak_wall_hanging_sign").unwrap();
+        let ceiling_pos: Pos = (5, 64, 5);
+        let wall_pos: Pos = (6, 64, 5);
+        let ceiling_state = crate::world::block::state_with(
+            ceiling_id,
+            &[("attached", "true"), ("rotation", "4"), ("waterlogged", "false")],
+        )
+        .unwrap();
+        let wall_state = crate::world::block::state_with(
+            wall_id,
+            &[("facing", "west"), ("waterlogged", "false")],
+        )
+        .unwrap();
+        world.set_state_world(ceiling_pos.0, ceiling_pos.1, ceiling_pos.2, ceiling_state);
+        world.set_state_world(wall_pos.0, wall_pos.1, wall_pos.2, wall_state);
+        let mut sign = SignState::default();
+        sign.hanging = true;
+        sign.set_line(true, 0, "Haut");
+        sign.set_line(false, 0, "Bas");
+        sign.front_color = "red".into();
+        sign.front_glowing = true;
+        sign.back_color = "blue".into();
+        sign.back_glowing = true;
+        let data = build_block_entity_render_data(
+            &[
+                (ceiling_pos, BlockEntity::Sign(sign.clone())),
+                (wall_pos, BlockEntity::Sign(sign)),
+            ],
+            Some(&world),
+        );
+        assert_eq!(data.len(), 2);
+        match &data[0].kind {
+            BlockEntityKind::HangingSign {
+                wood,
+                front,
+                back,
+                wall,
+                attached,
+            } => {
+                assert_eq!(*wood, crate::render::block_entity::SignWood::Oak);
+                assert_eq!(front.lines[0], "Haut");
+                assert_eq!(front.color, crate::world::block_entity::sign::color_rgba("red"));
+                assert!(front.glow);
+                assert_eq!(back.lines[0], "Bas");
+                assert_eq!(back.color, crate::world::block_entity::sign::color_rgba("blue"));
+                assert!(back.glow);
+                assert!(!*wall);
+                assert!(*attached);
+            }
+            other => panic!("panneau suspendu attendu, obtenu {other:?}"),
+        }
+        assert_eq!(data[0].yaw, 90.0, "rotation 4 × 22,5°");
+        match &data[1].kind {
+            BlockEntityKind::HangingSign { wall, attached, .. } => {
+                assert!(*wall);
+                assert!(!*attached);
+            }
+            other => panic!("suspendu mural attendu, obtenu {other:?}"),
+        }
+        assert_eq!(data[1].yaw, 270.0, "facing west");
+    }
+
+    /// Pot décoré : quatre textures de motif et lacet `180 - toYRot(facing)`.
+    #[test]
+    fn block_entity_render_data_maps_decorated_pot() {
+        let pos: Pos = (1320, 64, 0);
+        let pot = crate::world::block_entity::PotDecorations {
+            back: "skull_pottery_sherd".into(),
+            left: "brick".into(),
+            right: "angler_pottery_sherd".into(),
+            front: "heart_pottery_sherd".into(),
+        };
+        let data = build_block_entity_render_data(&[(pos, BlockEntity::DecoratedPot(pot))], None);
+        assert_eq!(data.len(), 1);
+        match &data[0].kind {
+            BlockEntityKind::DecoratedPot {
+                back,
+                left,
+                right,
+                front,
+            } => {
+                assert_eq!(back, "skull_pottery_pattern");
+                assert_eq!(left, "decorated_pot_side");
+                assert_eq!(right, "angler_pottery_pattern");
+                assert_eq!(front, "heart_pottery_pattern");
+            }
+            other => panic!("pot attendu, obtenu {other:?}"),
+        }
+        // Sans monde, l'état vaut 0 : `facing` absent → nord → lacet 0.
+        assert_eq!(data[0].yaw, 0.0);
+    }
+
+    /// Bureau de lecture : livre rendu (`LecternBook`) seulement s'il est
+    /// posé, orientation `-getClockWise().toYRot()`.
+    #[test]
+    fn block_entity_render_data_maps_lectern_book() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let pos: Pos = (1330, 64, 0);
+        let written = crate::minecraft_data::item_id_by_name("written_book").unwrap() as u16;
+        let state = crate::world::block_entity::LecternState::with_book(
+            crate::inventory::ItemStack::new_item(written, 1),
+            None,
+        );
+        let data = build_block_entity_render_data(
+            &[(pos, BlockEntity::Lectern(state))],
+            None,
+        );
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].kind, BlockEntityKind::LecternBook);
+        // Sans monde : facing absent → nord → -toYRot(east) = -270 = 90°.
+        assert_eq!(data[0].yaw, 90.0);
+        assert_eq!(lectern_book_yaw("south"), 270.0);
+        assert_eq!(lectern_book_yaw("west"), 180.0);
+        assert_eq!(lectern_book_yaw("east"), 0.0);
+
+        // Bureau vide : aucune géométrie.
+        let empty = crate::world::block_entity::LecternState::new();
+        assert!(build_block_entity_render_data(
+            &[(pos, BlockEntity::Lectern(empty))],
+            None
+        )
+        .is_empty());
+    }
+
+    /// Cloche : le BER est émis (le modèle de bloc ne porte que le support),
+    /// avec l'angle signé et l'axe dérivés de `clickDirection`.
+    #[test]
+    fn block_entity_render_data_maps_bell() {
+        let pos: Pos = (1320, 64, 0);
+        let state = crate::world::block_entity::BellState {
+            ticks: 7,
+            shaking: true,
+            click_direction: Some(crate::world::chunk::Face::South),
+            resonating: false,
+            resonation_ticks: 0,
+        };
+        let data = build_block_entity_render_data(&[(pos, BlockEntity::Bell(state.clone()))], None);
+        assert_eq!(data.len(), 1);
+        match &data[0].kind {
+            BlockEntityKind::Bell { swing, axis } => {
+                let f = 7.0f32;
+                let expected = (f / std::f32::consts::PI).sin() / (4.0 + f / 3.0);
+                assert!((*swing - expected).abs() < 1e-6);
+                assert_eq!(*axis, crate::render::block_entity::BellAxis::X);
+            }
+            other => panic!("Bell attendu, obtenu {other:?}"),
+        }
+        let east = crate::world::block_entity::BellState {
+            click_direction: Some(crate::world::chunk::Face::West),
+            ..state
+        };
+        let data = build_block_entity_render_data(&[(pos, BlockEntity::Bell(east))], None);
+        assert!(matches!(
+            data[0].kind,
+            BlockEntityKind::Bell {
+                axis: crate::render::block_entity::BellAxis::Z,
+                ..
+            }
+        ));
+    }
+
+    /// Table d'enchantement : le BER émet l'état complet du livre (compteur,
+    /// orientation et pages interpolées par le renderer).
+    #[test]
+    fn block_entity_render_data_maps_enchanting_table_book() {
+        let pos: Pos = (1325, 64, 0);
+        let state = crate::world::block_entity::EnchantingTableState {
+            time: 7,
+            rot: 0.4,
+            o_rot: 0.2,
+            flip: 0.3,
+            flip_t: 0.4,
+            flip_a: 0.05,
+            o_flip: 0.1,
+            open: 0.8,
+            o_open: 0.6,
+            t_rot: 0.25,
+            custom_name: None,
+        };
+        let data = build_block_entity_render_data(
+            &[(pos, BlockEntity::EnchantingTable(state))],
+            None,
+        );
+        assert_eq!(data.len(), 1);
+        match &data[0].kind {
+            BlockEntityKind::EnchantingTableBook {
+                time,
+                rot,
+                o_rot,
+                flip,
+                o_flip,
+                open,
+                o_open,
+            } => {
+                assert_eq!(*time, 7);
+                assert_eq!(*rot, 0.4);
+                assert_eq!(*o_rot, 0.2);
+                assert_eq!(*flip, 0.3);
+                assert_eq!(*o_flip, 0.1);
+                assert_eq!(*open, 0.8);
+                assert_eq!(*o_open, 0.6);
+            }
+            other => panic!("EnchantingTableBook attendu, obtenu {other:?}"),
+        }
+    }
+
+    /// Boîte de shulker : couleur du bloc (`light_blue_shulker_box`),
+    /// orientation `facing` et progression d'animation transmises au BER.
+    #[test]
+    fn block_entity_render_data_maps_shulker_color_facing_progress() {
+        let mut world = World::with_seed(4);
+        world.get_or_create_chunk(0, 0);
+        let pos: Pos = (3, 64, 3);
+        let block = crate::minecraft_data::id_by_name("light_blue_shulker_box").unwrap();
+        world.set_state_world(
+            pos.0,
+            pos.1,
+            pos.2,
+            crate::world::block::state_with(block, &[("facing", "east")]).unwrap(),
+        );
+        let mut state = crate::world::block_entity::ShulkerBoxState::new();
+        state.progress_old = 0.2;
+        state.progress = 0.4;
+        let data = build_block_entity_render_data(
+            &[(pos, BlockEntity::ShulkerBox(state))],
+            Some(&world),
+        );
+        assert_eq!(data.len(), 1);
+        match &data[0].kind {
+            BlockEntityKind::Shulker {
+                color,
+                facing,
+                progress,
+                progress_old,
+            } => {
+                assert_eq!(*color, crate::render::block_entity::ShulkerColor::LightBlue);
+                assert_eq!(*facing, crate::render::block_entity::ShulkerFacing::East);
+                assert!((*progress - 0.4).abs() < 1e-6);
+                assert!((*progress_old - 0.2).abs() < 1e-6);
+            }
+            other => panic!("Shulker attendu, obtenu {other:?}"),
+        }
+        // Sans monde (tests/aperçu) : type par défaut, `facing = up`.
+        let data = build_block_entity_render_data(
+            &[(pos, BlockEntity::ShulkerBox(
+                crate::world::block_entity::ShulkerBoxState::new(),
+            ))],
+            None,
+        );
+        assert!(matches!(
+            data[0].kind,
+            BlockEntityKind::Shulker {
+                color: crate::render::block_entity::ShulkerColor::Default,
+                facing: crate::render::block_entity::ShulkerFacing::Up,
+                progress: 0.0,
+                progress_old: 0.0,
+            }
+        ));
+    }
+
+    /// Bannière : base teintée + une couche par motif, dans l'ordre du NBT.
+    #[test]
+    fn block_entity_render_data_maps_banner_layers() {
+        let pos: Pos = (1310, 64, 0);
+        let state = crate::world::block_entity::BannerState {
+            base_color: 14,
+            patterns: vec![
+                crate::minecraft_data::BannerPatternInstance::new("cre", 14),
+                crate::minecraft_data::BannerPatternInstance::new("bo", 1),
+            ],
+        };
+        let data = build_block_entity_render_data(&[(pos, BlockEntity::Banner(state))], None);
+        assert_eq!(data.len(), 1);
+        match &data[0].kind {
+            BlockEntityKind::Banner {
+                base_color,
+                patterns,
+                standing,
+            } => {
+                let red = crate::container::loom::dye_rgb(14);
+                assert_eq!(*base_color, red);
+                assert!(*standing);
+                assert_eq!(patterns.len(), 2);
+                assert_eq!(
+                    patterns[0].pattern,
+                    crate::render::block_entity::BannerPatternKind::Creeper
+                );
+                assert_eq!(patterns[0].color, red);
+                assert_eq!(
+                    patterns[1].pattern,
+                    crate::render::block_entity::BannerPatternKind::Border
+                );
+                assert_eq!(patterns[1].color, crate::container::loom::dye_rgb(1));
+            }
+            other => panic!("bannière attendue, obtenue {other:?}"),
+        }
+    }
+
+    /// Registre vide : aucune donnée, aucun panic.
+    #[test]
+    fn empty_block_entity_registry_is_a_noop() {
+        assert!(build_block_entity_render_data(&[], None).is_empty());
+    }
+
+    /// `ItemStack.hasFoil()` d'un cadre : métadonnées NBT importées/insérées
+    /// propagées jusqu'à `ItemFrameRenderData.foil` ; un item ordinaire reste
+    /// sans reflet.
+    #[test]
+    fn cadre_propage_foil_depuis_les_metadonnees() {
+        use crate::entity::decoration::{Decoration, ItemFrame};
+        use crate::inventory::ItemStack;
+        use crate::world::chunk::Face;
+        let _ = crate::minecraft_data::init();
+        let Some(sword) = crate::minecraft_data::item_id_by_name("diamond_sword") else {
+            return;
+        };
+        let stack = ItemStack {
+            id: sword as u16,
+            count: 1,
+            item: true,
+            ..Default::default()
+        };
+        let mut enchanted = ItemFrame::new([1, 64, 1], Face::South, false, None);
+        assert!(enchanted.insert_item(stack));
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        meta.enchantments.push(
+            crate::minecraft_data::EnchantmentInstance::new("sharpness", 5),
+        );
+        enchanted.set_item_meta(&meta);
+        let data = build_decoration_render_data(&[Decoration::Frame(enchanted)], None);
+        match &data[0] {
+            crate::render::entity::decoration::DecorationRenderData::Frame(frame) => {
+                assert!(frame.foil, "enchantement → reflet")
+            }
+            other => panic!("cadre attendu, obtenu {other:?}"),
+        }
+
+        let mut ordinary = ItemFrame::new([2, 64, 1], Face::South, false, None);
+        assert!(ordinary.insert_item(stack));
+        let data = build_decoration_render_data(&[Decoration::Frame(ordinary)], None);
+        match &data[0] {
+            crate::render::entity::decoration::DecorationRenderData::Frame(frame) => {
+                assert!(!frame.foil, "item ordinaire → aucun reflet")
+            }
+            other => panic!("cadre attendu, obtenu {other:?}"),
+        }
+    }
+
+    /// Entrée sans monde/bloc (données manquantes) : repli documénté, jamais
+    /// de panic, et les types sans `BlockEntityRenderer` sont ignorés.
+    #[test]
+    fn missing_block_data_is_skipped_without_panic() {
+        let pos: Pos = (1303, 64, 0);
+        let snapshot = vec![
+            (pos, BlockEntity::Sign(SignState::default())),
+            (
+                (1304, 64, 0),
+                BlockEntity::Campfire(CampfireState::new(false)),
+            ),
+            ((1305, 64, 0), BlockEntity::Hopper(Default::default())),
+        ];
+        let data = build_block_entity_render_data(&snapshot, None);
+        // Panneau vide et feu éteint restent des instances valides ; le hopper
+        // (aucun rendu propre) est ignoré.
+        assert_eq!(data.len(), 2);
+        assert!(matches!(&data[0].kind, BlockEntityKind::Sign { .. }));
+        assert!(matches!(
+            &data[1].kind,
+            BlockEntityKind::Campfire { lit: false, .. }
+        ));
+    }
+
+    /// L'aperçu lit l'équipement réel : armure + item tenu, sans donnée
+    /// inventée pour un slot vide.
+    #[test]
+    fn apercu_equipement_depuis_inventaire() {
+        use crate::render::entity::equipment::ArmorMaterial;
+        let _ = crate::minecraft_data::init();
+        let mut inv = crate::inventory::Inventory::default();
+        assert_eq!(
+            player_preview_equipment(&inv),
+            crate::render::entity::EntityEquipment::default()
+        );
+
+        let Some(helmet) = crate::minecraft_data::item_id_by_name("diamond_helmet") else {
+            return; // registre partiel : rien à vérifier
+        };
+        inv.slots[crate::inventory::Inventory::armor_slot(3)] =
+            crate::inventory::ItemStack::new_item(helmet as u16, 1);
+        inv.slots[0] = crate::inventory::ItemStack::new_item(helmet as u16, 1);
+        let equipment = player_preview_equipment(&inv);
+        let helmet_piece = equipment.helmet.expect("casque lu");
+        assert_eq!(helmet_piece.material, ArmorMaterial::Diamond);
+        assert_eq!(equipment.main_hand.item_id, helmet as u16);
+        assert!(equipment.chestplate.is_none());
+    }
+
+    /// Piston en mouvement : données de rendu interpolées, et aucune donnée
+    /// quand aucun `moving_piston` n'est en cours (non-régression).
+    #[test]
+    fn piston_en_mouvement_donnees_interpolees() {
+        use crate::redstone::{Dir, MovingPiston};
+        let _ = crate::minecraft_data::init();
+        let mut world = World::new();
+        assert!(build_piston_render_data(&world, 0.5).is_empty());
+
+        let stone = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone").unwrap_or(1),
+        );
+        world.redstone_ticks.set_moving(
+            (5, 0, 0),
+            MovingPiston {
+                final_state: stone,
+                piston: (4, 0, 0),
+                head: false,
+                extending: true,
+                facing: Dir::East,
+                started: 0,
+            },
+        );
+        // Premier tick : le bloc part de (4,0,0) et atteint (4,5,0) à partial=1.
+        let start = build_piston_render_data(&world, 0.0);
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].position, [4.0, 0.0, 0.0]);
+        assert!(matches!(
+            start[0].kind,
+            BlockEntityKind::MovingPiston {
+                head: false,
+                sticky: false,
+                ..
+            }
+        ));
+        let half = build_piston_render_data(&world, 1.0);
+        assert_eq!(half[0].position, [4.5, 0.0, 0.0]);
+
+        // Tick suivant : 0,5 → 1,0 (destination).
+        world.redstone_ticks.take_due();
+        let end = build_piston_render_data(&world, 1.0);
+        assert_eq!(end[0].position, [5.0, 0.0, 0.0]);
+    }
+}

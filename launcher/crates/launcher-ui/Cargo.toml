@@ -1,0 +1,23 @@
+[package]
+name = "launcher-ui"
+description = "Interface graphique MCRS (egui/eframe) : instances, console live, réglages et comptes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "launcher-ui"
+path = "src/main.rs"
+
+[dependencies]
+launcher-core = { path = "../launcher-core" }
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
