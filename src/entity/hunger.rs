@@ -384,6 +384,21 @@ impl FoodData {
         self.exhaustion_level
     }
 
+    /// `FoodData.tickTimer` (minuteur partagé régénération / famine).
+    pub fn tick_timer(&self) -> i32 {
+        self.tick_timer
+    }
+
+    /// Restaure `FoodData.tickTimer` (sauvegarde persistante, commandes).
+    pub fn set_tick_timer(&mut self, ticks: i32) {
+        self.tick_timer = ticks.max(0);
+    }
+
+    /// Restaure `FoodData.lastFoodLevel` (HUD / animation).
+    pub fn set_last_food_level(&mut self, level: i32) {
+        self.last_food_level = level.clamp(0, MAX_FOOD);
+    }
+
     /// `FoodData.setFoodLevel` (commandes, tests, NBT).
     pub fn set_food_level(&mut self, level: i32) {
         self.food_level = level.clamp(0, MAX_FOOD);

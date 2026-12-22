@@ -13,11 +13,13 @@
 //   · `GhostRecipe` / `ServerPlaceRecipe.recipeClicked` : placement en
 //     **fantôme** (non consommé) puis craft répété (shift-clic).
 //
-// État **par joueur, de session** : ce moteur n'a qu'un joueur local, pas de
-// sauvegarde du livre (Vanilla écrit `recipeBook` dans le NBT du joueur) —
-// documenté, l'état vit dans un `thread_local` (le jeu est mono-thread côté
-// `App`) et se réinitialise via [`reset_session`] (à câbler au chargement d'un
-// monde) ; au premier accès, les recettes des items **déjà présents dans
+// État **par joueur** : ce moteur n'a qu'un joueur local ; l'état vit dans un
+// `thread_local` (le jeu est mono-thread côté `App`) et se réinitialise via
+// [`reset_session`], appelé au chargement d'un monde (`app::session`). Le
+// livre est persisté pour un monde natif dans `progress.json` (recettes
+// connues = `ServerRecipeBook.known`, réglages d'ouverture/onglet/page/filtre
+// des 6 types + recherche) via [`to_saved`] / [`load_saved`] ; au premier
+// accès d'un monde sans sidecar, les recettes des items **déjà présents dans
 // l'inventaire** sont débloquées (`seed_from_inventory`), ce qui reproduit
 // « le joueur a obtenu ces items avant ».
 //
@@ -415,10 +417,160 @@ fn with_state<T>(f: impl FnOnce(&mut RecipeBookState) -> T) -> T {
 }
 
 /// Réinitialise le livre (nouvelle session/monde) : recettes débloquées,
-/// onglets, pages, recherche, filtre. Le livre se remplira de nouveau à
-/// l'acquisition d'items (`seed_from_inventory` / `note_stack`).
+/// onglets, pages, recherche, filtre. Appelé au chargement d'un monde
+/// (`app::session::finish_world_load`) avant de recharger un éventuel
+/// `progress.json`. Le livre se remplira de nouveau à l'acquisition d'items
+/// (`seed_from_inventory` / `note_stack`).
 pub fn reset_session() {
     with_state(|s| *s = RecipeBookState::default());
+}
+
+// ─────────────────────── Persistance native (`progress.json`) ──────────────
+
+/// Nom stable d'un onglet pour `progress.json`.
+fn book_tab_name(tab: BookTab) -> &'static str {
+    match tab {
+        BookTab::CraftingSearch => "crafting_search",
+        BookTab::CraftingBuilding => "crafting_building",
+        BookTab::CraftingRedstone => "crafting_redstone",
+        BookTab::CraftingEquipment => "crafting_equipment",
+        BookTab::CraftingMisc => "crafting_misc",
+        BookTab::FurnaceSearch => "furnace_search",
+        BookTab::FurnaceFood => "furnace_food",
+        BookTab::FurnaceBlocks => "furnace_blocks",
+        BookTab::FurnaceMisc => "furnace_misc",
+        BookTab::BlastSearch => "blast_search",
+        BookTab::BlastBlocks => "blast_blocks",
+        BookTab::BlastMisc => "blast_misc",
+        BookTab::SmokerSearch => "smoker_search",
+        BookTab::SmokerFood => "smoker_food",
+        BookTab::Stonecutter => "stonecutter",
+        BookTab::Smithing => "smithing",
+    }
+}
+
+fn book_tab_from_name(name: &str) -> Option<BookTab> {
+    Some(match name {
+        "crafting_search" => BookTab::CraftingSearch,
+        "crafting_building" => BookTab::CraftingBuilding,
+        "crafting_redstone" => BookTab::CraftingRedstone,
+        "crafting_equipment" => BookTab::CraftingEquipment,
+        "crafting_misc" => BookTab::CraftingMisc,
+        "furnace_search" => BookTab::FurnaceSearch,
+        "furnace_food" => BookTab::FurnaceFood,
+        "furnace_blocks" => BookTab::FurnaceBlocks,
+        "furnace_misc" => BookTab::FurnaceMisc,
+        "blast_search" => BookTab::BlastSearch,
+        "blast_blocks" => BookTab::BlastBlocks,
+        "blast_misc" => BookTab::BlastMisc,
+        "smoker_search" => BookTab::SmokerSearch,
+        "smoker_food" => BookTab::SmokerFood,
+        "stonecutter" => BookTab::Stonecutter,
+        "smithing" => BookTab::Smithing,
+        _ => return None,
+    })
+}
+
+fn saved_recipe_ref(recipe: RecipeRef) -> crate::saves::SavedRecipeRef {
+    let (kind, index) = match recipe {
+        RecipeRef::Shaped(i) => ("shaped", i),
+        RecipeRef::Shapeless(i) => ("shapeless", i),
+        RecipeRef::Cooking(i) => ("cooking", i),
+        RecipeRef::Stonecutting(i) => ("stonecutting", i),
+        RecipeRef::SmithingTransform(i) => ("smithing_transform", i),
+    };
+    crate::saves::SavedRecipeRef {
+        kind: kind.to_string(),
+        index,
+        source: recipe.source().map(str::to_string),
+    }
+}
+
+fn resolved_recipe_ref(saved: &crate::saves::SavedRecipeRef) -> Option<RecipeRef> {
+    let candidate = match saved.kind.as_str() {
+        "shaped" => Some(RecipeRef::Shaped(saved.index)),
+        "shapeless" => Some(RecipeRef::Shapeless(saved.index)),
+        "cooking" => Some(RecipeRef::Cooking(saved.index)),
+        "stonecutting" => Some(RecipeRef::Stonecutting(saved.index)),
+        "smithing_transform" => Some(RecipeRef::SmithingTransform(saved.index)),
+        _ => None,
+    };
+    let source_matches = |recipe: RecipeRef| {
+        saved
+            .source
+            .as_deref()
+            .is_none_or(|source| recipe.source() == Some(source))
+    };
+    if let Some(recipe) = candidate {
+        if category_of(recipe).is_some() && source_matches(recipe) {
+            return Some(recipe);
+        }
+    }
+    // Repli si l'index du registre a changé (datapack/mise à jour) : même
+    // type + même fichier source.
+    let source = saved.source.as_deref()?;
+    minecraft_data::book_recipes().into_iter().find(|recipe| {
+        recipe.source() == Some(source)
+            && saved_recipe_ref(*recipe).kind == saved.kind
+            && category_of(*recipe).is_some()
+    })
+}
+
+/// Capture le livre pour `progress.json` (recettes connues triées
+/// déterministiquement, réglages des 6 types, recherche, amorçage).
+pub fn to_saved() -> crate::saves::SavedRecipeBook {
+    with_state(|s| {
+        let mut known: Vec<crate::saves::SavedRecipeRef> =
+            s.known.iter().map(|recipe| saved_recipe_ref(*recipe)).collect();
+        known.sort_by(|a, b| (a.kind.as_str(), a.index).cmp(&(b.kind.as_str(), b.index)));
+        crate::saves::SavedRecipeBook {
+            known,
+            open: s.open.to_vec(),
+            tab: s.tab.iter().map(|tab| book_tab_name(*tab).to_string()).collect(),
+            page: s.page.to_vec(),
+            filter: s.filter.to_vec(),
+            search: s.search.clone(),
+            search_focused: s.search_focused,
+            seeded: s.seeded,
+        }
+    })
+}
+
+/// Restaure un livre sauvegardé (`progress.json`) : remplace l'état courant ;
+/// retourne le nombre de recettes connues effectivement réenregistrées (les
+/// références inconnues/hors registre sont ignorées).
+pub fn load_saved(saved: &crate::saves::SavedRecipeBook) -> usize {
+    let mut loaded = 0usize;
+    with_state(|s| {
+        *s = RecipeBookState::default();
+        for saved_ref in &saved.known {
+            if let Some(recipe) = resolved_recipe_ref(saved_ref) {
+                if s.known.insert(recipe) {
+                    loaded += 1;
+                }
+            }
+        }
+        for (i, open) in saved.open.iter().enumerate().take(6) {
+            s.open[i] = *open;
+        }
+        for (i, name) in saved.tab.iter().enumerate().take(6) {
+            if let Some(tab) = book_tab_from_name(name) {
+                if tab.index_in(RecipeBookType::ALL[i]).is_some() {
+                    s.tab[i] = tab;
+                }
+            }
+        }
+        for (i, page) in saved.page.iter().enumerate().take(6) {
+            s.page[i] = *page;
+        }
+        for (i, filter) in saved.filter.iter().enumerate().take(6) {
+            s.filter[i] = *filter;
+        }
+        s.search = saved.search.chars().take(SEARCH_MAX_LEN).collect();
+        s.search_focused = saved.search_focused;
+        s.seeded = saved.seeded || !s.known.is_empty();
+    });
+    loaded
 }
 
 /// Vrai si le livre a déjà été amorcé depuis un inventaire.
@@ -1928,5 +2080,78 @@ mod tests {
         assert_eq!(search().chars().count(), SEARCH_MAX_LEN);
         set_search("");
         set_search_focused(false);
+    }
+
+    /// Persistance native (`progress.json`) : recettes connues + réglages des
+    /// quatre livres (crafting/furnace/blast_furnace/smoker), recherche et
+    /// filtre survivent au JSON ; `load_saved` remplace l'état et ignore les
+    /// références inconnues.
+    #[test]
+    fn saved_recipe_book_roundtrip_et_reset() {
+        data();
+        reset_session();
+        let planks = recipe_for("oak_planks.json", "oak_planks");
+        let stick = recipe_for("stick.json", "stick");
+        learn(planks);
+        learn(stick);
+        set_open(RecipeBookType::Crafting, true);
+        set_selected_tab(RecipeBookType::Crafting, BookTab::CraftingBuilding);
+        toggle_filter(RecipeBookType::Crafting);
+        set_open(RecipeBookType::Furnace, true);
+        set_selected_tab(RecipeBookType::Furnace, BookTab::FurnaceFood);
+        toggle_filter(RecipeBookType::Furnace);
+        set_open(RecipeBookType::BlastFurnace, true);
+        set_selected_tab(RecipeBookType::BlastFurnace, BookTab::BlastBlocks);
+        set_open(RecipeBookType::Smoker, true);
+        set_selected_tab(RecipeBookType::Smoker, BookTab::SmokerFood);
+        toggle_filter(RecipeBookType::Smoker);
+        set_search("plan");
+        set_page(RecipeBookType::Crafting, 1);
+        set_search_focused(true);
+
+        let saved = to_saved();
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: crate::saves::SavedRecipeBook = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, saved);
+
+        reset_session();
+        assert!(!is_known(planks) && !is_known(stick));
+        assert!(!is_open(RecipeBookType::Crafting));
+        assert!(!is_seeded());
+        assert_eq!(load_saved(&back), 2);
+        assert!(is_known(planks) && is_known(stick));
+        assert!(is_seeded());
+        assert!(is_open(RecipeBookType::Crafting));
+        assert!(is_open(RecipeBookType::Furnace));
+        assert!(is_open(RecipeBookType::BlastFurnace));
+        assert!(is_open(RecipeBookType::Smoker));
+        assert_eq!(selected_tab(RecipeBookType::Crafting), BookTab::CraftingBuilding);
+        assert_eq!(selected_tab(RecipeBookType::Furnace), BookTab::FurnaceFood);
+        assert_eq!(
+            selected_tab(RecipeBookType::BlastFurnace),
+            BookTab::BlastBlocks
+        );
+        assert_eq!(selected_tab(RecipeBookType::Smoker), BookTab::SmokerFood);
+        assert_eq!(page(RecipeBookType::Crafting), 1);
+        assert!(filter_craftable(RecipeBookType::Crafting));
+        assert!(filter_craftable(RecipeBookType::Furnace));
+        assert!(!filter_craftable(RecipeBookType::BlastFurnace));
+        assert!(filter_craftable(RecipeBookType::Smoker));
+        assert_eq!(search(), "plan");
+        assert!(search_focused());
+
+        // Référence inconnue / onglet invalide : ignorés sans panique.
+        let bogus = crate::saves::SavedRecipeBook {
+            known: vec![crate::saves::SavedRecipeRef {
+                kind: "inconnu".into(),
+                index: 99,
+                source: None,
+            }],
+            tab: vec!["furnace_food".into()],
+            ..crate::saves::SavedRecipeBook::default()
+        };
+        assert_eq!(load_saved(&bogus), 0);
+        assert_eq!(selected_tab(RecipeBookType::Crafting), BookTab::CraftingSearch);
+        reset_session();
     }
 }

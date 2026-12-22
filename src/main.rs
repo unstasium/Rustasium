@@ -292,8 +292,10 @@ struct WorldsUi {
     /// L'XP n'est **pas simulée** : l'état importé (`XpLevel`/`XpP`/`XpTotal`)
     /// est affiché tel quel et conservé jusqu'au prochain chargement de monde.
     pub experience: crate::entity::experience::Experience,
-    /// Effets de statut actifs (importés, durées **non décrémentées** : aucun
-    /// tick d'effet n'existe encore dans le gameplay). Affichés tels quels.
+    /// `Player.XpSeed` (graine d'enchantement), conservé tel quel par
+    /// `player.json` ; absent du modèle `Experience` (plumbing minimal).
+    pub xp_seed: Option<i32>,
+    /// Effets de statut actifs (importés ou persistés dans `player.json`).
     pub effects: crate::entity::effect::ActiveEffects,
     /// Statistiques du joueur Java (`stats/<uuid>.json`) — `None` pour un monde
     /// natif, lu à la fin du chargement (`finish_world_load`).

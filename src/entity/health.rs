@@ -959,6 +959,68 @@ impl PlayerHealth {
     pub fn reset(&mut self) {
         *self = Self::new();
     }
+
+    /// Capture l'état de survie pour `player.json`.
+    pub fn to_saved(&self) -> crate::saves::SavedPlayerHealth {
+        crate::saves::SavedPlayerHealth {
+            health: self.health,
+            absorption: self.absorption,
+            invulnerable: self.invulnerable,
+            absorption_effect_amplifier: self.absorption_effect_amplifier,
+            fire_ticks: self.fire_ticks,
+            shield_cooldown: self.shield_cooldown,
+            item_cooldowns: self.item_cooldowns.to_vec(),
+            breath_air: self.breath.air(),
+            breath_ticks_frozen: self.breath.ticks_frozen(),
+        }
+    }
+
+    /// Restaure l'état de survie depuis `player.json`, après les effets
+    /// (`max_health` / `resistance` / absorption dérivés des effets actifs).
+    /// Les compteurs transitoires non persistés (timers d'effets) repartent à
+    /// zéro.
+    pub fn restore_from_saved(
+        &mut self,
+        saved: &crate::saves::SavedPlayerHealth,
+        effects: &ActiveEffects,
+    ) {
+        *self = Self::new();
+        self.set_max_health(
+            PLAYER_MAX_HEALTH + crate::entity::effect::health_boost_bonus(effects),
+        );
+        self.set_resistance_multiplier(
+            crate::entity::effect::resistance_damage_multiplier(effects),
+        );
+        self.health = if saved.health.is_finite() {
+            saved.health.clamp(0.0, self.max_health())
+        } else {
+            self.max_health()
+        };
+        self.absorption = if saved.absorption.is_finite() {
+            saved.absorption.max(0.0)
+        } else {
+            0.0
+        };
+        self.absorption_effect_amplifier = saved.absorption_effect_amplifier.or_else(|| {
+            effects
+                .get(ABSORPTION_EFFECT)
+                .map(|effect| effect.amplifier)
+        });
+        self.invulnerable = saved.invulnerable.max(0);
+        self.fire_ticks = saved.fire_ticks;
+        self.shield_cooldown = saved.shield_cooldown.max(0);
+        for (slot, &(id, ticks)) in self
+            .item_cooldowns
+            .iter_mut()
+            .zip(saved.item_cooldowns.iter())
+            .take(4)
+        {
+            *slot = (id, ticks.max(0));
+        }
+        self.breath
+            .set_air(saved.breath_air.clamp(0, crate::entity::breath::MAX_AIR_SUPPLY));
+        self.breath.set_ticks_frozen(saved.breath_ticks_frozen);
+    }
 }
 
 /// `CombatRules.getDamageAfterAbsorb` (CombatRules.java l.14-17) :
@@ -1834,5 +1896,42 @@ mod tests {
         h.set_fire_protection_level(0);
         h.set_seconds_on_fire(5);
         assert_eq!(h.fire_ticks, 120);
+    }
+
+    /// Persistance de la survie : `to_saved`/`restore_from_saved` conservent
+    /// PV, absorption, invulnérabilité, feu, cooldowns, air/gel ; les
+    /// attributs d'effets (Health Boost/Résistance) sont recalculés.
+    #[test]
+    fn saved_health_roundtrip() {
+        let mut h = PlayerHealth::new();
+        h.health = 13.5;
+        h.set_absorption(4.5);
+        h.invulnerable = 7;
+        h.fire_ticks = 33;
+        h.shield_cooldown = 12;
+        h.add_item_cooldown(10, 15);
+        h.breath.set_air(120);
+        h.breath.set_ticks_frozen(9);
+        let saved = h.to_saved();
+        let mut effects = ActiveEffects::default();
+        effects.add(ActiveEffect {
+            id: crate::entity::effect::HEALTH_BOOST_EFFECT.to_string(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        let mut restored = PlayerHealth::new();
+        restored.restore_from_saved(&saved, &effects);
+        assert_eq!(restored.max_health(), PLAYER_MAX_HEALTH + 4.0);
+        assert_eq!(restored.health, 13.5);
+        assert_eq!(restored.absorption_amount(), 4.5);
+        assert_eq!(restored.invulnerable, 7);
+        assert_eq!(restored.fire_ticks, 33);
+        assert_eq!(restored.shield_cooldown, 12);
+        assert_eq!(restored.item_cooldown(10), 15);
+        assert_eq!(restored.breath.air(), 120);
+        assert_eq!(restored.breath.ticks_frozen(), 9);
     }
 }

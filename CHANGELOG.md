@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Persistance native du joueur et de la progression
+- **Sidecars du monde natif** : `player.json` (dimension, position/rotation,
+  santé/absorption/invulnérabilité/feu/cooldowns/air-gel, faim avec `tickTimer`,
+  XP + `XpSeed`, effets actifs avec chaîne `hiddenEffect`, inventaire complet
+  41 slots + `ItemMeta` + slot sélectionné + curseur) et `progress.json`
+  (advancements horodatés, statistiques, livre de recettes et réglages),
+  rétrocompatibles (`serde(default)`, clés inconnues conservées). Les mondes
+  Java importés/exportés n'y touchent pas.
+- **Sauvegarde/chargement** : écriture dans `App::save_world`, restauration au
+  chargement (`finish_world_load`/`start_world`, y compris réouverture directe
+  dans le Nether/End), réinitialisation du livre de recettes au chargement,
+  valeurs par défaut si sidecar absent.
+
 ## [0.1.1] - 2026-12-02
 
 ### Fidélité 1.20.1 — gros lot de portages

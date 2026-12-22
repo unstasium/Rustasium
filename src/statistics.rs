@@ -320,7 +320,8 @@ struct CraftWatch {
 }
 
 /// Compteurs de statistiques — équivalent `Stats`/`StatHandler` 1.20.1,
-/// cumulés pour la session courante (non persistés : aucun fichier de stats).
+/// persistés pour un monde natif dans `progress.json` (`SavedStatistics`) et
+/// remis aux défauts/relus au chargement d'un monde (`load_world_saved`).
 #[derive(Clone, Debug)]
 pub struct Statistics {
     // ── Stats.CUSTOM ──
@@ -590,6 +591,87 @@ impl Statistics {
         });
         taken
     }
+
+    /// Convertit les compteurs en forme persistée (`progress.json`).
+    pub fn to_saved(&self) -> crate::saves::SavedStatistics {
+        crate::saves::SavedStatistics {
+            play_ticks: self.play_ticks,
+            deaths: self.deaths,
+            mob_kills: self.mob_kills,
+            player_kills: self.player_kills,
+            animals_bred: self.animals_bred,
+            fish_caught: self.fish_caught,
+            damage_dealt_tenths: self.damage_dealt_tenths,
+            damage_taken_tenths: self.damage_taken_tenths,
+            walk_cm: self.walk_cm,
+            crouch_cm: self.crouch_cm,
+            sprint_cm: self.sprint_cm,
+            swim_cm: self.swim_cm,
+            fly_cm: self.fly_cm,
+            jumps: self.jumps,
+            sneak_ticks: self.sneak_ticks,
+            interact_with_crafting_table: self.interact_with_crafting_table,
+            interact_with_furnace: self.interact_with_furnace,
+            interact_with_blast_furnace: self.interact_with_blast_furnace,
+            interact_with_smoker: self.interact_with_smoker,
+            items_crafted: self.items_crafted,
+            blocks_mined: self.blocks_mined,
+            items_picked: self.items_picked,
+            items_dropped: self.items_dropped,
+            picked_items: self.picked_items.clone(),
+            crafted_items: self.crafted_items.clone(),
+            crafted_items_pure: self.crafted_items_pure.clone(),
+            used_items: self.used_items.clone(),
+            mob_kills_by_kind: self
+                .mob_kills_by_kind
+                .iter()
+                .map(|(kind, count)| ((*kind).to_string(), *count))
+                .collect(),
+        }
+    }
+
+    /// Reconstruit les compteurs depuis `progress.json` (les champs
+    /// transitoires `was_dead`/`craft_watch` repartent à zéro).
+    pub fn from_saved(saved: &crate::saves::SavedStatistics) -> Self {
+        let mut stats = Self::new();
+        stats.play_ticks = saved.play_ticks;
+        stats.deaths = saved.deaths;
+        stats.mob_kills = saved.mob_kills;
+        stats.player_kills = saved.player_kills;
+        stats.animals_bred = saved.animals_bred;
+        stats.fish_caught = saved.fish_caught;
+        stats.damage_dealt_tenths = saved.damage_dealt_tenths;
+        stats.damage_taken_tenths = saved.damage_taken_tenths;
+        stats.walk_cm = saved.walk_cm;
+        stats.crouch_cm = saved.crouch_cm;
+        stats.sprint_cm = saved.sprint_cm;
+        stats.swim_cm = saved.swim_cm;
+        stats.fly_cm = saved.fly_cm;
+        stats.jumps = saved.jumps;
+        stats.sneak_ticks = saved.sneak_ticks;
+        stats.interact_with_crafting_table = saved.interact_with_crafting_table;
+        stats.interact_with_furnace = saved.interact_with_furnace;
+        stats.interact_with_blast_furnace = saved.interact_with_blast_furnace;
+        stats.interact_with_smoker = saved.interact_with_smoker;
+        stats.items_crafted = saved.items_crafted;
+        stats.blocks_mined = saved.blocks_mined;
+        stats.items_picked = saved.items_picked;
+        stats.items_dropped = saved.items_dropped;
+        stats.picked_items = saved.picked_items.clone();
+        stats.crafted_items = saved.crafted_items.clone();
+        stats.crafted_items_pure = saved.crafted_items_pure.clone();
+        stats.used_items = saved.used_items.clone();
+        for (name, count) in &saved.mob_kills_by_kind {
+            let key = MobKind::ALL
+                .iter()
+                .copied()
+                .find(|kind| kind.name() == name.as_str())
+                .map(MobKind::name)
+                .unwrap_or_else(|| Box::leak(name.clone().into_boxed_str()));
+            stats.mob_kills_by_kind.insert(key, *count);
+        }
+        stats
+    }
 }
 
 impl Default for Statistics {
@@ -648,6 +730,16 @@ pub fn stats() -> MutexGuard<'static, Statistics> {
 /// Copie des compteurs (instantané pour l'affichage / les tests).
 pub fn snapshot() -> Statistics {
     stats().clone()
+}
+
+/// Remplace les compteurs globaux de la session par ceux d'un monde chargé
+/// (`progress.json`) ou par des compteurs vierges si le sidecar est absent.
+pub fn load_world_saved(saved: Option<&crate::saves::SavedStatistics>) {
+    let fresh = match saved {
+        Some(saved) => Statistics::from_saved(saved),
+        None => Statistics::new(),
+    };
+    *stats() = fresh;
 }
 
 // ─────────────────────────────── Onglet General ─────────────────────────────
@@ -2634,5 +2726,54 @@ mod tests {
         assert_eq!(java_stat_text("minecraft:jump", 14), "14");
         // Valeur négative (fichier corrompu) : affichée telle quelle.
         assert_eq!(java_stat_text("minecraft:jump", -1), "-1");
+    }
+
+    /// Persistance native : `to_saved` / `from_saved` conservent tous les
+    /// compteurs, les tables par item et par mob (y compris un nom inconnu).
+    #[test]
+    fn saved_statistics_roundtrip() {
+        let mut stats = Statistics::new();
+        stats.play_ticks = 4321;
+        stats.deaths = 2;
+        stats.mob_kills = 5;
+        stats.player_kills = 1;
+        stats.animals_bred = 3;
+        stats.fish_caught = 4;
+        stats.damage_dealt_tenths = 123;
+        stats.damage_taken_tenths = 45;
+        stats.walk_cm = 1000;
+        stats.crouch_cm = 20;
+        stats.sprint_cm = 300;
+        stats.swim_cm = 40;
+        stats.fly_cm = 500;
+        stats.jumps = 9;
+        stats.sneak_ticks = 77;
+        stats.interact_with_crafting_table = 6;
+        stats.interact_with_furnace = 7;
+        stats.interact_with_blast_furnace = 8;
+        stats.interact_with_smoker = 9;
+        stats.items_crafted = 10;
+        stats.blocks_mined = 11;
+        stats.items_picked = 12;
+        stats.items_dropped = 13;
+        stats.add_pickup(1, 7);
+        stats.add_craft(2, 3);
+        stats.add_craft_item(42, 4);
+        stats.add_item_used(5);
+        stats.add_mob_kill(MobKind::Zombie);
+        stats
+            .mob_kills_by_kind
+            .insert("minecraft:future_mob", 6);
+
+        let saved = stats.to_saved();
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: crate::saves::SavedStatistics = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, saved);
+        let restored = Statistics::from_saved(&back);
+        assert_eq!(restored.to_saved(), saved);
+        assert_eq!(
+            restored.mob_kills_by_kind.get("minecraft:future_mob"),
+            Some(&6)
+        );
     }
 }

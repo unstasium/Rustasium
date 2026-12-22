@@ -53,7 +53,29 @@ impl App {
                 let dimension = key.builtin_dim().unwrap_or(Dimension::Overworld);
                 self.start_world_in_builtin(save, dimension);
             }
-            None => self.begin_world_load(save, "selectWorld.data_read", "Reading world data..."),
+            None => {
+                // Monde natif : reprendre la dimension du joueur sauvegardée
+                // dans `player.json` (Overworld par défaut, Nether/End si le
+                // joueur s'y trouvait à la fermeture). Un monde Java garde son
+                // comportement d'import (Overworld).
+                let saved_dimension = if save.is_java() {
+                    Dimension::Overworld
+                } else {
+                    let root = saves::save_source_path(save);
+                    saves::load_player_save(&root)
+                        .and_then(|player| player.dimension)
+                        .and_then(|key| {
+                            crate::world::dimension_key::DimensionKey::parse(&key)
+                        })
+                        .and_then(|key| key.builtin_dim())
+                        .unwrap_or(Dimension::Overworld)
+                };
+                if saved_dimension == Dimension::Overworld {
+                    self.begin_world_load(save, "selectWorld.data_read", "Reading world data...");
+                } else {
+                    self.start_world_in_builtin(save, saved_dimension);
+                }
+            }
         }
     }
 
@@ -161,6 +183,85 @@ impl App {
         rx
     }
 
+    /// Capture l'état joueur natif pour `player.json` (position, rotation,
+    /// dimension, santé/faim/XP, effets, inventaire + métadonnées + curseur).
+    fn native_player_snapshot(&self, dimension: &str) -> saves::PlayerSave {
+        let mut inventory = self.inventory.to_saved();
+        if let Some(container) = &self.container {
+            if !container.cursor.is_empty() {
+                inventory.cursor = Some(saves::SavedVehicleStack::from_stack_with_meta(
+                    container.cursor,
+                    container.cursor_meta.as_ref(),
+                    None,
+                ));
+            }
+        }
+        let effects_tag = self.worlds.effects.to_nbt();
+        let effects_nbt = effects_tag
+            .as_list()
+            .is_some_and(|list| !list.is_empty())
+            .then(|| crate::minecraft_data::tag_to_hex(&effects_tag));
+        let player = self.player.as_ref();
+        saves::PlayerSave {
+            format: saves::PLAYER_SAVE_FORMAT,
+            dimension: Some(dimension.to_string()),
+            position: player.map(|p| {
+                saves::SavedVec3::new(p.position.x, p.position.y, p.position.z)
+            }),
+            yaw: player.map(|p| p.camera.yaw).unwrap_or(0.0),
+            pitch: player.map(|p| p.camera.pitch).unwrap_or(0.0),
+            health: self.player_health.to_saved(),
+            food: saves::SavedFood {
+                food_level: self.player_health.food.food_level(),
+                saturation: self.player_health.food.saturation_level(),
+                exhaustion: self.player_health.food.exhaustion_level(),
+                tick_timer: self.player_health.food.tick_timer(),
+                last_food_level: self.player_health.food.last_food_level(),
+            },
+            experience: saves::SavedExperience {
+                level: self.worlds.experience.level,
+                progress: self.worlds.experience.progress,
+                total: self.worlds.experience.total,
+                xp_seed: self.worlds.xp_seed,
+            },
+            effects_nbt,
+            inventory,
+        }
+    }
+
+    /// Capture la progression native pour `progress.json`.
+    fn native_progress_snapshot(&self) -> saves::ProgressSave {
+        saves::ProgressSave {
+            format: saves::PLAYER_SAVE_FORMAT,
+            advancements: saves::saved_advancements(&self.worlds.java_advancements),
+            statistics: Some(statistics::snapshot().to_saved()),
+            recipe_book: Some(crate::container::recipe_book::to_saved()),
+        }
+    }
+
+    /// Écrit les sidecars `player.json` et `progress.json` d'un monde natif.
+    /// N'est jamais appelé pour un monde Java (lecture seule).
+    fn write_native_player_progress(&self, root: &std::path::Path) {
+        let dimension = self
+            .world
+            .lock()
+            .ok()
+            .map(|world| world.dimension_key.as_str().to_string())
+            .unwrap_or_else(|| {
+                crate::world::dimension_key::DimensionKey::OVERWORLD
+                    .as_str()
+                    .to_string()
+            });
+        let player = self.native_player_snapshot(&dimension);
+        if let Err(e) = saves::write_player_save(root, &player) {
+            eprintln!("[JOUEUR] sauvegarde impossible : {e}");
+        }
+        let progress = self.native_progress_snapshot();
+        if let Err(e) = saves::write_progress_save(root, &progress) {
+            eprintln!("[PROGRESSION] sauvegarde impossible : {e}");
+        }
+    }
+
     /// Installe un monde prêt sur le thread de rendu (fin du chargement) :
     /// mode de jeu, difficulté, game rules, blocs modifiés, joueur, upload GPU,
     /// mesher asynchrone puis passage en `Playing`.
@@ -198,6 +299,19 @@ impl App {
         if map_count > 0 {
             eprintln!("[CARTES] {map_count} carte(s) chargée(s) depuis {}", map_root.display());
         }
+        // Sidecars natifs du joueur et de sa progression (`player.json` /
+        // `progress.json`) : jamais lus pour un monde Java (lecture seule).
+        let native_sidecars = if save.is_java() {
+            None
+        } else {
+            Some((
+                saves::load_player_save(&map_root),
+                saves::load_progress_save(&map_root),
+            ))
+        };
+        // Clé de dimension du monde chargé (le `player.json` n'applique sa
+        // position que si sa dimension sauvegardée correspond).
+        let loaded_dimension_key = world.dimension_key;
         // Les éditions de sauvegarde/worldgen ont marqué des sections pendant le
         // chargement ; le maillage initial les a déjà traitées.
         world.dirty_sections.clear();
@@ -298,6 +412,37 @@ impl App {
         player.camera.settings.sensitivity =
             (0.30 * self.opts.get(options::Opt::Sensitivity) as f32).max(0.01);
         player.camera.settings.fov_base = self.opts.get(options::Opt::Fov) as f32;
+        // Position / rotation sauvegardées (`player.json`) : uniquement si la
+        // dimension du sidecar correspond au monde réellement chargé (sinon on
+        // garde le spawn de la dimension demandée).
+        if let Some((Some(player_save), _)) = &native_sidecars {
+            let same_dimension = player_save
+                .dimension
+                .as_deref()
+                .is_none_or(|dimension| dimension == loaded_dimension_key.as_str());
+            if same_dimension {
+                if let Some(pos) = player_save.position {
+                    if pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite() {
+                        let restored = Point3::new(pos.x, pos.y, pos.z);
+                        player.position = restored;
+                        player.prev_position = restored;
+                    }
+                }
+                if player_save.yaw.is_finite() && player_save.pitch.is_finite() {
+                    let yaw = player_save.yaw;
+                    let pitch = player_save.pitch.clamp(-90.0, 90.0);
+                    player.camera.yaw = yaw;
+                    player.camera.pitch = pitch;
+                    player.camera.target_yaw = yaw;
+                    player.camera.target_pitch = pitch;
+                    player.prev_yaw = yaw;
+                    player.prev_pitch = pitch;
+                    player.body_yaw = yaw;
+                    player.prev_body_yaw = yaw;
+                    player.snap_render_state();
+                }
+            }
+        }
 
         // Mobs (P5a) : nouveau monde → population vidée, puis outil de test
         // `MC_AUTOPLAY` (3 mobs devant le spawn, cf. `app/mobs.rs`).
@@ -309,15 +454,29 @@ impl App {
         // de plusieurs Go et bloquait l'entrée dans le monde.
         // Statistiques / advancements du joueur Java : lus depuis
         // `stats/<uuid>.json` et `advancements/<uuid>.json` du monde importé
-        // (avant que `world` ne passe dans l'`Arc`). Monde natif : effacés, les
-        // écrans retombent sur les compteurs moteur.
+        // (avant que `world` ne passe dans l'`Arc`). Monde natif : relus depuis
+        // `progress.json` (absents = listes vides, compteurs moteur).
+        let native_progress = native_sidecars
+            .as_ref()
+            .and_then(|(_, progress)| progress.as_ref());
         if let Some(java) = &world.java_world {
             self.worlds.java_stats = java.player_stats();
             self.worlds.java_advancements = java.player_advancements();
         } else {
             self.worlds.java_stats = None;
-            self.worlds.java_advancements.clear();
+            self.worlds.java_advancements = native_progress
+                .map(|progress| saves::to_java_advancements(&progress.advancements))
+                .unwrap_or_default();
         }
+        // Livre de recettes et statistiques : remis à zéro au chargement d'un
+        // monde, puis restaurés depuis `progress.json` s'il existe.
+        crate::container::recipe_book::reset_session();
+        if let Some(progress) = native_progress {
+            if let Some(book) = &progress.recipe_book {
+                crate::container::recipe_book::load_saved(book);
+            }
+        }
+        statistics::load_world_saved(native_progress.and_then(|progress| progress.statistics.as_ref()));
         let world_arc = Arc::new(Mutex::new(world));
         let mesher = AsyncMesher::new(world_arc.clone());
         let decorator = crate::world::world::AsyncDecorator::new(world_arc.clone());
@@ -354,7 +513,58 @@ impl App {
         // XP/effets : remis à vide pour un monde natif ; `apply_java_player`
         // les remplit juste après pour un monde Java (durées non simulées).
         self.worlds.experience = Default::default();
+        self.worlds.xp_seed = None;
         self.worlds.effects = Default::default();
+        // Monde natif : état joueur complet relu de `player.json` (santé,
+        // faim, XP, effets, inventaire + ItemMeta + curseur). L'absence de
+        // sidecar laisse les valeurs par défaut ci-dessus.
+        if let Some((Some(player_save), _)) = &native_sidecars {
+            self.worlds.effects = player_save
+                .effects_nbt
+                .as_deref()
+                .and_then(crate::minecraft_data::hex_to_tag)
+                .map(|tag| crate::entity::effect::ActiveEffects::from_nbt(&tag))
+                .unwrap_or_default();
+            self.worlds.experience.set_from_java(
+                player_save.experience.level,
+                player_save.experience.progress,
+                player_save.experience.total,
+            );
+            self.worlds.xp_seed = player_save.experience.xp_seed;
+            self.player_health
+                .restore_from_saved(&player_save.health, &self.worlds.effects);
+            self.player_health
+                .food
+                .set_food_level(player_save.food.food_level);
+            self.player_health
+                .food
+                .set_saturation(player_save.food.saturation);
+            self.player_health
+                .food
+                .set_exhaustion(player_save.food.exhaustion);
+            self.player_health
+                .food
+                .set_tick_timer(player_save.food.tick_timer);
+            self.player_health
+                .food
+                .set_last_food_level(player_save.food.last_food_level);
+            self.inventory.restore_from_saved(&player_save.inventory);
+            // Curseur d'une fenêtre ouverte à la sauvegarde : replacé dans la
+            // fenêtre si elle est encore ouverte, sinon dans le premier
+            // emplacement libre de l'inventaire (écart documenté).
+            if let Some(cursor) = &player_save.inventory.cursor {
+                let stack = cursor.clone().to_stack();
+                if !stack.is_empty() {
+                    let meta = cursor.to_meta().filter(|meta| !meta.is_empty());
+                    if let Some(container) = &mut self.container {
+                        container.cursor = stack;
+                        container.cursor_meta = meta;
+                    } else {
+                        let _ = self.inventory.add_stack_with_meta_remainder(stack, meta);
+                    }
+                }
+            }
+        }
         // Vie, faim, inventaire et orientation du joueur Java (après les
         // remises à zéro ci-dessus, sinon elles seraient écrasées). On garde
         // aussi l'inventaire d'origine pour préserver le NBT des piles
@@ -601,6 +811,14 @@ impl App {
         // réussi, la progression Java (`worlds.java_advancements`) suit
         // immédiatement.
         self.advancement_dimension_changed(target_dim.dir_name());
+        // Monde natif : la dimension et la position d'arrivée sont écrites
+        // tout de suite dans `player.json`/`progress.json` (sinon un crash
+        // avant la prochaine sauvegarde rouvrirait l'ancienne dimension avec
+        // la position pré-voyage). Jamais pour un monde Java (lecture seule).
+        if !loaded.save.is_java() {
+            let root = saves::save_source_path(&loaded.save);
+            self.write_native_player_progress(&root);
+        }
         // Upload GPU de la dimension d'arrivée + libération des meshes CPU
         // (même chemin que `finish_world_load`).
         // Même politique que `finish_world_load` : upload par frame, sous
@@ -854,6 +1072,9 @@ impl App {
                 entry.border = save.border;
             }
         }
+        // État joueur et progression (`player.json` / `progress.json`) : monde
+        // natif uniquement (la branche Java a retourné plus haut).
+        self.write_native_player_progress(&map_root);
     }
 
     /// Lignes de l'écran Statistiques selon l'onglet actif (General/Items/Mobs) :
@@ -3130,6 +3351,8 @@ mod tests {
         assert!(!path.join("entities.json").exists());
         assert!(!path.join("poi.json").exists());
         assert!(!path.join("states.json").exists());
+        assert!(!path.join(saves::PLAYER_SAVE_FILE).exists());
+        assert!(!path.join(saves::PROGRESS_SAVE_FILE).exists());
         std::fs::remove_dir_all(&path).ok();
     }
 
@@ -3298,6 +3521,419 @@ mod tests {
         assert!(fight.crystals[1].beam_target.is_none());
         assert!(fight.crystals[1].show_bottom);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cycle sauvegarde → chargement d'un monde natif : `player.json` et
+    /// `progress.json` restaurent position/rotation, vie, absorption, faim
+    /// (tickTimer), XP (seed comprise), effets avec `hiddenEffect` chaîné,
+    /// inventaire + `ItemMeta`, advancements, statistiques et livre de recettes.
+    #[test]
+    fn native_player_progress_save_load_cycle() {
+        use crate::container::recipe_book::{self, BookTab, RecipeBookType};
+        use crate::entity::effect::{ActiveEffect, ActiveEffects};
+        use crate::inventory::{ItemStack, OFFHAND_SLOT};
+        use crate::minecraft_data::ItemMeta;
+        use crate::world::java_stats::JavaAdvancement;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        recipe_book::reset_session();
+
+        let mut save = saves::WorldSave {
+            name: "PlayerCycle".into(),
+            seed: 42,
+            world_type: saves::WORLD_TYPE_FLAT,
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("player_cycle", &mut save);
+        let mut app = test_app();
+        app.finish_world_load(load_world_blocking(save.clone(), 1));
+
+        // Position / rotation.
+        let position = Point3::new(3.25, 4.0, -2.75);
+        {
+            let player = app.player.as_mut().expect("joueur");
+            player.position = position;
+            player.prev_position = position;
+            player.camera.yaw = 123.5;
+            player.camera.pitch = -21.25;
+            player.camera.target_yaw = 123.5;
+            player.camera.target_pitch = -21.25;
+            player.prev_yaw = 123.5;
+            player.prev_pitch = -21.25;
+            player.body_yaw = 123.5;
+            player.prev_body_yaw = 123.5;
+            player.snap_render_state();
+        }
+        // Vie, absorption, invulnérabilité, faim + tickTimer.
+        app.player_health.health = 13.5;
+        app.player_health.set_absorption(4.5);
+        app.player_health.invulnerable = 7;
+        app.player_health.fire_ticks = 33;
+        app.player_health.shield_cooldown = 12;
+        app.player_health.food.set_food_level(12);
+        app.player_health.food.set_saturation(3.5);
+        app.player_health.food.set_exhaustion(2.25);
+        app.player_health.food.set_tick_timer(17);
+        app.player_health.food.set_last_food_level(13);
+        // XP + XpSeed.
+        app.worlds.experience.set_from_java(17, 0.25, 420);
+        app.worlds.xp_seed = Some(987_654);
+        // Effets avec chaîne `hiddenEffect` (Speed I 100 ticks → Speed II 50).
+        let mut effects = ActiveEffects::default();
+        effects.add(ActiveEffect {
+            id: "minecraft:speed".into(),
+            amplifier: 0,
+            duration: 100,
+            ambient: true,
+            show_particles: false,
+            show_icon: false,
+        });
+        effects.add(ActiveEffect {
+            id: "minecraft:speed".into(),
+            amplifier: 1,
+            duration: 50,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        app.worlds.effects = effects.clone();
+
+        // Inventaire : hotbar, sac, armure, main secondaire + ItemMeta.
+        let stone = crate::world::chunk::BLOCK_STONE;
+        app.inventory.slots[2] = ItemStack::new(stone, 10);
+        let sword_id =
+            crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+        let mut sword_meta = ItemMeta::new();
+        sword_meta.add("sharpness", 3);
+        sword_meta.custom_name = Some("Lame".into());
+        sword_meta.damage = 7;
+        sword_meta.unbreakable = true;
+        app.inventory.slots[15] = ItemStack {
+            id: sword_id,
+            count: 1,
+            item: true,
+            damage: 7,
+        };
+        app.inventory.set_meta(15, Some(sword_meta.clone()));
+        let boots_id =
+            crate::minecraft_data::item_id_by_name("iron_boots").unwrap() as u16;
+        let mut boots_meta = ItemMeta::new();
+        boots_meta.add("protection", 2);
+        app.inventory.slots[36] = ItemStack::new_item(boots_id, 1);
+        app.inventory.set_meta(36, Some(boots_meta.clone()));
+        let shield_id =
+            crate::minecraft_data::item_id_by_name("shield").unwrap() as u16;
+        let mut shield_meta = ItemMeta::new();
+        shield_meta.custom_name = Some("Bouclier".into());
+        app.inventory.slots[OFFHAND_SLOT] = ItemStack::new_item(shield_id, 1);
+        app.inventory.set_meta(OFFHAND_SLOT, Some(shield_meta.clone()));
+        app.inventory.hotbar_selected = 2;
+
+        // Curseur d'une fenêtre ouverte au moment de la sauvegarde.
+        let cursor_id = crate::minecraft_data::item_id_by_name("diamond").unwrap() as u16;
+        let mut cursor_meta = ItemMeta::new();
+        cursor_meta.custom_name = Some("Curseur".into());
+        let mut open = Container::new(ContainerKind::PlayerInventory);
+        open.cursor = ItemStack::new_item(cursor_id, 3);
+        open.cursor_meta = Some(cursor_meta.clone());
+        app.container = Some(open);
+
+        // Advancements horodatés.
+        app.worlds.java_advancements = vec![
+            JavaAdvancement {
+                id: "minecraft:story/root".into(),
+                done: true,
+                criteria: std::collections::BTreeMap::from([(
+                    "crafting_table".to_string(),
+                    "2026-01-02 03:04:05 +0000".to_string(),
+                )]),
+            },
+            JavaAdvancement {
+                id: "minecraft:adventure/root".into(),
+                done: false,
+                criteria: std::collections::BTreeMap::new(),
+            },
+        ];
+        // Statistiques.
+        {
+            let mut stats = statistics::stats();
+            stats.play_ticks = 4321;
+            stats.deaths = 2;
+            stats.jumps = 9;
+            stats.picked_items.insert(1, 7);
+            stats.mob_kills_by_kind.insert("minecraft:zombie", 4);
+        }
+        // Livre de recettes : recette connue + réglages.
+        let planks = crate::minecraft_data::book_recipes()
+            .into_iter()
+            .find(|r| r.source() == Some("oak_planks.json"))
+            .expect("recette planches");
+        recipe_book::learn(planks);
+        recipe_book::set_open(RecipeBookType::Crafting, true);
+        recipe_book::set_selected_tab(RecipeBookType::Crafting, BookTab::CraftingBuilding);
+        recipe_book::toggle_filter(RecipeBookType::Crafting);
+        recipe_book::set_search("plan");
+        recipe_book::set_page(RecipeBookType::Crafting, 1);
+        recipe_book::set_search_focused(true);
+
+        app.save_world();
+        let root = saves::world_path(&dir);
+        assert!(root.join(saves::PLAYER_SAVE_FILE).is_file(), "player.json");
+        assert!(
+            root.join(saves::PROGRESS_SAVE_FILE).is_file(),
+            "progress.json"
+        );
+        let disk_progress = saves::load_progress_save(&root).expect("progress.json lisible");
+        assert_eq!(
+            disk_progress.statistics.as_ref().map(|s| s.play_ticks),
+            Some(4321)
+        );
+
+        // Rechargement complet dans une nouvelle App.
+        let mut app2 = test_app();
+        let written = saves::list()
+            .into_iter()
+            .find(|s| s.dir == dir)
+            .expect("monde listé");
+        app2.finish_world_load(load_world_blocking(written, 1));
+
+        let player = app2.player.as_ref().expect("joueur rechargé");
+        assert_eq!(player.position, position, "position restaurée");
+        assert_eq!(player.camera.yaw, 123.5, "yaw restauré");
+        assert_eq!(player.camera.pitch, -21.25, "pitch restauré");
+        assert_eq!(player.camera.target_yaw, 123.5);
+        assert_eq!(player.prev_yaw, 123.5);
+        assert_eq!(app2.player_health.health, 13.5);
+        assert_eq!(app2.player_health.absorption_amount(), 4.5);
+        assert_eq!(app2.player_health.invulnerable, 7);
+        assert_eq!(app2.player_health.fire_ticks, 33);
+        assert_eq!(app2.player_health.shield_cooldown, 12);
+        assert_eq!(app2.player_health.food.food_level(), 12);
+        assert_eq!(app2.player_health.food.saturation_level(), 3.5);
+        assert_eq!(app2.player_health.food.exhaustion_level(), 2.25);
+        assert_eq!(app2.player_health.food.tick_timer(), 17);
+        assert_eq!(app2.player_health.food.last_food_level(), 13);
+        assert_eq!(app2.worlds.experience.level, 17);
+        assert!((app2.worlds.experience.progress - 0.25).abs() < 1e-6);
+        assert_eq!(app2.worlds.experience.total, 420);
+        assert_eq!(app2.worlds.xp_seed, Some(987_654));
+        let speed = app2
+            .worlds
+            .effects
+            .get("minecraft:speed")
+            .expect("effet Speed restauré");
+        assert_eq!((speed.amplifier, speed.duration), (1, 50));
+        assert!(speed.show_particles && speed.show_icon && !speed.ambient);
+        let hidden = app2
+            .worlds
+            .effects
+            .hidden_effect("minecraft:speed")
+            .expect("hiddenEffect restauré");
+        assert_eq!((hidden.amplifier, hidden.duration), (0, 100));
+        assert!(hidden.ambient && !hidden.show_particles && !hidden.show_icon);
+        assert_eq!(app2.worlds.effects, effects, "chaîne d'effets identique");
+
+        assert_eq!(app2.inventory.slots[2], ItemStack::new(stone, 10));
+        let sword = app2.inventory.slots[15];
+        assert_eq!((sword.id, sword.count, sword.item, sword.damage), (sword_id, 1, true, 7));
+        assert_eq!(
+            app2.inventory.meta(15),
+            Some(&sword_meta),
+            "ItemMeta de l'épée conservée"
+        );
+        assert_eq!(app2.inventory.slots[36].id, boots_id);
+        assert_eq!(app2.inventory.meta(36), Some(&boots_meta));
+        assert_eq!(app2.inventory.slots[OFFHAND_SLOT].id, shield_id);
+        assert_eq!(app2.inventory.meta(OFFHAND_SLOT), Some(&shield_meta));
+        assert_eq!(app2.inventory.hotbar_selected, 2);
+        // Curseur restauré dans le premier emplacement libre (aucune fenêtre
+        // ouverte au chargement) avec sa métadonnée.
+        assert_eq!(app2.inventory.slots[0].id, cursor_id);
+        assert_eq!(app2.inventory.slots[0].count, 3);
+        assert_eq!(app2.inventory.meta(0), Some(&cursor_meta));
+
+        assert_eq!(app2.worlds.java_advancements.len(), 2);
+        let story = app2
+            .worlds
+            .java_advancements
+            .iter()
+            .find(|a| a.id == "minecraft:story/root")
+            .expect("advancement restauré");
+        assert!(story.done);
+        assert_eq!(
+            story.criteria.get("crafting_table").map(String::as_str),
+            Some("2026-01-02 03:04:05 +0000")
+        );
+        let adventure = app2
+            .worlds
+            .java_advancements
+            .iter()
+            .find(|a| a.id == "minecraft:adventure/root")
+            .expect("advancement non obtenu restauré");
+        assert!(!adventure.done);
+
+        let stats = statistics::snapshot();
+        assert_eq!(stats.play_ticks, 4321);
+        assert_eq!(stats.deaths, 2);
+        assert_eq!(stats.jumps, 9);
+        assert_eq!(stats.picked_items.get(&1), Some(&7));
+        assert_eq!(
+            stats.mob_kills_by_kind.get("minecraft:zombie"),
+            Some(&4)
+        );
+
+        assert!(recipe_book::is_known(planks), "recette connue restaurée");
+        assert!(recipe_book::is_open(RecipeBookType::Crafting));
+        assert_eq!(
+            recipe_book::selected_tab(RecipeBookType::Crafting),
+            BookTab::CraftingBuilding
+        );
+        assert_eq!(recipe_book::page(RecipeBookType::Crafting), 1);
+        assert!(recipe_book::filter_craftable(RecipeBookType::Crafting));
+        assert_eq!(recipe_book::search(), "plan");
+        assert!(recipe_book::search_focused());
+        assert!(recipe_book::is_seeded());
+
+        recipe_book::reset_session();
+        cleanup(&dir);
+    }
+
+    /// Ancien `level.json` sans `player.json`/`progress.json` : chargement
+    /// rétrocompatible, toutes les valeurs du joueur et de la progression
+    /// repartent des défauts Vanilla (aucune fuite de la session précédente).
+    #[test]
+    fn legacy_world_without_sidecar_uses_defaults() {
+        use crate::container::recipe_book::{self, RecipeBookType};
+        use crate::entity::effect::{ActiveEffect, ActiveEffects};
+        use crate::inventory::ItemStack;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        recipe_book::reset_session();
+
+        let mut save = saves::WorldSave {
+            name: "LegacyDefaults".into(),
+            seed: 42,
+            world_type: saves::WORLD_TYPE_FLAT,
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("legacy_defaults", &mut save);
+        let root = saves::world_path(&dir);
+        assert!(!root.join(saves::PLAYER_SAVE_FILE).exists());
+        assert!(!root.join(saves::PROGRESS_SAVE_FILE).exists());
+
+        let mut app = test_app();
+        // État « sale » d'une session précédente.
+        app.player_health.health = 3.0;
+        app.player_health.set_absorption(2.0);
+        app.player_health.food.set_food_level(1);
+        app.player_health.food.set_tick_timer(5);
+        app.worlds.experience.set_from_java(9, 0.5, 100);
+        app.worlds.xp_seed = Some(7);
+        let mut effects = ActiveEffects::default();
+        effects.add(ActiveEffect {
+            id: "minecraft:haste".into(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        app.worlds.effects = effects;
+        app.inventory.slots[0] = ItemStack::new(crate::world::chunk::BLOCK_STONE, 5);
+        app.inventory.hotbar_selected = 3;
+        app.worlds.java_advancements = vec![crate::world::java_stats::JavaAdvancement {
+            id: "minecraft:story/root".into(),
+            done: true,
+            criteria: Default::default(),
+        }];
+        {
+            let mut stats = statistics::stats();
+            stats.play_ticks = 999;
+            stats.deaths = 5;
+            stats.jumps = 3;
+        }
+        let planks = crate::minecraft_data::book_recipes()
+            .into_iter()
+            .find(|r| r.source() == Some("oak_planks.json"))
+            .expect("recette planches");
+        recipe_book::learn(planks);
+        recipe_book::set_open(RecipeBookType::Crafting, true);
+
+        app.finish_world_load(load_world_blocking(save, 1));
+
+        let player = app.player.as_ref().expect("joueur");
+        assert_eq!(
+            player.position,
+            Point3::new(0.5, 4.0, 0.5),
+            "spawn du monde (aucune position sauvegardée)"
+        );
+        assert_eq!(player.camera.yaw, 0.0);
+        assert_eq!(app.player_health.health, 20.0);
+        assert_eq!(app.player_health.absorption_amount(), 0.0);
+        assert_eq!(app.player_health.food.food_level(), 20);
+        assert_eq!(app.player_health.food.saturation_level(), 5.0);
+        assert_eq!(app.player_health.food.exhaustion_level(), 0.0);
+        assert_eq!(app.player_health.food.tick_timer(), 0);
+        assert_eq!(app.worlds.experience, Default::default());
+        assert_eq!(app.worlds.xp_seed, None);
+        assert_eq!(app.worlds.effects.iter().count(), 0);
+        assert!(app.inventory.slots.iter().all(|stack| stack.is_empty()));
+        assert_eq!(app.inventory.hotbar_selected, 0);
+        assert!(app.worlds.java_advancements.is_empty());
+        assert!(!recipe_book::is_known(planks), "livre réinitialisé");
+        assert!(!recipe_book::is_open(RecipeBookType::Crafting));
+        assert!(!recipe_book::is_seeded());
+        let stats = statistics::snapshot();
+        assert_eq!(stats.play_ticks, 0);
+        assert_eq!(stats.deaths, 0);
+        assert_eq!(stats.jumps, 0);
+
+        recipe_book::reset_session();
+        cleanup(&dir);
+    }
+
+    /// `start_world` relit la dimension de `player.json` : un joueur sauvegardé
+    /// dans le Nether rouvre directement le Nether, à sa position sauvegardée.
+    #[test]
+    fn start_world_restores_saved_dimension() {
+        use crate::world::gen::dimension::Dimension;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut save = saves::WorldSave {
+            name: "SavedDimension".into(),
+            seed: 42,
+            world_type: saves::WORLD_TYPE_FLAT,
+            ..saves::WorldSave::default()
+        };
+        let dir = temp_world("saved_dimension", &mut save);
+        let root = saves::world_path(&dir);
+        let saved_player = saves::PlayerSave {
+            dimension: Some("minecraft:the_nether".into()),
+            position: Some(saves::SavedVec3::new(7.5, 80.0, -9.5)),
+            ..saves::PlayerSave::default()
+        };
+        saves::write_player_save(&root, &saved_player).unwrap();
+
+        let mut app = test_app();
+        app.render_distance = 1;
+        app.game_state = GameState::SelectWorld;
+        app.start_world(&save);
+        let loaded = app
+            .worlds
+            .loading
+            .as_ref()
+            .expect("chargement lancé")
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("worker dimension");
+        app.worlds.loading = None;
+        app.finish_world_load(loaded);
+
+        assert_eq!(
+            app.world.lock().unwrap().dimension,
+            Dimension::Nether,
+            "dimension sauvegardée restaurée"
+        );
+        let player = app.player.as_ref().expect("joueur");
+        assert_eq!(player.position, Point3::new(7.5, 80.0, -9.5));
+        cleanup(&dir);
     }
 
     /// Benchmark manuel (ignoré par défaut) : chargement froid puis chaud à

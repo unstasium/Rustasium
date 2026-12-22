@@ -23,6 +23,40 @@
 //     Au chargement, s'il n'y a pas de `states.json`, les ids de blocs sont
 //     convertis en états par défaut → aucune sauvegarde existante n'est cassée.
 //
+// Joueur et progression natifs (`player.json` + `progress.json`, format 1) :
+//   · `player.json` (racine du monde, monde natif uniquement) — équivalent de
+//     `playerdata/<uuid>.dat` : `dimension` (clé `minecraft:overworld` /
+//     `minecraft:the_nether` / `minecraft:the_end`), `position` moteur
+//     optionnelle `{x,y,z}`, `yaw`/`pitch`, santé (`SavedPlayerHealth` : PV,
+//     absorption + amplificateur d'effet, invulnérabilité, feu, cooldowns,
+//     air/gel), faim (`SavedFood` : `food_level`, `saturation`, `exhaustion`,
+//     `tick_timer`, `last_food_level`), expérience (`SavedExperience` :
+//     `level`, `progress` = XpP, `total` = XpTotal, `xp_seed` optionnel),
+//     effets de statut (`effects_nbt` : NBT hexadécimal de
+//     `ActiveEffects::to_nbt`, donc `HiddenEffect` chaîné et `FactorData`),
+//     inventaire (`SavedInventory` : 41 slots `SavedVehicleStack` avec
+//     `SavedItemMeta` — durabilité, enchantements, nom, trim, NBT complet —
+//     `selected_slot`, et `cursor` = pile du curseur d'une fenêtre ouverte).
+//     Le mode de jeu n'est pas dupliqué : il reste dans `level.json`
+//     (`WorldSave.game_mode`), déjà réécrit par `App::save_world`.
+//   · `progress.json` (racine du monde, monde natif uniquement) :
+//     `SavedAdvancement` (id, done, critères horodatés),
+//     `SavedStatistics` (tous les compteurs `statistics::Statistics`, champs
+//     transitoires de session exclus), `SavedRecipeBook` (recettes connues
+//     `SavedRecipeRef` type/index/source + ouverture/onglet/page/filtre des
+//     6 types, recherche, focalisation, amorçage).
+//   Tous les structs sont `#[serde(default)]` (anciens fichiers / champs
+//   absents → défauts Vanilla). Les clés inconnues de premier niveau d'un
+//   fichier existant sont fusionnées à la réécriture (`merge_unknown_fields`,
+//   y compris par advancement identifié par `id`) : un fichier d'une version
+//   future n'est pas amputé. Les mondes Java n'ont jamais ces sidecars
+//   (import/export Anvil et `stats/`/`advancements/` inchangés).
+//   Écarts résiduels : `XpSeed` n'existe pas dans `entity::experience` (le
+//   champ `xp_seed` est conservé tel quel), `ItemUse` en cours et les
+//   `EffectTimers` (Poison/Wither/Régénération) ne sont pas persistés, le
+//   `tickCount` de `Breath` repart à 0, et un curseur restauré sans fenêtre
+//   ouverte retombe dans le premier emplacement libre de l'inventaire.
+//
 // Écarts de persistance natifs (vérifiés dans ce module) :
 //   · `SavedStack` (slots de block entities) n'a **pas** de champ `Damage` :
 //     les piles endommagées d'un coffre/fourneau ne gardent leur durabilité
@@ -35,7 +69,7 @@
 //   · `SavedMob.horse_storage`/`inventory` partagent `SavedVehicleStack`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use mc_anvil::nbt::{self, Tag};
@@ -3827,7 +3861,8 @@ impl SavedVehicleStack {
         }
     }
 
-    fn to_stack(self) -> crate::inventory::ItemStack {
+    /// Pile moteur relue (`ItemStack.damage` recopié depuis la métadonnée).
+    pub fn to_stack(self) -> crate::inventory::ItemStack {
         crate::inventory::ItemStack {
             id: self.id,
             count: self.count,
@@ -4192,6 +4227,346 @@ pub fn restore_pois(pois: &mut crate::world::poi::PoiManager, saved: &[SavedPoi]
         }
     }
     restored
+}
+
+// ─────────────── Joueur et progression (`player.json`, `progress.json`) ──────
+//
+// Format détaillé en tête de module. Ces sidecars ne concernent que les mondes
+// natifs : l'import/export Java (Anvil, `stats/`, `advancements/`) reste
+// inchangé et un monde Java n'écrit jamais ces fichiers.
+
+/// Nom du fichier d'état du joueur à la racine d'un monde natif.
+pub const PLAYER_SAVE_FILE: &str = "player.json";
+/// Nom du fichier de progression à la racine d'un monde natif.
+pub const PROGRESS_SAVE_FILE: &str = "progress.json";
+/// Version du format `player.json` / `progress.json`.
+pub const PLAYER_SAVE_FORMAT: u32 = 1;
+
+/// Santé et compteurs de survie persistés (`player.json`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SavedPlayerHealth {
+    pub health: f32,
+    pub absorption: f32,
+    pub invulnerable: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absorption_effect_amplifier: Option<i32>,
+    pub fire_ticks: i32,
+    pub shield_cooldown: i32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub item_cooldowns: Vec<(u16, i32)>,
+    pub breath_air: i32,
+    pub breath_ticks_frozen: i32,
+}
+
+impl Default for SavedPlayerHealth {
+    fn default() -> Self {
+        Self {
+            health: crate::entity::health::PLAYER_MAX_HEALTH,
+            absorption: 0.0,
+            invulnerable: 0,
+            absorption_effect_amplifier: None,
+            fire_ticks: -crate::entity::health::FIRE_IMMUNE_TICKS,
+            shield_cooldown: 0,
+            item_cooldowns: Vec::new(),
+            breath_air: crate::entity::breath::MAX_AIR_SUPPLY,
+            breath_ticks_frozen: 0,
+        }
+    }
+}
+
+/// Faim persistée (`FoodData` : `foodLevel`, `saturationLevel`,
+/// `exhaustionLevel`, `tickTimer`, `lastFoodLevel`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SavedFood {
+    pub food_level: i32,
+    pub saturation: f32,
+    pub exhaustion: f32,
+    pub tick_timer: i32,
+    pub last_food_level: i32,
+}
+
+impl Default for SavedFood {
+    fn default() -> Self {
+        Self {
+            food_level: crate::entity::hunger::MAX_FOOD,
+            saturation: crate::entity::hunger::START_SATURATION,
+            exhaustion: 0.0,
+            tick_timer: 0,
+            last_food_level: crate::entity::hunger::MAX_FOOD,
+        }
+    }
+}
+
+/// Expérience persistée (`XpLevel`, `XpP`, `XpTotal` ; `XpSeed` optionnel).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct SavedExperience {
+    pub level: i32,
+    pub progress: f32,
+    pub total: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xp_seed: Option<i32>,
+}
+
+/// Inventaire joueur persisté (41 slots + slot sélectionné + curseur).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct SavedInventory {
+    /// Un emplacement par slot moteur (`[hotbar 0..9][sac 9..36][armure
+    /// 36..40][off-hand 40]`), `null` = vide.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<Option<SavedVehicleStack>>,
+    /// `SelectedItemSlot` (0..=8).
+    pub selected_slot: usize,
+    /// Pile tenue par le curseur d'une fenêtre ouverte au moment de la
+    /// sauvegarde (`AbstractContainerMenu.carried`), si non vide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<SavedVehicleStack>,
+}
+
+/// État complet du joueur natif (`player.json`, format 1).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct PlayerSave {
+    #[serde(default = "default_format_1")]
+    pub format: u32,
+    /// Clé de dimension, ex. `minecraft:the_nether`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dimension: Option<String>,
+    /// Position moteur (`y` interne) ; absente = spawn du monde.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<SavedVec3>,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: SavedPlayerHealth,
+    pub food: SavedFood,
+    pub experience: SavedExperience,
+    /// `ActiveEffects::to_nbt()` encodé en NBT hexadécimal (liste
+    /// `ActiveEffects` avec `HiddenEffect` récursif).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects_nbt: Option<String>,
+    pub inventory: SavedInventory,
+}
+
+impl Default for PlayerSave {
+    fn default() -> Self {
+        Self {
+            format: PLAYER_SAVE_FORMAT,
+            dimension: None,
+            position: None,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: SavedPlayerHealth::default(),
+            food: SavedFood::default(),
+            experience: SavedExperience::default(),
+            effects_nbt: None,
+            inventory: SavedInventory::default(),
+        }
+    }
+}
+
+/// Un advancement persisté (même forme que l'entrée Java `advancements`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SavedAdvancement {
+    pub id: String,
+    pub done: bool,
+    pub criteria: BTreeMap<String, String>,
+}
+
+/// Conversion `JavaAdvancement` → forme persistée.
+pub fn saved_advancements(
+    list: &[crate::world::java_stats::JavaAdvancement],
+) -> Vec<SavedAdvancement> {
+    list.iter()
+        .map(|a| SavedAdvancement {
+            id: a.id.clone(),
+            done: a.done,
+            criteria: a.criteria.clone(),
+        })
+        .collect()
+}
+
+/// Conversion forme persistée → `JavaAdvancement` (triée par id, comme
+/// `java_stats::parse_advancements`).
+pub fn to_java_advancements(
+    saved: &[SavedAdvancement],
+) -> Vec<crate::world::java_stats::JavaAdvancement> {
+    let mut out: Vec<crate::world::java_stats::JavaAdvancement> = saved
+        .iter()
+        .filter(|a| !a.id.is_empty() && a.id != "DataVersion")
+        .map(|a| crate::world::java_stats::JavaAdvancement {
+            id: a.id.clone(),
+            done: a.done,
+            criteria: a.criteria.clone(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Compteurs de statistiques persistés (`progress.json`).
+///
+/// Miroir de [`crate::statistics::Statistics`] : les champs transitoires de
+/// session (`was_dead`, `craft_watch`) ne sont pas écrits ; la table des mobs
+/// est indexée par nom de registre (`String`) au lieu de `&'static str`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct SavedStatistics {
+    pub play_ticks: u64,
+    pub deaths: u64,
+    pub mob_kills: u64,
+    pub player_kills: u64,
+    pub animals_bred: u64,
+    pub fish_caught: u64,
+    pub damage_dealt_tenths: u64,
+    pub damage_taken_tenths: u64,
+    pub walk_cm: u64,
+    pub crouch_cm: u64,
+    pub sprint_cm: u64,
+    pub swim_cm: u64,
+    pub fly_cm: u64,
+    pub jumps: u64,
+    pub sneak_ticks: u64,
+    pub interact_with_crafting_table: u64,
+    pub interact_with_furnace: u64,
+    pub interact_with_blast_furnace: u64,
+    pub interact_with_smoker: u64,
+    pub items_crafted: u64,
+    pub blocks_mined: u64,
+    pub items_picked: u64,
+    pub items_dropped: u64,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub picked_items: BTreeMap<u16, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub crafted_items: BTreeMap<u16, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub crafted_items_pure: BTreeMap<u16, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub used_items: BTreeMap<u16, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mob_kills_by_kind: BTreeMap<String, u64>,
+}
+
+/// Référence de recette persistée : type + index de registre (+ fichier
+/// source pour repli si l'index change avec un datapack).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SavedRecipeRef {
+    pub kind: String,
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Livre de recettes persisté (`ServerRecipeBook.known` + `RecipeBookSettings`
+/// et état d'ouverture de la fenêtre de session).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SavedRecipeBook {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub known: Vec<SavedRecipeRef>,
+    /// Ouverture des 6 `RecipeBookType` (ordre `RecipeBookType::ALL`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<bool>,
+    /// Onglet sélectionné par type (noms stables, ex. `crafting_search`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tab: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub page: Vec<usize>,
+    /// Filtre « fabricable » (`RecipeBookSettings`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub filter: Vec<bool>,
+    pub search: String,
+    pub search_focused: bool,
+    /// Amorce depuis l'inventaire déjà effectuée (évite un re-seed au
+    /// chargement d'un livre sauvegardé).
+    pub seeded: bool,
+}
+
+/// Progression du joueur natif (`progress.json`, format 1).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ProgressSave {
+    #[serde(default = "default_format_1")]
+    pub format: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advancements: Vec<SavedAdvancement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statistics: Option<SavedStatistics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe_book: Option<SavedRecipeBook>,
+}
+
+impl Default for ProgressSave {
+    fn default() -> Self {
+        Self {
+            format: PLAYER_SAVE_FORMAT,
+            advancements: Vec::new(),
+            statistics: None,
+            recipe_book: None,
+        }
+    }
+}
+
+/// Chemin de `player.json` dans le dossier d'un monde.
+pub fn player_save_path(root: &Path) -> PathBuf {
+    root.join(PLAYER_SAVE_FILE)
+}
+
+/// Chemin de `progress.json` dans le dossier d'un monde.
+pub fn progress_save_path(root: &Path) -> PathBuf {
+    root.join(PROGRESS_SAVE_FILE)
+}
+
+/// Lit `player.json` (absent/illisible → `None` : le monde repart des défauts).
+pub fn load_player_save(root: &Path) -> Option<PlayerSave> {
+    let value = read_json_value(&player_save_path(root))?;
+    serde_json::from_value::<PlayerSave>(value).ok()
+}
+
+/// Lit `progress.json` (absent/illisible → `None`).
+pub fn load_progress_save(root: &Path) -> Option<ProgressSave> {
+    let value = read_json_value(&progress_save_path(root))?;
+    serde_json::from_value::<ProgressSave>(value).ok()
+}
+
+/// Écrit un sidecar JSON en préservant les clés inconnues du fichier existant
+/// (fusion en profondeur des objets connus, listes identifiées par `arrays`).
+fn write_sidecar_value(
+    path: &Path,
+    value: &serde_json::Value,
+    arrays: &[(&str, &[&str])],
+) -> std::io::Result<()> {
+    let mut value = value.clone();
+    if let Some(old) = read_json_value(path) {
+        merge_unknown_fields(&old, &mut value, arrays);
+    }
+    let text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_atomic(path, &text)
+}
+
+/// Écrit `player.json` de façon atomique (clés inconnues de premier niveau
+/// conservées).
+pub fn write_player_save(root: &Path, save: &PlayerSave) -> std::io::Result<()> {
+    let value = serde_json::to_value(save).map_err(std::io::Error::other)?;
+    write_sidecar_value(&player_save_path(root), &value, &[])
+}
+
+/// Écrit `progress.json` de façon atomique (clés inconnues de premier niveau
+/// et par advancement identifié par `id` conservées).
+pub fn write_progress_save(root: &Path, progress: &ProgressSave) -> std::io::Result<()> {
+    let value = serde_json::to_value(progress).map_err(std::io::Error::other)?;
+    write_sidecar_value(
+        &progress_save_path(root),
+        &value,
+        &[("advancements", &["id"])],
+    )
 }
 
 fn now_secs() -> u64 {
@@ -6323,6 +6698,243 @@ mod tests {
         assert_eq!(back.last_restock_check_day_time, 555);
         assert_eq!(back.update_merchant_timer, 17);
         assert!(back.increase_profession_level_on_update);
+    }
+
+    /// `player.json` : aller-retour complet (position, rotation, dimension,
+    /// santé/faim/XP, effets NBT avec `hiddenEffect`, inventaire + ItemMeta +
+    /// curseur), défauts Vanilla sur `{}` et préservation d'une clé inconnue.
+    #[test]
+    fn saved_player_roundtrip_defaults_and_unknown_keys() {
+        use crate::entity::effect::{ActiveEffect, ActiveEffects};
+        use crate::inventory::ItemStack;
+        use crate::minecraft_data::ItemMeta;
+
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let sword_id = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+        let mut meta = ItemMeta::new();
+        meta.add("sharpness", 3);
+        meta.custom_name = Some("Lame".into());
+        meta.damage = 7;
+        meta.unbreakable = true;
+        let sword = ItemStack {
+            id: sword_id,
+            count: 1,
+            item: true,
+            damage: 7,
+        };
+        let saved_sword =
+            SavedVehicleStack::from_stack_with_meta(sword, Some(&meta), None);
+
+        let mut effects = ActiveEffects::default();
+        effects.add(ActiveEffect {
+            id: "minecraft:speed".into(),
+            amplifier: 0,
+            duration: 100,
+            ambient: true,
+            show_particles: false,
+            show_icon: false,
+        });
+        effects.add(ActiveEffect {
+            id: "minecraft:speed".into(),
+            amplifier: 1,
+            duration: 50,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        let effects_tag = effects.to_nbt();
+        let effects_hex = crate::minecraft_data::tag_to_hex(&effects_tag);
+        let effects_back = ActiveEffects::from_nbt(
+            &crate::minecraft_data::hex_to_tag(&effects_hex).expect("NBT effets"),
+        );
+        assert_eq!(effects_back, effects);
+        assert_eq!(effects_back.hidden_count("minecraft:speed"), 1);
+
+        let mut slots: Vec<Option<SavedVehicleStack>> = vec![None; 41];
+        slots[15] = Some(saved_sword.clone());
+        let save = PlayerSave {
+            format: PLAYER_SAVE_FORMAT,
+            dimension: Some("minecraft:the_nether".into()),
+            position: Some(SavedVec3::new(3.25, 80.5, -12.75)),
+            yaw: 123.5,
+            pitch: -21.25,
+            health: SavedPlayerHealth {
+                health: 13.5,
+                absorption: 4.5,
+                invulnerable: 7,
+                absorption_effect_amplifier: Some(1),
+                fire_ticks: 33,
+                shield_cooldown: 12,
+                item_cooldowns: vec![(10, 15)],
+                breath_air: 120,
+                breath_ticks_frozen: 9,
+            },
+            food: SavedFood {
+                food_level: 12,
+                saturation: 3.5,
+                exhaustion: 2.25,
+                tick_timer: 17,
+                last_food_level: 13,
+            },
+            experience: SavedExperience {
+                level: 17,
+                progress: 0.25,
+                total: 420,
+                xp_seed: Some(987_654),
+            },
+            effects_nbt: Some(effects_hex),
+            inventory: SavedInventory {
+                slots,
+                selected_slot: 2,
+                cursor: Some(saved_sword),
+            },
+        };
+        let json = serde_json::to_string(&save).unwrap();
+        let back: PlayerSave = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, save);
+        let meta_back = back.inventory.slots[15]
+            .clone()
+            .unwrap()
+            .to_meta()
+            .expect("ItemMeta relue");
+        assert_eq!(meta_back, meta, "ItemMeta complet préservé");
+        assert_eq!(
+            back.inventory.slots[15].clone().unwrap().to_stack().damage,
+            7
+        );
+
+        // Ancien/absent : `{}` retombe sur les défauts Vanilla.
+        let empty: PlayerSave = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.format, PLAYER_SAVE_FORMAT);
+        assert!(empty.dimension.is_none() && empty.position.is_none());
+        assert_eq!(empty.health.health, crate::entity::health::PLAYER_MAX_HEALTH);
+        assert_eq!(empty.health.breath_air, crate::entity::breath::MAX_AIR_SUPPLY);
+        assert_eq!(empty.food.food_level, crate::entity::hunger::MAX_FOOD);
+        assert_eq!(empty.food.saturation, crate::entity::hunger::START_SATURATION);
+        assert_eq!(empty.experience, SavedExperience::default());
+        assert!(empty.inventory.slots.is_empty());
+        assert!(empty.effects_nbt.is_none());
+
+        // Fichier disque + clé inconnue d'une version future conservée.
+        let root = tmp_root("player_json");
+        write_player_save(&root, &save).unwrap();
+        assert_eq!(load_player_save(&root), Some(save.clone()));
+        let path = player_save_path(&root);
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().insert(
+            "future_player_field".into(),
+            serde_json::Value::String("keep".into()),
+        );
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        write_player_save(&root, &save).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            after.get("future_player_field").and_then(|v| v.as_str()),
+            Some("keep")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `progress.json` : stats/advancements/livre, défauts sur `{}`, clés
+    /// inconnues préservées (y compris par advancement identifié par `id`), et
+    /// ancien `level.json` sans sidecar toujours lisible.
+    #[test]
+    fn saved_progress_roundtrip_and_legacy_level_json() {
+        let mut stats = SavedStatistics {
+            play_ticks: 4321,
+            deaths: 2,
+            jumps: 9,
+            mob_kills_by_kind: BTreeMap::from([("minecraft:zombie".to_string(), 4)]),
+            ..SavedStatistics::default()
+        };
+        stats.picked_items.insert(1, 7);
+        stats.crafted_items_pure.insert(42, 3);
+        let mut criteria = BTreeMap::new();
+        criteria.insert(
+            "crafting_table".to_string(),
+            "2026-01-02 03:04:05 +0000".to_string(),
+        );
+        let progress = ProgressSave {
+            format: PLAYER_SAVE_FORMAT,
+            advancements: vec![
+                SavedAdvancement {
+                    id: "minecraft:story/root".into(),
+                    done: true,
+                    criteria,
+                },
+                SavedAdvancement {
+                    id: "minecraft:adventure/root".into(),
+                    done: false,
+                    criteria: BTreeMap::new(),
+                },
+            ],
+            statistics: Some(stats),
+            recipe_book: Some(SavedRecipeBook {
+                known: vec![SavedRecipeRef {
+                    kind: "shaped".into(),
+                    index: 3,
+                    source: Some("stick.json".into()),
+                }],
+                open: vec![true, false, false, false, false, false],
+                tab: vec!["crafting_search".into()],
+                page: vec![1, 0, 0, 0, 0, 0],
+                filter: vec![true, false, false, false, false, false],
+                search: "stick".into(),
+                search_focused: true,
+                seeded: true,
+            }),
+        };
+        let json = serde_json::to_string(&progress).unwrap();
+        let back: ProgressSave = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, progress);
+
+        let empty: ProgressSave = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.format, PLAYER_SAVE_FORMAT);
+        assert!(empty.advancements.is_empty());
+        assert!(empty.statistics.is_none() && empty.recipe_book.is_none());
+
+        let root = tmp_root("progress_json");
+        write_progress_save(&root, &progress).unwrap();
+        assert_eq!(load_progress_save(&root), Some(progress.clone()));
+        let path = progress_save_path(&root);
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw.as_object_mut().unwrap().insert(
+            "future_progress_field".into(),
+            serde_json::Value::from(99),
+        );
+        raw["advancements"][0]
+            .as_object_mut()
+            .unwrap()
+            .insert("future_adv".into(), serde_json::Value::Bool(true));
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        write_progress_save(&root, &progress).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            after.get("future_progress_field").and_then(|v| v.as_i64()),
+            Some(99)
+        );
+        assert_eq!(
+            after["advancements"][0]
+                .get("future_adv")
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Ancien `level.json` minimal toujours lisible, sans sidecar.
+        let legacy: WorldSave =
+            serde_json::from_str(r#"{"name":"Legacy","seed":7,"game_mode":0}"#).unwrap();
+        assert_eq!(legacy.name, "Legacy");
+        assert_eq!(legacy.difficulty, 2);
+        assert_eq!(legacy.data_packs, vec!["vanilla".to_string()]);
+        let legacy_root = tmp_root("legacy_no_sidecar");
+        assert!(load_player_save(&legacy_root).is_none());
+        assert!(load_progress_save(&legacy_root).is_none());
+        let _ = std::fs::remove_dir_all(&legacy_root);
     }
 
 }

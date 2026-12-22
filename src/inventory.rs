@@ -1339,6 +1339,54 @@ impl Inventory {
             crate::minecraft_data::display_name(id)
         }
     }
+
+    // ── Persistance native (`player.json`) ──────────────────────────────────
+
+    /// Capture les 41 slots, leurs métadonnées (`ItemMeta`) et le slot
+    /// sélectionné dans la forme persistée. Le curseur d'une fenêtre ouverte
+    /// est ajouté par l'appelant (`App::save_world`).
+    pub fn to_saved(&self) -> crate::saves::SavedInventory {
+        let mut slots = Vec::with_capacity(INVENTORY_TOTAL);
+        for slot in 0..INVENTORY_TOTAL {
+            let stack = self.slots[slot];
+            if stack.is_empty() {
+                slots.push(None);
+            } else {
+                let meta = self.metas[slot].as_ref();
+                slots.push(Some(crate::saves::SavedVehicleStack::from_stack_with_meta(
+                    stack, meta, None,
+                )));
+            }
+        }
+        crate::saves::SavedInventory {
+            slots,
+            selected_slot: self.hotbar_selected.min(HOTBAR_SIZE - 1),
+            cursor: None,
+        }
+    }
+
+    /// Restaure slots, métadonnées et slot sélectionné depuis `player.json`
+    /// (part d'un inventaire vide).
+    pub fn restore_from_saved(&mut self, saved: &crate::saves::SavedInventory) {
+        *self = Self::default();
+        for (slot, entry) in saved.slots.iter().enumerate().take(INVENTORY_TOTAL) {
+            let Some(entry) = entry else { continue };
+            if entry.count == 0 {
+                continue;
+            }
+            let stack = entry.clone().to_stack();
+            if stack.is_empty() {
+                continue;
+            }
+            self.slots[slot] = stack;
+            if let Some(meta) = entry.to_meta() {
+                if !meta.is_empty() {
+                    self.set_meta(slot, Some(meta));
+                }
+            }
+        }
+        self.hotbar_selected = saved.selected_slot.min(HOTBAR_SIZE - 1);
+    }
 }
 
 /// `BlockTags.SWORD_EFFICIENT` 1.20.1 (`VanillaBlockTagsProvider` l.148 :

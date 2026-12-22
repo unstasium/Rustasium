@@ -3722,6 +3722,9 @@ impl App {
     /// du NBT importé. L'ender chest reste dans le NBT brut.
     pub fn apply_java_player(&mut self, player: &JavaPlayerState) {
         self.worlds.experience = player.experience();
+        // `Player.XpSeed` : absent du modèle `Experience` typé, conservé dans
+        // le champ `worlds.xp_seed` (et jamais réécrit à l'export Java).
+        self.worlds.xp_seed = player.raw.get("XpSeed").and_then(|tag| tag.as_i32());
         self.worlds.effects = player.active_effects();
         // Attributs d'effets importés (Health Boost / Résistance) : la vie
         // Java peut dépasser 20 avec Health Boost.
