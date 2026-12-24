@@ -444,6 +444,233 @@ impl App {
         state
     }
 
+    /// Position d'origine pour `findNearestMapStructure` d'une carte au trésor :
+    /// position du villageois ouvert (ou à défaut du joueur, puis de l'ancre).
+    fn merchant_offer_origin(&self) -> (i32, i32, i32) {
+        if let Some(index) = self.worlds.open_villager {
+            if let Some(mob) = self.mobs.get(index) {
+                let p = mob.position;
+                return (
+                    p.x.floor() as i32,
+                    p.y.floor() as i32,
+                    p.z.floor() as i32,
+                );
+            }
+        }
+        if let Some(player) = &self.player {
+            let p = player.position;
+            return (
+                p.x.floor() as i32,
+                p.y.floor() as i32,
+                p.z.floor() as i32,
+            );
+        }
+        if let Some(state) = self.villager_state() {
+            return (
+                state.anchor.x.floor() as i32,
+                state.anchor.y.floor() as i32,
+                state.anchor.z.floor() as i32,
+            );
+        }
+        (0, 0, 0)
+    }
+
+    /// `TreasureMapForEmeralds.getOffer` côté monde au moment de l'échange :
+    /// si l'offre `index` est une carte sans cible, recherche la structure la
+    /// plus proche (`world/map::create_treasure_map`) et fixe `map_id` + cible
+    /// sur l'offre (`TradeOffer::set_treasure_target`).
+    fn resolve_merchant_offer_treasure_target(&mut self, index: usize) {
+        let kind = self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .and_then(|m| m.offer(index))
+            .and_then(|offer| match offer.sell_tag {
+                crate::minecraft_data::TradeSellTag::TreasureMap {
+                    kind,
+                    map_id: None,
+                    ..
+                } => Some(kind),
+                _ => None,
+            });
+        let Some(kind) = kind else { return };
+        let origin = self.merchant_offer_origin();
+        let (seed, dimension) = match self.world.lock() {
+            Ok(world) => (world.generator.seed(), world.dimension),
+            Err(_) => return,
+        };
+        let Some(target) =
+            crate::world::map::create_treasure_map(kind, origin, seed, dimension)
+        else {
+            return;
+        };
+        if let Some(c) = &mut self.container {
+            if let Some(m) = &mut c.merchant {
+                if let Some(offer) = m.villager.offers.get_mut(index) {
+                    offer.set_treasure_target(target.map_id, target.x, target.z);
+                }
+            }
+        }
+    }
+
+    /// Shift-clic sur le résultat du marchand en conservant le NBT de l'offre
+    /// (`sell_meta`) : `Inventory.addStack` + `MerchantMenu.notifyTrade`.
+    fn quick_move_merchant_result_with_meta(&mut self) -> bool {
+        let Some(index) = self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .map(|m| m.selected)
+        else {
+            return false;
+        };
+        let Some(out) = self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .and_then(|m| m.result())
+        else {
+            return false;
+        };
+        self.resolve_merchant_offer_treasure_target(index);
+        let meta = self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .and_then(|m| m.offer(index))
+            .and_then(|offer| offer.sell_meta());
+        let mut probe = self.inventory.clone();
+        if !probe
+            .add_stack_with_meta_remainder(out, meta.clone())
+            .is_empty()
+        {
+            return false;
+        }
+        let sold = {
+            let Some(c) = &mut self.container else {
+                return false;
+            };
+            let Some(m) = c.merchant.as_mut() else {
+                return false;
+            };
+            match m.take_result() {
+                Some(sold) => sold,
+                None => return false,
+            }
+        };
+        let _ = sold;
+        self.inventory = probe;
+        true
+    }
+
+    /// Touche 1-9 sur le résultat du marchand : déplace le résultat vers la
+    /// hotbar en conservant son `ItemMeta`.
+    fn swap_merchant_result_to_hotbar(&mut self, hotbar: usize) -> bool {
+        if hotbar >= self.inventory.slots.len() {
+            return false;
+        }
+        if !self.inventory.slots[hotbar].is_empty() {
+            return false;
+        }
+        if self
+            .container
+            .as_ref()
+            .is_some_and(|c| !c.cursor.is_empty() || c.merchant.is_none())
+        {
+            return false;
+        }
+        let Some(index) = self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .map(|m| m.selected)
+        else {
+            return false;
+        };
+        if self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .and_then(|m| m.result())
+            .is_none()
+        {
+            return false;
+        }
+        self.resolve_merchant_offer_treasure_target(index);
+        let meta = self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .and_then(|m| m.offer(index))
+            .and_then(|offer| offer.sell_meta());
+        let sold = {
+            let Some(c) = &mut self.container else {
+                return false;
+            };
+            let Some(m) = c.merchant.as_mut() else {
+                return false;
+            };
+            match m.take_result() {
+                Some(sold) => sold,
+                None => return false,
+            }
+        };
+        self.inventory.slots[hotbar] = sold;
+        self.inventory.set_meta(hotbar, meta);
+        true
+    }
+
+    /// Applique le NBT de l'offre échangée (`sell_meta`) à la pile vendue
+    /// (curseur, inventaire en shift-clic ou hotbar), après résolution de la
+    /// cible de carte au trésor si nécessaire.
+    fn apply_merchant_trade_meta(&mut self, before: &ContainerAdvancementSnapshot) {
+        let traded_index = {
+            let Some(c) = &self.container else { return };
+            let Some(m) = &c.merchant else { return };
+            m.villager
+                .uses
+                .iter()
+                .enumerate()
+                .find(|(i, uses)| {
+                    **uses > before.merchant_uses.get(*i).copied().unwrap_or(0)
+                })
+                .map(|(i, _)| i)
+        };
+        let Some(index) = traded_index else { return };
+        self.resolve_merchant_offer_treasure_target(index);
+        let Some((sell, Some(meta))) = self
+            .container
+            .as_ref()
+            .and_then(|c| c.merchant.as_ref())
+            .and_then(|m| m.offer(index))
+            .map(|offer| (offer.sell, offer.sell_meta()))
+        else {
+            return;
+        };
+        if sell.is_empty() {
+            return;
+        }
+        let Some(c) = &mut self.container else { return };
+        if !c.cursor.is_empty() && c.cursor.same_kind(sell) && c.cursor_meta.is_none() {
+            c.cursor_meta = Some(meta);
+            return;
+        }
+        for i in 0..self.inventory.slots.len().min(before.inventory.len()) {
+            let current = self.inventory.slots[i];
+            if current.is_empty()
+                || !current.same_kind(sell)
+                || self.inventory.meta(i).is_some()
+            {
+                continue;
+            }
+            let previous = before.inventory[i];
+            if previous.is_empty() || current.count > previous.count {
+                self.inventory.set_meta(i, Some(meta));
+                return;
+            }
+        }
+    }
+
     /// Bibliothèques valides autour d'une table (`EnchantmentTableBlock` :
     /// anneau extérieur à `|dx| ≤ 2, |dz| ≤ 2`, sur deux hauteurs,
     /// `#enchantment_power_provider` et bloqueur d'air
@@ -4722,6 +4949,21 @@ impl App {
                 .container
                 .as_mut()
                 .is_some_and(|c| c.note_click(slot, right));
+            if shift
+                && slot == SlotRef::VillagerResult
+                && self
+                    .container
+                    .as_ref()
+                    .is_some_and(|c| c.cursor.is_empty() && c.merchant.is_some())
+            {
+                if let Some(c) = &mut self.container {
+                    let _ = c.take_skip_release();
+                    c.quick_craft_cancel();
+                }
+                let _ = self.quick_move_merchant_result_with_meta();
+                self.finish_container_action(before_level, &before, Some(slot));
+                return;
+            }
             let deferred = {
                 let Some(c) = &mut self.container else { return };
                 // Un nouvel appui invalide toujours le `skipNextRelease` d'un
@@ -4793,6 +5035,9 @@ impl App {
         }
         // Fonte : expérience accumulée versée à la prise du résultat.
         self.drain_container_xp();
+        // NBT de l'offre du marchand (enchantements, potion, carte au trésor)
+        // appliqué à la pile vendue.
+        self.apply_merchant_trade_meta(before);
         // Sons des stations (sélection de recette/motif, retrait du résultat,
         // utilisation de la table d'enchantement).
         self.play_container_action_sounds(before, slot);
@@ -5427,6 +5672,13 @@ impl App {
         };
         let before_level = self.worlds.experience.level;
         let before = self.container_advancement_snapshot();
+        if !offhand
+            && slot == SlotRef::VillagerResult
+            && self.swap_merchant_result_to_hotbar(hotbar)
+        {
+            self.finish_container_action(before_level, &before, Some(slot));
+            return;
+        }
         let Some(c) = &mut self.container else { return };
         if offhand {
             c.swap_with_offhand(slot, &mut self.inventory);
@@ -5836,6 +6088,13 @@ mod tests {
     use crate::world::chunk::{
         BLOCK_DIRT, BLOCK_FURNACE, BLOCK_IRON_ORE, BLOCK_OAK_PLANKS, BLOCK_STONE,
     };
+
+    fn stack_of(name: &str, count: u8) -> ItemStack {
+        ItemStack::new_item(
+            crate::minecraft_data::item_id_u16(name).expect("item Vanilla"),
+            count,
+        )
+    }
 
     fn test_app() -> App {
         let mut app = App::new();
@@ -10829,5 +11088,199 @@ mod tests {
             "construct_beacon niveau 4"
         );
         block_entity::forget(bpos);
+    }
+
+    /// Échange marchand bout-en-bout : le NBT de l'offre (`sell_meta`) est
+    /// appliqué au résultat (curseur, shift-clic, fermeture), et les
+    /// enchantements / potions sont visibles dans le `ItemMeta`.
+    #[test]
+    fn villager_trade_met_meta_enchantement_et_potion() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        for s in app.inventory.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        let book_offer = crate::minecraft_data::TradeOffer::new(
+            stack_of("emerald", 1),
+            None,
+            stack_of("enchanted_book", 1),
+            12,
+            5,
+            0.2,
+        )
+        .with_enchanted_book("mending", 1);
+        let mut state = crate::entity::villager::VillagerState::new(
+            crate::minecraft_data::Profession::Librarian,
+            0x1234,
+        );
+        state.offers = vec![book_offer];
+        state.uses = vec![0];
+        state.offer_raw = vec![None];
+        app.inventory.slots[9] = ItemStack {
+            count: 64,
+            ..stack_of("emerald", 1)
+        };
+        app.open_villager(state);
+        {
+            let c = app.container.as_mut().unwrap();
+            assert!(c.select_merchant_offer(0, &mut app.inventory));
+            let (x, y) = slot_center(&mut app, SlotRef::VillagerResult);
+            app.on_container_click_full(x, y, false, false);
+        }
+        {
+            let c = app.container.as_ref().unwrap();
+            assert_eq!(c.cursor, stack_of("enchanted_book", 1));
+            let meta = c.cursor_meta.as_ref().expect("ItemMeta du livre sur le curseur");
+            assert_eq!(meta.enchantments.len(), 1);
+            assert_eq!(meta.enchantments[0].id, "mending");
+            assert_eq!(meta.enchantments[0].level, 1);
+            assert_eq!(c.merchant.as_ref().unwrap().remaining_uses(0), 11);
+        }
+        // Fermeture : le curseur retourne dans l'inventaire avec son NBT.
+        app.close_container();
+        let found = app
+            .inventory
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.same_kind(stack_of("enchanted_book", 1)))
+            .and_then(|(i, _)| app.inventory.meta(i).cloned())
+            .expect("livre enchanté dans l'inventaire");
+        assert_eq!(found.enchantments[0].id, "mending");
+
+        // Shift-clic sur une flèche teintée : pile + potion dans l'inventaire.
+        for s in app.inventory.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        let arrow_offer = crate::minecraft_data::TradeOffer::new(
+            stack_of("emerald", 2),
+            Some(stack_of("arrow", 5)),
+            stack_of("tipped_arrow", 5),
+            12,
+            30,
+            0.05,
+        )
+        .with_tipped_arrow("poison");
+        let mut state = crate::entity::villager::VillagerState::new(
+            crate::minecraft_data::Profession::Fletcher,
+            0x5678,
+        );
+        state.offers = vec![arrow_offer];
+        state.uses = vec![0];
+        state.offer_raw = vec![None];
+        app.inventory.slots[9] = ItemStack {
+            count: 64,
+            ..stack_of("emerald", 1)
+        };
+        app.inventory.slots[10] = stack_of("arrow", 64);
+        app.open_villager(state);
+        {
+            let c = app.container.as_mut().unwrap();
+            assert!(c.select_merchant_offer(0, &mut app.inventory));
+            let (x, y) = slot_center(&mut app, SlotRef::VillagerResult);
+            app.on_container_click_full(x, y, false, true);
+        }
+        assert_eq!(
+            app.container
+                .as_ref()
+                .unwrap()
+                .merchant
+                .as_ref()
+                .unwrap()
+                .remaining_uses(0),
+            11
+        );
+        let (slot, meta) = app
+            .inventory
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.same_kind(stack_of("tipped_arrow", 1)))
+            .and_then(|(i, _)| app.inventory.meta(i).cloned().map(|m| (i, m)))
+            .expect("flèches teintées dans l'inventaire");
+        assert_eq!(app.inventory.slots[slot].count, 5);
+        assert_eq!(meta.potion.as_deref(), Some("poison"));
+    }
+
+    /// Carte au trésor : la cible/structure et le `map_id` sont résolus au
+    /// moment de l'échange (`app/containers.rs` → `world/map.rs`), la carte
+    /// vendue porte `map_id` + décoration, et `MapItemSavedData` est créée.
+    #[test]
+    fn villager_trade_carte_au_tresor_resout_la_cible() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        app.world = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::world::world::World::with_seed(42),
+        ));
+        app.player = Some(PlayerPhysics::new(cgmath::Point3::new(
+            8.5, 70.0, 8.5,
+        )));
+        for s in app.inventory.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        let map_offer = crate::minecraft_data::trades_for(
+            crate::minecraft_data::Profession::Cartographer,
+            2,
+            0x4242,
+        )
+        .into_iter()
+        .find(|o| {
+            matches!(
+                o.sell_tag,
+                crate::minecraft_data::TradeSellTag::TreasureMap {
+                    kind: crate::minecraft_data::TreasureMapKind::OceanExplorer,
+                    ..
+                }
+            )
+        })
+        .expect("offre carte au trésor du cartographe niveau 2");
+        let mut state = crate::entity::villager::VillagerState::new(
+            crate::minecraft_data::Profession::Cartographer,
+            0x4242,
+        );
+        state.offers = vec![map_offer];
+        state.uses = vec![0];
+        state.offer_raw = vec![None];
+        app.inventory.slots[9] = ItemStack {
+            count: 64,
+            ..stack_of("emerald", 1)
+        };
+        app.inventory.slots[10] = stack_of("compass", 1);
+        app.open_villager(state);
+        {
+            let c = app.container.as_mut().unwrap();
+            assert!(c.select_merchant_offer(0, &mut app.inventory));
+            let (x, y) = slot_center(&mut app, SlotRef::VillagerResult);
+            app.on_container_click_full(x, y, false, false);
+        }
+        let c = app.container.as_ref().unwrap();
+        assert_eq!(c.cursor, stack_of("filled_map", 1));
+        let meta = c.cursor_meta.as_ref().expect("ItemMeta carte");
+        let map_id = meta.map_id.expect("map_id posé à l'échange");
+        assert!(meta.custom_name.is_some());
+        let offer = c.merchant.as_ref().unwrap().offer(0).unwrap();
+        let crate::minecraft_data::TradeSellTag::TreasureMap {
+            target_x: Some(tx),
+            target_z: Some(tz),
+            ..
+        } = offer.sell_tag
+        else {
+            panic!("cible de carte fixée sur l'offre");
+        };
+        let data = crate::world::map::map_data(map_id).expect("MapItemSavedData");
+        assert_eq!(data.scale, 2);
+        assert!(data.tracking_position);
+        assert!(data.unlimited_tracking);
+        let decoration = data.decorations.get("+").expect("décoration cible +");
+        assert_eq!(
+            decoration.kind,
+            crate::world::map::MapDecorationType::Monument
+        );
+        // La décoration est projetée depuis la cible BlockPos (x/z).
+        let scale = 1i32 << data.scale;
+        let expected_x = (((tx - data.center_x) as f32 / scale as f32 * 2.0 + 0.5) as i32) as i8;
+        let expected_y = (((tz - data.center_z) as f32 / scale as f32 * 2.0 + 0.5) as i32) as i8;
+        assert_eq!((decoration.x, decoration.y), (expected_x, expected_y));
+        assert!(tx != 0 || tz != 0, "structure réelle trouvée pour la graine 42");
     }
 }

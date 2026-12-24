@@ -316,6 +316,10 @@ impl App {
         let mut wololo_targets: Vec<usize> = Vec::new();
         // Particules différées (sorts, sorcière, rugissement du Ravager).
         let mut mob_particles: Vec<crate::entity::mob::MobParticle> = Vec::new();
+        // Villageois : particules `HAPPY_VILLAGER` (événement 14 / levelEvent
+        // 1505) et feux d'artifice de célébration de raid.
+        let mut villager_particles: Vec<crate::entity::villager::VillagerParticle> = Vec::new();
+        let mut villager_fireworks: Vec<crate::entity::villager::VillagerFirework> = Vec::new();
         // Blocs de poudreuse détruits par un mob en feu
         // (`PowderSnowBlock.entityInside`, `mobGriefing`) : positions pour le
         // son de casse et les particules hors verrou.
@@ -335,6 +339,16 @@ impl App {
             }
         }
         if let Ok(mut world) = self.world.lock() {
+            // `BellBlockEntity.updateEntities` : HEARD_BELL_TIME (cloche en
+            // train de sonner, ≤ 32 blocs, 1 fois / 60 ticks).
+            crate::entity::villager::hear_bells(&mut mobs, &world);
+            // `NearestItemSensor` des villageois (`WANTED_ITEMS` /
+            // `requestedItems`, 32 blocs, ligne de vue).
+            crate::entity::villager::assign_villager_wanted_items(
+                &mut mobs,
+                &self.items,
+                &world,
+            );
             // `VillagerHostilesSensor` : monstres visibles dans le rayon
             // d'alerte (`NEAREST_HOSTILE`) avant les ticks.
             crate::entity::villager::assign_hostiles(&mut mobs, &world);
@@ -644,6 +658,10 @@ impl App {
                     ));
                 }
                 mob_particles.extend(mob.take_pending_particles());
+                if let Some(state) = mob.villager.as_mut() {
+                    villager_particles.extend(state.take_pending_particles());
+                    villager_fireworks.extend(state.take_pending_fireworks());
+                }
                 if let Some(sheep) = mob.take_pending_wololo_target() {
                     wololo_targets.push(sheep);
                 }
@@ -851,6 +869,18 @@ impl App {
             // `alertOthers`, `ResetUniversalAngerTargetGoal`) : appliquées
             // après la boucle (le tick d'un mob ne voit pas les autres).
             crate::entity::ai::apply_target_alerts(&mut mobs);
+            // `TradeWithVillager` / `YieldJobSite` : passe inter-villageois
+            // (le tick d'un mob ne voit pas les autres, même limite que les
+            // alertes ci-dessus).
+            {
+                let mut social_rng = self.rng;
+                crate::entity::villager::villager_social_tick(
+                    &mut mobs,
+                    &world,
+                    &mut social_rng,
+                );
+                self.rng = social_rng;
+            }
             // Mémoire du propriétaire (`OwnerHurtByTargetGoal`) : le dernier
             // mob ayant blessé le joueur ce tick est mémorisé sur les animaux
             // apprivoisés (le joueur n'a pas d'`AiState`).
@@ -881,6 +911,28 @@ impl App {
         // Positions des passagers après le déplacement des véhicules.
         Mob::sync_mob_riders(&mut mobs);
         self.mobs = mobs;
+        // Feux d'artifice de `CelebrateVillagersSurvivedRaid` (1/200) :
+        // `FireworkRocketEntity` construit depuis le tag `Fireworks` tiré.
+        if !villager_fireworks.is_empty() {
+            let mut fw_rng = self.rng;
+            for fw in villager_fireworks {
+                let projectile = projectile::Projectile::firework_placed(
+                    fw.position,
+                    fw.position,
+                    Some(fw.fireworks),
+                    &mut fw_rng,
+                );
+                projectile::spawn_projectile(projectile);
+            }
+            self.rng = fw_rng;
+        }
+        // `Mob.aiStep` → `InventoryCarrier.pickUpItem` pour les villageois
+        // (`WANTED_ITEMS` / `requestedItems`, `mobGriefing` requis).
+        crate::entity::villager::villager_pickup_items(
+            &mut self.mobs,
+            &mut self.items,
+            mob_griefing,
+        );
         // `PiglinAi.broadcastAngerTarget` / `StartHuntingHoglin` : la chasse
         // lancée par un piglin est propagée aux adultes proches (le tick d'un
         // mob ne voit pas les autres).
@@ -1042,6 +1094,17 @@ impl App {
                             p.position,
                             Vector3::new(0.0, 0.0, 0.0),
                             0x80_00_80,
+                        );
+                    }
+                }
+            }
+            for p in villager_particles {
+                match p.kind {
+                    crate::entity::villager::VillagerParticleKind::HappyVillager => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::HappyVillager,
+                            p.position,
+                            p.velocity,
                         );
                     }
                 }
@@ -11454,6 +11517,103 @@ mod tests {
         assert!(
             shulkers.iter().any(|m| (m.position - clone_pos).magnitude() < 1e-4),
             "clone à l'ancienne position"
+        );
+    }
+
+    /// Passe de ramassage villageoise et `TradeWithVillager` dans le tick de
+    /// l'app (`update_mobs`) : l'item voulu entre dans l'inventaire du
+    /// villageois et deux villageois proches partagent la nourriture/potins.
+    #[test]
+    fn villageois_ramassage_et_trade_with_villager_dans_update_mobs() {
+        use crate::minecraft_data::Profession;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        app.mobs.clear();
+        app.items.clear();
+        app.game_rules.set("doMobSpawning", 0);
+        app.game_rules.set("mobGriefing", 1);
+        app.mob_spawning_purged = true;
+        app.mob_spawn_cooldown = i32::MAX;
+        app.world_time = 500;
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x7777u32;
+        let mut villager = villager::spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(p.x, p.y, p.z),
+            &mut rng,
+        );
+        {
+            let state = villager.villager.as_mut().unwrap();
+            state.schedule = crate::entity::villager::VillagerSchedule::Idle;
+            state.day_time = 500;
+            state.game_time = 1_200;
+            state.wander_pause = 10_000;
+        }
+        let bread = crate::minecraft_data::item_id_u16("bread").unwrap();
+        let mut item = crate::entity::ItemEntity::spawn_item(bread, bread, 3, 8, 64, 8, &mut rng);
+        item.position = villager.position;
+        item.velocity = Vector3::new(0.0, 0.0, 0.0);
+        item.pickup_delay = 0;
+        app.items.push(item);
+        app.mobs.push(villager);
+        app.update_mobs();
+        assert!(
+            app.items.is_empty(),
+            "item voulu ramassé par la passe de l'app"
+        );
+        assert_eq!(
+            app.mobs[0]
+                .villager
+                .as_ref()
+                .unwrap()
+                .count_item("bread"),
+            3
+        );
+
+        // Deux villageois à ≤ 2 blocs : `TradeWithVillager` partage la moitié
+        // du pain en excès et les potins.
+        let mut a = villager::spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(p.x, p.y, p.z),
+            &mut rng,
+        );
+        let mut b = villager::spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(p.x + 1.0, p.y, p.z),
+            &mut rng,
+        );
+        for m in [&mut a, &mut b] {
+            let state = m.villager.as_mut().unwrap();
+            state.schedule = crate::entity::villager::VillagerSchedule::Idle;
+            state.activity = crate::entity::villager::VillagerActivity::Idle;
+            state.day_time = 500;
+            state.game_time = 1_200;
+            state.wander_pause = 10_000;
+            state.target = None;
+            state.move_goal = crate::entity::villager::VillagerMoveGoal::None;
+        }
+        a.villager.as_mut().unwrap().inventory[0] = ItemStack::new_item(bread, 64);
+        b.villager.as_mut().unwrap().gossips.add(
+            villager::LOCAL_PLAYER_UUID,
+            villager::GossipType::MinorPositive,
+            10,
+        );
+        app.mobs = vec![a, b];
+        app.update_mobs();
+        let a_state = app.mobs[0].villager.as_ref().unwrap();
+        assert_eq!(a_state.count_item("bread"), 32, "moitié partagée");
+        assert!(a_state
+            .pending_drops
+            .iter()
+            .any(|s| crate::container::furnace::stack_name(*s) == Some("bread")
+                && s.count == 32));
+        assert_eq!(
+            a_state.current_player_reputation(),
+            5,
+            "potins transférés par TradeWithVillager"
         );
     }
 }

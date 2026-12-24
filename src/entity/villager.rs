@@ -28,30 +28,53 @@
 //
 // `Villager.registerBrainGoals` installe `Schedule.VILLAGER_DEFAULT` et les
 // packages de `VillagerGoalPackages` (core/work/meet/rest/idle/panic/pre-raid/
-// raid) dans un `Brain`. Le moteur n'a pas de `Brain` : les mêmes buts sont
-// automatisés dans `run_brain`, avec les **mêmes horaires, portées, vitesses
-// et intervalles** que Java. Priorités effectives par tick :
+// raid/hide) dans un `Brain`. Le moteur n'a pas de `Brain` : les mêmes buts
+// sont automatisés dans `run_brain` (et, pour les comportements qui voient
+// les autres mobs, dans une passe inter-villageois appelée par
+// `app::mobs::update_mobs`), avec les **mêmes horaires, portées, vitesses et
+// intervalles** que Java. Priorités effectives par tick :
 //   1. **panique** : `HURT_BY` (100 ticks) ou `NEAREST_HOSTILE`
 //      (`VillagerHostilesSensor`) → fuite à 0.75× la vitesse de base, cible à
 //      l'opposé de la menace ≤ 6 blocs (`SetWalkTargetAwayFrom`), sinon
 //      errance bornée 2×2 (`VillageBoundRandomStroll(f, 2, 2)`) ;
 //   2. **commerce** : `LookAndFollowTradingPlayerSink` — joueur qui a le menu
 //      ouvert à ≤ 4 blocs → suit (vitesse 0.5, arrêt à 2) et le regarde ;
-//   3. **POI / profession** : `ValidateNearbyPoi` (16 blocs),
+//   3. **raid** (`SetRaidStatus` : activités `PRE_RAID`/`RAID` /
+//      `VillagerActivity::PreRaid`/`Raid`) : `RingBell` 5 % à ≤ 3 blocs,
+//      marche vers la cloche 0.75, `MoveToSkySeeingSpot`/errance 0.55,
+//      `LocateHidingPlace(24, 0.7, 1)`, `CelebrateVillagersSurvivedRaid`
+//      (son `entity.villager.celebrate` 1/100, feu d'artifice 1/200 aux yeux
+//      du villageois si ciel visible) ;
+//   4. **HIDE** (`ReactToBell` + `SetHiddenState(15, 3)` +
+//      `LocateHidingPlace(32, 0.625, 2)`) : `HEARD_BELL_TIME` sans raid →
+//      activité `Hide`, lit à ≤ 32 blocs, compteur d'incrément à ≤ 3 blocs,
+//      sortie à `heard + 300 <= now` ou après 300 ticks ;
+//   5. **social** : cible `Socialize` posée par `villager_social_tick`
+//      (`TradeWithVillager`/`InteractWith`, arrêt à 2) ;
+//   6. **item voulu** (`GoToWantedItem`) : `NEAREST_VISIBLE_WANTED_ITEM` à
+//      ≤ 4 blocs et aucune cible → regarde et marche à 0.5 ;
+//   7. **POI / profession** : `ValidateNearbyPoi` (16 blocs),
 //      `ResetProfession` (sans établi, XP 0, niveau 1), `AcquirePoi` (48 blocs,
 //      délais 20 + nextInt(20) ; `POTENTIAL_JOB_SITE` pour `Profession::None`),
 //      `GoToPotentialJobSite` (Idle/Work/Play), `AssignProfessionFromJobSite`
 //      (≤ 2 blocs ou `AssignProfessionWhenSpawned`), `SecondaryPoiSensor`
-//      (40 ticks, farmland 9×5×9). `YieldJobSite` et `TradeWithVillager` sont
-//      des helpers purs (le tick d'un mob ne voit pas les autres) ;
-//   4. **activité** : raid (`PRE_RAID`/`RAID` : `RingBell` 5 % à ≤ 3 blocs,
-//      marche vers la cloche 0.75, `MoveToSkySeeingSpot`/errance 0.55,
-//      `LocateHidingPlace(24, 0.7, 1)`, célébration 1/100
-//      `entity.villager.celebrate`), sinon emploi du temps
-//      (`Schedule.getActivityAt(dayTime % 24000)`) : REST 12000..10, IDLE
-//      10..2000, WORK 2000..9000, MEET 9000..11000, IDLE 11000..12000
-//      (bébés : PLAY 3000..6000 et 10000..12000) ; WORK sans établi et MEET
-//      sans cloche retombent sur IDLE.
+//      (40 ticks, farmland 9×5×9) ;
+//   8. **emploi du temps** (`Schedule.getActivityAt(dayTime % 24000)`) :
+//      REST 12000..10, IDLE 10..2000, WORK 2000..9000, MEET 9000..11000,
+//      IDLE 11000..12000 (bébés : PLAY 3000..6000 et 10000..12000) ; WORK sans
+//      établi et MEET sans cloche retombent sur IDLE.
+//
+// Passe inter-mobs (`villager_social_tick`, appelée par `app::mobs` chaque
+// tick car `Mob::tick_ctx` ne passe pas les autres mobs) :
+//   - `YieldJobSite.create(0.5F)` : `yield_potential_job_site_to` cède un
+//     `POTENTIAL_JOB_SITE` au villageois du bon métier à ≤ 16 blocs ;
+//   - `TradeWithVillager` (packages MEET/IDLE) : approche mutuelle 0.5
+//     (`Socialize`, portée 8, arrêt 2), puis `trade_with_villager` (potins,
+//     moitié de nourriture en excès, blé > 32 pour un fermier, objets
+//     demandés par l'autre métier).
+//   - `NearestItemSensor` (`assign_villager_wanted_items`) et
+//     `InventoryCarrier.pickUpItem` (`villager_pickup_items`, AABB gonflée
+//     (1, 0, 1), `mobGriefing` requis) tournent aussi dans `app::mobs`.
 //
 // Package WORK : `WorkAtPoi` (contrôle 300 ticks / 50 % à ≤ 1.73 blocs,
 // `LAST_WORKED_AT_POI`, `workSound`, `shouldRestock` : 2 restocks/jour,
@@ -64,8 +87,9 @@
 // `item.crop.plant`, durée 200 ticks, cooldowns 40/20) ; `UseBonemeal`
 // (tous les 10 ticks, cooldown de session 160, cible non mûre 3×3×3,
 // `growCrops` +2..=5 / betterave ÷3 / fleur de torche 1, consommation,
-// `item.bone_meal.use`, cycle 40, durée 80). `StrollAroundPoi` (0.4, 8×6,
-// 180 ticks) et `StrollToPoi` (0.4, 80 ticks) animent l'établi et la cloche.
+// `item.bone_meal.use`, `levelEvent 1505` → particules `HAPPY_VILLAGER`,
+// cycle 40, durée 80). `StrollAroundPoi` (0.4, 8×6, 180 ticks) et
+// `StrollToPoi` (0.4, 80 ticks) animent l'établi et la cloche.
 // `ShowTradesToPlayer` (item en main du joueur correspondant à `buy`/`buy2`
 // d'une offre non épuisée, résultats en main, cycle 40 ticks, lookTime 900/40)
 // et `GiveGiftToHero` (héros visible ≤ 16 blocs, `timeUntilNextGift`,
@@ -78,23 +102,36 @@
 //
 // ## Écarts documentés
 //
-//   - pas de `Brain` : `RunOne` pondéré remplacé par un ordre fixe (récolte
-//     puis poudre d'os) ; pas de `VillageManager`/sections ni de capteur
-//     `GolemSensor` (golem géré par `app::mobs`) ;
+//   - pas de `Brain` : `RunOne` pondéré reste approximé par l'ordre fixe
+//     récolte puis poudre d'os (les poids 2/4 du fermier, 5/7 des autres et
+//     les strolling `RunOne` ne sont pas tirés au sort) ; `SocializeAtBell`,
+//     `PlayTagWithOtherKids`, `VillagerMakeLove`/`InteractWith` bébés et
+//     `StrollToPoiList` (SECONDARY_JOB_SITE) ne sont pas portés ; pas de
+//     `VillageManager`/sections ni de capteur `GolemSensor` (golem géré par
+//     `app::mobs`) ;
+//   - `TradeWithVillager`/`YieldJobSite` sont appelés par la passe
+//     `villager_social_tick` d'`app::mobs` (le tick d'un mob ne voit pas les
+//     autres) et non dans `run_brain` monomob ; `yield_potential_job_site_to`
+//     approxime `canReachPos` par la présence du POI ; `app::mobs` conserve
+//     en plus `share_villager_gossip` échantillonné à 1 Hz ;
 //   - `AcquirePoi` : `PoiManager` ne distingue pas les types de POI par
-//     profession (`JobSite` générique), la joignabilité (`canReachPos`) de
-//     `YieldJobSite` est approchée par la présence du POI, et
-//     `JitteredLinearRetry` par position est réduit au délai global
-//     20 + nextInt(20) ;
-//   - `TradeWithVillager` (partage nourriture/objets entre villageois) et
-//     `YieldJobSite` sont des helpers testés mais ne sont pas appelés dans
-//     `run_brain` (un tick ne voit pas les autres mobs) ; l'app conserve
-//     `App::share_villager_gossip` pour les potins ;
-//   - `HIDE`/`ReactToBell` (mémoire `HEARD_BELL_TIME`), `SetHiddenState` et
-//     le feu d'artifice 1/200 de `CelebrateVillagersSurvivedRaid` ne sont pas
-//     portés ; `LocateHidingPlace` approxime `PoiManager.getRandom` par un
-//     tirage parmi les POI `Home` à ≤ 24 blocs et `MoveToSkySeeingSpot` par
-//     la hauteur de colonne (`World::get_height`) ;
+//     profession (`JobSite` générique), la joignabilité est approchée par la
+//     présence du POI, et `JitteredLinearRetry` par position est réduit au
+//     délai global 20 + nextInt(20) ;
+//   - `HIDE` : `HEARD_BELL_TIME` est posé par `hear_bells` quand une cloche
+//     est `shaking && ticks <= 1` (au lieu de l'événement de bloc
+//     `triggerEvent(1)`), avec le throttle 60 ticks de `lastRingTimestamp` ;
+//     `LocateHidingPlace` approxime `PoiManager.getRandom` par un tirage
+//     parmi les POI `Home` à ≤ 24/32 blocs ;
+//     `MoveToSkySeeingSpot.hasNoBlocksAbove` est approché par
+//     `World::get_height` ; le ciblage joueur-villageois `SortByNearestAndDistance`/
+//     `InteractWith` exact (RunOne IDLE) est remplacé par une paire la plus
+//     proche à ≤ 8 blocs ;
+//   - `CelebrateVillagersSurvivedRaid` : le feu d'artifice 1/200 est publié
+//     dans `pending_fireworks` puis créé côté `app::mobs` via
+//     `Projectile::firework_placed` (propriétaire `Player` faute de variante
+//     mob ; durée de vie `Flight` identique) ; le déclenchement du son n'est
+//     pas conditionné à `hasNoBlocksAbove` (seul le feu d'artifice l'est) ;
 //   - `sync_app_context` (appel unique dans `app::mobs`) fournit l'effet
 //     Héros du Village, l'item en main du joueur et l'état de raid ; sans
 //     cette synchronisation ces comportements restent inertes ;
@@ -102,13 +139,18 @@
 //     `item.bone_meal.use`) passent par `Mob.pending_mob_sounds` (position du
 //     villageois) et les objets jetés/lâchés par la file générique
 //     `AiState::pending_barter_drops` (drainée par l'app, sans vélocité de
-//     lancer) ; les villageois ne ramassent pas les `ItemEntity` du monde
-//     (`WANTED_ITEMS`/`pick_up_item` sont fournis sans passe d'app) ;
-//   - particules d'événements d'entité (`HAPPY_VILLAGER` 14, `levelEvent`
-//     1505) non émises ; `Inventory` est relu du NBT Java mais
-//     `world/java_entity.rs` (hors périmètre) ne le réécrit pas à l'export ;
-//   - `VillagerActivity` n'a pas de variantes `PRE_RAID`/`RAID` (mappées sur
-//     `Wander`, l'état de raid vit dans `VillagerState::raid`).
+//     lancer) ; le ramassage `WANTED_ITEMS`/`requestedItems` est porté par
+//     `villager_pickup_items` (`pick_up_item`) mais l'inventaire villageois
+//     (`Vec<ItemStack>`) ne conserve pas les métadonnées NBT d'un
+//     `ItemEntity` ramassé ; les particules `HAPPY_VILLAGER` (`event 14` :
+//     commerce, promotion de métier, acquisition HOME/MEETING) et
+//     `levelEvent 1505` sont émises via `VillagerState::pending_particles`
+//     (drainées par `app::mobs`), l'événement 42 (`SPLASH` du raid) et les
+//     événements 12/13 (`HEART`/`ANGRY_VILLAGER`) restent non portés ;
+//     `Inventory` est relu du NBT Java mais `world/java_entity.rs` (hors
+//     périmètre) ne le réécrit pas à l'export ;
+//   - `VillagerActivity` porte maintenant `PreRaid`/`Raid`/`Hide` (sérialisés
+//     dans `saves.rs`), le reste de l'activité courante reste diagnostique.
 //
 // La réputation suit `GossipContainer` (potins par UUID de joueur, décroissance
 // quotidienne, partage entre villageois et remise de prix). La conversion
@@ -919,6 +961,45 @@ pub const RAID_STATUS_UPDATE_MOD: u32 = 20;
 /// `RingBell.BELL_RING_CHANCE` = 0.95 et `RING_BELL_FROM_DISTANCE = 3`.
 pub const RING_BELL_DISTANCE: i32 = 3;
 pub const RING_BELL_CHANCE: f32 = 0.95;
+/// `BellBlockEntity.HEAR_BELL_RADIUS` / `updateEntities` : 32 blocs, et
+/// intervalle minimal `lastRingTimestamp + 60`.
+pub const BELL_HEAR_RADIUS: f64 = 32.0;
+pub const BELL_RING_COOLDOWN_TICKS: i64 = 60;
+/// `SetHiddenState.create(15, 3)` : `HIDE_TIMEOUT = 300` ticks, durée max
+/// `15 × 20 = 300` ticks, distance d'incrément 3 blocs.
+pub const HIDE_TIMEOUT_TICKS: i64 = 300;
+pub const HIDE_MAX_TICKS: i32 = 300;
+pub const HIDE_INCREMENT_DISTANCE: f64 = 3.0;
+/// `LocateHidingPlace.create(32, 0.5F × 1.25F, 2)` (package HIDE).
+pub const HIDE_LOCATE_RADIUS: f64 = 32.0;
+pub const HIDE_SPEED_MODIFIER: f32 = 0.625;
+pub const HIDE_STOP_DISTANCE: f64 = 2.0;
+/// `LocateHidingPlace.create(24, 0.5F × 1.4F, 1)` (package RAID).
+pub const RAID_HIDE_RADIUS: f64 = 24.0;
+pub const RAID_HIDE_SPEED_MODIFIER: f32 = 0.7;
+pub const RAID_HIDE_STOP_DISTANCE: f64 = 1.0;
+/// `NearestItemSensor` : rayon XZ 32, Y 16, distance 32.
+pub const WANTED_ITEM_SENSOR_XZ: f32 = 32.0;
+pub const WANTED_ITEM_SENSOR_Y: f32 = 16.0;
+pub const WANTED_ITEM_SENSOR_DISTANCE: f64 = 32.0;
+/// `GoToWantedItem.create(0.5F, false, 4)`.
+pub const GO_TO_WANTED_ITEM_DISTANCE: f64 = 4.0;
+pub const GO_TO_WANTED_ITEM_SPEED: f32 = 0.5;
+/// `CelebrateVillagersSurvivedRaid.tick` : 1/100 son, 1/200 feu d'artifice.
+pub const CELEBRATE_SOUND_MOD: u32 = 100;
+pub const CELEBRATE_FIREWORK_MOD: u32 = 200;
+/// `DyeColor.getFireworkColor` (1.20.1, index = `getId()`).
+pub const DYE_FIREWORK_COLORS: [i32; 16] = [
+    15_790_320, 15_435_844, 12_801_229, 6_719_955, 14_602_026, 4_312_372, 14_188_952,
+    4_408_131, 11_250_603, 2_651_799, 8_073_150, 2_437_522, 5_320_730, 3_887_386,
+    11_743_532, 1_973_019,
+];
+/// `VillagerGoalPackages` : `TradeWithVillager` / `InteractWith` portée 8,
+/// arrêt 2, vitesse 0.5.
+pub const VILLAGER_SOCIAL_RANGE: f32 = 8.0;
+pub const VILLAGER_SOCIAL_STOP_DISTANCE: f32 = 2.0;
+/// `YieldJobSite` : `NEAREST_LIVING_ENTITIES` (rayon 16) et portée de cession.
+pub const YIELD_JOB_SITE_RANGE: f32 = 16.0;
 
 /// Activité courante (diagnostic/tests, pas de sérialisation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -930,6 +1011,12 @@ pub enum VillagerActivity {
     Restock,
     Panic,
     Trade,
+    /// `Activity.PRE_RAID` (`SetRaidStatus` avant la première vague).
+    PreRaid,
+    /// `Activity.RAID` (`SetRaidStatus` pendant le raid / victoire).
+    Raid,
+    /// `Activity.HIDE` (`ReactToBell` + package HIDE).
+    Hide,
 }
 
 /// `net.minecraft.world.entity.schedule.Activity` réduit au sous-ensemble
@@ -1016,6 +1103,45 @@ pub enum VillagerMoveGoal {
     PotentialJobSite,
     Farmland,
     Bonemeal,
+    /// `TradeWithVillager` / `InteractWith` (villageois à villageois).
+    Socialize,
+    /// `GoToWantedItem` (`NEAREST_VISIBLE_WANTED_ITEM`).
+    WantedItem,
+    /// `LocateHidingPlace` (package HIDE ou RAID).
+    Hide,
+}
+
+/// Type de particule de villageois différée vers l'app (`HAPPY_VILLAGER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VillagerParticleKind {
+    HappyVillager,
+}
+
+/// Une particule concrète à émettre par l'app (position + vélocité).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VillagerParticle {
+    pub kind: VillagerParticleKind,
+    pub position: Vector3<f32>,
+    pub velocity: Vector3<f32>,
+}
+
+/// Événement de particules émis par un helper sans accès au mob/`rng`
+/// (résolu en fin de `run_brain` en particules concrètes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VillagerParticleEvent {
+    /// `broadcastEntityEvent(14)` → `AbstractVillager.addParticlesAroundSelf`
+    /// (5 `HAPPY_VILLAGER` autour du mob).
+    HappyAroundSelf,
+    /// `levelEvent(1505, pos, data)` → `BoneMealItem.addGrowthParticles`.
+    BoneMealGrowth { pos: Pos, data: i32 },
+}
+
+/// Feu d'artifice `CelebrateVillagersSurvivedRaid` en attente de création
+/// (`FireworkRocketEntity` construit par l'app à partir de `Fireworks`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VillagerFirework {
+    pub position: Vector3<f32>,
+    pub fireworks: crate::minecraft_data::Fireworks,
 }
 
 /// `ShowTradesToPlayer` : état du comportement d'affichage des échanges.
@@ -1243,8 +1369,23 @@ pub struct VillagerState {
     pub potential_job_site: Option<Pos>,
     /// État de raid courant (synchronisé par l'app).
     pub raid: VillagerRaidMemory,
-    /// `HEARD_BELL_TIME` / `HIDING_PLACE` (package HIDE minimal).
+    /// `HEARD_BELL_TIME` : tick de jeu du dernier tintement entendu
+    /// (`BellBlockEntity.updateEntities`). Effacé par `SetHiddenState`.
+    pub heard_bell_time: Option<i64>,
+    /// Compteur local de `SetHiddenState.create(15, 3)`.
+    pub hide_ticks: i32,
+    /// `MemoryModuleType.HIDING_PLACE` (package HIDE et RAID).
     pub hiding_place: Option<Pos>,
+    /// `MemoryModuleType.NEAREST_VISIBLE_WANTED_ITEM` (position de l'entité
+    /// item la plus proche visible, `NearestItemSensor`).
+    pub wanted_item: Option<Vector3<f32>>,
+    /// Événements de particules à résoudre en fin de tick (`broadcastEntityEvent(14)`,
+    /// `levelEvent(1505)`).
+    pub pending_particle_events: Vec<VillagerParticleEvent>,
+    /// Particules concrètes à drainer par l'app (`ParticleKind::HappyVillager`).
+    pub pending_particles: Vec<VillagerParticle>,
+    /// Feux d'artifice de `CelebrateVillagersSurvivedRaid` à créer par l'app.
+    pub pending_fireworks: Vec<VillagerFirework>,
     /// `MemoryModuleType.LOOK_TARGET` : point de visée (appliqué au yaw du
     /// mob en fin de tick d'IA).
     pub look_target: Option<Vector3<f32>>,
@@ -1318,9 +1459,25 @@ impl VillagerState {
             assign_profession_when_spawned: false,
             potential_job_site: None,
             raid: VillagerRaidMemory::default(),
+            heard_bell_time: None,
+            hide_ticks: 0,
             hiding_place: None,
+            wanted_item: None,
+            pending_particle_events: Vec::new(),
+            pending_particles: Vec::new(),
+            pending_fireworks: Vec::new(),
             look_target: None,
         }
+    }
+
+    /// Drains les particules `HAPPY_VILLAGER` résolues ce tick (app).
+    pub fn take_pending_particles(&mut self) -> Vec<VillagerParticle> {
+        std::mem::take(&mut self.pending_particles)
+    }
+
+    /// Drains les feux d'artifice de célébration de raid (app).
+    pub fn take_pending_fireworks(&mut self) -> Vec<VillagerFirework> {
+        std::mem::take(&mut self.pending_fireworks)
     }
 
     /// `wantsToPickUp(ItemStack)` : objets acceptés par l'inventaire
@@ -1530,6 +1687,10 @@ impl VillagerState {
         }
         if let Some(player) = self.last_traded_player.take() {
             self.on_reputation_event(ReputationEvent::Trade, player);
+            // `Villager.customServerAiStep` : `broadcastEntityEvent(this, 14)`
+            // → `HAPPY_VILLAGER`.
+            self.pending_particle_events
+                .push(VillagerParticleEvent::HappyAroundSelf);
         }
     }
 
@@ -2007,6 +2168,8 @@ impl VillagerState {
 /// [`acquire_missing_pois`].
 pub fn acquire_pois(state: &mut VillagerState, from: Pos, poi: &mut PoiManager) -> usize {
     let mut acquired = 0;
+    let had_home = state.home.is_some();
+    let had_meeting = state.meeting.is_some();
     // `VillagerProfession.NITWIT` : `heldJobSite`/`acquirableJobSite` valent
     // `PoiType.NONE`, donc aucun établi.
     let wants_job = state.profession() != Profession::Nitwit;
@@ -2043,6 +2206,12 @@ pub fn acquire_pois(state: &mut VillagerState, from: Pos, poi: &mut PoiManager) 
     if let Some(meeting) = state.meeting {
         state.anchor.x = meeting.x as f32 + 0.5;
         state.anchor.z = meeting.z as f32 + 0.5;
+    }
+    // `AcquirePoi` HOME/MEETING : `Optional.of((byte)14)` → entité heureuse.
+    if (!had_home && state.home.is_some()) || (!had_meeting && state.meeting.is_some()) {
+        state
+            .pending_particle_events
+            .push(VillagerParticleEvent::HappyAroundSelf);
     }
     acquired
 }
@@ -2417,6 +2586,9 @@ fn acquire_missing_pois(
         {
             if world.pois.reserve(record.pos).is_ok() {
                 state.home = Some(record.pos);
+                state
+                    .pending_particle_events
+                    .push(VillagerParticleEvent::HappyAroundSelf);
             }
         }
     }
@@ -2459,6 +2631,9 @@ fn acquire_missing_pois(
                 state.meeting = Some(record.pos);
                 state.anchor.x = record.pos.x as f32 + 0.5;
                 state.anchor.z = record.pos.z as f32 + 0.5;
+                state
+                    .pending_particle_events
+                    .push(VillagerParticleEvent::HappyAroundSelf);
             }
         }
     }
@@ -2926,7 +3101,10 @@ pub fn assign_profession_from_job_site(
     state.potential_job_site = None;
     state.job_site = Some(global);
     // `ServerLevel.broadcastEntityEvent(villager, 14)` : particules
-    // `HAPPY_VILLAGER` (pas de file de particules côté état).
+    // `HAPPY_VILLAGER` (résolues en fin de tick de `run_brain`).
+    state
+        .pending_particle_events
+        .push(VillagerParticleEvent::HappyAroundSelf);
     if state.profession() == Profession::None {
         let block = world.get_block_world(global.x, global.y, global.z);
         let name = crate::minecraft_data::block_name(block);
@@ -3007,30 +3185,51 @@ pub fn yield_potential_job_site_to(
 
 /// `RingBell.create` : 5 % des ticks (`random.nextFloat() > 0.95F`), si la
 /// cloche (`MEETING_POINT`) est à ≤ 3 blocs et que le bloc est une cloche,
-/// la fait sonner (`pending_bells`).
+/// la fait sonner (`bell::ring_at` + `pending_bells`). Retourne `true` si la
+/// cloche a tinté.
 fn try_ring_bell(
     state: &mut VillagerState,
     world: &mut World,
     position: Vector3<f32>,
     rng: &mut u32,
-) {
+) -> bool {
     if crate::entity::rand01(rng) <= RING_BELL_CHANCE {
-        return;
+        return false;
     }
     let Some(meeting) = state.meeting else {
-        return;
+        return false;
     };
     let from = block_pos(position);
     let d2 = pos_dist_sq(from, meeting);
     if d2 >= (RING_BELL_DISTANCE * RING_BELL_DISTANCE) as f64 {
-        return;
+        return false;
     }
+    let block_state = world.get_state_world(meeting.x, meeting.y, meeting.z);
     let name = crate::minecraft_data::block_name(
-        world.get_block_world(meeting.x, meeting.y, meeting.z),
+        crate::world::block::block_of_state(block_state),
     );
-    if name == "bell" {
-        world.pending_bells.push((meeting.x, meeting.y, meeting.z));
+    if name != "bell" {
+        return false;
     }
+    // `BellBlock.attemptToRing(..., null)` : direction = `facing` de l'état.
+    let face = match crate::world::block::property(block_state, "facing") {
+        Some("south") => Face::South,
+        Some("west") => Face::West,
+        Some("east") => Face::East,
+        _ => Face::North,
+    };
+    crate::world::block_entity::bell::ring_at(world, (meeting.x, meeting.y, meeting.z), face);
+    world.pending_bells.push((meeting.x, meeting.y, meeting.z));
+    // `BellBlockEntity.updateEntities` : HEARD_BELL_TIME pour les entités à
+    // ≤ 32 blocs (soi-même inclus), au plus une fois par 60 ticks.
+    let now = state.game_time;
+    if state
+        .heard_bell_time
+        .map_or(true, |last| now - last >= BELL_RING_COOLDOWN_TICKS)
+    {
+        state.heard_bell_time = Some(now);
+    }
+    true
 }
 
 /// `MoveToSkySeeingSpot.hasNoBlocksAbove` approché : colonne dégagée jusqu'à
@@ -3068,15 +3267,19 @@ fn outdoor_position(
     None
 }
 
-/// `LocateHidingPlace.create(24, speed, 1)` : cherche un POI `Home` à ≤ 24
-/// blocs (occupation quelconque), sinon un `Home` aléatoire dans 24 blocs,
-/// sinon `HOME` du villageois. Pose `HIDING_PLACE` et une cible de marche si
-/// le lieu est à plus de 1 bloc.
+/// `LocateHidingPlace.create(radius, speed, stopDistance)` : cherche un POI
+/// `Home` à ≤ `stop_distance` blocs (occupation quelconque), sinon un `Home`
+/// aléatoire dans `search_radius` blocs, sinon `HOME` du villageois. Pose
+/// `HIDING_PLACE` et une cible de marche si le lieu est plus loin que
+/// `stop_distance`.
 fn locate_hiding_place(
     state: &mut VillagerState,
     world: &World,
     position: Vector3<f32>,
     rng: &mut u32,
+    search_radius: f64,
+    speed: f32,
+    stop_distance: f64,
 ) {
     if state.target.is_some() {
         return;
@@ -3088,12 +3291,12 @@ fn locate_hiding_place(
         .filter(|r| r.kind == PoiType::Home)
         .map(|r| r.pos)
         .collect();
-    // `find(HOME, ..., pos, 2, ANY).filter(closerToCenterThan(pos, 1.0))`.
+    // `find(HOME, ..., pos, stop+1, ANY).filter(closerToCenterThan(pos, stop))`.
     let mut near: Option<Pos> = None;
     let mut near_dist = f64::INFINITY;
     for p in &homes {
         let d_sq = center_dist_sq(*p, position) as f64;
-        if d_sq < 1.0 {
+        if d_sq < stop_distance * stop_distance {
             let key = pos_dist_sq(from, *p);
             if key < near_dist || (key == near_dist && near.map_or(true, |n| *p < n)) {
                 near = Some(*p);
@@ -3105,7 +3308,7 @@ fn locate_hiding_place(
         let within: Vec<Pos> = homes
             .iter()
             .copied()
-            .filter(|p| pos_dist_sq(from, *p) <= 24.0 * 24.0)
+            .filter(|p| pos_dist_sq(from, *p) <= search_radius * search_radius)
             .collect();
         if within.is_empty() {
             None
@@ -3118,26 +3321,38 @@ fn locate_hiding_place(
     if let Some(place) = near.or(random_home).or(state.home) {
         state.hiding_place = Some(place);
         state.look_target = Some(pos_vec(place));
-        let close = (center_dist_sq(place, position) as f64) < 1.0;
+        let close = (center_dist_sq(place, position) as f64) < stop_distance * stop_distance;
         if !close {
             set_move(
                 state,
-                VillagerMoveGoal::Random,
+                VillagerMoveGoal::Hide,
                 pos_vec(place),
-                ACTIVITY_SPEED_MODIFIER * 1.4,
+                speed,
                 WANDER_TIMEOUT,
             );
         }
     }
 }
 
+/// `CelebrateVillagersSurvivedRaid.getFirework(dye, flight)` : fusée
+/// `Fireworks{Flight, Explosions:[{Type:BURST, Colors:[dye.getFireworkColor]}]}`.
+pub fn celebration_firework(dye_id: u8, flight: i8) -> crate::minecraft_data::Fireworks {
+    let color = DYE_FIREWORK_COLORS[usize::from(dye_id.min(15))];
+    let explosion = crate::minecraft_data::FireworkExplosion::new(
+        crate::minecraft_data::FireworkShape::Burst,
+        vec![color],
+        Vec::new(),
+        false,
+        false,
+    );
+    crate::minecraft_data::Fireworks::new(flight, vec![explosion])
+}
+
 /// Package RAID (`VillagerGoalPackages.getRaidPackage`) :
-///   - raid victorieux : `CelebrateVillagersSurvivedRaid` (son de
-///     célébration 1/100) + `MoveToSkySeeingSpot`/`VillageBoundRandomStroll` ;
+///   - raid victorieux : `CelebrateVillagersSurvivedRaid` (son 1/100, feu
+///     d'artifice 1/200 si ciel visible) + `MoveToSkySeeingSpot` /
+///     `VillageBoundRandomStroll` ;
 ///   - raid actif : `LocateHidingPlace(24, 0.7, 1)`.
-///
-/// `MoveToSkySeeingSpot` utilise `has_no_blocks_above` (hauteur de colonne) et
-/// le feu d'artifice 1/200 n'est pas émis (pas de file d'entités ici).
 fn tick_raid_package(
     state: &mut VillagerState,
     world: &mut World,
@@ -3148,8 +3363,21 @@ fn tick_raid_package(
 ) {
     let memory = state.raid;
     if memory.victory {
-        if crate::entity::rand_int(rng, 100) == 0 {
+        if crate::entity::rand_int(rng, CELEBRATE_SOUND_MOD) == 0 {
             state.play_celebrate_sound();
+        }
+        // `CelebrateVillagersSurvivedRaid.tick` : `nextInt(200) == 0` puis
+        // `hasNoBlocksAbove` avant de créer la `FireworkRocketEntity`.
+        if crate::entity::rand_int(rng, CELEBRATE_FIREWORK_MOD) == 0
+            && has_no_blocks_above(world, position)
+        {
+            let dye = crate::entity::rand_int(rng, 16) as u8;
+            let flight = crate::entity::rand_int(rng, 3) as i8;
+            let eye_y = position.y + height * 0.85;
+            state.pending_fireworks.push(VillagerFirework {
+                position: Vector3::new(position.x, eye_y, position.z),
+                fireworks: celebration_firework(dye, flight),
+            });
         }
         if !has_no_blocks_above(world, position) && state.target.is_none() {
             if let Some(outdoor) = outdoor_position(world, position, rng) {
@@ -3248,11 +3476,93 @@ fn tick_raid_package(
         }
         Some(VillagerRaidActivity::Raid) => {
             if memory.active {
-                locate_hiding_place(state, world, position, rng);
+                locate_hiding_place(
+                    state,
+                    world,
+                    position,
+                    rng,
+                    RAID_HIDE_RADIUS,
+                    RAID_HIDE_SPEED_MODIFIER,
+                    RAID_HIDE_STOP_DISTANCE,
+                );
             }
         }
         None => {}
     }
+}
+
+/// `ReactToBell.create` : si `HEARD_BELL_TIME` est présent et qu'aucun raid
+/// ne couvre le villageois, tente de passer à l'activité `HIDE`. Retourne
+/// `true` si l'activité `Hide` est demandée.
+pub fn react_to_bell(state: &mut VillagerState, raid_present: bool) -> bool {
+    if state.heard_bell_time.is_none() || raid_present {
+        return false;
+    }
+    state.activity = VillagerActivity::Hide;
+    true
+}
+
+/// `SetHiddenState.create(15, 3)` : tant que `HIDING_PLACE` et
+/// `HEARD_BELL_TIME` sont présents, incrémente `hide_ticks` quand le
+/// villageois est à ≤ 3 blocs du lieu ; sort (efface les deux mémoires et
+/// remet le compteur à 0) quand `hide_ticks > 300` ou
+/// `heard + 300 <= now`. Retourne `true` si le villageois reste caché.
+pub fn tick_set_hidden_state(state: &mut VillagerState, position: Vector3<f32>) -> bool {
+    let Some(heard) = state.heard_bell_time else {
+        state.hiding_place = None;
+        state.hide_ticks = 0;
+        return false;
+    };
+    let Some(place) = state.hiding_place else {
+        return true;
+    };
+    let timed_out = heard + HIDE_TIMEOUT_TICKS <= state.game_time;
+    if state.hide_ticks <= HIDE_MAX_TICKS && !timed_out {
+        let close = (center_dist_sq(place, position) as f64)
+            < HIDE_INCREMENT_DISTANCE * HIDE_INCREMENT_DISTANCE;
+        if close {
+            state.hide_ticks += 1;
+        }
+        return true;
+    }
+    state.heard_bell_time = None;
+    state.hiding_place = None;
+    state.hide_ticks = 0;
+    false
+}
+
+/// Package HIDE (`VillagerGoalPackages.getHidePackage`) :
+/// `SetHiddenState.create(15, 3)` puis
+/// `LocateHidingPlace.create(32, 0.5 * 1.25, 2)`.
+fn tick_hide_package(
+    state: &mut VillagerState,
+    world: &World,
+    position: Vector3<f32>,
+    rng: &mut u32,
+) -> bool {
+    if !tick_set_hidden_state(state, position) {
+        return false;
+    }
+    state.activity = VillagerActivity::Hide;
+    if let Some(place) = state.hiding_place {
+        let close = (center_dist_sq(place, position) as f64)
+            < HIDE_STOP_DISTANCE * HIDE_STOP_DISTANCE;
+        if close && state.move_goal == VillagerMoveGoal::Hide {
+            clear_move(state);
+        }
+    }
+    if state.target.is_none() {
+        locate_hiding_place(
+            state,
+            world,
+            position,
+            rng,
+            HIDE_LOCATE_RADIUS,
+            HIDE_SPEED_MODIFIER,
+            HIDE_STOP_DISTANCE,
+        );
+    }
+    true
 }
 
 /// `HarvestFarmland.validPos` : culture `CropBlock` à l'âge maximal, ou air
@@ -3609,6 +3919,9 @@ fn tick_use_bonemeal(
                 if grow_crop_bonemeal(world, crop, rng) {
                     // `levelEvent(1505, pos, 0)` : `item.bone_meal.use`.
                     state.pending_sounds.push("item.bone_meal.use");
+                    state.pending_particle_events.push(
+                        VillagerParticleEvent::BoneMealGrowth { pos: crop, data: 0 },
+                    );
                     let slot = &mut state.inventory[slot_index];
                     slot.count = slot.count.saturating_sub(1);
                     if slot.count == 0 {
@@ -3994,14 +4307,14 @@ pub fn trade_with_villager(
     if (other_pos - state_pos).magnitude() > TRADE_STOP_DISTANCE {
         set_move(
             state,
-            VillagerMoveGoal::Player,
+            VillagerMoveGoal::Socialize,
             other_pos,
             ACTIVITY_SPEED_MODIFIER,
             WANDER_TIMEOUT,
         );
         set_move(
             other,
-            VillagerMoveGoal::Player,
+            VillagerMoveGoal::Socialize,
             state_pos,
             ACTIVITY_SPEED_MODIFIER,
             WANDER_TIMEOUT,
@@ -4097,6 +4410,483 @@ pub fn spawn_village_villager(
         center.z + angle.sin() * dist,
     );
     spawn_villager(profession, biome, pos, rng)
+}
+
+/// Générateur gaussien local (Box-Muller, équivalent distributif de
+/// `RandomSource.nextGaussian`, sans cache inter-appels).
+fn next_gaussian(rng: &mut u32) -> f32 {
+    let u1 = crate::entity::rand01(rng).max(f32::MIN_POSITIVE);
+    let u2 = crate::entity::rand01(rng);
+    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
+
+/// `AbstractVillager.addParticlesAroundSelf(HAPPY_VILLAGER)` : 5 particules
+/// dans l'AABB du villageois, `getRandomY() + 1.0`, vitesse gaussienne 0.02.
+fn push_happy_around_self(
+    state: &mut VillagerState,
+    position: Vector3<f32>,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+) {
+    for _ in 0..5 {
+        let vx = next_gaussian(rng) * 0.02;
+        let vy = next_gaussian(rng) * 0.02;
+        let vz = next_gaussian(rng) * 0.02;
+        let x = position.x + width * (2.0 * crate::entity::rand01(rng) - 1.0);
+        let y = position.y + height * crate::entity::rand01(rng) + 1.0;
+        let z = position.z + width * (2.0 * crate::entity::rand01(rng) - 1.0);
+        state.pending_particles.push(VillagerParticle {
+            kind: VillagerParticleKind::HappyVillager,
+            position: Vector3::new(x, y, z),
+            velocity: Vector3::new(vx, vy, vz),
+        });
+    }
+}
+
+/// `BoneMealItem.addGrowthParticles(level, pos, data)` (`levelEvent 1505`) :
+/// particules `HAPPY_VILLAGER` autour du bloc (×3 et rayon 3 pour l'eau ou un
+/// bloc solide plein ; le centre du bloc reçoit une particule supplémentaire).
+fn resolve_bone_meal_growth_particles(
+    state: &mut VillagerState,
+    world: &World,
+    pos: Pos,
+    data: i32,
+    rng: &mut u32,
+) {
+    let mut count = if data == 0 { 15 } else { data };
+    let block_state = world.get_state_world(pos.x, pos.y, pos.z);
+    if crate::world::block::is_air_state(block_state) {
+        return;
+    }
+    let block = crate::world::block::block_of_state(block_state);
+    let name = crate::minecraft_data::block_name(block);
+    let mut target = pos;
+    let (mut d0, d1): (f64, f64);
+    if name == "water" {
+        count *= 3;
+        d0 = 3.0;
+        d1 = 1.0;
+    } else if crate::registry::is_full_cube(block) {
+        // `blockstate.isSolidRender(...)` : approximate par cube plein.
+        target.y += 1;
+        count *= 3;
+        d0 = 3.0;
+        d1 = 1.0;
+    } else {
+        d0 = 0.5;
+        d1 = crate::physics::collision::block_collision_boxes_for_state(block_state)
+            .iter()
+            .map(|b| f64::from(b[4]))
+            .fold(0.0f64, f64::max);
+    }
+    state.pending_particles.push(VillagerParticle {
+        kind: VillagerParticleKind::HappyVillager,
+        position: Vector3::new(
+            target.x as f32 + 0.5,
+            target.y as f32 + 0.5,
+            target.z as f32 + 0.5,
+        ),
+        velocity: Vector3::new(0.0, 0.0, 0.0),
+    });
+    for _ in 0..count {
+        let vx = next_gaussian(rng) as f64 * 0.02;
+        let vy = next_gaussian(rng) as f64 * 0.02;
+        let vz = next_gaussian(rng) as f64 * 0.02;
+        let d5 = 0.5 - d0;
+        let pxx = f64::from(target.x) + d5 + f64::from(crate::entity::rand01(rng)) * d0 * 2.0;
+        let pyy = f64::from(target.y) + f64::from(crate::entity::rand01(rng)) * d1;
+        let pzz = f64::from(target.z) + d5 + f64::from(crate::entity::rand01(rng)) * d0 * 2.0;
+        let below = world.get_block_world(
+            pxx.floor() as i32,
+            pyy.floor() as i32 - 1,
+            pzz.floor() as i32,
+        );
+        if below != crate::world::chunk::BLOCK_AIR {
+            state.pending_particles.push(VillagerParticle {
+                kind: VillagerParticleKind::HappyVillager,
+                position: Vector3::new(pxx as f32, pyy as f32, pzz as f32),
+                velocity: Vector3::new(vx as f32, vy as f32, vz as f32),
+            });
+        }
+    }
+}
+
+/// Résout les événements de particules différés en particules concrètes.
+fn resolve_villager_particle_events(
+    state: &mut VillagerState,
+    world: &World,
+    position: Vector3<f32>,
+    width: f32,
+    height: f32,
+    rng: &mut u32,
+) {
+    let events = std::mem::take(&mut state.pending_particle_events);
+    for event in events {
+        match event {
+            VillagerParticleEvent::HappyAroundSelf => {
+                push_happy_around_self(state, position, width, height, rng);
+            }
+            VillagerParticleEvent::BoneMealGrowth { pos, data } => {
+                resolve_bone_meal_growth_particles(state, world, pos, data, rng);
+            }
+        }
+    }
+}
+
+/// `BellBlockEntity.updateEntities` côté villageois : une cloche qui vient de
+/// tinter (`shaking` et `ticks <= 1`) pose `HEARD_BELL_TIME = game_time` sur
+/// les villageois à ≤ 32 blocs (au plus une fois par 60 ticks). Retourne le
+/// nombre de villageois marqués.
+pub fn hear_bells(mobs: &mut [Mob], world: &World) -> usize {
+    use crate::world::block_entity::{self, BlockEntity, BlockEntityKind};
+    let positions = block_entity::positions_of(BlockEntityKind::Bell);
+    let mut ringing: Vec<Vector3<f32>> = Vec::new();
+    for pos in positions {
+        if let Some(BlockEntity::Bell(b)) = block_entity::get(pos) {
+            if b.shaking && b.ticks <= 1 {
+                ringing.push(Vector3::new(
+                    pos.0 as f32 + 0.5,
+                    pos.1 as f32 + 0.5,
+                    pos.2 as f32 + 0.5,
+                ));
+            }
+        }
+    }
+    if ringing.is_empty() {
+        return 0;
+    }
+    let _ = world;
+    let mut marked = 0;
+    for mob in mobs.iter_mut() {
+        if mob.villager.is_none() || mob.is_dead() || mob.discarded {
+            continue;
+        }
+        let Some(state) = mob.villager.as_mut() else {
+            continue;
+        };
+        let near = ringing.iter().any(|bell| {
+            (mob.position - *bell).magnitude2() as f64 <= BELL_HEAR_RADIUS * BELL_HEAR_RADIUS
+        });
+        if near
+            && state
+                .heard_bell_time
+                .map_or(true, |last| state.game_time - last >= BELL_RING_COOLDOWN_TICKS)
+        {
+            state.heard_bell_time = Some(state.game_time);
+            marked += 1;
+        }
+    }
+    marked
+}
+
+/// `NearestItemSensor.doTick` pour les villageois : item le plus proche
+/// (`WANTED_ITEMS` ou `requestedItems` du métier) dans l'AABB gonflée de
+/// `(32, 16, 32)`, à ≤ 32 blocs, avec ligne de vue. Écrit
+/// `VillagerState::wanted_item`.
+pub fn assign_villager_wanted_items(
+    mobs: &mut [Mob],
+    items: &[crate::entity::ItemEntity],
+    world: &World,
+) {
+    for mob in mobs.iter_mut() {
+        if mob.villager.is_none() {
+            continue;
+        }
+        if mob.is_dead() || mob.discarded {
+            if let Some(state) = mob.villager.as_mut() {
+                state.wanted_item = None;
+            }
+            continue;
+        }
+        let eye = mob.eye_position();
+        let mob_pos = mob.position;
+        let bb = mob.aabb();
+        let Some(state) = mob.villager.as_mut() else {
+            continue;
+        };
+        state.wanted_item = None;
+        let min_x = bb.min.x - WANTED_ITEM_SENSOR_XZ;
+        let max_x = bb.max.x + WANTED_ITEM_SENSOR_XZ;
+        let min_y = bb.min.y - WANTED_ITEM_SENSOR_Y;
+        let max_y = bb.max.y + WANTED_ITEM_SENSOR_Y;
+        let min_z = bb.min.z - WANTED_ITEM_SENSOR_XZ;
+        let max_z = bb.max.z + WANTED_ITEM_SENSOR_XZ;
+        let mut best: Option<(f32, Vector3<f32>)> = None;
+        for item in items {
+            if item.item_id == 0 || item.count == 0 {
+                continue;
+            }
+            let ib = item.aabb();
+            if ib.max.x < min_x
+                || ib.min.x > max_x
+                || ib.max.y < min_y
+                || ib.min.y > max_y
+                || ib.max.z < min_z
+                || ib.min.z > max_z
+            {
+                continue;
+            }
+            let stack = crate::inventory::pickup_stack(
+                item.item_id,
+                item.block_id,
+                item.count,
+            );
+            if !state.wants_to_pick_up(stack) {
+                continue;
+            }
+            let d2 = (item.position - mob_pos).magnitude2();
+            if f64::from(d2) > WANTED_ITEM_SENSOR_DISTANCE * WANTED_ITEM_SENSOR_DISTANCE {
+                continue;
+            }
+            if best.is_some_and(|(bd, _)| d2 >= bd) {
+                continue;
+            }
+            let target = item.position + Vector3::new(0.0, 0.125, 0.0);
+            if crate::entity::ai::behaviors::has_line_of_sight(world, eye, target) {
+                best = Some((d2, item.position));
+            }
+        }
+        state.wanted_item = best.map(|(_, pos)| pos);
+    }
+}
+
+/// Passe de ramassage villageoise (`Mob.aiStep` → `InventoryCarrier.pickUpItem`
+/// pour `Villager.wantsToPickUp`) : AABB gonflée de `(1, 0, 1)`, items sans
+/// `pickupDelay`, `mobGriefing` requis, `SimpleContainer(8)` de l'état.
+/// Retourne le nombre d'items ramassés.
+pub fn villager_pickup_items(
+    mobs: &mut [Mob],
+    items: &mut Vec<crate::entity::ItemEntity>,
+    mob_griefing: bool,
+) -> usize {
+    if !mob_griefing || items.is_empty() {
+        return 0;
+    }
+    let mut picked = 0usize;
+    for mob in mobs.iter_mut() {
+        if mob.villager.is_none() || mob.is_dead() || mob.discarded {
+            continue;
+        }
+        let bb = mob.aabb();
+        let reach = crate::physics::Aabb {
+            min: cgmath::Point3::new(bb.min.x - 1.0, bb.min.y, bb.min.z - 1.0),
+            max: cgmath::Point3::new(bb.max.x + 1.0, bb.max.y, bb.max.z + 1.0),
+        };
+        let Some(state) = mob.villager.as_mut() else {
+            continue;
+        };
+        for item in items.iter_mut() {
+            if item.count == 0 || item.pickup_delay > 0 || item.item_id == 0 {
+                continue;
+            }
+            if !reach.intersects(&item.aabb()) {
+                continue;
+            }
+            let stack = crate::inventory::pickup_stack(item.item_id, item.block_id, item.count);
+            if stack.is_empty() || !state.wants_to_pick_up(stack) {
+                continue;
+            }
+            let total = u32::from(stack.count);
+            let left = state.pick_up_item(stack);
+            let taken = total.saturating_sub(u32::from(left.count));
+            if taken > 0 {
+                item.count = item.count.saturating_sub(taken);
+                picked += taken as usize;
+            }
+        }
+    }
+    if picked > 0 {
+        items.retain(|item| item.count > 0);
+    }
+    picked
+}
+
+/// Éligibilité d'un villageois aux packages MEET/IDLE pour
+/// `TradeWithVillager` / `InteractWith` (adultes, sans panique/raid/HIDE,
+/// sans cible de marche étrangère).
+fn social_eligible(mob: &Mob) -> bool {
+    mob.kind == MobKind::Villager
+        && !mob.baby
+        && !mob.is_dead()
+        && !mob.discarded
+        && mob.villager.as_ref().is_some_and(|s| {
+            matches!(s.schedule, VillagerSchedule::Idle | VillagerSchedule::Meet)
+                && s.raid.activity.is_none()
+                && s.heard_bell_time.is_none()
+                && !s.sleeping
+                && !s.trading
+                && !matches!(
+                    s.activity,
+                    VillagerActivity::Panic
+                        | VillagerActivity::Trade
+                        | VillagerActivity::Hide
+                )
+                && (s.target.is_none() || s.move_goal == VillagerMoveGoal::Socialize)
+        })
+}
+
+/// Passe inter-villageois exécutée par `app::mobs::update_mobs` (le tick d'un
+/// mob ne voit pas les autres) :
+///   - `YieldJobSite.create(0.5F)` : un villageois `None` avec
+///     `POTENTIAL_JOB_SITE` cède son bloc au villageois du bon métier à
+///     ≤ 16 blocs (`yield_potential_job_site_to`) ;
+///   - `TradeWithVillager` (MEET/IDLE, `InteractWith` portée 8) :
+///     approche mutuelle à 0.5 (`Socialize`) au-delà de `sqrt(5)` blocs, puis
+///     `trade_with_villager` (potins, partage de nourriture/objets).
+pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
+    let len = mobs.len();
+    // YieldJobSite
+    for i in 0..len {
+        if mobs[i].kind != MobKind::Villager
+            || mobs[i].baby
+            || mobs[i].is_dead()
+            || mobs[i].discarded
+        {
+            continue;
+        }
+        let needs_yield = mobs[i].villager.as_ref().is_some_and(|s| {
+            s.profession() == Profession::None
+                && s.potential_job_site.is_some()
+                && s.job_site.is_none()
+        });
+        if !needs_yield {
+            continue;
+        }
+        for j in 0..len {
+            if i == j
+                || mobs[j].kind != MobKind::Villager
+                || mobs[j].baby
+                || mobs[j].is_dead()
+                || mobs[j].discarded
+                || mobs[j].villager.is_none()
+            {
+                continue;
+            }
+            if (mobs[j].position - mobs[i].position).magnitude2()
+                > YIELD_JOB_SITE_RANGE * YIELD_JOB_SITE_RANGE
+            {
+                continue;
+            }
+            let cleared = if i < j {
+                let (a, b) = mobs.split_at_mut(j);
+                if let (Some(si), Some(sj)) =
+                    (a[i].villager.as_mut(), b[0].villager.as_mut())
+                {
+                    yield_potential_job_site_to(si, sj, world);
+                    si.potential_job_site.is_none()
+                } else {
+                    false
+                }
+            } else {
+                let (a, b) = mobs.split_at_mut(i);
+                if let (Some(sj), Some(si)) =
+                    (a[j].villager.as_mut(), b[0].villager.as_mut())
+                {
+                    yield_potential_job_site_to(si, sj, world);
+                    si.potential_job_site.is_none()
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                break;
+            }
+        }
+    }
+    // TradeWithVillager (paires uniques i < j)
+    let len = mobs.len();
+    for i in 0..len {
+        if !social_eligible(&mobs[i]) {
+            continue;
+        }
+        let pos_i = mobs[i].position;
+        let game_time = mobs[i]
+            .villager
+            .as_ref()
+            .map_or(0, |s| s.game_time);
+        let mut partner: Option<(usize, f32)> = None;
+        for j in (i + 1)..len {
+            if !social_eligible(&mobs[j]) {
+                continue;
+            }
+            let d2 = (mobs[j].position - pos_i).magnitude2();
+            if d2 <= VILLAGER_SOCIAL_RANGE * VILLAGER_SOCIAL_RANGE
+                && partner.map_or(true, |(_, bd)| d2 < bd)
+            {
+                partner = Some((j, d2));
+            }
+        }
+        let Some((j, d2)) = partner else {
+            continue;
+        };
+        let pos_j = mobs[j].position;
+        let (a, b) = mobs.split_at_mut(j);
+        let (Some(si), Some(sj)) = (a[i].villager.as_mut(), b[0].villager.as_mut())
+        else {
+            continue;
+        };
+        if f64::from(d2) <= TRADE_WITH_VILLAGER_DISTANCE_SQ {
+            let _ = trade_with_villager(si, sj, pos_i, pos_j, rng, game_time);
+        } else {
+            // `InteractWith` + `TradeWithVillager.start` :
+            // lockGazeAndWalkToEachOther(0.5F), arrêt à 2.
+            si.look_target = Some(pos_j);
+            sj.look_target = Some(pos_i);
+            set_move(
+                si,
+                VillagerMoveGoal::Socialize,
+                pos_j,
+                0.5,
+                WANDER_TIMEOUT,
+            );
+            set_move(
+                sj,
+                VillagerMoveGoal::Socialize,
+                pos_i,
+                0.5,
+                WANDER_TIMEOUT,
+            );
+        }
+    }
+}
+
+/// `GoToWantedItem.create(0.5F, false, 4)` : si `NEAREST_VISIBLE_WANTED_ITEM`
+/// est à ≤ 4 blocs et qu'aucune `WALK_TARGET` n'est posée, regarde et marche
+/// vers l'item (vitesse 0.5). Retourne `true` si le comportement occupe le
+/// tick.
+fn tick_go_to_wanted_item(state: &mut VillagerState, position: Vector3<f32>) -> bool {
+    let Some(item_pos) = state.wanted_item else {
+        if state.move_goal == VillagerMoveGoal::WantedItem {
+            clear_move(state);
+        }
+        return false;
+    };
+    if state.move_goal == VillagerMoveGoal::WantedItem && state.target.is_some() {
+        set_move(
+            state,
+            VillagerMoveGoal::WantedItem,
+            item_pos,
+            GO_TO_WANTED_ITEM_SPEED,
+            WANDER_TIMEOUT,
+        );
+        return true;
+    }
+    if state.target.is_none()
+        && f64::from((item_pos - position).magnitude2())
+            <= GO_TO_WANTED_ITEM_DISTANCE * GO_TO_WANTED_ITEM_DISTANCE
+    {
+        state.look_target = Some(item_pos);
+        set_move(
+            state,
+            VillagerMoveGoal::WantedItem,
+            item_pos,
+            GO_TO_WANTED_ITEM_SPEED,
+            WANDER_TIMEOUT,
+        );
+        return true;
+    }
+    false
 }
 
 /// Tick d'IA villageoise, appelé par `Mob::tick_ctx` pour tout mob dont
@@ -4297,6 +5087,35 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
                 clear_move(state);
             }
             mob.yaw = yaw_between(mob.position, player_pos);
+        // Activité de raid (`PRE_RAID`/`RAID` de `SetRaidStatus`).
+        } else if state.raid.activity.is_some() {
+            state.activity = match state.raid.activity {
+                Some(VillagerRaidActivity::PreRaid) => VillagerActivity::PreRaid,
+                Some(VillagerRaidActivity::Raid) => VillagerActivity::Raid,
+                None => VillagerActivity::Wander,
+            };
+            tick_raid_package(state, world, mob.position, width, height, &mut mob.rng);
+        // `ReactToBell` + package `HIDE` (CORE : HEARD_BELL_TIME sans raid).
+        } else if react_to_bell(state, false) {
+            if tick_hide_package(state, world, mob.position, &mut mob.rng) {
+                if state.sleeping {
+                    wake_villager(state, world);
+                }
+            }
+        // `TradeWithVillager` / `InteractWith` : approche mutuelle ou arrêt
+        // à 2 blocs (`Socialize`), la passe inter-mobs gère potins/partage.
+        } else if state.move_goal == VillagerMoveGoal::Socialize && state.target.is_some() {
+            if state
+                .target
+                .is_some_and(|t| horizontal_dist(mob.position, t) < VILLAGER_SOCIAL_STOP_DISTANCE)
+            {
+                clear_move(state);
+            }
+        // `GoToWantedItem` (core, priorité 5) : approche l'item voulu à ≤ 4.
+        } else if tick_go_to_wanted_item(state, mob.position) {
+            if state.sleeping {
+                wake_villager(state, world);
+            }
         // `GoToPotentialJobSite` (core, priorité 7) : marche vers le bloc de
         // travail réservé tant qu'il n'est pas promu par
         // `AssignProfessionFromJobSite` (activités IDLE/WORK/PLAY).
@@ -4322,10 +5141,6 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
                 ACTIVITY_SPEED_MODIFIER,
                 POTENTIAL_JOB_WALK_TIMEOUT,
             );
-        // Activité de raid (`PRE_RAID`/`RAID` de `SetRaidStatus`).
-        } else if state.raid.activity.is_some() {
-            state.activity = VillagerActivity::Wander;
-            tick_raid_package(state, world, mob.position, width, height, &mut mob.rng);
         } else {
             match state.schedule {
                 // `getRestPackage` : SetWalkTargetFromBlockMemory(HOME, 0.5,
@@ -4703,6 +5518,30 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
         }
     }
 
+    // Résout les événements de particules différés (`HAPPY_VILLAGER` 14,
+    // `levelEvent 1505`) en particules concrètes pour l'app.
+    {
+        let mob_position = mob.position;
+        let has_events = mob
+            .villager
+            .as_ref()
+            .is_some_and(|state| !state.pending_particle_events.is_empty());
+        if has_events {
+            let mut rng = mob.rng;
+            if let Some(state) = mob.villager.as_mut() {
+                resolve_villager_particle_events(
+                    state,
+                    world,
+                    mob_position,
+                    width,
+                    height,
+                    &mut rng,
+                );
+            }
+            mob.rng = rng;
+        }
+    }
+
     // Vide les files d'effets/sons/objets de l'état villageois :
     //   - sons : `Mob.pending_mob_sounds` (positionnés au mob ; les sons de
     //     bloc sont donc approximés à la position du villageois) ;
@@ -4753,7 +5592,10 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
     }
     // Arrivé sur une cible d'errance : libère la cible et arme `DoNothing`.
     if horizontal_dist(mob.position, target) < 0.6
-        && matches!(goal, VillagerMoveGoal::Random | VillagerMoveGoal::Flee)
+        && matches!(
+            goal,
+            VillagerMoveGoal::Random | VillagerMoveGoal::Flee | VillagerMoveGoal::WantedItem
+        )
     {
         if let Some(state) = mob.villager.as_mut() {
             clear_move(state);
@@ -6985,5 +7827,496 @@ mod tests {
         let state = mob.villager.as_ref().unwrap();
         assert_ne!(state.activity, VillagerActivity::Panic);
         assert_eq!(state.schedule, VillagerSchedule::Idle);
+    }
+
+    /// `ReactToBell` / `SetHiddenState` / package HIDE : un villageois qui
+    /// entend la cloche sans raid passe en activité `Hide`, choisit un lit
+    /// (`LocateHidingPlace(32, 0.625, 2)`), puis sort après 300 ticks.
+    #[test]
+    fn react_to_bell_et_hide() {
+        data();
+        let mut world = flat_world();
+        let home = pos(10, 65, 10);
+        world.pois.add_default(home, PoiType::Home).unwrap();
+        let mut state = VillagerState::new(Profession::Farmer, 77);
+        state.heard_bell_time = Some(10);
+        assert!(react_to_bell(&mut state, false));
+        assert_eq!(state.activity, VillagerActivity::Hide);
+        // Avec un raid, ReactToBell ne bascule pas en HIDE.
+        let mut raided = VillagerState::new(Profession::Farmer, 78);
+        raided.heard_bell_time = Some(10);
+        assert!(!react_to_bell(&mut raided, true));
+        // `SetHiddenState` : timeout `heard + 300 <= now`.
+        let mut timed = VillagerState::new(Profession::Farmer, 79);
+        timed.heard_bell_time = Some(0);
+        timed.hiding_place = Some(home);
+        timed.game_time = HIDE_TIMEOUT_TICKS;
+        assert!(!tick_set_hidden_state(&mut timed, Vector3::new(10.5, 65.0, 10.5)));
+        assert_eq!(timed.heard_bell_time, None);
+        assert_eq!(timed.hiding_place, None);
+        // Proximité < 3 blocs : compteur incrémenté.
+        let mut near = VillagerState::new(Profession::Farmer, 80);
+        near.heard_bell_time = Some(100);
+        near.hiding_place = Some(home);
+        near.game_time = 100;
+        assert!(tick_set_hidden_state(&mut near, Vector3::new(10.5, 65.0, 10.5)));
+        assert_eq!(near.hide_ticks, 1);
+
+        // Intégration `run_brain` : cloche entendue → HIDE, lit choisi.
+        let mut rng = 0x2468u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        {
+            let state = mob.villager.as_mut().unwrap();
+            state.day_time = 500;
+            state.game_time = 100;
+            state.heard_bell_time = Some(100);
+        }
+        mob.tick(&mut world, None);
+        {
+            let state = mob.villager.as_ref().unwrap();
+            assert_eq!(state.activity, VillagerActivity::Hide);
+            assert_eq!(state.hiding_place, Some(home));
+            assert_eq!(state.move_goal, VillagerMoveGoal::Hide);
+            assert!(state.target.is_some());
+        }
+        // Rapproché du lit : `SetHiddenState` compte puis efface au-delà de
+        // 300 ticks et `run_brain` revient à l'emploi du temps.
+        mob.position = Vector3::new(10.5, 65.0, 10.5);
+        {
+            let state = mob.villager.as_mut().unwrap();
+            clear_move(state);
+        }
+        for _ in 0..HIDE_MAX_TICKS + 5 {
+            mob.tick(&mut world, None);
+        }
+        let state = mob.villager.as_ref().unwrap();
+        assert_eq!(state.heard_bell_time, None);
+        assert_eq!(state.hiding_place, None);
+        assert_ne!(state.activity, VillagerActivity::Hide);
+    }
+
+    /// `CelebrateVillagersSurvivedRaid` : son 1/100 et feu d'artifice 1/200
+    /// (couleur `DyeColor.getFireworkColor`, `Flight = nextInt(3)`, forme
+    /// `BURST`), activités raid `PreRaid`/`Raid`.
+    #[test]
+    fn celebration_firework_et_activites_raid() {
+        data();
+        let fw = celebration_firework(14, 2);
+        assert_eq!(fw.flight, 2);
+        assert_eq!(fw.explosions.len(), 1);
+        assert_eq!(fw.explosions[0].shape(), crate::minecraft_data::FireworkShape::Burst);
+        assert_eq!(fw.explosions[0].colors, vec![DYE_FIREWORK_COLORS[14]]);
+
+        let mut world = flat_world();
+        let mut rng = 0x1357u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 120.0, 8.5),
+            &mut rng,
+        );
+        mob.no_gravity = true;
+        let ground = world.get_height(8.5, 8.5);
+        mob.position = Vector3::new(8.5, (ground + 10).max(120) as f32, 8.5);
+        assert!(
+            has_no_blocks_above(&world, mob.position),
+            "ciel visible (ground={ground}, pos={:?})",
+            mob.position
+        );
+        {
+            let state = mob.villager.as_mut().unwrap();
+            state.day_time = 500;
+            state.game_time = 1_001;
+            state.raid = VillagerRaidMemory {
+                activity: Some(VillagerRaidActivity::Raid),
+                victory: true,
+                active: false,
+            };
+        }
+        let mut celebrated = false;
+        let mut firework = None;
+        let sky_y = mob.position.y;
+        for _ in 0..4_000 {
+            // Le moteur n'applique pas `noGravity` à la physique générique :
+            // on maintient le villageois en l'air pour le test de ciel visible.
+            mob.position = Vector3::new(8.5, sky_y, 8.5);
+            mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+            mob.tick(&mut world, None);
+            if mob
+                .take_pending_mob_sounds()
+                .iter()
+                .any(|(s, _)| *s == "entity.villager.celebrate")
+            {
+                celebrated = true;
+            }
+            if let Some(state) = mob.villager.as_mut() {
+                let list = state.take_pending_fireworks();
+                if let Some(f) = list.into_iter().next() {
+                    firework = Some(f);
+                }
+            }
+            if celebrated && firework.is_some() {
+                break;
+            }
+        }
+        assert!(celebrated, "son de célébration 1/100");
+        let firework = firework.expect("feu d'artifice 1/200");
+        assert!((0..=2).contains(&firework.fireworks.flight));
+        let exp = &firework.fireworks.explosions[0];
+        assert_eq!(exp.shape(), crate::minecraft_data::FireworkShape::Burst);
+        assert_eq!(exp.colors.len(), 1);
+        assert!(DYE_FIREWORK_COLORS.contains(&exp.colors[0]));
+        assert!(firework.position.y > 120.0, "lancé aux yeux du villageois");
+        assert_eq!(
+            mob.villager.as_ref().unwrap().activity,
+            VillagerActivity::Raid
+        );
+
+        // Activités PRE_RAID / RAID.
+        let mut pre = mob.villager.as_ref().unwrap().clone();
+        pre.raid = VillagerRaidMemory {
+            activity: Some(VillagerRaidActivity::PreRaid),
+            victory: false,
+            active: true,
+        };
+        let mut mob2 = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 120.0, 8.5),
+            &mut rng,
+        );
+        mob2.no_gravity = true;
+        mob2.villager = Some(pre);
+        mob2.villager.as_mut().unwrap().day_time = 500;
+        mob2.tick(&mut world, None);
+        assert_eq!(
+            mob2.villager.as_ref().unwrap().activity,
+            VillagerActivity::PreRaid
+        );
+    }
+
+    /// `TradeWithVillager` et `YieldJobSite` (passe inter-mobs de
+    /// `app::mobs::update_mobs`) : partage entre villageois proches, approche
+    /// à 8 blocs, cession d'un `POTENTIAL_JOB_SITE`.
+    #[test]
+    fn social_pass_trade_with_villager_et_yield_job_site() {
+        data();
+        let mut world = flat_world();
+        let mut rng = 0x4444u32;
+        let mut a = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let mut b = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(9.5, 65.0, 8.5),
+            &mut rng,
+        );
+        for m in [&mut a, &mut b] {
+            let state = m.villager.as_mut().unwrap();
+            state.schedule = VillagerSchedule::Idle;
+            state.activity = VillagerActivity::Idle;
+            state.day_time = 500;
+            state.game_time = 1_200;
+            state.target = None;
+            state.move_goal = VillagerMoveGoal::None;
+        }
+        a.villager.as_mut().unwrap().inventory[0] = stack_of("bread", 64);
+        b.villager
+            .as_mut()
+            .unwrap()
+            .gossips
+            .add(LOCAL_PLAYER_UUID, GossipType::MinorPositive, 10);
+        let mut mobs = vec![a, b];
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        let a_state = mobs[0].villager.as_ref().unwrap();
+        assert_eq!(a_state.count_item("bread"), 32, "moitié jetée");
+        assert!(a_state
+            .pending_drops
+            .iter()
+            .any(|s| stack_is_named(*s, "bread") && s.count == 32));
+        assert_eq!(a_state.current_player_reputation(), 5, "potins partagés");
+
+        // Distance 6 (≤ 8, > sqrt 5) : approche mutuelle (`Socialize` 0.5).
+        let mut near = mobs;
+        near[0].position = Vector3::new(8.5, 65.0, 8.5);
+        near[1].position = Vector3::new(14.5, 65.0, 8.5);
+        for m in near.iter_mut() {
+            let state = m.villager.as_mut().unwrap();
+            state.pending_drops.clear();
+            state.target = None;
+            state.move_goal = VillagerMoveGoal::None;
+            state.activity = VillagerActivity::Idle;
+            state.schedule = VillagerSchedule::Idle;
+        }
+        villager_social_tick(&mut near, &world, &mut rng);
+        assert_eq!(
+            near[0].villager.as_ref().unwrap().move_goal,
+            VillagerMoveGoal::Socialize
+        );
+        assert_eq!(
+            near[1].villager.as_ref().unwrap().move_goal,
+            VillagerMoveGoal::Socialize
+        );
+        assert_eq!(
+            near[0].villager.as_ref().unwrap().target,
+            Some(near[1].position)
+        );
+
+        // `YieldJobSite` : le villageois `None` cède son potentiel au fermier.
+        let job = pos(12, 65, 12);
+        job_site(&mut world, job, "composter");
+        let mut yielder = spawn_villager(
+            Profession::None,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let mut taker = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(9.5, 65.0, 8.5),
+            &mut rng,
+        );
+        yielder.villager.as_mut().unwrap().potential_job_site = Some(job);
+        taker.villager.as_mut().unwrap().job_site = None;
+        let mut mobs = vec![yielder, taker];
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        assert_eq!(mobs[0].villager.as_ref().unwrap().potential_job_site, None);
+        let taker_state = mobs[1].villager.as_ref().unwrap();
+        assert_eq!(taker_state.potential_job_site, Some(job));
+        assert_eq!(taker_state.move_goal, VillagerMoveGoal::PotentialJobSite);
+        assert_eq!(taker_state.target, Some(pos_vec(job)));
+    }
+
+    /// `NearestItemSensor` + `GoToWantedItem` + ramassage villageois
+    /// (`WANTED_ITEMS` / `requestedItems`, `mobGriefing` requis).
+    #[test]
+    fn wanted_item_sensor_go_to_et_pickup() {
+        data();
+        let mut world = flat_world();
+        let mut rng = 0x5555u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        {
+            let state = mob.villager.as_mut().unwrap();
+            state.schedule = VillagerSchedule::Idle;
+            state.day_time = 500;
+            state.game_time = 100;
+            state.target = None;
+            state.move_goal = VillagerMoveGoal::None;
+        }
+        let bread_id = crate::minecraft_data::item_id_u16("bread").unwrap();
+        let mut item = crate::entity::ItemEntity::spawn_item(
+            bread_id,
+            bread_id,
+            3,
+            9,
+            65,
+            8,
+            &mut rng,
+        );
+        item.position = Vector3::new(11.0, 65.0, 8.5);
+        item.velocity = Vector3::new(0.0, 0.0, 0.0);
+        item.pickup_delay = 0;
+        let mut items = vec![item];
+        let mut mobs = vec![mob];
+        assign_villager_wanted_items(&mut mobs, &items, &world);
+        assert_eq!(
+            mobs[0].villager.as_ref().unwrap().wanted_item,
+            Some(items[0].position)
+        );
+        // GoToWantedItem : distance ≤ 4 et pas de cible → marche 0.5.
+        mobs[0].tick(&mut world, None);
+        {
+            let state = mobs[0].villager.as_ref().unwrap();
+            assert_eq!(state.move_goal, VillagerMoveGoal::WantedItem);
+            assert_eq!(state.target_speed, GO_TO_WANTED_ITEM_SPEED);
+            assert_eq!(state.target, Some(items[0].position));
+        }
+        // Ramassage au contact : AABB gonflée de (1, 0, 1).
+        items[0].position = Vector3::new(8.8, 65.0, 8.5);
+        let picked = villager_pickup_items(&mut mobs, &mut items, true);
+        assert_eq!(picked, 3);
+        assert!(items.is_empty());
+        let state = mobs[0].villager.as_ref().unwrap();
+        assert_eq!(state.count_item("bread"), 3);
+
+        // `mobGriefing` false : aucun ramassage.
+        let mut item2 = crate::entity::ItemEntity::spawn_item(
+            bread_id,
+            bread_id,
+            2,
+            8,
+            65,
+            8,
+            &mut rng,
+        );
+        item2.position = Vector3::new(8.7, 65.0, 8.5);
+        item2.pickup_delay = 0;
+        let mut items = vec![item2];
+        assert_eq!(villager_pickup_items(&mut mobs, &mut items, false), 0);
+        assert_eq!(items.len(), 1);
+        // Un item non voulu (terre) est ignoré.
+        let dirt = stack_of("dirt", 1);
+        assert!(!mobs[0]
+            .villager
+            .as_ref()
+            .unwrap()
+            .wants_to_pick_up(dirt));
+        assert_eq!(villager_pickup_items(&mut mobs, &mut items, true), 2);
+        assert!(items.is_empty());
+        assert_eq!(mobs[0].villager.as_ref().unwrap().count_item("bread"), 5);
+    }
+
+    /// Particules `HAPPY_VILLAGER` : événement 14 (commerce, promotion de
+    /// métier) résolu en 5 particules autour du mob, et `levelEvent 1505`
+    /// (`BoneMealItem.addGrowthParticles`) autour du bloc de culture.
+    #[test]
+    fn particules_happy_villager_et_level_event_1505() {
+        data();
+        let mut world = flat_world();
+        let mut v = VillagerState::new(Profession::Farmer, 1);
+        let player = [4, 5, 6, 7];
+        v.set_player_uuid(player);
+        assert!(v.apply_trade(0).is_some());
+        v.tick_merchant();
+        assert!(v
+            .pending_particle_events
+            .contains(&VillagerParticleEvent::HappyAroundSelf));
+        assert_eq!(v.current_player_reputation(), 2);
+
+        // Promotion de métier (`AssignProfessionFromJobSite`) → événement 14.
+        let lectern = pos(6, 65, 6);
+        world.set_block_world(
+            lectern.x,
+            lectern.y,
+            lectern.z,
+            crate::minecraft_data::id_by_name("lectern").unwrap(),
+        );
+        let mut none = VillagerState::new(Profession::None, 2);
+        none.potential_job_site = Some(lectern);
+        none.assign_profession_when_spawned = true;
+        assert!(assign_profession_from_job_site(
+            &mut none,
+            &world,
+            Vector3::new(0.5, 65.0, 0.5)
+        ));
+        assert!(none
+            .pending_particle_events
+            .contains(&VillagerParticleEvent::HappyAroundSelf));
+
+        // Résolution dans `run_brain` : 5 particules autour du villageois.
+        let mut rng = 0x6666u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        {
+            let state = mob.villager.as_mut().unwrap();
+            state.day_time = 500;
+            state.wander_pause = 10_000;
+            state
+                .pending_particle_events
+                .push(VillagerParticleEvent::HappyAroundSelf);
+            state.pending_particle_events.push(
+                VillagerParticleEvent::BoneMealGrowth {
+                    pos: pos(8, 65, 8),
+                    data: 0,
+                },
+            );
+        }
+        world.set_block_world(
+            8,
+            64,
+            8,
+            crate::minecraft_data::id_by_name("farmland").unwrap(),
+        );
+        world.set_block_world(
+            8,
+            65,
+            8,
+            crate::minecraft_data::id_by_name("wheat").unwrap(),
+        );
+        let state_id = world.get_state_world(8, 65, 8);
+        assert_eq!(
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(state_id)),
+            "wheat",
+            "bloc de culture posé (state={state_id})"
+        );
+        assert!(!crate::world::block::is_air_state(state_id));
+        mob.tick(&mut world, None);
+        let particles = mob.villager.as_mut().unwrap().take_pending_particles();
+        assert!(
+            particles.len() >= 5 + 1 + 5,
+            "5 autour + croissance + ... (len={})",
+            particles.len()
+        );
+        assert!(particles
+            .iter()
+            .all(|p| p.kind == VillagerParticleKind::HappyVillager));
+        let around: Vec<_> = particles
+            .iter()
+            .filter(|p| p.position.y > 65.8 && p.position.y < 68.0)
+            .collect();
+        assert!(around.len() >= 5, "particules autour du villageois");
+        assert!(
+            particles
+                .iter()
+                .any(|p| (p.position - Vector3::new(8.5, 65.5, 8.5)).magnitude() < 0.01),
+            "particule centrale de levelEvent 1505 au centre du bloc"
+        );
+    }
+
+    /// `BellBlockEntity.updateEntities` : une cloche qui tinte marque
+    /// `HEARD_BELL_TIME` pour les villageois à ≤ 32 blocs (throttle 60 ticks).
+    #[test]
+    fn cloche_entendue_pose_heard_bell_time() {
+        data();
+        let bell_pos = (300, 100, 300);
+        crate::world::block_entity::store(
+            bell_pos,
+            crate::world::block_entity::BlockEntity::Bell(
+                crate::world::block_entity::bell::BellState {
+                    shaking: true,
+                    ticks: 0,
+                    ..Default::default()
+                },
+            ),
+        );
+        let world = flat_world();
+        let mut rng = 0x8888u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(300.5, 100.0, 300.5),
+            &mut rng,
+        );
+        mob.villager.as_mut().unwrap().game_time = 50;
+        let mut mobs = vec![mob];
+        assert_eq!(hear_bells(&mut mobs, &world), 1);
+        let state = mobs[0].villager.as_ref().unwrap();
+        assert_eq!(state.heard_bell_time, Some(50));
+        let mut cloned = mobs[0].villager.clone().unwrap();
+        assert!(react_to_bell(&mut cloned, false));
+        // Throttle 60 ticks : un second tintement immédiat ne remarque rien.
+        mobs[0].villager.as_mut().unwrap().game_time = 60;
+        assert_eq!(hear_bells(&mut mobs, &world), 0);
+        assert_eq!(mobs[0].villager.as_ref().unwrap().heard_bell_time, Some(50));
+        let _ = crate::world::block_entity::take(bell_pos);
     }
 }

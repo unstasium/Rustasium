@@ -3068,6 +3068,9 @@ impl SavedVillager {
             crate::entity::villager::VillagerActivity::Restock => "restock",
             crate::entity::villager::VillagerActivity::Panic => "panic",
             crate::entity::villager::VillagerActivity::Trade => "trade",
+            crate::entity::villager::VillagerActivity::PreRaid => "pre_raid",
+            crate::entity::villager::VillagerActivity::Raid => "raid",
+            crate::entity::villager::VillagerActivity::Hide => "hide",
         };
         Self {
             profession: state.data.profession.id().to_string(),
@@ -3183,6 +3186,9 @@ impl SavedVillager {
             "restock" => VillagerActivity::Restock,
             "panic" => VillagerActivity::Panic,
             "trade" => VillagerActivity::Trade,
+            "pre_raid" => VillagerActivity::PreRaid,
+            "raid" => VillagerActivity::Raid,
+            "hide" => VillagerActivity::Hide,
             _ => VillagerActivity::Idle,
         };
         state.target = self.target.map(SavedVec3::to_vec);

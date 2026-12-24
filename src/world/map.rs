@@ -1519,6 +1519,235 @@ pub fn create_map(
     with_registry(|r| r.create_fresh(x, z, scale, true, false, dimension))
 }
 
+/// Cible créée pour une carte au trésor de cartographe
+/// (`MapItem.create` + `MapItem.renderBiomePreviewMap` +
+/// `MapItemSavedData.addTargetDecoration`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreasureMapTarget {
+    pub map_id: i32,
+    pub x: i32,
+    pub z: i32,
+}
+
+/// `ChunkGenerator.findNearestMapStructure` pour les tags d'exploration
+/// (`#minecraft:on_ocean_explorer_maps` → `monument`,
+/// `#minecraft:on_woodland_explorer_maps` → `mansion`) : placements
+/// `RandomSpread`, anneaux `k = 0..=100` chunks, `getPotentialStructureChunk`
+/// puis validation par un `StructureStart` non vide (`getStructureGeneratingAt`)
+/// et position `getLocatePos`.
+fn find_nearest_explorer_structure(
+    kind: crate::minecraft_data::TreasureMapKind,
+    origin: (i32, i32, i32),
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+) -> Option<(i32, i32, i32)> {
+    let names: &[&str] = match kind {
+        crate::minecraft_data::TreasureMapKind::OceanExplorer => {
+            &["monument", "ocean_monument"]
+        }
+        crate::minecraft_data::TreasureMapKind::WoodlandExplorer => {
+            &["mansion", "woodland_mansion"]
+        }
+    };
+    crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
+        let target_structures: Vec<usize> = names
+            .iter()
+            .filter_map(|name| gen.structures.by_short.get(*name).copied())
+            .collect();
+        if target_structures.is_empty() {
+            return None;
+        }
+        let mut sets: Vec<usize> = Vec::new();
+        for (set_index, set) in gen.structures.sets.iter().enumerate() {
+            if set
+                .entries
+                .iter()
+                .any(|(index, _)| target_structures.contains(index))
+                && matches!(
+                    set.placement,
+                    crate::world::gen::structure::placement::StructurePlacement::RandomSpread { .. }
+                )
+            {
+                sets.push(set_index);
+            }
+        }
+        if sets.is_empty() {
+            return None;
+        }
+        let seed = gen.structures.seed;
+        let player_chunk = (origin.0.div_euclid(16), origin.2.div_euclid(16));
+        let dist_sq = |a: (i32, i32, i32), b: (i32, i32, i32)| -> i64 {
+            let dx = (a.0 - b.0) as i64;
+            let dy = (a.1 - b.1) as i64;
+            let dz = (a.2 - b.2) as i64;
+            dx * dx + dy * dy + dz * dz
+        };
+        let mut best: Option<((i32, i32, i32), i64)> = None;
+        for radius in 0..=100i32 {
+            let mut found_this_radius = false;
+            for &set_index in &sets {
+                let placement = &gen.structures.sets[set_index].placement;
+                let crate::world::gen::structure::placement::StructurePlacement::RandomSpread {
+                    spacing,
+                    ..
+                } = placement
+                else {
+                    continue;
+                };
+                let spacing = *spacing;
+                'ring: for j in -radius..=radius {
+                    let edge_j = j == -radius || j == radius;
+                    for k in -radius..=radius {
+                        if !(edge_j || k == -radius || k == radius) {
+                            continue;
+                        }
+                        let chunk_x = player_chunk.0 + spacing * j;
+                        let chunk_z = player_chunk.1 + spacing * k;
+                        let (cx, cz) = placement.potential_chunk(seed, chunk_x, chunk_z);
+                        let Some(start) = gen.structure_start_for_set(set_index, cx, cz) else {
+                            continue;
+                        };
+                        if !target_structures.contains(&start.structure) || !start.is_valid() {
+                            continue;
+                        }
+                        found_this_radius = true;
+                        let pos = placement.locate_pos(cx, cz);
+                        let d = dist_sq(pos, origin);
+                        if best.map_or(true, |(_, best_d)| d < best_d) {
+                            best = Some((pos, d));
+                        }
+                        break 'ring;
+                    }
+                }
+            }
+            if found_this_radius {
+                return best.map(|(pos, _)| pos);
+            }
+        }
+        best.map(|(pos, _)| pos)
+    })
+    .flatten()
+}
+
+/// `MapItem.renderBiomePreviewMap` : colore la carte en prévisualisation des
+/// biomes du tag `#minecraft:water_on_map_outlines` (océans/rivières/marais en
+/// orange, contours terre en brun).
+fn render_biome_preview_map(
+    data: &mut MapItemSavedData,
+    gen: &crate::world::gen::chunk_gen::OverworldGenerator,
+) {
+    let scale = 1i32 << data.scale;
+    let l = data.center_x / scale - 64;
+    let i1 = data.center_z / scale - 64;
+    let water_biomes = gen
+        .structures
+        .biome_tags
+        .get("minecraft:water_on_map_outlines");
+    let mut watery = [false; MAP_PIXELS];
+    for j1 in 0..MAP_SIZE as i32 {
+        for k1 in 0..MAP_SIZE as i32 {
+            let biome = gen.biome_at((l + k1) * scale, 0, (i1 + j1) * scale);
+            watery[(j1 * MAP_SIZE as i32 + k1) as usize] = water_biomes.contains(&biome);
+        }
+    }
+    let is_watery = |x: i32, y: i32| -> bool {
+        if !(0..MAP_SIZE as i32).contains(&x) || !(0..MAP_SIZE as i32).contains(&y) {
+            return false;
+        }
+        watery[(y * MAP_SIZE as i32 + x) as usize]
+    };
+    for j2 in 1..(MAP_SIZE as i32 - 1) {
+        for k2 in 1..(MAP_SIZE as i32 - 1) {
+            let mut l2 = 0;
+            for l1 in -1..=1 {
+                for i2 in -1..=1 {
+                    if (l1 != 0 || i2 != 0) && is_watery(j2 + l1, k2 + i2) {
+                        l2 += 1;
+                    }
+                }
+            }
+            let mut brightness = Brightness::Lowest;
+            let mut color: u8 = 0;
+            if is_watery(j2, k2) {
+                // `MapColor.COLOR_ORANGE` (id 15).
+                color = 15;
+                if l2 > 7 && k2 % 2 == 0 {
+                    let angle = ((k2 as f32) + 0.0).sin() * 7.0;
+                    let bucket = ((j2 as f32 + angle) as i32 / 8) % 5;
+                    match bucket {
+                        0 | 4 => brightness = Brightness::Low,
+                        1 | 3 => brightness = Brightness::Normal,
+                        2 => brightness = Brightness::High,
+                        _ => {}
+                    }
+                } else if l2 > 7 {
+                    color = 0;
+                } else if l2 > 5 {
+                    brightness = Brightness::Normal;
+                } else if l2 > 3 {
+                    brightness = Brightness::Low;
+                } else if l2 > 1 {
+                    brightness = Brightness::Low;
+                }
+            } else if l2 > 0 {
+                // `MapColor.COLOR_BROWN` (id 26).
+                color = 26;
+                if l2 > 3 {
+                    brightness = Brightness::Normal;
+                } else {
+                    brightness = Brightness::Lowest;
+                }
+            }
+            if color != 0 {
+                data.set_color(j2, k2, packed_id(color, brightness));
+            }
+        }
+    }
+}
+
+/// `VillagerTrades.TreasureMapForEmeralds.getOffer` côté monde :
+/// `findNearestMapStructure(destination, origin, 100, true)` puis
+/// `MapItem.create(level, x, z, 2, true, true)`,
+/// `renderBiomePreviewMap` et `MapItemSavedData.addTargetDecoration`
+/// (`+`, type de destination). Retourne `None` si aucune structure n'existe.
+pub fn create_treasure_map(
+    kind: crate::minecraft_data::TreasureMapKind,
+    origin: (i32, i32, i32),
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+) -> Option<TreasureMapTarget> {
+    let target = find_nearest_explorer_structure(kind, origin, seed, dimension)?;
+    let dim_key = DimensionKey::from_builtin(dimension);
+    let map_id = with_registry(|reg| {
+        let id = reg.create_fresh(
+            target.0 as f64,
+            target.2 as f64,
+            2,
+            true,
+            true,
+            dim_key,
+        );
+        if let Some(data) = reg.get_mut(id) {
+            crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
+                render_biome_preview_map(data, gen);
+            });
+            data.add_decoration(
+                kind.decoration(),
+                "+",
+                target.0 as f64,
+                target.2 as f64,
+                180.0,
+            );
+        }
+        id
+    });
+    Some(TreasureMapTarget {
+        map_id,
+        x: target.0,
+        z: target.2,
+    })
+}
+
 /// Zoom (`map_scale_direction = 1`) : nouvel id.
 pub fn zoom_map(id: i32) -> Option<i32> {
     with_registry(|r| r.scale_map(id, 1))
@@ -2218,6 +2447,68 @@ mod tests {
         }
         assert_eq!(map.colors, map2.colors);
         let _ = world;
+    }
+
+    /// Carte au trésor de cartographe : `findNearestMapStructure` pour les
+    /// tags d'exploration, `MapItem.create(level, x, z, 2, true, true)`,
+    /// `renderBiomePreviewMap` et décoration `+` (monument / manoir).
+    #[test]
+    fn carte_au_tresor_trouve_structure_et_cree_donnees() {
+        use crate::minecraft_data::TreasureMapKind;
+        use crate::world::gen::dimension::Dimension;
+        let origin = (8, 64, 8);
+        let ocean = find_nearest_explorer_structure(
+            TreasureMapKind::OceanExplorer,
+            origin,
+            42,
+            Dimension::Overworld,
+        )
+        .expect("monument de la graine 42");
+        let mansion = find_nearest_explorer_structure(
+            TreasureMapKind::WoodlandExplorer,
+            origin,
+            42,
+            Dimension::Overworld,
+        )
+        .expect("manoir de la graine 42");
+        assert_ne!(ocean.0, mansion.0);
+        assert!(
+            ocean.0 % 16 == 0 && ocean.2 % 16 == 0,
+            "getLocatePos d'un random_spread aligné sur 16 : {ocean:?}"
+        );
+        // Le Nether n'a pas de monument/manoir.
+        assert!(find_nearest_explorer_structure(
+            TreasureMapKind::OceanExplorer,
+            origin,
+            42,
+            Dimension::Nether,
+        )
+        .is_none());
+
+        let target = create_treasure_map(
+            TreasureMapKind::OceanExplorer,
+            origin,
+            42,
+            Dimension::Overworld,
+        )
+        .expect("carte monument");
+        assert_eq!((target.x, target.z), (ocean.0, ocean.2));
+        let data = map_data(target.map_id).expect("MapItemSavedData enregistrée");
+        assert_eq!(data.scale, 2);
+        assert!(data.tracking_position);
+        assert!(data.unlimited_tracking);
+        assert_eq!(data.dimension, DimensionKey::OVERWORLD);
+        // `createFresh` centre sur la grille 128 × (1 << 2) = 512.
+        let grid = 128 * 4;
+        assert_eq!((data.center_x + 64).rem_euclid(grid), grid / 2);
+        assert_eq!((data.center_z + 64).rem_euclid(grid), grid / 2);
+        let decoration = data.decorations.get("+").expect("décoration cible +");
+        assert_eq!(decoration.kind, MapDecorationType::Monument);
+        // Le rendu biome (`water_on_map_outlines`) remplit des pixels.
+        assert!(
+            data.colors.iter().any(|&c| c != 0),
+            "renderBiomePreviewMap doit colorer la prévisualisation"
+        );
     }
 }
 

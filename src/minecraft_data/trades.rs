@@ -38,6 +38,18 @@
 //     `nextFloat() > 0.8`) donnent `display.color` ; `leather_horse_armor`
 //     (`DyeableHorseArmorItem`, pas `DyeableArmorItem`) n'est pas teint et ne
 //     consomme aucun tirage ;
+//   - `EnchantedItemForEmeralds` → `EnchantmentHelper.enchantItem(rng, stack,
+//     i, false)` : enchantements réels du registre (`minecraft_data::enchant`,
+//     découvrables non trésor applicables à l'item, `minCost`/`maxCost`,
+//     tirage pondéré par la rareté, compatibilités) posés dans
+//     `Enchantments` ; prix `min(base + i, 64)` avec `i = 5 + nextInt(15)` ;
+//   - `EnchantBookForEmeralds` → un enchantement **tradeable** réel, niveau
+//     `1..=max`, prix `2 + nextInt(5 + 10*i) + 3*i` (×2 trésor) borné à 64,
+//     posé dans `StoredEnchantments` (`EnchantedBookItem.createForEnchantment`) ;
+//   - `TippedArrowForItemsAndEmeralds` → potion tirée parmi les potions
+//     brassables à effets (`PotionBrewing.isBrewablePotion` +
+//     `!getEffects().isEmpty()`) et `Potion: "minecraft:<nom>"` posé sur la
+//     flèche (`PotionUtils.setPotion`) ;
 //   - `TreasureMapForEmeralds` → `MapItem.create` + `addTargetDecoration` +
 //     `setHoverName` : destination/décoration (`monument`/`mansion`) portées
 //     par [`TreasureMapKind`] et [`TradeSellTag::TreasureMap`] ; une fois une
@@ -45,29 +57,33 @@
 //     `merchant_offer_to_nbt` écrivent `map`, `Decorations` et
 //     `display.{Name,MapColor}` via [`treasure_map_tag`] ; le côté
 //     `MapItemSavedData` relit ces `Decorations` via [`apply_map_decorations`]
-//     (`tickCarriedBy`, l.193-211).
+//     (`tickCarriedBy`, l.193-211). La cible est résolue au moment de
+//     l'échange par `world::map::create_treasure_map` (`app::containers`).
+//
+// `ItemMeta` ne modélise qu'une liste `Enchantments` : pour un livre enchanté,
+// `sell_meta()` expose les enchantements pour l'affichage/l'inventaire, mais
+// `sell_tag_nbt()` écrit fidèlement `StoredEnchantments` ; un livre importé
+// depuis Java est relu depuis `StoredEnchantments`.
 //
 // `merchant_offer_to_nbt` écrit ces tags dans `sell.tag` ; les compounds
 // importés restent conservés bruts (`MerchantOfferEntry.raw` / `offer_raw`) et
 // `merchant_offer_from_nbt` relit les métadonnées connues (ragoût, teinture,
-// carte) dans `sell_tag`.
+// enchantements, potion, carte) dans `sell_tag`.
 //
 // ## Écarts restants
 //
-//   - `EnchantedItemForEmeralds` : prix `min(base + i, 64)` avec
-//     `i = 5 + nextInt(15)`, item vendu non enchanté ;
-//   - `EnchantBookForEmeralds` : enchantement et niveau tirés du registre
-//     `minecraft_data::enchant`, prix `2 + nextInt(5 + 10*i) + 3*i` borné à 64,
-//     livre vendu sans enchantement ;
-//   - `TippedArrowForItemsAndEmeralds` : flèche non teintée (potion absente) ;
-//   - `TreasureMapForEmeralds` : la recherche de structure
-//     (`ServerLevel.findNearestMapStructure`, `renderBiomePreviewMap`,
-//     allocation d'un id de carte et `MapItemSavedData`) n'est pas disponible
-//     dans ce module pur ; `trades_for` émet donc une carte avec sa
-//     destination/décoration, et l'appelant fournit `map_id` + position cible à
-//     `with_treasure_target` (sinon `sell_tag_nbt` reste vide pour la carte) ;
+//   - `EnchantedItemForEmeralds` : la liste d'enchantements est stockée dans un
+//     tableau `Copy` de 8 entrées (Vanilla en produit au plus 4 pour ces
+//     offres ; au-delà, troncature documentée) ;
+//   - `TippedArrowForItemsAndEmeralds` : l'ordre de `Registry.stream()` Java
+//     n'est pas déterministe ; le tirage suit l'ordre canonique de
+//     `Potions.java` (`TIPPED_ARROW_POTIONS`), même ensemble de potions ;
+//   - `TreasureMapForEmeralds` : si aucune structure n'existe autour de
+//     l'origine, l'offre reste une carte sans cible (Vanilla n'émettrait pas
+//     l'offre) ; `renderBiomePreviewMap` est porté avec le tag
+//     `water_on_map_outlines` réel ;
 //   - `ItemStack` n'a pas de champ `tag` : les tags bruts hors métadonnées
-//     connues (enchantements, `BlockEntityTag`, clés inconnues) d'une offre
+//     connues (clés inconnues, enchantements/potions hors registre) d'une offre
 //     importée restent portés par `MerchantOfferEntry.raw`/`offer_raw` et
 //     réécrits tels quels, pas inspectables depuis `TradeOffer` seul.
 //
@@ -84,7 +100,7 @@
 // faire paniquer le jeu ; l'offre est alors ignorée.
 
 use crate::inventory::ItemStack;
-use crate::minecraft_data::{ItemMeta, StewEffect};
+use crate::minecraft_data::{all_enchantments, can_enchant, ItemMeta, StewEffect};
 use crate::world::map::MapDecorationType;
 use mc_anvil::nbt::Tag;
 
@@ -208,6 +224,155 @@ impl TreasureMapKind {
     }
 }
 
+/// Nombre maximal d'enchantements portés par une offre `EnchantedItemForEmeralds`
+/// (borne du stockage `Copy` ; Vanilla en produit au plus 4 en pratique).
+pub const MAX_TRADE_ENCHANTMENTS: usize = 8;
+
+/// Un enchantement d'une offre de villageois, stocké par index du registre
+/// [`crate::minecraft_data::all_enchantments`] pour rester `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TradeEnchantment {
+    /// Index dans le registre d'enchantements (ordre de `all_enchantments`).
+    pub index: u8,
+    /// Niveau appliqué (`EnchantmentInstance.level`).
+    pub level: u8,
+}
+
+impl TradeEnchantment {
+    /// Construit l'entrée depuis un identifiant (`sharpness` ou
+    /// `minecraft:sharpness`) et un niveau ; `None` si inconnu ou niveau nul.
+    pub fn from_id(id: &str, level: i32) -> Option<Self> {
+        if !(1..=u8::MAX as i32).contains(&level) {
+            return None;
+        }
+        let short = id.strip_prefix("minecraft:").unwrap_or(id);
+        let index = all_enchantments().iter().position(|e| e.name == short)?;
+        Some(Self {
+            index: u8::try_from(index).ok()?,
+            level: level as u8,
+        })
+    }
+
+    /// Identifiant court de l'enchantement (`sharpness`).
+    pub fn id(self) -> Option<&'static str> {
+        all_enchantments()
+            .get(usize::from(self.index))
+            .map(|e| e.name.as_str())
+    }
+
+    /// Niveau de l'enchantement.
+    pub fn level(self) -> i32 {
+        i32::from(self.level)
+    }
+
+    /// Convertit en `EnchantmentInstance` pour `ItemMeta`.
+    pub fn to_instance(self) -> Option<crate::minecraft_data::EnchantmentInstance> {
+        Some(crate::minecraft_data::EnchantmentInstance::new(
+            self.id()?,
+            self.level(),
+        ))
+    }
+}
+
+/// Potions Vanilla du registre (`Potions.java`), noms courts.
+pub const VANILLA_POTIONS: [&str; 43] = [
+    "empty",
+    "water",
+    "mundane",
+    "thick",
+    "awkward",
+    "night_vision",
+    "long_night_vision",
+    "invisibility",
+    "long_invisibility",
+    "leaping",
+    "long_leaping",
+    "strong_leaping",
+    "fire_resistance",
+    "long_fire_resistance",
+    "swiftness",
+    "long_swiftness",
+    "strong_swiftness",
+    "slowness",
+    "long_slowness",
+    "strong_slowness",
+    "turtle_master",
+    "long_turtle_master",
+    "strong_turtle_master",
+    "water_breathing",
+    "long_water_breathing",
+    "healing",
+    "strong_healing",
+    "harming",
+    "strong_harming",
+    "poison",
+    "long_poison",
+    "strong_poison",
+    "regeneration",
+    "long_regeneration",
+    "strong_regeneration",
+    "strength",
+    "long_strength",
+    "strong_strength",
+    "weakness",
+    "long_weakness",
+    "luck",
+    "slow_falling",
+    "long_slow_falling",
+];
+
+/// Potions éligibles à `TippedArrowForItemsAndEmeralds` :
+/// `!getEffects().isEmpty() && PotionBrewing.isBrewablePotion(potion)`
+/// (cibles de `POTION_MIXES` avec effets ; `luck` n'a aucun mix, les potions
+/// de base n'ont pas d'effet). Ordre du registre `Potions.java` (l'ordre de
+/// `Registry.stream()` Java n'est pas déterminé par le codec).
+pub const TIPPED_ARROW_POTIONS: [&str; 37] = [
+    "night_vision",
+    "long_night_vision",
+    "invisibility",
+    "long_invisibility",
+    "leaping",
+    "long_leaping",
+    "strong_leaping",
+    "fire_resistance",
+    "long_fire_resistance",
+    "swiftness",
+    "long_swiftness",
+    "strong_swiftness",
+    "slowness",
+    "long_slowness",
+    "strong_slowness",
+    "turtle_master",
+    "long_turtle_master",
+    "strong_turtle_master",
+    "water_breathing",
+    "long_water_breathing",
+    "healing",
+    "strong_healing",
+    "harming",
+    "strong_harming",
+    "poison",
+    "long_poison",
+    "strong_poison",
+    "regeneration",
+    "long_regeneration",
+    "strong_regeneration",
+    "strength",
+    "long_strength",
+    "strong_strength",
+    "weakness",
+    "long_weakness",
+    "slow_falling",
+    "long_slow_falling",
+];
+
+/// Résout un nom de potion Vanilla vers sa chaîne statique (`minecraft:`
+/// ignoré).
+pub fn vanilla_potion_name(name: &str) -> Option<&'static str> {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    VANILLA_POTIONS.iter().copied().find(|p| *p == short)
+}
+
 /// Métadonnées NBT générées par `VillagerTrades.ItemListing.getOffer` sur la
 /// pile vendue (`TradeOffer::sell_tag`). Le variant est `Copy` pour préserver
 /// `TradeOffer: Copy` ; les méthodes le convertissent en NBT/`ItemMeta`.
@@ -228,6 +393,23 @@ pub enum TradeSellTag {
     DyedArmor {
         color: i32,
     },
+    /// `EnchantedItemForEmeralds` : `EnchantmentHelper.enchantItem` pose les
+    /// enchantements dans `Enchantments` sur l'item vendu.
+    Enchantments {
+        entries: [TradeEnchantment; MAX_TRADE_ENCHANTMENTS],
+        len: u8,
+    },
+    /// `EnchantBookForEmeralds` :
+    /// `EnchantedBookItem.createForEnchantment` pose un unique enchantement
+    /// dans `StoredEnchantments`.
+    EnchantedBook {
+        enchantment: TradeEnchantment,
+    },
+    /// `TippedArrowForItemsAndEmeralds` : `PotionUtils.setPotion(..., potion)`
+    /// pose `Potion: "minecraft:<nom>"` sur la flèche vendue.
+    TippedArrow {
+        potion: &'static str,
+    },
     /// `TreasureMapForEmeralds` : destination/décoration, et `map_id` +
     /// position cible une fois `with_treasure_target` appelé (la recherche de
     /// structure n'existe pas dans ce module pur).
@@ -237,6 +419,23 @@ pub enum TradeSellTag {
         target_x: Option<i32>,
         target_z: Option<i32>,
     },
+}
+
+/// Compound `{id: "minecraft:<nom>", lvl: short}` d'un enchantement
+/// (`EnchantmentHelper.storeEnchantment`, 1.20.1).
+fn enchantment_compound(id: &str, level: i32) -> Tag {
+    let full = if id.starts_with("minecraft:") {
+        id.to_string()
+    } else {
+        format!("minecraft:{id}")
+    };
+    Tag::Compound(vec![
+        ("id".to_string(), Tag::String(full)),
+        (
+            "lvl".to_string(),
+            Tag::Short(level.clamp(i16::MIN as i32, i16::MAX as i32) as i16),
+        ),
+    ])
 }
 
 /// `MapItemSavedData.addTargetDecoration(ItemStack, BlockPos, "+", Type)` :
@@ -397,6 +596,43 @@ impl TradeOffer {
         }
     }
 
+    /// Fixe les enchantements d'une offre (`EnchantedItemForEmeralds`) depuis
+    /// des couples `(id, niveau)` du registre ; retourne `false` si un
+    /// enchantement est inconnu ou dépasse [`MAX_TRADE_ENCHANTMENTS`].
+    pub fn with_enchantments(mut self, list: &[(&str, i32)]) -> Self {
+        if list.is_empty() || list.len() > MAX_TRADE_ENCHANTMENTS {
+            return self;
+        }
+        let mut entries = [TradeEnchantment::default(); MAX_TRADE_ENCHANTMENTS];
+        for (index, (id, level)) in list.iter().enumerate() {
+            let Some(enchantment) = TradeEnchantment::from_id(id, *level) else {
+                return self;
+            };
+            entries[index] = enchantment;
+        }
+        self.sell_tag = TradeSellTag::Enchantments {
+            entries,
+            len: list.len() as u8,
+        };
+        self
+    }
+
+    /// Fixe l'unique enchantement d'un livre (`EnchantBookForEmeralds`).
+    pub fn with_enchanted_book(mut self, id: &str, level: i32) -> Self {
+        if let Some(enchantment) = TradeEnchantment::from_id(id, level) {
+            self.sell_tag = TradeSellTag::EnchantedBook { enchantment };
+        }
+        self
+    }
+
+    /// Fixe la potion d'une flèche teintée (`TippedArrowForItemsAndEmeralds`).
+    pub fn with_tipped_arrow(mut self, potion: &str) -> Self {
+        if let Some(potion) = vanilla_potion_name(potion) {
+            self.sell_tag = TradeSellTag::TippedArrow { potion };
+        }
+        self
+    }
+
     /// `ItemMeta` portée par `sell_tag` pour ce qu'`ItemMeta` modélise
     /// (ragoût : `stew_effects` ; armure teinte : `display_color` ; carte :
     /// `map_id` seul — `Decorations`/nom traduit passent par
@@ -418,7 +654,38 @@ impl TradeOffer {
                 display_color: Some(color),
                 ..ItemMeta::default()
             }),
-            TradeSellTag::TreasureMap { map_id, .. } => map_id.map(ItemMeta::with_map_id),
+            TradeSellTag::Enchantments { entries, len } => {
+                let enchantments = entries
+                    .iter()
+                    .take(usize::from(len).min(MAX_TRADE_ENCHANTMENTS))
+                    .filter_map(|e| e.to_instance())
+                    .collect();
+                Some(ItemMeta {
+                    enchantments,
+                    ..ItemMeta::default()
+                })
+            }
+            TradeSellTag::EnchantedBook { enchantment } => Some(ItemMeta {
+                enchantments: enchantment.to_instance().into_iter().collect(),
+                ..ItemMeta::default()
+            }),
+            TradeSellTag::TippedArrow { potion } => Some(ItemMeta {
+                potion: Some(potion.to_string()),
+                ..ItemMeta::default()
+            }),
+            TradeSellTag::TreasureMap { kind, map_id, .. } => map_id.map(|id| {
+                let mut meta = ItemMeta::with_map_id(id);
+                let name = crate::minecraft_data::lang(kind.display_name());
+                meta.custom_name = Some(if name.is_empty() {
+                    match kind {
+                        TreasureMapKind::OceanExplorer => "Ocean Explorer Map".to_string(),
+                        TreasureMapKind::WoodlandExplorer => "Woodland Explorer Map".to_string(),
+                    }
+                } else {
+                    name.to_string()
+                });
+                meta
+            }),
         }
     }
 
@@ -429,8 +696,21 @@ impl TradeOffer {
     pub fn sell_tag_nbt(&self) -> Option<Tag> {
         match self.sell_tag {
             TradeSellTag::None => None,
-            TradeSellTag::SuspiciousStew { .. } | TradeSellTag::DyedArmor { .. } => {
-                self.sell_meta().map(|meta| meta.to_nbt())
+            TradeSellTag::SuspiciousStew { .. }
+            | TradeSellTag::DyedArmor { .. }
+            | TradeSellTag::Enchantments { .. }
+            | TradeSellTag::TippedArrow { .. } => self.sell_meta().map(|meta| meta.to_nbt()),
+            TradeSellTag::EnchantedBook { enchantment } => {
+                let id = enchantment.id()?;
+                let mut tag = Tag::Compound(Vec::new());
+                tag.set(
+                    "StoredEnchantments",
+                    Tag::List {
+                        elem_type: 10,
+                        items: vec![enchantment_compound(id, enchantment.level())],
+                    },
+                );
+                Some(tag)
             }
             TradeSellTag::TreasureMap {
                 kind,
@@ -704,12 +984,72 @@ fn trade_sell_tag_from_nbt(sell: &Tag) -> TradeSellTag {
         "leather_helmet" | "leather_chestplate" | "leather_leggings" | "leather_boots" => {
             match ItemMeta::from_nbt(item_tag).display_color {
                 Some(color) => TradeSellTag::DyedArmor { color },
-                None => TradeSellTag::None,
+                None => parse_enchantments_sell_tag(item_tag).unwrap_or(TradeSellTag::None),
             }
         }
         "filled_map" => parse_treasure_map_sell_tag(item_tag),
-        _ => TradeSellTag::None,
+        "enchanted_book" => parse_stored_enchantment_sell_tag(item_tag).unwrap_or(TradeSellTag::None),
+        "tipped_arrow" => item_tag
+            .get("Potion")
+            .and_then(Tag::as_str)
+            .and_then(vanilla_potion_name)
+            .map(|potion| TradeSellTag::TippedArrow { potion })
+            .unwrap_or(TradeSellTag::None),
+        _ => parse_enchantments_sell_tag(item_tag).unwrap_or(TradeSellTag::None),
     }
+}
+
+/// Relit une liste d'enchantements (`Enchantments` ou `StoredEnchantments`).
+fn parse_enchantment_list(list: &Tag) -> Option<Vec<TradeEnchantment>> {
+    let items = list.as_list()?;
+    let mut out = Vec::new();
+    for item in items {
+        let c = item.as_compound()?;
+        let field = |name: &str| c.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        let id = field("id").and_then(Tag::as_str)?;
+        let level = field("lvl")
+            .or_else(|| field("level"))
+            .and_then(nbt_int)
+            .unwrap_or(0);
+        let enchantment = TradeEnchantment::from_id(id, level)?;
+        out.push(enchantment);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Enchantements d'un item (`Enchantments`), dans la limite du stockage
+/// `Copy` de [`TradeSellTag::Enchantments`].
+fn parse_enchantments_sell_tag(item_tag: &Tag) -> Option<TradeSellTag> {
+    let list = item_tag.get("Enchantments")?;
+    let parsed = parse_enchantment_list(list)?;
+    let mut entries = [TradeEnchantment::default(); MAX_TRADE_ENCHANTMENTS];
+    let mut len = 0usize;
+    for enchantment in parsed.into_iter().take(MAX_TRADE_ENCHANTMENTS) {
+        entries[len] = enchantment;
+        len += 1;
+    }
+    Some(TradeSellTag::Enchantments {
+        entries,
+        len: len as u8,
+    })
+}
+
+/// Unique `StoredEnchantments` d'un livre enchanté.
+fn parse_stored_enchantment_sell_tag(item_tag: &Tag) -> Option<TradeSellTag> {
+    let list = item_tag
+        .get("StoredEnchantments")
+        .or_else(|| item_tag.get("Enchantments"))?;
+    let parsed = parse_enchantment_list(list)?;
+    if parsed.len() != 1 {
+        return None;
+    }
+    Some(TradeSellTag::EnchantedBook {
+        enchantment: parsed[0],
+    })
 }
 
 /// Relit `map`, `Decorations` (`id: "+"`) et la cible de la carte au trésor.
@@ -1813,18 +2153,155 @@ fn boat_for_type(villager_type: &str) -> &'static str {
     }
 }
 
-/// Prix d'un `EnchantBookForEmeralds` : enchantement tradeable tiré du
-/// registre, niveau `1..=max`, puis `2 + nextInt(5 + 10*i) + 3*i` borné à 64.
-fn enchanted_book_price(rng: &mut Rng) -> u8 {
-    let tradeable: Vec<_> = super::enchant::all_enchantments()
+/// `Item.getEnchantmentValue()` (1.20.1) pour les items vendus enchantés :
+/// outils/épées par palier (`Tiers`), armures par matériau
+/// (`ArmorMaterials`), canne à pêche et armes à projectile valent 1, le reste
+/// 0 (non enchantable).
+fn item_enchantment_value(name: &str) -> i32 {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    if matches!(name, "book" | "enchanted_book" | "fishing_rod" | "bow" | "crossbow") {
+        return 1;
+    }
+    let armor = name.ends_with("_helmet")
+        || name.ends_with("_chestplate")
+        || name.ends_with("_leggings")
+        || name.ends_with("_boots");
+    if armor {
+        return match name.split('_').next().unwrap_or("") {
+            "leather" => 15,
+            "chainmail" => 12,
+            "iron" => 9,
+            "golden" => 25,
+            "diamond" => 10,
+            "turtle" => 9,
+            "netherite" => 15,
+            _ => 0,
+        };
+    }
+    let tool = name.ends_with("_sword")
+        || name.ends_with("_pickaxe")
+        || name.ends_with("_axe")
+        || name.ends_with("_shovel")
+        || name.ends_with("_hoe");
+    if tool {
+        return match name.split('_').next().unwrap_or("") {
+            "wooden" => 15,
+            "stone" => 5,
+            "iron" => 14,
+            "diamond" => 10,
+            "golden" => 22,
+            "netherite" => 15,
+            _ => 0,
+        };
+    }
+    0
+}
+
+/// `EnchantmentHelper.getAvailableEnchantmentResults(level, stack, false)` :
+/// enchantements découvrables non trésor applicables à l'item, chacun avec le
+/// plus haut niveau dont `[getMinCost, getMaxCost]` encadre `level`.
+fn available_enchantment_results(level: i32, item: &str) -> Vec<TradeEnchantment> {
+    let mut out = Vec::new();
+    for e in all_enchantments() {
+        if e.is_treasure || !e.discoverable || !can_enchant(item, &e.name) {
+            continue;
+        }
+        for lvl in (1..=e.max_level).rev() {
+            let min = super::enchant::min_cost(&e.name, lvl);
+            let max = super::enchant::max_cost(&e.name, lvl);
+            if level >= min && level <= max {
+                if let Some(inst) = TradeEnchantment::from_id(&e.name, lvl) {
+                    out.push(inst);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `WeightedRandom.getRandomItem` pondéré par `Enchantment.getWeight` (rareté).
+fn pick_weighted_enchantment(
+    list: &[TradeEnchantment],
+    rng: &mut Rng,
+) -> Option<TradeEnchantment> {
+    if list.is_empty() {
+        return None;
+    }
+    let weight = |e: &TradeEnchantment| -> i32 {
+        e.id()
+            .and_then(super::enchant::enchantment)
+            .map(|en| en.weight.max(1))
+            .unwrap_or(1)
+    };
+    let total: i32 = list.iter().map(weight).sum();
+    if total <= 0 {
+        return None;
+    }
+    let mut pick = rng.next_i32(total);
+    for inst in list {
+        pick -= weight(inst);
+        if pick < 0 {
+            return Some(*inst);
+        }
+    }
+    list.last().copied()
+}
+
+/// `EnchantmentHelper.enchantItem(rng, new ItemStack(item), level, false)` :
+/// renvoie la liste d'enchantements tirés (sans appliquer à une pile).
+fn enchant_item_for_trade(item: &str, level: i32, rng: &mut Rng) -> Vec<TradeEnchantment> {
+    let value = item_enchantment_value(item);
+    if value <= 0 {
+        return Vec::new();
+    }
+    let mut level = level
+        + 1
+        + rng.next_i32(value / 4 + 1)
+        + rng.next_i32(value / 4 + 1);
+    let f = (rng.next_f32() + rng.next_f32() - 1.0) * 0.15;
+    level = ((level as f32 + level as f32 * f).round() as i32).max(1);
+    let mut available = available_enchantment_results(level, item);
+    let mut chosen: Vec<TradeEnchantment> = Vec::new();
+    if let Some(inst) = pick_weighted_enchantment(&available, rng) {
+        chosen.push(inst);
+    }
+    if !chosen.is_empty() {
+        while rng.next_i32(50) <= level {
+            if let Some(last) = chosen.last().copied() {
+                let last_id = last.id().unwrap_or("");
+                available.retain(|e| {
+                    e.id().is_some_and(|id| {
+                        id != last_id && super::enchant::are_compatible(id, last_id)
+                    })
+                });
+            }
+            if available.is_empty() {
+                break;
+            }
+            if let Some(inst) = pick_weighted_enchantment(&available, rng) {
+                chosen.push(inst);
+            }
+            level /= 2;
+        }
+    }
+    chosen
+}
+
+/// `EnchantBookForEmeralds.getOffer` : enchantement **tradeable** tiré du
+/// registre, niveau `getMinLevel()..=getMaxLevel()` (1..=max), puis prix
+/// `2 + nextInt(5 + 10*i) + 3*i` (×2 si trésor), borné à 64.
+fn roll_enchanted_book(rng: &mut Rng) -> Option<(TradeEnchantment, u8)> {
+    let tradeable: Vec<_> = all_enchantments()
         .iter()
         .filter(|e| e.tradeable)
         .collect();
     if tradeable.is_empty() {
-        return 2 + rng.next_i32(5) as u8;
+        return None;
     }
     let ench = tradeable[rng.next_bounded(tradeable.len())];
     let level = 1 + rng.next_i32(ench.max_level.max(1));
+    let enchantment = TradeEnchantment::from_id(&ench.name, level)?;
     let mut price = 2 + rng.next_i32(5 + level * 10) + 3 * level;
     if ench.is_treasure {
         price *= 2;
@@ -1832,7 +2309,28 @@ fn enchanted_book_price(rng: &mut Rng) -> u8 {
     if price > 64 {
         price = 64;
     }
-    price.max(1) as u8
+    Some((enchantment, price.max(1) as u8))
+}
+
+/// `EnchantedItemForEmeralds` : `i = 5 + nextInt(15)`, item enchanté par
+/// `EnchantmentHelper.enchantItem(..., i, false)` et prix `min(base + i, 64)`.
+fn apply_enchanted_item_offer(
+    offer: &mut TradeOffer,
+    items: &[TradeEnchantment],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let mut entries = [TradeEnchantment::default(); MAX_TRADE_ENCHANTMENTS];
+    let mut len = 0usize;
+    for item in items.iter().take(MAX_TRADE_ENCHANTMENTS) {
+        entries[len] = *item;
+        len += 1;
+    }
+    offer.sell_tag = TradeSellTag::Enchantments {
+        entries,
+        len: len as u8,
+    };
 }
 
 /// Instancie un listing en offre concrète (`ItemListing.getOffer`).
@@ -1933,26 +2431,31 @@ fn make_offer(listing: &Listing, rng: &mut Rng, villager_type: &str) -> Option<T
             multiplier,
         } => {
             let i = 5 + rng.next_i32(15);
+            let enchantments = enchant_item_for_trade(item, i, rng);
             let cost = (base_cost as i32 + i).min(64).max(1) as u8;
-            TradeOffer::new(
+            let mut offer = TradeOffer::new(
                 stack("emerald", cost),
                 None,
                 stack(item, 1),
                 uses,
                 xp,
                 multiplier,
-            )
+            );
+            apply_enchanted_item_offer(&mut offer, &enchantments);
+            offer
         }
         Listing::EnchantedBook { xp } => {
-            let cost = enchanted_book_price(rng);
-            TradeOffer::new(
+            let (enchantment, cost) = roll_enchanted_book(rng)?;
+            let mut offer = TradeOffer::new(
                 stack("emerald", cost),
                 Some(stack("book", 1)),
                 stack("enchanted_book", 1),
                 12,
                 xp,
                 0.2,
-            )
+            );
+            offer.sell_tag = TradeSellTag::EnchantedBook { enchantment };
+            offer
         }
         Listing::TippedArrow {
             from,
@@ -1962,14 +2465,20 @@ fn make_offer(listing: &Listing, rng: &mut Rng, villager_type: &str) -> Option<T
             emerald_cost,
             uses,
             xp,
-        } => TradeOffer::new(
-            stack("emerald", emerald_cost),
-            Some(stack(from, from_count)),
-            stack(to, to_count),
-            uses,
-            xp,
-            0.05,
-        ),
+        } => {
+            let potion =
+                TIPPED_ARROW_POTIONS[rng.next_bounded(TIPPED_ARROW_POTIONS.len())];
+            let mut offer = TradeOffer::new(
+                stack("emerald", emerald_cost),
+                Some(stack(from, from_count)),
+                stack(to, to_count),
+                uses,
+                xp,
+                0.05,
+            );
+            offer.sell_tag = TradeSellTag::TippedArrow { potion };
+            offer
+        }
         Listing::VillagerTypeBoat { cost, uses, xp } => TradeOffer::new(
             stack("emerald", cost),
             None,
@@ -2127,6 +2636,14 @@ mod tests {
 
     fn stack_of(name: &str, count: u8) -> ItemStack {
         ItemStack::new_item(item(name), count)
+    }
+
+    fn short_i32(tag: Option<&Tag>) -> Option<i32> {
+        match tag {
+            Some(Tag::Short(v)) => Some(i32::from(*v)),
+            Some(Tag::Int(v)) => Some(*v),
+            _ => None,
+        }
     }
 
     #[test]
@@ -3170,5 +3687,258 @@ mod tests {
             Some("x")
         );
         assert_eq!(exported.get("uses").and_then(Tag::as_i32), Some(3));
+    }
+
+    /// `EnchantedItemForEmeralds` : enchantements réels du registre (niveau,
+    /// applicabilité, compatibilité), prix `min(base + i, 64)`, NBT
+    /// `Enchantments` relisible et aller-retour d'offre.
+    #[test]
+    fn enchanted_item_offres_reelles() {
+        data();
+        let listing = table(Profession::Fisherman, 3)
+            .into_iter()
+            .find(|l| matches!(l, Listing::EnchantedItem { .. }))
+            .expect("EnchantedItemForEmeralds");
+        let Listing::EnchantedItem {
+            item,
+            base_cost,
+            uses,
+            xp,
+            multiplier,
+        } = listing
+        else {
+            unreachable!()
+        };
+        let mut seen_enchants = std::collections::BTreeSet::new();
+        for seed in 1u64..=24 {
+            let mut rng = Rng::new(seed);
+            let offer = make_offer(&listing, &mut rng, "plains").expect("offre");
+            assert_eq!(offer.sell, stack_of(item, 1));
+            assert_eq!(offer.max_uses, uses);
+            assert_eq!(offer.xp, xp);
+            assert_eq!(offer.price_multiplier, multiplier);
+            let price = offer.buy.count as i32;
+            assert!(
+                price >= base_cost as i32 + 5 && price <= (base_cost as i32 + 19).min(64),
+                "prix {price} hors [base+5, min(base+19, 64)]"
+            );
+            let TradeSellTag::Enchantments { entries, len } = offer.sell_tag else {
+                panic!("enchantements attendus");
+            };
+            assert!(len > 0, "item enchanté");
+            let mut ids = std::collections::BTreeSet::new();
+            for e in &entries[..len as usize] {
+                let id = e.id().expect("enchantement du registre");
+                assert!(ids.insert(id), "pas de doublon {id}");
+                assert!(
+                    crate::minecraft_data::can_enchant(item, id),
+                    "{id} inapplicable à {item}"
+                );
+                assert!(e.level() >= 1 && e.level() <= crate::minecraft_data::max_level(id));
+                seen_enchants.insert(id);
+            }
+            // Compatibilité mutuelle (`EnchantmentHelper.selectEnchantment`).
+            for (i, a) in entries[..len as usize].iter().enumerate() {
+                for b in entries[..len as usize].iter().skip(i + 1) {
+                    let (a, b) = (a.id().unwrap(), b.id().unwrap());
+                    assert!(
+                        super::super::enchant::are_compatible(a, b),
+                        "{a} et {b} exclusifs"
+                    );
+                }
+            }
+            let meta = offer.sell_meta().expect("ItemMeta enchanté");
+            assert_eq!(meta.enchantments.len(), len as usize);
+            assert_eq!(meta.enchantments[0].id, entries[0].id().unwrap());
+            assert_eq!(meta.enchantments[0].level, entries[0].level());
+            let tag = offer.sell_tag_nbt().expect("tag Enchantments");
+            let list = tag.get("Enchantments").and_then(Tag::as_list).expect("liste");
+            assert_eq!(list.len(), len as usize);
+            assert_eq!(
+                list[0].get("id").and_then(Tag::as_str),
+                Some(format!("minecraft:{}", entries[0].id().unwrap()).as_str())
+            );
+            assert_eq!(short_i32(list[0].get("lvl")), Some(entries[0].level()));
+            let recipe = merchant_offer_to_nbt(&offer, 0, None);
+            let parsed = merchant_offer_from_nbt(&recipe);
+            assert_eq!(parsed.sell_tag, offer.sell_tag);
+            assert_eq!(parsed.sell, offer.sell);
+        }
+        assert!(
+            seen_enchants.len() > 1,
+            "plusieurs enchantements tirés selon les graines"
+        );
+        // Toutes les offres générées des métiers restent cohérentes.
+        for p in [
+            Profession::Fisherman,
+            Profession::Fletcher,
+            Profession::Armorer,
+            Profession::Weaponsmith,
+            Profession::Toolsmith,
+        ] {
+            for offer in trades_for(p, MAX_LEVEL, 0xABCDEF) {
+                if let TradeSellTag::Enchantments { entries, len } = offer.sell_tag {
+                    assert!(len > 0);
+                    for e in &entries[..len as usize] {
+                        assert!(e.id().is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    /// `EnchantBookForEmeralds` : un enchantement **tradeable** réel, niveau
+    /// `1..=max`, prix Vanilla (×2 trésor, plafond 64), NBT
+    /// `StoredEnchantments` et aller-retour d'offre.
+    #[test]
+    fn enchanted_book_offre_reelle_et_nbt() {
+        data();
+        let listing = table(Profession::Librarian, 2)
+            .into_iter()
+            .find(|l| matches!(l, Listing::EnchantedBook { .. }))
+            .expect("EnchantBookForEmeralds");
+        let mut seen_treasure = false;
+        let mut seen_normal = false;
+        for seed in 1u64..=80 {
+            let mut rng = Rng::new(seed * 17 + 3);
+            let offer = make_offer(&listing, &mut rng, "plains").expect("offre livre");
+            assert_eq!(offer.buy2, Some(stack_of("book", 1)));
+            assert_eq!(offer.sell, stack_of("enchanted_book", 1));
+            assert_eq!(offer.max_uses, 12);
+            assert_eq!(offer.xp, 5);
+            assert_eq!(offer.price_multiplier, 0.2);
+            assert!((1..=64).contains(&offer.buy.count));
+            let TradeSellTag::EnchantedBook { enchantment } = offer.sell_tag else {
+                panic!("EnchantedBook attendu");
+            };
+            let id = enchantment.id().expect("id registre");
+            let ench = super::super::enchant::enchantment(id).unwrap();
+            assert!(ench.tradeable, "{id} non tradeable");
+            assert!(enchantment.level() >= 1 && enchantment.level() <= ench.max_level);
+            if ench.is_treasure {
+                seen_treasure = true;
+            } else {
+                seen_normal = true;
+            }
+            let meta = offer.sell_meta().expect("ItemMeta livre");
+            assert_eq!(meta.enchantments.len(), 1);
+            assert_eq!(meta.enchantments[0].id, id);
+            assert_eq!(meta.enchantments[0].level, enchantment.level());
+            let tag = offer.sell_tag_nbt().expect("tag StoredEnchantments");
+            let list = tag
+                .get("StoredEnchantments")
+                .and_then(Tag::as_list)
+                .expect("StoredEnchantments");
+            assert_eq!(list.len(), 1);
+            assert_eq!(
+                list[0].get("id").and_then(Tag::as_str),
+                Some(format!("minecraft:{id}").as_str())
+            );
+            assert_eq!(
+                short_i32(list[0].get("lvl")),
+                Some(enchantment.level())
+            );
+            let recipe = merchant_offer_to_nbt(&offer, 0, None);
+            assert_eq!(
+                recipe
+                    .get("sell")
+                    .and_then(|s| s.get("tag"))
+                    .and_then(|t| t.get("StoredEnchantments"))
+                    .and_then(Tag::as_list)
+                    .map(|l| l.len()),
+                Some(1),
+                "sell.tag.StoredEnchantments écrit"
+            );
+            let parsed = merchant_offer_from_nbt(&recipe);
+            assert_eq!(parsed.sell_tag, offer.sell_tag);
+            assert_eq!(parsed, offer);
+        }
+        assert!(seen_normal, "enchantements normaux échantillonnés");
+        assert!(seen_treasure, "enchantements trésor (×2) échantillonnés");
+    }
+
+    /// `TippedArrowForItemsAndEmeralds` : une flèche teintée avec une potion
+    /// brassable à effets (jamais eau/base/luck), tag `Potion` + `ItemMeta`.
+    #[test]
+    fn tipped_arrow_potion_reelle() {
+        data();
+        let listing = table(Profession::Fletcher, 5)
+            .into_iter()
+            .find(|l| matches!(l, Listing::TippedArrow { .. }))
+            .expect("TippedArrowForItemsAndEmeralds");
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1u64..=60 {
+            let mut rng = Rng::new(seed);
+            let offer = make_offer(&listing, &mut rng, "plains").expect("offre flèches");
+            assert_eq!(offer.buy, stack_of("emerald", 2));
+            assert_eq!(offer.buy2, Some(stack_of("arrow", 5)));
+            assert_eq!(offer.sell, stack_of("tipped_arrow", 5));
+            assert_eq!(offer.max_uses, 12);
+            assert_eq!(offer.xp, 30);
+            assert_eq!(offer.price_multiplier, 0.05);
+            let TradeSellTag::TippedArrow { potion } = offer.sell_tag else {
+                panic!("TippedArrow attendu");
+            };
+            assert!(TIPPED_ARROW_POTIONS.contains(&potion));
+            assert!(
+                !matches!(
+                    potion,
+                    "water" | "mundane" | "thick" | "awkward" | "luck" | "empty"
+                ),
+                "potion non éligible {potion}"
+            );
+            assert!(
+                !crate::minecraft_data::potion_base_effects(potion)
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+            seen.insert(potion);
+            let meta = offer.sell_meta().expect("ItemMeta flèche");
+            assert_eq!(meta.potion.as_deref(), Some(potion));
+            let tag = offer.sell_tag_nbt().expect("tag Potion");
+            assert_eq!(
+                tag.get("Potion").and_then(Tag::as_str),
+                Some(format!("minecraft:{potion}").as_str())
+            );
+            let recipe = merchant_offer_to_nbt(&offer, 0, None);
+            let parsed = merchant_offer_from_nbt(&recipe);
+            assert_eq!(parsed.sell_tag, offer.sell_tag);
+            assert_eq!(parsed, offer);
+        }
+        assert!(seen.len() >= 3, "plusieurs potions tirées : {:?}", seen);
+        assert_eq!(TIPPED_ARROW_POTIONS.len(), 37);
+        assert!(vanilla_potion_name("minecraft:luck") == Some("luck"));
+        assert!(vanilla_potion_name("inconnue").is_none());
+    }
+
+    /// Cartographe : carte au trésor avec cible résolue (`map_id` + cible),
+    /// `sell_meta` porte `map_id` et le nom traduit, `Decorations` NBT.
+    #[test]
+    fn treasure_map_cible_et_affichage() {
+        data();
+        let offer = trades_for(Profession::Cartographer, 3, 7)
+            .into_iter()
+            .find(|o| matches!(o.sell_tag, TradeSellTag::TreasureMap { .. }))
+            .unwrap_or_else(|| {
+                make_offer(
+                    &table(Profession::Cartographer, 3)
+                        .into_iter()
+                        .find(|l| matches!(l, Listing::TreasureMap { .. }))
+                        .unwrap(),
+                    &mut Rng::new(1),
+                    "plains",
+                )
+                .unwrap()
+            });
+        let targeted = offer.with_treasure_target(5, 100, -200);
+        let meta = targeted.sell_meta().expect("ItemMeta carte ciblée");
+        assert_eq!(meta.map_id, Some(5));
+        assert!(meta.custom_name.is_some());
+        assert_eq!(
+            targeted.sell_tag_nbt().and_then(|t| t.get("map").and_then(Tag::as_i32)),
+            Some(5)
+        );
+        let parsed = merchant_offer_from_nbt(&merchant_offer_to_nbt(&targeted, 0, None));
+        assert_eq!(parsed.sell_tag, targeted.sell_tag);
     }
 }

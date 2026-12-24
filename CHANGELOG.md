@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Villageois — commerce fidèle + finitions de comportement
+- **Offres** : `EnchantedItemForEmeralds` et `EnchantedBookForEmeralds`
+  génèrent de vrais enchantements (tirage Vanilla, niveaux/prix, NBT
+  `Enchantments`/`StoredEnchantments`) ; `TippedArrowForItemsAndEmeralds`
+  teinte les flèches avec une potion brassable réelle ; `TreasureMapForEmeralds`
+  produit une carte au trésor avec cible (`find_nearest_explorer_structure`,
+  repérage Monster Room/Mansion, câblage à l'échange) ; application des
+  métadonnées au résultat d'échange (curseur, shift-clic, hotbar) et tooltip
+  marchand enrichi.
+- **IA / finitions** : `ReactToBell`/`SetHiddenState`/`HIDE`
+  (`HEARD_BELL_TIME`, `LocateHidingPlace`, activités `Hide`/`PreRaid`/`Raid`),
+  `CelebrateVillagersSurvivedRaid` avec feu d'artifice 1/200,
+  `TradeWithVillager`/`YieldJobSite` (passe inter-mobs `villager_social_tick`),
+  ramassage d'items (`WANTED_ITEMS`/`pick_up_item`), cloches (`hear_bells`,
+  `bell::ring_at`), particules `HAPPY_VILLAGER` (14) et `levelEvent 1505`.
+
 ### Bossbars unifiées (`BossBarState`) + commande `/bossbar`
 - **Modèle runtime** (`world/bossbar.rs`, `World::custom_bossbars`) :
   `CustomBossEvent` (id, nom, couleur 7 valeurs Vanilla, style

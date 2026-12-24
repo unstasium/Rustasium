@@ -370,13 +370,35 @@ fn draw_merchant_list(
     );
 }
 
-/// Tooltip d'une ligne d'offre : coûts puis vente, comme les noms d'items
-/// Vanilla (aucun libellé inventé).
+/// `ItemMeta` d'une offre du marchand, y compris le nom traduit d'une carte
+/// au trésor avant résolution de sa cible (`setHoverName`).
+fn merchant_offer_meta(
+    offer: &crate::minecraft_data::TradeOffer,
+) -> Option<crate::minecraft_data::ItemMeta> {
+    if let Some(meta) = offer.sell_meta() {
+        return Some(meta);
+    }
+    if let crate::minecraft_data::TradeSellTag::TreasureMap { kind, .. } = offer.sell_tag {
+        let fallback = match kind {
+            crate::minecraft_data::TreasureMapKind::OceanExplorer => "Ocean Explorer Map",
+            crate::minecraft_data::TreasureMapKind::WoodlandExplorer => {
+                "Woodland Explorer Map"
+            }
+        };
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        meta.custom_name = Some(crate::ui::lang_or(kind.display_name(), fallback));
+        return Some(meta);
+    }
+    None
+}
+
+/// Tooltip d'une ligne d'offre : coûts puis vente (nom, enchantements,
+/// potion / nom de carte), comme les noms d'items Vanilla.
 fn merchant_tooltip(
     c: &Container,
     layout: &ContainerLayout,
     mouse: (f32, f32),
-) -> Option<Vec<String>> {
+) -> Option<Vec<tooltip::TooltipLine>> {
     let merchant = c.merchant.as_ref()?;
     let sprites = layout.merchant_sprites.as_ref()?;
     for row in 0..merchant.visible_count() {
@@ -389,33 +411,36 @@ fn merchant_tooltip(
         let mut lines = Vec::new();
         let cost1 = merchant.cost1(index);
         if !cost1.is_empty() {
-            lines.push(if cost1.count > 1 {
+            lines.push(tooltip::TooltipLine::plain(if cost1.count > 1 {
                 format!("{} x{}", stack_display_name(cost1), cost1.count)
             } else {
                 stack_display_name(cost1)
-            });
+            }));
         }
         let cost2 = merchant.cost2(index);
         if !cost2.is_empty() {
-            lines.push(if cost2.count > 1 {
+            lines.push(tooltip::TooltipLine::plain(if cost2.count > 1 {
                 format!("{} x{}", stack_display_name(cost2), cost2.count)
             } else {
                 stack_display_name(cost2)
-            });
+            }));
         }
         let sell = offer.sell;
         if !sell.is_empty() {
-            lines.push(if sell.count > 1 {
-                format!("{} x{}", stack_display_name(sell), sell.count)
-            } else {
-                stack_display_name(sell)
-            });
+            let meta = merchant_offer_meta(offer);
+            let mut sell_lines = tooltip::item_lines(sell, meta.as_ref());
+            if sell.count > 1 {
+                if let Some(first) = sell_lines.first_mut() {
+                    first.text = format!("{} x{}", first.text, sell.count);
+                }
+            }
+            lines.extend(sell_lines);
         }
         if merchant.is_out_of_stock(index) {
-            lines.push(crate::ui::lang_or(
+            lines.push(tooltip::TooltipLine::plain(crate::ui::lang_or(
                 "merchant.deprecated",
                 "Villagers restock up to two times per day.",
-            ));
+            )));
         }
         return Some(lines);
     }
@@ -2663,7 +2688,7 @@ pub fn draw_container(
     }
     if c.kind == ContainerKind::Villager {
         if let Some(lines) = merchant_tooltip(c, &layout, mouse) {
-            draw_tooltip(gui, scale, mouse, &lines);
+            tooltip::draw(gui, scale, mouse, &lines);
             return;
         }
     }
@@ -2674,7 +2699,15 @@ pub fn draw_container(
     }) {
         let stack = c.slot_stack(gs.slot, inv);
         if !stack.is_empty() {
-            let lines = tooltip_lines_meta(stack, c.slot_meta(gs.slot, inv));
+            let mut meta = c.slot_meta(gs.slot, inv).cloned();
+            if meta.is_none() && gs.slot == SlotRef::VillagerResult {
+                meta = c
+                    .merchant
+                    .as_ref()
+                    .and_then(|m| m.selected_offer())
+                    .and_then(merchant_offer_meta);
+            }
+            let lines = tooltip_lines_meta(stack, meta.as_ref());
             crate::ui::tooltip::draw(gui, scale, mouse, &lines);
         } else if let Some(ghost) = c.ghost.stack_at(gs.slot) {
             crate::ui::tooltip::draw(gui, scale, mouse, &tooltip::item_lines(ghost, None));
@@ -4027,5 +4060,76 @@ mod tests {
             (rect[0] - 1.0, rect[1] + 2.0),
             1.0
         ));
+    }
+
+    /// Tooltip marchand : affiche les enchantements du livre vendu et le nom
+    /// de la carte au trésor (avant résolution de la cible).
+    #[test]
+    fn merchant_tooltip_affiche_enchantements_et_carte() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let book = crate::minecraft_data::TradeOffer::new(
+            ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("emerald").unwrap(),
+                1,
+            ),
+            Some(ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("book").unwrap(),
+                1,
+            )),
+            ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("enchanted_book").unwrap(),
+                1,
+            ),
+            12,
+            5,
+            0.2,
+        )
+        .with_enchanted_book("mending", 1);
+        let mut map = crate::minecraft_data::TradeOffer::new(
+            ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("emerald").unwrap(),
+                13,
+            ),
+            Some(ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("compass").unwrap(),
+                1,
+            )),
+            ItemStack::new_item(
+                crate::minecraft_data::item_id_u16("filled_map").unwrap(),
+                1,
+            ),
+            12,
+            5,
+            0.2,
+        );
+        map.sell_tag = crate::minecraft_data::TradeSellTag::TreasureMap {
+            kind: crate::minecraft_data::TreasureMapKind::OceanExplorer,
+            map_id: None,
+            target_x: None,
+            target_z: None,
+        };
+        let mut state = crate::entity::villager::VillagerState::new(
+            crate::minecraft_data::Profession::Librarian,
+            7,
+        );
+        state.offers = vec![book, map, map, map, map, map, map, map];
+        state.uses = vec![0; state.offers.len()];
+        state.offer_raw = vec![None; state.offers.len()];
+        let c = Container::new_villager(state);
+        let layout = container_layout(ContainerKind::Villager, 320.0, 240.0, 1.0);
+        let rows = &layout.merchant_sprites.as_ref().unwrap().rows;
+        let center = |r: [f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        let lines = merchant_tooltip(&c, &layout, center(rows[0])).expect("tooltip livre");
+        assert!(
+            lines.iter().any(|l| l.text.contains("Mending")),
+            "enchantement affiché : {:?}",
+            lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        let lines = merchant_tooltip(&c, &layout, center(rows[1])).expect("tooltip carte");
+        assert!(
+            lines.iter().any(|l| l.text.contains("Ocean Explorer Map")),
+            "nom de carte affiché : {:?}",
+            lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
     }
 }
