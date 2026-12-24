@@ -352,7 +352,9 @@ impl App {
         //   · world_type : le plat aplatit aussi les chunks générés plus tard
         //     (`frame.rs`) ; `single_biome_surface` branche `FixedBiomeSource`
         //     à la génération native (`load_native_dimension_blocking`) ;
-        //     `large_biomes`/`amplified` restent sur le worldgen normal ;
+        //     `large_biomes`/`amplified` sélectionnent leur `noise_settings`
+        //     et leur routeur (`chunk_gen`, preset global par graine +
+        //     dimension) ;
         //   · generate_structures : appliqué par le worldgen (registre de
         //     structures vide, cf. `load_native_dimension_blocking`) ;
         //   · bonus_chest / data_packs / experiments : persistés et relus,
@@ -1451,7 +1453,7 @@ fn load_native_dimension_blocking(
     dimension: crate::world::gen::dimension::Dimension,
     render_distance: i32,
 ) -> LoadedWorld {
-    use crate::world::gen::dimension::Dimension;
+    use crate::world::gen::dimension::{Dimension, WorldPreset};
     use crate::world::mesher::GreedyMesh;
     use crate::world::world::{SectionKey, SECTION_COUNT};
     crate::world::gen::chunk_gen::set_generate_structures(
@@ -1461,6 +1463,17 @@ fn load_native_dimension_blocking(
     );
     let mut world = World::with_seed_and_dimension_i64(save.seed, dimension);
     world.render_distance = render_distance;
+    // Preset de monde (`world_preset/*.json`) : seul l'Overworld en dépend
+    // (le Nether et l'End gardent leurs `noise_settings`). `large_biomes` et
+    // `amplified` sélectionnent respectivement `noise_settings/large_biomes`
+    // et `noise_settings/amplified` (+ leurs densités `overworld_large_biomes`
+    // / `overworld_amplified`) via le générateur global par graine+dimension.
+    let world_preset = if dimension == Dimension::Overworld {
+        WorldPreset::from_world_type(save.world_type)
+    } else {
+        WorldPreset::Normal
+    };
+    world.set_world_preset(world_preset);
     // Le type de monde (superflat) ne s'applique qu'à l'Overworld.
     let flat = dimension == Dimension::Overworld && save.world_type == saves::WORLD_TYPE_FLAT;
     // Génération native du plat : le générateur (synchrone et workers
@@ -1480,9 +1493,8 @@ fn load_native_dimension_blocking(
     // par défaut comme `WorldPresets.SINGLE_BIOME_SURFACE`, ou repli `plains`
     // si la clé est inconnue/absente. Les autres types de monde (et le Nether/
     // l'End) gardent la source multi-noise de leur dimension.
-    let single_biome = dimension == Dimension::Overworld
-        && save.world_type < saves::WORLD_TYPES.len()
-        && saves::WORLD_TYPES[save.world_type] == "single_biome_surface";
+    let single_biome =
+        dimension == Dimension::Overworld && world_preset.uses_fixed_biome_source();
     let fixed_biome = if single_biome {
         match crate::world::gen::biome::biome_registry() {
             Ok(registry) => {
@@ -2393,6 +2405,97 @@ mod tests {
         // Nettoyage des réglages globaux de graine.
         crate::world::gen::chunk_gen::set_fixed_biome(seed, Dimension::Overworld, None);
         crate::world::gen::chunk_gen::set_fixed_biome(seed_default, Dimension::Overworld, None);
+    }
+
+    /// Presets **`large_biomes`** (index 2) et **`amplified`** (index 3) :
+    /// `load_dimension_blocking` propage `save.world_type` au générateur
+    /// (`World::set_world_preset` → `chunk_gen::set_world_preset` par graine +
+    /// dimension) ; le générateur résolu par graine+dimension (workers,
+    /// décoration, spawn) porte le preset et son routeur est celui du
+    /// `noise_settings` du preset (`large_biomes`/`amplified`), pas celui de
+    /// l'Overworld normal.
+    #[test]
+    fn load_world_blocking_large_biomes_and_amplified_use_preset_generator() {
+        use crate::world::gen::dimension::{Dimension, WorldPreset};
+        use crate::world::gen::router::{NoiseRouter, DEFAULT_DATA_ROOT};
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let large_type = saves::WORLD_TYPES
+            .iter()
+            .position(|t| *t == "large_biomes")
+            .expect("type large_biomes");
+        let amplified_type = saves::WORLD_TYPES
+            .iter()
+            .position(|t| *t == "amplified")
+            .expect("type amplified");
+        assert_eq!(large_type, 2);
+        assert_eq!(amplified_type, 3);
+        for (tag, world_type, seed, preset, settings) in [
+            (
+                "large_biomes",
+                large_type,
+                812_345_700_i64,
+                WorldPreset::LargeBiomes,
+                "large_biomes",
+            ),
+            (
+                "amplified",
+                amplified_type,
+                812_345_701_i64,
+                WorldPreset::Amplified,
+                "amplified",
+            ),
+        ] {
+            let mut save = saves::WorldSave {
+                name: tag.into(),
+                seed,
+                world_type,
+                ..saves::WorldSave::default()
+            };
+            let dir = temp_world(tag, &mut save);
+            let loaded = load_dimension_blocking(save, Dimension::Overworld, 0);
+            assert_eq!(loaded.world.world_preset, preset);
+            assert_eq!(loaded.world.fixed_biome, None);
+            assert!(
+                loaded.world.chunks.len() >= 25,
+                "{tag}: zone de spawn préchargée"
+            );
+            // Résolution cross-module par (graine, dimension) : même preset et
+            // même routeur que le noise_settings du world preset.
+            let expected = NoiseRouter::from_data_root(
+                std::path::Path::new(DEFAULT_DATA_ROOT),
+                settings,
+                seed,
+            )
+            .unwrap_or_else(|e| panic!("parse {settings} : {e}"));
+            let normal = NoiseRouter::from_data_root(
+                std::path::Path::new(DEFAULT_DATA_ROOT),
+                "overworld",
+                seed,
+            )
+            .expect("parse overworld");
+            let gen = crate::world::gen::world_gen_rc_dim(seed, Dimension::Overworld)
+                .unwrap_or_else(|| panic!("{tag}: générateur worldgen"));
+            assert_eq!(gen.world_preset, preset);
+            let mut differs = false;
+            for (x, y, z) in [(0, 64, 0), (100, 70, 100), (-300, 90, 250)] {
+                assert_eq!(
+                    gen.router.compute(x, y, z),
+                    expected.compute(x, y, z),
+                    "{tag}: routeur en ({x},{y},{z})"
+                );
+                if gen.router.compute(x, y, z) != normal.compute(x, y, z) {
+                    differs = true;
+                }
+            }
+            assert!(differs, "{tag}: routeur distinct de l'Overworld normal");
+            cleanup(&dir);
+            crate::world::gen::chunk_gen::set_world_preset(
+                seed,
+                Dimension::Overworld,
+                WorldPreset::Normal,
+            );
+            crate::world::gen::chunk_gen::set_fixed_biome(seed, Dimension::Overworld, None);
+        }
     }
 
     /// **Dimension Nether** (P7) : `load_dimension_blocking` génère 5×5 chunks

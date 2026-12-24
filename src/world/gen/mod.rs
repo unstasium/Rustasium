@@ -41,6 +41,8 @@ mod tests_golden;
 #[cfg(test)]
 mod tests_nether;
 #[cfg(test)]
+mod tests_presets;
+#[cfg(test)]
 mod tests_structures;
 #[cfg(test)]
 mod tests_surface;
@@ -53,15 +55,16 @@ use std::rc::Rc;
 
 use biome::BiomeId;
 use chunk_gen::OverworldGenerator;
-use dimension::Dimension;
+use dimension::{Dimension, WorldPreset};
 
-// Cache par graine **et dimension** (thread-local : le générateur contient des
-// `Rc`, et la génération de chunk est appelée depuis le thread principal ; un
-// `Option` mémorise les échecs de chargement pour ne pas relire les JSON à
-// chaque chunk).
+// Cache par graine, dimension, preset de monde et biome fixe (thread-local :
+// le générateur contient des `Rc`, et la génération de chunk est appelée depuis
+// le thread principal ; un `Option` mémorise les échecs de chargement pour ne
+// pas relire les JSON à chaque chunk).
 thread_local! {
-    static WORLDGEN: RefCell<HashMap<(u8, i64, Option<BiomeId>), Option<Rc<OverworldGenerator>>>> =
-        RefCell::new(HashMap::new());
+    static WORLDGEN: RefCell<
+        HashMap<(u8, i64, WorldPreset, Option<BiomeId>), Option<Rc<OverworldGenerator>>>,
+    > = RefCell::new(HashMap::new());
 }
 
 /// Clé du cache : la dimension est un petit entier stable.
@@ -92,12 +95,15 @@ pub fn with_world_gen<R>(seed: i64, f: impl FnOnce(&OverworldGenerator) -> R) ->
 /// `Rc` du générateur worldgen de `seed`/`dim` (cache thread-local), pour les
 /// appelants qui doivent le garder vivant (décoration : `WorldGenRegion`).
 ///
-/// Le biome fixe éventuel (`chunk_gen::fixed_biome_for`, preset
-/// `single_biome_surface`) fait partie de la clé du cache : un monde normal et
-/// un monde « biome unique » de même graine ne partagent pas leur générateur.
+/// Le preset de monde actif (`chunk_gen::world_preset_for`, presets
+/// `large_biomes`/`amplified`/`single_biome_surface`/`flat`) et le biome fixe
+/// éventuel (`chunk_gen::fixed_biome_for`) font partie de la clé du cache : un
+/// monde normal, un monde `large_biomes`, un monde `amplified` et un monde
+/// « biome unique » de même graine ne partagent jamais leur générateur.
 pub fn world_gen_rc_dim(seed: i64, dim: Dimension) -> Option<Rc<OverworldGenerator>> {
     let fixed = chunk_gen::fixed_biome_for(seed, dim);
-    world_gen_rc_dim_with_fixed_biome(seed, dim, fixed)
+    let preset = chunk_gen::world_preset_for(seed, dim);
+    world_gen_rc_dim_with_preset(seed, dim, preset, fixed)
 }
 
 /// Variante explicite de [`world_gen_rc_dim`] (utilisée par les tests et les
@@ -107,14 +113,30 @@ pub fn world_gen_rc_dim_with_fixed_biome(
     dim: Dimension,
     fixed_biome: Option<BiomeId>,
 ) -> Option<Rc<OverworldGenerator>> {
+    let preset = chunk_gen::world_preset_for(seed, dim);
+    world_gen_rc_dim_with_preset(seed, dim, preset, fixed_biome)
+}
+
+/// Variante explicite avec preset de monde (`large_biomes`, `amplified`…).
+pub fn world_gen_rc_dim_with_preset(
+    seed: i64,
+    dim: Dimension,
+    preset: WorldPreset,
+    fixed_biome: Option<BiomeId>,
+) -> Option<Rc<OverworldGenerator>> {
     WORLDGEN.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache
-            .entry((dimension_cache_key(dim), seed, fixed_biome))
+            .entry((dimension_cache_key(dim), seed, preset, fixed_biome))
             .or_insert_with(|| {
-                OverworldGenerator::load_dimension_with_fixed_biome(seed, dim, fixed_biome)
-                    .ok()
-                    .map(Rc::new)
+                OverworldGenerator::load_dimension_with_preset_and_fixed_biome(
+                    seed,
+                    dim,
+                    preset,
+                    fixed_biome,
+                )
+                .ok()
+                .map(Rc::new)
             })
             .clone()
     })

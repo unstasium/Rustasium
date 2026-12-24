@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Presets de monde `large_biomes` et `amplified`
+- `WorldPreset` (`Normal`, `Flat`, `LargeBiomes`, `Amplified`, `SingleBiomeSurface`)
+  mappé sur `saves::WORLD_TYPES` et propagé au générateur : `large_biomes`
+  utilise `noise_settings/large_biomes.json` + bruits `*_large`/densités
+  `overworld_large_biomes/*`, `amplified` utilise `noise_settings/amplified.json`
+  + `overworld_amplified/*` (même source de biomes `multi_noise:overworld`).
+  Nether/End inchangés ; caches de générateurs/biomes et pool asynchrone
+  invalidés par le preset.
+
 ### Import/export Java — 2e passe (sans perte)
 - **Coffre piégé** : `trapped_chest` importé comme `ChestState` (inventaire,
   `LootTable`, `metas`) et réexporté `minecraft:trapped_chest` ; paire

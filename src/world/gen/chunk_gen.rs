@@ -24,7 +24,7 @@ use super::blocks::{
     BLOCK_STONE, BLOCK_WATER,
 };
 use super::density::Point;
-use super::dimension::Dimension;
+use super::dimension::{Dimension, WorldPreset};
 use super::noise_chunk::NoiseChunk;
 use super::rng::{obfuscate_seed, PositionalFactory, RngLike};
 use super::router::{NoiseFactory, NoiseRouter, NoiseSettings, DEFAULT_DATA_ROOT};
@@ -546,11 +546,16 @@ const BIOME_COLUMN_CACHE_MAX: usize = 16_384;
 
 /// Cache partagé des colonnes de biomes quart (`region_biomes`). La clé porte
 /// le **type de source** (`BiomeSource::cache_tag` : multi-noise, End ou biome
-/// fixe) pour qu'un changement de `FixedBiomeSource` sur une même graine ne
-/// relise pas une colonne d'une autre source.
-fn biome_column_cache() -> &'static Mutex<HashMap<(Dimension, i64, u16, i32, i32), Arc<Vec<BiomeId>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<(Dimension, i64, u16, i32, i32), Arc<Vec<BiomeId>>>>> =
-        OnceLock::new();
+/// fixe) ainsi que le **preset de monde** (`WorldPreset` : un monde
+/// `large_biomes` de même graine que le monde normal a un routeur climatique
+/// distinct, donc des colonnes de biomes différentes) pour qu'un changement de
+/// source/preset sur une même graine ne relise pas une colonne d'un autre
+/// générateur.
+fn biome_column_cache(
+) -> &'static Mutex<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>> {
+    static CACHE: OnceLock<
+        Mutex<HashMap<(Dimension, i64, WorldPreset, u16, i32, i32), Arc<Vec<BiomeId>>>>,
+    > = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -568,6 +573,10 @@ pub(crate) fn clear_biome_column_cache() {
 pub struct OverworldGenerator {
     /// Dimension desservie (paramètres `noise_settings` + biomes + carvers).
     pub dimension: Dimension,
+    /// Preset de monde effectif pour cette dimension (`WorldPreset` : seuls
+    /// `large_biomes`/`amplified`/`single_biome_surface` changent l'Overworld,
+    /// cf. `world_preset/*.json`).
+    pub world_preset: WorldPreset,
     /// Graine du monde (utilisée par les carvers : `applyCarvers(seed)`).
     pub seed: i64,
     pub router: NoiseRouter,
@@ -688,6 +697,39 @@ pub fn fixed_biome_for(seed: i64, dimension: Dimension) -> Option<BiomeId> {
         .and_then(|map| map.get(&(dimension_flag_key(dimension), seed)).copied())
 }
 
+/// Preset de monde actif par `(dimension, graine)` (même mécanisme global que
+/// `generate_structures`/`fixed_biome`, pour que les appelants cross-module
+/// qui ne reçoivent que graine + dimension — workers asynchrones, décoration,
+/// spawn, rendu — résolvent le même générateur). `Normal` par défaut.
+fn world_presets() -> &'static Mutex<HashMap<(u8, i64), WorldPreset>> {
+    static PRESETS: OnceLock<Mutex<HashMap<(u8, i64), WorldPreset>>> = OnceLock::new();
+    PRESETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Définit le preset de monde du monde `(dimension, graine)` pour les
+/// prochains chargements/générations. Le cache de générateurs
+/// (`gen::world_gen_rc_dim`) inclut le preset dans sa clé : deux presets de
+/// même graine ne partagent jamais leur générateur.
+pub fn set_world_preset(seed: i64, dimension: Dimension, preset: WorldPreset) {
+    if let Ok(mut presets) = world_presets().lock() {
+        let key = (dimension_flag_key(dimension), seed);
+        if preset == WorldPreset::Normal {
+            presets.remove(&key);
+        } else {
+            presets.insert(key, preset);
+        }
+    }
+}
+
+/// Preset de monde défini pour `(dimension, graine)` (`Normal` par défaut).
+pub fn world_preset_for(seed: i64, dimension: Dimension) -> WorldPreset {
+    world_presets()
+        .lock()
+        .ok()
+        .and_then(|presets| presets.get(&(dimension_flag_key(dimension), seed)).copied())
+        .unwrap_or(WorldPreset::Normal)
+}
+
 impl OverworldGenerator {
     /// Charge l'Overworld (`noise_settings/overworld.json`).
     pub fn load(seed: i64) -> Result<Self, String> {
@@ -713,6 +755,27 @@ impl OverworldGenerator {
         dimension: Dimension,
         fixed_biome: Option<BiomeId>,
     ) -> Result<Self, String> {
+        Self::load_dimension_with_preset_and_fixed_biome(
+            seed,
+            dimension,
+            WorldPreset::Normal,
+            fixed_biome,
+        )
+    }
+
+    /// Charge un générateur pour un **preset de monde** explicite
+    /// (`world_preset/*.json`) : sélectionne le `noise_settings` de
+    /// l'Overworld (`large_biomes` → `large_biomes`, `amplified` →
+    /// `amplified`, sinon `overworld`) et la source de biomes associée
+    /// (`plain` pour `large_biomes`/`amplified`, `FixedBiomeSource` si
+    /// `fixed_biome` est fourni pour `single_biome_surface`). Le Nether et
+    /// l'End ignorent le preset (`noise_settings/nether.json`/`end.json`).
+    pub fn load_dimension_with_preset_and_fixed_biome(
+        seed: i64,
+        dimension: Dimension,
+        preset: WorldPreset,
+        fixed_biome: Option<BiomeId>,
+    ) -> Result<Self, String> {
         // Le registre d'états de blocs (`blocks.json`) doit être installé
         // **avant** de résoudre le moindre ID d'état : `default_state` dépend
         // de sa présence, et une installation en cours de génération
@@ -722,13 +785,15 @@ impl OverworldGenerator {
         let _ = crate::minecraft_data::init();
 
         let root = Path::new(DEFAULT_DATA_ROOT);
-        let router = NoiseRouter::from_data_root(root, dimension.noise_settings(), seed)?;
+        let noise_settings_name = dimension.noise_settings_for(preset);
+        let biome_preset = dimension.biome_preset_for(preset);
+        let router = NoiseRouter::from_data_root(root, noise_settings_name, seed)?;
         let settings = router.noise_settings;
-        let gen_settings = NoiseGeneratorSettings::load(root, dimension.noise_settings())?;
+        let gen_settings = NoiseGeneratorSettings::load(root, noise_settings_name)?;
         let registry = biome_registry()?;
         let biomes = match fixed_biome {
             Some(biome) => BiomeSource::Fixed(super::biome::FixedBiomeSource::new(biome)),
-            None => BiomeSource::load(root, dimension.biome_preset(), registry)?,
+            None => BiomeSource::load(root, biome_preset, registry)?,
         };
 
         // `RandomState.random` (positional, Legacy si `legacy_random_source`)
@@ -795,6 +860,7 @@ impl OverworldGenerator {
 
         Ok(Self {
             dimension,
+            world_preset: preset,
             seed,
             router,
             settings,
@@ -1286,13 +1352,14 @@ impl OverworldGenerator {
     pub fn biome_at_quart_cached(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> BiomeId {
         thread_local! {
             static CACHE: std::cell::RefCell<
-                HashMap<(Dimension, i64, u16, i32, i32, i32), BiomeId>,
+                HashMap<(Dimension, i64, WorldPreset, u16, i32, i32, i32), BiomeId>,
             > = std::cell::RefCell::new(HashMap::new());
         }
         const MAX: usize = 8192;
         let key = (
             self.dimension,
             self.seed,
+            self.world_preset,
             self.biomes.cache_tag(),
             quart_x,
             quart_y,
@@ -1337,7 +1404,14 @@ impl OverworldGenerator {
     /// borné : au-delà de [`BIOME_COLUMN_CACHE_MAX`] colonnes il est vidé, ce
     /// qui ne coûte que du temps, jamais de correction.
     pub fn biome_quart_column(&self, quart_x: i32, quart_z: i32) -> Arc<Vec<BiomeId>> {
-        let key = (self.dimension, self.seed, self.biomes.cache_tag(), quart_x, quart_z);
+        let key = (
+            self.dimension,
+            self.seed,
+            self.world_preset,
+            self.biomes.cache_tag(),
+            quart_x,
+            quart_z,
+        );
         if let Ok(cache) = biome_column_cache().lock() {
             if let Some(column) = cache.get(&key) {
                 return column.clone();

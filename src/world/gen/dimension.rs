@@ -17,6 +17,97 @@
 //! à la racine du monde (`saves/<monde>/{level.json, states.json}`), le Nether
 //! et l'End vivent dans `saves/<monde>/dimensions/<nom>/` (cf. `saves.rs`).
 
+/// Preset de monde (`saves::WORLD_TYPES` : `normal`, `flat`, `large_biomes`,
+/// `amplified`, `single_biome_surface`).
+///
+/// Référence Vanilla 1.20.1 : `worldgen/presets/WorldPresets.java` et les
+/// fichiers `worldgen/world_preset/*.json` exportés du client. Seul
+/// l'Overworld change de générateur/preset ; le Nether et l'End gardent leurs
+/// `noise_settings` (`nether`/`end`) et leurs sources de biomes respectives
+/// pour tous les presets (`WorldPresets.Bootstrap.netherStem`/`endStem`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WorldPreset {
+    /// `world_preset/normal.json` (index 0).
+    #[default]
+    Normal,
+    /// `world_preset/flat.json` (index 1) : superflat, sans worldgen.
+    Flat,
+    /// `world_preset/large_biomes.json` (index 2) : Overworld avec
+    /// `noise_settings/large_biomes.json` (`temperature_large`,
+    /// `vegetation_large`, `overworld_large_biomes/*`) et la même source
+    /// `MultiNoiseBiomeSource` que `normal` (`preset: minecraft:overworld`).
+    LargeBiomes,
+    /// `world_preset/amplified.json` (index 3) : Overworld avec
+    /// `noise_settings/amplified.json` (`overworld_amplified/*`, facteurs
+    /// d'amplitude élargis) et la même source `MultiNoiseBiomeSource` que
+    /// `normal`.
+    Amplified,
+    /// `world_preset/single_biome_surface.json` (index 4) : Overworld avec
+    /// `noise_settings/overworld.json` mais une `FixedBiomeSource`
+    /// (`World::single_biome`).
+    SingleBiomeSurface,
+}
+
+impl WorldPreset {
+    /// Index `saves::WORLD_TYPES` → preset (les index hors bornes retombent
+    /// sur `Normal`, comme les lectures de `WorldSave::world_type`).
+    pub fn from_world_type(world_type: usize) -> Self {
+        match world_type {
+            1 => WorldPreset::Flat,
+            2 => WorldPreset::LargeBiomes,
+            3 => WorldPreset::Amplified,
+            4 => WorldPreset::SingleBiomeSurface,
+            _ => WorldPreset::Normal,
+        }
+    }
+
+    /// Nom du fichier `worldgen/world_preset/<nom>.json` (et de
+    /// `saves::WORLD_TYPES`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorldPreset::Normal => "normal",
+            WorldPreset::Flat => "flat",
+            WorldPreset::LargeBiomes => "large_biomes",
+            WorldPreset::Amplified => "amplified",
+            WorldPreset::SingleBiomeSurface => "single_biome_surface",
+        }
+    }
+
+    /// `noise_settings/<nom>.json` utilisé par l'Overworld de ce preset.
+    ///
+    /// `world_preset/flat.json` ne passe pas par `NoiseBasedChunkGenerator`
+    /// (`generator.type: minecraft:flat`) : s'il est résolu malgré tout, il
+    /// garde `overworld`. `single_biome_surface.json` référence explicitement
+    /// `settings: minecraft:overworld`.
+    pub fn overworld_noise_settings(self) -> &'static str {
+        match self {
+            WorldPreset::LargeBiomes => "large_biomes",
+            WorldPreset::Amplified => "amplified",
+            WorldPreset::Normal | WorldPreset::Flat | WorldPreset::SingleBiomeSurface => "overworld",
+        }
+    }
+
+    /// Preset `MultiNoiseBiomeSourceParameterList` de l'Overworld.
+    ///
+    /// Les trois presets noise (`normal`, `large_biomes`, `amplified`)
+    /// référencent tous `biome_source.preset: minecraft:overworld` dans leurs
+    /// JSON (`WorldPresets.registerOverworlds` réutilise la même source pour
+    /// `LARGE_BIOMES` et `AMPLIFIED`). L'effet « large biomes » vient du
+    /// routeur de bruit (`temperature_large`/`vegetation_large` et
+    /// `overworld_large_biomes/*`) qui alimente le `Climate.Sampler` de la
+    /// source.
+    pub fn overworld_biome_preset(self) -> &'static str {
+        "overworld"
+    }
+
+    /// La source de biomes de l'Overworld est-elle remplacée par une
+    /// `FixedBiomeSource` (`world_preset/single_biome_surface.json` :
+    /// `biome_source: {type: minecraft:fixed, biome: minecraft:plains}`) ?
+    pub fn uses_fixed_biome_source(self) -> bool {
+        matches!(self, WorldPreset::SingleBiomeSurface)
+    }
+}
+
 /// Une dimension du moteur.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dimension {
@@ -45,10 +136,20 @@ impl Dimension {
         }
     }
 
-    /// Nom du `noise_settings` (`noise_settings/<preset>.json`).
+    /// Nom du `noise_settings` (`noise_settings/<preset>.json`) du preset de
+    /// monde `normal`.
     pub fn noise_settings(self) -> &'static str {
+        self.noise_settings_for(WorldPreset::Normal)
+    }
+
+    /// Nom du `noise_settings` (`noise_settings/<preset>.json`) pour ce preset
+    /// de monde : l'Overworld suit `WorldPreset::overworld_noise_settings`
+    /// (`normal` → `overworld`, `large_biomes` → `large_biomes`, `amplified`
+    /// → `amplified`, `single_biome_surface` → `overworld`) ; le Nether et
+    /// l'End ne varient pas avec le preset (`nether`/`end`).
+    pub fn noise_settings_for(self, preset: WorldPreset) -> &'static str {
         match self {
-            Dimension::Overworld => "overworld",
+            Dimension::Overworld => preset.overworld_noise_settings(),
             Dimension::Nether => "nether",
             Dimension::End => "end",
         }
@@ -62,8 +163,16 @@ impl Dimension {
     /// `TheEndBiomeSource`) mais le fichier `the_end.json` du datapack porte le
     /// même nom de preset.
     pub fn biome_preset(self) -> &'static str {
+        self.biome_preset_for(WorldPreset::Normal)
+    }
+
+    /// Nom du preset de source de biomes pour ce preset de monde : l'Overworld
+    /// garde `overworld` pour `normal`, `large_biomes` et `amplified`
+    /// (`single_biome_surface` est remplacé par `FixedBiomeSource` dans
+    /// `chunk_gen`), le Nether et l'End gardent `nether`/`the_end`.
+    pub fn biome_preset_for(self, preset: WorldPreset) -> &'static str {
         match self {
-            Dimension::Overworld => "overworld",
+            Dimension::Overworld => preset.overworld_biome_preset(),
             Dimension::Nether => "nether",
             Dimension::End => "the_end",
         }

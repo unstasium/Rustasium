@@ -1,7 +1,7 @@
 // world/world.rs - World Manager multi-chunks avec générateur procédural
 use crate::world::chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
 use crate::world::dimension_key::DimensionKey;
-use crate::world::gen::dimension::Dimension;
+use crate::world::gen::dimension::{Dimension, WorldPreset};
 use crate::world::gen::feature::Pos;
 use crate::world::gen::profile;
 use crate::world::gen::structure::manager::VillageStartInfo;
@@ -295,6 +295,12 @@ pub struct World {
     /// [`World::set_fixed_biome`] (les appelants cross-module qui ne reçoivent
     /// que graine + dimension le lisent).
     pub fixed_biome: Option<crate::world::gen::biome::BiomeId>,
+    /// Preset de monde du monde courant (`normal`, `flat`, `large_biomes`,
+    /// `amplified`, `single_biome_surface`). Synchronisé avec le réglage global
+    /// [`crate::world::gen::chunk_gen::set_world_preset`] (graine + dimension)
+    /// par [`World::set_world_preset`] pour que tous les appelants worldgen
+    /// (workers asynchrones, décoration, spawn) résolvent le même générateur.
+    pub world_preset: WorldPreset,
     /// Compteur global monotone des révisions de mesh (jamais réutilisé :
     /// une même valeur ne désigne qu'un seul état de mesh).
     next_mesh_revision: u64,
@@ -694,6 +700,8 @@ impl World {
         // autre monde ; `set_fixed_biome` est appelé après construction par
         // le chargement d'un monde « biome unique »).
         crate::world::gen::chunk_gen::set_fixed_biome(seed, dimension, None);
+        // Même remise à zéro pour le preset de monde (`normal` par défaut).
+        crate::world::gen::chunk_gen::set_world_preset(seed, dimension, WorldPreset::Normal);
         Self {
             dimension,
             dimension_key: DimensionKey::from_builtin(dimension),
@@ -715,6 +723,7 @@ impl World {
             border_collision: None,
             generator: TerrainGenerator::new(seed),
             fixed_biome: None,
+            world_preset: WorldPreset::Normal,
             next_mesh_revision: 0,
             edit_revision: Arc::new(AtomicU64::new(0)),
             decorated: HashSet::new(),
@@ -882,6 +891,32 @@ impl World {
             self.generator.seed(),
             self.dimension,
             biome,
+        );
+        self.generation_epoch = self.generation_epoch.wrapping_add(1);
+        self.async_generator = None;
+    }
+
+    /// Active un **preset de monde** (`world_preset/*.json` : `normal`,
+    /// `flat`, `large_biomes`, `amplified`, `single_biome_surface`).
+    ///
+    /// Pour l'Overworld, `large_biomes`/`amplified` sélectionnent leur
+    /// `noise_settings` (`noise_settings/large_biomes.json` /
+    /// `noise_settings/amplified.json`) et son routeur de densité ; le Nether
+    /// et l'End restent sur leurs réglages respectifs. Le réglage est publié
+    /// dans `gen::chunk_gen::set_world_preset` (graine + dimension) pour que
+    /// tous les appelants worldgen/rendu/workers asynchrones qui résolvent le
+    /// générateur par graine + dimension voient le même preset ; le cache de
+    /// générateurs inclut le preset dans sa clé et l'époque de génération est
+    /// invalidée comme pour [`World::set_superflat`].
+    pub fn set_world_preset(&mut self, preset: WorldPreset) {
+        if self.world_preset == preset {
+            return;
+        }
+        self.world_preset = preset;
+        crate::world::gen::chunk_gen::set_world_preset(
+            self.generator.seed(),
+            self.dimension,
+            preset,
         );
         self.generation_epoch = self.generation_epoch.wrapping_add(1);
         self.async_generator = None;
