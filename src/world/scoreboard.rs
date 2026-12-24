@@ -5,12 +5,21 @@
 // remplissent ce registre (voir `command::commands`) ; l'affichage à l'écran
 // reste à câbler.
 //
-// Équipes : `Team` porte `collision_rule` (`Team.CollisionRule` 1.20.1 :
-// `always`, `never`, `pushOtherTeams`, `pushOwnTeam`), sérialisée en NBT
-// `ScoreboardSaveData` (`CollisionRule`) et en JSON. `EntitySelector.pushableBy`
-// est porté par [`collision_rule_allows_push`]. Champs d'équipe non modélisés
-// ici (friendlyFire, seeFriendlyInvisibles, visibilités de pseudo/mort) :
-// absents de `Team`, donc non sérialisés.
+// Équipes : `Team` porte tous les champs de `PlayerTeam` 1.20.1 :
+//   - `friendly_fire` (`allowFriendlyFire`, défaut Vanilla `true` —
+//     `PlayerTeam.java:24`) ;
+//   - `see_friendly_invisibles` (défaut `true`) ;
+//   - `nametag_visibility` / `death_message_visibility` (`Team.Visibility` :
+//     `always`, `never`, `hideForOtherTeams`, `hideForOwnTeam`, défaut
+//     `always`) ;
+//   - `color` (`ChatFormatting.getName`, vide = `RESET`), `collision_rule`
+//     (`Team.CollisionRule`), préfixe/suffixe/membres.
+// Sérialisés en NBT `ScoreboardSaveData` (`AllowFriendlyFire`,
+// `SeeFriendlyInvisibles`, `NameTagVisibility`, `DeathMessageVisibility`,
+// `TeamColor`, `CollisionRule`…) et en JSON rétrocompatible (champs absents =
+// défauts Vanilla). Les règles de jeu sont portées par
+// [`collision_rule_allows_push`], [`team_can_harm`], [`is_invisible_to`],
+// [`name_tag_visible`] et [`death_message_visible`].
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -201,16 +210,165 @@ impl CollisionRule {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// `Team.Visibility` (1.20.1) : visibilité des nametags et des messages de mort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    /// `ALWAYS("always", 0)` — défaut.
+    #[default]
+    Always,
+    Never,
+    HideForOtherTeams,
+    HideForOwnTeam,
+}
+
+impl Visibility {
+    /// Tous les noms Vanilla (`Team.Visibility.getAllNames` / littéraux de
+    /// `/team modify … nametagVisibility|deathMessageVisibility`).
+    pub const NAMES: [&'static str; 4] = [
+        "never",
+        "hideForOtherTeams",
+        "hideForOwnTeam",
+        "always",
+    ];
+
+    /// `Team.Visibility.byName` (noms camelCase Vanilla).
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            "hideForOtherTeams" => Some(Self::HideForOtherTeams),
+            "hideForOwnTeam" => Some(Self::HideForOwnTeam),
+            _ => None,
+        }
+    }
+
+    /// Nom Vanilla (`Team.Visibility.name`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Never => "never",
+            Self::HideForOtherTeams => "hideForOtherTeams",
+            Self::HideForOwnTeam => "hideForOwnTeam",
+        }
+    }
+
+    /// `Team.Visibility.id` (`0..=3`).
+    pub fn id(self) -> u8 {
+        match self {
+            Self::Always => 0,
+            Self::Never => 1,
+            Self::HideForOtherTeams => 2,
+            Self::HideForOwnTeam => 3,
+        }
+    }
+
+    /// Clé de traduction du nom affiché (`team.visibility.<name>`).
+    pub fn translation_key(self) -> String {
+        format!("team.visibility.{}", self.name())
+    }
+
+    /// Nom affiché traduit (`Visibility.getDisplayName`), repli anglais.
+    pub fn display_name(self) -> String {
+        let key = self.translation_key();
+        let translated = crate::minecraft_data::lang(&key);
+        if !translated.is_empty() {
+            return translated.to_string();
+        }
+        match self {
+            Self::Always => "Always",
+            Self::Never => "Never",
+            Self::HideForOtherTeams => "Hide for other teams",
+            Self::HideForOwnTeam => "Hide for own team",
+        }
+        .to_string()
+    }
+}
+
+/// Noms des 16 couleurs `ChatFormatting` (`ColorArgument.color`).
+pub const COLOR_NAMES: [&str; 16] = [
+    "black",
+    "dark_blue",
+    "dark_green",
+    "dark_aqua",
+    "dark_red",
+    "dark_purple",
+    "gold",
+    "gray",
+    "dark_gray",
+    "blue",
+    "green",
+    "aqua",
+    "red",
+    "light_purple",
+    "yellow",
+    "white",
+];
+
+/// `ChatFormatting.getByName` + filtre `ColorArgument.parse` : normalise
+/// comme `cleanName` (minuscules, lettres ASCII seules), accepte les 16
+/// couleurs et `reset` (comme `ChatFormatting.RESET.isFormat() == false`),
+/// refuse les formats (`bold`, `italic`…). Retourne le nom canonique.
+pub fn chat_color_by_name(name: &str) -> Option<&'static str> {
+    let clean: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean == "reset" {
+        return Some("reset");
+    }
+    COLOR_NAMES
+        .iter()
+        .copied()
+        .find(|color| color.replace('_', "") == clean)
+}
+
+/// Vrai si la chaîne de couleur d'équipe représente `ChatFormatting.RESET`
+/// (chaîne vide ou `"reset"`, valeur par défaut de `PlayerTeam.color`).
+pub fn is_reset_color(color: &str) -> bool {
+    color.is_empty() || color == "reset"
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Team {
     pub name: String,
     pub display_name: String,
     pub prefix: String,
     pub suffix: String,
+    /// `ChatFormatting.getName` de la couleur d'équipe (`""` = `RESET`).
     pub color: String,
     pub members: Vec<String>,
     /// `PlayerTeam.collisionRule` (`getCollisionRule`, défaut `ALWAYS`).
     pub collision_rule: CollisionRule,
+    /// `PlayerTeam.allowFriendlyFire` (`AllowFriendlyFire`, défaut Vanilla
+    /// `true` : `PlayerTeam.java:24`).
+    pub friendly_fire: bool,
+    /// `PlayerTeam.seeFriendlyInvisibles` (`SeeFriendlyInvisibles`, défaut
+    /// `true`).
+    pub see_friendly_invisibles: bool,
+    /// `PlayerTeam.nameTagVisibility` (`NameTagVisibility`, défaut `ALWAYS`).
+    pub nametag_visibility: Visibility,
+    /// `PlayerTeam.deathMessageVisibility` (`DeathMessageVisibility`, défaut
+    /// `ALWAYS`).
+    pub death_message_visibility: Visibility,
+}
+
+impl Default for Team {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            display_name: String::new(),
+            prefix: String::new(),
+            suffix: String::new(),
+            color: String::new(),
+            members: Vec::new(),
+            collision_rule: CollisionRule::Always,
+            friendly_fire: true,
+            see_friendly_invisibles: true,
+            nametag_visibility: Visibility::Always,
+            death_message_visibility: Visibility::Always,
+        }
+    }
 }
 
 impl Team {
@@ -226,10 +384,26 @@ impl Team {
         format!("[{}]", self.display_name)
     }
 
-    /// `ScoreboardSaveData.saveTeams` (champs modélisés) : `Name`,
-    /// `DisplayName` (composant JSON), `TeamColor` (si coloré),
-    /// `MemberNamePrefix`/`MemberNameSuffix`, `CollisionRule` (nom Vanilla)
-    /// et `Players` (liste de chaînes).
+    /// `Team.isAllowFriendlyFire` (`PlayerTeam.allowFriendlyFire`).
+    pub fn allows_friendly_fire(&self) -> bool {
+        self.friendly_fire
+    }
+
+    /// `Team.canSeeFriendlyInvisibles`.
+    pub fn can_see_friendly_invisibles(&self) -> bool {
+        self.see_friendly_invisibles
+    }
+
+    /// `PlayerTeam.getFormattedName` en texte brut : préfixe + nom + suffixe.
+    pub fn formatted_member_name(&self, name: &str) -> String {
+        format!("{}{}{}", self.prefix, name, self.suffix)
+    }
+
+    /// `ScoreboardSaveData.saveTeams` : `Name`, `DisplayName` (composant JSON),
+    /// `TeamColor` (si coloré), `AllowFriendlyFire`, `SeeFriendlyInvisibles`,
+    /// `MemberNamePrefix`/`MemberNameSuffix`, `NameTagVisibility`,
+    /// `DeathMessageVisibility`, `CollisionRule` (nom Vanilla) et `Players`
+    /// (liste de chaînes).
     pub fn to_nbt(&self) -> mc_anvil::nbt::Tag {
         use mc_anvil::nbt::Tag;
         let mut tag = Tag::Compound(Vec::new());
@@ -240,9 +414,17 @@ impl Team {
                 &self.display_name,
             )),
         );
-        if !self.color.is_empty() && self.color != "reset" {
+        if !is_reset_color(&self.color) {
             tag.set("TeamColor", Tag::String(self.color.clone()));
         }
+        tag.set(
+            "AllowFriendlyFire",
+            Tag::Byte(i8::from(self.friendly_fire)),
+        );
+        tag.set(
+            "SeeFriendlyInvisibles",
+            Tag::Byte(i8::from(self.see_friendly_invisibles)),
+        );
         tag.set(
             "MemberNamePrefix",
             Tag::String(crate::minecraft_data::component_json_text(&self.prefix)),
@@ -250,6 +432,14 @@ impl Team {
         tag.set(
             "MemberNameSuffix",
             Tag::String(crate::minecraft_data::component_json_text(&self.suffix)),
+        );
+        tag.set(
+            "NameTagVisibility",
+            Tag::String(self.nametag_visibility.name().to_string()),
+        );
+        tag.set(
+            "DeathMessageVisibility",
+            Tag::String(self.death_message_visibility.name().to_string()),
         );
         tag.set(
             "CollisionRule",
@@ -271,9 +461,11 @@ impl Team {
     }
 
     /// Relit une équipe de `ScoreboardSaveData.loadTeams` : `Name` requis ;
-    /// `CollisionRule` inconnu ou absent retombe sur `ALWAYS`, comme
-    /// `CollisionRule.byName == null` (champ non modifié, défaut du
-    /// constructeur `PlayerTeam`).
+    /// les champs booléens/visibilité absents retombent sur les défauts du
+    /// constructeur `PlayerTeam` (`AllowFriendlyFire`/`SeeFriendlyInvisibles`
+    /// = `true`, visibilités = `ALWAYS`), comme `loadTeams` qui ne rappelle
+    /// les setters que si la clé existe ; `CollisionRule` inconnu ou absent
+    /// retombe sur `ALWAYS` (`CollisionRule.byName == null`).
     pub fn from_nbt(tag: &mc_anvil::nbt::Tag) -> Option<Self> {
         use mc_anvil::nbt::Tag;
         let fields = tag.as_compound()?;
@@ -298,6 +490,25 @@ impl Team {
             .and_then(Tag::as_str)
             .unwrap_or("")
             .to_string();
+        // NBT booléen = Byte(0/1) (`CompoundTag.getBoolean`).
+        let bool_field = |key: &str| {
+            field(key).and_then(|tag| match tag {
+                Tag::Byte(v) => Some(*v != 0),
+                _ => None,
+            })
+        };
+        let defaults = Team::default();
+        let friendly_fire = bool_field("AllowFriendlyFire").unwrap_or(defaults.friendly_fire);
+        let see_friendly_invisibles =
+            bool_field("SeeFriendlyInvisibles").unwrap_or(defaults.see_friendly_invisibles);
+        let nametag_visibility = field("NameTagVisibility")
+            .and_then(Tag::as_str)
+            .and_then(Visibility::by_name)
+            .unwrap_or(defaults.nametag_visibility);
+        let death_message_visibility = field("DeathMessageVisibility")
+            .and_then(Tag::as_str)
+            .and_then(Visibility::by_name)
+            .unwrap_or(defaults.death_message_visibility);
         let collision_rule = field("CollisionRule")
             .and_then(Tag::as_str)
             .and_then(CollisionRule::by_name)
@@ -320,11 +531,15 @@ impl Team {
             color,
             members,
             collision_rule,
+            friendly_fire,
+            see_friendly_invisibles,
+            nametag_visibility,
+            death_message_visibility,
         })
     }
 
     /// Forme JSON (sérialisation native des équipes) : mêmes champs que le
-    /// NBT, `collision_rule` sous son nom Vanilla.
+    /// NBT, `collision_rule` et les visibilités sous leur nom Vanilla.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "name": self.name,
@@ -333,12 +548,17 @@ impl Team {
             "suffix": self.suffix,
             "color": self.color,
             "collision_rule": self.collision_rule.name(),
+            "friendly_fire": self.friendly_fire,
+            "see_friendly_invisibles": self.see_friendly_invisibles,
+            "nametag_visibility": self.nametag_visibility.name(),
+            "death_message_visibility": self.death_message_visibility.name(),
             "members": self.members,
         })
     }
 
     /// Relit la forme JSON de [`Team::to_json`] (tolérante : champs absents
-    /// aux valeurs par défaut, `name` requis).
+    /// aux valeurs par défaut Vanilla, `name` requis ; accepte aussi les clés
+    /// camelCase Java pour les nouveaux champs).
     pub fn from_json(value: &serde_json::Value) -> Option<Self> {
         let obj = value.as_object()?;
         let name = obj.get("name")?.as_str()?;
@@ -362,6 +582,47 @@ impl Team {
             .and_then(serde_json::Value::as_str)
             .and_then(CollisionRule::by_name)
             .unwrap_or_default();
+        let defaults = Team::default();
+        let bool_key = |keys: &[&str], default: bool| {
+            keys.iter()
+                .find_map(|key| obj.get(*key).and_then(serde_json::Value::as_bool))
+                .unwrap_or(default)
+        };
+        let friendly_fire = bool_key(
+            &["friendly_fire", "friendlyFire", "allow_friendly_fire", "AllowFriendlyFire"],
+            defaults.friendly_fire,
+        );
+        let see_friendly_invisibles = bool_key(
+            &[
+                "see_friendly_invisibles",
+                "seeFriendlyInvisibles",
+                "SeeFriendlyInvisibles",
+            ],
+            defaults.see_friendly_invisibles,
+        );
+        let visibility_key = |keys: &[&str], default: Visibility| {
+            keys.iter()
+                .find_map(|key| obj.get(*key).and_then(serde_json::Value::as_str))
+                .and_then(Visibility::by_name)
+                .unwrap_or(default)
+        };
+        let nametag_visibility = visibility_key(
+            &[
+                "nametag_visibility",
+                "name_tag_visibility",
+                "nameTagVisibility",
+                "NameTagVisibility",
+            ],
+            defaults.nametag_visibility,
+        );
+        let death_message_visibility = visibility_key(
+            &[
+                "death_message_visibility",
+                "deathMessageVisibility",
+                "DeathMessageVisibility",
+            ],
+            defaults.death_message_visibility,
+        );
         let members = obj
             .get("members")
             .and_then(serde_json::Value::as_array)
@@ -381,6 +642,10 @@ impl Team {
             color: string("color"),
             members,
             collision_rule,
+            friendly_fire,
+            see_friendly_invisibles,
+            nametag_visibility,
+            death_message_visibility,
         })
     }
 }
@@ -412,6 +677,95 @@ pub fn collision_rule_allows_push(pusher_team: Option<&Team>, other_team: Option
     }
     (rule != CollisionRule::PushOtherTeams && other_rule != CollisionRule::PushOtherTeams)
         || allied
+}
+
+/// `Player.canHarmPlayer(Player)` (1.20.1) : vrai si l'attaquant n'a pas
+/// d'équipe, si les deux équipes ne sont pas alliées, ou si l'équipe de
+/// l'attaquant autorise le friendly fire (`allowFriendlyFire`). Comme en Java,
+/// seule l'équipe de l'attaquant est consultée.
+pub fn team_can_harm(attacker_team: Option<&Team>, target_team: Option<&Team>) -> bool {
+    let Some(team) = attacker_team else {
+        return true;
+    };
+    if !team.is_allied_to(target_team) {
+        return true;
+    }
+    team.allows_friendly_fire()
+}
+
+/// `Entity.isInvisibleTo(Player)` : une entité invisible n'est vue que si le
+/// spectateur partage la même équipe et que celle-ci a
+/// `seeFriendlyInvisibles` (`canSeeFriendlyInvisibles`) actif. Le spectateur
+/// spectateur de jeu (`isSpectator`) est traité par l'appelant.
+pub fn is_invisible_to(
+    entity_team: Option<&Team>,
+    viewer_team: Option<&Team>,
+    invisible: bool,
+) -> bool {
+    if !invisible {
+        return false;
+    }
+    match (entity_team, viewer_team) {
+        (Some(team), Some(viewer)) => {
+            !(team.is_allied_to(Some(viewer)) && team.can_see_friendly_invisibles())
+        }
+        _ => true,
+    }
+}
+
+/// `LivingEntityRenderer.shouldShowName` (partie équipes, 1.20.1) :
+///  - `ALWAYS` → visible ;
+///  - `NEVER` → caché ;
+///  - `HIDE_FOR_OTHER_TEAMS` → visible pour la même équipe (ou si le
+///    spectateur n'a pas d'équipe : `team1 == null ? flag : …`) ;
+///  - `HIDE_FOR_OWN_TEAM` → visible pour les autres équipes seulement.
+///
+/// `visible` = `!entity.isInvisibleTo(localPlayer)`.
+pub fn name_tag_visible(
+    team: Option<&Team>,
+    viewer_team: Option<&Team>,
+    visible: bool,
+) -> bool {
+    let Some(team) = team else {
+        return visible;
+    };
+    match team.nametag_visibility {
+        Visibility::Always => visible,
+        Visibility::Never => false,
+        Visibility::HideForOtherTeams => match viewer_team {
+            None => visible,
+            Some(viewer) => {
+                team.is_allied_to(Some(viewer))
+                    && (team.can_see_friendly_invisibles() || visible)
+            }
+        },
+        Visibility::HideForOwnTeam => match viewer_team {
+            None => visible,
+            Some(viewer) => !team.is_allied_to(Some(viewer)) && visible,
+        },
+    }
+}
+
+/// `ServerPlayer.die` / `PlayerList.broadcastSystemToTeam|AllExceptTeam` :
+/// visibilité du message de mort d'un joueur de `team` pour un destinataire
+/// de `viewer_team` :
+///  - `NEVER` → personne ;
+///  - `HIDE_FOR_OTHER_TEAMS` → membres de la même équipe uniquement
+///    (`broadcastSystemToTeam`) ;
+///  - `HIDE_FOR_OWN_TEAM` → tout le monde sauf la même équipe
+///    (`broadcastSystemToAllExceptTeam`) ;
+///  - `ALWAYS` (ou pas d'équipe) → tout le monde.
+pub fn death_message_visible(team: Option<&Team>, viewer_team: Option<&Team>) -> bool {
+    let Some(team) = team else {
+        return true;
+    };
+    let allied = viewer_team.is_some_and(|viewer| team.is_allied_to(Some(viewer)));
+    match team.death_message_visibility {
+        Visibility::Always => true,
+        Visibility::Never => false,
+        Visibility::HideForOtherTeams => allied,
+        Visibility::HideForOwnTeam => !allied,
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -616,11 +970,57 @@ impl Scoreboard {
             _ => false,
         }
     }
+
+    /// `Player.canHarmPlayer` sur des noms scoreboard : `target` peut être
+    /// absent du scoreboard (`None`/inconnu = pas d'équipe → frappable).
+    pub fn member_can_harm(&self, attacker: &str, target: Option<&str>) -> bool {
+        let attacker_team = self.player_team(attacker);
+        let target_team = target.and_then(|name| self.player_team(name));
+        team_can_harm(attacker_team, target_team)
+    }
+
+    /// Variante avec deux noms (l'inconnu n'appartient à aucune équipe).
+    pub fn members_can_harm(&self, attacker: &str, target: &str) -> bool {
+        self.member_can_harm(attacker, Some(target))
+    }
+
+    /// `Entity.isInvisibleTo(Player)` pour l'entité `entity` vue par
+    /// `viewer` (nom scoreboard de chacun).
+    pub fn is_invisible_to(&self, entity: &str, viewer: &str, invisible: bool) -> bool {
+        is_invisible_to(
+            self.player_team(entity),
+            self.player_team(viewer),
+            invisible,
+        )
+    }
+
+    /// Vrai si `viewer` voit l'entité `entity` (visible, ou invisible mais
+    /// alliée avec `seeFriendlyInvisibles`).
+    pub fn entity_visible_to(&self, entity: &str, viewer: &str, invisible: bool) -> bool {
+        !self.is_invisible_to(entity, viewer, invisible)
+    }
+
+    /// `LivingEntityRenderer.shouldShowName` pour l'entité `entity` vue par
+    /// `viewer` (`visible` = `entity_visible_to`).
+    pub fn name_tag_visible_to(&self, entity: &str, viewer: &str, visible: bool) -> bool {
+        name_tag_visible(
+            self.player_team(entity),
+            self.player_team(viewer),
+            visible,
+        )
+    }
+
+    /// `ServerPlayer.die` : le message de mort de `dead` est-il visible pour
+    /// `viewer` ?
+    pub fn death_message_visible_to(&self, dead: &str, viewer: &str) -> bool {
+        death_message_visible(self.player_team(dead), self.player_team(viewer))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mc_anvil::nbt::Tag;
 
     #[test]
     fn criteres_aller_retour() {
@@ -752,6 +1152,10 @@ mod tests {
             color: "blue".to_string(),
             members: vec!["Player".to_string(), "Alex".to_string()],
             collision_rule: CollisionRule::PushOwnTeam,
+            friendly_fire: false,
+            see_friendly_invisibles: false,
+            nametag_visibility: Visibility::HideForOtherTeams,
+            death_message_visibility: Visibility::HideForOwnTeam,
         };
         let nbt = team.to_nbt();
         // Clés Java `ScoreboardSaveData.saveTeams`.
@@ -760,14 +1164,36 @@ mod tests {
             Some("pushOwnTeam")
         );
         assert_eq!(nbt.get("TeamColor").and_then(|t| t.as_str()), Some("blue"));
+        assert_eq!(
+            nbt.get("AllowFriendlyFire").and_then(Tag::as_i8),
+            Some(0)
+        );
+        assert_eq!(
+            nbt.get("SeeFriendlyInvisibles").and_then(Tag::as_i8),
+            Some(0)
+        );
+        assert_eq!(
+            nbt.get("NameTagVisibility").and_then(Tag::as_str),
+            Some("hideForOtherTeams")
+        );
+        assert_eq!(
+            nbt.get("DeathMessageVisibility").and_then(Tag::as_str),
+            Some("hideForOwnTeam")
+        );
         let back = Team::from_nbt(&nbt).expect("équipe relue");
         assert_eq!(back, team);
         // JSON aller-retour.
         let json = team.to_json();
         assert_eq!(json["collision_rule"], "pushOwnTeam");
+        assert_eq!(json["friendly_fire"], false);
+        assert_eq!(json["see_friendly_invisibles"], false);
+        assert_eq!(json["nametag_visibility"], "hideForOtherTeams");
+        assert_eq!(json["death_message_visibility"], "hideForOwnTeam");
         assert_eq!(Team::from_json(&json), Some(team));
 
         // `CollisionRule` inconnu/absent → défaut `ALWAYS` (byName == null).
+        // Booléens/visibilités absents → défauts du constructeur `PlayerTeam`
+        // (`true`, `true`, `ALWAYS`, `ALWAYS`).
         let unknown = mc_anvil::nbt::Tag::Compound(vec![
             (
                 "Name".to_string(),
@@ -777,11 +1203,37 @@ mod tests {
                 "CollisionRule".to_string(),
                 mc_anvil::nbt::Tag::String("bogus".to_string()),
             ),
+            (
+                "NameTagVisibility".to_string(),
+                mc_anvil::nbt::Tag::String("bogus".to_string()),
+            ),
         ]);
-        assert_eq!(
-            Team::from_nbt(&unknown).unwrap().collision_rule,
-            CollisionRule::Always
-        );
+        let unknown_team = Team::from_nbt(&unknown).unwrap();
+        assert_eq!(unknown_team.collision_rule, CollisionRule::Always);
+        assert!(unknown_team.friendly_fire);
+        assert!(unknown_team.see_friendly_invisibles);
+        assert_eq!(unknown_team.nametag_visibility, Visibility::Always);
+        assert_eq!(unknown_team.death_message_visibility, Visibility::Always);
+
+        // JSON hérité (avant la vague « équipes ») : champs absents → défauts
+        // Vanilla, pas d'échec de lecture.
+        let legacy = serde_json::json!({
+            "name": "old",
+            "display_name": "Old",
+            "prefix": "",
+            "suffix": "",
+            "color": "",
+            "collision_rule": "always",
+            "members": ["Player"],
+        });
+        let legacy_team = Team::from_json(&legacy).expect("JSON rétrocompatible");
+        assert_eq!(legacy_team, Team {
+            name: "old".to_string(),
+            display_name: "Old".to_string(),
+            members: vec!["Player".to_string()],
+            ..Default::default()
+        });
+
         // Sans couleur (`ChatFormatting.RESET` == chaîne vide) : clé absente.
         let plain = Team {
             name: "t".to_string(),
@@ -792,10 +1244,218 @@ mod tests {
         let plain_nbt = plain.to_nbt();
         assert!(plain_nbt.get("TeamColor").is_none());
         assert_eq!(
-            plain_nbt.get("CollisionRule").and_then(|t| t.as_str()),
+            plain_nbt.get("CollisionRule").and_then(Tag::as_str),
             Some("never")
         );
         assert_eq!(Team::from_nbt(&plain_nbt).unwrap(), plain);
+        // Les booléens sont toujours écrits, même aux valeurs par défaut.
+        assert_eq!(plain_nbt.get("AllowFriendlyFire").and_then(Tag::as_i8), Some(1));
+        assert_eq!(
+            plain_nbt.get("SeeFriendlyInvisibles").and_then(Tag::as_i8),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn visibility_parsing_ids_et_noms() {
+        for (name, vis, id) in [
+            ("always", Visibility::Always, 0),
+            ("never", Visibility::Never, 1),
+            ("hideForOtherTeams", Visibility::HideForOtherTeams, 2),
+            ("hideForOwnTeam", Visibility::HideForOwnTeam, 3),
+        ] {
+            assert_eq!(Visibility::by_name(name), Some(vis));
+            assert_eq!(vis.name(), name);
+            assert_eq!(vis.id(), id);
+            assert_eq!(vis.translation_key(), format!("team.visibility.{name}"));
+            assert!(!vis.display_name().is_empty());
+        }
+        assert_eq!(Visibility::by_name("ALWAYS"), None);
+        assert_eq!(Visibility::by_name(""), None);
+        assert_eq!(Visibility::default(), Visibility::Always);
+        assert_eq!(Visibility::NAMES, [
+            "never",
+            "hideForOtherTeams",
+            "hideForOwnTeam",
+            "always"
+        ]);
+    }
+
+    #[test]
+    fn couleurs_chatformatting() {
+        for name in COLOR_NAMES {
+            assert_eq!(chat_color_by_name(name), Some(name));
+        }
+        // `ChatFormatting.cleanName` : casse et séparateurs ignorés.
+        assert_eq!(chat_color_by_name("DARK_BLUE"), Some("dark_blue"));
+        assert_eq!(chat_color_by_name("darkblue"), Some("dark_blue"));
+        assert_eq!(chat_color_by_name("dark-blue"), Some("dark_blue"));
+        assert_eq!(chat_color_by_name("reset"), Some("reset"));
+        // Formats refusés par `ColorArgument` (`isFormat`), couleurs inconnues.
+        assert_eq!(chat_color_by_name("bold"), None);
+        assert_eq!(chat_color_by_name("italic"), None);
+        assert_eq!(chat_color_by_name("mauve"), None);
+        assert_eq!(chat_color_by_name(""), None);
+        assert!(is_reset_color(""));
+        assert!(is_reset_color("reset"));
+        assert!(!is_reset_color("red"));
+    }
+
+    #[test]
+    fn friendly_fire_et_invisibilite_alliee() {
+        let mut board = Scoreboard::new();
+        board.add_team(Team {
+            name: "bleu".to_string(),
+            display_name: "Bleu".to_string(),
+            members: vec!["Alice".to_string(), "Bob".to_string()],
+            friendly_fire: false,
+            see_friendly_invisibles: true,
+            ..Default::default()
+        });
+        board.add_team(Team {
+            name: "rouge".to_string(),
+            display_name: "Rouge".to_string(),
+            members: vec!["Carol".to_string()],
+            ..Default::default()
+        });
+
+        // `Player.canHarmPlayer` : même équipe → suit `allowFriendlyFire`.
+        assert!(!board.members_can_harm("Alice", "Bob"));
+        // Une autre équipe ou un joueur sans équipe reste frappable.
+        assert!(board.members_can_harm("Alice", "Carol"));
+        assert!(board.members_can_harm("Alice", "inconnu"));
+        // Sans équipe : toujours frappable.
+        assert!(board.members_can_harm("inconnu", "Alice"));
+        assert!(board.members_can_harm("inconnu", "inconnu"));
+        // Seule l'équipe de l'attaquant est consultée (comme Java).
+        assert!(board.members_can_harm("Carol", "Alice"));
+        // Friendly fire activé : les alliés peuvent se frapper.
+        board.team_mut("bleu").unwrap().friendly_fire = true;
+        assert!(board.members_can_harm("Alice", "Bob"));
+        // Cible inconnue/absente (`None`) : frappable.
+        assert!(board.member_can_harm("Alice", None));
+
+        // Invisibilité : un allié voit l'invisible si `seeFriendlyInvisibles`.
+        board.team_mut("bleu").unwrap().see_friendly_invisibles = true;
+        assert!(!board.is_invisible_to("Alice", "Bob", true));
+        assert!(board.entity_visible_to("Alice", "Bob", true));
+        // Une autre équipe ou un joueur sans équipe ne le voit pas.
+        assert!(board.is_invisible_to("Alice", "Carol", true));
+        assert!(board.is_invisible_to("Alice", "inconnu", true));
+        // Joueur non invisible : toujours visible.
+        assert!(!board.is_invisible_to("Alice", "Carol", false));
+        // `seeFriendlyInvisibles == false` : l'allié ne voit plus l'invisible.
+        board.team_mut("bleu").unwrap().see_friendly_invisibles = false;
+        assert!(board.is_invisible_to("Alice", "Bob", true));
+        // Entité sans équipe : invisible pour tous.
+        assert!(board.is_invisible_to("inconnu", "Alice", true));
+    }
+
+    #[test]
+    fn visibilite_nametag_et_message_de_mort() {
+        let base = |name: &str, vis: Visibility| Team {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            nametag_visibility: vis,
+            death_message_visibility: vis,
+            ..Default::default()
+        };
+        let ally = Team {
+            name: "bleu".to_string(),
+            members: vec!["Alice".to_string(), "Bob".to_string()],
+            ..Default::default()
+        };
+        let other = Team {
+            name: "rouge".to_string(),
+            members: vec!["Carol".to_string()],
+            ..Default::default()
+        };
+
+        // Sans équipe : `visible` tel quel.
+        assert!(name_tag_visible(None, None, true));
+        assert!(!name_tag_visible(None, None, false));
+
+        // ALWAYS / NEVER.
+        let always = base("a", Visibility::Always);
+        assert!(name_tag_visible(Some(&always), Some(&other), true));
+        assert!(!name_tag_visible(Some(&always), Some(&other), false));
+        let never = base("n", Visibility::Never);
+        assert!(!name_tag_visible(Some(&never), Some(&never), true));
+        assert!(!name_tag_visible(Some(&never), None, true));
+
+        // HIDE_FOR_OTHER_TEAMS : même équipe (avec `seeFriendlyInvisibles`
+        // pour un invisible), rien pour les autres ou sans équipe.
+        // `isAlliedTo` compare le nom d'équipe : `hide_other` porte "bleu".
+        let mut hide_other = Team {
+            name: "bleu".to_string(),
+            members: vec!["Alice".to_string(), "Bob".to_string()],
+            nametag_visibility: Visibility::HideForOtherTeams,
+            ..Default::default()
+        };
+        assert!(name_tag_visible(Some(&hide_other), Some(&ally), true));
+        assert!(!name_tag_visible(Some(&hide_other), Some(&other), true));
+        // Spectateur sans équipe (`team1 == null`) : repli sur `flag` (Java).
+        assert!(name_tag_visible(Some(&hide_other), None, true));
+        assert!(!name_tag_visible(Some(&hide_other), None, false));
+        // Allié invisible : `canSeeFriendlyInvisibles(true)` rend le nom
+        // visible même avec `visible = false` (formule Java exacte).
+        assert!(name_tag_visible(Some(&hide_other), Some(&ally), false));
+        hide_other.see_friendly_invisibles = false;
+        assert!(!name_tag_visible(Some(&hide_other), Some(&ally), false));
+        // Entité visible (`flag = true`) : `canSeeFriendlyInvisibles || flag`.
+        assert!(name_tag_visible(Some(&hide_other), Some(&ally), true));
+
+        // HIDE_FOR_OWN_TEAM : tout le monde sauf sa propre équipe.
+        let hide_own = Team {
+            name: "bleu".to_string(),
+            members: vec!["Alice".to_string(), "Bob".to_string()],
+            nametag_visibility: Visibility::HideForOwnTeam,
+            ..Default::default()
+        };
+        assert!(!name_tag_visible(Some(&hide_own), Some(&ally), true));
+        assert!(name_tag_visible(Some(&hide_own), Some(&other), true));
+        assert!(name_tag_visible(Some(&hide_own), None, true));
+        assert!(!name_tag_visible(Some(&hide_own), Some(&other), false));
+
+        // Messages de mort.
+        assert!(death_message_visible(None, None));
+        assert!(death_message_visible(Some(&always), Some(&other)));
+        assert!(!death_message_visible(Some(&never), Some(&never)));
+        let dead_hide_other = Team {
+            name: "bleu".to_string(),
+            members: vec!["Alice".to_string()],
+            death_message_visibility: Visibility::HideForOtherTeams,
+            ..Default::default()
+        };
+        assert!(death_message_visible(Some(&dead_hide_other), Some(&ally)));
+        assert!(!death_message_visible(Some(&dead_hide_other), Some(&other)));
+        assert!(!death_message_visible(Some(&dead_hide_other), None));
+        let dead_hide_own = Team {
+            name: "bleu".to_string(),
+            members: vec!["Alice".to_string()],
+            death_message_visibility: Visibility::HideForOwnTeam,
+            ..Default::default()
+        };
+        assert!(!death_message_visible(Some(&dead_hide_own), Some(&ally)));
+        assert!(death_message_visible(Some(&dead_hide_own), Some(&other)));
+        assert!(death_message_visible(Some(&dead_hide_own), None));
+
+        // Méthodes `Scoreboard`.
+        let mut board = Scoreboard::new();
+        board.add_team(Team {
+            members: vec!["Alice".to_string(), "Bob".to_string()],
+            nametag_visibility: Visibility::HideForOwnTeam,
+            death_message_visibility: Visibility::HideForOtherTeams,
+            ..base("bleu", Visibility::Always)
+        });
+        board.add_team(Team {
+            members: vec!["Carol".to_string()],
+            ..base("rouge", Visibility::Always)
+        });
+        assert!(!board.name_tag_visible_to("Alice", "Bob", true));
+        assert!(board.name_tag_visible_to("Alice", "Carol", true));
+        assert!(board.death_message_visible_to("Alice", "Bob"));
+        assert!(!board.death_message_visible_to("Alice", "Carol"));
     }
 
     #[test]

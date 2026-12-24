@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Équipes & scoreboard — règles Vanilla + affichages `List`/`BelowName`
+- **Équipes** : `Team` gagne `friendly_fire`, `see_friendly_invisibles`,
+  `nametag_visibility`, `death_message_visibility` (16 couleurs `ChatFormatting`),
+  NBT Vanilla (`AllowFriendlyFire`, `SeeFriendlyInvisibles`,
+  `NameTagVisibility`, `DeathMessageVisibility`) + JSON rétrocompatible ;
+  règles pures `team_can_harm`/`is_invisible_to`/`name_tag_visible`/
+  `death_message_visible`.
+- **`/team modify`** : `color`, `friendlyFire`, `seeFriendlyInvisibles`,
+  `nametagVisibility`, `deathMessageVisibility` + messages/suggestions Vanilla.
+- **Application** : friendly fire bloqué joueur→mob allié, invisibilité des
+  alliés (`seeFriendlyInvisibles`), nametags (visibilité, préfixe/suffixe/
+  couleur, 3ᵉ personne & armor stands), messages de mort filtrés.
+- **HUD** : `DisplaySlot::List` complet (tri, préfixe/suffixe, score, cœurs,
+  ping, 20 lignes/colonne, header/footer, `Tab`+objectif list) et
+  `DisplaySlot::BelowName` (score rouge si négatif ou `♥ santé`), ligne Tab
+  et nametag monde.
+
 ### Villageois — commerce fidèle + finitions de comportement
 - **Offres** : `EnchantedItemForEmeralds` et `EnchantedBookForEmeralds`
   génèrent de vrais enchantements (tirage Vanilla, niveaux/prix, NBT

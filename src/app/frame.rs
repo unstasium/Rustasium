@@ -1317,7 +1317,13 @@ impl App {
                         }
                     }
                 }
+                let was_dead = self.dead;
                 self.check_player_death(); // 0 PV → écran de mort (comme /kill)
+                if !was_dead && self.dead {
+                    // `ServerPlayer.die` : message de mort filtré par
+                    // `Team.deathMessageVisibility`.
+                    self.announce_player_death();
+                }
                 if self.dead {
                     // `LivingEntity.die` : les effets de statut sont retirés à
                     // la mort (le respawn repart donc sans effet).
@@ -2708,18 +2714,56 @@ impl App {
             // Mobs vivants (P5a) : pose du tick interpolée
             // (`Entity.getPosition(partialTick)` + `Mth.rotLerp` de
             // `LivingEntityRenderer`) → modèles (`render::entity`).
-            let entity_data: Vec<crate::render::entity::EntityRenderData> =
-                self.mobs.iter().map(|m| m.render_data_at(partial)).collect();
+            // `LivingEntityRenderer.isBodyVisible` : une entité invisible
+            // (`Entity.isInvisibleTo(joueur)`) est retirée de la passe modèles
+            // sauf si l'équipe du spectateur voit ses invisibles alliés
+            // (`Team.seeFriendlyInvisibles`, cf. `Scoreboard::entity_visible_to`).
+            let visible_mobs: Vec<usize> = {
+                let world = self.world.lock().ok();
+                self.mobs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mob)| {
+                        let invisible =
+                            crate::entity::effect::is_invisible(&mob.effects);
+                        if !invisible {
+                            return true;
+                        }
+                        match (world.as_deref(), mob.java_uuid) {
+                            (Some(world), Some(uuid)) => {
+                                let name =
+                                    crate::world::java_stats::java_uuid_string(uuid);
+                                world.scoreboard.entity_visible_to(
+                                    &name,
+                                    &self.player_name,
+                                    true,
+                                )
+                            }
+                            // Entité sans UUID/équipe : `isInvisibleTo` vrai.
+                            _ => false,
+                        }
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            };
+            let entity_data: Vec<crate::render::entity::EntityRenderData> = visible_mobs
+                .iter()
+                .map(|&index| self.mobs[index].render_data_at(partial))
+                .collect();
             // Variantes/animation étendues (villageois, creeper, nage, repas…)
             // sans changer `EntityRenderData` : `EntityVisualData::default()`
             // reproduit exactement l'ancienne géométrie pour les autres mobs.
             let mut entity_visuals: Vec<crate::render::entity::EntityVisualData> =
-                self.mobs.iter().map(|m| m.render_visuals_at(partial)).collect();
+                visible_mobs
+                    .iter()
+                    .map(|&index| self.mobs[index].render_visuals_at(partial))
+                    .collect();
             // Warden : état d'animation keyframé (`WardenState` serveur →
             // `EntityAnimationState`, consommé par `WardenModel.setupAnim`).
             // `pose_ticks`/`attack_animation` sont en ticks (20 t/s, comme
             // `AnimationState.start(tickCount)`).
-            for (visual, mob) in entity_visuals.iter_mut().zip(self.mobs.iter()) {
+            for (visual, &mob_index) in entity_visuals.iter_mut().zip(visible_mobs.iter()) {
+                let mob = &self.mobs[mob_index];
                 let Some(w) = mob.warden_state() else {
                     continue;
                 };
@@ -2740,14 +2784,10 @@ impl App {
                     w.tendril_animation.max(0) as f32 / 10.0;
                 visual.animation.warden_heart_animation = w.heart_animation.max(0) as f32 / 10.0;
             }
-            // Lightmap : un échantillon par mob (corps, pas les pieds), à la
-            // position interpolée (`getLightProbePosition(partialTick)`).
+            // Lightmap : un échantillon par mob visible (corps, pas les pieds),
+            // à la position interpolée (`getLightProbePosition(partialTick)`).
             if let Ok(world) = self.world.lock() {
-                for ((visual, data), _mob) in entity_visuals
-                    .iter_mut()
-                    .zip(entity_data.iter())
-                    .zip(self.mobs.iter())
-                {
+                for (visual, data) in entity_visuals.iter_mut().zip(entity_data.iter()) {
                     let p = data.position;
                     visual.light = Some(world.get_light_world(
                         p[0].floor() as i32,

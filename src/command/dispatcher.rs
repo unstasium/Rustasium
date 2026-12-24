@@ -1201,6 +1201,21 @@ impl CommandDispatcher {
                         candidates.extend(suggest_resources(&ctx.bossbars, partial, None));
                         continue;
                     }
+                    // `ColorArgument.color` de `/team modify <team> color` :
+                    // les 16 couleurs `ChatFormatting` (`getNames(true, false)`).
+                    if self.nodes[parent].name == "color"
+                        && parse.context.path.iter().any(|p| p == "team")
+                        && matches!(ty, ArgumentType::Word)
+                    {
+                        let p = partial.to_ascii_lowercase();
+                        candidates.extend(
+                            crate::world::scoreboard::COLOR_NAMES
+                                .iter()
+                                .filter(|name| name.starts_with(&p))
+                                .map(|name| (*name).to_string()),
+                        );
+                        continue;
+                    }
                     candidates.extend(self.argument_suggestions(ty, partial, ctx))
                 }
             }

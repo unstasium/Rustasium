@@ -3290,6 +3290,40 @@ impl App {
         self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::PlayerDied)
     }
 
+    /// `ServerPlayer.die` (message de mort) : pousse dans le chat le message
+    /// générique `death.attack.generic` (`%1$s died`) quand la règle
+    /// `showDeathMessages` est active et que `Team.deathMessageVisibility` de
+    /// l'équipe du défunt l'autorise pour le joueur local (seul destinataire
+    /// du moteur). Le `CombatTracker` et les messages par source de dégâts ne
+    /// sont pas modélisés (écart documenté).
+    pub fn announce_player_death(&mut self) {
+        if self.game_rules.get("showDeathMessages") == 0 {
+            return;
+        }
+        let visible = self
+            .world
+            .lock()
+            .map(|world| {
+                world
+                    .scoreboard
+                    .death_message_visible_to(&self.player_name, &self.player_name)
+            })
+            .unwrap_or(true);
+        if !visible {
+            return;
+        }
+        let template = crate::minecraft_data::lang("death.attack.generic");
+        let text = if template.is_empty() {
+            format!("{} died", self.player_name)
+        } else {
+            template
+                .replace("%1$s", &self.player_name)
+                .replacen("%s", &self.player_name, 1)
+        };
+        self.chat_messages
+            .push(crate::chatscreen::ChatLine::system(text));
+    }
+
     /// `changed_dimension` (`nether`, `end`, `overworld`). À appeler par le
     /// voyage de portail (`app/session.rs`, hors périmètre de ce lot).
     pub fn advancement_dimension_changed(&mut self, dimension: &str) -> bool {
@@ -10230,6 +10264,30 @@ impl App {
             }
         }
         let Some((index, _)) = best else { return false };
+
+        // Friendly fire d'équipe (`Player.canHarmPlayer` + `Team.isAllowFriendlyFire`,
+        // étendu au joueur→mob allié) : un allié d'une équipe où `friendlyFire`
+        // est désactivé absorbe le clic (aucun dégât, son `PLAYER_ATTACK_NODAMAGE`).
+        let friendly_blocked = {
+            let target_name = mob_scoreboard_name(&self.mobs[index]);
+            self.world
+                .lock()
+                .map(|world| {
+                    !world
+                        .scoreboard
+                        .member_can_harm(&self.player_name, target_name.as_deref())
+                })
+                .unwrap_or(false)
+        };
+        if friendly_blocked {
+            if let Some(a) = &mut self.audio {
+                a.play_at(
+                    crate::audio::SoundEvent::PlayerAttackNoDamage,
+                    [player.position.x, player.position.y, player.position.z],
+                );
+            }
+            return false;
+        }
 
         // `Player.attack` (l.1080-1081) : `flag = attackStrength > 0.9`,
         // `flag2` (coup critique) exige une chute (`fallDistance > 0`), pas au
@@ -28016,5 +28074,148 @@ mod tests {
             app.advancement_done("nether/fast_travel"),
             "fast_travel 7001 blocs"
         );
+    }
+
+    /// `Player.canHarmPlayer` + `Team.isAllowFriendlyFire` appliqués au coup
+    /// joueur → mob allié dans `attack_mob_with_item` : friendlyFire false
+    /// annule les dégâts, true les autorise ; une équipe différente reste
+    /// frappable.
+    #[test]
+    fn friendly_fire_equipe_bloque_joueur_vers_mob_allie() {
+        data();
+        use crate::entity::registry::MobKind;
+        use crate::world::scoreboard::Team;
+        let uuid = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+        let mob_name = crate::world::java_stats::java_uuid_string(uuid);
+        let setup = || {
+            let mut app = melee_app();
+            hold_item(&mut app, "diamond_sword", 1);
+            push_front_mob(&mut app, MobKind::Zombie);
+            app.mobs[0].java_uuid = Some(uuid);
+            app
+        };
+
+        // Même équipe, friendlyFire désactivé : aucun dégât.
+        let mut app = setup();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.scoreboard.add_team(Team {
+                name: "bleu".to_string(),
+                display_name: "Bleu".to_string(),
+                members: vec!["Player".to_string(), mob_name.clone()],
+                friendly_fire: false,
+                ..Default::default()
+            });
+        }
+        let before = app.mobs[0].health;
+        assert!(!app.attack_mob_with_item(), "allié protégé");
+        assert_eq!(app.mobs[0].health, before);
+
+        // Même équipe, friendlyFire activé : le coup passe.
+        app.world
+            .lock()
+            .unwrap()
+            .scoreboard
+            .team_mut("bleu")
+            .unwrap()
+            .friendly_fire = true;
+        assert!(app.attack_mob_with_item(), "friendly fire autorisé");
+        assert!(app.mobs[0].health < before);
+
+        // Équipes différentes (friendlyFire false sur celle du joueur) :
+        // le mob n'est pas allié, le coup passe.
+        let mut app = setup();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.scoreboard.add_team(Team {
+                name: "bleu".to_string(),
+                display_name: "Bleu".to_string(),
+                members: vec!["Player".to_string()],
+                friendly_fire: false,
+                ..Default::default()
+            });
+            world.scoreboard.add_team(Team {
+                name: "rouge".to_string(),
+                display_name: "Rouge".to_string(),
+                members: vec![mob_name],
+                ..Default::default()
+            });
+        }
+        let before = app.mobs[0].health;
+        assert!(app.attack_mob_with_item());
+        assert!(app.mobs[0].health < before);
+    }
+
+    /// Message de mort : `showDeathMessages` et
+    /// `Team.deathMessageVisibility` filtrent le seul destinataire local.
+    #[test]
+    fn message_de_mort_filtre_par_death_message_visibility() {
+        data();
+        use crate::world::scoreboard::{Team, Visibility};
+        let mut app = App::new();
+        app.audio = None;
+        app.player_name = "Player".to_string();
+        let death_lines = |app: &App| {
+            app.chat_messages
+                .lines()
+                .iter()
+                .filter(|line| line.text.contains("died"))
+                .count()
+        };
+
+        // Sans équipe : ALWAYS par défaut.
+        app.announce_player_death();
+        assert_eq!(death_lines(&app), 1);
+        app.chat_messages.clear();
+
+        {
+            let mut world = app.world.lock().unwrap();
+            world.scoreboard.add_team(Team {
+                name: "bleu".to_string(),
+                display_name: "Bleu".to_string(),
+                members: vec!["Player".to_string()],
+                death_message_visibility: Visibility::HideForOwnTeam,
+                ..Default::default()
+            });
+        }
+        // HIDE_FOR_OWN_TEAM : le joueur local est de la même équipe → masqué.
+        app.announce_player_death();
+        assert_eq!(death_lines(&app), 0);
+        // HIDE_FOR_OTHER_TEAMS : les alliés voient le message → affiché.
+        app.world
+            .lock()
+            .unwrap()
+            .scoreboard
+            .team_mut("bleu")
+            .unwrap()
+            .death_message_visibility = Visibility::HideForOtherTeams;
+        app.announce_player_death();
+        assert_eq!(death_lines(&app), 1);
+        app.chat_messages.clear();
+        // NEVER : personne.
+        app.world
+            .lock()
+            .unwrap()
+            .scoreboard
+            .team_mut("bleu")
+            .unwrap()
+            .death_message_visibility = Visibility::Never;
+        app.announce_player_death();
+        assert_eq!(death_lines(&app), 0);
+        // ALWAYS : affiché.
+        app.world
+            .lock()
+            .unwrap()
+            .scoreboard
+            .team_mut("bleu")
+            .unwrap()
+            .death_message_visibility = Visibility::Always;
+        app.announce_player_death();
+        assert_eq!(death_lines(&app), 1);
+        app.chat_messages.clear();
+        // Règle `showDeathMessages` éteinte : aucun message.
+        app.game_rules.set("showDeathMessages", 0);
+        app.announce_player_death();
+        assert_eq!(death_lines(&app), 0);
     }
 }

@@ -53,6 +53,38 @@ impl App {
             None
         };
 
+        // Liste des joueurs (Tab) : photo prise hors verrou `renderer`
+        // (`PlayerTabOverlay.render` + `Gui.render`). Le moteur n'a pas de
+        // paquet header/footer (mono-joueur, pas de réseau) : None ; seul le
+        // joueur local est listé.
+        let tab_list = if matches!(
+            self.game_state,
+            GameState::Playing | GameState::Inventory | GameState::Crafting | GameState::Furnace
+        ) {
+            match self.world.lock() {
+                Ok(world) => {
+                    let player = menu::TabPlayerInfo {
+                        name: self.player_name.clone(),
+                        latency_ms: Some(0),
+                        spectator: self.game_mode == crate::gamerules::GameMode::Spectator,
+                        health: Some(self.player_health.health),
+                    };
+                    Some(menu::player_list_hud(&world.scoreboard, &[player]))
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        // Nametags monde (`PlayerRenderer.renderNameTag` + `LivingEntityRenderer`
+        // `shouldShowName` : `nameTagVisibility` / `seeFriendlyInvisibles`).
+        let world_name_tags = if self.game_state == GameState::Playing {
+            self.world_name_tags()
+        } else {
+            Vec::new()
+        };
+
         // Cible vivante du viseur (`crosshairPickEntity`) : calculée avant le
         // verrou `renderer`, la méthode empruntant tout `self`.
         let attack_pick_living =
@@ -550,6 +582,14 @@ impl App {
                 menu::draw_direct_join(&mut renderer.gui, scale, &l, &self.direct_ip, (mx, my));
             }
             GameState::Playing => {
+                // Nametags monde (noms + `below_name`) : rendus avant le HUD,
+                // comme la passe entités de `LevelRenderer.renderLevel`.
+                menu::draw_world_name_tags(
+                    &mut renderer.gui,
+                    scale,
+                    &self.mvp_matrix,
+                    &world_name_tags,
+                );
                 let armor = self.inventory.armor_points();
                 // Indicateur d'attaque (`Options.attackIndicator`) : progression
                 // `getAttackStrengthScale(0.0)` et délai de l'item en main
@@ -864,9 +904,13 @@ impl App {
                 }
             }
 
-            // Liste des joueurs (Tab)
-            if self.tab_open {
-                menu::draw_player_list(&mut renderer.gui, scale, &[self.player_name.clone()]);
+            // Liste des joueurs (Tab) : `Gui.render` n'affiche la liste solo
+            // que si Tab est tenu ET qu'un objectif `list` (ou header/footer)
+            // existe (`TabListHud::should_render`).
+            if let Some(tab_list) = &tab_list {
+                if tab_list.should_render(self.tab_open) {
+                    menu::draw_player_list(&mut renderer.gui, scale, tab_list);
+                }
             }
         }
 
@@ -1338,6 +1382,104 @@ impl App {
             .iter()
             .any(|gs| inside(menu::slot_hit_rect(gs.rect)))
     }
+
+    /// Prépare les nametags monde à dessiner (`PlayerRenderer.renderNameTag` +
+    /// `LivingEntityRenderer.shouldShowName`) :
+    ///   - joueur local en 3ᵉ personne (non mort) : `Player.shouldShowName()` =
+    ///     vrai, `CustomNameVisible` non modélisé ; nom formaté par l'équipe,
+    ///     ligne `DisplaySlot::BelowName` dessous ;
+    ///   - stands d'armure portant un `CustomName` (`ArmorStandRenderer.
+    ///     shouldShowName` : `isCustomNameVisible`, supposé vrai à l'import) ;
+    ///   - filtrage par `Team.nameTagVisibility` et `Entity.isInvisibleTo`
+    ///     (`seeFriendlyInvisibles`) via le scoreboard, culling 64 blocs.
+    fn world_name_tags(&self) -> Vec<menu::WorldNameTag> {
+        use crate::world::scoreboard::{is_invisible_to, name_tag_visible};
+        if self.dead {
+            return Vec::new();
+        }
+        let Some(player) = &self.player else {
+            return Vec::new();
+        };
+        let Ok(world) = self.world.lock() else {
+            return Vec::new();
+        };
+        let sb = &world.scoreboard;
+        let viewer = &self.player_name;
+        let viewer_team = sb.player_team(viewer);
+        let partial =
+            (self.tick_accumulator / crate::physics::TICK_SECONDS).clamp(0.0, 1.0);
+        let camera_eye = player.render_eye_position(partial);
+        let mut tags = Vec::new();
+
+        if self.camera_mode != 0 {
+            let entity_team = sb.player_team(viewer);
+            let invisible = crate::entity::effect::is_invisible(&self.worlds.effects);
+            let visible_to_viewer = !is_invisible_to(entity_team, viewer_team, invisible);
+            if name_tag_visible(entity_team, viewer_team, visible_to_viewer) {
+                let name = entity_team
+                    .map(|team| team.formatted_member_name(viewer))
+                    .unwrap_or_else(|| viewer.clone());
+                let color = entity_team
+                    .map(|team| menu::team_text_color(&team.color))
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                let pos = player.render_position(partial);
+                let anchor_y = pos.y + crate::physics::PLAYER_HEIGHT + 0.5;
+                let dx = pos.x - camera_eye.x;
+                let dy = anchor_y - camera_eye.y;
+                let dz = pos.z - camera_eye.z;
+                tags.push(menu::WorldNameTag {
+                    position: [pos.x, anchor_y, pos.z],
+                    name,
+                    color,
+                    below_name: menu::below_name_hud(
+                        sb,
+                        viewer,
+                        Some(self.player_health.health),
+                    ),
+                    distance_sq: dx * dx + dy * dy + dz * dz,
+                });
+            }
+        }
+
+        for stand in &self.worlds.armor_stands {
+            let Some(custom_name) = stand.custom_name.as_deref() else {
+                continue;
+            };
+            if custom_name.is_empty() {
+                continue;
+            }
+            let score_name = stand.uuid.map(crate::world::java_stats::java_uuid_string);
+            let entity_team = score_name
+                .as_deref()
+                .and_then(|name| sb.player_team(name));
+            let visible_to_viewer =
+                !is_invisible_to(entity_team, viewer_team, stand.invisible);
+            if !name_tag_visible(entity_team, viewer_team, visible_to_viewer) {
+                continue;
+            }
+            let name = entity_team
+                .map(|team| team.formatted_member_name(custom_name))
+                .unwrap_or_else(|| custom_name.to_string());
+            let color = entity_team
+                .map(|team| menu::team_text_color(&team.color))
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let pos = stand.position;
+            let anchor_y = pos.y + stand.dimensions().1 + 0.5;
+            let dx = pos.x - camera_eye.x;
+            let dy = anchor_y - camera_eye.y;
+            let dz = pos.z - camera_eye.z;
+            tags.push(menu::WorldNameTag {
+                position: [pos.x, anchor_y, pos.z],
+                name,
+                color,
+                below_name: None,
+                distance_sq: dx * dx + dy * dy + dz * dz,
+            });
+        }
+        // Les plus lointains d'abord (les proches dessinés au-dessus).
+        tags.sort_by(|a, b| b.distance_sq.total_cmp(&a.distance_sq));
+        tags
+    }
 }
 
 #[cfg(test)]
@@ -1467,6 +1609,127 @@ mod tests {
         // Échelle 2 : la géométrie est doublée.
         let s2 = gamemode_slots(320.0, 240.0, 2.0);
         assert_eq!(s2[0], [202.0, 178.0, 52.0, 52.0]);
+    }
+
+    /// Nametags monde : équipe (préfixe/suffixe/couleur), `below_name`,
+    /// `nameTagVisibility` et `seeFriendlyInvisibles` sur le joueur et les
+    /// stands d'armure nommés.
+    #[test]
+    fn nametags_monde_equipe_below_name_et_visibilites() {
+        use crate::world::scoreboard::{
+            DisplaySlot, ScoreboardCriterion, Team, Visibility,
+        };
+        let mut app = test_app();
+        app.player_name = "Player".to_string();
+        let mut player = PlayerPhysics::new(cgmath::Point3::new(8.5, 64.0, 8.5));
+        player.on_ground = true;
+        app.player = Some(player);
+        app.camera_mode = 1; // 3ᵉ personne
+
+        // Sans équipe, sans objectif : un seul nametag « Player ».
+        let tags = app.world_name_tags();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "Player");
+        assert!(tags[0].below_name.is_none());
+
+        // 1ʳᵉ personne : le joueur local est la caméra → pas de nametag.
+        app.camera_mode = 0;
+        assert!(app.world_name_tags().is_empty());
+        app.camera_mode = 1;
+
+        {
+            let mut world = app.world.lock().unwrap();
+            world
+                .scoreboard
+                .add_objective("kills", ScoreboardCriterion::Dummy, "Kills");
+            world.scoreboard.set_score("kills", "Player", 7);
+            world
+                .scoreboard
+                .set_display(DisplaySlot::BelowName, "kills".to_string());
+            world.scoreboard.add_team(Team {
+                name: "bleu".to_string(),
+                display_name: "Bleu".to_string(),
+                prefix: "[B] ".to_string(),
+                suffix: "!".to_string(),
+                color: "red".to_string(),
+                members: vec!["Player".to_string()],
+                ..Default::default()
+            });
+        }
+        let tags = app.world_name_tags();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "[B] Player!");
+        assert_eq!(tags[0].color, menu::team_text_color("red"));
+        assert_eq!(
+            tags[0].below_name.as_ref().unwrap().text,
+            "7 Kills"
+        );
+
+        // `nameTagVisibility` : NEVER supprime, HIDE_FOR_OWN_TEAM masque au
+        // joueur de la même équipe.
+        {
+            let mut world = app.world.lock().unwrap();
+            world
+                .scoreboard
+                .team_mut("bleu")
+                .unwrap()
+                .nametag_visibility = Visibility::Never;
+        }
+        assert!(app.world_name_tags().is_empty());
+        {
+            let mut world = app.world.lock().unwrap();
+            world
+                .scoreboard
+                .team_mut("bleu")
+                .unwrap()
+                .nametag_visibility = Visibility::HideForOwnTeam;
+        }
+        assert!(app.world_name_tags().is_empty());
+        {
+            let mut world = app.world.lock().unwrap();
+            world
+                .scoreboard
+                .team_mut("bleu")
+                .unwrap()
+                .nametag_visibility = Visibility::Always;
+        }
+        assert_eq!(app.world_name_tags().len(), 1);
+
+        // Stand d'armure nommé, membre de la même équipe, invisible : visible
+        // tant que `seeFriendlyInvisibles` est actif.
+        let uuid = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+        let stand_name = crate::world::java_stats::java_uuid_string(uuid);
+        let mut stand = crate::entity::armor_stand::ArmorStand::new(
+            cgmath::Vector3::new(10.0, 64.0, 8.5),
+            0.0,
+            Some(uuid),
+        );
+        stand.custom_name = Some("Bob".to_string());
+        stand.invisible = true;
+        app.worlds.armor_stands.push(stand);
+        {
+            let mut world = app.world.lock().unwrap();
+            world.scoreboard.add_player_to_team(&stand_name, "bleu");
+        }
+        let tags = app.world_name_tags();
+        let bob = tags
+            .iter()
+            .find(|tag| tag.name.contains("Bob"))
+            .expect("nametag du stand invisible allié");
+        assert_eq!(bob.name, "[B] Bob!");
+        // `seeFriendlyInvisibles = false` : l'allié invisible disparaît.
+        {
+            let mut world = app.world.lock().unwrap();
+            world
+                .scoreboard
+                .team_mut("bleu")
+                .unwrap()
+                .see_friendly_invisibles = false;
+        }
+        assert!(app
+            .world_name_tags()
+            .iter()
+            .all(|tag| !tag.name.contains("Bob")));
     }
 }
 

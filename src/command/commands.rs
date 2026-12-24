@@ -27,7 +27,9 @@
 //   /tag <targets> add|remove <nom> | /tag <targets> list
 //   /data get|merge|remove|modify <block|entity|storage> …
 //   /team list|add|remove|empty|join|leave,
-//   /team modify <team> displayName|prefix|suffix|collisionRule …
+//   /team modify <team> displayName|prefix|suffix|collisionRule|color|
+//     friendlyFire|seeFriendlyInvisibles|nametagVisibility|
+//     deathMessageVisibility …
 //   /bossbar add|remove|list|set|get … (BossBarCommands 1.20.1)
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
@@ -861,6 +863,25 @@ fn build() -> CommandDispatcher {
         for rule in ["never", "pushOwnTeam", "pushOtherTeams", "always"] {
             let r = d.literal(collision, rule);
             d.executes(r, exec_team_modify_collision);
+        }
+        let color = d.literal(team_arg, "color");
+        let color_arg = d.argument(color, "value", ArgumentType::Word);
+        d.executes(color_arg, exec_team_modify_color);
+        let friendly = d.literal(team_arg, "friendlyFire");
+        let friendly_arg = d.argument(friendly, "allowed", ArgumentType::Bool);
+        d.executes(friendly_arg, exec_team_modify_friendly_fire);
+        let see_invis = d.literal(team_arg, "seeFriendlyInvisibles");
+        let see_invis_arg = d.argument(see_invis, "allowed", ArgumentType::Bool);
+        d.executes(see_invis_arg, exec_team_modify_see_friendly_invisibles);
+        let nametag = d.literal(team_arg, "nametagVisibility");
+        for mode in ["never", "hideForOtherTeams", "hideForOwnTeam", "always"] {
+            let m = d.literal(nametag, mode);
+            d.executes(m, exec_team_modify_nametag_visibility);
+        }
+        let death = d.literal(team_arg, "deathMessageVisibility");
+        for mode in ["never", "hideForOtherTeams", "hideForOwnTeam", "always"] {
+            let m = d.literal(death, mode);
+            d.executes(m, exec_team_modify_death_message_visibility);
         }
     }
 
@@ -7492,8 +7513,12 @@ fn exec_kill(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
     // Chemin de mort partagé avec les dégâts des mobs (P5b) : PV à 0 puis
     // `App::check_player_death` (écran de mort `death.rs`, respawn Entrée/R,
     // Échap = Title Screen).
+    let was_dead = app.dead;
     app.player_health.kill();
     app.check_player_death();
+    if !was_dead && app.dead {
+        app.announce_player_death();
+    }
     let name = app.player_name.clone();
     success(
         ctx,
@@ -9887,6 +9912,217 @@ fn exec_team_modify_collision(
     Ok(0)
 }
 
+/// `/team modify <team> color <value>` (`TeamCommand.setColor` +
+/// `ColorArgument.color`) : 16 couleurs `ChatFormatting` + `reset`.
+fn exec_team_modify_color(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    use crate::world::scoreboard::{chat_color_by_name, is_reset_color};
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let value = ctx.word("value").unwrap_or("").to_string();
+    let Some(color) = chat_color_by_name(&value) else {
+        return Err(simple(fmt_msg(
+            "argument.color.invalid",
+            "Unknown color '%s'",
+            &[value],
+        )));
+    };
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    let new_is_reset = color == "reset";
+    let unchanged = if new_is_reset {
+        is_reset_color(&team.color)
+    } else {
+        !is_reset_color(&team.color) && chat_color_by_name(&team.color) == Some(color)
+    };
+    if unchanged {
+        return Err(simple(msg(
+            "commands.team.option.color.unchanged",
+            "Nothing changed. That team already has that color",
+        )));
+    }
+    team.color = if new_is_reset {
+        String::new()
+    } else {
+        color.to_string()
+    };
+    let formatted = team.formatted_display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.option.color.success",
+            "Updated the color for team %s to %s",
+            &[formatted, color.to_string()],
+        ),
+    );
+    Ok(0)
+}
+
+/// `/team modify <team> friendlyFire <true|false>` (`setFriendlyFire`).
+fn exec_team_modify_friendly_fire(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let allowed = ctx.bool("allowed").unwrap_or(false);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    if team.friendly_fire == allowed {
+        let (key, fallback) = if allowed {
+            (
+                "commands.team.option.friendlyfire.alreadyEnabled",
+                "Nothing changed. Friendly fire is already enabled for that team",
+            )
+        } else {
+            (
+                "commands.team.option.friendlyfire.alreadyDisabled",
+                "Nothing changed. Friendly fire is already disabled for that team",
+            )
+        };
+        return Err(simple(msg(key, fallback)));
+    }
+    team.friendly_fire = allowed;
+    let formatted = team.formatted_display_name();
+    let (key, fallback) = if allowed {
+        (
+            "commands.team.option.friendlyfire.enabled",
+            "Enabled friendly fire for team %s",
+        )
+    } else {
+        (
+            "commands.team.option.friendlyfire.disabled",
+            "Disabled friendly fire for team %s",
+        )
+    };
+    success(ctx, fmt_msg(key, fallback, &[formatted]));
+    Ok(0)
+}
+
+/// `/team modify <team> seeFriendlyInvisibles <true|false>` (`setFriendlySight`).
+fn exec_team_modify_see_friendly_invisibles(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let allowed = ctx.bool("allowed").unwrap_or(false);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    if team.see_friendly_invisibles == allowed {
+        let (key, fallback) = if allowed {
+            (
+                "commands.team.option.seeFriendlyInvisibles.alreadyEnabled",
+                "Nothing changed. That team can already see invisible teammates",
+            )
+        } else {
+            (
+                "commands.team.option.seeFriendlyInvisibles.alreadyDisabled",
+                "Nothing changed. That team already can't see invisible teammates",
+            )
+        };
+        return Err(simple(msg(key, fallback)));
+    }
+    team.see_friendly_invisibles = allowed;
+    let formatted = team.formatted_display_name();
+    let (key, fallback) = if allowed {
+        (
+            "commands.team.option.seeFriendlyInvisibles.enabled",
+            "Team %s can now see invisible teammates",
+        )
+    } else {
+        (
+            "commands.team.option.seeFriendlyInvisibles.disabled",
+            "Team %s can no longer see invisible teammates",
+        )
+    };
+    success(ctx, fmt_msg(key, fallback, &[formatted]));
+    Ok(0)
+}
+
+/// `/team modify <team> nametagVisibility <always|never|hideForOtherTeams|
+/// hideForOwnTeam>` (`setNametagVisibility`).
+fn exec_team_modify_nametag_visibility(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    use crate::world::scoreboard::Visibility;
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let Some(visibility) = Visibility::by_name(&ctx.last_node_name) else {
+        return Err(simple("Incorrect argument for command"));
+    };
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    if team.nametag_visibility == visibility {
+        return Err(simple(msg(
+            "commands.team.option.nametagVisibility.unchanged",
+            "Nothing changed. Nametag visibility is already that value",
+        )));
+    }
+    team.nametag_visibility = visibility;
+    let formatted = team.formatted_display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.option.nametagVisibility.success",
+            "Nametag visibility for team %s is now \"%s\"",
+            &[formatted, visibility.display_name()],
+        ),
+    );
+    Ok(0)
+}
+
+/// `/team modify <team> deathMessageVisibility <always|never|
+/// hideForOtherTeams|hideForOwnTeam>` (`setDeathMessageVisibility`).
+fn exec_team_modify_death_message_visibility(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    use crate::world::scoreboard::Visibility;
+    let name = ctx.word("team").unwrap_or("").to_string();
+    let Some(visibility) = Visibility::by_name(&ctx.last_node_name) else {
+        return Err(simple("Incorrect argument for command"));
+    };
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(team) = world.scoreboard.team_mut(&name) else {
+        return Err(team_not_found(&name));
+    };
+    if team.death_message_visibility == visibility {
+        return Err(simple(msg(
+            "commands.team.option.deathMessageVisibility.unchanged",
+            "Nothing changed. Death message visibility is already that value",
+        )));
+    }
+    team.death_message_visibility = visibility;
+    let formatted = team.formatted_display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.team.option.deathMessageVisibility.success",
+            "Death message visibility for team %s is now \"%s\"",
+            &[formatted, visibility.display_name()],
+        ),
+    );
+    Ok(0)
+}
+
 fn exec_team_modify_display_name(
     app: &mut App,
     ctx: &mut Context,
@@ -11288,6 +11524,237 @@ mod tests {
         assert!(text(&run_command(&mut app, "/team empty bleu")).contains("Removed"));
         assert!(text(&run_command(&mut app, "/team remove rouge")).contains("Removed team [Rouge]"));
         assert!(app.world.lock().unwrap().scoreboard.team("rouge").is_none());
+    }
+
+    #[test]
+    fn commande_team_modify_couleur_friendlyfire_visibilites() {
+        use crate::world::scoreboard::Visibility;
+        let mut app = test_app();
+        run_command(&mut app, "/team add bleu");
+
+        // Couleur : success + valeur inchangée + couleur invalide.
+        let lines = run_command(&mut app, "/team modify bleu color red");
+        assert!(
+            text(&lines).contains("Updated the color for team [bleu] to red"),
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(
+            app.world.lock().unwrap().scoreboard.team("bleu").unwrap().color,
+            "red"
+        );
+        let lines = run_command(&mut app, "/team modify bleu color red");
+        assert!(text(&lines).contains("Nothing changed"), "{}", text(&lines));
+        let lines = run_command(&mut app, "/team modify bleu color magenta");
+        assert!(
+            text(&lines).contains("Unknown color 'magenta'"),
+            "{}",
+            text(&lines)
+        );
+        // Normalisation `ChatFormatting.cleanName` + `reset`.
+        run_command(&mut app, "/team modify bleu color DARK_BLUE");
+        assert_eq!(
+            app.world.lock().unwrap().scoreboard.team("bleu").unwrap().color,
+            "dark_blue"
+        );
+        run_command(&mut app, "/team modify bleu color reset");
+        assert_eq!(
+            app.world.lock().unwrap().scoreboard.team("bleu").unwrap().color,
+            ""
+        );
+        let lines = run_command(&mut app, "/team modify bleu color reset");
+        assert!(text(&lines).contains("Nothing changed"), "{}", text(&lines));
+        // `bold` est un format, pas une couleur (`ColorArgument`).
+        let lines = run_command(&mut app, "/team modify bleu color bold");
+        assert!(text(&lines).contains("Unknown color"), "{}", text(&lines));
+
+        // friendlyFire (défaut Vanilla true).
+        let lines = run_command(&mut app, "/team modify bleu friendlyFire false");
+        assert!(
+            text(&lines).contains("Disabled friendly fire for team [bleu]"),
+            "{}",
+            text(&lines)
+        );
+        assert!(
+            !app.world
+                .lock()
+                .unwrap()
+                .scoreboard
+                .team("bleu")
+                .unwrap()
+                .friendly_fire
+        );
+        let lines = run_command(&mut app, "/team modify bleu friendlyFire false");
+        assert!(text(&lines).contains("already disabled"), "{}", text(&lines));
+        let lines = run_command(&mut app, "/team modify bleu friendlyFire true");
+        assert!(
+            text(&lines).contains("Enabled friendly fire for team [bleu]"),
+            "{}",
+            text(&lines)
+        );
+        let lines = run_command(&mut app, "/team modify bleu friendlyFire true");
+        assert!(text(&lines).contains("already enabled"), "{}", text(&lines));
+
+        // seeFriendlyInvisibles (défaut Vanilla true).
+        let lines = run_command(&mut app, "/team modify bleu seeFriendlyInvisibles true");
+        assert!(text(&lines).contains("can already see"), "{}", text(&lines));
+        let lines = run_command(&mut app, "/team modify bleu seeFriendlyInvisibles false");
+        assert!(
+            text(&lines).contains("can no longer see invisible teammates"),
+            "{}",
+            text(&lines)
+        );
+        assert!(
+            !app.world
+                .lock()
+                .unwrap()
+                .scoreboard
+                .team("bleu")
+                .unwrap()
+                .see_friendly_invisibles
+        );
+        let lines = run_command(&mut app, "/team modify bleu seeFriendlyInvisibles false");
+        assert!(text(&lines).contains("can't see"), "{}", text(&lines));
+        let lines = run_command(&mut app, "/team modify bleu seeFriendlyInvisibles true");
+        assert!(
+            text(&lines).contains("can now see invisible teammates"),
+            "{}",
+            text(&lines)
+        );
+
+        // nametagVisibility : les 4 modes + inchangé.
+        for (mode, expected, label) in [
+            ("never", Visibility::Never, "Never"),
+            (
+                "hideForOtherTeams",
+                Visibility::HideForOtherTeams,
+                "Hide for other teams",
+            ),
+            (
+                "hideForOwnTeam",
+                Visibility::HideForOwnTeam,
+                "Hide for own team",
+            ),
+            ("always", Visibility::Always, "Always"),
+        ] {
+            let lines = run_command(
+                &mut app,
+                &format!("/team modify bleu nametagVisibility {mode}"),
+            );
+            assert!(
+                text(&lines).contains(&format!(
+                    "Nametag visibility for team [bleu] is now \"{label}\""
+                )),
+                "{}",
+                text(&lines)
+            );
+            assert_eq!(
+                app.world
+                    .lock()
+                    .unwrap()
+                    .scoreboard
+                    .team("bleu")
+                    .unwrap()
+                    .nametag_visibility,
+                expected
+            );
+            let lines = run_command(
+                &mut app,
+                &format!("/team modify bleu nametagVisibility {mode}"),
+            );
+            assert!(text(&lines).contains("Nothing changed"), "{}", text(&lines));
+        }
+
+        // deathMessageVisibility : les 4 modes + inchangé.
+        for (mode, expected, label) in [
+            ("never", Visibility::Never, "Never"),
+            (
+                "hideForOtherTeams",
+                Visibility::HideForOtherTeams,
+                "Hide for other teams",
+            ),
+            (
+                "hideForOwnTeam",
+                Visibility::HideForOwnTeam,
+                "Hide for own team",
+            ),
+            ("always", Visibility::Always, "Always"),
+        ] {
+            let lines = run_command(
+                &mut app,
+                &format!("/team modify bleu deathMessageVisibility {mode}"),
+            );
+            assert!(
+                text(&lines).contains(&format!(
+                    "Death message visibility for team [bleu] is now \"{label}\""
+                )),
+                "{}",
+                text(&lines)
+            );
+            assert_eq!(
+                app.world
+                    .lock()
+                    .unwrap()
+                    .scoreboard
+                    .team("bleu")
+                    .unwrap()
+                    .death_message_visibility,
+                expected
+            );
+        }
+        let lines = run_command(&mut app, "/team modify bleu deathMessageVisibility always");
+        assert!(text(&lines).contains("Nothing changed"), "{}", text(&lines));
+
+        // Équipe inconnue.
+        for sub in [
+            "color red",
+            "friendlyFire false",
+            "seeFriendlyInvisibles false",
+            "nametagVisibility never",
+            "deathMessageVisibility never",
+        ] {
+            let lines = run_command(&mut app, &format!("/team modify absente {sub}"));
+            assert!(
+                text(&lines).contains("Unknown team 'absente'"),
+                "{sub}: {}",
+                text(&lines)
+            );
+        }
+
+        // Suggestions Tab : couleurs et booléens/littéraux.
+        let (_, colors) = suggestions_for_input("/team modify bleu color ");
+        assert_eq!(colors.len(), 16, "{colors:?}");
+        assert!(colors.contains(&"dark_blue".to_string()));
+        assert!(!colors.contains(&"bold".to_string()));
+        let (_, filtered) = suggestions_for_input("/team modify bleu color da");
+        assert_eq!(
+            filtered,
+            vec![
+                "dark_aqua",
+                "dark_blue",
+                "dark_gray",
+                "dark_green",
+                "dark_purple",
+                "dark_red"
+            ]
+        );
+        let (_, opts) = suggestions_for_input("/team modify bleu ");
+        for lit in [
+            "color",
+            "friendlyFire",
+            "seeFriendlyInvisibles",
+            "nametagVisibility",
+            "deathMessageVisibility",
+        ] {
+            assert!(opts.iter().any(|o| o == lit), "{lit} dans {opts:?}");
+        }
+        let (_, vis) = suggestions_for_input("/team modify bleu nametagVisibility ");
+        assert_eq!(
+            vis,
+            vec!["always", "hideForOtherTeams", "hideForOwnTeam", "never"]
+        );
+        let (_, bools) = suggestions_for_input("/team modify bleu friendlyFire ");
+        assert_eq!(bools, vec!["false", "true"]);
     }
 
     #[test]

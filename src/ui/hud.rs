@@ -1917,36 +1917,816 @@ pub fn debug_system_information(
     lines
 }
 
-/// Liste des joueurs (Tab), `PlayerTabOverlay.render` : ni titre ni panneau,
-/// uniquement les lignes Vanilla (nom + icône de ping), 9 px par ligne depuis
-/// `y = 10`. La colonne est centrée sur la largeur du nom (`j + 22`) comme le
-/// Java ; les têtes (skin) ne sont pas disponibles dans l'atlas du port, le
-/// nom reste décalé de 9 px pour garder la géométrie Vanilla.
-pub fn draw_player_list(gui: &mut GuiRenderer, scale: f32, names: &[String]) {
-    let (sw, _sh) = gui.screen;
-    let max_name = names
+// ── Liste des joueurs (Tab) — `PlayerTabOverlay` (1.20.1) ───────────────────
+//
+// Port fidèle de `PlayerTabOverlay.render` / `renderTablistScore` /
+// `renderPingIcon` :
+//   - joueurs triés par `PLAYER_COMPARATOR` (spectateur, nom d'équipe, nom
+//     insensible à la casse) et plafonnés à 80 ;
+//   - nom formaté par `PlayerTeam.formatNameForTeam` (préfixe + nom + suffixe,
+//     couleur d'équipe), spectateur en blanc translucide `0x90FFFFFF` ;
+//   - objectif `DisplaySlot::List` : score jaune (`ChatFormatting.YELLOW`)
+//     aligné à droite pour `RenderType.INTEGER`, ou cœurs (`RenderType.HEARTS`
+//     du critère `health`, colonne de 90 px) ;
+//   - header/footer centrés avec panneau `Integer.MIN_VALUE` (0x80000000) et
+//     fonds de ligne `getBackgroundColor(0x20FFFFFF)` ;
+//   - colonnes de 20 lignes max (`MAX_ROWS_PER_COL`), largeur
+//     `min(colonnes × (9 + nom + score + 13), écran − 50) / colonnes`,
+//     décalage de 9 px pour la tête (skin absent de l'atlas du port, la
+//     géométrie Vanilla est conservée) ;
+//   - ping `renderPingIcon` : seuils `<0`, `<150`, `<300`, `<600`, `<1000` →
+//     icônes `icons.png` (0, 176 + m×8) ;
+//   - `DisplaySlot::BelowName` (extension « liste Tab secondaire ») : ligne
+//     `below_name` sous le pseudo, ligne de 18 px par joueur si présente.
+//
+// `Gui.render` n'affiche la liste solo (1 joueur) que `Tab` tenu ET objectif
+// `list` (ou header/footer) présent : voir [`TabListHud::should_render`].
+
+/// Nombre maximal de lignes par colonne (`PlayerTabOverlay.MAX_ROWS_PER_COL`).
+pub const TAB_MAX_ROWS_PER_COL: usize = 20;
+/// Largeur de la colonne des cœurs (`RenderType.HEARTS` : `90`).
+pub const TAB_HEARTS_COLUMN_WIDTH: f32 = 90.0;
+/// Fond des panneaux header/corps/footer (`Integer.MIN_VALUE`).
+const TAB_PANEL_BG: [f32; 4] = [0.0, 0.0, 0.0, 128.0 / 255.0];
+/// Fond d'une ligne (`options.getBackgroundColor(553648127)` = 0x20FFFFFF).
+const TAB_ROW_BG: [f32; 4] = [1.0, 1.0, 1.0, 32.0 / 255.0];
+/// Score d'objectif INTEGER (`ChatFormatting.YELLOW` = 0xFFFF55).
+const TAB_SCORE_YELLOW: [f32; 4] = [1.0, 1.0, 85.0 / 255.0, 1.0];
+/// Nom d'un joueur spectateur (`0x90FFFFFF`).
+const TAB_SPECTATOR_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 144.0 / 255.0];
+
+/// Joueur listé dans le Tab (`PlayerInfo` + état local utile au port).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabPlayerInfo {
+    pub name: String,
+    /// `PlayerInfo.getLatency()` en ms (`None` = inconnu, icône pleine).
+    pub latency_ms: Option<i32>,
+    /// `GameType.SPECTATOR` : nom en italique/translucide, pas de score.
+    pub spectator: bool,
+    /// Santé courante si connue (critère `health` en BelowName).
+    pub health: Option<f32>,
+}
+
+impl TabPlayerInfo {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            latency_ms: Some(0),
+            spectator: false,
+            health: None,
+        }
+    }
+}
+
+/// Score affiché à droite d'une ligne (`PlayerTabOverlay.renderTablistScore`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabScore {
+    /// `ObjectiveCriteria.RenderType.INTEGER` : nombre jaune.
+    Integer(i32),
+    /// `ObjectiveCriteria.RenderType.HEARTS` (critère `health`) : cœurs.
+    Hearts(i32),
+}
+
+/// Ligne `DisplaySlot::BelowName` : `PlayerRenderer.renderNameTag` (score +
+/// nom d'objectif) ou `♥` + santé pour le critère `health`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BelowNameHud {
+    pub text: String,
+    pub color: [f32; 4],
+    pub score: i32,
+    pub objective: String,
+    /// Vrai si l'objectif est le critère `health` (rendu `♥ <ceil>`).
+    pub health: bool,
+}
+
+/// Construit la ligne `below_name` d'une entité : `None` si aucun objectif
+/// n'est affiché dans `DisplaySlot::BelowName`. `health` alimente le critère
+/// `health` (sinon le score de l'objectif sert de repli) ; les autres critères
+/// affichent `<score> <nom objectif>` (rouge si le score est négatif).
+pub fn below_name_hud(
+    sb: &crate::world::scoreboard::Scoreboard,
+    entity: &str,
+    health: Option<f32>,
+) -> Option<BelowNameHud> {
+    use crate::world::scoreboard::{DisplaySlot, ScoreboardCriterion};
+    let objective_name = sb.display_objective(&DisplaySlot::BelowName)?;
+    let objective = sb.objective(objective_name)?;
+    let score = objective.scores.get(entity).copied().unwrap_or(0);
+    let red = crate::command::components::RED;
+    let red = [red[0], red[1], red[2], 1.0];
+    if matches!(objective.criterion, ScoreboardCriterion::Health) {
+        let hp = health.unwrap_or(score as f32).max(0.0).ceil() as i32;
+        return Some(BelowNameHud {
+            text: format!("♥ {hp}"),
+            color: red,
+            score: hp,
+            objective: objective.display_name.clone(),
+            health: true,
+        });
+    }
+    let label = if objective.display_name.is_empty() {
+        objective.name.clone()
+    } else {
+        objective.display_name.clone()
+    };
+    let text = if label.is_empty() {
+        score.to_string()
+    } else {
+        format!("{score} {label}")
+    };
+    Some(BelowNameHud {
+        text,
+        color: if score < 0 { red } else { WHITE },
+        score,
+        objective: label,
+        health: false,
+    })
+}
+
+/// Ligne préparée de la liste Tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabListRow {
+    /// Nom affiché (préfixe + nom + suffixe d'équipe).
+    pub name: String,
+    /// Couleur du texte (couleur d'équipe, blanc sans équipe).
+    pub color: [f32; 4],
+    /// Score de l'objectif `DisplaySlot::List` (absent sans objectif).
+    pub score: Option<TabScore>,
+    /// Index d'icône de ping `0..=5` (`renderPingIcon`).
+    pub ping_icon: u8,
+    pub latency_ms: Option<i32>,
+    pub spectator: bool,
+    /// Ligne secondaire `DisplaySlot::BelowName` si un objectif y est affiché.
+    pub below_name: Option<BelowNameHud>,
+}
+
+/// Photo de la liste Tab à dessiner (données pures, testable sans GPU).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabListHud {
+    pub header: Option<String>,
+    pub footer: Option<String>,
+    pub rows: Vec<TabListRow>,
+    /// Nom affiché de l'objectif `DisplaySlot::List` (`None` sans objectif).
+    pub objective_title: Option<String>,
+    /// Vrai si l'objectif `DisplaySlot::List` utilise `RenderType.HEARTS`.
+    pub objective_hearts: bool,
+}
+
+impl TabListHud {
+    /// `Gui.render` : la liste n'est dessinée que `Tab` tenu, et en solo
+    /// (`localServer`, ≤ 1 joueur) seulement si un objectif `list` (ou un
+    /// header/footer, ou plusieurs joueurs) existe — sinon Vanilla la masque.
+    pub fn should_render(&self, tab_open: bool) -> bool {
+        tab_open
+            && (self.rows.len() > 1
+                || self.objective_title.is_some()
+                || self.header.is_some()
+                || self.footer.is_some())
+    }
+
+    /// Vrai si au moins une ligne porte une ligne `below_name` (hauteur de
+    /// ligne 18 px au lieu de 9).
+    pub fn has_below_name(&self) -> bool {
+        self.rows.iter().any(|row| row.below_name.is_some())
+    }
+}
+
+/// `PlayerTabOverlay.renderPingIcon` : index d'icône selon la latence.
+pub fn ping_icon_index(latency_ms: Option<i32>) -> u8 {
+    let Some(latency) = latency_ms else {
+        return 0;
+    };
+    if latency < 0 {
+        5
+    } else if latency < 150 {
+        0
+    } else if latency < 300 {
+        1
+    } else if latency < 600 {
+        2
+    } else if latency < 1000 {
+        3
+    } else {
+        4
+    }
+}
+
+/// `ObjectiveCriteria` par défaut d'un critère : `HEALTH` → `HEARTS`,
+/// tout le reste → `INTEGER`.
+pub fn objective_is_hearts(objective: &crate::world::scoreboard::ScoreboardObjective) -> bool {
+    matches!(
+        objective.criterion,
+        crate::world::scoreboard::ScoreboardCriterion::Health
+    )
+}
+
+/// Construit la photo de la liste Tab depuis le scoreboard
+/// (`PlayerTabOverlay.render` + `Gui.render`), sans header/footer (le moteur
+/// n'a pas de paquet `SetTabListHeaderAndFooter`).
+pub fn player_list_hud(
+    sb: &crate::world::scoreboard::Scoreboard,
+    players: &[TabPlayerInfo],
+) -> TabListHud {
+    player_list_hud_with_header(sb, players, None, None)
+}
+
+/// Variante avec header/footer (`PlayerTabOverlay.setHeader/setFooter`).
+pub fn player_list_hud_with_header(
+    sb: &crate::world::scoreboard::Scoreboard,
+    players: &[TabPlayerInfo],
+    header: Option<&str>,
+    footer: Option<&str>,
+) -> TabListHud {
+    use crate::world::scoreboard::DisplaySlot;
+    let objective = sb
+        .display_objective(&DisplaySlot::List)
+        .and_then(|name| sb.objective(name));
+    let objective_hearts = objective.is_some_and(objective_is_hearts);
+    let objective_title = objective.map(|objective| {
+        if objective.display_name.is_empty() {
+            objective.name.clone()
+        } else {
+            objective.display_name.clone()
+        }
+    });
+    // `PLAYER_COMPARATOR` : spectateur, nom d'équipe (vide si aucune), nom
+    // insensible à la casse.
+    let mut sorted: Vec<(&TabPlayerInfo, String)> = players
         .iter()
-        .map(|n| gui.text_width(n, scale) / scale)
+        .map(|player| {
+            let team_name = sb
+                .player_team(&player.name)
+                .map(|team| team.name.clone())
+                .unwrap_or_default();
+            (player, team_name)
+        })
+        .collect();
+    sorted.sort_by(|(a, ta), (b, tb)| {
+        (a.spectator as u8)
+            .cmp(&(b.spectator as u8))
+            .then_with(|| ta.cmp(tb))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    sorted.truncate(80);
+    let rows = sorted
+        .into_iter()
+        .map(|(player, _)| {
+            let team = sb.player_team(&player.name);
+            let (name, color) = match team {
+                Some(team) => (
+                    team.formatted_member_name(&player.name),
+                    team_text_color(&team.color),
+                ),
+                None => (player.name.clone(), WHITE),
+            };
+            let score = objective.map(|objective| {
+                let value = objective.scores.get(&player.name).copied().unwrap_or(0);
+                if objective_hearts {
+                    TabScore::Hearts(value)
+                } else {
+                    TabScore::Integer(value)
+                }
+            });
+            TabListRow {
+                name,
+                color,
+                score,
+                ping_icon: ping_icon_index(player.latency_ms),
+                latency_ms: player.latency_ms,
+                spectator: player.spectator,
+                below_name: below_name_hud(sb, &player.name, player.health),
+            }
+        })
+        .collect();
+    let normalize = |text: Option<&str>| {
+        text.filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    TabListHud {
+        header: normalize(header),
+        footer: normalize(footer),
+        rows,
+        objective_title,
+        objective_hearts,
+    }
+}
+
+/// `StringSplitter.splitLines` simplifié : `\n` puis retour à la ligne au
+/// caractère pour tenir dans `max_width` (unités GUI).
+pub fn wrap_tab_text(
+    text: &str,
+    max_width: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for paragraph in text.split('\n') {
+        if paragraph.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut line = String::new();
+        for ch in paragraph.chars() {
+            let mut trial = line.clone();
+            trial.push(ch);
+            if !line.is_empty() && measure(&trial) > max_width {
+                out.push(std::mem::take(&mut line));
+                line.push(ch);
+            } else {
+                line = trial;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Ligne positionnée de la liste Tab (unités GUI).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabRowLayout {
+    pub index: usize,
+    /// Fond de ligne `(x, y, colonne_i1, hauteur_ligne − 1)`.
+    pub background: [f32; 4],
+    /// Position du nom (décalée de la tête, 9 px).
+    pub name_pos: [f32; 2],
+    /// Position de la ligne `below_name` (sous le nom).
+    pub below_pos: Option<[f32; 2]>,
+    /// Zone du score INTEGER `(gauche, droite)`.
+    pub score_span: Option<(f32, f32)>,
+    /// Position de la zone des cœurs (`RenderType.HEARTS`, largeur 90).
+    pub hearts_left: Option<f32>,
+    /// Coin haut-gauche de l'icône de ping (`x + i1 − 11`, `y`).
+    pub ping_pos: [f32; 2],
+}
+
+/// Géométrie pure de la liste Tab (`PlayerTabOverlay.render`), en unités GUI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabListLayout {
+    pub header_bg: Option<[f32; 4]>,
+    pub header_text: Vec<String>,
+    pub header_pos: Vec<[f32; 2]>,
+    pub body_bg: [f32; 4],
+    pub rows: Vec<TabRowLayout>,
+    pub footer_bg: Option<[f32; 4]>,
+    pub footer_text: Vec<String>,
+    pub footer_pos: Vec<[f32; 2]>,
+    pub column_width: f32,
+    pub panel_width: f32,
+    pub columns: usize,
+    pub rows_per_column: usize,
+    pub row_height: f32,
+}
+
+/// Calcule la géométrie de la liste Tab sans GPU (`measure` = largeur texte
+/// en GUI px). Reproduit `PlayerTabOverlay.render` : colonnes au-delà de 20
+/// lignes, centrage horizontal, header/footer et colonnes de score.
+pub fn tab_list_layout(
+    screen_w: f32,
+    hud: &TabListHud,
+    measure: &dyn Fn(&str) -> f32,
+) -> TabListLayout {
+    let name_w = hud
+        .rows
+        .iter()
+        .map(|row| {
+            let below_w = row
+                .below_name
+                .as_ref()
+                .map(|below| measure(&below.text))
+                .unwrap_or(0.0);
+            measure(&row.name).max(below_w)
+        })
         .fold(0.0f32, f32::max);
-    // `p = min(column * ((bl ? 9 : 0) + j + o + 13), width − 50) / column`.
-    let column_w = (max_name + 9.0 + 13.0).min(sw / scale - 50.0).max(1.0);
-    let q = (sw / scale - column_w) / 2.0;
-    for (i, name) in names.iter().enumerate() {
-        let y = 10.0 + i as f32 * 9.0;
-        gui.draw_text(name, (q + 9.0) * scale, y * scale, scale, WHITE);
-        // `renderPingIcon` : sprite 10×8 de `icons.png` à (0, 176 + m·8).
-        // Aucune latence n'est suivie côté port → ping « plein » (m = 0).
+    // `j` = largeur de `" " + score` (seulement pour RenderType.INTEGER).
+    let score_col = if hud.objective_title.is_some() && !hud.objective_hearts {
+        hud.rows
+            .iter()
+            .filter_map(|row| row.score.as_ref())
+            .map(|score| match score {
+                TabScore::Integer(value) => measure(&format!(" {value}")),
+                TabScore::Hearts(_) => 0.0,
+            })
+            .fold(0.0f32, f32::max)
+    } else {
+        0.0
+    };
+    let score_width = if hud.objective_title.is_none() {
+        0.0
+    } else if hud.objective_hearts {
+        TAB_HEARTS_COLUMN_WIDTH
+    } else {
+        score_col
+    };
+    // `flag` = localServer || encrypted : 9 px réservés au visage.
+    let head_slot = 9.0;
+    let count = hud.rows.len();
+    let mut rows_per_column = count;
+    let mut columns = 1usize;
+    while rows_per_column > TAB_MAX_ROWS_PER_COL {
+        columns += 1;
+        rows_per_column = (count + columns - 1) / columns;
+    }
+    let content_w = head_slot + name_w + score_width + 13.0;
+    let column_width =
+        (columns as f32 * content_w).min((screen_w - 50.0).max(1.0)) / columns as f32;
+    let grid_w = column_width * columns as f32 + (columns as f32 - 1.0) * 5.0;
+    let start_x = screen_w / 2.0 - grid_w / 2.0;
+    let row_height = if hud.has_below_name() { 18.0 } else { 9.0 };
+    let text_max = (screen_w - 50.0).max(1.0);
+    let header_text = hud
+        .header
+        .as_ref()
+        .map(|header| wrap_tab_text(header, text_max, measure))
+        .unwrap_or_default();
+    let footer_text = hud
+        .footer
+        .as_ref()
+        .map(|footer| wrap_tab_text(footer, text_max, measure))
+        .unwrap_or_default();
+    let mut panel_width = grid_w;
+    for line in header_text.iter().chain(footer_text.iter()) {
+        panel_width = panel_width.max(measure(line));
+    }
+    let panel_left = screen_w / 2.0 - panel_width / 2.0 - 1.0;
+    let panel_right = screen_w / 2.0 + panel_width / 2.0 + 1.0;
+    let panel_w = panel_right - panel_left;
+
+    let mut y = 10.0;
+    let mut header_bg = None;
+    let mut header_pos = Vec::new();
+    if !header_text.is_empty() {
+        let height = header_text.len() as f32 * 9.0;
+        header_bg = Some([panel_left, y - 1.0, panel_w, height + 1.0]);
+        for line in &header_text {
+            let width = measure(line);
+            header_pos.push([screen_w / 2.0 - width / 2.0, y]);
+            y += 9.0;
+        }
+        y += 1.0;
+    }
+
+    let body_top = y;
+    let body_height = rows_per_column as f32 * row_height;
+    let body_bg = [panel_left, body_top - 1.0, panel_w, body_height + 1.0];
+    let mut rows = Vec::with_capacity(count);
+    let per_col = rows_per_column.max(1);
+    for (index, row) in hud.rows.iter().enumerate() {
+        let col = index / per_col;
+        let row_in_col = index % per_col;
+        let x = start_x + col as f32 * column_width + col as f32 * 5.0;
+        let row_y = body_top + row_in_col as f32 * row_height;
+        let name_x = x + head_slot;
+        let score_span = if hud.objective_title.is_some() && !hud.objective_hearts {
+            let left = name_x + name_w + 1.0;
+            Some((left, left + score_width))
+        } else {
+            None
+        };
+        let hearts_left = if hud.objective_title.is_some() && hud.objective_hearts {
+            Some(name_x + name_w + 1.0)
+        } else {
+            None
+        };
+        rows.push(TabRowLayout {
+            index,
+            background: [x, row_y, column_width, row_height - 1.0],
+            name_pos: [name_x, row_y],
+            below_pos: row
+                .below_name
+                .as_ref()
+                .map(|_| [name_x, row_y + 9.0]),
+            score_span,
+            hearts_left,
+            ping_pos: [x + column_width - 11.0, row_y],
+        });
+    }
+
+    let mut footer_bg = None;
+    let mut footer_pos = Vec::new();
+    if !footer_text.is_empty() {
+        let mut fy = body_top + body_height + 1.0;
+        let height = footer_text.len() as f32 * 9.0;
+        footer_bg = Some([panel_left, fy - 1.0, panel_w, height + 1.0]);
+        for line in &footer_text {
+            let width = measure(line);
+            footer_pos.push([screen_w / 2.0 - width / 2.0, fy]);
+            fy += 9.0;
+        }
+    }
+
+    TabListLayout {
+        header_bg,
+        header_text,
+        header_pos,
+        body_bg,
+        rows,
+        footer_bg,
+        footer_text,
+        footer_pos,
+        column_width,
+        panel_width,
+        columns,
+        rows_per_column,
+        row_height,
+    }
+}
+
+/// Cœurs d'une ligne Tab (`PlayerTabOverlay.renderTablistHearts`, sans état
+/// d'animation : `displayed = score`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabHeartsLayout {
+    /// Cœurs dessinés (`ceil(max(hp, displayed) / 2)`).
+    pub hearts: usize,
+    /// Cœurs de la rangée (`max(hp, max(displayed, 20)) / 2`).
+    pub total: usize,
+    /// Espacement en pixels GUI (`floor(min((largeur − 4) / total, 9))`).
+    pub spacing: f32,
+    /// Texte compact `« xhp »` quand l'espacement ≤ 3.
+    pub compact_text: Option<String>,
+    /// Dernier cœur à moitié (score impair).
+    pub half_heart: bool,
+}
+
+/// Géométrie des cœurs de la liste Tab (`renderTablistHearts`).
+pub fn tab_hearts_layout(score: i32, displayed: i32, left: f32, right: f32) -> TabHeartsLayout {
+    let hp = score.max(0) as usize;
+    let shown = displayed.max(0) as usize;
+    let hearts = (hp.max(shown) + 1) / 2;
+    let total = hp.max(shown.max(20)) / 2;
+    let spacing = if total == 0 {
+        9.0
+    } else {
+        (((right - left - 4.0) / total as f32).min(9.0)).floor().max(0.0)
+    };
+    let compact_text = if spacing <= 3.0 {
+        Some(format!("{:.1}hp", score.max(0) as f32 / 2.0))
+    } else {
+        None
+    };
+    TabHeartsLayout {
+        hearts,
+        total,
+        spacing,
+        compact_text,
+        half_heart: hp % 2 == 1,
+    }
+}
+
+/// Dessine la liste des joueurs (Tab) à partir de la photo [`TabListHud`]
+/// (`PlayerTabOverlay.render`). Les skins ne sont pas disponibles dans
+/// l'atlas du port : le décalage de 9 px de la tête est conservé.
+pub fn draw_player_list(gui: &mut GuiRenderer, scale: f32, hud: &TabListHud) {
+    let (sw_px, _) = gui.screen;
+    let screen_w = sw_px / scale;
+    let layout = {
+        let measure = |text: &str| gui.text_width(text, scale) / scale;
+        tab_list_layout(screen_w, hud, &measure)
+    };
+    let rect = |r: [f32; 4]| {
+        [
+            r[0] * scale,
+            r[1] * scale,
+            r[2] * scale,
+            r[3] * scale,
+        ]
+    };
+    if let Some(bg) = layout.header_bg {
+        gui.draw_rect(rect(bg), TAB_PANEL_BG);
+    }
+    for (line, pos) in layout.header_text.iter().zip(layout.header_pos.iter()) {
+        gui.draw_text(line, pos[0] * scale, pos[1] * scale, scale, WHITE);
+    }
+    gui.draw_rect(rect(layout.body_bg), TAB_PANEL_BG);
+    for row_layout in &layout.rows {
+        let row = &hud.rows[row_layout.index];
+        gui.draw_rect(rect(row_layout.background), TAB_ROW_BG);
+        let name_color = if row.spectator {
+            TAB_SPECTATOR_WHITE
+        } else {
+            row.color
+        };
+        gui.draw_text(
+            &row.name,
+            row_layout.name_pos[0] * scale,
+            row_layout.name_pos[1] * scale,
+            scale,
+            name_color,
+        );
+        if let (Some(below), Some(pos)) = (&row.below_name, row_layout.below_pos) {
+            gui.draw_text_no_shadow(
+                &below.text,
+                pos[0] * scale,
+                pos[1] * scale,
+                scale,
+                below.color,
+            );
+        }
+        if !row.spectator {
+            match row.score.as_ref() {
+                Some(TabScore::Integer(value)) => {
+                    if let Some((_left, right)) = row_layout.score_span {
+                        let text = value.to_string();
+                        let width = gui.text_width(&text, scale) / scale;
+                        gui.draw_text(
+                            &text,
+                            (right - width) * scale,
+                            row_layout.name_pos[1] * scale,
+                            scale,
+                            TAB_SCORE_YELLOW,
+                        );
+                    }
+                }
+                Some(TabScore::Hearts(hp)) => {
+                    if let Some(left) = row_layout.hearts_left {
+                        draw_tab_hearts(
+                            gui,
+                            scale,
+                            *hp,
+                            *hp,
+                            left,
+                            left + TAB_HEARTS_COLUMN_WIDTH,
+                            row_layout.name_pos[1],
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        let src_y = 176.0 + row.ping_icon as f32 * 8.0;
         gui.draw_region(
             "minecraft_textures_gui_icons",
             [
-                (q + column_w - 11.0) * scale,
-                y * scale,
+                row_layout.ping_pos[0] * scale,
+                row_layout.ping_pos[1] * scale,
                 10.0 * scale,
                 8.0 * scale,
             ],
-            [0.0, 176.0, 10.0, 8.0],
+            [0.0, src_y, 10.0, 8.0],
             WHITE,
         );
+    }
+    if let Some(bg) = layout.footer_bg {
+        gui.draw_rect(rect(bg), TAB_PANEL_BG);
+    }
+    for (line, pos) in layout.footer_text.iter().zip(layout.footer_pos.iter()) {
+        gui.draw_text(line, pos[0] * scale, pos[1] * scale, scale, WHITE);
+    }
+}
+
+/// Cœurs de la liste Tab (`renderTablistHearts`) : cœurs vides
+/// `icons.png (16,0)`, pleins `(52,0)` / dorés `(160,0)`, moitiés
+/// `(61,0)` / `(169,0)` ; texte `xhp` dégradé rouge→vert si l'espacement ≤ 3.
+fn draw_tab_hearts(
+    gui: &mut GuiRenderer,
+    scale: f32,
+    score: i32,
+    displayed: i32,
+    left: f32,
+    right: f32,
+    y: f32,
+) {
+    let layout = tab_hearts_layout(score, displayed, left, right);
+    if layout.hearts == 0 {
+        return;
+    }
+    if let Some(text) = &layout.compact_text {
+        let fraction = (score.max(0) as f32 / 20.0).clamp(0.0, 1.0);
+        let color = [1.0 - fraction, fraction, 0.0, 1.0];
+        let width = gui.text_width(text, scale) / scale;
+        gui.draw_text(
+            text,
+            ((left + right - width) / 2.0) * scale,
+            y * scale,
+            scale,
+            color,
+        );
+        return;
+    }
+    let x_for = |index: usize| (left + index as f32 * layout.spacing) * scale;
+    for index in layout.hearts..layout.total {
+        gui.draw_region(
+            "minecraft_textures_gui_icons",
+            [x_for(index), y * scale, 9.0 * scale, 9.0 * scale],
+            [16.0, 0.0, 9.0, 9.0],
+            WHITE,
+        );
+    }
+    for index in 0..layout.hearts {
+        let half = index * 2 + 1 == score.max(0) as usize;
+        let src_x = if half {
+            if index >= 10 { 169.0 } else { 61.0 }
+        } else if index >= 10 {
+            160.0
+        } else {
+            52.0
+        };
+        gui.draw_region(
+            "minecraft_textures_gui_icons",
+            [x_for(index), y * scale, 9.0 * scale, 9.0 * scale],
+            [src_x, 0.0, 9.0, 9.0],
+            WHITE,
+        );
+    }
+}
+
+// ── Nametags monde (`EntityRenderer.renderNameTag` / `PlayerRenderer`) ─────
+
+/// Distance maximale d'affichage d'un nametag (`LivingEntityRenderer` :
+/// `64` blocs, au carré).
+pub const NAME_TAG_MAX_DISTANCE_SQ: f32 = 64.0 * 64.0;
+
+/// Nametag monde prêt à projeter (nom formaté par l'équipe + ligne
+/// `below_name` éventuelle).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldNameTag {
+    /// Point d'ancrage au-dessus de l'entité (monde).
+    pub position: [f32; 3],
+    pub name: String,
+    pub color: [f32; 4],
+    pub below_name: Option<BelowNameHud>,
+    /// Distance² à la caméra (tri et culling 64 blocs).
+    pub distance_sq: f32,
+}
+
+/// Projette un point monde en coordonnées GUI via la matrice MVP caméra
+/// (colonne-majeure `mvp[colonne][ligne]`, même convention que
+/// `Frustum::from_mvp`). `None` derrière la caméra ou hors écran.
+pub fn project_world_to_gui(
+    mvp: &[[f32; 4]; 4],
+    position: [f32; 3],
+    screen_w: f32,
+    screen_h: f32,
+) -> Option<[f32; 2]> {
+    let row = |index: usize| [mvp[0][index], mvp[1][index], mvp[2][index], mvp[3][index]];
+    let p = [position[0], position[1], position[2], 1.0];
+    let dot = |r: [f32; 4]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3] * p[3];
+    let w = dot(row(3));
+    if w <= 1.0e-4 {
+        return None;
+    }
+    let ndc_x = dot(row(0)) / w;
+    let ndc_y = dot(row(1)) / w;
+    if !(-1.0..=1.0).contains(&ndc_x) || !(-1.0..=1.0).contains(&ndc_y) {
+        return None;
+    }
+    Some([
+        (ndc_x * 0.5 + 0.5) * screen_w,
+        (0.5 - ndc_y * 0.5) * screen_h,
+    ])
+}
+
+/// Dessine les nametags monde dans la passe GUI (projetés par `mvp`, au-dessus
+/// du HUD selon l'ordre d'appel) : fond noir alpha 0.25
+/// (`getBackgroundColor(0.25F)`), nom coloré par l'équipe, puis
+/// `below_name` sur la ligne du dessous.
+pub fn draw_world_name_tags(
+    gui: &mut GuiRenderer,
+    scale: f32,
+    mvp: &[[f32; 4]; 4],
+    tags: &[WorldNameTag],
+) {
+    let (sw_px, sh_px) = gui.screen;
+    let sw = sw_px / scale;
+    let sh = sh_px / scale;
+    for tag in tags {
+        if tag.distance_sq > NAME_TAG_MAX_DISTANCE_SQ {
+            continue;
+        }
+        let Some(pos) = project_world_to_gui(mvp, tag.position, sw, sh) else {
+            continue;
+        };
+        let name_w = gui.text_width(&tag.name, scale) / scale;
+        let below_w = tag
+            .below_name
+            .as_ref()
+            .map(|below| gui.text_width(&below.text, scale) / scale)
+            .unwrap_or(0.0);
+        let width = name_w.max(below_w);
+        let height = if tag.below_name.is_some() { 20.0 } else { 10.0 };
+        gui.draw_rect(
+            [
+                (pos[0] - width / 2.0 - 2.0) * scale,
+                (pos[1] - 2.0) * scale,
+                (width + 4.0) * scale,
+                height * scale,
+            ],
+            [0.0, 0.0, 0.0, 0.25],
+        );
+        gui.draw_text_no_shadow(
+            &tag.name,
+            (pos[0] - name_w / 2.0) * scale,
+            pos[1] * scale,
+            scale,
+            tag.color,
+        );
+        if let Some(below) = &tag.below_name {
+            gui.draw_text_no_shadow(
+                &below.text,
+                (pos[0] - below_w / 2.0) * scale,
+                (pos[1] + 10.0) * scale,
+                scale,
+                below.color,
+            );
+        }
     }
 }
 
@@ -2953,7 +3733,7 @@ pub fn sidebar_objective<'a>(
 
 /// Couleur d'équipe (`ChatFormatting.getByName`) → RGBA. Une couleur inconnue
 /// ou vide vaut `RESET` (texture blanche, comme le texte non stylé).
-fn team_text_color(color: &str) -> [f32; 4] {
+pub fn team_text_color(color: &str) -> [f32; 4] {
     crate::command::components::NAMED_COLORS
         .iter()
         .find(|(name, _, _)| *name == color)
@@ -3541,5 +4321,354 @@ mod boss_bar_tests {
         // guiHeight = 120 → limite 40 : y=12 puis j=31 < 40 → seconde barre
         // dessinée à y=31, puis j=50 >= 40.
         assert_eq!(boss_bar_layouts(320.0, 120.0, 1.0, &bars).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod tab_list_tests {
+    use super::*;
+    use crate::world::scoreboard::{
+        DisplaySlot, Scoreboard, ScoreboardCriterion, Team, Visibility,
+    };
+
+    fn measure(text: &str) -> f32 {
+        text.chars().count() as f32 * 6.0
+    }
+
+    #[test]
+    fn ping_icone_seuils_vanilla() {
+        assert_eq!(ping_icon_index(None), 0);
+        assert_eq!(ping_icon_index(Some(-1)), 5);
+        assert_eq!(ping_icon_index(Some(0)), 0);
+        assert_eq!(ping_icon_index(Some(149)), 0);
+        assert_eq!(ping_icon_index(Some(150)), 1);
+        assert_eq!(ping_icon_index(Some(299)), 1);
+        assert_eq!(ping_icon_index(Some(300)), 2);
+        assert_eq!(ping_icon_index(Some(599)), 2);
+        assert_eq!(ping_icon_index(Some(600)), 3);
+        assert_eq!(ping_icon_index(Some(999)), 3);
+        assert_eq!(ping_icon_index(Some(1000)), 4);
+    }
+
+    #[test]
+    fn below_name_score_et_sante() {
+        let mut sb = Scoreboard::new();
+        // Aucun objectif below_name : rien.
+        assert!(below_name_hud(&sb, "Alice", None).is_none());
+
+        sb.add_objective("kills", ScoreboardCriterion::Dummy, "Kills");
+        sb.set_score("kills", "Alice", 5);
+        sb.set_score("kills", "Bob", -2);
+        sb.set_display(DisplaySlot::BelowName, "kills".to_string());
+        let alice = below_name_hud(&sb, "Alice", None).expect("ligne below_name");
+        assert_eq!(alice.text, "5 Kills");
+        assert_eq!(alice.score, 5);
+        assert_eq!(alice.color, WHITE);
+        assert!(!alice.health);
+        let bob = below_name_hud(&sb, "Bob", None).expect("ligne below_name");
+        assert_eq!(bob.text, "-2 Kills");
+        assert_eq!(
+            bob.color,
+            [
+                crate::command::components::RED[0],
+                crate::command::components::RED[1],
+                crate::command::components::RED[2],
+                1.0
+            ]
+        );
+
+        // Critère health : `♥` + ceil(santé) (santé fournie sinon score).
+        sb.add_objective("vie", ScoreboardCriterion::Health, "Vie");
+        sb.set_score("vie", "Alice", 15);
+        sb.set_display(DisplaySlot::BelowName, "vie".to_string());
+        let health = below_name_hud(&sb, "Alice", Some(15.2)).expect("santé");
+        assert_eq!(health.text, "♥ 16");
+        assert_eq!(health.score, 16);
+        assert!(health.health);
+        let fallback = below_name_hud(&sb, "Alice", None).expect("score santé");
+        assert_eq!(fallback.text, "♥ 15");
+    }
+
+    #[test]
+    fn tab_list_tri_equipe_couleur_score_et_ping() {
+        let mut sb = Scoreboard::new();
+        sb.add_objective("kills", ScoreboardCriterion::Dummy, "Kills");
+        sb.set_score("kills", "Alice", 12);
+        sb.set_score("kills", "Bob", -3);
+        sb.set_display(DisplaySlot::List, "kills".to_string());
+        sb.add_team(Team {
+            name: "bleu".to_string(),
+            display_name: "Bleu".to_string(),
+            prefix: "[R] ".to_string(),
+            suffix: "!".to_string(),
+            color: "red".to_string(),
+            members: vec!["Alice".to_string()],
+            ..Default::default()
+        });
+        let players = vec![
+            TabPlayerInfo {
+                name: "Alice".to_string(),
+                latency_ms: Some(200),
+                spectator: false,
+                health: None,
+            },
+            TabPlayerInfo {
+                name: "Bob".to_string(),
+                latency_ms: Some(1500),
+                spectator: false,
+                health: None,
+            },
+            TabPlayerInfo {
+                name: "Carol".to_string(),
+                latency_ms: Some(-1),
+                spectator: true,
+                health: None,
+            },
+        ];
+        let hud = player_list_hud(&sb, &players);
+        assert_eq!(hud.objective_title.as_deref(), Some("Kills"));
+        assert!(!hud.objective_hearts);
+        // `PLAYER_COMPARATOR` : équipe vide (Bob) avant "bleu" (Alice), puis
+        // spectateur (Carol).
+        let order: Vec<&str> = hud.rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(order, vec!["Bob", "[R] Alice!", "Carol"]);
+        let bob = &hud.rows[0];
+        assert_eq!(bob.color, WHITE);
+        assert_eq!(bob.score, Some(TabScore::Integer(-3)));
+        assert_eq!(bob.ping_icon, 4);
+        let alice = &hud.rows[1];
+        // `ChatFormatting.RED` = 0xFF5555.
+        assert_eq!(alice.color, [1.0, 85.0 / 255.0, 85.0 / 255.0, 1.0]);
+        assert_eq!(alice.score, Some(TabScore::Integer(12)));
+        assert_eq!(alice.ping_icon, 1);
+        let carol = &hud.rows[2];
+        assert!(carol.spectator);
+        assert_eq!(carol.ping_icon, 5);
+        assert_eq!(carol.latency_ms, Some(-1));
+
+        // Sans objectif List, pas de score mais les lignes restent.
+        let mut no_obj = sb.clone();
+        no_obj.clear_display(&DisplaySlot::List);
+        let hud_no = player_list_hud(&no_obj, &players);
+        assert!(hud_no.objective_title.is_none());
+        assert!(hud_no.rows.iter().all(|r| r.score.is_none()));
+
+        // Objectif health → `RenderType.HEARTS`.
+        let mut hearts = Scoreboard::new();
+        hearts.add_objective("hp", ScoreboardCriterion::Health, "Health");
+        hearts.set_score("hp", "Alice", 15);
+        hearts.set_display(DisplaySlot::List, "hp".to_string());
+        let hud_hearts = player_list_hud(&hearts, &players);
+        assert!(hud_hearts.objective_hearts);
+        let alice_hearts = hud_hearts
+            .rows
+            .iter()
+            .find(|r| r.name == "Alice")
+            .expect("Alice");
+        assert_eq!(alice_hearts.score, Some(TabScore::Hearts(15)));
+    }
+
+    #[test]
+    fn tab_list_header_footer_et_should_render() {
+        let mut sb = Scoreboard::new();
+        let players = vec![TabPlayerInfo::new("Player")];
+        // Solo sans objectif List : `Gui.render` masque la liste même Tab tenu.
+        let plain = player_list_hud(&sb, &players);
+        assert!(!plain.should_render(true));
+        assert!(!plain.should_render(false));
+        // Header/footer : normalisés (chaînes vides = None).
+        let with_header =
+            player_list_hud_with_header(&sb, &players, Some("Header"), Some(""));
+        assert_eq!(with_header.header.as_deref(), Some("Header"));
+        assert_eq!(with_header.footer, None);
+        assert!(with_header.should_render(true));
+        let with_footer =
+            player_list_hud_with_header(&sb, &players, Some(""), Some("Footer"));
+        assert_eq!(with_footer.header, None);
+        assert_eq!(with_footer.footer.as_deref(), Some("Footer"));
+        assert!(with_footer.should_render(true));
+        // Objectif List présent : visible.
+        sb.add_objective("kills", ScoreboardCriterion::Dummy, "Kills");
+        sb.set_display(DisplaySlot::List, "kills".to_string());
+        let with_obj = player_list_hud(&sb, &players);
+        assert!(with_obj.should_render(true));
+        assert!(!with_obj.should_render(false));
+        // Plusieurs joueurs : visible en solo/multi.
+        let two = player_list_hud(&sb, &[TabPlayerInfo::new("A"), TabPlayerInfo::new("B")]);
+        assert!(two.should_render(true));
+
+        // BelowName : ligne secondaire sous le pseudo.
+        sb.add_objective("deaths", ScoreboardCriterion::DeathCount, "Deaths");
+        sb.set_score("deaths", "Player", 3);
+        sb.set_display(DisplaySlot::BelowName, "deaths".to_string());
+        let with_below = player_list_hud(&sb, &players);
+        assert!(with_below.has_below_name());
+        assert_eq!(
+            with_below.rows[0].below_name.as_ref().unwrap().text,
+            "3 Deaths"
+        );
+        assert!(plain.rows[0].below_name.is_none());
+    }
+
+    #[test]
+    fn tab_list_plafond_80_et_colonnes_20() {
+        let sb = Scoreboard::new();
+        let players: Vec<TabPlayerInfo> = (0..85)
+            .map(|i| TabPlayerInfo::new(format!("p{i:02}")))
+            .collect();
+        let hud = player_list_hud(&sb, &players);
+        assert_eq!(hud.rows.len(), 80);
+
+        // 25 joueurs → 2 colonnes de 13 (`(25 + 2 − 1) / 2`).
+        let twenty_five: Vec<TabPlayerInfo> = (0..25)
+            .map(|i| TabPlayerInfo::new(format!("P{i:02}")))
+            .collect();
+        let mut sb_obj = Scoreboard::new();
+        sb_obj.add_objective("kills", ScoreboardCriterion::Dummy, "Kills");
+        sb_obj.set_display(DisplaySlot::List, "kills".to_string());
+        let hud25 = player_list_hud(&sb_obj, &twenty_five);
+        let layout = tab_list_layout(320.0, &hud25, &measure);
+        assert_eq!(layout.columns, 2);
+        assert_eq!(layout.rows_per_column, 13);
+        assert_eq!(layout.rows.len(), 25);
+        assert_eq!(layout.row_height, 9.0);
+        assert_eq!(layout.body_bg[1], 9.0);
+        assert_eq!(layout.rows[0].name_pos[1], 10.0);
+        // 1re colonne : x = start_x + 9 ; 2e colonne : + column_width + 5.
+        let col0_x = layout.rows[0].name_pos[0] - 9.0;
+        let col1_x = layout.rows[13].name_pos[0] - 9.0;
+        assert!((col1_x - (col0_x + layout.column_width + 5.0)).abs() < 1e-3);
+        assert_eq!(layout.rows[13].name_pos[1], 10.0, "en-tête de 2e colonne");
+        // 13e ligne de la colonne 1 : y = 10 + 12×9.
+        assert_eq!(layout.rows[12].name_pos[1], 10.0 + 12.0 * 9.0);
+        // Score jaune aligné à droite dans la zone (name_x + largeur nom + 1).
+        let span = layout.rows[0].score_span.expect("colonne score");
+        assert!(span.1 > span.0);
+        let max_name_w = hud25
+            .rows
+            .iter()
+            .map(|r| measure(&r.name))
+            .fold(0.0f32, f32::max);
+        assert!(
+            (span.0 - (layout.rows[0].name_pos[0] + max_name_w + 1.0)).abs() < 1e-3
+        );
+        // Ping à x + i1 − 11.
+        assert!((layout.rows[0].ping_pos[0] - (col0_x + layout.column_width - 11.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn tab_list_layout_header_footer_et_below_name() {
+        let mut sb = Scoreboard::new();
+        sb.add_objective("deaths", ScoreboardCriterion::DeathCount, "Deaths");
+        sb.set_score("deaths", "Player", 3);
+        sb.set_display(DisplaySlot::BelowName, "deaths".to_string());
+        let players = vec![TabPlayerInfo::new("Player")];
+        let hud = player_list_hud_with_header(
+            &sb,
+            &players,
+            Some("Hello\nWorld"),
+            Some("Footer"),
+        );
+        let layout = tab_list_layout(320.0, &hud, &measure);
+        // Header 2 lignes de 9 px à partir de y=10, puis +1 avant le corps.
+        assert_eq!(layout.header_text, vec!["Hello", "World"]);
+        assert_eq!(layout.header_pos[0][1], 10.0);
+        assert_eq!(layout.header_pos[1][1], 19.0);
+        // y = 10 + 18 + 1 = 29 ; fond du corps à y − 1 = 28.
+        assert_eq!(layout.body_bg[1], 28.0);
+        // BelowName : hauteur de ligne 18, ligne secondaire à y+9.
+        assert_eq!(layout.row_height, 18.0);
+        assert_eq!(layout.rows[0].below_pos.unwrap()[1], layout.rows[0].name_pos[1] + 9.0);
+        assert_eq!(layout.rows[0].background[3], 17.0);
+        // Footer après le corps (`body_top + body_height + 1`).
+        let body_top = layout.rows[0].name_pos[1];
+        assert_eq!(
+            layout.footer_bg.unwrap()[1] + 1.0,
+            body_top + 18.0 + 1.0
+        );
+        // Centrage du header : x = (320 − largeur)/2.
+        assert_eq!(layout.header_pos[0][0], (320.0 - measure("Hello")) / 2.0);
+        assert_eq!(layout.header_pos[1][0], (320.0 - measure("World")) / 2.0);
+        // Ligne seul avec header/footer : `panel_width` = largeur du pied.
+        assert!(layout.panel_width >= measure("Footer"));
+        // Pas de below_name : hauteur 9.
+        let plain = tab_list_layout(320.0, &player_list_hud(&sb, &players), &measure);
+        // Ici below_name existe toujours (objectif BelowName actif).
+        assert_eq!(plain.row_height, 18.0);
+        sb.clear_display(&DisplaySlot::BelowName);
+        let plain = tab_list_layout(320.0, &player_list_hud(&sb, &players), &measure);
+        assert_eq!(plain.row_height, 9.0);
+        assert!(plain.header_bg.is_none());
+        assert!(plain.footer_bg.is_none());
+    }
+
+    #[test]
+    fn tab_hearts_layout_vanilla() {
+        let full = tab_hearts_layout(20, 20, 0.0, 90.0);
+        assert_eq!(full.hearts, 10);
+        assert_eq!(full.total, 10);
+        assert_eq!(full.spacing, 8.0);
+        assert_eq!(full.compact_text, None);
+        assert!(!full.half_heart);
+
+        let half = tab_hearts_layout(15, 15, 0.0, 90.0);
+        assert_eq!(half.hearts, 8);
+        assert_eq!(half.total, 10);
+        assert_eq!(half.spacing, 8.0);
+        assert!(half.half_heart);
+
+        let empty = tab_hearts_layout(0, 0, 0.0, 90.0);
+        assert_eq!(empty.hearts, 0);
+        assert_eq!(empty.total, 10);
+
+        // Colonne étroite : espacement ≤ 3 → texte « xhp ».
+        let compact = tab_hearts_layout(40, 40, 0.0, 20.0);
+        assert!(compact.spacing <= 3.0);
+        assert_eq!(compact.compact_text.as_deref(), Some("20.0hp"));
+    }
+
+    #[test]
+    fn projection_monde_vers_gui() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Centre de l'écran (320×240 GUI).
+        assert_eq!(
+            project_world_to_gui(&identity, [0.0, 0.0, 0.0], 320.0, 240.0),
+            Some([160.0, 120.0])
+        );
+        // Coin haut-gauche NDC (−1, +1) → (0, 0) ; coin bas-droit (+1, −1).
+        assert_eq!(
+            project_world_to_gui(&identity, [-1.0, 1.0, 0.0], 320.0, 240.0),
+            Some([0.0, 0.0])
+        );
+        assert_eq!(
+            project_world_to_gui(&identity, [1.0, -1.0, 0.0], 320.0, 240.0),
+            Some([320.0, 240.0])
+        );
+        // Hors écran : rejeté.
+        assert_eq!(
+            project_world_to_gui(&identity, [2.0, 0.0, 0.0], 320.0, 240.0),
+            None
+        );
+        // w = −z (caméra vers −Z) : derrière la caméra (z > 0) → None ;
+        // devant (z < 0) → projeté.
+        let cam = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, -1.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        assert_eq!(
+            project_world_to_gui(&cam, [0.0, 0.0, 1.0], 320.0, 240.0),
+            None
+        );
+        let front = project_world_to_gui(&cam, [0.0, 0.0, -2.0], 320.0, 240.0)
+            .expect("devant la caméra");
+        assert!((front[0] - 160.0).abs() < 1e-4);
+        assert!((front[1] - 120.0).abs() < 1e-4);
     }
 }
