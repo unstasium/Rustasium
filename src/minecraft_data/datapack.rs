@@ -301,6 +301,10 @@ pub struct DatapackCounts {
     pub recipes: usize,
     pub loot_tables: usize,
     pub tags: usize,
+    /// `data/<ns>/predicates/**` (ou `predicate/`).
+    pub predicates: usize,
+    /// `data/<ns>/item_modifiers/**` (ou `item_modifier/`).
+    pub item_modifiers: usize,
 }
 
 impl DatapackCounts {
@@ -311,6 +315,8 @@ impl DatapackCounts {
             + self.recipes
             + self.loot_tables
             + self.tags
+            + self.predicates
+            + self.item_modifiers
     }
 }
 
@@ -416,6 +422,18 @@ impl Datapack {
         self.files_in_namespace_dir(namespace, "tags")
     }
 
+    /// `data/<ns>/predicates/**` (relatif à `predicates/`), avec repli sur
+    /// `predicate/`.
+    pub fn predicate_files(&self, namespace: &str) -> Vec<String> {
+        files_in_either_dir(self, namespace, "predicates", "predicate")
+    }
+
+    /// `data/<ns>/item_modifiers/**` (relatif à `item_modifiers/`), avec repli
+    /// sur `item_modifier/`.
+    pub fn item_modifier_files(&self, namespace: &str) -> Vec<String> {
+        files_in_either_dir(self, namespace, "item_modifiers", "item_modifier")
+    }
+
     /// Compteurs pour un namespace donné.
     pub fn file_counts_for(&self, namespace: &str) -> DatapackCounts {
         DatapackCounts {
@@ -425,6 +443,8 @@ impl Datapack {
             recipes: self.recipe_files(namespace).len(),
             loot_tables: self.loot_table_files(namespace).len(),
             tags: self.tag_files(namespace).len(),
+            predicates: self.predicate_files(namespace).len(),
+            item_modifiers: self.item_modifier_files(namespace).len(),
         }
     }
 
@@ -439,6 +459,8 @@ impl Datapack {
             total.recipes += counts.recipes;
             total.loot_tables += counts.loot_tables;
             total.tags += counts.tags;
+            total.predicates += counts.predicates;
+            total.item_modifiers += counts.item_modifiers;
         }
         total
     }

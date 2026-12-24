@@ -4836,6 +4836,207 @@ fn location_predicate_matches_value(
     true
 }
 
+/// Évaluation d'un `EntityPredicate` JSON (API publique pour `/execute if
+/// predicate` et les tests). `origin` est l'origine du contexte (`ORIGIN` de
+/// `LootContext`) ; `None` rend faux les prédicats `distance`.
+pub fn entity_predicate_matches_json(
+    predicate: &serde_json::Value,
+    snapshot: &EntitySnapshotFull,
+    origin: Option<(f64, f64, f64)>,
+) -> bool {
+    entity_snapshot_full_matches_json(predicate, snapshot, origin)
+}
+
+fn entity_snapshot_full_matches_json(
+    predicate: &serde_json::Value,
+    snapshot: &EntitySnapshotFull,
+    origin: Option<(f64, f64, f64)>,
+) -> bool {
+    if predicate.is_null() {
+        return true;
+    }
+    let Some(obj) = predicate.as_object() else {
+        return false;
+    };
+    entity_predicate_view_matches(
+        obj,
+        &snapshot.base.kind,
+        Some(&snapshot.base),
+        Some(snapshot),
+        origin,
+    )
+}
+
+/// Évaluation d'un `LocationPredicate` JSON sur un instantané de position.
+pub fn location_predicate_matches_json(
+    predicate: &serde_json::Value,
+    snapshot: Option<&LocationSnapshot>,
+) -> bool {
+    location_predicate_matches_value(predicate, snapshot)
+}
+
+/// Évalue une condition de butin (`predicates/*.json`, `LootItemCondition` de
+/// 1.20.1) dans le contexte d'une commande (`LootContextParamSets.COMMAND` :
+/// `ORIGIN` = `origin`, `THIS_ENTITY` = `entity`).
+///
+/// Conditions portées : `all_of`, `any_of`, `inverted`, `location_check`
+/// (`LocationPredicate`, offsets compris), `entity_properties` cible `this`
+/// (`EntityPredicate`), `block_state_property`. Les conditions dont le paramètre
+/// est absent du contexte `COMMAND` (`match_tool`, `killed_by_player`,
+/// `damage_source_properties`, `entity_scores`, `weather_check`, `time_check`,
+/// `value_check`, `reference`, `random_chance*`, `table_bonus`,
+/// `survives_explosion`) échouent (aucun faux positif). Les champs inconnus
+/// d'un prédicat rendent également faux.
+///
+/// `location_at` résout un instantané de position décalé (offsets
+/// `offsetX/Y/Z` de `location_check`) ; `None` ⇒ décalage non résolu = faux.
+pub fn loot_condition_matches_json(
+    condition: &serde_json::Value,
+    origin: &LocationSnapshot,
+    entity: Option<&EntitySnapshotFull>,
+    location_at: &dyn Fn(f64, f64, f64) -> Option<LocationSnapshot>,
+) -> bool {
+    match condition {
+        serde_json::Value::Array(items) => items.iter().all(|item| {
+            loot_condition_matches_json(item, origin, entity, location_at)
+        }),
+        serde_json::Value::Object(obj) => {
+            let Some(kind) = obj.get("condition").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            match kind {
+                "minecraft:location_check" => {
+                    if obj.keys().any(|key| {
+                        !matches!(
+                            key.as_str(),
+                            "condition" | "predicate" | "offsetX" | "offsetY" | "offsetZ"
+                        )
+                    }) {
+                        return false;
+                    }
+                    let offset = |key: &str| {
+                        match obj.get(key) {
+                            None => Some(0.0),
+                            Some(v) => v.as_f64(),
+                        }
+                    };
+                    let (Some(dx), Some(dy), Some(dz)) =
+                        (offset("offsetX"), offset("offsetY"), offset("offsetZ"))
+                    else {
+                        return false;
+                    };
+                    let shifted;
+                    let snapshot = if dx == 0.0 && dy == 0.0 && dz == 0.0 {
+                        Some(origin)
+                    } else {
+                        shifted = location_at(origin.x + dx, origin.y + dy, origin.z + dz);
+                        shifted.as_ref()
+                    };
+                    match obj.get("predicate") {
+                        None => true,
+                        Some(predicate) => {
+                            location_predicate_matches_value(predicate, snapshot)
+                        }
+                    }
+                }
+                "minecraft:entity_properties" => {
+                    if obj.keys().any(|key| {
+                        !matches!(key.as_str(), "condition" | "entity" | "predicate")
+                    }) {
+                        return false;
+                    }
+                    let target = obj
+                        .get("entity")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("this");
+                    match obj.get("predicate") {
+                        None => true,
+                        Some(predicate) if predicate.is_null() => true,
+                        Some(predicate) => {
+                            if target != "this" {
+                                // `killer`/`direct_killer`/`killer_player` ne
+                                // sont pas fournis par le param set `COMMAND`.
+                                return false;
+                            }
+                            let Some(entity) = entity else {
+                                return false;
+                            };
+                            let Some(pred_obj) = predicate.as_object() else {
+                                return false;
+                            };
+                            entity_predicate_view_matches(
+                                pred_obj,
+                                &entity.base.kind,
+                                Some(&entity.base),
+                                Some(entity),
+                                Some((origin.x, origin.y, origin.z)),
+                            )
+                        }
+                    }
+                }
+                "minecraft:inverted" => {
+                    if obj
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "condition" | "term"))
+                    {
+                        return false;
+                    }
+                    let Some(term) = obj.get("term") else {
+                        return false;
+                    };
+                    !loot_condition_matches_json(term, origin, entity, location_at)
+                }
+                "minecraft:any_of" | "minecraft:all_of" => {
+                    let all = kind == "minecraft:all_of";
+                    if obj
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "condition" | "terms"))
+                    {
+                        return false;
+                    }
+                    let Some(terms) = obj.get("terms").and_then(|v| v.as_array()) else {
+                        return false;
+                    };
+                    if all {
+                        terms.iter().all(|term| {
+                            loot_condition_matches_json(term, origin, entity, location_at)
+                        })
+                    } else {
+                        terms.iter().any(|term| {
+                            loot_condition_matches_json(term, origin, entity, location_at)
+                        })
+                    }
+                }
+                "minecraft:block_state_property" => {
+                    if obj.keys().any(|key| {
+                        !matches!(key.as_str(), "condition" | "block" | "properties")
+                    }) {
+                        return false;
+                    }
+                    let Some(expected) = obj.get("block").and_then(|v| v.as_str()) else {
+                        return false;
+                    };
+                    let Some(actual) = origin.block.as_deref() else {
+                        return false;
+                    };
+                    if !same_id(expected, actual) {
+                        return false;
+                    }
+                    match obj.get("properties") {
+                        None => true,
+                        Some(properties) => match origin.block_state {
+                            Some(state) => state_properties_match(properties, state),
+                            None => properties.is_null(),
+                        },
+                    }
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// `ChangeDimensionTrigger` : `from` et `to` (le `from` n'est évalué que si
 /// l'événement transporte la dimension d'origine).
 fn changed_dimension_matches(obj: &serde_json::Map<String, serde_json::Value>, ev: &EventData) -> bool {

@@ -3849,6 +3849,136 @@ impl App {
         )
     }
 
+    /// Instantané `LocationSnapshot` complet à une position (équivalent du
+    /// tick `CriteriaTriggers.LOCATION` : biome, structure, lumière, bloc,
+    /// fluide, block entity, fumée) pour `/execute if predicate`.
+    pub(crate) fn command_location_snapshot(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> crate::advancements::LocationSnapshot {
+        let Ok(world) = self.world.lock() else {
+            return crate::advancements::LocationSnapshot {
+                x,
+                y,
+                z,
+                dimension: "minecraft:overworld".to_string(),
+                ..crate::advancements::LocationSnapshot::default()
+            };
+        };
+        let bx = x.floor() as i32;
+        let by = y.floor() as i32;
+        let bz = z.floor() as i32;
+        let state = world.get_state_world(bx, by, bz);
+        let block_name = crate::minecraft_data::block_name(
+            crate::world::block::block_of_state(state),
+        );
+        let light = world.get_light_world(bx, by, bz);
+        let sky = light >> 4;
+        let block_light = light & 0x0F;
+        let fluid = crate::world::fluid::fluid_of_state_or_waterlogged(state)
+            .map(|kind| kind.name().to_string());
+        let mut smokey = false;
+        for i in 1..=5 {
+            let below = world.get_state_world(bx, by - i, bz);
+            let name = crate::minecraft_data::block_name(
+                crate::world::block::block_of_state(below),
+            );
+            if matches!(name, "campfire" | "soul_campfire")
+                && crate::world::block::property(below, "lit") == Some("true")
+            {
+                smokey = true;
+                break;
+            }
+        }
+        let fluid_state = fluid.is_some().then_some(state);
+        let mut snapshot = crate::advancements::LocationSnapshot {
+            x,
+            y,
+            z,
+            dimension: world.dimension_key.as_str().to_string(),
+            light: Some(i32::from(sky.max(block_light))),
+            block: Some(block_name.to_string()),
+            block_state: Some(state),
+            block_nbt: crate::command::commands::block_nbt_in(&world, (bx, by, bz)),
+            fluid,
+            fluid_state,
+            smokey: Some(smokey),
+            ..crate::advancements::LocationSnapshot::default()
+        };
+        if let Some(dim) = world.dimension_key.builtin_dim() {
+            let seed = world.generator.seed();
+            snapshot.biome = crate::advancements::biome_key_at(seed, dim, bx, by, bz);
+            snapshot.structure =
+                crate::advancements::structure_key_at(seed, dim, bx, by, bz);
+        }
+        snapshot
+    }
+
+    /// Instantané complet du joueur pour `/execute if predicate`
+    /// (`THIS_ENTITY`, `LootContextParamSets.COMMAND`).
+    pub(crate) fn command_self_entity_snapshot(
+        &self,
+        origin: Option<(f64, f64, f64)>,
+    ) -> Option<crate::advancements::EntitySnapshotFull> {
+        let player = self.player?;
+        let x = player.position.x as f64;
+        let y = player.position.y as f64;
+        let z = player.position.z as f64;
+        let location = self.command_location_snapshot(x, y, z);
+        let bx = x.floor() as i32;
+        let on_y = (y - 0.500_001).floor() as i32;
+        let bz = z.floor() as i32;
+        let stepping_on = Some(crate::advancements::LocationSnapshot {
+            x: bx as f64 + 0.5,
+            y: on_y as f64 + 0.5,
+            z: bz as f64 + 0.5,
+            ..self.command_location_snapshot(
+                bx as f64 + 0.5,
+                on_y as f64 + 0.5,
+                bz as f64 + 0.5,
+            )
+        });
+        let flags = Some(crate::advancements::EntityFlagsSnapshot {
+            on_fire: self.player_health.is_on_fire(),
+            sneaking: player.sneaking,
+            sprinting: player.sprinting,
+            swimming: player.swimming,
+            baby: false,
+        });
+        self.advancement_player_full_snapshot(
+            Some(location),
+            stepping_on,
+            Some(self.advancement_equipment_snapshot()),
+            flags,
+            origin,
+        )
+    }
+
+    /// Instantané complet d'un mob pour `/execute if predicate`.
+    pub(crate) fn command_mob_entity_snapshot(
+        &self,
+        index: usize,
+        origin: Option<(f64, f64, f64)>,
+    ) -> Option<crate::advancements::EntitySnapshotFull> {
+        let mob = self.mobs.get(index)?;
+        let dimension = self
+            .world
+            .try_lock()
+            .ok()
+            .map(|w| w.dimension_key.as_str().to_string())
+            .unwrap_or_else(|| "minecraft:overworld".to_string());
+        let mut snapshot = Self::advancement_mob_snapshot_full(mob, origin, &dimension);
+        let location = self.command_location_snapshot(
+            mob.position.x as f64,
+            mob.position.y as f64,
+            mob.position.z as f64,
+        );
+        snapshot.base.location = Some(location);
+        Some(snapshot)
+    }
+
     /// `item_used_on_block` (`ItemUsedOnLocationTrigger`).
     pub fn advancement_item_used_on_block(
         &mut self,
@@ -6772,7 +6902,7 @@ impl App {
     /// (`LivingEntity.hurt` l.1093-1096 : `Player.hurtHelmet` →
     /// `Inventory.hurtArmor(..., HELMET_SLOT_ONLY)`, slot casque seul).
     #[allow(clippy::too_many_arguments)]
-    fn apply_environment_damage_with_helmet(
+    pub(crate) fn apply_environment_damage_with_helmet(
         &mut self,
         amount: f32,
         exhaustion: f32,

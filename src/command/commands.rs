@@ -31,21 +31,35 @@
 //     friendlyFire|seeFriendlyInvisibles|nametagVisibility|
 //     deathMessageVisibility …
 //   /bossbar add|remove|list|set|get … (BossBarCommands 1.20.1)
+//   /tellraw <targets> <message> (TellRawCommand)
+//   /item replace block|entity … / item modify block|entity … (ItemCommands)
+//   /damage <target> <amount> [<damageType> [at <location>|by <entity>
+//     [from <cause>]]] (DamageCommand)
+//   /ride <target> mount <vehicle> | /ride <target> dismount (RideCommand)
+//   /schedule function <name> <time> [append|replace] ;
+//     /schedule clear <function> (ScheduleCommand)
+//   /reload (ReloadCommand)
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
 // Porté : `as`, `at`, `positioned <pos>`, `positioned as <targets>`,
 // `positioned over <heightmap>`, `positioned in <dimension>`,
-// `rotated`, `rotated as <targets>`, `on <relation>`, `facing <pos>`,
-// `facing entity <targets> <feet|eyes>`, `align`, `anchored`, `run`,
+// `rotated`, `rotated as <targets>`, `on <relation>` (vehicle, owner,
+// attacker, controller, leasher, target, origin, passengers),
+// `summon <entity>`, `facing <pos>`, `facing entity <targets> <feet|eyes>`,
+// `align`, `anchored`, `run`,
 // `store result|success score|block|entity|storage <…> <path> <type> <scale>`,
 // `store result|success bossbar <id> value|max`,
 // et `if|unless` pour `block` (prédicat de bloc), `biome`, `loaded`,
 // `dimension`, `blocks` (`all`/`masked`, états **et** block entities),
-// `entity`, `score` (`=`,`<`,`<=`,`>`,`>=`,`matches`) et `data`.
+// `entity`, `score` (`=`,`<`,`<=`,`>`,`>=`,`matches`), `data` et
+// `predicate <id>` (prédicats `predicates/*.json` des data packs).
+// Sélecteurs : `@s`, `@p`, `@a`, `@r`, `@e` (joueur, mobs, bateaux,
+// wagonnets) et options `type`, `limit`, `sort`, `distance`, `x/y/z/dx/dy/dz`,
+// `name`, `gamemode`, `level`, `tag` ; une option inconnue est refusée.
 // Limites du modèle (pas de simulation) :
-//   · `as`/`at` ne produisent qu'**une** source : seul le joueur local et les
-//     véhicules qu'il monte existent (pas de fork multi-entités ; `@e` n'est
-//     résolu que s'il ne désigne que le joueur) ;
+//   · `as`/`at`/`on` ne produisent qu'**une** source : joueur local, mobs
+//     vivants, bateaux et wagonnets. Un fork multi-entités n'est pas
+//     représentable (`None` silencieux, comme avant) ;
 //   · `positioned in <dimension>` (alias de `in <dimension>`, la syntaxe
 //     Vanilla 1.20.1) : la dimension est résolue via `world.dimension_key`
 //     (Overworld/Nether/End ou clé custom du monde chargé). Le moteur ne
@@ -55,15 +69,34 @@
 //     (`withLevel` est un no-op), donc aucune mise à l'échelle x/z à appliquer ;
 //     les coordonnées moteur sont déjà locales à la dimension
 //     (`y = y_vanilla + 64`, cf. `Dimension::to_local_y`) ;
-//   · `on <relation>` : `fork` sur l'entité source. Pour le joueur local,
-//     seule `vehicle` a un état (`PlayerPhysics.riding`) ; `attacker`,
-//     `target`, `leasher` et `origin` n'ont pas de champ moteur (ou ne
-//     s'appliquent pas au joueur, qui n'implémente pas `Targeting`/
-//     `TraceableEntity`) : fork vide comme Vanilla quand la relation est
-//     absente. Pour un véhicule, `passengers`/`controller` sont représentables
-//     via ses sièges (seul l'id `0`, le joueur, est adressable) et `leasher`
-//     pour un cheval attaché au joueur (`Mob.leash`) ; un wagonnet n'expose
-//     pas de lacet, donc `at`/`facing` sur lui ne s'exécute pas ;
+//   · `on <relation>` : pour le joueur local, `vehicle` lit
+//     `PlayerPhysics.riding` ; `attacker`/`target`/`leasher`/`origin` n'ont
+//     pas de champ moteur pour le joueur (fork vide comme Vanilla quand la
+//     relation est absente). Pour un véhicule, `passengers`/`controller` sont
+//     représentables via ses sièges et `leasher` pour un cheval attaché
+//     (`Mob.leash`) ; un wagonnet n'expose pas de lacet, donc `at`/`facing`
+//     sur lui ne s'exécute pas. Pour un mob : `owner` résout le propriétaire
+//     s'il est le joueur local (UUID local/importé), `vehicle` lit `ai.riding`
+//     ou un siège de bateau/wagonnet (passager `index + 1`), `passengers`,
+//     `controller` et `leasher` sont portés ; `attacker`/`target`/`origin`
+//     restent absents (pas de champ moteur générique) ;
+//   · `summon <entity>` crée un mob (`MobKind`) à la position de la source et
+//     fork sur lui. `/summon` d'entités non-mobs (`item`, armor stand…) et le
+//     NBT de summon ne sont pas couverts ; un type inconnu échoue avec
+//     `commands.summon.failed` (au lieu de l'erreur de registre au parse) ;
+//   · `if predicate <id>` : charge `data/<ns>/predicates/**/*.json`
+//     (`DataPackRegistry::predicates`) et évalue avec le moteur de prédicats
+//     d'advancements (`location_check`/`LocationPredicate`,
+//     `entity_properties` `entity: this`/`EntityPredicate`, `block_state_property`,
+//     `all_of`/`any_of`/`inverted`, conditions racine en tableau). Contexte
+//     `COMMAND` : `ORIGIN` = position de la source, `THIS_ENTITY` = entité
+//     source (joueur ou mob). Les conditions dont le paramètre manque
+//     (`match_tool`, `killed_by_player`, `damage_source_properties`,
+//     `weather_check`, `time_check`, `value_check`, `reference`,
+//     `random_chance*`, `table_bonus`, `survives_explosion`) et les champs
+//     inconnus rendent faux (aucun faux positif). Prédicat absent ou JSON
+//     invalide (ignoré au chargement, consigné dans `issues`) ⇒ erreur
+//     `Unknown predicate: <id>` ;
 //   · `if loaded <pos>` : le chunk existe-t-il (Vanilla exige aussi
 //     `ENTITY_TICKING` + entités chargées) ;
 //   · `if biome <pos> <biome>` : biome réel du générateur (`biome_at_quart`),
@@ -74,18 +107,83 @@
 //     cible échoue comme `/data modify entity` sur le joueur (erreur avalée
 //     par le callback Java), et `block` ne garde que les champs du NBT fidèle
 //     des block entities (`block_entity_from_nbt`) — une clé inconnue est
-//     perdue à l'écriture.
-// Sous-commandes **non portées** (documentées) :
-//   · `summon <entité>` (aucune source d'exécution générique pour un mob créé) ;
-//   · `on owner` (`OwnableEntity.getOwner` n'a pas de propriétaire adressable
-//     dans l'état des véhicules du moteur) ;
-//   · `if predicate <id>` (les `predicates/*.json` des data packs ne sont pas
-//     chargés par le moteur, pas de `LootDataManager`) ;
+//     perdue à l'écriture ;
 //   · `if blocks` compare les **états** et les block entities présents
 //     (`block_nbt_in`, NBT sans métadonnées) ; un block entity non stocké par
 //     le moteur compte comme absent ;
 //   · `anchored` ne déplace que l'origine des coordonnées `^` (l'offset des
 //     yeux sert aussi aux `~` relatives, cf. `player_pose`).
+//
+// ── `/tellraw` ──────────────────────────────────────────────────────────────
+// `ComponentArgument` + `components::from_json` (styles, couleurs, `translate`
+// avec `with`/`fallback`, `extra`, `hoverEvent`/`clickEvent` exposés sur
+// `TextSegment`). `ComponentUtils.updateForEntity` est simulé avant rendu :
+// `selector` (noms verts, séparateur gris « , » ou `separator`), `score`
+// (`name`/`objective`, `*` = joueur cible, valeur vide si absent), `nbt`
+// (`block`/`entity`/`storage`, chemin `NbtPath`, `interpret`, `separator`).
+// Écarts : `nbt` `entity` ne résout que le joueur local (pas de NBT de mob
+// exposé) ; les `clickEvent`/`hoverEvent` sont conservés dans `TextSegment`
+// mais le chat n'affiche que texte/couleurs/styles.
+//
+// ── `/item` (ItemCommands) ──────────────────────────────────────────────────
+// `replace block|entity … with <item> [count]`, `from block|entity …
+// [modifier]` et `modify block|entity … <modifier>` ; noms de slots exacts de
+// `SlotArgument` (`container.N`, `hotbar.N`, `inventory.N`, `enderchest.N`,
+// `villager.N`, `horse.N`, `weapon(.mainhand|.offhand)`, `armor.*`,
+// `horse.saddle/armor/chest`). `horse.chest` (499) reste sans slot comme en
+// 1.20.1 (`AbstractHorse.getSlot` renvoie `SlotAccess.NULL`) ; `horse.N`
+// exige un coffre équin équipé. Équipement des mobs (mains/armure), selle,
+// armure et coffre de cheval, inventaire Ender (table `App::ender_chests`).
+// Les modificateurs d'item viennent de `data/<ns>/item_modifiers/**` ; fonctions
+// portées : `set_count` (`count` nombre/constante/uniforme, `add`) et
+// `set_name`. Écarts : `conditions` d'un modificateur non évaluées (no-op),
+// autres fonctions en erreur explicite ; `meta` d'item préservée pour joueur/
+// Ender/mob/block entity, non portée pour selle/armure/stockage de cheval ;
+// un bloc conteneur sans block entity au registre (ex. `/setblock … chest`
+// sans NBT) reçoit un état par défaut à la première utilisation par `/item`.
+//
+// ── `/damage` (DamageCommand) ───────────────────────────────────────────────
+// `target` entité unique, `amount` flottant ≥ 0, `damageType` du registre
+// `DamageTypes.java` (44 types), `at <location>` / `by <entity> [from
+// <cause>]`. Joueur : armure/EPF/Résistance, durabilité d'armure, gamerules
+// `fireDamage`/`fallDamage`/`freezeDamage`/`drowningDamage`, bouclier, totem,
+// mort/écran de mort/message, invulnérabilité créatif/spectateur sauf
+// `out_of_world`/`generic_kill`, son `PlayerHurt`. Mobs : `hurt_kind`/attribut
+// au joueur ou mob (`hurt_from_player`/`hurt_from_mob`) ; le modèle de mobs ne
+// simule ni armure/EPF ni la fenêtre `lastHurt` (seule la mort/absorption/
+// Résistance du mob s'appliquent), et les bateaux/wagonnets n'ont pas de vie
+// (échec `invulnerable`). `from` est validé mais le modèle de dégâts ne
+// distingue pas entité directe/causale ; pas de recul ni de stats Vanilla.
+//
+// ── `/ride` (RideCommand) ───────────────────────────────────────────────────
+// Conditions : déjà monté, monture joueur interdite, cycle (chaîne des
+// véhicules), échec de montée. Joueur : bateau/wagonnet (`passengers` id 0 +
+// `PlayerPhysics.riding`) et équidés (`VehicleRef::Horse`) ; un mob non équin
+// n'a pas de représentation montée dans le moteur (échec générique). Mobs :
+// mob sur mob (`ai.riding`, champs `ravager_rider`), mob passager d'un
+// bateau/wagonnet via un id `index + 1` (position non synchronisée par
+// `tick_vehicles`). Capacités fixes des sièges (bateau 2, wagonnet 1) :
+// `startRiding(force=true)` au-delà échoue. Une seule dimension chargée.
+
+// ── `/schedule` (ScheduleCommand) ───────────────────────────────────────────
+// `schedule function <name> <time> [append|replace]` et `schedule clear
+// <function>` ; `<name>` accepte `#tag` de fonctions (`tags/functions/…`,
+// tags imbriqués dépliés). File runtime dans `DataPackRegistry`
+// (`scheduled_functions`, non persistée), horloge `DataPackRegistry::game_time()`
+// (un pas par `World::tick` via `take_tick_commands`, alignée sur
+// `World::ticks.now()`, indépendante de `doDaylightCycle`) ; les événements
+// échus enfilent leurs fonctions dans `function_queue` avant le dépliage du
+// tick et s'exécutent via `pending_commands` (donc depuis `app/frame.rs`).
+// `replace` (défaut) remplace les événements de même clé, `append` les
+// cumule ; `clear` compare la clé textuelle exacte (comme `TimerQueue.remove`).
+// Écart : plafond moteur `MAX_QUEUED_FUNCTIONS` (4096) sur les événements en
+// attente. `/function #tag` est également accepté.
+//
+// ── `/reload` (ReloadCommand) ───────────────────────────────────────────────
+// Recharge les data packs du monde (`app.world_dir`) et réapplique les
+// surcharges globales (recettes, butin, tags) ; les événements `/schedule` en
+// attente sont conservés. Écart : les erreurs de pack sont consignées dans
+// `issues` sans basculer sur « keeping old data » (succès `Reloading!`).
 //
 // ── Blocs : `BlockStateParser` / `BlockInput` / `BlockPredicateArgument` ────
 // Les arguments `block` (`/setblock`, `/fill <bloc>`) lisent
@@ -707,6 +805,12 @@ fn build() -> CommandDispatcher {
         d.executes(n, exec_seed);
     }
 
+    // /reload (ReloadCommand) : recharge les data packs du monde courant.
+    {
+        let n = d.literal(root, "reload");
+        d.executes(n, exec_reload);
+    }
+
     // /locate structure <structure> | /locate biome <biome>
     // (Vanilla `LocateCommand` : `Commands.literal("locate")` +
     // `ResourceOrTagKeyArgument` structure / `ResourceOrTagArgument` biome).
@@ -723,10 +827,11 @@ fn build() -> CommandDispatcher {
         d.executes(arg, exec_locate_poi);
     }
 
-    // /function <name> - exécute une fonction d'un data pack
+    // /function <name> [#tag] - exécute une fonction/tag d'un data pack
+    // (FunctionArgument.functions()).
     {
         let n = d.literal(root, "function");
-        let fname = d.argument(n, "name", ArgumentType::ResourceLocation);
+        let fname = d.argument(n, "name", ArgumentType::Function);
         d.executes(fname, exec_function);
     }
 
@@ -1149,10 +1254,16 @@ fn build() -> CommandDispatcher {
             ("target", act_on_target),
             ("origin", act_on_origin),
             ("passengers", act_on_passengers),
+            ("owner", act_on_owner),
         ] {
             let literal = d.literal(on, name);
             d.redirect_with(literal, e, action);
         }
+
+        // summon <entity> (`ExecuteCommand.spawnEntityAndRedirect`).
+        let summon = d.literal(e, "summon");
+        let summoned = d.argument(summon, "entity", ArgumentType::EntitySummon);
+        d.redirect_with(summoned, e, act_summon);
 
         // rotated <rot> | rotated as <targets>
         let rotated = d.literal(e, "rotated");
@@ -1246,6 +1357,17 @@ fn build() -> CommandDispatcher {
             } else {
                 d.redirect_with(bi, e, act_if_biome);
                 d.condition_executes(bi, exec_if_report);
+            }
+
+            // `predicate <id>` (`ResourceLocationArgument.getPredicate`).
+            let predicate = d.literal(l, "predicate");
+            let pred_id = d.argument(predicate, "predicate", ArgumentType::ResourceLocation);
+            if negate {
+                d.redirect_with(pred_id, e, act_unless_predicate);
+                d.condition_executes(pred_id, exec_unless_report);
+            } else {
+                d.redirect_with(pred_id, e, act_if_predicate);
+                d.condition_executes(pred_id, exec_if_report);
             }
 
             // `loaded <pos>`.
@@ -1742,6 +1864,161 @@ fn build() -> CommandDispatcher {
         d.executes(query, exec_forceload);
         let pos = d.argument(query, "pos", ArgumentType::ColumnPos);
         d.executes(pos, exec_forceload);
+    }
+
+    // /tellraw <targets> <message> (TellRawCommand).
+    {
+        let n = d.literal(root, "tellraw");
+        let targets = d.argument(n, "targets", ArgumentType::Entity);
+        let message = d.argument(targets, "message", ArgumentType::Component);
+        d.executes(message, exec_tellraw);
+    }
+
+    // /item replace block|entity … with|from ; modify … (ItemCommands).
+    {
+        let n = d.literal(root, "item");
+        let replace = d.literal(n, "replace");
+
+        let block = d.literal(replace, "block");
+        let pos = d.argument(block, "pos", ArgumentType::BlockPos);
+        let slot = d.argument(pos, "slot", ArgumentType::Slot);
+        let with = d.literal(slot, "with");
+        let item = d.argument(with, "item", ArgumentType::Item);
+        d.executes(item, exec_item_set_block);
+        let count = d.argument(
+            item,
+            "count",
+            ArgumentType::Integer {
+                min: Some(1),
+                max: Some(64),
+            },
+        );
+        d.executes(count, exec_item_set_block);
+        // Extension tolérante : `<item>` sans le littéral `with`.
+        let direct_item = d.argument(slot, "item", ArgumentType::Item);
+        d.executes(direct_item, exec_item_set_block);
+        let direct_count = d.argument(
+            direct_item,
+            "count",
+            ArgumentType::Integer {
+                min: Some(1),
+                max: Some(64),
+            },
+        );
+        d.executes(direct_count, exec_item_set_block);
+        let from = d.literal(slot, "from");
+        let from_block = d.literal(from, "block");
+        let source = d.argument(from_block, "source", ArgumentType::BlockPos);
+        let source_slot = d.argument(source, "sourceSlot", ArgumentType::Slot);
+        d.executes(source_slot, exec_item_from_block_to_block);
+        let modifier = d.argument(source_slot, "modifier", ArgumentType::ResourceLocation);
+        d.executes(modifier, exec_item_from_block_to_block);
+        let from_entity = d.literal(from, "entity");
+        let source = d.argument(from_entity, "source", ArgumentType::Entity);
+        let source_slot = d.argument(source, "sourceSlot", ArgumentType::Slot);
+        d.executes(source_slot, exec_item_from_entity_to_block);
+        let modifier = d.argument(source_slot, "modifier", ArgumentType::ResourceLocation);
+        d.executes(modifier, exec_item_from_entity_to_block);
+
+        let entity = d.literal(replace, "entity");
+        let targets = d.argument(entity, "targets", ArgumentType::Entity);
+        let slot = d.argument(targets, "slot", ArgumentType::Slot);
+        let with = d.literal(slot, "with");
+        let item = d.argument(with, "item", ArgumentType::Item);
+        d.executes(item, exec_item_set_entity);
+        let count = d.argument(
+            item,
+            "count",
+            ArgumentType::Integer {
+                min: Some(1),
+                max: Some(64),
+            },
+        );
+        d.executes(count, exec_item_set_entity);
+        let direct_item = d.argument(slot, "item", ArgumentType::Item);
+        d.executes(direct_item, exec_item_set_entity);
+        let direct_count = d.argument(
+            direct_item,
+            "count",
+            ArgumentType::Integer {
+                min: Some(1),
+                max: Some(64),
+            },
+        );
+        d.executes(direct_count, exec_item_set_entity);
+        let from = d.literal(slot, "from");
+        let from_block = d.literal(from, "block");
+        let source = d.argument(from_block, "source", ArgumentType::BlockPos);
+        let source_slot = d.argument(source, "sourceSlot", ArgumentType::Slot);
+        d.executes(source_slot, exec_item_from_block_to_entity);
+        let modifier = d.argument(source_slot, "modifier", ArgumentType::ResourceLocation);
+        d.executes(modifier, exec_item_from_block_to_entity);
+        let from_entity = d.literal(from, "entity");
+        let source = d.argument(from_entity, "source", ArgumentType::Entity);
+        let source_slot = d.argument(source, "sourceSlot", ArgumentType::Slot);
+        d.executes(source_slot, exec_item_from_entity_to_entity);
+        let modifier = d.argument(source_slot, "modifier", ArgumentType::ResourceLocation);
+        d.executes(modifier, exec_item_from_entity_to_entity);
+
+        let modify = d.literal(n, "modify");
+        let block = d.literal(modify, "block");
+        let pos = d.argument(block, "pos", ArgumentType::BlockPos);
+        let slot = d.argument(pos, "slot", ArgumentType::Slot);
+        let modifier = d.argument(slot, "modifier", ArgumentType::ResourceLocation);
+        d.executes(modifier, exec_item_modify_block);
+        let entity = d.literal(modify, "entity");
+        let targets = d.argument(entity, "targets", ArgumentType::Entity);
+        let slot = d.argument(targets, "slot", ArgumentType::Slot);
+        let modifier = d.argument(slot, "modifier", ArgumentType::ResourceLocation);
+        d.executes(modifier, exec_item_modify_entity);
+    }
+
+    // /damage <target> <amount> [<damageType> [at <location>|by <entity> [from <cause>]]]
+    // (DamageCommand).
+    {
+        let n = d.literal(root, "damage");
+        let target = d.argument(n, "target", ArgumentType::Entity);
+        let amount = d.argument(target, "amount", ArgumentType::Float { min: Some(0.0), max: None });
+        d.executes(amount, exec_damage);
+        let damage_type = d.argument(amount, "damageType", ArgumentType::DamageType);
+        d.executes(damage_type, exec_damage);
+        let at = d.literal(damage_type, "at");
+        let location = d.argument(at, "location", ArgumentType::Pos);
+        d.executes(location, exec_damage);
+        let by = d.literal(damage_type, "by");
+        let entity = d.argument(by, "entity", ArgumentType::Entity);
+        d.executes(entity, exec_damage);
+        let from = d.literal(entity, "from");
+        let cause = d.argument(from, "cause", ArgumentType::Entity);
+        d.executes(cause, exec_damage);
+    }
+
+    // /ride <target> mount <vehicle> | /ride <target> dismount (RideCommand).
+    {
+        let n = d.literal(root, "ride");
+        let target = d.argument(n, "target", ArgumentType::Entity);
+        let mount = d.literal(target, "mount");
+        let vehicle = d.argument(mount, "vehicle", ArgumentType::Entity);
+        d.executes(vehicle, exec_ride_mount);
+        let dismount = d.literal(target, "dismount");
+        d.executes(dismount, exec_ride_dismount);
+    }
+
+    // /schedule function <name> <time> [append|replace] ;
+    // /schedule clear <function> (ScheduleCommand).
+    {
+        let n = d.literal(root, "schedule");
+        let function = d.literal(n, "function");
+        let name = d.argument(function, "function", ArgumentType::Function);
+        let time = d.argument(name, "time", ArgumentType::Time { min: Some(0) });
+        d.executes(time, exec_schedule_function);
+        let append = d.literal(time, "append");
+        d.executes(append, exec_schedule_function);
+        let replace = d.literal(time, "replace");
+        d.executes(replace, exec_schedule_function);
+        let clear = d.literal(n, "clear");
+        let name = d.argument(clear, "function", ArgumentType::GreedyString);
+        d.executes(name, exec_schedule_clear);
     }
 
     d
@@ -3378,6 +3655,16 @@ fn act_on_passengers(ctx: &mut Context) {
     ctx.source_ops.push(SourceOp::On(Relation::Passengers));
 }
 
+fn act_on_owner(ctx: &mut Context) {
+    ctx.source_ops.push(SourceOp::On(Relation::Owner));
+}
+
+fn act_summon(ctx: &mut Context) {
+    if let Some(entity) = arg_entity(ctx, "entity") {
+        ctx.source_ops.push(SourceOp::Summon(entity));
+    }
+}
+
 fn act_rotated(ctx: &mut Context) {
     if let Some((yaw, pitch)) = ctx.rotation("rot") {
         ctx.source_ops.push(SourceOp::Rotated(yaw, pitch));
@@ -3630,6 +3917,25 @@ fn act_unless_biome(ctx: &mut Context) {
     }
 }
 
+fn predicate_condition(ctx: &Context) -> Option<ConditionKind> {
+    let id = arg_str(ctx, "predicate")?;
+    Some(ConditionKind::Predicate {
+        id: crate::world::data_pack::normalize_function_id(&id),
+    })
+}
+
+fn act_if_predicate(ctx: &mut Context) {
+    if let Some(kind) = predicate_condition(ctx) {
+        push_condition(ctx, false, kind);
+    }
+}
+
+fn act_unless_predicate(ctx: &mut Context) {
+    if let Some(kind) = predicate_condition(ctx) {
+        push_condition(ctx, true, kind);
+    }
+}
+
 // ── `/execute store … block|entity|storage` ────────────────────────────────
 
 /// Destination + valeur d'un `/execute store <result|success>
@@ -3745,7 +4051,7 @@ fn report_condition(
 fn condition_count(app: &App, ctx: &Context, kind: &ConditionKind) -> Option<i32> {
     match kind {
         ConditionKind::Entity { targets } => {
-            Some(super::dispatcher::entity_count(app, targets) as i32)
+            Some(super::dispatcher::entity_count_in_context(app, ctx, targets) as i32)
         }
         ConditionKind::Blocks {
             start,
@@ -3872,7 +4178,16 @@ fn exec_particle(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
 
 /// Tags NBT des entités. Le moteur n'a qu'un joueur local et aucun champ
 /// `Tags` sur `Mob` : les tags sont conservés par nom d'entité (joueur).
-fn tag_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
+/// Tags NBT du joueur local (partagé avec les sélecteurs `tag=`).
+pub(super) fn player_tags(app: &App) -> std::collections::BTreeSet<String> {
+    tag_store()
+        .lock()
+        .ok()
+        .and_then(|t| t.get(&app.player_name).cloned())
+        .unwrap_or_default()
+}
+
+pub(super) fn tag_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>> {
     static TAGS: OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
     > = OnceLock::new();
@@ -8832,18 +9147,33 @@ fn exec_locate_biome(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyn
 
 
 fn exec_function(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
-    let name = ctx.word("name").unwrap_or("").to_string();
-    // Le registre normalise le namespace (`foo` → `minecraft:foo`).
-    let scheduled = app
-        .world
-        .lock()
-        .map(|mut world| world.data_packs.schedule_function(&name))
-        .unwrap_or(false);
+    let raw = arg_str(ctx, "name").unwrap_or_default();
+    let scheduled = if let Some(tag) = raw.strip_prefix('#') {
+        let id = crate::world::data_pack::normalize_function_id(tag);
+        let mut world = app
+            .world
+            .lock()
+            .map_err(|_| simple("World lock poisoned"))?;
+        if world.data_packs.function_tag(&id).is_none() {
+            return Err(simple(fmt_msg(
+                "arguments.function.tag.unknown",
+                "Unknown function tag '%s'",
+                &[id],
+            )));
+        }
+        world.data_packs.schedule_tag(&id)
+    } else {
+        // Le registre normalise le namespace (`foo` → `minecraft:foo`).
+        app.world
+            .lock()
+            .map(|mut world| world.data_packs.schedule_function(&raw))
+            .unwrap_or(false)
+    };
     if !scheduled {
         return Err(simple(fmt_msg(
             "commands.function.unknown",
             "Unknown function %s",
-            &[name.clone()],
+            &[crate::world::data_pack::normalize_function_id(&raw)],
         )));
     }
     // Exécution au tick suivant (`World::tick` déplie la file), sans ligne
@@ -10638,6 +10968,2038 @@ fn exec_playsound(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntax
             "commands.playsound.success.single",
             "Played sound %s to %s",
             &[sound, player],
+        ),
+    );
+    Ok(1)
+}
+
+
+// ─────────────────────────── /reload (ReloadCommand) ───────────────────────
+
+/// `/reload` : recharge les data packs du monde courant (fonctions, tags,
+/// prédicats, modificateurs d'item) et réapplique les surcharges globales
+/// (recettes, tables de butin, tags d'items). Les événements `/schedule` en
+/// attente sont conservés (ils vivent dans `WorldData` côté Vanilla).
+fn exec_reload(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let Some(dir) = app.world_dir.clone() else {
+        return Err(simple(msg(
+            "commands.reload.failure",
+            "Reload failed; keeping old data",
+        )));
+    };
+    let path = std::path::PathBuf::from(&dir);
+    // `apply_world_datapacks` modifie les registres globaux (recettes, butin,
+    // tags d'items) ; les erreurs par fichier sont consignées sans panic.
+    let report = crate::minecraft_data::datapack::apply_world_datapacks(&path);
+    let loaded = {
+        let Ok(mut world) = app.world.lock() else {
+            return Err(simple(msg(
+                "commands.reload.failure",
+                "Reload failed; keeping old data",
+            )));
+        };
+        let pending_schedules = world.data_packs.scheduled_functions.clone();
+        let count = world.load_world_data_packs(&path);
+        // Conserve les événements planifiés (même s'ils référencent une
+        // fonction rechargée ou supprimée).
+        world
+            .data_packs
+            .restore_scheduled_functions(pending_schedules);
+        let _ = report;
+        count
+    };
+    let _ = loaded;
+    success(ctx, msg("commands.reload.success", "Reloading!"));
+    Ok(1)
+}
+
+// ─────────────────────────── /tellraw (TellRawCommand) ─────────────────────
+
+/// `/tellraw <targets> <message>` : envoie le composant JSON formaté au joueur
+/// local (`sendSystemMessage`). Les placeholders dynamiques (`selector`,
+/// `score`, `nbt`) sont résolus avec `ComponentUtils.updateForEntity` avant le
+/// rendu (`components::from_json` → `TextSegment` → `ChatLine`).
+fn exec_tellraw(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let targets = arg_entity(ctx, "targets").unwrap_or_default();
+    if let Some(selector) = targets.strip_prefix('@') {
+        if selector.starts_with('e') {
+            return Err(simple(msg(
+                "argument.player.entities",
+                "Only players may be affected by this command, but the provided selector includes entities",
+            )));
+        }
+        // `EntityArgument.players()` : sélecteur valide ou pseudo ; seule la
+        // source `@s` suit l'entité source.
+        let source_pos = ctx
+            .source
+            .as_ref()
+            .map(|s| s.position)
+            .unwrap_or([0.0; 3]);
+        let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+        let entities = super::dispatcher::select_entities(app, source, source_pos, &targets)?;
+        let player_ok = if targets.starts_with("@s") {
+            source.map(|s| s.is_player()).unwrap_or(true) && app.player.is_some()
+        } else {
+            app.player.is_some()
+        };
+        if !player_ok || !entities.iter().all(|e| matches!(e, super::dispatcher::CommandEntity::Player)) {
+            return Err(simple(msg(
+                "argument.entity.notfound.player",
+                "No player was found",
+            )));
+        }
+        if entities.is_empty() {
+            return Err(simple(msg(
+                "argument.entity.notfound.player",
+                "No player was found",
+            )));
+        }
+    } else if target_name_matches_player(app, &targets) {
+        // joueur local
+    } else {
+        return Err(simple(msg(
+            "argument.entity.notfound.player",
+            "No player was found",
+        )));
+    }
+    let raw = ctx.word("message").unwrap_or("").to_string();
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| simple(format!("Invalid chat component: {}", e)))?;
+    let player_name = app.player_name.clone();
+    let resolved = resolve_component_json(app, ctx, &value, &player_name)?;
+    let segments = components::from_json(&resolved);
+    ctx.success(segments);
+    Ok(1)
+}
+
+fn target_name_matches_player(app: &App, raw: &str) -> bool {
+    app.player.is_some() && app.player_name.eq_ignore_ascii_case(raw)
+}
+
+/// Résout récursivement les composants dynamiques d'un JSON (`selector`,
+/// `score`, `nbt`, `with`, `extra`, `hoverEvent.show_text`) en composant JSON
+/// statique consommable par `components::from_json`.
+fn resolve_component_json(
+    app: &App,
+    ctx: &Context,
+    value: &serde_json::Value,
+    target_player: &str,
+) -> Result<serde_json::Value, CommandSyntaxException> {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(resolve_component_json(app, ctx, item, target_player)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(obj) => {
+            let mut out = serde_json::Map::new();
+            for (key, val) in obj {
+                match key.as_str() {
+                    "with" => {
+                        if let Some(items) = val.as_array() {
+                            let mut resolved = Vec::with_capacity(items.len());
+                            for item in items {
+                                resolved.push(resolve_component_json(
+                                    app,
+                                    ctx,
+                                    item,
+                                    target_player,
+                                )?);
+                            }
+                            out.insert(key.clone(), Value::Array(resolved));
+                        } else {
+                            out.insert(key.clone(), val.clone());
+                        }
+                    }
+                    "extra" => {
+                        if let Some(items) = val.as_array() {
+                            let mut resolved = Vec::with_capacity(items.len());
+                            for item in items {
+                                resolved.push(resolve_component_json(
+                                    app,
+                                    ctx,
+                                    item,
+                                    target_player,
+                                )?);
+                            }
+                            out.insert(key.clone(), Value::Array(resolved));
+                        } else {
+                            out.insert(key.clone(), val.clone());
+                        }
+                    }
+                    "hoverEvent" => {
+                        let mut hover = val.clone();
+                        if let Some(hover_obj) = hover.as_object_mut() {
+                            if hover_obj.get("action").and_then(Value::as_str)
+                                == Some("show_text")
+                            {
+                                if let Some(contents) = hover_obj
+                                    .get("contents")
+                                    .or_else(|| hover_obj.get("value"))
+                                    .cloned()
+                                {
+                                    let resolved = resolve_component_json(
+                                        app,
+                                        ctx,
+                                        &contents,
+                                        target_player,
+                                    )?;
+                                    hover_obj.insert("contents".to_string(), resolved);
+                                    hover_obj.remove("value");
+                                }
+                            }
+                        }
+                        out.insert(key.clone(), hover);
+                    }
+                    "selector" | "score" | "nbt" => {}
+                    _ => {
+                        out.insert(key.clone(), val.clone());
+                    }
+                }
+            }
+            // Contenu dynamique : un seul champ racine par composant.
+            if let Some(sel) = obj.get("selector").and_then(Value::as_str) {
+                let sep = obj.get("separator");
+                let mut parts = resolve_selector_json_parts(app, ctx, sel, sep, target_player)?;
+                if let Some(existing) = out.get("extra").and_then(Value::as_array) {
+                    parts.extend(existing.iter().cloned());
+                }
+                out.insert("text".to_string(), Value::String(String::new()));
+                if !parts.is_empty() {
+                    out.insert("extra".to_string(), Value::Array(parts));
+                }
+            } else if let Some(score) = obj.get("score").and_then(Value::as_object) {
+                let resolved = resolve_score_component(app, ctx, score, target_player)?;
+                out.insert("text".to_string(), Value::String(resolved));
+            } else if obj.contains_key("nbt") {
+                let sep = obj.get("separator");
+                let mut parts = resolve_nbt_json_parts(app, ctx, obj, sep, target_player)?;
+                if let Some(existing) = out.get("extra").and_then(Value::as_array) {
+                    parts.extend(existing.iter().cloned());
+                }
+                out.insert("text".to_string(), Value::String(String::new()));
+                if !parts.is_empty() {
+                    out.insert("extra".to_string(), Value::Array(parts));
+                }
+            } else if let Some(existing) = out.get("extra").and_then(Value::as_array) {
+                // Rien de dynamique : `extra` déjà résolu ci-dessus.
+                let _ = existing;
+            }
+            Ok(Value::Object(out))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+/// `SelectorContents.resolve` : liste des noms d'affichage (vert), séparés par
+/// le composant `separator` ou `ComponentUtils.DEFAULT_SEPARATOR` (gris « , »).
+fn resolve_selector_json_parts(
+    app: &App,
+    ctx: &Context,
+    pattern: &str,
+    separator: Option<&serde_json::Value>,
+    target_player: &str,
+) -> Result<Vec<serde_json::Value>, CommandSyntaxException> {
+    use serde_json::Value;
+    let source_pos = ctx
+        .source
+        .as_ref()
+        .map(|s| s.position)
+        .or_else(|| app.player.as_ref().map(|p| {
+            [p.position.x as f64, p.position.y as f64, p.position.z as f64]
+        }))
+        .unwrap_or([0.0; 3]);
+    let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+    let entities = super::dispatcher::select_entities(app, source, source_pos, pattern)
+        .unwrap_or_default();
+    if entities.is_empty() {
+        return Ok(Vec::new());
+    }
+    let separator_value = match separator {
+        Some(value) => Some(resolve_component_json(app, ctx, value, target_player)?),
+        None => None,
+    };
+    let mut out = Vec::new();
+    for (i, entity) in entities.iter().enumerate() {
+        if i > 0 {
+            let sep = separator_value.clone().unwrap_or_else(|| {
+                serde_json::json!({"text": ", ", "color": "gray"})
+            });
+            out.push(sep);
+        }
+        let name = super::dispatcher::command_entity_display_name(app, entity);
+        out.push(serde_json::json!({"text": name, "color": "green"}));
+    }
+    Ok(out)
+}
+
+/// `ScoreContents.resolve` : valeur de score (chaîne vide si objectif ou
+/// score absent), `*` = joueur cible, sélecteur résolu en nom unique.
+fn resolve_score_component(
+    app: &App,
+    ctx: &Context,
+    score: &serde_json::Map<String, serde_json::Value>,
+    target_player: &str,
+) -> Result<String, CommandSyntaxException> {
+    let Some(name) = score.get("name").and_then(|v| v.as_str()) else {
+        return Ok(String::new());
+    };
+    let Some(objective) = score.get("objective").and_then(|v| v.as_str()) else {
+        return Ok(String::new());
+    };
+    let target = if name == "*" {
+        target_player.to_string()
+    } else if name.starts_with('@') {
+        let source_pos = ctx
+            .source
+            .as_ref()
+            .map(|s| s.position)
+            .unwrap_or([0.0; 3]);
+        let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+        let entities = super::dispatcher::select_entities(app, source, source_pos, name)?;
+        if entities.len() > 1 {
+            return Err(simple(msg(
+                "argument.entity.toomany",
+                "Only one entity is allowed, but the provided selector allows more than one",
+            )));
+        }
+        match entities.first() {
+            Some(super::dispatcher::CommandEntity::Player) => app.player_name.clone(),
+            Some(other) => super::dispatcher::command_entity_display_name(app, other),
+            None => name.to_string(),
+        }
+    } else {
+        name.to_string()
+    };
+    let value = app
+        .world
+        .lock()
+        .ok()
+        .and_then(|world| world.scoreboard.get_score(objective, &target));
+    Ok(value.map(|v| v.to_string()).unwrap_or_default())
+}
+
+/// `NbtContents.resolve` : source `block`/`entity`/`storage`, chemin NBT
+/// (`NbtPathArgument`), `interpret` (composants JSON), `separator`. Écart :
+/// seul le joueur local est adressable pour `entity` (les mobs n'ont pas de
+/// NBT d'entité exposé par `/data`).
+fn resolve_nbt_json_parts(
+    app: &App,
+    ctx: &Context,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    separator: Option<&serde_json::Value>,
+    target_player: &str,
+) -> Result<Vec<serde_json::Value>, CommandSyntaxException> {
+    use serde_json::Value;
+    let Some(path_raw) = obj.get("nbt").and_then(Value::as_str) else {
+        return Ok(Vec::new());
+    };
+    let Ok(path) = parse_nbt_path(path_raw) else {
+        return Ok(Vec::new());
+    };
+    let interpret = obj
+        .get("interpret")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut roots: Vec<NbtTag> = Vec::new();
+    if let Some(raw) = obj.get("entity").and_then(Value::as_str) {
+        let source_pos = ctx
+            .source
+            .as_ref()
+            .map(|s| s.position)
+            .unwrap_or([0.0; 3]);
+        let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+        let entities = super::dispatcher::select_entities(app, source, source_pos, raw)
+            .unwrap_or_default();
+        for entity in entities {
+            if matches!(entity, super::dispatcher::CommandEntity::Player) {
+                roots.push(player_nbt(app));
+            }
+        }
+    } else if let Some(raw) = obj.get("block").and_then(Value::as_str) {
+        let mut reader = super::parser::StringReader::new(raw);
+        if let Ok(super::types::ArgValue::BlockPos(coords)) =
+            ArgumentType::BlockPos.parse(&mut reader)
+        {
+            if reader.remaining().trim().is_empty() {
+                let (origin, yaw, pitch) = player_pose(app, ctx)?;
+                let p = coords.resolve_block(origin, yaw, pitch);
+                if let Ok(world) = app.world.lock() {
+                    if world
+                        .get_chunk(p[0].div_euclid(16), p[2].div_euclid(16))
+                        .is_some()
+                    {
+                        if let Some(tag) = block_nbt_in(&world, (p[0], p[1], p[2])) {
+                            roots.push(tag);
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(raw) = obj.get("storage").and_then(Value::as_str) {
+        if let Some(location) = super::parser::ResourceLocation::parse(raw) {
+            roots.push(data_storage_get(&location.to_string()));
+        }
+    }
+    let mut values: Vec<String> = Vec::new();
+    for root in &roots {
+        for tag in nbt_resolve(root, &path) {
+            values.push(nbt_pretty(&tag));
+        }
+    }
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let separator_part = match separator {
+        Some(value) => Some(resolve_component_json(app, ctx, value, target_player)?),
+        None => None,
+    };
+    if interpret {
+        let mut parts = Vec::new();
+        for (i, text) in values.iter().enumerate() {
+            let parsed = serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|value| match value {
+                    // `Tag::getAsString` d'un StringTag cite la chaîne :
+                    // un composant JSON encodé dans une chaîne NBT est
+                    // déquoté puis parsé.
+                    Value::String(inner) => serde_json::from_str::<Value>(&inner).ok(),
+                    other => Some(other),
+                });
+            let Some(parsed) = parsed else {
+                continue;
+            };
+            if !parts.is_empty() {
+                parts.push(
+                    separator_part
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({"text": ", "})),
+                );
+            }
+            parts.push(resolve_component_json(app, ctx, &parsed, target_player)?);
+        }
+        return Ok(parts);
+    }
+    if let Some(sep) = separator_part {
+        let mut parts = Vec::new();
+        for (i, text) in values.iter().enumerate() {
+            if i > 0 {
+                parts.push(sep.clone());
+            }
+            parts.push(serde_json::json!({"text": text}));
+        }
+        Ok(parts)
+    } else {
+        Ok(vec![serde_json::json!({"text": values.join(", ")})])
+    }
+}
+
+// ─────────────────────────── /schedule (ScheduleCommand) ───────────────────
+
+fn exec_schedule_function(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_str(ctx, "function").unwrap_or_default();
+    let time = ctx.time("time").unwrap_or(0);
+    if time == 0 {
+        return Err(simple(msg(
+            "commands.schedule.same_tick",
+            "Can't schedule for current tick",
+        )));
+    }
+    let (is_tag, id) = match raw.strip_prefix('#') {
+        Some(tag) => (
+            true,
+            crate::world::data_pack::normalize_function_id(tag),
+        ),
+        None => (
+            false,
+            crate::world::data_pack::normalize_function_id(&raw),
+        ),
+    };
+    let replace = ctx.last_node_name != "append";
+    let (due, count) = {
+        let mut world = app
+            .world
+            .lock()
+            .map_err(|_| simple("World lock poisoned"))?;
+        if is_tag {
+            if world.data_packs.function_tag(&id).is_none() {
+                return Err(simple(fmt_msg(
+                    "arguments.function.tag.unknown",
+                    "Unknown function tag '%s'",
+                    &[id.clone()],
+                )));
+            }
+        } else if world.data_packs.get_function(&id).is_none() {
+            return Err(simple(fmt_msg(
+                "arguments.function.unknown",
+                "Unknown function %s",
+                &[id.clone()],
+            )));
+        }
+        let now = world.data_packs.game_time();
+        let due = now + i64::from(time);
+        let key = if is_tag { format!("#{id}") } else { id.clone() };
+        if !world
+            .data_packs
+            .schedule_event(&key, due, replace)
+        {
+            return Err(simple(format!("Could not schedule function '{id}'")));
+        }
+        let count = due.rem_euclid(i32::MAX as i64) as i32;
+        (due, count)
+    };
+    let message = if is_tag {
+        fmt_msg(
+            "commands.schedule.created.tag",
+            "Scheduled tag '%s' in %s ticks at gametime %s",
+            &[id, time.to_string(), due.to_string()],
+        )
+    } else {
+        fmt_msg(
+            "commands.schedule.created.function",
+            "Scheduled function '%s' in %s tick(s) at gametime %s",
+            &[id, time.to_string(), due.to_string()],
+        )
+    };
+    success(ctx, message);
+    Ok(count)
+}
+
+fn exec_schedule_clear(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_str(ctx, "function").unwrap_or_default();
+    let removed = app
+        .world
+        .lock()
+        .map(|mut world| world.data_packs.clear_scheduled(&raw))
+        .unwrap_or(0);
+    if removed == 0 {
+        return Err(simple(fmt_msg(
+            "commands.schedule.cleared.failure",
+            "No schedules with id %s",
+            &[raw],
+        )));
+    }
+    success(
+        ctx,
+        fmt_msg(
+            "commands.schedule.cleared.success",
+            "Removed %s schedule(s) with id %s",
+            &[removed.to_string(), raw],
+        ),
+    );
+    Ok(removed as i32)
+}
+
+
+// ─────────────────────────── /item (ItemCommands) ──────────────────────────
+
+#[derive(Clone)]
+struct SlotValue {
+    stack: crate::inventory::ItemStack,
+    meta: Option<crate::minecraft_data::ItemMeta>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum EquipSlot {
+    Feet,
+    Legs,
+    Chest,
+    Head,
+    MainHand,
+    OffHand,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SlotTarget {
+    PlayerInventory(usize),
+    PlayerEnder(usize),
+    MobEquip { mob: usize, equip: EquipSlot },
+    MobHorseSaddle(usize),
+    MobHorseArmor(usize),
+    MobHorseStorage { mob: usize, index: usize },
+}
+
+fn command_stack_name(stack: crate::inventory::ItemStack) -> Option<String> {
+    if stack.is_empty() {
+        return None;
+    }
+    if stack.item {
+        crate::minecraft_data::item_name_by_id(stack.id as u32).map(str::to_string)
+    } else {
+        Some(crate::minecraft_data::block_name(stack.id).to_string())
+    }
+}
+
+fn command_stack_display_name(value: &SlotValue) -> String {
+    if let Some(meta) = &value.meta {
+        if let Some(name) = &meta.custom_name {
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
+    }
+    if value.stack.is_empty() {
+        "Air".to_string()
+    } else {
+        crate::ui::container::stack_display_name(value.stack)
+    }
+}
+
+fn item_overstacked(name: &str, max: u8) -> CommandSyntaxException {
+    simple(fmt_msg(
+        "arguments.item.overstacked",
+        "%s can only stack up to %s",
+        &[format!("minecraft:{name}"), max.to_string()],
+    ))
+}
+
+/// `ItemArgument.getItem(...).createItemStack(count, explicit)` : pile du
+/// registre (bloc homonyme → pile posable, sinon item pur) et contrôle
+/// `arguments.item.overstacked` quand le compteur est explicite.
+fn item_arg_value(ctx: &Context) -> Result<SlotValue, CommandSyntaxException> {
+    let name = ctx
+        .item("item")
+        .ok_or_else(|| simple("Missing item"))?
+        .to_string();
+    let Some(item_id) = crate::minecraft_data::item_id_by_name(&name) else {
+        return Err(simple(fmt_msg(
+            "argument.item.id.invalid",
+            "Unknown item '%s'",
+            &[name.clone()],
+        )));
+    };
+    let (id, is_item) = match crate::minecraft_data::id_by_name(&name) {
+        Some(block) if block != 0 => (block, false),
+        _ => (item_id as u16, true),
+    };
+    let count = ctx.int("count").unwrap_or(1).max(1);
+    let stack = if is_item {
+        crate::inventory::ItemStack::new_item(id, count as u8)
+    } else {
+        crate::inventory::ItemStack::new(id, count as u8)
+    };
+    if ctx.int("count").is_some() {
+        let max = stack.max_stack();
+        if count > i32::from(max) {
+            return Err(item_overstacked(&name, max));
+        }
+    }
+    Ok(SlotValue { stack, meta: None })
+}
+
+fn resolve_player_slot(app: &App, slot: i32) -> Option<SlotTarget> {
+    match slot {
+        0..=35 => Some(SlotTarget::PlayerInventory(slot as usize)),
+        98 => Some(SlotTarget::PlayerInventory(app.inventory.selected_slot())),
+        99 => Some(SlotTarget::PlayerInventory(crate::inventory::OFFHAND_SLOT)),
+        100..=103 => Some(SlotTarget::PlayerInventory(
+            crate::inventory::Inventory::armor_slot((slot - 100) as usize),
+        )),
+        200..=226 => Some(SlotTarget::PlayerEnder((slot - 200) as usize)),
+        _ => None,
+    }
+}
+
+fn resolve_mob_slot(app: &App, mob_index: usize, slot: i32) -> Option<SlotTarget> {
+    let mob = app.mobs.get(mob_index)?;
+    match slot {
+        98 => Some(SlotTarget::MobEquip {
+            mob: mob_index,
+            equip: EquipSlot::MainHand,
+        }),
+        99 => Some(SlotTarget::MobEquip {
+            mob: mob_index,
+            equip: EquipSlot::OffHand,
+        }),
+        100..=103 => {
+            let equip = match slot {
+                100 => EquipSlot::Feet,
+                101 => EquipSlot::Legs,
+                102 => EquipSlot::Chest,
+                _ => EquipSlot::Head,
+            };
+            Some(SlotTarget::MobEquip {
+                mob: mob_index,
+                equip,
+            })
+        }
+        400 if crate::entity::mob::is_horse_like(mob.kind) => {
+            Some(SlotTarget::MobHorseSaddle(mob_index))
+        }
+        401 if mob.kind == MobKind::Horse => Some(SlotTarget::MobHorseArmor(mob_index)),
+        500..=514 if crate::entity::mob::is_horse_like(mob.kind) && mob.horse_chest => {
+            let index = (slot - 500) as usize;
+            (index < mob.horse_storage.len())
+                .then_some(SlotTarget::MobHorseStorage { mob: mob_index, index })
+        }
+        _ => None,
+    }
+}
+
+fn resolve_entity_slot(app: &App, entity: super::dispatcher::CommandEntity, slot: i32) -> Option<SlotTarget> {
+    match entity {
+        super::dispatcher::CommandEntity::Player => resolve_player_slot(app, slot),
+        super::dispatcher::CommandEntity::Mob(index) => resolve_mob_slot(app, index, slot),
+        super::dispatcher::CommandEntity::Boat(_)
+        | super::dispatcher::CommandEntity::Minecart(_) => None,
+    }
+}
+
+fn horse_armor_stack(armor: crate::render::entity::variants::HorseArmor) -> crate::inventory::ItemStack {
+    let name = match armor {
+        crate::render::entity::variants::HorseArmor::Leather => "leather_horse_armor",
+        crate::render::entity::variants::HorseArmor::Iron => "iron_horse_armor",
+        crate::render::entity::variants::HorseArmor::Gold => "golden_horse_armor",
+        crate::render::entity::variants::HorseArmor::Diamond => "diamond_horse_armor",
+    };
+    let id = crate::minecraft_data::item_id_by_name(name).unwrap_or(0) as u16;
+    crate::inventory::ItemStack::new_item(id, 1)
+}
+
+fn command_slot_get(app: &App, target: SlotTarget) -> Option<SlotValue> {
+    match target {
+        SlotTarget::PlayerInventory(slot) => {
+            if slot >= crate::inventory::INVENTORY_TOTAL {
+                return None;
+            }
+            Some(SlotValue {
+                stack: app.inventory.slots[slot],
+                meta: app.inventory.meta(slot).cloned(),
+            })
+        }
+        SlotTarget::PlayerEnder(slot) => {
+            if slot >= crate::world::block_entity::ender_chest::ENDER_CHEST_SLOTS {
+                return None;
+            }
+            let uuid = super::dispatcher::local_player_uuid(app);
+            let state = app.ender_chests.get(uuid);
+            Some(SlotValue {
+                stack: state.map(|s| s.slots[slot]).unwrap_or(crate::inventory::ItemStack::EMPTY),
+                meta: state.and_then(|s| s.metas[slot].clone()),
+            })
+        }
+        SlotTarget::MobEquip { mob, equip } => {
+            let mob = app.mobs.get(mob)?;
+            let item = match equip {
+                EquipSlot::Feet => &mob.equipment.feet,
+                EquipSlot::Legs => &mob.equipment.legs,
+                EquipSlot::Chest => &mob.equipment.chest,
+                EquipSlot::Head => &mob.equipment.head,
+                EquipSlot::MainHand => &mob.equipment.main_hand,
+                EquipSlot::OffHand => &mob.equipment.off_hand,
+            };
+            Some(SlotValue {
+                stack: item.stack,
+                meta: item.meta.clone(),
+            })
+        }
+        SlotTarget::MobHorseSaddle(mob) => {
+            let mob = app.mobs.get(mob)?;
+            let stack = if mob.horse_saddled {
+                let id = crate::minecraft_data::item_id_by_name("saddle").unwrap_or(0) as u16;
+                crate::inventory::ItemStack::new_item(id, 1)
+            } else {
+                crate::inventory::ItemStack::EMPTY
+            };
+            Some(SlotValue { stack, meta: None })
+        }
+        SlotTarget::MobHorseArmor(mob) => {
+            let mob = app.mobs.get(mob)?;
+            let stack = mob
+                .variants
+                .horse_armor
+                .map(horse_armor_stack)
+                .unwrap_or(crate::inventory::ItemStack::EMPTY);
+            Some(SlotValue { stack, meta: None })
+        }
+        SlotTarget::MobHorseStorage { mob, index } => {
+            let mob = app.mobs.get(mob)?;
+            let stack = mob
+                .horse_storage
+                .get(index)
+                .copied()
+                .unwrap_or(crate::inventory::ItemStack::EMPTY);
+            Some(SlotValue { stack, meta: None })
+        }
+    }
+}
+
+fn horse_armor_of_item(stack: crate::inventory::ItemStack) -> Option<crate::render::entity::variants::HorseArmor> {
+    match command_stack_name(stack)?.as_str() {
+        "leather_horse_armor" => Some(crate::render::entity::variants::HorseArmor::Leather),
+        "iron_horse_armor" => Some(crate::render::entity::variants::HorseArmor::Iron),
+        "golden_horse_armor" | "gold_horse_armor" => {
+            Some(crate::render::entity::variants::HorseArmor::Gold)
+        }
+        "diamond_horse_armor" => Some(crate::render::entity::variants::HorseArmor::Diamond),
+        _ => None,
+    }
+}
+
+/// Contrôle `SlotAccess.set` (`createEquipmentSlotAccess`) : les slots
+/// pieds/jambes/torse n'acceptent qu'une pièce d'armure compatible (ou vide).
+fn slot_accepts_item(target: SlotTarget, stack: crate::inventory::ItemStack) -> bool {
+    if stack.is_empty() {
+        return true;
+    }
+    let armor_filter = |armor_index: usize| {
+        armor_index == 3
+            || crate::inventory::armor_slot_index_for(stack) == Some(armor_index)
+    };
+    match target {
+        SlotTarget::PlayerInventory(slot) if (36..40).contains(&slot) => {
+            armor_filter(slot - 36)
+        }
+        SlotTarget::MobEquip { equip, .. } => match equip {
+            EquipSlot::Feet => armor_filter(0),
+            EquipSlot::Legs => armor_filter(1),
+            EquipSlot::Chest => armor_filter(2),
+            EquipSlot::Head => true,
+            EquipSlot::MainHand | EquipSlot::OffHand => true,
+        },
+        SlotTarget::MobHorseSaddle(_) => {
+            command_stack_name(stack).as_deref() == Some("saddle")
+        }
+        SlotTarget::MobHorseArmor(_) => horse_armor_of_item(stack).is_some(),
+        _ => true,
+    }
+}
+
+fn command_slot_set(app: &mut App, target: SlotTarget, value: SlotValue) -> bool {
+    if !slot_accepts_item(target, value.stack) {
+        return false;
+    }
+    match target {
+        SlotTarget::PlayerInventory(slot) => {
+            if slot >= crate::inventory::INVENTORY_TOTAL {
+                return false;
+            }
+            app.inventory.slots[slot] = value.stack;
+            app.inventory.set_meta(slot, value.meta);
+            true
+        }
+        SlotTarget::PlayerEnder(slot) => {
+            if slot >= crate::world::block_entity::ender_chest::ENDER_CHEST_SLOTS {
+                return false;
+            }
+            let uuid = super::dispatcher::local_player_uuid(app);
+            let mut state = app
+                .ender_chests
+                .get(uuid)
+                .cloned()
+                .unwrap_or_default();
+            state.slots[slot] = value.stack;
+            state.metas[slot] = value.meta;
+            state.raw[slot] = None;
+            app.ender_chests.insert(uuid, state);
+            true
+        }
+        SlotTarget::MobEquip { mob, equip } => {
+            let Some(mob) = app.mobs.get_mut(mob) else {
+                return false;
+            };
+            let item = match equip {
+                EquipSlot::Feet => &mut mob.equipment.feet,
+                EquipSlot::Legs => &mut mob.equipment.legs,
+                EquipSlot::Chest => &mut mob.equipment.chest,
+                EquipSlot::Head => &mut mob.equipment.head,
+                EquipSlot::MainHand => &mut mob.equipment.main_hand,
+                EquipSlot::OffHand => &mut mob.equipment.off_hand,
+            };
+            item.stack = value.stack;
+            item.meta = value.meta;
+            item.raw = None;
+            true
+        }
+        SlotTarget::MobHorseSaddle(mob) => {
+            let Some(mob) = app.mobs.get_mut(mob) else {
+                return false;
+            };
+            mob.horse_saddled = !value.stack.is_empty();
+            true
+        }
+        SlotTarget::MobHorseArmor(mob) => {
+            let Some(mob) = app.mobs.get_mut(mob) else {
+                return false;
+            };
+            mob.variants.horse_armor = if value.stack.is_empty() {
+                None
+            } else {
+                horse_armor_of_item(value.stack)
+            };
+            true
+        }
+        SlotTarget::MobHorseStorage { mob, index } => {
+            let Some(mob) = app.mobs.get_mut(mob) else {
+                return false;
+            };
+            if index >= mob.horse_storage.len() {
+                return false;
+            }
+            mob.horse_storage[index] = value.stack;
+            true
+        }
+    }
+}
+
+/// Crée paresseusement le block entity par défaut d'un bloc conteneur du
+/// monde sans état au registre (un `/setblock … chest` sans NBT ne crée pas
+/// de block entity dans ce moteur, cf. `BlockInput.place` ; Vanilla en a
+/// toujours un). Sans effet sur les blocs non conteneurs.
+fn ensure_block_container(app: &App, pos: [i32; 3]) {
+    use crate::world::block_entity::BlockEntity;
+    let key = (pos[0], pos[1], pos[2]);
+    if crate::world::block_entity::get(key).is_some() {
+        return;
+    }
+    let Ok(world) = app.world.lock() else {
+        return;
+    };
+    let block_id = world.get_block_world(pos[0], pos[1], pos[2]);
+    let name = crate::minecraft_data::block_name(block_id);
+    let be = match name {
+        "chest" | "trapped_chest" => Some(BlockEntity::Chest(
+            crate::world::block_entity::ChestState::single(),
+        )),
+        "barrel" => Some(BlockEntity::Barrel(
+            crate::world::block_entity::BarrelState::single(),
+        )),
+        "hopper" => Some(BlockEntity::Hopper(
+            crate::world::block_entity::HopperState::default(),
+        )),
+        "furnace" | "smoker" | "blast_furnace" => {
+            let kind = crate::container::furnace::FurnaceKind::from_name(name)
+                .unwrap_or_default();
+            Some(BlockEntity::Furnace(
+                crate::container::furnace::FurnaceState::new(kind),
+            ))
+        }
+        "dispenser" => Some(BlockEntity::Dispenser(
+            crate::world::block_entity::DispenserState::new(false),
+        )),
+        "dropper" => Some(BlockEntity::Dispenser(
+            crate::world::block_entity::DispenserState::new(true),
+        )),
+        _ => None,
+    };
+    drop(world);
+    if let Some(be) = be {
+        crate::world::block_entity::store(key, be);
+    }
+}
+
+fn block_target_value(
+    app: &App,
+    pos: [i32; 3],
+    slot: i32,
+    value: SlotValue,
+) -> Result<(), CommandSyntaxException> {
+    let key = (pos[0], pos[1], pos[2]);
+    ensure_block_container(app, pos);
+    let Some(be) = crate::world::block_entity::get(key) else {
+        return Err(simple(fmt_msg(
+            "commands.item.target.not_a_container",
+            "Target position %s, %s, %s is not a container",
+            &[pos[0].to_string(), pos[1].to_string(), pos[2].to_string()],
+        )));
+    };
+    let size = be.slots().len();
+    if size == 0 {
+        return Err(simple(fmt_msg(
+            "commands.item.target.not_a_container",
+            "Target position %s, %s, %s is not a container",
+            &[pos[0].to_string(), pos[1].to_string(), pos[2].to_string()],
+        )));
+    }
+    if slot < 0 || slot as usize >= size {
+        return Err(simple(fmt_msg(
+            "commands.item.target.no_such_slot",
+            "The target does not have slot %s",
+            &[slot.to_string()],
+        )));
+    }
+    let slot = slot as usize;
+    // Vérifie la pile avant d'écrire (les conteneurs acceptent tout).
+    let mut be = be;
+    be.slots_mut()[slot] = value.stack;
+    crate::world::block_entity::store(key, be);
+    crate::world::block_entity::clear_item_meta_slot(key, slot);
+    if let Some(meta) = value.meta {
+        let mut metas = crate::container::block_entity_meta_at(key).unwrap_or_default();
+        if metas.len() <= slot {
+            metas.resize(slot + 1, None);
+        }
+        metas[slot] = Some(meta);
+        crate::container::store_block_entity_meta(key, metas);
+    }
+    Ok(())
+}
+
+fn block_source_value(app: &App, pos: [i32; 3], slot: i32) -> Result<SlotValue, CommandSyntaxException> {
+    let key = (pos[0], pos[1], pos[2]);
+    ensure_block_container(app, pos);
+    let Some(be) = crate::world::block_entity::get(key) else {
+        return Err(simple(fmt_msg(
+            "commands.item.source.not_a_container",
+            "Source position %s, %s, %s is not a container",
+            &[pos[0].to_string(), pos[1].to_string(), pos[2].to_string()],
+        )));
+    };
+    let size = be.slots().len();
+    if size == 0 {
+        return Err(simple(fmt_msg(
+            "commands.item.source.not_a_container",
+            "Source position %s, %s, %s is not a container",
+            &[pos[0].to_string(), pos[1].to_string(), pos[2].to_string()],
+        )));
+    }
+    if slot < 0 || slot as usize >= size {
+        return Err(simple(fmt_msg(
+            "commands.item.source.no_such_slot",
+            "The source does not have slot %s",
+            &[slot.to_string()],
+        )));
+    }
+    let slot = slot as usize;
+    Ok(SlotValue {
+        stack: be.slots()[slot],
+        meta: crate::world::block_entity::item_meta_at(key, slot),
+    })
+}
+
+fn loaded_block_pos(
+    app: &App,
+    ctx: &Context,
+    key: &str,
+) -> Result<[i32; 3], CommandSyntaxException> {
+    resolve_data_block_arg(app, ctx, key)
+}
+
+fn entity_slot_value(
+    app: &App,
+    entity: super::dispatcher::CommandEntity,
+    slot: i32,
+) -> Option<SlotValue> {
+    resolve_entity_slot(app, entity, slot).and_then(|target| command_slot_get(app, target))
+}
+
+/// Applique le modificateur `modifier` (data pack `item_modifiers`) si présent
+/// dans le contexte (`replace … from … <modifier>` ou `modify`).
+fn apply_item_modifier_arg(
+    app: &mut App,
+    ctx: &Context,
+    value: &mut SlotValue,
+) -> Result<(), CommandSyntaxException> {
+    let Some(id) = arg_str(ctx, "modifier") else {
+        return Ok(());
+    };
+    apply_item_modifier_by_id(app, &id, value)
+}
+
+fn apply_item_modifier_by_id(
+    app: &mut App,
+    id: &str,
+    value: &mut SlotValue,
+) -> Result<(), CommandSyntaxException> {
+    let normalized = crate::world::data_pack::normalize_function_id(id);
+    let modifier = app
+        .world
+        .lock()
+        .ok()
+        .and_then(|world| world.data_packs.item_modifier(&normalized).cloned())
+        .ok_or_else(|| {
+            simple(fmt_msg(
+                "item_modifier.unknown",
+                "Unknown item modifier: %s",
+                &[normalized.clone()],
+            ))
+        })?;
+    apply_item_modifier_json(app, &modifier, value)
+}
+
+fn number_provider_float(app: &mut App, value: &serde_json::Value) -> Result<f32, CommandSyntaxException> {
+    use serde_json::Value;
+    match value {
+        Value::Number(n) => Ok(n.as_f64().unwrap_or(0.0) as f32),
+        Value::Object(obj) => {
+            let kind = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("minecraft:constant");
+            match kind.strip_prefix("minecraft:").unwrap_or(kind) {
+                "constant" => Ok(obj
+                    .get("value")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32),
+                "uniform" => {
+                    let min = number_provider_float(
+                        app,
+                        obj.get("min").ok_or_else(|| simple("Missing uniform min"))?,
+                    )?;
+                    let max = number_provider_float(
+                        app,
+                        obj.get("max").ok_or_else(|| simple("Missing uniform max"))?,
+                    )?;
+                    let lo = min.round() as i32;
+                    let hi = max.round() as i32;
+                    if hi <= lo {
+                        return Ok(lo as f32);
+                    }
+                    let span = (hi as i64 - lo as i64 + 1).max(1) as u64;
+                    let roll = crate::entity::rand_int(&mut app.rng, span.min(u32::MAX as u64) as u32);
+                    Ok((lo + roll as i32) as f32)
+                }
+                other => Err(simple(format!(
+                    "Unsupported number provider '{}'",
+                    other
+                ))),
+            }
+        }
+        _ => Err(simple("Invalid number provider")),
+    }
+}
+
+fn apply_item_modifier_json(
+    app: &mut App,
+    modifier: &serde_json::Value,
+    value: &mut SlotValue,
+) -> Result<(), CommandSyntaxException> {
+    use serde_json::Value;
+    match modifier {
+        Value::Array(items) => {
+            for item in items {
+                apply_item_modifier_json(app, item, value)?;
+            }
+            Ok(())
+        }
+        Value::Object(obj) => {
+            // Conditions d'un modificateur : non évaluées dans ce contexte
+            // (documenté) — un modificateur conditionnel est un no-op.
+            if obj
+                .get("conditions")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return Ok(());
+            }
+            let function = obj
+                .get("function")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let short = function.strip_prefix("minecraft:").unwrap_or(function);
+            match short {
+                "set_count" => {
+                    let count = number_provider_float(
+                        app,
+                        obj.get("count")
+                            .ok_or_else(|| simple("Missing set_count count"))?,
+                    )?
+                    .round() as i32;
+                    let add = obj.get("add").and_then(Value::as_bool).unwrap_or(false);
+                    let base = if add { i32::from(value.stack.count) } else { 0 };
+                    let max = i32::from(value.stack.max_stack().max(1));
+                    let new_count = (base + count).clamp(0, max);
+                    value.stack.count = new_count as u8;
+                    if new_count == 0 {
+                        value.meta = None;
+                    }
+                }
+                "set_name" => {
+                    if let Some(name) = obj.get("name") {
+                        let text = components::to_plain_text(&components::from_json(name));
+                        if !text.is_empty() {
+                            let mut meta = value.meta.clone().unwrap_or_default();
+                            meta.custom_name = Some(text);
+                            value.meta = Some(meta);
+                        }
+                    }
+                }
+                other => {
+                    return Err(simple(format!(
+                        "Unsupported item modifier function '{}'",
+                        if other.is_empty() { function } else { other }
+                    )))
+                }
+            }
+            Ok(())
+        }
+        _ => Err(simple("Invalid item modifier")),
+    }
+}
+
+fn exec_item_set_block(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let pos = loaded_block_pos(app, ctx, "pos")?;
+    let slot = ctx.int("slot").unwrap_or(0);
+    let value = item_arg_value(ctx)?;
+    let display = command_stack_display_name(&value);
+    block_target_value(app, pos, slot, value)?;
+    success(
+        ctx,
+        fmt_msg(
+            "commands.item.block.set.success",
+            "Replaced a slot at %s, %s, %s with %s",
+            &[
+                pos[0].to_string(),
+                pos[1].to_string(),
+                pos[2].to_string(),
+                display,
+            ],
+        ),
+    );
+    Ok(1)
+}
+
+fn exec_item_set_entity(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_entity(ctx, "targets").unwrap_or_default();
+    let entities = super::dispatcher::resolve_command_entities(app, ctx, &raw)?;
+    if entities.is_empty() {
+        return Err(simple(msg(
+            "argument.entity.notfound.entity",
+            "No entity was found",
+        )));
+    }
+    let slot = ctx.int("slot").unwrap_or(0);
+    let value = item_arg_value(ctx)?;
+    let display = command_stack_display_name(&value);
+    let mut accepted: Vec<super::dispatcher::CommandEntity> = Vec::new();
+    for entity in entities {
+        if let Some(target) = resolve_entity_slot(app, entity, slot) {
+            if command_slot_set(app, target, value.clone()) {
+                accepted.push(entity);
+            }
+        }
+    }
+    if accepted.is_empty() {
+        return Err(simple(fmt_msg(
+            "commands.item.target.no_changed.known_item",
+            "No targets accepted item %s into slot %s",
+            &[display, slot.to_string()],
+        )));
+    }
+    if accepted.len() == 1 {
+        let name = super::dispatcher::command_entity_display_name(app, &accepted[0]);
+        success(
+            ctx,
+            fmt_msg(
+                "commands.item.entity.set.success.single",
+                "Replaced a slot on %s with %s",
+                &[name, display],
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.item.entity.set.success.multiple",
+                "Replaced a slot on %s entities with %s",
+                &[accepted.len().to_string(), display],
+            ),
+        );
+    }
+    Ok(accepted.len() as i32)
+}
+
+fn item_source_block(app: &App, ctx: &Context) -> Result<SlotValue, CommandSyntaxException> {
+    let pos = loaded_block_pos(app, ctx, "source")?;
+    let slot = ctx.int("sourceSlot").unwrap_or(0);
+    block_source_value(app, pos, slot)
+}
+
+fn item_source_entity(app: &App, ctx: &Context) -> Result<SlotValue, CommandSyntaxException> {
+    let raw = arg_entity(ctx, "source").unwrap_or_default();
+    let entity = super::dispatcher::resolve_command_entity(app, ctx, &raw)?;
+    let slot = ctx.int("sourceSlot").unwrap_or(0);
+    entity_slot_value(app, entity, slot).ok_or_else(|| {
+        simple(fmt_msg(
+            "commands.item.source.no_such_slot",
+            "The source does not have slot %s",
+            &[slot.to_string()],
+        ))
+    })
+}
+
+fn item_set_block_from_value(
+    app: &mut App,
+    ctx: &mut Context,
+    mut value: SlotValue,
+) -> Result<i32, CommandSyntaxException> {
+    let pos = loaded_block_pos(app, ctx, "pos")?;
+    let slot = ctx.int("slot").unwrap_or(0);
+    apply_item_modifier_arg(app, ctx, &mut value)?;
+    let display = command_stack_display_name(&value);
+    block_target_value(app, pos, slot, value)?;
+    success(
+        ctx,
+        fmt_msg(
+            "commands.item.block.set.success",
+            "Replaced a slot at %s, %s, %s with %s",
+            &[
+                pos[0].to_string(),
+                pos[1].to_string(),
+                pos[2].to_string(),
+                display,
+            ],
+        ),
+    );
+    Ok(1)
+}
+
+fn item_set_entity_from_value(
+    app: &mut App,
+    ctx: &mut Context,
+    mut value: SlotValue,
+) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_entity(ctx, "targets").unwrap_or_default();
+    let entities = super::dispatcher::resolve_command_entities(app, ctx, &raw)?;
+    if entities.is_empty() {
+        return Err(simple(msg(
+            "argument.entity.notfound.entity",
+            "No entity was found",
+        )));
+    }
+    let slot = ctx.int("slot").unwrap_or(0);
+    // `applyModifier` est appliqué avant la copie dans chaque cible.
+    apply_item_modifier_arg(app, ctx, &mut value)?;
+    let display = command_stack_display_name(&value);
+    let mut accepted: Vec<super::dispatcher::CommandEntity> = Vec::new();
+    for entity in entities {
+        if let Some(target) = resolve_entity_slot(app, entity, slot) {
+            if command_slot_set(app, target, value.clone()) {
+                accepted.push(entity);
+            }
+        }
+    }
+    if accepted.is_empty() {
+        return Err(simple(fmt_msg(
+            "commands.item.target.no_changed.known_item",
+            "No targets accepted item %s into slot %s",
+            &[display, slot.to_string()],
+        )));
+    }
+    if accepted.len() == 1 {
+        let name = super::dispatcher::command_entity_display_name(app, &accepted[0]);
+        success(
+            ctx,
+            fmt_msg(
+                "commands.item.entity.set.success.single",
+                "Replaced a slot on %s with %s",
+                &[name, display],
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.item.entity.set.success.multiple",
+                "Replaced a slot on %s entities with %s",
+                &[accepted.len().to_string(), display],
+            ),
+        );
+    }
+    Ok(accepted.len() as i32)
+}
+
+fn exec_item_from_block_to_block(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let value = item_source_block(app, ctx)?;
+    item_set_block_from_value(app, ctx, value)
+}
+
+fn exec_item_from_entity_to_block(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let value = item_source_entity(app, ctx)?;
+    item_set_block_from_value(app, ctx, value)
+}
+
+fn exec_item_from_block_to_entity(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let value = item_source_block(app, ctx)?;
+    item_set_entity_from_value(app, ctx, value)
+}
+
+fn exec_item_from_entity_to_entity(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let value = item_source_entity(app, ctx)?;
+    item_set_entity_from_value(app, ctx, value)
+}
+
+fn exec_item_modify_block(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let pos = loaded_block_pos(app, ctx, "pos")?;
+    let slot = ctx.int("slot").unwrap_or(0);
+    // `ResourceLocationArgument.getItemModifier` est résolu avant l'accès au
+    // conteneur (ordre d'évaluation des arguments Java).
+    let id = arg_str(ctx, "modifier").unwrap_or_default();
+    let normalized = crate::world::data_pack::normalize_function_id(&id);
+    if app
+        .world
+        .lock()
+        .ok()
+        .and_then(|world| world.data_packs.item_modifier(&normalized).cloned())
+        .is_none()
+    {
+        return Err(simple(fmt_msg(
+            "item_modifier.unknown",
+            "Unknown item modifier: %s",
+            &[normalized],
+        )));
+    }
+    let key = (pos[0], pos[1], pos[2]);
+    ensure_block_container(app, pos);
+    let Some(be) = crate::world::block_entity::get(key) else {
+        return Err(simple(fmt_msg(
+            "commands.item.target.not_a_container",
+            "Target position %s, %s, %s is not a container",
+            &[pos[0].to_string(), pos[1].to_string(), pos[2].to_string()],
+        )));
+    };
+    if be.slots().is_empty() {
+        return Err(simple(fmt_msg(
+            "commands.item.target.not_a_container",
+            "Target position %s, %s, %s is not a container",
+            &[pos[0].to_string(), pos[1].to_string(), pos[2].to_string()],
+        )));
+    }
+    if slot < 0 || slot as usize >= be.slots().len() {
+        return Err(simple(fmt_msg(
+            "commands.item.target.no_such_slot",
+            "The target does not have slot %s",
+            &[slot.to_string()],
+        )));
+    }
+    let mut value = SlotValue {
+        stack: be.slots()[slot as usize],
+        meta: crate::world::block_entity::item_meta_at(key, slot as usize),
+    };
+    apply_item_modifier_by_id(app, &id, &mut value)?;
+    let display = command_stack_display_name(&value);
+    block_target_value(app, pos, slot, value)?;
+    success(
+        ctx,
+        fmt_msg(
+            "commands.item.block.set.success",
+            "Replaced a slot at %s, %s, %s with %s",
+            &[
+                pos[0].to_string(),
+                pos[1].to_string(),
+                pos[2].to_string(),
+                display,
+            ],
+        ),
+    );
+    Ok(1)
+}
+
+fn exec_item_modify_entity(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_entity(ctx, "targets").unwrap_or_default();
+    let entities = super::dispatcher::resolve_command_entities(app, ctx, &raw)?;
+    if entities.is_empty() {
+        return Err(simple(msg(
+            "argument.entity.notfound.entity",
+            "No entity was found",
+        )));
+    }
+    let slot = ctx.int("slot").unwrap_or(0);
+    let id = arg_str(ctx, "modifier").unwrap_or_default();
+    // Valide le modificateur même si les cibles n'ont pas de slot.
+    let normalized = crate::world::data_pack::normalize_function_id(&id);
+    if app
+        .world
+        .lock()
+        .ok()
+        .and_then(|world| world.data_packs.item_modifier(&normalized).cloned())
+        .is_none()
+    {
+        return Err(simple(fmt_msg(
+            "item_modifier.unknown",
+            "Unknown item modifier: %s",
+            &[normalized],
+        )));
+    }
+    let mut accepted: Vec<(super::dispatcher::CommandEntity, SlotValue)> = Vec::new();
+    for entity in entities {
+        let Some(target) = resolve_entity_slot(app, entity, slot) else {
+            continue;
+        };
+        let Some(mut value) = command_slot_get(app, target) else {
+            continue;
+        };
+        apply_item_modifier_by_id(app, &id, &mut value)?;
+        if command_slot_set(app, target, value.clone()) {
+            accepted.push((entity, value));
+        }
+    }
+    if accepted.is_empty() {
+        return Err(simple(fmt_msg(
+            "commands.item.target.no_changes",
+            "No targets accepted item into slot %s",
+            &[slot.to_string()],
+        )));
+    }
+    if accepted.len() == 1 {
+        let (entity, value) = &accepted[0];
+        let name = super::dispatcher::command_entity_display_name(app, entity);
+        let display = command_stack_display_name(value);
+        success(
+            ctx,
+            fmt_msg(
+                "commands.item.entity.set.success.single",
+                "Replaced a slot on %s with %s",
+                &[name, display],
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.item.entity.set.success.multiple",
+                "Replaced a slot on %s entities with %s",
+                &[accepted.len().to_string(), super::dispatcher::command_entity_display_name(app, &accepted[0].0)],
+            ),
+        );
+    }
+    Ok(accepted.len() as i32)
+}
+
+
+// ─────────────────────────── /damage (DamageCommand) ───────────────────────
+
+fn damage_type_short(id: &str) -> &str {
+    id.strip_prefix("minecraft:").unwrap_or(id)
+}
+
+fn damage_type_is_fire(short: &str) -> bool {
+    matches!(
+        short,
+        "in_fire" | "on_fire" | "lava" | "hot_floor" | "unattributed_fireball" | "fireball"
+    )
+}
+
+fn damage_type_bypasses_armor(short: &str) -> bool {
+    matches!(
+        short,
+        "on_fire"
+            | "in_wall"
+            | "cramming"
+            | "drown"
+            | "fly_into_wall"
+            | "generic"
+            | "wither"
+            | "dragon_breath"
+            | "starve"
+            | "fall"
+            | "freeze"
+            | "stalagmite"
+            | "magic"
+            | "indirect_magic"
+            | "out_of_world"
+            | "generic_kill"
+            | "sonic_boom"
+            | "outside_border"
+    )
+}
+
+fn damage_type_bypasses_invulnerability(short: &str) -> bool {
+    matches!(short, "out_of_world" | "generic_kill")
+}
+
+fn damage_type_bypasses_shield(short: &str) -> bool {
+    damage_type_bypasses_armor(short) || matches!(short, "falling_anvil" | "falling_stalactite")
+}
+
+fn damage_type_damages_helmet(short: &str) -> bool {
+    matches!(
+        short,
+        "falling_anvil" | "falling_block" | "falling_stalactite"
+    )
+}
+
+fn damage_type_exhaustion(short: &str) -> f32 {
+    if damage_type_is_fire(short) {
+        return 0.1;
+    }
+    match short {
+        "lightning_bolt" | "cactus" | "dry_out" | "sweet_berry_bush" | "sting"
+        | "mob_attack" | "mob_attack_no_aggro" | "player_attack" | "arrow" | "trident"
+        | "mob_projectile" | "fireworks" | "fireball" | "unattributed_fireball"
+        | "wither_skull" | "thrown" | "thorns" | "explosion" | "player_explosion"
+        | "bad_respawn_point" => 0.1,
+        _ => 0.0,
+    }
+}
+
+fn damage_type_family(short: &str) -> crate::entity::enchant_effects::DamageType {
+    use crate::entity::enchant_effects::DamageType;
+    if damage_type_is_fire(short) {
+        DamageType::Fire
+    } else if matches!(short, "fall" | "stalagmite") {
+        DamageType::Fall
+    } else if matches!(
+        short,
+        "fireworks" | "explosion" | "player_explosion" | "bad_respawn_point"
+    ) {
+        DamageType::Explosion
+    } else if matches!(
+        short,
+        "arrow" | "trident" | "mob_projectile" | "wither_skull" | "thrown"
+    ) {
+        DamageType::Projectile
+    } else if short == "freeze" {
+        DamageType::Freeze
+    } else {
+        DamageType::Generic
+    }
+}
+
+fn exec_damage(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let target_raw = arg_entity(ctx, "target").unwrap_or_default();
+    let target = super::dispatcher::resolve_command_entity(app, ctx, &target_raw)?;
+    let amount = ctx.double("amount").unwrap_or(0.0) as f32;
+    let type_id = arg_str(ctx, "damageType")
+        .unwrap_or_else(|| "minecraft:generic".to_string());
+    let short = damage_type_short(&type_id).to_string();
+    // Position / entités de la source (`at <location>` / `by <entity>`).
+    let mut source_pos: Option<[f32; 3]> = None;
+    let mut attacker: Option<super::dispatcher::CommandEntity> = None;
+    if let Some(coords) = ctx.pos("location") {
+        let (origin, yaw, pitch) = player_pose(app, ctx)?;
+        let p = coords.resolve(origin, yaw, pitch);
+        source_pos = Some([p[0] as f32, p[1] as f32, p[2] as f32]);
+    }
+    if let Some(raw) = arg_entity(ctx, "entity") {
+        let entity = super::dispatcher::resolve_command_entity(app, ctx, &raw)?;
+        if let Some(pos) = super::dispatcher::command_entity_position(app, &entity) {
+            source_pos = Some([pos[0] as f32, pos[1] as f32, pos[2] as f32]);
+        }
+        attacker = Some(entity);
+    }
+    // `from <cause>` : entité causale ; le modèle de dégâts ne distingue pas
+    // `direct`/`causing` — on valide la cause comme Vanilla.
+    if let Some(raw) = arg_entity(ctx, "cause") {
+        let _ = super::dispatcher::resolve_command_entity(app, ctx, &raw)?;
+    }
+    let bypass_invulnerability = damage_type_bypasses_invulnerability(&short);
+    let bypass_armor = damage_type_bypasses_armor(&short);
+    let bypass_shield = damage_type_bypasses_shield(&short);
+    let applied = match target {
+        super::dispatcher::CommandEntity::Player => {
+            let enabled = match short.as_str() {
+                "drown" => app.game_rules.get("drowningDamage") != 0,
+                "fall" | "stalagmite" => app.game_rules.get("fallDamage") != 0,
+                "freeze" => app.game_rules.get("freezeDamage") != 0,
+                s if damage_type_is_fire(s) => app.game_rules.get("fireDamage") != 0,
+                _ => true,
+            };
+            if !enabled || amount <= 0.0 {
+                false
+            } else if let Some(src) = source_pos.filter(|_| !bypass_shield) {
+                // `LivingEntity.hurt` : bouclier bloquant → `Player.hurt` voit
+                // un montant nul et retourne faux (`commands.damage.invulnerable`).
+                if app.try_block_damage(amount, src, bypass_shield, false) {
+                    false
+                } else {
+                    app.sync_armor_context();
+                    let applied = app.apply_environment_damage_with_helmet(
+                        amount,
+                        damage_type_exhaustion(&short),
+                        true,
+                        bypass_armor,
+                        bypass_invulnerability,
+                        damage_type_family(&short),
+                        damage_type_damages_helmet(&short),
+                    );
+                    if applied && app.player_health.is_dead()
+                        && !app.check_totem_death_protection()
+                    {
+                        let was_dead = app.dead;
+                        app.check_player_death();
+                        if !was_dead && app.dead {
+                            app.announce_player_death();
+                        }
+                    }
+                    applied
+                }
+            } else {
+                app.sync_armor_context();
+                let applied = app.apply_environment_damage_with_helmet(
+                    amount,
+                    damage_type_exhaustion(&short),
+                    true,
+                    bypass_armor,
+                    bypass_invulnerability,
+                    damage_type_family(&short),
+                    damage_type_damages_helmet(&short),
+                );
+                if applied && app.player_health.is_dead()
+                    && !app.check_totem_death_protection()
+                {
+                    let was_dead = app.dead;
+                    app.check_player_death();
+                    if !was_dead && app.dead {
+                        app.announce_player_death();
+                    }
+                }
+                applied
+            }
+        }
+        super::dispatcher::CommandEntity::Mob(index) => {
+            if index >= app.mobs.len() {
+                false
+            } else {
+                match attacker {
+                    Some(super::dispatcher::CommandEntity::Player) => {
+                        app.mobs[index].hurt_from_player(amount)
+                    }
+                    Some(super::dispatcher::CommandEntity::Mob(attacker_index))
+                        if attacker_index != index =>
+                    {
+                        let kind = app.mobs[attacker_index].kind;
+                        app.mobs[index].hurt_from_mob(amount, kind)
+                    }
+                    _ => {
+                        if matches!(
+                            short.as_str(),
+                            "arrow" | "trident" | "mob_projectile" | "thrown" | "wither_skull"
+                        ) {
+                            app.mobs[index].hurt_from_projectile(amount)
+                        } else if matches!(short.as_str(), "in_fire" | "on_fire" | "lava" | "hot_floor") {
+                            app.mobs[index].hurt_kind(amount, crate::entity::mob::DamageKind::Generic)
+                        } else if matches!(short.as_str(), "drown" | "freeze") {
+                            app.mobs[index].hurt_kind(amount, crate::entity::mob::DamageKind::Water)
+                        } else {
+                            app.mobs[index].hurt(amount)
+                        }
+                    }
+                }
+            }
+        }
+        super::dispatcher::CommandEntity::Boat(_)
+        | super::dispatcher::CommandEntity::Minecart(_) => false,
+    };
+    if !applied {
+        return Err(simple(msg(
+            "commands.damage.invulnerable",
+            "Target is invulnerable to the given damage type",
+        )));
+    }
+    // Son de blessure Vanilla (`LivingEntity.playHurtSound`).
+    let sound_event = match target {
+        super::dispatcher::CommandEntity::Player => {
+            Some(crate::audio::SoundEvent::PlayerHurt)
+        }
+        super::dispatcher::CommandEntity::Mob(_) => Some(crate::audio::SoundEvent::MobHurt),
+        _ => None,
+    };
+    let sound_pos = super::dispatcher::command_entity_position(app, &target)
+        .map(|p| [p[0] as f32, p[1] as f32 + 1.0, p[2] as f32]);
+    if let (Some(audio), Some(event), Some(pos)) =
+        (&mut app.audio, sound_event, sound_pos)
+    {
+        audio.play_at(event, pos);
+    }
+    let display = super::dispatcher::command_entity_display_name(app, &target);
+    let amount_text = java_float_text(format!("{:?}", amount));
+    success(
+        ctx,
+        fmt_msg(
+            "commands.damage.success",
+            "Applied %s damage to %s",
+            &[amount_text, display],
+        ),
+    );
+    Ok(1)
+}
+
+
+// ─────────────────────────── /ride (RideCommand) ───────────────────────────
+
+fn vehicle_ref_entity(vehicle: crate::world::vehicle::VehicleRef) -> super::dispatcher::CommandEntity {
+    use super::dispatcher::CommandEntity;
+    match vehicle {
+        crate::world::vehicle::VehicleRef::Boat(i) => CommandEntity::Boat(i),
+        crate::world::vehicle::VehicleRef::Minecart(i) => CommandEntity::Minecart(i),
+        crate::world::vehicle::VehicleRef::Horse(i) => CommandEntity::Mob(i),
+    }
+}
+
+fn mob_passenger_id(index: usize) -> crate::world::vehicle::PassengerId {
+    // `0` est réservé au joueur local dans `Boat`/`Minecart::passengers` ;
+    // les mobs utilisent `index + 1`.
+    index as crate::world::vehicle::PassengerId + 1
+}
+
+/// `Entity.getVehicle()` dans le modèle moteur (véhicule du joueur, `ai.riding`
+/// des mobs, ou siège de bateau/wagonnet).
+fn ride_vehicle_of(
+    app: &App,
+    entity: super::dispatcher::CommandEntity,
+) -> Option<super::dispatcher::CommandEntity> {
+    use super::dispatcher::CommandEntity;
+    match entity {
+        CommandEntity::Player => app
+            .player
+            .as_ref()
+            .and_then(|p| p.riding)
+            .map(vehicle_ref_entity),
+        CommandEntity::Mob(index) => {
+            let mob = app.mobs.get(index)?;
+            if let Some(vehicle) = mob.ai.riding {
+                return Some(CommandEntity::Mob(vehicle));
+            }
+            let passenger = mob_passenger_id(index);
+            if let Some(i) = app
+                .worlds
+                .boats
+                .iter()
+                .position(|boat| boat.passengers.iter().any(|p| *p == Some(passenger)))
+            {
+                return Some(CommandEntity::Boat(i));
+            }
+            if let Some(i) = app
+                .worlds
+                .minecarts
+                .iter()
+                .position(|cart| cart.passengers.iter().any(|p| *p == Some(passenger)))
+            {
+                return Some(CommandEntity::Minecart(i));
+            }
+            None
+        }
+        CommandEntity::Boat(_) | CommandEntity::Minecart(_) => None,
+    }
+}
+
+/// `Entity.startRiding(vehicle, true)` (force) dans le modèle moteur. Faux si
+/// la monture n'est pas représentable (joueur sur mob non équin, entité sur
+/// bateau/wagonnet complet, etc.).
+fn ride_force_mount(
+    app: &mut App,
+    target: super::dispatcher::CommandEntity,
+    vehicle: super::dispatcher::CommandEntity,
+) -> bool {
+    use super::dispatcher::CommandEntity;
+    match (target, vehicle) {
+        (CommandEntity::Player, CommandEntity::Boat(i)) => {
+            let Some(boat) = app.worlds.boats.get_mut(i) else {
+                return false;
+            };
+            if !boat.add_passenger(0) {
+                return false;
+            }
+            if let Some(player) = &mut app.player {
+                player.riding = Some(crate::world::vehicle::VehicleRef::Boat(i));
+            }
+            true
+        }
+        (CommandEntity::Player, CommandEntity::Minecart(i)) => {
+            let Some(cart) = app.worlds.minecarts.get_mut(i) else {
+                return false;
+            };
+            if !cart.add_passenger(0) {
+                return false;
+            }
+            if let Some(player) = &mut app.player {
+                player.riding = Some(crate::world::vehicle::VehicleRef::Minecart(i));
+            }
+            true
+        }
+        (CommandEntity::Player, CommandEntity::Mob(i)) => {
+            let Some(mob) = app.mobs.get(i) else {
+                return false;
+            };
+            // Seuls les chevaux (et équidés) ont une représentation montée
+            // dans `PlayerPhysics::riding` (`VehicleRef::Horse`).
+            if !crate::entity::mob::is_horse_like(mob.kind) || mob.is_dead() {
+                return false;
+            }
+            if let Some(player) = &mut app.player {
+                player.riding = Some(crate::world::vehicle::VehicleRef::Horse(i));
+            }
+            true
+        }
+        (CommandEntity::Mob(rider), CommandEntity::Mob(mounted)) => {
+            if rider == mounted
+                || rider >= app.mobs.len()
+                || mounted >= app.mobs.len()
+                || app.mobs[rider].is_dead()
+                || app.mobs[mounted].is_dead()
+            {
+                return false;
+            }
+            let rider_kind = app.mobs[rider].kind;
+            let position = {
+                let vehicle_mob = &app.mobs[mounted];
+                let rider_mob = &app.mobs[rider];
+                Mob::riding_position_on(vehicle_mob.position, vehicle_mob, rider_mob)
+            };
+            let is_ravager = app.mobs[mounted].kind == MobKind::Ravager;
+            {
+                let rider_mob = &mut app.mobs[rider];
+                if rider_mob.leash.is_some() {
+                    // `Mob.startRiding` : `dropLeash(true, true)`.
+                    rider_mob.drop_leash(true);
+                }
+                rider_mob.ai.riding = Some(mounted);
+                rider_mob.position = position;
+                rider_mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+            }
+            if is_ravager {
+                if let Some(ravager) = app.mobs.get_mut(mounted) {
+                    ravager.ai.ravager_rider = Some(rider);
+                    ravager.ai.ravager_rider_is_raider =
+                        crate::entity::mob::is_raider_kind(rider_kind);
+                }
+            }
+            true
+        }
+        (CommandEntity::Mob(rider), CommandEntity::Boat(i)) => {
+            let passenger = mob_passenger_id(rider);
+            app.worlds
+                .boats
+                .get_mut(i)
+                .map(|boat| boat.add_passenger(passenger))
+                .unwrap_or(false)
+        }
+        (CommandEntity::Mob(rider), CommandEntity::Minecart(i)) => {
+            let passenger = mob_passenger_id(rider);
+            app.worlds
+                .minecarts
+                .get_mut(i)
+                .map(|cart| cart.add_passenger(passenger))
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+/// `Entity.stopRiding()` : renvoie le véhicule quitté (s'il existait).
+fn ride_stop_riding(
+    app: &mut App,
+    target: super::dispatcher::CommandEntity,
+) -> Option<super::dispatcher::CommandEntity> {
+    use super::dispatcher::CommandEntity;
+    match target {
+        CommandEntity::Player => {
+            let previous = app
+                .player
+                .as_ref()
+                .and_then(|p| p.riding)
+                .map(vehicle_ref_entity)?;
+            if app.dismount_vehicle() {
+                Some(previous)
+            } else {
+                None
+            }
+        }
+        CommandEntity::Mob(index) => {
+            let previous = ride_vehicle_of(app, target)?;
+            if app
+                .mobs
+                .get(index)
+                .is_some_and(|mob| mob.ai.riding.is_some())
+            {
+                app.mobs.get_mut(index)?.stop_riding();
+                return Some(previous);
+            }
+            let passenger = mob_passenger_id(index);
+            match previous {
+                CommandEntity::Boat(i) => {
+                    app.worlds.boats.get_mut(i)?.eject_passenger(passenger);
+                    Some(previous)
+                }
+                CommandEntity::Minecart(i) => {
+                    app.worlds.minecarts.get_mut(i)?.eject_passenger(passenger);
+                    Some(previous)
+                }
+                _ => Some(previous),
+            }
+        }
+        CommandEntity::Boat(_) | CommandEntity::Minecart(_) => None,
+    }
+}
+
+fn exec_ride_mount(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    use super::dispatcher::CommandEntity;
+    let target_raw = arg_entity(ctx, "target").unwrap_or_default();
+    let vehicle_raw = arg_entity(ctx, "vehicle").unwrap_or_default();
+    let target = super::dispatcher::resolve_command_entity(app, ctx, &target_raw)?;
+    let vehicle = super::dispatcher::resolve_command_entity(app, ctx, &vehicle_raw)?;
+    if let Some(current) = ride_vehicle_of(app, target) {
+        return Err(simple(fmt_msg(
+            "commands.ride.already_riding",
+            "%s is already riding %s",
+            &[
+                super::dispatcher::command_entity_display_name(app, &target),
+                super::dispatcher::command_entity_display_name(app, &current),
+            ],
+        )));
+    }
+    if matches!(vehicle, CommandEntity::Player) {
+        return Err(simple(msg(
+            "commands.ride.mount.failure.cant_ride_players",
+            "Players can't be ridden",
+        )));
+    }
+    // Cycle : la cible ne peut pas monter une entité qui est déjà sa passagère
+    // (directe ou indirecte).
+    let mut cursor = Some(vehicle);
+    let mut guard = 0usize;
+    while let Some(entity) = cursor {
+        if entity == target {
+            return Err(simple(msg(
+                "commands.ride.mount.failure.loop",
+                "Can't mount entity on itself or any of its passengers",
+            )));
+        }
+        cursor = ride_vehicle_of(app, entity);
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+    }
+    // `target.level() != vehicle.level()` : le moteur ne charge qu'un niveau à
+    // la fois (toutes les entités adressables sont dans le même niveau).
+    if !ride_force_mount(app, target, vehicle) {
+        return Err(simple(fmt_msg(
+            "commands.ride.mount.failure.generic",
+            "%s couldn't start riding %s",
+            &[
+                super::dispatcher::command_entity_display_name(app, &target),
+                super::dispatcher::command_entity_display_name(app, &vehicle),
+            ],
+        )));
+    }
+    success(
+        ctx,
+        fmt_msg(
+            "commands.ride.mount.success",
+            "%s started riding %s",
+            &[
+                super::dispatcher::command_entity_display_name(app, &target),
+                super::dispatcher::command_entity_display_name(app, &vehicle),
+            ],
+        ),
+    );
+    Ok(1)
+}
+
+fn exec_ride_dismount(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let target_raw = arg_entity(ctx, "target").unwrap_or_default();
+    let target = super::dispatcher::resolve_command_entity(app, ctx, &target_raw)?;
+    let Some(previous) = ride_stop_riding(app, target) else {
+        return Err(simple(fmt_msg(
+            "commands.ride.not_riding",
+            "%s is not riding any vehicle",
+            &[super::dispatcher::command_entity_display_name(app, &target)],
+        )));
+    };
+    success(
+        ctx,
+        fmt_msg(
+            "commands.ride.dismount.success",
+            "%s stopped riding %s",
+            &[
+                super::dispatcher::command_entity_display_name(app, &target),
+                super::dispatcher::command_entity_display_name(app, &previous),
+            ],
         ),
     );
     Ok(1)
@@ -15335,4 +17697,693 @@ mod tests {
             "Custom bossbar [Boss] has a value of 0"
         );
     }
+    // ─────────────────── Commandes Vanilla 2e passe ────────────────────────
+
+    #[test]
+    fn tellraw_rendu_couleurs_styles_et_cibles() {
+        let mut app = test_app();
+        let lines = run_command(&mut app, r#"/tellraw @s {"text":"Hello","color":"red"}"#);
+        assert_eq!(plain(&lines[0]), "Hello");
+        assert_eq!(lines[0].color, Some(components::RED));
+        assert!(lines[0].text.contains("\u{00A7}cHello"), "{}", lines[0].text);
+
+        // Styles et héritage `extra`.
+        let lines = run_command(
+            &mut app,
+            r#"/tellraw @s {"text":"A","bold":true,"extra":[{"text":"B","color":"green"}]}"#,
+        );
+        assert_eq!(plain(&lines[0]), "AB");
+        assert!(lines[0].text.contains("\u{00A7}lA"), "{}", lines[0].text);
+        assert!(lines[0].text.contains("\u{00A7}a"), "{}", lines[0].text);
+        assert!(lines[0].text.ends_with('B'), "{}", lines[0].text);
+
+        // `translate` + `with`.
+        let lines = run_command(
+            &mut app,
+            r#"/tellraw @a {"translate":"commands.seed.success","with":["12345"]}"#,
+        );
+        assert_eq!(plain(&lines[0]), "Seed: 12345");
+
+        // `selector` (vert), `score`, `nbt`.
+        let lines = run_command(&mut app, r#"/tellraw @p {"selector":"@s"}"#);
+        assert_eq!(plain(&lines[0]), "Player");
+        assert!(lines[0].text.contains('\u{00A7}'), "{}", lines[0].text);
+
+        run_command(&mut app, "/scoreboard objectives add points dummy");
+        run_command(&mut app, "/scoreboard players set @s points 7");
+        let lines = run_command(
+            &mut app,
+            r#"/tellraw @s {"score":{"name":"@s","objective":"points"}}"#,
+        );
+        assert_eq!(plain(&lines[0]), "7");
+        let lines = run_command(
+            &mut app,
+            r#"/tellraw @s {"score":{"name":"*","objective":"absent"}}"#,
+        );
+        assert_eq!(plain(&lines[0]), "");
+
+        let lines = run_command(
+            &mut app,
+            r#"/tellraw @s {"nbt":"Health","entity":"@s"}"#,
+        );
+        assert_eq!(plain(&lines[0]), "20.0f");
+
+        // Cibles / erreurs Vanilla.
+        let lines = run_command(&mut app, r#"/tellraw @r {"text":"x"}"#);
+        assert_eq!(plain(&lines[0]), "x");
+        let lines = run_command(&mut app, r#"/tellraw NoSuch {"text":"x"}"#);
+        assert_eq!(plain(&lines[0]), "No player was found");
+        let lines = run_command(&mut app, r#"/tellraw @e {"text":"x"}"#);
+        assert_eq!(
+            plain(&lines[0]),
+            "Only players may be affected by this command, but the provided selector includes entities"
+        );
+        let lines = run_command(&mut app, "/tellraw @s notjson");
+        assert!(plain(&lines[0]).contains("Invalid chat component:"));
+    }
+
+    #[test]
+    fn item_replace_entity_block_slots_et_messages() {
+        let mut app = test_app();
+        let lines = run_command(
+            &mut app,
+            "/item replace entity @s weapon.mainhand with diamond_sword",
+        );
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Diamond Sword");
+        let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+        assert_eq!(app.inventory.selected_stack().id, sword);
+        assert!(app.inventory.selected_stack().item);
+
+        // Slots nommés Vanilla : hotbar.0 = 0, inventory.0 = 9, armor.head = 39,
+        // weapon.offhand = 40, enderchest.0.
+        let lines = run_command(&mut app, "/item replace entity @s hotbar.0 with stone 5");
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Stone");
+        assert_eq!(app.inventory.slots[0].id, BLOCK_STONE);
+        assert_eq!(app.inventory.slots[0].count, 5);
+        let lines = run_command(&mut app, "/item replace entity @s inventory.0 with dirt 3");
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Dirt");
+        assert_eq!(app.inventory.slots[9].count, 3);
+        let lines = run_command(
+            &mut app,
+            "/item replace entity @s armor.head with diamond_helmet",
+        );
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Diamond Helmet");
+        assert_eq!(
+            app.inventory.slots[crate::inventory::Inventory::armor_slot(3)].id,
+            crate::minecraft_data::item_id_by_name("diamond_helmet").unwrap() as u16
+        );
+        let lines = run_command(&mut app, "/item replace entity @s weapon.offhand with stick");
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Stick");
+        assert_eq!(app.inventory.slots[crate::inventory::OFFHAND_SLOT].id, crate::minecraft_data::item_id_by_name("stick").unwrap() as u16);
+        let lines = run_command(&mut app, "/item replace entity @s enderchest.0 with stone 2");
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Stone");
+        let ender = app
+            .ender_chests
+            .get(crate::world::block_entity::ender_chest::LOCAL_PLAYER_UUID)
+            .expect("coffre de l'Ender");
+        assert_eq!(ender.slots[0].id, BLOCK_STONE);
+        assert_eq!(ender.slots[0].count, 2);
+
+        // Échecs : slot inapplicable, armure incompatible, overstack, item inconnu.
+        let lines = run_command(&mut app, "/item replace entity @s container.50 with stone");
+        assert_eq!(
+            plain(&lines[0]),
+            "No targets accepted item Stone into slot 50"
+        );
+        let lines = run_command(&mut app, "/item replace entity @s armor.chest with stone");
+        assert_eq!(
+            plain(&lines[0]),
+            "No targets accepted item Stone into slot 102"
+        );
+        let lines = run_command(
+            &mut app,
+            "/item replace entity @s inventory.0 with diamond_sword 2",
+        );
+        assert_eq!(
+            plain(&lines[0]),
+            "minecraft:diamond_sword can only stack up to 1"
+        );
+        let lines = run_command(&mut app, "/item replace entity @s inventory.0 with blob");
+        assert!(plain(&lines[0]).contains("Unknown item 'blob'"));
+
+        // Bloc : coffre, slots `container.N` et erreurs.
+        {
+            let _guard = crate::world::block_entity::test_lock();
+            crate::world::block_entity::clear_registry();
+            run_command(&mut app, "/setblock 4 150 4 chest{}");
+            let lines = run_command(
+                &mut app,
+                "/item replace block 4 150 4 container.0 with stone 3",
+            );
+            assert_eq!(
+                plain(&lines[0]),
+                "Replaced a slot at 4, 150, 4 with Stone",
+                "{}",
+                plain(&lines[0])
+            );
+            let be = crate::world::block_entity::get((4, 150, 4)).unwrap();
+            assert_eq!(be.slots()[0].id, BLOCK_STONE);
+            assert_eq!(be.slots()[0].count, 3);
+            let lines = run_command(
+                &mut app,
+                "/item replace block 4 150 4 container.30 with stone",
+            );
+            assert_eq!(
+                plain(&lines[0]),
+                "The target does not have slot 30"
+            );
+            run_command(&mut app, "/setblock 5 150 4 stone");
+            let lines = run_command(
+                &mut app,
+                "/item replace block 5 150 4 container.0 with stone",
+            );
+            assert_eq!(
+                plain(&lines[0]),
+                "Target position 5, 150, 4 is not a container"
+            );
+            // Coffre posé sans NBT (pas de block entity au registre) : état
+            // conteneur par défaut créé paresseusement par `/item`.
+            run_command(&mut app, "/setblock 6 150 4 chest");
+            let lines = run_command(
+                &mut app,
+                "/item replace block 6 150 4 container.0 with dirt 2",
+            );
+            assert_eq!(plain(&lines[0]), "Replaced a slot at 6, 150, 4 with Dirt");
+            let be = crate::world::block_entity::get((6, 150, 4)).unwrap();
+            assert_eq!(be.slots()[0].id, crate::minecraft_data::id_by_name("dirt").unwrap());
+            assert_eq!(be.slots()[0].count, 2);
+
+            // `from block` + modificateur `set_count`.
+            {
+                let mut world = app.world.lock().unwrap();
+                world.data_packs.item_modifiers.insert(
+                    "test:two".to_string(),
+                    serde_json::json!({"function": "minecraft:set_count", "count": 2}),
+                );
+            }
+            let lines = run_command(
+                &mut app,
+                "/item replace entity @s hotbar.2 from block 4 150 4 container.0",
+            );
+            assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Stone");
+            assert_eq!(app.inventory.slots[2].id, BLOCK_STONE);
+            assert_eq!(app.inventory.slots[2].count, 3);
+
+            let lines = run_command(
+                &mut app,
+                "/item modify block 4 150 4 container.0 test:two",
+            );
+            assert_eq!(plain(&lines[0]), "Replaced a slot at 4, 150, 4 with Stone");
+            let be = crate::world::block_entity::get((4, 150, 4)).unwrap();
+            assert_eq!(be.slots()[0].count, 2);
+
+            // `modify entity` + modifier inconnu.
+            run_command(&mut app, "/item replace entity @s hotbar.3 with stone 5");
+            let lines = run_command(&mut app, "/item modify entity @s hotbar.3 test:two");
+            assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Stone");
+            assert_eq!(app.inventory.slots[3].count, 2);
+            let lines = run_command(
+                &mut app,
+                "/item modify entity @s hotbar.3 missing:mod",
+            );
+            assert_eq!(plain(&lines[0]), "Unknown item modifier: missing:mod");
+            crate::world::block_entity::clear_registry();
+        }
+    }
+
+    #[test]
+    fn item_slots_de_monture() {
+        let mut app = test_app();
+        let mut rng = 7u32;
+        app.mobs.push(Mob::new(
+            MobKind::Horse,
+            Vector3::new(10.5, 100.0, 8.5),
+            &mut rng,
+        ));
+        let lines = run_command(
+            &mut app,
+            "/item replace entity @e[type=horse,limit=1] horse.saddle with saddle",
+        );
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Horse with Saddle");
+        assert!(app.mobs[0].horse_saddled);
+        let lines = run_command(
+            &mut app,
+            "/item replace entity @e[type=horse,limit=1] horse.armor with diamond_horse_armor",
+        );
+        assert_eq!(
+            plain(&lines[0]),
+            "Replaced a slot on Horse with Diamond Horse Armor"
+        );
+        assert_eq!(
+            app.mobs[0].variants.horse_armor,
+            Some(crate::render::entity::variants::HorseArmor::Diamond)
+        );
+        // Coffre équin non équipé : `horse.0` inapplicable.
+        let lines = run_command(
+            &mut app,
+            "/item replace entity @e[type=horse,limit=1] horse.0 with stone",
+        );
+        assert_eq!(
+            plain(&lines[0]),
+            "No targets accepted item Stone into slot 500"
+        );
+    }
+
+    #[test]
+    fn damage_vie_types_invulnerabilite_et_mobs() {
+        let mut app = test_app();
+        let lines = run_command(&mut app, "/damage @s 5");
+        assert_eq!(plain(&lines[0]), "Applied 5.0 damage to Player");
+        assert_eq!(app.player_health.health, 15.0);
+
+        // Pendant l'invulnérabilité : échec Vanilla.
+        let lines = run_command(&mut app, "/damage @s 3");
+        assert_eq!(
+            plain(&lines[0]),
+            "Target is invulnerable to the given damage type"
+        );
+        assert_eq!(app.player_health.health, 15.0);
+
+        app.player_health.invulnerable = 0;
+        app.player_health.health = 20.0;
+        let lines = run_command(&mut app, "/damage @s 4 minecraft:magic");
+        assert_eq!(plain(&lines[0]), "Applied 4.0 damage to Player");
+        assert_eq!(app.player_health.health, 16.0);
+
+        // `at` / `by` / `from` et types.
+        app.player_health.invulnerable = 0;
+        app.player_health.health = 20.0;
+        let lines = run_command(
+            &mut app,
+            "/damage @s 1.5 minecraft:generic at 0 200 0",
+        );
+        assert_eq!(plain(&lines[0]), "Applied 1.5 damage to Player");
+        assert_eq!(app.player_health.health, 18.5);
+        app.player_health.invulnerable = 0;
+        app.player_health.health = 20.0;
+        let lines = run_command(
+            &mut app,
+            "/damage @s 2 minecraft:generic by @s from @s",
+        );
+        assert_eq!(plain(&lines[0]), "Applied 2.0 damage to Player");
+        assert_eq!(app.player_health.health, 18.0);
+
+        // Créatif : invulnérable sauf `bypasses_invulnerability`.
+        app.player_health.invulnerable = 0;
+        app.player_health.health = 20.0;
+        app.set_game_mode(GameMode::Creative);
+        let lines = run_command(&mut app, "/damage @s 5");
+        assert_eq!(
+            plain(&lines[0]),
+            "Target is invulnerable to the given damage type"
+        );
+        assert_eq!(app.player_health.health, 20.0);
+        let lines = run_command(&mut app, "/damage @s 5 minecraft:out_of_world");
+        assert_eq!(plain(&lines[0]), "Applied 5.0 damage to Player");
+        assert_eq!(app.player_health.health, 15.0);
+        app.set_game_mode(GameMode::Survival);
+
+        // Type de dégâts inconnu (parse).
+        let lines = run_command(&mut app, "/damage @s 1 minecraft:nope");
+        assert!(
+            plain(&lines[0]).contains("Can't find element 'minecraft:nope' of type 'minecraft:damage_type'"),
+            "{}",
+            plain(&lines[0])
+        );
+
+        // Mort (sans totem) : écran de mort + message.
+        app.player_health.invulnerable = 0;
+        app.player_health.health = 2.0;
+        app.dead = false;
+        let lines = run_command(&mut app, "/damage @s 5");
+        assert_eq!(plain(&lines[0]), "Applied 5.0 damage to Player");
+        assert!(app.player_health.is_dead());
+        assert!(app.dead);
+
+        // Mobs : ciblage `@e[type=...,limit=1]`, santé et message.
+        let mut rng = 11u32;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(12.5, 100.0, 8.5),
+            &mut rng,
+        ));
+        let lines = run_command(&mut app, "/damage @e[type=zombie,limit=1] 5");
+        assert_eq!(plain(&lines[0]), "Applied 5.0 damage to Zombie");
+        assert_eq!(app.mobs[0].health, 15.0);
+        let lines = run_command(&mut app, "/damage @e[type=zombie] 5");
+        assert_eq!(
+            plain(&lines[0]),
+            "Only one entity is allowed, but the provided selector allows more than one"
+        );
+        let lines = run_command(
+            &mut app,
+            "/damage @e[type=zombie,limit=1] 1 minecraft:player_attack by @s",
+        );
+        assert_eq!(plain(&lines[0]), "Applied 1.0 damage to Zombie");
+        assert_eq!(app.mobs[0].health, 14.0);
+        assert!(app.mobs[0].hurt_by_player);
+    }
+
+    #[test]
+    fn ride_monture_demontage_et_erreurs() {
+        use crate::world::vehicle::{Boat, BoatKind, VehicleRef};
+        let mut app = test_app();
+        app.worlds
+            .boats
+            .push(Boat::new(BoatKind::Oak, Vector3::new(8.5, 100.0, 8.5)));
+
+        let lines = run_command(&mut app, "/ride @s mount @e[type=boat,limit=1]");
+        assert_eq!(plain(&lines[0]), "Player started riding Oak Boat");
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Boat(0)));
+        assert_eq!(app.worlds.boats[0].passengers[0], Some(0));
+
+        let lines = run_command(&mut app, "/ride @s mount @e[type=boat,limit=1]");
+        assert_eq!(plain(&lines[0]), "Player is already riding Oak Boat");
+        let lines = run_command(&mut app, "/ride @s mount @s");
+        assert_eq!(plain(&lines[0]), "Player is already riding Oak Boat");
+
+        let lines = run_command(&mut app, "/ride @s dismount");
+        assert_eq!(plain(&lines[0]), "Player stopped riding Oak Boat");
+        assert!(app.player.unwrap().riding.is_none());
+        assert_eq!(app.worlds.boats[0].passengers[0], None);
+        let lines = run_command(&mut app, "/ride @s dismount");
+        assert_eq!(plain(&lines[0]), "Player is not riding any vehicle");
+
+        let lines = run_command(&mut app, "/ride @s mount @s");
+        assert_eq!(plain(&lines[0]), "Players can't be ridden");
+
+        // Cheval (mob équin) : `VehicleRef::Horse`.
+        let mut rng = 5u32;
+        app.mobs.push(Mob::new(
+            MobKind::Horse,
+            Vector3::new(6.5, 100.0, 8.5),
+            &mut rng,
+        ));
+        let lines = run_command(&mut app, "/ride @s mount @e[type=horse,limit=1]");
+        assert_eq!(plain(&lines[0]), "Player started riding Horse");
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Horse(0)));
+        let lines = run_command(&mut app, "/ride @s dismount");
+        assert_eq!(plain(&lines[0]), "Player stopped riding Horse");
+        assert!(app.player.unwrap().riding.is_none());
+
+        // Mob sur mob (`ai.riding`) + cycle + passager déjà monté.
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(2.5, 100.0, 8.5),
+            &mut rng,
+        ));
+        app.mobs.push(Mob::new(
+            MobKind::Pig,
+            Vector3::new(3.5, 100.0, 8.5),
+            &mut rng,
+        ));
+        let lines = run_command(
+            &mut app,
+            "/ride @e[type=pig,limit=1] mount @e[type=cow,limit=1]",
+        );
+        assert_eq!(plain(&lines[0]), "Pig started riding Cow");
+        assert_eq!(app.mobs[2].ai.riding, Some(1));
+        let lines = run_command(
+            &mut app,
+            "/ride @e[type=pig,limit=1] mount @e[type=cow,limit=1]",
+        );
+        assert_eq!(plain(&lines[0]), "Pig is already riding Cow");
+        let lines = run_command(
+            &mut app,
+            "/ride @e[type=cow,limit=1] mount @e[type=pig,limit=1]",
+        );
+        assert_eq!(
+            plain(&lines[0]),
+            "Can't mount entity on itself or any of its passengers"
+        );
+        let lines = run_command(&mut app, "/ride @e[type=cow,limit=1] mount @e[type=cow,limit=1]");
+        assert_eq!(
+            plain(&lines[0]),
+            "Can't mount entity on itself or any of its passengers"
+        );
+        let lines = run_command(&mut app, "/ride @e[type=pig,limit=1] dismount");
+        assert_eq!(plain(&lines[0]), "Pig stopped riding Cow");
+        assert!(app.mobs[2].ai.riding.is_none());
+        let lines = run_command(&mut app, "/ride @e[type=pig,limit=1] dismount");
+        assert_eq!(plain(&lines[0]), "Pig is not riding any vehicle");
+
+        // Mob passager d'un bateau.
+        let lines = run_command(
+            &mut app,
+            "/ride @e[type=pig,limit=1] mount @e[type=boat,limit=1]",
+        );
+        assert_eq!(plain(&lines[0]), "Pig started riding Oak Boat");
+        let pig_id = 3u32;
+        assert!(app.worlds.boats[0]
+            .passengers
+            .iter()
+            .any(|p| *p == Some(pig_id)));
+        let lines = run_command(&mut app, "/ride @e[type=pig,limit=1] dismount");
+        assert_eq!(plain(&lines[0]), "Pig stopped riding Oak Boat");
+        assert!(app.worlds.boats[0]
+            .passengers
+            .iter()
+            .all(|p| *p != Some(pig_id)));
+
+        // Sélection multiple interdite (`EntityArgument.entity()`).
+        let lines = run_command(&mut app, "/ride @e mount @e[type=boat,limit=1]");
+        assert_eq!(
+            plain(&lines[0]),
+            "Only one entity is allowed, but the provided selector allows more than one"
+        );
+    }
+
+    #[test]
+    fn schedule_fonction_differee_append_replace_clear_et_tags() {
+        let mut app = test_app();
+        {
+            let mut world = app.world.lock().unwrap();
+            world.data_packs.add_function(
+                "demo:once",
+                vec!["scoreboard objectives add from_sched dummy".to_string()],
+            );
+            world.data_packs.add_function(
+                "demo:other",
+                vec!["scoreboard objectives add from_sched2 dummy".to_string()],
+            );
+            world.data_packs.tags.insert(
+                "demo:functions/group".to_string(),
+                vec!["demo:once".to_string(), "demo:other".to_string()],
+            );
+        }
+
+        let lines = run_command(&mut app, "/schedule function demo:once 0t");
+        assert_eq!(plain(&lines[0]), "Can't schedule for current tick");
+        let lines = run_command(&mut app, "/schedule function demo:missing 1t");
+        assert_eq!(plain(&lines[0]), "Unknown function demo:missing");
+        let lines = run_command(&mut app, "/schedule function #demo:missing 1t");
+        assert_eq!(plain(&lines[0]), "Unknown function tag 'demo:missing'");
+
+        let lines = run_command(&mut app, "/schedule function demo:once 2t");
+        assert!(
+            plain(&lines[0]).starts_with("Scheduled function 'demo:once' in 2 tick(s) at gametime 2"),
+            "{}",
+            plain(&lines[0])
+        );
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.data_packs.scheduled_functions.len(), 1);
+            assert_eq!(world.data_packs.scheduled_functions[0].due_tick, 2);
+        }
+        // Tick 1 : pas encore échu.
+        {
+            let mut world = app.world.lock().unwrap();
+            world.tick();
+            assert!(world.drain_pending_commands(16).is_empty());
+        }
+        // Tick 2 : la fonction est dépliée et exécutable.
+        let pending = {
+            let mut world = app.world.lock().unwrap();
+            world.tick();
+            world.drain_pending_commands(16)
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].source,
+            crate::world::command_block::CommandSource::Function
+        );
+        assert!(run_command_silent(&mut app, &pending[0].command));
+        assert!(app.world.lock().unwrap().scoreboard.objective("from_sched").is_some());
+
+        // append / replace / clear.
+        run_command(&mut app, "/schedule function demo:once 2t");
+        run_command(&mut app, "/schedule function demo:once 4t append");
+        {
+            let world = app.world.lock().unwrap();
+            let dues: Vec<i64> = world
+                .data_packs
+                .scheduled_functions
+                .iter()
+                .map(|e| e.due_tick)
+                .collect();
+            assert_eq!(dues, vec![world.ticks.now() as i64 + 2, world.ticks.now() as i64 + 4]);
+        }
+        let lines = run_command(&mut app, "/schedule clear demo:once");
+        assert_eq!(plain(&lines[0]), "Removed 2 schedule(s) with id demo:once");
+        let lines = run_command(&mut app, "/schedule clear demo:once");
+        assert_eq!(plain(&lines[0]), "No schedules with id demo:once");
+
+        run_command(&mut app, "/schedule function demo:once 2t");
+        run_command(&mut app, "/schedule function demo:once 5t replace");
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.data_packs.scheduled_functions.len(), 1);
+            assert_eq!(
+                world.data_packs.scheduled_functions[0].due_tick,
+                world.ticks.now() as i64 + 5
+            );
+        }
+        run_command(&mut app, "/schedule clear demo:once");
+
+        // Tag de fonctions planifié (et inversement `#tag` via `/function`).
+        let lines = run_command(&mut app, "/schedule function #demo:group 1t");
+        assert_eq!(
+            plain(&lines[0]),
+            format!(
+                "Scheduled tag 'demo:group' in 1 ticks at gametime {}",
+                {
+                    let world = app.world.lock().unwrap();
+                    world.ticks.now() as i64 + 1
+                }
+            )
+        );
+        let pending = {
+            let mut world = app.world.lock().unwrap();
+            world.tick();
+            world.drain_pending_commands(16)
+        };
+        assert_eq!(pending.len(), 2);
+        for command in &pending {
+            let _ = run_command_silent(&mut app, &command.command);
+        }
+        {
+            let world = app.world.lock().unwrap();
+            assert!(world.scoreboard.objective("from_sched").is_some());
+            assert!(world.scoreboard.objective("from_sched2").is_some());
+        }
+    }
+
+    #[test]
+    fn execute_summon_on_owner_et_if_predicate() {
+        let mut app = test_app();
+        // `summon` : fork sur le mob créé (`@s` = cow).
+        let lines = run_command(
+            &mut app,
+            "/execute summon minecraft:cow run item replace entity @s weapon.mainhand with stone",
+        );
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Cow with Stone");
+        assert_eq!(app.mobs.len(), 1);
+        assert_eq!(app.mobs[0].kind, MobKind::Cow);
+        assert_eq!(app.mobs[0].equipment.main_hand.stack.id, BLOCK_STONE);
+        let lines = run_command(
+            &mut app,
+            "/execute summon minecraft:not_a_mob run seed",
+        );
+        assert_eq!(plain(&lines[0]), "Unable to summon entity");
+
+        // `on owner` : loup apprivoisé par le joueur local.
+        let mut rng = 13u32;
+        let mut wolf = Mob::new(
+            MobKind::Wolf,
+            Vector3::new(10.5, 100.0, 8.5),
+            &mut rng,
+        );
+        wolf.tame = true;
+        wolf.owner = Some(crate::entity::villager::LOCAL_PLAYER_UUID);
+        app.mobs.push(wolf);
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=wolf] on owner run item replace entity @s hotbar.4 with stick",
+        );
+        assert_eq!(plain(&lines[0]), "Replaced a slot on Player with Stick");
+        assert_eq!(
+            app.inventory.slots[4].id,
+            crate::minecraft_data::item_id_by_name("stick").unwrap() as u16
+        );
+        // Sans propriétaire : fork vide, silence.
+        app.mobs[1].owner = None;
+        let lines = run_command(
+            &mut app,
+            "/execute as @e[type=wolf] on owner run item replace entity @s hotbar.4 with dirt",
+        );
+        assert!(lines.is_empty());
+        assert_eq!(app.inventory.slots[4].id, crate::minecraft_data::item_id_by_name("stick").unwrap() as u16);
+
+        // `if predicate` : chargement et évaluation par le moteur de prédicats.
+        {
+            let mut world = app.world.lock().unwrap();
+            world.data_packs.predicates.insert(
+                "demo:dim".to_string(),
+                serde_json::json!({
+                    "condition": "minecraft:location_check",
+                    "predicate": {"dimension": "minecraft:overworld"}
+                }),
+            );
+            world.data_packs.predicates.insert(
+                "demo:false".to_string(),
+                serde_json::json!({
+                    "condition": "minecraft:location_check",
+                    "predicate": {"dimension": "minecraft:the_nether"}
+                }),
+            );
+            world.data_packs.predicates.insert(
+                "demo:entity".to_string(),
+                serde_json::json!({
+                    "condition": "minecraft:entity_properties",
+                    "entity": "this",
+                    "predicate": {"type": "minecraft:player"}
+                }),
+            );
+            world.data_packs.predicates.insert(
+                "demo:bad".to_string(),
+                serde_json::json!({
+                    "condition": "minecraft:location_check",
+                    "predicate": {"unknown_field": 1}
+                }),
+            );
+            world.data_packs.predicates.insert(
+                "demo:unsupported".to_string(),
+                serde_json::json!({"condition": "minecraft:weather_check", "raining": true}),
+            );
+            world.data_packs.predicates.insert(
+                "demo:all".to_string(),
+                serde_json::json!([
+                    {"condition": "minecraft:location_check", "predicate": {"dimension": "minecraft:overworld"}},
+                    {"condition": "minecraft:entity_properties", "entity": "this", "predicate": {"type": "minecraft:player"}}
+                ]),
+            );
+        }
+        let lines = run_command(&mut app, "/execute if predicate demo:dim");
+        assert_eq!(plain(&lines[0]), "Test passed");
+        let lines = run_command(&mut app, "/execute if predicate demo:entity");
+        assert_eq!(plain(&lines[0]), "Test passed");
+        let lines = run_command(&mut app, "/execute if predicate demo:all");
+        assert_eq!(plain(&lines[0]), "Test passed");
+        let lines = run_command(&mut app, "/execute if predicate demo:false");
+        assert_eq!(plain(&lines[0]), "Test failed");
+        let lines = run_command(&mut app, "/execute unless predicate demo:false");
+        assert_eq!(plain(&lines[0]), "Test passed");
+        let lines = run_command(&mut app, "/execute if predicate demo:bad");
+        assert_eq!(plain(&lines[0]), "Test failed");
+        let lines = run_command(&mut app, "/execute if predicate demo:unsupported");
+        assert_eq!(plain(&lines[0]), "Test failed");
+        let lines = run_command(&mut app, "/execute if predicate demo:missing");
+        assert_eq!(plain(&lines[0]), "Unknown predicate: demo:missing");
+        // `run` avec condition fausse : silencieux, commande non exécutée.
+        let lines = run_command(
+            &mut app,
+            "/execute if predicate demo:false run item replace entity @s hotbar.4 with dirt",
+        );
+        assert!(lines.is_empty());
+        assert_eq!(
+            app.inventory.slots[4].id,
+            crate::minecraft_data::item_id_by_name("stick").unwrap() as u16
+        );
+    }
+
 }

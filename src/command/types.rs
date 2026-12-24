@@ -256,6 +256,17 @@ pub enum ArgumentType {
     TemplateRotation,
     /// `TemplateMirrorArgument.templateMirror()`.
     TemplateMirror,
+    /// `SlotArgument.slot()` des commandes `/item` : nom de slot Vanilla
+    /// (`weapon.mainhand`, `armor.head`, `inventory.N`, `container.N`, …)
+    /// résolu en index numérique (`ArgValue::Int`).
+    Slot,
+    /// `ResourceArgument.resource(Registries.DAMAGE_TYPE)` de `/damage` :
+    /// identifiant de type de dégâts du registre 1.20.1 (`minecraft:generic`,
+    /// `in_fire`, `out_of_world`, …), validé au parse.
+    DamageType,
+    /// `FunctionArgument.functions()` : fonction (`ns:chemin`) ou tag de
+    /// fonctions (`#ns:tag`), normalisé (namespace `minecraft` par défaut).
+    Function,
 }
 
 /// Heightmaps acceptés par `HeightmapTypeArgument` (`Heightmap.Types`
@@ -266,6 +277,157 @@ pub const HEIGHTMAP_TYPES: &[&str] = &[
     "motion_blocking",
     "motion_blocking_no_leaves",
 ];
+
+/// `SlotArgument.SLOTS` (1.20.1) : noms de slots → index numérique interne.
+///
+/// Les valeurs reproduisent exactement `SlotArgument.java` (`container.0..53`,
+/// `hotbar.0..8`, `inventory.0..26` (9 + k), `enderchest.0..26` (200 + k),
+/// `villager.0..7` (300 + k), `horse.0..14` (500 + k), `weapon`/`weapon.mainhand`
+/// 98, `weapon.offhand` 99, `armor.head` 103, `armor.chest` 102,
+/// `armor.legs` 101, `armor.feet` 100, `horse.saddle` 400,
+/// `horse.armor` 401, `horse.chest` 499).
+pub fn slot_from_name(raw: &str) -> Option<i32> {
+    if let Some(index) = raw.strip_prefix("container.") {
+        if let Some(i) = index.parse::<i32>().ok().filter(|i| (0..54).contains(i)) {
+            return Some(i);
+        }
+    }
+    if let Some(index) = raw.strip_prefix("hotbar.") {
+        if let Some(i) = index.parse::<i32>().ok().filter(|i| (0..9).contains(i)) {
+            return Some(i);
+        }
+    }
+    if let Some(index) = raw.strip_prefix("inventory.") {
+        if let Some(i) = index.parse::<i32>().ok().filter(|i| (0..27).contains(i)) {
+            return Some(9 + i);
+        }
+    }
+    if let Some(index) = raw.strip_prefix("enderchest.") {
+        if let Some(i) = index.parse::<i32>().ok().filter(|i| (0..27).contains(i)) {
+            return Some(200 + i);
+        }
+    }
+    if let Some(index) = raw.strip_prefix("villager.") {
+        if let Some(i) = index.parse::<i32>().ok().filter(|i| (0..8).contains(i)) {
+            return Some(300 + i);
+        }
+    }
+    if let Some(index) = raw.strip_prefix("horse.") {
+        if let Some(i) = index.parse::<i32>().ok().filter(|i| (0..15).contains(i)) {
+            return Some(500 + i);
+        }
+    }
+    match raw {
+        "weapon" | "weapon.mainhand" => Some(98),
+        "weapon.offhand" => Some(99),
+        "armor.head" => Some(103),
+        "armor.chest" => Some(102),
+        "armor.legs" => Some(101),
+        "armor.feet" => Some(100),
+        "horse.saddle" => Some(400),
+        "horse.armor" => Some(401),
+        "horse.chest" => Some(499),
+        _ => None,
+    }
+}
+
+/// Noms de slots suggérés par `SlotArgument.listSuggestions` (même ordre
+/// logique que `SlotArgument.SLOTS`, sans doublon).
+pub fn slot_names() -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..54 {
+        out.push(format!("container.{i}"));
+    }
+    for i in 0..9 {
+        out.push(format!("hotbar.{i}"));
+    }
+    for i in 0..27 {
+        out.push(format!("inventory.{i}"));
+    }
+    for i in 0..27 {
+        out.push(format!("enderchest.{i}"));
+    }
+    for i in 0..8 {
+        out.push(format!("villager.{i}"));
+    }
+    for i in 0..15 {
+        out.push(format!("horse.{i}"));
+    }
+    for name in [
+        "weapon",
+        "weapon.mainhand",
+        "weapon.offhand",
+        "armor.head",
+        "armor.chest",
+        "armor.legs",
+        "armor.feet",
+        "horse.saddle",
+        "horse.armor",
+        "horse.chest",
+    ] {
+        out.push(name.to_string());
+    }
+    out
+}
+
+/// Types de dégâts du registre Vanilla 1.20.1 (`DamageTypes.java`), sans
+/// namespace `minecraft:`.
+pub const DAMAGE_TYPE_NAMES: &[&str] = &[
+    "in_fire",
+    "lightning_bolt",
+    "on_fire",
+    "lava",
+    "hot_floor",
+    "in_wall",
+    "cramming",
+    "drown",
+    "starve",
+    "cactus",
+    "fall",
+    "fly_into_wall",
+    "out_of_world",
+    "generic",
+    "magic",
+    "wither",
+    "dragon_breath",
+    "dry_out",
+    "sweet_berry_bush",
+    "freeze",
+    "stalagmite",
+    "falling_block",
+    "falling_anvil",
+    "falling_stalactite",
+    "sting",
+    "mob_attack",
+    "mob_attack_no_aggro",
+    "player_attack",
+    "arrow",
+    "trident",
+    "mob_projectile",
+    "fireworks",
+    "fireball",
+    "unattributed_fireball",
+    "wither_skull",
+    "thrown",
+    "indirect_magic",
+    "thorns",
+    "explosion",
+    "player_explosion",
+    "sonic_boom",
+    "bad_respawn_point",
+    "outside_border",
+    "generic_kill",
+];
+
+/// `ResourceArgument.resource(Registries.DAMAGE_TYPE)` : normalise et valide un
+/// identifiant de type de dégâts (`None` si hors registre).
+pub fn parse_damage_type(raw: &str) -> Option<String> {
+    let (namespace, path) = raw.split_once(':').unwrap_or(("minecraft", raw));
+    if namespace != "minecraft" || !DAMAGE_TYPE_NAMES.contains(&path) {
+        return None;
+    }
+    Some(format!("minecraft:{path}"))
+}
 
 /// Particules du registre 1.20.1 (`BuiltInRegistries.PARTICLE_TYPE`, cf.
 /// `ParticleTypes.java`), triées alphabétiquement comme le registre.
@@ -1249,6 +1411,51 @@ impl ArgumentType {
                     ))),
                 }
             }
+            ArgumentType::Slot => {
+                // `SlotArgument.parse` : nom de slot Vanilla, erreur
+                // `slot.unknown` sans contexte (`create(s)`).
+                let raw = reader.read_unquoted_string();
+                match slot_from_name(&raw) {
+                    Some(value) => Ok(ArgValue::Int(value)),
+                    None => Err(CommandSyntaxException::simple(fmt(
+                        "slot.unknown",
+                        "Unknown slot '%s'",
+                        &[&raw],
+                    ))),
+                }
+            }
+            ArgumentType::DamageType => {
+                // `ResourceArgument.resource(Registries.DAMAGE_TYPE)` :
+                // `ResourceLocation.read` puis résolution immédiate du registre.
+                let location = reader.read_resource_location_checked()?;
+                let full = format!("{}:{}", location.namespace, location.path);
+                match parse_damage_type(&full) {
+                    Some(full) => Ok(ArgValue::Str(full)),
+                    None => Err(reader.error(format!(
+                        "Can't find element '{}' of type 'minecraft:damage_type'",
+                        full
+                    ))),
+                }
+            }
+            ArgumentType::Function => {
+                // `FunctionArgument.functions()` : `#` optionnel, puis
+                // `ResourceLocation.read` (`arguments.function.unknown` /
+                // `arguments.function.tag.unknown` sont levées à l'exécution
+                // par `FunctionArgument.getFunctionOrTag`).
+                let is_tag = if reader.can_read() && reader.peek() == Some('#') {
+                    reader.skip();
+                    true
+                } else {
+                    false
+                };
+                let location = reader.read_resource_location_checked()?;
+                let full = format!("{}:{}", location.namespace, location.path);
+                Ok(ArgValue::Str(if is_tag {
+                    format!("#{full}")
+                } else {
+                    full
+                }))
+            }
         }
     }
 
@@ -1483,6 +1690,21 @@ impl ArgumentType {
             ArgumentType::TemplateMirror => {
                 suggest_literals(&["none", "left_right", "front_back"], partial)
             }
+            ArgumentType::Slot => {
+                let p = partial.to_ascii_lowercase();
+                slot_names()
+                    .into_iter()
+                    .filter(|name| name.to_ascii_lowercase().starts_with(&p))
+                    .collect()
+            }
+            ArgumentType::DamageType => {
+                let names: Vec<String> = DAMAGE_TYPE_NAMES
+                    .iter()
+                    .map(|name| format!("minecraft:{name}"))
+                    .collect();
+                suggest_resources(&names, partial)
+            }
+            ArgumentType::Function => Vec::new(),
             // `Vec2Argument` : coordonnées absolues ou relatives (`~ ~`).
             ArgumentType::Rotation => {
                 let mut out = Vec::new();

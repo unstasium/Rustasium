@@ -143,6 +143,9 @@ pub enum SourceOp {
     Align(String),
     /// `anchored <feet|eyes>`.
     Anchored(String),
+    /// `summon <entity>` : crée l'entité à la position de la source et
+    /// remplace l'entité source (`ExecuteCommand.spawnEntityAndRedirect`).
+    Summon(String),
 }
 
 /// Comparateur de score (`/execute if score … <op> …`).
@@ -197,6 +200,10 @@ pub enum ConditionKind {
     Biome {
         pos: Coordinates,
         biome: String,
+    },
+    /// `if predicate <id>` (`predicate.unknown` si absent du data pack).
+    Predicate {
+        id: String,
     },
 }
 
@@ -294,6 +301,7 @@ pub enum Relation {
     Target,
     Origin,
     Passengers,
+    Owner,
 }
 
 /// Entité représentable comme source d'exécution.
@@ -306,8 +314,13 @@ pub enum Relation {
 pub enum SourceEntity {
     /// Joueur local, avec son pseudo (`CommandSourceStack.getTextName`).
     Player(String),
-    /// Véhicule monté (`Player.vehicle`).
+    /// Véhicule (`Player.vehicle` ou sélection directe d'un bateau/wagonnet).
     Vehicle(crate::world::vehicle::VehicleRef),
+    /// Mob vivant (`App::mobs`, index stable dans le vecteur).
+    Mob {
+        index: usize,
+        kind: crate::entity::registry::MobKind,
+    },
 }
 
 impl SourceEntity {
@@ -325,6 +338,9 @@ impl SourceEntity {
             SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Boat(_)) => 0.5625,
             SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Minecart(_)) => 0.595,
             SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Horse(_)) => 1.52,
+            // `LivingEntity.getEyeHeight` ≈ 85 % de la hauteur (Player 1.62
+            // excepté, traité ci-dessus). Approximation sans accès à `App`.
+            SourceEntity::Mob { kind, .. } => f64::from(kind.height()) * 0.85,
         }
     }
 }
@@ -1545,33 +1561,763 @@ fn normalize_dimension(raw: &str) -> String {
     }
 }
 
+// ───────────────────── Sélecteurs d'entités (`EntitySelector`) ───────────────
+//
+// Modèle d'entités adressables par commande : joueur local, mobs vivants
+// (`App::mobs`), bateaux et wagonnets (`App::worlds`). Les sélecteurs portent
+// `@s`, `@p`, `@a`, `@r`, `@e` et un sous-ensemble d'options (`type`, `limit`,
+// `sort`, `distance`, `x/y/z/dx/dy/dz`, `name`, `gamemode`, `level`, `tag`) ;
+// une option inconnue est refusée explicitement. Un `fork` `/execute` sur
+// plusieurs entités reste non représentable (`None`).
+
+/// Entité adressable par une commande.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandEntity {
+    Player,
+    Mob(usize),
+    Boat(usize),
+    Minecart(usize),
+}
+
+impl CommandEntity {
+    /// Conversion depuis une entité source `/execute`.
+    pub fn from_source(entity: &SourceEntity) -> Self {
+        match entity {
+            SourceEntity::Player(_) => CommandEntity::Player,
+            SourceEntity::Mob { index, .. } => CommandEntity::Mob(*index),
+            SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Boat(i)) => {
+                CommandEntity::Boat(*i)
+            }
+            SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Minecart(i)) => {
+                CommandEntity::Minecart(*i)
+            }
+            SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Horse(i)) => {
+                CommandEntity::Mob(*i)
+            }
+        }
+    }
+
+    /// Conversion vers une entité source `/execute` (si elle existe encore).
+    pub fn to_source(&self, app: &crate::App) -> Option<SourceEntity> {
+        match self {
+            CommandEntity::Player => app
+                .player
+                .as_ref()
+                .map(|_| SourceEntity::Player(app.player_name.clone())),
+            CommandEntity::Mob(index) => app.mobs.get(*index).map(|mob| SourceEntity::Mob {
+                index: *index,
+                kind: mob.kind,
+            }),
+            CommandEntity::Boat(index) => app
+                .worlds
+                .boats
+                .get(*index)
+                .map(|_| SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Boat(*index))),
+            CommandEntity::Minecart(index) => app
+                .worlds
+                .minecarts
+                .get(*index)
+                .map(|_| {
+                    SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Minecart(*index))
+                }),
+        }
+    }
+}
+
+/// Nom d'affichage Vanilla (`Entity.getDisplayName`) d'une entité adressable.
+pub fn command_entity_display_name(app: &crate::App, entity: &CommandEntity) -> String {
+    match entity {
+        CommandEntity::Player => app.player_name.clone(),
+        CommandEntity::Mob(index) => app
+            .mobs
+            .get(*index)
+            .map(|mob| mob.kind.display_name())
+            .unwrap_or_else(|| "Unknown".to_string()),
+        CommandEntity::Boat(index) => {
+            let Some(boat) = app.worlds.boats.get(*index) else {
+                return "Unknown".to_string();
+            };
+            let mut name = boat.kind.item_name().to_string();
+            if boat.chest {
+                name = if let Some(stem) = name.strip_suffix("_raft") {
+                    format!("{stem}_chest_raft")
+                } else if let Some(stem) = name.strip_suffix("_boat") {
+                    format!("{stem}_chest_boat")
+                } else {
+                    format!("chest_{name}")
+                };
+            }
+            let key = format!("item.minecraft.{name}");
+            let translated = crate::minecraft_data::lang(&key);
+            if translated.is_empty() {
+                name
+            } else {
+                translated.to_string()
+            }
+        }
+        CommandEntity::Minecart(index) => {
+            let Some(cart) = app.worlds.minecarts.get(*index) else {
+                return "Unknown".to_string();
+            };
+            let entity_name = cart.kind.entity_name();
+            let key = format!("entity.minecraft.{entity_name}");
+            let translated = crate::minecraft_data::lang(&key);
+            if translated.is_empty() {
+                entity_name.to_string()
+            } else {
+                translated.to_string()
+            }
+        }
+    }
+}
+
+/// Position (pieds) d'une entité adressable.
+pub fn command_entity_position(app: &crate::App, entity: &CommandEntity) -> Option<[f64; 3]> {
+    match entity {
+        CommandEntity::Player => app.player.as_ref().map(|p| {
+            [
+                p.position.x as f64,
+                p.position.y as f64,
+                p.position.z as f64,
+            ]
+        }),
+        CommandEntity::Mob(index) => app.mobs.get(*index).map(|mob| {
+            [
+                mob.position.x as f64,
+                mob.position.y as f64,
+                mob.position.z as f64,
+            ]
+        }),
+        CommandEntity::Boat(index) => app.worlds.boats.get(*index).map(|boat| {
+            [
+                boat.position.x as f64,
+                boat.position.y as f64,
+                boat.position.z as f64,
+            ]
+        }),
+        CommandEntity::Minecart(index) => app.worlds.minecarts.get(*index).map(|cart| {
+            [
+                cart.position.x as f64,
+                cart.position.y as f64,
+                cart.position.z as f64,
+            ]
+        }),
+    }
+}
+
+/// Types Vanilla (`EntityType` id) d'une entité adressable, sans namespace.
+fn command_entity_type_names(app: &crate::App, entity: &CommandEntity) -> Vec<String> {
+    match entity {
+        CommandEntity::Player => vec!["player".to_string()],
+        CommandEntity::Mob(index) => app
+            .mobs
+            .get(*index)
+            .map(|mob| vec![mob.kind.path().to_string()])
+            .unwrap_or_default(),
+        CommandEntity::Boat(index) => match app.worlds.boats.get(*index) {
+            Some(boat) => {
+                let mut names = vec![if boat.chest {
+                    "chest_boat".to_string()
+                } else {
+                    "boat".to_string()
+                }];
+                // Variante d'item (`oak_boat`, `bamboo_raft`…) acceptée en
+                // plus du type d'entité générique dans les sélecteurs.
+                names.push(boat.kind.item_name().to_string());
+                names
+            }
+            None => Vec::new(),
+        },
+        CommandEntity::Minecart(index) => app
+            .worlds
+            .minecarts
+            .get(*index)
+            .map(|cart| vec![cart.kind.entity_name().to_string()])
+            .unwrap_or_default(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectorSort {
+    Arbitrary,
+    Nearest,
+    Furthest,
+    Random,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SelectorOptions {
+    limit: Option<usize>,
+    sort: Option<SelectorSort>,
+    type_filter: Option<(bool, String)>,
+    name_filter: Option<(bool, String)>,
+    gamemode: Option<GameMode>,
+    level: Option<i32>,
+    tag_filter: Option<(bool, String)>,
+    distance: Option<(Option<f64>, Option<f64>)>,
+    x: Option<f64>,
+    y: Option<f64>,
+    z: Option<f64>,
+    dx: Option<f64>,
+    dy: Option<f64>,
+    dz: Option<f64>,
+}
+
+fn selector_tr(key: &str, fallback: &'static str) -> String {
+    let s = crate::minecraft_data::lang(key);
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn selector_error(key: &str, fallback: &'static str, arg: Option<&str>) -> CommandSyntaxException {
+    let mut message = selector_tr(key, fallback);
+    if let Some(arg) = arg {
+        message = message.replacen("%s", arg, 1);
+    }
+    CommandSyntaxException::simple(message)
+}
+
+fn split_selector_options(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in text.chars() {
+        if let Some(q) = quote {
+            current.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            ',' => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+fn selector_unquote(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+        {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let mut out = String::new();
+            let mut escaped = false;
+            for c in inner.chars() {
+                if escaped {
+                    out.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else {
+                    out.push(c);
+                }
+            }
+            return out;
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_selector_range(
+    raw: &str,
+    allow_negative: bool,
+) -> Option<(Option<f64>, Option<f64>)> {
+    if let Some((a, b)) = raw.split_once("..") {
+        let min = if a.is_empty() {
+            None
+        } else {
+            Some(a.parse::<f64>().ok()?)
+        };
+        let max = if b.is_empty() {
+            None
+        } else {
+            Some(b.parse::<f64>().ok()?)
+        };
+        if !allow_negative && (min.is_some_and(|v| v < 0.0) || max.is_some_and(|v| v < 0.0)) {
+            return None;
+        }
+        Some((min, max))
+    } else {
+        let value = raw.parse::<f64>().ok()?;
+        if !allow_negative && value < 0.0 {
+            return None;
+        }
+        Some((Some(value), Some(value)))
+    }
+}
+
+fn parse_selector_coord(raw: &str, base: f64) -> Option<f64> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('~') {
+        if rest.is_empty() {
+            Some(base)
+        } else {
+            rest.parse::<f64>().ok().map(|v| base + v)
+        }
+    } else {
+        trimmed.parse::<f64>().ok()
+    }
+}
+
+fn parse_selector(raw: &str) -> Result<(char, SelectorOptions), CommandSyntaxException> {
+    let mut chars = raw.chars();
+    if chars.next() != Some('@') {
+        return Err(selector_error(
+            "argument.entity.invalid",
+            "Invalid name or UUID",
+            None,
+        ));
+    }
+    let selector = chars.next().unwrap_or(' ');
+    if !matches!(selector, 'e' | 'p' | 'a' | 'r' | 's') {
+        return Err(selector_error(
+            "argument.entity.selector.unknown",
+            "Unknown selector type '%s'",
+            Some(&selector.to_string()),
+        ));
+    }
+    let rest: String = chars.collect();
+    let mut options = SelectorOptions::default();
+    if rest.is_empty() {
+        return Ok((selector, options));
+    }
+    let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(selector_error(
+            "argument.entity.options.unterminated",
+            "Expected end of options",
+            None,
+        ));
+    };
+    for token in split_selector_options(inner) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some((key, raw_value)) = token.split_once('=') else {
+            return Err(selector_error(
+                "argument.entity.options.valueless",
+                "Expected value for option '%s'",
+                Some(token),
+            ));
+        };
+        let key = key.trim();
+        let value = selector_unquote(raw_value);
+        match key {
+            "type" => {
+                let (negated, id) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest.to_string()),
+                    None => (false, value.clone()),
+                };
+                let id = id.strip_prefix("minecraft:").unwrap_or(&id).to_string();
+                options.type_filter = Some((negated, id));
+            }
+            "limit" => {
+                let Some(limit) = value.parse::<i32>().ok() else {
+                    return Err(selector_error(
+                        "argument.entity.options.limit.toosmall",
+                        "Limit must be at least 1",
+                        None,
+                    ));
+                };
+                if limit < 1 {
+                    return Err(selector_error(
+                        "argument.entity.options.limit.toosmall",
+                        "Limit must be at least 1",
+                        None,
+                    ));
+                }
+                options.limit = Some(limit as usize);
+            }
+            "sort" => {
+                options.sort = Some(match value.as_str() {
+                    "arbitrary" => SelectorSort::Arbitrary,
+                    "nearest" => SelectorSort::Nearest,
+                    "furthest" => SelectorSort::Furthest,
+                    "random" => SelectorSort::Random,
+                    other => {
+                        return Err(selector_error(
+                            "argument.entity.options.sort.irreversible",
+                            "Invalid or unknown sort type '%s'",
+                            Some(other),
+                        ))
+                    }
+                });
+            }
+            "distance" => {
+                let Some(range) = parse_selector_range(&value, false) else {
+                    return Err(selector_error(
+                        "argument.entity.options.distance.negative",
+                        "Distance cannot be negative",
+                        None,
+                    ));
+                };
+                options.distance = Some(range);
+            }
+            "x" => options.x = parse_selector_coord(&value, 0.0),
+            "y" => options.y = parse_selector_coord(&value, 0.0),
+            "z" => options.z = parse_selector_coord(&value, 0.0),
+            "dx" => options.dx = value.parse::<f64>().ok(),
+            "dy" => options.dy = value.parse::<f64>().ok(),
+            "dz" => options.dz = value.parse::<f64>().ok(),
+            "name" => {
+                let (negated, name) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest.to_string()),
+                    None => (false, value.clone()),
+                };
+                options.name_filter = Some((negated, name));
+            }
+            "gamemode" => {
+                let Some(mode) = GameMode::parse(&value) else {
+                    return Err(selector_error(
+                        "argument.entity.options.mode.invalid",
+                        "Invalid or unknown game mode '%s'",
+                        Some(&value),
+                    ));
+                };
+                options.gamemode = Some(mode);
+            }
+            "level" => {
+                let Some(level) = value.parse::<i32>().ok() else {
+                    return Err(selector_error(
+                        "argument.entity.options.level.negative",
+                        "Level shouldn't be negative",
+                        None,
+                    ));
+                };
+                if level < 0 {
+                    return Err(selector_error(
+                        "argument.entity.options.level.negative",
+                        "Level shouldn't be negative",
+                        None,
+                    ));
+                }
+                options.level = Some(level);
+            }
+            "tag" => {
+                let (negated, tag) = match value.strip_prefix('!') {
+                    Some(rest) => (true, rest.to_string()),
+                    None => (false, value.clone()),
+                };
+                options.tag_filter = Some((negated, tag));
+            }
+            other => {
+                return Err(selector_error(
+                    "argument.entity.options.unknown",
+                    "Unknown option '%s'",
+                    Some(other),
+                ));
+            }
+        }
+    }
+    // `x/y/z` relatives : la base est la position de la source ; stockée en
+    // relatif ici puis résolue dans `select_entities`.
+    Ok((selector, options))
+}
+
+/// Vrai si ce sélecteur peut désigner plusieurs entités (`EntityArgument`
+/// « single » lève alors `argument.entity.toomany`).
+pub fn selector_allows_multiple(raw: &str) -> bool {
+    if !raw.starts_with('@') {
+        return false;
+    }
+    let selector = raw.chars().nth(1).unwrap_or(' ');
+    if !matches!(selector, 'e' | 'a') {
+        return false;
+    }
+    if let Ok((_, options)) = parse_selector(raw) {
+        if options.limit == Some(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn selector_source_entities(app: &crate::App, source: Option<&SourceEntity>) -> Vec<CommandEntity> {
+    let mut out = Vec::new();
+    if let Some(source) = source {
+        out.push(CommandEntity::from_source(source));
+    }
+    out
+}
+
+/// Résout un sélecteur/`pseudo` en liste d'entités adressables.
+///
+/// `source_position` sert aux options `sort`, `distance` et coordonnées
+/// relatives ; `source` est l'entité de la source (`@s`/`@p`).
+pub fn select_entities(
+    app: &crate::App,
+    source: Option<&SourceEntity>,
+    source_position: [f64; 3],
+    raw: &str,
+) -> Result<Vec<CommandEntity>, CommandSyntaxException> {
+    if !raw.starts_with('@') {
+        return Ok(if app.player.is_some() && app.player_name.eq_ignore_ascii_case(raw) {
+            vec![CommandEntity::Player]
+        } else {
+            Vec::new()
+        });
+    }
+    let (selector, mut options) = parse_selector(raw)?;
+    // Coordonnées relatives `~` pour x/y/z.
+    let resolve_coord = |raw_value: Option<f64>, base: f64| raw_value;
+    let _ = (resolve_coord, &mut options);
+    let mut entities: Vec<CommandEntity> = match selector {
+        's' => selector_source_entities(app, source),
+        'p' | 'a' | 'r' => {
+            if app.player.is_some() {
+                vec![CommandEntity::Player]
+            } else {
+                Vec::new()
+            }
+        }
+        'e' => {
+            let mut all = Vec::new();
+            if app.player.is_some() {
+                all.push(CommandEntity::Player);
+            }
+            all.extend((0..app.mobs.len()).map(CommandEntity::Mob));
+            all.extend((0..app.worlds.boats.len()).map(CommandEntity::Boat));
+            all.extend((0..app.worlds.minecarts.len()).map(CommandEntity::Minecart));
+            all
+        }
+        _ => Vec::new(),
+    };
+    // Filtres.
+    if let Some((negated, wanted)) = &options.type_filter {
+        let wanted_norm = wanted.strip_prefix("minecraft:").unwrap_or(wanted);
+        entities.retain(|entity| {
+            let matched = command_entity_type_names(app, entity)
+                .iter()
+                .any(|name| name == wanted_norm);
+            matched != *negated
+        });
+    }
+    if let Some((negated, name)) = &options.name_filter {
+        entities.retain(|entity| {
+            let matched = matches!(entity, CommandEntity::Player)
+                && app.player_name.eq_ignore_ascii_case(name);
+            matched != *negated
+        });
+    }
+    if let Some(mode) = options.gamemode {
+        entities.retain(|entity| {
+            matches!(entity, CommandEntity::Player) && app.game_mode == mode
+        });
+    }
+    if let Some(level) = options.level {
+        entities.retain(|entity| {
+            matches!(entity, CommandEntity::Player)
+                && app.worlds.experience.level == level
+        });
+    }
+    if let Some((negated, tag)) = &options.tag_filter {
+        let tags = crate::command::commands::player_tags(app);
+        entities.retain(|entity| {
+            let matched = matches!(entity, CommandEntity::Player) && tags.contains(tag);
+            matched != *negated
+        });
+    }
+    if let Some((min, max)) = options.distance {
+        entities.retain(|entity| {
+            let Some(pos) = command_entity_position(app, entity) else {
+                return false;
+            };
+            let d = ((pos[0] - source_position[0]).powi(2)
+                + (pos[1] - source_position[1]).powi(2)
+                + (pos[2] - source_position[2]).powi(2))
+            .sqrt();
+            min.is_none_or(|v| d >= v) && max.is_none_or(|v| d <= v)
+        });
+    }
+    // Boîte `x/y/z/dx/dy/dz` (coordonnées relatives `~` résolues sur place).
+    if options.x.is_some()
+        || options.y.is_some()
+        || options.z.is_some()
+        || options.dx.is_some()
+        || options.dy.is_some()
+        || options.dz.is_some()
+    {
+        // `parse_selector` a déjà résolu `~` avec base 0 ; on le refait
+        // proprement depuis le texte brut pour les coordonnées relatives.
+        let raw_options = raw
+            .find('[')
+            .and_then(|i| raw[i + 1..].strip_suffix(']'))
+            .map(split_selector_options)
+            .unwrap_or_default();
+        let mut x = source_position[0];
+        let mut y = source_position[1];
+        let mut z = source_position[2];
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        let mut dz = 0.0;
+        for token in raw_options {
+            let token = token.trim();
+            let Some((key, raw_value)) = token.split_once('=') else {
+                continue;
+            };
+            let value = selector_unquote(raw_value);
+            match key.trim() {
+                "x" => x = parse_selector_coord(&value, source_position[0]).unwrap_or(x),
+                "y" => y = parse_selector_coord(&value, source_position[1]).unwrap_or(y),
+                "z" => z = parse_selector_coord(&value, source_position[2]).unwrap_or(z),
+                "dx" => dx = value.parse::<f64>().unwrap_or(0.0),
+                "dy" => dy = value.parse::<f64>().unwrap_or(0.0),
+                "dz" => dz = value.parse::<f64>().unwrap_or(0.0),
+                _ => {}
+            }
+        }
+        let min = [x.min(x + dx), y.min(y + dy), z.min(z + dz)];
+        let max = [x.max(x + dx), y.max(y + dy), z.max(z + dz)];
+        entities.retain(|entity| {
+            let Some(pos) = command_entity_position(app, entity) else {
+                return false;
+            };
+            (min[0]..=max[0]).contains(&pos[0])
+                && (min[1]..=max[1]).contains(&pos[1])
+                && (min[2]..=max[2]).contains(&pos[2])
+        });
+    }
+    // Tri.
+    let sort = options.sort.unwrap_or(SelectorSort::Arbitrary);
+    match sort {
+        SelectorSort::Nearest | SelectorSort::Furthest => {
+            entities.sort_by(|a, b| {
+                let da = command_entity_position(app, a)
+                    .map(|p| {
+                        (p[0] - source_position[0]).powi(2)
+                            + (p[1] - source_position[1]).powi(2)
+                            + (p[2] - source_position[2]).powi(2)
+                    })
+                    .unwrap_or(f64::INFINITY);
+                let db = command_entity_position(app, b)
+                    .map(|p| {
+                        (p[0] - source_position[0]).powi(2)
+                            + (p[1] - source_position[1]).powi(2)
+                            + (p[2] - source_position[2]).powi(2)
+                    })
+                    .unwrap_or(f64::INFINITY);
+                if sort == SelectorSort::Nearest {
+                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                } else {
+                    db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+                }
+            });
+        }
+        SelectorSort::Random => {
+            // Mélange déterministe léger (le PRNG du monde n'est pas modifié
+            // ici pour garder `&App`).
+            let seed = app.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let len = entities.len();
+            if len > 1 {
+                let mut state = seed | 1;
+                for i in (1..len).rev() {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let j = (state as usize) % (i + 1);
+                    entities.swap(i, j);
+                }
+            }
+        }
+        SelectorSort::Arbitrary => {}
+    }
+    if let Some(limit) = options.limit {
+        entities.truncate(limit);
+    }
+    Ok(entities)
+}
+
+/// Résout une cible « entité unique » (`EntityArgument.entity()`).
+pub fn resolve_command_entity(
+    app: &crate::App,
+    ctx: &Context,
+    raw: &str,
+) -> Result<CommandEntity, CommandSyntaxException> {
+    if selector_allows_multiple(raw) {
+        return Err(CommandSyntaxException::simple(selector_tr(
+            "argument.entity.toomany",
+            "Only one entity is allowed, but the provided selector allows more than one",
+        )));
+    }
+    let source_pos = ctx
+        .source
+        .as_ref()
+        .map(|s| s.position)
+        .or_else(|| app.player.as_ref().map(|p| {
+            [
+                p.position.x as f64,
+                p.position.y as f64,
+                p.position.z as f64,
+            ]
+        }))
+        .unwrap_or([0.0; 3]);
+    let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+    let mut entities = select_entities(app, source, source_pos, raw)?;
+    if entities.is_empty() {
+        return Err(CommandSyntaxException::simple(selector_tr(
+            "argument.entity.notfound.entity",
+            "No entity was found",
+        )));
+    }
+    Ok(entities.remove(0))
+}
+
+/// Résout une liste d'entités (`EntityArgument.entities()`), sans lever si le
+/// résultat est vide (l'appelant choisit son erreur : `No entity was found` /
+/// `No player was found`).
+pub fn resolve_command_entities(
+    app: &crate::App,
+    ctx: &Context,
+    raw: &str,
+) -> Result<Vec<CommandEntity>, CommandSyntaxException> {
+    let source_pos = ctx
+        .source
+        .as_ref()
+        .map(|s| s.position)
+        .or_else(|| app.player.as_ref().map(|p| {
+            [
+                p.position.x as f64,
+                p.position.y as f64,
+                p.position.z as f64,
+            ]
+        }))
+        .unwrap_or([0.0; 3]);
+    let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+    select_entities(app, source, source_pos, raw)
+}
+
 /// Résout une sélection d'entités (`EntityArgument`) en une entité source
 /// unique, ou `None` si elle est vide ou multiple (fork non représentable).
 ///
-/// Le moteur n'énumère que le joueur local et les véhicules qu'il monte ;
-/// `@e` n'est donc résolu que lorsqu'il ne désigne que le joueur.
+/// Le moteur énumère le joueur local, les mobs vivants et les véhicules ;
+/// un fork multi-source `/execute` n'est pas représentable (échec silencieux
+/// comme avant).
 fn resolve_selection(app: &crate::App, source: &CommandSource, raw: &str) -> Option<SourceEntity> {
-    if raw == "@s" {
-        return source.entity.clone();
-    }
-    if raw == "@e" {
-        // `@e` = toutes les entités : une seule (le joueur) reste
-        // représentable ; plusieurs exigent un fork multi-source.
-        if entity_selection_count(app, "@e") == 1 {
-            return app
-                .player
-                .as_ref()
-                .map(|_| SourceEntity::Player(app.player_name.clone()));
-        }
-        return None;
-    }
-    if raw == "@p" || raw == "@a" || raw == "@r" || app.player_name.eq_ignore_ascii_case(raw) {
-        return app
-            .player
-            .as_ref()
-            .map(|_| SourceEntity::Player(app.player_name.clone()));
-    }
-    None
+    let role = source.entity.as_ref();
+    select_entities(app, role, source.position, raw)
+        .ok()
+        .filter(|entities| entities.len() == 1)
+        .and_then(|entities| entities[0].to_source(app))
 }
 
 /// Position (pieds) et rotation d'une entité représentable.
@@ -1619,6 +2365,17 @@ fn entity_pose(app: &crate::App, entity: &SourceEntity) -> Option<([f64; 3], f32
                 )
             })
         }
+        SourceEntity::Mob { index, .. } => app.mobs.get(*index).map(|mob| {
+            (
+                [
+                    mob.position.x as f64,
+                    mob.position.y as f64,
+                    mob.position.z as f64,
+                ],
+                mob.yaw,
+                mob.head_pitch,
+            )
+        }),
     }
 }
 
@@ -1660,7 +2417,8 @@ fn resolve_relation(
             | Relation::Leasher
             | Relation::Origin
             | Relation::Controller
-            | Relation::Passengers => None,
+            | Relation::Passengers
+            | Relation::Owner => None,
         },
         SourceEntity::Vehicle(vehicle) => match relation {
             Relation::Passengers => {
@@ -1678,6 +2436,13 @@ fn resolve_relation(
             // est modélisé (`entity::leash`). Les autres véhicules ne le sont
             // pas, et un nœud de clôture n'est pas une entité adressable.
             Relation::Leasher => vehicle_leasher(app, *vehicle),
+            // `OwnableEntity` : un cheval apprivoisé possède un propriétaire.
+            Relation::Owner => match vehicle {
+                crate::world::vehicle::VehicleRef::Horse(index) => {
+                    mob_owner_source(app, *index)
+                }
+                _ => None,
+            },
             // Un véhicule n'est pas lui-même monté, et ne porte ni cible, ni
             // attaquant, ni origine dans l'état du moteur.
             Relation::Vehicle
@@ -1685,7 +2450,141 @@ fn resolve_relation(
             | Relation::Target
             | Relation::Origin => None,
         },
+        SourceEntity::Mob { index, .. } => match relation {
+            Relation::Owner => mob_owner_source(app, *index),
+            Relation::Vehicle => mob_vehicle_source(app, *index),
+            Relation::Leasher => app.mobs.get(*index).and_then(|mob| match mob.leash.as_ref()? {
+                crate::entity::leash::LeashHolder::Player { .. } => app
+                    .player
+                    .as_ref()
+                    .map(|_| SourceEntity::Player(app.player_name.clone())),
+                crate::entity::leash::LeashHolder::Knot { .. } => None,
+            }),
+            Relation::Passengers => {
+                let passengers = mob_passengers(app, *index);
+                if passengers.len() == 1 {
+                    passengers.into_iter().next()
+                } else {
+                    None
+                }
+            }
+            Relation::Controller => {
+                let passengers = mob_passengers(app, *index);
+                if passengers.len() == 1 && passengers[0].is_player() {
+                    passengers.into_iter().next()
+                } else {
+                    None
+                }
+            }
+            Relation::Attacker | Relation::Target | Relation::Origin => None,
+        },
     }
+}
+
+/// UUID du joueur local (import Java sinon UUID natif [0;4]).
+pub(crate) fn local_player_uuid(app: &crate::App) -> [i32; 4] {
+    app.java_player_source
+        .as_ref()
+        .and_then(|p| p.uuid)
+        .unwrap_or(crate::entity::villager::LOCAL_PLAYER_UUID)
+}
+
+/// `OwnableEntity.getOwner()` d'un mob apprivoisé : seul le joueur local est
+/// représentable ; un propriétaire inconnu/UUID tiers ne produit aucune source.
+fn mob_owner_source(app: &crate::App, index: usize) -> Option<SourceEntity> {
+    let mob = app.mobs.get(index)?;
+    let owner = match mob.kind {
+        crate::entity::registry::MobKind::Wolf
+        | crate::entity::registry::MobKind::Cat
+        | crate::entity::registry::MobKind::Parrot => {
+            mob.tame.then_some(mob.owner).flatten()
+        }
+        kind if crate::entity::mob::is_horse_like(kind) => {
+            mob.horse_tamed.then_some(mob.horse_owner).flatten()
+        }
+        _ => None,
+    }?;
+    let player_uuid = local_player_uuid(app);
+    if owner != player_uuid || app.player.is_none() {
+        return None;
+    }
+    Some(SourceEntity::Player(app.player_name.clone()))
+}
+
+/// `Entity.getVehicle()` d'un mob (mob monté, ou passager d'un bateau /
+/// wagonnet — passager id `index+1`, `0` réservé au joueur).
+fn mob_vehicle_source(app: &crate::App, index: usize) -> Option<SourceEntity> {
+    let mob = app.mobs.get(index)?;
+    if let Some(vehicle_index) = mob.ai.riding {
+        let vehicle = app.mobs.get(vehicle_index)?;
+        return if crate::entity::mob::is_horse_like(vehicle.kind) {
+            Some(SourceEntity::Vehicle(
+                crate::world::vehicle::VehicleRef::Horse(vehicle_index),
+            ))
+        } else {
+            Some(SourceEntity::Mob {
+                index: vehicle_index,
+                kind: vehicle.kind,
+            })
+        };
+    }
+    let passenger = index as u32 + 1;
+    if app
+        .worlds
+        .boats
+        .iter()
+        .position(|boat| boat.passengers.iter().any(|p| *p == Some(passenger)))
+        .is_some()
+    {
+        let boat = app
+            .worlds
+            .boats
+            .iter()
+            .position(|boat| boat.passengers.iter().any(|p| *p == Some(passenger)))?;
+        return Some(SourceEntity::Vehicle(
+            crate::world::vehicle::VehicleRef::Boat(boat),
+        ));
+    }
+    if app
+        .worlds
+        .minecarts
+        .iter()
+        .any(|cart| cart.passengers.iter().any(|p| *p == Some(passenger)))
+    {
+        let cart = app
+            .worlds
+            .minecarts
+            .iter()
+            .position(|cart| cart.passengers.iter().any(|p| *p == Some(passenger)))?;
+        return Some(SourceEntity::Vehicle(
+            crate::world::vehicle::VehicleRef::Minecart(cart),
+        ));
+    }
+    None
+}
+
+/// Passagers d'un mob : joueur monté sur un cheval + mobs dont `ai.riding`
+/// pointe (directement) sur `index`.
+fn mob_passengers(app: &crate::App, index: usize) -> Vec<SourceEntity> {
+    let mut out = Vec::new();
+    if let Some(mob) = app.mobs.get(index) {
+        if crate::entity::mob::is_horse_like(mob.kind)
+            && app.player.as_ref().and_then(|p| p.riding)
+                == Some(crate::world::vehicle::VehicleRef::Horse(index))
+        {
+            out.push(SourceEntity::Player(app.player_name.clone()));
+        }
+    }
+    for (i, mob) in app.mobs.iter().enumerate() {
+        if i == index || mob.ai.riding != Some(index) {
+            continue;
+        }
+        out.push(SourceEntity::Mob {
+            index: i,
+            kind: mob.kind,
+        });
+    }
+    out
 }
 
 /// Passagers d'un véhicule, uniquement s'ils sont tous représentables.
@@ -1790,7 +2689,7 @@ fn vehicle_leasher(
 /// Une erreur (position hors monde/non chargée) remonte comme un échec de la
 /// commande, avant le `run` (Vanilla `BlockPosArgument.ERROR_NOT_LOADED`).
 fn resolve_source(
-    app: &crate::App,
+    app: &mut crate::App,
     ctx: &Context,
 ) -> Result<Option<CommandSource>, CommandSyntaxException> {
     let (base_pos, base_yaw, base_pitch, base_entity, base_dimension) = match &app.player {
@@ -1956,6 +2855,47 @@ fn resolve_source(
             SourceOp::Anchored(anchor) => {
                 source.eyes = anchor == "eyes";
             }
+            SourceOp::Summon(entity_type) => {
+                // `ExecuteCommand.spawnEntityAndRedirect` : `SummonCommand
+                // .createEntity(...)` puis `withEntity(entity)`. La position et
+                // la rotation de la source sont conservées.
+                let name = entity_type
+                    .strip_prefix("minecraft:")
+                    .unwrap_or(entity_type);
+                let Some(kind) = crate::entity::registry::MobKind::from_name(name) else {
+                    return Err(CommandSyntaxException::simple(
+                        super::commands::msg(
+                            "commands.summon.failed",
+                            "Unable to summon entity",
+                        ),
+                    ));
+                };
+                let pos = source.position;
+                let (bx, by, bz) = (
+                    pos[0].floor() as i64,
+                    pos[1].floor() as i64,
+                    pos[2].floor() as i64,
+                );
+                if by < -20_000_000
+                    || by >= 20_000_000
+                    || bx < -30_000_000
+                    || bx >= 30_000_000
+                    || bz < -30_000_000
+                    || bz >= 30_000_000
+                {
+                    return Err(CommandSyntaxException::simple(
+                        super::commands::msg(
+                            "commands.summon.invalidPosition",
+                            "Invalid position for summon",
+                        ),
+                    ));
+                }
+                let position = cgmath::Vector3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32);
+                let mob = crate::entity::mob::Mob::new(kind, position, &mut app.rng);
+                app.mobs.push(mob);
+                let index = app.mobs.len() - 1;
+                source.entity = Some(SourceEntity::Mob { index, kind });
+            }
         }
     }
     Ok(Some(source))
@@ -2024,14 +2964,96 @@ fn entity_selection_matches_player(app: &crate::App, raw: &str) -> bool {
 
 /// Nombre d'entités désignées (sous-ensemble : joueur + mobs pour `@e`).
 pub fn entity_count(app: &crate::App, raw: &str) -> usize {
-    entity_selection_count(app, raw)
+    entity_selection_count(app, None, [0.0; 3], raw)
 }
 
-fn entity_selection_count(app: &crate::App, raw: &str) -> usize {
+/// Nombre d'entités désignées dans le contexte d'une commande (`@s` suit
+/// l'entité source, `@e[...]` applique les options par rapport à sa position).
+pub fn entity_count_in_context(app: &crate::App, ctx: &Context, raw: &str) -> usize {
+    let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+    let pos = ctx
+        .source
+        .as_ref()
+        .map(|s| s.position)
+        .unwrap_or([0.0; 3]);
+    entity_selection_count(app, source, pos, raw)
+}
+
+fn entity_selection_count(
+    app: &crate::App,
+    source: Option<&SourceEntity>,
+    source_pos: [f64; 3],
+    raw: &str,
+) -> usize {
     if raw == "@e" {
         return app.mobs.len() + usize::from(app.player.is_some());
     }
+    if raw.contains('[') || matches!(raw, "@s" | "@p" | "@a" | "@r") {
+        if raw.contains('[') || raw == "@s" {
+            let pos = source_pos;
+            if let Ok(entities) = select_entities(app, source, pos, raw) {
+                return entities.len();
+            }
+        }
+    }
     usize::from(entity_selection_matches_player(app, raw))
+}
+
+/// `/execute if predicate <id>` : `ExecuteCommand.checkCustomPredicate`
+/// (`LootParams` COMMAND : `ORIGIN` = position de la source, `THIS_ENTITY` =
+/// entité source si elle existe). Renvoie `Unknown predicate: %s` si le
+/// prédicat n'est pas chargé (data pack absent ou JSON invalide).
+fn predicate_condition_eval(
+    app: &crate::App,
+    ctx: &Context,
+    id: &str,
+) -> Result<bool, CommandSyntaxException> {
+    let predicate = {
+        let world = app
+            .world
+            .lock()
+            .map_err(|_| CommandSyntaxException::simple("World lock poisoned"))?;
+        world.data_packs.predicate(id).cloned()
+    };
+    let Some(predicate) = predicate else {
+        return Err(CommandSyntaxException::simple(format!(
+            "Unknown predicate: {}",
+            crate::world::data_pack::normalize_function_id(id)
+        )));
+    };
+    let origin = ctx
+        .source
+        .as_ref()
+        .map(|s| s.position)
+        .or_else(|| {
+            app.player.as_ref().map(|p| {
+                [
+                    p.position.x as f64,
+                    p.position.y as f64,
+                    p.position.z as f64,
+                ]
+            })
+        })
+        .unwrap_or([0.0; 3]);
+    let location = app.command_location_snapshot(origin[0], origin[1], origin[2]);
+    let origin_tuple = Some((origin[0], origin[1], origin[2]));
+    let entity_snapshot = match &ctx.source.as_ref().and_then(|s| s.entity.clone()) {
+        Some(SourceEntity::Player(_)) => app.command_self_entity_snapshot(origin_tuple),
+        Some(SourceEntity::Mob { index, .. }) => {
+            app.command_mob_entity_snapshot(*index, origin_tuple)
+        }
+        Some(SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Horse(index))) => {
+            app.command_mob_entity_snapshot(*index, origin_tuple)
+        }
+        Some(SourceEntity::Vehicle(_)) => None,
+        None => None,
+    };
+    Ok(crate::advancements::loot_condition_matches_json(
+        &predicate,
+        &location,
+        entity_snapshot.as_ref(),
+        &|x, y, z| Some(app.command_location_snapshot(x, y, z)),
+    ))
 }
 
 /// `char->axes` : la condition est-elle remplie ?
@@ -2064,7 +3086,18 @@ fn condition_holds(app: &crate::App, ctx: &Context, kind: &ConditionKind) -> boo
             destination,
             masked,
         } => check_regions(app, ctx, start, end, destination, *masked).is_some(),
-        ConditionKind::Entity { targets } => entity_selection_count(app, targets) > 0,
+        ConditionKind::Entity { targets } => {
+            let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+            let pos = ctx
+                .source
+                .as_ref()
+                .map(|s| s.position)
+                .unwrap_or([0.0; 3]);
+            entity_selection_count(app, source, pos, targets) > 0
+        }
+        ConditionKind::Predicate { id } => {
+            predicate_condition_eval(app, ctx, id).unwrap_or(false)
+        }
         ConditionKind::Score {
             target,
             target_objective,
@@ -2245,6 +3278,7 @@ fn condition_eval(
             drop(world);
             Ok(condition_holds(app, ctx, kind))
         }
+        ConditionKind::Predicate { id } => predicate_condition_eval(app, ctx, id),
         ConditionKind::Blocks {
             start,
             end,

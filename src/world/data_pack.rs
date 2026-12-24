@@ -3,6 +3,13 @@
 // Les Data Packs permettent d'étendre le jeu sans modding :
 //   - Functions (.mcfunction) : listes de commandes exécutées séquentiellement
 //   - Tags : regroupement de blocs/items/entités/fluides/fonctions
+//   - Predicates (`predicates/*.json`) : conditions de butin évaluées par
+//     `/execute if predicate` via `advancements::loot_condition_matches_json`
+//   - Item modifiers (`item_modifiers/*.json`) : fonctions de butin appliquées
+//     par `/item modify` / `replace … from … <modifier>` (sous-ensemble)
+//   - `/schedule` : file d'événements différés (runtime, non persistée) dont
+//     les échéances sont servies par `take_tick_commands` (appelé par
+//     `World::tick` via `tick_command_blocks`)
 //
 // La découverte des packs (dossiers et `.zip`, `pack.mcmeta`, validation des
 // chemins) est déléguée à `minecraft_data::datapack` : un seul scanner pour
@@ -53,9 +60,23 @@ pub struct DataPackInfo {
     pub path: PathBuf,
     pub functions: usize,
     pub tags: usize,
+    pub predicates: usize,
+    pub item_modifiers: usize,
 }
 
-/// Registre des Data Packs chargés (fonctions + tags fusionnés).
+/// Événement planifié (`/schedule` : `TimerQueue` de Vanilla, runtime non
+/// persisté). `key` est l'identifiant normalisé de la fonction
+/// (`ns:chemin`) ou du tag (`#ns:tag`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledFunction {
+    pub key: String,
+    /// Tick de jeu (`DataPackRegistry::game_time`) auquel l'événement est dû.
+    pub due_tick: i64,
+    /// Ordre d'insertion (départage deux événements à la même échéance).
+    pub seq: u64,
+}
+
+/// Registre des Data Packs chargés (fonctions + tags + prédicats + modificateurs).
 #[derive(Debug, Default)]
 pub struct DataPackRegistry {
     pub packs: Vec<DataPackInfo>,
@@ -63,8 +84,20 @@ pub struct DataPackRegistry {
     pub functions: HashMap<String, Function>,
     /// Tags par identifiant (`ns:blocs/planches`), fusionnés dans l'ordre des packs.
     pub tags: HashMap<String, Vec<String>>,
+    /// Prédicats de butin (`data/<ns>/predicates/**`), dernier pack gagnant.
+    /// Le JSON est conservé tel quel et évalué par le moteur de prédicats
+    /// (`advancements::loot_condition_matches_json`).
+    pub predicates: HashMap<String, serde_json::Value>,
+    /// Modificateurs d'item (`data/<ns>/item_modifiers/**`), dernier pack gagnant.
+    pub item_modifiers: HashMap<String, serde_json::Value>,
     /// Fonctions demandées, dépliées au tick suivant.
     pub function_queue: VecDeque<QueuedFunction>,
+    /// Événements `/schedule` en attente (runtime, non persistés).
+    pub scheduled_functions: Vec<ScheduledFunction>,
+    next_schedule_seq: u64,
+    /// Horloge de jeu du registre (un pas par appel à `take_tick_commands`,
+    /// c.-à-d. une fois par `World::tick`), utilisée par `/schedule`.
+    game_time: i64,
     /// Entrées ignorées (pack illisible, JSON invalide, fonction inconnue…).
     pub issues: Vec<String>,
 }
@@ -76,6 +109,17 @@ pub fn normalize_function_id(name: &str) -> String {
     } else {
         format!("minecraft:{name}")
     }
+}
+
+/// Clé interne d'un tag de fonctions dans `DataPackRegistry::tags`
+/// (`ns:tag` → `ns:functions/tag`), quand le namespace et le chemin sont
+/// valides.
+fn function_tag_storage_id(id: &str) -> Option<String> {
+    let (namespace, path) = id.split_once(':')?;
+    if namespace.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some(format!("{namespace}:functions/{path}"))
 }
 
 /// Lignes exécutables d'un fichier `.mcfunction` : commentaires `#` et lignes
@@ -123,7 +167,11 @@ impl DataPackRegistry {
         self.packs.clear();
         self.functions.clear();
         self.tags.clear();
+        self.predicates.clear();
+        self.item_modifiers.clear();
         self.function_queue.clear();
+        self.scheduled_functions.clear();
+        self.next_schedule_seq = 0;
         self.issues.clear();
     }
 
@@ -152,6 +200,8 @@ impl DataPackRegistry {
             path: pack.root.clone(),
             functions: 0,
             tags: 0,
+            predicates: 0,
+            item_modifiers: 0,
         };
 
         for namespace in &pack.namespaces {
@@ -184,6 +234,78 @@ impl DataPackRegistry {
                 self.functions
                     .insert(id.clone(), Function { name: id, commands });
                 info.functions += 1;
+            }
+
+            // Prédicats de butin (`data/<ns>/predicates/**` + repli singulier).
+            for category in ["predicates", "predicate"] {
+                for rel in pack.files_in_namespace_dir(namespace, category) {
+                    if !rel.ends_with(".json") {
+                        continue;
+                    }
+                    let rel_path = format!("data/{namespace}/{category}/{rel}");
+                    let bytes = match pack.read_file(&rel_path) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            self.issues
+                                .push(format!("{}:{} : {e}", pack.name, rel_path));
+                            continue;
+                        }
+                    };
+                    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(json) if json.is_object() || json.is_array() => {
+                            let id = format!(
+                                "{namespace}:{}",
+                                rel.trim_end_matches(".json").replace('\\', "/")
+                            );
+                            self.predicates.insert(id, json);
+                            info.predicates += 1;
+                        }
+                        Ok(_) => self.issues.push(format!(
+                            "{}:{} : prédicat invalide (objet ou tableau attendu)",
+                            pack.name, rel_path
+                        )),
+                        Err(e) => self.issues.push(format!(
+                            "{}:{} : JSON invalide ({e})",
+                            pack.name, rel_path
+                        )),
+                    }
+                }
+            }
+
+            // Modificateurs d'item (`data/<ns>/item_modifiers/**` + repli).
+            for category in ["item_modifiers", "item_modifier"] {
+                for rel in pack.files_in_namespace_dir(namespace, category) {
+                    if !rel.ends_with(".json") {
+                        continue;
+                    }
+                    let rel_path = format!("data/{namespace}/{category}/{rel}");
+                    let bytes = match pack.read_file(&rel_path) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            self.issues
+                                .push(format!("{}:{} : {e}", pack.name, rel_path));
+                            continue;
+                        }
+                    };
+                    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Ok(json) if json.is_object() || json.is_array() => {
+                            let id = format!(
+                                "{namespace}:{}",
+                                rel.trim_end_matches(".json").replace('\\', "/")
+                            );
+                            self.item_modifiers.insert(id, json);
+                            info.item_modifiers += 1;
+                        }
+                        Ok(_) => self.issues.push(format!(
+                            "{}:{} : modificateur d'item invalide (objet ou tableau attendu)",
+                            pack.name, rel_path
+                        )),
+                        Err(e) => self.issues.push(format!(
+                            "{}:{} : JSON invalide ({e})",
+                            pack.name, rel_path
+                        )),
+                    }
+                }
             }
 
             // Tags : `tags/<catégorie>/<nom>.json`.
@@ -238,6 +360,25 @@ impl DataPackRegistry {
         self.functions.get(&normalize_function_id(id))
     }
 
+    /// Ajoute un prédicat (data pack en mémoire, tests).
+    pub fn add_predicate(&mut self, id: &str, json: serde_json::Value) {
+        self.predicates.insert(normalize_function_id(id), json);
+    }
+
+    /// Ajoute un modificateur d'item (data pack en mémoire, tests).
+    pub fn add_item_modifier(&mut self, id: &str, json: serde_json::Value) {
+        self.item_modifiers.insert(normalize_function_id(id), json);
+    }
+
+    /// Ajoute un tag de fonctions (`ns:tag` → `ns:functions/tag`).
+    pub fn add_function_tag(&mut self, id: &str, functions: Vec<String>) {
+        let id = normalize_function_id(id);
+        if let Some(key) = function_tag_storage_id(&id) {
+            self.tags
+                .insert(key, functions.into_iter().map(|f| normalize_function_id(&f)).collect());
+        }
+    }
+
     /// Planifie une fonction (`/function`). Faux si elle n'existe pas.
     pub fn schedule_function(&mut self, name: &str) -> bool {
         let id = normalize_function_id(name);
@@ -252,9 +393,27 @@ impl DataPackRegistry {
         true
     }
 
+    /// Horloge de jeu du registre (`/schedule` : équivalent `gameTime` du
+    /// `ServerLevel`, un pas par `World::tick`).
+    pub fn game_time(&self) -> i64 {
+        self.game_time
+    }
+
     /// Déplie les fonctions en attente en lignes de commandes (plafond `max`).
     /// Une fonction trop longue reste partiellement en file pour le tick suivant.
+    ///
+    /// Traite aussi les événements `/schedule` échus pour le tick courant
+    /// (enfilés avant dépliage, comme `TimerQueue.tick` dans `ServerLevel.tick`).
     pub fn take_tick_commands(&mut self, max: usize) -> Vec<String> {
+        self.game_time += 1;
+        let due = self.take_due_scheduled(self.game_time);
+        for event in due {
+            if let Some(tag) = event.key.strip_prefix('#') {
+                self.schedule_tag(tag);
+            } else {
+                self.schedule_function(&event.key);
+            }
+        }
         let mut out = Vec::new();
         while out.len() < max {
             let Some(mut queued) = self.function_queue.pop_front() else {
@@ -279,6 +438,138 @@ impl DataPackRegistry {
             }
         }
         out
+    }
+
+    /// Prédicat de butin chargé (`ns:chemin`).
+    pub fn predicate(&self, id: &str) -> Option<&serde_json::Value> {
+        let id = normalize_function_id(id);
+        self.predicates.get(&id)
+    }
+
+    /// Modificateur d'item chargé (`ns:chemin`).
+    pub fn item_modifier(&self, id: &str) -> Option<&serde_json::Value> {
+        let id = normalize_function_id(id);
+        self.item_modifiers.get(&id)
+    }
+
+    /// Fonctions d'un tag de fonctions (`ns:tag`), tag cherché sous
+    /// `tags/functions/<tag>.json` (id interne `ns:functions/<tag>`).
+    /// Les tags imbriqués `#ns:autre` sont dépliés ; un cycle est ignoré.
+    /// `None` si le tag n'existe pas.
+    pub fn function_tag(&self, id: &str) -> Option<Vec<String>> {
+        let id = normalize_function_id(id);
+        let tag_key = function_tag_storage_id(&id)?;
+        if !self.tags.contains_key(&tag_key) {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        self.collect_function_tag(&tag_key, &mut seen, &mut out);
+        Some(out)
+    }
+
+    fn collect_function_tag(
+        &self,
+        tag_key: &str,
+        seen: &mut std::collections::HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !seen.insert(tag_key.to_string()) {
+            return;
+        }
+        let Some(values) = self.tags.get(tag_key) else {
+            return;
+        };
+        for value in values {
+            if let Some(nested) = value.strip_prefix('#') {
+                let nested = normalize_function_id(nested);
+                if let Some(key) = function_tag_storage_id(&nested) {
+                    self.collect_function_tag(&key, seen, out);
+                }
+            } else {
+                let function = normalize_function_id(value);
+                if !out.contains(&function) {
+                    out.push(function);
+                }
+            }
+        }
+    }
+
+    /// Planifie une fonction ou un tag (`/schedule`) pour `due_tick`.
+    /// `replace` retire d'abord les événements de même clé (sémantique
+    /// `TimerQueue.remove` + `schedule`).
+    pub fn schedule_event(
+        &mut self,
+        key: &str,
+        due_tick: i64,
+        replace: bool,
+    ) -> bool {
+        let key = if let Some(tag) = key.strip_prefix('#') {
+            format!("#{}", normalize_function_id(tag))
+        } else {
+            normalize_function_id(key)
+        };
+        if replace {
+            self.scheduled_functions.retain(|ev| ev.key != key);
+        }
+        if self.scheduled_functions.len() >= MAX_QUEUED_FUNCTIONS {
+            return false;
+        }
+        let seq = self.next_schedule_seq;
+        self.next_schedule_seq = self.next_schedule_seq.wrapping_add(1);
+        self.scheduled_functions.push(ScheduledFunction {
+            key,
+            due_tick,
+            seq,
+        });
+        true
+    }
+
+    /// Restaure une file d'événements planifiés (utilisé par `/reload`, qui
+    /// conserve les événements en attente tout en rechargeant les fonctions).
+    pub fn restore_scheduled_functions(&mut self, events: Vec<ScheduledFunction>) {
+        self.next_schedule_seq = events
+            .iter()
+            .map(|event| event.seq.wrapping_add(1))
+            .max()
+            .unwrap_or(0);
+        self.scheduled_functions = events;
+    }
+
+    /// `/schedule clear <function>` : retire les événements dont la clé
+    /// textuelle correspond exactement à `id` (`TimerQueue.remove`).
+    pub fn clear_scheduled(&mut self, id: &str) -> usize {
+        let before = self.scheduled_functions.len();
+        self.scheduled_functions.retain(|ev| ev.key != id);
+        before - self.scheduled_functions.len()
+    }
+
+    /// Retire les événements échus (`due_tick <= now`), triés par échéance
+    /// puis ordre d'insertion.
+    pub fn take_due_scheduled(&mut self, now: i64) -> Vec<ScheduledFunction> {
+        let mut due: Vec<ScheduledFunction> = Vec::new();
+        let mut kept: Vec<ScheduledFunction> = Vec::new();
+        for event in self.scheduled_functions.drain(..) {
+            if event.due_tick <= now {
+                due.push(event);
+            } else {
+                kept.push(event);
+            }
+        }
+        self.scheduled_functions = kept;
+        due.sort_by_key(|ev| (ev.due_tick, ev.seq));
+        due
+    }
+
+    /// Enfile les fonctions d'un tag (`ns:tag`) ; faux si le tag est inconnu.
+    pub fn schedule_tag(&mut self, id: &str) -> bool {
+        let Some(functions) = self.function_tag(id) else {
+            return false;
+        };
+        for function in functions {
+            self.schedule_function(&function);
+        }
+        true
     }
 
     /// Valeurs d'un tag (`ns:catégorie/nom`).
@@ -440,6 +731,89 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn charge_predicats_modificateurs_et_tags_de_fonctions() {
+        let root = temp_root("predicates");
+        let pack = root.join("datapacks").join("Test");
+        write_file(&pack, "pack.mcmeta", META);
+        for (name, text) in [("a", "say a"), ("b", "say b"), ("c", "say c")] {
+            write_file(
+                &pack,
+                &format!("data/test/functions/{name}.mcfunction"),
+                &format!("{text}\n"),
+            );
+        }
+        write_file(
+            &pack,
+            "data/test/tags/functions/group.json",
+            r##"{"values":["test:a","#test:sub"]}"##,
+        );
+        write_file(
+            &pack,
+            "data/test/tags/functions/sub.json",
+            r#"{"values":["test:b","test:c"]}"#,
+        );
+        write_file(
+            &pack,
+            "data/test/predicates/overworld.json",
+            r#"{"condition":"minecraft:location_check","predicate":{"dimension":"minecraft:overworld"}}"#,
+        );
+        write_file(
+            &pack,
+            "data/test/item_modifiers/two.json",
+            r#"{"function":"minecraft:set_count","count":2}"#,
+        );
+        write_file(&pack, "data/test/predicates/bad.json", "{ broken");
+
+        let mut registry = DataPackRegistry::default();
+        assert_eq!(registry.load_from_world_dir(&root), 1);
+        assert!(registry
+            .predicate("test:overworld")
+            .is_some_and(|p| p.get("condition").is_some()));
+        assert!(registry.item_modifier("test:two").is_some());
+        assert!(registry.issues.iter().any(|i| i.contains("bad.json")));
+        assert_eq!(
+            registry.function_tag("test:group"),
+            Some(vec![
+                "test:a".to_string(),
+                "test:b".to_string(),
+                "test:c".to_string()
+            ])
+        );
+        assert!(registry.function_tag("test:missing").is_none());
+        assert_eq!(registry.packs[0].predicates, 1);
+        assert_eq!(registry.packs[0].item_modifiers, 1);
+
+        // Un tag planifié enfile toutes ses fonctions.
+        assert!(registry.schedule_tag("test:group"));
+        let queued: Vec<String> = registry
+            .take_tick_commands(10);
+        assert_eq!(queued, vec!["say a", "say b", "say c"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn planification_schedule_remplace_ajoute_et_efface() {
+        let mut registry = DataPackRegistry::default();
+        assert!(registry.schedule_event("test:fn", 10, true));
+        assert!(registry.schedule_event("test:fn", 12, false)); // append
+        assert_eq!(registry.scheduled_functions.len(), 2);
+        // Remplacement : retire les événements de même clé.
+        assert!(registry.schedule_event("test:fn", 20, true));
+        assert_eq!(registry.scheduled_functions.len(), 1);
+        assert_eq!(registry.scheduled_functions[0].due_tick, 20);
+        // Échéances : rien avant 20, puis l'événement est retiré.
+        assert!(registry.take_due_scheduled(19).is_empty());
+        let due = registry.take_due_scheduled(20);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].key, "test:fn");
+        assert!(registry.take_due_scheduled(100).is_empty());
+        // `clear` compare la clé textuelle exacte.
+        assert!(registry.schedule_event("#test:tag", 5, true));
+        assert_eq!(registry.clear_scheduled("#test:tag"), 1);
+        assert_eq!(registry.clear_scheduled("#test:tag"), 0);
     }
 
     #[test]

@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Commandes Vanilla — 2e passe
+- **Nouvelles commandes** : `/tellraw` (composants JSON complets + placeholders
+  `selector`/`score`/`nbt`), `/item` (`replace`/`modify` block|entity, 44 slots
+  Vanilla, `from`, modificateurs `set_count`/`set_name`), `/damage` (44 types
+  de dégâts, `at`/`by`/`from`, armure/EPF/Résistance, totem, mort), `/ride`
+  (`mount`/`dismount` joueur/mobs/véhicules), `/schedule` (fonctions et tags
+  de data packs, `append|replace`/`clear`, file tickée, non persistée),
+  `/reload` (recharge des data packs, file conservée).
+- **`/execute`** : `summon <entity>` (fork sur le mob créé), `on owner`,
+  `if predicate <id>` (chargement des `predicates/*.json` des data packs,
+  contexte `COMMAND`), sélecteurs étendus (`@e` + options `type`, `limit`,
+  `sort`, `distance`, `name`, `gamemode`, `level`, `tag`) et relations
+  `owner`/`vehicle`/`passengers`/`controller`/`leasher` ; `/function #tag`.
+- **Data packs** : chargement `predicates/*.json`, `item_modifiers/*.json` et
+  tags de fonctions ; `DataPackInfo` complété ; évaluateurs de prédicats
+  exposés dans `advancements.rs`.
+
 ### Piles sauvegardées avec `ItemMeta`/Damage + verrou `Lock`
 - **`SavedStack`** : champs `damage: Option<u16>` et `meta: Option<SavedItemMeta>`
   (enchantements, nom, réparation, trim, unbreakable, NBT hex) avec
