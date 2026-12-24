@@ -1268,9 +1268,13 @@ impl App {
                 self.update_projectiles();
                 // Dégâts des mobs → vie du joueur (P5b) : le créatif/spectateur
                 // est invulnérable en amont (`update_mobs` renvoie `None`).
-                if let Some(dmg) = self.update_mobs() {
+                crate::entity::breeding::begin_advancement_capture();
+                let mob_damage = self.update_mobs();
+                self.apply_breeding_advancements();
+                if let Some(dmg) = mob_damage {
                     self.player_health.apply_damage(dmg);
                 }
+                self.advance_lightning_advancements();
                 // Effets de statut (1.20.1) : Poison/Wither/Régénération se
                 // déclenchent une fois par tick de jeu (`tickEffects`), puis
                 // les durées finies décrémentent (une durée Vanilla est en

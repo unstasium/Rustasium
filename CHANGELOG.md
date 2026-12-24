@@ -15,6 +15,49 @@
   dans le Nether/End), réinitialisation du livre de recettes au chargement,
   valeurs par défaut si sidecar absent.
 
+### IA V3 — Brains restants (Allay, Axolotl, Camel, Frog, Goat, Sniffer)
+- **Allay** (`Mob::tick_allay` + `ai::assign_allay_context`) : vol
+  (`FlyingMoveControl`/`FlyingPathNavigation`), collecte d'items (`WANTED_ITEM`),
+  dépôt (`GoAndGiveItemsToTarget`), blocs de note/danse, duplication par cœur
+  (cooldown 6000) et interaction améthyste (`Allay.mobInteract`).
+- **Axolotl** (`Mob::tick_axolotl`) : nage, chasse (`AXOLOTL_HUNT_TARGETS`,
+  `MeleeAttack(20)` 2 dégâts + son), `PlayDead` 200 ticks (1/3 sur dégâts,
+  régénération), recherche d'eau hors de l'eau, tentation.
+- **Camel** (`Mob::tick_camel`) : panique avec lever instantané, `AnimalMakeLove`
+  1.0, s'asseoir/se lever (`minimalPoseTicks` 400, sons), dash/cooldown.
+- **Frog** (`Mob::tick_frog`) : `LongJumpToRandomPos`, langue (`ShootTongue`,
+  mange les petits slimes), ponte `frogspawn` sur l'eau, préférence nénuphar.
+- **Goat** (`Mob::tick_goat`) : charge (`Ram` 4+ blocs, dégâts/recul, sons),
+  panique, tentation, saut long, choix de cible de charge.
+- **Sniffer** (`Mob::tick_sniffer`) : `Sniff`/`Digging` (160 ticks, graines
+  trouvées, marquage du sol exploré, `dropSeed`), tentation/panique interrompent
+  le creusage.
+- Écarts documentés dans `tables.rs` (vibrations `GameEvent` des Allay, variantes
+  de température/regeneration/Froglight, contrôle de monture du Camel, œuf de
+  Sniffer, etc.). Tests ciblés par mob ajoutés.
+
+### Advancements Vanilla — 49 déclencheurs + prédicats étendus
+- **Prédicats** : `ItemPredicate` (compte, durabilité, enchantements,
+  `stored_enchantments`, potion, NBT), `EntityPredicate`/étendu (drapeaux,
+  distance, équipement, effets, véhicule/passager, cible, équipe, origine),
+  `LocationPredicate`, `DamageSourcePredicate` (coup fatal, direct, tags),
+  `BlockPredicate` (état + NBT), `ItemUsedOnLocation`, `PlayerPredicate`.
+- **Déclencheurs reconnus (49)** : ajout de `bred_animals`, `recipe_crafted`,
+  `tame_animal`, `player_generates_container_loot`, `item_used_on_block`,
+  `allay_drop_item_on_block`, `filled_bucket`, `player_interacted_with_entity`,
+  `fishing_rod_hooked`, `using_item`, `player_hurt_entity`, `killed_by_crossbow`,
+  `shot_crossbow`, `construct_beacon`, `item_durability_changed`, `target_hit`,
+  `used_totem`, `cured_zombie_villager`, `brewed_potion`, `channeled_lightning`,
+  `slept_in_bed`, `nether_travel`, `started_riding`, `bee_nest_destroyed`,
+  `levitation`, `lightning_strike`, `slide_down_block`,
+  `thrown_item_picked_up_by_player/entity`, `kill_mob_near_sculk_catalyst`,
+  `used_ender_eye`, `avoid_vibration`, `fall_from_height`, `summoned_entity`,
+  `ride_entity_in_lava`, etc.
+- **Instantanés étendus** : `PlayerLocatedFull`/`EntityKilledFull` branchés,
+  émission depuis `app/gameplay.rs`, `app/containers.rs`, `app/frame.rs`,
+  `entity/breeding.rs` (`TameAnimal`, `BredAnimals`, `PlayerInteractedWithEntity`)
+  et capture des triggers (`begin/end_advancement_capture`).
+
 ## [0.1.1] - 2026-12-02
 
 ### Fidélité 1.20.1 — gros lot de portages

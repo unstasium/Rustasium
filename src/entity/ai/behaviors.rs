@@ -1202,6 +1202,8 @@ pub fn breed_speed(kind: MobKind) -> f32 {
         MobKind::Cat | MobKind::Ocelot | MobKind::Rabbit => 0.8, // Cat.java:178, Ocelot.java:541, Rabbit.java:785
         // `HoglinAi.java:73` : `new AnimalMakeLove(EntityType.HOGLIN, 0.6F)`.
         MobKind::Hoglin => 0.6,
+        // `AxolotlAi.java:74` : `AnimalMakeLove(AXOLOTL, 0.2F)`.
+        MobKind::Axolotl => 0.2,
         _ => 1.0, // Cow.java:251, Chicken.java:210, Pig.java:661, Sheep.java:826, Wolf.java:994, Fox.java:342, Panda.java:579, Bee.java:87, Turtle.java:947, Strider.java:1847, Llama.java:418, AbstractHorse.java:374
     }
 }

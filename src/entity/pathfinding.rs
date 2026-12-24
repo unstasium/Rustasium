@@ -397,6 +397,12 @@ impl FlyingPathNavigation {
     }
 }
 
+/// Vrai si l'AABB du mob touche une boîte de collision de bloc (réutilise
+/// `aabb_blocked` : `LongJumpToRandomPos.isClearTransition`).
+pub fn aabb_collides(world: &World, aabb: &Aabb) -> bool {
+    aabb_blocked(world, aabb)
+}
+
 /// L'AABB (dimensions du mob) touche-t-elle une boîte de collision de bloc ?
 fn aabb_blocked(world: &World, aabb: &Aabb) -> bool {
     let min_x = (aabb.min.x - EPSILON).floor() as i32;

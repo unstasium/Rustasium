@@ -297,6 +297,9 @@ impl App {
             // (`NearestLivingEntitySensor`, `HoglinSpecificSensor`,
             // `PiglinBruteSpecificSensor`) + diffusions inter-mobs.
             crate::entity::ai::assign_brain_contexts(&mut mobs, &world);
+            // Allay : `NearestItemSensor` (`WANTED_ITEM`) + vibrations
+            // jukebox/note block (le tick d'un mob ne voit pas les items).
+            crate::entity::ai::assign_allay_context(&mut mobs, &self.items, &world);
             // Passagers : la position suit le véhicule du tick précédent avant
             // le tick (le pilier du Ravager et le bébé piglin sur le hoglin).
             Mob::sync_mob_riders(&mut mobs);
@@ -475,6 +478,21 @@ impl App {
                     let mut clone_rng = self.rng;
                     let clone = Mob::new(MobKind::Shulker, pos, &mut clone_rng);
                     self.rng = clone_rng;
+                    summoned_mobs.push(clone);
+                }
+                // `Allay.duplicateAllay` (Allay.java:466-481) : améthyste
+                // donnée à un Allay dansant → second Allay au même endroit,
+                // cooldown 6000 et `CanDuplicate = false` sur les deux.
+                if mob.take_allay_duplicate() {
+                    let pos = mob.position;
+                    let mut dup_rng = self.rng;
+                    let mut clone = Mob::new(MobKind::Allay, pos, &mut dup_rng);
+                    self.rng = dup_rng;
+                    if let Some(st) = clone.allay.as_mut() {
+                        st.duplication_cooldown =
+                            crate::entity::mob::ALLAY_DUPLICATION_COOLDOWN;
+                        st.can_duplicate = false;
+                    }
                     summoned_mobs.push(clone);
                 }
                 // Abeille : `BeeEnterHiveGoal.start` (Bee.java:701-707) —
@@ -664,6 +682,48 @@ impl App {
                     self.rng = drop_rng;
                     self.items.push(entity);
                 }
+                // Items lâchés par les Brains V3 (`GoAndGiveItemsToTarget`,
+                // `Sniffer.dropSeed`, `Goat.dropHorn`) : position/vitesse
+                // explicites.
+                for drop in mob.take_pending_item_drops() {
+                    if drop.stack.count == 0 {
+                        continue;
+                    }
+                    let name = if drop.stack.item {
+                        crate::minecraft_data::item_name_by_id(drop.stack.id as u32)
+                            .unwrap_or("air")
+                    } else {
+                        crate::minecraft_data::block_name(drop.stack.id)
+                    };
+                    let item_id = if drop.stack.item {
+                        drop.stack.id
+                    } else {
+                        crate::minecraft_data::item_id_u16(name)
+                            .unwrap_or(drop.stack.id)
+                    };
+                    let block_id = if drop.stack.item {
+                        crate::app::gameplay::item_render_block(name)
+                    } else {
+                        drop.stack.id
+                    };
+                    let mut drop_rng = self.rng;
+                    let mut entity = crate::entity::ItemEntity::spawn_item(
+                        item_id,
+                        block_id,
+                        drop.stack.count as u32,
+                        drop.position.x.floor() as i32,
+                        drop.position.y.floor() as i32,
+                        drop.position.z.floor() as i32,
+                        &mut drop_rng,
+                    );
+                    self.rng = drop_rng;
+                    entity.position = drop.position;
+                    entity.prev_position = drop.position;
+                    if drop.velocity.magnitude2() > 1.0e-8 {
+                        entity.velocity = drop.velocity;
+                    }
+                    self.items.push(entity);
+                }
                 // Ambiance du mob (`entity.<mob>.ambient`) : tirage rare par
                 // tick (~1/200), comme les `ambientSoundInterval` Vanilla.
                 // Générateur local (mob + âge) pour ne pas perturber le RNG
@@ -773,6 +833,7 @@ impl App {
         // mob ne voit pas les autres).
         self.apply_piglin_hunt_broadcasts();
         self.piglin_pickup_items();
+        self.allay_pickup_items();
         // Coups de mêlée inter-mobs (golem, chasse au hoglin du piglin,
         // Zoglin/Hoglin/PiglinBrute) : dégâts, recul et **attaquant** sont
         // posés par le tick, puis appliqués ici (le mob ne peut pas emprunter
@@ -2583,6 +2644,42 @@ impl App {
                 }
             }
         }
+    }
+
+    /// `Allay.pickUpItem` / `InventoryCarrier.pickUpItem` : un Allay ramasse
+    /// les items au contact (`Mob.aiStep` : AABB gonflée de `ITEM_PICKUP_REACH`
+    /// (1,1,1)), tant que sa main porte un exemplaire du même item et que son
+    /// `SimpleContainer(1)` peut l'accepter (et hors cooldown de ramassage).
+    fn allay_pickup_items(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut items = std::mem::take(&mut self.items);
+        for mob in self.mobs.iter_mut() {
+            if mob.kind != MobKind::Allay || mob.is_dead() || !mob.allay_can_pick_up_loot() {
+                continue;
+            }
+            for item in items.iter_mut() {
+                if item.count == 0 || item.pickup_delay > 0 || item.item_id == 0 {
+                    continue;
+                }
+                let d = mob.position - item.position;
+                if d.x.abs() > 1.0 + mob.width() * 0.5
+                    || d.z.abs() > 1.0 + mob.width() * 0.5
+                    || d.y < -1.0
+                    || d.y > mob.height() + 1.0
+                {
+                    continue;
+                }
+                let count = item.count.min(u8::MAX as u32) as u8;
+                let mut stack = ItemStack::new_item(item.item_id, count);
+                if mob.allay_pick_up_item(&mut stack) {
+                    item.count = item.count.saturating_sub((count - stack.count) as u32);
+                }
+            }
+        }
+        items.retain(|item| item.count > 0);
+        self.items = items;
     }
 
     /// `PiglinAi.pickUpItem` (PiglinAi.java:221-245) : les piglins ramassent

@@ -109,15 +109,17 @@
 //     `Mob::crossbow_attack_tick`, encore hors sélecteur) ;
 //   - **Brain** (`XxxAi.makeBrain`) : les Brains **portés** ont un tick dédié
 //     hors sélecteur de buts (`Mob::tick_warden`, `tick_zoglin`,
-//     `tick_hoglin`, `tick_piglin_brute`, `piglin_tick`/
-//     `piglin_activity_tick`, et le contexte inter-entités
-//     `ai::assign_brain_contexts`/`assign_piglin_context`) — le Brain n'a ni
-//     priorités numériques ni `GoalSelector`, leur table ne garde que le
-//     strict nécessaire moteur (`Float` = port de `Swim.java`, `Breed` =
-//     port de `AnimalMakeLove.java`) documenté par mob. Les Brains encore
-//     **non portés** (allay, axolotl, camel, frog, goat, sniffer, villageois,
-//     dragon) gardent une table minimale (`Float`/`Breed`) ou vide ; leurs
-//     écarts sont détaillés dans `tables.rs` ;
+//     `tick_hoglin`, `tick_piglin_brute`, `tick_allay`, `tick_axolotl`,
+//     `tick_camel`, `tick_frog`, `tick_goat`, `tick_sniffer`, `piglin_tick`/
+//     `piglin_activity_tick`, et les contextes inter-entités
+//     `ai::assign_brain_contexts`/`assign_piglin_context`/`assign_allay_context`)
+//     — le Brain n'a ni priorités numériques ni `GoalSelector`, leur table ne
+//     garde que le strict nécessaire moteur (`Float` = port de `Swim.java`,
+//     `Breed` = port de `AnimalMakeLove.java`) documenté par mob. Les Brains
+//     encore **non portés** (villageois, dragon) gardent une table minimale ou
+//     vide ; les écarts détaillés de tous les Brains (V3 comprise : vol Allay,
+//     `Goal`/mémoire des six espèces, tâches hors périmètre) sont dans
+//     `tables.rs` ;
 //   - **vol** : porté par la physique de `mob.rs` — `noGravity` conditionnel
 //     (`FlyingMoveControl`) + `FlyingMoveControl` générique (perroquet `10,
 //     false`, abeille `20, true`, wither `10, false`), `FlyingMob.travel` sans
@@ -897,11 +899,21 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
         on_ground: bool,
         baby: bool,
         alive: bool,
+        size: i32,
+        in_water: bool,
     }
     let snapshot: Vec<Snap> = mobs
         .iter()
         .map(|m| {
             let eye = m.eye_position();
+            let x = m.position.x.floor() as i32;
+            let z = m.position.z.floor() as i32;
+            let feet = world.get_block_world(x, m.position.y.floor() as i32, z);
+            let mid = world.get_block_world(
+                x,
+                (m.position.y + m.height() * 0.5).floor() as i32,
+                z,
+            );
             Snap {
                 kind: m.kind,
                 position: m.position,
@@ -912,6 +924,9 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
                 on_ground: m.on_ground,
                 baby: m.baby,
                 alive: m.is_alive(),
+                size: m.size,
+                in_water: feet == crate::world::chunk::BLOCK_WATER
+                    || mid == crate::world::chunk::BLOCK_WATER,
             }
         })
         .collect();
@@ -1427,7 +1442,359 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
                 st.interact_peer = peer.map(|(j, _)| target_of(j));
                 mobs[i].piglin_brute = Some(st);
             }
+            MobKind::Axolotl => {
+                let Some(mut st) = mobs[i].axolotl.take() else {
+                    continue;
+                };
+                let is_hostile = |kind: MobKind| {
+                    matches!(kind, MobKind::Drowned | MobKind::Guardian | MobKind::ElderGuardian)
+                };
+                let is_hunt = |kind: MobKind| {
+                    matches!(
+                        kind,
+                        MobKind::Cod
+                            | MobKind::Salmon
+                            | MobKind::TropicalFish
+                            | MobKind::Pufferfish
+                            | MobKind::Squid
+                            | MobKind::GlowSquid
+                            | MobKind::Tadpole
+                    )
+                };
+                // `NEAREST_ATTACKABLE` (`AxolotlAttackablesSensor`, 8 blocs,
+                // cible dans l'eau, ligne de vue, `HAS_HUNTING_COOLDOWN` pour
+                // les proies de chasse).
+                let mut nearest: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i || !snapshot[j].alive || !snapshot[j].in_water {
+                        continue;
+                    }
+                    let s = snapshot[j];
+                    let d2 = (s.position - snapshot[i].position).magnitude2();
+                    if d2 > crate::entity::mob::AXOLOTL_TARGET_RANGE
+                        * crate::entity::mob::AXOLOTL_TARGET_RANGE
+                    {
+                        continue;
+                    }
+                    let ok = is_hostile(s.kind)
+                        || (is_hunt(s.kind) && st.hunting_cooldown == 0);
+                    if !ok {
+                        continue;
+                    }
+                    if !behaviors::has_line_of_sight(world, snapshot[i].eye, s.eye) {
+                        continue;
+                    }
+                    if nearest.map_or(true, |(_, bd)| d2 < bd) {
+                        nearest = Some((j, d2));
+                    }
+                }
+                st.nearest_attackable = nearest.map(|(j, _)| target_of(j));
+                // `NEAREST_VISIBLE_ADULT` (AdultSensor : même espèce adulte).
+                let mut adult: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i
+                        || snapshot[j].kind != MobKind::Axolotl
+                        || snapshot[j].baby
+                        || !visible_between(i, j)
+                    {
+                        continue;
+                    }
+                    let d2 = (snapshot[j].position - snapshot[i].position).magnitude2();
+                    if adult.map_or(true, |(_, bd)| d2 < bd) {
+                        adult = Some((j, d2));
+                    }
+                }
+                st.nearest_adult = adult.map(|(j, _)| target_of(j));
+                // `StopAttackingIfTargetInvalid` : la cible mob reste tant
+                // qu'elle est vivante et attaquable.
+                if let Some(t) = st.attack_mob {
+                    let idx = t.index;
+                    let ok = snapshot.get(idx).is_some_and(|s| {
+                        s.alive
+                            && s.in_water
+                            && (is_hostile(s.kind)
+                                || (is_hunt(s.kind) && st.hunting_cooldown == 0))
+                    });
+                    if ok {
+                        st.attack_mob = Some(target_of(idx));
+                    } else {
+                        st.attack_mob = None;
+                        st.unreachable_ticks = 0;
+                    }
+                }
+                mobs[i].axolotl = Some(st);
+            }
+            MobKind::Goat => {
+                let Some(mut st) = mobs[i].goat.take() else {
+                    continue;
+                };
+                // `NEAREST_VISIBLE_LIVING_ENTITIES` filtré par
+                // `RAM_TARGET_CONDITIONS` (hors chèvres, ≤ 16, ligne de vue).
+                let mut nearest: Option<(usize, f32)> = None;
+                let mut adult: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i || !snapshot[j].alive || !visible_between(i, j) {
+                        continue;
+                    }
+                    let s = snapshot[j];
+                    let d2 = (s.position - snapshot[i].position).magnitude2();
+                    if s.kind != MobKind::Goat
+                        && nearest.map_or(true, |(_, bd)| d2 < bd)
+                    {
+                        nearest = Some((j, d2));
+                    }
+                    if s.kind == MobKind::Goat
+                        && !s.baby
+                        && adult.map_or(true, |(_, bd)| d2 < bd)
+                    {
+                        adult = Some((j, d2));
+                    }
+                }
+                st.nearest_visible_mob = nearest.map(|(j, _)| target_of(j));
+                st.nearest_adult = adult.map(|(j, _)| target_of(j));
+                if let Some(t) = st.ram_entity_mob {
+                    if snapshot.get(t.index).is_some_and(|s| s.alive) {
+                        st.ram_entity_mob = Some(target_of(t.index));
+                    } else {
+                        st.ram_entity_mob = None;
+                    }
+                }
+                if let Some(t) = st.ram_candidate_mob {
+                    if snapshot.get(t.index).is_some_and(|s| s.alive) {
+                        st.ram_candidate_mob = Some(target_of(t.index));
+                    } else {
+                        st.ram_candidate_mob = None;
+                    }
+                }
+                mobs[i].goat = Some(st);
+            }
+            MobKind::Camel => {
+                let Some(mut st) = mobs[i].camel.take() else {
+                    continue;
+                };
+                let mut adult: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i
+                        || snapshot[j].kind != MobKind::Camel
+                        || snapshot[j].baby
+                        || !visible_between(i, j)
+                    {
+                        continue;
+                    }
+                    let d2 = (snapshot[j].position - snapshot[i].position).magnitude2();
+                    if adult.map_or(true, |(_, bd)| d2 < bd) {
+                        adult = Some((j, d2));
+                    }
+                }
+                st.nearest_adult = adult.map(|(j, _)| target_of(j));
+                mobs[i].camel = Some(st);
+            }
+            MobKind::Frog => {
+                let Some(mut st) = mobs[i].frog.take() else {
+                    continue;
+                };
+                // `FrogAttackablesSensor` : `Frog.canEat` (slime/magma cube
+                // taille 1), ≤ 10 blocs, cible non inatteignable, ligne de vue.
+                let mut nearest: Option<(usize, f32)> = None;
+                for j in 0..snapshot.len() {
+                    if j == i || !snapshot[j].alive {
+                        continue;
+                    }
+                    let s = snapshot[j];
+                    let edible = matches!(s.kind, MobKind::Slime | MobKind::MagmaCube)
+                        && s.size == 1;
+                    if !edible {
+                        continue;
+                    }
+                    let d = s.position - snapshot[i].position;
+                    let d2 = d.magnitude2();
+                    if d2 > 100.0 {
+                        continue;
+                    }
+                    if st
+                        .unreachable
+                        .iter()
+                        .any(|(idx, exp)| *idx == j && *exp > 0)
+                    {
+                        continue;
+                    }
+                    if !behaviors::has_line_of_sight(world, snapshot[i].eye, s.eye) {
+                        continue;
+                    }
+                    if nearest.map_or(true, |(_, bd)| d2 < bd) {
+                        nearest = Some((j, d2));
+                    }
+                }
+                st.nearest_attackable = nearest.map(|(j, _)| target_of(j));
+                if let Some(t) = st.attack_mob {
+                    let still_edible = snapshot.get(t.index).is_some_and(|s| {
+                        s.alive
+                            && matches!(s.kind, MobKind::Slime | MobKind::MagmaCube)
+                            && s.size == 1
+                    });
+                    if still_edible {
+                        st.attack_mob = Some(target_of(t.index));
+                    } else {
+                        st.attack_mob = None;
+                    }
+                }
+                mobs[i].frog = Some(st);
+            }
             _ => {}
+        }
+    }
+}
+
+/// Contexte inter-entités des **Brains V3** : Allay uniquement.
+///
+/// Remplace les senseurs que le tick d'un mob ne peut pas exécuter :
+///   - `NearestItemSensor` (`NEAREST_VISIBLE_WANTED_ITEM` : items dans
+///     l'AABB gonflée de (32, 16, 32), triés par distance, filtre
+///     `Allay.wantsToPickUp` puis `closerThan(32)` + ligne de vue) ;
+///   - `VibrationUser` + `JukeboxListener` : événements `NoteBlockPlay`
+///     (rayon 16) et `JukeboxPlay`/`JukeboxStopPlay` (rayon 10) lus dans
+///     `World::vibration_log` (curseur `AllayState::event_seq`) et
+///     `World::pending_note_blocks`.
+///
+/// Appelée par `app::mobs::update_mobs` avant les ticks (et par les tests).
+pub fn assign_allay_context(
+    mobs: &mut [Mob],
+    items: &[crate::entity::ItemEntity],
+    world: &crate::world::world::World,
+) {
+    use crate::world::game_event::GameEvent;
+
+    for i in 0..mobs.len() {
+        if mobs[i].kind != MobKind::Allay {
+            continue;
+        }
+        let Some(mut st) = mobs[i].allay.take() else {
+            continue;
+        };
+        // ── VibrationSystem/Allay.VibrationUser + JukeboxListener ──────────
+        let pos = mobs[i].position;
+        let center = Vector3::new(pos.x, pos.y + mobs[i].height() * 0.5, pos.z);
+        let in_range = |src: [f64; 3], radius: f32| -> bool {
+            let d = Vector3::new(src[0] as f32, src[1] as f32, src[2] as f32) - center;
+            d.magnitude2() <= radius * radius
+        };
+        let mut new_events: Vec<(u64, GameEvent, [f64; 3])> = Vec::new();
+        for entry in &world.vibration_log {
+            if entry.0 > st.event_seq {
+                new_events.push(*entry);
+            }
+        }
+        st.event_seq = world.next_vibration_seq.max(st.event_seq);
+        for (_, event, src) in new_events {
+            match event {
+                GameEvent::JukeboxPlay => {
+                    if in_range(src, crate::entity::mob::ALLAY_JUKEBOX_RADIUS) {
+                        let bpos = [
+                            src[0].floor() as i32,
+                            src[1].floor() as i32,
+                            src[2].floor() as i32,
+                        ];
+                        if !st.dancing {
+                            st.jukebox_pos = Some(bpos);
+                            st.dancing = true;
+                        }
+                    }
+                }
+                GameEvent::JukeboxStopPlay => {
+                    let bpos = [
+                        src[0].floor() as i32,
+                        src[1].floor() as i32,
+                        src[2].floor() as i32,
+                    ];
+                    if st.jukebox_pos == Some(bpos) || st.jukebox_pos.is_none() {
+                        st.jukebox_pos = None;
+                        st.dancing = false;
+                    }
+                }
+                GameEvent::NoteBlockPlay => {
+                    if in_range(src, crate::entity::mob::BRAIN_SENSOR_RANGE) {
+                        let bpos = [
+                            src[0].floor() as i32,
+                            src[1].floor() as i32,
+                            src[2].floor() as i32,
+                        ];
+                        match st.liked_noteblock_pos {
+                            None => {
+                                st.liked_noteblock_pos = Some(bpos);
+                                st.liked_noteblock_cooldown =
+                                    crate::entity::mob::ALLAY_NOTEBLOCK_COOLDOWN;
+                            }
+                            Some(p) if p == bpos => {
+                                st.liked_noteblock_cooldown =
+                                    crate::entity::mob::ALLAY_NOTEBLOCK_COOLDOWN;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (bpos, _, _) in &world.pending_note_blocks {
+            let arr = [bpos.0, bpos.1, bpos.2];
+            let src = [bpos.0 as f64 + 0.5, bpos.1 as f64, bpos.2 as f64 + 0.5];
+            if in_range(src, crate::entity::mob::BRAIN_SENSOR_RANGE) {
+                match st.liked_noteblock_pos {
+                    None => {
+                        st.liked_noteblock_pos = Some(arr);
+                        st.liked_noteblock_cooldown =
+                            crate::entity::mob::ALLAY_NOTEBLOCK_COOLDOWN;
+                    }
+                    Some(p) if p == arr => {
+                        st.liked_noteblock_cooldown =
+                            crate::entity::mob::ALLAY_NOTEBLOCK_COOLDOWN;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // ── NearestItemSensor ──────────────────────────────────────────────
+        // Remet l'état pour que `allay_wants_to_pickup` lise l'inventaire.
+        mobs[i].allay = Some(st);
+        let eye = mobs[i].eye_position();
+        let width = mobs[i].width();
+        let height = mobs[i].height();
+        let mut best: Option<(usize, f32, Vector3<f32>)> = None;
+        for (j, item) in items.iter().enumerate() {
+            if item.item_id == 0 || item.count == 0 {
+                continue;
+            }
+            let d = item.position - pos;
+            if d.x.abs() > 32.0 + width * 0.5
+                || d.z.abs() > 32.0 + width * 0.5
+                || d.y.abs() > 16.0 + height
+            {
+                continue;
+            }
+            let count = item.count.min(u8::MAX as u32) as u8;
+            let stack = crate::inventory::ItemStack::new_item(item.item_id, count);
+            if !mobs[i].allay_wants_to_pickup(&stack) {
+                continue;
+            }
+            if d.magnitude() >= crate::entity::mob::ALLAY_WANTED_ITEM_RANGE {
+                continue;
+            }
+            let item_center = item.position
+                + Vector3::new(
+                    0.0,
+                    crate::entity::ITEM_HEIGHT * 0.5,
+                    0.0,
+                );
+            if !behaviors::has_line_of_sight(world, eye, item_center) {
+                continue;
+            }
+            let d2 = d.magnitude2();
+            if best.map_or(true, |(_, bd, _)| d2 < bd) {
+                best = Some((j, d2, item.position));
+            }
+        }
+        if let Some(st) = mobs[i].allay.as_mut() {
+            st.wanted_item = best.map(|(_, _, p)| p);
         }
     }
 }

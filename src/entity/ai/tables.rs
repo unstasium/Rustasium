@@ -17,7 +17,11 @@
 // Brain : `registerGoals()` est vide pour les mobs à Brain (`Camel.java:122`,
 // `AllayAi`, `WardenAi`…) ; leur table ne garde que le strict nécessaire
 // moteur — `Float` (port de `Swim.java:8-12`) et/ou `Breed` (port de
-// `AnimalMakeLove.java:12`) — avec des priorités moteur documentées.
+// `AnimalMakeLove.java:12`) — avec des priorités moteur documentées. Les
+// Brains V3 Allay, Axolotl, Camel, Frog, Goat et Sniffer sont portés hors
+// `GoalSelector` par des ticks dédiés (`Mob::tick_*`) + contextes
+// (`ai::assign_brain_contexts`, `ai::assign_allay_context`) ; les commentaires
+// de leurs constantes ci-dessous détaillent portage et écarts restants.
 
 use super::targeting::{
     tg, HurtBySpec, NearestExtra, NearestSpec, ResetAngerSpec, TargetClass, TargetGoalKind,
@@ -600,25 +604,97 @@ const SLIME: &[GoalSpec] = &[g(1, Goal::SlimeJump)];
 
 // ── Mobs à Brain : table minimale moteur (cf. doc de module) ────────────────
 
-/// AllayAi.java:62 : `new Swim(0.8F)` (Brain CORE) → `Float` moteur.
-/// Non portables : vol, collecte d'items, note blocks, reproduction par cœur.
+/// AllayAi.java:62 : `new Swim(0.8F)` (Brain CORE) → `Float` moteur. Le Brain
+/// complet est porté par `Mob::tick_allay` + `ai::assign_allay_context` +
+/// `app::mobs` (hors `GoalSelector`) : vol `FlyingMoveControl(20, true)` /
+/// `FlyingPathNavigation`, `AnimalPanic(2.5)`, collecte d'items
+/// (`NearestItemSensor` 32×16×32, `GoToWantedItem` 1.75), dépôt
+/// (`GoAndGiveItemsToTarget` 2.25, jet 1 item dans 3 blocs, cooldown 60,
+/// `entity.allay.item_thrown`), `StayCloseToTarget` (4/16/2.25), `RunOne`
+/// RandomStroll.fly / regard / `DoNothing(30, 60)`, danse juke-box (rayon
+/// 10), `hearNoteblock` (cooldown 600, rayon 16), soin 1 PV/10 ticks,
+/// duplication améthyste (cooldown 6000, `CanDuplicate`) et interaction
+/// joueur (`entity.allay.item_given`/`item_taken`, immunité du joueur aimé).
+/// Écarts : pas de `GameEvent`/vibration du Warden pour Allay (journal
+/// `vibration_log` lu par curseur), pas de drop d'équipement/inventaire à la
+/// mort, pas de NBT `Inventory`/`DuplicationCooldown`/`CanDuplicate`, les
+/// potions ne sont pas comparées dans `allayConsidersItemEqual`, taille de
+/// pile approchée (64/16/1), `LIKED_PLAYER` réduit au joueur local.
 const ALLAY: &[GoalSpec] = &[g(0, Goal::Float)];
 
-/// AxolotlAi.java:74 : `AnimalMakeLove(AXOLOTL, 0.2F)` ; nage/jeu/jouer-mort
-/// (Brain) non portés. `Float` = port de `Swim.java`.
+/// AxolotlAi.java:74 : `AnimalMakeLove(AXOLOTL, 0.2F)` ; Brain porté par
+/// `Mob::tick_axolotl` + `ai::assign_brain_contexts` (hors `GoalSelector`) :
+/// IDLE (`FollowTemptation` 0.5 eau / 0.15 terre, `BabyFollowAdult` 5..16
+/// 0.6/0.15, `StartAttacking` sur `NEAREST_ATTACKABLE` — drowned/gardien/
+/// elder-gardien et proies `AXOLOTL_HUNT_TARGETS` poissons/calmars/têtards
+/// dans l'eau à ≤ 8 blocs sans `HAS_HUNTING_COOLDOWN`, `TryFindWater(6,0.15)`,
+/// `RandomStroll.swim(0.5)`/`stroll(0.15)`/`SetWalkTargetFromLookTarget`),
+/// FIGHT (`MeleeAttack(20)` dégâts 2, portée 1.5+2×largeur cible, son
+/// `entity.axolotl.attack`, `HAS_HUNTING_COOLDOWN` 2400 à la sortie),
+/// PLAY_DEAD (`Axolotl.hurt` 1/3 si PV etc → `PLAY_DEAD_TICKS` 200, eau
+/// requise, `ValidatePlayDead`, Régénération 200, contrôles de regard/move
+/// gelés). Écarts : `onStopAttacking` (Régénération au joueur tueur) non
+/// modélisé, nage 3D approchée (A* horizontal + correction verticale),
+/// `PlayDead` hors bulle (seule l'eau est testée), `LIKED`/bucket/SpawnGroup
+/// non portés, `HAS_HUNTING_COOLDOWN` appliqué via le contexte de tick.
+/// `Float`/`Breed` restent pour compatibilité de table.
 const AXOLOTL: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 
 /// CamelAi.java:64 `Swim(0.8F)`, :68 `AnimalMakeLove(CAMEL, 1.0F)` — le
-/// `registerGoals()` de Camel.java:122 est **vide**. Non portables : dashing,
-/// s'asseoir, panique (Brain), navigation 2 blocs de haut.
+/// `registerGoals()` de Camel.java:122 est **vide**. Brain porté par
+/// `Mob::tick_camel` + `ai::assign_brain_contexts` : CORE `Swim(0.8)` (via
+/// `Float`), `CamelPanic(4.0)` (standUpInstantly), IDLE AnimalMakeLove 1.0,
+/// FollowTemptation 2.5 (cactus), BabyFollowAdult 5..16 2.5 (gardé par
+/// `!refuseToMove`), RandomLookAround (150..250, 30°), RunOne stroll 2.0 /
+/// SetWalkTargetFromLookTarget(2.0,3) / `RandomSitting(20)`
+/// (`minimalPoseTicks` 400, assis/debout, `entity.camel.sit`/`stand`),
+/// `DoNothing(30,60)`, pose `LAST_POSE_CHANGE_TICK` (transition 40/52 ticks,
+/// `refuseToMove` gèle le déplacement), `dashCooldown` 55 / `dashing` /
+/// `entity.camel.dash_ready` et `actuallyHurt` → standUpInstantly. Écarts :
+/// monte joueur/dash (`executeRidersJump`) non reliés au contrôle (Camel
+/// n'est pas `is_horse_like`), `onLeashDistance`, `travel` monture et
+/// `CamelMoveControl` 2 blocs de haut non modélisés ; horloge de pose interne.
 const CAMEL: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 
-/// FrogAi.java:82 `AnimalMakeLove(FROG, 1.0F)` ; sauts/nage/langue (Brain)
-/// non portés.
+/// FrogAi.java:82 `AnimalMakeLove(FROG, 1.0F)` ; Brain porté par
+/// `Mob::tick_frog` + `ai::assign_brain_contexts` : IDLE (AnimalMakeLove 1.0,
+/// FollowTemptation 1.25 slime_ball, StartAttacking `NEAREST_ATTACKABLE`
+/// slime/magma cube taille 1 à ≤ 10, TryFindLand(6,1.0),
+/// RandomStroll/regard/`Croak` 60 ticks/onGround), SWIM (tempt, attaque,
+/// TryFindLand(8,1.5), RandomStroll.swim 0.75/stroll 1.0/regard), LAY_SPAWN
+/// (`IS_PREGNANT`, TryFindLandNearWater(8,1.0), TryLaySpawnOnWaterNearLand
+/// `frogspawn`), LONG_JUMP (`LongJumpToRandomPos` 100..140, 2×4, 1.5 +
+/// `LongJumpToPreferredBlock` nénuphar/dripleaf 50 %, `LongJumpMidJump` son
+/// `entity.frog.step` vol 2), TONGUE (`ShootTongue` : langue 100 ticks,
+/// traction 0.75 à < 1.75, capture 6, eat 10 ticks, dégâts 10, sons tongue/
+/// eat vol 2, cibles inatteignables 5×100 ticks). Écarts : variante biome
+/// froid/tempéré/chaud non sélectionnée (champ `FrogState::variant` défaut
+/// tempéré ; froglight du tongue sans variante), ponte (`IS_PREGNANT`) non
+/// reliée à `resolve_breeding` (qui crée encore un bébé), `Frog.canEat`
+/// limité à Slime/MagmaCube du registre (taille 1), nage 3D/physique de
+/// `SmoothSwimmingMoveControl` approchée, `onGround`/lave via monde.
 const FROG: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 
-/// GoatAi.java:76 `Swim(0.8F)`, :80 `AnimalMakeLove(GOAT, 1.0F)` ; ram/charge
-/// (Brain) non portés.
+/// GoatAi.java:76 `Swim(0.8F)`, :80 `AnimalMakeLove(GOAT, 1.0F)` ; Brain
+/// porté par `Mob::tick_goat` + `ai::assign_brain_contexts` : IDLE
+/// AnimalMakeLove 1.0, FollowTemptation 1.25 (blé), BabyFollowAdult 5..16
+/// 1.25, RunOne stroll 1.0/look/`DoNothing(30,60)`, `AnimalPanic(2.0)`,
+/// LONG_JUMP (`LongJumpToRandomPos` 600..1200, 5×5, 1.5, `LongJumpMidJump` son
+/// `entity.goat.step` vol 2, cooldown moitié en échec), RAM
+/// (`PrepareRamNearestTarget` : cible combat hors chèvre ≤ 16, ligne droite
+/// 4..7 blocs walkable/reachable, préparation 20 ticks tête baissée, timeout
+/// 160, échec cooldown 600/100 hurlante ; `RamTarget` : vitesse 3.0, impact
+/// AABB, dégâts 2/1, recul
+/// `clamp(getSpeed×1.65,0.2,3)+0.25×effets × (2.5/1.0)`,
+/// `entity.goat.ram_impact`, casse de corne sur bois/logs + drop
+/// `goat_horn`/son horn_break, cooldown 600..6000 ou 100..300 hurlante,
+/// `LongJump`/`Ram` cooldowns initiaux `finalizeSpawn`, 2 % hurlante,
+/// 10 % corne manquante). Écarts : `snaps_goat_horn` approché par suffixe de
+/// nom (`_log/_wood/_stem/_hyphae/_mushroom_stem`), cible AABB limitée à la
+/// cible courante (pas tous les `getNearbyEntities` du tick), bouclier
+/// (`damageSourceBlocked`) non modélisé côté mob, créations `ITEM` de corne
+/// par file différée, sons hurlants portés, monture/`isScreamingGoat` NBT non
+/// exportés.
 const GOAT: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 
 /// HoglinAi.java:73 `AnimalMakeLove(HOGLIN, 0.6F)` ; pas de `Swim` dans le
@@ -678,7 +754,26 @@ const PIGLIN: &[GoalSpec] = &[
 const PIGLIN_BRUTE: &[GoalSpec] = &[];
 
 /// SnifferAi.java:76 `Swim(0.8F)`, :93 `AnimalMakeLove(SNIFFER, 1.0F)` ;
-/// fouille/creusage (Brain) non portés.
+/// Brain porté par `Mob::tick_sniffer` : CORE `Swim(0.8)` (via `Float`),
+/// `AnimalPanic(2.0)` avec `resetSniffing`, `MoveToTargetSink`, IDLE
+/// AnimalMakeLove 1.0 / FollowTemptation 1.25 (torchflower_seeds, close 2.5
+/// bébé / 3.5 adulte) / `FeelingHappy(40,100)` / RunOne
+/// SetWalkTargetFromLookTarget / `Scenting(40,80)` / `Sniffing(40,80,
+/// calculateDigPosition 5 tirages LandRandomPos 10+2i×3)` / regard joueur /
+/// `RandomStroll(1.0)` / `DoNothing(5,20)`, SNIFF `Searching` (600 ticks,
+/// `SNIFFER_SNIFFING_TARGET`, WALK_TARGET), DIG `Digging(160,180)` (son
+/// `entity.sniffer.digging_stop` via RISING) + `FinishedDigging(40)` (explored
+/// 20 positions, `SNIFFER_HAPPY`, `SNIFF_COOLDOWN` 9600), graines
+/// `gameplay/sniffer_digging` (torchflower_seeds/pitcher_pod) lâchées à +120
+/// ticks au bloc de tête + son `entity.sniffer.drop_seed`, sons scenting/
+/// sniffing/happy, canSniff/canDig (tag 8 blocs dirt/grass/podzol/coarse/
+/// rooted/moss/mud/muddy_mangrove). Écarts : bloc creusé conservé dans
+/// `dig_pos` (bloc sous la tête au départ, repli cible) pour rester stable
+/// hors géométrie exacte, `Sniffer.spawnChildFromBreeding` œuf non modélisé
+/// (resolve_breeding crée un bébé), baby grow 48000 existe ; particules
+/// BLOCK/SHAKE et `entity.sniffer.searching` client non émis côté serveur,
+/// `canMate` limité aux états IDLING/SCENTING/FEELING_HAPPY non vérifié sur
+/// le partenaire.
 const SNIFFER: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 
 /// Villager.makeBrain (VillagerAi) : métiers, POI, sommeil, commerce non

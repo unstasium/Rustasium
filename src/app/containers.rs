@@ -38,6 +38,17 @@ struct ContainerAdvancementSnapshot {
     /// sélections valides jouent `ui.*.select_*` (comme `clickMenuButton`).
     stonecutter_recipes: usize,
     loom_selectable: usize,
+    /// `recipe_crafted` : recette et ingrédients de la grille avant le clic.
+    craft_recipe: Option<String>,
+    craft_ingredients: Vec<crate::advancements::ItemSnapshot>,
+    craft_grid: [ItemStack; 9],
+    craft_result: Option<ItemStack>,
+    /// `brewed_potion` : fioles avant l'action (retrait d'une potion brassée).
+    brew_bottles: [Option<crate::container::brewing::BrewedPotion>; 3],
+    /// `recipe_crafted` (forge) : modèle de trim + résultat avant l'action.
+    smithing_template: Option<String>,
+    smithing_is_trim: bool,
+    smithing_result: Option<ItemStack>,
 }
 
 impl App {
@@ -85,7 +96,7 @@ impl App {
                     // carburant s'ajoute par interaction, pas par un écran.
                     _ => return false,
                 };
-                let slots = {
+                let (slots, unpacked_loot_table) = {
                     let mut rng = self.rng;
                     let Some(cart) = self.worlds.minecarts.get_mut(i) else {
                         return false;
@@ -94,10 +105,14 @@ impl App {
                     // `ContainerEntity.unpackChestVehicleLootTable` : la table
                     // de butin du wagonnet de mineshaft est tirée à la première
                     // ouverture.
-                    cart.unpack_loot(&mut rng);
+                    let loot_table = cart.loot_table.clone();
+                    let unpacked = cart.unpack_loot(&mut rng);
                     self.rng = rng;
-                    cart.inventory.clone()
+                    (cart.inventory.clone(), if unpacked { loot_table } else { None })
                 };
+                if let Some(table) = unpacked_loot_table {
+                    self.advancement_container_loot(&table);
+                }
                 if self.container.is_some() {
                     self.close_container();
                 }
@@ -575,9 +590,18 @@ impl App {
         state.double = partner.is_some();
         // Coffre de structure : tirage **paresseux** de la table à la première
         // ouverture (`unpackLootTable`), une seule fois (la table est effacée).
+        let loot_table = state
+            .loot_table
+            .and_then(crate::minecraft_data::loot::table_name)
+            .map(str::to_string);
         let mut rng = self.rng;
-        state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot(&mut rng);
         self.rng = rng;
+        if unpacked {
+            if let Some(table) = loot_table {
+                self.advancement_container_loot(&table);
+            }
+        }
         // `ChestBlockEntity.startOpen` → `ContainerOpenersCounter.incrementOpeners`
         // → `blockEvent(1, openCount)` → `ChestLidController.shouldBeOpen`.
         state.start_open();
@@ -665,9 +689,18 @@ impl App {
         if state.loot_table.is_none() {
             state.loot_table = block_entity::take_pending_chest_loot(pos);
         }
+        let loot_table = state
+            .loot_table
+            .and_then(crate::minecraft_data::loot::table_name)
+            .map(str::to_string);
         let mut rng = self.rng;
-        state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot(&mut rng);
         self.rng = rng;
+        if unpacked {
+            if let Some(table) = loot_table {
+                self.advancement_container_loot(&table);
+            }
+        }
         let mut c = Container::new_barrel(pos, state);
         c.refresh();
         self.container = Some(c);
@@ -737,9 +770,18 @@ impl App {
         if state.loot_table.is_none() {
             state.loot_table = block_entity::take_pending_chest_loot(pos);
         }
+        let loot_table = state
+            .loot_table
+            .and_then(crate::minecraft_data::loot::table_name)
+            .map(str::to_string);
         let mut rng = self.rng;
-        state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot(&mut rng);
         self.rng = rng;
+        if unpacked {
+            if let Some(table) = loot_table {
+                self.advancement_container_loot(&table);
+            }
+        }
         // `ShulkerBoxBlockEntity.startOpen` : openCount 0 → 1 (animation
         // OPENING) + événement de bloc.
         state.start_open();
@@ -859,9 +901,18 @@ impl App {
         if state.loot_table.is_none() {
             state.loot_table = pending;
         }
+        let loot_table = state
+            .loot_table
+            .and_then(crate::minecraft_data::loot::table_name)
+            .map(str::to_string);
         let mut rng = self.rng;
-        state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot(&mut rng);
         self.rng = rng;
+        if unpacked {
+            if let Some(table) = loot_table {
+                self.advancement_container_loot(&table);
+            }
+        }
         let mut c = Container::new_dispenser(pos, state);
         c.refresh();
         self.container = Some(c);
@@ -2191,12 +2242,14 @@ impl App {
                 p.position.z as f64,
             ]
         });
+        let mut constructed_beacons: Vec<i32> = Vec::new();
         for pos in positions {
             let Some(block_entity::BlockEntity::Beacon(mut state)) =
                 block_entity::take(pos)
             else {
                 continue;
             };
+            let previous_levels = state.levels;
             // `updateBase` : la pyramide n'est comptée qu'avec un faisceau
             // existant côté Vanilla ; le coût est négligeable ici.
             state.levels = beacon::update_base(
@@ -2206,6 +2259,20 @@ impl App {
                 pos.2,
                 0,
             );
+            // `BeaconBlockEntity.tick` : transition `levels == 0` → `> 0` avec
+            // un joueur dans l'AABB `inflate(10, 5, 10)` autour de la balise
+            // → `CONSTRUCT_BEACON.trigger(player, levels)`.
+            if previous_levels <= 0 && state.levels > 0 {
+                if let Some(p) = player {
+                    if (p[0] - pos.0 as f64).abs() <= 10.0
+                        && (p[2] - pos.2 as f64).abs() <= 10.0
+                        && p[1] >= pos.1 as f64 - 4.0 - 5.0
+                        && p[1] <= pos.1 as f64 + 5.0
+                    {
+                        constructed_beacons.push(state.levels);
+                    }
+                }
+            }
             state.beam_sections = if state.levels > 0 {
                 beacon::beam_sections(
                     |x, y, z| world.get_block_world(x, y, z),
@@ -2235,6 +2302,10 @@ impl App {
                 }
             }
             block_entity::store(pos, block_entity::BlockEntity::Beacon(state));
+        }
+        drop(world);
+        for level in constructed_beacons {
+            self.advancement_construct_beacon(level);
         }
     }
 
@@ -5153,6 +5224,18 @@ impl App {
         }
         // Obtenir le résultat débloque les recettes qui l'utilisent.
         recipe_book::note_stack(result);
+        // `ResultSlot.onTake` → `RECIPE_CRAFTED.trigger` : la recette
+        // `placeRecipe(shift)` a consommé les ingrédients depuis l'inventaire
+        // (`ingredients` non conservés par ce chemin → liste vide, honnête).
+        if let Some(source) = recipe
+            .source()
+            .or_else(|| recipe.stonecutting().map(|r| r.source.as_str()))
+            .or_else(|| recipe.smithing_transform().map(|r| r.source.as_str()))
+        {
+            let id = source.trim_end_matches(".json");
+            let id = id.strip_prefix("minecraft:").unwrap_or(id);
+            let _ = self.advancement_recipe_crafted(id, Vec::new());
+        }
         true
     }
 
@@ -5259,6 +5342,14 @@ impl App {
                 inventory: self.inventory.slots.to_vec(),
                 stonecutter_recipes: 0,
                 loom_selectable: 0,
+                craft_recipe: None,
+                craft_ingredients: Vec::new(),
+                craft_grid: [ItemStack::EMPTY; 9],
+                craft_result: None,
+                brew_bottles: [None; 3],
+                smithing_template: None,
+                smithing_is_trim: false,
+                smithing_result: None,
             };
         };
         let (merchant_uses, merchant_sells) = match &c.merchant {
@@ -5267,6 +5358,14 @@ impl App {
                 m.offers().iter().map(|offer| offer.sell).collect(),
             ),
             None => (Vec::new(), Vec::new()),
+        };
+        let (craft_recipe, craft_ingredients) = Self::advancement_craft_snapshot(c);
+        let smithing_result = c.smithing.result().map(|output| output.stack());
+        let smithing_is_trim = c.smithing.result().and_then(|o| o.trim()).is_some();
+        let smithing_template = if smithing_result.is_some() {
+            Self::advancement_item_name(&c.smithing.template).map(str::to_string)
+        } else {
+            None
         };
         ContainerAdvancementSnapshot {
             merchant_uses,
@@ -5277,7 +5376,60 @@ impl App {
             inventory: self.inventory.slots.to_vec(),
             stonecutter_recipes: c.stonecutter.recipe_count(),
             loom_selectable: c.loom.selectable.len(),
+            craft_recipe,
+            craft_ingredients,
+            craft_grid: c.grid,
+            craft_result: c.result,
+            brew_bottles: c.brewing.bottles,
+            smithing_template,
+            smithing_is_trim,
+            smithing_result,
         }
+    }
+
+    /// Recette façonnée/sans forme correspondant à la grille ouverte et piles
+    /// d'ingrédients (instantanés complets pour `RecipeCraftedTrigger`).
+    fn advancement_craft_snapshot(
+        c: &crate::container::Container,
+    ) -> (Option<String>, Vec<crate::advancements::ItemSnapshot>) {
+        if c.kind.grid_dim() == 0 {
+            return (None, Vec::new());
+        }
+        let d = c.dim();
+        let mut cells: [Option<ItemStack>; 9] = [None; 9];
+        let mut ingredients = Vec::new();
+        let mut row = 0;
+        while row < d {
+            let mut col = 0;
+            while col < d {
+                let index = row * d + col;
+                let stack = c.grid[index];
+                if !stack.is_empty() {
+                    cells[row * 3 + col] = Some(stack);
+                    if let Some(snapshot) =
+                        Self::advancement_item_snapshot(stack, c.grid_meta[index].as_ref())
+                    {
+                        ingredients.push(snapshot);
+                    }
+                }
+                col += 1;
+            }
+            row += 1;
+        }
+        let source = crate::minecraft_data::match_crafting_recipe(&cells, d)
+            .map(|recipe| recipe.source.as_str())
+            .or_else(|| {
+                crate::minecraft_data::match_shapeless_recipe(&cells, d)
+                    .map(|recipe| recipe.source.as_str())
+            });
+        let recipe = source.map(|source| {
+            source
+                .trim_end_matches(".json")
+                .strip_prefix("minecraft:")
+                .unwrap_or(source.trim_end_matches(".json"))
+                .to_string()
+        });
+        (recipe, ingredients)
     }
 
     /// Verse au joueur l'expérience gagnée dans la fenêtre ouverte (fonte).
@@ -5304,6 +5456,9 @@ impl App {
         let mut traded: Option<&'static str> = None;
         let mut enchanted: Option<&'static str> = None;
         let mut anvil_taken: Option<&'static str> = None;
+        let mut crafted: Option<(String, Vec<crate::advancements::ItemSnapshot>)> = None;
+        let mut brewed: Option<Option<String>> = None;
+        let mut smithed_trim: Option<String> = None;
         {
             let Some(c) = &self.container else { return };
             if let Some(m) = &c.merchant {
@@ -5337,6 +5492,38 @@ impl App {
                     }
                 }
             }
+            if let Some(recipe) = &before.craft_recipe {
+                if result_slot == Some(SlotRef::Result)
+                    && (c.grid != before.craft_grid
+                        || c.result != before.craft_result
+                        || c.cursor != before.cursor
+                        || before.inventory.as_slice() != self.inventory.slots)
+                {
+                    crafted = Some((recipe.clone(), before.craft_ingredients.clone()));
+                }
+            }
+            if let Some(SlotRef::Brew(index)) = result_slot {
+                let index = index as usize;
+                if index < 3 {
+                    if let Some(previous) = before.brew_bottles[index] {
+                        if c.brewing.bottle(index) != Some(previous) {
+                            brewed = Some(Some(Self::advancement_potion_id(previous)));
+                        }
+                    }
+                }
+            }
+            if before.smithing_is_trim && result_slot == Some(SlotRef::Smithing(3)) {
+                if let Some(template) = &before.smithing_template {
+                    let after_result = c.smithing.result().map(|output| output.stack());
+                    let moved = c.cursor != before.cursor
+                        || before.inventory.as_slice() != self.inventory.slots;
+                    if after_result != before.smithing_result || moved {
+                        // `SmithingResultSlot` → `RECIPE_CRAFTED` : le fichier
+                        // Vanilla est `<modèle>_smithing_trim.json`.
+                        smithed_trim = Some(format!("{template}_smithing_trim"));
+                    }
+                }
+            }
         }
         if let Some(item) = traded {
             let _ = self.advancement_villager_traded(item);
@@ -5346,6 +5533,47 @@ impl App {
         }
         if let Some(item) = anvil_taken {
             let _ = self.advancement_item_enchanted(item);
+        }
+        if let Some((recipe, ingredients)) = crafted {
+            let _ = self.advancement_recipe_crafted(&recipe, ingredients);
+        }
+        if let Some(potion) = brewed {
+            let _ = self.advancement_brewed_potion(potion.as_deref());
+        }
+        if let Some(recipe) = smithed_trim {
+            let _ = self.advancement_recipe_crafted(&recipe, Vec::new());
+        }
+    }
+
+    /// Identifiant Vanilla (`Potion` du registre) d'une potion brassée.
+    fn advancement_potion_id(potion: crate::container::brewing::BrewedPotion) -> String {
+        use crate::container::brewing::{PotionKind as K, PotionVariant as V};
+        let base = match potion.kind {
+            K::Water => "water",
+            K::Mundane => "mundane",
+            K::Thick => "thick",
+            K::Awkward => "awkward",
+            K::NightVision => "night_vision",
+            K::Invisibility => "invisibility",
+            K::Leaping => "leaping",
+            K::Slowness => "slowness",
+            K::Swiftness => "swiftness",
+            K::Healing => "healing",
+            K::Harming => "harming",
+            K::Poison => "poison",
+            K::Regeneration => "regeneration",
+            K::FireResistance => "fire_resistance",
+            K::WaterBreathing => "water_breathing",
+            K::Strength => "strength",
+            K::Weakness => "weakness",
+            K::Luck => "luck",
+            K::SlowFalling => "slow_falling",
+            K::TurtleMaster => "turtle_master",
+        };
+        match potion.variant {
+            V::Normal => base.to_string(),
+            V::Long => format!("long_{base}"),
+            V::Strong => format!("strong_{base}"),
         }
     }
 
@@ -10256,5 +10484,138 @@ mod tests {
             other => panic!("jigsaw attendu, obtenu {other:?}"),
         }
         crate::world::block_entity::clear_registry();
+    }
+
+    // ── Advancements étendus : émissions conteneur ──────────────────────────
+
+    #[test]
+    fn advancements_etendus_forge_et_alambic() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        let item = |name: &str| {
+            let id = crate::minecraft_data::item_id_u16(name)
+                .unwrap_or_else(|| panic!("item {name}"));
+            ItemStack::new_item(id, 1)
+        };
+
+        // `recipe_crafted` (trim de forge) : coast sur plastron diamant + or.
+        app.open_smithing((0, 64, 0));
+        {
+            let c = app.container.as_mut().unwrap();
+            c.smithing.set_slots(
+                item("coast_armor_trim_smithing_template"),
+                item("diamond_chestplate"),
+                item("gold_ingot"),
+            );
+            assert!(c.smithing.result().is_some(), "trim coast valide");
+        }
+        let before_level = app.worlds.experience.level;
+        let before = app.container_advancement_snapshot();
+        assert_eq!(
+            before.smithing_template.as_deref(),
+            Some("coast_armor_trim_smithing_template")
+        );
+        assert!(before.smithing_is_trim);
+        {
+            let c = app.container.as_mut().unwrap();
+            c.click(SlotRef::Smithing(3), false, &mut app.inventory);
+        }
+        app.finish_container_action(before_level, &before, Some(SlotRef::Smithing(3)));
+        assert!(
+            app.advancement_done("adventure/trim_with_any_armor_pattern"),
+            "recipe_crafted trim coast"
+        );
+        app.close_container();
+
+        // `brewed_potion` : retrait d'une potion de l'alambic.
+        let mut app = test_app();
+        app.open_brewing((0, 64, 0));
+        {
+            let c = app.container.as_mut().unwrap();
+            c.brewing.set_bottle(
+                0,
+                Some(crate::container::brewing::BrewedPotion::new(
+                    crate::container::brewing::PotionKind::Swiftness,
+                )),
+            );
+        }
+        let before_level = app.worlds.experience.level;
+        let before = app.container_advancement_snapshot();
+        assert!(before.brew_bottles[0].is_some());
+        {
+            let c = app.container.as_mut().unwrap();
+            c.click(SlotRef::Brew(0), false, &mut app.inventory);
+        }
+        app.finish_container_action(before_level, &before, Some(SlotRef::Brew(0)));
+        assert!(
+            app.advancement_done("nether/brew_potion"),
+            "brewed_potion (retrait d'une potion brassée)"
+        );
+        app.close_container();
+    }
+
+    #[test]
+    fn advancements_etendus_loot_coffre_et_balise() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+
+        // `player_generates_container_loot` : coffre de bastion.
+        let pos = (160, 64, 160); // chunk (10, 10)
+        let chest_id = block_entity::chest::chest_block_id();
+        if let Ok(mut world) = app.world.lock() {
+            world.get_or_create_chunk(10, 10);
+            world.set_block_world(pos.0, pos.1, pos.2, chest_id);
+        }
+        block_entity::set_pending_chest_loot(pos, "chests/bastion_bridge");
+        app.open_chest(pos);
+        assert!(
+            app.advancement_done("nether/loot_bastion"),
+            "player_generates_container_loot (chests/bastion_bridge)"
+        );
+        app.close_container();
+        block_entity::forget(pos);
+
+        // `construct_beacon` : transition 0 → 4 au tick d'une balise.
+        let bpos = (600, 100, 600);
+        block_entity::forget(bpos);
+        {
+            let Ok(mut world) = app.world.lock() else {
+                return;
+            };
+            for cx in (bpos.0.div_euclid(16) - 1)..=(bpos.0.div_euclid(16) + 1) {
+                for cz in (bpos.2.div_euclid(16) - 1)..=(bpos.2.div_euclid(16) + 1) {
+                    world.get_or_create_chunk(cx, cz);
+                }
+            }
+            let iron = crate::minecraft_data::id_by_name("iron_block").expect("iron_block");
+            let beacon = crate::minecraft_data::id_by_name("beacon").expect("beacon");
+            world.set_block_world(bpos.0, bpos.1, bpos.2, beacon);
+            for j in 1..=4 {
+                for x in -j..=j {
+                    for z in -j..=j {
+                        world.set_block_world(bpos.0 + x, bpos.1 - j, bpos.2 + z, iron);
+                    }
+                }
+            }
+        }
+        app.player = Some(crate::physics::PlayerPhysics::new(cgmath::Point3::new(
+            bpos.0 as f32 + 0.5,
+            (bpos.1 + 4) as f32,
+            bpos.2 as f32 + 0.5,
+        )));
+        block_entity::store(
+            bpos,
+            BlockEntity::Beacon(BeaconState::default()),
+        );
+        app.tick_block_entities();
+        assert!(
+            app.advancement_done("nether/create_beacon"),
+            "construct_beacon niveau ≥ 1"
+        );
+        assert!(
+            app.advancement_done("nether/create_full_beacon"),
+            "construct_beacon niveau 4"
+        );
+        block_entity::forget(bpos);
     }
 }

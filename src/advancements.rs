@@ -567,6 +567,164 @@ pub enum AdvancementTrigger {
     RecipeUnlocked(String),
     /// Victoire de raid (`hero_of_the_village`).
     RaidVictory,
+    /// `minecraft:item_used_on_block` (`ItemUsedOnLocationTrigger`, conditions
+    /// `location` : `location_check`, `match_tool`…).
+    ItemUsedOnBlock {
+        location: Box<LocationSnapshot>,
+        item: ItemSnapshot,
+        /// Voisinage optionnel (décalages de `location_check`).
+        context: Option<Box<BlockContext>>,
+    },
+    /// `minecraft:allay_drop_item_on_block` (même prédicat `location`).
+    AllayDropItemOnBlock {
+        location: Box<LocationSnapshot>,
+        item: ItemSnapshot,
+    },
+    /// `minecraft:filled_bucket` (`BucketItem`/`Bucketable`).
+    FilledBucket(ItemSnapshot),
+    /// `minecraft:player_interacted_with_entity`.
+    PlayerInteractedWithEntity {
+        item: ItemSnapshot,
+        entity: Box<EntitySnapshotFull>,
+        player: Box<EntitySnapshotFull>,
+    },
+    /// `minecraft:using_item` (`ServerPlayer.updateUsingItem`).
+    UsingItem {
+        item: ItemSnapshot,
+        player: Box<EntitySnapshotFull>,
+    },
+    /// `minecraft:tame_animal`.
+    TameAnimal(Box<EntitySnapshotFull>),
+    /// `minecraft:bred_animals` (`parent`/`partner` échangeables, `child`).
+    BredAnimals {
+        parent: Box<EntitySnapshotFull>,
+        partner: Box<EntitySnapshotFull>,
+        child: Option<Box<EntitySnapshotFull>>,
+    },
+    /// `minecraft:recipe_crafted` (`recipe_id` + `ingredients`).
+    RecipeCrafted {
+        recipe: String,
+        ingredients: Vec<ItemSnapshot>,
+    },
+    /// `minecraft:player_generates_container_loot` (`loot_table`).
+    ContainerLoot(String),
+    /// `minecraft:fishing_rod_hooked` (`rod`, `entity`, `item`).
+    FishingRodHooked {
+        rod: ItemSnapshot,
+        entity: Box<EntitySnapshotFull>,
+        hooked_item: Option<ItemSnapshot>,
+        loot: Vec<ItemSnapshot>,
+    },
+    /// `minecraft:shot_crossbow`.
+    ShotCrossbow(ItemSnapshot),
+    /// `minecraft:killed_by_crossbow` (`victims`, `unique_entity_types`).
+    KilledByCrossbow(Vec<EntitySnapshotFull>),
+    /// `minecraft:channeled_lightning` (`victims`).
+    ChanneledLightning(Vec<EntitySnapshotFull>),
+    /// `minecraft:target_hit` (`projectile`, `signal_strength`).
+    TargetHit {
+        projectile: Box<EntitySnapshotFull>,
+        signal_strength: i32,
+    },
+    /// `minecraft:used_totem`.
+    UsedTotem(ItemSnapshot),
+    /// `minecraft:cured_zombie_villager`.
+    CuredZombieVillager {
+        zombie: Box<EntitySnapshotFull>,
+        villager: Box<EntitySnapshotFull>,
+    },
+    /// `minecraft:brewed_potion` (`potion` optionnel).
+    BrewedPotion { potion: Option<String> },
+    /// `minecraft:item_durability_changed` (`item`, `durability`, `delta`).
+    ItemDurabilityChanged {
+        item: ItemSnapshot,
+        /// `ItemStack.getDamageValue()` avant l'usure.
+        old_damage: u16,
+        /// `newDamage` passé à `ItemDurabilityTrigger.trigger`.
+        new_damage: u16,
+        player: Option<Box<EntitySnapshotFull>>,
+    },
+    /// `minecraft:started_riding` (`player`).
+    StartRiding { player: Box<EntitySnapshotFull> },
+    /// `minecraft:bee_nest_destroyed`.
+    BeeNestDestroyed {
+        block: String,
+        item: ItemSnapshot,
+        num_bees_inside: i32,
+    },
+    /// `minecraft:summoned_entity`.
+    SummonedEntity(Box<EntitySnapshotFull>),
+    /// `minecraft:player_hurt_entity` (`damage`, `entity`).
+    PlayerHurtEntity {
+        entity: Box<EntitySnapshotFull>,
+        damage_source: Box<DamageSourceSnapshot>,
+        dealt: f32,
+        taken: f32,
+        blocked: bool,
+    },
+    /// `minecraft:entity_hurt_player` (`damage`).
+    EntityHurtPlayer {
+        damage_source: Box<DamageSourceSnapshot>,
+        dealt: f32,
+        taken: f32,
+        blocked: bool,
+    },
+    /// `minecraft:construct_beacon` (`level`).
+    ConstructBeacon(i32),
+    /// `minecraft:nether_travel` (`start_position`, `distance`).
+    NetherTravel {
+        start: Box<LocationSnapshot>,
+        end: Box<LocationSnapshot>,
+    },
+    /// `minecraft:fall_from_height` (`distance`, `start_position`, `player`).
+    FallFromHeight {
+        start: Box<LocationSnapshot>,
+        player: Box<EntitySnapshotFull>,
+    },
+    /// `minecraft:levitation` (`distance`, `duration`).
+    Levitation {
+        start: (f64, f64, f64),
+        end: (f64, f64, f64),
+        duration: i32,
+    },
+    /// `minecraft:lightning_strike` (`lightning`, `bystander`).
+    LightningStrike {
+        lightning: Box<EntitySnapshotFull>,
+        bystanders: Vec<EntitySnapshotFull>,
+    },
+    /// `minecraft:thrown_item_picked_up_by_player` : `item` + entité contexte
+    /// (`entity`, lanceur/allay) ; le joueur ramasseur sert de prédicat
+    /// générique `player`.
+    ThrownItemPickedUpByPlayer {
+        item: ItemSnapshot,
+        thrower: Option<Box<EntitySnapshotFull>>,
+        player: Option<Box<EntitySnapshotFull>>,
+    },
+    /// `minecraft:thrown_item_picked_up_by_entity` : le `player` est le lanceur
+    /// (générique), `entity` l'entité qui ramasse.
+    ThrownItemPickedUpByEntity {
+        item: ItemSnapshot,
+        entity: Box<EntitySnapshotFull>,
+        player: Option<Box<EntitySnapshotFull>>,
+    },
+    /// `minecraft:kill_mob_near_sculk_catalyst` (`KilledTrigger`).
+    KillMobNearSculkCatalyst {
+        entity: Option<Box<EntitySnapshotFull>>,
+        damage_source: Option<Box<DamageSourceSnapshot>>,
+    },
+    /// `minecraft:avoid_vibration` (`PlayerTrigger`).
+    AvoidVibration,
+    /// `minecraft:slept_in_bed` (`PlayerTrigger`).
+    SleptInBed,
+    /// `minecraft:slide_down_block`.
+    SlideDownBlock { block: String, state: u16 },
+    /// `minecraft:used_ender_eye` (`distance`, comparé au carré Vanilla).
+    UsedEnderEye { distance_sqr: f64 },
+    /// `minecraft:ride_entity_in_lava` (`distance`, `player`).
+    RideEntityInLava {
+        start: Box<LocationSnapshot>,
+        player: Box<EntitySnapshotFull>,
+    },
     /// `minecraft:impossible` : ne se déclenche jamais par le gameplay (seule
     /// la commande `/advancement grant` peut le valider), comme Vanilla.
     Impossible,
@@ -1253,6 +1411,7 @@ impl AdvancementTrigger {
                 event.entity = Some(snapshot.base.kind.as_str());
                 event.entity_snapshot = Some(&snapshot.base);
                 event.full_entity_snapshot = Some(snapshot.as_ref());
+                event.player_snapshot = Some(snapshot.as_ref());
                 if let Some(location) = &snapshot.base.location {
                     event.location = Some((location.x, location.y, location.z));
                     event.dimension = Some(location.dimension.as_str());
@@ -1279,9 +1438,456 @@ impl AdvancementTrigger {
                 "recipe_unlocked"
             }
             AdvancementTrigger::RaidVictory => "hero_of_the_village",
+            AdvancementTrigger::ItemUsedOnBlock {
+                location,
+                item,
+                context,
+            } => {
+                event.item_snapshot = Some(item);
+                event.location_snapshot = Some(location);
+                event.payload = TriggerPayload::ItemUsedOnLocation {
+                    location,
+                    item,
+                    context: context.as_deref(),
+                };
+                "item_used_on_block"
+            }
+            AdvancementTrigger::AllayDropItemOnBlock { location, item } => {
+                event.item_snapshot = Some(item);
+                event.location_snapshot = Some(location);
+                event.payload = TriggerPayload::ItemUsedOnLocation {
+                    location,
+                    item,
+                    context: None,
+                };
+                "allay_drop_item_on_block"
+            }
+            AdvancementTrigger::FilledBucket(item) => {
+                event.item_snapshot = Some(item);
+                event.payload = TriggerPayload::Item(item);
+                "filled_bucket"
+            }
+            AdvancementTrigger::PlayerInteractedWithEntity {
+                item,
+                entity,
+                player,
+            } => {
+                event.item_snapshot = Some(item);
+                event.entity = Some(entity.base.kind.as_str());
+                event.entity_snapshot = Some(&entity.base);
+                event.full_entity_snapshot = Some(entity.as_ref());
+                event.player_snapshot = Some(player.as_ref());
+                event.payload = TriggerPayload::PlayerInteractedWithEntity { item, entity };
+                "player_interacted_with_entity"
+            }
+            AdvancementTrigger::UsingItem { item, player } => {
+                event.item_snapshot = Some(item);
+                event.player_snapshot = Some(player.as_ref());
+                event.payload = TriggerPayload::UsingItem { item, player };
+                "using_item"
+            }
+            AdvancementTrigger::TameAnimal(entity) => {
+                event.entity = Some(entity.base.kind.as_str());
+                event.entity_snapshot = Some(&entity.base);
+                event.full_entity_snapshot = Some(entity.as_ref());
+                event.payload = TriggerPayload::TameAnimal(entity);
+                "tame_animal"
+            }
+            AdvancementTrigger::BredAnimals {
+                parent,
+                partner,
+                child,
+            } => {
+                event.payload = TriggerPayload::BredAnimals {
+                    parent,
+                    partner,
+                    child: child.as_deref(),
+                };
+                "bred_animals"
+            }
+            AdvancementTrigger::RecipeCrafted { recipe, ingredients } => {
+                event.recipe = Some(recipe);
+                event.payload = TriggerPayload::RecipeCrafted {
+                    recipe,
+                    ingredients,
+                };
+                "recipe_crafted"
+            }
+            AdvancementTrigger::ContainerLoot(loot_table) => {
+                event.payload = TriggerPayload::ContainerLoot(loot_table);
+                "player_generates_container_loot"
+            }
+            AdvancementTrigger::FishingRodHooked {
+                rod,
+                entity,
+                hooked_item,
+                loot,
+            } => {
+                event.item_snapshot = Some(rod);
+                event.entity = Some(entity.base.kind.as_str());
+                event.entity_snapshot = Some(&entity.base);
+                event.full_entity_snapshot = Some(entity.as_ref());
+                event.payload = TriggerPayload::FishingRodHooked {
+                    rod,
+                    entity,
+                    hooked_item: hooked_item.as_ref(),
+                    loot,
+                };
+                "fishing_rod_hooked"
+            }
+            AdvancementTrigger::ShotCrossbow(item) => {
+                event.item_snapshot = Some(item);
+                event.payload = TriggerPayload::Item(item);
+                "shot_crossbow"
+            }
+            AdvancementTrigger::KilledByCrossbow(victims) => {
+                event.payload = TriggerPayload::KilledByCrossbow(victims);
+                "killed_by_crossbow"
+            }
+            AdvancementTrigger::ChanneledLightning(victims) => {
+                event.payload = TriggerPayload::Entities(victims);
+                "channeled_lightning"
+            }
+            AdvancementTrigger::TargetHit {
+                projectile,
+                signal_strength,
+            } => {
+                event.entity = Some(projectile.base.kind.as_str());
+                event.entity_snapshot = Some(&projectile.base);
+                event.full_entity_snapshot = Some(projectile.as_ref());
+                event.payload = TriggerPayload::TargetHit {
+                    projectile,
+                    signal_strength: *signal_strength,
+                };
+                "target_hit"
+            }
+            AdvancementTrigger::UsedTotem(item) => {
+                event.item_snapshot = Some(item);
+                event.payload = TriggerPayload::Item(item);
+                "used_totem"
+            }
+            AdvancementTrigger::CuredZombieVillager { zombie, villager } => {
+                event.payload = TriggerPayload::CuredZombieVillager { zombie, villager };
+                "cured_zombie_villager"
+            }
+            AdvancementTrigger::BrewedPotion { potion } => {
+                event.payload = TriggerPayload::BrewedPotion(potion.as_deref());
+                "brewed_potion"
+            }
+            AdvancementTrigger::ItemDurabilityChanged {
+                item,
+                old_damage,
+                new_damage,
+                player,
+            } => {
+                event.item_snapshot = Some(item);
+                event.player_snapshot = player.as_deref();
+                event.payload = TriggerPayload::ItemDurabilityChanged {
+                    item,
+                    old_damage: *old_damage,
+                    new_damage: *new_damage,
+                };
+                "item_durability_changed"
+            }
+            AdvancementTrigger::StartRiding { player } => {
+                event.player_snapshot = Some(player.as_ref());
+                event.payload = TriggerPayload::PlayerTrigger;
+                "started_riding"
+            }
+            AdvancementTrigger::BeeNestDestroyed {
+                block,
+                item,
+                num_bees_inside,
+            } => {
+                event.block = Some(block);
+                event.item_snapshot = Some(item);
+                event.payload = TriggerPayload::BeeNestDestroyed {
+                    block,
+                    item,
+                    num_bees_inside: *num_bees_inside,
+                };
+                "bee_nest_destroyed"
+            }
+            AdvancementTrigger::SummonedEntity(entity) => {
+                event.entity = Some(entity.base.kind.as_str());
+                event.entity_snapshot = Some(&entity.base);
+                event.full_entity_snapshot = Some(entity.as_ref());
+                event.payload = TriggerPayload::Entity(entity);
+                "summoned_entity"
+            }
+            AdvancementTrigger::PlayerHurtEntity {
+                entity,
+                damage_source,
+                dealt,
+                taken,
+                blocked,
+            } => {
+                event.entity = Some(entity.base.kind.as_str());
+                event.entity_snapshot = Some(&entity.base);
+                event.full_entity_snapshot = Some(entity.as_ref());
+                event.damage_source = Some(damage_source);
+                event.payload = TriggerPayload::PlayerHurtEntity {
+                    entity,
+                    damage_source,
+                    dealt: *dealt,
+                    taken: *taken,
+                    blocked: *blocked,
+                };
+                "player_hurt_entity"
+            }
+            AdvancementTrigger::EntityHurtPlayer {
+                damage_source,
+                dealt,
+                taken,
+                blocked,
+            } => {
+                event.damage_source = Some(damage_source);
+                event.payload = TriggerPayload::EntityHurtPlayer {
+                    damage_source,
+                    dealt: *dealt,
+                    taken: *taken,
+                    blocked: *blocked,
+                };
+                "entity_hurt_player"
+            }
+            AdvancementTrigger::ConstructBeacon(level) => {
+                event.payload = TriggerPayload::ConstructBeacon(*level);
+                "construct_beacon"
+            }
+            AdvancementTrigger::NetherTravel { start, end } => {
+                event.payload = TriggerPayload::NetherTravel { start, end };
+                "nether_travel"
+            }
+            AdvancementTrigger::FallFromHeight { start, player } => {
+                event.player_snapshot = Some(player.as_ref());
+                event.full_entity_snapshot = Some(player.as_ref());
+                event.entity = Some(player.base.kind.as_str());
+                event.entity_snapshot = Some(&player.base);
+                event.payload = TriggerPayload::FallFromHeight { start, player };
+                "fall_from_height"
+            }
+            AdvancementTrigger::Levitation {
+                start,
+                end,
+                duration,
+            } => {
+                event.payload = TriggerPayload::Levitation {
+                    start: *start,
+                    end: *end,
+                    duration: *duration,
+                };
+                "levitation"
+            }
+            AdvancementTrigger::LightningStrike {
+                lightning,
+                bystanders,
+            } => {
+                event.payload = TriggerPayload::LightningStrike {
+                    lightning,
+                    bystanders,
+                };
+                "lightning_strike"
+            }
+            AdvancementTrigger::ThrownItemPickedUpByPlayer {
+                item,
+                thrower,
+                player,
+            } => {
+                event.item_snapshot = Some(item);
+                event.player_snapshot = player.as_deref();
+                event.payload = TriggerPayload::PickedUpByPlayer {
+                    item,
+                    thrower: thrower.as_deref(),
+                };
+                "thrown_item_picked_up_by_player"
+            }
+            AdvancementTrigger::ThrownItemPickedUpByEntity {
+                item,
+                entity,
+                player,
+            } => {
+                event.item_snapshot = Some(item);
+                event.player_snapshot = player.as_deref();
+                event.entity = Some(entity.base.kind.as_str());
+                event.entity_snapshot = Some(&entity.base);
+                event.full_entity_snapshot = Some(entity.as_ref());
+                event.payload = TriggerPayload::PickedUpByEntity { item, entity };
+                "thrown_item_picked_up_by_entity"
+            }
+            AdvancementTrigger::KillMobNearSculkCatalyst {
+                entity,
+                damage_source,
+            } => {
+                event.damage_source = damage_source.as_deref();
+                event.payload = TriggerPayload::KillMobNearSculkCatalyst {
+                    entity: entity.as_deref(),
+                    damage_source: damage_source.as_deref(),
+                };
+                "kill_mob_near_sculk_catalyst"
+            }
+            AdvancementTrigger::AvoidVibration => {
+                event.payload = TriggerPayload::PlayerTrigger;
+                "avoid_vibration"
+            }
+            AdvancementTrigger::SleptInBed => {
+                event.payload = TriggerPayload::PlayerTrigger;
+                "slept_in_bed"
+            }
+            AdvancementTrigger::SlideDownBlock { block, state } => {
+                event.block = Some(block);
+                event.block_state = Some(*state);
+                event.payload = TriggerPayload::SlideDownBlock {
+                    block,
+                    state: *state,
+                };
+                "slide_down_block"
+            }
+            AdvancementTrigger::UsedEnderEye { distance_sqr } => {
+                event.payload = TriggerPayload::UsedEnderEye {
+                    distance_sqr: *distance_sqr,
+                };
+                "used_ender_eye"
+            }
+            AdvancementTrigger::RideEntityInLava { start, player } => {
+                event.player_snapshot = Some(player.as_ref());
+                event.full_entity_snapshot = Some(player.as_ref());
+                event.entity = Some(player.base.kind.as_str());
+                event.entity_snapshot = Some(&player.base);
+                event.payload = TriggerPayload::RideEntityInLava { start, player };
+                "ride_entity_in_lava"
+            }
             AdvancementTrigger::Impossible => "impossible",
         };
         (trigger, event)
+    }
+
+    /// Variante de test : garde le déclencheur vivant (`Box::leak`) pour que
+    /// l'`EventData` emprunté reste valide dans une assertion.
+    #[cfg(test)]
+    fn event_leaked(self) -> (&'static str, EventData<'static>) {
+        let leaked: &'static AdvancementTrigger = Box::leak(Box::new(self));
+        leaked.event()
+    }
+}
+
+/// Charge utile typée d'un événement pour les déclencheurs récents : évite
+/// de multiplier les champs optionnels dans [`EventData`].
+#[derive(Clone, Copy)]
+enum TriggerPayload<'a> {
+    None,
+    Item(&'a ItemSnapshot),
+    Entity(&'a EntitySnapshotFull),
+    Entities(&'a [EntitySnapshotFull]),
+    ItemUsedOnLocation {
+        location: &'a LocationSnapshot,
+        item: &'a ItemSnapshot,
+        context: Option<&'a BlockContext>,
+    },
+    PlayerInteractedWithEntity {
+        item: &'a ItemSnapshot,
+        entity: &'a EntitySnapshotFull,
+    },
+    UsingItem {
+        item: &'a ItemSnapshot,
+        player: &'a EntitySnapshotFull,
+    },
+    TameAnimal(&'a EntitySnapshotFull),
+    BredAnimals {
+        parent: &'a EntitySnapshotFull,
+        partner: &'a EntitySnapshotFull,
+        child: Option<&'a EntitySnapshotFull>,
+    },
+    RecipeCrafted {
+        recipe: &'a str,
+        ingredients: &'a [ItemSnapshot],
+    },
+    ContainerLoot(&'a str),
+    FishingRodHooked {
+        rod: &'a ItemSnapshot,
+        entity: &'a EntitySnapshotFull,
+        hooked_item: Option<&'a ItemSnapshot>,
+        loot: &'a [ItemSnapshot],
+    },
+    KilledByCrossbow(&'a [EntitySnapshotFull]),
+    TargetHit {
+        projectile: &'a EntitySnapshotFull,
+        signal_strength: i32,
+    },
+    CuredZombieVillager {
+        zombie: &'a EntitySnapshotFull,
+        villager: &'a EntitySnapshotFull,
+    },
+    BrewedPotion(Option<&'a str>),
+    ItemDurabilityChanged {
+        item: &'a ItemSnapshot,
+        old_damage: u16,
+        new_damage: u16,
+    },
+    BeeNestDestroyed {
+        block: &'a str,
+        item: &'a ItemSnapshot,
+        num_bees_inside: i32,
+    },
+    PlayerHurtEntity {
+        entity: &'a EntitySnapshotFull,
+        damage_source: &'a DamageSourceSnapshot,
+        dealt: f32,
+        taken: f32,
+        blocked: bool,
+    },
+    EntityHurtPlayer {
+        damage_source: &'a DamageSourceSnapshot,
+        dealt: f32,
+        taken: f32,
+        blocked: bool,
+    },
+    ConstructBeacon(i32),
+    NetherTravel {
+        start: &'a LocationSnapshot,
+        end: &'a LocationSnapshot,
+    },
+    FallFromHeight {
+        start: &'a LocationSnapshot,
+        player: &'a EntitySnapshotFull,
+    },
+    Levitation {
+        start: (f64, f64, f64),
+        end: (f64, f64, f64),
+        duration: i32,
+    },
+    LightningStrike {
+        lightning: &'a EntitySnapshotFull,
+        bystanders: &'a [EntitySnapshotFull],
+    },
+    PickedUpByPlayer {
+        item: &'a ItemSnapshot,
+        thrower: Option<&'a EntitySnapshotFull>,
+    },
+    PickedUpByEntity {
+        item: &'a ItemSnapshot,
+        entity: &'a EntitySnapshotFull,
+    },
+    KillMobNearSculkCatalyst {
+        entity: Option<&'a EntitySnapshotFull>,
+        damage_source: Option<&'a DamageSourceSnapshot>,
+    },
+    PlayerTrigger,
+    SlideDownBlock {
+        block: &'a str,
+        state: u16,
+    },
+    UsedEnderEye {
+        distance_sqr: f64,
+    },
+    RideEntityInLava {
+        start: &'a LocationSnapshot,
+        player: &'a EntitySnapshotFull,
+    },
+}
+
+impl Default for TriggerPayload<'_> {
+    fn default() -> Self {
+        Self::None
     }
 }
 
@@ -1296,6 +1902,9 @@ struct EventData<'a> {
     /// Instantané étendu (variantes `*Full`) : fournit `effects`,
     /// `type_specific`, `vehicle`, `passenger`, `targeted_entity`, `team`.
     full_entity_snapshot: Option<&'a EntitySnapshotFull>,
+    /// Instantané complet du joueur (prédicat générique `player` de
+    /// `SimpleCriterionTrigger`, `using_item`, `started_riding`…).
+    player_snapshot: Option<&'a EntitySnapshotFull>,
     /// Source des dégâts de l'événement (`killing_blow` de `KilledTrigger`).
     damage_source: Option<&'a DamageSourceSnapshot>,
     /// Effets actifs du joueur (`effects_changed`).
@@ -1310,6 +1919,7 @@ struct EventData<'a> {
     dimension: Option<&'a str>,
     from_dimension: Option<&'a str>,
     recipe: Option<&'a str>,
+    payload: TriggerPayload<'a>,
 }
 
 impl EventData<'_> {
@@ -1330,6 +1940,14 @@ fn condition_matches(trigger: &str, conditions: &serde_json::Value, ev: &EventDa
     let Some(obj) = conditions.as_object() else {
         return false;
     };
+    // `SimpleCriterionTrigger.createInstance` lit toujours le prédicat
+    // générique `player` (`EntityPredicate.fromJson(objet, "player")`) avant
+    // les champs propres au déclencheur.
+    if let Some(player) = obj.get("player") {
+        if !player_context_matches(player, ev) {
+            return false;
+        }
+    }
     match trigger {
         "inventory_changed" => inventory_changed_matches(obj, ev),
         "consume_item" => match obj.get("item") {
@@ -1352,8 +1970,8 @@ fn condition_matches(trigger: &str, conditions: &serde_json::Value, ev: &EventDa
         "location" => player_location_matches(obj, ev),
         "changed_dimension" => changed_dimension_matches(obj, ev),
         "effects_changed" => effects_changed_matches(obj, ev),
-        "tick" => obj.is_empty(),
-        "enchanted_item" | "hero_of_the_village" => obj.is_empty(),
+        "tick" => condition_keys_allowed(obj, &[]),
+        "enchanted_item" | "hero_of_the_village" => condition_keys_allowed(obj, &[]),
         "villager_trade" => villager_trade_matches(obj, ev),
         "recipe_unlocked" => match obj.get("recipe") {
             Some(recipe) => ev
@@ -1361,9 +1979,1222 @@ fn condition_matches(trigger: &str, conditions: &serde_json::Value, ev: &EventDa
                 .is_some_and(|actual| recipe.as_str().is_some_and(|id| same_id(id, actual))),
             None => obj.is_empty(),
         },
+        "item_used_on_block" => item_used_on_block_matches(obj, ev),
+        "allay_drop_item_on_block" => item_used_on_block_matches(obj, ev),
+        "filled_bucket" => match &ev.payload {
+            TriggerPayload::Item(item) => item_only_trigger_matches(obj, item),
+            _ => false,
+        },
+        "player_interacted_with_entity" => match &ev.payload {
+            TriggerPayload::PlayerInteractedWithEntity { item, entity } => {
+                if !condition_keys_allowed(obj, &["item", "entity"]) {
+                    return false;
+                }
+                let ok_item = match obj.get("item") {
+                    None => true,
+                    Some(v) => item_predicate_matches_snapshot(v, item),
+                };
+                let origin = player_origin(ev);
+                if !ok_item {
+                    return false;
+                }
+                match obj.get("entity") {
+                    None => true,
+                    Some(v) => context_condition_matches(v, Some(entity), origin),
+                }
+            }
+            _ => false,
+        },
+        "using_item" => match &ev.payload {
+            TriggerPayload::UsingItem { item, .. } => {
+                if !condition_keys_allowed(obj, &["item"]) {
+                    return false;
+                }
+                match obj.get("item") {
+                    None => true,
+                    Some(v) => item_predicate_matches_snapshot(v, item),
+                }
+            }
+            _ => false,
+        },
+        "tame_animal" => match &ev.payload {
+            TriggerPayload::TameAnimal(entity) => {
+                if !condition_keys_allowed(obj, &["entity"]) {
+                    return false;
+                }
+                match obj.get("entity") {
+                    None => true,
+                    Some(v) => context_condition_matches(
+                        v,
+                        Some(entity),
+                        entity.base.reference,
+                    ),
+                }
+            }
+            _ => false,
+        },
+        "bred_animals" => match &ev.payload {
+            TriggerPayload::BredAnimals {
+                parent,
+                partner,
+                child,
+            } => bred_animals_matches(obj, parent, partner, *child),
+            _ => false,
+        },
+        "recipe_crafted" => match &ev.payload {
+            TriggerPayload::RecipeCrafted {
+                recipe,
+                ingredients,
+            } => recipe_crafted_matches(obj, recipe, ingredients),
+            _ => false,
+        },
+        "player_generates_container_loot" => match &ev.payload {
+            TriggerPayload::ContainerLoot(loot_table) => {
+                if !condition_keys_allowed(obj, &["loot_table"]) {
+                    return false;
+                }
+                let Some(expected) = obj.get("loot_table").and_then(|v| v.as_str()) else {
+                    return false;
+                };
+                same_id(expected, loot_table)
+            }
+            _ => false,
+        },
+        "fishing_rod_hooked" => match &ev.payload {
+            TriggerPayload::FishingRodHooked {
+                rod,
+                entity,
+                hooked_item,
+                loot,
+            } => {
+                if !condition_keys_allowed(obj, &["rod", "entity", "item"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("rod") {
+                    if !v.is_null() && !item_predicate_matches_snapshot(v, rod) {
+                        return false;
+                    }
+                }
+                if let Some(v) = obj.get("entity") {
+                    if !context_condition_matches(v, Some(entity), entity.base.reference) {
+                        return false;
+                    }
+                }
+                if let Some(v) = obj.get("item") {
+                    if !v.is_null() {
+                        let ok = (*hooked_item).is_some_and(|stack| {
+                            item_predicate_matches_snapshot(v, stack)
+                        }) || (*loot)
+                            .iter()
+                            .any(|stack| item_predicate_matches_snapshot(v, stack));
+                        if !ok {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        "shot_crossbow" => match &ev.payload {
+            TriggerPayload::Item(item) => item_only_trigger_matches(obj, item),
+            _ => false,
+        },
+        "killed_by_crossbow" => match &ev.payload {
+            TriggerPayload::KilledByCrossbow(victims) => {
+                killed_by_crossbow_matches(obj, victims)
+            }
+            _ => false,
+        },
+        "channeled_lightning" => match &ev.payload {
+            TriggerPayload::Entities(victims) => channeled_lightning_matches(obj, victims),
+            _ => false,
+        },
+        "target_hit" => match &ev.payload {
+            TriggerPayload::TargetHit {
+                projectile,
+                signal_strength,
+            } => {
+                if !condition_keys_allowed(obj, &["projectile", "signal_strength"]) {
+                    return false;
+                }
+                if let Some(bounds) = obj.get("signal_strength") {
+                    if !bounds.is_null() && !bounds_match(*signal_strength as f64, bounds) {
+                        return false;
+                    }
+                }
+                match obj.get("projectile") {
+                    None => true,
+                    Some(v) => context_condition_matches(
+                        v,
+                        Some(projectile),
+                        player_origin(ev).or(projectile.base.reference),
+                    ),
+                }
+            }
+            _ => false,
+        },
+        "used_totem" => match &ev.payload {
+            TriggerPayload::Item(item) => item_only_trigger_matches(obj, item),
+            _ => false,
+        },
+        "cured_zombie_villager" => match &ev.payload {
+            TriggerPayload::CuredZombieVillager { zombie, villager } => {
+                if !condition_keys_allowed(obj, &["zombie", "villager"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("zombie") {
+                    if !context_condition_matches(v, Some(zombie), zombie.base.reference) {
+                        return false;
+                    }
+                }
+                if let Some(v) = obj.get("villager") {
+                    if !context_condition_matches(v, Some(villager), villager.base.reference) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        "brewed_potion" => match &ev.payload {
+            TriggerPayload::BrewedPotion(actual) => {
+                if !condition_keys_allowed(obj, &["potion"]) {
+                    return false;
+                }
+                match obj.get("potion") {
+                    None => true,
+                    Some(v) if v.is_null() => true,
+                    Some(v) => match (v.as_str(), actual) {
+                        (Some(expected), Some(actual)) => same_id(expected, actual),
+                        _ => false,
+                    },
+                }
+            }
+            _ => false,
+        },
+        "item_durability_changed" => match &ev.payload {
+            TriggerPayload::ItemDurabilityChanged {
+                item,
+                old_damage,
+                new_damage,
+            } => {
+                if !condition_keys_allowed(obj, &["item", "durability", "delta"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("item") {
+                    if !v.is_null() && !item_predicate_matches_snapshot(v, item) {
+                        return false;
+                    }
+                }
+                if let Some(bounds) = obj.get("durability") {
+                    if !bounds.is_null()
+                        && !bounds_match(
+                            item.max_damage as f64 - *new_damage as f64,
+                            bounds,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                if let Some(bounds) = obj.get("delta") {
+                    if !bounds.is_null()
+                        && !bounds_match(
+                            *old_damage as f64 - *new_damage as f64,
+                            bounds,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        "started_riding" => matches!(ev.payload, TriggerPayload::PlayerTrigger)
+            && condition_keys_allowed(obj, &[]),
+        "bee_nest_destroyed" => match &ev.payload {
+            TriggerPayload::BeeNestDestroyed {
+                block,
+                item,
+                num_bees_inside,
+            } => {
+                if !condition_keys_allowed(obj, &["block", "item", "num_bees_inside"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("block") {
+                    let Some(expected) = v.as_str() else {
+                        return false;
+                    };
+                    if !same_id(expected, block) {
+                        return false;
+                    }
+                }
+                if let Some(v) = obj.get("item") {
+                    if !v.is_null() && !item_predicate_matches_snapshot(v, item) {
+                        return false;
+                    }
+                }
+                if let Some(bounds) = obj.get("num_bees_inside") {
+                    if !bounds.is_null()
+                        && !bounds_match(*num_bees_inside as f64, bounds)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        "summoned_entity" => match &ev.payload {
+            TriggerPayload::Entity(entity) => {
+                if !condition_keys_allowed(obj, &["entity"]) {
+                    return false;
+                }
+                match obj.get("entity") {
+                    None => true,
+                    Some(v) => context_condition_matches(v, Some(entity), entity.base.reference),
+                }
+            }
+            _ => false,
+        },
+        "player_hurt_entity" => match &ev.payload {
+            TriggerPayload::PlayerHurtEntity {
+                entity,
+                damage_source,
+                dealt,
+                taken,
+                blocked,
+            } => {
+                if !condition_keys_allowed(obj, &["damage", "entity"]) {
+                    return false;
+                }
+                let origin = player_origin(ev).or(entity.base.reference);
+                if let Some(v) = obj.get("damage") {
+                    if !damage_predicate_matches(
+                        v,
+                        damage_source,
+                        *dealt,
+                        *taken,
+                        *blocked,
+                        origin,
+                    ) {
+                        return false;
+                    }
+                }
+                match obj.get("entity") {
+                    None => true,
+                    Some(v) => context_condition_matches(v, Some(entity), origin),
+                }
+            }
+            _ => false,
+        },
+        "entity_hurt_player" => match &ev.payload {
+            TriggerPayload::EntityHurtPlayer {
+                damage_source,
+                dealt,
+                taken,
+                blocked,
+            } => {
+                if !condition_keys_allowed(obj, &["damage"]) {
+                    return false;
+                }
+                match obj.get("damage") {
+                    None => true,
+                    Some(v) => damage_predicate_matches(
+                        v,
+                        damage_source,
+                        *dealt,
+                        *taken,
+                        *blocked,
+                        player_origin(ev),
+                    ),
+                }
+            }
+            _ => false,
+        },
+        "construct_beacon" => match &ev.payload {
+            TriggerPayload::ConstructBeacon(level) => {
+                if !condition_keys_allowed(obj, &["level"]) {
+                    return false;
+                }
+                match obj.get("level") {
+                    None => true,
+                    Some(bounds) => {
+                        bounds.is_null() || bounds_match(*level as f64, bounds)
+                    }
+                }
+            }
+            _ => false,
+        },
+        "nether_travel" => match &ev.payload {
+            TriggerPayload::NetherTravel { start, end } => {
+                if !condition_keys_allowed(obj, &["start_position", "distance"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("start_position") {
+                    if !location_predicate_matches_value(v, Some(start)) {
+                        return false;
+                    }
+                }
+                match obj.get("distance") {
+                    None => true,
+                    Some(v) => distance_predicate_matches(
+                        v,
+                        (start.x, start.y, start.z),
+                        (end.x, end.y, end.z),
+                    ),
+                }
+            }
+            _ => false,
+        },
+        "fall_from_height" => match &ev.payload {
+            TriggerPayload::FallFromHeight { start, player } => {
+                if !condition_keys_allowed(obj, &["distance", "start_position"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("start_position") {
+                    if !location_predicate_matches_value(v, Some(start)) {
+                        return false;
+                    }
+                }
+                let Some(location) = player.base.location.as_ref() else {
+                    return false;
+                };
+                match obj.get("distance") {
+                    None => true,
+                    Some(v) => distance_predicate_matches(
+                        v,
+                        (start.x, start.y, start.z),
+                        (location.x, location.y, location.z),
+                    ),
+                }
+            }
+            _ => false,
+        },
+        "levitation" => match &ev.payload {
+            TriggerPayload::Levitation {
+                start,
+                end,
+                duration,
+            } => {
+                if !condition_keys_allowed(obj, &["distance", "duration"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("distance") {
+                    if !v.is_null() && !distance_predicate_matches(v, *start, *end) {
+                        return false;
+                    }
+                }
+                match obj.get("duration") {
+                    None => true,
+                    Some(bounds) => {
+                        bounds.is_null() || bounds_match(*duration as f64, bounds)
+                    }
+                }
+            }
+            _ => false,
+        },
+        "lightning_strike" => match &ev.payload {
+            TriggerPayload::LightningStrike {
+                lightning,
+                bystanders,
+            } => {
+                if !condition_keys_allowed(obj, &["lightning", "bystander"]) {
+                    return false;
+                }
+                let origin = player_origin(ev).or(lightning.base.reference);
+                if let Some(v) = obj.get("lightning") {
+                    if !context_condition_matches(v, Some(lightning), origin) {
+                        return false;
+                    }
+                }
+                match obj.get("bystander") {
+                    None => true,
+                    Some(v) if context_condition_is_any(v) => true,
+                    Some(v) => bystanders.iter().any(|b| {
+                        context_condition_matches(v, Some(b), origin.or(b.base.reference))
+                    }),
+                }
+            }
+            _ => false,
+        },
+        "thrown_item_picked_up_by_player" => match &ev.payload {
+            TriggerPayload::PickedUpByPlayer { item, thrower } => {
+                if !condition_keys_allowed(obj, &["item", "entity"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("item") {
+                    if !v.is_null() && !item_predicate_matches_snapshot(v, item) {
+                        return false;
+                    }
+                }
+                match obj.get("entity") {
+                    None => true,
+                    Some(v) if context_condition_is_any(v) => true,
+                    Some(v) => match thrower {
+                        Some(e) => context_condition_matches(v, Some(e), e.base.reference),
+                        None => false,
+                    },
+                }
+            }
+            _ => false,
+        },
+        "thrown_item_picked_up_by_entity" => match &ev.payload {
+            TriggerPayload::PickedUpByEntity { item, entity } => {
+                if !condition_keys_allowed(obj, &["item", "entity"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("item") {
+                    if !v.is_null() && !item_predicate_matches_snapshot(v, item) {
+                        return false;
+                    }
+                }
+                match obj.get("entity") {
+                    None => true,
+                    Some(v) => context_condition_matches(
+                        v,
+                        Some(entity),
+                        player_origin(ev).or(entity.base.reference),
+                    ),
+                }
+            }
+            _ => false,
+        },
+        "kill_mob_near_sculk_catalyst" => match &ev.payload {
+            TriggerPayload::KillMobNearSculkCatalyst {
+                entity,
+                damage_source,
+            } => {
+                if !condition_keys_allowed(obj, &["entity", "killing_blow"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("entity") {
+                    if !context_condition_is_any(v) {
+                        let Some(entity) = entity else {
+                            return false;
+                        };
+                        if !context_condition_matches(v, Some(entity), entity.base.reference) {
+                            return false;
+                        }
+                    }
+                }
+                if let Some(v) = obj.get("killing_blow") {
+                    if !v.is_null() {
+                        let Some(source) = damage_source else {
+                            return false;
+                        };
+                        if !damage_source_predicate_matches(v, source, None) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        },
+        "avoid_vibration" | "slept_in_bed" => {
+            matches!(ev.payload, TriggerPayload::PlayerTrigger)
+                && condition_keys_allowed(obj, &[])
+        }
+        "slide_down_block" => match &ev.payload {
+            TriggerPayload::SlideDownBlock { block, state } => {
+                if !condition_keys_allowed(obj, &["block", "state"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("block") {
+                    let Some(expected) = v.as_str() else {
+                        return false;
+                    };
+                    if !same_id(expected, block) {
+                        return false;
+                    }
+                }
+                match obj.get("state") {
+                    None => true,
+                    Some(v) => v.is_null() || state_properties_match(v, *state),
+                }
+            }
+            _ => false,
+        },
+        "used_ender_eye" => match &ev.payload {
+            TriggerPayload::UsedEnderEye { distance_sqr } => {
+                if !condition_keys_allowed(obj, &["distance"]) {
+                    return false;
+                }
+                match obj.get("distance") {
+                    None => true,
+                    Some(bounds) => {
+                        bounds.is_null() || bounds_match_sqr(*distance_sqr, bounds)
+                    }
+                }
+            }
+            _ => false,
+        },
+        "ride_entity_in_lava" => match &ev.payload {
+            TriggerPayload::RideEntityInLava { start, player } => {
+                if !condition_keys_allowed(obj, &["distance", "start_position"]) {
+                    return false;
+                }
+                if let Some(v) = obj.get("start_position") {
+                    if !location_predicate_matches_value(v, Some(start)) {
+                        return false;
+                    }
+                }
+                let Some(location) = player.base.location.as_ref() else {
+                    return false;
+                };
+                match obj.get("distance") {
+                    None => true,
+                    Some(v) => distance_predicate_matches(
+                        v,
+                        (start.x, start.y, start.z),
+                        (location.x, location.y, location.z),
+                    ),
+                }
+            }
+            _ => false,
+        },
         // `ImpossibleTrigger` ne se déclenche jamais par le gameplay.
         _ => false,
     }
+}
+
+/// `true` si toutes les clés de `obj` appartiennent à `allowed` (les clés hors
+/// liste rendent le prédicat faux, jamais de faux positif silencieux).
+fn condition_keys_allowed(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+) -> bool {
+    obj.keys().all(|key| key == "player" || allowed.contains(&key.as_str()))
+}
+
+/// Position du joueur du contexte (`ORIGIN` de `EntityPredicate.createContext`).
+fn player_origin(ev: &EventData) -> Option<(f64, f64, f64)> {
+    if let Some(player) = ev.player_snapshot {
+        if let Some(loc) = &player.base.location {
+            return Some((loc.x, loc.y, loc.z));
+        }
+        if let Some(reference) = player.base.reference {
+            return Some(reference);
+        }
+    }
+    if let Some(base) = ev.entity_snapshot {
+        if base.kind == "player" {
+            if let Some(loc) = &base.location {
+                return Some((loc.x, loc.y, loc.z));
+            }
+            return base.reference;
+        }
+    }
+    ev.full_entity_snapshot
+        .filter(|full| full.base.kind == "player")
+        .and_then(|full| {
+            full.base
+                .location
+                .as_ref()
+                .map(|loc| (loc.x, loc.y, loc.z))
+                .or(full.base.reference)
+        })
+}
+
+/// `ContextAwarePredicate` (`EntityPredicate.fromJson(objet, "player")`).
+fn player_context_matches(value: &serde_json::Value, ev: &EventData) -> bool {
+    if value.is_null() {
+        return true;
+    }
+    let origin = player_origin(ev);
+    if let Some(full) = ev.player_snapshot {
+        return context_condition_matches_parts(
+            value,
+            Some(&full.base),
+            Some(full),
+            origin,
+        );
+    }
+    if let Some(full) = ev
+        .full_entity_snapshot
+        .filter(|full| full.base.kind == "player")
+    {
+        return context_condition_matches_parts(
+            value,
+            Some(&full.base),
+            Some(full),
+            origin,
+        );
+    }
+    if let Some(base) = ev.entity_snapshot.filter(|base| base.kind == "player") {
+        return context_condition_matches_parts(
+            value,
+            Some(base),
+            ev.full_entity_snapshot,
+            origin,
+        );
+    }
+    // Événement historique `Location { x, y, z, dimension }` (sans instantané
+    // d'entité) : constitue un joueur minimal pour le prédicat générique.
+    if let Some((x, y, z)) = ev.location {
+        let base = EntitySnapshot {
+            kind: "player".to_string(),
+            location: Some(LocationSnapshot {
+                x,
+                y,
+                z,
+                dimension: ev.dimension.unwrap_or("minecraft:overworld").to_string(),
+                ..LocationSnapshot::default()
+            }),
+            reference: Some((x, y, z)),
+            ..EntitySnapshot::default()
+        };
+        return context_condition_matches_parts(
+            value,
+            Some(&base),
+            None,
+            Some((x, y, z)),
+        );
+    }
+    context_condition_is_any(value)
+}
+
+/// `ContextAwarePredicate` sérialisé en tableau de conditions de butin.
+fn context_condition_is_any(value: &serde_json::Value) -> bool {
+    value.is_null() || value.as_array().is_some_and(|array| array.is_empty())
+}
+
+fn context_condition_matches(
+    value: &serde_json::Value,
+    snapshot: Option<&EntitySnapshotFull>,
+    origin: Option<(f64, f64, f64)>,
+) -> bool {
+    match snapshot {
+        Some(snapshot) => context_condition_matches_parts(
+            value,
+            Some(&snapshot.base),
+            Some(snapshot),
+            origin.or(snapshot.base.reference),
+        ),
+        None => {
+            if context_condition_is_any(value) {
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn context_condition_matches_parts(
+    value: &serde_json::Value,
+    base: Option<&EntitySnapshot>,
+    extra: Option<&EntitySnapshotFull>,
+    origin: Option<(f64, f64, f64)>,
+) -> bool {
+    if value.is_null() {
+        return true;
+    }
+    if let Some(array) = value.as_array() {
+        return array
+            .iter()
+            .all(|cond| context_loot_condition_matches(cond, base, extra, origin));
+    }
+    if let Some(obj) = value.as_object() {
+        if obj.contains_key("condition") {
+            return context_loot_condition_matches(value, base, extra, origin);
+        }
+        let Some(base) = base.or_else(|| extra.map(|e| &e.base)) else {
+            return false;
+        };
+        return entity_predicate_view_matches(obj, &base.kind, Some(base), extra, origin);
+    }
+    false
+}
+
+fn context_loot_condition_matches(
+    cond: &serde_json::Value,
+    base: Option<&EntitySnapshot>,
+    extra: Option<&EntitySnapshotFull>,
+    origin: Option<(f64, f64, f64)>,
+) -> bool {
+    let Some(obj) = cond.as_object() else {
+        return false;
+    };
+    let condition = obj.get("condition").and_then(|v| v.as_str());
+    match condition {
+        Some("minecraft:entity_properties") => {
+            if obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "condition" | "entity" | "predicate"))
+            {
+                return false;
+            }
+            match obj.get("predicate") {
+                None => true,
+                Some(predicate) if predicate.is_null() => true,
+                Some(predicate) => {
+                    let Some(predicate_obj) = predicate.as_object() else {
+                        return false;
+                    };
+                    let Some(base) = base.or_else(|| extra.map(|e| &e.base)) else {
+                        return false;
+                    };
+                    entity_predicate_view_matches(
+                        predicate_obj,
+                        &base.kind,
+                        Some(base),
+                        extra,
+                        origin,
+                    )
+                }
+            }
+        }
+        Some("minecraft:inverted") => {
+            if obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "condition" | "term"))
+            {
+                return false;
+            }
+            let Some(term) = obj.get("term") else {
+                return false;
+            };
+            !context_loot_condition_matches(term, base, extra, origin)
+        }
+        Some("minecraft:any_of") | Some("minecraft:all_of") => {
+            let all = condition == Some("minecraft:all_of");
+            if obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "condition" | "terms"))
+            {
+                return false;
+            }
+            let Some(terms) = obj.get("terms").and_then(|v| v.as_array()) else {
+                return false;
+            };
+            if all {
+                terms
+                    .iter()
+                    .all(|term| context_loot_condition_matches(term, base, extra, origin))
+            } else {
+                terms
+                    .iter()
+                    .any(|term| context_loot_condition_matches(term, base, extra, origin))
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Déclencheurs à prédicat `item` unique : `filled_bucket`, `shot_crossbow`,
+/// `used_totem` (et `consume_item` via l'instantané).
+fn item_only_trigger_matches(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    snapshot: &ItemSnapshot,
+) -> bool {
+    if !condition_keys_allowed(obj, &["item"]) {
+        return false;
+    }
+    match obj.get("item") {
+        None => true,
+        Some(value) => value.is_null() || item_predicate_matches_snapshot(value, snapshot),
+    }
+}
+
+/// `ItemUsedOnLocationTrigger` (`item_used_on_block` et
+/// `allay_drop_item_on_block`) : conditions de butin `location` évaluées dans
+/// le param set `ADVANCEMENT_LOCATION` (bloc + outil + joueur).
+fn item_used_on_block_matches(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    ev: &EventData,
+) -> bool {
+    if !condition_keys_allowed(obj, &["location"]) {
+        return false;
+    }
+    let TriggerPayload::ItemUsedOnLocation {
+        location,
+        item,
+        context,
+    } = &ev.payload
+    else {
+        return false;
+    };
+    let Some(predicates) = obj.get("location") else {
+        return false;
+    };
+    let Some(array) = predicates.as_array() else {
+        return false;
+    };
+    array
+        .iter()
+        .all(|cond| advancement_location_condition_matches(cond, location, item, *context, ev))
+}
+
+fn location_at_offset(
+    location: &LocationSnapshot,
+    context: Option<&BlockContext>,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+) -> Option<LocationSnapshot> {
+    if dx == 0 && dy == 0 && dz == 0 {
+        return Some(location.clone());
+    }
+    let context = context?;
+    let (block, state) = context.at(dx, dy, dz)?;
+    Some(LocationSnapshot {
+        block: Some(block.to_string()),
+        block_state: Some(state),
+        block_nbt: context.nbt_at(dx, dy, dz).cloned(),
+        ..LocationSnapshot::default()
+    })
+}
+
+fn advancement_location_condition_matches(
+    cond: &serde_json::Value,
+    location: &LocationSnapshot,
+    tool: &ItemSnapshot,
+    context: Option<&BlockContext>,
+    ev: &EventData,
+) -> bool {
+    let Some(obj) = cond.as_object() else {
+        return false;
+    };
+    match obj.get("condition").and_then(|v| v.as_str()) {
+        Some("minecraft:location_check") => {
+            if obj.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "condition" | "predicate" | "offsetX" | "offsetY" | "offsetZ"
+                )
+            }) {
+                return false;
+            }
+            let dx = offset(obj.get("offsetX"));
+            let dy = offset(obj.get("offsetY"));
+            let dz = offset(obj.get("offsetZ"));
+            let snapshot = location_at_offset(location, context, dx, dy, dz);
+            match obj.get("predicate") {
+                None => true,
+                Some(predicate) => {
+                    location_predicate_matches_value(predicate, snapshot.as_ref())
+                }
+            }
+        }
+        Some("minecraft:match_tool") => {
+            if obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "condition" | "predicate"))
+            {
+                return false;
+            }
+            match obj.get("predicate") {
+                None => true,
+                Some(predicate) if predicate.is_null() => true,
+                Some(predicate) => item_predicate_matches_snapshot(predicate, tool),
+            }
+        }
+        Some("minecraft:block_state_property") => {
+            if obj.keys().any(|key| {
+                !matches!(key.as_str(), "condition" | "block" | "properties")
+            }) {
+                return false;
+            }
+            let Some(expected) = obj.get("block").and_then(|v| v.as_str()) else {
+                return false;
+            };
+            let Some(actual) = location.block.as_deref() else {
+                return false;
+            };
+            if !same_id(expected, actual) {
+                return false;
+            }
+            match obj.get("properties") {
+                None => true,
+                Some(properties) => match location.block_state {
+                    Some(state) => state_properties_match(properties, state),
+                    None => properties.is_null(),
+                },
+            }
+        }
+        Some("minecraft:entity_properties") => {
+            if obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "condition" | "entity" | "predicate"))
+            {
+                return false;
+            }
+            let Some(predicate) = obj.get("predicate") else {
+                return true;
+            };
+            if predicate.is_null() {
+                return true;
+            }
+            let Some(predicate_obj) = predicate.as_object() else {
+                return false;
+            };
+            let origin = Some((location.x, location.y, location.z));
+            if let Some(player) = ev.player_snapshot {
+                return entity_predicate_view_matches(
+                    predicate_obj,
+                    &player.base.kind,
+                    Some(&player.base),
+                    Some(player),
+                    origin,
+                );
+            }
+            if let Some(base) = ev.entity_snapshot.filter(|base| base.kind == "player") {
+                return entity_predicate_view_matches(
+                    predicate_obj,
+                    &base.kind,
+                    Some(base),
+                    ev.full_entity_snapshot,
+                    origin,
+                );
+            }
+            false
+        }
+        Some("minecraft:inverted") => {
+            if obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "condition" | "term"))
+            {
+                return false;
+            }
+            let Some(term) = obj.get("term") else {
+                return false;
+            };
+            !advancement_location_condition_matches(term, location, tool, context, ev)
+        }
+        Some("minecraft:any_of") | Some("minecraft:all_of") => {
+            let all =
+                obj.get("condition").and_then(|v| v.as_str()) == Some("minecraft:all_of");
+            if obj
+                .keys()
+                .any(|key| !matches!(key.as_str(), "condition" | "terms"))
+            {
+                return false;
+            }
+            let Some(terms) = obj.get("terms").and_then(|v| v.as_array()) else {
+                return false;
+            };
+            if all {
+                terms
+                    .iter()
+                    .all(|term| advancement_location_condition_matches(
+                        term, location, tool, context, ev,
+                    ))
+            } else {
+                terms
+                    .iter()
+                    .any(|term| advancement_location_condition_matches(
+                        term, location, tool, context, ev,
+                    ))
+            }
+        }
+        _ => false,
+    }
+}
+
+fn bred_animals_matches(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    parent: &EntitySnapshotFull,
+    partner: &EntitySnapshotFull,
+    child: Option<&EntitySnapshotFull>,
+) -> bool {
+    if !condition_keys_allowed(obj, &["parent", "partner", "child"]) {
+        return false;
+    }
+    if let Some(predicate) = obj.get("child") {
+        if !context_condition_is_any(predicate) {
+            let Some(child) = child else {
+                return false;
+            };
+            if !context_condition_matches(
+                predicate,
+                Some(child),
+                child.base.reference,
+            ) {
+                return false;
+            }
+        }
+    }
+    let parent_pred = obj.get("parent");
+    let partner_pred = obj.get("partner");
+    let check = |pred: Option<&serde_json::Value>, entity: &EntitySnapshotFull| {
+        match pred {
+            None => true,
+            Some(value) => {
+                context_condition_is_any(value)
+                    || context_condition_matches(value, Some(entity), entity.base.reference)
+            }
+        }
+    };
+    (check(parent_pred, parent) && check(partner_pred, partner))
+        || (check(parent_pred, partner) && check(partner_pred, parent))
+}
+
+fn recipe_crafted_matches(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    recipe: &str,
+    ingredients: &[ItemSnapshot],
+) -> bool {
+    if !condition_keys_allowed(obj, &["recipe_id", "ingredients"]) {
+        return false;
+    }
+    let Some(expected) = obj.get("recipe_id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if !same_id(expected, recipe) {
+        return false;
+    }
+    let Some(predicates) = obj.get("ingredients") else {
+        return true;
+    };
+    if predicates.is_null() {
+        return true;
+    }
+    let Some(array) = predicates.as_array() else {
+        return false;
+    };
+    let mut remaining: Vec<&ItemSnapshot> = ingredients.iter().collect();
+    for predicate in array {
+        let Some(position) = remaining
+            .iter()
+            .position(|stack| item_predicate_matches_snapshot(predicate, stack))
+        else {
+            return false;
+        };
+        remaining.remove(position);
+    }
+    true
+}
+
+fn killed_by_crossbow_matches(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    victims: &[EntitySnapshotFull],
+) -> bool {
+    if !condition_keys_allowed(obj, &["victims", "unique_entity_types"]) {
+        return false;
+    }
+    if let Some(bounds) = obj.get("unique_entity_types") {
+        if !bounds.is_null() {
+            let unique: BTreeSet<&str> = victims
+                .iter()
+                .map(|victim| victim.base.kind.as_str())
+                .collect();
+            if !bounds_match(unique.len() as f64, bounds) {
+                return false;
+            }
+        }
+    }
+    let Some(predicates) = obj.get("victims") else {
+        return true;
+    };
+    if predicates.is_null() {
+        return true;
+    }
+    let Some(array) = predicates.as_array() else {
+        return false;
+    };
+    let mut remaining: Vec<&EntitySnapshotFull> = victims.iter().collect();
+    for predicate in array {
+        let Some(position) = remaining.iter().position(|victim| {
+            context_condition_is_any(predicate)
+                || context_condition_matches(predicate, Some(victim), victim.base.reference)
+        }) else {
+            return false;
+        };
+        remaining.remove(position);
+    }
+    true
+}
+
+fn channeled_lightning_matches(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    victims: &[EntitySnapshotFull],
+) -> bool {
+    if !condition_keys_allowed(obj, &["victims"]) {
+        return false;
+    }
+    let Some(predicates) = obj.get("victims") else {
+        return true;
+    };
+    if predicates.is_null() {
+        return true;
+    }
+    let Some(array) = predicates.as_array() else {
+        return false;
+    };
+    array.iter().all(|predicate| {
+        context_condition_is_any(predicate)
+            || victims.iter().any(|victim| {
+                context_condition_matches(predicate, Some(victim), victim.base.reference)
+            })
+    })
+}
+
+/// `DamagePredicate` (`PlayerHurtEntityTrigger`, `EntityHurtPlayerTrigger`) :
+/// `dealt`, `taken`, `source_entity`, `blocked`, `type`.
+fn damage_predicate_matches(
+    value: &serde_json::Value,
+    source: &DamageSourceSnapshot,
+    dealt: f32,
+    taken: f32,
+    blocked: bool,
+    origin: Option<(f64, f64, f64)>,
+) -> bool {
+    if value.is_null() {
+        return true;
+    }
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "dealt" | "taken" | "source_entity" | "blocked" | "type"
+        )
+    }) {
+        return false;
+    }
+    if let Some(bounds) = obj.get("dealt") {
+        if !bounds.is_null() && !bounds_match(dealt as f64, bounds) {
+            return false;
+        }
+    }
+    if let Some(bounds) = obj.get("taken") {
+        if !bounds.is_null() && !bounds_match(taken as f64, bounds) {
+            return false;
+        }
+    }
+    if let Some(expected) = obj.get("blocked") {
+        if !expected.is_null() {
+            let Some(expected) = expected.as_bool() else {
+                return false;
+            };
+            if expected != blocked {
+                return false;
+            }
+        }
+    }
+    if let Some(predicate) = obj.get("source_entity") {
+        if !predicate.is_null() {
+            let Some(actual) = source.source_entity.as_deref() else {
+                return false;
+            };
+            let Some(predicate_obj) = predicate.as_object() else {
+                return false;
+            };
+            if !entity_snapshot_full_matches(predicate_obj, actual, origin) {
+                return false;
+            }
+        }
+    }
+    if let Some(kind) = obj.get("type") {
+        if !kind.is_null() && !damage_source_predicate_matches(kind, source, origin) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `VillagerTradeTrigger` : `item` (`ItemPredicate`) et `player`
@@ -3033,6 +4864,23 @@ fn changed_dimension_matches(obj: &serde_json::Map<String, serde_json::Value>, e
     }
 }
 
+/// Tags de blocs référencés par les prédicats d'advancements 1.20.1. La table
+/// locale de worldgen (`world::gen::tags`) ne contient que les tags de
+/// génération : on complète ici `beehives` et `all_signs` (tags officiels du
+/// client.jar, `BlockTags.getNearbyBlocks`).
+fn advancement_block_tag_matches(tag: &str, block_name: &str, block_id: u16) -> bool {
+    let short = tag
+        .trim_start_matches('#')
+        .strip_prefix("minecraft:")
+        .unwrap_or_else(|| tag.trim_start_matches('#'));
+    let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    match short {
+        "beehives" => matches!(name, "beehive" | "bee_nest"),
+        "all_signs" => name == "sign" || name.ends_with("_sign"),
+        _ => crate::world::gen::tags::is_in_tag(tag, block_id),
+    }
+}
+
 /// `BlockPredicate.matches` (`blocks`, `tag`, `state`, `nbt`).
 /// `nbt` compare `BlockEntity.saveWithFullMetadata()` au NBT fourni par
 /// `LocationSnapshot.block_nbt` (`None` ⇒ tout `nbt` non nul faux, jamais de
@@ -3077,7 +4925,7 @@ fn block_predicate_matches(value: &serde_json::Value, snapshot: &LocationSnapsho
                 let Some(block) = block_id else {
                     return false;
                 };
-                if !crate::world::gen::tags::is_in_tag(tag, block) {
+                if !advancement_block_tag_matches(tag, snapshot.block.as_deref().unwrap_or(""), block) {
                     return false;
                 }
             }
@@ -7829,5 +9677,1463 @@ mod tests {
             &with_source,
             None
         ));
+    }
+
+    // ── Déclencheurs Vanilla étendus (JSON réels) ───────────────────────────
+
+    fn conditions_for(id: &str, trigger: &str) -> Vec<serde_json::Value> {
+        let json = advancement_json(id);
+        let full = format!("minecraft:{trigger}");
+        json["criteria"]
+            .as_object()
+            .expect("criteria")
+            .values()
+            .filter(|criterion| criterion["trigger"].as_str() == Some(full.as_str()))
+            .map(|criterion| criterion["conditions"].clone())
+            .collect()
+    }
+
+    fn full_at(kind: &str, x: f64, y: f64, z: f64) -> EntitySnapshotFull {
+        let mut snapshot = full_base(kind);
+        snapshot.base.location = Some(LocationSnapshot {
+            x,
+            y,
+            z,
+            ..LocationSnapshot::default()
+        });
+        snapshot
+    }
+
+    fn item_snapshot(item: &str, count: u32, damage: u16, max_damage: u16) -> ItemSnapshot {
+        ItemSnapshot {
+            item: item.to_string(),
+            count,
+            damage,
+            max_damage,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn declencheurs_etendus_elevage_recettes_et_objets() {
+        let _ = crate::minecraft_data::init();
+
+        // bred_animals : `child` (type), puis `parent`/`partner` échangeables.
+        let conditions = conditions_for("husbandry/bred_all_animals", "bred_animals")
+            .into_iter()
+            .find(|c| c.get("child").is_some())
+            .expect("condition child");
+        let axolotl = full_base("axolotl");
+        let cow = full_base("cow");
+        let trigger = AdvancementTrigger::BredAnimals {
+            parent: Box::new(axolotl.clone()),
+            partner: Box::new(axolotl.clone()),
+            child: Some(Box::new(axolotl.clone())),
+        };
+        let (name, ev) = trigger.event_leaked();
+        assert_eq!(name, "bred_animals");
+        // La condition axolotl est l'une des 21 conditions `child`.
+        let axolotl_condition = conditions_for("husbandry/bred_all_animals", "bred_animals")
+            .into_iter()
+            .find(|c| c["child"][0]["predicate"]["type"] == "minecraft:axolotl")
+            .expect("axolotl");
+        assert!(condition_matches("bred_animals", &axolotl_condition, &ev));
+        let cow_trigger = AdvancementTrigger::BredAnimals {
+            parent: Box::new(axolotl.clone()),
+            partner: Box::new(axolotl.clone()),
+            child: Some(Box::new(cow.clone())),
+        };
+        let (_, cow_ev) = cow_trigger.event_leaked();
+        assert!(!condition_matches("bred_animals", &conditions, &cow_ev));
+        let mut progress = AdvancementProgress::default();
+        assert!(progress.apply(&AdvancementTrigger::BredAnimals {
+            parent: Box::new(axolotl.clone()),
+            partner: Box::new(axolotl.clone()),
+            child: Some(Box::new(axolotl.clone())),
+        }));
+        assert!(progress
+            .criteria_done("husbandry/bred_all_animals")
+            .is_some_and(|c| c.contains("minecraft:axolotl")));
+        // Frog : parent/partner échangeables (`bred_animals` accepte l'ordre inverse).
+        let frog_conditions = conditions_for("husbandry/bred_all_animals", "bred_animals")
+            .into_iter()
+            .find(|c| c.get("parent").is_some())
+            .expect("frog parent/partner");
+        let frog = full_base("frog");
+        assert!(condition_matches(
+            "bred_animals",
+            &frog_conditions,
+            &AdvancementTrigger::BredAnimals {
+                parent: Box::new(frog.clone()),
+                partner: Box::new(frog.clone()),
+                child: None,
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "bred_animals",
+            &frog_conditions,
+            &AdvancementTrigger::BredAnimals {
+                parent: Box::new(frog.clone()),
+                partner: Box::new(axolotl.clone()),
+                child: None,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // tame_animal : variante de chat (`type_specific`) et condition vide.
+        let cat_black = conditions_for("husbandry/complete_catalogue", "tame_animal")
+            .into_iter()
+            .find(|c| c["entity"][0]["predicate"]["type_specific"]["variant"] == "minecraft:black")
+            .expect("chat noir");
+        let mut cat = full_base("cat");
+        cat.sub_predicate = Some(EntitySubPredicateSnapshot::Cat {
+            variant: "minecraft:black".to_string(),
+        });
+        let (name, ev) = AdvancementTrigger::TameAnimal(Box::new(cat.clone())).event_leaked();
+        assert_eq!(name, "tame_animal");
+        assert!(condition_matches("tame_animal", &cat_black, &ev));
+        let mut wrong_cat = cat.clone();
+        wrong_cat.sub_predicate = Some(EntitySubPredicateSnapshot::Cat {
+            variant: "minecraft:white".to_string(),
+        });
+        assert!(!condition_matches(
+            "tame_animal",
+            &cat_black,
+            &AdvancementTrigger::TameAnimal(Box::new(wrong_cat)).event_leaked().1
+        ));
+        let tame_empty = conditions_for("husbandry/tame_an_animal", "tame_animal")
+            .into_iter()
+            .next()
+            .expect("tame {}");
+        assert!(condition_matches("tame_animal", &tame_empty, &ev));
+
+        // filled_bucket / shot_crossbow / used_totem.
+        let axolotl_bucket = conditions_for("husbandry/axolotl_in_a_bucket", "filled_bucket")
+            .into_iter()
+            .next()
+            .expect("axolotl bucket");
+        let bucket = item_snapshot("axolotl_bucket", 1, 0, 0);
+        let (name, ev) = AdvancementTrigger::FilledBucket(bucket.clone()).event_leaked();
+        assert_eq!(name, "filled_bucket");
+        assert!(condition_matches("filled_bucket", &axolotl_bucket, &ev));
+        assert!(!condition_matches(
+            "filled_bucket",
+            &axolotl_bucket,
+            &AdvancementTrigger::FilledBucket(item_snapshot("water_bucket", 1, 0, 0))
+                .event_leaked()
+                .1
+        ));
+
+        let ol_betsy = conditions_for("adventure/ol_betsy", "shot_crossbow")
+            .into_iter()
+            .next()
+            .expect("ol_betsy");
+        let (name, ev) =
+            AdvancementTrigger::ShotCrossbow(item_snapshot("crossbow", 1, 0, 465)).event_leaked();
+        assert_eq!(name, "shot_crossbow");
+        assert!(condition_matches("shot_crossbow", &ol_betsy, &ev));
+        assert!(!condition_matches(
+            "shot_crossbow",
+            &ol_betsy,
+            &AdvancementTrigger::ShotCrossbow(item_snapshot("bow", 1, 0, 384))
+                .event_leaked()
+                .1
+        ));
+
+        let totem = conditions_for("adventure/totem_of_undying", "used_totem")
+            .into_iter()
+            .next()
+            .expect("totem");
+        let (name, ev) =
+            AdvancementTrigger::UsedTotem(item_snapshot("totem_of_undying", 1, 0, 0)).event_leaked();
+        assert_eq!(name, "used_totem");
+        assert!(condition_matches("used_totem", &totem, &ev));
+        assert!(!condition_matches(
+            "used_totem",
+            &totem,
+            &AdvancementTrigger::UsedTotem(item_snapshot("apple", 1, 0, 0))
+                .event_leaked()
+                .1
+        ));
+
+        // fishing_rod_hooked : `item` = butin OU entité ferrée (ItemEntity).
+        let fishy = conditions_for("husbandry/fishy_business", "fishing_rod_hooked")
+            .into_iter()
+            .find(|c| c["item"]["items"][0] == "minecraft:cod")
+            .expect("cod");
+        let rod = item_snapshot("fishing_rod", 1, 0, 64);
+        let bobber = full_base("fishing_bobber");
+        let (name, ev) = AdvancementTrigger::FishingRodHooked {
+            rod: rod.clone(),
+            entity: Box::new(bobber.clone()),
+            hooked_item: None,
+            loot: vec![item_snapshot("cod", 1, 0, 0)],
+        }
+        .event_leaked();
+        assert_eq!(name, "fishing_rod_hooked");
+        assert!(condition_matches("fishing_rod_hooked", &fishy, &ev));
+        assert!(!condition_matches(
+            "fishing_rod_hooked",
+            &fishy,
+            &AdvancementTrigger::FishingRodHooked {
+                rod: rod.clone(),
+                entity: Box::new(bobber.clone()),
+                hooked_item: None,
+                loot: vec![item_snapshot("salmon", 1, 0, 0)],
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(condition_matches(
+            "fishing_rod_hooked",
+            &fishy,
+            &AdvancementTrigger::FishingRodHooked {
+                rod,
+                entity: Box::new(bobber),
+                hooked_item: Some(item_snapshot("cod", 1, 0, 0)),
+                loot: Vec::new(),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // recipe_crafted : pot décoré (ingrédients = 4 tags) et trim (recipe_id seul).
+        let pot = conditions_for(
+            "adventure/craft_decorated_pot_using_only_sherds",
+            "recipe_crafted",
+        )
+        .into_iter()
+        .next()
+        .expect("pot");
+        let sherd_id = *crate::minecraft_data::tag_items("decorated_pot_sherds")
+            .and_then(|ids| ids.first())
+            .expect("tag sherds");
+        let sherd_name = crate::minecraft_data::item_name_by_id(sherd_id).expect("nom sherd");
+        let sherds = vec![item_snapshot(sherd_name, 1, 0, 0); 4];
+        let (name, ev) = AdvancementTrigger::RecipeCrafted {
+            recipe: "decorated_pot".to_string(),
+            ingredients: sherds.clone(),
+        }
+        .event_leaked();
+        assert_eq!(name, "recipe_crafted");
+        assert!(condition_matches("recipe_crafted", &pot, &ev));
+        assert!(!condition_matches(
+            "recipe_crafted",
+            &pot,
+            &AdvancementTrigger::RecipeCrafted {
+                recipe: "bread".to_string(),
+                ingredients: sherds.clone(),
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "recipe_crafted",
+            &pot,
+            &AdvancementTrigger::RecipeCrafted {
+                recipe: "decorated_pot".to_string(),
+                ingredients: vec![item_snapshot("brick", 1, 0, 0); 4],
+            }
+            .event_leaked()
+            .1
+        ));
+        let trim = conditions_for("adventure/trim_with_any_armor_pattern", "recipe_crafted")
+            .into_iter()
+            .find(|c| {
+                c["recipe_id"]
+                    .as_str()
+                    .is_some_and(|id| id.ends_with("rib_armor_trim_smithing_template_smithing_trim"))
+            })
+            .expect("trim rib");
+        assert!(condition_matches(
+            "recipe_crafted",
+            &trim,
+            &AdvancementTrigger::RecipeCrafted {
+                recipe: "rib_armor_trim_smithing_template_smithing_trim".to_string(),
+                ingredients: Vec::new(),
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "recipe_crafted",
+            &trim,
+            &AdvancementTrigger::RecipeCrafted {
+                recipe: "coast_armor_trim_smithing_template_smithing_trim".to_string(),
+                ingredients: Vec::new(),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // player_generates_container_loot.
+        let loot = conditions_for("nether/loot_bastion", "player_generates_container_loot")
+            .into_iter()
+            .find(|c| c["loot_table"] == "minecraft:chests/bastion_bridge")
+            .expect("loot table");
+        let (name, ev) = AdvancementTrigger::ContainerLoot("chests/bastion_bridge".to_string()).event_leaked();
+        assert_eq!(name, "player_generates_container_loot");
+        assert!(condition_matches("player_generates_container_loot", &loot, &ev));
+        assert!(!condition_matches(
+            "player_generates_container_loot",
+            &loot,
+            &AdvancementTrigger::ContainerLoot("chests/desert_pyramid".to_string())
+                .event_leaked()
+                .1
+        ));
+
+        // brewed_potion : condition vide réelle + condition `potion` explicite.
+        let brew = conditions_for("nether/brew_potion", "brewed_potion")
+            .into_iter()
+            .next()
+            .expect("brew");
+        let (name, ev) = AdvancementTrigger::BrewedPotion {
+            potion: Some("swiftness".to_string()),
+        }
+        .event_leaked();
+        assert_eq!(name, "brewed_potion");
+        assert!(condition_matches("brewed_potion", &brew, &ev));
+        assert!(condition_matches(
+            "brewed_potion",
+            &serde_json::json!({"potion": "minecraft:swiftness"}),
+            &ev
+        ));
+        assert!(!condition_matches(
+            "brewed_potion",
+            &serde_json::json!({"potion": "minecraft:healing"}),
+            &ev
+        ));
+        assert!(!condition_matches(
+            "brewed_potion",
+            &serde_json::json!({"potion": "minecraft:swiftness"}),
+            &AdvancementTrigger::BrewedPotion { potion: None }.event_leaked().1
+        ));
+
+        // construct_beacon.
+        let beacon = conditions_for("nether/create_beacon", "construct_beacon")
+            .into_iter()
+            .next()
+            .expect("beacon");
+        let full_beacon = conditions_for("nether/create_full_beacon", "construct_beacon")
+            .into_iter()
+            .next()
+            .expect("full beacon");
+        let (name, ev) = AdvancementTrigger::ConstructBeacon(4).event_leaked();
+        assert_eq!(name, "construct_beacon");
+        assert!(condition_matches("construct_beacon", &beacon, &ev));
+        assert!(condition_matches("construct_beacon", &full_beacon, &ev));
+        assert!(!condition_matches(
+            "construct_beacon",
+            &full_beacon,
+            &AdvancementTrigger::ConstructBeacon(3).event_leaked().1
+        ));
+        assert!(!condition_matches(
+            "construct_beacon",
+            &beacon,
+            &AdvancementTrigger::ConstructBeacon(0).event_leaked().1
+        ));
+
+        // bee_nest_destroyed (enchantement Silk Touch dans l'ItemMeta).
+        let nest = conditions_for("husbandry/silk_touch_nest", "bee_nest_destroyed")
+            .into_iter()
+            .next()
+            .expect("nest");
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        assert!(meta.add("silk_touch", 1));
+        let mut axe = item_snapshot("iron_axe", 1, 0, 250);
+        axe.meta = Some(meta);
+        let (name, ev) = AdvancementTrigger::BeeNestDestroyed {
+            block: "bee_nest".to_string(),
+            item: axe.clone(),
+            num_bees_inside: 3,
+        }
+        .event_leaked();
+        assert_eq!(name, "bee_nest_destroyed");
+        assert!(condition_matches("bee_nest_destroyed", &nest, &ev));
+        assert!(!condition_matches(
+            "bee_nest_destroyed",
+            &nest,
+            &AdvancementTrigger::BeeNestDestroyed {
+                block: "bee_nest".to_string(),
+                item: item_snapshot("iron_axe", 1, 0, 250),
+                num_bees_inside: 3,
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "bee_nest_destroyed",
+            &nest,
+            &AdvancementTrigger::BeeNestDestroyed {
+                block: "bee_nest".to_string(),
+                item: axe,
+                num_bees_inside: 2,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // cured_zombie_villager : condition vide + prédicats explicites.
+        let cure = conditions_for("story/cure_zombie_villager", "cured_zombie_villager")
+            .into_iter()
+            .next()
+            .expect("cure");
+        let (name, ev) = AdvancementTrigger::CuredZombieVillager {
+            zombie: Box::new(full_base("zombie_villager")),
+            villager: Box::new(full_base("villager")),
+        }
+        .event_leaked();
+        assert_eq!(name, "cured_zombie_villager");
+        assert!(condition_matches("cured_zombie_villager", &cure, &ev));
+        assert!(condition_matches(
+            "cured_zombie_villager",
+            &serde_json::json!({
+                "zombie": [{"condition": "minecraft:entity_properties", "entity": "this",
+                            "predicate": {"type": "minecraft:zombie_villager"}}],
+                "villager": [{"condition": "minecraft:entity_properties", "entity": "this",
+                              "predicate": {"type": "minecraft:villager"}}]
+            }),
+            &ev
+        ));
+        assert!(!condition_matches(
+            "cured_zombie_villager",
+            &serde_json::json!({
+                "zombie": [{"condition": "minecraft:entity_properties", "entity": "this",
+                            "predicate": {"type": "minecraft:zombie"}}]
+            }),
+            &ev
+        ));
+
+        // summoned_entity.
+        let wither = conditions_for("nether/summon_wither", "summoned_entity")
+            .into_iter()
+            .next()
+            .expect("wither");
+        let (name, ev) = AdvancementTrigger::SummonedEntity(Box::new(full_base("wither"))).event_leaked();
+        assert_eq!(name, "summoned_entity");
+        assert!(condition_matches("summoned_entity", &wither, &ev));
+        assert!(!condition_matches(
+            "summoned_entity",
+            &wither,
+            &AdvancementTrigger::SummonedEntity(Box::new(full_base("iron_golem")))
+                .event_leaked()
+                .1
+        ));
+
+        // started_riding : véhicule + passager.
+        let goat_boat = conditions_for("husbandry/ride_a_boat_with_a_goat", "started_riding")
+            .into_iter()
+            .next()
+            .expect("goat boat");
+        let mut boat = full_base("boat");
+        boat.passengers.push(Box::new(full_base("goat")));
+        let mut player = full_base("player");
+        player.vehicle = Some(Box::new(boat));
+        let trigger = AdvancementTrigger::StartRiding {
+            player: Box::new(player.clone()),
+        };
+        let (name, ev) = trigger.event_leaked();
+        assert_eq!(name, "started_riding");
+        assert!(condition_matches("started_riding", &goat_boat, &ev));
+        let mut wrong_boat = full_base("boat");
+        wrong_boat.passengers.push(Box::new(full_base("pig")));
+        let mut player_no_goat = full_base("player");
+        player_no_goat.vehicle = Some(Box::new(wrong_boat));
+        assert!(!condition_matches(
+            "started_riding",
+            &goat_boat,
+            &AdvancementTrigger::StartRiding {
+                player: Box::new(player_no_goat),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // sleep_in_bed / avoid_vibration (PlayerTrigger à conditions vides).
+        let sleep = conditions_for("adventure/sleep_in_bed", "slept_in_bed")
+            .into_iter()
+            .next()
+            .expect("sleep");
+        let (name, ev) = AdvancementTrigger::SleptInBed.event_leaked();
+        assert_eq!(name, "slept_in_bed");
+        assert!(condition_matches("slept_in_bed", &sleep, &ev));
+        let avoid = conditions_for("adventure/avoid_vibration", "avoid_vibration")
+            .into_iter()
+            .next()
+            .expect("avoid");
+        let (name, ev) = AdvancementTrigger::AvoidVibration.event_leaked();
+        assert_eq!(name, "avoid_vibration");
+        assert!(condition_matches("avoid_vibration", &avoid, &ev));
+
+        // slide_down_block.
+        let honey = conditions_for("adventure/honey_block_slide", "slide_down_block")
+            .into_iter()
+            .next()
+            .expect("honey");
+        let honey_id = crate::minecraft_data::id_by_name("honey_block").expect("honey_block");
+        let (name, ev) = AdvancementTrigger::SlideDownBlock {
+            block: "honey_block".to_string(),
+            state: crate::world::block::default_state(honey_id),
+        }
+        .event_leaked();
+        assert_eq!(name, "slide_down_block");
+        assert!(condition_matches("slide_down_block", &honey, &ev));
+        assert!(!condition_matches(
+            "slide_down_block",
+            &honey,
+            &AdvancementTrigger::SlideDownBlock {
+                block: "stone".to_string(),
+                state: crate::world::block::default_state(honey_id),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // used_ender_eye : bornes comparées au carré (`matchesSqr`).
+        let (name, ev) = AdvancementTrigger::UsedEnderEye { distance_sqr: 25.0 }.event_leaked();
+        assert_eq!(name, "used_ender_eye");
+        assert!(condition_matches(
+            "used_ender_eye",
+            &serde_json::json!({"distance": {"min": 4.0, "max": 5.0}}),
+            &ev
+        ));
+        assert!(!condition_matches(
+            "used_ender_eye",
+            &serde_json::json!({"distance": {"min": 6.0}}),
+            &ev
+        ));
+    }
+
+    #[test]
+    fn declencheurs_etendus_interactions_et_usage() {
+        let _ = crate::minecraft_data::init();
+
+        // using_item : longue-vue sur un perroquet.
+        let spyglass = conditions_for("adventure/spyglass_at_parrot", "using_item")
+            .into_iter()
+            .next()
+            .expect("spyglass");
+        let mut parrot = full_at("parrot", 1.0, 65.0, 0.0);
+        parrot.base.reference = Some((0.0, 64.0, 0.0));
+        let mut player_info = PlayerPredicateSnapshot {
+            looking_at: Some(Box::new(parrot)),
+            ..PlayerPredicateSnapshot::default()
+        };
+        let mut player = full_base("player");
+        player.base.reference = Some((0.0, 64.0, 0.0));
+        player.sub_predicate = Some(EntitySubPredicateSnapshot::Player(Box::new(
+            player_info.clone(),
+        )));
+        let trigger = AdvancementTrigger::UsingItem {
+            item: item_snapshot("spyglass", 1, 0, 0),
+            player: Box::new(player.clone()),
+        };
+        let (name, ev) = trigger.event_leaked();
+        assert_eq!(name, "using_item");
+        assert!(condition_matches("using_item", &spyglass, &ev));
+        assert!(!condition_matches(
+            "using_item",
+            &spyglass,
+            &AdvancementTrigger::UsingItem {
+                item: item_snapshot("apple", 1, 0, 0),
+                player: Box::new(player.clone()),
+            }
+            .event_leaked()
+            .1
+        ));
+        player_info.looking_at = None;
+        let mut no_target = full_base("player");
+        no_target.base.reference = Some((0.0, 64.0, 0.0));
+        no_target.sub_predicate = Some(EntitySubPredicateSnapshot::Player(Box::new(player_info)));
+        assert!(!condition_matches(
+            "using_item",
+            &spyglass,
+            &AdvancementTrigger::UsingItem {
+                item: item_snapshot("spyglass", 1, 0, 0),
+                player: Box::new(no_target),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // player_interacted_with_entity : variante de grenouille (laisse).
+        let frog_temp = conditions_for("husbandry/leash_all_frog_variants", "player_interacted_with_entity")
+            .into_iter()
+            .find(|c| c["entity"][0]["predicate"]["type_specific"]["variant"] == "minecraft:temperate")
+            .expect("frog temperate");
+        let mut frog = full_base("frog");
+        frog.sub_predicate = Some(EntitySubPredicateSnapshot::Frog {
+            variant: "minecraft:temperate".to_string(),
+        });
+        let trigger = AdvancementTrigger::PlayerInteractedWithEntity {
+            item: item_snapshot("lead", 1, 0, 0),
+            entity: Box::new(frog.clone()),
+            player: Box::new(full_base("player")),
+        };
+        let (name, ev) = trigger.event_leaked();
+        assert_eq!(name, "player_interacted_with_entity");
+        assert!(condition_matches("player_interacted_with_entity", &frog_temp, &ev));
+        assert!(!condition_matches(
+            "player_interacted_with_entity",
+            &frog_temp,
+            &AdvancementTrigger::PlayerInteractedWithEntity {
+                item: item_snapshot("lead", 1, 0, 0),
+                entity: Box::new(full_base("frog")),
+                player: Box::new(full_base("player")),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // distract_piglin : `player` avec conditions `inverted` (équipement).
+        let piglin_conditions = conditions_for("nether/distract_piglin", "player_interacted_with_entity")
+            .into_iter()
+            .next()
+            .expect("piglin interact");
+        let mut piglin = full_base("piglin");
+        piglin.base.flags = Some(EntityFlagsSnapshot::default());
+        let plain_player = full_base("player");
+        let (name, ev) = AdvancementTrigger::PlayerInteractedWithEntity {
+            item: item_snapshot("gold_ingot", 1, 0, 0),
+            entity: Box::new(piglin.clone()),
+            player: Box::new(plain_player.clone()),
+        }
+        .event_leaked();
+        assert_eq!(name, "player_interacted_with_entity");
+        assert!(condition_matches("player_interacted_with_entity", &piglin_conditions, &ev));
+        let mut equipped_player = full_base("player");
+        let mut equipment = EquipmentSnapshot::default();
+        equipment.head = Some(item_snapshot("golden_helmet", 1, 0, 77));
+        equipped_player.base.equipment = Some(equipment);
+        assert!(!condition_matches(
+            "player_interacted_with_entity",
+            &piglin_conditions,
+            &AdvancementTrigger::PlayerInteractedWithEntity {
+                item: item_snapshot("gold_ingot", 1, 0, 0),
+                entity: Box::new(piglin.clone()),
+                player: Box::new(equipped_player),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // thrown_item_picked_up_by_entity / by_player.
+        let piglin_pickup = conditions_for("nether/distract_piglin", "thrown_item_picked_up_by_entity")
+            .into_iter()
+            .next()
+            .expect("piglin pickup");
+        let (name, ev) = AdvancementTrigger::ThrownItemPickedUpByEntity {
+            item: item_snapshot("gold_ingot", 1, 0, 0),
+            entity: Box::new(piglin),
+            player: Some(Box::new(plain_player)),
+        }
+        .event_leaked();
+        assert_eq!(name, "thrown_item_picked_up_by_entity");
+        assert!(condition_matches("thrown_item_picked_up_by_entity", &piglin_pickup, &ev));
+        let allay_delivery = conditions_for(
+            "husbandry/allay_deliver_item_to_player",
+            "thrown_item_picked_up_by_player",
+        )
+        .into_iter()
+        .next()
+        .expect("allay delivery");
+        let (name, ev) = AdvancementTrigger::ThrownItemPickedUpByPlayer {
+            item: item_snapshot("cake", 1, 0, 0),
+            thrower: Some(Box::new(full_base("allay"))),
+            player: Some(Box::new(full_base("player"))),
+        }
+        .event_leaked();
+        assert_eq!(name, "thrown_item_picked_up_by_player");
+        assert!(condition_matches(
+            "thrown_item_picked_up_by_player",
+            &allay_delivery,
+            &ev
+        ));
+        assert!(!condition_matches(
+            "thrown_item_picked_up_by_player",
+            &allay_delivery,
+            &AdvancementTrigger::ThrownItemPickedUpByPlayer {
+                item: item_snapshot("cake", 1, 0, 0),
+                thrower: None,
+                player: Some(Box::new(full_base("player"))),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // item_durability_changed : `item` + `player.vehicle`.
+        let strider_stick = conditions_for("nether/ride_strider", "item_durability_changed")
+            .into_iter()
+            .next()
+            .expect("ride strider");
+        let mut player = full_base("player");
+        player.vehicle = Some(Box::new(full_base("strider")));
+        let trigger = AdvancementTrigger::ItemDurabilityChanged {
+            item: item_snapshot("warped_fungus_on_a_stick", 1, 0, 100),
+            old_damage: 0,
+            new_damage: 1,
+            player: Some(Box::new(player)),
+        };
+        let (name, ev) = trigger.event_leaked();
+        assert_eq!(name, "item_durability_changed");
+        assert!(condition_matches("item_durability_changed", &strider_stick, &ev));
+        assert!(!condition_matches(
+            "item_durability_changed",
+            &strider_stick,
+            &AdvancementTrigger::ItemDurabilityChanged {
+                item: item_snapshot("warped_fungus_on_a_stick", 1, 0, 100),
+                old_damage: 0,
+                new_damage: 1,
+                player: Some(Box::new(full_base("player"))),
+            }
+            .event_leaked()
+            .1
+        ));
+        // Sémantique Java : durability = maxDamage − newDamage ;
+        // delta = oldDamage − newDamage (négatif quand l'item s'use).
+        let (_, ev) = AdvancementTrigger::ItemDurabilityChanged {
+            item: item_snapshot("diamond_pickaxe", 1, 0, 100),
+            old_damage: 10,
+            new_damage: 15,
+            player: None,
+        }
+        .event_leaked();
+        assert!(condition_matches(
+            "item_durability_changed",
+            &serde_json::json!({"durability": {"min": 85, "max": 85},
+                                "delta": {"min": -5, "max": -5}}),
+            &ev
+        ));
+        assert!(!condition_matches(
+            "item_durability_changed",
+            &serde_json::json!({"delta": {"min": 0}}),
+            &ev
+        ));
+
+        // target_hit : projectile à ≥ 30 blocs horizontaux, signal 15.
+        let bullseye = conditions_for("adventure/bullseye", "target_hit")
+            .into_iter()
+            .next()
+            .expect("bullseye");
+        let mut arrow = full_at("arrow", 31.0, 64.0, 0.0);
+        arrow.base.reference = Some((0.0, 64.0, 0.0));
+        let (name, ev) = AdvancementTrigger::TargetHit {
+            projectile: Box::new(arrow.clone()),
+            signal_strength: 15,
+        }
+        .event_leaked();
+        assert_eq!(name, "target_hit");
+        assert!(condition_matches("target_hit", &bullseye, &ev));
+        assert!(!condition_matches(
+            "target_hit",
+            &bullseye,
+            &AdvancementTrigger::TargetHit {
+                projectile: Box::new(arrow.clone()),
+                signal_strength: 14,
+            }
+            .event_leaked()
+            .1
+        ));
+        arrow.base.location.as_mut().unwrap().x = 29.0;
+        assert!(!condition_matches(
+            "target_hit",
+            &bullseye,
+            &AdvancementTrigger::TargetHit {
+                projectile: Box::new(arrow),
+                signal_strength: 15,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // nether_travel, fall_from_height, levitation, ride_entity_in_lava.
+        let fast_travel = conditions_for("nether/fast_travel", "nether_travel")
+            .into_iter()
+            .next()
+            .expect("fast travel");
+        let start = LocationSnapshot {
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            dimension: "minecraft:overworld".to_string(),
+            ..LocationSnapshot::default()
+        };
+        let end = LocationSnapshot {
+            x: 7001.0,
+            y: 64.0,
+            z: 0.0,
+            ..LocationSnapshot::default()
+        };
+        let (name, ev) = AdvancementTrigger::NetherTravel {
+            start: Box::new(start.clone()),
+            end: Box::new(end.clone()),
+        }
+        .event_leaked();
+        assert_eq!(name, "nether_travel");
+        assert!(condition_matches("nether_travel", &fast_travel, &ev));
+        let mut close = end.clone();
+        close.x = 6999.0;
+        assert!(!condition_matches(
+            "nether_travel",
+            &fast_travel,
+            &AdvancementTrigger::NetherTravel {
+                start: Box::new(start.clone()),
+                end: Box::new(close),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        let fall = conditions_for("adventure/fall_from_world_height", "fall_from_height")
+            .into_iter()
+            .next()
+            .expect("fall world height");
+        let fall_start = LocationSnapshot {
+            x: 0.0,
+            y: 320.0,
+            z: 0.0,
+            ..LocationSnapshot::default()
+        };
+        let mut falling = full_at("player", 0.0, -60.0, 0.0);
+        let (name, ev) = AdvancementTrigger::FallFromHeight {
+            start: Box::new(fall_start.clone()),
+            player: Box::new(falling.clone()),
+        }
+        .event_leaked();
+        assert_eq!(name, "fall_from_height");
+        assert!(condition_matches("fall_from_height", &fall, &ev));
+        falling.base.location.as_mut().unwrap().y = -50.0;
+        assert!(!condition_matches(
+            "fall_from_height",
+            &fall,
+            &AdvancementTrigger::FallFromHeight {
+                start: Box::new(fall_start),
+                player: Box::new(falling),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        let levitate = conditions_for("end/levitate", "levitation")
+            .into_iter()
+            .next()
+            .expect("levitate");
+        let (name, ev) = AdvancementTrigger::Levitation {
+            start: (0.0, 64.0, 0.0),
+            end: (0.0, 114.0, 0.0),
+            duration: 200,
+        }
+        .event_leaked();
+        assert_eq!(name, "levitation");
+        assert!(condition_matches("levitation", &levitate, &ev));
+        assert!(!condition_matches(
+            "levitation",
+            &levitate,
+            &AdvancementTrigger::Levitation {
+                start: (0.0, 64.0, 0.0),
+                end: (0.0, 113.0, 0.0),
+                duration: 200,
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(condition_matches(
+            "levitation",
+            &serde_json::json!({"duration": {"min": 150}, "distance": {"y": {"min": 49.0}}}),
+            &ev
+        ));
+
+        let lava_ride = conditions_for(
+            "nether/ride_strider_in_overworld_lava",
+            "ride_entity_in_lava",
+        )
+        .into_iter()
+        .next()
+        .expect("ride strider lava");
+        let lava_start = LocationSnapshot {
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            ..LocationSnapshot::default()
+        };
+        let mut rider = full_at("player", 51.0, 64.0, 0.0);
+        rider.base.location.as_mut().unwrap().dimension = "minecraft:overworld".to_string();
+        rider.vehicle = Some(Box::new(full_base("strider")));
+        let (name, ev) = AdvancementTrigger::RideEntityInLava {
+            start: Box::new(lava_start.clone()),
+            player: Box::new(rider.clone()),
+        }
+        .event_leaked();
+        assert_eq!(name, "ride_entity_in_lava");
+        assert!(condition_matches("ride_entity_in_lava", &lava_ride, &ev));
+        let mut too_close = rider.clone();
+        too_close.base.location.as_mut().unwrap().x = 49.0;
+        assert!(!condition_matches(
+            "ride_entity_in_lava",
+            &lava_ride,
+            &AdvancementTrigger::RideEntityInLava {
+                start: Box::new(lava_start.clone()),
+                player: Box::new(too_close),
+            }
+            .event_leaked()
+            .1
+        ));
+        let mut wrong_dim = rider;
+        wrong_dim.base.location.as_mut().unwrap().dimension = "minecraft:the_nether".to_string();
+        assert!(!condition_matches(
+            "ride_entity_in_lava",
+            &lava_ride,
+            &AdvancementTrigger::RideEntityInLava {
+                start: Box::new(lava_start),
+                player: Box::new(wrong_dim),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // lightning_strike : éclair sans feu + témoin villageois.
+        let lightning_conditions = conditions_for(
+            "adventure/lightning_rod_with_villager_no_fire",
+            "lightning_strike",
+        )
+        .into_iter()
+        .next()
+        .expect("lightning");
+        let mut lightning = full_at("lightning_bolt", 5.0, 64.0, 0.0);
+        lightning.base.reference = Some((0.0, 64.0, 0.0));
+        lightning.sub_predicate = Some(EntitySubPredicateSnapshot::Lightning(
+            LightningBoltSnapshot {
+                blocks_set_on_fire: 0,
+                entity_struck: Vec::new(),
+            },
+        ));
+        let (name, ev) = AdvancementTrigger::LightningStrike {
+            lightning: Box::new(lightning.clone()),
+            bystanders: vec![full_base("villager")],
+        }
+        .event_leaked();
+        assert_eq!(name, "lightning_strike");
+        assert!(condition_matches("lightning_strike", &lightning_conditions, &ev));
+        let mut burning = lightning.clone();
+        burning.sub_predicate = Some(EntitySubPredicateSnapshot::Lightning(
+            LightningBoltSnapshot {
+                blocks_set_on_fire: 1,
+                entity_struck: Vec::new(),
+            },
+        ));
+        assert!(!condition_matches(
+            "lightning_strike",
+            &lightning_conditions,
+            &AdvancementTrigger::LightningStrike {
+                lightning: Box::new(burning),
+                bystanders: vec![full_base("villager")],
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "lightning_strike",
+            &lightning_conditions,
+            &AdvancementTrigger::LightningStrike {
+                lightning: Box::new(lightning),
+                bystanders: vec![full_base("cow")],
+            }
+            .event_leaked()
+            .1
+        ));
+    }
+
+    #[test]
+    fn declencheurs_etendus_blocs_et_combat() {
+        let _ = crate::minecraft_data::init();
+
+        // item_used_on_block : miel sur ruche enfumée.
+        let honey_conditions = conditions_for("husbandry/safely_harvest_honey", "item_used_on_block")
+            .into_iter()
+            .next()
+            .expect("honey");
+        let beehive_id = crate::minecraft_data::id_by_name("beehive").expect("beehive");
+        let mut hive = LocationSnapshot {
+            block: Some("beehive".to_string()),
+            block_state: Some(crate::world::block::default_state(beehive_id)),
+            smokey: Some(true),
+            ..LocationSnapshot::default()
+        };
+        let (name, ev) = AdvancementTrigger::ItemUsedOnBlock {
+            location: Box::new(hive.clone()),
+            item: item_snapshot("glass_bottle", 1, 0, 0),
+            context: None,
+        }
+        .event_leaked();
+        assert_eq!(name, "item_used_on_block");
+        assert!(condition_matches("item_used_on_block", &honey_conditions, &ev));
+        hive.smokey = Some(false);
+        assert!(!condition_matches(
+            "item_used_on_block",
+            &honey_conditions,
+            &AdvancementTrigger::ItemUsedOnBlock {
+                location: Box::new(hive.clone()),
+                item: item_snapshot("glass_bottle", 1, 0, 0),
+                context: None,
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "item_used_on_block",
+            &honey_conditions,
+            &AdvancementTrigger::ItemUsedOnBlock {
+                location: Box::new(hive),
+                item: item_snapshot("bucket", 1, 0, 0),
+                context: None,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // ancre de réapparition chargée à 4 (état `charges: "4"`).
+        let anchor_conditions = conditions_for("nether/charge_respawn_anchor", "item_used_on_block")
+            .into_iter()
+            .next()
+            .expect("anchor");
+        let anchor_id = crate::minecraft_data::id_by_name("respawn_anchor").expect("anchor");
+        let full_state = crate::world::block::state_with(anchor_id, &[("charges", "4")])
+            .expect("charges 4");
+        let anchor = LocationSnapshot {
+            block: Some("respawn_anchor".to_string()),
+            block_state: Some(full_state),
+            ..LocationSnapshot::default()
+        };
+        let (name, ev) = AdvancementTrigger::ItemUsedOnBlock {
+            location: Box::new(anchor),
+            item: item_snapshot("glowstone", 1, 0, 0),
+            context: None,
+        }
+        .event_leaked();
+        assert_eq!(name, "item_used_on_block");
+        assert!(condition_matches("item_used_on_block", &anchor_conditions, &ev));
+
+        // juke-box dans une prairie avec un disque (`tag: music_discs`).
+        let meadow_conditions = conditions_for("adventure/play_jukebox_in_meadows", "item_used_on_block")
+            .into_iter()
+            .next()
+            .expect("meadow");
+        let jukebox_id = crate::minecraft_data::id_by_name("jukebox").expect("jukebox");
+        let meadow = LocationSnapshot {
+            biome: Some("minecraft:meadow".to_string()),
+            block: Some("jukebox".to_string()),
+            block_state: Some(crate::world::block::default_state(jukebox_id)),
+            ..LocationSnapshot::default()
+        };
+        let (name, ev) = AdvancementTrigger::ItemUsedOnBlock {
+            location: Box::new(meadow.clone()),
+            item: item_snapshot("music_disc_cat", 1, 0, 0),
+            context: None,
+        }
+        .event_leaked();
+        assert_eq!(name, "item_used_on_block");
+        assert!(condition_matches("item_used_on_block", &meadow_conditions, &ev));
+        let mut plains = meadow.clone();
+        plains.biome = Some("minecraft:plains".to_string());
+        assert!(!condition_matches(
+            "item_used_on_block",
+            &meadow_conditions,
+            &AdvancementTrigger::ItemUsedOnBlock {
+                location: Box::new(plains),
+                item: item_snapshot("music_disc_cat", 1, 0, 0),
+                context: None,
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "item_used_on_block",
+            &meadow_conditions,
+            &AdvancementTrigger::ItemUsedOnBlock {
+                location: Box::new(meadow),
+                item: item_snapshot("dirt", 1, 0, 0),
+                context: None,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // wax_off : hache sur cuivre ciré (l'état transmis est celui d'avant).
+        let wax_off = conditions_for("husbandry/wax_off", "item_used_on_block")
+            .into_iter()
+            .next()
+            .expect("wax_off");
+        let waxed_id = crate::minecraft_data::id_by_name("waxed_copper_block").expect("waxed");
+        let waxed = LocationSnapshot {
+            block: Some("waxed_copper_block".to_string()),
+            block_state: Some(crate::world::block::default_state(waxed_id)),
+            ..LocationSnapshot::default()
+        };
+        let (name, ev) = AdvancementTrigger::ItemUsedOnBlock {
+            location: Box::new(waxed.clone()),
+            item: item_snapshot("iron_axe", 1, 0, 250),
+            context: None,
+        }
+        .event_leaked();
+        assert_eq!(name, "item_used_on_block");
+        assert!(condition_matches("item_used_on_block", &wax_off, &ev));
+        assert!(!condition_matches(
+            "item_used_on_block",
+            &wax_off,
+            &AdvancementTrigger::ItemUsedOnBlock {
+                location: Box::new(waxed),
+                item: item_snapshot("iron_shovel", 1, 0, 250),
+                context: None,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // make_a_sign_glow : `tag: all_signs` + glow_ink_sac.
+        let sign_glow = conditions_for("husbandry/make_a_sign_glow", "item_used_on_block")
+            .into_iter()
+            .next()
+            .expect("sign glow");
+        let sign_id = crate::minecraft_data::id_by_name("oak_sign").expect("oak_sign");
+        let sign = LocationSnapshot {
+            block: Some("oak_sign".to_string()),
+            block_state: Some(crate::world::block::default_state(sign_id)),
+            ..LocationSnapshot::default()
+        };
+        let (name, ev) = AdvancementTrigger::ItemUsedOnBlock {
+            location: Box::new(sign),
+            item: item_snapshot("glow_ink_sac", 1, 0, 0),
+            context: None,
+        }
+        .event_leaked();
+        assert_eq!(name, "item_used_on_block");
+        assert!(condition_matches("item_used_on_block", &sign_glow, &ev));
+
+        // allay_drop_item_on_block : gâteau déposé sur un note_block.
+        let allay_cake = conditions_for(
+            "husbandry/allay_deliver_cake_to_note_block",
+            "allay_drop_item_on_block",
+        )
+        .into_iter()
+        .next()
+        .expect("allay cake");
+        let note_id = crate::minecraft_data::id_by_name("note_block").expect("note_block");
+        let note = LocationSnapshot {
+            block: Some("note_block".to_string()),
+            block_state: Some(crate::world::block::default_state(note_id)),
+            ..LocationSnapshot::default()
+        };
+        let (name, ev) = AdvancementTrigger::AllayDropItemOnBlock {
+            location: Box::new(note),
+            item: item_snapshot("cake", 1, 0, 0),
+        }
+        .event_leaked();
+        assert_eq!(name, "allay_drop_item_on_block");
+        assert!(condition_matches("allay_drop_item_on_block", &allay_cake, &ev));
+        assert!(!condition_matches(
+            "allay_drop_item_on_block",
+            &allay_cake,
+            &AdvancementTrigger::AllayDropItemOnBlock {
+                location: Box::new(LocationSnapshot {
+                    block: Some("note_block".to_string()),
+                    ..LocationSnapshot::default()
+                }),
+                item: item_snapshot("apple", 1, 0, 0),
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // killed_by_crossbow : 2 victimes distinctes + `unique_entity_types`.
+        let two_birds = conditions_for("adventure/two_birds_one_arrow", "killed_by_crossbow")
+            .into_iter()
+            .next()
+            .expect("two birds");
+        let (name, ev) = AdvancementTrigger::KilledByCrossbow(vec![
+            full_base("phantom"),
+            full_base("phantom"),
+        ])
+        .event_leaked();
+        assert_eq!(name, "killed_by_crossbow");
+        assert!(condition_matches("killed_by_crossbow", &two_birds, &ev));
+        assert!(!condition_matches(
+            "killed_by_crossbow",
+            &two_birds,
+            &AdvancementTrigger::KilledByCrossbow(vec![full_base("phantom")])
+                .event_leaked()
+                .1
+        ));
+        let arbalistic = conditions_for("adventure/arbalistic", "killed_by_crossbow")
+            .into_iter()
+            .next()
+            .expect("arbalistic");
+        let (name, ev) = AdvancementTrigger::KilledByCrossbow(vec![
+            full_base("zombie"),
+            full_base("skeleton"),
+            full_base("creeper"),
+            full_base("spider"),
+            full_base("enderman"),
+        ])
+        .event_leaked();
+        assert_eq!(name, "killed_by_crossbow");
+        assert!(condition_matches("killed_by_crossbow", &arbalistic, &ev));
+        assert!(!condition_matches(
+            "killed_by_crossbow",
+            &arbalistic,
+            &AdvancementTrigger::KilledByCrossbow(vec![
+                full_base("zombie"),
+                full_base("zombie"),
+                full_base("zombie"),
+                full_base("zombie"),
+                full_base("zombie"),
+            ])
+            .event_leaked()
+            .1
+        ));
+
+        // channeled_lightning.
+        let channeled = conditions_for("adventure/very_very_frightening", "channeled_lightning")
+            .into_iter()
+            .next()
+            .expect("channeled");
+        let (name, ev) =
+            AdvancementTrigger::ChanneledLightning(vec![full_base("villager")]).event_leaked();
+        assert_eq!(name, "channeled_lightning");
+        assert!(condition_matches("channeled_lightning", &channeled, &ev));
+        assert!(!condition_matches(
+            "channeled_lightning",
+            &channeled,
+            &AdvancementTrigger::ChanneledLightning(vec![full_base("cow")])
+                .event_leaked()
+                .1
+        ));
+
+        // player_hurt_entity : `damage.type` (tags is_projectile + direct_entity).
+        let throw_trident = conditions_for("adventure/throw_trident", "player_hurt_entity")
+            .into_iter()
+            .next()
+            .expect("trident");
+        let trident_damage = DamageSourceSnapshot {
+            damage_type: Some("minecraft:trident".to_string()),
+            direct_entity: Some(Box::new(full_base("trident"))),
+            source_entity: Some(Box::new(full_base("player"))),
+        };
+        let (name, ev) = AdvancementTrigger::PlayerHurtEntity {
+            entity: Box::new(full_base("zombie")),
+            damage_source: Box::new(trident_damage.clone()),
+            dealt: 8.0,
+            taken: 0.0,
+            blocked: false,
+        }
+        .event_leaked();
+        assert_eq!(name, "player_hurt_entity");
+        assert!(condition_matches("player_hurt_entity", &throw_trident, &ev));
+        let wrong_direct = DamageSourceSnapshot {
+            direct_entity: Some(Box::new(full_base("arrow"))),
+            ..trident_damage.clone()
+        };
+        assert!(!condition_matches(
+            "player_hurt_entity",
+            &throw_trident,
+            &AdvancementTrigger::PlayerHurtEntity {
+                entity: Box::new(full_base("zombie")),
+                damage_source: Box::new(wrong_direct),
+                dealt: 8.0,
+                taken: 0.0,
+                blocked: false,
+            }
+            .event_leaked()
+            .1
+        ));
+        let shoot_arrow = conditions_for("adventure/shoot_arrow", "player_hurt_entity")
+            .into_iter()
+            .next()
+            .expect("shoot arrow");
+        let arrow_damage = DamageSourceSnapshot {
+            damage_type: Some("minecraft:arrow".to_string()),
+            direct_entity: Some(Box::new(full_base("spectral_arrow"))),
+            source_entity: Some(Box::new(full_base("player"))),
+        };
+        assert!(condition_matches(
+            "player_hurt_entity",
+            &shoot_arrow,
+            &AdvancementTrigger::PlayerHurtEntity {
+                entity: Box::new(full_base("cow")),
+                damage_source: Box::new(arrow_damage.clone()),
+                dealt: 5.0,
+                taken: 0.0,
+                blocked: false,
+            }
+            .event_leaked()
+            .1
+        ));
+        // DamagePredicate : `dealt`, `taken`, `blocked`, `source_entity`.
+        assert!(condition_matches(
+            "player_hurt_entity",
+            &serde_json::json!({"damage": {"dealt": {"min": 4.0}, "blocked": false}}),
+            &AdvancementTrigger::PlayerHurtEntity {
+                entity: Box::new(full_base("cow")),
+                damage_source: Box::new(arrow_damage.clone()),
+                dealt: 5.0,
+                taken: 0.0,
+                blocked: false,
+            }
+            .event_leaked()
+            .1
+        ));
+        assert!(!condition_matches(
+            "player_hurt_entity",
+            &serde_json::json!({"damage": {"dealt": {"min": 6.0}}}),
+            &AdvancementTrigger::PlayerHurtEntity {
+                entity: Box::new(full_base("cow")),
+                damage_source: Box::new(arrow_damage.clone()),
+                dealt: 5.0,
+                taken: 0.0,
+                blocked: false,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // entity_hurt_player : `damage.blocked` + tags is_projectile.
+        let deflect = conditions_for("story/deflect_arrow", "entity_hurt_player")
+            .into_iter()
+            .next()
+            .expect("deflect arrow");
+        let (name, ev) = AdvancementTrigger::EntityHurtPlayer {
+            damage_source: Box::new(arrow_damage.clone()),
+            dealt: 0.0,
+            taken: 0.0,
+            blocked: true,
+        }
+        .event_leaked();
+        assert_eq!(name, "entity_hurt_player");
+        assert!(condition_matches("entity_hurt_player", &deflect, &ev));
+        assert!(!condition_matches(
+            "entity_hurt_player",
+            &deflect,
+            &AdvancementTrigger::EntityHurtPlayer {
+                damage_source: Box::new(arrow_damage.clone()),
+                dealt: 0.0,
+                taken: 0.0,
+                blocked: false,
+            }
+            .event_leaked()
+            .1
+        ));
+        let magic = DamageSourceSnapshot {
+            damage_type: Some("minecraft:magic".to_string()),
+            ..arrow_damage
+        };
+        assert!(!condition_matches(
+            "entity_hurt_player",
+            &deflect,
+            &AdvancementTrigger::EntityHurtPlayer {
+                damage_source: Box::new(magic),
+                dealt: 0.0,
+                taken: 0.0,
+                blocked: true,
+            }
+            .event_leaked()
+            .1
+        ));
+
+        // kill_mob_near_sculk_catalyst : conditions vides + champs KilledTrigger.
+        let conditions = conditions_for(
+            "adventure/kill_mob_near_sculk_catalyst",
+            "kill_mob_near_sculk_catalyst",
+        )
+        .into_iter()
+        .next()
+        .expect("sculk catalyst");
+        let (name, ev) = AdvancementTrigger::KillMobNearSculkCatalyst {
+            entity: Some(Box::new(full_base("zombie"))),
+            damage_source: None,
+        }
+        .event_leaked();
+        assert_eq!(name, "kill_mob_near_sculk_catalyst");
+        assert!(condition_matches(
+            "kill_mob_near_sculk_catalyst",
+            &conditions,
+            &ev
+        ));
+        let mut progress = AdvancementProgress::default();
+        assert!(progress.apply(&AdvancementTrigger::KillMobNearSculkCatalyst {
+            entity: Some(Box::new(full_base("zombie"))),
+            damage_source: None,
+        }));
+        assert!(progress.is_done("adventure/kill_mob_near_sculk_catalyst"));
+    }
+
+    #[test]
+    fn progression_applique_nouveaux_declencheurs() {
+        let _ = crate::minecraft_data::init();
+        let mut progress = AdvancementProgress::default();
+        // tame_animal : critère `minecraft:black` de complete_catalogue.
+        let mut cat = full_base("cat");
+        cat.sub_predicate = Some(EntitySubPredicateSnapshot::Cat {
+            variant: "minecraft:black".to_string(),
+        });
+        assert!(progress.apply(&AdvancementTrigger::TameAnimal(Box::new(cat))));
+        assert!(progress
+            .criteria_done("husbandry/complete_catalogue")
+            .is_some_and(|c| c.contains("minecraft:black")));
+        // filled_bucket : axolotl_in_a_bucket.
+        assert!(progress.apply(&AdvancementTrigger::FilledBucket(item_snapshot(
+            "axolotl_bucket",
+            1,
+            0,
+            0
+        ))));
+        assert!(progress.is_done("husbandry/axolotl_in_a_bucket"));
+        // shot_crossbow : ol_betsy.
+        assert!(progress.apply(&AdvancementTrigger::ShotCrossbow(item_snapshot(
+            "crossbow", 1, 0, 465
+        ))));
+        assert!(progress.is_done("adventure/ol_betsy"));
+        // used_totem : totem_of_undying.
+        assert!(progress.apply(&AdvancementTrigger::UsedTotem(item_snapshot(
+            "totem_of_undying",
+            1,
+            0,
+            0
+        ))));
+        assert!(progress.is_done("adventure/totem_of_undying"));
+        // fishing_rod_hooked : fishy_business (critère cod).
+        let bobber = full_base("fishing_bobber");
+        assert!(progress.apply(&AdvancementTrigger::FishingRodHooked {
+            rod: item_snapshot("fishing_rod", 1, 0, 64),
+            entity: Box::new(bobber),
+            hooked_item: None,
+            loot: vec![item_snapshot("cod", 1, 0, 0)],
+        }));
+        assert!(progress
+            .criteria_done("husbandry/fishy_business")
+            .is_some_and(|c| c.contains("cod")));
+        // recipe_crafted : pot décoré.
+        let sherd_id = *crate::minecraft_data::tag_items("decorated_pot_sherds")
+            .and_then(|ids| ids.first())
+            .expect("tag sherds");
+        let sherd_name = crate::minecraft_data::item_name_by_id(sherd_id).expect("nom sherd");
+        assert!(progress.apply(&AdvancementTrigger::RecipeCrafted {
+            recipe: "decorated_pot".to_string(),
+            ingredients: vec![item_snapshot(sherd_name, 1, 0, 0); 4],
+        }));
+        assert!(progress.is_done("adventure/craft_decorated_pot_using_only_sherds"));
+        // construct_beacon.
+        assert!(progress.apply(&AdvancementTrigger::ConstructBeacon(4)));
+        assert!(progress.is_done("nether/create_beacon"));
+        assert!(progress.is_done("nether/create_full_beacon"));
+        // slept_in_bed.
+        assert!(progress.apply(&AdvancementTrigger::SleptInBed));
+        assert!(progress.is_done("adventure/sleep_in_bed"));
+        // player_generates_container_loot : loot_bastion.
+        assert!(progress.apply(&AdvancementTrigger::ContainerLoot(
+            "chests/bastion_bridge".to_string()
+        )));
+        assert!(progress.is_done("nether/loot_bastion"));
     }
 }

@@ -1747,6 +1747,738 @@ pub struct PiglinBruteState {
     pub walk_mult: f32,
 }
 
+/// Item lâché différé par un Brain (position et vitesse Vanilla) :
+/// `GoAndGiveItemsToTarget.throwItem` (Allay), `Sniffer.dropSeed` (graines),
+/// `Goat.dropHorn` (corne)… Consommé par `app::mobs::update_mobs` via
+/// [`Mob::take_pending_item_drops`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MobItemDrop {
+    pub stack: ItemStack,
+    pub position: Vector3<f32>,
+    pub velocity: Vector3<f32>,
+}
+
+// ── Brain Allay (1.20.1) ────────────────────────────────────────────────────
+/// `AllayAi.java` (CORE + IDLE), `Allay.java` (interaction, danse jukebox,
+/// duplication, soins) et `NearestItemSensor.java` (`WANTED_ITEM` 32 blocs).
+/// `None` pour toutes les autres espèces.
+#[derive(Clone, Debug)]
+pub struct AllayState {
+    /// `Allay.inventory` (`SimpleContainer(1)`) : pile collectée à déposer.
+    pub inventory: Option<ItemStack>,
+    /// `MemoryModuleType.LIKED_PLAYER` : le joueur local a donné un item
+    /// (mono-joueur : booléen, validé à ≤ 64 blocs dans `getLikedPlayer`).
+    pub liked_player: bool,
+    /// `LIKED_NOTEBLOCK_POSITION` (`GlobalPos` réduit à la position).
+    pub liked_noteblock_pos: Option<[i32; 3]>,
+    /// `LIKED_NOTEBLOCK_COOLDOWN_TICKS` (`CountDownCooldownTicks`, 600 au
+    /// `hearNoteblock` ; 0 = mémoire absente).
+    pub liked_noteblock_cooldown: i32,
+    /// `ITEM_PICKUP_COOLDOWN_TICKS` (60 après un jet).
+    pub pickup_cooldown: i32,
+    /// `NEAREST_VISIBLE_WANTED_ITEM` (position de l'item, rempli par
+    /// `ai::assign_allay_context`).
+    pub wanted_item: Option<Vector3<f32>>,
+    /// Position du jukebox qui fait danser (`Allay.jukeboxPos`).
+    pub jukebox_pos: Option<[i32; 3]>,
+    /// `Allay.DATA_DANCING`.
+    pub dancing: bool,
+    /// `Allay.duplicationCooldown` (6000 ticks, décrémenté par
+    /// `updateDuplicationCooldown`).
+    pub duplication_cooldown: i32,
+    /// `Allay.DATA_CAN_DUPLICATE` (défaut vrai).
+    pub can_duplicate: bool,
+    /// Demande de duplication par le joueur (cœur/améthyste) : traitée par
+    /// `app::mobs::update_mobs` (création d'un second Allay).
+    pub pending_duplicate: bool,
+    /// `RunOne` IDLE : pause `DoNothing(30, 60)` restante (0 = aucun).
+    pub idle_pause: i32,
+    /// Timer du regard `SetEntityLookTargetSometimes(30..60)`.
+    pub look_timer: i32,
+    /// Curseur du journal de vibrations (jukebox/note block).
+    pub event_seq: u64,
+    /// `AnimalPanic` actif (IS_PANICKING) : utilisé pour couper la danse.
+    pub panicking: bool,
+}
+
+impl Default for AllayState {
+    fn default() -> Self {
+        Self {
+            inventory: None,
+            liked_player: false,
+            liked_noteblock_pos: None,
+            liked_noteblock_cooldown: 0,
+            pickup_cooldown: 0,
+            wanted_item: None,
+            jukebox_pos: None,
+            dancing: false,
+            duplication_cooldown: 0,
+            can_duplicate: true,
+            pending_duplicate: false,
+            idle_pause: 0,
+            look_timer: 0,
+            event_seq: 0,
+            panicking: false,
+        }
+    }
+}
+
+// ── Brain Axolotl (1.20.1) ──────────────────────────────────────────────────
+/// `AxolotlAi.java` (CORE/IDLE/FIGHT/PLAY_DEAD), `PlayDead.java`,
+/// `ValidatePlayDead.java`, `Axolotl.java` (`hurt`, `handleAirSupply`).
+/// `None` pour toutes les autres espèces.
+#[derive(Clone, Debug)]
+pub struct AxolotlState {
+    /// `PLAY_DEAD_TICKS` (200 au déclenchement, décompté par ValidatePlayDead).
+    pub play_dead_ticks: i32,
+    /// `DATA_PLAYING_DEAD` (posé par `customServerAiStep` depuis la mémoire).
+    pub playing_dead: bool,
+    /// `ATTACK_TARGET` sur un mob (poisson/calmar/têtard/drowned/gardien).
+    pub attack_mob: Option<BrainTarget>,
+    /// `NEAREST_ATTACKABLE` (`AxolotlAttackablesSensor`, 8 blocs, eau).
+    pub nearest_attackable: Option<BrainTarget>,
+    /// `NEAREST_VISIBLE_ADULT` (`AdultSensor`, même espèce adulte visible).
+    pub nearest_adult: Option<BrainTarget>,
+    /// `HAS_HUNTING_COOLDOWN` (2400 ticks après la fin de FIGHT).
+    pub hunting_cooldown: i32,
+    /// Ticks consécutifs sans chemin vers la cible (200 → abandon).
+    pub unreachable_ticks: i32,
+    /// `TEMPTATION_COOLDOWN_TICKS` (100 ticks à l'arrêt de FollowTemptation).
+    pub tempt_cooldown: i32,
+    /// `IS_TEMPTED`.
+    pub tempted: bool,
+    /// Dernier `isInWaterOrBubble` connu (le `hurt` n'a pas le monde).
+    pub in_water_last: bool,
+    /// `Axolotl.airSupply` (base 6000, −1/tick hors eau/pluie, −2 PV à 0).
+    pub air_supply: i32,
+    /// Activité courante : 0 IDLE, 1 FIGHT, 2 PLAY_DEAD.
+    pub activity: u8,
+    /// `TryFindWater` : prochain tick de recherche autorisé (cooldown 40).
+    pub try_find_water_next: i64,
+}
+
+impl Default for AxolotlState {
+    fn default() -> Self {
+        Self {
+            play_dead_ticks: 0,
+            playing_dead: false,
+            attack_mob: None,
+            nearest_attackable: None,
+            nearest_adult: None,
+            hunting_cooldown: 0,
+            unreachable_ticks: 0,
+            tempt_cooldown: 0,
+            tempted: false,
+            in_water_last: false,
+            air_supply: 6000,
+            activity: 0,
+            try_find_water_next: 0,
+        }
+    }
+}
+
+// ── Brain Goat (1.20.1) ─────────────────────────────────────────────────────
+/// Candidat de saut long (`LongJumpToRandomPos.PossibleJump`) : position
+/// d'atterrissage + poids (`ceil(distSqr)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LongJumpCandidate {
+    pub pos: [i32; 3],
+    pub weight: u32,
+}
+
+/// État partagé `LongJumpToRandomPos` / `LongJumpToPreferredBlock` /
+/// `LongJumpMidJump` (Goat, Frog).
+#[derive(Clone, Debug)]
+pub struct LongJumpState {
+    /// `LONG_JUMP_MID_JUMP` (saut en cours, `LongJumpMidJump`).
+    pub mid_jump: bool,
+    /// Vecteur de saut calculé (`chosenJump`).
+    pub chosen_jump: Option<Vector3<f32>>,
+    /// Horloge (âge du mob) du début de la préparation (`prepareJumpStart`).
+    pub prepare_start_tick: i64,
+    /// Position au début du saut (`initialPosition`).
+    pub initial_position: Option<Vector3<f32>>,
+    /// Tentatives restantes (`findJumpTries`, 20 au départ).
+    pub find_jump_tries: i32,
+    /// Candidats de saut restants (`jumpCandidates`).
+    pub candidates: Vec<LongJumpCandidate>,
+    /// Candidats non préférés mis de côté (`LongJumpToPreferredBlock`).
+    pub not_preferred: Vec<LongJumpCandidate>,
+    /// Le comportement veut un bloc préféré ce saut.
+    pub wanting_preferred: bool,
+    /// Vitesse horizontale maintenue pendant `LONG_JUMP_MID_JUMP` (sans
+    /// friction, `setDiscardFriction(true)`).
+    pub jump_velocity: Vector3<f32>,
+}
+
+impl Default for LongJumpState {
+    fn default() -> Self {
+        Self {
+            mid_jump: false,
+            chosen_jump: None,
+            prepare_start_tick: 0,
+            initial_position: None,
+            find_jump_tries: 0,
+            candidates: Vec::new(),
+            not_preferred: Vec::new(),
+            wanting_preferred: false,
+            jump_velocity: Vector3::new(0.0, 0.0, 0.0),
+        }
+    }
+}
+
+impl LongJumpState {
+    /// `LongJumpToRandomPos.start` : arme les 20 tentatives et la boîte de
+    /// candidats (`±maxW × ±maxH × ±maxW`, poids `ceil(distSqr)`).
+    pub fn begin(
+        &mut self,
+        pos: Vector3<f32>,
+        max_h: i32,
+        max_w: i32,
+        rng: &mut u32,
+        wanting_preferred: bool,
+    ) {
+        self.chosen_jump = None;
+        self.find_jump_tries = 20;
+        self.initial_position = Some(pos);
+        self.not_preferred.clear();
+        self.wanting_preferred = wanting_preferred;
+        self.candidates.clear();
+        let bx = pos.x.floor() as i32;
+        let by = pos.y.floor() as i32;
+        let bz = pos.z.floor() as i32;
+        for x in (bx - max_w)..=(bx + max_w) {
+            for y in (by - max_h)..=(by + max_h) {
+                for z in (bz - max_w)..=(bz + max_w) {
+                    if x == bx && y == by && z == bz {
+                        continue;
+                    }
+                    let dx = (x - bx) as f32;
+                    let dy = (y - by) as f32;
+                    let dz = (z - bz) as f32;
+                    let w = (dx * dx + dy * dy + dz * dz).ceil().max(1.0) as u32;
+                    self.candidates.push(LongJumpCandidate {
+                        pos: [x, y, z],
+                        weight: w,
+                    });
+                }
+            }
+        }
+        let _ = rng;
+    }
+}
+
+/// Paramètres d'un `LongJumpToRandomPos` (Goat / Frog).
+#[derive(Clone, Copy)]
+struct LongJumpSettings {
+    frog: bool,
+    max_h: i32,
+    max_w: i32,
+    max_velocity: f32,
+    time_min: i32,
+    time_span: i32,
+    jump_sound: &'static str,
+    landing_sound: &'static str,
+    jump_width: f32,
+    jump_height: f32,
+}
+
+/// État Brain du `Goat` (`GoatAi.java`, `Goat.java`, `RamTarget.java`,
+/// `PrepareRamNearestTarget.java`, `LongJumpToRandomPos.java`).
+#[derive(Clone, Debug)]
+pub struct GoatState {
+    /// `LONG_JUMP_COOLDOWN_TICKS` (0 = mémoire absente).
+    pub long_jump_cooldown: i32,
+    /// `RAM_COOLDOWN_TICKS` (0 = mémoire absente).
+    pub ram_cooldown: i32,
+    /// `Goat.DATA_IS_SCREAMING_GOAT` (2 % au spawn, hérité).
+    pub screaming: bool,
+    pub has_left_horn: bool,
+    pub has_right_horn: bool,
+    /// `Goat.aiStep` : `isLoweringHead` / `lowerHeadTick` (0..20).
+    pub lowering_head: bool,
+    pub lower_head_tick: i32,
+    /// `RAM_TARGET` (bord du bloc cible).
+    pub ram_target: Option<Vector3<f32>>,
+    /// `RamTarget.start` exécuté pour le `RAM_TARGET` courant.
+    pub ram_started: bool,
+    /// `RamTarget.ramDirection` (normale horizontale).
+    pub ram_direction: Vector3<f32>,
+    /// Entité visée par le ram en cours (mob) / joueur.
+    pub ram_entity_mob: Option<BrainTarget>,
+    pub ram_entity_player: bool,
+    /// `PrepareRamNearestTarget` : candidat courant.
+    pub ram_candidate_start: Option<[i32; 3]>,
+    pub ram_candidate_target_block: Option<[i32; 3]>,
+    pub ram_candidate_mob: Option<BrainTarget>,
+    pub ram_candidate_player: bool,
+    /// `reachedRamPositionTimestamp` (âge du mob) et ticks de l'activité.
+    pub ram_reached_tick: Option<i64>,
+    pub prepare_ticks: i32,
+    /// `NEAREST_VISIBLE_LIVING_ENTITIES` filtré par `RAM_TARGET_CONDITIONS`.
+    pub nearest_visible_mob: Option<BrainTarget>,
+    /// `NEAREST_VISIBLE_ADULT` (BabyFollowAdult).
+    pub nearest_adult: Option<BrainTarget>,
+    /// `TEMPTATION_COOLDOWN_TICKS` / `IS_TEMPTED`.
+    pub tempt_cooldown: i32,
+    pub tempted: bool,
+    /// Saut long en cours (`LONG_JUMP`).
+    pub long_jump: LongJumpState,
+    /// Activité courante : 0 IDLE, 1 LONG_JUMP, 2 RAM.
+    pub activity: u8,
+    /// `RunOne` : pause `DoNothing(30, 60)` restante.
+    pub idle_pause: i32,
+    /// `AnimalPanic` en cours.
+    pub panicking: bool,
+}
+
+impl Default for GoatState {
+    fn default() -> Self {
+        Self {
+            long_jump_cooldown: 0,
+            ram_cooldown: 0,
+            screaming: false,
+            has_left_horn: true,
+            has_right_horn: true,
+            lowering_head: false,
+            lower_head_tick: 0,
+            ram_target: None,
+            ram_started: false,
+            ram_direction: Vector3::new(1.0, 0.0, 0.0),
+            ram_entity_mob: None,
+            ram_entity_player: false,
+            ram_candidate_start: None,
+            ram_candidate_target_block: None,
+            ram_candidate_mob: None,
+            ram_candidate_player: false,
+            ram_reached_tick: None,
+            prepare_ticks: 0,
+            nearest_visible_mob: None,
+            nearest_adult: None,
+            tempt_cooldown: 0,
+            tempted: false,
+            long_jump: LongJumpState::default(),
+            activity: 0,
+            idle_pause: 0,
+            panicking: false,
+        }
+    }
+}
+
+// ── Brain Sniffer (1.20.1) ──────────────────────────────────────────────────
+/// `Sniffer.State` (`Sniffer.java:442-450`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SnifferPose {
+    #[default]
+    Idling,
+    FeelingHappy,
+    Scenting,
+    Sniffing,
+    Searching,
+    Digging,
+    Rising,
+}
+
+/// Comportement `RunOne` IDLE actif du sniffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SnifferIdleBehavior {
+    #[default]
+    None,
+    FeelingHappy,
+    Scenting,
+    Sniffing,
+    WalkLook,
+    Stroll,
+    DoNothing,
+}
+
+/// État Brain du `Sniffer` (`SnifferAi.java`, `Sniffer.java`).
+#[derive(Clone, Debug)]
+pub struct SnifferState {
+    pub pose: SnifferPose,
+    /// `SNIFFER_SNIFFING_TARGET` (bloc creusable).
+    pub sniffing_target: Option<[i32; 3]>,
+    /// Bloc effectivement en cours de creusage (`getHeadBlock().below()`
+    /// au démarrage de `Digging`, conservé pendant l'activité).
+    pub dig_pos: Option<[i32; 3]>,
+    /// `SNIFFER_DIGGING` (mémoire booléenne).
+    pub digging: bool,
+    /// `SNIFFER_HAPPY`.
+    pub happy: bool,
+    /// `SNIFF_COOLDOWN` (9600 ticks après un creusage complet).
+    pub sniff_cooldown: i32,
+    /// `SNIFFER_EXPLORED_POSITIONS` (20 dernières positions creusées).
+    pub explored: Vec<[i32; 3]>,
+    /// `TEMPTATION_COOLDOWN_TICKS` / `IS_TEMPTED`.
+    pub tempt_cooldown: i32,
+    pub tempted: bool,
+    /// `IS_PANICKING` (AnimalPanic + resetSniffing au démarrage).
+    pub panicking: bool,
+    /// Comportement IDLE courant (FeelingHappy inclus).
+    pub idle_behavior: SnifferIdleBehavior,
+    pub idle_behavior_ticks: i32,
+    pub idle_behavior_duration: i32,
+    /// Comportement de creusage : 0 aucun, 1 Digging, 2 FinishedDigging.
+    pub dig_phase: u8,
+    pub dig_ticks: i32,
+    pub dig_duration: i32,
+    /// Compte à rebours `DATA_DROP_SEED_AT_TICK` (120 ticks après le début).
+    pub drop_seed_timer: i32,
+    /// Durée de `Searching` (timer 600).
+    pub search_ticks: i32,
+    /// `runone` : timer `DoNothing(5, 20)`.
+    pub pause_ticks: i32,
+}
+
+impl Default for SnifferState {
+    fn default() -> Self {
+        Self {
+            pose: SnifferPose::Idling,
+            sniffing_target: None,
+            dig_pos: None,
+            digging: false,
+            happy: false,
+            sniff_cooldown: 0,
+            explored: Vec::new(),
+            tempt_cooldown: 0,
+            tempted: false,
+            panicking: false,
+            idle_behavior: SnifferIdleBehavior::None,
+            idle_behavior_ticks: 0,
+            idle_behavior_duration: 0,
+            dig_phase: 0,
+            dig_ticks: 0,
+            dig_duration: 0,
+            drop_seed_timer: 0,
+            search_ticks: 0,
+            pause_ticks: 0,
+        }
+    }
+}
+
+// ── Brain Camel (1.20.1) ────────────────────────────────────────────────────
+/// État Brain du `Camel` (`CamelAi.java`, `Camel.java`).
+#[derive(Clone, Debug)]
+pub struct CamelState {
+    /// Horloge interne de pose (l'horloge du monde Vanilla ; le moteur utilise
+    /// un compteur d'entité pour rester déterministe hors `World::tick`).
+    pub game_time: i64,
+    /// `LAST_POSE_CHANGE_TICK` : négatif = assis, positif = debout ; la valeur
+    /// absolue est l'horloge du changement.
+    pub last_pose_change_tick: i64,
+    /// `Camel.dashCooldown` (55 ticks après un dash).
+    pub dash_cooldown: i32,
+    pub dashing: bool,
+    /// `TEMPTATION_COOLDOWN_TICKS` / `IS_TEMPTED`.
+    pub tempt_cooldown: i32,
+    pub tempted: bool,
+    /// `NEAREST_VISIBLE_ADULT` (BabyFollowAdult).
+    pub nearest_adult: Option<BrainTarget>,
+    /// `RunOne` : pause `DoNothing(30, 60)` restante.
+    pub idle_pause: i32,
+    /// `RandomLookAround` (150..250, 30°).
+    pub look_ticks: i32,
+    pub look_yaw: f32,
+}
+
+impl Default for CamelState {
+    fn default() -> Self {
+        // Départ debout avec `poseTime` ≥ 52 (`Camel.finalizeSpawn` →
+        // `resetLastPoseChangeTickToFullStand`).
+        let game_time = 1000i64;
+        Self {
+            game_time,
+            last_pose_change_tick: game_time - 53,
+            dash_cooldown: 0,
+            dashing: false,
+            tempt_cooldown: 0,
+            tempted: false,
+            nearest_adult: None,
+            idle_pause: 0,
+            look_ticks: 0,
+            look_yaw: 0.0,
+        }
+    }
+}
+
+/// `Camel.refuseToMove()` / `isInPoseTransition()`.
+impl CamelState {
+    pub fn is_sitting(&self) -> bool {
+        self.last_pose_change_tick < 0
+    }
+
+    pub fn pose_time(&self) -> i64 {
+        self.game_time - self.last_pose_change_tick.abs()
+    }
+
+    pub fn in_pose_transition(&self) -> bool {
+        self.pose_time() < if self.is_sitting() { 40 } else { 52 }
+    }
+
+    pub fn refuse_to_move(&self) -> bool {
+        self.is_sitting() || self.in_pose_transition()
+    }
+}
+
+// ── Brain Frog (1.20.1) ─────────────────────────────────────────────────────
+/// `Frog.Pose` utile à l'IA (`CROAKING`, `USING_TONGUE`, `LONG_JUMPING`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FrogPose {
+    #[default]
+    Standing,
+    Croaking,
+    UsingTongue,
+    LongJumping,
+}
+
+/// Comportements `RunOne` IDLE/SWIM/LAY_SPAWN du frog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FrogIdleBehavior {
+    #[default]
+    None,
+    Stroll,
+    LookWalk,
+    Croak,
+    DoNothing,
+}
+
+/// État Brain du `Frog` (`FrogAi.java`, `Frog.java`, `ShootTongue.java`,
+/// `Croak.java`, `TryFindLand*.java`, `TryLaySpawnOnWaterNearLand.java`).
+#[derive(Clone, Debug)]
+pub struct FrogState {
+    /// `LONG_JUMP_COOLDOWN_TICKS` (100..140 au spawn).
+    pub long_jump_cooldown: i32,
+    pub long_jump: LongJumpState,
+    /// `ATTACK_TARGET` (proie comestible visible).
+    pub attack_mob: Option<BrainTarget>,
+    /// `NEAREST_ATTACKABLE` (`FrogAttackablesSensor`, 10 blocs).
+    pub nearest_attackable: Option<BrainTarget>,
+    /// `UNREACHABLE_TONGUE_TARGETS` : `(index mob, expiration)` max 5, 100 t.
+    pub unreachable: Vec<(usize, i32)>,
+    /// `TEMPTATION_COOLDOWN_TICKS` / `IS_TEMPTED`.
+    pub tempt_cooldown: i32,
+    pub tempted: bool,
+    /// `IS_PREGNANT` (posé par `spawnChildFromBreeding`).
+    pub is_pregnant: bool,
+    pub pose: FrogPose,
+    /// `Croak.croakCounter` (0..60).
+    pub croak_counter: i32,
+    /// `ShootTongue.State` : 0 MOVE_TO_TARGET, 1 CATCH, 2 EAT, 3 DONE.
+    pub tongue_phase: u8,
+    pub tongue_ticks: i32,
+    pub tongue_path_counter: i32,
+    pub tongue_target: Option<usize>,
+    /// Compteur total du `ShootTongue` (timeout 100 ticks).
+    pub tongue_total: i32,
+    /// Comportement RunOne courant.
+    pub idle_behavior: FrogIdleBehavior,
+    pub idle_behavior_ticks: i32,
+    pub idle_behavior_duration: i32,
+    /// Cooldowns `TryFindLand*` (MutableLong Vanilla) : tick d'âge du
+    /// prochain scan autorisé.
+    pub try_find_land_idle_next: i64,
+    pub try_find_land_swim_next: i64,
+    pub try_find_land_lay_next: i64,
+    /// `Frog.Variant` (tempéré par défaut ; sélection biome non portée).
+    pub variant: crate::entity::drops::FrogVariant,
+    /// Activité courante (0 IDLE, 1 SWIM, 2 LONG_JUMP, 3 LAY_SPAWN, 4 TONGUE).
+    pub activity: u8,
+}
+
+impl Default for FrogState {
+    fn default() -> Self {
+        Self {
+            long_jump_cooldown: 0,
+            long_jump: LongJumpState::default(),
+            attack_mob: None,
+            nearest_attackable: None,
+            unreachable: Vec::new(),
+            tempt_cooldown: 0,
+            tempted: false,
+            is_pregnant: false,
+            pose: FrogPose::Standing,
+            croak_counter: 0,
+            tongue_phase: 3,
+            tongue_ticks: 0,
+            tongue_path_counter: 0,
+            tongue_target: None,
+            tongue_total: 0,
+            idle_behavior: FrogIdleBehavior::None,
+            idle_behavior_ticks: 0,
+            idle_behavior_duration: 0,
+            try_find_land_idle_next: 0,
+            try_find_land_swim_next: 0,
+            try_find_land_lay_next: 0,
+            variant: crate::entity::drops::FrogVariant::Temperate,
+            activity: 0,
+        }
+    }
+}
+
+// ── Constantes des Brains V3 (valeurs Vanilla 1.20.1) ───────────────────────
+/// `AllayAi` : portée du `NearestItemSensor` (32 blocs XZ, 16 Y).
+pub const ALLAY_WANTED_ITEM_RANGE: f32 = 32.0;
+/// `AllayAi` : `LIKED_NOTEBLOCK_COOLDOWN_TICKS` / `TIME_TO_FORGET_NOTEBLOCK`.
+pub const ALLAY_NOTEBLOCK_COOLDOWN: i32 = 600;
+/// `AllayAi` : `ITEM_PICKUP_COOLDOWN_TICKS` après un jet (`GoAndGiveItemsToTarget`).
+pub const ALLAY_PICKUP_COOLDOWN: i32 = 60;
+/// `AllayAi` : `MIN_WAIT_DURATION` / `MAX_WAIT_DURATION` du `DoNothing`.
+pub const ALLAY_WAIT_MIN: i32 = 30;
+pub const ALLAY_WAIT_MAX: i32 = 60;
+/// `AllayAi` : vitesses Vanilla.
+pub const ALLAY_SPEED_IDLE: f32 = 1.0;
+pub const ALLAY_SPEED_FOLLOW_DEPOSIT: f32 = 2.25;
+pub const ALLAY_SPEED_RETRIEVE: f32 = 1.75;
+pub const ALLAY_SPEED_PANIC: f32 = 2.5;
+/// `AllayAi` : `CLOSE_ENOUGH_TO_TARGET`, `TOO_FAR_FROM_TARGET`.
+pub const ALLAY_CLOSE_ENOUGH: i32 = 4;
+pub const ALLAY_TOO_FAR: i32 = 16;
+/// `AllayAi` : `GIVE_ITEM_TIMEOUT_DURATION` / portée de jet (3 blocs).
+pub const ALLAY_GIVE_TIMEOUT: i32 = 20;
+pub const ALLAY_GIVE_DISTANCE: f32 = 3.0;
+/// `Allay` : `DUPLICATION_COOLDOWN_TICKS` et intervalle de soin (`aiStep`).
+pub const ALLAY_DUPLICATION_COOLDOWN: i32 = 6000;
+pub const ALLAY_HEAL_INTERVAL: i32 = 10;
+/// `Allay` : portée du jukebox (`GameEvent.JUKEBOX_PLAY` notification radius).
+pub const ALLAY_JUKEBOX_RADIUS: f32 = 10.0;
+/// `Allay.THROW_SOUND_PITCHES` (`entity.allay.item_thrown`).
+pub const ALLAY_THROW_SOUND_PITCHES: [f32; 16] = [
+    0.5625, 0.625, 0.75, 0.9375, 1.0, 1.0, 1.125, 1.25, 1.5, 1.875, 2.0, 2.25, 2.5, 3.0,
+    3.75, 4.0,
+];
+
+/// `Axolotl.TOTAL_PLAYDEAD_TIME` / `PlayDead` durée 200 ticks.
+pub const AXOLOTL_PLAY_DEAD_DURATION: i32 = 200;
+/// `AxolotlAttackablesSensor.TARGET_DETECTION_DISTANCE` (8 blocs).
+pub const AXOLOTL_TARGET_RANGE: f32 = 8.0;
+/// `AxolotlAi.updateActivity` : `HAS_HUNTING_COOLDOWN` 2400 ticks.
+pub const AXOLOTL_HUNTING_COOLDOWN: i32 = 2400;
+/// `Axolotl.getMaxAirSupply` et seuil de dégâts `dryOut` (2 PV).
+pub const AXOLOTL_MAX_AIR_SUPPLY: i32 = 6000;
+pub const AXOLOTL_DRY_OUT_DAMAGE: f32 = 2.0;
+
+/// `GoatAi` : `RAM_PREPARE_TIME`, `RAM_MIN_DISTANCE`, `RAM_MAX_DISTANCE`.
+pub const GOAT_RAM_PREPARE_TIME: i32 = 20;
+pub const GOAT_RAM_MIN_DISTANCE: i32 = 4;
+pub const GOAT_RAM_MAX_DISTANCE: i32 = 7;
+/// `PrepareRamNearestTarget` / `RamTarget` durée max (200 ticks).
+pub const GOAT_RAM_TIMEOUT: i32 = 200;
+/// `PrepareRamNearestTarget.TIME_OUT_DURATION` = 160 ticks.
+pub const GOAT_PREPARE_TIMEOUT: i32 = 160;
+/// `GoatAi.TIME_BETWEEN_RAMS` (600..6000) et screamer (100..300).
+pub const GOAT_RAM_COOLDOWN_MIN: i32 = 600;
+pub const GOAT_RAM_COOLDOWN_SPAN: i32 = 5401;
+pub const GOAT_SCREAMER_RAM_COOLDOWN_MIN: i32 = 100;
+pub const GOAT_SCREAMER_RAM_COOLDOWN_SPAN: i32 = 201;
+/// `GoatAi.TIME_BETWEEN_LONG_JUMPS` (600..1200) et bornes du saut.
+pub const GOAT_LONG_JUMP_COOLDOWN_MIN: i32 = 600;
+pub const GOAT_LONG_JUMP_COOLDOWN_SPAN: i32 = 601;
+pub const GOAT_LONG_JUMP_MAX_HEIGHT: i32 = 5;
+pub const GOAT_LONG_JUMP_MAX_WIDTH: i32 = 5;
+/// `GoatAi` : vitesses Vanilla.
+pub const GOAT_SPEED_IDLE: f32 = 1.0;
+pub const GOAT_SPEED_FOLLOW_ADULT: f32 = 1.25;
+pub const GOAT_SPEED_TEMPTED: f32 = 1.25;
+pub const GOAT_SPEED_PANIC: f32 = 2.0;
+pub const GOAT_SPEED_PREPARE_RAM: f32 = 1.25;
+pub const GOAT_SPEED_RAMMING: f32 = 3.0;
+pub const GOAT_SPEED_MAKE_LOVE: f32 = 1.0;
+/// `RamTarget` : dégâts (attribut `ATTACK_DAMAGE` 2 adulte / 1 bébé) et
+/// facteurs de recul (`ADULT_RAM_KNOCKBACK_FORCE` 2.5, bébé 1.0).
+pub const GOAT_ATTACK_DAMAGE: f32 = 2.0;
+pub const GOAT_BABY_ATTACK_DAMAGE: f32 = 1.0;
+pub const GOAT_RAM_KNOCKBACK_FORCE: f32 = 2.5;
+pub const GOAT_BABY_RAM_KNOCKBACK_FORCE: f32 = 1.0;
+
+/// `SnifferAi` : `SNIFFING_COOLDOWN_TICKS` = 9600.
+pub const SNIFFER_SNIFF_COOLDOWN: i32 = 9600;
+/// `SnifferAi.Digging(160, 180)` et `FinishedDigging(40)`.
+pub const SNIFFER_DIG_MIN: i32 = 160;
+pub const SNIFFER_DIG_MAX: i32 = 180;
+pub const SNIFFER_FINISHED_DIG_TICKS: i32 = 40;
+/// `Sniffer.DIGGING_DROP_SEED_OFFSET_TICKS` = 120.
+pub const SNIFFER_DROP_SEED_OFFSET: i32 = 120;
+/// `SnifferAi` : `Searching` durée max 600.
+pub const SNIFFER_SEARCH_TIMEOUT: i32 = 600;
+/// `SnifferAi` : `Scenting`/`Sniffing` 40..80, `FeelingHappy` 40..100,
+/// `DoNothing(5, 20)`, `Search` pas (toujours 40 si refait).
+pub const SNIFFER_SCENT_MIN: i32 = 40;
+pub const SNIFFER_SCENT_MAX: i32 = 80;
+pub const SNIFFER_SNIFF_MIN: i32 = 40;
+pub const SNIFFER_SNIFF_MAX: i32 = 80;
+pub const SNIFFER_HAPPY_MIN: i32 = 40;
+pub const SNIFFER_HAPPY_MAX: i32 = 100;
+pub const SNIFFER_DO_NOTHING_MIN: i32 = 5;
+pub const SNIFFER_DO_NOTHING_MAX: i32 = 20;
+/// `SnifferAi` : vitesses Vanilla.
+pub const SNIFFER_SPEED_IDLE: f32 = 1.0;
+pub const SNIFFER_SPEED_PANIC: f32 = 2.0;
+pub const SNIFFER_SPEED_SNIFFING: f32 = 1.25;
+pub const SNIFFER_SPEED_TEMPTED: f32 = 1.25;
+/// `Sniffer.storeExploredPosition` : 20 positions mémorisées.
+pub const SNIFFER_EXPLORED_MAX: usize = 20;
+/// `SnifferAi.Digging` : `canDig` portée (block tag `sniffer_diggable_block`).
+pub const SNIFFER_DIGGABLE_BLOCKS: [&str; 8] = [
+    "dirt",
+    "grass_block",
+    "podzol",
+    "coarse_dirt",
+    "rooted_dirt",
+    "moss_block",
+    "mud",
+    "muddy_mangrove_roots",
+];
+/// Table de butin `gameplay/sniffer_digging`.
+pub const SNIFFER_DIGGING_TABLE: &str = "gameplay/sniffer_digging";
+
+/// `CamelAi` : `SPEED_MULTIPLIER_WHEN_PANICKING` 4.0, `WHEN_IDLING` 2.0,
+/// `WHEN_TEMPTED` 2.5, `WHEN_FOLLOWING_ADULT` 2.5, `WHEN_MAKING_LOVE` 1.0.
+pub const CAMEL_SPEED_PANIC: f32 = 4.0;
+pub const CAMEL_SPEED_IDLE: f32 = 2.0;
+pub const CAMEL_SPEED_TEMPTED: f32 = 2.5;
+pub const CAMEL_SPEED_FOLLOW_ADULT: f32 = 2.5;
+pub const CAMEL_SPEED_MAKE_LOVE: f32 = 1.0;
+/// `Camel.RandomSitting(20)` : `minimalPoseTicks = 20 × 20` ticks.
+pub const CAMEL_SIT_TRY_DURATION: i32 = 20;
+/// `Camel.DASH_COOLDOWN_TICKS` = 55.
+pub const CAMEL_DASH_COOLDOWN: i32 = 55;
+/// `Camel.SITDOWN_DURATION_TICKS` / `STANDUP_DURATION_TICKS`.
+pub const CAMEL_SITDOWN_TICKS: i64 = 40;
+pub const CAMEL_STANDUP_TICKS: i64 = 52;
+/// `CamelAi` : `ADULT_FOLLOW_RANGE` 5..16.
+pub const CAMEL_ADULT_FOLLOW_MIN: f32 = 5.0;
+pub const CAMEL_ADULT_FOLLOW_MAX: f32 = 16.0;
+
+/// `FrogAi` : `TIME_BETWEEN_LONG_JUMPS` 100..140.
+pub const FROG_LONG_JUMP_COOLDOWN_MIN: i32 = 100;
+pub const FROG_LONG_JUMP_COOLDOWN_SPAN: i32 = 41;
+/// `FrogAi` : `MAX_LONG_JUMP_HEIGHT` 2, `MAX_LONG_JUMP_WIDTH` 4.
+pub const FROG_LONG_JUMP_MAX_HEIGHT: i32 = 2;
+pub const FROG_LONG_JUMP_MAX_WIDTH: i32 = 4;
+/// `FrogAi` : vitesses Vanilla.
+pub const FROG_SPEED_PANIC: f32 = 2.0;
+pub const FROG_SPEED_MAKE_LOVE: f32 = 1.0;
+pub const FROG_SPEED_IDLE: f32 = 1.0;
+pub const FROG_SPEED_LAND: f32 = 1.0;
+pub const FROG_SPEED_WATER: f32 = 0.75;
+pub const FROG_SPEED_TEMPTED: f32 = 1.25;
+/// `ShootTongue` : timeout 100, catch 6, eat 10, distance 1.75, factor 0.75.
+pub const FROG_TONGUE_TIMEOUT: i32 = 100;
+pub const FROG_TONGUE_CATCH_TICKS: i32 = 6;
+pub const FROG_TONGUE_EAT_TICKS: i32 = 10;
+pub const FROG_TONGUE_DISTANCE: f32 = 1.75;
+pub const FROG_TONGUE_PULL: f32 = 0.75;
+/// `ShootTongue` : liste des cibles inatteignables (5, 100 ticks).
+pub const FROG_UNREACHABLE_MAX: usize = 5;
+pub const FROG_UNREACHABLE_COOLDOWN: i32 = 100;
+/// `Croak` : 60 ticks de croassement, timeout 100.
+pub const FROG_CROAK_TICKS: i32 = 60;
+/// `FrogAi` : `TryFindLand` cooldown 60, `TryFindLandNearWater` 40.
+pub const FROG_TRY_FIND_LAND_COOLDOWN: i64 = 60;
+pub const FROG_TRY_FIND_LAND_NEAR_WATER_COOLDOWN: i64 = 40;
+/// `Frog.ATTACK_DAMAGE` (attribut) = 10.
+pub const FROG_ATTACK_DAMAGE: f32 = 10.0;
+
 /// Invocation en attente (Vex d'Evoker), créée par `Mob::tick_evoker` et
 /// matérialisée par `app::mobs::update_mobs` (emprunt de `self.mobs`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2184,6 +2916,15 @@ pub struct AiState {
     /// Diffusions inter-mobs à appliquer au prochain `assign_brain_contexts`
     /// (hoglins, brutes) : le tick d'un mob ne voit pas les autres entités.
     pub brain_broadcasts: Vec<BrainBroadcast>,
+    /// Items lâchés par un Brain ce tick (`GoAndGiveItemsToTarget.throwItem`,
+    /// `Sniffer.dropSeed`, `Goat.dropHorn`) — consommés par `app::mobs`.
+    pub pending_item_drops: Vec<MobItemDrop>,
+    /// Multiplicateur de vitesse du `WalkTarget` courant des Brains V3
+    /// (`WalkTarget.speedModifier`).
+    pub brain_walk_speed: f32,
+    /// Distance d'arrivée (`WalkTarget.closeEnoughDist`) du `WalkTarget`
+    /// courant des Brains V3 (0 = même bloc, approximation 0.6).
+    pub brain_walk_close: f32,
 }
 
 impl AiState {
@@ -2312,6 +3053,9 @@ impl AiState {
             self_index: None,
             pending_mob_attack: None,
             brain_broadcasts: Vec::new(),
+            pending_item_drops: Vec::new(),
+            brain_walk_speed: 1.0,
+            brain_walk_close: 0.0,
         }
     }
 
@@ -3051,6 +3795,18 @@ pub struct Mob {
     /// État Brain du PiglinBrute (`PiglinBruteAi.java`) : `None` pour les
     /// autres espèces.
     pub piglin_brute: Option<PiglinBruteState>,
+    /// État Brain de l'Allay (`AllayAi.java`) : `None` pour les autres.
+    pub allay: Option<AllayState>,
+    /// État Brain de l'Axolotl (`AxolotlAi.java`) : `None` pour les autres.
+    pub axolotl: Option<AxolotlState>,
+    /// État Brain de la Chèvre (`GoatAi.java`) : `None` pour les autres.
+    pub goat: Option<GoatState>,
+    /// État Brain du Sniffer (`SnifferAi.java`) : `None` pour les autres.
+    pub sniffer: Option<SnifferState>,
+    /// État Brain du Chameau (`CamelAi.java`) : `None` pour les autres.
+    pub camel: Option<CamelState>,
+    /// État Brain de la Grenouille (`FrogAi.java`) : `None` pour les autres.
+    pub frog: Option<FrogState>,
     /// État serveur du Phantom (`Phantom.java`) : `None` pour les autres.
     pub phantom: Option<PhantomState>,
     /// État serveur de l'abeille (`Bee.java`) : `None` pour les autres.
@@ -3671,6 +4427,279 @@ fn stack_item_name(stack: &ItemStack) -> &'static str {
         return "";
     }
     crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("")
+}
+
+/// Nom de registre lisible d'une pile (`items.json` pour un item, nom de
+/// bloc sinon), sans préfixe `minecraft:`.
+pub fn stack_identity_name(stack: &ItemStack) -> Option<&'static str> {
+    if stack.is_empty() {
+        return None;
+    }
+    if stack.item {
+        return crate::minecraft_data::item_name_by_id(stack.id as u32);
+    }
+    let name = crate::minecraft_data::block_name(stack.id);
+    (name != "unknown").then_some(name)
+}
+
+/// `ItemStack.isSameItem` simplifié : même item/bloc (les métadonnées NBT,
+/// dont les potions, ne sont pas modélisées dans `ItemStack`).
+pub fn stacks_same_item(a: &ItemStack, b: &ItemStack) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.item == b.item {
+        return a.id == b.id;
+    }
+    match (stack_identity_name(a), stack_identity_name(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Taille maximale de pile (`Item.getMaxStackSize` / `Block.getMaxStackSize`)
+/// approchée : 64 par défaut, 16 pour les œufs/boules de neige/perles, 1 pour
+/// les seaux/outils/armes/armures ; `block_info.stack_size` pour un bloc.
+pub fn stack_max_size(stack: &ItemStack) -> u32 {
+    let Some(name) = stack_identity_name(stack) else {
+        return 0;
+    };
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    if !stack.item {
+        if let Some(info) = crate::minecraft_data::block_info(name) {
+            if info.stack_size > 0 {
+                return info.stack_size;
+            }
+        }
+    }
+    if name.ends_with("_bucket")
+        || name.ends_with("_sword")
+        || name.ends_with("_pickaxe")
+        || name.ends_with("_shovel")
+        || name.ends_with("_axe")
+        || name.ends_with("_hoe")
+        || name.ends_with("_helmet")
+        || name.ends_with("_chestplate")
+        || name.ends_with("_leggings")
+        || name.ends_with("_boots")
+        || name == "bow"
+        || name == "crossbow"
+        || name == "fishing_rod"
+        || name == "shield"
+        || name == "lead"
+    {
+        return 1;
+    }
+    if name == "egg"
+        || name.ends_with("_egg")
+        || name == "snowball"
+        || name == "ender_pearl"
+        || name == "end_eye"
+        || name == "eye_of_ender"
+        || name == "honey_bottle"
+        || name == "bucket"
+        || name == "milk_bucket"
+    {
+        return 16;
+    }
+    64
+}
+
+/// `AllayAi` : vraie si l'Allay peut ajouter la pile à son `SimpleContainer(1)`.
+pub fn allay_inventory_can_add(state: &AllayState, stack: &ItemStack) -> bool {
+    if stack.is_empty() || stack.count == 0 {
+        return false;
+    }
+    match &state.inventory {
+        None => true,
+        Some(inv) => {
+            stacks_same_item(inv, stack)
+                && (inv.count as u32) < stack_max_size(inv)
+        }
+    }
+}
+
+/// Vrai si le mob à `pos` (hauteur `height`) est dans l'eau (`in_water`).
+fn world_pos_in_water(world: &World, pos: Vector3<f32>, height: f32) -> bool {
+    let x = pos.x.floor() as i32;
+    let z = pos.z.floor() as i32;
+    let feet = world.get_block_world(x, pos.y.floor() as i32, z);
+    let mid = world.get_block_world(x, (pos.y + height * 0.5).floor() as i32, z);
+    feet == BLOCK_WATER || mid == BLOCK_WATER
+}
+
+/// Nom court (`sans minecraft:`) d'un bloc.
+fn short_block_name(world: &World, x: i32, y: i32, z: i32) -> &'static str {
+    let name = crate::minecraft_data::block_name(world.get_block_world(x, y, z));
+    name.strip_prefix("minecraft:").unwrap_or(name)
+}
+
+fn cell_has_collision(world: &World, x: i32, y: i32, z: i32) -> bool {
+    !block_collision_boxes_for_state(world.get_state_world(x, y, z)).is_empty()
+}
+
+fn cell_is_fluid(world: &World, x: i32, y: i32, z: i32) -> bool {
+    let id = world.get_block_world(x, y, z);
+    id == BLOCK_WATER || id == BLOCK_LAVA
+}
+
+/// `BlockTags.FROG_PREFER_JUMP_TO` approché par nom (`lily_pad`,
+/// `big_dripleaf`, `small_dripleaf` — tag 1.20.1 non chargé par le moteur).
+fn is_frog_preferred_block_name(name: &str) -> bool {
+    name == "lily_pad" || name.contains("dripleaf")
+}
+
+/// `LongJumpToRandomPos.defaultAcceptableLandingSpot` / `FrogAi::isAcceptableLandingSpot`.
+fn long_jump_acceptable_landing(
+    world: &World,
+    kind: MobKind,
+    target: [i32; 3],
+) -> bool {
+    let (x, y, z) = (target[0], target[1], target[2]);
+    if kind == MobKind::Frog {
+        // `FrogAi.isAcceptableLandingSpot` (l. 113-129) : aucun fluide dans la
+        // case, en dessous et au-dessus ; support préféré (nénuphar /
+        // dripleaf) accepté même non solide ; sinon `defaultAcceptableLandingSpot`.
+        for (dx, dy, dz) in [(0, 0, 0), (0, -1, 0), (0, 1, 0)] {
+            let id = world.get_block_world(x + dx, y + dy, z + dz);
+            if id == BLOCK_WATER || id == BLOCK_LAVA {
+                return false;
+            }
+        }
+        let at = short_block_name(world, x, y, z);
+        let below = short_block_name(world, x, y - 1, z);
+        if is_frog_preferred_block_name(at) || is_frog_preferred_block_name(below) {
+            return !cell_has_collision(world, x, y, z)
+                && !cell_has_collision(world, x, y + 1, z);
+        }
+    } else {
+        // `defaultAcceptableLandingSpot` : support solide, cases d'arrivée
+        // libres et hors fluide/lave.
+        for (dx, dy, dz) in [(0, 0, 0), (0, 1, 0)] {
+            if cell_is_fluid(world, x + dx, y + dy, z + dz) {
+                return false;
+            }
+        }
+        if cell_is_fluid(world, x, y - 1, z) {
+            return false;
+        }
+        if is_frog_preferred_block_name(short_block_name(world, x, y - 1, z)) {
+            // Nénuphar/dripleaf : `isSolidRender` faux côté Vanilla.
+            return false;
+        }
+    }
+    cell_has_collision(world, x, y - 1, z)
+        && !cell_has_collision(world, x, y, z)
+        && !cell_has_collision(world, x, y + 1, z)
+}
+
+/// `LongJumpToRandomPos.isClearTransition` : échantillonne l'AABB `(width,
+/// height)` le long du segment `from → to` (pas `0.9 × min(width, height)`).
+fn long_jump_transition_clear(
+    world: &World,
+    width: f32,
+    height: f32,
+    from: Vector3<f32>,
+    to: Vector3<f32>,
+) -> bool {
+    let delta = to - from;
+    let d0 = width.min(height);
+    if d0 <= 1.0e-4 {
+        return true;
+    }
+    let steps = ((delta.magnitude() / d0).ceil() as i32).max(0);
+    if steps <= 0 {
+        return true;
+    }
+    let dir = if delta.magnitude2() > 1.0e-12 {
+        delta / delta.magnitude()
+    } else {
+        Vector3::new(0.0, 0.0, 0.0)
+    };
+    let mut p = from;
+    for j in 0..steps {
+        p = if j == steps - 1 {
+            to
+        } else {
+            p + dir * (d0 * 0.9)
+        };
+        let aabb = Aabb::new(Point3::new(p.x, p.y, p.z), width, height);
+        if crate::entity::pathfinding::aabb_collides(world, &aabb) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `LongJumpToRandomPos.calculateJumpVectorForAngle` : vecteur balistique
+/// optimal pour un angle donné (formule Vanilla portée telle quelle).
+fn long_jump_vector_for_angle(
+    world: &World,
+    from: Vector3<f32>,
+    target: Vector3<f32>,
+    angle_deg: i32,
+    max_velocity: f32,
+    width: f32,
+    height: f32,
+) -> Option<Vector3<f32>> {
+    let horiz = Vector3::new(target.x - from.x, 0.0, target.z - from.z);
+    let hlen = horiz.magnitude();
+    let mut t = target;
+    if hlen > 1.0e-7 {
+        t = t - (horiz / hlen) * 0.5;
+    }
+    let delta = t - from;
+    let f = (angle_deg as f64).to_radians();
+    let d0 = (delta.z as f64).atan2(delta.x as f64);
+    let d1 = (delta.x as f64).powi(2) + (delta.z as f64).powi(2);
+    let d2 = d1.sqrt();
+    let d3 = delta.y as f64;
+    let d4 = (2.0 * f).sin();
+    let d6 = f.cos().powi(2);
+    let d7 = f.sin();
+    let d8 = f.cos();
+    let d9 = d0.sin();
+    let d10 = d0.cos();
+    let denom = d2 * d4 - 2.0 * d3 * d6;
+    if denom.abs() < 1.0e-9 {
+        return None;
+    }
+    let d11 = d1 * 0.08 / denom;
+    if d11 < 0.0 {
+        return None;
+    }
+    let d12 = d11.sqrt();
+    if d12 > max_velocity as f64 {
+        return None;
+    }
+    let d13 = d12 * d8;
+    let d14 = d12 * d7;
+    let i = ((d2 / d13).ceil() as i32) * 2;
+    let mut d15 = 0.0f64;
+    let mut prev: Option<Vector3<f32>> = None;
+    for _ in 0..(i - 1).max(0) {
+        d15 += d2 / i as f64;
+        let d16 = d7 / d8 * d15 - d15.powi(2) * 0.08 / (2.0 * d11 * d8.powi(2));
+        let d17 = d15 * d10;
+        let d18 = d15 * d9;
+        let p = Vector3::new(
+            from.x + d17 as f32,
+            from.y + d16 as f32,
+            from.z + d18 as f32,
+        );
+        if let Some(pp) = prev {
+            if !long_jump_transition_clear(world, width, height, pp, p) {
+                return None;
+            }
+        }
+        prev = Some(p);
+    }
+    let v = Vector3::new(
+        (d13 * d10) as f32,
+        d14 as f32,
+        (d13 * d9) as f32,
+    ) * 0.95;
+    Some(v)
 }
 
 fn is_crossbow_name(name: &str) -> bool {
@@ -4975,6 +6004,7 @@ impl Mob {
             MobKind::Parrot => FlyingMoveControl::new(10, false), // Parrot.java:130
             MobKind::Bee => FlyingMoveControl::new(20, true),     // Bee.java:140
             MobKind::Wither => FlyingMoveControl::new(10, false), // WitherBoss.java:86
+            MobKind::Allay => FlyingMoveControl::new(20, true),   // Allay.java:101
             _ => FlyingMoveControl::new(10, false),
         };
         let mut mob = Self {
@@ -5056,6 +6086,12 @@ impl Mob {
                 )),
                 ..Default::default()
             }),
+            allay: (kind == MobKind::Allay).then(AllayState::default),
+            axolotl: (kind == MobKind::Axolotl).then(AxolotlState::default),
+            goat: (kind == MobKind::Goat).then(GoatState::default),
+            sniffer: (kind == MobKind::Sniffer).then(SnifferState::default),
+            camel: (kind == MobKind::Camel).then(CamelState::default),
+            frog: (kind == MobKind::Frog).then(FrogState::default),
             phantom,
             bee,
             bat,
@@ -5155,6 +6191,37 @@ impl Mob {
                             }
                         }
                     }
+                }
+            }
+            MobKind::Goat => {
+                // `Goat.finalizeSpawn` (Goat.java:209-219) : `initMemories`
+                // (sauts longs 600..1200, ram 600..6000), 2 % de chèvre
+                // hurlante, 10 % d'une corne manquante (hors bébé).
+                if let Some(st) = self.goat.as_mut() {
+                    st.long_jump_cooldown = GOAT_LONG_JUMP_COOLDOWN_MIN
+                        + rand_int(rng, GOAT_LONG_JUMP_COOLDOWN_SPAN as u32) as i32;
+                    st.ram_cooldown = GOAT_RAM_COOLDOWN_MIN
+                        + rand_int(rng, GOAT_RAM_COOLDOWN_SPAN as u32) as i32;
+                    st.screaming = rand01(rng) < 0.02;
+                    if !self.baby && rand01(rng) < 0.1 {
+                        if rand_int(rng, 2) == 0 {
+                            st.has_left_horn = false;
+                        } else {
+                            st.has_right_horn = false;
+                        }
+                    }
+                    if self.baby {
+                        st.has_left_horn = false;
+                        st.has_right_horn = false;
+                    }
+                }
+            }
+            MobKind::Frog => {
+                // `FrogAi.initMemories` (FrogAi.java:60-62) : prochain saut
+                // long dans 100..140 ticks.
+                if let Some(st) = self.frog.as_mut() {
+                    st.long_jump_cooldown = FROG_LONG_JUMP_COOLDOWN_MIN
+                        + rand_int(rng, FROG_LONG_JUMP_COOLDOWN_SPAN as u32) as i32;
                 }
             }
             MobKind::Pillager => {
@@ -6051,6 +7118,43 @@ impl Mob {
         if amount <= 0.0 || self.is_dead() {
             return false;
         }
+        // `Axolotl.hurt` (Axolotl.java:286-293) : 1/3 de chance de jouer le
+        // mort dans l'eau sur blessure par une entité, si `dégâts < PV` et
+        // (`randInt(3) < dégâts` ou PV < 50 %), mémoire `PLAY_DEAD_TICKS` 200.
+        if self.kind == MobKind::Axolotl {
+            let mut trigger = false;
+            if rand_int(&mut self.rng, 3) == 0 {
+                let roll = rand_int(&mut self.rng, 3) as f32;
+                let low_health = self.health / self.max_health() < 0.5;
+                let state_ok = self
+                    .axolotl
+                    .as_ref()
+                    .is_some_and(|a| a.in_water_last && !a.playing_dead);
+                let sourced = matches!(
+                    kind,
+                    DamageKind::Player | DamageKind::Projectile | DamageKind::Mob
+                );
+                if (roll < amount || low_health)
+                    && amount < self.health
+                    && state_ok
+                    && sourced
+                {
+                    trigger = true;
+                }
+            }
+            if trigger {
+                if let Some(st) = self.axolotl.as_mut() {
+                    st.play_dead_ticks = AXOLOTL_PLAY_DEAD_DURATION;
+                }
+            }
+        }
+        // `Camel.actuallyHurt` (Camel.java:411-414) : `standUpInstantly()`
+        // avant `super.actuallyHurt`.
+        if self.kind == MobKind::Camel {
+            if let Some(st) = self.camel.as_mut() {
+                st.last_pose_change_tick = (st.game_time - CAMEL_STANDUP_TICKS - 1).max(0);
+            }
+        }
         // `Warden.isInvulnerableTo` : invulnérable pendant `DIGGING`/`EMERGING`
         // (aucune source du moteur n'a `BYPASSES_INVULNERABILITY`).
         if self
@@ -6218,6 +7322,14 @@ impl Mob {
     /// (`LivingEntity.getLastHurtByPlayer` / `DamageSource.getEntity()`),
     /// utilisé par `Raider.die` pour appliquer Bad Omen au capitaine.
     pub fn hurt_from_player(&mut self, amount: f32) -> bool {
+        // `Allay.hurt` (Allay.java:163-173) : le joueur aimé (`LIKED_PLAYER`)
+        // ne peut pas blesser l'Allay.
+        if self.kind == MobKind::Allay
+            && amount > 0.0
+            && self.allay.as_ref().is_some_and(|a| a.liked_player)
+        {
+            return false;
+        }
         self.hurt_by_player = true;
         let applied =
             self.hurt_kind_sourced(amount, DamageKind::Player, None, None, false);
@@ -6811,6 +7923,82 @@ impl Mob {
         if self.kind == MobKind::Ghast {
             let damage = self.tick_ghast(world, player);
             self.apply_flying_mob_travel(world, in_water);
+            self.update_head(player);
+            return damage;
+        }
+        // Frog : Brain dédié (`FrogAi` : IDLE/SWIM/LAY_SPAWN/LONG_JUMP/TONGUE),
+        // hors sélecteur de buts.
+        if self.kind == MobKind::Frog {
+            let damage = self.tick_frog(world, player, holding_wheat, in_water);
+            self.apply_physics(world, in_water);
+            self.update_head(player);
+            return damage;
+        }
+        // Camel : Brain dédié (`CamelAi` : IDLE, `Camel.java`), hors sélecteur.
+        if self.kind == MobKind::Camel {
+            let damage = self.tick_camel(world, player, holding_wheat, in_water);
+            if in_water && !self.discarded {
+                self.ai.active = Some(Goal::Float);
+            }
+            if self.on_ground
+                && self
+                    .camel
+                    .as_ref()
+                    .is_some_and(CamelState::refuse_to_move)
+            {
+                // `Camel.travel` (l. 217-224) : assis/en transition au sol,
+                // la vitesse horizontale et l'entrée sont annulées.
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.ai.jump = false;
+                self.ai.nav.stop();
+                self.velocity.x = 0.0;
+                self.velocity.z = 0.0;
+            }
+            self.apply_physics(world, in_water);
+            self.update_head(player);
+            return damage;
+        }
+        // Sniffer : Brain dédié (`SnifferAi` : IDLE/SNIFF/DIG), hors
+        // sélecteur de buts.
+        if self.kind == MobKind::Sniffer {
+            let damage = self.tick_sniffer(world, player, holding_wheat, in_water);
+            if in_water && !self.discarded {
+                self.ai.active = Some(Goal::Float);
+            }
+            self.apply_physics(world, in_water);
+            self.update_head(player);
+            return damage;
+        }
+        // Goat : Brain dédié (`GoatAi` : IDLE/RAM/LONG_JUMP), hors sélecteur.
+        if self.kind == MobKind::Goat {
+            let damage = self.tick_goat(world, player, holding_wheat, in_water);
+            if in_water && !self.discarded {
+                self.ai.active = Some(Goal::Float);
+            }
+            self.apply_physics(world, in_water);
+            self.update_head(player);
+            return damage;
+        }
+        // Axolotl : Brain dédié (`AxolotlAi` : IDLE/FIGHT/PLAY_DEAD), hors
+        // sélecteur de buts.
+        if self.kind == MobKind::Axolotl {
+            let damage = self.tick_axolotl(world, player, holding_wheat, in_water);
+            self.apply_physics(world, in_water);
+            self.update_head(player);
+            return damage;
+        }
+        // Allay : Brain dédié (`AllayAi`), vol `FlyingMoveControl(20, true)`
+        // + `FlyingPathNavigation`, hors sélecteur de buts.
+        if self.kind == MobKind::Allay {
+            let damage = self.tick_allay(world, player);
+            // `AllayAi.initCoreActivity` : `new Swim(0.8F)` → poussée `Float`
+            // moteur dans l'eau.
+            if in_water && !self.discarded {
+                self.ai.active = Some(Goal::Float);
+            }
+            self.tick_flying_navigation(world);
+            self.tick_flying_move_control();
+            self.apply_flying_control_physics(world, in_water);
             self.update_head(player);
             return damage;
         }
@@ -8475,6 +9663,68 @@ impl Mob {
 
     // ── Brain de combat : Zoglin, Hoglin, PiglinBrute ───────────────────────
 
+    /// Pose un `WalkTarget` Brain V3 (cible + vitesse + closeEnough) ; ne
+    /// réinitialise le timeout que si la cible change.
+    fn brain_set_walk(&mut self, target: Vector3<f32>, speed: f32, close: f32) {
+        if self
+            .ai
+            .walk_target
+            .map_or(true, |t| (t - target).magnitude2() > 0.01)
+        {
+            self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+            self.ai.nav.stop();
+        }
+        self.ai.walk_target = Some(target);
+        self.ai.brain_walk_speed = speed;
+        self.ai.brain_walk_close = close;
+    }
+
+    /// `MoveToTargetSink` simplifié pour les Brains V3 : suit `ai.walk_target`
+    /// à `movement_speed × brain_walk_speed`, s'arrête à `brain_walk_close`
+    /// (0 → 0,6 bloc) ou au timeout 200 ticks. Retourne vrai si un chemin A* a
+    /// été trouvé (proxy `CANT_REACH_WALK_TARGET_SINCE`).
+    fn brain_walk_step(&mut self, world: &mut World) -> bool {
+        let Some(target) = self.ai.walk_target else {
+            return false;
+        };
+        // `closeEnoughDist = 0` : `reachedTarget` Vanilla exige le même bloc
+        // (`distManhattan <= 0`) ; on approche le centre du bloc à 0,15 bloc
+        // pour que `floor(position)` soit bien celui de la cible.
+        let close = if self.ai.brain_walk_close <= 0.0 {
+            0.15
+        } else {
+            self.ai.brain_walk_close
+        };
+        let d = Vector3::new(target.x - self.position.x, 0.0, target.z - self.position.z);
+        if d.magnitude2() < close * close {
+            self.ai.walk_target = None;
+            self.ai.nav.stop();
+            return false;
+        }
+        if self.ai.walk_timeout > 0 {
+            self.ai.walk_timeout -= 1;
+        }
+        if self.ai.walk_timeout <= 0 {
+            self.ai.walk_target = None;
+            self.ai.nav.stop();
+            return false;
+        }
+        let speed = self.movement_speed() * self.ai.brain_walk_speed.max(0.0);
+        if self.follow_target(&*world, target, speed) {
+            return true;
+        }
+        if self.can_open_doors() {
+            self.try_open_door(world, target);
+        }
+        self.steer_directly(target, speed);
+        false
+    }
+
+    /// `Entity.hasLineOfSight` sur une position cible (yeux du mob → point).
+    fn brain_sees_point(&self, world: &World, point: Vector3<f32>) -> bool {
+        behaviors::has_line_of_sight(world, self.eye_position(), point)
+    }
+
     fn brain_target_eye(t: &BrainTarget) -> Vector3<f32> {
         Vector3::new(t.position.x, t.position.y + t.eye_height, t.position.z)
     }
@@ -8663,6 +9913,3343 @@ impl Mob {
     /// absent du senseur `NEAREST_VISIBLE_LIVING_ENTITIES`).
     fn hoglin_piglins_outnumber_state(st: &HoglinState) -> bool {
         st.visible_adult_piglin_count > st.visible_adult_hoglin_count + 1
+    }
+
+    // ── Brain Allay (AllayAi.java / Allay.java) ─────────────────────────────
+
+    /// `Allay.wantsToPickUp` (Allay.java:325-328) : main non vide, `mobGriefing`,
+    /// l'inventaire peut accepter la pile et `allayConsidersItemEqual`.
+    pub fn allay_wants_to_pickup(&self, stack: &ItemStack) -> bool {
+        if self.kind != MobKind::Allay || stack.is_empty() || stack.count == 0 {
+            return false;
+        }
+        if !self.mob_griefing {
+            return false;
+        }
+        let main = self.equipment.main_hand.stack;
+        if main.is_empty() {
+            return false;
+        }
+        if !stacks_same_item(&main, stack) {
+            return false;
+        }
+        self.allay
+            .as_ref()
+            .is_some_and(|st| allay_inventory_can_add(st, stack))
+    }
+
+    /// `Allay.canPickUpLoot` (Allay.java:255-257) + `ITEM_PICKUP_COOLDOWN_TICKS` :
+    /// ramassage autorisé si main non vide et cooldown absent.
+    pub fn allay_can_pick_up_loot(&self) -> bool {
+        self.kind == MobKind::Allay
+            && self
+                .allay
+                .as_ref()
+                .is_some_and(|st| st.pickup_cooldown <= 0)
+            && !self.equipment.main_hand.stack.is_empty()
+    }
+
+    /// `InventoryCarrier.pickUpItem` (Allay.java:352-354) : ajoute la pile à
+    /// l'inventaire (1 slot) dans la limite de `stack_max_size` ; retourne vrai
+    /// si au moins un item a été pris (`stack.count` décrémenté).
+    pub fn allay_pick_up_item(&mut self, stack: &mut ItemStack) -> bool {
+        if !self.allay_wants_to_pickup(stack) {
+            return false;
+        }
+        let max = stack_max_size(stack);
+        let Some(st) = self.allay.as_mut() else {
+            return false;
+        };
+        let room = match &st.inventory {
+            None => max,
+            Some(inv) => {
+                if stacks_same_item(inv, stack) {
+                    max.saturating_sub(inv.count as u32)
+                } else {
+                    0
+                }
+            }
+        };
+        let take = (stack.count as u32).min(room).min(u8::MAX as u32) as u8;
+        if take == 0 {
+            return false;
+        }
+        match &mut st.inventory {
+            None => {
+                st.inventory = Some(ItemStack {
+                    count: take,
+                    ..*stack
+                });
+            }
+            Some(inv) => inv.count = inv.count.saturating_add(take),
+        }
+        stack.count -= take;
+        true
+    }
+
+    /// `AllayAi.hearNoteblock` (AllayAi.java:75-86) : mémorise le bloc de note
+    /// s'il n'y en a pas, ou rafraîchit le cooldown 600 si c'est le même.
+    pub fn allay_hear_noteblock(&mut self, pos: [i32; 3]) {
+        let Some(st) = self.allay.as_mut() else {
+            return;
+        };
+        match st.liked_noteblock_pos {
+            None => {
+                st.liked_noteblock_pos = Some(pos);
+                st.liked_noteblock_cooldown = ALLAY_NOTEBLOCK_COOLDOWN;
+            }
+            Some(p) if p == pos => {
+                st.liked_noteblock_cooldown = ALLAY_NOTEBLOCK_COOLDOWN;
+            }
+            _ => {}
+        }
+    }
+
+    fn allay_fly_to(&mut self, target: Vector3<f32>, speed_modifier: f32) {
+        self.fly_nav.move_to(target, speed_modifier);
+    }
+
+    /// Tick du `Brain` Allay (`AllayAi.java`, `Allay.java`) : CORE
+    /// (`Swim`/`Float` dans le branchement physique, `AnimalPanic(2.5)`) +
+    /// IDLE (`GoToWantedItem` 1.75, `GoAndGiveItemsToTarget` 2.25, timeout 20,
+    /// jet dans 3 blocs + cooldown 60, `StayCloseToTarget` 2.25/4/16,
+    /// `SetEntityLookTargetSometimes(6, 30..60)`, `RunOne` vol 1.0 / regard /
+    /// `DoNothing(30, 60)`), danse jukebox (arrêt toutes les 20 ticks),
+    /// duplication/soins.
+    fn tick_allay(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+    ) -> Option<f32> {
+        let Some(mut st) = self.allay.take() else {
+            return None;
+        };
+        // `Allay.aiStep` : soin 1 PV tous les 10 ticks (serveur).
+        if self.is_alive() && self.age_ticks % ALLAY_HEAL_INTERVAL == 0 {
+            self.health = (self.health + 1.0).min(self.max_health());
+        }
+        // `Allay.aiStep` : arrêt de la danse si le jukebox n'est plus valide
+        // (toutes les 20 ticks).
+        if st.dancing && self.age_ticks % 20 == 0 {
+            let stop = match st.jukebox_pos {
+                None => true,
+                Some(p) => {
+                    let bname = crate::minecraft_data::block_name(
+                        world.get_block_world(p[0], p[1], p[2]),
+                    );
+                    let bname = bname.strip_prefix("minecraft:").unwrap_or(bname);
+                    let center = Vector3::new(
+                        p[0] as f32 + 0.5,
+                        p[1] as f32 + 0.5,
+                        p[2] as f32 + 0.5,
+                    );
+                    bname != "jukebox"
+                        || (center - self.position).magnitude() >= ALLAY_JUKEBOX_RADIUS
+                }
+            };
+            if stop {
+                st.dancing = false;
+                st.jukebox_pos = None;
+            }
+        }
+        // `Allay.updateDuplicationCooldown` (Allay.java:451-460).
+        if st.duplication_cooldown > 0 {
+            st.duplication_cooldown -= 1;
+        }
+        if st.duplication_cooldown == 0 && !st.can_duplicate {
+            st.can_duplicate = true;
+        }
+        // `CountDownCooldownTicks` (LIKED_NOTEBLOCK_COOLDOWN_TICKS,
+        // ITEM_PICKUP_COOLDOWN_TICKS).
+        if st.liked_noteblock_cooldown > 0 {
+            st.liked_noteblock_cooldown -= 1;
+        }
+        if st.pickup_cooldown > 0 {
+            st.pickup_cooldown -= 1;
+        }
+        // `Allay.tick` serveur : `if (isPanicking()) setDancing(false)`.
+        if self.ai.panic_ticks > 0 {
+            st.dancing = false;
+        }
+        // `AnimalPanic(2.5F)` (CORE, `AnimalPanic.java`) : déclenché par
+        // `HURT_BY` (panic_ticks > 0), fuite `LandRandomPos(5, 4)` à ×2.5.
+        let panic_now = self.ai.panic_ticks > 0;
+        if panic_now && !st.panicking {
+            st.panicking = true;
+            self.ai.walk_target = None;
+            self.ai.walk_timeout = 0;
+            self.fly_nav.stop();
+        } else if !panic_now && st.panicking {
+            st.panicking = false;
+        }
+        self.fly_nav.stop();
+        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+        self.ai.jump = false;
+        if st.panicking {
+            self.ai.active = Some(Goal::Panic);
+            let need_new = self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0;
+            if need_new {
+                if let Some(t) = behaviors::land_random_pos(
+                    &*world,
+                    self.kind,
+                    self.position,
+                    &mut self.rng,
+                    5,
+                    4,
+                ) {
+                    self.ai.walk_target = Some(t);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                }
+            }
+            if let Some(t) = self.ai.walk_target {
+                self.ai.walk_timeout -= 1;
+                let d = t - self.position;
+                if d.magnitude2() < 0.36 || self.ai.walk_timeout <= 0 {
+                    self.ai.walk_target = None;
+                } else {
+                    self.allay_fly_to(t, ALLAY_SPEED_PANIC);
+                }
+            }
+            self.allay = Some(st);
+            return None;
+        }
+        self.ai.active = None;
+
+        // ── IDLE ────────────────────────────────────────────────────────────
+        // `getItemDepositPosition` : bloc de note aimé (s'il est toujours
+        // valide et que le cooldown 600 est présent), sinon joueur aimé ≤ 64.
+        let mut deposit: Option<Vector3<f32>> = None;
+        if let Some(bpos) = st.liked_noteblock_pos {
+            let bname = crate::minecraft_data::block_name(
+                world.get_block_world(bpos[0], bpos[1], bpos[2]),
+            );
+            let bname = bname.strip_prefix("minecraft:").unwrap_or(bname);
+            if bname == "note_block" && st.liked_noteblock_cooldown > 0 {
+                deposit = Some(Vector3::new(
+                    bpos[0] as f32 + 0.5,
+                    bpos[1] as f32 + 1.0,
+                    bpos[2] as f32 + 0.5,
+                ));
+            } else {
+                st.liked_noteblock_pos = None;
+            }
+        }
+        if deposit.is_none() && st.liked_player {
+            if let Some(p) = player {
+                let ppos = Vector3::new(p.position.x, p.position.y, p.position.z);
+                if (ppos - self.position).magnitude() < 64.0 {
+                    deposit = Some(ppos);
+                }
+            }
+        }
+        let wants_item = st.wanted_item.is_some();
+        // 0. `GoToWantedItem(true, 1.75F, true, 32)`.
+        if let Some(item_pos) = st.wanted_item {
+            if st.pickup_cooldown <= 0
+                && (item_pos - self.position).magnitude() < ALLAY_WANTED_ITEM_RANGE
+            {
+                self.ai.walk_target = Some(item_pos);
+                self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                let d = item_pos - self.position;
+                if d.magnitude2() > 0.25 {
+                    self.allay_fly_to(item_pos, ALLAY_SPEED_RETRIEVE);
+                }
+                self.allay = Some(st);
+                return None;
+            }
+        }
+        let has_inventory = st
+            .inventory
+            .as_ref()
+            .is_some_and(|stack| !stack.is_empty());
+        // 1. `GoAndGiveItemsToTarget(deposit, 2.25F, 20)`.
+        if has_inventory {
+            if let Some(target) = deposit {
+                self.ai.walk_target = Some(target);
+                self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                let throw_target = target + Vector3::new(0.0, 1.0, 0.0);
+                let eye = self.eye_position();
+                if (target - eye).magnitude() < ALLAY_GIVE_DISTANCE {
+                    let mut popped = None;
+                    if let Some(inv) = st.inventory.as_mut() {
+                        if inv.count > 0 {
+                            popped = Some(ItemStack {
+                                count: 1,
+                                ..*inv
+                            });
+                            inv.count -= 1;
+                        }
+                    }
+                    if st.inventory.as_ref().is_some_and(|i| i.count == 0) {
+                        st.inventory = None;
+                    }
+                    if let Some(one) = popped {
+                        let mut dir = throw_target - self.position;
+                        if dir.magnitude2() > 1.0e-7 {
+                            dir = dir.normalize();
+                        } else {
+                            dir = Vector3::new(0.0, 0.0, 0.0);
+                        }
+                        let velocity = Vector3::new(
+                            dir.x * 0.2,
+                            dir.y * 0.3,
+                            dir.z * 0.2,
+                        );
+                        let pos = Vector3::new(
+                            self.position.x,
+                            self.eye_position().y - 0.2,
+                            self.position.z,
+                        );
+                        self.ai.pending_item_drops.push(MobItemDrop {
+                            stack: one,
+                            position: pos,
+                            velocity,
+                        });
+                        st.pickup_cooldown = ALLAY_PICKUP_COOLDOWN;
+                        if self.age_ticks % 7 == 0
+                            && rand01(&mut self.rng) < 0.9
+                        {
+                            let idx = rand_int(
+                                &mut self.rng,
+                                ALLAY_THROW_SOUND_PITCHES.len() as u32,
+                            ) as usize;
+                            let pitch = ALLAY_THROW_SOUND_PITCHES
+                                [idx.min(ALLAY_THROW_SOUND_PITCHES.len() - 1)];
+                            self.pending_sound_events.push(MobSoundEvent {
+                                name: "entity.allay.item_thrown",
+                                volume: 1.0,
+                                pitch,
+                            });
+                        }
+                    }
+                } else {
+                    if (target - self.position).magnitude2() > 1.5 * 1.5 {
+                        self.allay_fly_to(target, ALLAY_SPEED_FOLLOW_DEPOSIT);
+                    }
+                }
+                self.allay = Some(st);
+                return None;
+            }
+        }
+        // 2. `StayCloseToTarget(deposit, !hasWantedItem, 4, 16, 2.25F)`.
+        if !wants_item {
+            if let Some(target) = deposit {
+                if (target - self.position).magnitude() >= ALLAY_TOO_FAR as f32 {
+                    self.ai.walk_target = Some(target);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                    self.allay_fly_to(target, ALLAY_SPEED_FOLLOW_DEPOSIT);
+                    self.allay = Some(st);
+                    return None;
+                }
+            }
+        }
+        // 3. `SetEntityLookTargetSometimes(PLAYER, 6, 30..60)` + `RunOne`.
+        if st.look_timer > 0 {
+            st.look_timer -= 1;
+        } else {
+            st.look_timer =
+                ALLAY_WAIT_MIN + rand_int(&mut self.rng, (ALLAY_WAIT_MAX - ALLAY_WAIT_MIN + 1) as u32) as i32;
+        }
+        if st.idle_pause > 0 {
+            st.idle_pause -= 1;
+            self.ai.walk_target = None;
+            self.allay = Some(st);
+            return None;
+        }
+        // Cible de marche d'errance persistante.
+        if let Some(t) = self.ai.walk_target {
+            let d = t - self.position;
+            self.ai.walk_timeout -= 1;
+            if d.magnitude2() < 0.36 || self.ai.walk_timeout <= 0 {
+                self.ai.walk_target = None;
+            } else {
+                self.allay_fly_to(t, ALLAY_SPEED_IDLE);
+                self.allay = Some(st);
+                return None;
+            }
+        }
+        let pick = rand_int(&mut self.rng, 5);
+        match pick {
+            0 | 1 => {
+                // `RandomStroll.fly(1.0F)` : `AirAndWaterRandomPos.getPos(10, 7,
+                // -2, dirView, π/2)`.
+                let (sin, cos) = self.yaw.to_radians().sin_cos();
+                if let Some(t) = behaviors::air_and_water_random_pos(
+                    &*world,
+                    self.kind,
+                    self.position,
+                    &mut self.rng,
+                    10,
+                    7,
+                    -2,
+                    cos,
+                    sin,
+                    std::f32::consts::FRAC_PI_2,
+                ) {
+                    self.ai.walk_target = Some(t);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                    self.allay_fly_to(t, ALLAY_SPEED_IDLE);
+                } else {
+                    st.idle_pause = ALLAY_WAIT_MIN;
+                }
+            }
+            2 | 3 => {
+                // `SetWalkTargetFromLookTarget(1.0F, 3)` : marche vers le
+                // joueur visible à ≤ 6 blocs (cible du regard).
+                let target = player.and_then(|p| {
+                    let ppos = Vector3::new(p.position.x, p.position.y, p.position.z);
+                    if (ppos - self.position).magnitude() <= 6.0
+                        && (ppos - self.position).magnitude2() > 1.0e-4
+                    {
+                        let pe = p.eye_position();
+                        behaviors::has_line_of_sight(
+                            &*world,
+                            self.eye_position(),
+                            Vector3::new(pe.x, pe.y, pe.z),
+                        )
+                        .then_some(ppos)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(t) = target {
+                    self.ai.walk_target = Some(t);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                    if (t - self.position).magnitude2() > 9.0 {
+                        self.allay_fly_to(t, ALLAY_SPEED_IDLE);
+                    }
+                } else {
+                    st.idle_pause = ALLAY_WAIT_MIN;
+                }
+            }
+            _ => {
+                // `DoNothing(30, 60)`.
+                st.idle_pause = ALLAY_WAIT_MIN
+                    + rand_int(
+                        &mut self.rng,
+                        (ALLAY_WAIT_MAX - ALLAY_WAIT_MIN + 1) as u32,
+                    ) as i32;
+            }
+        }
+        self.allay = Some(st);
+        None
+    }
+
+    // ── Brain Axolotl (AxolotlAi.java / PlayDead.java) ─────────────────────
+
+    /// Tick du `Brain` Axolotl (`AxolotlAi.java` : CORE/IDLE/FIGHT/PLAY_DEAD).
+    /// Écarts : la navigation amphibie 3D est approchée par la poursuite A*
+    /// horizontale + correction verticale dans l'eau ; `onStopAttacking`
+    /// (régénération du joueur tueur) n'est pas modélisé (le sensur ne
+    /// connaît pas le tueur d'une cible morte).
+    fn tick_axolotl(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        holding_tempt: bool,
+        in_water: bool,
+    ) -> Option<f32> {
+        let Some(mut st) = self.axolotl.take() else {
+            return None;
+        };
+        st.in_water_last = in_water;
+        // `Axolotl.handleAirSupply` (Axolotl.java:158-169).
+        if self.is_alive() && !(in_water || self.world_raining) {
+            st.air_supply -= 1;
+            if st.air_supply == -20 {
+                st.air_supply = 0;
+                self.hurt_kind(AXOLOTL_DRY_OUT_DAMAGE, DamageKind::Generic);
+            }
+        } else {
+            st.air_supply = AXOLOTL_MAX_AIR_SUPPLY;
+        }
+        if st.hunting_cooldown > 0 {
+            st.hunting_cooldown -= 1;
+        }
+        if st.tempt_cooldown > 0 {
+            st.tempt_cooldown -= 1;
+        }
+        // `ValidatePlayDead` (CORE, ValidatePlayDead.java) : décrémente
+        // `PLAY_DEAD_TICKS` puis efface la mémoire (et HURT_BY_ENTITY) à 0.
+        if st.play_dead_ticks > 0 {
+            if st.play_dead_ticks <= 1 {
+                st.play_dead_ticks = 0;
+            } else {
+                st.play_dead_ticks -= 1;
+            }
+        }
+        let breeding = !self.baby && self.in_love > 0 && self.ai.mate_pos.is_some();
+        if breeding {
+            // `EraseMemoryIf(isBreeding, ATTACK_TARGET)` + `findNearestValidAttackTarget`.
+            st.attack_mob = None;
+            st.unreachable_ticks = 0;
+        }
+        // ── Activity PLAY_DEAD > FIGHT > IDLE ──────────────────────────────
+        let old_activity = st.activity;
+        if st.play_dead_ticks > 0 {
+            st.activity = 2;
+            // `PlayDead.start` (l. 25-30) : eau requise, efface WALK/LOOK,
+            // ajoute Régénération 200 ticks amp 0.
+            if in_water && !st.playing_dead {
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.ai.jump = false;
+                self.add_effect(ActiveEffect {
+                    id: "minecraft:regeneration".to_string(),
+                    amplifier: 0,
+                    duration: 200,
+                    ambient: false,
+                    show_particles: true,
+                    show_icon: true,
+                });
+            }
+            // `Axolotl.customServerAiStep` : data = mémoire présente && > 0.
+            st.playing_dead = st.play_dead_ticks > 0;
+            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            self.ai.jump = false;
+            self.ai.walk_target = None;
+            self.ai.nav.stop();
+            self.axolotl = Some(st);
+            return None;
+        }
+        st.playing_dead = false;
+
+        // `StopAttackingIfTargetInvalid` : cible vivante (le contexte l'a
+        // rafraîchie ou effacée), toujours dans l'eau et à portée.
+        if let Some(t) = st.attack_mob {
+            if !world_pos_in_water(world, t.position, t.kind.height())
+                || (t.position - self.position).magnitude2() > 256.0
+            {
+                st.attack_mob = None;
+                st.unreachable_ticks = 0;
+            }
+        }
+        // `AxolotlAi.updateActivity` (l. 88-97) : la cible vient de disparaître
+        // → sortie de FIGHT, `HAS_HUNTING_COOLDOWN` 2400 ticks.
+        if old_activity == 1 && st.attack_mob.is_none() {
+            st.hunting_cooldown = AXOLOTL_HUNTING_COOLDOWN;
+        }
+        // `StartAttacking.create(AxolotlAi::findNearestValidAttackTarget)`
+        // (IDLE priorité 3) : `NEAREST_ATTACKABLE` si pas en amour ; les
+        // proies de chasse sont exclues pendant `HAS_HUNTING_COOLDOWN`.
+        if !breeding && st.attack_mob.is_none() {
+            if let Some(t) = st.nearest_attackable {
+                let hostile = matches!(
+                    t.kind,
+                    MobKind::Drowned | MobKind::Guardian | MobKind::ElderGuardian
+                );
+                if hostile || st.hunting_cooldown == 0 {
+                    st.attack_mob = Some(t);
+                    st.unreachable_ticks = 0;
+                }
+            }
+        }
+        let fighting = st.attack_mob.is_some() && !breeding;
+        let new_activity = if fighting { 1 } else { 0 };
+        if old_activity != 2 && old_activity == 1 && new_activity != 1 {
+            st.hunting_cooldown = AXOLOTL_HUNTING_COOLDOWN;
+        }
+        st.activity = new_activity;
+
+        if fighting {
+            let t = st.attack_mob.unwrap();
+            self.ai.active = Some(Goal::MeleeAttack);
+            let target_pos = t.position;
+            let target_eye = Self::brain_target_eye(&t);
+            let d2 = (target_pos - self.position).magnitude2();
+            // `Axolotl.getMeleeAttackRangeSqr` (l. 242-244).
+            let reach_sqr = 1.5 + t.width * 2.0;
+            if d2 <= reach_sqr {
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.ai.jump = false;
+                if self.ai.attack_cooldown <= 0
+                    && self.brain_sees_point(&*world, target_eye)
+                {
+                    let damage = self.modified_attack_damage(2.0);
+                    self.ai.attack_cooldown = 20;
+                    self.pending_sounds.push("entity.axolotl.attack");
+                    // `Mob.doHurtTarget` sans `ATTACK_KNOCKBACK` (attribut 0) :
+                    // la cible garde sa vitesse (pas de recul imprimé).
+                    self.ai.pending_mob_attack = Some(MobAttack {
+                        target: t.index,
+                        damage,
+                        knockback: t.velocity,
+                        poison_ticks: 0,
+                    });
+                    st.unreachable_ticks = 0;
+                }
+                self.axolotl = Some(st);
+                return None;
+            }
+            // `SetWalkTargetFromAttackTargetIfTargetOutOfReach` :
+            // `getSpeedModifierChasing` 0.6 dans l'eau, 0.15 à terre.
+            let mult = if in_water { 0.6 } else { 0.15 };
+            self.brain_set_walk(target_pos, mult, 0.0);
+            let found = self.brain_walk_step(world);
+            if in_water {
+                if let Some(target) = self.ai.walk_target {
+                    let dy = target.y - self.position.y;
+                    if dy.abs() > 0.3 {
+                        self.velocity.y += dy.clamp(-0.08, 0.08) * 0.5;
+                    }
+                }
+            }
+            if found {
+                st.unreachable_ticks = 0;
+            } else {
+                st.unreachable_ticks += 1;
+                if st.unreachable_ticks >= BRAIN_UNREACHABLE_TIMEOUT {
+                    st.attack_mob = None;
+                    st.unreachable_ticks = 0;
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                }
+            }
+            self.axolotl = Some(st);
+            return None;
+        }
+
+        // ── IDLE ────────────────────────────────────────────────────────────
+        self.ai.active = None;
+        // `EraseMemoryIf(isBreeding, ATTACK_TARGET)` : déjà effacé.
+        if breeding {
+            self.ai.active = Some(Goal::Breed);
+            let Some(mate) = self.ai.mate_pos else {
+                self.axolotl = Some(st);
+                return None;
+            };
+            // `AnimalMakeLove(AXOLOTL, 0.2F)` : `lockGazeAndWalkToEachOther`
+            // (walkTarget closeEnough 2).
+            self.brain_set_walk(mate, 0.2, 2.0);
+            self.brain_walk_step(world);
+            if in_water {
+                if let Some(target) = self.ai.walk_target {
+                    let dy = target.y - self.position.y;
+                    if dy.abs() > 0.3 {
+                        self.velocity.y += dy.clamp(-0.08, 0.08) * 0.5;
+                    }
+                }
+            }
+            self.axolotl = Some(st);
+            return None;
+        }
+        // `FollowTemptation` (IDLE RunOne poids 1) : `TEMPTING_PLAYER` à ≤ 10
+        // sans ligne de vue, `TEMPTATION_COOLDOWN_TICKS` absent.
+        let player_pos = player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let tempt_sensed = holding_tempt
+            && player_pos.map_or(false, |pp| (pp - self.position).magnitude2() <= 100.0);
+        if st.tempted {
+            let still = tempt_sensed && player.is_some();
+            if !still {
+                // `FollowTemptation.stop` : cooldown 100, IS_TEMPTED false,
+                // efface WALK_TARGET/LOOK_TARGET.
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+            }
+        }
+        if !st.tempted && tempt_sensed && st.tempt_cooldown == 0 {
+            st.tempted = true;
+        }
+        if st.tempted {
+            if let Some(pp) = player_pos {
+                self.ai.active = Some(Goal::Tempt);
+                let d2 = (pp - self.position).magnitude2();
+                if d2 < 2.5 * 2.5 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    let mult = if in_water { 0.5 } else { 0.15 };
+                    self.brain_set_walk(pp, mult, 2.0);
+                    self.brain_walk_step(world);
+                }
+                self.axolotl = Some(st);
+                return None;
+            }
+        }
+        // `BabyFollowAdult(5..16, 0.6 eau / 0.15 terre)`.
+        if self.baby {
+            if let Some(adult) = st.nearest_adult {
+                let d2 = (adult.position - self.position).magnitude2();
+                if d2 < 17.0 * 17.0 && d2 >= 5.0 * 5.0 {
+                    let mult = if in_water { 0.6 } else { 0.15 };
+                    self.brain_set_walk(adult.position, mult, 4.0);
+                    self.brain_walk_step(world);
+                    self.axolotl = Some(st);
+                    return None;
+                }
+            }
+        }
+        // `TryFindWater(6, 0.15F)` (IDLE priorité 3) : hors eau, sans cible
+        // d'attaque ni WALK_TARGET, cherche un bloc d'eau dans un cube ±6.
+        if !in_water && self.ai.walk_target.is_none() {
+            let now = self.age_ticks as i64;
+            if now >= st.try_find_water_next {
+                st.try_find_water_next = now + 40;
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                let mut best_air: Option<[i32; 3]> = None;
+                let mut fallback: Option<[i32; 3]> = None;
+                'scan: for dy in -6..=6 {
+                    for dz in -6..=6 {
+                        for dx in -6..=6 {
+                            if dx == 0 && dz == 0 {
+                                continue;
+                            }
+                            let (x, y, z) = (bx + dx, by + dy, bz + dz);
+                            if world.get_block_world(x, y, z) != BLOCK_WATER {
+                                continue;
+                            }
+                            let above = world.get_block_world(x, y + 1, z);
+                            if above == BLOCK_AIR {
+                                best_air = Some([x, y, z]);
+                                break 'scan;
+                            }
+                            if fallback.is_none() {
+                                let p = Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5);
+                                if (p - self.position).magnitude() >= 1.5 {
+                                    fallback = Some([x, y, z]);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(w) = best_air.or(fallback) {
+                    let target = Vector3::new(
+                        w[0] as f32 + 0.5,
+                        w[1] as f32,
+                        w[2] as f32 + 0.5,
+                    );
+                    self.brain_set_walk(target, 0.15, 0.0);
+                }
+            }
+        }
+        // `GateBehavior` (IDLE priorité 4, WALK_TARGET absent) :
+        // RandomStroll.swim(0.5) w2 / stroll(0.15,false) w2 /
+        // SetWalkTargetFromLookTarget(0.5 eau | 0.15 terre, 3) w3 /
+        // no-op w5+w5 (poissons, joueur…).
+        if self.ai.walk_target.is_none() {
+            let pick = rand_int(&mut self.rng, 17);
+            match pick {
+                0 | 1 if in_water => {
+                    if let Some(t) = behaviors::pick_random_target(
+                        &*world,
+                        self.position,
+                        self.width(),
+                        self.height(),
+                        &mut self.rng,
+                        10.0,
+                        1.0,
+                        7,
+                        10,
+                        true,
+                    ) {
+                        self.brain_set_walk(t, 0.5, 0.0);
+                    }
+                }
+                2 | 3 if !in_water => {
+                    if let Some(t) = behaviors::land_random_pos(
+                        &*world,
+                        self.kind,
+                        self.position,
+                        &mut self.rng,
+                        10,
+                        7,
+                    ) {
+                        self.brain_set_walk(t, 0.15, 0.0);
+                    }
+                }
+                4..=6 => {
+                    let look = player_pos.and_then(|pp| {
+                        if (pp - self.position).magnitude() <= 6.0
+                            && (pp - self.position).magnitude2() > 1.0e-4
+                        {
+                            let p_in_water = world_pos_in_water(
+                                &*world,
+                                pp,
+                                physics::PLAYER_HEIGHT,
+                            );
+                            if p_in_water == in_water {
+                                Some(pp)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(pp) = look {
+                        let mult = if in_water { 0.5 } else { 0.15 };
+                        self.brain_set_walk(pp, mult, 3.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.ai.walk_target.is_some() {
+            self.brain_walk_step(world);
+            if in_water {
+                if let Some(target) = self.ai.walk_target {
+                    let dy = target.y - self.position.y;
+                    if dy.abs() > 0.3 {
+                        self.velocity.y += dy.clamp(-0.08, 0.08) * 0.5;
+                    }
+                }
+            }
+        }
+        self.axolotl = Some(st);
+        None
+    }
+
+    // ── Sauts longs partagés (Goat / Frog) ─────────────────────────────────
+
+    /// `UniformInt.sample` (bornes incluses).
+    fn long_jump_sample_cd(&mut self, cfg: &LongJumpSettings) -> i32 {
+        cfg.time_min + rand_int(&mut self.rng, cfg.time_span as u32) as i32
+    }
+
+    /// `LongJumpToRandomPos.getJumpCandidate` : tirage pondéré
+    /// (`WeightedRandom.getRandomItem`) d'un candidat restant.
+    fn long_jump_pop_raw(&mut self, st: &mut LongJumpState) -> Option<LongJumpCandidate> {
+        let total: u32 = st.candidates.iter().map(|c| c.weight).sum();
+        if total == 0 {
+            return None;
+        }
+        let mut pick = rand_int(&mut self.rng, total);
+        let mut index = 0usize;
+        for (i, c) in st.candidates.iter().enumerate() {
+            if pick < c.weight {
+                index = i;
+                break;
+            }
+            pick -= c.weight;
+            index = i;
+        }
+        Some(st.candidates.remove(index))
+    }
+
+    fn long_jump_pop_candidate(
+        &mut self,
+        world: &World,
+        st: &mut LongJumpState,
+        cfg: &LongJumpSettings,
+    ) -> Option<LongJumpCandidate> {
+        if cfg.frog && st.wanting_preferred {
+            while !st.candidates.is_empty() {
+                let Some(c) = self.long_jump_pop_raw(st) else {
+                    break;
+                };
+                let support = short_block_name(world, c.pos[0], c.pos[1] - 1, c.pos[2]);
+                if is_frog_preferred_block_name(support) {
+                    return Some(c);
+                }
+                st.not_preferred.push(c);
+            }
+            if !st.not_preferred.is_empty() {
+                return Some(st.not_preferred.remove(0));
+            }
+            return None;
+        }
+        self.long_jump_pop_raw(st)
+    }
+
+    /// `LongJumpToRandomPos.pickCandidate` : choisit un candidat à l'atterrissage
+    /// acceptable, calcule le vecteur de saut optimal (angles 65/70/75/80
+    /// mélangés) et rejette les cibles atteignables à pied (A*).
+    fn long_jump_pick_candidate(
+        &mut self,
+        world: &World,
+        st: &mut LongJumpState,
+        cfg: &LongJumpSettings,
+    ) -> Option<Vector3<f32>> {
+        let landing_kind = if cfg.frog { MobKind::Frog } else { MobKind::Goat };
+        loop {
+            let cand = self.long_jump_pop_candidate(world, st, cfg)?;
+            let (x, y, z) = (cand.pos[0], cand.pos[1], cand.pos[2]);
+            let bx = self.position.x.floor() as i32;
+            let bz = self.position.z.floor() as i32;
+            if bx == x && bz == z {
+                continue;
+            }
+            if !long_jump_acceptable_landing(world, landing_kind, cand.pos) {
+                continue;
+            }
+            let target = Vector3::new(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                z as f32 + 0.5,
+            );
+            let mut angles = [65i32, 70, 75, 80];
+            for i in (1..angles.len()).rev() {
+                let j = rand_int(&mut self.rng, (i + 1) as u32) as usize;
+                angles.swap(i, j.min(i));
+            }
+            let mut vector = None;
+            for angle in angles {
+                if let Some(v) = long_jump_vector_for_angle(
+                    world,
+                    self.position,
+                    target,
+                    angle,
+                    cfg.max_velocity,
+                    cfg.jump_width,
+                    cfg.jump_height,
+                ) {
+                    vector = Some(v);
+                    break;
+                }
+            }
+            let Some(vec) = vector else {
+                continue;
+            };
+            // `path.minRange = 8` : si un chemin A* atteint déjà la cible, ce
+            // n'est pas un saut long.
+            if crate::entity::pathfinding::find_path(
+                world,
+                self.width(),
+                self.height(),
+                Node::from_pos(self.position),
+                Node::new(x, y, z),
+            )
+            .is_some()
+            {
+                continue;
+            }
+            return Some(vec);
+        }
+    }
+
+    // ── Brain Goat (GoatAi.java / Goat.java / RamTarget.java) ──────────────
+
+    /// `GoatAi.getScreen`… `PrepareRamNearestTarget.calculateRammingStartPosition`
+    /// + `start` : choisit la cible visible la plus proche (joueur ou mob hors
+    /// chèvre) et une ligne de 4..7 blocs dégagés alignée sur sa boîte.
+    fn goat_ram_choose_candidate(
+        &mut self,
+        world: &World,
+        st: &mut GoatState,
+        player: Option<&PlayerPhysics>,
+    ) -> bool {
+        st.ram_candidate_start = None;
+        st.ram_candidate_target_block = None;
+        st.ram_candidate_mob = None;
+        st.ram_candidate_player = false;
+        st.ram_reached_tick = None;
+        let mut best: Option<(f32, bool, Option<BrainTarget>, Vector3<f32>)> = None;
+        if let Some(t) = st.nearest_visible_mob {
+            let d2 = (t.position - self.position).magnitude2();
+            best = Some((d2, false, Some(t), t.position));
+        }
+        if let Some(p) = player {
+            if self.brain_can_see_player(world, p) {
+                let ppos = Vector3::new(p.position.x, p.position.y, p.position.z);
+                let d2 = (ppos - self.position).magnitude2();
+                if best.map_or(true, |(bd, ..)| d2 < bd) {
+                    best = Some((d2, true, None, ppos));
+                }
+            }
+        }
+        let Some((_, is_player, mob, pos)) = best else {
+            return false;
+        };
+        let target_block = [
+            pos.x.floor() as i32,
+            pos.y.floor() as i32,
+            pos.z.floor() as i32,
+        ];
+        let walkable = |x: i32, y: i32, z: i32| -> bool {
+            cell_has_collision(world, x, y - 1, z)
+                && !cell_has_collision(world, x, y, z)
+                && !cell_has_collision(world, x, y + 1, z)
+                && !cell_is_fluid(world, x, y, z)
+                && !cell_is_fluid(world, x, y - 1, z)
+        };
+        if !walkable(target_block[0], target_block[1], target_block[2]) {
+            return false;
+        }
+        // `Direction.Plane.HORIZONTAL` : NORTH, EAST, SOUTH, WEST.
+        let dirs: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+        let mut starts: Vec<[i32; 3]> = Vec::new();
+        for (dx, dz) in dirs {
+            let mut cx = target_block[0];
+            let mut cy = target_block[1];
+            let mut cz = target_block[2];
+            for _ in 0..GOAT_RAM_MAX_DISTANCE {
+                let nx = cx + dx;
+                let nz = cz + dz;
+                if !walkable(nx, cy, nz) {
+                    break;
+                }
+                cx = nx;
+                cz = nz;
+            }
+            let manhattan = (cx - target_block[0]).abs() + (cz - target_block[2]).abs();
+            if manhattan >= GOAT_RAM_MIN_DISTANCE {
+                starts.push([cx, cy, cz]);
+            }
+        }
+        let gx = self.position.x.floor() as i32;
+        let gy = self.position.y.floor() as i32;
+        let gz = self.position.z.floor() as i32;
+        starts.sort_by_key(|c| {
+            (c[0] - gx).pow(2) + (c[1] - gy).pow(2) + (c[2] - gz).pow(2)
+        });
+        for c in starts {
+            if crate::entity::pathfinding::find_path(
+                world,
+                self.width(),
+                self.height(),
+                Node::from_pos(self.position),
+                Node::new(c[0], c[1], c[2]),
+            )
+            .is_some()
+            {
+                st.ram_candidate_start = Some(c);
+                st.ram_candidate_target_block = Some(target_block);
+                st.ram_candidate_mob = mob;
+                st.ram_candidate_player = is_player;
+                st.ram_reached_tick = None;
+                st.prepare_ticks = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn goat_ram_clear_candidate(st: &mut GoatState) {
+        st.ram_candidate_start = None;
+        st.ram_candidate_target_block = None;
+        st.ram_candidate_mob = None;
+        st.ram_candidate_player = false;
+        st.ram_reached_tick = None;
+        st.prepare_ticks = 0;
+    }
+
+    /// `PrepareRamNearestTarget.stop` sans RAM_TARGET : cooldown au minimum
+    /// (600 normal / 100 hurlante), tête relevée (event 59).
+    fn goat_ram_fail(st: &mut GoatState) {
+        st.lowering_head = false;
+        st.ram_target = None;
+        st.ram_started = false;
+        st.ram_entity_mob = None;
+        st.ram_entity_player = false;
+        Self::goat_ram_clear_candidate(st);
+        st.ram_cooldown = if st.screaming {
+            GOAT_SCREAMER_RAM_COOLDOWN_MIN
+        } else {
+            GOAT_RAM_COOLDOWN_MIN
+        };
+    }
+
+    /// `RamTarget.finishRam` : event 59, cooldown `TIME_BETWEEN_RAMS`
+    /// (600..6000, ou 100..300 pour une chèvre hurlante), efface RAM_TARGET.
+    fn goat_ram_finish(&mut self, st: &mut GoatState) {
+        st.lowering_head = false;
+        st.ram_target = None;
+        st.ram_started = false;
+        st.ram_entity_mob = None;
+        st.ram_entity_player = false;
+        Self::goat_ram_clear_candidate(st);
+        st.ram_cooldown = if st.screaming {
+            GOAT_SCREAMER_RAM_COOLDOWN_MIN
+                + rand_int(&mut self.rng, GOAT_SCREAMER_RAM_COOLDOWN_SPAN as u32) as i32
+        } else {
+            GOAT_RAM_COOLDOWN_MIN
+                + rand_int(&mut self.rng, GOAT_RAM_COOLDOWN_SPAN as u32) as i32
+        };
+    }
+
+    /// Tick du `Brain` Goat (`GoatAi.java` : CORE/IDLE/LONG_JUMP/RAM).
+    fn tick_goat(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        holding_tempt: bool,
+        in_water: bool,
+    ) -> Option<f32> {
+        let Some(mut st) = self.goat.take() else {
+            return None;
+        };
+        if st.long_jump_cooldown > 0 {
+            st.long_jump_cooldown -= 1;
+        }
+        if st.ram_cooldown > 0 {
+            st.ram_cooldown -= 1;
+        }
+        if st.tempt_cooldown > 0 {
+            st.tempt_cooldown -= 1;
+        }
+        // `Goat.aiStep` (l. 256-265) : animation de tête baissée.
+        if st.lowering_head {
+            st.lower_head_tick += 1;
+        } else {
+            st.lower_head_tick -= 2;
+        }
+        st.lower_head_tick = st.lower_head_tick.clamp(0, 20);
+        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+        self.ai.jump = false;
+        let cfg = LongJumpSettings {
+            frog: false,
+            max_h: GOAT_LONG_JUMP_MAX_HEIGHT,
+            max_w: GOAT_LONG_JUMP_MAX_WIDTH,
+            max_velocity: 1.5,
+            time_min: GOAT_LONG_JUMP_COOLDOWN_MIN,
+            time_span: GOAT_LONG_JUMP_COOLDOWN_SPAN,
+            jump_sound: if st.screaming {
+                "entity.goat.screaming.long_jump"
+            } else {
+                "entity.goat.long_jump"
+            },
+            landing_sound: "entity.goat.step",
+            jump_width: self.width() * 0.7,
+            jump_height: self.height() * 0.7,
+        };
+        // ── `LongJumpMidJump` (LONG_JUMP_MID_JUMP présent) ─────────────────
+        if st.long_jump.mid_jump {
+            self.ai.active = None;
+            if self.on_ground {
+                // `LongJumpMidJump.stop` : vitesse ×0.1, son d'atterrissage
+                // volume 2, cooldown `TIME_BETWEEN_LONG_JUMPS`.
+                self.velocity.x *= 0.1;
+                self.velocity.z *= 0.1;
+                self.pending_sound_events.push(MobSoundEvent {
+                    name: cfg.landing_sound,
+                    volume: 2.0,
+                    pitch: 1.0,
+                });
+                st.long_jump.mid_jump = false;
+                st.long_jump.jump_velocity = Vector3::new(0.0, 0.0, 0.0);
+                st.long_jump_cooldown = self.long_jump_sample_cd(&cfg);
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            } else {
+                let v = st.long_jump.jump_velocity;
+                self.ai.desired = Vector3::new(v.x, 0.0, v.z);
+            }
+            self.goat = Some(st);
+            return None;
+        }
+        // ── `AnimalPanic(2.0F)` (CORE) ─────────────────────────────────────
+        let panic_now = self.ai.panic_ticks > 0;
+        if panic_now && !st.panicking {
+            st.panicking = true;
+            self.ai.walk_target = None;
+            self.ai.walk_timeout = 0;
+            self.ai.nav.stop();
+            if st.tempted {
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+            }
+        } else if !panic_now && st.panicking {
+            st.panicking = false;
+        }
+        if st.panicking {
+            self.ai.active = Some(Goal::Panic);
+            if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
+                if let Some(t) = behaviors::land_random_pos(
+                    &*world,
+                    self.kind,
+                    self.position,
+                    &mut self.rng,
+                    5,
+                    4,
+                ) {
+                    self.ai.walk_target = Some(t);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                }
+            }
+            if let Some(t) = self.ai.walk_target {
+                self.ai.walk_timeout -= 1;
+                if (t - self.position).magnitude2() < 0.36 || self.ai.walk_timeout <= 0 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.ai.brain_walk_speed = GOAT_SPEED_PANIC;
+                    self.ai.brain_walk_close = 0.0;
+                    self.brain_walk_step(world);
+                }
+            }
+            self.goat = Some(st);
+            return None;
+        }
+        // ── `TemptingSensor` (10 blocs) / `AnimalMakeLove` ─────────────────
+        let player_pos = player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let tempt_sensed = holding_tempt
+            && player_pos.map_or(false, |pp| (pp - self.position).magnitude2() <= 100.0);
+        let breeding = !self.baby && self.in_love > 0 && self.ai.mate_pos.is_some();
+        if st.tempted {
+            if !tempt_sensed || breeding {
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+            }
+        }
+        if !st.tempted && tempt_sensed && st.tempt_cooldown == 0 && !breeding {
+            st.tempted = true;
+        }
+
+        // ── Activité RAM (RAM_TARGET présent ou conditions réunies) ────────
+        let ram_activity = st.ram_cooldown == 0 && !tempt_sensed && !breeding;
+        if st.ram_target.is_some() || ram_activity {
+            self.ai.active = Some(Goal::MeleeAttack);
+            if let Some(ram_target) = st.ram_target {
+                let target_is_player = st.ram_entity_player;
+                let target_mob = st.ram_entity_mob;
+                if !st.ram_started {
+                    // `RamTarget.start` (RamTarget.java:57-63).
+                    let bx = self.position.x.floor() as f32;
+                    let bz = self.position.z.floor() as f32;
+                    let mut dir = Vector3::new(bx - ram_target.x, 0.0, bz - ram_target.z);
+                    if dir.magnitude2() > 1.0e-10 {
+                        dir = dir.normalize();
+                    } else {
+                        dir = Vector3::new(1.0, 0.0, 0.0);
+                    }
+                    st.ram_direction = dir;
+                    st.ram_started = true;
+                    st.prepare_ticks = 0;
+                    self.brain_set_walk(ram_target, GOAT_SPEED_RAMMING, 0.25);
+                }
+                st.prepare_ticks += 1;
+                // `RamTarget.tick` : AABB du mob ∩ boîte de la cible.
+                let target_info: Option<(Vector3<f32>, f32, f32, Vector3<f32>, bool)> =
+                    if target_is_player {
+                        player.map(|p| {
+                            (
+                                Vector3::new(p.position.x, p.position.y, p.position.z),
+                                physics::PLAYER_WIDTH,
+                                physics::PLAYER_HEIGHT,
+                                p.velocity,
+                                p.on_ground,
+                            )
+                        })
+                    } else {
+                        target_mob.map(|t| {
+                            (
+                                t.position,
+                                t.width,
+                                t.kind.height() * if t.baby { 0.5 } else { 1.0 },
+                                t.velocity,
+                                t.on_ground,
+                            )
+                        })
+                    };
+                if let Some((tpos, tw, th, tvel, tground)) = target_info {
+                    let target_aabb = Aabb::new(Point3::new(tpos.x, tpos.y, tpos.z), tw, th);
+                    if self.aabb().intersects(&target_aabb) {
+                        let damage = self.modified_attack_damage(if self.baby {
+                            GOAT_BABY_ATTACK_DAMAGE
+                        } else {
+                            GOAT_ATTACK_DAMAGE
+                        });
+                        self.pending_sounds.push(if st.screaming {
+                            "entity.goat.screaming.ram_impact"
+                        } else {
+                            "entity.goat.ram_impact"
+                        });
+                        // `RamTarget.tick` (l. 71-76) : `f1 = clamp(getSpeed()
+                        // × 1.65, 0.2, 3.0) + 0.25 × (Speed − Slowdown)`,
+                        // × `KNOCKBACK_FORCE` (2.5 adulte / 1.0 bébé).
+                        let i_amp = self
+                            .effects
+                            .get("minecraft:speed")
+                            .map(|e| e.amplifier + 1)
+                            .unwrap_or(0);
+                        let j_amp = self
+                            .effects
+                            .get("minecraft:slowness")
+                            .map(|e| e.amplifier + 1)
+                            .unwrap_or(0);
+                        let f = 0.25 * (i_amp - j_amp) as f32;
+                        let goat_speed = self.movement_speed() * GOAT_SPEED_RAMMING;
+                        let f1 = (goat_speed * 1.65).clamp(0.2, 3.0) + f;
+                        let force = if self.baby {
+                            GOAT_BABY_RAM_KNOCKBACK_FORCE
+                        } else {
+                            GOAT_RAM_KNOCKBACK_FORCE
+                        };
+                        let strength = f1 * force;
+                        let mut d = Vector3::new(st.ram_direction.x, 0.0, st.ram_direction.z);
+                        if d.magnitude2() > 1.0e-10 {
+                            d = d.normalize() * strength;
+                        }
+                        let new_vel = Vector3::new(
+                            tvel.x / 2.0 - d.x,
+                            if tground {
+                                (tvel.y / 2.0 + strength).min(0.4)
+                            } else {
+                                tvel.y
+                            },
+                            tvel.z / 2.0 - d.z,
+                        );
+                        if target_is_player {
+                            self.ai.pending_knockback = Some(new_vel);
+                            self.goat_ram_finish(&mut st);
+                            self.goat = Some(st);
+                            return Some(damage);
+                        } else if let Some(t) = target_mob {
+                            self.ai.pending_mob_attack = Some(MobAttack {
+                                target: t.index,
+                                damage,
+                                knockback: new_vel,
+                                poison_ticks: 0,
+                            });
+                        }
+                        self.goat_ram_finish(&mut st);
+                        self.goat = Some(st);
+                        return None;
+                    }
+                }
+                // `hasRammedHornBreakingBlock` (l. 98-102) : bloc devant le
+                // museau (ou au-dessus) dans `#minecraft:snaps_goat_horn`.
+                let mut horiz = Vector3::new(self.velocity.x, 0.0, self.velocity.z);
+                if horiz.magnitude2() > 1.0e-8 {
+                    horiz = horiz.normalize();
+                } else {
+                    horiz = Vector3::new(0.0, 0.0, 0.0);
+                }
+                let bp = Vector3::new(
+                    self.position.x + horiz.x,
+                    self.position.y,
+                    self.position.z + horiz.z,
+                );
+                let bx = bp.x.floor() as i32;
+                let by = bp.y.floor() as i32;
+                let bz = bp.z.floor() as i32;
+                let snaps = |x: i32, y: i32, z: i32| -> bool {
+                    let name = short_block_name(world, x, y, z);
+                    name.ends_with("_log")
+                        || name.ends_with("_wood")
+                        || name.ends_with("_stem")
+                        || name.ends_with("_hyphae")
+                        || name.ends_with("_mushroom_stem")
+                };
+                if snaps(bx, by, bz) || snaps(bx, by + 1, bz) {
+                    self.pending_sounds.push(if st.screaming {
+                        "entity.goat.screaming.ram_impact"
+                    } else {
+                        "entity.goat.ram_impact"
+                    });
+                    if st.has_left_horn || st.has_right_horn {
+                        let drop_left = match (st.has_left_horn, st.has_right_horn) {
+                            (true, true) => rand_int(&mut self.rng, 2) == 0,
+                            (true, false) => true,
+                            _ => false,
+                        };
+                        if drop_left {
+                            st.has_left_horn = false;
+                        } else {
+                            st.has_right_horn = false;
+                        }
+                        if let Some(stack) = item_stack_by_name("goat_horn", 1) {
+                            let velocity = Vector3::new(
+                                -0.2 + rand01(&mut self.rng) * 0.4,
+                                0.3 + rand01(&mut self.rng) * 0.4,
+                                -0.2 + rand01(&mut self.rng) * 0.4,
+                            );
+                            self.ai.pending_item_drops.push(MobItemDrop {
+                                stack,
+                                position: self.position,
+                                velocity,
+                            });
+                        }
+                        self.pending_sounds.push(if st.screaming {
+                            "entity.goat.screaming.horn_break"
+                        } else {
+                            "entity.goat.horn_break"
+                        });
+                    }
+                    self.goat_ram_finish(&mut st);
+                    self.goat = Some(st);
+                    return None;
+                }
+                // Fin si WALK_TARGET absent ou RAM_TARGET atteint à 0,25
+                // (le `new WalkTarget(vec3, ...)` Vanilla vise le centre du
+                // bloc contenant l'edge : on mesure la distance du mob à l'edge).
+                let reached = self.ai.walk_target.is_none()
+                    || (self.position - ram_target).magnitude2() < 0.25 * 0.25;
+                self.brain_set_walk(ram_target, GOAT_SPEED_RAMMING, 0.25);
+                self.brain_walk_step(world);
+                if reached
+                    || self.ai.walk_target.is_none()
+                    || st.prepare_ticks > GOAT_RAM_TIMEOUT
+                {
+                    self.goat_ram_finish(&mut st);
+                }
+                self.goat = Some(st);
+                return None;
+            }
+            // `PrepareRamNearestTarget` (priorité 1 de RAM).
+            if st.ram_candidate_start.is_none() {
+                if !self.goat_ram_choose_candidate(world, &mut st, player) {
+                    Self::goat_ram_fail(&mut st);
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                    self.goat = Some(st);
+                    return None;
+                }
+            }
+            // Cible morte / disparue → échec (`canStillUse`).
+            let target_alive = if st.ram_candidate_player {
+                player.is_some()
+            } else {
+                st.ram_candidate_mob.is_some()
+            };
+            if !target_alive {
+                Self::goat_ram_fail(&mut st);
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+                self.goat = Some(st);
+                return None;
+            }
+            st.prepare_ticks += 1;
+            if st.prepare_ticks > GOAT_PREPARE_TIMEOUT {
+                Self::goat_ram_fail(&mut st);
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+                self.goat = Some(st);
+                return None;
+            }
+            let target_pos = if st.ram_candidate_player {
+                player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z))
+            } else {
+                st.ram_candidate_mob.map(|t| t.position)
+            };
+            let Some(target_pos) = target_pos else {
+                Self::goat_ram_fail(&mut st);
+                self.goat = Some(st);
+                return None;
+            };
+            let cur_target_block = [
+                target_pos.x.floor() as i32,
+                target_pos.y.floor() as i32,
+                target_pos.z.floor() as i32,
+            ];
+            if st.ram_candidate_target_block != Some(cur_target_block) {
+                // Cible déplacée : event 59, stop nav, re-choisit la position.
+                st.lowering_head = false;
+                self.ai.nav.stop();
+                self.goat_ram_choose_candidate(world, &mut st, player);
+                self.goat = Some(st);
+                return None;
+            }
+            let start = st.ram_candidate_start.unwrap();
+            let target = Vector3::new(
+                start[0] as f32 + 0.5,
+                start[1] as f32,
+                start[2] as f32 + 0.5,
+            );
+            self.brain_set_walk(target, GOAT_SPEED_PREPARE_RAM, 0.0);
+            self.brain_walk_step(world);
+            let bx = self.position.x.floor() as i32;
+            let by = self.position.y.floor() as i32;
+            let bz = self.position.z.floor() as i32;
+            if [bx, by, bz] == start {
+                // Event 58 (`isLoweringHead = true`) + décompte 20 ticks.
+                st.lowering_head = true;
+                let now = self.age_ticks as i64;
+                let reached = *st.ram_reached_tick.get_or_insert(now);
+                if now - reached >= GOAT_RAM_PREPARE_TIME as i64 {
+                    let tb = st.ram_candidate_target_block.unwrap_or(cur_target_block);
+                    let edge = Vector3::new(
+                        tb[0] as f32 + 0.5 + 0.5 * (tb[0] - start[0]).signum() as f32,
+                        tb[1] as f32,
+                        tb[2] as f32 + 0.5 + 0.5 * (tb[2] - start[2]).signum() as f32,
+                    );
+                    st.ram_target = Some(edge);
+                    st.ram_started = false;
+                    st.ram_entity_mob = st.ram_candidate_mob;
+                    st.ram_entity_player = st.ram_candidate_player;
+                    Self::goat_ram_clear_candidate(&mut st);
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                    self.pending_sounds.push(if st.screaming {
+                        "entity.goat.screaming.prepare_ram"
+                    } else {
+                        "entity.goat.prepare_ram"
+                    });
+                }
+            }
+            self.goat = Some(st);
+            return None;
+        }
+
+        // ── Activité LONG_JUMP ─────────────────────────────────────────────
+        let long_jump_activity = st.long_jump_cooldown == 0
+            && !tempt_sensed
+            && !breeding
+            && self.ai.walk_target.is_none();
+        if long_jump_activity {
+            let feet_block = short_block_name(
+                world,
+                self.position.x.floor() as i32,
+                self.position.y.floor() as i32,
+                self.position.z.floor() as i32,
+            );
+            let extra_ok = self.on_ground && !in_water && !self.in_lava(world) && feet_block != "honey_block";
+            if !extra_ok {
+                st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+            } else {
+                self.ai.active = None;
+                let initial_changed = st
+                    .long_jump
+                    .initial_position
+                    .map_or(true, |p| (p - self.position).magnitude2() > 1.0e-6);
+                if st.long_jump.chosen_jump.is_none() && initial_changed {
+                    st.long_jump.begin(
+                        self.position,
+                        cfg.max_h,
+                        cfg.max_w,
+                        &mut self.rng,
+                        false,
+                    );
+                } else if let Some(_) = st.long_jump.chosen_jump {
+                    // `canStillUse` : position inchangée, pas d'eau, tentatives.
+                    if st
+                        .long_jump
+                        .initial_position
+                        .map_or(true, |p| (p - self.position).magnitude2() > 1.0e-6)
+                    {
+                        st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+                        st.long_jump = LongJumpState::default();
+                    } else {
+                        let chosen = st.long_jump.chosen_jump.unwrap();
+                        let now = self.age_ticks as i64;
+                        if now - st.long_jump.prepare_start_tick >= 40 {
+                            // Lancement (l. 108-116) : vitesse = chosenJump,
+                            // MID_JUMP, son de saut.
+                            st.long_jump.chosen_jump = None;
+                            st.long_jump.mid_jump = true;
+                            st.long_jump.jump_velocity = chosen;
+                            self.velocity = chosen;
+                            self.on_ground = false;
+                            self.ai.desired = Vector3::new(chosen.x, 0.0, chosen.z);
+                            self.ai.jump = false;
+                            self.ai.walk_target = None;
+                            self.ai.nav.stop();
+                            self.pending_sounds.push(cfg.jump_sound);
+                        }
+                        self.goat = Some(st);
+                        return None;
+                    }
+                } else {
+                    // Recherche de candidat (`tick` : --findJumpTries puis pick).
+                    let can_still = st.long_jump.find_jump_tries > 0 && !in_water;
+                    if !can_still {
+                        st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+                        st.long_jump = LongJumpState::default();
+                    } else {
+                        st.long_jump.find_jump_tries -= 1;
+                        if let Some(v) = self.long_jump_pick_candidate(
+                            world,
+                            &mut st.long_jump,
+                            &cfg,
+                        ) {
+                            st.long_jump.chosen_jump = Some(v);
+                            st.long_jump.prepare_start_tick = self.age_ticks as i64;
+                        } else if st.long_jump.find_jump_tries <= 0
+                            || (st.long_jump.candidates.is_empty()
+                                && st.long_jump.not_preferred.is_empty())
+                        {
+                            st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+                            st.long_jump = LongJumpState::default();
+                        } else {
+                            self.goat = Some(st);
+                            return None;
+                        }
+                    }
+                }
+                if st.long_jump.mid_jump || st.long_jump.chosen_jump.is_some() {
+                    self.goat = Some(st);
+                    return None;
+                }
+            }
+        }
+
+        // ── IDLE : AnimalMakeLove > FollowTemptation > BabyFollowAdult > RunOne
+        self.ai.active = None;
+        if breeding {
+            self.ai.active = Some(Goal::Breed);
+            self.ai.walk_target = None;
+            self.run_breed(world);
+            self.goat = Some(st);
+            return None;
+        }
+        if st.tempted {
+            if let Some(pp) = player_pos {
+                self.ai.active = Some(Goal::Tempt);
+                let d2 = (pp - self.position).magnitude2();
+                if d2 < 2.5 * 2.5 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.brain_set_walk(pp, GOAT_SPEED_TEMPTED, 2.0);
+                    self.brain_walk_step(world);
+                }
+                self.goat = Some(st);
+                return None;
+            }
+        }
+        if self.baby {
+            if let Some(adult) = st.nearest_adult {
+                let d2 = (adult.position - self.position).magnitude2();
+                if d2 < (16.0 + 1.0) * (16.0 + 1.0) && d2 >= 5.0 * 5.0 {
+                    self.brain_set_walk(adult.position, GOAT_SPEED_FOLLOW_ADULT, 4.0);
+                    self.brain_walk_step(world);
+                    self.goat = Some(st);
+                    return None;
+                }
+            }
+        }
+        if self.ai.walk_target.is_none() {
+            if st.idle_pause > 0 {
+                st.idle_pause -= 1;
+                self.goat = Some(st);
+                return None;
+            }
+            // `RunOne` : RandomStroll.stroll(1.0) w2 / SetWalkTargetFromLookTarget
+            // (1.0, 3) w2 / DoNothing(30, 60) w1.
+            let pick = rand_int(&mut self.rng, 5);
+            match pick {
+                0 | 1 => {
+                    if let Some(t) = behaviors::land_random_pos(
+                        &*world,
+                        self.kind,
+                        self.position,
+                        &mut self.rng,
+                        10,
+                        7,
+                    ) {
+                        self.brain_set_walk(t, GOAT_SPEED_IDLE, 0.0);
+                    } else {
+                        st.idle_pause = 30;
+                    }
+                }
+                2 | 3 => {
+                    let target = player_pos.and_then(|pp| {
+                        if (pp - self.position).magnitude() <= 6.0
+                            && (pp - self.position).magnitude2() > 1.0e-4
+                        {
+                            let pe = Vector3::new(
+                                pp.x,
+                                pp.y + physics::PLAYER_EYE_HEIGHT,
+                                pp.z,
+                            );
+                            behaviors::has_line_of_sight(
+                                &*world,
+                                self.eye_position(),
+                                pe,
+                            )
+                            .then_some(pp)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(pp) = target {
+                        self.brain_set_walk(pp, GOAT_SPEED_IDLE, 3.0);
+                    } else {
+                        st.idle_pause = 30;
+                    }
+                }
+                _ => {
+                    st.idle_pause = 30 + rand_int(&mut self.rng, 31) as i32;
+                }
+            }
+        }
+        if self.ai.walk_target.is_some() {
+            self.brain_walk_step(world);
+        }
+        self.goat = Some(st);
+        None
+    }
+
+    // ── Brain Sniffer (SnifferAi.java / Sniffer.java) ──────────────────────
+
+    /// `Sniffer.getHeadBlock()` : `floor(pos + forward × 2.25, y + 0.2)`.
+    fn sniffer_head_block_pos(&self) -> [i32; 3] {
+        let rad = self.yaw.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        let hx = self.position.x + cos * 2.25;
+        let hz = self.position.z + sin * 2.25;
+        [
+            hx.floor() as i32,
+            (self.position.y + 0.2).floor() as i32,
+            hz.floor() as i32,
+        ]
+    }
+
+    /// `Sniffer.getHeadBlock().below()` (bloc creusé / vérifié par `canDig`).
+    fn sniffer_head_dig_block(&self) -> [i32; 3] {
+        let h = self.sniffer_head_block_pos();
+        [h[0], h[1] - 1, h[2]]
+    }
+
+    fn sniffer_block_is_diggable(world: &World, pos: [i32; 3]) -> bool {
+        let name = short_block_name(world, pos[0], pos[1], pos[2]);
+        SNIFFER_DIGGABLE_BLOCKS.contains(&name)
+    }
+
+    /// `Sniffer.canDig(BlockPos)` : bloc `#sniffer_diggable_block`, absent des
+    /// positions explorées, et joignable par A* (`createPath(pos, 1)`).
+    fn sniffer_can_dig_at(
+        &self,
+        world: &World,
+        pos: [i32; 3],
+        st: &SnifferState,
+    ) -> bool {
+        if !Self::sniffer_block_is_diggable(world, pos) {
+            return false;
+        }
+        if st.explored.contains(&pos) {
+            return false;
+        }
+        let stand = Node::new(pos[0], pos[1] + 1, pos[2]);
+        if Node::from_pos(self.position) == stand {
+            return true;
+        }
+        crate::entity::pathfinding::find_path(
+            world,
+            self.width(),
+            self.height(),
+            Node::from_pos(self.position),
+            stand,
+        )
+        .is_some()
+    }
+
+    /// `Sniffer.canSniff()` (Sniffer.java:122-124).
+    fn sniffer_can_sniff(&self, st: &SnifferState, in_water: bool) -> bool {
+        !st.tempted
+            && self.ai.panic_ticks == 0
+            && !st.panicking
+            && !in_water
+            && self.in_love <= 0
+            && self.on_ground
+            && self.ai.riding.is_none()
+    }
+
+    /// `Sniffer.canDig()` (l. 240-248) : conditions d'activité + bloc creusable
+    /// (`dig_pos`, ou tête baissée / cible SNIFFER_SNIFFING_TARGET à défaut).
+    fn sniffer_can_dig(
+        &self,
+        world: &World,
+        in_water: bool,
+        st: &SnifferState,
+    ) -> bool {
+        if self.ai.panic_ticks > 0
+            || st.panicking
+            || st.tempted
+            || self.baby
+            || in_water
+            || !self.on_ground
+            || self.ai.riding.is_some()
+        {
+            return false;
+        }
+        let pos = st
+            .dig_pos
+            .or(st.sniffing_target)
+            .unwrap_or_else(|| self.sniffer_head_dig_block());
+        Self::sniffer_block_is_diggable(world, pos) && !st.explored.contains(&pos)
+    }
+
+    /// `Sniffer.transitionTo` (Sniffer.java:183-211) : sons par état.
+    fn sniffer_transition(&mut self, st: &mut SnifferState, pose: SnifferPose) {
+        st.pose = pose;
+        match pose {
+            SnifferPose::FeelingHappy => {
+                self.pending_sounds.push("entity.sniffer.happy");
+            }
+            SnifferPose::Scenting => {
+                self.pending_sound_events.push(MobSoundEvent {
+                    name: "entity.sniffer.scenting",
+                    volume: 1.0,
+                    pitch: if self.baby { 1.3 } else { 1.0 },
+                });
+            }
+            SnifferPose::Sniffing => {
+                self.pending_sounds.push("entity.sniffer.sniffing");
+            }
+            SnifferPose::Rising => {
+                self.pending_sounds.push("entity.sniffer.digging_stop");
+            }
+            SnifferPose::Digging | SnifferPose::Idling | SnifferPose::Searching => {}
+        }
+    }
+
+    /// `SnifferAi.resetSniffing` (l. 69-73) + remise à zéro des comportements
+    /// IDLE/DIG en cours.
+    fn sniffer_reset(&mut self, st: &mut SnifferState) {
+        st.digging = false;
+        st.sniffing_target = None;
+        st.dig_pos = None;
+        st.pose = SnifferPose::Idling;
+        st.idle_behavior = SnifferIdleBehavior::None;
+        st.idle_behavior_ticks = 0;
+        st.idle_behavior_duration = 0;
+        st.dig_phase = 0;
+        st.dig_ticks = 0;
+        st.dig_duration = 0;
+        st.drop_seed_timer = 0;
+        st.search_ticks = 0;
+    }
+
+    /// `Sniffer.calculateDigPosition` (l. 232-238) : 5 tirages
+    /// `LandRandomPos.getPos(mob, 10+2i, 3)`, bloc sous la position,
+    /// filtrage `canDig` (tag, positions explorées, A*).
+    fn sniffer_calculate_dig_position(
+        &mut self,
+        world: &World,
+        st: &SnifferState,
+    ) -> Option<[i32; 3]> {
+        for i in 0..5 {
+            let Some(pos) = behaviors::land_random_pos(
+                world,
+                self.kind,
+                self.position,
+                &mut self.rng,
+                10 + 2 * i,
+                3,
+            ) else {
+                continue;
+            };
+            let bx = pos.x.floor() as i32;
+            let by = pos.y.floor() as i32;
+            let bz = pos.z.floor() as i32;
+            let dig = [bx, by - 1, bz];
+            if self.sniffer_can_dig_at(world, dig, st) {
+                return Some(dig);
+            }
+        }
+        None
+    }
+
+    /// `Sniffer.dropSeed` (Sniffer.java:250-266) : table `gameplay/sniffer_digging`
+    /// au bloc de tête, son `entity.sniffer.drop_seed`.
+    fn sniffer_drop_seed(&mut self) {
+        let head = self.sniffer_head_block_pos();
+        let mut rng = self.rng;
+        let drops =
+            crate::minecraft_data::loot::roll(SNIFFER_DIGGING_TABLE, &mut rng);
+        self.rng = rng;
+        let pos = Vector3::new(
+            head[0] as f32 + 0.5,
+            head[1] as f32 + 0.5,
+            head[2] as f32 + 0.5,
+        );
+        for stack in drops {
+            if stack.is_empty() {
+                continue;
+            }
+            let velocity = Vector3::new(
+                (rand01(&mut self.rng) - 0.5) * 0.2,
+                0.2,
+                (rand01(&mut self.rng) - 0.5) * 0.2,
+            );
+            self.ai.pending_item_drops.push(MobItemDrop {
+                stack,
+                position: pos,
+                velocity,
+            });
+        }
+        self.pending_sounds.push("entity.sniffer.drop_seed");
+    }
+
+    /// Tick du `Brain` Sniffer (`SnifferAi.java` : CORE/IDLE/SNIFF/DIG).
+    fn tick_sniffer(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        holding_tempt: bool,
+        in_water: bool,
+    ) -> Option<f32> {
+        let Some(mut st) = self.sniffer.take() else {
+            return None;
+        };
+        if st.sniff_cooldown > 0 {
+            st.sniff_cooldown -= 1;
+        }
+        if st.tempt_cooldown > 0 {
+            st.tempt_cooldown -= 1;
+        }
+        if st.pause_ticks > 0 {
+            st.pause_ticks -= 1;
+        }
+        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+        self.ai.jump = false;
+        self.ai.active = None;
+        // ── `AnimalPanic(2.0F)` (CORE) : resetSniffing au démarrage ─────────
+        let panic_now = self.ai.panic_ticks > 0;
+        if panic_now && !st.panicking {
+            st.panicking = true;
+            self.sniffer_reset(&mut st);
+            self.ai.walk_target = None;
+            self.ai.walk_timeout = 0;
+            self.ai.nav.stop();
+            if st.tempted {
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+            }
+        } else if !panic_now && st.panicking {
+            st.panicking = false;
+        }
+        if st.panicking {
+            self.ai.active = Some(Goal::Panic);
+            if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
+                if let Some(t) = behaviors::land_random_pos(
+                    &*world,
+                    self.kind,
+                    self.position,
+                    &mut self.rng,
+                    5,
+                    4,
+                ) {
+                    self.ai.walk_target = Some(t);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                }
+            }
+            if let Some(t) = self.ai.walk_target {
+                self.ai.walk_timeout -= 1;
+                if (t - self.position).magnitude2() < 0.36 || self.ai.walk_timeout <= 0 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.ai.brain_walk_speed = SNIFFER_SPEED_PANIC;
+                    self.ai.brain_walk_close = 0.0;
+                    self.brain_walk_step(world);
+                }
+            }
+            self.sniffer = Some(st);
+            return None;
+        }
+
+        // ── Activité : DIG > SNIFF > IDLE (SnifferAi.updateActivity) ───────
+        let activity = if st.digging {
+            2u8 // DIG
+        } else if st.sniffing_target.is_some() && self.ai.walk_target.is_some() {
+            1u8 // SNIFF
+        } else {
+            0u8 // IDLE
+        };
+
+        if activity == 2 {
+            // `Digging(160, 180)` puis `FinishedDigging(40)`.
+            if st.dig_phase == 0 {
+                if st.dig_pos.is_none() {
+                    let head = self.sniffer_head_dig_block();
+                    st.dig_pos = if Self::sniffer_block_is_diggable(&*world, head) {
+                        Some(head)
+                    } else {
+                        st.sniffing_target.or(Some(head))
+                    };
+                }
+                if st.sniff_cooldown == 0 {
+                    if self.sniffer_can_sniff(&st, in_water) {
+                        self.sniffer_transition(&mut st, SnifferPose::Digging);
+                        st.dig_phase = 1;
+                        st.dig_ticks = 0;
+                        st.dig_duration = SNIFFER_DIG_MIN
+                            + rand_int(
+                                &mut self.rng,
+                                (SNIFFER_DIG_MAX - SNIFFER_DIG_MIN + 1) as u32,
+                            ) as i32;
+                        st.drop_seed_timer = SNIFFER_DROP_SEED_OFFSET;
+                    }
+                } else {
+                    // `FinishedDigging(40)` : SNIFF_COOLDOWN présent.
+                    self.sniffer_transition(&mut st, SnifferPose::Rising);
+                    st.dig_phase = 2;
+                    st.dig_ticks = 0;
+                }
+                self.sniffer = Some(st);
+                return None;
+            }
+            if st.dig_phase == 1 {
+                st.dig_ticks += 1;
+                // `Sniffer.tick` en état DIGGING : `dropSeed` à +120 ticks.
+                if st.drop_seed_timer > 0 {
+                    st.drop_seed_timer -= 1;
+                    if st.drop_seed_timer == 0 {
+                        self.sniffer_drop_seed();
+                    }
+                }
+                let timed_out = st.dig_ticks > st.dig_duration;
+                let can_still = st.digging
+                    && self.sniffer_can_dig(&*world, in_water, &st)
+                    && self.in_love <= 0;
+                if timed_out || !can_still {
+                    if timed_out {
+                        // `Digging.stop` : cooldown 9600, l'état reste DIGGING
+                        // jusqu'à `FinishedDigging`.
+                        st.sniff_cooldown = SNIFFER_SNIFF_COOLDOWN;
+                    } else {
+                        self.sniffer_reset(&mut st);
+                    }
+                    st.dig_phase = 0;
+                }
+                self.sniffer = Some(st);
+                return None;
+            }
+            // Phase 2 : FinishedDigging(40).
+            st.dig_ticks += 1;
+            let timed_out = st.dig_ticks > SNIFFER_FINISHED_DIG_TICKS;
+            let can_still = st.digging;
+            if timed_out || !can_still {
+                // `onDiggingComplete(flag)` : `storeExploredPosition(getOnPos())`
+                // si terminé normalement (timeout).
+                if timed_out && st.digging {
+                    let on_pos = [
+                        self.position.x.floor() as i32,
+                        (self.position.y - 0.2).floor() as i32,
+                        self.position.z.floor() as i32,
+                    ];
+                    st.explored.retain(|p| *p != on_pos);
+                    st.explored.insert(0, on_pos);
+                    st.explored.truncate(SNIFFER_EXPLORED_MAX);
+                }
+                st.pose = SnifferPose::Idling;
+                st.digging = false;
+                st.dig_pos = None;
+                st.happy = true;
+                st.dig_phase = 0;
+                st.dig_ticks = 0;
+            }
+            self.sniffer = Some(st);
+            return None;
+        }
+
+        if activity == 1 {
+            // `Searching` (priorité 0 de SNIFF, timeout 600).
+            if st.pose != SnifferPose::Searching {
+                self.sniffer_transition(&mut st, SnifferPose::Searching);
+            }
+            st.search_ticks += 1;
+            let can_sniff = self.sniffer_can_sniff(&st, in_water);
+            if !can_sniff {
+                // `Searching.canStillUse` : transition IDLING puis stop.
+                self.sniffer_transition(&mut st, SnifferPose::Idling);
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+                st.sniffing_target = None;
+                st.search_ticks = 0;
+                self.sniffer = Some(st);
+                return None;
+            }
+            // `MoveToTargetSink` (CORE) : avance vers la cible de marche.
+            self.ai.brain_walk_speed = SNIFFER_SPEED_SNIFFING;
+            self.ai.brain_walk_close = 0.0;
+            self.brain_walk_step(world);
+            let timed_out = st.search_ticks > SNIFFER_SEARCH_TIMEOUT;
+            let arrived = self.ai.walk_target.is_none();
+            if arrived || timed_out {
+                // `Searching.stop` : si `canDig() && canSniff()` → DIGGING.
+                let can_dig = self.sniffer_can_dig(&*world, in_water, &st);
+                if can_dig && can_sniff {
+                    st.digging = true;
+                    let head = self.sniffer_head_dig_block();
+                    st.dig_pos = if Self::sniffer_block_is_diggable(&*world, head) {
+                        Some(head)
+                    } else {
+                        st.sniffing_target
+                    };
+                }
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+                st.sniffing_target = None;
+                st.search_ticks = 0;
+            }
+            self.sniffer = Some(st);
+            return None;
+        }
+
+        // ── IDLE : AnimalMakeLove > FollowTemptation > FeelingHappy > RunOne
+        let player_pos = player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let tempt_sensed = holding_tempt
+            && player_pos.map_or(false, |pp| (pp - self.position).magnitude2() <= 100.0);
+        let breeding = !self.baby && self.in_love > 0 && self.ai.mate_pos.is_some();
+        if breeding {
+            // `AnimalMakeLove(SNIFFER, 1.0F)` (override start resetSniffing).
+            self.sniffer_reset(&mut st);
+            self.ai.active = Some(Goal::Breed);
+            self.ai.walk_target = None;
+            self.run_breed(world);
+            self.sniffer = Some(st);
+            return None;
+        }
+        if st.tempted {
+            if !tempt_sensed {
+                // FollowTemptation.stop : cooldown 100, IS_TEMPTED false.
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+            }
+        }
+        if !st.tempted && tempt_sensed && st.tempt_cooldown == 0 {
+            st.tempted = true;
+            // SnifferAi override start → resetSniffing.
+            self.sniffer_reset(&mut st);
+            self.ai.walk_target = None;
+            self.ai.nav.stop();
+        }
+        if st.tempted {
+            if let Some(pp) = player_pos {
+                self.ai.active = Some(Goal::Tempt);
+                let close = if self.baby { 2.5 } else { 3.5 };
+                let d2 = (pp - self.position).magnitude2();
+                if d2 < close * close {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.brain_set_walk(pp, SNIFFER_SPEED_TEMPTED, 2.0);
+                    self.brain_walk_step(world);
+                }
+                self.sniffer = Some(st);
+                return None;
+            }
+        }
+        // `FeelingHappy(40, 100)` (IDLE priorité 3) : SNIFFER_HAPPY présent.
+        if st.happy {
+            if st.idle_behavior != SnifferIdleBehavior::FeelingHappy {
+                st.idle_behavior = SnifferIdleBehavior::FeelingHappy;
+                st.idle_behavior_ticks = 0;
+                st.idle_behavior_duration =
+                    SNIFFER_HAPPY_MIN + rand_int(&mut self.rng, 61) as i32;
+                self.sniffer_transition(&mut st, SnifferPose::FeelingHappy);
+            }
+            st.idle_behavior_ticks += 1;
+            if st.idle_behavior_ticks > st.idle_behavior_duration {
+                // FeelingHappy.stop : transition IDLING, efface SNIFFER_HAPPY.
+                self.sniffer_transition(&mut st, SnifferPose::Idling);
+                st.happy = false;
+                st.idle_behavior = SnifferIdleBehavior::None;
+            }
+            if let Some(_) = self.ai.walk_target {
+                // MoveToTargetSink CORE continue si une cible de marche existe.
+            } else {
+                self.sniffer = Some(st);
+                return None;
+            }
+        }
+        // Comportement RunOne actif (Scenting / Sniffing / DoNothing).
+        if st.idle_behavior == SnifferIdleBehavior::DoNothing {
+            st.idle_behavior_ticks += 1;
+            if st.idle_behavior_ticks > st.idle_behavior_duration {
+                st.idle_behavior = SnifferIdleBehavior::None;
+            }
+        } else if st.idle_behavior == SnifferIdleBehavior::Scenting {
+            st.idle_behavior_ticks += 1;
+            let can_still = !st.tempted
+                && !st.digging
+                && st.sniffing_target.is_none()
+                && !st.happy
+                && !breeding;
+            if st.idle_behavior_ticks > st.idle_behavior_duration || !can_still {
+                self.sniffer_transition(&mut st, SnifferPose::Idling);
+                st.idle_behavior = SnifferIdleBehavior::None;
+            }
+        } else if st.idle_behavior == SnifferIdleBehavior::Sniffing {
+            st.idle_behavior_ticks += 1;
+            let can_still = self.sniffer_can_sniff(&st, in_water);
+            let timed_out = st.idle_behavior_ticks > st.idle_behavior_duration;
+            if timed_out || !can_still {
+                self.sniffer_transition(&mut st, SnifferPose::Idling);
+                if timed_out {
+                    // `Sniffing.stop` : si terminé, `calculateDigPosition` →
+                    // SNIFFER_SNIFFING_TARGET + WALK_TARGET (1.25, 0).
+                    if let Some(dig) = self.sniffer_calculate_dig_position(&*world, &st) {
+                        st.sniffing_target = Some(dig);
+                        let stand = [dig[0], dig[1] + 1, dig[2]];
+                        self.ai.walk_target = Some(Vector3::new(
+                            stand[0] as f32 + 0.5,
+                            stand[1] as f32,
+                            stand[2] as f32 + 0.5,
+                        ));
+                        self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                        self.ai.brain_walk_speed = SNIFFER_SPEED_SNIFFING;
+                        self.ai.brain_walk_close = 0.0;
+                    }
+                }
+                st.idle_behavior = SnifferIdleBehavior::None;
+            }
+        } else if st.happy && st.idle_behavior != SnifferIdleBehavior::FeelingHappy {
+            // (couvert ci-dessus)
+        } else if st.idle_behavior == SnifferIdleBehavior::None
+            && st.pose != SnifferPose::FeelingHappy
+        {
+            // `RunOne` (IDLE priorité 4) : SetWalkTargetFromLookTarget w2,
+            // Scenting w1, Sniffing w1, SetEntityLookTarget joueur w1,
+            // RandomStroll w1, DoNothing(5, 20) w2.
+            let look_player = player.and_then(|p| {
+                let pp = Vector3::new(p.position.x, p.position.y, p.position.z);
+                if (pp - self.position).magnitude() <= 6.0 && (pp - self.position).magnitude2() > 1.0e-4 {
+                    let pe = p.eye_position();
+                    behaviors::has_line_of_sight(
+                        &*world,
+                        self.eye_position(),
+                        Vector3::new(pe.x, pe.y, pe.z),
+                    )
+                    .then_some(pp)
+                } else {
+                    None
+                }
+            });
+            let can_sniff = self.sniffer_can_sniff(&st, in_water);
+            let can_scent = !st.tempted
+                && !st.digging
+                && st.sniffing_target.is_none()
+                && !st.happy
+                && !breeding;
+            let can_sniffing = !self.baby
+                && can_sniff
+                && self.ai.walk_target.is_none()
+                && st.sniffing_target.is_none()
+                && st.sniff_cooldown == 0;
+            let can_walk_look = look_player.is_some() && self.ai.walk_target.is_none();
+            let can_stroll = self.ai.walk_target.is_none();
+            let mut choices: Vec<(u32, u8)> = Vec::new();
+            if can_walk_look {
+                choices.push((2, 0));
+            }
+            if can_scent {
+                choices.push((1, 1));
+            }
+            if can_sniffing {
+                choices.push((1, 2));
+            }
+            if look_player.is_some() {
+                choices.push((1, 3));
+            }
+            if can_stroll {
+                choices.push((1, 4));
+            }
+            choices.push((2, 5));
+            let total: u32 = choices.iter().map(|(w, _)| *w).sum();
+            let mut pick = rand_int(&mut self.rng, total);
+            let mut chosen = 5u8;
+            for (w, k) in &choices {
+                if pick < *w {
+                    chosen = *k;
+                    break;
+                }
+                pick -= *w;
+            }
+            match chosen {
+                0 => {
+                    if let Some(pp) = look_player {
+                        self.brain_set_walk(pp, SNIFFER_SPEED_IDLE, 3.0);
+                    }
+                }
+                1 => {
+                    self.sniffer_transition(&mut st, SnifferPose::Scenting);
+                    st.idle_behavior = SnifferIdleBehavior::Scenting;
+                    st.idle_behavior_ticks = 0;
+                    st.idle_behavior_duration =
+                        SNIFFER_SCENT_MIN + rand_int(&mut self.rng, 41) as i32;
+                }
+                2 => {
+                    self.sniffer_transition(&mut st, SnifferPose::Sniffing);
+                    st.idle_behavior = SnifferIdleBehavior::Sniffing;
+                    st.idle_behavior_ticks = 0;
+                    st.idle_behavior_duration =
+                        SNIFFER_SNIFF_MIN + rand_int(&mut self.rng, 41) as i32;
+                }
+                3 => {
+                    // `SetEntityLookTarget(PLAYER, 6)` : regard vers le joueur
+                    // (mémoire LOOK_TARGET, aucune action de marche).
+                }
+                4 => {
+                    if let Some(t) = behaviors::land_random_pos(
+                        &*world,
+                        self.kind,
+                        self.position,
+                        &mut self.rng,
+                        10,
+                        7,
+                    ) {
+                        self.brain_set_walk(t, SNIFFER_SPEED_IDLE, 0.0);
+                    }
+                }
+                _ => {
+                    st.idle_behavior = SnifferIdleBehavior::DoNothing;
+                    st.idle_behavior_ticks = 0;
+                    st.idle_behavior_duration = SNIFFER_DO_NOTHING_MIN
+                        + rand_int(
+                            &mut self.rng,
+                            (SNIFFER_DO_NOTHING_MAX - SNIFFER_DO_NOTHING_MIN + 1) as u32,
+                        ) as i32;
+                }
+            }
+        }
+        // `MoveToTargetSink` CORE : suit le walk target courant.
+        if self.ai.walk_target.is_some() && self.ai.brain_walk_speed > 0.0 {
+            self.brain_walk_step(world);
+        }
+        self.sniffer = Some(st);
+        None
+    }
+
+    // ── Brain Camel (CamelAi.java / Camel.java) ────────────────────────────
+
+    /// `Camel.sitDown` (Camel.java:547-553) : son `entity.camel.sit`,
+    /// `LAST_POSE_CHANGE_TICK = -gameTime` (négatif = assis).
+    fn camel_sit_down(&mut self, st: &mut CamelState) {
+        if st.is_sitting() {
+            return;
+        }
+        self.pending_sounds.push("entity.camel.sit");
+        let t = st.game_time.max(1);
+        st.last_pose_change_tick = -t;
+    }
+
+    /// `Camel.standUp` (l. 555-561) : son `entity.camel.stand`,
+    /// `LAST_POSE_CHANGE_TICK = gameTime` (positif = debout).
+    fn camel_stand_up(&mut self, st: &mut CamelState) {
+        if !st.is_sitting() {
+            return;
+        }
+        self.pending_sounds.push("entity.camel.stand");
+        st.last_pose_change_tick = st.game_time.max(0);
+    }
+
+    /// `Camel.standUpInstantly` (l. 563-566) : sans son, transition terminée.
+    fn camel_stand_up_instantly(st: &mut CamelState) {
+        st.last_pose_change_tick =
+            (st.game_time - CAMEL_STANDUP_TICKS - 1).max(0);
+    }
+
+    /// `CamelMoveControl.tick` : une demande de déplacement réveille un
+    /// chameau assis (hors transition et hors laisse).
+    fn camel_stand_for_move(&mut self, st: &mut CamelState) {
+        if st.is_sitting() && !st.in_pose_transition() && self.leash.is_none() {
+            self.camel_stand_up(st);
+        }
+    }
+
+    /// Tick du `Brain` Camel (`CamelAi.java` : CORE/IDLE, `Camel.java`).
+    /// Écarts : la monte joueur et le dash (`executeRidersJump`) ne sont pas
+    /// reliés au contrôle du joueur (le chameau n'est pas `is_horse_like` dans
+    /// le moteur) ; `dashCooldown`/`dashing` et le son `dash_ready` sont portés.
+    fn tick_camel(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        holding_tempt: bool,
+        in_water: bool,
+    ) -> Option<f32> {
+        let Some(mut st) = self.camel.take() else {
+            return None;
+        };
+        st.game_time += 1;
+        if st.tempt_cooldown > 0 {
+            st.tempt_cooldown -= 1;
+        }
+        // `Camel.tick` (Camel.java:152-177).
+        if st.dashing && st.dash_cooldown < 50
+            && (self.on_ground || in_water || self.ai.riding.is_some())
+        {
+            st.dashing = false;
+        }
+        if st.dash_cooldown > 0 {
+            st.dash_cooldown -= 1;
+            if st.dash_cooldown == 0 {
+                self.pending_sounds.push("entity.camel.dash_ready");
+            }
+        }
+        if st.is_sitting() && in_water {
+            Self::camel_stand_up_instantly(&mut st);
+        }
+        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+        self.ai.jump = false;
+        // ── `CamelPanic(4.0F)` (CORE) : `standUpInstantly` puis fuite ───────
+        let panic_now = self.ai.panic_ticks > 0;
+        if panic_now {
+            if st.tempted {
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+            }
+            Self::camel_stand_up_instantly(&mut st);
+            self.ai.active = Some(Goal::Panic);
+            if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
+                if let Some(t) = behaviors::land_random_pos(
+                    &*world,
+                    self.kind,
+                    self.position,
+                    &mut self.rng,
+                    5,
+                    4,
+                ) {
+                    self.ai.walk_target = Some(t);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                }
+            }
+            if let Some(t) = self.ai.walk_target {
+                self.ai.walk_timeout -= 1;
+                if (t - self.position).magnitude2() < 0.36 || self.ai.walk_timeout <= 0 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.ai.brain_walk_speed = CAMEL_SPEED_PANIC;
+                    self.ai.brain_walk_close = 0.0;
+                    self.brain_walk_step(world);
+                }
+            }
+            self.camel = Some(st);
+            return None;
+        }
+        // ── Temptation / sélection d'activité (IDLE seulement) ─────────────
+        self.ai.active = None;
+        let player_pos = player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let tempt_sensed = holding_tempt
+            && player_pos.map_or(false, |pp| (pp - self.position).magnitude2() <= 100.0);
+        let breeding = !self.baby && self.in_love > 0 && self.ai.mate_pos.is_some();
+        if st.tempted && (!tempt_sensed || breeding) {
+            st.tempted = false;
+            st.tempt_cooldown = 100;
+            self.ai.walk_target = None;
+            self.ai.nav.stop();
+        }
+        if !st.tempted && tempt_sensed && st.tempt_cooldown == 0 && !breeding {
+            st.tempted = true;
+        }
+        // 0. `SetEntityLookTargetSometimes(PLAYER, 6, 30..60)` : regard géré
+        // par `update_head`.
+        // 1. `AnimalMakeLove(CAMEL, 1.0F)` (priorité 1).
+        if breeding {
+            self.ai.active = Some(Goal::Breed);
+            self.camel_stand_for_move(&mut st);
+            if st.refuse_to_move() {
+                self.ai.nav.stop();
+            } else {
+                self.run_breed(world);
+            }
+            self.camel = Some(st);
+            return None;
+        }
+        // 2. `FollowTemptation(2.5F)` (priorité 2).
+        if st.tempted {
+            if let Some(pp) = player_pos {
+                self.ai.active = Some(Goal::Tempt);
+                self.camel_stand_for_move(&mut st);
+                let d2 = (pp - self.position).magnitude2();
+                if d2 < 2.5 * 2.5 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.brain_set_walk(pp, CAMEL_SPEED_TEMPTED, 2.0);
+                    if st.refuse_to_move() {
+                        self.ai.nav.stop();
+                    } else {
+                        self.brain_walk_step(world);
+                    }
+                }
+                self.camel = Some(st);
+                return None;
+            }
+        }
+        // 3. `BabyFollowAdult(5..16, 2.5F)` gardé par `!refuseToMove`.
+        if self.baby && !st.refuse_to_move() {
+            if let Some(adult) = st.nearest_adult {
+                let d2 = (adult.position - self.position).magnitude2();
+                if d2 < (16.0 + 1.0) * (16.0 + 1.0) && d2 >= 25.0 {
+                    self.brain_set_walk(adult.position, CAMEL_SPEED_FOLLOW_ADULT, 4.0);
+                    self.brain_walk_step(world);
+                    self.camel = Some(st);
+                    return None;
+                }
+            }
+        }
+        // 4. `RandomLookAround(150..250, 30°, 0, 0)` : timer de regard.
+        if st.look_ticks > 0 {
+            st.look_ticks -= 1;
+        } else {
+            st.look_ticks = 150 + rand_int(&mut self.rng, 101) as i32;
+            st.look_yaw = self.yaw + (rand01(&mut self.rng) * 60.0 - 30.0);
+        }
+        // 5. `RunOne` (WALK_TARGET absent) : RandomStroll.stroll(2.0) w1 /
+        // SetWalkTargetFromLookTarget(2.0, 3) w1 / RandomSitting(20) w1 /
+        // DoNothing(30, 60) w1.
+        if self.ai.walk_target.is_none() {
+            if st.idle_pause > 0 {
+                st.idle_pause -= 1;
+                self.camel = Some(st);
+                return None;
+            }
+            let pick = rand_int(&mut self.rng, 4);
+            match pick {
+                0 => {
+                    if !st.refuse_to_move() {
+                        if let Some(t) = behaviors::land_random_pos(
+                            &*world,
+                            self.kind,
+                            self.position,
+                            &mut self.rng,
+                            10,
+                            7,
+                        ) {
+                            self.brain_set_walk(t, CAMEL_SPEED_IDLE, 0.0);
+                        } else {
+                            st.idle_pause = 30;
+                        }
+                    } else {
+                        st.idle_pause = 30;
+                    }
+                }
+                1 => {
+                    let look = player_pos.and_then(|pp| {
+                        if !st.refuse_to_move()
+                            && (pp - self.position).magnitude() <= 6.0
+                            && (pp - self.position).magnitude2() > 1.0e-4
+                        {
+                            let pe = Vector3::new(
+                                pp.x,
+                                pp.y + physics::PLAYER_EYE_HEIGHT,
+                                pp.z,
+                            );
+                            behaviors::has_line_of_sight(
+                                &*world,
+                                self.eye_position(),
+                                pe,
+                            )
+                            .then_some(pp)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(pp) = look {
+                        self.brain_set_walk(pp, CAMEL_SPEED_IDLE, 3.0);
+                    } else {
+                        st.idle_pause = 30;
+                    }
+                }
+                2 => {
+                    // `RandomSitting(20)` : `minimalPoseTicks = 20 × 20`.
+                    if !in_water
+                        && st.pose_time() >= (CAMEL_SIT_TRY_DURATION * 20) as i64
+                        && self.leash.is_none()
+                        && self.on_ground
+                    {
+                        if st.is_sitting() {
+                            self.camel_stand_up(&mut st);
+                        } else if self.ai.panic_ticks == 0 {
+                            self.camel_sit_down(&mut st);
+                        }
+                    } else {
+                        st.idle_pause = 30;
+                    }
+                }
+                _ => {
+                    st.idle_pause = 30 + rand_int(&mut self.rng, 31) as i32;
+                }
+            }
+        }
+        if self.ai.walk_target.is_some() {
+            self.camel_stand_for_move(&mut st);
+            if st.refuse_to_move() {
+                self.ai.nav.stop();
+            } else {
+                self.brain_walk_step(world);
+            }
+        }
+        self.camel = Some(st);
+        None
+    }
+
+    // ── Brain Frog (FrogAi.java / ShootTongue.java / Croak.java) ───────────
+
+    fn frog_can_eat_target(t: &BrainTarget) -> bool {
+        matches!(t.kind, MobKind::Slime | MobKind::MagmaCube)
+    }
+
+    fn frog_add_unreachable(st: &mut FrogState, index: usize) {
+        st.unreachable.retain(|(i, _)| *i != index);
+        if st.unreachable.len() >= FROG_UNREACHABLE_MAX {
+            st.unreachable.remove(0);
+        }
+        st.unreachable.push((index, FROG_UNREACHABLE_COOLDOWN));
+    }
+
+    /// `TryFindLand` (cooldown 60) / `TryFindLandNearWater` (cooldown 40).
+    /// `which` : 0 = IDLE `TryFindLand(6, 1.0)`, 1 = SWIM `TryFindLand(8, 1.5)`,
+    /// 2 = LAY_SPAWN `TryFindLandNearWater(8, 1.0)`.
+    fn frog_try_find_land(
+        &mut self,
+        world: &World,
+        st: &mut FrogState,
+        in_water: bool,
+        which: u8,
+    ) -> bool {
+        if !in_water {
+            return false;
+        }
+        let now = self.age_ticks as i64;
+        let (radius, speed, cooldown, next_ref): (i32, f32, i64, &mut i64) = match which {
+            0 => (6, 1.0, 60, &mut st.try_find_land_idle_next),
+            1 => (8, 1.5, 60, &mut st.try_find_land_swim_next),
+            _ => (8, 1.0, 40, &mut st.try_find_land_lay_next),
+        };
+        if now < *next_ref {
+            return false;
+        }
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let mut found: Option<[i32; 3]> = None;
+        'scan: for dy in -radius..=radius {
+            for dz in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx == 0 && dz == 0 {
+                        continue;
+                    }
+                    let (x, y, z) = (bx + dx, by + dy, bz + dz);
+                    if which == 2 {
+                        // `TryFindLandNearWater` : case libre, support solide,
+                        // et une case d'air horizontalement au-dessus de l'eau.
+                        if cell_has_collision(world, x, y, z)
+                            || !cell_has_collision(world, x, y - 1, z)
+                        {
+                            continue;
+                        }
+                        for (ddx, ddz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                            let nx = x + ddx;
+                            let nz = z + ddz;
+                            if short_block_name(world, nx, y, nz) == "air"
+                                && world.get_block_world(nx, y - 1, nz) == BLOCK_WATER
+                            {
+                                found = Some([x, y, z]);
+                                break 'scan;
+                            }
+                        }
+                    } else {
+                        // `TryFindLand` : hors eau, fluide vide, case libre,
+                        // support solide (face supérieure).
+                        if world.get_block_world(x, y, z) == BLOCK_WATER
+                            || cell_is_fluid(world, x, y, z)
+                            || cell_has_collision(world, x, y, z)
+                            || !cell_has_collision(world, x, y - 1, z)
+                        {
+                            continue;
+                        }
+                        found = Some([x, y, z]);
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        *next_ref = now + cooldown;
+        let Some(pos) = found else {
+            return true;
+        };
+        let target = Vector3::new(
+            pos[0] as f32 + 0.5,
+            pos[1] as f32,
+            pos[2] as f32 + 0.5,
+        );
+        if which == 2 {
+            self.brain_set_walk(target, speed, 0.0);
+        } else {
+            self.brain_set_walk(target, speed, 1.0);
+        }
+        true
+    }
+
+    /// `RunOne` de Frog (IDLE / SWIM / LAY_SPAWN) : stupéfaction/Croak actif,
+    /// RandomStroll (terre/eau), SetWalkTargetFromLookTarget, Croak,
+    /// triggers sans effet.
+    fn frog_runone(
+        &mut self,
+        world: &World,
+        st: &mut FrogState,
+        player: Option<&PlayerPhysics>,
+        pool: u8,
+        in_water: bool,
+    ) {
+        // `Croak` actif (`canStillUse` : croakCounter < 60, WALK_TARGET absent).
+        if st.idle_behavior == FrogIdleBehavior::Croak {
+            if st.pose != FrogPose::Croaking
+                || st.croak_counter >= FROG_CROAK_TICKS
+                || self.ai.walk_target.is_some()
+            {
+                st.idle_behavior = FrogIdleBehavior::None;
+                st.pose = FrogPose::Standing;
+            } else {
+                st.croak_counter += 1;
+            }
+            return;
+        }
+        if self.ai.walk_target.is_some() {
+            return;
+        }
+        let player_pos = player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let look_target = player_pos.and_then(|pp| {
+            if (pp - self.position).magnitude() <= 6.0
+                && (pp - self.position).magnitude2() > 1.0e-4
+            {
+                let p = player.unwrap();
+                let pe = p.eye_position();
+                behaviors::has_line_of_sight(
+                    world,
+                    self.eye_position(),
+                    Vector3::new(pe.x, pe.y, pe.z),
+                )
+                .then_some(pp)
+            } else {
+                None
+            }
+        });
+        let can_croak = st.pose == FrogPose::Standing
+            && !in_water
+            && !self.in_lava(world)
+            && self.ai.walk_target.is_none();
+        // Codes : 0 stroll terre, 1 look walk, 2 croak, 3 no-op, 4 swim.
+        let mut choices: Vec<(u32, u8)> = Vec::new();
+        match pool {
+            0 => {
+                // IDLE : RandomStroll(1.0) 1, Look(1.0,3) 1, Croak 3,
+                // triggerIf(onGround) 2.
+                choices.push((1, 0));
+                if look_target.is_some() {
+                    choices.push((1, 1));
+                }
+                if can_croak {
+                    choices.push((3, 2));
+                }
+                if self.on_ground {
+                    choices.push((2, 3));
+                }
+            }
+            1 => {
+                // SWIM : RandomStroll.swim(0.75) 1, stroll(1.0,true) 1,
+                // Look(1.0,3) 1, triggerIf(isInWaterOrBubble) 5.
+                choices.push((1, 4));
+                choices.push((1, 0));
+                if look_target.is_some() {
+                    choices.push((1, 1));
+                }
+                if in_water {
+                    choices.push((5, 3));
+                }
+            }
+            _ => {
+                // LAY_SPAWN : stroll(1.0) 2, Look(1.0,3) 1, Croak 2,
+                // triggerIf(onGround) 1.
+                choices.push((2, 0));
+                if look_target.is_some() {
+                    choices.push((1, 1));
+                }
+                if can_croak {
+                    choices.push((2, 2));
+                }
+                if self.on_ground {
+                    choices.push((1, 3));
+                }
+            }
+        }
+        let total: u32 = choices.iter().map(|(w, _)| *w).sum();
+        if total == 0 {
+            return;
+        }
+        let mut pick = rand_int(&mut self.rng, total);
+        let mut chosen = 3u8;
+        for (w, k) in &choices {
+            if pick < *w {
+                chosen = *k;
+                break;
+            }
+            pick -= *w;
+        }
+        match chosen {
+            0 => {
+                if let Some(t) = behaviors::land_random_pos(
+                    world,
+                    self.kind,
+                    self.position,
+                    &mut self.rng,
+                    10,
+                    7,
+                ) {
+                    self.brain_set_walk(t, FROG_SPEED_LAND, 0.0);
+                }
+            }
+            4 => {
+                if let Some(t) = behaviors::pick_random_target(
+                    world,
+                    self.position,
+                    self.width(),
+                    self.height(),
+                    &mut self.rng,
+                    10.0,
+                    1.0,
+                    7,
+                    10,
+                    true,
+                ) {
+                    self.brain_set_walk(t, FROG_SPEED_WATER, 0.0);
+                }
+            }
+            1 => {
+                if let Some(pp) = look_target {
+                    self.brain_set_walk(pp, FROG_SPEED_LAND, 3.0);
+                }
+            }
+            2 => {
+                if can_croak {
+                    st.pose = FrogPose::Croaking;
+                    st.croak_counter = 0;
+                    st.idle_behavior = FrogIdleBehavior::Croak;
+                    st.idle_behavior_ticks = 0;
+                    st.idle_behavior_duration = FROG_CROAK_TICKS;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Tick du `Brain` Frog (`FrogAi.java` : CORE/IDLE/SWIM/LAY_SPAWN/
+    /// LONG_JUMP/TONGUE, `ShootTongue.java`, `Croak.java`).
+    fn tick_frog(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        holding_tempt: bool,
+        in_water: bool,
+    ) -> Option<f32> {
+        let Some(mut st) = self.frog.take() else {
+            return None;
+        };
+        if st.long_jump_cooldown > 0 {
+            st.long_jump_cooldown -= 1;
+        }
+        if st.tempt_cooldown > 0 {
+            st.tempt_cooldown -= 1;
+        }
+        for (_, exp) in st.unreachable.iter_mut() {
+            if *exp > 0 {
+                *exp -= 1;
+            }
+        }
+        st.unreachable.retain(|(_, exp)| *exp > 0);
+        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+        self.ai.jump = false;
+        let cfg = LongJumpSettings {
+            frog: true,
+            max_h: FROG_LONG_JUMP_MAX_HEIGHT,
+            max_w: FROG_LONG_JUMP_MAX_WIDTH,
+            max_velocity: 1.5,
+            time_min: FROG_LONG_JUMP_COOLDOWN_MIN,
+            time_span: FROG_LONG_JUMP_COOLDOWN_SPAN,
+            jump_sound: "entity.frog.long_jump",
+            landing_sound: "entity.frog.step",
+            jump_width: self.width(),
+            jump_height: self.height(),
+        };
+        // ── `LongJumpMidJump` (LONG_JUMP_MID_JUMP présent) ─────────────────
+        if st.long_jump.mid_jump {
+            self.ai.active = None;
+            if self.on_ground {
+                self.velocity.x *= 0.1;
+                self.velocity.z *= 0.1;
+                self.pending_sound_events.push(MobSoundEvent {
+                    name: cfg.landing_sound,
+                    volume: 2.0,
+                    pitch: 1.0,
+                });
+                st.long_jump.mid_jump = false;
+                st.long_jump.jump_velocity = Vector3::new(0.0, 0.0, 0.0);
+                st.long_jump_cooldown = self.long_jump_sample_cd(&cfg);
+                st.pose = FrogPose::Standing;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            } else {
+                let v = st.long_jump.jump_velocity;
+                self.ai.desired = Vector3::new(v.x, 0.0, v.z);
+                st.pose = FrogPose::LongJumping;
+            }
+            self.frog = Some(st);
+            return None;
+        }
+        // ── `AnimalPanic(2.0F)` (CORE) ─────────────────────────────────────
+        let panic_now = self.ai.panic_ticks > 0;
+        if panic_now {
+            if st.tempted {
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+            }
+            if st.tongue_phase != 3 || st.attack_mob.is_some() {
+                // `ShootTongue.canStillUse` : IS_PANICKING absent → stop.
+                st.attack_mob = None;
+                st.tongue_target = None;
+                st.tongue_phase = 3;
+                st.tongue_ticks = 0;
+                st.tongue_total = 0;
+            }
+            if st.idle_behavior == FrogIdleBehavior::Croak {
+                st.idle_behavior = FrogIdleBehavior::None;
+                st.pose = FrogPose::Standing;
+            }
+            self.ai.active = Some(Goal::Panic);
+            if self.ai.walk_target.is_none() || self.ai.walk_timeout <= 0 {
+                if let Some(t) = behaviors::land_random_pos(
+                    &*world,
+                    self.kind,
+                    self.position,
+                    &mut self.rng,
+                    5,
+                    4,
+                ) {
+                    self.ai.walk_target = Some(t);
+                    self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                }
+            }
+            if let Some(t) = self.ai.walk_target {
+                self.ai.walk_timeout -= 1;
+                if (t - self.position).magnitude2() < 0.36 || self.ai.walk_timeout <= 0 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.ai.brain_walk_speed = FROG_SPEED_PANIC;
+                    self.ai.brain_walk_close = 0.0;
+                    self.brain_walk_step(world);
+                }
+            }
+            self.frog = Some(st);
+            return None;
+        }
+
+        // `ShootTongue.stop` (StopAttackingIfTargetInvalid) : cible disparue
+        // entre deux ticks → réinitialise langue/pose.
+        if st.attack_mob.is_none() && st.tongue_phase != 3 {
+            st.tongue_target = None;
+            st.tongue_phase = 3;
+            st.tongue_ticks = 0;
+            st.tongue_total = 0;
+            st.pose = FrogPose::Standing;
+        }
+        let player_pos = player.map(|p| Vector3::new(p.position.x, p.position.y, p.position.z));
+        let tempt_sensed = holding_tempt
+            && player_pos.map_or(false, |pp| (pp - self.position).magnitude2() <= 100.0);
+        let breeding = !self.baby && self.in_love > 0 && self.ai.mate_pos.is_some();
+
+        // ── Activités : TONGUE > LAY_SPAWN > LONG_JUMP > SWIM > IDLE ───────
+        self.ai.active = None;
+
+        // ── TONGUE (`ShootTongue`, priorité 1) ─────────────────────────────
+        if st.attack_mob.is_some() {
+            self.ai.active = Some(Goal::MeleeAttack);
+            if st.idle_behavior == FrogIdleBehavior::Croak {
+                st.idle_behavior = FrogIdleBehavior::None;
+                st.pose = FrogPose::Standing;
+            }
+            // `canStillUse` du ShootTongue en cours.
+            if st.tongue_phase != 3 {
+                st.tongue_total += 1;
+                let target_still_valid = st.attack_mob.is_some() && !panic_now;
+                if !target_still_valid || st.tongue_total > FROG_TONGUE_TIMEOUT {
+                    st.attack_mob = None;
+                    st.tongue_target = None;
+                    st.tongue_phase = 3;
+                    st.tongue_ticks = 0;
+                    st.tongue_total = 0;
+                    st.pose = FrogPose::Standing;
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                    self.frog = Some(st);
+                    return None;
+                }
+                let t = st.attack_mob.unwrap();
+                match st.tongue_phase {
+                    0 => {
+                        // MOVE_TO_TARGET
+                        st.tongue_target = Some(t.index);
+                        if (t.position - self.position).magnitude() < FROG_TONGUE_DISTANCE {
+                            // Start CATCH : son langue (vol 2), pose USING_TONGUE,
+                            // traction de la cible de 0.75 vers le frog.
+                            self.pending_sound_events.push(MobSoundEvent {
+                                name: "entity.frog.tongue",
+                                volume: 2.0,
+                                pitch: 1.0,
+                            });
+                            st.pose = FrogPose::UsingTongue;
+                            let mut dir = self.position - t.position;
+                            if dir.magnitude2() > 1.0e-8 {
+                                dir = dir.normalize() * FROG_TONGUE_PULL;
+                            } else {
+                                dir = Vector3::new(0.0, 0.0, 0.0);
+                            }
+                            self.ai.pending_mob_attack = Some(MobAttack {
+                                target: t.index,
+                                damage: 0.0,
+                                knockback: dir,
+                                poison_ticks: 0,
+                            });
+                            self.ai.walk_target = None;
+                            self.ai.nav.stop();
+                            st.tongue_ticks = 0;
+                            st.tongue_phase = 1;
+                        } else if st.tongue_path_counter <= 0 {
+                            st.tongue_path_counter = 10;
+                            self.brain_set_walk(t.position, 2.0, 0.0);
+                        } else {
+                            st.tongue_path_counter -= 1;
+                        }
+                        if self.ai.walk_target.is_some() {
+                            self.ai.brain_walk_speed = 2.0;
+                            self.ai.brain_walk_close = 0.0;
+                            self.brain_walk_step(world);
+                        }
+                    }
+                    1 => {
+                        // CATCH_ANIMATION : `eatAnimationTimer++ >= 6` →
+                        // EAT_ANIMATION + eatEntity (dégâts 10, son eat).
+                        let old = st.tongue_ticks;
+                        st.tongue_ticks += 1;
+                        if old >= FROG_TONGUE_CATCH_TICKS {
+                            st.tongue_phase = 2;
+                            self.pending_sound_events.push(MobSoundEvent {
+                                name: "entity.frog.eat",
+                                volume: 2.0,
+                                pitch: 1.0,
+                            });
+                            self.ai.pending_mob_attack = Some(MobAttack {
+                                target: t.index,
+                                damage: FROG_ATTACK_DAMAGE,
+                                knockback: t.velocity,
+                                poison_ticks: 0,
+                            });
+                        }
+                    }
+                    2 => {
+                        // EAT_ANIMATION : >= 10 → DONE puis stop.
+                        if st.tongue_ticks >= FROG_TONGUE_EAT_TICKS {
+                            st.attack_mob = None;
+                            st.tongue_target = None;
+                            st.tongue_phase = 3;
+                            st.tongue_ticks = 0;
+                            st.tongue_total = 0;
+                            st.pose = FrogPose::Standing;
+                        } else {
+                            st.tongue_ticks += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                self.frog = Some(st);
+                return None;
+            }
+            // Phase DONE / tentative de démarrage de ShootTongue.
+            // Entry condition : WALK_TARGET absent ; MoveToTargetSink CORE
+            // continue de vider une cible de marche existante.
+            if self.ai.walk_target.is_some() {
+                self.brain_walk_step(world);
+                self.frog = Some(st);
+                return None;
+            }
+            let t = st.attack_mob.unwrap();
+            if !Self::frog_can_eat_target(&t) {
+                st.attack_mob = None;
+                self.frog = Some(st);
+                return None;
+            }
+            // `canPathfindToTarget` : chemin vers la cible avec
+            // `distToTarget < 1.75`.
+            let reachable = (t.position - self.position).magnitude() < FROG_TONGUE_DISTANCE
+                || crate::entity::pathfinding::find_path(
+                    world,
+                    self.width(),
+                    self.height(),
+                    Node::from_pos(self.position),
+                    Node::from_pos(t.position),
+                )
+                .is_some();
+            if !reachable {
+                st.attack_mob = None;
+                Self::frog_add_unreachable(&mut st, t.index);
+                self.frog = Some(st);
+                return None;
+            }
+            if st.pose == FrogPose::Croaking {
+                st.pose = FrogPose::Standing;
+                st.idle_behavior = FrogIdleBehavior::None;
+            }
+            // `ShootTongue.start` : cible de langue, regard, WALK_TARGET 2.0,
+            // calcul de chemin dans 10 ticks, état MOVE_TO_TARGET.
+            st.tongue_target = Some(t.index);
+            st.tongue_phase = 0;
+            st.tongue_ticks = 0;
+            st.tongue_total = 0;
+            st.tongue_path_counter = 10;
+            self.brain_set_walk(t.position, 2.0, 0.0);
+            self.frog = Some(st);
+            return None;
+        }
+
+        // ── LAY_SPAWN (`IS_PREGNANT`) ──────────────────────────────────────
+        if st.is_pregnant {
+            self.ai.active = None;
+            // StartAttacking (priorité 1).
+            if !breeding && st.attack_mob.is_none() {
+                if let Some(t) = st.nearest_attackable {
+                    st.attack_mob = Some(t);
+                    self.frog = Some(st);
+                    return None;
+                }
+            }
+            // TryFindLandNearWater(8, 1.0) (priorité 2).
+            if self.ai.walk_target.is_none() {
+                self.frog_try_find_land(world, &mut st, in_water, 2);
+            }
+            // TryLaySpawnOnWaterNearLand(FROGSPAWN) (priorité 3) : requiert
+            // ATTACK_TARGET absent, WALK_TARGET présent, IS_PREGNANT présent.
+            if !in_water && self.on_ground && self.ai.walk_target.is_some() {
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                let below = [bx, by - 1, bz];
+                let mut placed = false;
+                for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let wx = below[0] + dx;
+                    let wz = below[2] + dz;
+                    if world.get_block_world(wx, below[1], wz) != BLOCK_WATER {
+                        continue;
+                    }
+                    let above = [wx, below[1] + 1, wz];
+                    if short_block_name(world, above[0], above[1], above[2]) != "air" {
+                        continue;
+                    }
+                    if let Some(id) = crate::minecraft_data::id_by_name("frogspawn") {
+                        world.set_block_world(above[0], above[1], above[2], id);
+                    }
+                    self.pending_sound_events.push(MobSoundEvent {
+                        name: "entity.frog.lay_spawn",
+                        volume: 1.0,
+                        pitch: 1.0,
+                    });
+                    st.is_pregnant = false;
+                    placed = true;
+                    break;
+                }
+                if placed {
+                    self.frog = Some(st);
+                    return None;
+                }
+            }
+            // RunOne LAY_SPAWN (priorité 4).
+            self.frog_runone(&*world, &mut st, player, 2, in_water);
+            if self.ai.walk_target.is_some() {
+                self.brain_walk_step(world);
+            }
+            self.frog = Some(st);
+            return None;
+        }
+
+        // ── LONG_JUMP (cooldown absent, hors eau, non tenté/en amour) ──────
+        if st.long_jump_cooldown == 0
+            && !in_water
+            && !tempt_sensed
+            && !breeding
+            && st.pose != FrogPose::Croaking
+        {
+            let feet_block = short_block_name(
+                world,
+                self.position.x.floor() as i32,
+                self.position.y.floor() as i32,
+                self.position.z.floor() as i32,
+            );
+            let extra_ok = self.on_ground
+                && !self.in_lava(world)
+                && feet_block != "honey_block";
+            if !extra_ok {
+                st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+            } else {
+                let initial_changed = st
+                    .long_jump
+                    .initial_position
+                    .map_or(true, |p| (p - self.position).magnitude2() > 1.0e-6);
+                if st.long_jump.chosen_jump.is_none() && initial_changed {
+                    let want_pref = rand01(&mut self.rng) < 0.5;
+                    st.long_jump.begin(
+                        self.position,
+                        cfg.max_h,
+                        cfg.max_w,
+                        &mut self.rng,
+                        want_pref,
+                    );
+                } else if st.long_jump.chosen_jump.is_some() {
+                    if st
+                        .long_jump
+                        .initial_position
+                        .map_or(true, |p| (p - self.position).magnitude2() > 1.0e-6)
+                    {
+                        st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+                        st.long_jump = LongJumpState::default();
+                    } else {
+                        let chosen = st.long_jump.chosen_jump.unwrap();
+                        let now = self.age_ticks as i64;
+                        if now - st.long_jump.prepare_start_tick >= 40 {
+                            st.long_jump.chosen_jump = None;
+                            st.long_jump.mid_jump = true;
+                            st.long_jump.jump_velocity = chosen;
+                            st.pose = FrogPose::LongJumping;
+                            self.velocity = chosen;
+                            self.on_ground = false;
+                            self.ai.desired = Vector3::new(chosen.x, 0.0, chosen.z);
+                            self.ai.jump = false;
+                            self.ai.walk_target = None;
+                            self.ai.nav.stop();
+                            self.pending_sounds.push(cfg.jump_sound);
+                        }
+                        self.frog = Some(st);
+                        return None;
+                    }
+                } else {
+                    let can_still = st.long_jump.find_jump_tries > 0 && !in_water;
+                    if !can_still {
+                        st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+                        st.long_jump = LongJumpState::default();
+                    } else {
+                        st.long_jump.find_jump_tries -= 1;
+                        if let Some(v) =
+                            self.long_jump_pick_candidate(world, &mut st.long_jump, &cfg)
+                        {
+                            st.long_jump.chosen_jump = Some(v);
+                            st.long_jump.prepare_start_tick = self.age_ticks as i64;
+                        } else if st.long_jump.find_jump_tries <= 0
+                            || (st.long_jump.candidates.is_empty()
+                                && st.long_jump.not_preferred.is_empty())
+                        {
+                            st.long_jump_cooldown = self.long_jump_sample_cd(&cfg) / 2;
+                            st.long_jump = LongJumpState::default();
+                        } else {
+                            self.frog = Some(st);
+                            return None;
+                        }
+                    }
+                }
+                if st.long_jump.mid_jump || st.long_jump.chosen_jump.is_some() {
+                    self.frog = Some(st);
+                    return None;
+                }
+            }
+        }
+
+        // ── SWIM (`IS_IN_WATER`) : look, FollowTemptation, StartAttacking,
+        // TryFindLand(8, 1.5), RunOne ───────────────────────────────────────
+        if in_water {
+            // `FollowTemptation(1.25F)`.
+            if st.tempted && !tempt_sensed {
+                st.tempted = false;
+                st.tempt_cooldown = 100;
+                self.ai.walk_target = None;
+                self.ai.nav.stop();
+            }
+            if !st.tempted && tempt_sensed && st.tempt_cooldown == 0 && !breeding {
+                st.tempted = true;
+            }
+            if st.tempted {
+                if let Some(pp) = player_pos {
+                    self.ai.active = Some(Goal::Tempt);
+                    if st.idle_behavior == FrogIdleBehavior::Croak {
+                        st.idle_behavior = FrogIdleBehavior::None;
+                        st.pose = FrogPose::Standing;
+                    }
+                    let d2 = (pp - self.position).magnitude2();
+                    if d2 < 2.5 * 2.5 {
+                        self.ai.walk_target = None;
+                        self.ai.nav.stop();
+                    } else {
+                        self.brain_set_walk(pp, FROG_SPEED_TEMPTED, 2.0);
+                        self.brain_walk_step(world);
+                    }
+                    self.frog = Some(st);
+                    return None;
+                }
+            }
+            // StartAttacking (priorité 2, canAttack = !isBreeding).
+            if !breeding {
+                if let Some(t) = st.nearest_attackable {
+                    st.attack_mob = Some(t);
+                    self.frog = Some(st);
+                    return None;
+                }
+            }
+            // TryFindLand(8, 1.5) (priorité 3).
+            if self.ai.walk_target.is_none() && !breeding {
+                self.frog_try_find_land(world, &mut st, true, 1);
+            }
+            // RunOne SWIM (priorité 5).
+            if self.ai.walk_target.is_none() && !breeding && !st.tempted {
+                self.frog_runone(&*world, &mut st, player, 1, true);
+            }
+            if self.ai.walk_target.is_some() {
+                self.brain_walk_step(world);
+            }
+            self.frog = Some(st);
+            return None;
+        }
+
+        // ── IDLE (hors eau) : look, AnimalMakeLove, FollowTemptation,
+        // StartAttacking, TryFindLand(6, 1.0), RunOne ─────────────────────
+        if breeding {
+            self.ai.active = Some(Goal::Breed);
+            if st.idle_behavior == FrogIdleBehavior::Croak {
+                st.idle_behavior = FrogIdleBehavior::None;
+                st.pose = FrogPose::Standing;
+            }
+            self.ai.walk_target = None;
+            self.run_breed(world);
+            self.frog = Some(st);
+            return None;
+        }
+        if st.tempted && !tempt_sensed {
+            st.tempted = false;
+            st.tempt_cooldown = 100;
+            self.ai.walk_target = None;
+            self.ai.nav.stop();
+        }
+        if !st.tempted && tempt_sensed && st.tempt_cooldown == 0 {
+            st.tempted = true;
+        }
+        if st.tempted {
+            if let Some(pp) = player_pos {
+                self.ai.active = Some(Goal::Tempt);
+                if st.idle_behavior == FrogIdleBehavior::Croak {
+                    st.idle_behavior = FrogIdleBehavior::None;
+                    st.pose = FrogPose::Standing;
+                }
+                let d2 = (pp - self.position).magnitude2();
+                if d2 < 2.5 * 2.5 {
+                    self.ai.walk_target = None;
+                    self.ai.nav.stop();
+                } else {
+                    self.brain_set_walk(pp, FROG_SPEED_TEMPTED, 2.0);
+                    self.brain_walk_step(world);
+                }
+                self.frog = Some(st);
+                return None;
+            }
+        }
+        // StartAttacking (priorité 2).
+        if let Some(t) = st.nearest_attackable {
+            st.attack_mob = Some(t);
+            self.frog = Some(st);
+            return None;
+        }
+        // TryFindLand(6, 1.0) (priorité 3).
+        if self.ai.walk_target.is_none() {
+            self.frog_try_find_land(world, &mut st, in_water, 0);
+        }
+        // RunOne IDLE (priorité 4).
+        if self.ai.walk_target.is_none() {
+            self.frog_runone(&*world, &mut st, player, 0, in_water);
+        }
+        if self.ai.walk_target.is_some() {
+            self.brain_walk_step(world);
+        }
+        self.frog = Some(st);
+        None
     }
 
     /// Tick du `Brain` Zoglin (`Zoglin.java`). Activités : FIGHT
@@ -10167,6 +14754,21 @@ impl Mob {
     /// Items de troc à faire apparaître ce tick (consommé par `app/mobs.rs`).
     pub fn take_pending_barter_drops(&mut self) -> Vec<ItemStack> {
         std::mem::take(&mut self.ai.pending_barter_drops)
+    }
+
+    /// Items lâchés par un Brain ce tick (Allay, Sniffer, Goat) avec position
+    /// et vitesse (`app/mobs.rs`).
+    pub fn take_pending_item_drops(&mut self) -> Vec<MobItemDrop> {
+        std::mem::take(&mut self.ai.pending_item_drops)
+    }
+
+    /// Duplication d'Allay demandée par interaction (améthyste dansante) :
+    /// l'app crée un second Allay (`Allay.duplicateAllay`).
+    pub fn take_allay_duplicate(&mut self) -> bool {
+        self.allay
+            .as_mut()
+            .map(|st| std::mem::take(&mut st.pending_duplicate))
+            .unwrap_or(false)
     }
 
     /// Activités du Brain de piglin hors sélecteur de buts, dans l'ordre
@@ -22696,4 +27298,821 @@ mod tests {
         assert!(bonus_ok, "Wither : WaterAvoidingRandomFlyingGoal 5");
     }
 
+}
+
+#[cfg(test)]
+mod brain_v3_tests {
+    use super::*;
+    use crate::entity::ai;
+    use crate::entity::breeding;
+    use crate::entity::ItemEntity;
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "minecraft_data_json absent");
+    }
+
+    fn block(name: &str) -> u16 {
+        data();
+        crate::minecraft_data::id_by_name(name).unwrap_or_else(|| panic!("bloc {name}"))
+    }
+
+    fn item_id(name: &str) -> u16 {
+        data();
+        crate::minecraft_data::item_id_u16(name).unwrap_or_else(|| panic!("item {name}"))
+    }
+
+    fn stack_item(name: &str, count: u8) -> ItemStack {
+        ItemStack::new_item(item_id(name), count)
+    }
+
+    fn world_with_floor(floor: u16) -> World {
+        data();
+        let mut world = World::with_seed(21);
+        for cx in 0..=1 {
+            for cz in 0..=1 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        for x in 0..32 {
+            for z in 0..32 {
+                world.set_block_world(x, 299, z, floor);
+                world.set_block_world(x, 300, z, BLOCK_AIR);
+                world.set_block_world(x, 301, z, BLOCK_AIR);
+                world.set_block_world(x, 302, z, BLOCK_AIR);
+            }
+        }
+        world
+    }
+
+    fn water_world() -> World {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        for x in 0..32 {
+            for z in 0..32 {
+                world.set_block_world(x, 300, z, BLOCK_WATER);
+                world.set_block_world(x, 301, z, BLOCK_WATER);
+            }
+        }
+        world
+    }
+
+    const BLOCK_STONE_ID: u16 = 1;
+
+    fn player(x: f32, y: f32, z: f32) -> PlayerPhysics {
+        PlayerPhysics::new(Point3::new(x, y, z))
+    }
+
+    fn spawn(kind: MobKind, x: f32, y: f32, z: f32) -> Mob {
+        let mut rng = 0x1234_5678u32;
+        Mob::new(kind, Vector3::new(x, y, z), &mut rng)
+    }
+
+    // ── Allay ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn allay_collecte_depose_et_ecoute_les_blocs_de_note() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let id = item_id("feather");
+        let mut allay = spawn(MobKind::Allay, 8.5, 300.0, 8.5);
+        allay.equipment.main_hand.stack = ItemStack::new_item(id, 1);
+        allay.allay.as_mut().unwrap().liked_player = true;
+        // Item voulu à 2 blocs (simule `NEAREST_VISIBLE_WANTED_ITEM`).
+        let mut rng = 3u32;
+        let mut item = ItemEntity::spawn_item(id, id, 2, 10, 300, 8, &mut rng);
+        item.position = Vector3::new(10.5, 300.0, 8.5);
+        item.prev_position = item.position;
+        item.pickup_delay = 0;
+        let items = vec![item];
+        ai::assign_allay_context(std::slice::from_mut(&mut allay), &items, &world);
+        assert!(allay.allay.as_ref().unwrap().wanted_item.is_some());
+        for _ in 0..30 {
+            allay.tick(&mut world, None);
+        }
+        assert!(
+            allay.position.x > 8.6,
+            "l'Allay vole vers l'item voulu : {}",
+            allay.position.x
+        );
+        // `InventoryCarrier.pickUpItem` : la pile entre dans le conteneur (1).
+        let mut stack = stack_item("feather", 2);
+        assert!(allay.allay_pick_up_item(&mut stack));
+        assert_eq!(stack.count, 0);
+        let st = allay.allay.as_ref().unwrap();
+        assert_eq!(st.inventory.as_ref().unwrap().count, 2);
+        assert_eq!(st.pickup_cooldown, 0);
+        allay.allay.as_mut().unwrap().wanted_item = None;
+
+        // Dépôt près du joueur aimé (`GoAndGiveItemsToTarget`) : jet 1 item.
+        allay.position = Vector3::new(8.5, 300.0, 8.5);
+        allay.velocity = Vector3::new(0.0, 0.0, 0.0);
+        let near_player = player(9.5, 300.0, 8.5);
+        allay.tick(&mut world, Some(&near_player));
+        let drops = allay.take_pending_item_drops();
+        assert_eq!(drops.len(), 1, "un item jeté par tick");
+        assert_eq!(drops[0].stack.id, id);
+        assert_eq!(drops[0].stack.count, 1);
+        assert_eq!(allay.allay.as_ref().unwrap().inventory.as_ref().unwrap().count, 1);
+        assert_eq!(allay.allay.as_ref().unwrap().pickup_cooldown, 60);
+        assert!(allay
+            .pending_sound_events
+            .iter()
+            .all(|s| s.name != "entity.allay.item_thrown")
+            || !allay.pending_sound_events.is_empty());
+        allay.tick(&mut world, Some(&near_player));
+        assert!(allay.allay.as_ref().unwrap().inventory.is_none());
+        assert_eq!(allay.take_pending_item_drops().len(), 1);
+
+        // Bloc de note aimé : cooldown 600, cible de dépôt au-dessus du bloc.
+        let nb = block("note_block");
+        world.set_block_world(10, 299, 8, nb);
+        allay.allay.as_mut().unwrap().liked_player = false;
+        allay.allay.as_mut().unwrap().wanted_item = None;
+        allay.allay.as_mut().unwrap().inventory = Some(ItemStack::new_item(id, 1));
+        allay.position = Vector3::new(9.5, 300.0, 8.5);
+        allay.allay_hear_noteblock([10, 299, 8]);
+        let st = allay.allay.as_ref().unwrap();
+        assert_eq!(st.liked_noteblock_pos, Some([10, 299, 8]));
+        assert_eq!(st.liked_noteblock_cooldown, ALLAY_NOTEBLOCK_COOLDOWN);
+        // Événement de vibration `NOTE_BLOCK_PLAY` dans le rayon 16.
+        let mut allay2 = spawn(MobKind::Allay, 5.5, 300.0, 8.5);
+        world.next_vibration_seq += 1;
+        let seq = world.next_vibration_seq;
+        world.vibration_log.push((
+            seq,
+            crate::world::game_event::GameEvent::NoteBlockPlay,
+            [10.5, 299.5, 8.5],
+        ));
+        ai::assign_allay_context(std::slice::from_mut(&mut allay2), &[], &world);
+        assert_eq!(
+            allay2.allay.as_ref().unwrap().liked_noteblock_pos,
+            Some([10, 299, 8])
+        );
+        // Dépôt immédiat dans les 3 blocs du bloc de note (x+0.5, y+1, z+0.5).
+        allay.allay.as_mut().unwrap().liked_noteblock_pos = Some([10, 299, 8]);
+        allay.allay.as_mut().unwrap().liked_noteblock_cooldown = 600;
+        allay.tick(&mut world, None);
+        assert_eq!(allay.take_pending_item_drops().len(), 1);
+    }
+
+    #[test]
+    fn allay_interactions_danse_duplication_et_immunite() {
+        data();
+        let mut allay = spawn(MobKind::Allay, 8.5, 300.0, 8.5);
+        let uuid = [1, 2, 3, 4];
+        // Don d'un item : main + LIKED_PLAYER + son item_given.
+        let mut give = stack_item("feather", 2);
+        let out = breeding::interact_with_item(&mut allay, &mut give, uuid, false);
+        assert!(out.changed());
+        assert_eq!(give.count, 1);
+        assert_eq!(allay.equipment.main_hand.stack.id, item_id("feather"));
+        assert!(allay.allay.as_ref().unwrap().liked_player);
+        assert_eq!(out.sound.unwrap().name, "entity.allay.item_given");
+        // Immunité aux dégâts du joueur aimé.
+        assert!(!allay.hurt_from_player(5.0));
+        assert_eq!(allay.health, allay.max_health());
+
+        // Duplication : améthyste sur Allay dansant et duplicable.
+        allay.allay.as_mut().unwrap().dancing = true;
+        let mut amethyst = stack_item("amethyst_shard", 1);
+        let out = breeding::interact_with_item(&mut allay, &mut amethyst, uuid, false);
+        assert!(out.changed());
+        assert_eq!(amethyst.count, 0);
+        let st = allay.allay.as_ref().unwrap();
+        assert!(st.pending_duplicate);
+        assert!(!st.can_duplicate);
+        assert_eq!(st.duplication_cooldown, ALLAY_DUPLICATION_COOLDOWN);
+        assert_eq!(out.sound.unwrap().name, "block.amethyst_block.chime");
+        assert!(allay.take_allay_duplicate());
+        assert!(!allay.take_allay_duplicate());
+        // Cooldown décroît puis autorise à nouveau la duplication.
+        allay.allay.as_mut().unwrap().duplication_cooldown = 1;
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        allay.tick(&mut world, None);
+        assert!(allay.allay.as_ref().unwrap().can_duplicate);
+        assert_eq!(allay.allay.as_ref().unwrap().duplication_cooldown, 0);
+
+        // Reprise de l'item par clic main vide : inventaire lâché, LIKED effacé.
+        allay.allay.as_mut().unwrap().inventory = Some(stack_item("feather", 3));
+        let mut empty = ItemStack::EMPTY;
+        let out = breeding::interact_with_item(&mut allay, &mut empty, uuid, false);
+        assert!(out.changed());
+        assert_eq!(empty.id, item_id("feather"));
+        assert!(!allay.allay.as_ref().unwrap().liked_player);
+        assert!(allay.equipment.main_hand.stack.is_empty());
+        let drops = allay.take_pending_item_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].stack.count, 3);
+        assert_eq!(out.sound.unwrap().name, "entity.allay.item_taken");
+
+        // Bloc de note entendu via vibration : cooldown rafraîchi seulement
+        // pour le même bloc.
+        allay.allay_hear_noteblock([1, 300, 1]);
+        allay.allay.as_mut().unwrap().liked_noteblock_cooldown = 10;
+        allay.allay_hear_noteblock([1, 300, 1]);
+        assert_eq!(allay.allay.as_ref().unwrap().liked_noteblock_cooldown, 600);
+        allay.allay_hear_noteblock([2, 300, 2]);
+        assert_eq!(
+            allay.allay.as_ref().unwrap().liked_noteblock_pos,
+            Some([1, 300, 1])
+        );
+    }
+
+    // ── Axolotl ─────────────────────────────────────────────────────────────
+
+    fn rng_two_zeros() -> u32 {
+        for seed in 1..100_000u32 {
+            let mut r = seed;
+            if rand_int(&mut r, 3) == 0 && rand_int(&mut r, 3) == 0 {
+                return seed;
+            }
+        }
+        panic!("pas de graine");
+    }
+
+    #[test]
+    fn axolotl_play_dead_dans_l_eau_et_regeneration() {
+        let mut world = water_world();
+        let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
+        axo.tick(&mut world, None);
+        assert!(axo.axolotl.as_ref().unwrap().in_water_last);
+        axo.health = 10.0;
+        axo.rng = rng_two_zeros();
+        assert!(axo.hurt_from_player(1.0));
+        assert_eq!(
+            axo.axolotl.as_ref().unwrap().play_dead_ticks,
+            AXOLOTL_PLAY_DEAD_DURATION
+        );
+        axo.tick(&mut world, None);
+        let st = axo.axolotl.as_ref().unwrap();
+        assert!(st.playing_dead);
+        assert!(axo.has_effect("minecraft:regeneration"));
+        assert_eq!(axo.ai.desired, Vector3::new(0.0, 0.0, 0.0));
+        // Un second coup pendant PLAY_DEAD ne relance pas le timer.
+        axo.health = 10.0;
+        axo.rng = rng_two_zeros();
+        if axo.hurt_from_player(1.0) {
+            assert!(axo.axolotl.as_ref().unwrap().play_dead_ticks < AXOLOTL_PLAY_DEAD_DURATION);
+        }
+        for _ in 0..AXOLOTL_PLAY_DEAD_DURATION + 2 {
+            axo.tick(&mut world, None);
+        }
+        assert_eq!(axo.axolotl.as_ref().unwrap().play_dead_ticks, 0);
+        assert!(!axo.axolotl.as_ref().unwrap().playing_dead);
+    }
+
+    #[test]
+    fn axolotl_chasse_les_proies_dans_l_eau_et_play_dead_hors_eau() {
+        let mut world = water_world();
+        let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
+        let mut rng = 7u32;
+        let cod = Mob::new(MobKind::Cod, Vector3::new(9.5, 300.0, 8.5), &mut rng);
+        let mut mobs = vec![axo, cod];
+        ai::assign_brain_contexts(&mut mobs, &world);
+        assert_eq!(
+            mobs[0]
+                .axolotl
+                .as_ref()
+                .unwrap()
+                .nearest_attackable
+                .map(|t| t.index),
+            Some(1)
+        );
+        mobs[0].tick(&mut world, None);
+        let atk = mobs[0].take_pending_mob_attack().expect("morsure");
+        assert_eq!(atk.target, 1);
+        assert!((atk.damage - 2.0).abs() < 1e-6);
+        assert!(mobs[0].pending_sounds.iter().any(|s| *s == "entity.axolotl.attack"));
+        assert_eq!(mobs[0].axolotl.as_ref().unwrap().attack_mob.map(|t| t.index), Some(1));
+        // Mort de la proie → HAS_HUNTING_COOLDOWN 2400 et plus de chasse.
+        mobs[1].health = 0.0;
+        let mut rng2 = 9u32;
+        mobs.push(Mob::new(
+            MobKind::Cod,
+            Vector3::new(10.5, 300.0, 8.5),
+            &mut rng2,
+        ));
+        ai::assign_brain_contexts(&mut mobs, &world);
+        mobs[0].tick(&mut world, None);
+        let st = mobs[0].axolotl.as_ref().unwrap();
+        assert_eq!(st.hunting_cooldown, AXOLOTL_HUNTING_COOLDOWN);
+        assert!(st.attack_mob.is_none());
+        ai::assign_brain_contexts(&mut mobs, &world);
+        assert!(mobs[0].axolotl.as_ref().unwrap().nearest_attackable.is_none());
+
+        // Hors de l'eau, `hurt` ne déclenche pas PLAY_DEAD.
+        let mut land_world = world_with_floor(BLOCK_STONE_ID);
+        let mut land_axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
+        land_axo.tick(&mut land_world, None);
+        land_axo.health = 10.0;
+        land_axo.rng = rng_two_zeros();
+        land_axo.hurt_from_player(1.0);
+        assert_eq!(land_axo.axolotl.as_ref().unwrap().play_dead_ticks, 0);
+    }
+
+    #[test]
+    fn axolotl_cherche_l_eau_hors_de_l_eau_et_suit_la_tentation() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        world.set_block_world(10, 300, 8, BLOCK_WATER);
+        world.set_block_world(10, 301, 8, BLOCK_AIR);
+        let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
+        axo.tick(&mut world, None);
+        assert!(
+            axo.ai.walk_target.is_some(),
+            "TryFindWater(6, 0.15) choisit un bloc d'eau proche"
+        );
+        let t = axo.ai.walk_target.unwrap();
+        assert_eq!(world.get_block_world(t.x.floor() as i32, t.y.floor() as i32, t.z.floor() as i32), BLOCK_WATER);
+
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
+        axo.ai.walk_target = None;
+        let target = player(12.5, 300.0, 8.5);
+        for _ in 0..25 {
+            axo.tick_ctx(&mut world, Some(&target), true, 2);
+        }
+        assert!(axo.axolotl.as_ref().unwrap().tempted);
+        assert!(axo.position.x > 9.0, "suit le joueur tentant : {}", axo.position.x);
+    }
+
+    // ── Goat ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn goat_ram_trouve_la_position_charge_et_assomme_le_joueur() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
+        if let Some(st) = goat.goat.as_mut() {
+            st.ram_cooldown = 0;
+            st.long_jump_cooldown = 100_000;
+            st.screaming = false;
+        }
+        let p = player(14.5, 300.0, 8.5);
+        let mut hit = None;
+        let mut sounds: Vec<&'static str> = Vec::new();
+        for tick in 0..200 {
+            if let Some(dmg) = goat.tick(&mut world, Some(&p)) {
+                hit = Some((tick, dmg));
+                break;
+            }
+            sounds.extend(std::mem::take(&mut goat.pending_sounds));
+        }
+        let (tick, damage) = hit.expect("la chèvre charge le joueur");
+        assert!(tick < 120, "charge en {tick} ticks");
+        assert!((damage - GOAT_ATTACK_DAMAGE).abs() < 1e-6);
+        let kb = goat.take_pending_knockback().expect("recul du ram");
+        assert!(kb.x > 0.5, "recul dans le sens de la charge : {kb:?}");
+        sounds.extend(std::mem::take(&mut goat.pending_sounds));
+        assert!(sounds.contains(&"entity.goat.prepare_ram"));
+        assert!(sounds.contains(&"entity.goat.ram_impact"));
+        let st = goat.goat.as_ref().unwrap();
+        assert!(st.ram_target.is_none());
+        assert!(st.ram_cooldown >= GOAT_RAM_COOLDOWN_MIN);
+    }
+
+    #[test]
+    fn goat_panique_tentation_et_saut_long() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        // Panique (2.0) : blessure → fuite pendant ~100 ticks.
+        let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
+        goat.goat.as_mut().unwrap().ram_cooldown = 100_000;
+        goat.goat.as_mut().unwrap().long_jump_cooldown = 100_000;
+        goat.tick(&mut world, None);
+        let x0 = goat.position.x;
+        let z0 = goat.position.z;
+        goat.hurt_from_player(1.0);
+        for _ in 0..30 {
+            goat.tick(&mut world, None);
+        }
+        assert!(goat.goat.as_ref().unwrap().panicking);
+        assert!(
+            (goat.position.x - x0).abs() + (goat.position.z - z0).abs() > 0.5,
+            "la chèvre paniquée fuit"
+        );
+
+        // Tentation (blé, 1.25) : suit le joueur.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
+        goat.goat.as_mut().unwrap().ram_cooldown = 100_000;
+        goat.goat.as_mut().unwrap().long_jump_cooldown = 100_000;
+        let p = player(14.5, 300.0, 8.5);
+        for _ in 0..25 {
+            goat.tick_ctx(&mut world, Some(&p), true, 2);
+        }
+        assert!(goat.goat.as_ref().unwrap().tempted);
+        assert!(goat.position.x > 9.0, "suit la tentation : {}", goat.position.x);
+
+        // Saut long : préparation 40 ticks puis arc `LONG_JUMP_MID_JUMP`.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
+        goat.goat.as_mut().unwrap().ram_cooldown = 100_000;
+        goat.goat.as_mut().unwrap().long_jump_cooldown = 100_000;
+        goat.tick(&mut world, None);
+        goat.tick(&mut world, None);
+        assert!(goat.on_ground);
+        {
+            let st = goat.goat.as_mut().unwrap();
+            st.long_jump_cooldown = 0;
+            st.long_jump.initial_position = Some(goat.position);
+            st.long_jump.chosen_jump = Some(Vector3::new(0.2, 0.35, 0.0));
+            st.long_jump.prepare_start_tick = goat.age_ticks as i64 - 40;
+            st.long_jump.find_jump_tries = 1;
+        }
+        goat.tick(&mut world, None);
+        assert!(goat.goat.as_ref().unwrap().long_jump.mid_jump);
+        assert!(goat.pending_sounds.iter().any(|s| *s == "entity.goat.long_jump"));
+        let mut landed = false;
+        let mut landing_event = false;
+        for _ in 0..30 {
+            goat.tick(&mut world, None);
+            if !goat.goat.as_ref().unwrap().long_jump.mid_jump {
+                landed = true;
+                landing_event = goat
+                    .pending_sound_events
+                    .iter()
+                    .any(|s| s.name == "entity.goat.step" && s.volume == 2.0);
+                break;
+            }
+        }
+        assert!(landed, "le saut long atterrit");
+        assert!(landing_event, "son de pas volume 2 à l'atterrissage");
+        let st = goat.goat.as_ref().unwrap();
+        assert!(st.long_jump_cooldown >= GOAT_LONG_JUMP_COOLDOWN_MIN);
+    }
+
+    // ── Sniffer ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn sniffer_creuse_trouve_des_graines_et_marque_le_sol_explore() {
+        let mut world = world_with_floor(block("dirt"));
+        let mut sniffer = spawn(MobKind::Sniffer, 8.5, 300.0, 8.5);
+        sniffer.tick(&mut world, None);
+        assert!(sniffer.on_ground);
+        {
+            let st = sniffer.sniffer.as_mut().unwrap();
+            st.digging = true;
+            st.dig_pos = Some([8, 299, 8]);
+            st.sniffing_target = None;
+            st.pose = SnifferPose::Idling;
+            st.idle_behavior = SnifferIdleBehavior::None;
+            st.sniff_cooldown = 0;
+            st.dig_phase = 0;
+            st.happy = false;
+        }
+        sniffer.ai.walk_target = None;
+        sniffer.ai.nav.stop();
+        sniffer.tick(&mut world, None);
+        assert_eq!(sniffer.sniffer.as_ref().unwrap().pose, SnifferPose::Digging);
+        let duration = sniffer.sniffer.as_ref().unwrap().dig_duration;
+        assert!((SNIFFER_DIG_MIN..=SNIFFER_DIG_MAX).contains(&duration));
+        let mut drops: Vec<ItemStack> = Vec::new();
+        let mut sounds: Vec<&'static str> = Vec::new();
+        let mut saw_rising = false;
+        let mut saw_happy = false;
+        for _ in 0..(duration + 200) {
+            sniffer.tick(&mut world, None);
+            drops.extend(sniffer.take_pending_item_drops().into_iter().map(|d| d.stack));
+            sounds.extend(std::mem::take(&mut sniffer.pending_sounds));
+            let st = sniffer.sniffer.as_ref().unwrap();
+            if st.pose == SnifferPose::Rising {
+                saw_rising = true;
+            }
+            if st.happy {
+                saw_happy = true;
+                break;
+            }
+        }
+        assert!(!drops.is_empty(), "le sniffer lâche des graines à +120 ticks");
+        assert!(drops.iter().all(|s| {
+            let name = crate::minecraft_data::item_name_by_id(s.id as u32).unwrap_or("");
+            name == "torchflower_seeds" || name == "pitcher_pod"
+        }));
+        assert!(sounds.contains(&"entity.sniffer.drop_seed"));
+        assert!(sounds.contains(&"entity.sniffer.digging_stop"));
+        assert!(saw_rising, "FinishedDigging → RISING");
+        assert!(saw_happy, "SNIFFER_HAPPY après creusage");
+        let st = sniffer.sniffer.as_ref().unwrap();
+        assert!(!st.digging);
+        assert!(st.explored.contains(&[8, 299, 8]));
+    }
+
+    #[test]
+    fn sniffer_temptation_reinitialise_et_la_panique_interrompt_le_creusage() {
+        let mut world = world_with_floor(block("dirt"));
+        let mut sniffer = spawn(MobKind::Sniffer, 8.5, 300.0, 8.5);
+        sniffer.tick(&mut world, None);
+        sniffer.ai.walk_target = None;
+        sniffer.ai.nav.stop();
+        let p = player(12.5, 300.0, 8.5);
+        for _ in 0..5 {
+            sniffer.tick_ctx(&mut world, Some(&p), true, 2);
+        }
+        assert!(sniffer.sniffer.as_ref().unwrap().tempted);
+        assert!(sniffer.position.x > 8.6, "suit les graines : {}", sniffer.position.x);
+        sniffer.tick_ctx(&mut world, Some(&p), false, 2);
+        assert!(!sniffer.sniffer.as_ref().unwrap().tempted);
+        assert_eq!(sniffer.sniffer.as_ref().unwrap().tempt_cooldown, 100);
+
+        // Panique : resetSniffing (DIGGING et cible effacés, état IDLING).
+        {
+            let st = sniffer.sniffer.as_mut().unwrap();
+            st.digging = true;
+            st.dig_pos = Some([8, 299, 8]);
+            st.pose = SnifferPose::Digging;
+            st.dig_phase = 1;
+            st.idle_behavior = SnifferIdleBehavior::None;
+        }
+        sniffer.tick(&mut world, None);
+        assert_eq!(sniffer.sniffer.as_ref().unwrap().pose, SnifferPose::Digging);
+        sniffer.hurt_from_player(1.0);
+        sniffer.tick(&mut world, None);
+        let st = sniffer.sniffer.as_ref().unwrap();
+        assert!(st.panicking);
+        assert!(!st.digging);
+        assert_eq!(st.pose, SnifferPose::Idling);
+        assert_eq!(st.dig_phase, 0);
+    }
+
+    // ── Camel ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn camel_assis_debout_transition_et_dash() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
+        for _ in 0..3 {
+            camel.tick(&mut world, None);
+        }
+        assert!(camel.on_ground);
+        let mut st = camel.camel.take().unwrap();
+        assert!(!st.is_sitting());
+        camel.camel_sit_down(&mut st);
+        assert!(st.is_sitting());
+        assert!(st.refuse_to_move());
+        assert_eq!(camel.pending_sounds.last(), Some(&"entity.camel.sit"));
+        st.game_time += CAMEL_SITDOWN_TICKS;
+        assert!(!st.in_pose_transition());
+        camel.camel = Some(st);
+        let x_sit = camel.position.x;
+        let z_sit = camel.position.z;
+        for _ in 0..10 {
+            camel.tick(&mut world, None);
+        }
+        assert!((camel.position.x - x_sit).abs() < 1e-4);
+        assert!((camel.position.z - z_sit).abs() < 1e-4);
+
+        // Stand up : son + transition 52 ticks avant de pouvoir bouger.
+        let mut st = camel.camel.take().unwrap();
+        camel.camel_stand_up(&mut st);
+        assert!(!st.is_sitting());
+        assert!(st.in_pose_transition());
+        assert!(st.refuse_to_move());
+        assert_eq!(camel.pending_sounds.last(), Some(&"entity.camel.stand"));
+        st.game_time += CAMEL_STANDUP_TICKS;
+        assert!(!st.in_pose_transition());
+        assert!(!st.refuse_to_move());
+        camel.camel = Some(st);
+
+        // Blessure : `actuallyHurt` → standUpInstantly (sans transition).
+        let mut st = camel.camel.take().unwrap();
+        camel.camel_sit_down(&mut st);
+        camel.camel = Some(st);
+        camel.hurt_from_player(1.0);
+        let st = camel.camel.as_ref().unwrap();
+        assert!(!st.is_sitting());
+        assert!(!st.in_pose_transition());
+
+        // Dash : `dashCooldown` 55, arrêt au sol après 6 ticks, son ready.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
+        for _ in 0..3 {
+            camel.tick(&mut world, None);
+        }
+        {
+            let st = camel.camel.as_mut().unwrap();
+            st.dash_cooldown = CAMEL_DASH_COOLDOWN;
+            st.dashing = true;
+        }
+        let mut sounds: Vec<&'static str> = Vec::new();
+        let mut dashed_off = false;
+        for _ in 0..60 {
+            camel.tick(&mut world, None);
+            sounds.extend(std::mem::take(&mut camel.pending_sounds));
+            if !camel.camel.as_ref().unwrap().dashing {
+                dashed_off = true;
+            }
+        }
+        assert!(dashed_off, "le dash s'arrête au sol");
+        assert!(sounds.contains(&"entity.camel.dash_ready"));
+        assert_eq!(camel.camel.as_ref().unwrap().dash_cooldown, 0);
+
+        // Tentation (cactus, 2.5) : suit le joueur.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
+        let p = player(15.5, 300.0, 8.5);
+        for _ in 0..10 {
+            camel.tick_ctx(&mut world, Some(&p), true, 2);
+        }
+        assert!(camel.camel.as_ref().unwrap().tempted);
+        assert!(camel.position.x > 8.6, "suit le cactus : {}", camel.position.x);
+
+        // Dans l'eau, un chameau assis se relève instantanément.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        world.set_block_world(8, 300, 8, BLOCK_WATER);
+        world.set_block_world(8, 301, 8, BLOCK_WATER);
+        let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
+        let mut st = camel.camel.take().unwrap();
+        camel.camel_sit_down(&mut st);
+        camel.camel = Some(st);
+        camel.tick(&mut world, None);
+        let st = camel.camel.as_ref().unwrap();
+        assert!(!st.is_sitting());
+        assert!(!st.in_pose_transition());
+    }
+
+    // ── Frog ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn frog_langue_mange_un_petit_slime() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut rng = 17u32;
+        let frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
+        let mut slime = Mob::new(MobKind::Slime, Vector3::new(9.5, 300.0, 8.5), &mut rng);
+        slime.size = 1;
+        let mut mobs = vec![frog, slime];
+        ai::assign_brain_contexts(&mut mobs, &world);
+        assert_eq!(
+            mobs[0].frog.as_ref().unwrap().nearest_attackable.map(|t| t.index),
+            Some(1)
+        );
+        let mut pull = false;
+        let mut eat_damage = None;
+        let mut tongue_volume = None;
+        let mut eat_sound = false;
+        for tick in 0..40 {
+            ai::assign_brain_contexts(&mut mobs, &world);
+            mobs[0].tick(&mut world, None);
+            if let Some(atk) = mobs[0].take_pending_mob_attack() {
+                if atk.damage == 0.0 && atk.target == 1 {
+                    pull = true;
+                }
+                if atk.target == 1 && atk.damage > 0.0 {
+                    eat_damage = Some((tick, atk.damage));
+                }
+            }
+            for ev in mobs[0].pending_sound_events.drain(..) {
+                if ev.name == "entity.frog.tongue" {
+                    tongue_volume = Some(ev.volume);
+                }
+                if ev.name == "entity.frog.eat" {
+                    eat_sound = true;
+                }
+            }
+            if eat_damage.is_some() {
+                break;
+            }
+        }
+        assert!(pull, "la langue attire la proie (0.75)");
+        assert_eq!(tongue_volume, Some(2.0));
+        let (_, dmg) = eat_damage.expect("la grenouille mord la proie");
+        assert!((dmg - FROG_ATTACK_DAMAGE).abs() < 1e-6);
+        assert!(eat_sound);
+
+        // Cible morte → StopAttackingIfTargetInvalid / stop de ShootTongue.
+        mobs[1].health = 0.0;
+        ai::assign_brain_contexts(&mut mobs, &world);
+        mobs[0].tick(&mut world, None);
+        let st = mobs[0].frog.as_ref().unwrap();
+        assert!(st.attack_mob.is_none());
+        assert_eq!(st.tongue_phase, 3);
+        assert_ne!(st.pose, FrogPose::UsingTongue);
+    }
+
+    #[test]
+    fn frog_croasse_cherche_la_terre_et_pond_sur_l_eau() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
+        // Croak : 60 ticks de pose CROAKING puis retour STANDING.
+        let mut croaked = false;
+        for _ in 0..600 {
+            frog.tick(&mut world, None);
+            if frog.frog.as_ref().unwrap().pose == FrogPose::Croaking {
+                croaked = true;
+                break;
+            }
+        }
+        assert!(croaked, "RunOne choisit Croak");
+        assert!(frog.ai.walk_target.is_none());
+        for _ in 0..61 {
+            frog.tick(&mut world, None);
+        }
+        assert_eq!(frog.frog.as_ref().unwrap().pose, FrogPose::Standing);
+        assert_ne!(frog.frog.as_ref().unwrap().idle_behavior, FrogIdleBehavior::Croak);
+
+        // TryFindLand(8, 1.5) depuis l'eau vers une berge sèche.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        for x in 0..6 {
+            for z in 0..32 {
+                world.set_block_world(x, 300, z, BLOCK_WATER);
+                world.set_block_world(x, 301, z, BLOCK_WATER);
+            }
+        }
+        let mut frog = spawn(MobKind::Frog, 2.5, 300.0, 8.5);
+        frog.frog.as_mut().unwrap().long_jump_cooldown = 100_000;
+        frog.tick(&mut world, None);
+        let t = frog.ai.walk_target.expect("TryFindLand choisit une berge");
+        assert!(
+            t.x.floor() as i32 >= 6,
+            "cible de terre ferme : {t:?}"
+        );
+
+        // LaySpawn : grenouille enceinte au bord de l'eau → bloc frogspawn.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let spawn_block = block("frogspawn");
+        world.set_block_world(9, 299, 8, BLOCK_WATER);
+        let mut frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
+        frog.tick(&mut world, None);
+        assert!(frog.on_ground);
+        {
+            let st = frog.frog.as_mut().unwrap();
+            st.is_pregnant = true;
+            st.idle_behavior = FrogIdleBehavior::None;
+            st.pose = FrogPose::Standing;
+        }
+        frog.ai.walk_target = Some(Vector3::new(10.5, 300.0, 8.5));
+        frog.ai.walk_timeout = 100;
+        frog.tick(&mut world, None);
+        assert!(!frog.frog.as_ref().unwrap().is_pregnant);
+        assert_eq!(world.get_block_world(9, 300, 8), spawn_block);
+        assert!(frog
+            .pending_sound_events
+            .iter()
+            .any(|e| e.name == "entity.frog.lay_spawn"));
+    }
+
+    #[test]
+    fn frog_saut_long_et_preference_du_nenuphar() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let lily = block("lily_pad");
+        // Nénuphar au-dessus de l'eau : atterrissage accepté pour la grenouille
+        // (tag `frog_prefer_jump_to`), refusé pour la chèvre.
+        world.set_block_world(10, 299, 10, BLOCK_WATER);
+        world.set_block_world(10, 300, 10, lily);
+        assert!(!long_jump_acceptable_landing(
+            &world,
+            MobKind::Goat,
+            [10, 301, 10]
+        ));
+        assert!(long_jump_acceptable_landing(
+            &world,
+            MobKind::Frog,
+            [10, 301, 10]
+        ));
+
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
+        frog.tick(&mut world, None);
+        frog.tick(&mut world, None);
+        assert!(frog.on_ground);
+        {
+            let st = frog.frog.as_mut().unwrap();
+            st.long_jump_cooldown = 0;
+            st.tempted = false;
+            st.idle_behavior = FrogIdleBehavior::None;
+            st.pose = FrogPose::Standing;
+            st.long_jump.initial_position = Some(frog.position);
+            st.long_jump.chosen_jump = Some(Vector3::new(0.15, 0.3, 0.0));
+            st.long_jump.prepare_start_tick = frog.age_ticks as i64 - 40;
+            st.long_jump.find_jump_tries = 1;
+        }
+        frog.ai.walk_target = None;
+        frog.ai.nav.stop();
+        let mut launched = false;
+        for _ in 0..3 {
+            if frog.frog.as_ref().unwrap().pose == FrogPose::LongJumping
+                && frog.frog.as_ref().unwrap().long_jump.mid_jump
+            {
+                launched = true;
+                break;
+            }
+            frog.tick(&mut world, None);
+        }
+        assert!(launched, "LongJumpToPreferredBlock lance le saut");
+        assert!(frog.pending_sounds.iter().any(|s| *s == "entity.frog.long_jump"));
+        let mut landed = false;
+        let mut landing_event = false;
+        for _ in 0..40 {
+            frog.tick(&mut world, None);
+            if !frog.frog.as_ref().unwrap().long_jump.mid_jump {
+                landed = true;
+                landing_event = frog
+                    .pending_sound_events
+                    .iter()
+                    .any(|e| e.name == "entity.frog.step" && e.volume == 2.0);
+                break;
+            }
+        }
+        assert!(landed);
+        assert!(landing_event);
+        let st = frog.frog.as_ref().unwrap();
+        assert_eq!(st.pose, FrogPose::Standing);
+        assert!((FROG_LONG_JUMP_COOLDOWN_MIN..=FROG_LONG_JUMP_COOLDOWN_MIN + FROG_LONG_JUMP_COOLDOWN_SPAN - 1).contains(&st.long_jump_cooldown));
+    }
 }

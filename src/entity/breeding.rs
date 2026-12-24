@@ -143,6 +143,106 @@ use super::mob::Mob;
 use super::registry::MobKind;
 use crate::inventory::ItemStack;
 
+// ─────────── Émission des advancements (tame_animal / bred_animals) ─────────
+//
+// Les appels réels (`App::try_interact_nearest_mob`, `App::update_mobs`) sont
+// dans `app/mobs.rs`, hors périmètre de ce lot : le mode capture est armé par
+// l'app autour de ces appels (`begin_advancement_capture` /
+// `end_advancement_capture`), et les déclencheurs sont drainés puis appliqués
+// via `App::apply_advancement_trigger`. Hors capture (tests unitaires purs du
+// module), aucun événement n'est mémorisé.
+
+thread_local! {
+    static ADVANCEMENT_CAPTURE: std::cell::RefCell<
+        Option<Vec<crate::advancements::AdvancementTrigger>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Arme la capture des déclencheurs d'advancement du prochain appel de jeu.
+pub fn begin_advancement_capture() {
+    ADVANCEMENT_CAPTURE.with(|capture| {
+        *capture.borrow_mut() = Some(Vec::new());
+    });
+}
+
+/// Désarme la capture et retourne les déclencheurs produits.
+pub fn end_advancement_capture() -> Vec<crate::advancements::AdvancementTrigger> {
+    ADVANCEMENT_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap_or_default())
+}
+
+fn emit_advancement(trigger: crate::advancements::AdvancementTrigger) {
+    ADVANCEMENT_CAPTURE.with(|capture| {
+        if let Some(events) = capture.borrow_mut().as_mut() {
+            events.push(trigger);
+        }
+    });
+}
+
+/// Instantané minimal d'un mob pour `TameAnimalTrigger` / `BredAnimalsTrigger`
+/// (type, position, drapeaux, effets, variantes de chat/grenouille).
+fn advancement_mob_snapshot(mob: &Mob) -> crate::advancements::EntitySnapshotFull {
+    use crate::advancements::{
+        ActiveEffectSnapshot, EntityFlagsSnapshot, EntitySnapshot, EntitySnapshotFull,
+        EntitySubPredicateSnapshot, LocationSnapshot,
+    };
+    let kind = mob.kind.path();
+    let location = LocationSnapshot {
+        x: mob.position.x as f64,
+        y: mob.position.y as f64,
+        z: mob.position.z as f64,
+        dimension: "minecraft:overworld".to_string(),
+        ..LocationSnapshot::default()
+    };
+    let sub_predicate = match kind {
+        "cat" => Some(EntitySubPredicateSnapshot::Cat {
+            variant: format!(
+                "minecraft:{}",
+                mob.variants
+                    .cat
+                    .unwrap_or(crate::render::entity::variants::CatVariant::Tabby)
+                    .name()
+            ),
+        }),
+        // Variante de grenouille non portée par `Mob` (pas de champ dédié) :
+        // `None` plutôt qu'une variante inventée (aucun faux positif).
+        _ => None,
+    };
+    let effects: Vec<ActiveEffectSnapshot> = mob
+        .effects
+        .iter()
+        .map(|effect| ActiveEffectSnapshot {
+            effect: effect.id.clone(),
+            amplifier: effect.amplifier,
+            duration: effect.duration,
+            ambient: effect.ambient,
+            visible: effect.show_particles,
+        })
+        .collect();
+    EntitySnapshotFull {
+        base: EntitySnapshot {
+            kind: kind.to_string(),
+            location: Some(location),
+            stepping_on: None,
+            equipment: None,
+            flags: Some(EntityFlagsSnapshot {
+                on_fire: mob.fire_ticks > 0,
+                sneaking: false,
+                sprinting: false,
+                swimming: false,
+                baby: mob.baby,
+            }),
+            reference: None,
+            nbt: None,
+        },
+        effects: Some(effects),
+        sub_predicate,
+        vehicle: None,
+        passengers: Vec::new(),
+        targeted_entity: None,
+        team: None,
+    }
+}
+
 /// Bloc `wheat` (Prismarine 1.20.1) tenant lieu d'item blé (cf. doc de module).
 pub const WHEAT_BLOCK_ID: u16 = 183;
 /// Durée du « love mode » après nourrissage (ticks) — `Animal.setInLove`
@@ -691,6 +791,9 @@ fn tame_tamable(mob: &mut Mob, player_uuid: [i32; 4], out: &mut MobInteraction) 
         }
         _ => {}
     }
+    emit_advancement(crate::advancements::AdvancementTrigger::TameAnimal(Box::new(
+        advancement_mob_snapshot(mob),
+    )));
 }
 
 /// `Wolf.mobInteract` (Wolf.java:319-381).
@@ -866,6 +969,10 @@ fn interact_parrot(
             mob.tame = true;
             mob.owner = Some(player_uuid);
             out.tamed = true;
+            // `TamableAnimal.tame` → `TAME_ANIMAL.trigger(player, this)`.
+            emit_advancement(crate::advancements::AdvancementTrigger::TameAnimal(Box::new(
+                advancement_mob_snapshot(mob),
+            )));
         }
         out.result = InteractResult::Success;
         return;
@@ -1044,6 +1151,88 @@ fn interact_horse_like(
 /// `Camel.mobInteract` / `Camel.handleEating` (Camel.java:322-397) : le
 /// chameau est toujours apprivoisé ; le cactus soigne, met en love et fait
 /// grandir le bébé (`ageUp(10)`).
+/// `Allay.mobInteract` (Allay.java:271-302) : améthyste donnée à un Allay
+/// dansant et duplicable → duplication (cooldown 6000, `CanDuplicate` faux,
+/// son `block.amethyst_block.chime` volume 2) ; main vide + item du joueur →
+/// main de l'Allay (`LIKED_PLAYER`, son `entity.allay.item_given` volume 2) ;
+/// main pleine + clic main vide → rend l'item au joueur, vide l'inventaire
+/// (items lâchés via `pending_item_drops`), son `entity.allay.item_taken`.
+fn interact_allay(
+    mob: &mut Mob,
+    stack: &mut ItemStack,
+    name: Option<&str>,
+    creative: bool,
+    out: &mut MobInteraction,
+) {
+    let (dancing, can_duplicate) = mob
+        .allay
+        .as_ref()
+        .map(|st| (st.dancing, st.can_duplicate))
+        .unwrap_or((false, false));
+    let is_amethyst = name == Some("amethyst_shard");
+    if dancing && is_amethyst && can_duplicate {
+        if let Some(st) = mob.allay.as_mut() {
+            st.pending_duplicate = true;
+            st.can_duplicate = false;
+            st.duplication_cooldown =
+                crate::entity::mob::ALLAY_DUPLICATION_COOLDOWN;
+        }
+        consume_for_interaction(stack, creative, out);
+        out.result = InteractResult::Success;
+        out.sound = Some(MobSoundCue {
+            name: "block.amethyst_block.chime",
+            volume: 2.0,
+            pitch: 1.0,
+        });
+        return;
+    }
+    let main_empty = mob.equipment.main_hand.stack.is_empty();
+    let held_empty = stack.count == 0;
+    if main_empty && !held_empty {
+        let one = ItemStack {
+            count: 1,
+            ..*stack
+        };
+        mob.equipment.main_hand.stack = one;
+        consume_for_interaction(stack, creative, out);
+        if let Some(st) = mob.allay.as_mut() {
+            st.liked_player = true;
+        }
+        out.result = InteractResult::Success;
+        out.sound = Some(MobSoundCue {
+            name: "entity.allay.item_given",
+            volume: 2.0,
+            pitch: 1.0,
+        });
+        return;
+    }
+    if !main_empty && held_empty {
+        let main = mob.equipment.main_hand.stack;
+        mob.equipment.main_hand.stack = ItemStack::EMPTY;
+        if let Some(inv) = mob.allay.as_mut().and_then(|st| st.inventory.take()) {
+            if !inv.is_empty() {
+                mob.ai.pending_item_drops.push(crate::entity::mob::MobItemDrop {
+                    stack: inv,
+                    position: mob.position,
+                    velocity: Vector3::new(0.0, 0.2, 0.0),
+                });
+            }
+        }
+        if let Some(st) = mob.allay.as_mut() {
+            st.liked_player = false;
+        }
+        *stack = main;
+        out.result = InteractResult::Success;
+        out.sound = Some(MobSoundCue {
+            name: "entity.allay.item_taken",
+            volume: 2.0,
+            pitch: 1.0,
+        });
+        return;
+    }
+    out.result = InteractResult::Pass;
+}
+
 fn interact_camel(
     mob: &mut Mob,
     stack: &mut ItemStack,
@@ -1148,6 +1337,14 @@ pub fn interact_with_item_ctx(
     if mob.is_dead() {
         return out;
     }
+    // `PLAYER_INTERACTED_WITH_ENTITY` utilise la pile **avant** consommation.
+    let held_snapshot = stack_registry_name(stack).map(|name| crate::advancements::ItemSnapshot {
+        item: name.to_string(),
+        count: u32::from(stack.count),
+        damage: stack.damage,
+        max_damage: stack.max_damage(),
+        meta: None,
+    });
     let name = stack_registry_name(stack);
     match mob.kind {
         MobKind::Wolf => interact_wolf(mob, stack, name, player_uuid, creative, &mut out),
@@ -1162,8 +1359,13 @@ pub fn interact_with_item_ctx(
             interact_horse_like(mob, stack, name, player_uuid, creative, sneaking, &mut out)
         }
         MobKind::Camel => interact_camel(mob, stack, name, player_uuid, creative, &mut out),
+        MobKind::Allay => interact_allay(mob, stack, name, creative, &mut out),
         _ => {
             if interact_sheep_dye(mob, stack, name, &mut out) {
+                // `DyeItem.interactLivingEntity` retourne SUCCESS.
+                if let Some(item) = held_snapshot {
+                    emit_player_interacted(mob, item);
+                }
                 return out;
             }
             let was_food = is_food_for(mob.kind, stack);
@@ -1177,7 +1379,36 @@ pub fn interact_with_item_ctx(
             }
         }
     }
+    if out.result.consumes_action() {
+        if let Some(item) = held_snapshot {
+            emit_player_interacted(mob, item);
+        }
+    }
     out
+}
+
+/// `ServerGamePacketListenerImpl.performInteraction` →
+/// `PLAYER_INTERACTED_WITH_ENTITY.trigger(player, itemStack, entity)` quand
+/// `InteractionResult.consumesAction()` est vrai.
+fn emit_player_interacted(mob: &Mob, item: crate::advancements::ItemSnapshot) {
+    // Le joueur n'est pas accessible depuis ce module pur : instantané joueur
+    // minimal (type `player`, sans position/équipement → tout prédicat `player`
+    // non trivial reste faux, jamais de faux positif). Les conditions des
+    // advancements 1.20.1 concernés (`feed_snifflet`, laisse de grenouille)
+    // ne portent que `entity`/`item`.
+    let player = crate::advancements::EntitySnapshotFull::new(
+        crate::advancements::EntitySnapshot {
+            kind: "player".to_string(),
+            ..crate::advancements::EntitySnapshot::default()
+        },
+    );
+    emit_advancement(
+        crate::advancements::AdvancementTrigger::PlayerInteractedWithEntity {
+            item,
+            entity: Box::new(advancement_mob_snapshot(mob)),
+            player: Box::new(player),
+        },
+    );
 }
 
 /// Variante sans accroupissement (API principale/tests).
@@ -1622,9 +1853,18 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
         ));
     }
     for pair in &pairs {
+        let parent_snapshot = advancement_mob_snapshot(&mobs[pair.i]);
+        let partner_snapshot = advancement_mob_snapshot(&mobs[pair.j]);
         let mut baby = Mob::new_baby(pair.kind, pair.pos, rng);
         baby.baby_age = baby_grow_ticks(pair.kind);
         inherit_offspring(&mut baby, &pair.a, &pair.b, rng);
+        let child_snapshot = advancement_mob_snapshot(&baby);
+        // `Animal.spawnChildFromBreeding` → `BRED_ANIMALS.trigger(player, a, b, child)`.
+        emit_advancement(crate::advancements::AdvancementTrigger::BredAnimals {
+            parent: Box::new(parent_snapshot),
+            partner: Box::new(partner_snapshot),
+            child: Some(Box::new(child_snapshot)),
+        });
         mobs.push(baby);
     }
     born
@@ -2852,5 +3092,73 @@ mod tests {
         let out = interact_with_item(&mut sheep, &mut dye3, [0; 4], false);
         assert_eq!(out.result, InteractResult::Pass);
         assert_eq!(dye3.count, 1);
+    }
+
+    /// Capture des déclencheurs d'advancements : `tame_animal` (chat) et
+    /// `bred_animals` (vache), puis application aux vrais JSON.
+    #[test]
+    fn capture_advancements_tame_animal_et_bred_animals() {
+        data();
+        // Chat apprivoisé : chercher une graine RNG où le tirage 1/3 réussit.
+        let mut tamed = false;
+        for candidate in 0..500u32 {
+            let mut rng = 31u32;
+            let mut mob = Mob::new(
+                MobKind::Cat,
+                Vector3::new(4.5, 300.0, 4.5),
+                &mut rng,
+            );
+            mob.rng = candidate;
+            let mut fish = stack_item("cod");
+            begin_advancement_capture();
+            let out = interact_with_item(&mut mob, &mut fish, [0; 4], false);
+            let triggers = end_advancement_capture();
+            if out.tamed {
+                assert!(
+                    triggers
+                        .iter()
+                        .any(|trigger| matches!(trigger, crate::advancements::AdvancementTrigger::TameAnimal(_))),
+                    "TameAnimal capturé"
+                );
+                let mut progress = crate::advancements::AdvancementProgress::default();
+                for trigger in &triggers {
+                    progress.apply(trigger);
+                }
+                assert!(progress.is_done("husbandry/tame_an_animal"));
+                assert!(progress
+                    .criteria_done("husbandry/complete_catalogue")
+                    .is_some_and(|criteria| criteria.contains("minecraft:black")));
+                tamed = true;
+                break;
+            }
+        }
+        assert!(tamed, "un tirage de domptage de chat doit réussir");
+
+        // Deux vaches en love → un veau → `BredAnimals` capturé.
+        let mut rng = 77u32;
+        let mut mobs = vec![
+            adult(MobKind::Cow, 4.5, 4.5, &mut rng),
+            adult(MobKind::Cow, 5.0, 4.5, &mut rng),
+        ];
+        for mob in &mut mobs {
+            mob.in_love = LOVE_TICKS;
+            mob.breed_cooldown = 0;
+        }
+        let mut breed_rng = 1234u32;
+        begin_advancement_capture();
+        let born = resolve_breeding(&mut mobs, &mut breed_rng);
+        let triggers = end_advancement_capture();
+        assert_eq!(born, 1);
+        assert!(triggers
+            .iter()
+            .any(|trigger| matches!(trigger, crate::advancements::AdvancementTrigger::BredAnimals { .. })));
+        let mut progress = crate::advancements::AdvancementProgress::default();
+        for trigger in &triggers {
+            progress.apply(trigger);
+        }
+        assert!(progress.is_done("husbandry/breed_an_animal"));
+        assert!(progress
+            .criteria_done("husbandry/bred_all_animals")
+            .is_some_and(|criteria| criteria.contains("minecraft:cow")));
     }
 }

@@ -2447,6 +2447,155 @@ fn brush_dust_particles(
     }
 }
 
+/// État par application du tick `ServerPlayer.tick`/`doTick` pour les
+/// déclencheurs à mémoire (`nether_travel`, `fall_from_height`, `levitation`,
+/// `ride_entity_in_lava`, `started_riding`, `slide_down_block`). Le moteur
+/// n'ajoute pas de champs à `App` (fichier `app/mod.rs` hors périmètre) :
+/// l'état vit dans un `thread_local` indexé par l'adresse de l'`App`.
+#[derive(Default)]
+struct AdvancementTickState {
+    tick: u64,
+    last_dimension: Option<String>,
+    riding_initialized: bool,
+    last_riding: Option<Option<crate::world::vehicle::VehicleRef>>,
+    entered_nether: Option<((f64, f64, f64), String)>,
+    fall_start: Option<((f64, f64, f64), String)>,
+    /// `(position de départ, tick de départ, dimension)` de la lévitation.
+    levitation_start: Option<((f64, f64, f64), u64, String)>,
+    lava_start: Option<((f64, f64, f64), String)>,
+}
+
+thread_local! {
+    static ADVANCEMENT_TICK_STATES: std::cell::RefCell<
+        std::collections::HashMap<usize, AdvancementTickState>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+    static ADVANCEMENT_LIGHTNING_KEYS: std::cell::RefCell<
+        std::collections::HashSet<(usize, u32, u32, u32, i64)>,
+    > = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Dernière dimension connue pour cet `App` (mémorisée chaque tick par
+/// `tick_advancement_triggers`), utilisable quand le mutex du monde est déjà
+/// tenu par l'appelant (`use_block`/`use_item` passent `&mut World`).
+fn advancement_cached_dimension(app: &App) -> Option<String> {
+    let key = app as *const App as usize;
+    ADVANCEMENT_TICK_STATES.with(|states| {
+        states
+            .borrow()
+            .get(&key)
+            .and_then(|state| state.last_dimension.clone())
+    })
+}
+
+/// Clé de dimension courante sans jamais bloquer sur le mutex du monde
+/// (`try_lock`, puis cache du tick, sinon Overworld).
+fn advancement_current_dimension(app: &App) -> String {
+    app.world
+        .try_lock()
+        .ok()
+        .map(|world| world.dimension_key.as_str().to_string())
+        .or_else(|| advancement_cached_dimension(app))
+        .unwrap_or_else(|| "minecraft:overworld".to_string())
+}
+
+fn advancement_same_dimension(a: &str, b: &str) -> bool {
+    fn canonical(value: &str) -> &str {
+        match value.strip_prefix("minecraft:").unwrap_or(value) {
+            "nether" => "the_nether",
+            "end" => "the_end",
+            other => other,
+        }
+    }
+    canonical(a) == canonical(b)
+}
+
+/// Instantané `LocationSnapshot` d'un bloc du monde (bloc, état, NBT de block
+/// entity, fumée de feu de camp en dessous, dimension, biome optionnel) pour
+/// `ItemUsedOnLocationTrigger` (`item_used_on_block`, `allay_drop_item_on_block`).
+fn advancement_block_location_snapshot(
+    world: &World,
+    pos: (i32, i32, i32),
+    with_biome: bool,
+) -> crate::advancements::LocationSnapshot {
+    let (bx, by, bz) = pos;
+    let state = world.get_state_world(bx, by, bz);
+    let name = crate::minecraft_data::block_name(crate::world::block::block_of_state(state));
+    let mut smokey = false;
+    for i in 1..=5 {
+        let below = world.get_state_world(bx, by - i, bz);
+        let below_name =
+            crate::minecraft_data::block_name(crate::world::block::block_of_state(below));
+        if matches!(below_name, "campfire" | "soul_campfire")
+            && crate::world::block::property(below, "lit") == Some("true")
+        {
+            smokey = true;
+            break;
+        }
+    }
+    let mut snapshot = crate::advancements::LocationSnapshot {
+        x: bx as f64 + 0.5,
+        y: by as f64 + 0.5,
+        z: bz as f64 + 0.5,
+        dimension: world.dimension_key.as_str().to_string(),
+        block: Some(name.to_string()),
+        block_state: Some(state),
+        block_nbt: crate::command::commands::block_nbt_in(world, pos),
+        smokey: Some(smokey),
+        ..crate::advancements::LocationSnapshot::default()
+    };
+    if with_biome {
+        if let Some(dim) = world.dimension_key.builtin_dim() {
+            let seed = world.generator.seed();
+            snapshot.biome = crate::advancements::biome_key_at(seed, dim, bx, by, bz);
+        }
+    }
+    snapshot
+}
+
+/// `HoneyBlock.entityInside` → `isSlidingDown` + `maybeDoSlideAchievement` :
+/// glissement vertical le long d'un `honey_block` (hors du dessus, vitesse
+/// verticale < −0.08, pas au sol).
+fn advancement_honey_slide_state(
+    world: &World,
+    player: &crate::physics::PlayerPhysics,
+) -> Option<(&'static str, u16)> {
+    if player.on_ground || player.velocity.y >= -0.08 {
+        return None;
+    }
+    let px = player.position.x as f64;
+    let py = player.position.y as f64;
+    let pz = player.position.z as f64;
+    let half_width = 0.3_f64;
+    let min_x = (px - half_width).floor() as i32;
+    let max_x = (px + half_width).floor() as i32;
+    let min_y = (py - 1.0).floor() as i32;
+    let max_y = (py + 0.5).floor() as i32;
+    let min_z = (pz - half_width).floor() as i32;
+    let max_z = (pz + half_width).floor() as i32;
+    for bx in min_x..=max_x {
+        for by in min_y..=max_y {
+            for bz in min_z..=max_z {
+                let state = world.get_state_world(bx, by, bz);
+                if crate::minecraft_data::block_name(crate::world::block::block_of_state(state))
+                    != "honey_block"
+                {
+                    continue;
+                }
+                if py > by as f64 + 0.9375 - 1.0e-7 {
+                    continue;
+                }
+                let d0 = (bx as f64 + 0.5 - px).abs();
+                let d1 = (bz as f64 + 0.5 - pz).abs();
+                let d2 = 0.4375 + half_width;
+                if d0 + 1.0e-7 > d2 || d1 + 1.0e-7 > d2 {
+                    return Some(("honey_block", state));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl App {
     /// Un tick de physique pour chaque entité item + ramassage par le joueur
     /// (`ItemEntity.tick()` + `playerTouch`).
@@ -3242,6 +3391,766 @@ impl App {
         )
     }
 
+    /// `location` avec l'instantané **étendu** (`effects`, `type_specific`,
+    /// `vehicle`, `passenger`, `targeted_entity`, `team`).
+    pub fn advancement_player_located_full(
+        &mut self,
+        snapshot: crate::advancements::EntitySnapshotFull,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::PlayerLocatedFull(Box::new(snapshot)),
+        )
+    }
+
+    // ── Instantanés étendus et déclencheurs récents ─────────────────────────
+
+    /// Instantané `ItemSnapshot` d'une pile (identité + compteur + durabilité
+    /// + métadonnées connues).
+    pub(crate) fn advancement_item_snapshot(
+        stack: ItemStack,
+        meta: Option<&crate::minecraft_data::ItemMeta>,
+    ) -> Option<crate::advancements::ItemSnapshot> {
+        let name = Self::stack_item_name(&stack)?;
+        Some(crate::advancements::ItemSnapshot {
+            item: name.to_string(),
+            count: u32::from(stack.count),
+            damage: stack.damage,
+            max_damage: stack.max_damage(),
+            meta: meta.cloned(),
+        })
+    }
+
+    /// Instantané d'un item par nom de registre (`glass_bottle`, `cake`,
+    /// `crossbow`…), sans métadonnées.
+    pub(crate) fn advancement_item_snapshot_named(
+        name: &str,
+    ) -> Option<crate::advancements::ItemSnapshot> {
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        let (id, is_item) = if let Some(id) = crate::minecraft_data::item_id_by_name(short) {
+            (u16::try_from(id).ok()?, true)
+        } else if let Some(id) = crate::minecraft_data::id_by_name(short) {
+            (id, false)
+        } else {
+            return None;
+        };
+        let stack = if is_item {
+            ItemStack::new_item(id, 1)
+        } else {
+            ItemStack::new(id, 1)
+        };
+        Self::advancement_item_snapshot(stack, None)
+    }
+
+    fn advancement_effects_snapshot(&self) -> Vec<crate::advancements::ActiveEffectSnapshot> {
+        self.worlds
+            .effects
+            .iter()
+            .map(|effect| crate::advancements::ActiveEffectSnapshot {
+                effect: effect.id.clone(),
+                amplifier: effect.amplifier,
+                duration: effect.duration,
+                ambient: effect.ambient,
+                visible: effect.show_particles,
+            })
+            .collect()
+    }
+
+    fn advancement_recipe_identifier(recipe: crate::minecraft_data::RecipeRef) -> Option<String> {
+        let source = recipe
+            .source()
+            .or_else(|| recipe.stonecutting().map(|r| r.source.as_str()))
+            .or_else(|| recipe.smithing_transform().map(|r| r.source.as_str()))?;
+        Some(source.trim_end_matches(".json").to_string())
+    }
+
+    fn advancement_mob_equipment(
+        mob: &crate::entity::mob::Mob,
+    ) -> crate::advancements::EquipmentSnapshot {
+        let slot = |item: &crate::entity::mob::EquippedItem| {
+            Self::advancement_item_snapshot(item.stack, item.meta.as_ref())
+        };
+        crate::advancements::EquipmentSnapshot {
+            head: slot(&mob.equipment.head),
+            chest: slot(&mob.equipment.chest),
+            legs: slot(&mob.equipment.legs),
+            feet: slot(&mob.equipment.feet),
+            mainhand: slot(&mob.equipment.main_hand),
+            offhand: slot(&mob.equipment.off_hand),
+        }
+    }
+
+    fn advancement_mob_sub_predicate(
+        mob: &crate::entity::mob::Mob,
+    ) -> Option<crate::advancements::EntitySubPredicateSnapshot> {
+        use crate::advancements::EntitySubPredicateSnapshot;
+        use crate::render::entity::variants::{
+            AxolotlVariant, CatVariant, FoxVariant, LlamaColor, RabbitVariant, VillagerType,
+        };
+        let variant = |name: &str| format!("minecraft:{name}");
+        match mob.kind.path() {
+            "cat" => Some(EntitySubPredicateSnapshot::Cat {
+                variant: variant(mob.variants.cat.unwrap_or(CatVariant::Tabby).name()),
+            }),
+            // Variante de grenouille non modélisée sur `Mob` : pas de
+            // sous-prédicat inventé (aucun faux positif ; `leash_all_frog_variants`
+            // reste non satisfait pour ce prédicat).
+            "frog" => None,
+            "axolotl" => Some(EntitySubPredicateSnapshot::Axolotl {
+                variant: variant(match mob.variants.axolotl.unwrap_or(AxolotlVariant::Lucy) {
+                    AxolotlVariant::Lucy => "lucy",
+                    AxolotlVariant::Wild => "wild",
+                    AxolotlVariant::Gold => "gold",
+                    AxolotlVariant::Cyan => "cyan",
+                    AxolotlVariant::Blue => "blue",
+                }),
+            }),
+            "fox" => Some(EntitySubPredicateSnapshot::Fox {
+                variant: variant(match mob.variants.fox.unwrap_or(FoxVariant::Red) {
+                    FoxVariant::Red => "red",
+                    FoxVariant::Snow => "snow",
+                }),
+            }),
+            "rabbit" => Some(EntitySubPredicateSnapshot::Rabbit {
+                variant: variant(mob.variants.rabbit.unwrap_or(RabbitVariant::Brown).name()),
+            }),
+            "parrot" => Some(EntitySubPredicateSnapshot::Parrot {
+                variant: variant(
+                    mob.variants
+                        .parrot
+                        .unwrap_or(crate::render::entity::variants::ParrotVariant::RedBlue)
+                        .name(),
+                ),
+            }),
+            "horse" => Some(EntitySubPredicateSnapshot::Horse {
+                variant: variant(
+                    mob.variants
+                        .horse_color
+                        .unwrap_or(crate::render::entity::variants::HorseColor::White)
+                        .name(),
+                ),
+            }),
+            "llama" | "trader_llama" => Some(EntitySubPredicateSnapshot::Llama {
+                variant: variant(match mob.variants.llama_color.unwrap_or(LlamaColor::Creamy) {
+                    LlamaColor::Creamy => "creamy",
+                    LlamaColor::White => "white",
+                    LlamaColor::Brown => "brown",
+                    LlamaColor::Gray => "gray",
+                }),
+            }),
+            "villager" => {
+                let ty = mob.variants.villager_type.unwrap_or(VillagerType::Plains);
+                let name = match ty {
+                    VillagerType::Plains => "plains",
+                    VillagerType::Desert => "desert",
+                    VillagerType::Jungle => "jungle",
+                    VillagerType::Savanna => "savanna",
+                    VillagerType::Snow => "snow",
+                    VillagerType::Swamp => "swamp",
+                    VillagerType::Taiga => "taiga",
+                };
+                Some(EntitySubPredicateSnapshot::Villager {
+                    variant: variant(name),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Instantané étendu d'un mob (`EntityPredicate` complet) : type, position,
+    /// équipement, drapeaux, effets, sous-prédicat de variante.
+    pub(crate) fn advancement_mob_snapshot_full(
+        mob: &crate::entity::mob::Mob,
+        reference: Option<(f64, f64, f64)>,
+        dimension: &str,
+    ) -> crate::advancements::EntitySnapshotFull {
+        use crate::advancements::{
+            ActiveEffectSnapshot, EntityFlagsSnapshot, EntitySnapshot, EntitySnapshotFull,
+            LocationSnapshot,
+        };
+        let location = LocationSnapshot {
+            x: mob.position.x as f64,
+            y: mob.position.y as f64,
+            z: mob.position.z as f64,
+            dimension: dimension.to_string(),
+            ..LocationSnapshot::default()
+        };
+        let effects: Vec<ActiveEffectSnapshot> = mob
+            .effects
+            .iter()
+            .map(|effect| ActiveEffectSnapshot {
+                effect: effect.id.clone(),
+                amplifier: effect.amplifier,
+                duration: effect.duration,
+                ambient: effect.ambient,
+                visible: effect.show_particles,
+            })
+            .collect();
+        EntitySnapshotFull {
+            base: EntitySnapshot {
+                kind: mob.kind.path().to_string(),
+                location: Some(location),
+                stepping_on: None,
+                equipment: Some(Self::advancement_mob_equipment(mob)),
+                flags: Some(EntityFlagsSnapshot {
+                    on_fire: mob.fire_ticks > 0,
+                    sneaking: false,
+                    sprinting: false,
+                    swimming: false,
+                    baby: mob.baby,
+                }),
+                reference,
+                nbt: None,
+            },
+            effects: Some(effects),
+            sub_predicate: Self::advancement_mob_sub_predicate(mob),
+            vehicle: None,
+            passengers: Vec::new(),
+            targeted_entity: None,
+            team: None,
+        }
+    }
+
+    /// Entité visée par le regard du joueur (raycast 100 blocs, occlus par les
+    /// blocs) pour `PlayerPredicate.looking_at`.
+    fn advancement_looking_at(
+        &self,
+        eye: cgmath::Point3<f32>,
+        direction: cgmath::Vector3<f32>,
+        dimension: &str,
+        reference: Option<(f64, f64, f64)>,
+    ) -> Option<crate::advancements::EntitySnapshotFull> {
+        let block_distance = self.world.try_lock().ok().and_then(|world| {
+            crate::world::raycast::raycast(&world, eye, direction, 100.0).map(|hit| hit.distance)
+        });
+        let max_distance = block_distance.unwrap_or(100.0).min(100.0);
+        let mut best: Option<(f32, usize)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.is_dead() {
+                continue;
+            }
+            if let Some(t) = ray_aabb_hit(eye, direction, mob.aabb(), max_distance) {
+                if best.map_or(true, |(bt, _)| t < bt) {
+                    best = Some((t, i));
+                }
+            }
+        }
+        best.map(|(_, i)| {
+            Self::advancement_mob_snapshot_full(&self.mobs[i], reference, dimension)
+        })
+    }
+
+    fn advancement_vehicle_snapshot(
+        &self,
+        dimension: &str,
+        reference: Option<(f64, f64, f64)>,
+    ) -> Option<Box<crate::advancements::EntitySnapshotFull>> {
+        use crate::advancements::{EntityFlagsSnapshot, EntitySnapshot, EntitySnapshotFull, LocationSnapshot};
+        use crate::world::vehicle::{Boat, MinecartKind, VehicleRef};
+        let riding = self.player?.riding?;
+        match riding {
+            VehicleRef::Horse(i) => self.mobs.get(i).map(|mob| {
+                Box::new(Self::advancement_mob_snapshot_full(mob, reference, dimension))
+            }),
+            VehicleRef::Boat(i) => {
+                let boat: &Boat = self.worlds.boats.get(i)?;
+                let kind = if boat.chest { "chest_boat" } else { "boat" };
+                Some(Box::new(EntitySnapshotFull {
+                    base: EntitySnapshot {
+                        kind: kind.to_string(),
+                        location: Some(LocationSnapshot {
+                            x: boat.position.x as f64,
+                            y: boat.position.y as f64,
+                            z: boat.position.z as f64,
+                            dimension: dimension.to_string(),
+                            ..LocationSnapshot::default()
+                        }),
+                        flags: Some(EntityFlagsSnapshot::default()),
+                        reference,
+                        ..EntitySnapshot::default()
+                    },
+                    ..EntitySnapshotFull::default()
+                }))
+            }
+            VehicleRef::Minecart(i) => {
+                let cart = self.worlds.minecarts.get(i)?;
+                let kind = match cart.kind {
+                    MinecartKind::Rideable => "minecart",
+                    MinecartKind::Chest => "chest_minecart",
+                    MinecartKind::Furnace => "furnace_minecart",
+                    MinecartKind::Tnt => "tnt_minecart",
+                    MinecartKind::Hopper => "hopper_minecart",
+                    MinecartKind::Spawner => "spawner_minecart",
+                    MinecartKind::CommandBlock => "command_block_minecart",
+                };
+                Some(Box::new(EntitySnapshotFull {
+                    base: EntitySnapshot {
+                        kind: kind.to_string(),
+                        location: Some(LocationSnapshot {
+                            x: cart.position.x as f64,
+                            y: cart.position.y as f64,
+                            z: cart.position.z as f64,
+                            dimension: dimension.to_string(),
+                            ..LocationSnapshot::default()
+                        }),
+                        flags: Some(EntityFlagsSnapshot::default()),
+                        reference,
+                        ..EntitySnapshot::default()
+                    },
+                    ..EntitySnapshotFull::default()
+                }))
+            }
+        }
+    }
+
+    /// Instantané complet du joueur pour `PlayerLocatedFull`, `using_item` et
+    /// les prédicats `player` (`PlayerPredicate` : niveau, mode de jeu,
+    /// recettes connues, advancements, entité visée ; véhicule ; effets).
+    pub(crate) fn advancement_player_full_snapshot(
+        &self,
+        location: Option<crate::advancements::LocationSnapshot>,
+        stepping_on: Option<crate::advancements::LocationSnapshot>,
+        equipment: Option<crate::advancements::EquipmentSnapshot>,
+        flags: Option<crate::advancements::EntityFlagsSnapshot>,
+        reference: Option<(f64, f64, f64)>,
+    ) -> Option<crate::advancements::EntitySnapshotFull> {
+        use crate::advancements::{
+            AdvancementProgressSnapshot, EntitySnapshot, EntitySnapshotFull,
+            EntitySubPredicateSnapshot, LocationSnapshot, PlayerPredicateSnapshot,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+        let player = self.player?;
+        let dimension = location
+            .as_ref()
+            .map(|loc| loc.dimension.clone())
+            .or_else(|| {
+                self.world
+                    .try_lock()
+                    .ok()
+                    .map(|world| world.dimension_key.as_str().to_string())
+                    .or_else(|| advancement_cached_dimension(self))
+            })
+            .unwrap_or_else(|| "minecraft:overworld".to_string());
+        let reference = reference.or(Some((
+            player.position.x as f64,
+            player.position.y as f64,
+            player.position.z as f64,
+        )));
+        let location = location.unwrap_or_else(|| LocationSnapshot {
+            x: player.position.x as f64,
+            y: player.position.y as f64,
+            z: player.position.z as f64,
+            dimension: dimension.clone(),
+            ..LocationSnapshot::default()
+        });
+        let looking_at = self
+            .advancement_looking_at(
+                player.eye_position(),
+                player.camera.forward_vector(),
+                &dimension,
+                reference,
+            )
+            .map(Box::new);
+        let recipes: BTreeSet<String> = crate::minecraft_data::book_recipes()
+            .into_iter()
+            .filter(|recipe| crate::container::recipe_book::is_known(*recipe))
+            .filter_map(Self::advancement_recipe_identifier)
+            .collect();
+        let advancements: BTreeMap<String, AdvancementProgressSnapshot> = self
+            .worlds
+            .java_advancements
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id.strip_prefix("minecraft:").unwrap_or(&entry.id).to_string(),
+                    AdvancementProgressSnapshot {
+                        done: entry.done,
+                        done_criteria: entry.criteria.keys().cloned().collect(),
+                    },
+                )
+            })
+            .collect();
+        let player_predicate = PlayerPredicateSnapshot {
+            level: Some(self.worlds.experience.level),
+            game_mode: Some(self.game_mode.name().to_string()),
+            // Le compteur `StatsCounter` complet n'est pas exposé par l'API
+            // statistiques ; liste vide = toutes les stats absentes valent 0.
+            stats: Some(Vec::new()),
+            recipes: Some(recipes),
+            advancements: Some(advancements),
+            looking_at,
+        };
+        let vehicle = self.advancement_vehicle_snapshot(&dimension, reference);
+        Some(EntitySnapshotFull {
+            base: EntitySnapshot {
+                kind: "player".to_string(),
+                location: Some(location),
+                stepping_on,
+                equipment,
+                flags,
+                reference,
+                nbt: None,
+            },
+            effects: Some(self.advancement_effects_snapshot()),
+            sub_predicate: Some(EntitySubPredicateSnapshot::Player(Box::new(player_predicate))),
+            vehicle,
+            passengers: Vec::new(),
+            targeted_entity: None,
+            team: None,
+        })
+    }
+
+    fn advancement_self_full_snapshot(&self) -> Option<crate::advancements::EntitySnapshotFull> {
+        self.advancement_player_full_snapshot(
+            None,
+            None,
+            Some(self.advancement_equipment_snapshot()),
+            self.player.map(|player| crate::advancements::EntityFlagsSnapshot {
+                on_fire: self.player_health.is_on_fire(),
+                sneaking: player.sneaking,
+                sprinting: player.sprinting,
+                swimming: player.swimming,
+                baby: false,
+            }),
+            None,
+        )
+    }
+
+    /// `item_used_on_block` (`ItemUsedOnLocationTrigger`).
+    pub fn advancement_item_used_on_block(
+        &mut self,
+        location: crate::advancements::LocationSnapshot,
+        item: crate::advancements::ItemSnapshot,
+        context: Option<crate::advancements::BlockContext>,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::ItemUsedOnBlock {
+                location: Box::new(location),
+                item,
+                context: context.map(Box::new),
+            },
+        )
+    }
+
+    /// `allay_drop_item_on_block` (`ItemUsedOnLocationTrigger`).
+    pub fn advancement_allay_drop_item_on_block(
+        &mut self,
+        location: crate::advancements::LocationSnapshot,
+        item: crate::advancements::ItemSnapshot,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::AllayDropItemOnBlock {
+                location: Box::new(location),
+                item,
+            },
+        )
+    }
+
+    /// `filled_bucket` (`BucketItem`/`Bucketable`).
+    pub fn advancement_filled_bucket(&mut self, item: crate::advancements::ItemSnapshot) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::FilledBucket(item))
+    }
+
+    /// `player_interacted_with_entity`.
+    pub fn advancement_player_interacted_with_entity(
+        &mut self,
+        item: crate::advancements::ItemSnapshot,
+        entity: crate::advancements::EntitySnapshotFull,
+    ) -> bool {
+        let Some(player) = self.advancement_self_full_snapshot() else {
+            return false;
+        };
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::PlayerInteractedWithEntity {
+                item,
+                entity: Box::new(entity),
+                player: Box::new(player),
+            },
+        )
+    }
+
+    /// `using_item` (`ServerPlayer.updateUsingItem`) avec l'entité visée.
+    pub fn advancement_using_item(&mut self, item: crate::advancements::ItemSnapshot) -> bool {
+        let Some(player) = self.advancement_self_full_snapshot() else {
+            return false;
+        };
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::UsingItem {
+            item,
+            player: Box::new(player),
+        })
+    }
+
+    /// `tame_animal`.
+    pub fn advancement_tame_animal(
+        &mut self,
+        entity: crate::advancements::EntitySnapshotFull,
+    ) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::TameAnimal(
+            Box::new(entity),
+        ))
+    }
+
+    /// `bred_animals`.
+    pub fn advancement_bred_animals(
+        &mut self,
+        parent: crate::advancements::EntitySnapshotFull,
+        partner: crate::advancements::EntitySnapshotFull,
+        child: Option<crate::advancements::EntitySnapshotFull>,
+    ) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::BredAnimals {
+            parent: Box::new(parent),
+            partner: Box::new(partner),
+            child: child.map(Box::new),
+        })
+    }
+
+    /// `recipe_crafted` (`recipe_id` + ingrédients consommés).
+    pub fn advancement_recipe_crafted(
+        &mut self,
+        recipe: &str,
+        ingredients: Vec<crate::advancements::ItemSnapshot>,
+    ) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::RecipeCrafted {
+            recipe: recipe.strip_prefix("minecraft:").unwrap_or(recipe).to_string(),
+            ingredients,
+        })
+    }
+
+    /// `player_generates_container_loot`.
+    pub fn advancement_container_loot(&mut self, loot_table: &str) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::ContainerLoot(
+            loot_table
+                .strip_prefix("minecraft:")
+                .unwrap_or(loot_table)
+                .to_string(),
+        ))
+    }
+
+    /// `shot_crossbow`.
+    pub fn advancement_shot_crossbow(&mut self, item: crate::advancements::ItemSnapshot) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::ShotCrossbow(
+            item,
+        ))
+    }
+
+    /// `killed_by_crossbow`.
+    pub fn advancement_killed_by_crossbow(
+        &mut self,
+        victims: Vec<crate::advancements::EntitySnapshotFull>,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::KilledByCrossbow(victims),
+        )
+    }
+
+    /// `channeled_lightning`.
+    pub fn advancement_channeled_lightning(
+        &mut self,
+        victims: Vec<crate::advancements::EntitySnapshotFull>,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::ChanneledLightning(victims),
+        )
+    }
+
+    /// `target_hit`.
+    pub fn advancement_target_hit(
+        &mut self,
+        projectile: crate::advancements::EntitySnapshotFull,
+        signal_strength: i32,
+    ) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::TargetHit {
+            projectile: Box::new(projectile),
+            signal_strength,
+        })
+    }
+
+    /// `used_totem`.
+    pub fn advancement_used_totem(&mut self, item: crate::advancements::ItemSnapshot) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::UsedTotem(item))
+    }
+
+    /// `cured_zombie_villager`.
+    pub fn advancement_cured_zombie_villager(
+        &mut self,
+        zombie: crate::advancements::EntitySnapshotFull,
+        villager: crate::advancements::EntitySnapshotFull,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::CuredZombieVillager {
+                zombie: Box::new(zombie),
+                villager: Box::new(villager),
+            },
+        )
+    }
+
+    /// `brewed_potion` (`potion` optionnel).
+    pub fn advancement_brewed_potion(&mut self, potion: Option<&str>) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::BrewedPotion {
+            potion: potion.map(|p| p.strip_prefix("minecraft:").unwrap_or(p).to_string()),
+        })
+    }
+
+    /// `item_durability_changed`.
+    pub fn advancement_item_durability_changed(
+        &mut self,
+        item: crate::advancements::ItemSnapshot,
+        old_damage: u16,
+        new_damage: u16,
+    ) -> bool {
+        let player = self.advancement_self_full_snapshot();
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::ItemDurabilityChanged {
+                item,
+                old_damage,
+                new_damage,
+                player: player.map(Box::new),
+            },
+        )
+    }
+
+    /// `started_riding` (instantané joueur avec véhicule).
+    pub fn advancement_started_riding(&mut self) -> bool {
+        let Some(player) = self.advancement_self_full_snapshot() else {
+            return false;
+        };
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::StartRiding {
+            player: Box::new(player),
+        })
+    }
+
+    /// `bee_nest_destroyed`.
+    pub fn advancement_bee_nest_destroyed(
+        &mut self,
+        block: &str,
+        item: crate::advancements::ItemSnapshot,
+        num_bees_inside: i32,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::BeeNestDestroyed {
+                block: block.to_string(),
+                item,
+                num_bees_inside,
+            },
+        )
+    }
+
+    /// `summoned_entity`.
+    pub fn advancement_summoned_entity(
+        &mut self,
+        entity: crate::advancements::EntitySnapshotFull,
+    ) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::SummonedEntity(
+            Box::new(entity),
+        ))
+    }
+
+    /// `player_hurt_entity`.
+    pub fn advancement_player_hurt_entity(
+        &mut self,
+        entity: crate::advancements::EntitySnapshotFull,
+        damage_source: crate::advancements::DamageSourceSnapshot,
+        dealt: f32,
+        taken: f32,
+        blocked: bool,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::PlayerHurtEntity {
+                entity: Box::new(entity),
+                damage_source: Box::new(damage_source),
+                dealt,
+                taken,
+                blocked,
+            },
+        )
+    }
+
+    /// `entity_hurt_player`.
+    pub fn advancement_entity_hurt_player(
+        &mut self,
+        damage_source: crate::advancements::DamageSourceSnapshot,
+        dealt: f32,
+        taken: f32,
+        blocked: bool,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::EntityHurtPlayer {
+                damage_source: Box::new(damage_source),
+                dealt,
+                taken,
+                blocked,
+            },
+        )
+    }
+
+    /// `construct_beacon`.
+    pub fn advancement_construct_beacon(&mut self, level: i32) -> bool {
+        self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::ConstructBeacon(
+            level,
+        ))
+    }
+
+    /// `kill_mob_near_sculk_catalyst`.
+    pub fn advancement_kill_mob_near_sculk_catalyst(
+        &mut self,
+        entity: Option<crate::advancements::EntitySnapshotFull>,
+        damage_source: Option<crate::advancements::DamageSourceSnapshot>,
+    ) -> bool {
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::KillMobNearSculkCatalyst {
+                entity: entity.map(Box::new),
+                damage_source: damage_source.map(Box::new),
+            },
+        )
+    }
+
+    /// `fishing_rod_hooked` : `rod`, entité ferrée (ou hameçon), butin.
+    pub fn advancement_fishing_rod_hooked(
+        &mut self,
+        rod: crate::advancements::ItemSnapshot,
+        hooked_item: Option<crate::advancements::ItemSnapshot>,
+        loot: Vec<crate::advancements::ItemSnapshot>,
+        hooked_entity: Option<crate::advancements::EntitySnapshotFull>,
+    ) -> bool {
+        let dimension = advancement_current_dimension(self);
+        let reference = self.player.map(|p| {
+            (
+                p.position.x as f64,
+                p.position.y as f64,
+                p.position.z as f64,
+            )
+        });
+        let entity = hooked_entity.unwrap_or_else(|| {
+            use crate::advancements::{
+                EntityFlagsSnapshot, EntitySnapshot, EntitySnapshotFull, LocationSnapshot,
+            };
+            let (x, y, z) = reference.unwrap_or((0.0, 64.0, 0.0));
+            EntitySnapshotFull {
+                base: EntitySnapshot {
+                    kind: "fishing_bobber".to_string(),
+                    location: Some(LocationSnapshot {
+                        x,
+                        y,
+                        z,
+                        dimension,
+                        ..LocationSnapshot::default()
+                    }),
+                    flags: Some(EntityFlagsSnapshot::default()),
+                    reference,
+                    ..EntitySnapshot::default()
+                },
+                ..EntitySnapshotFull::default()
+            }
+        });
+        self.apply_advancement_trigger(
+            &crate::advancements::AdvancementTrigger::FishingRodHooked {
+                rod,
+                entity: Box::new(entity),
+                hooked_item,
+                loot,
+            },
+        )
+    }
+
     /// `recipe_unlocked` (`ServerRecipeBook.addRecipes`).
     pub fn advancement_recipe_unlocked(&mut self, recipe: &str) -> bool {
         self.apply_advancement_trigger(
@@ -3286,27 +4195,143 @@ impl App {
         self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::Tick)
     }
 
+    /// Applique les déclencheurs capturés dans `entity::breeding` depuis le
+    /// dernier armement (`begin_advancement_capture`).
+    pub(crate) fn apply_breeding_advancements(&mut self) {
+        for trigger in crate::entity::breeding::end_advancement_capture() {
+            self.apply_advancement_trigger(&trigger);
+        }
+    }
+
+    /// `LightningBolt.tick` → `LIGHTNING_STRIKE.trigger(player, bolt, list)` :
+    /// émet pour chaque éclair après son premier tick (feu et dégâts comptés),
+    /// une seule fois par graine de flash, avec les entités vivantes proches
+    /// comme `bystander` (`AABB ±3 / −3..+9`).
+    pub(crate) fn advance_lightning_advancements(&mut self) {
+        use crate::advancements::{
+            AdvancementTrigger, EntityFlagsSnapshot, EntitySnapshot, EntitySnapshotFull,
+            EntitySubPredicateSnapshot, LightningBoltSnapshot, LocationSnapshot,
+        };
+        let dimension = advancement_current_dimension(self);
+        let player_reference = self.player.map(|p| {
+            (
+                p.position.x as f64,
+                p.position.y as f64,
+                p.position.z as f64,
+            )
+        });
+        let app_key = self as *const App as usize;
+        let mut triggers: Vec<AdvancementTrigger> = Vec::new();
+        for bolt in &self.worlds.lightnings {
+            // `life == 2` = éclair tout juste créé, pas encore tické (le feu
+            // n'est pas encore compté). On émet après le premier tick (`life == 1`)
+            // et une seule fois par graine (`seed` change à chaque reprise).
+            if bolt.visual_only || bolt.life != 1 {
+                continue;
+            }
+            let key = (
+                app_key,
+                bolt.position.x.to_bits(),
+                bolt.position.y.to_bits(),
+                bolt.position.z.to_bits(),
+                bolt.seed,
+            );
+            let fresh = ADVANCEMENT_LIGHTNING_KEYS.with(|keys| keys.borrow_mut().insert(key));
+            if !fresh {
+                continue;
+            }
+            let center = bolt.position;
+            let (min, max) = bolt.damage_bounds();
+            let mut bystanders: Vec<EntitySnapshotFull> = Vec::new();
+            for mob in &self.mobs {
+                if mob.is_dead() {
+                    continue;
+                }
+                let aabb = mob.aabb();
+                if aabb.max.x >= min.x
+                    && aabb.min.x <= max.x
+                    && aabb.max.y >= min.y
+                    && aabb.min.y <= max.y
+                    && aabb.max.z >= min.z
+                    && aabb.min.z <= max.z
+                {
+                    bystanders.push(Self::advancement_mob_snapshot_full(
+                        mob,
+                        player_reference,
+                        &dimension,
+                    ));
+                }
+            }
+            if let Some(player) = self.player {
+                if player.position.x + 0.3 >= min.x
+                    && player.position.x - 0.3 <= max.x
+                    && player.position.y + 1.8 >= min.y
+                    && player.position.y <= max.y
+                    && player.position.z + 0.3 >= min.z
+                    && player.position.z - 0.3 <= max.z
+                {
+                    if let Some(snapshot) = self.advancement_self_full_snapshot() {
+                        bystanders.push(snapshot);
+                    }
+                }
+            }
+            let lightning = EntitySnapshotFull {
+                base: EntitySnapshot {
+                    kind: "lightning_bolt".to_string(),
+                    location: Some(LocationSnapshot {
+                        x: center.x as f64,
+                        y: center.y as f64,
+                        z: center.z as f64,
+                        dimension: dimension.clone(),
+                        ..LocationSnapshot::default()
+                    }),
+                    flags: Some(EntityFlagsSnapshot::default()),
+                    reference: player_reference,
+                    ..EntitySnapshot::default()
+                },
+                effects: Some(Vec::new()),
+                sub_predicate: Some(EntitySubPredicateSnapshot::Lightning(
+                    LightningBoltSnapshot {
+                        blocks_set_on_fire: bolt.blocks_set_on_fire as i32,
+                        entity_struck: Vec::new(),
+                    },
+                )),
+                vehicle: None,
+                passengers: Vec::new(),
+                targeted_entity: None,
+                team: None,
+            };
+            triggers.push(AdvancementTrigger::LightningStrike {
+                lightning: Box::new(lightning),
+                bystanders,
+            });
+        }
+        for trigger in triggers {
+            self.apply_advancement_trigger(&trigger);
+        }
+    }
+
     /// Tick des critères automatiques (`ServerPlayer.tick`/`doTick`) :
     /// `tick` à chaque tick, `location` tous les 20 ticks, `enter_block` pour
     /// les blocs occupés par le joueur. Appelé par la boucle à tick fixe.
     pub fn tick_advancement_triggers(&mut self) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static LOCATION_TICKS: AtomicU64 = AtomicU64::new(0);
-        let tick = LOCATION_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-
         // `CriteriaTriggers.TICK.trigger(this)` : chaque tick.
         self.advancement_tick();
 
-        let Some((x, y, z, eye_y)) = self.player.as_ref().map(|player| {
-            (
-                player.position.x as f64,
-                player.position.y as f64,
-                player.position.z as f64,
-                player.eye_position().y as f64,
-            )
-        }) else {
+        let Some(player) = self.player else {
             return;
         };
+        let (x, y, z) = (
+            player.position.x as f64,
+            player.position.y as f64,
+            player.position.z as f64,
+        );
+        let eye_y = player.eye_position().y as f64;
+        let pos_tuple = (x, y, z);
+        let alive = !self.dead && self.player_health.health > 0.0;
+        let fall_distance = player.fall_distance;
+        let riding = player.riding;
+
         // `Entity.checkInsideBlocks` → `onInsideBlock` : blocs aux pieds et aux
         // yeux (eau, portail de l'End…), avec l'état exact.
         let mut blocks: Vec<(&'static str, u16)> = Vec::new();
@@ -3317,9 +4342,9 @@ impl App {
         {
             if let Ok(world) = self.world.lock() {
                 let bx = x.floor() as i32;
-                let by = y.floor() as i32;
+                let by0 = y.floor() as i32;
                 let bz = z.floor() as i32;
-                for by in [y.floor() as i32, eye_y.floor() as i32] {
+                for by in [by0, eye_y.floor() as i32] {
                     let state = world.get_state_world(bx, by, bz);
                     let name = crate::minecraft_data::block_name(
                         crate::world::block::block_of_state(state),
@@ -3328,11 +4353,11 @@ impl App {
                         blocks.push((name, state));
                     }
                 }
-                let state = world.get_state_world(bx, by, bz);
+                let state = world.get_state_world(bx, by0, bz);
                 let block_name = crate::minecraft_data::block_name(
                     crate::world::block::block_of_state(state),
                 );
-                let light = world.get_light_world(bx, by, bz);
+                let light = world.get_light_world(bx, by0, bz);
                 let sky = light >> 4;
                 let block_light = light & 0x0F;
                 let fluid = crate::world::fluid::fluid_of_state_or_waterlogged(state)
@@ -3340,7 +4365,7 @@ impl App {
                 // `CampfireBlock.isSmokeyPos` (5 blocs sous la position).
                 let mut smokey = false;
                 for i in 1..=5 {
-                    let below = world.get_state_world(bx, by - i, bz);
+                    let below = world.get_state_world(bx, by0 - i, bz);
                     let name = crate::minecraft_data::block_name(
                         crate::world::block::block_of_state(below),
                     );
@@ -3360,7 +4385,7 @@ impl App {
                     light: Some(i32::from(sky.max(block_light))),
                     block: Some(block_name.to_string()),
                     block_state: Some(state),
-                    block_nbt: crate::command::commands::block_nbt_in(&world, (bx, by, bz)),
+                    block_nbt: crate::command::commands::block_nbt_in(&world, (bx, by0, bz)),
                     fluid,
                     fluid_state,
                     smokey: Some(smokey),
@@ -3368,9 +4393,9 @@ impl App {
                 };
                 if let Some(dim) = world.dimension_key.builtin_dim() {
                     let seed = world.generator.seed();
-                    snapshot.biome = crate::advancements::biome_key_at(seed, dim, bx, by, bz);
+                    snapshot.biome = crate::advancements::biome_key_at(seed, dim, bx, by0, bz);
                     snapshot.structure =
-                        crate::advancements::structure_key_at(seed, dim, bx, by, bz);
+                        crate::advancements::structure_key_at(seed, dim, bx, by0, bz);
                 }
                 location = Some(snapshot);
                 // `Entity.getOnPos` : bloc sous les pieds, centre du bloc.
@@ -3394,31 +4419,221 @@ impl App {
                 });
             }
         }
+        let dimension = location
+            .as_ref()
+            .map(|snapshot| snapshot.dimension.clone())
+            .unwrap_or_else(|| {
+                self.world
+                    .lock()
+                    .ok()
+                    .map(|world| world.dimension_key.as_str().to_string())
+                    .unwrap_or_else(|| "minecraft:overworld".to_string())
+            });
+        let flags = Some(crate::advancements::EntityFlagsSnapshot {
+            on_fire: self.player_health.is_on_fire(),
+            sneaking: player.sneaking,
+            sprinting: player.sprinting,
+            swimming: player.swimming,
+            baby: false,
+        });
+
+        // État par `App` des déclencheurs à mémoire (`ServerPlayer.tick`).
+        let app_key = self as *const App as usize;
+        let mut state = ADVANCEMENT_TICK_STATES
+            .with(|states| states.borrow_mut().remove(&app_key))
+            .unwrap_or_default();
+        state.tick = state.tick.wrapping_add(1);
+        let tick = state.tick;
+        let mut triggers: Vec<crate::advancements::AdvancementTrigger> = Vec::new();
+        let mut start_riding = false;
+
+        // `ServerPlayer.triggerDimensionChangeTriggers` : mémorise la position
+        // d'entrée dans le Nether, puis déclenche `nether_travel` au retour.
+        if let Some(previous) = state.last_dimension.clone() {
+            if !advancement_same_dimension(&previous, &dimension) {
+                if advancement_same_dimension(&previous, "minecraft:overworld")
+                    && advancement_same_dimension(&dimension, "minecraft:the_nether")
+                {
+                    state.entered_nether = Some((pos_tuple, dimension.clone()));
+                }
+                if advancement_same_dimension(&previous, "minecraft:the_nether")
+                    && advancement_same_dimension(&dimension, "minecraft:overworld")
+                {
+                    if let Some((start, _)) = state.entered_nether.take() {
+                        triggers.push(crate::advancements::AdvancementTrigger::NetherTravel {
+                            start: Box::new(crate::advancements::LocationSnapshot {
+                                x: start.0,
+                                y: start.1,
+                                z: start.2,
+                                dimension: dimension.clone(),
+                                ..crate::advancements::LocationSnapshot::default()
+                            }),
+                            end: Box::new(crate::advancements::LocationSnapshot {
+                                x,
+                                y,
+                                z,
+                                dimension: dimension.clone(),
+                                ..crate::advancements::LocationSnapshot::default()
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+        if !advancement_same_dimension(&dimension, "minecraft:the_nether") {
+            state.entered_nether = None;
+        }
+        state.last_dimension = Some(dimension.clone());
+
+        // `Entity.startRiding` : passage d'aucun véhicule à un véhicule.
+        if !state.riding_initialized {
+            state.riding_initialized = true;
+            state.last_riding = Some(riding);
+        } else {
+            if state.last_riding == Some(None) && riding.is_some() {
+                start_riding = true;
+            }
+            state.last_riding = Some(riding);
+        }
+
+        // `ServerPlayer.trackStartFallingPosition` / `resetFallDistance` :
+        // `startingToFallPosition` mémorisé dès `fallDistance > 0`, puis
+        // `fall_from_height` au premier tick où la chute est réinitialisée.
+        if let Some((start, start_dim)) = state.fall_start.clone() {
+            if fall_distance <= 0.0 {
+                state.fall_start = None;
+                if alive {
+                    let start_location = crate::advancements::LocationSnapshot {
+                        x: start.0,
+                        y: start.1,
+                        z: start.2,
+                        dimension: start_dim,
+                        ..crate::advancements::LocationSnapshot::default()
+                    };
+                    if let Some(player_snapshot) = self.advancement_player_full_snapshot(
+                        location.clone(),
+                        stepping_on.clone(),
+                        Some(self.advancement_equipment_snapshot()),
+                        flags.clone(),
+                        Some(pos_tuple),
+                    ) {
+                        triggers.push(crate::advancements::AdvancementTrigger::FallFromHeight {
+                            start: Box::new(start_location),
+                            player: Box::new(player_snapshot),
+                        });
+                    }
+                }
+            }
+        } else if fall_distance > 0.0 {
+            state.fall_start = Some((pos_tuple, dimension.clone()));
+        }
+
+        // `ServerPlayer.onEffectAdded(LEVITATION)` + `tick` :
+        // `LEVITATION.trigger(this, levitationStartPos, duration)` chaque tick
+        // tant que l'effet est actif.
+        if crate::entity::effect::levitation_level(&self.worlds.effects) > 0 {
+            match &mut state.levitation_start {
+                None => state.levitation_start = Some((pos_tuple, tick, dimension.clone())),
+                Some((start, start_tick, _)) => {
+                    triggers.push(crate::advancements::AdvancementTrigger::Levitation {
+                        start: *start,
+                        end: pos_tuple,
+                        duration: tick.saturating_sub(*start_tick) as i32,
+                    });
+                }
+            }
+        } else {
+            state.levitation_start = None;
+        }
+
+        // `ServerPlayer.trackEnteredOrExitedLavaOnVehicle` : véhicule dans la
+        // lave → mémorise la position d'entrée puis déclenche chaque tick.
+        let vehicle_in_lava = if let Some(riding) = riding {
+            let vehicle_pos = match riding {
+                crate::world::vehicle::VehicleRef::Boat(i) => {
+                    self.worlds.boats.get(i).map(|boat| boat.position)
+                }
+                crate::world::vehicle::VehicleRef::Minecart(i) => {
+                    self.worlds.minecarts.get(i).map(|cart| cart.position)
+                }
+                crate::world::vehicle::VehicleRef::Horse(i) => {
+                    self.mobs.get(i).map(|mob| mob.position)
+                }
+            };
+            vehicle_pos.and_then(|position| {
+                let state = self.world.lock().ok()?.get_state_world(
+                    position.x.floor() as i32,
+                    position.y.floor() as i32,
+                    position.z.floor() as i32,
+                );
+                Some(
+                    crate::world::fluid::fluid_of_state(state)
+                        == Some(crate::world::fluid::FluidKind::Lava),
+                )
+            })
+        } else {
+            None
+        };
+        if vehicle_in_lava == Some(true) {
+            if let Some((start, start_dim)) = state.lava_start.clone() {
+                if let Some(player_snapshot) = self.advancement_self_full_snapshot() {
+                    triggers.push(crate::advancements::AdvancementTrigger::RideEntityInLava {
+                        start: Box::new(crate::advancements::LocationSnapshot {
+                            x: start.0,
+                            y: start.1,
+                            z: start.2,
+                            dimension: start_dim,
+                            ..crate::advancements::LocationSnapshot::default()
+                        }),
+                        player: Box::new(player_snapshot),
+                    });
+                }
+            } else {
+                state.lava_start = Some((pos_tuple, dimension.clone()));
+            }
+        } else {
+            state.lava_start = None;
+        }
+
+        // `HoneyBlock.entityInside` : glissement toutes les 20 ticks.
+        if tick % 20 == 0 {
+            if let Ok(world) = self.world.lock() {
+                if let Some((block, block_state)) =
+                    advancement_honey_slide_state(&world, &player)
+                {
+                    triggers.push(crate::advancements::AdvancementTrigger::SlideDownBlock {
+                        block: block.to_string(),
+                        state: block_state,
+                    });
+                }
+            }
+        }
+
+        ADVANCEMENT_TICK_STATES.with(|states| {
+            states.borrow_mut().insert(app_key, state);
+        });
+        for trigger in triggers {
+            self.apply_advancement_trigger(&trigger);
+        }
         // `CriteriaTriggers.LOCATION.trigger(this)` : `tickCount % 20 == 0`.
         if tick % 20 == 0 {
             if let Some(location) = location {
-                let snapshot = crate::advancements::EntitySnapshot {
-                    kind: "player".to_string(),
-                    location: Some(location),
+                if let Some(snapshot) = self.advancement_player_full_snapshot(
+                    Some(location),
                     stepping_on,
-                    equipment: Some(self.advancement_equipment_snapshot()),
-                    flags: self.player.as_ref().map(|player| {
-                        crate::advancements::EntityFlagsSnapshot {
-                            on_fire: self.player_health.is_on_fire(),
-                            sneaking: player.sneaking,
-                            sprinting: player.sprinting,
-                            swimming: player.swimming,
-                            baby: false,
-                        }
-                    }),
-                    reference: Some((x, y, z)),
-                    nbt: None,
-                };
-                self.advancement_player_located(snapshot);
+                    Some(self.advancement_equipment_snapshot()),
+                    flags,
+                    Some(pos_tuple),
+                ) {
+                    self.advancement_player_located_full(snapshot);
+                }
             }
         }
         for (block, state) in blocks {
             self.advancement_block_entered_state(block, state);
+        }
+        if start_riding {
+            self.advancement_started_riding();
         }
     }
 
@@ -5431,6 +6646,9 @@ impl App {
         let Some(slot) = slot else {
             return false;
         };
+        let totem_meta = self.inventory.meta(slot).cloned();
+        let totem_snapshot =
+            Self::advancement_item_snapshot(self.inventory.slots[slot], totem_meta.as_ref());
 
         // `itemstack1.shrink(1)` ; un totem est `stacksTo(1)`.
         self.inventory.slots[slot].count = self.inventory.slots[slot].count.saturating_sub(1);
@@ -5471,6 +6689,10 @@ impl App {
         }
         if let Some(audio) = &mut self.audio {
             audio.play_at(crate::audio::SoundEvent::TotemUse, sound_pos);
+        }
+        // `LivingEntity.checkTotemDeathProtection` : `USED_TOTEM.trigger`.
+        if let Some(snapshot) = totem_snapshot {
+            self.advancement_used_totem(snapshot);
         }
         true
     }
@@ -6051,7 +7273,10 @@ impl App {
         // monture sauvage (`mobInteract` + `Item.interactLivingEntity`),
         // avant la selle et la monte pour que la nourriture primer (Vanilla
         // `Horse.mobInteract` teste `isFood` avant `super.mobInteract`).
-        if self.try_interact_nearest_mob() {
+        crate::entity::breeding::begin_advancement_capture();
+        let interacted_mob = self.try_interact_nearest_mob();
+        self.apply_breeding_advancements();
+        if interacted_mob {
             return true;
         }
         // Cheval : selle/armure/coffre ou monte (`AbstractHorse.mobInteract`),
@@ -6907,6 +8132,13 @@ impl App {
     /// plein). Hors créatif : la pile perd un exemplaire ; si la main devient
     /// vide, `filled` la remplace, sinon il part dans l'inventaire ou au sol.
     pub(crate) fn apply_filled_result(&mut self, item_name: &str) {
+        // `BucketItem.turnBottleIntoItem` / `Bucketable.bucketMobPickup` :
+        // `FILLED_BUCKET.trigger(player, filledStack)` (seaux uniquement).
+        if item_name.ends_with("_bucket") {
+            if let Some(snapshot) = Self::advancement_item_snapshot_named(item_name) {
+                self.advancement_filled_bucket(snapshot);
+            }
+        }
         let Some((stack, meta)) = Self::named_result_stack(item_name) else {
             return;
         };
@@ -7502,9 +8734,46 @@ impl App {
             if self.worlds.fishing.is_biting() {
                 let slot = self.inventory.hotbar_selected;
                 let mut rod = self.inventory.slots[slot];
+                let rod_meta = self.inventory.meta(slot).cloned();
+                let rod_before_snapshot =
+                    Self::advancement_item_snapshot(rod, rod_meta.as_ref());
+                let old_damage = rod.damage;
                 let caught = self.worlds.fishing.catch_with_rod(&mut rod);
                 self.inventory.slots[slot] = rod;
                 if let Some(caught) = caught {
+                    // `FishingHook.retrieve` → `FISHING_ROD_HOOKED.trigger(...)`
+                    // (canne avant usure, butin de la table `gameplay/fishing`).
+                    let loot_snapshots: Vec<crate::advancements::ItemSnapshot> = caught
+                        .loot
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, stack)| {
+                            let meta = caught
+                                .loot_meta
+                                .get(i)
+                                .and_then(|entry| entry.as_ref())
+                                .filter(|meta| !meta.is_empty());
+                            Self::advancement_item_snapshot(*stack, meta)
+                        })
+                        .collect();
+                    if let Some(rod_snapshot) = rod_before_snapshot.clone() {
+                        self.advancement_fishing_rod_hooked(
+                            rod_snapshot,
+                            None,
+                            loot_snapshots,
+                            None,
+                        );
+                    }
+                    // `FishingRodItem.use` : `hurtAndBreak` après `retrieve`.
+                    if rod.damage != old_damage {
+                        if let Some(rod_snapshot) = rod_before_snapshot {
+                            self.advancement_item_durability_changed(
+                                rod_snapshot,
+                                old_damage,
+                                rod.damage,
+                            );
+                        }
+                    }
                     self.worlds.fishing_xp = self.worlds.fishing_xp.saturating_add(caught.xp);
                     self.worlds.experience.add_points(caught.xp as i32);
                     self.apply_mending();
@@ -7606,6 +8875,11 @@ impl App {
         if stack.is_empty() || stack.id != state.item_id || stack.item != state.is_item {
             self.player_health.use_item = None; // item changé : pas de tir
             return;
+        }
+        // `ServerPlayer.updateUsingItem` : `USING_ITEM.trigger(this, stack)`
+        // à chaque tick où l'utilisation continue (longue-vue, arc, etc.).
+        if let Some(snapshot) = Self::advancement_item_snapshot(stack, self.inventory.held_meta()) {
+            self.advancement_using_item(snapshot);
         }
         if is_bow_stack(&stack) {
             if !held {
@@ -8488,6 +9762,8 @@ impl App {
         if !meta.crossbow_charged() {
             return;
         }
+        let crossbow_snapshot = Self::advancement_item_snapshot(stack, Some(&meta));
+        let old_crossbow_damage = stack.damage;
         let Some(player) = self.player else { return };
         let creative = self.game_mode.is_creative_like();
         let eye = player.eye_position();
@@ -8561,6 +9837,10 @@ impl App {
         // `CrossbowItem.onCrossbowShot` :
         // `awardStat(Stats.ITEM_USED.get(item))` (une fois par salve).
         self.award_stat_item_used(stack);
+        // `CrossbowItem.onCrossbowShot` : `SHOT_CROSSBOW.trigger(player, stack)`.
+        if let Some(snapshot) = crossbow_snapshot.clone() {
+            self.advancement_shot_crossbow(snapshot);
+        }
         // `onCrossbowShot` → `clearChargedProjectiles` + `setCharged(false)`.
         if let Some(mut m) = self.inventory.held_meta().cloned() {
             m.clear_charged_projectiles();
@@ -8575,6 +9855,19 @@ impl App {
                 .inventory
                 .damage_held_unbreaking(if firework { 3 } else { 1 }, &mut wear_rng);
             self.rng = wear_rng;
+            let new_damage = self
+                .inventory
+                .selected_stack()
+                .damage;
+            if new_damage != old_crossbow_damage {
+                if let Some(snapshot) = crossbow_snapshot {
+                    self.advancement_item_durability_changed(
+                        snapshot,
+                        old_crossbow_damage,
+                        new_damage,
+                    );
+                }
+            }
             if broke {
                 let slot = self.inventory.selected_slot();
                 self.inventory.set_meta(slot, None);
@@ -8745,6 +10038,61 @@ impl App {
                 cgmath::Vector3::new(bpos.0 as f32 + 0.5, bpos.1 as f32, bpos.2 as f32 + 0.5);
             let bolt = crate::entity::lightning::LightningBolt::new(center, false, &mut rng);
             self.worlds.lightnings.push(bolt);
+            // `LightningBolt.tick` : `CHANNELED_LIGHTNING.trigger(cause, list1)`
+            // avec les entités vivantes dans l'AABB `[x−3,y−3,z−3]..[x+3,y+9,z+3]`.
+            let dimension = self
+                .world
+                .lock()
+                .ok()
+                .map(|world| world.dimension_key.as_str().to_string())
+                .unwrap_or_else(|| "minecraft:overworld".to_string());
+            let player_reference = self.player.map(|p| {
+                (
+                    p.position.x as f64,
+                    p.position.y as f64,
+                    p.position.z as f64,
+                )
+            });
+            let min_x = center.x - 3.0;
+            let max_x = center.x + 3.0;
+            let min_y = center.y - 3.0;
+            let max_y = center.y + 9.0;
+            let min_z = center.z - 3.0;
+            let max_z = center.z + 3.0;
+            let mut victims: Vec<crate::advancements::EntitySnapshotFull> = Vec::new();
+            for mob in &self.mobs {
+                if mob.is_dead() {
+                    continue;
+                }
+                let aabb = mob.aabb();
+                if aabb.max.x >= min_x
+                    && aabb.min.x <= max_x
+                    && aabb.max.y >= min_y
+                    && aabb.min.y <= max_y
+                    && aabb.max.z >= min_z
+                    && aabb.min.z <= max_z
+                {
+                    victims.push(Self::advancement_mob_snapshot_full(
+                        mob,
+                        player_reference,
+                        &dimension,
+                    ));
+                }
+            }
+            if let Some(player) = self.player {
+                if player.position.x >= min_x - 0.3
+                    && player.position.x <= max_x + 0.3
+                    && player.position.y >= min_y - 1.8
+                    && player.position.y <= max_y
+                    && player.position.z >= min_z - 0.3
+                    && player.position.z <= max_z + 0.3
+                {
+                    if let Some(snapshot) = self.advancement_self_full_snapshot() {
+                        victims.push(snapshot);
+                    }
+                }
+            }
+            self.advancement_channeled_lightning(victims);
             self.play_named(
                 "item.trident.thunder",
                 [center.x, center.y + 1.0, center.z],
@@ -8968,6 +10316,27 @@ impl App {
                 );
             }
         }
+        let attack_dimension = self
+            .world
+            .lock()
+            .ok()
+            .map(|world| world.dimension_key.as_str().to_string())
+            .unwrap_or_else(|| "minecraft:overworld".to_string());
+        let attack_player_pos = (
+            player.position.x as f64,
+            player.position.y as f64,
+            player.position.z as f64,
+        );
+        let target_snapshot = Self::advancement_mob_snapshot_full(
+            &self.mobs[index],
+            Some(attack_player_pos),
+            &attack_dimension,
+        );
+        let weapon_before = Self::advancement_item_snapshot(
+            self.inventory.selected_stack(),
+            self.inventory.held_meta(),
+        );
+        let weapon_old_damage = self.inventory.selected_stack().damage;
         let mob = &mut self.mobs[index];
         // `Player.attack` (l.1095-1102) : Fire Aspect embrase brièvement la
         // cible avant `hurt` si elle ne brûle pas (`setSecondsOnFire(1)`) ;
@@ -9017,6 +10386,64 @@ impl App {
             );
         }
         let (kind, mob_pos, mob_height, dead) = (mob.kind, mob.position, mob.height(), mob.is_dead());
+        // `LivingEntity.hurt` → `PLAYER_HURT_ENTITY.trigger(player, target,
+        // damageSource, dealt, taken, blocked)`.
+        {
+            let attacker = crate::advancements::EntitySnapshotFull::new(
+                crate::advancements::EntitySnapshot {
+                    kind: "player".to_string(),
+                    location: Some(crate::advancements::LocationSnapshot {
+                        x: attack_player_pos.0,
+                        y: attack_player_pos.1,
+                        z: attack_player_pos.2,
+                        dimension: attack_dimension.clone(),
+                        ..crate::advancements::LocationSnapshot::default()
+                    }),
+                    reference: Some(attack_player_pos),
+                    ..crate::advancements::EntitySnapshot::default()
+                },
+            );
+            let damage_source = crate::advancements::DamageSourceSnapshot {
+                damage_type: Some("minecraft:player_attack".to_string()),
+                direct_entity: Some(Box::new(attacker.clone())),
+                source_entity: Some(Box::new(attacker)),
+            };
+            self.advancement_player_hurt_entity(target_snapshot, damage_source, damage, 0.0, false);
+        }
+        // `EntityKilledFull` : l'entité complète + `killing_blow` (source
+        // `player_attack`) alimentent `EntityPredicate` étendu et `KilledTrigger`.
+        if dead {
+            let attacker = crate::advancements::EntitySnapshotFull::new(
+                crate::advancements::EntitySnapshot {
+                    kind: "player".to_string(),
+                    location: Some(crate::advancements::LocationSnapshot {
+                        x: attack_player_pos.0,
+                        y: attack_player_pos.1,
+                        z: attack_player_pos.2,
+                        dimension: attack_dimension.clone(),
+                        ..crate::advancements::LocationSnapshot::default()
+                    }),
+                    reference: Some(attack_player_pos),
+                    ..crate::advancements::EntitySnapshot::default()
+                },
+            );
+            let damage_source = crate::advancements::DamageSourceSnapshot {
+                damage_type: Some("minecraft:player_attack".to_string()),
+                direct_entity: Some(Box::new(attacker.clone())),
+                source_entity: Some(Box::new(attacker)),
+            };
+            let killed_snapshot = Self::advancement_mob_snapshot_full(
+                &self.mobs[index],
+                Some(attack_player_pos),
+                &attack_dimension,
+            );
+            self.apply_advancement_trigger(
+                &crate::advancements::AdvancementTrigger::EntityKilledFull {
+                    entity: Box::new(killed_snapshot),
+                    damage_source: Some(Box::new(damage_source)),
+                },
+            );
+        }
         // `Player.attack` : `causeFoodExhaustion(0.1F)` après un coup réussi.
         self.player_health.food.add_exhaustion(0.1);
         // `Player.attack` (l.1078-1081) : quand un recul d'enchantement/sprint
@@ -9159,6 +10586,16 @@ impl App {
                 let mut rng = self.rng;
                 self.inventory.damage_held_unbreaking(wear, &mut rng);
                 self.rng = rng;
+                let new_damage = self.inventory.selected_stack().damage;
+                if new_damage != weapon_old_damage {
+                    if let Some(snapshot) = weapon_before {
+                        self.advancement_item_durability_changed(
+                            snapshot,
+                            weapon_old_damage,
+                            new_damage,
+                        );
+                    }
+                }
             }
         }
         true
@@ -9380,12 +10817,27 @@ impl App {
                 Err(_) => return,
             };
             let mut mined = false;
+            let mut beehive_event: Option<(String, crate::advancements::ItemSnapshot, i32)> = None;
             {
                 let id = world.get_block_world(bx, by, bz);
                 if id != crate::world::chunk::BLOCK_AIR {
                     // Contexte de butin : état **au moment de la casse** et cube
                     // 3×3×3 de voisins, capturés avant la mise à l'air.
                     let broken_state = world.get_state_world(bx, by, bz);
+                    // `BeehiveBlock.playerDestroy` → `BEE_NEST_DESTROYED.trigger`
+                    // (état du bloc, outil utilisé, nombre d'abeilles dedans).
+                    let break_block_name = crate::minecraft_data::block_name(id);
+                    if matches!(break_block_name, "beehive" | "bee_nest") {
+                        let occupants = crate::world::block_entity::beehive::occupant_count(
+                            crate::world::gen::feature::Pos::new(bx, by, bz),
+                        ) as i32;
+                        let tool = self.inventory.selected_stack();
+                        if let Some(snapshot) =
+                            Self::advancement_item_snapshot(tool, self.inventory.held_meta())
+                        {
+                            beehive_event = Some((break_block_name.to_string(), snapshot, occupants));
+                        }
+                    }
                     // `TntBlock.playerWillDestroy` : un TNT `unstable=true`
                     // cassé par un joueur hors créatif s'amorce (fuse 80) —
                     // le bloc est retiré ensuite et ne tombe pas (la table de
@@ -9597,6 +11049,9 @@ impl App {
                 }
             }
             drop(world);
+            if let Some((block, item, num_bees_inside)) = beehive_event {
+                self.advancement_bee_nest_destroyed(&block, item, num_bees_inside);
+            }
             // Cadres/tableaux accrochés au bloc cassé : `survives()` devient
             // faux → drop et retrait (`HangingEntity.tick`).
             if mined {
@@ -10758,7 +12213,22 @@ impl App {
                     &mut dirty,
                 )
             {
+                // `WitherSkullBlock.checkSpawn` → `SUMMONED_ENTITY.trigger`.
+                let summoned_snapshot = (mob.kind.path() == "wither").then(|| {
+                    Self::advancement_mob_snapshot_full(
+                        &mob,
+                        Some((
+                            player.position.x as f64,
+                            player.position.y as f64,
+                            player.position.z as f64,
+                        )),
+                        world.dimension_key.as_str(),
+                    )
+                });
                 self.mobs.push(mob);
+                if let Some(snapshot) = summoned_snapshot {
+                    self.advancement_summoned_entity(snapshot);
+                }
                 for key in dirty {
                     if let Some(mesher) = &self.mesher {
                         mesher.request_mesh(key);
@@ -10966,6 +12436,8 @@ impl App {
                         )));
                 }
             }
+            // `ServerPlayer.startSleepInBed` : `SLEPT_IN_BED.trigger(this)`.
+            self.apply_advancement_trigger(&crate::advancements::AdvancementTrigger::SleptInBed);
         }
         result
     }
@@ -11247,6 +12719,15 @@ impl App {
                         // `SignBlock.use` :
                         // `awardStat(Stats.ITEM_USED.get(item))`.
                         self.award_stat_item_used(held);
+                        // `ServerPlayerGameMode.useItemOn` → `ITEM_USED_ON_BLOCK`
+                        // (panneau, applicateur avant consommation).
+                        if let Some(item) =
+                            Self::advancement_item_snapshot(held, self.inventory.held_meta())
+                        {
+                            let location =
+                                advancement_block_location_snapshot(world, hit.block_pos, false);
+                            self.advancement_item_used_on_block(location, item, None);
+                        }
                         if !self.game_mode.is_creative_like() {
                             self.inventory.consume_held();
                         }
@@ -11750,6 +13231,7 @@ impl App {
                 return false;
             }
             let meta = self.inventory.held_meta().cloned();
+            let used_item = Self::advancement_item_snapshot(held, meta.as_ref());
             if !jb.set_record(held, meta) {
                 return false;
             }
@@ -11772,6 +13254,12 @@ impl App {
                 center,
                 crate::world::game_event::GameEventContext::new(sneaking, Some(state)),
             );
+            // `RecordItem.useOn` → `ITEM_USED_ON_BLOCK` : biome + jukebox +
+            // disque (`play_jukebox_in_meadows`).
+            if let Some(item) = used_item {
+                let location = advancement_block_location_snapshot(world, (bx, by, bz), true);
+                self.advancement_item_used_on_block(location, item, None);
+            }
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
@@ -12616,6 +14104,8 @@ impl App {
             else {
                 return false;
             };
+            let held_meta = self.inventory.held_meta().cloned();
+            let used_item = Self::advancement_item_snapshot(held, held_meta.as_ref());
             world.set_state_world(bx, by, bz, next_state);
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
@@ -12633,6 +14123,12 @@ impl App {
                 [bx as f64 + 0.5, by as f64 + 0.5, bz as f64 + 0.5],
                 crate::world::game_event::GameEventContext::new(sneaking, Some(next_state)),
             );
+            // `ServerPlayerGameMode.useItemOn` → `ITEM_USED_ON_BLOCK` (état du
+            // bloc après la charge, outil = glowstone).
+            if let Some(item) = used_item {
+                let location = advancement_block_location_snapshot(world, pos, false);
+                self.advancement_item_used_on_block(location, item, None);
+            }
             self.request_remesh(bx, bz);
             return true;
         }
@@ -12703,6 +14199,7 @@ impl App {
         if !is_shears && !is_bottle {
             return false;
         }
+        let used_item = Self::advancement_item_snapshot(held, self.inventory.held_meta());
         if let Some(next) = state_with_over(state, &[("honey_level", "0")]) {
             world.set_state_world(bx, by, bz, next);
         }
@@ -12778,6 +14275,12 @@ impl App {
                     );
                 }
             }
+        }
+        // `ServerPlayerGameMode.useItemOn` → `ITEM_USED_ON_BLOCK` : outil
+        // d'origine (bouteille/cisailles) et ruche (tag `beehives`, `smokey`).
+        if let Some(item) = used_item {
+            let location = advancement_block_location_snapshot(world, pos, false);
+            self.advancement_item_used_on_block(location, item, None);
         }
         self.request_remesh(bx, bz);
         true
@@ -13369,6 +14872,15 @@ impl App {
     ) {
         let (bx, by, bz) = pos;
         let used_stack = self.inventory.selected_stack();
+        let used_snapshot = Self::advancement_item_snapshot(used_stack, self.inventory.held_meta());
+        let old_used_damage = used_stack.damage;
+        // `AxeItem`/`HoneycombItem`/`ShearsItem.useOn` :
+        // `ITEM_USED_ON_BLOCK.trigger(player, pos, tool)` est émis **avant** le
+        // remplacement du bloc (ex. `wax_off` exige l'état ciré d'origine).
+        if let Some(item) = used_snapshot.clone() {
+            let location = advancement_block_location_snapshot(world, pos, false);
+            self.advancement_item_used_on_block(location, item, None);
+        }
         world.set_state_world(bx, by, bz, next_state);
         let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
         crate::world::game_event::emit(
@@ -13387,6 +14899,16 @@ impl App {
             );
         }
         self.wear_held_tool(1);
+        let new_used_damage = self.inventory.selected_stack().damage;
+        if new_used_damage != old_used_damage {
+            if let Some(snapshot) = used_snapshot {
+                self.advancement_item_durability_changed(
+                    snapshot,
+                    old_used_damage,
+                    new_used_damage,
+                );
+            }
+        }
         if let Some(item_name) = drop_item {
             if let Some(item_id) = crate::minecraft_data::item_id_u16(item_name) {
                 let block_id = item_render_block(item_name);
@@ -26184,6 +27706,258 @@ mod tests {
                 .map(|&p| (p, "minecraft:archaeology/ocean_ruin_warm".to_string()))
                 .collect::<Vec<_>>(),
             "AppendLoot attache la table aux 5 blocs suspects remplacés"
+        );
+    }
+
+    // ── Advancements étendus : émissions bout-en-bout ───────────────────────
+
+    fn air_state() -> u16 {
+        crate::world::block::default_state(crate::world::chunk::BLOCK_AIR)
+    }
+
+    #[test]
+    fn advancements_etendus_item_utilise_sur_bloc_et_objet() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        let world_arc = app.world.clone();
+
+        // Ancre de réapparition chargée jusqu'à 4 avec du glowstone.
+        let anchor = crate::minecraft_data::id_by_name("respawn_anchor").unwrap();
+        let pos = (0, 90, 0);
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(pos.0, pos.1, pos.2, anchor);
+            w.set_block_world(0, 91, 0, crate::world::chunk::BLOCK_AIR);
+            w.set_block_world(0, 92, 0, crate::world::chunk::BLOCK_AIR);
+        }
+        let hit = flat_hit(pos, Face::Up);
+        hold_clean(&mut app, "glowstone", 4);
+        {
+            let mut w = world_arc.lock().unwrap();
+            for _ in 0..4 {
+                assert!(app.use_block(&mut w, &hit));
+            }
+        }
+        assert!(
+            app.advancement_done("nether/charge_respawn_anchor"),
+            "charge_respawn_anchor après 4 charges"
+        );
+
+        // Ruche pleine + feu de camp allumé juste en dessous + bouteille de verre.
+        let hive_pos = (4, 92, 0);
+        let camp_pos = (4, 90, 0);
+        let hive_id = crate::minecraft_data::id_by_name("beehive").unwrap();
+        let camp_id = crate::minecraft_data::id_by_name("campfire").unwrap();
+        let hive_state =
+            crate::world::block::state_with(hive_id, &[("honey_level", "5")]).unwrap();
+        let camp_state = crate::world::block::state_with(
+            camp_id,
+            &[("lit", "true"), ("signal_fire", "false")],
+        )
+        .unwrap();
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.set_state_world(camp_pos.0, camp_pos.1, camp_pos.2, camp_state);
+            w.set_state_world(hive_pos.0, hive_pos.1, hive_pos.2, air_state());
+            w.set_state_world(hive_pos.0, hive_pos.1, hive_pos.2, hive_state);
+        }
+        let hive_hit = flat_hit(hive_pos, Face::Up);
+        hold_clean(&mut app, "glass_bottle", 1);
+        {
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.use_block(&mut w, &hive_hit));
+        }
+        assert!(
+            app.advancement_done("husbandry/safely_harvest_honey"),
+            "safely_harvest_honey (ruche + fumée + bouteille)"
+        );
+        assert_eq!(held_item_name(&app), Some("honey_bottle"));
+
+        // Filled bucket (Bucketable) : le seau rempli déclenche le critère réel.
+        let mut bucket_app = App::new();
+        bucket_app.audio = None;
+        bucket_app.apply_filled_result("cod_bucket");
+        assert!(
+            bucket_app.advancement_done("husbandry/tactical_fishing"),
+            "tactical_fishing (cod_bucket)"
+        );
+        assert_eq!(held_item_name(&bucket_app), Some("cod_bucket"));
+    }
+
+    #[test]
+    fn advancements_etendus_peche_arbalete_totem_et_lit() {
+        data();
+        use crate::world::fishing::FishingState;
+
+        // Pêche : graine produisant un `cod` (critère `cod` de fishy_business).
+        let mut seed = None;
+        for candidate in 1..50_000u32 {
+            let mut probe = FishingState::new(0, 0, candidate);
+            probe.cast = true;
+            probe.wait_ticks = 0;
+            probe.bite_ticks = 0;
+            probe.in_open_water = true;
+            if let Some(caught) = probe.catch() {
+                if caught.loot.first().and_then(|stack| {
+                    crate::minecraft_data::item_name_by_id(stack.id as u32)
+                }) == Some("cod")
+                {
+                    seed = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let seed = seed.expect("graine produisant un cod");
+        let mut app = App::new();
+        app.audio = None;
+        hold_item(&mut app, "fishing_rod", 1);
+        let mut state = FishingState::new(0, 0, seed);
+        state.cast = true;
+        state.wait_ticks = 0;
+        state.bite_ticks = 0;
+        state.in_open_water = true;
+        app.worlds.fishing = state;
+        assert!(app.try_use_item(), "pêche : ferrer");
+        assert!(app
+            .advancement_progress()
+            .criteria_done("husbandry/fishy_business")
+            .is_some_and(|criteria| criteria.contains("cod")));
+
+        // Arbalète : tir d'une flèche → shot_crossbow (ol_betsy).
+        let mut app = app_avec_arbalete(3, 0, 0, false);
+        projectile::clear_projectiles();
+        app.input_state.pressed_mouse.insert(MouseButton::Right);
+        assert!(app.try_use_item());
+        for _ in 0..28 {
+            app.update_physics(&[]);
+        }
+        assert!(app.crossbow_is_charged());
+        app.input_state.pressed_mouse.remove(&MouseButton::Right);
+        {
+            let p = app.player.as_mut().unwrap();
+            p.velocity = Vector3::new(0.0, 0.0, 0.0);
+            p.on_ground = true;
+        }
+        assert!(app.try_use_item(), "tir de l'arbalète chargée");
+        assert!(app.advancement_done("adventure/ol_betsy"));
+        projectile::clear_projectiles();
+
+        // Totem d'immortalité.
+        let mut app = App::new();
+        app.audio = None;
+        app.inventory.select_slot(0);
+        app.inventory.slots[0] = totem_stack();
+        app.player_health.health = 0.0;
+        assert!(app.check_totem_death_protection());
+        assert!(app.advancement_done("adventure/totem_of_undying"));
+
+        // Lit : nuit + lit → slept_in_bed.
+        let mut app = App::new();
+        app.audio = None;
+        app.world_time = 13000;
+        app.player = Some(PlayerPhysics::new(Point3::new(2.5, 91.0, 2.5)));
+        let bed = |part: &str| {
+            let id = crate::minecraft_data::id_by_name("red_bed").unwrap();
+            crate::world::block::state_with(
+                id,
+                &[("facing", "south"), ("part", part), ("occupied", "false")],
+            )
+            .unwrap()
+        };
+        let world_arc = app.world.clone();
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(2, 90, 2, BLOCK_STONE);
+            w.set_state_world(2, 91, 2, bed("foot"));
+            w.set_state_world(2, 91, 3, bed("head"));
+        }
+        let hit = hit_at((2, 91, 2), Face::Up, Point3::new(2.5, 91.0, 2.5));
+        {
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.use_block(&mut w, &hit));
+        }
+        assert!(app.sleep.sleeping);
+        assert!(app.advancement_done("adventure/sleep_in_bed"));
+    }
+
+    #[test]
+    fn advancements_etendus_using_item_et_mouvement() {
+        data();
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+
+        // Longue-vue sur un perroquet : `using_item` + `PlayerPredicate.looking_at`.
+        let mut app = App::new();
+        app.audio = None;
+        let player = PlayerPhysics::new(Point3::new(8.0, 100.0, 8.0));
+        app.player = Some(player);
+        let eye = player.eye_position();
+        let forward = player.camera.forward_vector();
+        let target = eye + forward * 2.0;
+        let mut rng = 17u32;
+        let mut parrot = Mob::new(MobKind::Parrot, Vector3::new(0.0, 0.0, 0.0), &mut rng);
+        let aabb = parrot.aabb();
+        let center = Vector3::new(
+            (aabb.min.x + aabb.max.x) * 0.5,
+            (aabb.min.y + aabb.max.y) * 0.5,
+            (aabb.min.z + aabb.max.z) * 0.5,
+        );
+        parrot.position = Vector3::new(
+            target.x - center.x,
+            target.y - center.y,
+            target.z - center.z,
+        );
+        app.mobs.push(parrot);
+        hold_clean(&mut app, "spyglass", 1);
+        assert!(app.try_use_item(), "longue-vue en utilisation");
+        app.tick_item_use();
+        assert!(
+            app.advancement_done("adventure/spyglass_at_parrot"),
+            "spyglass_at_parrot"
+        );
+
+        // Lévitation : effet actif + déplacement vertical ≥ 50 → end/levitate.
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.0, 64.0, 0.0)));
+        app.add_player_effect(crate::entity::effect::ActiveEffect {
+            id: "minecraft:levitation".to_string(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        app.tick_advancement_triggers();
+        app.player.as_mut().unwrap().position.y = 114.5;
+        app.tick_advancement_triggers();
+        assert!(app.advancement_done("end/levitate"), "levitation 50 blocs");
+
+        // Traversée du Nether : entrée puis retour avec 7001 blocs → nether_travel.
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.0, 64.0, 0.0)));
+        app.tick_advancement_triggers();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.dimension = crate::world::gen::dimension::Dimension::Nether;
+            w.dimension_key = crate::world::dimension_key::DimensionKey::NETHER;
+        }
+        app.tick_advancement_triggers();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.dimension = crate::world::gen::dimension::Dimension::Overworld;
+            w.dimension_key = crate::world::dimension_key::DimensionKey::OVERWORLD;
+        }
+        app.player.as_mut().unwrap().position.x = 7001.5;
+        app.tick_advancement_triggers();
+        assert!(
+            app.advancement_done("nether/fast_travel"),
+            "fast_travel 7001 blocs"
         );
     }
 }
