@@ -966,6 +966,21 @@ fn stack_to_nbt(pos: Pos, slot: usize, stack: &ItemStack) -> Option<AnvilTag> {
     stack_to_nbt_at(pos, slot, slot, stack)
 }
 
+/// `tag` imbriqué brut (`raw_item_meta_at`) pour la pile `name`.
+fn nested_raw_for(raw: &AnvilTag, name: &str) -> Option<AnvilTag> {
+    let expected = format!("minecraft:{name}");
+    match raw.get("id").and_then(|t| t.as_str()) {
+        Some(id) => (id == expected)
+            .then(|| {
+                raw.get("tag")
+                    .filter(|t| t.as_compound().is_some())
+                    .cloned()
+            })
+            .flatten(),
+        None => raw.as_compound().is_some().then(|| raw.clone()),
+    }
+}
+
 /// Variante avec décalage : métadonnées lues au slot `source_slot` de `pos`
 /// (ex. moitié est d'un coffre double : slots 27..54 du `ChestState`
 /// canonique), champ NBT `Slot` écrit avec `written_slot` (0..27 local à la
@@ -977,22 +992,41 @@ fn stack_to_nbt_at(
     stack: &ItemStack,
 ) -> Option<AnvilTag> {
     let name = stack_name(stack)?;
-    let mut tag = super::raw_item_meta_at(pos, source_slot)
-        .filter(|tag| tag.as_compound().is_some())
-        .unwrap_or_else(|| AnvilTag::Compound(Vec::new()));
+    let meta_here = super::item_meta_at(pos, source_slot);
+    let damage = meta_here
+        .as_ref()
+        .map(|meta| {
+            if meta.damage != 0 {
+                meta.damage
+            } else {
+                stack.damage as i32
+            }
+        })
+        .unwrap_or(stack.damage as i32);
+    let mut tag = AnvilTag::Compound(Vec::new());
     tag.set("id", AnvilTag::String(format!("minecraft:{name}")));
     tag.set("Count", AnvilTag::Byte(stack.count.min(127) as i8));
     tag.set("Slot", AnvilTag::Byte(written_slot as i8));
-    let damage = super::item_meta_at(pos, source_slot)
-        .map(|meta| meta.damage)
-        .unwrap_or(stack.damage as i32);
     if damage != 0 {
         tag.set("Damage", AnvilTag::Int(damage));
-    } else {
-        tag.remove("Damage");
     }
-    if let Some(meta) = super::item_meta_at(pos, source_slot) {
-        meta.write_to_nbt(&mut tag);
+    // `ItemStack.save` (1.20.1) imbrique `Damage` et le `ItemMeta` dans
+    // `tag` ; le compound brut connu sert de base aux champs inconnus.
+    let mut nested = super::raw_item_meta_at(pos, source_slot)
+        .and_then(|raw| nested_raw_for(&raw, name))
+        .unwrap_or_else(|| AnvilTag::Compound(Vec::new()));
+    if let Some(meta) = meta_here {
+        let mut normalized = meta;
+        normalized.damage = damage;
+        normalized.write_to_nbt(&mut nested);
+    }
+    if damage != 0 {
+        nested.set("Damage", AnvilTag::Int(damage));
+    } else {
+        nested.remove("Damage");
+    }
+    if matches!(&nested, AnvilTag::Compound(entries) if !entries.is_empty()) {
+        tag.set("tag", nested);
     }
     Some(tag)
 }
@@ -1451,6 +1485,31 @@ pub fn block_entity_to_nbt(pos: Pos, be: &BlockEntity, block_id: u16) -> Option<
             tag
         }
     };
+    // `BaseContainerBlockEntity.saveAdditional` : `lockKey.addToTag(tag)`
+    // (n'écrit `Lock` que si non vide, retire l'ancien sinon).
+    if matches!(
+        be.kind(),
+        super::BlockEntityKind::Chest
+            | super::BlockEntityKind::Barrel
+            | super::BlockEntityKind::Hopper
+            | super::BlockEntityKind::Furnace
+            | super::BlockEntityKind::Dispenser
+            | super::BlockEntityKind::Dropper
+            | super::BlockEntityKind::Beacon
+            | super::BlockEntityKind::ShulkerBox
+    ) {
+        match super::lock_code_of_be(pos, be) {
+            Some(lock) => {
+                if tag.get("Lock").and_then(|t| t.as_str()) != Some(lock.key.as_str()) {
+                    tag.remove("Lock");
+                    lock.add_to_anvil(&mut tag);
+                }
+            }
+            None => {
+                tag.remove("Lock");
+            }
+        }
+    }
     // `saveWithId` place toujours l'id en premier ; `state.to_nbt()` le porte
     // déjà, mais on garantit l'ordre pour les compounds reconstruits.
     if tag.get("id").is_none() {
@@ -1491,6 +1550,9 @@ fn read_items(tag: &AnvilTag) -> Vec<(usize, ItemStack, Option<crate::minecraft_
         // versions les écrivent à la racine (`java_import::item_meta`).
         let meta_tag = item.get("tag").unwrap_or(item);
         let meta = crate::minecraft_data::ItemMeta::from_nbt(meta_tag);
+        if stack.damage == 0 && meta.damage > 0 {
+            stack.damage = meta.damage.clamp(0, u16::MAX as i32) as u16;
+        }
         out.push((slot, stack, (!meta.is_empty()).then_some(meta)));
     }
     out
@@ -1691,11 +1753,17 @@ pub fn brewing_stand_to_anvil(
         item.set("tag", nested);
         items.push(item);
     }
+    let side_metas = crate::container::block_entity_meta_at(pos);
     for (slot, stack) in [(3usize, state.ingredient), (4usize, state.fuel)] {
         if stack.is_empty() {
             continue;
         }
-        let mut item = super::brushable::item_stack_to_anvil(&stack, None, None);
+        let meta = side_metas
+            .as_ref()
+            .and_then(|metas| metas.get(slot))
+            .and_then(|m| m.as_ref());
+        let mut item =
+            super::brushable::item_stack_to_anvil(&stack, meta, None);
         item.set("Slot", AnvilTag::Byte(slot as i8));
         items.push(item);
     }
@@ -1711,6 +1779,11 @@ pub fn brewing_stand_to_anvil(
         AnvilTag::Short(state.brew_time.min(i16::MAX as u32) as i16),
     );
     tag.set("Fuel", AnvilTag::Byte(state.fuel_uses.min(127) as i8));
+    // `BaseContainerBlockEntity.saveAdditional` : `Lock` du verrou latéral.
+    tag.remove("Lock");
+    if let Some(lock) = super::side_lock_code(pos) {
+        lock.add_to_anvil(&mut tag);
+    }
     tag
 }
 
@@ -1722,7 +1795,7 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
     let id = tag.get("id").and_then(|tag| tag.as_str())?;
     let items = read_items(tag);
     let block = crate::minecraft_data::block_name(block_id);
-    Some(match id {
+    let be = match id {
         "minecraft:chest" => {
             let mut state = super::ChestState::single();
             apply_items(pos, &mut state.slots[..super::CHEST_SLOTS], &items);
@@ -1954,7 +2027,28 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
             BlockEntity::Brushable(state)
         }
         _ => return None,
-    })
+    };
+    // Verrou `Lock` : la boîte de shulker le porte dans son état (branche
+    // ci-dessus) ; les autres `BaseContainerBlockEntity` le rangent dans la
+    // table latérale par position.
+    if matches!(
+        be.kind(),
+        super::BlockEntityKind::Chest
+            | super::BlockEntityKind::Barrel
+            | super::BlockEntityKind::Hopper
+            | super::BlockEntityKind::Furnace
+            | super::BlockEntityKind::Dispenser
+            | super::BlockEntityKind::Dropper
+            | super::BlockEntityKind::Beacon
+    ) {
+        let lock = super::LockCode::from_anvil(tag);
+        if lock.is_locked() {
+            super::store_lock_code(pos, lock);
+        } else {
+            super::clear_lock_code(pos);
+        }
+    }
+    Some(be)
 }
 
 // ─────────────── Redstone : `StructureBlock.neighborChanged` ─────────────────

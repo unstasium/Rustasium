@@ -58,14 +58,15 @@
 //   ouverte retombe dans le premier emplacement libre de l'inventaire.
 //
 // Écarts de persistance natifs (vérifiés dans ce module) :
-//   · `SavedStack` (slots de block entities) n'a **pas** de champ `Damage` :
-//     les piles endommagées d'un coffre/fourneau ne gardent leur durabilité
-//     que via `metas` (`SavedItemMeta.damage`), et une pile sans métadonnée
-//     latérale revient à `damage: 0` (cf. `inventory.rs`). Ajouter un champ à
-//     `SavedStack` casserait les littéraux hors périmètre (`block_entity/mod.rs`,
-//     `container/brewing.rs`, `app/containers.rs`) : la table `metas` reste la
-//     source de vérité (écriture/lecture déjà assurée par `block_entity` et
-//     l'import/export Java via `container::store_block_entity_meta`) ;
+//   · `SavedStack` (slots de block entities) porte désormais `damage`
+//     (`Option<u16>`, durabilité `Damage`) et `meta` (`Option<SavedItemMeta>` :
+//     enchantements, nom, trim, champs inconnus via le compound NBT complet).
+//     Les deux champs sont `serde(default, skip_serializing_if)` : les anciens
+//     fichiers sans eux restent lisibles. `SavedBlockEntity.metas` (table
+//     latérale par slot) reste écrit en **miroir** pour les anciens lecteurs,
+//     mais à la lecture `slots[i].meta` prime sur `metas[i]` et
+//     `slots[i].damage` prime sur les deux (la métadonnée effective est
+//     réalignée sur ce `damage`) : aucune double source incohérente ;
 //   · `SavedVehicleStack` porte `meta`/`raw` optionnels (format rétrocompatible
 //     `serde(default)`) et les structures runtime `Boat`/`Minecart` exposent
 //     désormais `inventory_meta`/`inventory_raw` : `from_boat`/`from_minecart`
@@ -1706,16 +1707,24 @@ impl LightCacheWriter {
 
 // ─────────────────────── Block entities (`block_entities.json`) ──────────────
 //
-// Format 1 : `{"format": 1, "block_entities": [{pos, kind, slots, data}, …]}`.
-// `slots[i]` est `null` (slot vide) ou `{"id", "count", "item"}` — l'index du
-// tableau est l'index du slot ; `data` porte les compteurs propres au type
-// (`lit_time`, `cooking_progress`, `cooldown`, `powered`, `double`…).
+// Format 1 : `{"format": 1, "block_entities": [{pos, kind, slots, data, metas, …}, …]}`.
+// `slots[i]` est `null` (slot vide) ou `{"id", "count", "item",
+// "damage"?, "meta"?}` — l'index du tableau est l'index du slot ; `data` porte
+// les compteurs propres au type (`lit_time`, `cooking_progress`, `cooldown`,
+// `powered`, `double`…). `metas[i]` reste la table latérale historique
+// (`SavedItemMeta`) en miroir ; `slots[i].meta` (inline) prime à la lecture.
+// `extra.lock_key` porte le `LockCode` d'un conteneur (absent/vide = `NO_LOCK`).
 //
 // **Migration** : un fichier absent (ou illisible) donne une liste vide —
 // jamais d'erreur, les mondes d'avant les block entities restent lisibles.
 
 /// Pile sauvegardée d'un slot de block entity.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+///
+/// Champs ajoutés (rétrocompatibles, absents des anciens fichiers) :
+///   · `damage` : durabilité `Damage` de la pile (`None` = 0 / absent) ;
+///   · `meta` : métadonnées complètes (`SavedItemMeta`), source prioritaire
+///     sur la table latérale historique `SavedBlockEntity.metas`.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct SavedStack {
     /// Id de bloc, ou id d'item pur quand `item` est vrai.
     pub id: u16,
@@ -1723,6 +1732,91 @@ pub struct SavedStack {
     /// `true` si `id` est un id d'item (`items.json`, cf. `ItemStack.item`).
     #[serde(default)]
     pub item: bool,
+    /// Durabilité `Damage` de la pile (absent = 0 / ancien format).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub damage: Option<u16>,
+    /// Métadonnées d'item complètes (`ItemMeta` : enchantements, nom,
+    /// durabilité, trim, compound NBT inconnu). Prioritaire sur
+    /// `SavedBlockEntity.metas[i]` à la lecture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SavedItemMeta>,
+}
+
+impl SavedStack {
+    /// Construit la pile persistée d'une pile moteur (`None` si vide), en
+    /// conservant `meta` et le compound brut `raw` s'ils sont fournis.
+    ///
+    /// La durabilité écrite dans `damage` est alignée sur `meta.damage` (la
+    /// métadonnée gagne si elle existe), sinon sur `stack.damage`.
+    pub fn from_stack_with_meta(
+        stack: crate::inventory::ItemStack,
+        meta: Option<&crate::minecraft_data::ItemMeta>,
+        raw: Option<&Tag>,
+    ) -> Option<Self> {
+        if stack.is_empty() {
+            return None;
+        }
+        let raw_present = raw
+            .and_then(Tag::as_compound)
+            .is_some_and(|entries| !entries.is_empty());
+        let mut effective = meta.cloned().unwrap_or_default();
+        if effective.damage == 0 && stack.damage != 0 {
+            effective.damage = stack.damage as i32;
+        }
+        let has_meta = meta.is_some_and(|m| !m.is_empty()) || raw_present;
+        let damage = if meta.is_some() || raw_present {
+            effective.damage.clamp(0, u16::MAX as i32) as u16
+        } else {
+            stack.damage
+        };
+        Some(Self {
+            id: stack.id,
+            count: stack.count,
+            item: stack.item,
+            damage: (damage != 0).then_some(damage),
+            meta: has_meta.then(|| SavedItemMeta::from_meta_preserving(&effective, raw)),
+        })
+    }
+
+    /// Variante sans métadonnées latérales (durabilité seule).
+    pub fn from_stack(stack: crate::inventory::ItemStack) -> Option<Self> {
+        Self::from_stack_with_meta(stack, None, None)
+    }
+
+    /// Durabilité effective : `damage` inline prioritaire, sinon `Damage` de
+    /// `meta` (compound NBT complet prioritaire sur le champ en clair).
+    pub fn damage_value(&self) -> u16 {
+        if let Some(damage) = self.damage {
+            damage
+        } else if let Some(meta) = &self.meta {
+            meta.to_meta().damage.clamp(0, u16::MAX as i32) as u16
+        } else {
+            0
+        }
+    }
+
+    /// Pile moteur correspondante (`EMPTY` si compte nul / id d'air).
+    pub fn to_stack(&self) -> crate::inventory::ItemStack {
+        if self.count == 0 || self.id == crate::world::chunk::BLOCK_AIR {
+            return crate::inventory::ItemStack::EMPTY;
+        }
+        crate::inventory::ItemStack {
+            id: self.id,
+            count: self.count,
+            item: self.item,
+            damage: self.damage_value(),
+        }
+    }
+
+    /// Métadonnées relues (`None` si absentes), réalignées sur le `damage`
+    /// inline s'il est présent.
+    pub fn to_meta(&self) -> Option<crate::minecraft_data::ItemMeta> {
+        let mut meta = self.meta.as_ref()?.to_meta();
+        if let Some(damage) = self.damage {
+            meta.damage = damage as i32;
+        }
+        Some(meta)
+    }
 }
 
 /// Un block entity persisté (`block_entities.json`).
@@ -1740,11 +1834,63 @@ pub struct SavedBlockEntity {
     pub data: HashMap<String, i64>,
     /// Métadonnées d'item par slot (`ItemMeta` : enchantements, nom, dégâts,
     /// trim, incassable), indexées comme `slots`. Absent = aucune métadonnée.
+    /// Miroir rétrocompatible : à la lecture, `slots[i].meta` est prioritaire.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metas: Vec<Option<SavedItemMeta>>,
     /// Champs JSON inconnus d'une version future : conservés à l'aller-retour.
+    /// Contient aussi `lock_key` (`LockCode.key`, absent/vide = `NO_LOCK`) pour
+    /// les conteneurs dont l'état runtime ne porte pas le verrou.
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Métadonnée effective d'un slot à partir des entrées inline (`slots[i].meta`)
+/// et de l'ancienne table latérale (`metas[i]`). Priorité : `slots[i].meta`
+/// d'abord, `metas[i]` en repli ; `slots[i].damage` réaligne ensuite la
+/// durabilité (champ en clair + compound NBT) pour rester cohérent.
+pub fn effective_saved_meta_at(
+    slots: &[Option<SavedStack>],
+    legacy_metas: &[Option<SavedItemMeta>],
+    slot: usize,
+) -> Option<SavedItemMeta> {
+    let inline = slots.get(slot).and_then(Option::as_ref);
+    let mut meta = match inline.and_then(|s| s.meta.as_ref()) {
+        Some(meta) => meta.clone(),
+        None => legacy_metas.get(slot).and_then(|m| m.as_ref())?.clone(),
+    };
+    if let Some(damage) = inline.and_then(|s| s.damage) {
+        meta.set_damage(damage);
+    }
+    Some(meta)
+}
+
+impl SavedBlockEntity {
+    /// Entrée de slot inline (`slots[slot]`), `None` si vide/absent.
+    pub fn inline_stack(&self, slot: usize) -> Option<&SavedStack> {
+        self.slots.get(slot).and_then(Option::as_ref)
+    }
+
+    /// Métadonnée effective d'un slot :
+    ///   1. `slots[slot].meta` (nouveau format, prioritaire) ;
+    ///   2. `metas[slot]` (ancien format, rétrocompatible).
+    ///
+    /// Si `slots[slot].damage` est présent, la durabilité de la métadonnée
+    /// (champ en clair et compound NBT) est réalignée dessus pour ne jamais
+    /// laisser deux sources incohérentes.
+    pub fn effective_meta_at(&self, slot: usize) -> Option<SavedItemMeta> {
+        effective_saved_meta_at(&self.slots, &self.metas, slot)
+    }
+
+    /// Durabilité effective d'un slot : `slots[slot].damage` prioritaire, puis
+    /// la métadonnée effective (inline ou ancienne `metas`), sinon 0.
+    pub fn slot_damage_at(&self, slot: usize) -> u16 {
+        if let Some(damage) = self.inline_stack(slot).and_then(|s| s.damage) {
+            return damage;
+        }
+        self.effective_meta_at(slot)
+            .map(|meta| meta.to_meta().damage.clamp(0, u16::MAX as i32) as u16)
+            .unwrap_or(0)
+    }
 }
 
 /// Métadonnées d'item persistées (`ItemMeta` + champs NBT inconnus).
@@ -1824,6 +1970,30 @@ impl SavedItemMeta {
     pub fn raw_tag(&self) -> Option<Tag> {
         let bytes = hex_decode(self.nbt.as_deref()?)?;
         nbt::parse(&bytes).ok().map(|root| root.tag)
+    }
+
+    /// Aligne la durabilité (`Damage`) dans le champ en clair **et** dans le
+    /// compound NBT complet (s'il est présent) pour garder une seule source.
+    pub fn set_damage(&mut self, damage: u16) {
+        let damage_i32 = damage as i32;
+        self.damage = damage_i32;
+        let Some(mut tag) = self.raw_tag() else {
+            return;
+        };
+        if tag.as_compound().is_none() {
+            return;
+        }
+        let current = tag.get("Damage").and_then(Tag::as_i32);
+        let expected = (damage_i32 != 0).then_some(damage_i32);
+        if current == expected {
+            return;
+        }
+        if damage_i32 != 0 {
+            tag.set("Damage", Tag::Int(damage_i32));
+        } else {
+            tag.remove("Damage");
+        }
+        self.nbt = Some(hex_encode(&nbt::write(&nbt::Root::new(tag))));
     }
 
     /// Reconstruit le `ItemMeta` : le NBT complet prime (champs inconnus
@@ -5210,6 +5380,8 @@ mod tests {
                         id: 1,
                         count: 64,
                         item: false,
+                        damage: None,
+                        meta: None,
                     }),
                     None,
                 ],
@@ -5226,6 +5398,8 @@ mod tests {
                         id: 762,
                         count: 3,
                         item: true,
+                        damage: None,
+                        meta: None,
                     }),
                 ],
                 data: HashMap::from([("cooldown".to_string(), 5), ("powered".to_string(), 0)]),
@@ -5239,6 +5413,8 @@ mod tests {
                     id: 41,
                     count: 1,
                     item: false,
+                    damage: None,
+                    meta: None,
                 })],
                 data: HashMap::from([
                     ("lit_time".to_string(), 1600),
@@ -5306,6 +5482,8 @@ mod tests {
                 id: 1,
                 count: 1,
                 item: true,
+                damage: None,
+                meta: None,
             })],
             data: HashMap::new(),
             metas: vec![Some(saved_meta.clone())],
@@ -5344,6 +5522,89 @@ mod tests {
         assert_eq!(old.len(), 1);
         assert!(old[0].metas.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `SavedStack` : rétrocompatibilité des anciens JSON (sans `damage`/
+    /// `meta`), round-trip des nouveaux champs, et priorité inline >
+    /// `SavedBlockEntity.metas` legacy.
+    #[test]
+    fn saved_stack_damage_meta_json_retrocompatible_et_prioritaire() {
+        let old: SavedStack = serde_json::from_str(r#"{"id":5,"count":2,"item":true}"#).unwrap();
+        assert_eq!(old.damage, None);
+        assert_eq!(old.meta, None);
+        assert_eq!(old.damage_value(), 0);
+        let json_old = serde_json::to_string(&old).unwrap();
+        assert!(!json_old.contains("damage"), "{json_old}");
+        assert!(!json_old.contains("meta"), "{json_old}");
+
+        let mut item_meta = crate::minecraft_data::ItemMeta::new();
+        assert!(item_meta.add("sharpness", 4));
+        item_meta.custom_name = Some("Lame".into());
+        item_meta.damage = 9;
+        let stack = SavedStack {
+            id: 42,
+            count: 1,
+            item: true,
+            damage: Some(9),
+            meta: Some(SavedItemMeta::from_meta(&item_meta)),
+        };
+        let json = serde_json::to_string(&stack).unwrap();
+        assert!(json.contains("\"damage\":9"), "{json}");
+        assert!(json.contains("\"meta\""), "{json}");
+        let back: SavedStack = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stack);
+        assert_eq!(back.damage_value(), 9);
+        let meta = back.to_meta().unwrap();
+        assert_eq!(meta.level("sharpness"), 4);
+        assert_eq!(meta.custom_name.as_deref(), Some("Lame"));
+        assert_eq!(back.to_stack().damage, 9);
+
+        // Priorité : inline `meta` > `metas[i]`, `damage` inline réaligne la
+        // durabilité (champ + compound NBT).
+        let mut legacy_meta = crate::minecraft_data::ItemMeta::new();
+        assert!(legacy_meta.add("unbreaking", 2));
+        legacy_meta.custom_name = Some("Ancienne".into());
+        legacy_meta.damage = 3;
+        let entry = SavedBlockEntity {
+            pos: [1, 2, 3],
+            kind: "chest".into(),
+            slots: vec![Some(SavedStack {
+                id: 42,
+                count: 1,
+                item: true,
+                damage: Some(17),
+                meta: Some(SavedItemMeta::from_meta(&item_meta)),
+            })],
+            data: HashMap::new(),
+            metas: vec![Some(SavedItemMeta::from_meta(&legacy_meta))],
+            extra: HashMap::new(),
+        };
+        let effective = entry.effective_meta_at(0).unwrap();
+        assert_eq!(effective.custom_name.as_deref(), Some("Lame"));
+        assert_eq!(effective.damage, 17, "damage inline prime");
+        assert_eq!(effective.to_meta().damage, 17);
+        assert_eq!(entry.slot_damage_at(0), 17);
+
+        // Ancien format seul (`metas` sans inline) : repli conservé.
+        let legacy = SavedBlockEntity {
+            pos: [1, 2, 3],
+            kind: "chest".into(),
+            slots: vec![Some(SavedStack {
+                id: 42,
+                count: 1,
+                item: true,
+                damage: None,
+                meta: None,
+            })],
+            data: HashMap::new(),
+            metas: vec![Some(SavedItemMeta::from_meta(&legacy_meta))],
+            extra: HashMap::new(),
+        };
+        assert_eq!(
+            legacy.effective_meta_at(0).unwrap().custom_name.as_deref(),
+            Some("Ancienne")
+        );
+        assert_eq!(legacy.slot_damage_at(0), 3);
     }
 
     /// Dossier temporaire unique (les tests tournent en parallèle).
@@ -5521,6 +5782,8 @@ mod tests {
                 id: 1,
                 count: 3,
                 item: false,
+                damage: None,
+                meta: None,
             })],
             data: HashMap::new(),
             metas: Vec::new(),

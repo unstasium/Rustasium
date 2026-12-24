@@ -740,14 +740,28 @@ impl BrewingState {
     /// progression, les usages de poudre et le type exact de chaque potion
     /// (effet + variante + forme).
     pub fn to_saved(&self, pos: Pos) -> SavedBlockEntity {
+        let side_metas = crate::container::block_entity_meta_at(pos);
         let mut slots: Vec<Option<SavedStack>> = Vec::with_capacity(5);
-        for potion in self.bottles {
-            slots.push(saved_stack(
-                potion.map(|p| p.to_stack()).unwrap_or(ItemStack::EMPTY),
+        let mut save_slot = |index: usize, stack: ItemStack| {
+            let meta = side_metas
+                .as_ref()
+                .and_then(|metas| metas.get(index))
+                .and_then(|m| m.as_ref());
+            let raw = crate::world::block_entity::raw_item_meta_at(pos, index);
+            slots.push(SavedStack::from_stack_with_meta(
+                stack,
+                meta,
+                raw.as_ref(),
             ));
+        };
+        for (index, potion) in self.bottles.iter().enumerate() {
+            save_slot(
+                index,
+                potion.map(|p| p.to_stack()).unwrap_or(ItemStack::EMPTY),
+            );
         }
-        slots.push(saved_stack(self.ingredient));
-        slots.push(saved_stack(self.fuel));
+        save_slot(SLOT_INGREDIENT, self.ingredient);
+        save_slot(SLOT_FUEL, self.fuel);
         let mut data = HashMap::new();
         data.insert("brew_time".to_string(), self.brew_time as i64);
         data.insert("fuel_uses".to_string(), self.fuel_uses as i64);
@@ -756,13 +770,20 @@ impl BrewingState {
                 data.insert(format!("bottle{i}"), encode_potion(*potion));
             }
         }
+        let mut extra = HashMap::new();
+        if let Some(lock) = crate::world::block_entity::side_lock_code(pos) {
+            extra.insert(
+                "lock_key".to_string(),
+                serde_json::Value::String(lock.key),
+            );
+        }
         SavedBlockEntity {
             pos: [pos.0 as i64, pos.1 as i64, pos.2 as i64],
             kind: "brewing_stand".to_string(),
             slots,
             data,
             metas: Vec::new(),
-            extra: HashMap::new(),
+            extra,
         }
     }
 
@@ -806,33 +827,45 @@ impl BrewingState {
         }
         state.ingredient = saved_slot(&saved.slots, SLOT_INGREDIENT).unwrap_or(ItemStack::EMPTY);
         state.fuel = saved_slot(&saved.slots, SLOT_FUEL).unwrap_or(ItemStack::EMPTY);
+        // Métadonnées d'item (`ItemMeta` + compound brut) : `slots[i].meta`
+        // prioritaire sur l'ancienne table `metas`, réalignée sur
+        // `slots[i].damage` (même règle que `block_entity::import_all`).
+        let len = saved.slots.len().max(saved.metas.len());
+        let effective: Vec<Option<crate::saves::SavedItemMeta>> = (0..len)
+            .map(|i| saved.effective_meta_at(i))
+            .collect();
+        let metas: Vec<Option<crate::minecraft_data::ItemMeta>> = effective
+            .iter()
+            .map(|m| {
+                let meta = m.as_ref()?.to_meta();
+                (!meta.is_empty()).then_some(meta)
+            })
+            .collect();
+        for (slot, meta) in effective.iter().enumerate() {
+            if let Some(tag) = meta.as_ref().and_then(crate::saves::SavedItemMeta::raw_tag) {
+                crate::world::block_entity::set_raw_item_meta(pos, slot, tag);
+            }
+        }
+        if metas.iter().any(Option::is_some) {
+            crate::container::store_block_entity_meta(pos, metas);
+        }
+        // Verrou `BaseContainerBlockEntity.lockKey` (`extra.lock_key`).
+        crate::world::block_entity::store_lock_key(
+            pos,
+            saved.extra.get("lock_key").and_then(|v| v.as_str()),
+        );
         Some((pos, state))
     }
 }
 
-fn saved_stack(stack: ItemStack) -> Option<SavedStack> {
-    if stack.is_empty() {
-        None
-    } else {
-        Some(SavedStack {
-            id: stack.id,
-            count: stack.count,
-            item: stack.item,
-        })
-    }
-}
-
+/// Pile relue d'un slot d'alambic (`slots[index]`), durabilité et métadonnées
+/// inline comprises (`SavedStack::to_stack`).
 fn saved_slot(slots: &[Option<SavedStack>], index: usize) -> Option<ItemStack> {
     let stack = slots.get(index)?.as_ref()?;
     if stack.count == 0 {
         return None;
     }
-    Some(ItemStack {
-        id: stack.id,
-        count: stack.count,
-        item: stack.item,
-        damage: 0,
-    })
+    Some(stack.to_stack())
 }
 
 /// Code stable d'une potion : `kind × 9 + variant × 3 + form`.
@@ -1299,6 +1332,8 @@ mod tests {
                     id: potion,
                     count: 1,
                     item: true,
+                    damage: None,
+                    meta: None,
                 }),
                 None,
                 None,
@@ -1306,6 +1341,8 @@ mod tests {
                     id: crate::minecraft_data::item_id_by_name("nether_wart").unwrap() as u16,
                     count: 1,
                     item: true,
+                    damage: None,
+                    meta: None,
                 }),
                 None,
             ],
@@ -1327,6 +1364,65 @@ mod tests {
         );
         assert_eq!(state.ingredient.count, 1);
         assert!(state.fuel.is_empty());
+    }
+
+    /// Métadonnées et durabilité de l'ingrédient/carburant d'un alambic :
+    /// persistées dans `SavedStack.meta`/`damage`, relues dans la table
+    /// latérale (`ItemMeta`) et l'`ItemStack`.
+    #[test]
+    fn brewing_saved_stack_meta_and_damage_round_trip() {
+        assert!(data());
+        let pos = (8, 64, 9);
+        crate::container::clear_block_entity_meta(pos);
+        let mut meta = crate::minecraft_data::ItemMeta::new();
+        meta.custom_name = Some("Ingrédient précieux".into());
+        assert!(meta.add("unbreaking", 1));
+        meta.damage = 3;
+        let mut ingredient = item("nether_wart", 1);
+        ingredient.damage = 3;
+        let mut state = BrewingState::new();
+        state.set_ingredient(ingredient);
+        let mut metas: Vec<Option<crate::minecraft_data::ItemMeta>> = vec![None; 5];
+        metas[SLOT_INGREDIENT] = Some(meta);
+        crate::container::store_block_entity_meta(pos, metas);
+        crate::world::block_entity::store_lock_code(
+            pos,
+            crate::world::block_entity::LockCode::new("code_alambic"),
+        );
+
+        let saved = state.to_saved(pos);
+        assert_eq!(
+            saved.extra.get("lock_key").and_then(|v| v.as_str()),
+            Some("code_alambic")
+        );
+        let slot = saved.slots[SLOT_INGREDIENT]
+            .as_ref()
+            .expect("slot ingrédient");
+        assert_eq!(slot.damage, Some(3));
+        let inline = slot.meta.as_ref().expect("meta inline");
+        assert_eq!(inline.custom_name.as_deref(), Some("Ingrédient précieux"));
+        assert_eq!(inline.enchantments, vec![("unbreaking".to_string(), 1)]);
+        // Aller-retour JSON de sauvegarde.
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedBlockEntity = serde_json::from_str(&json).unwrap();
+        crate::container::clear_block_entity_meta(pos);
+        crate::world::block_entity::clear_lock_code(pos);
+        let (_, restored) = BrewingState::from_saved(&back).expect("alambic relu");
+        assert_eq!(restored.ingredient, ingredient);
+        assert_eq!(
+            crate::world::block_entity::lock_code_at(pos).map(|l| l.key),
+            Some("code_alambic".to_string())
+        );
+        let restored_metas =
+            crate::container::block_entity_meta_at(pos).expect("meta latérale relue");
+        let restored_meta = restored_metas[SLOT_INGREDIENT]
+            .as_ref()
+            .expect("meta slot 3");
+        assert_eq!(restored_meta.custom_name.as_deref(), Some("Ingrédient précieux"));
+        assert_eq!(restored_meta.level("unbreaking"), 1);
+        assert_eq!(restored_meta.damage, 3);
+        crate::container::clear_block_entity_meta(pos);
+        crate::world::block_entity::clear_lock_code(pos);
     }
 
     /// Un alambic fermé avance au tick global et son état se sérialise dans

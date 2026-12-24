@@ -70,19 +70,16 @@
 //     retiré comme les autres block entities ; la boîte ouverte dans une
 //     fenêtre non repliée dans le registre garde l'écart général des fenêtres
 //     ouvertes lors d'une destruction hors casse joueur ;
-//   · cadenas : le contrôle `canUnlock` lui-même est porté ([`LockCode`],
-//     [`ShulkerBoxState::can_open_with`], NBT `Lock` dans `block_entities.json`
-//     et les templates), mais le point d'ouverture `App::open_shulker_box`
-//     (`app/containers.rs`, hors périmètre) ne lit pas encore `state.lock` ni
-//     le nom de l'item en main pour refuser l'ouverture (son `CHEST_LOCKED`
-//     et le message `container.isLocked` restent à câbler côté app) ; le
-//     `BlockEntityTag.Lock` d'un item boîte de shulker n'est pas transporté
-//     par `ItemMeta` (champ `Lock` hors périmètre `minecraft_data`, comme pour
-//     les autres conteneurs) ; `JavaBeKind::ShulkerBox`
-//     (`world/java_block_entities.rs`, hors périmètre) conserve le compound
-//     brut (donc `Lock`) mais ne décode pas encore le champ typé ; les
-//     coffres/tonneaux/hoppers gardent leur écart `LockCode` propre (ce module
-//     ne porte le cadenas que pour la boîte de shulker).
+//   · cadenas : `BaseContainerBlockEntity.lockKey` (`net.minecraft.world.
+//     LockCode`) est porté par `ShulkerBoxState.lock` et ouvert par
+//     `App::open_shulker_box` (`can_unlock_at` → `LockCode::unlocks_with`) :
+//     refusé sans menu si la clé ne correspond pas au nom personnalisé de
+//     l'item en main (spectateur toujours autorisé). Le verrou survit à la
+//     sauvegarde native (`extra.lock_key`), aux templates et à l'export Java
+//     (`Lock`). Les autres conteneurs utilisent la même table latérale
+//     `lock_codes` de `world::block_entity` ; le `BlockEntityTag.Lock` d'un
+//     item boîte de shulker n'est pas encore transporté par `ItemMeta`
+//     (champ `Lock` hors modèle `ItemMeta`).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -720,7 +717,13 @@ pub fn item_meta_from_state(
             .get(slot)
             .and_then(Option::as_ref)
             .filter(|m| !m.is_empty());
-        let damage = meta.map_or(stack.damage as i32, |m| m.damage);
+        let damage = meta.map_or(stack.damage as i32, |m| {
+            if m.damage != 0 {
+                m.damage
+            } else {
+                stack.damage as i32
+            }
+        });
         let raw_tag = raw_tag_at(slot).and_then(|raw| {
             let base = match raw.get("id").and_then(|t| t.as_str()) {
                 Some(raw_id) => {

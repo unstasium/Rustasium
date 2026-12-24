@@ -443,7 +443,13 @@ impl EnderChestRegistry {
                 continue;
             };
             let meta = state.metas[slot].as_ref();
-            let damage = meta.map_or(stack.damage as i32, |m| m.damage);
+            let damage = meta.map_or(stack.damage as i32, |m| {
+                if m.damage != 0 {
+                    m.damage
+                } else {
+                    stack.damage as i32
+                }
+            });
             let mut item = state.raw[slot]
                 .clone()
                 .filter(|t| t.as_compound().is_some())
@@ -456,13 +462,22 @@ impl EnderChestRegistry {
             } else {
                 item.remove("Damage");
             }
-            if let Some(meta) = meta {
+            if meta.is_some() || damage != 0 {
                 let mut tag = item
                     .get("tag")
                     .filter(|t| t.as_compound().is_some())
                     .cloned()
                     .unwrap_or_else(|| Tag::Compound(Vec::new()));
-                meta.write_to_nbt(&mut tag);
+                if let Some(meta) = meta {
+                    let mut normalized = meta.clone();
+                    normalized.damage = damage;
+                    normalized.write_to_nbt(&mut tag);
+                }
+                if damage != 0 {
+                    tag.set("Damage", Tag::Int(damage));
+                } else {
+                    tag.remove("Damage");
+                }
                 if matches!(&tag, Tag::Compound(v) if v.is_empty()) {
                     item.remove("tag");
                 } else {
@@ -510,6 +525,14 @@ struct SavedEnderPlayer {
     metas: Vec<Option<SavedItemMeta>>,
 }
 
+impl SavedEnderPlayer {
+    /// Métadonnée effective : `slots[i].meta` prioritaire sur `metas[i]`,
+    /// réalignée sur `slots[i].damage`.
+    fn effective_meta_at(&self, slot: usize) -> Option<SavedItemMeta> {
+        crate::saves::effective_saved_meta_at(&self.slots, &self.metas, slot)
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct EnderFile {
     #[serde(default = "default_format")]
@@ -533,17 +556,34 @@ fn to_saved_player(state: &EnderChestState) -> SavedEnderPlayer {
         if stack.is_empty() {
             continue;
         }
-        slots[i] = Some(SavedStack {
-            id: stack.id,
-            count: stack.count,
-            item: stack.item,
-        });
         let base = raw_tag_of(state.raw[i].as_ref());
-        let meta = state.metas[i].clone();
-        if meta.is_some() || base.is_some() {
-            let meta = meta.unwrap_or_default();
-            metas[i] = Some(SavedItemMeta::from_meta_preserving(&meta, base));
+        let mut meta = state.metas[i].clone().unwrap_or_default();
+        if meta.damage == 0 && stack.damage != 0 {
+            meta.damage = stack.damage as i32;
         }
+        let saved_meta = (state.metas[i].is_some() || base.is_some())
+            .then(|| SavedItemMeta::from_meta_preserving(&meta, base));
+        let mut entry = SavedStack::from_stack_with_meta(
+            *stack,
+            state.metas[i].as_ref(),
+            base,
+        );
+        if let Some(entry) = entry.as_mut() {
+            if let Some(saved_meta) = &saved_meta {
+                // Même source pour l'entrée inline et le miroir historique
+                // `metas` : elles ne peuvent pas diverger.
+                entry.meta = Some(saved_meta.clone());
+                let damage = saved_meta.to_meta().damage;
+                let damage = if damage != 0 {
+                    damage.clamp(0, u16::MAX as i32) as u16
+                } else {
+                    stack.damage
+                };
+                entry.damage = (damage != 0).then_some(damage);
+            }
+        }
+        slots[i] = entry;
+        metas[i] = saved_meta;
     }
     SavedEnderPlayer { slots, metas }
 }
@@ -553,20 +593,25 @@ fn from_saved_player(saved: &SavedEnderPlayer) -> EnderChestState {
     for i in 0..ENDER_CHEST_SLOTS {
         if let Some(Some(s)) = saved.slots.get(i) {
             if s.count > 0 {
-                state.slots[i] = ItemStack {
-                    id: s.id,
-                    count: s.count,
-                    item: s.item,
-                    damage: 0,
-                };
+                state.slots[i] = s.to_stack();
             }
         }
-        if let Some(Some(saved_meta)) = saved.metas.get(i) {
+        // Métadonnée effective : `slots[i].meta` prioritaire sur l'ancienne
+        // table `metas[i]`, réalignée sur `slots[i].damage` s'il est présent.
+        if let Some(saved_meta) = saved.effective_meta_at(i) {
             let meta = saved_meta.to_meta();
             let raw_tag = saved_meta.raw_tag();
+            let inline_damage = saved
+                .slots
+                .get(i)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.damage);
             if !state.slots[i].is_empty() {
-                if meta.damage > 0 {
-                    state.slots[i].damage = meta.damage.clamp(0, u16::MAX as i32) as u16;
+                if let Some(damage) = inline_damage {
+                    state.slots[i].damage = damage;
+                } else if meta.damage > 0 {
+                    state.slots[i].damage =
+                        meta.damage.clamp(0, u16::MAX as i32) as u16;
                 }
                 if !meta.is_empty() {
                     state.metas[i] = Some(meta);

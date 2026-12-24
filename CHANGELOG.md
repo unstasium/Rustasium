@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Piles sauvegardées avec `ItemMeta`/Damage + verrou `Lock`
+- **`SavedStack`** : champs `damage: Option<u16>` et `meta: Option<SavedItemMeta>`
+  (enchantements, nom, réparation, trim, unbreakable, NBT hex) avec
+  `serde(default)` rétrocompatibles ; priorité inline > `SavedBlockEntity.metas`
+  legacy (miroir cohérent à l'écriture) ; conversions migrées (block entities,
+  alambic, coffre de l'Ender, conteneurs) ; l'export Java écrit `Damage` dans
+  `tag` et conserve `ItemMeta`/NBT inconnus.
+- **`Lock`** : `LockCode` exposé (`BlockEntity::lock_code`, `lock_code_at`,
+  `can_unlock_at`) ; ouverture des coffres/tonneaux/hoppers/fourneaux/
+  distributeurs/balises/alambics/boîtes de shulker soumise à
+  `BaseContainerBlockEntity.canUnlock` (spectateur autorisé, nom d'item en
+  main requis sinon) ; persistance native (`extra.lock_key`) et export/import
+  Java du `Lock`.
+
 ### Équipes & scoreboard — règles Vanilla + affichages `List`/`BelowName`
 - **Équipes** : `Team` gagne `friendly_fire`, `see_friendly_invisibles`,
   `nametag_visibility`, `death_message_visibility` (16 couleurs `ChatFormatting`),

@@ -129,7 +129,7 @@ pub use pending_loot::{
     pending_entries_in_chunk, set_pending_chest_loot, take_pending_chest_loot,
 };
 pub use sign::{SignState, MAX_LINE_CHARS, SIGN_LINES};
-pub use shulker_box::{ShulkerBoxState, SHULKER_BOX_SLOTS};
+pub use shulker_box::{LockCode, ShulkerBoxState, SHULKER_BOX_SLOTS};
 pub use skull::SkullState;
 pub use spawner::{SpawnWave, SpawnerState};
 pub use structure::{StructureMode, StructureState};
@@ -754,10 +754,20 @@ impl BlockEntity {
             // pas utilisée pour ce type).
             BlockEntity::Lectern(l) => {
                 data.insert("page".to_string(), l.page as i64);
-                if let Some(meta) = &l.meta {
-                    metas = vec![Some(crate::saves::SavedItemMeta::from_meta(meta))];
+                let raw = raw_item_meta_at(pos, 0);
+                let entries = vec![SavedStack::from_stack_with_meta(
+                    l.book,
+                    l.meta.as_ref(),
+                    raw.as_ref(),
+                )];
+                if let Some(meta) = entries
+                    .first()
+                    .and_then(|entry| entry.as_ref())
+                    .and_then(|stack| stack.meta.clone())
+                {
+                    metas = vec![Some(meta)];
                 }
-                slots_to_saved(std::slice::from_ref(&l.book))
+                entries
             }
             BlockEntity::ShulkerBox(s) => {
                 if let Some(index) = s.loot_table {
@@ -767,12 +777,6 @@ impl BlockEntity {
                     extra.insert(
                         "custom_name".to_string(),
                         serde_json::Value::String(name.clone()),
-                    );
-                }
-                if s.lock.is_locked() {
-                    extra.insert(
-                        "lock_key".to_string(),
-                        serde_json::Value::String(s.lock.key.clone()),
                     );
                 }
                 slots_to_saved(&s.slots)
@@ -800,10 +804,20 @@ impl BlockEntity {
                     );
                     data.insert("loot_table_seed".to_string(), b.loot_table_seed);
                 }
-                if let Some(meta) = &b.item_meta {
-                    metas = vec![Some(crate::saves::SavedItemMeta::from_meta(meta))];
+                let raw = raw_item_meta_at(pos, 0);
+                let entries = vec![SavedStack::from_stack_with_meta(
+                    b.item,
+                    b.item_meta.as_ref(),
+                    raw.as_ref(),
+                )];
+                if let Some(meta) = entries
+                    .first()
+                    .and_then(|entry| entry.as_ref())
+                    .and_then(|stack| stack.meta.clone())
+                {
+                    metas = vec![Some(meta)];
                 }
-                slots_to_saved(std::slice::from_ref(&b.item))
+                entries
             }
             BlockEntity::Skull(s) => {
                 if let Some(owner) = &s.owner {
@@ -822,10 +836,20 @@ impl BlockEntity {
             }
             BlockEntity::Jukebox(j) => {
                 j.save_data(&mut data);
-                if let Some(meta) = &j.meta {
-                    metas = vec![Some(crate::saves::SavedItemMeta::from_meta(meta))];
+                let raw = raw_item_meta_at(pos, 0);
+                let entries = vec![SavedStack::from_stack_with_meta(
+                    j.item,
+                    j.meta.as_ref(),
+                    raw.as_ref(),
+                )];
+                if let Some(meta) = entries
+                    .first()
+                    .and_then(|entry| entry.as_ref())
+                    .and_then(|stack| stack.meta.clone())
+                {
+                    metas = vec![Some(meta)];
                 }
-                slots_to_saved(std::slice::from_ref(&j.item))
+                entries
             }
             BlockEntity::Bell(_) => Vec::new(),
             BlockEntity::EnchantingTable(e) => {
@@ -837,14 +861,23 @@ impl BlockEntity {
                 Vec::new()
             }
         };
-        SavedBlockEntity {
+        let mut saved = SavedBlockEntity {
             pos: [pos.0 as i64, pos.1 as i64, pos.2 as i64],
             kind: self.kind().name().to_string(),
             slots,
             data,
             metas,
             extra,
+        };
+        // `BaseContainerBlockEntity.lockKey` : `ShulkerBoxState.lock` pour la
+        // boîte de shulker, table latérale pour les autres conteneurs.
+        if let Some(lock) = lock_code_of_be(pos, self) {
+            saved.extra.insert(
+                "lock_key".to_string(),
+                serde_json::Value::String(lock.key.clone()),
+            );
         }
+        saved
     }
 }
 
@@ -1024,10 +1057,8 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
                 state.clear();
             } else {
                 state.meta = saved
-                    .metas
-                    .first()
-                    .and_then(|m| m.as_ref())
-                    .map(crate::saves::SavedItemMeta::to_meta);
+                    .effective_meta_at(0)
+                    .map(|m| m.to_meta());
                 state.page = counter("page", 0);
                 // `LecternBlockEntity.load` : `Mth.clamp(Page, 0, pageCount - 1)`.
                 state.page = state.clamp_page(state.page);
@@ -1077,10 +1108,8 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
                 state.item_meta = None;
             } else {
                 state.item_meta = saved
-                    .metas
-                    .first()
-                    .and_then(|m| m.as_ref())
-                    .map(crate::saves::SavedItemMeta::to_meta);
+                    .effective_meta_at(0)
+                    .map(|m| m.to_meta());
             }
             BlockEntity::Brushable(state)
         }
@@ -1111,10 +1140,8 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
                 None
             } else {
                 saved
-                    .metas
-                    .first()
-                    .and_then(|m| m.as_ref())
-                    .map(crate::saves::SavedItemMeta::to_meta)
+                    .effective_meta_at(0)
+                    .map(|m| m.to_meta())
             };
             state.load_data(&saved.data);
             BlockEntity::Jukebox(state)
@@ -1128,14 +1155,28 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
         }
     };
     let mut be = be;
-    // Dégâts portés par les métadonnées latérales (`SavedStack` ne les
-    // stocke pas) : un item endommagé retrouve son `Damage`.
+    // Verrou `Lock` : `ShulkerBoxState.lock` est relu par sa branche ; les
+    // autres conteneurs le rangent dans la table latérale par position.
+    clear_lock_code(pos);
+    if !matches!(be, BlockEntity::ShulkerBox(_)) {
+        store_lock_key(
+            pos,
+            saved.extra.get("lock_key").and_then(|v| v.as_str()),
+        );
+    }
+    // Durabilité : `slots[i].damage` prioritaire, sinon métadonnée inline
+    // (`slots[i].meta`), sinon ancienne table `saved.metas[i]`.
     for (i, slot) in be.slots_mut().iter_mut().enumerate() {
         if slot.is_empty() {
             continue;
         }
-        if let Some(Some(meta)) = saved.metas.get(i) {
-            slot.damage = meta.to_meta().damage.clamp(0, u16::MAX as i32) as u16;
+        if let Some(damage) = saved.inline_stack(i).and_then(|s| s.damage) {
+            slot.damage = damage;
+        } else if let Some(meta) = saved.effective_meta_at(i) {
+            let damage = meta.to_meta().damage.clamp(0, u16::MAX as i32) as u16;
+            if damage != 0 {
+                slot.damage = damage;
+            }
         }
     }
     Some((pos, be))
@@ -1144,34 +1185,19 @@ pub fn from_saved(saved: &SavedBlockEntity) -> Option<(Pos, BlockEntity)> {
 // ─────────────────────────── Sérialisation des slots ─────────────────────────
 
 /// Slots → entrées de sauvegarde (`None` = slot vide ; l'index du tableau est
-/// l'index du slot).
+/// l'index du slot). La durabilité est reprise dans `SavedStack.damage` ; les
+/// métadonnées (`meta`) sont jointes par `export_all` depuis la table latérale.
 fn slots_to_saved(slots: &[ItemStack]) -> Vec<Option<SavedStack>> {
-    slots
-        .iter()
-        .map(|s| {
-            if s.is_empty() {
-                None
-            } else {
-                Some(SavedStack {
-                    id: s.id,
-                    count: s.count,
-                    item: s.item,
-                })
-            }
-        })
-        .collect()
+    slots.iter().map(|s| SavedStack::from_stack(*s)).collect()
 }
 
-/// Entrées de sauvegarde → slots (slots absents/vides = `EMPTY`).
+/// Entrées de sauvegarde → slots (slots absents/vides = `EMPTY`). La
+/// durabilité (`damage` inline ou via `meta`) et les métadonnées inline sont
+/// déjà portées par [`SavedStack::to_stack`].
 fn apply_saved_slots(slots: &mut [ItemStack], saved: &[Option<SavedStack>]) {
     for (i, slot) in slots.iter_mut().enumerate() {
         *slot = match saved.get(i).and_then(|s| s.as_ref()) {
-            Some(s) if s.count > 0 => ItemStack {
-                id: s.id,
-                count: s.count,
-                item: s.item,
-                damage: 0,
-            },
+            Some(s) if s.count > 0 => s.to_stack(),
             _ => ItemStack::EMPTY,
         };
     }
@@ -1341,6 +1367,108 @@ fn raw_item_metas() -> &'static Mutex<HashMap<Pos, Vec<Option<mc_anvil::nbt::Tag
     RAW_METAS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// ─────────────── Verrous `LockCode` (`BaseContainerBlockEntity.lockKey`) ──────
+//
+// `ShulkerBoxState` porte son `LockCode` dans son état (il n'est pas `Copy`).
+// Les autres conteneurs (`ChestState`, `BarrelState`, `HopperState`,
+// `FurnaceState`, `DispenserState`, `BeaconState`, alambic) restent `Copy` et
+// gardent leur verrou dans une table latérale par position, comme les
+// métadonnées d'item. Persistance : `SavedBlockEntity.extra["lock_key"]`
+// (`LockCode.key`, absent/vide = `NO_LOCK`).
+fn lock_codes() -> &'static Mutex<HashMap<Pos, shulker_box::LockCode>> {
+    static LOCKS: OnceLock<Mutex<HashMap<Pos, shulker_box::LockCode>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `LockCode` de la table latérale pour `pos` (`None` si absent/vide).
+pub fn side_lock_code(pos: Pos) -> Option<shulker_box::LockCode> {
+    lock_codes()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&pos).cloned())
+        .filter(shulker_box::LockCode::is_locked)
+}
+
+/// Enregistre (ou efface si vide) le `LockCode` latéral d'une position.
+pub fn store_lock_code(pos: Pos, lock: shulker_box::LockCode) {
+    if let Ok(mut map) = lock_codes().lock() {
+        if lock.is_locked() {
+            map.insert(pos, lock);
+        } else {
+            map.remove(&pos);
+        }
+    }
+}
+
+/// Enregistre une clé `Lock` brute (`None`/vide = `NO_LOCK`).
+pub fn store_lock_key(pos: Pos, key: Option<&str>) {
+    match key.filter(|key| !key.is_empty()) {
+        Some(key) => store_lock_code(pos, shulker_box::LockCode::new(key)),
+        None => clear_lock_code(pos),
+    }
+}
+
+/// Oublie le verrou latéral d'une position.
+pub fn clear_lock_code(pos: Pos) {
+    if let Ok(mut map) = lock_codes().lock() {
+        map.remove(&pos);
+    }
+}
+
+/// Vide tous les verrous latéraux (changement de monde / registre).
+pub fn clear_all_lock_codes() {
+    if let Ok(mut map) = lock_codes().lock() {
+        map.clear();
+    }
+}
+
+/// `LockCode` d'un état runtime : champ `ShulkerBoxState.lock` pour une boîte
+/// de shulker, table latérale par position pour les autres conteneurs.
+pub fn lock_code_of_be(pos: Pos, be: &BlockEntity) -> Option<shulker_box::LockCode> {
+    match be {
+        BlockEntity::ShulkerBox(s) => {
+            s.lock.is_locked().then(|| s.lock.clone())
+        }
+        _ => side_lock_code(pos),
+    }
+}
+
+/// `LockCode` runtime d'un block entity à `pos` : champ `ShulkerBoxState.lock`
+/// pour une boîte de shulker, table latérale pour les autres conteneurs.
+pub fn lock_code_at(pos: Pos) -> Option<shulker_box::LockCode> {
+    match get(pos) {
+        Some(be) => lock_code_of_be(pos, &be),
+        None => side_lock_code(pos),
+    }
+}
+
+/// `BaseContainerBlockEntity.canUnlock` : spectateur toujours autorisé, sinon
+/// clé vide (pas de verrou) ou nom personnalisé de l'item en main égal à la
+/// clé (`LockCode::unlocks_with`).
+pub fn can_unlock_at(
+    pos: Pos,
+    spectator: bool,
+    main_hand_custom_name: Option<&str>,
+) -> bool {
+    match lock_code_at(pos) {
+        Some(lock) => spectator || lock.unlocks_with(main_hand_custom_name),
+        None => true,
+    }
+}
+
+impl BlockEntity {
+    /// `LockCode` porté par l'état runtime (`ShulkerBoxState.lock`) ; les
+    /// autres conteneurs passent par [`lock_code_at`] (table par position).
+    pub fn lock_code(&self) -> Option<shulker_box::LockCode> {
+        match self {
+            BlockEntity::ShulkerBox(s) => {
+                s.lock.is_locked().then(|| s.lock.clone())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Reprend l'état sauvegardé d'une position (`None` si absent).
 pub fn take(pos: Pos) -> Option<BlockEntity> {
     let out = registry().lock().ok().and_then(|mut map| map.remove(&pos));
@@ -1425,9 +1553,8 @@ pub fn copy_item_meta(from: Pos, from_slot: usize, to: Pos, to_slot: usize) {
     }
 }
 
-/// Installe un compound NBT brut pour un slot (tests du transfert hopper :
-/// reproduit un item importé de Java avec des champs inconnus).
-#[cfg(test)]
+/// Installe un compound NBT brut (`tag` imbriqué) pour un slot (transfert
+/// hopper, import Java ou sauvegarde native chargée).
 pub fn set_raw_item_meta(pos: Pos, slot: usize, tag: mc_anvil::nbt::Tag) {
     if let Ok(mut table) = raw_item_metas().lock() {
         let slots = table.entry(pos).or_default();
@@ -1468,6 +1595,7 @@ pub fn clear_item_meta_slot(pos: Pos, slot: usize) {
 /// sont oubliées avec lui : aucun item fantôme ne revit après la casse.
 pub fn forget(pos: Pos) -> bool {
     clear_item_meta(pos);
+    clear_lock_code(pos);
     crate::container::brewing::clear_state(pos);
     let removed = registry()
         .lock()
@@ -1541,6 +1669,7 @@ pub fn clear_registry() {
     if let Ok(mut raw) = raw_item_metas().lock() {
         raw.clear();
     }
+    clear_all_lock_codes();
     crate::container::brewing::clear_all_states();
     shulker_box::clear_collision_pushes();
     beehive::clear_all();
@@ -2045,6 +2174,9 @@ fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<ItemStac
 /// `ChestBlock.playerDestroy` → `unpackLootTable`. Un **tonneau** de structure
 /// (même carte d'attente) suit le même chemin.
 pub fn drop_at(pos: Pos, partner: Option<Pos>, rng: &mut u32) -> Vec<ItemStack> {
+    // Le bloc cassé perd son verrou (une moitié survivante de double coffre
+    // garde le sien, libéré par son propre `pos`).
+    clear_lock_code(pos);
     // Alambic : fioles (piles de potion), ingrédient et carburant tombent avec
     // le bloc. Un alambic à couple de coffres n'existe pas : la liste est vide
     // dans les branches coffre ci-dessous.
@@ -2126,7 +2258,12 @@ pub fn export_all() -> Vec<SavedBlockEntity> {
     let Ok(guard) = registry().lock() else {
         return Vec::new();
     };
-    let raw = raw_item_metas().lock().ok();
+    // Copie des compounds bruts : aucun verrou de table n'est tenu pendant
+    // `to_saved` (qui peut relire la table brute pour lectern/brushable/jukebox).
+    let raw_map: HashMap<Pos, Vec<Option<mc_anvil::nbt::Tag>>> = raw_item_metas()
+        .lock()
+        .map(|raw| raw.clone())
+        .unwrap_or_default();
     let mut positions: Vec<Pos> = guard.keys().copied().collect();
     positions.sort();
     let mut out: Vec<SavedBlockEntity> = positions
@@ -2144,7 +2281,7 @@ pub fn export_all() -> Vec<SavedBlockEntity> {
             let be = guard.get(&pos)?;
             let mut saved = be.to_saved(pos);
             let metas = crate::container::block_entity_meta_at(pos);
-            let raw_slots = raw.as_ref().and_then(|r| r.get(&pos));
+            let raw_slots = raw_map.get(&pos);
             // Le bureau de lecture, le bloc suspect et le juke-box portent leurs
             // métadonnées dans leur propre état (écrites par `to_saved`) : la
             // table latérale ne doit pas les écraser.
@@ -2156,13 +2293,43 @@ pub fn export_all() -> Vec<SavedBlockEntity> {
                 let len = metas.len().max(raw_slots.map(|r| r.len()).unwrap_or(0));
                 saved.metas = (0..len)
                     .map(|i| {
-                        let meta = metas.get(i).and_then(|m| m.as_ref())?;
-                        let base = raw_slots.and_then(|r| r.get(i)).and_then(|t| t.as_ref());
+                        let meta = metas.get(i).and_then(|m| m.as_ref());
+                        let base = raw_slots
+                            .and_then(|r| r.get(i))
+                            .and_then(|t| t.as_ref())
+                            .filter(|t| t.as_compound().is_some());
+                        if meta.is_none() && base.is_none() {
+                            return None;
+                        }
+                        let stack_damage = saved
+                            .slots
+                            .get(i)
+                            .and_then(|s| s.as_ref())
+                            .and_then(|s| s.damage)
+                            .unwrap_or(0);
+                        let mut normalized = meta.cloned().unwrap_or_default();
+                        if normalized.damage == 0 && stack_damage != 0 {
+                            normalized.damage = stack_damage as i32;
+                        }
                         Some(crate::saves::SavedItemMeta::from_meta_preserving(
-                            meta, base,
+                            &normalized,
+                            base,
                         ))
                     })
                     .collect();
+                // Copie inline dans chaque `SavedStack` : source de vérité du
+                // nouveau format, `saved.metas` restant le miroir ancien.
+                for (i, meta) in saved.metas.iter().enumerate() {
+                    let Some(meta) = meta else { continue };
+                    let Some(Some(stack)) = saved.slots.get_mut(i) else {
+                        continue;
+                    };
+                    stack.meta = Some(meta.clone());
+                    let damage = meta.to_meta().damage.clamp(0, u16::MAX as i32) as u16;
+                    if damage != 0 {
+                        stack.damage = Some(damage);
+                    }
+                }
             }
             Some(saved)
         })
@@ -2187,6 +2354,7 @@ pub fn import_all(list: &[SavedBlockEntity]) -> usize {
     // (positions d'une autre dimension/monde) ne doit subsister.
     crate::container::clear_all_block_entity_meta();
     crate::container::brewing::clear_all_states();
+    clear_all_lock_codes();
     for saved in list {
         if saved.kind == "brewing_stand" || saved.kind == "brewing" {
             if crate::container::brewing::import_states(std::slice::from_ref(saved)) == 1 {
@@ -2197,21 +2365,31 @@ pub fn import_all(list: &[SavedBlockEntity]) -> usize {
         let Some((pos, be)) = from_saved(saved) else {
             continue;
         };
-        if !saved.metas.is_empty()
-            && saved.kind != "lectern"
-            && saved.kind != "brushable_block"
-            && saved.kind != "jukebox"
-        {
-            let metas: Vec<Option<crate::minecraft_data::ItemMeta>> = saved
-                .metas
-                .iter()
-                .map(|m| m.as_ref().map(crate::saves::SavedItemMeta::to_meta))
-                .collect();
-            crate::container::store_block_entity_meta(pos, metas);
+        let len = saved.slots.len().max(saved.metas.len());
+        let effective: Vec<Option<crate::saves::SavedItemMeta>> = (0..len)
+            .map(|i| saved.effective_meta_at(i))
+            .collect();
+        if effective.iter().any(Option::is_some) {
+            // Table latérale `ItemMeta` : métadonnée inline prioritaire sur
+            // l'ancienne table `metas` (cf. `SavedBlockEntity`). Lectern,
+            // brushable et jukebox portent leurs métadonnées dans leur propre
+            // état ; seule la table brute par slot leur est utile.
+            if saved.kind != "lectern"
+                && saved.kind != "brushable_block"
+                && saved.kind != "jukebox"
+            {
+                let metas: Vec<Option<crate::minecraft_data::ItemMeta>> = effective
+                    .iter()
+                    .map(|m| {
+                        let meta = m.as_ref()?.to_meta();
+                        (!meta.is_empty()).then_some(meta)
+                    })
+                    .collect();
+                crate::container::store_block_entity_meta(pos, metas);
+            }
             raws.insert(
                 pos,
-                saved
-                    .metas
+                effective
                     .iter()
                     .map(|m| m.as_ref().and_then(crate::saves::SavedItemMeta::raw_tag))
                     .collect(),
@@ -3441,6 +3619,8 @@ mod tests {
                 id: sword,
                 count: 1,
                 item: true,
+                damage: None,
+                meta: None,
             })],
             data: HashMap::new(),
             metas: vec![Some(saved_meta)],
@@ -3487,6 +3667,144 @@ mod tests {
         forget(pos);
         assert!(crate::container::block_entity_meta_at(pos).is_none());
         assert!(export_all().is_empty());
+    }
+
+    /// Format inline `SavedStack.meta`/`damage` prioritaire sur l'ancienne
+    /// table `SavedBlockEntity.metas` ; l'export remplit les deux vues de
+    /// façon cohérente (miroir legacy compris).
+    #[test]
+    fn saved_stack_inline_meta_prioritaire_et_export_miroir() {
+        data();
+        let _guard = test_lock();
+        clear_registry();
+        crate::container::clear_all_block_entity_meta();
+        let pos = (1302, 64, 0);
+        let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+
+        let mut inline = crate::minecraft_data::ItemMeta::new();
+        assert!(inline.add("sharpness", 4));
+        inline.custom_name = Some("Inline".into());
+        inline.damage = 9;
+        let mut legacy = crate::minecraft_data::ItemMeta::new();
+        assert!(legacy.add("unbreaking", 1));
+        legacy.custom_name = Some("Legacy".into());
+        legacy.damage = 3;
+
+        let entry = SavedBlockEntity {
+            pos: [pos.0 as i64, pos.1 as i64, pos.2 as i64],
+            kind: "chest".into(),
+            slots: vec![Some(SavedStack {
+                id: sword,
+                count: 1,
+                item: true,
+                damage: Some(17),
+                meta: Some(crate::saves::SavedItemMeta::from_meta(&inline)),
+            })],
+            data: HashMap::new(),
+            metas: vec![Some(crate::saves::SavedItemMeta::from_meta(&legacy))],
+            extra: HashMap::new(),
+        };
+        assert_eq!(import_all(&[entry]), 1);
+        match get(pos) {
+            Some(BlockEntity::Chest(c)) => assert_eq!(c.slots[0].damage, 17),
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+        let side = crate::container::block_entity_meta_at(pos).expect("meta latérale");
+        let side_meta = side[0].as_ref().expect("meta slot 0");
+        assert_eq!(side_meta.custom_name.as_deref(), Some("Inline"));
+        assert_eq!(side_meta.level("sharpness"), 4);
+        assert_eq!(side_meta.level("unbreaking"), 0);
+        assert_eq!(side_meta.damage, 17);
+
+        let exported = export_all();
+        let chest = exported
+            .iter()
+            .find(|e| e.pos == [pos.0 as i64, pos.1 as i64, pos.2 as i64])
+            .expect("coffre exporté");
+        let slot = chest.slots[0].as_ref().expect("slot inline");
+        assert_eq!(slot.damage, Some(17));
+        assert_eq!(
+            slot.meta.as_ref().unwrap().custom_name.as_deref(),
+            Some("Inline")
+        );
+        // Le miroir legacy ne garde pas l'ancienne source incohérente.
+        assert_eq!(
+            chest.metas[0].as_ref().unwrap().custom_name.as_deref(),
+            Some("Inline")
+        );
+        assert_eq!(chest.metas[0].as_ref().unwrap().damage, 17);
+
+        let json = serde_json::to_string(&exported).unwrap();
+        let back: Vec<SavedBlockEntity> = serde_json::from_str(&json).unwrap();
+        assert_eq!(import_all(&back), 1);
+        match get(pos) {
+            Some(BlockEntity::Chest(c)) => assert_eq!(c.slots[0].damage, 17),
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+        forget(pos);
+        crate::container::clear_all_block_entity_meta();
+    }
+
+    /// `LockCode` : persistance `extra.lock_key` (JSON), restauration de la
+    /// table latérale par `from_saved`/`import_all`, effacement sur `forget`,
+    /// et `can_unlock_at` fidèle à `BaseContainerBlockEntity.canUnlock`.
+    #[test]
+    fn lock_key_persists_and_unlock_semantics() {
+        data();
+        let _guard = test_lock();
+        clear_registry();
+        crate::container::clear_all_block_entity_meta();
+        crate::container::brewing::clear_all_states();
+
+        let pos = (1303, 64, 0);
+        store(pos, BlockEntity::Chest(ChestState::single()));
+        store_lock_code(pos, LockCode::new("code"));
+        let saved = get(pos).unwrap().to_saved(pos);
+        assert_eq!(
+            saved.extra.get("lock_key").and_then(|v| v.as_str()),
+            Some("code")
+        );
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedBlockEntity = serde_json::from_str(&json).unwrap();
+        clear_lock_code(pos);
+        assert!(lock_code_at(pos).is_none());
+        assert_eq!(import_all(&[back]), 1);
+        assert_eq!(lock_code_at(pos), Some(LockCode::new("code")));
+        assert!(!can_unlock_at(pos, false, None));
+        assert!(!can_unlock_at(pos, false, Some("autre")));
+        assert!(can_unlock_at(pos, false, Some("code")));
+        assert!(can_unlock_at(pos, true, None), "spectateur toujours autorisé");
+
+        // Une sauvegarde sans verrou efface un verrou résiduel à la position.
+        store_lock_code(pos, LockCode::new("périmé"));
+        let mut plain = BlockEntity::Chest(ChestState::single()).to_saved(pos);
+        plain.extra.remove("lock_key");
+        assert!(plain.extra.get("lock_key").is_none());
+        let _ = from_saved(&plain).unwrap();
+        assert!(lock_code_at(pos).is_none());
+        assert!(can_unlock_at(pos, false, None), "sans verrou : ouvert");
+
+        // Boîte de shulker : le verrou vit dans l'état et survit au JSON.
+        let shulker_pos = (1304, 64, 0);
+        let mut shulker = shulker_box::ShulkerBoxState::new();
+        shulker.lock = LockCode::new("boîte");
+        let saved = BlockEntity::ShulkerBox(shulker).to_saved(shulker_pos);
+        assert_eq!(
+            saved.extra.get("lock_key").and_then(|v| v.as_str()),
+            Some("boîte")
+        );
+        let back: SavedBlockEntity = serde_json::from_str(&serde_json::to_string(&saved).unwrap())
+            .unwrap();
+        assert_eq!(import_all(&[back]), 1);
+        assert_eq!(lock_code_at(shulker_pos), Some(LockCode::new("boîte")));
+        assert!(!can_unlock_at(shulker_pos, false, None));
+        assert!(can_unlock_at(shulker_pos, false, Some("boîte")));
+        forget(shulker_pos);
+        assert!(lock_code_at(shulker_pos).is_none());
+
+        store_lock_code(pos, LockCode::new("code2"));
+        forget(pos);
+        assert!(lock_code_at(pos).is_none());
     }
 
     /// Panneau : couleur et glow (avant/arrière) survivent au format natif, et

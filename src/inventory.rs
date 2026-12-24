@@ -26,8 +26,9 @@
 //   ignore donc Solidité/`Unbreakable` (`FishingRodItem.use` →
 //   `ItemStack.hurtAndBreak`, `ItemStack.java` l.331). Le branchement fidèle est
 //   [`ItemStack::hurt_with`] ;
-// - persistance : `saves.rs::SavedStack` n'a pas de champ `Damage`, les piles
-//   des **block entities** sont donc rechargées à 0 (cf. [`ItemStack::damage`]).
+// - persistance : les piles des **block entities** conservent durabilité et
+//   métadonnées via `saves.rs::SavedStack` (`damage`, `meta`), réalignées sur
+//   `ItemStack.damage` à l'aller-retour sauvegarde/export Java.
 
 use crate::entity::effect::{dig_speed_multiplier, ActiveEffects};
 use crate::entity::enchant_effects::{
@@ -65,9 +66,8 @@ pub struct ItemStack {
     ///
     /// **Persistance** : les piles de l'inventaire joueur suivent la sauvegarde
     /// de session ; les piles **stockées dans les block entities** (coffre,
-    /// fourneau…) sont rechargées à `damage: 0` (`SavedStack` de `saves.rs`
-    /// n'a pas de champ `Damage` — limitation documentée, `saves.rs` hors
-    /// périmètre).
+    /// fourneau…) conservent `damage` et `ItemMeta` via
+    /// `saves.rs::SavedStack` (`damage`/`meta`) et la table latérale.
     pub damage: u16,
 }
 

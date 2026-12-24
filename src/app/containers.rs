@@ -52,6 +52,50 @@ struct ContainerAdvancementSnapshot {
 }
 
 impl App {
+    /// Nom personnalisé de l'item en main (`ItemStack.hasCustomHoverName` :
+    /// pile non vide + `display.Name`), utilisé par `LockCode.unlocksWith`.
+    /// `None` si main vide ou pile sans nom personnalisé.
+    fn main_hand_custom_name(&self) -> Option<&str> {
+        let slot = self.inventory.selected_slot();
+        if self
+            .inventory
+            .slots
+            .get(slot)
+            .is_none_or(|stack| stack.is_empty())
+        {
+            return None;
+        }
+        self.inventory
+            .meta(slot)
+            .and_then(|meta| meta.custom_name.as_deref())
+    }
+
+    /// `BaseContainerBlockEntity.canUnlock` pour un block entity conteneur à
+    /// `pos` : spectateur toujours autorisé, sinon pas de verrou ou nom
+    /// personnalisé de la main égal à la clé.
+    fn can_unlock_container_at(&self, pos: Pos) -> bool {
+        block_entity::can_unlock_at(
+            pos,
+            self.game_mode == crate::gamerules::GameMode::Spectator,
+            self.main_hand_custom_name(),
+        )
+    }
+
+    /// Un coffre (simple ou double) peut-il s'ouvrir ? Chaque moitié
+    /// `ChestBlockEntity` a son propre `Lock` (`ChestBlock` vérifie
+    /// `canOpen` sur les deux moitiés) : toute clé non satisfaite refuse.
+    fn chest_can_unlock(&self, pos: Pos, partner: Option<Pos>) -> bool {
+        let key = block_entity::chest::canonical_pos(pos, partner);
+        let spectator = self.game_mode == crate::gamerules::GameMode::Spectator;
+        let name = self.main_hand_custom_name();
+        let mut keys = vec![key, pos];
+        if let Some(partner) = partner {
+            keys.push(partner);
+        }
+        keys.into_iter()
+            .all(|key| block_entity::can_unlock_at(key, spectator, name))
+    }
+
     /// `Minecraft.handleKeybinds` → touche inventaire sur une monture :
     /// `AbstractHorse.openCustomInventoryScreen` (cheval),
     /// `ChestBoat` (27 slots) et `MinecartChest`/`MinecartHopper` ouvrent leur
@@ -226,6 +270,10 @@ impl App {
     /// (`FurnaceMenu` / `SmokerMenu` / `BlastFurnaceMenu`), la texture, le
     /// titre, le type de recettes et le livre de recettes associé.
     pub fn open_furnace_kind(&mut self, pos: Pos, kind: furnace::FurnaceKind) {
+        // `BaseContainerBlockEntity.canUnlock` (`FurnaceBlock.use`).
+        if !self.can_unlock_container_at(pos) {
+            return;
+        }
         if self.container.is_some() {
             self.close_container();
         }
@@ -270,6 +318,9 @@ impl App {
 
     /// Ouvre l'**alambic** (`BrewingStandBlock.use` → `BrewingStandMenu`).
     pub fn open_brewing(&mut self, pos: Pos) {
+        if !self.can_unlock_container_at(pos) {
+            return;
+        }
         if self.container.is_some() {
             self.close_container();
         }
@@ -803,11 +854,16 @@ impl App {
     /// }
     /// ```
     pub fn open_chest(&mut self, pos: Pos) {
+        let partner = self.chest_partner(pos);
+        // `BaseContainerBlockEntity.canUnlock` : refus sans ouvrir de menu
+        // (et sans fermer la fenêtre en cours).
+        if !self.chest_can_unlock(pos, partner) {
+            return;
+        }
         if self.container.is_some() {
             self.close_container();
         }
         self.recipe_book_prologue();
-        let partner = self.chest_partner(pos);
         let key = block_entity::chest::canonical_pos(pos, partner);
         // `pos` (la moitié **cliquée**) et non `key` : la fusion doit voir les
         // deux clés du couple quand les moitiés ont des états séparés.
@@ -868,6 +924,9 @@ impl App {
     /// }
     /// ```
     pub fn open_hopper(&mut self, pos: Pos) {
+        if !self.can_unlock_container_at(pos) {
+            return;
+        }
         if self.container.is_some() {
             self.close_container();
         }
@@ -900,6 +959,9 @@ impl App {
     /// À câbler par l'appelant : déjà branché dans `app/gameplay.rs`
     /// (`process_actions`, clic droit) — `block_entity::barrel::is_barrel_block`.
     pub fn open_barrel(&mut self, pos: Pos) {
+        if !self.can_unlock_container_at(pos) {
+            return;
+        }
         if self.container.is_some() {
             self.close_container();
         }
@@ -979,6 +1041,10 @@ impl App {
             Err(_) => true,
         };
         if !can_open {
+            return;
+        }
+        // `BaseContainerBlockEntity.canUnlock` (cadenas `Lock`).
+        if !self.can_unlock_container_at(pos) {
             return;
         }
         if self.container.is_some() {
@@ -1093,6 +1159,9 @@ impl App {
     /// `DispenserBlockEntity`/`RandomizableContainerBlockEntity` n'a ni
     /// `startOpen` sonore ni `ContainerOpenersCounter`.
     pub fn open_dispenser(&mut self, pos: Pos) {
+        if !self.can_unlock_container_at(pos) {
+            return;
+        }
         if self.container.is_some() {
             self.close_container();
         }
@@ -1156,6 +1225,9 @@ impl App {
     /// Le block entity est retiré du registre tant que la fenêtre est ouverte
     /// (comme les autres conteneurs) et réécrit à la confirmation/fermeture.
     pub fn open_beacon(&mut self, pos: Pos) {
+        if !self.can_unlock_container_at(pos) {
+            return;
+        }
         if self.container.is_some() {
             self.close_container();
         }
@@ -8638,12 +8710,211 @@ mod tests {
             Some(crate::saves::SavedStack {
                 id: BLOCK_STONE,
                 count: 7,
-                item: false
+                item: false,
+                damage: None,
+                meta: None,
             })
         );
         // La sauvegarde ne ferme pas la fenêtre.
         assert_eq!(app.container.as_ref().unwrap().chest.slots[1].count, 7);
         block_entity::forget(pos);
+    }
+
+    /// `BaseContainerBlockEntity.canUnlock` : coffre verrouillé refusé sans
+    /// menu tant que l'item en main n'a pas le nom personnalisé exact ; sans
+    /// verrou, l'ouverture reste normale.
+    #[test]
+    fn lock_cadenas_coffre_selon_nom_item_en_main() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        let pos = (4401, 64, 4401);
+        block_entity::forget(pos);
+        block_entity::store(pos, BlockEntity::Chest(ChestState::single()));
+        block_entity::store_lock_code(pos, block_entity::LockCode::new("Sésame"));
+        app.inventory.hotbar_selected = 0;
+        for slot in app.inventory.slots.iter_mut() {
+            *slot = ItemStack::EMPTY;
+        }
+
+        // Main vide : refus, aucun menu ouvert, état intact.
+        app.open_chest(pos);
+        assert!(app.container.is_none(), "coffre verrouillé : aucune fenêtre");
+        assert!(matches!(
+            block_entity::get(pos),
+            Some(BlockEntity::Chest(_))
+        ));
+
+        // Item sans nom personnalisé : refus.
+        let stick = crate::minecraft_data::item_id_u16("stick").expect("stick");
+        app.inventory.slots[0] = ItemStack::new_item(stick, 1);
+        app.open_chest(pos);
+        assert!(app.container.is_none());
+
+        // Nom différent : refus.
+        let mut wrong = crate::minecraft_data::ItemMeta::new();
+        wrong.custom_name = Some("Mauvais".into());
+        app.inventory.set_meta(0, Some(wrong));
+        app.open_chest(pos);
+        assert!(app.container.is_none());
+
+        // Nom exact : ouverture autorisée.
+        let mut right = crate::minecraft_data::ItemMeta::new();
+        right.custom_name = Some("Sésame".into());
+        app.inventory.set_meta(0, Some(right));
+        app.open_chest(pos);
+        assert!(app.container.is_some(), "nom exact : coffre ouvert");
+        app.close_container();
+
+        // Seule la main compte : un item renommé dans un autre slot n'ouvre pas.
+        app.inventory.set_meta(0, None);
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        app.inventory.slots[1] = ItemStack::new_item(stick, 1);
+        let mut other_slot = crate::minecraft_data::ItemMeta::new();
+        other_slot.custom_name = Some("Sésame".into());
+        app.inventory.set_meta(1, Some(other_slot));
+        app.inventory.hotbar_selected = 0;
+        app.open_chest(pos);
+        assert!(app.container.is_none(), "seule la main est testée");
+
+        // Verrou retiré : ouverture sans item.
+        block_entity::clear_lock_code(pos);
+        app.inventory.slots[1] = ItemStack::EMPTY;
+        app.inventory.set_meta(1, None);
+        app.open_chest(pos);
+        assert!(app.container.is_some(), "sans verrou : coffre ouvert");
+        app.close_container();
+
+        block_entity::forget(pos);
+        block_entity::clear_lock_code(pos);
+    }
+
+    /// Verrou `Lock` câblé sur les autres `BaseContainerBlockEntity` :
+    /// tonneau, hopper, fourneau, distributeur, balise, alambic et boîte de
+    /// shulker refusent l'ouverture sans le nom exact en main.
+    #[test]
+    fn lock_cadenas_autres_conteneurs_et_shulker() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        let stick = crate::minecraft_data::item_id_u16("stick").expect("stick");
+        for slot in app.inventory.slots.iter_mut() {
+            *slot = ItemStack::EMPTY;
+        }
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(stick, 1);
+        let mut named = crate::minecraft_data::ItemMeta::new();
+        named.custom_name = Some("Code".into());
+
+        fn check<F: FnMut(&mut App, Pos)>(
+            app: &mut App,
+            pos: Pos,
+            named: &crate::minecraft_data::ItemMeta,
+            mut open: F,
+        ) {
+            app.inventory.set_meta(0, None);
+            open(app, pos);
+            assert!(app.container.is_none(), "verrouillé refusé en {pos:?}");
+            app.inventory.set_meta(0, Some(named.clone()));
+            open(app, pos);
+            assert!(app.container.is_some(), "nom exact ouvre en {pos:?}");
+            app.close_container();
+            assert!(!app.inventory.open);
+        }
+
+        let lock = block_entity::LockCode::new("Code");
+
+        // Tonneau.
+        let barrel_pos = (4410, 64, 4410);
+        block_entity::forget(barrel_pos);
+        block_entity::store(barrel_pos, BlockEntity::Barrel(BarrelState::single()));
+        block_entity::store_lock_code(barrel_pos, lock.clone());
+        check(&mut app, barrel_pos, &named, |app, pos| app.open_barrel(pos));
+        block_entity::forget(barrel_pos);
+        block_entity::clear_lock_code(barrel_pos);
+
+        // Hopper.
+        let hopper_pos = (4411, 64, 4411);
+        block_entity::forget(hopper_pos);
+        block_entity::store(hopper_pos, BlockEntity::Hopper(HopperState::default()));
+        block_entity::store_lock_code(hopper_pos, lock.clone());
+        check(&mut app, hopper_pos, &named, |app, pos| app.open_hopper(pos));
+        block_entity::forget(hopper_pos);
+        block_entity::clear_lock_code(hopper_pos);
+
+        // Fourneau.
+        let furnace_pos = (4412, 64, 4412);
+        block_entity::forget(furnace_pos);
+        crate::container::furnace::store_state(
+            furnace_pos,
+            crate::container::furnace::FurnaceState::default(),
+        );
+        block_entity::store_lock_code(furnace_pos, lock.clone());
+        check(&mut app, furnace_pos, &named, |app, pos| app.open_furnace(pos));
+        crate::container::furnace::take_state(furnace_pos);
+        block_entity::forget(furnace_pos);
+        block_entity::clear_lock_code(furnace_pos);
+
+        // Distributeur.
+        let dispenser_pos = (4413, 64, 4413);
+        block_entity::forget(dispenser_pos);
+        block_entity::store(
+            dispenser_pos,
+            BlockEntity::Dispenser(crate::world::block_entity::DispenserState::new(false)),
+        );
+        block_entity::store_lock_code(dispenser_pos, lock.clone());
+        check(&mut app, dispenser_pos, &named, |app, pos| app.open_dispenser(pos));
+        block_entity::forget(dispenser_pos);
+        block_entity::clear_lock_code(dispenser_pos);
+
+        // Balise.
+        let beacon_pos = (4414, 64, 4414);
+        block_entity::forget(beacon_pos);
+        block_entity::store(beacon_pos, BlockEntity::Beacon(BeaconState::default()));
+        block_entity::store_lock_code(beacon_pos, lock.clone());
+        check(&mut app, beacon_pos, &named, |app, pos| app.open_beacon(pos));
+        block_entity::forget(beacon_pos);
+        block_entity::clear_lock_code(beacon_pos);
+
+        // Alambic.
+        let brew_pos = (4415, 64, 4415);
+        crate::container::brewing::clear_state(brew_pos);
+        crate::container::brewing::store_state(brew_pos, crate::container::brewing::BrewingState::new());
+        block_entity::store_lock_code(brew_pos, lock.clone());
+        check(&mut app, brew_pos, &named, |app, pos| app.open_brewing(pos));
+        crate::container::brewing::clear_state(brew_pos);
+        block_entity::clear_lock_code(brew_pos);
+
+        // Boîte de shulker : verrou porté par `ShulkerBoxState.lock`.
+        let shulker_pos = (4416, 64, 4416);
+        block_entity::forget(shulker_pos);
+        {
+            let chunk = (
+                shulker_pos.0.div_euclid(16),
+                shulker_pos.2.div_euclid(16),
+            );
+            let mut world = crate::world::world::World::new();
+            world.chunks.insert(
+                chunk,
+                std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::world::chunk::Chunk::new(chunk.0, chunk.1),
+                )),
+            );
+            if let Some(id) = block_entity::shulker_box::shulker_box_block_id() {
+                world.set_state_world(
+                    shulker_pos.0,
+                    shulker_pos.1,
+                    shulker_pos.2,
+                    crate::world::block::default_state(id),
+                );
+            }
+            app.world = std::sync::Arc::new(std::sync::Mutex::new(world));
+        }
+        let mut shulker = ShulkerBoxState::new();
+        shulker.lock = lock;
+        block_entity::store(shulker_pos, BlockEntity::ShulkerBox(shulker));
+        check(&mut app, shulker_pos, &named, |app, pos| {
+            app.open_shulker_box(pos)
+        });
+        block_entity::forget(shulker_pos);
     }
 
     /// Le bouton « livre » ouvre/ferme le panneau et décale le conteneur de

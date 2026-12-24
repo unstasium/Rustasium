@@ -99,6 +99,29 @@ fn slot_metas(len: usize, items: &[JavaItemStack]) -> Vec<Option<ItemMeta>> {
     metas
 }
 
+/// Conserve le compound `tag` brut de chaque pile Java par slot
+/// (`block_entity::raw_item_meta_at`), pour que les champs inconnus
+/// (`lore`, `CustomModelData`, attributs…) survivent au chargement runtime
+/// puis à l'export Java / à la sauvegarde native (`SavedStack.meta`).
+fn store_slot_raws(pos: (i32, i32, i32), items: &[JavaItemStack]) {
+    for item in items {
+        let Ok(slot) = usize::try_from(item.slot) else {
+            continue;
+        };
+        if slot >= 256 {
+            continue;
+        }
+        let raw = item
+            .raw
+            .get("tag")
+            .filter(|t| t.as_compound().is_some())
+            .cloned();
+        if let Some(raw) = raw {
+            crate::world::block_entity::set_raw_item_meta(pos, slot, raw);
+        }
+    }
+}
+
 // ─────────────────────────── Sérialisation Java (export) ────────────────────
 
 fn stack_name(stack: &ItemStack) -> Option<&'static str> {
@@ -113,15 +136,55 @@ fn stack_name(stack: &ItemStack) -> Option<&'static str> {
     }
 }
 
-fn stack_nbt(stack: &ItemStack, slot: usize) -> Option<Tag> {
+/// `tag` imbriqué brut d'une pile (`raw_item_meta_at`) : soit un compound
+/// `ItemStack` complet (`id`/`tag`), soit directement le compound de
+/// métadonnées. Le résultat est le compound `tag` de l'item (ou `None` s'il
+/// ne correspond pas à cette pile).
+fn nested_tag_for(raw: &Tag, name: &str) -> Option<Tag> {
+    let expected = format!("minecraft:{name}");
+    match raw.get("id").and_then(Tag::as_str) {
+        Some(id) => (id == expected)
+            .then(|| {
+                raw.get("tag")
+                    .filter(|tag| tag.as_compound().is_some())
+                    .cloned()
+            })
+            .flatten(),
+        None => raw
+            .as_compound()
+            .is_some()
+            .then(|| raw.clone()),
+    }
+}
+
+/// `ItemStack.save` d'une pile sans compound d'origine connu : `id`, `Count`,
+/// `Slot`, et `tag` imbriqué (base brute éventuelle + `Damage`). L'ancien
+/// `Damage` de haut niveau est aussi conservé en repli de compatibilité.
+fn stack_nbt(
+    stack: &ItemStack,
+    slot: usize,
+    damage: i32,
+    base_nested: Option<Tag>,
+) -> Option<Tag> {
     let name = stack_name(stack)?;
     let mut entries = vec![
         ("id".to_string(), Tag::String(format!("minecraft:{name}"))),
         ("Count".to_string(), Tag::Byte(stack.count.min(127) as i8)),
         ("Slot".to_string(), Tag::Byte(slot as i8)),
     ];
-    if stack.damage != 0 {
-        entries.push(("Damage".to_string(), Tag::Int(stack.damage as i32)));
+    if damage != 0 {
+        entries.push(("Damage".to_string(), Tag::Int(damage)));
+    }
+    let mut nested = base_nested
+        .filter(|tag| tag.as_compound().is_some())
+        .unwrap_or_else(|| Tag::Compound(Vec::new()));
+    if damage != 0 {
+        nested.set("Damage", Tag::Int(damage));
+    } else {
+        nested.remove("Damage");
+    }
+    if matches!(&nested, Tag::Compound(entries) if !entries.is_empty()) {
+        entries.push(("tag".to_string(), nested));
     }
     Some(Tag::Compound(entries))
 }
@@ -138,7 +201,7 @@ fn items_nbt(slots: &[ItemStack], original: Option<&Tag>, pos: (i32, i32, i32)) 
             .as_ref()
             .and_then(|m| m.get(slot))
             .and_then(|m| m.as_ref())
-            .map(|m| m.damage)
+            .map(|m| if m.damage != 0 { m.damage } else { stack.damage as i32 })
             .unwrap_or(stack.damage as i32)
     };
     let slot_of = |item: &Tag| -> Option<i32> {
@@ -179,7 +242,9 @@ fn items_nbt(slots: &[ItemStack], original: Option<&Tag>, pos: (i32, i32, i32)) 
                             tag.remove("Damage");
                         }
                         if let Some(meta) = meta {
-                            write_item_meta(&mut tag, meta);
+                            let mut meta = meta.clone();
+                            meta.damage = damage;
+                            write_item_meta(&mut tag, &meta);
                         }
                         items.push(tag);
                         continue;
@@ -187,9 +252,15 @@ fn items_nbt(slots: &[ItemStack], original: Option<&Tag>, pos: (i32, i32, i32)) 
                 }
             }
         }
-        if let Some(mut tag) = stack_nbt(stack, slot) {
+        let damage = damage_of(slot, stack);
+        let name = stack_name(stack).unwrap_or("");
+        let base_nested = crate::world::block_entity::raw_item_meta_at(pos, slot)
+            .and_then(|raw| nested_tag_for(&raw, name));
+        if let Some(mut tag) = stack_nbt(stack, slot, damage, base_nested) {
             if let Some(meta) = meta {
-                write_item_meta(&mut tag, meta);
+                let mut meta = meta.clone();
+                meta.damage = damage;
+                write_item_meta(&mut tag, &meta);
             }
             items.push(tag);
         }
@@ -450,7 +521,29 @@ fn brewing_stand_nbt(
         Tag::Short(state.brew_time.min(i16::MAX as u32) as i16),
     );
     tag.set("Fuel", Tag::Byte(state.fuel_uses.min(127) as i8));
+    // `BaseContainerBlockEntity.saveAdditional` : `Lock` (verrou latéral de
+    // l'alambic, durable).
+    tag.remove("Lock");
+    if let Some(lock) = crate::world::block_entity::side_lock_code(pos) {
+        lock.add_to_anvil(&mut tag);
+    }
     tag
+}
+
+/// `BaseContainerBlockEntity.saveAdditional` : retire l'ancien `Lock` du
+/// compound puis écrit celui de l'état runtime (absent = `NO_LOCK`).
+fn write_container_lock(tag: &mut Tag, pos: (i32, i32, i32), be: &BlockEntity) {
+    match crate::world::block_entity::lock_code_of_be(pos, be) {
+        Some(lock) => {
+            if tag.get("Lock").and_then(Tag::as_str) != Some(lock.key.as_str()) {
+                tag.remove("Lock");
+                lock.add_to_anvil(tag);
+            }
+        }
+        None => {
+            tag.remove("Lock");
+        }
+    }
 }
 
 /// Sérialise une block entity moteur connue en compound Anvil. `None` pour les
@@ -506,30 +599,44 @@ fn block_entity_nbt_for(
                 // `trySaveLootTable` court-circuite `saveAllItems` : `Items`
                 // n'est pas réécrit tant que la table est en attente.
                 if original_id == Some(chest_id) {
-                    return original.cloned();
+                    let mut tag = original
+                        .cloned()
+                        .unwrap_or_else(|| Tag::Compound(Vec::new()));
+                    write_container_lock(&mut tag, pos, be);
+                    return Some(tag);
                 }
                 let mut tag = base(chest_id);
                 if let Some(name) = crate::minecraft_data::loot::table_name(index) {
                     tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
                 }
+                write_container_lock(&mut tag, pos, be);
                 return Some(tag);
             }
-            Some(with_items(base(chest_id)))
+            let mut tag = with_items(base(chest_id));
+            write_container_lock(&mut tag, pos, be);
+            Some(tag)
         }
         BlockEntity::Barrel(state) => {
             if let Some(index) = state.loot_table {
                 if original.and_then(|t| t.get("id")).and_then(|t| t.as_str())
                     == Some("minecraft:barrel")
                 {
-                    return original.cloned();
+                    let mut tag = original
+                        .cloned()
+                        .unwrap_or_else(|| Tag::Compound(Vec::new()));
+                    write_container_lock(&mut tag, pos, be);
+                    return Some(tag);
                 }
                 let mut tag = base("minecraft:barrel");
                 if let Some(name) = crate::minecraft_data::loot::table_name(index) {
                     tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
                 }
+                write_container_lock(&mut tag, pos, be);
                 return Some(tag);
             }
-            Some(with_items(base("minecraft:barrel")))
+            let mut tag = with_items(base("minecraft:barrel"));
+            write_container_lock(&mut tag, pos, be);
+            Some(tag)
         }
         BlockEntity::Spawner(state) => {
             let mut tag = base("minecraft:mob_spawner");
@@ -590,7 +697,9 @@ fn block_entity_nbt_for(
         BlockEntity::Hopper(state) => {
             let mut tag = base("minecraft:hopper");
             tag.set("TransferCooldown", Tag::Int(state.cooldown));
-            Some(with_items(tag))
+            let mut tag = with_items(tag);
+            write_container_lock(&mut tag, pos, be);
+            Some(tag)
         }
         BlockEntity::Furnace(state) => {
             // Variante (`minecraft:furnace` / `smoker` / `blast_furnace`) :
@@ -599,7 +708,9 @@ fn block_entity_nbt_for(
             tag.set("BurnTime", Tag::Int(state.lit_time));
             tag.set("CookTime", Tag::Int(state.cooking_progress));
             tag.set("CookTimeTotal", Tag::Int(state.cooking_total_time));
-            Some(with_items(tag))
+            let mut tag = with_items(tag);
+            write_container_lock(&mut tag, pos, be);
+            Some(tag)
         }
         BlockEntity::Dispenser(state) => {
             let id = if state.dropper {
@@ -628,9 +739,12 @@ fn block_entity_nbt_for(
                     }
                     tag.set("LootTable", Tag::String(name.clone()));
                 }
+                write_container_lock(&mut tag, pos, be);
                 Some(tag)
             } else {
-                Some(with_items(tag))
+                let mut tag = with_items(tag);
+                write_container_lock(&mut tag, pos, be);
+                Some(tag)
             }
         }
         BlockEntity::Sign(state) => Some(crate::world::block_entity::sign::to_anvil(
@@ -644,6 +758,7 @@ fn block_entity_nbt_for(
             // jamais -1.
             tag.set("Primary", Tag::Int(state.primary.unwrap_or(0)));
             tag.set("Secondary", Tag::Int(state.secondary.unwrap_or(0)));
+            write_container_lock(&mut tag, pos, be);
             Some(tag)
         }
         // `CampfireBlockEntity.saveAdditional` : `Items` (ContainerHelper,
@@ -965,8 +1080,7 @@ fn block_entity_nbt_for(
             }
             // `BaseContainerBlockEntity.saveAdditional` :
             // `lockKey.addToTag` (ne réécrit `Lock` que si non vide).
-            tag.remove("Lock");
-            state.lock.add_to_anvil(&mut tag);
+            write_container_lock(&mut tag, pos, be);
             Some(tag)
         }
     }
@@ -3091,6 +3205,32 @@ impl App {
                 continue;
             }
             let pos = (x, y + 64, z);
+            // `BaseContainerBlockEntity.lockKey` : verrou typé décodé du NBT
+            // Java (`Lock`), restauré dans la table latérale runtime (la boîte
+            // de shulker le recopie aussi dans `ShulkerBoxState.lock` plus
+            // bas). Persisté en `SavedBlockEntity.extra["lock_key"]`.
+            if let Some(lock) = be.kind.lock_code() {
+                block_entity::store_lock_code(pos, lock);
+            }
+            match &be.kind {
+                JavaBeKind::Chest { items, .. }
+                | JavaBeKind::TrappedChest { items, .. }
+                | JavaBeKind::Container { items, .. }
+                | JavaBeKind::BrewingStand { items, .. }
+                | JavaBeKind::ChiseledBookShelf { items, .. }
+                | JavaBeKind::ShulkerBox { items, .. }
+                | JavaBeKind::Campfire { items, .. } => store_slot_raws(pos, items),
+                JavaBeKind::Brushable { item: Some(item), .. }
+                | JavaBeKind::Jukebox {
+                    record: Some(item),
+                    ..
+                }
+                | JavaBeKind::Lectern {
+                    book: Some(item),
+                    ..
+                } => store_slot_raws(pos, std::slice::from_ref(item)),
+                _ => {}
+            }
             // Passerelles de l'End (`minecraft:end_gateway`) : état dans la
             // carte `World::end_gateways` (hors registre générique), relu par
             // `TheEndGatewayBlockEntity.load` (`Age`/`ExitPortal`/
@@ -3158,6 +3298,13 @@ impl App {
                     }
                     state.brew_time = (*brew_time).clamp(0, i16::MAX as i32) as u32;
                     state.fuel_uses = (*fuel).clamp(0, 127) as u32;
+                    // Métadonnées des 5 slots (ingrédient/carburant et tags
+                    // de fioles) dans la table latérale, comme les autres
+                    // conteneurs.
+                    crate::container::store_block_entity_meta(
+                        pos,
+                        slot_metas(5, items),
+                    );
                     crate::container::brewing::store_state(pos, state);
                     imported += 1;
                     continue;
@@ -6325,6 +6472,231 @@ mod tests {
             .and_then(Tag::as_list)
             .is_some_and(|l| !l.is_empty()));
         crate::container::clear_block_entity_meta(pos);
+    }
+
+    /// `SavedStack` (sauvegarde native) → `ItemMeta`/`Damage` réutilisés par
+    /// l'export Java, puis import Java → `SavedStack` inline enrichi ; le
+    /// verrou `Lock` suit le même aller-retour.
+    #[test]
+    fn saved_stack_meta_damage_et_lock_export_java_et_import() {
+        use crate::saves::{SavedBlockEntity, SavedItemMeta, SavedStack};
+        use crate::world::block_entity::{self, BlockEntity, ChestState};
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        crate::container::clear_all_block_entity_meta();
+
+        let app = test_app();
+        let pos = (91, 96, 91);
+        let sword = crate::minecraft_data::item_id_by_name("diamond_sword").unwrap() as u16;
+        let mut meta = ItemMeta::new();
+        assert!(meta.add("sharpness", 5));
+        meta.custom_name = Some("Lame".into());
+        meta.damage = 9;
+        let base = Tag::Compound(vec![(
+            "lore".to_string(),
+            Tag::String("gardé".into()),
+        )]);
+        let saved = SavedBlockEntity {
+            pos: [pos.0 as i64, pos.1 as i64, pos.2 as i64],
+            kind: "chest".into(),
+            slots: vec![
+                None,
+                None,
+                Some(SavedStack {
+                    id: sword,
+                    count: 1,
+                    item: true,
+                    damage: Some(9),
+                    meta: Some(SavedItemMeta::from_meta_preserving(&meta, Some(&base))),
+                }),
+            ],
+            data: HashMap::new(),
+            metas: Vec::new(),
+            extra: HashMap::new(),
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedBlockEntity = serde_json::from_str(&json).unwrap();
+        assert_eq!(block_entity::import_all(&[back]), 1);
+        match block_entity::get(pos) {
+            Some(BlockEntity::Chest(c)) => {
+                assert_eq!(c.slots[2].id, sword);
+                assert_eq!(c.slots[2].damage, 9);
+            }
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+        let side = crate::container::block_entity_meta_at(pos).expect("meta latérale");
+        let side_meta = side[2].as_ref().expect("meta slot 2");
+        assert_eq!(side_meta.level("sharpness"), 5);
+        assert_eq!(side_meta.custom_name.as_deref(), Some("Lame"));
+        assert_eq!(side_meta.damage, 9);
+
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.is_empty());
+        let edit = edits
+            .iter()
+            .find(|e| (e.x, e.y + 64, e.z) == pos)
+            .expect("édition du coffre");
+        assert_eq!(
+            edit.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:chest")
+        );
+        let items = edit.nbt.get("Items").and_then(Tag::as_list).expect("Items");
+        let item = items
+            .iter()
+            .find(|i| i.get("Slot").and_then(Tag::as_i8) == Some(2))
+            .expect("item slot 2");
+        assert_eq!(
+            item.get("id").and_then(Tag::as_str),
+            Some("minecraft:diamond_sword")
+        );
+        let tag = item.get("tag").expect("tag imbriqué");
+        assert_eq!(tag.get("Damage").and_then(Tag::as_i32), Some(9));
+        assert_eq!(tag.get("lore").and_then(Tag::as_str), Some("gardé"));
+        assert_eq!(
+            tag.get("display")
+                .and_then(|d| d.get("Name"))
+                .and_then(Tag::as_str),
+            Some("{\"text\":\"Lame\"}")
+        );
+        assert!(tag
+            .get("Enchantments")
+            .and_then(Tag::as_list)
+            .is_some_and(|l| !l.is_empty()));
+        block_entity::forget(pos);
+
+        // Import Java d'un coffre verrouillé avec une épée enchantée/renommée
+        // endommagée : le runtime et la sauvegarde native conservent tout.
+        let java_pos = (92, 100, 92);
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:chest".into()),
+            ),
+            ("x".to_string(), Tag::Int(java_pos.0)),
+            ("y".to_string(), Tag::Int(36)),
+            ("z".to_string(), Tag::Int(java_pos.2)),
+            ("Lock".to_string(), Tag::String("code_java".into())),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Slot".to_string(), Tag::Byte(4)),
+                        (
+                            "id".to_string(),
+                            Tag::String("minecraft:diamond_sword".into()),
+                        ),
+                        ("Count".to_string(), Tag::Byte(1)),
+                        (
+                            "tag".to_string(),
+                            Tag::Compound(vec![
+                                ("Damage".to_string(), Tag::Int(6)),
+                                (
+                                    "lore".to_string(),
+                                    Tag::String("inconnu".into()),
+                                ),
+                                (
+                                    "Enchantments".to_string(),
+                                    Tag::List {
+                                        elem_type: 10,
+                                        items: vec![Tag::Compound(vec![
+                                            (
+                                                "id".to_string(),
+                                                Tag::String("minecraft:sharpness".into()),
+                                            ),
+                                            ("lvl".to_string(), Tag::Short(3)),
+                                        ])],
+                                    },
+                                ),
+                            ]),
+                        ),
+                    ])],
+                },
+            ),
+        ]);
+        let parsed =
+            crate::world::java_block_entities::parse_block_entity(&raw).expect("BE Java");
+        let mut app2 = test_app();
+        app2.java_block_entity_raw.insert(java_pos, raw.clone());
+        app2.import_java_block_entities(&[parsed]);
+        match block_entity::get(java_pos) {
+            Some(BlockEntity::Chest(c)) => {
+                assert_eq!(c.slots[4].damage, 6);
+            }
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+        assert_eq!(
+            block_entity::lock_code_at(java_pos).map(|l| l.key),
+            Some("code_java".to_string())
+        );
+        let exported = block_entity::export_all();
+        let saved = exported
+            .iter()
+            .find(|e| e.pos == [java_pos.0 as i64, java_pos.1 as i64, java_pos.2 as i64])
+            .expect("sauvegarde native exportée");
+        let slot = saved.slots[4].as_ref().expect("slot 4");
+        assert_eq!(slot.damage, Some(6));
+        let inline = slot.meta.as_ref().expect("SavedStack.meta inline");
+        let inline_meta = inline.to_meta();
+        assert_eq!(inline_meta.level("sharpness"), 3);
+        assert_eq!(inline_meta.damage, 6);
+        assert_eq!(
+            inline
+                .raw_tag()
+                .and_then(|t| t.get("lore").and_then(Tag::as_str).map(str::to_string)),
+            Some("inconnu".to_string())
+        );
+        assert_eq!(
+            saved.extra.get("lock_key").and_then(|v| v.as_str()),
+            Some("code_java")
+        );
+
+        // Export Java : verrou + pile (Damage/Enchantments/champs inconnus)
+        // conservés, puis mise à jour/effacement du verrou runtime.
+        let (edits, removals) = app2.java_block_entity_edits();
+        assert!(removals.is_empty());
+        let edit = edits
+            .iter()
+            .find(|e| (e.x, e.y + 64, e.z) == java_pos)
+            .expect("édition Java");
+        assert_eq!(
+            edit.nbt.get("Lock").and_then(Tag::as_str),
+            Some("code_java")
+        );
+        let items = edit.nbt.get("Items").and_then(Tag::as_list).expect("Items");
+        let item = items
+            .iter()
+            .find(|i| i.get("Slot").and_then(Tag::as_i8) == Some(4))
+            .expect("item slot 4");
+        let tag = item.get("tag").expect("tag");
+        assert_eq!(tag.get("Damage").and_then(Tag::as_i32), Some(6));
+        assert_eq!(tag.get("lore").and_then(Tag::as_str), Some("inconnu"));
+
+        block_entity::store_lock_code(
+            java_pos,
+            block_entity::LockCode::new("nouveau"),
+        );
+        let (edits, _) = app2.java_block_entity_edits();
+        let edit = edits
+            .iter()
+            .find(|e| (e.x, e.y + 64, e.z) == java_pos)
+            .expect("édition Java après changement");
+        assert_eq!(
+            edit.nbt.get("Lock").and_then(Tag::as_str),
+            Some("nouveau")
+        );
+        block_entity::clear_lock_code(java_pos);
+        let (edits, _) = app2.java_block_entity_edits();
+        let edit = edits
+            .iter()
+            .find(|e| (e.x, e.y + 64, e.z) == java_pos)
+            .expect("édition Java sans verrou");
+        assert!(edit.nbt.get("Lock").is_none());
+
+        block_entity::forget(java_pos);
+        block_entity::clear_registry();
+        crate::container::clear_all_block_entity_meta();
     }
 
     /// Panneau Java : couleur/glow importés depuis le NBT brut, puis exportés

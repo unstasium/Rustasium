@@ -636,10 +636,14 @@ pub fn item_stack_to_anvil(
         .and_then(|t| t.get("tag"))
         .filter(|t| t.as_compound().is_some());
     let mut nested = base_nested.cloned().unwrap_or_else(|| Tag::Compound(Vec::new()));
+    let damage = meta
+        .map(|m| if m.damage != 0 { m.damage } else { stack.damage as i32 })
+        .unwrap_or(stack.damage as i32);
     if let Some(meta) = meta {
-        meta.write_to_nbt(&mut nested);
+        let mut normalized = meta.clone();
+        normalized.damage = damage;
+        normalized.write_to_nbt(&mut nested);
     }
-    let damage = meta.map(|m| m.damage).unwrap_or(stack.damage as i32);
     if damage > 0 {
         nested.set("Damage", Tag::Int(damage));
     } else {
