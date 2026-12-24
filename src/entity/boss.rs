@@ -238,6 +238,13 @@ pub const DRAGON_BOSS_BAR_NAME: &str = "entity.minecraft.ender_dragon";
 pub const DRAGON_BOSS_BAR_COLOR: BossBarColor = BossBarColor::Pink;
 /// `EndDragonFight.dragonEvent` : `BossBarOverlay.PROGRESS`.
 pub const DRAGON_BOSS_BAR_OVERLAY: BossBarOverlay = BossBarOverlay::Progress;
+/// `WitherBoss.bossEvent` : nom (`this.getDisplayName()`, clé de traduction
+/// `entity.minecraft.wither`).
+pub const WITHER_BOSS_BAR_NAME: &str = "entity.minecraft.wither";
+/// `WitherBoss.bossEvent` : `BossBarColor.PURPLE`.
+pub const WITHER_BOSS_BAR_COLOR: BossBarColor = BossBarColor::Purple;
+/// `WitherBoss.bossEvent` : `BossBarOverlay.PROGRESS`.
+pub const WITHER_BOSS_BAR_OVERLAY: BossBarOverlay = BossBarOverlay::Progress;
 /// `BossEvent.darkenScreen` : valeur par défaut (`false`, jamais modifiée).
 pub const DRAGON_BOSS_BAR_DARKEN_SCREEN: bool = false;
 /// `EndDragonFight.dragonEvent` : `.setPlayBossMusic(true)`.
@@ -584,6 +591,43 @@ impl BossBarColor {
             _ => BossBarColor::White,
         }
     }
+
+    /// `BossBarColor.ordinal()` (ligne dans `textures/gui/bars.png`).
+    pub fn ordinal(self) -> u8 {
+        match self {
+            BossBarColor::Pink => 0,
+            BossBarColor::Blue => 1,
+            BossBarColor::Red => 2,
+            BossBarColor::Green => 3,
+            BossBarColor::Yellow => 4,
+            BossBarColor::Purple => 5,
+            BossBarColor::White => 6,
+        }
+    }
+
+    /// `BossBarColor.getFormatting()` (`ChatFormatting` de la couleur).
+    pub fn formatting(self) -> &'static str {
+        match self {
+            BossBarColor::Pink => "red",
+            BossBarColor::Blue => "blue",
+            BossBarColor::Red => "dark_red",
+            BossBarColor::Green => "green",
+            BossBarColor::Yellow => "yellow",
+            BossBarColor::Purple => "dark_blue",
+            BossBarColor::White => "white",
+        }
+    }
+
+    /// Toutes les couleurs dans l'ordre des `ordinal()` Vanilla.
+    pub const ALL: [BossBarColor; 7] = [
+        BossBarColor::Pink,
+        BossBarColor::Blue,
+        BossBarColor::Red,
+        BossBarColor::Green,
+        BossBarColor::Yellow,
+        BossBarColor::Purple,
+        BossBarColor::White,
+    ];
 }
 
 /// `BossEvent.BossBarOverlay` (motif de la barre).
@@ -618,6 +662,37 @@ impl BossBarOverlay {
             _ => BossBarOverlay::Progress,
         }
     }
+
+    /// `BossBarOverlay.ordinal()`.
+    pub fn ordinal(self) -> u8 {
+        match self {
+            BossBarOverlay::Progress => 0,
+            BossBarOverlay::Notched6 => 1,
+            BossBarOverlay::Notched10 => 2,
+            BossBarOverlay::Notched12 => 3,
+            BossBarOverlay::Notched20 => 4,
+        }
+    }
+
+    /// Nombre de segments du motif (`None` pour `PROGRESS` sans découpes).
+    pub fn notches(self) -> Option<u8> {
+        match self {
+            BossBarOverlay::Progress => None,
+            BossBarOverlay::Notched6 => Some(6),
+            BossBarOverlay::Notched10 => Some(10),
+            BossBarOverlay::Notched12 => Some(12),
+            BossBarOverlay::Notched20 => Some(20),
+        }
+    }
+
+    /// Tous les styles dans l'ordre des `ordinal()` Vanilla.
+    pub const ALL: [BossBarOverlay; 5] = [
+        BossBarOverlay::Progress,
+        BossBarOverlay::Notched6,
+        BossBarOverlay::Notched10,
+        BossBarOverlay::Notched12,
+        BossBarOverlay::Notched20,
+    ];
 }
 
 /// État complet d'un `ServerBossEvent` (`BossEvent.java` / `EndDragonFight.dragonEvent`).
@@ -651,6 +726,21 @@ impl BossBarState {
             darken_screen: DRAGON_BOSS_BAR_DARKEN_SCREEN,
             play_boss_music: DRAGON_BOSS_BAR_PLAY_BOSS_MUSIC,
             create_world_fog: DRAGON_BOSS_BAR_CREATE_WORLD_FOG,
+            visible,
+        }
+    }
+
+    /// `WitherBoss.bossEvent` : violet, `PROGRESS`, `setDarkenScreen(true)`
+    /// (`darken_screen` vrai ; pas de musique ni de brouillard de monde).
+    pub fn wither(progress: f32, visible: bool) -> Self {
+        Self {
+            name: WITHER_BOSS_BAR_NAME.to_string(),
+            progress,
+            color: WITHER_BOSS_BAR_COLOR,
+            overlay: WITHER_BOSS_BAR_OVERLAY,
+            darken_screen: true,
+            play_boss_music: false,
+            create_world_fog: false,
             visible,
         }
     }

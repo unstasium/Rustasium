@@ -1,6 +1,7 @@
 // world module
 pub mod block;
 pub mod block_entity;
+pub mod bossbar;
 pub mod block_model;
 pub mod chunk;
 pub mod command_block;

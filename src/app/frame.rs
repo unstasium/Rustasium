@@ -2246,7 +2246,27 @@ impl App {
         if self.game_state == GameState::Playing {
             let xp = self.worlds.experience;
             let effects = self.worlds.effects.clone();
-            let boss_bars = self.boss_health_bars();
+            // Barres personnalisées (`/bossbar`) : diffusées au joueur local
+            // s'il est dans `players` et que la barre est visible.
+            let custom_bars = self
+                .world
+                .lock()
+                .map(|world| {
+                    world
+                        .custom_bossbars
+                        .states_for_player(&self.player_name)
+                })
+                .unwrap_or_default();
+            let player_pos = self.player.as_ref().map(|p| {
+                cgmath::Vector3::new(p.position.x, p.position.y, p.position.z)
+            });
+            let boss_bars = collect_hud_boss_bars(
+                player_pos,
+                &self.worlds.bosses,
+                self.worlds.end_fight.as_ref(),
+                &self.worlds.raids,
+                &custom_bars,
+            );
             if let Some(renderer) = &mut self.renderer {
                 let (sw, sh) = renderer.screen_size();
                 let scale = menu::gui_scale(sw, sh);
@@ -4002,6 +4022,88 @@ fn build_guardian_beam_data(
     beams
 }
 
+/// Résout le nom d'un composant de barre de boss intégrée : clé de traduction
+/// Vanilla (`entity.minecraft.ender_dragon`, `entity.minecraft.wither`) dans
+/// la langue active, repli sur la clé brute.
+fn boss_bar_component_name(name: &str) -> String {
+    let translated = crate::minecraft_data::lang(name);
+    if translated.is_empty() {
+        name.to_string()
+    } else {
+        translated.to_string()
+    }
+}
+
+/// Barres de boss affichées par le HUD (`BossHealthOverlay.events`) :
+///   · bosses runtime (`WorldsUi::bosses`) : dragon `EndDragonFight.dragonEvent`
+///     (rose `PROGRESS`, visible si `!dragonKilled` et joueur à ≤ 192 blocs de
+///     `(origin.x, 128 + origin.y, origin.z)`) et wither `WitherBoss.bossEvent`
+///     (violet `PROGRESS`, `darkenScreen`) ;
+///   · raids en cours (`Raid.raidEvent` : rouge `NOTCHED_10`) ;
+///   · barres personnalisées (`CustomBossEvents`) diffusées au joueur local
+///     (`visible` + `players`), déjà filtrées par l'appelant.
+///
+/// `App::boss_health_bars` (`app/mobs.rs`) reste inchangé pour ses appelants
+/// existants ; ce helper alimente le HUD unifié avec les champs complets.
+pub(crate) fn collect_hud_boss_bars(
+    player_pos: Option<cgmath::Vector3<f32>>,
+    bosses: &[BossRuntime],
+    end_fight: Option<&crate::entity::boss::DragonFight>,
+    raids: &crate::world::raid::RaidManager,
+    custom_bars: &[crate::entity::boss::BossBarState],
+) -> Vec<crate::entity::boss::BossBarState> {
+    use crate::entity::boss::{Boss, BossBarColor, BossBarOverlay, BossBarState};
+    let mut bars = Vec::new();
+    for runtime in bosses {
+        match &runtime.boss {
+            Boss::Dragon(dragon) => {
+                if end_fight.is_some_and(|fight| fight.dragon_killed) {
+                    continue;
+                }
+                let Some(pos) = player_pos else {
+                    continue;
+                };
+                let origin = end_fight.map(|fight| fight.origin).unwrap_or([0, 0, 0]);
+                if !BossBarState::player_in_range(origin, pos) {
+                    continue;
+                }
+                let mut state = dragon.boss_bar_state(true);
+                state.name = boss_bar_component_name(&state.name);
+                bars.push(state);
+            }
+            Boss::Wither(wither) => {
+                let max = wither.max_health();
+                let progress = if max > 0.0 {
+                    (wither.health() / max).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mut state = BossBarState::wither(progress, true);
+                state.name = boss_bar_component_name(&state.name);
+                bars.push(state);
+            }
+        }
+    }
+    for raid in raids.active() {
+        let bar = raid.boss_bar();
+        if !bar.visible {
+            continue;
+        }
+        bars.push(BossBarState {
+            name: bar.name,
+            progress: bar.progress,
+            color: BossBarColor::by_name(bar.color),
+            overlay: BossBarOverlay::by_name(bar.overlay),
+            darken_screen: false,
+            play_boss_music: false,
+            create_world_fog: false,
+            visible: bar.visible,
+        });
+    }
+    bars.extend(custom_bars.iter().cloned());
+    bars
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4568,5 +4670,137 @@ mod tests {
         let beams = build_guardian_beam_data(&[elder], Some(&player), 0.0);
         assert_eq!(beams.len(), 1);
         assert_eq!(beams[0].attack_duration, 60);
+    }
+}
+
+#[cfg(test)]
+mod boss_bar_frame_tests {
+    use super::*;
+    use crate::entity::boss::{
+        Boss, BossBarColor, BossBarOverlay, BossPhase, DragonFight, DragonPhase, EnderDragon,
+        Wither, WitherPhase,
+    };
+    use crate::world::bossbar::CustomBossBars;
+    use crate::world::gen::feature::Pos;
+    use crate::world::raid::RaidManager;
+    use cgmath::Vector3;
+
+    fn dragon_runtime() -> BossRuntime {
+        BossRuntime {
+            id: 1,
+            boss: Boss::Dragon(EnderDragon::new(Vector3::new(0.0, 128.0, 0.0), 7)),
+            last_phase: BossPhase::Dragon(DragonPhase::HoldingPattern),
+        }
+    }
+
+    fn wither_runtime() -> BossRuntime {
+        BossRuntime {
+            id: 2,
+            boss: Boss::Wither(Wither::new(Vector3::new(3.0, 128.0, 0.0), 9)),
+            last_phase: BossPhase::Wither(WitherPhase::Hover),
+        }
+    }
+
+    /// Dragon rose `PROGRESS` (sous conditions `EndDragonFight.validPlayer` et
+    /// `!dragonKilled`) et wither violet `PROGRESS` (`darkenScreen`).
+    #[test]
+    fn bosses_runtime_dragon_rose_et_wither_violet() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let player = Some(Vector3::new(0.0, 128.0, 0.0));
+        let raids = RaidManager::new();
+
+        let bars = collect_hud_boss_bars(
+            player,
+            &[dragon_runtime(), wither_runtime()],
+            None,
+            &raids,
+            &[],
+        );
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].name, "Ender Dragon");
+        assert_eq!(bars[0].color, BossBarColor::Pink);
+        assert_eq!(bars[0].overlay, BossBarOverlay::Progress);
+        assert!(bars[0].visible);
+        assert!((bars[0].progress - 1.0).abs() < 1e-5);
+        assert_eq!(bars[1].name, "Wither");
+        assert_eq!(bars[1].color, BossBarColor::Purple);
+        assert_eq!(bars[1].overlay, BossBarOverlay::Progress);
+        assert!(bars[1].darken_screen);
+        assert!(bars[1].visible);
+
+        // Hors des 192 blocs de `(origin.x, 128 + origin.y, origin.z)` : le
+        // dragon disparaît, le wither reste.
+        let far = Some(Vector3::new(300.0, 128.0, 0.0));
+        let bars = collect_hud_boss_bars(
+            far,
+            &[dragon_runtime(), wither_runtime()],
+            None,
+            &raids,
+            &[],
+        );
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].name, "Wither");
+
+        // Sans joueur : le dragon (condition `getPlayers`) est masqué.
+        let bars = collect_hud_boss_bars(
+            None,
+            &[dragon_runtime(), wither_runtime()],
+            None,
+            &raids,
+            &[],
+        );
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].name, "Wither");
+
+        // `dragonKilled` : `EndDragonFight.dragonEvent.setVisible(false)`.
+        let mut fight = DragonFight::new(1, [0, 0, 0], [0, 0, 0], Vec::new());
+        fight.dragon_killed = true;
+        let bars = collect_hud_boss_bars(
+            player,
+            &[dragon_runtime()],
+            Some(&fight),
+            &raids,
+            &[],
+        );
+        assert!(bars.is_empty());
+    }
+
+    /// Raid actif : rouge `NOTCHED_10` ; barres personnalisées : nom/couleur/
+    /// style/progression et filtre `visible` + `players`.
+    #[test]
+    fn raids_et_barres_personnalisees() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut raids = RaidManager::new();
+        assert!(raids.start_raid(Pos::new(0, 64, 0), 1, 42).is_some());
+        let bars = collect_hud_boss_bars(None, &[], None, &raids, &[]);
+        assert_eq!(bars.len(), 1);
+        assert!(bars[0].name.starts_with("Raid"));
+        assert_eq!(bars[0].color, BossBarColor::Red);
+        assert_eq!(bars[0].overlay, BossBarOverlay::Notched10);
+        assert!(bars[0].visible);
+
+        let mut custom = CustomBossBars::new();
+        assert!(custom.create("demo:bar", "Boss perso"));
+        {
+            let bar = custom.get_mut("demo:bar").unwrap();
+            bar.set_color(BossBarColor::Blue);
+            bar.set_overlay(BossBarOverlay::Notched6);
+            bar.set_value(40);
+            bar.add_player("Player");
+        }
+        let states = custom.states_for_player("Player");
+        let bars = collect_hud_boss_bars(None, &[], None, &RaidManager::new(), &states);
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].name, "Boss perso");
+        assert_eq!(bars[0].color, BossBarColor::Blue);
+        assert_eq!(bars[0].overlay, BossBarOverlay::Notched6);
+        assert!((bars[0].progress - 0.4).abs() < 1e-5);
+        assert!(bars[0].visible);
+
+        // Joueur absent de `players` : pas de diffusion.
+        assert!(custom.states_for_player("Alex").is_empty());
+        // `visible=false` masque la barre même pour un destinataire présent.
+        custom.get_mut("demo:bar").unwrap().set_visible(false);
+        assert!(custom.states_for_player("Player").is_empty());
     }
 }

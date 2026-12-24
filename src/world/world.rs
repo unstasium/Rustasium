@@ -496,6 +496,9 @@ pub struct World {
     pub command_blocks: crate::world::command_block::CommandBlockRegistry,
     /// Scoreboard du monde (objectifs, scores, équipes, affichage).
     pub scoreboard: crate::world::scoreboard::Scoreboard,
+    /// Barres de boss personnalisées (`CustomBossEvents`, `/bossbar`) :
+    /// état runtime non persisté, diffusé au joueur local par `players`.
+    pub custom_bossbars: crate::world::bossbar::CustomBossBars,
     /// Registre des blocs de structure (structure_block, jigsaw, structure_void).
     pub structure_blocks: crate::world::structure_block::StructureBlockRegistry,
     /// Registre des Data Packs (functions, tags, recipes, etc.).
@@ -798,6 +801,7 @@ impl World {
             redstone_ticks: crate::redstone::RedstoneTicks::new(),
             command_blocks: crate::world::command_block::CommandBlockRegistry::default(),
             scoreboard: crate::world::scoreboard::Scoreboard::default(),
+            custom_bossbars: crate::world::bossbar::CustomBossBars::new(),
             structure_blocks: crate::world::structure_block::StructureBlockRegistry::default(),
             data_packs: crate::world::data_pack::DataPackRegistry::default(),
             pending_commands: Vec::new(),

@@ -28,6 +28,7 @@
 //   /data get|merge|remove|modify <block|entity|storage> …
 //   /team list|add|remove|empty|join|leave,
 //   /team modify <team> displayName|prefix|suffix|collisionRule …
+//   /bossbar add|remove|list|set|get … (BossBarCommands 1.20.1)
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
 // Porté : `as`, `at`, `positioned <pos>`, `positioned as <targets>`,
@@ -35,6 +36,7 @@
 // `rotated`, `rotated as <targets>`, `on <relation>`, `facing <pos>`,
 // `facing entity <targets> <feet|eyes>`, `align`, `anchored`, `run`,
 // `store result|success score|block|entity|storage <…> <path> <type> <scale>`,
+// `store result|success bossbar <id> value|max`,
 // et `if|unless` pour `block` (prédicat de bloc), `biome`, `loaded`,
 // `dimension`, `blocks` (`all`/`masked`, états **et** block entities),
 // `entity`, `score` (`=`,`<`,`<=`,`>`,`>=`,`matches`) et `data`.
@@ -77,7 +79,6 @@
 //     dans l'état des véhicules du moteur) ;
 //   · `if predicate <id>` (les `predicates/*.json` des data packs ne sont pas
 //     chargés par le moteur, pas de `LootDataManager`) ;
-//   · `store result|success bossbar` (pas de bossbar personnalisée) ;
 //   · `if blocks` compare les **états** et les block entities présents
 //     (`block_nbt_in`, NBT sans métadonnées) ; un block entity non stocké par
 //     le moteur compte comme absent ;
@@ -178,6 +179,7 @@ use super::types::{mob_effect, ArgumentType, GameMode, SuggestionCtx, Weather};
 use crate::chatscreen::ChatLine;
 use crate::entity::mob::Mob;
 use crate::entity::registry::MobKind;
+use crate::world::bossbar::CustomBossBar;
 use crate::world::chunk::CHUNK_SIZE_Y;
 use crate::world::scoreboard::{DisplaySlot, ScoreboardCriterion};
 use crate::App;
@@ -862,6 +864,90 @@ fn build() -> CommandDispatcher {
         }
     }
 
+    // /bossbar add|remove|list|set|get (BossBarCommands 1.20.1).
+    {
+        let n = d.literal(root, "bossbar");
+
+        let add = d.literal(n, "add");
+        let id = d.argument(add, "id", ArgumentType::ResourceLocation);
+        let name = d.argument(id, "name", ArgumentType::Component);
+        d.executes(name, exec_bossbar_add);
+
+        let remove = d.literal(n, "remove");
+        let id = d.argument(remove, "id", ArgumentType::ResourceLocation);
+        d.executes(id, exec_bossbar_remove);
+
+        let list = d.literal(n, "list");
+        d.executes(list, exec_bossbar_list);
+
+        let set = d.literal(n, "set");
+        let id = d.argument(set, "id", ArgumentType::ResourceLocation);
+
+        let name_lit = d.literal(id, "name");
+        let name_arg = d.argument(name_lit, "name", ArgumentType::Component);
+        d.executes(name_arg, exec_bossbar_set_name);
+
+        let color = d.literal(id, "color");
+        for color_name in ["pink", "blue", "red", "green", "yellow", "purple", "white"] {
+            let c = d.literal(color, color_name);
+            d.executes(c, exec_bossbar_set_color);
+        }
+
+        let style = d.literal(id, "style");
+        for style_name in ["progress", "notched_6", "notched_10", "notched_12", "notched_20"] {
+            let s = d.literal(style, style_name);
+            d.executes(s, exec_bossbar_set_style);
+        }
+
+        let value = d.literal(id, "value");
+        let value_arg = d.argument(
+            value,
+            "value",
+            ArgumentType::Integer {
+                min: Some(0),
+                max: None,
+            },
+        );
+        d.executes(value_arg, exec_bossbar_set_value);
+
+        let max = d.literal(id, "max");
+        let max_arg = d.argument(
+            max,
+            "max",
+            ArgumentType::Integer {
+                min: Some(1),
+                max: None,
+            },
+        );
+        d.executes(max_arg, exec_bossbar_set_max);
+
+        let visible = d.literal(id, "visible");
+        let visible_arg = d.argument(visible, "visible", ArgumentType::Bool);
+        d.executes(visible_arg, exec_bossbar_set_visible);
+
+        let players = d.literal(id, "players");
+        d.executes(players, exec_bossbar_set_players);
+        // Extension pratique alignée sur la syntaxe demandée : `players
+        // get|add|remove …` en plus du `players [<targets>]` Vanilla 1.20.1.
+        let players_get = d.literal(players, "get");
+        d.executes(players_get, exec_bossbar_players_get);
+        let players_add = d.literal(players, "add");
+        let add_targets = d.argument(players_add, "targets", ArgumentType::Entity);
+        d.executes(add_targets, exec_bossbar_players_add);
+        let players_remove = d.literal(players, "remove");
+        let remove_targets = d.argument(players_remove, "targets", ArgumentType::Entity);
+        d.executes(remove_targets, exec_bossbar_players_remove);
+        let targets = d.argument(players, "targets", ArgumentType::Entity);
+        d.executes(targets, exec_bossbar_set_players);
+
+        let get = d.literal(n, "get");
+        let id = d.argument(get, "id", ArgumentType::ResourceLocation);
+        for field in ["value", "max", "visible", "players"] {
+            let f = d.literal(id, field);
+            d.executes(f, exec_bossbar_get);
+        }
+    }
+
     // /experience (et alias /xp) : add|set|query points|levels
     // (ExperienceCommand).
     for name in ["experience", "xp"] {
@@ -1074,9 +1160,7 @@ fn build() -> CommandDispatcher {
         let anchor = d.argument(anchored, "anchor", ArgumentType::Anchor);
         d.redirect_with(anchor, e, act_anchored);
 
-        // store (result|success) <score|block|entity|storage> …
-        // (`bossbar` : pas de bossbar personnalisée dans le moteur — non
-        // enregistré, cf. documentation du fichier.)
+        // store (result|success) <score|bossbar|block|entity|storage> …
         let store = d.literal(e, "store");
         for name in ["result", "success"] {
             let s = d.literal(store, name);
@@ -1084,6 +1168,13 @@ fn build() -> CommandDispatcher {
             let targets = d.argument(score, "targets", ArgumentType::ScoreHolder);
             let obj = d.argument(targets, "objective", ArgumentType::Objective);
             d.redirect_with(obj, e, act_store_score);
+            // `bossbar <id> value|max` (`ExecuteCommand.wrapStores`).
+            let bossbar = d.literal(s, "bossbar");
+            let id = d.argument(bossbar, "id", ArgumentType::ResourceLocation);
+            let value = d.literal(id, "value");
+            d.redirect_with(value, e, act_store_bossbar);
+            let max = d.literal(id, "max");
+            d.redirect_with(max, e, act_store_bossbar);
             // <block|entity|storage> <cible> <path> <type> <scale>
             for (kind, arg, ty) in [
                 ("block", "targetPos", ArgumentType::BlockPos),
@@ -3555,6 +3646,19 @@ fn act_store_data(ctx: &mut Context) {
         dtype,
         scale,
         result: use_result,
+    });
+}
+
+/// `/execute store (result|success) bossbar <id> value|max`
+/// (`ExecuteCommand.storeValue(CommandSourceStack, CustomBossEvent, …)`).
+fn act_store_bossbar(ctx: &mut Context) {
+    let Some(id) = arg_str(ctx, "id") else {
+        return;
+    };
+    ctx.stores.push(StoreKind::BossBar {
+        id,
+        max: ctx.path.iter().any(|p| p == "max"),
+        result: ctx.path.iter().any(|p| p == "result"),
     });
 }
 
@@ -8949,6 +9053,541 @@ fn exec_scoreboard_players_list(
     }
 }
 
+// ── /bossbar (BossBarCommands) ──────────────────────────────────────────────
+
+/// `BossBarCommands.ERROR_DOESNT_EXIST` (`BossBarCommands.getBossBar`).
+pub(crate) fn bossbar_unknown_error(id: &str) -> CommandSyntaxException {
+    simple(fmt_msg(
+        "commands.bossbar.unknown",
+        "No bossbar exists with the ID '%s'",
+        &[id.to_string()],
+    ))
+}
+
+/// Texte brut d'un argument `ComponentArgument` (nom de barre de boss).
+fn bossbar_component_text(raw: &str) -> String {
+    crate::command::components::to_plain_text(&crate::command::components::from_json_str(raw))
+}
+
+fn bossbar_arg_id(ctx: &Context) -> String {
+    ctx.word("id").unwrap_or("").to_string()
+}
+
+fn exec_bossbar_add(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let raw_name = ctx.word("name").unwrap_or("").to_string();
+    let name = bossbar_component_text(&raw_name);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    if !world.custom_bossbars.create(&id, name) {
+        return Err(simple(fmt_msg(
+            "commands.bossbar.create.failed",
+            "A bossbar already exists with the ID '%s'",
+            &[id],
+        )));
+    }
+    let display = world
+        .custom_bossbars
+        .get(&id)
+        .map(|bar| bar.display_name())
+        .unwrap_or_default();
+    let count = world.custom_bossbars.len() as i32;
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.create.success",
+            "Created custom bossbar %s",
+            &[display],
+        ),
+    );
+    Ok(count)
+}
+
+fn exec_bossbar_remove(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(removed) = world.custom_bossbars.remove(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    let display = removed.display_name();
+    let count = world.custom_bossbars.len() as i32;
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.remove.success",
+            "Removed custom bossbar %s",
+            &[display],
+        ),
+    );
+    Ok(count)
+}
+
+fn exec_bossbar_list(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let Ok(world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let count = world.custom_bossbars.len();
+    if count == 0 {
+        info(
+            ctx,
+            msg(
+                "commands.bossbar.list.bars.none",
+                "There are no custom bossbars active",
+            ),
+        );
+        return Ok(0);
+    }
+    let names: Vec<String> = world
+        .custom_bossbars
+        .iter()
+        .map(|bar| bar.display_name())
+        .collect();
+    info(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.list.bars.some",
+            "There are %s custom bossbar(s) active: %s",
+            &[count.to_string(), names.join(", ")],
+        ),
+    );
+    Ok(count as i32)
+}
+
+fn exec_bossbar_set_name(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let raw_name = ctx.word("name").unwrap_or("").to_string();
+    let name = bossbar_component_text(&raw_name);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if bar.name == name {
+        return Err(simple(msg(
+            "commands.bossbar.set.name.unchanged",
+            "Nothing changed. That's already the name of this bossbar",
+        )));
+    }
+    bar.set_name(name);
+    let display = bar.display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.set.name.success",
+            "Custom bossbar %s has been renamed",
+            &[display],
+        ),
+    );
+    Ok(0)
+}
+
+fn exec_bossbar_set_color(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let color = crate::entity::boss::BossBarColor::by_name(&ctx.last_node_name);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if bar.color == color {
+        return Err(simple(msg(
+            "commands.bossbar.set.color.unchanged",
+            "Nothing changed. That's already the color of this bossbar",
+        )));
+    }
+    bar.set_color(color);
+    let display = bar.display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.set.color.success",
+            "Custom bossbar %s has changed color",
+            &[display],
+        ),
+    );
+    Ok(0)
+}
+
+fn exec_bossbar_set_style(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let overlay = crate::entity::boss::BossBarOverlay::by_name(&ctx.last_node_name);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if bar.overlay == overlay {
+        return Err(simple(msg(
+            "commands.bossbar.set.style.unchanged",
+            "Nothing changed. That's already the style of this bossbar",
+        )));
+    }
+    bar.set_overlay(overlay);
+    let display = bar.display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.set.style.success",
+            "Custom bossbar %s has changed style",
+            &[display],
+        ),
+    );
+    Ok(0)
+}
+
+fn exec_bossbar_set_value(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let value = ctx.int("value").unwrap_or(0);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if bar.value == value {
+        return Err(simple(msg(
+            "commands.bossbar.set.value.unchanged",
+            "Nothing changed. That's already the value of this bossbar",
+        )));
+    }
+    bar.set_value(value);
+    let display = bar.display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.set.value.success",
+            "Custom bossbar %s has changed value to %s",
+            &[display, value.to_string()],
+        ),
+    );
+    Ok(value)
+}
+
+fn exec_bossbar_set_max(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let max = ctx.int("max").unwrap_or(1);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if bar.max == max {
+        return Err(simple(msg(
+            "commands.bossbar.set.max.unchanged",
+            "Nothing changed. That's already the max of this bossbar",
+        )));
+    }
+    bar.set_max(max);
+    let display = bar.display_name();
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.set.max.success",
+            "Custom bossbar %s has changed maximum to %s",
+            &[display, max.to_string()],
+        ),
+    );
+    Ok(max)
+}
+
+fn exec_bossbar_set_visible(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let visible = ctx.bool("visible").unwrap_or(false);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if bar.visible == visible {
+        let (key, fallback) = if visible {
+            (
+                "commands.bossbar.set.visibility.unchanged.visible",
+                "Nothing changed. The bossbar is already visible",
+            )
+        } else {
+            (
+                "commands.bossbar.set.visibility.unchanged.hidden",
+                "Nothing changed. The bossbar is already hidden",
+            )
+        };
+        return Err(simple(msg(key, fallback)));
+    }
+    bar.set_visible(visible);
+    let display = bar.display_name();
+    let (key, fallback) = if visible {
+        (
+            "commands.bossbar.set.visible.success.visible",
+            "Custom bossbar %s is now visible",
+        )
+    } else {
+        (
+            "commands.bossbar.set.visible.success.hidden",
+            "Custom bossbar %s is now hidden",
+        )
+    };
+    success(ctx, fmt_msg(key, fallback, &[display]));
+    Ok(0)
+}
+
+fn exec_bossbar_set_players(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    // `set <id> players [<targets>]` : sans cible, ensemble vide ; sinon
+    // `EntityArgument.players()` résolu sur le joueur local uniquement.
+    let targets: Vec<String> = match ctx.word("targets").map(str::to_string) {
+        Some(raw) => {
+            // `EntityArgument.players()` : @e est interdit ; @r tire le joueur
+            // local (seul joueur du moteur).
+            if raw == "@e" || !(is_self(app, ctx, &raw) || raw == "@r") {
+                return Err(simple(msg(
+                    "argument.entity.notfound.player",
+                    "No player was found",
+                )));
+            }
+            vec![app.player_name.clone()]
+        }
+        None => Vec::new(),
+    };
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if !bar.set_players(&targets) {
+        return Err(simple(msg(
+            "commands.bossbar.set.players.unchanged",
+            "Nothing changed. Those players are already on the bossbar with nobody to add or remove",
+        )));
+    }
+    let display = bar.display_name();
+    let count = bar.players.len() as i32;
+    if bar.players.is_empty() {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.bossbar.set.players.success.none",
+                "Custom bossbar %s no longer has any players",
+                &[display],
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.bossbar.set.players.success.some",
+                "Custom bossbar %s now has %s player(s): %s",
+                &[display, count.to_string(), targets.join(", ")],
+            ),
+        );
+    }
+    Ok(count)
+}
+
+fn bossbar_report_players(ctx: &mut Context, display: &str, bar: &CustomBossBar) -> i32 {
+    let count = bar.players.len();
+    if count == 0 {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.bossbar.get.players.none",
+                "Custom bossbar %s has no players currently online",
+                &[display.to_string()],
+            ),
+        );
+    } else {
+        let list = bar.player_names().join(", ");
+        success(
+            ctx,
+            fmt_msg(
+                "commands.bossbar.get.players.some",
+                "Custom bossbar %s has %s player(s) currently online: %s",
+                &[display.to_string(), count.to_string(), list],
+            ),
+        );
+    }
+    count as i32
+}
+
+/// Résout le joueur local unique pour `players … <targets>` (extension) ;
+/// même validation que `EntityArgument.players()` du moteur.
+fn bossbar_player_target(app: &App, ctx: &Context) -> Result<String, CommandSyntaxException> {
+    let raw = ctx.word("targets").unwrap_or("").to_string();
+    if raw == "@e" || !(is_self(app, ctx, &raw) || raw == "@r") {
+        return Err(simple(msg(
+            "argument.entity.notfound.player",
+            "No player was found",
+        )));
+    }
+    Ok(app.player_name.clone())
+}
+
+fn exec_bossbar_players_get(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let Ok(world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    let display = bar.display_name();
+    Ok(bossbar_report_players(ctx, &display, bar))
+}
+
+fn exec_bossbar_players_add(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let player = bossbar_player_target(app, ctx)?;
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if !bar.add_player(&player) {
+        return Err(simple(msg(
+            "commands.bossbar.set.players.unchanged",
+            "Nothing changed. Those players are already on the bossbar with nobody to add or remove",
+        )));
+    }
+    let display = bar.display_name();
+    let count = bar.players.len() as i32;
+    let list = bar.player_names().join(", ");
+    success(
+        ctx,
+        fmt_msg(
+            "commands.bossbar.set.players.success.some",
+            "Custom bossbar %s now has %s player(s): %s",
+            &[display, count.to_string(), list],
+        ),
+    );
+    Ok(count)
+}
+
+fn exec_bossbar_players_remove(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let player = bossbar_player_target(app, ctx)?;
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get_mut(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    if !bar.remove_player(&player) {
+        return Err(simple(msg(
+            "commands.bossbar.set.players.unchanged",
+            "Nothing changed. Those players are already on the bossbar with nobody to add or remove",
+        )));
+    }
+    let display = bar.display_name();
+    let count = bar.players.len() as i32;
+    if count == 0 {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.bossbar.set.players.success.none",
+                "Custom bossbar %s no longer has any players",
+                &[display],
+            ),
+        );
+    } else {
+        let list = bar.player_names().join(", ");
+        success(
+            ctx,
+            fmt_msg(
+                "commands.bossbar.set.players.success.some",
+                "Custom bossbar %s now has %s player(s): %s",
+                &[display, count.to_string(), list],
+            ),
+        );
+    }
+    Ok(count)
+}
+
+fn exec_bossbar_get(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let id = bossbar_arg_id(ctx);
+    let field = ctx.last_node_name.clone();
+    let Ok(world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(bar) = world.custom_bossbars.get(&id) else {
+        return Err(bossbar_unknown_error(&id));
+    };
+    let display = bar.display_name();
+    match field.as_str() {
+        "value" => {
+            let value = bar.value;
+            success(
+                ctx,
+                fmt_msg(
+                    "commands.bossbar.get.value",
+                    "Custom bossbar %s has a value of %s",
+                    &[display, value.to_string()],
+                ),
+            );
+            Ok(value)
+        }
+        "max" => {
+            let max = bar.max;
+            success(
+                ctx,
+                fmt_msg(
+                    "commands.bossbar.get.max",
+                    "Custom bossbar %s has a maximum of %s",
+                    &[display, max.to_string()],
+                ),
+            );
+            Ok(max)
+        }
+        "visible" => {
+            if bar.visible {
+                success(
+                    ctx,
+                    fmt_msg(
+                        "commands.bossbar.get.visible.visible",
+                        "Custom bossbar %s is currently shown",
+                        &[display],
+                    ),
+                );
+                Ok(1)
+            } else {
+                success(
+                    ctx,
+                    fmt_msg(
+                        "commands.bossbar.get.visible.hidden",
+                        "Custom bossbar %s is currently hidden",
+                        &[display],
+                    ),
+                );
+                Ok(0)
+            }
+        }
+        "players" => Ok(bossbar_report_players(ctx, &display, bar)),
+        _ => Err(simple("Unknown bossbar query")),
+    }
+}
+
 // ── Team ────────────────────────────────────────────────────────────────────
 
 /// `team.notFound` (`TeamArgument.getTeam`).
@@ -9866,6 +10505,11 @@ pub fn suggestions_for_app(app: &App, input: &str) -> (usize, Vec<String>) {
             .world
             .lock()
             .map(|w| w.scoreboard.objective_names())
+            .unwrap_or_default(),
+        bossbars: app
+            .world
+            .lock()
+            .map(|w| w.custom_bossbars.ids())
             .unwrap_or_default(),
     };
     dispatcher().suggestions(input, &ctx)
@@ -13808,6 +14452,420 @@ mod tests {
         assert_eq!(
             candidates,
             vec!["0".to_string(), "0 0".to_string()]
+        );
+    }
+
+    // ── /bossbar (`BossBarCommands`) ─────────────────────────────────────────
+
+    #[test]
+    fn bossbar_add_remove_list_et_erreurs_id() {
+        let mut app = test_app();
+        let lines = run_command(&mut app, "/bossbar list");
+        assert_eq!(text(&lines), "There are no custom bossbars active");
+
+        let lines = run_command(&mut app, "/bossbar add demo:bar {\"text\":\"Boss\"}");
+        assert_eq!(text(&lines), "Created custom bossbar [Boss]");
+        let (count, _) = run_command_outcome(
+            &mut app,
+            "/bossbar add demo:bar {\"text\":\"Autre\"}",
+        );
+        assert_eq!(count, 0);
+        let lines = run_command(&mut app, "/bossbar add demo:bar {\"text\":\"Autre\"}");
+        assert_eq!(
+            text(&lines),
+            "A bossbar already exists with the ID 'demo:bar'"
+        );
+
+        // Identifiant sans namespace normalisé en `minecraft:<id>`.
+        run_command(&mut app, "/bossbar add two {\"text\":\"Deux\"}");
+        let lines = run_command(&mut app, "/bossbar list");
+        assert_eq!(
+            text(&lines),
+            "There are 2 custom bossbar(s) active: [Boss], [Deux]"
+        );
+
+        let lines = run_command(&mut app, "/bossbar remove demo:bar");
+        assert_eq!(text(&lines), "Removed custom bossbar [Boss]");
+        let lines = run_command(&mut app, "/bossbar remove demo:bar");
+        assert_eq!(
+            text(&lines),
+            "No bossbar exists with the ID 'demo:bar'"
+        );
+
+        let lines = run_command(&mut app, "/bossbar remove minecraft:two");
+        assert_eq!(text(&lines), "Removed custom bossbar [Deux]");
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar list")),
+            "There are no custom bossbars active"
+        );
+
+        // Composant JSON chaîne simple avec espace (`"Boss Quoted"`).
+        let lines = run_command(&mut app, "/bossbar add demo:quoted \"Boss Quoted\"");
+        assert_eq!(text(&lines), "Created custom bossbar [Boss Quoted]");
+        run_command(&mut app, "/bossbar remove demo:quoted");
+
+        // ID inconnu sur les autres sous-commandes.
+        for command in [
+            "/bossbar set demo:absent name {\"text\":\"X\"}",
+            "/bossbar set demo:absent color red",
+            "/bossbar set demo:absent style notched_10",
+            "/bossbar set demo:absent value 3",
+            "/bossbar set demo:absent max 10",
+            "/bossbar set demo:absent visible false",
+            "/bossbar set demo:absent players @s",
+            "/bossbar get demo:absent value",
+            "/bossbar get demo:absent max",
+            "/bossbar get demo:absent visible",
+            "/bossbar get demo:absent players",
+        ] {
+            let lines = run_command(&mut app, command);
+            assert_eq!(
+                text(&lines),
+                "No bossbar exists with the ID 'demo:absent'",
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn bossbar_etat_par_defaut_et_set_get() {
+        let mut app = test_app();
+        run_command(&mut app, "/bossbar add demo:bar {\"text\":\"Boss\"}");
+
+        // Valeurs Vanilla par défaut (`CustomBossEvent`).
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar value")),
+            "Custom bossbar [Boss] has a value of 0"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar max")),
+            "Custom bossbar [Boss] has a maximum of 100"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar visible")),
+            "Custom bossbar [Boss] is currently shown"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar players")),
+            "Custom bossbar [Boss] has no players currently online"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            let bar = world.custom_bossbars.get("demo:bar").unwrap();
+            assert_eq!(bar.color, crate::entity::boss::BossBarColor::White);
+            assert_eq!(bar.overlay, crate::entity::boss::BossBarOverlay::Progress);
+            assert!(bar.visible);
+            assert_eq!(bar.value, 0);
+            assert_eq!(bar.max, 100);
+            assert_eq!(bar.progress, 0.0);
+            assert!(bar.players.is_empty());
+        }
+
+        // `set value` : retourne la valeur, refuse valeur négative, inchangée.
+        let (count, lines) = run_command_outcome(
+            &mut app,
+            "/bossbar set demo:bar value 30",
+        );
+        assert_eq!(count, 30);
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Boss] has changed value to 30"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar value 30");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. That's already the value of this bossbar"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar value -1");
+        assert!(
+            text(&lines).contains("Integer must not be less than 0"),
+            "{}",
+            text(&lines)
+        );
+
+        // `set max` : borne `>= 1`, progression recomposée.
+        let (count, lines) =
+            run_command_outcome(&mut app, "/bossbar set demo:bar max 50");
+        assert_eq!(count, 50);
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Boss] has changed maximum to 50"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            let bar = world.custom_bossbars.get("demo:bar").unwrap();
+            assert_eq!(bar.max, 50);
+            assert!((bar.progress - 0.6).abs() < 1e-5);
+            assert_eq!(bar.value, 30);
+        }
+        let lines = run_command(&mut app, "/bossbar set demo:bar max 50");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. That's already the max of this bossbar"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar max 0");
+        assert!(
+            text(&lines).contains("Integer must not be less than 1"),
+            "{}",
+            text(&lines)
+        );
+
+        // Une valeur supérieure au maximum est conservée par Vanilla ; seule
+        // la progression est bornée à 1.
+        let lines = run_command(&mut app, "/bossbar set demo:bar value 999");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Boss] has changed value to 999"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar value")),
+            "Custom bossbar [Boss] has a value of 999"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            let bar = world.custom_bossbars.get("demo:bar").unwrap();
+            assert_eq!(bar.value, 999);
+            assert_eq!(bar.max, 50);
+            assert_eq!(bar.progress, 1.0);
+        }
+
+        // `set name` (composant JSON, espaces internes compris), refus si
+        // inchangé.
+        let lines = run_command(
+            &mut app,
+            "/bossbar set demo:bar name {\"text\":\"Monstre Fort\"}",
+        );
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] has been renamed"
+        );
+        let lines = run_command(
+            &mut app,
+            "/bossbar set demo:bar name {\"text\":\"Monstre Fort\"}",
+        );
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. That's already the name of this bossbar"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar max")),
+            "Custom bossbar [Monstre Fort] has a maximum of 50"
+        );
+
+        // `set color` / `set style`.
+        let lines = run_command(&mut app, "/bossbar set demo:bar color red");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] has changed color"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar color red");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. That's already the color of this bossbar"
+        );
+        let lines =
+            run_command(&mut app, "/bossbar set demo:bar style notched_10");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] has changed style"
+        );
+        let lines =
+            run_command(&mut app, "/bossbar set demo:bar style notched_10");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. That's already the style of this bossbar"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            let bar = world.custom_bossbars.get("demo:bar").unwrap();
+            assert_eq!(bar.color, crate::entity::boss::BossBarColor::Red);
+            assert_eq!(
+                bar.overlay,
+                crate::entity::boss::BossBarOverlay::Notched10
+            );
+        }
+
+        // `set visible` / `get visible`, erreurs « unchanged ».
+        let lines = run_command(&mut app, "/bossbar set demo:bar visible false");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] is now hidden"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar visible")),
+            "Custom bossbar [Monstre Fort] is currently hidden"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar visible false");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. The bossbar is already hidden"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar visible true");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] is now visible"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar visible")),
+            "Custom bossbar [Monstre Fort] is currently shown"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar visible true");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. The bossbar is already visible"
+        );
+
+        // `set players [<targets>]` / `get players` (joueur local seul).
+        let lines = run_command(&mut app, "/bossbar set demo:bar players @s");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] now has 1 player(s): Player"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar players")),
+            "Custom bossbar [Monstre Fort] has 1 player(s) currently online: Player"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar players Player");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. Those players are already on the bossbar with nobody to add or remove"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar players @e");
+        assert_eq!(text(&lines), "No player was found");
+        let lines = run_command(&mut app, "/bossbar set demo:bar players");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] no longer has any players"
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar players")),
+            "Custom bossbar [Monstre Fort] has no players currently online"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar players");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. Those players are already on the bossbar with nobody to add or remove"
+        );
+
+        // Alias pratiques `players add|remove|get` (en plus de Vanilla).
+        let lines =
+            run_command(&mut app, "/bossbar set demo:bar players add @s");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] now has 1 player(s): Player"
+        );
+        let lines = run_command(&mut app, "/bossbar set demo:bar players get");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] has 1 player(s) currently online: Player"
+        );
+        let lines =
+            run_command(&mut app, "/bossbar set demo:bar players remove @s");
+        assert_eq!(
+            text(&lines),
+            "Custom bossbar [Monstre Fort] no longer has any players"
+        );
+        let lines =
+            run_command(&mut app, "/bossbar set demo:bar players remove @s");
+        assert_eq!(
+            text(&lines),
+            "Nothing changed. Those players are already on the bossbar with nobody to add or remove"
+        );
+    }
+
+    #[test]
+    fn bossbar_suggestions_ids() {
+        let mut app = test_app();
+        run_command(&mut app, "/bossbar add demo:bar {\"text\":\"Boss\"}");
+        let (_, candidates) = suggestions_for_app(&app, "/bossbar set ");
+        assert!(
+            candidates.contains(&"demo:bar".to_string()),
+            "{candidates:?}"
+        );
+        let (_, candidates) = suggestions_for_app(&app, "/bossbar remove ");
+        assert!(
+            candidates.contains(&"demo:bar".to_string()),
+            "{candidates:?}"
+        );
+        let (_, candidates) =
+            suggestions_for_app(&app, "/execute store result bossbar ");
+        assert!(
+            candidates.contains(&"demo:bar".to_string()),
+            "{candidates:?}"
+        );
+        // Sous-commandes et couleurs/styles suggérés par les littéraux.
+        let (_, candidates) = suggestions_for_app(&app, "/bossbar ");
+        for sub in ["add", "remove", "list", "set", "get"] {
+            assert!(candidates.contains(&sub.to_string()), "{candidates:?}");
+        }
+    }
+
+    #[test]
+    fn execute_store_bossbar_value_max_et_erreur() {
+        let mut app = test_app();
+        run_command(&mut app, "/bossbar add demo:bar {\"text\":\"Boss\"}");
+
+        // `store result bossbar <id> value` : `/setblock` renvoie 1.
+        let lines = run_command(
+            &mut app,
+            "/execute store result bossbar demo:bar value run setblock 0 180 0 stone",
+        );
+        assert!(
+            text(&lines).contains("Changed the block"),
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar value")),
+            "Custom bossbar [Boss] has a value of 1"
+        );
+
+        // `store result bossbar <id> max`.
+        run_command(
+            &mut app,
+            "/execute store result bossbar demo:bar max run setblock 1 180 0 stone",
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar max")),
+            "Custom bossbar [Boss] has a maximum of 1"
+        );
+
+        // `store success` : 1 si la commande réussit, 0 sinon.
+        run_command(
+            &mut app,
+            "/execute store success bossbar demo:bar value run setblock 2 180 0 stone",
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar value")),
+            "Custom bossbar [Boss] has a value of 1"
+        );
+        run_command(
+            &mut app,
+            "/execute store success bossbar demo:bar value run setblock 2 180 0 stone",
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar value")),
+            "Custom bossbar [Boss] has a value of 0"
+        );
+
+        // Barre inconnue : erreur `commands.bossbar.unknown` avant exécution.
+        let lines = run_command(
+            &mut app,
+            "/execute store result bossbar demo:absent value run setblock 3 180 0 stone",
+        );
+        assert_eq!(
+            text(&lines),
+            "No bossbar exists with the ID 'demo:absent'"
+        );
+
+        // `store result` avec une commande en échec écrit 0 (`ResultConsumer`).
+        run_command(
+            &mut app,
+            "/execute store result bossbar demo:bar value run setblock 2 180 0 stone",
+        );
+        assert_eq!(
+            text(&run_command(&mut app, "/bossbar get demo:bar value")),
+            "Custom bossbar [Boss] has a value of 0"
         );
     }
 }

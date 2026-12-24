@@ -1,5 +1,6 @@
 // ui/hud.rs — HUD in-game (hotbar, cœurs, armure, faim, air), chat, debug (F3), liste des joueurs (Tab).
 use crate::command::components::TextSegment;
+use crate::entity::boss::{BossBarColor, BossBarOverlay, BossBarState};
 use crate::entity::breath::{Breath, BubbleState};
 use crate::entity::effect::{ActiveEffect, ActiveEffects};
 use crate::entity::experience::Experience;
@@ -2726,40 +2727,169 @@ mod tests {
     }
 }
 
-/// Barres de vie des boss (Vanilla `Gui.renderBossBar`) : fond/fill
-/// `gui/bars.png` 182×5, nom centré au-dessus, empilées en haut de l'écran.
-pub fn draw_boss_bars(gui: &mut GuiRenderer, scale: f32, bars: &[(String, f32, f32)]) {
-    if bars.is_empty() {
-        return;
+// ─────────────────────── Barres de boss (`BossHealthOverlay`) ───────────────
+//
+// Port fidèle de `BossHealthOverlay.render` / `drawBar` (1.20.1) :
+//   · texture `textures/gui/bars.png` : 182×5 par barre ;
+//   · ligne de couleur = `color.ordinal() * 5 * 2` (fond) + `5` (remplissage) ;
+//   · overlay (sauf `PROGRESS`) = `80 + (overlay.ordinal() - 1) * 5 * 2`
+//     (+ `5` pour le remplissage), soit les découpes 6/10/12/20 segments ;
+//   · largeur remplie `i = (int)(progress * 183.0F)`, rien si `i <= 0` ;
+//   · nom centré 9 px GUI au-dessus de la barre, texte blanc avec ombre ;
+//   · empilement depuis `y = 12` GUI, pas de 19 GUI (`10 + 9`), arrêt après
+//     incrément si `y >= guiHeight / 3`.
+//
+// Écart documenté : la progression est prise telle quelle (pas
+// d'interpolation `LerpingBossEvent` sur 100 ms) et il n'y a pas de fondu
+// d'apparition/disparition dans `BossHealthOverlay` 1.20.1.
+
+/// Largeur d'une barre de boss en pixels GUI (`BossHealthOverlay.BAR_WIDTH`).
+pub const BOSS_BAR_WIDTH: f32 = 182.0;
+/// Hauteur d'une barre de boss en pixels GUI (`BAR_HEIGHT`).
+pub const BOSS_BAR_HEIGHT: f32 = 5.0;
+/// Ordonnée GUI de la première barre (`BossHealthOverlay.render` : `j = 12`).
+pub const BOSS_BAR_TOP: f32 = 12.0;
+/// Pas vertical entre deux barres en pixels GUI (`j += 10 + 9`).
+pub const BOSS_BAR_SPACING: f32 = 19.0;
+/// Décalage vertical du nom au-dessus de la barre (`j1 = j - 9`).
+pub const BOSS_BAR_NAME_OFFSET: f32 = 9.0;
+/// Multiplicateur de la largeur de remplissage (`(int)(progress * 183.0F)`).
+pub const BOSS_BAR_FILL_MULTIPLIER: f32 = 183.0;
+/// Nom d'atlas de `textures/gui/bars.png`.
+pub const BOSS_BAR_TEXTURE: &str = "minecraft_textures_gui_bars";
+
+/// Quad texturé d'une barre de boss (coordonnées écran physiques + source en
+/// pixels de `bars.png`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BossBarQuad {
+    pub texture: &'static str,
+    pub dst: [f32; 4],
+    pub src: [f32; 4],
+}
+
+/// Géométrie complète d'une barre de boss pour le HUD (sans GPU, testable).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossBarLayout {
+    /// Nom affiché (déjà résolu depuis le composant/la clé de traduction).
+    pub name: String,
+    /// Centre horizontal du nom (pixels écran).
+    pub name_center_x: f32,
+    /// Haut du texte du nom (pixels écran).
+    pub name_y: f32,
+    pub color: BossBarColor,
+    pub overlay: BossBarOverlay,
+    /// Progression bornée `[0, 1]`.
+    pub progress: f32,
+    /// Quads dans l'ordre de dessin Vanilla : fond, overlay fond, remplissage,
+    /// overlay remplissage.
+    pub quads: Vec<BossBarQuad>,
+}
+
+/// Calcule les barres de boss visibles (`BossHealthOverlay.render`).
+///
+/// `screen_w`/`screen_h` sont en pixels physiques, `scale` = pixels physiques
+/// par pixel GUI. Les barres `visible == false` sont ignorées (le client ne
+/// reçoit jamais d'événement invisible). `name_center_x` est le centre de
+/// l'écran ; l'appelant centre le texte avec sa largeur mesurée.
+pub fn boss_bar_layouts(
+    screen_w: f32,
+    screen_h: f32,
+    scale: f32,
+    bars: &[BossBarState],
+) -> Vec<BossBarLayout> {
+    let mut out = Vec::new();
+    if bars.is_empty() || scale <= 0.0 {
+        return out;
     }
-    let (w, _) = gui.screen;
-    let bar_w = 182.0 * scale;
-    let x = (w - bar_w) / 2.0;
-    let mut y = 12.0 * scale;
-    for (name, current, max) in bars {
-        let frac = if *max > 0.0 {
-            (current / max).clamp(0.0, 1.0)
+    let gui_h = screen_h / scale;
+    let limit = gui_h / 3.0;
+    let mut y_gui = BOSS_BAR_TOP;
+    let bar_w = BOSS_BAR_WIDTH * scale;
+    let bar_h = BOSS_BAR_HEIGHT * scale;
+    let x = (screen_w - bar_w) / 2.0;
+    for bar in bars {
+        if !bar.visible {
+            continue;
+        }
+        let progress = if bar.progress.is_finite() {
+            bar.progress.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        gui.draw_region(
-            "minecraft_textures_gui_bars",
-            [x, y, bar_w, 5.0 * scale],
-            [0.0, 0.0, 182.0, 5.0],
+        let y = y_gui * scale;
+        let color_row = bar.color.ordinal() as f32 * 5.0 * 2.0;
+        let overlay_row = if bar.overlay == BossBarOverlay::Progress {
+            None
+        } else {
+            Some(80.0 + (bar.overlay.ordinal() as f32 - 1.0) * 5.0 * 2.0)
+        };
+        let fill_gui = (progress * BOSS_BAR_FILL_MULTIPLIER).floor();
+        let mut quads = Vec::with_capacity(4);
+        // Fond (`passOffset = 0`), couleur puis overlay.
+        quads.push(BossBarQuad {
+            texture: BOSS_BAR_TEXTURE,
+            dst: [x, y, bar_w, bar_h],
+            src: [0.0, color_row, BOSS_BAR_WIDTH, BOSS_BAR_HEIGHT],
+        });
+        if let Some(oy) = overlay_row {
+            quads.push(BossBarQuad {
+                texture: BOSS_BAR_TEXTURE,
+                dst: [x, y, bar_w, bar_h],
+                src: [0.0, oy, BOSS_BAR_WIDTH, BOSS_BAR_HEIGHT],
+            });
+        }
+        // Remplissage (`passOffset = 5`) seulement si `i > 0` dans Vanilla
+        // (`progress * 183` tronqué).
+        if fill_gui > 0.0 {
+            let fill_w = fill_gui * scale;
+            quads.push(BossBarQuad {
+                texture: BOSS_BAR_TEXTURE,
+                dst: [x, y, fill_w, bar_h],
+                src: [0.0, color_row + 5.0, fill_gui, BOSS_BAR_HEIGHT],
+            });
+            if let Some(oy) = overlay_row {
+                quads.push(BossBarQuad {
+                    texture: BOSS_BAR_TEXTURE,
+                    dst: [x, y, fill_w, bar_h],
+                    src: [0.0, oy + 5.0, fill_gui, BOSS_BAR_HEIGHT],
+                });
+            }
+        }
+        out.push(BossBarLayout {
+            name: bar.name.clone(),
+            name_center_x: screen_w / 2.0,
+            name_y: y - BOSS_BAR_NAME_OFFSET * scale,
+            color: bar.color,
+            overlay: bar.overlay,
+            progress,
+            quads,
+        });
+        y_gui += BOSS_BAR_SPACING;
+        if y_gui >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Barres de vie des boss (Vanilla `BossHealthOverlay` / `Gui.renderBossBar`) :
+/// couleur, remplissage, overlay notched, nom centré et empilement en haut de
+/// l'écran.
+pub fn draw_boss_bars(gui: &mut GuiRenderer, scale: f32, bars: &[BossBarState]) {
+    let (w, h) = gui.screen;
+    let layouts = boss_bar_layouts(w, h, scale, bars);
+    for layout in &layouts {
+        for quad in &layout.quads {
+            gui.draw_region(quad.texture, quad.dst, quad.src, WHITE);
+        }
+        let tw = gui.text_width(&layout.name, scale);
+        gui.draw_text(
+            &layout.name,
+            layout.name_center_x - tw / 2.0,
+            layout.name_y,
+            scale,
             WHITE,
         );
-        let fill = (182.0 * frac).floor();
-        if fill > 0.0 {
-            gui.draw_region(
-                "minecraft_textures_gui_bars",
-                [x, y, fill * scale, 5.0 * scale],
-                [0.0, 5.0, fill, 5.0],
-                WHITE,
-            );
-        }
-        let tw = gui.text_width(name, scale);
-        gui.draw_text(name, (w - tw) / 2.0, y - 9.0 * scale, scale, WHITE);
-        y += 19.0 * scale;
     }
 }
 
@@ -3237,5 +3367,179 @@ mod title_display_tests {
         assert_eq!(state.actionbar_time, 0);
         // Le texte reste mémorisé, seul le compteur décide de l'affichage.
         assert!(state.actionbar.is_some());
+    }
+}
+
+#[cfg(test)]
+mod boss_bar_tests {
+    use super::*;
+
+    fn bar(
+        name: &str,
+        color: BossBarColor,
+        overlay: BossBarOverlay,
+        progress: f32,
+    ) -> BossBarState {
+        BossBarState {
+            name: name.to_string(),
+            progress,
+            color,
+            overlay,
+            darken_screen: false,
+            play_boss_music: false,
+            create_world_fog: false,
+            visible: true,
+        }
+    }
+
+    /// `BossHealthOverlay.render` : 854×480 à l'échelle 2 → barre de 364×10
+    /// centrée en x=245, première à y=24, pas de 19 GUI (38 px), nom à y−18.
+    /// Couleur/remplissage : `progress * 183` tronqué (0,5 → 91).
+    #[test]
+    fn geometrie_vanilla_des_barres() {
+        let bars = vec![
+            bar("Dragon", BossBarColor::Pink, BossBarOverlay::Progress, 0.5),
+            bar("Raid", BossBarColor::Red, BossBarOverlay::Notched10, 0.0),
+        ];
+        let layouts = boss_bar_layouts(854.0, 480.0, 2.0, &bars);
+        assert_eq!(layouts.len(), 2);
+
+        let first = &layouts[0];
+        assert_eq!(first.name, "Dragon");
+        assert_eq!(first.name_center_x, 427.0);
+        assert_eq!(first.name_y, 6.0);
+        assert_eq!(first.color, BossBarColor::Pink);
+        assert_eq!(first.overlay, BossBarOverlay::Progress);
+        assert_eq!(first.progress, 0.5);
+        assert_eq!(first.quads.len(), 2);
+        assert_eq!(first.quads[0].texture, BOSS_BAR_TEXTURE);
+        assert_eq!(first.quads[0].dst, [245.0, 24.0, 364.0, 10.0]);
+        assert_eq!(first.quads[0].src, [0.0, 0.0, 182.0, 5.0]);
+        // Remplissage : `(int)(0.5 × 183) = 91`, ligne de remplissage +5.
+        assert_eq!(first.quads[1].dst, [245.0, 24.0, 182.0, 10.0]);
+        assert_eq!(first.quads[1].src, [0.0, 5.0, 91.0, 5.0]);
+
+        let second = &layouts[1];
+        assert_eq!(second.name, "Raid");
+        assert_eq!(second.name_y, 44.0, "62 px − 9 GUI × 2");
+        assert_eq!(second.quads.len(), 2, "progression 0 : pas de remplissage");
+        // Rouge = ordinal 2 → ligne 20 ; notched_10 = ordinal 2 → ligne 90.
+        assert_eq!(second.quads[0].src, [0.0, 20.0, 182.0, 5.0]);
+        assert_eq!(second.quads[0].dst, [245.0, 62.0, 364.0, 10.0]);
+        assert_eq!(second.quads[1].src, [0.0, 90.0, 182.0, 5.0]);
+    }
+
+    /// Overlay notched : ordre fond, overlay fond, remplissage, overlay
+    /// remplissage (`+5` sur chaque ligne de remplissage).
+    #[test]
+    fn ordre_des_quads_et_overlay_notched() {
+        let bars = vec![bar(
+            "Boss",
+            BossBarColor::Purple,
+            BossBarOverlay::Notched10,
+            0.25,
+        )];
+        let layout = &boss_bar_layouts(400.0, 300.0, 2.0, &bars)[0];
+        assert_eq!(layout.quads.len(), 4);
+        // Pourpre = ordinal 5 → ligne 50 ; notched_10 → ligne 90.
+        // Remplissage : floor(0.25 × 183) = 45.
+        assert_eq!(layout.quads[0].src, [0.0, 50.0, 182.0, 5.0]);
+        assert_eq!(layout.quads[1].src, [0.0, 90.0, 182.0, 5.0]);
+        assert_eq!(layout.quads[2].src, [0.0, 55.0, 45.0, 5.0]);
+        assert_eq!(layout.quads[3].src, [0.0, 95.0, 45.0, 5.0]);
+        assert_eq!(layout.quads[2].dst, [18.0, 24.0, 90.0, 10.0]);
+        assert_eq!(layout.quads[3].dst, layout.quads[2].dst);
+    }
+
+    /// Les 7 couleurs et 5 styles de `BossEvent.java` (1.20.1) : lignes de
+    /// `bars.png` et nombres de découpes 6/10/12/20.
+    #[test]
+    fn couleurs_et_overlays_vanilla() {
+        let expected_colors = [
+            (BossBarColor::Pink, 0.0, "red"),
+            (BossBarColor::Blue, 10.0, "blue"),
+            (BossBarColor::Red, 20.0, "dark_red"),
+            (BossBarColor::Green, 30.0, "green"),
+            (BossBarColor::Yellow, 40.0, "yellow"),
+            (BossBarColor::Purple, 50.0, "dark_blue"),
+            (BossBarColor::White, 60.0, "white"),
+        ];
+        assert_eq!(BossBarColor::ALL.len(), expected_colors.len());
+        for (index, (color, row, formatting)) in expected_colors.iter().enumerate() {
+            assert_eq!(color.ordinal() as usize, index);
+            assert_eq!(color.formatting(), *formatting);
+            let state = bar("B", *color, BossBarOverlay::Progress, 1.0);
+            let layout = &boss_bar_layouts(320.0, 240.0, 1.0, &[state])[0];
+            assert_eq!(layout.quads[0].src, [0.0, *row, 182.0, 5.0]);
+            assert_eq!(layout.quads[1].src, [0.0, row + 5.0, 183.0, 5.0]);
+            assert_eq!(layout.quads[1].dst[2], 183.0);
+        }
+
+        let expected_overlays = [
+            (BossBarOverlay::Progress, None, None),
+            (BossBarOverlay::Notched6, Some(80.0), Some(6)),
+            (BossBarOverlay::Notched10, Some(90.0), Some(10)),
+            (BossBarOverlay::Notched12, Some(100.0), Some(12)),
+            (BossBarOverlay::Notched20, Some(110.0), Some(20)),
+        ];
+        assert_eq!(BossBarOverlay::ALL.len(), expected_overlays.len());
+        for (index, (overlay, row, notches)) in expected_overlays.iter().enumerate() {
+            assert_eq!(overlay.ordinal() as usize, index);
+            assert_eq!(overlay.notches(), *notches);
+            let state = bar("B", BossBarColor::White, *overlay, 0.5);
+            let layout = &boss_bar_layouts(320.0, 240.0, 1.0, &[state])[0];
+            match row {
+                None => assert_eq!(layout.quads.len(), 2, "progress : fond + fill"),
+                Some(oy) => {
+                    assert_eq!(layout.quads.len(), 4);
+                    assert_eq!(layout.quads[1].src, [0.0, *oy, 182.0, 5.0]);
+                    assert_eq!(layout.quads[3].src, [0.0, oy + 5.0, 91.0, 5.0]);
+                }
+            }
+        }
+    }
+
+    /// Progression bornée, invisible ignoré, `NaN` sans remplissage.
+    #[test]
+    fn progression_bornee_et_visibilite() {
+        let state = |progress| bar("B", BossBarColor::Green, BossBarOverlay::Progress, progress);
+        assert!(boss_bar_layouts(320.0, 240.0, 1.0, &[state(-1.0)])[0]
+            .quads
+            .len()
+            == 1);
+        assert_eq!(
+            boss_bar_layouts(320.0, 240.0, 1.0, &[state(2.0)])[0].quads[1].src[2],
+            183.0
+        );
+        assert_eq!(
+            boss_bar_layouts(320.0, 240.0, 1.0, &[state(f32::NAN)])[0].progress,
+            0.0
+        );
+        let mut hidden = state(0.5);
+        hidden.visible = false;
+        assert!(boss_bar_layouts(320.0, 240.0, 1.0, &[hidden]).is_empty());
+        assert!(boss_bar_layouts(320.0, 240.0, 1.0, &[]).is_empty());
+    }
+
+    /// Empilement : pas de 19 GUI depuis y=12 ; Vanilla s'arrête quand le
+    /// prochain `j` atteint `guiHeight / 3`.
+    #[test]
+    fn empilement_et_coupure_vanilla() {
+        let bars: Vec<BossBarState> = (0..5)
+            .map(|i| bar(&format!("B{i}"), BossBarColor::Pink, BossBarOverlay::Progress, 1.0))
+            .collect();
+        let all = boss_bar_layouts(320.0, 1000.0, 1.0, &bars);
+        assert_eq!(all.len(), 5);
+        assert_eq!(
+            all.iter().map(|l| l.quads[0].dst[1]).collect::<Vec<_>>(),
+            vec![12.0, 31.0, 50.0, 69.0, 88.0]
+        );
+
+        // guiHeight = 60 → limite 20 : la première barre (y=12) est dessinée,
+        // puis j=31 >= 20 coupe la suite.
+        assert_eq!(boss_bar_layouts(320.0, 60.0, 1.0, &bars).len(), 1);
+        // guiHeight = 120 → limite 40 : y=12 puis j=31 < 40 → seconde barre
+        // dessinée à y=31, puis j=50 >= 40.
+        assert_eq!(boss_bar_layouts(320.0, 120.0, 1.0, &bars).len(), 2);
     }
 }

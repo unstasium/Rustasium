@@ -241,6 +241,14 @@ pub enum StoreKind {
         scale: f64,
         result: bool,
     },
+    /// `store (result|success) bossbar <id> value|max`
+    /// (`ExecuteCommand.storeValue(source, CustomBossEvent, …)`).
+    BossBar {
+        id: String,
+        /// `true` = `max`, `false` = `value`.
+        max: bool,
+        result: bool,
+    },
 }
 
 /// Type de tag écrit par un `/execute store … <type> <scale>`
@@ -998,10 +1006,21 @@ impl CommandDispatcher {
             }
         }
         // `ObjectiveArgument` résout l'objectif au parse : erreur avant toute
-        // exécution (y compris pour un `store`).
+        // exécution (y compris pour un `store`). De même, `/execute store …
+        // bossbar <id>` résout la barre via `BossBarCommands.getBossBar`.
         for store in &parse.context.stores {
-            if let StoreKind::Score { objective, .. } = store {
-                objective_exists(app, objective)?;
+            match store {
+                StoreKind::Score { objective, .. } => objective_exists(app, objective)?,
+                StoreKind::BossBar { id, .. } => {
+                    let exists = match app.world.lock() {
+                        Ok(world) => world.custom_bossbars.contains(id),
+                        Err(_) => false,
+                    };
+                    if !exists {
+                        return Err(super::commands::bossbar_unknown_error(id));
+                    }
+                }
+                StoreKind::Data { .. } => {}
             }
         }
         let f = match parse.context.command {
@@ -1171,6 +1190,16 @@ impl CommandDispatcher {
                                 continue;
                             }
                         }
+                    }
+                    // `BossBarCommands.SUGGEST_BOSS_BAR` : identifiants des
+                    // barres personnalisées (`/bossbar … <id>` et
+                    // `/execute store … bossbar <id>`).
+                    if self.nodes[child].name == "id"
+                        && parse.context.path.iter().any(|p| p == "bossbar")
+                        && matches!(ty, ArgumentType::ResourceLocation)
+                    {
+                        candidates.extend(suggest_resources(&ctx.bossbars, partial, None));
+                        continue;
                     }
                     candidates.extend(self.argument_suggestions(ty, partial, ctx))
                 }
@@ -2375,6 +2404,28 @@ fn apply_store(
             // NBT échouée → silence, comme Vanilla).
             let _ = crate::command::commands::store_nbt_value(app, ctx, target, path, &tag);
         }
+        StoreKind::BossBar {
+            id,
+            max,
+            result: use_result,
+        } => {
+            let value = if *use_result {
+                result
+            } else {
+                i32::from(success)
+            };
+            // `ExecuteCommand.storeValue(CustomBossEvent)` : `setValue(i)` ou
+            // `setMax(i)` ; la barre a déjà été validée avant l'exécution.
+            if let Ok(mut world) = app.world.lock() {
+                if let Some(bar) = world.custom_bossbars.get_mut(id) {
+                    if *max {
+                        bar.set_max(value);
+                    } else {
+                        bar.set_value(value);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2424,6 +2475,7 @@ mod tests {    use super::*;
             player_pos: [8.5, 100.0, 8.5],
             player_tags: Vec::new(),
             objectives: Vec::new(),
+            bossbars: Vec::new(),
         }
     }
 

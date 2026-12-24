@@ -41,6 +41,9 @@ pub struct SuggestionCtx {
     pub player_tags: Vec<String>,
     /// Objectifs scoreboard (`ObjectiveArgument`).
     pub objectives: Vec<String>,
+    /// Identifiants des barres de boss personnalisées (`SUGGEST_BOSS_BAR` des
+    /// commandes `/bossbar` et `/execute store … bossbar`).
+    pub bossbars: Vec<String>,
 }
 
 impl Default for SuggestionCtx {
@@ -50,6 +53,7 @@ impl Default for SuggestionCtx {
             player_pos: [0.0, 0.0, 0.0],
             player_tags: Vec::new(),
             objectives: Vec::new(),
+            bossbars: Vec::new(),
         }
     }
 }
@@ -1048,19 +1052,27 @@ impl ArgumentType {
             }
             ArgumentType::Component => {
                 // `ComponentArgument.textComponent()` : `Component.Serializer
-                // .fromJson(StringReader)` (Gson tolérant). Un jeton quoté est
-                // lu comme chaîne Brigadier ; sinon on lit jusqu'à l'espace
-                // (les objets JSON sans espace sont acceptés, comme Gson).
-                let raw = match reader.peek() {
-                    Some('"') | Some('\'') => reader.read_string()?,
-                    _ => reader.read_until_space(),
-                };
-                if raw.is_empty() {
+                // .fromJson(StringReader)` — Gson lit **un** valeur JSON
+                // complète depuis le curseur (espaces internes des objets et
+                // des chaînes compris) et avance le lecteur jusqu'à sa fin.
+                let remaining = reader.remaining();
+                if remaining.trim().is_empty() {
                     return Err(reader.error("Invalid chat component: empty"));
                 }
-                match serde_json::from_str::<serde_json::Value>(&raw) {
-                    Ok(_) => Ok(ArgValue::Str(raw)),
-                    Err(e) => Err(reader.error(format!("Invalid chat component: {}", e))),
+                let mut stream =
+                    serde_json::Deserializer::from_str(remaining).into_iter::<serde_json::Value>();
+                match stream.next() {
+                    Some(Ok(_)) => {
+                        let len = stream.byte_offset();
+                        let raw = remaining[..len].to_string();
+                        let cursor = reader.cursor() + len;
+                        reader.set_cursor(cursor);
+                        Ok(ArgValue::Str(raw))
+                    }
+                    Some(Err(e)) => {
+                        Err(reader.error(format!("Invalid chat component: {}", e)))
+                    }
+                    None => Err(reader.error("Invalid chat component: empty")),
                 }
             }
             ArgumentType::Swizzle => {
@@ -1664,6 +1676,7 @@ mod tests {
                     player_pos: [8.5, 100.0, 8.5],
                     player_tags: Vec::new(),
                     objectives: Vec::new(),
+                    bossbars: Vec::new(),
                 }
             ),
             vec!["8".to_string(), "8 100".to_string(), "8 100 8".to_string()]

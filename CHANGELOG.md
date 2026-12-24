@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Bossbars unifiées (`BossBarState`) + commande `/bossbar`
+- **Modèle runtime** (`world/bossbar.rs`, `World::custom_bossbars`) :
+  `CustomBossEvent` (id, nom, couleur 7 valeurs Vanilla, style
+  progress/notched_6/10/12/20, value/max bornés, visible, joueurs),
+  non persisté ; diffusion au joueur local via `states_for_player`.
+- **Commande `/bossbar`** : `add`, `remove`, `list`, `set <id>
+  name|color|style|value|max|visible|players`, `get <id>
+  value|max|visible|players`, messages Vanilla, suggestions Tab ;
+  `store result|success bossbar <id> value|max` dans `/execute`.
+- **HUD** : `draw_boss_bars` prend des `BossBarState` (couleur, overlay
+  notched, remplissage `floor(progress×183)`, nom centré, empilement à
+  y=12, coupure à hauteur/3) ; `app/frame.rs` construit les barres dragon
+  (rose/progress), wither (violet), raids (rouge/notched_10) et
+  personnalisées.
+
 ### Jigsaw runtime + templates fidèles
 - **Templates** : `StructureTemplate.fillFromWorld` capture les entités
   (`StructureEntityCapture`, AABB, joueurs exclus, `include_entities`),
