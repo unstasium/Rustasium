@@ -100,6 +100,59 @@ use crate::world::vehicle::{
     PLAYER_MY_RIDING_OFFSET,
 };
 
+/// `finalizeSpawn` partiel des entités de templates jigsaw
+/// (`StructureTemplate.placeEntities`, `MobSpawnType.STRUCTURE`) :
+///   · `Horse.finalizeSpawn` : `Variant` + `Markings` aléatoires ;
+///   · `Sheep.finalizeSpawn` : `getRandomSheepColor` ;
+///   · `Cat.finalizeSpawn` : robe aléatoire (`DEFAULT_SPAWNS`, 10 robes) ;
+///   · `Villager.finalizeSpawn` : `assignProfessionWhenSpawned = true` (géré
+///     dans `spawn_pending_structure_entities`).
+///
+/// Écarts documentés : `Mob.finalizeSpawn` (`leftHanded` 5 %) n'est pas
+/// modélisé par `Mob` ; `Cat` ignore `CATS_SPAWN_AS_BLACK` (hutte de sorcière)
+/// et `FULL_MOON_SPAWNS` (`all_black` absent de `CatVariant`) ; `Llama`/
+/// `AbstractHorse.randomizeAttributes` (attributs déjà tirés par `Mob::new`)
+/// et les tirages d'équipement des monstres ne sont pas rejoués.
+fn finalize_structure_mob(raw: &Tag, mob: &mut Mob, rng: &mut u32) {
+    use crate::render::entity::variants::{
+        CatVariant, HorseColor, HorseMarking, SheepColor,
+    };
+    let _ = raw;
+    match mob.kind {
+        MobKind::Horse => {
+            let color =
+                HorseColor::ALL[crate::entity::rand_int(rng, 7) as usize];
+            let marking =
+                HorseMarking::ALL[crate::entity::rand_int(rng, 5) as usize];
+            mob.variants.horse_color = Some(color);
+            mob.variants.horse_marking = Some(marking);
+        }
+        MobKind::Sheep => {
+            // `Sheep.getRandomSheepColor(RandomSource)`.
+            let i = crate::entity::rand_int(rng, 100);
+            let color = if i < 5 {
+                SheepColor::Black
+            } else if i < 10 {
+                SheepColor::Gray
+            } else if i < 15 {
+                SheepColor::LightGray
+            } else if i < 18 {
+                SheepColor::Brown
+            } else if crate::entity::rand_int(rng, 500) == 0 {
+                SheepColor::Pink
+            } else {
+                SheepColor::White
+            };
+            mob.variants.sheep_color = Some(color);
+        }
+        MobKind::Cat => {
+            let idx = crate::entity::rand_int(rng, 10) as usize;
+            mob.variants.cat = Some(CatVariant::ALL[idx.min(9)]);
+        }
+        _ => {}
+    }
+}
+
 impl App {
     /// Un tick (20 Hz) pour chaque mob + nourrissage + butin + reproduction +
     /// désépawn + cycle de spawn + répulsion. Retourne les dégâts infligés au
@@ -3057,6 +3110,118 @@ impl App {
         spawned
     }
 
+    /// `StructureTemplate.fillFromWorld` + `fillEntityList` : capture les
+    /// entités vivantes de l'app en `StructureEntityCapture` (position monde
+    /// moteur, compound `Entity.save` Java). Les joueurs ne sont pas inclus
+    /// (`!(entity instanceof Player)`). Utilisé par SAVE du bloc de structure
+    /// (écran et redstone) et par les tests.
+    pub fn collect_structure_entity_captures(
+        &mut self,
+    ) -> Vec<crate::world::gen::structure::template::StructureEntityCapture> {
+        use crate::world::gen::structure::template::StructureEntityCapture;
+        let mut rng = self.rng;
+        let mut out = Vec::new();
+        for mob in &self.mobs {
+            if mob.is_dead() {
+                continue;
+            }
+            let uuid = mob
+                .java_uuid
+                .unwrap_or_else(|| crate::entity::new_java_uuid(&mut rng));
+            let nbt = match mob
+                .java_uuid
+                .and_then(|u| self.java_entity_raw.get(&u))
+            {
+                Some(raw) => crate::world::java_entity::mob_entity_nbt(
+                    Some(raw),
+                    uuid,
+                    mob,
+                ),
+                None => crate::world::java_entity::new_mob_nbt(uuid, mob),
+            };
+            out.push(StructureEntityCapture {
+                pos: (
+                    mob.position.x as f64,
+                    mob.position.y as f64,
+                    mob.position.z as f64,
+                ),
+                nbt: crate::world::block_entity::structure::anvil_to_gen(&nbt),
+            });
+        }
+        for item in &self.items {
+            let uuid = item
+                .java_uuid
+                .unwrap_or_else(|| crate::entity::new_java_uuid(&mut rng));
+            let raw = item
+                .java_uuid
+                .and_then(|u| self.java_entity_raw.get(&u));
+            let nbt = crate::world::java_entity::item_entity_nbt(raw, uuid, item);
+            out.push(StructureEntityCapture {
+                pos: (
+                    item.position.x as f64,
+                    item.position.y as f64,
+                    item.position.z as f64,
+                ),
+                nbt: crate::world::block_entity::structure::anvil_to_gen(&nbt),
+            });
+        }
+        for decoration in &self.worlds.decorations {
+            let uuid = decoration
+                .uuid()
+                .unwrap_or_else(|| crate::entity::new_java_uuid(&mut rng));
+            let raw = decoration.uuid().and_then(|u| self.java_entity_raw.get(&u));
+            let nbt =
+                crate::world::java_entity::decoration_nbt(raw, uuid, decoration);
+            let pos = decoration.position();
+            out.push(StructureEntityCapture {
+                pos: (pos.x as f64, pos.y as f64, pos.z as f64),
+                nbt: crate::world::block_entity::structure::anvil_to_gen(&nbt),
+            });
+        }
+        for stand in &self.worlds.armor_stands {
+            let uuid = stand
+                .uuid
+                .unwrap_or_else(|| crate::entity::new_java_uuid(&mut rng));
+            let raw = stand.uuid.and_then(|u| self.java_entity_raw.get(&u));
+            let nbt = crate::world::java_entity::armor_stand_nbt(raw, uuid, stand);
+            out.push(StructureEntityCapture {
+                pos: (
+                    stand.position.x as f64,
+                    stand.position.y as f64,
+                    stand.position.z as f64,
+                ),
+                nbt: crate::world::block_entity::structure::anvil_to_gen(&nbt),
+            });
+        }
+        for boat in &self.worlds.boats {
+            let uuid = crate::entity::new_java_uuid(&mut rng);
+            let nbt = crate::world::java_entity::boat_entity_nbt(None, uuid, boat);
+            out.push(StructureEntityCapture {
+                pos: (
+                    boat.position.x as f64,
+                    boat.position.y as f64,
+                    boat.position.z as f64,
+                ),
+                nbt: crate::world::block_entity::structure::anvil_to_gen(&nbt),
+            });
+        }
+        for cart in &self.worlds.minecarts {
+            let uuid = crate::entity::new_java_uuid(&mut rng);
+            let nbt =
+                crate::world::java_entity::minecart_entity_nbt(None, uuid, cart);
+            out.push(StructureEntityCapture {
+                pos: (
+                    cart.position.x as f64,
+                    cart.position.y as f64,
+                    cart.position.z as f64,
+                ),
+                nbt: crate::world::block_entity::structure::anvil_to_gen(&nbt),
+            });
+        }
+        self.rng = rng;
+        out
+    }
+
     /// Instancie les entités et objets repères des structures générées
     /// (`World::drain_pending_structure_entity_spawns` / `_item_spawns`) :
     ///   · hutte des marais : `witch` + `cat` (`SwampHutPiece`) ;
@@ -3222,6 +3387,46 @@ impl App {
                 }
                 continue;
             }
+            // Cadres / tableaux (`HangingEntity`) : la position est déjà en
+            // coordonnées moteur ; `TileX/Y/Z` du template n'est pas réécrit
+            // par `StructureTemplate.placeEntities` (Vanilla s'appuie sur
+            // `moveTo`), on laisse `decoration_from_java` retomber sur
+            // `entity.pos` (tuiles retirées du compound cloné).
+            if matches!(entity_id, "item_frame" | "glow_item_frame" | "painting") {
+                let mut deco_raw = raw.clone();
+                if let Tag::Compound(entries) = &mut deco_raw {
+                    entries.retain(|(name, _)| {
+                        name != "TileX" && name != "TileY" && name != "TileZ"
+                    });
+                }
+                let uuid = if java_world {
+                    None
+                } else {
+                    Some(crate::entity::new_java_uuid(&mut rng))
+                };
+                let java_entity = crate::world::java::JavaEntity {
+                    id: format!("minecraft:{entity_id}"),
+                    pos: cgmath::Point3::new(position.x, position.y, position.z),
+                    health: None,
+                    item: None,
+                    item_meta: None,
+                    uuid,
+                    raw: deco_raw,
+                };
+                if let Some(decoration) =
+                    crate::world::java_entity::decoration_from_java(&java_entity)
+                {
+                    let already = self.worlds.decorations.iter().any(|dec| {
+                        (dec.position() - position).magnitude2() < 0.01
+                            && dec.entity_id() == entity_id
+                    });
+                    if !already {
+                        self.worlds.decorations.push(decoration);
+                        spawned += 1;
+                    }
+                }
+                continue;
+            }
             let Some(kind) = MobKind::from_name(entity_id) else {
                 continue;
             };
@@ -3237,6 +3442,13 @@ impl App {
             // Variantes/équipement/âge/état de reproduction du NBT du template
             // (villageois, chat, cheval, mouton, piglins, zombie-villageois…).
             crate::world::java_entity::apply_variant_nbt(&raw, &mut mob);
+            // `StructureTemplate.placeEntities` → `Mob.finalizeSpawn(...,
+            // STRUCTURE, ...)` quand `StructurePlaceSettings.shouldFinalizeEntities()`
+            // est vrai (pièces jigsaw `SinglePoolElement`) : variantes
+            // aléatoires `Horse`/`Sheep`/`Cat`, `Villager.assignProfessionWhenSpawned`.
+            if record.finalize_spawn {
+                finalize_structure_mob(&raw, &mut mob, &mut rng);
+            }
             if let Some(health) = raw.get("Health").and_then(tag_f32_value) {
                 mob.health = health.min(mob.max_health()).max(0.0);
             }
@@ -3266,7 +3478,12 @@ impl App {
             // Xp, offres, potins) ; la profession `minecraft:none` retombe sur
             // `farmer` (limitation `Profession` moteur, documentée).
             if kind == MobKind::Villager {
-                let state = villager::state_from_java(&raw, position, &mut rng);
+                let mut state = villager::state_from_java(&raw, position, &mut rng);
+                if record.finalize_spawn {
+                    // `Villager.finalizeSpawn(..., STRUCTURE, ...)` :
+                    // `assignProfessionWhenSpawned = true`.
+                    state.assign_profession_when_spawned = true;
+                }
                 mob.villager = Some(state);
             }
             if !java_world {
@@ -10140,6 +10357,7 @@ mod tests {
                 ("Age".to_string(), GenTag::Int(-100)),
                 ("Health".to_string(), GenTag::Float(20.0)),
             ]),
+            finalize_spawn: false,
         };
         let cart = crate::world::gen::structure::StructureEntitySpawn {
             pos: (1120.5, 65.5, 1130.5),
@@ -10157,6 +10375,7 @@ mod tests {
                 ),
                 ("LootTableSeed".to_string(), GenTag::Long(0x1234_5678)),
             ]),
+            finalize_spawn: false,
         };
         let mut chunk = crate::world::chunk::Chunk::new(key.0, key.1);
         chunk.structure_template_entity_spawns.push(villager.clone());
@@ -10216,6 +10435,132 @@ mod tests {
         );
         assert_eq!(app.mobs.len(), 1);
         assert_eq!(app.worlds.minecarts.len(), 1);
+    }
+
+    /// Écran / structure block SAVE : `collect_structure_entity_captures`
+    /// expose les entités vivantes (mobs/items/cadres) en NBT `Entity.save`.
+    /// Templates jigsaw : `finalize_spawn` rejoue `Horse`/`Sheep`/`Cat` et
+    /// `Villager.assignProfessionWhenSpawned` ; sans le drapeau, le NBT est
+    /// appliqué tel quel.
+    #[test]
+    fn structures_finalize_spawn_variantes_et_capture_entites() {
+        use crate::entity::registry::MobKind;
+        use crate::world::gen::nbt::Tag as GenTag;
+        use crate::world::gen::structure::StructureEntitySpawn;
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut app = App::new();
+        app.audio = None;
+        app.mobs.clear();
+        app.worlds.decorations.clear();
+        app.items.clear();
+        let key = (90, 90);
+        let entity_nbt = |id: &str| {
+            GenTag::Compound(vec![(
+                "id".to_string(),
+                GenTag::String(format!("minecraft:{id}")),
+            )])
+        };
+        let spawn_of = |i: i32, id: &str, nbt: GenTag, finalize: bool| StructureEntitySpawn {
+            pos: (1440.5 + i as f64, 70.0, 1440.5),
+            yaw: 0.0,
+            pitch: 0.0,
+            id: id.to_string(),
+            nbt,
+            finalize_spawn: finalize,
+        };
+        let villager_nbt = GenTag::Compound(vec![
+            (
+                "id".to_string(),
+                GenTag::String("minecraft:villager".to_string()),
+            ),
+            (
+                "VillagerData".to_string(),
+                GenTag::Compound(vec![
+                    (
+                        "type".to_string(),
+                        GenTag::String("minecraft:plains".to_string()),
+                    ),
+                    (
+                        "profession".to_string(),
+                        GenTag::String("minecraft:none".to_string()),
+                    ),
+                    ("level".to_string(), GenTag::Int(1)),
+                ]),
+            ),
+        ]);
+        let mut chunk = crate::world::chunk::Chunk::new(key.0, key.1);
+        chunk
+            .structure_template_entity_spawns
+            .push(spawn_of(0, "horse", entity_nbt("horse"), true));
+        chunk
+            .structure_template_entity_spawns
+            .push(spawn_of(1, "sheep", entity_nbt("sheep"), true));
+        chunk
+            .structure_template_entity_spawns
+            .push(spawn_of(2, "cat", entity_nbt("cat"), true));
+        chunk
+            .structure_template_entity_spawns
+            .push(spawn_of(3, "villager", villager_nbt, true));
+        chunk
+            .structure_template_entity_spawns
+            .push(spawn_of(4, "sheep", entity_nbt("sheep"), false));
+        {
+            let mut world = app.world.lock().unwrap();
+            world.chunks.insert(key, std::sync::Arc::new(std::sync::Mutex::new(chunk)));
+            world.collect_structure_spawns(key);
+        }
+        let created = app.spawn_pending_structure_entities();
+        assert_eq!(created, 5, "4 entités finalisées + 1 contrôle");
+        let horse = app.mobs.iter().find(|m| m.kind == MobKind::Horse).unwrap();
+        assert!(horse.variants.horse_color.is_some(), "Horse Variant tiré");
+        assert!(
+            horse.variants.horse_marking.is_some(),
+            "Horse Markings tiré"
+        );
+        let sheep: Vec<_> = app
+            .mobs
+            .iter()
+            .filter(|m| m.kind == MobKind::Sheep)
+            .collect();
+        assert_eq!(sheep.len(), 2);
+        assert!(
+            sheep
+                .iter()
+                .any(|m| (m.position.x - 1441.5).abs() < 1e-4
+                    && m.variants.sheep_color.is_some()),
+            "Sheep finalisé : couleur tirée"
+        );
+        assert!(
+            sheep
+                .iter()
+                .any(|m| (m.position.x - 1444.5).abs() < 1e-4
+                    && m.variants.sheep_color.is_none()),
+            "Sheep sans finalize : NBT tel quel"
+        );
+        let cat = app.mobs.iter().find(|m| m.kind == MobKind::Cat).unwrap();
+        assert!(cat.variants.cat.is_some(), "Cat robe tirée");
+        let villager = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::Villager)
+            .unwrap();
+        assert!(
+            villager
+                .villager
+                .as_ref()
+                .expect("état villageois")
+                .assign_profession_when_spawned,
+            "Villager.finalizeSpawn(STRUCTURE)"
+        );
+
+        // Capture `fillFromWorld` : les entités vivantes sont converties en
+        // NBT `Entity.save` (id/minecraft:* présents).
+        let captures = app.collect_structure_entity_captures();
+        assert!(captures.len() >= 5);
+        assert!(captures
+            .iter()
+            .any(|c| c.nbt.string("id") == Some("minecraft:horse")));
+        assert!(captures.iter().all(|c| c.nbt.get("UUID").is_some()));
     }
 
     fn hold_item_for_test(app: &mut App, name: &str, count: u8) -> u16 {

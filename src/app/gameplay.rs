@@ -7100,6 +7100,14 @@ impl App {
                 self.open_structure_editor(hit.block_pos);
                 return;
             }
+            // Bloc jigsaw : `JigsawBlock.use` → `openJigsawBlock` (game master
+            // = créatif/op) → `JigsawBlockEditScreen`.
+            if crate::world::block_entity::jigsaw::is_jigsaw_block(target_id)
+                && self.game_mode.is_creative_like()
+                && self.open_jigsaw_editor(hit.block_pos)
+            {
+                return;
+            }
             // Fourneau, fumoir, haut-fourneau : ouvrent leur fenêtre de
             // cuisson (clic droit) et comptent la statistique Vanilla propre
             // (`INTERACT_WITH_FURNACE` / `_BLAST_FURNACE` / `_SMOKER`).
@@ -12833,6 +12841,14 @@ impl App {
         if name == "lectern" {
             return self.use_lectern(world, (bx, by, bz), state);
         }
+        // `JigsawBlock.use` : écran d'édition si le joueur peut éditer les
+        // blocs de game master (créatif/op), sinon PASS. Le monde est déjà
+        // verrouillé par l'appelant (`&mut World`) : variante sans re-lock.
+        if crate::world::block_entity::jigsaw::is_jigsaw_block(id)
+            && self.game_mode.is_creative_like()
+        {
+            return self.open_jigsaw_editor_with_world(world, (bx, by, bz));
+        }
 
         let held_stack = self.inventory.selected_stack();
         let fire_starter = fire_starter_for_stack(&held_stack);
@@ -17412,6 +17428,47 @@ mod tests {
         app.drop_contents((2, 101, 2), jigsaw);
         assert_eq!(app.items.len(), before);
         assert!(!crate::world::block_entity::is_registered((2, 101, 2)));
+        crate::world::block_entity::clear_registry();
+    }
+
+    /// Bloc jigsaw : clic droit (`JigsawBlock.use`) en créatif ouvre
+    /// `JigsawBlockEditScreen` (sans deadlock : `use_block` reçoit `&mut
+    /// World`), en survie retourne PASS.
+    #[test]
+    fn clic_droit_jigsaw_ouvre_editeur_en_creatif() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::clear_registry();
+        let jigsaw = crate::minecraft_data::id_by_name("jigsaw").unwrap();
+        let mut app = App::new();
+        app.audio = None;
+        let pos = (3, 100, 3);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(pos.0, pos.1, pos.2, jigsaw);
+        }
+        crate::world::block_entity::store(
+            pos,
+            crate::world::block_entity::BlockEntity::Jigsaw(
+                crate::world::block_entity::JigsawState::default(),
+            ),
+        );
+        let hit = hit_at(pos, Face::North, Point3::new(3.5, 100.5, 3.0));
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        assert!(!call_use_block(&mut app, &hit));
+        assert!(!crate::ui::screens::jigsaw::editor_open());
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        assert!(call_use_block(&mut app, &hit));
+        assert!(crate::ui::screens::jigsaw::editor_open());
+        assert_eq!(
+            crate::ui::screens::jigsaw::with_editor(|e| e.pos)
+                .expect("éditeur ouvert"),
+            pos
+        );
+        // Fermeture : Cancel (aucune écriture).
+        app.close_container();
+        assert!(!crate::ui::screens::jigsaw::editor_open());
         crate::world::block_entity::clear_registry();
     }
 

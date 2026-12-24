@@ -25,17 +25,25 @@
 // `set_target`, `set_pool`, `set_final_state`, `set_joint`) et
 // [`is_valid_resource_location`] (`ResourceLocation.isValidResourceLocation`).
 //
+// Runtime (`JigsawBlock.use` / `JigsawBlockEntity.generate`) :
+//   · clic droit sur un bloc jigsaw en créatif (`canUseGameMasterBlocks`) →
+//     `App::open_jigsaw_editor_with_world` / `open_jigsaw_editor` ouvre
+//     l'écran (`app/gameplay.rs`, `app/containers.rs`) ;
+//   · bouton Generate : l'action `JigsawAction::Generate(levels, keepJigsaws)`
+//     est consommée par `App::generate_jigsaw_from_block` →
+//     `world/gen/structure/runtime.rs::generate_jigsaw_in_world`
+//     (`JigsawPlacement.generateJigsaw` : `max_depth = levels`,
+//     `start_jigsaw_name = target`, `start_pool = pool`,
+//     `project_start_to_heightmap = None`, `max_distance_from_center = 128`,
+//     `keepJigsaws`, blocs/block entities/entités posés dans le monde vivant).
+//
 // Écarts documentés :
-//   · `JigsawBlockEntity.generate` (bouton Generate : `JigsawPlacement.
-//     generateJigsaw`) n'est pas exécuté : le worldgen jigsaw du moteur vit
-//     dans `world/gen/structure/{jigsaw,structures}` (hors périmètre runtime
-//     de cet écran) ; le bouton renvoie `Generate { levels, keep_jigsaws }`
-//     et l'écran se ferme comme `onDone` + `sendGenerate` ;
-//   · l'ouverture de l'écran par clic droit (`JigsawBlock.use`) n'est pas
-//     câblée depuis `app/gameplay.rs` (hors périmètre) ;
 //   · le repli de `joint` sur un NBT invalide utilise toujours `rollable`
 //     (Vanilla choisit `aligned` si l'axe de la face avant est horizontal,
-//     ce qui exige l'état de bloc absent de `load(CompoundTag)` côté BE).
+//     ce qui exige l'état de bloc absent de `load(CompoundTag)` côté BE) ;
+//   · `FeaturePoolElement` (décor `place_feature`) n'est pas posé en
+//     génération manuelle (vue vivante sans `WorldGenRegion`), cf.
+//     `world/gen/structure/runtime.rs`.
 
 use mc_anvil::nbt::Tag;
 

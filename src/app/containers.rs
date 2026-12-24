@@ -1261,9 +1261,12 @@ impl App {
                     return;
                 };
                 let root = crate::saves::world_path(&world_dir);
+                // `fillFromWorld(..., includeEntities)` : capture aussi les
+                // entités vivantes de l'app (joueurs exclus).
+                let entities = self.collect_structure_entity_captures();
                 let result = self.world.lock().ok().and_then(|world| {
                     state
-                        .save_structure_at(&world, &root, pos)
+                        .save_structure_at_with_entities(&world, &root, pos, &entities)
                         .ok()
                 });
                 match result {
@@ -1302,6 +1305,9 @@ impl App {
                             done.mode = editor.state.mode;
                             self.finish_structure_editor(pos, done);
                         }
+                        // Entités du template (`placeEntities`) : instanciées
+                        // immédiatement (comme le tick suivant).
+                        self.spawn_pending_structure_entities();
                     }
                     Some(Err(error)) => ui::set_message(error),
                     None => ui::set_message("Monde indisponible"),
@@ -1460,13 +1466,41 @@ impl App {
             .world
             .lock()
             .ok()
-            .map(|world| {
-                let state = world.get_state_world(pos.0, pos.1, pos.2);
-                crate::world::block_entity::jigsaw::orientation_front_vertical(
-                    crate::world::block::property(state, "orientation").unwrap_or("north_up"),
-                )
-            })
+            .map(|world| Self::jigsaw_front_vertical(&world, pos))
             .unwrap_or(false);
+        self.show_jigsaw_editor(pos, state, front_vertical);
+        true
+    }
+
+    /// Variante de [`Self::open_jigsaw_editor`] avec le monde **déjà
+    /// verrouillé** (appelée par `use_block(&mut World)` : rappeler
+    /// `self.world.lock()` y provoquerait un deadlock).
+    pub fn open_jigsaw_editor_with_world(
+        &mut self,
+        world: &crate::world::world::World,
+        pos: Pos,
+    ) -> bool {
+        let Some(BlockEntity::Jigsaw(state)) = block_entity::get(pos) else {
+            return false;
+        };
+        let front_vertical = Self::jigsaw_front_vertical(world, pos);
+        self.show_jigsaw_editor(pos, state, front_vertical);
+        true
+    }
+
+    fn jigsaw_front_vertical(world: &crate::world::world::World, pos: Pos) -> bool {
+        let state = world.get_state_world(pos.0, pos.1, pos.2);
+        crate::world::block_entity::jigsaw::orientation_front_vertical(
+            crate::world::block::property(state, "orientation").unwrap_or("north_up"),
+        )
+    }
+
+    fn show_jigsaw_editor(
+        &mut self,
+        pos: Pos,
+        state: crate::world::block_entity::JigsawState,
+        front_vertical: bool,
+    ) {
         if self.container.is_some() {
             self.close_container();
         }
@@ -1477,7 +1511,6 @@ impl App {
         self.inventory.open = true;
         self.game_state = GameState::Furnace;
         self.release_mouse();
-        true
     }
 
     /// Action de l'écran jigsaw (`Done` = `ServerboundSetJigsawBlockPacket` ;
@@ -1498,12 +1531,15 @@ impl App {
                 let Some(editor) = ui::close_editor() else {
                     return;
                 };
-                block_entity::store(editor.pos, BlockEntity::Jigsaw(editor.edit_state()));
-                if let Some(_gen) = generate {
-                    // `JigsawBlockEntity.generate` (`JigsawPlacement.
-                    // generateJigsaw`) : worldgen hors périmètre runtime ;
-                    // les paramètres (`levels`, `keepJigsaws`) sont portés par
-                    // `JigsawGenerate`.
+                let edited = editor.edit_state();
+                let pos = editor.pos;
+                block_entity::store(pos, BlockEntity::Jigsaw(edited.clone()));
+                if let Some(generate) = generate {
+                    // `JigsawBlockEntity.generate` → `JigsawPlacement.
+                    // generateJigsaw` : pièces posées dans le monde vivant
+                    // (profondeur `levels`, `keepJigsaws`), entités des
+                    // templates drainées par l'app.
+                    self.generate_jigsaw_from_block(pos, &edited, generate);
                 }
                 self.close_container();
             }
@@ -1523,6 +1559,72 @@ impl App {
         crate::ui::screens::jigsaw::cycle_field(backward);
     }
 
+    /// `JigsawBlockEntity.generate(ServerLevel, levels, keepJigsaws)` :
+    /// `pos` = bloc jigsaw, `front_pos` = `pos.relative(ORIENTATION.front())`
+    /// (en coordonnées Vanilla pour le moteur, `y` local → `y` monde via
+    /// `Dimension::to_vanilla_y`), puis `JigsawPlacement.generateJigsaw`
+    /// (`max_distance_from_center = 128`, `max_depth = levels`,
+    /// `start_jigsaw_name = target`, `start_pool = pool`). Les entités de
+    /// templates mises en attente sont instanciées immédiatement.
+    pub fn generate_jigsaw_from_block(
+        &mut self,
+        pos: Pos,
+        state: &crate::world::block_entity::JigsawState,
+        generate: crate::ui::screens::jigsaw::JigsawGenerate,
+    ) -> bool {
+        let (seed, dimension, front_vanilla) = {
+            let Ok(world) = self.world.lock() else {
+                return false;
+            };
+            let block_state = world.get_state_world(pos.0, pos.1, pos.2);
+            let front = crate::world::block::property(block_state, "orientation")
+                .and_then(
+                    crate::world::gen::structure::piece::FrontAndTop::parse,
+                )
+                .map(|orientation| orientation.front)
+                .unwrap_or(crate::world::gen::block_predicate::Dir::North);
+            let step = front.step();
+            let vanilla = (
+                pos.0,
+                world.dimension.to_vanilla_y(pos.1),
+                pos.2,
+            );
+            let front_vanilla = (
+                vanilla.0 + step.0,
+                vanilla.1 + step.1,
+                vanilla.2 + step.2,
+            );
+            (world.generator.seed(), world.dimension, front_vanilla)
+        };
+        let Some(gen_rc) = crate::world::gen::world_gen_rc_dim(seed, dimension) else {
+            return false;
+        };
+        // Aléa de génération manuelle : dérivé de la graine du monde et de la
+        // position du bloc (Vanilla utilise le RNG du niveau).
+        let rng_seed =
+            (crate::world::gen::rng::mth_get_seed(pos.0, pos.1, pos.2) as i64) ^ seed;
+        let mut rng = crate::world::gen::rng::Rng::legacy_seed(rng_seed);
+        let placed = {
+            let Ok(mut world) = self.world.lock() else {
+                return false;
+            };
+            crate::world::gen::structure::runtime::generate_jigsaw_in_world(
+                &mut world,
+                &gen_rc,
+                front_vanilla,
+                &state.pool,
+                &state.target,
+                generate.levels,
+                generate.keep_jigsaws,
+                &mut rng,
+            )
+        };
+        if placed {
+            self.spawn_pending_structure_entities();
+        }
+        placed
+    }
+
     /// Actions redstone des blocs de structure (`StructureBlock.trigger`) en
     /// attente : SAVE/LOAD/CORNER sont exécutés ici avec le répertoire du
     /// monde. Appelé à 20 Hz par le tick de jeu (le noyau redstone est pur et
@@ -1533,12 +1635,17 @@ impl App {
             return;
         };
         let root = crate::saves::world_path(&world_dir);
+        // SAVE redstone (`saveStructure(false)`) capture aussi les entités.
+        let entities = self.collect_structure_entity_captures();
         if let Ok(mut world) = self.world.lock() {
-            crate::world::block_entity::structure::process_pending_redstone_triggers(
+            crate::world::block_entity::structure::process_pending_redstone_triggers_with_entities(
                 &mut world,
                 &root,
+                &entities,
             );
         }
+        // LOAD redstone peut avoir posé des entités de templates.
+        self.spawn_pending_structure_entities();
     }
 
     /// Clic dans l'écran de saisie du panneau : sélectionne la ligne cliquée
@@ -10483,6 +10590,111 @@ mod tests {
             }
             other => panic!("jigsaw attendu, obtenu {other:?}"),
         }
+        crate::world::block_entity::clear_registry();
+    }
+
+    /// Bloc jigsaw runtime : clic droit (`use_block`) ouvre l'éditeur en
+    /// créatif (PASS en survie) et le bouton Generate (`JigsawAction::
+    /// Generate`) exécute `JigsawPlacement.generateJigsaw` dans le monde
+    /// vivant (blocs posés, `keepJigsaws` respecté, entités drainées).
+    #[test]
+    fn jigsaw_runtime_clic_droit_et_generate() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        crate::world::block_entity::clear_registry();
+        use std::sync::{Arc, Mutex};
+        let pos = (0, 100, 0);
+        let jigsaw = crate::minecraft_data::id_by_name("jigsaw").unwrap();
+        let cobble = crate::minecraft_data::id_by_name("cobblestone").unwrap();
+        {
+            let mut world = app.world.lock().unwrap();
+            for cx in -2..=2 {
+                for cz in -2..=2 {
+                    world.chunks.insert(
+                        (cx, cz),
+                        Arc::new(Mutex::new(crate::world::chunk::Chunk::new(cx, cz))),
+                    );
+                }
+            }
+            let state = crate::world::block::state_with(
+                jigsaw,
+                &[("orientation", "north_up")],
+            )
+            .unwrap_or_else(|| crate::world::block::default_state(jigsaw));
+            world.set_state_world_no_update(pos.0, pos.1, pos.2, state);
+        }
+        let mut jstate = crate::world::block_entity::JigsawState::default();
+        jstate.pool = "minecraft:village/plains/town_centers".into();
+        jstate.target = "minecraft:street".into();
+        jstate.name = "minecraft:street".into();
+        crate::world::block_entity::store(
+            pos,
+            crate::world::block_entity::BlockEntity::Jigsaw(jstate),
+        );
+        let hit = crate::world::raycast::RaycastResult {
+            block_pos: pos,
+            face: crate::world::chunk::Face::North,
+            hit_pos: cgmath::Point3::new(0.5, 100.5, 0.0),
+            distance: 1.0,
+            state: 0,
+        };
+        // Survie : `JigsawBlock.use` → PASS (pas d'écran).
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        {
+            let arc = app.world.clone();
+            let mut w = arc.lock().unwrap();
+            assert!(!app.use_block(&mut w, &hit));
+        }
+        assert!(!crate::ui::screens::jigsaw::editor_open());
+        // Créatif : ouvre `JigsawBlockEditScreen` sans deadlock (monde déjà
+        // verrouillé par `use_block`).
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        {
+            let arc = app.world.clone();
+            let mut w = arc.lock().unwrap();
+            assert!(app.use_block(&mut w, &hit));
+        }
+        assert!(crate::ui::screens::jigsaw::editor_open());
+        assert_eq!(app.game_state, GameState::Furnace);
+        assert!(app.container.is_some());
+        // Generate : pose le town center (levels 0) avec jigsaws conservés.
+        app.handle_jigsaw_action(crate::ui::screens::jigsaw::JigsawAction::Generate(
+            crate::ui::screens::jigsaw::JigsawGenerate {
+                levels: 0,
+                keep_jigsaws: true,
+            },
+        ));
+        assert!(!crate::ui::screens::jigsaw::editor_open());
+        assert!(app.container.is_none());
+        let mut cobble_count = 0;
+        let mut jigsaw_count = 0;
+        {
+            let world = app.world.lock().unwrap();
+            for arc in world.chunks.values() {
+                let chunk = arc.lock().unwrap();
+                for x in 0..16 {
+                    for z in 0..16 {
+                        for y in 0..crate::world::chunk::CHUNK_SIZE_Y {
+                            let id = crate::world::block::block_of_state(
+                                chunk.get_state(x, y, z),
+                            );
+                            if id == cobble {
+                                cobble_count += 1;
+                            } else if id == jigsaw {
+                                jigsaw_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cobble_count > 0, "blocs du template posés ({cobble_count})");
+        assert!(jigsaw_count > 0, "keepJigsaws=true conserve les jigsaw");
+        // Le bloc jigsaw édité reste en place avec son état.
+        assert!(matches!(
+            crate::world::block_entity::get(pos),
+            Some(crate::world::block_entity::BlockEntity::Jigsaw(_))
+        ));
         crate::world::block_entity::clear_registry();
     }
 

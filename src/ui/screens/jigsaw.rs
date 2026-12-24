@@ -35,16 +35,20 @@
 //     (niveaux + `keepJigsaws`), l'écran se ferme ; Entrée/Entrée pavé sur
 //     `Done` actif → `onDone` ; Échap → `onCancel` (ferme sans appliquer).
 //
+// Runtime :
+//   · le bouton Generate renvoie `JigsawAction::Generate(JigsawGenerate)`
+//     (après `onDone` : les champs sont appliqués au block entity) ;
+//     `app/containers.rs` consomme l'action et exécute
+//     `JigsawBlockEntity.generate` → `JigsawPlacement.generateJigsaw`
+//     (`world/gen/structure/runtime.rs::generate_jigsaw_in_world`) ;
+//   · l'ouverture par clic droit (`JigsawBlock.use`, créatif/op) est câblée
+//     dans `app/gameplay.rs` et `app/containers.rs`.
+//
 // Écarts documentés :
-//   · `JigsawBlockEntity.generate` / `JigsawPlacement.generateJigsaw` n'est
-//     pas exécuté (worldgen jigsaw hors périmètre runtime) : le bouton renvoie
-//     `JigsawAction::Generate(JigsawGenerate)` et l'écran se ferme ;
 //   · le curseur ne gère que le clic (position → valeur) sans glissement
 //     continu ;
 //   · `Tab`/`Shift+Tab` ne parcourt que les quatre champs texte (Vanilla
-//     inclut boutons et curseur dans l'ordre de tabulation) ;
-//   · l'ouverture par clic droit (`JigsawBlock.use`) est à câbler dans
-//     `app/gameplay.rs` (hors périmètre) ; `App::open_jigsaw_editor` existe.
+//     inclut boutons et curseur dans l'ordre de tabulation).
 
 use std::cell::RefCell;
 

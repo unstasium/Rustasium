@@ -38,11 +38,16 @@
 //!   rotation `Entity.rotate`/`mirror`, `Pos`/`Rotation` réécrits, `UUID`
 //!   retiré, filtre `boundingBox`, remise au `StructureWorld` via
 //!   `spawn_template_entity` → chunks → `App::spawn_pending_structure_entities`).
-//!   Écart documenté : `finalizeSpawn` (`Mob.finalizeSpawn`, variantes
-//!   aléatoires `Horse`/`Sheep`/`Cat`, `Villager.assignProfessionWhenSpawned`)
-//!   n'est pas rejoué — le NBT du template est appliqué tel quel ; la
+//!   `SinglePoolElement.getSettings` pose `finalize_entities = true`
+//!   (`StructureEntitySpawn.finalize_spawn`) : l'app rejoue un `finalizeSpawn`
+//!   partiel (variantes aléatoires `Horse`/`Sheep`/`Cat`,
+//!   `Villager.assignProfessionWhenSpawned`, cf. `app/mobs.rs`) ; la
 //!   profession `minecraft:none` des villageois retombe sur `farmer`
 //!   (limitation `Profession` moteur, cf. `entity/villager.rs`).
+//! - génération manuelle (`JigsawBlockEntity.generate` via le bouton
+//!   Generate) : [`add_pieces_at`] + [`place_jigsaw_pieces`] acceptent une
+//!   position de départ explicite et `keep_jigsaws` ; la vue monde vivant vit
+//!   dans `runtime.rs` (`generate_jigsaw_in_world`).
 //!
 //! L'aléa suit Vanilla pas à pas (même ordre de consommation) : rotation du
 //! start, tirage pondéré du pool, mélanges, BFS — pour un même
@@ -823,7 +828,8 @@ impl JigsawPiece {
         );
     }
 
-    /// `PoolElementStructurePiece.postProcess` : pose l'élément (templates).
+    /// `PoolElementStructurePiece.postProcess` : pose l'élément (templates),
+    /// `keepJigsaws = false` (worldgen).
     pub fn post_process(
         &mut self,
         world: &mut dyn StructureWorld,
@@ -831,6 +837,20 @@ impl JigsawPiece {
         writable: &mut BoundingBox,
         original_pos: (i32, i32, i32),
         _seed: i64,
+    ) {
+        self.place_runtime(world, rng, writable, original_pos, false);
+    }
+
+    /// `PoolElementStructurePiece.place(..., keepJigsaws)` : `keep_jigsaws`
+    /// vrai conserve les blocs `jigsaw` du template (bouton Generate de
+    /// `JigsawBlockEditScreen`).
+    pub fn place_runtime(
+        &mut self,
+        world: &mut dyn StructureWorld,
+        rng: &mut Rng,
+        writable: &mut BoundingBox,
+        original_pos: (i32, i32, i32),
+        keep_jigsaws: bool,
     ) {
         let element = self.element.clone();
         let mut box_ = *writable;
@@ -842,11 +862,13 @@ impl JigsawPiece {
             original_pos,
             &mut box_,
             rng,
+            keep_jigsaws,
         );
     }
 }
 
 /// `StructurePoolElement.place` récursif (list) + `SinglePoolElement.place`.
+#[allow(clippy::too_many_arguments)]
 fn place_element(
     element: &PoolElementDef,
     world: &mut dyn StructureWorld,
@@ -855,6 +877,7 @@ fn place_element(
     original_pos: (i32, i32, i32),
     writable: &mut BoundingBox,
     rng: &mut Rng,
+    keep_jigsaws: bool,
 ) {
     match &element.kind {
         PoolElementKind::Empty => {}
@@ -867,27 +890,35 @@ fn place_element(
                 return;
             };
             // `SinglePoolElement.getSettings` : BlockIgnore, puis
-            // `JigsawReplacement`, puis les processeurs de l'élément, puis
-            // ceux de la projection ; `LegacySinglePoolElement` retire
-            // `STRUCTURE_BLOCK` et ajoute `STRUCTURE_AND_AIR` en fin de chaîne.
+            // `JigsawReplacement` si `!keepJigsaws`, puis les processeurs de
+            // l'élément, puis ceux de la projection ; `LegacySinglePoolElement`
+            // retire `STRUCTURE_BLOCK` et ajoute `STRUCTURE_AND_AIR` en fin de
+            // chaîne.
             let mut chain: Vec<Processor> = Vec::new();
             if *legacy {
-                chain.push(Processor::JigsawReplacement);
+                if !keep_jigsaws {
+                    chain.push(Processor::JigsawReplacement);
+                }
                 chain.extend(processors.iter().cloned());
                 push_projection_processors(&mut chain, element.projection);
                 chain.push(block_ignore_structure_and_air());
             } else {
                 chain.push(block_ignore_structure_block());
-                chain.push(Processor::JigsawReplacement);
+                if !keep_jigsaws {
+                    chain.push(Processor::JigsawReplacement);
+                }
                 chain.extend(processors.iter().cloned());
                 push_projection_processors(&mut chain, element.projection);
             }
             // `SinglePoolElement.getSettings` : `setKnownShape(true)` (pas de
             // `updateShapeAtEdge`/`updateFromNeighbourShapes` sur les templates
-            // jigsaw, comme Vanilla).
+            // jigsaw, comme Vanilla), `setIgnoreEntities(false)`,
+            // `setFinalizeEntities(true)` et `keepJigsaws`.
             let mut settings = StructurePlaceSettings::default()
                 .set_rotation(rotation)
-                .set_known_shape(true);
+                .set_known_shape(true)
+                .set_finalize_entities(true)
+                .set_keep_jigsaws(keep_jigsaws);
             settings.processors = chain;
             settings.bounding_box = Some(*writable);
             let mut piece = TemplatePiece {
@@ -911,7 +942,16 @@ fn place_element(
         }
         PoolElementKind::List(elements) => {
             for sub in elements {
-                place_element(sub, world, pos, rotation, original_pos, writable, rng);
+                place_element(
+                    sub,
+                    world,
+                    pos,
+                    rotation,
+                    original_pos,
+                    writable,
+                    rng,
+                    keep_jigsaws,
+                );
             }
         }
         // `FeaturePoolElement.place` : `feature.value().place(level, generator,
@@ -1088,19 +1128,47 @@ pub fn find_stub(
         .start_height_provider()
         .sample(&mut ctx.random, &world_ctx);
     let start_pos = (min_block_x, start_y, min_block_z);
-    let pools = &gen.structures.pools;
-    let rng = &mut ctx.random;
+    find_stub_at(
+        gen,
+        &mut ctx.random,
+        &config.start_pool,
+        config.start_jigsaw_name.as_deref(),
+        config.max_depth,
+        start_pos,
+        config.use_expansion_hack,
+        config.project_start_to_heightmap,
+        config.max_distance_from_center,
+    )
+}
 
+/// Variante de [`find_stub`] avec position de départ explicite (sans tirage
+/// `start_height`) : utilisée par `JigsawPlacement.generateJigsaw` (bouton
+/// Generate, `pos` = bloc devant le jigsaw, `project_start_to_heightmap =
+/// None`, `max_distance_from_center = 128`).
+#[allow(clippy::too_many_arguments)]
+pub fn find_stub_at(
+    gen: &OverworldGenerator,
+    rng: &mut Rng,
+    start_pool: &str,
+    start_jigsaw_name: Option<&str>,
+    max_depth: i32,
+    start_pos: (i32, i32, i32),
+    use_expansion_hack: bool,
+    project_start_to_heightmap: Option<HeightmapKind>,
+    max_distance_from_center: i32,
+) -> Option<((i32, i32, i32), JigsawStart)> {
+    let pools = &gen.structures.pools;
     // `Rotation.getRandom(context.random)`.
     let rotation = Rotation::random(rng);
-    let start_pool = pools.get(&config.start_pool)?;
+    let start_pool_short = short_name(start_pool);
+    let start_pool = pools.get(&start_pool_short)?;
     // `StructureTemplatePool.getRandomTemplate`.
     let element = start_pool.random_template(rng)?;
     if matches!(element.kind, PoolElementKind::Empty) {
         return None;
     }
     // `start_jigsaw_name` : bloc jigsaw nommé du template de départ.
-    let blockpos = match &config.start_jigsaw_name {
+    let blockpos = match start_jigsaw_name {
         Some(name) => get_random_named_jigsaw(gen, rng, &element, name, start_pos, rotation)?,
         None => start_pos,
     };
@@ -1120,7 +1188,7 @@ pub fn find_stub(
     let i = (bbox.max_x + bbox.min_x) / 2;
     let j = (bbox.max_z + bbox.min_z) / 2;
     // `project_start_to_heightmap` : `getFirstFreeHeight` (hauteur **bruit**).
-    let k = match config.project_start_to_heightmap {
+    let k = match project_start_to_heightmap {
         Some(kind) => start_pos.1 + gen.base_height_of(i, j, kind),
         None => blockpos1.1,
     };
@@ -1128,10 +1196,10 @@ pub fn find_stub(
     piece.move_(0, k - l, 0);
     let i1 = k + vec3i.1;
 
-    let free = if config.max_depth > 0 {
+    let free = if max_depth > 0 {
         // `VoxelShape` de travail : grande boîte ± `max_distance_from_center`
         // **moins** la pièce de départ.
-        let d = config.max_distance_from_center;
+        let d = max_distance_from_center;
         let big = BoxD {
             min_x: (i - d) as f64,
             min_y: (i1 - d) as f64,
@@ -1153,8 +1221,25 @@ pub fn find_stub(
 /// `JigsawPlacement.addPieces` (BFS des enfants) — appelé après le filtre de
 /// biome du stub.
 pub fn build_pieces(ctx: &mut GenContext, config: &JigsawConfig, start: JigsawStart) -> Vec<Piece> {
-    let gen = ctx.gen;
-    let rng = &mut ctx.random;
+    build_pieces_at(
+        ctx.gen,
+        &mut ctx.random,
+        config.max_depth,
+        config.use_expansion_hack,
+        start,
+    )
+}
+
+/// Variante de [`build_pieces`] avec `max_depth`/`use_expansion_hack`
+/// explicites (génération manuelle `generateJigsaw` : `useExpansionHack =
+/// false`).
+pub fn build_pieces_at(
+    gen: &OverworldGenerator,
+    rng: &mut Rng,
+    max_depth: i32,
+    use_expansion_hack: bool,
+    start: JigsawStart,
+) -> Vec<Piece> {
     let mut pieces: Vec<JigsawPiece> = vec![start.piece.clone()];
     if let Some(free) = start.free {
         // L'indice du parent dans `pieces` est conservé pour ajouter les
@@ -1167,7 +1252,8 @@ pub fn build_pieces(ctx: &mut GenContext, config: &JigsawConfig, start: JigsawSt
             try_placing_children(
                 gen,
                 rng,
-                config,
+                max_depth,
+                use_expansion_hack,
                 &piece,
                 free,
                 depth,
@@ -1190,6 +1276,72 @@ pub fn add_pieces(
     Some((stub, pieces))
 }
 
+/// `JigsawPlacement.addPieces` avec position de départ explicite
+/// (`JigsawPlacement.generateJigsaw` : `start_jigsaw_name = Some(target)`,
+/// `max_depth = levels`, `use_expansion_hack = false`,
+/// `project_start_to_heightmap = None`, `max_distance_from_center = 128`).
+pub fn add_pieces_at(
+    gen: &OverworldGenerator,
+    rng: &mut Rng,
+    start_pool: &str,
+    start_jigsaw_name: Option<&str>,
+    max_depth: i32,
+    start_pos: (i32, i32, i32),
+    use_expansion_hack: bool,
+    project_start_to_heightmap: Option<HeightmapKind>,
+    max_distance_from_center: i32,
+) -> Option<((i32, i32, i32), Vec<Piece>)> {
+    let (stub, start) = find_stub_at(
+        gen,
+        rng,
+        start_pool,
+        start_jigsaw_name,
+        max_depth,
+        start_pos,
+        use_expansion_hack,
+        project_start_to_heightmap,
+        max_distance_from_center,
+    )?;
+    let pieces = build_pieces_at(gen, rng, max_depth, use_expansion_hack, start);
+    Some((stub, pieces))
+}
+
+/// Pose chaque `Piece::Jigsaw` d'un start (ou d'un stub) sur un
+/// `StructureWorld` vivant : `PoolElementStructurePiece.place` avec
+/// `original_pos` et `keep_jigsaws` (`JigsawPlacement.generateJigsaw`).
+pub fn place_jigsaw_pieces(
+    pieces: &mut [Piece],
+    world: &mut dyn StructureWorld,
+    rng: &mut Rng,
+    original_pos: (i32, i32, i32),
+    keep_jigsaws: bool,
+) -> usize {
+    // `BoundingBox.infinite()`.
+    let writable = BoundingBox::new(
+        i32::MIN / 4,
+        i32::MIN / 4,
+        i32::MIN / 4,
+        i32::MAX / 4,
+        i32::MAX / 4,
+        i32::MAX / 4,
+    );
+    let mut placed = 0usize;
+    for piece in pieces.iter_mut() {
+        if let Piece::Jigsaw(jigsaw) = piece {
+            let mut box_ = writable;
+            jigsaw.place_runtime(
+                world,
+                rng,
+                &mut box_,
+                original_pos,
+                keep_jigsaws,
+            );
+            placed += 1;
+        }
+    }
+    placed
+}
+
 /// `JigsawPlacement.getRandomNamedJigsaw`.
 fn get_random_named_jigsaw(
     gen: &OverworldGenerator,
@@ -1200,9 +1352,10 @@ fn get_random_named_jigsaw(
     rotation: Rotation,
 ) -> Option<(i32, i32, i32)> {
     let list = element_shuffled_jigsaws(gen, element, pos, rotation, rng);
+    let wanted = name.strip_prefix("minecraft:").unwrap_or(name);
     for info in list {
         let short = info.name.strip_prefix("minecraft:").unwrap_or(&info.name);
-        if short == name {
+        if short == wanted {
             return Some(info.pos);
         }
     }
@@ -1214,7 +1367,8 @@ fn get_random_named_jigsaw(
 fn try_placing_children(
     gen: &OverworldGenerator,
     rng: &mut Rng,
-    config: &JigsawConfig,
+    max_depth: i32,
+    use_expansion_hack: bool,
     piece: &JigsawPiece,
     free: Rc<RefCell<FreeSpace>>,
     depth: i32,
@@ -1270,7 +1424,7 @@ fn try_placing_children(
         };
 
         let mut list: Vec<Rc<PoolElementDef>> = Vec::new();
-        if depth != config.max_depth {
+        if depth != max_depth {
             list.extend(pool.shuffled_templates(rng));
         }
         if let Some(fallback) = &fallback {
@@ -1289,7 +1443,7 @@ fn try_placing_children(
                 };
                 // `use_expansion_hack` : hauteur maximale des pools atteignables
                 // par les jigsaws internes à la boîte candidate.
-                let l = if config.use_expansion_hack && bbox1.y_span() <= 16 {
+                let l = if use_expansion_hack && bbox1.y_span() <= 16 {
                     let mut max = 0;
                     for info1 in &list1 {
                         let p = {
@@ -1410,7 +1564,7 @@ fn try_placing_children(
                     });
                     let child_index = out.len();
                     out.push(child.clone());
-                    if depth + 1 <= config.max_depth {
+                    if depth + 1 <= max_depth {
                         placing.push_back((child, mutableobject1.clone(), depth + 1, child_index));
                     }
                     continue 'jigsaws;

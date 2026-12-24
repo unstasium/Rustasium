@@ -588,10 +588,11 @@ impl TemplatePiece {
         // Blocs `jigsaw` → `final_state` (repli pour les pièces qui n'ont pas
         // `JigsawReplacementProcessor` dans leur chaîne ; le moteur jigsaw le
         // fait déjà via la chaîne de processeurs, le bloc est alors remplacé).
+        // `keepJigsaws` (bouton Generate) conserve les blocs `jigsaw`.
         let jigsaw = crate::minecraft_data::id_by_name("jigsaw").unwrap_or(0);
         let structure_void =
             crate::minecraft_data::id_by_name("structure_void").unwrap_or(u16::MAX);
-        if jigsaw != 0 {
+        if jigsaw != 0 && !settings.keep_jigsaws {
             for (x, y, z, _, nbt) in
                 self.template
                     .filter_blocks(self.template_position, &settings, jigsaw)

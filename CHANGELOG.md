@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Jigsaw runtime + templates fidèles
+- **Templates** : `StructureTemplate.fillFromWorld` capture les entités
+  (`StructureEntityCapture`, AABB, joueurs exclus, `include_entities`),
+  block entities toujours capturés ; le LOAD repose les entités du template
+  dans le monde vivant (`LiveStructureWorld` → `spawn_pending_structure_entities`).
+- **`finalizeSpawn`** : chevaux (variante/marques), moutons (couleur Vanilla),
+  chats (10 robes), villageois (`assignProfessionWhenSpawned`) rejoués pour les
+  entités de templates/jigsaw.
+- **Jigsaw** : clic droit ouvre l'éditeur en créatif/op ; bouton Generate
+  exécute `JigsawPlacement.generateJigsaw` sur le monde vivant
+  (`world/gen/structure/runtime.rs::generate_jigsaw_in_world`, profondeur
+  `levels`, `keepJigsaws`, max 128, pièces/block entities/entités posées,
+  tampon drainé par l'app) ; `keep_jigsaws` conserve les blocs jigsaw.
+
 ### Presets de monde `large_biomes` et `amplified`
 - `WorldPreset` (`Normal`, `Flat`, `LargeBiomes`, `Amplified`, `SingleBiomeSurface`)
   mappé sur `saves::WORLD_TYPES` et propagé au générateur : `large_biomes`

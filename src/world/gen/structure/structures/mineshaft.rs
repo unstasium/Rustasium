@@ -839,6 +839,7 @@ impl MineShaftCorridor {
                 pitch: 0.0,
                 id: "chest_minecart".to_string(),
                 nbt,
+                finalize_spawn: false,
             });
         }
     }

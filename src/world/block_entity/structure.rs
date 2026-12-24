@@ -41,7 +41,9 @@ use mc_anvil::nbt::Tag as AnvilTag;
 use super::{BlockEntity, Pos};
 use crate::inventory::ItemStack;
 use crate::world::gen::structure::piece::{transform_pos, Mirror, Rotation, StructureWorld};
-use crate::world::gen::structure::template::{Processor, StructurePlaceSettings, StructureTemplate};
+use crate::world::gen::structure::template::{
+    Processor, StructureEntityCapture, StructurePlaceSettings, StructureTemplate,
+};
 use crate::world::gen::nbt::Tag;
 
 /// `StructureBlockEntity.MAX_OFFSET_PER_AXIS`.
@@ -447,6 +449,17 @@ impl StructureState {
         world: &crate::world::world::World,
         block_pos: (i32, i32, i32),
     ) -> Result<StructureTemplate, String> {
+        self.build_template_with_entities(world, block_pos, &[])
+    }
+
+    /// Variante de [`Self::build_template`] avec les entités vivantes fournies
+    /// par l'app (`StructureTemplate.fillFromWorld` + `fillEntityList`).
+    fn build_template_with_entities(
+        &self,
+        world: &crate::world::world::World,
+        block_pos: (i32, i32, i32),
+        entities: &[StructureEntityCapture],
+    ) -> Result<StructureTemplate, String> {
         if self.mode != StructureMode::Save {
             return Err("le bloc n'est pas en mode SAVE".to_string());
         }
@@ -461,12 +474,13 @@ impl StructureState {
             block_pos.2 + self.pos.2,
         );
         let ignore = crate::minecraft_data::id_by_name("structure_void").unwrap_or(0);
-        let mut template = StructureTemplate::from_world(
+        let mut template = StructureTemplate::from_world_with_entities(
             world,
             start,
             self.size,
             !self.ignore_entities,
             ignore,
+            entities,
         );
         capture_double_chest_nbt(world, start, &mut template);
         Ok(template)
@@ -481,7 +495,19 @@ impl StructureState {
         world_dir: &Path,
         block_pos: (i32, i32, i32),
     ) -> Result<PathBuf, String> {
-        let template = self.build_template(world, block_pos)?;
+        self.save_structure_at_with_entities(world, world_dir, block_pos, &[])
+    }
+
+    /// Variante de [`Self::save_structure_at`] avec les entités vivantes
+    /// capturées par l'app (`fillFromWorld` + `fillEntityList`).
+    pub fn save_structure_at_with_entities(
+        &self,
+        world: &crate::world::world::World,
+        world_dir: &Path,
+        block_pos: (i32, i32, i32),
+        entities: &[StructureEntityCapture],
+    ) -> Result<PathBuf, String> {
+        let template = self.build_template_with_entities(world, block_pos, entities)?;
         let path = Self::save_path(world_dir, &self.name)?;
         // `getOrCreate` : le template rempli reste dans le dépôt mémoire même
         // si l'écriture disque échoue ensuite.
@@ -563,8 +589,37 @@ impl StructureState {
             self.seed
         };
         let mut rng = crate::world::gen::rng::Rng::legacy_seed(seed);
-        let mut view = LiveStructureWorld { world };
+        let mut view = LiveStructureWorld {
+            world,
+            spawns: Vec::new(),
+        };
         template.place_in_world(&mut view, target, target, &settings, &mut rng);
+        let spawns = std::mem::take(&mut view.spawns);
+        drop(view);
+        // Entités des templates (`placeEntities`) : déposées dans les chunks
+        // chargés (coordonnées déjà moteur locales) puis drainées par l'app
+        // (`App::spawn_pending_structure_entities`), comme au worldgen.
+        let mut chunks: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+        for mut spawn in spawns {
+            if spawn.pos.1 < 0.0
+                || spawn.pos.1 >= world.dimension.height() as f64
+            {
+                continue;
+            }
+            let cx = spawn.pos.0.floor() as i32 >> 4;
+            let cz = spawn.pos.2.floor() as i32 >> 4;
+            let Some(arc) = world.get_chunk(cx, cz) else {
+                continue;
+            };
+            let Ok(mut chunk) = arc.lock() else {
+                continue;
+            };
+            chunk.structure_template_entity_spawns.push(spawn);
+            chunks.insert((cx, cz));
+        }
+        for key in chunks {
+            world.collect_structure_spawns(key);
+        }
         // `StructureTemplate.placeInWorld` recrée les block entities depuis le
         // `nbt` des blocs (`blockentity1.load(structureblockinfo.nbt)`), après
         // la pose des états. La palette choisie est la même que pour le
@@ -1985,6 +2040,16 @@ pub fn process_pending_redstone_triggers(
     world: &mut crate::world::world::World,
     root: &Path,
 ) -> Vec<Pos> {
+    process_pending_redstone_triggers_with_entities(world, root, &[])
+}
+
+/// Variante de [`process_pending_redstone_triggers`] où SAVE capture aussi
+/// les entités vivantes (`saveStructure(false)` → `fillFromWorld`).
+pub fn process_pending_redstone_triggers_with_entities(
+    world: &mut crate::world::world::World,
+    root: &Path,
+    entities: &[StructureEntityCapture],
+) -> Vec<Pos> {
     let mut done = Vec::new();
     for pending in take_pending_redstone_triggers() {
         let Some(BlockEntity::Structure(mut state)) = super::get(pending.pos) else {
@@ -1992,7 +2057,7 @@ pub fn process_pending_redstone_triggers(
         };
         let result = match pending.action {
             StructureRedstoneAction::Save => state
-                .build_template(world, pending.pos)
+                .build_template_with_entities(world, pending.pos, entities)
                 .map(|template| {
                     // `saveStructure(false)` : `getOrCreate` + `fillFromWorld`
                     // + `setAuthor`, sans `StructureTemplateManager.save`.
@@ -2120,6 +2185,8 @@ fn now_millis() -> i64 {
 /// comme `LiveStructureWorld` de `/place`).
 struct LiveStructureWorld<'a> {
     world: &'a mut crate::world::world::World,
+    /// Entités du template collectées par `StructureTemplate.placeEntities`.
+    spawns: Vec<crate::world::gen::structure::StructureEntitySpawn>,
 }
 
 impl StructureWorld for LiveStructureWorld<'_> {
@@ -2147,11 +2214,13 @@ impl StructureWorld for LiveStructureWorld<'_> {
     }
 
     fn min_y(&self) -> i32 {
-        self.world.dimension.min_y()
+        // `World` stocke des y **locaux** (0..height) : la pose à chaud du
+        // bloc de structure utilise ces mêmes coordonnées.
+        0
     }
 
     fn max_y(&self) -> i32 {
-        self.world.dimension.min_y() + self.world.dimension.height()
+        self.world.dimension.height()
     }
 
     fn seed(&self) -> i64 {
@@ -2160,6 +2229,13 @@ impl StructureWorld for LiveStructureWorld<'_> {
 
     fn set_chest_loot(&mut self, x: i32, y: i32, z: i32, table: &str) {
         crate::world::block_entity::pending_loot::set_pending_chest_loot((x, y, z), table);
+    }
+
+    fn spawn_template_entity(
+        &mut self,
+        spawn: crate::world::gen::structure::StructureEntitySpawn,
+    ) {
+        self.spawns.push(spawn);
     }
 }
 
@@ -2389,6 +2465,67 @@ mod tests {
         assert_eq!(world.get_state_world(10, 65, 0), stone);
         assert_eq!(world.get_state_world(10, 64, 1), stone);
         assert_eq!(world.get_state_world(11, 65, 1), air);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `fillFromWorld` + `fillEntityList` (entités fournies par l'app) puis
+    /// LOAD : les entités du template sont reposées dans le monde vivant
+    /// (chunk → file d'attente `World`, consommée par
+    /// `App::spawn_pending_structure_entities`).
+    #[test]
+    fn load_structure_repopulates_template_entities() {
+        data();
+        let dir = temp_dir("entities");
+        let mut world = crate::world::world::World::with_seed(9);
+        world.get_or_create_chunk(0, 0);
+        world.get_or_create_chunk(1, 0);
+        let mut save = StructureState::default();
+        save.name = "test:entity_house".to_string();
+        save.author = "Test".to_string();
+        save.mode = StructureMode::Save;
+        save.pos = (0, 0, 0);
+        save.size = (1, 1, 1);
+        save.ignore_entities = false;
+        let nbt = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:sheep".to_string())),
+            ("UUID".to_string(), Tag::IntArray(vec![1, 2, 3, 4])),
+            (
+                "Rotation".to_string(),
+                Tag::List(vec![Tag::Float(0.0), Tag::Float(0.0)]),
+            ),
+        ]);
+        let captures = vec![StructureEntityCapture {
+            pos: (0.25, 64.0, 0.75),
+            nbt,
+        }];
+        let path = save
+            .save_structure_at_with_entities(&world, &dir, (0, 64, 0), &captures)
+            .expect("sauvegarde avec entité");
+        assert!(path.is_file());
+        let saved = StructureTemplate::load(&path).expect("relecture");
+        assert_eq!(saved.entities.len(), 1, "entité capturée dans le NBT");
+        assert_eq!(saved.entities[0].pos, (0.25, 0.0, 0.75));
+        assert_eq!(saved.entities[0].block_pos, (0, 0, 0));
+
+        let mut load = save.clone();
+        load.mode = StructureMode::Load;
+        load.pos = (0, 0, 0);
+        assert!(load
+            .load_structure(&mut world, &dir, (10, 64, 0), false)
+            .expect("chargement"));
+        let spawns = world.drain_pending_structure_template_spawns();
+        assert_eq!(spawns.len(), 1, "entité remise dans la file du monde");
+        assert_eq!(spawns[0].id, "sheep");
+        assert_eq!(spawns[0].pos, (10.25, 64.0, 0.75));
+        assert!(!spawns[0].finalize_spawn, "LOAD ne finalise pas");
+        assert!(spawns[0].nbt.get("UUID").is_none(), "UUID retiré");
+        assert_eq!(
+            spawns[0].nbt.get("Pos").and_then(Tag::as_list).map(|l| l.len()),
+            Some(3)
+        );
+        crate::world::gen::structure::template::repository_remove(
+            "test:entity_house",
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

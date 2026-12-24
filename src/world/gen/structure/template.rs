@@ -26,12 +26,20 @@
 //! `RandomizableContainerBlockEntity` (coffre, tonneau, distributeur,
 //! goutteur, hopper, boîte de shulker).
 //!
-//! Écarts documentés : `StructureTemplate.fillFromWorld` ne capture pas les
-//! entités (`include_entities`) — `World` ne possède pas les entités, qui
-//! vivent dans l'app ; la liste `entities` écrite est vide. `finalizeSpawn`
-//! des entités de templates (variantes aléatoires `Horse`/`Sheep`/`Cat`,
-//! `leftHanded`, `Villager.assignProfessionWhenSpawned`) n'est pas rejoué : le
-//! NBT du template est appliqué tel quel par l'app.
+//! `StructureTemplate.fillFromWorld` capture aussi les entités
+//! (`[`StructureTemplate::from_world_with_entities`]`, liste `entities` du NBT
+//! de structure au format `StructureEntityInfo` : `pos`/`blockPos`/`nbt`,
+//! filtre `!Player` / AABB). `World` ne possédant pas les entités, l'app
+//! fournit les compounds `Entity.save` (`app::mobs::
+//! collect_structure_entity_captures`) ; `from_world` garde l'API historique
+//! sans entités.
+//!
+//! À la pose (`placeEntities`), `StructureEntitySpawn.finalize_spawn` porte
+//! `StructurePlaceSettings.shouldFinalizeEntities()` (vrai pour les pièces
+//! jigsaw `SinglePoolElement`, faux sinon). L'app rejoue alors un
+//! `finalizeSpawn` partiel (variantes aléatoires `Horse`/`Sheep`/`Cat`,
+//! `Villager.assignProfessionWhenSpawned`) ; écarts documentés dans
+//! `app/mobs.rs` (`leftHanded` non modélisé, `all_black` des chats, etc.).
 //!
 //! Le NBT des block entities des templates (`StructureBlockInfo.nbt`) est
 //! transmis par [`StructureWorld::set_block_entity`] au worldgen : la vue
@@ -99,6 +107,18 @@ pub struct StructureEntityInfo {
     /// `blockPos` (3 ints, relatif au coin du template).
     pub block_pos: (i32, i32, i32),
     /// Compound `nbt` de l'entité (tel que capturé par `fillFromWorld`).
+    pub nbt: Tag,
+}
+
+/// Entité vivante fournie par l'app à `StructureTemplate.fillFromWorld`
+/// (`World` ne possède pas les entités : `App` les capture via
+/// `app::mobs::collect_structure_entity_captures`).
+///
+/// `pos` est dans le même système de coordonnées que `start` (position de la
+/// zone capturée) et `nbt` est le compound `Entity.save` Java (avec `UUID`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructureEntityCapture {
+    pub pos: (f64, f64, f64),
     pub nbt: Tag,
 }
 
@@ -235,10 +255,9 @@ impl StructureTemplate {
     /// `ignore_block` correspond à `Blocks.STRUCTURE_VOID` (blocs ignorés à la
     /// capture). Les **block entities** sont toujours capturés
     /// (`blockentity.saveWithId()`, y compris quand `ignoreEntities` est vrai :
-    /// ce drapeau ne concerne que les entités Java). `include_entities` reste
-    /// accepté pour l'API mais la capture des entités proprement dites n'est
-    /// pas portée (`World` ne possède pas les entités, qui vivent dans l'app) :
-    /// la liste `entities` est écrite vide, comme `fillEntityList` non appelé.
+    /// ce drapeau ne concerne que les entités Java). Sans liste d'entités
+    /// fournie (API historique), la liste `entities` reste vide ; utiliser
+    /// [`Self::from_world_with_entities`] pour la capture Vanilla complète.
     pub fn from_world(
         world: &crate::world::world::World,
         start: (i32, i32, i32),
@@ -246,7 +265,32 @@ impl StructureTemplate {
         include_entities: bool,
         ignore_block: u16,
     ) -> Self {
-        let _ = include_entities;
+        Self::from_world_with_entities(
+            world,
+            start,
+            size,
+            include_entities,
+            ignore_block,
+            &[],
+        )
+    }
+
+    /// `StructureTemplate.fillFromWorld` avec `fillEntityList` : les entités
+    /// candidates (`entities`, coordonnées monde comme `start`, NBT
+    /// `Entity.save`) sont filtrées par l'AABB `[start, start+size)` (les
+    /// joueurs ne sont pas fournis par l'app), converties en
+    /// `StructureEntityInfo` (`pos` relatif exact, `blockPos` = plancher,
+    /// `nbt` cloné). `include_entities == false` ignore la liste entière
+    /// (`ignoreEntities` ne concerne que les entités, les block entities sont
+    /// toujours capturés).
+    pub fn from_world_with_entities(
+        world: &crate::world::world::World,
+        start: (i32, i32, i32),
+        size: (i32, i32, i32),
+        include_entities: bool,
+        ignore_block: u16,
+        entities: &[StructureEntityCapture],
+    ) -> Self {
         let (sx, sy, sz) = size;
         let size = (sx.max(0), sy.max(0), sz.max(0));
         let mut infos: Vec<StructureBlockInfo> = Vec::new();
@@ -269,10 +313,43 @@ impl StructureTemplate {
         }
         // `buildInfoList` : tri par (y, x, z).
         infos.sort_by_key(|b| (b.pos.1, b.pos.0, b.pos.2));
+        let mut entity_infos: Vec<StructureEntityInfo> = Vec::new();
+        if include_entities {
+            for entity in entities {
+                let rel = (
+                    entity.pos.0 - start.0 as f64,
+                    entity.pos.1 - start.1 as f64,
+                    entity.pos.2 - start.2 as f64,
+                );
+                // `AABB.contains(Vec3)` : min inclus, max exclu.
+                if rel.0 < 0.0
+                    || rel.1 < 0.0
+                    || rel.2 < 0.0
+                    || rel.0 >= size.0 as f64
+                    || rel.1 >= size.1 as f64
+                    || rel.2 >= size.2 as f64
+                {
+                    continue;
+                }
+                // `BlockPos.containing(vec3)` : plancher de chaque coordonnée
+                // (cas `Painting` : bloc de l'entité, approximation identique
+                // dès que la peinture est dans la boîte).
+                let block_pos = (
+                    rel.0.floor() as i32,
+                    rel.1.floor() as i32,
+                    rel.2.floor() as i32,
+                );
+                entity_infos.push(StructureEntityInfo {
+                    pos: rel,
+                    block_pos,
+                    nbt: entity.nbt.clone(),
+                });
+            }
+        }
         Self {
             size,
             palettes: vec![infos],
-            entities: Vec::new(),
+            entities: entity_infos,
         }
     }
 
@@ -699,10 +776,10 @@ impl StructureTemplate {
     /// remplace `Pos`, retire `UUID` et transmet le spawn à la vue du monde
     /// (`addFreshEntityWithPassengers`).
     ///
-    /// Écart documenté : `finalizeSpawn` (`Mob.finalizeSpawn` / `Villager` /
-    /// `Horse` / `Sheep` / `Cat`…) n'est pas rejoué — les variantes et
-    /// professions du NBT du template sont utilisées telles quelles, sans
-    /// réécriture aléatoire ni tirage `leftHanded`.
+    /// `finalize_spawn` porte `StructurePlaceSettings.shouldFinalizeEntities()` :
+    /// l'app rejoue `finalizeSpawn` (variantes aléatoires `Horse`/`Sheep`/
+    /// `Cat`, `Villager.assignProfessionWhenSpawned`) quand il est vrai
+    /// (`SinglePoolElement` jigsaw), sinon le NBT est appliqué tel quel.
     fn place_entities(
         &self,
         world: &mut dyn StructureWorld,
@@ -801,6 +878,7 @@ impl StructureTemplate {
                 pitch,
                 id,
                 nbt,
+                finalize_spawn: settings.finalize_entities,
             });
         }
     }
@@ -1334,6 +1412,13 @@ pub struct StructurePlaceSettings {
     /// `SinglePoolElement` jigsaw met `true` → pas de `updateShapeAtEdge` ni
     /// `updateFromNeighbourShapes`).
     pub known_shape: bool,
+    /// `StructurePlaceSettings.shouldFinalizeEntities()` (défaut `false` ;
+    /// `SinglePoolElement` jigsaw met `true`).
+    pub finalize_entities: bool,
+    /// `SinglePoolElement.getSettings(..., keepJigsaws)` : quand vrai, les
+    /// blocs `jigsaw` du template sont conservés (pas de
+    /// `JigsawReplacementProcessor`). Utilisé par `JigsawBlockEntity.generate`.
+    pub keep_jigsaws: bool,
 }
 
 impl Default for StructurePlaceSettings {
@@ -1347,6 +1432,8 @@ impl Default for StructurePlaceSettings {
             keep_liquids: true,
             processors: Vec::new(),
             known_shape: false,
+            finalize_entities: false,
+            keep_jigsaws: false,
         }
     }
 }
@@ -1374,6 +1461,16 @@ impl StructurePlaceSettings {
 
     pub fn set_known_shape(mut self, known_shape: bool) -> Self {
         self.known_shape = known_shape;
+        self
+    }
+
+    pub fn set_finalize_entities(mut self, finalize_entities: bool) -> Self {
+        self.finalize_entities = finalize_entities;
+        self
+    }
+
+    pub fn set_keep_jigsaws(mut self, keep_jigsaws: bool) -> Self {
+        self.keep_jigsaws = keep_jigsaws;
         self
     }
 
@@ -3181,6 +3278,112 @@ mod tests {
             &mut rng,
         ));
         assert!(ignored.spawns.is_empty());
+    }
+
+    /// `StructureTemplate.fillFromWorld` + `fillEntityList` : capture des
+    /// entités dans la boîte `[start, start+size)` (coordonnées relatives
+    /// exactes, `blockPos` plancher, NBT cloné), `include_entities = false`
+    /// vide la liste, et `StructurePlaceSettings.finalize_entities` est
+    /// transmis à `StructureEntitySpawn.finalize_spawn`.
+    #[test]
+    fn fill_from_world_capture_entites_et_finalize_spawn() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let stone = block_state("stone");
+        let mut world = crate::world::world::World::with_seed(11);
+        world.get_or_create_chunk(0, 0);
+        world.set_state_world(10, 64, 10, stone);
+        let inside_nbt = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:sheep".to_string())),
+            ("Color".to_string(), Tag::Byte(14)),
+        ]);
+        let outside_nbt = Tag::Compound(vec![(
+            "id".to_string(),
+            Tag::String("minecraft:pig".to_string()),
+        )]);
+        let captures = vec![
+            super::StructureEntityCapture {
+                pos: (11.5, 65.2, 12.25),
+                nbt: inside_nbt.clone(),
+            },
+            super::StructureEntityCapture {
+                pos: (13.0, 65.0, 11.0),
+                nbt: outside_nbt.clone(),
+            },
+        ];
+        let template = StructureTemplate::from_world_with_entities(
+            &world,
+            (10, 64, 10),
+            (3, 3, 3),
+            true,
+            0,
+            &captures,
+        );
+        assert_eq!(template.size, (3, 3, 3));
+        assert_eq!(template.entities.len(), 1, "seule l'entité dans l'AABB");
+        let rel = template.entities[0].pos;
+        assert!((rel.0 - 1.5).abs() < 1e-9);
+        assert!((rel.1 - 1.2).abs() < 1e-9);
+        assert!((rel.2 - 2.25).abs() < 1e-9);
+        assert_eq!(template.entities[0].block_pos, (1, 1, 2));
+        assert_eq!(template.entities[0].nbt, inside_nbt);
+        // `include_entities = false` ignore la liste.
+        let no_entities = StructureTemplate::from_world_with_entities(
+            &world,
+            (10, 64, 10),
+            (3, 3, 3),
+            false,
+            0,
+            &captures,
+        );
+        assert!(no_entities.entities.is_empty());
+        // `from_world` historique reste vide (aucune entité fournie).
+        let legacy =
+            StructureTemplate::from_world(&world, (10, 64, 10), (3, 3, 3), true, 0);
+        assert!(legacy.entities.is_empty());
+
+        // `PlaceInWorld` → `placeEntities` : `finalize_spawn` suit
+        // `settings.finalize_entities`.
+        let mut full = template.clone();
+        full.size = (4, 3, 4);
+        full.palettes = vec![vec![StructureBlockInfo {
+            pos: (0, 0, 0),
+            state: stone,
+            nbt: None,
+        }]];
+        full.entities = vec![StructureEntityInfo {
+            pos: (0.25, 1.0, 0.75),
+            block_pos: (0, 1, 0),
+            nbt: inside_nbt,
+        }];
+        let mut test_world = TestWorld::new();
+        let mut rng = Rng::legacy_seed(5);
+        let settings_finalize = StructurePlaceSettings::default()
+            .set_finalize_entities(true);
+        assert!(full.place_in_world(
+            &mut test_world,
+            (10, 20, 30),
+            (10, 20, 30),
+            &settings_finalize,
+            &mut rng,
+        ));
+        assert_eq!(test_world.spawns.len(), 1);
+        assert!(test_world.spawns[0].finalize_spawn);
+        let mut test_world_plain = TestWorld::new();
+        assert!(full.place_in_world(
+            &mut test_world_plain,
+            (10, 20, 30),
+            (10, 20, 30),
+            &StructurePlaceSettings::default(),
+            &mut rng,
+        ));
+        assert!(!test_world_plain.spawns[0].finalize_spawn);
+
+        // Aller-retour NBT de structure : `entities` conservé.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("capture.nbt");
+        full.save(&path, "test").expect("save");
+        let loaded = StructureTemplate::load(&path).expect("load");
+        assert_eq!(loaded.entities, full.entities);
     }
 
     /// `CappedProcessor` accepte un `IntProvider` (ici uniforme) et applique le

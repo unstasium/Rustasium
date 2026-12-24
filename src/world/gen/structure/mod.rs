@@ -32,6 +32,7 @@ pub mod jigsaw;
 pub mod manager;
 pub mod piece;
 pub mod placement;
+pub mod runtime;
 pub mod structures;
 pub mod template;
 
@@ -72,6 +73,11 @@ pub struct StructureEntitySpawn {
     pub id: String,
     /// NBT de l'entité (`Pos` et `Rotation` finaux, sans `UUID`).
     pub nbt: crate::world::gen::nbt::Tag,
+    /// `StructurePlaceSettings.shouldFinalizeEntities()` : vrai pour les
+    /// pièces jigsaw (`SinglePoolElement`), l'app rejoue alors `finalizeSpawn`
+    /// (variantes aléatoires `Horse`/`Sheep`/`Cat`,
+    /// `Villager.assignProfessionWhenSpawned`).
+    pub finalize_spawn: bool,
 }
 
 /// `ChunkGenerator.MAX_STRUCTURE_DISTANCE` : rayon (en chunks) des

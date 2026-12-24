@@ -4,6 +4,22 @@
 //   - StructureBlock : sauvegarde/charge des structures (modes SAVE/LOAD/DATA/CORNER)
 //   - JigsawBlock : génération de structures par pièces (villages, bastions, etc.)
 //   - StructureVoid : bloc invisible qui ne génère rien (pour les structures)
+//
+// **Legacy / obsolète (documentation seulement)** : ce module expose les
+// structures `StructureBlockData`/`JigsawBlockData` et le registre
+// `World::structure_blocks` d'origine, conservés pour compatibilité de
+// l'API et des sauvegardes. Le runtime effectif vit ailleurs :
+//   - état et écran des blocs de structure :
+//     `world::block_entity::structure` + `ui::screens::structure` ;
+//   - état, écran et génération des blocs jigsaw :
+//     `world::block_entity::jigsaw`, `ui::screens::jigsaw`,
+//     `App::generate_jigsaw_from_block` et
+//     `world::gen::structure::runtime::generate_jigsaw_in_world` ;
+//   - placement des templates (blocs/entités/block entities) :
+//     `world::gen::structure::template`.
+// Aucun de ces chemins ne lit `StructureBlockRegistry::jigsaw_blocks` :
+// `JigsawBlockData` (priority/selection non portées par
+// `JigsawBlockEntity` 1.20.1) est conservé pour d'éventuels outils externes.
 
 use crate::world::tick::Pos;
 use crate::world::world::World;
