@@ -10,8 +10,9 @@
 //!   - [`JavaBeKind::Chest`] (`minecraft:chest`, `minecraft:barrel`) : `Items`,
 //!     `LootTable`, `CustomName` et `Lock` (`BaseContainerBlockEntity`) ;
 //!   - [`JavaBeKind::TrappedChest`] (`minecraft:trapped_chest`) : mêmes champs
-//!     (`TrappedChestBlockEntity extends ChestBlockEntity`) — le moteur
-//!     n'importe pas encore ce type comme `ChestState` (NBT brut conservé) ;
+//!     (`TrappedChestBlockEntity extends ChestBlockEntity`) ; l'import moteur
+//!     le range dans `ChestState` et l'export Anvil conserve l'id
+//!     `minecraft:trapped_chest` ;
 //!   - [`JavaBeKind::Spawner`] (`minecraft:mob_spawner`) ;
 //!   - [`JavaBeKind::Container`] (`furnace`, `blast_furnace`, `smoker`,
 //!     `hopper`, `dispenser`, `dropper`) : `Items`, `LootTable`, `CustomName`,
@@ -298,6 +299,35 @@ pub enum JavaBeKind {
     Other,
 }
 
+impl JavaBlockEntity {
+    /// `LockCode` typé de la block entity (`BaseContainerBlockEntity.lockKey`),
+    /// `None` si le type n'a pas de cadenas ou si `Lock` est absent/vide.
+    ///
+    /// Helper exposé pour l'ouverture des conteneurs (`LockCode::unlocks_with`) :
+    /// l'ouverture reste câblée côté `app::containers`.
+    pub fn lock_code(&self) -> Option<crate::world::block_entity::shulker_box::LockCode> {
+        self.kind.lock_code()
+    }
+}
+
+impl JavaBeKind {
+    /// Variante typée du champ `Lock` pour les block entities `BaseContainer`
+    /// (coffre, coffre piégé, conteneur, alambic, boîte de shulker, balise).
+    pub fn lock_code(&self) -> Option<crate::world::block_entity::shulker_box::LockCode> {
+        use crate::world::block_entity::shulker_box::LockCode;
+        let key = match self {
+            JavaBeKind::Chest { lock, .. }
+            | JavaBeKind::TrappedChest { lock, .. }
+            | JavaBeKind::Container { lock, .. }
+            | JavaBeKind::BrewingStand { lock, .. }
+            | JavaBeKind::ShulkerBox { lock, .. }
+            | JavaBeKind::Beacon { lock, .. } => lock.as_deref(),
+            _ => None,
+        }?;
+        (!key.is_empty()).then(|| LockCode::new(key))
+    }
+}
+
 /// Lit un entier NBT en acceptant `Byte`, `Short` et `Int` (Vanilla mélange
 /// les trois selon les versions et les champs).
 fn tag_i32(tag: &Tag) -> Option<i32> {
@@ -342,12 +372,17 @@ fn custom_name_of(tag: &Tag) -> Option<String> {
         .map(crate::minecraft_data::component_plain_text)
 }
 
-/// `LockCode.fromTag` : chaîne `Lock` non vide, sinon `NO_LOCK` (`None`).
+/// `LockCode.fromTag` (`BaseContainerBlockEntity.load` → `lockKey = LockCode.fromTag(tag)`) :
+/// décode le champ `Lock` en [`LockCode`] typé. Une chaîne vide ou un tag
+/// d'un autre type donne `NO_LOCK`, comme le codec Vanilla (`getString`).
+pub fn lock_code_of(tag: &Tag) -> crate::world::block_entity::shulker_box::LockCode {
+    crate::world::block_entity::shulker_box::LockCode::from_anvil(tag)
+}
+
+/// `Lock` non vide sous forme de clé brute (`None` = `NO_LOCK`).
 fn lock_of(tag: &Tag) -> Option<String> {
-    tag.get("Lock")
-        .and_then(Tag::as_str)
-        .filter(|key| !key.is_empty())
-        .map(str::to_string)
+    let lock = lock_code_of(tag);
+    lock.is_locked().then_some(lock.key)
 }
 
 /// `UUID` NBT (`IntArray` de 4 entiers) d'une clé (ou du champ `UUID`).
@@ -1698,6 +1733,7 @@ mod tests {
                 ],
             );
             let be = parse_block_entity(&tag).expect(id);
+            let typed = be.lock_code().expect("LockCode typé");
             let (custom_name, lock) = match be.kind {
                 JavaBeKind::Chest {
                     custom_name, lock, ..
@@ -1715,6 +1751,11 @@ mod tests {
             };
             assert_eq!(custom_name.as_deref(), Some("Coffre"));
             assert_eq!(lock.as_deref(), Some("secret"));
+            assert_eq!(typed.key, "secret");
+            assert!(typed.is_locked());
+            assert!(typed.unlocks_with(Some("secret")));
+            assert!(!typed.unlocks_with(Some("autre")));
+            assert!(!typed.unlocks_with(None));
             if expect_brewing {
                 assert!(matches!(be.raw.get("id").and_then(Tag::as_str), Some("minecraft:brewing_stand")));
             }
@@ -1727,6 +1768,27 @@ mod tests {
                 | JavaBeKind::ShulkerBox { lock, .. } => assert_eq!(lock, None),
                 other => panic!("{id}: type conteneur attendu, obtenu {other:?}"),
             }
+            let empty_be = parse_block_entity(&empty_lock).unwrap();
+            assert!(empty_be.lock_code().is_none(), "Lock vide = NO_LOCK");
+            // Type non-chaîne : ignoré comme `LockCode.fromTag`.
+            let bad_type = block_entity_tag(id, vec![("Lock", Tag::Int(3))]);
+            let bad_be = parse_block_entity(&bad_type).unwrap();
+            assert!(bad_be.lock_code().is_none());
         }
+
+        // Coffre piégé et balise : même décodage typé.
+        for id in ["trapped_chest", "beacon"] {
+            let tag = block_entity_tag(id, vec![("Lock", Tag::String("piège".into()))]);
+            let be = parse_block_entity(&tag).unwrap();
+            let lock = be.lock_code().expect("LockCode");
+            assert_eq!(lock.key, "piège", "{id}");
+            assert!(lock.unlocks_with(Some("piège")));
+        }
+        let plain = parse_block_entity(&block_entity_tag(
+            "mob_spawner",
+            Vec::<(&str, Tag)>::new(),
+        ))
+        .unwrap();
+        assert!(plain.lock_code().is_none(), "type sans LockCode");
     }
 }

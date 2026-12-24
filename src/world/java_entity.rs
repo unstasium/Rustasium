@@ -48,13 +48,17 @@
 //! brut (`app::java_import`) ; les helpers ci-dessus sont appelés à l'export
 //! runtime (`app::java_import::java_entity_edits`) et à l'import par
 //! `App::spawn_java_runtime_entities`.
-//! Écarts restants : `MinecartFurnace` (`PushX`/`PushZ`/`Fuel`) reste brut
-//! (défauts Vanilla écrits pour un wagonnet neuf) ; `Passengers` reste brut
-//! (les IDs de passagers moteur ne sont pas des UUID Java) ; `TileEntityData`
-//! et `DropItem` d'un `falling_block`, l'`Owner` d'un projectile/nuage,
-//! `Potion`, `fixedColor` (sans getter), `Age`/`ReapplicationDelay` bruts d'un
-//! `AreaEffectCloud` (pas de setter runtime) et les champs inconnus de ses
-//! `Effects` sont préservés depuis le NBT d'origine, sans être modélisés.
+//! Écarts restants : `Passengers` reste brut (les IDs de passagers moteur ne
+//! sont pas des UUID Java) ; `TileEntityData` et `DropItem` d'un
+//! `falling_block`, l'`Owner` d'un projectile/nuage, `Potion`, `fixedColor`
+//! (sans getter), `Age`/`ReapplicationDelay` bruts d'un `AreaEffectCloud`
+//! (pas de setter runtime) et les champs inconnus de ses `Effects` sont
+//! préservés depuis le NBT d'origine, sans être modélisés. `MinecartFurnace`
+//! (`PushX`/`PushZ`/`Fuel`) est modélisé dans `world::vehicle::Minecart` et
+//! relu/réécrit par [`minecart_from_java`]/[`minecart_entity_nbt`] ; les
+//! inventaires `InventoryCarrier` (`AbstractVillager`/`Villager`, `Allay`)
+//! sont relus et réécrits ; les véhicules portent `inventory_meta`/
+//! `inventory_raw` par slot.
 
 use mc_anvil::nbt::Tag;
 
@@ -161,6 +165,241 @@ pub fn write_item_meta(stack: &mut Tag, meta: &ItemMeta) {
     } else {
         stack.set("tag", tag);
     }
+}
+
+/// `Damage` d'un compound `ItemStack` Java : `tag.Damage` (1.20.1) avec repli
+/// sur le `Damage` de haut niveau écrit par certains outils/versions.
+fn stack_damage_from_nbt(tag: &Tag) -> i32 {
+    tag.get("tag")
+        .and_then(|t| t.get("Damage"))
+        .and_then(nbt_int)
+        .or_else(|| tag.get("Damage").and_then(nbt_int))
+        .unwrap_or(0)
+        .max(0)
+}
+
+/// `ItemMeta` d'un compound `ItemStack` Java, avec le repli `Damage` de haut
+/// niveau. `None` si aucune métadonnée connue (le compound brut reste source
+/// de vérité pour les champs inconnus).
+fn stack_meta_from_nbt(tag: &Tag) -> Option<ItemMeta> {
+    let damage = stack_damage_from_nbt(tag);
+    let mut meta = item_meta_from_nbt(tag);
+    match meta.as_mut() {
+        Some(meta) => {
+            if meta.damage == 0 {
+                meta.damage = damage;
+            }
+        }
+        None if damage > 0 => {
+            meta = Some(ItemMeta {
+                damage,
+                ..Default::default()
+            });
+        }
+        None => {}
+    }
+    meta.filter(|meta| !meta.is_empty())
+}
+
+/// Construit un compound `ItemStack` Java en réutilisant `raw` (même id) pour
+/// préserver `tag`/enchantements/nom/champs inconnus, puis réécrit `Count`,
+/// `Damage` (dans `tag.Damage`, forme 1.20.1) et les champs connus de `meta`.
+fn item_tag_with_meta(
+    stack: &crate::inventory::ItemStack,
+    item_id: u16,
+    block_id: u16,
+    raw: Option<&Tag>,
+    meta: Option<&ItemMeta>,
+) -> Tag {
+    let mut compound = item_stack_nbt(item_id, block_id, stack.count as u32, raw);
+    // La durabilité moteur (`ItemStack.damage`) et `ItemMeta.damage` sont
+    // normalement alignées ; en cas de divergence, une valeur non nulle prime
+    // (une réparation explicite remet les deux à 0).
+    let desired_damage = meta
+        .map(|meta| {
+            if meta.damage != 0 {
+                meta.damage
+            } else {
+                stack.damage as i32
+            }
+        })
+        .unwrap_or(stack.damage as i32);
+    // Pile inchangée : le compound brut (ordre des clés compris) est réémis
+    // tel quel, comme `ItemStack.save` (enchantements, nom, `CustomModelData`,
+    // champs inconnus).
+    if let Some(raw) = raw.filter(|raw| {
+        raw.as_compound().is_some()
+            && raw.get("id").and_then(Tag::as_str)
+                == compound.get("id").and_then(Tag::as_str)
+    }) {
+        let raw_damage = stack_damage_from_nbt(raw);
+        let raw_meta = stack_meta_from_nbt(raw);
+        let effective_meta = meta.map(|meta| {
+            let mut meta = meta.clone();
+            if meta.damage == 0 {
+                meta.damage = desired_damage;
+            }
+            meta
+        });
+        if desired_damage == raw_damage
+            && (effective_meta.is_none() || effective_meta == raw_meta)
+        {
+            return compound;
+        }
+    }
+    if let Some(meta) = meta {
+        let mut meta = meta.clone();
+        meta.damage = desired_damage;
+        if !meta.is_empty() {
+            write_item_meta(&mut compound, &meta);
+        } else {
+            // Métadonnée explicitement vide : retire `Damage` connu sans
+            // toucher aux champs inconnus du tag brut.
+            let mut tag = match compound.get("tag") {
+                Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
+                _ => Tag::Compound(Vec::new()),
+            };
+            tag.remove("Damage");
+            if matches!(&tag, Tag::Compound(v) if v.is_empty()) {
+                compound.remove("tag");
+            } else {
+                compound.set("tag", tag);
+            }
+        }
+    } else {
+        let mut tag = match compound.get("tag") {
+            Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
+            _ => Tag::Compound(Vec::new()),
+        };
+        if desired_damage != 0 {
+            tag.set("Damage", Tag::Int(desired_damage));
+        } else {
+            tag.remove("Damage");
+        }
+        if matches!(&tag, Tag::Compound(v) if v.is_empty()) {
+            compound.remove("tag");
+        } else {
+            compound.set("tag", tag);
+        }
+    }
+    compound
+}
+
+/// Lit une liste `Inventory` d'`InventoryCarrier` (`SimpleContainer.fromTag` :
+/// `ItemStack.of` puis `addItem`, empilement des piles identiques et premiers
+/// slots libres ; les items inconnus deviennent vides comme côté Vanilla).
+fn read_inventory_list(raw: &Tag, size: usize) -> Option<Vec<crate::inventory::ItemStack>> {
+    let items = raw.get("Inventory").and_then(Tag::as_list)?;
+    let mut inventory = vec![crate::inventory::ItemStack::EMPTY; size];
+    for item in items {
+        let stack = crate::minecraft_data::item_stack_from_nbt(item);
+        if stack.is_empty() {
+            continue;
+        }
+        let max = stack.max_stack().max(1);
+        let mut remaining = stack;
+        for slot in inventory.iter_mut() {
+            if remaining.is_empty() {
+                break;
+            }
+            if !slot.is_empty() && slot.same_kind(remaining) && slot.count < max {
+                let moved = (max - slot.count).min(remaining.count);
+                slot.count += moved;
+                remaining.count -= moved;
+            }
+        }
+        for slot in inventory.iter_mut() {
+            if remaining.is_empty() {
+                break;
+            }
+            if slot.is_empty() {
+                let moved = remaining.count.min(max);
+                *slot = crate::inventory::ItemStack {
+                    count: moved,
+                    ..remaining
+                };
+                remaining.count -= moved;
+            }
+        }
+    }
+    Some(inventory)
+}
+
+/// Écrit une liste `Inventory` d'`InventoryCarrier` (`SimpleContainer.createTag` :
+/// seulement les slots non vides, `ItemStack.save` sans `Slot`). Les compounds
+/// d'origine sont réutilisés par identité d'item (même position prioritaire)
+/// pour préserver enchantements, nom et clés inconnues.
+fn write_inventory_list(
+    nbt: &mut Tag,
+    key: &str,
+    inventory: &[crate::inventory::ItemStack],
+) {
+    let original: Vec<Tag> = nbt
+        .get(key)
+        .and_then(Tag::as_list)
+        .map(|list| list.to_vec())
+        .unwrap_or_default();
+    let mut used = vec![false; original.len()];
+    let mut items = Vec::new();
+    let mut out_index = 0usize;
+    for stack in inventory {
+        if stack.is_empty() {
+            continue;
+        }
+        let (item_id, block_id) = stack_ids(stack);
+        let id = item_java_id(item_id, block_id);
+        let mut chosen = None;
+        if let Some(id) = &id {
+            if original.get(out_index).is_some_and(|raw| {
+                !used[out_index]
+                    && raw.get("id").and_then(Tag::as_str) == Some(id.as_str())
+            }) {
+                chosen = Some(out_index);
+            }
+            if chosen.is_none() {
+                chosen = original
+                    .iter()
+                    .enumerate()
+                    .find(|(index, raw)| {
+                        !used[*index]
+                            && raw.get("id").and_then(Tag::as_str) == Some(id.as_str())
+                    })
+                    .map(|(index, _)| index);
+            }
+        }
+        let raw = chosen.map(|index| {
+            used[index] = true;
+            &original[index]
+        });
+        let compound = item_tag_with_meta(stack, item_id, block_id, raw, None);
+        if !matches!(&compound, Tag::Compound(v) if v.is_empty()) {
+            items.push(compound);
+        }
+        out_index += 1;
+    }
+    // Entrées brutes d'un item inconnu du registre (mods, version future) :
+    // le runtime ne peut pas les porter dans `ItemStack`, on les réémet tels
+    // quels au lieu de les perdre silencieusement.
+    for (index, raw) in original.iter().enumerate() {
+        if used[index] {
+            continue;
+        }
+        let known = raw
+            .get("id")
+            .and_then(Tag::as_str)
+            .map(|id| id.strip_prefix("minecraft:").unwrap_or(id))
+            .is_some_and(|id| crate::minecraft_data::item_id_u16(id).is_some());
+        if !known {
+            items.push(raw.clone());
+        }
+    }
+    nbt.set(
+        key,
+        Tag::List {
+            elem_type: 10,
+            items,
+        },
+    );
 }
 
 /// Convertit un item moteur en compound `ItemStack` Java (`id`, `Count`, plus
@@ -285,7 +524,7 @@ pub fn item_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], item: &ItemEntity) -> 
 // Références : `Boat.addAdditionalSaveData` (clé `Type` = variante),
 // `ChestBoat`/`AbstractMinecartContainer` (`ContainerEntity.addChestVehicleSaveData`
 // → `ContainerHelper.saveAllItems`, clé `Items`), `MinecartTNT` (`TNTFuse`),
-// `MinecartFurnace` (`PushX`/`PushZ`/`Fuel`, non modélisés : préservés bruts),
+// `MinecartFurnace` (`PushX`/`PushZ`/`Fuel` modélisés dans `Minecart`),
 // `MinecartHopper` (`Enabled`, préservé), `MinecartSpawner`/`MinecartCommandBlock`
 // (données propres, préservées).
 //
@@ -409,6 +648,20 @@ pub fn vehicle_items_nbt(
     slots: &[crate::inventory::ItemStack],
     raw_items: Option<&Tag>,
 ) -> Tag {
+    vehicle_items_nbt_with_meta(slots, raw_items, None, None)
+}
+
+/// Variante de [`vehicle_items_nbt`] qui réécrit aussi les métadonnées d'item
+/// par slot (`ItemMeta` : enchantements, nom, `Damage`, champs connus) et les
+/// compounds bruts conservés par le véhicule runtime (champs inconnus). Une
+/// pile inchangée garde son `tag` complet ; une pile éditée applique sa
+/// `ItemMeta` sur le compound brut.
+pub fn vehicle_items_nbt_with_meta(
+    slots: &[crate::inventory::ItemStack],
+    raw_items: Option<&Tag>,
+    metas: Option<&[Option<ItemMeta>]>,
+    raws: Option<&[Option<Tag>]>,
+) -> Tag {
     let raw = raw_items.and_then(Tag::as_list);
     let mut items = Vec::new();
     for (slot, stack) in slots.iter().enumerate() {
@@ -416,14 +669,49 @@ pub fn vehicle_items_nbt(
             continue;
         }
         let (item_id, block_id) = stack_ids(stack);
-        let original = raw.and_then(|list| {
+        let original_from_items = raw.and_then(|list| {
             list.iter()
                 .find(|entry| item_slot_number(entry) == Some(slot as i32))
         });
-        let mut compound = item_stack_nbt(item_id, block_id, stack.count as u32, original);
+        let runtime_raw = raws
+            .and_then(|list| list.get(slot))
+            .and_then(|entry| entry.as_ref());
+        let expected_id = item_java_id(item_id, block_id);
+        // Une pile remplacée dans le même slot ne doit pas hériter des
+        // métadonnées/du compound brut de l'ancienne pile.
+        let runtime_matches = match (runtime_raw, &expected_id) {
+            (Some(raw), Some(id)) => {
+                raw.get("id").and_then(Tag::as_str) == Some(id.as_str())
+            }
+            (Some(_), None) => true,
+            (None, _) => true,
+        };
+        let original = if runtime_matches {
+            runtime_raw.or(original_from_items)
+        } else {
+            None
+        };
+        let meta = if runtime_matches {
+            metas
+                .and_then(|list| list.get(slot))
+                .and_then(|entry| entry.as_ref())
+        } else {
+            None
+        };
+        let mut compound = item_tag_with_meta(stack, item_id, block_id, original, meta);
         compound.set("Slot", Tag::Byte(slot as i8));
-        if stack.damage != 0 {
-            compound.set("Damage", Tag::Int(stack.damage as i32));
+        let damage = meta
+            .map(|meta| {
+                if meta.damage != 0 {
+                    meta.damage
+                } else {
+                    stack.damage as i32
+                }
+            })
+            .unwrap_or(stack.damage as i32);
+        compound.remove("Damage");
+        if damage != 0 {
+            compound.set("Damage", Tag::Int(damage));
         }
         items.push(compound);
     }
@@ -480,7 +768,15 @@ pub fn boat_entity_nbt(
     );
     if boat.chest {
         let raw_items = raw.and_then(|t| t.get("Items"));
-        nbt.set("Items", vehicle_items_nbt(&boat.inventory, raw_items));
+        nbt.set(
+            "Items",
+            vehicle_items_nbt_with_meta(
+                &boat.inventory,
+                raw_items,
+                Some(&boat.inventory_meta),
+                Some(&boat.inventory_raw),
+            ),
+        );
     } else {
         nbt.remove("Items");
     }
@@ -488,9 +784,10 @@ pub fn boat_entity_nbt(
 }
 
 /// NBT d'un wagonnet : `Pos`/`Motion` et `Items` (conteneur) réécrits ; pour un
-/// wagonnet de TNT, `TNTFuse` (Int, `-1` = non amorcé). Les champs non
-/// modélisés (`PushX`/`PushZ`/`Fuel`, `Enabled`, données de spawner/commande)
-/// restent ceux du NBT d'origine.
+/// wagonnet de TNT, `TNTFuse` (Int, `-1` = non amorcé) ; pour un wagonnet
+/// fourneau, `PushX`/`PushZ` (Double) et `Fuel` (Short). Les champs non
+/// modélisés (`Enabled`, données de spawner/commande, `Passengers`) restent
+/// ceux du NBT d'origine.
 pub fn minecart_entity_nbt(
     raw: Option<&Tag>,
     uuid: [i32; 4],
@@ -550,7 +847,15 @@ pub fn minecart_entity_nbt(
             nbt.remove("LootTable");
             nbt.remove("LootTableSeed");
             let raw_items = raw.and_then(|t| t.get("Items"));
-            nbt.set("Items", vehicle_items_nbt(&cart.inventory, raw_items));
+            nbt.set(
+                "Items",
+                vehicle_items_nbt_with_meta(
+                    &cart.inventory,
+                    raw_items,
+                    Some(&cart.inventory_meta),
+                    Some(&cart.inventory_raw),
+                ),
+            );
         }
     } else {
         nbt.remove("Items");
@@ -564,19 +869,13 @@ pub fn minecart_entity_nbt(
         );
     }
     // `MinecartFurnace.addAdditionalSaveData` écrit toujours `PushX`/`PushZ`
-    // (double) et `Fuel` (short). Le moteur ne simule pas ces champs : le NBT
-    // d'origine est conservé tel quel, et un wagonnet-fourneau neuf reçoit les
-    // valeurs par défaut (0.0, 0.0, 0) pour rester relisible par Java.
+    // (double) et `Fuel` (short). Un wagonnet-fourneau neuf reçoit les valeurs
+    // par défaut Vanilla (0.0, 0.0, 0) ; un wagonnet importé conserve les
+    // siennes et les réécrit si le runtime les a modifiées.
     if cart.kind == crate::world::vehicle::MinecartKind::Furnace {
-        if nbt.get("PushX").is_none() {
-            nbt.set("PushX", Tag::Double(0.0));
-        }
-        if nbt.get("PushZ").is_none() {
-            nbt.set("PushZ", Tag::Double(0.0));
-        }
-        if nbt.get("Fuel").is_none() {
-            nbt.set("Fuel", Tag::Short(0));
-        }
+        nbt.set("PushX", Tag::Double(cart.push_x));
+        nbt.set("PushZ", Tag::Double(cart.push_z));
+        nbt.set("Fuel", Tag::Short(cart.fuel));
     }
     nbt
 }
@@ -626,8 +925,17 @@ pub fn boat_from_java(
                 let Some(slot) = item_slot_number(item) else {
                     continue;
                 };
-                if let Some(target) = boat.inventory.get_mut(slot.max(0) as usize) {
-                    *target = item_stack_from_tag(item);
+                let slot = slot.max(0) as usize;
+                let stack = item_stack_from_tag(item);
+                let meta = stack_meta_from_nbt(item);
+                if let Some(target) = boat.inventory.get_mut(slot) {
+                    *target = stack;
+                }
+                if let Some(target) = boat.inventory_meta.get_mut(slot) {
+                    *target = meta;
+                }
+                if let Some(target) = boat.inventory_raw.get_mut(slot) {
+                    *target = Some(item.clone());
                 }
             }
         }
@@ -678,8 +986,17 @@ pub fn minecart_from_java(
             let Some(slot) = item_slot_number(item) else {
                 continue;
             };
-            if let Some(target) = cart.inventory.get_mut(slot.max(0) as usize) {
-                *target = item_stack_from_tag(item);
+            let slot = slot.max(0) as usize;
+            let stack = item_stack_from_tag(item);
+            let meta = stack_meta_from_nbt(item);
+            if let Some(target) = cart.inventory.get_mut(slot) {
+                *target = stack;
+            }
+            if let Some(target) = cart.inventory_meta.get_mut(slot) {
+                *target = meta;
+            }
+            if let Some(target) = cart.inventory_raw.get_mut(slot) {
+                *target = Some(item.clone());
             }
         }
     }
@@ -690,6 +1007,22 @@ pub fn minecart_from_java(
             .and_then(Tag::as_i32)
             .filter(|fuse| *fuse >= 0)
             .map(|fuse| fuse.min(u8::MAX as i32) as u8);
+    }
+    if kind == crate::world::vehicle::MinecartKind::Furnace {
+        let double = |key: &str| match entity.raw.get(key) {
+            Some(Tag::Double(v)) => Some(*v),
+            Some(Tag::Float(v)) => Some(f64::from(*v)),
+            Some(Tag::Int(v)) => Some(f64::from(*v)),
+            _ => None,
+        };
+        cart.push_x = double("PushX").unwrap_or(0.0);
+        cart.push_z = double("PushZ").unwrap_or(0.0);
+        cart.fuel = entity
+            .raw
+            .get("Fuel")
+            .and_then(nbt_int)
+            .unwrap_or(0)
+            .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
     }
     Some(cart)
 }
@@ -783,6 +1116,22 @@ fn write_villager_data(nbt: &mut Tag, mob: &Mob) {
                 ),
             );
         }
+        // `InventoryCarrier.writeInventoryToTag` (`AbstractVillager`) : 8
+        // slots `SimpleContainer`, liste `ItemStack.save` (sans `Slot`, seuls
+        // les slots non vides) ; les compounds bruts d'origine sont réutilisés
+        // pour préserver enchantements/nom/champs inconnus.
+        write_inventory_list(nbt, "Inventory", &state.inventory);
+    }
+    if mob.villager.is_none() && nbt.get("Inventory").is_none() {
+        // Villageois neuf sans état : `writeInventoryToTag` écrit une liste
+        // vide, lisible par Java.
+        nbt.set(
+            "Inventory",
+            Tag::List {
+                elem_type: 10,
+                items: Vec::new(),
+            },
+        );
     }
     // Villageois issu d'une guérison : le NBT brut provient du zombie et porte
     // encore `ConversionTime`/`ConversionPlayer`/`ActiveEffects` (faiblesse).
@@ -1226,7 +1575,12 @@ fn item_stack_from_tag(tag: &Tag) -> crate::inventory::ItemStack {
         .unwrap_or(1)
         .clamp(0, 127) as u8;
     match crate::minecraft_data::item_id_u16(name) {
-        Some(id) if count > 0 => crate::inventory::ItemStack::new_item(id, count),
+        Some(id) if count > 0 => {
+            let mut stack = crate::inventory::ItemStack::new_item(id, count);
+            stack.damage = stack_damage_from_nbt(tag)
+                .clamp(0, u16::MAX as i32) as u16;
+            stack
+        }
         _ => crate::inventory::ItemStack::EMPTY,
     }
 }
@@ -1824,6 +2178,34 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
     apply_equipment_nbt(raw, mob);
     apply_horse_nbt(raw, mob);
     apply_breeding_state_nbt(raw, mob);
+    if mob.kind == MobKind::Allay {
+        if let Some(state) = mob.allay.as_mut() {
+            // `InventoryCarrier.readInventoryFromTag` : `SimpleContainer(1)`
+            // lit `Inventory` (liste `ItemStack.save`, `addItem` empile).
+            if let Some(inventory) = read_inventory_list(raw, 1) {
+                state.inventory = inventory
+                    .into_iter()
+                    .find(|stack| !stack.is_empty());
+            }
+            // `Allay.readAdditionalSaveData` : `DuplicationCooldown`,
+            // `CanDuplicate` (défaut vrai).
+            if let Some(value) = raw.get("DuplicationCooldown").and_then(nbt_int) {
+                state.duplication_cooldown = value;
+            }
+            if let Some(flag) = raw.get("CanDuplicate").and_then(nbt_bool) {
+                state.can_duplicate = flag;
+            }
+        }
+    }
+    if mob.kind == MobKind::Piglin {
+        // `Piglin.readAdditionalSaveData` → `InventoryCarrier` :
+        // `SimpleContainer(8)` des objets portés/troc.
+        if let Some(inventory) =
+            read_inventory_list(raw, crate::entity::mob::PIGLIN_INVENTORY_SIZE)
+        {
+            mob.ai.piglin_inventory = inventory;
+        }
+    }
     let v = &mut mob.variants;
     match mob.kind {
         MobKind::Cat => {
@@ -1920,11 +2302,7 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
                 v.mooshroom = Some(MooshroomVariant::from_name(name));
             }
         }
-        MobKind::SnowGolem => {
-            if let Some(pumpkin) = raw.get("Pumpkin").and_then(nbt_bool) {
-                v.snow_golem_pumpkin = Some(pumpkin);
-            }
-        }
+
         MobKind::Villager | MobKind::ZombieVillager => {
             if let Some(data) = raw.get("VillagerData") {
                 if let Some(name) = data.get("type").and_then(Tag::as_str) {
@@ -2282,8 +2660,51 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
         write_villager_data(&mut nbt, mob);
     } else if mob.kind == MobKind::ZombieVillager {
         write_zombie_villager_data(&mut nbt, mob);
+    } else if mob.kind == MobKind::Allay {
+        write_allay_data(&mut nbt, mob);
+    } else if mob.kind == MobKind::Piglin {
+        // `Piglin.addAdditionalSaveData` : `writeInventoryToTag`.
+        write_inventory_list(&mut nbt, "Inventory", &mob.ai.piglin_inventory);
+    } else if matches!(
+        mob.kind,
+        MobKind::Pillager | MobKind::WanderingTrader
+    ) && nbt.get("Inventory").is_none()
+    {
+        // `InventoryCarrier` de ces mobs n'a pas encore de conteneur runtime :
+        // un mob neuf écrit la liste vide Vanilla ; un NBT importé garde son
+        // `Inventory` brut intact (aucune perte).
+        nbt.set(
+            "Inventory",
+            Tag::List {
+                elem_type: 10,
+                items: Vec::new(),
+            },
+        );
     }
     nbt
+}
+
+/// `Allay.addAdditionalSaveData` : `Inventory` (`InventoryCarrier`,
+/// `SimpleContainer(1)`), `DuplicationCooldown` (Long) et `CanDuplicate`
+/// (booléen) ; les autres clés (`listener` de vibration, champs inconnus)
+/// restent celles du NBT brut cloné.
+fn write_allay_data(nbt: &mut Tag, mob: &Mob) {
+    let Some(state) = mob.allay.as_ref() else {
+        return;
+    };
+    let inventory = [state
+        .inventory
+        .filter(|stack| !stack.is_empty())
+        .unwrap_or(crate::inventory::ItemStack::EMPTY)];
+    write_inventory_list(nbt, "Inventory", &inventory);
+    nbt.set(
+        "DuplicationCooldown",
+        Tag::Long(i64::from(state.duplication_cooldown)),
+    );
+    nbt.set(
+        "CanDuplicate",
+        Tag::Byte(state.can_duplicate as i8),
+    );
 }
 
 /// Liste `elem_type` répétant `item` `n` fois.
@@ -3479,6 +3900,19 @@ fn cloud_effect_to_nbt(
     compound
 }
 
+/// Vrai si un compound `Effects[i]` brut désigne le même effet que `effect`
+/// (`Id` numérique, ou `id` texte pour un effet inconnu).
+fn cloud_effect_raw_matches(candidate: &Tag, effect: &crate::entity::boss::CloudEffect) -> bool {
+    if let Some(id) = mob_effect_id(&effect.id) {
+        candidate.get("Id").and_then(nbt_int) == Some(id)
+    } else {
+        candidate
+            .get("id")
+            .and_then(Tag::as_str)
+            .is_some_and(|id| id == effect.id)
+    }
+}
+
 /// Retrouve le compound d'effet brut correspondant (même `Id` numérique, ou
 /// même `id` texte pour un effet inconnu ; repli sur l'index si le brut ne
 /// porte pas d'identifiant).
@@ -3488,19 +3922,12 @@ fn matching_raw_cloud_effect<'a>(
     index: usize,
 ) -> Option<&'a Tag> {
     let list = raw_effects?;
-    let same = |candidate: &Tag| {
-        if let Some(id) = mob_effect_id(&effect.id) {
-            candidate.get("Id").and_then(nbt_int) == Some(id)
-        } else {
-            candidate
-                .get("id")
-                .and_then(Tag::as_str)
-                .is_some_and(|id| id == effect.id)
-        }
-    };
     list.get(index)
-        .filter(|candidate| same(candidate))
-        .or_else(|| list.iter().find(|candidate| same(candidate)))
+        .filter(|candidate| cloud_effect_raw_matches(candidate, effect))
+        .or_else(|| {
+            list.iter()
+                .find(|candidate| cloud_effect_raw_matches(candidate, effect))
+        })
 }
 
 /// NBT Java d'un nuage d'effet (`AreaEffectCloud.addAdditionalSaveData`).
@@ -3566,28 +3993,63 @@ pub fn area_effect_cloud_nbt(
     } else {
         nbt.remove("Color");
     }
-    if effects.is_empty() {
+    let raw_effects: Vec<Tag> = raw
+        .and_then(|r| r.get("Effects"))
+        .and_then(Tag::as_list)
+        .map(|list| list.to_vec())
+        .unwrap_or_default();
+    if effects.is_empty() && raw_effects.is_empty() {
         nbt.remove("Effects");
     } else {
-        let raw_effects = raw
-            .and_then(|r| r.get("Effects"))
-            .and_then(Tag::as_list);
-        nbt.set(
-            "Effects",
-            Tag::List {
-                elem_type: 10,
-                items: effects
+        let mut used = vec![false; raw_effects.len()];
+        let mut out_effects = Vec::new();
+        for (index, effect) in effects.iter().enumerate() {
+            let raw_index = if raw_effects
+                .get(index)
+                .is_some_and(|candidate| {
+                    !used[index] && cloud_effect_raw_matches(candidate, effect)
+                }) {
+                Some(index)
+            } else {
+                raw_effects
                     .iter()
                     .enumerate()
-                    .map(|(index, effect)| {
-                        cloud_effect_to_nbt(
-                            effect,
-                            matching_raw_cloud_effect(raw_effects, effect, index),
-                        )
+                    .find(|(i, candidate)| {
+                        !used[*i] && cloud_effect_raw_matches(candidate, effect)
                     })
-                    .collect(),
-            },
-        );
+                    .map(|(i, _)| i)
+            };
+            let raw_effect = match raw_index {
+                Some(i) => {
+                    used[i] = true;
+                    Some(&raw_effects[i])
+                }
+                None => matching_raw_cloud_effect(
+                    Some(&raw_effects),
+                    effect,
+                    index,
+                ),
+            };
+            out_effects.push(cloud_effect_to_nbt(effect, raw_effect));
+        }
+        // Entrées `Effects` non modélisées (effet inconnu du registre, entrée
+        // invalide…) : conservées telles quelles, jamais perdues à l'export.
+        for (index, raw_effect) in raw_effects.iter().enumerate() {
+            if !used[index] {
+                out_effects.push(raw_effect.clone());
+            }
+        }
+        if out_effects.is_empty() {
+            nbt.remove("Effects");
+        } else {
+            nbt.set(
+                "Effects",
+                Tag::List {
+                    elem_type: 10,
+                    items: out_effects,
+                },
+            );
+        }
     }
     nbt
 }
@@ -4396,6 +4858,291 @@ mod tests {
             recipes[0].get("CustomOffer").and_then(Tag::as_str),
             Some("gardé"),
             "champ d'offre inconnu préservé"
+        );
+    }
+
+    /// Villageois : `AbstractVillager`/`InventoryCarrier` — l'inventaire de
+    /// 8 slots (`Inventory`) est relu dans `VillagerState` puis réécrit à
+    /// l'export ; une pile inchangée garde son compound brut (enchantements,
+    /// `Damage`, `CustomModelData`), une pile éditée voit sa durabilité mise à
+    /// jour sans perdre son tag.
+    #[test]
+    fn villageois_inventaire_export_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = uuid_from_parts(4, 3, 2, 1);
+        let sword_tag = Tag::Compound(vec![
+            (
+                "Enchantments".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        (
+                            "id".to_string(),
+                            Tag::String("minecraft:sharpness".to_string()),
+                        ),
+                        ("lvl".to_string(), Tag::Short(4)),
+                    ])],
+                },
+            ),
+            ("Damage".to_string(), Tag::Int(12)),
+            ("CustomModelData".to_string(), Tag::Int(7)),
+        ]);
+        let sword = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:diamond_sword".into())),
+            ("Count".to_string(), Tag::Byte(1)),
+            ("tag".to_string(), sword_tag.clone()),
+        ]);
+        let bread = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:bread".into())),
+            ("Count".to_string(), Tag::Byte(5)),
+        ]);
+        let inventory = Tag::List {
+            elem_type: 10,
+            items: vec![sword.clone(), bread.clone()],
+        };
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:villager".to_string()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            (
+                "VillagerData".to_string(),
+                Tag::Compound(vec![
+                    ("type".to_string(), Tag::String("minecraft:plains".into())),
+                    (
+                        "profession".to_string(),
+                        Tag::String("minecraft:librarian".into()),
+                    ),
+                    ("level".to_string(), Tag::Int(2)),
+                ]),
+            ),
+            ("Inventory".to_string(), inventory.clone()),
+            ("KeepMe".to_string(), Tag::String("gardé".into())),
+        ]);
+        let mut rng = 9u32;
+        let mut mob = Mob::new(MobKind::Villager, Vector3::new(4.5, 70.0, 1.5), &mut rng);
+        let state = crate::entity::villager::state_from_java(
+            &raw,
+            mob.position,
+            &mut rng,
+        );
+        assert_eq!(state.inventory.len(), 8);
+        let sword_slot = state
+            .inventory
+            .iter()
+            .position(|slot| slot.item && slot.damage == 12)
+            .expect("épée endommagée relue");
+        let bread_slot = state
+            .inventory
+            .iter()
+            .position(|slot| {
+                !slot.is_empty()
+                    && slot.count == 5
+                    && slot != &state.inventory[sword_slot]
+            })
+            .expect("pain relu");
+        mob.villager = Some(state);
+
+        let out = mob_entity_nbt(Some(&raw), uuid, &mob);
+        assert_eq!(
+            out.get("Inventory"),
+            Some(&inventory),
+            "inventaire inchangé : compounds bruts réémis à l'identique"
+        );
+        assert_eq!(out.get("KeepMe").and_then(Tag::as_str), Some("gardé"));
+
+        // Le runtime modifie une pile : le bread devient de l'émeraude, l'épée
+        // s'use ; l'épée garde enchantements/CustomModelData et voit son
+        // `Damage` réécrit.
+        let state = mob.villager.as_mut().unwrap();
+        state.inventory[bread_slot] = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("emerald").unwrap(),
+            2,
+        );
+        state.inventory[sword_slot].damage = 3;
+        let out = mob_entity_nbt(Some(&raw), uuid, &mob);
+        let items = out
+            .get("Inventory")
+            .and_then(Tag::as_list)
+            .expect("Inventory exporté");
+        assert_eq!(items.len(), 2, "seuls les slots non vides");
+        assert!(items.iter().all(|item| item.get("Slot").is_none()));
+        let exported_sword = items
+            .iter()
+            .find(|item| item.get("id").and_then(Tag::as_str) == Some("minecraft:diamond_sword"))
+            .expect("épée");
+        let tag = exported_sword.get("tag").expect("tag conservé");
+        assert_eq!(tag.get("Damage"), Some(&Tag::Int(3)), "durabilité mise à jour");
+        assert_eq!(
+            tag.get("CustomModelData"),
+            Some(&Tag::Int(7)),
+            "champ inconnu conservé"
+        );
+        assert_eq!(
+            tag.get("Enchantments").and_then(Tag::as_list).map(<[Tag]>::len),
+            Some(1),
+            "enchantement conservé"
+        );
+        let exported_emerald = items
+            .iter()
+            .find(|item| item.get("id").and_then(Tag::as_str) == Some("minecraft:emerald"))
+            .expect("émeraude");
+        assert_eq!(exported_emerald.get("Count"), Some(&Tag::Byte(2)));
+        assert!(exported_emerald.get("tag").is_none());
+
+        // Nouveau villageois sans inventaire : `Inventory` vide Vanilla.
+        let fresh = Mob::new(MobKind::Villager, Vector3::new(0.0, 70.0, 0.0), &mut rng);
+        let fresh_out = mob_entity_nbt(None, uuid, &fresh);
+        assert_eq!(
+            fresh_out
+                .get("Inventory")
+                .and_then(Tag::as_list)
+                .map(<[Tag]>::len),
+            Some(0)
+        );
+    }
+
+    /// `Allay` (`InventoryCarrier`, `SimpleContainer(1)`) : `Inventory`,
+    /// `DuplicationCooldown` et `CanDuplicate` relus puis réécrits ;
+    /// enchantements/Damage/champs inconnus de la pile préservés.
+    #[test]
+    fn allay_inventaire_duplication_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = uuid_from_parts(5, 4, 3, 2);
+        let sword = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:diamond_sword".into())),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![
+                    ("Damage".to_string(), Tag::Int(4)),
+                    ("CustomModelData".to_string(), Tag::Int(5)),
+                ]),
+            ),
+        ]);
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:allay".into())),
+            (
+                "Inventory".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![sword.clone()],
+                },
+            ),
+            ("DuplicationCooldown".to_string(), Tag::Long(55)),
+            ("CanDuplicate".to_string(), Tag::Byte(0)),
+            ("KeepMe".to_string(), Tag::Int(1)),
+        ]);
+        let mut rng = 13u32;
+        let mut allay = Mob::new(MobKind::Allay, Vector3::new(2.5, 70.0, 3.5), &mut rng);
+        apply_variant_nbt(&raw, &mut allay);
+        let state = allay.allay.as_ref().expect("AllayState");
+        let carried = state.inventory.expect("Inventory relu");
+        assert_eq!(carried.count, 1);
+        assert_eq!(carried.damage, 4);
+        assert_eq!(state.duplication_cooldown, 55);
+        assert!(!state.can_duplicate);
+
+        let out = mob_entity_nbt(Some(&raw), uuid, &allay);
+        assert_eq!(
+            out.get("Inventory").and_then(Tag::as_list).map(|l| l.to_vec()),
+            Some(vec![sword.clone()]),
+            "pile inchangée : compound brut exact"
+        );
+        assert_eq!(out.get("DuplicationCooldown"), Some(&Tag::Long(55)));
+        assert_eq!(out.get("CanDuplicate").and_then(Tag::as_i8), Some(0));
+        assert_eq!(out.get("KeepMe"), Some(&Tag::Int(1)));
+
+        // Le runtime troque la pile et remet la duplication à zéro.
+        let state = allay.allay.as_mut().unwrap();
+        state.inventory = Some(crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("emerald").unwrap(),
+            2,
+        ));
+        state.duplication_cooldown = 0;
+        state.can_duplicate = true;
+        let out = mob_entity_nbt(Some(&raw), uuid, &allay);
+        let items = out.get("Inventory").and_then(Tag::as_list).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].get("id").and_then(Tag::as_str),
+            Some("minecraft:emerald")
+        );
+        assert_eq!(items[0].get("Count"), Some(&Tag::Byte(2)));
+        assert!(items[0].get("tag").is_none());
+        assert_eq!(out.get("DuplicationCooldown"), Some(&Tag::Long(0)));
+        assert_eq!(out.get("CanDuplicate").and_then(Tag::as_i8), Some(1));
+
+        // Allay neuf : `Inventory` vide, défauts Vanilla.
+        let fresh = Mob::new(MobKind::Allay, Vector3::new(0.0, 70.0, 0.0), &mut rng);
+        let fresh_out = mob_entity_nbt(None, uuid, &fresh);
+        assert_eq!(
+            fresh_out
+                .get("Inventory")
+                .and_then(Tag::as_list)
+                .map(<[Tag]>::len),
+            Some(0)
+        );
+        assert_eq!(fresh_out.get("DuplicationCooldown"), Some(&Tag::Long(0)));
+        assert_eq!(fresh_out.get("CanDuplicate").and_then(Tag::as_i8), Some(1));
+    }
+
+    /// Piglin (`InventoryCarrier`, `SimpleContainer(8)`) : l'inventaire
+    /// (`Inventory`) est relu dans `AiState.piglin_inventory` puis réécrit à
+    /// l'export, en conservant le compound brut des piles inchangées.
+    #[test]
+    fn piglin_inventaire_aller_retour() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = uuid_from_parts(6, 5, 4, 3);
+        let sword = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:diamond_sword".into())),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![
+                    ("Damage".to_string(), Tag::Int(2)),
+                    ("CustomModelData".to_string(), Tag::Int(8)),
+                ]),
+            ),
+        ]);
+        let gold = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:gold_ingot".into())),
+            ("Count".to_string(), Tag::Byte(3)),
+        ]);
+        let raw = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:piglin".into())),
+            (
+                "Inventory".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![sword.clone(), gold.clone()],
+                },
+            ),
+            ("KeepMe".to_string(), Tag::String("ok".into())),
+        ]);
+        let mut rng = 17u32;
+        let mut piglin = Mob::new(MobKind::Piglin, Vector3::new(1.5, 70.0, 2.5), &mut rng);
+        apply_variant_nbt(&raw, &mut piglin);
+        assert_eq!(piglin.ai.piglin_inventory.len(), 8);
+        assert_eq!(piglin.ai.piglin_inventory[0].count, 1);
+        assert_eq!(piglin.ai.piglin_inventory[0].damage, 2);
+        assert_eq!(piglin.ai.piglin_inventory[1].count, 3);
+
+        let out = mob_entity_nbt(Some(&raw), uuid, &piglin);
+        assert_eq!(
+            out.get("Inventory").and_then(Tag::as_list).map(|l| l.to_vec()),
+            Some(vec![sword.clone(), gold.clone()]),
+            "piles inchangées : compounds bruts exacts"
+        );
+        assert_eq!(out.get("KeepMe").and_then(Tag::as_str), Some("ok"));
+
+        // Le runtime consomme le lingot ; l'export reflète l'état moteur.
+        piglin.ai.piglin_inventory[1] = crate::inventory::ItemStack::EMPTY;
+        let out = mob_entity_nbt(Some(&raw), uuid, &piglin);
+        assert_eq!(
+            out.get("Inventory").and_then(Tag::as_list).map(|l| l.len()),
+            Some(1)
         );
     }
 
@@ -5368,6 +6115,78 @@ mod tests {
         assert_eq!(items[1].get("Count"), Some(&Tag::Byte(3)));
     }
 
+    /// `ItemMeta` de véhicule : l'import Java peuple `inventory_meta`/
+    /// `inventory_raw` ; une métadonnée éditée (nom, dégâts, enchantement) est
+    /// réécrite à l'export en conservant les champs inconnus du compound brut.
+    #[test]
+    fn bateau_meta_editee_et_raw_preserve() {
+        assert!(data(), "données Prismarine requises");
+        let uuid = [21, 22, 23, 24];
+        let raw_stack = Tag::Compound(vec![
+            ("Slot".to_string(), Tag::Byte(0)),
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_sword".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![
+                    ("Damage".to_string(), Tag::Int(4)),
+                    ("CustomModelData".to_string(), Tag::Int(77)),
+                ]),
+            ),
+        ]);
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:chest_boat".into()),
+            ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            ("Pos".to_string(), pos_list(1.5, 6.0, 2.5)),
+            ("Type".to_string(), Tag::String("oak".into())),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![raw_stack],
+                },
+            ),
+        ]);
+        let entity = crate::world::java::parse_entity(&raw).expect("JavaEntity bateau");
+        let mut boat = boat_from_java(&entity).expect("bateau");
+        assert_eq!(boat.inventory[0].damage, 4);
+        assert_eq!(boat.inventory_meta.len(), 27);
+        assert_eq!(boat.inventory_raw.len(), 27);
+        let meta = boat.inventory_meta[0].as_ref().expect("ItemMeta");
+        assert_eq!(meta.damage, 4);
+        assert!(boat.inventory_raw[0].is_some());
+
+        // Édition runtime : nom + durabilité + enchantement, champ inconnu
+        // `CustomModelData` conservé.
+        let meta = boat.inventory_meta[0].as_mut().unwrap();
+        meta.custom_name = Some("Tranchant".into());
+        meta.damage = 9;
+        assert!(meta.add("sharpness", 3));
+        boat.inventory[0].damage = 9;
+        let out = boat_entity_nbt(Some(&raw), uuid, &boat);
+        let items = out.get("Items").and_then(Tag::as_list).unwrap();
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
+        let tag = item.get("tag").expect("tag");
+        assert_eq!(tag.get("Damage"), Some(&Tag::Int(9)));
+        assert_eq!(tag.get("CustomModelData"), Some(&Tag::Int(77)));
+        let display = tag.get("display").expect("display.Name");
+        assert!(display
+            .get("Name")
+            .and_then(Tag::as_str)
+            .is_some_and(|name| name.contains("Tranchant")));
+        let enchants = tag.get("Enchantments").and_then(Tag::as_list).unwrap();
+        assert_eq!(enchants.len(), 1);
+        assert_eq!(enchants[0].get("lvl"), Some(&Tag::Short(3)));
+        assert_eq!(item.get("Damage"), Some(&Tag::Int(9)));
+    }
+
     /// Wagonnet-conteneur : `Items` réécrits ; wagonnet de TNT : `TNTFuse`
     /// Int (-1 quand désamorcé).
     #[test]
@@ -6027,15 +6846,17 @@ mod tests {
         assert!((back.velocity.z - 0.3).abs() < 1e-4);
     }
 
-    /// `MinecartFurnace` : `PushX`/`PushZ`/`Fuel` par défaut pour un wagonnet
-    /// neuf, valeurs du brut préservées ; `Passengers` brut conservé.
+    /// `MinecartFurnace` : `PushX`/`PushZ`/`Fuel` modélisés (`MinecartFurnace.java`),
+    /// défauts Vanilla pour un wagonnet neuf, aller-retour NBT ; `Passengers`
+    /// brut conservé.
     #[test]
     fn minecart_furnace_et_passagers_preserves() {
-        let cart = crate::world::vehicle::Minecart::new(
+        let uuid = [1, 2, 3, 4];
+        let mut cart = crate::world::vehicle::Minecart::new(
             crate::world::vehicle::MinecartKind::Furnace,
             Vector3::new(1.0, 70.0, 2.0),
         );
-        let fresh = minecart_entity_nbt(None, [1, 2, 3, 4], &cart);
+        let fresh = minecart_entity_nbt(None, uuid, &cart);
         assert_eq!(fresh.get("PushX"), Some(&Tag::Double(0.0)));
         assert_eq!(fresh.get("PushZ"), Some(&Tag::Double(0.0)));
         assert_eq!(fresh.get("Fuel"), Some(&Tag::Short(0)));
@@ -6045,6 +6866,8 @@ mod tests {
                 "id".to_string(),
                 Tag::String("minecraft:furnace_minecart".into()),
             ),
+            ("UUID".to_string(), Tag::IntArray(uuid.to_vec())),
+            ("Pos".to_string(), pos_list(1.0, 6.0, 2.0)),
             ("PushX".to_string(), Tag::Double(0.75)),
             ("PushZ".to_string(), Tag::Double(-0.25)),
             ("Fuel".to_string(), Tag::Short(12)),
@@ -6059,11 +6882,27 @@ mod tests {
                 },
             ),
         ]);
-        let kept = minecart_entity_nbt(Some(&raw), [1, 2, 3, 4], &cart);
+        let entity = crate::world::java::parse_entity(&raw).expect("JavaEntity furnace cart");
+        cart = minecart_from_java(&entity).expect("wagonnet fourneau");
+        assert_eq!(cart.push_x, 0.75);
+        assert_eq!(cart.push_z, -0.25);
+        assert_eq!(cart.fuel, 12);
+        let kept = minecart_entity_nbt(Some(&raw), uuid, &cart);
         assert_eq!(kept.get("PushX"), Some(&Tag::Double(0.75)));
         assert_eq!(kept.get("PushZ"), Some(&Tag::Double(-0.25)));
         assert_eq!(kept.get("Fuel"), Some(&Tag::Short(12)));
         assert_eq!(kept.get("Passengers"), raw.get("Passengers"));
+
+        // Le runtime a consommé le carburant / modifié la poussée : les
+        // champs sont réécrits fidèlement, `Passengers` reste intact.
+        cart.fuel = 0;
+        cart.push_x = 0.0;
+        cart.push_z = 1.5;
+        let updated = minecart_entity_nbt(Some(&raw), uuid, &cart);
+        assert_eq!(updated.get("PushX"), Some(&Tag::Double(0.0)));
+        assert_eq!(updated.get("PushZ"), Some(&Tag::Double(1.5)));
+        assert_eq!(updated.get("Fuel"), Some(&Tag::Short(0)));
+        assert_eq!(updated.get("Passengers"), raw.get("Passengers"));
     }
 
     /// Œil de l'Ender : `Item` brut préservé, position/mouvement/rotation
@@ -6084,6 +6923,7 @@ mod tests {
                     ("Count".to_string(), Tag::Byte(1)),
                 ]),
             ),
+            ("Owner".to_string(), Tag::IntArray(vec![7, 8, 9, 10])),
             ("KeepMe".to_string(), Tag::Int(3)),
         ]);
         let entity = crate::world::java::parse_entity(&raw).expect("JavaEntity eye");
@@ -6098,6 +6938,8 @@ mod tests {
         projectile.pitch = -12.0;
         let out = eye_of_ender_nbt(Some(&raw), uuid, &projectile);
         assert_eq!(out.get("Item"), raw.get("Item"));
+        assert_eq!(out.get("Owner"), raw.get("Owner"), "Owner brut conservé");
+        assert_eq!(out.get("KeepMe"), raw.get("KeepMe"));
         assert_eq!(out.get("KeepMe"), Some(&Tag::Int(3)));
         let rot = out.get("Rotation").and_then(Tag::as_list).unwrap();
         assert_eq!(rot[0], Tag::Float(33.0));
@@ -6329,7 +7171,15 @@ mod tests {
                             Tag::Compound(vec![("factor".to_string(), Tag::Int(2))]),
                         ),
                         ("ModData".to_string(), Tag::String("keep".into())),
-                    ])],
+                    ]),
+                    // Effet inconnu du registre : ignoré côté runtime mais
+                    // conservé brut à l'export (aucune perte de NBT moddé).
+                    Tag::Compound(vec![
+                        ("Id".to_string(), Tag::Int(999)),
+                        ("Amplifier".to_string(), Tag::Byte(2)),
+                        ("ModEffect".to_string(), Tag::String("garde".into())),
+                    ]),
+                ],
                 },
             ),
             ("UnknownCloud".to_string(), Tag::String("ok".into())),
@@ -6358,6 +7208,7 @@ mod tests {
             Some("ok")
         );
         let effects = out.get("Effects").and_then(Tag::as_list).expect("Effects");
+        assert_eq!(effects.len(), 2, "effet connu + entrée inconnue préservée");
         let effect = &effects[0];
         assert_eq!(effect.get("Id"), Some(&Tag::Int(7)));
         assert_eq!(effect.get("Amplifier"), Some(&Tag::Byte(1)));
@@ -6374,6 +7225,15 @@ mod tests {
                 .and_then(|t| t.get("factor"))
                 .and_then(Tag::as_i32),
             Some(2)
+        );
+        assert_eq!(
+            effects[1].get("Id"),
+            Some(&Tag::Int(999)),
+            "effet inconnu conservé tel quel"
+        );
+        assert_eq!(
+            effects[1].get("ModEffect").and_then(Tag::as_str),
+            Some("garde")
         );
 
         // Le runtime a tické : `Age` reflète `tickCount` (1).

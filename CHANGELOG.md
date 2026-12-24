@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Import/export Java — 2e passe (sans perte)
+- **Coffre piégé** : `trapped_chest` importé comme `ChestState` (inventaire,
+  `LootTable`, `metas`) et réexporté `minecraft:trapped_chest` ; paire
+  `chest`/`trapped_chest` distinguée (`find_partner`).
+- **Inventaires `InventoryCarrier`** : villageois (8 slots), Allay
+  (`Inventory` + `DuplicationCooldown`/`CanDuplicate`), Piglin (8 slots) relus
+  et réécrits à l'export ; `Pillager`/`WanderingTrader` préservés bruts.
+- **Véhicules** : `MinecartFurnace` (`PushX`/`PushZ`/`Fuel`) modélisé et
+  persisté ; `ItemMeta` + NBT brut par slot des bateaux/wagonnets conservés
+  (enchantements, nom, `Damage`, champs inconnus) ; `Passengers` préservé brut.
+- **Divers** : `JavaItemStack.damage` lit `tag.Damage` (1.20.1) avec repli ;
+  `Lock` décodé typé (`LockCode`) ; `AreaEffectCloud` conserve les effets
+  inconnus, `Owner`/`Potion`/`Age`/`ReapplicationDelay` bruts ; `Owner` des
+  projectiles et `TileEntityData`/`DropItem` de `falling_block` vérifiés.
+
 ### Persistance native du joueur et de la progression
 - **Sidecars du monde natif** : `player.json` (dimension, position/rotation,
   santé/absorption/invulnérabilité/feu/cooldowns/air-gel, faim avec `tickTimer`,

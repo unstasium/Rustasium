@@ -485,6 +485,15 @@ pub struct Boat {
     /// `ChestBoat` : 27 slots (`getContainerSize`, `ChestBoat.java:137-139`).
     /// Vide pour un bateau ordinaire.
     pub inventory: Vec<ItemStack>,
+    /// Métadonnées d'item par slot (`ItemMeta` : enchantements, nom, `Damage`,
+    /// trim, champs connus), alignées sur `inventory`. Alimentées à l'import
+    /// Java / au chargement natif, réécrites à l'export Anvil et persistées
+    /// via `SavedVehicleStack.meta`.
+    pub inventory_meta: Vec<Option<crate::minecraft_data::ItemMeta>>,
+    /// Compound `ItemStack` Java brut par slot (champs inconnus : lore,
+    /// attributs, `CustomModelData`…) aligné sur `inventory`. Persisté via
+    /// `SavedVehicleStack.raw` et réutilisé à l'export Anvil.
+    pub inventory_raw: Vec<Option<mc_anvil::nbt::Tag>>,
     /// Nombre de ticks consécutifs dans l'eau (diagnostic/audio).
     pub water_ticks: u32,
     /// Dernière surface d'eau détectée (diagnostic).
@@ -521,6 +530,8 @@ impl Boat {
             passengers: [None, None],
             chest: false,
             inventory: Vec::new(),
+            inventory_meta: Vec::new(),
+            inventory_raw: Vec::new(),
             water_ticks: 0,
             water_surface: None,
             delta_rotation: 0.0,
@@ -540,6 +551,8 @@ impl Boat {
         let mut boat = Self::new(kind, position);
         boat.chest = true;
         boat.inventory = vec![ItemStack::EMPTY; 27];
+        boat.inventory_meta = vec![None; 27];
+        boat.inventory_raw = vec![None; 27];
         boat
     }
 
@@ -1087,6 +1100,17 @@ pub struct Minecart {
     pub passengers: [Option<PassengerId>; 1],
     /// Contenu (taille selon [`MinecartKind::inventory_size`]).
     pub inventory: Vec<ItemStack>,
+    /// Métadonnées d'item par slot (`ItemMeta`), alignées sur `inventory`
+    /// (enchantements, nom, dégâts, trim, champs connus).
+    pub inventory_meta: Vec<Option<crate::minecraft_data::ItemMeta>>,
+    /// Compound `ItemStack` Java brut par slot (champs inconnus préservés).
+    pub inventory_raw: Vec<Option<mc_anvil::nbt::Tag>>,
+    /// `MinecartFurnace.xPush` (`PushX`, Double) : poussée horizontale.
+    pub push_x: f64,
+    /// `MinecartFurnace.zPush` (`PushZ`, Double).
+    pub push_z: f64,
+    /// `MinecartFurnace.fuel` (`Fuel`, Short) : ticks de carburant restants.
+    pub fuel: i16,
     /// Rail détecté au dernier tick (`None` hors rail).
     pub rail: Option<RailInfo>,
     /// Un rail détecteur alimenté est sous le wagonnet.
@@ -1131,6 +1155,11 @@ impl Minecart {
             on_rail: false,
             passengers: [None],
             inventory: vec![ItemStack::EMPTY; size],
+            inventory_meta: vec![None; size],
+            inventory_raw: vec![None; size],
+            push_x: 0.0,
+            push_z: 0.0,
+            fuel: 0,
             rail: None,
             detector_powered: false,
             activator_powered: false,
@@ -1198,6 +1227,12 @@ impl Minecart {
                 let moved = remaining.min(crate::inventory::MAX_STACK as u32);
                 stack.count = moved as u8;
                 self.inventory[slot] = stack;
+                if let Some(meta) = self.inventory_meta.get_mut(slot) {
+                    *meta = None;
+                }
+                if let Some(raw) = self.inventory_raw.get_mut(slot) {
+                    *raw = None;
+                }
                 remaining -= moved;
             }
         }
@@ -1266,16 +1301,22 @@ impl Minecart {
             }
         }
         // 2) slots vides.
-        for slot in &mut self.inventory {
+        for slot in 0..self.inventory.len() {
             if remaining.count == 0 {
                 break;
             }
-            if slot.is_empty() {
-                let moved = remaining.count.min(slot.max_stack());
-                *slot = ItemStack {
+            if self.inventory[slot].is_empty() {
+                let moved = remaining.count.min(self.inventory[slot].max_stack());
+                self.inventory[slot] = ItemStack {
                     count: moved,
                     ..remaining
                 };
+                if let Some(meta) = self.inventory_meta.get_mut(slot) {
+                    *meta = None;
+                }
+                if let Some(raw) = self.inventory_raw.get_mut(slot) {
+                    *raw = None;
+                }
                 remaining.count -= moved;
             }
         }
@@ -1294,6 +1335,12 @@ impl Minecart {
         }
         let out = *stack;
         *stack = ItemStack::EMPTY;
+        if let Some(meta) = self.inventory_meta.get_mut(slot) {
+            *meta = None;
+        }
+        if let Some(raw) = self.inventory_raw.get_mut(slot) {
+            *raw = None;
+        }
         Some(out)
     }
 

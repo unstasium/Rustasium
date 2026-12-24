@@ -91,10 +91,26 @@ pub fn chest_block_id() -> u16 {
     crate::minecraft_data::id_by_name("chest").unwrap_or(177)
 }
 
-/// Vrai si l'id de bloc est un coffre (seul `chest` est modélisé ; les coffres
-/// piégés ne sont pas portés).
+/// Id Prismarine de `minecraft:trapped_chest` (`TrappedChestBlockEntity`, qui
+/// étend `ChestBlockEntity` : même état `ChestState`, même inventaire 27
+/// slots). Repli documenté sur `chest_block_id()` si les données Prismarine ne
+/// sont pas chargées.
+pub fn trapped_chest_block_id() -> u16 {
+    crate::minecraft_data::id_by_name("trapped_chest").unwrap_or_else(chest_block_id)
+}
+
+/// Vrai si l'id de bloc est un coffre piégé.
+pub fn is_trapped_chest_block(id: u16) -> bool {
+    id == trapped_chest_block_id()
+}
+
+/// Vrai si l'id de bloc est un coffre (`chest` ou `trapped_chest`).
+///
+/// `TrappedChestBlockEntity` hérite de `ChestBlockEntity` : le moteur les
+/// partage dans `ChestState` (l'id Java d'origine est conservé au moment de
+/// l'export Anvil, cf. `app/java_import.rs`).
 pub fn is_chest_block(id: u16) -> bool {
-    id == chest_block_id()
+    id == chest_block_id() || is_trapped_chest_block(id)
 }
 
 /// Moitié voisine d'un coffre sur l'axe X (la paire se forme comme
@@ -105,9 +121,23 @@ pub fn find_partner(
     pos: (i32, i32, i32),
     block_at: impl Fn(i32, i32, i32) -> u16,
 ) -> Option<(i32, i32, i32)> {
+    // Vanilla ne combine pas un `chest` avec un `trapped_chest` (types de
+    // block entity distincts). Si le bloc courant est connu, la moitié
+    // voisine doit être de la même famille ; les appelants synthétiques (bloc
+    // courant absent) gardent l'ancienne tolérance.
+    let current = block_at(pos.0, pos.1, pos.2);
+    let same_family = |neighbor: u16| {
+        if current == 0 || !is_chest_block(current) {
+            is_chest_block(neighbor)
+        } else if is_trapped_chest_block(current) {
+            is_trapped_chest_block(neighbor)
+        } else {
+            neighbor == chest_block_id()
+        }
+    };
     for dx in [-1i32, 1] {
         let n = (pos.0 + dx, pos.1, pos.2);
-        if is_chest_block(block_at(n.0, n.1, n.2)) {
+        if same_family(block_at(n.0, n.1, n.2)) {
             return Some(n);
         }
     }
@@ -397,6 +427,46 @@ mod tests {
             find_partner((10, 64, 3), |_, _, z| if z == 4 { chest } else { air }),
             None
         );
+        // Un coffre piégé ne se combine pas avec un coffre normal (et
+        // inversement), mais deux coffres piégés voisins forment un couple.
+        let trapped = trapped_chest_block_id();
+        assert_eq!(
+            find_partner((10, 64, 3), |x, _, _| {
+                if x == 10 {
+                    trapped
+                } else if x == 9 || x == 11 {
+                    chest
+                } else {
+                    air
+                }
+            }),
+            None,
+            "trapped_chest + chest ne se combinent pas"
+        );
+        assert_eq!(
+            find_partner((10, 64, 3), |x, _, _| {
+                if x == 10 || x == 9 {
+                    trapped
+                } else {
+                    air
+                }
+            }),
+            Some((9, 64, 3)),
+            "deux coffres piégés se combinent"
+        );
+        assert_eq!(
+            find_partner((10, 64, 3), |x, _, _| {
+                if x == 10 {
+                    chest
+                } else if x == 11 {
+                    trapped
+                } else {
+                    air
+                }
+            }),
+            None,
+            "chest + trapped_chest ne se combinent pas"
+        );
     }
 
     #[test]
@@ -523,6 +593,9 @@ mod tests {
                 crate::minecraft_data::id_by_name("chest").unwrap()
             );
             assert!(is_chest_block(chest_block_id()));
+            assert!(is_chest_block(trapped_chest_block_id()));
+            assert!(is_trapped_chest_block(trapped_chest_block_id()));
+            assert!(!is_trapped_chest_block(chest_block_id()));
             assert!(!is_chest_block(crate::world::chunk::BLOCK_FURNACE));
         }
     }

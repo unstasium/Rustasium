@@ -482,23 +482,39 @@ fn block_entity_nbt_for(
             if state.double {
                 return None;
             }
+            // `TrappedChestBlockEntity` hérite de `ChestBlockEntity` : même
+            // état moteur, mais l'id Java d'origine (`minecraft:trapped_chest`)
+            // est conservé. Le bloc chargé fait foi ; à défaut (chunk
+            // déchargé), le NBT brut tranche.
+            let block_name = if block_id != 0 {
+                crate::minecraft_data::block_name(block_id)
+            } else {
+                ""
+            };
+            let original_id = original.and_then(|t| t.get("id")).and_then(Tag::as_str);
+            let trapped = block_name == "trapped_chest"
+                || (block_name != "chest"
+                    && original_id == Some("minecraft:trapped_chest"));
+            let chest_id = if trapped {
+                "minecraft:trapped_chest"
+            } else {
+                "minecraft:chest"
+            };
             if let Some(index) = state.loot_table {
                 // Coffre non ouvert : on conserve le NBT original **tel quel**
                 // (LootTable, LootTableSeed, CustomName…). Vanilla
                 // `trySaveLootTable` court-circuite `saveAllItems` : `Items`
                 // n'est pas réécrit tant que la table est en attente.
-                if original.and_then(|t| t.get("id")).and_then(|t| t.as_str())
-                    == Some("minecraft:chest")
-                {
+                if original_id == Some(chest_id) {
                     return original.cloned();
                 }
-                let mut tag = base("minecraft:chest");
+                let mut tag = base(chest_id);
                 if let Some(name) = crate::minecraft_data::loot::table_name(index) {
                     tag.set("LootTable", Tag::String(format!("minecraft:{name}")));
                 }
                 return Some(tag);
             }
-            Some(with_items(base("minecraft:chest")))
+            Some(with_items(base(chest_id)))
         }
         BlockEntity::Barrel(state) => {
             if let Some(index) = state.loot_table {
@@ -961,7 +977,7 @@ fn block_entity_nbt_for(
 /// la règle des BE cassées : leur NBT brut doit rester intact.
 fn imported_be_kind(id: &str) -> Option<BlockEntityKind> {
     match id {
-        "minecraft:chest" => Some(BlockEntityKind::Chest),
+        "minecraft:chest" | "minecraft:trapped_chest" => Some(BlockEntityKind::Chest),
         "minecraft:barrel" => Some(BlockEntityKind::Barrel),
         "minecraft:mob_spawner" => Some(BlockEntityKind::Spawner),
         "minecraft:hopper" => Some(BlockEntityKind::Hopper),
@@ -3195,10 +3211,15 @@ impl App {
                 }
             }
             let entity = match (&be.kind, be.id.as_str()) {
-                (JavaBeKind::Chest { items, loot_table, .. }, "minecraft:chest") => {
+                (JavaBeKind::Chest { items, loot_table, .. }, "minecraft:chest")
+                | (
+                    JavaBeKind::TrappedChest { items, loot_table, .. },
+                    "minecraft:trapped_chest",
+                ) => {
                     let mut state = ChestState::single();
                     // `ChestBlockEntity.load` : `tryLoadLootTable` présent ⇒
                     // `Items` n'est pas lu (table tirée à l'ouverture).
+                    // `TrappedChestBlockEntity` hérite du même `load`.
                     if loot_table.is_none() {
                         fill_slots(&mut state.slots, items);
                         crate::container::store_block_entity_meta(
@@ -8406,7 +8427,13 @@ mod tests {
             other => panic!("boîte de shulker attendue, obtenu {other:?}"),
         }
         assert!(block_entity::get((7, 70, 2)).is_none());
-        assert!(block_entity::get((8, 70, 2)).is_none());
+        // Coffre piégé : hérite de `ChestBlockEntity`, importé en `ChestState`.
+        match block_entity::get((8, 70, 2)) {
+            Some(BlockEntity::Chest(state)) => {
+                assert_eq!(state.slots[0].count, 2);
+            }
+            other => panic!("coffre piégé attendu, obtenu {other:?}"),
+        }
 
         let (edits, removals) = app.java_block_entity_edits();
         assert!(removals.is_empty(), "les BE brutes sans état ne sont pas retirées");
@@ -8496,6 +8523,20 @@ mod tests {
             Some(1)
         );
         assert_eq!(shulker.nbt.get("Keep").and_then(Tag::as_str), Some("ok"));
+        let trapped = edit_at(8);
+        assert_eq!(
+            trapped.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:trapped_chest")
+        );
+        assert_eq!(trapped.nbt.get("Keep").and_then(Tag::as_str), Some("ok"));
+        assert_eq!(
+            trapped
+                .nbt
+                .get("Items")
+                .and_then(Tag::as_list)
+                .map(|items| items.len()),
+            Some(1)
+        );
 
         // Table tirée côté moteur : Items réécrits, LootTableSeed retiré ;
         // verrou levé : `Lock` disparaît.
@@ -8539,6 +8580,133 @@ mod tests {
 
         crate::container::clear_all_block_entity_meta();
         block_entity::clear_registry();
+    }
+
+    /// Coffre piégé (`TrappedChestBlockEntity extends ChestBlockEntity`) :
+    /// importé comme `ChestState` (inventaire + métadonnées latérales),
+    /// exporté avec l'id `minecraft:trapped_chest` et tous les champs bruts ;
+    /// un coffre piégé posé côté moteur exporte aussi le bon id.
+    #[test]
+    fn trapped_chest_import_export_roundtrip() {
+        use mc_anvil::nbt::Tag;
+
+        let mut app = test_app();
+        let _guard = crate::world::block_entity::test_lock();
+        block_entity::clear_registry();
+        crate::container::clear_all_block_entity_meta();
+        let mut world = crate::world::world::World::new();
+        world.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::world::chunk::Chunk::new(0, 0),
+            )),
+        );
+        let trapped_block = crate::world::block_entity::chest::trapped_chest_block_id();
+        world.set_block_world(4, 100, 4, trapped_block);
+        app.world = std::sync::Arc::new(std::sync::Mutex::new(world));
+        let engine_pos = (4, 100, 4);
+        let sword = Tag::Compound(vec![
+            ("Slot".to_string(), Tag::Byte(2)),
+            (
+                "id".to_string(),
+                Tag::String("minecraft:diamond_sword".into()),
+            ),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![
+                    ("Damage".to_string(), Tag::Int(5)),
+                    ("CustomModelData".to_string(), Tag::Int(11)),
+                ]),
+            ),
+        ]);
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:trapped_chest".into()),
+            ),
+            ("x".to_string(), Tag::Int(4)),
+            ("y".to_string(), Tag::Int(36)),
+            ("z".to_string(), Tag::Int(4)),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![sword.clone()],
+                },
+            ),
+            ("Lock".to_string(), Tag::String("code_piege".into())),
+            (
+                "CustomName".to_string(),
+                Tag::String("{\"text\":\"Piège\"}".into()),
+            ),
+            ("UnknownFuture".to_string(), Tag::String("gardé".into())),
+        ]);
+        app.java_block_entity_raw.insert(engine_pos, raw.clone());
+        let parsed =
+            crate::world::java_block_entities::parse_block_entity(&raw).expect("BE piégée");
+        assert_eq!(
+            parsed.lock_code().map(|lock| lock.key),
+            Some("code_piege".to_string())
+        );
+        app.import_java_block_entities(&[parsed]);
+        match block_entity::get(engine_pos) {
+            Some(BlockEntity::Chest(state)) => {
+                assert_eq!(state.slots[2].count, 1);
+                assert_eq!(state.slots[2].damage, 5);
+            }
+            other => panic!("ChestState attendu, obtenu {other:?}"),
+        }
+        let metas = crate::container::block_entity_meta_at(engine_pos)
+            .expect("métadonnées latérales");
+        let meta = metas[2].as_ref().expect("ItemMeta slot 2");
+        assert_eq!(meta.damage, 5);
+
+        let (edits, removals) = app.java_block_entity_edits();
+        assert!(removals.is_empty(), "aucun retrait");
+        let edit = edits
+            .iter()
+            .find(|e| (e.x, e.y, e.z) == (4, 36, 4))
+            .expect("édition du coffre piégé");
+        assert_eq!(
+            edit.nbt.get("id").and_then(Tag::as_str),
+            Some("minecraft:trapped_chest")
+        );
+        assert_eq!(
+            edit.nbt.get("Lock").and_then(Tag::as_str),
+            Some("code_piege")
+        );
+        assert_eq!(
+            edit.nbt.get("CustomName").and_then(Tag::as_str),
+            Some("{\"text\":\"Piège\"}")
+        );
+        assert_eq!(
+            edit.nbt.get("UnknownFuture").and_then(Tag::as_str),
+            Some("gardé")
+        );
+        let items = edit.nbt.get("Items").and_then(Tag::as_list).expect("Items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].get("Slot"), Some(&Tag::Byte(2)));
+        assert_eq!(
+            items[0].get("tag"),
+            sword.get("tag"),
+            "tag/Damage/champs inconnus de la pile préservés"
+        );
+
+        // Coffre piégé posé côté moteur (sans NBT d'origine) : id conservé.
+        let fresh = block_entity_nbt_for(
+            engine_pos,
+            &BlockEntity::Chest(ChestState::single()),
+            None,
+            trapped_block,
+        )
+        .expect("NBT coffre piégé");
+        assert_eq!(
+            fresh.get("id").and_then(Tag::as_str),
+            Some("minecraft:trapped_chest")
+        );
+        block_entity::forget(engine_pos);
+        crate::container::clear_all_block_entity_meta();
     }
 
 }

@@ -33,7 +33,15 @@ pub fn parse_item_stack(tag: &Tag) -> Option<JavaItemStack> {
     let id = tag.get("id")?.as_str()?.to_string();
     let count = tag.get("Count").and_then(tag_i32).unwrap_or(1).max(0) as u32;
     let slot = tag.get("Slot").and_then(tag_i32).unwrap_or(0);
-    let damage = tag.get("Damage").and_then(tag_i32).unwrap_or(0);
+    // Java 1.20.1 (`ItemStack.save`) écrit `Damage` dans le compound `tag` ;
+    // le `Damage` de haut niveau (versions antérieures/outils) reste accepté en
+    // repli.
+    let damage = tag
+        .get("tag")
+        .and_then(|inner| inner.get("Damage"))
+        .and_then(tag_i32)
+        .or_else(|| tag.get("Damage").and_then(tag_i32))
+        .unwrap_or(0);
     Some(JavaItemStack {
         slot,
         id,
@@ -93,6 +101,19 @@ mod tests {
         assert_eq!(item.slot, 5);
         assert_eq!(item.damage, 12);
         assert_eq!(item.raw, tag);
+
+        // 1.20.1 : `Damage` dans `tag` (prévaut sur un éventuel haut niveau).
+        let nested = Tag::Compound(vec![
+            ("id".to_string(), Tag::String("minecraft:iron_sword".into())),
+            ("Count".to_string(), Tag::Byte(1)),
+            (
+                "tag".to_string(),
+                Tag::Compound(vec![("Damage".to_string(), Tag::Int(33))]),
+            ),
+        ]);
+        let item = parse_item_stack(&nested).unwrap();
+        assert_eq!(item.damage, 33);
+        assert_eq!(item.raw, nested);
     }
 
     /// Mapping des slots Java (armure 100..103, off-hand 150/-106) vers le
