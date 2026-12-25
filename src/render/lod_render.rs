@@ -14,17 +14,25 @@
 //     colonne avec `instance = index de la colonne` (origines compactées dans
 //     un buffer storage mis à jour seulement quand la liste change).
 //
-// Colonnes lointaines (`distant`) : au-delà des chunks streamés, `sync` génère
-// les colonnes LOD directement depuis le worldgen (`build_worldgen_column_lod`)
-// anneau par anneau (rayon `near_radius + 1` → `max_radius`), au budget
-// `LOD_BUILDS_PER_FRAME`, sans générer de chunk complet. Quand un chunk réel
-// arrive pour la même clé, sa colonne LOD est remplacée par le maillage exact
-// du chunk (révision suivie) ; au déchargement, la colonne redevient lointaine.
+// Colonnes lointaines (`distant`) : au-delà des chunks streamés, `sync`
+// demande les colonnes LOD du worldgen (`world::lod_worker`, pool de workers
+// dédié, anneau par anneau rayon `near_radius + 1` → `max_radius`, plafonné
+// par `DEFAULT_MAX_LOD_IN_FLIGHT` tâches en vol), sans générer de chunk
+// complet ni bloquer le thread principal. Les meshes terminés passent par le
+// cache CPU borné `LodStore` (`memory_budget_bytes`), puis sont téléversés au
+// budget `LOD_BUILDS_PER_FRAME` par frame. Quand un chunk réel arrive pour la
+// même clé, sa colonne LOD est remplacée par le maillage exact du chunk
+// (révision suivie) ; au déchargement, la colonne redevient lointaine.
 //
 // Écarts documentés :
 //   · le maillage LOD reste la coque de surface de `world::lod` (pas de
 //     grottes ni de teinte biome fine : palette de sol par biome pour les
 //     colonnes lointaines) ;
+//   · seules les colonnes **lointaines** sont déportées sur les workers ; les
+//     colonnes de chunks chargés sont extraites sur le thread principal
+//     (`World::build_lod_column`, verrou du chunk) ;
+//   · aucune priorisation fine des tâches en vol : les anneaux proches sont
+//     soumis d'abord et le canal FIFO conserve globalement cet ordre ;
 //   · l'éclairage est échantillonné en un point par cellule (air au-dessus de
 //     la surface) et appliqué par la lightmap `@group(1)` ; les flancs
 //     réutilisent la lumière de la cellule de surface ;
@@ -32,12 +40,15 @@
 //   · le nombre de colonnes GPU est plafonné par `MAX_LOD_COLUMNS` (les
 //     anneaux les plus proches sont prioritaires).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use wgpu::util::DeviceExt;
 
 use crate::render::draw::Frustum;
-use crate::world::lod::{LodMesh, LodSettings, LodVertex};
+use crate::world::lod::{LodMesh, LodSettings, LodStore, LodVertex};
+use crate::world::lod_worker::{
+    DistantLodWorkers, LodJob, DEFAULT_LOD_WORKERS, DEFAULT_MAX_LOD_IN_FLIGHT,
+};
 use crate::world::world::{ChunkKey, World};
 
 /// Source WGSL de la couche LOD (validée par `shader_validation.rs`).
@@ -289,6 +300,15 @@ pub struct LodLayer {
     /// Dernier centre utilisé pour le balayage lointain (réinitialise
     /// `distant_ring` après un déplacement important).
     distant_center: Option<ChunkKey>,
+    /// Cache CPU borné des meshes lointains (LRU) : un mesh généré par les
+    /// workers y reste après élagage GPU et évite toute régénération.
+    store: LodStore,
+    /// Pool de workers de génération lointaine, créé au premier besoin.
+    distant_workers: Option<DistantLodWorkers>,
+    /// Tâches lointaines en vol : clé → `(stride, révision)`.
+    pending_distant: HashMap<ChunkKey, (u8, u64)>,
+    /// Clés dont le mesh est prêt dans `store` et attend son téléversement.
+    ready_distant: VecDeque<ChunkKey>,
     pub uploaded_columns: u64,
     pub uploaded_bytes: u64,
     pub distant_built: u64,
@@ -315,6 +335,10 @@ impl LodLayer {
             visible: Vec::new(),
             distant_ring: 0,
             distant_center: None,
+            store: LodStore::default(),
+            distant_workers: None,
+            pending_distant: HashMap::new(),
+            ready_distant: VecDeque::new(),
             uploaded_columns: 0,
             uploaded_bytes: 0,
             distant_built: 0,
@@ -454,20 +478,96 @@ impl LodLayer {
             built += 1;
         }
 
-        // Colonnes lointaines : compléter les anneaux au-delà du rayon chargé,
-        // du plus proche au plus loin, sans générer de chunk complet.
+        // Colonnes lointaines : la génération worldgen est déportée sur les
+        // workers (`world::lod_worker`) ; le thread principal ne fait que
+        // soumettre les anneaux proches et téléverser les meshes prêts.
+        let seed = world.generator.seed();
+        let dimension = world.dimension;
+        self.store.set_budget(settings.memory_budget_bytes);
+        self.store.prune_outside(center, settings.max_radius);
+        self.ready_distant
+            .retain(|&key| settings.enabled && settings.stride_for_key(center, key).is_some());
+
+        // 1. Résultats des workers → cache CPU borné (aucun blocage).
+        let drained = match self.distant_workers.as_mut() {
+            Some(workers) => workers.drain_ready(DEFAULT_MAX_LOD_IN_FLIGHT),
+            None => Vec::new(),
+        };
+        for result in drained {
+            if self.pending_distant.get(&result.key) == Some(&(result.stride, result.revision)) {
+                self.pending_distant.remove(&result.key);
+            }
+            if !settings.enabled {
+                continue;
+            }
+            let Some(stride) = settings.stride_for_key(center, result.key) else {
+                continue;
+            };
+            // Un chunk réel a remplacé la colonne entre-temps : le chemin des
+            // chunks chargés fait foi.
+            if world.chunks.contains_key(&result.key) {
+                continue;
+            }
+            if !result.matches(result.key, stride, result.revision, seed, dimension) {
+                continue; // résultat obsolète (graine, dimension ou stride changés)
+            }
+            let Some(mesh) = result.mesh else {
+                continue;
+            };
+            let key = result.key;
+            if self.store.insert(key, result.revision, mesh)
+                && !self.ready_distant.contains(&key)
+            {
+                self.ready_distant.push_back(key);
+            }
+        }
+
+        // 2. Téléversement GPU des colonnes prêtes, dans le budget par frame.
         let mut remaining = budget.saturating_sub(built);
-        if settings.enabled && remaining > 0 && self.columns.len() < MAX_LOD_COLUMNS {
-            let seed = world.generator.seed();
-            let dimension = world.dimension;
+        while remaining > 0 {
+            let Some(key) = self.ready_distant.pop_front() else {
+                break;
+            };
+            if !settings.enabled {
+                continue;
+            }
+            let Some(stride) = settings.stride_for_key(center, key) else {
+                continue;
+            };
+            if world.chunks.contains_key(&key) || self.columns.contains_key(&key) {
+                continue;
+            }
+            if self.columns.len() >= MAX_LOD_COLUMNS {
+                self.ready_distant.push_front(key);
+                break;
+            }
+            let revision = distant_revision(seed, dimension, stride);
+            let Some(mesh) = self.store.get(key, revision) else {
+                continue; // évincé faute de budget mémoire : sera redemandé
+            };
+            let mut column = upload_column(device, key, &mesh);
+            if let Some(buffers) = &column.buffers {
+                self.uploaded_bytes += (mesh.vertices.len() * std::mem::size_of::<LodVertex>()
+                    + mesh.indices.len() * std::mem::size_of::<u32>())
+                    as u64;
+                self.uploaded_columns += 1;
+                let _ = buffers;
+            }
+            column.distant = true;
+            self.columns.insert(key, column);
+            self.order_dirty = true;
+            self.distant_built += 1;
+            built += 1;
+            remaining -= 1;
+        }
+
+        // 3. Soumission des anneaux lointains (du plus proche au plus loin),
+        // sans générer de chunk complet ni bloquer le thread principal.
+        if settings.enabled && self.columns.len() < MAX_LOD_COLUMNS {
             let max_radius = settings.max_radius;
             let mut ring = self.distant_ring.max(settings.near_radius + 1);
             let mut scanned = 0usize;
-            while ring <= max_radius
-                && remaining > 0
-                && scanned < LOD_DISTANT_SCAN_BUDGET
-                && self.columns.len() < MAX_LOD_COLUMNS
-            {
+            while ring <= max_radius && scanned < LOD_DISTANT_SCAN_BUDGET {
                 let mut ring_complete = true;
                 for key in crate::world::streaming::ring_columns(center, ring) {
                     if scanned >= LOD_DISTANT_SCAN_BUDGET {
@@ -481,40 +581,48 @@ impl LodLayer {
                     if world.chunks.contains_key(&key) {
                         continue; // géré par le chemin des chunks chargés
                     }
-                    if self.columns.get(&key).is_some_and(|c| {
-                        c.distant && c.stride == stride
-                    }) {
+                    if self
+                        .columns
+                        .get(&key)
+                        .is_some_and(|c| c.distant && c.stride == stride)
+                    {
                         continue;
-                    }
-                    if remaining == 0 {
-                        ring_complete = false;
-                        break;
-                    }
-                    if self.columns.len() >= MAX_LOD_COLUMNS {
-                        ring_complete = false;
-                        break;
                     }
                     let revision = distant_revision(seed, dimension, stride);
-                    let Some(mesh) = crate::world::lod::build_worldgen_column_lod(
-                        seed, dimension, key, stride, revision,
-                    ) else {
-                        continue;
-                    };
-                    let mut column = upload_column(device, key, &mesh);
-                    if let Some(buffers) = &column.buffers {
-                        self.uploaded_bytes +=
-                            (mesh.vertices.len() * std::mem::size_of::<LodVertex>()
-                                + mesh.indices.len() * std::mem::size_of::<u32>())
-                                as u64;
-                        self.uploaded_columns += 1;
-                        let _ = buffers;
+                    if self.pending_distant.get(&key) == Some(&(stride, revision)) {
+                        continue; // déjà en cours de génération
                     }
-                    column.distant = true;
-                    self.columns.insert(key, column);
-                    self.order_dirty = true;
-                    self.distant_built += 1;
-                    built += 1;
-                    remaining -= 1;
+                    if self.ready_distant.contains(&key) {
+                        continue; // mesh prêt, en attente de téléversement
+                    }
+                    if self.store.get(key, revision).is_some() {
+                        self.ready_distant.push_back(key);
+                        continue;
+                    }
+                    if self.columns.len() + self.pending_distant.len() >= MAX_LOD_COLUMNS {
+                        ring_complete = false;
+                        break;
+                    }
+                    let workers = self
+                        .distant_workers
+                        .get_or_insert_with(|| DistantLodWorkers::new(DEFAULT_LOD_WORKERS));
+                    if workers.in_flight() >= DEFAULT_MAX_LOD_IN_FLIGHT {
+                        ring_complete = false;
+                        break;
+                    }
+                    let job = LodJob {
+                        key,
+                        stride,
+                        revision,
+                        seed,
+                        dimension,
+                    };
+                    if workers.submit(job) {
+                        self.pending_distant.insert(key, (stride, revision));
+                    } else {
+                        ring_complete = false;
+                        break;
+                    }
                 }
                 if ring_complete {
                     ring += 1;

@@ -21,6 +21,9 @@
 // est **pur et déterministe** (aucun accès GPU), donc exécutable dans les
 // workers de streaming en arrière-plan : seule la lecture du `Chunk` est
 // nécessaire, le cache `LodStore` borne la mémoire côté thread principal.
+// Les colonnes lointaines (sans chunk chargé) sont générées par
+// `world::lod_worker` sur des threads dédiés puis mises en cache dans
+// `LodStore` avant téléversement.
 //
 // Parité 1:1 : la résolution pleine (`LodSettings::stride_at` renvoie `None`)
 // reste le maillage habituel par section 16³ (`render`/`AsyncMesher`) ; la LOD

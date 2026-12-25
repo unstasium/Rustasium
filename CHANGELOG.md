@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Moteur : génération LOD lointaine déportée sur workers + cache CPU borné
+- **Pool de workers dédié** (`world/lod_worker.rs`, `world/mod.rs`) : nouveau
+  module `DistantLodWorkers` (2 threads `mcrs-lod-*` par défaut, canal de
+  tâches FIFO, `DEFAULT_MAX_LOD_IN_FLIGHT = 24` tâches en vol) qui exécute
+  `build_worldgen_column_lod` hors du thread principal ; chaque worker réutilise
+  son générateur worldgen thread-local. `LodJob`/`LodJobResult` portent
+  `key/stride/revision/seed/dimension`, `matches` écarte les résultats obsolètes
+  (graine, dimension, résolution ou révision changées) et `Drop` ferme le canal
+  puis joint tous les workers (aucun thread orphelin).
+- **Couche GPU LOD asynchrone** (`render/lod_render.rs`) : `LodLayer::sync`
+  draine les résultats prêts sans jamais bloquer, les insère dans `LodStore`
+  borné par `memory_budget_bytes` (`prune_outside` au rayon maximal), puis
+  téléverse au plus `LOD_BUILDS_PER_FRAME` colonnes par frame ; les anneaux
+  lointains soumettent des tâches (sans re-soumettre une clé en vol ni une clé
+  prête en cache) au lieu de générer/pousser le terrain sur le thread
+  principal. Un chunk réel chargé reprend toujours la main sur la colonne
+  lointaine ; les scènes désactivées (`enabled = false`) n'utilisent aucun
+  worker. Écarts mis à jour dans les en-têtes (`lod_render.rs`, `lod.rs`).
+- **Tests** : `world::lod_worker::tests` (3 : meshes identiques au calcul
+  synchrone, Nether sans LOD + capacité en vol bornée, `Drop` qui joint
+  proprement) ; suites `lod` (21 passés, 2 benchs ignorés), `render::lod_render`
+  (5) et `world::lod` (10) vertes.
+- **Mesure reproductible** (`lod_worker_bench`, ignoré) : 8 colonnes stride 8 —
+  calcul synchrone bloquant **59,37 ms** sur le thread appelant, contre
+  **0,009 ms** de soumission (attente workers 50,75 ms en arrière-plan, 2
+  workers). Le thread principal ne paie plus la génération worldgen LOD.
+
 ### Rendu : faisceau de passerelle de l'End (spawn magenta / cooldown violet)
 - **Faisceau `TheEndGatewayRenderer`** (`render/block_entity.rs`, `app/frame.rs`,
   `world/block_entity/end_gateway.rs`) : la passerelle de l'End émet désormais
