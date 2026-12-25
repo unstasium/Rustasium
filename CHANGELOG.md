@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Animations : coup de mêlée des mobs (`swingTime` / `attackAnim`)
+- **`LivingEntity.swing` / `updateSwingTime` / `getAttackAnim`** portés sur
+  `Mob` : champs `swing_time`, `swinging`, `attack_anim`, `o_attack_anim` ;
+  amorce `-1` puis incrément par tick, remise à zéro à
+  `getCurrentSwingDuration()` (6 ticks, `6 − (1 + amp)` avec Haste,
+  `6 + (1 + amp) × 2` avec Mining Fatigue), réamorçage refusé dans la
+  première moitié (`swingTime >= duration / 2`).
+- **Déclenchement** : `Mob::melee_attack_damage` remplace les appels aux
+  dégâts de mêlée des mobs (`MeleeAttackGoal.checkAndPerformAttack` /
+  `MeleeAttack` : `swing(MAIN_HAND)` avant `doHurtTarget`) — mêlée générique,
+  golem de fer, ravager, loup, zombie, piglin/brute, chèvre, blaze, slime,
+  axolotl, warden (branche `MeleeAttack` ; le sonic boom ne balance pas).
+- **Rendu** : `EntityAnimationState::attack_ticks` alimenté depuis
+  `attack_anim` / `attack_anim_at(partial)` (les modèles humanoïdes, zombies,
+  squelettes, illagers et piglins utilisent déjà l'API).
+- **Test** : `animation_coup_de_melee_swing_time`.
+- **Écarts restants** : les attaques scriptées hors mêlée (projectiles,
+  souffle, langue de grenouille) ne déclenchent pas de swing ; `swing()`
+  n'est pas persisté en NBT (comme un état d'animation Vanilla) ; le
+  `LeftHanded` des mobs n'est toujours pas modélisé.
+
 ### Entonnoirs : block entity non conteneur ignoré et double coffre du wagonnet-entonnoir
 - **`HopperBlockEntity.getContainerAt`** : un block entity au-dessus qui
   n'implémente pas `Container` (panneau, générateur, cloche, table

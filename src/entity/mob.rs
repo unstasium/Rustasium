@@ -4118,6 +4118,16 @@ pub struct Mob {
     /// [`HURT_DURATION`] par le point unique de dégâts [`Mob::hurt`] et
     /// décrémenté à chaque tick (`LivingEntity.baseTick`, l. 394-396).
     pub hurt_time: i32,
+    /// `LivingEntity.swingTime` : progression du coup en ticks (`-1` à
+    /// l'amorce par [`Mob::swing`], puis `0..swing_duration`).
+    pub swing_time: i32,
+    /// `LivingEntity.swinging` : un coup est en cours (`LivingEntity.swing`).
+    pub swinging: bool,
+    /// `LivingEntity.attackAnim` : `swingTime / getCurrentSwingDuration()`.
+    pub attack_anim: f32,
+    /// `LivingEntity.oAttackAnim` : valeur au tick précédent pour
+    /// [`Mob::attack_anim_at`] (`LivingEntity.getAttackAnim(partialTick)`).
+    pub o_attack_anim: f32,
     /// `LivingEntity.deathTime` : ticks écoulés depuis la mort (0..=`DEATH_TICKS`).
     /// Incrémenté par [`Mob::tick_death`] (`LivingEntity.tickDeath`, l. 538-543) ;
     /// le mob n'est retiré qu'à `death_time >= 20`.
@@ -6641,6 +6651,10 @@ impl Mob {
             prev_head_pitch: 0.0,
             health,
             hurt_time: 0,
+            swing_time: 0,
+            swinging: false,
+            attack_anim: 0.0,
+            o_attack_anim: 0.0,
             death_time: 0,
             death_loot_dropped: false,
             fire_ticks: 0,
@@ -9205,6 +9219,13 @@ impl Mob {
             self.tick_death();
             return None;
         }
+        // `LivingEntity.tick` : `oAttackAnim = attackAnim` puis
+        // `LivingEntity.aiStep` → `updateSwingTime()`. Placé avant l'IA :
+        // un coup déclenché par un but ce tick démarre son animation au tick
+        // suivant, exactement comme Vanilla (`MeleeAttackGoal.tick` tourne
+        // après `aiStep`).
+        self.o_attack_anim = self.attack_anim;
+        self.update_swing_time();
         // `Strider.tick` (Strider.java:271-314) : suffocation hors lave avant
         // `super.tick()` (le modificateur de vitesse de `setSuffocating` est
         // lu par l'IA du tick) et sons happy/retreat sous tentation/panique.
@@ -11431,6 +11452,7 @@ impl Mob {
                     // `Warden.doHurtTarget` : coup 30, impact 10, animation 4,
                     // `SonicBoom.setCooldown(40)` ; `MeleeAttack` 18 ticks.
                     w.attack_animation = WARDEN_MELEE_ATTACK_COOLDOWN;
+                    self.swing();
                     w.push_sound("entity.warden.attack_impact", 10.0);
                     w.sonic_cooldown = WARDEN_SONIC_BOOM_COOLDOWN;
                     self.yaw = yaw_between(
@@ -12404,7 +12426,7 @@ impl Mob {
                 if self.ai.attack_cooldown <= 0
                     && self.brain_sees_point(&*world, target_eye)
                 {
-                    let damage = self.modified_attack_damage(2.0);
+                    let damage = self.melee_attack_damage(2.0);
                     self.ai.attack_cooldown = 20;
                     self.pending_sounds.push("entity.axolotl.attack");
                     // `Mob.doHurtTarget` sans `ATTACK_KNOCKBACK` (attribut 0) :
@@ -13078,7 +13100,7 @@ impl Mob {
                 if let Some((tpos, tw, th, tvel, tground)) = target_info {
                     let target_aabb = Aabb::new(Point3::new(tpos.x, tpos.y, tpos.z), tw, th);
                     if self.aabb().intersects(&target_aabb) {
-                        let damage = self.modified_attack_damage(if self.baby {
+                        let damage = self.melee_attack_damage(if self.baby {
                             GOAT_BABY_ATTACK_DAMAGE
                         } else {
                             GOAT_ATTACK_DAMAGE
@@ -16068,7 +16090,7 @@ impl Mob {
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                 if self.ai.attack_cooldown <= 0 && visible {
                     let damage =
-                        self.modified_attack_damage(self.piglin_brute_main_hand_damage());
+                        self.melee_attack_damage(self.piglin_brute_main_hand_damage());
                     self.ai.attack_cooldown = PIGLIN_BRUTE_MELEE_ATTACK_COOLDOWN;
                     st.unreachable_ticks = 0;
                     if target_is_player {
@@ -16966,7 +16988,7 @@ impl Mob {
                 );
                 self.ai.pending_mob_attack = Some(MobAttack {
                     target: target.index,
-                    damage: self.modified_attack_damage(PIGLIN_ATTACK_DAMAGE),
+                    damage: self.melee_attack_damage(PIGLIN_ATTACK_DAMAGE),
                     knockback,
                     poison_ticks: 0,
                 });
@@ -17020,6 +17042,8 @@ impl Mob {
             self.tick_death();
             return None;
         }
+        self.o_attack_anim = self.attack_anim;
+        self.update_swing_time();
         self.tick_fire(world);
         self.tick_sun_burn(world);
         self.tick_mob_effects();
@@ -18504,7 +18528,7 @@ impl Mob {
                         self.position.z - p.position.z,
                     );
                     self.ai.pending_knockback = Some(knockback);
-                    melee = Some(self.modified_attack_damage(BLAZE_ATTACK_DAMAGE));
+                    melee = Some(self.melee_attack_damage(BLAZE_ATTACK_DAMAGE));
                 }
                 let speed = self.movement_speed();
                 if !self.follow_target(world, target, speed) {
@@ -22598,7 +22622,7 @@ impl Mob {
                     ATTACK_DAMAGE_MIN
                         + rand01(&mut self.rng) * (ATTACK_DAMAGE_MAX - ATTACK_DAMAGE_MIN)
                 };
-                let damage = self.modified_attack_damage(raw);
+                let damage = self.melee_attack_damage(raw);
                 // `LivingEntity.doHurtTarget` : `setLastHurtMob(target)`.
                 self.ai.last_hurt_mob = Some(target.id);
                 self.ai.last_hurt_mob_timestamp = self.age_ticks;
@@ -22682,6 +22706,65 @@ impl Mob {
     /// `+3 × niveau` / `−4 × niveau`), bornés à 0.
     pub fn modified_attack_damage(&self, base: f32) -> f32 {
         (base + crate::entity::effect::attack_damage_modifier(&self.effects)).max(0.0)
+    }
+
+    /// `LivingEntity.getCurrentSwingDuration()` : 6 ticks, réduit par Haste
+    /// (`6 − (1 + amplificateur)`) ou allongé par Mining Fatigue
+    /// (`6 + (1 + amplificateur) × 2`).
+    pub fn swing_duration(&self) -> i32 {
+        if let Some(effect) = self.effects.get("minecraft:haste") {
+            (6 - (1 + effect.amplifier)).max(1)
+        } else if let Some(effect) = self.effects.get("minecraft:mining_fatigue") {
+            6 + (1 + effect.amplifier) * 2
+        } else {
+            6
+        }
+    }
+
+    /// `LivingEntity.swing(InteractionHand.MAIN_HAND)` : amorce un coup
+    /// (`swingTime = -1`, `swinging = true`) sauf si le coup précédent est
+    /// encore dans sa première moitié (`swingTime >= duration / 2`) ou déjà
+    /// négatif.
+    pub fn swing(&mut self) {
+        let duration = self.swing_duration();
+        if !self.swinging || self.swing_time >= duration / 2 || self.swing_time < 0 {
+            self.swing_time = -1;
+            self.swinging = true;
+        }
+    }
+
+    /// `LivingEntity.updateSwingTime()` : avance `swingTime` et recalcule
+    /// `attackAnim`.
+    fn update_swing_time(&mut self) {
+        let duration = self.swing_duration().max(1);
+        if self.swinging {
+            self.swing_time += 1;
+            if self.swing_time >= duration {
+                self.swing_time = 0;
+                self.swinging = false;
+            }
+        } else {
+            self.swing_time = 0;
+        }
+        self.attack_anim = self.swing_time as f32 / duration as f32;
+    }
+
+    /// `LivingEntity.getAttackAnim(partialTick)` : interpole `oAttackAnim` →
+    /// `attackAnim`, en ajoutant 1 quand l'animation vient de boucler.
+    pub fn attack_anim_at(&self, partial: f32) -> f32 {
+        let mut f = self.attack_anim - self.o_attack_anim;
+        if f < 0.0 {
+            f += 1.0;
+        }
+        self.o_attack_anim + f * partial.clamp(0.0, 1.0)
+    }
+
+    /// Coup de mêlée d'un mob : `MeleeAttackGoal.checkAndPerformAttack` /
+    /// `MeleeAttack` appellent `mob.swing(MAIN_HAND)` juste avant
+    /// `mob.doHurtTarget(...)`. Retourne les dégâts modifiés (Force/Faiblesse).
+    pub fn melee_attack_damage(&mut self, base: f32) -> f32 {
+        self.swing();
+        self.modified_attack_damage(base)
     }
 
     /// `MeleeAttackGoal` : poursuite dans `FOLLOW_RANGE` (chemin A* autour des
@@ -22835,7 +22918,7 @@ impl Mob {
                         ATTACK_DAMAGE_MIN
                             + rand01(&mut self.rng) * (ATTACK_DAMAGE_MAX - ATTACK_DAMAGE_MIN)
                     };
-                    let damage = self.modified_attack_damage(dmg);
+                    let damage = self.melee_attack_damage(dmg);
                     // `CaveSpider.doHurtTarget` (CaveSpider.java:30-49) :
                     // Poison 7 s (Normal) / 15 s (Hard), aucun en Easy.
                     if self.kind == MobKind::CaveSpider && damage > 0.0 {
@@ -22892,7 +22975,7 @@ impl Mob {
                 }
                 self.pending_sounds.push("entity.iron_golem.attack");
                 let raw_damage = iron_golem_attack_damage(&mut self.rng);
-                let damage = self.modified_attack_damage(raw_damage);
+                let damage = self.melee_attack_damage(raw_damage);
                 let mut knockback = projectile::knockback_velocity(
                     target.velocity,
                     target.on_ground,
@@ -23353,7 +23436,7 @@ impl Mob {
                     ATTACK_COOLDOWN_TICKS,
                 );
                 let damage = self
-                    .modified_attack_damage(behaviors::slime_attack_damage(magma, self.size));
+                    .melee_attack_damage(behaviors::slime_attack_damage(magma, self.size));
                 if let Some(snap) = target_snapshot.as_ref() {
                     if !snap.is_player() {
                         let knockback = projectile::knockback_velocity(
@@ -24283,6 +24366,7 @@ impl Mob {
         } else {
             0.0
         };
+        visual.animation.attack_ticks = self.attack_anim_at(a);
         visual.animation.death_time =
             ((self.death_time as f32 + a) / DEATH_TICKS as f32).clamp(0.0, 1.0);
         if self.kind == MobKind::Panda {
@@ -24524,6 +24608,7 @@ impl Mob {
         // `deathTime`) : 0 = aucun effet, donc aucun changement pour un mob
         // intact.
         animation.hurt_time = self.hurt_time as f32 / HURT_DURATION as f32;
+        animation.attack_ticks = self.attack_anim;
         animation.death_time = self.death_time as f32 / DEATH_TICKS as f32;
         animation.sitting = self.in_sitting_pose;
         animation.eating = self.ai.eat_ticks > 0;
@@ -33857,4 +33942,68 @@ mod brain_v3_tests {
         assert_eq!(turtle.turtle.as_ref().unwrap().lay_egg_counter, 0);
         assert!(!turtle.render_visuals().animation.turtle_laying_egg);
     }
+    /// `LivingEntity.swing` / `updateSwingTime` / `getAttackAnim` : un coup de
+    /// mêlée (`melee_attack_damage`) amorce l'animation, avance
+    /// `swingTime/attackAnim` à chaque tick, s'interrompt à `duration`, est
+    /// accéléré par Haste et ralenti par Mining Fatigue ; le rendu expose
+    /// `attack_ticks` interpolé.
+    #[test]
+    fn animation_coup_de_melee_swing_time() {
+        data();
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        assert!(!mob.swinging && mob.attack_anim == 0.0);
+        let dmg = mob.melee_attack_damage(3.0);
+        assert!(dmg >= 3.0);
+        assert!(mob.swinging, "swing amorcé par le coup");
+        assert_eq!(mob.swing_time, -1);
+        assert_eq!(mob.swing_duration(), 6);
+        // 1er tick : swingTime -1 → 0, attackAnim 0.
+        mob.o_attack_anim = mob.attack_anim;
+        mob.update_swing_time();
+        assert_eq!(mob.swing_time, 0);
+        assert_eq!(mob.attack_anim, 0.0);
+        // Ticks suivants : 1/6, 2/6, … puis retour au repos à 6.
+        mob.o_attack_anim = mob.attack_anim;
+        mob.update_swing_time();
+        assert_eq!(mob.swing_time, 1);
+        assert!((mob.attack_anim - 1.0 / 6.0).abs() < 1e-6);
+        // Interpolation `oAttackAnim` → `attackAnim`.
+        assert!((mob.attack_anim_at(0.5) - 1.0 / 12.0).abs() < 1e-6);
+        assert!((mob.render_visuals_at(0.5).animation.attack_ticks - 1.0 / 12.0).abs() < 1e-6);
+        for _ in 0..5 {
+            mob.o_attack_anim = mob.attack_anim;
+            mob.update_swing_time();
+        }
+        assert!(!mob.swinging);
+        assert_eq!(mob.swing_time, 0);
+        assert_eq!(mob.attack_anim, 0.0);
+        // Un second coup dans la première moitié ne réinitialise pas.
+        mob.swing();
+        mob.update_swing_time();
+        mob.update_swing_time();
+        assert_eq!(mob.swing_time, 1);
+        mob.swing();
+        assert_eq!(mob.swing_time, 1, "coup au-delà de duration/2 ignoré");
+        // Haste (amp 1) : durée 6 − 2 = 4 ; Mining Fatigue (amp 0) : 8.
+        mob.effects.add(crate::entity::effect::ActiveEffect {
+            id: "minecraft:haste".to_string(),
+            amplifier: 1,
+            duration: 100,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        assert_eq!(mob.swing_duration(), 4);
+        mob.effects.remove("minecraft:haste");
+        mob.effects.add(crate::entity::effect::ActiveEffect {
+            id: "minecraft:mining_fatigue".to_string(),
+            amplifier: 0,
+            duration: 100,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        assert_eq!(mob.swing_duration(), 8);
+    }
+
 }

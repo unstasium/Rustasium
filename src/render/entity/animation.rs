@@ -19,8 +19,10 @@
 // axolotl, sorcière, chèvre, état d'eau/sol/monture/agressivité, renard,
 // lapin, calmar, tortue, ours polaire, équidés/chameau…).
 // Écarts restants documentés (aucune invention) :
-//   - `attack_ticks` (progression de swing `LivingEntity.attackAnim`) n'a pas
-//     de compteur dans `Mob` : les coups de mêlée gardent 0 ;
+//   - les coups des mobs alimentent `attack_ticks` via `Mob::melee_attack_damage`
+//     (`swing()` + `update_swing_time`), mais les attaques scriptées qui ne
+//     passent pas par ce point (tir, souffle, tongue de grenouille) ne
+//     déclenchent pas de swing, comme Vanilla ;
 //   - `fox_*` : compteurs/interpolation portés (`FoxAnimState`), mais les buts
 //     `FaceplantGoal`/`StalkPreyGoal`/`SleepGoal` ne sont pas câblés au
 //     sélecteur moteur → `faceplanted`/`interested`/`crouching` viennent de
