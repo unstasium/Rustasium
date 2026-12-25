@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Moteur : éclairage lightmap fidèle de la couche LOD lointaine
+- **Lumière échantillonnée** (`world/lod.rs`) : chaque cellule LOD lit la
+  lumière Vanilla au-dessus de sa surface (`Chunk::get_light`, air au-dessus
+  du sol ou de l'eau) et la stocke dans l'octet alpha du sommet compact
+  `LodVertex` (`sky << 4 | block`) ; les colonnes lointaines générées depuis le
+  worldgen utilisent le plein ciel (`FULL_SKY`). Les clés de fusion gloutonne
+  (dessus et flancs) intègrent la lumière pour ne jamais mélanger deux
+  cellules d'éclairage différent ; les flancs réutilisent la lumière de la
+  cellule de surface (documenté).
+- **Shader et pipeline** (`render/lod.wgsl`, `render/lod_render.rs`,
+  `render/mod.rs`, `render/passes.rs`) : `lod.wgsl` décode la lumière packée et
+  échantillonne la lightmap 16×16 `@group(1)` partagée (jour/nuit, pluie/orage,
+  torches et lave, gamma, vision nocturne, Darkness), comme les chunks pleine
+  résolution ; le pipeline LOD déclare le layout lightmap et la passe terrain
+  lie le bind group lumière.
+- **Tests** : `lumiere_echantillonnee_packee_et_non_fusionnee` (lecture exacte
+  de la lumière, non-fusion inter-lumières, colonne par défaut en plein ciel),
+  mise à jour de `maillage_plat_grosseur_et_bornes`, validation naga de
+  `lod.wgsl` ; suites `lod` (19) et `tous_les_shaders_wgsl_compilent` vertes.
+
 ### Moteur : LOD lointain généré depuis le worldgen + alignement vertical corrigé
 - **Alignement vertical LOD** (`world/lod.rs`) : le maillage LOD utilise
   désormais directement l'index local du chunk (`y = 0..384`, comme le mesher

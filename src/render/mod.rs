@@ -778,6 +778,7 @@ impl Renderer {
         let lod_pipeline = lod_render::create_pipeline(
             &device,
             &lod_bind_group_layout,
+            &lightmap_bind_group_layout,
             config.format,
         );
         let lod_origins_buffer = lod_render::create_origins_buffer(&device);

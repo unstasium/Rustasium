@@ -38,7 +38,10 @@
 //     carte du bloc reste la référence ;
 //   - le relief du dessous (grottes, surplombs) n'est pas représenté : la LOD
 //     est une coque de surface vue de loin ;
-//   - l'éclairage n'est pas échantillonné (ombrage directionnel fixe) ;
+//   - l'éclairage est échantillonné en **un point par cellule** (air au-dessus
+//     de la surface, `sky << 4 | block`) et appliqué par la lightmap côté
+//     shader (`lod.wgsl`), au lieu d'une lumière par sommet du mesher complet ;
+//     les flancs d'une cellule réutilisent la lumière de sa surface ;
 //   - au-delà des chunks chargés, `build_worldgen_column_lod` échantillonne le
 //     worldgen (hauteur de surface + biome, sans générer le chunk) pour les
 //     colonnes lointaines : la palette de surface y est approchée par biome
@@ -150,11 +153,16 @@ pub fn normalize_stride(stride: u8) -> u8 {
 }
 
 /// Sommet LOD compact (16 octets) : position locale à la colonne
-/// (`x`, `z` dans `0..=16`, `y` en coordonnée monde) et couleur RGBA.
+/// (`x`, `z` dans `0..=16`, `y` en coordonnée monde), couleur RGB de carte
+/// (`color[0..3]`) et lumière packée Vanilla dans l'octet alpha
+/// (`sky << 4 | block`, `color[3]`). Le shader `lod.wgsl` décode cet octet et
+/// échantillonne la lightmap (jour/nuit, pluie, torches/lave), comme les
+/// sommets `GreedyVertex` du mesher complet.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct LodVertex {
     pub position: [f32; 3],
+    /// `[r, g, b, lumière_packée]` (alpha = `sky << 4 | block`).
     pub color: [u8; 4],
 }
 
@@ -210,6 +218,8 @@ struct LodCell {
     top_y: f32,
     /// Couleur RVB de la surface (couleur de carte du bloc, sans ombrage).
     rgb: [u8; 3],
+    /// Lumière packée échantillonnée (`sky << 4 | block`).
+    light: u8,
 }
 
 /// Découpe un moteur de maillage en quads orientés.
@@ -306,21 +316,26 @@ fn sample_cell(chunk: &Chunk, lx: usize, lz: usize) -> Option<LodCell> {
     if let Some((fluid_y, fluid_state)) = fluid {
         if fluid_y > ground_y {
             let y = fluid_y as f32 + 0.875;
+            let light = chunk.get_light(lx, fluid_y + 1, lz);
             return Some(LodCell {
                 top_y: y,
                 rgb: state_rgb(fluid_state),
+                light,
             });
         }
     }
+    let light = chunk.get_light(lx, ground_y + 1, lz);
     Some(LodCell {
         top_y: (ground_y as i32 + 1) as f32,
         rgb: state_rgb(ground_state),
+        light,
     })
 }
 
 #[inline]
 fn cell_key(cell: &LodCell) -> u64 {
     (cell.top_y.to_bits() as u64) << 32
+        | (cell.light as u64) << 24
         | (cell.rgb[0] as u64) << 16
         | (cell.rgb[1] as u64) << 8
         | cell.rgb[2] as u64
@@ -379,7 +394,7 @@ fn build_mesh_from_grid(
             let z0 = (gz * s) as f32;
             let z1 = ((gz + h) * s) as f32;
             let y = cell.top_y;
-            let color = [cell.rgb[0], cell.rgb[1], cell.rgb[2], 255];
+            let color = [cell.rgb[0], cell.rgb[1], cell.rgb[2], cell.light];
             let v = |x: f32, z: f32| LodVertex {
                 position: [x, y, z],
                 color,
@@ -400,8 +415,8 @@ fn build_mesh_from_grid(
         (1, 0, 0.65),  // Est
     ];
 
-    // Mur vertical candidat : `(top_y, bottom_y, rgb ombré)`.
-    let wall_for = |gx: usize, gz: usize, dx: i32, dz: i32, shade_f: f32| -> Option<(f32, f32, [u8; 3])> {
+    // Mur vertical candidat : `(top_y, bottom_y, rgb ombré, lumière)`.
+    let wall_for = |gx: usize, gz: usize, dx: i32, dz: i32, shade_f: f32| -> Option<(f32, f32, [u8; 3], u8)> {
         let cell = at(gx, gz)?;
         let nx = gx as i32 + dx;
         let nz = gz as i32 + dz;
@@ -417,15 +432,16 @@ fn build_mesh_from_grid(
         if neighbor_y >= cell.top_y - HEIGHT_EPS {
             return None;
         }
-        Some((cell.top_y, neighbor_y, shade(cell.rgb, shade_f)))
+        Some((cell.top_y, neighbor_y, shade(cell.rgb, shade_f), cell.light))
     };
 
-    let wall_key = |w: &(f32, f32, [u8; 3])| -> u64 {
+    let wall_key = |w: &(f32, f32, [u8; 3], u8)| -> u64 {
         (w.0.to_bits() as u64) << 32
             ^ (w.1.to_bits() as u64).rotate_left(17)
             ^ ((w.2[0] as u64) << 16)
             ^ ((w.2[1] as u64) << 8)
             ^ (w.2[2] as u64)
+            ^ ((w.3 as u64) << 40)
     };
 
     for (dx, dz, shade_f) in dirs {
@@ -450,8 +466,8 @@ fn build_mesh_from_grid(
                     }
                     let x0 = (gx * s) as f32;
                     let x1 = ((gx + w) * s) as f32;
-                    let (top, bottom, rgb) = w0;
-                    let color = [rgb[0], rgb[1], rgb[2], 255];
+                    let (top, bottom, rgb, light) = w0;
+                    let color = [rgb[0], rgb[1], rgb[2], light];
                     let v = |x: f32, y: f32| LodVertex {
                         position: [x, y, plane_z],
                         color,
@@ -497,8 +513,8 @@ fn build_mesh_from_grid(
                     }
                     let z0 = (gz * s) as f32;
                     let z1 = ((gz + w) * s) as f32;
-                    let (top, bottom, rgb) = w0;
-                    let color = [rgb[0], rgb[1], rgb[2], 255];
+                    let (top, bottom, rgb, light) = w0;
+                    let color = [rgb[0], rgb[1], rgb[2], light];
                     let v = |z: f32, y: f32| LodVertex {
                         position: [plane_x, y, z],
                         color,
@@ -579,6 +595,7 @@ fn distant_surface_cell(
         return LodCell {
             top_y: top_local as f32 + 0.875,
             rgb: state_rgb(default_state(BLOCK_WATER)),
+            light: crate::world::chunk::light::FULL_SKY,
         };
     }
     let state_id = match dimension {
@@ -615,6 +632,8 @@ fn distant_surface_cell(
     LodCell {
         top_y: top_local as f32 + 1.0,
         rgb: state_rgb(default_state(state_id)),
+        // Colonne non chargée : plein ciel (la lightmap applique jour/nuit).
+        light: crate::world::chunk::light::FULL_SKY,
     }
 }
 
@@ -954,7 +973,8 @@ mod tests {
         let color = &mesh.vertices[0].color;
         let expected = state_rgb(default_state(BLOCK_GRASS_BLOCK));
         assert_eq!(&color[..3], &expected);
-        assert_eq!(color[3], 255);
+        // Colonne par défaut du Chunk : plein ciel (`FULL_SKY` = 0xF0).
+        assert_eq!(color[3], crate::world::chunk::light::FULL_SKY);
         // Le dessus est à y = 65 (dessus du bloc 64).
         for v in &mesh.vertices {
             assert!(v.position[0] >= 0.0 && v.position[0] <= 16.0);
@@ -1049,6 +1069,36 @@ mod tests {
             .find(|q| q.iter().all(|v| (v.position[1] - expected_y).abs() < 1e-4))
             .expect("surface d'eau");
         assert_eq!(&quad[0].color[..3], &water);
+    }
+
+    #[test]
+    fn lumiere_echantillonnee_packee_et_non_fusionnee() {
+        data();
+        // Un seul voxel d'air de lumière choisie au-dessus du sol : la LOD
+        // doit la lire (pas de lumière inventée) et la stocker dans l'alpha.
+        let mut chunk = flat_chunk(64, BLOCK_STONE);
+        chunk.set_light(8, 65, 8, (12 << 4) | 7);
+        let mesh = build_column_lod(&chunk, 16, 1);
+        assert_eq!(mesh.vertices[0].color[3], (12 << 4) | 7);
+
+        // Deux cellules de stride 8 avec des lumières différentes ne doivent
+        // pas fusionner en un seul quad (sinon une lumière écraserait l'autre).
+        let mut chunk = flat_chunk(64, BLOCK_STONE);
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_light(x, 65, z, 0x00);
+            }
+        }
+        chunk.set_light(4, 65, 4, (15 << 4) | 0);
+        let mesh = build_column_lod(&chunk, 8, 1);
+        // Trois cellules sombres forment un L (deux rectangles gloutons) +
+        // une cellule claire = 3 quads, aucune fusion entre lumières.
+        assert_eq!(top_quads(&mesh), 3, "cellules éclairées séparément");
+        assert!(mesh
+            .vertices
+            .iter()
+            .any(|v| v.color[3] == (15 << 4)));
+        assert!(mesh.vertices.iter().any(|v| v.color[3] == 0));
     }
 
     #[test]

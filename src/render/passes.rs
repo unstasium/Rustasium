@@ -1079,6 +1079,7 @@ impl Renderer {
                 if !self.lod_layer.visible().is_empty() {
                     render_pass.set_pipeline(&self.lod_pipeline);
                     render_pass.set_bind_group(0, &self.lod_bind_group, &[]);
+                    render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
                     for &order_index in self.lod_layer.visible() {
                         let Some(column) = self.lod_layer.column_at(order_index) else {
                             continue;

@@ -2,8 +2,9 @@
 //
 // Consomme `world::lod` (sélection de résolution, maillage grossier et cache)
 // et branche le rendu wgpu :
-//   · buffer vertex `LodVertex` compact (16 o : position f32×3 + couleur
-//     unorm8×4) et buffer d'index u32 par colonne, créés à la demande ;
+//   · buffer vertex `LodVertex` compact (16 o : position f32×3 + couleur RGB
+//     unorm8×3 + lumière packée dans l'alpha unorm8) et buffer d'index u32 par
+//     colonne, créés à la demande ;
 //   · sélection des colonnes chargées au-delà de la distance de rendu pleine
 //     résolution (`LodSettings`, `near_radius` élargi à `render_distance`
 //     pour ne jamais recouvrir les chunks pleine résolution) ;
@@ -24,8 +25,9 @@
 //   · le maillage LOD reste la coque de surface de `world::lod` (pas de
 //     grottes ni de teinte biome fine : palette de sol par biome pour les
 //     colonnes lointaines) ;
-//   · l'éclairage n'est pas échantillonné : la couleur de carte et l'ombrage
-//     directionnel cuits dans les sommets sont rendus tels quels ;
+//   · l'éclairage est échantillonné en un point par cellule (air au-dessus de
+//     la surface) et appliqué par la lightmap `@group(1)` ; les flancs
+//     réutilisent la lumière de la cellule de surface ;
 //   · le Nether n'est pas généré en LOD lointain (toit de bedrock plat) ;
 //   · le nombre de colonnes GPU est plafonné par `MAX_LOD_COLUMNS` (les
 //     anneaux les plus proches sont prioritaires).
@@ -78,7 +80,8 @@ pub fn vertex_buffer_layout() -> wgpu::VertexBufferLayout<'static> {
 }
 
 /// Layout de bind group LOD : `0` = uniforme de scène (uniform), `1` = table
-/// des origines de colonnes (storage read-only, vertex).
+/// des origines de colonnes (storage read-only, vertex). Le groupe `1` est la
+/// lightmap partagée (`init::create_layouts`, texture + sampler).
 pub fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("LOD Bind Group Layout"),
@@ -145,6 +148,7 @@ pub fn create_bind_group(
 pub fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
+    lightmap_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -153,7 +157,7 @@ pub fn create_pipeline(
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("LOD Pipeline Layout"),
-        bind_group_layouts: &[layout],
+        bind_group_layouts: &[layout, lightmap_layout],
         push_constant_ranges: &[],
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

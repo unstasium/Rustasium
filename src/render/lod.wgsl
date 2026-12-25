@@ -1,13 +1,15 @@
 // lod.wgsl — Rendu des colonnes LOD (niveau de détail lointain).
 //
 // Un sommet LOD (16 o, cf. `world::lod::LodVertex`) porte une position locale
-// à la colonne (`x`, `z` dans `0..=16`, `y` en coordonnée monde) et une couleur
-// RGBA (couleur de carte Vanilla, ombrage directionnel déjà cuit par le
-// maillage). L'origine de la colonne (`chunk_x * 16, 0, chunk_z * 16`) est
+// à la colonne (`x`, `z` dans `0..=16`, `y` en coordonnée monde), une couleur
+// RGB (couleur de carte Vanilla, ombrage directionnel déjà cuit par le
+// maillage) et la lumière packée Vanilla (`sky << 4 | block`) dans l'octet
+// alpha. L'origine de la colonne (`chunk_x * 16, 0, chunk_z * 16`) est
 // fournie par le buffer storage d'origines indexé par `instance_index`.
 //
-// Même uniforme de scène (112 o) et même brouillard que `shader.wgsl` ; pas de
-// texture ni de lightmap (la LOD est une coque de couleur unie vue de loin).
+// Même uniforme de scène (112 o), même brouillard et même lightmap 16×16
+// (`@group(1)`) que `shader.wgsl`/`entity.wgsl` : la LOD s'assombrit la nuit,
+// sous la pluie et dans les grottes, et s'éclaire aux torches/lave.
 
 struct Uniforms {
     mvp: mat4x4<f32>,
@@ -22,6 +24,9 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read> lod_origins: array<vec4<f32>>;
+// Lightmap 16×16 (`LightTexture`) : x = block_light, y = sky_light.
+@group(1) @binding(0) var lightmap_tex: texture_2d<f32>;
+@group(1) @binding(1) var lightmap_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -51,6 +56,16 @@ fn vs_main(input: VertexInput, @builtin(instance_index) instance: u32) -> Vertex
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // Lumière packée dans l'alpha : nibble bas = block, nibble haut = sky.
+    let packed = u32(input.color.a * 255.0 + 0.5);
+    let block_light = f32(packed & 15u);
+    let sky_light = f32((packed >> 4u) & 15u);
+    let light = textureSample(
+        lightmap_tex,
+        lightmap_sampler,
+        vec2<f32>((block_light + 0.5) / 16.0, (sky_light + 0.5) / 16.0),
+    ).rgb;
+    let base_color = input.color.rgb * light;
     let dist = distance(input.world_pos, uniforms.camera_pos);
     let span = max(uniforms.fog_end - uniforms.fog_start, 1e-3);
     var f = clamp((dist - uniforms.fog_start) / span, 0.0, 1.0);
@@ -59,7 +74,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     let fog_factor = clamp(f, 0.0, 1.0);
     return vec4<f32>(
-        mix(input.color.rgb, uniforms.fog_color.rgb, fog_factor),
-        input.color.a,
+        mix(base_color, uniforms.fog_color.rgb, fog_factor),
+        1.0,
     );
 }
