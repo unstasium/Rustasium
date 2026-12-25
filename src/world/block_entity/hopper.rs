@@ -17,9 +17,12 @@
 //     hopper_neighbor_update`) ; un hopper désactivé ne transfère pas (le
 //     compteur de cooldown continue de décroître, `tryMoveItems` Vanilla) ;
 //     `HopperState.powered` reste la copie runtime de `!enabled` ;
-//   · aspiration : conteneur **au-dessus** (`pos.above()`), sinon les
-//     `ItemEntity` dont l'AABB intersecte `Hopper.SUCK` (bloc au-dessus et
-//     partie haute du bloc ; `HopperBlockEntity.suckInItems`) ;
+//   · aspiration : conteneur **au-dessus** (`pos.above()`), sinon un
+//     conteneur-entité (wagonnet à coffre/entonnoir/fourneau dont l'AABB
+//     intersecte le cube `[x, x+1]×[y+1, y+2]×[z, z+1]`, tirage
+//     `level.random`), sinon les `ItemEntity` dont l'AABB intersecte
+//     `Hopper.SUCK` (bloc au-dessus et partie haute du bloc ;
+//     `HopperBlockEntity.suckInItems` / `getContainerAt`) ;
 //   · faces d'un **fourneau** cible respectées (`getSlotsForFace`) : par le
 //     haut → slot entrée, par les côtés → slot carburant, par le bas (ou en
 //     aspiration) → slot résultat ;
@@ -33,9 +36,10 @@
 //     par les rails activateurs (`activateMinecart`).
 //
 // Écarts restants documentés :
-//   · un hopper de bloc n'aspire pas depuis un **conteneur-entité** placé
-//     au-dessus (wagonnets à coffre/entonnoir) : `getContainerAt` Vanilla
-//     cherche les entités-conteneurs quand aucun block entity n'est trouvé ;
+//   · l'aspiration d'un conteneur-entité par un hopper de bloc est portée pour
+//     les wagonnets à coffre/entonnoir/fourneau ; un block entity **non
+//     conteneur** au-dessus (panneau, générateur…) est encore traité comme un
+//     conteneur vide (pas de repli sur les entités) ;
 //   · le wagonnet-entonnoir ne voit que la moitié canonique d'un double coffre
 //     au-dessus (pas de résolution du couple sans carte de voisins) ;
 //   · l'aspiration d'items par `entityInside` quand un conteneur au-dessus
@@ -206,8 +210,21 @@ impl HopperState {
         &mut self,
         pos: Pos,
         neighbors: &mut HashMap<Pos, BlockEntity>,
+        world: Option<&mut World>,
+        items: Option<&mut Vec<crate::entity::ItemEntity>>,
+    ) {
+        self.tick_with_world_items_carts(pos, neighbors, world, items, None);
+    }
+
+    /// Variante complète avec les wagonnets-conteneurs du monde
+    /// (`HopperBlockEntity.getContainerAt` : entité `Container` au-dessus).
+    pub fn tick_with_world_items_carts(
+        &mut self,
+        pos: Pos,
+        neighbors: &mut HashMap<Pos, BlockEntity>,
         mut world: Option<&mut World>,
         mut items: Option<&mut Vec<crate::entity::ItemEntity>>,
+        mut carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
     ) {
         // `HopperBlock` : `facing`/`enabled` vivent dans l'état de bloc.
         if let Some(w) = world.as_deref() {
@@ -242,7 +259,13 @@ impl HopperState {
             changed = self.eject_items(pos, neighbors, world.as_deref_mut());
         }
         if !self.is_full() {
-            changed |= self.suck_in_items(pos, neighbors, items.as_deref_mut());
+            changed |= self.suck_in_items(
+                pos,
+                neighbors,
+                items.as_deref_mut(),
+                carts.as_deref_mut(),
+                world.as_deref_mut(),
+            );
         }
         if changed {
             self.cooldown = HOPPER_MOVE_SPEED;
@@ -351,8 +374,22 @@ impl HopperState {
         pos: Pos,
         neighbors: &mut HashMap<Pos, BlockEntity>,
         items: Option<&mut Vec<crate::entity::ItemEntity>>,
+        carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
+        world: Option<&mut World>,
     ) -> bool {
         let Some(key) = resolve_pos(neighbors, offset(pos, Direction::Up)) else {
+            // `getContainerAt` : aucun block entity conteneur au-dessus →
+            // cherche une entité `Container` (wagonnet coffre/entonnoir/
+            // fourneau) dans le cube `[x,x+1]×[y+1,y+2]×[z,z+1]`. Dès qu'un
+            // conteneur-entité existe, Vanilla ne retombe pas sur les
+            // `ItemEntity` (`container != null`).
+            if let Some(carts) = carts {
+                if let Some(transferred) =
+                    self.suck_from_cart_above(pos, carts, world)
+                {
+                    return transferred;
+                }
+            }
             return match items {
                 Some(items) => self.suck_item_entities(pos, items),
                 None => false,
@@ -422,6 +459,126 @@ impl HopperState {
             crate::world::block_entity::clear_item_meta_slot(key, slot);
         }
         true
+    }
+}
+
+impl HopperState {
+    /// `HopperBlockEntity.getContainerAt` (branche entité) depuis
+    /// `suckInItems` : cherche un wagonnet-conteneur (`chest_minecart`,
+    /// `hopper_minecart`, `furnace_minecart`) dont l'AABB `0,98 × 0,7`
+    /// intersecte le cube `[x, x+1] × [y+1, y+2] × [z, z+1]` au-dessus du
+    /// hopper. Plusieurs candidats sont tirés avec `level.random`
+    /// (`World::fluid_rng` comme aléa de simulation). Retourne `None` si aucun
+    /// conteneur-entité (repli `ItemEntity`), sinon `Some(transféré)` (même
+    /// faux : Vanilla ne cherche pas les items au sol quand un conteneur
+    /// existe).
+    fn suck_from_cart_above(
+        &mut self,
+        pos: Pos,
+        carts: &mut Vec<crate::world::vehicle::Minecart>,
+        world: Option<&mut World>,
+    ) -> Option<bool> {
+        use crate::world::vehicle::MinecartKind;
+        let min_x = pos.0 as f32;
+        let max_x = pos.0 as f32 + 1.0;
+        let min_y = pos.1 as f32 + 1.0;
+        let max_y = pos.1 as f32 + 2.0;
+        let min_z = pos.2 as f32;
+        let max_z = pos.2 as f32 + 1.0;
+        let mut eligible: Vec<usize> = Vec::new();
+        for (i, cart) in carts.iter().enumerate() {
+            if !matches!(
+                cart.kind,
+                MinecartKind::Chest | MinecartKind::Hopper | MinecartKind::Furnace
+            ) {
+                continue;
+            }
+            let (cmin_x, cmax_x) = (cart.position.x - 0.49, cart.position.x + 0.49);
+            let (cmin_y, cmax_y) = (cart.position.y, cart.position.y + 0.7);
+            let (cmin_z, cmax_z) = (cart.position.z - 0.49, cart.position.z + 0.49);
+            if cmin_x >= max_x
+                || cmax_x <= min_x
+                || cmin_y >= max_y
+                || cmax_y <= min_y
+                || cmin_z >= max_z
+                || cmax_z <= min_z
+            {
+                continue;
+            }
+            eligible.push(i);
+        }
+        if eligible.is_empty() {
+            return None;
+        }
+        let chosen = if eligible.len() == 1 {
+            0
+        } else {
+            let mut rng = world.as_deref().map(|w| w.fluid_rng).unwrap_or(0);
+            let pick =
+                crate::entity::rand_int(&mut rng, eligible.len() as u32) as usize;
+            if let Some(w) = world {
+                w.fluid_rng = rng;
+            }
+            pick.min(eligible.len() - 1)
+        };
+        let cart = &mut carts[eligible[chosen]];
+        let target_metas =
+            crate::container::block_entity_meta_at(pos).unwrap_or_default();
+        for slot in 0..cart.inventory.len() {
+            let stack = cart.inventory[slot];
+            if stack.is_empty() {
+                continue;
+            }
+            let meta = cart.inventory_meta.get(slot).cloned().flatten();
+            let raw = cart.inventory_raw.get(slot).cloned().flatten();
+            if !can_insert(
+                &self.slots,
+                stack,
+                meta.as_ref(),
+                raw.as_ref(),
+                &target_metas,
+                pos,
+            ) {
+                continue;
+            }
+            let Some((target_slot, fresh)) = insert_into_slots(
+                &mut self.slots,
+                stack,
+                meta.as_ref(),
+                raw.as_ref(),
+                &target_metas,
+                pos,
+                0,
+            ) else {
+                continue;
+            };
+            cart.inventory[slot].count -= 1;
+            if cart.inventory[slot].count == 0 {
+                cart.inventory[slot] = ItemStack::EMPTY;
+                if let Some(m) = cart.inventory_meta.get_mut(slot) {
+                    *m = None;
+                }
+                if let Some(r) = cart.inventory_raw.get_mut(slot) {
+                    *r = None;
+                }
+            }
+            if fresh {
+                crate::world::block_entity::clear_item_meta_slot(pos, target_slot);
+                if let Some(meta) = meta {
+                    let mut metas = target_metas.clone();
+                    if metas.len() <= target_slot {
+                        metas.resize(target_slot + 1, None);
+                    }
+                    metas[target_slot] = Some(meta);
+                    crate::container::store_block_entity_meta(pos, metas);
+                }
+                if let Some(raw) = raw {
+                    crate::world::block_entity::set_raw_item_meta(pos, target_slot, raw);
+                }
+            }
+            return Some(true);
+        }
+        Some(false)
     }
 }
 
@@ -1285,6 +1442,56 @@ mod tests {
         assert_eq!(h.cooldown, HOPPER_MOVE_SPEED);
 
         super::super::clear_item_meta(pos);
+    }
+
+    /// `HopperBlockEntity.getContainerAt` branche entité : un hopper de bloc
+    /// aspire depuis un wagonnet-conteneur (coffre/entonnoir/fourneau) placé
+    /// au-dessus, mais le block entity conteneur garde la priorité.
+    #[test]
+    fn sucks_from_container_minecart_above() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        let pos = (0, 64, 0);
+        let mut map = HashMap::new();
+        let mut cart = Minecart::new(MinecartKind::Chest, cgmath::Vector3::new(0.5, 65.0, 0.5));
+        cart.inventory[2] = ItemStack::new(BLOCK_STONE, 3);
+        let mut carts = vec![cart];
+        let mut h = HopperState::default();
+        h.tick_with_world_items_carts(pos, &mut map, None, None, Some(&mut carts));
+        assert_eq!(h.slots[0], ItemStack::new(BLOCK_STONE, 1));
+        assert_eq!(carts[0].inventory[2].count, 2, "un exemplaire prélevé");
+        assert_eq!(h.cooldown, HOPPER_MOVE_SPEED);
+
+        // Hors du cube au-dessus (x trop loin) : rien.
+        let mut cart = Minecart::new(MinecartKind::Chest, cgmath::Vector3::new(2.5, 65.0, 0.5));
+        cart.inventory[0] = ItemStack::new(BLOCK_STONE, 5);
+        let mut carts = vec![cart];
+        let mut h = HopperState::default();
+        h.tick_with_world_items_carts(pos, &mut map, None, None, Some(&mut carts));
+        assert!(h.slots[0].is_empty());
+        assert_eq!(carts[0].inventory[0].count, 5);
+
+        // Wagonnet fourneau (3 slots) accepté aussi.
+        let mut cart = Minecart::new(MinecartKind::Furnace, cgmath::Vector3::new(0.5, 65.0, 0.5));
+        cart.inventory[1] = ItemStack::new(BLOCK_STONE, 2);
+        let mut carts = vec![cart];
+        let mut h = HopperState::default();
+        h.tick_with_world_items_carts(pos, &mut map, None, None, Some(&mut carts));
+        assert_eq!(h.slots[0], ItemStack::new(BLOCK_STONE, 1));
+
+        // Un block entity conteneur au-dessus (coffre) reste prioritaire.
+        let above = (0, 65, 0);
+        let mut map = world(vec![(above, chest(&[(
+            0,
+            ItemStack::new(BLOCK_IRON_ORE, 2),
+        )], false))]);
+        let mut cart = Minecart::new(MinecartKind::Chest, cgmath::Vector3::new(0.5, 65.0, 0.5));
+        cart.inventory[0] = ItemStack::new(BLOCK_STONE, 4);
+        let mut carts = vec![cart];
+        let mut h = HopperState::default();
+        h.tick_with_world_items_carts(pos, &mut map, None, None, Some(&mut carts));
+        assert_eq!(h.slots[0], ItemStack::new(BLOCK_IRON_ORE, 1));
+        assert_eq!(carts[0].inventory[0].count, 4, "wagonnet non touché");
     }
 
     /// Un conteneur au-dessus prend la priorité et bloque l'aspiration des

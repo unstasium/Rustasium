@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Entonnoirs : aspiration d'un conteneur-entité au-dessus (`getContainerAt`)
+- **`HopperBlockEntity.getContainerAt` (branche entité)** : quand aucun block
+  entity conteneur n'est présent au-dessus d'un hopper de bloc,
+  `suck_in_items` cherche un wagonnet `Container` (`chest_minecart`,
+  `hopper_minecart`, `furnace_minecart`) dont l'AABB `0,98 × 0,7` intersecte
+  le cube `[x, x+1] × [y+1, y+2] × [z, z+1]`. Contrairement à l'ancien écart,
+  le hopper aspire un exemplaire par transfert (métadonnées `ItemMeta`/NBT
+  brut conservées) ; plusieurs candidats sont tirés via `World::fluid_rng`
+  (équivalent `level.random`), et un conteneur-entité présent supprime le
+  repli sur les `ItemEntity` comme Vanilla (`container != null`).
+- **Tick unifié** : `BlockEntity::tick_with_world_items_carts` et
+  `block_entity::tick_all_with_world_items_and_carts` (les anciennes API
+  restent des wrappers sans wagonnets) ; `App::tick_block_entities` transmet
+  `self.worlds.minecarts`. Le block entity conteneur au-dessus garde la
+  priorité sur le wagonnet.
+- **Test** : `sucks_from_container_minecart_above` (coffre wagonnet,
+  hors cube, wagonnet fourneau, priorité du coffre de bloc).
+- **Écarts restants** : un block entity **non conteneur** au-dessus (panneau,
+  générateur…) est encore traité comme un conteneur vide sans repli sur les
+  entités/items ; le wagonnet-entonnoir ne résout toujours pas la moitié
+  canonique d'un double coffre au-dessus.
+
 ### Orage : cible entité vivante dans `findLightningTargetAround`
 - **`ServerLevel.findLightningTargetAround`** : après la redirection par le
   paratonnerre POI, l'AABB `(colonne MOTION_BLOCKING .. haut du monde)`

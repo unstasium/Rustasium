@@ -2885,7 +2885,11 @@ impl App {
         } else if let Ok(mut world) = self.world.lock() {
             // Les entités item sont exposées aux hoppers (aspiration
             // `HopperBlockEntity.suckInItems` / `Hopper.SUCK`).
-            block_entity::tick_all_with_world_items(&mut world, Some(&mut self.items));
+            block_entity::tick_all_with_world_items_and_carts(
+                &mut world,
+                Some(&mut self.items),
+                Some(&mut self.worlds.minecarts),
+            );
         } else {
             block_entity::tick_all();
         }

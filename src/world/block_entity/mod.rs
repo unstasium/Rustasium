@@ -526,9 +526,24 @@ impl BlockEntity {
         world: Option<&mut crate::world::world::World>,
         items: Option<&mut Vec<crate::entity::ItemEntity>>,
     ) {
+        self.tick_with_world_items_carts(pos, neighbors, world, items, None);
+    }
+
+    /// Variante complète : entités item et wagonnets-conteneurs
+    /// (`HopperBlockEntity.getContainerAt` → entité `Container` au-dessus).
+    pub fn tick_with_world_items_carts(
+        &mut self,
+        pos: Pos,
+        neighbors: &mut HashMap<Pos, BlockEntity>,
+        world: Option<&mut crate::world::world::World>,
+        items: Option<&mut Vec<crate::entity::ItemEntity>>,
+        carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
+    ) {
         match self {
             BlockEntity::Chest(c) => c.tick(),
-            BlockEntity::Hopper(h) => h.tick_with_world_items(pos, neighbors, world, items),
+            BlockEntity::Hopper(h) => {
+                h.tick_with_world_items_carts(pos, neighbors, world, items, carts)
+            }
             BlockEntity::Furnace(f) => f.tick(),
             BlockEntity::Sign(_) => {} // `SignBlockEntity.tick` : éditeur seulement
             BlockEntity::Barrel(b) => b.tick(),
@@ -1753,7 +1768,7 @@ pub fn forget_kind(kind: BlockEntityKind) -> usize {
 /// registre. Seules les entrées encore présentes sont réécrites (un `take`
 /// concurrent ne ressuscite pas).
 pub fn tick_all() {
-    tick_filtered(None, None, None);
+    tick_filtered(None, None, None, None);
     // Alambics fermés : leur état n'est pas un `BlockEntity` de l'enum (il
     // porte des potions typées), mais ils avancent au même rythme 20 Hz. Un
     // alambic **ouvert** a été retiré de la table (`take_state`) et est tické
@@ -1773,10 +1788,21 @@ pub fn tick_all_with_world_items(
     world: &mut crate::world::world::World,
     items: Option<&mut Vec<crate::entity::ItemEntity>>,
 ) {
+    tick_all_with_world_items_and_carts(world, items, None);
+}
+
+/// Variante complète : expose aussi les wagonnets-conteneurs (coffre,
+/// entonnoir, fourneau) pour l'aspiration par un hopper de bloc au-dessus
+/// duquel ils se trouvent (`HopperBlockEntity.getContainerAt`).
+pub fn tick_all_with_world_items_and_carts(
+    world: &mut crate::world::world::World,
+    items: Option<&mut Vec<crate::entity::ItemEntity>>,
+    carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
+) {
     // File des poussées de shulker : seule la boîte tickée ce pas y écrit,
     // l'app la draine aussitôt après.
     crate::world::block_entity::shulker_box::clear_collision_pushes();
-    tick_filtered(None, Some(world), items);
+    tick_filtered(None, Some(world), items, carts);
     crate::container::brewing::tick_states();
 }
 
@@ -1784,7 +1810,7 @@ pub fn tick_all_with_world_items(
 /// fourneaux pour l'API historique `container::furnace::tick_all`). Les
 /// transferts de hopper voient tout le registre.
 pub fn tick_kind(kind: BlockEntityKind) {
-    tick_filtered(Some(kind), None, None);
+    tick_filtered(Some(kind), None, None, None);
 }
 
 /// Tick commun : `only = None` → tout le registre.
@@ -1792,6 +1818,7 @@ fn tick_filtered(
     only: Option<BlockEntityKind>,
     mut world: Option<&mut crate::world::world::World>,
     mut items: Option<&mut Vec<crate::entity::ItemEntity>>,
+    mut carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
 ) {
     let snapshot = match registry().lock() {
         Ok(guard) => guard.clone(),
@@ -1807,7 +1834,13 @@ fn tick_filtered(
         let Some(mut be) = map.remove(&pos) else {
             continue;
         };
-        be.tick_with_world_items(pos, &mut map, world.as_deref_mut(), items.as_deref_mut());
+        be.tick_with_world_items_carts(
+            pos,
+            &mut map,
+            world.as_deref_mut(),
+            items.as_deref_mut(),
+            carts.as_deref_mut(),
+        );
         map.insert(pos, be);
     }
     if let Ok(mut guard) = registry().lock() {
