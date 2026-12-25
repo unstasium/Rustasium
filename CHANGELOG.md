@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+### Rendu : câblage des états d'animation des mobs (`Mob::render_visuals`)
+- **États serveur → rendu** : `render_visuals`/`render_visuals_at` alimentent
+  enfin les champs d'`EntityAnimationState` déjà portés par les modèles :
+  eau/sol/monture/véhicule/agressivité/`delta_movement`, Enderman
+  (`carrying`/`creepy`), shulker (`peek` interpolé), abeille (`has_stung`,
+  `roll` interpolé), chauve-souris (`resting`), phantom (décalage `getId()*3`),
+  chèvre (cornes/`lowerHeadTick`), golem de fer (attaque/offrande), hoglin et
+  zoglin (animation d'attaque), ravager (attaque/étourdissement/rugissement,
+  cou), warden (pose/ticks/attaque/tentacules/cœur), sorcière
+  (`witch_nose_tick_factor`), perroquet (`parrot_flying`), vex (`charging`),
+  axolotl (`playing_dead`/rotation changée), pufferfish, etc.
+- **Équipement et poses** : `has_main_hand_item`/`has_offhand_item`/
+  `main_hand_bow`, `using_item` + `use_item_ticks`/`use_item_duration`
+  (arc/arbalète 25 ticks/potion de sorcière), `ThrowSpear` du noyé au trident,
+  poses d'illagers (`Pillager` arbalète tenue/armée, `Vindicator` attaque,
+  `Evoker` incantation, chapeau de l'`Illusioner`) et de piglins
+  (`DANCING`/`ADMIRING_ITEM`/`ATTACKING_WITH_MELEE_WEAPON`/arbalète).
+- **Animations nouvellement simulées** : `AllayState` (`holding_item_ticks`,
+  danse/rotation `spinning_ticks`) ; `CamelState` (`idleAnimationTimeout`
+  avec RNG client dédié, `sit`/`sitPose`/`standup`/`dash`/idle dérivés des
+  poses) ; `FrogState` (`jumpAnimationState`, croassement/langue/nage
+  stationnaire avec `partialTick`) ; `SnifferState` (états keyframés
+  Digging/Rising/Sniffing/FeelingHappy/Scenting/Searching) ;
+  `GuardianState` (queue/épines lorentées + œil orienté vers la cible du
+  faisceau, ticker client séparé).
+- **`vehicle`** : un mob monté par le joueur local (équidés, chameau, cochon,
+  strider) ou portant un cavalier mob (ravager) expose `isVehicle()` pour les
+  rênes et les poses de monture (`app/frame.rs`).
+- **Écarts restants documentés** : `attack_ticks` (swing `attackAnim`) sans
+  compteur dans `Mob` ; états d'animation Fox/Rabbit/Squid/Turtle/PolarBear et
+  `AbstractHorse` (`stand/eat/mouth/tailCounter`) non simulés ; mémoire de
+  rotations Axolotl non persistée par le rendu ; œil du gardien sans cible =
+  repos (pas de caméra dans `Mob`) ; `LeftHanded`/`parrot_party` non modélisés.
+
 ### Cochon et Strider : selle, monte, pilotage à l'objet et boost
 - **Selles Vanilla** (`Saddleable` / `ItemBasedSteering`, `Pig.java`/
   `Strider.java`) : `Pig` et `Strider` adultes vivants acceptent la selle

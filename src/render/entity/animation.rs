@@ -12,9 +12,23 @@
 // dont la donnée source dépend de la simulation (ticks, compteurs, cibles) sont
 // fournis par l'appelant ; aucun état n'est inventé par le rendu.
 //
-// Écarts documentés : les nouveaux champs d'`EntityAnimationState` ne sont pas
-// encore alimentés par `Mob::render_visuals`/l'app (hors périmètre du portage
-// des modèles) ; sans alimentation ils gardent leurs valeurs par défaut.
+// Alimentation : `Mob::render_visuals` / `render_visuals_at` remplissent les
+// états disponibles depuis la simulation (équipement/armes, illagers/piglins,
+// Enderman, gardien, ravager, golem de fer, hoglin/zoglin, warden, chameau,
+// grenouille, sniffer, allay, abeille, chauve-souris, shulker, phantom, vex,
+// axolotl, sorcière, chèvre, état d'eau/sol/monture/agressivité…).
+// Écarts restants documentés (aucune invention) :
+//   - `attack_ticks` (progression de swing `LivingEntity.attackAnim`) n'a pas
+//     de compteur dans `Mob` : les coups de mêlée gardent 0 ;
+//   - `fox_*` (accroupi/faceplant/roll), `rabbit_jump_completion`,
+//     `squid_tentacle_angle`, `turtle_*`, `polar_bear_standing_scale` et les
+//     animations d'`AbstractHorse` (`stand/eat/mouth/tailCounter`) supposent
+//     des états serveur non portés par `Mob` ;
+//   - `axolotl_rotation_values` (mémoire `LerpingModel` par entité) n'est pas
+//     persistée dans le rendu, `parrot_party`/`parrot_on_shoulder` ne sont pas
+//     modélisés côté `Mob`, et `guardian_eye_*` ne suit la caméra joueur que
+//     lorsqu'une cible de faisceau (`look_target`) existe ;
+//   - `main_arm_right` reste vrai (NBT `LeftHanded` non modélisé sur `Mob`).
 use super::model::PartPose;
 use super::models::{self, AnimParams};
 use super::{animate, EntityRenderData, ModelKind};

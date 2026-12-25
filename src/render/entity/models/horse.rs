@@ -36,6 +36,9 @@
 //   - Le gonflement bébé est **vertical** (`extend(0, 5.5, 0)`), non
 //     représentable par `Cube::inflate` (uniforme) : les pattes bébé sont
 //     portées avec le gonflement nul (UV identiques à Java).
+//   - `Mob::render_visuals` fournit `saddled`/`vehicle`/`has_chest`, mais les
+//     compteurs `AbstractHorse.standAnim`/`eatAnim`/`mouthAnim`/`tailCounter`
+//     ne sont pas simulés par `Mob` : `horse_*_animation` restent à 0/false.
 use super::{apply_pose, clamp_head_yaw, AnimParams};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};

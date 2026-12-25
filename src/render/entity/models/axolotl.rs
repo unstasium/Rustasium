@@ -30,9 +30,10 @@
 // Le chemin historique `part_rotation` reste la valeur initiale sans état
 // (`body = (headPitch, headYaw, 0)`, autres parties à `base`).
 //
-// Écarts documentés : aucun sur le modèle ; l'app doit fournir l'état
-// (`Axolotl.isPlayingDead`, `isInWaterOrBubble`, `onGround`, rotation changée)
-// et conserver la mémoire de rotations par entité (`LerpingModel`).
+// Écarts documentés : aucun sur le modèle ; `Mob::render_visuals` fournit
+// `isPlayingDead`/`in_water`/`on_ground`/rotation changée, mais la mémoire de
+// rotations par entité (`LerpingModel.getModelRotationValues`) n'est pas
+// persistée par le rendu (`axolotl_rotation_values` reste `None`).
 use super::{apply_pose, clamp_head_yaw, AnimParams};
 use crate::render::entity::animation::{AxolotlRotationValues, EntityAnimationState};
 use crate::render::entity::model::{ModelPart, PartPose};

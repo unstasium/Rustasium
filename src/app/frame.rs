@@ -2808,31 +2808,20 @@ impl App {
                     .iter()
                     .map(|&index| self.mobs[index].render_visuals_at(partial))
                     .collect();
-            // Warden : état d'animation keyframé (`WardenState` serveur →
-            // `EntityAnimationState`, consommé par `WardenModel.setupAnim`).
-            // `pose_ticks`/`attack_animation` sont en ticks (20 t/s, comme
-            // `AnimationState.start(tickCount)`).
+            // `Entity.isVehicle()` pour le rendu : un mob monté par le joueur
+            // local (équidés/chameau/cochon/strider via `PlayerPhysics.riding`)
+            // ou portant un cavalier mob (`Ravager`/`ai.ravager_rider`) est un
+            // véhicule (rênes du chameau, `vehicle` des animations).
             for (visual, &mob_index) in entity_visuals.iter_mut().zip(visible_mobs.iter()) {
                 let mob = &self.mobs[mob_index];
-                let Some(w) = mob.warden_state() else {
-                    continue;
-                };
-                use crate::entity::mob::{WardenPose, WARDEN_MELEE_ATTACK_COOLDOWN};
-                use crate::render::entity::animation::WardenRenderPose;
-                visual.animation.warden_pose = match w.pose {
-                    WardenPose::Standing => WardenRenderPose::Standing,
-                    WardenPose::Emerging => WardenRenderPose::Emerging,
-                    WardenPose::Digging => WardenRenderPose::Digging,
-                    WardenPose::Roaring => WardenRenderPose::Roaring,
-                    WardenPose::Sniffing => WardenRenderPose::Sniffing,
-                    WardenPose::SonicBoom => WardenRenderPose::SonicBoom,
-                };
-                visual.animation.warden_pose_ticks = w.pose_ticks.max(0) as f32;
-                visual.animation.warden_attack_ticks =
-                    (WARDEN_MELEE_ATTACK_COOLDOWN - w.attack_animation).max(0) as f32;
-                visual.animation.warden_tendril_animation =
-                    w.tendril_animation.max(0) as f32 / 10.0;
-                visual.animation.warden_heart_animation = w.heart_animation.max(0) as f32 / 10.0;
+                let player_rides = self
+                    .player
+                    .as_ref()
+                    .and_then(|p| p.riding)
+                    == Some(crate::world::vehicle::VehicleRef::Horse(mob_index));
+                if player_rides || mob.ai.ravager_rider.is_some() {
+                    visual.animation.vehicle = true;
+                }
             }
             // Lightmap : un échantillon par mob visible (corps, pas les pieds),
             // à la position interpolée (`getLightProbePosition(partialTick)`).

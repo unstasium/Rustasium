@@ -43,8 +43,9 @@
 // Le chemin historique `part_rotation` reste `CAMEL_WALK` (rotations seules).
 //
 // Écarts documentés : la phase 0..1 de l'API perd le nombre de cycles de marche
-// écoulés (temps absolu Vanilla non exposé) ; l'app doit fournir les ticks
-// d'état camel et `saddled`/`vehicle`.
+// écoulés (temps absolu Vanilla non exposé). Les ticks d'état camel,
+// `saddled`/`vehicle` viennent désormais de `Mob::render_visuals` (le RNG
+// client de l'idle est un flux dédié dans `CamelState`).
 //
 // Convention du dépôt : `part_rotation` renvoie les valeurs de `setupAnim` en
 // **radians** (angles Java conservés).

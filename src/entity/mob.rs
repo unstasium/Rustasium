@@ -1801,6 +1801,15 @@ pub struct AllayState {
     pub event_seq: u64,
     /// `AnimalPanic` actif (IS_PANICKING) : utilisé pour couper la danse.
     pub panicking: bool,
+    /// Animation cliente `Allay.holdingItemAnimationTicks` / `...Ticks0`
+    /// (`Allay.tick` côté client, 0..=5 ; voir `render_visuals`).
+    pub holding_item_ticks: f32,
+    pub holding_item_ticks_o: f32,
+    /// `Allay.spinningAnimationTicks` / `...Ticks0` (0..=15) et compteur
+    /// `dancingAnimationTicks` (`isSpinning` : `dancingAnimationTicks % 55 < 15`).
+    pub spinning_ticks: f32,
+    pub spinning_ticks_o: f32,
+    pub dancing_ticks: f32,
 }
 
 impl Default for AllayState {
@@ -1821,6 +1830,11 @@ impl Default for AllayState {
             look_timer: 0,
             event_seq: 0,
             panicking: false,
+            holding_item_ticks: 0.0,
+            holding_item_ticks_o: 0.0,
+            spinning_ticks: 0.0,
+            spinning_ticks_o: 0.0,
+            dancing_ticks: 0.0,
         }
     }
 }
@@ -2181,6 +2195,14 @@ pub struct CamelState {
     /// `RandomLookAround` (150..250, 30°).
     pub look_ticks: i32,
     pub look_yaw: f32,
+    /// `Camel.idleAnimationTimeout` : compte à rebours avant un nouvel
+    /// `idleAnimationState.start` (`setupAnimationStates`).
+    pub idle_animation_timeout: i32,
+    /// Horloge (`game_time`) du dernier démarrage de `idleAnimationState`.
+    pub idle_animation_start: Option<i64>,
+    /// RNG **client** dédié au tirage `nextInt(40)` de `idleAnimationTimeout`
+    /// (flux séparé du RNG serveur pour la fidélité/déterminisme).
+    pub anim_rng: u32,
 }
 
 impl Default for CamelState {
@@ -2199,6 +2221,9 @@ impl Default for CamelState {
             idle_pause: 0,
             look_ticks: 0,
             look_yaw: 0.0,
+            idle_animation_timeout: 0,
+            idle_animation_start: None,
+            anim_rng: 0x9E37_79B9,
         }
     }
 }
@@ -2324,6 +2349,12 @@ pub struct FrogState {
     pub variant: crate::entity::drops::FrogVariant,
     /// Activité courante (0 IDLE, 1 SWIM, 2 LONG_JUMP, 3 LAY_SPAWN, 4 TONGUE).
     pub activity: u8,
+    /// Âge (`age_ticks`) au lancement du saut long (`Frog.jumpAnimationState`
+    /// démarré quand la pose passe à `LONG_JUMPING`).
+    pub jump_start_age: Option<i64>,
+    /// Âge au démarrage de `swimIdleAnimationState` (condition
+    /// `isInWaterOrBubble && !walkAnimation.isMoving()`), `None` = arrêté.
+    pub swim_idle_start: Option<i64>,
 }
 
 impl Default for FrogState {
@@ -2352,6 +2383,8 @@ impl Default for FrogState {
             try_find_land_lay_next: 0,
             variant: crate::entity::drops::FrogVariant::Temperate,
             activity: 0,
+            jump_start_age: None,
+            swim_idle_start: None,
         }
     }
 }
@@ -2670,6 +2703,18 @@ pub struct GuardianState {
     pub client_attack_time: i32,
     /// Cible du `LookControl.setLookAt(target, 90, 90)` (œil visé).
     pub look_target: Option<Vector3<f32>>,
+    /// `Guardian.clientSideTailAnimation` / `...O` et vitesse de queue
+    /// (`Guardian.tick` côté client, l. 191-219).
+    pub tail_animation: f32,
+    pub tail_animation_o: f32,
+    pub tail_animation_speed: f32,
+    /// `Guardian.clientSideSpikesAnimation` / `...O` (0 = épines sorties).
+    pub spikes_animation: f32,
+    pub spikes_animation_o: f32,
+    /// Générateur aléatoire **client** dédié aux épines hors de l'eau
+    /// (`this.random.nextFloat()` dans `Guardian.tick` client : flux séparé
+    /// du RNG serveur du mob pour ne pas décaler l'IA déterministe).
+    pub anim_rng: u32,
 }
 
 impl Default for GuardianState {
@@ -2679,6 +2724,12 @@ impl Default for GuardianState {
             active_target: None,
             client_attack_time: 0,
             look_target: None,
+            tail_animation: 0.0,
+            tail_animation_o: 0.0,
+            tail_animation_speed: 0.0,
+            spikes_animation: 0.0,
+            spikes_animation_o: 0.0,
+            anim_rng: 0x51F1_2A3B,
         }
     }
 }
@@ -9003,6 +9054,7 @@ impl Mob {
         // goutte/eau ; Strider : `isInWaterRainOrBubble` (eau ou pluie).
         let in_water = self.in_water(world);
         self.in_water_flag = in_water;
+        self.guardian_client_tick(in_water);
         if self.kind == MobKind::Enderman && in_water {
             self.hurt_kind(1.0, DamageKind::Water);
         }
@@ -11675,6 +11727,28 @@ impl Mob {
         let Some(mut st) = self.allay.take() else {
             return None;
         };
+        // `Allay.tick` côté client (Allay.java:221-246) : animation d'objet
+        // tenu et rotation de danse.
+        st.holding_item_ticks_o = st.holding_item_ticks;
+        if st.inventory.is_some() {
+            st.holding_item_ticks = (st.holding_item_ticks + 1.0).clamp(0.0, 5.0);
+        } else {
+            st.holding_item_ticks = (st.holding_item_ticks - 1.0).clamp(0.0, 5.0);
+        }
+        if st.dancing {
+            st.dancing_ticks += 1.0;
+            st.spinning_ticks_o = st.spinning_ticks;
+            if st.dancing_ticks % 55.0 < 15.0 {
+                st.spinning_ticks += 1.0;
+            } else {
+                st.spinning_ticks -= 1.0;
+            }
+            st.spinning_ticks = st.spinning_ticks.clamp(0.0, 15.0);
+        } else {
+            st.dancing_ticks = 0.0;
+            st.spinning_ticks = 0.0;
+            st.spinning_ticks_o = 0.0;
+        }
         // `Allay.aiStep` : soin 1 PV tous les 10 ticks (serveur).
         if self.is_alive() && self.age_ticks % ALLAY_HEAL_INTERVAL == 0 {
             self.health = (self.health + 1.0).min(self.max_health());
@@ -13898,6 +13972,14 @@ impl Mob {
             return None;
         };
         st.game_time += 1;
+        // `Camel.setupAnimationStates` : `idleAnimationTimeout` et démarrage de
+        // `idleAnimationState` (`nextInt(40) + 80`).
+        if st.idle_animation_timeout <= 0 {
+            st.idle_animation_timeout = rand_int(&mut st.anim_rng, 40) as i32 + 80;
+            st.idle_animation_start = Some(st.game_time);
+        } else {
+            st.idle_animation_timeout -= 1;
+        }
         if st.tempt_cooldown > 0 {
             st.tempt_cooldown -= 1;
         }
@@ -14374,6 +14456,15 @@ impl Mob {
         let Some(mut st) = self.frog.take() else {
             return None;
         };
+        // `Frog.tick` client : `swimIdleAnimationState.animateWhen(
+        // isInWaterOrBubble && !walkAnimation.isMoving(), tickCount)`.
+        if in_water && self.limb_swing_amount <= 1.0e-5 {
+            if st.swim_idle_start.is_none() {
+                st.swim_idle_start = Some(self.age_ticks as i64);
+            }
+        } else {
+            st.swim_idle_start = None;
+        }
         if st.long_jump_cooldown > 0 {
             st.long_jump_cooldown -= 1;
         }
@@ -14752,6 +14843,9 @@ impl Mob {
                             st.long_jump.mid_jump = true;
                             st.long_jump.jump_velocity = chosen;
                             st.pose = FrogPose::LongJumping;
+                            // `onSyncedDataUpdated(Pose.LONG_JUMPING)` :
+                            // `jumpAnimationState.start(tickCount)`.
+                            st.jump_start_age = Some(self.age_ticks as i64);
                             self.velocity = chosen;
                             self.on_ground = false;
                             self.ai.desired = Vector3::new(chosen.x, 0.0, chosen.z);
@@ -19455,6 +19549,42 @@ impl Mob {
         }
     }
 
+    /// Branche **cliente** de `Guardian.tick` (Guardian.java:190-219) :
+    /// animation de queue (`tail_animation`/`speed`) et d'épines
+    /// (`spikes_animation`), rejouée à 20 Hz côté moteur. `isMoving()` est
+    /// approché par `ai.walk_target.is_some()` (le moteur n'a pas de drapeau
+    /// `DATA_ID_MOVING` séparé) ; `isInWaterOrBubble` par `in_water`.
+    fn guardian_client_tick(&mut self, in_water: bool) {
+        if !matches!(self.kind, MobKind::Guardian | MobKind::ElderGuardian) {
+            return;
+        }
+        let moving = self.ai.walk_target.is_some();
+        let Some(st) = self.guardian.as_mut() else {
+            return;
+        };
+        st.tail_animation_o = st.tail_animation;
+        if !in_water {
+            st.tail_animation_speed = 2.0;
+        } else if moving {
+            if st.tail_animation_speed < 0.5 {
+                st.tail_animation_speed = 4.0;
+            } else {
+                st.tail_animation_speed += (0.5 - st.tail_animation_speed) * 0.1;
+            }
+        } else {
+            st.tail_animation_speed += (0.125 - st.tail_animation_speed) * 0.2;
+        }
+        st.tail_animation += st.tail_animation_speed;
+        st.spikes_animation_o = st.spikes_animation;
+        if !in_water {
+            st.spikes_animation = rand01(&mut st.anim_rng);
+        } else if moving {
+            st.spikes_animation += (0.0 - st.spikes_animation) * 0.25;
+        } else {
+            st.spikes_animation += (1.0 - st.spikes_animation) * 0.06;
+        }
+    }
+
     /// `GuardianAttackGoal.tick` (Guardian.java:375-411) : navigation
     /// arrêtée, regard sur la cible, perte de cible sans ligne de vue,
     /// `++attackTime`, cible active + son à 0, dégâts à la durée.
@@ -23532,6 +23662,76 @@ impl Mob {
                     lerp(st.relax_state_one_amount_o, st.relax_state_one_amount);
             }
         }
+        // Interpolations `Mth.lerp(partialTick, o, courant)` des animations
+        // clientes (abeille, gardien, allay, shulker) et temps d'état écoulé.
+        let lerp = |o: f32, c: f32| o + (c - o) * a;
+        if let Some(st) = self.bee.as_ref() {
+            visual.animation.roll_amount = lerp(st.roll_old, st.roll);
+        }
+        if let Some(st) = self.shulker.as_ref() {
+            visual.animation.shulker_peek = lerp(st.current_peek_old, st.current_peek);
+        }
+        if let Some(st) = self.guardian.as_ref() {
+            visual.animation.guardian_spikes_animation =
+                lerp(st.spikes_animation_o, st.spikes_animation);
+            visual.animation.guardian_tail_animation =
+                lerp(st.tail_animation_o, st.tail_animation);
+        }
+        if self.kind == MobKind::Allay {
+            if let Some(st) = self.allay.as_ref() {
+                visual.animation.holding_item_animation =
+                    lerp(st.holding_item_ticks_o, st.holding_item_ticks) / 5.0;
+                visual.animation.allay_spinning_progress =
+                    lerp(st.spinning_ticks_o, st.spinning_ticks) / 15.0;
+                visual.animation.allay_spinning =
+                    st.dancing && st.dancing_ticks % 55.0 < 15.0;
+            }
+        }
+        if let Some(st) = self.warden.as_ref() {
+            visual.animation.warden_pose_ticks = st.pose_ticks.max(0) as f32 + a;
+            visual.animation.warden_attack_ticks =
+                (WARDEN_MELEE_ATTACK_COOLDOWN - st.attack_animation).max(0) as f32 + a;
+        }
+        if self.kind == MobKind::Sniffer {
+            // Une pose d'état (Digging/Scenting/Sniffing/…) avance d'un tick
+            // avec `partialTick` comme `AnimationState.accumulatedTime`.
+            for slot in [
+                &mut visual.animation.sniffer_digging_ticks,
+                &mut visual.animation.sniffer_sniffing_ticks,
+                &mut visual.animation.sniffer_rising_ticks,
+                &mut visual.animation.sniffer_happy_ticks,
+                &mut visual.animation.sniffer_scenting_ticks,
+            ] {
+                if let Some(t) = slot {
+                    *t += a;
+                }
+            }
+        }
+        if self.kind == MobKind::Frog {
+            for slot in [
+                &mut visual.animation.frog_jump_ticks,
+                &mut visual.animation.frog_croak_ticks,
+                &mut visual.animation.frog_tongue_ticks,
+                &mut visual.animation.frog_idle_water_ticks,
+            ] {
+                if let Some(t) = slot {
+                    *t += a;
+                }
+            }
+        }
+        if self.kind == MobKind::Camel {
+            for slot in [
+                &mut visual.animation.camel_sit_ticks,
+                &mut visual.animation.camel_sit_pose_ticks,
+                &mut visual.animation.camel_standup_ticks,
+                &mut visual.animation.camel_idle_ticks,
+                &mut visual.animation.camel_dash_ticks,
+            ] {
+                if let Some(t) = slot {
+                    *t += a;
+                }
+            }
+        }
         visual
     }
 
@@ -23590,6 +23790,50 @@ impl Mob {
     /// `None` : la géométrie/texture est identique à [`Mob::render_data`] seule.
     /// Les variantes non représentables au rendu (collier de chat/loup,
     /// mooshroom) restent dans [`Mob::variants`] (voir le rapport de lot).
+    /// Nom court de l'item en main principale (`None` si main vide ou item
+    /// inconnu du registre).
+    fn main_hand_item_name(&self) -> Option<&'static str> {
+        if self.equipment.main_hand.stack.is_empty() {
+            return None;
+        }
+        crate::minecraft_data::item_name_by_id(self.equipment.main_hand.stack.id as u32)
+    }
+
+    /// `AbstractPiglin.isHoldingMeleeWeapon` (`getMainHandItem().getItem()
+    /// instanceof TieredItem`) : épée, hache, pioche, pelle ou houe.
+    fn is_holding_tiered_melee(&self) -> bool {
+        let Some(name) = self.main_hand_item_name() else {
+            return false;
+        };
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        ["_sword", "_axe", "_pickaxe", "_shovel", "_hoe"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    }
+
+    /// `LivingEntity.isAggressive()` pour le rendu. Le moteur ne porte pas le
+    /// drapeau synchronisé `DATA_MOB_FLAGS_ID` : on lit les états qui le
+    /// pilotent en Vanilla (variante du panda, activité FIGHT des Brains,
+    /// colère/chasse des piglins) ou, à défaut, la cible/but d'attaque actif.
+    /// Écart documenté : ce n'est pas un booléen synchronisé, il peut donc
+    /// différer d'un tick de la valeur Vanilla.
+    fn render_aggressive(&self) -> bool {
+        match self.kind {
+            MobKind::Panda => self.panda_is_aggressive(),
+            MobKind::Zoglin => self.zoglin.as_ref().is_some_and(|s| s.aggressive),
+            MobKind::Hoglin => self.hoglin.as_ref().is_some_and(|s| s.activity == 2),
+            MobKind::Piglin => self.ai.piglin_angry || self.ai.piglin_hunt_target.is_some(),
+            MobKind::PiglinBrute => self.piglin_brute.as_ref().is_some_and(|s| s.aggressive),
+            _ => {
+                self.ai.target.is_some()
+                    || self.ai.goal_is_active(Goal::MeleeAttack)
+                    || self.ai.goal_is_active(Goal::RangedAttack)
+                    || self.ai.ranged.charging
+                    || self.ai.crossbow.state != CrossbowState::Uncharged
+            }
+        }
+    }
+
     pub fn render_visuals(&self) -> EntityVisualData {
         use crate::render::entity::variants::VillagerVariant;
         use crate::render::entity::EntityVariant;
@@ -23613,6 +23857,224 @@ impl Mob {
         // `NeutralMob.isAngry()` : `angerTime > 0`.
         animation.angry = self.ai.anger_ticks > 0;
         animation.swimming = self.ai.goal_is_active(Goal::Swim);
+        // État d'entité générique (`LivingEntity` / `Entity`).
+        animation.in_water = self.in_water_flag;
+        animation.on_ground = self.on_ground;
+        animation.riding = self.ai.riding.is_some();
+        animation.vehicle = self.ai.ravager_rider.is_some();
+        animation.aggressive = self.render_aggressive();
+        animation.delta_movement = [self.velocity.x, self.velocity.y, self.velocity.z];
+        if self.kind == MobKind::Enderman {
+            animation.carrying = self.ai.carried_block.is_some();
+            animation.creepy = self.is_creepy();
+        }
+        if self.kind == MobKind::Shulker {
+            if let Some(st) = self.shulker.as_ref() {
+                animation.shulker_peek = st.current_peek;
+            }
+        }
+        if let Some(st) = self.bee.as_ref() {
+            animation.has_stung = st.has_stung;
+            animation.roll_amount = st.roll;
+        }
+        if let Some(st) = self.bat.as_ref() {
+            animation.bat_resting = st.resting;
+        }
+        if self.kind == MobKind::Phantom {
+            // `Phantom.getUniqueFlapTickOffset()` = `getId() * 3` ; le moteur
+            // n'a pas de compteur global d'IDs, `entity_id` vaut 0 par défaut
+            // (écart hérité documenté sur `Mob::entity_id`).
+            animation.phantom_flap_tick_offset = self.entity_id.wrapping_mul(3) as f32;
+        }
+        if self.kind == MobKind::Goat {
+            if let Some(st) = self.goat.as_ref() {
+                animation.has_left_horn = st.has_left_horn;
+                animation.has_right_horn = st.has_right_horn;
+                animation.goat_lower_head_ticks = st.lower_head_tick.clamp(0, 20) as f32;
+            }
+        }
+        if let Some(st) = self.iron_golem.as_ref() {
+            animation.iron_golem_attack_tick = st.attack_animation_ticks.max(0) as f32;
+            animation.iron_golem_offer_flower_tick = st.offer_flower_ticks.max(0) as f32;
+        }
+        if let Some(st) = self.hoglin.as_ref() {
+            animation.hoglin_attack_ticks = st.attack_animation.max(0) as f32;
+        } else if let Some(st) = self.zoglin.as_ref() {
+            animation.hoglin_attack_ticks = st.attack_animation.max(0) as f32;
+        }
+        if let Some(st) = self.ravager.as_ref() {
+            animation.ravager_attack_tick = st.attack_ticks.max(0) as f32;
+            animation.ravager_stunned_tick = st.stun_ticks.max(0) as f32;
+            animation.ravager_roar_tick = st.roar_ticks.max(0) as f32;
+            // `RavagerModel.prepareMobModel` : valeurs persistantes de
+            // `neck.xRot`/`neck.x` après la branche étourdissement.
+            // Écart documenté : `neck.x` n'est pas conservé entre un stun et
+            // une attaque successive, il est recalculé depuis l'état courant.
+            animation.ravager_neck_x_rot = if st.stun_ticks > 0 { 0.219_911_49 } else { 0.0 };
+            animation.ravager_neck_x = if st.stun_ticks > 0 {
+                (st.stun_ticks as f32 / 40.0 * 10.0).sin() * 3.0
+            } else {
+                0.0
+            };
+        }
+        if let Some(st) = self.guardian.as_ref() {
+            animation.guardian_spikes_animation = st.spikes_animation;
+            animation.guardian_tail_animation = st.tail_animation;
+            // `GuardianModel.setupAnim` : œil orienté vers la cible/caméra.
+            // Le moteur n'a le joueur que dans `App`, pas dans `Mob` : sans
+            // cible active de faisceau (`look_target`), l'œil reste au repos
+            // (0, 0) au lieu de suivre la caméra (écart documenté).
+            if let Some(target) = st.look_target {
+                let eye = self.eye_position();
+                let dy = target.y - eye.y;
+                animation.guardian_eye_y = if dy > 0.0 { 0.0 } else { 1.0 };
+                let dx = eye.x - target.x;
+                let dz = eye.z - target.z;
+                let len = (dx * dx + dz * dz).sqrt();
+                if len > 1.0e-6 {
+                    let (nx, nz) = (dx / len, dz / len);
+                    // `Vec3.yRot(PI / 2)` : (x, z) → (z, -x).
+                    let (rx, rz) = (nz, -nx);
+                    let yr = self.yaw.to_radians();
+                    let view = (yr.cos(), yr.sin());
+                    let d1 = view.0 * rx + view.1 * rz;
+                    let sign = if d1 > 0.0 {
+                        1.0
+                    } else if d1 < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    animation.guardian_eye_x = d1.abs().sqrt() * 2.0 * sign;
+                }
+            }
+        }
+        if self.kind == MobKind::Camel {
+            if let Some(st) = self.camel.as_ref() {
+                animation.camel_jump_cooldown = st.dash_cooldown.max(0) as f32;
+                if st.is_sitting() {
+                    let pose_time = st.pose_time();
+                    if pose_time < CAMEL_SITDOWN_TICKS {
+                        animation.camel_sit_ticks = Some(pose_time.max(0) as f32);
+                    } else {
+                        animation.camel_sit_pose_ticks =
+                            Some((pose_time - CAMEL_SITDOWN_TICKS).max(0) as f32);
+                    }
+                } else {
+                    if st.dashing {
+                        animation.camel_dash_ticks = Some(
+                            (CAMEL_DASH_COOLDOWN - st.dash_cooldown).max(0) as f32,
+                        );
+                    }
+                    if st.in_pose_transition() && st.pose_time() >= 0 {
+                        animation.camel_standup_ticks = Some(st.pose_time().max(0) as f32);
+                    }
+                }
+                animation.camel_idle_ticks = st
+                    .idle_animation_start
+                    .map(|start| (st.game_time - start).max(0) as f32);
+            }
+        }
+        if self.kind == MobKind::Frog {
+            if let Some(st) = self.frog.as_ref() {
+                // `Frog.onSyncedDataUpdated(Pose)` : états keyframés démarrés
+                // au changement de pose ; les compteurs existants donnent les
+                // ticks écoulés depuis le démarrage.
+                match st.pose {
+                    FrogPose::LongJumping => {
+                        animation.frog_jump_ticks = st
+                            .jump_start_age
+                            .map(|start| (self.age_ticks as i64 - start).max(0) as f32);
+                    }
+                    FrogPose::Croaking => {
+                        animation.frog_croak_ticks = Some(st.croak_counter.max(0) as f32);
+                    }
+                    FrogPose::UsingTongue => {
+                        animation.frog_tongue_ticks = Some(st.tongue_ticks.max(0) as f32);
+                    }
+                    FrogPose::Standing => {}
+                }
+                animation.frog_idle_water_ticks = st
+                    .swim_idle_start
+                    .map(|start| (self.age_ticks as i64 - start).max(0) as f32);
+            }
+        }
+        if self.kind == MobKind::Sniffer {
+            if let Some(st) = self.sniffer.as_ref() {
+                animation.sniffer_searching = st.pose == SnifferPose::Searching;
+                match st.pose {
+                    SnifferPose::Digging => {
+                        animation.sniffer_digging_ticks = Some(st.dig_ticks.max(0) as f32);
+                    }
+                    SnifferPose::Rising => {
+                        animation.sniffer_rising_ticks = Some(st.dig_ticks.max(0) as f32);
+                    }
+                    SnifferPose::Sniffing => {
+                        animation.sniffer_sniffing_ticks =
+                            Some(st.idle_behavior_ticks.max(0) as f32);
+                    }
+                    SnifferPose::FeelingHappy => {
+                        animation.sniffer_happy_ticks =
+                            Some(st.idle_behavior_ticks.max(0) as f32);
+                    }
+                    SnifferPose::Scenting => {
+                        animation.sniffer_scenting_ticks =
+                            Some(st.idle_behavior_ticks.max(0) as f32);
+                    }
+                    SnifferPose::Searching | SnifferPose::Idling => {}
+                }
+            }
+        }
+        if self.kind == MobKind::Allay {
+            if let Some(st) = self.allay.as_ref() {
+                animation.allay_dancing = st.dancing;
+                animation.allay_spinning = st.dancing && st.dancing_ticks % 55.0 < 15.0;
+                animation.holding_item_animation = st.holding_item_ticks / 5.0;
+                animation.allay_spinning_progress = st.spinning_ticks / 15.0;
+            }
+        }
+        if self.kind == MobKind::Axolotl {
+            if let Some(st) = self.axolotl.as_ref() {
+                animation.axolotl_playing_dead = st.playing_dead;
+            }
+            animation.axolotl_turning = self.head_pitch != self.prev_head_pitch
+                || self.yaw != self.prev_yaw;
+        }
+        if self.kind == MobKind::Parrot {
+            // `Parrot.isFlying()` = `!onGround()`. `partyParrot` (jukebox) et
+            // la pose sur l'épaule du joueur ne sont pas portés par `Mob`
+            // (écarts documentés dans `models/parrot.rs`).
+            animation.parrot_flying = !self.on_ground;
+        }
+        if self.kind == MobKind::Vex {
+            if let Some(st) = self.vex.as_ref() {
+                animation.vex_charging = st.charging;
+            }
+        }
+        if self.kind == MobKind::Illusioner {
+            animation.illager_hat_visible = true;
+        }
+        if self.kind == MobKind::Witch {
+            // `0.01F * (Witch.getId() % 10)` : `entity_id` vaut 0 par défaut
+            // (écart hérité sur les IDs d'entité).
+            animation.witch_nose_tick_factor = (self.entity_id.rem_euclid(10)) as f32 * 0.01;
+        }
+        if let Some(st) = self.warden.as_ref() {
+            use crate::render::entity::animation::WardenRenderPose;
+            animation.warden_pose = match st.pose {
+                WardenPose::Standing => WardenRenderPose::Standing,
+                WardenPose::Emerging => WardenRenderPose::Emerging,
+                WardenPose::Digging => WardenRenderPose::Digging,
+                WardenPose::Roaring => WardenRenderPose::Roaring,
+                WardenPose::Sniffing => WardenRenderPose::Sniffing,
+                WardenPose::SonicBoom => WardenRenderPose::SonicBoom,
+            };
+            animation.warden_pose_ticks = st.pose_ticks.max(0) as f32;
+            animation.warden_attack_ticks =
+                (WARDEN_MELEE_ATTACK_COOLDOWN - st.attack_animation).max(0) as f32;
+            animation.warden_tendril_animation = st.tendril_animation.max(0) as f32 / 10.0;
+            animation.warden_heart_animation = st.heart_animation.max(0) as f32 / 10.0;
+        }
         if self.kind == MobKind::Pufferfish {
             animation.puffer_puff_state = self
                 .puffer
@@ -23650,9 +24112,110 @@ impl Mob {
                 animation.eating = st.is_eating();
             }
         }
-        animation.using_item = self.ai.ranged.charging;
+        // Équipement / poses de bras (`LivingEntity.isUsingItem`, `ArmPose`,
+        // `AbstractIllager.getArmPose`, `Piglin.getArmPose`).
+        animation.has_main_hand_item = !self.equipment.main_hand.is_empty();
+        animation.has_offhand_item =
+            !self.equipment.off_hand.is_empty() || self.ai.piglin_offhand.is_some();
+        let main_name = self
+            .main_hand_item_name()
+            .map(|n| n.strip_prefix("minecraft:").unwrap_or(n));
+        animation.main_hand_bow = main_name == Some("bow");
+        let crossbow_charging = self.ai.crossbow.state == CrossbowState::Charging;
+        let witch_drinking = self.witch.as_ref().is_some_and(|w| w.drinking);
+        animation.using_item =
+            self.ai.ranged.charging || crossbow_charging || witch_drinking;
+        if self.ai.ranged.charging {
+            // `getTicksUsingItem` de l'arc (RangedBowAttackGoal).
+            animation.use_item_ticks = self.ai.ranged.charge_ticks.max(0) as f32;
+        } else if crossbow_charging {
+            animation.use_item_ticks = self.ai.crossbow.charge_ticks.max(0) as f32;
+            // `CrossbowItem.getChargeDuration` = 25 ticks (1.20.1).
+            animation.use_item_duration = 25.0;
+        } else if let Some(w) = self.witch.as_ref().filter(|_| witch_drinking) {
+            animation.use_item_ticks = (WITCH_DRINK_TICKS - w.using_time).max(0) as f32;
+        }
+        if self.kind == MobKind::Drowned
+            && animation.aggressive
+            && self.holds_trident()
+        {
+            use crate::render::entity::animation::HumanoidArmPose;
+            if animation.main_arm_right {
+                animation.right_arm_pose = HumanoidArmPose::ThrowSpear;
+            } else {
+                animation.left_arm_pose = HumanoidArmPose::ThrowSpear;
+            }
+        }
+        {
+            use crate::render::entity::animation::{IllagerArmPose, PiglinArmPose};
+            animation.illager_arm_pose = match self.kind {
+                MobKind::Evoker => {
+                    if self
+                        .evoker
+                        .as_ref()
+                        .is_some_and(|e| e.spell_ticks > 0 || e.warmup > 0)
+                    {
+                        IllagerArmPose::Spellcasting
+                    } else {
+                        IllagerArmPose::Crossed
+                    }
+                }
+                MobKind::Vindicator => {
+                    if animation.aggressive {
+                        IllagerArmPose::Attacking
+                    } else {
+                        IllagerArmPose::Crossed
+                    }
+                }
+                MobKind::Pillager => {
+                    if self.ai.crossbow.state == CrossbowState::Charging {
+                        IllagerArmPose::CrossbowCharge
+                    } else if self.holds_crossbow() {
+                        IllagerArmPose::CrossbowHold
+                    } else if animation.aggressive {
+                        IllagerArmPose::Attacking
+                    } else {
+                        IllagerArmPose::Crossed
+                    }
+                }
+                MobKind::Illusioner => {
+                    if animation.aggressive {
+                        IllagerArmPose::BowAndArrow
+                    } else {
+                        IllagerArmPose::Crossed
+                    }
+                }
+                _ => IllagerArmPose::Crossed,
+            };
+            animation.piglin_arm_pose = match self.kind {
+                MobKind::Piglin => {
+                    if self.ai.piglin_dancing {
+                        PiglinArmPose::Dancing
+                    } else if self.piglin_offhand_holds_loved() {
+                        PiglinArmPose::AdmiringItem
+                    } else if animation.aggressive && self.is_holding_tiered_melee() {
+                        PiglinArmPose::AttackingWithMeleeWeapon
+                    } else if self.ai.crossbow.state == CrossbowState::Charging {
+                        PiglinArmPose::CrossbowCharge
+                    } else if animation.aggressive && self.holds_crossbow() {
+                        PiglinArmPose::CrossbowHold
+                    } else {
+                        PiglinArmPose::Default
+                    }
+                }
+                MobKind::PiglinBrute => {
+                    if animation.aggressive && self.is_holding_tiered_melee() {
+                        PiglinArmPose::AttackingWithMeleeWeapon
+                    } else {
+                        PiglinArmPose::Default
+                    }
+                }
+                _ => PiglinArmPose::Default,
+            };
+        }
         // `AbstractHorse`/`Camel`/`Pig`/`Strider` : selle visible.
         animation.saddled = self.is_saddled();
+        animation.has_chest = self.horse_chest;
         // `StriderRenderer.getTextureLocation` / `isShaking` : texture froide
         // et tremblement de `tickCount` quand `isSuffocating()`.
         animation.strider_suffocating = self.strider_is_suffocating();
@@ -24651,6 +25214,307 @@ mod tests {
             crate::render::entity::EntityEquipment::default(),
             "Mob ne porte pas d'équipement : défaut conservé"
         );
+    }
+
+    /// Câblage des états d'animation serveur → `EntityAnimationState` :
+    /// illagers/piglins/vindicator/evoker/illusioner, équipement/armes,
+    /// gardien, chameau, grenouille, sniffer, allay, ravager, golem, hoglin,
+    /// zoglin, warden, abeille, chauve-souris, shulker, phantom, axe.
+    #[test]
+    fn render_visuals_cable_les_etats_animation() {
+        use crate::render::entity::animation::{
+            HumanoidArmPose, IllagerArmPose, PiglinArmPose, WardenRenderPose,
+        };
+        assert!(crate::minecraft_data::init(), "minecraft_data_json absent");
+        let mut rng = 33u32;
+        let mut spawn = |kind| Mob::new(kind, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let item = |name: &str| {
+            let id = crate::minecraft_data::item_id_by_name(name).unwrap() as u16;
+            ItemStack::new_item(id, 1)
+        };
+
+        // Enderman : bloc porté et regard « creepy ».
+        let mut enderman = spawn(MobKind::Enderman);
+        enderman.ai.carried_block = Some(BLOCK_STONE);
+        enderman.ai.anger_ticks = 10;
+        let a = enderman.render_visuals().animation;
+        assert!(a.carrying && a.creepy);
+
+        // Drowned : trident en main + cible → ThrowSpear.
+        let mut drowned = spawn(MobKind::Drowned);
+        drowned.equipment.main_hand.stack = item("trident");
+        drowned.ai.target = Some(EntityId::PLAYER);
+        let a = drowned.render_visuals().animation;
+        assert!(a.aggressive);
+        assert_eq!(a.right_arm_pose, HumanoidArmPose::ThrowSpear);
+        assert!(a.has_main_hand_item);
+        assert!(!a.main_hand_bow);
+
+        // Illagers : poses d'armes et chapeau de l'illusionniste.
+        let mut pillager = spawn(MobKind::Pillager);
+        pillager.equipment.main_hand.stack = item("crossbow");
+        assert_eq!(
+            pillager.render_visuals().animation.illager_arm_pose,
+            IllagerArmPose::CrossbowHold
+        );
+        pillager.ai.crossbow.state = CrossbowState::Charging;
+        pillager.ai.crossbow.charge_ticks = 7;
+        let a = pillager.render_visuals().animation;
+        assert_eq!(a.illager_arm_pose, IllagerArmPose::CrossbowCharge);
+        assert!(a.using_item);
+        assert_eq!(a.use_item_ticks, 7.0);
+        assert_eq!(a.use_item_duration, 25.0);
+
+        let mut vindicator = spawn(MobKind::Vindicator);
+        vindicator.ai.target = Some(EntityId::PLAYER);
+        assert_eq!(
+            vindicator.render_visuals().animation.illager_arm_pose,
+            IllagerArmPose::Attacking
+        );
+        let mut evoker = spawn(MobKind::Evoker);
+        evoker.evoker.as_mut().unwrap().spell_ticks = 4;
+        assert_eq!(
+            evoker.render_visuals().animation.illager_arm_pose,
+            IllagerArmPose::Spellcasting
+        );
+        let mut illusioner = spawn(MobKind::Illusioner);
+        illusioner.ai.target = Some(EntityId::PLAYER);
+        let a = illusioner.render_visuals().animation;
+        assert_eq!(a.illager_arm_pose, IllagerArmPose::BowAndArrow);
+        assert!(a.illager_hat_visible);
+
+        // Piglins : danse, or admiré (main secondaire), arme mêlée.
+        let mut piglin = spawn(MobKind::Piglin);
+        piglin.ai.piglin_dancing = true;
+        assert_eq!(
+            piglin.render_visuals().animation.piglin_arm_pose,
+            PiglinArmPose::Dancing
+        );
+        piglin.ai.piglin_dancing = false;
+        let gold = crate::minecraft_data::item_id_by_name("gold_ingot").unwrap() as u16;
+        piglin.ai.piglin_offhand = Some(gold);
+        assert_eq!(
+            piglin.render_visuals().animation.piglin_arm_pose,
+            PiglinArmPose::AdmiringItem
+        );
+        assert!(piglin.render_visuals().animation.has_offhand_item);
+        piglin.ai.piglin_offhand = None;
+        piglin.equipment.main_hand.stack = item("golden_sword");
+        piglin.ai.piglin_angry = true;
+        assert_eq!(
+            piglin.render_visuals().animation.piglin_arm_pose,
+            PiglinArmPose::AttackingWithMeleeWeapon
+        );
+
+        // Chèvre, golem de fer, hoglin/zoglin, ravager.
+        let mut goat = spawn(MobKind::Goat);
+        {
+            let st = goat.goat.as_mut().unwrap();
+            st.has_left_horn = false;
+            st.has_right_horn = true;
+            st.lower_head_tick = 10;
+        }
+        let a = goat.render_visuals().animation;
+        assert!(!a.has_left_horn && a.has_right_horn);
+        assert_eq!(a.goat_lower_head_ticks, 10.0);
+
+        let mut golem = spawn(MobKind::IronGolem);
+        {
+            let st = golem.iron_golem.as_mut().unwrap();
+            st.attack_animation_ticks = 5;
+            st.offer_flower_ticks = 12;
+        }
+        let a = golem.render_visuals().animation;
+        assert_eq!(a.iron_golem_attack_tick, 5.0);
+        assert_eq!(a.iron_golem_offer_flower_tick, 12.0);
+
+        let mut hoglin = spawn(MobKind::Hoglin);
+        hoglin.hoglin.as_mut().unwrap().attack_animation = 4;
+        assert_eq!(hoglin.render_visuals().animation.hoglin_attack_ticks, 4.0);
+        let mut zoglin = spawn(MobKind::Zoglin);
+        zoglin.zoglin.as_mut().unwrap().attack_animation = 3;
+        assert_eq!(zoglin.render_visuals().animation.hoglin_attack_ticks, 3.0);
+
+        let mut ravager = spawn(MobKind::Ravager);
+        {
+            let st = ravager.ravager.as_mut().unwrap();
+            st.attack_ticks = 6;
+            st.stun_ticks = 20;
+            st.roar_ticks = 10;
+        }
+        let a = ravager.render_visuals().animation;
+        assert_eq!(a.ravager_attack_tick, 6.0);
+        assert_eq!(a.ravager_stunned_tick, 20.0);
+        assert_eq!(a.ravager_roar_tick, 10.0);
+        assert_eq!(a.ravager_neck_x_rot, 0.219_911_49);
+
+        // Gardien : animations clientes (queue/épines) et œil.
+        let mut guardian = spawn(MobKind::Guardian);
+        {
+            let st = guardian.guardian.as_mut().unwrap();
+            st.look_target = Some(Vector3::new(9.5, 301.0, 8.5));
+        }
+        guardian.yaw = 0.0;
+        guardian.guardian_client_tick(true);
+        {
+            let st = guardian.guardian.as_ref().unwrap();
+            assert!(st.tail_animation > 0.0, "queue animée");
+            assert!((st.spikes_animation - 0.06).abs() < 1e-5);
+        }
+        let a = guardian.render_visuals().animation;
+        assert!((a.guardian_tail_animation - 0.025).abs() < 1e-5);
+        assert_eq!(a.guardian_eye_y, 0.0, "cible au-dessus → œil.y = 0");
+
+        // Chameau : selle/assis/idle.
+        let mut camel = spawn(MobKind::Camel);
+        {
+            let st = camel.camel.as_mut().unwrap();
+            st.game_time = 1000;
+            st.last_pose_change_tick = -(1000 - 10);
+            st.idle_animation_start = Some(993);
+        }
+        let a = camel.render_visuals().animation;
+        assert_eq!(a.camel_sit_ticks, Some(10.0));
+        assert_eq!(a.camel_sit_pose_ticks, None);
+        assert_eq!(a.camel_idle_ticks, Some(7.0));
+        {
+            let st = camel.camel.as_mut().unwrap();
+            st.last_pose_change_tick = -(1000 - 45);
+        }
+        let a = camel.render_visuals().animation;
+        assert_eq!(a.camel_sit_ticks, None);
+        assert_eq!(a.camel_sit_pose_ticks, Some(5.0));
+
+        // Grenouille : croassement, saut, langue, nage stationnaire.
+        let mut frog = spawn(MobKind::Frog);
+        frog.age_ticks = 20;
+        {
+            let st = frog.frog.as_mut().unwrap();
+            st.pose = FrogPose::Croaking;
+            st.croak_counter = 6;
+        }
+        assert_eq!(
+            frog.render_visuals().animation.frog_croak_ticks,
+            Some(6.0)
+        );
+        {
+            let st = frog.frog.as_mut().unwrap();
+            st.pose = FrogPose::LongJumping;
+            st.jump_start_age = Some(16);
+        }
+        assert_eq!(frog.render_visuals().animation.frog_jump_ticks, Some(4.0));
+        {
+            let st = frog.frog.as_mut().unwrap();
+            st.pose = FrogPose::UsingTongue;
+            st.tongue_ticks = 3;
+            st.swim_idle_start = Some(15);
+        }
+        let a = frog.render_visuals().animation;
+        assert_eq!(a.frog_tongue_ticks, Some(3.0));
+        assert_eq!(a.frog_idle_water_ticks, Some(5.0));
+
+        // Sniffer : pose Digging et ticks écoulés (interpolés par partial).
+        let mut sniffer = spawn(MobKind::Sniffer);
+        {
+            let st = sniffer.sniffer.as_mut().unwrap();
+            st.pose = SnifferPose::Digging;
+            st.dig_ticks = 5;
+        }
+        assert_eq!(
+            sniffer.render_visuals().animation.sniffer_digging_ticks,
+            Some(5.0)
+        );
+        assert_eq!(
+            sniffer.render_visuals_at(0.5).animation.sniffer_digging_ticks,
+            Some(5.5)
+        );
+
+        // Allay : objet tenu, danse et progression de rotation.
+        let mut allay = spawn(MobKind::Allay);
+        {
+            let st = allay.allay.as_mut().unwrap();
+            st.dancing = true;
+            st.dancing_ticks = 5.0;
+            st.holding_item_ticks_o = 1.0;
+            st.holding_item_ticks = 2.5;
+            st.spinning_ticks_o = 3.0;
+            st.spinning_ticks = 7.5;
+        }
+        let a = allay.render_visuals().animation;
+        assert!(a.allay_dancing && a.allay_spinning);
+        assert_eq!(a.holding_item_animation, 0.5);
+        assert_eq!(a.allay_spinning_progress, 0.5);
+        let mid = allay.render_visuals_at(0.5).animation;
+        assert!((mid.holding_item_animation - (1.75 / 5.0)).abs() < 1e-6);
+        assert!((mid.allay_spinning_progress - (5.25 / 15.0)).abs() < 1e-6);
+
+        // Abeille / chauve-souris / shulker / phantom / perroquet / vex.
+        let mut bee = spawn(MobKind::Bee);
+        {
+            let st = bee.bee.as_mut().unwrap();
+            st.has_stung = true;
+            st.roll_old = 0.2;
+            st.roll = 0.6;
+        }
+        let a = bee.render_visuals().animation;
+        assert!(a.has_stung);
+        assert_eq!(a.roll_amount, 0.6);
+        assert!((bee.render_visuals_at(0.5).animation.roll_amount - 0.4).abs() < 1e-6);
+
+        let mut bat = spawn(MobKind::Bat);
+        bat.bat.as_mut().unwrap().resting = false;
+        assert!(!bat.render_visuals().animation.bat_resting);
+
+        let mut shulker = spawn(MobKind::Shulker);
+        {
+            let st = shulker.shulker.as_mut().unwrap();
+            st.current_peek_old = 0.2;
+            st.current_peek = 0.6;
+        }
+        assert_eq!(shulker.render_visuals().animation.shulker_peek, 0.6);
+        assert!((shulker.render_visuals_at(0.5).animation.shulker_peek - 0.4).abs() < 1e-6);
+
+        let mut phantom = spawn(MobKind::Phantom);
+        phantom.entity_id = 4;
+        assert_eq!(phantom.render_visuals().animation.phantom_flap_tick_offset, 12.0);
+
+        let mut parrot = spawn(MobKind::Parrot);
+        parrot.on_ground = false;
+        assert!(parrot.render_visuals().animation.parrot_flying);
+
+        let mut vex = spawn(MobKind::Vex);
+        vex.vex.as_mut().unwrap().charging = true;
+        assert!(vex.render_visuals().animation.vex_charging);
+
+        let mut axolotl = spawn(MobKind::Axolotl);
+        axolotl.axolotl.as_mut().unwrap().playing_dead = true;
+        assert!(axolotl.render_visuals().animation.axolotl_playing_dead);
+
+        // Sorcière et Warden.
+        let mut witch = spawn(MobKind::Witch);
+        witch.entity_id = 3;
+        assert!((witch.render_visuals().animation.witch_nose_tick_factor - 0.03).abs() < 1e-6);
+        witch.witch.as_mut().unwrap().drinking = true;
+        witch.witch.as_mut().unwrap().using_time = 12;
+        let a = witch.render_visuals().animation;
+        assert!(a.using_item);
+        assert_eq!(a.use_item_ticks, 20.0);
+
+        let mut warden = spawn(MobKind::Warden);
+        {
+            let st = warden.warden.as_mut().unwrap();
+            st.pose = WardenPose::Roaring;
+            st.pose_ticks = 5;
+            st.attack_animation = 10;
+            st.tendril_animation = 4;
+            st.heart_animation = 2;
+        }
+        let a = warden.render_visuals().animation;
+        assert_eq!(a.warden_pose, WardenRenderPose::Roaring);
+        assert_eq!(a.warden_pose_ticks, 5.0);
+        assert_eq!(a.warden_attack_ticks, (WARDEN_MELEE_ATTACK_COOLDOWN - 10) as f32);
+        assert_eq!(a.warden_tendril_animation, 0.4);
+        assert_eq!(a.warden_heart_animation, 0.2);
     }
 
     /// Données de variante Vanilla → `EntityVariant` : chaque famille mappée
