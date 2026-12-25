@@ -665,6 +665,22 @@ pub fn note_stack(stack: ItemStack) -> usize {
     }
 }
 
+/// Oublie une recette (`ServerRecipeBook.removeRecipes`) ; retourne `true` si
+/// elle était connue.
+pub fn forget(recipe: RecipeRef) -> bool {
+    with_state(|s| s.known.remove(&recipe))
+}
+
+/// Oublie toutes les recettes connues ; retourne le nombre de recettes
+/// retirées.
+pub fn forget_all() -> usize {
+    with_state(|s| {
+        let removed = s.known.len();
+        s.known.clear();
+        removed
+    })
+}
+
 pub fn is_known(recipe: RecipeRef) -> bool {
     with_state(|s| s.known.contains(&recipe))
 }

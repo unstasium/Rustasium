@@ -39,6 +39,16 @@
 //   /schedule function <name> <time> [append|replace] ;
 //     /schedule clear <function> (ScheduleCommand)
 //   /reload (ReloadCommand)
+//   /say <message>, /me <action>, /msg|/tell|/w <targets> <message>
+//     (SayCommand, EmoteCommands, MsgCommand)
+//   /list [uuids] (ListPlayersCommand ; un seul joueur local, max 8)
+//   /trigger <objective> [add|set <value>] (TriggerCommand + verrou
+//     `Score.locked` et `/scoreboard players enable`)
+//   /recipe give|take <targets> <recipe|*> (RecipeCommand ; livre du joueur)
+//
+// Commandes Vanilla 1.20.1 encore non portées : /attribute, /datapack,
+// /debug, /defaultgamemode, /fillbiome, /return, /spectate, /spreadplayers,
+// /stopsound, et les commandes d'administration serveur (/kick, /ban, /op…).
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
 // Porté : `as`, `at`, `positioned <pos>`, `positioned as <targets>`,
@@ -273,7 +283,8 @@ use cgmath::{Point3, Vector3};
 use super::components::{self, TextSegment};
 use super::dispatcher::{
     CommandDispatcher, CommandSyntaxException, Condition, ConditionKind, Context, DataTargetKind,
-    DataTargetRef, RedirectAction, Relation, ScoreOp, SourceOp, StoreDataType, StoreKind,
+    DataTargetRef, RedirectAction, Relation, ScoreOp, SourceEntity, SourceOp, StoreDataType,
+    StoreKind,
 };
 use super::types::{mob_effect, ArgumentType, GameMode, SuggestionCtx, Weather};
 use crate::chatscreen::ChatLine;
@@ -913,6 +924,12 @@ fn build() -> CommandDispatcher {
             d.executes(targets, exec_scoreboard_players_reset);
             let objective = d.argument(targets, "objective", ArgumentType::Objective);
             d.executes(objective, exec_scoreboard_players_reset);
+
+            // `/scoreboard players enable <targets> <objective>` (trigger).
+            let enable = d.literal(players, "enable");
+            let targets = d.argument(enable, "targets", ArgumentType::ScoreHolder);
+            let objective = d.argument(targets, "objective", ArgumentType::Objective);
+            d.executes(objective, exec_scoreboard_players_enable);
 
             let list = d.literal(players, "list");
             d.executes(list, exec_scoreboard_players_list);
@@ -1872,6 +1889,73 @@ fn build() -> CommandDispatcher {
         let targets = d.argument(n, "targets", ArgumentType::Entity);
         let message = d.argument(targets, "message", ArgumentType::Component);
         d.executes(message, exec_tellraw);
+    }
+
+    // /say <message> (SayCommand), /me <action> (EmoteCommands),
+    // /msg|/tell|/w <targets> <message> (MsgCommand).
+    {
+        let n = d.literal(root, "say");
+        let message = d.argument(n, "message", ArgumentType::GreedyString);
+        d.executes(message, exec_say);
+
+        let n = d.literal(root, "me");
+        let action = d.argument(n, "action", ArgumentType::GreedyString);
+        d.executes(action, exec_me);
+
+        for alias in ["msg", "tell", "w"] {
+            let n = d.literal(root, alias);
+            let targets = d.argument(n, "targets", ArgumentType::Entity);
+            let message = d.argument(targets, "message", ArgumentType::GreedyString);
+            d.executes(message, exec_msg);
+        }
+    }
+
+    // /list [uuids] (ListPlayersCommand).
+    {
+        let n = d.literal(root, "list");
+        d.executes(n, exec_list_players);
+        let uuids = d.literal(n, "uuids");
+        d.executes(uuids, exec_list_players_uuids);
+    }
+
+    // /trigger <objective> [add|set <value>] (TriggerCommand).
+    {
+        let n = d.literal(root, "trigger");
+        let objective = d.argument(n, "objective", ArgumentType::Objective);
+        d.executes(objective, exec_trigger);
+        let add = d.literal(objective, "add");
+        let value = d.argument(
+            add,
+            "value",
+            ArgumentType::Integer {
+                min: None,
+                max: None,
+            },
+        );
+        d.executes(value, exec_trigger);
+        let set = d.literal(objective, "set");
+        let value = d.argument(
+            set,
+            "value",
+            ArgumentType::Integer {
+                min: None,
+                max: None,
+            },
+        );
+        d.executes(value, exec_trigger);
+    }
+
+    // /recipe give|take <targets> <recipe|*> (RecipeCommand).
+    {
+        let n = d.literal(root, "recipe");
+        for action in ["give", "take"] {
+            let a = d.literal(n, action);
+            let targets = d.argument(a, "targets", ArgumentType::Entity);
+            let all = d.literal(targets, "*");
+            d.executes(all, exec_recipe);
+            let recipe = d.argument(targets, "recipe", ArgumentType::ResourceLocation);
+            d.executes(recipe, exec_recipe);
+        }
     }
 
     // /item replace block|entity … with|from ; modify … (ItemCommands).
@@ -9377,6 +9461,48 @@ fn exec_scoreboard_players_reset(
     Ok(1)
 }
 
+fn exec_scoreboard_players_enable(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let target = scoreboard_target(app, ctx.word("targets").unwrap_or(""));
+    let objective = ctx.word("objective").unwrap_or("").to_string();
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(obj) = world.scoreboard.objectives.get(&objective) else {
+        return Err(unknown_objective(&objective));
+    };
+    if !matches!(obj.criterion, ScoreboardCriterion::Trigger) {
+        return Err(simple(msg(
+            "commands.scoreboard.players.enable.invalid",
+            "Enable only works on trigger-objectives",
+        )));
+    }
+    let display = if obj.display_name.is_empty() {
+        objective.clone()
+    } else {
+        obj.display_name.clone()
+    };
+    match world.scoreboard.enable_trigger(&objective, &target) {
+        Some(true) => {
+            success(
+                ctx,
+                fmt_msg(
+                    "commands.scoreboard.players.enable.success.single",
+                    "Enabled trigger %s for %s",
+                    &[display, target],
+                ),
+            );
+            Ok(1)
+        }
+        _ => Err(simple(msg(
+            "commands.scoreboard.players.enable.failed",
+            "Nothing changed. That trigger is already enabled",
+        ))),
+    }
+}
+
 fn exec_scoreboard_players_list(
     app: &mut App,
     ctx: &mut Context,
@@ -11019,6 +11145,384 @@ fn exec_reload(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
 /// local (`sendSystemMessage`). Les placeholders dynamiques (`selector`,
 /// `score`, `nbt`) sont résolus avec `ComponentUtils.updateForEntity` avant le
 /// rendu (`components::from_json` → `TextSegment` → `ChatLine`).
+fn require_local_player_target(
+    app: &App,
+    ctx: &Context,
+    raw: &str,
+) -> Result<(), CommandSyntaxException> {
+    if raw == "@e" || !is_self(app, ctx, raw) {
+        return Err(simple(msg(
+            "argument.entity.notfound.player",
+            "No player was found",
+        )));
+    }
+    Ok(())
+}
+
+/// Nom d'affichage de la source (`CommandSourceStack.getDisplayName`) : pseudo
+/// du joueur, nom du mob/véhicule, ou pseudo local si la source n'en a pas.
+fn command_source_display_name(app: &App, ctx: &Context) -> String {
+    use super::dispatcher::CommandEntity;
+    match ctx.source.as_ref() {
+        Some(source) => match &source.entity {
+            Some(SourceEntity::Player(name)) => name.clone(),
+            Some(SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Boat(i))) => {
+                super::dispatcher::command_entity_display_name(app, &CommandEntity::Boat(*i))
+            }
+            Some(SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Minecart(i))) => {
+                super::dispatcher::command_entity_display_name(app, &CommandEntity::Minecart(*i))
+            }
+            Some(SourceEntity::Vehicle(crate::world::vehicle::VehicleRef::Horse(i))) => {
+                super::dispatcher::command_entity_display_name(app, &CommandEntity::Mob(*i))
+            }
+            Some(SourceEntity::Mob { index, .. }) => {
+                super::dispatcher::command_entity_display_name(app, &CommandEntity::Mob(*index))
+            }
+            None => app.player_name.clone(),
+        },
+        None => app.player_name.clone(),
+    }
+}
+
+/// `MessageArgument.Message.resolveComponent` simplifié : un message brut
+/// (`GreedyString`) dont les sélecteurs `@p`/`@s`/`@a`/`@e[…]` reconnus sont
+/// remplacés par les noms d'affichage des entités (séparés par « , »). Un
+/// sélecteur invalide ou vide est laissé littéral (écart documenté avec
+/// `MessageArgument.parseText`, qui propage les erreurs d'analyse).
+fn resolve_message_selectors(app: &App, ctx: &Context, raw: &str) -> String {
+    let source_pos = ctx
+        .source
+        .as_ref()
+        .map(|s| s.position)
+        .or_else(|| {
+            app.player.as_ref().map(|p| {
+                [
+                    p.position.x as f64,
+                    p.position.y as f64,
+                    p.position.z as f64,
+                ]
+            })
+        })
+        .unwrap_or([0.0; 3]);
+    let source = ctx.source.as_ref().and_then(|s| s.entity.as_ref());
+    let mut out = String::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '@' {
+            let mut end = 0usize;
+            let mut depth = 0i32;
+            let mut first = true;
+            for (off, c) in rest.char_indices() {
+                if !first && depth == 0 && c.is_whitespace() {
+                    break;
+                }
+                match c {
+                    '[' | '{' => depth += 1,
+                    ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+                end = off + c.len_utf8();
+                first = false;
+            }
+            let token = &rest[..end];
+            if let Ok(entities) = super::dispatcher::select_entities(app, source, source_pos, token)
+            {
+                let names: Vec<String> = entities
+                    .iter()
+                    .map(|e| super::dispatcher::command_entity_display_name(app, e))
+                    .collect();
+                if !names.is_empty() {
+                    out.push_str(&names.join(", "));
+                    i += end;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+// ────────────────────── /say, /me, /msg, /list ──────────────────────────────
+
+/// `/say <message>` (`SayCommand`) : broadcast `chat.type.announcement`
+/// (`[source] message`) aux joueurs (journal de chat local).
+fn exec_say(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_str(ctx, "message").unwrap_or_default();
+    if raw.is_empty() {
+        return Err(simple("Message is empty"));
+    }
+    let message = resolve_message_selectors(app, ctx, &raw);
+    let source = command_source_display_name(app, ctx);
+    success(
+        ctx,
+        fmt_msg(
+            "chat.type.announcement",
+            "[%s] %s",
+            &[source, message],
+        ),
+    );
+    Ok(1)
+}
+
+/// `/me <action>` (`EmoteCommands`) : `chat.type.emote` (`* source action`).
+fn exec_me(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_str(ctx, "action").unwrap_or_default();
+    if raw.is_empty() {
+        return Err(simple("Message is empty"));
+    }
+    let action = resolve_message_selectors(app, ctx, &raw);
+    let source = command_source_display_name(app, ctx);
+    success(
+        ctx,
+        fmt_msg("chat.type.emote", "* %s %s", &[source, action]),
+    );
+    Ok(1)
+}
+
+/// `/msg|tell|w <targets> <message>` (`MsgCommand`) : messages privés.
+/// Mono-joueur : seul le joueur local est adressable, il reçoit le message
+/// sortant puis le message entrant (comme Vanilla quand source = cible),
+/// tous deux en gris italique (`ChatTypeDecoration`).
+fn exec_msg(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let targets = arg_entity(ctx, "targets").unwrap_or_default();
+    require_local_player_target(app, ctx, &targets)?;
+    let raw = arg_str(ctx, "message").unwrap_or_default();
+    if raw.is_empty() {
+        return Err(simple("Message is empty"));
+    }
+    let content = resolve_message_selectors(app, ctx, &raw);
+    let source = command_source_display_name(app, ctx);
+    let target_name = app.player_name.clone();
+    let mut outgoing = TextSegment::new(
+        fmt_msg(
+            "commands.message.display.outgoing",
+            "You whisper to %s: %s",
+            &[target_name.clone(), content.clone()],
+        ),
+        Some(components::GRAY),
+    );
+    outgoing.style.italic = true;
+    ctx.success(vec![outgoing]);
+    let mut incoming = TextSegment::new(
+        fmt_msg(
+            "commands.message.display.incoming",
+            "%s whispers to you: %s",
+            &[source, content],
+        ),
+        Some(components::GRAY),
+    );
+    incoming.style.italic = true;
+    ctx.success(vec![incoming]);
+    Ok(1)
+}
+
+fn list_players_line(app: &App, with_uuids: bool) -> (String, i32) {
+    let count = if app.player.is_some() { 1 } else { 0 };
+    let names = if count == 0 {
+        String::new()
+    } else if with_uuids {
+        let uuid = crate::world::java_stats::java_uuid_string(app.ender_player_uuid());
+        fmt_msg(
+            "commands.list.nameAndId",
+            "%s (%s)",
+            &[app.player_name.clone(), uuid],
+        )
+    } else {
+        app.player_name.clone()
+    };
+    let text = fmt_msg(
+        "commands.list.players",
+        "There are %s of a max of %s players online: %s",
+        &[count.to_string(), "8".to_string(), names],
+    );
+    (text, count)
+}
+
+fn exec_list_players(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let (text, count) = list_players_line(app, false);
+    success(ctx, text);
+    Ok(count)
+}
+
+fn exec_list_players_uuids(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let (text, count) = list_players_line(app, true);
+    success(ctx, text);
+    Ok(count)
+}
+
+// ────────────────────────────── /trigger ────────────────────────────────────
+
+/// `/trigger <objective> [add|set <value>]` (`TriggerCommand`) : modifie le
+/// score `trigger` du joueur local, seulement si le score existe et n'est pas
+/// verrouillé (`/scoreboard players enable`), puis le re-verrouille.
+fn exec_trigger(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let player_name = app.player_name.clone();
+    if app.player.is_none()
+        || (!ctx
+            .source
+            .as_ref()
+            .and_then(|s| s.entity.as_ref())
+            .map(|e| e.is_player())
+            .unwrap_or(true))
+    {
+        return Err(simple(msg(
+            "argument.entity.notfound.player",
+            "No player was found",
+        )));
+    }
+    let objective = ctx.word("objective").unwrap_or("").to_string();
+    let action = if ctx.path.iter().any(|p| p == "add") {
+        "add"
+    } else if ctx.path.iter().any(|p| p == "set") {
+        "set"
+    } else {
+        "simple"
+    };
+    let value = ctx.int("value").unwrap_or(0);
+    let Ok(mut world) = app.world.lock() else {
+        return Err(simple("World unavailable"));
+    };
+    let Some(obj) = world.scoreboard.objectives.get_mut(&objective) else {
+        return Err(unknown_objective(&objective));
+    };
+    if !matches!(obj.criterion, ScoreboardCriterion::Trigger) {
+        return Err(simple(msg(
+            "commands.trigger.failed.invalid",
+            "You can only trigger objectives that are 'trigger' type",
+        )));
+    }
+    if !obj.scores.contains_key(&player_name) || obj.locked.contains(&player_name) {
+        return Err(simple(msg(
+            "commands.trigger.failed.unprimed",
+            "You cannot trigger this objective yet",
+        )));
+    }
+    obj.locked.insert(player_name.clone());
+    let display = if obj.display_name.is_empty() {
+        objective.clone()
+    } else {
+        obj.display_name.clone()
+    };
+    let score_after = obj.scores.get(&player_name).copied().unwrap_or(0);
+    let result_score = match action {
+        "add" => {
+            let next = score_after.saturating_add(value);
+            obj.scores.insert(player_name.clone(), next);
+            next
+        }
+        "set" => {
+            obj.scores.insert(player_name.clone(), value);
+            value
+        }
+        _ => {
+            let next = score_after.saturating_add(1);
+            obj.scores.insert(player_name.clone(), next);
+            next
+        }
+    };
+    match action {
+        "add" => success(
+            ctx,
+            fmt_msg(
+                "commands.trigger.add.success",
+                "Triggered %s (added %s to value)",
+                &[display, value.to_string()],
+            ),
+        ),
+        "set" => success(
+            ctx,
+            fmt_msg(
+                "commands.trigger.set.success",
+                "Triggered %s (set value to %s)",
+                &[display, value.to_string()],
+            ),
+        ),
+        _ => success(
+            ctx,
+            fmt_msg("commands.trigger.simple.success", "Triggered %s", &[display]),
+        ),
+    }
+    Ok(result_score)
+}
+
+// ────────────────────────────── /recipe ─────────────────────────────────────
+
+/// `/recipe give|take <targets> <recipe|*>` (`RecipeCommand`) : débloque ou
+/// oublie des recettes du livre du joueur local (`ServerRecipeBook`).
+fn exec_recipe(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let targets = arg_entity(ctx, "targets").unwrap_or_default();
+    require_local_player_target(app, ctx, &targets)?;
+    let give = ctx.path.iter().any(|p| p == "give");
+    let recipes: Vec<crate::minecraft_data::RecipeRef> = match ctx.word("recipe") {
+        Some(raw) => {
+            let Some(recipe) = crate::minecraft_data::recipe_by_id(raw) else {
+                return Err(simple(fmt_msg(
+                    "recipe.notFound",
+                    "Unknown recipe: %s",
+                    &[raw.to_string()],
+                )));
+            };
+            vec![recipe]
+        }
+        None => crate::minecraft_data::book_recipes(),
+    };
+    let mut changed = 0usize;
+    if give {
+        for recipe in &recipes {
+            if crate::container::recipe_book::learn(*recipe) {
+                changed += 1;
+            }
+        }
+    } else {
+        for recipe in &recipes {
+            if crate::container::recipe_book::forget(*recipe) {
+                changed += 1;
+            }
+        }
+    }
+    if changed == 0 {
+        return Err(simple(msg(
+            if give {
+                "commands.recipe.give.failed"
+            } else {
+                "commands.recipe.take.failed"
+            },
+            if give {
+                "No new recipes were learned"
+            } else {
+                "No recipes could be forgotten"
+            },
+        )));
+    }
+    let player = app.player_name.clone();
+    let (key, fallback) = if give {
+        (
+            "commands.recipe.give.success.single",
+            "Unlocked %s recipes for %s",
+        )
+    } else {
+        (
+            "commands.recipe.take.success.single",
+            "Took %s recipes from %s",
+        )
+    };
+    success(
+        ctx,
+        fmt_msg(
+            key,
+            fallback,
+            &[recipes.len().to_string(), player],
+        ),
+    );
+    Ok(changed as i32)
+}
+
 fn exec_tellraw(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     let targets = arg_entity(ctx, "targets").unwrap_or_default();
     if let Some(selector) = targets.strip_prefix('@') {
@@ -18269,6 +18773,144 @@ mod tests {
             assert!(world.scoreboard.objective("from_sched").is_some());
             assert!(world.scoreboard.objective("from_sched2").is_some());
         }
+    }
+
+    #[test]
+    fn say_me_msg_et_list() {
+        let mut app = test_app();
+        let lines = run_command(&mut app, "/say Bonjour @s et @p");
+        assert_eq!(plain(&lines[0]), "[Player] Bonjour Player et Player");
+
+        let lines = run_command(&mut app, "/me danse");
+        assert_eq!(plain(&lines[0]), "* Player danse");
+
+        let lines = run_command(&mut app, "/msg Player coucou @s");
+        assert_eq!(lines.len(), 2, "sortant + entrant : {:?}", text(&lines));
+        assert_eq!(plain(&lines[0]), "You whisper to Player: coucou Player");
+        assert_eq!(plain(&lines[1]), "Player whispers to you: coucou Player");
+        assert_eq!(lines[0].color, Some(components::GRAY));
+        assert_eq!(lines[1].color, Some(components::GRAY));
+
+        let lines = run_command(&mut app, "/tell @s test");
+        assert_eq!(plain(&lines[1]), "Player whispers to you: test");
+        let lines = run_command(&mut app, "/w Bob test");
+        assert!(text(&lines).contains("No player was found"));
+
+        let lines = run_command(&mut app, "/list");
+        assert_eq!(
+            plain(&lines[0]),
+            "There are 1 of a max of 8 players online: Player"
+        );
+        let lines = run_command(&mut app, "/list uuids");
+        assert!(
+            plain(&lines[0]).contains("Player (") && plain(&lines[0]).contains(")"),
+            "{}",
+            plain(&lines[0])
+        );
+    }
+
+    #[test]
+    fn trigger_et_scoreboard_enable() {
+        let mut app = test_app();
+        run_command(&mut app, "/scoreboard objectives add t trigger");
+        run_command(&mut app, "/scoreboard objectives add d dummy");
+
+        // Non armé : le score n'existe pas encore.
+        let lines = run_command(&mut app, "/trigger t");
+        assert_eq!(plain(&lines[0]), "You cannot trigger this objective yet");
+
+        let lines = run_command(&mut app, "/scoreboard players enable @s t");
+        assert_eq!(plain(&lines[0]), "Enabled trigger t for Player");
+
+        let lines = run_command(&mut app, "/trigger t");
+        assert_eq!(plain(&lines[0]), "Triggered t");
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.scoreboard.get_score("t", "Player"), Some(1));
+            assert_eq!(world.scoreboard.score_locked("t", "Player"), Some(true));
+        }
+        // Re-verrouillé : il faut ré-armer.
+        let lines = run_command(&mut app, "/trigger t");
+        assert_eq!(plain(&lines[0]), "You cannot trigger this objective yet");
+        run_command(&mut app, "/scoreboard players enable @s t");
+        let lines = run_command(&mut app, "/trigger t add 5");
+        assert_eq!(plain(&lines[0]), "Triggered t (added 5 to value)");
+        run_command(&mut app, "/scoreboard players enable @s t");
+        let lines = run_command(&mut app, "/trigger t set 10");
+        assert_eq!(plain(&lines[0]), "Triggered t (set value to 10)");
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.scoreboard.get_score("t", "Player"), Some(10));
+        }
+        // Objectif non trigger : refusé.
+        let lines = run_command(&mut app, "/scoreboard players enable @s d");
+        assert_eq!(
+            plain(&lines[0]),
+            "Enable only works on trigger-objectives"
+        );
+        let lines = run_command(&mut app, "/trigger d");
+        assert_eq!(
+            plain(&lines[0]),
+            "You can only trigger objectives that are 'trigger' type"
+        );
+        // Déjà déverrouillé : échec de `enable`.
+        run_command(&mut app, "/scoreboard players enable @s t");
+        let lines = run_command(&mut app, "/scoreboard players enable @s t");
+        assert_eq!(
+            plain(&lines[0]),
+            "Nothing changed. That trigger is already enabled"
+        );
+    }
+
+    #[test]
+    fn recipe_give_take_et_ids() {
+        use crate::container::recipe_book;
+        recipe_book::reset_session();
+        let mut app = test_app();
+        assert!(crate::minecraft_data::recipe_by_id("minecraft:stick").is_some());
+        assert!(crate::minecraft_data::recipe_by_id("stick").is_some());
+        assert!(crate::minecraft_data::recipe_by_id("minecraft:not_a_recipe").is_none());
+
+        let lines = run_command(&mut app, "/recipe give @s minecraft:stick");
+        assert!(
+            plain(&lines[0]).starts_with("Unlocked 1 recipes for Player"),
+            "{}",
+            plain(&lines[0])
+        );
+        let stick = crate::minecraft_data::recipe_by_id("stick").unwrap();
+        assert!(recipe_book::is_known(stick));
+        // Déjà connue : aucune nouvelle recette.
+        let lines = run_command(&mut app, "/recipe give @s minecraft:stick");
+        assert_eq!(plain(&lines[0]), "No new recipes were learned");
+
+        let lines = run_command(&mut app, "/recipe take @s stick");
+        assert!(
+            plain(&lines[0]).starts_with("Took 1 recipes from Player"),
+            "{}",
+            plain(&lines[0])
+        );
+        assert!(!recipe_book::is_known(stick));
+        let lines = run_command(&mut app, "/recipe take @s stick");
+        assert_eq!(plain(&lines[0]), "No recipes could be forgotten");
+
+        let lines = run_command(&mut app, "/recipe give @s nope:nope");
+        assert_eq!(plain(&lines[0]), "Unknown recipe: nope:nope");
+
+        // `*` donne puis oublie toutes les recettes du livre.
+        let total = crate::minecraft_data::book_recipes().len();
+        let lines = run_command(&mut app, "/recipe give @s *");
+        assert_eq!(
+            plain(&lines[0]),
+            format!("Unlocked {} recipes for Player", total)
+        );
+        assert!(recipe_book::known_count() > 0);
+        let lines = run_command(&mut app, "/recipe take @s *");
+        assert_eq!(
+            plain(&lines[0]),
+            format!("Took {} recipes from Player", total)
+        );
+        assert_eq!(recipe_book::known_count(), 0);
+        recipe_book::reset_session();
     }
 
     #[test]

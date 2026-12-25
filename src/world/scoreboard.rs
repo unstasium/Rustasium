@@ -14,6 +14,9 @@
 //     `always`) ;
 //   - `color` (`ChatFormatting.getName`, vide = `RESET`), `collision_rule`
 //     (`Team.CollisionRule`), préfixe/suffixe/membres.
+// Verrou `trigger` : `ScoreboardObjective.locked` reproduit `Score.locked`
+// (tout nouveau score est verrouillé ; `/scoreboard players enable` le libère
+// sur un objectif `trigger`, `/trigger` le consomme puis le re-verrouille).
 // Sérialisés en NBT `ScoreboardSaveData` (`AllowFriendlyFire`,
 // `SeeFriendlyInvisibles`, `NameTagVisibility`, `DeathMessageVisibility`,
 // `TeamColor`, `CollisionRule`…) et en JSON rétrocompatible (champs absents =
@@ -21,7 +24,7 @@
 // [`collision_rule_allows_push`], [`team_can_harm`], [`is_invisible_to`],
 // [`name_tag_visible`] et [`death_message_visible`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ScoreboardCriterion {
@@ -126,6 +129,10 @@ pub struct ScoreboardObjective {
     pub criterion: ScoreboardCriterion,
     pub display_name: String,
     pub scores: HashMap<String, i32>, // joueur/entité -> score
+    /// `Score.locked` (1.20.1 : `true` à la création d'un `Score`, libéré par
+    /// `/scoreboard players enable` puis re-verrouillé par `/trigger`).
+    /// Seuls les objectifs `trigger` utilisent cet état.
+    pub locked: HashSet<String>,
 }
 
 impl ScoreboardObjective {
@@ -799,6 +806,7 @@ impl Scoreboard {
                 criterion,
                 display_name: display_name.to_string(),
                 scores: HashMap::new(),
+                locked: HashSet::new(),
             },
         );
         true
@@ -825,11 +833,16 @@ impl Scoreboard {
         names
     }
 
-    /// Fixe un score. Faux si l'objectif n'existe pas.
+    /// Fixe un score. Faux si l'objectif n'existe pas. Un score nouvellement
+    /// créé est verrouillé (`new Score(...)` : `locked = true`).
     pub fn set_score(&mut self, objective: &str, entity: &str, score: i32) -> bool {
         match self.objectives.get_mut(objective) {
             Some(obj) => {
+                let existed = obj.scores.contains_key(entity);
                 obj.scores.insert(entity.to_string(), score);
+                if !existed {
+                    obj.locked.insert(entity.to_string());
+                }
                 true
             }
             None => false,
@@ -839,8 +852,12 @@ impl Scoreboard {
     /// Ajoute `delta` au score (créé à 0 s'il manque). `None` sans objectif.
     pub fn add_score(&mut self, objective: &str, entity: &str, delta: i32) -> Option<i32> {
         let obj = self.objectives.get_mut(objective)?;
+        let existed = obj.scores.contains_key(entity);
         let score = obj.scores.entry(entity.to_string()).or_insert(0);
         *score = score.saturating_add(delta);
+        if !existed {
+            obj.locked.insert(entity.to_string());
+        }
         Some(*score)
     }
 
@@ -848,8 +865,12 @@ impl Scoreboard {
     /// reste borné par `saturating_sub`). `None` sans objectif.
     pub fn remove_score(&mut self, objective: &str, entity: &str, delta: i32) -> Option<i32> {
         let obj = self.objectives.get_mut(objective)?;
+        let existed = obj.scores.contains_key(entity);
         let score = obj.scores.entry(entity.to_string()).or_insert(0);
         *score = score.saturating_sub(delta);
+        if !existed {
+            obj.locked.insert(entity.to_string());
+        }
         Some(*score)
     }
 
@@ -863,7 +884,10 @@ impl Scoreboard {
     pub fn reset_score(&mut self, objective: &str, entity: &str) -> bool {
         self.objectives
             .get_mut(objective)
-            .map(|obj| obj.scores.remove(entity).is_some())
+            .map(|obj| {
+                obj.locked.remove(entity);
+                obj.scores.remove(entity).is_some()
+            })
             .unwrap_or(false)
     }
 
@@ -871,11 +895,39 @@ impl Scoreboard {
     pub fn reset_entity(&mut self, entity: &str) -> usize {
         let mut removed = 0;
         for obj in self.objectives.values_mut() {
+            obj.locked.remove(entity);
             if obj.scores.remove(entity).is_some() {
                 removed += 1;
             }
         }
         removed
+    }
+
+    /// `/scoreboard players enable` sur un objectif `trigger` : crée le score
+    /// à 0 s'il manque et retire le verrou. Renvoie `false` si l'objectif
+    /// n'existe pas, n'est pas `trigger`, ou si le score est déjà déverrouillé.
+    pub fn enable_trigger(&mut self, objective: &str, entity: &str) -> Option<bool> {
+        let obj = self.objectives.get_mut(objective)?;
+        if !matches!(obj.criterion, ScoreboardCriterion::Trigger) {
+            return Some(false);
+        }
+        let already_enabled =
+            obj.scores.contains_key(entity) && !obj.locked.contains(entity);
+        if already_enabled {
+            return Some(false);
+        }
+        obj.scores.entry(entity.to_string()).or_insert(0);
+        obj.locked.remove(entity);
+        Some(true)
+    }
+
+    /// Un score existe-t-il et est-il verrouillé (`Score.isLocked`) ?
+    pub fn score_locked(&self, objective: &str, entity: &str) -> Option<bool> {
+        let obj = self.objectives.get(objective)?;
+        if !obj.scores.contains_key(entity) {
+            return None;
+        }
+        Some(obj.locked.contains(entity))
     }
 
     /// Objectifs où l'entité a un score, triés par nom.

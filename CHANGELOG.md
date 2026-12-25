@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Commandes Vanilla 3e passe : chat, liste, triggers et recettes
+- **`/say`, `/me`, `/msg` (`/tell`, `/w`)** : `SayCommand`, `EmoteCommands` et
+  `MsgCommand` avec `MessageArgument` (`GreedyString`, sélecteurs `@p`/`@s`/
+  `@a`/`@e[…]` résolus en noms d'affichage), messages `chat.type.announcement`
+  / `chat.type.emote`, et messages privés sortant + entrant gris italique
+  (`ChatTypeDecoration`). Seul le joueur local existe (cible `@e`/inconnue =
+  `argument.entity.notfound.player`).
+- **`/list [uuids]`** : `ListPlayersCommand` (`commands.list.players`, max 8
+  joueurs du serveur intégré, variante `uuids` via `ender_player_uuid`).
+- **`/trigger <objective> [add|set <value>]`** + **`/scoreboard players
+  enable`** : verrou `Score.locked` par entité/objectif dans
+  `ScoreboardObjective` (`locked` sur tout nouveau score, libéré par
+  `enable`, re-verrouillé à chaque `/trigger`), critère `trigger` obligatoire,
+  erreurs `commands.trigger.failed.invalid`/`unprimed`, messages et valeurs de
+  retour Vanilla.
+- **`/recipe give|take <targets> <recipe|*>`** : `RecipeCommand` +
+  `recipe_book::{forget, forget_all}` et `minecraft_data::recipe_by_id`
+  (résolution `minecraft:<fichier>` ; `source()` couvre désormais aussi
+  stonecutting et smithing), déblocage/oubli, compteurs et erreurs Vanilla
+  (`recipe.notFound`, `commands.recipe.give.failed`/`take.failed`).
+- **Écarts documentés** : messages de chat en texte simple (pas de composants
+  JSON dans `MessageArgument`), sélecteur invalide laissé littéral au lieu
+  d'une erreur de parse, pas de filtrage/signature ; `/list` ne connaît que le
+  joueur local (pas de multijoueur) ; `/recipe *` parcourt les recettes du
+  livre (`book_recipes`) et pas les recettes spéciales/campfire hors registre
+  de livre.
+
 ### Rendu : câblage des états d'animation des mobs (`Mob::render_visuals`)
 - **États serveur → rendu** : `render_visuals`/`render_visuals_at` alimentent
   enfin les champs d'`EntityAnimationState` déjà portés par les modèles :

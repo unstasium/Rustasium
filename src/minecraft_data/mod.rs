@@ -89,7 +89,8 @@ pub use loot::{LootContext, LootCounts, LootDrop, TableType};
 pub use recipes::{
     blasting_result, book_recipes, campfire_result, cooking_result, indexed_item_count, loaded,
     match_any_crafting, match_crafting, match_crafting_in, match_crafting_recipe, match_shapeless,
-    match_shapeless_in, match_shapeless_recipe, recipe_counts, recipes_with_ingredient, registry,
+    match_shapeless_in, match_shapeless_recipe, recipe_by_id, recipe_counts,
+    recipes_with_ingredient, registry,
     smelting_result, smithing_transform_result, smithing_trim_matches, smoking_result,
     stack_for_item, stack_item_id, stonecutting_result, tag_items, CookingBookCategory,
     CookingKind, CookingRecipe, CraftResult, CraftingBookCategory, Ingredient, RecipeCategory,

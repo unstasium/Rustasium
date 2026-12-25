@@ -498,7 +498,13 @@ impl RecipeRef {
         if let Some(r) = self.shapeless() {
             return Some(r.source.as_str());
         }
-        self.cooking().map(|r| r.source.as_str())
+        if let Some(r) = self.cooking() {
+            return Some(r.source.as_str());
+        }
+        if let Some(r) = self.stonecutting() {
+            return Some(r.source.as_str());
+        }
+        self.smithing_transform().map(|r| r.source.as_str())
     }
 
     /// Résultat de la recette.
@@ -581,6 +587,29 @@ pub fn stack_for_item(item: u32) -> Option<ItemStack> {
     } else {
         Some(stack)
     }
+}
+
+/// Résout un identifiant de recette (`minecraft:oak_planks`, `oak_planks`) en
+/// `RecipeRef` du registre courant (`RecipeManager.byKey`). Le registre stocke
+/// les recettes par fichier source (`oak_planks.json`, ou
+/// `<namespace>/<chemin>.json` pour les data packs) : on compare le chemin sans
+/// l'extension et sans le namespace `minecraft:`.
+pub fn recipe_by_id(id: &str) -> Option<RecipeRef> {
+    let (ns, path) = match id.split_once(':') {
+        Some((ns, path)) => (ns, path),
+        None => ("minecraft", id),
+    };
+    book_recipes().into_iter().find(|recipe| {
+        let Some(source) = recipe.source() else {
+            return false;
+        };
+        let source = source.strip_suffix(".json").unwrap_or(source);
+        if ns == "minecraft" {
+            source == path
+        } else {
+            source == format!("{ns}/{path}")
+        }
+    })
 }
 
 /// Toutes les recettes **visibles au livre** (catégories de livre Vanilla) dans

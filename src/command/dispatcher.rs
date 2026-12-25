@@ -859,30 +859,20 @@ impl CommandDispatcher {
             let parsed: Result<(), CommandSyntaxException> = match self.nodes[child].kind {
                 NodeKind::Root => Ok(()),
                 NodeKind::Literal => {
-                    // `LiteralCommandNode.parse` : comparaison exacte du
-                    // jeton (`readUnquotedString`). Les opérateurs `=`, `<`,
-                    // `<=`, `>`, `>=` de `/execute if score` ne sont pas des
-                    // mots Brigadier : ils sont matchés comme préfixe suivi
-                    // d'un espace ou de la fin de l'entrée.
+                    // `LiteralCommandNode.parse` (Brigadier) : compare le
+                    // littéral **brut** au curseur (pas seulement les
+                    // caractères de `readUnquotedString` : les littéraux `*`,
+                    // `=`, `<=`… sont valides) puis exige un espace ou la fin
+                    // de l'entrée ; le curseur avance de la longueur exacte.
                     let literal = &self.nodes[child].name;
-                    let is_operator = literal
-                        .chars()
-                        .all(|c| matches!(c, '=' | '<' | '>'));
                     let input = creader.input();
-                    let operator_match = is_operator
-                        && start + literal.len() <= input.len()
-                        && input[start..start + literal.len()] == *literal
-                        && (start + literal.len() == input.len()
-                            || input.as_bytes()[start + literal.len()] == b' ');
-                    let matched = if is_operator {
-                        operator_match
-                    } else {
-                        creader.read_unquoted_string() == *literal
-                    };
+                    let end = start + literal.len();
+                    let matched = end <= input.len()
+                        && input.is_char_boundary(end)
+                        && &input[start..end] == literal.as_str()
+                        && (end == input.len() || input.as_bytes()[end] == b' ');
                     if matched {
-                        if is_operator {
-                            creader.set_cursor(start + literal.len());
-                        }
+                        creader.set_cursor(end);
                         Ok(())
                     } else {
                         creader.set_cursor(start);
@@ -3597,18 +3587,40 @@ mod tests {    use super::*;
             .iter()
             .any(|e| e.message == "Expected literal give" && e.cursor == Some(0)));
 
-        // Données après un littéral sans espace : message dédié
-        // (`command.expected.separator`), unique si l'enfant est unique.
+        // `LiteralCommandNode.parse` (Brigadier) : le littéral doit être suivi
+        // d'un espace ou de la fin de l'entrée ; « foo,bar » ne matche donc
+        // pas le littéral `foo` (contrairement à un argument de mot).
         let mut single = CommandDispatcher::new();
         let root = single.root();
         single.literal(root, "foo");
         let p = single.parse("foo,bar");
         assert_eq!(p.errors.len(), 1);
+        assert_eq!(p.errors[0].message, "Expected literal foo");
+        assert_eq!(p.errors[0].cursor, Some(0));
+
+        // Littéraux hors `readUnquotedString` (`*` de `/recipe … *`, `=` de
+        // `/execute if score`) acceptés par la comparaison brute Brigadier.
+        let mut star = CommandDispatcher::new();
+        let root = star.root();
+        let lit = star.literal(root, "foo");
+        let all = star.literal(lit, "*");
+        star.executes(all, |_app, _ctx| Ok(1));
+        let ok = star.parse("foo *");
+        assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+        assert!(ok.cursor >= "foo *".len());
+
+        // Données après un argument sans espace : `command.expected.separator`.
+        let mut word = CommandDispatcher::new();
+        let root = word.root();
+        let lit = word.literal(root, "foo");
+        let arg = word.argument(lit, "arg", super::super::types::ArgumentType::Word);
+        word.executes(arg, |_app, _ctx| Ok(1));
+        let p = word.parse("foo bar,baz");
+        assert_eq!(p.errors.len(), 1);
         assert_eq!(
             p.errors[0].message,
             "Expected whitespace to end one argument, but found trailing data"
         );
-        assert_eq!(p.errors[0].cursor, Some(3));
     }
 
     #[test]
