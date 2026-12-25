@@ -227,12 +227,14 @@ const POLAR_BEAR: &[GoalSpec] = &[
     g(7, Goal::RandomLookAround),
 ];
 
-/// Panda.java:257-275. Les gènes (Main/HiddenGene), attributs (faible 10 PV,
-/// paresseux 0,07) et la texture par variante sont portés dans `entity::mob` ;
-/// restent non portés : PandaAvoidGoal<Monster> 6 (inter-entités) conditionné
-/// à `isWorried`, PandaSitGoal 7, PandaLieOnBackGoal 8, PandaSneezeGoal 8,
-/// PandaRollGoal 12, les compteurs `unhappy`/`sneeze`/`eat` et l'interaction
-/// bambou/gâteau — `MeleeAttack` (PandaAttackGoal) n'agit qu'agressé.
+/// Panda.java:257-275. Tous les buts sont portés : `PandaSitGoal` 7,
+/// `PandaLieOnBackGoal` 8, `PandaSneezeGoal` 8, `PandaRollGoal` 12 (variante
+/// `PandaLookAtPlayerGoal` via `LookAtPlayer`), `PandaAvoidGoal` joueur +
+/// monstre 6 (`Avoid`), `PandaAttackGoal` via `MeleeAttack` (garde
+/// `canPerformAction`), `PandaPanicGoal` (`Panic` sur feu/gel) et
+/// `PandaBreedGoal` (bambou + compteur `unhappy` dans `Breed`). Les gènes,
+/// attributs (faible 10 PV, paresseux 0,07) et la texture par variante sont
+/// portés dans `entity::mob`.
 const PANDA: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(2, Goal::Panic),
@@ -240,8 +242,12 @@ const PANDA: &[GoalSpec] = &[
     g(3, Goal::MeleeAttack),
     g(4, Goal::Tempt),
     g(6, Goal::Avoid),
+    g(7, Goal::PandaSit),
+    g(8, Goal::PandaLieOnBack),
+    g(8, Goal::PandaSneeze),
     g(9, Goal::LookAtPlayer),
     g(10, Goal::RandomLookAround),
+    g(12, Goal::PandaRoll),
     g(13, Goal::FollowParent),
     g(14, Goal::Wander),
 ];

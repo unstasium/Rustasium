@@ -3772,6 +3772,87 @@ pub struct PufferfishState {
     pub deflate_timer: i32,
 }
 
+/// Drappeaux `Panda.DATA_ID_FLAGS` (bits Vanilla).
+pub const PANDA_FLAG_SNEEZE: u8 = 2;
+pub const PANDA_FLAG_ROLL: u8 = 4;
+pub const PANDA_FLAG_SIT: u8 = 8;
+pub const PANDA_FLAG_ON_BACK: u8 = 16;
+/// `Panda.TOTAL_ROLL_STEPS` (Panda.java:75).
+pub const PANDA_TOTAL_ROLL_STEPS: i32 = 32;
+/// `Panda.TOTAL_UNHAPPY_TIME` (Panda.java:76).
+pub const PANDA_TOTAL_UNHAPPY_TIME: i32 = 32;
+
+/// État serveur du panda (`Panda.java` 1.20.1) : compteurs synchronisés
+/// (`unhappyCounter`, `sneezeCounter`, `eatCounter`), drapeaux
+/// `DATA_ID_FLAGS` (`SNEEZE`/`ROLL`/`SIT`/`ON_BACK`), compteurs d'animation
+/// `sitAmount`/`onBackAmount`/`rollAmount` (et leurs `*O`), `rollCounter` /
+/// `rollDelta`, cooldowns de buts et contexte de nourriture fourni par l'app.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PandaState {
+    /// `UNHAPPY_COUNTER` (`setUnhappyCounter`).
+    pub unhappy_counter: i32,
+    /// `PandaBreedGoal.unhappyCooldown` (tickCount avant nouvelle plainte).
+    pub unhappy_cooldown: i32,
+    /// `SNEEZE_COUNTER`.
+    pub sneeze_counter: i32,
+    /// `EAT_COUNTER` (`> 0` = mange).
+    pub eat_counter: i32,
+    /// `DATA_ID_FLAGS` (bits `PANDA_FLAG_*`).
+    pub flags: u8,
+    /// `Panda.gotBamboo` (PandaHurtByTargetGoal).
+    pub got_bamboo: bool,
+    /// `Panda.didBite` (PandaHurtByTargetGoal).
+    pub did_bite: bool,
+    /// `Panda.rollCounter` (0 hors roulade).
+    pub roll_counter: i32,
+    /// `Panda.rollDelta` (vitesse de roulade mémorisée au premier tick).
+    pub roll_delta: Option<Vector3<f32>>,
+    /// `Panda.sitAmount` / `sitAmountO`.
+    pub sit_amount: f32,
+    pub sit_amount_o: f32,
+    /// `Panda.onBackAmount` / `onBackAmountO`.
+    pub on_back_amount: f32,
+    pub on_back_amount_o: f32,
+    /// `Panda.rollAmount` / `rollAmountO`.
+    pub roll_amount: f32,
+    pub roll_amount_o: f32,
+    /// `PandaSitGoal.cooldown` (tickCount avant réactivation).
+    pub sit_cooldown: i32,
+    /// `PandaLieOnBackGoal.cooldown`.
+    pub lie_cooldown: i32,
+    /// `PandaSitGoal.canUse` : un `ItemEntity` bambou/gâteau à ≤ 6 blocs
+    /// (rempli par l'app avant les ticks).
+    pub nearby_food_6: bool,
+    /// `PandaSitGoal.start` : premier `ItemEntity` bambou/gâteau à ≤ 8 blocs.
+    pub nearby_food_8: Option<Vector3<f32>>,
+    /// Cible de regard forcée par le compteur `unhappyCounter` (position des
+    /// yeux), appliquée après `update_head` comme `Panda.tick`.
+    pub unhappy_look_target: Option<Vector3<f32>>,
+}
+
+impl PandaState {
+    pub fn is_sneezing(&self) -> bool { self.flags & PANDA_FLAG_SNEEZE != 0 }
+    pub fn is_rolling(&self) -> bool { self.flags & PANDA_FLAG_ROLL != 0 }
+    pub fn is_sitting(&self) -> bool { self.flags & PANDA_FLAG_SIT != 0 }
+    pub fn is_on_back(&self) -> bool { self.flags & PANDA_FLAG_ON_BACK != 0 }
+    pub fn is_eating(&self) -> bool { self.eat_counter > 0 }
+    pub fn set_flag(&mut self, flag: u8, on: bool) {
+        if on { self.flags |= flag; } else { self.flags &= !flag; }
+    }
+    pub fn set_sit(&mut self, on: bool) { self.set_flag(PANDA_FLAG_SIT, on); }
+    pub fn set_on_back(&mut self, on: bool) { self.set_flag(PANDA_FLAG_ON_BACK, on); }
+    pub fn set_roll(&mut self, on: bool) { self.set_flag(PANDA_FLAG_ROLL, on); }
+    pub fn set_sneeze(&mut self, on: bool) {
+        self.set_flag(PANDA_FLAG_SNEEZE, on);
+        if !on { self.sneeze_counter = 0; }
+    }
+    pub fn set_eat(&mut self, on: bool) { self.eat_counter = if on { 1 } else { 0 }; }
+    /// `Panda.canPerformAction` (Panda.java:655-657).
+    pub fn can_perform_action(&self, scared: bool) -> bool {
+        !self.is_on_back() && !scared && !self.is_eating() && !self.is_rolling() && !self.is_sitting()
+    }
+}
+
 /// Un mob vivant (monstre ou créature) : physique + IA.
 #[derive(Clone, Debug)]
 pub struct Mob {
@@ -3834,6 +3915,10 @@ pub struct Mob {
     /// `Level.isRaining()` côté monde : conditionne le retour à la ruche
     /// (`Bee.wantsToEnterHive`, Bee.java:313-320) et la combustion au soleil.
     pub world_raining: bool,
+    /// `Level.isThundering()` côté monde : `Panda.isScared()` (worried + orage).
+    pub world_thundering: bool,
+    /// Règle `doMobLoot` (butin du panda qui éternue, `Panda.afterSneeze`).
+    pub world_do_mob_loot: bool,
     pub ai: AiState,
     /// Position de l'animation de marche (`WalkAnimationState.position`).
     pub limb_swing: f32,
@@ -3972,6 +4057,10 @@ pub struct Mob {
     /// État serveur du poisson-globe (`Pufferfish.java`) : `None` pour les
     /// autres espèces.
     pub puffer: Option<PufferfishState>,
+    /// État serveur du panda (`Panda.java`) : `None` pour les autres espèces.
+    pub panda: Option<PandaState>,
+    /// Dernier `isInWater` calculé au tick (pour `Panda.tryToSit`).
+    pub in_water_flag: bool,
     /// État serveur du Phantom (`Phantom.java`) : `None` pour les autres.
     pub phantom: Option<PhantomState>,
     /// État serveur de l'abeille (`Bee.java`) : `None` pour les autres.
@@ -4077,6 +4166,9 @@ pub struct Mob {
     pub pending_particles: Vec<MobParticle>,
     /// Mouton bleu à teindre en rouge (`wololoTarget`) : index dans `self.mobs`.
     pub pending_wololo_target: Option<usize>,
+    /// `Panda.afterSneeze` : les autres pandas à ≤ 10 blocs doivent sauter
+    /// (`jumpFromGround`), appliqué par l'app après la boucle des ticks.
+    pub panda_sneeze_pending: bool,
     /// `Entity.stuckSpeedMultiplier` : facteur `makeStuckInBlock` posé par
     /// `SweetBerryBushBlock`/`PowderSnowBlock.entityInside` (scan des blocs
     /// traversés en fin de `move`) et consommé au déplacement du tick suivant.
@@ -5938,6 +6030,18 @@ impl Mob {
                 )
             }
             TargetGoalKind::HurtBy(_) => {
+                // `Panda.PandaHurtByTargetGoal.canContinueToUse` : le panda
+                // abandonne la riposte s'il a reçu du bambou ou mordu sans
+                // être agressif (`gotBamboo`/`didBite`).
+                if self.kind == MobKind::Panda
+                    && self
+                        .panda
+                        .as_ref()
+                        .is_some_and(|st| st.got_bamboo || st.did_bite)
+                {
+                    self.ai.target = None;
+                    return false;
+                }
                 // `Llama.LlamaHurtByTargetGoal.canContinueToUse`
                 // (Llama.java:478-488) : après un crachat, `didSpit` est remis
                 // à faux et le but s'arrête (la cible est effacée par
@@ -6279,6 +6383,8 @@ impl Mob {
             camel: (kind == MobKind::Camel).then(CamelState::default),
             frog: (kind == MobKind::Frog).then(FrogState::default),
             puffer: (kind == MobKind::Pufferfish).then(PufferfishState::default),
+            panda: (kind == MobKind::Panda).then(PandaState::default),
+            in_water_flag: false,
             phantom,
             bee,
             bat,
@@ -6286,6 +6392,9 @@ impl Mob {
             fly_nav: super::pathfinding::FlyingPathNavigation::new(),
             powered: false,
             explosion_radius: CREEPER_EXPLOSION_RADIUS,
+            world_thundering: false,
+            world_do_mob_loot: true,
+            panda_sneeze_pending: false,
             pending_mob_sounds: Vec::new(),
             discarded: false,
             leash: None,
@@ -7410,6 +7519,136 @@ impl Mob {
         PandaGene::variant_from_genes(self.panda_main_gene(), self.panda_hidden_gene())
     }
 
+    /// `Panda.isLazy` / `isWorried` / `isPlayful` / `isAggressive` : variante
+    /// exprimée (`panda_variant`).
+    pub fn panda_is_lazy(&self) -> bool {
+        self.panda_variant() == PandaGene::Lazy
+    }
+    pub fn panda_is_worried(&self) -> bool {
+        self.panda_variant() == PandaGene::Worried
+    }
+    pub fn panda_is_playful(&self) -> bool {
+        self.panda_variant() == PandaGene::Playful
+    }
+    pub fn panda_is_aggressive(&self) -> bool {
+        self.panda_variant() == PandaGene::Aggressive
+    }
+
+    /// `Panda.isScared()` (Panda.java) : variante inquiète + orage.
+    pub fn panda_is_scared(&self) -> bool {
+        self.kind == MobKind::Panda && self.panda_is_worried() && self.world_thundering
+    }
+
+    /// `Panda.canPerformAction()` (Panda.java:655-657).
+    pub fn panda_can_perform_action(&self) -> bool {
+        if self.kind != MobKind::Panda {
+            return true;
+        }
+        match self.panda.as_ref() {
+            Some(st) => st.can_perform_action(self.panda_is_scared()),
+            None => !self.panda_is_scared(),
+        }
+    }
+
+    /// `Panda.tryToSit()` (Panda.java:630-636) : hors de l'eau, arrête la
+    /// navigation et s'assoit.
+    pub fn panda_try_to_sit(&mut self) {
+        if self.in_water_flag {
+            return;
+        }
+        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+        self.ai.jump = false;
+        self.ai.nav.stop();
+        if let Some(st) = self.panda.as_mut() {
+            st.set_sit(true);
+        }
+    }
+
+    /// `Panda.setItemSlot(MAINHAND, stack)` / `spawnAtLocation` du contenu
+    /// remplacé lors de l'interaction (bambou/gâteau).
+    pub fn panda_clear_main_hand(&mut self) {
+        self.equipment.main_hand.stack = ItemStack::EMPTY;
+        self.equipment.main_hand.meta = None;
+        self.equipment.main_hand.raw = None;
+    }
+
+    /// `Panda.pickUpItem` (Panda.java:508-519) : main principale vide et
+    /// item bambou/gâteau → la pile entière est prise et marquée comme butin
+    /// garanti (`setGuaranteedDrop(MAINHAND)`).
+    pub fn panda_try_pick_up_stack(&mut self, stack: ItemStack) -> bool {
+        if self.kind != MobKind::Panda || !self.equipment.main_hand.is_empty() || stack.is_empty() {
+            return false;
+        }
+        let name = if stack.item {
+            crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("")
+        } else {
+            crate::minecraft_data::block_name(stack.id)
+        };
+        if name != "bamboo" && name != "cake" {
+            return false;
+        }
+        self.equipment.main_hand.stack = stack;
+        self.equipment.main_hand.meta = None;
+        self.equipment.main_hand.raw = None;
+        self.equipment.main_hand.drop_chance = 2.0;
+        self.equipment.hand_drop_chances[0] = 2.0;
+        true
+    }
+
+    /// `Panda.afterSneeze` : signale aux autres pandas proches de sauter
+    /// (consommé par `app::mobs::update_mobs`).
+    pub fn take_panda_sneeze_jump(&mut self) -> bool {
+        std::mem::take(&mut self.panda_sneeze_pending)
+    }
+
+    /// `Panda.canFindBamboo` (PandaBreedGoal) : bloc `bamboo` dans la boîte
+    /// `±7` horizontal et `dy 0..=2` autour du bloc du panda.
+    pub fn panda_can_find_bamboo(&self, world: &World) -> bool {
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        for i in 0..3 {
+            for j in 0..8 {
+                for k in -j..=j {
+                    for l in -j..=j {
+                        if crate::minecraft_data::block_name(world.get_block_world(bx + k, by + i, bz + l))
+                            == "bamboo"
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `Panda.getAmbientSound` (Panda.java:637-643) : agressif / inquiet /
+    /// neutre.
+    pub fn panda_ambient_sound(&self) -> &'static str {
+        if self.panda_is_aggressive() {
+            "entity.panda.aggressive_ambient"
+        } else if self.panda_is_worried() {
+            "entity.panda.worried_ambient"
+        } else {
+            "entity.panda.ambient"
+        }
+    }
+
+    /// `Panda.doHurtTarget` (Panda.java:322? 298-304) : son `entity.panda.bite`
+    /// et `didBite = true` si le panda n'est pas agressif.
+    fn panda_on_attack(&mut self) {
+        if self.kind != MobKind::Panda {
+            return;
+        }
+        self.push_sound_event("entity.panda.bite", 1.0, 1.0);
+        if !self.panda_is_aggressive() {
+            if let Some(st) = self.panda.as_mut() {
+                st.did_bite = true;
+            }
+        }
+    }
+
     /// `LivingEntity.getMaxHealth()` : `MAX_HEALTH` de `createAttributes`
     /// (les chevaux tirent leur propre valeur à la naissance) + Health Boost
     /// (`+4 × niveau`, `HealthBoostMobEffect`).
@@ -7607,6 +7846,13 @@ impl Mob {
     ) -> bool {
         if amount <= 0.0 || self.is_dead() {
             return false;
+        }
+        // `Panda.hurt` (Panda.java:520-527) : toute blessure fait asseoir
+        // (serveur) avant `super.hurt`.
+        if self.kind == MobKind::Panda {
+            if let Some(st) = self.panda.as_mut() {
+                st.set_sit(false);
+            }
         }
         // `Axolotl.hurt` (Axolotl.java:286-293) : 1/3 de chance de jouer le
         // mort dans l'eau sur blessure par une entité, si `dégâts < PV` et
@@ -8270,6 +8516,7 @@ impl Mob {
         // `LivingEntity.aiStep` (LivingEntity.java:2579-2581) : un mob
         // `isSensitiveToWater` (l'enderman) subit 1 dégât d'eau par tick.
         let in_water = self.in_water(world);
+        self.in_water_flag = in_water;
         if self.kind == MobKind::Enderman && in_water {
             self.hurt_kind(1.0, DamageKind::Water);
         }
@@ -8645,6 +8892,12 @@ impl Mob {
             self.update_head(player);
             return damage;
         }
+        // `Panda.PandaMoveControl.tick` : n'applique le déplacement que si
+        // `canPerformAction()` (assis/allongé/mange/roule/effrayé → immobile).
+        if self.kind == MobKind::Panda && !self.panda_can_perform_action() {
+            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            self.ai.jump = false;
+        }
         // Mobs à `FlyingMoveControl` (perroquet, wither ; l'abeille est
         // traitée plus haut) : `FlyingPathNavigation.tick` (cible +
         // speedModifier) → `FlyingMoveControl.tick` → `LivingEntity.travel`
@@ -8672,7 +8925,199 @@ impl Mob {
             }
         }
         self.update_head(player);
+        if self.kind == MobKind::Panda {
+            let local_view;
+            let view_ref = match view {
+                Some(v) => v,
+                None => {
+                    local_view = EntityView::single_mob(self, player, Some(&*world), difficulty);
+                    &local_view
+                }
+            };
+            self.tick_panda(world, player, view_ref);
+        }
         damage
+    }
+
+    /// `Panda.tick` (Panda.java:322-379) : inquiétude/orage, compteurs
+    /// `unhappyCounter` (regard + sons `cant_breed`), éternuement
+    /// (`pre_sneeze`/`sneeze`, saut des congénères et butin 1/700),
+    /// roulade (`handleRoll`), assise (`xRot = 0`), animation
+    /// `sitAmount`/`onBackAmount`/`rollAmount` et repas
+    /// (`handleEating` : sons `entity.panda.eat`, consommation du bambou/gâteau).
+    fn tick_panda(
+        &mut self,
+        _world: &World,
+        _player: Option<&PlayerPhysics>,
+        view: &EntityView,
+    ) {
+        let Some(mut st) = self.panda.take() else { return };
+        let worried = self.panda_is_worried();
+        if worried {
+            if self.world_thundering && !self.in_water_flag {
+                st.set_sit(true);
+                st.set_eat(false);
+            } else if !st.is_eating() {
+                st.set_sit(false);
+            }
+        }
+
+        let target = self
+            .ai
+            .target
+            .and_then(|id| view.find(id).cloned())
+            .filter(|t| t.alive);
+        if target.is_none() {
+            st.got_bamboo = false;
+            st.did_bite = false;
+        }
+
+        if st.unhappy_counter > 0 {
+            if let Some(t) = &target {
+                // `Mob.lookAt(target, 90, 90)` : corps + tête vers la cible.
+                let eye = self.eye_position();
+                let target_eye = Vector3::new(
+                    t.position.x,
+                    t.position.y + t.eye_height,
+                    t.position.z,
+                );
+                self.yaw = yaw_between(self.position, t.position);
+                self.head_yaw = self.yaw;
+                self.head_pitch = pitch_between(eye, target_eye);
+            }
+            if st.unhappy_counter == 29 || st.unhappy_counter == 14 {
+                self.push_sound_event("entity.panda.cant_breed", 1.0, 1.0);
+            }
+            st.unhappy_counter -= 1;
+        }
+
+        if st.is_sneezing() {
+            st.sneeze_counter += 1;
+            if st.sneeze_counter > 20 {
+                st.set_sneeze(false);
+                // `afterSneeze` (Panda.java:478-506).
+                self.push_sound_event("entity.panda.sneeze", 1.0, 1.0);
+                self.panda_sneeze_pending = true;
+                if self.world_do_mob_loot && rand_int(&mut self.rng, 700) == 0 {
+                    if let Some(stack) = item_stack_by_name("slime_ball", 1) {
+                        self.ai.pending_item_drops.push(MobItemDrop {
+                            stack,
+                            position: self.position,
+                            velocity: Vector3::new(0.0, 0.2, 0.0),
+                        });
+                    }
+                }
+            } else if st.sneeze_counter == 1 {
+                self.push_sound_event("entity.panda.pre_sneeze", 1.0, 1.0);
+            }
+        }
+
+        if st.is_rolling() {
+            // `handleRoll` (Panda.java:457-476) : impulsion au 1er tick,
+            // entretien du `rollDelta` (sauf 7/15/23) et petit saut à
+            // 7/15/23 ; fin au-delà de 32 ticks.
+            st.roll_counter += 1;
+            if st.roll_counter > PANDA_TOTAL_ROLL_STEPS {
+                st.set_roll(false);
+            } else {
+                let v = self.velocity;
+                if st.roll_counter == 1 {
+                    let yaw = self.yaw.to_radians();
+                    let f1 = if self.baby { 0.1 } else { 0.2 };
+                    let delta = Vector3::new(
+                        v.x + yaw.cos() * f1,
+                        0.0,
+                        v.z + yaw.sin() * f1,
+                    );
+                    st.roll_delta = Some(delta);
+                    self.velocity = Vector3::new(delta.x, 0.27, delta.z);
+                } else if st.roll_counter != 7 && st.roll_counter != 15 && st.roll_counter != 23 {
+                    if let Some(delta) = st.roll_delta {
+                        self.velocity.x = delta.x;
+                        self.velocity.z = delta.z;
+                    }
+                } else {
+                    self.velocity =
+                        Vector3::new(0.0, if self.on_ground { 0.27 } else { v.y }, 0.0);
+                }
+            }
+        } else {
+            st.roll_counter = 0;
+        }
+
+        if st.is_sitting() {
+            self.head_pitch = 0.0;
+        }
+
+        // `updateSitAmount` / `updateOnBackAnimation` / `updateRollAmount`.
+        st.sit_amount_o = st.sit_amount;
+        st.sit_amount = if st.is_sitting() {
+            (st.sit_amount + 0.15).min(1.0)
+        } else {
+            (st.sit_amount - 0.19).max(0.0)
+        };
+        st.on_back_amount_o = st.on_back_amount;
+        st.on_back_amount = if st.is_on_back() {
+            (st.on_back_amount + 0.15).min(1.0)
+        } else {
+            (st.on_back_amount - 0.19).max(0.0)
+        };
+        st.roll_amount_o = st.roll_amount;
+        st.roll_amount = if st.is_rolling() {
+            (st.roll_amount + 0.15).min(1.0)
+        } else {
+            (st.roll_amount - 0.19).max(0.0)
+        };
+
+        // `handleEating` (Panda.java:381-407) : démarre si assis avec item en
+        // main (1/80), arrête sans item/assise, 1 son toutes les 5 unités,
+        // avale le bambou/gâteau au-delà de 80 (1/20) et 100.
+        let has_main = !self.equipment.main_hand.is_empty();
+        let scared = worried && self.world_thundering;
+        if !st.is_eating()
+            && st.is_sitting()
+            && !scared
+            && has_main
+            && rand_int(&mut self.rng, 80) == 1
+        {
+            st.set_eat(true);
+        } else if !has_main || !st.is_sitting() {
+            st.set_eat(false);
+        }
+        if st.is_eating() {
+            if st.eat_counter % 5 == 0 {
+                let r = rand_int(&mut self.rng, 2) as f32;
+                let volume = 0.5 + 0.5 * r;
+                let f1 = rand01(&mut self.rng);
+                let f2 = rand01(&mut self.rng);
+                let pitch = (f1 - f2) * 0.2 + 1.0;
+                self.push_sound_event("entity.panda.eat", volume, pitch);
+            }
+            if st.eat_counter > 80 && rand_int(&mut self.rng, 20) == 1 {
+                let holding_food = {
+                    let stack = self.equipment.main_hand.stack;
+                    if stack.is_empty() {
+                        false
+                    } else if stack.item {
+                        matches!(
+                            crate::minecraft_data::item_name_by_id(stack.id as u32),
+                            Some("bamboo") | Some("cake")
+                        )
+                    } else {
+                        matches!(crate::minecraft_data::block_name(stack.id), "bamboo" | "cake")
+                    }
+                };
+                if st.eat_counter > 100 && holding_food {
+                    self.panda_clear_main_hand();
+                    st.set_sit(false);
+                }
+                st.set_eat(false);
+            } else {
+                st.eat_counter += 1;
+            }
+        }
+
+        self.panda = Some(st);
     }
 
     /// Projectile tiré pendant le tick courant (flèche de squelette/stray),
@@ -18844,6 +19289,11 @@ impl Mob {
                         .unwrap_or(false)
             }
             Goal::MeleeAttack => {
+                // `Panda.PandaAttackGoal.canUse` : `canPerformAction()` avant
+                // `super.canUse()` (court-circuit : l'horloge n'avance pas).
+                if self.kind == MobKind::Panda && !self.panda_can_perform_action() {
+                    return false;
+                }
                 // `MeleeAttackGoal.canUse` (l. 33-48) : au plus un test toutes
                 // les 20 ticks (`gameTime`) ; horloge par entité (`age_ticks`)
                 // ici, le monde de test n'avançant pas son horloge.
@@ -18857,10 +19307,36 @@ impl Mob {
             Goal::Breed => {
                 // `BreedGoal.canUse` (BreedGoal.java:33-40) : en love + libre
                 // partenaire (pré-calculé par `breeding::assign_mates`).
-                self.kind.is_breedable()
+                if !(self.kind.is_breedable()
                     && !self.baby
                     && self.in_love > 0
-                    && self.ai.mate_pos.is_some()
+                    && self.ai.mate_pos.is_some())
+                {
+                    return false;
+                }
+                // `Panda.PandaBreedGoal.canUse` : compteur `unhappyCounter`
+                // nul puis bambou à ≤ (7, 2, 7) ; sinon plainte 32,
+                // `unhappyCooldown = tickCount + 600` (et regard vers le
+                // joueur le plus proche à ≤ 8 blocs).
+                if self.kind == MobKind::Panda {
+                    let unhappy = self
+                        .panda
+                        .as_ref()
+                        .map_or(0, |st| st.unhappy_counter);
+                    if unhappy != 0 {
+                        return false;
+                    }
+                    if !self.panda_can_find_bamboo(world) {
+                        let now = self.age_ticks;
+                        let st = self.panda.as_mut().expect("panda");
+                        if st.unhappy_cooldown <= now {
+                            st.unhappy_counter = PANDA_TOTAL_UNHAPPY_TIME;
+                            st.unhappy_cooldown = now.saturating_add(600);
+                        }
+                        return false;
+                    }
+                }
+                true
             }
             Goal::Tempt => {
                 // `TemptGoal.canUse` (TemptGoal.java:40-48) : `calmDown`.
@@ -18873,7 +19349,13 @@ impl Mob {
             Goal::Panic => {
                 // `PanicGoal.canUse` (PanicGoal.java:47-66) : `shouldPanic`
                 // puis `findRandomPosition` (DefaultRandomPos.getPos 5,4).
-                if self.ai.panic_ticks <= 0 {
+                // `Panda.PandaPanicGoal.shouldPanic` : gel ou feu uniquement
+                // (le gel n'est pas modélisé côté mobs, cf. écarts).
+                if self.kind == MobKind::Panda {
+                    if self.fire_ticks <= 0 {
+                        return false;
+                    }
+                } else if self.ai.panic_ticks <= 0 {
                     return false;
                 }
                 let aquatic = self.is_aquatic();
@@ -18912,6 +19394,13 @@ impl Mob {
                 }
             }
             Goal::Avoid => {
+                // `Panda.PandaAvoidGoal.canUse` : `isWorried() &&
+                // canPerformAction()` avant `super.canUse()`.
+                if self.kind == MobKind::Panda
+                    && !(self.panda_is_worried() && self.panda_can_perform_action())
+                {
+                    return false;
+                }
                 // `AvoidEntityGoal.canUse` (AvoidEntityGoal.java:271-291) :
                 // cible de la classe paramétrée (joueur ou autre mob, cf.
                 // `behaviors::avoid_specs`) dans `maxDist`, visible, cible à
@@ -19258,6 +19747,14 @@ impl Mob {
                 rand01(&mut self.rng) < RANDOM_LOOK_PROBABILITY
             }
             Goal::LookAtPlayer => {
+                // `Panda.PandaLookAtPlayerGoal` : `canPerformAction()` exige
+                // avant le tirage ? Java : `nextFloat() >= probability` puis
+                // `canPerformAction() && lookAt != null` en fin de canUse.
+                if self.kind == MobKind::Panda && !self.panda_can_perform_action() {
+                    // Le tirage reste consommé (Java tire avant le test).
+                    let _ = rand01(&mut self.rng);
+                    return false;
+                }
                 // `LookAtPlayerGoal.canUse` (l. 55-78) :
                 // `nextFloat() >= probability` → false, puis joueur le plus
                 // proche dans `lookDistance` (seule cible du moteur).
@@ -19319,6 +19816,71 @@ impl Mob {
                     })
                     .unwrap_or(false)
             }
+            Goal::PandaSit => {
+                // `Panda.PandaSitGoal.canUse` (Panda.java:721-736) :
+                // cooldown écoulé, adulte, hors eau, action possible,
+                // `unhappy <= 0`, item bambou/gâteau à ≤ 6 blocs ou en main.
+                let Some(st) = self.panda.as_ref() else { return false };
+                let unhappy_ok = st.unhappy_counter <= 0;
+                let cooldown_ok = st.sit_cooldown <= self.age_ticks;
+                let has_food = st.nearby_food_6 || !self.equipment.main_hand.is_empty();
+                cooldown_ok
+                    && !self.baby
+                    && !in_water
+                    && self.panda_can_perform_action()
+                    && unhappy_ok
+                    && has_food
+            }
+            Goal::PandaLieOnBack => {
+                // `Panda.PandaLieOnBackGoal.canUse` : cooldown strict <
+                // tickCount, paresseux, action possible, 1/200.
+                let Some(st) = self.panda.as_ref() else { return false };
+                let cooldown_ok = st.lie_cooldown < self.age_ticks;
+                cooldown_ok
+                    && self.panda_is_lazy()
+                    && self.panda_can_perform_action()
+                    && rand_int(&mut self.rng, ai::reduced_tick_delay(400).max(1) as u32) == 1
+            }
+            Goal::PandaSneeze => {
+                // `Panda.PandaSneezeGoal.canUse` : bébé, action possible ;
+                // faible → 1/250, puis 1/3000.
+                if !self.baby || !self.panda_can_perform_action() {
+                    return false;
+                }
+                if self.panda_variant() == PandaGene::Weak
+                    && rand_int(&mut self.rng, ai::reduced_tick_delay(500).max(1) as u32) == 1
+                {
+                    return true;
+                }
+                rand_int(&mut self.rng, ai::reduced_tick_delay(6000).max(1) as u32) == 1
+            }
+            Goal::PandaRoll => {
+                // `Panda.PandaRollGoal.canUse` (Panda.java:958-981) :
+                // (bébé ou joueur) au sol, action possible, bloc sous la
+                // direction du regard vide ou tirages 1/30 (joueuse) / 1/250.
+                if !((self.baby || self.panda_is_playful()) && self.on_ground) {
+                    return false;
+                }
+                if !self.panda_can_perform_action() {
+                    return false;
+                }
+                let f = self.yaw.to_radians();
+                let (f1, f2) = (f.cos(), f.sin());
+                let i = if f1.abs() > 0.5 { f1.signum() as i32 } else { 0 };
+                let j = if f2.abs() > 0.5 { f2.signum() as i32 } else { 0 };
+                let bx = self.position.x.floor() as i32 + i;
+                let by = self.position.y.floor() as i32 - 1;
+                let bz = self.position.z.floor() as i32 + j;
+                if world.get_block_world(bx, by, bz) == BLOCK_AIR {
+                    return true;
+                }
+                if self.panda_is_playful()
+                    && rand_int(&mut self.rng, ai::reduced_tick_delay(60).max(1) as u32) == 1
+                {
+                    return true;
+                }
+                rand_int(&mut self.rng, ai::reduced_tick_delay(500).max(1) as u32) == 1
+            }
         }
     }
 
@@ -19357,7 +19919,19 @@ impl Mob {
                     && self.ai.breed_love_time < 60
             }
             Goal::Tempt => self.tempt_usable(player, holding_wheat),
-            Goal::Panic => self.ai.walk_target.is_some() && self.ai.walk_timeout > 0,
+            Goal::Panic => {
+                // `Panda.PandaPanicGoal.canContinueToUse` : assis → arrêt
+                // navigation et abandon.
+                if self.kind == MobKind::Panda
+                    && self.panda.as_ref().is_some_and(|st| st.is_sitting())
+                {
+                    self.ai.nav.stop();
+                    self.ai.walk_target = None;
+                    self.ai.walk_timeout = 0;
+                    return false;
+                }
+                self.ai.walk_target.is_some() && self.ai.walk_timeout > 0
+            }
             Goal::Avoid => self.ai.walk_target.is_some() && self.ai.walk_timeout > 0,
             Goal::Swell => self.swell_usable(player, view),
             Goal::Pufferfish => self.puffer_scary_nearby(view),
@@ -19493,6 +20067,31 @@ impl Mob {
                     && self.ai.beg_look_time > 0
                     && self.wolf_beg_interesting(holding_wheat)
             }
+            Goal::PandaSit => {
+                // `PandaSitGoal` n'override pas `canContinueToUse` → same
+                // conditions que `canUse` (sans effet de bord).
+                let Some(st) = self.panda.as_ref() else { return false };
+                st.sit_cooldown <= self.age_ticks
+                    && !self.baby
+                    && !in_water
+                    && self.panda_can_perform_action()
+                    && st.unhappy_counter <= 0
+                    && (st.nearby_food_6 || !self.equipment.main_hand.is_empty())
+            }
+            Goal::PandaLieOnBack => {
+                // `PandaLieOnBackGoal.canContinueToUse` (Panda.java:864-871) :
+                // si `!inWater && (isLazy || rand(300) != 1)` → `rand(1000) != 1`,
+                // sinon faux. Tirages courts-circuités comme Java.
+                if !in_water && (self.panda_is_lazy()
+                    || rand_int(&mut self.rng, ai::reduced_tick_delay(600).max(1) as u32) != 1)
+                {
+                    rand_int(&mut self.rng, ai::reduced_tick_delay(2000).max(1) as u32) != 1
+                } else {
+                    false
+                }
+            }
+            Goal::PandaSneeze => false,
+            Goal::PandaRoll => false,
         }
     }
 
@@ -19623,6 +20222,46 @@ impl Mob {
                     40 + rand_int(&mut self.rng, 40) as i32,
                 );
             }
+            Goal::PandaSit => {
+                // `PandaSitGoal.start` (Panda.java:739-750) : item à ≤ 8
+                // blocs (main vide) → navigation.moveTo(1.2) ; sinon main
+                // occupée → `tryToSit()` ; cooldown = 0.
+                if let Some(food) = self
+                    .panda
+                    .as_ref()
+                    .and_then(|st| st.nearby_food_8)
+                    .filter(|_| self.equipment.main_hand.is_empty())
+                {
+                    self.ai.walk_target = Some(food);
+                    self.ai.walk_timeout = 1200;
+                    self.ai.avoid_threat = None;
+                    self.ai.avoid_speeds = None;
+                } else if !self.equipment.main_hand.is_empty() {
+                    self.panda_try_to_sit();
+                }
+                if let Some(st) = self.panda.as_mut() {
+                    st.sit_cooldown = 0;
+                }
+            }
+            Goal::PandaLieOnBack => {
+                // `PandaLieOnBackGoal.start` : `setOnBack(true)`, cooldown 0.
+                if let Some(st) = self.panda.as_mut() {
+                    st.set_on_back(true);
+                    st.lie_cooldown = 0;
+                }
+            }
+            Goal::PandaSneeze => {
+                // `PandaSneezeGoal.start` : `sneeze(true)`.
+                if let Some(st) = self.panda.as_mut() {
+                    st.set_sneeze(true);
+                }
+            }
+            Goal::PandaRoll => {
+                // `PandaRollGoal.start` : `roll(true)`.
+                if let Some(st) = self.panda.as_mut() {
+                    st.set_roll(true);
+                }
+            }
             _ => {}
         }
     }
@@ -19732,6 +20371,46 @@ impl Mob {
                 // `BegGoal.stop` : `isInterested = false`, `player = null`.
                 self.ai.wolf_interested = false;
                 self.ai.beg_look_time = 0;
+            }
+            Goal::PandaSit => {
+                // `PandaSitGoal.stop` (Panda.java:752-763) : main occupée →
+                // `spawnAtLocation` + slot vidé + cooldown
+                // `tickCount + (paresseux ? rand(50)+10 : rand(150)+10) × 20`;
+                // puis `sit(false)`.
+                let stack = self.equipment.main_hand.stack;
+                if !stack.is_empty() {
+                    self.ai.pending_item_drops.push(MobItemDrop {
+                        stack,
+                        position: Vector3::new(
+                            self.position.x,
+                            self.position.y + self.height() * 0.5,
+                            self.position.z,
+                        ),
+                        velocity: Vector3::new(0.0, 0.2, 0.0),
+                    });
+                    self.panda_clear_main_hand();
+                    let extra = if self.panda_is_lazy() {
+                        rand_int(&mut self.rng, 50) as i32 + 10
+                    } else {
+                        rand_int(&mut self.rng, 150) as i32 + 10
+                    };
+                    let now = self.age_ticks;
+                    if let Some(st) = self.panda.as_mut() {
+                        st.sit_cooldown = now.saturating_add(extra * 20);
+                    }
+                }
+                if let Some(st) = self.panda.as_mut() {
+                    st.set_sit(false);
+                }
+            }
+            Goal::PandaLieOnBack => {
+                // `PandaLieOnBackGoal.stop` : `setOnBack(false)`, cooldown
+                // `tickCount + 200`.
+                let now = self.age_ticks;
+                if let Some(st) = self.panda.as_mut() {
+                    st.set_on_back(false);
+                    st.lie_cooldown = now.saturating_add(200);
+                }
             }
             _ => {}
         }
@@ -19911,6 +20590,27 @@ impl Mob {
                 self.ai.beg_look_time -= 1;
                 None
             }
+            Goal::PandaSit => {
+                // `PandaSitGoal.tick` : s'assoit dès que la main porte un
+                // bambou/gâteau ; sinon marche vers l'item à ≤ 8 blocs
+                // (`MoveTo` vitesse 1.2).
+                if self.panda.as_ref().is_some_and(|st| !st.is_sitting())
+                    && !self.equipment.main_hand.is_empty()
+                {
+                    self.panda_try_to_sit();
+                } else if self.panda.as_ref().is_some_and(|st| !st.is_sitting()) {
+                    if let Some(target) = self.ai.walk_target {
+                        let speed = self.kind.speed() * 1.2;
+                        if !self.follow_target(world, target, speed) {
+                            self.steer_directly(target, speed);
+                        }
+                    }
+                }
+                None
+            }
+            Goal::PandaLieOnBack => None,
+            Goal::PandaSneeze => None,
+            Goal::PandaRoll => None,
         }
     }
 
@@ -20000,6 +20700,7 @@ impl Mob {
                     Goal::MeleeAttack.requires_update_every_tick(),
                     ATTACK_COOLDOWN_TICKS,
                 );
+                self.panda_on_attack();
                 let ravager = self.kind == MobKind::Ravager;
                 let golem = self.kind == MobKind::IronGolem;
                 if ravager {
@@ -20176,6 +20877,7 @@ impl Mob {
                         Goal::MeleeAttack.requires_update_every_tick(),
                         ATTACK_COOLDOWN_TICKS,
                     );
+                    self.panda_on_attack();
                     let ravager = self.kind == MobKind::Ravager;
                     let golem = self.kind == MobKind::IronGolem;
                     if ravager {
@@ -21653,6 +22355,7 @@ impl Mob {
     pub fn render_visuals_at(&self, partial: f32) -> EntityVisualData {
         let mut visual = self.render_visuals();
         let a = partial.clamp(0.0, 1.0);
+        visual.animation.partial_tick = a;
         visual.animation.age_in_ticks = self.age_ticks.max(0) as f32 + a;
         visual.animation.hurt_time = if HURT_DURATION > 0 {
             ((self.hurt_time as f32 - a) / HURT_DURATION as f32).clamp(0.0, 1.0)
@@ -21661,6 +22364,15 @@ impl Mob {
         };
         visual.animation.death_time =
             ((self.death_time as f32 + a) / DEATH_TICKS as f32).clamp(0.0, 1.0);
+        if self.kind == MobKind::Panda {
+            if let Some(st) = self.panda.as_ref() {
+                let lerp = |o: f32, c: f32| o + (c - o) * a;
+                visual.animation.panda_sit_amount = lerp(st.sit_amount_o, st.sit_amount);
+                visual.animation.panda_lie_on_back_amount =
+                    lerp(st.on_back_amount_o, st.on_back_amount);
+                visual.animation.panda_roll_amount = lerp(st.roll_amount_o, st.roll_amount);
+            }
+        }
         visual
     }
 
@@ -21727,6 +22439,7 @@ impl Mob {
 
         let mut animation = crate::render::entity::EntityAnimationState::default();
         animation.age_in_ticks = self.age_ticks.max(0) as f32;
+        animation.is_baby = self.baby;
         // Flash de dégâts et bascule de mort (`LivingEntity.hurtTime` /
         // `deathTime`) : 0 = aucun effet, donc aucun changement pour un mob
         // intact.
@@ -21746,6 +22459,19 @@ impl Mob {
                 .puffer
                 .as_ref()
                 .map_or(PUFFERFISH_STATE_SMALL, |p| p.puff_state);
+        }
+        if self.kind == MobKind::Panda {
+            if let Some(st) = self.panda.as_ref() {
+                animation.panda_sit_amount = st.sit_amount;
+                animation.panda_lie_on_back_amount = st.on_back_amount;
+                animation.panda_roll_amount = st.roll_amount;
+                animation.panda_unhappy_counter = st.unhappy_counter as f32;
+                animation.panda_sneezing = st.is_sneezing();
+                animation.panda_sneeze_counter = st.sneeze_counter as f32;
+                animation.panda_scared = self.panda_is_scared();
+                animation.panda_roll_counter = st.roll_counter;
+                animation.eating = st.is_eating();
+            }
         }
         animation.using_item = self.ai.ranged.charging;
         animation.sleeping = self.villager.as_ref().is_some_and(|v| v.sleeping)
@@ -29561,6 +30287,196 @@ mod brain_v3_tests {
         over.set("PuffState", Tag::Int(9));
         q.apply_goal_nbt(&over);
         assert_eq!(q.puffer.as_ref().unwrap().puff_state, 2, "Math.min(v, 2)");
+    }
+
+    // ── Panda ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn panda_buts_table_et_variantes() {
+        let goals = ai::goals_for(MobKind::Panda);
+        assert!(goals.iter().any(|g| g.goal == Goal::PandaSit && g.priority == 7));
+        assert!(goals.iter().any(|g| g.goal == Goal::PandaLieOnBack && g.priority == 8));
+        assert!(goals.iter().any(|g| g.goal == Goal::PandaSneeze && g.priority == 8));
+        assert!(goals.iter().any(|g| g.goal == Goal::PandaRoll && g.priority == 12));
+        assert!(!Goal::PandaRoll.is_interruptable());
+        let mut rng = 77u32;
+        let mut p = Mob::new(MobKind::Panda, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        p.variants.panda_main_gene = Some(PandaGene::Worried);
+        p.variants.panda_hidden_gene = Some(PandaGene::Worried);
+        assert!(p.panda_is_worried());
+        assert!(!p.panda_is_scared());
+        p.world_thundering = true;
+        assert!(p.panda_is_scared());
+        assert!(!p.panda_can_perform_action());
+    }
+
+    #[test]
+    fn panda_interaction_bambou_gateau_et_dos() {
+        data();
+        let mut rng = 91u32;
+        let mut p = Mob::new(MobKind::Panda, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        let waist = item_id("slime_ball");
+        let mut other = ItemStack::new_item(waist, 1);
+        // Gâteau ramassé (pile de bloc cake) et bambou acceptés.
+        let cake = ItemStack::new(block("cake"), 1);
+        assert!(p.panda_try_pick_up_stack(cake));
+        assert_eq!(p.equipment.hand_drop_chances[0], 2.0);
+        p.panda_clear_main_hand();
+        assert!(p.panda_try_pick_up_stack(ItemStack::new(block("bamboo"), 3)));
+        assert!(!p.panda_try_pick_up_stack(ItemStack::new_item(waist, 1)));
+        p.panda_clear_main_hand();
+
+        // Sur le dos : main vide suffit à le relever.
+        p.panda.as_mut().unwrap().set_on_back(true);
+        let out = breeding::interact_with_item(&mut p, &mut other, [0; 4], false);
+        assert!(out.changed());
+        assert!(!panda_on_back(&p));
+
+        // Bambou : adulte mis en love et pile consommée.
+        p.in_love = 0;
+        let mut bamboo = ItemStack::new(block("bamboo"), 2);
+        let out = breeding::interact_with_item(&mut p, &mut bamboo, [1, 2, 3, 4], false);
+        assert!(out.loved && out.consumed);
+        assert_eq!(p.in_love, 600);
+        assert_eq!(bamboo.count, 1);
+
+        // En love mais avec cible : gotBamboo ; assis + mange + main remplacée.
+        let mut p2 = Mob::new(MobKind::Panda, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        p2.in_love = 600;
+        let mut bamboo2 = ItemStack::new(block("bamboo"), 1);
+        let out = breeding::interact_with_item(&mut p2, &mut bamboo2, [9; 4], false);
+        assert!(out.changed());
+        assert!(p2.panda.as_ref().unwrap().is_sitting());
+        assert!(p2.panda.as_ref().unwrap().is_eating());
+        assert_eq!(p2.equipment.main_hand.stack.count, 1);
+
+        // Effrayé : PASS.
+        let mut p3 = Mob::new(MobKind::Panda, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        p3.variants.panda_main_gene = Some(PandaGene::Worried);
+        p3.variants.panda_hidden_gene = Some(PandaGene::Worried);
+        p3.world_thundering = true;
+        let mut bamboo3 = ItemStack::new(block("bamboo"), 1);
+        let out = breeding::interact_with_item(&mut p3, &mut bamboo3, [0; 4], false);
+        assert!(!out.changed());
+        assert_eq!(bamboo3.count, 1);
+    }
+
+    fn panda_on_back(p: &Mob) -> bool {
+        p.panda.as_ref().is_some_and(|st| st.is_on_back())
+    }
+
+    #[test]
+    fn panda_tick_assise_mange_et_rendu() {
+        data();
+        let mut world = world_with_floor(block("grass_block"));
+        let mut p = spawn(MobKind::Panda, 8.5, 300.0, 8.5);
+        p.tick(&mut world, None);
+        assert!(p.on_ground);
+        p.panda_try_to_sit();
+        assert!(p.panda.as_ref().unwrap().is_sitting());
+        p.equipment.main_hand.stack = ItemStack::new(block("bamboo"), 1);
+        let mut ate = false;
+        for _ in 0..2000 {
+            p.tick(&mut world, None);
+            if p.panda.as_ref().unwrap().is_eating() {
+                ate = true;
+                break;
+            }
+        }
+        assert!(ate, "mange après 1/80 par tick");
+        let mut sounds = p.take_sound_events();
+        let mut cleared = false;
+        p.panda.as_mut().unwrap().eat_counter = 101;
+        for _ in 0..2000 {
+            p.tick(&mut world, None);
+            sounds.extend(p.take_sound_events());
+            if p.equipment.main_hand.is_empty() {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "avale le bambou au-delà de 100");
+        assert!(!p.panda.as_ref().unwrap().is_sitting());
+        assert!(sounds.iter().any(|s| s.name == "entity.panda.eat"));
+        assert!(p.render_visuals().animation.eating || !p.panda.as_ref().unwrap().is_eating());
+        // Animation d'assise interpolée par `getSitAmount(partialTick)`.
+        let st = p.panda.as_mut().unwrap();
+        st.sit_amount_o = 0.0;
+        st.sit_amount = 1.0;
+        let v = p.render_visuals_at(0.5);
+        assert!((v.animation.panda_sit_amount - 0.5).abs() < 1e-5);
+        assert_eq!(v.animation.partial_tick, 0.5);
+    }
+
+    #[test]
+    fn panda_eternuement_et_roulade() {
+        data();
+        let mut world = world_with_floor(block("grass_block"));
+        let mut baby = spawn(MobKind::Panda, 8.5, 300.0, 8.5);
+        baby.baby = true;
+        baby.baby_age = -12000;
+        let np = EntityView::single_mob(&baby, None, Some(&world), 2);
+        baby.goal_start(&world, Goal::PandaSneeze, None, false, &np);
+        assert!(baby.panda.as_ref().unwrap().is_sneezing());
+        let mut pre = false;
+        let mut sneezed = false;
+        for _ in 0..25 {
+            baby.tick(&mut world, None);
+            for s in baby.take_sound_events() {
+                if s.name == "entity.panda.pre_sneeze" {
+                    pre = true;
+                }
+                if s.name == "entity.panda.sneeze" {
+                    sneezed = true;
+                }
+            }
+        }
+        assert!(pre && sneezed);
+        assert!(!baby.panda.as_ref().unwrap().is_sneezing());
+        assert_eq!(baby.panda.as_ref().unwrap().sneeze_counter, 0);
+        assert!(baby.take_panda_sneeze_jump(), "signal de saut des congénères");
+
+        // Roulade : impulsion 0,27 au 1er tick puis fin > 32 ticks.
+        let mut playful = spawn(MobKind::Panda, 8.5, 300.0, 8.5);
+        playful.variants.panda_main_gene = Some(PandaGene::Playful);
+        playful.variants.panda_hidden_gene = Some(PandaGene::Playful);
+        playful.tick(&mut world, None);
+        let np = EntityView::single_mob(&playful, None, Some(&world), 2);
+        playful.goal_start(&world, Goal::PandaRoll, None, false, &np);
+        assert!(playful.panda.as_ref().unwrap().is_rolling());
+        playful.tick_panda(&world, None, &np);
+        assert!((playful.velocity.y - 0.27).abs() < 1e-5);
+        assert_eq!(playful.panda.as_ref().unwrap().roll_counter, 1);
+        for _ in 0..35 {
+            playful.tick_panda(&world, None, &np);
+        }
+        assert!(!playful.panda.as_ref().unwrap().is_rolling());
+        let v = playful.render_visuals();
+        assert_eq!(v.animation.panda_roll_counter, 0);
+    }
+
+    #[test]
+    fn panda_breeding_bambou_et_unhappy() {
+        data();
+        let mut world = world_with_floor(block("grass_block"));
+        let mut p = spawn(MobKind::Panda, 8.5, 300.0, 8.5);
+        p.in_love = 600;
+        p.ai.mate_pos = Some(Vector3::new(10.5, 300.0, 8.5));
+        let view = EntityView::single_mob(&p, None, Some(&world), 2);
+        assert!(!p.panda_can_find_bamboo(&world));
+        assert!(!p.goal_can_use(&world, Goal::Breed, false, None, false, &view, 2));
+        assert_eq!(p.panda.as_ref().unwrap().unhappy_counter, 32);
+        let cd = p.panda.as_ref().unwrap().unhappy_cooldown;
+        assert_eq!(cd, p.age_ticks + 600);
+        // Cooldown actif : pas de nouvelle plainte.
+        p.panda.as_mut().unwrap().unhappy_counter = 0;
+        assert!(!p.goal_can_use(&world, Goal::Breed, false, None, false, &view, 2));
+        assert_eq!(p.panda.as_ref().unwrap().unhappy_counter, 0);
+        // Bambou à portée : le but s'active.
+        p.panda.as_mut().unwrap().unhappy_counter = 0;
+        world.set_block_world(12, 300, 8, block("bamboo"));
+        assert!(p.panda_can_find_bamboo(&world));
+        assert!(p.goal_can_use(&world, Goal::Breed, false, None, false, &view, 2));
     }
 
 }

@@ -731,6 +731,50 @@ static MOB_PROFILES: &[MobProfile] = &[
         step: &[],
         attack: &["mob/bee/sting"],
     },
+    // `Panda` (Panda.java) : ambiance `entity.panda.ambient` (idle/nosebreath/
+    // pant), dégâts/mort/ pas `entity.panda.*` ; les ambiances
+    // `aggressive_ambient`/`worried_ambient` sont choisies par le mob
+    // (`Mob::panda_ambient_sound`, jouées via `play_named`).
+    MobProfile {
+        kind: "panda",
+        aliases: &[],
+        category: SoundCategory::Neutral,
+        volume: 1.0,
+        pitch: 1.0,
+        ambient: &[
+            "mob/panda/idle1",
+            "mob/panda/idle2",
+            "mob/panda/idle3",
+            "mob/panda/idle4",
+            "mob/panda/nosebreath1",
+            "mob/panda/nosebreath2",
+            "mob/panda/nosebreath3",
+            "mob/panda/pant1",
+            "mob/panda/pant2",
+        ],
+        hurt: &[
+            "mob/panda/hurt1",
+            "mob/panda/hurt2",
+            "mob/panda/hurt3",
+            "mob/panda/hurt4",
+            "mob/panda/hurt5",
+            "mob/panda/hurt6",
+        ],
+        death: &[
+            "mob/panda/death1",
+            "mob/panda/death2",
+            "mob/panda/death3",
+            "mob/panda/death4",
+        ],
+        step: &[
+            "mob/panda/step1",
+            "mob/panda/step2",
+            "mob/panda/step3",
+            "mob/panda/step4",
+            "mob/panda/step5",
+        ],
+        attack: &["mob/panda/bite1", "mob/panda/bite2", "mob/panda/bite3"],
+    },
     MobProfile {
         kind: "cow",
         aliases: &[],

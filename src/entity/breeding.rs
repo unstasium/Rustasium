@@ -137,10 +137,12 @@
 //     `container::HorseState`) ; la variante de lapin tirée
 //     du biome au spawn naturel est portée (`spawn::rabbit_variant_for_biome`)
 //     mais le tirage 1/20 de `Rabbit.getBreedOffspring` garde le repli
-//     parent A (pas de biome dans `resolve_breeding`) ; les gènes de panda
-//     sont hérités et rendus, mais l'IA/comportement du panda (objectifs
+//     parent A (pas de biome dans `resolve_breeding`) ; le panda est porté :
+//     gènes hérités et rendus, état `PandaState` (compteurs `unhappy`/
+//     `sneeze`/`eat`, drapeaux, animations, `gotBamboo`/`didBite`), buts
 //     `PandaSitGoal`/`PandaLieOnBackGoal`/`PandaSneezeGoal`/`PandaRollGoal`,
-//     bambou/gâteau, compteurs d'humeur et animations) reste non porté ;
+//     interaction bambou/gâteau et ramassage (particules `ITEM`/`SNEEZE`
+//     encore non émises, gel du `PandaPanicGoal` non modélisé côté mobs) ;
 //   · les bébés nourris (`AgeableMob.ageUp`) suivent exactement la bytecode
 //     1.20.1 : `forcedAge` accumule le delta et, si l'âge atteint 0 pendant un
 //     `ageUp`, `setAge(forcedAge)` s'applique (comportement Vanilla conservé) ;
@@ -1324,6 +1326,88 @@ fn interact_camel(
     }
 }
 
+/// `Panda.mobInteract` (Panda.java:523-590) : effrayé → PASS ; sur le dos →
+/// se relever ; bambou → bébé grandi de 10 % (`ageUp`), adulte libre mis en
+/// love, sinon assis + mange + item en main remplacé. Gâteau : ramassé et
+/// mangé mais pas une nourriture d'amour (`isFood` = bambou seul).
+fn interact_panda(
+    mob: &mut Mob,
+    stack: &mut ItemStack,
+    name: Option<&str>,
+    player_uuid: [i32; 4],
+    creative: bool,
+    out: &mut MobInteraction,
+) {
+    if mob.panda_is_scared() {
+        out.result = InteractResult::Pass;
+        return;
+    }
+    if mob.panda.as_ref().is_some_and(|st| st.is_on_back()) {
+        if let Some(st) = mob.panda.as_mut() {
+            st.set_on_back(false);
+        }
+        out.result = InteractResult::Success;
+        return;
+    }
+    if name != Some("bamboo") {
+        out.result = InteractResult::Pass;
+        return;
+    }
+    // `if (this.getTarget() != null) this.gotBamboo = true;`
+    if mob.ai.target.is_some() {
+        if let Some(st) = mob.panda.as_mut() {
+            st.got_bamboo = true;
+        }
+    }
+    if mob.baby {
+        consume_for_interaction(stack, creative, out);
+        let age = mob.get_age();
+        let seconds = (((-age / 20) as f32) * 0.1) as i32;
+        mob.age_up(seconds, true);
+        out.aged = true;
+        out.result = InteractResult::Success;
+        return;
+    }
+    if mob.get_age() == 0 && can_fall_in_love(mob) {
+        consume_for_interaction(stack, creative, out);
+        set_in_love(mob, Some(player_uuid));
+        out.loved = true;
+        out.result = InteractResult::Success;
+        return;
+    }
+    let sitting = mob.panda.as_ref().is_some_and(|st| st.is_sitting());
+    if sitting || mob.in_water_flag {
+        out.result = InteractResult::Pass;
+        return;
+    }
+    mob.panda_try_to_sit();
+    if let Some(st) = mob.panda.as_mut() {
+        st.set_eat(true);
+    }
+    let old = mob.equipment.main_hand.stack;
+    if !old.is_empty() && !creative {
+        mob.ai.pending_item_drops.push(crate::entity::mob::MobItemDrop {
+            stack: old,
+            position: Vector3::new(
+                mob.position.x,
+                mob.position.y + mob.height() * 0.5,
+                mob.position.z,
+            ),
+            velocity: Vector3::new(0.0, 0.2, 0.0),
+        });
+    }
+    let new_stack = if stack.item {
+        ItemStack::new_item(stack.id, 1)
+    } else {
+        ItemStack::new(stack.id, 1)
+    };
+    mob.equipment.main_hand.stack = new_stack;
+    mob.equipment.main_hand.meta = None;
+    mob.equipment.main_hand.raw = None;
+    consume_for_interaction(stack, creative, out);
+    out.result = InteractResult::Success;
+}
+
 /// `Tadpole.mobInteract` (Tadpole.java:113-123) : `slime_ball` (`isFood` =
 /// `Frog.TEMPTATION_ITEM`) nourrit et accélère la croissance de 10 % du temps
 /// restant ; sans item de nourriture, `Bucketable.bucketMobPickup` n'est pas
@@ -1425,6 +1509,7 @@ pub fn interact_with_item_ctx(
             interact_horse_like(mob, stack, name, player_uuid, creative, sneaking, &mut out)
         }
         MobKind::Camel => interact_camel(mob, stack, name, player_uuid, creative, &mut out),
+        MobKind::Panda => interact_panda(mob, stack, name, player_uuid, creative, &mut out),
         MobKind::Tadpole => interact_tadpole(mob, stack, name, creative, &mut out),
         MobKind::Allay => interact_allay(mob, stack, name, creative, &mut out),
         _ => {

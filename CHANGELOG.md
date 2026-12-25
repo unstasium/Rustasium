@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+### Panda : IA complète, interaction bambou/gâteau et rendu (`Panda.java`)
+- **État serveur** (`PandaState`) : compteurs synchronisés `unhappyCounter`,
+  `sneezeCounter`, `eatCounter`, drapeaux `DATA_ID_FLAGS`
+  (`SNEEZE`/`ROLL`/`SIT`/`ON_BACK`), `gotBamboo`/`didBite`, `rollCounter`/
+  `rollDelta`, animations `sitAmount`/`onBackAmount`/`rollAmount` (avec `*O`),
+  cooldowns de buts et contexte d'items.
+- **Tick** (`Mob::tick_panda`, après le mouvement comme `Panda.tick`) :
+  variante inquiète assise sous l'orage ou se relève hors repas ; compteur
+  `unhappy` (regard vers la cible, sons `entity.panda.cant_breed` à 29/14) ;
+  éternuement (`pre_sneeze`, `sneeze`, saut des pandas adultes ≤ 10 blocs
+  appliqué par l'app, butin `slime_ball` 1/700 si `doMobLoot`) ; roulade
+  (`handleRoll` : impulsion `0,27`, entretien de `rollDelta`, sauts à
+  7/15/23, fin > 32) ; assise (`xRot = 0`), animations, repas (1/80 pour
+  commencer, sons `entity.panda.eat` toutes les 5 unités, bambou/gâteau
+  avalé > 80/100).
+- **Buts Vanilla** : `PandaSitGoal` 7, `PandaLieOnBackGoal` 8 (paresseux),
+  `PandaSneezeGoal` 8 (bébé, faible 1/250 puis 1/3000), `PandaRollGoal` 12
+  (non interruptible) ajoutés au sélecteur des pandas ; `PandaMoveControl`
+  n'applique le déplacement que si `canPerformAction()` ; gardes ajoutées à
+  `PandaAttackGoal` (`MeleeAttack`), `PandaPanicGoal` (feu), `PandaAvoidGoal`
+  (`isWorried && canPerformAction`), `PandaLookAtPlayerGoal`,
+  `PandaBreedGoal` (bambou à ≤ (7,2,7) sinon plainte 32 +
+  `unhappyCooldown = tickCount + 600`), `PandaHurtByTargetGoal`
+  (`gotBamboo`/`didBite` relâchent la cible) ; morsure `entity.panda.bite`
+  et `didBite` ; blessure → assis.
+- **Interaction / ramassage** : `Panda.mobInteract` fidèle (effrayé → PASS,
+  sur le dos → se relève, bambou → bébé +10 % via `ageUp`, adulte libre →
+  love, sinon assis + mange + main remplacée et ancien item lâché) ;
+  `Panda.pickUpItem` (bambou/gâteau, main vide, `setGuaranteedDrop`,
+  métadonnées conservées) ; contexte `assign_panda_context` (items ≤ 6/8
+  blocs pour `PandaSitGoal` et sa navigation à 1,2).
+- **Rendu** : `render_visuals` alimente enfin `panda_sit_amount`,
+  `panda_lie_on_back_amount`, `panda_roll_amount`, `panda_unhappy_counter`,
+  `panda_sneezing`, `panda_sneeze_counter`, `panda_scared`,
+  `panda_roll_counter` (interpolation `partialTick` dans
+  `render_visuals_at`), `is_baby` ; `PandaRenderer.setupRotations` porté
+  dans `entity_layers_ext` (roulade par paliers avec `getAngle`, assise,
+  allongé sur le dos, tremblement effrayé + décalage bébé).
+- **Audio** : profil `panda` (`entity.panda.ambient`/`hurt`/`death`/`step`/
+  `bite`) et ambiance contextuelle `aggressive_ambient`/`worried_ambient`
+  dans `app::mobs`.
+- **Écarts documentés** : particules `ITEM` (repas) et `SNEEZE` non émises ;
+  `Panda.isFreezing` non modélisé côté mobs (le `PandaPanicGoal` ne réagit
+  qu'au feu) ; `Master`/`MobItemDrop` ne transportent pas les métadonnées de
+  l'item relâché ; le regard `PandaLookAtPlayerGoal.setTarget` est approché
+  par la cible joueur dynamique.
+
 ### Géant : échelle de rendu 6,0 (`GiantMobRenderer`)
 - `EntityRenderers` enregistre `Giant` avec `GiantMobRenderer(context, 6,0F)`
   (`GiantZombieModel` = modèle zombie) : `Mob::render_data` applique

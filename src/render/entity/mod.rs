@@ -508,6 +508,116 @@ fn death_tilt_transform(
     )
 }
 
+/// `PandaRenderer.setupRotations` (1.20.1) : transformations de pose du
+/// panda (roulade, assise, allongé sur le dos, tremblement effrayé).
+///
+/// Renvoie la matrice monde équivalente à la pose `PandaRenderer` placée
+/// après le yaw de l'entité (`T(pos) · Ry(yaw) · M_local · Ry(−yaw) · T(−pos)`)
+/// pour des sommets déjà en espace monde. `None` si toutes les quantités
+/// sont nulles.
+fn panda_render_transform(
+    data: &EntityRenderData,
+    st: &EntityAnimationState,
+) -> Option<cgmath::Matrix4<f32>> {
+    use cgmath::{Matrix4, Rad, Vector3};
+    let baby = data.scale < 0.999;
+    let xrot = data.head_pitch;
+    let mut local = Matrix4::identity();
+    let mut any = false;
+    let mut t = |m: &mut Matrix4<f32>, y: f32| {
+        *m = *m * Matrix4::from_translation(Vector3::new(0.0, y, 0.0));
+    };
+    let mut rx = |m: &mut Matrix4<f32>, deg: f32| {
+        *m = *m * Matrix4::from_angle_x(Rad(deg.to_radians()));
+    };
+
+    // Roulade (`rollCounter > 0`) : `getAngle` interpole entre les paliers
+    // tous les 7 ticks ; `f1` = 0,3 (bébé) / 0,8.
+    let i = st.panda_roll_counter;
+    if i > 0 && i < 32 {
+        let j = i + 1;
+        let f1 = if baby { 0.3 } else { 0.8 };
+        let get_angle = |fi: f32, fj: f32, jj: i32, threshold: i32| -> f32 {
+            if jj < threshold {
+                fi + (fj - fi) * st.partial_tick
+            } else {
+                fi
+            }
+        };
+        if i < 8 {
+            let f3 = 90.0 * i as f32 / 7.0;
+            let f4 = 90.0 * j as f32 / 7.0;
+            let f2 = get_angle(f3, f4, j, 8);
+            t(&mut local, (f1 + 0.2) * (f2 / 90.0));
+            rx(&mut local, -f2);
+            any = true;
+        } else if i < 16 {
+            let f13 = (i as f32 - 8.0) / 7.0;
+            let f16 = 90.0 + 90.0 * f13;
+            let f5 = 90.0 + 90.0 * (j as f32 - 8.0) / 7.0;
+            let f10 = get_angle(f16, f5, j, 16);
+            t(&mut local, f1 + 0.2 + (f1 - 0.2) * (f10 - 90.0) / 90.0);
+            rx(&mut local, -f10);
+            any = true;
+        } else if i < 24 {
+            let f14 = (i as f32 - 16.0) / 7.0;
+            let f17 = 180.0 + 90.0 * f14;
+            let f19 = 180.0 + 90.0 * (j as f32 - 16.0) / 7.0;
+            let f11 = get_angle(f17, f19, j, 24);
+            t(&mut local, f1 + f1 * (270.0 - f11) / 90.0);
+            rx(&mut local, -f11);
+            any = true;
+        } else {
+            let f15 = (i as f32 - 24.0) / 7.0;
+            let f18 = 270.0 + 90.0 * f15;
+            let f20 = 270.0 + 90.0 * (j as f32 - 24.0) / 7.0;
+            let f12 = get_angle(f18, f20, j, 32);
+            t(&mut local, f1 * ((360.0 - f12) / 90.0));
+            rx(&mut local, -f12);
+            any = true;
+        }
+    }
+
+    // Assise : `getSitAmount(partialTick)`.
+    let sit = st.panda_sit_amount;
+    if sit > 0.0 {
+        t(&mut local, 0.8 * sit);
+        rx(&mut local, xrot + (xrot + 90.0 - xrot) * sit);
+        t(&mut local, -1.0 * sit);
+        if st.panda_scared {
+            let tick = st.age_in_ticks.floor();
+            let f7 = (tick * 1.25).cos() * std::f32::consts::PI * 0.05;
+            local = local * Matrix4::from_angle_y(Rad(f7.to_radians()));
+            if baby {
+                t(&mut local, 0.8);
+                local = local * Matrix4::from_translation(Vector3::new(0.0, 0.0, 0.55));
+            }
+        }
+        any = true;
+    }
+
+    // Allongé sur le dos : `getLieOnBackAmount(partialTick)`.
+    let lie = st.panda_lie_on_back_amount;
+    if lie > 0.0 {
+        let f9 = if baby { 0.5 } else { 1.3 };
+        t(&mut local, f9 * lie);
+        rx(&mut local, xrot + (xrot + 180.0 - xrot) * lie);
+        any = true;
+    }
+
+    if !any {
+        return None;
+    }
+    use cgmath::SquareMatrix;
+    let yaw = (180.0 - data.yaw).to_radians();
+    let r = Matrix4::from_angle_y(Rad(yaw));
+    let r_inv = r.invert().unwrap_or_else(Matrix4::identity);
+    let pos = Vector3::new(data.position[0], data.position[1], data.position[2]);
+    let to = Matrix4::from_translation(pos);
+    let from = Matrix4::from_translation(-pos);
+    Some(to * r * local * r_inv * from)
+}
+
 /// Couches étendues d'une entité : modèle de base (variante de texture),
 /// overlay de variante (laine, profession, motif…) et équipement (armures,
 /// objets tenus). Chaque couche porte sa texture ; l'app peut les lier dans
@@ -634,6 +744,22 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
         &visuals.equipment,
         &visuals.animation,
     ));
+    // `PandaRenderer.setupRotations` : roulade / assise / dos / tremblement.
+    if data.model == ModelKind::Panda {
+        if let Some(m) = panda_render_transform(data, &visuals.animation) {
+            use cgmath::Transform as _;
+            for layer in &mut layers {
+                for v in &mut layer.vertices {
+                    let p = m.transform_point(cgmath::Point3::new(
+                        v.position[0],
+                        v.position[1],
+                        v.position[2],
+                    ));
+                    v.position = [p.x, p.y, p.z];
+                }
+            }
+        }
+    }
     // Lightmap (`LightTexture`) : une lumière par entité, appliquée à toutes ses
     // couches (modèle, overlays, équipement). `None` = plein ciel (défauts des
     // vertices), pour ne pas modifier les tests de parité par défaut.
@@ -1701,4 +1827,42 @@ mod tests {
             );
         }
     }
+    /// `PandaRenderer.setupRotations` : assise et roulade transforment les
+    /// sommets, l'état neutre reste identique.
+    #[test]
+    fn panda_setup_rotations_assise_et_roulade() {
+        let data = EntityRenderData {
+            model: ModelKind::Panda,
+            position: [0.0; 3],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+        };
+        let base = entity_layers_ext(&data, &EntityVisualData::default());
+        let base_v = &base[0].vertices;
+        let mut sit_vis = EntityVisualData::default();
+        sit_vis.animation.panda_sit_amount = 1.0;
+        let sit = entity_layers_ext(&data, &sit_vis);
+        assert!(
+            base_v
+                .iter()
+                .zip(sit[0].vertices.iter())
+                .any(|(a, b)| (a.position[1] - b.position[1]).abs() > 1e-3),
+            "l'assise déplace le panda"
+        );
+        let mut roll_vis = EntityVisualData::default();
+        roll_vis.animation.panda_roll_counter = 8;
+        let roll = entity_layers_ext(&data, &roll_vis);
+        assert!(
+            base_v
+                .iter()
+                .zip(roll[0].vertices.iter())
+                .any(|(a, b)| (a.position[1] - b.position[1]).abs() > 1e-3),
+            "la roulade tourne le panda"
+        );
+    }
+
 }

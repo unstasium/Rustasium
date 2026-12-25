@@ -1011,7 +1011,8 @@ pub fn avoid_range(kind: MobKind) -> f32 {
 /// recherche (AABB `inflate(maxDist, 3, maxDist)`), prédicat et vitesses
 /// marche/sprint.
 ///
-/// Écarts documentés : conditions `isWorried()/canPerformAction()` du panda,
+/// Écarts documentés : conditions `isWorried()/canPerformAction()` du panda
+/// sont désormais posées dans `Mob::goal_can_use` (`Goal::Avoid`) ; la
 /// confiance/`isDefending()` du renard, `getStrength()` du lama face au loup
 /// et `canScare` ne sont pas modélisées ; la fuite utilise les vitesses
 /// déclarées ici et la cible active la plus proche par `TargetingConditions`.
@@ -1070,7 +1071,7 @@ const AVOID_FOX: &[AvoidSpec] = &[
 ];
 
 /// Panda.java:263-264 : joueur 8, monstre 4 (2.0/2.0) ; condition
-/// `isWorried() && canPerformAction()` non modélisée (écart documenté).
+/// `isWorried() && canPerformAction()` appliquée par `Goal::Avoid`.
 const AVOID_PANDA: &[AvoidSpec] = &[
     avoid(TargetClass::Player, 8.0, TargetPredicate::Any, 2.0, 2.0),
     avoid(TargetClass::Monster, 4.0, TargetPredicate::Any, 2.0, 2.0),

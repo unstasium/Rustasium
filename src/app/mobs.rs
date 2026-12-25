@@ -271,6 +271,8 @@ impl App {
         // Contexte Evoker (Vex proches, mouton bleu WOLOLO) avant les ticks,
         // comme `assign_mates`/`assign_parents`.
         crate::entity::ai::assign_evoker_context(&mut mobs);
+        // Panda : items bambou/gâteau proches (`PandaSitGoal`).
+        crate::entity::ai::assign_panda_context(&mut mobs, &self.items);
         // Golem de fer : `NearestAttackableTargetGoal<Mob>` (IronGolem.java:76-78)
         // — la cible monstre (Enemy hors creeper, ≤ 16 blocs, ±4 en Y) est
         // choisie avant les ticks, le tick d'un mob ne voyant pas les autres.
@@ -310,6 +312,7 @@ impl App {
         });
         let daytime = self.world_time.rem_euclid(24000) < 12000;
         let mob_griefing = self.game_rules.get("mobGriefing") != 0;
+        let do_mob_loot = self.game_rules.get("doMobLoot") != 0;
         // Règle `universalAnger` (`ResetUniversalAngerTargetGoal`/`HurtByTargetGoal`).
         let universal_anger = self.game_rules.get("universalAnger") != 0;
         // Effets (sons/particules) à jouer après la boucle : `renderer` et
@@ -408,6 +411,8 @@ impl App {
                 }
                 mob.world_daytime = daytime;
                 mob.world_raining = self.weather >= 1;
+                mob.world_thundering = self.weather >= 2;
+                mob.world_do_mob_loot = do_mob_loot;
                 mob.mob_griefing = mob_griefing;
                 mob.ai.piglin_player_wearing_gold = player_wears_gold;
                 mob.ai.piglin_player_holding_loved = player_holding_loved;
@@ -837,6 +842,8 @@ impl App {
                         let pos = [mob.position.x, mob.position.y + 0.8, mob.position.z];
                         let special = if mob.kind == MobKind::Enderman && mob.is_creepy() {
                             Some("entity.enderman.scream")
+                        } else if mob.kind == MobKind::Panda {
+                            Some(mob.panda_ambient_sound())
                         } else {
                             mob.piglin_activity_sound()
                         };
@@ -933,6 +940,46 @@ impl App {
         }
         // Positions des passagers après le déplacement des véhicules.
         Mob::sync_mob_riders(&mut mobs);
+        // `Panda.afterSneeze` : les autres pandas adultes au sol, hors eau et
+        // pouvant agir, dans l'AABB gonflée de 10, sautent (`jumpFromGround`,
+        // vitesse verticale 0.42).
+        {
+            let mut sources: Vec<usize> = Vec::new();
+            for (i, m) in mobs.iter_mut().enumerate() {
+                if m.take_panda_sneeze_jump() {
+                    sources.push(i);
+                }
+            }
+            for src in sources {
+                let a = mobs[src].aabb();
+                let (min_x, max_x) = (a.min.x - 10.0, a.max.x + 10.0);
+                let (min_y, max_y) = (a.min.y - 10.0, a.max.y + 10.0);
+                let (min_z, max_z) = (a.min.z - 10.0, a.max.z + 10.0);
+                let mut jumps = Vec::new();
+                for (j, other) in mobs.iter().enumerate() {
+                    if j == src || other.kind != MobKind::Panda || other.baby || other.is_dead() {
+                        continue;
+                    }
+                    if !other.on_ground || other.in_water_flag || !other.panda_can_perform_action() {
+                        continue;
+                    }
+                    let oa = other.aabb();
+                    if oa.max.x >= min_x
+                        && oa.min.x <= max_x
+                        && oa.max.y >= min_y
+                        && oa.min.y <= max_y
+                        && oa.max.z >= min_z
+                        && oa.min.z <= max_z
+                    {
+                        jumps.push(j);
+                    }
+                }
+                for j in jumps {
+                    mobs[j].velocity.y = 0.42;
+                    mobs[j].on_ground = false;
+                }
+            }
+        }
         self.mobs = mobs;
         // Feux d'artifice de `CelebrateVillagersSurvivedRaid` (1/200) :
         // `FireworkRocketEntity` construit depuis le tag `Fireworks` tiré.
@@ -962,6 +1009,7 @@ impl App {
         self.apply_piglin_hunt_broadcasts();
         self.piglin_pickup_items();
         self.allay_pickup_items();
+        self.panda_pickup_items();
         // Coups de mêlée inter-mobs (golem, chasse au hoglin du piglin,
         // Zoglin/Hoglin/PiglinBrute) : dégâts, recul et **attaquant** sont
         // posés par le tick, puis appliqués ici (le mob ne peut pas emprunter
@@ -3059,6 +3107,50 @@ impl App {
                 let mut stack = ItemStack::new_item(item.item_id, count);
                 if mob.allay_pick_up_item(&mut stack) {
                     item.count = item.count.saturating_sub((count - stack.count) as u32);
+                }
+            }
+        }
+        items.retain(|item| item.count > 0);
+        self.items = items;
+    }
+
+    /// `Panda.pickUpItem` (Panda.java:508-519) : main principale vide et
+    /// `PANDA_ITEMS` (bambou ou gâteau, vivant, sans délai de ramassage) →
+    /// la pile entière est prise en main avec `setGuaranteedDrop`.
+    fn panda_pickup_items(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut items = std::mem::take(&mut self.items);
+        for mob in self.mobs.iter_mut() {
+            if mob.kind != MobKind::Panda || mob.is_dead() || !mob.equipment.main_hand.is_empty() {
+                continue;
+            }
+            let aabb = mob.aabb();
+            for item in items.iter_mut() {
+                if item.count == 0 || item.pickup_delay > 0 {
+                    continue;
+                }
+                let ia = item.aabb();
+                // `Mob.getPickupReach` = (1, 0, 1) : AABB du panda gonflée
+                // de 1 en X/Z, hauteur inchangée.
+                if ia.min.x > aabb.max.x + 1.0
+                    || ia.max.x < aabb.min.x - 1.0
+                    || ia.min.z > aabb.max.z + 1.0
+                    || ia.max.z < aabb.min.z - 1.0
+                    || ia.min.y > aabb.max.y
+                    || ia.max.y < aabb.min.y
+                {
+                    continue;
+                }
+                let stack = crate::inventory::pickup_stack(item.item_id, item.block_id, item.count);
+                if stack.is_empty() {
+                    continue;
+                }
+                let meta = item.meta.clone();
+                if mob.panda_try_pick_up_stack(stack) {
+                    mob.equipment.main_hand.meta = meta;
+                    item.count = 0;
                 }
             }
         }

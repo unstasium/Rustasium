@@ -338,6 +338,15 @@ pub enum Goal {
     /// Vanilla `BegGoal` (`BegGoal.java`) : le loup regarde le joueur qui tient
     /// de la nourriture (ou un os s'il est apprivoisé) dans 8 blocs.
     Beg,
+    /// Vanilla `Panda.PandaSitGoal` (`Panda.java` 1.20.1) : le panda adulte
+    /// s'assoit pour manger un bambou/gâteau tenu ou à proximité.
+    PandaSit,
+    /// Vanilla `Panda.PandaLieOnBackGoal` : panda paresseux allongé sur le dos.
+    PandaLieOnBack,
+    /// Vanilla `Panda.PandaSneezeGoal` : un panda bébé éternue.
+    PandaSneeze,
+    /// Vanilla `Panda.PandaRollGoal` : roulade (bébé ou variante joueuse).
+    PandaRoll,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -381,7 +390,15 @@ impl GoalMeta for Goal {
             Goal::SitWhenOrderedToGoal => GoalFlags::JUMP | GoalFlags::MOVE,
             Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::Beg => GoalFlags::LOOK,
+            Goal::PandaSit => GoalFlags::MOVE,
+            Goal::PandaLieOnBack | Goal::PandaSneeze => GoalFlags::NONE,
+            Goal::PandaRoll => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
         }
+    }
+
+    fn is_interruptable(&self) -> bool {
+        // `PandaRollGoal.isInterruptable()` (Panda.java:697-699) : false.
+        !matches!(self, Goal::PandaRoll)
     }
 
     fn requires_update_every_tick(&self) -> bool {
@@ -1680,6 +1697,59 @@ pub fn assign_brain_contexts(mobs: &mut [Mob], world: &crate::world::world::Worl
 ///     `World::pending_note_blocks`.
 ///
 /// Appelée par `app::mobs::update_mobs` avant les ticks (et par les tests).
+/// Contexte alimentaire du panda pour `PandaSitGoal` : `nearby_food_6` (un
+/// `ItemEntity` bambou/gâteau sans délai de ramassage dont l'AABB coupe celle
+/// du panda gonflée de 6) et `nearby_food_8` (premier dans la boîte gonflée
+/// de 8, dans l'ordre de `getEntitiesOfClass`). Appelée par
+/// `app::mobs::update_mobs` avant les ticks.
+pub fn assign_panda_context(mobs: &mut [Mob], items: &[crate::entity::ItemEntity]) {
+    for mob in mobs.iter_mut() {
+        if mob.kind != MobKind::Panda {
+            continue;
+        }
+        let aabb = mob.aabb();
+        let Some(st) = mob.panda.as_mut() else { continue };
+        st.nearby_food_6 = false;
+        st.nearby_food_8 = None;
+        if items.is_empty() {
+            continue;
+        }
+        for item in items {
+            if item.count == 0 || item.pickup_delay > 0 {
+                continue;
+            }
+            let stack = crate::inventory::pickup_stack(item.item_id, item.block_id, item.count);
+            if stack.is_empty() {
+                continue;
+            }
+            let name = if stack.item {
+                crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("")
+            } else {
+                crate::minecraft_data::block_name(stack.id)
+            };
+            if name != "bamboo" && name != "cake" {
+                continue;
+            }
+            let ia = item.aabb();
+            let intersects = |r: f32| {
+                ia.min.x <= aabb.max.x + r
+                    && ia.max.x >= aabb.min.x - r
+                    && ia.min.y <= aabb.max.y + r
+                    && ia.max.y >= aabb.min.y - r
+                    && ia.min.z <= aabb.max.z + r
+                    && ia.max.z >= aabb.min.z - r
+            };
+            if intersects(6.0) {
+                st.nearby_food_6 = true;
+            }
+            if st.nearby_food_8.is_none() && intersects(8.0) {
+                // `PandaSitGoal.start` navigue vers `ItemEntity` (centre).
+                st.nearby_food_8 = Some(item.position);
+            }
+        }
+    }
+}
+
 pub fn assign_allay_context(
     mobs: &mut [Mob],
     items: &[crate::entity::ItemEntity],

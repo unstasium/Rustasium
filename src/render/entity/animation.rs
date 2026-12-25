@@ -104,6 +104,9 @@ pub struct EntityAnimationState {
     pub panda_sneeze_counter: f32,
     /// `Panda.isScared()`.
     pub panda_scared: bool,
+    /// `Panda.rollCounter` (entier, 0 hors roulade) pour
+    /// `PandaRenderer.setupRotations`.
+    pub panda_roll_counter: i32,
     /// `Cat.getLieDownAmount(partialTick)` (0..1).
     pub cat_lie_down_amount: f32,
     /// `Cat.getLieDownAmountTail(partialTick)` (0..1).
@@ -361,6 +364,7 @@ impl Default for EntityAnimationState {
             panda_sneezing: false,
             panda_sneeze_counter: 0.0,
             panda_scared: false,
+            panda_roll_counter: 0,
             cat_lie_down_amount: 0.0,
             cat_lie_down_amount_tail: 0.0,
             cat_relax_state_one_amount: 0.0,
@@ -551,6 +555,7 @@ impl EntityAnimationState {
             && !self.panda_sneezing
             && self.panda_sneeze_counter <= 0.0
             && !self.panda_scared
+            && self.panda_roll_counter == 0
             && self.cat_lie_down_amount <= 0.0
             && self.cat_lie_down_amount_tail <= 0.0
             && self.cat_relax_state_one_amount <= 0.0
