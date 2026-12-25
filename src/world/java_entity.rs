@@ -62,7 +62,7 @@
 
 use mc_anvil::nbt::Tag;
 
-use crate::entity::mob::{EquippedItem, EquippedItems, Mob, MooshroomVariant};
+use crate::entity::mob::{EquippedItem, EquippedItems, Mob, MooshroomVariant, PandaGene};
 use crate::entity::registry::MobKind;
 use crate::entity::ItemEntity;
 use crate::minecraft_data::ItemMeta;
@@ -2207,6 +2207,14 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
             mob.ai.piglin_inventory = inventory;
         }
     }
+    if mob.kind == MobKind::Goat {
+        // `Goat.readAdditionalSaveData` : `IsScreamingGoat`.
+        if let Some(flag) = raw.get("IsScreamingGoat").and_then(nbt_bool) {
+            if let Some(st) = mob.goat.as_mut() {
+                st.screaming = flag;
+            }
+        }
+    }
     let v = &mut mob.variants;
     match mob.kind {
         MobKind::Cat => {
@@ -2301,6 +2309,15 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
         MobKind::Mooshroom => {
             if let Some(name) = raw.get("Type").and_then(Tag::as_str) {
                 v.mooshroom = Some(MooshroomVariant::from_name(name));
+            }
+        }
+        MobKind::Panda => {
+            // `Panda.readAdditionalSaveData` : `MainGene`/`HiddenGene`.
+            if let Some(name) = raw.get("MainGene").and_then(Tag::as_str) {
+                v.panda_main_gene = Some(PandaGene::by_name(name));
+            }
+            if let Some(name) = raw.get("HiddenGene").and_then(Tag::as_str) {
+                v.panda_hidden_gene = Some(PandaGene::by_name(name));
             }
         }
 
@@ -2491,6 +2508,36 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
                     "Type",
                     Tag::String(v.mooshroom.unwrap_or_default().name().to_string()),
                 );
+            }
+        }
+        MobKind::Panda => {
+            if fill_defaults || v.panda_main_gene.is_some() {
+                nbt.set(
+                    "MainGene",
+                    Tag::String(
+                        v.panda_main_gene
+                            .unwrap_or_default()
+                            .name()
+                            .to_string(),
+                    ),
+                );
+            }
+            if fill_defaults || v.panda_hidden_gene.is_some() {
+                nbt.set(
+                    "HiddenGene",
+                    Tag::String(
+                        v.panda_hidden_gene
+                            .unwrap_or_default()
+                            .name()
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+        MobKind::Goat => {
+            if fill_defaults || mob.goat.is_some() {
+                let screaming = mob.goat.as_ref().is_some_and(|g| g.screaming);
+                nbt.set("IsScreamingGoat", Tag::Byte(screaming as i8));
             }
         }
         _ => {}
@@ -5648,6 +5695,32 @@ mod tests {
             &mut mooshroom,
         );
         assert_eq!(mooshroom.variants.mooshroom, Some(MooshroomVariant::Brown));
+
+        // Panda : `MainGene`/`HiddenGene` relus et réécrits.
+        let mut panda = mob_of(MobKind::Panda);
+        apply_variant_nbt(
+            &compound(&[
+                ("MainGene", Tag::String("brown".to_string())),
+                ("HiddenGene", Tag::String("weak".to_string())),
+            ]),
+            &mut panda,
+        );
+        assert_eq!(panda.variants.panda_main_gene, Some(PandaGene::Brown));
+        assert_eq!(panda.variants.panda_hidden_gene, Some(PandaGene::Weak));
+        assert_eq!(panda.panda_variant(), PandaGene::Normal, "récessif non exprimé");
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &panda);
+        assert_eq!(out.get("MainGene").and_then(Tag::as_str), Some("brown"));
+        assert_eq!(out.get("HiddenGene").and_then(Tag::as_str), Some("weak"));
+
+        // Chèvre : `IsScreamingGoat`.
+        let mut goat = mob_of(MobKind::Goat);
+        apply_variant_nbt(
+            &compound(&[("IsScreamingGoat", Tag::Byte(1))]),
+            &mut goat,
+        );
+        assert!(goat.goat.as_ref().is_some_and(|g| g.screaming));
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &goat);
+        assert_eq!(out.get("IsScreamingGoat").and_then(Tag::as_i8), Some(1));
 
         // Villageois : `VillagerData` typé, prioritaire à l'export.
         let mut villager = mob_of(MobKind::Villager);

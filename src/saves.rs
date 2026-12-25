@@ -2207,6 +2207,9 @@ pub struct SavedMobVariants {
     pub wolf_collar: Option<String>,
     pub mooshroom: Option<String>,
     pub snow_golem_pumpkin: Option<bool>,
+    /// Panda : gènes `MainGene`/`HiddenGene` (noms Vanilla).
+    pub panda_main_gene: Option<String>,
+    pub panda_hidden_gene: Option<String>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -2335,6 +2338,9 @@ pub struct SavedMob {
     pub boss_id: Option<u32>,
     pub raid: bool,
     pub variants: SavedMobVariants,
+    /// Chèvre : `Goat.IsScreamingGoat` (`GoatState::screaming`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goat_screaming: Option<bool>,
     pub villager: Option<SavedVillager>,
     // ── Cheval (`AbstractHorse` / `AbstractChestedHorse`) ────────────────
     /// Attributs de base du cheval (`Attributes.MOVEMENT_SPEED`,
@@ -3119,6 +3125,8 @@ impl SavedMobVariants {
             wolf_collar: v.wolf_collar.map(sheep_color_name),
             mooshroom: v.mooshroom.map(|m| m.name().to_string()),
             snow_golem_pumpkin: v.snow_golem_pumpkin,
+            panda_main_gene: v.panda_main_gene.map(|g| g.name().to_string()),
+            panda_hidden_gene: v.panda_hidden_gene.map(|g| g.name().to_string()),
             extra: HashMap::new(),
         }
     }
@@ -3215,6 +3223,14 @@ impl SavedMobVariants {
         out.wolf_collar = self.wolf_collar.as_deref().and_then(sheep_color_from);
         out.mooshroom = self.mooshroom.as_deref().map(MooshroomVariant::from_name);
         out.snow_golem_pumpkin = self.snow_golem_pumpkin;
+        out.panda_main_gene = self
+            .panda_main_gene
+            .as_deref()
+            .map(crate::entity::mob::PandaGene::by_name);
+        out.panda_hidden_gene = self
+            .panda_hidden_gene
+            .as_deref()
+            .map(crate::entity::mob::PandaGene::by_name);
         out
     }
 }
@@ -3507,6 +3523,7 @@ impl SavedMob {
             boss_id: mob.boss_id,
             raid: mob.raid,
             variants: SavedMobVariants::from_variants(&mob.variants),
+            goat_screaming: mob.goat.as_ref().map(|g| g.screaming),
             villager: mob.villager.as_ref().map(SavedVillager::from_state),
             horse_movement_speed: mob.horse_movement_speed,
             horse_jump_strength: mob.horse_jump_strength,
@@ -3606,6 +3623,9 @@ impl SavedMob {
         mob.boss_id = self.boss_id;
         mob.raid = self.raid;
         mob.variants = self.variants.to_variants();
+        if let (Some(screaming), Some(goat)) = (self.goat_screaming, mob.goat.as_mut()) {
+            goat.screaming = screaming;
+        }
         mob.villager = self.villager.as_ref().and_then(SavedVillager::to_state);
         if self.horse_max_health > 0.0 {
             mob.horse_max_health = self.horse_max_health;

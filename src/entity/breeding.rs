@@ -98,9 +98,14 @@
 // Vanilla à 2 couleurs puis tirage parent), chat (robe/collier/propriétaire),
 // loup (propriétaire + dompté, collier rouge par défaut), mooshroom (mutation
 // 1/1024), renard, lapin, axolotl (rare 1/1200 → bleu), lama (couleur),
-// cheval (couleur/marques 4/9–4/9–1/9 et 2/5–2/5–1/5). Les attributs du
-// poulain (santé/vitesse/saut) restent hérités par `inherit_new_horse_foals`
-// (`AbstractHorse.setOffspringAttributes` / `createOffspringAttribute`).
+// cheval (couleur/marques 4/9–4/9–1/9 et 2/5–2/5–1/5), panda
+// (`setGeneFromParents` : gènes principal/caché des parents, mutations 1/32
+// chacune ; gènes récessifs Brown/Weak exprimés seulement s'ils sont
+// identiques ; faibles = 10 PV, paresseux = vitesse 0,07) et chèvre
+// (`Goat.getBreedOffspring` : `initMemories` puis hurlante si le parent choisi
+// l'est ou 2 %). Les attributs du poulain (santé/vitesse/saut) restent hérités
+// par `inherit_new_horse_foals` (`AbstractHorse.setOffspringAttributes` /
+// `createOffspringAttribute`).
 // L'XP de reproduction Vanilla (`1 + nextInt(7)` à la position du parent
 // initiateur) est émise en orbes (`xp_orb::spawn_xp_orbs`).
 //
@@ -121,9 +126,14 @@
 //     `OcelotAttackGoal`, `LandOnOwnersShoulderGoal`, `FollowMobGoal`,
 //     `NonTameRandomTargetGoal` et l'immunité d'attaque envers le
 //     propriétaire ;
-//   · variantes non portées : gènes de panda (MainGene/HiddenGene), chèvre
-//     criarde, force du lama, variante de lapin tirée du biome (1/20 : repli
-//     parent A), collier/armure de lama au-delà du décor existant ;
+//   · variantes non portées : force du lama (`Strength`/stockage), collier/
+//     armure de lama au-delà du décor existant ; la variante de lapin tirée
+//     du biome au spawn naturel est portée (`spawn::rabbit_variant_for_biome`)
+//     mais le tirage 1/20 de `Rabbit.getBreedOffspring` garde le repli
+//     parent A (pas de biome dans `resolve_breeding`) ; les gènes de panda
+//     sont hérités et rendus, mais l'IA/comportement du panda (objectifs
+//     `PandaSitGoal`/`PandaLieOnBackGoal`/`PandaSneezeGoal`/`PandaRollGoal`,
+//     bambou/gâteau, compteurs d'humeur et animations) reste non porté ;
 //   · les bébés nourris (`AgeableMob.ageUp`) suivent exactement la bytecode
 //     1.20.1 : `forcedAge` accumule le delta et, si l'âge atteint 0 pendant un
 //     `ageUp`, `setAge(forcedAge)` s'applique (comportement Vanilla conservé) ;
@@ -1566,6 +1576,9 @@ struct ParentInfo {
     variants: super::mob::MobVariantData,
     tame: bool,
     owner: Option<[i32; 4]>,
+    /// `Goat.isScreamingGoat()` (`IsScreamingGoat` NBT), hérité par
+    /// `Goat.getBreedOffspring` (Goat.java:132-158).
+    goat_screaming: bool,
 }
 
 impl ParentInfo {
@@ -1575,6 +1588,7 @@ impl ParentInfo {
             variants: mob.variants,
             tame: mob.tame,
             owner: mob.owner,
+            goat_screaming: mob.goat.as_ref().is_some_and(|g| g.screaming),
         }
     }
 }
@@ -1632,7 +1646,10 @@ fn inherit_offspring(
         AxolotlVariant, CatVariant, FoxVariant, HorseColor, HorseMarking, LlamaColor, RabbitVariant,
         SheepColor,
     };
-    use crate::entity::mob::MooshroomVariant;
+    use crate::entity::mob::{
+        GoatState, MooshroomVariant, PandaGene, GOAT_LONG_JUMP_COOLDOWN_MIN,
+        GOAT_LONG_JUMP_COOLDOWN_SPAN, GOAT_RAM_COOLDOWN_MIN, GOAT_RAM_COOLDOWN_SPAN,
+    };
     match baby.kind {
         MobKind::Sheep => {
             let ca = a.variants.sheep_color.unwrap_or(SheepColor::White);
@@ -1717,6 +1734,53 @@ fn inherit_offspring(
                 va
             };
             baby.variants.rabbit = Some(chosen);
+        }
+        MobKind::Panda => {
+            // `Panda.setGeneFromParents` (Panda.java:596-620) : tirage des
+            // gènes des parents, puis 1/32 de mutation aléatoire du gène
+            // principal et 1/32 du gène caché (`Gene.getRandom`).
+            let pick = |main: PandaGene, hidden: PandaGene, rng: &mut u32| {
+                if crate::entity::rand_int(rng, 2) == 0 {
+                    main
+                } else {
+                    hidden
+                }
+            };
+            let ma = a.variants.panda_main_gene.unwrap_or(PandaGene::Normal);
+            let ha = a.variants.panda_hidden_gene.unwrap_or(PandaGene::Normal);
+            let mb = b.variants.panda_main_gene.unwrap_or(PandaGene::Normal);
+            let hb = b.variants.panda_hidden_gene.unwrap_or(PandaGene::Normal);
+            let (mut main, mut hidden) = if crate::entity::rand_int(rng, 2) == 0 {
+                (
+                    pick(ma, ha, rng),
+                    pick(mb, hb, rng),
+                )
+            } else {
+                (
+                    pick(mb, hb, rng),
+                    pick(ma, ha, rng),
+                )
+            };
+            if crate::entity::rand_int(rng, 32) == 0 {
+                main = PandaGene::get_random(rng);
+            }
+            if crate::entity::rand_int(rng, 32) == 0 {
+                hidden = PandaGene::get_random(rng);
+            }
+            baby.variants.panda_main_gene = Some(main);
+            baby.variants.panda_hidden_gene = Some(hidden);
+        }
+        MobKind::Goat => {
+            // `Goat.getBreedOffspring` (Goat.java:132-158) : `initMemories`
+            // (cooldowns long jump puis ram), parent choisi `nextBoolean`,
+            // puis hurlante si le parent choisi l'est ou 2 % sinon.
+            let st = baby.goat.get_or_insert_with(GoatState::default);
+            st.long_jump_cooldown = GOAT_LONG_JUMP_COOLDOWN_MIN
+                + crate::entity::rand_int(rng, GOAT_LONG_JUMP_COOLDOWN_SPAN as u32) as i32;
+            st.ram_cooldown = GOAT_RAM_COOLDOWN_MIN
+                + crate::entity::rand_int(rng, GOAT_RAM_COOLDOWN_SPAN as u32) as i32;
+            let chosen = if crate::entity::rand_int(rng, 2) == 0 { a } else { b };
+            st.screaming = chosen.goat_screaming || crate::entity::rand01(rng) < 0.02;
         }
         MobKind::Axolotl => {
             let va = a.variants.axolotl.unwrap_or(AxolotlVariant::Lucy);
@@ -3177,5 +3241,74 @@ mod tests {
         assert!(progress
             .criteria_done("husbandry/bred_all_animals")
             .is_some_and(|criteria| criteria.contains("minecraft:cow")));
+    }
+
+    /// Héritage restant : gènes de panda (`setGeneFromParents`), chèvre
+    /// hurlante (`Goat.getBreedOffspring`) et attributs associés.
+    #[test]
+    fn heritage_panda_et_chevre_hurlante() {
+        use crate::entity::mob::{
+            PandaGene, GOAT_LONG_JUMP_COOLDOWN_MIN, GOAT_RAM_COOLDOWN_MIN,
+        };
+        let mut rng = 0x71u32;
+        // Gènes : deux parents Brown/Brown → enfant Brown ou mutation.
+        let mut mobs = vec![
+            adult(MobKind::Panda, 4.5, 4.5, &mut rng),
+            adult(MobKind::Panda, 5.5, 4.5, &mut rng),
+        ];
+        for p in mobs.iter_mut() {
+            p.variants.panda_main_gene = Some(PandaGene::Brown);
+            p.variants.panda_hidden_gene = Some(PandaGene::Brown);
+            p.in_love = LOVE_TICKS;
+            p.breed_cooldown = 0;
+        }
+        let mut breed_rng = 9u32;
+        assert_eq!(resolve_breeding(&mut mobs, &mut breed_rng), 1);
+        let cub = &mobs[2];
+        assert!(cub.variants.panda_main_gene.is_some());
+        assert!(cub.variants.panda_hidden_gene.is_some());
+        assert!(cub.panda_main_gene().is_recessive() || cub.panda_main_gene() != PandaGene::Normal);
+        // Un panda faible a 10 PV, paresseux 0,07 de vitesse.
+        let mut weak = adult(MobKind::Panda, 0.0, 0.0, &mut rng);
+        weak.variants.panda_main_gene = Some(PandaGene::Weak);
+        weak.variants.panda_hidden_gene = Some(PandaGene::Weak);
+        assert_eq!(weak.panda_variant(), PandaGene::Weak);
+        assert_eq!(weak.max_health(), 10.0);
+        let mut lazy = adult(MobKind::Panda, 0.0, 0.0, &mut rng);
+        lazy.variants.panda_main_gene = Some(PandaGene::Lazy);
+        assert_eq!(lazy.panda_variant(), PandaGene::Lazy);
+        assert!((lazy.movement_speed() - 0.07).abs() < 1e-6);
+        // Gène récessif seul face à Normal → Normal.
+        assert_eq!(
+            PandaGene::variant_from_genes(PandaGene::Brown, PandaGene::Normal),
+            PandaGene::Normal
+        );
+        assert_eq!(
+            PandaGene::variant_from_genes(PandaGene::Normal, PandaGene::Brown),
+            PandaGene::Normal
+        );
+        assert_eq!(
+            PandaGene::variant_from_genes(PandaGene::Weak, PandaGene::Weak),
+            PandaGene::Weak
+        );
+
+        // Chèvres : deux parents hurlants → petit hurlant, cooldowns tirés.
+        let mut mobs = vec![
+            adult(MobKind::Goat, 4.5, 4.5, &mut rng),
+            adult(MobKind::Goat, 5.5, 4.5, &mut rng),
+        ];
+        for g in mobs.iter_mut() {
+            if let Some(st) = g.goat.as_mut() {
+                st.screaming = true;
+            }
+            g.in_love = LOVE_TICKS;
+            g.breed_cooldown = 0;
+        }
+        let mut breed_rng = 11u32;
+        assert_eq!(resolve_breeding(&mut mobs, &mut breed_rng), 1);
+        let kid = mobs[2].goat.as_ref().expect("état chèvre");
+        assert!(kid.screaming, "hurlante héritée d'un parent hurlant");
+        assert!(kid.long_jump_cooldown >= GOAT_LONG_JUMP_COOLDOWN_MIN);
+        assert!(kid.ram_cooldown >= GOAT_RAM_COOLDOWN_MIN);
     }
 }

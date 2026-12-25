@@ -3213,6 +3213,121 @@ pub struct MobVariantData {
     /// NBT). `None` = valeur par défaut de l'espèce (`true`) ; `Some(false)` =
     /// citrouille tondue (cisailles / distributeur).
     pub snow_golem_pumpkin: Option<bool>,
+    /// Panda : gène principal (`Panda.MainGene`, chaîne NBT).
+    pub panda_main_gene: Option<PandaGene>,
+    /// Panda : gène caché (`Panda.HiddenGene`, chaîne NBT).
+    pub panda_hidden_gene: Option<PandaGene>,
+}
+
+/// `Panda.Gene` (Panda.java:663-733) : les 7 gènes du panda, ordre et ids
+/// Vanilla conservés (`BROWN`/`WEAK` récessifs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PandaGene {
+    #[default]
+    Normal,
+    Lazy,
+    Worried,
+    Playful,
+    Brown,
+    Weak,
+    Aggressive,
+}
+
+impl PandaGene {
+    pub const ALL: [PandaGene; 7] = [
+        PandaGene::Normal,
+        PandaGene::Lazy,
+        PandaGene::Worried,
+        PandaGene::Playful,
+        PandaGene::Brown,
+        PandaGene::Weak,
+        PandaGene::Aggressive,
+    ];
+
+    /// `Gene.getId()`.
+    pub fn id(self) -> i32 {
+        match self {
+            PandaGene::Normal => 0,
+            PandaGene::Lazy => 1,
+            PandaGene::Worried => 2,
+            PandaGene::Playful => 3,
+            PandaGene::Brown => 4,
+            PandaGene::Weak => 5,
+            PandaGene::Aggressive => 6,
+        }
+    }
+
+    /// `Gene.getSerializedName()`.
+    pub fn name(self) -> &'static str {
+        match self {
+            PandaGene::Normal => "normal",
+            PandaGene::Lazy => "lazy",
+            PandaGene::Worried => "worried",
+            PandaGene::Playful => "playful",
+            PandaGene::Brown => "brown",
+            PandaGene::Weak => "weak",
+            PandaGene::Aggressive => "aggressive",
+        }
+    }
+
+    pub fn is_recessive(self) -> bool {
+        matches!(self, PandaGene::Brown | PandaGene::Weak)
+    }
+
+    /// `Gene.byId` : hors bornes → `Normal` (`ByIdMap` ZERO).
+    pub fn by_id(id: i32) -> Self {
+        Self::ALL.get(id.max(0) as usize).copied().unwrap_or(PandaGene::Normal)
+    }
+
+    /// `Gene.byName` : nom inconnu → `Normal`.
+    pub fn by_name(name: &str) -> Self {
+        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|gene| gene.name() == name)
+            .unwrap_or(PandaGene::Normal)
+    }
+
+    /// `Gene.getRandom(RandomSource)` : `nextInt(16)` puis table de seuils.
+    pub fn get_random(rng: &mut u32) -> Self {
+        match rand_int(rng, 16) {
+            0 => PandaGene::Lazy,
+            1 => PandaGene::Worried,
+            2 => PandaGene::Playful,
+            4 => PandaGene::Aggressive,
+            i if i < 9 => PandaGene::Weak,
+            i if i < 11 => PandaGene::Brown,
+            _ => PandaGene::Normal,
+        }
+    }
+
+    /// `Gene.getVariantFromGenes(main, hidden)` : un gène récessif ne
+    /// s'exprime que si les deux gènes sont identiques.
+    pub fn variant_from_genes(main: PandaGene, hidden: PandaGene) -> Self {
+        if main.is_recessive() {
+            if main == hidden {
+                main
+            } else {
+                PandaGene::Normal
+            }
+        } else {
+            main
+        }
+    }
+
+    /// Texture `PandaRenderer.TEXTURES` (une par gène exprimé).
+    pub fn texture_path(self) -> &'static str {
+        match self {
+            PandaGene::Normal => "minecraft/textures/entity/panda/panda.png",
+            PandaGene::Lazy => "minecraft/textures/entity/panda/lazy_panda.png",
+            PandaGene::Worried => "minecraft/textures/entity/panda/worried_panda.png",
+            PandaGene::Playful => "minecraft/textures/entity/panda/playful_panda.png",
+            PandaGene::Brown => "minecraft/textures/entity/panda/brown_panda.png",
+            PandaGene::Weak => "minecraft/textures/entity/panda/weak_panda.png",
+            PandaGene::Aggressive => "minecraft/textures/entity/panda/aggressive_panda.png",
+        }
+    }
 }
 
 /// Chance de drop d'équipement Vanilla par défaut
@@ -6213,6 +6328,15 @@ impl Mob {
                     }
                 }
             }
+            MobKind::Panda => {
+                // `Panda.finalizeSpawn` (Panda.java:583-588) :
+                // `setMainGene(Gene.getRandom(random))` puis
+                // `setHiddenGene(Gene.getRandom(random))`.
+                let main = PandaGene::get_random(rng);
+                let hidden = PandaGene::get_random(rng);
+                self.variants.panda_main_gene = Some(main);
+                self.variants.panda_hidden_gene = Some(hidden);
+            }
             MobKind::Goat => {
                 // `Goat.finalizeSpawn` (Goat.java:209-219) : `initMemories`
                 // (sauts longs 600..1200, ram 600..6000), 2 % de chèvre
@@ -6943,6 +7067,22 @@ impl Mob {
         }
     }
 
+    /// `Panda.getMainGene()` (défaut `NORMAL`, `defineSynchedData`).
+    pub fn panda_main_gene(&self) -> PandaGene {
+        self.variants.panda_main_gene.unwrap_or(PandaGene::Normal)
+    }
+
+    /// `Panda.getHiddenGene()` (défaut `NORMAL`).
+    pub fn panda_hidden_gene(&self) -> PandaGene {
+        self.variants.panda_hidden_gene.unwrap_or(PandaGene::Normal)
+    }
+
+    /// `Panda.getVariant()` : gène exprimé (récessif seulement si identique
+    /// aux deux gènes).
+    pub fn panda_variant(&self) -> PandaGene {
+        PandaGene::variant_from_genes(self.panda_main_gene(), self.panda_hidden_gene())
+    }
+
     /// `LivingEntity.getMaxHealth()` : `MAX_HEALTH` de `createAttributes`
     /// (les chevaux tirent leur propre valeur à la naissance) + Health Boost
     /// (`+4 × niveau`, `HealthBoostMobEffect`).
@@ -6956,6 +7096,9 @@ impl Mob {
             // `Slime.setSize` : `MAX_HEALTH` de base = taille² (4² = 16 par défaut).
             let size = self.size.clamp(1, 127);
             (size * size) as f32
+        } else if self.kind == MobKind::Panda && self.panda_variant() == PandaGene::Weak {
+            // `Panda.setAttributes` (l. 623-625) : faible → MAX_HEALTH 10.
+            10.0
         } else {
             self.kind.max_health()
         };
@@ -19368,6 +19511,9 @@ impl Mob {
             self.ravager
                 .map(|r| r.speed)
                 .unwrap_or(RAVAGER_BASE_SPEED)
+        } else if self.kind == MobKind::Panda && self.panda_variant() == PandaGene::Lazy {
+            // `Panda.setAttributes` (l. 627-629) : paresseux → vitesse 0.07.
+            0.07
         } else {
             self.kind.speed()
         };
@@ -21085,6 +21231,8 @@ impl Mob {
             EntityVariant::Fox(v.fox.unwrap_or_default())
         } else if self.kind == MobKind::Rabbit && v.rabbit.is_some() {
             EntityVariant::Rabbit(v.rabbit.unwrap_or_default())
+        } else if self.kind == MobKind::Panda {
+            EntityVariant::Panda(self.panda_variant())
         } else if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama)
             && (v.llama_color.is_some() || v.llama_decor.is_some() || v.llama_trader.is_some())
         {

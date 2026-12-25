@@ -931,6 +931,9 @@ pub enum EntityVariant {
     TropicalFish(TropicalFishVariant),
     Fox(FoxVariant),
     Rabbit(RabbitVariant),
+    /// Panda : gène exprimé (`Panda.getVariant()`), choisit la texture
+    /// `PandaRenderer.TEXTURES`.
+    Panda(crate::entity::mob::PandaGene),
     Llama {
         color: LlamaColor,
         decor: LlamaDecor,
@@ -967,6 +970,7 @@ impl EntityVariant {
             EntityVariant::TropicalFish(v) => v.base_texture(),
             EntityVariant::Fox(v) => v.texture_path(),
             EntityVariant::Rabbit(v) => v.texture_path(),
+            EntityVariant::Panda(gene) => gene.texture_path(),
             EntityVariant::Llama { color, .. } => color.texture_path(),
             EntityVariant::WanderingTrader => "minecraft/textures/entity/wandering_trader.png",
         })
@@ -1114,6 +1118,7 @@ impl EntityVariant {
             EntityVariant::TropicalFish(_) => kind == ModelKind::TropicalFish,
             EntityVariant::Fox(_) => kind == ModelKind::Fox,
             EntityVariant::Rabbit(_) => kind == ModelKind::Rabbit,
+            EntityVariant::Panda(_) => kind == ModelKind::Panda,
             EntityVariant::Llama { .. } => kind == ModelKind::Llama,
             EntityVariant::WanderingTrader => kind == ModelKind::WanderingTrader,
         }

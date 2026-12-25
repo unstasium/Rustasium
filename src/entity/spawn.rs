@@ -55,7 +55,9 @@
 //   - **pas de génération de structures** : `isInNetherFortressBounds` et les
 //     listes de mobs de structure sont ignorées ;
 //   - **pas de `mobSpawnCost`** (`PotentialCalculator`/`MobSpawnCost`) ;
-//   - **`finalizeSpawn` simplifié** : pas de bébés ni de `SpawnGroupData` ;
+//   - **`finalizeSpawn` simplifié** : pas de bébés ni de `SpawnGroupData`
+//     (variante de lapin par biome portée au spawn naturel via
+//     `rabbit_variant_for_biome`) ;
 //   - **règles de biome minimales** (`BiomeRule::Only`, ensembles exacts de
 //     clés issues des JSON) ; sans données worldgen le filtre est désactivé ;
 //     les tags secondaires (`more_frequent_drowned_spawns`,
@@ -90,6 +92,41 @@ use crate::world::world::World;
 use super::mob::Mob;
 use super::registry::{MobCategory, MobKind};
 use super::{rand01, rand_int};
+use crate::render::entity::variants::RabbitVariant;
+
+/// `Rabbit.getRandomRabbitVariant` (Rabbit.java:372-382) : `nextInt(100)`
+/// puis variante selon les tags de biome `spawns_white_rabbits` (10 biomes
+/// enneigés/glacés) et `spawns_gold_rabbits` (`minecraft:desert`).
+pub fn rabbit_variant_for_biome(biome_key: &str, rng: &mut u32) -> RabbitVariant {
+    const WHITE_RABBIT_BIOMES: &[&str] = &[
+        "minecraft:snowy_plains",
+        "minecraft:ice_spikes",
+        "minecraft:frozen_ocean",
+        "minecraft:snowy_taiga",
+        "minecraft:frozen_river",
+        "minecraft:snowy_beach",
+        "minecraft:frozen_peaks",
+        "minecraft:jagged_peaks",
+        "minecraft:snowy_slopes",
+        "minecraft:grove",
+    ];
+    let i = rand_int(rng, 100);
+    if WHITE_RABBIT_BIOMES.contains(&biome_key) {
+        if i < 80 {
+            RabbitVariant::White
+        } else {
+            RabbitVariant::WhiteSplotched
+        }
+    } else if biome_key == "minecraft:desert" {
+        RabbitVariant::Gold
+    } else if i < 50 {
+        RabbitVariant::Brown
+    } else if i < 90 {
+        RabbitVariant::Salt
+    } else {
+        RabbitVariant::Black
+    }
+}
 
 /// Plafond Vanilla : monstres par joueur (70).
 pub const MONSTER_CAP_PER_PLAYER: usize = 70;
@@ -1166,11 +1203,17 @@ fn spawn_category_for_position(
                 continue;
             }
             let cluster = spawn_profile(entry.kind).map_or(4, |p| p.cluster) as usize;
-            mobs.push(Mob::new(
+            let mut mob = Mob::new(
                 entry.kind,
                 Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
                 rng,
-            ));
+            );
+            if entry.kind == MobKind::Rabbit {
+                // `Rabbit.finalizeSpawn` (l. 360-369) : variante tirée du biome.
+                let key = biome_key_at(world, x, y, z).unwrap_or("minecraft:plains");
+                mob.variants.rabbit = Some(rabbit_variant_for_biome(key, rng));
+            }
+            mobs.push(mob);
             counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
             spawned += 1;
             if spawned >= cluster {
@@ -1914,6 +1957,29 @@ mod tests {
                 "au sol près du spawn : y={} (surface {h})",
                 m.position.y
             );
+        }
+    }
+
+    /// `Rabbit.getRandomRabbitVariant` : biomes neigeux → blancs, désert →
+    /// doré, sinon brun/salt/noir (50/40/10).
+    #[test]
+    fn variante_lapin_par_biome() {
+        let mut rng = 0x1234u32;
+        for _ in 0..200 {
+            let v = rabbit_variant_for_biome("minecraft:snowy_plains", &mut rng);
+            assert!(matches!(
+                v,
+                RabbitVariant::White | RabbitVariant::WhiteSplotched
+            ));
+            assert_eq!(
+                rabbit_variant_for_biome("minecraft:desert", &mut rng),
+                RabbitVariant::Gold
+            );
+            let plains = rabbit_variant_for_biome("minecraft:plains", &mut rng);
+            assert!(matches!(
+                plains,
+                RabbitVariant::Brown | RabbitVariant::Salt | RabbitVariant::Black
+            ));
         }
     }
 }

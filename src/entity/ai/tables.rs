@@ -227,9 +227,12 @@ const POLAR_BEAR: &[GoalSpec] = &[
     g(7, Goal::RandomLookAround),
 ];
 
-/// Panda.java:257-... Non portables : PandaAvoidGoal<Monster> 6
-/// (inter-entités), PandaSitGoal 7, PandaLieOnBackGoal 8, PandaSneezeGoal 8,
-/// PandaRollGoal 12 — `MeleeAttack` (PandaAttackGoal) n'agit qu'agressé.
+/// Panda.java:257-275. Les gènes (Main/HiddenGene), attributs (faible 10 PV,
+/// paresseux 0,07) et la texture par variante sont portés dans `entity::mob` ;
+/// restent non portés : PandaAvoidGoal<Monster> 6 (inter-entités) conditionné
+/// à `isWorried`, PandaSitGoal 7, PandaLieOnBackGoal 8, PandaSneezeGoal 8,
+/// PandaRollGoal 12, les compteurs `unhappy`/`sneeze`/`eat` et l'interaction
+/// bambou/gâteau — `MeleeAttack` (PandaAttackGoal) n'agit qu'agressé.
 const PANDA: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(2, Goal::Panic),

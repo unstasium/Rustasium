@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Élevage — gènes de panda, chèvre hurlante et lapin par biome
+- **Panda** : `PandaGene` complet (7 gènes Vanilla `NORMAL`..`AGGRESSIVE`,
+  `id`/`name`/`by_id`/`by_name`, `get_random` pondéré `nextInt(16)`,
+  `variant_from_genes` avec récessifs Brown/Weak), `MainGene`/`HiddenGene`
+  tirés au spawn (`finalizeSpawn`), hérités à la reproduction
+  (`setGeneFromParents` : tirages parents + mutations 1/32), persistés en
+  sauvegarde native et import/export Java (`MainGene`/`HiddenGene`), attributs
+  (`Weak` → 10 PV, `Lazy` → vitesse 0,07) et texture de variante
+  (`PandaRenderer.TEXTURES`, `EntityVariant::Panda`).
+- **Chèvre hurlante** : héritage `Goat.getBreedOffspring` (`initMemories`
+  cooldowns long jump/ram, parent choisi puis 2 %), persistance native
+  (`goat_screaming`) et NBT import/export `IsScreamingGoat`.
+- **Lapin** : `rabbit_variant_for_biome` (`Rabbit.getRandomRabbitVariant`,
+  `nextInt(100)`, tags `spawns_white_rabbits`/`spawns_gold_rabbits`) appliqué
+  au spawn naturel par biome.
+- **Écarts restants documentés** : IA/comportement du panda (objectifs
+  sit/lie/sneeze/roll/avoid, bambou/gâteau, compteurs d'humeur et animations),
+  force/stockage du lama, tirage 1/20 de variante de lapin à la reproduction
+  (repli parent A, pas de biome dans `resolve_breeding`).
+
 ### Animaux apprivoisés — `SitWhenOrderedToGoal`, `FollowOwnerGoal` et `BegGoal`
 - **Nouveaux buts Vanilla** : `SitWhenOrderedToGoal` (loup/chat/perroquet,
   drapeaux `MOVE|JUMP`, refus dans l'eau/en l'air ou propriétaire proche et
