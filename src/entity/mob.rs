@@ -114,8 +114,8 @@
 // + `speedModifier` + ligne de vol libre, `pathfinding.rs`) ; friction de bloc
 // constante 0.6 (pas de friction par bloc) ; branche eau/lave de
 // `apply_flying_control_physics` simplifiée ; `FloatGoal` garde la poussée
-// 0.04 sans tirage 0.8 ; `Ghast`/`Phantom` `checkFallDamage` vide (le moteur
-// n'inflige pas de dégâts de chute aux mobs) ; `Bat` ne consulte pas
+// 0.04 sans tirage 0.8 ; `Ghast`/`Phantom` `checkFallDamage` vide (les autres
+// mobs encaissent les dégâts de chute, cf. `Mob::cause_fall_damage`) ; `Bat` ne consulte pas
 // `isSilent` et émet `entity.bat.takeoff` au lieu de `levelEvent(1025)` ;
 // `Wither` poursuit le joueur du contexte (proxy de `getAlternativeTarget(0)`),
 // les crânes restent dans `entity::boss`/`app::mobs` ; `Vex` `noPhysics`
@@ -338,6 +338,11 @@ const DEFAULT_BLOCK_FRICTION: f32 = 0.6;
 const MOVE_CONTROL_MIN_SPEED_SQR: f32 = 2.5000003e-7;
 /// Gravité `LivingEntity.travel` (d0 = 0.08, LivingEntity.java:1977).
 const LIVING_GRAVITY: f32 = 0.08;
+/// `LivingEntity.travel` : gravité réduite sous Slow Falling (`0.01F`).
+const SLOW_FALLING_GRAVITY: f32 = 0.01;
+/// `LivingEntity.travel` : vitesse verticale cible par niveau de Lévitation
+/// (`0.05 × (amplificateur + 1)`).
+const LEVITATION_VELOCITY: f32 = 0.05;
 /// Portée horizontale d'errance (`RandomStrollGoal` : ±10 blocs,
 /// `RandomStrollGoal.java:481`).
 const WANDER_RANGE: f32 = 10.0;
@@ -1212,6 +1217,9 @@ pub enum DamageKind {
     Water,
     /// Éclair (`DamageTypes.LIGHTNING_BOLT`, tag `minecraft:is_lightning`).
     Lightning,
+    /// Chute (`DamageTypes.FALL` / `STALAGMITE`) : `BYPASSES_ARMOR`, EPF
+    /// `Feather Falling` + `Protection` (`DamageTypeTags.IS_FALL`).
+    Fall,
     Generic,
 }
 
@@ -4166,6 +4174,10 @@ pub struct Mob {
     /// Une flèche Flamme embrase la cible de 5 s = 100 ticks ; 1 dégât
     /// `on_fire` tous les 20 ticks (`Entity.baseTick`).
     pub fire_ticks: i32,
+    /// `Entity.fallDistance` (blocs tombés depuis le dernier contact) :
+    /// accumulé par [`Mob::move_and_collide`] (`checkFallDamage`), remis à
+    /// zéro à l'atterrissage, dans l'eau et sous Slow Falling/Lévitation.
+    pub fall_distance: f32,
     pub on_ground: bool,
     /// `Entity.horizontalCollision` : le dernier `move` a été bloqué
     /// horizontalement (Phantom : demi-tour + `speed = 0.1`, Phantom.java:372-375 ;
@@ -6696,6 +6708,7 @@ impl Mob {
             death_time: 0,
             death_loot_dropped: false,
             fire_ticks: 0,
+            fall_distance: 0.0,
             on_ground: false,
             horizontal_collision: false,
             no_gravity: false,
@@ -8497,6 +8510,111 @@ impl Mob {
         }
     }
 
+    /// `EntityTypeTags.FALL_DAMAGE_IMMUNE` (1.20.1, `EntityTypeTagsProvider` :
+    /// iron_golem, snow_golem, shulker, allay, bat, bee, blaze, cat, chicken,
+    /// ghast, phantom, magma_cube, ocelot, parrot, wither).
+    pub fn fall_damage_immune(&self) -> bool {
+        matches!(
+            self.kind,
+            MobKind::IronGolem
+                | MobKind::SnowGolem
+                | MobKind::Shulker
+                | MobKind::Allay
+                | MobKind::Bat
+                | MobKind::Bee
+                | MobKind::Blaze
+                | MobKind::Cat
+                | MobKind::Chicken
+                | MobKind::Ghast
+                | MobKind::Phantom
+                | MobKind::MagmaCube
+                | MobKind::Ocelot
+                | MobKind::Parrot
+                | MobKind::Wither
+        )
+    }
+
+    /// `LivingEntity.calculateFallDamage(distance, multiplier)` + les
+    /// surcharges Vanilla d'espèce :
+    ///   - défaut : `Mth.ceil((distance − 3 − (amp+1) de Jump Boost) × mult)`
+    ///     (tag `FALL_DAMAGE_IMMUNE` → 0) ;
+    ///   - renard : seuil 5 blocs (`ceil((d − 5) × mult)`, sans Jump Boost) ;
+    ///   - grenouille : défaut − 5 ; chèvre : défaut − 10 ;
+    ///   - `AbstractHorse` (chevaux, ânes, mules, lamas, chameau) :
+    ///     `ceil((d × 0,5 − 3) × mult)`.
+    pub fn calculate_fall_damage(&self, distance: f32, multiplier: f32) -> i32 {
+        if self.fall_damage_immune() {
+            return 0;
+        }
+        if self.kind == MobKind::Fox {
+            return ((distance - 5.0) * multiplier).ceil() as i32;
+        }
+        if self.is_abstract_horse() {
+            return ((distance * 0.5 - 3.0) * multiplier).ceil() as i32;
+        }
+        let jump_boost = self
+            .effects
+            .get("minecraft:jump_boost")
+            .map(|effect| (effect.amplifier.max(0) + 1) as f32)
+            .unwrap_or(0.0);
+        let base = ((distance - 3.0 - jump_boost) * multiplier).ceil() as i32;
+        match self.kind {
+            MobKind::Frog => base - 5,
+            MobKind::Goat => base - 10,
+            _ => base,
+        }
+    }
+
+    /// `LivingEntity.causeFallDamage(distance, multiplier, fall)` avec les
+    /// surcharges Vanilla : creeper (`swell += (int)(distance × 1,5)`, plafonné
+    /// à `maxSwell − 5`), chevaux (`HORSE_LAND` si `distance > 1`), lamas
+    /// (`distance >= 6` requis pour blesser, `playBlockFallSound` sinon),
+    /// son de chute `entity.hostile|generic.{small,big}_fall` (seuil 4) et
+    /// dégâts `DamageKind::Fall` (sans armure, EPF Chute/Protection).
+    ///
+    /// Écarts documentés : `playBlockFallSound` (son du bloc sous les pieds)
+    /// et les dégâts aux passagers d'une monture ne sont pas émis ici (le
+    /// `Mob` ne voit ni le type de son de bloc ni l'état de vie du cavalier
+    /// joueur). `TurtleEggBlock.fallOn` (écrasement 1/3 hors zombie avec
+    /// `mobGriefing`) n'est pas branché faute de règle lue dans `Mob::tick`.
+    pub fn cause_fall_damage(&mut self, distance: f32, multiplier: f32) -> bool {
+        if self.fall_damage_immune() {
+            return false;
+        }
+        let damage = self.calculate_fall_damage(distance, multiplier);
+        if self.kind == MobKind::Creeper {
+            let added = (distance * 1.5) as i32;
+            self.ai.swell = (self.ai.swell + added).min(CREEPER_MAX_SWELL - 5);
+        }
+        if self.is_abstract_horse() && distance > 1.0 {
+            self.pending_sound_events.push(MobSoundEvent {
+                name: "entity.horse.land",
+                volume: 0.4,
+                pitch: 1.0,
+            });
+        }
+        if damage <= 0 {
+            return false;
+        }
+        if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama) && distance < 6.0 {
+            // `Llama.causeFallDamage` : `playBlockFallSound()` puis `true`
+            // sans blesser l'animal sous 6 blocs.
+            return true;
+        }
+        if !self.is_abstract_horse() {
+            let big = damage > 4;
+            let hostile = self.kind.category() == crate::entity::registry::MobCategory::Monster;
+            let sound = match (hostile, big) {
+                (true, true) => "entity.hostile.big_fall",
+                (true, false) => "entity.hostile.small_fall",
+                (false, true) => "entity.generic.big_fall",
+                (false, false) => "entity.generic.small_fall",
+            };
+            self.pending_sounds.push(sound);
+        }
+        self.hurt_kind(damage as f32, DamageKind::Fall)
+    }
+
     /// `LivingEntity.heal(amount)` : soigne en bornant à `getMaxHealth()`.
     pub fn heal(&mut self, amount: f32) {
         if amount > 0.0 {
@@ -8690,7 +8808,9 @@ impl Mob {
         // strider/enderman). Vanilla n'use **pas** la durabilité de l'armure
         // des mobs (`LivingEntity.hurtArmor` est vide, seul `Player` la
         // surcharge) : aucune usure ici.
-        let amount = if kind == DamageKind::Water {
+        // `BYPASSES_ARMOR` : eau (noyade/gel) et chute (`DamageTypes.FALL`,
+        // `STALAGMITE`) ignorent les points d'armure mais gardent les EPF.
+        let amount = if matches!(kind, DamageKind::Water | DamageKind::Fall) {
             amount
         } else {
             let (armor, toughness) = self.armor_defense();
@@ -8780,7 +8900,11 @@ impl Mob {
                 DamageKind::Projectile => {
                     self.ai.enderman_teleport_tries = ENDERMAN_PROJECTILE_TELEPORT_TRIES;
                 }
-                DamageKind::Water | DamageKind::Generic | DamageKind::Lightning | DamageKind::Mob => {
+                DamageKind::Water
+                | DamageKind::Fall
+                | DamageKind::Generic
+                | DamageKind::Lightning
+                | DamageKind::Mob => {
                     if rand_int(&mut self.rng, 10) != 0 {
                         self.ai.enderman_teleport_tries = 1;
                     }
@@ -10403,6 +10527,7 @@ impl Mob {
     pub fn armor_epf(&self, kind: DamageKind) -> i32 {
         let damage_type = match kind {
             DamageKind::Projectile => crate::entity::enchant_effects::DamageType::Projectile,
+            DamageKind::Fall => crate::entity::enchant_effects::DamageType::Fall,
             _ => crate::entity::enchant_effects::DamageType::Generic,
         };
         let mut epf = 0;
@@ -10614,8 +10739,13 @@ impl Mob {
             let input = Vector3::new(0.0, 0.0, self.flying_control.zza * 0.98);
             self.move_relative_input(0.02, input);
             let moved = self.move_and_collide(world);
-            self.velocity.x *= 0.8;
-            self.velocity.z *= 0.8;
+            let water_drag = if self.has_effect("minecraft:dolphins_grace") {
+                0.96
+            } else {
+                0.8
+            };
+            self.velocity.x *= water_drag;
+            self.velocity.z *= water_drag;
             self.velocity.y = (self.velocity.y - WATER_GRAVITY) * 0.8;
             self.update_walk_animation(moved);
         } else {
@@ -10626,8 +10756,16 @@ impl Mob {
             self.move_relative_input(input_scale, input);
             let moved = self.move_and_collide(world);
             let mut vy = self.velocity.y;
-            if !self.no_gravity {
-                vy -= LIVING_GRAVITY;
+            if let Some(effect) = self.effects.get("minecraft:levitation") {
+                let target = LEVITATION_VELOCITY * (effect.amplifier.max(0) + 1) as f32;
+                vy += (target - vy) * 0.2;
+            } else if !self.no_gravity {
+                let gravity = if self.has_effect("minecraft:slow_falling") && vy <= 0.0 {
+                    SLOW_FALLING_GRAVITY
+                } else {
+                    LIVING_GRAVITY
+                };
+                vy -= gravity;
             }
             self.velocity.x *= 0.91;
             self.velocity.z *= 0.91;
@@ -24882,7 +25020,8 @@ impl Mob {
     /// puis déplacement par le balayage moteur.
     ///
     /// Écarts documentés : friction de bloc constante 0.6 (le moteur n'a pas
-    /// de friction par bloc), Lévitation/Vision nocturne non modélisées, branche
+    /// de friction par bloc), Vision nocturne non modélisée (Slow Falling,
+    /// Lévitation et Grâce du dauphin sont appliquées), branche
     /// eau/lave simplifiée (traînée 0.8 / 0.5, gravité immergée 0.005, poussée
     /// `FloatGoal` 0.04).
     fn apply_flying_control_physics(&mut self, world: &World, in_water: bool) {
@@ -24897,8 +25036,13 @@ impl Mob {
             );
             self.move_relative_input(0.02, input);
             let moved = self.move_and_collide(world);
-            self.velocity.x *= 0.8;
-            self.velocity.z *= 0.8;
+            let water_drag = if self.has_effect("minecraft:dolphins_grace") {
+                0.96
+            } else {
+                0.8
+            };
+            self.velocity.x *= water_drag;
+            self.velocity.z *= water_drag;
             self.velocity.y *= 0.8;
             if !self.no_gravity {
                 self.velocity.y -= WATER_GRAVITY;
@@ -24943,8 +25087,16 @@ impl Mob {
             0.91
         };
         let mut d2 = self.velocity.y;
-        if !self.no_gravity {
-            d2 -= LIVING_GRAVITY;
+        if let Some(effect) = self.effects.get("minecraft:levitation") {
+            let target = LEVITATION_VELOCITY * (effect.amplifier.max(0) + 1) as f32;
+            d2 += (target - d2) * 0.2;
+        } else if !self.no_gravity {
+            let gravity = if self.has_effect("minecraft:slow_falling") && d2 <= 0.0 {
+                SLOW_FALLING_GRAVITY
+            } else {
+                LIVING_GRAVITY
+            };
+            d2 -= gravity;
         }
         self.velocity.x *= f3;
         self.velocity.z *= f3;
@@ -24958,8 +25110,8 @@ impl Mob {
     /// `× 0.5`, sinon `moveRelative(0.02 en l'air / 0.1×f1 au sol)`, `move`,
     /// puis `× 0.91` (ou `friction × 0.91` au sol) sur les **trois** axes.
     /// `checkFallDamage` est vide (FlyingMob.java:11-12) : aucune chute
-    /// n'inflige de dégâts (le moteur n'a pas de dégâts de chute pour les
-    /// mobs ; écart documenté).
+    /// n'inflige de dégâts aux FlyingMob (les autres mobs passent par
+    /// `Mob::cause_fall_damage` et `fall_distance`, cf. `move_and_collide`).
     fn apply_flying_mob_travel(&mut self, world: &World, in_water: bool) {
         let input = Vector3::new(
             0.0,
@@ -25044,8 +25196,19 @@ impl Mob {
 
         if in_water {
             self.velocity.y = (self.velocity.y - WATER_GRAVITY) * WATER_DRAG;
+        } else if let Some(effect) = self.effects.get("minecraft:levitation") {
+            // `LivingEntity.travel` : `d2 += (0,05 × (amp+1) − d2) × 0,2`
+            // puis `× 0,98` (sans gravité ni vitesse terminale).
+            let target = LEVITATION_VELOCITY * (effect.amplifier.max(0) + 1) as f32;
+            let d2 = self.velocity.y + (target - self.velocity.y) * 0.2;
+            self.velocity.y = d2 * physics::VERTICAL_DRAG;
         } else {
-            self.velocity.y = (self.velocity.y - physics::GRAVITY) * physics::VERTICAL_DRAG;
+            let gravity = if self.has_effect("minecraft:slow_falling") && self.velocity.y <= 0.0 {
+                SLOW_FALLING_GRAVITY
+            } else {
+                physics::GRAVITY
+            };
+            self.velocity.y = (self.velocity.y - gravity) * physics::VERTICAL_DRAG;
             if self.velocity.y < physics::TERMINAL_VELOCITY {
                 self.velocity.y = physics::TERMINAL_VELOCITY;
             }
@@ -25131,6 +25294,56 @@ impl Mob {
         }
         if delta.y > 0.0 && (total.y - delta.y).abs() > EPSILON {
             self.velocity.y = 0.0;
+        }
+
+        // `Entity.checkFallDamage` (Entity.java:1114-1127) + `LivingEntity`
+        // (`aiStep` remet `fallDistance` à 0 sous Slow Falling/Lévitation,
+        // `updateInWaterState` dans l'eau) puis `Block.fallOn` /
+        // `updateEntityAfterFallOn` (rebond slime/lit).
+        if !self.is_flying_mob() {
+            let in_water_now = self.in_water(world);
+            let no_fall_effects = self.has_effect("minecraft:slow_falling")
+                || self.has_effect("minecraft:levitation");
+            if in_water_now || no_fall_effects {
+                self.fall_distance = 0.0;
+            } else if self.on_ground {
+                if self.fall_distance > 0.0 {
+                    let lx = self.position.x.floor() as i32;
+                    let ly = (self.position.y - 0.2).floor() as i32;
+                    let lz = self.position.z.floor() as i32;
+                    let state = world.get_state_world(lx, ly, lz);
+                    let name = crate::minecraft_data::block_name(
+                        crate::world::block::block_of_state(state),
+                    );
+                    let distance = self.fall_distance;
+                    if crate::world::block::dripstone::is_hurting_stalagmite(state) {
+                        self.cause_fall_damage(distance + 2.0, 2.0);
+                    } else {
+                        let multiplier = match name {
+                            "hay_block" => 0.2,
+                            "honey_block" => {
+                                self.pending_sounds.push("block.honey_block.slide");
+                                0.2
+                            }
+                            "slime_block" => 0.0,
+                            _ if name.ends_with("_bed") => 0.5,
+                            _ => 1.0,
+                        };
+                        self.cause_fall_damage(distance, multiplier);
+                        // `Block.updateEntityAfterFallOn` (SlimeBlock/BedBlock).
+                        if delta.y < 0.0 {
+                            if name == "slime_block" {
+                                self.velocity.y = -delta.y;
+                            } else if name.ends_with("_bed") {
+                                self.velocity.y = -delta.y * 0.66;
+                            }
+                        }
+                    }
+                }
+                self.fall_distance = 0.0;
+            } else if total.y < 0.0 {
+                self.fall_distance -= total.y;
+            }
         }
 
         // Grimpe : collision horizontale → `onClimbable` (araignée), vitesse
@@ -33026,6 +33239,225 @@ mod tests {
             }
             assert_eq!(falling.health, hp, "{kind:?} dégâts de chute");
         }
+    }
+
+    /// Chute des mobs : `LivingEntity.calculateFallDamage` + surcharges
+    /// d'espèce, immunités `fall_damage_immune`, bloc d'atterrissage
+    /// (`hay_block` ×0,2, `honey_block` ×0,2, `slime_block` ×0 + rebond,
+    /// `*_bed` ×0,5 + rebond) et gonflement du creeper.
+    #[test]
+    fn chute_des_mobs_degats_immunites_et_blocs_d_atterrissage() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = flat_world();
+        // Vache lâchée de 10,5 blocs : `checkFallDamage` ne compte pas le
+        // déplacement du tick d'atterrissage ; distance accumulée ≈ 10 →
+        // ceil((10 − 3) × 1) = 7 → 3 PV (comme Vanilla).
+        let mut cow = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        cow.ai.clear_goals();
+        for _ in 0..80 {
+            cow.tick(&mut world, None);
+            if cow.on_ground {
+                break;
+            }
+        }
+        assert!(cow.on_ground, "la vache atterrit");
+        assert_eq!(cow.health, 3.0, "chute ≈ 10 blocs = 7 dégâts");
+        assert_eq!(cow.fall_distance, 0.0, "fallDistance remis à zéro");
+
+        // Poulet : immunisé (`fall_damage_immune`) → aucun dégât.
+        let mut chicken = spawn_mob(MobKind::Chicken, 12.5, 310.5, 8.5);
+        chicken.ai.clear_goals();
+        for _ in 0..80 {
+            chicken.tick(&mut world, None);
+            if chicken.on_ground {
+                break;
+            }
+        }
+        assert!(chicken.on_ground);
+        assert_eq!(chicken.health, 4.0, "poulet immunisé à la chute");
+
+        // Sur du foin : multiplicateur 0,2 → ceil(7,5 × 0,2) = 2.
+        let hay = crate::minecraft_data::id_by_name("hay_block").unwrap();
+        let mut hay_world = flat_world();
+        for x in 0..32 {
+            for z in 0..32 {
+                hay_world.set_state_world(x, 299, z, crate::world::block::default_state(hay));
+            }
+        }
+        let mut cow_hay = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        cow_hay.ai.clear_goals();
+        for _ in 0..80 {
+            cow_hay.tick(&mut hay_world, None);
+            if cow_hay.on_ground {
+                break;
+            }
+        }
+        assert_eq!(cow_hay.health, 8.0, "foin ×0,2 : 2 dégâts");
+
+        // Bloc de slime : dégâts nuls et rebond vertical (`-vy`).
+        let slime = crate::minecraft_data::id_by_name("slime_block").unwrap();
+        let mut slime_world = flat_world();
+        for x in 0..32 {
+            for z in 0..32 {
+                slime_world.set_state_world(x, 299, z, crate::world::block::default_state(slime));
+            }
+        }
+        let mut cow_slime = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        cow_slime.ai.clear_goals();
+        for _ in 0..80 {
+            cow_slime.tick(&mut slime_world, None);
+            if cow_slime.on_ground {
+                break;
+            }
+        }
+        assert_eq!(cow_slime.health, 10.0, "slime : aucun dégât");
+        assert!(cow_slime.velocity.y > 0.0, "slime : rebond vers le haut");
+
+        // Lit : ×0,5 → ceil(7,5 × 0,5) = 4, et rebond ×0,66.
+        let bed = crate::minecraft_data::id_by_name("red_bed").unwrap();
+        let mut bed_world = flat_world();
+        for x in 0..32 {
+            for z in 0..32 {
+                bed_world.set_state_world(x, 299, z, crate::world::block::default_state(bed));
+            }
+        }
+        let mut cow_bed = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        cow_bed.ai.clear_goals();
+        for _ in 0..80 {
+            cow_bed.tick(&mut bed_world, None);
+            if cow_bed.on_ground {
+                break;
+            }
+        }
+        assert_eq!(cow_bed.health, 6.0, "lit ×0,5 : 4 dégâts");
+        assert!(cow_bed.velocity.y > 0.0, "lit : rebond");
+
+        // Jump Boost I retire 1 bloc de chute : 4,5 → ceil(4,5 − 3 − 1) = 1.
+        let mut boosted = spawn_mob(MobKind::Cow, 14.5, 304.5, 8.5);
+        boosted.ai.clear_goals();
+        boosted.add_effect(ActiveEffect {
+            id: "minecraft:jump_boost".into(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        for _ in 0..80 {
+            boosted.tick(&mut world, None);
+            if boosted.on_ground {
+                break;
+            }
+        }
+        assert_eq!(boosted.health, 9.0, "Jump Boost : 1 dégât");
+
+        // Creeper : chute sans dégât mortel → mèche += (int)(distance × 1,5),
+        // plafonnée à maxSwell − 5 = 25.
+        let mut creeper = spawn_mob(MobKind::Creeper, 16.5, 310.5, 16.5);
+        creeper.ai.clear_goals();
+        for _ in 0..80 {
+            creeper.tick(&mut world, None);
+            if creeper.on_ground {
+                break;
+            }
+        }
+        assert_eq!(creeper.health, 13.0, "creeper : 7 dégâts");
+        assert_eq!(creeper.ai.swell, 14, "creeper : (int)(distance × 1,5)");
+
+        // Formules directes par espèce.
+        let fox = spawn_mob(MobKind::Fox, 0.5, 300.0, 0.5);
+        assert_eq!(fox.calculate_fall_damage(10.0, 1.0), 5, "renard : seuil 5");
+        let frog = spawn_mob(MobKind::Frog, 0.5, 300.0, 0.5);
+        assert_eq!(frog.calculate_fall_damage(10.0, 1.0), 2, "grenouille -5");
+        let goat = spawn_mob(MobKind::Goat, 0.5, 300.0, 0.5);
+        assert_eq!(goat.calculate_fall_damage(10.0, 1.0), -3, "chèvre -10 (ignoré si <= 0)");
+        let horse = spawn_mob(MobKind::Horse, 0.5, 300.0, 0.5);
+        assert_eq!(horse.calculate_fall_damage(10.0, 1.0), 2, "cheval ×0,5");
+    }
+
+    /// Slow Falling (gravité 0,01), Lévitation (montée `0,05 × (amp+1)`) et
+    /// Grâce du dauphin (traînée d'eau 0,96) sur les mobs, ainsi que la remise
+    /// à zéro de `fallDistance` sous ces effets.
+    #[test]
+    fn effets_slow_falling_levitation_et_dolphins_grace_sur_les_mobs() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = flat_world();
+
+        let mut slow = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        slow.ai.clear_goals();
+        slow.add_effect(ActiveEffect {
+            id: "minecraft:slow_falling".into(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        for _ in 0..10 {
+            slow.tick(&mut world, None);
+        }
+        assert_eq!(slow.fall_distance, 0.0, "Slow Falling : aucun fallDistance");
+        assert!(
+            slow.position.y > 309.8,
+            "Slow Falling : chute très lente (y={})",
+            slow.position.y
+        );
+
+        let mut lev = spawn_mob(MobKind::Cow, 12.5, 305.5, 8.5);
+        lev.ai.clear_goals();
+        lev.add_effect(ActiveEffect {
+            id: "minecraft:levitation".into(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        for _ in 0..20 {
+            lev.tick(&mut world, None);
+        }
+        assert!(
+            lev.position.y > 305.5,
+            "Lévitation : montée (y={})",
+            lev.position.y
+        );
+        assert_eq!(lev.fall_distance, 0.0, "Lévitation : fallDistance nul");
+
+        // Grâce du dauphin : traînée horizontale d'eau 0,96 au lieu de 0,8.
+        let mut water_world = flat_world();
+        for x in 0..32 {
+            for z in 0..32 {
+                water_world.set_block_world(x, 300, z, BLOCK_WATER);
+                water_world.set_block_world(x, 301, z, BLOCK_WATER);
+            }
+        }
+        let mut bat = spawn_mob(MobKind::Bat, 4.5, 300.5, 4.5);
+        bat.set_resting(false);
+        bat.velocity = Vector3::new(1.0, 0.0, 0.0);
+        bat.apply_bat_physics(&water_world, true);
+        assert!(
+            (bat.velocity.x - 0.8).abs() < 1e-3,
+            "sans grâce : {}",
+            bat.velocity.x
+        );
+        let mut grace = spawn_mob(MobKind::Bat, 6.5, 300.5, 4.5);
+        grace.set_resting(false);
+        grace.add_effect(ActiveEffect {
+            id: "minecraft:dolphins_grace".into(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        grace.velocity = Vector3::new(1.0, 0.0, 0.0);
+        grace.apply_bat_physics(&water_world, true);
+        assert!(
+            (grace.velocity.x - 0.96).abs() < 1e-3,
+            "avec grâce : {}",
+            grace.velocity.x
+        );
+        let _ = bat;
     }
 
     /// `PhantomMoveControl` (Phantom.java:373-409) : vitesse d'approche

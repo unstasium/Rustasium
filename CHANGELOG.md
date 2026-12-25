@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+### Chute des mobs et effets de statut physiques (Slow Falling, Lévitation, Grâce du dauphin)
+- **Dégâts de chute des mobs** (`entity/mob.rs`) : nouveau `Mob::fall_distance`
+  accumulé par `move_and_collide` (`Entity.checkFallDamage`), remis à zéro à
+  l'atterrissage, dans l'eau et sous Slow Falling/Lévitation. `Mob::calculate_fall_damage`
+  reproduit `LivingEntity.calculateFallDamage` (seuil 3, réduction de `amp+1`
+  par Jump Boost), le tag `fall_damage_immune` (15 espèces : iron/snow golem,
+  shulker, allay, bat, bee, blaze, cat, chicken, ghast, phantom, magma cube,
+  ocelot, parrot, wither) et les surcharges d'espèce : renard (seuil 5), grenouille
+  (−5), chèvre (−10), `AbstractHorse`/chameau (`d × 0,5 − 3`, lama blessé
+  seulement à partir de 6 blocs), plus le gonflement du creeper
+  (`swell += (int)(d × 1,5)`, plafond `maxSwell − 5`) et `entity.horse.land`.
+  `DamageKind::Fall` ignore l'armure (comme `BYPASSES_ARMOR`) mais applique
+  les EPF Chute/Protection, la Résistance et l'absorption.
+- **Blocs d'atterrissage** (`entity/mob.rs`) : `hay_block` ×0,2, `honey_block`
+  ×0,2 + son `block.honey_block.slide`, `slime_block` ×0 + rebond `−vy`,
+  `*_bed` ×0,5 + rebond `−vy × 0,66`, stalagmite (`distance + 2`, ×2) ;
+  sons `entity.hostile|generic.{small,big}_fall` (seuil 4).
+- **Effets physiques sur les mobs** (`entity/mob.rs`) : Slow Falling (gravité
+  0,01 en air), Lévitation (`0,05 × (amp+1)` avec lissage `× 0,2`, `× 0,98`,
+  sans gravité ni vitesse terminale) pour la physique générique, le vol
+  (`apply_flying_control_physics`) et la chauve-souris ; Grâce du dauphin
+  (traînée d'eau horizontale 0,96 au lieu de 0,8) dans la physique de vol et
+  de la chauve-souris.
+- **Persistance** (`saves.rs`, `world/java_entity.rs`) : `SavedMob.fall_distance`
+  (`serde(default)`, omis à 0) et NBT Java `FallDistance` (lecture
+  `apply_variant_nbt`, écriture `mob_entity_nbt`/`new_mob_nbt`).
+- **Tests** : `chute_des_mobs_degats_immunites_et_blocs_d_atterrissage`,
+  `effets_slow_falling_levitation_et_dolphins_grace_sur_les_mobs`,
+  `fall_distance_java_import_export`, `saved_mob_persistance_etendue` étendu ;
+  suites `entity::mob::tests` (209/209), `saves::tests` (54/54),
+  `world::java_entity::tests` (51/51).
+- **Écarts restants** : `TurtleEggBlock.fallOn` (écrasement 1/3 hors zombie
+  selon `mobGriefing`) et `playBlockFallSound` ne sont pas émis depuis
+  `Mob::cause_fall_damage` (le `Mob` ne lit pas `mobGriefing`/le type de son
+  du bloc) ; les dégâts aux passagers d'une monture qui chute ne sont pas
+  propagés au cavalier ; `FlyingMob` (Ghast/Phantom) garde `checkFallDamage`
+  vide comme Vanilla.
+
 ### Combat et environnement : foudre, armure des mobs, eau waterloggée et riposte des animaux
 - **Foudre (`Entity.thunderHit` + surcharges)** (`entity/mob.rs`,
   `app/mobs.rs`) : nouveau `Mob::thunder_hit_with(difficulté, id_éclair)` ;

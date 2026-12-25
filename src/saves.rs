@@ -1928,6 +1928,10 @@ fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -2404,6 +2408,10 @@ pub struct SavedMob {
     pub death_loot_dropped: bool,
     /// `Entity.remainingFireTicks` (`Fire`).
     pub fire_ticks: i32,
+    /// `Entity.fallDistance` (blocs de chute en cours, NBT Java
+    /// `FallDistance`). `serde(default)` : anciens fichiers = 0.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub fall_distance: f32,
     /// `ActiveEffects` complet encodé en NBT hexadécimal
     /// (`ActiveEffects::to_nbt`/`from_nbt` : chaînes `hiddenEffect` et
     /// `FactorCalculationData` incluses).
@@ -3613,6 +3621,7 @@ impl SavedMob {
             death_time: mob.death_time,
             death_loot_dropped: mob.death_loot_dropped,
             fire_ticks: mob.fire_ticks,
+            fall_distance: mob.fall_distance,
             active_effects_nbt: {
                 let tag = mob.effects.to_nbt();
                 let has = tag.as_list().is_some_and(|list| !list.is_empty());
@@ -3755,6 +3764,7 @@ impl SavedMob {
             mob.persistence_required = v;
         }
         mob.fire_ticks = self.fire_ticks;
+        mob.fall_distance = self.fall_distance.max(0.0);
         if let Some(tag) = self
             .active_effects_nbt
             .as_deref()
@@ -6955,6 +6965,7 @@ mod tests {
         mob.death_time = 3;
         mob.death_loot_dropped = true;
         mob.fire_ticks = 40;
+        mob.fall_distance = 6.5;
         mob.leash = Some(LeashHolder::Knot { x: 5, y: 70, z: -2 });
         mob.effects.add(ActiveEffect {
             id: "minecraft:weakness".into(),
@@ -7016,6 +7027,7 @@ mod tests {
         assert_eq!(back.death_time, 3);
         assert!(back.death_loot_dropped);
         assert_eq!(back.fire_ticks, 40);
+        assert_eq!(back.fall_distance, 6.5, "FallDistance persistant");
         assert_eq!(back.leash, Some(LeashHolder::Knot { x: 5, y: 70, z: -2 }));
         let weakness = back.effects.get("minecraft:weakness").expect("effet relu");
         assert_eq!(weakness.amplifier, 1);

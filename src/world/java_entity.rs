@@ -2226,6 +2226,14 @@ fn write_breeding_state_nbt(nbt: &mut Tag, mob: &Mob) {
 /// l'import (`app/mobs.rs`) ; ne touche pas au NBT brut, qui reste la source
 /// de vérité pour les clés inconnues.
 pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
+    // `Entity.readAdditionalSaveData` (`Entity.java:1674`) : `FallDistance`.
+    if let Some(distance) = raw.get("FallDistance").and_then(|t| match t {
+        Tag::Float(v) => Some(*v),
+        Tag::Double(v) => Some(*v as f32),
+        _ => None,
+    }) {
+        mob.fall_distance = distance.max(0.0);
+    }
     // L'équipement est commun à tous les types et doit être lu avant les
     // branches de variante (certaines retournent tôt, ex. villageois).
     apply_equipment_nbt(raw, mob);
@@ -2876,6 +2884,8 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
     );
     nbt.set("Health", Tag::Float(mob.health));
     nbt.set("OnGround", Tag::Byte(mob.on_ground as i8));
+    // `Entity.addAdditionalSaveData` (`Entity.java:1586`).
+    nbt.set("FallDistance", Tag::Float(mob.fall_distance));
     // `Mob.addAdditionalSaveData` (Mob.java:359-362).
     nbt.set("CanPickUpLoot", Tag::Byte(mob.can_pick_up_loot as i8));
     nbt.set("PersistenceRequired", Tag::Byte(mob.persistence_required as i8));
@@ -7832,5 +7842,20 @@ mod tests {
 
         let tadpole = mob_of(MobKind::Tadpole);
         assert!(tadpole.from_bucket, "têtard : fromBucket toujours vrai");
+    }
+
+    /// `Entity.fallDistance` : lu du NBT Java (`FallDistance`), réécrit à
+    /// l'export depuis l'état runtime.
+    #[test]
+    fn fall_distance_java_import_export() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut cow = mob_of(MobKind::Cow);
+        apply_variant_nbt(&compound(&[("FallDistance", Tag::Float(7.25))]), &mut cow);
+        assert_eq!(cow.fall_distance, 7.25);
+        cow.fall_distance = 3.5;
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &cow);
+        assert_eq!(out.get("FallDistance"), Some(&Tag::Float(3.5)));
+        let old = mob_entity_nbt(None, [1, 2, 3, 4], &mob_of(MobKind::Cow));
+        assert_eq!(old.get("FallDistance"), Some(&Tag::Float(0.0)));
     }
 }
