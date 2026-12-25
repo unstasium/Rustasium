@@ -26,12 +26,21 @@
 // Le moteur n'ayant pas de liste de chunks tickés, le tirage agrégé est fait
 // une fois par tick avec la probabilité `chunks_simulés / 100000` (même débit
 // moyen qu'un tirage par chunk) puis un chunk est choisi uniformément dans le
-// carré de simulation. Les entités vivantes proches ne redirigent pas la
-// cible (pas de `findLightningTargetAround` complet) et la redirection vers un
-// paratonnerre POI (`ServerLevel.findLightningRod`) n'est pas portée ; le
-// paratonnerre est en revanche alimenté au premier tick de l'éclair par
-// `world::lightning_strike` (`app::mobs::tick_lightning`), avec le nettoyage du
-// cuivre. Écarts documentés.
+// carré de simulation.
+//
+// `findLightningTargetAround` + `findLightningRod` : la cible est la colonne
+// `MOTION_BLOCKING` (blocs réellement chargés, repli heightmap worldgen) ; le
+// paratonnerre POI le plus proche à ≤ 128 blocs dont le `y` est la surface
+// `WORLD_SURFACE - 1` (bloc le plus haut non-air de sa colonne) est frappé à
+// `rod.above(1)`. Les POI `LIGHTNING_ROD` sont tenus à jour par
+// `World::set_state_world_no_update`. Le paratonnerre est ensuite alimenté au
+// premier tick de l'éclair par `world::lightning_strike`
+// (`app::mobs::tick_lightning`), avec le nettoyage du cuivre.
+//
+// Écarts documentés : la sélection d'une entité vivante à ciel ouvert dans
+// `findLightningTargetAround` (AABB ±3 autour de la colonne) n'est pas portée
+// (la cible reste la colonne/le paratonnerre) ; le test de visibilité du ciel
+// de `isRainingAt` est approché par la hauteur de surface.
 
 use cgmath::Vector3;
 
@@ -241,11 +250,117 @@ pub fn storm_allows_lightning(raining: bool, thundering: bool) -> bool {
     raining && thundering
 }
 
+/// Hauteur `Heightmap.Types.MOTION_BLOCKING` d'une colonne (premier `y`
+/// libre au-dessus du bloc le plus haut solide/fluide). Les chunks chargés
+/// font foi ; un chunk absent retombe sur la heightmap du générateur.
+fn motion_blocking_height(world: &World, x: i32, z: i32) -> i32 {
+    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+    let cx = x.div_euclid(CHUNK_SIZE_X as i32);
+    let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
+    let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+    let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+    if let Some(chunk_arc) = world.get_chunk(cx, cz) {
+        if let Ok(chunk) = chunk_arc.lock() {
+            for y in (0..CHUNK_SIZE_Y).rev() {
+                let state = chunk.get_state(lx, y, lz);
+                let block = crate::world::block::block_of_state(state);
+                if crate::world::gen::chunk_gen::is_motion_blocking_state(state)
+                    || crate::world::gen::blocks::is_fluid_block(block)
+                {
+                    return y as i32 + 1;
+                }
+            }
+            return 0;
+        }
+    }
+    world.get_height(x as f32 + 0.5, z as f32 + 0.5)
+}
+
+/// `Heightmap.Types.WORLD_SURFACE` - 1 : `y` du bloc non-air le plus haut de
+/// la colonne (`-1` si la colonne est vide).
+fn world_surface_top(world: &World, x: i32, z: i32) -> i32 {
+    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+    let cx = x.div_euclid(CHUNK_SIZE_X as i32);
+    let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
+    let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+    let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+    if let Some(chunk_arc) = world.get_chunk(cx, cz) {
+        if let Ok(chunk) = chunk_arc.lock() {
+            for y in (0..CHUNK_SIZE_Y).rev() {
+                let state = chunk.get_state(lx, y, lz);
+                if !crate::world::block::is_air_state(state) {
+                    return y as i32;
+                }
+            }
+            return -1;
+        }
+    }
+    motion_blocking_height(world, x, z) - 1
+}
+
+/// `ServerLevel.findLightningRod(pos)` : POI `LIGHTNING_ROD` le plus proche
+/// dans 128 blocs dont le `y` est la surface `WORLD_SURFACE - 1` de sa
+/// colonne (un paratonnerre recouvert n'attire pas la foudre). Renvoie
+/// `rod.above(1)`.
+pub fn find_lightning_rod(world: &World, pos: (i32, i32, i32)) -> Option<(i32, i32, i32)> {
+    const SEARCH_RADIUS: f64 = 128.0;
+    let max_sq = (SEARCH_RADIUS * SEARCH_RADIUS) as i64;
+    let mut best: Option<((i32, i32, i32), i64)> = None;
+    for record in world.pois().iter() {
+        if record.kind != crate::world::poi::PoiType::LightningRod {
+            continue;
+        }
+        let (rx, ry, rz) = (record.pos.x, record.pos.y, record.pos.z);
+        let dx = (rx as i64) - (pos.0 as i64);
+        let dy = (ry as i64) - (pos.1 as i64);
+        let dz = (rz as i64) - (pos.2 as i64);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if dist_sq > max_sq {
+            continue;
+        }
+        let state = world.get_state_world(rx, ry, rz);
+        let block = crate::world::block::block_of_state(state);
+        if crate::minecraft_data::block_name(block) != "lightning_rod" {
+            continue;
+        }
+        if ry != world_surface_top(world, rx, rz) {
+            continue;
+        }
+        match best {
+            None => best = Some(((rx, ry, rz), dist_sq)),
+            Some((bpos, bdist)) => {
+                if dist_sq < bdist || (dist_sq == bdist && (rx, ry, rz) < bpos) {
+                    best = Some(((rx, ry, rz), dist_sq));
+                }
+            }
+        }
+    }
+    best.map(|((x, y, z), _)| (x, y + 1, z))
+}
+
+/// `ServerLevel.findLightningTargetAround(pos)` (partie colonne + paratonnerre) :
+/// calcule la hauteur `MOTION_BLOCKING` de la colonne `(pos.0, pos.2)`, puis
+/// redirige vers le paratonnerre POI le plus proche s'il existe, sinon renvoie
+/// la colonne elle-même (sélection d'entité vivante non portée).
+pub fn find_lightning_target_around(world: &World, pos: (i32, i32, i32)) -> (i32, i32, i32) {
+    let blockpos = (
+        pos.0,
+        motion_blocking_height(world, pos.0, pos.2),
+        pos.2,
+    );
+    if let Some(rod) = find_lightning_rod(world, blockpos) {
+        return rod;
+    }
+    blockpos
+}
+
 /// Tente l'apparition d'un éclair (`ServerLevel.tickChunk`, branche thunder).
 ///
 /// `weather` est la météo du moteur (0 clair, 1 pluie, 2 orage). Retourne
-/// `None` hors orage (aucun tirage), sinon un éclair positionné sur la
-/// heightmap `MOTION_BLOCKING` de la colonne tirée.
+/// `None` hors orage (aucun tirage), sinon un éclair positionné sur la cible
+/// de `findLightningTargetAround` (colonne `MOTION_BLOCKING` ou paratonnerre
+/// POI redirigé). `isRainingAt` exige une précipitation `RAIN` du biome et une
+/// position au-dessus de la heightmap de surface.
 pub fn try_spawn(
     world: &World,
     player: Vector3<f32>,
@@ -276,21 +391,21 @@ pub fn try_spawn(
     let x = (chunk_x << 4) + crate::entity::rand_int(rng, 16) as i32;
     let z = (chunk_z << 4) + crate::entity::rand_int(rng, 16) as i32;
 
-    // `findLightningTargetAround` : heightmap `MOTION_BLOCKING` (le générateur
-    // est la source de vérité du moteur pour les colonnes non chargées).
-    let y = world.get_height(x as f32 + 0.5, z as f32 + 0.5);
-    if y >= 383 {
+    // `findLightningTargetAround` : heightmap `MOTION_BLOCKING` réelle des
+    // chunks chargés (repli générateur) + redirection paratonnerre POI.
+    let (tx, y, tz) = find_lightning_target_around(world, (x, 0, z));
+    if !(0..=383).contains(&y) {
         return None;
     }
 
-    // `isRainingAt` : ciel visible (y au-dessus de la heightmap) + biome dont
-    // la précipitation est `RAIN` (pas de neige).
-    if !is_raining_at(world, x, y, z) {
+    // `isRainingAt` : ciel visible (y au-dessus de la heightmap de surface) +
+    // biome dont la précipitation est `RAIN` (pas de neige).
+    if !is_raining_at(world, tx, y, tz) {
         return None;
     }
 
     Some(LightningBolt::new(
-        Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
+        Vector3::new(tx as f32 + 0.5, y as f32, tz as f32 + 0.5),
         false,
         rng,
     ))
@@ -299,7 +414,7 @@ pub fn try_spawn(
 /// `Level.isRainingAt` (sous-ensemble moteur) : précipitation `RAIN` du biome
 /// et position à ciel ouvert (au-dessus de la heightmap de surface).
 fn is_raining_at(world: &World, x: i32, y: i32, z: i32) -> bool {
-    let surface = world.get_height(x as f32 + 0.5, z as f32 + 0.5);
+    let surface = motion_blocking_height(world, x, z);
     if surface > y {
         return false;
     }
@@ -406,6 +521,53 @@ mod tests {
         assert!(!storm_allows_lightning(true, false));
         assert!(!storm_allows_lightning(false, true));
         assert!(storm_allows_lightning(true, true));
+    }
+
+    fn world_with_chunk() -> (World, i32) {
+        let mut w = World::new();
+        w.get_or_create_chunk(0, 0);
+        let mut top = 383;
+        while top > 0
+            && crate::world::block::is_air_state(w.get_state_world(8, top, 8))
+        {
+            top -= 1;
+        }
+        (w, top)
+    }
+
+    #[test]
+    fn paratonnerre_poi_redirige_la_cible_de_la_foudre() {
+        let (mut world, top) = world_with_chunk();
+        let rod = crate::minecraft_data::id_by_name("lightning_rod").unwrap();
+        let pos = crate::world::gen::feature::Pos::new(8, top, 8);
+        world.set_block_world(8, top, 8, rod);
+        assert!(
+            world
+                .pois()
+                .get(pos)
+                .is_some_and(|r| r.kind == crate::world::poi::PoiType::LightningRod),
+            "POI LIGHTNING_ROD créé à la pose"
+        );
+        assert_eq!(
+            find_lightning_rod(&world, (8, top + 1, 8)),
+            Some((8, top + 1, 8)),
+            "paratonnerre en surface : renvoie rod.above(1)"
+        );
+        assert_eq!(
+            find_lightning_target_around(&world, (8, 0, 8)),
+            (8, top + 1, 8),
+            "la colonne ciblée est redirigée sur le paratonnerre"
+        );
+        // Hors de 128 blocs : ignoré par findLightningRod.
+        assert_eq!(find_lightning_rod(&world, (8, top + 1, 8 + 200)), None);
+        // Recouvert d'un bloc : sa surface n'est plus WORLD_SURFACE - 1.
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        world.set_block_world(8, top + 1, 8, stone);
+        assert_eq!(find_lightning_rod(&world, (8, top + 2, 8)), None);
+        // Retrait du bloc : POI supprimé.
+        let air = crate::world::chunk::BLOCK_AIR;
+        world.set_block_world(8, top, 8, air);
+        assert!(world.pois().get(pos).is_none(), "POI retiré à la casse");
     }
 
     #[test]

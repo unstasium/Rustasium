@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Orage : redirection des éclairs vers les paratonnerres
+- **`ServerLevel.findLightningRod` / `findLightningTargetAround`** portés dans
+  `entity::lightning` : la cible de l'éclair utilise désormais la heightmap
+  `MOTION_BLOCKING` **réelle** des chunks chargés (repli générateur si chunk
+  absent), puis cherche le POI `LIGHTNING_ROD` le plus proche à ≤ 128 blocs
+  dont le `y` est exactement `WORLD_SURFACE - 1` (bloc non-air le plus haut de
+  sa colonne) et frappe `rod.above(1)` ; un paratonnerre recouvert ou hors
+  rayon est ignoré.
+- **POI `LIGHTNING_ROD`** : `World::set_state_world_no_update` crée le POI à
+  la pose d'un `lightning_rod` et le retire quand le bloc change (hook
+  équivalent `ServerLevel.onBlockStateChange`, couvre pose joueur, `/setblock`,
+  structures et import).
+- `isRainingAt` lit la hauteur de surface réelle de la colonne cible.
+- **Tests** : `paratonnerre_poi_redirige_la_cible_de_la_foudre` (POI créé à la
+  pose, redirection `above(1)`, limite 128 blocs, paratonnerre recouvert
+  ignoré, POI retiré à la casse).
+- **Écarts restants** : la sélection d'une entité vivante à ciel ouvert dans
+  `findLightningTargetAround` n'est pas portée (cible = colonne ou
+  paratonnerre) ; le test de visibilité du ciel reste approché par la hauteur
+  de surface.
+
 ### Blocs de commande : ouverture de l'éditeur au clic droit
 - **`CommandBlock.use` câblé** dans `app/gameplay.rs::use_block` : un clic
   droit sur `command_block`, `chain_command_block` ou `repeating_command_block`
@@ -12,7 +33,7 @@
   (`data_for_state`) pour un bloc importé ou édité hors pose, puis relu par
   l'éditeur ; `Done` applique commande, sortie, mode, conditionnel et
   Always Active comme avant.
-- **Test** : `clic_droit_bloc_commande_ouvre_editeur_en_creatif` (survie/l
+- **Test** : `clic_droit_bloc_commande_ouvre_editeur_en_creatif` (survie :
   PASS, créatif ouvre l'éditeur, création de l'état, modification appliquée).
 - **Écart restant** : le paquet de retour `advMode.setCommand.success` n'est
   toujours pas émis côté chat ; `/setblock` et import créent l'état comme

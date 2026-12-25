@@ -2261,6 +2261,27 @@ impl World {
                 } else if old_block == gateway {
                     self.end_gateways.remove(&(x, y, z));
                 }
+                // `LightningRodBlock` : POI `LIGHTNING_ROD` créé/retiré comme
+                // `PoiTypes` (`ServerLevel.onBlockStateChange`) pour que
+                // `findLightningRod` (`entity::lightning`) voie les paratonnerres
+                // posés/cassés par le joueur ou les structures.
+                let old_rod = crate::minecraft_data::block_name(old_block) == "lightning_rod";
+                let new_rod = crate::minecraft_data::block_name(new_block) == "lightning_rod";
+                if new_rod && !old_rod {
+                    let pos = crate::world::gen::feature::Pos::new(x, y, z);
+                    if !self.pois.contains(pos) {
+                        let _ = self.pois.add_default(pos, PoiType::LightningRod);
+                    }
+                } else if old_rod && !new_rod {
+                    let pos = crate::world::gen::feature::Pos::new(x, y, z);
+                    if self
+                        .pois
+                        .get(pos)
+                        .is_some_and(|r| r.kind == PoiType::LightningRod)
+                    {
+                        self.pois.remove(pos);
+                    }
+                }
             }
         }
 
