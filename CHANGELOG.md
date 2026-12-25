@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+### IA : squelettes évitent le soleil, striders rejoignent la lave
+- **Squelette/Stray/Wither Skeleton** (`entity/ai/{mod,tables}.rs`,
+  `entity/mob.rs`, `entity/ai/behaviors.rs`) : `RestrictSunGoal` (priorité 2)
+  et `FleeSunGoal` 1.0 (priorité 3) ajoutés dans l'ordre Vanilla d'
+  `AbstractSkeleton.registerGoals`. `RestrictSun` active
+  `PathNavigation::avoid_sun` le jour sans casque (`GroundPathNavigation.
+  trimPath` : tronque le chemin au premier nœud à ciel ouvert depuis un
+  départ ombragé) ; `FleeSun` cherche un abri (`getHidePos` : 10 essais
+  ±10/±3/±10, ciel non visible et `getWalkTargetValue < 0`) et suit la cible
+  tant que le chemin reste actif. `walk_target_value` implémente
+  `Monster.getWalkTargetValue` (`0,5 − getLightLevelDependentMagicValue`)
+  pour les mobs de catégorie `Monster`.
+- **Strider** : `StriderState::go_to_lava` (`MoveToBlockState`),
+  `StriderGoToLavaGoal` priorité 4 (MoveToBlock 1.0/8/2, lave au bloc cible
+  avec dessus franchissable LAND, recalcul toutes les 20 ticks, arrêt dès
+  `isInLava`) ; `PathNavigation::walk_on_lava` (vrai pour le strider dans
+  `AiState::new`) rend la lave franchissable et support valide dans
+  `pathfinding.rs` (`StriderPathNavigation.hasValidPathType`/
+  `isStableDestination`, `aabb_blocked` ignore les collisions de lave,
+  nœud de surface de lave admissible), sans toucher au chemin des mobs
+  terrestres.
+- **Tests** : `lave_strider_et_evitement_du_soleil`,
+  `squelette_restrict_sun_et_strider_go_to_lava` ; suites `pathfinding`
+  (19/19), `squelette` (13/13), `strider` (12/12), `entity::ai::` (31/31).
+- **Écarts restants** : `FleeSunGoal` ne tient pas compte du `getForcedSun`
+  ni des casques enchantés (aucun enchantement n'y influe en 1.20.1) ;
+  `RestrictSun` ne modélise pas `GoalUtils.hasGroundPathNavigation` plus fin
+  que `!has_flying_move_control` ; le strider utilise toujours
+  `StriderMoveControl` générique et ne pousse pas les entités sur la lave.
+
 ### Piston : butin des blocs détruits, bornes de construction et têtes orphelines
 - **Butin des blocs `DESTROY`** (`redstone/piston.rs`, `redstone/mod.rs`,
   `redstone/integration.rs`, `world/world.rs`, `app/frame.rs`) : nouveau hook

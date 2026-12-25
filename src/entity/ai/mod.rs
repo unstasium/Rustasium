@@ -145,8 +145,9 @@
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
 //     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`,
 //     `FollowMobGoal`), lit, commerce, jardinage,
-//     œufs de tortue, pillage de blocs (enderman), caravane de lamas, marcher
-//     sur la lave (strider), éviter le soleil (squelette), home/restriction ;
+//     œufs de tortue, pillage de blocs (enderman), caravane de lamas,
+//     home/restriction ; `RestrictSunGoal`/`FleeSunGoal` (squelette) et
+//     `StriderGoToLavaGoal`/`StriderPathNavigation` (lave) sont portés ;
 //     les portes sont portées dans `mob.rs` (casse zombie en hard, ouverture
 //     villageois/vindicator/piglin) ;
 //   - **regard** : `LookAtPlayerGoal` cible le joueur seulement (les variantes
@@ -372,6 +373,18 @@ pub enum Goal {
     /// Vanilla `Turtle.TurtleTravelGoal` (`Turtle.java:590-...`) : exploration
     /// aquatique jusqu'à `TravelPos` aléatoire.
     TurtleTravel,
+    /// Vanilla `RestrictSunGoal` (`RestrictSunGoal.java`) : squelette sans
+    /// casque le jour → `GroundPathNavigation.setAvoidSun(true)`.
+    RestrictSun,
+    /// Vanilla `FleeSunGoal` (`FleeSunGoal.java`, vitesse 1.0) : squelette en
+    /// feu à ciel ouvert sans casque → cherche un abri (`getHidePos`, 10
+    /// essais ±10/±3/±10, ciel non visible et `getWalkTargetValue < 0`).
+    FleeSun,
+    /// Vanilla `Strider.StriderGoToLavaGoal` (`Strider.java:454-481`,
+    /// `MoveToBlockGoal` 1.0, portée 8, verticale 2) : hors lave, cherche la
+    /// lave la plus proche surmontée d'un espace franchissable ; recalcul
+    /// toutes les 20 ticks (`tryTicks % 20 == 0`).
+    StriderGoToLava,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -427,6 +440,11 @@ impl GoalMeta for Goal {
                 GoalFlags::MOVE | GoalFlags::JUMP
             }
             Goal::TurtleGoHome | Goal::TurtleTravel => GoalFlags::NONE,
+            // `RestrictSunGoal` ne pose aucun drapeau ; `FleeSunGoal` MOVE ;
+            // `StriderGoToLavaGoal` hérite de `MoveToBlockGoal` (MOVE|JUMP).
+            Goal::RestrictSun => GoalFlags::NONE,
+            Goal::FleeSun => GoalFlags::MOVE,
+            Goal::StriderGoToLava => GoalFlags::MOVE | GoalFlags::JUMP,
         }
     }
 
@@ -454,6 +472,7 @@ impl GoalMeta for Goal {
                 | Goal::CatSitOnBlock
                 | Goal::TurtleLayEgg
                 | Goal::TurtleGoToWater
+                | Goal::StriderGoToLava
         )
     }
 }

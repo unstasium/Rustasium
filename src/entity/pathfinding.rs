@@ -16,10 +16,14 @@
 //     Vanilla) dans l'eau ; heuristique de Manhattan pondérée
 //     `HEURISTIC_WEIGHT` (1.5 : recherche dirigée, chemin plausible non
 //     optimal — documenté) ;
-//   - **lave** : jamais un nœud (`hazard_at`), ni un support : un mob terrestre
-//     ne « marche » pas sur la surface d'une lave pleine (la lave du moteur a
-//     une boîte de collision pleine, mais Vanilla `BlockPathTypes.LAVA` est un
-//     danger) ; le strider reste hors de ce chemin (cf. `tables.rs`) ;
+//   - **lave** : jamais un nœud (`hazard_at`), ni un support pour un mob
+//     terrestre (la lave du moteur a une boîte de collision pleine, Vanilla
+//     `BlockPathTypes.LAVA` est un danger) ; `PathNavigation::walk_on_lava`
+//     (strider, `StriderPathNavigation`) autorise la surface de lave comme
+//     support et comme nœud (`hasValidPathType`/`isStableDestination`) ;
+//   - **soleil** : `PathNavigation::avoid_sun` (`RestrictSunGoal`) tronque le
+//     chemin au premier nœud à ciel ouvert quand le mob part d'un endroit
+//     ombragé (port de `GroundPathNavigation.trimPath`) ;
 //   - **budget borné** : `MAX_EXPLORED_NODES` (200, consigne P5b) nœuds
 //     développés par recherche ; si le premier essai échoue (budget épuisé),
 //     un **second essai élargi** (`MAX_EXPLORED_NODES_RETRY` = 512) couvre les
@@ -178,6 +182,12 @@ pub struct PathNavigation {
     pub stuck_ticks: i32,
     /// Position au tick précédent (détection de blocage).
     pub last_pos: Option<Vector3<f32>>,
+    /// `GroundPathNavigation.avoidSun` (`RestrictSunGoal` / squelette nu) :
+    /// tronque le chemin au premier nœud à ciel ouvert.
+    pub avoid_sun: bool,
+    /// `StriderPathNavigation` : la lave est un support valide (`isStableDestination`
+    /// vrai pour la lave).
+    pub walk_on_lava: bool,
 }
 
 impl PathNavigation {
@@ -206,10 +216,29 @@ impl PathNavigation {
         let stuck = self.stuck_ticks >= STUCK_LIMIT_TICKS;
         let needs_recalc = self.path.is_none() || stuck || goal_moved;
         if needs_recalc && self.recalc_cooldown <= 0 {
-            self.path = find_path(world, width, height, Node::from_pos(pos), goal);
+            self.path = find_path_for(
+                world,
+                width,
+                height,
+                Node::from_pos(pos),
+                goal,
+                self.walk_on_lava,
+            );
             self.last_goal = Some(goal);
             self.stuck_ticks = 0;
             self.recalc_cooldown = RECALC_COOLDOWN_TICKS;
+        }
+        if self.avoid_sun {
+            let current = Node::from_pos(pos);
+            if !crate::entity::spawn::sky_visible_at(world, current.x, current.y, current.z) {
+                if let Some(path) = self.path.as_mut() {
+                    if let Some(i) = path.nodes.iter().position(|n| {
+                        crate::entity::spawn::sky_visible_at(world, n.x, n.y, n.z)
+                    }) {
+                        path.nodes.truncate(i);
+                    }
+                }
+            }
         }
         matches!(&self.path, Some(p) if !p.is_done())
     }
@@ -405,6 +434,12 @@ pub fn aabb_collides(world: &World, aabb: &Aabb) -> bool {
 
 /// L'AABB (dimensions du mob) touche-t-elle une boîte de collision de bloc ?
 fn aabb_blocked(world: &World, aabb: &Aabb) -> bool {
+    aabb_blocked_with(world, aabb, false)
+}
+
+/// Variante `aabb_blocked` : `lava_ok` ignore les boîtes de collision de la
+/// lave (`StriderPathNavigation.hasValidPathType` accepte `LAVA`).
+fn aabb_blocked_with(world: &World, aabb: &Aabb, lava_ok: bool) -> bool {
     let min_x = (aabb.min.x - EPSILON).floor() as i32;
     let max_x = (aabb.max.x + EPSILON).floor() as i32;
     let min_y = (aabb.min.y - EPSILON).floor() as i32;
@@ -415,6 +450,11 @@ fn aabb_blocked(world: &World, aabb: &Aabb) -> bool {
         for y in min_y..=max_y {
             for z in min_z..=max_z {
                 let state = world.get_state_world(x, y, z);
+                if lava_ok
+                    && crate::world::block::block_of_state(state) == BLOCK_LAVA
+                {
+                    continue;
+                }
                 // Vanilla `WalkNodeEvaluator.getBlockPathType` : une porte
                 // fermée est `BLOCKED` (elle bloque le nœud quelle que soit
                 // l'épaisseur de sa forme), une porte ouverte est franchissable.
@@ -448,18 +488,34 @@ fn aabb_blocked(world: &World, aabb: &Aabb) -> bool {
 }
 
 /// L'AABB du mob (pieds en `(x+0.5, y, z+0.5)`) est-elle libre ?
-fn node_valid(world: &World, width: f32, height: f32, x: i32, y: i32, z: i32) -> bool {
+fn node_valid(
+    world: &World,
+    width: f32,
+    height: f32,
+    x: i32,
+    y: i32,
+    z: i32,
+    lava_ok: bool,
+) -> bool {
     let aabb = Aabb::new(
         Point3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5),
         width,
         height,
     );
-    !aabb_blocked(world, &aabb)
+    !aabb_blocked_with(world, &aabb, lava_ok)
 }
 
 /// Le bloc sous le nœud est-il porteur (boîte de collision non vide, hors
-/// lave) ?
-fn has_support(world: &World, x: i32, y: i32, z: i32) -> bool {
+/// lave) ? Pour un strider (`lava_ok`), la surface de lave du bloc du nœud
+/// (lave aux pieds, tête hors lave) est un support valide
+/// (`StriderPathNavigation.isStableDestination`).
+fn has_support(world: &World, x: i32, y: i32, z: i32, lava_ok: bool) -> bool {
+    if lava_ok
+        && world.get_block_world(x, y, z) == BLOCK_LAVA
+        && world.get_block_world(x, y + 1, z) != BLOCK_LAVA
+    {
+        return true;
+    }
     let below = world.get_state_world(x, y - 1, z);
     crate::world::block::block_of_state(below) != BLOCK_LAVA
         && !block_collision_boxes_for_state(below).is_empty()
@@ -467,9 +523,16 @@ fn has_support(world: &World, x: i32, y: i32, z: i32) -> bool {
 
 /// Un bloc dangereux occupe-t-il les pieds ou la tête du nœud ? La lave du
 /// moteur a une boîte pleine : sans ce garde, le nœud **au-dessus** de la lave
-/// serait valide (support non vide) et un mob terrestre la traverserait.
-fn hazard_at(world: &World, x: i32, y: i32, z: i32) -> bool {
-    world.get_block_world(x, y, z) == BLOCK_LAVA || world.get_block_world(x, y + 1, z) == BLOCK_LAVA
+/// serait valide (support non vide) et un mob terrestre la traverserait. Pour
+/// un strider (`lava_ok`), la lave aux pieds est autorisée, pas au-dessus.
+fn hazard_at(world: &World, x: i32, y: i32, z: i32, lava_ok: bool) -> bool {
+    let feet = world.get_block_world(x, y, z) == BLOCK_LAVA;
+    let head = world.get_block_world(x, y + 1, z) == BLOCK_LAVA;
+    if lava_ok {
+        head
+    } else {
+        feet || head
+    }
 }
 
 /// Le nœud est-il dans l'eau (pieds ou au-dessus) ? (flottaison autorisée)
@@ -480,17 +543,30 @@ fn water_at(world: &World, x: i32, y: i32, z: i32) -> bool {
 
 /// Nœud franchissable **et** reposant sur quelque chose (sol ou eau), hors
 /// lave.
-fn standable(world: &World, width: f32, height: f32, x: i32, y: i32, z: i32) -> bool {
+fn standable_mode(
+    world: &World,
+    width: f32,
+    height: f32,
+    x: i32,
+    y: i32,
+    z: i32,
+    lava_ok: bool,
+) -> bool {
     if y <= 1 || y >= crate::world::chunk::CHUNK_SIZE_Y as i32 - 1 {
         return false;
     }
-    if hazard_at(world, x, y, z) {
+    if hazard_at(world, x, y, z, lava_ok) {
         return false;
     }
-    if !node_valid(world, width, height, x, y, z) {
+    if !node_valid(world, width, height, x, y, z, lava_ok) {
         return false;
     }
-    has_support(world, x, y, z) || water_at(world, x, y, z)
+    has_support(world, x, y, z, lava_ok) || water_at(world, x, y, z)
+}
+
+/// `standable_mode` sans lave (`lava_ok = false`).
+fn standable(world: &World, width: f32, height: f32, x: i32, y: i32, z: i32) -> bool {
+    standable_mode(world, width, height, x, y, z, false)
 }
 
 /// Cherche le nœud le plus proche de `from_y` en `(x, z)` : hauteur libre
@@ -504,9 +580,21 @@ pub fn floor_node(
     z: i32,
     from_y: i32,
 ) -> Option<Node> {
+    floor_node_mode(world, width, height, x, z, from_y, false)
+}
+
+fn floor_node_mode(
+    world: &World,
+    width: f32,
+    height: f32,
+    x: i32,
+    z: i32,
+    from_y: i32,
+    lava_ok: bool,
+) -> Option<Node> {
     for d in 0..=MAX_FALL_DISTANCE {
         for y in [from_y + d, from_y - d] {
-            if standable(world, width, height, x, y, z) {
+            if standable_mode(world, width, height, x, y, z, lava_ok) {
                 return Some(Node::new(x, y, z));
             }
         }
@@ -519,8 +607,30 @@ pub fn floor_node(
 /// second essai élargi à `MAX_EXPLORED_NODES_RETRY` si le budget a été épuisé.
 /// `None` si le but est inatteignable.
 pub fn find_path(world: &World, width: f32, height: f32, start: Node, goal: Node) -> Option<Path> {
-    find_path_budget(world, width, height, start, goal, MAX_EXPLORED_NODES)
-        .or_else(|| find_path_budget(world, width, height, start, goal, MAX_EXPLORED_NODES_RETRY))
+    find_path_for(world, width, height, start, goal, false)
+}
+
+/// Variante `find_path` avec `lava_ok` (strider : la lave est franchissable).
+fn find_path_for(
+    world: &World,
+    width: f32,
+    height: f32,
+    start: Node,
+    goal: Node,
+    lava_ok: bool,
+) -> Option<Path> {
+    find_path_budget_for(world, width, height, start, goal, MAX_EXPLORED_NODES, lava_ok)
+        .or_else(|| {
+            find_path_budget_for(
+                world,
+                width,
+                height,
+                start,
+                goal,
+                MAX_EXPLORED_NODES_RETRY,
+                lava_ok,
+            )
+        })
 }
 
 /// A* borné à `budget` nœuds développés (cœur de `find_path`).
@@ -532,8 +642,20 @@ pub fn find_path_budget(
     goal: Node,
     budget: usize,
 ) -> Option<Path> {
-    let start = floor_node(world, width, height, start.x, start.z, start.y)?;
-    let goal = floor_node(world, width, height, goal.x, goal.z, goal.y)?;
+    find_path_budget_for(world, width, height, start, goal, budget, false)
+}
+
+fn find_path_budget_for(
+    world: &World,
+    width: f32,
+    height: f32,
+    start: Node,
+    goal: Node,
+    budget: usize,
+    lava_ok: bool,
+) -> Option<Path> {
+    let start = floor_node_mode(world, width, height, start.x, start.z, start.y, lava_ok)?;
+    let goal = floor_node_mode(world, width, height, goal.x, goal.z, goal.y, lava_ok)?;
     if start == goal {
         return Some(Path::new(vec![goal]));
     }
@@ -556,7 +678,7 @@ pub fn find_path_budget(
             if nodes.len() > MAX_PATH_NODES {
                 nodes.truncate(MAX_PATH_NODES);
             }
-            smooth(world, width, height, &mut nodes);
+            smooth(world, width, height, &mut nodes, lava_ok);
             return Some(Path::new(nodes));
         }
         explored += 1;
@@ -566,7 +688,8 @@ pub fn find_path_budget(
         let g_node = *g.get(&node).unwrap_or(&f32::INFINITY);
         for (dx, dz) in DIRECTIONS {
             let (nx, nz) = (node.x + dx, node.z + dz);
-            let Some(next) = floor_node(world, width, height, nx, nz, node.y) else {
+            let Some(next) = floor_node_mode(world, width, height, nx, nz, node.y, lava_ok)
+            else {
                 continue;
             };
             let dy = next.y - node.y;
@@ -609,7 +732,7 @@ fn reconstruct(parent: &HashMap<Node, Node>, mut cur: Node, start: Node) -> Vec<
 
 /// Lissage : retire les nœuds intermédiaires si la ligne droite entre deux
 /// nœuds de même hauteur est libre (échantillonnage par nœuds).
-fn smooth(world: &World, width: f32, height: f32, nodes: &mut Vec<Node>) {
+fn smooth(world: &World, width: f32, height: f32, nodes: &mut Vec<Node>, lava_ok: bool) {
     if nodes.len() <= 2 {
         return;
     }
@@ -618,7 +741,9 @@ fn smooth(world: &World, width: f32, height: f32, nodes: &mut Vec<Node>) {
     out.push(nodes[0]);
     while i + 1 < nodes.len() {
         let mut j = nodes.len() - 1;
-        while j > i + 1 && !straight_walkable(world, width, height, nodes[i], nodes[j]) {
+        while j > i + 1
+            && !straight_walkable(world, width, height, nodes[i], nodes[j], lava_ok)
+        {
             j -= 1;
         }
         out.push(nodes[j]);
@@ -628,7 +753,14 @@ fn smooth(world: &World, width: f32, height: f32, nodes: &mut Vec<Node>) {
 }
 
 /// Ligne droite franchissable entre `a` et `b` (même hauteur uniquement).
-fn straight_walkable(world: &World, width: f32, height: f32, a: Node, b: Node) -> bool {
+fn straight_walkable(
+    world: &World,
+    width: f32,
+    height: f32,
+    a: Node,
+    b: Node,
+    lava_ok: bool,
+) -> bool {
     if a.y != b.y {
         return false;
     }
@@ -637,7 +769,7 @@ fn straight_walkable(world: &World, width: f32, height: f32, a: Node, b: Node) -
         let t = s as f32 / steps as f32;
         let x = a.x + ((b.x - a.x) as f32 * t).round() as i32;
         let z = a.z + ((b.z - a.z) as f32 * t).round() as i32;
-        if !standable(world, width, height, x, a.y, z) {
+        if !standable_mode(world, width, height, x, a.y, z, lava_ok) {
             return false;
         }
     }
@@ -1083,4 +1215,57 @@ mod tests {
         nav.stop();
         assert!(nav.is_done());
     }
+    /// `StriderPathNavigation` : la lave est un support valide seulement avec
+    /// `lava_ok` ; `avoid_sun` tronque le chemin au premier nœud à ciel ouvert
+    /// depuis un départ ombragé.
+    #[test]
+    fn lave_strider_et_evitement_du_soleil() {
+        // Couloir (z=3..5) avec une nappe de lave x=6..9 au niveau des pieds.
+        let mut world = flat_world();
+        for x in 0..32 {
+            for y in 300..=302 {
+                world.set_block_world(x, y, 3, BLOCK_STONE);
+                world.set_block_world(x, y, 5, BLOCK_STONE);
+            }
+        }
+        for x in 6..=9 {
+            world.set_block_world(x, 300, 4, BLOCK_LAVA);
+        }
+        let start = Node::new(2, 300, 4);
+        let goal = Node::new(14, 300, 4);
+        assert!(
+            find_path_for(&world, W, H, start, goal, false).is_none(),
+            "un mob terrestre ne traverse pas la lave"
+        );
+        let path = find_path_for(&world, W, H, start, goal, true)
+            .expect("chemin du strider sur la lave");
+        assert!(path.nodes.iter().all(|n| standable_mode(
+            &world, W, H, n.x, n.y, n.z, true
+        )));
+        // Squelette : toit ombragé x<=6, ciel ouvert au-delà.
+        let mut world = flat_world();
+        for x in 0..=6 {
+            for z in 0..32 {
+                world.set_block_world(x, 304, z, BLOCK_STONE);
+            }
+        }
+        let pos = Vector3::new(4.5, 300.0, 4.5);
+        let goal = Node::new(10, 300, 4);
+        let mut nav = PathNavigation::new();
+        assert!(nav.ensure_path(&world, W, H, pos, goal));
+        assert!(
+            nav.path.as_ref().unwrap().nodes.iter().any(|n| n.x >= 9),
+            "sans avoid_sun le chemin atteint le but"
+        );
+        let mut sk = PathNavigation::new();
+        sk.avoid_sun = true;
+        let _ = sk.ensure_path(&world, W, H, pos, goal);
+        let kept = &sk.path.as_ref().unwrap().nodes;
+        assert!(
+            kept.iter().all(|n| n.x < 7) && !kept.iter().any(|n| n.x >= 9),
+            "le chemin s'arrête avant le premier nœud à ciel ouvert : {:?}",
+            kept
+        );
+    }
+
 }

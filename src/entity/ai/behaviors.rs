@@ -387,13 +387,21 @@ fn move_up_to_above_solid(
 
 /// `PathfinderMob.getWalkTargetValue` : 0 par défaut ; `Bee` renvoie 10 pour
 /// l'air et 0 sinon (`Bee.java:146-148`).
-fn walk_target_value(kind: MobKind, world: &World, p: (i32, i32, i32)) -> f32 {
+pub(crate) fn walk_target_value(kind: MobKind, world: &World, p: (i32, i32, i32)) -> f32 {
     if kind == MobKind::Bee {
         if world.get_block_world(p.0, p.1, p.2) == BLOCK_AIR {
             10.0
         } else {
             0.0
         }
+    } else if kind.category() == crate::entity::registry::MobCategory::Monster {
+        // `Monster.getWalkTargetValue` = `-getPathfindingCostFromLightLevels`
+        // = `0,5 − getLightLevelDependentMagicValue` (Overworld, ambientLight
+        // 0). `magic = f / (4 − 3f)` avec `f = max(sky, block) / 15`.
+        let light = world.get_light_world(p.0, p.1, p.2);
+        let raw = ((light >> 4).max(light & 0x0F) as f32) / 15.0;
+        let magic = raw / (4.0 - 3.0 * raw);
+        0.5 - magic
     } else {
         0.0
     }

@@ -2285,6 +2285,8 @@ pub struct StriderState {
     pub steering: ItemSteeringState,
     /// `Strider.isSuffocating()`.
     pub suffocating: bool,
+    /// `StriderGoToLavaGoal` (`MoveToBlockGoal` 1.0/8/2).
+    pub go_to_lava: MoveToBlockState,
 }
 
 // ── Brain Frog (1.20.1) ─────────────────────────────────────────────────────
@@ -2841,6 +2843,8 @@ pub struct AiState {
     /// Position du parent (`FollowParentGoal`) — remplie par
     /// `entity::ai::assign_parents` avant les ticks.
     pub parent_pos: Option<Vector3<f32>>,
+    /// Position d'abri visée par `FleeSunGoal` (`wantedX/Y/Z`).
+    pub flee_sun_pos: Option<Vector3<f32>>,
     /// Ticks restants de l'animation de repas (`EatBlockGoal`).
     pub eat_ticks: i32,
     /// Mèche du creeper (`Creeper.swell`, 0..=30).
@@ -3080,10 +3084,17 @@ impl AiState {
             desired: Vector3::new(0.0, 0.0, 0.0),
             jump: false,
             mate_pos: None,
-            nav: PathNavigation::new(),
+            nav: {
+                let mut nav = PathNavigation::new();
+                // `StriderPathNavigation` : accepte la lave et la considère
+                // comme une destination stable (`isStableDestination`).
+                nav.walk_on_lava = kind == MobKind::Strider;
+                nav
+            },
             panic_ticks: 0,
             anger_ticks: 0,
             parent_pos: None,
+            flee_sun_pos: None,
             eat_ticks: 0,
             swell: 0,
             swell_dir: 0,
@@ -3864,7 +3875,7 @@ pub struct PufferfishState {
 }
 
 /// État commun d'un `MoveToBlockGoal` (`CatLieOnBedGoal`, `CatSitOnBlockGoal`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoveToBlockState {
     /// `nextStartTick` : délai avant la prochaine recherche.
     pub next_start_tick: i32,
@@ -20862,6 +20873,106 @@ impl Mob {
         result
     }
 
+    /// `Strider.StriderGoToLavaGoal.isValidTarget` : lave au bloc cible et
+    /// bloc au-dessus franchissable en LAND (sans collision, ni lave/eau).
+    fn strider_move_to_block_valid(world: &World, bp: [i32; 3]) -> bool {
+        if world.get_block_world(bp[0], bp[1], bp[2]) != BLOCK_LAVA {
+            return false;
+        }
+        let above = world.get_state_world(bp[0], bp[1] + 1, bp[2]);
+        crate::world::block::block_of_state(above) != BLOCK_LAVA
+            && crate::world::block::block_of_state(above) != BLOCK_WATER
+            && crate::physics::collision::block_collision_boxes_for_state(above).is_empty()
+    }
+
+    /// `MoveToBlockGoal.findNearestBlock` pour le strider (portée 8,
+    /// verticalSearchStart 0, verticalSearchRange 2).
+    fn strider_find_move_to_block(&self, world: &World) -> Option<[i32; 3]> {
+        let origin = [
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ];
+        for k in Self::move_to_block_alt_sequence(0, 2) {
+            for l in 0..8 {
+                for dx in Self::move_to_block_alt_sequence(0, l) {
+                    let dz_start = if dx < l && dx > -l { l } else { 0 };
+                    for dz in Self::move_to_block_alt_sequence(dz_start, l) {
+                        let bp = [origin[0] + dx, origin[1] + k - 1, origin[2] + dz];
+                        if Self::strider_move_to_block_valid(world, bp) {
+                            return Some(bp);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn strider_move_to_block_can_use(&mut self, world: &World) -> bool {
+        let Some(mut st) = self.strider else {
+            return false;
+        };
+        if st.go_to_lava.next_start_tick > 0 {
+            st.go_to_lava.next_start_tick -= 1;
+            self.strider = Some(st);
+            return false;
+        }
+        let delay = ai::reduced_tick_delay(
+            200 + crate::entity::rand_int(&mut self.rng, 200) as i32,
+        );
+        st.go_to_lava.next_start_tick = delay;
+        let found = self.strider_find_move_to_block(world);
+        st.go_to_lava.block_pos = found;
+        self.strider = Some(st);
+        found.is_some()
+    }
+
+    fn strider_move_to_block_can_continue(&self, world: &World) -> bool {
+        self.strider
+            .as_ref()
+            .and_then(|st| st.go_to_lava.block_pos)
+            .is_some_and(|bp| Self::strider_move_to_block_valid(world, bp))
+    }
+
+    fn strider_move_to_block_start(&mut self) {
+        let Some(mut st) = self.strider else {
+            return;
+        };
+        st.go_to_lava.try_ticks = 0;
+        let inner = crate::entity::rand_int(&mut self.rng, 1200) as i32;
+        st.go_to_lava.max_stay_ticks =
+            crate::entity::rand_int(&mut self.rng, (inner + 1200) as u32) as i32 + 1200;
+        self.strider = Some(st);
+    }
+
+    fn strider_move_to_block_tick(&mut self, world: &mut World) {
+        let Some(mut st) = self.strider else {
+            return;
+        };
+        st.go_to_lava.reached_target = false;
+        if let Some(bp) = st.go_to_lava.block_pos {
+            // `getMoveToTarget` = `blockPos` : centre du bloc de lave.
+            let target = Vector3::new(
+                bp[0] as f32 + 0.5,
+                bp[1] as f32 + 0.5,
+                bp[2] as f32 + 0.5,
+            );
+            let dist2 = (self.position - target).magnitude2();
+            if dist2 < 1.0 {
+                st.go_to_lava.reached_target = true;
+                st.go_to_lava.try_ticks -= 1;
+            } else {
+                st.go_to_lava.try_ticks += 1;
+                let speed = self.movement_speed();
+                if !self.follow_target(world, target, speed) {
+                    self.steer_directly(target, speed);
+                }
+            }
+        }
+        self.strider = Some(st);
+    }
+
     fn turtle_mbs<'a>(st: &'a TurtleState, goal: Goal) -> &'a MoveToBlockState {
         if goal == Goal::TurtleLayEgg {
             &st.lay_egg
@@ -22359,6 +22470,61 @@ impl Mob {
                     && !self.turtle_has_egg()
                     && in_water
             }
+            Goal::RestrictSun => {
+                // `RestrictSunGoal.canUse` : `level.isDay()`,
+                // `getItemBySlot(HEAD).isEmpty()`, `hasGroundPathNavigation`.
+                crate::world::block::environment::daytime()
+                    && self.equipment.head.is_empty()
+                    && !self.has_flying_move_control()
+            }
+            Goal::FleeSun => {
+                // `FleeSunGoal.canUse` : pas de cible, jour, en feu, ciel
+                // visible au bloc des pieds, pas de casque, puis `getHidePos`.
+                if self.ai.target.is_some()
+                    || !crate::world::block::environment::daytime()
+                    || !self.is_on_fire()
+                    || !self.equipment.head.is_empty()
+                {
+                    return false;
+                }
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                if !crate::entity::spawn::sky_visible_at(world, bx, by, bz) {
+                    return false;
+                }
+                let mut found = None;
+                for _ in 0..10 {
+                    let dx = rand_int(&mut self.rng, 20) as i32 - 10;
+                    let dy = rand_int(&mut self.rng, 6) as i32 - 3;
+                    let dz = rand_int(&mut self.rng, 20) as i32 - 10;
+                    let p = (bx + dx, by + dy, bz + dz);
+                    if !crate::entity::spawn::sky_visible_at(world, p.0, p.1, p.2)
+                        && behaviors::walk_target_value(self.kind, world, p) < 0.0
+                    {
+                        found = Some(Vector3::new(
+                            p.0 as f32 + 0.5,
+                            p.1 as f32,
+                            p.2 as f32 + 0.5,
+                        ));
+                        break;
+                    }
+                }
+                match found {
+                    Some(p) => {
+                        self.ai.flee_sun_pos = Some(p);
+                        true
+                    }
+                    None => {
+                        self.ai.flee_sun_pos = None;
+                        false
+                    }
+                }
+            }
+            Goal::StriderGoToLava => {
+                // `StriderGoToLavaGoal.canUse` : `!isInLava() && super.canUse()`.
+                !self.in_lava(world) && self.strider_move_to_block_can_use(world)
+            }
         }
     }
 
@@ -22612,6 +22778,15 @@ impl Mob {
             }
             Goal::TurtleGoHome => self.turtle_go_home_can_continue(),
             Goal::TurtleTravel => self.turtle_travel_can_continue(),
+            Goal::RestrictSun => {
+                crate::world::block::environment::daytime()
+                    && self.equipment.head.is_empty()
+                    && !self.has_flying_move_control()
+            }
+            Goal::FleeSun => self.ai.flee_sun_pos.is_some(),
+            Goal::StriderGoToLava => {
+                !self.in_lava(world) && self.strider_move_to_block_can_continue(world)
+            }
         }
     }
 
@@ -22787,6 +22962,16 @@ impl Mob {
             Goal::TurtleLayEgg | Goal::TurtleGoToWater => self.turtle_move_to_block_start(goal),
             Goal::TurtleGoHome => self.turtle_go_home_start(),
             Goal::TurtleTravel => self.turtle_travel_start(_world),
+            Goal::RestrictSun => {
+                // `RestrictSunGoal.start` : `setAvoidSun(true)`.
+                self.ai.nav.avoid_sun = true;
+            }
+            Goal::FleeSun => {
+                // `FleeSunGoal.start` : `navigation.moveTo(wantedX/Y/Z, 1.0)`
+                // (le suivi est assuré par `goal_tick`).
+                self.ai.nav.stop();
+            }
+            Goal::StriderGoToLava => self.strider_move_to_block_start(),
             Goal::OcelotAttack => {}
             _ => {}
         }
@@ -22969,6 +23154,17 @@ impl Mob {
                     st.travelling = false;
                     st.nav_goal = None;
                 }
+                self.ai.nav.stop();
+            }
+            Goal::RestrictSun => {
+                // `RestrictSunGoal.stop` : `setAvoidSun(false)`.
+                self.ai.nav.avoid_sun = false;
+            }
+            Goal::FleeSun => {
+                self.ai.flee_sun_pos = None;
+                self.ai.nav.stop();
+            }
+            Goal::StriderGoToLava => {
                 self.ai.nav.stop();
             }
             _ => {}
@@ -23188,6 +23384,24 @@ impl Mob {
             }
             Goal::TurtleTravel => {
                 self.turtle_travel_tick(world);
+                None
+            }
+            Goal::RestrictSun => None,
+            Goal::FleeSun => {
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                let Some(target) = self.ai.flee_sun_pos else {
+                    return None;
+                };
+                let speed = self.movement_speed();
+                if !self.follow_target(world, target, speed) {
+                    // `PathNavigation.isDone()` : cible atteinte ou chemin
+                    // abandonné → fin du but (`canContinueToUse` faux).
+                    self.ai.flee_sun_pos = None;
+                }
+                None
+            }
+            Goal::StriderGoToLava => {
+                self.strider_move_to_block_tick(world);
                 None
             }
             Goal::OcelotAttack => self.ocelot_attack_tick(world, player, view),
@@ -32750,8 +32964,6 @@ mod tests {
         assert!(bonus_ok, "Wither : WaterAvoidingRandomFlyingGoal 5");
     }
 
-}
-
 #[cfg(test)]
 mod brain_v3_tests {
     use super::*;
@@ -34808,5 +35020,95 @@ mod brain_v3_tests {
         });
         assert_eq!(mob.swing_duration(), 8);
     }
+
+    /// Squelette : `RestrictSunGoal` (jour, sans casque → `avoid_sun`) et
+    /// `FleeSunGoal` (inactif sans feu) ; Strider : `StriderPathNavigation`
+    /// accepte la lave et `StriderGoToLavaGoal` (MoveToBlock 1.0/8/2) vise la
+    /// lave proche puis s'y déplace.
+    #[test]
+    fn squelette_restrict_sun_et_strider_go_to_lava() {
+        data();
+        let view = EntityView::default();
+        let world = world_with_floor(BLOCK_STONE_ID);
+        let mut rng = 0x1234_5678u32;
+        let mut sk = Mob::new(MobKind::Skeleton, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        assert!(!sk.ai.nav.avoid_sun);
+        assert!(sk.goal_can_use(
+            &world,
+            Goal::RestrictSun,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        sk.goal_start(&world, Goal::RestrictSun, None, false, &view);
+        assert!(sk.ai.nav.avoid_sun, "RestrictSunGoal active avoidSun");
+        sk.goal_stop(Goal::RestrictSun);
+        assert!(!sk.ai.nav.avoid_sun, "stop remet avoidSun à faux");
+        // Casque : le but ne s'applique plus.
+        let helmet = crate::minecraft_data::item_id_by_name("iron_helmet").unwrap() as u16;
+        sk.equipment.head.stack = ItemStack::new_item(helmet, 1);
+        assert!(!sk.goal_can_use(
+            &world,
+            Goal::RestrictSun,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        // FleeSun : sans feu → inactif.
+        sk.equipment.head.stack = ItemStack::EMPTY;
+        assert!(!sk.goal_can_use(
+            &world,
+            Goal::FleeSun,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+
+        // Strider : une seule source de lave à 4 blocs.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        world.set_block_world(12, 300, 8, BLOCK_LAVA);
+        world.set_block_world(12, 301, 8, BLOCK_AIR);
+        let mut rng = 0x1234_5678u32;
+        let mut strider = Mob::new(MobKind::Strider, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        assert!(strider.ai.nav.walk_on_lava);
+        assert_eq!(
+            strider.strider_find_move_to_block(&world),
+            Some([12, 300, 8])
+        );
+        assert!(strider.goal_can_use(
+            &world,
+            Goal::StriderGoToLava,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        strider.goal_start(&world, Goal::StriderGoToLava, None, false, &view);
+        for _ in 0..3 {
+            strider.goal_tick(
+                &mut world,
+                Goal::StriderGoToLava,
+                None,
+                false,
+                false,
+                DEFAULT_DIFFICULTY,
+                &view,
+            );
+        }
+        assert!(
+            strider.ai.desired.x > 0.0,
+            "le strider se dirige vers la lave : desired={:?}",
+            strider.ai.desired
+        );
+        assert!(strider.ai.nav.path.is_some(), "chemin vers la lave calculé");
+    }
+}
 
 }

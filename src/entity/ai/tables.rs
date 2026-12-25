@@ -193,12 +193,14 @@ const TURTLE: &[GoalSpec] = &[
     g(9, Goal::Wander),
 ];
 
-/// Strider.java:149-164. Non portables : StriderGoToLavaGoal 4 (marcher sur
-/// la lave, physique absente), LookAtPlayerGoal<Strider> 9.
+/// Strider.java:149-164. `StriderGoToLavaGoal` 4 (MoveToBlock 1.0/8/2,
+/// `StriderPathNavigation` accepte la lave) est porté ;
+/// LookAtPlayerGoal<Strider> 9 reste non portable (une seule cible joueur).
 const STRIDER: &[GoalSpec] = &[
     g(1, Goal::Panic),
     g(2, Goal::Breed),
     g(3, Goal::Tempt),
+    g(4, Goal::StriderGoToLava),
     g(5, Goal::FollowParent),
     g(7, Goal::Wander),
     g(8, Goal::LookAtPlayer),
@@ -515,12 +517,14 @@ const PUFFERFISH: &[GoalSpec] = &[
     g(4, Goal::Swim),
 ];
 
-/// AbstractSkeleton.java:68-79 : Skeleton et Stray. Non portables :
-/// RestrictSunGoal 2, FleeSunGoal 3 ; `Avoid` 3 porte `AvoidEntityGoal<Wolf>`
-/// (portée 6). `RangedBowAttackGoal` 4 est porté hors sélecteur
-/// (`Mob::ranged_attack_tick`) : le squelette garde ses distances et tire
-/// (`reassessWeaponGoal` l. 153-176), pas de mêlée.
+/// AbstractSkeleton.java:68-79 : Skeleton et Stray. `RestrictSunGoal` 2 et
+/// `FleeSunGoal` 3 (vitesse 1.0) sont portés ; `Avoid` 3 porte
+/// `AvoidEntityGoal<Wolf>` (portée 6). `RangedBowAttackGoal` 4 est porté hors
+/// sélecteur (`Mob::ranged_attack_tick`) : le squelette garde ses distances et
+/// tire (`reassessWeaponGoal` l. 153-176), pas de mêlée.
 const SKELETON: &[GoalSpec] = &[
+    g(2, Goal::RestrictSun),
+    g(3, Goal::FleeSun),
     g(3, Goal::Avoid),
     g(5, Goal::Wander),
     g(6, Goal::LookAtPlayer),
@@ -531,6 +535,8 @@ const SKELETON: &[GoalSpec] = &[
 /// (`populateDefaultEquipmentSlots`, l. 80) → MeleeAttackGoal 4 porté ;
 /// `Avoid` 3 hérité d'`AbstractSkeleton` (`AvoidEntityGoal<Wolf>`).
 const WITHER_SKELETON: &[GoalSpec] = &[
+    g(2, Goal::RestrictSun),
+    g(3, Goal::FleeSun),
     g(3, Goal::Avoid),
     g(4, Goal::MeleeAttack),
     g(5, Goal::Wander),
