@@ -159,7 +159,45 @@ struct Registry {
     destroyable: Vec<u16>,
 }
 
+#[cfg(not(test))]
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
+
+// En tests, chaque thread possède son propre registre : les tests `redstone`
+// installent un registre factice tandis que les tests d'intégration du monde
+// installent le registre de production, sans course sur un `OnceLock` global.
+#[cfg(test)]
+thread_local! {
+    static REGISTRY: std::cell::RefCell<Option<&'static Registry>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn registry() -> Option<&'static Registry> {
+    #[cfg(not(test))]
+    {
+        registry()
+    }
+    #[cfg(test)]
+    {
+        REGISTRY.with(|reg| *reg.borrow())
+    }
+}
+
+fn install_registry(reg: Registry) -> bool {
+    #[cfg(not(test))]
+    {
+        install_registry(reg)
+    }
+    #[cfg(test)]
+    {
+        // En test, chaque test (ré)installe son registre sur son thread : un
+        // test d'intégration du monde (registre de production) et un test
+        // `redstone` (registre factice) ne partagent jamais le même.
+        REGISTRY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::leak(Box::new(reg)));
+            true
+        })
+    }
+}
 
 fn resolve(id_of: fn(&str) -> Option<u16>, name: &str) -> u16 {
     id_of(name).unwrap_or(NONE)
@@ -569,17 +607,17 @@ pub fn install_block_registry(
         non_pushable: resolve_all(id_of, NON_PUSHABLE_NAMES),
         destroyable: resolve_all(id_of, DESTROYABLE_NAMES),
     };
-    REGISTRY.set(reg).is_ok()
+    install_registry(reg)
 }
 
 /// Vrai si le registre de blocs est installé.
 pub fn installed() -> bool {
-    REGISTRY.get().is_some()
+    registry().is_some()
 }
 
 /// Famille redstone d'un ID de bloc.
 pub fn kind(block: u16) -> Kind {
-    let Some(reg) = REGISTRY.get() else {
+    let Some(reg) = registry() else {
         return Kind::Unknown;
     };
     if block == reg.wire {
@@ -702,7 +740,7 @@ pub fn is_air(block: u16) -> bool {
     if block == 0 {
         return true;
     }
-    match REGISTRY.get() {
+    match registry() {
         Some(reg) => {
             let name = (reg.name_of)(block);
             matches!(name, "air" | "cave_air" | "void_air")
@@ -713,8 +751,8 @@ pub fn is_air(block: u16) -> bool {
 
 /// Vrai si le bloc est détruit par une poussée (`PistonBehavior.DESTROY`).
 pub fn is_destroyable(block: u16) -> bool {
-    REGISTRY
-        .get()
+    registry()
+        
         .is_some_and(|reg| reg.destroyable.contains(&block))
 }
 
@@ -725,32 +763,32 @@ pub fn is_trapdoor(block: u16) -> bool {
 
 /// ID du hopper (la poudre peut reposer dessus : `canRunOnTop`).
 pub fn hopper() -> u16 {
-    REGISTRY.get().map(|reg| reg.hopper).unwrap_or(NONE)
+    registry().map(|reg| reg.hopper).unwrap_or(NONE)
 }
 
 /// ID de la tête de piston (créée lors d'une extension).
 pub fn piston_head() -> u16 {
-    REGISTRY.get().map(|reg| reg.piston_head).unwrap_or(NONE)
+    registry().map(|reg| reg.piston_head).unwrap_or(NONE)
 }
 
 /// ID du bloc temporaire de déplacement (`moving_piston`).
 pub fn moving_piston() -> u16 {
-    REGISTRY.get().map(|reg| reg.moving_piston).unwrap_or(NONE)
+    registry().map(|reg| reg.moving_piston).unwrap_or(NONE)
 }
 
 /// ID du fil de déclenchement.
 pub fn tripwire() -> u16 {
-    REGISTRY.get().map(|reg| reg.tripwire).unwrap_or(NONE)
+    registry().map(|reg| reg.tripwire).unwrap_or(NONE)
 }
 
 /// ID du crochet de fil de déclenchement.
 pub fn tripwire_hook() -> u16 {
-    REGISTRY.get().map(|reg| reg.tripwire_hook).unwrap_or(NONE)
+    registry().map(|reg| reg.tripwire_hook).unwrap_or(NONE)
 }
 
 /// ID du composteur (sortie analogique `level`).
 pub fn composter() -> u16 {
-    REGISTRY.get().map(|reg| reg.composter).unwrap_or(NONE)
+    registry().map(|reg| reg.composter).unwrap_or(NONE)
 }
 
 /// Vrai si le bloc est une porte/trappe en fer (ouverture à la main refusée,
@@ -761,7 +799,7 @@ pub fn is_iron_openable(block: u16) -> bool {
 
 /// Nom technique d'un bloc (`"unknown"` sans registre).
 pub fn name_of(block: u16) -> &'static str {
-    match REGISTRY.get() {
+    match registry() {
         Some(reg) => (reg.name_of)(block),
         None => "unknown",
     }
@@ -778,8 +816,8 @@ pub fn press_ticks(block: u16) -> u8 {
 
 /// Période de re-vérification d'une plaque : 10 ticks (pondérées) / 20.
 pub fn plate_tick_rate(block: u16) -> u8 {
-    let weighted = REGISTRY
-        .get()
+    let weighted = registry()
+        
         .is_some_and(|reg| reg.weighted_plates.contains(&block));
     if weighted {
         10
@@ -814,8 +852,8 @@ pub fn plate_sensitivity_mobs(block: u16) -> bool {
 /// Vrai si le bloc est le capteur sculk calibré
 /// (`CalibratedSculkSensorBlock`, sous-classe de `SculkSensorBlock`).
 pub fn is_calibrated_sculk_sensor(block: u16) -> bool {
-    REGISTRY
-        .get()
+    registry()
+        
         .is_some_and(|reg| reg.calibrated_sculk_sensor != NONE && block == reg.calibrated_sculk_sensor)
 }
 
@@ -841,7 +879,7 @@ pub fn default_is_solid(state: u16, block: u16) -> bool {
     if is_air(block) {
         return false;
     }
-    let Some(reg) = REGISTRY.get() else {
+    let Some(reg) = registry() else {
         return true;
     };
     match kind(block) {
@@ -882,7 +920,7 @@ pub fn default_is_pushable(state: u16, block: u16) -> bool {
         Kind::PistonHead | Kind::MovingPiston => return false,
         _ => {}
     }
-    let Some(reg) = REGISTRY.get() else {
+    let Some(reg) = registry() else {
         return true;
     };
     if reg.non_pushable.contains(&block) {

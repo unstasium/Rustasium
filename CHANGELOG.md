@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+### Fiabilité des tests : registres redstone par thread
+- En configuration `#[cfg(test)]`, le registre de blocs redstone et les
+  accesseurs d'état sont désormais **thread-local** (réinstallables par test) :
+  les tests `redstone::tests` (registre factice) et les tests d'intégration
+  du monde (registre de production) ne se disputent plus le `OnceLock` global
+  lors de la suite complète. Comportement de production inchangé (`OnceLock`
+  global, premier appel gagne).
+
+### Chameau : monte joueur, contrôle, dash et inventaire
+- **Attributs** : `Camel.createAttributes` fixes (32 PV, vitesse 0,09, saut
+  0,42), `horse_tamed=true` (`Camel.isTamed()`), `is_horse_saddleable`,
+  stockage 0 (pas de coffre) et `max_health` sur l'attribut.
+- **Monte** : montable sans selle (`Camel.mobInteract`), contrôle seulement
+  sellé (`AbstractHorse.getControllingPassenger`) ; lacet/pitch caméra
+  (`getRiddenRotation`), entrée gelée et rotation conservée assis/en
+  transition (`refuseToMove`), `tickRidden` se lève à l'entrée avant,
+  vitesse `MOVEMENT_SPEED + 0,1` si sprint et dash prêt (`getRiddenSpeed`),
+  ancre de cavalier `getBodyAnchorAnimationYOffset` (debout/assis/transition
+  40/52 ticks) ; collision verticale montée corrigée (atterrissage sur le
+  dessus d'un bloc sans bloquer le déplacement horizontal).
+- **Dash** : `execute_camel_dash` (`Camel.executeRidersJump`) — impulsion
+  horizontale `22,2222 × échelle × vitesse`, verticale
+  `1,4285 × échelle × (saut + Jump Boost)`, cooldown 55, `dashing`, son
+  `entity.camel.dash` ; `Camel.tick` pendant la monte (horloge de pose,
+  décrément du cooldown, `entity.camel.dash_ready`, relevage instantané dans
+  l'eau).
+- **Interaction/inventaire** : accroupi sur chameau ou équidé apprivoisé
+  ouvre `HorseInventoryMenu` avant l'item (en app), armure refusée sur le
+  chameau (menu et shift-clic), 2 slots + inventaire joueur.
+- **Persistance** : `LastPoseTick` natif (`SavedMob::camel_last_pose_tick`)
+  et Java (`Camel.readAdditionalSaveData`/`addAdditionalSaveData`),
+  `Tame`/`SaddleItem`/`Attributes`/`LastPoseTick` relus et réécrits pour le
+  chameau ; `/ride` et les relations `vehicle`/`passengers` des commandes
+  reconnaissent le chameau.
+- **Écarts restants documentés** : second siège (deux passagers) non
+  représenté par `VehicleRef` ; `CamelMoveControl` 2 blocs de haut et
+  `onLeashDistance` non modélisés ; horloge de pose interne réinitialisée au
+  rechargement plutôt que `level.getGameTime()`.
+
 ### Grenouilles, têtards et frai (`FrogspawnBlock`)
 - **Variante de grenouille** : `spawn::frog_variant_for_biome` /
   `frog_variant_at_world` appliquent `Frog.finalizeSpawn` (tags

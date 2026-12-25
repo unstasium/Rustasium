@@ -21,7 +21,24 @@ struct StateAccess {
     default_state: fn(u16) -> u16,
 }
 
+#[cfg(not(test))]
 static ACCESS: OnceLock<StateAccess> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static ACCESS: std::cell::Cell<Option<StateAccess>> = const { std::cell::Cell::new(None) };
+}
+
+fn access() -> Option<StateAccess> {
+    #[cfg(not(test))]
+    {
+        ACCESS.get().copied()
+    }
+    #[cfg(test)]
+    {
+        ACCESS.with(|slot| slot.get())
+    }
+}
 
 /// Installe les accesseurs d'états (idempotent : seul le premier appel gagne).
 ///
@@ -38,23 +55,32 @@ pub fn install_state_accessors(
     with_over: fn(u16, &[(&str, &str)]) -> Option<u16>,
     default_state: fn(u16) -> u16,
 ) -> bool {
-    ACCESS
-        .set(StateAccess {
-            property,
-            with_over,
-            default_state,
+    let access = StateAccess {
+        property,
+        with_over,
+        default_state,
+    };
+    #[cfg(not(test))]
+    {
+        ACCESS.set(access).is_ok()
+    }
+    #[cfg(test)]
+    {
+        ACCESS.with(|slot| {
+            slot.set(Some(access));
+            true
         })
-        .is_ok()
+    }
 }
 
 /// Vrai si les accesseurs d'états sont installés.
 pub fn available() -> bool {
-    ACCESS.get().is_some()
+    access().is_some()
 }
 
 /// Valeur textuelle d'une propriété (`None` si l'état n'en a pas).
 pub fn prop(state: u16, name: &str) -> Option<&'static str> {
-    (ACCESS.get()?.property)(state, name)
+    (access()?.property)(state, name)
 }
 
 /// Propriété booléenne (`"true"`/`"false"`).
@@ -78,7 +104,7 @@ pub fn prop_dir(state: u16, name: &str) -> Option<Dir> {
 
 /// État dérivé : propriétés fusionnées (les autres sont conservées).
 pub fn with_props(state: u16, props: &[(&str, &str)]) -> Option<u16> {
-    (ACCESS.get()?.with_over)(state, props)
+    (access()?.with_over)(state, props)
 }
 
 /// État dérivé avec une propriété booléenne surchargée.
@@ -99,7 +125,7 @@ pub fn with_str(state: u16, name: &str, value: &str) -> Option<u16> {
 
 /// État par défaut d'un bloc (`0` = air dans les données Prismarine).
 pub fn default_state(block: u16) -> u16 {
-    match ACCESS.get() {
+    match access() {
         Some(access) => (access.default_state)(block),
         None => block,
     }
