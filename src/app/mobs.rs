@@ -7478,9 +7478,12 @@ impl App {
             .fishing
             .sync_rod_enchantments(lure, luck);
 
+        let owner = self.player.as_ref().map(|p| {
+            cgmath::Vector3::new(p.position.x, p.position.y, p.position.z)
+        });
         let mut events = Vec::new();
         if let Ok(world) = self.world.lock() {
-            events = self.worlds.fishing.tick(&world);
+            events = self.worlds.fishing.tick_with_owner(&world, owner);
         }
         // `FishingHook.catchingFish` : `FISHING_BOBBER_SPLASH` au moment où le
         // poisson mord (`Bite` = fin de `timeUntilHooked`). Pitch Vanilla

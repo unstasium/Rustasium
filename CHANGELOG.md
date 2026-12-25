@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+### Pêche : physique du bouchon (`FishingHook`) et ligne réelle
+- **Lancer depuis le joueur** (`world/fishing.rs`, `app/gameplay.rs`) :
+  `FishingState::start_cast_from_player` place le bouchon à
+  `yeux + direction horizontale × 0,3` et lui donne la vitesse Vanilla
+  `(horiz, clamp(-tan(pitch), -5, 5)) × (0,6 / |v| + triangle(0,5,
+  0,0103365))` (un triangle indépendant par composante, trois tirages RNG
+  avant celui de l'attente). Le lancer du joueur utilise ce point d'entrée à
+  la place de l'ancien bouchon fictif posé 8 blocs devant.
+- **Physique du bouchon** (`FishingState::tick_with_owner`,
+  `tick_bobber_physics`, `move_bobber`) : gravité `-0,03` hors eau, traînée
+  `0,92`, collisions balayées par axe (pas ≤ 0,2 bloc) contre les blocs
+  solides avec boîte 0,25 ; au sol ou en collision horizontale la vitesse est
+  annulée, compteur `bobber_life` et remontée automatique à 1200 ticks ;
+  entrée dans l'eau : vitesse × `(0,3, 0,2, 0,3)` et état `BOBBING` ;
+  flottaison sur la surface réelle (`floor(y) + 8/9`, ou `1,0` si de l'eau au
+  dessus), rappel `d0 × rand × 0,2`, traînée horizontale 0,9,
+  `bobber_out_of_water` (0..10). Les compteurs de pêche ne s'avancent que
+  bouchon dans l'eau, comme Vanilla.
+- **Propriétaire** (`app/mobs.rs`) : `tick_fishing` passe la position du
+  joueur ; au-delà de 32 blocs (`distanceToSqr > 1024`) la ligne est remontée
+  automatiquement. `start_cast` reste un bouchon ancré (sauvegardes, tests) ;
+  `FishingState::tick` conserve son comportement.
+- **Tests** : `bouchon_lance_physique_vol_eau_et_proprietaire` (départ,
+  gravité, flottaison à la surface, avancée de la touche, remontée à > 32
+  blocs, vie au sol et 1200 ticks, ancrage historique) ; suites
+  `world::fishing::tests` (14/14), `peche`/`fishing_rod` (10/10),
+  `saves::tests` (54/54).
+- **Écarts restants** : pas de ferrer une entité/objet (`hookedIn`) ; hauteur
+  d'eau constante `8/9`/`1,0` sans niveaux d'écoulement ; pas de particules
+  `FISHING`/`BUBBLE`/`SPLASH` ; la canne changée en main n'est pas vérifiée
+  par le module ; vitesse/état de vol non persistés dans `entities.json`.
+
 ### Moteur : couche LOD de rendu lointain (sélection, maillage grossier, cache LRU)
 - **Sélection de résolution** (`world/lod.rs`, `world/mod.rs`) :
   `LodSettings` (activée par défaut, rayons `near=16`, `mid=48`, `far=96`,

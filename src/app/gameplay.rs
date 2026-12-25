@@ -9538,10 +9538,14 @@ impl App {
 
         let Some(player) = self.player else { return };
         let eye = player.eye_position();
-        let forward = player.camera.forward_vector();
-        let bobber = eye + forward * 8.0;
-        let bobber = cgmath::Vector3::new(bobber.x, bobber.y, bobber.z);
-        if self.worlds.fishing.start_cast(bobber) {
+        let eye = cgmath::Vector3::new(eye.x, eye.y, eye.z);
+        let yaw = player.camera.yaw;
+        let pitch = player.camera.pitch;
+        if self
+            .worlds
+            .fishing
+            .start_cast_from_player(eye, yaw, pitch)
+        {
             // `FishingRodItem.use` : `awardStat(Stats.ITEM_USED.get(this))`
             // au lancer (pas à la remontée).
             self.award_stat_item_used(self.inventory.selected_stack());

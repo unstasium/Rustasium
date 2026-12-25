@@ -1,10 +1,36 @@
 // world/fishing.rs - Pêche (canne, attente, touche, butin) — module pur.
 //
-// Le module ne possède ni la canne du joueur, ni l'entité hameçon : il décrit
-// l'**état** d'une partie de pêche et son avancement à 20 Hz. L'application
-// l'instancie au lancer, appelle [`FishingState::tick`] (ou
+// Le module décrit l'**état** d'une partie de pêche, la physique du bouchon
+// (`FishingHook`) et son avancement à 20 Hz. L'application l'instancie au
+// lancer (`FishingState::start_cast_from_player` pour un lancer joueur avec
+// position/vitesse initiales, `start_cast` pour un bouchon posé/ancré),
+// appelle [`FishingState::tick_with_owner`] (ou [`FishingState::tick`]/
+
 // [`FishingState::tick_with_water`] en test/hors monde) puis
 // [`FishingState::catch`] quand le joueur ferre.
+//
+// ## Physique du bouchon (`FishingHook.tick`, 1.20.1)
+//
+// - lancer : position `yeux + direction horizontale × 0,3`, vitesse
+//   `(-f3, clamp(-tan(pitch), -5, 5), -f2) × (0,6 / |v| + triangle(0,5,
+//   0,0103365))` (un triangle indépendant par composante) ;
+// - vol : gravité `-0,03` hors eau, traînée `0,92` par tick, collisions par
+//   axe avec les blocs solides ; au sol ou en collision horizontale, la
+//   vitesse est annulée et le bouchon est remonté après 1200 ticks ;
+// - entrée dans l'eau : vitesse × `(0,3, 0,2, 0,3)`, état `BOBBING` ; la
+//   surface est `floor(y) + 8/9`, le bouchon est rappelé vers elle
+//   (`d0 × rand × 0,2`), traînée horizontale `0,9`, compteur
+//   `outOfWaterTime` (0..10) qui coupe l'eau libre hors de l'eau ;
+// - propriétaire : ligne remontée si le bouchon s'éloigne de plus de 32 blocs
+//   (`distanceToSqr > 1024`).
+//
+// Écarts restants documentés : pas de ferrer une entité/objet ; collision du
+// bouchon approchée par une boîte `0,25` sur les blocs pleins (pas de formes
+// fines) ; hauteur d'eau constante `8/9` (pas de niveaux d'écoulement) ; pas
+// de particules `FISHING`/`BUBBLE`/`SPLASH` ; la canne changée en main n'est
+// pas vérifiée par ce module (l'app peut remonter via `reel_in`) ; vitesse et
+// état de vol non persistés dans `entities.json` (un bouchon rechargé reste
+// ancré à sa position sauvegardée).
 //
 // ## Règles Vanilla (1.20.1) reprises
 //
@@ -24,7 +50,7 @@
 // Les catalogues publics ([`FISH_CATALOG`], etc.) servent de repli si les
 // données JSON ne sont pas chargées et documentent les contenus attendus.
 
-use cgmath::Vector3;
+use cgmath::{InnerSpace, Vector3};
 
 use crate::inventory::ItemStack;
 use crate::minecraft_data::loot::{self, LootContext, LootDrop};
@@ -50,6 +76,16 @@ pub const MAX_NIBBLE_TICKS: u32 = 40;
 pub const ROD_MAX_DAMAGE: u16 = 64;
 /// Points de durabilité consommés par une prise.
 pub const ROD_DAMAGE_PER_CATCH: u16 = 1;
+/// Gravité du bouchon hors eau (`FishingHook.tick` : `-0.03D`).
+pub const BOBBER_GRAVITY: f32 = 0.03;
+/// Traînée aérienne par tick (`FishingHook.tick` : `scale(0.92D)`).
+pub const BOBBER_DRAG: f32 = 0.92;
+/// Distance maximale propriétaire → bouchon (blocs, `distanceToSqr > 1024`).
+pub const MAX_OWNER_DISTANCE: f32 = 32.0;
+/// Hauteur de surface d'une source d'eau (`WaterFluid.getHeight` = 8/9).
+pub const WATER_SURFACE_HEIGHT: f32 = 8.0 / 9.0;
+/// Durée au sol avant remontée automatique (`FishingHook` : 1200 ticks).
+pub const MAX_GROUND_LIFE: u32 = 1200;
 
 /// Catalogue de poissons (table `gameplay/fishing/fish`).
 pub const FISH_CATALOG: &[&str] = &["cod", "salmon", "tropical_fish", "pufferfish"];
@@ -156,6 +192,16 @@ pub struct FishingState {
     pub wait_lure: u8,
     /// Position du bouchon (monde).
     pub bobber_pos: Vector3<f32>,
+    /// Vitesse courante du bouchon (blocs/tick).
+    pub bobber_velocity: Vector3<f32>,
+    /// Physique active (lancer joueur) ; `false` = bouchon ancré (`start_cast`).
+    pub bobber_physics: bool,
+    /// État `BOBBING` du bouchon (posé sur l'eau).
+    pub bobber_bobbing: bool,
+    /// Compteur `outOfWaterTime` (0..10) pour `calculateOpenWater`.
+    pub bobber_out_of_water: u8,
+    /// Ticks passés au sol (`life`, remontée à 1200).
+    pub bobber_life: u32,
     /// Niveau de Lure (0-3) : réduit l'attente.
     pub lure: u8,
     /// Niveau de Luck of the Sea (0-3) : déplace les poids de butin.
@@ -190,6 +236,11 @@ impl FishingState {
             nibble_ticks: 0,
             wait_lure: 0,
             bobber_pos: Vector3::new(0.0, 0.0, 0.0),
+            bobber_velocity: Vector3::new(0.0, 0.0, 0.0),
+            bobber_physics: false,
+            bobber_bobbing: false,
+            bobber_out_of_water: 0,
+            bobber_life: 0,
             lure: lure.min(3),
             luck: luck.min(3),
             in_open_water: false,
@@ -220,6 +271,68 @@ impl FishingState {
         self.bite_ticks = 0;
         self.nibble_ticks = 0;
         self.in_open_water = false;
+        // `start_cast` reste un bouchon ancré (tests, sauvegarde) : pas de
+        // physique tant que `start_cast_from_player` n'a pas posé la vitesse.
+        self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        self.bobber_physics = false;
+        self.bobber_bobbing = false;
+        self.bobber_out_of_water = 0;
+        self.bobber_life = 0;
+        true
+    }
+
+    /// Lancer depuis un joueur (`new FishingHook(Player, Level, luck, lure)`).
+    ///
+    /// `eye` = position des yeux, `yaw`/`pitch` en degrés (convention caméra
+    /// du moteur : `yaw = 0` vers +X, `pitch > 0` vers le bas). Initialise la
+    /// position à `eye + avant_horizontal × 0,3` et la vitesse Vanilla, puis
+    /// arme l'attente (même ordre de tirages RNG que le constructeur Java).
+    pub fn start_cast_from_player(
+        &mut self,
+        eye: Vector3<f32>,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        if self.cast || self.rod_broken {
+            return false;
+        }
+        let yaw_rad = yaw.to_radians();
+        let flat_x = yaw_rad.cos();
+        let flat_z = yaw_rad.sin();
+        let pitch_rad = pitch.to_radians();
+        // `tan(±90°)` en f32 bascule de signe : borner explicitement à ±5.
+        let y_raw = if pitch >= 90.0 {
+            -5.0
+        } else if pitch <= -90.0 {
+            5.0
+        } else {
+            (-pitch_rad.tan()).clamp(-5.0, 5.0)
+        };
+        let raw = Vector3::new(flat_x, y_raw, flat_z);
+        let len = raw.magnitude().max(1.0e-6);
+        // `random.triangle(0.5D, 0.0103365D)` : trois tirages indépendants.
+        let mut triangle = |rng: &mut u32| {
+            0.5 + 0.0103365
+                * (crate::entity::rand01(rng) - crate::entity::rand01(rng))
+        };
+        let factor_x = 0.6 / len + triangle(&mut self.rng);
+        let factor_y = 0.6 / len + triangle(&mut self.rng);
+        let factor_z = 0.6 / len + triangle(&mut self.rng);
+        let velocity = Vector3::new(
+            raw.x * factor_x,
+            raw.y * factor_y,
+            raw.z * factor_z,
+        );
+        let start = Vector3::new(
+            eye.x + flat_x * 0.3,
+            eye.y,
+            eye.z + flat_z * 0.3,
+        );
+        if !self.start_cast(start) {
+            return false;
+        }
+        self.bobber_velocity = velocity;
+        self.bobber_physics = true;
         true
     }
 
@@ -292,6 +405,33 @@ impl FishingState {
     /// dessous est de l'eau (comme un bouchon qui flotte à la surface). L'eau
     /// libre est calculée sur une zone 5×5 (condition Vanilla du trésor).
     pub fn tick(&mut self, world: &World) -> Vec<FishingEvent> {
+        self.tick_with_owner(world, None)
+    }
+
+    /// Un tick avec lecture du monde et contrôle de distance au propriétaire.
+    ///
+    /// `owner` est la position du joueur (pieds) pour `shouldStopFishing` :
+    /// au-delà de [`MAX_OWNER_DISTANCE`], la ligne est remontée. La physique
+    /// du bouchon n'est active que si le lancer vient de
+    /// [`Self::start_cast_from_player`].
+    pub fn tick_with_owner(
+        &mut self,
+        world: &World,
+        owner: Option<Vector3<f32>>,
+    ) -> Vec<FishingEvent> {
+        if !self.cast {
+            return Vec::new();
+        }
+        if let Some(owner) = owner {
+            let d = owner - self.bobber_pos;
+            if d.magnitude2() > MAX_OWNER_DISTANCE * MAX_OWNER_DISTANCE {
+                self.reset_line();
+                return Vec::new();
+            }
+        }
+        if self.bobber_physics && self.tick_bobber_physics(world) {
+            return Vec::new();
+        }
         if !self.cast {
             return Vec::new();
         }
@@ -302,6 +442,113 @@ impl FishingState {
             self.in_open_water = false;
         }
         self.tick_with_water(in_water)
+    }
+
+    /// Physique d'un tick (`FishingHook.tick`). Renvoie `true` si le bouchon
+    /// vient d'entrer dans l'eau (l'état passe en `BOBBING` et le tick Vanilla
+    /// s'arrête là, sans avancer les compteurs de pêche).
+    fn tick_bobber_physics(&mut self, world: &World) -> bool {
+        let in_water = block_at(world, &self.bobber_pos) == BLOCK_WATER;
+        if !self.bobber_bobbing && in_water {
+            self.bobber_velocity.x *= 0.3;
+            self.bobber_velocity.y *= 0.2;
+            self.bobber_velocity.z *= 0.3;
+            self.bobber_bobbing = true;
+            return true;
+        }
+        if self.bobber_bobbing {
+            let bx = self.bobber_pos.x.floor();
+            let by = self.bobber_pos.y.floor();
+            let bz = self.bobber_pos.z.floor();
+            let fluid_height = if in_water {
+                water_fluid_height(world, bx as i32, by as i32, bz as i32)
+            } else {
+                0.0
+            };
+            let surface = by + fluid_height;
+            let mut d0 = self.bobber_pos.y + self.bobber_velocity.y - surface;
+            if d0.abs() < 0.01 {
+                d0 += d0.signum() * 0.1;
+            }
+            self.bobber_velocity.x *= 0.9;
+            self.bobber_velocity.z *= 0.9;
+            self.bobber_velocity.y -=
+                d0 * crate::entity::rand01(&mut self.rng) * 0.2;
+            if in_water {
+                self.bobber_out_of_water =
+                    self.bobber_out_of_water.saturating_sub(1);
+            } else {
+                self.bobber_out_of_water =
+                    (self.bobber_out_of_water + 1).min(10);
+            }
+        }
+        if !in_water {
+            self.bobber_velocity.y -= BOBBER_GRAVITY;
+        }
+        let (on_ground, horizontal_collision) = self.move_bobber(world);
+        if !self.bobber_bobbing && (on_ground || horizontal_collision) {
+            self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        }
+        self.bobber_velocity *= BOBBER_DRAG;
+        if on_ground {
+            self.bobber_life = self.bobber_life.saturating_add(1);
+            if self.bobber_life >= MAX_GROUND_LIFE {
+                self.reset_line();
+            }
+        } else {
+            self.bobber_life = 0;
+        }
+        false
+    }
+
+    /// Déplacement par axe avec collision sur les blocs solides (boîte 0,25).
+    ///
+    /// Le déplacement est découpé en pas ≤ 0,2 bloc (balayage) pour ne pas
+    /// traverser un bloc à grande vitesse (un lancer peut dépasser 5 blocs/tick).
+    fn move_bobber(&mut self, world: &World) -> (bool, bool) {
+        let mut p = self.bobber_pos;
+        let mut v = self.bobber_velocity;
+        let mut on_ground = false;
+        let mut horizontal = false;
+        let speed = v.magnitude();
+        let steps = ((speed / 0.2).ceil() as usize).max(1);
+        let dx = v.x / steps as f32;
+        let dy = v.y / steps as f32;
+        let dz = v.z / steps as f32;
+        for _ in 0..steps {
+            if v.x != 0.0 {
+                let old_x = p.x;
+                p.x += dx;
+                if bobber_collides(world, p) {
+                    p.x = old_x;
+                    v.x = 0.0;
+                    horizontal = true;
+                }
+            }
+            if v.z != 0.0 {
+                let old_z = p.z;
+                p.z += dz;
+                if bobber_collides(world, p) {
+                    p.z = old_z;
+                    v.z = 0.0;
+                    horizontal = true;
+                }
+            }
+            if v.y != 0.0 {
+                let old_y = p.y;
+                p.y += dy;
+                if bobber_collides(world, p) {
+                    p.y = old_y;
+                    if v.y < 0.0 {
+                        on_ground = true;
+                    }
+                    v.y = 0.0;
+                }
+            }
+        }
+        self.bobber_pos = p;
+        self.bobber_velocity = v;
+        (on_ground, horizontal)
     }
 
     /// Un tick sans monde (tests, serveur sans chunks chargés).
@@ -417,6 +664,11 @@ impl FishingState {
         self.bite_ticks = 0;
         self.nibble_ticks = 0;
         self.in_open_water = false;
+        self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        self.bobber_physics = false;
+        self.bobber_bobbing = false;
+        self.bobber_out_of_water = 0;
+        self.bobber_life = 0;
     }
 }
 
@@ -505,6 +757,42 @@ pub const ROD_SOUND_RETRIEVE_VOLUME: f32 = 1.0;
 /// `0.4F / (random.nextFloat() * 0.4F + 0.8F)` (`FishingRodItem.use`).
 pub fn rod_sound_pitch(rng: &mut u32) -> f32 {
     0.4 / (crate::entity::rand01(rng) * 0.4 + 0.8)
+}
+
+/// Collision ponctuelle du bouchon (boîte 0,25×0,25×0,25 centrée en x/z,
+/// pieds à `pos.y`) contre les blocs solides.
+fn bobber_collides(world: &World, p: Vector3<f32>) -> bool {
+    const H: f32 = 0.125;
+    let x0 = (p.x - H).floor() as i32;
+    let x1 = (p.x + H).floor() as i32;
+    let y0 = p.y.floor() as i32;
+    let y1 = (p.y + 2.0 * H).floor() as i32;
+    let z0 = (p.z - H).floor() as i32;
+    let z1 = (p.z + H).floor() as i32;
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let id = world.get_block_world(x, y, z);
+                if crate::world::chunk::Chunk::is_solid(id) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `FluidState.getHeight` de l'eau : 1,0 si le bloc au-dessus est aussi de
+/// l'eau (colonne pleine), sinon hauteur de surface `8/9` (`FlowingFluid`).
+fn water_fluid_height(world: &World, x: i32, y: i32, z: i32) -> f32 {
+    if block_at(world, &Vector3::new(x as f32, y as f32, z as f32)) != BLOCK_WATER {
+        return 0.0;
+    }
+    if block_at(world, &Vector3::new(x as f32, (y + 1) as f32, z as f32)) == BLOCK_WATER {
+        1.0
+    } else {
+        WATER_SURFACE_HEIGHT
+    }
 }
 
 fn block_at(world: &World, pos: &Vector3<f32>) -> u16 {
@@ -957,5 +1245,89 @@ mod tests {
         }
         assert!(saw_ink, "encre ×10");
         assert!(saw_potion, "fiole d'eau");
+    }
+
+    #[test]
+    fn bouchon_lance_physique_vol_eau_et_proprietaire() {
+        let mut world = empty_world();
+        let mut f = FishingState::new(0, 0, 77);
+        let eye = Vector3::new(0.5, 68.0, 0.5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        assert!(f.bobber_physics);
+        assert!((f.bobber_pos.x - 0.8).abs() < 1e-4, "départ œil + 0,3 avant");
+        let start = f.bobber_pos;
+        let events = f.tick_with_owner(&world, Some(Vector3::new(0.5, 68.0, 0.5)));
+        assert!(events.is_empty());
+        assert!(f.bobber_pos.y < start.y, "la gravité fait tomber le bouchon");
+        assert!(f.bobber_velocity.y < 0.0);
+
+        // Bassin profond : le bouchon entre dans l'eau, flotte et la touche
+        // avance.
+        let mut pool = empty_world();
+        for x in -8..=8 {
+            for z in -8..=8 {
+                for y in 60..=63 {
+                    set_water(&mut pool, x, y, z);
+                }
+            }
+        }
+        let mut f = FishingState::new(0, 0, 77);
+        assert!(f.start_cast_from_player(Vector3::new(0.5, 68.0, 0.5), 0.0, 90.0));
+        let wait_before = f.wait_ticks;
+        for _ in 0..160 {
+            f.tick_with_owner(&pool, Some(Vector3::new(0.5, 68.0, 0.5)));
+        }
+        let expected_y = 63.0 + WATER_SURFACE_HEIGHT;
+        assert!(f.bobber_bobbing, "état BOBBING");
+        assert!(
+            (f.bobber_pos.y - expected_y).abs() < 0.08,
+            "surface de l'eau : y={} attendu {expected_y}",
+            f.bobber_pos.y
+        );
+        assert!(
+            f.wait_ticks < wait_before,
+            "l'attente avance une fois dans l'eau"
+        );
+
+        // Éloignement du propriétaire (> 32 blocs) : la ligne se remonte.
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast(Vector3::new(0.5, 63.5, 0.5)));
+        f.tick_with_owner(&pool, Some(Vector3::new(100.0, 63.5, 0.5)));
+        assert!(!f.cast, "ligne remontée au-delà de 32 blocs");
+
+        // Bouchon posé au sol : la vie au sol avance et remonte à 1200 ticks.
+        let mut ground = empty_world();
+        for x in -4..=4 {
+            for z in -4..=4 {
+                ground.set_block_world(
+                    x,
+                    62,
+                    z,
+                    crate::minecraft_data::id_by_name("stone").unwrap(),
+                );
+            }
+        }
+        let mut f = FishingState::new(0, 0, 3);
+        assert!(f.start_cast_from_player(Vector3::new(0.5, 64.0, 0.5), 0.0, 90.0));
+        for _ in 0..40 {
+            f.tick_with_owner(&ground, Some(Vector3::new(0.5, 64.0, 0.5)));
+        }
+        assert!(f.cast);
+        assert!(f.bobber_life > 0, "compteur au sol");
+        for _ in 0..1260 {
+            if !f.cast {
+                break;
+            }
+            f.tick_with_owner(&ground, Some(Vector3::new(0.5, 64.0, 0.5)));
+        }
+        assert!(!f.cast, "remontée automatique après 1200 ticks au sol");
+
+        // Sans propriétaire ni physique (start_cast), le comportement ancré
+        // historique reste inchangé.
+        let mut anchored = FishingState::new(0, 0, 11);
+        assert!(anchored.start_cast(Vector3::new(0.5, 63.5, 0.5)));
+        let pos = anchored.bobber_pos;
+        anchored.tick(&pool);
+        assert_eq!(anchored.bobber_pos, pos);
     }
 }
