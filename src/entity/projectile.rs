@@ -372,8 +372,9 @@ pub enum ProjectileKind {
     /// 80 ticks puis son de mort et œil relâché 4/5 du temps.
     EyeOfEnder,
     /// `EntityType.EVOKER_FANGS` (`EvokerFangs.java`) : entité statique à
-    /// armement (0..=warmup), impact magique 6 puis retrait ; le rendu
-    /// (`EvokerFangsRenderer`) n'est pas câblé (aucun modèle Rust).
+    /// armement (0..=warmup), impact magique 6 puis retrait ; rendu par
+    /// `render::entity::projectile` (`EvokerFangsRenderer` + `EvokerFangsModel`,
+    /// animation des mâchoires et réduction `f1` en fin de vie).
     EvokerFangs,
     /// `EntityType.FIREBALL` (ghast) : `ThrownItemRenderer` d'échelle 3.0,
     /// icône `fire_charge`, plein bright (`EntityRenderers.java:123-125`).
@@ -3561,6 +3562,11 @@ impl Projectile {
             pitch: self.pitch,
             shake_time: self.shake_time as f32,
             crit: self.crit,
+            // `EvokerFangs.getAnimationProgress` : `clientSideAttackStarted`
+            // n'est vrai qu'après l'événement 4 (`sentSpikeEvent`), et
+            // `lifeTicks` ne décroît qu'à partir de là.
+            fang_started: self.kind == ProjectileKind::EvokerFangs && self.fang_spike_sent,
+            fang_life: self.life,
             // `shouldRender` faux pour une fusée attachée : l'âge négatif est
             // le marqueur interne consommé par `render/entity/projectile`
             // (aucun champ dédié, `ProjectileRenderData` reste compatible).
@@ -3775,6 +3781,11 @@ pub struct ProjectileRenderData {
     pub shake_time: f32,
     /// Flèche critique (particules, AbstractArrow.java:205-209).
     pub crit: bool,
+    /// `EvokerFangs.clientSideAttackStarted` : le croc ne se rend qu'après
+    /// l'événement 4 (fin de l'armement).
+    pub fang_started: bool,
+    /// `EvokerFangs.lifeTicks` (22 au départ, décrémenté après l'armement).
+    pub fang_life: i32,
     /// Ticks écoulés (`Entity.tickCount`) : phase des animations de rendu
     /// (`ShulkerBulletRenderer` : `tickCount + partialTick`). `-1.0` marque
     /// une fusée attachée à une élytre, que Vanilla ne rend pas.

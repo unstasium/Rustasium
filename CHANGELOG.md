@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Crocs d'évocateur : modèle et rendu (`EvokerFangsRenderer`/`EvokerFangsModel`)
+- **Géométrie Vanilla** : base 10×12×10 (`texOffs(0,0)`, pivot `(-5,24,-5)`)
+  et deux mâchoires 4×14×8 (`texOffs(40,0)`, pivots `(1,5,24,-4)` et
+  `(-1,5,24,4)` avec `yRot = π` initial), texture
+  `textures/entity/illager/evoker_fangs.png` (64×32) liée à l'atlas.
+- **Animation** : `getAnimationProgress(partial)` (`clientSideAttackStarted`
+  faux avant l'événement 4 → aucun rendu ; puis `1 − (lifeTicks−2−partial)/20`,
+  borné à 1), `setupAnim` (`f = 1 − min(2·limb,1)³`, `zRot = π ∓ f·0,35π`,
+  `y = 24 − (limb + sin(2,7·limb))·0,6·12`), et transformation renderer
+  `rotY(90 − yaw) · scale(−f1,−f1,f1) · translate(0,−0,626,0) · scale(0,5)`
+  avec `f1 = 2` réduit à `2·(1−f)/0,1` au-delà de `f = 0,9`.
+- **Données de rendu** : `ProjectileRenderData` expose `fang_started`
+  (`clientSideAttackStarted`) et `fang_life` (`lifeTicks`), alimentés par
+  `Projectile::render_data` ; `ProjectileKind::EvokerFangs` n'était jusqu'ici
+  dessiné par aucun renderer (projectile sans icône d'item).
+- Tests ciblés : 3 boîtes (72 sommets / 108 indices), texture demandée, aucun
+  rendu avant l'armement, courbes d'animation et réduction d'échelle.
+
 ### Fiabilité des tests : registres redstone par thread
 - En configuration `#[cfg(test)]`, le registre de blocs redstone et les
   accesseurs d'état sont désormais **thread-local** (réinstallables par test) :

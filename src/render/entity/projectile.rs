@@ -20,6 +20,13 @@
 //   - `FallingBlockRenderer.java` : le modèle du bloc tombant, translaté de
 //     `(-0.5, 0, -0.5)` (l. 33), donc cube 1 × 1 × 1 centré à
 //     `position + (0, 0.5, 0)` ;
+//   - `EvokerFangsRenderer.java` + `EvokerFangsModel.java` : base 10×12×10 et
+//     deux mâchoires 4×14×8 (`illager/evoker_fangs.png` 64×32), animation
+//     `zRot = π ∓ (1 − min(2f,1)³)·0,35π`, descente
+//     `y = 24 − (f + sin(2,7f))·7,2`, transformation
+//     `Ry(90−yaw)·S(−f1,−f1,f1)·T(0,−0,626,0)·S(0,5)` avec
+//     `f1 = 2` (réduit à `2·(1−f)/0,1` pour `f > 0,9`) ; aucun rendu tant que
+//     `getAnimationProgress` vaut 0 ;
 //   - `ExperienceOrbRenderer.java` : billboard `cameraOrientation` + rotation Y
 //     180°, `translate(0, 0.1, 0)`, `scale(0.3)`, quad
 //     `(-0.5,-0.25)..(0.5,0.75)` (0.3 × 0.3, centre à `y + 0.175`), sprite
@@ -74,6 +81,9 @@ pub const WITHER_SKULL_DANGEROUS_TEXTURE: &str =
     "minecraft_textures_entity_wither_wither_invulnerable";
 /// Texture du crachat de lama (`LlamaSpitRenderer`).
 pub const LLAMA_SPIT_TEXTURE: &str = "minecraft_textures_entity_llama_spit";
+/// Texture des crocs d'évocateur (`EvokerFangsRenderer.TEXTURE_LOCATION` :
+/// `textures/entity/illager/evoker_fangs.png`).
+pub const EVOKER_FANGS_TEXTURE: &str = "minecraft_textures_entity_illager_evoker_fangs";
 /// Texture du flotteur de pêche (`FishingHookRenderer`).
 pub const FISHING_HOOK_TEXTURE: &str = "minecraft_textures_entity_fishing_hook";
 /// Texture blanche 1×1 (fil de pêche teinté noir).
@@ -257,6 +267,9 @@ pub fn build_projectile_geometry(
         if data.kind == ProjectileKind::FireworkRocket && data.age < 0.0 {
             continue; // `shouldRender` faux (attachée à l'élytre)
         }
+        if data.kind == ProjectileKind::EvokerFangs && !data.fang_started {
+            continue; // `getAnimationProgress == 0` → aucun rendu ni texture
+        }
         if !packed_in_range(data.position, origin) {
             continue; // hors fenêtre de packing (voir `packed_entity_origin`)
         }
@@ -370,6 +383,19 @@ pub fn build_projectile_geometry(
                         data,
                         uv,
                         fullbright(light),
+                        origin,
+                    );
+                }
+            }
+            ProjectileKind::EvokerFangs => {
+                if let Some(uv) = lookup(EVOKER_FANGS_TEXTURE) {
+                    append_evoker_fangs(
+                        &mut vertices,
+                        &mut indices,
+                        data,
+                        uv,
+                        frame.partial,
+                        light,
                         origin,
                     );
                 }
@@ -1032,6 +1058,120 @@ fn append_trident(
     }
 }
 
+/// `EvokerFangsRenderer` + `EvokerFangsModel` (texture `illager/evoker_fangs.png`
+/// 64×32) : base 10×12×10 (`texOffs(0,0)`, pivot `(-5,24,-5)`), mâchoires
+/// 4×14×8 (`texOffs(40,0)`), supérieure pivot `(1.5,24,-4)` et inférieure
+/// pivot `(-1.5,24,4)` avec `yRot = π` initial. `setupAnim` fait battre les
+/// mâchoires (`zRot = π ∓ f×0.35π`, `f = 1 - min(2×limb, 1)³`) et descend
+/// l'ensemble (`y = 24 - (limb + sin(limb×2.7))×0.6×12`). Le renderer applique
+/// `rotY(90 - yaw) · scale(-f1,-f1,f1) · translate(0,-0.626,0) · scale(0.5)`
+/// avec `f1 = 2` (réduit à `2 × (1-f)/0.1` pour `f > 0.9`).
+fn evoker_fangs_pose(progress: f32) -> (f32, f32, f32, f32) {
+    // `EvokerFangsRenderer.render` : `f1 = 2.0`, réduit à `2 × (1-f)/0.1`
+    // au-delà de 0.9.
+    let mut f1 = 2.0f32;
+    if progress > 0.9 {
+        f1 *= (1.0 - progress) / 0.1;
+    }
+    // `EvokerFangsModel.setupAnim` (args : limbSwing = f, ageInTicks = 0).
+    let limb2 = (progress * 2.0).min(1.0);
+    let jaw = 1.0 - limb2 * limb2 * limb2;
+    let z_upper = std::f32::consts::PI - jaw * 0.35 * std::f32::consts::PI;
+    let z_lower = std::f32::consts::PI + jaw * 0.35 * std::f32::consts::PI;
+    let y_pivot = 24.0 - (progress + (progress * 2.7).sin()) * 0.6 * 12.0;
+    (z_upper, z_lower, y_pivot, f1)
+}
+
+fn append_evoker_fangs(
+    vertices: &mut Vec<GreedyVertex>,
+    indices: &mut Vec<u32>,
+    data: &ProjectileRenderData,
+    uv: UvRect,
+    partial: f32,
+    light: u8,
+    origin: [f32; 3],
+) {
+    // `EvokerFangs.getAnimationProgress(partialTick)` : 0 tant que l'attaque
+    // n'a pas commencé (`clientSideAttackStarted`), puis courbe sur 20 ticks.
+    let progress = if !data.fang_started {
+        0.0
+    } else {
+        let i = data.fang_life - 2;
+        if i <= 0 {
+            1.0
+        } else {
+            1.0 - (i as f32 - partial) / 20.0
+        }
+    };
+    if progress == 0.0 {
+        return;
+    }
+    let (z_upper, z_lower, y_pivot, f1) = evoker_fangs_pose(progress);
+
+    // Transformation renderer : vertex modèle (pixels) → monde.
+    let renderer_xform = |q: [f32; 3]| -> [f32; 3] {
+        let mut p = [q[0] / 16.0, q[1] / 16.0, q[2] / 16.0];
+        p = [p[0] * 0.5, p[1] * 0.5, p[2] * 0.5];
+        p[1] -= 0.626;
+        p = [-p[0] * f1, -p[1] * f1, p[2] * f1];
+        p = rot_y(p, 90.0 - data.yaw);
+        [
+            p[0] + data.position[0],
+            p[1] + data.position[1],
+            p[2] + data.position[2],
+        ]
+    };
+    let rot_rad = |p: [f32; 3], rot: [f32; 3]| -> [f32; 3] {
+        // `PartPose` : `rotationZYX(z, y, x)` appliqué aux coordonnées pixels.
+        let (sx, cx) = rot[0].sin_cos();
+        let (sy, cy) = rot[1].sin_cos();
+        let (sz, cz) = rot[2].sin_cos();
+        let after_x = [p[0], p[1] * cx - p[2] * sx, p[1] * sx + p[2] * cx];
+        let after_y = [
+            after_x[0] * cy + after_x[2] * sy,
+            after_x[1],
+            -after_x[0] * sy + after_x[2] * cy,
+        ];
+        [
+            after_y[0] * cz - after_y[1] * sz,
+            after_y[0] * sz + after_y[1] * cz,
+            after_y[2],
+        ]
+    };
+    let parts: [([f32; 3], [f32; 3], [f32; 3], u32, u32); 3] = [
+        // (pivot, rotation, dims, tex_u, tex_v)
+        ([-5.0, y_pivot, -5.0], [0.0, 0.0, 0.0], [10.0, 12.0, 10.0], 0, 0),
+        ([1.5, y_pivot, -4.0], [0.0, 0.0, z_upper], [4.0, 14.0, 8.0], 40, 0),
+        (
+            [-1.5, y_pivot, 4.0],
+            [0.0, std::f32::consts::PI, z_lower],
+            [4.0, 14.0, 8.0],
+            40,
+            0,
+        ),
+    ];
+    for (pivot, rot, dims, tex_u, tex_v) in parts {
+        let transform = |local: [f32; 3]| -> [f32; 3] {
+            let r = rot_rad(local, rot);
+            renderer_xform([pivot[0] + r[0], pivot[1] + r[1], pivot[2] + r[2]])
+        };
+        append_model_box(
+            vertices,
+            indices,
+            uv,
+            64,
+            32,
+            tex_u,
+            tex_v,
+            [0.0, 0.0, 0.0],
+            dims,
+            &transform,
+            light,
+            origin,
+        );
+    }
+}
+
 /// `LlamaSpitRenderer` : `LlamaSpitModel` (sept cubes 2×2×2, texture 64×32),
 /// translate `(0, 0.15, 0)`, `yaw − 90°`, `pitch`.
 fn append_llama_spit(
@@ -1377,6 +1517,8 @@ mod tests {
             pitch,
             shake_time: 0.0,
             crit: false,
+            fang_started: false,
+            fang_life: 0,
             age: 0.0,
         }
     }
@@ -1427,6 +1569,8 @@ mod tests {
             pitch: 0.0,
             shake_time: 0.0,
             crit: false,
+            fang_started: false,
+            fang_life: 0,
             age: 0.0,
         };
         let frame = ProjectileFrame {
@@ -1550,6 +1694,8 @@ mod tests {
                 pitch: 0.0,
                 shake_time: 0.0,
                 crit: false,
+                fang_started: false,
+                fang_life: 0,
                 age: 0.0,
             };
             let frame = ProjectileFrame {
@@ -1587,6 +1733,8 @@ mod tests {
             pitch: 0.0,
             shake_time: 0.0,
             crit: false,
+            fang_started: false,
+            fang_life: 0,
             age: 0.0,
         };
         let camera = CameraBasis::from_forward([-1.0, 0.0, 0.0]);
@@ -1686,6 +1834,8 @@ mod tests {
             pitch: 0.0,
             shake_time: 0.0,
             crit: false,
+            fang_started: false,
+            fang_life: 0,
             age: 0.0,
         };
         let frame = ProjectileFrame {
@@ -1705,6 +1855,8 @@ mod tests {
             pitch: 0.0,
             shake_time: 0.0,
             crit: false,
+            fang_started: false,
+            fang_life: 0,
             age: 0.0,
         }
     }
@@ -2021,6 +2173,8 @@ mod tests {
             pitch: 0.0,
             shake_time: 0.0,
             crit: false,
+            fang_started: false,
+            fang_life: 0,
             age: 0.0,
         };
         let frame = ProjectileFrame {
@@ -2046,4 +2200,92 @@ mod tests {
         };
         assert!(build_projectile_glint_mesh(&frame, 5).is_empty());
     }
+    /// `EvokerFangsRenderer` : tant que `clientSideAttackStarted` est faux
+    /// (`getAnimationProgress == 0`), rien n'est dessiné ; une fois lancé, le
+    /// modèle `EvokerFangsModel` produit 3 boîtes (base + 2 mâchoires) avec la
+    /// texture `illager/evoker_fangs.png` et les UV `texOffs(0,0)/(40,0)`.
+    #[test]
+    fn evoker_fangs_model_and_texture() {
+        assert!(crate::minecraft_data::init());
+        let mut fang = projectile(ProjectileKind::EvokerFangs);
+        let frame_off = ProjectileFrame {
+            projectiles: &[fang],
+            ..ProjectileFrame::empty()
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Some(uv())
+        };
+        let (v, i) = build_projectile_geometry(&frame_off, &lookup, O);
+        assert!(v.is_empty() && i.is_empty(), "pas de rendu avant l'attaque");
+        assert!(asked.into_inner().is_empty());
+
+        fang.fang_started = true;
+        fang.fang_life = 21;
+        let frame_on = ProjectileFrame {
+            projectiles: &[fang],
+            ..ProjectileFrame::empty()
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup = |key: &str| {
+            asked.borrow_mut().push(key.to_string());
+            Some(uv())
+        };
+        let (v, i) = build_projectile_geometry(&frame_on, &lookup, O);
+        assert_eq!(v.len(), 3 * 24);
+        assert_eq!(i.len(), 3 * 36);
+        assert_eq!(asked.into_inner(), vec![EVOKER_FANGS_TEXTURE.to_string()]);
+
+        // Les trois boîtes proviennent de uv() (rectangle atlas de test) :
+        // chaque quad porte l'UV d'atlas complet.
+        let want = uv();
+        for vert in &v {
+            assert_eq!(vert.atlas_uv(), ([want.u_min, want.v_min], [want.u_max, want.v_max]));
+        }
+    }
+
+    /// Animation des crocs : `setupAnim` fait battre les mâchoires
+    /// (`zRot = π ∓ (1 − min(2f,1)³)×0,35π`), descend l'ensemble
+    /// (`y = 24 − (f + sin(2,7f))×7,2`) et `render` réduit `f1` au-delà de 0,9.
+    /// Valeurs comparées aux formules Vanilla exactes.
+    #[test]
+    fn evoker_fangs_jaw_animation_and_shrink() {
+        let pi = std::f32::consts::PI;
+        let (zu, zl, y, f1) = evoker_fangs_pose(0.05);
+        let jaw = 1.0 - 0.1f32.powi(3);
+        assert!((zu - (pi - jaw * 0.35 * pi)).abs() < 1e-5);
+        assert!((zl - (pi + jaw * 0.35 * pi)).abs() < 1e-5);
+        let expected_y = 24.0 - (0.05 + (0.05f32 * 2.7).sin()) * 7.2;
+        assert!((y - expected_y).abs() < 1e-5);
+        assert!((f1 - 2.0).abs() < 1e-5);
+
+        let (zu2, zl2, _, _) = evoker_fangs_pose(0.9);
+        assert!((zu2 - pi).abs() < 1e-5 && (zl2 - pi).abs() < 1e-5);
+        assert!((evoker_fangs_pose(0.95).3 - 1.0).abs() < 1e-4);
+        assert!((evoker_fangs_pose(0.99).3 - 0.2).abs() < 1e-4);
+
+        // La géométrie rétrécit avec f1 à f > 0,9 (largeur de la base
+        // 10 px / 16 × 0,5 × f1 = 0,3125 × f1).
+        let build = |life: i32| {
+            let mut fang = projectile(ProjectileKind::EvokerFangs);
+            fang.fang_started = true;
+            fang.fang_life = life;
+            let frame = ProjectileFrame {
+                projectiles: &[fang],
+                ..ProjectileFrame::empty()
+            };
+            let lookup = |_: &str| Some(uv());
+            let (v, _) = build_projectile_geometry(&frame, &lookup, O);
+            let (min, max) = bounds(&v, O);
+            max[0] - min[0]
+        };
+        // partial = 0 : f = 1 − (life − 2)/20. life = 12 → f = 0,5 → f1 = 2
+        // → largeur 0,625 ; life = 3 → i = 1 → f = 0,95 → f1 = 1 → 0,3125.
+        let wide = build(12);
+        let narrow = build(3);
+        assert!((wide - 0.625).abs() < 0.03, "largeur f=0,5 : {wide}");
+        assert!((narrow - 0.3125).abs() < 0.03, "largeur f=0,95 : {narrow}");
+    }
+
 }

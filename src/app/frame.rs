@@ -3116,6 +3116,8 @@ impl App {
                         pitch: bp.direction.y.atan2(horiz).to_degrees(),
                         shake_time: 0.0,
                         crit: false,
+                        fang_started: false,
+                        fang_life: 0,
                         age: 0.0,
                     },
                 );
