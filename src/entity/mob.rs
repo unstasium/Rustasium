@@ -2222,6 +2222,44 @@ impl CamelState {
     }
 }
 
+// ── Cochon / Strider : `ItemBasedSteering` et `Strider` (1.20.1) ───────────
+
+/// `ItemBasedSteering` (Pig/Strider) : selle booléenne `Saddle` et boost
+/// temporisé (`boostTime`, 140..=980 ticks) piloté par l'objet-au-bout-d'un-
+/// bâton (`FoodOnAStickItem.use` → `ItemSteerable.boost`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemSteeringState {
+    /// `DATA_SADDLE_ID` (`Saddle` NBT).
+    pub saddled: bool,
+    /// `ItemBasedSteering.boosting`.
+    pub boosting: bool,
+    /// `boostTime` écoulé.
+    pub boost_time: i32,
+    /// `boostTimeTotal` tiré au boost (`140 + nextInt(841)`).
+    pub boost_total: i32,
+}
+
+impl ItemSteeringState {
+    /// `ItemBasedSteering.boostFactor` : `1 + 1,15 × sin(boostTime / total × π)`
+    /// pendant un boost, 1 sinon.
+    pub fn boost_factor(&self) -> f32 {
+        if !self.boosting || self.boost_total <= 0 {
+            return 1.0;
+        }
+        let phase = (self.boost_time as f32 / self.boost_total as f32).clamp(0.0, 1.0);
+        1.0 + 1.15 * (phase * std::f32::consts::PI).sin()
+    }
+}
+
+/// État serveur du `Strider` (`Strider.java` 1.20.1) : selle/pilotage
+/// (`ItemBasedSteering`) et suffocation hors lave (`DATA_SUFFOCATING`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StriderState {
+    pub steering: ItemSteeringState,
+    /// `Strider.isSuffocating()`.
+    pub suffocating: bool,
+}
+
 // ── Brain Frog (1.20.1) ─────────────────────────────────────────────────────
 /// `Frog.Pose` utile à l'IA (`CROAKING`, `USING_TONGUE`, `LONG_JUMPING`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -4108,6 +4146,10 @@ pub struct Mob {
     pub sniffer: Option<SnifferState>,
     /// État Brain du Chameau (`CamelAi.java`) : `None` pour les autres.
     pub camel: Option<CamelState>,
+    /// `ItemBasedSteering` du cochon (`Pig.java`) : `None` pour les autres.
+    pub pig: Option<ItemSteeringState>,
+    /// État du strider (`Strider.java`) : `None` pour les autres espèces.
+    pub strider: Option<StriderState>,
     /// État Brain de la Grenouille (`FrogAi.java`) : `None` pour les autres.
     pub frog: Option<FrogState>,
     /// État serveur du poisson-globe (`Pufferfish.java`) : `None` pour les
@@ -6496,6 +6538,8 @@ impl Mob {
             goat: (kind == MobKind::Goat).then(GoatState::default),
             sniffer: (kind == MobKind::Sniffer).then(SnifferState::default),
             camel: (kind == MobKind::Camel).then(CamelState::default),
+            pig: (kind == MobKind::Pig).then(ItemSteeringState::default),
+            strider: (kind == MobKind::Strider).then(StriderState::default),
             frog: (kind == MobKind::Frog).then(FrogState::default),
             puffer: (kind == MobKind::Pufferfish).then(PufferfishState::default),
             panda: (kind == MobKind::Panda).then(PandaState::default),
@@ -6816,6 +6860,213 @@ impl Mob {
             && self.health > 0.0
     }
 
+    /// `Saddleable.isSaddleable()` toutes espèces : équidé apprivoisé
+    /// (`AbstractHorse`) ; `Pig`/`Strider` : vivant et adulte (`isAlive()` et
+    /// `!isBaby()`, sans apprivoisement).
+    pub fn is_saddleable(&self) -> bool {
+        match self.kind {
+            MobKind::Pig | MobKind::Strider => self.is_alive() && !self.baby,
+            _ => self.is_horse_saddleable(),
+        }
+    }
+
+    /// `Saddleable.isSaddled()` : booléen `Saddle` pour cochon/strider, slot
+    /// `SaddleItem` pour les équidés.
+    pub fn is_saddled(&self) -> bool {
+        match self.kind {
+            MobKind::Pig => self.pig.map(|st| st.saddled).unwrap_or(false),
+            MobKind::Strider => self
+                .strider
+                .map(|st| st.steering.saddled)
+                .unwrap_or(false),
+            _ => self.horse_saddled,
+        }
+    }
+
+    /// `Saddleable.equipSaddle(source)` (cochon/strider) : pose `Saddle` et
+    /// renvoie le son Vanilla à jouer (`entity.pig.saddle` /
+    /// `entity.strider.saddle`, volume 0,5 pitch 1,0). Les équidés gardent
+    /// leur chemin historique (`horse_saddled`).
+    pub fn equip_saddle(&mut self) -> Option<&'static str> {
+        match self.kind {
+            MobKind::Pig => {
+                if let Some(st) = self.pig.as_mut() {
+                    st.saddled = true;
+                }
+                Some("entity.pig.saddle")
+            }
+            MobKind::Strider => {
+                if let Some(st) = self.strider.as_mut() {
+                    st.steering.saddled = true;
+                }
+                Some("entity.strider.saddle")
+            }
+            _ => {
+                self.horse_saddled = true;
+                None
+            }
+        }
+    }
+
+    /// `ItemSteerable` : cochon et strider.
+    pub fn is_item_steerable(&self) -> bool {
+        matches!(self.kind, MobKind::Pig | MobKind::Strider)
+    }
+
+    fn item_steering(&self) -> Option<&ItemSteeringState> {
+        match self.kind {
+            MobKind::Pig => self.pig.as_ref(),
+            MobKind::Strider => self.strider.as_ref().map(|st| &st.steering),
+            _ => None,
+        }
+    }
+
+    fn item_steering_mut(&mut self) -> Option<&mut ItemSteeringState> {
+        match self.kind {
+            MobKind::Pig => self.pig.as_mut(),
+            MobKind::Strider => self.strider.as_mut().map(|st| &mut st.steering),
+            _ => None,
+        }
+    }
+
+    /// `ItemBasedSteering.boost(random)` (`FoodOnAStickItem.use`) : refuse si
+    /// un boost est déjà actif ; sinon `boosting = true`, `boostTime = 0`,
+    /// `boostTimeTotal = 140 + nextInt(841)` (RNG d'entité).
+    pub fn steering_boost(&mut self) -> bool {
+        let Some(st) = self.item_steering() else {
+            return false;
+        };
+        if st.boosting {
+            return false;
+        }
+        let total = 140 + rand_int(&mut self.rng, 841) as i32;
+        if let Some(st) = self.item_steering_mut() {
+            st.boosting = true;
+            st.boost_time = 0;
+            st.boost_total = total;
+        }
+        true
+    }
+
+    /// `ItemBasedSteering.tickBoost()` (`tickRidden`) :
+    /// `if (boosting && boostTime++ > boostTimeTotal) boosting = false`.
+    pub fn steering_tick_boost(&mut self) {
+        let total = match self.item_steering() {
+            Some(st) if st.boosting => st.boost_total,
+            _ => return,
+        };
+        if let Some(st) = self.item_steering_mut() {
+            let old = st.boost_time;
+            st.boost_time = old.saturating_add(1);
+            if old > total {
+                st.boosting = false;
+            }
+        }
+    }
+
+    /// `ItemBasedSteering.boostFactor()`.
+    pub fn steering_boost_factor(&self) -> f32 {
+        self.item_steering()
+            .map(ItemSteeringState::boost_factor)
+            .unwrap_or(1.0)
+    }
+
+    /// `Pig.getRiddenSpeed` : `MOVEMENT_SPEED × 0,225 × boostFactor` ;
+    /// `Strider.getRiddenSpeed` : `MOVEMENT_SPEED × (suffocating ? 0,35 :
+    /// 0,55) × boostFactor`. L'attribut `MOVEMENT_SPEED` inclut les effets
+    /// Speed/Slowness ([`Mob::movement_speed`]).
+    pub fn steering_ridden_speed(&self) -> f32 {
+        let factor = self.steering_boost_factor();
+        match self.kind {
+            MobKind::Pig => self.movement_speed() * 0.225 * factor,
+            MobKind::Strider => {
+                let base = if self.strider_is_suffocating() {
+                    0.35
+                } else {
+                    0.55
+                };
+                self.movement_speed() * base * factor
+            }
+            _ => self.horse_ridden_speed(),
+        }
+    }
+
+    /// `Strider.isSuffocating()` (`DATA_SUFFOCATING`).
+    pub fn strider_is_suffocating(&self) -> bool {
+        self.strider.map(|st| st.suffocating).unwrap_or(false)
+    }
+
+    /// `Strider.tick` : `setSuffocating(!flag)` où `flag` = bloc aux pieds ou
+    /// sous les pieds dans `#minecraft:strider_warm_blocks` (`lava` en
+    /// 1.20.1) ou `getFluidHeight(LAVA) > 0` (`in_lava`). Le passager d'un
+    /// strider qui suffoque force aussi `flag2` (hors périmètre : le mob ne
+    /// voit pas son véhicule).
+    pub fn strider_tick_suffocation(&mut self, world: &World) {
+        if self.strider.is_none() {
+            return;
+        }
+        let x = self.position.x.floor() as i32;
+        let y = self.position.y.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        // `blockPosition()` et `getBlockStateOnLegacy()` (`getOnPos(0.2F)`).
+        let at_name = crate::minecraft_data::block_name(world.get_block_world(x, y, z));
+        let below_y = (self.position.y - 0.2).floor() as i32;
+        let below_name =
+            crate::minecraft_data::block_name(world.get_block_world(x, below_y, z));
+        let warm = at_name == "lava" || below_name == "lava" || self.in_lava(world);
+        if let Some(st) = self.strider.as_mut() {
+            st.suffocating = !warm;
+        }
+    }
+
+    /// `Strider.floatStrider()` (après `super.tick`) : dans la lave, si la
+    /// forme stable de la lave (`STABLE_SHAPE` : hauteur 0,5) est sous les
+    /// pieds (`entityBottom > blockY + 0.5 - 1e-5`) et que la case au-dessus
+    /// n'est pas de la lave → `setOnGround(true)` ; sinon vitesse
+    /// `× 0,5 + (0, 0,05, 0)`.
+    pub fn strider_float(&mut self, world: &World) {
+        if self.kind != MobKind::Strider || !self.in_lava(world) {
+            return;
+        }
+        let x = self.position.x.floor() as i32;
+        let z = self.position.z.floor() as i32;
+        let y = self.position.y.floor() as i32;
+        let above_lava = world.get_block_world(x, y + 1, z) == BLOCK_LAVA;
+        let above_shape = self.position.y > y as f32 + 0.5 - 1.0e-5;
+        if above_shape && !above_lava {
+            self.on_ground = true;
+        } else {
+            self.velocity = self.velocity * 0.5 + Vector3::new(0.0, 0.05, 0.0);
+        }
+    }
+
+    /// `Strider.getAmbientSound()` : `None` en panique ou sous tentation
+    /// (`Strider.tick` joue alors `happy`/`retreat` à la place).
+    pub fn strider_ambient_sound(&self) -> Option<&'static str> {
+        if self.ai.goal_is_active(Goal::Tempt) || self.ai.goal_is_active(Goal::Panic) {
+            None
+        } else {
+            Some("entity.strider.ambient")
+        }
+    }
+
+    /// `Strider.tick` : sous tentation, 1/140 par tick →
+    /// `entity.strider.happy` ; en panique, 1/60 → `entity.strider.retreat`.
+    pub fn strider_tick_sounds(&mut self) {
+        if self.kind != MobKind::Strider {
+            return;
+        }
+        if self.ai.goal_is_active(Goal::Tempt) {
+            if rand_int(&mut self.rng, 140) == 0 {
+                self.push_sound_event("entity.strider.happy", 1.0, 1.0);
+            }
+        } else if self.ai.goal_is_active(Goal::Panic) {
+            if rand_int(&mut self.rng, 60) == 0 {
+                self.push_sound_event("entity.strider.retreat", 1.0, 1.0);
+            }
+        }
+    }
+
     /// `AbstractChestedHorse.canHaveChest()` (âne/mule/lama) : le cheval
     /// ordinaire n'accepte pas de coffre.
     pub fn can_have_horse_chest(&self) -> bool {
@@ -6832,6 +7083,13 @@ impl Mob {
     pub fn horse_riding_offset(&self) -> f32 {
         if self.kind == MobKind::Camel {
             return self.camel_body_anchor_y_offset(true, 0.0);
+        }
+        if self.kind == MobKind::Strider {
+            // `Strider.getPassengersRidingOffset` (Strider.java:183-187) :
+            // `height − 0,19 + 0,12·cos(walkPos·1,5)·2·min(0,25, walkSpeed)`.
+            let amount = self.limb_swing_amount.min(0.25);
+            return self.height() - 0.19
+                + 0.12 * (self.limb_swing * 1.5).cos() * 2.0 * amount;
         }
         let base = self.height() * 0.75;
         if matches!(
@@ -8702,6 +8960,13 @@ impl Mob {
             self.tick_death();
             return None;
         }
+        // `Strider.tick` (Strider.java:271-314) : suffocation hors lave avant
+        // `super.tick()` (le modificateur de vitesse de `setSuffocating` est
+        // lu par l'IA du tick) et sons happy/retreat sous tentation/panique.
+        if self.kind == MobKind::Strider {
+            self.strider_tick_suffocation(world);
+            self.strider_tick_sounds();
+        }
         // `Entity.baseTick` + `LivingEntity.baseTick` : brûlure (`on_fire`
         // 1 dégât / 20 ticks, extinction eau/pluie, immunité au feu), lave et
         // blocs de feu.
@@ -8734,10 +8999,14 @@ impl Mob {
         // efface la cible et déclenche `teleport()`.
         self.enderman_sun_teleport_tick(world);
         // `LivingEntity.aiStep` (LivingEntity.java:2579-2581) : un mob
-        // `isSensitiveToWater` (l'enderman) subit 1 dégât d'eau par tick.
+        // `isSensitiveToWater` subit 1 dégât d'eau par tick. Enderman :
+        // goutte/eau ; Strider : `isInWaterRainOrBubble` (eau ou pluie).
         let in_water = self.in_water(world);
         self.in_water_flag = in_water;
         if self.kind == MobKind::Enderman && in_water {
+            self.hurt_kind(1.0, DamageKind::Water);
+        }
+        if self.kind == MobKind::Strider && (in_water || self.is_in_rain(world)) {
             self.hurt_kind(1.0, DamageKind::Water);
         }
         // `EnderMan.hurt` différé : les `teleport()` tentés par le coup.
@@ -9143,6 +9412,12 @@ impl Mob {
             if let Some(dmg) = self.pufferfish_touch(player, view) {
                 damage = Some(damage.unwrap_or(0.0) + dmg);
             }
+        }
+        // `Strider.tick` → `floatStrider()` après `super.tick()` (nage sur la
+        // lave : `setOnGround(true)` au-dessus de la forme stable sinon
+        // `vitesse × 0,5 + 0,05 vertical`).
+        if self.kind == MobKind::Strider {
+            self.strider_float(world);
         }
         self.update_head(player);
         if self.kind == MobKind::Panda {
@@ -17156,6 +17431,11 @@ impl Mob {
         if let Some(p) = self.puffer.as_ref() {
             nbt.set("PuffState", Tag::Int(p.puff_state));
         }
+        // `ItemBasedSteering.addAdditionalSaveData` (`Pig.java:105-108`,
+        // `Strider.java:123-126`) : `putBoolean("Saddle", hasSaddle())`.
+        if matches!(self.kind, MobKind::Pig | MobKind::Strider) {
+            nbt.set("Saddle", Tag::Byte(self.is_saddled() as i8));
+        }
         // `Phantom.addAdditionalSaveData` (Phantom.java:157-163).
         if let Some(p) = self.phantom.as_ref() {
             nbt.set("AX", Tag::Int(p.anchor.x.floor() as i32));
@@ -17321,6 +17601,28 @@ impl Mob {
         if let Some(p) = self.puffer.as_mut() {
             if let Some(state) = raw.get("PuffState").and_then(|t| t.as_i32()) {
                 p.puff_state = state.min(PUFFERFISH_STATE_FULL);
+            }
+        }
+        // `ItemBasedSteering.readAdditionalSaveData` (`Pig.java:110-113`,
+        // `Strider.java:128-131`) : `setSaddle(getBoolean("Saddle"))`.
+        if matches!(self.kind, MobKind::Pig | MobKind::Strider) {
+            let saddled = raw
+                .get("Saddle")
+                .and_then(|t| t.as_i8())
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            match self.kind {
+                MobKind::Pig => {
+                    if let Some(st) = self.pig.as_mut() {
+                        st.saddled = saddled;
+                    }
+                }
+                MobKind::Strider => {
+                    if let Some(st) = self.strider.as_mut() {
+                        st.steering.saddled = saddled;
+                    }
+                }
+                _ => {}
             }
         }
         // `Phantom.readAdditionalSaveData` (Phantom.java:148-155).
@@ -21647,6 +21949,10 @@ impl Mob {
         } else if self.kind == MobKind::Panda && self.panda_variant() == PandaGene::Lazy {
             // `Panda.setAttributes` (l. 627-629) : paresseux → vitesse 0.07.
             0.07
+        } else if self.kind == MobKind::Strider && self.strider_is_suffocating() {
+            // `Strider.SUFFOCATING_MODIFIER` : `-0.34` `MULTIPLY_BASE` sur
+            // `MOVEMENT_SPEED` (Strider.java:84-85, 166-177) → ×0,66.
+            self.kind.speed() * 0.66
         } else {
             self.kind.speed()
         };
@@ -23345,6 +23651,11 @@ impl Mob {
             }
         }
         animation.using_item = self.ai.ranged.charging;
+        // `AbstractHorse`/`Camel`/`Pig`/`Strider` : selle visible.
+        animation.saddled = self.is_saddled();
+        // `StriderRenderer.getTextureLocation` / `isShaking` : texture froide
+        // et tremblement de `tickCount` quand `isSuffocating()`.
+        animation.strider_suffocating = self.strider_is_suffocating();
         animation.sleeping = self.villager.as_ref().is_some_and(|v| v.sleeping)
             || (self.kind == MobKind::Fox && v.fox_sleeping == Some(true));
         animation.creeper_swell = if self.kind == MobKind::Creeper {
@@ -31587,4 +31898,132 @@ mod brain_v3_tests {
         ));
     }
 
+
+    // ── Cochon / Strider : selle, pilotage, boost, suffocation, lave ──────
+
+    #[test]
+    fn cochon_selle_boost_et_persistance_nbt() {
+        data();
+        let mut pig = spawn(MobKind::Pig, 8.5, 300.0, 8.5);
+        assert!(pig.is_saddleable(), "cochon adulte vivant");
+        assert!(!pig.is_saddled());
+        assert_eq!(pig.equip_saddle(), Some("entity.pig.saddle"));
+        assert!(pig.is_saddled());
+        assert_eq!(pig.equip_saddle(), Some("entity.pig.saddle"));
+        // Bébé / mort : plus sellable.
+        pig.baby = true;
+        assert!(!pig.is_saddleable());
+        pig.baby = false;
+        pig.health = 0.0;
+        assert!(!pig.is_saddleable());
+        pig.health = 10.0;
+
+        // `ItemBasedSteering.boost(random)` : 140 + nextInt(841), refus si actif.
+        let initial_rng = pig.rng;
+        let mut probe = initial_rng;
+        let expected_total = 140 + rand_int(&mut probe, 841) as i32;
+        assert!(pig.steering_boost());
+        assert_eq!(pig.pig.unwrap().boost_total, expected_total);
+        assert_eq!(pig.rng, probe, "même tirage que nextInt(841)");
+        assert!(pig.rng != initial_rng, "le PRNG d'entité est consommé");
+        assert!(!pig.steering_boost(), "un seul boost à la fois");
+        // Facteur : sin(0) = 0 → 1,0 au départ, monte avec boostTime.
+        assert!((pig.steering_boost_factor() - 1.0).abs() < 1e-5);
+        pig.steering_tick_boost();
+        assert!(pig.steering_boost_factor() > 1.0);
+        let expected_speed = 0.25 * 0.225 * pig.steering_boost_factor();
+        assert!((pig.steering_ridden_speed() - expected_speed).abs() < 1e-5);
+        // Fin du boost : `boostTime > total` → boosting false.
+        let total = pig.pig.unwrap().boost_total;
+        pig.pig.as_mut().unwrap().boost_time = total + 1;
+        pig.steering_tick_boost();
+        assert!(!pig.pig.unwrap().boosting);
+        assert!((pig.steering_boost_factor() - 1.0).abs() < 1e-5);
+
+        // NBT `Saddle` (booléen) : écriture/lecture Java.
+        let mut nbt = Tag::Compound(Vec::new());
+        pig.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("Saddle").and_then(|t| t.as_i8()), Some(1));
+        pig.pig.as_mut().unwrap().saddled = false;
+        pig.apply_goal_nbt(&nbt);
+        assert!(pig.pig.unwrap().saddled);
+        pig.pig.as_mut().unwrap().saddled = false;
+        pig.write_goal_nbt(&mut nbt);
+        assert_eq!(nbt.get("Saddle").and_then(|t| t.as_i8()), Some(0));
+        pig.apply_goal_nbt(&nbt);
+        assert!(!pig.pig.unwrap().saddled);
+    }
+
+    #[test]
+    fn strider_suffocation_lave_vitesse_et_flottement() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut strider = spawn(MobKind::Strider, 8.5, 300.0, 8.5);
+        // Sol de pierre : froid → suffocating, vitesse × 0,66.
+        strider.strider_tick_suffocation(&world);
+        assert!(strider.strider_is_suffocating());
+        assert!((strider.movement_speed() - 0.175 * 0.66).abs() < 1e-5);
+        // `getRiddenSpeed` lit l'attribut `MOVEMENT_SPEED` déjà réduit par
+        // `SUFFOCATING_MODIFIER` (×0,66) puis applique ×0,35.
+        assert!((strider.steering_ridden_speed() - 0.175 * 0.66 * 0.35).abs() < 1e-5);
+        // Lave sous les pieds (`getBlockStateOnLegacy`) : chaud, pas de malus.
+        world.set_block_world(8, 299, 8, BLOCK_LAVA);
+        strider.strider_tick_suffocation(&world);
+        assert!(!strider.strider_is_suffocating());
+        assert!((strider.movement_speed() - 0.175).abs() < 1e-5);
+        assert!((strider.steering_ridden_speed() - 0.175 * 0.55).abs() < 1e-5);
+        strider.health = 20.0;
+        assert_eq!(strider.equip_saddle(), Some("entity.strider.saddle"));
+        assert!(strider.is_saddled());
+
+        // `floatStrider` : au-dessus de la forme stable (0,5) et sans lave
+        // au-dessus → `onGround = true` ; immergé → impulsion.
+        world.set_block_world(8, 300, 8, BLOCK_LAVA);
+        world.set_block_world(8, 301, 8, BLOCK_AIR);
+        strider.position = Vector3::new(8.5, 300.9, 8.5);
+        strider.on_ground = false;
+        strider.strider_float(&world);
+        assert!(strider.on_ground, "marche sur la lave");
+        strider.position = Vector3::new(8.5, 300.2, 8.5);
+        strider.on_ground = false;
+        strider.velocity = Vector3::new(0.4, 0.2, -0.2);
+        strider.strider_float(&world);
+        assert!(!strider.on_ground);
+        assert!((strider.velocity.x - 0.2).abs() < 1e-5);
+        assert!((strider.velocity.y - 0.15).abs() < 1e-5);
+        assert!((strider.velocity.z - (-0.1)).abs() < 1e-5);
+
+        // Eau / pluie : `isSensitiveToWater` inflige 1 dégât par tick.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        world.set_block_world(8, 300, 8, BLOCK_WATER);
+        let mut wet = spawn(MobKind::Strider, 8.5, 300.0, 8.5);
+        wet.tick(&mut world, None);
+        assert_eq!(wet.health, 19.0, "strider sensible à l'eau");
+        // La lave ne le brûle pas (immunité au feu).
+        let mut lava_world = world_with_floor(BLOCK_STONE_ID);
+        lava_world.set_block_world(8, 300, 8, BLOCK_LAVA);
+        lava_world.set_block_world(8, 301, 8, BLOCK_LAVA);
+        let mut hot = spawn(MobKind::Strider, 8.5, 300.0, 8.5);
+        hot.tick(&mut lava_world, None);
+        assert_eq!(hot.health, 20.0, "strider immunisé au feu/lave");
+    }
+
+    #[test]
+    fn rendu_seller_et_froid_du_strider() {
+        let visuals = |kind: MobKind, saddled: bool, cold: bool| {
+            let mut mob = spawn(kind, 8.5, 300.0, 8.5);
+            if saddled { mob.equip_saddle(); }
+            if cold {
+                mob.strider.as_mut().unwrap().suffocating = true;
+            }
+            mob.render_visuals()
+        };
+        let pig = visuals(MobKind::Pig, true, false);
+        assert!(pig.animation.saddled);
+        let strider = visuals(MobKind::Strider, true, true);
+        assert!(strider.animation.saddled);
+        assert!(strider.animation.strider_suffocating);
+        let horse = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
+        assert!(!horse.render_visuals().animation.saddled);
+    }
 }

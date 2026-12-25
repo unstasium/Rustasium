@@ -2,6 +2,57 @@
 
 ## [Unreleased]
 
+### Cochon et Strider : selle, monte, pilotage à l'objet et boost
+- **Selles Vanilla** (`Saddleable` / `ItemBasedSteering`, `Pig.java`/
+  `Strider.java`) : `Pig` et `Strider` adultes vivants acceptent la selle
+  (`Saddle` booléen, son `entity.pig.saddle`/`entity.strider.saddle` volume
+  0,5), se montent sellés à main vide (ou tout item non alimentaire non
+  accroupi), et ne sont contrôlés que sellés **avec** `carrot_on_a_stick`/
+  `warped_fungus_on_a_stick` en main principale ou secondaire
+  (`getControllingPassenger`).
+- **Pilotage** (`tickRidden`/`getRiddenInput`/`getRiddenSpeed`) : lacet =
+  caméra, tangage ÷ 2, avance continue `(0,0,1)` (pas de WASD latéral),
+  vitesse `MOVEMENT_SPEED × 0,225` (cochon) ou `× 0,35/0,55` selon
+  suffocation (strider), multipliée par `ItemBasedSteering.boostFactor` ;
+  hauteur du cavalier `Strider.getPassengersRidingOffset` (balancement de
+  marche) et `height × 0,75` pour le cochon.
+- **Boost** (`FoodOnAStickItem.use`) : clic droit en selle → `boost()` tire
+  `boostTimeTotal = 140 + nextInt(841)` (PRNG d'entité), `tickBoost` et
+  facteur `1 + 1,15·sin(t/τ·π)`, usure de 1 point (`hurtAndBreak(1)`,
+  Solidité/Unbreakable), remplacement par une `fishing_rod` portant le même
+  tag si l'objet casse ; hors boost réussi, `awardStat(ITEM_USED)` et PASS.
+  `carrot_on_a_stick` (25) et `warped_fungus_on_a_stick` (100) ont désormais
+  leur durabilité Vanilla dans `item_max_damage`.
+- **Persistance / mort** : `Saddle` relu/écrit en NBT Java
+  (`write_goal_nbt`/`apply_goal_nbt`) et donc dans `SavedMob.goal_nbt`
+  (JSON natif + import/export), et un mob sellé lâche sa selle à la mort
+  (`Saddleable.dropEquipment`, `doMobLoot`).
+- **Rendu** : couche `SaddleLayer` (`pig_saddle.png`/`strider_saddle.png`)
+  superposée au modèle dès `isSaddled()` (couvre aussi l'état `saddled` des
+  chevaux/chameaux) ; `EntityAnimationState::saddled` est enfin alimenté par
+  `Mob::render_visuals`.
+- **Écarts documentés** : en monte, l'IA du cochon/strider reste suspendue
+  comme pour les équidés (sans objet de pilotage la monture garde une vitesse
+  nulle au lieu de divaguer) ; le passager d'un strider qui suffoque
+  (`flag2` de `Strider.tick`) n'est pas modélisé ; les sons `eat`/`step_lava`
+  ne sont pas joués.
+
+### Strider : lave, suffocation et sensibilité à l'eau
+- **Lave / suffocation** (`Strider.tick`/`floatStrider`) : `DATA_SUFFOCATING`
+  vrai hors bloc de lave aux pieds/juste dessous (`#minecraft:strider_warm_blocks`
+  = lave) et hors lave ; modificateur `MOVEMENT_SPEED` × 0,66 ; dans la lave,
+  `onGround = true` au-dessus de la forme stable (hauteur 0,5) sans lave
+  au-dessus, sinon `vitesse × 0,5 + 0,05` vertical ; monture suspendue : même
+  calcul/tick de flottement dans `tick_vehicles`.
+- **Eau / pluie** : `isSensitiveToWater` inflige 1 dégât `drown` par tick au
+  strider dans l'eau ou sous la pluie (`isInWaterRainOrBubble`).
+- **Sons** : profil audio `strider` (`entity.strider.ambient`/`hurt`/`death`/
+  `step`), muet en tentation/panique avec `happy` 1/140 et `retreat` 1/60
+  (`Strider.tick`).
+- **Rendu** : texture `strider_cold.png` et tremblement `isShaking`
+  (`cos(tickCount·3,25)·π·0,4` ajouté au lacet du corps) quand
+  `isSuffocating()`, alimentés par `EntityAnimationState::strider_suffocating`.
+
 ### Explosions : source indirecte des boules de feu (`LargeFireball.onHit`)
 - **`FireballExplosionEvent`** porte désormais `owner: Option<TntOwner>`
   (`Projectile.getOwner` : joueur ou `Mob(kind)`) ; `App::update_projectiles`

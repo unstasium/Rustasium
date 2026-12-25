@@ -194,8 +194,10 @@ pub struct EntityAnimationState {
     pub horse_mouth_animation: f32,
     /// `AbstractHorse.tailCounter != 0`.
     pub horse_tail_counter: bool,
-    /// `AbstractHorse.isSaddled()`.
+    /// `AbstractHorse.isSaddled()` / `Pig.isSaddled()` / `Strider.isSaddled()`.
     pub saddled: bool,
+    /// `Strider.isSuffocating()` : texture froide et `isShaking` du renderer.
+    pub strider_suffocating: bool,
     /// `Entity.isVehicle()` (porteur de passager).
     pub vehicle: bool,
     /// `AbstractChestedHorse.hasChest()` / `Llama.hasChest()`.
@@ -404,6 +406,7 @@ impl Default for EntityAnimationState {
             horse_mouth_animation: 0.0,
             horse_tail_counter: false,
             saddled: false,
+            strider_suffocating: false,
             vehicle: false,
             has_chest: false,
             iron_golem_attack_tick: 0.0,

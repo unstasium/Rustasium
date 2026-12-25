@@ -818,6 +818,45 @@ static MOB_PROFILES: &[MobProfile] = &[
         attack: &[],
     },
     MobProfile {
+        // `Strider.getAmbientSound`/`getHurtSound`/`getDeathSound`/
+        // `playStepSound` (Strider.java:325-346) : `entity.strider.ambient`
+        // (`idle*`), `hurt`, `death`, `step` (`step*` ; `step_lava*` hors
+        // `MobSoundAction`).
+        kind: "strider",
+        aliases: &[],
+        category: SoundCategory::Neutral,
+        volume: 1.0,
+        pitch: 1.0,
+        ambient: &[
+            "mob/strider/idle1",
+            "mob/strider/idle2",
+            "mob/strider/idle3",
+            "mob/strider/idle4",
+            "mob/strider/idle5",
+            "mob/strider/idle6",
+        ],
+        hurt: &[
+            "mob/strider/hurt1",
+            "mob/strider/hurt2",
+            "mob/strider/hurt3",
+            "mob/strider/hurt4",
+        ],
+        death: &[
+            "mob/strider/death1",
+            "mob/strider/death2",
+            "mob/strider/death3",
+            "mob/strider/death4",
+        ],
+        step: &[
+            "mob/strider/step1",
+            "mob/strider/step2",
+            "mob/strider/step3",
+            "mob/strider/step4",
+            "mob/strider/step5",
+        ],
+        attack: &[],
+    },
+    MobProfile {
         kind: "sheep",
         aliases: &[],
         category: SoundCategory::Neutral,
@@ -3710,6 +3749,7 @@ impl MobSound {
                     "creeper" => "entity.creeper",
                     "cow" => "entity.cow",
                     "pig" => "entity.pig",
+                    "strider" => "entity.strider",
                     "sheep" => "entity.sheep",
                     "chicken" => "entity.chicken",
                     "spider" => "entity.spider",

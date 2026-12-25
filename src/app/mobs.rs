@@ -844,29 +844,42 @@ impl App {
                         ^ mob.kind.path().len() as u32;
                     if crate::entity::rand01(&mut seed) < 0.005 {
                         let pos = [mob.position.x, mob.position.y + 0.8, mob.position.z];
-                        let special = if mob.kind == MobKind::Enderman && mob.is_creepy() {
-                            Some("entity.enderman.scream")
-                        } else if mob.kind == MobKind::Panda {
-                            Some(mob.panda_ambient_sound())
-                        } else if mob.kind == MobKind::Cat {
-                            Some(mob.cat_ambient_sound())
+                        if mob.kind == MobKind::Strider {
+                            // `Strider.getAmbientSound()` : muet sous tentation
+                            // ou panique (`strider_ambient_sound`).
+                            if let Some(name) = mob.strider_ambient_sound() {
+                                mob_sounds.push((
+                                    name,
+                                    Vector3::new(pos[0], pos[1], pos[2]),
+                                    1.0,
+                                    1.0,
+                                ));
+                            }
                         } else {
-                            mob.piglin_activity_sound()
-                        };
-                        if let Some(name) = special {
-                            mob_sounds.push((
-                                name,
-                                Vector3::new(pos[0], pos[1], pos[2]),
-                                1.0,
-                                1.0,
-                            ));
-                        } else if let Some(a) = &mut self.audio {
-                            let ev = crate::audio::mob_event(
-                                mob.kind.path(),
-                                crate::audio::MobSoundAction::Ambient,
-                            )
-                            .unwrap_or(crate::audio::SoundEvent::MobAmbient);
-                            a.play_at(ev, pos);
+                            let special = if mob.kind == MobKind::Enderman && mob.is_creepy() {
+                                Some("entity.enderman.scream")
+                            } else if mob.kind == MobKind::Panda {
+                                Some(mob.panda_ambient_sound())
+                            } else if mob.kind == MobKind::Cat {
+                                Some(mob.cat_ambient_sound())
+                            } else {
+                                mob.piglin_activity_sound()
+                            };
+                            if let Some(name) = special {
+                                mob_sounds.push((
+                                    name,
+                                    Vector3::new(pos[0], pos[1], pos[2]),
+                                    1.0,
+                                    1.0,
+                                ));
+                            } else if let Some(a) = &mut self.audio {
+                                let ev = crate::audio::mob_event(
+                                    mob.kind.path(),
+                                    crate::audio::MobSoundAction::Ambient,
+                                )
+                                .unwrap_or(crate::audio::SoundEvent::MobAmbient);
+                                a.play_at(ev, pos);
+                            }
                         }
                     }
                 }
@@ -1374,6 +1387,27 @@ impl App {
                                 }
                             }
                         }
+                    }
+                }
+                // `Saddleable.dropEquipment` (`Pig.java:149-155`,
+                // `Strider.java:379-385`, `AbstractHorse.dropEquipment`) : un
+                // mob sellé lâche sa selle au sol (`doMobLoot`).
+                if mob_loot && mob.is_saddled() {
+                    if let (Some(item_id), Some(block_id)) = (
+                        crate::minecraft_data::item_id_u16("saddle"),
+                        crate::minecraft_data::id_by_name("saddle")
+                            .or_else(|| Some(crate::app::gameplay::item_render_block("saddle"))),
+                    ) {
+                        let saddle = ItemEntity::spawn_item(
+                            item_id,
+                            block_id,
+                            1,
+                            mob.position.x.floor() as i32,
+                            mob.position.y.floor() as i32,
+                            mob.position.z.floor() as i32,
+                            &mut rng,
+                        );
+                        self.items.push(saddle);
                     }
                 }
                 // `Piglin.dropCustomDeathLoot` (Piglin.java:108-120) :
@@ -5689,6 +5723,25 @@ impl App {
 
         let mut events: Vec<VehicleEvent> = Vec::new();
         let mut rider_world_pos: Option<(f32, f32, f32, bool)> = None;
+        // Objets en main/secondaire : `Pig/Strider.getControllingPassenger`
+        // exige `carrot_on_a_stick` / `warped_fungus_on_a_stick` dans l'une
+        // des deux mains.
+        let stack_name = |stack: ItemStack| -> Option<&'static str> {
+            if stack.is_empty() {
+                return None;
+            }
+            if stack.item {
+                crate::minecraft_data::item_name_by_id(stack.id as u32)
+            } else {
+                None
+            }
+        };
+        let main_name = stack_name(self.inventory.selected_stack());
+        let off_name = stack_name(self.inventory.slots[crate::inventory::OFFHAND_SLOT]);
+        let holds_carrot_stick = main_name == Some("carrot_on_a_stick")
+            || off_name == Some("carrot_on_a_stick");
+        let holds_fungus_stick = main_name == Some("warped_fungus_on_a_stick")
+            || off_name == Some("warped_fungus_on_a_stick");
         let player_uuid = self
             .java_player_source
             .as_ref()
@@ -5749,7 +5802,7 @@ impl App {
                     // `tameWithName`, sinon `modifyTemper(5)` + éjection +
                     // `makeMad()`. Le déplacement de panique du cheval sauvage
                     // n'est pas simulé (écart documenté).
-                    if !horse.horse_tamed {
+                    if crate::entity::mob::is_horse_like(horse.kind) && !horse.horse_tamed {
                         if crate::entity::rand_int(&mut horse.rng, breeding::HORSE_BUCK_CHANCE)
                             == 0
                         {
@@ -5772,15 +5825,42 @@ impl App {
                             }
                         }
                     }
-                    let controlled = horse.horse_tamed && horse.horse_saddled;
+                    let controlled = match horse.kind {
+                        MobKind::Pig => horse.is_saddled() && holds_carrot_stick,
+                        MobKind::Strider => horse.is_saddled() && holds_fungus_stick,
+                        _ => horse.horse_tamed && horse.horse_saddled,
+                    };
                     if !controlled {
-                        // Pas de contrôle sans selle/apprivoisement : le
-                        // cheval reste sur place (gravité/collision déjà
+                        // Pas de contrôle sans selle/apprivoisement (ou sans
+                        // l'objet-au-bout-d'un-bâton pour cochon/strider) : la
+                        // monture reste sur place (gravité/collision déjà
                         // portées par le sol du monde).
                         horse.velocity = Vector3::new(0.0, 0.0, 0.0);
                     } else {
                     let is_camel = horse.kind == MobKind::Camel;
+                    let steerable = horse.is_item_steerable();
                     let refuse = horse.camel_refuse_to_move();
+                    let before = horse.position;
+                    let friction = 0.6;
+                    let (input, ridden_speed) = if steerable {
+                        // `Strider.tick` : le modificateur de suffocation est
+                        // recalculé avant `travelRidden` (l'IA est suspendue).
+                        if horse.kind == MobKind::Strider {
+                            horse.strider_tick_suffocation(&world);
+                        }
+                        // `Pig/Strider.tickRidden` : setRot(yaw joueur,
+                        // xRot×0,5), `steering.tickBoost()`, puis
+                        // `getRiddenInput` = `(0, 0, 1)` (avance continue) et
+                        // `getRiddenSpeed` (facteur boost/suffocation).
+                        horse.yaw = camera_yaw.rem_euclid(360.0);
+                        horse.head_yaw = horse.yaw;
+                        horse.head_pitch = camera_pitch * 0.5;
+                        horse.steering_tick_boost();
+                        (
+                            Vector3::new(0.0, 0.0, 1.0),
+                            horse.steering_ridden_speed(),
+                        )
+                    } else {
                     // `AbstractHorse.getRiddenRotation` : lacet du cavalier,
                     // pitch divisé par deux. `Camel.getRiddenRotation`
                     // conserve la rotation courante tant qu'il refuse de
@@ -5830,8 +5910,6 @@ impl App {
                         // `Camel.tickRidden` : entrée avant → se lève.
                         horse.camel_tick_ridden(forward);
                     }
-                    let before = horse.position;
-                    let friction = 0.6;
                     if is_camel && horse.camel_refuse_to_move() && horse.on_ground {
                         // `Camel.travel` : au sol, assis/en transition, la
                         // composante horizontale est annulée.
@@ -5842,6 +5920,8 @@ impl App {
                         horse.ridden_speed_for(last_input.sprint)
                     } else {
                         horse.horse_ridden_speed()
+                    };
+                    (input, ridden_speed)
                     };
                     horse.horse_travel_ridden_speed(
                         input,
@@ -5861,9 +5941,15 @@ impl App {
                     let bz = horse.position.z.floor() as i32;
                     let below = world.get_block_world(bx, feet_y - 1, bz);
                     let inside = world.get_block_world(bx, feet_y, bz);
+                    // Le strider nage/ marche sur la lave (`strider_float`).
+                    let lava_passable = horse.kind == MobKind::Strider
+                        && (inside == crate::world::chunk::BLOCK_LAVA
+                            || below == crate::world::chunk::BLOCK_LAVA);
                     let mut landed_on_top = false;
                     if inside != crate::world::chunk::BLOCK_AIR
                         && inside != crate::world::chunk::BLOCK_WATER
+                        && !(horse.kind == MobKind::Strider
+                            && inside == crate::world::chunk::BLOCK_LAVA)
                     {
                         let top = (feet_y + 1) as f32;
                         if before.y >= top - 0.15 && horse.velocity.y <= 0.0 {
@@ -5881,6 +5967,8 @@ impl App {
                     if !landed_on_top {
                         if below != crate::world::chunk::BLOCK_AIR
                             && below != crate::world::chunk::BLOCK_WATER
+                            && !(horse.kind == MobKind::Strider
+                                && below == crate::world::chunk::BLOCK_LAVA)
                         {
                             let ground = feet_y as f32;
                             if horse.position.y <= ground {
@@ -5895,6 +5983,10 @@ impl App {
                     if horse.position.y < -64.0 {
                         horse.position.y = -64.0;
                         horse.velocity.y = 0.0;
+                    }
+                    if horse.kind == MobKind::Strider {
+                        let _ = lava_passable;
+                        horse.strider_float(&world);
                     }
                     }
                 }
@@ -6607,6 +6699,88 @@ impl App {
             // (`Player.isSecondaryUseActive` : accroupi traité plus haut.)
             if let Some(p) = &mut self.player {
                 p.riding = Some(VehicleRef::Horse(i));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// `Pig.mobInteract` / `Strider.mobInteract` (Pig.java:131-145,
+    /// Strider.java:390-411) : selle (`SaddleItem.interactLivingEntity`) ou
+    /// monte d'un animal sellé (main autre qu'une nourriture, non accroupi).
+    /// La nourriture est traitée avant par `try_interact_nearest_mob`.
+    pub fn interact_nearest_steerable(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        if self.player.is_some_and(|p| p.riding.is_some()) {
+            return false;
+        }
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let Some(i) = self
+            .mobs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                matches!(m.kind, MobKind::Pig | MobKind::Strider)
+                    && !m.baby
+                    && m.health > 0.0
+            })
+            .filter(|(_, m)| (m.position - p).magnitude2() <= 9.0)
+            .min_by(|a, b| {
+                (a.1.position - p)
+                    .magnitude2()
+                    .partial_cmp(&(b.1.position - p).magnitude2())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+        else {
+            return false;
+        };
+        let held = self.inventory.selected_stack();
+        let held_name = if held.is_empty() {
+            ""
+        } else if held.item {
+            crate::minecraft_data::item_name_by_id(held.id as u32).unwrap_or("")
+        } else {
+            crate::minecraft_data::block_name(held.id)
+        };
+        let is_food = match self.mobs[i].kind {
+            MobKind::Pig => matches!(held_name, "carrot" | "potato" | "beetroot"),
+            MobKind::Strider => held_name == "warped_fungus",
+            _ => false,
+        };
+        // Montée : `!isFood(hand) && isSaddled() && !isVehicle() &&
+        // !isSecondaryUseActive()`.
+        if !is_food && self.mobs[i].is_saddled() && !player.sneaking {
+            if let Some(p) = &mut self.player {
+                p.riding = Some(VehicleRef::Horse(i));
+            }
+            return true;
+        }
+        // `SaddleItem.interactLivingEntity` : `isAlive() && !isSaddled() &&
+        // isSaddleable()` → `equipSaddle(NEUTRAL)` (son 0,5/1,0) + shrunk.
+        if held_name == "saddle"
+            && self.mobs[i].is_alive()
+            && !self.mobs[i].is_saddled()
+            && self.mobs[i].is_saddleable()
+        {
+            let pos = self.mobs[i].position;
+            let sound = self.mobs[i].equip_saddle();
+            if let (Some(name), Some(a)) = (sound, &mut self.audio) {
+                a.play_named(
+                    name,
+                    crate::audio::SoundCategory::Neutral,
+                    [pos.x, pos.y + 0.5, pos.z],
+                    0.5,
+                    1.0,
+                );
+            }
+            if !self.game_mode.is_creative_like() {
+                self.inventory.consume_held();
             }
             return true;
         }
@@ -12630,5 +12804,108 @@ mod tests {
         );
         crate::world::block_entity::tnt::clear_primed();
         projectile::clear_projectiles();
+    }
+
+    /// Cochon : selle, monte, pilotage à la carotte sur bâton (avance
+    /// continue, lacet caméra), boost 1/3→140..=980 ticks, usure et casse en
+    /// canne à pêche.
+    #[test]
+    fn cochon_selle_monte_pilotage_et_boost_carotte() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xC0C0_u32;
+        let mut pig = Mob::new(MobKind::Pig, Vector3::new(p.x, p.y, p.z), &mut rng);
+        pig.on_ground = true;
+        app.mobs.push(pig);
+
+        let saddle = crate::minecraft_data::item_id_u16("saddle").expect("saddle");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(saddle, 1);
+        assert!(app.try_use_item(), "selle le cochon");
+        assert!(app.mobs[0].is_saddled());
+        assert!(app.inventory.slots[0].is_empty());
+
+        // Main vide : monte (`Pig.mobInteract`).
+        assert!(app.try_use_item(), "monte le cochon");
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Horse(0)));
+
+        // Sans carotte sur bâton : pas de contrôle, la monture reste en place.
+        let before = app.mobs[0].position;
+        app.player.as_mut().unwrap().camera.yaw = 90.0;
+        app.tick_vehicles();
+        assert!((app.mobs[0].position - before).magnitude() < 1e-5);
+
+        // Carotte sur bâton : lacet caméra + avance continue.
+        let carrot = crate::minecraft_data::item_id_u16("carrot_on_a_stick").unwrap();
+        app.inventory.slots[0] = ItemStack::new_item(carrot, 1);
+        app.player.as_mut().unwrap().camera.yaw = 90.0;
+        app.tick_vehicles();
+        assert!((app.mobs[0].yaw - 90.0).abs() < 1e-4);
+        assert!(app.mobs[0].position.z > before.z, "le cochon avance vers +Z");
+
+        // Utilisation en selle : boost et 1 point d'usure.
+        assert!(app.try_use_item(), "boost accepté");
+        assert!(app.mobs[0].pig.unwrap().boosting);
+        let total = app.mobs[0].pig.unwrap().boost_total;
+        assert!((140..=980).contains(&total), "boostTimeTotal {total}");
+        assert_eq!(app.inventory.slots[0].damage, 1);
+        assert_eq!(app.inventory.slots[0].count, 1);
+        // Déjà en boost : `boost()` faux → PASS (sans usure).
+        assert!(!app.try_use_item());
+        assert_eq!(app.inventory.slots[0].damage, 1);
+
+        // Casse : la pile devient une canne à pêche.
+        app.mobs[0].pig.as_mut().unwrap().boosting = false;
+        let max = ItemStack::new_item(carrot, 1).max_damage();
+        app.inventory.slots[0].damage = max - 1;
+        assert!(app.try_use_item(), "dernier point de durabilité");
+        let rod = crate::minecraft_data::item_id_u16("fishing_rod").unwrap();
+        assert!(app.inventory.slots[0].item);
+        assert_eq!(app.inventory.slots[0].id, rod);
+        assert_eq!(app.inventory.slots[0].count, 1);
+        assert_eq!(app.inventory.slots[0].damage, 0);
+        assert!(app.dismount_vehicle());
+    }
+
+    /// Strider : selle, monte, pilotage au champignon déformé sur bâton,
+    /// boost ; lâcher la selle à la mort (`Saddleable.dropEquipment`).
+    #[test]
+    fn strider_selle_pilotage_boost_et_drop_selle() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x57_57u32;
+        let mut strider = Mob::new(MobKind::Strider, Vector3::new(p.x, p.y, p.z), &mut rng);
+        strider.on_ground = true;
+        app.mobs.push(strider);
+
+        let saddle = crate::minecraft_data::item_id_u16("saddle").unwrap();
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(saddle, 1);
+        assert!(app.try_use_item(), "selle le strider");
+        assert!(app.mobs[0].is_saddled());
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!(app.try_use_item(), "monte le strider");
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Horse(0)));
+
+        let fungus = crate::minecraft_data::item_id_u16("warped_fungus_on_a_stick").unwrap();
+        app.inventory.slots[0] = ItemStack::new_item(fungus, 1);
+        let before = app.mobs[0].position;
+        app.player.as_mut().unwrap().camera.yaw = 0.0;
+        app.tick_vehicles();
+        assert!(app.mobs[0].position.x > before.x, "avance vers +X (lacet 0)");
+        assert!(app.try_use_item(), "boost du strider");
+        assert!(app.mobs[0].strider.unwrap().steering.boosting);
+        assert_eq!(app.inventory.slots[0].damage, 1);
+        assert!(app.dismount_vehicle());
+
+        // Mort sellée : la selle tombe au sol.
+        app.mobs[0].health = 0.0;
+        let items_before = app.items.len();
+        app.update_mobs();
+        assert!(
+            app.items.len() > items_before
+                && app.items.iter().any(|it| it.item_id == saddle),
+            "selle lâchée à la mort"
+        );
     }
 }

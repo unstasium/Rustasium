@@ -637,13 +637,31 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
     } else {
         models::template(data.model)
     };
+    // `LivingEntityRenderer.setupRotations` : `isShaking` (Strider :
+    // `isSuffocating`) ajoute `cos(tickCount × 3,25) × π × 0,4` degrés au
+    // lacet du corps ; la tête garde son orientation absolue.
+    let mut data = *data;
+    if data.model == ModelKind::Strider && visuals.animation.strider_suffocating {
+        let shake = ((visuals.animation.age_in_ticks * 3.25).cos()
+            * std::f32::consts::PI
+            * 0.4) as f32;
+        data.yaw += shake;
+        data.head_yaw -= shake;
+    }
+    let data = &data;
     let transform = model::world_transform(data);
     let pose = animation::pose_ext(data, &visuals.animation);
     let tex_size = models::tex_size(data.model);
     let (vertices, indices) = model::model_vertices_ext(model, tex_size, transform, &pose);
 
     let mut layers = Vec::new();
-    let base_path = if visuals.variant.matches_kind(data.model) {
+    let base_path = if data.model == ModelKind::Strider
+        && visuals.animation.strider_suffocating
+    {
+        // `StriderRenderer.getTextureLocation` : `strider_cold.png` quand
+        // `Strider.isSuffocating()`.
+        "minecraft/textures/entity/strider/strider_cold.png"
+    } else if visuals.variant.matches_kind(data.model) {
         // Renard endormi : texture `*_sleep.png` dédiée.
         if visuals.animation.sleeping {
             if let EntityVariant::Fox(fox) = visuals.variant {
@@ -668,6 +686,26 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
         indices: indices.clone(),
         item_atlas: false,
     });
+
+    // `SaddleLayer` (`PigRenderer.java:18-20`, `StriderRenderer.java:24`) :
+    // même modèle que l'entité, texture `pig_saddle.png`/`strider_saddle.png`
+    // dès que `Saddleable.isSaddled()`.
+    if visuals.animation.saddled {
+        let saddle_path = match data.model {
+            ModelKind::Pig => Some("minecraft/textures/entity/pig/pig_saddle.png"),
+            ModelKind::Strider => Some("minecraft/textures/entity/strider/strider_saddle.png"),
+            _ => None,
+        };
+        if let Some(path) = saddle_path {
+            layers.push(EntityLayer {
+                texture_path: path.to_string(),
+                tint: variants::NO_TINT,
+                vertices: vertices.clone(),
+                indices: indices.clone(),
+                item_atlas: false,
+            });
+        }
+    }
 
     // `EnderEyesLayer` (EndermanRenderer.java:27-29) : seconde passe avec la
     // texture `enderman_eyes.png` (RenderType.eyes émissif en Vanilla ; pas de
@@ -1865,4 +1903,52 @@ mod tests {
         );
     }
 
+
+    /// `SaddleLayer` cochon/strider et `StriderRenderer` froid : couleur du
+    /// strider quand `isSuffocating()`, tremblement de `setupRotations`, et
+    /// couche de selle superposée seulement si `saddled`.
+    #[test]
+    fn couches_selle_pig_strider_et_texture_froide() {
+        let data = |model| EntityRenderData {
+            model,
+            position: [0.0; 3],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale: 1.0,
+        };
+        let pig = data(ModelKind::Pig);
+        let plain = entity_layers_ext(&pig, &EntityVisualData::default());
+        assert_eq!(plain.len(), 1);
+        let mut vis = EntityVisualData::default();
+        vis.animation.saddled = true;
+        let saddled = entity_layers_ext(&pig, &vis);
+        assert_eq!(saddled.len(), 2, "base + selle");
+        assert_eq!(
+            saddled[1].texture_path,
+            "minecraft/textures/entity/pig/pig_saddle.png"
+        );
+
+        let strider = data(ModelKind::Strider);
+        let mut cold = EntityVisualData::default();
+        cold.animation.saddled = true;
+        cold.animation.strider_suffocating = true;
+        let cold_layers = entity_layers_ext(&strider, &cold);
+        assert_eq!(
+            cold_layers[0].texture_path,
+            "minecraft/textures/entity/strider/strider_cold.png"
+        );
+        assert_eq!(
+            cold_layers[1].texture_path,
+            "minecraft/textures/entity/strider/strider_saddle.png"
+        );
+        // `isShaking` : le lacet du corps est décalé de cos(ticks × 3,25)·π·0,4.
+        let warm = entity_layers_ext(&strider, &EntityVisualData::default());
+        assert_ne!(
+            cold_layers[0].vertices[0].position,
+            warm[0].vertices[0].position
+        );
+    }
 }

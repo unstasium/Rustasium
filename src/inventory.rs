@@ -506,6 +506,11 @@ pub fn item_max_damage(stack: ItemStack) -> u16 {
             Some("elytra") => return crate::entity::health::ELYTRA_MAX_DAMAGE,
             // `Items.BRUSH = new BrushItem((new Item.Properties()).durability(64))`.
             Some("brush") => return 64,
+            // `Items.CARROT_ON_A_STICK = new FoodOnAStickItem<>(...durability(25)...)`
+            // (`Items.java:754`) et `WARPED_FUNGUS_ON_A_STICK` `.durability(100)`
+            // (`Items.java:755`).
+            Some("carrot_on_a_stick") => return 25,
+            Some("warped_fungus_on_a_stick") => return 100,
             _ => {}
         }
     }

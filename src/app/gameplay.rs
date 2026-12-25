@@ -7505,6 +7505,11 @@ impl App {
         if self.interact_nearest_horse() {
             return true;
         }
+        // Cochon/strider : selle ou monte (`Pig/Strider.mobInteract`), après
+        // le nourrissage de `try_interact_nearest_mob`.
+        if self.interact_nearest_steerable() {
+            return true;
+        }
         // Véhicules : un clic droit près d'un bateau/wagonnet libre fait monter
         // le joueur (id local `0`), comme `Entity.interact` Vanilla.
         if self.board_nearest_vehicle() {
@@ -7537,6 +7542,14 @@ impl App {
         // `ItemCooldowns.isOnCooldown` (`ServerPlayerGameMode.useItem`).
         if self.player_health.item_cooldown(stack.id) > 0 {
             return false;
+        }
+        // Objet-au-bout-d'un-bâton (`FoodOnAStickItem.use`) : boost de la
+        // monture pilotée (`Pig` avec carotte, `Strider` avec champignon
+        // déformé), usure de 1 et remplacement par une canne si cassé.
+        if stack.item
+            && matches!(held_name, "carrot_on_a_stick" | "warped_fungus_on_a_stick")
+        {
+            return self.use_food_on_a_stick(held_name);
         }
         // Bouteille de verre (`BottleItem.use`) : source d'eau à portée →
         // potion d'eau.
@@ -9207,6 +9220,50 @@ impl App {
             let ev = crate::audio::mob_event(kind.path(), crate::audio::MobSoundAction::Ambient)
                 .unwrap_or(crate::audio::SoundEvent::MobAmbient);
             a.play_at(ev, pos);
+        }
+        true
+    }
+
+    /// `FoodOnAStickItem.use` (FoodOnAStickItem.java:27-49) : si le joueur
+    /// monte un cochon/strider sellé du bon type (`getControlledVehicle`) et
+    /// que `ItemSteerable.boost(random)` réussit → boost de 140..=980 ticks,
+    /// `hurtAndBreak(1)` (Solidité/Unbreakable via `ItemMeta`) ; si l'objet
+    /// casse, le slot devient une `fishing_rod` portant le même tag. Sinon
+    /// `awardStat(ITEM_USED)` et `PASS` (`false`).
+    fn use_food_on_a_stick(&mut self, held_name: &str) -> bool {
+        let expected = if held_name == "carrot_on_a_stick" {
+            crate::entity::registry::MobKind::Pig
+        } else {
+            crate::entity::registry::MobKind::Strider
+        };
+        let boosted = match self.player.and_then(|p| p.riding) {
+            Some(crate::world::vehicle::VehicleRef::Horse(i)) => self
+                .mobs
+                .get_mut(i)
+                .filter(|mob| mob.kind == expected && mob.is_saddled())
+                .is_some_and(|mob| mob.steering_boost()),
+            _ => false,
+        };
+        if !boosted {
+            let stack = self.inventory.selected_stack();
+            self.award_stat_item_used(stack);
+            return false;
+        }
+        let slot = self.inventory.hotbar_selected;
+        let old_meta = self.inventory.meta_cloned(slot);
+        let mut rng = self.rng;
+        let broke = self.inventory.damage_held_unbreaking(1, &mut rng);
+        self.rng = rng;
+        if broke {
+            if let Some(rod) = item_id("fishing_rod") {
+                self.inventory.slots[slot] = ItemStack::new_item(rod, 1);
+                if let Some(mut meta) = old_meta {
+                    meta.damage = 0;
+                    self.inventory.set_meta(slot, Some(meta));
+                } else {
+                    self.inventory.set_meta(slot, None);
+                }
+            }
         }
         true
     }

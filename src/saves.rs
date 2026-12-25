@@ -7648,4 +7648,30 @@ mod tests {
         let old: SavedMob = serde_json::from_str("{}").unwrap();
         assert!(!old.from_bucket, "ancien save rétrocompatible");
     }
+
+    /// `ItemBasedSteering` cochon/strider : la selle (`Saddle`) persiste via
+    /// `goal_nbt` dans `SavedMob` (JSON natif) et se relit dans le mob.
+    #[test]
+    fn mob_selle_cochon_et_strider_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        let mut rng = 41u32;
+        for kind in [MobKind::Pig, MobKind::Strider] {
+            let mut mob = Mob::new(kind, cgmath::Vector3::new(1.0, 64.0, 2.0), &mut rng);
+            assert!(!mob.is_saddled());
+            let saved = SavedMob::from_mob(&mob);
+            assert!(saved.goal_nbt.is_some(), "Saddle booléen écrit");
+            let back = saved.to_mob(&mut rng).expect("mob relu");
+            assert!(!back.is_saddled());
+
+            mob.equip_saddle();
+            assert!(mob.is_saddled());
+            let saved = SavedMob::from_mob(&mob);
+            let json = serde_json::to_string(&saved).unwrap();
+            let parsed: SavedMob = serde_json::from_str(&json).unwrap();
+            let back = parsed.to_mob(&mut rng).expect("mob sellé relu");
+            assert!(back.is_saddled(), "{kind:?} sellé après sauvegarde");
+        }
+    }
 }
