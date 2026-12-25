@@ -250,6 +250,17 @@ pub enum SoundEvent {
     /// Bougie éteinte (`block.candle.extinguish`,
     /// `block/candle/extinguish*`).
     CandleExtinguish,
+    /// Impact de projectile sur l'améthyste (`block.amethyst_block.hit`).
+    AmethystBlockHit,
+    /// Tintement d'améthyste (`block.amethyst_block.chime`,
+    /// `block/amethyst/shimmer`, volume d'entrée 0.2).
+    AmethystBlockChime,
+    /// Grande dripleaf qui bascule (`block.big_dripleaf.tilt_down`).
+    BigDripleafTiltDown,
+    /// Grande dripleaf qui se redresse (`block.big_dripleaf.tilt_up`).
+    BigDripleafTiltUp,
+    /// Tonnerre de trident (`item.trident.thunder`, volume d'appel 5.0).
+    TridentThunder,
     /// Conduit activé (`block.conduit.activate`).
     ConduitActivate,
     /// Conduit désactivé (`block.conduit.deactivate`).
@@ -2661,6 +2672,86 @@ impl SoundEvent {
                 true,
                 false,
                 Synth::block(Material::Plant, Action::Splash),
+            ),
+            SoundEvent::AmethystBlockHit => sound(
+                SoundName("block.amethyst_block.hit", ""),
+                &[
+                    "block/amethyst/step1",
+                    "block/amethyst/step2",
+                    "block/amethyst/step3",
+                    "block/amethyst/step4",
+                    "block/amethyst/step5",
+                    "block/amethyst/step6",
+                    "block/amethyst/step7",
+                    "block/amethyst/step8",
+                    "block/amethyst/step9",
+                    "block/amethyst/step10",
+                    "block/amethyst/step11",
+                    "block/amethyst/step12",
+                ],
+                SoundCategory::Blocks,
+                // `AmethystBlock.onProjectileHit` : volume 1.0, pitch
+                // `0.5 + rand × 1.2` (passé par l'appelant).
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Glass, Action::Break),
+            ),
+            SoundEvent::AmethystBlockChime => sound(
+                SoundName("block.amethyst_block.chime", ""),
+                &["block/amethyst/shimmer"],
+                SoundCategory::Blocks,
+                // Entrée `sounds.json` volume 0.2 ; l'appel passe 1.0.
+                0.2,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Glass, Action::Place),
+            ),
+            SoundEvent::BigDripleafTiltDown => sound(
+                SoundName("block.big_dripleaf.tilt_down", ""),
+                &[
+                    "block/big_dripleaf/tilt_down1",
+                    "block/big_dripleaf/tilt_down2",
+                    "block/big_dripleaf/tilt_down3",
+                    "block/big_dripleaf/tilt_down4",
+                    "block/big_dripleaf/tilt_down5",
+                ],
+                SoundCategory::Blocks,
+                // `BigDripleafBlock.playTiltSound` : volume 1.0, pitch
+                // `randomBetween(0.8, 1.2)` (passé par l'appelant).
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Plant, Action::Place),
+            ),
+            SoundEvent::BigDripleafTiltUp => sound(
+                SoundName("block.big_dripleaf.tilt_up", ""),
+                &[
+                    "block/big_dripleaf/tilt_up1",
+                    "block/big_dripleaf/tilt_up2",
+                    "block/big_dripleaf/tilt_up3",
+                    "block/big_dripleaf/tilt_up4",
+                ],
+                SoundCategory::Blocks,
+                1.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Plant, Action::Place),
+            ),
+            SoundEvent::TridentThunder => sound(
+                SoundName("item.trident.thunder", ""),
+                &["item/trident/thunder1", "item/trident/thunder2"],
+                SoundCategory::Weather,
+                // `LightningRodBlock.onProjectileHit` : volume 5.0, pitch 1.0.
+                5.0,
+                1.0,
+                true,
+                false,
+                Synth::block(Material::Lava, Action::Break),
             ),
 
             // ── Objets ──────────────────────────────────────────────────────

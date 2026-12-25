@@ -2,6 +2,67 @@
 
 ## [Unreleased]
 
+### Impacts de projectiles sur les blocs et grande dripleaf
+- **`Projectile.onHitBlock` complet** : `ProjectileBlockHit` porte désormais la
+  face, le point d'impact, la vitesse, l'espèce de projectile et `channeling` ;
+  il est publié par les flèches/lancés, les boules de feu (`Fireball`/
+  `SmallFireball`), le crachat de lama et le projectile de shulker, puis
+  dispatché par le nouveau module `world::projectile_hit` depuis
+  `app::mobs::update_projectiles`.
+- **Hooks `BlockBehaviour.onProjectileHit` Vanilla** :
+  - cloche (`BellBlock.isProperHit` : face horizontale, `localY ≤ 0.8124`,
+    axe selon `attachment`/`facing`, déclenche un tintement `pending_bells`) ;
+  - bougies et gâteaux à bougie (`AbstractCandleBlock` : projectile en feu →
+    `lit=true`, sans son) ;
+  - améthyste (`amethyst_block`, `budding_amethyst`, cristaux/bourgeons) :
+    `block.amethyst_block.hit` puis `.chime`, volume 1,0, pitch
+    `0,5 + rand × 1,2` ;
+  - fleur de chorus : destruction par un projectile du tag
+    `#minecraft:impact_projectiles` avec `mayInteract` ;
+  - pointe de dripstone : destruction par un trident à vitesse `> 0,6` ;
+  - paratonnerre : orage + trident Channeling + ciel visible → éclair au-dessus
+    du bloc et son `item.trident.thunder` (volume 5,0) ;
+  - bloc cible : mise à jour redstone exacte (`power` 1..15, décroissance 20
+    ticks pour une `AbstractArrow` sinon 8) et événement `target_hit`
+    (advancement `bullseye`) quand le joueur est propriétaire.
+- **Application (`app::mobs`)** : sons via `play_at_varied`, drops + son +
+  particules de casse des blocs détruits, ajout des éclairs déclenchés,
+  événement d'advancement `target_hit` et remaillage des chunks touchés.
+- **Grande dripleaf** (`world/block/big_dripleaf.rs`) : états `tilt`
+  `none`/`unstable`/`partial`/`full`, délais planifiés 10/10/100 ticks,
+  `entityInside` pour le joueur au sol au-dessus de `y + 0,6875`, remise à zéro
+  par signal voisin, impact de projectile direct en `full`, sons
+  `block.big_dripleaf.tilt_down`/`tilt_up` via `World::pending_block_sounds`,
+  placement et `performBonemeal` ; dispatch dans `block::scheduled_tick`,
+  `block::block_neighbor_update` et le scan d'AABB du joueur.
+- **Audio** : nouveaux `SoundEvent` `AmethystBlockHit`, `AmethystBlockChime`,
+  `BigDripleafTiltDown`, `BigDripleafTiltUp`, `TridentThunder` avec fichiers
+  `sounds.json` réels.
+- **Écarts restants documentés** : statistiques `Stats.TARGET_HIT` et
+  `Stats.BELL_RING` non incrémentées (pas de `StatsCounter` complet) ;
+  `GameEvent.BLOCK_CHANGE` des bascules de dripleaf non émis ; projectiles du
+  runtime de boss (`DragonFireball`/`WitherSkull`) sans `ProjectileBlockHit` ;
+  `FireworkRocket` sans explosion ne publie pas `block_hit` ; `entityInside`
+  de la grande dripleaf pour les mobs non câblé (joueur seulement).
+
+### Foudre : paratonnerre et désoxydation du cuivre
+- **`world/lightning_strike.rs`** : `LightningBolt.powerLightningRod` +
+  `clearCopperOnLightningStrike` — alimentation du paratonnerre via
+  `redstone::lightning_strike`, cible derrière le paratonnerre
+  (`facing.getOpposite()`), remise du cuivre à `getFirst`, puis marches
+  aléatoires `nextInt(3)+3` × `nextInt(8)+1` avec 10 tirages
+  `randomInCube(±1)` et régression `getPrevious` d'une étape par pas ;
+  événements de particules `levelEvent 3002`.
+- **Cuivre** : `previous_block`, `previous_state`, `first_block`,
+  `first_state` (`withPropertiesOf` conservé pour escaliers/dalles).
+- **Application (`app::mobs::tick_lightning`)** : au premier tick de chaque
+  éclair, déclenche le hook bloc, émet `GameEvent.LightningStrike`, demande le
+  remaillage et émet les particules `ElectricSpark` (axe 10..=19 pour un
+  paratonnerre, faces 3..=5 pour le cuivre nettoyé).
+- **Écarts documentés** : PRNG xorshift du moteur au lieu de
+  `LegacyRandomSource` ; redirection de la cible d'un éclair naturel vers un
+  paratonnerre POI (`ServerLevel.findLightningRod`) non portée.
+
 ### Lamas : force (`Strength`), stockage `3 × force` et tapis dans le menu
 - **Modèle** : `Mob::llama_strength` (1..=5, tir `nextFloat() < 0,04 ? 5 : 3`
   puis `1 + nextInt(base)` au spawn), `set_llama_strength` redimensionne le

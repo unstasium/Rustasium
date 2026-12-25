@@ -1711,7 +1711,9 @@ impl App {
         )> = Vec::new();
 
         let world_arc = self.world.clone();
+        let mut world_dimension = String::from("minecraft:overworld");
         if let Ok(world) = world_arc.lock() {
+            world_dimension = world.dimension_key.as_str().to_string();
             let player_target = if targetable { Some(&player) } else { None };
             let health = &mut self.player_health;
             let player_mut = &mut self.player;
@@ -1969,7 +1971,24 @@ impl App {
         if !block_impacts.is_empty() {
             let mob_griefing = self.game_rules.get("mobGriefing") != 0;
             let player_may_interact = self.game_mode.can_interact();
+            let thundering = self.weather >= 2;
             let mut changed_positions: Vec<(i32, i32, i32)> = Vec::new();
+            let mut hit_sounds: Vec<(
+                crate::audio::SoundEvent,
+                [f32; 3],
+                f32,
+                f32,
+            )> = Vec::new();
+            let mut destroyed_blocks: Vec<
+                crate::world::projectile_hit::ProjectileDestroyedBlock,
+            > = Vec::new();
+            let mut lightning_strikes: Vec<
+                crate::world::projectile_hit::ProjectileLightningStrike,
+            > = Vec::new();
+            let mut target_hits: Vec<
+                crate::world::projectile_hit::ProjectileTargetHit,
+            > = Vec::new();
+            let mut hit_rng = self.rng;
             if let Ok(mut world) = world_arc.lock() {
                 for (hit, owner_player, owner) in block_impacts {
                     let may_interact = if owner_player {
@@ -1977,10 +1996,9 @@ impl App {
                     } else {
                         mob_griefing
                     };
-                    if !hit.on_fire || !may_interact {
-                        continue;
-                    }
                     let pos = hit.pos;
+                    // `TntBlock.onProjectileHit` et `CampfireBlock.onProjectileHit`
+                    // (exigent `isOnFire` et `mayInteract`).
                     let tnt = crate::world::block_entity::tnt::on_projectile_hit(
                         &mut world,
                         pos,
@@ -1995,13 +2013,111 @@ impl App {
                             hit.on_fire,
                             may_interact,
                         );
-                    if tnt || campfire {
+                    let outcome = crate::world::projectile_hit::on_projectile_hit(
+                        &mut world,
+                        &hit,
+                        may_interact,
+                        owner_player,
+                        thundering,
+                        &mut hit_rng,
+                    );
+                    if tnt
+                        || campfire
+                        || !outcome.dirty.is_empty()
+                        || !outcome.destroyed.is_empty()
+                        || !outcome.lightning_strikes.is_empty()
+                    {
                         changed_positions.push(pos);
+                    }
+                    for sound in outcome.sounds {
+                        use crate::audio::SoundEvent;
+                        use crate::world::projectile_hit::ProjectileHitSoundKind as K;
+                        let event = match sound.kind {
+                            K::AmethystBlockHit => SoundEvent::AmethystBlockHit,
+                            K::AmethystBlockChime => SoundEvent::AmethystBlockChime,
+                            K::BigDripleafTiltDown => SoundEvent::BigDripleafTiltDown,
+                            K::TridentThunder => SoundEvent::TridentThunder,
+                        };
+                        hit_sounds.push((event, sound.pos, sound.volume, sound.pitch));
+                    }
+                    destroyed_blocks.extend(outcome.destroyed);
+                    lightning_strikes.extend(outcome.lightning_strikes);
+                    if let Some(target) = outcome.target_hit {
+                        target_hits.push(target);
                     }
                 }
             }
+            self.rng = hit_rng;
             for (x, _, z) in changed_positions {
                 self.request_remesh(x, z);
+            }
+            for (event, pos, volume, pitch) in hit_sounds {
+                if let Some(a) = &mut self.audio {
+                    a.play_at_varied(event, pos, volume, pitch);
+                }
+            }
+            for block in destroyed_blocks {
+                let pos = block.pos;
+                let center = [
+                    pos.0 as f32 + 0.5,
+                    pos.1 as f32 + 0.5,
+                    pos.2 as f32 + 0.5,
+                ];
+                self.spawn_drops_state(block.block, block.state, None, pos.0, pos.1, pos.2);
+                if let Some(a) = &mut self.audio {
+                    a.play_block(
+                        block.block,
+                        crate::audio::BlockAction::Break,
+                        center,
+                    );
+                }
+                if let Some(r) = &mut self.renderer {
+                    r.particles_mut().spawn_block_break(
+                        block.block,
+                        Vector3::new(center[0], center[1], center[2]),
+                    );
+                }
+            }
+            for strike in lightning_strikes {
+                let mut rng = self.rng;
+                let pos = Vector3::new(strike.pos[0], strike.pos[1], strike.pos[2]);
+                let bolt = LightningBolt::new(pos, false, &mut rng);
+                self.worlds.lightnings.push(bolt);
+                self.rng = rng;
+            }
+            if !target_hits.is_empty() {
+                use crate::advancements::{
+                    EntityFlagsSnapshot, EntitySnapshot, EntitySnapshotFull, LocationSnapshot,
+                };
+                let player_reference = self.player.map(|p| {
+                    (
+                        p.position.x as f64,
+                        p.position.y as f64,
+                        p.position.z as f64,
+                    )
+                });
+                for target in target_hits {
+                    if !target.by_player {
+                        continue;
+                    }
+                    let snapshot = EntitySnapshotFull {
+                        base: EntitySnapshot {
+                            kind: target.projectile_kind.to_string(),
+                            location: Some(LocationSnapshot {
+                                x: target.hit_point[0] as f64,
+                                y: target.hit_point[1] as f64,
+                                z: target.hit_point[2] as f64,
+                                dimension: world_dimension.clone(),
+                                ..LocationSnapshot::default()
+                            }),
+                            flags: Some(EntityFlagsSnapshot::default()),
+                            reference: player_reference,
+                            ..EntitySnapshot::default()
+                        },
+                        ..EntitySnapshotFull::default()
+                    };
+                    self.advancement_target_hit(snapshot, target.signal);
+                }
             }
         }
         // `LargeFireball.onHit` (`Level.explode(..., mobGriefing, MOB)`) et
@@ -2557,6 +2673,8 @@ impl App {
         let bolts = std::mem::take(&mut self.worlds.lightnings);
         let fire_allowed = self.worlds.difficulty >= 2
             && self.game_rules.get("doFireTick") != 0;
+        let mut spark_events: Vec<crate::world::lightning_strike::SparkEvent> = Vec::new();
+        let mut lightning_remesh: Vec<(i32, i32)> = Vec::new();
 
         for mut bolt in bolts {
             let tick = bolt.tick(&mut rng);
@@ -2568,6 +2686,32 @@ impl App {
                 if let Some(a) = &mut self.audio {
                     a.play_at(crate::audio::SoundEvent::WeatherThunder, pos);
                     a.play_at(crate::audio::SoundEvent::LightningImpact, pos);
+                }
+                // `LightningBolt.tick` serveur, `life == 2` :
+                // `powerLightningRod()` + `clearCopperOnLightningStrike`.
+                let strike_pos = bolt.strike_block();
+                if let Ok(mut world) = self.world.lock() {
+                    let outcome = crate::world::lightning_strike::on_lightning_strike(
+                        &mut world,
+                        strike_pos,
+                        &mut rng,
+                    );
+                    spark_events.extend(outcome.sparks);
+                    for p in outcome.copper_cleaned {
+                        lightning_remesh.push((p.0, p.2));
+                    }
+                    if outcome.rod_powered {
+                        lightning_remesh.push((strike_pos.0, strike_pos.2));
+                    }
+                    let _ = crate::world::game_event::emit(
+                        &mut world,
+                        crate::world::game_event::GameEvent::LightningStrike,
+                        [pos[0] as f64, pos[1] as f64, pos[2] as f64],
+                        crate::world::game_event::GameEventContext::new(
+                            false,
+                            None,
+                        ),
+                    );
                 }
             }
 
@@ -2629,6 +2773,16 @@ impl App {
 
         self.worlds.lightnings = alive;
         self.rng = rng;
+        for (x, z) in lightning_remesh {
+            self.request_remesh(x, z);
+        }
+        if !spark_events.is_empty() {
+            let mut rng = self.rng;
+            if let Some(renderer) = &mut self.renderer {
+                spawn_electric_sparks(renderer, &mut rng, &spark_events);
+            }
+            self.rng = rng;
+        }
         damage
     }
 
@@ -6937,6 +7091,101 @@ fn douse_fire_at(world: &mut World, pos: (i32, i32, i32)) {
     {
         if let Some(unlit) = crate::world::block::state_with_over(state, &[("lit", "false")]) {
             world.set_state_world(pos.0, pos.1, pos.2, unlit);
+        }
+    }
+}
+
+/// `LevelEvent 3002` : particules `ELECTRIC_SPARK` d'un impact de foudre
+/// (`ParticleUtils.spawnParticlesAlongAxis` pour un paratonnerre, sinon
+/// `spawnParticlesOnBlockFaces` pour les blocs de cuivre nettoyés).
+fn spawn_electric_sparks(
+    renderer: &mut crate::render::Renderer,
+    rng: &mut u32,
+    events: &[crate::world::lightning_strike::SparkEvent],
+) {
+    use crate::render::particles::ParticleKind;
+    let next_double = |rng: &mut u32, min: f32, max: f32| -> f32 {
+        min + crate::entity::rand01(rng) * (max - min)
+    };
+    let particles = renderer.particles_mut();
+    for event in events {
+        let center = cgmath::Vector3::new(
+            event.pos.0 as f32 + 0.5,
+            event.pos.1 as f32 + 0.5,
+            event.pos.2 as f32 + 0.5,
+        );
+        if event.data >= 0 {
+            // `spawnParticlesAlongAxis(axis, level, pos, 0.125, ELECTRIC_SPARK, UniformInt.of(10, 19))`.
+            let axis = event.data;
+            let (flag_x, flag_y, flag_z) = (axis == 0, axis == 1, axis == 2);
+            let spacing = 0.125f32;
+            let count = crate::entity::rand_int(rng, 10) + 10;
+            for _ in 0..count {
+                let p = cgmath::Vector3::new(
+                    center.x
+                        + next_double(rng, -1.0, 1.0)
+                            * if flag_x { 0.5 } else { spacing },
+                    center.y
+                        + next_double(rng, -1.0, 1.0)
+                            * if flag_y { 0.5 } else { spacing },
+                    center.z
+                        + next_double(rng, -1.0, 1.0)
+                            * if flag_z { 0.5 } else { spacing },
+                );
+                let v = cgmath::Vector3::new(
+                    if flag_x { next_double(rng, -1.0, 1.0) } else { 0.0 },
+                    if flag_y { next_double(rng, -1.0, 1.0) } else { 0.0 },
+                    if flag_z { next_double(rng, -1.0, 1.0) } else { 0.0 },
+                );
+                particles.spawn_with_velocity(ParticleKind::ElectricSpark, p, v);
+            }
+        } else {
+            // `spawnParticlesOnBlockFaces(..., UniformInt.of(3, 5))` : 6 faces.
+            let dirs: [([f32; 3], [f32; 3]); 6] = [
+                ([0.0, -1.0, 0.0], [0.0, -1.0, 0.0]),
+                ([0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+                ([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]),
+                ([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]),
+                ([-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]),
+                ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            ];
+            for (_, normal) in dirs {
+                let count = crate::entity::rand_int(rng, 3) + 3;
+                for _ in 0..count {
+                    let speed = [
+                        next_double(rng, -0.5, 0.5),
+                        next_double(rng, -0.5, 0.5),
+                        next_double(rng, -0.5, 0.5),
+                    ];
+                    let offset = 0.55f32;
+                    let p = cgmath::Vector3::new(
+                        center.x
+                            + if normal[0] == 0.0 {
+                                next_double(rng, -0.5, 0.5)
+                            } else {
+                                normal[0] * offset
+                            },
+                        center.y
+                            + if normal[1] == 0.0 {
+                                next_double(rng, -0.5, 0.5)
+                            } else {
+                                normal[1] * offset
+                            },
+                        center.z
+                            + if normal[2] == 0.0 {
+                                next_double(rng, -0.5, 0.5)
+                            } else {
+                                normal[2] * offset
+                            },
+                    );
+                    let v = cgmath::Vector3::new(
+                        if normal[0] == 0.0 { speed[0] } else { 0.0 },
+                        if normal[1] == 0.0 { speed[1] } else { 0.0 },
+                        if normal[2] == 0.0 { speed[2] } else { 0.0 },
+                    );
+                    particles.spawn_with_velocity(ParticleKind::ElectricSpark, p, v);
+                }
+            }
         }
     }
 }
@@ -11771,6 +12020,106 @@ mod tests {
         tnt::clear_primed();
         tnt::clear_pending_fx();
         crate::world::block_entity::forget((13, y, 8));
+        projectile::clear_projectiles();
+    }
+
+    /// `Projectile.onHitBlock` → `BlockBehaviour.onProjectileHit` dans
+    /// `update_projectiles` : la flèche sur la cible met `power=15` (centre) et
+    /// déclenche le hook, la flèche en feu allume une bougie, et un tir
+    /// horizontal sur la face d'une cloche la fait sonner.
+    #[test]
+    fn projectile_impact_cible_bougie_et_cloche_dans_update_projectiles() {
+        assert!(crate::minecraft_data::init());
+        let _ = crate::redstone::install_block_registry(
+            crate::minecraft_data::id_by_name,
+            crate::minecraft_data::block_name,
+        );
+        let _ = crate::redstone::install_state_accessors(
+            crate::world::block::property,
+            crate::world::block::state_with_over,
+            crate::world::block::default_state,
+        );
+        let mut app = flat_app();
+        app.audio = None;
+        app.mob_spawn_cooldown = i32::MAX;
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let y = p.y as i32;
+        let target_id = crate::minecraft_data::id_by_name("target").unwrap();
+        let candle_id = crate::minecraft_data::id_by_name("candle").unwrap();
+        let bell_id = crate::minecraft_data::id_by_name("bell").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(12, y, 8, target_id);
+            w.set_state_world_no_update(
+                13,
+                y,
+                8,
+                crate::world::block::state_with(candle_id, &[("candles", "1"), ("lit", "false"), ("waterlogged", "false")]).unwrap(),
+            );
+            w.set_state_world_no_update(
+                14,
+                y,
+                8,
+                crate::world::block::state_with(
+                    bell_id,
+                    &[("attachment", "floor"), ("facing", "north"), ("powered", "false")],
+                )
+                .unwrap(),
+            );
+        }
+        let mut rng = 97u32;
+        let mut make_arrow = |pos: Vector3<f32>, vel: Vector3<f32>, dir: Vector3<f32>| {
+            let mut a = projectile::Projectile::arrow_from_player(
+                Point3::new(pos.x, pos.y, pos.z),
+                dir,
+                1.0,
+                false,
+                Vector3::new(0.0, 0.0, 0.0),
+                true,
+                &mut rng,
+            );
+            a.position = pos;
+            a.prev_position = pos;
+            a.velocity = vel;
+            a
+        };
+        let target_arrow = make_arrow(
+            Vector3::new(12.5, y as f32 + 2.2, 8.5),
+            Vector3::new(0.0, -0.5, 0.0),
+            Vector3::new(0.0, -1.0, 0.0),
+        );
+        projectile::spawn_projectile(target_arrow);
+        let mut flame_arrow = make_arrow(
+            Vector3::new(13.5, y as f32 + 2.2, 8.5),
+            Vector3::new(0.0, -0.5, 0.0),
+            Vector3::new(0.0, -1.0, 0.0),
+        );
+        flame_arrow.fire_ticks = 2000;
+        projectile::spawn_projectile(flame_arrow);
+        let bell_arrow = make_arrow(
+            Vector3::new(14.5, y as f32 + 0.3, 10.0),
+            Vector3::new(0.0, 0.0, -0.5),
+            Vector3::new(0.0, 0.0, -1.0),
+        );
+        projectile::spawn_projectile(bell_arrow);
+        for _ in 0..14 {
+            app.update_projectiles();
+        }
+        {
+            let mut w = app.world.lock().unwrap();
+            assert_eq!(
+                crate::world::block::property(w.get_state_world(12, y, 8), "power"),
+                Some("15"),
+                "cible au centre : puissance 15"
+            );
+            assert_eq!(
+                crate::world::block::property(w.get_state_world(13, y, 8), "lit"),
+                Some("true"),
+                "bougie allumée par flèche en feu"
+            );
+            assert_eq!(w.take_bell_events(), vec![(14, y, 8)], "cloche sonnée");
+        }
         projectile::clear_projectiles();
     }
 

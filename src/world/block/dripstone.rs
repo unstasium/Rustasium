@@ -51,8 +51,9 @@
 //     `destroyBlock` d'une stalagmite non supportée (le monde ne porte pas
 //     les drops ; `onBrokenAfterFall`/drop d'atterrissage passent par le
 //     système d'items de l'app) ;
-//   - pas de `animateTick` (particules de goutte) ni de `onProjectileHit`
-//     (trident) ;
+//   - pas de `animateTick` (particules de goutte) ; `PointedDripstoneBlock.
+//     onProjectileHit` (trident rapide `> 0.6` + `mayInteract` → bloc détruit,
+//     chute d'item gérée par l'app) est porté par `world::projectile_hit` ;
 //   - le tick planifié est dispatché par `world::block::scheduled_tick` ;
 //     les chaudrons reçoivent leur tick via `cauldron::scheduled_tick` ;
 //   - `world::fluid::sim::on_neighbor_changed` appelle

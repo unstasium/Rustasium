@@ -1398,6 +1398,12 @@ impl App {
                 // fluides → redstone ; renvoie l'union des chunks à re-mailler.
                 let mut fluid_drops = Vec::new();
                 let mut fluid_fizz = Vec::new();
+                let mut scheduled_block_sounds: Vec<(
+                    (i32, i32, i32),
+                    &'static str,
+                    f32,
+                    f32,
+                )> = Vec::new();
                 let mut dispenser_mobs: Vec<((i32, i32, i32), crate::entity::mob::Mob)> =
                     Vec::new();
                 let mut dispenser_egg_mobs: Vec<crate::entity::mob::Mob> = Vec::new();
@@ -1488,6 +1494,7 @@ impl App {
                     let notes = world.take_note_block_events();
                     let custom_notes = world.take_note_block_custom_events();
                     let bells = world.take_bell_events();
+                    scheduled_block_sounds = world.take_block_sounds();
                     // Distributeurs/goutteurs : sons (`levelEvent` 1000/1001/
                     // 1002, cire, ruche, ancre) et abeilles libérées.
                     dispenser_sounds = world.take_dispenser_sounds();
@@ -1665,6 +1672,19 @@ impl App {
                             a.play_at(
                                 crate::audio::SoundEvent::BellUse,
                                 [pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5],
+                            );
+                        }
+                        for (pos, name, volume, pitch) in scheduled_block_sounds.drain(..) {
+                            a.play_named(
+                                name,
+                                crate::audio::SoundCategory::Blocks,
+                                [
+                                    pos.0 as f32 + 0.5,
+                                    pos.1 as f32 + 0.5,
+                                    pos.2 as f32 + 0.5,
+                                ],
+                                volume,
+                                pitch,
                             );
                         }
                     }

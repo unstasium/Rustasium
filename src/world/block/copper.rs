@@ -154,6 +154,66 @@ pub fn next_block(block: u16) -> Option<u16> {
     crate::minecraft_data::id_by_name(next_name)
 }
 
+/// `WeatheringCopper.getPrevious(block)` : bloc d'oxydation immédiatement
+/// précédent (`PREVIOUS_BY_BLOCK` = inverse de `NEXT_BY_BLOCK`), `None` pour
+/// l'état `UNAFFECTED` terminal.
+pub fn previous_block(block: u16) -> Option<u16> {
+    let prev_name = match crate::minecraft_data::block_name(block) {
+        "exposed_copper" => "copper_block",
+        "weathered_copper" => "exposed_copper",
+        "oxidized_copper" => "weathered_copper",
+        "exposed_cut_copper" => "cut_copper",
+        "weathered_cut_copper" => "exposed_cut_copper",
+        "oxidized_cut_copper" => "weathered_cut_copper",
+        "exposed_cut_copper_stairs" => "cut_copper_stairs",
+        "weathered_cut_copper_stairs" => "exposed_cut_copper_stairs",
+        "oxidized_cut_copper_stairs" => "weathered_cut_copper_stairs",
+        "exposed_cut_copper_slab" => "cut_copper_slab",
+        "weathered_cut_copper_slab" => "exposed_cut_copper_slab",
+        "oxidized_cut_copper_slab" => "weathered_cut_copper_slab",
+        _ => return None,
+    };
+    crate::minecraft_data::id_by_name(prev_name)
+}
+
+/// `WeatheringCopper.getPrevious(state)` : bloc précédent avec toutes les
+/// propriétés de `state` conservées (`withPropertiesOf`).
+pub fn previous_state(state: u16) -> Option<u16> {
+    let block = block_of_state(state);
+    let prev = previous_block(block)?;
+    let props = state_properties(state);
+    let pairs: Vec<(&str, &str)> = props
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    state_with(prev, &pairs)
+}
+
+/// `WeatheringCopper.getFirst(block)` : remonte `PREVIOUS_BY_BLOCK`
+/// jusqu'au bloc `UNAFFECTED` de la même forme.
+pub fn first_block(block: u16) -> Option<u16> {
+    let mut current = block;
+    let mut changed = false;
+    while let Some(prev) = previous_block(current) {
+        current = prev;
+        changed = true;
+    }
+    changed.then_some(current)
+}
+
+/// `WeatheringCopper.getFirst(state)` : premier état d'oxydation en
+/// conservant toutes les propriétés de `state`.
+pub fn first_state(state: u16) -> Option<u16> {
+    let block = block_of_state(state);
+    let first = first_block(block)?;
+    let props = state_properties(state);
+    let pairs: Vec<(&str, &str)> = props
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    state_with(first, &pairs)
+}
+
 /// `WeatheringCopper.getNext(state)` : état du bloc suivant avec **toutes**
 /// les propriétés de `state` conservées (`nextBlock.withPropertiesOf(state)`).
 ///

@@ -27,9 +27,11 @@
 // une fois par tick avec la probabilité `chunks_simulés / 100000` (même débit
 // moyen qu'un tirage par chunk) puis un chunk est choisi uniformément dans le
 // carré de simulation. Les entités vivantes proches ne redirigent pas la
-// cible (pas de `findLightningTargetAround` complet) et le paratonnerre n'est
-// pas encore alimenté (`LightningRodBlock.onLightningStrike` absent du
-// moteur) : écarts documentés.
+// cible (pas de `findLightningTargetAround` complet) et la redirection vers un
+// paratonnerre POI (`ServerLevel.findLightningRod`) n'est pas portée ; le
+// paratonnerre est en revanche alimenté au premier tick de l'éclair par
+// `world::lightning_strike` (`app::mobs::tick_lightning`), avec le nettoyage du
+// cuivre. Écarts documentés.
 
 use cgmath::Vector3;
 

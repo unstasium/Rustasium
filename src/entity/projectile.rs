@@ -70,7 +70,9 @@
 //   - **boules de feu** : `SmallFireball` du Blaze et `LargeFireball` du Ghast
 //     sont portées (`AbstractHurtingProjectile`, impacts, feu au sol et
 //     explosion) ; les crânes du Wither et la `DragonFireball` restent portés
-//     hors de ce registre par le runtime de boss (`app::mobs`) ;
+//     hors de ce registre par le runtime de boss (`app::mobs`) et ne
+//     déclenchent pas `ProjectileBlockHit` ; `FireworkRocket` sans explosion ne
+//     publie pas `block_hit` (écart documenté) ;
 //   - **crachat de lama** (`LlamaSpit`, `Llama.spit`) : gravité 0.06,
 //     traînée 0.99, retiré si l'AABB est entièrement dans du non-aérien ou
 //     dans l'eau/une colonne de bulles, `updateRotation`, impact entité 1.0
@@ -111,7 +113,7 @@
 //     → `setPierceLevel((byte) niveau)`) sont câblés dans `app::gameplay` ;
 //   - **crachat de lama — écarts** : les particules `SPIT` de
 //     `recreateFromPacket` ne sont pas modélisées ; `Projectile.onHitBlock`
-//     (`blockstate.onProjectileHit` : cloche, cible…) n'est pas porté ;
+//     est publié (`block_hit`) et dispatché par `world::projectile_hit` ;
 //     `isNoGravity` n'a pas de champ dédié (toujours gravité) ;
 //   - **shulker — écarts** : `finalTarget` est modélisé par le `player`
 //     passé à `tick` (le moteur ne suit pas d'UUID de cible et les
@@ -404,6 +406,50 @@ impl ProjectileKind {
         matches!(self, Self::Arrow | Self::SpectralArrow | Self::Trident)
     }
 
+    /// Nom d'entité Vanilla (`EntityType.getKey().getPath()`), pour les
+    /// instantanés d'advancement (`target_hit`) et le tag
+    /// `#minecraft:impact_projectiles`.
+    pub fn vanilla_name(self) -> &'static str {
+        match self {
+            Self::Arrow => "arrow",
+            Self::Trident => "trident",
+            Self::SpectralArrow => "spectral_arrow",
+            Self::Snowball => "snowball",
+            Self::Egg => "egg",
+            Self::EnderPearl => "ender_pearl",
+            Self::Potion => "potion",
+            Self::ExperienceBottle => "experience_bottle",
+            Self::EyeOfEnder => "eye_of_ender",
+            Self::EvokerFangs => "evoker_fangs",
+            Self::Fireball => "fireball",
+            Self::SmallFireball => "small_fireball",
+            Self::DragonFireball => "dragon_fireball",
+            Self::ShulkerBullet => "shulker_bullet",
+            Self::WitherSkull | Self::WitherSkullDangerous => "wither_skull",
+            Self::LlamaSpit => "llama_spit",
+            Self::FireworkRocket => "firework_rocket",
+        }
+    }
+
+    /// `EntityTypeTags.IMPACT_PROJECTILES` (1.20.1) : `arrow`, `spectral_arrow`,
+    /// `snowball`, `fireball`, `small_fireball`, `egg`, `trident`,
+    /// `dragon_fireball`, `wither_skull`.
+    pub fn is_impact_projectile(self) -> bool {
+        matches!(
+            self,
+            Self::Arrow
+                | Self::SpectralArrow
+                | Self::Snowball
+                | Self::Fireball
+                | Self::SmallFireball
+                | Self::Egg
+                | Self::Trident
+                | Self::DragonFireball
+                | Self::WitherSkull
+                | Self::WitherSkullDangerous
+        )
+    }
+
     pub fn width(self) -> f32 {
         if self == Self::EvokerFangs {
             0.5
@@ -673,17 +719,31 @@ pub struct ArrowHitEffects {
 }
 
 /// Impact d'un projectile sur un bloc (`Projectile.onHitBlock`), rayonné à
-/// l'application après le tick : `TntBlock.onProjectileHit` et
-/// `CampfireBlock.onProjectileHit` testent `projectile.isOnFire()` et
-/// `projectile.mayInteract(level, blockPos)` (cf. `app::mobs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// l'application après le tick : `TntBlock.onProjectileHit`,
+/// `CampfireBlock.onProjectileHit` et les autres `BlockBehaviour.onProjectileHit`
+/// (`world::projectile_hit`) testent `projectile.isOnFire()`,
+/// `projectile.mayInteract(level, blockPos)`, la position d'impact et les
+/// attributs du projectile (`AbstractArrow`, `ThrownTrident` Channeling).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProjectileBlockHit {
     /// `BlockHitResult.getBlockPos()`.
     pub pos: (i32, i32, i32),
     /// `BlockHitResult.getDirection().getNormal()`.
     pub normal: (i32, i32, i32),
+    /// Face touchée (`BlockHitResult.getDirection()`).
+    pub face: Face,
+    /// Position exacte de l'impact (`BlockHitResult.getLocation()`).
+    pub hit_point: [f32; 3],
     /// `Projectile.isOnFire()` au moment de l'impact.
     pub on_fire: bool,
+    /// Vitesse (`getDeltaMovement().length()`) au moment de l'impact :
+    /// `PointedDripstoneBlock.onProjectileHit` exige `> 0.6` pour un trident.
+    pub speed: f32,
+    /// Espèce du projectile (prédicats `instanceof AbstractArrow`/`ThrownTrident`,
+    /// tag `#minecraft:impact_projectiles`).
+    pub kind: ProjectileKind,
+    /// `ThrownTrident.isChanneling()` (`LightningRodBlock.onProjectileHit`).
+    pub channeling: bool,
 }
 
 /// Un projectile (flèche, œuf, boule de neige).
@@ -2063,11 +2123,7 @@ impl Projectile {
                 // `Projectile.onHitBlock` (l. 391-406) : signale l'impact bloc
                 // à l'app (`TntBlock.onProjectileHit`/`CampfireBlock.onProjectileHit`)
                 // avant la logique propre à la flèche/lancé.
-                self.block_hit = Some(ProjectileBlockHit {
-                    pos: block_pos,
-                    normal: face.normal(),
-                    on_fire: self.is_on_fire(),
-                });
+                self.record_block_hit(hit_pos, block_pos, face);
                 // `onHitBlock` : flèche plantée 0.05 devant la
                 // face ; les lancés (`ThrowableProjectile`) sont retirés au
                 // premier impact.
@@ -2167,7 +2223,8 @@ impl Projectile {
             self.removed = true;
             return TickOutcome::Hit;
         }
-        if let Some((_hit_pos, block_pos, _state, face)) = block_hit {
+        if let Some((hit_pos, block_pos, _state, face)) = block_hit {
+            self.record_block_hit(hit_pos, block_pos, face);
             if self.kind == ProjectileKind::SmallFireball {
                 self.fireball_block_fire = Some((block_pos, face.normal()));
             } else {
@@ -2269,9 +2326,10 @@ impl Projectile {
         if let Some(hit) = entity_hit {
             self.llama_spit_hit_entity(hit, mobs, on_hit_player);
             outcome = TickOutcome::Hit;
-        } else if block_hit.is_some() {
+        } else if let Some((hit_pos, block_pos, _state, face)) = block_hit {
             // `LlamaSpit.onHitBlock` : `super.onHitBlock` puis `discard`
             // côté serveur.
+            self.record_block_hit(hit_pos, block_pos, face);
             self.removed = true;
             outcome = TickOutcome::Hit;
         }
@@ -2571,9 +2629,10 @@ impl Projectile {
             self.shulker_hit_entity(hit_entity, mobs, on_hit_player);
             self.shulker_destroy();
             hit = true;
-        } else if block_hit.is_some() {
+        } else if let Some((hit_pos, block_pos, _state, face)) = block_hit {
             // `ShulkerBullet.onHitBlock` : 2 particules EXPLOSION (non
             // modélisées) + son, puis `onHit` → `destroy()`.
+            self.record_block_hit(hit_pos, block_pos, face);
             self.pending_sound = Some("entity.shulker_bullet.hit");
             self.shulker_destroy();
             hit = true;
@@ -3214,9 +3273,24 @@ impl Projectile {
         push_area_effect_cloud(cloud);
     }
 
+    /// Enregistre un impact bloc du tick (`Projectile.onHitBlock`) avec les
+    /// attributs du projectile nécessaires aux hooks `onProjectileHit`.
+    fn record_block_hit(&mut self, hit_pos: Point3<f32>, block_pos: (i32, i32, i32), face: Face) {
+        self.block_hit = Some(ProjectileBlockHit {
+            pos: block_pos,
+            normal: face.normal(),
+            face,
+            hit_point: [hit_pos.x, hit_pos.y, hit_pos.z],
+            on_fire: self.is_on_fire(),
+            speed: self.velocity.magnitude(),
+            kind: self.kind,
+            channeling: self.channeling,
+        });
+    }
+
     /// Impact de potion produit depuis le dernier tick (consommé une fois).
     /// Impact bloc du tick (`Projectile.onHitBlock`) pour l'app
-    /// (`TntBlock.onProjectileHit`, `CampfireBlock.onProjectileHit`).
+    /// (`TntBlock.onProjectileHit`, `CampfireBlock.onProjectileHit`, …).
     pub fn take_block_hit(&mut self) -> Option<ProjectileBlockHit> {
         self.block_hit.take()
     }

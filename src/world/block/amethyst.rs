@@ -32,8 +32,9 @@
 //     support disparaît (même règle, déclenchée sur toute édition voisine).
 //
 // Écarts documentés :
-//   - `AmethystBlock.onProjectileHit` (sons de cloche/impact) n'est pas porté
-//     (les projectiles n'ont pas de hook `onProjectileHit` par bloc ici) ;
+//   - `AmethystBlock.onProjectileHit` (sons `block.amethyst_block.hit` puis
+//     `chime`, pitch `0.5 + rand × 1.2`) est porté par
+//     `world::projectile_hit` (appelé par `app::mobs::update_projectiles`) ;
 //   - le moteur n'a pas de random tick pour les cristaux eux-mêmes (Vanilla
 //     les marque `isRandomlyTicking` mais leur `randomTick` est vide : aucun
 //     effet observable perdu).

@@ -6229,6 +6229,7 @@ impl App {
         let mut in_lava_cauldron = false; // `LavaCauldronBlock.entityInside`
         let mut sweet_berry_aged = false; // `SweetBerryBushBlock.entityInside` (`AGE > 0`)
         let mut campfire_burn: Option<f32> = None; // `CampfireBlock.entityInside`
+        let mut big_dripleaf_cells: Vec<(i32, i32, i32)> = Vec::new();
         let mut in_wall = false; // `Entity.isInWall` (boîte des yeux)
         let mut in_rain = false; // `Entity.isInRain`
         let mut cramming_total = 0usize; // `pushEntities` : entités poussables dans l'AABB
@@ -6315,6 +6316,15 @@ impl App {
                                     );
                                 }
                             }
+                            "big_dripleaf" => {
+                                // `BigDripleafBlock.entityInside` : feuille
+                                // `tilt=none` sous l'entité au sol.
+                                if crate::world::block::property(state, "tilt")
+                                    == Some("none")
+                                {
+                                    big_dripleaf_cells.push((x, y, z));
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -6389,6 +6399,28 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+
+        // ── 3c. `BigDripleafBlock.entityInside` : une entité au sol au-dessus
+        //    de 0.6875 sur une feuille `tilt=none` (sans signal voisin) la fait
+        //    basculer en `unstable` (tick 10, sans son).
+        if can_collide && on_ground && !big_dripleaf_cells.is_empty() {
+            let mut tilted: Vec<(i32, i32, i32)> = Vec::new();
+            if let Ok(mut world) = self.world.lock() {
+                for pos in big_dripleaf_cells {
+                    if crate::world::block::big_dripleaf::entity_inside_tick(
+                        &mut world,
+                        pos,
+                        on_ground,
+                        player.position.y,
+                    ) {
+                        tilted.push(pos);
+                    }
+                }
+            }
+            for (x, _, z) in tilted {
+                self.request_remesh(x, z);
             }
         }
 

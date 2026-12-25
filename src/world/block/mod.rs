@@ -27,6 +27,8 @@
 //   - `amethyst`    : `budding_amethyst` (croissance des cristaux, support) ;
 //   - `dripstone`   : `pointed_dripstone` (croissance, fusion, chute, fluide
 //                     vers chaudron/argile, dégâts de stalagmite) ;
+//   - `big_dripleaf`: `BigDripleafBlock` (`tilt`, ticks planifiés, entité au
+//                     sol, signal voisin, impact de projectile, os en poudre) ;
 //   - `sapling`     : inclut `mangrove_propagule` (âge suspendu, arbre).
 //
 // Le passage de random ticks (`world::tick::World::random_tick_pass`) consomme
@@ -35,6 +37,7 @@
 // accès aux voisins, à la colonne de ciel ou au worldgen) sont différés après
 // libération du verrou et exécutés par [`random_tick_world`].
 pub mod amethyst;
+pub mod big_dripleaf;
 pub mod cauldron;
 pub mod composter;
 pub mod copper;
@@ -204,6 +207,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         cauldron::scheduled_tick(world, pos)
     } else if crate::world::block_entity::brushable::is_brushable_block(block) {
         crate::world::block_entity::brushable::scheduled_tick(world, pos)
+    } else if big_dripleaf::is_big_dripleaf(block) {
+        big_dripleaf::scheduled_tick(world, pos)
     } else {
         Vec::new()
     }
@@ -252,6 +257,8 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         // (`FallingBlockEntity.fall` + `disableDrop`).
         crate::entity::falling_block::schedule_fall_check(pos.0, pos.1, pos.2, 2);
         Vec::new()
+    } else if big_dripleaf::is_big_dripleaf(block) {
+        big_dripleaf::neighbor_update(world, pos)
     } else {
         Vec::new()
     }

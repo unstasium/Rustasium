@@ -346,6 +346,10 @@ pub struct World {
     pub pending_fluid_fizz: Vec<(i32, i32, i32)>,
     /// Cloches frappées pendant la phase redstone (`BellBlock.attemptToRing`).
     pub pending_bells: Vec<(i32, i32, i32)>,
+    /// Sons de blocs ponctuels émis par les ticks planifiés (ex. bascule de
+    /// `big_dripleaf`) : `(pos, nom d'événement, volume, pitch)`, drainés par
+    /// `app/frame.rs` (`play_named`).
+    pub pending_block_sounds: Vec<((i32, i32, i32), &'static str, f32, f32)>,
     /// `levelEvent(1500)` du composteur (`ComposterBlock.handleFill`) :
     /// `(position, montée de niveau)`, drainé par l'app pour le son et les
     /// particules (insertions par hopper).
@@ -758,6 +762,7 @@ impl World {
             pending_fluid_drops: Vec::new(),
             pending_fluid_fizz: Vec::new(),
             pending_bells: Vec::new(),
+            pending_block_sounds: Vec::new(),
             pending_composter_fills: Vec::new(),
             pending_composter_ready: Vec::new(),
             pending_dispenser_sounds: Vec::new(),
@@ -1307,6 +1312,12 @@ impl World {
     /// Draine les coups de cloche (`BellBlock.attemptToRing`).
     pub fn take_bell_events(&mut self) -> Vec<(i32, i32, i32)> {
         std::mem::take(&mut self.pending_bells)
+    }
+
+    /// Draine les sons de blocs ponctuels des ticks planifiés
+    /// (`(pos, nom, volume, pitch)`).
+    pub fn take_block_sounds(&mut self) -> Vec<((i32, i32, i32), &'static str, f32, f32)> {
+        std::mem::take(&mut self.pending_block_sounds)
     }
 
     /// Draine les remplissages de composteur par hopper (`levelEvent(1500)`).
