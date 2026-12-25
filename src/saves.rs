@@ -2277,6 +2277,15 @@ pub struct SavedVillager {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+/// État de tortue persisté (`Turtle` : `HasEgg`, `HomePos`, `TravelPos`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedTurtle {
+    pub has_egg: bool,
+    pub home_pos: [i32; 3],
+    pub travel_pos: [i32; 3],
+}
+
 /// Laisse persistée (`Mob.leash`, NBT `Leash` : UUID joueur ou nœud).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(default)]
@@ -2353,6 +2362,7 @@ pub struct SavedMob {
     /// Chameau : `Camel.LAST_POSE_CHANGE_TICK` (NBT `LastPoseTick`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camel_last_pose_tick: Option<i64>,
+    pub turtle: Option<SavedTurtle>,
     pub villager: Option<SavedVillager>,
     // ── Cheval (`AbstractHorse` / `AbstractChestedHorse`) ────────────────
     /// Attributs de base du cheval (`Attributes.MOVEMENT_SPEED`,
@@ -3567,6 +3577,11 @@ impl SavedMob {
                 .camel
                 .as_ref()
                 .map(|st| st.last_pose_change_tick),
+            turtle: mob.turtle.as_ref().map(|st| SavedTurtle {
+                has_egg: st.has_egg,
+                home_pos: st.home_pos,
+                travel_pos: st.travel_pos,
+            }),
             villager: mob.villager.as_ref().map(SavedVillager::from_state),
             horse_movement_speed: mob.horse_movement_speed,
             horse_jump_strength: mob.horse_jump_strength,
@@ -3689,6 +3704,11 @@ impl SavedMob {
         }
         if let (Some(tick), Some(camel)) = (self.camel_last_pose_tick, mob.camel.as_mut()) {
             camel.last_pose_change_tick = tick;
+        }
+        if let (Some(saved), Some(st)) = (self.turtle.as_ref(), mob.turtle.as_mut()) {
+            st.has_egg = saved.has_egg;
+            st.home_pos = saved.home_pos;
+            st.travel_pos = saved.travel_pos;
         }
         mob.villager = self.villager.as_ref().and_then(SavedVillager::to_state);
         if self.horse_max_health > 0.0 {

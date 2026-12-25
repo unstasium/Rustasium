@@ -179,12 +179,16 @@ const RABBIT: &[GoalSpec] = &[
     g(11, Goal::LookAtPlayer),
 ];
 
-/// Turtle.java:179-194. Non portables : TurtleLayEggGoal 1, TurtleGoToWater 3,
-/// TurtleGoHome 4, TurtleTravel 7 (home/plage).
+/// Turtle.java:179-194. `TurtleLayEggGoal` 1, `TurtleGoToWaterGoal` 3,
+/// `TurtleGoHomeGoal` 4 et `TurtleTravelGoal` 7 portés (état `TurtleState`).
 const TURTLE: &[GoalSpec] = &[
     g(0, Goal::Panic),
     g(1, Goal::Breed),
+    g(1, Goal::TurtleLayEgg),
     g(2, Goal::Tempt),
+    g(3, Goal::TurtleGoToWater),
+    g(4, Goal::TurtleGoHome),
+    g(7, Goal::TurtleTravel),
     g(8, Goal::LookAtPlayer),
     g(9, Goal::Wander),
 ];

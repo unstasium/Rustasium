@@ -2349,7 +2349,22 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
             }
         }
         MobKind::Turtle => {
-            // `Turtle.readAdditionalSaveData` : `HasEgg`.
+            // `Turtle.readAdditionalSaveData` : `HomePosX/Y/Z`, `HasEgg`,
+            // `TravelPosX/Y/Z`.
+            if let (Some(x), Some(y), Some(z)) = (
+                raw.get("HomePosX").and_then(nbt_int),
+                raw.get("HomePosY").and_then(nbt_int),
+                raw.get("HomePosZ").and_then(nbt_int),
+            ) {
+                mob.turtle_set_home_pos([x, y, z]);
+            }
+            if let (Some(x), Some(y), Some(z)) = (
+                raw.get("TravelPosX").and_then(nbt_int),
+                raw.get("TravelPosY").and_then(nbt_int),
+                raw.get("TravelPosZ").and_then(nbt_int),
+            ) {
+                mob.turtle_set_travel_pos([x, y, z]);
+            }
             if let Some(has_egg) = raw.get("HasEgg").and_then(nbt_bool) {
                 mob.turtle_set_has_egg(has_egg);
             }
@@ -2598,6 +2613,16 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
             if let Some(st) = mob.turtle.as_ref() {
                 if fill_defaults || st.has_egg {
                     nbt.set("HasEgg", Tag::Byte(st.has_egg as i8));
+                }
+                if fill_defaults || st.home_pos != [0, 0, 0] {
+                    nbt.set("HomePosX", Tag::Int(st.home_pos[0]));
+                    nbt.set("HomePosY", Tag::Int(st.home_pos[1]));
+                    nbt.set("HomePosZ", Tag::Int(st.home_pos[2]));
+                }
+                if fill_defaults || st.travel_pos != [0, 0, 0] {
+                    nbt.set("TravelPosX", Tag::Int(st.travel_pos[0]));
+                    nbt.set("TravelPosY", Tag::Int(st.travel_pos[1]));
+                    nbt.set("TravelPosZ", Tag::Int(st.travel_pos[2]));
                 }
             }
         }

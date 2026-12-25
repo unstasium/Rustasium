@@ -4056,6 +4056,15 @@ pub struct TurtleState {
     pub travelling: bool,
     /// `MoveToBlockGoal` de `TurtleLayEggGoal` (but 1).
     pub lay_egg: MoveToBlockState,
+    /// `MoveToBlockGoal` de `TurtleGoToWaterGoal` (but 3).
+    pub go_to_water: MoveToBlockState,
+    /// `TurtleGoHomeGoal.stuck` / `closeToHomeTryTicks`.
+    pub home_stuck: bool,
+    pub close_to_home_try_ticks: i32,
+    /// `TurtleTravelGoal.stuck`.
+    pub travel_stuck: bool,
+    /// Cible de navigation courante (`PathNavigation.moveTo` simplifié).
+    pub nav_goal: Option<[f32; 3]>,
 }
 
 /// État d'animation du renard (`Fox.java` 1.20.1) : `interestedAngle`,
@@ -6876,6 +6885,18 @@ impl Mob {
                             }
                         }
                     }
+                }
+            }
+            MobKind::Turtle => {
+                // `Turtle.finalizeSpawn` : `setHomePos(blockPosition())`,
+                // `setTravelPos(BlockPos.ZERO)`.
+                if let Some(st) = self.turtle.as_mut() {
+                    st.home_pos = [
+                        self.position.x.floor() as i32,
+                        self.position.y.floor() as i32,
+                        self.position.z.floor() as i32,
+                    ];
+                    st.travel_pos = [0, 0, 0];
                 }
             }
             MobKind::Panda => {
@@ -20768,6 +20789,524 @@ impl Mob {
         self.turtle.as_ref().is_some_and(|st| st.laying_egg)
     }
 
+    /// `BlockPos.closerToCenterThan(Vec3, double)` pour une position de bloc.
+    fn turtle_block_closer_than(block: [i32; 3], pos: Vector3<f32>, distance: f32) -> bool {
+        let dx = pos.x - (block[0] as f32 + 0.5);
+        let dy = pos.y - (block[1] as f32 + 0.5);
+        let dz = pos.z - (block[2] as f32 + 0.5);
+        dx * dx + dy * dy + dz * dz < distance * distance
+    }
+
+    fn turtle_at_home_closer_than(&self, distance: f32) -> bool {
+        Self::turtle_block_closer_than(self.turtle_home_pos(), self.position, distance)
+    }
+
+    /// `Turtle.getWalkTargetValue(BlockPos, LevelReader)` : eau (`!goingHome`)
+    /// ou sable (`onSand`) valent 10, sinon coût lumineux approché
+    /// (`getPathfindingCostFromLightLevels`).
+    fn turtle_walk_target_value(&self, world: &World, pos: (i32, i32, i32)) -> f32 {
+        let going_home = self.turtle_is_going_home();
+        let fluid = crate::world::fluid::fluid_of_state(
+            world.get_state_world(pos.0, pos.1, pos.2),
+        );
+        if !going_home && fluid == Some(crate::world::fluid::FluidKind::Water) {
+            return 10.0;
+        }
+        if crate::world::block::turtle_egg::on_sand(world, pos) {
+            return 10.0;
+        }
+        let light = world.get_light_world(pos.0, pos.1, pos.2);
+        let raw = (light >> 4).max(light & 0x0F) as f32 / 15.0;
+        let magic = raw / (4.0 - 3.0 * raw);
+        magic - 0.5
+    }
+
+    /// `DefaultRandomPos.getPosTowards` côté tortue (score
+    /// `Turtle.getWalkTargetValue`, stabilité `TurtlePathNavigation`).
+    fn turtle_random_pos_towards(
+        &mut self,
+        world: &World,
+        xz: i32,
+        y: i32,
+        target: Vector3<f32>,
+        max_angle: f32,
+    ) -> Option<Vector3<f32>> {
+        let travelling = self.turtle_is_travelling();
+        let going_home = self.turtle_is_going_home();
+        let mut rng = self.rng;
+        let result = crate::entity::ai::behaviors::default_random_pos_towards_scored(
+            world,
+            self.position,
+            &mut rng,
+            xz,
+            y,
+            target,
+            max_angle,
+            travelling,
+            |world, p| {
+                let fluid = crate::world::fluid::fluid_of_state(
+                    world.get_state_world(p.0, p.1, p.2),
+                );
+                if !going_home && fluid == Some(crate::world::fluid::FluidKind::Water) {
+                    return 10.0;
+                }
+                if crate::world::block::turtle_egg::on_sand(world, p) {
+                    return 10.0;
+                }
+                let light = world.get_light_world(p.0, p.1, p.2);
+                let raw = (light >> 4).max(light & 0x0F) as f32 / 15.0;
+                (raw / (4.0 - 3.0 * raw)) - 0.5
+            },
+        );
+        self.rng = rng;
+        result
+    }
+
+    fn turtle_mbs<'a>(st: &'a TurtleState, goal: Goal) -> &'a MoveToBlockState {
+        if goal == Goal::TurtleLayEgg {
+            &st.lay_egg
+        } else {
+            &st.go_to_water
+        }
+    }
+
+    fn turtle_mbs_mut<'a>(st: &'a mut TurtleState, goal: Goal) -> &'a mut MoveToBlockState {
+        if goal == Goal::TurtleLayEgg {
+            &mut st.lay_egg
+        } else {
+            &mut st.go_to_water
+        }
+    }
+
+    /// `TurtleLayEggGoal.isValidTarget` / `TurtleGoToWaterGoal.isValidTarget`.
+    fn turtle_move_to_block_valid(&self, world: &World, bp: [i32; 3], goal: Goal) -> bool {
+        match goal {
+            Goal::TurtleLayEgg => {
+                world.get_block_world(bp[0], bp[1] + 1, bp[2])
+                    == crate::world::chunk::BLOCK_AIR
+                    && crate::world::block::turtle_egg::is_sand(world, bp.into())
+            }
+            Goal::TurtleGoToWater => {
+                world.get_block_world(bp[0], bp[1], bp[2])
+                    == crate::world::chunk::BLOCK_WATER
+            }
+            _ => false,
+        }
+    }
+
+    /// `MoveToBlockGoal.findNearestBlock` pour la tortue.
+    fn turtle_find_move_to_block(&self, world: &World, goal: Goal) -> Option<[i32; 3]> {
+        let (search_range, v_start, v_range) = match goal {
+            Goal::TurtleLayEgg => (16, 0, 1),
+            Goal::TurtleGoToWater => (24, -1, 1),
+            _ => return None,
+        };
+        let origin = [
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ];
+        for k in Self::move_to_block_alt_sequence(v_start, v_range) {
+            for l in 0..search_range {
+                for dx in Self::move_to_block_alt_sequence(0, l) {
+                    let dz_start = if dx < l && dx > -l { l } else { 0 };
+                    for dz in Self::move_to_block_alt_sequence(dz_start, l) {
+                        let bp = [origin[0] + dx, origin[1] + k - 1, origin[2] + dz];
+                        if self.turtle_move_to_block_valid(world, bp, goal) {
+                            return Some(bp);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn turtle_move_to_block_can_use(&mut self, world: &World, goal: Goal) -> bool {
+        let Some(mut st) = self.turtle.take() else {
+            return false;
+        };
+        let delay = ai::reduced_tick_delay(
+            200 + crate::entity::rand_int(&mut self.rng, 200) as i32,
+        );
+        {
+            let mbs = Self::turtle_mbs_mut(&mut st, goal);
+            if mbs.next_start_tick > 0 {
+                mbs.next_start_tick -= 1;
+                self.turtle = Some(st);
+                return false;
+            }
+            mbs.next_start_tick = delay;
+        }
+        let found = self.turtle_find_move_to_block(world, goal);
+        let mbs = Self::turtle_mbs_mut(&mut st, goal);
+        mbs.block_pos = found;
+        self.turtle = Some(st);
+        found.is_some()
+    }
+
+    fn turtle_move_to_block_can_continue(&self, world: &World, goal: Goal) -> bool {
+        let Some(st) = self.turtle.as_ref() else {
+            return false;
+        };
+        let mbs = Self::turtle_mbs(st, goal);
+        mbs.try_ticks >= -mbs.max_stay_ticks
+            && mbs.try_ticks <= 1200
+            && mbs
+                .block_pos
+                .is_some_and(|bp| self.turtle_move_to_block_valid(world, bp, goal))
+    }
+
+    fn turtle_move_to_block_start(&mut self, goal: Goal) {
+        let Some(mut st) = self.turtle.take() else {
+            return;
+        };
+        {
+            let mbs = Self::turtle_mbs_mut(&mut st, goal);
+            mbs.try_ticks = 0;
+            let inner = crate::entity::rand_int(&mut self.rng, 1200) as i32;
+            mbs.max_stay_ticks =
+                crate::entity::rand_int(&mut self.rng, (inner + 1200) as u32) as i32 + 1200;
+        }
+        if let Some(bp) = Self::turtle_mbs(&st, goal).block_pos {
+            st.nav_goal = Some([bp[0] as f32 + 0.5, bp[1] as f32 + 1.0, bp[2] as f32 + 0.5]);
+        }
+        self.turtle = Some(st);
+    }
+
+    fn turtle_move_to_block_tick(&mut self, world: &mut World, goal: Goal) {
+        let Some(mut st) = self.turtle.take() else {
+            return;
+        };
+        let speed_mod = if goal == Goal::TurtleGoToWater && self.baby {
+            2.0
+        } else {
+            1.0
+        };
+        let bp = Self::turtle_mbs(&st, goal).block_pos;
+        let mut reached = false;
+        let mut move_target = None;
+        if let Some(bp) = bp {
+            let center = Vector3::new(
+                bp[0] as f32 + 0.5,
+                bp[1] as f32 + 1.5,
+                bp[2] as f32 + 0.5,
+            );
+            let dist2 = (self.position - center).magnitude2();
+            reached = dist2 < 1.0;
+            let nav_none = st.nav_goal.is_none();
+            let mbs = Self::turtle_mbs_mut(&mut st, goal);
+            if reached {
+                mbs.reached_target = true;
+                mbs.try_ticks -= 1;
+            } else {
+                mbs.reached_target = false;
+                mbs.try_ticks += 1;
+                if mbs.try_ticks % 40 == 0 || nav_none {
+                    move_target = Some([
+                        bp[0] as f32 + 0.5,
+                        bp[1] as f32 + 1.0,
+                        bp[2] as f32 + 0.5,
+                    ]);
+                }
+            }
+        }
+        let nav_goal = move_target.or(st.nav_goal);
+        if let Some(g) = nav_goal {
+            if !reached {
+                st.nav_goal = Some(g);
+            } else {
+                st.nav_goal = None;
+            }
+        } else if reached {
+            st.nav_goal = None;
+        }
+        self.turtle = Some(st);
+        if !reached {
+            if let Some(g) = nav_goal {
+                let target = Vector3::new(g[0], g[1], g[2]);
+                let speed = self.movement_speed() * speed_mod;
+                if !self.follow_target(world, target, speed) {
+                    self.steer_directly(target, speed);
+                }
+            }
+        } else {
+            self.ai.nav.stop();
+        }
+        if goal == Goal::TurtleLayEgg {
+            self.turtle_lay_egg_action(world, reached);
+        }
+    }
+
+    /// Partie `TurtleLayEggGoal.tick` après `super.tick()` : compteur de
+    /// ponte et pose du bloc `turtle_egg` (1..=4), son et `setInLoveTime(600)`.
+    fn turtle_lay_egg_action(&mut self, world: &mut World, reached: bool) {
+        if self.in_water(world) || !reached {
+            return;
+        }
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let mut lay = false;
+        if let Some(st) = self.turtle.as_mut() {
+            if st.lay_egg_counter < 1 {
+                st.lay_egg_counter = 1;
+                st.laying_egg = true;
+            } else if st.lay_egg_counter > ai::adjusted_tick_delay(false, 200) {
+                lay = true;
+            }
+            if st.laying_egg {
+                st.lay_egg_counter += 1;
+            }
+        }
+        if lay {
+            let target = self
+                .turtle
+                .as_ref()
+                .and_then(|st| st.lay_egg.block_pos)
+                .map(|bp| [bp[0], bp[1] + 1, bp[2]]);
+            let Some([px, py, pz]) = target else {
+                return;
+            };
+            let eggs = 1 + crate::entity::rand_int(&mut self.rng, 4) as i32;
+            let state = crate::world::block::turtle_egg::state_with_eggs(eggs, 0)
+                .unwrap_or_else(|| crate::world::block::default_state(0));
+            let pitch = 0.9 + crate::entity::rand01(&mut self.rng) * 0.2;
+            world
+                .pending_block_sounds
+                .push(((bx, by, bz), "entity.turtle.lay_egg", 0.3, pitch));
+            world.set_state_world(px, py, pz, state);
+            crate::world::game_event::emit(
+                world,
+                crate::world::game_event::GameEvent::BlockPlace,
+                [px as f64 + 0.5, py as f64 + 0.5, pz as f64 + 0.5],
+                crate::world::game_event::GameEventContext::new(false, Some(state)),
+            );
+            if let Some(st) = self.turtle.as_mut() {
+                st.has_egg = false;
+                st.laying_egg = false;
+                st.lay_egg_counter = 0;
+                st.nav_goal = None;
+            }
+            self.in_love = 600;
+        }
+    }
+
+    /// `TurtleGoHomeGoal.canUse`.
+    fn turtle_go_home_can_use(&mut self) -> bool {
+        if self.baby {
+            return false;
+        }
+        if self.turtle_has_egg() {
+            return true;
+        }
+        if crate::entity::rand_int(&mut self.rng, ai::reduced_tick_delay(700).max(1) as u32) != 0 {
+            return false;
+        }
+        !self.turtle_at_home_closer_than(64.0)
+    }
+
+    fn turtle_go_home_can_continue(&self) -> bool {
+        let Some(st) = self.turtle.as_ref() else {
+            return false;
+        };
+        !self.turtle_at_home_closer_than(7.0)
+            && !st.home_stuck
+            && st.close_to_home_try_ticks <= ai::adjusted_tick_delay(false, 600)
+    }
+
+    fn turtle_go_home_start(&mut self) {
+        if let Some(st) = self.turtle.as_mut() {
+            st.going_home = true;
+            st.home_stuck = false;
+            st.close_to_home_try_ticks = 0;
+            st.nav_goal = None;
+        }
+    }
+
+    /// Pas de navigation simplifié : suit `nav_goal` ; vrai si la navigation
+    /// est « terminée » (aucune cible ou cible atteinte).
+    fn turtle_nav_tick(&mut self, world: &World, speed_mod: f32) -> bool {
+        let Some(g) = self.turtle.as_ref().and_then(|st| st.nav_goal) else {
+            return true;
+        };
+        let target = Vector3::new(g[0], g[1], g[2]);
+        if (self.position - target).magnitude2() < 1.0 {
+            if let Some(st) = self.turtle.as_mut() {
+                st.nav_goal = None;
+            }
+            self.ai.nav.stop();
+            return true;
+        }
+        let speed = self.movement_speed() * speed_mod;
+        if !self.follow_target(world, target, speed) {
+            self.steer_directly(target, speed);
+        }
+        false
+    }
+
+    fn turtle_go_home_tick(&mut self, world: &mut World) {
+        let home = self.turtle_home_pos();
+        if Self::turtle_block_closer_than(home, self.position, 16.0) {
+            if let Some(st) = self.turtle.as_mut() {
+                st.close_to_home_try_ticks += 1;
+            }
+        }
+        let done = self.turtle_nav_tick(world, 1.0);
+        if !done {
+            return;
+        }
+        let home_center = Vector3::new(
+            home[0] as f32 + 0.5,
+            home[1] as f32,
+            home[2] as f32 + 0.5,
+        );
+        let home_closer16 = Self::turtle_block_closer_than(home, self.position, 16.0);
+        let mut vec = self.turtle_random_pos_towards(
+            world,
+            16,
+            3,
+            home_center,
+            std::f32::consts::FRAC_PI_2 / 5.0,
+        );
+        if vec.is_none() {
+            vec = self.turtle_random_pos_towards(
+                world,
+                8,
+                7,
+                home_center,
+                std::f32::consts::FRAC_PI_2,
+            );
+        }
+        if let Some(v) = vec {
+            let bx = v.x.floor() as i32;
+            let by = v.y.floor() as i32;
+            let bz = v.z.floor() as i32;
+            let is_water = world.get_block_world(bx, by, bz)
+                == crate::world::chunk::BLOCK_WATER;
+            if !home_closer16 && !is_water {
+                vec = self.turtle_random_pos_towards(
+                    world,
+                    16,
+                    5,
+                    home_center,
+                    std::f32::consts::FRAC_PI_2,
+                );
+            }
+        }
+        match vec {
+            Some(v) => {
+                if let Some(st) = self.turtle.as_mut() {
+                    st.nav_goal = Some([v.x, v.y, v.z]);
+                }
+                let _ = self.turtle_nav_tick(world, 1.0);
+            }
+            None => {
+                if let Some(st) = self.turtle.as_mut() {
+                    st.home_stuck = true;
+                }
+            }
+        }
+    }
+
+    fn turtle_travel_can_continue(&self) -> bool {
+        let Some(st) = self.turtle.as_ref() else {
+            return false;
+        };
+        !st.travel_stuck
+            && st.nav_goal.is_some()
+            && !st.going_home
+            && self.in_love <= 0
+            && !st.has_egg
+    }
+
+    fn turtle_travel_start(&mut self, world: &World) {
+        let x = self.position.x;
+        let y = self.position.y;
+        let z = self.position.z;
+        let k = crate::entity::rand_int(&mut self.rng, 1025) as i32 - 512;
+        let mut l = crate::entity::rand_int(&mut self.rng, 9) as i32 - 4;
+        let i1 = crate::entity::rand_int(&mut self.rng, 1025) as i32 - 512;
+        let sea_level = match world.dimension {
+            crate::world::gen::dimension::Dimension::Overworld => 63,
+            crate::world::gen::dimension::Dimension::Nether => 32,
+            crate::world::gen::dimension::Dimension::End => 0,
+        };
+        let sea_local = world.dimension.to_local_y(sea_level);
+        if l as f32 + y > (sea_local - 1) as f32 {
+            l = 0;
+        }
+        let travel = [
+            (k as f32 + x).floor() as i32,
+            (l as f32 + y).floor() as i32,
+            (i1 as f32 + z).floor() as i32,
+        ];
+        if let Some(st) = self.turtle.as_mut() {
+            st.travel_pos = travel;
+            st.travelling = true;
+            st.travel_stuck = false;
+            st.nav_goal = None;
+        }
+    }
+
+    fn turtle_travel_tick(&mut self, world: &mut World) {
+        let done = self.turtle_nav_tick(world, 1.0);
+        if !done {
+            return;
+        }
+        let travel = self.turtle_travel_pos();
+        let target = Vector3::new(
+            travel[0] as f32 + 0.5,
+            travel[1] as f32,
+            travel[2] as f32 + 0.5,
+        );
+        let mut vec = self.turtle_random_pos_towards(
+            world,
+            16,
+            3,
+            target,
+            std::f32::consts::FRAC_PI_2 / 5.0,
+        );
+        if vec.is_none() {
+            vec = self.turtle_random_pos_towards(
+                world,
+                8,
+                7,
+                target,
+                std::f32::consts::FRAC_PI_2,
+            );
+        }
+        if let Some(v) = vec {
+            let i = v.x.floor() as i32;
+            let j = v.z.floor() as i32;
+            let mut loaded = true;
+            'chunks: for cx in ((i - 34).div_euclid(16))..=((i + 34).div_euclid(16)) {
+                for cz in ((j - 34).div_euclid(16))..=((j + 34).div_euclid(16)) {
+                    if !world.chunks.contains_key(&(cx, cz)) {
+                        loaded = false;
+                        break 'chunks;
+                    }
+                }
+            }
+            if !loaded {
+                vec = None;
+            }
+        }
+        match vec {
+            Some(v) => {
+                if let Some(st) = self.turtle.as_mut() {
+                    st.nav_goal = Some([v.x, v.y, v.z]);
+                }
+                let _ = self.turtle_nav_tick(world, 1.0);
+            }
+            None => {
+                if let Some(st) = self.turtle.as_mut() {
+                    st.travel_stuck = true;
+                }
+            }
+        }
+    }
+
     /// Téléportation `LivingEntity.randomTeleport(x, y, z, false)` : descend
     /// jusqu'au premier bloc porteur, vérifie collision/liquide, sinon reste.
     fn cat_random_teleport(&mut self, world: &World, x: f32, y: f32, z: f32) -> bool {
@@ -21197,6 +21736,10 @@ impl Mob {
                 {
                     return false;
                 }
+                // `Turtle.TurtleBreedGoal.canUse` : `super.canUse() && !hasEgg()`.
+                if self.kind == MobKind::Turtle && self.turtle_has_egg() {
+                    return false;
+                }
                 // `Panda.PandaBreedGoal.canUse` : compteur `unhappyCounter`
                 // nul puis bambou à ≤ (7, 2, 7) ; sinon plainte 32,
                 // `unhappyCooldown = tickCount + 600` (et regard vers le
@@ -21548,16 +22091,23 @@ impl Mob {
                 // garde `on_ground`/pause et `noActionTime` n'est pas modélisé.
                 // `forceTrigger` (`trigger()`, GuardianAttackGoal.stop) saute
                 // le tirage aléatoire.
+                // `Turtle.TurtleRandomStrollGoal.canUse` : seulement hors eau,
+                // sans retour au nid et sans œuf ; intervalle 100 (→ 50).
+                if self.kind == MobKind::Turtle
+                    && (in_water || self.turtle_is_going_home() || self.turtle_has_egg())
+                {
+                    return false;
+                }
                 let forced = std::mem::take(&mut self.ai.wander_force_trigger);
                 if !self.on_ground || self.ai.wander_pause > 0 {
                     return false;
                 }
-                if !forced
-                    && rand_int(
-                        &mut self.rng,
-                        ai::reduced_tick_delay(120).max(1) as u32,
-                    ) != 0
-                {
+                let wander_interval = if self.kind == MobKind::Turtle {
+                    ai::reduced_tick_delay(100).max(1) as u32
+                } else {
+                    ai::reduced_tick_delay(120).max(1) as u32
+                };
+                if !forced && rand_int(&mut self.rng, wander_interval) != 0 {
                     return false;
                 }
                 match self.pick_wander_target(world) {
@@ -21785,6 +22335,30 @@ impl Mob {
                     && self.cat_move_to_block_can_use(world, Goal::CatSitOnBlock)
             }
             Goal::OcelotAttack => self.ai.target.is_some(),
+            Goal::TurtleLayEgg => {
+                self.kind == MobKind::Turtle
+                    && self.turtle_has_egg()
+                    && self.turtle_at_home_closer_than(9.0)
+                    && self.turtle_move_to_block_can_use(world, goal)
+            }
+            Goal::TurtleGoToWater => {
+                if self.kind != MobKind::Turtle {
+                    return false;
+                }
+                let allowed = if self.baby && !in_water {
+                    true
+                } else {
+                    !self.turtle_is_going_home() && !in_water && !self.turtle_has_egg()
+                };
+                allowed && self.turtle_move_to_block_can_use(world, goal)
+            }
+            Goal::TurtleGoHome => self.kind == MobKind::Turtle && self.turtle_go_home_can_use(),
+            Goal::TurtleTravel => {
+                self.kind == MobKind::Turtle
+                    && !self.turtle_is_going_home()
+                    && !self.turtle_has_egg()
+                    && in_water
+            }
         }
     }
 
@@ -22016,6 +22590,28 @@ impl Mob {
                 let Some(t) = view.find(id) else { return false };
                 t.alive && (t.position - self.position).magnitude2() <= 225.0
             }
+            Goal::TurtleLayEgg => {
+                self.turtle_has_egg()
+                    && self.turtle_at_home_closer_than(9.0)
+                    && self.turtle_move_to_block_can_continue(world, goal)
+            }
+            Goal::TurtleGoToWater => {
+                // `TurtleGoToWaterGoal.canContinueToUse` : sans eau dans la
+                // tortue, `tryTicks <= 1200` et cible toujours valide.
+                if self.in_water(world) {
+                    return false;
+                }
+                let Some(st) = self.turtle.as_ref() else {
+                    return false;
+                };
+                let mbs = Self::turtle_mbs(st, goal);
+                mbs.try_ticks <= 1200
+                    && mbs
+                        .block_pos
+                        .is_some_and(|bp| self.turtle_move_to_block_valid(world, bp, goal))
+            }
+            Goal::TurtleGoHome => self.turtle_go_home_can_continue(),
+            Goal::TurtleTravel => self.turtle_travel_can_continue(),
         }
     }
 
@@ -22188,6 +22784,9 @@ impl Mob {
             }
             Goal::CatRelaxOnOwner => self.cat_relax_start(),
             Goal::CatLieOnBed | Goal::CatSitOnBlock => self.cat_move_to_block_start(goal),
+            Goal::TurtleLayEgg | Goal::TurtleGoToWater => self.turtle_move_to_block_start(goal),
+            Goal::TurtleGoHome => self.turtle_go_home_start(),
+            Goal::TurtleTravel => self.turtle_travel_start(_world),
             Goal::OcelotAttack => {}
             _ => {}
         }
@@ -22348,6 +22947,28 @@ impl Mob {
             Goal::OcelotAttack => {
                 // `OcelotAttackGoal.stop` : cible locale effacée, navigation
                 // arrêtée (la cible du mob reste gérée par le sélecteur).
+                self.ai.nav.stop();
+            }
+            Goal::TurtleLayEgg | Goal::TurtleGoToWater => {
+                self.ai.nav.stop();
+                if let Some(st) = self.turtle.as_mut() {
+                    st.nav_goal = None;
+                }
+            }
+            Goal::TurtleGoHome => {
+                // `TurtleGoHomeGoal.stop` : `setGoingHome(false)`.
+                if let Some(st) = self.turtle.as_mut() {
+                    st.going_home = false;
+                    st.nav_goal = None;
+                }
+                self.ai.nav.stop();
+            }
+            Goal::TurtleTravel => {
+                // `TurtleTravelGoal.stop` : `setTravelling(false)`.
+                if let Some(st) = self.turtle.as_mut() {
+                    st.travelling = false;
+                    st.nav_goal = None;
+                }
                 self.ai.nav.stop();
             }
             _ => {}
@@ -22555,6 +23176,18 @@ impl Mob {
             }
             Goal::CatLieOnBed | Goal::CatSitOnBlock => {
                 self.cat_move_to_block_tick(world, goal);
+                None
+            }
+            Goal::TurtleLayEgg | Goal::TurtleGoToWater => {
+                self.turtle_move_to_block_tick(world, goal);
+                None
+            }
+            Goal::TurtleGoHome => {
+                self.turtle_go_home_tick(world);
+                None
+            }
+            Goal::TurtleTravel => {
+                self.turtle_travel_tick(world);
                 None
             }
             Goal::OcelotAttack => self.ocelot_attack_tick(world, player, view),
@@ -34009,6 +34642,108 @@ mod brain_v3_tests {
         turtle.turtle_set_laying_egg(false);
         assert_eq!(turtle.turtle.as_ref().unwrap().lay_egg_counter, 0);
         assert!(!turtle.render_visuals().animation.turtle_laying_egg);
+    }
+
+    /// Tortue : buts Vanilla (`TurtleLayEgg`, `GoToWater`, `GoHome`, `Travel`),
+    /// `HomePos` posé au spawn, ponte du bloc `turtle_egg` après le compteur
+    /// (2 ticks puis +1/tick jusqu'à > 100) et persistance native/Java.
+    #[test]
+    fn tortue_objectifs_ponte_et_persistance() {
+        data();
+        let sand = block("sand");
+        let mut world = world_with_floor(sand);
+        let mut turtle = spawn(MobKind::Turtle, 8.5, 300.0, 8.5);
+        assert_eq!(turtle.turtle_home_pos(), [8, 300, 8]);
+        let goals = crate::entity::ai::goals_for(MobKind::Turtle);
+        for (priority, goal) in [
+            (1, Goal::TurtleLayEgg),
+            (3, Goal::TurtleGoToWater),
+            (4, Goal::TurtleGoHome),
+            (7, Goal::TurtleTravel),
+        ] {
+            assert!(goals.iter().any(|g| g.goal == goal && g.priority == priority));
+        }
+        assert!(Goal::TurtleLayEgg.requires_update_every_tick());
+        assert!(Goal::TurtleGoToWater.requires_update_every_tick());
+        assert!(!Goal::TurtleGoHome.requires_update_every_tick());
+        assert!(!Goal::TurtleTravel.requires_update_every_tick());
+        assert_eq!(Goal::TurtleGoHome.flags(), GoalFlags::NONE);
+        assert_eq!(Goal::TurtleTravel.flags(), GoalFlags::NONE);
+
+        // Recherche de la cible de ponte : sable au sol avec air au-dessus.
+        turtle.turtle_set_has_egg(true);
+        assert!(turtle.turtle_move_to_block_can_use(&world, Goal::TurtleLayEgg));
+        assert_eq!(
+            turtle.turtle.as_ref().unwrap().lay_egg.block_pos,
+            Some([8, 299, 8])
+        );
+        turtle.turtle_move_to_block_start(Goal::TurtleLayEgg);
+        for _ in 0..120 {
+            turtle.turtle_move_to_block_tick(&mut world, Goal::TurtleLayEgg);
+            if !turtle.turtle_has_egg() {
+                break;
+            }
+        }
+        assert!(!turtle.turtle_has_egg(), "œuf pondu");
+        assert_eq!(turtle.in_love, 600);
+        let placed = world.get_state_world(8, 300, 8);
+        assert!(
+            crate::world::block::turtle_egg::is_turtle_egg_state(placed),
+            "bloc turtle_egg posé au-dessus du sable"
+        );
+        let n = crate::world::block::turtle_egg::eggs(placed);
+        assert!((1..=4).contains(&n), "œufs = {n}");
+        assert!(world
+            .pending_block_sounds
+            .iter()
+            .any(|(p, name, v, _)| *p == (8, 300, 8)
+                && *name == "entity.turtle.lay_egg"
+                && (*v - 0.3).abs() < 1e-4));
+
+        // Retour au nid : un œuf force `canUse` sans tirage ; `stop` remet
+        // `goingHome` à faux ; trop près (< 7) arrête le but.
+        let mut home = spawn(MobKind::Turtle, 20.5, 300.0, 20.5);
+        home.turtle_set_home_pos([30, 300, 30]);
+        home.turtle_set_has_egg(true);
+        assert!(home.turtle_go_home_can_use());
+        home.turtle_go_home_start();
+        assert!(home.turtle_is_going_home());
+        assert!(home.turtle_go_home_can_continue());
+        home.position = Vector3::new(27.0, 300.0, 27.0);
+        assert!(!home.turtle_go_home_can_continue(), "à moins de 7 blocs");
+        home.goal_stop(Goal::TurtleGoHome);
+        assert!(!home.turtle_is_going_home());
+
+        // Voyage aquatique : `TravelPos` dans ±512 et `travelling` vrai.
+        let mut traveller = spawn(MobKind::Turtle, 8.5, 300.0, 8.5);
+        traveller.turtle_travel_start(&world);
+        assert!(traveller.turtle_is_travelling());
+        let tp = traveller.turtle_travel_pos();
+        assert!((tp[0] - 8).abs() <= 513);
+        assert!((tp[2] - 8).abs() <= 513);
+
+        // Persistance native (`SavedMob`) et NBT Java.
+        traveller.turtle_set_home_pos([3, 301, 4]);
+        traveller.turtle_set_travel_pos([-20, 298, 15]);
+        traveller.turtle_set_has_egg(true);
+        let saved = crate::saves::SavedMob::from_mob(&traveller);
+        let mut rng = 9u32;
+        let back = saved.to_mob(&mut rng).expect("mob relu");
+        assert_eq!(back.turtle_home_pos(), [3, 301, 4]);
+        assert_eq!(back.turtle_travel_pos(), [-20, 298, 15]);
+        assert!(back.turtle_has_egg());
+        let nbt = crate::world::java_entity::mob_entity_nbt(None, [1, 2, 3, 4], &traveller);
+        let int_of = |name: &str| match nbt.get(name) {
+            Some(mc_anvil::nbt::Tag::Int(v)) => Some(*v),
+            _ => None,
+        };
+        assert_eq!(int_of("HomePosX"), Some(3));
+        assert_eq!(int_of("TravelPosZ"), Some(15));
+        let mut imported = spawn(MobKind::Turtle, 0.5, 300.0, 0.5);
+        crate::world::java_entity::apply_variant_nbt(&nbt, &mut imported);
+        assert_eq!(imported.turtle_home_pos(), [3, 301, 4]);
+        assert_eq!(imported.turtle_travel_pos(), [-20, 298, 15]);
+        assert!(imported.turtle_has_egg());
     }
     /// `LivingEntity.swing` / `updateSwingTime` / `getAttackAnim` : un coup de
     /// mêlée (`melee_attack_damage`) amorce l'animation, avance

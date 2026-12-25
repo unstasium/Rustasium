@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Tortue : objectifs complets, ponte et persistance (`Turtle.java`)
+- **Objectifs IA** (`entity/ai/mod.rs`, `ai/tables.rs`, `entity/mob.rs`) :
+  `TurtleLayEgg` (priorité 1, `MoveToBlockGoal` 1.0/16 : cible sable + air
+  au-dessus, compteur `layEggCounter`, pose d'un bloc `turtle_egg` 1..=4,
+  son `entity.turtle.lay_egg`, `GameEvent.BlockPlace`, `setHasEgg(false)` puis
+  `inLove = 600`), `TurtleGoToWater` (priorité 3, portée 24, vitesse bébé 2.0,
+  `verticalSearchStart = -1`), `TurtleGoHome` (priorité 4 : `HasEgg` ou
+  1/350 puis distance au nid > 64, cibles aléatoires `DefaultRandomPos`
+  vers le nid, `stuck`, 300 ticks près du nid) et `TurtleTravel` (priorité 7,
+  exploration aquatique ±512 avec contrôle des chunks chargés à ±34).
+  `TurtleRandomStroll` passe par l'intervalle 100 et les gardes Vanilla
+  (`!inWater && !goingHome && !hasEgg`).
+- **Navigation et cibles** : `TurtleState` porte `home_pos`, `travel_pos`,
+  `going_home`, `travelling`, les `MoveToBlockState` de ponte/eau et la cible
+  de navigation ; `behaviors::default_random_pos_towards_scored` reproduit
+  `DefaultRandomPos.getPosTowards` (10 candidats, stabilité tortue, score
+  `Turtle.getWalkTargetValue` eau/sable/coût lumineux).
+- **Reproduction** : `Turtle.TurtleBreedGoal` (pas de bébé direct :
+  `HasEgg = true`, âges 6000, XP Vanilla) et `canFallInLove` refusé pour une
+  tortue porteuse d'un œuf ; `Sniffer.spawnChildFromBreeding` dépose un item
+  `sniffer_egg` et joue `block.sniffer_egg.plop` (pitch
+  `(rand − rand)·0,2 + 0,5`), sans bébé direct.
+- **Spawn et persistance** : `HomePos` initialisé à la position du bloc au
+  spawn (`Turtle.finalizeSpawn`), `SavedMob.turtle` (`SavedTurtle`), NBT Java
+  `HomePosX/Y/Z`, `TravelPosX/Y/Z` et `HasEgg` en import/export.
+- **Tests** : `tortue_objectifs_ponte_et_persistance`,
+  `tortue_et_sniffer_reproduction_par_oeuf`.
+- **Écarts restants** : `Turtle.aiStep` `levelEvent(2001)` (particules de
+  ponte) non émis ; `TurtleMoveControl`/`Turtle.travel` (vitesses et poussée
+  aquatique propres) non différenciés du déplacement générique ; pas de
+  `TurtleGoToWater`/`GoHome`/`Travel` synchronisés (états runtime seulement) ;
+  `ZombieAttackTurtleEggGoal` non porté (les zombies n'écrasent pas les œufs).
+
 ### Œufs de tortue et de Sniffer (`TurtleEggBlock`, `SnifferEggBlock`)
 - **Bloc `turtle_egg`** (`world/block/turtle_egg.rs`) : propriétés `eggs` 1..=4
   et `hatch` 0..=2, formes `ONE_EGG_AABB`/`MULTIPLE_EGGS_AABB`, support

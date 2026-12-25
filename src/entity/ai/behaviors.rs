@@ -212,6 +212,51 @@ pub fn pick_random_target_away(
     None
 }
 
+/// `DefaultRandomPos.getPosTowards` (DefaultRandomPos.java:26-34) pour la
+/// tortue : 10 candidats dans un cône de `max_angle` autour de la direction
+/// `target − from`, filtrés par bornes du monde, malus (lave/feu) et
+/// `isStableDestination` (`travelling` → eau ; sinon bloc du dessous non air),
+/// puis meilleur score `getWalkTargetValue`.
+#[allow(clippy::too_many_arguments)]
+pub fn default_random_pos_towards_scored(
+    world: &World,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: i32,
+    y: i32,
+    target: Vector3<f32>,
+    max_angle: f32,
+    travelling: bool,
+    mut score: impl FnMut(&World, (i32, i32, i32)) -> f32,
+) -> Option<Vector3<f32>> {
+    let dir = target - from;
+    let mut best: Option<((i32, i32, i32), f32)> = None;
+    for _ in 0..10 {
+        let Some(offset) =
+            random_direction_within_radians(rng, xz, y, 0, dir.x, dir.z, max_angle)
+        else {
+            continue;
+        };
+        let p = random_pos_toward_direction(from, offset);
+        if outside_limits(world, p) || has_malus_at(world, p) {
+            continue;
+        }
+        let stable = if travelling {
+            is_water_at(world, p)
+        } else {
+            world.get_block_world(p.0, p.1 - 1, p.2) != BLOCK_AIR
+        };
+        if !stable {
+            continue;
+        }
+        let s = score(world, p);
+        if best.map_or(true, |(_, b)| s > b) {
+            best = Some((p, s));
+        }
+    }
+    best.map(|((x, y, z), _)| Vector3::new(x as f32 + 0.5, y as f32, z as f32 + 0.5))
+}
+
 // ── Positions aléatoires de vol (`entity.ai.util`) ──────────────────────────
 //
 // Portage de `RandomPos`, `GoalUtils`, `HoverRandomPos`, `AirAndWaterRandomPos`,

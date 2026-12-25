@@ -28,11 +28,13 @@
 //     sélecteur moteur → `faceplanted`/`interested`/`crouching` viennent de
 //     l'API/NBT ; `fox_leg_motion_pos` avance par tick (0.67) au lieu de
 //     chaque frame cliente ;
-//   - `turtle_laying_egg` : `TurtleLayEggGoal` n'est pas porté, la pose est
-//     posée via `Turtle.setLayingEgg`/NBT ; `polar_bear_standing_scale` est
-//     alimenté mais la hitbox dynamique `getDimensions` n'est pas mise à
-//     l'échelle ; les animations d'`AbstractHorse` sont alimentées même en
-//     monte (le repas d'herbe est coupé) ;
+//   - `turtle_laying_egg` est alimenté par `TurtleLayEggGoal` porté
+//     (`TurtleState`, buts `TurtleLayEgg/GoToWater/GoHome/Travel`) ; les
+//     particules `levelEvent(2001)` de `Turtle.aiStep` ne sont pas émises ;
+//     `polar_bear_standing_scale` est alimenté mais la hitbox dynamique
+//     `getDimensions` n'est pas mise à l'échelle ; les animations
+//     d'`AbstractHorse` sont alimentées même en monte (le repas d'herbe est
+//     coupé) ;
 //   - `axolotl_rotation_values` (mémoire `LerpingModel` par entité) n'est pas
 //     persistée dans le rendu, `parrot_party`/`parrot_on_shoulder` ne sont pas
 //     modélisés côté `Mob`, et `guardian_eye_*` ne suit la caméra joueur que

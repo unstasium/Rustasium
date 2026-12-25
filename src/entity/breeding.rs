@@ -93,9 +93,11 @@
 //     la grenouille initiatrice `IS_PREGNANT` (aucun bébé) ; elle pond un bloc
 //     `frogspawn` (`LAY_SPAWN`, porté dans `Mob::tick_frog`), qui éclôt en
 //     têtards (cf. `world::block::frogspawn`) ;
-//   · tortue/sniffer : `getBreedOffspring` rend la même espèce, mais Vanilla
-//     passe par un œuf (turtle_egg, sniffer_egg non modelés) → bébé direct,
-//     simplification documentée.
+//   · tortue : `TurtleBreedGoal.breed` (Turtle.java:294-315) pose `HasEgg`,
+//     âge 6000 et aucun bébé ; le but `TurtleLayEgg` dépose le bloc
+//     `turtle_egg` qui éclôt des bébés (`world::block::turtle_egg`) ;
+//   · sniffer : `Sniffer.spawnChildFromBreeding` (Sniffer.java:315-325) dépose
+//     un item `sniffer_egg` + son `block.sniffer_egg.plop`, aucun bébé direct.
 // Âge : `AgeableMob.BABY_START_AGE` = −24000 ticks (AgeableMob.java:17), −48000
 // pour le sniffer (Sniffer.java:391-393) ; échelle de rendu/AABB 0.5.
 // Héritage porté par `inherit_offspring` : mouton (mélange de teintures
@@ -782,8 +784,9 @@ pub fn set_in_love(mob: &mut Mob, causer: Option<[i32; 4]>) {
 }
 
 /// `Animal.canFallInLove()` : `inLove <= 0`.
+/// `Turtle.canFallInLove()` : `super.canFallInLove() && !hasEgg()`.
 fn can_fall_in_love(mob: &Mob) -> bool {
-    mob.in_love <= 0
+    mob.in_love <= 0 && !(mob.kind == crate::entity::registry::MobKind::Turtle && mob.turtle_has_egg())
 }
 
 /// `Animal.mobInteract` (Animal.java:127-149) : nourrissage générique
@@ -2170,6 +2173,42 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
             });
             continue;
         }
+        if pair.kind == MobKind::Sniffer {
+            // `Sniffer.spawnChildFromBreeding` (Sniffer.java:315-325) : dépose
+            // un item `sniffer_egg` à la position de l'initiateur, joue
+            // `block.sniffer_egg.plop` (pitch `(rand − rand)·0,2 + 0,5`), aucun
+            // bébé direct ; `finalizeSpawnChildFromBreeding` sans enfant.
+            if let Some(item) = crate::minecraft_data::item_id_u16("sniffer_egg") {
+                mobs[pair.i].ai.pending_item_drops.push(crate::entity::mob::MobItemDrop {
+                    stack: ItemStack::new_item(item, 1),
+                    position: pair.xp_pos,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
+            let pitch = (crate::entity::rand01(rng) - crate::entity::rand01(rng)) * 0.2 + 0.5;
+            mobs[pair.i].push_sound_event("block.sniffer_egg.plop", 1.0, pitch);
+            emit_advancement(crate::advancements::AdvancementTrigger::BredAnimals {
+                parent: Box::new(parent_snapshot),
+                partner: Box::new(partner_snapshot),
+                child: None,
+            });
+            continue;
+        }
+        if pair.kind == MobKind::Turtle {
+            // `Turtle.TurtleBreedGoal.breed()` (Turtle.java:294-315) :
+            // `setHasEgg(true)`, âges 6000, `resetLove()`, XP `1..7` (déjà
+            // émise ci-dessus), aucun bébé direct ; la ponte (`TurtleLayEgg`)
+            // dépose le bloc `turtle_egg` qui éclora.
+            mobs[pair.i].turtle_set_has_egg(true);
+            mobs[pair.i].set_age(6000);
+            mobs[pair.j].set_age(6000);
+            emit_advancement(crate::advancements::AdvancementTrigger::BredAnimals {
+                parent: Box::new(parent_snapshot),
+                partner: Box::new(partner_snapshot),
+                child: None,
+            });
+            continue;
+        }
         let mut baby = Mob::new_baby(pair.kind, pair.pos, rng);
         baby.baby_age = baby_grow_ticks(pair.kind);
         inherit_offspring(&mut baby, &pair.a, &pair.b, rng);
@@ -2632,7 +2671,9 @@ mod tests {
         assert_eq!(mobs[2].render_data().scale, 1.0);
     }
 
-    /// Le bébé sniffer grandit en 48000 ticks (`Sniffer.setBaby` = −48000).
+    /// `Sniffer.spawnChildFromBreeding` : la reproduction dépose un item
+    /// `sniffer_egg` (aucun bébé direct) ; un bébé sniffer grandit en 48000
+    /// ticks (`Sniffer.setBaby` = −48000).
     #[test]
     fn bebe_sniffer_double_duree() {
         let mut rng = 5u32;
@@ -2644,8 +2685,15 @@ mod tests {
         let mut seed1 = stack_item("torchflower_seeds");
         assert!(feed_mob_with(&mut mobs[0], &mut seed0, false));
         assert!(feed_mob_with(&mut mobs[1], &mut seed1, false));
-        assert_eq!(resolve_breeding(&mut mobs, &mut rng), 1);
-        assert_eq!(mobs[2].baby_age, SNIFFER_BABY_GROW_TICKS);
+        assert_eq!(resolve_breeding(&mut mobs, &mut rng), 0, "œuf item, pas de bébé");
+        let drops = mobs[0].take_pending_item_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(drops[0].stack.id as u32),
+            Some("sniffer_egg")
+        );
+        let baby = Mob::new_baby(MobKind::Sniffer, Vector3::new(0.0, 0.0, 0.0), &mut rng);
+        assert_eq!(baby.baby_age, SNIFFER_BABY_GROW_TICKS);
         assert_eq!(baby_grow_ticks(MobKind::Cow), BABY_GROW_TICKS);
     }
 
@@ -2741,6 +2789,61 @@ mod tests {
         assert_eq!(mobs[0].in_love, 0);
         let xp = crate::entity::xp_orb::with_xp_orbs(|l| l.iter().map(|o| o.value).sum::<i32>());
         assert!((1..=7).contains(&xp), "XP Vanilla 1..7 : {xp}");
+        crate::entity::xp_orb::clear_xp_orbs();
+    }
+
+    /// `Turtle.TurtleBreedGoal.breed()` et
+    /// `Sniffer.spawnChildFromBreeding` : aucun bébé direct ; la tortue pose
+    /// `HasEgg`, le sniffer dépose un item `sniffer_egg` avec le son
+    /// `block.sniffer_egg.plop` ; XP Vanilla 1..7 émise dans les deux cas.
+    #[test]
+    fn tortue_et_sniffer_reproduction_par_oeuf() {
+        data();
+        crate::entity::xp_orb::clear_xp_orbs();
+        let mut rng = 0x99u32;
+        let mut turtles = vec![
+            adult(MobKind::Turtle, 4.5, 4.5, &mut rng),
+            adult(MobKind::Turtle, 5.5, 4.5, &mut rng),
+        ];
+        turtles[0].in_love = LOVE_TICKS;
+        turtles[1].in_love = LOVE_TICKS;
+        assert_eq!(resolve_breeding(&mut turtles, &mut rng), 0);
+        assert_eq!(turtles.len(), 2);
+        assert!(turtles[0].turtle_has_egg());
+        assert!(!turtles[1].turtle_has_egg());
+        assert_eq!(turtles[0].breed_cooldown, BREED_COOLDOWN_TICKS);
+        assert_eq!(turtles[1].breed_cooldown, BREED_COOLDOWN_TICKS);
+        assert_eq!(turtles[0].in_love, 0);
+        // Une tortue porteuse d'un œuf ne peut plus retomber en love.
+        let mut food = stack_block("seagrass");
+        let mut porter = turtles[0].clone();
+        porter.in_love = 0;
+        let out = interact_with_item(&mut porter, &mut food, [1, 2, 3, 4], false);
+        assert!(!out.loved, "canFallInLove exige !hasEgg");
+
+        crate::entity::xp_orb::clear_xp_orbs();
+        let mut sniffers = vec![
+            adult(MobKind::Sniffer, 4.5, 4.5, &mut rng),
+            adult(MobKind::Sniffer, 5.5, 4.5, &mut rng),
+        ];
+        sniffers[0].in_love = LOVE_TICKS;
+        sniffers[1].in_love = LOVE_TICKS;
+        assert_eq!(resolve_breeding(&mut sniffers, &mut rng), 0);
+        assert_eq!(sniffers.len(), 2);
+        let drops = sniffers[0].take_pending_item_drops();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].stack.count, 1);
+        assert!(drops[0].stack.item);
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(drops[0].stack.id as u32),
+            Some("sniffer_egg")
+        );
+        let sounds = sniffers[0].take_sound_events();
+        assert!(sounds.iter().any(|s| s.name == "block.sniffer_egg.plop"
+            && (s.pitch - 0.5).abs() <= 0.2001));
+        assert_eq!(sniffers[0].in_love, 0);
+        let xp = crate::entity::xp_orb::with_xp_orbs(|l| l.iter().map(|o| o.value).sum::<i32>());
+        assert!((1..=7).contains(&xp));
         crate::entity::xp_orb::clear_xp_orbs();
     }
 

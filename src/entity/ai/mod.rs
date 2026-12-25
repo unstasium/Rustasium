@@ -359,6 +359,19 @@ pub enum Goal {
     /// Vanilla `OcelotAttackGoal` : poursuite et morsure (chat : lapins/
     /// tortues ; ocelot : poules/tortues).
     OcelotAttack,
+    /// Vanilla `Turtle.TurtleLayEggGoal` (`Turtle.java:423-462`,
+    /// `MoveToBlockGoal` 1.0/16) : tortue porteuse d'un œuf rejoint son sable
+    /// natal, pond un bloc `turtle_egg` (1..=4) puis retombe en love 600 ticks.
+    TurtleLayEgg,
+    /// Vanilla `Turtle.TurtleGoToWaterGoal` (`Turtle.java:388-420`,
+    /// `MoveToBlockGoal` 1.0/2.0 bébé, portée 24) : rejoint l'eau.
+    TurtleGoToWater,
+    /// Vanilla `Turtle.TurtleGoHomeGoal` (`Turtle.java:336-386`) : retourne
+    /// sur son lieu de naissance (`HomePos`).
+    TurtleGoHome,
+    /// Vanilla `Turtle.TurtleTravelGoal` (`Turtle.java:590-...`) : exploration
+    /// aquatique jusqu'à `TravelPos` aléatoire.
+    TurtleTravel,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -408,6 +421,12 @@ impl GoalMeta for Goal {
             Goal::CatRelaxOnOwner => GoalFlags::NONE,
             Goal::CatLieOnBed | Goal::CatSitOnBlock => GoalFlags::MOVE | GoalFlags::JUMP,
             Goal::OcelotAttack => GoalFlags::MOVE | GoalFlags::LOOK,
+            // `MoveToBlockGoal` (TurtleLayEgg, TurtleGoToWater) : MOVE|JUMP ;
+            // `TurtleGoHomeGoal`/`TurtleTravelGoal` ne posent aucun drapeau.
+            Goal::TurtleLayEgg | Goal::TurtleGoToWater => {
+                GoalFlags::MOVE | GoalFlags::JUMP
+            }
+            Goal::TurtleGoHome | Goal::TurtleTravel => GoalFlags::NONE,
         }
     }
 
@@ -433,6 +452,8 @@ impl GoalMeta for Goal {
                 | Goal::OcelotAttack
                 | Goal::CatLieOnBed
                 | Goal::CatSitOnBlock
+                | Goal::TurtleLayEgg
+                | Goal::TurtleGoToWater
         )
     }
 }
