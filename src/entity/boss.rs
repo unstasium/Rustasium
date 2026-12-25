@@ -144,8 +144,11 @@
 //     `addParticle` à chaque tick 180..200) ; hors combat de l'End,
 //     `xp_reward` est fixé à 500 par l'App (Vanilla `dragonFight == null`).
 //   · Wither : le compteur `destroy_blocks_ticks` (Vanilla `destroyBlocksTick
-//     = 20`) est conservé pour l'intégration mais n'émet aucun événement de
-//     bloc ; les crânes du Wither ne cassent pas de blocs dans ce module.
+//     = 20`) émet désormais `BossEvent::DestroyBlocks { center }` à zéro
+//     (`WitherBoss.customServerAiStep`) ; l'App applique la destruction 3×3×4
+//     autour du centre sous `mobGriefing`, le tag `wither_immune` et le son
+//     `entity.wither.break_block`. Les crânes du Wither ne cassent pas encore
+//     de blocs dans ce module.
 
 use cgmath::{InnerSpace, Point3, Vector3};
 
@@ -870,6 +873,11 @@ pub enum BossEvent {
     /// `floor(i × 0.08)` toutes les 5 ticks après 150 ticks et `floor(i × 0.2)`
     /// au tick 200, sous `doMobLoot`).
     Experience { amount: i32 },
+    /// `WitherBoss.customServerAiStep` : `destroyBlocksTick` vient d'atteindre
+    /// zéro ; le monde doit détruire les blocs du volume 3×3×4
+    /// (`x/z ∈ centre ± 1`, `y ∈ centre ..= centre+3`) hors `wither_immune`,
+    /// sous `mobGriefing`. `center` est la position des pieds du Wither.
+    DestroyBlocks { center: Vector3<f32> },
 }
 
 /// Source de dégâts reçue par l'Ender Dragon (`EnderDragon.hurt`).
@@ -4167,6 +4175,14 @@ impl Wither {
 
         if self.destroy_blocks_ticks > 0 {
             self.destroy_blocks_ticks -= 1;
+            // `WitherBoss.customServerAiStep` : à zéro, destruction des blocs
+            // autour du Wither (sous `mobGriefing` et hors `wither_immune`,
+            // appliqués par l'App qui possède le monde).
+            if self.destroy_blocks_ticks == 0 {
+                events.push(BossEvent::DestroyBlocks {
+                    center: self.position,
+                });
+            }
         }
         if self.skull_cooldown > 0 {
             self.skull_cooldown -= 1;
@@ -6103,6 +6119,33 @@ mod tests {
     }
 
     #[test]
+    fn wither_damage_arms_and_emits_destroy_blocks_after_20_ticks() {
+        let mut wither = wither_ready();
+        let ctx = BossContext::default();
+        assert!(wither.damage(10.0));
+        assert_eq!(wither.destroy_blocks_ticks, WITHER_DESTROY_BLOCKS_TICKS);
+        let events = step_wither(&mut wither, &ctx, 19);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, BossEvent::DestroyBlocks { .. })),
+            "pas de destruction avant 20 ticks"
+        );
+        let before = wither.position();
+        let events = wither.tick(&ctx);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                BossEvent::DestroyBlocks { center } if (*center - before).magnitude() < 1e-4
+            )),
+            "destruction émise à destroyBlocksTick == 0"
+        );
+        // Un nouveau coup réarme le compteur.
+        assert!(wither.damage(10.0));
+        assert_eq!(wither.destroy_blocks_ticks, WITHER_DESTROY_BLOCKS_TICKS);
+    }
+
+    #[test]
     fn wither_half_health_enters_armor_phase_and_fires_blue_skulls() {
         let mut wither = wither_ready();
         wither.set_health(WITHER_ARMOR_HEALTH - 1.0);
@@ -6197,18 +6240,24 @@ mod tests {
     }
 
     #[test]
-    fn wither_no_block_break_side_effect_is_documented() {
+    fn wither_destroy_blocks_tick_decrements_vers_zero() {
         let mut wither = wither_ready();
         assert_eq!(wither.destroy_blocks_ticks(), 0);
         assert!(wither.damage_with(10.0, DamageKind::Melee));
         assert_eq!(wither.destroy_blocks_ticks(), WITHER_DESTROY_BLOCKS_TICKS);
-        // Le compteur décroît sans jamais produire d'événement de bloc.
+        // Le compteur décroît et émet `DestroyBlocks` en atteignant zéro
+        // (`WitherBoss.customServerAiStep`).
         let ctx = BossContext::default();
         wither.tick(&ctx);
         assert_eq!(
             wither.destroy_blocks_ticks(),
             WITHER_DESTROY_BLOCKS_TICKS - 1
         );
+        let events = step_wither(&mut wither, &ctx, WITHER_DESTROY_BLOCKS_TICKS as usize - 1);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, BossEvent::DestroyBlocks { .. })));
+        assert_eq!(wither.destroy_blocks_ticks(), 0);
     }
 
     #[test]

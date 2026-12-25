@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Wither : destruction des blocs (`destroyBlocksTick`, `wither_immune`, butin et son)
+- **`WitherBoss.customServerAiStep`** : le compteur `destroy_blocks_ticks`
+  (réarmé à 20 ticks par `WitherBoss.hurt` tant qu'il est à zéro) émet
+  désormais `BossEvent::DestroyBlocks { center }` au tick où il atteint zéro.
+- **Application dans `app::mobs`** : sous la règle `mobGriefing`, le volume
+  `3×3×4` (`x/z = floor(pos) ± 1`, `y = floor(pos) ..= +3`) est parcouru ;
+  chaque bloc non-air hors du tag `BlockTags.WITHER_IMMUNE`
+  (`barrier`, `bedrock`, blocs de commande, `end_portal`/`end_gateway`,
+  `structure_block`, `jigsaw`, `light`, `moving_piston`,
+  `reinforced_deepslate`) est retiré comme `Level.destroyBlock(pos, true,
+  wither)`. Les drops de table hors outil et les contenus de block entities
+  (coffres, shulker, alambic, jukebox…) tombent sous `doTileDrops`, les
+  moitiés de double coffre sont résolues ; `doTileDrops=false` retire les
+  blocs et leurs états sans butin.
+- **Son** : `levelEvent(1022)` joue `entity.wither.break_block` (source
+  hostile, volume 2,0, pitch `(rand − rand) × 0,2 + 1`) dès qu'au moins un
+  bloc a été détruit.
+- **Tag** : `minecraft:wither_immune` ajouté à `world::gen::tags` (liste
+  officielle 1.20.1).
+- **Tests** : `wither_damage_arms_and_emits_destroy_blocks_after_20_ticks`,
+  `wither_destroy_blocks_tick_decrements_vers_zero`,
+  `wither_destroy_blocks_respecte_wither_immune_et_butin`.
+- **Écarts restants** : `levelEvent(1022)` est joué sans le random client
+  (pitch `rand − rand` du PRNG d'app) ; les crânes du Wither ne déclenchent
+  toujours pas d'explosion de blocs (écart documenté dans `entity/boss.rs`) ;
+  l'événement de jeu `BlockDestroy`/particules de casse par le Wither ne sont
+  pas émis ; `GameRules.doMobGriefing` est lu avant la boucle de boss (comme
+  le reste de la boucle).
+
 ### Orage : piège à squelettes (`SkeletonHorse` / `SkeletonTrapGoal`)
 - **Apparition dans l'orage** : `app::mobs::tick_lightning` reproduit la
   branche `ServerLevel.tickChunk` : si `doMobSpawning`, difficulté locale

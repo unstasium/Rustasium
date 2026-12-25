@@ -78,6 +78,23 @@ fn tag_names(tag: &str) -> Option<&'static [&'static str]> {
             "emerald_block",
             "netherite_block",
         ],
+        // `data/minecraft/tags/blocks/wither_immune.json` (1.20.1) :
+        // `WitherBoss.canDestroy` refuse ces blocs.
+        "wither_immune" => &[
+            "barrier",
+            "bedrock",
+            "chain_command_block",
+            "command_block",
+            "end_gateway",
+            "end_portal",
+            "end_portal_frame",
+            "jigsaw",
+            "light",
+            "moving_piston",
+            "repeating_command_block",
+            "structure_block",
+            "reinforced_deepslate",
+        ],
         "nether_carver_replaceables" => &[
             // #base_stone_overworld + #base_stone_nether + #dirt + #nylium + #wart_blocks
             "stone",

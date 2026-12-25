@@ -4433,6 +4433,107 @@ impl App {
         bars
     }
 
+    /// `WitherBoss.customServerAiStep` (`destroyBlocksTick == 0`) :
+    /// parcourt `x/z ∈ [floor(x)−1, floor(x)+1]`, `y ∈ [floor(y),
+    /// floor(y)+3]`, détruit chaque bloc non-air hors `WITHER_IMMUNE` avec
+    /// `level.destroyBlock(pos, true, wither)` (butin et contenus de block
+    /// entities sous `doTileDrops`), puis joue `entity.wither.break_block`
+    /// (`levelEvent(1022)`, volume 2,0, pitch
+    /// `1 + (rand − rand) × 0,2`).
+    fn wither_destroy_blocks(&mut self, center: Vector3<f32>, rng: &mut u32) -> bool {
+        let base_x = center.x.floor() as i32;
+        let base_y = center.y.floor() as i32;
+        let base_z = center.z.floor() as i32;
+        let do_tile_drops = self.game_rules.get("doTileDrops") != 0;
+        let mut destroyed: Vec<((i32, i32, i32), u16, u16, Option<(i32, i32, i32)>)> =
+            Vec::new();
+        if let Ok(mut world) = self.world.lock() {
+            let air =
+                crate::world::block::default_state(crate::world::chunk::BLOCK_AIR);
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    for dy in 0..=3 {
+                        let (x, y, z) = (base_x + dx, base_y + dy, base_z + dz);
+                        let state = world.get_state_world(x, y, z);
+                        if crate::world::block::is_air_state(state) {
+                            continue;
+                        }
+                        let block = crate::world::block::block_of_state(state);
+                        if crate::world::gen::tags::is_in_tag(
+                            "minecraft:wither_immune",
+                            block,
+                        ) {
+                            continue;
+                        }
+                        let partner = if crate::world::block_entity::chest::is_chest_block(
+                            block,
+                        ) {
+                            crate::world::block_entity::chest::find_partner(
+                                (x, y, z),
+                                |ax, ay, az| world.get_block_world(ax, ay, az),
+                            )
+                        } else {
+                            None
+                        };
+                        // `Level.destroyBlock` : retrait sans condition de
+                        // butin (les drops sont tirés ci-dessous).
+                        world.set_state_world(x, y, z, air);
+                        destroyed.push(((x, y, z), block, state, partner));
+                    }
+                }
+            }
+        }
+        if destroyed.is_empty() {
+            return false;
+        }
+        // `levelEvent(1022, blockPosition, 0)` : son `entity.wither.break_block`
+        // (source hostile, volume 2,0, pitch (rand − rand) × 0,2 + 1).
+        let pitch =
+            (crate::entity::rand01(rng) - crate::entity::rand01(rng)) * 0.2 + 1.0;
+        if let Some(a) = &mut self.audio {
+            a.play_named(
+                "entity.wither.break_block",
+                crate::audio::SoundCategory::Hostile,
+                [center.x, center.y + 1.0, center.z],
+                2.0,
+                pitch,
+            );
+        }
+        for (pos, block, state, partner) in destroyed {
+            if !do_tile_drops {
+                // `destroyBlock(..., false)` : le block entity est retiré sans
+                // larguer son contenu.
+                crate::world::block_entity::forget(pos);
+                crate::container::brewing::clear_state(pos);
+                continue;
+            }
+            let is_shulker =
+                crate::world::block_entity::shulker_box::is_shulker_box_block(block);
+            if is_shulker {
+                // `ShulkerBoxBlock.getDrops` : la boîte tombe avec son contenu
+                // dans `BlockEntityTag.Items` (pas de second drop de table).
+                self.drop_contents(pos, block);
+                continue;
+            }
+            self.drop_contents_with_partner(pos, partner);
+            for spawn in crate::app::gameplay::resolve_block_drops_state(
+                block, state, None, rng,
+            ) {
+                let ent = ItemEntity::spawn_item(
+                    spawn.item_id,
+                    spawn.block_id,
+                    spawn.count,
+                    pos.0,
+                    pos.1,
+                    pos.2,
+                    rng,
+                );
+                self.items.push(ent);
+            }
+        }
+        true
+    }
+
     /// Attache un boss runtime aux mobs `EnderDragon`/`Wither` qui n'en ont
     /// pas encore, puis avance chaque boss d'un tick.
     ///
@@ -4791,6 +4892,15 @@ impl App {
                             if d <= 4.0 {
                                 self.player_health.apply_damage(amount);
                             }
+                        }
+                    }
+                    BossEvent::DestroyBlocks { center } => {
+                        // `WitherBoss.customServerAiStep` : à `destroyBlocksTick
+                        // == 0`, destruction de 3×3×4 blocs autour du Wither
+                        // sous `mobGriefing` (`WitherBoss.canDestroy` filtre le
+                        // tag `WITHER_IMMUNE`), puis `levelEvent(1022)`.
+                        if mob_griefing {
+                            self.wither_destroy_blocks(center, &mut rng);
                         }
                     }
                     BossEvent::DropItem { item, position } => {
@@ -10258,6 +10368,88 @@ mod tests {
         assert_eq!(samples[&199], 9 * 960, "9 orbes intermédiaires");
         assert_eq!(samples[&200], 12_000, "total 12000 au tick 200");
         assert!(app.worlds.bosses.is_empty(), "runtime dragon retiré");
+    }
+
+    /// `WitherBoss.customServerAiStep` : destruction 3×3×4 des blocs non
+    /// `wither_immune` autour du Wither, butin sous `doTileDrops`, son 1022.
+    #[test]
+    fn wither_destroy_blocks_respecte_wither_immune_et_butin() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = combat_app();
+        let p = app.player.unwrap().position;
+        let cx = p.x.floor() as i32;
+        let cy = p.y.floor() as i32;
+        let cz = p.z.floor() as i32;
+        let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+        let bedrock = crate::minecraft_data::id_by_name("bedrock").unwrap();
+        let obsidian = crate::minecraft_data::id_by_name("obsidian").unwrap();
+        {
+            let mut world = app.world.lock().unwrap();
+            // Pierre/dirt dans le volume, bedrock `wither_immune` au centre,
+            // obsidienne cassable par le Wither.
+            world.set_block_world(cx + 1, cy, cz + 1, dirt);
+            world.set_block_world(cx - 1, cy + 1, cz, obsidian);
+            world.set_block_world(cx, cy, cz, bedrock);
+            // Hors volume : x+2 ne doit pas être touché.
+            world.set_block_world(cx + 2, cy, cz, dirt);
+        }
+        app.items.clear();
+        let mut rng = 0x77u32;
+        let center = Vector3::new(cx as f32 + 0.5, cy as f32, cz as f32 + 0.5);
+        let affected = app.wither_destroy_blocks(center, &mut rng);
+        assert!(affected);
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.get_block_world(cx + 1, cy, cz + 1), 0, "dirt cassé");
+            assert_eq!(
+                world.get_block_world(cx - 1, cy + 1, cz),
+                0,
+                "obsidienne non wither_immune : cassée"
+            );
+            assert_eq!(
+                world.get_block_world(cx, cy, cz),
+                bedrock,
+                "bedrock wither_immune conservé"
+            );
+            assert_eq!(
+                world.get_block_world(cx + 2, cy, cz),
+                dirt,
+                "hors volume 3×3×4 : conservé"
+            );
+        }
+        assert!(
+            app.items.iter().any(|it| it.item_id
+                == crate::minecraft_data::item_id_u16("dirt").unwrap()),
+            "dirt lâché par `destroyBlock(pos, true, wither)`"
+        );
+
+        // `doTileDrops=0` : les blocs sont retirés, aucun butin.
+        {
+            let mut world = app.world.lock().unwrap();
+            world.set_block_world(cx + 1, cy, cz + 1, dirt);
+        }
+        app.game_rules.set("doTileDrops", 0);
+        app.items.clear();
+        assert!(app.wither_destroy_blocks(center, &mut rng));
+        assert_eq!(
+            app.world.lock().unwrap().get_block_world(cx + 1, cy, cz + 1),
+            0,
+            "bloc retiré même sans butin"
+        );
+        assert!(app.items.is_empty(), "aucun drop sous doTileDrops=false");
+        // Tag `wither_immune` : les blocs Vanilla attendus en font partie.
+        assert!(crate::world::gen::tags::is_in_tag(
+            "minecraft:wither_immune",
+            bedrock
+        ));
+        assert!(crate::world::gen::tags::is_in_tag(
+            "minecraft:wither_immune",
+            crate::minecraft_data::id_by_name("command_block").unwrap()
+        ));
+        assert!(!crate::world::gen::tags::is_in_tag(
+            "minecraft:wither_immune",
+            obsidian
+        ));
     }
 
     /// `checkWalls` : `mobGriefing` casse les blocs non `dragon_immune`, les
