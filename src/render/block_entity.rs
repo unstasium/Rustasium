@@ -33,7 +33,8 @@
 //   - feu de camp / spawner : aucune géométrie propre (items/entité non
 //     exposés ; flammes/cage = modèle de bloc) ;
 //   - End : portail (`TheEndPortalRenderer` : 2 quads Y, y 0.375/0.75) et
-//     passerelle (`TheEndGatewayRenderer` : cube y 0..1 filtré par
+//     passerelle (`TheEndGatewayRenderer` : faisceau de spawn/cooldown façon
+//     `BeaconRenderer.renderBeaconBeam` + cube y 0..1 filtré par
 //     `shouldRenderFace`), shader `rendertype_end_portal` à 15/16 couches ;
 //   - piston en mouvement : bloc déplacé (cube texturé) et tête
 //     (`PistonHeadRenderer`), position interpolée fournie par `render::piston`.
@@ -641,6 +642,31 @@ pub const END_SKY_TEXTURE: &str = "minecraft_textures_environment_end_sky";
 /// `END_SKY_TEXTURE` + `END_PORTAL_TEXTURE`.
 pub const END_GATEWAY_BEAM_TEXTURE: &str = "minecraft_textures_entity_end_gateway_beam";
 
+/// `DyeColor.MAGENTA.getTextureDiffuseColors()` (0xC74EBD) : faisceau de
+/// spawn de la passerelle (`TheEndGatewayRenderer.render`).
+pub const END_GATEWAY_SPAWN_COLOR: [f32; 3] = [
+    199.0 / 255.0,
+    78.0 / 255.0,
+    189.0 / 255.0,
+];
+/// `DyeColor.PURPLE.getTextureDiffuseColors()` (0x8932B8) : faisceau de
+/// refroidissement (`isCoolingDown`).
+pub const END_GATEWAY_COOLDOWN_COLOR: [f32; 3] = [
+    137.0 / 255.0,
+    50.0 / 255.0,
+    184.0 / 255.0,
+];
+/// `TheEndGatewayRenderer.render` : `getLevel().getMaxBuildHeight()` en
+/// Overworld 1.20.1 = 320 ; la passerelle vit dans l'End (`min_y = 0`,
+/// `height = 256`) mais `getMaxBuildHeight()` y vaut 256. Le rendu ne reçoit
+/// pas la dimension : on retient la hauteur de l'End (256) comme constante
+/// documentée pour le faisceau de spawn (le refroidissement reste à 50).
+pub const END_GATEWAY_SPAWN_HEIGHT: f32 = 256.0;
+/// Rayon intérieur/extérieur du faisceau de passerelle (`renderBeaconBeam`
+/// appelé avec `0.15F, 0.175F` contre `0.2F, 0.25F` pour une balise).
+pub const END_GATEWAY_BEAM_INNER_RADIUS: f32 = 0.15;
+pub const END_GATEWAY_BEAM_OUTER_RADIUS: f32 = 0.175;
+
 /// `rendertype_end_portal.json` : `EndPortalLayers` **du RenderType
 /// `end_portal`** = 15 (la boucle GLSL va de `i = 0` à `< 15`).
 pub const END_PORTAL_LAYERS: u8 = 15;
@@ -838,10 +864,14 @@ pub enum BlockEntityKind {
     /// Passerelle de l'End (`TheEndGatewayRenderer`) : cube `y = 0..1`, shader
     /// `rendertype_end_gateway` (`END_GATEWAY_LAYERS`), toutes faces visibles
     /// (variante historique sans état de voisinage).
-    EndGateway { age: f32 },
+    EndGateway { age: f32, teleport_cooldown: i32 },
     /// Passerelle avec le résultat exact de `Block.shouldRenderFace` pour les
     /// six directions (cf. `END_GATEWAY_FACE_*`).
-    EndGatewayFaces { age: f32, faces: u8 },
+    EndGatewayFaces {
+        age: f32,
+        teleport_cooldown: i32,
+        faces: u8,
+    },
     /// Bloc déplacé par un piston (`PistonHeadRenderer`) : le renderer de
     /// block entity dessine le bloc (cube texturé) ou la tête à la position
     /// **déjà interpolée** fournie par l'app.
@@ -977,6 +1007,7 @@ pub enum BlockEntityInstanceKind {
     EndPortal,
     EndGateway {
         age: f32,
+        teleport_cooldown: i32,
         faces: u8,
     },
     MovingPiston {
@@ -1282,16 +1313,23 @@ pub fn block_entity_instances_with_camera(
                     spin: spin.to_radians(),
                 },
                 BlockEntityKind::EndPortal { layers: _ } => BlockEntityInstanceKind::EndPortal,
-                BlockEntityKind::EndGateway { age } => BlockEntityInstanceKind::EndGateway {
+                BlockEntityKind::EndGateway {
+                    age,
+                    teleport_cooldown,
+                } => BlockEntityInstanceKind::EndGateway {
                     age: *age,
+                    teleport_cooldown: *teleport_cooldown,
                     faces: END_GATEWAY_ALL_FACES,
                 },
-                BlockEntityKind::EndGatewayFaces { age, faces } => {
-                    BlockEntityInstanceKind::EndGateway {
-                        age: *age,
-                        faces: *faces,
-                    }
-                }
+                BlockEntityKind::EndGatewayFaces {
+                    age,
+                    teleport_cooldown,
+                    faces,
+                } => BlockEntityInstanceKind::EndGateway {
+                    age: *age,
+                    teleport_cooldown: *teleport_cooldown,
+                    faces: *faces,
+                },
                 BlockEntityKind::MovingPiston {
                     block_id,
                     head,
@@ -1598,8 +1636,22 @@ fn block_entity_vertices_with_aux(
         BlockEntityInstanceKind::EndPortal => {
             push_end_portal(&mut out, &mut idx, &mut aux, &world, uvs);
         }
-        BlockEntityInstanceKind::EndGateway { age, faces } => {
-            push_end_gateway(&mut out, &mut idx, &mut aux, *age, *faces, &world, uvs);
+        BlockEntityInstanceKind::EndGateway {
+            age,
+            teleport_cooldown,
+            faces,
+        } => {
+            push_end_gateway(
+                &mut out,
+                &mut idx,
+                &mut aux,
+                *age,
+                *teleport_cooldown,
+                *faces,
+                time,
+                &world,
+                uvs,
+            );
         }
         BlockEntityInstanceKind::MovingPiston {
             block_id,
@@ -2880,13 +2932,31 @@ fn push_beacon_segment(
     y1: f32,
     color: [f32; 3],
 ) {
+    push_beam_pair(out, idx, rect, transform, y0, y1, color, 0.2, 0.25);
+}
+
+/// Paire de tubes (`renderPart` intérieur alpha 1,0 / extérieur alpha 0,125)
+/// avec rayons explicites : `0.2`/`0.25` pour une balise, `0.15`/`0.175` pour
+/// le faisceau de la passerelle de l'End.
+#[allow(clippy::too_many_arguments)]
+fn push_beam_pair(
+    out: &mut Vec<BlockEntityVertex>,
+    idx: &mut Vec<u32>,
+    rect: UvRect,
+    transform: &Matrix4<f32>,
+    y0: f32,
+    y1: f32,
+    color: [f32; 3],
+    inner_radius: f32,
+    outer_radius: f32,
+) {
     push_beam(
         out,
         idx,
         rect,
         transform,
         [0.5, 0.5],
-        0.2,
+        inner_radius,
         y0,
         y1,
         [color[0], color[1], color[2], 1.0],
@@ -2897,7 +2967,7 @@ fn push_beacon_segment(
         rect,
         transform,
         [0.5, 0.5],
-        0.25,
+        outer_radius,
         y0,
         y1,
         [color[0], color[1], color[2], 0.125],
@@ -3844,25 +3914,78 @@ fn push_end_portal(
     );
 }
 
-/// Passerelle de l'End (`TheEndGatewayRenderer`) : cube `y = 0..1`
-/// (`getOffsetDown() = 0`, `getOffsetUp() = 1`), faces filtrées par
-/// `Block.shouldRenderFace` (`faces`).
+/// Passerelle de l'End (`TheEndGatewayRenderer`) : faisceau de spawn/cooldown
+/// (`BeaconRenderer.renderBeaconBeam` avec `end_gateway_beam.png`, rayons
+/// `0.15`/`0.175`) puis cube `y = 0..1` (`getOffsetDown() = 0`,
+/// `getOffsetUp() = 1`), faces filtrées par `Block.shouldRenderFace`.
 ///
-/// **Écart documenté** : `TheEndGatewayRenderer.render` ajoute un faisceau
-/// `end_gateway_beam` **uniquement** quand `isSpawning()` (age < 200) ou
-/// `isCoolingDown()` (teleportCooldown > 0). L'âge réel du block entity est
-/// désormais transmis par `app/frame.rs` (`EndGatewayFaces { age }`), mais le
-/// cooldown n'est pas exposé et le faisceau (couleur/alpha/hauteur) reste non
-/// émis ici. Le cube, lui, est exact.
+/// Le faisceau n'existe que si `isSpawning()` (`age < 200`) ou
+/// `isCoolingDown()` (`teleportCooldown > 0`) :
+///   - `f` = `sin(percent × π)` où `percent` est `getSpawnPercent(partial)`
+///     (magenta, hauteur `maxBuildHeight` = 256 dans l'End) ou
+///     `getCooldownPercent(partial)` (violet, hauteur 50) ;
+///   - `i = floor(f × hauteur)`, tube de `-i` à `+i` autour de la passerelle ;
+///   - rotation `(floorMod(gameTime, 40) + partial) × 2.25 − 45` degrés ;
+///   - alpha identiques à `renderBeaconBeam` (1,0 et 0,125).
+///
+/// `time` est l'horloge d'animation en secondes (`gameTime + partial` en
+/// ticks) : la partie fractionnaire donne le `partialTick` de la frame.
+#[allow(clippy::too_many_arguments)]
 fn push_end_gateway(
     out: &mut Vec<BlockEntityVertex>,
     idx: &mut Vec<u32>,
     aux: &mut Vec<EndPortalAuxVertex>,
-    _age: f32,
+    age: f32,
+    teleport_cooldown: i32,
     faces: u8,
+    time: f32,
     world: &Matrix4<f32>,
     uvs: &HashMap<String, UvRect>,
 ) {
+    let spawning = age < 200.0;
+    let cooling_down = teleport_cooldown > 0;
+    if spawning || cooling_down {
+        let ticks = time * 20.0;
+        let partial = ticks.fract();
+        let percent = if spawning {
+            ((age + partial) / 200.0).clamp(0.0, 1.0)
+        } else {
+            1.0 - ((teleport_cooldown as f32 - partial) / 40.0).clamp(0.0, 1.0)
+        };
+        let height = if spawning {
+            END_GATEWAY_SPAWN_HEIGHT
+        } else {
+            50.0
+        };
+        let f = (percent * std::f32::consts::PI).sin();
+        let i = (f * height).floor();
+        let color = if spawning {
+            END_GATEWAY_SPAWN_COLOR
+        } else {
+            END_GATEWAY_COOLDOWN_COLOR
+        };
+        let f_rot = ticks.rem_euclid(40.0);
+        let angle = (f_rot * 2.25 - 45.0).to_radians();
+        let m = *world * rotate_y([0.5, 0.0, 0.5], angle);
+        let rect = resolve_uv(uvs, END_GATEWAY_BEAM_TEXTURE);
+        let before = out.len();
+        push_beam_pair(
+            out,
+            idx,
+            rect,
+            &m,
+            -i,
+            i,
+            color,
+            END_GATEWAY_BEAM_INNER_RADIUS,
+            END_GATEWAY_BEAM_OUTER_RADIUS,
+        );
+        // Le faisceau n'utilise pas le shader `end_portal` : attributs
+        // auxiliaires nuls pour garder `aux.len() == out.len()`.
+        aux.extend(
+            std::iter::repeat(EndPortalAuxVertex::default()).take(out.len() - before),
+        );
+    }
     let sky = resolve_uv(uvs, END_SKY_TEXTURE);
     let portal = resolve_uv(uvs, END_PORTAL_TEXTURE);
     let y0 = END_GATEWAY_OFFSET_DOWN;
@@ -4627,6 +4750,7 @@ mod tests {
             BlockEntityKind::EndPortal { layers: 0 },
             BlockEntityKind::EndGatewayFaces {
                 age: 0.2,
+                teleport_cooldown: 0,
                 faces: END_GATEWAY_ALL_FACES,
             },
             BlockEntityKind::MovingPiston {
@@ -5038,6 +5162,7 @@ mod tests {
             BlockEntityKind::EndPortal { layers: 0 },
             BlockEntityKind::EndGatewayFaces {
                 age: 0.0,
+                teleport_cooldown: 0,
                 faces: END_GATEWAY_ALL_FACES,
             },
             BlockEntityKind::LecternBook,
@@ -5991,6 +6116,7 @@ mod tests {
         let gateway = mesh_of(
             BlockEntityKind::EndGatewayFaces {
                 age: 0.0,
+                teleport_cooldown: 0,
                 faces: END_GATEWAY_ALL_FACES,
             },
             0.0,
@@ -6011,7 +6137,8 @@ mod tests {
             | END_GATEWAY_FACE_WEST;
         let gateway = mesh_of(
             BlockEntityKind::EndGatewayFaces {
-                age: 0.0,
+                age: 200.0,
+                teleport_cooldown: 0,
                 faces: sides,
             },
             0.0,
@@ -6020,6 +6147,102 @@ mod tests {
         assert_eq!(gateway.vertices.len(), 4 * 4, "quatre faces latérales");
         let (_, gmax) = extents(&gateway.vertices);
         assert!((gmax[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn passerelle_end_faisceau_spawn_et_cooldown() {
+        let sides = END_GATEWAY_FACE_NORTH
+            | END_GATEWAY_FACE_SOUTH
+            | END_GATEWAY_FACE_EAST
+            | END_GATEWAY_FACE_WEST;
+        let split = |mesh: &BlockEntityMesh| -> (Vec<BlockEntityVertex>, Vec<BlockEntityVertex>) {
+            let mut cube = Vec::new();
+            let mut beam = Vec::new();
+            for (v, aux) in mesh.vertices.iter().zip(&mesh.portal_aux) {
+                if aux.layers == f32::from(END_GATEWAY_LAYERS) {
+                    cube.push(*v);
+                } else {
+                    beam.push(*v);
+                }
+            }
+            (cube, beam)
+        };
+
+        // Spawn : age 100 → percent 0,5 → sin(0,5π)=1 → i=floor(256)=256,
+        // tube de -256 à +256, couleur magenta, rayons 0,15/0,175.
+        let mesh = mesh_of(
+            BlockEntityKind::EndGatewayFaces {
+                age: 100.0,
+                teleport_cooldown: 0,
+                faces: sides,
+            },
+            0.0,
+            0.0,
+        );
+        let (cube, beam) = split(&mesh);
+        assert_eq!(cube.len(), 4 * 4, "quatre faces latérales");
+        assert!(!beam.is_empty(), "faisceau de spawn émis");
+        let (min, max) = extents(&beam);
+        assert!((min[1] + END_GATEWAY_SPAWN_HEIGHT).abs() < 1e-3, "{min:?}");
+        assert!((max[1] - END_GATEWAY_SPAWN_HEIGHT).abs() < 1e-3, "{max:?}");
+        assert!(
+            beam.iter().any(|v| v.tint[3] == 1.0
+                && (v.tint[0] - END_GATEWAY_SPAWN_COLOR[0]).abs() < 1e-6
+                && (v.tint[1] - END_GATEWAY_SPAWN_COLOR[1]).abs() < 1e-6
+                && (v.tint[2] - END_GATEWAY_SPAWN_COLOR[2]).abs() < 1e-6),
+            "tube intérieur magenta"
+        );
+        assert!(
+            beam.iter().any(|v| (v.tint[3] - 0.125).abs() < 1e-6),
+            "tube extérieur alpha 0,125"
+        );
+        let (bmin, bmax) = {
+            let xs: Vec<f32> = beam.iter().map(|v| v.position[0]).collect();
+            let zs: Vec<f32> = beam.iter().map(|v| v.position[2]).collect();
+            (
+                [xs.iter().cloned().fold(f32::MAX, f32::min), zs.iter().cloned().fold(f32::MAX, f32::min)],
+                [xs.iter().cloned().fold(f32::MIN, f32::max), zs.iter().cloned().fold(f32::MIN, f32::max)],
+            )
+        };
+        assert!((bmin[0] - (0.5 - END_GATEWAY_BEAM_OUTER_RADIUS)).abs() < 0.26);
+        assert!(bmax[0] > bmin[0]);
+        assert!(bmax[1] > bmin[1]);
+
+        // Fin du spawn, pas de cooldown : cube seul, aucun faisceau.
+        let idle = mesh_of(
+            BlockEntityKind::EndGatewayFaces {
+                age: 200.0,
+                teleport_cooldown: 0,
+                faces: sides,
+            },
+            0.0,
+            0.0,
+        );
+        let (cube, beam) = split(&idle);
+        assert_eq!(cube.len(), 4 * 4);
+        assert!(beam.is_empty(), "aucun faisceau hors spawn/cooldown");
+
+        // Cooldown : cooldown 20 → percent 0,5 → i=50 (±50), violet.
+        let cool = mesh_of(
+            BlockEntityKind::EndGatewayFaces {
+                age: 500.0,
+                teleport_cooldown: 20,
+                faces: sides,
+            },
+            0.0,
+            0.0,
+        );
+        let (_, beam) = split(&cool);
+        assert!(!beam.is_empty());
+        let (min, max) = extents(&beam);
+        assert!((min[1] + 50.0).abs() < 1e-3, "{min:?}");
+        assert!((max[1] - 50.0).abs() < 1e-3, "{max:?}");
+        assert!(
+            beam.iter().any(|v| (v.tint[0] - END_GATEWAY_COOLDOWN_COLOR[0]).abs() < 1e-6
+                && (v.tint[1] - END_GATEWAY_COOLDOWN_COLOR[1]).abs() < 1e-6
+                && (v.tint[2] - END_GATEWAY_COOLDOWN_COLOR[2]).abs() < 1e-6),
+            "faisceau violet en refroidissement"
+        );
     }
 
     #[test]

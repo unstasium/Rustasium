@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Rendu : faisceau de passerelle de l'End (spawn magenta / cooldown violet)
+- **Faisceau `TheEndGatewayRenderer`** (`render/block_entity.rs`, `app/frame.rs`,
+  `world/block_entity/end_gateway.rs`) : la passerelle de l'End émet désormais
+  le faisceau `end_gateway_beam` (auparavant écart documenté) quand
+  `isSpawning()` (`age < 200`) ou `isCoolingDown()` (`teleportCooldown > 0`),
+  avec les formules Vanilla : `percent` = `getSpawnPercent`/`getCooldownPercent`
+  au `partialTick` de l'horloge d'animation, hauteur `sin(percent × π)` ×
+  `getMaxBuildHeight` (256, End) ou 50, tube de `-i` à `+i`, rotation
+  `(floorMod(gameTime, 40) + partial) × 2.25 − 45°`, rayons `0,15`/`0,175`,
+  alphas `1,0`/`0,125` et couleurs `DyeColor.MAGENTA` (0xC74EBD) /
+  `DyeColor.PURPLE` (0x8932B8). Le cube de portail reste rendu derrière/après,
+  faces filtrées par `shouldRenderFace`.
+- **État transmis** : `EndGatewayFaces`/`EndGateway` portent `teleport_cooldown`
+  en plus de `age` ; `render_state_at` expose `(age, teleportCooldown)` et un
+  état absent n'affiche que le cube (pas de faisceau permanent). Les
+  attributs `end_portal` auxiliaires restent alignés (zéros pour le faisceau).
+- **Tests** : `passerelle_end_faisceau_spawn_et_cooldown` (bornes ±256 au spawn
+  à âge 100, couleurs/alpha et rayons, aucun faisceau à âge 200 sans cooldown,
+  bornes ±50 et violet en cooldown 20), suites `render::block_entity::tests`
+  (35) vertes.
+
 ### Pêche : ferrer les entités et usure fidèle de `FishingHook.retrieve`
 - **Entité ferrée** (`world/fishing.rs`, `app/mobs.rs`, `app/gameplay.rs`) :
   `FishingState::hook_entity` (`HOOKED_IN_ENTITY`) accroche un `ItemEntity` ou

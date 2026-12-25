@@ -54,9 +54,10 @@
 //     [-30000000, 30000000), Y dans [-20000000, 20000000)) ;
 //   · `TheEndGatewayBlockEntity.shouldRenderFace`/`getParticleAmount` :
 //     le rendu des faces est déjà dans `app/frame.rs`
-//     (`Chunk::should_render_face`) ; l'âge réel est transmis au rendu
-//     (`EndGatewayFaces { age }`), mais le faisceau `TheEndGatewayRenderer`
-//     reste un écart documenté dans `render/block_entity.rs`.
+//     (`Chunk::should_render_face`) ; l'âge et le refroidissement réels sont
+//     transmis au rendu (`EndGatewayFaces { age, teleport_cooldown }`), qui
+//     émet le faisceau `TheEndGatewayRenderer` (spawn magenta / cooldown
+//     violet) selon les formules Vanilla.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -344,6 +345,27 @@ pub fn state_at(world: &World, pos: Pos) -> Option<&EndGatewayState> {
 /// pour l'animation de spawn/cooldown).
 pub fn age_at(world: &World, pos: Pos) -> i64 {
     world.end_gateways.get(&pos).map(|s| s.age).unwrap_or(0)
+}
+
+/// Refroidissement courant (`teleportCooldown`) d'une passerelle (`0` si aucune
+/// entrée) : le rendu en tire le faisceau violet de cooldown.
+pub fn teleport_cooldown_at(world: &World, pos: Pos) -> i32 {
+    world
+        .end_gateways
+        .get(&pos)
+        .map(|s| s.teleport_cooldown)
+        .unwrap_or(0)
+}
+
+/// État de rendu de la passerelle : `(age, teleport_cooldown)`. `None` si le
+/// bloc `end_gateway` n'a pas encore d'état runtime : un block entity Vanilla
+/// neuf aurait `age = 0` (spawn), mais sans état tické le faisceau resterait
+/// allumé indéfiniment ; l'appelant rend alors le cube sans faisceau.
+pub fn render_state_at(world: &World, pos: Pos) -> Option<(i64, i32)> {
+    world
+        .end_gateways
+        .get(&pos)
+        .map(|s| (s.age, s.teleport_cooldown))
 }
 
 /// Installe/remplace l'état d'une passerelle.

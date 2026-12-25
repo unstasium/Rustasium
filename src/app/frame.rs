@@ -283,8 +283,8 @@ fn build_armor_stand_render_data(
 /// par palette de chunk (`contains_block`, O(palette)) puis on ne parcourt que
 /// les rares chunks concernés (`for_each_block`). Les faces de la passerelle
 /// viennent de `Chunk::should_render_face` (`Block.shouldRenderFace`) et
-/// l'âge réel (`TheEndGatewayBlockEntity.age`) est transmis pour l'animation
-/// de spawn/cooldown.
+/// l'âge et le refroidissement réels (`TheEndGatewayBlockEntity.age` /
+/// `teleportCooldown`) sont transmis pour le faisceau de spawn/cooldown.
 fn build_end_portal_render_data(
     world: &World,
 ) -> Vec<crate::render::block_entity::BlockEntityRenderData> {
@@ -324,11 +324,20 @@ fn build_end_portal_render_data(
                 }
                 let wx = chunk.chunk_x * 16 + x as i32;
                 let wz = chunk.chunk_z * 16 + z as i32;
+                // `TheEndGatewayRenderer` : âge et cooldown réels pour le
+                // faisceau de spawn/refroidissement ; sans état tické, seul le
+                // cube est rendu (`age = 200` hors spawn).
+                let (age, cooldown) = crate::world::block_entity::end_gateway::render_state_at(
+                    world,
+                    (wx, y as i32, wz),
+                )
+                .unwrap_or((
+                    crate::world::block_entity::end_gateway::SPAWN_TIME,
+                    0,
+                ));
                 rb::BlockEntityKind::EndGatewayFaces {
-                    age: crate::world::block_entity::end_gateway::age_at(
-                        world,
-                        (wx, y as i32, wz),
-                    ) as f32,
+                    age: age as f32,
+                    teleport_cooldown: cooldown,
                     faces,
                 }
             } else {
