@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Orage : cible entité vivante dans `findLightningTargetAround`
+- **`ServerLevel.findLightningTargetAround`** : après la redirection par le
+  paratonnerre POI, l'AABB `(colonne MOTION_BLOCKING .. haut du monde)`
+  gonflée de 3 blocs collecte les entités vivantes dont la `blockPosition` est
+  à ciel ouvert (`canSeeSky`), puis l'une d'elles est tirée par
+  `random.nextInt(list.size())` et sa `blockPosition()` devient la cible de
+  l'éclair (sinon repli sur la colonne, avec le décalage `above(2)` en bas du
+  monde).
+- **`entity::lightning`** : `LightningTargetCandidate` (blockPosition + AABB)
+  et `find_lightning_target_around_with_candidates` /
+  `try_spawn_with_candidates` ; l'API historique
+  `find_lightning_target_around`/`try_spawn` reste un wrapper sans candidat.
+- **`app::mobs::tick_lightning`** : fournit le joueur vivant non mort et les
+  mobs vivants (AABB réelle) comme candidats ; un éclair peut donc frapper un
+  mob ou le joueur sur une colonne voisine à ≤ 3 blocs, comme Vanilla.
+- **Tests** :
+  `cible_entite_vivante_a_ciel_ouvert_dans_l_aabb_gonflee_de_3` (candidat
+  proche, hors AABB, sous plafond, tirage entre plusieurs candidats).
+- **Écarts documentés** : le haut de l'AABB est fixé à 383 (stockage moteur) ;
+  la sélection utilise le PRNG xorshift du moteur au lieu de `RandomSource`
+  Java ; l'AABB d'entité est approchée par celle fournie par l'app (le joueur
+  n'a pas de tableau d'entités dans `World`) ; les candidats sont ceux connus
+  de l'app (mobs + joueur), pas d'autres entités vivantes.
+
 ### Wither : destruction des blocs (`destroyBlocksTick`, `wither_immune`, butin et son)
 - **`WitherBoss.customServerAiStep`** : le compteur `destroy_blocks_ticks`
   (réarmé à 20 ticks par `WitherBoss.hurt` tant qu'il est à zéro) émet

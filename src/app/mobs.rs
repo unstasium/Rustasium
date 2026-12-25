@@ -2996,10 +2996,46 @@ impl App {
             } else {
                 0.0
             };
+            // `findLightningTargetAround` : entités vivantes (joueur + mobs)
+            // candidates pour l'AABB gonflée de 3 autour de la colonne
+            // `MOTION_BLOCKING`. `canSeeSky` est évalué dans le module pur.
+            let mut lightning_candidates = Vec::new();
+            for mob in &self.mobs {
+                if mob.is_dead() {
+                    continue;
+                }
+                let aabb = mob.aabb();
+                lightning_candidates.push(lightning::LightningTargetCandidate {
+                    block_pos: (
+                        mob.position.x.floor() as i32,
+                        mob.position.y.floor() as i32,
+                        mob.position.z.floor() as i32,
+                    ),
+                    aabb_min: [aabb.min.x, aabb.min.y, aabb.min.z],
+                    aabb_max: [aabb.max.x, aabb.max.y, aabb.max.z],
+                });
+            }
+            if let Some(p) = &self.player {
+                if !self.dead {
+                    lightning_candidates.push(lightning::LightningTargetCandidate {
+                        block_pos: (
+                            p.position.x.floor() as i32,
+                            p.position.y.floor() as i32,
+                            p.position.z.floor() as i32,
+                        ),
+                        aabb_min: [p.position.x - 0.3, p.position.y, p.position.z - 0.3],
+                        aabb_max: [p.position.x + 0.3, p.position.y + 1.8, p.position.z + 0.3],
+                    });
+                }
+            }
             if let Ok(world) = self.world.lock() {
-                if let Some(mut bolt) =
-                    lightning::try_spawn(&world, player_pos, self.weather, &mut rng)
-                {
+                if let Some(mut bolt) = lightning::try_spawn_with_candidates(
+                    &world,
+                    player_pos,
+                    self.weather,
+                    &mut rng,
+                    &lightning_candidates,
+                ) {
                     // `ServerLevel.tickChunk` : piège à squelettes
                     // (`doMobSpawning` + `random.nextDouble() < difficulty*0.01`
                     // + bloc sous la cible ≠ paratonnerre) ; l'éclair devient

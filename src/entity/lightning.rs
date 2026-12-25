@@ -37,12 +37,20 @@
 // premier tick de l'éclair par `world::lightning_strike`
 // (`app::mobs::tick_lightning`), avec le nettoyage du cuivre.
 //
-// Écarts documentés : la sélection d'une entité vivante à ciel ouvert dans
-// `findLightningTargetAround` (AABB ±3 autour de la colonne) n'est pas portée
-// (la cible reste la colonne/le paratonnerre) ; le test de visibilité du ciel
-// de `isRainingAt` est approché par la hauteur de surface. Le piège à
-// squelettes (`ServerLevel.tickChunk` : `doMobSpawning` + tirage
-// `nextDouble() < difficulté × 0,01` + sol non-paratonnerre, éclair
+// `findLightningTargetAround` sélectionne aussi une entité vivante à ciel
+// ouvert : après le paratonnerre, une AABB `(colonne .. maxBuildHeight)`
+// gonflée de 3 blocs autour de la colonne `MOTION_BLOCKING` collecte les
+// entités vivantes (AABB d'entité, `canSeeSky(blockPosition)`) et l'une d'elles
+// est tirée par `random.nextInt(list.size())` ; sa `blockPosition()` devient la
+// cible. `app::mobs::tick_lightning` fournit les candidats (joueur vivant +
+// mobs vivants) via [`LightningTargetCandidate`]. **Écart documenté** : la
+// hauteur maximale est fixée au haut du stockage moteur (383) et l'AABB est
+// approchée par l'AABB d'entité fournie par l'appelant (pas de tableau
+// d'entités dans `World`).
+//
+// Le test de visibilité du ciel de `isRainingAt` est approché par la hauteur de
+// surface. Le piège à squelettes (`ServerLevel.tickChunk` : `doMobSpawning` +
+// tirage `nextDouble() < difficulté × 0,01` + sol non-paratonnerre, éclair
 // `visualOnly` et cheval `SkeletonTrap`) est câblé dans
 // `app::mobs::tick_lightning` (tirage `rand01` f32, difficulté locale
 // `difficulty_instance` avec `inhabited_time = 0`).
@@ -343,11 +351,26 @@ pub fn find_lightning_rod(world: &World, pos: (i32, i32, i32)) -> Option<(i32, i
     best.map(|((x, y, z), _)| (x, y + 1, z))
 }
 
-/// `ServerLevel.findLightningTargetAround(pos)` (partie colonne + paratonnerre) :
-/// calcule la hauteur `MOTION_BLOCKING` de la colonne `(pos.0, pos.2)`, puis
-/// redirige vers le paratonnerre POI le plus proche s'il existe, sinon renvoie
-/// la colonne elle-même (sélection d'entité vivante non portée).
-pub fn find_lightning_target_around(world: &World, pos: (i32, i32, i32)) -> (i32, i32, i32) {
+/// Candidat `LivingEntity` pour `ServerLevel.findLightningTargetAround` :
+/// `blockPosition()` (pieds arrondis) et AABB d'entité (coordonnées moteur).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightningTargetCandidate {
+    pub block_pos: (i32, i32, i32),
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+}
+
+/// `ServerLevel.findLightningTargetAround(pos)` : hauteur `MOTION_BLOCKING` de
+/// la colonne, redirection vers le paratonnerre POI le plus proche s'il
+/// existe, sinon entité vivante à ciel ouvert dans l'AABB de la colonne
+/// gonflée de 3 (`LivingEntity` fourni par l'appelant) ; sans entité, la
+/// colonne elle-même.
+pub fn find_lightning_target_around_with_candidates(
+    world: &World,
+    pos: (i32, i32, i32),
+    candidates: &[LightningTargetCandidate],
+    rng: &mut u32,
+) -> (i32, i32, i32) {
     let blockpos = (
         pos.0,
         motion_blocking_height(world, pos.0, pos.2),
@@ -356,7 +379,50 @@ pub fn find_lightning_target_around(world: &World, pos: (i32, i32, i32)) -> (i32
     if let Some(rod) = find_lightning_rod(world, blockpos) {
         return rod;
     }
+    // AABB `(blockpos, (x, maxBuildHeight, z)).inflate(3.0)` : hauteur max =
+    // 384 blocs moteur (y local 0..=383).
+    let min_x = blockpos.0 as f32 - 3.0;
+    let max_x = blockpos.0 as f32 + 3.0;
+    let min_y = blockpos.1 as f32 - 3.0;
+    let max_y = 383.0 + 3.0;
+    let min_z = blockpos.2 as f32 - 3.0;
+    let max_z = blockpos.2 as f32 + 3.0;
+    let mut eligible: Vec<(i32, i32, i32)> = Vec::new();
+    for candidate in candidates {
+        // Intersection AABB d'entité / boîte de recherche (inclusive comme
+        // `AABB.intersects`).
+        if candidate.aabb_max[0] < min_x
+            || candidate.aabb_min[0] > max_x
+            || candidate.aabb_max[1] < min_y
+            || candidate.aabb_min[1] > max_y
+            || candidate.aabb_max[2] < min_z
+            || candidate.aabb_min[2] > max_z
+        {
+            continue;
+        }
+        // `canSeeSky(entity.blockPosition())`.
+        if !crate::world::block::environment::sky_open(world, candidate.block_pos) {
+            continue;
+        }
+        eligible.push(candidate.block_pos);
+    }
+    if !eligible.is_empty() {
+        let index = crate::entity::rand_int(rng, eligible.len() as u32) as usize;
+        return eligible[index.min(eligible.len() - 1)];
+    }
+    // `if (blockpos.getY() == getMinBuildHeight() - 1) blockpos = blockpos.above(2)` :
+    // en coordonnées moteur, le bas du monde est `y = 0` (repli documenté).
+    if blockpos.1 <= 0 {
+        return (blockpos.0, blockpos.1 + 2, blockpos.2);
+    }
     blockpos
+}
+
+/// Variante sans entité (API historique / tests) :
+/// [`find_lightning_target_around_with_candidates`] avec une liste vide.
+pub fn find_lightning_target_around(world: &World, pos: (i32, i32, i32)) -> (i32, i32, i32) {
+    let mut rng = 0u32;
+    find_lightning_target_around_with_candidates(world, pos, &[], &mut rng)
 }
 
 /// Tente l'apparition d'un éclair (`ServerLevel.tickChunk`, branche thunder).
@@ -371,6 +437,18 @@ pub fn try_spawn(
     player: Vector3<f32>,
     weather: u8,
     rng: &mut u32,
+) -> Option<LightningBolt> {
+    try_spawn_with_candidates(world, player, weather, rng, &[])
+}
+
+/// Variante de [`try_spawn`] avec les entités vivantes candidates à
+/// `findLightningTargetAround` (joueur + mobs vivants fournis par l'app).
+pub fn try_spawn_with_candidates(
+    world: &World,
+    player: Vector3<f32>,
+    weather: u8,
+    rng: &mut u32,
+    candidates: &[LightningTargetCandidate],
 ) -> Option<LightningBolt> {
     if !storm_allows_lightning(weather >= 1, weather >= 2)
         || world.dimension != Dimension::Overworld
@@ -397,8 +475,10 @@ pub fn try_spawn(
     let z = (chunk_z << 4) + crate::entity::rand_int(rng, 16) as i32;
 
     // `findLightningTargetAround` : heightmap `MOTION_BLOCKING` réelle des
-    // chunks chargés (repli générateur) + redirection paratonnerre POI.
-    let (tx, y, tz) = find_lightning_target_around(world, (x, 0, z));
+    // chunks chargés (repli générateur), redirection paratonnerre POI puis
+    // entité vivante à ciel ouvert dans l'AABB gonflée de 3.
+    let (tx, y, tz) =
+        find_lightning_target_around_with_candidates(world, (x, 0, z), candidates, rng);
     if !(0..=383).contains(&y) {
         return None;
     }
@@ -573,6 +653,96 @@ mod tests {
         let air = crate::world::chunk::BLOCK_AIR;
         world.set_block_world(8, top, 8, air);
         assert!(world.pois().get(pos).is_none(), "POI retiré à la casse");
+    }
+
+    #[test]
+    fn cible_entite_vivante_a_ciel_ouvert_dans_l_aabb_gonflee_de_3() {
+        let (mut world, top) = world_with_chunk();
+        let air = crate::world::chunk::BLOCK_AIR;
+        // Dégage la colonne x=10 au-dessus de la surface.
+        for y in (top + 1)..384 {
+            world.set_block_world(10, y, 8, air);
+        }
+        let y = top + 1;
+        let candidate = LightningTargetCandidate {
+            block_pos: (10, y, 8),
+            aabb_min: [10.0, y as f32, 8.0],
+            aabb_max: [10.6, y as f32 + 1.8, 8.6],
+        };
+        // Colonne (8, 8) : hauteur MOTION_BLOCKING = top + 1.
+        let mut rng = 5u32;
+        assert_eq!(
+            find_lightning_target_around_with_candidates(
+                &world,
+                (8, 0, 8),
+                &[candidate],
+                &mut rng
+            ),
+            (10, y, 8),
+            "entité vivante à ciel ouvert à ≤ 3 blocs : ciblée"
+        );
+        // Hors de l'AABB gonflée de 3 (x = 12) : ignorée.
+        let far = LightningTargetCandidate {
+            block_pos: (12, y, 8),
+            aabb_min: [12.0, y as f32, 8.0],
+            aabb_max: [12.6, y as f32 + 1.8, 8.6],
+        };
+        for yy in (y + 1)..384 {
+            world.set_block_world(12, yy, 8, air);
+        }
+        let mut rng = 5u32;
+        assert_eq!(
+            find_lightning_target_around_with_candidates(
+                &world,
+                (8, 0, 8),
+                &[far],
+                &mut rng
+            ),
+            (8, y, 8),
+            "hors AABB : repli sur la colonne"
+        );
+        // Candidat recouvert (canSeeSky faux) : ignoré.
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        world.set_block_world(10, y + 5, 8, stone);
+        let mut rng = 5u32;
+        assert_eq!(
+            find_lightning_target_around_with_candidates(
+                &world,
+                (8, 0, 8),
+                &[candidate],
+                &mut rng
+            ),
+            (8, y, 8),
+            "entité sous plafond : canSeeSky faux, repli colonne"
+        );
+        // Plusieurs candidats : tirage uniforme dans le RNG fourni.
+        world.set_block_world(10, y + 5, 8, air);
+        for yy in (y + 1)..384 {
+            world.set_block_world(11, yy, 8, air);
+        }
+        let c2 = LightningTargetCandidate {
+            block_pos: (11, y, 8),
+            aabb_min: [11.0, y as f32, 8.0],
+            aabb_max: [11.6, y as f32 + 1.8, 8.6],
+        };
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..32u32 {
+            // États xorshift bien mélangés (les petites graines restent
+            // proches de 0 sous xorshift).
+            let mut rng = 0x9E37_79B9u32.wrapping_mul(i + 1);
+            seen.insert(find_lightning_target_around_with_candidates(
+                &world,
+                (8, 0, 8),
+                &[candidate, c2],
+                &mut rng,
+            ));
+        }
+        assert!(seen.contains(&(10, y, 8)), "candidat 1 atteignable");
+        assert!(seen.contains(&(11, y, 8)), "candidat 2 atteignable");
+        assert!(
+            seen.iter().all(|p| *p == (10, y, 8) || *p == (11, y, 8)),
+            "seuls les candidats valides sont choisis"
+        );
     }
 
     #[test]
