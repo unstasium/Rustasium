@@ -5305,26 +5305,7 @@ impl App {
         if let Some(container) = &self.container {
             if let (Some(index), Some(state)) = (container.horse_entity, &container.horse) {
                 if let Some(mob) = self.mobs.get_mut(index) {
-                    mob.horse_saddled = !state.saddle.is_empty();
-                    mob.horse_storage.clone_from(&state.storage);
-                    mob.variants.horse_armor = if state.armor.is_empty() {
-                        None
-                    } else {
-                        let name = if state.armor.item {
-                            crate::minecraft_data::item_name_by_id(state.armor.id as u32)
-                                .unwrap_or("")
-                        } else {
-                            crate::minecraft_data::block_name(state.armor.id)
-                        };
-                        use crate::render::entity::variants::HorseArmor;
-                        match name {
-                            "leather_horse_armor" => Some(HorseArmor::Leather),
-                            "iron_horse_armor" => Some(HorseArmor::Iron),
-                            "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
-                            "diamond_horse_armor" => Some(HorseArmor::Diamond),
-                            _ => None,
-                        }
-                    };
+                    state.sync_to_mob(mob);
                 }
             }
         }
@@ -6083,7 +6064,12 @@ impl App {
             .mobs
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.is_horse_saddleable() && m.health > 0.0)
+            .filter(|(_, m)| {
+                crate::entity::mob::is_horse_like(m.kind)
+                    && !m.baby
+                    && m.horse_tamed
+                    && m.health > 0.0
+            })
             .filter(|(_, m)| (m.position - p).magnitude2() <= 9.0)
             .min_by(|a, b| {
                 (a.1.position - p)
@@ -6105,8 +6091,12 @@ impl App {
             crate::minecraft_data::block_name(held.id)
         };
 
-        // Selle (`SaddleItem`): équipe le slot 0, consommation hors créatif.
-        if held_name == "saddle" && !self.mobs[i].horse_saddled {
+        // Selle (`SaddleItem`): équipe le slot 0, consommation hors créatif
+        // (jamais sur un lama : `Llama.isSaddleable()` faux).
+        if held_name == "saddle"
+            && self.mobs[i].is_horse_saddleable()
+            && !self.mobs[i].horse_saddled
+        {
             self.mobs[i].horse_saddled = true;
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
@@ -6114,16 +6104,63 @@ impl App {
             return true;
         }
 
-        // Coffre (âne/mule/lama) : `AbstractChestedHorse` ajoute 15 slots.
+        // Coffre (âne/mule/lama) : `AbstractChestedHorse` ajoute
+        // `2 + 3 × colonnes` slots (`3 × Strength` pour un lama).
         if held_name == "chest"
             && self.mobs[i].can_have_horse_chest()
             && !self.mobs[i].horse_chest
         {
             self.mobs[i].horse_chest = true;
+            let slots = self.mobs[i].horse_storage_slots();
+            if self.mobs[i].horse_storage.len() != slots {
+                self.mobs[i].horse_storage.resize(slots, ItemStack::EMPTY);
+            }
             if !self.game_mode.is_creative_like() {
                 self.inventory.consume_held();
             }
             return true;
+        }
+
+        // Tapis de lama (`AbstractHorse.equipArmor` + `Llama.isArmor` =
+        // `ItemTags.WOOL_CARPETS`) : équipe le slot 1 (décor), 1 consommé.
+        if held_name.ends_with("_carpet")
+            && matches!(self.mobs[i].kind, MobKind::Llama | MobKind::TraderLlama)
+            && !matches!(
+                self.mobs[i].variants.llama_decor,
+                Some(crate::render::entity::variants::LlamaDecor::Carpet(_))
+            )
+        {
+            use crate::render::entity::variants::{LlamaDecor, SheepColor};
+            let color = {
+                let c = held_name.trim_end_matches("_carpet");
+                use SheepColor::*;
+                match c {
+                    "white" => Some(White),
+                    "orange" => Some(Orange),
+                    "magenta" => Some(Magenta),
+                    "light_blue" => Some(LightBlue),
+                    "yellow" => Some(Yellow),
+                    "lime" => Some(Lime),
+                    "pink" => Some(Pink),
+                    "gray" => Some(Gray),
+                    "light_gray" => Some(LightGray),
+                    "cyan" => Some(Cyan),
+                    "purple" => Some(Purple),
+                    "blue" => Some(Blue),
+                    "brown" => Some(Brown),
+                    "green" => Some(Green),
+                    "red" => Some(Red),
+                    "black" => Some(Black),
+                    _ => None,
+                }
+            };
+            if let Some(color) = color {
+                self.mobs[i].variants.llama_decor = Some(LlamaDecor::Carpet(color));
+                if !self.game_mode.is_creative_like() {
+                    self.inventory.consume_held();
+                }
+                return true;
+            }
         }
 
         // Armure de cheval : équipe le slot 1.
@@ -6373,38 +6410,7 @@ impl App {
         if !crate::entity::mob::is_horse_like(mob.kind) {
             return false;
         }
-        let saddle = if mob.horse_saddled {
-            crate::minecraft_data::item_id_by_name("saddle")
-                .map(|id| ItemStack::new(id as u16, 1))
-                .unwrap_or(ItemStack::EMPTY)
-        } else {
-            ItemStack::EMPTY
-        };
-        let armor = mob
-            .variants
-            .horse_armor
-            .and_then(|a| {
-                let name = match a {
-                    crate::render::entity::variants::HorseArmor::Leather => "leather_horse_armor",
-                    crate::render::entity::variants::HorseArmor::Iron => "iron_horse_armor",
-                    crate::render::entity::variants::HorseArmor::Gold => "golden_horse_armor",
-                    crate::render::entity::variants::HorseArmor::Diamond => "diamond_horse_armor",
-                };
-                crate::minecraft_data::item_id_by_name(name)
-            })
-            .map(|id| ItemStack::new(id as u16, 1))
-            .unwrap_or(ItemStack::EMPTY);
-        let state = crate::container::HorseState {
-            saddle,
-            armor,
-            storage: mob.horse_storage.clone(),
-            has_chest: mob.horse_chest,
-            saddleable: mob.is_horse_saddleable(),
-            // `Horse.canWearArmor` seulement (`Llama` porte un tapis, non
-            // modélisé ici).
-            can_wear_armor: mob.kind == MobKind::Horse,
-            name: mob.kind.display_name(),
-        };
+        let state = crate::container::HorseState::from_mob(mob);
         if self.container.is_some() {
             self.close_container();
         }

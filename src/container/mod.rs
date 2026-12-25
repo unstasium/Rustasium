@@ -187,6 +187,13 @@ pub struct HorseState {
     pub has_chest: bool,
     pub saddleable: bool,
     pub can_wear_armor: bool,
+    /// `AbstractChestedHorse.getInventoryColumns()` : 5 pour âne/mule,
+    /// `Strength` (1..=5) pour un lama (`HorseInventoryMenu` : 3 rangées de
+    /// `columns` slots).
+    pub columns: usize,
+    /// Vrai pour un lama : le slot « armure » accepte un tapis
+    /// (`Llama.isArmor` = `ItemTags.WOOL_CARPETS`) et affiche l'icône tapis.
+    pub is_llama: bool,
     /// Nom affiché (`AbstractHorse.getDisplayName`).
     pub name: String,
 }
@@ -200,7 +207,153 @@ impl Default for HorseState {
             has_chest: false,
             saddleable: true,
             can_wear_armor: true,
+            columns: crate::world::vehicle::HORSE_CHEST_COLUMNS,
+            is_llama: false,
             name: "Horse".to_string(),
+        }
+    }
+}
+
+/// Couleur de tapis depuis un nom d'item (`red_carpet`, `light_blue_carpet`…).
+fn carpet_color_from_name(name: &str) -> Option<crate::render::entity::variants::SheepColor> {
+    use crate::render::entity::variants::SheepColor;
+    let color = match name.strip_prefix("minecraft:").unwrap_or(name).strip_suffix("_carpet")? {
+        "white" => SheepColor::White,
+        "orange" => SheepColor::Orange,
+        "magenta" => SheepColor::Magenta,
+        "light_blue" => SheepColor::LightBlue,
+        "yellow" => SheepColor::Yellow,
+        "lime" => SheepColor::Lime,
+        "pink" => SheepColor::Pink,
+        "gray" => SheepColor::Gray,
+        "light_gray" => SheepColor::LightGray,
+        "cyan" => SheepColor::Cyan,
+        "purple" => SheepColor::Purple,
+        "blue" => SheepColor::Blue,
+        "brown" => SheepColor::Brown,
+        "green" => SheepColor::Green,
+        "red" => SheepColor::Red,
+        "black" => SheepColor::Black,
+        _ => return None,
+    };
+    Some(color)
+}
+
+fn item_name_of_stack(stack: ItemStack) -> String {
+    if stack.is_empty() {
+        String::new()
+    } else if stack.item {
+        crate::minecraft_data::item_name_by_id(stack.id as u32)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        crate::minecraft_data::block_name(stack.id).to_string()
+    }
+}
+
+impl HorseState {
+    /// Construit l'état `HorseInventoryMenu` d'une monture du moteur
+    /// (`HorseInventoryScreen`/`HorseInventoryMenu` : selle, armure ou tapis
+    /// de lama, coffre de `3 × getInventoryColumns()` slots, `Strength` pour
+    /// un lama).
+    pub fn from_mob(mob: &crate::entity::mob::Mob) -> Self {
+        use crate::render::entity::variants::{
+            HorseArmor, LlamaDecor,
+        };
+        use crate::entity::registry::MobKind;
+        let is_llama = matches!(mob.kind, MobKind::Llama | MobKind::TraderLlama);
+        let columns = mob.horse_storage_columns();
+        let mut storage = mob.horse_storage.clone();
+        storage.resize(columns * 3, ItemStack::EMPTY);
+        let saddle = if mob.horse_saddled {
+            crate::minecraft_data::item_id_by_name("saddle")
+                .and_then(|id| u16::try_from(id).ok())
+                .map(|id| ItemStack::new(id, 1))
+                .unwrap_or(ItemStack::EMPTY)
+        } else {
+            ItemStack::EMPTY
+        };
+        let armor = if is_llama {
+            match mob.variants.llama_decor {
+                Some(LlamaDecor::Carpet(color)) => {
+                    let name = format!(
+                        "{}_carpet",
+                        color.wool_name().trim_end_matches("_wool")
+                    );
+                    crate::minecraft_data::item_id_by_name(&name)
+                        .and_then(|id| u16::try_from(id).ok())
+                        .map(|id| ItemStack::new_item(id, 1))
+                        .unwrap_or(ItemStack::EMPTY)
+                }
+                _ => ItemStack::EMPTY,
+            }
+        } else {
+            mob.variants
+                .horse_armor
+                .and_then(|a| {
+                    let name = match a {
+                        HorseArmor::Leather => "leather_horse_armor",
+                        HorseArmor::Iron => "iron_horse_armor",
+                        HorseArmor::Gold => "golden_horse_armor",
+                        HorseArmor::Diamond => "diamond_horse_armor",
+                    };
+                    crate::minecraft_data::item_id_by_name(name)
+                })
+                .and_then(|id| u16::try_from(id).ok())
+                .map(|id| ItemStack::new(id, 1))
+                .unwrap_or(ItemStack::EMPTY)
+        };
+        Self {
+            saddle,
+            armor,
+            storage,
+            has_chest: mob.horse_chest,
+            saddleable: mob.is_horse_saddleable(),
+            can_wear_armor: mob.kind == MobKind::Horse || is_llama,
+            columns,
+            is_llama,
+            name: mob.kind.display_name().to_string(),
+        }
+    }
+
+    /// Réécrit l'état du menu dans la monture (`HorseInventoryMenu.removed` /
+    /// `containerChanged` → inventaire `AbstractHorse`) : selle, stockage,
+    /// armure de cheval ou tapis de lama (`Swag`).
+    pub fn sync_to_mob(&self, mob: &mut crate::entity::mob::Mob) {
+        use crate::render::entity::variants::{
+            HorseArmor, LlamaDecor,
+        };
+        use crate::entity::registry::MobKind;
+        mob.horse_saddled = !self.saddle.is_empty();
+        mob.horse_storage.clone_from(&self.storage);
+        if self.is_llama || matches!(mob.kind, MobKind::Llama | MobKind::TraderLlama) {
+            if self.armor.is_empty() {
+                if matches!(mob.variants.llama_decor, Some(LlamaDecor::Carpet(_))) {
+                    mob.variants.llama_decor = if mob.kind == MobKind::TraderLlama {
+                        Some(LlamaDecor::Trader)
+                    } else {
+                        None
+                    };
+                }
+            } else {
+                let name = item_name_of_stack(self.armor);
+                if let Some(color) = carpet_color_from_name(&name) {
+                    mob.variants.llama_decor = Some(LlamaDecor::Carpet(color));
+                }
+            }
+        } else {
+            mob.variants.horse_armor = if self.armor.is_empty() {
+                None
+            } else {
+                let name = item_name_of_stack(self.armor);
+                match name.as_str() {
+                    "leather_horse_armor" => Some(HorseArmor::Leather),
+                    "iron_horse_armor" => Some(HorseArmor::Iron),
+                    "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
+                    "diamond_horse_armor" => Some(HorseArmor::Diamond),
+                    _ => None,
+                }
+            };
         }
     }
 }
@@ -1841,11 +1994,14 @@ impl Container {
             }
             SlotRef::HorseArmor => {
                 let name = item_name_of(stack);
-                name.ends_with("_horse_armor")
-                    && self
-                        .horse
-                        .as_ref()
-                        .is_some_and(|h| h.can_wear_armor)
+                self.horse.as_ref().is_some_and(|h| {
+                    h.can_wear_armor
+                        && if h.is_llama {
+                            name.ends_with("_carpet")
+                        } else {
+                            name.ends_with("_horse_armor")
+                        }
+                })
             }
             SlotRef::HorseStorage(_) => self.horse.as_ref().is_some_and(|h| h.has_chest),
             // `ShulkerBoxSlot.mayPlace` : `Item.canFitInsideContainerItems()`,
@@ -2330,11 +2486,8 @@ impl Container {
             ContainerKind::Horse => {
                 v.push(SlotRef::HorseSaddle);
                 v.push(SlotRef::HorseArmor);
-                if self.horse.as_ref().is_some_and(|h| h.has_chest) {
-                    v.extend(
-                        (0..crate::world::vehicle::HORSE_STORAGE_SLOTS)
-                            .map(SlotRef::HorseStorage),
-                    );
+                if let Some(h) = self.horse.as_ref().filter(|h| h.has_chest) {
+                    v.extend((0..h.storage.len()).map(SlotRef::HorseStorage));
                 }
                 v.extend((9..36).map(SlotRef::Player));
                 v.extend((0..9).map(SlotRef::Player));
@@ -2416,7 +2569,10 @@ impl Container {
             }
             ContainerKind::Villager => false,
             ContainerKind::Beacon => quick_move_beacon(from, &mut stack, &mut stacks),
-            ContainerKind::Horse => quick_move_horse(from, &mut stack, &mut stacks),
+            ContainerKind::Horse => {
+                let is_llama = self.horse.as_ref().is_some_and(|h| h.is_llama);
+                quick_move_horse(from, &mut stack, &mut stacks, is_llama)
+            }
         };
         if !moved {
             return;
@@ -3241,19 +3397,30 @@ fn quick_move_beacon(from: usize, stack: &mut ItemStack, stacks: &mut [ItemStack
 
 /// `HorseInventoryMenu.quickMoveStack` : conteneur → joueur ; joueur → armure,
 /// puis selle, puis stockage, sinon sac ↔ hotbar (`HorseInventoryMenu.java:75-116`).
-fn quick_move_horse(from: usize, stack: &mut ItemStack, stacks: &mut [ItemStack]) -> bool {
+fn quick_move_horse(
+    from: usize,
+    stack: &mut ItemStack,
+    stacks: &mut [ItemStack],
+    is_llama: bool,
+) -> bool {
     let n = stacks.len().saturating_sub(36);
     if from < n {
         return move_item_stack_to(stacks, stack, n, n + 36, true);
     }
     let name = item_name_of(*stack);
-    if name.ends_with("_horse_armor")
+    let armor_ok = if is_llama {
+        name.ends_with("_carpet")
+    } else {
+        name.ends_with("_horse_armor")
+    };
+    if armor_ok
         && stacks.get(1).is_some_and(|s| s.is_empty())
         && move_item_stack_to(stacks, stack, 1, 2, false)
     {
         return true;
     }
-    if name == "saddle"
+    if !is_llama
+        && name == "saddle"
         && stacks.first().is_some_and(|s| s.is_empty())
         && move_item_stack_to(stacks, stack, 0, 1, false)
     {
@@ -5347,4 +5514,52 @@ mod tests {
         assert_eq!(c.cursor.count, 1);
         assert!(c.slot_stack(SlotRef::HorseStorage(0), &inv).is_empty());
     }
+
+    /// Lama : `HorseState::from_mob` expose `Strength` colonnes, tapis en
+    /// slot armure, pas de selle (`Llama.isSaddleable` faux) ; `sync_to_mob`
+    /// reporte tapis/stockage.
+    #[test]
+    fn horse_state_lama_force_tapis_et_stockage() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 31u32;
+        let mut llama = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Llama,
+            cgmath::Vector3::new(0.0, 64.0, 0.0),
+            &mut rng,
+        );
+        llama.horse_tamed = true;
+        llama.horse_chest = true;
+        llama.set_llama_strength(3);
+        llama.variants.llama_decor =
+            Some(crate::render::entity::variants::LlamaDecor::Carpet(
+                crate::render::entity::variants::SheepColor::Red,
+            ));
+        let state = HorseState::from_mob(&llama);
+        assert!(state.is_llama);
+        assert_eq!(state.columns, 3);
+        assert_eq!(state.storage.len(), 9);
+        assert!(!state.saddleable, "pas de selle sur un lama");
+        assert!(state.can_wear_armor, "slot tapis");
+        assert_eq!(
+            item_name_of_stack(state.armor),
+            "red_carpet",
+            "tapis affiché dans le slot armure"
+        );
+        let c = Container::new_horse(state.clone());
+        assert_eq!(c.container_slots(), 2 + 9);
+        assert_eq!(c.menu_slots().len(), 2 + 9 + 36);
+
+        // Retrait du tapis : le décor repasse à None.
+        let mut emptied = state.clone();
+        emptied.armor = ItemStack::EMPTY;
+        emptied.storage[2] = ItemStack::new(
+            crate::minecraft_data::id_by_name("stone").unwrap(),
+            4,
+        );
+        emptied.sync_to_mob(&mut llama);
+        assert_eq!(llama.variants.llama_decor, None);
+        assert_eq!(llama.horse_storage.len(), 9);
+        assert_eq!(llama.horse_storage[2].count, 4);
+    }
+
 }

@@ -1706,19 +1706,26 @@ fn apply_horse_nbt(raw: &Tag, mob: &mut Mob) {
     if armor.is_some() {
         mob.variants.horse_armor = armor;
     }
-    // `ChestedHorse` + `Items` : slots Java 2..16 → index 0..14.
+    // `Llama.readAdditionalSaveData` (Llama.java:103-112) : `Strength` lu
+    // **avant** `super.readAdditionalSaveData` qui recrée l'inventaire
+    // (`2 + 3 × force` slots). Absent → `setStrength(0)` borné à 1.
+    if matches!(mob.kind, MobKind::Llama | MobKind::TraderLlama) {
+        let strength = raw.get("Strength").and_then(nbt_int).unwrap_or(1);
+        mob.set_llama_strength(strength);
+    }
+    // `ChestedHorse` + `Items` : slots Java 2..(2 + stockage) → index 0..
     if let Some(chest) = raw.get("ChestedHorse").and_then(nbt_bool) {
         mob.horse_chest = chest;
     }
-    mob.horse_storage = vec![
-        crate::inventory::ItemStack::EMPTY;
-        crate::world::vehicle::HORSE_STORAGE_SLOTS
-    ];
-    if let Some(list) = raw.get("Items").and_then(Tag::as_list) {
-        for entry in list {
-            let slot = entry.get("Slot").and_then(nbt_int).unwrap_or(-1);
-            if (2..17).contains(&slot) {
-                mob.horse_storage[(slot - 2) as usize] = item_stack_from_tag(entry);
+    let storage_slots = mob.horse_storage_slots();
+    mob.horse_storage = vec![crate::inventory::ItemStack::EMPTY; storage_slots];
+    if mob.horse_chest {
+        if let Some(list) = raw.get("Items").and_then(Tag::as_list) {
+            for entry in list {
+                let slot = entry.get("Slot").and_then(nbt_int).unwrap_or(-1);
+                if slot >= 2 && (slot as usize) < 2 + storage_slots {
+                    mob.horse_storage[(slot - 2) as usize] = item_stack_from_tag(entry);
+                }
             }
         }
     }
@@ -2471,6 +2478,9 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
             }
         }
         MobKind::Llama | MobKind::TraderLlama => {
+            // `Llama.addAdditionalSaveData` (Llama.java:94-101) : `Strength`
+            // toujours écrit (`getStrength()`, 1..=5).
+            nbt.set("Strength", Tag::Int(mob.llama_strength()));
             if fill_defaults || v.llama_color.is_some() {
                 let id = LlamaColor::ALL
                     .iter()
@@ -7386,6 +7396,74 @@ mod tests {
         let out = firework_rocket_nbt(Some(&raw), uuid, &projectile);
         assert_eq!(out.get("Owner"), raw.get("Owner"));
         assert_eq!(out.get("KeepMe").and_then(Tag::as_str), Some("ok"));
+    }
+
+
+    /// Lama : `Strength` (défaut 1 si absent), stockage `3 × force` et
+    /// `Items` (slots Java 2..2+3×force) relus et réécrits.
+    #[test]
+    fn llama_strength_stockage_java_roundtrip() {
+        data();
+        let mut llama = mob_of(MobKind::Llama);
+        llama.horse_chest = true;
+        let raw = compound(&[
+            ("Strength", Tag::Int(4)),
+            ("ChestedHorse", Tag::Byte(1)),
+            ("Variant", Tag::Int(2)),
+            (
+                "Items",
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        {
+                            let mut t = compound(&[("Slot", Tag::Byte(2))]);
+                            t.set("id", Tag::String("minecraft:stone".to_string()));
+                            t.set("Count", Tag::Byte(7));
+                            t
+                        },
+                        {
+                            let mut t = compound(&[("Slot", Tag::Byte(13))]);
+                            t.set("id", Tag::String("minecraft:dirt".to_string()));
+                            t.set("Count", Tag::Byte(3));
+                            t
+                        },
+                        {
+                            // Hors du stockage d'un lama de force 4 (slot 14).
+                            let mut t = compound(&[("Slot", Tag::Byte(14))]);
+                            t.set("id", Tag::String("minecraft:oak_planks".to_string()));
+                            t.set("Count", Tag::Byte(1));
+                            t
+                        },
+                    ],
+                },
+            ),
+        ]);
+        apply_variant_nbt(&raw, &mut llama);
+        assert_eq!(llama.llama_strength(), 4);
+        assert_eq!(llama.horse_storage.len(), 12);
+        let stone = crate::minecraft_data::item_id_u16("stone").unwrap();
+        let dirt = crate::minecraft_data::item_id_u16("dirt").unwrap();
+        assert_eq!(llama.horse_storage[0].id, stone);
+        assert_eq!(llama.horse_storage[0].count, 7);
+        assert_eq!(llama.horse_storage[11].id, dirt);
+        assert_eq!(llama.horse_storage[11].count, 3);
+
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &llama);
+        assert_eq!(out.get("Strength").and_then(Tag::as_i32), Some(4));
+        let slots: Vec<i32> = out
+            .get("Items")
+            .and_then(Tag::as_list)
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get("Slot").and_then(nbt_int))
+            .collect();
+        assert_eq!(slots, vec![2, 13]);
+
+        // Sans `Strength` : `setStrength(0)` → borné à 1, stockage 3.
+        let mut bare = mob_of(MobKind::Llama);
+        apply_variant_nbt(&compound(&[("ChestedHorse", Tag::Byte(1))]), &mut bare);
+        assert_eq!(bare.llama_strength(), 1);
+        assert_eq!(bare.horse_storage.len(), 3);
     }
 
 }

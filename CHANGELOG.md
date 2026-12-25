@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Lamas : force (`Strength`), stockage `3 × force` et tapis dans le menu
+- **Modèle** : `Mob::llama_strength` (1..=5, tir `nextFloat() < 0,04 ? 5 : 3`
+  puis `1 + nextInt(base)` au spawn), `set_llama_strength` redimensionne le
+  stockage `3 × force`, `horse_storage_columns`/`horse_storage_slots`,
+  `Llama.isSaddleable()` faux ; héritage à la reproduction fidèle à l'ordre
+  RNG Vanilla (`1..=max(parents)`, +1 à 3 %, borné 5, puis robe).
+- **Menu `HorseInventoryMenu`** : `HorseState` porte `columns`/`is_llama`,
+  grille dynamique 3 × colonnes (lama 1..=5), extension de fond et slots
+  cliquables dimensionnés ; le slot armure accepte les tapis
+  (`ItemTags.WOOL_CARPETS`) avec icône `(36, 220)`, affichés/reportés sur
+  `LlamaDecor::Carpet` ; selle refusée sur un lama ; shift-clic et dispenser
+  respectent la force ; interaction main droite (tapis, coffre) et ouverture
+  du menu ajustées.
+- **Persistance et import/export Java** : `SavedMob.llama_strength` +
+  `horse_storage` dimensionné ; `Strength` et `Items` (slot 2..2+3×force,
+  seulement si `ChestedHorse`) relus/réécrits par `world/java_entity.rs`.
+
 ### Projectiles enflammés & TNT : amorçage par projectile/pose et effets fidèles
 - **`Projectile.onHitBlock`** : impact bloc exposé (`ProjectileBlockHit` +
   `take_block_hit`, `owner_kind` du mob tireur) et consommé par

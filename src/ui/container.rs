@@ -107,7 +107,13 @@ pub struct ContainerLayout {
 /// 54)` (`horse.png`, `imageHeight` = 166). Le cheval n'en a que si
 /// `AbstractChestedHorse.hasChest()`.
 pub fn horse_chest_extension() -> BackgroundPart {
-    let width = crate::world::vehicle::HORSE_CHEST_COLUMNS as f32 * 18.0;
+    horse_chest_extension_columns(crate::world::vehicle::HORSE_CHEST_COLUMNS)
+}
+
+/// [`horse_chest_extension`] pour `columns` colonnes
+/// (`AbstractChestedHorse.getInventoryColumns()` : 1..=5 pour un lama).
+pub fn horse_chest_extension_columns(columns: usize) -> BackgroundPart {
+    let width = columns as f32 * 18.0;
     BackgroundPart {
         offset: [79.0, 17.0],
         size: [width, 54.0],
@@ -118,7 +124,7 @@ pub fn horse_chest_extension() -> BackgroundPart {
 /// Icônes de selle et d'armure dessinées **dans le fond** par
 /// `HorseInventoryScreen.renderBg` : selle `(7, 35 − 18)` si `isSaddleable()`,
 /// armure `(7, 35)` si `canWearArmor()` ; sources `(18, 220)` et `(0, 220)`.
-/// (`Llama` utilise `(36, 220)` pour son tapis, non modélisé ici.)
+/// (`Llama` utilise `(36, 220)` pour son tapis, cf. `HorseState::is_llama`.)
 pub fn horse_slot_icons(c: &Container) -> Vec<BackgroundPart> {
     let Some(horse) = &c.horse else {
         return Vec::new();
@@ -132,10 +138,11 @@ pub fn horse_slot_icons(c: &Container) -> Vec<BackgroundPart> {
         });
     }
     if horse.can_wear_armor {
+        let src_x = if horse.is_llama { 36.0 } else { 0.0 };
         parts.push(BackgroundPart {
             offset: [7.0, 35.0],
             size: [18.0, 18.0],
-            src: [0.0, 220.0, 18.0, 18.0],
+            src: [src_x, 220.0, 18.0, 18.0],
         });
     }
     parts
@@ -686,11 +693,33 @@ pub fn container_layout_with_horse(
     sh: f32,
     scale: f32,
 ) -> ContainerLayout {
+    container_layout_with_horse_columns(
+        kind,
+        double_chest,
+        horse_chested,
+        crate::world::vehicle::HORSE_CHEST_COLUMNS,
+        sw,
+        sh,
+        scale,
+    )
+}
+
+/// Variante avec le nombre de colonnes du coffre (`Llama.Strength` ou 5).
+pub fn container_layout_with_horse_columns(
+    kind: ContainerKind,
+    double_chest: bool,
+    horse_chested: bool,
+    horse_columns: usize,
+    sw: f32,
+    sh: f32,
+    scale: f32,
+) -> ContainerLayout {
     let book_open = RecipeBookType::for_container(kind).is_some_and(recipe_book::is_open);
     container_layout_booked_horse(
         kind,
         double_chest,
         horse_chested,
+        horse_columns,
         sw,
         sh,
         scale,
@@ -708,13 +737,23 @@ pub fn container_layout_booked(
     scale: f32,
     book_open: bool,
 ) -> ContainerLayout {
-    container_layout_booked_horse(kind, double_chest, true, sw, sh, scale, book_open)
+    container_layout_booked_horse(
+        kind,
+        double_chest,
+        true,
+        crate::world::vehicle::HORSE_CHEST_COLUMNS,
+        sw,
+        sh,
+        scale,
+        book_open,
+    )
 }
 
 fn container_layout_booked_horse(
     kind: ContainerKind,
     double_chest: bool,
     horse_chested: bool,
+    horse_columns: usize,
     sw: f32,
     sh: f32,
     scale: f32,
@@ -842,12 +881,11 @@ fn container_layout_booked_horse(
                 rect: slot(8.0, 36.0),
             });
             if horse_chested {
+                let columns = horse_columns.max(1);
                 for row in 0..crate::world::vehicle::HORSE_CHEST_ROWS {
-                    for col in 0..crate::world::vehicle::HORSE_CHEST_COLUMNS {
+                    for col in 0..columns {
                         slots.push(GuiSlot {
-                            slot: SlotRef::HorseStorage(
-                                col + row * crate::world::vehicle::HORSE_CHEST_COLUMNS,
-                            ),
+                            slot: SlotRef::HorseStorage(col + row * columns),
                             rect: slot(80.0 + col as f32 * 18.0, 18.0 + row as f32 * 18.0),
                         });
                     }
@@ -1227,7 +1265,7 @@ fn container_layout_booked_horse(
                 src: [0.0, 0.0, gui_w, gui_h],
             }];
             if horse_chested {
-                parts.push(horse_chest_extension());
+                parts.push(horse_chest_extension_columns(horse_columns.max(1)));
             }
             parts
         }
@@ -2439,10 +2477,14 @@ pub fn draw_container(
         return;
     }
     let (sw, sh) = gui.screen;
-    let layout = container_layout_with_horse(
+    let layout = container_layout_with_horse_columns(
         c.kind,
         c.chest_double(),
         c.horse.as_ref().is_some_and(|h| h.has_chest),
+        c.horse
+            .as_ref()
+            .map(|h| h.columns)
+            .unwrap_or(crate::world::vehicle::HORSE_CHEST_COLUMNS),
         sw,
         sh,
         scale,
@@ -4132,4 +4174,33 @@ mod tests {
             lines.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
     }
+
+    /// Lama de force 3 : le fond de coffre est large de `3 × 18` et 9 slots
+    /// sont cliquables (3 rangées × 3 colonnes).
+    #[test]
+    fn horse_columns_lama_reduit_la_grille() {
+        let l = container_layout_with_horse_columns(
+            ContainerKind::Horse,
+            false,
+            true,
+            3,
+            320.0,
+            240.0,
+            1.0,
+        );
+        let storage: Vec<_> = l
+            .slots
+            .iter()
+            .filter(|s| matches!(s.slot, SlotRef::HorseStorage(_)))
+            .collect();
+        assert_eq!(storage.len(), 9);
+        assert_eq!(storage[8].slot, SlotRef::HorseStorage(8));
+        let ext = l
+            .background
+            .iter()
+            .find(|p| p.offset == [79.0, 17.0])
+            .expect("extension de coffre");
+        assert_eq!(ext.size, [54.0, 54.0]);
+    }
+
 }

@@ -2288,25 +2288,7 @@ impl App {
     fn sync_mount_container(&mut self, c: &Container) {
         if let (Some(index), Some(state)) = (c.horse_entity, &c.horse) {
             if let Some(mob) = self.mobs.get_mut(index) {
-                mob.horse_saddled = !state.saddle.is_empty();
-                mob.horse_storage.clone_from(&state.storage);
-                mob.variants.horse_armor = if state.armor.is_empty() {
-                    None
-                } else {
-                    let name = if state.armor.item {
-                        crate::minecraft_data::item_name_by_id(state.armor.id as u32).unwrap_or("")
-                    } else {
-                        crate::minecraft_data::block_name(state.armor.id)
-                    };
-                    use crate::render::entity::variants::HorseArmor;
-                    match name {
-                        "leather_horse_armor" => Some(HorseArmor::Leather),
-                        "iron_horse_armor" => Some(HorseArmor::Iron),
-                        "golden_horse_armor" | "gold_horse_armor" => Some(HorseArmor::Gold),
-                        "diamond_horse_armor" => Some(HorseArmor::Diamond),
-                        _ => None,
-                    }
-                };
+                state.sync_to_mob(mob);
             }
         }
         if let Some(index) = c.boat_entity {
@@ -3994,13 +3976,9 @@ impl App {
                             && in_front(mob)
                     }) {
                         mob.horse_chest = true;
-                        if mob.horse_storage.len()
-                            < crate::world::vehicle::HORSE_STORAGE_SLOTS
-                        {
-                            mob.horse_storage = vec![
-                                ItemStack::EMPTY;
-                                crate::world::vehicle::HORSE_STORAGE_SLOTS
-                            ];
+                        let slots = mob.horse_storage_slots();
+                        if mob.horse_storage.len() != slots {
+                            mob.horse_storage.resize(slots, ItemStack::EMPTY);
                         }
                         true
                     } else {
@@ -4847,10 +4825,14 @@ impl App {
         // Phase 1 (emprunts immuables) : layout, livre, action éventuelle.
         let (layout, book_action, kind) = {
             let Some(c) = &self.container else { return };
-            let layout = menu::container_layout_with_horse(
+            let layout = menu::container_layout_with_horse_columns(
                 c.kind,
                 c.chest_double(),
                 c.horse.as_ref().is_some_and(|h| h.has_chest),
+                c.horse
+                    .as_ref()
+                    .map(|h| h.columns)
+                    .unwrap_or(crate::world::vehicle::HORSE_CHEST_COLUMNS),
                 swf,
                 shf,
                 scale,
@@ -5212,10 +5194,14 @@ impl App {
             .map(|r| r.screen_size())
             .unwrap_or((1280, 720));
         let scale = menu::gui_scale(sw, sh);
-        let layout = menu::container_layout_with_horse(
+        let layout = menu::container_layout_with_horse_columns(
             c.kind,
             c.chest_double(),
             c.horse.as_ref().is_some_and(|h| h.has_chest),
+            c.horse
+                .as_ref()
+                .map(|h| h.columns)
+                .unwrap_or(crate::world::vehicle::HORSE_CHEST_COLUMNS),
             sw as f32,
             sh as f32,
             scale,
@@ -6040,10 +6026,14 @@ impl App {
             let Some(c) = &self.container else {
                 return false;
             };
-            let layout = menu::container_layout_with_horse(
+            let layout = menu::container_layout_with_horse_columns(
                 c.kind,
                 c.chest_double(),
                 c.horse.as_ref().is_some_and(|h| h.has_chest),
+                c.horse
+                    .as_ref()
+                    .map(|h| h.columns)
+                    .unwrap_or(crate::world::vehicle::HORSE_CHEST_COLUMNS),
                 swf,
                 shf,
                 scale,

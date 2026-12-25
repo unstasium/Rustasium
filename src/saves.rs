@@ -2361,6 +2361,10 @@ pub struct SavedMob {
     pub horse_chest: bool,
     /// `Items` : 15 slots de stockage (slots Java 2..16), index 0..14.
     pub horse_storage: Vec<SavedVehicleStack>,
+    /// `Llama.Strength` (`1..=5`) — `None` pour les autres espèces/anciens
+    /// saves (défaut de naissance conservé).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_strength: Option<i32>,
     /// Laisse (`Leash`) : joueur ou nœud (`None` = pas de laisse).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leash: Option<SavedLeash>,
@@ -3545,6 +3549,8 @@ impl SavedMob {
                 .copied()
                 .map(SavedVehicleStack::from_stack)
                 .collect(),
+            llama_strength: matches!(mob.kind, crate::entity::registry::MobKind::Llama | crate::entity::registry::MobKind::TraderLlama)
+                .then(|| mob.llama_strength()),
             leash: saved_leash(mob.leash.as_ref()),
             absorption: mob.absorption,
             hurt_time: mob.hurt_time,
@@ -3647,8 +3653,11 @@ impl SavedMob {
             mob.variants.horse_armor = Some(armor);
         }
         mob.horse_chest = self.horse_chest;
+        if let Some(strength) = self.llama_strength {
+            mob.set_llama_strength(strength);
+        }
         if crate::entity::mob::is_horse_like(kind) && !self.horse_storage.is_empty() {
-            let n = crate::world::vehicle::HORSE_STORAGE_SLOTS;
+            let n = mob.horse_storage_slots();
             mob.horse_storage = vec![crate::inventory::ItemStack::EMPTY; n];
             for (dst, src) in mob.horse_storage.iter_mut().zip(self.horse_storage.iter()) {
                 *dst = src.clone().to_stack();
@@ -7467,6 +7476,34 @@ mod tests {
         assert!(load_player_save(&legacy_root).is_none());
         assert!(load_progress_save(&legacy_root).is_none());
         let _ = std::fs::remove_dir_all(&legacy_root);
+    }
+
+
+    /// Lama : `Strength` et stockage `3 × force` conservés au rechargement
+    /// natif (slots au-delà de la force recalculée ignorés).
+    #[test]
+    fn llama_strength_et_stockage_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 17u32;
+        let mut llama = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Llama,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        llama.set_llama_strength(4);
+        llama.horse_chest = true;
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap() as u16;
+        llama.horse_storage[0] = crate::inventory::ItemStack::new(stone, 12);
+        llama.horse_storage[11] = crate::inventory::ItemStack::new(stone, 5);
+        let saved = SavedMob::from_mob(&llama);
+        assert_eq!(saved.llama_strength, Some(4));
+        assert_eq!(saved.horse_storage.len(), 12);
+        let back = saved.to_mob(&mut rng).expect("lama relu");
+        assert_eq!(back.kind, crate::entity::registry::MobKind::Llama);
+        assert_eq!(back.llama_strength(), 4);
+        assert_eq!(back.horse_storage.len(), 12);
+        assert_eq!(back.horse_storage[0].count, 12);
+        assert_eq!(back.horse_storage[11].count, 5);
     }
 
 }

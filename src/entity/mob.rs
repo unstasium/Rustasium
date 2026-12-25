@@ -3988,10 +3988,14 @@ pub struct Mob {
     pub horse_saddled: bool,
     /// `AbstractChestedHorse.hasChest()` : débloque les 15 slots de stockage.
     pub horse_chest: bool,
-    /// Coffre de cheval (`AbstractHorse.inventory`, 15 slots) : selle et
-    /// armure sont portées par [`MobVariantData::horse_armor`] et
-    /// [`Self::horse_saddled`].
+    /// Coffre de cheval (`AbstractHorse.inventory`, 15 slots ; pour un lama
+    /// `3 × Strength` slots de stockage) : selle et armure sont portées par
+    /// [`MobVariantData::horse_armor`] et [`Self::horse_saddled`].
     pub horse_storage: Vec<ItemStack>,
+    /// `Llama.DATA_STRENGTH_ID` (`Strength` NBT, 1..=5 ; 0 pour les autres
+    /// espèces). Détermine `getInventoryColumns()` et le nombre de slots de
+    /// stockage (`2 + 3 × force` dans `AbstractChestedHorse.getInventorySize`).
+    pub llama_strength: i32,
     /// `AbstractHorse.playerJumpPendingScale` (0 = aucun saut en attente).
     pub horse_jump_pending: f32,
     /// `AbstractHorse.isJumping` (saut du cavalier exécuté, réinitialisé au
@@ -4058,6 +4062,12 @@ pub const MAX_HORSE_MOVEMENT_SPEED: f32 = 0.3375;
 pub const MIN_HORSE_JUMP_STRENGTH: f32 = 0.4;
 /// `AbstractHorse.MAX_JUMP_STRENGTH` = 1.0.
 pub const MAX_HORSE_JUMP_STRENGTH: f32 = 1.0;
+/// `Llama.MAX_STRENGTH` (Llama.java:64) : force maximale d'un lama.
+pub const LLAMA_MAX_STRENGTH: i32 = 5;
+/// `Llama.setRandomStrength` : 4 % de force 5 sinon 3 (base du tirage 1..=base).
+pub const LLAMA_RARE_STRENGTH_CHANCE: f32 = 0.04;
+/// `Llama.getBreedOffspring` : 3 % de gagner un niveau de force en plus.
+pub const LLAMA_BREED_STRENGTH_BONUS_CHANCE: f32 = 0.03;
 /// `generateSpeed` (`AbstractHorse.java:981-983`) :
 /// `(0.45 + 0.3·r1 + 0.3·r2 + 0.3·r3) × 0.25`.
 pub fn generate_horse_speed(r1: f32, r2: f32, r3: f32) -> f32 {
@@ -6250,6 +6260,11 @@ impl Mob {
             } else {
                 Vec::new()
             },
+            llama_strength: if matches!(kind, MobKind::Llama | MobKind::TraderLlama) {
+                1
+            } else {
+                0
+            },
             horse_jump_pending: 0.0,
             horse_jumping: false,
             evoker: (kind == MobKind::Evoker).then(EvokerState::default),
@@ -6336,6 +6351,19 @@ impl Mob {
                 let hidden = PandaGene::get_random(rng);
                 self.variants.panda_main_gene = Some(main);
                 self.variants.panda_hidden_gene = Some(hidden);
+            }
+            MobKind::Llama | MobKind::TraderLlama => {
+                // `Llama.finalizeSpawn` (Llama.java:230-247) :
+                // `setRandomStrength(random)` — `nextFloat() < 0.04 ? 5 : 3`
+                // puis `1 + nextInt(i)`. La variante est déjà tirée par les
+                // helpers de variantes (`write_variant_tags`/import).
+                let base = if rand01(rng) < LLAMA_RARE_STRENGTH_CHANCE {
+                    LLAMA_MAX_STRENGTH
+                } else {
+                    3
+                };
+                let strength = 1 + rand_int(rng, base as u32) as i32;
+                self.set_llama_strength(strength);
             }
             MobKind::Goat => {
                 // `Goat.finalizeSpawn` (Goat.java:209-219) : `initMemories`
@@ -6450,10 +6478,56 @@ impl Mob {
         }
     }
 
+    /// `Llama.getStrength()` : borné `1..=5` pour un lama, `0` sinon.
+    pub fn llama_strength(&self) -> i32 {
+        if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama) {
+            self.llama_strength.clamp(1, LLAMA_MAX_STRENGTH)
+        } else {
+            0
+        }
+    }
+
+    /// `Llama.setStrength(int)` (`Math.max(1, Math.min(5, value))`) et
+    /// redimensionnement de l'inventaire (`createInventory` : `2 + 3 × force`
+    /// slots, les piles au-delà de la nouvelle taille sont abandonnées comme
+    /// `SimpleContainer` recopiant `min(ancien, nouveau)`).
+    pub fn set_llama_strength(&mut self, strength: i32) {
+        if !matches!(self.kind, MobKind::Llama | MobKind::TraderLlama) {
+            return;
+        }
+        let s = strength.clamp(1, LLAMA_MAX_STRENGTH);
+        self.llama_strength = s;
+        let slots = 3 * s as usize;
+        if self.horse_storage.len() != slots {
+            self.horse_storage.resize(slots, ItemStack::EMPTY);
+        }
+    }
+
+    /// `Llama.getInventoryColumns()` : force du lama, 5 pour les autres
+    /// `AbstractChestedHorse` (âne/mule).
+    pub fn horse_storage_columns(&self) -> usize {
+        if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama) {
+            self.llama_strength() as usize
+        } else {
+            crate::world::vehicle::HORSE_CHEST_COLUMNS
+        }
+    }
+
+    /// Nombre de piles de stockage (`3 × colonnes`, `AbstractChestedHorse`).
+    pub fn horse_storage_slots(&self) -> usize {
+        3 * self.horse_storage_columns()
+    }
+
     /// `AbstractHorse.isSaddleable()` : vivant, adulte et **apprivoisé**
     /// (`AbstractHorse.java:233-235`).
     pub fn is_horse_saddleable(&self) -> bool {
-        is_horse_like(self.kind) && !self.baby && self.health > 0.0 && self.horse_tamed
+        // `Llama.isSaddleable()` (Llama.java:297-299) : toujours faux (pas de
+        // selle Possible ; la selle n'est pas un équipement de lama).
+        !matches!(self.kind, MobKind::Llama | MobKind::TraderLlama)
+            && is_horse_like(self.kind)
+            && !self.baby
+            && self.health > 0.0
+            && self.horse_tamed
     }
 
     /// `AbstractChestedHorse.canHaveChest()` (âne/mule/lama) : le cheval

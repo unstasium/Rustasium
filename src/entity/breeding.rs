@@ -126,8 +126,11 @@
 //     `OcelotAttackGoal`, `LandOnOwnersShoulderGoal`, `FollowMobGoal`,
 //     `NonTameRandomTargetGoal` et l'immunité d'attaque envers le
 //     propriétaire ;
-//   · variantes non portées : force du lama (`Strength`/stockage), collier/
-//     armure de lama au-delà du décor existant ; la variante de lapin tirée
+//   · variantes : la force du lama (`Strength` 1..=5, stockage
+//     `3 × force`, tirage 1..=max des parents + 3 % de bonus borné 5) est
+//     portée par `Mob::llama_strength`/`set_llama_strength` et `inherit_offspring`
+//     (tapisserie via le slot armure du menu `HorseInventoryMenu`, cf.
+//     `container::HorseState`) ; la variante de lapin tirée
 //     du biome au spawn naturel est portée (`spawn::rabbit_variant_for_biome`)
 //     mais le tirage 1/20 de `Rabbit.getBreedOffspring` garde le repli
 //     parent A (pas de biome dans `resolve_breeding`) ; les gènes de panda
@@ -1579,6 +1582,9 @@ struct ParentInfo {
     /// `Goat.isScreamingGoat()` (`IsScreamingGoat` NBT), hérité par
     /// `Goat.getBreedOffspring` (Goat.java:132-158).
     goat_screaming: bool,
+    /// `Llama.getStrength()` (`Strength` NBT), hérité par
+    /// `Llama.getBreedOffspring` (Llama.java:347-356).
+    llama_strength: i32,
 }
 
 impl ParentInfo {
@@ -1589,6 +1595,7 @@ impl ParentInfo {
             tame: mob.tame,
             owner: mob.owner,
             goat_screaming: mob.goat.as_ref().is_some_and(|g| g.screaming),
+            llama_strength: mob.llama_strength(),
         }
     }
 }
@@ -1633,9 +1640,9 @@ fn sheep_offspring_color(
 }
 
 /// Applique `getBreedOffspring` (héritage de variantes/confiance/collier/
-/// propriétaire) au bébé selon l'espèce. Les variantes non modélisées (gènes
-/// de panda, cri de chèvre, force du lama, variante biome du lapin) sont
-/// documentées dans l'en-tête de module.
+/// propriétaire/force de lama) au bébé selon l'espèce. Les variantes non
+/// modélisées (variante biome du lapin à la reproduction) sont documentées
+/// dans l'en-tête de module.
 fn inherit_offspring(
     baby: &mut Mob,
     a: &ParentInfo,
@@ -1797,6 +1804,19 @@ fn inherit_offspring(
             baby.variants.axolotl = Some(chosen);
         }
         MobKind::Llama | MobKind::TraderLlama => {
+            // `Llama.getBreedOffspring` (Llama.java:347-356) :
+            // `i = nextInt(max(strengthA, strengthB)) + 1`,
+            // `nextFloat() < 0.03 → i++`, puis
+            // `Variant = nextBoolean() ? this : llama1`.
+            let max_strength = a.llama_strength.max(b.llama_strength).max(1);
+            let mut strength =
+                crate::entity::rand_int(rng, max_strength as u32) as i32 + 1;
+            if crate::entity::rand01(rng)
+                < crate::entity::mob::LLAMA_BREED_STRENGTH_BONUS_CHANCE
+            {
+                strength += 1;
+            }
+            baby.set_llama_strength(strength);
             let va = a.variants.llama_color.unwrap_or(LlamaColor::Creamy);
             let vb = b.variants.llama_color.unwrap_or(LlamaColor::Creamy);
             let chosen = if crate::entity::rand_int(rng, 2) == 0 {
@@ -3311,4 +3331,46 @@ mod tests {
         assert!(kid.long_jump_cooldown >= GOAT_LONG_JUMP_COOLDOWN_MIN);
         assert!(kid.ram_cooldown >= GOAT_RAM_COOLDOWN_MIN);
     }
+
+    /// Lama : `Strength` héritée (`Llama.getBreedOffspring` : 1..=max des
+    /// parents, +1 avec 3 %, bornée 5) et stockage `3 × force` ; la variante
+    /// suit l'ordre RNG Vanilla (force, bonus, robe).
+    #[test]
+    fn heritage_lama_force_et_stockage() {
+        data();
+        for seed in 1u32..40 {
+            let mut rng = seed;
+            let mut a = adult(MobKind::Llama, 4.5, 4.5, &mut rng);
+            let mut b = adult(MobKind::Llama, 5.5, 4.5, &mut rng);
+            a.set_llama_strength(4);
+            b.set_llama_strength(2);
+            a.variants.llama_color = Some(crate::render::entity::variants::LlamaColor::White);
+            b.variants.llama_color = Some(crate::render::entity::variants::LlamaColor::Brown);
+            for m in [&mut a, &mut b] {
+                m.horse_tamed = true;
+                m.in_love = LOVE_TICKS;
+                m.breed_cooldown = 0;
+            }
+            let mut mobs = vec![a, b];
+            let mut breed_rng = seed.wrapping_mul(2654435761).max(1);
+            assert_eq!(resolve_breeding(&mut mobs, &mut breed_rng), 1);
+            let baby = &mobs[2];
+            let s = baby.llama_strength();
+            assert!((1..=4).contains(&s), "force {s} hors 1..=4 (sauf bonus borné 5)");
+            assert_eq!(baby.horse_storage.len(), 3 * s as usize, "3 × force slots");
+            assert_eq!(baby.llama_strength, s);
+        }
+        // Borne : un bonus +1 sur force 5 reste plafonné à 5.
+        let mut rng = 99u32;
+        let mut l = adult(MobKind::Llama, 4.5, 4.5, &mut rng);
+        l.set_llama_strength(5);
+        assert_eq!(l.llama_strength(), 5);
+        assert_eq!(l.horse_storage.len(), 15);
+        l.set_llama_strength(9);
+        assert_eq!(l.llama_strength(), 5);
+        l.set_llama_strength(0);
+        assert_eq!(l.llama_strength(), 1);
+        assert_eq!(l.horse_storage.len(), 3);
+    }
+
 }
