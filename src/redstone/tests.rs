@@ -92,6 +92,7 @@ const NAMES: &[&str] = &[
     "red_candle_cake",
     "respawn_anchor",
     "calibrated_sculk_sensor",
+    "hopper",
 ];
 
 struct Fake {
@@ -445,6 +446,13 @@ fn lamp(lit: bool) -> u16 {
     st(
         "redstone_lamp",
         &[("lit", if lit { "true" } else { "false" })],
+    )
+}
+
+fn hopper(facing: &str, enabled: bool) -> u16 {
+    st(
+        "hopper",
+        &[("facing", facing), ("enabled", if enabled { "true" } else { "false" })],
     )
 }
 
@@ -1078,6 +1086,28 @@ fn plaque_immediate_et_reverification() {
 // ── Lampe ────────────────────────────────────────────────────────────────────
 
 /// Lampe : allumage immédiat, extinction différée de 4 ticks.
+#[test]
+fn hopper_enabled_suit_le_signal_recu() {
+    setup();
+    let mut world = Grid::default();
+    let hopper_pos = (4, 5, 0);
+    let source_pos = (4, 5, -1);
+    world.states.insert(hopper_pos, hopper("north", true));
+    let mut ticks = RedstoneTicks::new();
+
+    // Signal présent (bloc de redstone voisin) → `enabled=false`.
+    world.states.insert(source_pos, st("redstone_block", &[]));
+    on_neighbor_changed(&mut world, &mut ticks, hopper_pos);
+    let disabled = world.get_state(hopper_pos);
+    assert_eq!(state_prop(disabled, "enabled"), Some("false"));
+    assert_eq!(state_prop(disabled, "facing"), Some("north"), "facing conservé");
+
+    // Signal retiré → `enabled=true`.
+    world.states.remove(&source_pos);
+    on_neighbor_changed(&mut world, &mut ticks, hopper_pos);
+    assert_eq!(state_prop(world.get_state(hopper_pos), "enabled"), Some("true"));
+}
+
 #[test]
 fn lampe_allumage_immediat_extinction_4_ticks() {
     setup();

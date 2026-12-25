@@ -707,6 +707,7 @@ fn neighbor_update(
         }
         Kind::DetectorRail => rail::detector_neighbor_update(world, ticks, pending, pos, state),
         Kind::Bell => misc::bell_neighbor_update(world, pending, pos, state),
+        Kind::Hopper => simple::hopper_neighbor_update(world, pending, pos, state),
         Kind::Target => target::neighbor_update(world, ticks, pending, pos, state, source),
         Kind::LightningRod => {
             misc::lightning_neighbor_update(world, ticks, pending, pos, state, source)

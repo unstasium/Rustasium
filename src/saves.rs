@@ -2559,6 +2559,9 @@ pub struct SavedMinecart {
     /// `Entity.hasCustomName()` / `CustomName` (`None` = nom par défaut).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_name: Option<String>,
+    /// `MinecartHopper.enabled` (`Enabled`, défaut `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -4265,6 +4268,7 @@ impl SavedMinecart {
             push_z: cart.push_z,
             fuel: cart.fuel,
             custom_name: cart.custom_name.clone(),
+            enabled: cart.enabled,
             extra: HashMap::new(),
         }
     }
@@ -4315,6 +4319,7 @@ impl SavedMinecart {
         cart.push_z = self.push_z;
         cart.fuel = self.fuel;
         cart.custom_name = self.custom_name.clone();
+        cart.enabled = self.enabled;
         Some(cart)
     }
 }

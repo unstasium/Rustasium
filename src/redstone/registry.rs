@@ -68,6 +68,8 @@ pub enum Kind {
     ActivatorRail,
     /// Cloche (`BellBlock` : sonne sur front montant, n'émet pas).
     Bell,
+    /// Hopper (`HopperBlock` : `enabled` = `!hasNeighborSignal`, n'émet pas).
+    Hopper,
     /// Jukebox (`JukeboxBlock` : signal 15 tant qu'un disque joue).
     Jukebox,
     /// Capteur sculk (`SculkSensorBlock` / `CalibratedSculkSensorBlock` :
@@ -632,6 +634,8 @@ pub fn kind(block: u16) -> Kind {
         Kind::ActivatorRail
     } else if block == reg.bell {
         Kind::Bell
+    } else if block == reg.hopper {
+        Kind::Hopper
     } else if block == reg.jukebox {
         Kind::Jukebox
     } else if block == reg.sculk_sensor || block == reg.calibrated_sculk_sensor {

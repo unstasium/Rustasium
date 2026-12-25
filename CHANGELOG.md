@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Entonnoirs : orientation, redstone, aspiration et wagonnet-entonnoir
+- **`HopperBlock.FACING`** : `HopperState.facing` (`down` par défaut ou
+  horizontale) est relu sur l'état de bloc à chaque tick ; la poussée va
+  uniquement vers `facing` (`getAttachedContainer`), sans repli latéral
+  contraire à Vanilla. Pose orientée sur `face cliquée opposée` (axe Y →
+  `down`), `enabled=true` par défaut (`resolve_placement`/`placement_state`).
+- **Redstone** : `Kind::Hopper` + `hopper_neighbor_update`
+  (`HopperBlock.checkPoweredState`) : `enabled = !hasNeighborSignal`,
+  notification des voisins à chaque changement ; le cooldown continue de
+  décroître hopper désactivé.
+- **Aspiration des items au sol** : sans conteneur au-dessus, le hopper
+  absorbe les `ItemEntity` dont l'AABB intersecte `Hopper.SUCK`
+  (bloc + partie haute, `(2,11,2)-(14,16,14)/16` ∪ `(0,16,0)-(16,32,16)/16`),
+  fusion `isSameItemSameTags` et métadonnées (`ItemMeta`) conservées ;
+  `tick_all_with_world_items` transmet `App.items`.
+- **Wagonnet-entonnoir (`MinecartHopper`)** : `Minecart.enabled` (+ `Enabled`
+  NBT natif/Java/import-export), rails activateurs alimentés/non alimentés
+  qui désactivent/réactivent, `hopper_minecart_suck` (conteneur de bloc
+  au-dessus, un exemplaire/tick avec métadonnées, sinon piles d'`ItemEntity`
+  de l'AABB gonflée de 0,25, 5 slots) câblé dans `App::tick_vehicles`, et
+  report des slots aspirés dans le menu ouvert.
+- **Écarts restants documentés** : un hopper de bloc n'aspire pas depuis les
+  conteneurs-entités (wagonnets) au-dessus ; le wagonnet-entonnoir ne résout
+  pas la moitié est d'un double coffre au-dessus ; `entityInside` d'un item
+  traversant un hopper déjà surmonté d'un conteneur reste approché.
+
+
 ### Impacts de projectiles sur les blocs et grande dripleaf
 - **`Projectile.onHitBlock` complet** : `ProjectileBlockHit` porte désormais la
   face, le point d'impact, la vitesse, l'espèce de projectile et `channeling` ;

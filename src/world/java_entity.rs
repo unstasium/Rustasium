@@ -877,6 +877,11 @@ pub fn minecart_entity_nbt(
         nbt.set("PushZ", Tag::Double(cart.push_z));
         nbt.set("Fuel", Tag::Short(cart.fuel));
     }
+    if cart.kind == crate::world::vehicle::MinecartKind::Hopper {
+        nbt.set("Enabled", Tag::Byte(cart.enabled as i8));
+    } else {
+        nbt.remove("Enabled");
+    }
     nbt
 }
 
@@ -1007,6 +1012,14 @@ pub fn minecart_from_java(
             .and_then(Tag::as_i32)
             .filter(|fuse| *fuse >= 0)
             .map(|fuse| fuse.min(u8::MAX as i32) as u8);
+    }
+    if kind == crate::world::vehicle::MinecartKind::Hopper {
+        cart.enabled = match entity.raw.get("Enabled") {
+            Some(Tag::Byte(v)) => *v != 0,
+            Some(Tag::Int(v)) => *v != 0,
+            Some(Tag::Short(v)) => *v != 0,
+            _ => true,
+        };
     }
     if kind == crate::world::vehicle::MinecartKind::Furnace {
         let double = |key: &str| match entity.raw.get(key) {

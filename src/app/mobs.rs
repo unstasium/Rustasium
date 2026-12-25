@@ -5549,6 +5549,14 @@ impl App {
                     continue;
                 }
                 events.extend(minecart.tick(&world));
+                // `MinecartHopper.tick` : aspiration du conteneur au-dessus
+                // et des `ItemEntity` proches (`suckInItems`).
+                if minecart.kind == crate::world::vehicle::MinecartKind::Hopper {
+                    let _ = crate::world::block_entity::hopper::hopper_minecart_suck(
+                        minecart,
+                        &mut self.items,
+                    );
+                }
             }
             // Cheval monté : `LivingEntity.travel` (branche montée). L'IA
             // générique du mob est court-circuitée plus bas.
@@ -5703,6 +5711,19 @@ impl App {
                     }
                 }
                 None => {}
+            }
+        }
+        // Wagonnet-entonnoir ouvert : reporter les slots éventuellement
+        // remplis par l'aspiration (`hopper_minecart_suck`) dans le menu.
+        if let Some(c) = self.container.as_mut() {
+            if matches!(c.kind, crate::container::ContainerKind::Hopper) {
+                if let Some(i) = c.minecart_entity {
+                    if let Some(cart) = self.worlds.minecarts.get(i) {
+                        if cart.inventory.len() == c.hopper.slots.len() {
+                            c.hopper.slots.copy_from_slice(&cart.inventory);
+                        }
+                    }
+                }
             }
         }
         if let (Some(p), Some((x, y, z, on_ground))) = (&mut self.player, rider_world_pos) {

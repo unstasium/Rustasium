@@ -84,6 +84,28 @@ pub(crate) fn lamp_scheduled_tick(world: &mut impl RedstoneWorld, pending: &mut 
     }
 }
 
+// ── Hopper ───────────────────────────────────────────────────────────────────
+
+/// `HopperBlock.checkPoweredState` (`neighborChanged`) : `ENABLED` vaut
+/// `!hasNeighborSignal` ; la différence d'état est écrite avec notification
+/// (`setBlock(..., 4)`).
+pub(crate) fn hopper_neighbor_update(
+    world: &mut impl RedstoneWorld,
+    pending: &mut Pending,
+    pos: Pos,
+    state: u16,
+) {
+    if registry::kind(world.block_id(state)) != Kind::Hopper {
+        return;
+    }
+    let enabled = !is_receiving_power(world, pos);
+    if prop_bool(state, "enabled").unwrap_or(true) != enabled {
+        if let Some(next) = with_bool(state, "enabled", enabled) {
+            set_state_notify(world, pending, pos, next);
+        }
+    }
+}
+
 // ── Observateur ──────────────────────────────────────────────────────────────
 
 /// `ObserverBlock.getStateForNeighborUpdate` : un changement sur la face

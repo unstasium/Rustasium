@@ -1178,6 +1178,20 @@ pub fn placement_state(
         }
         return default;
     }
+    if name == "hopper" {
+        // `HopperBlock.getStateForPlacement` :
+        // `direction = clickedFace.getOpposite()` ; si axe Y → `down`, sinon
+        // la direction horizontale. `enabled=true` par défaut.
+        let facing = match face {
+            Face::Up | Face::Down => "down",
+            Face::North => "south",
+            Face::South => "north",
+            Face::West => "east",
+            Face::East => "west",
+        };
+        return state_with(block_id, &[("facing", facing), ("enabled", "true")])
+            .unwrap_or(default);
+    }
     if name == "lantern" {
         // Suspendue sous un bloc (`hanging=true`), posée sinon (Vanilla
         // `LanternBlock.getStateForPlacement`).
@@ -16901,6 +16915,28 @@ mod tests {
     /// regarde le joueur (un fourneau posé montre sa face avant, pas un côté).
     /// Le feu de camp est **exclu** : `CampfireBlock.getStateForPlacement`
     /// utilise `getHorizontalDirection()` nu (comme le pot décoré).
+    #[test]
+    fn placement_state_hopper_facing_selon_face_cliquee() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let hopper = crate::minecraft_data::id_by_name("hopper").expect("hopper");
+        // Face supérieure/inférieure → `down` (axe Y), jamais `up`.
+        for face in [Face::Up, Face::Down] {
+            let state = placement_state(hopper, face, Point3::new(0.5, 65.0, 0.5), 65, 0.0);
+            assert_eq!(crate::world::block::property(state, "facing"), Some("down"));
+            assert_eq!(crate::world::block::property(state, "enabled"), Some("true"));
+        }
+        // `getClickedFace().getOpposite()` pour les faces horizontales.
+        for (face, expected) in [
+            (Face::North, "south"),
+            (Face::South, "north"),
+            (Face::West, "east"),
+            (Face::East, "west"),
+        ] {
+            let state = placement_state(hopper, face, Point3::new(0.5, 65.0, 0.5), 65, 0.0);
+            assert_eq!(crate::world::block::property(state, "facing"), Some(expected));
+        }
+    }
+
     #[test]
     fn placement_state_fourneau_et_blocs_horizontaux_face_au_joueur() {
         data();

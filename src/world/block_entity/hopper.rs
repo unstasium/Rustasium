@@ -9,16 +9,38 @@
 //   · à chaque transfert : **pousse d'abord** un item (si le hopper n'est pas
 //     vide), **puis aspire** depuis le conteneur au-dessus (si le hopper n'est
 //     pas plein) — l'ordre Vanilla de `tryMoveItems` ;
-//   · poussée : vers le **bas** (facing par défaut `HopperBlock.FACING = DOWN`,
-//     l'orientation n'est pas modélisée), puis — **extension moteur
-//     documentée** — les latérales dans l'ordre `Direction` de Vanilla
-//     (NORD, SUD, OUEST, EST) quand le bas refuse ;
-//   · aspiration : uniquement depuis le bloc **au-dessus** (`pos.above()`) ;
+//   · **orientation** (`HopperBlock.FACING`) : `down` (défaut) ou les quatre
+//     horizontales ; la poussée va uniquement dans `facing` (un hopper ne
+//     pousse jamais latéralement quand il regarde vers le bas) ;
+//   · **alimentation redstone** (`HopperBlock.ENABLED`) : `neighborChanged`
+//     met à jour `enabled` sur le signal reçu (`redstone::simple::
+//     hopper_neighbor_update`) ; un hopper désactivé ne transfère pas (le
+//     compteur de cooldown continue de décroître, `tryMoveItems` Vanilla) ;
+//     `HopperState.powered` reste la copie runtime de `!enabled` ;
+//   · aspiration : conteneur **au-dessus** (`pos.above()`), sinon les
+//     `ItemEntity` dont l'AABB intersecte `Hopper.SUCK` (bloc au-dessus et
+//     partie haute du bloc ; `HopperBlockEntity.suckInItems`) ;
 //   · faces d'un **fourneau** cible respectées (`getSlotsForFace`) : par le
 //     haut → slot entrée, par les côtés → slot carburant, par le bas (ou en
 //     aspiration) → slot résultat ;
-//   · `powered` (redstone) : pas de redstone dans ce moteur, le hopper n'est
-//     **jamais** alimenté (défaut `false`, testable en forçant le champ).
+//   · `entityInside` d'un item dans la forme SUCK : approché par
+//     `suck_item_entities` au tick du hopper (le hopper aspire aussi un item
+//     posé sur son bord haut) ; le transfert ne se fait pas si un conteneur
+//     au-dessus existe (comportement exact de `suckInItems`).
+//   · wagonnet-entonnoir (`MinecartHopper`) : `hopper_minecart_suck` aspire
+//     depuis le conteneur de bloc au-dessus (un exemplaire/tick) ou les
+//     `ItemEntity` de l'AABB gonflée de 0.25 ; `Minecart.enabled` est piloté
+//     par les rails activateurs (`activateMinecart`).
+//
+// Écarts restants documentés :
+//   · un hopper de bloc n'aspire pas depuis un **conteneur-entité** placé
+//     au-dessus (wagonnets à coffre/entonnoir) : `getContainerAt` Vanilla
+//     cherche les entités-conteneurs quand aucun block entity n'est trouvé ;
+//   · le wagonnet-entonnoir ne voit que la moitié canonique d'un double coffre
+//     au-dessus (pas de résolution du couple sans carte de voisins) ;
+//   · l'aspiration d'items par `entityInside` quand un conteneur au-dessus
+//     existe (un item traversant la forme SUCK) est couverte par le passage
+//     `suckInItems` seulement s'il n'y a pas de conteneur au-dessus.
 
 use std::collections::HashMap;
 
@@ -56,8 +78,47 @@ pub enum Direction {
     East,
 }
 
-/// Ordre des cibles de poussée : **bas**, puis les latérales (extension moteur,
-/// cf. l'en-tête du module).
+impl Direction {
+    /// Lit la valeur textuelle d'une propriété `facing` (`HopperBlock.FACING`
+    /// n'accepte que `down`/`north`/`south`/`west`/`east`).
+    pub fn from_facing_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "down" => Direction::Down,
+            "north" => Direction::North,
+            "south" => Direction::South,
+            "west" => Direction::West,
+            "east" => Direction::East,
+            _ => return None,
+        })
+    }
+
+    /// Valeur textuelle de `facing`.
+    pub fn facing_name(self) -> &'static str {
+        match self {
+            Direction::Down => "down",
+            Direction::Up => "up",
+            Direction::North => "north",
+            Direction::South => "south",
+            Direction::West => "west",
+            Direction::East => "east",
+        }
+    }
+
+    /// Direction opposée (`Direction.getOpposite`).
+    pub fn opposite(self) -> Self {
+        match self {
+            Direction::Down => Direction::Up,
+            Direction::Up => Direction::Down,
+            Direction::North => Direction::South,
+            Direction::South => Direction::North,
+            Direction::West => Direction::East,
+            Direction::East => Direction::West,
+        }
+    }
+}
+
+/// Ancien ordre multi-directions conservé pour compatibilité de source ; la
+/// poussée Vanilla n'utilise que `HopperBlock.FACING` (voir `eject_items`).
 pub const PUSH_ORDER: [Direction; 5] = [
     Direction::Down,
     Direction::North,
@@ -85,9 +146,13 @@ pub struct HopperState {
     pub slots: [ItemStack; HOPPER_SLOTS],
     /// Ticks restants avant le prochain transfert (`TransferCooldown`).
     pub cooldown: i32,
-    /// Bloc désactivé par la redstone (`ENABLED = false`). Pas de redstone
-    /// dans ce moteur : toujours `false` en jeu.
+    /// Bloc désactivé par la redstone (`ENABLED = false`, copie de l'état de
+    /// bloc lue au tick quand le monde est disponible).
     pub powered: bool,
+    /// `HopperBlock.FACING` : direction de sortie. En jeu, toujours relu sur
+    /// l'état de bloc (`tick_with_world`) ; ce champ sert de repli hors monde
+    /// (tests) et d'indication de rendu/outillage.
+    pub facing: Direction,
 }
 
 impl Default for HopperState {
@@ -96,6 +161,7 @@ impl Default for HopperState {
             slots: [ItemStack::EMPTY; HOPPER_SLOTS],
             cooldown: 0,
             powered: false,
+            facing: Direction::Down,
         }
     }
 }
@@ -122,14 +188,41 @@ impl HopperState {
     }
 
     /// Variante avec accès au **monde** : la cible en **bas** peut être un
-    /// composteur (`ComposterBlock.getContainer` n'est pas un block entity).
-    /// Sans monde (`None`), le comportement est identique à [`Self::tick`].
+    /// composteur (`ComposterBlock.getContainer` n'est pas un block entity) ;
+    /// l'état de bloc fournit `facing` et `enabled` (redstone). Sans monde
+    /// (`None`), `facing`/`powered` de l'état servent de repli.
     pub fn tick_with_world(
         &mut self,
         pos: Pos,
         neighbors: &mut HashMap<Pos, BlockEntity>,
         world: Option<&mut World>,
     ) {
+        self.tick_with_world_items(pos, neighbors, world, None);
+    }
+
+    /// Variante complète : monde (facing/enabled, composteur) et entités
+    /// `ItemEntity` éligibles à l'aspiration (`Hopper.SUCK`).
+    pub fn tick_with_world_items(
+        &mut self,
+        pos: Pos,
+        neighbors: &mut HashMap<Pos, BlockEntity>,
+        mut world: Option<&mut World>,
+        mut items: Option<&mut Vec<crate::entity::ItemEntity>>,
+    ) {
+        // `HopperBlock` : `facing`/`enabled` vivent dans l'état de bloc.
+        if let Some(w) = world.as_deref() {
+            if crate::world::block::is_installed() {
+                let state = w.get_state_world(pos.0, pos.1, pos.2);
+                if let Some(facing) = crate::world::block::property(state, "facing")
+                    .and_then(Direction::from_facing_name)
+                {
+                    self.facing = facing;
+                }
+                if let Some(enabled) = crate::world::block::property(state, "enabled") {
+                    self.powered = enabled == "false";
+                }
+            }
+        }
         // `cooldownTime--` puis test : le transfert a lieu quand le compteur
         // retombe à 0 (soit toutes les 8 ticks après un transfert réussi).
         if self.cooldown > 0 {
@@ -146,18 +239,18 @@ impl HopperState {
 
         let mut changed = false;
         if !self.is_empty() {
-            changed = self.eject_items(pos, neighbors, world);
+            changed = self.eject_items(pos, neighbors, world.as_deref_mut());
         }
         if !self.is_full() {
-            changed |= self.suck_in_items(pos, neighbors);
+            changed |= self.suck_in_items(pos, neighbors, items.as_deref_mut());
         }
         if changed {
             self.cooldown = HOPPER_MOVE_SPEED;
         }
     }
 
-    /// `ejectItems` : pousse **un** item du premier slot non vide vers la
-    /// première cible qui l'accepte (bas, puis latérales).
+    /// `ejectItems` : pousse **un** item du premier slot non vide vers le
+    /// conteneur situé dans la direction `facing` (`getAttachedContainer`).
     fn eject_items(
         &mut self,
         pos: Pos,
@@ -167,47 +260,47 @@ impl HopperState {
         // Métadonnées NBT de la source et de chaque cible (nom, enchantements,
         // lore, `CustomModelData`…) : elles suivent l'item transféré.
         let source_metas = crate::container::block_entity_meta_at(pos).unwrap_or_default();
-        for dir in PUSH_ORDER {
-            // Face du **bas** : un composteur n'est pas un block entity ; sa
-            // prise (`ComposterBlock.InputContainer`) n'accepte que par le
-            // dessus (`Direction.UP` côté composteur), donc uniquement quand
-            // le hopper est au-dessus.
-            if dir == Direction::Down {
-                if let Some(w) = world.as_deref_mut() {
-                    if self.eject_to_composter(pos, w) {
-                        return true;
-                    }
-                }
-            }
-            let Some(key) = resolve_pos(neighbors, offset(pos, dir)) else {
-                continue;
-            };
-            let target_metas = crate::container::block_entity_meta_at(key).unwrap_or_default();
-            let Some(target) = neighbors.get_mut(&key) else {
-                continue;
-            };
-            for slot in 0..HOPPER_SLOTS {
-                if self.slots[slot].is_empty() {
-                    continue;
-                }
-                let stack = self.slots[slot];
-                let meta = source_metas.get(slot).and_then(|m| m.as_ref());
-                let raw = crate::world::block_entity::raw_item_meta_at(pos, slot);
-                if let Some((target_slot, fresh)) =
-                    insert_one(target, stack, dir, meta, raw.as_ref(), &target_metas, key)
-                {
-                    if fresh {
-                        // Le slot cible était vide : la métadonnée y est copiée
-                        // avant que la source ne perde éventuellement son item.
-                        crate::world::block_entity::copy_item_meta(pos, slot, key, target_slot);
-                    }
-                    self.slots[slot].count -= 1;
-                    if self.slots[slot].count == 0 {
-                        self.slots[slot] = ItemStack::EMPTY;
-                        crate::world::block_entity::clear_item_meta_slot(pos, slot);
-                    }
+        let dir = self.facing;
+        // Face du **bas** : un composteur n'est pas un block entity ; sa
+        // prise (`ComposterBlock.InputContainer`) n'accepte que par le
+        // dessus (`Direction.UP` côté composteur), donc uniquement quand
+        // le hopper regarde vers le bas.
+        if dir == Direction::Down {
+            if let Some(w) = world.as_deref_mut() {
+                if self.eject_to_composter(pos, w) {
                     return true;
                 }
+            }
+        }
+        let Some(key) = resolve_pos(neighbors, offset(pos, dir)) else {
+            return false;
+        };
+        let target_metas = crate::container::block_entity_meta_at(key).unwrap_or_default();
+        let source_metas_for_target = source_metas.clone();
+        let Some(target) = neighbors.get_mut(&key) else {
+            return false;
+        };
+        for slot in 0..HOPPER_SLOTS {
+            if self.slots[slot].is_empty() {
+                continue;
+            }
+            let stack = self.slots[slot];
+            let meta = source_metas_for_target.get(slot).and_then(|m| m.as_ref());
+            let raw = crate::world::block_entity::raw_item_meta_at(pos, slot);
+            if let Some((target_slot, fresh)) =
+                insert_one(target, stack, dir, meta, raw.as_ref(), &target_metas, key)
+            {
+                if fresh {
+                    // Le slot cible était vide : la métadonnée y est copiée
+                    // avant que la source ne perde éventuellement son item.
+                    crate::world::block_entity::copy_item_meta(pos, slot, key, target_slot);
+                }
+                self.slots[slot].count -= 1;
+                if self.slots[slot].count == 0 {
+                    self.slots[slot] = ItemStack::EMPTY;
+                    crate::world::block_entity::clear_item_meta_slot(pos, slot);
+                }
+                return true;
             }
         }
         false
@@ -251,10 +344,19 @@ impl HopperState {
         false
     }
 
-    /// `suckInItems` : aspire **un** item du conteneur au-dessus.
-    fn suck_in_items(&mut self, pos: Pos, neighbors: &mut HashMap<Pos, BlockEntity>) -> bool {
+    /// `suckInItems` : aspire **un** item du conteneur au-dessus ; s'il n'y a
+    /// aucun conteneur au-dessus, asperse les `ItemEntity` de la forme SUCK.
+    fn suck_in_items(
+        &mut self,
+        pos: Pos,
+        neighbors: &mut HashMap<Pos, BlockEntity>,
+        items: Option<&mut Vec<crate::entity::ItemEntity>>,
+    ) -> bool {
         let Some(key) = resolve_pos(neighbors, offset(pos, Direction::Up)) else {
-            return false;
+            return match items {
+                Some(items) => self.suck_item_entities(pos, items),
+                None => false,
+            };
         };
         let source_metas = crate::container::block_entity_meta_at(key).unwrap_or_default();
         let target_metas = crate::container::block_entity_meta_at(pos).unwrap_or_default();
@@ -321,6 +423,272 @@ impl HopperState {
         }
         true
     }
+}
+
+impl HopperState {
+    /// `HopperBlockEntity.suckInItems` + `addItem(hopper, itemEntity)` : tente
+    /// d'absorber les piles au sol dont l'AABB intersecte `Hopper.SUCK`
+    /// (`(2,11,2)-(14,16,14)/16` ∪ `(0,16,0)-(16,32,16)/16`), en fusionnant
+    /// par item + métadonnées (`isSameItemSameTags`). Retourne `true` si au
+    /// moins un exemplaire a été transféré.
+    fn suck_item_entities(
+        &mut self,
+        pos: Pos,
+        items: &mut Vec<crate::entity::ItemEntity>,
+    ) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let min_x = pos.0 as f32;
+        let max_x = min_x + 1.0;
+        let min_z = pos.2 as f32;
+        let max_z = min_z + 1.0;
+        let min_y = pos.1 as f32 + 11.0 / 16.0;
+        let max_y = pos.1 as f32 + 2.0;
+        let target_metas = crate::container::block_entity_meta_at(pos).unwrap_or_default();
+        let mut metas = target_metas.clone();
+        let mut changed = false;
+        for item in items.iter_mut() {
+            if item.count == 0 {
+                continue;
+            }
+            let aabb = item.aabb();
+            if aabb.max.x <= min_x
+                || aabb.min.x >= max_x
+                || aabb.max.y <= min_y
+                || aabb.min.y >= max_y
+                || aabb.max.z <= min_z
+                || aabb.min.z >= max_z
+            {
+                continue;
+            }
+            let stack = crate::inventory::pickup_stack(
+                item.item_id,
+                item.block_id,
+                item.count.min(u8::MAX as u32),
+            );
+            if stack.is_empty() {
+                continue;
+            }
+            let mut remaining = item.count;
+            let meta = item.meta.as_ref();
+            for slot in 0..HOPPER_SLOTS {
+                if remaining == 0 {
+                    break;
+                }
+                if self.slots[slot].is_empty() {
+                    // `addItem` remplit le premier slot vide avec toute la pile
+                    // (bornée à `getMaxStackSize`).
+                    let moved = remaining.min(MAX_STACK as u32);
+                    if moved > 0 {
+                        self.slots[slot] = ItemStack { count: moved as u8, ..stack };
+                        crate::world::block_entity::clear_item_meta_slot(pos, slot);
+                        if metas.len() <= slot {
+                            metas.resize(slot + 1, None);
+                        }
+                        metas[slot] = meta.cloned();
+                        crate::container::store_block_entity_meta(pos, metas.clone());
+                        remaining -= moved;
+                        changed = true;
+                    }
+                } else if self.slots[slot].same_kind(stack)
+                    && self.slots[slot].count < MAX_STACK
+                    && tags_match(meta, None, &metas, pos, slot)
+                {
+                    let space = (MAX_STACK - self.slots[slot].count) as u32;
+                    let moved = remaining.min(space);
+                    if moved > 0 {
+                        self.slots[slot].count += moved as u8;
+                        remaining -= moved;
+                        changed = true;
+                    }
+                }
+            }
+            if remaining < item.count {
+                item.count = remaining;
+            }
+        }
+        if changed {
+            // Les piles vidées par l'aspiration sont retirées comme `discard`.
+            items.retain(|it| it.count > 0);
+        }
+        changed
+    }
+}
+
+/// `MinecartHopper.suckInItems` : wagonnet-entonnoir (`5` slots).
+///
+/// · `enabled == false` (rail activateur alimenté) : inerte ;
+/// · conteneur au-dessus (bloc à `floor(y + 1.5)`), sinon `ItemEntity` de
+///   l'AABB du wagonnet gonflée de `0.25` en X/Z (`getBoundingBox().inflate`) ;
+/// · un seul exemplaire est aspiré du conteneur par tick ; une pile entière
+///   d'`ItemEntity` est absorbée (fusion par item + métadonnées, `addItem`).
+/// Le wagonnet n'éjecte pas automatiquement vers le bas (Vanilla : c'est au
+/// hopper situé dessous d'aspirer son conteneur).
+pub fn hopper_minecart_suck(
+    cart: &mut crate::world::vehicle::Minecart,
+    items: &mut Vec<crate::entity::ItemEntity>,
+) -> bool {
+    use crate::world::vehicle::MinecartKind;
+    if cart.kind != MinecartKind::Hopper
+        || !cart.enabled
+        || cart.inventory.len() != HOPPER_SLOTS
+    {
+        return false;
+    }
+    // ── Conteneur au-dessus (`HopperBlockEntity.getSourceContainer`) ────────
+    let above = (
+        cart.position.x.floor() as i32,
+        (cart.position.y + 1.5).floor() as i32,
+        cart.position.z.floor() as i32,
+    );
+    if let Some(mut source) = crate::world::block_entity::take(above) {
+        let source_metas =
+            crate::container::block_entity_meta_at(above).unwrap_or_default();
+        let mut transferred = false;
+        if let Some(slot) = first_takeable_slot(&source) {
+            let stack = source.slots()[slot];
+            let meta = match &source {
+                BlockEntity::Jukebox(j) => j.meta.clone(),
+                _ => source_metas.get(slot).and_then(|m| m.as_ref()).cloned(),
+            };
+            let raw = crate::world::block_entity::raw_item_meta_at(above, slot);
+            if can_insert_cart(cart, stack, meta.as_ref(), raw.as_ref()) {
+                let Some(one) = take_one(&mut source, slot) else {
+                    crate::world::block_entity::store(above, source);
+                    return false;
+                };
+                if let Some((cart_slot, fresh)) =
+                    insert_cart_item(cart, one, meta.as_ref(), raw.as_ref())
+                {
+                    if fresh {
+                        cart.inventory_meta[cart_slot] = meta;
+                        cart.inventory_raw[cart_slot] = raw.clone();
+                    }
+                    if source.slots()[slot].is_empty() {
+                        crate::world::block_entity::clear_item_meta_slot(above, slot);
+                    }
+                    transferred = true;
+                }
+            }
+        }
+        crate::world::block_entity::store(above, source);
+        if transferred {
+            return true;
+        }
+    }
+    // ── ItemEntities dans l'AABB gonflée (0.25 en X/Z) ─────────────────────
+    if items.is_empty() {
+        return false;
+    }
+    let inflate = 0.25_f32;
+    let hw = 0.98_f32 * 0.5 + inflate;
+    let min_x = cart.position.x - hw;
+    let max_x = cart.position.x + hw;
+    let min_z = cart.position.z - hw;
+    let max_z = cart.position.z + hw;
+    let min_y = cart.position.y;
+    let max_y = cart.position.y + 0.7;
+    let mut changed = false;
+    for item in items.iter_mut() {
+        if item.count == 0 {
+            continue;
+        }
+        let aabb = item.aabb();
+        if aabb.max.x <= min_x
+            || aabb.min.x >= max_x
+            || aabb.max.y <= min_y
+            || aabb.min.y >= max_y
+            || aabb.max.z <= min_z
+            || aabb.min.z >= max_z
+        {
+            continue;
+        }
+        let stack = crate::inventory::pickup_stack(
+            item.item_id,
+            item.block_id,
+            item.count.min(u8::MAX as u32),
+        );
+        if stack.is_empty() {
+            continue;
+        }
+        let mut remaining = item.count;
+        for slot in 0..HOPPER_SLOTS {
+            if remaining == 0 {
+                break;
+            }
+            if cart.inventory[slot].is_empty() {
+                let moved = remaining.min(MAX_STACK as u32);
+                cart.inventory[slot] = ItemStack { count: moved as u8, ..stack };
+                cart.inventory_meta[slot] = item.meta.clone();
+                cart.inventory_raw[slot] = None;
+                remaining -= moved;
+                changed = true;
+            } else if cart.inventory[slot].same_kind(stack)
+                && cart.inventory[slot].count < MAX_STACK
+                && cart.inventory_meta[slot].as_ref() == item.meta.as_ref()
+                && cart.inventory_raw[slot].is_none()
+            {
+                let space = (MAX_STACK - cart.inventory[slot].count) as u32;
+                let moved = remaining.min(space);
+                if moved > 0 {
+                    cart.inventory[slot].count += moved as u8;
+                    remaining -= moved;
+                    changed = true;
+                }
+            }
+        }
+        if remaining < item.count {
+            item.count = remaining;
+        }
+    }
+    if changed {
+        items.retain(|it| it.count > 0);
+    }
+    changed
+}
+
+/// Peut-on insérer un exemplaire de `stack` dans le wagonnet-entonnoir
+/// (`tryMoveInItem`, métadonnées comparées comme `isSameItemSameTags`) ?
+fn can_insert_cart(
+    cart: &crate::world::vehicle::Minecart,
+    stack: ItemStack,
+    meta: Option<&ItemMeta>,
+    raw: Option<&Tag>,
+) -> bool {
+    (0..HOPPER_SLOTS).any(|slot| {
+        cart.inventory[slot].is_empty()
+            || (cart.inventory[slot].same_kind(stack)
+                && cart.inventory[slot].count < MAX_STACK
+                && cart.inventory_meta[slot].as_ref() == meta
+                && cart.inventory_raw[slot].as_ref() == raw)
+    })
+}
+
+/// Insère **un** exemplaire dans le wagonnet ; `(slot, slot vide créé ?)`.
+fn insert_cart_item(
+    cart: &mut crate::world::vehicle::Minecart,
+    stack: ItemStack,
+    meta: Option<&ItemMeta>,
+    raw: Option<&Tag>,
+) -> Option<(usize, bool)> {
+    for slot in 0..HOPPER_SLOTS {
+        if cart.inventory[slot].is_empty() {
+            cart.inventory[slot] = ItemStack { count: 1, ..stack };
+            cart.inventory_meta[slot] = meta.cloned();
+            cart.inventory_raw[slot] = raw.cloned();
+            return Some((slot, true));
+        }
+        if cart.inventory[slot].same_kind(stack)
+            && cart.inventory[slot].count < MAX_STACK
+            && cart.inventory_meta[slot].as_ref() == meta
+            && cart.inventory_raw[slot].as_ref() == raw
+        {
+            cart.inventory[slot].count += 1;
+            return Some((slot, false));
+        }
+    }
+    None
 }
 
 /// Position de l'état cible : la position elle-même, ou la **clé canonique**
@@ -742,46 +1110,95 @@ mod tests {
         assert_eq!(total, 5 * MAX_STACK as u32, "le hopper reste plein");
     }
 
-    /// La poussée essaie le **bas** d'abord, puis les latérales dans l'ordre
-    /// NORD, SUD, OUEST, EST.
+    /// `HopperBlock.FACING` : la poussée va uniquement dans la direction
+    /// `facing` ; un hopper `down` ne pousse pas latéralement quand le bas
+    /// refuse (`getAttachedContainer`).
     #[test]
-    fn push_prefers_down_then_laterals_in_order() {
+    fn facing_controls_push_direction_only() {
         let pos = (0, 64, 0);
+        let below = (0, 63, 0);
         let north = (0, 64, -1);
         let south = (0, 64, 1);
         let west = (-1, 64, 0);
         let east = (1, 64, 0);
 
-        // Nord et ouest disponibles → le nord gagne.
-        let mut map = world(vec![(north, chest(&[], false)), (west, chest(&[], false))]);
+        // facing=down et aucun conteneur en bas : rien ne part sur les côtés.
+        let mut map = world(vec![
+            (north, chest(&[], false)),
+            (south, chest(&[], false)),
+        ]);
         let mut h = HopperState::default();
         h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
         h.tick(pos, &mut map);
-        assert_eq!(chest_stack(&map, north, 0).count, 1);
-        assert_eq!(chest_stack(&map, west, 0).count, 0);
+        assert_eq!(chest_stack(&map, north, 0).count, 0);
+        assert_eq!(chest_stack(&map, south, 0).count, 0);
+        assert_eq!(h.slots[0].count, 1);
 
-        // Ouest et est seulement → l'ouest gagne.
-        let mut map = world(vec![(west, chest(&[], false)), (east, chest(&[], false))]);
+        // facing=north pousse au nord, pas en bas ni ailleurs.
+        let mut map = world(vec![
+            (below, chest(&[], false)),
+            (north, chest(&[], false)),
+            (east, chest(&[], false)),
+        ]);
         let mut h = HopperState::default();
-        h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
-        h.tick(pos, &mut map);
-        assert_eq!(chest_stack(&map, west, 0).count, 1);
-        assert_eq!(chest_stack(&map, east, 0).count, 0);
-    }
-
-    /// Le bas est prioritaire : si un conteneur sous le hopper accepte, rien
-    /// ne part latéralement.
-    #[test]
-    fn down_beats_laterals() {
-        let pos = (0, 64, 0);
-        let below = (0, 63, 0);
-        let north = (0, 64, -1);
-        let mut map = world(vec![(below, chest(&[], false)), (north, chest(&[], false))]);
-        let mut h = HopperState::default();
+        h.facing = Direction::North;
         h.slots[0] = ItemStack::new(BLOCK_STONE, 2);
         h.tick(pos, &mut map);
-        assert_eq!(chest_stack(&map, below, 0).count, 1);
-        assert_eq!(chest_stack(&map, north, 0).count, 0);
+        assert_eq!(chest_stack(&map, north, 0).count, 1);
+        assert_eq!(chest_stack(&map, below, 0).count, 0);
+        assert_eq!(chest_stack(&map, east, 0).count, 0);
+        assert_eq!(h.slots[0].count, 1);
+
+        // facing=east pousse à l'est.
+        let mut map = world(vec![(east, chest(&[], false)), (west, chest(&[], false))]);
+        let mut h = HopperState::default();
+        h.facing = Direction::East;
+        h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
+        h.tick(pos, &mut map);
+        assert_eq!(chest_stack(&map, east, 0).count, 1);
+        assert_eq!(chest_stack(&map, west, 0).count, 0);
+    }
+
+    /// `facing` et `enabled` sont relus sur l'état de bloc du monde
+    /// (`HopperBlock`), le cooldown continue de décroître quand désactivé.
+    #[test]
+    fn world_state_supplies_facing_and_enabled() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::block::{default_state, state_with};
+        use crate::world::chunk::Chunk;
+        use crate::world::world::World;
+        use std::sync::{Arc, Mutex};
+
+        let pos = (8, 64, 8);
+        let north = (8, 64, 7);
+        let mut w = World::with_seed(1);
+        w
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        let hopper_id = crate::minecraft_data::id_by_name("hopper").expect("hopper");
+        let state = state_with(hopper_id, &[("facing", "north"), ("enabled", "true")]).unwrap();
+        w.set_state_world(pos.0, pos.1, pos.2, state);
+        let mut map = world(vec![(north, chest(&[], false))]);
+        let mut h = HopperState::default();
+        h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
+        h.tick_with_world(pos, &mut map, Some(&mut w));
+        assert_eq!(h.facing, Direction::North);
+        assert_eq!(chest_stack(&map, north, 0).count, 1);
+
+        // `enabled=false` : aucun transfert, cooldown décrémenté.
+        let disabled = state_with(hopper_id, &[("facing", "north"), ("enabled", "false")]).unwrap();
+        w.set_state_world(pos.0, pos.1, pos.2, disabled);
+        let mut h = HopperState::default();
+        h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
+        h.cooldown = 3;
+        if let Some(BlockEntity::Chest(c)) = map.get_mut(&north) {
+            c.slots[0] = ItemStack::EMPTY;
+        }
+        h.tick_with_world(pos, &mut map, Some(&mut w));
+        assert!(h.powered);
+        assert_eq!(h.slots[0].count, 1);
+        assert_eq!(h.cooldown, 2);
+        let _ = default_state(hopper_id);
     }
 
     /// Aspiration : uniquement depuis le conteneur **au-dessus**, et seulement
@@ -831,6 +1248,156 @@ mod tests {
         assert_eq!(chest_stack(&map, below, 0).count, 1);
     }
 
+    /// `HopperBlockEntity.suckInItems` : sans conteneur au-dessus, le hopper
+    /// aspire les `ItemEntity` dont l'AABB intersecte `Hopper.SUCK` (bloc
+    /// au-dessus + partie haute du bloc), en conservant les métadonnées.
+    #[test]
+    fn sucks_item_entities_in_suck_shape() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::ItemEntity;
+        use crate::minecraft_data::ItemMeta;
+
+        let pos = (0, 64, 0);
+        let mut map = HashMap::new();
+        let item_id = crate::minecraft_data::item_id_u16("diamond").expect("diamond");
+        let mut rng = 7u32;
+        let mut item = ItemEntity::spawn_item(item_id, item_id, 2, 0, 65, 0, &mut rng);
+        item.position = cgmath::Vector3::new(0.5, 65.0, 0.5);
+        item.meta = Some(ItemMeta {
+            custom_name: Some("Étoile".to_string()),
+            ..ItemMeta::default()
+        });
+        // Un item trop haut (y=67) reste au sol.
+        let mut far = ItemEntity::spawn_item(item_id, item_id, 1, 0, 67, 0, &mut rng);
+        far.position = cgmath::Vector3::new(0.5, 67.0, 0.5);
+        let mut items = vec![item, far];
+
+        let mut h = HopperState::default();
+        h.tick_with_world_items(pos, &mut map, None, Some(&mut items));
+        assert_eq!(items.len(), 1, "l'item hors forme SUCK reste");
+        assert_eq!(items[0].count, 1);
+        assert_eq!(h.slots[0].id, item_id);
+        assert_eq!(h.slots[0].count, 2);
+        assert_eq!(
+            super::super::item_meta_at(pos, 0).and_then(|m| m.custom_name.clone()),
+            Some("Étoile".to_string())
+        );
+        assert_eq!(h.cooldown, HOPPER_MOVE_SPEED);
+
+        super::super::clear_item_meta(pos);
+    }
+
+    /// Un conteneur au-dessus prend la priorité et bloque l'aspiration des
+    /// items au sol (`suckInItems` : branche conteneur exclusive).
+    #[test]
+    fn container_above_suppresses_item_entity_suck() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::ItemEntity;
+
+        let pos = (0, 64, 0);
+        let above = (0, 65, 0);
+        let mut map = world(vec![(above, chest(&[], false))]);
+        let mut rng = 3u32;
+        let item_id = crate::minecraft_data::item_id_u16("coal").expect("coal");
+        let mut item = ItemEntity::spawn_item(item_id, item_id, 1, 0, 65, 0, &mut rng);
+        item.position = cgmath::Vector3::new(0.5, 65.0, 0.5);
+        let mut items = vec![item];
+        let mut h = HopperState::default();
+        h.tick_with_world_items(pos, &mut map, None, Some(&mut items));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].count, 1);
+        assert!(h.is_empty());
+    }
+
+    /// `MinecartHopper.suckInItems` : pile d'`ItemEntity` absorbée dans les
+    /// 5 slots, métadonnées conservées ; inerte si `enabled == false`.
+    #[test]
+    fn minecart_hopper_sucks_item_entities() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::ItemEntity;
+        use crate::minecraft_data::ItemMeta;
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        use cgmath::Vector3;
+
+        let mut cart = Minecart::new(MinecartKind::Hopper, Vector3::new(0.5, 64.0, 0.5));
+        let item_id = crate::minecraft_data::item_id_u16("diamond").expect("diamond");
+        let mut rng = 11u32;
+        let mut item = ItemEntity::spawn_item(item_id, item_id, 3, 0, 64, 0, &mut rng);
+        item.position = Vector3::new(0.6, 64.1, 0.4);
+        item.meta = Some(ItemMeta {
+            custom_name: Some("Sac".to_string()),
+            ..ItemMeta::default()
+        });
+        let mut items = vec![item];
+        assert!(hopper_minecart_suck(&mut cart, &mut items));
+        assert!(items.is_empty(), "pile entièrement absorbée");
+        assert_eq!(cart.inventory[0].id, item_id);
+        assert_eq!(cart.inventory[0].count, 3);
+        assert_eq!(
+            cart.inventory_meta[0].as_ref().and_then(|m| m.custom_name.clone()),
+            Some("Sac".to_string())
+        );
+
+        // Un item trop loin n'est pas aspiré.
+        let mut far = ItemEntity::spawn_item(item_id, item_id, 1, 0, 64, 0, &mut rng);
+        far.position = Vector3::new(2.0, 64.1, 0.5);
+        let mut items = vec![far];
+        let mut cart = Minecart::new(MinecartKind::Hopper, Vector3::new(0.5, 64.0, 0.5));
+        assert!(!hopper_minecart_suck(&mut cart, &mut items));
+        assert_eq!(items.len(), 1);
+
+        // Désactivé (rail activateur alimenté) : aucune aspiration.
+        cart.enabled = false;
+        let mut near = ItemEntity::spawn_item(item_id, item_id, 1, 0, 64, 0, &mut rng);
+        near.position = Vector3::new(0.6, 64.1, 0.4);
+        let mut items = vec![near];
+        assert!(!hopper_minecart_suck(&mut cart, &mut items));
+        assert_eq!(items.len(), 1);
+    }
+
+    /// `MinecartHopper.suckInItems` : un exemplaire par tick depuis le
+    /// conteneur de bloc au-dessus (`getSourceContainer`).
+    #[test]
+    fn minecart_hopper_sucks_from_container_above() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        use cgmath::Vector3;
+
+        let _guard = super::super::test_lock();
+        let pos = (700, 64, 700);
+        let above = (700, 65, 700);
+        crate::container::clear_block_entity_meta(above);
+        let mut chest = super::super::ChestState::single();
+        chest.slots[0] = ItemStack::new(BLOCK_STONE, 2);
+        super::super::store(above, BlockEntity::Chest(chest));
+        crate::container::store_block_entity_meta(above, vec![Some(crate::minecraft_data::ItemMeta {
+            custom_name: Some("Coffre".to_string()),
+            ..crate::minecraft_data::ItemMeta::default()
+        })]);
+
+        let mut cart = Minecart::new(MinecartKind::Hopper, Vector3::new(700.5, 64.0, 700.5));
+        let mut items = Vec::new();
+        assert!(hopper_minecart_suck(&mut cart, &mut items));
+        assert_eq!(cart.inventory[0], ItemStack::new(BLOCK_STONE, 1));
+        assert_eq!(
+            cart.inventory_meta[0].as_ref().and_then(|m| m.custom_name.clone()),
+            Some("Coffre".to_string())
+        );
+        match super::super::get(above) {
+            Some(BlockEntity::Chest(c)) => assert_eq!(c.slots[0].count, 1),
+            _ => panic!("coffre attendu"),
+        }
+        // Deuxième tick : le second exemplaire est aspiré.
+        assert!(hopper_minecart_suck(&mut cart, &mut items));
+        assert_eq!(cart.inventory[0], ItemStack::new(BLOCK_STONE, 2));
+        match super::super::take(above) {
+            Some(BlockEntity::Chest(c)) => assert!(c.slots[0].is_empty()),
+            _ => panic!("coffre attendu"),
+        }
+        crate::container::clear_block_entity_meta(above);
+        let _ = pos;
+    }
+
     /// Faces du **fourneau** cible : le haut alimente l'entrée, les côtés le
     /// carburant, et l'aspiration ne prend que le résultat.
     #[test]
@@ -850,10 +1417,12 @@ mod tests {
             _ => panic!("fourneau attendu"),
         }
 
-        // Hopper latéral : la pierre est refusée (pas un carburant), les
-        // planches sont acceptées dans le slot carburant.
+        // Hopper latéral (facing=east vers le fourneau à l'est) : la pierre
+        // est refusée (pas un carburant), les planches sont acceptées dans
+        // le slot carburant.
         let mut map = world(vec![(fpos, BlockEntity::Furnace(FurnaceState::default()))]);
         let mut h = HopperState::default();
+        h.facing = Direction::East;
         h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
         h.tick((-1, 64, 0), &mut map);
         match map.get(&fpos) {

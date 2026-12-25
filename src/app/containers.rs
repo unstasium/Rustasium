@@ -2874,7 +2874,9 @@ impl App {
         if !needs_world {
             block_entity::tick_all();
         } else if let Ok(mut world) = self.world.lock() {
-            block_entity::tick_all_with_world(&mut world);
+            // Les entités item sont exposées aux hoppers (aspiration
+            // `HopperBlockEntity.suckInItems` / `Hopper.SUCK`).
+            block_entity::tick_all_with_world_items(&mut world, Some(&mut self.items));
         } else {
             block_entity::tick_all();
         }
@@ -6453,9 +6455,16 @@ mod tests {
             world.get_or_create_chunk(chunk.0, chunk.1);
             world.set_block_world(pos.0, pos.1, pos.2, crate::world::chunk::BLOCK_SMOKER);
             let hopper_id = crate::world::block_entity::hopper::hopper_block_id();
-            for p in [above, side, below] {
+            for p in [above, below] {
                 world.set_block_world(p.0, p.1, p.2, hopper_id);
             }
+            // Le hopper latéral doit regarder vers le fumoir (`facing=east`).
+            let side_state = crate::world::block::state_with(
+                hopper_id,
+                &[("facing", "east"), ("enabled", "true")],
+            )
+            .unwrap();
+            world.set_state_world(side.0, side.1, side.2, side_state);
         }
         app.register_placed_block_entity(
             pos.0,

@@ -1131,6 +1131,10 @@ pub struct Minecart {
     pub loot_table: Option<String>,
     /// `AbstractMinecartContainer.lootTableSeed` (`0` = aléatoire).
     pub loot_table_seed: i64,
+    /// `MinecartHopper.enabled` (`Enabled` NBT, défaut `true`) : un rail
+    /// activateur alimenté le désactive, un rail activateur non alimenté le
+    /// réactive (`MinecartHopper.activateMinecart`).
+    pub enabled: bool,
 }
 
 impl Minecart {
@@ -1168,6 +1172,7 @@ impl Minecart {
             custom_name: None,
             loot_table: None,
             loot_table_seed: 0,
+            enabled: true,
         }
     }
 
@@ -1449,9 +1454,22 @@ impl Minecart {
                     if self.kind == MinecartKind::Tnt {
                         self.prime_tnt();
                     }
+                    if self.kind == MinecartKind::Hopper {
+                        // `MinecartHopper.activateMinecart(..., powered=true)` :
+                        // `flag = !powered` → `setEnabled(false)`.
+                        self.enabled = false;
+                    }
                     events.push(VehicleEvent::Activate { kind: self.kind });
                 }
-                RailKind::Rail | RailKind::Powered | RailKind::Activator => {}
+                // `MinecartHopper.activateMinecart(..., false)` : réactive le
+                // wagonnet-entonnoir dès qu'il repasse sur un rail activateur
+                // non alimenté.
+                RailKind::Activator => {
+                    if self.kind == MinecartKind::Hopper {
+                        self.enabled = true;
+                    }
+                }
+                RailKind::Rail | RailKind::Powered => {}
             }
 
             // `applyNaturalSlowdown` (`AbstractMinecart.java:553-562`).
@@ -1892,6 +1910,24 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, VehicleEvent::Activate { .. })));
+    }
+
+    #[test]
+    fn minecart_hopper_activator_rail_toggles_enabled() {
+        let mut world = empty_world();
+        set_block(&mut world, 0, 62, 0, "stone");
+        let id = crate::minecraft_data::id_by_name("activator_rail").expect("activator_rail");
+        let powered = crate::world::block::state_with(id, &[("shape", "east_west"), ("powered", "true")]).unwrap();
+        world.set_state_world(0, 63, 0, powered);
+        let mut cart = Minecart::new(MinecartKind::Hopper, Vector3::new(0.5, 63.0625, 0.5));
+        assert!(cart.enabled);
+        cart.tick(&world);
+        assert!(!cart.enabled, "rail activateur alimenté désactive");
+
+        let unpowered = crate::world::block::state_with(id, &[("shape", "east_west"), ("powered", "false")]).unwrap();
+        world.set_state_world(0, 63, 0, unpowered);
+        cart.tick(&world);
+        assert!(cart.enabled, "rail activateur non alimenté réactive");
     }
 
     #[test]
