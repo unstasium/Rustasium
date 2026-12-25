@@ -357,6 +357,9 @@ pub struct World {
     /// `WaterFluid.beforeDestroyingBlock` → `Block.dropResources`) : état du
     /// bloc remplacé, drainé par l'app pour créer les items au sol.
     pub pending_fluid_drops: Vec<((i32, i32, i32), u16)>,
+    /// Blocs détruits par un piston (`PistonBaseBlock.moveBlocks` →
+    /// `dropResources`), à convertir en items au sol par l'app.
+    pub pending_piston_drops: Vec<((i32, i32, i32), u16)>,
     /// `LavaFluid.beforeDestroyingBlock` : `levelEvent(1501)` (fizz) émis quand
     /// la lave détruit un bloc ; drainé par l'app (fumée + son).
     pub pending_fluid_fizz: Vec<(i32, i32, i32)>,
@@ -783,6 +786,7 @@ impl World {
             pending_note_blocks: Vec::new(),
             pending_note_block_custom: Vec::new(),
             pending_fluid_drops: Vec::new(),
+            pending_piston_drops: Vec::new(),
             pending_fluid_fizz: Vec::new(),
             pending_bells: Vec::new(),
             pending_block_sounds: Vec::new(),
@@ -1326,6 +1330,12 @@ impl World {
     /// convertir en items au sol par l'app (`spawn_drops_state`).
     pub fn take_fluid_drops(&mut self) -> Vec<((i32, i32, i32), u16)> {
         std::mem::take(&mut self.pending_fluid_drops)
+    }
+
+    /// Blocs détruits par un piston (`PistonBaseBlock.moveBlocks`) à convertir
+    /// en items au sol par l'app (`spawn_drops_state`).
+    pub fn take_piston_drops(&mut self) -> Vec<((i32, i32, i32), u16)> {
+        std::mem::take(&mut self.pending_piston_drops)
     }
 
     /// `levelEvent(1501)` de la lave (`LavaFluid.beforeDestroyingBlock`) :

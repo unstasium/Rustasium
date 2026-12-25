@@ -11599,6 +11599,57 @@ impl App {
                         }
                     }
                     world.set_block_world(bx, by, bz, crate::world::chunk::BLOCK_AIR);
+                    // `PistonHeadBlock.onRemove` : casser une tête de piston
+                    // casse aussi la base étendue qui la porte
+                    // (`isFittingBase`), avec son butin hors créatif.
+                    if crate::minecraft_data::block_name(id) == "piston_head" {
+                        if let Some(facing) = crate::world::block::property(broken_state, "facing") {
+                            let (dx, dy, dz) = match facing {
+                                "east" => (-1, 0, 0),
+                                "west" => (1, 0, 0),
+                                "up" => (0, -1, 0),
+                                "down" => (0, 1, 0),
+                                "south" => (0, 0, -1),
+                                _ => (0, 0, 1),
+                            };
+                            let (bx2, by2, bz2) = (bx + dx, by + dy, bz + dz);
+                            let base_state = world.get_state_world(bx2, by2, bz2);
+                            let base_id = crate::world::block::block_of_state(base_state);
+                            let base_name = crate::minecraft_data::block_name(base_id);
+                            let head_type =
+                                crate::world::block::property(broken_state, "type").unwrap_or("normal");
+                            let fitting = ((base_name == "piston" && head_type == "normal")
+                                || (base_name == "sticky_piston" && head_type == "sticky"))
+                                && crate::world::block::property(base_state, "extended")
+                                    == Some("true")
+                                && crate::world::block::property(base_state, "facing")
+                                    == Some(facing);
+                            if fitting {
+                                world.set_block_world(bx2, by2, bz2, crate::world::chunk::BLOCK_AIR);
+                                self.modified_blocks.insert(
+                                    (bx2, by2, bz2),
+                                    crate::world::block::default_state(
+                                        crate::world::chunk::BLOCK_AIR,
+                                    ),
+                                );
+                                for key in world.redstone_neighbor_changed((bx2, by2, bz2)) {
+                                    if let Some(mesher) = &self.mesher {
+                                        mesher.request_mesh(key);
+                                    }
+                                }
+                                if let Some(mesher) = &self.mesher {
+                                    mesher.request_mesh((bx2.div_euclid(16), bz2.div_euclid(16)));
+                                }
+                                if !self.game_mode.is_creative_like()
+                                    && self.game_rules.get("doTileDrops") != 0
+                                {
+                                    self.spawn_drops_state(
+                                        base_id, base_state, None, bx2, by2, bz2,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     // Bloc de commande : son état vit dans `World.command_blocks`
                     // (retiré avec le bloc, `CommandBlockEntity` détruit).
                     if crate::world::command_block::is_command_block_block(id) {

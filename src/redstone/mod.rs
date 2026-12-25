@@ -335,6 +335,26 @@ pub trait RedstoneWorld {
         0.0
     }
 
+    /// Hauteur minimale de construction (y local moteur, inclus) pour les
+    /// bornes de piston (`PistonBaseBlock.isPushable`). Défaut : aucune
+    /// limite (mondes de test).
+    fn min_build_y(&self) -> i32 {
+        i32::MIN / 2
+    }
+
+    /// Hauteur maximale de construction (y local moteur, inclus) pour les
+    /// bornes de piston. Défaut : aucune limite (mondes de test).
+    fn max_build_y(&self) -> i32 {
+        i32::MAX / 2
+    }
+
+    /// `PistonBaseBlock.moveBlocks` → `Block.dropResources` d'un bloc détruit
+    /// par un piston (`PistonBehavior.DESTROY`), avant sa mise en air.
+    /// Défaut : aucun effet.
+    fn piston_drop_block(&mut self, pos: Pos, state: u16) {
+        let _ = (pos, state);
+    }
+
     /// Vrai si un wagonnet occupe la case du rail à `pos` (AABB Vanilla :
     /// 0,2 bloc de marge horizontale, 0,2 sous le plafond). Utilisé par le rail
     /// détecteur. Défaut : aucun wagonnet.
@@ -774,6 +794,7 @@ fn neighbor_update(
         }
         Kind::Lamp => simple::lamp_neighbor_update(world, ticks, pending, pos, state),
         Kind::Piston | Kind::StickyPiston => piston::neighbor_update(world, ticks, pos, state),
+        Kind::PistonHead => piston::piston_head_neighbor_update(world, pending, pos, state),
         Kind::Dispenser | Kind::Dropper => {
             dispense::dispenser_neighbor_update(world, ticks, pending, pos, state)
         }

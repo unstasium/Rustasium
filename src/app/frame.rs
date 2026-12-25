@@ -1396,6 +1396,7 @@ impl App {
                 // Ticks unifiés (Vanilla) : planifiés → voisins → random ticks →
                 // fluides → redstone ; renvoie l'union des chunks à re-mailler.
                 let mut fluid_drops = Vec::new();
+                let mut piston_drops = Vec::new();
                 let mut fluid_fizz = Vec::new();
                 let mut scheduled_block_sounds: Vec<(
                     (i32, i32, i32),
@@ -1697,6 +1698,7 @@ impl App {
                     // Blocs détruits par un fluide (`WaterFluid.beforeDestroyingBlock`)
                     // et fizz de la lave (`levelEvent(1501)`) : traités hors verrou.
                     fluid_drops = world.take_fluid_drops();
+                    piston_drops = world.take_piston_drops();
                     fluid_fizz = world.take_fluid_fizz();
                 }
                 // Abeilles relâchées par un distributeur (ruche vidée par une
@@ -1773,6 +1775,12 @@ impl App {
                 // `WaterFluid.beforeDestroyingBlock` → `Block.dropResources` :
                 // items réels du bloc remplacé, comme une casse.
                 for (pos, state) in fluid_drops {
+                    let id = crate::world::block::block_of_state(state);
+                    self.spawn_drops_state(id, state, None, pos.0, pos.1, pos.2);
+                }
+                // `PistonBaseBlock.moveBlocks` → `Block.dropResources` des
+                // blocs `DESTROY` (plantes, torches…) : items réels au sol.
+                for (pos, state) in piston_drops {
                     let id = crate::world::block::block_of_state(state);
                     self.spawn_drops_state(id, state, None, pos.0, pos.1, pos.2);
                 }

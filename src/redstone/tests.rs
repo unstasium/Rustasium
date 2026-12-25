@@ -230,6 +230,11 @@ struct Grid {
     /// Entités exposées à `entity_contacts` (`None` = monde sans entités,
     /// comportement historique de l'API booléenne).
     entities: Option<Vec<EntityContact>>,
+    /// Blocs détruits par un piston (`piston_drop_block`).
+    piston_drops: Vec<(Pos, u16)>,
+    /// Bornes de construction (défaut : sans limite).
+    min_y: i32,
+    max_y: i32,
 }
 
 impl Default for Grid {
@@ -251,6 +256,9 @@ impl Default for Grid {
             sun_angle: 0.0,
             structure_updates: Vec::new(),
             entities: None,
+            piston_drops: Vec::new(),
+            min_y: i32::MIN / 2,
+            max_y: i32::MAX / 2,
         }
     }
 }
@@ -344,6 +352,18 @@ impl RedstoneWorld for Grid {
 
     fn all_trigger_contacts(&self) -> Vec<EntityContact> {
         self.entities.clone().unwrap_or_default()
+    }
+
+    fn min_build_y(&self) -> i32 {
+        self.min_y
+    }
+
+    fn max_build_y(&self) -> i32 {
+        self.max_y
+    }
+
+    fn piston_drop_block(&mut self, pos: Pos, state: u16) {
+        self.piston_drops.push((pos, state));
     }
 }
 
@@ -4020,4 +4040,105 @@ fn process_entity_triggers_declenche_plaques_et_fils() {
     assert_eq!(prop_of(&world, (10, 0, 0), "powered"), Some("false"));
     assert_eq!(prop_of(&world, (13, 0, 0), "powered"), Some("false"));
     assert_eq!(prop_of(&world, (2, 0, 0), "powered"), Some("false"));
+}
+
+// ── Piston : butin des blocs détruits, bornes de construction, tête orpheline ─
+
+/// `PistonBaseBlock.moveBlocks` appelle `dropResources` (enregistré par
+/// `piston_drop_block`) pour chaque bloc `DESTROY` ; `isPushable` refuse de
+/// pousser hors des bornes de construction (bas vers le bas / haut vers le
+/// haut) ; une tête dont la base a disparu est retirée (`canSurvive` faux).
+#[test]
+fn piston_butin_bornes_et_tete_orpheline() {
+    setup();
+    let torch_state = st("redstone_torch", &[("lit", "true")]);
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(&mut world, &mut ticks, (0, 0, 0), piston("piston", "east"));
+    place(&mut world, &mut ticks, (1, 0, 0), torch_state);
+    place(
+        &mut world,
+        &mut ticks,
+        (0, 0, -1),
+        st("redstone_block", &[]),
+    );
+    run(&mut world, &mut ticks, 4);
+    assert_eq!(
+        world.piston_drops,
+        vec![((1, 0, 0), torch_state)],
+        "le bloc DESTROY lâche son butin"
+    );
+
+    // Borne basse : pousser un bloc vers le bas à `minBuildHeight` échoue.
+    let mut world = Grid::default();
+    world.min_y = 0;
+    world.max_y = 5;
+    let mut ticks = RedstoneTicks::new();
+    place(&mut world, &mut ticks, (0, 1, 0), piston("piston", "down"));
+    place(&mut world, &mut ticks, (0, 0, 0), stone());
+    place(&mut world, &mut ticks, (0, 2, 0), st("redstone_block", &[]));
+    run(&mut world, &mut ticks, 4);
+    assert_eq!(
+        prop_of(&world, (0, 1, 0), "extended"),
+        Some("false"),
+        "poussée vers le bas sous la borne basse refusée"
+    );
+    assert_eq!(block_at(&world, (0, 0, 0)), id_of("stone").unwrap());
+
+    // Borne haute : pousser un bloc vers le haut depuis `maxBuildHeight - 1`
+    // échoue.
+    let mut world = Grid::default();
+    world.min_y = 0;
+    world.max_y = 5;
+    let mut ticks = RedstoneTicks::new();
+    place(&mut world, &mut ticks, (0, 4, 0), piston("piston", "up"));
+    place(&mut world, &mut ticks, (0, 5, 0), stone());
+    place(&mut world, &mut ticks, (0, 3, 0), st("redstone_block", &[]));
+    run(&mut world, &mut ticks, 4);
+    assert_eq!(
+        prop_of(&world, (0, 4, 0), "extended"),
+        Some("false"),
+        "poussée vers le haut au plafond refusée"
+    );
+    assert_eq!(block_at(&world, (0, 5, 0)), id_of("stone").unwrap());
+
+    // Tête orpheline : la base étendue disparaît, le voisinage nettoie la tête.
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    let extended = st(
+        "piston",
+        &[("extended", "true"), ("facing", "up")],
+    );
+    let head = st(
+        "piston_head",
+        &[("facing", "up"), ("short", "false"), ("type", "normal")],
+    );
+    place(&mut world, &mut ticks, (0, 0, 0), extended);
+    place(&mut world, &mut ticks, (0, 1, 0), head);
+    assert_eq!(kind_at(&world, (0, 1, 0)), Kind::PistonHead);
+    // Base remplacée par de l'air puis notification de voisinage.
+    world.states.insert((0, 0, 0), 0);
+    on_neighbor_changed(&mut world, &mut ticks, (0, 0, 0));
+    assert_eq!(
+        block_at(&world, (0, 1, 0)),
+        0,
+        "tête sans base retirée"
+    );
+    // Un `moving_piston` de même facing reste un support valide pendant le
+    // mouvement.
+    let base = st("piston", &[("extended", "true"), ("facing", "east")]);
+    let head = st(
+        "piston_head",
+        &[("facing", "east"), ("short", "false"), ("type", "normal")],
+    );
+    let moving = st("moving_piston", &[("facing", "east"), ("type", "normal")]);
+    world.states.insert((0, 0, 0), base);
+    world.states.insert((1, 0, 0), head);
+    world.states.insert((0, 0, 0), moving);
+    on_neighbor_changed(&mut world, &mut ticks, (1, 0, 0));
+    assert_eq!(
+        kind_at(&world, (1, 0, 0)),
+        Kind::PistonHead,
+        "tête supportée par moving_piston conservée"
+    );
 }

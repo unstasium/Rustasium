@@ -159,6 +159,18 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
         self.world.pending_bells.push(pos);
     }
 
+    fn min_build_y(&self) -> i32 {
+        0
+    }
+
+    fn max_build_y(&self) -> i32 {
+        self.world.dimension.height() - 1
+    }
+
+    fn piston_drop_block(&mut self, pos: Pos, state: u16) {
+        self.world.pending_piston_drops.push((pos, state));
+    }
+
     fn set_state(&mut self, pos: Pos, state: u16) -> bool {
         self.world.set_state_world(pos.0, pos.1, pos.2, state);
         self.mark(pos);
@@ -878,5 +890,26 @@ mod tests {
         // Remise à l'état par défaut pour les autres tests du thread.
         crate::world::block::environment::set_time_of_day(0.0);
         crate::world::block::environment::set_raining(false);
+    }
+
+    /// Piston : l'adaptateur expose les bornes de construction (`0..height-1`)
+    /// et `piston_drop_block` met le bloc `DESTROY` en file de butin du monde.
+    #[test]
+    fn piston_bornes_et_butin_dans_le_monde_reel() {
+        data();
+        let _guard = block_entity::test_lock();
+        let mut world = empty_world(6);
+        let torch_state =
+            crate::world::block::default_state(crate::minecraft_data::id_by_name("redstone_torch").unwrap());
+        let (pos, state) = {
+            let mut adapter = WorldRedstone::new(&mut world);
+            assert_eq!(adapter.min_build_y(), 0);
+            assert_eq!(adapter.max_build_y(), adapter.world.dimension.height() - 1);
+            adapter.piston_drop_block((2000, 65, 2000), torch_state);
+            ((2000, 65, 2000), torch_state)
+        };
+        let drops = world.take_piston_drops();
+        assert_eq!(drops, vec![(pos, state)]);
+        assert!(world.take_piston_drops().is_empty());
     }
 }

@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Piston : butin des blocs détruits, bornes de construction et têtes orphelines
+- **Butin des blocs `DESTROY`** (`redstone/piston.rs`, `redstone/mod.rs`,
+  `redstone/integration.rs`, `world/world.rs`, `app/frame.rs`) : nouveau hook
+  `RedstoneWorld::piston_drop_block` appelé par `move_structure` avant la mise
+  en air de chaque bloc détruit (`PistonBaseBlock.moveBlocks` →
+  `dropResources`) ; l'adaptateur l'empile dans
+  `World::pending_piston_drops` (`take_piston_drops`), drainé par l'app qui
+  crée les vrais items via `spawn_drops_state` (plantes, torches, redstone…).
+  Les blocs poussés dans le néant ne disparaissent plus sans butin.
+- **Bornes de construction** : `RedstoneWorld::min_build_y`/`max_build_y`
+  (0 et `height - 1` du monde réel) vérifiés dans `pushable`
+  (`PistonBaseBlock.isPushable`) y compris les refus aux extrémités (pousser
+  vers le bas depuis `minBuildHeight`, vers le haut depuis
+  `maxBuildHeight - 1`) ; `StructureResolver` transmet désormais la position
+  testée à `pushable` (départ, chaîne collante, front, branchements et
+  traction). La bordure du monde reste un écart documenté.
+- **Têtes orphelines** : nouvelle branche `Kind::PistonHead` dans
+  `neighbor_update` (`piston_head_neighbor_update`, `PistonHeadBlock.
+  canSurvive`/`updateShape`) : une tête dont la base étendue/`moving_piston`
+  a disparu est retirée. Casser la tête elle-même retire la base étendue
+  correspondante (`PistonHeadBlock.onRemove`, `app/gameplay.rs`) avec butin
+  hors créatif et notifications redstone/re-maillage.
+- **Tests** : `piston_butin_bornes_et_tete_orpheline`,
+  `piston_bornes_et_butin_dans_le_monde_reel` ; suite `redstone::` 98/98.
+- **Écarts restants** : bordure du monde non vérifiée dans le noyau ;
+  `moving_piston` toujours ni solide ni maillé ; bloc poussé dans un
+  `DESTROY`/conflit en vol non modélisé ; blocs à block entity détruits par
+  piston sans objet (aucun n'est `DESTROY`).
+
 ### Redstone : déclencheurs sensibles aux entités, wagonnets sur rails et détecteur de lumière
 - **Plaques de pression et fils de déclenchement** (`redstone/mod.rs`,
   `redstone/integration.rs`, `app/frame.rs`, `app/mobs.rs`) : nouveau

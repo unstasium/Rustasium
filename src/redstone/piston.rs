@@ -69,10 +69,17 @@
 //     déplacés (Vanilla ne renseigne `type` que sur la tête) : c'est le
 //     contrat du renderer, qui en déduit la tête rétractée collante
 //     (`app::frame`) ;
-//   - les blocs détruits (`PistonBehavior.DESTROY`) ne lâchent pas leur butin
-//     (`dropResources` non modélisé) ;
-//   - les bornes de monde (hauteur de construction, bordure) ne sont pas
-//     vérifiées : `RedstoneWorld` n'expose pas de limites ;
+//   - les blocs détruits (`PistonBehavior.DESTROY`) passent par
+//     `RedstoneWorld::piston_drop_block` (branché sur
+//     `World::pending_piston_drops` → `App` `spawn_drops_state`) ; les blocs à
+//     block entity détruits ne sont pas gérés (aucun n'est `DESTROY`) ;
+//   - la hauteur de construction est vérifiée (`min_build_y`/`max_build_y` :
+//     refus hors bornes et aux extrémités bas/haut) ; la **bordure du monde**
+//     n'est pas vérifiée (`RedstoneWorld` ne l'expose pas) ;
+//   - une tête de piston orpheline (base cassée/retirée) est nettoyée par
+//     `PistonHeadBlock.canSurvive` (`piston_head_neighbor_update`) ; casser la
+//     tête elle-même détruit la base étendue côté app
+//     (`PistonHeadBlock.onRemove`, butin hors créatif) ;
 //   - la tête rétractée se dissout en `moving_piston` pendant 2 ticks (Vanilla
 //     la retire immédiatement et anime la tête depuis la base) : contrat de
 //     rendu de `render::piston` ;
@@ -223,7 +230,7 @@ impl<'w, W: RedstoneWorld> StructureResolver<'w, W> {
         self.to_push.clear();
         self.to_destroy.clear();
         let state = self.world.get_state(self.start);
-        if !self.pushable(state, self.push_dir, false, self.piston_dir) {
+        if !self.pushable(self.start, state, self.push_dir, false, self.piston_dir) {
             if self.extending && registry::is_destroyable(self.world.block_id(state)) {
                 self.to_destroy.push(self.start);
                 return true;
@@ -253,7 +260,7 @@ impl<'w, W: RedstoneWorld> StructureResolver<'w, W> {
         if registry::is_air(self.world.block_id(state)) {
             return true;
         }
-        if !self.pushable(state, self.push_dir, false, dir) {
+        if !self.pushable(pos, state, self.push_dir, false, dir) {
             return true;
         }
         if pos == self.piston_pos {
@@ -278,7 +285,7 @@ impl<'w, W: RedstoneWorld> StructureResolver<'w, W> {
                     self.world.block_id(prev),
                     self.world.block_id(state),
                 )
-                || !self.pushable(state, self.push_dir, false, self.push_dir.opposite())
+                || !self.pushable(back, state, self.push_dir, false, self.push_dir.opposite())
                 || back == self.piston_pos
             {
                 break;
@@ -318,7 +325,9 @@ impl<'w, W: RedstoneWorld> StructureResolver<'w, W> {
             if registry::is_air(block) {
                 return true;
             }
-            if !self.pushable(state, self.push_dir, true, self.push_dir) || front == self.piston_pos {
+            if !self.pushable(front, state, self.push_dir, true, self.push_dir)
+                || front == self.piston_pos
+            {
                 return false;
             }
             if registry::is_destroyable(block) {
@@ -372,12 +381,13 @@ impl<'w, W: RedstoneWorld> StructureResolver<'w, W> {
     /// `PistonBaseBlock.isPushable` (voir [`pushable`]).
     fn pushable(
         &self,
+        pos: Pos,
         state: u16,
         push_dir: Dir,
         allow_destroyable: bool,
         dir: Dir,
     ) -> bool {
-        pushable(self.world, state, push_dir, allow_destroyable, dir)
+        pushable(self.world, pos, state, push_dir, allow_destroyable, dir)
     }
 }
 
@@ -430,11 +440,24 @@ fn can_stick_to_each_other(a: u16, b: u16) -> bool {
 /// n'est poussée que dans l'axe exact de `dir`).
 fn pushable(
     world: &impl RedstoneWorld,
+    pos: Pos,
     state: u16,
     push_dir: Dir,
     allow_destroyable: bool,
     dir: Dir,
 ) -> bool {
+    // `PistonBaseBlock.isPushable` : bornes de construction et refus aux
+    // extrémités (pousser vers le bas depuis `minBuildHeight`, vers le haut
+    // depuis `maxBuildHeight - 1`).
+    if pos.1 < world.min_build_y() || pos.1 > world.max_build_y() {
+        return false;
+    }
+    if push_dir == Dir::Down && pos.1 == world.min_build_y() {
+        return false;
+    }
+    if push_dir == Dir::Up && pos.1 == world.max_build_y() {
+        return false;
+    }
     let block = world.block_id(state);
     if registry::is_air(block) {
         return true;
@@ -578,7 +601,7 @@ fn retract(
 fn pull_conditions(world: &impl RedstoneWorld, beyond: Pos, facing: Dir) -> bool {
     let state = world.get_state(beyond);
     let block = world.block_id(state);
-    !registry::is_air(block) && pushable(world, state, facing.opposite(), false, facing)
+    !registry::is_air(block) && pushable(world, beyond, state, facing.opposite(), false, facing)
 }
 
 /// `PistonBaseBlock.moveBlocks` : déplace la structure calculée (`toPush`) et
@@ -601,9 +624,11 @@ fn move_structure(
         facing.opposite()
     };
     let air = default_state(0);
-    // Vanilla détruit les blocs `DESTROY` en ordre inverse (les ressources
-    // ne sont pas lâchées : voir l'en-tête).
+    // Vanilla détruit les blocs `DESTROY` en ordre inverse : `dropResources`
+    // (butin de la table de butin) puis mise en air.
     for destroyed in to_destroy.iter().rev() {
+        let destroyed_state = world.get_state(*destroyed);
+        world.piston_drop_block(*destroyed, destroyed_state);
         set_state_notify(world, pending, *destroyed, air);
     }
     // Instantané des états **avant** toute écriture : les destinations
@@ -668,6 +693,49 @@ fn move_structure(
                 );
             }
         }
+    }
+}
+
+/// `PistonHeadBlock.isFittingBase` / `canSurvive` : la tête est valide si la
+/// base derrière (ou un `moving_piston` en cours) est un piston du même type,
+/// étendu, orienté dans le même sens.
+fn piston_head_fits_base(world: &impl RedstoneWorld, pos: Pos, state: u16) -> bool {
+    let Some(facing) = prop_dir(state, "facing") else {
+        return false;
+    };
+    let back = offset(pos, facing.opposite());
+    let base = world.get_state(back);
+    let base_block = world.block_id(base);
+    match registry::kind(base_block) {
+        Kind::Piston | Kind::StickyPiston => {
+            let piston_type = super::props::prop(state, "type").unwrap_or("normal");
+            let expected = if piston_type == "sticky" {
+                "sticky_piston"
+            } else {
+                "piston"
+            };
+            registry::name_of(base_block) == expected
+                && prop_bool(base, "extended").unwrap_or(false)
+                && prop_dir(base, "facing") == Some(facing)
+        }
+        Kind::MovingPiston => prop_dir(base, "facing") == Some(facing),
+        _ => false,
+    }
+}
+
+/// `PistonHeadBlock.updateShape`/`neighborChanged` : une tête dont la base a
+/// disparu (cassée, rétractée, tournée) se retire (`canSurvive` faux → air).
+pub(crate) fn piston_head_neighbor_update(
+    world: &mut impl RedstoneWorld,
+    pending: &mut Pending,
+    pos: Pos,
+    state: u16,
+) {
+    if registry::kind(world.block_id(state)) != Kind::PistonHead {
+        return;
+    }
+    if !piston_head_fits_base(world, pos, state) {
+        set_state_notify(world, pending, pos, default_state(0));
     }
 }
 
