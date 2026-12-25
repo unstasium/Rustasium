@@ -20,28 +20,49 @@
 // Porté par [`part_pose_ext`] via `EntityAnimationState` (`swim_amount`,
 // `right_arm_pose`/`left_arm_pose`, `age_in_ticks` + état zombie).
 //
-// Écarts documentés : couche overlay (`DrownedOuterLayer`,
-// `drowned_outer_layer.png`, `createBodyLayer(new CubeDeformation(0.25F))`)
-// seconde passe de rendu non portée par le pipeline mono-texture
-// (`render/entity`).
+// Couche `DrownedOuterLayer` (`drowned_outer_layer.png`,
+// `createBodyLayer(new CubeDeformation(0.25F))`) : géométrie dédiée
+// `build_outer()` ajoutée par `render/entity::entity_layers_ext`.
 use super::{humanoid, zombie};
 use super::{apply_pose, AnimParams};
 use crate::render::entity::animation::{EntityAnimationState, HumanoidArmPose};
 use crate::render::entity::model::{ModelPart, PartPose};
 
-/// `DrownedModel.createBodyLayer(CubeDeformation.NONE)` (7 cubes).
-pub fn build() -> ModelPart {
-    // MCP: DrownedModel.createBodyLayer — HumanoidModel.createMesh + left_arm/left_leg
-    let mut root = humanoid::create_mesh(0.0, 0.0);
+/// `DrownedModel.createBodyLayer(CubeDeformation)` : `HumanoidModel.createMesh`
+/// avec la déformation demandée, puis bras/jambe gauches remplacés (sans
+/// miroir, UV 32,48 / 16,48) avec la **même** déformation.
+pub fn create_body_layer(deformation: f32) -> ModelPart {
+    let mut root = humanoid::create_mesh(deformation, 0.0);
     root.set_child(
         "left_arm",
-        ModelPart::new([5.0, 2.0, 0.0]).add_box([32, 48], [-1.0, -2.0, -2.0], [4.0, 12.0, 4.0]),
+        ModelPart::new([5.0, 2.0, 0.0]).add_box_inflated(
+            [32, 48],
+            [-1.0, -2.0, -2.0],
+            [4.0, 12.0, 4.0],
+            deformation,
+        ),
     );
     root.set_child(
         "left_leg",
-        ModelPart::new([1.9, 12.0, 0.0]).add_box([16, 48], [-2.0, 0.0, -2.0], [4.0, 12.0, 4.0]),
+        ModelPart::new([1.9, 12.0, 0.0]).add_box_inflated(
+            [16, 48],
+            [-2.0, 0.0, -2.0],
+            [4.0, 12.0, 4.0],
+            deformation,
+        ),
     );
     root
+}
+
+/// `DrownedModel.createBodyLayer(CubeDeformation.NONE)` (7 cubes).
+pub fn build() -> ModelPart {
+    create_body_layer(0.0)
+}
+
+/// `DrownedOuterLayer` (`LayerDefinitions.DROWNED_OUTER_LAYER`) :
+/// `DrownedModel.createBodyLayer(new CubeDeformation(0.25F))`.
+pub fn build_outer() -> ModelPart {
+    create_body_layer(0.25)
 }
 
 /// `LayerDefinition.create(mesh, 64, 64)`.
@@ -136,6 +157,28 @@ mod tests {
         assert!(d.get("right_arm").unwrap().cubes[0].max == [1.0, 10.0, 2.0]);
         assert_eq!(d.get("head").unwrap().cubes[0].tex_offs, [0, 0]);
         assert_eq!(tex_size(), [64, 64]);
+    }
+
+    /// `DrownedOuterLayer` : `createBodyLayer(0.25F)` gonfle les 7 cubes de
+    /// 0.25 (et le chapeau de `0.25 + 0.5`), sans miroir sur les membres
+    /// gauches.
+    #[test]
+    fn couche_exterieure_drowned_gonflee() {
+        let outer = build_outer();
+        assert_eq!(cubes(&outer), 7);
+        let head = &outer.get("head").unwrap().cubes[0];
+        assert!((head.inflate - 0.25).abs() < 1e-6);
+        let hat = &outer.get("hat").unwrap().cubes[0];
+        assert!((hat.inflate - 0.75).abs() < 1e-6);
+        let la = &outer.get("left_arm").unwrap().cubes[0];
+        assert!(!la.mirror);
+        assert!((la.inflate - 0.25).abs() < 1e-6);
+        assert_eq!(la.tex_offs, [32, 48]);
+        let ll = &outer.get("left_leg").unwrap().cubes[0];
+        assert!(!ll.mirror);
+        assert!((ll.inflate - 0.25).abs() < 1e-6);
+        assert_eq!(outer.get("left_arm").unwrap().origin, [5.0, 2.0, 0.0]);
+        assert_eq!(outer.get("left_leg").unwrap().origin, [1.9, 12.0, 0.0]);
     }
 
     /// Bornes d'animation : mêmes bras tendus que le zombie.

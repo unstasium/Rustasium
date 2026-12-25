@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Rendu : couche extérieure du noyé (`DrownedOuterLayer`)
+- **`DrownedModel.createBodyLayer(CubeDeformation)`** : `drowned.rs` expose
+  `create_body_layer(deformation)` (`HumanoidModel.createMesh` gonflé, puis
+  bras/jambe gauches remplacés par des boîtes gonflées **non miroitées**) ;
+  `build_outer()` construit la couche `0.25F` de `DrownedOuterLayer`.
+- **`render::entity::entity_layers_ext`** : pour `ModelKind::Drowned`, ajoute
+  après l'équipement la couche `drowned_outer_layer.png` avec sa propre
+  géométrie gonflée (même pose/animations que le modèle de base, 7 cubes).
+- **Écart documenté** : la couche utilise le rendu standard (pas de
+  `RenderType.entityCutoutNoCull` distinct) ; les tests d'équivalence de
+  géométrie historique excluent désormais `Drowned` comme `Enderman`, et un
+  test dédié couvre la couche.
+
 ### Commandes Vanilla 3e passe : chat, liste, triggers et recettes
 - **`/say`, `/me`, `/msg` (`/tell`, `/w`)** : `SayCommand`, `EmoteCommands` et
   `MsgCommand` avec `MessageArgument` (`GreedyString`, sélecteurs `@p`/`@s`/

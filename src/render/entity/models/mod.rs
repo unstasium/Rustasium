@@ -509,6 +509,14 @@ pub fn sheep_fur_template() -> &'static ModelPart {
     FUR.get_or_init(sheep::build_fur)
 }
 
+/// Modèle de la couche externe du noyé (`DrownedOuterLayer`,
+/// `LayerDefinitions.DROWNED_OUTER_LAYER` : `DrownedModel.createBodyLayer(new
+/// CubeDeformation(0.25F))`, texture `drowned_outer_layer.png` 64×64).
+pub fn drowned_outer_template() -> &'static ModelPart {
+    static OUTER: OnceLock<ModelPart> = OnceLock::new();
+    OUTER.get_or_init(drowned::build_outer)
+}
+
 /// Taille de texture de la couche de laine (`LayerDefinitions.SHEEP_FUR`).
 pub fn sheep_fur_tex_size() -> [u32; 2] {
     sheep::fur_tex_size()

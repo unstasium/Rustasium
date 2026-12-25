@@ -782,6 +782,25 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
         &visuals.equipment,
         &visuals.animation,
     ));
+    // `DrownedOuterLayer` (`DrownedRenderer.java:22-24`) : seconde passe avec
+    // le modèle gonflé `CubeDeformation(0.25F)` et
+    // `drowned_outer_layer.png`, après l'équipement comme dans
+    // `AbstractZombieRenderer` (`HumanoidArmorLayer` puis outer layer).
+    if data.model == ModelKind::Drowned {
+        let (outer_v, outer_i) = model::model_vertices_ext(
+            models::drowned_outer_template(),
+            tex_size,
+            transform,
+            &pose,
+        );
+        layers.push(EntityLayer {
+            texture_path: "minecraft/textures/entity/zombie/drowned_outer_layer.png".to_string(),
+            tint: variants::NO_TINT,
+            vertices: outer_v,
+            indices: outer_i,
+            item_atlas: false,
+        });
+    }
     // `PandaRenderer.setupRotations` : roulade / assise / dos / tremblement.
     if data.model == ModelKind::Panda {
         if let Some(m) = panda_render_transform(data, &visuals.animation) {
@@ -1404,7 +1423,10 @@ mod tests {
     #[test]
     fn chemin_etendu_par_defaut_identique() {
         for kind in ModelKind::ALL {
-            if defaut_vanilla_non_neutre(kind) || kind == ModelKind::Enderman {
+            if defaut_vanilla_non_neutre(kind)
+                || kind == ModelKind::Enderman
+                || kind == ModelKind::Drowned
+            {
                 continue;
             }
             let d = data(kind);
@@ -1422,7 +1444,7 @@ mod tests {
     #[test]
     fn chemin_etendu_groupe_par_defaut_identique() {
         for kind in ModelKind::ALL {
-            if defaut_vanilla_non_neutre(kind) {
+            if defaut_vanilla_non_neutre(kind) || kind == ModelKind::Drowned {
                 continue;
             }
             let d = data(kind);
@@ -1654,6 +1676,25 @@ mod tests {
                 assert_eq!(batches.len(), 2, "Enderman : deux plages");
                 assert_eq!(batches[0].index_count as usize, old_i.len());
                 assert_eq!(batches[1].index_count as usize, old_i.len());
+                assert_eq!(v.len(), old_v.len() * 2);
+                assert_eq!(i.len(), old_i.len() * 2);
+                continue;
+            }
+            if kind == ModelKind::Drowned {
+                let layers = entity_layers_ext(&d, &EntityVisualData::default());
+                assert_eq!(layers.len(), 2, "Drowned : base + outer layer");
+                assert_eq!(layers[0].texture_path, kind.texture_path());
+                assert_eq!(
+                    layers[1].texture_path,
+                    "minecraft/textures/entity/zombie/drowned_outer_layer.png"
+                );
+                assert_eq!(layers[0].vertices, old_v, "Drowned : base");
+                assert_eq!(layers[1].indices.len(), old_i.len(), "7 cubes gonflés");
+                assert_ne!(
+                    layers[1].vertices, old_v,
+                    "outer layer : géométrie CubeDeformation(0.25)"
+                );
+                assert_eq!(batches.len(), 2, "Drowned : deux plages");
                 assert_eq!(v.len(), old_v.len() * 2);
                 assert_eq!(i.len(), old_i.len() * 2);
                 continue;
