@@ -278,6 +278,7 @@ fn remove_non_curses(
         skull_owner_nbt: base_meta.skull_owner_nbt.clone(),
         note_block_sound: base_meta.note_block_sound.clone(),
         sherds: base_meta.sherds.clone(),
+        bucket_tag: base_meta.bucket_tag.clone(),
     };
     // `AnvilMenu.calculateIncreasedRepairCost` : base * 2 + 1, appliqué une
     // fois par malédiction (la base est relue après chaque écriture).

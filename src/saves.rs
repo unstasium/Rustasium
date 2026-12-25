@@ -2323,6 +2323,10 @@ pub struct SavedMob {
     /// `Tadpole.Age` (0..24000) ; 0 pour les autres espèces/anciens saves.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub tadpole_age: i32,
+    /// `Bucketable.fromBucket()` (NBT `FromBucket`) — poissons, axolotl,
+    /// têtard (toujours vrai).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_bucket: bool,
     pub age_ticks: i32,
     pub size: i32,
     pub rng: u32,
@@ -3536,6 +3540,7 @@ impl SavedMob {
             baby: mob.baby,
             baby_age: mob.baby_age,
             tadpole_age: mob.tadpole_age,
+            from_bucket: mob.from_bucket,
             age_ticks: mob.age_ticks,
             size: mob.size,
             rng: mob.rng,
@@ -3643,6 +3648,7 @@ impl SavedMob {
         mob.baby = self.baby;
         mob.baby_age = self.baby_age;
         mob.tadpole_age = self.tadpole_age.clamp(0, crate::entity::mob::TADPOLE_TICKS_TO_FROG);
+        mob.from_bucket = self.from_bucket || kind == MobKind::Tadpole;
         mob.age_ticks = self.age_ticks;
         mob.size = self.size.max(1);
         mob.rng = if self.rng == 0 { mob.rng } else { self.rng };
@@ -7617,4 +7623,29 @@ mod tests {
         assert_eq!(back.tadpole_age, 9_000);
     }
 
+
+    /// `FromBucket` persiste dans `SavedMob` (poissons/axolotl/têtard).
+    #[test]
+    fn mob_from_bucket_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 31u32;
+        let mut cod = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Cod,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        cod.from_bucket = true;
+        let saved = SavedMob::from_mob(&cod);
+        assert!(saved.from_bucket);
+        let back = saved.to_mob(&mut rng).expect("morue relue");
+        assert!(back.from_bucket);
+        let tadpole = SavedMob::from_mob(&crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Tadpole,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        ));
+        assert!(tadpole.from_bucket, "Tadpole.fromBucket() → toujours vrai");
+        let old: SavedMob = serde_json::from_str("{}").unwrap();
+        assert!(!old.from_bucket, "ancien save rétrocompatible");
+    }
 }

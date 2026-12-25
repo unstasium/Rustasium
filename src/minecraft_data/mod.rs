@@ -75,7 +75,7 @@ pub use item_meta::{
     component_json_text, component_plain_text, hex_to_tag, instant_effect_values,
     mob_effect_color, mob_effect_id, mob_effect_is_instant, mob_effect_name,
     potion_base_effects, potion_effects_color, potion_is_empty, tag_to_hex, ArmorTrim,
-    BannerPatternInstance, BlockEntityItem, ChargedProjectile, EnchantmentInstance,
+    BannerPatternInstance, BlockEntityItem, BucketTag, ChargedProjectile, EnchantmentInstance,
     FireworkExplosion, FireworkShape, Fireworks, ItemMeta, PotionEffectInstance, StewEffect,
     EMPTY_POTION_COLOR, NO_EFFECT_POTION_COLOR,
 };

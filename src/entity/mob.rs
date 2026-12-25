@@ -267,7 +267,7 @@ use mc_anvil::nbt::Tag;
 
 use crate::entity::effect::{ActiveEffect, ActiveEffects};
 use crate::inventory::ItemStack;
-use crate::minecraft_data::ItemMeta;
+use crate::minecraft_data::{BucketTag, ItemMeta};
 use crate::physics::collision::sweep_movement;
 use crate::physics::collision::{block_collision_boxes_for_state, block_collision_boxes_for_state_at};
 use crate::physics::{self, Aabb, PlayerPhysics, EPSILON};
@@ -4001,6 +4001,9 @@ pub struct Mob {
     /// `Tadpole.Age` (0..24000, NBT `Age` du têtard ; 24 000 ticks → grenouille).
     /// Champ propre au têtard : Vanilla n'en fait pas un `AgeableMob`.
     pub tadpole_age: i32,
+    /// `Bucketable.fromBucket()` / NBT `FromBucket` (AbstractFish, Axolotl ;
+    /// le têtard renvoie toujours vrai en Vanilla). Empêche le désépawn.
+    pub from_bucket: bool,
     /// Ticks de « love mode » restants (Vanilla `Animal.inLove`).
     pub in_love: i32,
     /// Ticks avant de pouvoir se reproduire (`Animal.setAge(6000)`).
@@ -4382,6 +4385,53 @@ pub fn inherit_horse_attributes(
 /// `BlockTags.ENDERMAN_HOLDABLE` (1.20.1) approché par le registre moteur :
 /// les blocs naturels que l'enderman peut porter. Les blocs absents du
 /// registre (boue, fleurs exotiques…) sont ignorés — écart documenté.
+/// Variante de poisson tropical depuis `BucketVariantTag` / NBT `Variant`
+/// (`Pattern.getPackedId() | base << 16 | motif << 24`).
+fn tropical_fish_from_packed(packed: i32) -> TropicalFishVariant {
+    use crate::render::entity::variants::{TropicalFishPattern, TropicalFishShape};
+    let packed = packed as u32;
+    let shape = if packed & 1 == 0 {
+        TropicalFishShape::Small
+    } else {
+        TropicalFishShape::Large
+    };
+    let pattern = TropicalFishPattern::ALL
+        .get(((packed >> 8) & 0x0f) as usize)
+        .copied()
+        .unwrap_or_default();
+    let base_color = SheepColor::ALL
+        .get(((packed >> 16) & 0xff) as usize)
+        .copied()
+        .unwrap_or_default();
+    let pattern_color = SheepColor::ALL
+        .get(((packed >> 24) & 0xff) as usize)
+        .copied()
+        .unwrap_or_default();
+    TropicalFishVariant {
+        shape,
+        pattern,
+        base_color,
+        pattern_color,
+    }
+}
+
+/// Réciproque de [`tropical_fish_from_packed`].
+fn tropical_fish_packed(v: &TropicalFishVariant) -> i32 {
+    use crate::render::entity::variants::TropicalFishShape;
+    let base = match v.shape {
+        TropicalFishShape::Small => 0,
+        TropicalFishShape::Large => 1,
+    };
+    let pattern = crate::render::entity::variants::TropicalFishPattern::ALL
+        .iter()
+        .position(|p| *p == v.pattern)
+        .unwrap_or(0) as i32;
+    let dye = |c: SheepColor| -> i32 {
+        SheepColor::ALL.iter().position(|s| *s == c).unwrap_or(0) as i32
+    };
+    base | (pattern << 8) | (dye(v.base_color) << 16) | (dye(v.pattern_color) << 24)
+}
+
 pub fn is_enderman_holdable(block: u16) -> bool {
     let name = crate::minecraft_data::block_name(block);
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
@@ -6393,6 +6443,7 @@ impl Mob {
             baby,
             baby_age: if baby { breeding::baby_grow_ticks(kind) } else { 0 },
             tadpole_age: 0,
+            from_bucket: kind == MobKind::Tadpole,
             in_love: 0,
             breed_cooldown: 0,
             love_cause: None,
@@ -15585,6 +15636,84 @@ impl Mob {
             show_particles: true,
             show_icon: true,
         });
+    }
+
+    /// `Bucketable.saveToBucketTag` + `AbstractFish`/`Axolotl`/`Tadpole`/
+    /// `TropicalFish` : construit les champs portés par la pile du seau.
+    pub fn bucket_tag(&self) -> BucketTag {
+        let mut tag = BucketTag {
+            health: Some(self.health),
+            ..BucketTag::default()
+        };
+        match self.kind {
+            MobKind::Axolotl => {
+                let variant = self.variants.axolotl.unwrap_or_default();
+                tag.variant = Some(
+                    AxolotlVariant::ALL
+                        .iter()
+                        .position(|v| *v == variant)
+                        .unwrap_or(0) as i32,
+                );
+                tag.age = Some(self.get_age());
+                tag.hunting_cooldown = self
+                    .axolotl
+                    .as_ref()
+                    .map(|st| st.hunting_cooldown as i64)
+                    .filter(|c| *c > 0);
+            }
+            MobKind::Tadpole => {
+                tag.age = Some(self.tadpole_age);
+            }
+            MobKind::TropicalFish => {
+                tag.bucket_variant_tag = Some(tropical_fish_packed(
+                    &self.variants.tropical_fish.unwrap_or_default(),
+                ));
+            }
+            _ => {}
+        }
+        tag
+    }
+
+    /// `Bucketable.loadDefaultDataFromBucketTag` + `MobBucketItem.spawn`
+    /// (`setFromBucket(true)`), appliqué au mob relâché depuis un seau.
+    pub fn apply_bucket_tag(&mut self, tag: &BucketTag) {
+        self.from_bucket = true;
+        if let Some(h) = tag.health {
+            self.health = if h > 0.0 {
+                h.min(self.max_health())
+            } else {
+                self.max_health()
+            };
+        }
+        if let Some(age) = tag.age {
+            match self.kind {
+                MobKind::Tadpole => {
+                    self.tadpole_age = age.clamp(0, TADPOLE_TICKS_TO_FROG);
+                }
+                MobKind::Axolotl => self.set_age(age),
+                _ => {}
+            }
+        }
+        if let Some(variant) = tag.variant {
+            if self.kind == MobKind::Axolotl {
+                self.variants.axolotl = Some(
+                    usize::try_from(variant)
+                        .ok()
+                        .and_then(|i| AxolotlVariant::ALL.get(i).copied())
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        if let Some(packed) = tag.bucket_variant_tag {
+            if self.kind == MobKind::TropicalFish {
+                self.variants.tropical_fish = Some(tropical_fish_from_packed(packed));
+            }
+        }
+        if let Some(cooldown) = tag.hunting_cooldown {
+            if let Some(st) = self.axolotl.as_mut() {
+                st.hunting_cooldown = cooldown.clamp(0, i32::MAX as i64) as i32;
+            }
+        }
     }
 
     // ── Enderman ────────────────────────────────────────────────────────────

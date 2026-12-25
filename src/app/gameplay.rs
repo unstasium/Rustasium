@@ -7558,6 +7558,13 @@ impl App {
         {
             return self.use_filled_bucket(held_name);
         }
+        // Seaux de mobs (`MobBucketItem.use` : poissons, axolotl, têtard) :
+        // vide l'eau puis relâche l'entité avec les tags du seau.
+        if stack.item
+            && crate::entity::breeding::mob_bucket_info(held_name).is_some()
+        {
+            return self.use_mob_bucket(held_name);
+        }
         // Canne à pêche : lance/remonte/ferre (`FishingRodItem.use`).
         if held_name == "fishing_rod" {
             self.use_fishing_rod();
@@ -8078,6 +8085,220 @@ impl App {
     /// l'eau, la lave ou la neige poudreuse sur la face visée. L'eau peut
     /// waterlogger un bloc `SimpleWaterloggedBlock` et s'évapore dans le
     /// Nether (`DimensionType.ultraWarm`).
+    /// `MobBucketItem.use` (1.20.1) : `BucketItem.emptyContents` place l'eau
+    /// (ou s'évapore dans le Nether en fumée) puis `checkExtraContent` recrée
+    /// l'entité avec `MobSpawnType.BUCKET` et `loadFromBucketTag` + `FromBucket`.
+    /// Le seau redevient vide hors créatif, `ENTITY_PLACE` est émis et le son
+    /// `item.bucket.empty_fish|empty_axolotl|empty_tadpole` est joué.
+    fn use_mob_bucket(&mut self, bucket_name: &str) -> bool {
+        use crate::audio::SoundCategory;
+        use crate::world::fluid::{fluid_of_state, fluid_source_state, FluidKind};
+        use crate::world::game_event::{emit, GameEvent, GameEventContext};
+        use crate::world::gen::dimension::Dimension;
+
+        let Some((kind, empty_sound)) =
+            crate::entity::breeding::mob_bucket_info(bucket_name)
+        else {
+            return false;
+        };
+        let held_meta = self.inventory.held_meta().cloned();
+        let bucket_tag = held_meta.as_ref().and_then(|m| m.bucket_tag.clone());
+        let Some(player) = self.player else {
+            return false;
+        };
+        let eye = player.eye_position();
+        let dir = player.camera.forward_vector();
+        let hit = {
+            let Ok(world) = self.world.lock() else {
+                return false;
+            };
+            crate::world::raycast::raycast(&world, eye, dir, 5.0)
+        };
+        let Some(hit) = hit else {
+            return false;
+        };
+        let (bx, by, bz) = hit.block_pos;
+        let (nx, ny, nz) = hit.face.normal();
+        let mut sound: Option<([f32; 3], bool)> = None; // (pos, evaporated)
+        let mut drops: Vec<(u16, u16, i32, i32, i32)> = Vec::new();
+        let mut remesh_at: Option<(i32, i32)> = None;
+        let mut spawn_pos = [0.0f32; 3];
+        let mut placed = false;
+        {
+            let Ok(mut world) = self.world.lock() else {
+                return false;
+            };
+            let sneaking = player.sneaking;
+            // `BlockPos blockpos2 = block instanceof LiquidBlockContainer &&
+            // content == WATER ? blockpos : blockpos1` : un bloc waterloggable
+            // cliqué reçoit l'eau s'il ne l'est pas, sinon le voisin.
+            let clicked = world.get_state_world(bx, by, bz);
+            let neighbor = (bx + nx, by + ny, bz + nz);
+            let waterlog_target = crate::world::block::waterlog::waterlogged(clicked)
+                == Some(false);
+            let target = if waterlog_target {
+                (bx, by, bz)
+            } else {
+                neighbor
+            };
+            if world.dimension == Dimension::Nether {
+                // `BucketItem.emptyContents` : branche `ultraWarm() && WATER` :
+                // fumée + `block.fire.extinguish`, puis `checkExtraContent`
+                // recrée quand même l'entité.
+                sound = Some((
+                    [
+                        target.0 as f32 + 0.5,
+                        target.1 as f32 + 0.5,
+                        target.2 as f32 + 0.5,
+                    ],
+                    true,
+                ));
+                placed = true;
+            } else if waterlog_target {
+                crate::world::block::waterlog::set_waterlogged(&mut world, target, true);
+                emit(
+                    &mut world,
+                    GameEvent::FluidPlace,
+                    [target.0 as f64 + 0.5, target.1 as f64 + 0.5, target.2 as f64 + 0.5],
+                    GameEventContext::new(sneaking, None),
+                );
+                sound = Some((
+                    [
+                        target.0 as f32 + 0.5,
+                        target.1 as f32 + 0.5,
+                        target.2 as f32 + 0.5,
+                    ],
+                    false,
+                ));
+                remesh_at = Some((target.0, target.2));
+                placed = true;
+            } else {
+                let target_state = world.get_state_world(target.0, target.1, target.2);
+                let target_block = crate::world::block::block_of_state(target_state);
+                let target_fluid = fluid_of_state(target_state);
+                if can_replace_at(target_block) {
+                    if !crate::world::block::is_air_state(target_state)
+                        && target_fluid.is_none()
+                    {
+                        drops.push((
+                            target_block,
+                            target_state,
+                            target.0,
+                            target.1,
+                            target.2,
+                        ));
+                    }
+                    world.set_state_world(
+                        target.0,
+                        target.1,
+                        target.2,
+                        fluid_source_state(FluidKind::Water),
+                    );
+                    emit(
+                        &mut world,
+                        GameEvent::FluidPlace,
+                        [target.0 as f64 + 0.5, target.1 as f64 + 0.5, target.2 as f64 + 0.5],
+                        GameEventContext::new(sneaking, None),
+                    );
+                    sound = Some((
+                        [
+                            target.0 as f32 + 0.5,
+                            target.1 as f32 + 0.5,
+                            target.2 as f32 + 0.5,
+                        ],
+                        false,
+                    ));
+                    remesh_at = Some((target.0, target.2));
+                    placed = true;
+                }
+            }
+            if placed {
+                spawn_pos = [
+                    target.0 as f32 + 0.5,
+                    target.1 as f32,
+                    target.2 as f32 + 0.5,
+                ];
+                // `checkExtraContent` → `gameEvent(ENTITY_PLACE)`.
+                emit(
+                    &mut world,
+                    GameEvent::EntityPlace,
+                    [
+                        target.0 as f64 + 0.5,
+                        target.1 as f64 + 0.5,
+                        target.2 as f64 + 0.5,
+                    ],
+                    GameEventContext::new(sneaking, None),
+                );
+            }
+        }
+        if !placed {
+            return false;
+        }
+        for (block_id, state, x, y, z) in drops {
+            self.spawn_drops_state(block_id, state, None, x, y, z);
+        }
+        let mut rng = self.rng;
+        let mut mob = crate::entity::mob::Mob::new(
+            kind,
+            cgmath::Vector3::new(spawn_pos[0], spawn_pos[1], spawn_pos[2]),
+            &mut rng,
+        );
+        self.rng = rng;
+        // `MobBucketItem.spawn` : `loadFromBucketTag` puis `setFromBucket(true)`.
+        mob.from_bucket = true;
+        if let Some(tag) = &bucket_tag {
+            mob.apply_bucket_tag(tag);
+        }
+        self.mobs.push(mob);
+        if let Some((pos, evaporated)) = sound {
+            if let Some(a) = &mut self.audio {
+                if evaporated {
+                    let mut rng = self.rng;
+                    let pitch = 2.6
+                        + (crate::entity::rand01(&mut rng)
+                            - crate::entity::rand01(&mut rng))
+                            * 0.8;
+                    self.rng = rng;
+                    a.play_named(
+                        "block.fire.extinguish",
+                        SoundCategory::Blocks,
+                        pos,
+                        0.5,
+                        pitch,
+                    );
+                    if let Some(renderer) = &mut self.renderer {
+                        for _ in 0..8 {
+                            let vx = crate::entity::rand01(&mut self.rng);
+                            let vy = crate::entity::rand01(&mut self.rng);
+                            let vz = crate::entity::rand01(&mut self.rng);
+                            renderer.particles_mut().spawn_with_velocity(
+                                crate::render::particles::ParticleKind::LargeSmoke,
+                                cgmath::Vector3::new(
+                                    spawn_pos[0] - 0.5 + vx,
+                                    spawn_pos[1] + vy,
+                                    spawn_pos[2] - 0.5 + vz,
+                                ),
+                                cgmath::Vector3::new(0.0, 0.0, 0.0),
+                            );
+                        }
+                    }
+                } else {
+                    // `MobBucketItem.playEmptySound` : son dédié, source NEUTRAL.
+                    a.play_named(empty_sound, SoundCategory::Neutral, pos, 1.0, 1.0);
+                }
+            }
+        }
+        let held = self.inventory.selected_stack();
+        self.award_stat_item_used(held);
+        if !self.game_mode.is_creative_like() {
+            self.replace_held_with_item("bucket");
+        }
+        if let Some((x, z)) = remesh_at {
+            self.request_remesh(x, z);
+        }
+        true
+    }
+
     fn use_filled_bucket(&mut self, bucket_name: &str) -> bool {
         use crate::audio::SoundEvent;
         use crate::world::block::default_state;
@@ -8353,16 +8574,27 @@ impl App {
     /// plein). Hors créatif : la pile perd un exemplaire ; si la main devient
     /// vide, `filled` la remplace, sinon il part dans l'inventaire ou au sol.
     pub(crate) fn apply_filled_result(&mut self, item_name: &str) {
+        self.apply_filled_result_with_meta(item_name, None);
+    }
+
+    /// Variante portant les métadonnées de la pile produite (seaux de mobs :
+    /// `BucketTag`). `FILLED_BUCKET` est déclenché avec l'instantané complet.
+    pub(crate) fn apply_filled_result_with_meta(
+        &mut self,
+        item_name: &str,
+        provided_meta: Option<crate::minecraft_data::ItemMeta>,
+    ) {
+        let Some((stack, default_meta)) = Self::named_result_stack(item_name) else {
+            return;
+        };
+        let meta = provided_meta.or(default_meta);
         // `BucketItem.turnBottleIntoItem` / `Bucketable.bucketMobPickup` :
         // `FILLED_BUCKET.trigger(player, filledStack)` (seaux uniquement).
         if item_name.ends_with("_bucket") {
-            if let Some(snapshot) = Self::advancement_item_snapshot_named(item_name) {
+            if let Some(snapshot) = Self::advancement_item_snapshot(stack, meta.as_ref()) {
                 self.advancement_filled_bucket(snapshot);
             }
         }
-        let Some((stack, meta)) = Self::named_result_stack(item_name) else {
-            return;
-        };
         if self.game_mode.is_creative_like() {
             let already = self
                 .inventory
@@ -28468,5 +28700,90 @@ mod tests {
         app.game_rules.set("showDeathMessages", 0);
         app.announce_player_death();
         assert_eq!(death_lines(&app), 0);
+    }
+
+    /// `MobBucketItem.use` + `Bucketable.bucketMobPickup` : relâcher un
+    /// `cod_bucket` pose l'eau et recrée la morue (`FromBucket` + `Health`),
+    /// puis la reprendre au seau d'eau restitue les métadonnées.
+    #[test]
+    fn seau_de_mob_relache_puis_recapture() {
+        data();
+        use crate::world::fluid::{fluid_of_state, state_is_source, FluidKind};
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 200.0, 0.5)));
+        let by = app.player.as_ref().unwrap().eye_position().y.floor() as i32;
+        let world_arc = app.world.clone();
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(2, by, 0, BLOCK_STONE);
+            w.set_block_world(1, by, 0, crate::world::chunk::BLOCK_AIR);
+        }
+        hold_clean(&mut app, "cod_bucket", 1);
+        let slot = app.inventory.selected_slot();
+        app.inventory.set_meta(
+            slot,
+            Some(crate::minecraft_data::ItemMeta {
+                bucket_tag: Some(crate::minecraft_data::BucketTag {
+                    health: Some(2.5),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        assert!(app.try_use_item(), "le seau de morue est vidé");
+        assert_eq!(held_item_name(&app), Some("bucket"));
+        {
+            let w = world_arc.lock().unwrap();
+            let s = w.get_state_world(1, by, 0);
+            assert_eq!(fluid_of_state(s), Some(FluidKind::Water));
+            assert!(state_is_source(s), "source d'eau posée");
+        }
+        assert_eq!(app.mobs.len(), 1);
+        let cod = &app.mobs[0];
+        assert_eq!(cod.kind, crate::entity::registry::MobKind::Cod);
+        assert!(cod.from_bucket);
+        assert_eq!(cod.health, 2.5);
+        assert!((cod.position.x - 1.5).abs() < 1e-4);
+        assert!((cod.position.z - 0.5).abs() < 1e-4);
+
+        // Recapture au seau d'eau : seau de morue avec Health 2.5, entité retirée.
+        hold_clean(&mut app, "water_bucket", 1);
+        assert!(app.try_interact_nearest_mob(), "capture au seau d'eau");
+        assert_eq!(held_item_name(&app), Some("cod_bucket"));
+        let tag = app
+            .inventory
+            .held_meta()
+            .and_then(|m| m.bucket_tag.clone())
+            .expect("BucketTag sur le seau");
+        assert_eq!(tag.health, Some(2.5));
+        assert!(app.mobs[0].discarded);
+        assert!(
+            app.advancement_done("husbandry/tactical_fishing"),
+            "filled_bucket déclenché par la capture"
+        );
+
+        // Dans le Nether, l'eau s'évapore mais la morue est bien relâchée.
+        let mut nether = App::new();
+        nether.audio = None;
+        nether.player = Some(PlayerPhysics::new(Point3::new(0.5, 200.0, 0.5)));
+        let by2 = nether.player.as_ref().unwrap().eye_position().y.floor() as i32;
+        let arc2 = nether.world.clone();
+        {
+            let mut w = arc2.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.dimension = crate::world::gen::dimension::Dimension::Nether;
+            w.set_block_world(2, by2, 0, BLOCK_STONE);
+            w.set_block_world(1, by2, 0, crate::world::chunk::BLOCK_AIR);
+        }
+        hold_clean(&mut nether, "salmon_bucket", 1);
+        assert!(nether.try_use_item());
+        assert_eq!(held_item_name(&nether), Some("bucket"));
+        assert_eq!(nether.mobs.len(), 1);
+        assert_eq!(nether.mobs[0].kind, crate::entity::registry::MobKind::Salmon);
+        assert!(nether.mobs[0].from_bucket);
+        let w = arc2.lock().unwrap();
+        assert!(crate::world::block::is_air_state(w.get_state_world(1, by2, 0)));
     }
 }

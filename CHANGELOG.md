@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Seaux de mobs : capture et relâchement (poissons, axolotl, têtards)
+- **Capture joueur** (`Bucketable.bucketMobPickup`, `AbstractFish`/`Axolotl`/
+  `Tadpole`) : un **seau d'eau** cliqué sur une morue, un saumon, un poisson
+  tropical, un poisson-globe, un axolotl ou un têtard vivant produit le seau
+  de mob correspondant (`cod_bucket`, `salmon_bucket`,
+  `tropical_fish_bucket`, `pufferfish_bucket`, `axolotl_bucket`,
+  `tadpole_bucket`), joue `item.bucket.fill_fish`/`fill_axolotl`/
+  `fill_tadpole`, retire l'entité et déclenche `filled_bucket` (avancement
+  `husbandry/tactical_fishing`, `axolotl_in_a_bucket`).
+- **Relâchement** (`MobBucketItem.use`) : vide le seau dans la portée de
+  5 blocs en posant une source d'eau (waterlogging d'un bloc compatible,
+  évaporation en fumée + `block.fire.extinguish` dans le Nether mais entité
+  bien relâchée), émet `ENTITY_PLACE` et le son
+  `item.bucket.empty_fish`/`empty_axolotl`/`empty_tadpole`, recrée l'entité à
+  `(x+0.5, y, z+0.5)` avec `loadFromBucketTag` + `FromBucket=true`, puis rend
+  un seau vide hors créatif.
+- **Métadonnées de seau** (`BucketTag` dans `ItemMeta`, NBT racine
+  `Health`/`Age`/`Variant`/`BucketVariantTag`/`HuntingCooldown`) : PV,
+  variante et âge de l'axolotl, cooldown de chasse (`HAS_HUNTING_COOLDOWN`),
+  âge du têtard et variante empaquetée du poisson tropical sont conservés
+  entre relâchement, recapture, `ItemMeta`/NBT et sauvegardes.
+- **`FromBucket`** : nouveau champ `Mob::from_bucket` (têtard toujours vrai),
+  persisté en sauvegarde native (`SavedMob.from_bucket`), lu/écrit en NBT Java
+  (`AbstractFish`/`Axolotl`/`Tadpole`, avec `HuntingCooldown` de l'axolotl) et
+  respecté par le désépawn (`requiresCustomPersistence`/`removeWhenFarAway`).
+- **Écarts restants documentés** : `saveDefaultDataToBucketTag` ne conserve
+  pas `CustomName`/`NoAI`/`Silent`/`NoGravity`/`Glowing`/`Invulnerable` (absents
+  du modèle `Mob`/`ItemMeta`, préservés bruts dans `SavedItemMeta.nbt` pour les
+  piles importées) ; le tooltip détaillé du poisson tropical
+  (`MobBucketItem.appendHoverText`) n'est pas rendu.
+
 ### Distributeur : équipement d'armure sur les mobs (`ArmorItem.dispenseArmor`)
 - **`App::resolve_dispenser_armor`** résout désormais les demandes sur les
   **mobs** dans le bloc devant après les armor stands : premier mob dont

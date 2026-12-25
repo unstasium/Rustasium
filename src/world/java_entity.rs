@@ -2387,6 +2387,31 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
     if mob.kind == MobKind::ZombieVillager {
         apply_zombie_villager_nbt(raw, mob);
     }
+    // `Bucketable` (`AbstractFish`, `Axolotl` ; le têtard renvoie toujours
+    // vrai) : `FromBucket`.
+    if matches!(
+        mob.kind,
+        MobKind::Cod
+            | MobKind::Salmon
+            | MobKind::TropicalFish
+            | MobKind::Pufferfish
+            | MobKind::Axolotl
+            | MobKind::Tadpole
+    ) {
+        if let Some(from_bucket) = raw.get("FromBucket").and_then(nbt_bool) {
+            mob.from_bucket = from_bucket;
+        }
+        if mob.kind == MobKind::Tadpole {
+            mob.from_bucket = true;
+        }
+        if mob.kind == MobKind::Axolotl {
+            if let Some(cd) = raw.get("HuntingCooldown").and_then(nbt_int) {
+                if let Some(st) = mob.axolotl.as_mut() {
+                    st.hunting_cooldown = cd.max(0);
+                }
+            }
+        }
+    }
 }
 
 /// Écrit les clés de variante connues dans `nbt`. Avec `fill_defaults`, les
@@ -2489,6 +2514,16 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
                     .position(|a| Some(*a) == v.axolotl)
                     .unwrap_or(0) as i32;
                 nbt.set("Variant", Tag::Int(id));
+            }
+            if let Some(cd) = mob
+                .axolotl
+                .as_ref()
+                .map(|st| st.hunting_cooldown)
+                .filter(|cd| *cd > 0)
+            {
+                nbt.set("HuntingCooldown", Tag::Long(cd as i64));
+            } else if fill_defaults {
+                nbt.remove("HuntingCooldown");
             }
         }
         MobKind::TropicalFish => {
@@ -2614,6 +2649,20 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
             }
         }
         _ => {}
+    }
+    // `AbstractFish`/`Axolotl` écrivent toujours `FromBucket` dans
+    // `addAdditionalSaveData` (le têtard hérite d'`AbstractFish`).
+    if matches!(
+        mob.kind,
+        MobKind::Cod
+            | MobKind::Salmon
+            | MobKind::TropicalFish
+            | MobKind::Pufferfish
+            | MobKind::Axolotl
+            | MobKind::Tadpole
+    ) {
+        let from_bucket = mob.from_bucket || mob.kind == MobKind::Tadpole;
+        nbt.set("FromBucket", Tag::Byte(from_bucket as i8));
     }
 }
 
@@ -7608,4 +7657,39 @@ mod tests {
         assert_eq!(out.get("Age").and_then(Tag::as_i32), Some(12345));
     }
 
+
+    /// `FromBucket` (AbstractFish/Axolotl/Tadpole) et `HuntingCooldown` de
+    /// l'axolotl sont relus et réécrits en NBT Java.
+    #[test]
+    fn from_bucket_et_hunting_cooldown_java_roundtrip() {
+        data();
+        let mut fish = mob_of(MobKind::TropicalFish);
+        apply_variant_nbt(&compound(&[("FromBucket", Tag::Byte(1))]), &mut fish);
+        assert!(fish.from_bucket);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &fish);
+        assert_eq!(out.get("FromBucket").and_then(nbt_bool), Some(true));
+        let mut fresh = mob_of(MobKind::Cod);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &fresh);
+        assert_eq!(out.get("FromBucket").and_then(nbt_bool), Some(false));
+        fresh.from_bucket = true;
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &fresh);
+        assert_eq!(out.get("FromBucket").and_then(nbt_bool), Some(true));
+
+        let mut axo = mob_of(MobKind::Axolotl);
+        apply_variant_nbt(
+            &compound(&[
+                ("FromBucket", Tag::Byte(1)),
+                ("HuntingCooldown", Tag::Long(321)),
+            ]),
+            &mut axo,
+        );
+        assert!(axo.from_bucket);
+        assert_eq!(axo.axolotl.as_ref().unwrap().hunting_cooldown, 321);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &axo);
+        assert_eq!(out.get("FromBucket").and_then(nbt_bool), Some(true));
+        assert_eq!(out.get("HuntingCooldown").and_then(Tag::as_i64), Some(321));
+
+        let tadpole = mob_of(MobKind::Tadpole);
+        assert!(tadpole.from_bucket, "têtard : fromBucket toujours vrai");
+    }
 }

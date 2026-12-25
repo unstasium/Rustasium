@@ -1367,7 +1367,12 @@ pub fn despawn_far(mobs: &mut Vec<Mob>, player: Vector3<f32>, rng: &mut u32) -> 
         // l'IA : leur suppression serait persistée à la sauvegarde. Les
         // villageois (`MobCategory.Misc`, Vanilla `removeWhenFarAway` false)
         // sont eux aussi persistants, même sans UUID Java.
-        if m.java_uuid.is_some() || m.villager.is_some() || m.persistence_required {
+        if m.java_uuid.is_some()
+            || m.villager.is_some()
+            || m.persistence_required
+            || m.from_bucket
+            || m.kind == crate::entity::registry::MobKind::Tadpole
+        {
             return true;
         }
         let d2 = (m.position - player).magnitude2();

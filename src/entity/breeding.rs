@@ -143,6 +143,10 @@
 //     `PandaSitGoal`/`PandaLieOnBackGoal`/`PandaSneezeGoal`/`PandaRollGoal`,
 //     interaction bambou/gâteau et ramassage (particules `ITEM`/`SNEEZE`
 //     encore non émises, gel du `PandaPanicGoal` non modélisé côté mobs) ;
+//   · seaux de mobs (`Bucketable.bucketMobPickup`) : capture, relâchement et
+//     `BucketTag` portés ; `saveDefaultDataToBucketTag` ne conserve pas
+//     `CustomName`/`NoAI`/`Silent`/`NoGravity`/`Glowing`/`Invulnerable`
+//     (absents du modèle `Mob`/`ItemMeta`) ;
 //   · les bébés nourris (`AgeableMob.ageUp`) suivent exactement la bytecode
 //     1.20.1 : `forcedAge` accumule le delta et, si l'âge atteint 0 pendant un
 //     `ageUp`, `setAge(forcedAge)` s'applique (comportement Vanilla conservé) ;
@@ -675,6 +679,15 @@ pub struct MobSoundCue {
     pub pitch: f32,
 }
 
+/// Seau de mob produit par `Bucketable.bucketMobPickup` : nom d'item du seau
+/// plein et métadonnées (`BucketTag` porté par `ItemMeta`). L'app applique
+/// `ItemUtils.createFilledResult` (remplacement/ajout créatif) et le reste.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BucketPickup {
+    pub item_name: &'static str,
+    pub meta: Option<crate::minecraft_data::ItemMeta>,
+}
+
 /// Effets d'une interaction clic droit sur un mob. Permet aux tests purs de
 /// vérifier consommation, amour, apprivoisement, croissance et sons sans
 /// passer par `App`.
@@ -696,6 +709,9 @@ pub struct MobInteraction {
     pub toggled_sit: bool,
     /// Cookie du perroquet : Poison + dégâts.
     pub poisoned: bool,
+    /// Capture au seau d'eau (`Bucketable.bucketMobPickup`) : le joueur reçoit
+    /// le seau de mob correspondant et l'entité est retirée.
+    pub bucket_pickup: Option<BucketPickup>,
 }
 
 impl MobInteraction {
@@ -710,6 +726,7 @@ impl MobInteraction {
             healed: 0.0,
             toggled_sit: false,
             poisoned: false,
+            bucket_pickup: None,
         }
     }
 
@@ -725,6 +742,7 @@ impl MobInteraction {
             || self.healed > 0.0
             || self.toggled_sit
             || self.poisoned
+            || self.bucket_pickup.is_some()
     }
 }
 
@@ -1410,9 +1428,8 @@ fn interact_panda(
 
 /// `Tadpole.mobInteract` (Tadpole.java:113-123) : `slime_ball` (`isFood` =
 /// `Frog.TEMPTATION_ITEM`) nourrit et accélère la croissance de 10 % du temps
-/// restant ; sans item de nourriture, `Bucketable.bucketMobPickup` n'est pas
-/// porté ici (écart documenté : le seau de têtard n'est pas géré par
-/// l'interaction joueur).
+/// restant ; la capture au seau (`Bucketable.bucketMobPickup`) est traitée
+/// avant la branche d'espèce.
 fn interact_tadpole(
     mob: &mut Mob,
     stack: &mut ItemStack,
@@ -1476,6 +1493,35 @@ fn interact_sheep_dye(
 /// Interaction clic droit avec un item tenu (`mobInteract` + `Item.
 /// interactLivingEntity` portés). `sneaking` correspond à
 /// `Player.isSecondaryUseActive` (inventaire de cheval).
+/// Espèce capturable au seau d'eau (`Bucketable`) → `(item du seau, son de
+/// remplissage)` d'après `Items.java` (`Items.COD_BUCKET`…) et
+/// `getPickupSound()` (AbstractFish/Axolotl/Tadpole).
+pub fn bucket_info_for_kind(kind: MobKind) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        MobKind::Cod => ("cod_bucket", "item.bucket.fill_fish"),
+        MobKind::Salmon => ("salmon_bucket", "item.bucket.fill_fish"),
+        MobKind::TropicalFish => ("tropical_fish_bucket", "item.bucket.fill_fish"),
+        MobKind::Pufferfish => ("pufferfish_bucket", "item.bucket.fill_fish"),
+        MobKind::Axolotl => ("axolotl_bucket", "item.bucket.fill_axolotl"),
+        MobKind::Tadpole => ("tadpole_bucket", "item.bucket.fill_tadpole"),
+        _ => return None,
+    })
+}
+
+/// `MobBucketItem` : seau plein → `(espèce, son de vidage)` (`empty_fish` /
+/// `empty_axolotl` / `empty_tadpole`).
+pub fn mob_bucket_info(item_name: &str) -> Option<(MobKind, &'static str)> {
+    Some(match item_name {
+        "cod_bucket" => (MobKind::Cod, "item.bucket.empty_fish"),
+        "salmon_bucket" => (MobKind::Salmon, "item.bucket.empty_fish"),
+        "tropical_fish_bucket" => (MobKind::TropicalFish, "item.bucket.empty_fish"),
+        "pufferfish_bucket" => (MobKind::Pufferfish, "item.bucket.empty_fish"),
+        "axolotl_bucket" => (MobKind::Axolotl, "item.bucket.empty_axolotl"),
+        "tadpole_bucket" => (MobKind::Tadpole, "item.bucket.empty_tadpole"),
+        _ => return None,
+    })
+}
+
 pub fn interact_with_item_ctx(
     mob: &mut Mob,
     stack: &mut ItemStack,
@@ -1496,6 +1542,31 @@ pub fn interact_with_item_ctx(
         meta: None,
     });
     let name = stack_registry_name(stack);
+    // `Bucketable.bucketMobPickup` (AbstractFish/Axolotl/Tadpole) : seau d'eau
+    // sur une entité vivante → seau de mob + retrait de l'entité.
+    if name == Some("water_bucket") && !mob.is_dead() {
+        if let Some((bucket_item, sound_name)) = bucket_info_for_kind(mob.kind) {
+            let meta = crate::minecraft_data::ItemMeta {
+                bucket_tag: Some(mob.bucket_tag()),
+                ..crate::minecraft_data::ItemMeta::default()
+            };
+            out.result = InteractResult::Success;
+            out.sound = Some(MobSoundCue {
+                name: sound_name,
+                volume: 1.0,
+                pitch: 1.0,
+            });
+            out.bucket_pickup = Some(BucketPickup {
+                item_name: bucket_item,
+                meta: Some(meta),
+            });
+            mob.discarded = true;
+            if let Some(item) = held_snapshot {
+                emit_player_interacted(mob, item);
+            }
+            return out;
+        }
+    }
     match mob.kind {
         MobKind::Wolf => interact_wolf(mob, stack, name, player_uuid, creative, &mut out),
         MobKind::Cat => interact_cat(mob, stack, name, player_uuid, creative, &mut out),
@@ -3558,4 +3629,116 @@ mod tests {
         assert_eq!(l.horse_storage.len(), 3);
     }
 
+
+    /// `Bucketable.bucketMobPickup` : seau d'eau sur poisson/axolotl/têtard →
+    /// seau de mob (métadonnées `BucketTag`), entité retirée ; un seau plein ou
+    /// une espèce non Bucketable reste PASS.
+    #[test]
+    fn capture_au_seau_des_mobs_bucketables() {
+        data();
+        let mut rng = 7u32;
+        let mut cod = Mob::new(MobKind::Cod, Vector3::new(1.5, 64.0, 1.5), &mut rng);
+        cod.health = 2.5;
+        let mut water = stack_item("water_bucket");
+        let out = interact_with_item(&mut cod, &mut water, [1, 2, 3, 4], false);
+        assert_eq!(out.result, InteractResult::Success);
+        assert!(out.consumed == false, "createFilledResult remplace la main");
+        assert!(cod.discarded, "bucketMobPickup → discard()");
+        let pickup = out.bucket_pickup.expect("seau de morue");
+        assert_eq!(pickup.item_name, "cod_bucket");
+        let tag = pickup.meta.unwrap().bucket_tag.unwrap();
+        assert_eq!(tag.health, Some(2.5));
+        assert_eq!(out.sound.unwrap().name, "item.bucket.fill_fish");
+
+        // Poisson tropical : `BucketVariantTag` empaqueté conservé.
+        let mut fish = Mob::new(MobKind::TropicalFish, Vector3::new(1.5, 64.0, 1.5), &mut rng);
+        fish.variants.tropical_fish = Some(
+            crate::render::entity::variants::TropicalFishVariant {
+                shape: crate::render::entity::variants::TropicalFishShape::Large,
+                pattern: crate::render::entity::variants::TropicalFishPattern::Dasher,
+                base_color: crate::render::entity::variants::SheepColor::Purple,
+                pattern_color: crate::render::entity::variants::SheepColor::Yellow,
+            },
+        );
+        let mut water = stack_item("water_bucket");
+        let out = interact_with_item(&mut fish, &mut water, [1, 2, 3, 4], false);
+        let pickup = out.bucket_pickup.expect("seau tropical");
+        assert_eq!(pickup.item_name, "tropical_fish_bucket");
+        let packed = pickup
+            .meta
+            .unwrap()
+            .bucket_tag
+            .unwrap()
+            .bucket_variant_tag
+            .unwrap();
+        assert_eq!(packed as u32 & 1, 1, "forme large (bit 0)");
+        assert_eq!((packed >> 8) & 0x0f, 3, "BLOCKFISH (index 3)");
+        assert_eq!((packed >> 16) & 0xff, 10, "pourpre");
+        assert_eq!((packed >> 24) & 0xff, 4, "jaune");
+
+        // Axolotl : variante, âge signé et cooldown de chasse.
+        let mut axo = Mob::new(MobKind::Axolotl, Vector3::new(1.5, 64.0, 1.5), &mut rng);
+        axo.variants.axolotl = Some(crate::render::entity::variants::AxolotlVariant::Blue);
+        axo.set_age(-2400);
+        axo.axolotl.as_mut().unwrap().hunting_cooldown = 800;
+        let mut water = stack_item("water_bucket");
+        let out = interact_with_item(&mut axo, &mut water, [1, 2, 3, 4], false);
+        let pickup = out.bucket_pickup.expect("seau axolotl");
+        assert_eq!(pickup.item_name, "axolotl_bucket");
+        assert_eq!(out.sound.unwrap().name, "item.bucket.fill_axolotl");
+        let tag = pickup.meta.unwrap().bucket_tag.unwrap();
+        assert_eq!(tag.variant, Some(4));
+        assert_eq!(tag.age, Some(-2400));
+        assert_eq!(tag.hunting_cooldown, Some(800));
+
+        // Têtard : âge propre, son dédié.
+        let mut tadpole = Mob::new(MobKind::Tadpole, Vector3::new(1.5, 64.0, 1.5), &mut rng);
+        tadpole.tadpole_age = 9000;
+        let mut water = stack_item("water_bucket");
+        let out = interact_with_item(&mut tadpole, &mut water, [1, 2, 3, 4], false);
+        let pickup = out.bucket_pickup.unwrap();
+        assert_eq!(pickup.item_name, "tadpole_bucket");
+        assert_eq!(out.sound.unwrap().name, "item.bucket.fill_tadpole");
+        assert_eq!(pickup.meta.unwrap().bucket_tag.unwrap().age, Some(9000));
+
+        // Une espèce non Bucketable ou un autre seau reste PASS.
+        let mut pig = Mob::new(MobKind::Pig, Vector3::new(1.5, 64.0, 1.5), &mut rng);
+        let mut water = stack_item("water_bucket");
+        let out = interact_with_item(&mut pig, &mut water, [1, 2, 3, 4], false);
+        assert!(out.bucket_pickup.is_none());
+        assert_eq!(out.result, InteractResult::Pass);
+        let mut cod = Mob::new(MobKind::Cod, Vector3::new(1.5, 64.0, 1.5), &mut rng);
+        let mut cod_bucket = stack_item("cod_bucket");
+        let out = interact_with_item(&mut cod, &mut cod_bucket, [1, 2, 3, 4], false);
+        assert_eq!(out.result, InteractResult::Pass);
+        assert!(!cod.discarded);
+    }
+
+    /// `Mob::apply_bucket_tag` : relâche un seau et restitue les champs.
+    #[test]
+    fn relache_du_seau_applique_les_tags() {
+        data();
+        let mut rng = 11u32;
+        let mut fish = Mob::new(MobKind::TropicalFish, Vector3::new(0.5, 64.0, 0.5), &mut rng);
+        fish.apply_bucket_tag(&crate::minecraft_data::BucketTag {
+            health: Some(1.5),
+            bucket_variant_tag: Some(0x0603_0201),
+            ..Default::default()
+        });
+        assert!(fish.from_bucket);
+        assert_eq!(fish.health, 1.5);
+        assert_eq!(fish.variants.tropical_fish.unwrap().base_color,
+            crate::render::entity::variants::SheepColor::LightBlue);
+        let mut axo = Mob::new(MobKind::Axolotl, Vector3::new(0.5, 64.0, 0.5), &mut rng);
+        axo.apply_bucket_tag(&crate::minecraft_data::BucketTag {
+            age: Some(-600),
+            variant: Some(2),
+            hunting_cooldown: Some(300),
+            ..Default::default()
+        });
+        assert!(axo.baby);
+        assert_eq!(axo.baby_age, 600);
+        assert_eq!(axo.variants.axolotl, Some(crate::render::entity::variants::AxolotlVariant::Gold));
+        assert_eq!(axo.axolotl.unwrap().hunting_cooldown, 300);
+    }
 }

@@ -618,8 +618,43 @@ pub struct BlockEntityItem {
     pub raw_tag: Option<String>,
 }
 
+/// Données d'un seau de mob (`Bucketable.saveToBucketTag` / `loadFromBucketTag`).
+///
+/// Champs Vanilla 1.20.1 portés au tag racine de la pile :
+///   `Health` (Float), `Age` (Int, axolotl/têtard), `Variant` (Int, axolotl),
+///   `BucketVariantTag` (Int, poisson tropical), `HuntingCooldown` (Long,
+///   axolotl). Écarts documentés : `CustomName`, `NoAI`, `Silent`, `NoGravity`,
+///   `Glowing` et `Invulnerable` de `saveDefaultDataToBucketTag` ne sont pas
+///   modélisés par `Mob`/`ItemMeta` ; ils restent dans le compound NBT brut
+///   des piles importées (`SavedItemMeta.nbt`) sans être relus.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BucketTag {
+    /// `Health` (PV du mob au moment de la capture ; absent = PV par défaut).
+    pub health: Option<f32>,
+    /// `Age` (`AgeableMob.getAge()` pour l'axolotl, `Tadpole.age` pour le têtard).
+    pub age: Option<i32>,
+    /// `Variant` (`Axolotl.Variant.getId()`, 0..=4).
+    pub variant: Option<i32>,
+    /// `BucketVariantTag` (`TropicalFish.getPackedVariant()`).
+    pub bucket_variant_tag: Option<i32>,
+    /// `HuntingCooldown` (ticks restants de `HAS_HUNTING_COOLDOWN` de l'axolotl).
+    pub hunting_cooldown: Option<i64>,
+}
+
+impl Eq for BucketTag {}
+
+impl BucketTag {
+    pub fn is_empty(&self) -> bool {
+        self.health.is_none()
+            && self.age.is_none()
+            && self.variant.is_none()
+            && self.bucket_variant_tag.is_none()
+            && self.hunting_cooldown.is_none()
+    }
+}
+
 /// Métadonnées complètes d'un item (hors compteur de pile et id d'item).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ItemMeta {
     pub enchantments: Vec<EnchantmentInstance>,
     pub custom_name: Option<String>,
@@ -702,7 +737,12 @@ pub struct ItemMeta {
     /// `back, left, right, front` (`minecraft:brick` pour une face nue).
     /// `None` = champ absent (pot neuf sans NBT de block entity).
     pub sherds: Option<[String; 4]>,
+    /// Tag d'un seau de mob (`Bucketable.saveToBucketTag`) : PV, âge,
+    /// variantes et cooldown de chasse de l'axolotl.
+    pub bucket_tag: Option<BucketTag>,
 }
+
+impl Eq for ItemMeta {}
 
 impl ItemMeta {
     /// Métadonnées vides (item neuf, sans enchantement ni nom).
@@ -742,6 +782,7 @@ impl ItemMeta {
             && self.skull_owner_nbt.is_none()
             && self.note_block_sound.is_none()
             && self.sherds.is_none()
+            && self.bucket_tag.is_none()
     }
 
     /// `PotionUtils.getMobEffects(stack)` : effets de la potion de base puis
@@ -1476,6 +1517,42 @@ impl ItemMeta {
                 tag.set("BlockEntityTag", bet);
             }
         }
+
+        // Seaux de mob (`Bucketable.saveToBucketTag`) : champs à la racine de
+        // la pile. On ne touche aux clés existantes que si un `BucketTag` est
+        // porté, pour préserver les tags inconnus d'un item quelconque.
+        if let Some(bucket) = &self.bucket_tag {
+            match bucket.health {
+                Some(h) => tag.set("Health", Tag::Float(h)),
+                None => {
+                    tag.remove("Health");
+                }
+            }
+            match bucket.age {
+                Some(a) => tag.set("Age", Tag::Int(a)),
+                None => {
+                    tag.remove("Age");
+                }
+            }
+            match bucket.variant {
+                Some(v) => tag.set("Variant", Tag::Int(v)),
+                None => {
+                    tag.remove("Variant");
+                }
+            }
+            match bucket.bucket_variant_tag {
+                Some(v) => tag.set("BucketVariantTag", Tag::Int(v)),
+                None => {
+                    tag.remove("BucketVariantTag");
+                }
+            }
+            match bucket.hunting_cooldown {
+                Some(c) => tag.set("HuntingCooldown", Tag::Long(c)),
+                None => {
+                    tag.remove("HuntingCooldown");
+                }
+            }
+        }
     }
 
     /// Variante de [`ItemMeta::to_nbt`] qui part d'un compound existant et
@@ -1891,6 +1968,36 @@ impl ItemMeta {
                     }
                 }
             }
+        }
+
+        // Seau de mob (`Bucketable` / `Axolotl` / `Tadpole` / `TropicalFish`) :
+        // les champs ne sont lus que si au moins une clé connue est présente.
+        let bucket_health = tag.get("Health").and_then(|t| match t {
+            Tag::Float(v) => Some(*v),
+            Tag::Double(v) => Some(*v as f32),
+            _ => None,
+        });
+        let bucket_age = tag.get("Age").and_then(tag_i32);
+        let bucket_variant = tag.get("Variant").and_then(tag_i32);
+        let bucket_variant_tag = tag.get("BucketVariantTag").and_then(tag_i32);
+        let bucket_hunting = tag.get("HuntingCooldown").and_then(|t| match t {
+            Tag::Long(v) => Some(*v),
+            Tag::Int(v) => Some(*v as i64),
+            _ => None,
+        });
+        if bucket_health.is_some()
+            || bucket_age.is_some()
+            || bucket_variant.is_some()
+            || bucket_variant_tag.is_some()
+            || bucket_hunting.is_some()
+        {
+            meta.bucket_tag = Some(BucketTag {
+                health: bucket_health,
+                age: bucket_age,
+                variant: bucket_variant,
+                bucket_variant_tag,
+                hunting_cooldown: bucket_hunting,
+            });
         }
 
         meta
@@ -3283,6 +3390,46 @@ mod tests {
                 .and_then(|b| b.get("id"))
                 .and_then(Tag::as_str),
             Some("minecraft:player_head")
+        );
+    }
+
+    /// Seau de mob : `Health`/`Age`/`Variant`/`BucketVariantTag`/
+    /// `HuntingCooldown` relus et réécrits à la racine de la pile.
+    #[test]
+    fn filet_seau_de_mob_bucket_tag_roundtrip() {
+        let meta = ItemMeta {
+            bucket_tag: Some(BucketTag {
+                health: Some(2.5),
+                age: Some(-1200),
+                variant: Some(3),
+                bucket_variant_tag: Some(0x0810_0201),
+                hunting_cooldown: Some(400),
+            }),
+            ..ItemMeta::default()
+        };
+        assert!(!meta.is_empty());
+        let tag = meta.to_nbt();
+        assert_eq!(tag.get("Health"), Some(&Tag::Float(2.5)));
+        assert_eq!(tag.get("Age"), Some(&Tag::Int(-1200)));
+        assert_eq!(tag.get("Variant"), Some(&Tag::Int(3)));
+        assert_eq!(tag.get("BucketVariantTag"), Some(&Tag::Int(0x0810_0201)));
+        assert_eq!(tag.get("HuntingCooldown"), Some(&Tag::Long(400)));
+        assert_eq!(ItemMeta::from_nbt(&tag), meta);
+
+        // Un item quelconque sans `BucketTag` ne perd pas ses clés inconnues.
+        let mut custom = Tag::Compound(Vec::new());
+        custom.set("Variant", Tag::Int(42));
+        let none = ItemMeta::default();
+        let preserved = none.to_nbt_preserving(&custom);
+        assert_eq!(preserved.get("Variant"), Some(&Tag::Int(42)));
+        // Lecture : `Variant` seul est interprété comme un `BucketTag`
+        // (comportement tolérant, comme les autres champs connus).
+        assert_eq!(
+            ItemMeta::from_nbt(&custom).bucket_tag,
+            Some(BucketTag {
+                variant: Some(42),
+                ..BucketTag::default()
+            })
         );
     }
 }

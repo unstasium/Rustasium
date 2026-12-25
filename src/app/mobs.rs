@@ -3348,7 +3348,12 @@ impl App {
                 self.inventory.slots[slot] = stack;
                 if let Some(cue) = outcome.sound {
                     if let Some(a) = &mut self.audio {
-                        let category = if cue.name.starts_with("item.") {
+                        // `Bucketable.bucketMobPickup` joue `getPickupSound()` sur
+                        // `SoundSource.NEUTRAL` (pas Player) ; les sons d'item
+                        // (`item.dye.use`…) restent côté Player.
+                        let category = if cue.name.starts_with("item.")
+                            && !cue.name.starts_with("item.bucket.")
+                        {
                             crate::audio::SoundCategory::Player
                         } else {
                             crate::audio::SoundCategory::Neutral
@@ -3366,6 +3371,11 @@ impl App {
                             cue.pitch,
                         );
                     }
+                }
+                if let Some(pickup) = outcome.bucket_pickup {
+                    // `ItemUtils.createFilledResult` : seau de mob + métadonnées
+                    // `BucketTag`, puis `FILLED_BUCKET`.
+                    self.apply_filled_result_with_meta(pickup.item_name, pickup.meta);
                 }
                 return true;
             }
