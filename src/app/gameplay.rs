@@ -7499,8 +7499,9 @@ impl App {
         if interacted_mob {
             return true;
         }
-        // Cheval : selle/armure/coffre ou monte (`AbstractHorse.mobInteract`),
-        // avant les véhicules sans inventaire.
+        // Cheval/chameau : selle/armure/coffre ou monte
+        // (`AbstractHorse.mobInteract`/`Camel.mobInteract`), avant les
+        // véhicules sans inventaire.
         if self.interact_nearest_horse() {
             return true;
         }

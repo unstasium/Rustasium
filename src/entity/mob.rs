@@ -4120,6 +4120,9 @@ pub fn horse_spawn_attributes(kind: MobKind, rng: &mut u32) -> (f32, f32, f32) {
             let jump = generate_horse_jump_strength(rand01(rng), rand01(rng), rand01(rng));
             (15.0, 0.2, jump)
         }
+        // `Camel.createAttributes` (`Camel.java:93-95`) : MAX_HEALTH 32,
+        // MOVEMENT_SPEED 0.09, JUMP_STRENGTH 0.42 (valeurs fixes, aucun tirage).
+        MobKind::Camel => (32.0, 0.09, 0.42),
         _ => (kind.max_health(), 0.0, 0.0),
     }
 }
@@ -6132,7 +6135,7 @@ impl Mob {
         // lieu APRÈS le yaw et la graine (ordre du RNG d'entité préservé).
         let (horse_max_health, horse_movement_speed, horse_jump_strength) =
             horse_spawn_attributes(kind, rng);
-        let health = if is_horse_like(kind) {
+        let health = if is_horse_like(kind) || kind == MobKind::Camel {
             horse_max_health
         } else {
             kind.max_health()
@@ -6261,7 +6264,8 @@ impl Mob {
             horse_max_health,
             horse_movement_speed,
             horse_jump_strength,
-            horse_tamed: false,
+            // `Camel.isTamed()` (`Camel.java:590-592`) renvoie toujours vrai.
+            horse_tamed: kind == MobKind::Camel,
             horse_owner: None,
             horse_saddled: false,
             horse_chest: false,
@@ -6514,9 +6518,11 @@ impl Mob {
     }
 
     /// `Llama.getInventoryColumns()` : force du lama, 5 pour les autres
-    /// `AbstractChestedHorse` (âne/mule).
+    /// `AbstractChestedHorse` (âne/mule), 0 pour le chameau (sans coffre).
     pub fn horse_storage_columns(&self) -> usize {
-        if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama) {
+        if self.kind == MobKind::Camel {
+            0
+        } else if matches!(self.kind, MobKind::Llama | MobKind::TraderLlama) {
             self.llama_strength() as usize
         } else {
             crate::world::vehicle::HORSE_CHEST_COLUMNS
@@ -6534,10 +6540,10 @@ impl Mob {
         // `Llama.isSaddleable()` (Llama.java:297-299) : toujours faux (pas de
         // selle Possible ; la selle n'est pas un équipement de lama).
         !matches!(self.kind, MobKind::Llama | MobKind::TraderLlama)
-            && is_horse_like(self.kind)
+            && ((is_horse_like(self.kind) && self.horse_tamed)
+                || self.kind == MobKind::Camel)
             && !self.baby
             && self.health > 0.0
-            && self.horse_tamed
     }
 
     /// `AbstractChestedHorse.canHaveChest()` (âne/mule/lama) : le cheval
@@ -6551,7 +6557,12 @@ impl Mob {
 
     /// `AbstractHorse.getPassengersRidingOffset()` : hauteur × 0.75 ; les
     /// espèces à coffre reculent de 0.25 (`AbstractChestedHorse.java:56-58`).
+    /// Le chameau utilise `getBodyAnchorAnimationYOffset(true, partial)`
+    /// (`Camel.java:420-473`) avec sa hauteur assise (`height - 1.43`).
     pub fn horse_riding_offset(&self) -> f32 {
+        if self.kind == MobKind::Camel {
+            return self.camel_body_anchor_y_offset(true, 0.0);
+        }
         let base = self.height() * 0.75;
         if matches!(
             self.kind,
@@ -6563,6 +6574,65 @@ impl Mob {
         } else {
             base
         }
+    }
+
+    /// `Camel.getBodyAnchorAnimationYOffset(bool first, float partial)`
+    /// (`Camel.java:439-473`) : ancre du passager pendant les transitions
+    /// assis/debout (40/52 ticks). `partial` = fraction de tick de rendu.
+    pub fn camel_body_anchor_y_offset(&self, first: bool, partial: f32) -> f32 {
+        let Some(st) = self.camel.as_ref() else {
+            return 0.0;
+        };
+        let scale = self.scale();
+        let sitting = st.is_sitting();
+        let dim_height = if sitting {
+            (self.kind.height() - 1.43) * scale
+        } else {
+            self.kind.height() * scale
+        };
+        let base = dim_height - if self.baby { 0.35 } else { 0.6 };
+        let f = scale * 1.43;
+        let f1 = f - scale * 0.2;
+        let f2 = f - f1;
+        let transitioning = st.in_pose_transition();
+        let mut d0 = base as f64;
+        if transitioning {
+            let i: i32 = if sitting { 40 } else { 52 };
+            let (j, f3): (i32, f32) = if sitting {
+                (28, if first { 0.5 } else { 0.1 })
+            } else if first {
+                (24, 0.6)
+            } else {
+                (32, 0.35)
+            };
+            let f4 = (st.pose_time() as f32 + partial).clamp(0.0, i as f32);
+            let flag2 = f4 < j as f32;
+            let f5 = if flag2 {
+                f4 / j as f32
+            } else {
+                (f4 - j as f32) / (i - j) as f32
+            };
+            let f6 = f - f3 * f1;
+            let lerp_a = if sitting {
+                if flag2 { f } else { f6 }
+            } else if flag2 {
+                f2 - f
+            } else {
+                f2 - f6
+            };
+            let lerp_b = if sitting {
+                if flag2 { f6 } else { f2 }
+            } else if flag2 {
+                f2 - f6
+            } else {
+                0.0
+            };
+            d0 += (lerp_a + (lerp_b - lerp_a) * f5) as f64;
+        }
+        if sitting && !transitioning {
+            d0 += f2 as f64;
+        }
+        d0 as f32
     }
 
     /// Applique un saut de cavalier (`AbstractHorse.executeRidersJump`).
@@ -6592,6 +6662,114 @@ impl Mob {
         self.horse_movement_speed
     }
 
+    /// `Camel.getRiddenSpeed(Player)` (`Camel.java:238-241`) :
+    /// `MOVEMENT_SPEED + (sprint && getJumpCooldown() == 0 ? 0.1 : 0)`, où
+    /// `getJumpCooldown()` est `dashCooldown`. Pour les autres équidés, la
+    /// vitesse d'attribut simple.
+    pub fn ridden_speed_for(&self, sprinting: bool) -> f32 {
+        if self.kind == MobKind::Camel {
+            let bonus = if sprinting
+                && self
+                    .camel
+                    .as_ref()
+                    .is_some_and(|st| st.dash_cooldown == 0)
+            {
+                0.1
+            } else {
+                0.0
+            };
+            self.horse_movement_speed + bonus
+        } else {
+            self.horse_movement_speed
+        }
+    }
+
+    /// `Camel.executeRidersJump` (`Camel.java:265-272`) : dash dans la
+    /// direction du regard (horizontal), impulsion verticale
+    /// `1.4285 × scale × (JUMP_STRENGTH + Jump Boost)`, `dashCooldown = 55`,
+    /// `dashing = true`, son `entity.camel.dash`. Conditions `onPlayerJump`
+    /// (`Camel.java:254-259`) : sellé, cooldown 0, au sol, ne refuse pas de
+    /// bouger (`canJump`).
+    pub fn execute_camel_dash(&mut self, scale: f32, jump_boost: f32) -> bool {
+        if self.kind != MobKind::Camel || !self.horse_saddled || !self.on_ground {
+            return false;
+        }
+        let refuse = self
+            .camel
+            .as_ref()
+            .map_or(true, |st| st.refuse_to_move());
+        let cooldown = self.camel.as_ref().map_or(0, |st| st.dash_cooldown);
+        if refuse || cooldown > 0 {
+            return false;
+        }
+        let d0 = self.horse_jump_strength * scale + jump_boost;
+        let horizontal = 22.2222 * scale * self.horse_movement_speed;
+        let rad = self.yaw.to_radians();
+        self.velocity.x += rad.cos() * horizontal;
+        self.velocity.z += rad.sin() * horizontal;
+        self.velocity.y += 1.4285 * scale * d0;
+        if let Some(st) = self.camel.as_mut() {
+            st.dash_cooldown = CAMEL_DASH_COOLDOWN;
+            st.dashing = true;
+        }
+        self.horse_jumping = true;
+        self.pending_sounds.push("entity.camel.dash");
+        true
+    }
+
+    /// `Camel.tick` (`Camel.java:152-177`) pour un chameau **monté** par le
+    /// joueur : l'IA générique de `Mob::tick_ctx` est suspendue pendant la
+    /// monte, ce hook avance l'horloge de pose, le cooldown/bascule du dash
+    /// et redresse un chameau assis dans l'eau.
+    pub fn camel_tick_mounted(&mut self, in_water: bool) {
+        if self.kind != MobKind::Camel {
+            return;
+        }
+        let Some(st) = self.camel.as_mut() else {
+            return;
+        };
+        st.game_time += 1;
+        if st.dashing && st.dash_cooldown < 50 && (self.on_ground || in_water) {
+            st.dashing = false;
+        }
+        if st.dash_cooldown > 0 {
+            st.dash_cooldown -= 1;
+            if st.dash_cooldown == 0 {
+                self.pending_sounds.push("entity.camel.dash_ready");
+            }
+        }
+        if st.is_sitting() && in_water {
+            st.last_pose_change_tick =
+                (st.game_time - CAMEL_STANDUP_TICKS - 1).max(0);
+        }
+    }
+
+    /// `Camel.tickRidden` (`Camel.java:226-232`) : une entrée avant pendant
+    /// que le chameau est assis (hors transition) le fait se lever
+    /// (`standUp`, son `entity.camel.stand`).
+    pub fn camel_tick_ridden(&mut self, forward: f32) {
+        if self.kind != MobKind::Camel {
+            return;
+        }
+        let Some(st) = self.camel.as_mut() else {
+            return;
+        };
+        if forward > 0.0 && st.is_sitting() && !st.in_pose_transition() {
+            self.pending_sounds.push("entity.camel.stand");
+            st.last_pose_change_tick = st.game_time.max(0);
+        }
+    }
+
+    /// `Camel.refuseToMove()` / `getRiddenInput`/`getRiddenRotation` : assis
+    /// ou en transition de pose, le chameau n'accepte ni entrée ni rotation.
+    pub fn camel_refuse_to_move(&self) -> bool {
+        self.kind == MobKind::Camel
+            && self
+                .camel
+                .as_ref()
+                .is_some_and(|st| st.refuse_to_move())
+    }
+
     /// `LivingEntity.travel` monté, avec la **vitesse d'attribut du cheval**
     /// (`getRiddenSpeed` → `MOVEMENT_SPEED`) au lieu de la constante générique
     /// (`LivingEntity.java:2144-2155`, `2188-2193`).
@@ -6601,6 +6779,19 @@ impl Mob {
         on_ground: bool,
         block_friction: f32,
     ) {
+        let speed = self.horse_ridden_speed();
+        self.horse_travel_ridden_speed(input, on_ground, block_friction, speed);
+    }
+
+    /// Variante avec vitesse de monte explicite (`getRiddenSpeed` du chameau
+    /// avec bonus de sprint).
+    pub fn horse_travel_ridden_speed(
+        &mut self,
+        input: Vector3<f32>,
+        on_ground: bool,
+        block_friction: f32,
+        ridden_speed: f32,
+    ) {
         let len2 = input.x * input.x + input.y * input.y + input.z * input.z;
         if len2 >= 1.0e-7 {
             let v = if len2 > 1.0 {
@@ -6609,10 +6800,10 @@ impl Mob {
                 input
             };
             let speed = if on_ground {
-                self.horse_movement_speed * 0.216
+                ridden_speed * 0.216
                     / (block_friction * block_friction * block_friction)
             } else {
-                self.horse_movement_speed * 0.1
+                ridden_speed * 0.1
             };
             let rad = self.yaw.to_radians();
             let (sin, cos) = (rad.sin(), rad.cos());
@@ -7174,7 +7365,7 @@ impl Mob {
         let base = if self.kind == MobKind::Wolf && self.tame {
             // `Wolf.setTame(true)` : `MAX_HEALTH` de base 20 (8 sinon).
             20.0
-        } else if is_horse_like(self.kind) {
+        } else if is_horse_like(self.kind) || self.kind == MobKind::Camel {
             self.horse_max_health
         } else if self.is_slime() {
             // `Slime.setSize` : `MAX_HEALTH` de base = taille² (4² = 16 par défaut).
@@ -12528,11 +12719,11 @@ impl Mob {
     }
 
     /// Tick du `Brain` Camel (`CamelAi.java` : CORE/IDLE, `Camel.java`).
-    /// Écarts : la monte joueur et le dash (`executeRidersJump`) ne sont pas
-    /// reliés au contrôle du joueur (le chameau n'est pas `is_horse_like` dans
-    /// le moteur) ; `dashCooldown`/`dashing` et le son `dash_ready` sont portés.
-    /// (La ponte `LAY_SPAWN` pose `frogspawn` et planifie son éclosion via
-    /// `world::block::frogspawn`.)
+    /// La monte joueur est pilotée par `app::mobs::tick_vehicles` (suspension
+    /// de l'IA générique) via `CamelState`/`execute_camel_dash` ; ce tick
+    /// couvre l'IA libre (errance, amour, panique, assise aléatoire). Écart
+    /// restant : le second siège (deux passagers) n'est pas représenté par
+    /// `VehicleRef` (un seul joueur local).
     fn tick_camel(
         &mut self,
         world: &mut World,
@@ -28554,6 +28745,66 @@ mod brain_v3_tests {
         assert!(!st.digging);
         assert_eq!(st.pose, SnifferPose::Idling);
         assert_eq!(st.dig_phase, 0);
+    }
+
+    /// Chameau : attributs fixes `createAttributes` (32 PV, 0.09 vitesse,
+    /// 0.42 saut), toujours apprivoisé, sellable ; `executeRidersJump` =
+    /// dash horizontal `22.2222 × scale × speed`, vertical
+    /// `1.4285 × scale × (jump + Jump Boost)`, cooldown 55 et son.
+    #[test]
+    fn camel_attributs_dash_et_ancre_de_monte() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
+        assert_eq!(camel.horse_max_health, 32.0);
+        assert!((camel.horse_movement_speed - 0.09).abs() < 1e-6);
+        assert!((camel.horse_jump_strength - 0.42).abs() < 1e-6);
+        assert!(camel.horse_tamed, "Camel.isTamed() toujours vrai");
+        assert!(camel.is_horse_saddleable());
+        assert_eq!(camel.horse_storage_columns(), 0);
+        assert_eq!(camel.max_health(), 32.0);
+        assert!((camel.ridden_speed_for(false) - 0.09).abs() < 1e-6);
+        assert!((camel.ridden_speed_for(true) - 0.19).abs() < 1e-6);
+        // Cooldown de dash non nul : pas de bonus de sprint.
+        camel.camel.as_mut().unwrap().dash_cooldown = 10;
+        assert!((camel.ridden_speed_for(true) - 0.09).abs() < 1e-6);
+        camel.camel.as_mut().unwrap().dash_cooldown = 0;
+
+        // Ancre de monte : debout 2.375 − 0.6 = 1.775 ; assis (2.375 − 1.43)
+        // − 0.6 = 0.345 (hors transition).
+        camel.yaw = 0.0;
+        camel.on_ground = true;
+        camel.camel.as_mut().unwrap().last_pose_change_tick =
+            camel.camel.as_ref().unwrap().game_time - 100;
+        assert!((camel.horse_riding_offset() - 1.775).abs() < 1e-4);
+        camel.camel.as_mut().unwrap().last_pose_change_tick =
+            -(camel.camel.as_ref().unwrap().game_time - 100);
+        // `getBodyAnchorAnimationYOffset` ajoute `f2 = 0.2` quand le chameau
+        // est assis hors transition : (2.375 − 1.43) − 0.6 + 0.2 = 0.545.
+        assert!((camel.horse_riding_offset() - 0.545).abs() < 1e-4);
+
+        // Dash : nécessite la selle et pas de cooldown.
+        camel.camel.as_mut().unwrap().last_pose_change_tick =
+            camel.camel.as_ref().unwrap().game_time - 100;
+        camel.horse_saddled = false;
+        assert!(!camel.execute_camel_dash(1.0, 0.0));
+        camel.horse_saddled = true;
+        camel.velocity = Vector3::new(0.0, 0.0, 0.0);
+        assert!(camel.execute_camel_dash(1.0, 0.0));
+        assert!((camel.velocity.x - (22.2222 * 0.09)).abs() < 1e-3);
+        assert!((camel.velocity.y - (1.4285 * 0.42)).abs() < 1e-3);
+        assert_eq!(camel.camel.as_ref().unwrap().dash_cooldown, 55);
+        assert!(camel.camel.as_ref().unwrap().dashing);
+        assert!(camel.pending_sounds.iter().any(|s| *s == "entity.camel.dash"));
+        // Cooldown actif : second dash refusé.
+        camel.velocity = Vector3::new(0.0, 0.0, 0.0);
+        assert!(!camel.execute_camel_dash(1.0, 0.0));
+        assert_eq!(camel.velocity, Vector3::new(0.0, 0.0, 0.0));
+
+        // Jump Boost augmente l'impulsion verticale.
+        camel.camel.as_mut().unwrap().dash_cooldown = 0;
+        camel.velocity = Vector3::new(0.0, 0.0, 0.0);
+        assert!(camel.execute_camel_dash(1.0, 0.1));
+        assert!((camel.velocity.y - (1.4285 * 0.52)).abs() < 1e-3);
     }
 
     // ── Grenouille / têtard ────────────────────────────────────────────────

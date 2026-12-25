@@ -158,8 +158,8 @@
 // ── `/ride` (RideCommand) ───────────────────────────────────────────────────
 // Conditions : déjà monté, monture joueur interdite, cycle (chaîne des
 // véhicules), échec de montée. Joueur : bateau/wagonnet (`passengers` id 0 +
-// `PlayerPhysics.riding`) et équidés (`VehicleRef::Horse`) ; un mob non équin
-// n'a pas de représentation montée dans le moteur (échec générique). Mobs :
+// `PlayerPhysics.riding`), équidés et chameau (`VehicleRef::Horse`) ; un autre
+// mob n'a pas de représentation montée dans le moteur (échec générique). Mobs :
 // mob sur mob (`ai.riding`, champs `ravager_rider`), mob passager d'un
 // bateau/wagonnet via un id `index + 1` (position non synchronisée par
 // `tick_vehicles`). Capacités fixes des sièges (bateau 2, wagonnet 1) :
@@ -12805,9 +12805,12 @@ fn ride_force_mount(
             let Some(mob) = app.mobs.get(i) else {
                 return false;
             };
-            // Seuls les chevaux (et équidés) ont une représentation montée
-            // dans `PlayerPhysics::riding` (`VehicleRef::Horse`).
-            if !crate::entity::mob::is_horse_like(mob.kind) || mob.is_dead() {
+            // Seuls les chevaux (équidés) et le chameau ont une représentation
+            // montée dans `PlayerPhysics::riding` (`VehicleRef::Horse`).
+            if (!crate::entity::mob::is_horse_like(mob.kind)
+                && mob.kind != crate::entity::registry::MobKind::Camel)
+                || mob.is_dead()
+            {
                 return false;
             }
             if let Some(player) = &mut app.player {

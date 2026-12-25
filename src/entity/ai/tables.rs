@@ -663,10 +663,12 @@ const AXOLOTL: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 /// (`minimalPoseTicks` 400, assis/debout, `entity.camel.sit`/`stand`),
 /// `DoNothing(30,60)`, pose `LAST_POSE_CHANGE_TICK` (transition 40/52 ticks,
 /// `refuseToMove` gèle le déplacement), `dashCooldown` 55 / `dashing` /
-/// `entity.camel.dash_ready` et `actuallyHurt` → standUpInstantly. Écarts :
-/// monte joueur/dash (`executeRidersJump`) non reliés au contrôle (Camel
-/// n'est pas `is_horse_like`), `onLeashDistance`, `travel` monture et
-/// `CamelMoveControl` 2 blocs de haut non modélisés ; horloge de pose interne.
+/// `entity.camel.dash_ready` et `actuallyHurt` → standUpInstantly. La monte
+/// joueur/dash est pilotée par `app::mobs::tick_vehicles` (`CamelState`,
+/// `execute_camel_dash`, `ridden_speed_for`, `camel_body_anchor_y_offset`).
+/// Écarts : second siège (deux passagers) non représenté par `VehicleRef`,
+/// `onLeashDistance` et `CamelMoveControl` 2 blocs de haut non modélisés ;
+/// horloge de pose interne.
 const CAMEL: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 
 /// FrogAi.java:82 `AnimalMakeLove(FROG, 1.0F)` ; Brain porté par

@@ -411,7 +411,9 @@ const FOOD_LLAMA: &[&str] = &["wheat", "hay_block"];
 /// Lama : mise en love — `Llama.handleEating` (Llama.java:184-191) : foin.
 const LOVE_LLAMA: &[&str] = &["hay_block"];
 /// Chameau — `Camel.TEMPTATION_ITEM` (Camel.java:56,318-320) ; `handleEating`
-/// met en love avec toute nourriture (Camel.java:350-362).
+/// met en love avec toute nourriture (Camel.java:350-362). L'ouverture de
+/// l'inventaire accroupi (`Camel.mobInteract`) est gérée par `App` avant
+/// l'interaction d'item.
 const FOOD_CAMEL: &[&str] = &["cactus"];
 /// Renard — `Fox.isFood` = tag `fox_food` (Fox.java:538-540).
 const FOOD_FOX: &[&str] = &["sweet_berries", "glow_berries"];

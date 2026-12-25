@@ -3172,6 +3172,17 @@ impl App {
             .collect();
         candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         for (i, _) in candidates {
+            // `AbstractHorse.mobInteract`/`Camel.mobInteract` : accroupi sur
+            // une monture apprivoisée (chameau toujours apprivoisé) ouvre
+            // l'inventaire de la monture avant toute interaction d'item.
+            if sneaking
+                && !self.mobs[i].baby
+                && (self.mobs[i].kind == MobKind::Camel
+                    || (crate::entity::mob::is_horse_like(self.mobs[i].kind)
+                        && self.mobs[i].horse_tamed))
+            {
+                return self.open_horse_inventory(i);
+            }
             // `AbstractHorse.mobInteract` (`!isVehicle && !isBaby` + main
             // vide) : monter un équidé sauvage pour le dompter par ruades
             // (`RunAroundLikeCrazyGoal`, Tick dans `tick_vehicles`).
@@ -5578,6 +5589,18 @@ impl App {
             // générique du mob est court-circuitée plus bas.
             if let Some(VehicleRef::Horse(i)) = riding {
                 if let Some(horse) = self.mobs.get_mut(i) {
+                    let in_water = {
+                        let bx = horse.position.x.floor() as i32;
+                        let by = horse.position.y.floor() as i32;
+                        let bz = horse.position.z.floor() as i32;
+                        crate::world::fluid::fluid_of_state(world.get_state_world(bx, by, bz))
+                            == Some(crate::world::fluid::FluidKind::Water)
+                    };
+                    // `Camel.tick` (horloge de pose, cooldown/bascule du dash)
+                    // n'est pas exécuté par l'IA suspendue pendant la monte.
+                    if horse.kind == MobKind::Camel {
+                        horse.camel_tick_mounted(in_water);
+                    }
                     // `RunAroundLikeCrazyGoal` : monture sauvage, tirage
                     // 1/50 par tick ; `nextInt(maxTemper) < temper` →
                     // `tameWithName`, sinon `modifyTemper(5)` + éjection +
@@ -5613,12 +5636,17 @@ impl App {
                         // portées par le sol du monde).
                         horse.velocity = Vector3::new(0.0, 0.0, 0.0);
                     } else {
+                    let is_camel = horse.kind == MobKind::Camel;
+                    let refuse = horse.camel_refuse_to_move();
                     // `AbstractHorse.getRiddenRotation` : lacet du cavalier,
-                    // pitch divisé par deux.
-                    horse.yaw = camera_yaw;
-                    horse.head_yaw = camera_yaw;
-                    horse.head_pitch = camera_pitch * 0.5;
-                    horse.yaw = camera_yaw.rem_euclid(360.0);
+                    // pitch divisé par deux. `Camel.getRiddenRotation`
+                    // conserve la rotation courante tant qu'il refuse de
+                    // bouger (assis / transition de pose).
+                    if !(is_camel && refuse) {
+                        horse.yaw = camera_yaw.rem_euclid(360.0);
+                        horse.head_yaw = horse.yaw;
+                        horse.head_pitch = camera_pitch * 0.5;
+                    }
 
                     let forward = if last_input.forward {
                         1.0
@@ -5634,46 +5662,92 @@ impl App {
                     } else {
                         0.0
                     };
-                    let input = crate::world::vehicle::horse_ridden_input(forward, strafe);
+                    // `Camel.getRiddenInput` renvoie ZERO s'il refuse de bouger.
+                    let input = if is_camel && refuse {
+                        Vector3::new(0.0, 0.0, 0.0)
+                    } else {
+                        crate::world::vehicle::horse_ridden_input(forward, strafe)
+                    };
 
                     if horse.on_ground {
                         horse.horse_jumping = false;
                         if let Some(scale) = horse_jump {
-                            horse.execute_horse_jump(scale, input.z);
+                            if is_camel {
+                                // `Camel.executeRidersJump` : dash (uniquement
+                                // sellé, cooldown 0, au sol, hors refus).
+                                let jump_boost =
+                                    crate::physics::player::jump_boost_power(&horse.effects);
+                                horse.execute_camel_dash(scale, jump_boost);
+                            } else {
+                                horse.execute_horse_jump(scale, input.z);
+                            }
                         }
                     }
-
+                    if is_camel {
+                        // `Camel.tickRidden` : entrée avant → se lève.
+                        horse.camel_tick_ridden(forward);
+                    }
                     let before = horse.position;
                     let friction = 0.6;
-                    horse.horse_travel_ridden(input, horse.on_ground, friction);
+                    if is_camel && horse.camel_refuse_to_move() && horse.on_ground {
+                        // `Camel.travel` : au sol, assis/en transition, la
+                        // composante horizontale est annulée.
+                        horse.velocity.x = 0.0;
+                        horse.velocity.z = 0.0;
+                    }
+                    let ridden_speed = if is_camel {
+                        horse.ridden_speed_for(last_input.sprint)
+                    } else {
+                        horse.horse_ridden_speed()
+                    };
+                    horse.horse_travel_ridden_speed(
+                        input,
+                        horse.on_ground,
+                        friction,
+                        ridden_speed,
+                    );
                     horse.position += horse.velocity;
 
-                    // Collision verticale minimale : sol sous les pieds, et
-                    // refus du déplacement horizontal dans un bloc plein.
+                    // Collision minimale : sol sous les pieds, et refus du
+                    // déplacement horizontal dans un bloc plein. Le bloc
+                    // traversé aux pieds (`feet_y`) est le sol si la monture
+                    // descendait de sa face supérieure (pieds tombés sous
+                    // `feet_y + 1` par le pas de gravité) : on la remonte dessus.
                     let feet_y = horse.position.y.floor() as i32;
                     let bx = horse.position.x.floor() as i32;
                     let bz = horse.position.z.floor() as i32;
                     let below = world.get_block_world(bx, feet_y - 1, bz);
                     let inside = world.get_block_world(bx, feet_y, bz);
+                    let mut landed_on_top = false;
                     if inside != crate::world::chunk::BLOCK_AIR
                         && inside != crate::world::chunk::BLOCK_WATER
                     {
-                        horse.position.x = before.x;
-                        horse.position.z = before.z;
-                        horse.velocity.x = 0.0;
-                        horse.velocity.z = 0.0;
-                    }
-                    if below != crate::world::chunk::BLOCK_AIR
-                        && below != crate::world::chunk::BLOCK_WATER
-                    {
-                        let ground = feet_y as f32;
-                        if horse.position.y <= ground {
-                            horse.position.y = ground;
+                        let top = (feet_y + 1) as f32;
+                        if before.y >= top - 0.15 && horse.velocity.y <= 0.0 {
+                            horse.position.y = top;
                             horse.velocity.y = 0.0;
                             horse.on_ground = true;
+                            landed_on_top = true;
+                        } else {
+                            horse.position.x = before.x;
+                            horse.position.z = before.z;
+                            horse.velocity.x = 0.0;
+                            horse.velocity.z = 0.0;
                         }
-                    } else {
-                        horse.on_ground = false;
+                    }
+                    if !landed_on_top {
+                        if below != crate::world::chunk::BLOCK_AIR
+                            && below != crate::world::chunk::BLOCK_WATER
+                        {
+                            let ground = feet_y as f32;
+                            if horse.position.y <= ground {
+                                horse.position.y = ground;
+                                horse.velocity.y = 0.0;
+                                horse.on_ground = true;
+                            }
+                        } else {
+                            horse.on_ground = false;
+                        }
                     }
                     if horse.position.y < -64.0 {
                         horse.position.y = -64.0;
@@ -6170,7 +6244,11 @@ impl App {
             }
         }
         for (i, mob) in self.mobs.iter().enumerate() {
-            if !mob.is_horse_saddleable() || !mob.horse_saddled {
+            // `Entity.getFirstPassenger` : un chameau accepte un cavalier même
+            // sans selle (mais sans contrôle tant qu'il n'est pas sellé).
+            if !(mob.is_horse_saddleable() && mob.horse_saddled)
+                && !(mob.kind == MobKind::Camel && !mob.baby && mob.health > 0.0)
+            {
                 continue;
             }
             let d2 = (mob.position - p).magnitude2();
@@ -6256,10 +6334,10 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, m)| {
-                crate::entity::mob::is_horse_like(m.kind)
-                    && !m.baby
-                    && m.horse_tamed
+                !m.baby
                     && m.health > 0.0
+                    && ((crate::entity::mob::is_horse_like(m.kind) && m.horse_tamed)
+                        || m.kind == MobKind::Camel)
             })
             .filter(|(_, m)| (m.position - p).magnitude2() <= 9.0)
             .min_by(|a, b| {
@@ -6272,6 +6350,12 @@ impl App {
         else {
             return false;
         };
+
+        // `AbstractHorse.mobInteract` : accroupi sur une monture apprivoisée →
+        // `openCustomInventoryScreen`, avant l'interaction d'item.
+        if player.sneaking {
+            return self.open_horse_inventory(i);
+        }
 
         let held = self.inventory.selected_stack();
         let held_name = if held.is_empty() {
@@ -6376,11 +6460,8 @@ impl App {
             }
         }
 
-        if self.mobs[i].horse_saddled {
-            // `Player.isSecondaryUseActive` : accroupi → inventaire du cheval.
-            if player.sneaking {
-                return self.open_horse_inventory(i);
-            }
+        if self.mobs[i].horse_saddled || self.mobs[i].kind == MobKind::Camel {
+            // (`Player.isSecondaryUseActive` : accroupi traité plus haut.)
             if let Some(p) = &mut self.player {
                 p.riding = Some(VehicleRef::Horse(i));
             }
@@ -6598,7 +6679,7 @@ impl App {
         let Some(mob) = self.mobs.get(i) else {
             return false;
         };
-        if !crate::entity::mob::is_horse_like(mob.kind) {
+        if !crate::entity::mob::is_horse_like(mob.kind) && mob.kind != MobKind::Camel {
             return false;
         }
         let state = crate::container::HorseState::from_mob(mob);
@@ -10140,6 +10221,136 @@ mod tests {
         let c = app.container.as_ref().expect("conteneur cheval");
         assert_eq!(c.container_slots(), 17);
         assert_eq!(c.menu_slots().len(), 17 + 36);
+    }
+
+    /// Chameau monté : montable sans selle mais non contrôlé ; selle →
+    /// contrôle (lacet caméra, sprint +0.1 si dash prêt), dash par saut
+    /// (`ojo` release → `pending_horse_jump`), cooldown, assis → immobile et
+    /// rotation gelée, entrée avant → `standUp`, accroupi → inventaire.
+    #[test]
+    fn camel_monte_controle_dash_et_inventaire() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xCA3E_u32;
+        let mut camel = Mob::new(MobKind::Camel, Vector3::new(p.x, p.y, p.z), &mut rng);
+        camel.on_ground = true;
+        assert!(camel.horse_tamed);
+        assert!(camel.is_horse_saddleable());
+        app.mobs.push(camel);
+
+        // Montable sans selle (passager non contrôlé : `getControllingPassenger`
+        // exige `isSaddled`).
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!(app.interact_nearest_horse(), "monte le chameau sans selle");
+        assert_eq!(app.player.unwrap().riding, Some(VehicleRef::Horse(0)));
+        let before = app.mobs[0].position;
+        app.player.as_mut().unwrap().last_input.forward = true;
+        app.tick_vehicles();
+        assert!((app.mobs[0].position - before).magnitude() < 1e-5, "pas de contrôle sans selle");
+        assert!(app.dismount_vehicle());
+        app.player.as_mut().unwrap().last_input.forward = false;
+
+        // Selle : équipe le slot 0 et consomme.
+        let saddle = crate::minecraft_data::item_id_by_name("saddle")
+            .and_then(|i| u16::try_from(i).ok())
+            .expect("saddle");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(saddle, 1);
+        assert!(app.interact_nearest_horse());
+        assert!(app.mobs[0].horse_saddled);
+        assert_eq!(app.inventory.slots[0].count, 0);
+
+        // Monte + contrôle : lacet caméra, sprint bonus si dash prêt.
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!(app.interact_nearest_horse());
+        {
+            let p = app.player.as_mut().unwrap();
+            p.camera.yaw = 90.0;
+            p.last_input.forward = true;
+            p.last_input.sprint = true;
+        }
+        app.tick_vehicles();
+        assert!((app.mobs[0].yaw - 90.0).abs() < 1e-4);
+        // Le cavalier est placé à `y + 1.775 − 0.35` (ancre Camel debout).
+        let rider = app.player.unwrap();
+        assert!(
+            (rider.position.y - (app.mobs[0].position.y + 1.775 - 0.35)).abs() < 1e-3,
+            "hauteur cavalier chameau : {} vs {}",
+            rider.position.y,
+            app.mobs[0].position.y + 1.775 - 0.35
+        );
+        assert!(
+            app.mobs[0].position.z > p.z,
+            "avance vers +Z (lacet 90) : pos={:?} p={:?} vel={:?} refuse={} on_ground={}",
+            app.mobs[0].position,
+            p,
+            app.mobs[0].velocity,
+            app.mobs[0].camel_refuse_to_move(),
+            app.mobs[0].on_ground
+        );
+        let v_sprint = app.mobs[0].velocity.z;
+        assert!(v_sprint > 0.0);
+
+        // Dash : saut relâché à pleine charge → vitesse horizontale ~2.0 m/t
+        // et impulsion verticale 1.4285 × 0.42, cooldown 55, son.
+        app.mobs[0].velocity = Vector3::new(0.0, 0.0, 0.0);
+        app.mobs[0].on_ground = true;
+        app.player.as_mut().unwrap().pending_horse_jump = Some(1.0);
+        app.tick_vehicles();
+        let st = app.mobs[0].camel.as_ref().unwrap();
+        assert_eq!(st.dash_cooldown, 55);
+        assert!(st.dashing);
+        assert!(app.mobs[0].pending_sounds.iter().any(|s| *s == "entity.camel.dash"));
+        assert!(app.mobs[0].velocity.y > 0.4);
+
+        // Cooldown de dash : le sprint n'ajoute plus 0.1 et un saut est ignoré.
+        assert!((app.mobs[0].ridden_speed_for(true) - 0.09).abs() < 1e-6);
+        app.mobs[0].velocity = Vector3::new(0.0, 0.0, 0.0);
+        app.mobs[0].on_ground = true;
+        app.player.as_mut().unwrap().pending_horse_jump = Some(1.0);
+        app.tick_vehicles();
+        assert_eq!(app.mobs[0].camel.as_ref().unwrap().dash_cooldown, 54);
+        assert!(app.mobs[0].velocity.y.abs() < 0.3, "pas de second dash");
+
+        // Assis (hors transition) : rotation gelée et entrée annulée.
+        {
+            let st = app.mobs[0].camel.as_mut().unwrap();
+            st.game_time += 100;
+            // Assis depuis 100 ticks (transition de 40 ticks terminée).
+            st.last_pose_change_tick = -(st.game_time - 100);
+        }
+        let pos_sit = app.mobs[0].position;
+        let yaw_sit = app.mobs[0].yaw;
+        app.player.as_mut().unwrap().camera.yaw = 180.0;
+        app.player.as_mut().unwrap().last_input.sprint = false;
+        app.tick_vehicles();
+        assert!((app.mobs[0].yaw - yaw_sit).abs() < 1e-4, "rotation gelée assis");
+        assert!((app.mobs[0].position.x - pos_sit.x).abs() < 1e-4);
+        assert!((app.mobs[0].position.z - pos_sit.z).abs() < 1e-4);
+
+        // Entrée avant pendant assis → `standUp` (son + transition).
+        app.tick_vehicles();
+        assert!(
+            app.mobs[0].pending_sounds.iter().any(|s| *s == "entity.camel.stand"),
+            "se lève à l'entrée avant"
+        );
+        assert!(!app.mobs[0].camel.as_ref().unwrap().is_sitting());
+        assert!(app.mobs[0].camel_refuse_to_move(), "transition de 52 ticks");
+
+        // Accroupi : descente.
+        app.player.as_mut().unwrap().last_input.forward = false;
+        app.player.as_mut().unwrap().last_input.sneak = true;
+        app.tick_vehicles();
+        assert!(app.player.unwrap().riding.is_none());
+        app.player.as_mut().unwrap().last_input.sneak = false;
+
+        // Inventaire accroupi : 2 emplacements (selle + armure non portée) +
+        // inventaire joueur, pas de coffre pour un chameau.
+        app.player.as_mut().unwrap().sneaking = true;
+        assert!(app.try_interact_nearest_mob());
+        let c = app.container.as_ref().expect("conteneur chameau");
+        assert_eq!(c.menu_slots().len(), 2 + 36);
+        assert!(!c.horse.as_ref().unwrap().can_wear_armor);
     }
 
     /// Poulain : âge −24000, taille 0.5, stats héritées des deux parents avec

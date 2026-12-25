@@ -2346,6 +2346,9 @@ pub struct SavedMob {
     /// Chèvre : `Goat.IsScreamingGoat` (`GoatState::screaming`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goat_screaming: Option<bool>,
+    /// Chameau : `Camel.LAST_POSE_CHANGE_TICK` (NBT `LastPoseTick`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camel_last_pose_tick: Option<i64>,
     pub villager: Option<SavedVillager>,
     // ── Cheval (`AbstractHorse` / `AbstractChestedHorse`) ────────────────
     /// Attributs de base du cheval (`Attributes.MOVEMENT_SPEED`,
@@ -3543,6 +3546,10 @@ impl SavedMob {
             raid: mob.raid,
             variants,
             goat_screaming: mob.goat.as_ref().map(|g| g.screaming),
+            camel_last_pose_tick: mob
+                .camel
+                .as_ref()
+                .map(|st| st.last_pose_change_tick),
             villager: mob.villager.as_ref().map(SavedVillager::from_state),
             horse_movement_speed: mob.horse_movement_speed,
             horse_jump_strength: mob.horse_jump_strength,
@@ -3657,6 +3664,9 @@ impl SavedMob {
         }
         if let (Some(screaming), Some(goat)) = (self.goat_screaming, mob.goat.as_mut()) {
             goat.screaming = screaming;
+        }
+        if let (Some(tick), Some(camel)) = (self.camel_last_pose_tick, mob.camel.as_mut()) {
+            camel.last_pose_change_tick = tick;
         }
         mob.villager = self.villager.as_ref().and_then(SavedVillager::to_state);
         if self.horse_max_health > 0.0 {
@@ -7532,6 +7542,32 @@ mod tests {
         assert_eq!(back.horse_storage.len(), 12);
         assert_eq!(back.horse_storage[0].count, 12);
         assert_eq!(back.horse_storage[11].count, 5);
+    }
+
+    /// Chameau : selle, attributs fixes et `LastPoseTick` conservés au
+    /// rechargement natif.
+    #[test]
+    fn camel_selle_attributs_et_pose_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 29u32;
+        let mut camel = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Camel,
+            cgmath::Vector3::new(2.0, 64.0, 3.0),
+            &mut rng,
+        );
+        camel.horse_saddled = true;
+        camel.camel.as_mut().unwrap().last_pose_change_tick = -77;
+        let saved = SavedMob::from_mob(&camel);
+        assert_eq!(saved.camel_last_pose_tick, Some(-77));
+        assert!(saved.horse_saddle.is_some());
+        assert!((saved.horse_movement_speed - 0.09).abs() < 1e-6);
+        assert!((saved.horse_jump_strength - 0.42).abs() < 1e-6);
+        let back = saved.to_mob(&mut rng).expect("chameau relu");
+        assert!(back.horse_saddled);
+        assert!(back.horse_tamed);
+        assert!((back.horse_movement_speed - 0.09).abs() < 1e-6);
+        assert_eq!(back.camel.as_ref().unwrap().last_pose_change_tick, -77);
+        assert!(back.camel.as_ref().unwrap().is_sitting());
     }
 
     /// Grenouille : variante `cold` et âge de têtard conservés au rechargement

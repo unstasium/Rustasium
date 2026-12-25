@@ -2571,7 +2571,11 @@ impl Container {
             ContainerKind::Beacon => quick_move_beacon(from, &mut stack, &mut stacks),
             ContainerKind::Horse => {
                 let is_llama = self.horse.as_ref().is_some_and(|h| h.is_llama);
-                quick_move_horse(from, &mut stack, &mut stacks, is_llama)
+                let can_wear_armor = self
+                    .horse
+                    .as_ref()
+                    .is_some_and(|h| h.can_wear_armor);
+                quick_move_horse(from, &mut stack, &mut stacks, is_llama, can_wear_armor)
             }
         };
         if !moved {
@@ -3402,17 +3406,19 @@ fn quick_move_horse(
     stack: &mut ItemStack,
     stacks: &mut [ItemStack],
     is_llama: bool,
+    can_wear_armor: bool,
 ) -> bool {
     let n = stacks.len().saturating_sub(36);
     if from < n {
         return move_item_stack_to(stacks, stack, n, n + 36, true);
     }
     let name = item_name_of(*stack);
-    let armor_ok = if is_llama {
-        name.ends_with("_carpet")
-    } else {
-        name.ends_with("_horse_armor")
-    };
+    let armor_ok = can_wear_armor
+        && if is_llama {
+            name.ends_with("_carpet")
+        } else {
+            name.ends_with("_horse_armor")
+        };
     if armor_ok
         && stacks.get(1).is_some_and(|s| s.is_empty())
         && move_item_stack_to(stacks, stack, 1, 2, false)

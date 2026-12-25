@@ -2517,7 +2517,9 @@ fn mob_vehicle_source(app: &crate::App, index: usize) -> Option<SourceEntity> {
     let mob = app.mobs.get(index)?;
     if let Some(vehicle_index) = mob.ai.riding {
         let vehicle = app.mobs.get(vehicle_index)?;
-        return if crate::entity::mob::is_horse_like(vehicle.kind) {
+        return if crate::entity::mob::is_horse_like(vehicle.kind)
+            || vehicle.kind == crate::entity::registry::MobKind::Camel
+        {
             Some(SourceEntity::Vehicle(
                 crate::world::vehicle::VehicleRef::Horse(vehicle_index),
             ))
@@ -2568,7 +2570,8 @@ fn mob_vehicle_source(app: &crate::App, index: usize) -> Option<SourceEntity> {
 fn mob_passengers(app: &crate::App, index: usize) -> Vec<SourceEntity> {
     let mut out = Vec::new();
     if let Some(mob) = app.mobs.get(index) {
-        if crate::entity::mob::is_horse_like(mob.kind)
+        if (crate::entity::mob::is_horse_like(mob.kind)
+            || mob.kind == crate::entity::registry::MobKind::Camel)
             && app.player.as_ref().and_then(|p| p.riding)
                 == Some(crate::world::vehicle::VehicleRef::Horse(index))
         {

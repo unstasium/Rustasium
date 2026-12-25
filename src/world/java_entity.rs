@@ -1655,7 +1655,9 @@ fn uuid_from_java_string(s: &str) -> Option<[i32; 4]> {
 /// `Tame`, `Owner`, `Temper`, `SaddleItem`, `ArmorItem`, `ChestedHorse`,
 /// `Items`.
 fn apply_horse_nbt(raw: &Tag, mob: &mut Mob) {
-    if !crate::entity::mob::is_horse_like(mob.kind) {
+    // Le chameau étend `AbstractHorse` en Vanilla (attributs, `Tame`,
+    // `SaddleItem`, `LastPoseTick`) sans être un cheval à coffre.
+    if !crate::entity::mob::is_horse_like(mob.kind) && mob.kind != MobKind::Camel {
         return;
     }
     if let Some(tamed) = raw.get("Tame").and_then(nbt_bool) {
@@ -1747,7 +1749,7 @@ fn apply_horse_nbt(raw: &Tag, mob: &mut Mob) {
 /// Écrit `Tame`, `Owner`, `SaddleItem`, `ArmorItem`, `ChestedHorse` et
 /// `Items` (slots non vides uniquement, comme Vanilla).
 fn write_horse_tags(nbt: &mut Tag, mob: &Mob) {
-    if !crate::entity::mob::is_horse_like(mob.kind) {
+    if !crate::entity::mob::is_horse_like(mob.kind) && mob.kind != MobKind::Camel {
         return;
     }
     // `Attributes` : ne réécrit que les trois attributs du cheval, en
@@ -2346,6 +2348,17 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
                 }
             }
         }
+        MobKind::Camel => {
+            // `Camel.readAdditionalSaveData` : `LastPoseTick` (négatif = assis).
+            let tick = raw.get("LastPoseTick").and_then(|tag| match tag {
+                Tag::Long(v) => Some(*v),
+                Tag::Int(v) => Some(*v as i64),
+                _ => None,
+            });
+            if let (Some(tick), Some(st)) = (tick, mob.camel.as_mut()) {
+                st.last_pose_change_tick = tick;
+            }
+        }
         MobKind::Panda => {
             // `Panda.readAdditionalSaveData` : `MainGene`/`HiddenGene`.
             if let Some(name) = raw.get("MainGene").and_then(Tag::as_str) {
@@ -2589,6 +2602,15 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
                     "variant",
                     Tag::String(format!("minecraft:{}", variant.name())),
                 );
+            }
+        }
+        MobKind::Camel => {
+            if fill_defaults || mob.camel.is_some() {
+                let tick = mob
+                    .camel
+                    .as_ref()
+                    .map_or(947, |st| st.last_pose_change_tick);
+                nbt.set("LastPoseTick", Tag::Long(tick));
             }
         }
         _ => {}
@@ -7512,6 +7534,55 @@ mod tests {
         apply_variant_nbt(&compound(&[("ChestedHorse", Tag::Byte(1))]), &mut bare);
         assert_eq!(bare.llama_strength(), 1);
         assert_eq!(bare.horse_storage.len(), 3);
+    }
+
+    /// Chameau (`AbstractHorse` + `Camel.readAdditionalSaveData`) : `Tame`,
+    /// `SaddleItem`, `Attributes`, `LastPoseTick` relus/écrits.
+    #[test]
+    fn camel_saddle_attributs_et_last_pose_tick_java_roundtrip() {
+        data();
+        let saddle = compound(&[
+            ("id", Tag::String("minecraft:saddle".to_string())),
+            ("Count", Tag::Byte(1)),
+        ]);
+        let attrs = Tag::List {
+            elem_type: 10,
+            items: vec![
+                compound(&[
+                    ("Name", Tag::String("minecraft:generic.movement_speed".to_string())),
+                    ("Base", Tag::Double(0.09)),
+                ]),
+                compound(&[
+                    ("Name", Tag::String("minecraft:horse.jump_strength".to_string())),
+                    ("Base", Tag::Double(0.42)),
+                ]),
+            ],
+        };
+        let raw = compound(&[
+            ("Tame", Tag::Byte(1)),
+            ("SaddleItem", saddle),
+            ("LastPoseTick", Tag::Long(-42)),
+            ("Attributes", attrs),
+        ]);
+        let mut camel = mob_of(MobKind::Camel);
+        apply_variant_nbt(&raw, &mut camel);
+        assert!(camel.horse_tamed);
+        assert!(camel.horse_saddled);
+        assert!((camel.horse_movement_speed - 0.09).abs() < 1e-6);
+        assert!((camel.horse_jump_strength - 0.42).abs() < 1e-6);
+        let st = camel.camel.as_ref().unwrap();
+        assert_eq!(st.last_pose_change_tick, -42);
+        assert!(st.is_sitting());
+
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &camel);
+        assert_eq!(out.get("LastPoseTick"), Some(&Tag::Long(-42)));
+        assert_eq!(out.get("Tame").and_then(nbt_bool), Some(true));
+        assert!(out.get("SaddleItem").is_some());
+        let attrs = out.get("Attributes").and_then(Tag::as_list).unwrap();
+        assert!(attrs.iter().any(|e| {
+            e.get("Name").and_then(Tag::as_str) == Some("minecraft:generic.movement_speed")
+                && matches!(e.get("Base"), Some(Tag::Double(v)) if (*v - 0.09).abs() < 1e-6)
+        }));
     }
 
     /// Grenouille : `variant` lu/écrit ; têtard : `Age` lu/écrit (pas de
