@@ -163,7 +163,6 @@ impl App {
             experiments_prev: GameState::CreateWorld,
             lan_state: sharetolan::ShareToLanState::new(0, false),
             chat_unread: false,
-            last_pressure_plate: None,
             portal_state: crate::world::block::portal::PortalTravelState::new(),
             chat_scroll: 0,
             stats_scroll: 0.0,

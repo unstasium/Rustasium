@@ -341,6 +341,10 @@ impl RedstoneWorld for Grid {
                 .collect()
         })
     }
+
+    fn all_trigger_contacts(&self) -> Vec<EntityContact> {
+        self.entities.clone().unwrap_or_default()
+    }
 }
 
 impl ContainerSignal for Grid {
@@ -3948,4 +3952,72 @@ fn capteur_sculk_calibre_filtre_la_face() {
     assert_eq!(power::strong_power(&world, sensor, Dir::Up, true), 9);
     assert_eq!(power::strong_power(&world, sensor, Dir::Down, true), 0);
     assert_eq!(power::strong_power(&world, sensor, Dir::South, true), 0);
+}
+
+// ── Déclencheurs automatiques via AABB des entités ───────────────────────────
+
+/// `process_entity_triggers` (`Entity.checkInsideBlocks`) : parcourt l'AABB de
+/// chaque entité et appelle `entityInside` sur les plaques/fils recouverts,
+/// sans que l'appelant connaisse les blocs. Vérifie plaque MOBS (mob vivant),
+/// plaque bois (item), relâche après tick planifié, et fil de déclenchement.
+#[test]
+fn process_entity_triggers_declenche_plaques_et_fils() {
+    setup();
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    place(
+        &mut world,
+        &mut ticks,
+        (10, 0, 0),
+        st("stone_pressure_plate", &[("powered", "false")]),
+    );
+    place(
+        &mut world,
+        &mut ticks,
+        (13, 0, 0),
+        st("oak_pressure_plate", &[("powered", "false")]),
+    );
+    build_tripwire(&mut world, &mut ticks);
+    world.entities = Some(vec![]);
+
+    // Aucune entité : rien ne s'active.
+    process_entity_triggers(&mut world, &mut ticks);
+    assert_eq!(prop_of(&world, (10, 0, 0), "powered"), Some("false"));
+    assert_eq!(prop_of(&world, (2, 0, 0), "powered"), Some("false"));
+
+    // Un item (non vivant) : plaque MOBS non pressée, plaque bois pressée.
+    world.entities = Some(vec![
+        contact_box([10.3, 0.0, 0.3], [10.5, 0.2, 0.5], false),
+        contact_box([13.3, 0.0, 0.3], [13.5, 0.2, 0.5], false),
+    ]);
+    process_entity_triggers(&mut world, &mut ticks);
+    assert_eq!(
+        prop_of(&world, (10, 0, 0), "powered"),
+        Some("false"),
+        "plaque pierre : un item ne déclenche pas"
+    );
+    assert_eq!(
+        prop_of(&world, (13, 0, 0), "powered"),
+        Some("true"),
+        "plaque bois : tout item déclenche"
+    );
+
+    // Un mob vivant sur la plaque de pierre et sur le fil : les deux
+    // s'activent (le fil via `updateSource` alimente les crochets).
+    world.entities = Some(vec![
+        contact_box([10.3, 0.0, 0.3], [10.5, 1.8, 0.5], true),
+        contact_box([2.3, 0.0, 0.3], [2.5, 1.8, 0.5], true),
+    ]);
+    process_entity_triggers(&mut world, &mut ticks);
+    assert_eq!(prop_of(&world, (10, 0, 0), "powered"), Some("true"));
+    assert_eq!(prop_of(&world, (2, 0, 0), "powered"), Some("true"));
+    assert_eq!(prop_of(&world, (0, 0, 0), "attached"), Some("true"));
+
+    // Entités parties : les ticks planifiés (20 pour la plaque, 10 pour le
+    // fil) relâchent tout.
+    world.entities = Some(vec![]);
+    run(&mut world, &mut ticks, 20);
+    assert_eq!(prop_of(&world, (10, 0, 0), "powered"), Some("false"));
+    assert_eq!(prop_of(&world, (13, 0, 0), "powered"), Some("false"));
+    assert_eq!(prop_of(&world, (2, 0, 0), "powered"), Some("false"));
 }

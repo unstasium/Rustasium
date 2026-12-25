@@ -884,6 +884,9 @@ impl World {
         let dirty;
         {
             let mut adapter = crate::redstone::integration::WorldRedstone::new(self);
+            // `Entity.checkInsideBlocks` : plaques de pression et fils de
+            // déclenchement d'abord (avant les ticks planifiés de blocs).
+            crate::redstone::process_entity_triggers(&mut adapter, &mut ticks);
             crate::redstone::tick(&mut adapter, &mut ticks);
             dirty = std::mem::take(&mut adapter.dirty);
         }

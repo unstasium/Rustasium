@@ -785,7 +785,6 @@ impl App {
         if !loaded.java_entities.is_empty() {
             self.spawn_java_entities(&loaded.java_entities);
         }
-        self.last_pressure_plate = None;
         // L'état redstone vit désormais dans le `World` : le nouveau monde
         // (`world_arc`) repart donc avec un réseau neuf, rien à réinitialiser
         // ici.

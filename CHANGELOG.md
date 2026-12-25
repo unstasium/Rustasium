@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+### Redstone : déclencheurs sensibles aux entités, wagonnets sur rails et détecteur de lumière
+- **Plaques de pression et fils de déclenchement** (`redstone/mod.rs`,
+  `redstone/integration.rs`, `app/frame.rs`, `app/mobs.rs`) : nouveau
+  `RedstoneWorld::all_trigger_contacts` et `process_entity_triggers`
+  (`Entity.checkInsideBlocks`) appelés par `World::tick_redstone` avant les
+  ticks planifiés. L'app publie avant chaque `World::tick` un instantané
+  (`App::publish_redstone_entity_snapshots`) des mobs vivants, items, armor
+  stands, bateaux, wagonnets et projectiles (AABB Vanilla ; chauves-souris et
+  armor stands marqueurs `isIgnoringBlockTriggers()` exclus). Les plaques
+  pondérées comptent alors réellement les entités présentes (or/fer), les
+  plaques pierre/pierre noire n'acceptent que les vivants, les plaques bois
+  tout le monde, et les fils de déclenchement (pièges des temples de la
+  jungle inclus) s'activent au passage puis se relâchent par leurs ticks
+  planifiés (20/10 ticks). Suppression de l'ancien forçage joueur-seul
+  `update_pressure_plates`/`last_pressure_plate` (qui saturait les plaques
+  pondérées à 15).
+- **Rails détecteurs/activateurs avec wagonnets** : `Minecart` mémorise
+  `rail_pos` ; `tick_vehicles` appelle `World::redstone_minecart_pass`
+  (`on_minecart_pass`) pour les rails détecteurs et activateurs traversés.
+  Sondes thread-local `MinecartProbe` publiées par l'app
+  (`set_minecart_probes`) : `minecart_on_rail` (AABB 0,98 × 0,7), sortie
+  analogique des wagonnets-coffres/entonnoirs (`minecart_analog_output`,
+  `signal_from_slots`) ; le rail détecteur écrit `powered=true` et reste
+  alimenté tant que le wagonnet est présent (re-vérification 20 ticks), puis
+  retombe. L'effet activateur (amorçage TNT, désactivation entonnoir) reste
+  appliqué par `Minecart::tick` qui lit `powered`.
+- **Détecteur de lumière du jour** : clic droit branché
+  (`DaylightDetectorBlock.use` → `World::redstone_cycle_daylight` →
+  `cycle_inverted`, `mayBuild` requis) ; `sun_angle` lit l'heure Vanilla
+  réelle (`environment::time_of_day` × 2π, défaut midi 0,0) et
+  `sky_darken` applique la formule `Level.updateSkyBrightness`
+  (`(1 − d2 × d0 × d1) × 11`, pluie `d0 = 1 − 5/16`, orage non exposé = 1,0).
+  La puissance suit désormais progressivement l'angle du soleil au lieu de
+  sauter de 0 à 15.
+- **Tests** : `process_entity_triggers_declenche_plaques_et_fils`,
+  `rails_detecteurs_et_wagonnets_du_monde_reel`,
+  `detecteur_lumiere_clic_et_angle_solaire_reel` ; suite complète
+  4556 passés sur 4557 (l'unique échec
+  `villageois_ramassage_et_trade_with_villager_dans_update_mobs` est un
+  flaky parallèle, vert seul en 2,4 s).
+- **Écarts restants** : la forme des rails n'est toujours pas recalculée
+  automatiquement (`RailState`) ; pas de `canPlaceAt` pour poudre/torche sans
+  support ; les wagonnets-restes (spawner/commande) n'ont pas de sortie
+  analogique propre ; le joueur n'est pas marqué spectateur dans
+  `all_trigger_contacts` (le mode spectateur n'a pas de collision, mais ses
+  contacts ne sont pas filtrés par le noyau).
+
 ### Tortue : objectifs complets, ponte et persistance (`Turtle.java`)
 - **Objectifs IA** (`entity/ai/mod.rs`, `ai/tables.rs`, `entity/mob.rs`) :
   `TurtleLayEgg` (priorité 1, `MoveToBlockGoal` 1.0/16 : cible sable + air

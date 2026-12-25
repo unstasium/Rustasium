@@ -13,12 +13,15 @@
 //   · `container_signal` → `block_entity::container_signal_at`
 //     (`AbstractContainerMenu.getRedstoneSignalFromContainer`) : les
 //     comparateurs lisent enfin les conteneurs du monde réel ;
-//   · `entity_contacts` → joueur (`block_entity::spawner::player_position`,
-//     AABB 0,6 × 1,8) + entités supplémentaires thread-local
-//     ([`set_extra_trigger_entities`], pour mobs/items/armures/projectiles
-//     injectés par l'appelant) : plaques de pression et fil de déclenchement.
-//     L'app ne remplit pas encore la liste supplémentaire (écart de câblage
-//     hors périmètre de ce module).
+//   · `entity_contacts`/`all_trigger_contacts` → joueur
+//     (`block_entity::spawner::player_position`, AABB 0,6 × 1,8) + entités
+//     supplémentaires thread-local ([`set_extra_trigger_entities`]) publiées
+//     par `App::publish_redstone_entity_snapshots` avant chaque `World::tick`
+//     (mobs, items, armures, bateaux, wagonnets, projectiles) : plaques de
+//     pression et fil de déclenchement ;
+//   · `minecart_on_rail`/`minecart_analog_output` → sondes de wagonnets
+//     thread-local ([`set_minecart_probes`]) ; `World::redstone_minecart_pass`
+//     branche `on_minecart_pass` sur les rails détecteurs/activateurs.
 use std::cell::RefCell;
 
 use super::{ContainerSignal, EntityAabb, EntityContact, Pos, RedstoneWorld};
@@ -52,16 +55,52 @@ impl<'a> WorldRedstone<'a> {
 
 thread_local! {
     /// Entités supplémentaires vues par les déclencheurs de blocs (mobs,
-    /// items, armures, projectiles…). Le joueur est ajouté séparément depuis
-    /// `spawner::player_position` : ne pas le dupliquer ici.
+    /// items, armures, wagonnets, projectiles…). Le joueur est ajouté
+    /// séparément depuis `spawner::player_position` : ne pas le dupliquer ici.
     static EXTRA_TRIGGER_ENTITIES: RefCell<Vec<EntityContact>> = RefCell::new(Vec::new());
+    /// Instantané des wagonnets exposés au noyau redstone (`minecart_on_rail`,
+    /// `minecart_analog_output`) : le `World` ne possède pas les entités, elles
+    /// vivent dans `App`.
+    static MINECART_PROBES: RefCell<Vec<MinecartProbe>> = RefCell::new(Vec::new());
+}
+
+/// Instantané d'un wagonnet vu par les rails détecteurs/activateurs
+/// (`DetectorRailBlock`/`ActivatorRailBlock`). Construit par l'app depuis
+/// `world::vehicle::Minecart`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MinecartProbe {
+    /// AABB de l'entité (`EntityType.MINECART` : 0,98 × 0,7).
+    pub aabb_min: [f32; 3],
+    pub aabb_max: [f32; 3],
+    /// Type Vanilla (TNT, entonnoir, bloc de commande…).
+    pub kind: super::MinecartKind,
+    /// Sortie analogique du wagonnet-conteneur (`getComparatorOutput`), 0..=15.
+    pub analog_output: Option<u8>,
+}
+
+impl MinecartProbe {
+    /// Construit la sonde d'un wagonnet à `position` (pieds), largeur 0,98 et
+    /// hauteur 0,7 Vanilla (`EntityType.MINECART.sized(0.98F, 0.7F)`).
+    pub fn new(
+        position: [f32; 3],
+        kind: super::MinecartKind,
+        analog_output: Option<u8>,
+    ) -> Self {
+        let half = 0.98 * 0.5;
+        Self {
+            aabb_min: [position[0] - half, position[1], position[2] - half],
+            aabb_max: [position[0] + half, position[1] + 0.7, position[2] + half],
+            kind,
+            analog_output,
+        }
+    }
 }
 
 /// Remplace la liste thread-local des entités supplémentaires exposées aux
 /// plaques de pression et au fil de déclenchement (`RedstoneWorld::
-/// entity_contacts`). L'app appelante peut y publier un instantané des mobs,
-/// items, armures et projectiles de la dimension courante avant le tick
-/// redstone (câblage app hors périmètre de ce module ; le joueur vient déjà de
+/// entity_contacts`, `all_trigger_contacts`). L'app y publie un instantané des
+/// mobs, items, armures, wagonnets, bateaux et projectiles de la dimension
+/// courante avant chaque tick du monde (le joueur vient de
 /// `spawner::player_position`).
 pub fn set_extra_trigger_entities(entities: Vec<EntityContact>) {
     EXTRA_TRIGGER_ENTITIES.with(|slot| *slot.borrow_mut() = entities);
@@ -70,6 +109,17 @@ pub fn set_extra_trigger_entities(entities: Vec<EntityContact>) {
 /// Vide la liste thread-local des entités supplémentaires.
 pub fn clear_extra_trigger_entities() {
     EXTRA_TRIGGER_ENTITIES.with(|slot| slot.borrow_mut().clear());
+}
+
+/// Remplace l'instantané thread-local des wagonnets (rails détecteurs et
+/// activateurs).
+pub fn set_minecart_probes(probes: Vec<MinecartProbe>) {
+    MINECART_PROBES.with(|slot| *slot.borrow_mut() = probes);
+}
+
+/// Vide l'instantané thread-local des wagonnets.
+pub fn clear_minecart_probes() {
+    MINECART_PROBES.with(|slot| slot.borrow_mut().clear());
 }
 
 impl<'a> RedstoneWorld for WorldRedstone<'a> {
@@ -174,25 +224,31 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
         }
     }
 
-    /// Le moteur ne porte pas d'horloge dans `World` : on s'appuie sur le
-    /// thread-local jour/nuit déjà utilisé par `world::block::environment`
-    /// (`set_daytime`). Jour → zénith (angle 0), nuit → angle PI.
+    /// `Level.getSunAngle(1.0F)` = `getTimeOfDay(1.0F) * 2π`, avec l'heure
+    /// Vanilla poussée par `App::update_environment`
+    /// (`environment::set_time_of_day`). Défaut du thread-local : midi
+    /// (`0.0` → angle 0, zénith).
     fn sun_angle(&self) -> f32 {
-        if crate::world::block::environment::daytime() {
-            0.0
-        } else {
-            std::f32::consts::PI
-        }
+        crate::world::block::environment::time_of_day() * std::f32::consts::TAU
     }
 
-    /// Pluie : assombrissement approché de Vanilla (`getSkyDarken` ≈ 3 pour
-    /// une pluie claire, 0 par beau temps). L'orage n'est pas exposé.
+    /// `Level.updateSkyBrightness` : `(1 − d2 × d0 × d1) × 11` avec
+    /// `d2 = 0,5 + 2 × clamp(cos(timeOfDay × 2π), −0,25, 0,25)`,
+    /// `d0 = 1 − pluie × 5/16`, `d1` (orage) non exposé (1,0).
     fn sky_darken(&self) -> u8 {
-        if crate::world::block::environment::is_raining() {
-            3
+        let rain = if crate::world::block::environment::is_raining() {
+            1.0_f64
         } else {
-            0
-        }
+            0.0_f64
+        };
+        let d0 = 1.0 - rain * 5.0 / 16.0;
+        let d1 = 1.0_f64;
+        let cos = ((crate::world::block::environment::time_of_day() as f64)
+            * std::f64::consts::TAU)
+            .cos()
+            .clamp(-0.25, 0.25);
+        let d2 = 0.5 + 2.0 * cos;
+        ((1.0 - d2 * d0 * d1) * 11.0).max(0.0) as u8
     }
 
     fn dispense(&mut self, pos: Pos) -> bool {
@@ -219,28 +275,90 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
     /// monde expose les entités (liste éventuellement vide).
     ///
     /// Écart documenté : le joueur vient de `spawner::player_position` (pas de
-    /// drapeau spectateur) ; les mobs/items/armures/projectiles de l'app ne
-    /// sont pas encore publiés dans la liste supplémentaire (câblage app hors
-    /// périmètre).
+    /// drapeau spectateur ; l'app ne publie pas le joueur dans la liste).
     fn entity_contacts(&self, area: EntityAabb) -> Option<Vec<EntityContact>> {
         let mut out = Vec::new();
-        EXTRA_TRIGGER_ENTITIES.with(|slot| {
-            for contact in slot.borrow().iter() {
-                if contact.aabb.intersects(&area) {
-                    out.push(*contact);
-                }
+        for contact in self.all_trigger_contacts() {
+            if contact.aabb.intersects(&area) {
+                out.push(contact);
             }
+        }
+        Some(out)
+    }
+
+    fn all_trigger_contacts(&self) -> Vec<EntityContact> {
+        let mut out = Vec::new();
+        EXTRA_TRIGGER_ENTITIES.with(|slot| {
+            out.extend(slot.borrow().iter().copied());
         });
         if let Some(p) = crate::world::block_entity::spawner::player_position() {
             let player = EntityAabb::new(
                 [p[0] - 0.3, p[1], p[2] - 0.3],
                 [p[0] + 0.3, p[1] + 1.8, p[2] + 0.3],
             );
-            if player.intersects(&area) {
-                out.push(EntityContact::new(player, true));
-            }
+            out.push(EntityContact::new(player, true));
         }
-        Some(out)
+        out
+    }
+
+    fn minecart_on_rail(&self, pos: Pos) -> bool {
+        let rail = EntityAabb::new(
+            [pos.0 as f64, pos.1 as f64, pos.2 as f64],
+            [pos.0 as f64 + 1.0, pos.1 as f64 + 1.0, pos.2 as f64 + 1.0],
+        );
+        MINECART_PROBES.with(|slot| {
+            slot.borrow().iter().any(|probe| {
+                let cart = EntityAabb::new(
+                    [
+                        probe.aabb_min[0] as f64,
+                        probe.aabb_min[1] as f64,
+                        probe.aabb_min[2] as f64,
+                    ],
+                    [
+                        probe.aabb_max[0] as f64,
+                        probe.aabb_max[1] as f64,
+                        probe.aabb_max[2] as f64,
+                    ],
+                );
+                cart.intersects(&rail)
+            })
+        })
+    }
+
+    fn minecart_analog_output(&self, pos: Pos) -> Option<u8> {
+        let rail = EntityAabb::new(
+            [pos.0 as f64, pos.1 as f64, pos.2 as f64],
+            [pos.0 as f64 + 1.0, pos.1 as f64 + 1.0, pos.2 as f64 + 1.0],
+        );
+        MINECART_PROBES.with(|slot| {
+            slot.borrow().iter().find_map(|probe| {
+                let cart = EntityAabb::new(
+                    [
+                        probe.aabb_min[0] as f64,
+                        probe.aabb_min[1] as f64,
+                        probe.aabb_min[2] as f64,
+                    ],
+                    [
+                        probe.aabb_max[0] as f64,
+                        probe.aabb_max[1] as f64,
+                        probe.aabb_max[2] as f64,
+                    ],
+                );
+                if cart.intersects(&rail) {
+                    probe.analog_output
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    fn activate_minecart(&mut self, pos: Pos, kind: super::MinecartKind) -> bool {
+        let _ = kind;
+        // L'effet (amorçage TNT, désactivation entonnoir) est appliqué par
+        // `world::vehicle::Minecart::tick` qui lit `powered` sur le rail ;
+        // l'activation redstone indique seulement qu'un wagonnet occupe le rail.
+        self.minecart_on_rail(pos)
     }
 
     /// `TripWireBlock.checkPressed` : le joueur (AABB 0,6 × 1,8) ou une entité
@@ -411,6 +529,36 @@ impl crate::world::world::World {
         result.map(|subtract| (dirty, subtract))
     }
 
+    /// `DetectorRailBlock`/`ActivatorRailBlock.onMinecartPass` pour un
+    /// wagonnet de l'app à `pos` : met à jour le rail détecteur (`powered`,
+    /// sortie analogique lue via les sondes) ou appelle
+    /// [`RedstoneWorld::activate_minecart`]. Renvoie les chunks à re-mailler.
+    pub fn redstone_minecart_pass(
+        &mut self,
+        pos: Pos,
+        kind: crate::redstone::MinecartKind,
+    ) -> (bool, Vec<(i32, i32)>) {
+        let mut ticks = std::mem::take(&mut self.redstone_ticks);
+        let mut adapter = WorldRedstone::new(self);
+        let ok = crate::redstone::on_minecart_pass(&mut adapter, &mut ticks, pos, kind);
+        let dirty = std::mem::take(&mut adapter.dirty);
+        drop(adapter);
+        self.redstone_ticks = ticks;
+        (ok, dirty)
+    }
+
+    /// Clic droit sur un détecteur de lumière du jour
+    /// (`DaylightDetectorBlock.use`) : bascule `inverted` et recalcule
+    /// immédiatement `power`. Renvoie `false` si `pos` n'en est pas un.
+    pub fn redstone_cycle_daylight(&mut self, pos: Pos) -> bool {
+        let mut ticks = std::mem::take(&mut self.redstone_ticks);
+        let mut adapter = WorldRedstone::new(self);
+        let ok = super::cycle_inverted(&mut adapter, &mut ticks, pos);
+        drop(adapter);
+        self.redstone_ticks = ticks;
+        ok
+    }
+
     /// `NoteBlock.setInstrument` : recalcule l'instrument d'un bloc de note
     /// selon les blocs au-dessus/en dessous (placement posé par le joueur).
     pub fn update_note_block_instrument(&mut self, pos: Pos) -> Vec<(i32, i32)> {
@@ -441,6 +589,15 @@ mod tests {
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let _ = crate::redstone::install_block_registry(
+            crate::minecraft_data::id_by_name,
+            crate::minecraft_data::block_name,
+        );
+        let _ = crate::redstone::install_state_accessors(
+            crate::world::block::property,
+            crate::world::block::state_with_over,
+            crate::world::block::default_state,
+        );
     }
 
     /// Monde à un chunk vide (pas de worldgen : tests rapides et déterministes).
@@ -610,5 +767,116 @@ mod tests {
         }
         crate::world::block_entity::spawner::set_player_position(None);
         clear_extra_trigger_entities();
+    }
+
+    /// Rails détecteurs/activateurs du monde réel : les sondes de wagonnets
+    /// (`set_minecart_probes`) alimentent `minecart_on_rail` et la sortie
+    /// analogique ; `redstone_minecart_pass` met `powered=true`, puis le tick
+    /// planifié (20 ticks) relâche quand le wagonnet n'est plus là.
+    #[test]
+    fn rails_detecteurs_et_wagonnets_du_monde_reel() {
+        data();
+        let _guard = block_entity::test_lock();
+        let clear = || {
+            set_extra_trigger_entities(Vec::new());
+            clear_minecart_probes();
+        };
+        let mut world = empty_world(4);
+        let rail_pos = (2000, 64, 2000);
+        let rail_id = crate::minecraft_data::id_by_name("detector_rail").unwrap();
+        let rail_state = crate::world::block::default_state(rail_id);
+        world.set_state_world(rail_pos.0, rail_pos.1, rail_pos.2, rail_state);
+        assert_eq!(
+            crate::world::block::property(rail_state, "powered"),
+            Some("false")
+        );
+
+        // Wagonnet au-dessus du rail : présent + sortie analogique de coffre.
+        set_minecart_probes(vec![MinecartProbe::new(
+            [2000.5, 64.0, 2000.5],
+            crate::redstone::MinecartKind::Normal,
+            Some(7),
+        )]);
+        {
+            let adapter = WorldRedstone::new(&mut world);
+            assert!(adapter.minecart_on_rail(rail_pos));
+            assert_eq!(adapter.minecart_analog_output(rail_pos), Some(7));
+            assert!(!adapter.minecart_on_rail((2002, 64, 2000)));
+        }
+        let (changed, _dirty) =
+            world.redstone_minecart_pass(rail_pos, crate::redstone::MinecartKind::Normal);
+        assert!(changed, "rail détecteur bascule");
+        let powered = world.get_state_world(rail_pos.0, rail_pos.1, rail_pos.2);
+        assert_eq!(
+            crate::world::block::property(powered, "powered"),
+            Some("true")
+        );
+
+        // Wagonnet retiré : la re-vérification planifiée (20 ticks) relâche
+        // le rail (le tick de monde draine la file redstone).
+        clear();
+        for _ in 0..21 {
+            world.tick();
+        }
+        let released = world.get_state_world(rail_pos.0, rail_pos.1, rail_pos.2);
+        assert_eq!(
+            crate::world::block::property(released, "powered"),
+            Some("false")
+        );
+        clear();
+    }
+
+    /// Détecteur de lumière du jour : clic droit (`cycle_inverted`) et
+    /// formule `getSunAngle`/`getSkyDarken` depuis l'heure Vanilla poussée
+    /// par `environment::set_time_of_day`.
+    #[test]
+    fn detecteur_lumiere_clic_et_angle_solaire_reel() {
+        data();
+        let _guard = block_entity::test_lock();
+        let mut world = empty_world(5);
+        let pos = (2004, 64, 2000);
+        let id = crate::minecraft_data::id_by_name("daylight_detector").unwrap();
+        let state = crate::world::block::default_state(id);
+        world.set_state_world(pos.0, pos.1, pos.2, state);
+
+        // Midi (0,0) : angle 0, ciel clair non assombri.
+        crate::world::block::environment::set_time_of_day(0.0);
+        crate::world::block::environment::set_raining(false);
+        {
+            let adapter = WorldRedstone::new(&mut world);
+            assert!(adapter.sun_angle().abs() < 1e-6);
+            assert_eq!(adapter.sky_darken(), 0);
+        }
+        // Pluie à midi : assombrissement Vanilla ≈ 3.
+        crate::world::block::environment::set_raining(true);
+        {
+            let adapter = WorldRedstone::new(&mut world);
+            assert_eq!(adapter.sky_darken(), 3);
+        }
+        crate::world::block::environment::set_raining(false);
+        // Minuit (0,5) : angle π, skyDarken 11.
+        crate::world::block::environment::set_time_of_day(0.5);
+        {
+            let adapter = WorldRedstone::new(&mut world);
+            assert!((adapter.sun_angle() - std::f32::consts::PI).abs() < 1e-5);
+            assert_eq!(adapter.sky_darken(), 11);
+        }
+
+        // Clic droit sur le détecteur : bascule `inverted` + recalcul.
+        crate::world::block::environment::set_time_of_day(0.0);
+        assert!(world.redstone_cycle_daylight(pos));
+        let toggled = world.get_state_world(pos.0, pos.1, pos.2);
+        assert_eq!(
+            crate::world::block::property(toggled, "inverted"),
+            Some("true")
+        );
+        // Non détecteur : refus.
+        let stone_pos = (2005, 64, 2000);
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        world.set_state_world(stone_pos.0, stone_pos.1, stone_pos.2, crate::world::block::default_state(stone));
+        assert!(!world.redstone_cycle_daylight(stone_pos));
+        // Remise à l'état par défaut pour les autres tests du thread.
+        crate::world::block::environment::set_time_of_day(0.0);
+        crate::world::block::environment::set_raining(false);
     }
 }

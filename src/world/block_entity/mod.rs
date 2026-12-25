@@ -1247,7 +1247,7 @@ fn drain_slots(slots: &mut [ItemStack]) -> Vec<ItemStack> {
 /// `AbstractContainerMenu.getRedstoneSignalFromContainer` : signal 0-15 d'un
 /// conteneur selon son remplissage — `floor(remplissage × 14) + (non vide ? 1 : 0)`,
 /// chaque pile comptant `count / min(64, taille de pile)`.
-fn signal_from_slots(slots: &[ItemStack]) -> u8 {
+pub(crate) fn signal_from_slots(slots: &[ItemStack]) -> u8 {
     if slots.is_empty() {
         return 0;
     }

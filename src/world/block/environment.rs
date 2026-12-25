@@ -68,8 +68,8 @@ thread_local! {
     /// Jour (15) / nuit (4) pour la lumière du ciel approchée.
     static DAYTIME: Cell<bool> = const { Cell::new(true) };
     /// Heure du jour Vanilla (`DimensionType.timeOfDay`, 0..1) poussée par
-    /// l'app ; 0,5 par défaut (midi).
-    static TIME_OF_DAY: Cell<f32> = const { Cell::new(0.5) };
+    /// l'app (`App::update_environment`) ; 0,0 par défaut (midi : zénith).
+    static TIME_OF_DAY: Cell<f32> = const { Cell::new(0.0) };
     /// Pluie : état de `Level.isRaining()` (poussé par l'app).
     static RAINING: Cell<bool> = const { Cell::new(false) };
     /// Cache de `Biome.getPrecipitationAt` par `(graine, dimension, x, y
@@ -93,7 +93,7 @@ pub fn set_time_of_day(time: f32) {
     TIME_OF_DAY.with(|c| c.set(time));
 }
 
-/// Heure du jour courante (défaut 0,5).
+/// Heure du jour courante (défaut 0,0 = midi).
 pub fn time_of_day() -> f32 {
     TIME_OF_DAY.with(|c| c.get())
 }

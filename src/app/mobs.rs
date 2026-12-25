@@ -5997,6 +5997,7 @@ impl App {
 
         let mut events: Vec<VehicleEvent> = Vec::new();
         let mut rider_world_pos: Option<(f32, f32, f32, bool)> = None;
+        let mut redstone_dirty: Vec<(i32, i32)> = Vec::new();
         // Objets en main/secondaire : `Pig/Strider.getControllingPassenger`
         // exige `carrot_on_a_stick` / `warped_fungus_on_a_stick` dans l'une
         // des deux mains.
@@ -6024,7 +6025,7 @@ impl App {
         // Équidé sauvage monté : ruades (`RunAroundLikeCrazyGoal`).
         let mut untamed_eject: Option<(Vector3<f32>, Option<&'static str>)> = None;
         let mut untamed_tamed: Option<Vector3<f32>> = None;
-        if let Ok(world) = self.world.lock() {
+        if let Ok(mut world) = self.world.lock() {
             // Même règle que les mobs : une entité d'un chunk déchargé n'est
             // pas tickée (Vanilla `EntityTickList`). Sinon le bateau/wagonnet
             // laissé derrière tombait à travers le vide.
@@ -6041,11 +6042,34 @@ impl App {
                 }
                 events.extend(boat.tick(&world));
             }
+            // Rails détecteurs/activateurs traversés ce tick
+            // (`onMinecartPass`) : appliqués après le tick des wagonnets.
+            let mut rail_passes: Vec<((i32, i32, i32), crate::redstone::MinecartKind)> =
+                Vec::new();
             for minecart in &mut self.worlds.minecarts {
                 if !loaded(minecart.position) {
                     continue;
                 }
                 events.extend(minecart.tick(&world));
+                if let (Some(pos), Some(info)) = (minecart.rail_pos, minecart.rail) {
+                    if matches!(
+                        info.kind,
+                        crate::world::vehicle::RailKind::Detector
+                            | crate::world::vehicle::RailKind::Activator
+                    ) {
+                        use crate::world::vehicle::MinecartKind as VK;
+                        let kind = match minecart.kind {
+                            VK::Tnt => crate::redstone::MinecartKind::Tnt,
+                            VK::CommandBlock => crate::redstone::MinecartKind::CommandBlock,
+                            VK::Hopper => crate::redstone::MinecartKind::Hopper,
+                            VK::Spawner => crate::redstone::MinecartKind::Spawner,
+                            VK::Rideable | VK::Chest | VK::Furnace => {
+                                crate::redstone::MinecartKind::Normal
+                            }
+                        };
+                        rail_passes.push((pos, kind));
+                    }
+                }
                 // `MinecartHopper.tick` : aspiration du conteneur au-dessus
                 // et des `ItemEntity` proches (`suckInItems`).
                 if minecart.kind == crate::world::vehicle::MinecartKind::Hopper {
@@ -6054,6 +6078,17 @@ impl App {
                         &mut self.items,
                         Some(&world),
                     );
+                }
+            }
+            if !rail_passes.is_empty() {
+                // Sondes à jour (positions après tick) pour
+                // `minecart_on_rail`/la sortie analogique lue par le rail
+                // détecteur (`check_pressed`).
+                let probes = self.collect_minecart_probes();
+                crate::redstone::integration::set_minecart_probes(probes);
+                for (pos, kind) in rail_passes {
+                    let (_, dirty) = world.redstone_minecart_pass(pos, kind);
+                    redstone_dirty.extend(dirty);
                 }
             }
             // Cheval monté : `LivingEntity.travel` (branche montée). L'IA
@@ -6320,6 +6355,13 @@ impl App {
                 None => {}
             }
         }
+        if !redstone_dirty.is_empty() {
+            if let Some(mesher) = &self.mesher {
+                for key in redstone_dirty {
+                    mesher.request_mesh(key);
+                }
+            }
+        }
         // Wagonnet-entonnoir ouvert : reporter les slots éventuellement
         // remplis par l'aspiration (`hopper_minecart_suck`) dans le menu.
         if let Some(c) = self.container.as_mut() {
@@ -6393,6 +6435,117 @@ impl App {
             let drain = self.worlds.vehicle_events.len() - 128;
             self.worlds.vehicle_events.drain(0..drain);
         }
+    }
+
+    /// Sondes des wagonnets de l'app pour le noyau redstone (rails détecteurs
+    /// et sortie analogique des wagonnets-conteneurs).
+    fn collect_minecart_probes(&self) -> Vec<crate::redstone::integration::MinecartProbe> {
+        use crate::redstone::integration::MinecartProbe;
+        use crate::world::vehicle::MinecartKind as VK;
+        let mut probes = Vec::with_capacity(self.worlds.minecarts.len());
+        for cart in &self.worlds.minecarts {
+            let kind = match cart.kind {
+                VK::Tnt => crate::redstone::MinecartKind::Tnt,
+                VK::CommandBlock => crate::redstone::MinecartKind::CommandBlock,
+                VK::Hopper => crate::redstone::MinecartKind::Hopper,
+                VK::Spawner => crate::redstone::MinecartKind::Spawner,
+                VK::Rideable | VK::Chest | VK::Furnace => {
+                    crate::redstone::MinecartKind::Normal
+                }
+            };
+            let analog_output = match cart.kind {
+                VK::Chest | VK::Hopper => Some(
+                    crate::world::block_entity::signal_from_slots(&cart.inventory),
+                ),
+                _ => None,
+            };
+            probes.push(MinecartProbe::new(
+                [cart.position.x, cart.position.y, cart.position.z],
+                kind,
+                analog_output,
+            ));
+        }
+        probes
+    }
+
+    /// Publie les entités de l'app dans les instantanés thread-local lus par
+    /// `redstone::integration::WorldRedstone` pendant `World::tick` :
+    ///   · `set_extra_trigger_entities` : mobs vivants, items, armor stands,
+    ///     bateaux, wagonnets et projectiles (`Entity.checkInsideBlocks` des
+    ///     plaques de pression et fils de déclenchement ; un bat et un armor
+    ///     stand marqueur sont `isIgnoringBlockTriggers()`, cf. Vanilla) ;
+    ///   · `set_minecart_probes` : wagonnets (`DetectorRailBlock.`
+    ///     `getInteractingMinecartOfType` / sortie analogique des conteneurs).
+    ///
+    /// Le joueur est ajouté séparément par `WorldRedstone::all_trigger_contacts`
+    /// depuis `spawner::player_position` (AABB 0,6 × 1,8).
+    pub fn publish_redstone_entity_snapshots(&self) {
+        use crate::redstone::integration::{set_extra_trigger_entities, set_minecart_probes};
+        use crate::redstone::{EntityAabb, EntityContact};
+        let mk = |min: [f32; 3], max: [f32; 3], living: bool, ignoring: bool| EntityContact {
+            aabb: EntityAabb::new(
+                [min[0] as f64, min[1] as f64, min[2] as f64],
+                [max[0] as f64, max[1] as f64, max[2] as f64],
+            ),
+            living,
+            spectator: false,
+            ignoring_block_triggers: ignoring,
+        };
+        let mut contacts: Vec<EntityContact> = Vec::new();
+        for m in &self.mobs {
+            if m.is_dead() {
+                continue;
+            }
+            let a = m.aabb();
+            contacts.push(mk(
+                [a.min.x, a.min.y, a.min.z],
+                [a.max.x, a.max.y, a.max.z],
+                true,
+                m.kind == MobKind::Bat,
+            ));
+        }
+        for item in &self.items {
+            let a = item.aabb();
+            contacts.push(mk(
+                [a.min.x, a.min.y, a.min.z],
+                [a.max.x, a.max.y, a.max.z],
+                false,
+                false,
+            ));
+        }
+        for stand in &self.worlds.armor_stands {
+            let a = stand.aabb();
+            contacts.push(mk(
+                [a.min.x, a.min.y, a.min.z],
+                [a.max.x, a.max.y, a.max.z],
+                true,
+                stand.marker,
+            ));
+        }
+        for boat in &self.worlds.boats {
+            let b = boat.aabb();
+            contacts.push(mk([b[0], b[1], b[2]], [b[3], b[4], b[5]], false, false));
+        }
+        let probes = self.collect_minecart_probes();
+        for probe in &probes {
+            contacts.push(mk(probe.aabb_min, probe.aabb_max, false, false));
+        }
+        crate::entity::mob::projectile::with_projectiles(|list| {
+            for p in list {
+                if p.is_removed() {
+                    continue;
+                }
+                let a = p.aabb();
+                contacts.push(mk(
+                    [a.min.x, a.min.y, a.min.z],
+                    [a.max.x, a.max.y, a.max.z],
+                    false,
+                    false,
+                ));
+            }
+        });
+        set_extra_trigger_entities(contacts);
+        set_minecart_probes(probes);
     }
 
     /// Fait apparaître un bateau (item utilisé, `/summon` futur, test).

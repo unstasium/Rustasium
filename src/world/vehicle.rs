@@ -1113,6 +1113,9 @@ pub struct Minecart {
     pub fuel: i16,
     /// Rail détecté au dernier tick (`None` hors rail).
     pub rail: Option<RailInfo>,
+    /// Position du bloc du rail détecté au dernier tick
+    /// (`ActivatorRailBlock`/`DetectorRailBlock.onMinecartPass`).
+    pub rail_pos: Option<(i32, i32, i32)>,
     /// Un rail détecteur alimenté est sous le wagonnet.
     pub detector_powered: bool,
     /// Un rail activateur alimenté a agi sur le wagonnet à ce tick.
@@ -1165,6 +1168,7 @@ impl Minecart {
             push_z: 0.0,
             fuel: 0,
             rail: None,
+            rail_pos: None,
             detector_powered: false,
             activator_powered: false,
             fuse: None,
@@ -1404,6 +1408,13 @@ impl Minecart {
         self.activator_powered = false;
         let rail = self.rail_under(world);
         self.rail = rail.map(|(_, info)| info);
+        self.rail_pos = rail.map(|(center, _)| {
+            (
+                center.x.floor() as i32,
+                center.y.floor() as i32,
+                center.z.floor() as i32,
+            )
+        });
         self.on_rail = rail.is_some();
 
         if let Some((rail_pos, info)) = rail {

@@ -1334,7 +1334,6 @@ impl App {
                 // `ChestBlockEntity.lidAnimateTick` / `skull::tick_animations`
                 // sont avancés à 20 Hz par le tick des block entities
                 // (`tick_block_entity_step`), pas dans la boucle de physique.
-                self.update_pressure_plates(); // plaques sous le joueur (redstone)
                 // `Gui.tick` : compte à rebours du nom d'item tenu (20 Hz).
                 self.tick_tool_highlight();
                 self.tick_world_clock(); // heure du monde + fin de météo
@@ -1442,8 +1441,15 @@ impl App {
                     world.difficulty = self.worlds.difficulty.min(3) as u8;
                     world.do_warden_spawning =
                         self.game_rules.get("doWardenSpawning") != 0;
+                    // `Entity.checkInsideBlocks` / `DetectorRailBlock` : publie les
+                    // entités de l'app dans les instantanés thread-local lus par
+                    // `WorldRedstone` pendant le tick du monde (plaques, fils de
+                    // déclenchement, wagonnets sur rails).
+                    self.publish_redstone_entity_snapshots();
                     let t_tick = std::time::Instant::now();
                     let keys = world.tick();
+                    crate::redstone::integration::clear_extra_trigger_entities();
+                    crate::redstone::integration::clear_minecart_probes();
                     self.perf_tick_max_ms = self
                         .perf_tick_max_ms
                         .max(t_tick.elapsed().as_secs_f32() * 1000.0);

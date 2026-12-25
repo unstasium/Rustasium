@@ -5469,46 +5469,6 @@ impl App {
         Some((eye_pos, forward))
     }
 
-    /// Effectue **un tick de physique** (1/20 s) à partir des actions du joueur.
-    ///
-    /// Compteurs de statistiques du tick (Vanilla `Player`/`Entity.move`) :
-    /// `play_time`, `sneak_time`, distance (`*_one_cm`, chaîne de modes
-    /// nage > vol créatif > sprint > accroupi > marche) et sauts (`jump`).
-    /// Plaques de pression : la cellule sous les pieds du joueur
-    /// (`BlockPos.containing(x, y - 0.2, z)`) reste pressée tant qu'il est
-    /// dessus ; l'ancienne est relâchée. Les relâches automatiques (boutons,
-    /// plaques pondérées) passent par les ticks planifiés du module redstone.
-    pub fn update_pressure_plates(&mut self) {
-        // Le spectateur n'a aucune collision : plaques non déclenchées.
-        if !self.game_mode.has_collision() {
-            return;
-        }
-        let Some(player) = &self.player else { return };
-        let pos = (
-            player.position.x.floor() as i32,
-            (player.position.y - 0.2).floor() as i32,
-            player.position.z.floor() as i32,
-        );
-        let previous = self.last_pressure_plate;
-        if previous == Some(pos) {
-            return;
-        }
-        let Ok(mut world) = self.world.lock() else {
-            return;
-        };
-        if let Some(old) = previous {
-            world.redstone_set_pressure_plate(old, false);
-        }
-        let (on_plate, dirty) = world.redstone_set_pressure_plate(pos, true);
-        drop(world);
-        self.last_pressure_plate = if on_plate { Some(pos) } else { None };
-        if let Some(mesher) = &self.mesher {
-            for key in dirty {
-                mesher.request_mesh(key);
-            }
-        }
-    }
-
     /// `TheEndGatewayBlockEntity.teleportTick` : tick serveur de **chaque**
     /// passerelle des chunks chargés (âge, cooldown, sélection aléatoire parmi
     /// les entités du bloc, téléportation, `triggerCooldown` à
@@ -13667,6 +13627,18 @@ impl App {
         }
         if name == "repeater" || name == "comparator" {
             return self.use_diode(world, (bx, by, bz), name);
+        }
+        // `DaylightDetectorBlock.use` : `mayBuild`, bascule `inverted` et
+        // recalcul immédiat de `power` (sans son Vanilla).
+        if name == "daylight_detector" {
+            if !self.game_mode.can_place() {
+                return false;
+            }
+            if world.redstone_cycle_daylight((bx, by, bz)) {
+                self.request_remesh(bx, bz);
+                return true;
+            }
+            return false;
         }
         if name == "lectern" {
             return self.use_lectern(world, (bx, by, bz), state);

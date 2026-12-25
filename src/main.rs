@@ -560,8 +560,6 @@ struct App {
     experiments_prev: GameState,
     lan_state: sharetolan::ShareToLanState,
     chat_unread: bool,
-    /// Dernière plaque de pression pressée par le joueur (`None` = aucune).
-    last_pressure_plate: Option<(i32, i32, i32)>,
     /// État du voyage inter-dimensions (`PortalForcer` : cooldown 300 ticks).
     portal_state: world::block::portal::PortalTravelState,
     /// Défilement du chat (nombre de lignes remontées, `ChatComponent.scrollChat`).

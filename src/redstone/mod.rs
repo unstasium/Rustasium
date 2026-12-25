@@ -72,16 +72,23 @@
 //!   surchargeable via les méthodes fournies de [`RedstoneWorld`] ;
 //! - les mises à jour de voisinage sont mises en file de travail bornée
 //!   (`MAX_CASCADE`) au lieu de la récursion Vanilla (mêmes points fixes) ;
-//! - wagonnets non modélisés comme entités : l'appelant fournit leur présence
-//!   (`minecart_on_rail`) et reçoit les activations (`activate_minecart`) ; la
-//!   forme des rails n'est pas recalculée (`RailState`) ;
+//! - wagonnets non possédés par `World` : l'app publie leurs sondes
+//!   (`integration::set_minecart_probes` → `minecart_on_rail`,
+//!   `minecart_analog_output`) et appelle `World::redstone_minecart_pass`
+//!   (`on_minecart_pass` : rail détecteur alimenté, rail activateur) ; l'effet
+//!   de l'activateur (amorçage TNT, entonnoir) reste appliqué par
+//!   `Minecart::tick` qui lit `powered` sur le rail ; la forme des rails n'est
+//!   toujours pas recalculée (`RailState`) ;
 //! - cible/bloc de note : le missile/appelant branche son `onHitBlock` sur
 //!   [`on_projectile_hit`] ; l'audio consomme `note_block_play` ;
 //! - instrument de note approché par nom de bloc (familles), pas par
 //!   `BlockBehaviour.Properties.instrument` ;
-//! - `World` n'ayant pas d'horloge, l'intégration dérive l'angle du soleil du
-//!   thread-local jour/nuit (`environment::set_daytime`) ; l'heure fine
-//!   (`sun_angle_from_day_time`) est prête pour une horloge de monde ;
+//! - heure/météo : l'adaptateur lit l'heure Vanilla poussée par
+//!   `App::update_environment` (`environment::time_of_day`,
+//!   `DimensionType.timeOfDay`) → `sunAngle = timeOfDay × 2π`, et
+//!   `getSkyDarken` par la formule Vanilla (`updateSkyBrightness`, orage non
+//!   exposé = 1,0) ; le détecteur de lumière du jour est cliquable
+//!   (`World::redstone_cycle_daylight` → `cycle_inverted`) ;
 //! - entités des déclencheurs de blocs (plaques de pression, fil de
 //!   déclenchement) : le noyau interroge [`RedstoneWorld::entity_contacts`]
 //!   (AABB monde + `living`/`spectator`/`ignoring_block_triggers`) et applique
@@ -90,9 +97,14 @@
 //!   Sensitivity.MOBS`). L'adaptateur `WorldRedstone` expose le joueur
 //!   (`block_entity::spawner::player_position`, AABB 0,6 × 1,8) et une liste
 //!   thread-local d'entités supplémentaires
-//!   ([`integration::set_extra_trigger_entities`]) pour mobs/items/armures/
-//!   projectiles ; **l'app n'alimente pas encore cette liste** (écart de
-//!   câblage hors périmètre). Les mondes qui n'implémentent pas
+//!   ([`integration::set_extra_trigger_entities`]) que l'app publie avant
+//!   chaque `World::tick` (mobs vivants, items, armor stands, bateaux,
+//!   wagonnets, projectiles ; bat et armure marqueur ignorés comme Vanilla).
+//!   `World::tick_redstone` appelle [`process_entity_triggers`]
+//!   (`Entity.checkInsideBlocks`) avant les ticks planifiés : chaque AABB
+//!   d'entité déclenche les plaques et fils qu'elle recouvre (les plaques
+//!   pondérées comptent alors exactement les entités, et les pièges à fil des
+//!   temples fonctionnent). Les mondes qui n'implémentent pas
 //!   `entity_contacts` (défaut `None`) gardent l'API booléenne historique
 //!   [`set_pressure_plate`], [`on_entity_cross`], [`set_entity_present`] et
 //!   [`RedstoneWorld::entity_on_tripwire`] ;
@@ -375,6 +387,18 @@ pub trait RedstoneWorld {
         None
     }
 
+    /// Toutes les entités actuellement exposées aux déclencheurs de blocs
+    /// (`entityInside` de `BasePressurePlateBlock` et `TripWireBlock`). Le
+    /// noyau parcourt leur AABB et déclenche les plaques/fils recouverts une
+    /// fois par tick (phase redstone, avant les ticks planifiés), reproduisant
+    /// `Entity.checkInsideBlocks` sans que l'appelant connaisse les blocs.
+    ///
+    /// Défaut : vide (mondes de test qui pilotent
+    /// [`on_entity_cross`]/[`set_entity_present`]).
+    fn all_trigger_contacts(&self) -> Vec<EntityContact> {
+        Vec::new()
+    }
+
     /// Vrai si une entité (hors `ignoringBlockTriggers`) intersecte l'AABB du
     /// fil de déclenchement à `pos` (`TripWireBlock.checkPressed`). Hook
     /// historique conservé pour les mondes qui n'implémentent pas
@@ -422,6 +446,60 @@ const MAX_CASCADE: usize = 100_000;
 /// Vrai si le module est câblé (registre de blocs + accesseurs d'états).
 pub(crate) fn ready() -> bool {
     registry::installed() && props::available()
+}
+
+/// `Entity.checkInsideBlocks` pour les déclencheurs redstone : parcourt l'AABB
+/// de chaque entité exposée ([`RedstoneWorld::all_trigger_contacts`]) et
+/// appelle `entityInside` sur les plaques de pression
+/// ([`pressure_plate_entity_inside`]) et les fils de déclenchement
+/// ([`on_entity_cross`]) recouverts. À appeler une fois par tick avant
+/// [`tick`].
+pub fn process_entity_triggers(world: &mut impl RedstoneWorld, ticks: &mut RedstoneTicks) {
+    if !ready() {
+        return;
+    }
+    let contacts = world.all_trigger_contacts();
+    if contacts.is_empty() {
+        return;
+    }
+    let mut positions: Vec<Pos> = Vec::new();
+    for contact in &contacts {
+        if contact.spectator || contact.ignoring_block_triggers {
+            continue;
+        }
+        // `Entity.checkInsideBlocks` : bornes décalées de 1e-7 puis `floor`.
+        let min_x = (contact.aabb.min[0] + 1.0e-7).floor() as i32;
+        let min_y = (contact.aabb.min[1] + 1.0e-7).floor() as i32;
+        let min_z = (contact.aabb.min[2] + 1.0e-7).floor() as i32;
+        let max_x = (contact.aabb.max[0] - 1.0e-7).floor() as i32;
+        let max_y = (contact.aabb.max[1] - 1.0e-7).floor() as i32;
+        let max_z = (contact.aabb.max[2] - 1.0e-7).floor() as i32;
+        // Garde-fou : une AABB dégénérée/absurde ne doit pas balayer le monde.
+        if max_x - min_x > 16 || max_y - min_y > 16 || max_z - min_z > 16 {
+            continue;
+        }
+        for x in min_x..=max_x {
+            for y in min_y..=max_y {
+                for z in min_z..=max_z {
+                    if !positions.contains(&(x, y, z)) {
+                        positions.push((x, y, z));
+                    }
+                }
+            }
+        }
+    }
+    for pos in positions {
+        let state = world.get_state(pos);
+        match registry::kind(world.block_id(state)) {
+            Kind::Plate => {
+                let _ = pressure_plate_entity_inside(world, ticks, pos);
+            }
+            Kind::Tripwire => {
+                let _ = on_entity_cross(world, ticks, pos);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Un tick redstone (à appeler à 20 Hz, après les autres systèmes de tick).
