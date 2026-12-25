@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Commandes : `/spectate [<target> [<player>]]` (SpectateCommand)
+- **Commande** : enregistrée avec les trois formes Vanilla ; erreurs
+  `commands.spectate.self`, `commands.spectate.not_spectator`,
+  `argument.entity.notfound.player` (cible `player` non joueur ou source non
+  joueur), succès `success.started`/`success.stopped`. Sans cible, détache la
+  caméra ; quitter le mode spectateur la détache aussi
+  (`ServerPlayer.setCamera`).
+- **Caméra** : `App.spectate_target` (`CommandEntity`) ; `.Camera.setup`
+  utilise les yeux et la direction de visée de l'entité ciblée (mob interpolé
+  via `prev_position`/`prev_yaw`/`head_pitch`, bateau, wagonnet), avec la vue
+  F5 relative à la cible ; une cible disparue retombe sur le joueur.
+- **Rendu spectateur** : le joueur n'est plus dessiné (corps ni bras 1ʳᵉ
+  personne) en mode spectateur, comme `PlayerRenderer.render`
+  (`isSpectator()`) et `GameRenderer.renderItemInHand`.
+- **Tests** : `spectate_cible_et_arret`,
+  `spectate_camera_pose_suit_la_cible`.
+- **Écarts documentés** : un seul joueur local (`player` doit désigner le
+  joueur local) ; hauteur des yeux des mobs `kind.height() × 0,85` et tangage
+  `head_pitch` ; véhicules sans interpolation et wagonnet sans lacet.
+
 ### Entonnoirs : aspiration d'un conteneur-entité au-dessus (`getContainerAt`)
 - **`HopperBlockEntity.getContainerAt` (branche entité)** : quand aucun block
   entity conteneur n'est présent au-dessus d'un hopper de bloc,

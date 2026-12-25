@@ -49,9 +49,11 @@
 //   /stopsound <targets> [* <sound> | <source> [<sound>]] (StopSoundCommand)
 //   /spreadplayers <center> <spreadDistance> <maxRange> [under <maxHeight>]
 //     <respectTeams> <targets> (SpreadPlayersCommand)
+//   /spectate [<target> [<player>]] (SpectateCommand ; caméra détachée sur
+//     l'entité ciblée, un seul joueur local)
 //
 // Commandes Vanilla 1.20.1 encore non portées : /attribute, /datapack,
-// /debug, /fillbiome, /return, /spectate, et les commandes d'administration
+// /debug, /fillbiome, /return, et les commandes d'administration
 // serveur (/kick, /ban, /op…).
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
@@ -609,6 +611,16 @@ fn build() -> CommandDispatcher {
         let n = d.literal(root, "defaultgamemode");
         let g = d.argument(n, "gamemode", ArgumentType::GameMode);
         d.executes(g, exec_defaultgamemode);
+    }
+
+    // /spectate [<target> [<player>]] (SpectateCommand).
+    {
+        let n = d.literal(root, "spectate");
+        d.executes(n, exec_spectate);
+        let target = d.argument(n, "target", ArgumentType::Entity);
+        d.executes(target, exec_spectate);
+        let player = d.argument(target, "player", ArgumentType::Entity);
+        d.executes(player, exec_spectate);
     }
 
     // /stopsound <targets> [* <sound> | <source> [<sound>]]
@@ -13578,6 +13590,61 @@ fn exec_ride_dismount(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSy
 /// solo, le mode par défaut est aussi appliqué au joueur local (`setGameMode`
 /// ne compte que les changements réels), message toujours envoyé.
 /// Écart : pas de `forcedGameType`/serveur multijoueur distinct.
+/// `/spectate [<target> [<player>]]` (`SpectateCommand`) : bascule la caméra
+/// du joueur spectateur sur une entité cible (`Player.setCamera`), ou la
+/// détache quand `target` est absent.
+///
+/// Écarts documentés : un seul joueur local, donc `player` doit désigner
+/// `@s`/`@p`/`@a`/le pseudo local (sinon `argument.entity.notfound.player`).
+fn exec_spectate(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    use super::dispatcher::CommandEntity;
+    use super::dispatcher::SourceEntity;
+    let no_player = || simple(msg("argument.entity.notfound.player", "No player was found"));
+    if app.player.is_none() {
+        return Err(no_player());
+    }
+    // `player` : `getPlayerOrException()` (cible explicite ou source).
+    if let Some(raw) = arg_entity(ctx, "player") {
+        match super::dispatcher::resolve_command_entity(app, ctx, &raw)? {
+            CommandEntity::Player => {}
+            _ => return Err(no_player()),
+        }
+    } else {
+        match ctx.source.as_ref().and_then(|s| s.entity.as_ref()) {
+            Some(SourceEntity::Player(_)) | None => {}
+            Some(_) => return Err(no_player()),
+        }
+    }
+    let target = match arg_entity(ctx, "target") {
+        Some(raw) => Some(super::dispatcher::resolve_command_entity(app, ctx, &raw)?),
+        None => None,
+    };
+    if target == Some(CommandEntity::Player) {
+        return Err(simple(msg(
+            "commands.spectate.self",
+            "Cannot spectate yourself",
+        )));
+    }
+    if app.game_mode != crate::gamerules::GameMode::Spectator {
+        return Err(simple(fmt_msg(
+            "commands.spectate.not_spectator",
+            "%s is not in spectator mode",
+            &[app.player_name.clone()],
+        )));
+    }
+    app.spectate_target = target;
+    let message = match target {
+        Some(entity) => fmt_msg(
+            "commands.spectate.success.started",
+            "Spectating %s",
+            &[super::dispatcher::command_entity_display_name(app, &entity)],
+        ),
+        None => msg("commands.spectate.success.stopped", "Stopped spectating"),
+    };
+    success(ctx, message);
+    Ok(1)
+}
+
 fn exec_defaultgamemode(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     let mode = ctx
         .gamemode("gamemode")
@@ -19431,6 +19498,58 @@ mod tests {
         // Catégorie inconnue : refusée au parse.
         let lines = run_command(&mut app, "/stopsound @s bogus");
         assert!(!lines.is_empty());
+    }
+
+    /// `/spectate [<target> [<player>]]` (`SpectateCommand`) : erreurs
+    /// (auto-spectateur, mode non spectateur, cible `player` non joueur),
+    /// démarrage/arrêt de la caméra et détachement en quittant le mode.
+    #[test]
+    fn spectate_cible_et_arret() {
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        let mut app = test_app();
+        let mut rng = 5u32;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(4.0, 100.0, 4.0),
+            &mut rng,
+        ));
+        // Hors mode spectateur : erreur Vanilla.
+        let lines = run_command(&mut app, "/spectate @e[type=zombie,limit=1]");
+        assert!(
+            text(&lines).contains("Player is not in spectator mode"),
+            "{}",
+            text(&lines)
+        );
+        assert!(app.spectate_target.is_none());
+        // En spectateur, se cibler soi-même est refusé.
+        run_command(&mut app, "/gamemode spectator");
+        let lines = run_command(&mut app, "/spectate @s");
+        assert!(text(&lines).contains("Cannot spectate yourself"), "{}", text(&lines));
+        // `player` explicite doit être un joueur.
+        let lines = run_command(&mut app, "/spectate @e[type=zombie,limit=1] @e[type=zombie,limit=1]");
+        assert!(text(&lines).contains("No player was found"), "{}", text(&lines));
+        // Cible zombie : caméra attachée à l'entité.
+        let lines = run_command(&mut app, "/spectate @e[type=zombie,limit=1] Player");
+        let started = text(&lines);
+        assert!(started.contains("spectating Zombie"), "{started}");
+        assert_eq!(
+            app.spectate_target,
+            Some(super::super::dispatcher::CommandEntity::Mob(0))
+        );
+        // Sans cible : détachement (avec ou sans `player`).
+        let lines = run_command(&mut app, "/spectate");
+        let stopped = text(&lines);
+        assert!(
+            stopped.contains("Stopped spectating") || stopped.contains("No longer spectating"),
+            "{stopped}"
+        );
+        assert!(app.spectate_target.is_none());
+        run_command(&mut app, "/spectate @e[type=zombie,limit=1]");
+        assert!(app.spectate_target.is_some());
+        // Quitter le mode spectateur détache la caméra.
+        run_command(&mut app, "/gamemode creative");
+        assert!(app.spectate_target.is_none());
     }
 
     fn flat_spread_world(app: &App) {

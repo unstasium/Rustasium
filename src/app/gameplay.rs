@@ -5300,22 +5300,42 @@ impl App {
             * self.camera_bob_matrix(partial)
             * self.camera_spinning_matrix(partial);
 
+        // `/spectate` : `Minecraft.cameraEntity` devient l'entité ciblée
+        // (`Camera.setup(level, cameraEntity, …)`). Cible disparue (mob
+        // retiré, véhicule démonté) → retour à la caméra du joueur.
+        let alpha = (self.tick_accumulator / physics::TICK_SECONDS).clamp(0.0, 1.0);
+        let mut spectate_pose = self.spectate_camera_pose(alpha);
+        if self.spectate_target.is_some() && spectate_pose.is_none() {
+            self.spectate_target = None;
+        }
+
         // `Camera.setup` branche sommeil : rotation fixe vers le lit, yeux à
         // `pieds + 0,5`, indépendamment de `camera_mode` (la vue F5 est
         // ignorée au lit). Aucun bob : la caméra est détachée des contrôles.
-        if let Some((cam_pos, yaw)) = self.sleeping_camera() {
-            let a = yaw.to_radians();
-            let forward = Vector3::new(a.cos(), 0.0, a.sin());
-            let view = Matrix4::look_at_rh(cam_pos, cam_pos + forward, Vector3::unit_y());
-            self.mvp_matrix = (proj * view * Matrix4::identity()).into();
-            return;
+        // Avec une entité caméra spectatée, seule cette entité peut dormir
+        // (`Player.setCamera` ne concerne jamais le joueur local ici).
+        if self.spectate_target.is_none() {
+            if let Some((cam_pos, yaw)) = self.sleeping_camera() {
+                let a = yaw.to_radians();
+                let forward = Vector3::new(a.cos(), 0.0, a.sin());
+                let view = Matrix4::look_at_rh(cam_pos, cam_pos + forward, Vector3::unit_y());
+                self.mvp_matrix = (proj * view * Matrix4::identity()).into();
+                return;
+            }
         }
 
-        if let Some(player) = &self.player {
-            // Interpolation de position entre les ticks (alpha = fraction de tick écoulée)
-            let alpha = (self.tick_accumulator / physics::TICK_SECONDS).clamp(0.0, 1.0);
-            let mut eye_pos = player.render_eye_position(alpha);
-            let forward = player.camera.forward_vector();
+        // Position des yeux et direction de visée : celles de l'entité
+        // spectatée si `/spectate`, sinon celles du joueur local.
+        let camera_basis = spectate_pose.take().or_else(|| {
+            self.player.as_ref().map(|player| {
+                (
+                    player.render_eye_position(alpha),
+                    player.camera.forward_vector(),
+                )
+            })
+        });
+        if let Some((eye_pos, forward)) = camera_basis {
+            let eye_pos = eye_pos;
 
             // ===== Vue 3ème personne (F5) =====
             if self.camera_mode != 0 {
@@ -5355,6 +5375,87 @@ impl App {
             let mvp = proj * view * model;
             self.mvp_matrix = mvp.into();
         }
+    }
+
+    /// Pose caméra de l'entité ciblée par `/spectate`
+    /// (`Camera.setup` avec `Minecraft.cameraEntity`) : position des yeux et
+    /// direction de visée interpolées. `None` si la cible n'existe plus.
+    ///
+    /// Écarts documentés : les mobs utilisent `kind.height() × 0,85` pour la
+    /// hauteur des yeux (comme `SourceEntity::eye_height`) et `head_pitch`
+    /// pour le tangage (Vanilla `Entity.getViewXRot` lit `xRot`, non
+    /// stocké séparément pour les mobs) ; les véhicules n'ont pas de position
+    /// précédente (pas d'interpolation), et un wagonnet n'a pas de lacet
+    /// (orientation fixe 0°).
+    fn spectate_camera_pose(
+        &self,
+        alpha: f32,
+    ) -> Option<(cgmath::Point3<f32>, Vector3<f32>)> {
+        use crate::command::dispatcher::CommandEntity;
+        let target = self.spectate_target?;
+        let a = alpha.clamp(0.0, 1.0);
+        let (eye_pos, yaw, pitch) = match target {
+            CommandEntity::Player => {
+                let p = self.player.as_ref()?;
+                (
+                    p.render_eye_position(a),
+                    p.render_view_yaw(a),
+                    p.render_view_pitch(a),
+                )
+            }
+            CommandEntity::Mob(index) => {
+                let mob = self.mobs.get(index)?;
+                if mob.is_discarded() {
+                    return None;
+                }
+                let base = mob.prev_position + (mob.position - mob.prev_position) * a;
+                let yaw = crate::render::models::lerp_render_yaw(mob.prev_yaw, mob.yaw, a);
+                let pitch = mob.prev_head_pitch + (mob.head_pitch - mob.prev_head_pitch) * a;
+                (
+                    cgmath::Point3::new(
+                        base.x,
+                        base.y + mob.kind.height() * 0.85,
+                        base.z,
+                    ),
+                    yaw,
+                    pitch,
+                )
+            }
+            CommandEntity::Boat(index) => {
+                let boat = self.worlds.boats.get(index)?;
+                (
+                    cgmath::Point3::new(
+                        boat.position.x,
+                        boat.position.y + 0.5625,
+                        boat.position.z,
+                    ),
+                    boat.yaw,
+                    0.0,
+                )
+            }
+            CommandEntity::Minecart(index) => {
+                let cart = self.worlds.minecarts.get(index)?;
+                (
+                    cgmath::Point3::new(
+                        cart.position.x,
+                        cart.position.y + 0.595,
+                        cart.position.z,
+                    ),
+                    0.0,
+                    0.0,
+                )
+            }
+        };
+        let yr = yaw.to_radians();
+        let pr = pitch.to_radians();
+        use cgmath::InnerSpace;
+        let forward = Vector3::new(
+            yr.cos() * pr.cos(),
+            -pr.sin(),
+            yr.sin() * pr.cos(),
+        )
+        .normalize();
+        Some((eye_pos, forward))
     }
 
     /// Effectue **un tick de physique** (1/20 s) à partir des actions du joueur.
@@ -28904,5 +29005,46 @@ mod tests {
         assert!(nether.mobs[0].from_bucket);
         let w = arc2.lock().unwrap();
         assert!(crate::world::block::is_air_state(w.get_state_world(1, by2, 0)));
+    }
+
+    /// `/spectate` : la pose caméra suit l'entité ciblée (yeux du mob,
+    /// lacet/tangage interpolés) et une cible disparue retombe sur le joueur.
+    #[test]
+    fn spectate_camera_pose_suit_la_cible() {
+        use crate::command::dispatcher::CommandEntity;
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, 100.0, 8.5)));
+        let mut rng = 4u32;
+        let mut zombie = Mob::new(MobKind::Zombie, Vector3::new(2.0, 100.0, 3.0), &mut rng);
+        zombie.prev_position = Vector3::new(1.0, 100.0, 3.0);
+        zombie.prev_yaw = 0.0;
+        zombie.yaw = 90.0;
+        zombie.head_pitch = 30.0;
+        zombie.prev_head_pitch = 30.0;
+        app.mobs.push(zombie);
+        app.game_state = crate::GameState::Playing;
+        app.set_game_mode(crate::gamerules::GameMode::Spectator);
+        app.spectate_target = Some(CommandEntity::Mob(0));
+        let (pos, fwd) = app.spectate_camera_pose(0.5).expect("pose caméra mob");
+        assert!((pos.x - 1.5).abs() < 1e-4, "x interpolé : {pos:?}");
+        assert!((pos.z - 3.0).abs() < 1e-4);
+        let eye = MobKind::Zombie.height() * 0.85;
+        assert!((pos.y - (100.0 + eye)).abs() < 1e-4);
+        // yaw interpolé 0°→90° = 45° (x/z égaux positifs) ; pitch 30° vers le
+        // bas.
+        assert!(
+            fwd.x > 0.5 && fwd.z > 0.5 && (fwd.x - fwd.z).abs() < 1e-4 && fwd.y < -0.4,
+            "direction visée : {fwd:?}"
+        );
+
+        // Cible inexistante → None (et la caméra est détachée au prochain
+        // update).
+        app.spectate_target = Some(CommandEntity::Mob(99));
+        assert!(app.spectate_camera_pose(0.5).is_none());
+        app.update_camera_with_proj(Matrix4::identity(), 0.0);
+        assert!(app.spectate_target.is_none());
     }
 }

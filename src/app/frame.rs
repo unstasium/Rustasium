@@ -2528,7 +2528,12 @@ impl App {
             let holding_item = self.inventory.held_block_id() != 0
                 || self.inventory.held_item_icon().is_some();
             let (pvis, player_pose) = match &self.player {
-                Some(p) if self.game_state == GameState::Playing => {
+                // `PlayerRenderer.render` : le joueur spectateur n'est jamais
+                // dessiné (corps ET bras première personne).
+                Some(p)
+                    if self.game_state == GameState::Playing
+                        && self.game_mode != gamerules::GameMode::Spectator =>
+                {
                     let body_yaw = p.render_body_yaw(partial);
                     let eye = p.render_eye_position(partial);
                     if self.camera_mode != 0 {
@@ -2667,6 +2672,7 @@ impl App {
             }
             .unwrap_or(crate::render::MAT4_IDENTITY);
             let hand_visible = self.game_state == GameState::Playing
+                && self.game_mode != gamerules::GameMode::Spectator
                 && self.camera_mode == 0
                 && !self.chat_open
                 && !hand_hidden

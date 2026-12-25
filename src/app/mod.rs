@@ -93,6 +93,7 @@ impl App {
             gm_switcher_open: false,
             gm_hovered: 0,
             camera_mode: 0,
+            spectate_target: None,
             chat_open: false,
             chat_input: String::new(),
             chat_messages: chatscreen::ChatLog::default(),
@@ -241,6 +242,11 @@ impl App {
     /// (`start_world` branche `save.game_mode` sur ce champ via
     /// `GameMode::from_index`.)
     pub fn set_game_mode(&mut self, mode: gamerules::GameMode) {
+        // Quitter le mode spectateur détache la caméra (`ServerPlayer.setCamera`
+        // n'est conservé que tant que `gameMode == SPECTATOR`).
+        if mode != gamerules::GameMode::Spectator {
+            self.spectate_target = None;
+        }
         self.game_mode = mode;
         if let Some(player) = &mut self.player {
             if mode.can_fly() {

@@ -459,6 +459,10 @@ struct App {
     gm_hovered: usize,
     // Vue : 0 = 1ère personne, 1 = 3ème arrière, 2 = 3ème avant (F5)
     camera_mode: u8,
+    /// `/spectate <target>` : entité suivie par la caméra du joueur
+    /// spectateur (`Minecraft.cameraEntity` / `Player.setCamera`). `None` =
+    /// caméra sur le joueur local.
+    spectate_target: Option<crate::command::dispatcher::CommandEntity>,
     // Chat
     chat_open: bool,
     chat_input: String,
