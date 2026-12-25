@@ -516,7 +516,17 @@ fn death_tilt_transform(
 /// Les variantes/états sont optionnels : `EntityVisualData::default()` produit
 /// exactement la couche de base historique de `entity_vertices`.
 pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) -> Vec<EntityLayer> {
-    let model = models::template(data.model);
+    // `PufferfishRenderer.render` (l. 39-49) : le modèle dépend de
+    // `getPuffState()` (0 small, 1 mid, 2 big), tous de texture 32×32.
+    let model = if data.model == ModelKind::Pufferfish {
+        match visuals.animation.puffer_puff_state {
+            0 => models::pufferfish_small_template(),
+            1 => models::pufferfish_mid_template(),
+            _ => models::template(ModelKind::Pufferfish),
+        }
+    } else {
+        models::template(data.model)
+    };
     let transform = model::world_transform(data);
     let pose = animation::pose_ext(data, &visuals.animation);
     let tex_size = models::tex_size(data.model);
@@ -1553,6 +1563,66 @@ mod tests {
             max_y(&couche),
             max_y(&debout)
         );
+    }
+
+    /// `PufferfishRenderer` : le modèle dépend de `getPuffState()` —
+    /// 0 = `PufferfishSmallModel` (6 boîtes), 1 = `PufferfishMidModel`
+    /// (11 boîtes), 2 = `PufferfishBigModel` (13 boîtes), même texture
+    /// `fish/pufferfish.png` ; la pose étendue anime `right_fin`/`left_fin`
+    /// (petit) ou `right_blue_fin`/`left_blue_fin` (moyen/grand).
+    #[test]
+    fn pufferfish_model_selon_etat_de_gonflement() {
+        let d = data(ModelKind::Pufferfish);
+        let render = |state: i32| {
+            let visuals = EntityVisualData {
+                animation: EntityAnimationState {
+                    puffer_puff_state: state,
+                    age_in_ticks: 5.0,
+                    ..EntityAnimationState::default()
+                },
+                ..EntityVisualData::default()
+            };
+            entity_layers_ext(&d, &visuals)
+        };
+        for (state, cubes) in [(0i32, 6usize), (1, 11), (2, 13)] {
+            let layers = render(state);
+            assert_eq!(layers.len(), 1);
+            assert_eq!(layers[0].vertices.len(), cubes * 24, "état {state}");
+            assert_eq!(layers[0].indices.len(), cubes * 36, "état {state}");
+            assert_eq!(
+                layers[0].texture_path,
+                "minecraft/textures/entity/fish/pufferfish.png"
+            );
+        }
+        assert_ne!(
+            render(0)[0].vertices,
+            render(1)[0].vertices,
+            "les états 0 et 1 utilisent des géométries distinctes"
+        );
+        // Rotation des nageoires à `ageInTicks = 5` :
+        // `-0.2 + 0.4·sin(1.0)` ≈ 0.1366 rad, appliquée aux noms du modèle.
+        let p = crate::render::entity::animation::part_pose_ext(
+            &d,
+            &EntityAnimationState {
+                puffer_puff_state: 0,
+                age_in_ticks: 5.0,
+                ..EntityAnimationState::default()
+            },
+            "right_fin",
+            [0.0; 3],
+        );
+        assert!((p.rotation[2] - (-0.2 + 0.4 * 1.0f32.sin())).abs() < 1e-5);
+        let m = crate::render::entity::animation::part_pose_ext(
+            &d,
+            &EntityAnimationState {
+                puffer_puff_state: 1,
+                age_in_ticks: 5.0,
+                ..EntityAnimationState::default()
+            },
+            "left_blue_fin",
+            [0.0; 3],
+        );
+        assert!((m.rotation[2] - (0.2 - 0.4 * 1.0f32.sin())).abs() < 1e-5);
     }
 
     /// Overlay rouge de dégâts (`hurtTime > 0 || deathTime > 0`) : G/B sont

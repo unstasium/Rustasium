@@ -165,6 +165,10 @@ pub struct EntityAnimationState {
     pub bat_resting: bool,
     /// `Phantom.getUniqueFlapTickOffset()` (`random.nextInt(20)`).
     pub phantom_flap_tick_offset: f32,
+    /// `Pufferfish.getPuffState()` (0 = petit, 1 = moyen, 2 = gonflé) :
+    /// sélectionne `PufferfishSmallModel`/`PufferfishMidModel`/`PufferfishBigModel`
+    /// (défaut 2 pour préserver le modèle historique big des appels sans état).
+    pub puffer_puff_state: i32,
     /// `SquidRenderer.getBob(entity, partialTick)` :
     /// `Mth.lerp(partialTick, oldTentacleAngle, tentacleAngle)` (radians,
     /// 0..π/4) — passé à `SquidModel.setupAnim` comme `ageInTicks`.
@@ -384,6 +388,7 @@ impl Default for EntityAnimationState {
             roll_amount: 0.0,
             bat_resting: false,
             phantom_flap_tick_offset: 0.0,
+            puffer_puff_state: 2,
             squid_tentacle_angle: 0.0,
             fox_head_roll_angle: 0.0,
             fox_crouch_amount: 0.0,
@@ -854,7 +859,9 @@ pub fn part_pose_ext(
         ModelKind::Blaze => models::blaze::part_pose_ext(name, base, &p, state),
         ModelKind::Allay => models::allay::part_pose_ext(name, base, &p, state),
         ModelKind::Phantom => models::phantom::part_pose_ext(name, base, &p, state),
-        ModelKind::Pufferfish => models::pufferfish_big::part_pose_ext(name, base, &p, state),
+        ModelKind::Pufferfish => {
+            models::pufferfish_big::part_pose_ext_state(name, base, &p, state)
+        }
         ModelKind::Cod => models::cod::part_pose_ext(name, base, &p, state),
         ModelKind::Salmon => models::salmon::part_pose_ext(name, base, &p, state),
         ModelKind::Tadpole => models::tadpole::part_pose_ext(name, base, &p, state),

@@ -602,6 +602,7 @@ impl App {
                 // Morsure d'araignée des cavernes (`CaveSpider.doHurtTarget`,
                 // l. 30-49) : Poison 7 s (Normal) / 15 s (Hard), 0 sinon.
                 if targetable && !invulnerable {
+                    let puffer_sting = mob.take_pending_player_puffer_sting();
                     if let Some(duration) = mob.take_pending_player_poison_ticks() {
                         self.worlds.effects.add(crate::entity::effect::ActiveEffect {
                             id: "minecraft:poison".to_string(),
@@ -613,6 +614,21 @@ impl App {
                         });
                         self.player_health
                             .sync_absorption_effect(&self.worlds.effects);
+                    }
+                    if puffer_sting {
+                        // Événement client 9 (`ClientboundGameEventPacket.
+                        // PUFFER_FISH_STING`) : `entity.puffer_fish.sting`,
+                        // volume 1,0, pitch 1,0.
+                        mob_sounds.push((
+                            "entity.puffer_fish.sting",
+                            Vector3::new(
+                                mob.position.x,
+                                mob.position.y + 0.8,
+                                mob.position.z,
+                            ),
+                            1.0,
+                            1.0,
+                        ));
                     }
                 }
                 // Sons propres au tick (`entity.creeper.primed`,
@@ -955,6 +971,10 @@ impl App {
             if let Some(attack) = mob.take_pending_mob_attack() {
                 mob_attacks.push((i, attack));
             }
+            // `Pufferfish.touch` : une piqûre par cible mob (plusieurs possibles).
+            for attack in mob.take_pending_puffer_attacks() {
+                mob_attacks.push((i, attack));
+            }
         }
         for (attacker, attack) in mob_attacks {
             let attacker_kind = self
@@ -962,6 +982,7 @@ impl App {
                 .get(attacker)
                 .map(|mob| mob.kind)
                 .unwrap_or(MobKind::Zombie);
+            let attacker_pos = self.mobs.get(attacker).map(|mob| mob.position);
             let attacker_uid = self.mobs.get(attacker).map(|m| m.uid);
             let attacker_frog_variant = self
                 .mobs
@@ -1002,6 +1023,18 @@ impl App {
                             show_particles: true,
                             show_icon: true,
                         });
+                    }
+                    // `Pufferfish.touch` : son `entity.puffer_fish.sting`
+                    // (volume 1,0, pitch 1,0) si le `hurt` a réussi.
+                    if applied && attacker_kind == MobKind::Pufferfish {
+                        if let Some(pos) = attacker_pos {
+                            mob_sounds.push((
+                                "entity.puffer_fish.sting",
+                                Vector3::new(pos.x, pos.y + 0.8, pos.z),
+                                1.0,
+                                1.0,
+                            ));
+                        }
                     }
                 }
             }
@@ -12046,6 +12079,41 @@ mod tests {
             .expect("Poison de l'araignée des cavernes");
         assert_eq!(effect.amplifier, 0);
         assert_eq!(effect.duration, 140, "7 s en Normal");
+    }
+
+    /// Application côté app de `Pufferfish` : gonflé (état 2), il pique le
+    /// joueur (dégâts renvoyés, Poison 60×i = 120 ticks ampli 0) et les mobs
+    /// terrestres à portée (1+i dégâts + Poison 60×i via `MobAttack`).
+    #[test]
+    fn app_poisson_globe_pique_et_empoisonne() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x5210u32;
+        let mut puffer = Mob::new(
+            MobKind::Pufferfish,
+            Vector3::new(p.x + 0.3, p.y, p.z),
+            &mut rng,
+        );
+        puffer.puffer.as_mut().unwrap().puff_state = 2;
+        app.mobs.push(puffer);
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x + 0.9, p.y, p.z),
+            &mut rng,
+        ));
+        let dmg = app.update_mobs().unwrap_or(0.0);
+        assert!(dmg >= 3.0, "3 dégâts au joueur (1 + état 2), reçu {dmg}");
+        let poison = app
+            .worlds
+            .effects
+            .get("minecraft:poison")
+            .expect("Poison du poisson-globe au joueur");
+        assert_eq!(poison.amplifier, 0);
+        assert_eq!(poison.duration, 120);
+        let cow = app.mobs.iter().find(|m| m.kind == MobKind::Cow).unwrap();
+        assert!(cow.health < cow.max_health(), "la vache est piquée");
+        let cow_poison = cow.effects.get("minecraft:poison").expect("Poison sur la vache");
+        assert_eq!(cow_poison.duration, 120);
     }
 
     /// Application côté app de `ElderGuardian.customServerAiStep` :

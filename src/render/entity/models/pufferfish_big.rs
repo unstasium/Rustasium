@@ -259,3 +259,25 @@ mod tests {
         assert!((zero.rotation[2] + 0.2).abs() < 1e-6);
     }
 }
+
+/// `setupAnim` selon l'état de gonflement (`EntityAnimationState::puffer_puff_state`) :
+/// l'état 0 (petit) anime `right_fin`/`left_fin` (même formule que les
+/// `*_blue_fin` des modèles mid/big), les états 1 et 2 partagent les noms
+/// `right_blue_fin`/`left_blue_fin` du modèle big.
+pub fn part_pose_ext_state(
+    name: &str,
+    base: [f32; 3],
+    p: &AnimParams,
+    state: &EntityAnimationState,
+) -> PartPose {
+    if state.puffer_puff_state <= 0 {
+        let swing = 0.4 * (state.age_in_ticks * 0.2).sin();
+        let rot = match name {
+            "right_fin" => [base[0], base[1], -0.2 + swing],
+            "left_fin" => [base[0], base[1], 0.2 - swing],
+            _ => base,
+        };
+        return PartPose::rotation_only(rot);
+    }
+    part_pose_ext(name, base, p, state)
+}

@@ -3753,6 +3753,25 @@ impl Default for WardenState {
     }
 }
 
+/// `Pufferfish.STATE_SMALL/MID/FULL` (1.20.1).
+pub const PUFFERFISH_STATE_SMALL: i32 = 0;
+pub const PUFFERFISH_STATE_MID: i32 = 1;
+pub const PUFFERFISH_STATE_FULL: i32 = 2;
+/// `Pufferfish.touch` : `new MobEffectInstance(MobEffects.POISON, 60 * i, 0)`.
+pub const PUFFERFISH_POISON_TICKS_PER_STATE: i32 = 60;
+
+/// État serveur du poisson-globe (`Pufferfish.java` : `PUFF_STATE`,
+/// `inflateCounter`, `deflateTimer`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PufferfishState {
+    /// `getPuffState()` : 0 = petit, 1 = moyen, 2 = gonflé.
+    pub puff_state: i32,
+    /// `Pufferfish.inflateCounter` (`> 0` : gonflement piloté par le but).
+    pub inflate_counter: i32,
+    /// `Pufferfish.deflateTimer` (décompte de dégonflement).
+    pub deflate_timer: i32,
+}
+
 /// Un mob vivant (monstre ou créature) : physique + IA.
 #[derive(Clone, Debug)]
 pub struct Mob {
@@ -3950,6 +3969,9 @@ pub struct Mob {
     pub camel: Option<CamelState>,
     /// État Brain de la Grenouille (`FrogAi.java`) : `None` pour les autres.
     pub frog: Option<FrogState>,
+    /// État serveur du poisson-globe (`Pufferfish.java`) : `None` pour les
+    /// autres espèces.
+    pub puffer: Option<PufferfishState>,
     /// État serveur du Phantom (`Phantom.java`) : `None` pour les autres.
     pub phantom: Option<PhantomState>,
     /// État serveur de l'abeille (`Bee.java`) : `None` pour les autres.
@@ -4042,6 +4064,12 @@ pub struct Mob {
     /// tick (`CaveSpider.doHurtTarget`, durée en ticks) — consommé par
     /// `app::mobs::update_mobs`.
     pub pending_player_poison_ticks: i32,
+    /// `Pufferfish.touch` : piqûres infligées aux mobs proches ce tick
+    /// (plusieurs cibles possibles), consommées par `app::mobs::update_mobs`.
+    pub pending_puffer_attacks: Vec<MobAttack>,
+    /// Piqûre du poisson-globe au joueur (événement 9 → son
+    /// `entity.puffer_fish.sting`), consommé par l'app avec le Poison.
+    pub pending_player_puffer_sting: bool,
     /// `ElderGuardian.customServerAiStep` : effet `DIG_SLOWDOWN` à appliquer
     /// au joueur (survie/aventure, ≤ 50 blocs) — consommé par l'app.
     pub pending_elder_guardian_curse: bool,
@@ -6250,6 +6278,7 @@ impl Mob {
             sniffer: (kind == MobKind::Sniffer).then(SnifferState::default),
             camel: (kind == MobKind::Camel).then(CamelState::default),
             frog: (kind == MobKind::Frog).then(FrogState::default),
+            puffer: (kind == MobKind::Pufferfish).then(PufferfishState::default),
             phantom,
             bee,
             bat,
@@ -6296,6 +6325,8 @@ impl Mob {
             pending_sounds: Vec::new(),
             pending_sound_events: Vec::new(),
             pending_player_poison_ticks: 0,
+            pending_puffer_attacks: Vec::new(),
+            pending_player_puffer_sting: false,
             pending_elder_guardian_curse: false,
             pending_particles: Vec::new(),
             pending_wololo_target: None,
@@ -6892,12 +6923,27 @@ impl Mob {
     /// AABB du mob à sa position courante (dimensions du registre × échelle).
     pub fn aabb(&self) -> Aabb {
         let s = self.scale();
-        let f = self.phantom_dimension_factor();
+        let f = self.phantom_dimension_factor() * self.puffer_dimension_factor();
         Aabb::new(
             Point3::new(self.position.x, self.position.y, self.position.z),
             self.kind.width() * s * f,
             self.kind.height() * s * f,
         )
+    }
+
+    /// `Pufferfish.getDimensions` : `EntityDimensions.scale(getScale(PUFF_STATE))`
+    /// avec `getScale(0)=0.5`, `getScale(1)=0.7`, sinon 1.0 (le registre porte
+    /// les dimensions du plein état 0.7×0.7).
+    fn puffer_dimension_factor(&self) -> f32 {
+        if self.kind != MobKind::Pufferfish {
+            return 1.0;
+        }
+        let state = self.puffer.as_ref().map_or(PUFFERFISH_STATE_SMALL, |p| p.puff_state);
+        match state {
+            0 => 0.5,
+            1 => 0.7,
+            _ => 1.0,
+        }
     }
 
     /// Facteur de `Phantom.getDimensions` (`(width + 0.2 × taille) / width`,
@@ -6911,7 +6957,10 @@ impl Mob {
 
     /// Largeur effective (échelle incluse) — pathfinding.
     pub fn width(&self) -> f32 {
-        self.kind.width() * self.scale() * self.phantom_dimension_factor()
+        self.kind.width()
+            * self.scale()
+            * self.phantom_dimension_factor()
+            * self.puffer_dimension_factor()
     }
 
     /// Hauteur effective (échelle incluse) — pathfinding. Le Warden qui émerge
@@ -6920,7 +6969,10 @@ impl Mob {
         if self.warden.as_ref().is_some_and(WardenState::is_short) {
             1.0
         } else {
-            self.kind.height() * self.scale() * self.phantom_dimension_factor()
+            self.kind.height()
+                * self.scale()
+                * self.phantom_dimension_factor()
+                * self.puffer_dimension_factor()
         }
     }
 
@@ -8152,6 +8204,11 @@ impl Mob {
         view: Option<&EntityView>,
     ) -> Option<f32> {
         self.age_ticks += 1;
+        // `Pufferfish.tick` (Pufferfish.java:89-120) : gonflement/dégonflement
+        // et sons `entity.puffer_fish.blow_up/blow_out`.
+        if self.kind == MobKind::Pufferfish && self.health > 0.0 {
+            self.tick_pufferfish();
+        }
         // `Tadpole.aiStep` (Tadpole.java:88-92) : serveur, `setAge(age + 1)` ;
         // à 24 000 ticks, conversion en grenouille (variante du biome courant).
         if self.kind == MobKind::Tadpole && !self.is_dead() && self.tick_tadpole_growth(world) {
@@ -8608,6 +8665,12 @@ impl Mob {
         if self.kind == MobKind::SnowGolem {
             self.snow_golem_ai_step(world);
         }
+        // `Pufferfish.aiStep` + `Player.touch` : piqûres après déplacement.
+        if self.kind == MobKind::Pufferfish {
+            if let Some(dmg) = self.pufferfish_touch(player, view) {
+                damage = Some(damage.unwrap_or(0.0) + dmg);
+            }
+        }
         self.update_head(player);
         damage
     }
@@ -8631,6 +8694,152 @@ impl Mob {
         } else {
             false
         }
+    }
+
+    /// `Pufferfish.tick` : gonflement/dégonflement et sons
+    /// `entity.puffer_fish.blow_up` / `blow_out` (volume `getSoundVolume()` =
+    /// 1,0 ; pitch `getVoicePitch()` = `(rand − rand) × 0,2 + 1`).
+    fn tick_pufferfish(&mut self) {
+        let Some(st) = self.puffer.as_mut() else { return };
+        let mut sound: Option<&'static str> = None;
+        if st.inflate_counter > 0 {
+            if st.puff_state == PUFFERFISH_STATE_SMALL {
+                sound = Some("entity.puffer_fish.blow_up");
+                st.puff_state = PUFFERFISH_STATE_MID;
+            } else if st.inflate_counter > 40 && st.puff_state == PUFFERFISH_STATE_MID {
+                sound = Some("entity.puffer_fish.blow_up");
+                st.puff_state = PUFFERFISH_STATE_FULL;
+            }
+            st.inflate_counter += 1;
+        } else if st.puff_state != PUFFERFISH_STATE_SMALL {
+            if st.deflate_timer > 60 && st.puff_state == PUFFERFISH_STATE_FULL {
+                sound = Some("entity.puffer_fish.blow_out");
+                st.puff_state = PUFFERFISH_STATE_MID;
+            } else if st.deflate_timer > 100 && st.puff_state == PUFFERFISH_STATE_MID {
+                sound = Some("entity.puffer_fish.blow_out");
+                st.puff_state = PUFFERFISH_STATE_SMALL;
+            }
+            st.deflate_timer += 1;
+        }
+        if let Some(name) = sound {
+            let pitch = (rand01(&mut self.rng) - rand01(&mut self.rng)) * 0.2 + 1.0;
+            self.pending_sound_events.push(MobSoundEvent {
+                name,
+                volume: 1.0,
+                pitch,
+            });
+        }
+    }
+
+    /// `Pufferfish.SCARY_MOB` : la créature est-elle « effrayante » pour le
+    /// poisson-globe ? Axolotl toujours vrai ; les autres `MobType.WATER`
+    /// (`WaterAnimal`, gardiens, tortue) non ; les mobs terrestres et le
+    /// joueur oui. Écart documenté : le mode créatif du joueur n'est pas porté
+    /// par `EntitySnapshot`, un joueur créatif est donc traité comme effrayant.
+    fn puffer_scary_snapshot(snap: &EntitySnapshot) -> bool {
+        match snap.kind {
+            None => true,
+            Some(k) => {
+                k == MobKind::Axolotl
+                    || !matches!(
+                        k,
+                        MobKind::Cod
+                            | MobKind::Salmon
+                            | MobKind::TropicalFish
+                            | MobKind::Pufferfish
+                            | MobKind::Tadpole
+                            | MobKind::Squid
+                            | MobKind::GlowSquid
+                            | MobKind::Dolphin
+                            | MobKind::Guardian
+                            | MobKind::ElderGuardian
+                            | MobKind::Turtle
+                    )
+            }
+        }
+    }
+
+    /// `PufferfishPuffGoal.canUse` : entité vivante « effrayante » dans
+    /// l'AABB gonflée de 2,0 blocs (`getEntitiesOfClass(LivingEntity.class,
+    /// bb.inflate(2.0))` avec `TargetingConditions.forNonCombat()
+    /// .ignoreInvisibilityTesting().ignoreLineOfSight().selector(SCARY_MOB)`).
+    fn puffer_scary_nearby(&self, view: &EntityView) -> bool {
+        let bb = self.aabb();
+        let search = crate::physics::Aabb {
+            min: Point3::new(bb.min.x - 2.0, bb.min.y - 2.0, bb.min.z - 2.0),
+            max: Point3::new(bb.max.x + 2.0, bb.max.y + 2.0, bb.max.z + 2.0),
+        };
+        let self_id = crate::entity::ai::EntityId::mob(self.uid);
+        view.entities().iter().any(|snap| {
+            snap.id != self_id
+                && snap.alive
+                && Self::puffer_scary_snapshot(snap)
+                && super::ai::entity_view::aabb_intersects(&search, &snap.aabb())
+        })
+    }
+
+    /// `Pufferfish.aiStep` (`touch(mob)`) + `playerTouch` : piqûres du
+    /// poisson-globe selon `getPuffState()` (`1 + i` dégâts, Poison `60 × i`
+    /// ticks amplificateur 0, recul `0,4` par `LivingEntity.hurt`). Renvoie les
+    /// dégâts au joueur (le Poison joueur passe par
+    /// `pending_player_poison_ticks`).
+    fn pufferfish_touch(
+        &mut self,
+        player: Option<&PlayerPhysics>,
+        view: Option<&EntityView>,
+    ) -> Option<f32> {
+        let state = self.puffer.as_ref()?.puff_state;
+        if state <= 0 || self.is_dead() {
+            return None;
+        }
+        let damage = 1.0 + state as f32;
+        let poison = PUFFERFISH_POISON_TICKS_PER_STATE * state;
+        let mut player_damage = None;
+        if let Some(p) = player {
+            let pb = p.aabb();
+            // `Player.touch` : joueur AABB gonflée `(1,0 ; 0,5 ; 1,0)`.
+            let reach = crate::physics::Aabb {
+                min: Point3::new(pb.min.x - 1.0, pb.min.y - 0.5, pb.min.z - 1.0),
+                max: Point3::new(pb.max.x + 1.0, pb.max.y + 0.5, pb.max.z + 1.0),
+            };
+            if self.aabb().intersects(&reach) {
+                player_damage = Some(damage);
+                self.pending_player_poison_ticks =
+                    self.pending_player_poison_ticks.max(poison);
+                self.pending_player_puffer_sting = true;
+            }
+        }
+        if let Some(view) = view {
+            let bb = self.aabb();
+            let search = crate::physics::Aabb {
+                min: Point3::new(bb.min.x - 0.3, bb.min.y - 0.3, bb.min.z - 0.3),
+                max: Point3::new(bb.max.x + 0.3, bb.max.y + 0.3, bb.max.z + 0.3),
+            };
+            let self_id = crate::entity::ai::EntityId::mob(self.uid);
+            for snap in view.entities() {
+                if snap.id == self_id || !snap.alive || !Self::puffer_scary_snapshot(snap) {
+                    continue;
+                }
+                let Some(index) = snap.index else { continue };
+                if !super::ai::entity_view::aabb_intersects(&search, &snap.aabb()) {
+                    continue;
+                }
+                let knockback = projectile::knockback_velocity(
+                    snap.velocity,
+                    snap.on_ground,
+                    0.4,
+                    self.position.x - snap.position.x,
+                    self.position.z - snap.position.z,
+                );
+                self.pending_puffer_attacks.push(MobAttack {
+                    target: index,
+                    damage,
+                    knockback,
+                    poison_ticks: poison,
+                });
+            }
+        }
+        player_damage
     }
 
     /// `Tadpole.setAge` / `ageUp()` (Tadpole.java:185-208) : crée une
@@ -8748,6 +8957,17 @@ impl Mob {
     pub fn take_pending_player_poison_ticks(&mut self) -> Option<i32> {
         let ticks = std::mem::take(&mut self.pending_player_poison_ticks);
         (ticks > 0).then_some(ticks)
+    }
+
+    /// `Pufferfish.touch` : piqûres aux mobs à appliquer ce tick.
+    pub fn take_pending_puffer_attacks(&mut self) -> Vec<MobAttack> {
+        std::mem::take(&mut self.pending_puffer_attacks)
+    }
+
+    /// Piqûre au joueur : vrai si l'événement-client 9 doit jouer
+    /// `entity.puffer_fish.sting`.
+    pub fn take_pending_player_puffer_sting(&mut self) -> bool {
+        std::mem::take(&mut self.pending_player_puffer_sting)
     }
 
     /// `ElderGuardian.customServerAiStep` : le joueur est dans le rayon de 50
@@ -16186,6 +16406,10 @@ impl Mob {
             }
             nbt.set("ExplosionRadius", Tag::Byte(self.explosion_radius as i8));
         }
+        // `Pufferfish.addAdditionalSaveData` (Pufferfish.java:72-73).
+        if let Some(p) = self.puffer.as_ref() {
+            nbt.set("PuffState", Tag::Int(p.puff_state));
+        }
         // `Phantom.addAdditionalSaveData` (Phantom.java:157-163).
         if let Some(p) = self.phantom.as_ref() {
             nbt.set("AX", Tag::Int(p.anchor.x.floor() as i32));
@@ -16337,6 +16561,12 @@ impl Mob {
                 .and_then(|t| t.as_i8().map(i32::from).or_else(|| t.as_i32()))
             {
                 self.explosion_radius = (radius as f32).max(0.0);
+            }
+        }
+        // `Pufferfish.readAdditionalSaveData` (Pufferfish.java:76-78).
+        if let Some(p) = self.puffer.as_mut() {
+            if let Some(state) = raw.get("PuffState").and_then(|t| t.as_i32()) {
+                p.puff_state = state.min(PUFFERFISH_STATE_FULL);
             }
         }
         // `Phantom.readAdditionalSaveData` (Phantom.java:148-155).
@@ -18799,6 +19029,7 @@ impl Mob {
                 }
             }
             Goal::Swell => self.swell_usable(player, view),
+            Goal::Pufferfish => self.puffer_scary_nearby(view),
             Goal::RangedAttack => match self.kind {
                 // `SnowGolem` : `RangedAttackGoal.canUse` exige une cible
                 // vivante (`NearestAttackableTargetGoal<Mob>` : `ai.target`
@@ -19129,6 +19360,7 @@ impl Mob {
             Goal::Panic => self.ai.walk_target.is_some() && self.ai.walk_timeout > 0,
             Goal::Avoid => self.ai.walk_target.is_some() && self.ai.walk_timeout > 0,
             Goal::Swell => self.swell_usable(player, view),
+            Goal::Pufferfish => self.puffer_scary_nearby(view),
             Goal::RangedAttack => match self.kind {
                 MobKind::SnowGolem => {
                     self.ai.snow_golem_target.is_some()
@@ -19289,6 +19521,14 @@ impl Mob {
                 // (ici le joueur est relu du contexte du tick).
                 self.ai.nav.stop();
             }
+            Goal::Pufferfish => {
+                // `PufferfishPuffGoal.start` : inflateCounter = 1,
+                // deflateTimer = 0.
+                if let Some(st) = self.puffer.as_mut() {
+                    st.inflate_counter = 1;
+                    st.deflate_timer = 0;
+                }
+            }
             Goal::EatBlock => {
                 // `EatBlockGoal.start` (l. 88-92) :
                 // `eatAnimationTick = adjustedTickDelay(40)` = 20 ;
@@ -19419,6 +19659,12 @@ impl Mob {
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
             Goal::Swell => {}
+            Goal::Pufferfish => {
+                // `PufferfishPuffGoal.stop` : inflateCounter = 0.
+                if let Some(st) = self.puffer.as_mut() {
+                    st.inflate_counter = 0;
+                }
+            }
             Goal::RangedAttack => {
                 // `RangedAttackGoal.stop` (l. 53-59) : cible nulle, seeTime 0,
                 // attackTime -1.
@@ -19552,6 +19798,9 @@ impl Mob {
                 None
             }
             Goal::Swell => self.run_swell(player, view),
+            // `PufferfishPuffGoal` n'a pas de `tick` : tout est dans
+            // `start`/`stop` et `Pufferfish.tick`.
+            Goal::Pufferfish => None,
             Goal::RangedAttack => {
                 let _ = self.ranged_goal_tick(world, player, difficulty, view);
                 None
@@ -21387,6 +21636,14 @@ impl Mob {
                 + (self.limb_swing_amount - self.prev_limb_swing_amount) * a)
                 .clamp(0.0, 1.0)
         };
+        // `PufferfishRenderer.setupRotations` : `translate(0,
+        // cos(ageInTicks × 0.05) × 0.08, 0)` avant `scale(-1,-1,1)` — appliqué
+        // en Y monde (la rotation Y ne touche pas Y), équivalent à décaler la
+        // position de rendu.
+        if self.kind == MobKind::Pufferfish {
+            let age = self.age_ticks.max(0) as f32 + a;
+            data.position[1] += (age * 0.05).cos() * 0.08;
+        }
         data
     }
 
@@ -21479,6 +21736,12 @@ impl Mob {
         // `NeutralMob.isAngry()` : `angerTime > 0`.
         animation.angry = self.ai.anger_ticks > 0;
         animation.swimming = self.ai.goal_is_active(Goal::Swim);
+        if self.kind == MobKind::Pufferfish {
+            animation.puffer_puff_state = self
+                .puffer
+                .as_ref()
+                .map_or(PUFFERFISH_STATE_SMALL, |p| p.puff_state);
+        }
         animation.using_item = self.ai.ranged.charging;
         animation.sleeping = self.villager.as_ref().is_some_and(|v| v.sleeping)
             || (self.kind == MobKind::Fox && v.fox_sleeping == Some(true));
@@ -29137,4 +29400,148 @@ mod brain_v3_tests {
         assert_eq!(st.pose, FrogPose::Standing);
         assert!((FROG_LONG_JUMP_COOLDOWN_MIN..=FROG_LONG_JUMP_COOLDOWN_MIN + FROG_LONG_JUMP_COOLDOWN_SPAN - 1).contains(&st.long_jump_cooldown));
     }
+    /// `Pufferfish` : dimensions `EntityDimensions.scale(getScale(PUFF_STATE))`
+    /// (0 → 0,5 ; 1 → 0,7 ; 2 → 1,0) sur la base 0,7×0,7 du registre.
+    #[test]
+    fn pufferfish_dimensions_et_gonflement() {
+        let mut rng = 0x7001u32;
+        let mut p = Mob::new(MobKind::Pufferfish, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        assert_eq!(p.puffer.as_ref().unwrap().puff_state, 0);
+        assert!((p.width() - 0.35).abs() < 1e-5);
+        assert!((p.height() - 0.35).abs() < 1e-5);
+        p.puffer.as_mut().unwrap().puff_state = 1;
+        assert!((p.width() - 0.49).abs() < 1e-5);
+        p.puffer.as_mut().unwrap().puff_state = 2;
+        assert!((p.width() - 0.7).abs() < 1e-5);
+        assert!((p.aabb().max.y - 300.7).abs() < 1e-5);
+
+        // `PufferfishRenderer.setupRotations` : bob Y = cos(ageInTicks×0,05)×0,08.
+        p.age_ticks = 10;
+        let d = p.render_data_at(0.5);
+        let bob = (10.5f32 * 0.05).cos() * 0.08;
+        assert!((d.position[1] - (300.0 + bob)).abs() < 1e-5);
+
+        // `Pufferfish.tick` : inflateCounter > 0 → blow_up et état 1, puis 2
+        // quand counter > 40 ; sons `entity.puffer_fish.blow_up`.
+        let mut p = Mob::new(MobKind::Pufferfish, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        p.puffer.as_mut().unwrap().inflate_counter = 1;
+        p.tick_pufferfish();
+        assert_eq!(p.puffer.as_ref().unwrap().puff_state, 1);
+        assert_eq!(p.puffer.as_ref().unwrap().inflate_counter, 2);
+        assert_eq!(p.pending_sound_events.len(), 1);
+        assert_eq!(p.pending_sound_events[0].name, "entity.puffer_fish.blow_up");
+        assert!((0.8..=1.2).contains(&p.pending_sound_events[0].pitch));
+        // counter = 41 → état 2 (le tick lit counter avant incrément).
+        p.puffer.as_mut().unwrap().inflate_counter = 41;
+        p.tick_pufferfish();
+        assert_eq!(p.puffer.as_ref().unwrap().puff_state, 2);
+        assert_eq!(p.pending_sound_events.len(), 2);
+        assert_eq!(p.pending_sound_events[1].name, "entity.puffer_fish.blow_up");
+
+        // Déflation : counter = 0, timer > 60 → 2 → 1 ; > 100 (état 1) → 0.
+        p.puffer.as_mut().unwrap().inflate_counter = 0;
+        p.puffer.as_mut().unwrap().deflate_timer = 60;
+        p.tick_pufferfish(); // timer 60 non > 60
+        assert_eq!(p.puffer.as_ref().unwrap().puff_state, 2);
+        assert_eq!(p.puffer.as_ref().unwrap().deflate_timer, 61);
+        p.tick_pufferfish(); // timer 61 > 60 → état 1
+        assert_eq!(p.puffer.as_ref().unwrap().puff_state, 1);
+        assert_eq!(p.pending_sound_events.len(), 3);
+        assert_eq!(p.pending_sound_events[2].name, "entity.puffer_fish.blow_out");
+        p.puffer.as_mut().unwrap().deflate_timer = 101;
+        p.tick_pufferfish(); // 101 > 100 → état 0
+        assert_eq!(p.puffer.as_ref().unwrap().puff_state, 0);
+        assert_eq!(p.pending_sound_events.len(), 4);
+        assert_eq!(p.pending_sound_events[3].name, "entity.puffer_fish.blow_out");
+    }
+
+    /// `PufferfishPuffGoal` : entité effrayante à ≤ 2 blocs (AABB gonflée 2,0),
+    /// `SCARY_MOB` = axolotl ou `MobType != WATER` (les poissons/calmars/
+    /// gardiens/tortue ne comptent pas), start/stop posent inflateCounter.
+    #[test]
+    fn pufferfish_puff_goal_et_selecteur_scary() {
+        use crate::entity::ai::entity_view::{snapshot_mob, EntityView};
+        let mut rng = 0x7002u32;
+        let puffer = Mob::new(MobKind::Pufferfish, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        let cow = Mob::new(MobKind::Cow, Vector3::new(0.7, 300.0, 0.0), &mut rng);
+        let cod = Mob::new(MobKind::Cod, Vector3::new(0.7, 300.0, 0.0), &mut rng);
+        let axo = Mob::new(MobKind::Axolotl, Vector3::new(0.7, 300.0, 0.0), &mut rng);
+        let view_with = |other: &Mob| {
+            EntityView::new(
+                vec![
+                    snapshot_mob(&puffer, Some(0), None),
+                    snapshot_mob(other, Some(1), None),
+                ],
+                2,
+            )
+        };
+        assert!(!puffer.puffer_scary_nearby(&EntityView::new(
+            vec![snapshot_mob(&puffer, Some(0), None)],
+            2,
+        )));
+        assert!(puffer.puffer_scary_nearby(&view_with(&cow)));
+        assert!(!puffer.puffer_scary_nearby(&view_with(&cod)));
+        assert!(puffer.puffer_scary_nearby(&view_with(&axo)));
+
+        // Start/stop du but.
+        let world = world_with_floor(BLOCK_STONE_ID);
+        let np = crate::entity::ai::EntityView::single_mob(&puffer, None, Some(&world), 2);
+        let mut p = puffer.clone();
+        p.goal_start(&world, Goal::Pufferfish, None, false, &np);
+        assert_eq!(p.puffer.as_ref().unwrap().inflate_counter, 1);
+        assert_eq!(p.puffer.as_ref().unwrap().deflate_timer, 0);
+        p.goal_stop(Goal::Pufferfish);
+        assert_eq!(p.puffer.as_ref().unwrap().inflate_counter, 0);
+
+        // Touch aux mobs : à portée (AABB gonflée 0,3), 1+i dégâts et Poison
+        // 60·i ; un poisson (Cod) n'est pas piqué.
+        let mut p = puffer.clone();
+        p.puffer.as_mut().unwrap().puff_state = 2;
+        let view = view_with(&cow);
+        let dmg = p.pufferfish_touch(None, Some(&view));
+        assert!(dmg.is_none());
+        let atk = p.take_pending_puffer_attacks();
+        assert_eq!(atk.len(), 1);
+        assert_eq!(atk[0].target, 1);
+        assert_eq!(atk[0].damage, 3.0);
+        assert_eq!(atk[0].poison_ticks, 120);
+        // Cod à la même distance : non ciblé.
+        let view_cod = view_with(&cod);
+        let mut p2 = puffer.clone();
+        p2.puffer.as_mut().unwrap().puff_state = 2;
+        assert!(p2.pufferfish_touch(None, Some(&view_cod)).is_none());
+        assert!(p2.take_pending_puffer_attacks().is_empty());
+
+        // `playerTouch` : joueur dans l'AABB gonflée (1 ; 0,5 ; 1) → dégâts
+        // 1+i et Poison 60·i (ampli 0), drapeau de son de piqûre.
+        let player = player(0.7, 300.0, 0.0);
+        let mut p3 = puffer.clone();
+        p3.puffer.as_mut().unwrap().puff_state = 1;
+        let dmg = p3.pufferfish_touch(Some(&player), None);
+        assert_eq!(dmg, Some(2.0));
+        assert_eq!(p3.pending_player_poison_ticks, 60);
+        assert!(p3.take_pending_player_puffer_sting());
+        assert!(!p3.take_pending_player_puffer_sting());
+    }
+
+    /// `PuffState` NBT (`Pufferfish.addAdditionalSaveData`/`readAdditionalSaveData`)
+    /// via `write_goal_nbt`/`apply_goal_nbt`, borné à 2 à la lecture.
+    #[test]
+    fn pufferfish_puffstate_nbt_et_persistance() {
+        use mc_anvil::nbt::Tag;
+        let mut rng = 0x7003u32;
+        let mut p = Mob::new(MobKind::Pufferfish, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        p.puffer.as_mut().unwrap().puff_state = 2;
+        let mut tag = Tag::Compound(Vec::new());
+        p.write_goal_nbt(&mut tag);
+        assert_eq!(tag.get("PuffState").and_then(|t| t.as_i32()), Some(2));
+        let mut q = Mob::new(MobKind::Pufferfish, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        q.apply_goal_nbt(&tag);
+        assert_eq!(q.puffer.as_ref().unwrap().puff_state, 2);
+        let mut over = Tag::Compound(Vec::new());
+        over.set("PuffState", Tag::Int(9));
+        q.apply_goal_nbt(&over);
+        assert_eq!(q.puffer.as_ref().unwrap().puff_state, 2, "Math.min(v, 2)");
+    }
+
 }

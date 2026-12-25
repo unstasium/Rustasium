@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Poisson-globe : gonflement, piqûre et modèles (`Pufferfish`, small/mid/big)
+- **État serveur** (`Pufferfish.java`) : `PufferfishState` (`puff_state` 0/1/2,
+  `inflate_counter`, `deflate_timer`) ; `PufferfishPuffGoal` priorité 1 dans le
+  sélecteur (`Goal::Pufferfish`, sans drapeau) sur `SCARY_MOB` à ≤ 2 blocs
+  (axolotl ou `MobType != WATER`, joueur compris) ; `start` pose
+  `inflateCounter = 1`, `deflateTimer = 0`, `stop` remet `inflateCounter = 0`.
+- **Tick** : montée 0→1 puis 1→2 quand `inflateCounter > 40`, descente 2→1
+  quand `deflateTimer > 60` puis 1→0 quand `> 100`, sons
+  `entity.puffer_fish.blow_up`/`blow_out` (volume 1,0, pitch
+  `(rand−rand)×0,2+1`).
+- **Dimensions** : `getDimensions` = base 0,7×0,7 × 0,5/0,7/1,0 selon l'état
+  (AABB, largeur/hauteur/yeux/cheminement).
+- **Piqûres** : `Pufferfish.touch` cible tous les mobs « effrayants » dans
+  l'AABB gonflée de 0,3 (`1 + état` dégâts, recul 0,4 `LivingEntity.hurt`,
+  Poison `60 × état` ticks ampli 0, son `entity.puffer_fish.sting`) via
+  `pending_puffer_attacks` ; `Player.touch` (AABB joueur gonflée 1,0/0,5/1,0)
+  inflige `1 + état` au joueur, Poison `60 × état` et l'événement son 9.
+- **Persistance / Java** : `PuffState` écrit et relu dans `write_goal_nbt`/
+  `apply_goal_nbt` (borné à `min(v, 2)`), donc `entities.json`, `player`/export
+  Java et coquilles de mobs.
+- **Rendu** : `PufferfishSmallModel` (6 boîtes, `texOffs(-3,0)` de `back_fin`
+  calé sur `[0,0]` comme le saumon — écart documenté) et
+  `PufferfishMidModel` (11 boîtes) ajoutés ; `entity_layers_ext` choisit
+  small/mid/big selon `EntityAnimationState::puffer_puff_state` (défaut 2 pour
+  compatibilité), animation `zRot = ∓0,2 ± 0,4·sin(age×0,2)` sur
+  `right_fin`/`left_fin` ou `right_blue_fin`/`left_blue_fin`, et bob
+  `translate(0, cos(age×0,05)×0,08, 0)` dans `render_data_at`.
+- **Écarts documentés** : le mode créatif du joueur n'étant pas porté par
+  `EntitySnapshot`, un joueur créatif compte comme effrayant pour le
+  `PufferfishPuffGoal` ; le Poison joueur est appliqué dès que le tick vise un
+  joueur ciblable/non invulnérable (même convention que l'araignée des
+  cavernes), sans attendre le retour de `PlayerHealth::apply_damage`.
+
 ### Crocs d'évocateur : modèle et rendu (`EvokerFangsRenderer`/`EvokerFangsModel`)
 - **Géométrie Vanilla** : base 10×12×10 (`texOffs(0,0)`, pivot `(-5,24,-5)`)
   et deux mâchoires 4×14×8 (`texOffs(40,0)`, pivots `(1,5,24,-4)` et

@@ -269,6 +269,10 @@ pub enum Goal {
     Avoid,
     /// Vanilla `SwellGoal` (`SwellGoal.java:19`) + mèche du creeper.
     Swell,
+    /// Vanilla `Pufferfish.PufferfishPuffGoal` (`Pufferfish.java:184`) :
+    /// entité « effrayante » à ≤ 2 blocs → gonflement (`start`:
+    /// `inflateCounter = 1`, `deflateTimer = 0`; `stop`: `inflateCounter = 0`).
+    Pufferfish,
     /// Vanilla `RangedAttackGoal` (`RangedAttackGoal.java:10`, construit par
     /// `SnowGolem` 1/20/10, `DrownedTridentAttackGoal` 2/40/10 et
     /// `Llama`/`TraderLlama` 3/40/20) : poursuite jusqu'à `attackRadius`, arrêt
@@ -359,6 +363,7 @@ impl GoalMeta for Goal {
             Goal::Panic => GoalFlags::MOVE,
             Goal::Avoid => GoalFlags::MOVE,
             Goal::Swell => GoalFlags::MOVE,
+            Goal::Pufferfish => GoalFlags::NONE,
             Goal::RangedAttack => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::ShulkerAttack => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::ShulkerPeek => GoalFlags::NONE,

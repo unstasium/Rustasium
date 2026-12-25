@@ -61,6 +61,8 @@ pub mod pig;
 pub mod piglin;
 pub mod polar_bear;
 pub mod pufferfish_big;
+pub mod pufferfish_mid;
+pub mod pufferfish_small;
 pub mod quadruped;
 pub mod rabbit;
 pub mod ravager;
@@ -480,6 +482,20 @@ pub fn family(kind: ModelKind) -> Family {
 pub fn template(kind: ModelKind) -> &'static ModelPart {
     static TEMPLATES: OnceLock<[ModelPart; ModelKind::COUNT]> = OnceLock::new();
     &TEMPLATES.get_or_init(|| ModelKind::ALL.map(build))[kind.index()]
+}
+
+/// Modèle du poisson-globe moyen (`PufferfishMidModel`, `PUFFERFISH_MEDIUM`) :
+/// état `puff_state == 1`.
+pub fn pufferfish_mid_template() -> &'static ModelPart {
+    static MID: OnceLock<ModelPart> = OnceLock::new();
+    MID.get_or_init(pufferfish_mid::build)
+}
+
+/// Modèle du poisson-globe petit (`PufferfishSmallModel`, `PUFFERFISH_SMALL`) :
+/// état `puff_state == 0`.
+pub fn pufferfish_small_template() -> &'static ModelPart {
+    static SMALL: OnceLock<ModelPart> = OnceLock::new();
+    SMALL.get_or_init(pufferfish_small::build)
 }
 
 /// Modèle partagé de la couche de laine du mouton
