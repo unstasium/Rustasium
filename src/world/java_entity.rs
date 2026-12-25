@@ -1663,6 +1663,14 @@ fn apply_horse_nbt(raw: &Tag, mob: &mut Mob) {
     if let Some(tamed) = raw.get("Tame").and_then(nbt_bool) {
         mob.horse_tamed = tamed;
     }
+    if mob.kind == MobKind::SkeletonHorse {
+        if let Some(trap) = raw.get("SkeletonTrap").and_then(nbt_bool) {
+            mob.skeleton_trap = trap;
+        }
+        if let Some(time) = raw.get("SkeletonTrapTime").and_then(nbt_int) {
+            mob.skeleton_trap_time = time.max(0);
+        }
+    }
     if let Some(owner) = raw.get("Owner").and_then(uuid_from_nbt) {
         mob.horse_owner = Some(owner);
     }
@@ -1799,6 +1807,10 @@ fn write_horse_tags(nbt: &mut Tag, mob: &Mob) {
     );
     nbt.set("Tame", Tag::Byte(mob.horse_tamed as i8));
     nbt.set("Temper", Tag::Int(mob.horse_temper.max(0)));
+    if mob.kind == MobKind::SkeletonHorse {
+        nbt.set("SkeletonTrap", Tag::Byte(mob.skeleton_trap as i8));
+        nbt.set("SkeletonTrapTime", Tag::Int(mob.skeleton_trap_time.max(0)));
+    }
     if let Some(owner) = mob.horse_owner {
         nbt.set("Owner", Tag::IntArray(owner.to_vec()));
     } else {
@@ -6201,6 +6213,32 @@ mod tests {
         assert_eq!(back.pose(PosePart::Body), crate::entity::armor_stand::DEFAULT_BODY_POSE);
         assert_eq!(back.item(EquipSlot::Head).stack, helmet);
         assert!(back.has_item_in_slot(EquipSlot::MainHand));
+    }
+
+    /// Cheval-squelette : `SkeletonTrap` et `SkeletonTrapTime` sont lus puis
+    /// réécrits par `mob_entity_nbt` (NBT `SkeletonHorse.addAdditionalSaveData`).
+    #[test]
+    fn skeleton_horse_trap_nbt_roundtrip() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 9u32;
+        let mut horse = Mob::new(
+            MobKind::SkeletonHorse,
+            Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        horse.skeleton_trap = true;
+        horse.skeleton_trap_time = 321;
+        let out = mob_entity_nbt(None, [4, 3, 2, 1], &horse);
+        assert_eq!(out.get("SkeletonTrap").and_then(Tag::as_i8), Some(1));
+        assert_eq!(out.get("SkeletonTrapTime").and_then(Tag::as_i32), Some(321));
+        let mut back = Mob::new(
+            MobKind::SkeletonHorse,
+            Vector3::new(0.0, 64.0, 0.0),
+            &mut rng,
+        );
+        apply_variant_nbt(&out, &mut back);
+        assert!(back.skeleton_trap);
+        assert_eq!(back.skeleton_trap_time, 321);
     }
 
     /// Cheval : `Tame`/`Owner`/`SaddleItem`/`ArmorItem`/`ChestedHorse`/

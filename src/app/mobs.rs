@@ -154,6 +154,82 @@ fn finalize_structure_mob(raw: &Tag, mob: &mut Mob, rng: &mut u32) {
 }
 
 impl App {
+    /// `SkeletonTrapGoal.canUse`/`tick` : détecte les chevaux-squelettes
+    /// piégés à portée du joueur et déclenche l'embuscade.
+    fn trigger_skeleton_traps(&mut self) {
+        let Some(player) = self.player else { return };
+        if self.game_mode == gamerules::GameMode::Spectator
+            || self.dead
+            || self.player_health.is_dead()
+        {
+            return;
+        }
+        let ppos = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let mut triggers: Vec<usize> = Vec::new();
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.kind == MobKind::SkeletonHorse
+                && mob.skeleton_trap
+                && !mob.is_dead()
+                && (mob.position - ppos).magnitude2() < 10.0 * 10.0
+            {
+                triggers.push(i);
+            }
+        }
+        if triggers.is_empty() {
+            return;
+        }
+        let (_, special) = crate::ui::hud::difficulty_instance(
+            self.worlds.difficulty.min(3) as i32,
+            self.world_time,
+            0,
+            crate::ui::hud::moon_brightness(self.world_time),
+        );
+        let mut rng = self.rng;
+        for idx in triggers {
+            if idx >= self.mobs.len() || !self.mobs[idx].skeleton_trap {
+                continue;
+            }
+            let pos = self.mobs[idx].position;
+            // `setTrap(false)`, `setTamed(true)`, `setAge(0)`.
+            self.mobs[idx].skeleton_trap = false;
+            self.mobs[idx].horse_tamed = true;
+            self.mobs[idx].set_age(0);
+            // Éclair `visualOnly` à la position du cheval.
+            self.worlds
+                .lightnings
+                .push(LightningBolt::new(pos, true, &mut rng));
+            // Squelette cavalier du cheval piégé.
+            let mut skeleton = Mob::new(MobKind::Skeleton, pos, &mut rng);
+            skeleton.equip_skeleton_trap(&mut rng, special);
+            skeleton.persistence_required = true;
+            skeleton.ai.riding = Some(idx);
+            self.mobs.push(skeleton);
+            // Trois chevaux-squelettes supplémentaires + squelettes, poussés
+            // par `triangle(0, 1.1485)` en X/Z (`push`).
+            for _ in 0..3 {
+                let dx = (crate::entity::rand01(&mut rng)
+                    - crate::entity::rand01(&mut rng)) as f32
+                    * 1.1485;
+                let dz = (crate::entity::rand01(&mut rng)
+                    - crate::entity::rand01(&mut rng)) as f32
+                    * 1.1485;
+                let mut horse = Mob::new(MobKind::SkeletonHorse, pos, &mut rng);
+                horse.horse_tamed = true;
+                horse.set_age(0);
+                horse.persistence_required = true;
+                horse.velocity = Vector3::new(dx, 0.0, dz);
+                let horse_idx = self.mobs.len();
+                self.mobs.push(horse);
+                let mut extra = Mob::new(MobKind::Skeleton, pos, &mut rng);
+                extra.equip_skeleton_trap(&mut rng, special);
+                extra.persistence_required = true;
+                extra.ai.riding = Some(horse_idx);
+                self.mobs.push(extra);
+            }
+        }
+        self.rng = rng;
+    }
+
     /// Un tick (20 Hz) pour chaque mob + nourrissage + butin + reproduction +
     /// désépawn + cycle de spawn + répulsion. Retourne les dégâts infligés au
     /// joueur ce tick (`None` = aucun coup) — à appliquer via
@@ -1000,6 +1076,11 @@ impl App {
             }
         }
         self.mobs = mobs;
+        // `SkeletonTrapGoal` (`SkeletonTrapGoal.java`) : un cheval-squelette
+        // piégé dont le joueur vivant non spectateur s'approche à ≤ 10 blocs
+        // libère un éclair visuel et quatre squelettes montés (le cheval
+        // piégé + trois chevaux-squelettes invoqués).
+        self.trigger_skeleton_traps();
         // Feux d'artifice de `CelebrateVillagersSurvivedRaid` (1/200) :
         // `FireworkRocketEntity` construit depuis le tag `Fireworks` tiré.
         if !villager_fireworks.is_empty() {
@@ -2901,14 +2982,55 @@ impl App {
         }
 
         // Apparition : un éclair par tick au plus (débit agrégé par chunk).
+        let mut trap_horses: Vec<Mob> = Vec::new();
         if self.weather >= 2 {
+            let do_mob_spawning = self.game_rules.do_mob_spawning();
+            let effective_difficulty = if do_mob_spawning {
+                let (effective, _) = crate::ui::hud::difficulty_instance(
+                    self.worlds.difficulty.min(3) as i32,
+                    self.world_time,
+                    0,
+                    crate::ui::hud::moon_brightness(self.world_time),
+                );
+                effective
+            } else {
+                0.0
+            };
             if let Ok(world) = self.world.lock() {
-                if let Some(bolt) = lightning::try_spawn(&world, player_pos, self.weather, &mut rng)
+                if let Some(mut bolt) =
+                    lightning::try_spawn(&world, player_pos, self.weather, &mut rng)
                 {
+                    // `ServerLevel.tickChunk` : piège à squelettes
+                    // (`doMobSpawning` + `random.nextDouble() < difficulty*0.01`
+                    // + bloc sous la cible ≠ paratonnerre) ; l'éclair devient
+                    // `visualOnly` et un `SkeletonHorse` `SkeletonTrap` naît au
+                    // bloc cible.
+                    if do_mob_spawning && effective_difficulty > 0.0 {
+                        let strike = bolt.strike_block();
+                        let strike_block =
+                            world.get_block_world(strike.0, strike.1, strike.2);
+                        let on_rod =
+                            crate::minecraft_data::block_name(strike_block) == "lightning_rod";
+                        let roll = crate::entity::rand01(&mut rng) as f64;
+                        if !on_rod && roll < effective_difficulty as f64 * 0.01 {
+                            bolt.visual_only = true;
+                            let horse_pos = Vector3::new(
+                                strike.0 as f32,
+                                (strike.1 + 1) as f32,
+                                strike.2 as f32,
+                            );
+                            let mut horse =
+                                Mob::new(MobKind::SkeletonHorse, horse_pos, &mut rng);
+                            horse.skeleton_trap = true;
+                            horse.set_age(0);
+                            trap_horses.push(horse);
+                        }
+                    }
                     alive.push(bolt);
                 }
             }
         }
+        self.mobs.extend(trap_horses);
 
         self.worlds.lightnings = alive;
         self.rng = rng;
@@ -8136,6 +8258,103 @@ mod tests {
         app.world = Arc::new(Mutex::new(world));
         app.player = Some(PlayerPhysics::new(Point3::new(8.5, (h + 1) as f32, 8.5)));
         app
+    }
+
+    /// `SkeletonTrapGoal` : un cheval-squelette piégé à ≤ 10 blocs du joueur
+    /// déclenche un éclair `visualOnly` et l'embuscade de 4 squelettes montés
+    /// (le cheval piégé + 3 chevaux-squelettes invoqués), puis
+    /// `SkeletonHorse.aiStep` retire le piège après 18 000 ticks.
+    #[test]
+    fn piege_squelette_declenche_embuscade_et_expire() {
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        let p = app.player.unwrap().position;
+        let mut rng = 0x1234u32;
+        let mut horse = Mob::new(
+            MobKind::SkeletonHorse,
+            Vector3::new(p.x + 2.0, p.y, p.z),
+            &mut rng,
+        );
+        horse.skeleton_trap = true;
+        horse.set_age(0);
+        app.mobs.push(horse);
+        app.update_mobs();
+        assert_eq!(
+            app.mobs
+                .iter()
+                .filter(|m| m.kind == MobKind::SkeletonHorse)
+                .count(),
+            4,
+            "cheval piégé + 3 chevaux-squelettes"
+        );
+        assert_eq!(
+            app.mobs
+                .iter()
+                .filter(|m| m.kind == MobKind::Skeleton)
+                .count(),
+            4,
+            "4 squelettes cavaliers"
+        );
+        assert!(!app.mobs[0].skeleton_trap, "piège consommé");
+        assert!(app.mobs[0].horse_tamed, "cheval piégé apprivoisé");
+        assert_eq!(app.mobs[0].get_age(), 0);
+        // Chaque squelette monte un cheval-squelette distinct.
+        for (i, m) in app.mobs.iter().enumerate() {
+            if m.kind == MobKind::Skeleton {
+                let v = m.ai.riding.expect("squelette cavalier");
+                assert_eq!(app.mobs[v].kind, MobKind::SkeletonHorse);
+                assert_ne!(v, i);
+                assert!(m.persistence_required);
+                let bow = crate::minecraft_data::item_name_by_id(
+                    m.equipment.main_hand.stack.id as u32,
+                );
+                assert_eq!(bow, Some("bow"), "arc en main");
+                let head = crate::minecraft_data::item_name_by_id(
+                    m.equipment.head.stack.id as u32,
+                );
+                assert_eq!(head, Some("iron_helmet"), "casque en fer");
+                assert!(
+                    m.equipment.main_hand.meta.is_some()
+                        || m.equipment.head.meta.is_some(),
+                    "équipement enchanté par EnchantmentHelper.enchantItem"
+                );
+            }
+        }
+        // Les trois chevaux invoqués sont apprivoisés, persistants et poussés.
+        let extra_horses: Vec<_> = app
+            .mobs
+            .iter()
+            .skip(2)
+            .filter(|m| m.kind == MobKind::SkeletonHorse)
+            .collect();
+        assert_eq!(extra_horses.len(), 3);
+        for h in extra_horses {
+            assert!(h.persistence_required);
+            assert!(h.horse_tamed);
+            assert!(h.velocity.x != 0.0 || h.velocity.z != 0.0);
+        }
+        assert_eq!(
+            app.worlds
+                .lightnings
+                .iter()
+                .filter(|b| b.visual_only)
+                .count(),
+            1,
+            "éclair visuel du déclenchement"
+        );
+
+        // Expiration : `trapTime++ >= 18000` → discard, sans déclencher.
+        let mut expired = Mob::new(
+            MobKind::SkeletonHorse,
+            Vector3::new(p.x + 50.0, p.y, p.z),
+            &mut rng,
+        );
+        expired.skeleton_trap = true;
+        expired.skeleton_trap_time = 18_000;
+        app.mobs.clear();
+        app.mobs.push(expired);
+        app.update_mobs();
+        assert!(app.mobs.is_empty(), "piège expiré retiré");
     }
 
     /// Import Java : l'id d'item Anvil (`minecraft:azalea`) est converti en

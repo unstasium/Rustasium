@@ -2363,6 +2363,11 @@ pub struct SavedMob {
     pub horse_max_health: f32,
     /// `Tame` (booléen, `AbstractHorse.java:806`).
     pub horse_tamed: bool,
+    /// `SkeletonHorse.SkeletonTrap` / `SkeletonTrapTime`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skeleton_trap: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub skeleton_trap_time: i32,
     /// `Owner` (UUID Java en 4 `i32`, `AbstractHorse.java:807-808`).
     pub horse_owner: Option<[i32; 4]>,
     /// Slot 0 `SaddleItem` (`AbstractHorse.java:810-813`).
@@ -3567,6 +3572,8 @@ impl SavedMob {
             horse_jump_strength: mob.horse_jump_strength,
             horse_max_health: mob.horse_max_health,
             horse_tamed: mob.horse_tamed,
+            skeleton_trap: mob.skeleton_trap,
+            skeleton_trap_time: mob.skeleton_trap_time,
             horse_owner: mob.horse_owner,
             horse_saddle: mob
                 .horse_saddled
@@ -3694,6 +3701,8 @@ impl SavedMob {
             mob.horse_jump_strength = self.horse_jump_strength;
         }
         mob.horse_tamed = self.horse_tamed;
+        mob.skeleton_trap = self.skeleton_trap;
+        mob.skeleton_trap_time = self.skeleton_trap_time;
         mob.horse_owner = self.horse_owner;
         mob.horse_saddled = self.horse_saddle.is_some();
         if let Some(armor) = self
@@ -6186,6 +6195,31 @@ mod tests {
         assert_eq!(back.raids.bad_omen, 3);
         assert_eq!(back.fishing.as_ref().unwrap().rod_damage, 13);
         std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// Cheval-squelette piégé : `skeleton_trap`/`skeleton_trap_time` font
+    /// l'aller-retour `SavedMob` (sauvegarde native `entities.json`).
+    #[test]
+    fn skeleton_horse_trap_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 17u32;
+        let mut horse = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::SkeletonHorse,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        horse.skeleton_trap = true;
+        horse.skeleton_trap_time = 18_000;
+        let saved = SavedMob::from_mob(&horse);
+        assert!(saved.skeleton_trap);
+        assert_eq!(saved.skeleton_trap_time, 18_000);
+        let back = saved.to_mob(&mut rng).expect("cheval-squelette relu");
+        assert!(back.skeleton_trap);
+        assert_eq!(back.skeleton_trap_time, 18_000);
+        // Ancien JSON sans champs : valeurs par défaut.
+        let old: SavedMob = serde_json::from_str("{}").unwrap();
+        assert!(!old.skeleton_trap);
+        assert_eq!(old.skeleton_trap_time, 0);
     }
 
     /// Cheval : `Tame`, `Owner`, selle, armure et coffre 15 slots font

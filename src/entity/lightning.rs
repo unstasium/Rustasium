@@ -40,7 +40,12 @@
 // Écarts documentés : la sélection d'une entité vivante à ciel ouvert dans
 // `findLightningTargetAround` (AABB ±3 autour de la colonne) n'est pas portée
 // (la cible reste la colonne/le paratonnerre) ; le test de visibilité du ciel
-// de `isRainingAt` est approché par la hauteur de surface.
+// de `isRainingAt` est approché par la hauteur de surface. Le piège à
+// squelettes (`ServerLevel.tickChunk` : `doMobSpawning` + tirage
+// `nextDouble() < difficulté × 0,01` + sol non-paratonnerre, éclair
+// `visualOnly` et cheval `SkeletonTrap`) est câblé dans
+// `app::mobs::tick_lightning` (tirage `rand01` f32, difficulté locale
+// `difficulty_instance` avec `inhabited_time = 0`).
 
 use cgmath::Vector3;
 

@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Orage : piège à squelettes (`SkeletonHorse` / `SkeletonTrapGoal`)
+- **Apparition dans l'orage** : `app::mobs::tick_lightning` reproduit la
+  branche `ServerLevel.tickChunk` : si `doMobSpawning`, difficulté locale
+  (`ui::hud::difficulty_instance`, `inhabited_time = 0`, phase de lune
+  courante) et tirage `rand01 < difficulté × 0,01` avec un bloc cible qui
+  n'est pas un paratonnerre, l'éclair devient `visualOnly` et un
+  `SkeletonHorse` `SkeletonTrap` est créé au bloc cible (`setAge(0)`).
+- **Déclenchement (`SkeletonTrapGoal`)** : `App::trigger_skeleton_traps`,
+  appelé chaque tick de mobs après la boucle, détecte un cheval-squelette
+  piégé à ≤ 10 blocs d'un joueur vivant non spectateur ; il consomme le
+  piège (`setTrap(false)`, `setTamed(true)`, `setAge(0)`), joue un éclair
+  `visualOnly` à sa position et fait apparaître **quatre squelettes montés**
+  (le cheval piégé + 3 chevaux-squelettes invoqués poussés par
+  `triangle(0, 1,1485)`), chaque squelette équipé d'un arc et d'un casque en
+  fer enchantés par `EnchantmentHelper.enchantItem` (niveau
+  `5 + multiplicateur × rand(18)`, tirage séparé main/tête, `persistenceRequired`).
+  Les cavaliers squelettes utilisent `RangedBowAttackGoal` via `tick_rider`.
+- **Expiration** : `SkeletonHorse.aiStep` (`trapTime++ >= 18 000` → discard)
+  porté dans `Mob::tick_ctx_with_view`.
+- **Persistance** : champs `skeleton_trap`/`skeleton_trap_time` dans `Mob`,
+  `SavedMob` (JSON natif, `serde(default)` pour les anciens saves) et NBT Java
+  `SkeletonTrap`/`SkeletonTrapTime` (lecture/écriture via `apply_variant_nbt` /
+  `mob_entity_nbt`).
+- **Tests** : `piege_squelette_declenche_embuscade_et_expire`,
+  `skeleton_horse_trap_nbt_roundtrip`,
+  `skeleton_horse_trap_roundtrip_natif`.
+- **Écarts restants** : `invulnerableTime = 60` des squelettes/chevaux
+  invoqués n'a pas de champ moteur (même écart que `LivingEntity.hurt` des
+  mobs) ; le tirage `nextDouble()` est approché par `rand01` (f32) ; la
+  difficulté locale utilise `inhabited_time = 0` ; le cheval piégé initial
+  n'est pas marqué `persistenceRequired` (comme Vanilla) et les chevaux
+  invoqués partent à la même position avec la poussée en vitesse.
+
 ### Orage : redirection des éclairs vers les paratonnerres
 - **`ServerLevel.findLightningRod` / `findLightningTargetAround`** portés dans
   `entity::lightning` : la cible de l'éclair utilise désormais la heightmap

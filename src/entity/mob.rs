@@ -507,6 +507,8 @@ pub const IRON_GOLEM_CRACK_STEPS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
 /// `LivingEntity.hurtDuration` / `hurtTime` : 10 ticks (`LivingEntity.java:1090`,
 /// `handleDamageEvent` l. 1524). Durée du flash rouge de dégâts.
 pub const HURT_DURATION: i32 = 10;
+/// `SkeletonHorse.TRAP_MAX_LIFE` : durée de vie d'un piège (18 000 ticks).
+pub const SKELETON_TRAP_MAX_LIFE: i32 = 18_000;
 /// `LivingEntity.tickDeath` : retrait à `deathTime >= 20` (LivingEntity.java:540).
 pub const DEATH_TICKS: i32 = 20;
 /// Mèche du creeper : `maxSwell` = 30 ticks = 1.5 s (Creeper.java:50).
@@ -4390,6 +4392,10 @@ pub struct Mob {
     /// `AbstractHorse.isJumping` (saut du cavalier exécuté, réinitialisé au
     /// contact du sol).
     pub horse_jumping: bool,
+    /// `SkeletonHorse.isTrap` (NBT `SkeletonTrap`).
+    pub skeleton_trap: bool,
+    /// `SkeletonHorse.trapTime` (NBT `SkeletonTrapTime`, 18 000 ticks max).
+    pub skeleton_trap_time: i32,
     /// État `SpellcasterIllager` de l'Evoker (`None` pour les autres espèces).
     pub evoker: Option<EvokerState>,
     /// État du Vex (`None` pour les autres espèces).
@@ -6771,6 +6777,8 @@ impl Mob {
             },
             horse_jump_pending: 0.0,
             horse_jumping: false,
+            skeleton_trap: false,
+            skeleton_trap_time: 0,
             evoker: (kind == MobKind::Evoker).then(EvokerState::default),
             vex: (kind == MobKind::Vex).then(VexState::default),
             witch: (kind == MobKind::Witch).then(WitchState::default),
@@ -6949,6 +6957,49 @@ impl Mob {
             }
             _ => {}
         }
+    }
+
+    /// `SkeletonTrapGoal.createSkeleton` : arc en main principale, casque en
+    /// fer si la tête est vide, puis `EnchantmentHelper.enchantItem` niveau
+    /// `5 + specialMultiplier × rand(18)` sur les deux pièces (tirage séparé
+    /// pour la main et la tête, dans cet ordre Vanilla).
+    pub fn equip_skeleton_trap(&mut self, rng: &mut u32, special_multiplier: f32) {
+        if let Some(bow) = item_stack_by_name("bow", 1) {
+            self.equipment.main_hand.stack = bow;
+            self.equipment.main_hand.meta = None;
+            self.equipment.main_hand.raw = None;
+        }
+        if self.equipment.head.is_empty() {
+            if let Some(helmet) = item_stack_by_name("iron_helmet", 1) {
+                self.equipment.head.stack = helmet;
+                self.equipment.head.meta = None;
+                self.equipment.head.raw = None;
+            }
+        }
+        let main_level = (5.0 + special_multiplier * rand_int(rng, 18) as f32) as i32;
+        let head_level = (5.0 + special_multiplier * rand_int(rng, 18) as f32) as i32;
+        let mut stack = self.equipment.main_hand.stack;
+        let mut meta = self.equipment.main_hand.meta.clone();
+        crate::minecraft_data::loot::enchant_item_with_levels(
+            &mut stack,
+            &mut meta,
+            main_level,
+            false,
+            rng,
+        );
+        self.equipment.main_hand.stack = stack;
+        self.equipment.main_hand.meta = meta;
+        let mut stack = self.equipment.head.stack;
+        let mut meta = self.equipment.head.meta.clone();
+        crate::minecraft_data::loot::enchant_item_with_levels(
+            &mut stack,
+            &mut meta,
+            head_level,
+            false,
+            rng,
+        );
+        self.equipment.head.stack = stack;
+        self.equipment.head.meta = meta;
     }
 
     /// `Mob.setGuaranteedDrop(EquipmentSlot)` (Mob.java:587-595) : chance de
@@ -9113,6 +9164,15 @@ impl Mob {
         view: Option<&EntityView>,
     ) -> Option<f32> {
         self.age_ticks += 1;
+        // `SkeletonHorse.aiStep` : `if (isTrap && trapTime++ >= 18000) discard()`.
+        if self.kind == MobKind::SkeletonHorse && self.skeleton_trap {
+            if self.skeleton_trap_time >= SKELETON_TRAP_MAX_LIFE {
+                self.skeleton_trap_time = self.skeleton_trap_time.saturating_add(1);
+                self.discarded = true;
+                return None;
+            }
+            self.skeleton_trap_time += 1;
+        }
         // `Pufferfish.tick` (Pufferfish.java:89-120) : gonflement/dégonflement
         // et sons `entity.puffer_fish.blow_up/blow_out`.
         if self.kind == MobKind::Pufferfish && self.health > 0.0 {
@@ -16983,10 +17043,13 @@ impl Mob {
                 self.stop_riding();
             }
         }
-        // Cavalier : arbalète uniquement (RangedCrossbowAttackGoal), le
+        // Cavalier : arbalète (RangedCrossbowAttackGoal) et arc
+        // (`RangedBowAttackGoal` des squelettes du piège à squelettes), le
         // Ravager garde son IA (`updateControlFlags` vrai pour un raider).
         if self.kind == MobKind::Pillager || self.holds_crossbow() {
             self.crossbow_attack_tick(world, player, difficulty, true);
+        } else if self.is_ranged_attacker() {
+            self.ranged_attack_tick(world, player, difficulty);
         }
         self.update_head(player);
         None

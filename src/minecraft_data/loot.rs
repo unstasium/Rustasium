@@ -1318,6 +1318,26 @@ fn enchant_with_levels(drop: &mut LootDrop, level: i32, treasure: bool, rng: &mu
     apply_enchantments(drop, &chosen, is_book);
 }
 
+/// `EnchantmentHelper.enchantItem(rng, stack, level, treasure)` : applique
+/// les enchantements tirés à `stack` via `meta` (même chemin que
+/// `enchant_with_levels` des tables de butin, réutilisé par les squelettes du
+/// piège à squelettes `SkeletonTrapGoal`).
+pub fn enchant_item_with_levels(
+    stack: &mut ItemStack,
+    meta: &mut Option<ItemMeta>,
+    level: i32,
+    treasure: bool,
+    rng: &mut u32,
+) {
+    let mut drop = LootDrop {
+        stack: *stack,
+        meta: meta.clone(),
+    };
+    enchant_with_levels(&mut drop, level, treasure, rng);
+    *stack = drop.stack;
+    *meta = drop.meta;
+}
+
 /// `EnchantRandomlyFunction.run` : liste blanche éventuelle, sinon tous les
 /// enchantements découvrables applicables (ou tous pour un livre).
 fn enchant_randomly(drop: &mut LootDrop, whitelist: &[String], rng: &mut u32) {
