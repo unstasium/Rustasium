@@ -6047,9 +6047,10 @@ impl App {
                 // `MinecartHopper.tick` : aspiration du conteneur au-dessus
                 // et des `ItemEntity` proches (`suckInItems`).
                 if minecart.kind == crate::world::vehicle::MinecartKind::Hopper {
-                    let _ = crate::world::block_entity::hopper::hopper_minecart_suck(
+                    let _ = crate::world::block_entity::hopper::hopper_minecart_suck_with_world(
                         minecart,
                         &mut self.items,
+                        Some(&world),
                     );
                 }
             }

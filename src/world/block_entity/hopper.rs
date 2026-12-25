@@ -36,15 +36,15 @@
 //     par les rails activateurs (`activateMinecart`).
 //
 // Écarts restants documentés :
-//   · l'aspiration d'un conteneur-entité par un hopper de bloc est portée pour
-//     les wagonnets à coffre/entonnoir/fourneau ; un block entity **non
-//     conteneur** au-dessus (panneau, générateur…) est encore traité comme un
-//     conteneur vide (pas de repli sur les entités) ;
-//   · le wagonnet-entonnoir ne voit que la moitié canonique d'un double coffre
-//     au-dessus (pas de résolution du couple sans carte de voisins) ;
 //   · l'aspiration d'items par `entityInside` quand un conteneur au-dessus
 //     existe (un item traversant la forme SUCK) est couverte par le passage
-//     `suckInItems` seulement s'il n'y a pas de conteneur au-dessus.
+//     `suckInItems` seulement s'il n'y a pas de conteneur au-dessus ;
+//   · un block entity non conteneur au-dessus est bien ignoré
+//     (`is_hopper_container_block_entity`), mais la liste des conteneurs ne
+//     couvre pas un alambic (état géré hors registre générique) ;
+//   · le wagonnet-entonnoir sans monde (`hopper_minecart_suck`) ne résout pas
+//     la moitié partenaire d'un double coffre ; l'app utilise
+//     `hopper_minecart_suck_with_world` qui la résout.
 
 use std::collections::HashMap;
 
@@ -377,7 +377,18 @@ impl HopperState {
         carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
         world: Option<&mut World>,
     ) -> bool {
-        let Some(key) = resolve_pos(neighbors, offset(pos, Direction::Up)) else {
+        // `getContainerAt` ne retient le block entity que s'il implémente
+        // `Container` (`ChestBlockEntity`, `HopperBlockEntity`, fourneau,
+        // tonneau, distributeur/goutteur, boîte de shulker, juke-box,
+        // bibliothèque sculptée). Un block entity non conteneur (panneau,
+        // générateur, cloche, table d'enchantement…) laisse `container ==
+        // null` : on retombe alors sur le wagonnet conteneur puis les items.
+        let key = resolve_pos(neighbors, offset(pos, Direction::Up)).filter(|key| {
+            neighbors
+                .get(key)
+                .is_some_and(is_hopper_container_block_entity)
+        });
+        let Some(key) = key else {
             // `getContainerAt` : aucun block entity conteneur au-dessus →
             // cherche une entité `Container` (wagonnet coffre/entonnoir/
             // fourneau) dans le cube `[x,x+1]×[y+1,y+2]×[z,z+1]`. Dès qu'un
@@ -686,6 +697,18 @@ pub fn hopper_minecart_suck(
     cart: &mut crate::world::vehicle::Minecart,
     items: &mut Vec<crate::entity::ItemEntity>,
 ) -> bool {
+    hopper_minecart_suck_with_world(cart, items, None)
+}
+
+/// Variante avec accès au monde : résout la moitié partenaire d'un coffre
+/// double au-dessus (`ChestBlock.getContainer` → état canonique 54 slots),
+/// comme le hopper de bloc. Sans monde, le comportement historique ne voit
+/// que la clé `above` (simple ou moitié canonique).
+pub fn hopper_minecart_suck_with_world(
+    cart: &mut crate::world::vehicle::Minecart,
+    items: &mut Vec<crate::entity::ItemEntity>,
+    world: Option<&World>,
+) -> bool {
     use crate::world::vehicle::MinecartKind;
     if cart.kind != MinecartKind::Hopper
         || !cart.enabled
@@ -699,9 +722,35 @@ pub fn hopper_minecart_suck(
         (cart.position.y + 1.5).floor() as i32,
         cart.position.z.floor() as i32,
     );
-    if let Some(mut source) = crate::world::block_entity::take(above) {
+    let partner = world.and_then(|w| {
+        let block = w.get_block_world(above.0, above.1, above.2);
+        if !crate::world::block_entity::chest::is_chest_block(block) {
+            return None;
+        }
+        crate::world::block_entity::chest::find_partner(above, |x, y, z| {
+            w.get_block_world(x, y, z)
+        })
+    });
+    let is_chest = world.is_some_and(|w| {
+        crate::world::block_entity::chest::is_chest_block(
+            w.get_block_world(above.0, above.1, above.2),
+        )
+    });
+    let meta_key = if is_chest {
+        crate::world::block_entity::chest::canonical_pos(above, partner)
+    } else {
+        above
+    };
+    let taken = if is_chest {
+        Some(crate::world::block_entity::take_chest(above, partner))
+            .filter(|state| world.is_some())
+            .map(BlockEntity::Chest)
+    } else {
+        crate::world::block_entity::take(above)
+    };
+    if let Some(mut source) = taken {
         let source_metas =
-            crate::container::block_entity_meta_at(above).unwrap_or_default();
+            crate::container::block_entity_meta_at(meta_key).unwrap_or_default();
         let mut transferred = false;
         if let Some(slot) = first_takeable_slot(&source) {
             let stack = source.slots()[slot];
@@ -709,10 +758,16 @@ pub fn hopper_minecart_suck(
                 BlockEntity::Jukebox(j) => j.meta.clone(),
                 _ => source_metas.get(slot).and_then(|m| m.as_ref()).cloned(),
             };
-            let raw = crate::world::block_entity::raw_item_meta_at(above, slot);
+            let raw = crate::world::block_entity::raw_item_meta_at(meta_key, slot);
             if can_insert_cart(cart, stack, meta.as_ref(), raw.as_ref()) {
                 let Some(one) = take_one(&mut source, slot) else {
-                    crate::world::block_entity::store(above, source);
+                    if is_chest {
+                        if let BlockEntity::Chest(state) = source {
+                            crate::world::block_entity::store_chest(above, partner, state);
+                        }
+                    } else {
+                        crate::world::block_entity::store(above, source);
+                    }
                     return false;
                 };
                 if let Some((cart_slot, fresh)) =
@@ -723,13 +778,19 @@ pub fn hopper_minecart_suck(
                         cart.inventory_raw[cart_slot] = raw.clone();
                     }
                     if source.slots()[slot].is_empty() {
-                        crate::world::block_entity::clear_item_meta_slot(above, slot);
+                        crate::world::block_entity::clear_item_meta_slot(meta_key, slot);
                     }
                     transferred = true;
                 }
             }
         }
-        crate::world::block_entity::store(above, source);
+        if is_chest {
+            if let BlockEntity::Chest(state) = source {
+                crate::world::block_entity::store_chest(above, partner, state);
+            }
+        } else {
+            crate::world::block_entity::store(above, source);
+        }
         if transferred {
             return true;
         }
@@ -850,6 +911,22 @@ fn insert_cart_item(
 
 /// Position de l'état cible : la position elle-même, ou la **clé canonique**
 /// d'un double coffre adjacent sur l'axe X (l'état du couple y est stocké).
+/// Block entity implémentant `Container` en Vanilla 1.20.1
+/// (`HopperBlockEntity.getContainerAt` : `blockentity instanceof Container`).
+fn is_hopper_container_block_entity(be: &BlockEntity) -> bool {
+    matches!(
+        be,
+        BlockEntity::Chest(_)
+            | BlockEntity::Hopper(_)
+            | BlockEntity::Furnace(_)
+            | BlockEntity::Barrel(_)
+            | BlockEntity::Dispenser(_)
+            | BlockEntity::ShulkerBox(_)
+            | BlockEntity::Jukebox(_)
+            | BlockEntity::ChiseledBookShelf(_)
+    )
+}
+
 fn resolve_pos(neighbors: &HashMap<Pos, BlockEntity>, pos: Pos) -> Option<Pos> {
     if neighbors.contains_key(&pos) {
         return Some(pos);
@@ -1494,6 +1571,28 @@ mod tests {
         assert_eq!(carts[0].inventory[0].count, 4, "wagonnet non touché");
     }
 
+    /// Un block entity **non conteneur** au-dessus (panneau, générateur…) ne
+    /// bloque pas l'aspiration : `getContainerAt` renvoie `null` et
+    /// `suckInItems` retombe sur les `ItemEntity` de `Hopper.SUCK`.
+    #[test]
+    fn non_container_block_entity_above_falls_back_to_items() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::ItemEntity;
+        let pos = (0, 64, 0);
+        let above = (0, 65, 0);
+        let mut map = world(vec![(above, BlockEntity::EnchantingTable(Default::default()))]);
+        let mut rng = 3u32;
+        let item_id = crate::minecraft_data::item_id_u16("coal").expect("coal");
+        let mut item = ItemEntity::spawn_item(item_id, item_id, 1, 0, 65, 0, &mut rng);
+        item.position = cgmath::Vector3::new(0.5, 65.0, 0.5);
+        let mut items = vec![item];
+        let mut h = HopperState::default();
+        h.tick_with_world_items(pos, &mut map, None, Some(&mut items));
+        assert!(items.is_empty(), "item aspiré malgré le block entity non conteneur");
+        assert_eq!(h.slots[0].id, item_id);
+        assert_eq!(h.slots[0].count, 1);
+    }
+
     /// Un conteneur au-dessus prend la priorité et bloque l'aspiration des
     /// items au sol (`suckInItems` : branche conteneur exclusive).
     #[test]
@@ -1514,6 +1613,36 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].count, 1);
         assert!(h.is_empty());
+    }
+
+    /// `MinecartHopper.suckInItems` avec monde : un double coffre au-dessus
+    /// est résolu par la clé canonique du couple, même quand le wagonnet se
+    /// trouve sous la moitié est (non canonique).
+    #[test]
+    fn minecart_hopper_resolves_double_chest_partner() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        use crate::world::world::World;
+        use cgmath::Vector3;
+
+        let mut w = World::new();
+        w.get_or_create_chunk(-1, 0);
+        w.get_or_create_chunk(0, 0);
+        let chest_id = crate::world::block_entity::chest::chest_block_id();
+        w.set_block_world(-1, 65, 0, chest_id);
+        w.set_block_world(0, 65, 0, chest_id);
+        // État double stocké à la clé canonique (-1) : item dans la moitié est
+        // (slot 27 + 3).
+        let mut state = crate::world::block_entity::ChestState::double();
+        state.slots[30] = ItemStack::new(BLOCK_IRON_ORE, 2);
+        crate::world::block_entity::store_chest((-1, 65, 0), Some((0, 65, 0)), state);
+        let mut cart = Minecart::new(MinecartKind::Hopper, Vector3::new(0.5, 64.0, 0.5));
+        let mut items = Vec::new();
+        assert!(hopper_minecart_suck_with_world(&mut cart, &mut items, Some(&w)));
+        assert_eq!(cart.inventory[0], ItemStack::new(BLOCK_IRON_ORE, 1));
+        let after = crate::world::block_entity::take_chest((0, 65, 0), Some((-1, 65, 0)));
+        assert_eq!(after.slots[30].count, 1, "un seul exemplaire prélevé");
+        crate::world::block_entity::clear_registry();
     }
 
     /// `MinecartHopper.suckInItems` : pile d'`ItemEntity` absorbée dans les

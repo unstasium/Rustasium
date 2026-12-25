@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Entonnoirs : block entity non conteneur ignoré et double coffre du wagonnet-entonnoir
+- **`HopperBlockEntity.getContainerAt`** : un block entity au-dessus qui
+  n'implémente pas `Container` (panneau, générateur, cloche, table
+  d'enchantement…) n'est plus traité comme un conteneur vide ; le hopper
+  retombe sur le wagonnet conteneur puis sur les `ItemEntity` de
+  `Hopper.SUCK`, comme Vanilla (`container == null`).
+- **Wagonnet-entonnoir** : nouvelle API
+  `hopper::hopper_minecart_suck_with_world` (l'ancienne reste un wrapper sans
+  monde) ; un double coffre au-dessus est résolu par sa moitié partenaire
+  (`ChestBlock.getContainer` → clé canonique 54 slots, `take_chest`/
+  `store_chest`), y compris depuis la moitié est. `App` transmet le monde au
+  tick des wagonnets.
+- **Tests** : `non_container_block_entity_above_falls_back_to_items`,
+  `minecart_hopper_resolves_double_chest_partner`.
+- **Écarts restants** : un alambic au-dessus (état géré hors registre
+  générique) n'est pas reconnu comme conteneur par cette liste ; l'aspiration
+  `entityInside` d'un item traversant `Hopper.SUCK` quand un conteneur
+  existe reste couverte par le seul passage `suckInItems`.
+
 ### Commandes : `/spectate [<target> [<player>]]` (SpectateCommand)
 - **Commande** : enregistrée avec les trois formes Vanilla ; erreurs
   `commands.spectate.self`, `commands.spectate.not_spectator`,
