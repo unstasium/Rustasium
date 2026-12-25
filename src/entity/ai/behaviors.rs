@@ -993,7 +993,7 @@ pub fn avoid_speeds(kind: MobKind) -> (f32, f32) {
         MobKind::Fox => (1.6, 1.4),     // Fox.java:343
         MobKind::Panda => (2.0, 2.0),   // Panda.java:582
         MobKind::Evoker => (0.6, 1.0),  // Evoker.java:1356
-        MobKind::Ocelot => (0.8, 1.33), // Ocelot.java:92-105 (AvoidEntityGoal<Player>)
+        MobKind::Ocelot | MobKind::Cat => (0.8, 1.33), // Ocelot/Cat AvoidEntityGoal<Player>
         _ => (1.0, 1.0),
     }
 }
@@ -1002,7 +1002,7 @@ pub fn avoid_speeds(kind: MobKind) -> (f32, f32) {
 pub fn avoid_range(kind: MobKind) -> f32 {
     match kind {
         MobKind::Fox => 16.0,    // Fox.java:343
-        MobKind::Ocelot => 16.0, // Ocelot.java:92-105 (AvoidEntityGoal<Player>)
+        MobKind::Ocelot | MobKind::Cat => 16.0, // Ocelot/Cat AvoidEntityGoal<Player>
         _ => 8.0, // AbstractFish.java:88, Rabbit.java:787, Panda.java:582, Evoker.java:1356
     }
 }
@@ -1086,6 +1086,16 @@ const AVOID_OCELOT: &[AvoidSpec] = &[avoid(
     1.33,
 )];
 
+/// Cat.java: `CatAvoidEntityGoal<Player>` 4 (16, 0.8/1.33), désactivé si
+/// apprivoisé.
+const AVOID_CAT: &[AvoidSpec] = &[avoid(
+    TargetClass::Player,
+    16.0,
+    TargetPredicate::Any,
+    0.8,
+    1.33,
+)];
+
 /// Evoker.java:54 : joueur 8 (0.6/1.0).
 const AVOID_EVOKER: &[AvoidSpec] = &[avoid(
     TargetClass::Player,
@@ -1153,6 +1163,7 @@ pub fn avoid_specs(kind: MobKind) -> &'static [AvoidSpec] {
         MobKind::Rabbit => AVOID_RABBIT,
         MobKind::Fox => AVOID_FOX,
         MobKind::Panda => AVOID_PANDA,
+        MobKind::Cat => AVOID_CAT,
         MobKind::Ocelot => AVOID_OCELOT,
         MobKind::Evoker => AVOID_EVOKER,
         MobKind::Wolf => AVOID_WOLF,

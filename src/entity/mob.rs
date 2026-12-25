@@ -3772,6 +3772,53 @@ pub struct PufferfishState {
     pub deflate_timer: i32,
 }
 
+/// État commun d'un `MoveToBlockGoal` (`CatLieOnBedGoal`, `CatSitOnBlockGoal`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MoveToBlockState {
+    /// `nextStartTick` : délai avant la prochaine recherche.
+    pub next_start_tick: i32,
+    /// `tryTicks` : incrémenté hors cible, décrémenté sur place.
+    pub try_ticks: i32,
+    /// `maxStayTicks` : borne négative de `tryTicks`.
+    pub max_stay_ticks: i32,
+    /// `blockPos` : bloc cible (`None` = `BlockPos.ZERO`).
+    pub block_pos: Option<[i32; 3]>,
+    /// `reachedTarget` : le mob est à ≤ 1 bloc du centre du bloc au-dessus.
+    pub reached_target: bool,
+}
+
+/// État serveur du chat (`Cat.java` 1.20.1) : drapeaux synchronisés
+/// `IS_LYING`/`RELAX_STATE_ONE`, animations `lieDownAmount`/`lieDownAmountTail`
+/// / `relaxStateOneAmount` (et `*O`), buts `CatRelaxOnOwnerGoal`,
+/// `CatLieOnBedGoal` et `CatSitOnBlockGoal`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CatState {
+    /// `IS_LYING`.
+    pub is_lying: bool,
+    /// `RELAX_STATE_ONE`.
+    pub relax_state_one: bool,
+    /// `lieDownAmount` / `lieDownAmountO`.
+    pub lie_down_amount: f32,
+    pub lie_down_amount_o: f32,
+    /// `lieDownAmountTail` / `lieDownAmountOTail`.
+    pub lie_down_amount_tail: f32,
+    pub lie_down_amount_o_tail: f32,
+    /// `relaxStateOneAmount` / `relaxStateOneAmountO`.
+    pub relax_state_one_amount: f32,
+    pub relax_state_one_amount_o: f32,
+    /// `CatRelaxOnOwnerGoal.goalPos`.
+    pub relax_goal_pos: Option<[i32; 3]>,
+    /// `CatRelaxOnOwnerGoal.onBedTicks`.
+    pub on_bed_ticks: i32,
+    /// `CatLieOnBedGoal` (MoveToBlockGoal 1.1, portée 8, verticale 6 depuis -2).
+    pub lie_on_bed: MoveToBlockState,
+    /// `CatSitOnBlockGoal` (MoveToBlockGoal 0.8, portée 8).
+    pub sit_on_block: MoveToBlockState,
+    /// Cadeau du matin différé (`CatRelaxOnOwnerGoal.stop`), appliqué par
+    /// `tick_cat` (téléportation + table `cat_morning_gift`).
+    pub pending_morning_gift: bool,
+}
+
 /// Drappeaux `Panda.DATA_ID_FLAGS` (bits Vanilla).
 pub const PANDA_FLAG_SNEEZE: u8 = 2;
 pub const PANDA_FLAG_ROLL: u8 = 4;
@@ -3919,6 +3966,12 @@ pub struct Mob {
     pub world_thundering: bool,
     /// Règle `doMobLoot` (butin du panda qui éternue, `Panda.afterSneeze`).
     pub world_do_mob_loot: bool,
+    /// Le joueur local dort (`CatRelaxOnOwnerGoal`).
+    pub player_sleeping: bool,
+    /// `SleepStatus.sleepTimer` du joueur (`>= 100` → cadeau du matin).
+    pub player_sleep_timer: i32,
+    /// `Level.getTimeOfDay(1.0F)` approché (0..1) pour le cadeau du matin.
+    pub world_time_of_day: f32,
     pub ai: AiState,
     /// Position de l'animation de marche (`WalkAnimationState.position`).
     pub limb_swing: f32,
@@ -4061,6 +4114,10 @@ pub struct Mob {
     pub panda: Option<PandaState>,
     /// Dernier `isInWater` calculé au tick (pour `Panda.tryToSit`).
     pub in_water_flag: bool,
+    /// État serveur du chat (`Cat.java`) : `None` pour les autres espèces.
+    pub cat: Option<CatState>,
+    /// `OcelotAttackGoal.attackTime` (chat et ocelot).
+    pub ocelot_attack_time: i32,
     /// État serveur du Phantom (`Phantom.java`) : `None` pour les autres.
     pub phantom: Option<PhantomState>,
     /// État serveur de l'abeille (`Bee.java`) : `None` pour les autres.
@@ -6385,6 +6442,8 @@ impl Mob {
             puffer: (kind == MobKind::Pufferfish).then(PufferfishState::default),
             panda: (kind == MobKind::Panda).then(PandaState::default),
             in_water_flag: false,
+            cat: (kind == MobKind::Cat).then(CatState::default),
+            ocelot_attack_time: 0,
             phantom,
             bee,
             bat,
@@ -6395,6 +6454,9 @@ impl Mob {
             world_thundering: false,
             world_do_mob_loot: true,
             panda_sneeze_pending: false,
+            player_sleeping: false,
+            player_sleep_timer: 0,
+            world_time_of_day: 0.0,
             pending_mob_sounds: Vec::new(),
             discarded: false,
             leash: None,
@@ -7632,6 +7694,22 @@ impl Mob {
             "entity.panda.worried_ambient"
         } else {
             "entity.panda.ambient"
+        }
+    }
+
+    /// `Cat.getAmbientSound` (Cat.java:198-209) : apprivoisé → `purr` en
+    /// love, sinon 1/4 `purreow` ou `ambient` ; sauvage → `stray_ambient`.
+    pub fn cat_ambient_sound(&mut self) -> &'static str {
+        if self.tame {
+            if self.in_love > 0 {
+                "entity.cat.purr"
+            } else if rand_int(&mut self.rng, 4) == 0 {
+                "entity.cat.purreow"
+            } else {
+                "entity.cat.ambient"
+            }
+        } else {
+            "entity.cat.stray_ambient"
         }
     }
 
@@ -8935,6 +9013,9 @@ impl Mob {
                 }
             };
             self.tick_panda(world, player, view_ref);
+        }
+        if self.kind == MobKind::Cat {
+            self.tick_cat(world);
         }
         damage
     }
@@ -19036,6 +19117,476 @@ impl Mob {
         self.ai.active = best.map(|(_, goal)| goal);
     }
 
+    /// Séquence d'itération de `MoveToBlockGoal.findNearestBlock` :
+    /// `for (x = start; x <= limit; x = x > 0 ? -x : 1 - x)`.
+    fn move_to_block_alt_sequence(start: i32, limit: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        let mut cur = start;
+        let mut guard = 0;
+        while cur <= limit && guard < 512 {
+            out.push(cur);
+            cur = if cur > 0 { -cur } else { 1 - cur };
+            guard += 1;
+        }
+        out
+    }
+
+    fn cat_move_to_block_state<'a>(
+        st: &'a CatState,
+        goal: Goal,
+    ) -> &'a MoveToBlockState {
+        if goal == Goal::CatLieOnBed {
+            &st.lie_on_bed
+        } else {
+            &st.sit_on_block
+        }
+    }
+
+    fn cat_move_to_block_state_mut<'a>(
+        st: &'a mut CatState,
+        goal: Goal,
+    ) -> &'a mut MoveToBlockState {
+        if goal == Goal::CatLieOnBed {
+            &mut st.lie_on_bed
+        } else {
+            &mut st.sit_on_block
+        }
+    }
+
+    /// `CatLieOnBedGoal.isValidTarget` / `CatSitOnBlockGoal.isValidTarget`.
+    fn cat_move_to_block_valid(&self, world: &World, bp: [i32; 3], goal: Goal) -> bool {
+        if world.get_block_world(bp[0], bp[1] + 1, bp[2]) != BLOCK_AIR {
+            return false;
+        }
+        let id = world.get_block_world(bp[0], bp[1], bp[2]);
+        let name = crate::minecraft_data::block_name(id);
+        match goal {
+            Goal::CatLieOnBed => name.ends_with("_bed"),
+            Goal::CatSitOnBlock => {
+                if name == "chest" {
+                    let open_count = crate::world::block_entity::get((bp[0], bp[1], bp[2]))
+                        .map(|be| match be {
+                            crate::world::block_entity::BlockEntity::Chest(c) => c.open_count,
+                            _ => 0,
+                        })
+                        .unwrap_or(0);
+                    open_count < 1
+                } else if name == "furnace" {
+                    let state = world.get_state_world(bp[0], bp[1], bp[2]);
+                    crate::world::block::property(state, "lit") == Some("true")
+                } else if name.ends_with("_bed") {
+                    let state = world.get_state_world(bp[0], bp[1], bp[2]);
+                    crate::world::block::property(state, "part") != Some("head")
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `MoveToBlockGoal.canUse` pour `CatLieOnBedGoal`/`CatSitOnBlockGoal`.
+    fn cat_move_to_block_can_use(&mut self, world: &World, goal: Goal) -> bool {
+        let Some(mut st) = self.cat.take() else {
+            return false;
+        };
+        let (start, limit, v_start, v_range) = if goal == Goal::CatLieOnBed {
+            (40, 8, -2, 6)
+        } else {
+            // `reducedTickDelay(200 + nextInt(200))`.
+            let delay = ai::reduced_tick_delay(200 + rand_int(&mut self.rng, 200) as i32);
+            (delay, 8, 0, 1)
+        };
+        let mbs = Self::cat_move_to_block_state_mut(&mut st, goal);
+        if mbs.next_start_tick > 0 {
+            mbs.next_start_tick -= 1;
+            self.cat = Some(st);
+            return false;
+        }
+        mbs.next_start_tick = start;
+        let origin = [
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ];
+        let mut found = None;
+        'search: for k in Self::move_to_block_alt_sequence(v_start, v_range) {
+            for l in 0..limit {
+                for dx in Self::move_to_block_alt_sequence(0, l) {
+                    let dz_start = if dx < l && dx > -l { l } else { 0 };
+                    for dz in Self::move_to_block_alt_sequence(dz_start, l) {
+                        let pos = [origin[0] + dx, origin[1] + k - 1, origin[2] + dz];
+                        if self.cat_move_to_block_valid(world, pos, goal) {
+                            found = Some(pos);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let mbs = Self::cat_move_to_block_state_mut(&mut st, goal);
+        if let Some(pos) = found {
+            mbs.block_pos = Some(pos);
+            self.cat = Some(st);
+            true
+        } else {
+            self.cat = Some(st);
+            false
+        }
+    }
+
+    fn cat_move_to_block_can_continue(&self, world: &World, goal: Goal) -> bool {
+        let Some(st) = self.cat.as_ref() else {
+            return false;
+        };
+        let mbs = Self::cat_move_to_block_state(st, goal);
+        mbs.try_ticks >= -mbs.max_stay_ticks
+            && mbs.try_ticks <= 1200
+            && mbs
+                .block_pos
+                .is_some_and(|bp| self.cat_move_to_block_valid(world, bp, goal))
+    }
+
+    fn cat_move_to_block_start(&mut self, goal: Goal) {
+        let Some(mut st) = self.cat.take() else {
+            return;
+        };
+        {
+            let mbs = Self::cat_move_to_block_state_mut(&mut st, goal);
+            mbs.try_ticks = 0;
+            let inner = rand_int(&mut self.rng, 1200) as i32;
+            mbs.max_stay_ticks =
+                rand_int(&mut self.rng, (inner + 1200) as u32) as i32 + 1200;
+        }
+        self.cat = Some(st);
+        self.in_sitting_pose = false;
+    }
+
+    fn cat_move_to_block_stop(&mut self, goal: Goal) {
+        if goal == Goal::CatSitOnBlock {
+            self.in_sitting_pose = false;
+        } else if let Some(st) = self.cat.as_mut() {
+            st.is_lying = false;
+        }
+    }
+
+    fn cat_move_to_block_tick(&mut self, world: &World, goal: Goal) {
+        let Some(mut st) = self.cat.take() else {
+            return;
+        };
+        let speed_mod = if goal == Goal::CatLieOnBed { 1.1 } else { 0.8 };
+        let bp = Self::cat_move_to_block_state(&st, goal).block_pos;
+        let mut reached = false;
+        if let Some(bp) = bp {
+            // `getMoveToTarget()` = `blockPos.above()` ; centre du bloc.
+            let center = Vector3::new(
+                bp[0] as f32 + 0.5,
+                bp[1] as f32 + 1.5,
+                bp[2] as f32 + 0.5,
+            );
+            reached = (self.position - center).magnitude2() < 1.0;
+            let mbs = Self::cat_move_to_block_state_mut(&mut st, goal);
+            if reached {
+                mbs.reached_target = true;
+                mbs.try_ticks -= 1;
+            } else {
+                mbs.reached_target = false;
+                mbs.try_ticks += 1;
+            }
+            if !reached {
+                let target = Vector3::new(
+                    bp[0] as f32 + 0.5,
+                    bp[1] as f32 + 1.0,
+                    bp[2] as f32 + 0.5,
+                );
+                let speed = self.movement_speed() * speed_mod;
+                if !self.follow_target(world, target, speed) {
+                    self.steer_directly(target, speed);
+                }
+            }
+        }
+        if goal == Goal::CatSitOnBlock {
+            let reached = Self::cat_move_to_block_state(&st, goal).reached_target;
+            self.in_sitting_pose = reached;
+        } else {
+            self.in_sitting_pose = false;
+            if !reached {
+                st.is_lying = false;
+            } else if !st.is_lying {
+                st.is_lying = true;
+            }
+        }
+        self.cat = Some(st);
+    }
+
+    /// `Cat.CatRelaxOnOwnerGoal.canUse` (Cat.java:471-505).
+    fn cat_relax_can_use(&mut self, world: &World, player: Option<&PlayerPhysics>) -> bool {
+        if self.kind != MobKind::Cat
+            || !self.tame
+            || self.sitting
+            || !self.player_sleeping
+        {
+            return false;
+        }
+        let Some(p) = player else { return false };
+        if self.distance_sq_to_player(p) > 100.0 {
+            return false;
+        }
+        let bx = p.position.x.floor() as i32;
+        let by = p.position.y.floor() as i32;
+        let bz = p.position.z.floor() as i32;
+        let state = world.get_state_world(bx, by, bz);
+        let name = crate::minecraft_data::block_name(crate::world::block::block_of_state(state));
+        if !name.ends_with("_bed") {
+            if let Some(st) = self.cat.as_mut() {
+                st.relax_goal_pos = None;
+            }
+            return false;
+        }
+        let goal_pos = match crate::world::block::property(state, "facing") {
+            Some("north") => [bx, by, bz + 1],
+            Some("south") => [bx, by, bz - 1],
+            Some("west") => [bx + 1, by, bz],
+            Some("east") => [bx - 1, by, bz],
+            _ => [bx, by, bz],
+        };
+        if let Some(st) = self.cat.as_mut() {
+            st.relax_goal_pos = Some(goal_pos);
+        }
+        // `spaceIsOccupied()` : nécessite l'état `isLying`/`relaxStateOne` des
+        // autres chats, absent de `EntityView` (écart documenté).
+        true
+    }
+
+    fn cat_relax_can_continue(&self) -> bool {
+        self.tame
+            && !self.sitting
+            && self.player_sleeping
+            && self
+                .cat
+                .as_ref()
+                .is_some_and(|st| st.relax_goal_pos.is_some())
+    }
+
+    fn cat_relax_start(&mut self) {
+        self.in_sitting_pose = false;
+    }
+
+    fn cat_relax_stop(&mut self) {
+        if let Some(st) = self.cat.as_mut() {
+            st.is_lying = false;
+            let gift = self.player_sleep_timer >= 100
+                && self.world_time_of_day > 0.77
+                && self.world_time_of_day < 0.8
+                && rand01(&mut self.rng) < 0.7;
+            if gift {
+                st.pending_morning_gift = true;
+            }
+            st.on_bed_ticks = 0;
+            st.relax_state_one = false;
+        }
+        self.ai.nav.stop();
+    }
+
+    /// `Cat.CatRelaxOnOwnerGoal.tick` (avec le monde pour la navigation).
+    fn cat_relax_goal_tick(&mut self, world: &World, player: Option<&PlayerPhysics>) {
+        let Some(st) = self.cat.as_ref() else { return };
+        let Some(gp) = st.relax_goal_pos else { return };
+        self.in_sitting_pose = false;
+        let target = Vector3::new(gp[0] as f32, gp[1] as f32, gp[2] as f32);
+        let speed = self.movement_speed() * 1.1;
+        if !self.follow_target(world, target, speed) {
+            self.steer_directly(target, speed);
+        }
+        if let Some(p) = player {
+            let d2 = self.distance_sq_to_player(p);
+            if d2 < 2.5 {
+                let eye = self.eye_position();
+                let tgt = Vector3::new(
+                    p.position.x,
+                    p.position.y + physics::PLAYER_EYE_HEIGHT,
+                    p.position.z,
+                );
+                let look_yaw = yaw_between(eye, tgt);
+                let look_pitch = pitch_between(eye, tgt);
+                let limit = ai::adjusted_tick_delay(
+                    Goal::CatRelaxOnOwner.requires_update_every_tick(),
+                    16,
+                );
+                let mut look = false;
+                if let Some(st) = self.cat.as_mut() {
+                    st.on_bed_ticks += 1;
+                    if st.on_bed_ticks > limit {
+                        st.is_lying = true;
+                        st.relax_state_one = false;
+                    } else {
+                        st.relax_state_one = true;
+                        look = true;
+                    }
+                }
+                if look {
+                    // `lookAt(owner, 45, 45)` approché par la rotation tête
+                    // vers le joueur.
+                    self.head_yaw = look_yaw;
+                    self.head_pitch = look_pitch;
+                }
+            } else if let Some(st) = self.cat.as_mut() {
+                st.is_lying = false;
+            }
+        }
+    }
+
+    /// Téléportation `LivingEntity.randomTeleport(x, y, z, false)` : descend
+    /// jusqu'au premier bloc porteur, vérifie collision/liquide, sinon reste.
+    fn cat_random_teleport(&mut self, world: &World, x: f32, y: f32, z: f32) -> bool {
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let mut by = y.floor() as i32;
+        let mut yy = y;
+        let min_y = world.dimension.min_y();
+        let mut supported = false;
+        while by > min_y {
+            let below = world.get_block_world(bx, by - 1, bz);
+            if !crate::physics::collision::is_passable(below) {
+                supported = true;
+                break;
+            }
+            by -= 1;
+            yy -= 1.0;
+        }
+        if !supported {
+            return false;
+        }
+        let old = self.position;
+        self.position = Vector3::new(x, yy, z);
+        let collides = crate::entity::pathfinding::aabb_collides(world, &self.aabb());
+        if !collides && !self.in_water(world) && !self.in_lava(world) {
+            self.ai.nav.stop();
+            true
+        } else {
+            self.position = old;
+            false
+        }
+    }
+
+    /// `Cat.handleLieDown` (Cat.java:256-263) + cadeau du matin différé.
+    fn tick_cat(&mut self, world: &World) {
+        let Some(mut st) = self.cat.take() else { return };
+        if self.ai.goal_is_active(Goal::Tempt) && !self.tame && self.age_ticks % 100 == 0 {
+            self.push_sound_event("entity.cat.beg_for_food", 1.0, 1.0);
+        }
+        if (st.is_lying || st.relax_state_one) && self.age_ticks % 5 == 0 {
+            let f1 = rand01(&mut self.rng);
+            let f2 = rand01(&mut self.rng);
+            self.push_sound_event("entity.cat.purr", 0.6 + 0.4 * (f1 - f2), 1.0);
+        }
+        st.lie_down_amount_o = st.lie_down_amount;
+        st.lie_down_amount_o_tail = st.lie_down_amount_tail;
+        if st.is_lying {
+            st.lie_down_amount = (st.lie_down_amount + 0.15).min(1.0);
+            st.lie_down_amount_tail = (st.lie_down_amount_tail + 0.08).min(1.0);
+        } else {
+            st.lie_down_amount = (st.lie_down_amount - 0.22).max(0.0);
+            st.lie_down_amount_tail = (st.lie_down_amount_tail - 0.13).max(0.0);
+        }
+        st.relax_state_one_amount_o = st.relax_state_one_amount;
+        if st.relax_state_one {
+            st.relax_state_one_amount = (st.relax_state_one_amount + 0.1).min(1.0);
+        } else {
+            st.relax_state_one_amount = (st.relax_state_one_amount - 0.13).max(0.0);
+        }
+        if st.pending_morning_gift {
+            st.pending_morning_gift = false;
+            let bx = self.position.x.floor() as i32;
+            let by = self.position.y.floor() as i32;
+            let bz = self.position.z.floor() as i32;
+            let tx = bx + rand_int(&mut self.rng, 11) as i32 - 5;
+            let ty = by + rand_int(&mut self.rng, 5) as i32 - 2;
+            let tz = bz + rand_int(&mut self.rng, 11) as i32 - 5;
+            self.cat_random_teleport(world, tx as f32, ty as f32, tz as f32);
+            let ax = self.position.x.floor() as i32;
+            let ay = self.position.y.floor() as i32;
+            let az = self.position.z.floor() as i32;
+            let drops = crate::minecraft_data::loot::roll(
+                "gameplay/cat_morning_gift",
+                &mut self.rng,
+            );
+            let yaw = self.yaw.to_radians();
+            let pos = Vector3::new(
+                ax as f32 + yaw.cos(),
+                ay as f32,
+                az as f32 + yaw.sin(),
+            );
+            for stack in drops {
+                self.ai.pending_item_drops.push(MobItemDrop {
+                    stack,
+                    position: pos,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
+        }
+        self.cat = Some(st);
+    }
+
+    /// `OcelotAttackGoal.tick` (OcelotAttackGoal.java) : approche à
+    /// 0,6/0,8/1,33 × vitesse, morsure 3,0 (attribut `ATTACK_DAMAGE`).
+    fn ocelot_attack_tick(
+        &mut self,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        view: &EntityView,
+    ) -> Option<f32> {
+        let id = self.ai.target?;
+        let target = view.find(id)?.clone();
+        if !target.alive {
+            return None;
+        }
+        let target_pos = target.position;
+        self.yaw = yaw_between(self.position, target_pos);
+        self.head_yaw = self.yaw;
+        let d0 = (self.width() * 2.0) * (self.width() * 2.0);
+        let d1 = (target_pos - self.position).magnitude2();
+        let speed_mod = if d1 > d0 && d1 < 16.0 {
+            1.33
+        } else if d1 < 225.0 {
+            0.6
+        } else {
+            0.8
+        };
+        let speed = self.movement_speed() * speed_mod;
+        if !self.follow_target(world, target_pos, speed) {
+            self.steer_directly(target_pos, speed);
+        }
+        self.ocelot_attack_time = (self.ocelot_attack_time - 1).max(0);
+        if d1 <= d0 && self.ocelot_attack_time <= 0 {
+            self.ocelot_attack_time = 20;
+            if target.is_player() {
+                if player.is_some() {
+                    return Some(3.0);
+                }
+            } else {
+                let knockback = if self.kind == MobKind::Ocelot {
+                    projectile::knockback_velocity(
+                        target.velocity,
+                        target.on_ground,
+                        0.4,
+                        self.position.x - target.position.x,
+                        self.position.z - target.position.z,
+                    )
+                } else {
+                    Vector3::new(0.0, 0.0, 0.0)
+                };
+                self.ai.pending_mob_attack = Some(MobAttack {
+                    target: target.index.unwrap_or(0),
+                    damage: 3.0,
+                    knockback,
+                    poison_ticks: 0,
+                });
+            }
+        }
+        None
+    }
+
     /// `Mob.serverAiStep` (Mob.java:717-747) :
     /// `i = tick du monde + getId()` ; si `i % 2 != 0 && tickCount > 1`,
     /// seuls les buts `requiresUpdateEveryTick` sont tickés
@@ -19344,6 +19895,10 @@ impl Mob {
                     self.ai.tempt_calm_down -= 1;
                     return false;
                 }
+                // `Cat.CatTemptGoal.canUse` : jamais pour un chat apprivoisé.
+                if self.kind == MobKind::Cat && self.tame {
+                    return false;
+                }
                 self.tempt_usable(player, holding_wheat)
             }
             Goal::Panic => {
@@ -19399,6 +19954,10 @@ impl Mob {
                 if self.kind == MobKind::Panda
                     && !(self.panda_is_worried() && self.panda_can_perform_action())
                 {
+                    return false;
+                }
+                // `Cat.CatAvoidEntityGoal` : chats sauvages seulement.
+                if self.kind == MobKind::Cat && self.tame {
                     return false;
                 }
                 // `AvoidEntityGoal.canUse` (AvoidEntityGoal.java:271-291) :
@@ -19881,6 +20440,19 @@ impl Mob {
                 }
                 rand_int(&mut self.rng, ai::reduced_tick_delay(500).max(1) as u32) == 1
             }
+            Goal::CatRelaxOnOwner => self.cat_relax_can_use(world, player),
+            Goal::CatLieOnBed => {
+                self.tame
+                    && !self.sitting
+                    && !self.cat.as_ref().is_some_and(|st| st.is_lying)
+                    && self.cat_move_to_block_can_use(world, Goal::CatLieOnBed)
+            }
+            Goal::CatSitOnBlock => {
+                self.tame
+                    && !self.sitting
+                    && self.cat_move_to_block_can_use(world, Goal::CatSitOnBlock)
+            }
+            Goal::OcelotAttack => self.ai.target.is_some(),
         }
     }
 
@@ -19918,7 +20490,10 @@ impl Mob {
                     && self.in_love > 0
                     && self.ai.breed_love_time < 60
             }
-            Goal::Tempt => self.tempt_usable(player, holding_wheat),
+            Goal::Tempt => {
+                !(self.kind == MobKind::Cat && self.tame)
+                    && self.tempt_usable(player, holding_wheat)
+            }
             Goal::Panic => {
                 // `Panda.PandaPanicGoal.canContinueToUse` : assis → arrêt
                 // navigation et abandon.
@@ -19932,7 +20507,16 @@ impl Mob {
                 }
                 self.ai.walk_target.is_some() && self.ai.walk_timeout > 0
             }
-            Goal::Avoid => self.ai.walk_target.is_some() && self.ai.walk_timeout > 0,
+            Goal::Avoid => {
+                // `CatAvoidEntityGoal.canContinueToUse` / `OcelotAvoidEntityGoal` :
+                // faux dès que l'animal est apprivoisé/confiant.
+                if (self.kind == MobKind::Cat && self.tame)
+                    || (self.kind == MobKind::Ocelot && self.trusting)
+                {
+                    return false;
+                }
+                self.ai.walk_target.is_some() && self.ai.walk_timeout > 0
+            }
             Goal::Swell => self.swell_usable(player, view),
             Goal::Pufferfish => self.puffer_scary_nearby(view),
             Goal::RangedAttack => match self.kind {
@@ -20092,6 +20676,14 @@ impl Mob {
             }
             Goal::PandaSneeze => false,
             Goal::PandaRoll => false,
+            Goal::CatRelaxOnOwner => self.cat_relax_can_continue(),
+            Goal::CatLieOnBed => self.cat_move_to_block_can_continue(world, Goal::CatLieOnBed),
+            Goal::CatSitOnBlock => self.cat_move_to_block_can_continue(world, Goal::CatSitOnBlock),
+            Goal::OcelotAttack => {
+                let Some(id) = self.ai.target else { return false };
+                let Some(t) = view.find(id) else { return false };
+                t.alive && (t.position - self.position).magnitude2() <= 225.0
+            }
         }
     }
 
@@ -20262,6 +20854,9 @@ impl Mob {
                     st.set_roll(true);
                 }
             }
+            Goal::CatRelaxOnOwner => self.cat_relax_start(),
+            Goal::CatLieOnBed | Goal::CatSitOnBlock => self.cat_move_to_block_start(goal),
+            Goal::OcelotAttack => {}
             _ => {}
         }
     }
@@ -20411,6 +21006,13 @@ impl Mob {
                     st.set_on_back(false);
                     st.lie_cooldown = now.saturating_add(200);
                 }
+            }
+            Goal::CatRelaxOnOwner => self.cat_relax_stop(),
+            Goal::CatLieOnBed | Goal::CatSitOnBlock => self.cat_move_to_block_stop(goal),
+            Goal::OcelotAttack => {
+                // `OcelotAttackGoal.stop` : cible locale effacée, navigation
+                // arrêtée (la cible du mob reste gérée par le sélecteur).
+                self.ai.nav.stop();
             }
             _ => {}
         }
@@ -20611,6 +21213,15 @@ impl Mob {
             Goal::PandaLieOnBack => None,
             Goal::PandaSneeze => None,
             Goal::PandaRoll => None,
+            Goal::CatRelaxOnOwner => {
+                self.cat_relax_goal_tick(world, player);
+                None
+            }
+            Goal::CatLieOnBed | Goal::CatSitOnBlock => {
+                self.cat_move_to_block_tick(world, goal);
+                None
+            }
+            Goal::OcelotAttack => self.ocelot_attack_tick(world, player, view),
         }
     }
 
@@ -22204,6 +22815,9 @@ impl Mob {
                     .map(|e| e.spell_ticks > 0 || e.warmup > 0)
                     .unwrap_or(false)
                 && player.is_some())
+            || (self.kind == MobKind::Cat
+                && self.cat.as_ref().is_some_and(|st| st.relax_state_one)
+                && player.is_some())
             || ((self.ai.goal_is_active(Goal::MeleeAttack)
                 || self.ai.goal_is_active(Goal::LookAtPlayer)
                 || self.ai.goal_is_active(Goal::Stare)
@@ -22373,6 +22987,17 @@ impl Mob {
                 visual.animation.panda_roll_amount = lerp(st.roll_amount_o, st.roll_amount);
             }
         }
+        if self.kind == MobKind::Cat {
+            if let Some(st) = self.cat.as_ref() {
+                let lerp = |o: f32, c: f32| o + (c - o) * a;
+                visual.animation.cat_lie_down_amount =
+                    lerp(st.lie_down_amount_o, st.lie_down_amount);
+                visual.animation.cat_lie_down_amount_tail =
+                    lerp(st.lie_down_amount_o_tail, st.lie_down_amount_tail);
+                visual.animation.cat_relax_state_one_amount =
+                    lerp(st.relax_state_one_amount_o, st.relax_state_one_amount);
+            }
+        }
         visual
     }
 
@@ -22459,6 +23084,24 @@ impl Mob {
                 .puffer
                 .as_ref()
                 .map_or(PUFFERFISH_STATE_SMALL, |p| p.puff_state);
+        }
+        if self.kind == MobKind::Cat {
+            if let Some(st) = self.cat.as_ref() {
+                animation.cat_lie_down_amount = st.lie_down_amount;
+                animation.cat_lie_down_amount_tail = st.lie_down_amount_tail;
+                animation.cat_relax_state_one_amount = st.relax_state_one_amount;
+            }
+        }
+        if matches!(self.kind, MobKind::Cat | MobKind::Ocelot) {
+            // `Cat.customServerAiStep` / `Ocelot.customServerAiStep` :
+            // accroupi à vitesse 0,6 (temptation), sprint à 1,33 (fuite < 7).
+            animation.crouching = self.ai.goal_is_active(Goal::Tempt);
+            animation.sprinting = self.ai.goal_is_active(Goal::Avoid)
+                && self
+                    .ai
+                    .avoid_threat
+                    .map(|t| (t - self.position).magnitude2() < 49.0)
+                    .unwrap_or(false);
         }
         if self.kind == MobKind::Panda {
             if let Some(st) = self.panda.as_ref() {
@@ -30477,6 +31120,243 @@ mod brain_v3_tests {
         world.set_block_world(12, 300, 8, block("bamboo"));
         assert!(p.panda_can_find_bamboo(&world));
         assert!(p.goal_can_use(&world, Goal::Breed, false, None, false, &view, 2));
+    }
+
+    // ── Chat / Ocelot ───────────────────────────────────────────────────────
+
+    #[test]
+    fn chat_allonge_sur_lit_et_assis_sur_coffre() {
+        data();
+        let mut world = world_with_floor(block("grass_block"));
+        // `CatLieOnBedGoal` démarre sa recherche verticale à `-2` : la boucle
+        // de `MoveToBlockGoal` ne visite alors que les décalages ≤ -3 ou ≥ 2
+        // (quirk Vanilla documenté) ; le lit cible est donc à +2 en Y.
+        world.set_block_world(10, 302, 10, block("red_bed"));
+        let mut cat = spawn(MobKind::Cat, 8.5, 300.0, 8.5);
+        cat.tame = true;
+        let np = EntityView::single_mob(&cat, None, Some(&world), 2);
+        assert!(cat.goal_can_use(
+            &world,
+            Goal::CatLieOnBed,
+            false,
+            None,
+            false,
+            &np,
+            2
+        ));
+        assert_eq!(
+            cat.cat.as_ref().unwrap().lie_on_bed.block_pos,
+            Some([10, 302, 10])
+        );
+        // `CatLieOnBedGoal.start` puis cible atteinte → allongé.
+        cat.goal_start(&world, Goal::CatLieOnBed, None, false, &np);
+        cat.position = Vector3::new(10.5, 303.0, 10.5);
+        cat.goal_tick(&mut world, Goal::CatLieOnBed, None, false, false, 2, &np);
+        assert!(cat.cat.as_ref().unwrap().is_lying, "allongé sur le lit");
+        cat.tick_cat(&world);
+        assert!(cat.cat.as_ref().unwrap().lie_down_amount > 0.0);
+        assert!(cat.cat.as_ref().unwrap().lie_down_amount_tail > 0.0);
+        let v = cat.render_visuals();
+        assert!(v.animation.cat_lie_down_amount > 0.0);
+        assert!(v.animation.cat_lie_down_amount_tail > 0.0);
+        // `stop` remet `isLying` à faux.
+        cat.goal_stop(Goal::CatLieOnBed);
+        assert!(!cat.cat.as_ref().unwrap().is_lying);
+
+        // Chat assis sur un coffre (bloc au-dessus libre).
+        let mut world2 = world_with_floor(block("grass_block"));
+        world2.set_block_world(12, 299, 12, block("chest"));
+        let mut cat2 = spawn(MobKind::Cat, 11.5, 300.0, 12.5);
+        cat2.tame = true;
+        let np2 = EntityView::single_mob(&cat2, None, Some(&world2), 2);
+        assert!(cat2.goal_can_use(
+            &world2,
+            Goal::CatSitOnBlock,
+            false,
+            None,
+            false,
+            &np2,
+            2
+        ));
+        assert_eq!(
+            cat2.cat.as_ref().unwrap().sit_on_block.block_pos,
+            Some([12, 299, 12])
+        );
+        cat2.goal_start(&world2, Goal::CatSitOnBlock, None, false, &np2);
+        cat2.position = Vector3::new(12.5, 300.0, 12.5);
+        cat2.goal_tick(&mut world2, Goal::CatSitOnBlock, None, false, false, 2, &np2);
+        assert!(cat2.in_sitting_pose, "assis sur le coffre");
+        // Un chat apprivoisé n'évite pas le joueur et ne suit pas la vraie
+        // nourriture en Tempt ; un chat sauvage évite.
+        let mut wild = spawn(MobKind::Cat, 4.5, 300.0, 4.5);
+        let p = player(6.5, 300.0, 4.5);
+        let npw = EntityView::single_mob(&wild, Some(&p), Some(&world2), 2);
+        assert!(wild.goal_can_use(&world2, Goal::Avoid, false, Some(&p), false, &npw, 2));
+        wild.tame = true;
+        assert!(!wild.goal_can_use(&world2, Goal::Avoid, false, Some(&p), false, &npw, 2));
+    }
+
+    #[test]
+    fn chat_se_detend_pres_du_proprietaire_et_cadeau_du_matin() {
+        data();
+        let mut world = world_with_floor(block("grass_block"));
+        world.set_block_world(8, 299, 8, block("red_bed"));
+        let p = player(8.5, 299.6875, 8.5);
+        let mut cat = spawn(MobKind::Cat, 8.5, 300.0, 8.5);
+        cat.tame = true;
+        let np = EntityView::single_mob(&cat, Some(&p), Some(&world), 2);
+        cat.player_sleeping = false;
+        assert!(!cat.goal_can_use(
+            &world,
+            Goal::CatRelaxOnOwner,
+            false,
+            Some(&p),
+            false,
+            &np,
+            2
+        ));
+        cat.player_sleeping = true;
+        assert!(cat.goal_can_use(
+            &world,
+            Goal::CatRelaxOnOwner,
+            false,
+            Some(&p),
+            false,
+            &np,
+            2
+        ));
+        assert!(cat.cat.as_ref().unwrap().relax_goal_pos.is_some());
+        cat.goal_start(&world, Goal::CatRelaxOnOwner, Some(&p), false, &np);
+        // Endormi près du propriétaire : 8 ticks → relaxation puis allongé.
+        cat.cat.as_mut().unwrap().relax_goal_pos = Some([8, 300, 8]);
+        for _ in 0..8 {
+            cat.cat_relax_goal_tick(&world, Some(&p));
+            assert!(cat.cat.as_ref().unwrap().relax_state_one);
+        }
+        cat.cat_relax_goal_tick(&world, Some(&p));
+        assert!(cat.cat.as_ref().unwrap().is_lying);
+        // Cadeau du matin : cadence 0,7 pendant (0,77 ; 0,8) et sommeil ≥ 100.
+        cat.player_sleep_timer = 100;
+        cat.world_time_of_day = 0.78;
+        let mut gift = false;
+        for _ in 0..32 {
+            cat.goal_stop(Goal::CatRelaxOnOwner);
+            if cat.cat.as_ref().unwrap().pending_morning_gift {
+                gift = true;
+                break;
+            }
+        }
+        assert!(gift, "cadeau du matin tiré");
+        cat.tick_cat(&world);
+        let drops = cat.take_pending_item_drops();
+        assert!(!drops.is_empty(), "butin cat_morning_gift lâché");
+        let name = crate::minecraft_data::item_name_by_id(drops[0].stack.id as u32).unwrap_or("");
+        assert!(
+            matches!(
+                name,
+                "rabbit_hide"
+                    | "rabbit_foot"
+                    | "chicken"
+                    | "feather"
+                    | "rotten_flesh"
+                    | "string"
+                    | "phantom_membrane"
+            ),
+            "item inattendu: {name}"
+        );
+    }
+
+    #[test]
+    fn ocelot_attaque_la_poule_et_suit_les_paliers() {
+        use crate::entity::ai::entity_view::{snapshot_mob, EntityView};
+        data();
+        let mut world = world_with_floor(block("grass_block"));
+        let mut ocelot = spawn(MobKind::Ocelot, 8.5, 300.0, 8.5);
+        let chicken = spawn(MobKind::Chicken, 9.5, 300.0, 8.5);
+        let view = EntityView::new(
+            vec![
+                snapshot_mob(&ocelot, Some(0), None),
+                snapshot_mob(&chicken, Some(1), None),
+            ],
+            2,
+        );
+        ocelot.ai.target = Some(crate::entity::ai::EntityId::mob(chicken.uid));
+        assert!(ocelot.goal_can_use(
+            &world,
+            Goal::OcelotAttack,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        assert!(ocelot.goal_can_continue(
+            &world,
+            Goal::OcelotAttack,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        let dmg = ocelot.ocelot_attack_tick(&world, None, &view);
+        assert!(dmg.is_none(), "cible mobile : dégâts via pending_mob_attack");
+        let atk = ocelot.ai.pending_mob_attack.take().expect("morsure");
+        assert_eq!(atk.target, 1);
+        assert_eq!(atk.damage, 3.0);
+        assert_eq!(ocelot.ocelot_attack_time, 20);
+        // Distance > 15 blocs : plus de poursuite.
+        let far = spawn(MobKind::Chicken, 25.0, 300.0, 8.5);
+        let view_far = EntityView::new(
+            vec![
+                snapshot_mob(&ocelot, Some(0), None),
+                snapshot_mob(&far, Some(1), None),
+            ],
+            2,
+        );
+        ocelot.ai.target = Some(crate::entity::ai::EntityId::mob(far.uid));
+        assert!(!ocelot.goal_can_continue(
+            &world,
+            Goal::OcelotAttack,
+            false,
+            None,
+            false,
+            &view_far,
+            2
+        ));
+        // Cible joueur : dégâts retournés au tick.
+        let p = player(9.5, 300.0, 8.5);
+        let view_p = EntityView::new(
+            vec![
+                snapshot_mob(&ocelot, Some(0), None),
+                crate::entity::ai::entity_view::snapshot_player(&p),
+            ],
+            2,
+        );
+        let player_id = crate::entity::ai::entity_view::snapshot_player(&p).id;
+        ocelot.ai.target = Some(player_id);
+        ocelot.ocelot_attack_time = 0;
+        assert_eq!(ocelot.ocelot_attack_tick(&world, Some(&p), &view_p), Some(3.0));
+        // Ocelot sauvage évite le joueur, confiant non.
+        assert!(ocelot.goal_can_use(
+            &world,
+            Goal::Avoid,
+            false,
+            Some(&p),
+            false,
+            &view_p,
+            2
+        ));
+        ocelot.trusting = true;
+        assert!(!ocelot.goal_can_use(
+            &world,
+            Goal::Avoid,
+            false,
+            Some(&p),
+            false,
+            &view_p,
+            2
+        ));
     }
 
 }

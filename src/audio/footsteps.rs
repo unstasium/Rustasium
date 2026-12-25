@@ -997,6 +997,31 @@ static MOB_PROFILES: &[MobProfile] = &[
         attack: &["mob/cat/hiss1", "mob/cat/hiss2", "mob/cat/hiss3"],
     },
     MobProfile {
+        kind: "ocelot",
+        aliases: &[],
+        category: SoundCategory::Neutral,
+        volume: 1.0,
+        pitch: 1.0,
+        ambient: &[
+            "mob/cat/ocelot/idle1",
+            "mob/cat/ocelot/idle2",
+            "mob/cat/ocelot/idle3",
+            "mob/cat/ocelot/idle4",
+        ],
+        hurt: &[
+            "mob/cat/ocelot/death1",
+            "mob/cat/ocelot/death2",
+            "mob/cat/ocelot/death3",
+        ],
+        death: &[
+            "mob/cat/ocelot/death1",
+            "mob/cat/ocelot/death2",
+            "mob/cat/ocelot/death3",
+        ],
+        step: &[],
+        attack: &[],
+    },
+    MobProfile {
         kind: "horse",
         aliases: &[],
         category: SoundCategory::Neutral,

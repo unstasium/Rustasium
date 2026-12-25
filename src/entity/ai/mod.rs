@@ -143,9 +143,8 @@
 //     `NearestHealableRaiderTargetGoal` (raids), `VindicatorJohnnyAttackGoal`
 //     (nom personnalisé), `ShulkerDefenseAttackGoal` (équipes), Brains ;
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
-//     `PathfindToRaidGoal`), buts félins restants (`CatRelaxOnOwnerGoal`,
-//     `CatLieOnBedGoal`, `CatSitOnBlockGoal`, `OcelotAttackGoal`), perroquet
-//     (`LandOnOwnersShoulderGoal`, `FollowMobGoal`), lit, commerce, jardinage,
+//     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`,
+//     `FollowMobGoal`), lit, commerce, jardinage,
 //     œufs de tortue, pillage de blocs (enderman), caravane de lamas, marcher
 //     sur la lave (strider), éviter le soleil (squelette), home/restriction ;
 //     les portes sont portées dans `mob.rs` (casse zombie en hard, ouverture
@@ -347,6 +346,19 @@ pub enum Goal {
     PandaSneeze,
     /// Vanilla `Panda.PandaRollGoal` : roulade (bébé ou variante joueuse).
     PandaRoll,
+    /// Vanilla `Cat.CatRelaxOnOwnerGoal` (`Cat.java` 1.20.1) : le chat
+    /// apprivoisé rejoint son propriétaire endormi et se couche sur le lit
+    /// voisin (cadeau du matin possible).
+    CatRelaxOnOwner,
+    /// Vanilla `CatLieOnBedGoal` (`MoveToBlockGoal`) : chat apprivoisé
+    /// allongé sur un lit libre.
+    CatLieOnBed,
+    /// Vanilla `CatSitOnBlockGoal` (`MoveToBlockGoal`) : chat apprivoisé
+    /// assis sur un coffre/ fourneau allumé / pied de lit.
+    CatSitOnBlock,
+    /// Vanilla `OcelotAttackGoal` : poursuite et morsure (chat : lapins/
+    /// tortues ; ocelot : poules/tortues).
+    OcelotAttack,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -393,6 +405,9 @@ impl GoalMeta for Goal {
             Goal::PandaSit => GoalFlags::MOVE,
             Goal::PandaLieOnBack | Goal::PandaSneeze => GoalFlags::NONE,
             Goal::PandaRoll => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
+            Goal::CatRelaxOnOwner => GoalFlags::NONE,
+            Goal::CatLieOnBed | Goal::CatSitOnBlock => GoalFlags::MOVE | GoalFlags::JUMP,
+            Goal::OcelotAttack => GoalFlags::MOVE | GoalFlags::LOOK,
         }
     }
 
@@ -415,6 +430,9 @@ impl GoalMeta for Goal {
                 | Goal::ShulkerAttack
                 | Goal::GuardianAttack
                 | Goal::SlimeJump
+                | Goal::OcelotAttack
+                | Goal::CatLieOnBed
+                | Goal::CatSitOnBlock
         )
     }
 }

@@ -124,12 +124,12 @@
 //     de panique du cheval sauvage et `makeMad`/cabrage animé ne le sont pas ;
 //     un cheval dompté sans selle n'est pas contrôlable (comme Vanilla) ;
 //   · objectifs d'IA d'apprivoisement : `SitWhenOrderedToGoal`,
-//     `FollowOwnerGoal` (loup/chat/perroquet) et `BegGoal` (loup) sont portés
-//     par le sélecteur (`ai/tables.rs`) ; restent non portés
+//     `FollowOwnerGoal` (loup/chat/perroquet), `BegGoal` (loup),
 //     `CatRelaxOnOwnerGoal`, `CatLieOnBedGoal`, `CatSitOnBlockGoal`,
-//     `OcelotAttackGoal`, `LandOnOwnersShoulderGoal`, `FollowMobGoal`,
-//     `NonTameRandomTargetGoal` et l'immunité d'attaque envers le
-//     propriétaire ;
+//     `OcelotAttackGoal` et `CatAvoidEntityGoal` sont portés par le sélecteur
+//     (`ai/tables.rs`/`mob.rs`) ; restent non portés
+//     `LandOnOwnersShoulderGoal`, `FollowMobGoal` et l'immunité d'attaque
+//     envers le propriétaire ;
 //   · variantes : la force du lama (`Strength` 1..=5, stockage
 //     `3 × force`, tirage 1..=max des parents + 3 % de bonus borné 5) est
 //     portée par `Mob::llama_strength`/`set_llama_strength` et `inherit_offspring`

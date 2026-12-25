@@ -131,29 +131,37 @@ const TRADER_LLAMA: &[GoalSpec] = &[
     g(9, Goal::RandomLookAround),
 ];
 
-/// Cat.java:100-119. `SitWhenOrderedToGoal` 2 et `FollowOwnerGoal` 6
-/// (1.0/10/5) sont portés ; non portables : CatRelaxOnOwner 3,
-/// CatLieOnBed 5, CatSitOnBlock 7, OcelotAttackGoal 9 (poules), sélecteurs
-/// de cible (lapins/tortues).
+/// Cat.java:100-119 : tous les buts de `registerGoals()` + le
+/// `CatAvoidEntityGoal` 4 ajouté par `reassessTameGoals` quand le chat n'est
+/// pas apprivoisé (ordre d'insertion : Tempt 4 puis Avoid 4, évités si
+/// apprivoisé). `CatRelaxOnOwnerGoal` 3, `CatLieOnBedGoal` 5,
+/// `CatSitOnBlockGoal` 7 et `OcelotAttackGoal` 9 sont portés ; sélecteurs de
+/// cible : `T_CAT` (lapins/tortues).
 const CAT: &[GoalSpec] = &[
     g(1, Goal::Float),
     g(1, Goal::Panic),
     g(2, Goal::SitWhenOrderedToGoal),
+    g(3, Goal::CatRelaxOnOwner),
     g(4, Goal::Tempt),
+    g(4, Goal::Avoid),
+    g(5, Goal::CatLieOnBed),
     g(6, Goal::FollowOwner),
+    g(7, Goal::CatSitOnBlock),
     g(8, Goal::Leap),
+    g(9, Goal::OcelotAttack),
     g(10, Goal::Breed),
     g(11, Goal::Wander),
     g(12, Goal::LookAtPlayer),
 ];
 
-/// Ocelot.java:92-105. `AvoidEntityGoal<Player>` 4 est porté (joueur
-/// uniquement) ; non portable : OcelotAttackGoal 8 (poules).
+/// Ocelot.java:92-105 : `AvoidEntityGoal<Player>` 4 (évité si confiant),
+/// `OcelotAttackGoal` 8 (poules/tortues via `T_OCELOT`), tous portés.
 const OCELOT: &[GoalSpec] = &[
     g(1, Goal::Float),
     g(3, Goal::Tempt),
     g(4, Goal::Avoid),
     g(7, Goal::Leap),
+    g(8, Goal::OcelotAttack),
     g(9, Goal::Breed),
     g(10, Goal::Wander),
     g(11, Goal::LookAtPlayer),

@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Chats et ocelots : buts félins, animations et attaque (`Cat`/`Ocelot`)
+- **État chat** (`CatState`) : `IS_LYING`/`RELAX_STATE_ONE`, animations
+  `lieDownAmount`/`lieDownAmountTail`/`relaxStateOneAmount` (et `*O`),
+  `CatRelaxOnOwnerGoal` (`relax_goal_pos`, `onBedTicks`), états
+  `MoveToBlockGoal` pour `CatLieOnBedGoal` et `CatSitOnBlockGoal`, cadeau du
+  matin différé.
+- **Buts Vanilla** : `CatRelaxOnOwnerGoal` 3 (chat apprivoisé, non assis,
+  propriétaire endormi à ≤ 10 blocs sur un lit → se couche après 8 ticks,
+  cadeau `gameplay/cat_morning_gift` 1/700-style à 70 % au réveil avec
+  téléportation ±5/±2/±5), `CatLieOnBedGoal` 5, `CatSitOnBlockGoal` 7
+  (coffre fermé, fourneau allumé, pied de lit ; `inSittingPose` à l'arrivée),
+  `OcelotAttackGoal` 9 (chat) / 8 (ocelot) ; `CatAvoidEntityGoal` 4 (chat
+  sauvage), `CatTemptGoal` (chat non apprivoisé), `OcelotAvoidEntityGoal`
+  (ocelot non confiant). `CatSit`/`CatLie` implémentent
+  `MoveToBlockGoal` (recherche en spirale exacte, `tryTicks`, `maxStayTicks`,
+  recalcul, `nextStartTick` 40 pour le lit, 100+rand(100) sinon).
+- **Tick / rendu / audio** : `Cat.handleLieDown` (purr toutes les 5 unités,
+  incréments 0,15/0,08/0,1 et décroissances 0,22/0,13/0,13) et
+  `beg_for_food` toutes les 100 unités en tentation ; animations
+  `cat_lie_down_amount`/`tail`/`relax_state_one_amount` interpolées au
+  `partialTick` ; pose accroupie (tentation 0,6) / sprint (fuite < 7 blocs)
+  pour chat et ocelot ; `cat_ambient_sound` (purr/purreow/meow/stray) et
+  profil audio `ocelot`.
+- **Écarts documentés** : `CatRelaxOnOwnerGoal.spaceIsOccupied` n'est pas
+  évalué (l'état `isLying`/`relaxStateOne` des autres chats n'est pas dans
+  `EntityView`) ; `CatTemptGoal.selectedPlayer`/`canScare` non modélisés ;
+  `giveMorningGift` téléporte via une approche de `LivingEntity.randomTeleport`
+  (descente jusqu'au premier bloc porteur, collision/liquide vérifiés) et
+  l'item est lâché avec les métadonnées de pile du moteur ; le quirk Vanilla
+  de `CatLieOnBedGoal` (`verticalSearchStart = -2`, la boucle de
+  `MoveToBlockGoal` ne visite que les décalages ≤ -3 ou ≥ 2) est reproduit
+  fidèlement.
+
 ### Panda : IA complète, interaction bambou/gâteau et rendu (`Panda.java`)
 - **État serveur** (`PandaState`) : compteurs synchronisés `unhappyCounter`,
   `sneezeCounter`, `eatCounter`, drapeaux `DATA_ID_FLAGS`

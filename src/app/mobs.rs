@@ -413,6 +413,10 @@ impl App {
                 mob.world_raining = self.weather >= 1;
                 mob.world_thundering = self.weather >= 2;
                 mob.world_do_mob_loot = do_mob_loot;
+                mob.player_sleeping = self.sleep.sleeping;
+                mob.player_sleep_timer = self.sleep.sleep_timer;
+                mob.world_time_of_day =
+                    self.world_time.rem_euclid(24000) as f32 / 24000.0;
                 mob.mob_griefing = mob_griefing;
                 mob.ai.piglin_player_wearing_gold = player_wears_gold;
                 mob.ai.piglin_player_holding_loved = player_holding_loved;
@@ -844,6 +848,8 @@ impl App {
                             Some("entity.enderman.scream")
                         } else if mob.kind == MobKind::Panda {
                             Some(mob.panda_ambient_sound())
+                        } else if mob.kind == MobKind::Cat {
+                            Some(mob.cat_ambient_sound())
                         } else {
                             mob.piglin_activity_sound()
                         };
