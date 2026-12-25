@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+### Combat et environnement : foudre, armure des mobs, eau waterloggée et riposte des animaux
+- **Foudre (`Entity.thunderHit` + surcharges)** (`entity/mob.rs`,
+  `app/mobs.rs`) : nouveau `Mob::thunder_hit_with(difficulté, id_éclair)` ;
+  le creeper est chargé puis la base applique l'embrasement 8 s (passage par
+  0 du compteur) et `hurt(lightningBolt, 5,0)`. Le mooshroom bascule
+  rouge ↔ brune une fois par éclair (`entity.mooshroom.convert`, sans dégâts),
+  la tortue subit `Float.MAX_VALUE` sans feu, le cochon devient
+  `ZombifiedPiglin` (épée en or, bébé conservé, vie pleine) et le villageois
+  devient `Witch` (POI libérés par l'app via `release_pois`, persistance
+  requise) hors Paix ; en Paix, cochon/villageois prennent les dégâts de base.
+- **Armure des mobs** (`entity/mob.rs`) : `armor_defense` (points + robustesse
+  des 4 pièces équipées via `inventory::armor_info`) et `armor_epf`
+  (enchantements de protection des pièces) ; `hurt_kind_sourced` applique
+  `CombatRules.getDamageAfterAbsorb` puis Résistance puis EPF, sans usure de
+  l'armure (`LivingEntity.hurtArmor` est vide chez `Mob`). `DamageKind::Water`
+  (noyade, gel, eau sensible) ignore l'armure.
+- **Eau waterloggée** (`world/fluid/mod.rs`, `physics/player.rs`,
+  `entity/mob.rs`, `entity/mod.rs`, `app/gameplay.rs`, `app/mobs.rs`) :
+  nouveau `fluid::is_water_state` utilisé par `PlayerPhysics::water_state`,
+  `landed_in_water`, `Mob::in_water`, `world_pos_in_water`, les buts
+  grenouille/tortue/strider, la monture, l'item au sol et la détection d'eau
+  du joueur (`update_environment`, statistiques de sprint, yeux). Une dalle
+  ou un escalier `waterlogged=true` compte désormais comme source d'eau.
+- **Riposte des animaux apprivoisés** (`app/gameplay.rs`) : un coup de mêlée
+  réussi du joueur renseigne `AiState::owner_last_hurt_mob` (identifiant de la
+  cible + horodatage du tick monde) sur tous les animaux apprivoisés, ce qui
+  active réellement `OwnerHurtTargetGoal`.
+- **Tests** : `foudre_transformations_et_degats_vanilla`,
+  `armure_des_mobs_reduit_les_degats_et_epf`,
+  `eau_waterlogged_compte_pour_la_nage_du_joueur`,
+  `eau_waterlogged_reconnue_par_les_mobs`,
+  `coup_joueur_alimente_owner_last_hurt_mob` ; suites `entity::mob::tests`
+  (206/206 avant eau, tests ciblés après), `physics::player::tests` (61/61),
+  `lightning` (18/18), `creeper` (11/11), `waterlog` (16/16).
+- **Écarts restants** : `NoAI`/nom personnalisé ne sont pas des champs de
+  `Mob` (la conversion en place conserve le NBT brut) ; pas encore
+  d'`invulnerableTime`/i-frames sur `Mob` ; `DamageKind::Generic` regroupe
+  feu/lave/cactus (armure appliquée) et cramming/wither/poison (qui
+  l'ignorent chez Vanilla) et seuls les EPF Protection/Projectile sont
+  distingués faute de types de dégâts dédiés ; l'AABB de fluide waterloggée
+  (collision/nage fines) et la luminosité propre restent non modélisées.
+
 ### IA : squelettes évitent le soleil, striders rejoignent la lave
 - **Squelette/Stray/Wither Skeleton** (`entity/ai/{mod,tables}.rs`,
   `entity/mob.rs`, `entity/ai/behaviors.rs`) : `RestrictSunGoal` (priorité 2)

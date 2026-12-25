@@ -2967,13 +2967,23 @@ impl App {
                         mob.position.z,
                     );
                     if bolt.hits(center) {
-                        // `Entity.thunderHit` : le creeper est chargé
-                        // (`Creeper.thunderHit`, Creeper.java:197-200).
-                        mob.thunder_hit();
-                        mob.hurt_kind(
-                            lightning::LIGHTNING_DAMAGE,
-                            crate::entity::mob::DamageKind::Lightning,
-                        );
+                        // `Entity.thunderHit` et ses surcharges : creeper
+                        // chargé, mooshroom retourné, tortue foudroyée,
+                        // cochon → zombie-piglin, villageois → sorcière,
+                        // sinon feu 8 s + 5,0 dégâts.
+                        if mob.kind == MobKind::Villager
+                            && self.worlds.difficulty != 0
+                        {
+                            if let (Some(villager), Ok(mut world)) =
+                                (mob.villager.as_mut(), self.world.lock())
+                            {
+                                crate::entity::villager::release_pois(
+                                    villager,
+                                    &mut world.pois,
+                                );
+                            }
+                        }
+                        mob.thunder_hit_with(self.worlds.difficulty as i32, bolt.seed);
                     }
                 }
             }
@@ -6099,8 +6109,7 @@ impl App {
                         let bx = horse.position.x.floor() as i32;
                         let by = horse.position.y.floor() as i32;
                         let bz = horse.position.z.floor() as i32;
-                        crate::world::fluid::fluid_of_state(world.get_state_world(bx, by, bz))
-                            == Some(crate::world::fluid::FluidKind::Water)
+                        crate::world::fluid::is_water_state(world.get_state_world(bx, by, bz))
                     };
                     // `Camel.tick` (horloge de pose, cooldown/bascule du dash)
                     // n'est pas exécuté par l'IA suspendue pendant la monte.
@@ -6256,15 +6265,19 @@ impl App {
                     let feet_y = horse.position.y.floor() as i32;
                     let bx = horse.position.x.floor() as i32;
                     let bz = horse.position.z.floor() as i32;
-                    let below = world.get_block_world(bx, feet_y - 1, bz);
-                    let inside = world.get_block_world(bx, feet_y, bz);
+                    let below_state = world.get_state_world(bx, feet_y - 1, bz);
+                    let inside_state = world.get_state_world(bx, feet_y, bz);
+                    let below = crate::world::block::block_of_state(below_state);
+                    let inside = crate::world::block::block_of_state(inside_state);
+                    let below_water = crate::world::fluid::is_water_state(below_state);
+                    let inside_water = crate::world::fluid::is_water_state(inside_state);
                     // Le strider nage/ marche sur la lave (`strider_float`).
                     let lava_passable = horse.kind == MobKind::Strider
                         && (inside == crate::world::chunk::BLOCK_LAVA
                             || below == crate::world::chunk::BLOCK_LAVA);
                     let mut landed_on_top = false;
                     if inside != crate::world::chunk::BLOCK_AIR
-                        && inside != crate::world::chunk::BLOCK_WATER
+                        && !inside_water
                         && !(horse.kind == MobKind::Strider
                             && inside == crate::world::chunk::BLOCK_LAVA)
                     {
@@ -6283,7 +6296,7 @@ impl App {
                     }
                     if !landed_on_top {
                         if below != crate::world::chunk::BLOCK_AIR
-                            && below != crate::world::chunk::BLOCK_WATER
+                            && !below_water
                             && !(horse.kind == MobKind::Strider
                                 && below == crate::world::chunk::BLOCK_LAVA)
                         {

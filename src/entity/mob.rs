@@ -74,9 +74,9 @@
 // (ils écrasent les intentions de mouvement des buts génériques quand ils
 // tirent) et ne tirent que sur le joueur (une cible mob suspend le tir) ; les
 // `Brain` gardent leur tick dédié ; `OwnerHurtTargetGoal` lit la mémoire
-// miroir `AiState::owner_last_hurt_mob` (non alimentée par l'app : le joueur
-// n'a pas d'`AiState`, écart documenté) et `OwnerHurtByTargetGoal` lit
-// `owner_last_hurt_by` (alimentée par `app/mobs.rs` après un coup au joueur) ;
+// miroir `AiState::owner_last_hurt_mob` (alimentée par `app/gameplay.rs` au
+// coup de mêlée du joueur) et `OwnerHurtByTargetGoal` lit `owner_last_hurt_by`
+// (alimentée par `app/mobs.rs` après un coup au joueur) ;
 // `AiState::target_rng` est un flux PRNG dédié au `targetSelector` (écart
 // documenté dans `targeting.rs`) ; **lama** : les sons ne consultent pas
 // `isSilent`, `TraderLlamaDefendWanderingTraderGoal` et la caravane restent
@@ -4384,6 +4384,9 @@ pub struct Mob {
     pub persistence_required: bool,
     /// `Creeper.DATA_IS_POWERED` (Creeper.java:46, 181-183) : foudre.
     pub powered: bool,
+    /// `MushroomCow.lastLightningBoltUUID` (MushroomCow.java:64-74) : identifiant
+    /// du dernier éclair ayant déjà retourné la variante (non sauvegardé).
+    pub last_lightning_bolt: Option<i64>,
     /// `Creeper.explosionRadius` (Creeper.java:51, 103, 114-116).
     pub explosion_radius: f32,
     /// Sons à jouer par l'app ce tick (`entity.creeper.primed`,
@@ -5154,13 +5157,19 @@ pub fn allay_inventory_can_add(state: &AllayState, stack: &ItemStack) -> bool {
     }
 }
 
+/// Vrai si l'état est de l'eau, bloc waterloggé compris
+/// (`FluidState.is(Fluids.WATER)`).
+fn state_is_water(state: u16) -> bool {
+    crate::world::fluid::is_water_state(state)
+}
+
 /// Vrai si le mob à `pos` (hauteur `height`) est dans l'eau (`in_water`).
 fn world_pos_in_water(world: &World, pos: Vector3<f32>, height: f32) -> bool {
     let x = pos.x.floor() as i32;
     let z = pos.z.floor() as i32;
-    let feet = world.get_block_world(x, pos.y.floor() as i32, z);
-    let mid = world.get_block_world(x, (pos.y + height * 0.5).floor() as i32, z);
-    feet == BLOCK_WATER || mid == BLOCK_WATER
+    let feet = world.get_state_world(x, pos.y.floor() as i32, z);
+    let mid = world.get_state_world(x, (pos.y + height * 0.5).floor() as i32, z);
+    state_is_water(feet) || state_is_water(mid)
 }
 
 /// Nom court (`sans minecraft:`) d'un bloc.
@@ -5174,8 +5183,8 @@ fn cell_has_collision(world: &World, x: i32, y: i32, z: i32) -> bool {
 }
 
 fn cell_is_fluid(world: &World, x: i32, y: i32, z: i32) -> bool {
-    let id = world.get_block_world(x, y, z);
-    id == BLOCK_WATER || id == BLOCK_LAVA
+    let state = world.get_state_world(x, y, z);
+    state_is_water(state) || crate::world::block::block_of_state(state) == BLOCK_LAVA
 }
 
 /// `BlockTags.FROG_PREFER_JUMP_TO` approché par nom (`lily_pad`,
@@ -5196,8 +5205,10 @@ fn long_jump_acceptable_landing(
         // case, en dessous et au-dessus ; support préféré (nénuphar /
         // dripleaf) accepté même non solide ; sinon `defaultAcceptableLandingSpot`.
         for (dx, dy, dz) in [(0, 0, 0), (0, -1, 0), (0, 1, 0)] {
-            let id = world.get_block_world(x + dx, y + dy, z + dz);
-            if id == BLOCK_WATER || id == BLOCK_LAVA {
+            let state = world.get_state_world(x + dx, y + dy, z + dz);
+            if state_is_water(state)
+                || crate::world::block::block_of_state(state) == BLOCK_LAVA
+            {
                 return false;
             }
         }
@@ -6787,6 +6798,7 @@ impl Mob {
             ) || (kind == MobKind::Panda && !baby),
             persistence_required: false,
             powered: false,
+            last_lightning_bolt: None,
             explosion_radius: CREEPER_EXPLOSION_RADIUS,
             world_thundering: false,
             world_do_mob_loot: true,
@@ -7881,10 +7893,10 @@ impl Mob {
     pub fn in_water(&self, world: &World) -> bool {
         let x = self.position.x.floor() as i32;
         let z = self.position.z.floor() as i32;
-        let feet = world.get_block_world(x, self.position.y.floor() as i32, z);
+        let feet = world.get_state_world(x, self.position.y.floor() as i32, z);
         let mid =
-            world.get_block_world(x, (self.position.y + self.height() * 0.5).floor() as i32, z);
-        feet == BLOCK_WATER || mid == BLOCK_WATER
+            world.get_state_world(x, (self.position.y + self.height() * 0.5).floor() as i32, z);
+        state_is_water(feet) || state_is_water(mid)
     }
 
     /// Vrai si le mob est dans la lave (pieds ou mi-hauteur) — utilisé par
@@ -8672,12 +8684,26 @@ impl Mob {
         if self.kind == MobKind::Wolf {
             self.sitting = false;
         }
+        // `LivingEntity.getDamageAfterArmorAbsorb` : armure + robustesse
+        // (`CombatRules.getDamageAfterAbsorb`). `DamageKind::Water` couvre les
+        // sources qui ignorent l'armure chez Vanilla (noyade, gel, eau du
+        // strider/enderman). Vanilla n'use **pas** la durabilité de l'armure
+        // des mobs (`LivingEntity.hurtArmor` est vide, seul `Player` la
+        // surcharge) : aucune usure ici.
+        let amount = if kind == DamageKind::Water {
+            amount
+        } else {
+            let (armor, toughness) = self.armor_defense();
+            crate::entity::enchant_effects::damage_after_armor(amount, armor, toughness)
+        };
         // `LivingEntity.getDamageAfterMagicAbsorb` : Résistance réduit les
-        // dégâts de `5 % × (amp + 1)`.
+        // dégâts de `5 % × (amp + 1)`, puis EPF des enchantements d'armure.
         let amount = amount * crate::entity::effect::resistance_damage_multiplier(&self.effects);
         if amount <= 0.0 {
             return false;
         }
+        let epf = self.armor_epf(kind);
+        let amount = crate::entity::enchant_effects::apply_epf(amount, epf);
         // `LivingEntity.actuallyHurt` : l'absorption encaisse avant les PV.
         let absorbed = self.absorption.min(amount);
         self.absorption -= absorbed;
@@ -10252,11 +10278,140 @@ impl Mob {
     }
 
     /// `Creeper.thunderHit` (Creeper.java:197-200) : la foudre charge le
-    /// creeper (`DATA_IS_POWERED = true`).
+    /// creeper (`DATA_IS_POWERED = true`) puis applique `Entity.thunderHit`
+    /// (feu 8 s + 5,0 dégâts). `difficulty` = id Vanilla 0..3 (Paix → pas de
+    /// conversion cochon/villageois) et `bolt_id` identifie l'éclair (garde
+    /// anti-double conversion du mooshroom).
     pub fn thunder_hit(&mut self) {
+        self.thunder_hit_with(1, 0);
+    }
+
+    /// `Entity.thunderHit` + les surcharges Vanilla 1.20.1 :
+    ///   - `Creeper.thunderHit` : chargé ;
+    ///   - `MushroomCow.thunderHit` : rouge ↔ brune une fois par éclair
+    ///     (`MOOSHROOM_CONVERT`) sans dégâts ni feu ;
+    ///   - `Turtle.thunderHit` : `hurt(lightningBolt, Float.MAX_VALUE)` sans
+    ///     feu ;
+    ///   - `Pig.thunderHit` : `ZombifiedPiglin` (épée en or, bébé conservé)
+    ///     hors Paix ;
+    ///   - `Villager.thunderHit` : `Witch` hors Paix (`setNoAI`/nom conservés
+    ///     quand le modèle les porte ; les POI sont libérés par l'app) ;
+    ///   - base : `setRemainingFireTicks(+1)` puis `setSecondsOnFire(8)` si
+    ///     le compteur retombe à 0, et `hurt(LIGHTNING_BOLT, 5.0)`.
+    ///
+    /// Écart documenté : les entités créées par Vanilla sont des entités
+    /// neuves (position/rotation/vie pleine) ; ici la conversion se fait en
+    /// place, ce qui conserve position, UUID, bébé et persistance, et remet
+    /// la vie à `max_health()`. `NoAI`/nom personnalisé ne sont pas des
+    /// champs de `Mob` (NBT brut conservé tel quel).
+    pub fn thunder_hit_with(&mut self, difficulty: i32, bolt_id: i64) {
+        match self.kind {
+            MobKind::Mooshroom => {
+                if self.last_lightning_bolt == Some(bolt_id) {
+                    return;
+                }
+                let next = match self.variants.mooshroom.unwrap_or_default() {
+                    MooshroomVariant::Red => MooshroomVariant::Brown,
+                    MooshroomVariant::Brown => MooshroomVariant::Red,
+                };
+                self.variants.mooshroom = Some(next);
+                self.last_lightning_bolt = Some(bolt_id);
+                self.push_sound_event("entity.mooshroom.convert", 2.0, 1.0);
+                return;
+            }
+            MobKind::Turtle => {
+                self.hurt_kind(f32::MAX, DamageKind::Lightning);
+                return;
+            }
+            MobKind::Pig if difficulty != 0 => {
+                // `Pig.thunderHit` : nouveau `ZombifiedPiglin`, épée en or en
+                // main principale, même position/rotation, bébé conservé.
+                self.kind = MobKind::ZombifiedPiglin;
+                self.pig = None;
+                self.variants.mooshroom = None;
+                if let Some(stack) = item_stack_by_name("golden_sword", 1) {
+                    self.equipment.main_hand.stack = stack;
+                    self.equipment.main_hand.meta = None;
+                    self.equipment.main_hand.raw = None;
+                }
+                self.persistence_required = true;
+                self.health = self.max_health();
+                self.ai.rebuild_goals_for(MobKind::ZombifiedPiglin);
+                self.ai.walk_target = None;
+                self.ai.attack_cooldown = 0;
+                self.ai.anger_ticks = 0;
+                self.ai.piglin_angry = false;
+                self.ai.nav.stop();
+                return;
+            }
+            MobKind::Villager if difficulty != 0 => {
+                // `Villager.thunderHit` : nouveau `Witch` à la même position.
+                self.kind = MobKind::Witch;
+                self.villager = None;
+                self.variants.villager_type = None;
+                self.variants.villager_profession = None;
+                self.variants.villager_level = None;
+                self.witch = Some(WitchState::default());
+                self.persistence_required = true;
+                self.health = self.max_health();
+                self.ai.rebuild_goals_for(MobKind::Witch);
+                self.ai.walk_target = None;
+                self.ai.attack_cooldown = 0;
+                self.ai.nav.stop();
+                return;
+            }
+            _ => {}
+        }
         if self.kind == MobKind::Creeper {
             self.powered = true;
         }
+        // `Entity.thunderHit` : `setRemainingFireTicks(remainingFireTicks + 1)`
+        // puis `setSecondsOnFire(8)` si le compteur passe par 0 (côté Java les
+        // mobs partent de `-1` = `-getFireImmuneTicks()` ; ici 0 = éteint, donc
+        // un mob non en feu passe directement à 8 s).
+        if self.fire_ticks <= 0 {
+            self.set_seconds_on_fire(8);
+        } else {
+            self.fire_ticks += 1;
+        }
+        self.hurt_kind(super::lightning::LIGHTNING_DAMAGE, DamageKind::Lightning);
+    }
+
+    /// `LivingEntity.getArmorValue` / `Attributes.ARMOR_TOUGHNESS` des pièces
+    /// d'armure équipées (`Mob.getArmorSlots` = pieds, jambes, torse, tête ;
+    /// `detectEquipmentUpdates` ajoute les modificateurs de `ArmorItem`).
+    /// Retourne `(points d'armure, robustesse)`.
+    pub fn armor_defense(&self) -> (f32, f32) {
+        let mut points = 0.0f32;
+        let mut toughness = 0.0f32;
+        for slot in self.equipment.armor_slots() {
+            if let Some(info) = crate::inventory::armor_info(slot.stack) {
+                points += info.defense as f32;
+                toughness += info.toughness;
+            }
+        }
+        (points, toughness)
+    }
+
+    /// `EnchantmentHelper.getDamageProtection(getArmorSlots(), source)` :
+    /// somme des EPF des enchantements de protection des 4 pièces.
+    /// Écart documenté : `DamageKind::Generic` regroupe des sources Vanilla
+    /// de types différents (feu, lave, cactus, mais aussi wither/poison/
+    /// cramming) ; seules Protection et Protection contre les projectiles
+    /// sont distinguées ici (`Projectile`), les autres EPF spécifiques
+    /// (feu/chute/explosion/gel) ne le sont pas faute de type de dégât dédié.
+    pub fn armor_epf(&self, kind: DamageKind) -> i32 {
+        let damage_type = match kind {
+            DamageKind::Projectile => crate::entity::enchant_effects::DamageType::Projectile,
+            _ => crate::entity::enchant_effects::DamageType::Generic,
+        };
+        let mut epf = 0;
+        for slot in self.equipment.armor_slots() {
+            if let Some(meta) = slot.meta.as_ref() {
+                epf += crate::entity::enchant_effects::epf_for(meta, damage_type);
+            }
+        }
+        epf
     }
 
     /// `Creeper.isPowered` (Creeper.java:181-183).
@@ -12599,7 +12754,7 @@ impl Mob {
                                 continue;
                             }
                             let (x, y, z) = (bx + dx, by + dy, bz + dz);
-                            if world.get_block_world(x, y, z) != BLOCK_WATER {
+                            if !state_is_water(world.get_state_world(x, y, z)) {
                                 continue;
                             }
                             let above = world.get_block_world(x, y + 1, z);
@@ -14526,7 +14681,7 @@ impl Mob {
                             let nx = x + ddx;
                             let nz = z + ddz;
                             if short_block_name(world, nx, y, nz) == "air"
-                                && world.get_block_world(nx, y - 1, nz) == BLOCK_WATER
+                                && state_is_water(world.get_state_world(nx, y - 1, nz))
                             {
                                 found = Some([x, y, z]);
                                 break 'scan;
@@ -14535,8 +14690,7 @@ impl Mob {
                     } else {
                         // `TryFindLand` : hors eau, fluide vide, case libre,
                         // support solide (face supérieure).
-                        if world.get_block_world(x, y, z) == BLOCK_WATER
-                            || cell_is_fluid(world, x, y, z)
+                        if cell_is_fluid(world, x, y, z)
                             || cell_has_collision(world, x, y, z)
                             || !cell_has_collision(world, x, y - 1, z)
                         {
@@ -15029,7 +15183,7 @@ impl Mob {
                 for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
                     let wx = below[0] + dx;
                     let wz = below[2] + dz;
-                    if world.get_block_world(wx, below[1], wz) != BLOCK_WATER {
+                    if !state_is_water(world.get_state_world(wx, below[1], wz)) {
                         continue;
                     }
                     let above = [wx, below[1] + 1, wz];
@@ -18819,13 +18973,11 @@ impl Mob {
             return true;
         }
         // Choix de la potion à boire (15 % / 15 % / 5 % / 50 %).
-        let eye_in_water = world
-            .get_block_world(
-                self.position.x.floor() as i32,
-                (self.position.y + 1.6).floor() as i32,
-                self.position.z.floor() as i32,
-            )
-            == BLOCK_WATER;
+        let eye_in_water = state_is_water(world.get_state_world(
+            self.position.x.floor() as i32,
+            (self.position.y + 1.6).floor() as i32,
+            self.position.z.floor() as i32,
+        ));
         let target = player.filter(|p| self.distance_to_player(p) <= WITCH_ATTACK_RADIUS);
         let mut potion = None;
         if rand01(&mut self.rng) < WITCH_DRINK_CHANCE
@@ -20881,7 +21033,7 @@ impl Mob {
         }
         let above = world.get_state_world(bp[0], bp[1] + 1, bp[2]);
         crate::world::block::block_of_state(above) != BLOCK_LAVA
-            && crate::world::block::block_of_state(above) != BLOCK_WATER
+            && !state_is_water(above)
             && crate::physics::collision::block_collision_boxes_for_state(above).is_empty()
     }
 
@@ -20998,8 +21150,7 @@ impl Mob {
                     && crate::world::block::turtle_egg::is_sand(world, bp.into())
             }
             Goal::TurtleGoToWater => {
-                world.get_block_world(bp[0], bp[1], bp[2])
-                    == crate::world::chunk::BLOCK_WATER
+                state_is_water(world.get_state_world(bp[0], bp[1], bp[2]))
             }
             _ => false,
         }
@@ -21293,8 +21444,7 @@ impl Mob {
             let bx = v.x.floor() as i32;
             let by = v.y.floor() as i32;
             let bz = v.z.floor() as i32;
-            let is_water = world.get_block_world(bx, by, bz)
-                == crate::world::chunk::BLOCK_WATER;
+            let is_water = state_is_water(world.get_state_world(bx, by, bz));
             if !home_closer16 && !is_water {
                 vec = self.turtle_random_pos_towards(
                     world,
@@ -21706,12 +21856,14 @@ impl Mob {
         if !is_passable(feet) || !is_passable(head) {
             return false;
         }
-        if feet == BLOCK_WATER || head == BLOCK_WATER {
+        if state_is_water(world.get_state_world(x, y, z))
+            || state_is_water(world.get_state_world(x, y + 1, z))
+        {
             return false;
         }
         let below_state = world.get_state_world(x, y - 1, z);
         let below = crate::world::block::block_of_state(below_state);
-        if below == BLOCK_LAVA || below == BLOCK_WATER || is_passable(below) {
+        if below == BLOCK_LAVA || state_is_water(below_state) || is_passable(below) {
             return false;
         }
         if !can_fly && crate::minecraft_data::block_name(below).ends_with("_leaves") {
@@ -29406,6 +29558,192 @@ mod tests {
             assert!(allowed.contains(&name), "item hors table : {name}");
             assert!(stack.count >= 1);
         }
+    }
+
+    /// `Entity.thunderHit` et surcharges (1.20.1) : base feu + 5, creeper
+    /// chargé, mooshroom retourné une fois par éclair, tortue foudroyée,
+    /// cochon → zombie-piglin et villageois → sorcière hors Paix.
+    #[test]
+    fn foudre_transformations_et_degats_vanilla() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        // Base : feu 8 s + 5,0 dégâts ; creeper chargé.
+        let mut creeper = spawn_mob(MobKind::Creeper, 0.5, 300.0, 0.5);
+        creeper.fire_ticks = -1;
+        let hp = creeper.health;
+        creeper.thunder_hit_with(1, 1);
+        assert!(creeper.is_powered(), "creeper chargé");
+        assert_eq!(creeper.fire_ticks, 160, "remainingFireTicks(-1)+1==0 → 8 s");
+        assert_eq!(creeper.health, hp - 5.0, "5,0 dégâts lightningBolt");
+
+        // Mooshroom : bascule rouge ↔ brune une fois par éclair, sans dégâts.
+        let mut cow = spawn_mob(MobKind::Mooshroom, 0.5, 300.0, 0.5);
+        let hp = cow.health;
+        cow.thunder_hit_with(1, 42);
+        assert_eq!(cow.variants.mooshroom, Some(MooshroomVariant::Brown));
+        assert_eq!(cow.health, hp, "aucun dégât au mooshroom");
+        assert_eq!(cow.fire_ticks, 0, "aucun feu au mooshroom");
+        assert!(cow.take_sound_events().iter().any(|s| {
+            s.name == "entity.mooshroom.convert" && s.volume == 2.0 && s.pitch == 1.0
+        }));
+        cow.thunder_hit_with(1, 42);
+        assert_eq!(
+            cow.variants.mooshroom,
+            Some(MooshroomVariant::Brown),
+            "même éclair : pas de double bascule"
+        );
+        cow.thunder_hit_with(1, 43);
+        assert_eq!(cow.variants.mooshroom, Some(MooshroomVariant::Red));
+
+        // Tortue : `hurt(lightningBolt, Float.MAX_VALUE)`, pas de feu.
+        let mut turtle = spawn_mob(MobKind::Turtle, 0.5, 300.0, 0.5);
+        turtle.thunder_hit_with(1, 7);
+        assert!(turtle.is_dead(), "tortue foudroyée");
+        assert_eq!(turtle.fire_ticks, 0, "pas de feu sur la tortue");
+
+        // Cochon : devient ZombifiedPiglin (épée en or, bébé conservé).
+        let mut pig = Mob::new_baby(MobKind::Pig, Vector3::new(0.5, 300.0, 0.5), &mut 3);
+        pig.pig.as_mut().unwrap().saddled = true;
+        pig.thunder_hit_with(1, 9);
+        assert_eq!(pig.kind, MobKind::ZombifiedPiglin);
+        assert!(pig.baby, "bébé conservé");
+        assert!(pig.pig.is_none(), "état cochon effacé");
+        assert!(pig.persistence_required);
+        assert_eq!(pig.health, pig.max_health(), "vie pleine");
+        let sword = item_stack_by_name("golden_sword", 1).unwrap();
+        assert_eq!(pig.equipment.main_hand.stack, sword, "épée en or");
+
+        // Paix : pas de conversion, dégâts de base à la place.
+        let mut peaceful_pig = spawn_mob(MobKind::Pig, 0.5, 300.0, 0.5);
+        let hp = peaceful_pig.health;
+        peaceful_pig.thunder_hit_with(0, 9);
+        assert_eq!(peaceful_pig.kind, MobKind::Pig, "Paix : pas de conversion");
+        assert_eq!(peaceful_pig.health, hp - 5.0);
+        assert_eq!(peaceful_pig.fire_ticks, 160);
+
+        // Villageois : devient Witch hors Paix.
+        let mut villager = spawn_mob(MobKind::Villager, 2.5, 300.0, 2.5);
+        villager.thunder_hit_with(2, 11);
+        assert_eq!(villager.kind, MobKind::Witch);
+        assert!(villager.villager.is_none());
+        assert!(villager.witch.is_some(), "état Witch initialisé");
+        assert!(villager.persistence_required);
+        assert_eq!(villager.health, villager.max_health());
+        assert_eq!(villager.fire_ticks, 0, "pas de dégâts à la conversion");
+
+        let mut peaceful_villager = spawn_mob(MobKind::Villager, 2.5, 300.0, 2.5);
+        peaceful_villager.thunder_hit_with(0, 11);
+        assert_eq!(peaceful_villager.kind, MobKind::Villager);
+        assert_eq!(peaceful_villager.fire_ticks, 160);
+    }
+
+    /// Eau waterloggée : `Mob::in_water` et `world_pos_in_water` comptent les
+    /// blocs `waterlogged=true` comme de l'eau (poissons, noyade, IA).
+    #[test]
+    fn eau_waterlogged_reconnue_par_les_mobs() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let wet_slab = crate::world::block::state_with(
+            crate::world::chunk::BLOCK_OAK_SLAB,
+            &[("waterlogged", "true")],
+        )
+        .unwrap();
+        world.set_state_world(8, 300, 8, wet_slab);
+        let mut fish = spawn_mob(MobKind::Cod, 8.5, 300.0, 8.5);
+        fish.ai.clear_goals();
+        assert!(fish.in_water(&world), "poisson dans une dalle waterloggée");
+        assert!(world_pos_in_water(
+            &world,
+            Vector3::new(8.5, 300.0, 8.5),
+            fish.height()
+        ));
+        // Dalle sèche : plus d'eau.
+        world.set_state_world(
+            8,
+            300,
+            8,
+            crate::world::block::default_state(crate::world::chunk::BLOCK_OAK_SLAB),
+        );
+        assert!(!fish.in_water(&world));
+        // Item au sol : même règle.
+        let item_id = crate::minecraft_data::item_id_by_name("cod").unwrap_or(0) as u16;
+        let item = crate::ItemEntity::spawn_item(
+            item_id,
+            crate::minecraft_data::id_by_name("cod").unwrap_or(0),
+            1,
+            0,
+            0,
+            0,
+            &mut 5,
+        );
+        assert!(!item.in_water(&world));
+        world.set_state_world(8, 300, 8, wet_slab);
+        let mut item = item;
+        item.position = Vector3::new(8.5, 300.0, 8.5);
+        assert!(item.in_water(&world), "item dans une dalle waterloggée");
+    }
+
+    /// Armure des mobs : points/robustesse des 4 pièces et EPF des
+    /// enchantements (sans usure, `LivingEntity.hurtArmor` vide chez Mob).
+    #[test]
+    fn armure_des_mobs_reduit_les_degats_et_epf() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let item = |name: &str| {
+            let id = crate::minecraft_data::item_id_by_name(name).unwrap() as u16;
+            ItemStack::new_item(id, 1)
+        };
+        // Sans armure : 10 dégâts.
+        let mut bare = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        let hp = bare.health;
+        bare.hurt(10.0);
+        assert_eq!(bare.health, hp - 10.0);
+        assert_eq!(bare.armor_defense(), (0.0, 0.0));
+
+        // Plastron diamant (8 défense, 2 robustesse) :
+        // f = 2 + 2/4 = 2,5 ; absorbé = 8 − 10/2,5 = 4 ; 10 × (1 − 4/25) = 8,4.
+        let mut chest = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        chest.equipment.chest.stack = item("diamond_chestplate");
+        assert_eq!(chest.armor_defense(), (8.0, 2.0));
+        let hp = chest.health;
+        chest.hurt(10.0);
+        assert!((chest.health - (hp - 8.4)).abs() < 1e-4, "{}", chest.health);
+        assert_eq!(chest.equipment.chest.stack.damage, 0, "aucune usure mob");
+
+        // Full diamant (20 défense, 8 robustesse) : f = 4 ; absorbé = 20 − 2,5
+        // = 17,5 ; 10 × (1 − 17,5/25) = 3,0.
+        let mut full = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        full.equipment.feet.stack = item("diamond_boots");
+        full.equipment.legs.stack = item("diamond_leggings");
+        full.equipment.chest.stack = item("diamond_chestplate");
+        full.equipment.head.stack = item("diamond_helmet");
+        assert_eq!(full.armor_defense(), (20.0, 8.0));
+        let hp = full.health;
+        full.hurt(10.0);
+        assert!((full.health - (hp - 3.0)).abs() < 1e-4, "{}", full.health);
+
+        // Protection IV sur le plastron : EPF 4 → ×(1 − 4/25) = 0,84.
+        let mut prot = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        prot.equipment.feet.stack = item("diamond_boots");
+        prot.equipment.legs.stack = item("diamond_leggings");
+        prot.equipment.chest.stack = item("diamond_chestplate");
+        prot.equipment.head.stack = item("diamond_helmet");
+        let mut meta = ItemMeta::new();
+        meta.enchantments.push(crate::minecraft_data::EnchantmentInstance::new(
+            "protection",
+            4,
+        ));
+        prot.equipment.chest.meta = Some(meta);
+        assert_eq!(prot.armor_epf(DamageKind::Generic), 4);
+        assert_eq!(prot.armor_epf(DamageKind::Projectile), 4);
+        let hp = prot.health;
+        prot.hurt(10.0);
+        assert!((prot.health - (hp - 3.0 * 0.84)).abs() < 1e-4, "{}", prot.health);
+
+        // Dégâts d'eau (noyade/gel) : l'armure est ignorée.
+        let mut drown = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        drown.equipment.chest.stack = item("diamond_chestplate");
+        let hp = drown.health;
+        drown.hurt_kind(4.0, DamageKind::Water);
+        assert_eq!(drown.health, hp - 4.0);
     }
 
     /// `PiglinAi.isWearingGold`/`isWearingSafeArmor` : une pièce d'or suffit ;

@@ -72,7 +72,8 @@
 //     non modélisés ; `ShulkerDefenseAttackGoal` exige une équipe (jamais
 //     ciblé ici) ;
 //   - `OwnerHurtTargetGoal` lit `AiState::owner_last_hurt_mob` (mémoire du
-//     propriétaire miroitée par mob, faute d'identité du joueur dans
+//     propriétaire miroitée sur chaque animal apprivoisé par
+//     `app/gameplay.rs` au coup de mêlée, faute d'identité du joueur dans
 //     `PlayerPhysics`) ; `OwnerHurtByTargetGoal` lit `owner_last_hurt_by` ;
 //   - le tirage `nextInt(randomInterval)` de `NearestAttackableTargetGoal`
 //     utilise `AiState::target_rng`, flux dédié au `targetSelector` (Vanilla

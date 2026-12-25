@@ -5927,13 +5927,13 @@ impl App {
         // Milieu (pieds/tête) : mode de déplacement Vanilla.
         let fx = player.position.x.floor() as i32;
         let fz = player.position.z.floor() as i32;
-        let in_water = world.get_block_world(fx, player.position.y.floor() as i32, fz)
-            == crate::world::chunk::BLOCK_WATER
-            || world.get_block_world(
-                fx,
-                (player.position.y + physics::PLAYER_EYE_HEIGHT).floor() as i32,
-                fz,
-            ) == crate::world::chunk::BLOCK_WATER;
+        let in_water = crate::world::fluid::is_water_state(
+            world.get_state_world(fx, player.position.y.floor() as i32, fz),
+        ) || crate::world::fluid::is_water_state(world.get_state_world(
+            fx,
+            (player.position.y + physics::PLAYER_EYE_HEIGHT).floor() as i32,
+            fz,
+        ));
         let (sneaking, sprinting) = (player.sneaking, player.sprinting);
         drop(world);
 
@@ -6343,6 +6343,11 @@ impl App {
                         let state = world.get_state_world(x, y, z);
                         let block = crate::world::block::block_of_state(state);
                         let name = crate::minecraft_data::block_name(block);
+                        // `Entity.isInWater` : l'état de fluide de l'eau
+                        // waterloggée est une source d'eau Vanilla.
+                        if crate::world::fluid::is_water_state(state) {
+                            in_water = true;
+                        }
                         match name {
                             "water" | "bubble_column" => in_water = true,
                             "lava" => {
@@ -6460,7 +6465,7 @@ impl App {
             );
             let eye_name =
                 crate::minecraft_data::block_name(crate::world::block::block_of_state(eye_state));
-            eye_water = crate::world::fluid::fluid_of_state(eye_state)
+            eye_water = crate::world::fluid::fluid_of_state_or_waterlogged(eye_state)
                 == Some(crate::world::fluid::FluidKind::Water)
                 && eye_name != "bubble_column";
             // Bloc d'atterrissage (`Block.fallOn` : `getOnPosLegacy` = y − 0,2).
@@ -11127,6 +11132,20 @@ impl App {
             );
         }
         let (kind, mob_pos, mob_height, dead) = (mob.kind, mob.position, mob.height(), mob.is_dead());
+        // `Player.attack` → `setLastHurtMob(target)` : les animaux apprivoisés
+        // mémorisent la dernière cible blessée par le propriétaire
+        // (`OwnerHurtTargetGoal`, miroir `AiState::owner_last_hurt_mob`).
+        let target_entity_id = crate::entity::ai::EntityId::mob(self.mobs[index].uid);
+        let hurt_timestamp = self
+            .world
+            .lock()
+            .map(|world| world.ticks.now() as i32)
+            .unwrap_or(0);
+        for other in self.mobs.iter_mut() {
+            if other.tame {
+                other.ai.owner_last_hurt_mob = Some((target_entity_id, hurt_timestamp));
+            }
+        }
         // `LivingEntity.hurt` → `PLAYER_HURT_ENTITY.trigger(player, target,
         // damageSource, dealt, taken, blocked)`.
         {
@@ -23977,6 +23996,39 @@ mod tests {
         ));
         assert!(app.attack_mob_with_item());
         assert_eq!(app.inventory.selected_stack().damage, 2, "hache : 2 points");
+    }
+
+    /// Coup du joueur : les animaux apprivoisés mémorisent la cible blessée
+    /// (`OwnerHurtTargetGoal` → `owner_last_hurt_mob`), les sauvages non.
+    #[test]
+    fn coup_joueur_alimente_owner_last_hurt_mob() {
+        let mut app = melee_app();
+        if let Ok(mut world) = app.world.lock() {
+            world.ticks.advance();
+            world.ticks.advance();
+        }
+        push_front_mob(&mut app, crate::entity::registry::MobKind::Zombie);
+        let target_uid = app.mobs[0].uid;
+        let mut wolf = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Wolf,
+            Vector3::new(20.5, 300.0, 20.5),
+            &mut app.rng,
+        );
+        wolf.tame = true;
+        app.mobs.push(wolf);
+        let mut wild = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Wolf,
+            Vector3::new(21.5, 300.0, 20.5),
+            &mut app.rng,
+        );
+        wild.tame = false;
+        wild.ai.owner_last_hurt_mob = None;
+        app.mobs.push(wild);
+        assert!(app.attack_mob_with_item(), "zombie touché");
+        let expected = Some(crate::entity::ai::EntityId::mob(target_uid));
+        assert_eq!(app.mobs[1].ai.owner_last_hurt_mob.map(|m| m.0), expected);
+        assert!(app.mobs[1].ai.owner_last_hurt_mob.unwrap().1 > 0, "horodatage");
+        assert_eq!(app.mobs[2].ai.owner_last_hurt_mob, None, "loup sauvage ignoré");
     }
 
     /// App de mêlée : joueur à pleine recharge face à +X, sans audio.

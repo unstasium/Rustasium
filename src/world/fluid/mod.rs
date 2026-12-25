@@ -206,6 +206,12 @@ pub fn fluid_of_state_or_waterlogged(state: u16) -> Option<FluidKind> {
     }
 }
 
+/// Vrai si l'état est de l'eau (fluide `water` ou bloc `waterlogged=true`).
+/// Équivalent pratique de `FluidState.is(Fluids.WATER)` / `Entity.isInWater`.
+pub fn is_water_state(state: u16) -> bool {
+    fluid_of_state_or_waterlogged(state) == Some(FluidKind::Water)
+}
+
 /// Hauteur **propre** de la surface d'eau d'un état, waterlogging compris :
 /// un bloc waterloggé est une source (`getOwnHeight` = 8/9).
 pub fn fluid_own_height_or_waterlogged(state: u16) -> f32 {

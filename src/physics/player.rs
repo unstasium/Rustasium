@@ -7,7 +7,7 @@ use super::{
 };
 use crate::entity::effect::ActiveEffects;
 use crate::world::chunk::{Face, BLOCK_AIR};
-use crate::world::fluid::{fluid_of_state, FluidKind};
+use crate::world::fluid::{fluid_of_state_or_waterlogged, FluidKind};
 use crate::world::vehicle::VehicleRef;
 use crate::world::world::World;
 use cgmath::{InnerSpace, Matrix4, Point3, Rad, Vector3};
@@ -1194,9 +1194,9 @@ impl PlayerPhysics {
             (self.position.y + self.eye_height()).floor() as i32,
             self.position.z.floor() as i32,
         );
-        let feet_water = fluid_of_state(world.get_state_world(feet_pos.0, feet_pos.1, feet_pos.2))
+        let feet_water = fluid_of_state_or_waterlogged(world.get_state_world(feet_pos.0, feet_pos.1, feet_pos.2))
             == Some(FluidKind::Water);
-        let eye_water = fluid_of_state(world.get_state_world(eye_pos.0, eye_pos.1, eye_pos.2))
+        let eye_water = fluid_of_state_or_waterlogged(world.get_state_world(eye_pos.0, eye_pos.1, eye_pos.2))
             == Some(FluidKind::Water);
         (feet_water || eye_water, eye_water)
     }
@@ -1597,7 +1597,7 @@ impl PlayerPhysics {
             self.position.z.floor() as i32,
         );
         let landed_in_water =
-            fluid_of_state(world.get_state_world(feet.0, feet.1, feet.2)) == Some(FluidKind::Water);
+            fluid_of_state_or_waterlogged(world.get_state_world(feet.0, feet.1, feet.2)) == Some(FluidKind::Water);
         if self.slow_falling || self.levitation || self.levitation_level > 0 {
             self.fall_distance = 0.0;
         } else if in_water || landed_in_water {
@@ -1729,7 +1729,7 @@ impl PlayerPhysics {
             self.position.z.floor() as i32,
         );
         let landed_in_water =
-            fluid_of_state(world.get_state_world(feet.0, feet.1, feet.2)) == Some(FluidKind::Water);
+            fluid_of_state_or_waterlogged(world.get_state_world(feet.0, feet.1, feet.2)) == Some(FluidKind::Water);
         if in_water || landed_in_water {
             self.fall_distance = 0.0;
         } else if !on_ground && disp.y < 0.0 {
@@ -1945,6 +1945,41 @@ mod tests {
         p.on_ground = true;
         p.velocity = Vector3::new(0.0, -0.0784, 0.0); // état Vanilla au sol
         p
+    }
+
+    /// Eau waterloggée : `Entity.isInWater`/`isEyeInFluid` la comptent comme
+    /// source d'eau (escaliers/dalles `waterlogged=true`).
+    #[test]
+    fn eau_waterlogged_compte_pour_la_nage_du_joueur() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = flat_world();
+        let wet_slab = crate::world::block::state_with(
+            crate::world::chunk::BLOCK_OAK_SLAB,
+            &[("waterlogged", "true")],
+        )
+        .unwrap();
+        // Dalle waterloggée aux pieds uniquement.
+        world.set_state_world(8, 300, 8, wet_slab);
+        let p = PlayerPhysics::new(Point3::new(8.5, 300.0, 8.5));
+        assert_eq!(p.water_state(&world), (true, false), "pieds dans l'eau");
+        // Dalle waterloggée au niveau des yeux : `eyeInFluid` vrai.
+        world.set_state_world(8, 301, 8, wet_slab);
+        assert_eq!(p.water_state(&world), (true, true), "yeux dans l'eau");
+        // Dalle sèche : pas d'eau.
+        world.set_state_world(8, 300, 8, crate::world::block::default_state(crate::world::chunk::BLOCK_OAK_SLAB));
+        world.set_state_world(8, 301, 8, crate::world::block::default_state(crate::world::chunk::BLOCK_OAK_SLAB));
+        assert_eq!(p.water_state(&world), (false, false));
+
+        // Physique : nage dans une colonne waterloggée (poussée d'eau).
+        world.set_state_world(8, 300, 8, wet_slab);
+        world.set_state_world(8, 301, 8, wet_slab);
+        let mut swimming = PlayerPhysics::new(Point3::new(8.5, 300.0, 8.5));
+        swimming.velocity = Vector3::new(0.0, -0.1, 0.0);
+        swimming.tick(
+            &world,
+            &PlayerInput { jump: true, ..Default::default() },
+        );
+        assert!(swimming.velocity.y > -0.1, "la nage freine la chute : {}", swimming.velocity.y);
     }
 
     /// `Entity.tick` d'un passager : aucune physique autonome, la monture

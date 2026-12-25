@@ -27,7 +27,6 @@
 
 use crate::minecraft_data::ItemMeta;
 use crate::physics::{self, Aabb, EPSILON};
-use crate::world::chunk::BLOCK_WATER;
 use crate::world::world::World;
 use cgmath::{Point3, Vector3};
 
@@ -269,12 +268,12 @@ impl ItemEntity {
 
     /// Vrai si l'entité est dans l'eau (test simple).
     pub fn in_water(&self, world: &World) -> bool {
-        let b = world.get_block_world(
+        let b = world.get_state_world(
             self.position.x.floor() as i32,
             self.position.y.floor() as i32,
             self.position.z.floor() as i32,
         );
-        b == BLOCK_WATER
+        crate::world::fluid::is_water_state(b)
     }
 
     /// Rotation visuelle (équivalent `getSpin`).
