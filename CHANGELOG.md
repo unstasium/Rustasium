@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Géant : échelle de rendu 6,0 (`GiantMobRenderer`)
+- `EntityRenderers` enregistre `Giant` avec `GiantMobRenderer(context, 6,0F)`
+  (`GiantZombieModel` = modèle zombie) : `Mob::render_data` applique
+  désormais l'échelle 6,0 au rendu (hauteur visuelle ≈ 11,7 blocs) sans
+  toucher aux dimensions physiques du registre (3,6 × 12) ni au facteur
+  d'échelle utilisé par la physique.
+
 ### Poisson-globe : gonflement, piqûre et modèles (`Pufferfish`, small/mid/big)
 - **État serveur** (`Pufferfish.java`) : `PufferfishState` (`puff_state` 0/1/2,
   `inflate_counter`, `deflate_timer`) ; `PufferfishPuffGoal` priorité 1 dans le

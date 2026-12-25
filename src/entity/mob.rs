@@ -21691,7 +21691,12 @@ impl Mob {
             } else {
                 self.limb_swing_amount.clamp(0.0, 1.0)
             },
-            scale: self.scale() * self.phantom_dimension_factor(),
+            // `GiantMobRenderer` (`EntityRenderers.java:135`, `scale = 6.0F`) :
+            // `GiantZombieModel` est le modèle zombie ×6 au rendu seulement
+            // (les dimensions physiques du registre valent déjà 3,6×12).
+            scale: self.scale()
+                * self.phantom_dimension_factor()
+                * if self.kind == MobKind::Giant { 6.0 } else { 1.0 },
         }
     }
 
@@ -29400,6 +29405,20 @@ mod brain_v3_tests {
         assert_eq!(st.pose, FrogPose::Standing);
         assert!((FROG_LONG_JUMP_COOLDOWN_MIN..=FROG_LONG_JUMP_COOLDOWN_MIN + FROG_LONG_JUMP_COOLDOWN_SPAN - 1).contains(&st.long_jump_cooldown));
     }
+    /// `GiantMobRenderer` : le géant est rendu avec `GiantZombieModel` à
+    /// l'échelle 6,0 (modèle zombie 1,95 bloc → ≈ 11,7 blocs) sans modifier
+    /// ses dimensions physiques (3,6×12 du registre).
+    #[test]
+    fn giant_rendu_echelle_six() {
+        let mut rng = 0x7004u32;
+        let giant = Mob::new(MobKind::Giant, Vector3::new(0.0, 300.0, 0.0), &mut rng);
+        let d = giant.render_data();
+        assert_eq!(d.model, crate::render::entity::ModelKind::Zombie);
+        assert!((d.scale - 6.0).abs() < 1e-5);
+        assert!((giant.width() - 3.6).abs() < 1e-5);
+        assert!((giant.height() - 12.0).abs() < 1e-5);
+    }
+
     /// `Pufferfish` : dimensions `EntityDimensions.scale(getScale(PUFF_STATE))`
     /// (0 → 0,5 ; 1 → 0,7 ; 2 → 1,0) sur la base 0,7×0,7 du registre.
     #[test]
