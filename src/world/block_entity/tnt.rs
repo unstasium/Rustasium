@@ -129,18 +129,17 @@
 //     de champ) ; `noPhysics` non modélisé ; [`PrimedTnt::is_pickable`] et
 //     [`PrimedTnt::eye_height`] (`getEyeHeight` = 0.15) sont exposés pour le
 //     raycast/rendu ;
-//   · `TntBlock.onProjectileHit` (projectile enflammé) : logique pure portée
-//     par [`on_projectile_hit`] ; le hook `Projectile.onHitBlock` de
-//     `entity/projectile.rs` (hors périmètre) ne l'appelle pas encore ;
-//   · `TntBlock.onPlace` (TNT posé sur une case déjà sous signal → amorçage
-//     immédiat) : logique pure portée par [`on_place`] (même contrôle
-//     `hasNeighborSignal` que `redstone::dispense::tnt_neighbor_update`), mais
-//     le point de pose `app/gameplay.rs::place_block` (hors périmètre) ne
-//     l'appelle pas encore ;
-//   · **sons en double potentiels** : `app/gameplay.rs` (briquet) et
-//     `block_entity/dispenser.rs` (distributeur) jouent déjà `entity.tnt.primed`
-//     — à retirer quand [`take_pending_fx`] est consommé (le son y est publié à
-//     la position de l'entité, comme `TntBlock.explode`).
+//   · `TntBlock.onProjectileHit` : [`on_projectile_hit`] est appelé par
+//     `app::mobs::update_projectiles` sur l'impact bloc (flèche/trident en feu,
+//     `mayInteract` : joueur → `GameMode`, mob → `mobGriefing`) avec le tireur
+//     comme propriétaire quand son espèce est connue (`Projectile::owner_kind`) ;
+//   · `TntBlock.onPlace` : [`on_place`] est appelé par
+//     `app::gameplay::place_block` juste après l'écriture de l'état (TNT posé
+//     sous signal → amorçage immédiat, état persisté air) ;
+//   · **effets `TntFx`** : `app::frame` consomme [`take_pending_fx`] (son
+//     `entity.tnt.primed` à la position du TNT, fumée `SMOKE`) ; les sons en
+//     double de `app::gameplay` (briquet) et `block_entity/dispenser.rs`
+//     (distributeur) ont été retirés.
 use cgmath::Vector3;
 
 use crate::entity::registry::MobKind;

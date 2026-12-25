@@ -672,6 +672,20 @@ pub struct ArrowHitEffects {
     pub saturation: i32,
 }
 
+/// Impact d'un projectile sur un bloc (`Projectile.onHitBlock`), rayonné à
+/// l'application après le tick : `TntBlock.onProjectileHit` et
+/// `CampfireBlock.onProjectileHit` testent `projectile.isOnFire()` et
+/// `projectile.mayInteract(level, blockPos)` (cf. `app::mobs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProjectileBlockHit {
+    /// `BlockHitResult.getBlockPos()`.
+    pub pos: (i32, i32, i32),
+    /// `BlockHitResult.getDirection().getNormal()`.
+    pub normal: (i32, i32, i32),
+    /// `Projectile.isOnFire()` au moment de l'impact.
+    pub on_fire: bool,
+}
+
 /// Un projectile (flèche, œuf, boule de neige).
 #[derive(Clone, Debug)]
 pub struct Projectile {
@@ -699,6 +713,11 @@ pub struct Projectile {
     /// neige de golem de neige) : permet d'exclure le tireur et de toucher
     /// les autres mobs (`Projectile.canHitEntity`).
     pub owner_index: Option<usize>,
+    /// Espèce du tireur quand `owner == ProjectileOwner::Mob` et qu'elle est
+    /// connue (`EntityType` du `Mob` tireur) — pour transmettre le
+    /// propriétaire lors d'un amorçage de TNT par projectile
+    /// (`TntBlock.onProjectileHit` → `PrimedTnt.owner ∈ LivingEntity`).
+    pub owner_kind: Option<MobKind>,
     /// Plantée (`AbstractArrow.inGround`).
     pub in_ground: bool,
     /// Ticks passés plantée (`inGroundTime`, l. 164).
@@ -779,6 +798,8 @@ pub struct Projectile {
     experience_bottle_hit: Option<Vector3<f32>>,
     /// Impact de potion produit, à consommer par l'app.
     potion_impact: Option<PotionImpact>,
+    /// Impact bloc du tick (`Projectile.onHitBlock`), à consommer par l'app.
+    block_hit: Option<ProjectileBlockHit>,
     /// `EvokerFangs.warmupDelayTicks` (décompte avant l'impact).
     pub warmup: i32,
     /// `EvokerFangs.sentSpikeEvent` (son + particules envoyés une fois).
@@ -832,6 +853,7 @@ impl Projectile {
             prev_pitch: 0.0,
             owner_pos: Vector3::new(0.0, 0.0, 0.0),
             owner_index: None,
+            owner_kind: None,
             in_ground: false,
             in_ground_time: 0,
             shake_time: 0,
@@ -866,6 +888,7 @@ impl Projectile {
             ender_pearl_hit: None,
             experience_bottle_hit: None,
             potion_impact: None,
+            block_hit: None,
             warmup: 0,
             fang_spike_sent: false,
             pending_sound: None,
@@ -1124,6 +1147,7 @@ impl Projectile {
     ) -> Self {
         let eye = shooter.eye_position();
         let mut p = Self::new(ProjectileKind::Trident, ProjectileOwner::Mob, rng);
+        p.owner_kind = Some(shooter.kind);
         p.position = Vector3::new(shooter.position.x, eye.y - 0.1, shooter.position.z);
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
@@ -1259,6 +1283,7 @@ impl Projectile {
     ) -> Self {
         let eye = shooter.eye_position();
         let mut p = Self::new(ProjectileKind::Arrow, ProjectileOwner::Mob, rng);
+        p.owner_kind = Some(shooter.kind);
         p.position = Vector3::new(shooter.position.x, eye.y - 0.1, shooter.position.z);
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
@@ -1294,6 +1319,7 @@ impl Projectile {
     ) -> Self {
         let eye = shooter.eye_position();
         let mut p = Self::new(ProjectileKind::Arrow, ProjectileOwner::Mob, rng);
+        p.owner_kind = Some(shooter.kind);
         p.position = Vector3::new(shooter.position.x, eye.y - 0.1, shooter.position.z);
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
@@ -1339,6 +1365,7 @@ impl Projectile {
     ) -> Self {
         let eye = shooter.eye_position();
         let mut p = Self::new(ProjectileKind::Snowball, ProjectileOwner::Mob, rng);
+        p.owner_kind = Some(shooter.kind);
         p.position = Vector3::new(shooter.position.x, eye.y - 0.1, shooter.position.z);
         p.owner_pos = shooter.position;
         p.pickup = Pickup::Disallowed;
@@ -1390,6 +1417,7 @@ impl Projectile {
         rng: &mut u32,
     ) -> Self {
         let mut p = Self::new(ProjectileKind::LlamaSpit, ProjectileOwner::Mob, rng);
+        p.owner_kind = Some(shooter.kind);
         let body_rot = (shooter.yaw - 90.0).to_radians();
         let half_extent = (shooter.width() + 1.0) * 0.5;
         p.position = Vector3::new(
@@ -1431,6 +1459,7 @@ impl Projectile {
         rng: &mut u32,
     ) -> Self {
         let mut p = Self::new(ProjectileKind::ShulkerBullet, ProjectileOwner::Mob, rng);
+        p.owner_kind = Some(shooter.kind);
         p.no_physics = true;
         p.pickup = Pickup::Disallowed;
         let bx = shooter.position.x.floor();
@@ -2031,7 +2060,15 @@ impl Projectile {
         }
         if !hit_entity {
             if let Some((hit_pos, block_pos, state, face)) = block_hit {
-                // `onHitBlock` (l. 391-406) : flèche plantée 0.05 devant la
+                // `Projectile.onHitBlock` (l. 391-406) : signale l'impact bloc
+                // à l'app (`TntBlock.onProjectileHit`/`CampfireBlock.onProjectileHit`)
+                // avant la logique propre à la flèche/lancé.
+                self.block_hit = Some(ProjectileBlockHit {
+                    pos: block_pos,
+                    normal: face.normal(),
+                    on_fire: self.is_on_fire(),
+                });
+                // `onHitBlock` : flèche plantée 0.05 devant la
                 // face ; les lancés (`ThrowableProjectile`) sont retirés au
                 // premier impact.
                 if self.kind.is_arrow() {
@@ -3178,6 +3215,12 @@ impl Projectile {
     }
 
     /// Impact de potion produit depuis le dernier tick (consommé une fois).
+    /// Impact bloc du tick (`Projectile.onHitBlock`) pour l'app
+    /// (`TntBlock.onProjectileHit`, `CampfireBlock.onProjectileHit`).
+    pub fn take_block_hit(&mut self) -> Option<ProjectileBlockHit> {
+        self.block_hit.take()
+    }
+
     pub fn take_potion_impact(&mut self) -> Option<PotionImpact> {
         self.potion_impact.take()
     }

@@ -1701,6 +1701,14 @@ impl App {
         let mut fireball_block_fires: Vec<((i32, i32, i32), (i32, i32, i32))> = Vec::new();
         // Sons différés des projectiles (crocs d'Evoker).
         let mut projectile_sounds: Vec<(&'static str, [f32; 3])> = Vec::new();
+        // Impacts bloc des projectiles (`Projectile.onHitBlock`) à traiter
+        // hors verrou en lecture : `TntBlock.onProjectileHit` et
+        // `CampfireBlock.onProjectileHit` (`(impact, tireur joueur, owner TNT)`).
+        let mut block_impacts: Vec<(
+            projectile::ProjectileBlockHit,
+            bool,
+            Option<crate::world::block_entity::tnt::TntOwner>,
+        )> = Vec::new();
 
         let world_arc = self.world.clone();
         if let Ok(world) = world_arc.lock() {
@@ -1808,6 +1816,15 @@ impl App {
                 };
                 if let Some(impact) = p.take_potion_impact() {
                     potion_impacts.push(impact);
+                }
+                if let Some(hit) = p.take_block_hit() {
+                    use crate::entity::mob::projectile::ProjectileOwner;
+                    use crate::world::block_entity::tnt::TntOwner;
+                    let owner = match p.owner {
+                        ProjectileOwner::Player => Some(TntOwner::Player),
+                        ProjectileOwner::Mob => p.owner_kind.map(TntOwner::Mob),
+                    };
+                    block_impacts.push((hit, p.owner == ProjectileOwner::Player, owner));
                 }
                 if let Some(impact) = p.take_player_arrow_effects() {
                     arrow_effect_impacts.push(impact);
@@ -1944,6 +1961,49 @@ impl App {
         }
         projectile::put_projectiles(list);
         self.mobs = mobs;
+        // `Projectile.onHitBlock` : `TntBlock.onProjectileHit` (amorce le TNT
+        // avec le tireur vivant comme propriétaire) et
+        // `CampfireBlock.onProjectileHit` (rallume un feu de camp éteint non
+        // waterloggé). `Projectile.mayInteract` : joueur → `GameMode` local ;
+        // mob → règle `mobGriefing` ; projectile sans propriétaire → vrai.
+        if !block_impacts.is_empty() {
+            let mob_griefing = self.game_rules.get("mobGriefing") != 0;
+            let player_may_interact = self.game_mode.can_interact();
+            let mut changed_positions: Vec<(i32, i32, i32)> = Vec::new();
+            if let Ok(mut world) = world_arc.lock() {
+                for (hit, owner_player, owner) in block_impacts {
+                    let may_interact = if owner_player {
+                        player_may_interact
+                    } else {
+                        mob_griefing
+                    };
+                    if !hit.on_fire || !may_interact {
+                        continue;
+                    }
+                    let pos = hit.pos;
+                    let tnt = crate::world::block_entity::tnt::on_projectile_hit(
+                        &mut world,
+                        pos,
+                        owner,
+                        hit.on_fire,
+                        may_interact,
+                    );
+                    let campfire =
+                        crate::world::block_entity::campfire::on_projectile_hit(
+                            &mut world,
+                            pos,
+                            hit.on_fire,
+                            may_interact,
+                        );
+                    if tnt || campfire {
+                        changed_positions.push(pos);
+                    }
+                }
+            }
+            for (x, _, z) in changed_positions {
+                self.request_remesh(x, z);
+            }
+        }
         // `LargeFireball.onHit` (`Level.explode(..., mobGriefing, MOB)`) et
         // `SmallFireball.onHitBlock` (`BaseFireBlock.getState` dans la case
         // devant le bloc touché, si `mobGriefing`). Les files d'explosion
@@ -6861,7 +6921,10 @@ fn douse_fire_at(world: &mut World, pos: (i32, i32, i32)) {
         world.set_block_world(pos.0, pos.1, pos.2, crate::world::chunk::BLOCK_AIR);
         return;
     }
-    let is_candle = name == "candle" || name.ends_with("_candle");
+    let is_candle = name == "candle"
+        || name.ends_with("_candle")
+        || name == "candle_cake"
+        || name.ends_with("_candle_cake");
     let is_campfire = name == "campfire" || name == "soul_campfire";
     if (is_candle || is_campfire)
         && crate::world::block::property(state, "lit") == Some("true")
@@ -11621,4 +11684,88 @@ mod tests {
             "potins transférés par TradeWithVillager"
         );
     }
+
+    /// `Projectile.onHitBlock` → `TntBlock.onProjectileHit` : une flèche en
+    /// feu amorce un TNT avec le joueur comme propriétaire et retire le bloc ;
+    /// une flèche en feu rallume aussi un feu de camp éteint non waterloggé.
+    #[test]
+    fn projectile_en_feu_amorce_tnt_et_rallume_feu_de_camp() {
+        assert!(crate::minecraft_data::init());
+        use crate::world::block_entity::tnt::{self, TntOwner};
+        let mut app = flat_app();
+        app.audio = None;
+        tnt::clear_primed();
+        tnt::clear_pending_fx();
+        projectile::clear_projectiles();
+        let p = app.player.as_ref().unwrap().position;
+        let y = p.y as i32;
+        let tnt_id = crate::minecraft_data::id_by_name("tnt").unwrap();
+        let campfire_id = crate::minecraft_data::id_by_name("campfire").unwrap();
+        let unlit = crate::world::block::state_with_over(
+            crate::world::block_entity::campfire::state_for_placement(
+                campfire_id,
+                "north",
+                false,
+                false,
+            ),
+            &[("lit", "false")],
+        )
+        .unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(12, y, 8, tnt_id);
+            w.set_state_world(13, y, 8, unlit);
+        }
+        let mut rng = 81u32;
+        let mut arrow = projectile::Projectile::arrow_from_player(
+            Point3::new(12.5, y as f32 + 2.2, 8.5),
+            Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow.position = Vector3::new(12.5, y as f32 + 2.2, 8.5);
+        arrow.prev_position = arrow.position;
+        arrow.velocity = Vector3::new(0.0, -0.5, 0.0);
+        arrow.fire_ticks = 2000;
+        projectile::spawn_projectile(arrow);
+        let mut arrow2 = projectile::Projectile::arrow_from_player(
+            Point3::new(13.5, y as f32 + 2.2, 8.5),
+            Vector3::new(0.0, -1.0, 0.0),
+            1.0,
+            false,
+            Vector3::new(0.0, 0.0, 0.0),
+            true,
+            &mut rng,
+        );
+        arrow2.position = Vector3::new(13.5, y as f32 + 2.2, 8.5);
+        arrow2.prev_position = arrow2.position;
+        arrow2.velocity = Vector3::new(0.0, -0.5, 0.0);
+        arrow2.fire_ticks = 2000;
+        projectile::spawn_projectile(arrow2);
+        for _ in 0..12 {
+            app.update_projectiles();
+        }
+        tnt::with_primed(|list| {
+            assert_eq!(list.len(), 1, "un TNT amorcé");
+            assert_eq!(list[0].owner, Some(TntOwner::Player));
+            assert_eq!(list[0].fuse, tnt::TNT_FUSE);
+        });
+        {
+            let w = app.world.lock().unwrap();
+            assert_eq!(w.get_block_world(12, y, 8), crate::world::chunk::BLOCK_AIR);
+            assert_eq!(
+                crate::world::block::property(w.get_state_world(13, y, 8), "lit"),
+                Some("true"),
+                "feu de camp rallumé"
+            );
+        }
+        tnt::clear_primed();
+        tnt::clear_pending_fx();
+        crate::world::block_entity::forget((13, y, 8));
+        projectile::clear_projectiles();
+    }
+
 }

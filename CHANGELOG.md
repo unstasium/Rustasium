@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Projectiles enflammés & TNT : amorçage par projectile/pose et effets fidèles
+- **`Projectile.onHitBlock`** : impact bloc exposé (`ProjectileBlockHit` +
+  `take_block_hit`, `owner_kind` du mob tireur) et consommé par
+  `app::mobs::update_projectiles` ; `mayInteract` reproduit `Projectile`
+  (joueur → `GameMode`, mob → règle `mobGriefing`).
+- **TNT** : `TntBlock.onProjectileHit` câblé (flèche/trident en feu → amorce
+  fuse 80, propriétaire = tireur vivant, bloc retiré) et `TntBlock.onPlace`
+  câblé dans `place_block` (TNT posé sous signal → amorce immédiat, état
+  persisté air). Les effets `TntFx` (`entity.tnt.primed` à la position du TNT,
+  fumée `SMOKE` par tick) sont drainés par `app::frame` ; les doublons de son
+  du briquet et du distributeur sont retirés.
+- **Feu de camp** : `CampfireBlock.onProjectileHit` (projectile en feu rallume
+  un feu éteint non waterloggé, miroir block entity `light()`) et `updateShape`
+  (`signal_fire` recalculé quand le foin sous le feu change, branché dans
+  `block_neighbor_update`) portés ; `ThrownPotion.dowseFire` reconnaît aussi
+  les `candle_cake`.
+
 ### Élevage — gènes de panda, chèvre hurlante et lapin par biome
 - **Panda** : `PandaGene` complet (7 gènes Vanilla `NORMAL`..`AGGRESSIVE`,
   `id`/`name`/`by_id`/`by_name`, `get_random` pondéré `nextInt(16)`,

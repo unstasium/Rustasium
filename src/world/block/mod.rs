@@ -244,6 +244,8 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         crops::neighbor_update(world, pos)
     } else if crate::world::block_entity::bell::is_bell_block(block) {
         crate::world::block_entity::bell::neighbor_update(world, pos)
+    } else if crate::world::block_entity::campfire::is_campfire_block(block) {
+        crate::world::block_entity::campfire::neighbor_update(world, pos)
     } else if crate::world::block_entity::brushable::is_brushable_block(block) {
         // `BrushableBlock.updateShape` : `scheduleTick(pos, this, 2)` ; la
         // chute est ensuite exécutée par la file des blocs tombants

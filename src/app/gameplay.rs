@@ -12224,7 +12224,16 @@ impl App {
                 .command_blocks
                 .register((place_x, place_y, place_z), data);
         }
+        let old_placed_block = world.get_block_world(place_x, place_y, place_z);
         world.set_state_world(place_x, place_y, place_z, placement.state);
+        // `TntBlock.onPlace` : un TNT posé sur une case déjà sous signal
+        // s'amorce immédiatement (fuse 80, sans propriétaire) et est retiré
+        // (`removeBlock(pos, false)`). L'état persisté devient alors l'air.
+        let tnt_placed_primed = crate::world::block_entity::tnt::on_place(
+            world,
+            (place_x, place_y, place_z),
+            old_placed_block,
+        );
         // `NoteBlock.getStateForPlacement` → `setInstrument` : l'instrument
         // dépend du bloc au-dessus/en dessous dès la pose.
         if crate::minecraft_data::block_name(crate::world::block::block_of_state(
@@ -12247,9 +12256,16 @@ impl App {
                 Some(placement.state),
             ),
         );
-        // Persiste l'**état** posé (orientation comprise), pas l'ID de bloc.
-        self.modified_blocks
-            .insert((place_x, place_y, place_z), placement.state);
+        // Persiste l'**état** posé (orientation comprise), pas l'ID de bloc ;
+        // un TNT amorcé à la pose (`onPlace`) a déjà été retiré → air.
+        self.modified_blocks.insert(
+            (place_x, place_y, place_z),
+            if tnt_placed_primed {
+                crate::world::chunk::BLOCK_AIR
+            } else {
+                placement.state
+            },
+        );
         // Block entities : enregistre un état par défaut pour que le bloc soit
         // **tické** (fourneau qui cuit, hopper qui transfère) sans devoir être
         // ouvert d'abord.
@@ -13084,15 +13100,8 @@ impl App {
                 );
                 world.set_block_world(bx, by, bz, crate::world::chunk::BLOCK_AIR);
                 self.request_remesh(bx, bz);
-                if let Some(a) = &mut self.audio {
-                    a.play_named(
-                        "entity.tnt.primed",
-                        crate::audio::SoundCategory::Blocks,
-                        [bx as f32 + 0.5, by as f32 + 0.5, bz as f32 + 0.5],
-                        1.0,
-                        1.0,
-                    );
-                }
+                // Le son `entity.tnt.primed` est publié par `TntBlock.explode`
+                // (`tnt::TntFx::Primed`, drainé par `app::frame`).
                 crate::world::game_event::emit(
                     world,
                     crate::world::game_event::GameEvent::PrimeFuse,

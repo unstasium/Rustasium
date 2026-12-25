@@ -1867,6 +1867,36 @@ impl App {
                         );
                     }
                 }
+                // `TntBlock.explode` (`entity.tnt.primed`, BLOCKS) et
+                // `PrimedTnt.tick` (fumée `SMOKE` à `(x, y + 0.5, z)`).
+                for fx in crate::world::block_entity::tnt::take_pending_fx() {
+                    match fx {
+                        crate::world::block_entity::tnt::TntFx::Primed { pos } => {
+                            if let Some(a) = &mut self.audio {
+                                a.play_named(
+                                    "entity.tnt.primed",
+                                    crate::audio::SoundCategory::Blocks,
+                                    [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+                                    1.0,
+                                    1.0,
+                                );
+                            }
+                        }
+                        crate::world::block_entity::tnt::TntFx::Smoke { pos } => {
+                            if let Some(renderer) = &mut self.renderer {
+                                renderer.particles_mut().spawn_with_velocity(
+                                    crate::render::particles::ParticleKind::Smoke,
+                                    cgmath::Vector3::new(
+                                        pos[0] as f32,
+                                        pos[1] as f32,
+                                        pos[2] as f32,
+                                    ),
+                                    cgmath::Vector3::new(0.0, 0.0, 0.0),
+                                );
+                            }
+                        }
+                    }
+                }
                 // Blocs de commande et fonctions de data packs : le tick a
                 // collecté les commandes, on les exécute hors du verrou (une
                 // seule fois par pas de simulation).

@@ -58,15 +58,20 @@
 //     `render/particles_ambient.rs` ; `animateTick` (crépitement 1/10,
 //     particule de lave 1/5) y est aussi porté.
 //
+// `updateShape` (l.111-117) : `SIGNAL_FIRE` est recalculé quand le bloc en
+// dessous devient du foin ([`neighbor_update`], branché par
+// `world::block::block_neighbor_update`) ; `scheduleTick` de l'eau reste géré
+// par le moteur de fluides. `onProjectileHit` (l.180-186) : un projectile en
+// feu rallume un feu de camp éteint non waterloggé ([`on_projectile_hit`],
+// appelé par `app::mobs::update_projectiles` sur l'impact bloc).
+//
 // Non portés (documentés) : statistique `Stats.INTERACT_WITH_CAMPFIRE`
-// (l.73) ; `updateShape` (l.111-117 : `SIGNAL_FIRE` recalculé quand le bloc
-// en dessous devient du foin, `scheduleTick` de l'eau géré par le moteur de
-// fluides) ; `onProjectileHit` (l.180-186 : la flèche en feu rallume un feu
-// éteint non waterloggé) ; `ThrownPotion.dowseFire` (potion d'eau) ; le
-// game event de `placeFood`. Les sons `block.campfire.dowse` et
-// `block.campfire.light` **n'existent pas** en 1.20.1 (seul
-// `block.campfire.crackle` est enregistré, `SoundEvents.java:220`) : les sons
-// Vanilla réels sont `block.fire.extinguish` (pelle, `levelEvent(1009, 0)`),
+// (l.73) ; le game event de `placeFood` ; `ThrownPotion.dowseFire` est porté
+// par `app::mobs::douse_fire_at` (feu, bougies, feux de camp). Les sons
+// `block.campfire.dowse` et `block.campfire.light` **n'existent pas** en
+// 1.20.1 (seul `block.campfire.crackle` est enregistré,
+// `SoundEvents.java:220`) : les sons Vanilla réels sont
+// `block.fire.extinguish` (pelle, `levelEvent(1009, 0)`),
 // `entity.generic.extinguish_fire` (eau) et les sons d'allumage des items
 // (`item.flintandsteel.use` / `item.firecharge.use`).
 
@@ -287,6 +292,68 @@ pub fn can_light(state: u16) -> bool {
         return false;
     }
     property(state, "waterlogged") == Some("false") && property(state, "lit") == Some("false")
+}
+
+/// `CampfireBlock.updateShape` (l.111-117) pour un changement du bloc du
+/// dessous : `signal_fire = isSmokeSource(below)` (`hay_block`). Appliqué par
+/// `world::block::block_neighbor_update` ; renvoie les chunks à re-mailler.
+pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if !is_campfire_block(block_of_state(state)) {
+        return Vec::new();
+    }
+    let below = world.get_block_world(pos.0, pos.1 - 1, pos.2);
+    let hay = crate::minecraft_data::block_name(below) == "hay_block";
+    let wanted = if hay { "true" } else { "false" };
+    if property(state, "signal_fire") == Some(wanted) {
+        return Vec::new();
+    }
+    let Some(next) = state_with_over(state, &[("signal_fire", wanted)]) else {
+        return Vec::new();
+    };
+    let mut dirty = Vec::new();
+    edit_world(world, pos, next, &mut dirty);
+    dirty
+}
+
+/// `CampfireBlock.onProjectileHit` (l.180-186) : un projectile **en feu** qui
+/// peut interagir rallume le feu de camp **éteint** et **non waterloggé**
+/// (`setBlock(..., 11)` → `lit=true` + `dowse` inverse côté block entity,
+/// [`CampfireState::light`]). Retourne `true` si le feu a été rallumé.
+pub fn on_projectile_hit(
+    world: &mut World,
+    pos: Pos,
+    is_on_fire: bool,
+    may_interact: bool,
+) -> bool {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if !is_on_fire || !may_interact {
+        return false;
+    }
+    if !is_campfire_block(block_of_state(state))
+        || property(state, "lit") == Some("true")
+        || property(state, "waterlogged") == Some("true")
+    {
+        return false;
+    }
+    let Some(next) = state_with_over(state, &[("lit", "true")]) else {
+        return false;
+    };
+    world.set_state_world(pos.0, pos.1, pos.2, next);
+    let mut campfire = match crate::world::block_entity::take(pos) {
+        Some(crate::world::block_entity::BlockEntity::Campfire(c)) => c,
+        Some(other) => {
+            crate::world::block_entity::store(pos, other);
+            CampfireState::new(false)
+        }
+        None => CampfireState::new(false),
+    };
+    campfire.light();
+    crate::world::block_entity::store(
+        pos,
+        crate::world::block_entity::BlockEntity::Campfire(campfire),
+    );
+    true
 }
 
 /// `CampfireBlock.getStateForPlacement` (l.104-109) : `facing` = direction du
@@ -1037,5 +1104,70 @@ mod tests {
             cooking_smoke_column(default_state(crate::minecraft_data::id_by_name("stone").unwrap()), 0),
             None
         );
+    }
+
+    /// `CampfireBlock.updateShape` : `signal_fire` suit la présence de foin
+    /// sous le feu de camp quand le voisin du dessous change.
+    #[test]
+    fn signal_fire_suit_le_foin_dessous() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        let mut world = empty_world(27);
+        let pos = (8, 300, 8);
+        let campfire = campfire_block_id().unwrap();
+        let hay = crate::minecraft_data::id_by_name("hay_block").unwrap();
+        let state = state_for_placement(campfire, "north", false, false);
+        world.set_state_world(pos.0, pos.1, pos.2, state);
+        // L'édition du voisin du dessous passe par `queue_neighbor_update`
+        // (traitement immédiat hors tick) → `block_neighbor_update` → `updateShape`.
+        world.set_block_world(pos.0, pos.1 - 1, pos.2, hay);
+        assert_eq!(
+            property(world.get_state_world(pos.0, pos.1, pos.2), "signal_fire"),
+            Some("true")
+        );
+        world.set_block_world(pos.0, pos.1 - 1, pos.2, crate::world::chunk::BLOCK_STONE);
+        assert_eq!(
+            property(world.get_state_world(pos.0, pos.1, pos.2), "signal_fire"),
+            Some("false")
+        );
+    }
+
+    /// `CampfireBlock.onProjectileHit` : un projectile en feu rallume un feu
+    /// éteint non waterloggé ; un projectile non en feu, un feu déjà allumé,
+    /// un feu waterloggé ou `mayInteract=false` ne changent rien.
+    #[test]
+    fn projectile_en_feu_rallume_un_feu_eteint() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        let mut world = empty_world(28);
+        let pos = (8, 300, 8);
+        let campfire = campfire_block_id().unwrap();
+        let dry_unlit = state_with_over(
+            state_for_placement(campfire, "north", false, false),
+            &[("lit", "false")],
+        )
+        .unwrap();
+        world.set_state_world(pos.0, pos.1, pos.2, dry_unlit);
+        crate::world::block_entity::store(
+            pos,
+            crate::world::block_entity::BlockEntity::Campfire(CampfireState::new(false)),
+        );
+        assert!(!on_projectile_hit(&mut world, pos, false, true));
+        assert!(!on_projectile_hit(&mut world, pos, true, false));
+        assert!(on_projectile_hit(&mut world, pos, true, true));
+        assert_eq!(property(world.get_state_world(pos.0, pos.1, pos.2), "lit"), Some("true"));
+        match crate::world::block_entity::get(pos) {
+            Some(crate::world::block_entity::BlockEntity::Campfire(c)) => {
+                assert!(c.is_lit())
+            }
+            other => panic!("feu de camp attendu, obtenu {other:?}"),
+        }
+        // Feu déjà allumé : pas de nouvelle action.
+        assert!(!on_projectile_hit(&mut world, pos, true, true));
+        // Waterloggé : refusé même éteint.
+        let wet = state_with_over(dry_unlit, &[("waterlogged", "true")]).unwrap();
+        world.set_state_world(pos.0, pos.1, pos.2, wet);
+        assert!(!on_projectile_hit(&mut world, pos, true, true));
+        crate::world::block_entity::forget(pos);
     }
 }

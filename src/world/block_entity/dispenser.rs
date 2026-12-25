@@ -1541,7 +1541,8 @@ fn dispenser_dispense(
                 ],
                 crate::world::game_event::GameEventContext::new(false, None),
             );
-            queue_sound(world, pos, "entity.tnt.primed", 1.0, 1.0);
+            // `entity.tnt.primed` est publié par `TntBlock.explode`
+            // (`tnt::TntFx::Primed`, position du TNT amorcé, drainé par l'app).
             queue_sound(world, pos, "block.dispenser.dispense", 1.0, 1.0);
             consume_one(stack)
         }
