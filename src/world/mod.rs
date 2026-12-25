@@ -24,6 +24,7 @@ pub mod java_state;
 pub mod java_stats;
 pub mod java_ticks;
 pub mod lightning_strike;
+pub mod lod;
 pub mod map;
 pub mod mesher;
 pub mod poi;

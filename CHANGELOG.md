@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+### Moteur : couche LOD de rendu lointain (sélection, maillage grossier, cache LRU)
+- **Sélection de résolution** (`world/lod.rs`, `world/mod.rs`) :
+  `LodSettings` (activée par défaut, rayons `near=16`, `mid=48`, `far=96`,
+  `max=192` chunks, normalisation des rayons incohérents) choisit `None`
+  (pleine résolution 1:1) dans le rayon proche ou au-delà du maximum, puis
+  `Some(2)`, `Some(4)` et `Some(8)` blocs par cellule dans les bandes
+  suivantes (`stride_at`, `stride_for_key`).
+- **Maillage grossier déterministe** (`build_column_lod`, `LodMesh`,
+  `LodVertex` 16 octets) : échantillonnage du centre de chaque cellule
+  (`normalize_stride` 1/2/4/8/16), sol opaque le plus haut ou surface d'eau /
+  de lave (`y + 0,875`), couleur de carte Vanilla
+  (`map_color_of_state`/`calculate_rgb_color`), faces supérieures fusionnées
+  en rectangles gloutons, flancs de falaises fusionnés le long des arêtes et
+  jupe de bord (`LOD_SKIRT_DEPTH = 16`) contre les fissures entre colonnes.
+  `World::build_lod_column` extrait une colonne déjà chargée sans génération
+  ni verrou global (réutilisable par les workers de streaming).
+- **Cache borné** (`LodStore`) : budget par défaut 64 Mio, éviction LRU,
+  invalidation par révision de colonne, élagage hors rayon
+  (`prune_outside`), compteurs `hits`/`misses`/`evictions`.
+- **Tests** : `selection_de_resolution_par_bandes_de_distance`,
+  `maillage_plat_grosseur_et_bornes`, `resolution_grossiere_reduit_le_nombre_de_quads`,
+  `falaise_et_flancs_fusionnes`, `eau_au_dessus_du_sol_et_couleur_de_carte`,
+  `cache_lod_lru_budget_et_invalidation`,
+  `world_build_lod_column_sur_chunk_charge` ; benchmark ignoré
+  `lod_benchmark`.
+- **Écarts restants** : buffers GPU/pipeline wgpu et culling des colonnes LOD
+  pas encore branchés dans `render/` ; génération de chunks au-delà de la
+  zone streamée non branchée à la LOD ; couleur de carte sans teinte biome ;
+  coque de surface uniquement (pas de grottes/surplombs) et éclairage
+  directionnel fixe.
+
 ### Commandes : `/datapack` et sélection `DataPacks.Enabled` des packs du monde
 - **Commande `/datapack`** (`command/commands.rs`, `command/dispatcher.rs`,
   `command/types.rs`) : `list [available|enabled]`, `enable <name>

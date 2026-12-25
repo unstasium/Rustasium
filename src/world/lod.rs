@@ -1,0 +1,1060 @@
+// world/lod.rs — Couche LOD (niveau de détail) pour le rendu lointain.
+//
+// Objectif : permettre au moteur de dessiner un terrain **au-delà** de la
+// distance de rendu pleine résolution (style Distant Horizons / Bobbie) sans
+// générer ni mailler 98 304 voxels par colonne. Chaque colonne 16×16 est
+// échantillonnée sur une grille grossière (`stride` = 1, 2, 4, 8 ou 16 blocs),
+// puis convertie en un mesh de relief :
+//
+//   - une **face supérieure** par cellule (sol opaque le plus haut, ou
+//     surface d'eau/lave si un fluide surmonte le sol), fusionnée en rectangles
+//     gloutons quand hauteur *et* couleur sont identiques ;
+//   - des **flancs verticaux** sur les ruptures de hauteur entre cellules
+//     (falaises), fusionnés le long des arêtes ;
+//   - une **jupe** (`LOD_SKIRT_DEPTH`) sur le pourtour de la colonne pour
+//     masquer les fissures entre deux colonnes LOD voisines de hauteurs
+//     différentes.
+//
+// La couleur d'une cellule réutilise exactement la couleur de carte Vanilla
+// (`world::map::map_color_of_state` + `MapColor.Brightness`), avec un ombrage
+// par orientation (dessus 1,0 ; flancs N/S 0,8 ; flancs E/O 0,65). Le maillage
+// est **pur et déterministe** (aucun accès GPU), donc exécutable dans les
+// workers de streaming en arrière-plan : seule la lecture du `Chunk` est
+// nécessaire, le cache `LodStore` borne la mémoire côté thread principal.
+//
+// Parité 1:1 : la résolution pleine (`LodSettings::stride_at` renvoie `None`)
+// reste le maillage habituel par section 16³ (`render`/`AsyncMesher`) ; la LOD
+// ne prend le relais qu'au-delà de `near_radius`, puis passe à 2×, 4× et 8×.
+//
+// Écarts documentés (aucune invention) :
+//   - les buffers GPU, le pipeline wgpu et le culling des colonnes LOD ne sont
+//     pas branchés dans `render/` : ce module fournit les données, le cache
+//     borné et la sélection de résolution prêts à consommer ;
+//   - le maillage échantillonne le **centre** de chaque cellule (pas de
+//     moyenne sur l'empreinte) et ignore les blocs non opaques (plantes,
+//     vitres, neige…) sauf l'eau et la lève prises comme surfaces de fluide ;
+//   - la teinte biome (herbe/feuilles) n'est pas appliquée : la couleur de
+//     carte du bloc reste la référence ;
+//   - le relief du dessous (grottes, surplombs) n'est pas représenté : la LOD
+//     est une coque de surface vue de loin ;
+//   - l'éclairage n'est pas échantillonné (ombrage directionnel fixe), et il
+//     n'y a pas encore de génération de chunks au-delà de la zone streamée.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::world::block::{block_of_state, default_state};
+use crate::world::chunk::{
+    Chunk, BLOCK_LAVA, BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
+};
+use crate::world::map::{calculate_rgb_color, map_color_of_state, Brightness};
+use crate::world::world::{ChunkKey, World};
+
+/// Profondeur de la jupe de bord d'une colonne LOD, en blocs.
+pub const LOD_SKIRT_DEPTH: f32 = 16.0;
+
+/// Stride maximal (une cellule = la colonne entière 16×16).
+pub const LOD_MAX_STRIDE: u8 = 16;
+
+/// Budget mémoire par défaut du cache LOD (64 Mio).
+pub const DEFAULT_LOD_MEMORY_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Seuil de comparaison de hauteurs (évite les flancs de bruit flottant).
+const HEIGHT_EPS: f32 = 0.001;
+
+/// Niveaux de résolution LOD : `stride` blocs par cellule (diviseur de 16).
+///
+/// Une valeur `None` de [`LodSettings::stride_at`] signifie « pas de LOD » :
+/// la colonne est rendue par le maillage pleine résolution habituel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LodSettings {
+    /// Active la sélection LOD (faux = toujours pleine résolution).
+    pub enabled: bool,
+    /// Rayon (en chunks, distance de Chebyshev) rendu en pleine résolution.
+    pub near_radius: i32,
+    /// Fin de la bande stride 2×.
+    pub mid_radius: i32,
+    /// Fin de la bande stride 4×.
+    pub far_radius: i32,
+    /// Fin de la bande stride 8× (au-delà : plus de LOD).
+    pub max_radius: i32,
+    /// Budget mémoire du cache (`LodStore`).
+    pub memory_budget_bytes: usize,
+}
+
+impl Default for LodSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            near_radius: 16,
+            mid_radius: 48,
+            far_radius: 96,
+            max_radius: 192,
+            memory_budget_bytes: DEFAULT_LOD_MEMORY_BUDGET,
+        }
+    }
+}
+
+impl LodSettings {
+    /// Normalise les rayons pour garantir `0 ≤ near ≤ mid ≤ far ≤ max`.
+    pub fn sanitized(mut self) -> Self {
+        self.near_radius = self.near_radius.max(0);
+        self.mid_radius = self.mid_radius.max(self.near_radius);
+        self.far_radius = self.far_radius.max(self.mid_radius);
+        self.max_radius = self.max_radius.max(self.far_radius);
+        self
+    }
+
+    /// Stride LOD pour une colonne à `(dx, dz)` chunks du centre.
+    ///
+    /// `None` = pleine résolution (dans `near_radius`, ou hors `max_radius`,
+    /// ou LOD désactivée). Sinon `Some(2 | 4 | 8)`.
+    pub fn stride_at(&self, dx: i32, dz: i32) -> Option<u8> {
+        if !self.enabled {
+            return None;
+        }
+        let s = self.sanitized();
+        let d = dx.abs().max(dz.abs());
+        if d <= s.near_radius || d > s.max_radius {
+            None
+        } else if d <= s.mid_radius {
+            Some(2)
+        } else if d <= s.far_radius {
+            Some(4)
+        } else {
+            Some(8)
+        }
+    }
+
+    /// Stride pour une clé de colonne relative à `center`.
+    pub fn stride_for_key(&self, center: ChunkKey, key: ChunkKey) -> Option<u8> {
+        self.stride_at(key.0 - center.0, key.1 - center.1)
+    }
+}
+
+/// Normalise un stride arbitraire en puissance de deux dans `1..=16`.
+#[inline]
+pub fn normalize_stride(stride: u8) -> u8 {
+    stride.clamp(1, LOD_MAX_STRIDE).next_power_of_two().min(LOD_MAX_STRIDE)
+}
+
+/// Sommet LOD compact (16 octets) : position locale à la colonne
+/// (`x`, `z` dans `0..=16`, `y` en coordonnée monde) et couleur RGBA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct LodVertex {
+    pub position: [f32; 3],
+    pub color: [u8; 4],
+}
+
+/// Nombre d'octets d'un sommet LOD (layout GPU compact).
+pub const LOD_VERTEX_BYTES: usize = std::mem::size_of::<LodVertex>();
+const _: () = assert!(LOD_VERTEX_BYTES == 16);
+
+/// Mesh LOD d'une colonne 16×16.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LodMesh {
+    /// Sommets (coordonnées locales à la colonne, `y` monde).
+    pub vertices: Vec<LodVertex>,
+    /// Indices de triangles (listes de 3, deux triangles par quad).
+    pub indices: Vec<u32>,
+    /// Résolution utilisée (1, 2, 4, 8 ou 16 blocs par cellule).
+    pub stride: u8,
+    /// Révision de la colonne source au moment de l'extraction.
+    pub revision: u64,
+    /// Borne verticale basse des sommets (coordonnée monde).
+    pub min_y: f32,
+    /// Borne verticale haute des sommets (coordonnée monde).
+    pub max_y: f32,
+}
+
+impl LodMesh {
+    /// Nombre de quads (deux triangles chacun).
+    pub fn quad_count(&self) -> usize {
+        self.indices.len() / 6
+    }
+
+    /// Nombre de triangles.
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Vrai si le mesh ne contient aucune géométrie.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty() || self.vertices.is_empty()
+    }
+
+    /// Empreinte mémoire CPU du mesh (sommets + indices + en-tête).
+    pub fn byte_size(&self) -> usize {
+        std::mem::size_of::<LodMesh>()
+            + self.vertices.len() * LOD_VERTEX_BYTES
+            + self.indices.len() * std::mem::size_of::<u32>()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LodCell {
+    /// Altitude de la surface visible (dessus du bloc de sol, ou surface du
+    /// fluide à `y + 0.875`).
+    top_y: f32,
+    /// Couleur RVB de la surface (couleur de carte du bloc, sans ombrage).
+    rgb: [u8; 3],
+}
+
+/// Découpe un moteur de maillage en quads orientés.
+struct MeshBuilder {
+    vertices: Vec<LodVertex>,
+    indices: Vec<u32>,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl MeshBuilder {
+    fn new(capacity_hint: usize) -> Self {
+        Self {
+            vertices: Vec::with_capacity(capacity_hint),
+            indices: Vec::with_capacity(capacity_hint * 2),
+            min_y: f32::INFINITY,
+            max_y: f32::NEG_INFINITY,
+        }
+    }
+
+    fn quad(&mut self, quad: [LodVertex; 4]) {
+        let base = self.vertices.len() as u32;
+        for v in &quad {
+            self.min_y = self.min_y.min(v.position[1]);
+            self.max_y = self.max_y.max(v.position[1]);
+        }
+        self.vertices.extend_from_slice(&quad);
+        self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn finish(self, stride: u8, revision: u64) -> LodMesh {
+        let (min_y, max_y) = if self.vertices.is_empty() {
+            (0.0, 0.0)
+        } else {
+            (self.min_y, self.max_y)
+        };
+        LodMesh {
+            vertices: self.vertices,
+            indices: self.indices,
+            stride,
+            revision,
+            min_y,
+            max_y,
+        }
+    }
+}
+
+#[inline]
+fn shade(rgb: [u8; 3], factor: f32) -> [u8; 3] {
+    [
+        (rgb[0] as f32 * factor).round().clamp(0.0, 255.0) as u8,
+        (rgb[1] as f32 * factor).round().clamp(0.0, 255.0) as u8,
+        (rgb[2] as f32 * factor).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Couleur RVB `MapColor` d'un état (repli gris neutre si non coloré).
+fn state_rgb(state: u16) -> [u8; 3] {
+    let argb = calculate_rgb_color(map_color_of_state(state), Brightness::Normal);
+    if argb & 0x00FF_FFFF == 0 {
+        return [128, 128, 128];
+    }
+    [
+        (argb & 0xFF) as u8,
+        ((argb >> 8) & 0xFF) as u8,
+        ((argb >> 16) & 0xFF) as u8,
+    ]
+}
+
+/// Échantillonne une cellule de `stride × stride` au centre de son empreinte.
+fn sample_cell(chunk: &Chunk, min_y: i32, lx: usize, lz: usize) -> Option<LodCell> {
+    let mut ground: Option<(usize, u16)> = None;
+    let mut fluid: Option<(usize, u16)> = None;
+    for yi in (0..CHUNK_SIZE_Y).rev() {
+        let state = chunk.get_state(lx, yi, lz);
+        let id = block_of_state(state);
+        if id == 0 {
+            continue;
+        }
+        if id == BLOCK_WATER || id == BLOCK_LAVA {
+            if fluid.is_none() {
+                fluid = Some((yi, state));
+            }
+            continue;
+        }
+        // Sol : premier bloc opaque (les plantes, vitres, clôtures… sont
+        // ignorés comme dans une coque de terrain lointaine).
+        if crate::registry::is_opaque(id) {
+            ground = Some((yi, state));
+            break;
+        }
+    }
+    let (ground_y, ground_state) = ground?;
+    if let Some((fluid_y, fluid_state)) = fluid {
+        if fluid_y > ground_y {
+            let y = (min_y + fluid_y as i32) as f32 + 0.875;
+            return Some(LodCell {
+                top_y: y,
+                rgb: state_rgb(fluid_state),
+            });
+        }
+    }
+    Some(LodCell {
+        top_y: (min_y + ground_y as i32 + 1) as f32,
+        rgb: state_rgb(ground_state),
+    })
+}
+
+#[inline]
+fn cell_key(cell: &LodCell) -> u64 {
+    (cell.top_y.to_bits() as u64) << 32
+        | (cell.rgb[0] as u64) << 16
+        | (cell.rgb[1] as u64) << 8
+        | cell.rgb[2] as u64
+}
+
+/// Construit le mesh LOD d'une colonne 16×16.
+///
+/// `min_y` est la coordonnée monde de l'index local `y = 0` du chunk
+/// (`Dimension::min_y` : −64 à l'Overworld, 0 au Nether/End). `stride` est
+/// normalisé (voir [`normalize_stride`]) ; `revision` est recopié dans le mesh
+/// pour la validation du cache.
+pub fn build_column_lod(
+    chunk: &Chunk,
+    min_y: i32,
+    stride: u8,
+    revision: u64,
+) -> LodMesh {
+    let stride = normalize_stride(stride);
+    let s = stride as usize;
+    let n = CHUNK_SIZE_X / s; // = 16 / stride (1, 2, 4, 8 ou 16)
+
+    // 1) Grille grossière : top surface par cellule.
+    let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
+    let center_off = if s == 1 { 0 } else { s / 2 };
+    for gz in 0..n {
+        for gx in 0..n {
+            let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
+            let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
+            grid[gx + gz * n] = sample_cell(chunk, min_y, lx, lz);
+        }
+    }
+    let at = |gx: usize, gz: usize| -> Option<LodCell> { grid[gx + gz * n] };
+
+    let mut builder = MeshBuilder::new(n * n * 16);
+
+    // 2) Faces supérieures : fusion gloutonne en rectangles (même hauteur et
+    //    même couleur RVB).
+    let mut used = vec![false; n * n];
+    for gz in 0..n {
+        for gx in 0..n {
+            if used[gx + gz * n] {
+                continue;
+            }
+            let Some(cell) = at(gx, gz) else { continue };
+            let key = cell_key(&cell);
+            // Largeur maximale le long de x.
+            let mut w = 1;
+            while gx + w < n
+                && !used[gx + w + gz * n]
+                && at(gx + w, gz).is_some_and(|c| cell_key(&c) == key)
+            {
+                w += 1;
+            }
+            // Hauteur maximale le long de z pour toute la largeur.
+            let mut h = 1;
+            'rows: while gz + h < n {
+                for ix in gx..gx + w {
+                    if used[ix + (gz + h) * n]
+                        || at(ix, gz + h).is_none_or(|c| cell_key(&c) != key)
+                    {
+                        break 'rows;
+                    }
+                }
+                h += 1;
+            }
+            for iz in gz..gz + h {
+                for ix in gx..gx + w {
+                    used[ix + iz * n] = true;
+                }
+            }
+            let x0 = (gx * s) as f32;
+            let x1 = ((gx + w) * s) as f32;
+            let z0 = (gz * s) as f32;
+            let z1 = ((gz + h) * s) as f32;
+            let y = cell.top_y;
+            let color = [cell.rgb[0], cell.rgb[1], cell.rgb[2], 255];
+            let v = |x: f32, z: f32| LodVertex {
+                position: [x, y, z],
+                color,
+            };
+            // Ordre horaire vu du dessus : normale +Y (CCW depuis +Y).
+            builder.quad([v(x0, z0), v(x0, z1), v(x1, z1), v(x1, z0)]);
+        }
+    }
+
+    // 3) Flancs : pour chaque arête de cellule, si la cellule voisine est plus
+    //    basse (ou absente / hors grille → jupe de bord), émettre un mur et le
+    //    fusionner avec le voisin le long de l'arête.
+    //    Direction (dx, dz) et facteur d'ombrage.
+    let dirs: [(i32, i32, f32); 4] = [
+        (0, -1, 0.80), // Nord
+        (0, 1, 0.80),  // Sud
+        (-1, 0, 0.65), // Ouest
+        (1, 0, 0.65),  // Est
+    ];
+
+    // Mur vertical candidat : `(top_y, bottom_y, rgb ombré)`.
+    let wall_for = |gx: usize, gz: usize, dx: i32, dz: i32, shade_f: f32| -> Option<(f32, f32, [u8; 3])> {
+        let cell = at(gx, gz)?;
+        let nx = gx as i32 + dx;
+        let nz = gz as i32 + dz;
+        let inside = nx >= 0 && nx < n as i32 && nz >= 0 && nz < n as i32;
+        let neighbor_y = if inside {
+            match at(nx as usize, nz as usize) {
+                Some(nc) => nc.top_y,
+                None => cell.top_y - LOD_SKIRT_DEPTH,
+            }
+        } else {
+            cell.top_y - LOD_SKIRT_DEPTH
+        };
+        if neighbor_y >= cell.top_y - HEIGHT_EPS {
+            return None;
+        }
+        Some((cell.top_y, neighbor_y, shade(cell.rgb, shade_f)))
+    };
+
+    let wall_key = |w: &(f32, f32, [u8; 3])| -> u64 {
+        (w.0.to_bits() as u64) << 32
+            ^ (w.1.to_bits() as u64).rotate_left(17)
+            ^ ((w.2[0] as u64) << 16)
+            ^ ((w.2[1] as u64) << 8)
+            ^ (w.2[2] as u64)
+    };
+
+    for (dx, dz, shade_f) in dirs {
+        if dx == 0 {
+            // Murs dont le plan est z constant : balayer les rangées z, et
+            // fusionner le long de x.
+            for gz in 0..n {
+                let plane_z = if dz < 0 { (gz * s) as f32 } else { ((gz + 1) * s) as f32 };
+                let mut gx = 0;
+                while gx < n {
+                    let Some(w0) = wall_for(gx, gz, dx, dz, shade_f) else {
+                        gx += 1;
+                        continue;
+                    };
+                    let k = wall_key(&w0);
+                    let mut w = 1;
+                    while gx + w < n
+                        && wall_for(gx + w, gz, dx, dz, shade_f)
+                            .is_some_and(|ww| wall_key(&ww) == k)
+                    {
+                        w += 1;
+                    }
+                    let x0 = (gx * s) as f32;
+                    let x1 = ((gx + w) * s) as f32;
+                    let (top, bottom, rgb) = w0;
+                    let color = [rgb[0], rgb[1], rgb[2], 255];
+                    let v = |x: f32, y: f32| LodVertex {
+                        position: [x, y, plane_z],
+                        color,
+                    };
+                    if dz < 0 {
+                        // Face -Z (Nord), normale -Z.
+                        builder.quad([
+                            v(x0, bottom),
+                            v(x0, top),
+                            v(x1, top),
+                            v(x1, bottom),
+                        ]);
+                    } else {
+                        // Face +Z (Sud), normale +Z.
+                        builder.quad([
+                            v(x0, bottom),
+                            v(x1, bottom),
+                            v(x1, top),
+                            v(x0, top),
+                        ]);
+                    }
+                    gx += w;
+                }
+            }
+        } else {
+            // Murs dont le plan est x constant : balayer les colonnes x, et
+            // fusionner le long de z.
+            for gx in 0..n {
+                let plane_x = if dx < 0 { (gx * s) as f32 } else { ((gx + 1) * s) as f32 };
+                let mut gz = 0;
+                while gz < n {
+                    let Some(w0) = wall_for(gx, gz, dx, dz, shade_f) else {
+                        gz += 1;
+                        continue;
+                    };
+                    let k = wall_key(&w0);
+                    let mut w = 1;
+                    while gz + w < n
+                        && wall_for(gx, gz + w, dx, dz, shade_f)
+                            .is_some_and(|ww| wall_key(&ww) == k)
+                    {
+                        w += 1;
+                    }
+                    let z0 = (gz * s) as f32;
+                    let z1 = ((gz + w) * s) as f32;
+                    let (top, bottom, rgb) = w0;
+                    let color = [rgb[0], rgb[1], rgb[2], 255];
+                    let v = |z: f32, y: f32| LodVertex {
+                        position: [plane_x, y, z],
+                        color,
+                    };
+                    if dx < 0 {
+                        // Face -X (Ouest), normale -X.
+                        builder.quad([
+                            v(z0, bottom),
+                            v(z0, top),
+                            v(z1, top),
+                            v(z1, bottom),
+                        ]);
+                    } else {
+                        // Face +X (Est), normale +X.
+                        builder.quad([
+                            v(z0, bottom),
+                            v(z0, top),
+                            v(z0 + (z1 - z0), top),
+                            v(z0 + (z1 - z0), bottom),
+                        ]);
+                    }
+                    gz += w;
+                }
+            }
+        }
+    }
+
+    builder.finish(stride, revision)
+}
+
+/// Entrée du cache LOD : mesh partagé + révision + horodatage LRU.
+struct LodStoreEntry {
+    mesh: Arc<LodMesh>,
+    revision: u64,
+    last_used: u64,
+    bytes: usize,
+}
+
+/// Cache mémoire borné des meshes LOD (LRU), indexé par colonne.
+///
+/// Le cache ne reconstruit rien : l'appelant fournit le mesh déjà calculé (sur
+/// un worker) et peut l'invalider en changeant la révision. Quand le budget
+/// est dépassé, l'entrée la moins récemment utilisée est évincée.
+pub struct LodStore {
+    entries: HashMap<ChunkKey, LodStoreEntry>,
+    bytes: usize,
+    budget_bytes: usize,
+    clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+impl Default for LodStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_LOD_MEMORY_BUDGET)
+    }
+}
+
+impl LodStore {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            budget_bytes,
+            clock: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    /// Budget mémoire courant (octets).
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    /// Mémoire effectivement occupée par les meshes (octets).
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Nombre de colonnes en cache.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Change le budget et évince immédiatement le surplus.
+    pub fn set_budget(&mut self, budget_bytes: usize) {
+        self.budget_bytes = budget_bytes;
+        self.evict_until_fit(0, None);
+    }
+
+    /// Récupère le mesh d'une colonne si sa révision est à jour.
+    ///
+    /// Une révision différente est un `miss` (l'entrée obsolète est retirée).
+    pub fn get(&mut self, key: ChunkKey, revision: u64) -> Option<Arc<LodMesh>> {
+        self.clock = self.clock.wrapping_add(1);
+        match self.entries.get_mut(&key) {
+            Some(e) if e.revision == revision => {
+                e.last_used = self.clock;
+                self.hits += 1;
+                Some(Arc::clone(&e.mesh))
+            }
+            Some(_) => {
+                self.remove(key);
+                self.misses += 1;
+                None
+            }
+            None => {
+                self.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// Insère (ou remplace) le mesh d'une colonne. Retourne `false` si le mesh
+    /// seul dépasse le budget (il n'est alors pas mis en cache).
+    pub fn insert(&mut self, key: ChunkKey, revision: u64, mesh: LodMesh) -> bool {
+        let bytes = mesh.byte_size();
+        self.remove(key);
+        if bytes > self.budget_bytes {
+            return false;
+        }
+        self.evict_until_fit(bytes, Some(key));
+        if self.bytes + bytes > self.budget_bytes {
+            return false;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            key,
+            LodStoreEntry {
+                mesh: Arc::new(mesh),
+                revision,
+                last_used: self.clock,
+                bytes,
+            },
+        );
+        self.bytes += bytes;
+        true
+    }
+
+    /// Retire une colonne (déchargement ou invalidation).
+    pub fn remove(&mut self, key: ChunkKey) -> bool {
+        if let Some(e) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(e.bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Oublie les meshes des colonnes hors du carré `radius` autour de
+    /// `center` (même découpage que le streaming).
+    pub fn prune_outside(&mut self, center: ChunkKey, radius: i32) {
+        let r = radius.max(0) as i64;
+        let doomed: Vec<ChunkKey> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|&(x, z)| {
+                let dx = (x as i64 - center.0 as i64).abs();
+                let dz = (z as i64 - center.1 as i64).abs();
+                dx.max(dz) > r
+            })
+            .collect();
+        for key in doomed {
+            self.remove(key);
+        }
+    }
+
+    /// Vide le cache.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn evict_until_fit(&mut self, extra: usize, keep: Option<ChunkKey>) {
+        while self.bytes + extra > self.budget_bytes {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, _)| Some(**k) != keep)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k);
+            let Some(victim) = victim else { break };
+            self.remove(victim);
+            self.evictions += 1;
+        }
+    }
+}
+
+impl World {
+    /// Extrait le mesh LOD d'une colonne **déjà chargée** du monde courant.
+    ///
+    /// Ne génère aucun chunk et ne verrouille que la colonne demandée. Renvoie
+    /// `None` si la colonne n'est pas chargée. Utilisable depuis un worker de
+    /// streaming (le `World` est partagé par `Arc`).
+    pub fn build_lod_column(
+        &self,
+        key: ChunkKey,
+        stride: u8,
+        revision: u64,
+    ) -> Option<LodMesh> {
+        let arc = self.chunks.get(&key)?;
+        let chunk = arc.lock().unwrap();
+        let min_y = self.dimension.min_y();
+        Some(build_column_lod(&chunk, min_y, stride, revision))
+    }
+}
+
+/// État par défaut d'un bloc donné par son identifiant (utilitaire tests).
+#[doc(hidden)]
+pub fn default_state_of(id: u16) -> u16 {
+    default_state(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::{BLOCK_GRASS_BLOCK, BLOCK_STONE};
+
+    fn data() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        crate::world::mesher::greedy::init_test_registry();
+    }
+
+    /// Écrit un bloc en coordonnée monde (l'index local vaut `y - min_y`).
+    fn put(chunk: &mut Chunk, min_y: i32, x: usize, y: i32, z: usize, id: u16) {
+        let ly = (y - min_y) as usize;
+        chunk.set_block(x, ly, z, id);
+    }
+
+    fn flat_chunk(min_y: i32, y: i32, id: u16) -> Chunk {
+        let mut chunk = Chunk::new(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                put(&mut chunk, min_y, x, y, z, id);
+            }
+        }
+        chunk
+    }
+
+    /// Compte les quads horizontaux (4 sommets à la même altitude).
+    fn top_quads(mesh: &LodMesh) -> usize {
+        mesh.indices
+            .chunks_exact(6)
+            .filter(|idx| {
+                let base = idx[0] as usize;
+                let q = &mesh.vertices[base..base + 4];
+                let y = q[0].position[1];
+                q.iter().all(|v| (v.position[1] - y).abs() < 1e-4)
+            })
+            .count()
+    }
+
+    /// Compte les quads verticaux (sommets bas et haut).
+    fn side_quads(mesh: &LodMesh) -> usize {
+        mesh.indices
+            .chunks_exact(6)
+            .filter(|idx| {
+                let base = idx[0] as usize;
+                let q = &mesh.vertices[base..base + 4];
+                let min_y = q.iter().map(|v| v.position[1]).fold(f32::INFINITY, f32::min);
+                let max_y = q.iter().map(|v| v.position[1]).fold(f32::NEG_INFINITY, f32::max);
+                (max_y - min_y).abs() > 1e-4
+            })
+            .count()
+    }
+
+    #[test]
+    fn selection_de_resolution_par_bandes_de_distance() {
+        data();
+        let s = LodSettings::default();
+        assert_eq!(s.stride_at(0, 0), None, "centre en pleine résolution");
+        assert_eq!(s.stride_at(16, -16), None, "near_radius inclus");
+        assert_eq!(s.stride_at(17, 0), Some(2));
+        assert_eq!(s.stride_at(0, 48), Some(2));
+        assert_eq!(s.stride_at(-49, 3), Some(4));
+        assert_eq!(s.stride_at(96, 0), Some(4));
+        assert_eq!(s.stride_at(97, 0), Some(8));
+        assert_eq!(s.stride_at(192, 192), Some(8));
+        assert_eq!(s.stride_at(193, 0), None, "au-delà : pas de LOD");
+
+        let disabled = LodSettings {
+            enabled: false,
+            ..Default::default()
+        };
+        assert_eq!(disabled.stride_at(50, 0), None);
+
+        // Rayons incohérents normalisés dans l'ordre.
+        let bad = LodSettings {
+            enabled: true,
+            near_radius: 10,
+            mid_radius: 4,
+            far_radius: 2,
+            max_radius: 1,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(bad.near_radius, 10);
+        assert_eq!(bad.mid_radius, 10);
+        assert_eq!(bad.far_radius, 10);
+        assert_eq!(bad.max_radius, 10);
+        assert_eq!(bad.stride_at(11, 0), None);
+    }
+
+    #[test]
+    fn maillage_plat_grosseur_et_bornes() {
+        data();
+        let min_y = -64;
+        let chunk = flat_chunk(min_y, 64, BLOCK_GRASS_BLOCK);
+        let mesh = build_column_lod(&chunk, min_y, 4, 7);
+        assert_eq!(mesh.stride, 4);
+        assert_eq!(mesh.revision, 7);
+        assert_eq!(top_quads(&mesh), 1, "un sol plat fusionne en un seul quad");
+        let color = &mesh.vertices[0].color;
+        let expected = state_rgb(default_state(BLOCK_GRASS_BLOCK));
+        assert_eq!(&color[..3], &expected);
+        assert_eq!(color[3], 255);
+        // Le dessus est à y = 65 (dessus du bloc 64).
+        for v in &mesh.vertices {
+            assert!(v.position[0] >= 0.0 && v.position[0] <= 16.0);
+            assert!(v.position[2] >= 0.0 && v.position[2] <= 16.0);
+        }
+        assert!(mesh.vertices.iter().any(|v| (v.position[1] - 65.0).abs() < 1e-4));
+        // Jupe de bord : 4 flancs, altitude basse 65 - 16 = 49.
+        assert_eq!(side_quads(&mesh), 4, "quatre jupes fusionnées par côté");
+        assert!((mesh.min_y - (65.0 - LOD_SKIRT_DEPTH)).abs() < 1e-4);
+        assert!((mesh.max_y - 65.0).abs() < 1e-4);
+        assert_eq!(mesh.byte_size(), std::mem::size_of::<LodMesh>()
+            + mesh.vertices.len() * LOD_VERTEX_BYTES
+            + mesh.indices.len() * 4);
+    }
+
+    #[test]
+    fn resolution_grossiere_reduit_le_nombre_de_quads() {
+        data();
+        let min_y = -64;
+        for (stride, expected_top) in [(1u8, 256usize), (2, 64), (4, 16), (8, 4), (16, 1)] {
+            let s = stride as usize;
+            let mut chunk = Chunk::new(0, 0);
+            for x in 0..16 {
+                for z in 0..16 {
+                    let checker = ((x / s) + (z / s)) % 2;
+                    let y = 60 + 4 * checker as i32;
+                    put(&mut chunk, min_y, x, y, z, BLOCK_STONE);
+                }
+            }
+            let mesh = build_column_lod(&chunk, min_y, stride, 1);
+            assert_eq!(mesh.stride, stride);
+            assert_eq!(
+                top_quads(&mesh),
+                expected_top,
+                "stride {stride} : damier sans fusion possible"
+            );
+            assert!(side_quads(&mesh) > 0, "les ruptures de hauteur ont des flancs");
+        }
+    }
+
+    #[test]
+    fn falaise_et_flancs_fusionnes() {
+        data();
+        let min_y = -64;
+        let mut chunk = Chunk::new(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                let y = if x < 8 { 60 } else { 64 };
+                put(&mut chunk, min_y, x, y, z, BLOCK_STONE);
+            }
+        }
+        let mesh = build_column_lod(&chunk, min_y, 4, 1);
+        // La falaise est au plan x = 8, de y = 61 (dessus voisin) à 65 (dessus
+        // de la cellule haute) ; les deux cellules le long de z fusionnent.
+        let mut cliff = 0;
+        for idx in mesh.indices.chunks_exact(6) {
+            let base = idx[0] as usize;
+            let q = &mesh.vertices[base..base + 4];
+            if q.iter().all(|v| (v.position[0] - 8.0).abs() < 1e-4) {
+                let ys: Vec<f32> = q.iter().map(|v| v.position[1]).collect();
+                if ys.iter().any(|y| (y - 65.0).abs() < 1e-4)
+                    && ys.iter().any(|y| (y - 61.0).abs() < 1e-4)
+                {
+                    cliff += 1;
+                }
+            }
+        }
+        assert_eq!(cliff, 1, "une seule face fusionnée le long de z");
+    }
+
+    #[test]
+    fn eau_au_dessus_du_sol_et_couleur_de_carte() {
+        data();
+        let min_y = -64;
+        let mut chunk = Chunk::new(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                put(&mut chunk, min_y, x, 63, z, BLOCK_GRASS_BLOCK);
+                for y in 64..=66 {
+                    put(&mut chunk, min_y, x, y, z, BLOCK_WATER);
+                }
+            }
+        }
+        let mesh = build_column_lod(&chunk, min_y, 4, 1);
+        assert_eq!(top_quads(&mesh), 1);
+        let expected_y = 66.0 + 0.875;
+        let water = state_rgb(default_state(BLOCK_WATER));
+        let quad = mesh
+            .indices
+            .chunks_exact(6)
+            .map(|idx| {
+                let base = idx[0] as usize;
+                &mesh.vertices[base..base + 4]
+            })
+            .find(|q| q.iter().all(|v| (v.position[1] - expected_y).abs() < 1e-4))
+            .expect("surface d'eau");
+        assert_eq!(&quad[0].color[..3], &water);
+    }
+
+    #[test]
+    fn cache_lod_lru_budget_et_invalidation() {
+        let make_mesh = |revision: u64| LodMesh {
+            vertices: vec![
+                LodVertex {
+                    position: [0.0; 3],
+                    color: [0; 4],
+                };
+                100
+            ],
+            indices: vec![0; 100],
+            stride: 4,
+            revision,
+            min_y: 0.0,
+            max_y: 0.0,
+        };
+        let one = make_mesh(1).byte_size();
+        let mut store = LodStore::new(one * 2 + 100);
+        assert!(store.insert((0, 0), 1, make_mesh(1)));
+        assert!(store.insert((1, 0), 1, make_mesh(1)));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.bytes(), one * 2);
+
+        // `get` rafraîchit (0,0) : l'entrée (1,0) devient la plus ancienne.
+        assert!(store.get((0, 0), 1).is_some());
+        assert_eq!(store.hits, 1);
+        assert!(store.insert((2, 0), 1, make_mesh(1)));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.evictions, 1);
+        assert!(store.get((1, 0), 1).is_none(), "(1,0) évincée (LRU)");
+        assert_eq!(store.misses, 1);
+        assert!(store.get((0, 0), 1).is_some());
+        assert!(store.get((2, 0), 1).is_some());
+
+        // Révision obsolète : miss et purge de l'entrée.
+        assert!(store.get((0, 0), 2).is_none());
+        assert!(!store.contains_key_for_test((0, 0)));
+
+        // Mesh plus gros que le budget : refusé, cache intact.
+        let huge = LodMesh {
+            vertices: vec![
+                LodVertex {
+                    position: [0.0; 3],
+                    color: [0; 4],
+                };
+                5000
+            ],
+            ..Default::default()
+        };
+        assert!(!store.insert((3, 0), 1, huge));
+        assert!(store.get((2, 0), 1).is_some());
+
+        // Élagage au-delà du rayon : seules les colonnes proches restent.
+        store.clear();
+        assert!(store.insert((0, 0), 1, make_mesh(1)));
+        assert!(store.insert((5, 5), 1, make_mesh(1)));
+        store.prune_outside((0, 0), 4);
+        assert!(store.get((5, 5), 1).is_none());
+        assert!(store.get((0, 0), 1).is_some());
+        store.set_budget(0);
+        assert!(store.is_empty());
+        assert_eq!(store.bytes(), 0);
+    }
+
+    /// Accès de test sans exposer `contains_key` dans l'API publique.
+    impl LodStore {
+        fn contains_key_for_test(&self, key: ChunkKey) -> bool {
+            self.entries.contains_key(&key)
+        }
+    }
+
+    #[test]
+    fn world_build_lod_column_sur_chunk_charge() {
+        data();
+        let mut world = World::with_seed(42);
+        assert!(world.build_lod_column((0, 0), 4, 1).is_none(), "non chargée");
+        let arc = world.get_or_create_chunk(0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            let min_y = world.dimension.min_y();
+            for x in 0..16 {
+                for z in 0..16 {
+                    put(&mut chunk, min_y, x, 64, z, BLOCK_GRASS_BLOCK);
+                }
+            }
+        }
+        let mesh = world
+            .build_lod_column((0, 0), 4, 9)
+            .expect("colonne chargée");
+        assert_eq!(mesh.stride, 4);
+        assert_eq!(mesh.revision, 9);
+        assert!(mesh.quad_count() > 0);
+    }
+
+    /// **Bench (ignoré)** : coût et taille d'un mesh LOD vs colonne complète.
+    /// `cargo test -p minecraft_rs lod_benchmark -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn lod_benchmark() {
+        data();
+        let min_y = -64;
+        let mut world = World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        let chunk = arc.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        let full = crate::world::mesher::GreedyMesher::mesh_chunk_with_seed(
+            &chunk,
+            &Default::default(),
+            Some(42),
+        );
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "colonnes pleine résolution : {} sommets en {:.2} ms",
+            full.vertex_count, full_ms
+        );
+        for stride in [2u8, 4, 8, 16] {
+            let t = std::time::Instant::now();
+            let mesh = build_column_lod(&chunk, min_y, stride, 1);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "LOD stride {stride:2} : {:4} quads, {:5} octets en {:.3} ms",
+                mesh.quad_count(),
+                mesh.byte_size(),
+                ms
+            );
+        }
+    }
+}
