@@ -297,6 +297,38 @@ struct NamedLoopSink {
     fade_volume: f32,
 }
 
+/// Son one-shot/continu suivi pour `/stopsound` (`SoundEngine` garde les
+/// instances actives pour pouvoir couper par nom/catégorie).
+struct TrackedSound {
+    /// Identifiant sans namespace (`entity.cow.ambient`, `block.stone.break`).
+    name: String,
+    category: SoundCategory,
+    sink: Sink,
+}
+
+/// Comparaison `/stopsound` (`SoundManager.stop` : `ResourceLocation` normalisé
+/// `minecraft:` par défaut, catégorie optionnelle).
+pub fn sound_matches_stop(
+    stored_name: &str,
+    stored_category: SoundCategory,
+    category: Option<SoundCategory>,
+    name: Option<&str>,
+) -> bool {
+    let cat_ok = category.is_none_or(|c| c == stored_category);
+    let name_ok = match name {
+        Some(wanted) => {
+            let wanted = wanted.strip_prefix("minecraft:").unwrap_or(wanted);
+            stored_name.strip_prefix("minecraft:").unwrap_or(stored_name) == wanted
+        }
+        None => true,
+    };
+    cat_ok && name_ok
+}
+
+fn normalize_sound_name(name: &str) -> String {
+    name.strip_prefix("minecraft:").unwrap_or(name).to_string()
+}
+
 /// Échantillons PCM décodés partagés entre lectures (`Arc` : aucun décodage
 /// Vorbis ni lecture disque sur le thread de jeu lors des relectures).
 #[derive(Clone)]
@@ -453,6 +485,9 @@ pub struct AudioEngine {
     samples: SampleCache,
     /// Compteur de sons joués (graine de synthèse).
     played: u32,
+    /// Instances actives suivies (hors musique/jukebox/boucles d'ambiance),
+    /// pour `/stopsound` ; purgées au fil de l'eau.
+    tracked_sounds: Vec<TrackedSound>,
 }
 
 impl AudioEngine {
@@ -490,6 +525,7 @@ impl AudioEngine {
                 jukebox_sink: None,
                 samples: SampleCache::new(),
                 played: 0,
+                tracked_sounds: Vec::new(),
             }),
             Err(_) => None,
         }
@@ -588,6 +624,73 @@ impl AudioEngine {
         self.play_at(SoundEvent::of_block(id, action), pos);
     }
 
+    /// Purge les instances terminées de la liste suivie.
+    fn prune_tracked_sounds(&mut self) {
+        self.tracked_sounds.retain(|s| !s.sink.empty());
+    }
+
+    /// `/stopsound <targets> [<source>] [<sound>]` : coupe les sons actifs
+    /// correspondant à la catégorie et/ou au nom (`SoundManager.stop`), y
+    /// compris musique, disque et boucles d'ambiance. Renvoie le nombre
+    /// d'instances suivies effectivement coupées.
+    pub fn stop_sounds(
+        &mut self,
+        category: Option<SoundCategory>,
+        name: Option<&str>,
+    ) -> usize {
+        self.prune_tracked_sounds();
+        let mut stopped = 0usize;
+        let mut kept = Vec::new();
+        for sound in self.tracked_sounds.drain(..) {
+            if sound_matches_stop(&sound.name, sound.category, category, name) {
+                sound.sink.stop();
+                stopped += 1;
+            } else {
+                kept.push(sound);
+            }
+        }
+        self.tracked_sounds = kept;
+        let name_ok = |prefixes: &[&str]| match name {
+            None => true,
+            Some(n) => {
+                let n = n.strip_prefix("minecraft:").unwrap_or(n);
+                prefixes.iter().any(|p| n == *p || n.starts_with(p))
+            }
+        };
+        if category.is_none() || category == Some(SoundCategory::Music) {
+            if name_ok(&["music.", "music"]) {
+                self.stop_music();
+                stopped += 1;
+            }
+        }
+        if category.is_none() || category == Some(SoundCategory::Records) {
+            if name_ok(&["music_disc.", "records.", "record."]) {
+                self.stop_jukebox();
+                stopped += 1;
+            }
+        }
+        if category.is_none() || category == Some(SoundCategory::Ambient) {
+            if name.is_none() {
+                for (_, loop_sink) in self.biome_loop_sinks.drain() {
+                    loop_sink.sink.stop();
+                    stopped += 1;
+                }
+                if let Some(sink) = self.underwater_sink.take() {
+                    sink.stop();
+                    stopped += 1;
+                }
+                self.underwater_loop_volume = 0.0;
+            }
+        }
+        stopped
+    }
+
+    /// Nombre d'instances suivies encore actives (diagnostic/tests).
+    pub fn tracked_sound_count(&mut self) -> usize {
+        self.prune_tracked_sounds();
+        self.tracked_sounds.len()
+    }
+
     /// Joue un son **nommé** du registre `sounds.json` (`/playsound`).
     ///
     /// Vanilla envoie un `ClientboundSoundPacket` ; le client résout l'événement
@@ -662,7 +765,12 @@ impl AudioEngine {
         };
         sink.set_volume(gain);
         sink.append(source);
-        sink.detach();
+        self.prune_tracked_sounds();
+        self.tracked_sounds.push(TrackedSound {
+            name: normalize_sound_name(name),
+            category,
+            sink,
+        });
         true
     }
 
@@ -711,7 +819,12 @@ impl AudioEngine {
         };
         sink.set_volume(gain);
         sink.append(source);
-        sink.detach();
+        self.prune_tracked_sounds();
+        self.tracked_sounds.push(TrackedSound {
+            name: normalize_sound_name(name),
+            category,
+            sink,
+        });
         true
     }
 
@@ -1132,6 +1245,9 @@ impl AudioEngine {
     pub fn stop_all(&mut self) {
         self.stop_music_now();
         self.stop_jukebox();
+        for sound in self.tracked_sounds.drain(..) {
+            sound.sink.stop();
+        }
         for (_, named) in self.biome_loop_sinks.drain() {
             named.sink.stop();
         }
@@ -1235,7 +1351,12 @@ impl AudioEngine {
             }
             self.jukebox_sink = Some(sink);
         } else {
-            sink.detach();
+            self.prune_tracked_sounds();
+            self.tracked_sounds.push(TrackedSound {
+                name: normalize_sound_name(&spec.name.to_string()),
+                category: spec.category,
+                sink,
+            });
         }
     }
 
@@ -1436,5 +1557,35 @@ mod tests {
             stone.lp > grass.lp,
             "la pierre doit être plus nette que l'herbe"
         );
+    }
+
+    /// `/stopsound` : correspondance nom (namespace `minecraft:` implicite) +
+    /// catégorie optionnelle.
+    #[test]
+    fn stopsound_correspondances_nom_et_categorie() {
+        assert!(sound_matches_stop(
+            "entity.cow.ambient",
+            SoundCategory::Neutral,
+            None,
+            None
+        ));
+        assert!(sound_matches_stop(
+            "entity.cow.ambient",
+            SoundCategory::Neutral,
+            Some(SoundCategory::Neutral),
+            Some("minecraft:entity.cow.ambient")
+        ));
+        assert!(!sound_matches_stop(
+            "entity.cow.ambient",
+            SoundCategory::Neutral,
+            Some(SoundCategory::Hostile),
+            None
+        ));
+        assert!(!sound_matches_stop(
+            "entity.cow.ambient",
+            SoundCategory::Neutral,
+            None,
+            Some("entity.cow.hurt")
+        ));
     }
 }

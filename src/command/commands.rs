@@ -45,10 +45,14 @@
 //   /trigger <objective> [add|set <value>] (TriggerCommand + verrou
 //     `Score.locked` et `/scoreboard players enable`)
 //   /recipe give|take <targets> <recipe|*> (RecipeCommand ; livre du joueur)
+//   /defaultgamemode <gamemode> (DefaultGameModeCommands)
+//   /stopsound <targets> [* <sound> | <source> [<sound>]] (StopSoundCommand)
+//   /spreadplayers <center> <spreadDistance> <maxRange> [under <maxHeight>]
+//     <respectTeams> <targets> (SpreadPlayersCommand)
 //
 // Commandes Vanilla 1.20.1 encore non portées : /attribute, /datapack,
-// /debug, /defaultgamemode, /fillbiome, /return, /spectate, /spreadplayers,
-// /stopsound, et les commandes d'administration serveur (/kick, /ban, /op…).
+// /debug, /fillbiome, /return, /spectate, et les commandes d'administration
+// serveur (/kick, /ban, /op…).
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
 // Porté : `as`, `at`, `positioned <pos>`, `positioned as <targets>`,
@@ -598,6 +602,62 @@ fn build() -> CommandDispatcher {
         d.executes(w, exec_weather);
         let duration = d.argument(w, "duration", ArgumentType::Time { min: Some(1) });
         d.executes(duration, exec_weather);
+    }
+
+    // /defaultgamemode <gamemode> (DefaultGameModeCommands).
+    {
+        let n = d.literal(root, "defaultgamemode");
+        let g = d.argument(n, "gamemode", ArgumentType::GameMode);
+        d.executes(g, exec_defaultgamemode);
+    }
+
+    // /stopsound <targets> [* <sound> | <source> [<sound>]]
+    // (StopSoundCommand). Les sources sont les littéraux `SoundSource`.
+    {
+        let n = d.literal(root, "stopsound");
+        let targets = d.argument(n, "targets", ArgumentType::Entity);
+        d.executes(targets, exec_stopsound);
+        let star = d.literal(targets, "*");
+        let sound = d.argument(star, "sound", ArgumentType::Sound);
+        d.executes(sound, exec_stopsound);
+        for category in crate::audio::SoundCategory::ALL {
+            let c = d.literal(targets, category.name());
+            d.executes(c, exec_stopsound);
+            let sound = d.argument(c, "sound", ArgumentType::Sound);
+            d.executes(sound, exec_stopsound);
+        }
+    }
+
+    // /spreadplayers <center> <spreadDistance> <maxRange>
+    //   <respectTeams> <targets> | ... under <maxHeight> <respectTeams> <targets>
+    // (SpreadPlayersCommand).
+    {
+        let n = d.literal(root, "spreadplayers");
+        let center = d.argument(n, "center", ArgumentType::Vec2);
+        let spread = d.argument(
+            center,
+            "spreadDistance",
+            ArgumentType::Float {
+                min: Some(0.0),
+                max: None,
+            },
+        );
+        let range = d.argument(
+            spread,
+            "maxRange",
+            ArgumentType::Float {
+                min: Some(1.0),
+                max: None,
+            },
+        );
+        let teams = d.argument(range, "respectTeams", ArgumentType::Bool);
+        let targets = d.argument(teams, "targets", ArgumentType::Entity);
+        d.executes(targets, exec_spreadplayers);
+        let under = d.literal(range, "under");
+        let max_h = d.argument(under, "maxHeight", ArgumentType::Integer { min: None, max: None });
+        let teams = d.argument(max_h, "respectTeams", ArgumentType::Bool);
+        let targets = d.argument(teams, "targets", ArgumentType::Entity);
+        d.executes(targets, exec_spreadplayers);
     }
 
     // /worldborder add|set <distance> [time] ; center <pos> ;
@@ -13512,6 +13572,311 @@ fn exec_ride_dismount(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSy
     Ok(1)
 }
 
+// ──────────────────────── /defaultgamemode ──────────────────────────────────
+
+/// `/defaultgamemode <gamemode>` (`DefaultGameModeCommands.setMode`) : en
+/// solo, le mode par défaut est aussi appliqué au joueur local (`setGameMode`
+/// ne compte que les changements réels), message toujours envoyé.
+/// Écart : pas de `forcedGameType`/serveur multijoueur distinct.
+fn exec_defaultgamemode(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let mode = ctx
+        .gamemode("gamemode")
+        .ok_or_else(|| simple("Missing gamemode"))?;
+    let mut changed = 0;
+    if app.game_mode != mode {
+        app.set_game_mode(mode);
+        changed = 1;
+    }
+    success(
+        ctx,
+        fmt_msg(
+            "commands.defaultgamemode.success",
+            "The default game mode is now %s",
+            &[mode.display()],
+        ),
+    );
+    Ok(changed)
+}
+
+// ──────────────────────────── /stopsound ───────────────────────────────────
+
+/// `/stopsound <targets> [* <sound> | <source> [<sound>]]` (`StopSoundCommand`) :
+/// seul le joueur local est ciblable (`EntityArgument.players`). Le moteur
+/// coupe les instances suivies (`AudioEngine::stop_sounds`) ; sans périphérique
+/// audio (`audio == None`) la commande réussit quand même (aucun son à couper).
+fn exec_stopsound(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let targets = arg_entity(ctx, "targets").unwrap_or_default();
+    if !is_self(app, ctx, &targets) {
+        return Err(simple(msg(
+            "argument.entity.notfound.player",
+            "No player was found",
+        )));
+    }
+    let category = ctx
+        .path
+        .iter()
+        .find_map(|p| crate::audio::SoundCategory::parse(p));
+    let sound = ctx.word("sound").map(|s| s.to_string());
+    if let Some(audio) = app.audio.as_mut() {
+        audio.stop_sounds(category, sound.as_deref());
+    }
+    let message = match (category, sound.as_deref()) {
+        (Some(cat), Some(sound)) => fmt_msg(
+            "commands.stopsound.success.source.sound",
+            "Stopped sound '%s' on source '%s'",
+            &[sound.to_string(), cat.name().to_string()],
+        ),
+        (Some(cat), None) => fmt_msg(
+            "commands.stopsound.success.source.any",
+            "Stopped all '%s' sounds",
+            &[cat.name().to_string()],
+        ),
+        (None, Some(sound)) => fmt_msg(
+            "commands.stopsound.success.sourceless.sound",
+            "Stopped sound '%s'",
+            &[sound.to_string()],
+        ),
+        (None, None) => msg(
+            "commands.stopsound.success.sourceless.any",
+            "Stopped all sounds",
+        ),
+    };
+    success(ctx, message);
+    Ok(1)
+}
+
+// ─────────────────────────── /spreadplayers ─────────────────────────────────
+
+/// `/spreadplayers` (`SpreadPlayersCommand`) : répartit les entités ciblées
+/// autour de `center` sur les blocs sûrs, en respectant les équipes si
+/// demandé. Utilise `command::spreadplayers` (algorithme pur testé).
+fn exec_spreadplayers(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    use super::dispatcher::CommandEntity;
+    use super::spreadplayers::{
+        create_initial_positions, spread_positions, SpreadPosition,
+    };
+    use crate::world::gen::rng::LegacyRandomSource;
+
+    let center_coords = *ctx
+        .pos("center")
+        .ok_or_else(|| simple("Missing center"))?;
+    let (origin, yaw, pitch) = player_pose(app, ctx)?;
+    let center_pt = center_coords.resolve(origin, yaw, pitch);
+    let center = (center_pt[0], center_pt[2]);
+    let spread_distance = ctx.double("spreadDistance").unwrap_or(0.0);
+    let max_range = ctx.double("maxRange").unwrap_or(1.0);
+    let respect_teams = ctx.bool("respectTeams").unwrap_or(false);
+    let targets_raw = arg_entity(ctx, "targets").unwrap_or_default();
+    let entities = super::dispatcher::resolve_command_entities(app, ctx, &targets_raw)?;
+    if entities.is_empty() {
+        return Err(simple(msg(
+            "argument.entity.notfound.entity",
+            "No entity was found",
+        )));
+    }
+    let min_height = 0i32;
+    let max_height = match ctx.int("maxHeight") {
+        Some(h) => {
+            if h < min_height {
+                return Err(simple(fmt_msg(
+                    "commands.spreadplayers.failed.invalid.height",
+                    "Invalid maxHeight. The minimum is %s, the maximum is %s",
+                    &[h.to_string(), min_height.to_string()],
+                )));
+            }
+            h
+        }
+        None => crate::world::chunk::CHUNK_SIZE_Y as i32,
+    };
+
+    // `getNumberOfTeams` : le joueur local est groupé par son équipe, les
+    // autres entités partagent la clé `None` (comme `Team == null` Vanilla).
+    let keys: Vec<Option<String>> = entities
+        .iter()
+        .map(|entity| match entity {
+            CommandEntity::Player => app
+                .world
+                .lock()
+                .ok()
+                .and_then(|w| {
+                    w.scoreboard
+                        .player_team(&app.player_name)
+                        .map(|t| t.name.clone())
+                }),
+            _ => None,
+        })
+        .collect();
+    let mut unique_keys: Vec<Option<String>> = Vec::new();
+    if respect_teams {
+        for key in &keys {
+            if !unique_keys.contains(key) {
+                unique_keys.push(key.clone());
+            }
+        }
+    }
+    let count = if respect_teams {
+        unique_keys.len()
+    } else {
+        entities.len()
+    };
+    let seed = ((app.next_rng() as u64) << 32 | app.next_rng() as u64) as i64;
+    let mut rng = LegacyRandomSource::new(seed);
+    let min_x = center.0 - max_range;
+    let min_z = center.1 - max_range;
+    let max_x = center.0 + max_range;
+    let max_z = center.1 + max_range;
+    let mut positions = create_initial_positions(&mut rng, count, min_x, min_z, max_x, max_z);
+    let result = {
+        let world = app
+            .world
+            .lock()
+            .map_err(|_| simple("World lock poisoned"))?;
+        let r = spread_positions(
+            &world,
+            center,
+            max_range,
+            spread_distance,
+            min_height,
+            max_height,
+            &mut rng,
+            &mut positions,
+        );
+        let spawn_ys: Vec<i32> = positions
+            .iter()
+            .map(|p| p.spawn_y(&world, max_height, min_height))
+            .collect();
+        (r, spawn_ys)
+    };
+    let (res, spawn_ys) = result;
+    // `Vec2` Java est un `float` ; `Component` `%s` imprime `Float.toString`.
+    let cx_fmt = format!("{:?}", center.0 as f32);
+    let cz_fmt = format!("{:?}", center.1 as f32);
+    if let Err(distance) = res {
+        let key = if respect_teams {
+            "commands.spreadplayers.failed.teams"
+        } else {
+            "commands.spreadplayers.failed.entities"
+        };
+        let fallback = if respect_teams {
+            "Could not spread %s team(s) around %s, %s (too many entities for space - try using spread of at most %s)"
+        } else {
+            "Could not spread %s entity/entities around %s, %s (too many entities for space - try using spread of at most %s)"
+        };
+        return Err(simple(fmt_msg(
+            key,
+            fallback,
+            &[
+                count.to_string(),
+                cx_fmt,
+                cz_fmt,
+                fmt2(distance),
+            ],
+        )));
+    }
+
+    // Attribution entité → position (`setPlayerPositions`).
+    let mut assigned: Vec<usize> = vec![0; entities.len()];
+    if respect_teams {
+        let mut assigned_keys: Vec<Option<String>> = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let idx = match assigned_keys.iter().position(|k| k == key) {
+                Some(idx) => idx,
+                None => {
+                    let idx = assigned_keys.len();
+                    assigned_keys.push(key.clone());
+                    idx
+                }
+            };
+            assigned[i] = idx;
+        }
+    } else {
+        for (i, slot) in assigned.iter_mut().enumerate() {
+            *slot = i;
+        }
+    }
+    // Distance moyenne (`d0`) : min distance de chaque entité à une autre
+    // position (0 si une seule entité).
+    let avg_distance = if entities.len() < 2 {
+        0.0
+    } else {
+        let mut sum = 0.0;
+        for &idx in &assigned {
+            let mine = positions[idx];
+            let mut best = f64::MAX;
+            for (j, other) in positions.iter().enumerate() {
+                if j != idx {
+                    best = best.min(mine.dist(*other));
+                }
+            }
+            if best != f64::MAX {
+                sum += best;
+            }
+        }
+        sum / entities.len() as f64
+    };
+
+    // Téléportation (`Entity.teleportTo` : x+0.5, spawnY, z+0.5, rotation
+    // conservée).
+    for (i, entity) in entities.iter().enumerate() {
+        let slot = assigned[i];
+        let pos = positions[slot];
+        let x = pos.x.floor() as f64 + 0.5;
+        let z = pos.z.floor() as f64 + 0.5;
+        let y = spawn_ys[slot] as f64;
+        match entity {
+            CommandEntity::Player => {
+                teleport_player(app, [x, y, z], None)?;
+            }
+            CommandEntity::Mob(index) => {
+                if let Some(mob) = app.mobs.get_mut(*index) {
+                    mob.position = Vector3::new(x as f32, y as f32, z as f32);
+                    mob.prev_position = mob.position;
+                    mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+                    mob.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                    mob.ai.jump = false;
+                    mob.ai.nav.stop();
+                }
+            }
+            CommandEntity::Boat(index) => {
+                if let Some(boat) = app.worlds.boats.get_mut(*index) {
+                    boat.position = Vector3::new(x as f32, y as f32, z as f32);
+                    boat.velocity = Vector3::new(0.0, 0.0, 0.0);
+                }
+            }
+            CommandEntity::Minecart(index) => {
+                if let Some(cart) = app.worlds.minecarts.get_mut(*index) {
+                    cart.position = Vector3::new(x as f32, y as f32, z as f32);
+                    cart.velocity = Vector3::new(0.0, 0.0, 0.0);
+                }
+            }
+        }
+    }
+    let key = if respect_teams {
+        "commands.spreadplayers.success.teams"
+    } else {
+        "commands.spreadplayers.success.entities"
+    };
+    let fallback = if respect_teams {
+        "Spread %s team(s) around %s, %s with an average distance of %s blocks apart"
+    } else {
+        "Spread %s player(s) around %s, %s with an average distance of %s blocks apart"
+    };
+    success(
+        ctx,
+        fmt_msg(
+            key,
+            fallback,
+            &[
+                count.to_string(),
+                cx_fmt,
+                cz_fmt,
+                fmt2(avg_distance),
+            ],
+        ),
+    );
+    Ok(count as i32)
+}
+
 pub fn normalize_command(input: &str) -> String {
     let collapsed = input.split_whitespace().collect::<Vec<_>>().join(" ");
     match collapsed.strip_prefix('/') {
@@ -19031,4 +19396,131 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn defaultgamemode_et_stopsound_commandes() {
+        let mut app = test_app();
+        let lines = run_command(&mut app, "/defaultgamemode creative");
+        assert_eq!(app.game_mode, GameMode::Creative);
+        assert_eq!(text(&lines), "The default game mode is now Creative Mode");
+        // Mode inchangé : message toujours émis, compteur nul.
+        let lines = run_command(&mut app, "/defaultgamemode creative");
+        assert_eq!(text(&lines), "The default game mode is now Creative Mode");
+        assert!(!run_command_silent(&mut app, "/defaultgamemode creative"));
+
+        // `/stopsound` : quatre formes + source.
+        let lines = run_command(&mut app, "/stopsound @s");
+        assert_eq!(text(&lines), "Stopped all sounds");
+        let lines = run_command(&mut app, "/stopsound @a block");
+        assert_eq!(text(&lines), "Stopped all 'block' sounds");
+        let lines = run_command(&mut app, "/stopsound @s record minecraft:music_disc.cat");
+        assert_eq!(
+            text(&lines),
+            "Stopped sound 'minecraft:music_disc.cat' on source 'record'"
+        );
+        let lines = run_command(&mut app, "/stopsound @p * entity.cow.ambient");
+        assert_eq!(
+            text(&lines),
+            "Stopped sound 'minecraft:entity.cow.ambient'"
+        );
+        // Cible non-joueur / inconnue : erreur Vanilla.
+        let lines = run_command(&mut app, "/stopsound @e");
+        assert!(text(&lines).contains("No player was found"), "{}", text(&lines));
+        let lines = run_command(&mut app, "/stopsound Bob");
+        assert!(text(&lines).contains("No player was found"), "{}", text(&lines));
+        // Catégorie inconnue : refusée au parse.
+        let lines = run_command(&mut app, "/stopsound @s bogus");
+        assert!(!lines.is_empty());
+    }
+
+    fn flat_spread_world(app: &App) {
+        let mut world = app.world.lock().unwrap();
+        for x in -8i32..32 {
+            for z in -8i32..32 {
+                world.get_or_create_chunk(x.div_euclid(16), z.div_euclid(16));
+            }
+        }
+        for x in -8i32..32 {
+            for z in -8i32..32 {
+                world.set_block_world(x, 90, z, BLOCK_STONE);
+                for y in 91..=112 {
+                    world.set_block_world(x, y, z, crate::world::chunk::BLOCK_AIR);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spreadplayers_teleporte_joueur_et_mobs_sur_bloc_sur() {
+        let mut app = test_app();
+        flat_spread_world(&app);
+        let lines = run_command(&mut app, "/spreadplayers 8 8 2 4 under 95 false @a");
+        let msg = text(&lines);
+        assert!(
+            msg.contains("Spread 1 player(s) around 8.5, 8.5 with an average distance of 0.00 blocks apart"),
+            "{msg}"
+        );
+        let p = app.player.unwrap();
+        assert_eq!(p.position.y, 91.0, "spawnY au-dessus du bloc de pierre (y=90)");
+        assert_eq!(p.position.x.fract(), 0.5);
+        assert_eq!(p.position.z.fract(), 0.5);
+        assert!((0.5..=15.5).contains(&p.position.x));
+        assert!((0.5..=15.5).contains(&p.position.z));
+
+        // Deux zombies : positions distinctes dans le carré [3, 13]², y=91.
+        let mut rng = 99u32;
+        for _ in 0..2 {
+            app.mobs.push(crate::entity::mob::Mob::new(
+                crate::entity::registry::MobKind::Zombie,
+                Vector3::new(0.0, 91.0, 0.0),
+                &mut rng,
+            ));
+        }
+        // `@e[type=zombie]` (les deux zombies uniquement).
+        let lines = run_command(&mut app, "/spreadplayers 8 8 3 5 under 95 false @e[type=zombie]");
+        let msg = text(&lines);
+        assert!(msg.contains("Spread 2 player(s) around 8.5, 8.5"), "{msg}");
+        let positions: Vec<_> = app.mobs.iter().map(|m| m.position).collect();
+        for m in &app.mobs {
+            assert_eq!(m.position.y, 91.0);
+            assert!((3.5..=13.5).contains(&m.position.x));
+            assert!((3.5..=13.5).contains(&m.position.z));
+            assert_eq!(m.position.x.fract(), 0.5);
+            assert_eq!(m.position.z.fract(), 0.5);
+            assert_eq!(m.velocity, Vector3::new(0.0, 0.0, 0.0));
+        }
+        let dist = ((positions[0].x - positions[1].x).powi(2)
+            + (positions[0].z - positions[1].z).powi(2))
+            .sqrt();
+        assert!(dist >= 3.0 - 1e-6, "distance finale >= spreadDistance : {dist}");
+
+        // `respectTeams` : le joueur dans une équipe et les zombies sans
+        // équipe forment deux groupes distincts (les zombies partagent une
+        // position, le joueur en a une autre).
+        run_command(&mut app, "/team add rouge");
+        run_command(&mut app, "/team join rouge Player");
+        let lines = run_command(&mut app, "/spreadplayers 8 8 3 5 under 95 true @e");
+        let msg = text(&lines);
+        assert!(msg.contains("Spread 2 team(s) around 8.5, 8.5"), "{msg}");
+        assert_eq!(app.mobs[0].position.x, app.mobs[1].position.x);
+        assert_eq!(app.mobs[0].position.z, app.mobs[1].position.z);
+        let p = app.player.unwrap();
+        assert!(
+            p.position.x != app.mobs[0].position.x
+                || p.position.z != app.mobs[0].position.z
+        );
+
+        // `maxHeight` invalide.
+        let lines = run_command(&mut app, "/spreadplayers 8 8 2 4 under -1 false @a");
+        assert!(text(&lines).contains("Invalid maxHeight"), "{}", text(&lines));
+
+        // Espace insuffisant : 2 entités ne peuvent pas s'écarter de 50 dans
+        // un carré de rayon 1 → 10 000 itérations puis erreur Vanilla.
+        let lines = run_command(&mut app, "/spreadplayers 8 8 50 1 under 95 false @e[type=zombie]");
+        let msg = text(&lines);
+        assert!(
+            msg.contains("Could not spread 2 entity/entities"),
+            "{msg}"
+        );
+    }
 }

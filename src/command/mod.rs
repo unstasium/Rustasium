@@ -20,6 +20,7 @@ pub mod commands;
 pub mod components;
 pub mod dispatcher;
 pub mod parser;
+pub mod spreadplayers;
 pub mod types;
 
 pub use commands::{

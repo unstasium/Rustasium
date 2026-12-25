@@ -5801,9 +5801,6 @@ impl App {
                     if horse.kind == MobKind::Camel {
                         horse.camel_tick_mounted(in_water);
                     }
-                    // `AbstractHorse.tick` continue pendant la monte (queue,
-                    // animations) ; le repas d'herbe est désactivé (cavalière).
-                    horse.tick_mounted_horse_anim(&world);
                     // `RunAroundLikeCrazyGoal` : monture sauvage, tirage
                     // 1/50 par tick ; `nextInt(maxTemper) < temper` →
                     // `tameWithName`, sinon `modifyTemper(5)` + éjection +
@@ -5834,6 +5831,11 @@ impl App {
                             }
                         }
                     }
+                    // `AbstractHorse.tick` continue pendant la monte (queue,
+                    // animations) ; le repas d'herbe est désactivé (cavalière).
+                    // Exécuté après la décision de ruade pour ne pas décaler
+                    // les tirages RNG des buts (ordre Vanilla du tirage 1/50).
+                    horse.tick_mounted_horse_anim(&world);
                     let controlled = match horse.kind {
                         MobKind::Pig => horse.is_saddled() && holds_carrot_stick,
                         MobKind::Strider => horse.is_saddled() && holds_fungus_stick,

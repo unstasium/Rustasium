@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+### Commandes Vanilla 4e passe : `/defaultgamemode`, `/stopsound`, `/spreadplayers`
+- **`/defaultgamemode <gamemode>`** : `DefaultGameModeCommands` ; en solo le
+  mode par défaut est appliqué au joueur local (`set_game_mode`, persistance
+  `level.json` existante), message `commands.defaultgamemode.success` et
+  retour = nombre de joueurs changés (comme Vanilla, message toujours émis).
+- **`/stopsound <targets> [* <sound> | <source> [<sound>]]`** :
+  `StopSoundCommand` complet (10 sources `SoundCategory`, `*` sans source,
+  nom `ResourceLocation` normalisé `minecraft:`), messages Vanilla ; côté audio,
+  `AudioEngine` suit désormais les instances one-shot/continues
+  (`TrackedSound`, purge des terminées) et `stop_sounds` coupe par catégorie
+  et/ou nom, musique (`stop_music`), disque (`stop_jukebox`) et boucles
+  d'ambiance/sous-marines ; `stop_all` vide aussi les instances suivies.
+- **`/spreadplayers <center> <spreadDistance> <maxRange> [under <maxHeight>]
+  <respectTeams> <targets>`** : module pur `command::spreadplayers` portant
+  `createInitialPositions`, `spreadPositions` (10 000 itérations max, `d0`
+  minimum, bornes du carré, re-tirage des positions non sûres), `getSpawnY`
+  (poche d'air au-dessus d'un solide depuis `maxHeight + 1`), `isSafe` (bloc
+  ni liquide ni feu sous `maxHeight`) et `LegacyRandomSource` ; exécuteur
+  `SpreadPlayersCommand` (cible `EntityArgument.entities`, `respectTeams` via
+  l'équipe du joueur/`None` pour les non-joueurs, téléportation
+  `x+0.5 / spawnY / z+0.5` joueur, mobs, bateaux et wagonnets, messages de
+  succès/échec `%.2f`).
+- **Écarts documentés** : `/defaultgamemode` ne distingue pas
+  `forcedGameType`/serveur multijoueur ; `/stopsound` cible uniquement le
+  joueur local et ne peut arrêter que les sons suivis par le moteur (les
+  sons synthétisés sans sink ou coupés avant le suivi ne le sont pas) ;
+  `/spreadplayers` travaille en coordonnées locales du monde moteur
+  (`minHeight = 0`, `maxHeight` par défaut 384), ne charge pas les chunks non
+  chargés (air) et ne gère pas les passagers d'une monture téléportée.
+
 ### Animations des mobs restants : équidés, calmar, renard, lapin, tortue et ours polaire
 - **`AbstractHorse`** (`HorseAnimState`) : drapeaux `Eating`/`Standing`/
   `MouthOpen`, compteurs `eatingCounter`/`mouthCounter`/`standCounter`/
