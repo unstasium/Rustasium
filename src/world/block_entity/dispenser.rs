@@ -115,6 +115,11 @@
 //     échec (cible non valide, âge max, sol sans support) → `OptionalDispense`
 //     succès faux : item **conservé** dans le slot et son `block.dispenser.fail`
 //     (aucune éjection, contrairement à l'ancien comportement) ;
+//   · **goutteur → alambic** : `DropperBlock.dispenseFrom` passe la face
+//     opposée au `facing` (`getSlotsForFace` : dessus = ingrédient, dessous =
+//     fioles + ingrédient, côtés = fioles + carburant) ; un refus laisse la
+//     pile dans le goutteur sans éjection ; le tag `Potion` de la fiole est
+//     conservé ;
 //   · **boîtes de shulker** (`ShulkerBoxDispenseBehavior`) : `BlockItem.place`
 //     avec `DirectionalPlaceContext` (orientation `facing` si la case dessous
 //     est de l'air, sinon `up`), contenu `BlockEntityTag.Items` + nom
@@ -1355,7 +1360,7 @@ pub fn dispense_from(world: &mut World, pos: Pos, dirty: &mut Vec<ChunkKey>) -> 
     let slot_meta = super::item_meta_at(pos, slot);
     let was_glass_bottle = behavior_of(stack) == Behavior::GlassBottle;
     let new_stack = if dropper {
-        dropper_dispense(world, pos, facing, stack, &mut rng)
+        dropper_dispense(world, pos, facing, stack, slot_meta.as_ref(), &mut rng)
     } else {
         dispenser_dispense(
             world,
@@ -2313,9 +2318,36 @@ fn dropper_dispense(
     pos: Pos,
     facing: Dir,
     stack: ItemStack,
+    slot_meta: Option<&crate::minecraft_data::ItemMeta>,
     rng: &mut u32,
 ) -> ItemStack {
     let front = offset(pos, facing);
+    // Alambic devant : `BrewingStandBlockEntity` est un `WorldlyContainer`
+    // hors registre générique ; `DropperBlock.dispenseFrom` passe la face
+    // opposée au `facing` du goutteur (`getSlotsForFace`).
+    if crate::container::brewing::is_brewing_stand_block(
+        world.get_block_world(front.0, front.1, front.2),
+    ) {
+        use crate::container::brewing;
+        let slots: &[usize] = match facing {
+            Dir::Down => &brewing::SLOTS_FOR_UP,
+            Dir::Up => &brewing::SLOTS_FOR_DOWN,
+            _ => &brewing::SLOTS_FOR_SIDES,
+        };
+        let mut state = brewing::state_at(front).unwrap_or_default();
+        if brewing::insert_item_into_slots(
+            &mut state,
+            slots,
+            ItemStack { count: 1, ..stack },
+            slot_meta,
+        ) {
+            brewing::store_state(front, state);
+            return consume_one(stack);
+        }
+        // Conteneur présent mais refus : la pile reste dans le goutteur
+        // (aucun repli sur `DefaultDispenseItemBehavior`).
+        return stack;
+    }
     if insert_one_into(world, front, ItemStack { count: 1, ..stack }) {
         // `DropperBlock.dispenseFrom` : l'insertion dans un conteneur
         // n'appelle pas de `DispenseItemBehavior` → ni levelEvent 1000/2000.
@@ -8513,6 +8545,87 @@ mod tests {
             plains.iter().all(|n| !n.contains("coral")),
             "aucun corail hors warm_ocean ({plains:?})"
         );
+    }
+
+    /// Goutteur → alambic : faces respectées (`getSlotsForFace`), potion avec
+    /// tag `Potion` convertie dans la fiole, refus sans éjection si la face
+    /// n'accepte pas l'item.
+    #[test]
+    fn dropper_insere_dans_l_alambic_selon_la_face() {
+        data();
+        let _guard = super::super::test_lock();
+        use crate::container::brewing::{self, PotionForm, PotionKind, PotionVariant};
+        let mut world = empty_world(12);
+        let stand = (2, 299, 2);
+        let stand_id = crate::minecraft_data::id_by_name("brewing_stand").unwrap();
+        world.set_block_world(stand.0, stand.1, stand.2, stand_id);
+        brewing::clear_state(stand);
+
+        // Dessus (goutteur au-dessus, facing=down) : ingrédient seul.
+        let wart = crate::minecraft_data::item_id_u16("nether_wart").unwrap();
+        let mut top = DispenserState::new(true);
+        top.slots[0] = ItemStack::new_item(wart, 2);
+        let pos_top = (2, 300, 2);
+        place_dispenser(&mut world, pos_top, "down", true, top);
+        let mut dirty = Vec::new();
+        assert!(dispense_from(&mut world, pos_top, &mut dirty));
+        let st = brewing::state_at(stand).expect("alambic");
+        assert_eq!(st.ingredient, ItemStack::new_item(wart, 1));
+        match super::super::get(pos_top) {
+            Some(BlockEntity::Dispenser(d)) => assert_eq!(d.slots[0].count, 1),
+            other => panic!("goutteur attendu : {other:?}"),
+        }
+        super::super::forget(pos_top);
+
+        // Côté (goutteur à l'ouest, facing=east) : l'ingrédient est refusé et
+        // reste dans le goutteur (pas d'éjection).
+        let pos_side = (1, 299, 2);
+        let mut side = DispenserState::new(true);
+        side.slots[0] = ItemStack::new_item(wart, 1);
+        place_dispenser(&mut world, pos_side, "east", true, side);
+        let before_items = take_dispensed_items().len();
+        let mut dirty = Vec::new();
+        assert!(dispense_from(&mut world, pos_side, &mut dirty));
+        assert_eq!(take_dispensed_items().len(), before_items, "aucune éjection");
+        match super::super::get(pos_side) {
+            Some(BlockEntity::Dispenser(d)) => assert_eq!(d.slots[0].count, 1),
+            other => panic!("goutteur attendu : {other:?}"),
+        }
+        // Côté → potion acceptée dans la fiole avec son tag.
+        let potion_id = crate::minecraft_data::item_id_u16("potion").unwrap();
+        let mut meta = ItemMeta::default();
+        meta.potion = Some("minecraft:strong_swiftness".to_string());
+        if let Some(BlockEntity::Dispenser(d)) = super::super::take(pos_side) {
+            let mut d = d;
+            d.slots[0] = ItemStack::new_item(potion_id, 1);
+            super::super::store(pos_side, BlockEntity::Dispenser(d));
+        }
+        crate::container::store_block_entity_meta(pos_side, vec![Some(meta)]);
+        let mut dirty = Vec::new();
+        assert!(dispense_from(&mut world, pos_side, &mut dirty));
+        let st = brewing::state_at(stand).unwrap();
+        assert_eq!(
+            st.bottle(0),
+            Some(brewing::BrewedPotion {
+                kind: PotionKind::Swiftness,
+                variant: PotionVariant::Strong,
+                form: PotionForm::Drink,
+            })
+        );
+        // Côté → carburant.
+        let blaze = crate::minecraft_data::item_id_u16("blaze_powder").unwrap();
+        if let Some(BlockEntity::Dispenser(d)) = super::super::take(pos_side) {
+            let mut d = d;
+            d.slots[0] = ItemStack::new_item(blaze, 1);
+            super::super::store(pos_side, BlockEntity::Dispenser(d));
+        }
+        crate::world::block_entity::clear_item_meta_slot(pos_side, 0);
+        let mut dirty = Vec::new();
+        assert!(dispense_from(&mut world, pos_side, &mut dirty));
+        assert_eq!(brewing::state_at(stand).unwrap().fuel, ItemStack::new_item(blaze, 1));
+        super::super::forget(pos_side);
+        crate::world::block_entity::clear_item_meta(pos_side);
+        brewing::clear_state(stand);
     }
 
 }

@@ -8272,7 +8272,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .slot_meta(SlotRef::Dispenser(0), &app.inventory),
-            Some(&meta_a)
+            Some(meta_a.clone())
         );
 
         app.tick_block_entities(); // le hopper pousse immédiatement (cooldown 0)
@@ -8285,12 +8285,12 @@ mod tests {
             assert_eq!(d.slots[1].count, 1);
             assert_eq!(
                 c.slot_meta(SlotRef::Dispenser(0), &app.inventory),
-                Some(&meta_a),
+                Some(meta_a.clone()),
                 "méta du slot existant conservée"
             );
             assert_eq!(
                 c.slot_meta(SlotRef::Dispenser(1), &app.inventory),
-                Some(&meta_b),
+                Some(meta_b.clone()),
                 "méta de l'item poussé reprise"
             );
         }
@@ -10177,6 +10177,53 @@ mod tests {
             Some(crate::container::brewing::PotionKind::Swiftness)
         );
         app.close_container();
+        crate::container::brewing::clear_state((0, 64, 0));
+    }
+
+    /// Potion brassée retirée de l'alambic : le tag `Potion` suit la pile
+    /// (curseur puis inventaire) et la boire applique bien son effet.
+    #[test]
+    fn potion_brasse_conserve_son_effet_jusqu_a_la_consommation() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        crate::container::brewing::clear_state((0, 64, 0));
+        for s in app.inventory.slots.iter_mut() {
+            *s = ItemStack::EMPTY;
+        }
+        app.inventory.select_slot(0);
+        app.open_brewing((0, 64, 0));
+        {
+            let c = app.container.as_mut().unwrap();
+            c.brewing.set_bottle(
+                0,
+                Some(crate::container::brewing::BrewedPotion::new(
+                    crate::container::brewing::PotionKind::Swiftness,
+                )),
+            );
+            c.click(SlotRef::Brew(0), false, &mut app.inventory);
+            assert!(c.brewing.bottle(0).is_none(), "fiole retirée de l'alambic");
+            assert_eq!(
+                c.cursor_meta.as_ref().and_then(|m| m.potion.as_deref()),
+                Some("minecraft:swiftness"),
+                "tag Potion sur le curseur"
+            );
+            c.click(SlotRef::Player(0), false, &mut app.inventory);
+        }
+        app.close_container();
+        assert_eq!(
+            app.inventory.meta(0).and_then(|m| m.potion.as_deref()),
+            Some("minecraft:swiftness"),
+            "tag Potion dans la hotbar"
+        );
+        assert!(app.try_use_item(), "potion buvable");
+        app.finish_eating();
+        let speed = app
+            .worlds
+            .effects
+            .get("minecraft:speed")
+            .expect("Vitesse appliquée");
+        assert_eq!((speed.duration, speed.amplifier), (3600, 0));
+        assert_eq!(app.inventory.selected_stack().id, crate::minecraft_data::item_id_by_name("glass_bottle").unwrap() as u16);
         crate::container::brewing::clear_state((0, 64, 0));
     }
 

@@ -49,6 +49,7 @@ pub use recipe_book::{
     RECIPE_BUTTON_TEXTURE,
 };
 
+use crate::container::brewing::BrewedPotion;
 use crate::inventory::{Inventory, ItemStack};
 use crate::minecraft_data::ItemMeta;
 use crate::world::block_entity::{
@@ -1561,8 +1562,13 @@ impl Container {
     /// Métadonnées d'un slot (lecture), quel que soit le type de fenêtre.
     /// Les slots de résultat renvoient les métadonnées calculées par la station
     /// (enclume/forge) ; la grille de craft n'en produit pas.
-    pub fn slot_meta<'a>(&'a self, slot: SlotRef, inv: &'a Inventory) -> Option<&'a ItemMeta> {
-        match slot {
+    pub fn slot_meta(&self, slot: SlotRef, inv: &Inventory) -> Option<ItemMeta> {
+        if let SlotRef::Brew(i) = slot {
+            if i < 3 {
+                return self.brewing.bottle(i).map(|p| p.potion_meta());
+            }
+        }
+        let meta = match slot {
             SlotRef::Player(i) => inv.meta(i),
             SlotRef::Craft(i) => self.grid_meta.get(i).and_then(Option::as_ref),
             SlotRef::Result => self.result_meta.as_ref(),
@@ -1613,7 +1619,8 @@ impl Container {
             | SlotRef::BeaconConfirm
             | SlotRef::BeaconCancel => None,
             _ => None,
-        }
+        };
+        meta.cloned()
     }
 
     /// Écrit les métadonnées d'un slot de stockage (le slot de résultat est
@@ -1656,6 +1663,18 @@ impl Container {
             SlotRef::Dispenser(i) => {
                 if i < self.dispenser_meta.len() {
                     self.dispenser_meta[i] = meta;
+                }
+            }
+            // Fioles de l'alambic : le tag `Potion` reçu au dépôt/transfert
+            // met à jour le type brassé (water/swiftness/…).
+            SlotRef::Brew(i) if i < 3 => {
+                if let Some(meta) = meta {
+                    if let Some(potion) = BrewedPotion::from_item_meta(
+                        self.station_slot_stack(slot),
+                        Some(&meta),
+                    ) {
+                        self.brewing.set_bottle(i, Some(potion));
+                    }
                 }
             }
             SlotRef::EnchantItem => self.enchanting.set_item_meta(meta),
@@ -1718,6 +1737,7 @@ impl Container {
                 | SlotRef::Chest(_)
                 | SlotRef::Hopper(_)
                 | SlotRef::Dispenser(_)
+                | SlotRef::Brew(0..=2)
                 | SlotRef::EnchantItem
                 | SlotRef::Smithing(0..=3)
                 | SlotRef::AnvilLeft
@@ -1835,7 +1855,11 @@ impl Container {
                 }
                 let occupied_now = self.slot_meta(*slot, inv).is_some();
                 let was_here = before_stacks[i].same_kind(stack) && !before_stacks[i].is_empty();
-                if !occupied_now && !was_here {
+                // Une fiole d'alambic reçoit sa métadonnée `Potion` dérivée
+                // dès l'écriture de la pile (potion d'eau par défaut) : le
+                // transfert écrase cette valeur par le tag réel de la source.
+                let brew_bottle = matches!(*slot, SlotRef::Brew(0..=2));
+                if (!occupied_now || brew_bottle) && !was_here {
                     self.set_slot_meta(*slot, Some(meta.clone()), inv);
                     break;
                 }
@@ -2030,7 +2054,7 @@ impl Container {
             ItemStack::EMPTY
         };
         let before_slot_meta = if track_meta {
-            self.slot_meta(slot, inv).cloned()
+            self.slot_meta(slot, inv)
         } else {
             None
         };
@@ -2524,7 +2548,7 @@ impl Container {
             order.iter().map(|s| self.slot_stack(*s, inv)).collect();
         let before_metas: Vec<Option<ItemMeta>> = order
             .iter()
-            .map(|s| self.slot_meta(*s, inv).cloned())
+            .map(|s| self.slot_meta(*s, inv))
             .collect();
         let mut stacks: Vec<ItemStack> = order.iter().map(|s| self.slot_stack(*s, inv)).collect();
         let mut stack = stacks[from];
@@ -2707,7 +2731,7 @@ impl Container {
         let hotbar_stack = inv.slots[hotbar];
         let hotbar_meta = inv.meta(hotbar).cloned();
         let slot_stack = self.slot_stack(slot, inv);
-        let slot_meta = self.slot_meta(slot, inv).cloned();
+        let slot_meta = self.slot_meta(slot, inv);
         let track_meta = Self::slot_has_meta_state(slot);
         if hotbar_stack.is_empty() && slot_stack.is_empty() {
             return;
@@ -2844,7 +2868,7 @@ impl Container {
         if stack.is_empty() {
             return None;
         }
-        let meta = self.slot_meta(slot, inv).cloned();
+        let meta = self.slot_meta(slot, inv);
         let (thrown, remaining) = if single && stack.count > 1 {
             (
                 ItemStack {
@@ -3006,7 +3030,7 @@ impl Container {
                 if target.is_empty() {
                     continue;
                 }
-                let target_meta = self.slot_meta(target_slot, inv).cloned();
+                let target_meta = self.slot_meta(target_slot, inv);
                 // Vanilla `ItemStack.isSameItemSameComponents` : même item,
                 // mêmes dégâts et mêmes composants NBT.
                 if !target.same_kind(self.cursor)
@@ -3083,7 +3107,7 @@ impl Container {
             count: stack.max_stack().max(1),
             ..stack
         };
-        self.cursor_meta = self.slot_meta(slot, inv).cloned();
+        self.cursor_meta = self.slot_meta(slot, inv);
         true
     }
 
@@ -3151,7 +3175,7 @@ impl Container {
             return false;
         }
         if !target.is_empty() {
-            let target_meta = self.slot_meta(slot, inv).cloned();
+            let target_meta = self.slot_meta(slot, inv);
             if !target.same_kind(self.cursor)
                 || target.damage != self.cursor.damage
                 || target_meta != self.cursor_meta
@@ -3211,7 +3235,7 @@ impl Container {
                 continue;
             }
             if !target.is_empty() {
-                let target_meta = self.slot_meta(slot, inv).cloned();
+                let target_meta = self.slot_meta(slot, inv);
                 if !target.same_kind(self.cursor)
                     || target.damage != self.cursor.damage
                     || target_meta != cursor_meta
@@ -4462,7 +4486,7 @@ mod tests {
         state.slots[4] = item("diamond", 2);
         let mut c = Container::new_dispenser(pos, state);
         let inv = empty_inventory();
-        assert_eq!(c.slot_meta(SlotRef::Dispenser(4), &inv), Some(&meta));
+        assert_eq!(c.slot_meta(SlotRef::Dispenser(4), &inv), Some(meta.clone()));
         c.sync_block_entity_meta();
         let stored = block_entity_meta_at(pos).expect("table du distributeur");
         assert_eq!(stored[4], Some(meta));
@@ -5013,10 +5037,21 @@ mod tests {
         let mut inv = empty_inventory();
         let mut c = Container::new_brewing((0, 64, 0));
         inv.slots[9] = item("potion", 1);
+        let mut potion_meta = ItemMeta::default();
+        potion_meta.potion = Some("minecraft:long_swiftness".to_string());
+        inv.set_meta(9, Some(potion_meta));
         inv.slots[10] = item("blaze_powder", 3);
         inv.slots[11] = item("nether_wart", 2);
         c.quick_move(SlotRef::Player(9), &mut inv);
-        assert!(c.brewing.bottle(0).is_some(), "potion → fiole");
+        assert_eq!(
+            c.brewing.bottle(0),
+            Some(brewing::BrewedPotion {
+                kind: brewing::PotionKind::Swiftness,
+                variant: brewing::PotionVariant::Long,
+                form: brewing::PotionForm::Drink,
+            }),
+            "potion → fiole avec son tag Potion"
+        );
         c.quick_move(SlotRef::Player(10), &mut inv);
         assert_eq!(c.brewing.fuel.count, 3);
         c.quick_move(SlotRef::Player(11), &mut inv);
@@ -5029,6 +5064,17 @@ mod tests {
         assert_eq!(restored.fuel.count, 3);
         assert_eq!(restored.ingredient.count, 2);
         assert_eq!(&restored, &c.brewing, "round-trip identique");
+
+        // Retour fiole → inventaire : le tag `Potion` suit la pile.
+        c.quick_move(SlotRef::Brew(0), &mut inv);
+        assert!(c.brewing.bottle(0).is_none());
+        assert!(
+            (0..inv.slots.len())
+                .any(|i| inv.slots[i].id == item("potion", 1).id
+                    && inv.meta(i).and_then(|m| m.potion.as_deref())
+                        == Some("minecraft:long_swiftness")),
+            "potion sortie avec sa métadonnée"
+        );
     }
 
     /// Table d'enchantement : lapis uniquement dans son slot, enchantable dans
@@ -5406,7 +5452,7 @@ mod tests {
         let mut c = Container::new_chest(pos, state);
         assert_eq!(
             c.slot_meta(SlotRef::Chest(2), &empty_inventory()),
-            Some(&meta)
+            Some(meta.clone())
         );
         c.sync_block_entity_meta();
         let stored = block_entity_meta_at(pos).expect("table du coffre");

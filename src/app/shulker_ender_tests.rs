@@ -132,7 +132,7 @@ fn shulker_menu_aller_retour_metadonnees_titre_texture() {
         c.click(SlotRef::Chest(4), false, &mut app.inventory);
         assert!(c.cursor.is_empty());
         assert_eq!(c.slot_stack(SlotRef::Chest(4), &app.inventory).id, sword);
-        assert_eq!(c.slot_meta(SlotRef::Chest(4), &app.inventory), Some(&named));
+        assert_eq!(c.slot_meta(SlotRef::Chest(4), &app.inventory), Some(named.clone()));
         c.click(SlotRef::Chest(4), false, &mut app.inventory);
         assert_eq!(c.cursor.id, sword);
         assert_eq!(c.cursor_meta.as_ref(), Some(&named));
@@ -195,7 +195,7 @@ fn shulker_menu_aller_retour_metadonnees_titre_texture() {
     {
         let c = app.container.as_ref().unwrap();
         assert_eq!(c.slot_stack(SlotRef::Chest(0), &app.inventory).count, 12);
-        assert_eq!(c.slot_meta(SlotRef::Chest(0), &app.inventory), Some(&named));
+        assert_eq!(c.slot_meta(SlotRef::Chest(0), &app.inventory), Some(named.clone()));
         assert_eq!(c.shulker.as_ref().unwrap().custom_name.as_deref(), Some("Sac de voyage"));
     }
     app.close_container();

@@ -39,12 +39,17 @@
 //   · l'aspiration d'items par `entityInside` quand un conteneur au-dessus
 //     existe (un item traversant la forme SUCK) est couverte par le passage
 //     `suckInItems` seulement s'il n'y a pas de conteneur au-dessus ;
-//   · un block entity non conteneur au-dessus est bien ignoré
-//     (`is_hopper_container_block_entity`), mais la liste des conteneurs ne
-//     couvre pas un alambic (état géré hors registre générique) ;
+//   · un alambic au-dessus ou devant est reconnu via l'état de bloc et la
+//     table `container::brewing` (hors registre générique) : faces Vanilla
+//     (`getSlotsForFace`), transfert d'un exemplaire par cycle, tag `Potion`
+//     conservé sur les fioles ; les métadonnées d'un ingrédient ou du
+//     carburant ne sont pas conservées (`BrewingState` ne porte que les
+//     piles) et une fiole de verre vide n'est pas représentable dans les
+//     fioles de l'état ;
 //   · le wagonnet-entonnoir sans monde (`hopper_minecart_suck`) ne résout pas
 //     la moitié partenaire d'un double coffre ; l'app utilise
-//     `hopper_minecart_suck_with_world` qui la résout.
+//     `hopper_minecart_suck_with_world` qui la résout ; un alambic au-dessus
+//     du wagonnet est reconnu avec le monde (`state_at` + faces).
 
 use std::collections::HashMap;
 
@@ -295,6 +300,15 @@ impl HopperState {
                 }
             }
         }
+        let target_pos = offset(pos, dir);
+        let target_is_brewing = world.as_deref().is_some_and(|w| {
+            crate::container::brewing::is_brewing_stand_block(
+                w.get_block_world(target_pos.0, target_pos.1, target_pos.2),
+            )
+        });
+        if target_is_brewing {
+            return self.eject_to_brewing_stand(pos, target_pos, dir, &source_metas);
+        }
         let Some(key) = resolve_pos(neighbors, offset(pos, dir)) else {
             return false;
         };
@@ -323,6 +337,55 @@ impl HopperState {
                     self.slots[slot] = ItemStack::EMPTY;
                     crate::world::block_entity::clear_item_meta_slot(pos, slot);
                 }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Pousse **un** item dans l'alambic situé dans la direction `facing`
+    /// (`BrewingStandBlockEntity` est un `WorldlyContainer` hors registre
+    /// générique) : face du dessus = ingrédient seul, face du bas = fioles +
+    /// ingrédient, faces latérales = fioles + carburant (ordre Venilla des
+    /// `getSlotsForFace`).
+    fn eject_to_brewing_stand(
+        &mut self,
+        pos: Pos,
+        target_pos: Pos,
+        dir: Direction,
+        source_metas: &[Option<ItemMeta>],
+    ) -> bool {
+        use crate::container::brewing;
+        let slots: &[usize] = match dir {
+            // Le hopper du dessus accède à la face haute : ingrédient (slot 3).
+            Direction::Down => &brewing::SLOTS_FOR_UP,
+            // Le hopper du dessous accède à la face basse.
+            Direction::Up => &brewing::SLOTS_FOR_DOWN,
+            Direction::North | Direction::South | Direction::West | Direction::East => {
+                &brewing::SLOTS_FOR_SIDES
+            }
+        };
+        let mut state = brewing::state_at(target_pos).unwrap_or_default();
+        for slot in 0..HOPPER_SLOTS {
+            if self.slots[slot].is_empty() {
+                continue;
+            }
+            let one = ItemStack { count: 1, ..self.slots[slot] };
+            let meta = source_metas
+                .get(slot)
+                .and_then(|m| m.as_ref())
+                .cloned()
+                .or_else(|| {
+                    crate::world::block_entity::raw_item_meta_at(pos, slot)
+                        .map(|tag| ItemMeta::from_nbt(&tag))
+                });
+            if brewing::insert_item_into_slots(&mut state, slots, one, meta.as_ref()) {
+                self.slots[slot].count -= 1;
+                if self.slots[slot].count == 0 {
+                    self.slots[slot] = ItemStack::EMPTY;
+                    crate::world::block_entity::clear_item_meta_slot(pos, slot);
+                }
+                brewing::store_state(target_pos, state);
                 return true;
             }
         }
@@ -377,6 +440,17 @@ impl HopperState {
         carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
         world: Option<&mut World>,
     ) -> bool {
+        // Alambic au-dessus : état hors registre générique mais `Container`
+        // (`BrewingStandBlockEntity`) prioritaire sur le wagonnet et les items.
+        let above = offset(pos, Direction::Up);
+        let above_is_brewing = world.as_deref().is_some_and(|w| {
+            crate::container::brewing::is_brewing_stand_block(
+                w.get_block_world(above.0, above.1, above.2),
+            )
+        });
+        if above_is_brewing {
+            return self.suck_from_brewing_above(pos, above);
+        }
         // `getContainerAt` ne retient le block entity que s'il implémente
         // `Container` (`ChestBlockEntity`, `HopperBlockEntity`, fourneau,
         // tonneau, distributeur/goutteur, boîte de shulker, juke-box,
@@ -474,6 +548,74 @@ impl HopperState {
 }
 
 impl HopperState {
+    /// `suckInItems` depuis un alambic au-dessus : `getSlotsForFace(DOWN)` =
+    /// fioles 0..2 puis ingrédient 3 (`canTakeItemThroughFace(3)` = bouteille
+    /// de verre uniquement). Un exemplaire par transfert, métadonnée `Potion`
+    /// de la fiole conservée dans la table du hopper.
+    fn suck_from_brewing_above(&mut self, pos: Pos, above: Pos) -> bool {
+        use crate::container::brewing;
+        let Some(mut state) = brewing::state_at(above) else {
+            return false;
+        };
+        let target_metas =
+            crate::container::block_entity_meta_at(pos).unwrap_or_default();
+        for &slot in &brewing::SLOTS_FOR_DOWN {
+            let stack = state.slot_stack(slot);
+            if stack.is_empty() {
+                continue;
+            }
+            if slot == brewing::SLOT_INGREDIENT
+                && crate::container::furnace::stack_name(stack) != Some("glass_bottle")
+            {
+                continue;
+            }
+            let meta = state.slot_meta(slot);
+            let Some((target_slot, fresh)) =
+                self.brewing_target_slot(stack, meta.as_ref(), &target_metas, pos)
+            else {
+                continue;
+            };
+            let Some((one, taken_meta)) = brewing::take_item_from_slot(&mut state, slot)
+            else {
+                continue;
+            };
+            if fresh {
+                self.slots[target_slot] = one;
+                store_hopper_meta(pos, target_slot, taken_meta);
+            } else {
+                self.slots[target_slot].count += one.count;
+            }
+            brewing::store_state(above, state);
+            return true;
+        }
+        false
+    }
+
+    /// Cherche un emplacement du hopper pour l'item venu de l'alambic en
+    /// respectant la taille maximale de pile (`Potion` non empilable) et les
+    /// métadonnées (`isSameItemSameTags`).
+    fn brewing_target_slot(
+        &self,
+        stack: ItemStack,
+        meta: Option<&ItemMeta>,
+        target_metas: &[Option<ItemMeta>],
+        pos: Pos,
+    ) -> Option<(usize, bool)> {
+        for i in 0..HOPPER_SLOTS {
+            let s = self.slots[i];
+            if s.is_empty() {
+                return Some((i, true));
+            }
+            if s.same_kind(stack)
+                && s.count < s.max_stack()
+                && tags_match(meta, None, target_metas, pos, i)
+            {
+                return Some((i, false));
+            }
+        }
+        None
+    }
+
     /// `HopperBlockEntity.getContainerAt` (branche entité) depuis
     /// `suckInItems` : cherche un wagonnet-conteneur (`chest_minecart`,
     /// `hopper_minecart`, `furnace_minecart`) dont l'AABB `0,98 × 0,7`
@@ -684,6 +826,73 @@ impl HopperState {
     }
 }
 
+/// `MinecartHopper.suckInItems` depuis un alambic au-dessus : prélève un
+/// exemplaire (`getSlotsForFace(DOWN)`, ingrédient bloqué sauf bouteille de
+/// verre) et l'insère dans le wagonnet en conservant le tag `Potion`.
+fn minecart_hopper_suck_from_brewing(
+    cart: &mut crate::world::vehicle::Minecart,
+    above: Pos,
+) -> bool {
+    use crate::container::brewing;
+    let Some(mut state) = brewing::state_at(above) else {
+        return false;
+    };
+    for &slot in &brewing::SLOTS_FOR_DOWN {
+        let stack = state.slot_stack(slot);
+        if stack.is_empty() {
+            continue;
+        }
+        if slot == brewing::SLOT_INGREDIENT
+            && crate::container::furnace::stack_name(stack) != Some("glass_bottle")
+        {
+            continue;
+        }
+        let meta = state.slot_meta(slot);
+        let mut target: Option<(usize, bool)> = None;
+        for i in 0..cart.inventory.len() {
+            let s = cart.inventory[i];
+            if s.is_empty() {
+                target = Some((i, true));
+                break;
+            }
+            if s.same_kind(stack)
+                && s.count < s.max_stack()
+                && cart.inventory_meta.get(i).and_then(|m| m.as_ref()).cloned() == meta
+                && cart
+                    .inventory_raw
+                    .get(i)
+                    .and_then(|r| r.as_ref())
+                    .is_none()
+            {
+                target = Some((i, false));
+                break;
+            }
+        }
+        let Some((target_slot, fresh)) = target else {
+            continue;
+        };
+        let Some((one, taken_meta)) = brewing::take_item_from_slot(&mut state, slot) else {
+            continue;
+        };
+        if fresh {
+            cart.inventory[target_slot] = one;
+            if target_slot >= cart.inventory_meta.len() {
+                cart.inventory_meta.resize(target_slot + 1, None);
+            }
+            cart.inventory_meta[target_slot] = taken_meta;
+            if target_slot >= cart.inventory_raw.len() {
+                cart.inventory_raw.resize(target_slot + 1, None);
+            }
+            cart.inventory_raw[target_slot] = None;
+        } else {
+            cart.inventory[target_slot].count += one.count;
+        }
+        brewing::store_state(above, state);
+        return true;
+    }
+    false
+}
+
 /// `MinecartHopper.suckInItems` : wagonnet-entonnoir (`5` slots).
 ///
 /// · `enabled == false` (rail activateur alimenté) : inerte ;
@@ -722,6 +931,15 @@ pub fn hopper_minecart_suck_with_world(
         (cart.position.y + 1.5).floor() as i32,
         cart.position.z.floor() as i32,
     );
+    // Alambic au-dessus : `BrewingStandBlockEntity` est un `WorldlyContainer`
+    // hors registre générique, prioritaire sur les items au sol.
+    if world.is_some_and(|w| {
+        crate::container::brewing::is_brewing_stand_block(
+            w.get_block_world(above.0, above.1, above.2),
+        )
+    }) {
+        return minecart_hopper_suck_from_brewing(cart, above);
+    }
     let partner = world.and_then(|w| {
         let block = w.get_block_world(above.0, above.1, above.2);
         if !crate::world::block_entity::chest::is_chest_block(block) {
@@ -907,6 +1125,20 @@ fn insert_cart_item(
         }
     }
     None
+}
+
+/// Écrit une métadonnée dans un emplacement du hopper (ou l'efface).
+fn store_hopper_meta(pos: Pos, slot: usize, meta: Option<ItemMeta>) {
+    if let Some(meta) = meta {
+        let mut metas = crate::container::block_entity_meta_at(pos).unwrap_or_default();
+        if metas.len() <= slot {
+            metas.resize(slot + 1, None);
+        }
+        metas[slot] = Some(meta);
+        crate::container::store_block_entity_meta(pos, metas);
+    } else {
+        crate::world::block_entity::clear_item_meta_slot(pos, slot);
+    }
 }
 
 /// Position de l'état cible : la position elle-même, ou la **clé canonique**
@@ -2100,4 +2332,154 @@ mod tests {
         }
         crate::container::clear_all_block_entity_meta();
     }
+    /// Alambic ↔ hopper : faces Vanilla (`getSlotsForFace`), conversions
+    /// fioles ↔ piles avec tag `Potion`, ingrédient non aspiré par le bas.
+    #[test]
+    fn hopper_pousse_et_aspire_l_alambic_avec_potion() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::container::brewing::{self, BrewedPotion, PotionForm, PotionKind, PotionVariant};
+        use crate::world::chunk::Chunk;
+        use crate::world::world::World;
+        use std::sync::{Arc, Mutex};
+
+        let pos = (2, 64, 2);
+        let stand = (2, 63, 2);
+        let side_pos = (1, 63, 2);
+        let below_pos = (2, 62, 2);
+        brewing::clear_state(stand);
+        let mut world = World::with_seed(7);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        let stand_id = crate::minecraft_data::id_by_name("brewing_stand").expect("brewing_stand");
+        world.set_block_world(stand.0, stand.1, stand.2, stand_id);
+        let mut map: HashMap<Pos, BlockEntity> = HashMap::new();
+        let item_id = |name: &str| crate::minecraft_data::item_id_u16(name).expect(name);
+
+        // Dessus → uniquement l'ingrédient (slot 3) : la verrue nether passe.
+        let wart = item_id("nether_wart");
+        let mut top = HopperState::default();
+        top.slots[0] = ItemStack::new_item(wart, 2);
+        top.tick_with_world(pos, &mut map, Some(&mut world));
+        let st = brewing::state_at(stand).expect("état alambic");
+        assert_eq!(st.ingredient, ItemStack::new_item(wart, 1));
+        assert_eq!(top.slots[0].count, 1);
+
+        // Dessus → une potion est refusée (pas d'ingrédient).
+        let potion_id = item_id("potion");
+        crate::world::block_entity::clear_item_meta_slot(pos, 0);
+        top.cooldown = 0;
+        top.slots[0] = ItemStack::new_item(potion_id, 1);
+        let mut meta = ItemMeta::default();
+        meta.potion = Some("minecraft:swiftness".to_string());
+        crate::container::store_block_entity_meta(pos, vec![Some(meta.clone())]);
+        top.tick_with_world(pos, &mut map, Some(&mut world));
+        assert_eq!(top.slots[0], ItemStack::new_item(potion_id, 1));
+        assert!(brewing::state_at(stand).unwrap().bottle(0).is_none());
+
+        // Côté → fiole 0 accepte la potion avec son tag `Potion`.
+        crate::world::block_entity::clear_item_meta_slot(pos, 0);
+        let mut side = HopperState::default();
+        side.facing = Direction::East;
+        side.slots[0] = ItemStack::new_item(potion_id, 1);
+        let mut long_meta = ItemMeta::default();
+        long_meta.potion = Some("minecraft:long_swiftness".to_string());
+        crate::container::store_block_entity_meta(side_pos, vec![Some(long_meta)]);
+        side.tick_with_world(side_pos, &mut map, Some(&mut world));
+        assert!(side.slots[0].is_empty());
+        assert_eq!(
+            brewing::state_at(stand).unwrap().bottle(0),
+            Some(BrewedPotion {
+                kind: PotionKind::Swiftness,
+                variant: PotionVariant::Long,
+                form: PotionForm::Drink,
+            })
+        );
+        crate::world::block_entity::clear_item_meta_slot(side_pos, 0);
+
+        // Côté → carburant dans le slot 4.
+        let blaze = item_id("blaze_powder");
+        let mut fuel_hopper = HopperState::default();
+        fuel_hopper.facing = Direction::East;
+        fuel_hopper.slots[0] = ItemStack::new_item(blaze, 2);
+        fuel_hopper.tick_with_world(side_pos, &mut map, Some(&mut world));
+        assert_eq!(brewing::state_at(stand).unwrap().fuel, ItemStack::new_item(blaze, 1));
+
+        // Dessous → aspiration fiole 0 avec métadonnée, ingrédient bloqué.
+        let mut bottom = HopperState::default();
+        bottom.tick_with_world(below_pos, &mut map, Some(&mut world));
+        assert_eq!(bottom.slots[0], ItemStack::new_item(potion_id, 1));
+        let hopper_meta = crate::container::block_entity_meta_at(below_pos)
+            .and_then(|m| m.into_iter().next().flatten())
+            .and_then(|m| m.potion);
+        assert_eq!(hopper_meta.as_deref(), Some("minecraft:long_swiftness"));
+        let st = brewing::state_at(stand).unwrap();
+        assert!(st.bottle(0).is_none());
+        assert_eq!(st.ingredient, ItemStack::new_item(wart, 1));
+        bottom.cooldown = 0;
+        bottom.tick_with_world(below_pos, &mut map, Some(&mut world));
+        assert!(bottom.slots[1].is_empty(), "ingrédient non aspiré par le bas");
+        assert_eq!(brewing::state_at(stand).unwrap().ingredient, ItemStack::new_item(wart, 1));
+
+        brewing::clear_state(stand);
+        crate::world::block_entity::clear_item_meta(pos);
+        crate::world::block_entity::clear_item_meta(side_pos);
+        crate::world::block_entity::clear_item_meta(below_pos);
+    }
+
+    /// Wagonnet-entonnoir sous un alambic : prélève la fiole et son tag
+    /// `Potion` ; un ingrédient n'est pas prélevé (slot 3 = bouteille vide).
+    #[test]
+    fn wagonnet_entonnoir_aspire_l_alambic() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::container::brewing::{self, BrewedPotion, PotionForm, PotionKind, PotionVariant};
+        use crate::world::chunk::Chunk;
+        use crate::world::vehicle::{Minecart, MinecartKind};
+        use crate::world::world::World;
+        use cgmath::Vector3;
+        use std::sync::{Arc, Mutex};
+
+        let stand = (2, 63, 2);
+        brewing::clear_state(stand);
+        let mut world = World::with_seed(8);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        let stand_id = crate::minecraft_data::id_by_name("brewing_stand").expect("brewing_stand");
+        world.set_block_world(stand.0, stand.1, stand.2, stand_id);
+        let mut st = brewing::BrewingState::new();
+        st.set_bottle(
+            0,
+            Some(BrewedPotion {
+                kind: PotionKind::Swiftness,
+                variant: PotionVariant::Strong,
+                form: PotionForm::Drink,
+            }),
+        );
+        let wart = crate::minecraft_data::item_id_u16("nether_wart").unwrap();
+        st.set_ingredient(ItemStack::new_item(wart, 1));
+        brewing::store_state(stand, st);
+
+        let mut cart = Minecart::new(MinecartKind::Hopper, Vector3::new(2.5, 62.0, 2.5));
+        let mut items = Vec::new();
+        assert!(hopper_minecart_suck_with_world(&mut cart, &mut items, Some(&world)));
+        let potion_id = crate::minecraft_data::item_id_u16("potion").unwrap();
+        assert_eq!(cart.inventory[0], ItemStack::new_item(potion_id, 1));
+        assert_eq!(
+            cart.inventory_meta[0]
+                .as_ref()
+                .and_then(|m| m.potion.as_deref()),
+            Some("minecraft:strong_swiftness")
+        );
+        let st = brewing::state_at(stand).unwrap();
+        assert!(st.bottle(0).is_none());
+        assert_eq!(st.ingredient, ItemStack::new_item(wart, 1));
+
+        // Plus rien d'aspirable (ingrédient bloqué) : l'ingrédient reste.
+        let mut cart2 = Minecart::new(MinecartKind::Hopper, Vector3::new(2.5, 62.0, 2.5));
+        assert!(!hopper_minecart_suck_with_world(&mut cart2, &mut items, Some(&world)));
+        assert_eq!(brewing::state_at(stand).unwrap().ingredient, ItemStack::new_item(wart, 1));
+        brewing::clear_state(stand);
+    }
+
 }

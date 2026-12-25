@@ -2,6 +2,47 @@
 
 ## [Unreleased]
 
+### Alambic : potions consommables et transferts (hoppers, goutteurs, wagonnets-entonnoirs)
+- **Tag `Potion` des fioles** : `BrewedPotion::registry_name`/`potion_meta` et
+  `from_item_meta` (relit `Potion` avec `long_`/`strong_`, eau par défaut si
+  absent/inconnu ; `from_item_meta` remplace le repli « eau » de `stations`).
+  `Container::slot_meta` dérive désormais une métadonnée possédée pour les
+  fioles de l'alambic ; `set_slot_meta` met à jour la potion brassée, le
+  transfert rapide (`quick_move`) et le clic (`reconcile_click_meta`)
+  propagent le tag. Corrige un bug visible : une potion brassée sortie de
+  l'alambic (curseur, inventaire, shift-clic) était une `potion` sans
+  `Potion` et ne donnait aucun effet à la boisson.
+  `station_set_slot` ne rétrograde plus une fiole existante en eau lors des
+  réécritures globales de `quick_move`.
+- **Faces et emplacements Vanilla** : `SLOTS_FOR_UP` (`[3]`),
+  `SLOTS_FOR_DOWN` (`[0,1,2,3]`), `SLOTS_FOR_SIDES` (`[0,1,2,4]`),
+  `can_place_in_slot` (`PotionBrewing.isIngredient`, poudre de blaze,
+  fioles vides), `insert_item_into_slots` (empilement ingrédient/carburant) et
+  `take_item_from_slot` (tag `Potion` sur les fioles) dans `container::brewing`.
+- **Hoppers** (`world/block_entity/hopper.rs`) : poussée dans un alambic dans
+  la direction `facing` (face opposée) et aspiration depuis un alambic
+  au-dessus (`SLOTS_FOR_DOWN`, slot 3 uniquement bouteille de verre), avec
+  priorité sur les wagonnets/items comme `getContainerAt` ; un alambic
+  au-dessus bloque aussi le repli sur les `ItemEntity`. Métadonnée `Potion`
+  conservée dans la table du hopper.
+- **Wagonnet-entonnoir** : même détection d'un alambic au-dessus et
+  prélèvement d'un exemplaire avec `Potion` conservé dans
+  `inventory_meta`.
+- **Goutteur** : insertion dans un alambic devant selon la face opposée au
+  `facing` ; refus sans éjection (la pile reste dans le goutteur) ; tag
+  `Potion` de la pile source transmis.
+- **Tests** : `potion_meta_allers_retour_noms_registre`,
+  `potion_brasse_conserve_son_effet_jusqu_a_la_consommation`,
+  `brewing_quick_move_and_state_round_trip` (métadonnées),
+  `hopper_pousse_et_aspire_l_alambic_avec_potion`,
+  `wagonnet_entonnoir_aspire_l_alambic`,
+  `dropper_insere_dans_l_alambic_selon_la_face`.
+- **Écarts restants** : métadonnées d'ingrédient/carburant non conservées ;
+  fiole de verre vide non représentable ; potions personnalisées
+  (`CustomPotionEffects`) non portées par `BrewedPotion` ; le goutteur ne
+  transmet pas la face aux autres conteneurs `WorldlyContainer` (comportement
+  antérieur inchangé).
+
 ### Animations : coup de mêlée des mobs (`swingTime` / `attackAnim`)
 - **`LivingEntity.swing` / `updateSwingTime` / `getAttackAnim`** portés sur
   `Mob` : champs `swing_time`, `swinging`, `attack_anim`, `o_attack_anim` ;

@@ -8797,7 +8797,7 @@ impl App {
     /// ragoûts (`BowlFoodItem`/`SuspiciousStewItem` rendent un bol, le ragoût
     /// suspect applique ses effets `Effects` NBT), fruit du chorus
     /// (téléportation aléatoire ±8 + cooldown 20 ticks).
-    fn finish_eating(&mut self) {
+    pub(crate) fn finish_eating(&mut self) {
         let stack = self.inventory.selected_stack();
         let meta = self.inventory.held_meta().cloned();
         let name = if stack.item {

@@ -504,7 +504,7 @@ pub fn draw_creative(
                 if hovered && !carrying && !stack.is_empty() {
                     tooltip = Some(tooltip_lines_meta(
                         stack,
-                        c.slot_meta(SlotRef::Player(index), inv),
+                        c.slot_meta(SlotRef::Player(index), inv).as_ref(),
                     ));
                 }
             }

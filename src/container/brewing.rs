@@ -8,17 +8,35 @@
 //     glowstone, corruption œil d'araignée fermenté, splash/lingering).
 //
 // Les effets sont exposés sous forme d'[`ActiveEffect`] (durée en ticks,
-// amplificateur 0 = niveau I). Aucun rendu, aucun texte : uniquement les
-// données et les règles nécessaires au câblage futur.
+// amplificateur 0 = niveau I). Aucun rendu, aucun texte.
+//
+// Conteneur (1.20.1) : `slot_stack`/`slot_meta`/`can_place_in_slot` et
+// `insert_item_into_slots`/`take_item_from_slot` exposent les 5 emplacements
+// (`SLOTS_FOR_UP`/`SLOTS_FOR_DOWN`/`SLOTS_FOR_SIDES`) pour les hoppers,
+// goutteurs et wagonnets-entonnoirs. Les fioles portent le tag NBT `Potion`
+// (`BrewedPotion::potion_meta`, relu par `from_item_meta`), ce qui rend la
+// potion brassée consommable une fois sortie de l'alambic.
+//
+// Écarts documentés : les métadonnées d'un ingrédient/carburant et une fiole
+// de verre vide ne sont pas représentées ; les potions personnalisées
+// (`CustomPotionEffects`) ne sont pas conservées par le modèle
+// `BrewedPotion` (fallback eau).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::entity::effect::ActiveEffect;
 use crate::inventory::ItemStack;
+use crate::minecraft_data::ItemMeta;
 use crate::saves::{SavedBlockEntity, SavedStack};
 use crate::world::block_entity::Pos;
 
+/// `BrewingStandBlockEntity.SLOTS_FOR_UP` : accès par le dessus (ingrédient).
+pub const SLOTS_FOR_UP: [usize; 1] = [3];
+/// `BrewingStandBlockEntity.SLOTS_FOR_DOWN` : accès par le dessous.
+pub const SLOTS_FOR_DOWN: [usize; 4] = [0, 1, 2, 3];
+/// `BrewingStandBlockEntity.SLOTS_FOR_SIDES` : accès latéral.
+pub const SLOTS_FOR_SIDES: [usize; 4] = [0, 1, 2, 4];
 /// Emplacement de la première fiole.
 pub const SLOT_BOTTLE_0: usize = 0;
 /// Emplacement de la deuxième fiole.
@@ -130,6 +148,53 @@ impl PotionKind {
     fn from_code(code: i64) -> Option<Self> {
         Self::ALL.get(usize::try_from(code).ok()?).copied()
     }
+
+    /// Nom de base du registre (`Potions.AWKWARD` → `awkward`), sans
+    /// variante `long_`/`strong_`.
+    pub fn base_name(self) -> &'static str {
+        match self {
+            PotionKind::Water => "water",
+            PotionKind::Mundane => "mundane",
+            PotionKind::Thick => "thick",
+            PotionKind::Awkward => "awkward",
+            PotionKind::NightVision => "night_vision",
+            PotionKind::Invisibility => "invisibility",
+            PotionKind::Leaping => "leaping",
+            PotionKind::Slowness => "slowness",
+            PotionKind::Swiftness => "swiftness",
+            PotionKind::Healing => "healing",
+            PotionKind::Harming => "harming",
+            PotionKind::Poison => "poison",
+            PotionKind::Regeneration => "regeneration",
+            PotionKind::FireResistance => "fire_resistance",
+            PotionKind::WaterBreathing => "water_breathing",
+            PotionKind::Strength => "strength",
+            PotionKind::Weakness => "weakness",
+            PotionKind::Luck => "luck",
+            PotionKind::SlowFalling => "slow_falling",
+            PotionKind::TurtleMaster => "turtle_master",
+        }
+    }
+
+    /// Potion de base à partir de son nom court (sans variante).
+    fn from_base_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.base_name() == name)
+    }
+}
+
+/// Relit un nom de potion du registre (`minecraft:long_swiftness` → Swiftness
+/// + Long). `None` si le nom est inconnu.
+pub fn parse_potion_name(name: &str) -> Option<(PotionKind, PotionVariant)> {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    if let Some(rest) = name.strip_prefix("long_") {
+        let kind = PotionKind::from_base_name(rest)?;
+        return has_long(kind).then_some((kind, PotionVariant::Long));
+    }
+    if let Some(rest) = name.strip_prefix("strong_") {
+        let kind = PotionKind::from_base_name(rest)?;
+        return has_strong(kind).then_some((kind, PotionVariant::Strong));
+    }
+    PotionKind::from_base_name(name).map(|kind| (kind, PotionVariant::Normal))
 }
 
 /// Variante de durée d'une potion.
@@ -208,6 +273,40 @@ impl BrewedPotion {
             .and_then(|id| u16::try_from(id).ok())
             .map(|id| ItemStack::new_item(id, 1))
             .unwrap_or(ItemStack::EMPTY)
+    }
+
+    /// Nom du registre Vanilla (`swiftness`, `long_swiftness`,
+    /// `strong_swiftness`…).
+    pub fn registry_name(&self) -> String {
+        let base = self.kind.base_name();
+        match self.variant {
+            PotionVariant::Normal => base.to_string(),
+            PotionVariant::Long => format!("long_{base}"),
+            PotionVariant::Strong => format!("strong_{base}"),
+        }
+    }
+
+    /// Métadonnées d'item correspondantes : `PotionUtils.setPotion` écrit le
+    /// tag `Potion` (`minecraft:swiftness`).
+    pub fn potion_meta(&self) -> ItemMeta {
+        let mut meta = ItemMeta::default();
+        meta.potion = Some(format!("minecraft:{}", self.registry_name()));
+        meta
+    }
+
+    /// Relit une potion depuis une pile et ses métadonnées (`Potion` absent
+    /// ou inconnu → potion d'eau, comme le repli historique de ce moteur).
+    pub fn from_item_meta(stack: ItemStack, meta: Option<&ItemMeta>) -> Option<Self> {
+        let form = potion_form(stack)?;
+        let (kind, variant) = meta
+            .and_then(|m| m.potion.as_deref())
+            .and_then(parse_potion_name)
+            .unwrap_or((PotionKind::Water, PotionVariant::Normal));
+        Some(Self {
+            kind,
+            variant,
+            form,
+        })
     }
 
     /// Vrai pour l'eau et les bases sans effet (Mundane/Thick/Awkward).
@@ -471,7 +570,168 @@ impl Default for BrewingState {
     }
 }
 
+/// Vrai si l'id de bloc est un alambic (`minecraft:brewing_stand`).
+pub fn is_brewing_stand_block(block: u16) -> bool {
+    crate::minecraft_data::block_name(block) == "brewing_stand"
+}
+
+/// `HopperBlockEntity.tryMoveInItem` côté alambic : tente d'insérer `stack`
+/// (déjà réduit à l'exemplaire déplacé) dans le premier emplacement de
+/// `slots` qui l'accepte (`canPlaceItem`, puis case vide ou empilement
+/// compatible pour ingrédient/carburant, comme Vanilla).
+pub fn insert_item_into_slots(
+    state: &mut BrewingState,
+    slots: &[usize],
+    stack: ItemStack,
+    meta: Option<&ItemMeta>,
+) -> bool {
+    if stack.is_empty() {
+        return false;
+    }
+    for &slot in slots {
+        if !state.can_place_in_slot(slot, stack) {
+            continue;
+        }
+        let current = state.slot_stack(slot);
+        if current.is_empty() {
+            if state.set_slot_stack(slot, stack, meta) {
+                return true;
+            }
+        } else if matches!(slot, SLOT_INGREDIENT | SLOT_FUEL)
+            && current.same_kind(stack)
+        {
+            let room = current.max_stack().saturating_sub(current.count);
+            let moved = stack.count.min(room);
+            if moved > 0 {
+                let mut merged = current;
+                merged.count += moved;
+                if state.set_slot_stack(slot, merged, None) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Retire un exemplaire d'un emplacement de l'alambic (`tryTakeInItemFromSlot`)
+/// avec la métadonnée d'item correspondante (tag `Potion` pour les fioles).
+pub fn take_item_from_slot(
+    state: &mut BrewingState,
+    slot: usize,
+) -> Option<(ItemStack, Option<ItemMeta>)> {
+    match slot {
+        0..=2 => {
+            let potion = state.bottle(slot)?;
+            state.set_bottle(slot, None);
+            Some((potion.to_stack(), Some(potion.potion_meta())))
+        }
+        SLOT_INGREDIENT => {
+            if state.ingredient.is_empty() {
+                return None;
+            }
+            let one = ItemStack { count: 1, ..state.ingredient };
+            state.ingredient.count -= 1;
+            if state.ingredient.count == 0 {
+                state.ingredient = ItemStack::EMPTY;
+            }
+            Some((one, None))
+        }
+        SLOT_FUEL => {
+            if state.fuel.is_empty() {
+                return None;
+            }
+            let one = ItemStack { count: 1, ..state.fuel };
+            state.fuel.count -= 1;
+            if state.fuel.count == 0 {
+                state.fuel = ItemStack::EMPTY;
+            }
+            Some((one, None))
+        }
+        _ => None,
+    }
+}
+
 impl BrewingState {
+    /// Pile d'un emplacement du conteneur (0..=2 fioles, 3 ingrédient,
+    /// 4 carburant), pour les transferts hopper/goutteur/wagonnet.
+    pub fn slot_stack(&self, slot: usize) -> ItemStack {
+        match slot {
+            0..=2 => self
+                .bottle(slot)
+                .map(|p| p.to_stack())
+                .unwrap_or(ItemStack::EMPTY),
+            SLOT_INGREDIENT => self.ingredient,
+            SLOT_FUEL => self.fuel,
+            _ => ItemStack::EMPTY,
+        }
+    }
+
+    /// Métadonnées d'item d'un emplacement (fioles : tag `Potion` dérivé de
+    /// l'état ; ingrédient/carburant : aucune métadonnée conservée ici).
+    pub fn slot_meta(&self, slot: usize) -> Option<ItemMeta> {
+        match slot {
+            0..=2 => self.bottle(slot).map(|p| p.potion_meta()),
+            _ => None,
+        }
+    }
+
+    /// `BrewingStandBlockEntity.canPlaceItem` pour un emplacement.
+    ///
+    /// Écart documenté : une fiole de verre vide n'est pas représentable dans
+    /// `bottles` et n'est donc pas acceptée par ce prédicat.
+    pub fn can_place_in_slot(&self, slot: usize, stack: ItemStack) -> bool {
+        match slot {
+            SLOT_INGREDIENT => is_ingredient(stack),
+            SLOT_FUEL => is_fuel(stack),
+            0..=2 => {
+                self.bottle(slot).is_none()
+                    && is_potion(stack)
+            }
+            _ => false,
+        }
+    }
+
+    /// Écrit une pile dans un emplacement en convertissant les fioles avec
+    /// leurs métadonnées `Potion` (retourne vrai si accepté).
+    pub fn set_slot_stack(
+        &mut self,
+        slot: usize,
+        stack: ItemStack,
+        meta: Option<&ItemMeta>,
+    ) -> bool {
+        if stack.is_empty() {
+            match slot {
+                0..=2 => self.set_bottle(slot, None),
+                SLOT_INGREDIENT => self.ingredient = ItemStack::EMPTY,
+                SLOT_FUEL => self.fuel = ItemStack::EMPTY,
+                _ => return false,
+            }
+            return true;
+        }
+        match slot {
+            0..=2 => {
+                if self.bottle(slot).is_some() {
+                    return false;
+                }
+                let Some(potion) = BrewedPotion::from_item_meta(stack, meta) else {
+                    return false;
+                };
+                self.set_bottle(slot, Some(potion));
+                true
+            }
+            SLOT_INGREDIENT => {
+                self.ingredient = stack;
+                true
+            }
+            SLOT_FUEL => {
+                self.fuel = stack;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Alambic vide.
     pub fn new() -> Self {
         Self {
@@ -1037,6 +1297,52 @@ mod tests {
             .into_iter()
             .map(|e| (e.id, e.amplifier, e.duration))
             .collect()
+    }
+
+    #[test]
+    fn potion_meta_allers_retour_noms_registre() {
+        assert!(data(), "données Prismarine requises");
+        for &kind in &PotionKind::ALL {
+            for &variant in &PotionVariant::ALL {
+                if variant == PotionVariant::Long && !has_long(kind) {
+                    continue;
+                }
+                if variant == PotionVariant::Strong && !has_strong(kind) {
+                    continue;
+                }
+                for &form in &PotionForm::ALL {
+                    let potion = BrewedPotion { kind, variant, form };
+                    let meta = potion.potion_meta();
+                    let name = meta.potion.as_deref().expect("Potion");
+                    assert!(name.starts_with("minecraft:"));
+                    let parsed = BrewedPotion::from_item_meta(potion.to_stack(), Some(&meta))
+                        .expect("forme potion");
+                    assert_eq!(parsed, potion, "{name} doit se relire");
+                }
+            }
+        }
+        // Nom court accepté, absence de tag → eau, nom inconnu → eau.
+        let stack = item("splash_potion", 1);
+        let mut meta = ItemMeta::default();
+        meta.potion = Some("strong_swiftness".to_string());
+        let parsed = BrewedPotion::from_item_meta(stack, Some(&meta)).unwrap();
+        assert_eq!(
+            parsed,
+            BrewedPotion {
+                kind: PotionKind::Swiftness,
+                variant: PotionVariant::Strong,
+                form: PotionForm::Splash,
+            }
+        );
+        let water = BrewedPotion::from_item_meta(stack, None).unwrap();
+        assert_eq!(water, BrewedPotion { form: PotionForm::Splash, ..BrewedPotion::WATER });
+        let mut bad = ItemMeta::default();
+        bad.potion = Some("strong_healing_bogus".to_string());
+        assert_eq!(
+            BrewedPotion::from_item_meta(stack, Some(&bad)).unwrap(),
+            water
+        );
+        assert_eq!(parse_potion_name("minecraft:long_healing"), None);
     }
 
     #[test]

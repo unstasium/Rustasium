@@ -206,7 +206,21 @@ impl Container {
         match slot {
             SlotRef::EnchantItem => self.enchanting.set_item(stack),
             SlotRef::EnchantLapis => self.enchanting.set_lapis(stack),
-            SlotRef::Brew(i) if i < 3 => self.brewing.set_bottle(i, potion_from_stack(stack)),
+            SlotRef::Brew(i) if i < 3 => {
+                if stack.is_empty() {
+                    self.brewing.set_bottle(i, None);
+                } else if self
+                    .brewing
+                    .bottle(i)
+                    .is_some_and(|current| current.to_stack().same_kind(stack))
+                {
+                    // Même item potion/splash/lingering : ne pas rétrograder
+                    // l'effet en eau lors d'une réécriture de tous les slots
+                    // (quick move) ; le tag `Potion` est réconcilié à part.
+                } else {
+                    self.brewing.set_bottle(i, potion_from_stack(stack));
+                }
+            }
             SlotRef::Brew(3) => self.brewing.set_ingredient(stack),
             SlotRef::Brew(4) => self.brewing.set_fuel(stack),
             SlotRef::StonecutterInput => self.stonecutter.set_input(stack),
@@ -624,11 +638,7 @@ fn potion_stack(potion: Option<BrewedPotion>) -> ItemStack {
 }
 
 fn potion_from_stack(stack: ItemStack) -> Option<BrewedPotion> {
-    brewing::potion_form(stack).map(|form| BrewedPotion {
-        kind: PotionKind::Water,
-        variant: PotionVariant::Normal,
-        form,
-    })
+    BrewedPotion::from_item_meta(stack, None)
 }
 
 /// Transfert rapide (shift-clic) d'une station. `stacks` suit [`Container::menu_slots`].

@@ -2741,7 +2741,7 @@ pub fn draw_container(
     }) {
         let stack = c.slot_stack(gs.slot, inv);
         if !stack.is_empty() {
-            let mut meta = c.slot_meta(gs.slot, inv).cloned();
+            let mut meta = c.slot_meta(gs.slot, inv);
             if meta.is_none() && gs.slot == SlotRef::VillagerResult {
                 meta = c
                     .merchant
