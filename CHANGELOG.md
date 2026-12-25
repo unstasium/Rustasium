@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Distributeur : équipement d'armure sur les mobs (`ArmorItem.dispenseArmor`)
+- **`App::resolve_dispenser_armor`** résout désormais les demandes sur les
+  **mobs** dans le bloc devant après les armor stands : premier mob dont
+  `Mob.canTakeItem` est vrai (`can_pick_up_loot` + emplacement vide), avec
+  surcharges `Panda`/`Fox`/`Dolphin` (main principale uniquement, donc jamais
+  armure/tête) et `Allay` (faux). Succès = `setItemSlot`, `setDropChance(2,0)`
+  sur le slot, `setPersistenceRequired`, consommation d'un exemplaire et sons
+  `dispense` (+ `fail` → `dispense` en mode optionnel) et `equip_sound`
+  (`item.armor.equip_*`/`equip_generic`) ; échec = éjection par défaut ou tête
+  conservée.
+- **`Mob`** : nouveaux champs `can_pick_up_loot` (vrai pour pilleur, piglins,
+  villageois, renard, dauphin et panda adulte) et `persistence_required`
+  (respecté par `spawn::despawn_far`), relus/écrits en NBT Java
+  (`CanPickUpLoot`/`PersistenceRequired`, import/export) et persistés dans
+  `SavedMob` (`Option<bool>` rétrocompatibles) ; le ramassage nourriture du
+  panda exige `can_pick_up_loot`.
+- **Écarts restants documentés** : tirages aléatoires `canPickUpLoot` des
+  zombies/squelettes au `finalizeSpawn` (difficulté) non modélisés ;
+  `firstTick` de `LivingEntity.onEquipItem` non modélisé (le son
+  d'équipement est joué) ; les armor stands sont prioritaires sur les mobs
+  dans l'ordre de résolution de l'app.
+
 ### Chats et ocelots : buts félins, animations et attaque (`Cat`/`Ocelot`)
 - **État chat** (`CatState`) : `IS_LYING`/`RELAX_STATE_ONE`, animations
   `lieDownAmount`/`lieDownAmountTail`/`relaxStateOneAmount` (et `*O`),

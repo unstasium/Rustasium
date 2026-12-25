@@ -2748,6 +2748,9 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
     );
     nbt.set("Health", Tag::Float(mob.health));
     nbt.set("OnGround", Tag::Byte(mob.on_ground as i8));
+    // `Mob.addAdditionalSaveData` (Mob.java:359-362).
+    nbt.set("CanPickUpLoot", Tag::Byte(mob.can_pick_up_loot as i8));
+    nbt.set("PersistenceRequired", Tag::Byte(mob.persistence_required as i8));
     nbt.set(
         "Age",
         Tag::Int(if mob.kind == MobKind::Tadpole {
@@ -2844,16 +2847,14 @@ fn repeated_list(elem_type: u8, item: Tag, n: usize) -> Tag {
 }
 
 /// Template minimal par type pour un nouveau mob (aucun `raw`) : base NBT de
-/// [`mob_entity_nbt`] + `PersistenceRequired`.
+/// [`mob_entity_nbt`] (+ `DragonPhase`/`Invul` pour les boss).
 ///
 /// [`mob_entity_nbt`] écrit déjà `ArmorItems` (4 compounds vides) /
-/// `HandItems` (2 compounds vides) et `ArmorDropChances`/`HandDropChances`
-/// (0.085), comme `Mob.java:359-405` (`addAdditionalSaveData`), y compris
-/// l'équipement runtime éventuel. `PersistenceRequired` = 0
-/// (`Mob.java:362`).
+/// `HandItems` (2 compounds vides), `ArmorDropChances`/`HandDropChances`
+/// (0.085), `CanPickUpLoot` et `PersistenceRequired` (état runtime),
+/// comme `Mob.java:359-405` (`addAdditionalSaveData`).
 pub fn new_mob_nbt(uuid: [i32; 4], mob: &Mob) -> Tag {
     let mut nbt = mob_entity_nbt(None, uuid, mob);
-    nbt.set("PersistenceRequired", Tag::Byte(0));
     // Boss générés (`/summon`/œuf) : phase initiale Vanilla. Les compteurs de
     // mort/phase seront réécrits par le runtime Java s'il les modélise un jour ;
     // l'import les préserve tels quels.

@@ -198,16 +198,15 @@
 //     `pending_dispenser_spawn_eggs` fait jouer un son d'ambiance par l'app
 //     (comme `EntityType.create` → `Mob.playAmbientSound`, donc conforme au
 //     spawn Vanilla) ;
-//   · **équipement d'armure sur mobs** : la demande est mise en file dans
-//     [`take_dispenser_mob_armor`] (même `DispenserArmorRequest` que les
-//     armor stands) mais `App::resolve_dispenser_armor` ne résout encore que
-//     les armor stands ; `Mob.canPickUpLoot()` n'est pas un champ de `Mob`
-//     (les sélections aléatoires de `finalizeSpawn` zombies/squelettes et les
-//     vrais `canPickUpLoot` des piglins/villageois ne sont pas modélisés) ;
-//     le son d'équipement (`request.equip_sound`, `item.armor.equip_*`) et
-//     `EquipmentDropChance`/`setPersistenceRequired` ne sont pas encore
-//     appliqués par l'app ; `firstTick` de `LivingEntity.onEquipItem` non
-//     modélisé ;
+//   · **équipement d'armure sur mobs** : porté (`App::resolve_dispenser_armor`
+//     résout armor stands puis `Mob.canTakeItem` : emplacement vide +
+//     `canPickUpLoot`, surcharges `Panda`/`Fox`/`Dolphin` main principale
+//     seulement et `Allay` faux) avec `setDropChance(slot, 2.0)`,
+//     `setPersistenceRequired()` et son `request.equip_sound` ; les tirages
+//     aléatoires de `canPickUpLoot` des zombies/squelettes au `finalizeSpawn`
+//     ne sont pas modélisés (`can_pick_up_loot` vrai pour pilleur, piglins,
+//     villageois, renard, dauphin et panda adulte) ; `firstTick` de
+//     `LivingEntity.onEquipItem` non modélisé (le son d'équipement est joué) ;
 //   · **sellage des animaux non-équidés** (cochon, strider, chameau) :
 //     `horse_saddled` n'existe pas pour ces espèces (son `entity.pig.saddle`
 //     absent) ; harnais de cheval/lama : inexistant en 1.20.1 (ajouté plus
@@ -2432,10 +2431,9 @@ fn queue_armor_dispense(
         optional,
         equip_sound,
     };
-    // Miroir module pour les mobs (`App::mobs`) : l'app doit résoudre la
-    // demande sur les armor stands ET les mobs (`Mob.canTakeItem` = slot vide
-    // && `canPickUpLoot`) ; en attendant le câblage, `pending_dispenser_armor`
-    // reste la file lue par `App::resolve_dispenser_armor`.
+    // Miroir module pour les mobs (`App::mobs`) ; l'app résout la demande
+    // sur les armor stands ET les mobs (`Mob.canTakeItem` = slot vide
+    // && `canPickUpLoot`) via `pending_dispenser_armor`.
     DISPENSER_MOB_ARMOR.with(|slot| slot.borrow_mut().push(request.clone()));
     world.pending_dispenser_armor.push(request);
     if optional {

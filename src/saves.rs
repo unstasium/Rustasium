@@ -2404,6 +2404,13 @@ pub struct SavedMob {
     pub armor_drop_chances: Vec<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hand_drop_chances: Vec<f32>,
+    /// `Mob.canPickUpLoot` / `Mob.persistenceRequired` (`NBT
+    /// CanPickUpLoot`/`PersistenceRequired`) — `None` pour les anciennes
+    /// sauvegardes (défaut de l'espèce conservé).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_pick_up_loot: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_required: Option<bool>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -3610,6 +3617,8 @@ impl SavedMob {
             },
             armor_drop_chances: mob.equipment.armor_drop_chances.to_vec(),
             hand_drop_chances: mob.equipment.hand_drop_chances.to_vec(),
+            can_pick_up_loot: Some(mob.can_pick_up_loot),
+            persistence_required: Some(mob.persistence_required),
             extra: HashMap::new(),
         }
     }
@@ -3704,6 +3713,12 @@ impl SavedMob {
         mob.hurt_time = self.hurt_time;
         mob.death_time = self.death_time;
         mob.death_loot_dropped = self.death_loot_dropped;
+        if let Some(v) = self.can_pick_up_loot {
+            mob.can_pick_up_loot = v;
+        }
+        if let Some(v) = self.persistence_required {
+            mob.persistence_required = v;
+        }
         mob.fire_ticks = self.fire_ticks;
         if let Some(tag) = self
             .active_effects_nbt

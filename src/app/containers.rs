@@ -3848,7 +3848,7 @@ impl App {
                 DispenserEquipSlot::MainHand => EquipSlot::MainHand,
                 DispenserEquipSlot::OffHand => EquipSlot::OffHand,
             };
-            let Some(index) = self.worlds.armor_stands.iter().position(|stand| {
+            let stand_index = self.worlds.armor_stands.iter().position(|stand| {
                 let a = stand.aabb();
                 let intersects = a.max.x > fx
                     && a.min.x < fx + 1.0
@@ -3859,34 +3859,67 @@ impl App {
                 intersects
                     && !stand.has_item_in_slot(equip_slot)
                     && !stand.is_disabled(equip_slot)
-            }) else {
-                if !req.optional {
-                    Self::dispenser_consume_one(req.dispenser, req.slot);
-                    let ent = crate::world::block_entity::dispenser::make_dispensed_item(
-                        req.dispenser,
-                        req.facing,
-                        req.item,
-                        &mut self.rng,
-                    );
-                    self.items.push(ent);
+            });
+            if let Some(index) = stand_index {
+                let stand = &mut self.worlds.armor_stands[index];
+                let equipped = match equip_slot {
+                    EquipSlot::Feet => &mut stand.equipment.feet,
+                    EquipSlot::Legs => &mut stand.equipment.legs,
+                    EquipSlot::Chest => &mut stand.equipment.chest,
+                    EquipSlot::Head => &mut stand.equipment.head,
+                    EquipSlot::MainHand => &mut stand.equipment.main_hand,
+                    EquipSlot::OffHand => &mut stand.equipment.off_hand,
+                };
+                equipped.stack = req.item;
+                equipped.meta = req.meta;
+                equipped.raw = None;
+                Self::dispenser_consume_one(req.dispenser, req.slot);
+                if req.optional {
+                    Self::replace_dispenser_fail_sound(sounds, req.dispenser);
                 }
+                // `LivingEntity.onEquipItem` : son d'équipement joué à
+                // l'entité (premier tick non modélisé).
+                sounds.push((front, req.equip_sound, 1.0, 1.0));
                 continue;
-            };
-            let stand = &mut self.worlds.armor_stands[index];
-            let equipped = match equip_slot {
-                EquipSlot::Feet => &mut stand.equipment.feet,
-                EquipSlot::Legs => &mut stand.equipment.legs,
-                EquipSlot::Chest => &mut stand.equipment.chest,
-                EquipSlot::Head => &mut stand.equipment.head,
-                EquipSlot::MainHand => &mut stand.equipment.main_hand,
-                EquipSlot::OffHand => &mut stand.equipment.off_hand,
-            };
-            equipped.stack = req.item;
-            equipped.meta = req.meta;
-            equipped.raw = None;
-            Self::dispenser_consume_one(req.dispenser, req.slot);
-            if req.optional {
-                Self::replace_dispenser_fail_sound(sounds, req.dispenser);
+            }
+            // Mobs : `ArmorItem.dispenseArmor` prend la première `LivingEntity`
+            // du bloc devant (`canTakeItem` = emplacement vide + canPickUpLoot ;
+            // `Panda`/`Fox`/`Dolphin`/`Allay` refusent les armures/têtes).
+            let mob_index = self.mobs.iter().position(|mob| {
+                if mob.discarded {
+                    return false;
+                }
+                let a = mob.aabb();
+                let intersects = a.max.x > fx
+                    && a.min.x < fx + 1.0
+                    && a.max.y > fy
+                    && a.min.y < fy + 1.0
+                    && a.max.z > fz
+                    && a.min.z < fz + 1.0;
+                intersects && mob.can_take_dispensed_armor(req.equip_slot)
+            });
+            if let Some(index) = mob_index {
+                self.mobs[index].equip_dispensed_armor(
+                    req.equip_slot,
+                    req.item,
+                    req.meta,
+                );
+                Self::dispenser_consume_one(req.dispenser, req.slot);
+                if req.optional {
+                    Self::replace_dispenser_fail_sound(sounds, req.dispenser);
+                }
+                sounds.push((front, req.equip_sound, 1.0, 1.0));
+                continue;
+            }
+            if !req.optional {
+                Self::dispenser_consume_one(req.dispenser, req.slot);
+                let ent = crate::world::block_entity::dispenser::make_dispensed_item(
+                    req.dispenser,
+                    req.facing,
+                    req.item,
+                    &mut self.rng,
+                );
+                self.items.push(ent);
             }
         }
     }
@@ -10741,6 +10774,79 @@ mod tests {
             }
             other => panic!("distributeur attendu, obtenu {other:?}"),
         }
+        block_entity::forget(pos);
+    }
+
+    /// `ArmorItem.dispenseArmor` sur un mob : un pilleur (`canPickUpLoot`)
+    /// devant le distributeur reçoit l'armure, avec `dropChance` 2,0,
+    /// persistance, son d'équipement + `dispense` et consommation ; un panda
+    /// (surcharge `canTakeItem` main principale) refuse et l'armure est
+    /// éjectée.
+    #[test]
+    fn dispenser_armor_equips_mob_pickup_loot_and_refuses_panda() {
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        let pos: Pos = (450, 300, 420);
+        let front = (450, 300, 421);
+        let center = cgmath::Vector3::new(front.0 as f32 + 0.5, front.1 as f32, front.2 as f32 + 0.5);
+        let mut rng = 0x4242u32;
+        let pillager = Mob::new(MobKind::Pillager, center, &mut rng);
+        assert!(pillager.can_pick_up_loot);
+        app.mobs.push(pillager);
+        dispenser_store(pos, "south", "diamond_helmet");
+        dispenser_try_dispense(&app, pos, "south");
+        let (requests, mut sounds) = {
+            let mut world = app.world.lock().expect("monde");
+            (world.take_dispenser_armor(), world.take_dispenser_sounds())
+        };
+        assert_eq!(requests.len(), 1);
+        app.resolve_dispenser_armor(requests, &mut sounds);
+        let helmet = crate::minecraft_data::item_id_u16("diamond_helmet").unwrap();
+        let mob = &app.mobs[0];
+        assert!(
+            mob.equipment.head.stack.item && mob.equipment.head.stack.id == helmet,
+            "casque équipé sur le pilleur"
+        );
+        assert_eq!(mob.equipment.head.drop_chance, 2.0);
+        assert_eq!(mob.equipment.armor_drop_chances[3], 2.0);
+        assert!(mob.persistence_required, "setPersistenceRequired");
+        // NBT Java + sauvegarde native conservent les deux drapeaux.
+        let nbt = crate::world::java_entity::new_mob_nbt([1; 4], mob);
+        assert_eq!(nbt.get("PersistenceRequired").and_then(|t| t.as_i8()), Some(1));
+        assert_eq!(nbt.get("CanPickUpLoot").and_then(|t| t.as_i8()), Some(1));
+        let saved = crate::saves::SavedMob::from_mob(mob);
+        let back = saved.to_mob(&mut rng).expect("mob relu");
+        assert!(back.persistence_required);
+        assert!(back.can_pick_up_loot);
+        assert!(app.items.is_empty(), "aucune éjection");
+        assert!(sounds
+            .iter()
+            .any(|(p, n, _, _)| *p == pos && *n == "block.dispenser.dispense"));
+        assert!(sounds
+            .iter()
+            .any(|(_, n, _, _)| *n == "item.armor.equip_diamond"));
+        match block_entity::get(pos) {
+            Some(BlockEntity::Dispenser(d)) => assert!(d.is_empty(), "casque consommé"),
+            other => panic!("distributeur attendu, obtenu {other:?}"),
+        }
+
+        // Panda : `canTakeItem` refuse les armures → éjection par défaut.
+        app.mobs.clear();
+        app.items.clear();
+        let panda = Mob::new(MobKind::Panda, center, &mut rng);
+        app.mobs.push(panda);
+        dispenser_set_slot(pos, "diamond_helmet");
+        dispenser_try_dispense(&app, pos, "south");
+        let (requests, mut sounds) = {
+            let mut world = app.world.lock().expect("monde");
+            (world.take_dispenser_armor(), world.take_dispenser_sounds())
+        };
+        app.resolve_dispenser_armor(requests, &mut sounds);
+        assert_eq!(app.items.len(), 1, "casque éjecté");
+        assert_eq!(app.items[0].item_id, helmet);
+        assert!(app.mobs[0].equipment.head.is_empty());
         block_entity::forget(pos);
     }
 

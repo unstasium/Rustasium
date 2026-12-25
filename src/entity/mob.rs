@@ -4131,6 +4131,13 @@ pub struct Mob {
     /// `FlyingPathNavigation` simplifiée (cible + `speedModifier`, cf.
     /// `pathfinding.rs`) pour les buts volants (perroquet, wither).
     pub fly_nav: super::pathfinding::FlyingPathNavigation,
+    /// `Mob.canPickUpLoot()` (1.20.1) : capacité de ramasser/porter (espèces
+    /// déterministes ; les tirages aléatoires zombie/squelette restent un
+    /// écart documenté).
+    pub can_pick_up_loot: bool,
+    /// `Mob.persistenceRequired` (`setPersistenceRequired`) : jamais
+    /// désépawné (`spawn::despawn_far`).
+    pub persistence_required: bool,
     /// `Creeper.DATA_IS_POWERED` (Creeper.java:46, 181-183) : foudre.
     pub powered: bool,
     /// `Creeper.explosionRadius` (Creeper.java:51, 103, 114-116).
@@ -6449,6 +6456,16 @@ impl Mob {
             bat,
             flying_control,
             fly_nav: super::pathfinding::FlyingPathNavigation::new(),
+            can_pick_up_loot: matches!(
+                kind,
+                MobKind::Pillager
+                    | MobKind::Piglin
+                    | MobKind::PiglinBrute
+                    | MobKind::Villager
+                    | MobKind::Fox
+                    | MobKind::Dolphin
+            ) || (kind == MobKind::Panda && !baby),
+            persistence_required: false,
             powered: false,
             explosion_radius: CREEPER_EXPLOSION_RADIUS,
             world_thundering: false,
@@ -7638,7 +7655,11 @@ impl Mob {
     /// item bambou/gâteau → la pile entière est prise et marquée comme butin
     /// garanti (`setGuaranteedDrop(MAINHAND)`).
     pub fn panda_try_pick_up_stack(&mut self, stack: ItemStack) -> bool {
-        if self.kind != MobKind::Panda || !self.equipment.main_hand.is_empty() || stack.is_empty() {
+        if self.kind != MobKind::Panda
+            || !self.can_pick_up_loot
+            || !self.equipment.main_hand.is_empty()
+            || stack.is_empty()
+        {
             return false;
         }
         let name = if stack.item {
@@ -7655,6 +7676,76 @@ impl Mob {
         self.equipment.main_hand.drop_chance = 2.0;
         self.equipment.hand_drop_chances[0] = 2.0;
         true
+    }
+
+    /// `Mob.canTakeItem` (Mob.java:1064-1067) pour `ArmorItem.dispenseArmor` :
+    /// emplacement vide + `canPickUpLoot`, avec les surcharges de `Panda`/
+    /// `Fox`/`Dolphin` (main principale uniquement → jamais une pièce
+    /// d'armure/tête) et `Allay` (`false`).
+    pub fn can_take_dispensed_armor(
+        &self,
+        slot: crate::world::block_entity::dispenser::DispenserEquipSlot,
+    ) -> bool {
+        use crate::world::block_entity::dispenser::DispenserEquipSlot as Slot;
+        if matches!(self.kind, MobKind::Allay | MobKind::Panda | MobKind::Fox | MobKind::Dolphin)
+        {
+            return false;
+        }
+        if !self.can_pick_up_loot || self.is_dead() {
+            return false;
+        }
+        match slot {
+            Slot::Feet => self.equipment.feet.is_empty(),
+            Slot::Legs => self.equipment.legs.is_empty(),
+            Slot::Chest => self.equipment.chest.is_empty(),
+            Slot::Head => self.equipment.head.is_empty(),
+            Slot::MainHand => self.equipment.main_hand.is_empty(),
+            Slot::OffHand => self.equipment.off_hand.is_empty(),
+        }
+    }
+
+    /// `ArmorItem.dispenseArmor` sur un `Mob` : `setItemSlot(slot, item)`,
+    /// `setDropChance(slot, 2.0F)` et `setPersistenceRequired()`.
+    pub fn equip_dispensed_armor(
+        &mut self,
+        slot: crate::world::block_entity::dispenser::DispenserEquipSlot,
+        item: ItemStack,
+        meta: Option<ItemMeta>,
+    ) {
+        use crate::world::block_entity::dispenser::DispenserEquipSlot as Slot;
+        let mut apply = |slot_equipped: &mut EquippedItem| {
+            slot_equipped.stack = item;
+            slot_equipped.meta = meta;
+            slot_equipped.raw = None;
+            slot_equipped.drop_chance = 2.0;
+        };
+        match slot {
+            Slot::Feet => {
+                apply(&mut self.equipment.feet);
+                self.equipment.armor_drop_chances[0] = 2.0;
+            }
+            Slot::Legs => {
+                apply(&mut self.equipment.legs);
+                self.equipment.armor_drop_chances[1] = 2.0;
+            }
+            Slot::Chest => {
+                apply(&mut self.equipment.chest);
+                self.equipment.armor_drop_chances[2] = 2.0;
+            }
+            Slot::Head => {
+                apply(&mut self.equipment.head);
+                self.equipment.armor_drop_chances[3] = 2.0;
+            }
+            Slot::MainHand => {
+                apply(&mut self.equipment.main_hand);
+                self.equipment.hand_drop_chances[0] = 2.0;
+            }
+            Slot::OffHand => {
+                apply(&mut self.equipment.off_hand);
+                self.equipment.hand_drop_chances[1] = 2.0;
+            }
+        }
+        self.persistence_required = true;
     }
 
     /// `Panda.afterSneeze` : signale aux autres pandas proches de sauter
@@ -17048,6 +17139,14 @@ impl Mob {
             .and_then(|t| t.as_i8())
             .map(|v| v != 0)
             .unwrap_or(false);
+        // `Mob.readAdditionalSaveData` (Mob.java:435-438) :
+        // `CanPickUpLoot` / `PersistenceRequired` (absents = défaut conservé).
+        if let Some(v) = raw.get("CanPickUpLoot").and_then(|t| t.as_i8()) {
+            self.can_pick_up_loot = v != 0;
+        }
+        if let Some(v) = raw.get("PersistenceRequired").and_then(|t| t.as_i8()) {
+            self.persistence_required = v != 0;
+        }
         // `Bat.readAdditionalSaveData` (Bat.java:183-186) : `BatFlags`.
         if let Some(bat) = self.bat.as_mut() {
             if let Some(flags) = raw.get("BatFlags").and_then(|t| t.as_i8()) {
