@@ -17,17 +17,28 @@
 // (`BrewedPotion::potion_meta`, relu par `from_item_meta`), ce qui rend la
 // potion brassée consommable une fois sortie de l'alambic.
 //
-// Écarts documentés : les métadonnées d'un ingrédient/carburant et une fiole
-// de verre vide ne sont pas représentées ; les potions personnalisées
-// (`CustomPotionEffects`) ne sont pas conservées par le modèle
-// `BrewedPotion` (fallback eau).
+// Fidélité Vanilla (1.20.1) :
+//   · une fiole de verre vide (`glass_bottle`) est acceptée dans les
+//     emplacements 0..=2 (`BrewingStandBlockEntity.isBottleItem` /
+//     `canPlaceItem`) et peut être retirée/brassée comme dans le jeu ;
+//   · `PotionBrewing.mix` ne réécrit que le tag `Potion` de la pile : les
+//     `CustomPotionEffects` et `CustomPotionColor` d'une potion personnalisée
+//     sont conservés à travers toutes les transformations (poudre à canon,
+//     souffle de dragon, redstone, glowstone, œil d'araignée fermenté…),
+//     via [`PotionExtras`] attachés à chaque fiole ;
+//   · les métadonnées d'item de l'ingrédient et du carburant (`ItemMeta`)
+//     suivent les transferts (conteneur, hopper, goutteur, wagonnet) et la
+//     persistance, comme les fioles.
+//
+// Écarts documentés : aucun comportement Vanilla non porté dans ce module
+// (les particules de l'alambic restent hors périmètre, côté rendu).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::entity::effect::ActiveEffect;
 use crate::inventory::ItemStack;
-use crate::minecraft_data::ItemMeta;
+use crate::minecraft_data::{ItemMeta, PotionEffectInstance};
 use crate::saves::{SavedBlockEntity, SavedStack};
 use crate::world::block_entity::Pos;
 
@@ -226,6 +237,45 @@ impl PotionVariant {
     }
 }
 
+/// Données personnalisées portées par une fiole en plus de la potion de base
+/// (`PotionUtils.TAG_CUSTOM_POTION_EFFECTS` / `TAG_CUSTOM_POTION_COLOR`).
+///
+/// Vanilla (`PotionBrewing.mix`) ne touche qu'au tag `Potion` : ces données
+/// suivent donc toutes les transformations de brassage et de forme.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PotionExtras {
+    /// `CustomPotionEffects` (`MobEffectInstance.save`).
+    pub custom_effects: Vec<PotionEffectInstance>,
+    /// `CustomPotionColor` (RGB 24 bits).
+    pub custom_color: Option<i32>,
+}
+
+/// Extras vides par défaut (référence statique pour les accesseurs).
+static DEFAULT_EXTRAS: PotionExtras = PotionExtras {
+    custom_effects: Vec::new(),
+    custom_color: None,
+};
+
+impl PotionExtras {
+    pub fn is_empty(&self) -> bool {
+        self.custom_effects.is_empty() && self.custom_color.is_none()
+    }
+
+    /// Extrait les champs personnalisés d'une métadonnée d'item.
+    pub fn from_meta(meta: &ItemMeta) -> Self {
+        Self {
+            custom_effects: meta.custom_potion_effects.clone(),
+            custom_color: meta.custom_potion_color,
+        }
+    }
+
+    /// Écrit ces champs dans une métadonnée d'item (sans toucher au `Potion`).
+    pub fn apply_to_meta(&self, meta: &mut ItemMeta) {
+        meta.custom_potion_effects = self.custom_effects.clone();
+        meta.custom_potion_color = self.custom_color;
+    }
+}
+
 /// Une potion complète : effet, variante et forme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BrewedPotion {
@@ -294,6 +344,14 @@ impl BrewedPotion {
         meta
     }
 
+    /// Métadonnées complètes d'une fiole : tag `Potion` + données
+    /// personnalisées (`CustomPotionEffects`/`CustomPotionColor`).
+    pub fn potion_meta_with_extras(&self, extras: &PotionExtras) -> ItemMeta {
+        let mut meta = self.potion_meta();
+        extras.apply_to_meta(&mut meta);
+        meta
+    }
+
     /// Relit une potion depuis une pile et ses métadonnées (`Potion` absent
     /// ou inconnu → potion d'eau, comme le repli historique de ce moteur).
     pub fn from_item_meta(stack: ItemStack, meta: Option<&ItemMeta>) -> Option<Self> {
@@ -307,6 +365,17 @@ impl BrewedPotion {
             variant,
             form,
         })
+    }
+
+    /// Relit une potion **et ses données personnalisées** depuis une pile et
+    /// ses métadonnées.
+    pub fn from_item_meta_with_extras(
+        stack: ItemStack,
+        meta: Option<&ItemMeta>,
+    ) -> Option<(Self, PotionExtras)> {
+        let potion = Self::from_item_meta(stack, meta)?;
+        let extras = meta.map(PotionExtras::from_meta).unwrap_or_default();
+        Some((potion, extras))
     }
 
     /// Vrai pour l'eau et les bases sans effet (Mundane/Thick/Awkward).
@@ -431,6 +500,24 @@ pub fn potion_effects(kind: PotionKind, variant: PotionVariant) -> Vec<ActiveEff
 /// potion à boire en potion jetable et le souffle de dragon transforme une
 /// potion jetable en potion persistante.
 pub fn brew_result(input: BrewedPotion, ingredient: ItemStack) -> Option<BrewedPotion> {
+    brew_result_with_extras(input, &PotionExtras::default(), ingredient)
+        .map(|(potion, _)| potion)
+}
+
+/// Variante fidèle de `PotionBrewing.mix` : `PotionUtils.setPotion` ne réécrit
+/// que le tag `Potion`, donc les `CustomPotionEffects`/`CustomPotionColor`
+/// (portés par `extras`) survivent à toutes les transformations de base, de
+/// variante et de forme.
+pub fn brew_result_with_extras(
+    input: BrewedPotion,
+    extras: &PotionExtras,
+    ingredient: ItemStack,
+) -> Option<(BrewedPotion, PotionExtras)> {
+    let potion = brew_base_result(input, ingredient)?;
+    Some((potion, extras.clone()))
+}
+
+fn brew_base_result(input: BrewedPotion, ingredient: ItemStack) -> Option<BrewedPotion> {
     let name = item_name(ingredient)?;
     // Conversions de forme (conteneur).
     match name {
@@ -552,12 +639,22 @@ fn compatible_variant(kind: PotionKind, wanted: PotionVariant) -> PotionVariant 
 /// État complet d'un alambic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrewingState {
-    /// Trois fioles (aucune n'est obligatoire).
+    /// Trois fioles (aucune n'est obligatoire ; une fiole peut aussi être une
+    /// bouteille de verre vide, cf. `glass_bottles`).
     pub bottles: [Option<BrewedPotion>; 3],
+    /// Données personnalisées (`CustomPotionEffects`/`Color`) de chaque fiole.
+    pub bottle_extras: [PotionExtras; 3],
+    /// Emplacements 0..=2 occupés par une **bouteille de verre vide**
+    /// (`Items.GLASS_BOTTLE`, `isBottleItem` mais sans brassage possible).
+    pub glass_bottles: [bool; 3],
     /// Ingrédient courant.
     pub ingredient: ItemStack,
+    /// Métadonnées d'item de l'ingrédient (`BrewingStandBlockEntity` slots 3).
+    pub ingredient_meta: Option<ItemMeta>,
     /// Carburant : poudre de blaze.
     pub fuel: ItemStack,
+    /// Métadonnées d'item du carburant (slot 4).
+    pub fuel_meta: Option<ItemMeta>,
     /// Brassages restants dans la poudre de blaze courante.
     pub fuel_uses: u32,
     /// Progression du brassage (400 → 0).
@@ -605,7 +702,11 @@ pub fn insert_item_into_slots(
             if moved > 0 {
                 let mut merged = current;
                 merged.count += moved;
-                if state.set_slot_stack(slot, merged, None) {
+                // Le tag de la pile présente reste celui du slot (Vanilla
+                // n'empile que des piles au NBT identique) ; à défaut on
+                // reprend celui de la pile insérée.
+                let merged_meta = state.slot_meta(slot).or_else(|| meta.cloned());
+                if state.set_slot_stack(slot, merged, merged_meta.as_ref()) {
                     return true;
                 }
             }
@@ -622,34 +723,58 @@ pub fn take_item_from_slot(
 ) -> Option<(ItemStack, Option<ItemMeta>)> {
     match slot {
         0..=2 => {
-            let potion = state.bottle(slot)?;
-            state.set_bottle(slot, None);
-            Some((potion.to_stack(), Some(potion.potion_meta())))
+            if let Some(potion) = state.bottle(slot) {
+                let meta = state.bottle_meta(slot);
+                state.clear_slot(slot);
+                return Some((potion.to_stack(), meta));
+            }
+            if state.glass_bottles.get(slot).copied().unwrap_or(false) {
+                state.clear_slot(slot);
+                return Some((glass_bottle_stack(), None));
+            }
+            None
         }
         SLOT_INGREDIENT => {
             if state.ingredient.is_empty() {
                 return None;
             }
             let one = ItemStack { count: 1, ..state.ingredient };
+            let meta = state.ingredient_meta.clone();
             state.ingredient.count -= 1;
             if state.ingredient.count == 0 {
                 state.ingredient = ItemStack::EMPTY;
+                state.ingredient_meta = None;
             }
-            Some((one, None))
+            Some((one, meta))
         }
         SLOT_FUEL => {
             if state.fuel.is_empty() {
                 return None;
             }
             let one = ItemStack { count: 1, ..state.fuel };
+            let meta = state.fuel_meta.clone();
             state.fuel.count -= 1;
             if state.fuel.count == 0 {
                 state.fuel = ItemStack::EMPTY;
+                state.fuel_meta = None;
             }
-            Some((one, None))
+            Some((one, meta))
         }
         _ => None,
     }
+}
+
+/// Pile d'une bouteille de verre vide (`Items.GLASS_BOTTLE`).
+pub fn glass_bottle_stack() -> ItemStack {
+    crate::minecraft_data::item_id_by_name("glass_bottle")
+        .and_then(|id| u16::try_from(id).ok())
+        .map(|id| ItemStack::new_item(id, 1))
+        .unwrap_or(ItemStack::EMPTY)
+}
+
+/// Vrai si la pile est une bouteille de verre vide.
+pub fn is_glass_bottle(stack: ItemStack) -> bool {
+    !stack.is_empty() && item_name(stack) == Some("glass_bottle")
 }
 
 impl BrewingState {
@@ -660,6 +785,13 @@ impl BrewingState {
             0..=2 => self
                 .bottle(slot)
                 .map(|p| p.to_stack())
+                .or_else(|| {
+                    self.glass_bottles
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(false)
+                        .then(glass_bottle_stack)
+                })
                 .unwrap_or(ItemStack::EMPTY),
             SLOT_INGREDIENT => self.ingredient,
             SLOT_FUEL => self.fuel,
@@ -667,28 +799,61 @@ impl BrewingState {
         }
     }
 
-    /// Métadonnées d'item d'un emplacement (fioles : tag `Potion` dérivé de
-    /// l'état ; ingrédient/carburant : aucune métadonnée conservée ici).
+    /// Métadonnées d'item d'un emplacement (fioles : tag `Potion` + données
+    /// personnalisées ; ingrédient/carburant : leur `ItemMeta` conservé).
     pub fn slot_meta(&self, slot: usize) -> Option<ItemMeta> {
         match slot {
-            0..=2 => self.bottle(slot).map(|p| p.potion_meta()),
+            0..=2 => self.bottle_meta(slot),
+            SLOT_INGREDIENT => self.ingredient_meta.clone(),
+            SLOT_FUEL => self.fuel_meta.clone(),
             _ => None,
         }
     }
 
+    /// Métadonnées complètes d'une fiole (tag `Potion` + effets/couleur
+    /// personnalisés), `None` si l'emplacement est vide ou une bouteille nue.
+    pub fn bottle_meta(&self, slot: usize) -> Option<ItemMeta> {
+        self.bottle(slot)
+            .map(|p| p.potion_meta_with_extras(self.bottle_extras.get(slot).unwrap_or(&PotionExtras::default())))
+    }
+
+    /// Données personnalisées de la fiole `slot`.
+    pub fn bottle_extras(&self, slot: usize) -> &PotionExtras {
+        self.bottle_extras.get(slot).unwrap_or(&DEFAULT_EXTRAS)
+    }
+
     /// `BrewingStandBlockEntity.canPlaceItem` pour un emplacement.
     ///
-    /// Écart documenté : une fiole de verre vide n'est pas représentable dans
-    /// `bottles` et n'est donc pas acceptée par ce prédicat.
+    /// Les emplacements 0..=2 acceptent les potions **et** la bouteille de
+    /// verre vide (`isBottleItem` : `Items.GLASS_BOTTLE` inclus en 1.20.1).
     pub fn can_place_in_slot(&self, slot: usize, stack: ItemStack) -> bool {
         match slot {
             SLOT_INGREDIENT => is_ingredient(stack),
             SLOT_FUEL => is_fuel(stack),
             0..=2 => {
                 self.bottle(slot).is_none()
-                    && is_potion(stack)
+                    && !self.glass_bottles.get(slot).copied().unwrap_or(false)
+                    && (is_potion(stack) || is_glass_bottle(stack))
             }
             _ => false,
+        }
+    }
+
+    /// Vide complètement une fiole (potions, extras et bouteille de verre).
+    pub fn clear_slot(&mut self, slot: usize) {
+        if slot < 3 {
+            self.bottles[slot] = None;
+            self.bottle_extras[slot] = PotionExtras::default();
+            self.glass_bottles[slot] = false;
+        }
+    }
+
+    /// Place une bouteille de verre vide dans `slot` (0..=2).
+    pub fn set_glass_bottle(&mut self, slot: usize, present: bool) {
+        if slot < 3 {
+            self.bottles[slot] = None;
+            self.bottle_extras[slot] = PotionExtras::default();
+            self.glass_bottles[slot] = present;
         }
     }
 
@@ -702,30 +867,47 @@ impl BrewingState {
     ) -> bool {
         if stack.is_empty() {
             match slot {
-                0..=2 => self.set_bottle(slot, None),
-                SLOT_INGREDIENT => self.ingredient = ItemStack::EMPTY,
-                SLOT_FUEL => self.fuel = ItemStack::EMPTY,
+                0..=2 => self.clear_slot(slot),
+                SLOT_INGREDIENT => {
+                    self.ingredient = ItemStack::EMPTY;
+                    self.ingredient_meta = None;
+                }
+                SLOT_FUEL => {
+                    self.fuel = ItemStack::EMPTY;
+                    self.fuel_meta = None;
+                }
                 _ => return false,
             }
             return true;
         }
         match slot {
             0..=2 => {
-                if self.bottle(slot).is_some() {
+                if self.bottle(slot).is_some()
+                    || self.glass_bottles.get(slot).copied().unwrap_or(false)
+                {
                     return false;
                 }
-                let Some(potion) = BrewedPotion::from_item_meta(stack, meta) else {
+                if is_glass_bottle(stack) {
+                    self.set_glass_bottle(slot, true);
+                    return true;
+                }
+                let Some((potion, extras)) = BrewedPotion::from_item_meta_with_extras(stack, meta)
+                else {
                     return false;
                 };
-                self.set_bottle(slot, Some(potion));
+                self.bottles[slot] = Some(potion);
+                self.bottle_extras[slot] = extras;
+                self.glass_bottles[slot] = false;
                 true
             }
             SLOT_INGREDIENT => {
                 self.ingredient = stack;
+                self.ingredient_meta = meta.cloned();
                 true
             }
             SLOT_FUEL => {
                 self.fuel = stack;
+                self.fuel_meta = meta.cloned();
                 true
             }
             _ => false,
@@ -736,17 +918,47 @@ impl BrewingState {
     pub fn new() -> Self {
         Self {
             bottles: [None, None, None],
+            bottle_extras: [
+                PotionExtras::default(),
+                PotionExtras::default(),
+                PotionExtras::default(),
+            ],
+            glass_bottles: [false; 3],
             ingredient: ItemStack::EMPTY,
+            ingredient_meta: None,
             fuel: ItemStack::EMPTY,
+            fuel_meta: None,
             fuel_uses: 0,
             brew_time: 0,
         }
     }
 
-    /// Place une fiole dans `slot` (0..=2).
+    /// Place une fiole dans `slot` (0..=2). Efface les données personnalisées
+    /// et une éventuelle bouteille de verre ; pour conserver les extras,
+    /// utiliser [`Self::set_bottle_with_extras`].
     pub fn set_bottle(&mut self, slot: usize, potion: Option<BrewedPotion>) {
-        if let Some(cell) = self.bottles.get_mut(slot) {
-            *cell = potion;
+        if slot < 3 {
+            self.bottles[slot] = potion;
+            self.bottle_extras[slot] = PotionExtras::default();
+            self.glass_bottles[slot] = false;
+        }
+    }
+
+    /// Place une fiole avec ses données personnalisées.
+    pub fn set_bottle_with_extras(
+        &mut self,
+        slot: usize,
+        potion: Option<BrewedPotion>,
+        extras: PotionExtras,
+    ) {
+        if slot < 3 {
+            self.bottles[slot] = potion;
+            self.bottle_extras[slot] = if potion.is_some() {
+                extras
+            } else {
+                PotionExtras::default()
+            };
+            self.glass_bottles[slot] = false;
         }
     }
 
@@ -755,14 +967,16 @@ impl BrewingState {
         self.bottles.get(slot).copied().flatten()
     }
 
-    /// Change l'ingrédient.
+    /// Change l'ingrédient (sans métadonnées).
     pub fn set_ingredient(&mut self, ingredient: ItemStack) {
         self.ingredient = ingredient;
+        self.ingredient_meta = None;
     }
 
-    /// Change le carburant.
+    /// Change le carburant (sans métadonnées).
     pub fn set_fuel(&mut self, fuel: ItemStack) {
         self.fuel = fuel;
+        self.fuel_meta = None;
     }
 
     /// Vrai si au moins une fiole peut être transformée par l'ingrédient.
@@ -844,14 +1058,21 @@ impl BrewingState {
 
     fn finish_brew(&mut self) {
         let ingredient = self.ingredient;
-        for bottle in self.bottles.iter_mut().flatten() {
-            if let Some(out) = brew_result(*bottle, ingredient) {
-                *bottle = out;
+        for slot in 0..3 {
+            let Some(bottle) = self.bottles[slot] else {
+                continue;
+            };
+            if let Some((out, extras)) =
+                brew_result_with_extras(bottle, &self.bottle_extras[slot], ingredient)
+            {
+                self.bottles[slot] = Some(out);
+                self.bottle_extras[slot] = extras;
             }
         }
         self.ingredient.count = self.ingredient.count.saturating_sub(1);
         if self.ingredient.count == 0 {
             self.ingredient = ItemStack::EMPTY;
+            self.ingredient_meta = None;
         }
     }
 }
@@ -973,19 +1194,27 @@ pub fn tick_states() {
 impl BrewingState {
     /// Vide les fioles, l'ingrédient et le carburant (drop à la casse).
     pub fn drain(&mut self) -> Vec<ItemStack> {
+        self.drain_with_meta().into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// Variante de [`Self::drain`] conservant les métadonnées d'item (potions
+    /// personnalisées, NBT d'ingrédient/carburant) pour le largage au sol.
+    pub fn drain_with_meta(&mut self) -> Vec<(ItemStack, Option<ItemMeta>)> {
         let mut out = Vec::new();
         for i in 0..3 {
             if let Some(potion) = self.bottle(i) {
-                out.push(potion.to_stack());
+                out.push((potion.to_stack(), self.bottle_meta(i)));
+            } else if self.glass_bottles.get(i).copied().unwrap_or(false) {
+                out.push((glass_bottle_stack(), None));
             }
-            self.set_bottle(i, None);
+            self.clear_slot(i);
         }
         if !self.ingredient.is_empty() {
-            out.push(self.ingredient);
+            out.push((self.ingredient, self.ingredient_meta.take()));
             self.ingredient = ItemStack::EMPTY;
         }
         if !self.fuel.is_empty() {
-            out.push(self.fuel);
+            out.push((self.fuel, self.fuel_meta.take()));
             self.fuel = ItemStack::EMPTY;
         }
         self.fuel_uses = 0;
@@ -995,33 +1224,41 @@ impl BrewingState {
 
     /// Forme persistée (`block_entities.json`, format 1).
     ///
-    /// `slots[0..3]` portent les fioles comme piles de potion (id d'item),
-    /// `slots[3]` l'ingrédient et `slots[4]` le carburant ; `data` conserve la
-    /// progression, les usages de poudre et le type exact de chaque potion
-    /// (effet + variante + forme).
+    /// `slots[0..3]` portent les fioles (potions ou bouteilles de verre vides)
+    /// avec leurs métadonnées complètes (`Potion` + `CustomPotionEffects` +
+    /// `Color`), `slots[3]` l'ingrédient et `slots[4]` le carburant avec leurs
+    /// `ItemMeta` ; `data` conserve la progression, les usages de poudre et le
+    /// type exact de chaque potion (effet + variante + forme).
     pub fn to_saved(&self, pos: Pos) -> SavedBlockEntity {
         let side_metas = crate::container::block_entity_meta_at(pos);
         let mut slots: Vec<Option<SavedStack>> = Vec::with_capacity(5);
-        let mut save_slot = |index: usize, stack: ItemStack| {
-            let meta = side_metas
-                .as_ref()
-                .and_then(|metas| metas.get(index))
-                .and_then(|m| m.as_ref());
-            let raw = crate::world::block_entity::raw_item_meta_at(pos, index);
-            slots.push(SavedStack::from_stack_with_meta(
-                stack,
-                meta,
-                raw.as_ref(),
-            ));
-        };
-        for (index, potion) in self.bottles.iter().enumerate() {
-            save_slot(
-                index,
-                potion.map(|p| p.to_stack()).unwrap_or(ItemStack::EMPTY),
-            );
+        let mut save_slot =
+            |index: usize, stack: ItemStack, meta: Option<ItemMeta>, legacy_side: bool| {
+                let old_meta = side_metas
+                    .as_ref()
+                    .and_then(|metas| metas.get(index))
+                    .and_then(|m| m.as_ref());
+                let effective_meta = meta
+                    .as_ref()
+                    .or_else(|| legacy_side.then_some(old_meta).flatten());
+                let raw = crate::world::block_entity::raw_item_meta_at(pos, index);
+                slots.push(SavedStack::from_stack_with_meta(
+                    stack,
+                    effective_meta,
+                    raw.as_ref(),
+                ));
+            };
+        for i in 0..3 {
+            let stack = self.slot_stack(i);
+            save_slot(i, stack, self.bottle_meta(i), false);
         }
-        save_slot(SLOT_INGREDIENT, self.ingredient);
-        save_slot(SLOT_FUEL, self.fuel);
+        save_slot(
+            SLOT_INGREDIENT,
+            self.ingredient,
+            self.ingredient_meta.clone(),
+            true,
+        );
+        save_slot(SLOT_FUEL, self.fuel, self.fuel_meta.clone(), true);
         let mut data = HashMap::new();
         data.insert("brew_time".to_string(), self.brew_time as i64);
         data.insert("fuel_uses".to_string(), self.fuel_uses as i64);
@@ -1070,23 +1307,6 @@ impl BrewingState {
             .get("fuel_uses")
             .and_then(|&v| u32::try_from(v).ok())
             .unwrap_or(0);
-        for i in 0..3 {
-            let decoded = saved
-                .data
-                .get(&format!("bottle{i}"))
-                .copied()
-                .and_then(decode_potion);
-            let from_stack = saved_slot(&saved.slots, i)
-                .and_then(potion_form)
-                .map(|form| BrewedPotion {
-                    kind: PotionKind::Water,
-                    variant: PotionVariant::Normal,
-                    form,
-                });
-            state.set_bottle(i, decoded.or(from_stack));
-        }
-        state.ingredient = saved_slot(&saved.slots, SLOT_INGREDIENT).unwrap_or(ItemStack::EMPTY);
-        state.fuel = saved_slot(&saved.slots, SLOT_FUEL).unwrap_or(ItemStack::EMPTY);
         // Métadonnées d'item (`ItemMeta` + compound brut) : `slots[i].meta`
         // prioritaire sur l'ancienne table `metas`, réalignée sur
         // `slots[i].damage` (même règle que `block_entity::import_all`).
@@ -1106,6 +1326,37 @@ impl BrewingState {
                 crate::world::block_entity::set_raw_item_meta(pos, slot, tag);
             }
         }
+        for i in 0..3 {
+            let stack = saved_slot(&saved.slots, i);
+            if stack.is_some_and(is_glass_bottle) {
+                state.set_glass_bottle(i, true);
+                continue;
+            }
+            let decoded = saved
+                .data
+                .get(&format!("bottle{i}"))
+                .copied()
+                .and_then(decode_potion);
+            let from_stack = stack.and_then(potion_form).map(|form| BrewedPotion {
+                kind: PotionKind::Water,
+                variant: PotionVariant::Normal,
+                form,
+            });
+            if let Some(potion) = decoded.or(from_stack) {
+                let extras = metas
+                    .get(i)
+                    .and_then(|m| m.as_ref())
+                    .map(PotionExtras::from_meta)
+                    .unwrap_or_default();
+                state.set_bottle_with_extras(i, Some(potion), extras);
+            }
+        }
+        state.ingredient = saved_slot(&saved.slots, SLOT_INGREDIENT).unwrap_or(ItemStack::EMPTY);
+        state.fuel = saved_slot(&saved.slots, SLOT_FUEL).unwrap_or(ItemStack::EMPTY);
+        // Métadonnées d'ingrédient/carburant : l'état persisté explicite prime,
+        // sinon la table latérale (`metas[3]`/`metas[4]`).
+        state.ingredient_meta = metas.get(SLOT_INGREDIENT).cloned().flatten();
+        state.fuel_meta = metas.get(SLOT_FUEL).cloned().flatten();
         if metas.iter().any(Option::is_some) {
             crate::container::store_block_entity_meta(pos, metas);
         }
@@ -1764,4 +2015,169 @@ mod tests {
         assert_eq!(reloaded, done);
         clear_state(pos);
     }
+    /// `PotionBrewing.mix` ne touche qu'au tag `Potion` : une potion
+    /// personnalisée conserve `CustomPotionEffects` et `CustomPotionColor`
+    /// à travers base → splash → lingering et les conversions redstone.
+    #[test]
+    fn potion_personnalisee_conserve_ses_extras_au_brassage() {
+        assert!(data());
+        use crate::minecraft_data::PotionEffectInstance;
+        let extras = PotionExtras {
+            custom_effects: vec![
+                PotionEffectInstance::new(22, 200, 1, false, true),
+                PotionEffectInstance::new(1, 600, 0, true, false),
+            ],
+            custom_color: Some(0x12_34_56),
+        };
+        let mut state = BrewingState::new();
+        state.set_bottle_with_extras(0, Some(BrewedPotion::water()), extras.clone());
+        state.set_ingredient(item("gunpowder", 1));
+        assert!(state.finish_now(), "eau + poudre à canon");
+        let splash = state.bottle(0).expect("potion jetable");
+        assert_eq!(splash.form, PotionForm::Splash);
+        assert_eq!(state.bottle_extras(0), &extras);
+        let meta = state.bottle_meta(0).expect("métadonnées");
+        assert_eq!(meta.custom_potion_effects, extras.custom_effects);
+        assert_eq!(meta.custom_potion_color, Some(0x12_34_56));
+
+        state.set_ingredient(item("dragon_breath", 1));
+        assert!(state.finish_now(), "souffle de dragon");
+        assert_eq!(state.bottle(0).unwrap().form, PotionForm::Lingering);
+        assert_eq!(state.bottle_extras(0), &extras);
+
+        // Recette à effet : eau + verrue → awkward, puis redstone/glowstone
+        // sur une potion de base avec extras : les extras survivent aussi.
+        let mut state2 = BrewingState::new();
+        state2.set_bottle_with_extras(1, Some(BrewedPotion::water()), extras.clone());
+        state2.set_ingredient(item("nether_wart", 1));
+        assert!(state2.finish_now());
+        assert_eq!(state2.bottle(1).unwrap().kind, PotionKind::Awkward);
+        assert_eq!(state2.bottle_extras(1), &extras);
+        // `brew_result_with_extras` préserve les extras même sur un refus
+        // d'ingrédient : None.
+        assert!(brew_result_with_extras(
+            BrewedPotion::water(),
+            &extras,
+            item("nether_wart", 1)
+        )
+        .is_some());
+    }
+
+    /// Bouteille de verre vide acceptée dans les slots 0..=2, absence de
+    /// brassage, extraction avec pile `glass_bottle` ; métadonnées
+    /// d'ingrédient/carburant conservées par le conteneur et les transferts.
+    #[test]
+    fn fiole_verre_vide_et_metadonnees_ingredient_carburant() {
+        assert!(data());
+        let mut state = BrewingState::new();
+        let glass = glass_bottle_stack();
+        assert_eq!(item_name(glass), Some("glass_bottle"));
+        assert!(is_glass_bottle(glass));
+        for slot in 0..3 {
+            assert!(state.can_place_in_slot(slot, glass));
+        }
+        assert!(state.set_slot_stack(0, glass, None));
+        assert!(state.bottle(0).is_none());
+        assert!(state.glass_bottles[0]);
+        assert_eq!(state.slot_stack(0), glass);
+        assert_eq!(state.slot_meta(0), None);
+        assert!(!state.can_place_in_slot(0, glass), "slot occupé");
+        assert!(!state.can_place_in_slot(0, item("potion", 1)));
+        assert!(!state.is_brewable());
+        let (taken, meta) = take_item_from_slot(&mut state, 0).expect("verre retiré");
+        assert_eq!(taken, glass);
+        assert!(meta.is_none());
+        assert!(!state.glass_bottles[0]);
+
+        // Ingrédient + carburant : métadonnées conservées dans l'état, à
+        // l'insertion, à l'extraction et dans la sauvegarde.
+        let mut ing_meta = ItemMeta::new();
+        ing_meta.custom_name = Some("Épice".into());
+        assert!(ing_meta.add("unbreaking", 1));
+        let mut fuel_meta = ItemMeta::new();
+        fuel_meta.custom_name = Some("Poudre marquée".into());
+        let mut state = BrewingState::new();
+        assert!(insert_item_into_slots(
+            &mut state,
+            &[SLOT_INGREDIENT],
+            item("nether_wart", 2),
+            Some(&ing_meta)
+        ));
+        assert_eq!(state.slot_meta(SLOT_INGREDIENT), Some(ing_meta.clone()));
+        // Empilement : le tag du slot reste celui de la pile présente.
+        let mut other = ItemMeta::new();
+        other.custom_name = Some("Autre".into());
+        assert!(insert_item_into_slots(
+            &mut state,
+            &[SLOT_INGREDIENT],
+            item("nether_wart", 1),
+            Some(&other)
+        ));
+        assert_eq!(state.ingredient.count, 3);
+        assert_eq!(state.ingredient_meta, Some(ing_meta.clone()));
+        assert!(insert_item_into_slots(
+            &mut state,
+            &[SLOT_FUEL],
+            item("blaze_powder", 1),
+            Some(&fuel_meta)
+        ));
+        assert_eq!(state.fuel_meta, Some(fuel_meta.clone()));
+
+        let pos = (12, 64, 13);
+        crate::container::clear_block_entity_meta(pos);
+        crate::world::block_entity::clear_item_meta(pos);
+        let saved = state.to_saved(pos);
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedBlockEntity = serde_json::from_str(&json).unwrap();
+        let (_, restored) = BrewingState::from_saved(&back).expect("alambic relu");
+        assert_eq!(restored.ingredient_meta, Some(ing_meta));
+        assert_eq!(restored.fuel_meta, Some(fuel_meta));
+        assert_eq!(restored.ingredient.count, 3);
+        crate::container::clear_block_entity_meta(pos);
+        crate::world::block_entity::clear_item_meta(pos);
+
+        let (one, meta) = take_item_from_slot(&mut state, SLOT_INGREDIENT).expect("pris");
+        assert_eq!(one.count, 1);
+        assert_eq!(meta.as_ref().and_then(|m| m.custom_name.as_deref()), Some("Épice"));
+        let (_, fuel_taken) = take_item_from_slot(&mut state, SLOT_FUEL).expect("carburant pris");
+        assert_eq!(
+            fuel_taken.and_then(|m| m.custom_name),
+            Some("Poudre marquée".to_string())
+        );
+        assert!(state.ingredient_meta.is_some(), "le reste garde son tag");
+        assert!(state.fuel_meta.is_none());
+    }
+
+    /// Extras, bouteille de verre et métadonnées d'ingrédient/carburant
+    /// survivent à la sauvegarde `SavedBlockEntity` (JSON inclus).
+    #[test]
+    fn extras_fiole_verre_et_metas_round_trip_json() {
+        assert!(data());
+        use crate::minecraft_data::PotionEffectInstance;
+        let pos = (21, 64, 22);
+        crate::container::clear_block_entity_meta(pos);
+        let extras = PotionExtras {
+            custom_effects: vec![PotionEffectInstance::new(22, 300, 2, false, true)],
+            custom_color: Some(0xAB_CDEF),
+        };
+        let mut state = BrewingState::new();
+        state.set_bottle_with_extras(0, Some(BrewedPotion::new(PotionKind::Swiftness)), extras.clone());
+        state.set_glass_bottle(2, true);
+        let mut ing_meta = ItemMeta::new();
+        ing_meta.custom_name = Some("Racine".into());
+        state.ingredient = item("nether_wart", 1);
+        state.ingredient_meta = Some(ing_meta);
+        let saved = state.to_saved(pos);
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedBlockEntity = serde_json::from_str(&json).unwrap();
+        let (_, restored) = BrewingState::from_saved(&back).expect("relu");
+        assert_eq!(restored.bottle(0), state.bottle(0));
+        assert_eq!(restored.bottle_extras(0), &extras);
+        assert!(restored.glass_bottles[2]);
+        assert_eq!(restored.slot_stack(2), glass_bottle_stack());
+        assert_eq!(restored.ingredient_meta, state.ingredient_meta);
+        assert_eq!(restored, state);
+        crate::container::clear_block_entity_meta(pos);
+    }
+
 }

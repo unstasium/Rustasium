@@ -1564,9 +1564,12 @@ impl Container {
     /// (enclume/forge) ; la grille de craft n'en produit pas.
     pub fn slot_meta(&self, slot: SlotRef, inv: &Inventory) -> Option<ItemMeta> {
         if let SlotRef::Brew(i) = slot {
-            if i < 3 {
-                return self.brewing.bottle(i).map(|p| p.potion_meta());
-            }
+            return match i {
+                0..=2 => self.brewing.bottle_meta(i),
+                3 => self.brewing.ingredient_meta.clone(),
+                4 => self.brewing.fuel_meta.clone(),
+                _ => None,
+            };
         }
         let meta = match slot {
             SlotRef::Player(i) => inv.meta(i),
@@ -1665,17 +1668,28 @@ impl Container {
                     self.dispenser_meta[i] = meta;
                 }
             }
-            // Fioles de l'alambic : le tag `Potion` reçu au dépôt/transfert
-            // met à jour le type brassé (water/swiftness/…).
+            // Fioles de l'alambic : le tag `Potion` et les données
+            // personnalisées (`CustomPotionEffects`/`Color`) reçus au
+            // dépôt/transfert mettent à jour la fiole.
             SlotRef::Brew(i) if i < 3 => {
-                if let Some(meta) = meta {
-                    if let Some(potion) = BrewedPotion::from_item_meta(
-                        self.station_slot_stack(slot),
-                        Some(&meta),
-                    ) {
-                        self.brewing.set_bottle(i, Some(potion));
+                let stack = self.station_slot_stack(slot);
+                if meta.is_none() && !stack.is_empty() {
+                    // Dépôt d'une potion sans métadonnées (eau) ou d'une
+                    // bouteille vide : le type de base a déjà été posé par
+                    // `station_set_slot`, on garde ses extras vides.
+                } else if let Some(meta) = meta {
+                    if let Some((potion, extras)) =
+                        BrewedPotion::from_item_meta_with_extras(stack, Some(&meta))
+                    {
+                        self.brewing.set_bottle_with_extras(i, Some(potion), extras);
                     }
                 }
+            }
+            SlotRef::Brew(3) => {
+                self.brewing.ingredient_meta = meta;
+            }
+            SlotRef::Brew(4) => {
+                self.brewing.fuel_meta = meta;
             }
             SlotRef::EnchantItem => self.enchanting.set_item_meta(meta),
             SlotRef::Smithing(0) => self.smithing.template_meta = meta,
@@ -1737,7 +1751,7 @@ impl Container {
                 | SlotRef::Chest(_)
                 | SlotRef::Hopper(_)
                 | SlotRef::Dispenser(_)
-                | SlotRef::Brew(0..=2)
+                | SlotRef::Brew(0..=4)
                 | SlotRef::EnchantItem
                 | SlotRef::Smithing(0..=3)
                 | SlotRef::AnvilLeft

@@ -1359,9 +1359,7 @@ pub fn container_signal_at(world: &crate::world::world::World, pos: Pos) -> Opti
         let mut slots = [ItemStack::EMPTY; 5];
         if let Some(state) = crate::container::brewing::state_at(pos) {
             for i in 0..3 {
-                if let Some(potion) = state.bottle(i) {
-                    slots[i] = potion.to_stack();
-                }
+                slots[i] = state.slot_stack(i);
             }
             slots[3] = state.ingredient;
             slots[4] = state.fuel;
@@ -2237,7 +2235,7 @@ pub fn drop_at(pos: Pos, partner: Option<Pos>, rng: &mut u32) -> Vec<ItemStack> 
     // dans les branches coffre ci-dessous.
     let mut brewing_drops = Vec::new();
     if let Some(mut state) = crate::container::brewing::take_state(pos) {
-        brewing_drops = state.drain();
+        brewing_drops = state.drain_with_meta().into_iter().map(|(s, _)| s).collect();
     }
     if let Some(partner) = partner {
         if let Some(dropped) = drop_chest_pair(pos, partner, rng) {

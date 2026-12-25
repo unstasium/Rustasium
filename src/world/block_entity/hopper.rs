@@ -42,10 +42,9 @@
 //   · un alambic au-dessus ou devant est reconnu via l'état de bloc et la
 //     table `container::brewing` (hors registre générique) : faces Vanilla
 //     (`getSlotsForFace`), transfert d'un exemplaire par cycle, tag `Potion`
-//     conservé sur les fioles ; les métadonnées d'un ingrédient ou du
-//     carburant ne sont pas conservées (`BrewingState` ne porte que les
-//     piles) et une fiole de verre vide n'est pas représentable dans les
-//     fioles de l'état ;
+//     et données personnalisées (`CustomPotionEffects`/`Color`) conservés sur
+//     les fioles, `ItemMeta` de l'ingrédient/carburant propagé par les
+//     transferts, bouteille de verre vide acceptée/extraite dans les fioles ;
 //   · le wagonnet-entonnoir sans monde (`hopper_minecart_suck`) ne résout pas
 //     la moitié partenaire d'un double coffre ; l'app utilise
 //     `hopper_minecart_suck_with_world` qui la résout ; un alambic au-dessus

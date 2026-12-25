@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+### Alambic : potions personnalisées, fioles vides et métadonnées de slot
+- **Potions personnalisées conservées** (`container/brewing.rs`) :
+  `PotionExtras` (`CustomPotionEffects` + `CustomPotionColor`) est attaché à
+  chaque fiole (`BrewingState::bottle_extras`) et suit `PotionBrewing.mix`
+  (qui ne réécrit que le tag `Potion` de la pile) à travers toutes les
+  transformations : base/awkward, redstone/glowstone, œil d'araignée fermenté,
+  poudre à canon (splash) et souffle de dragon (lingering).
+  `brew_result_with_extras`, `BrewedPotion::potion_meta_with_extras`,
+  `from_item_meta_with_extras` ; la consommation, les flèches trempées et
+  l'export Java (`Item.tag.Potion` + `CustomPotionEffects` + `CustomPotionColor`)
+  voient déjà ces champs via `ItemMeta`.
+- **Fiole de verre vide** : `glass_bottles[3]` représente `Items.GLASS_BOTTLE`
+  dans les emplacements 0..=2 (accepté par `canPlaceItem`/`slot_stack`,
+  refusé au brassage, extrait tel quel, exclu de `has_bottle` seulement s'il
+  est absent) ; `slot_stack` unifié pour fiole/potion/verre.
+- **Ingrédient et carburant** : `ingredient_meta`/`fuel_meta` conservent les
+  `ItemMeta` (nom, enchantements, NBT) au dépôt via clic, aux transferts
+  hopper/goutteur/wagonnet-entonoir (`insert_item_into_slots` /
+  `take_item_from_slot`), au retour d'inventaire, à la sauvegarde
+  (`to_saved`/`from_saved`, JSON) et aux round-trips NBT de structure
+  (`brewing_state_from_anvil`/`brewing_stand_to_anvil`) ; `ItemMeta`
+  d'ingrédient/carburant désormais visible par `Container::slot_meta` et
+  transféré par `slot_has_meta_state` (`SlotRef::Brew(0..=4)`).
+- **Casse** : `drop_contents_with_partner` draine la table d'alambic avec
+  `drain_with_meta` et dépose chaque pile avec ses métadonnées (`Potion`,
+  effets personnalisés, NBT d'ingrédient/carburant), en libérant verrou et
+  table latérale ; le comparateur compte aussi les bouteilles vides.
+- **Import/export Java** : `potion_from_java_item` + `PotionExtras` à
+  l'import, `brewing_slot_stack_nbt` réutilise `item_stack_to_anvil` pour les
+  5 slots (verre vide, extras, champs inconnus préservés à l'export).
+- **Tests** : `potion_personnalisee_conserve_ses_extras_au_brassage`,
+  `fiole_verre_vide_et_metadonnees_ingredient_carburant`,
+  `extras_fiole_verre_et_metas_round_trip_json`,
+  `alambic_potion_personnalisee_verre_et_meta_ingredient`,
+  `brewing_stand_java_custom_potion_glass_bottle_round_trip` ; suites
+  `brewing` (24), `alambic` (5), `container::` (229), `structure`/`hopper` et
+  `java_import` ciblés verts.
+
 ### Pêche : physique du bouchon (`FishingHook`) et ligne réelle
 - **Lancer depuis le joueur** (`world/fishing.rs`, `app/gameplay.rs`) :
   `FishingState::start_cast_from_player` place le bouchon à

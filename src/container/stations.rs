@@ -22,7 +22,7 @@
 // rendue à l'inventaire — `ItemStack` reste `Copy`.
 
 use super::anvil::{AnvilItem, AnvilResult};
-use super::brewing::{self, BrewedPotion, PotionForm, PotionKind, PotionVariant};
+use super::brewing::{self, BrewedPotion};
 use super::enchanting::EnchantmentInstance;
 use super::smithing::{SmithingOutput, SmithingState};
 use super::stonecutter::StonecutterState;
@@ -109,7 +109,7 @@ impl Container {
             SlotRef::EnchantItem => self.enchanting.item,
             SlotRef::EnchantLapis => self.enchanting.lapis,
             SlotRef::EnchantOffer(_) => ItemStack::EMPTY,
-            SlotRef::Brew(i) if i < 3 => potion_stack(self.brewing.bottle(i)),
+            SlotRef::Brew(i) if i < 3 => self.brewing.slot_stack(i),
             SlotRef::Brew(3) => self.brewing.ingredient,
             SlotRef::Brew(4) => self.brewing.fuel,
             SlotRef::Brew(_) => ItemStack::EMPTY,
@@ -171,7 +171,9 @@ impl Container {
             SlotRef::EnchantItem => is_enchantable(stack),
             SlotRef::EnchantLapis => item_name(stack) == Some("lapis_lazuli"),
             SlotRef::EnchantOffer(_) => false,
-            SlotRef::Brew(i) if i < 3 => brewing::is_potion(stack),
+            SlotRef::Brew(i) if i < 3 => {
+                brewing::is_potion(stack) || brewing::is_glass_bottle(stack)
+            }
             SlotRef::Brew(3) => brewing::is_ingredient(stack),
             SlotRef::Brew(4) => brewing::is_fuel(stack),
             SlotRef::Brew(_) => false,
@@ -208,7 +210,7 @@ impl Container {
             SlotRef::EnchantLapis => self.enchanting.set_lapis(stack),
             SlotRef::Brew(i) if i < 3 => {
                 if stack.is_empty() {
-                    self.brewing.set_bottle(i, None);
+                    self.brewing.clear_slot(i);
                 } else if self
                     .brewing
                     .bottle(i)
@@ -217,6 +219,8 @@ impl Container {
                     // Même item potion/splash/lingering : ne pas rétrograder
                     // l'effet en eau lors d'une réécriture de tous les slots
                     // (quick move) ; le tag `Potion` est réconcilié à part.
+                } else if brewing::is_glass_bottle(stack) {
+                    self.brewing.set_glass_bottle(i, true);
                 } else {
                     self.brewing.set_bottle(i, potion_from_stack(stack));
                 }
@@ -513,12 +517,18 @@ impl Container {
             ContainerKind::Brewing => {
                 for i in 0..3 {
                     if let Some(p) = self.brewing.bottle(i) {
-                        stacks.push((p.to_stack(), None));
+                        stacks.push((p.to_stack(), self.brewing.bottle_meta(i)));
+                    } else if self.brewing.glass_bottles.get(i).copied().unwrap_or(false) {
+                        stacks.push((brewing::glass_bottle_stack(), None));
                     }
-                    self.brewing.set_bottle(i, None);
+                    self.brewing.clear_slot(i);
                 }
-                stacks.push((self.brewing.ingredient, None));
-                stacks.push((self.brewing.fuel, None));
+                if !self.brewing.ingredient.is_empty() {
+                    stacks.push((self.brewing.ingredient, self.brewing.ingredient_meta.take()));
+                }
+                if !self.brewing.fuel.is_empty() {
+                    stacks.push((self.brewing.fuel, self.brewing.fuel_meta.take()));
+                }
                 self.brewing.ingredient = ItemStack::EMPTY;
                 self.brewing.fuel = ItemStack::EMPTY;
             }
@@ -631,10 +641,6 @@ fn item_name(stack: ItemStack) -> Option<&'static str> {
 
 fn is_enchantable(stack: ItemStack) -> bool {
     item_name(stack) == Some("book") || stack.is_damageable()
-}
-
-fn potion_stack(potion: Option<BrewedPotion>) -> ItemStack {
-    potion.map(|p| p.to_stack()).unwrap_or(ItemStack::EMPTY)
 }
 
 fn potion_from_stack(stack: ItemStack) -> Option<BrewedPotion> {
@@ -799,7 +805,7 @@ fn station_target_range(c: &Container, stack: ItemStack) -> (usize, usize) {
             // ingrédient de Force), puis fiole 0..3, ingrédient 3..4.
             if brewing::is_fuel(stack) {
                 (4, 5)
-            } else if brewing::is_potion(stack) {
+            } else if brewing::is_potion(stack) || brewing::is_glass_bottle(stack) {
                 (0, 3)
             } else if brewing::is_ingredient(stack) {
                 (3, 4)
@@ -979,4 +985,88 @@ mod tests {
         assert_eq!(count(item("red_dye", 1)), 1);
         assert_eq!(count(item("flower_banner_pattern", 1)), 1);
     }
+    /// Alambic via le conteneur : une potion personnalisée déposée au clic
+    /// conserve `CustomPotionEffects`/`Color` (visible dans `slot_meta` et au
+    /// retrait), l'ingrédient garde son `ItemMeta`, et une bouteille de verre
+    /// vide occupe un slot 0..=2 comme en Vanilla.
+    #[test]
+    fn alambic_potion_personnalisee_verre_et_meta_ingredient() {
+        data();
+        use crate::container::brewing::{BrewingState, PotionExtras, PotionForm};
+        use crate::minecraft_data::PotionEffectInstance;
+        let mut c = Container::new_brewing((0, 0, 0));
+        let mut inv = Inventory::new();
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        meta.potion = Some("minecraft:swiftness".into());
+        meta.custom_potion_effects = vec![PotionEffectInstance::new(22, 300, 1, false, true)];
+        meta.custom_potion_color = Some(0x11_22_33);
+
+        // Dépôt d'une potion avec NBT personnalisé dans la fiole 0.
+        c.cursor = item("potion", 1);
+        c.cursor_meta = Some(meta.clone());
+        c.click(SlotRef::Brew(0), false, &mut inv);
+        assert!(c.cursor.is_empty());
+        let bottle = c.brewing.bottle(0).expect("fiole déposée");
+        assert_eq!(bottle.form, PotionForm::Drink);
+        assert_eq!(c.brewing.bottle_meta(0), Some(meta.clone()));
+        assert_eq!(
+            c.slot_meta(SlotRef::Brew(0), &inv)
+                .and_then(|m| m.custom_potion_color),
+            Some(0x11_22_33)
+        );
+
+        // Prise : le curseur récupère la potion et son NBT complet.
+        c.click(SlotRef::Brew(0), false, &mut inv);
+        assert!(c.brewing.bottle(0).is_none());
+        assert_eq!(c.cursor, item("potion", 1));
+        assert_eq!(
+            c.cursor_meta
+                .as_ref()
+                .and_then(|m| m.custom_potion_color),
+            Some(0x11_22_33)
+        );
+        assert_eq!(
+            c.cursor_meta.as_ref().map(|m| m.custom_potion_effects.len()),
+            Some(1)
+        );
+
+        // Le brassage conserve ces extras.
+        c.brewing.set_bottle_with_extras(
+            0,
+            Some(bottle),
+            PotionExtras::from_meta(&meta),
+        );
+        c.brewing.set_ingredient(item("gunpowder", 1));
+        assert!(c.brewing.finish_now());
+        assert_eq!(c.brewing.bottle(0).unwrap().form, PotionForm::Splash);
+        assert_eq!(c.brewing.bottle_extras(0).custom_color, Some(0x11_22_33));
+        let _ = BrewingState::new();
+
+        // Ingrédient : `ItemMeta` conservé au dépôt, à la lecture et au retrait.
+        let mut ing_meta = crate::minecraft_data::ItemMeta::default();
+        ing_meta.custom_name = Some("Verrue bénie".into());
+        c.cursor = item("nether_wart", 1);
+        c.cursor_meta = Some(ing_meta.clone());
+        c.click(SlotRef::Brew(3), false, &mut inv);
+        assert_eq!(c.brewing.ingredient_meta, Some(ing_meta.clone()));
+        assert_eq!(c.slot_meta(SlotRef::Brew(3), &inv), Some(ing_meta.clone()));
+        c.click(SlotRef::Brew(3), false, &mut inv);
+        assert_eq!(c.cursor, item("nether_wart", 1));
+        assert_eq!(
+            c.cursor_meta.and_then(|m| m.custom_name),
+            Some("Verrue bénie".to_string())
+        );
+
+        // Bouteille de verre vide acceptée dans une fiole et rendue telle quelle.
+        let glass = super::super::brewing::glass_bottle_stack();
+        c.cursor = glass;
+        c.cursor_meta = None;
+        c.click(SlotRef::Brew(1), false, &mut inv);
+        assert!(c.brewing.bottle(1).is_none());
+        assert_eq!(c.brewing.slot_stack(1), glass);
+        c.click(SlotRef::Brew(1), false, &mut inv);
+        assert_eq!(c.cursor, glass);
+        assert!(c.brewing.slot_stack(1).is_empty());
+    }
+
 }

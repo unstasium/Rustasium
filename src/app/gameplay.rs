@@ -18326,6 +18326,13 @@ mod tests {
         app.drop_contents_with_partner(pos, None);
         assert_eq!(app.items.len(), before + 4, "2 potions + ingrédient + carburant");
         assert!(crate::container::brewing::state_at(pos).is_none());
+        assert!(
+            app.items[before..]
+                .iter()
+                .filter_map(|it| it.meta.as_ref())
+                .any(|m| m.potion.as_deref() == Some("minecraft:water")),
+            "les potions larguées gardent leur tag Potion"
+        );
         crate::container::brewing::clear_all_states();
     }
 

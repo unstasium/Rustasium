@@ -421,39 +421,21 @@ fn potion_from_java_item(item: &JavaItemStack) -> Option<BrewedPotion> {
     })
 }
 
-/// Compound `ItemStack` d'une fiole Java (`Slot`, `id`, `Count`, `tag.Potion`).
-/// Si `original` est le compound du même slot avec le même id d'item, il est
-/// cloné (champs inconnus du tag conservés) et seuls `Count`/`Slot`/`Potion`
-/// sont réécrits, comme `BrewingStandBlockEntity.saveAdditional` +
-/// `ContainerHelper.saveAllItems`.
-fn brewing_potion_stack_nbt(
+/// Compound `ItemStack` d'un slot d'alambic Java (`Slot`, `id`, `Count`,
+/// `tag`) : réutilise `brushable::item_stack_to_anvil` avec les métadonnées
+/// complètes de l'état (`Potion`, `CustomPotionEffects`, `CustomPotionColor`,
+/// et `ItemMeta` de l'ingrédient/carburant).
+fn brewing_slot_stack_nbt(
     slot: usize,
-    potion: BrewedPotion,
+    stack: ItemStack,
+    meta: Option<&ItemMeta>,
     original: Option<&Tag>,
 ) -> Tag {
-    let id = format!("minecraft:{}", potion.form.item_name());
-    let mut stack = match original.filter(|raw| {
-        raw.as_compound().is_some()
-            && raw.get("id").and_then(Tag::as_str) == Some(id.as_str())
-    }) {
-        Some(raw) => raw.clone(),
-        None => Tag::Compound(vec![
-            ("id".to_string(), Tag::String(id)),
-            ("Count".to_string(), Tag::Byte(1)),
-        ]),
-    };
-    stack.set("Count", Tag::Byte(1));
-    stack.set("Slot", Tag::Byte(slot as i8));
-    let mut tag = match stack.get("tag") {
-        Some(Tag::Compound(entries)) => Tag::Compound(entries.clone()),
-        _ => Tag::Compound(Vec::new()),
-    };
-    tag.set(
-        "Potion",
-        Tag::String(format!("minecraft:{}", potion_java_name(potion))),
+    let mut item = crate::world::block_entity::brushable::item_stack_to_anvil(
+        &stack, meta, original,
     );
-    stack.set("tag", tag);
-    stack
+    item.set("Slot", Tag::Byte(slot as i8));
+    item
 }
 
 /// Compound `ItemStack` brut d'un slot `Items` (`Slot` Byte/Short/Int).
@@ -487,19 +469,14 @@ fn brewing_stand_nbt(
     let mut tag = merged_base("minecraft:brewing_stand", original, x, world_y, z);
 
     let mut items: Vec<Tag> = Vec::new();
-    for slot in 0..3 {
-        if let Some(potion) = state.bottle(slot) {
-            let raw = java_item_at_slot(original, slot);
-            items.push(brewing_potion_stack_nbt(slot, potion, raw));
+    for slot in 0..5 {
+        let stack = state.slot_stack(slot);
+        if stack.is_empty() {
+            continue;
         }
-    }
-    // Ingrédient et carburant : réutilise `items_nbt` (métadonnées latérales,
-    // `Damage`, compound brut d'origine pour une pile inchangée).
-    let mut container_slots = [ItemStack::EMPTY; 5];
-    container_slots[3] = state.ingredient;
-    container_slots[4] = state.fuel;
-    if let Some(list) = items_nbt(&container_slots, original, pos).as_list() {
-        items.extend(list.iter().cloned());
+        let meta = state.slot_meta(slot);
+        let raw = java_item_at_slot(original, slot);
+        items.push(brewing_slot_stack_nbt(slot, stack, meta.as_ref(), raw));
     }
     items.sort_by_key(|item| {
         item.get("Slot").map_or(i32::MAX, |t| match t {
@@ -3279,18 +3256,28 @@ impl App {
                     for item in items {
                         match item.slot {
                             0..=2 => {
-                                if let Some(potion) = potion_from_java_item(item) {
-                                    state.set_bottle(item.slot as usize, Some(potion));
+                                let slot = item.slot as usize;
+                                if item.id == "minecraft:glass_bottle" {
+                                    state.set_glass_bottle(slot, true);
+                                } else if let Some(potion) = potion_from_java_item(item) {
+                                    let extras = item_meta(item)
+                                        .map(|m| {
+                                            crate::container::brewing::PotionExtras::from_meta(&m)
+                                        })
+                                        .unwrap_or_default();
+                                    state.set_bottle_with_extras(slot, Some(potion), extras);
                                 }
                             }
                             3 => {
                                 if let Some(stack) = item_stack(item) {
                                     state.ingredient = stack;
+                                    state.ingredient_meta = item_meta(item);
                                 }
                             }
                             4 => {
                                 if let Some(stack) = item_stack(item) {
                                     state.fuel = stack;
+                                    state.fuel_meta = item_meta(item);
                                 }
                             }
                             _ => {}
@@ -8251,6 +8238,182 @@ mod tests {
                 && e.nbt.get("id").and_then(Tag::as_str) == Some("minecraft:brewing_stand")
         }));
         block_entity::clear_registry();
+    }
+
+    /// Alambic Java : une potion personnalisée garde ses
+    /// `CustomPotionEffects`/`CustomPotionColor` à l'import puis à l'export,
+    /// une bouteille de verre vide est reconnue dans les fioles, et les tags
+    /// d'ingrédient/carburant sont préservés.
+    #[test]
+    fn brewing_stand_java_custom_potion_glass_bottle_round_trip() {
+        use crate::container::brewing::{state_at, store_state};
+        assert!(crate::minecraft_data::init());
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+        crate::container::clear_all_block_entity_meta();
+        let mut app = test_app();
+        let key = (11, 68, 9);
+        block_entity::clear_item_meta(key);
+        let effect = |id: i32, duration: i32, amplifier: i32| {
+            Tag::Compound(vec![
+                ("Id".to_string(), Tag::Int(id)),
+                ("Amplifier".to_string(), Tag::Byte(amplifier as i8)),
+                ("Duration".to_string(), Tag::Int(duration)),
+                ("Ambient".to_string(), Tag::Byte(0)),
+                ("ShowParticles".to_string(), Tag::Byte(1)),
+                ("ShowIcon".to_string(), Tag::Byte(1)),
+            ])
+        };
+        let raw = Tag::Compound(vec![
+            (
+                "id".to_string(),
+                Tag::String("minecraft:brewing_stand".into()),
+            ),
+            ("x".to_string(), Tag::Int(11)),
+            ("y".to_string(), Tag::Int(4)),
+            ("z".to_string(), Tag::Int(9)),
+            ("BrewTime".to_string(), Tag::Short(12)),
+            ("Fuel".to_string(), Tag::Byte(4)),
+            (
+                "Items".to_string(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        Tag::Compound(vec![
+                            ("Slot".to_string(), Tag::Byte(0)),
+                            (
+                                "id".to_string(),
+                                Tag::String("minecraft:splash_potion".into()),
+                            ),
+                            ("Count".to_string(), Tag::Byte(1)),
+                            (
+                                "tag".to_string(),
+                                Tag::Compound(vec![
+                                    (
+                                        "Potion".to_string(),
+                                        Tag::String("minecraft:water".into()),
+                                    ),
+                                    (
+                                        "CustomPotionEffects".to_string(),
+                                        Tag::List {
+                                            elem_type: 10,
+                                            items: vec![effect(22, 240, 1)],
+                                        },
+                                    ),
+                                    ("CustomPotionColor".to_string(), Tag::Int(0x33_44_55)),
+                                    (
+                                        "CustomDrug".to_string(),
+                                        Tag::String("keep".into()),
+                                    ),
+                                ]),
+                            ),
+                        ]),
+                        Tag::Compound(vec![
+                            ("Slot".to_string(), Tag::Byte(1)),
+                            (
+                                "id".to_string(),
+                                Tag::String("minecraft:glass_bottle".into()),
+                            ),
+                            ("Count".to_string(), Tag::Byte(1)),
+                        ]),
+                        Tag::Compound(vec![
+                            ("Slot".to_string(), Tag::Byte(3)),
+                            (
+                                "id".to_string(),
+                                Tag::String("minecraft:nether_wart".into()),
+                            ),
+                            ("Count".to_string(), Tag::Byte(2)),
+                            (
+                                "tag".to_string(),
+                                Tag::Compound(vec![(
+                                    "CustomDrug".to_string(),
+                                    Tag::String("ing".into()),
+                                )]),
+                            ),
+                        ]),
+                    ],
+                },
+            ),
+        ]);
+        let parsed = crate::world::java_block_entities::parse_block_entity(&raw)
+            .expect("brewing_stand");
+        app.java_block_entity_raw = std::iter::once((key, raw)).collect();
+        app.import_java_block_entities(&[parsed]);
+
+        let state = state_at(key).expect("état importé");
+        assert_eq!(state.bottle(0).unwrap().form, PotionForm::Splash);
+        assert!(state.glass_bottles[1]);
+        assert_eq!(
+            state.slot_stack(1),
+            crate::container::brewing::glass_bottle_stack()
+        );
+        let extras = state.bottle_extras(0);
+        assert_eq!(extras.custom_color, Some(0x33_44_55));
+        assert_eq!(extras.custom_effects.len(), 1);
+        assert_eq!(extras.custom_effects[0].effect_id, 22);
+        assert_eq!(extras.custom_effects[0].amplifier, 1);
+        assert_eq!(extras.custom_effects[0].duration, 240);
+        store_state(key, state);
+
+        let (edits, _) = app.java_block_entity_edits();
+        let edit = edits
+            .iter()
+            .find(|e| e.x == 11 && e.y == 4 && e.z == 9)
+            .expect("alambic exporté");
+        let items = edit.nbt.get("Items").and_then(Tag::as_list).expect("Items");
+        let by_slot = |slot: i8| {
+            items
+                .iter()
+                .find(|item| item.get("Slot") == Some(&Tag::Byte(slot)))
+                .unwrap_or_else(|| panic!("slot {slot} absent"))
+        };
+        let bottle = by_slot(0);
+        assert_eq!(
+            bottle.get("id").and_then(Tag::as_str),
+            Some("minecraft:splash_potion")
+        );
+        let tag = bottle.get("tag").expect("tag fiole");
+        assert_eq!(
+            tag.get("Potion").and_then(Tag::as_str),
+            Some("minecraft:water")
+        );
+        assert_eq!(
+            tag.get("CustomPotionColor").and_then(|t| match t {
+                Tag::Int(v) => Some(*v),
+                _ => None,
+            }),
+            Some(0x33_44_55)
+        );
+        let effects = tag
+            .get("CustomPotionEffects")
+            .and_then(Tag::as_list)
+            .expect("CustomPotionEffects");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(
+            effects[0].get("Id").and_then(|t| match t {
+                Tag::Int(v) => Some(*v),
+                _ => None,
+            }),
+            Some(22)
+        );
+        assert_eq!(
+            tag.get("CustomDrug").and_then(Tag::as_str),
+            Some("keep")
+        );
+        assert_eq!(
+            by_slot(1).get("id").and_then(Tag::as_str),
+            Some("minecraft:glass_bottle")
+        );
+        assert_eq!(
+            by_slot(3)
+                .get("tag")
+                .and_then(|t| t.get("CustomDrug"))
+                .and_then(Tag::as_str),
+            Some("ing")
+        );
+        block_entity::clear_registry();
+        block_entity::clear_item_meta(key);
+        crate::container::clear_all_block_entity_meta();
     }
 
     /// Entités runtime (bloc tombant, orbe, œil de l'Ender, fusée, crocs

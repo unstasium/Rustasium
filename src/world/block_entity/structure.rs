@@ -1710,12 +1710,24 @@ pub fn brewing_state_from_anvil(
     for (slot, stack, meta) in read_items(tag) {
         match slot {
             0..=2 => {
-                if let Some(potion) = brewed_potion_from_item(stack, meta.as_ref()) {
-                    state.set_bottle(slot, Some(potion));
+                if crate::container::brewing::is_glass_bottle(stack) {
+                    state.set_glass_bottle(slot, true);
+                } else if let Some(potion) = brewed_potion_from_item(stack, meta.as_ref()) {
+                    let extras = meta
+                        .as_ref()
+                        .map(crate::container::brewing::PotionExtras::from_meta)
+                        .unwrap_or_default();
+                    state.set_bottle_with_extras(slot, Some(potion), extras);
                 }
             }
-            3 => state.ingredient = stack,
-            4 => state.fuel = stack,
+            3 => {
+                state.ingredient = stack;
+                state.ingredient_meta = meta;
+            }
+            4 => {
+                state.fuel = stack;
+                state.fuel_meta = meta;
+            }
             _ => {}
         }
     }
@@ -1733,37 +1745,13 @@ pub fn brewing_stand_to_anvil(
 ) -> AnvilTag {
     let mut tag = block_entity_base("minecraft:brewing_stand", pos);
     let mut items: Vec<AnvilTag> = Vec::new();
-    for slot in 0..3 {
-        let Some(potion) = state.bottle(slot) else {
-            continue;
-        };
-        let mut item = AnvilTag::Compound(vec![
-            ("Slot".to_string(), AnvilTag::Byte(slot as i8)),
-            (
-                "id".to_string(),
-                AnvilTag::String(format!("minecraft:{}", potion.form.item_name())),
-            ),
-            ("Count".to_string(), AnvilTag::Byte(1)),
-        ]);
-        let mut nested = AnvilTag::Compound(Vec::new());
-        nested.set(
-            "Potion",
-            AnvilTag::String(format!("minecraft:{}", potion_java_name(potion))),
-        );
-        item.set("tag", nested);
-        items.push(item);
-    }
-    let side_metas = crate::container::block_entity_meta_at(pos);
-    for (slot, stack) in [(3usize, state.ingredient), (4usize, state.fuel)] {
+    for slot in 0..5 {
+        let stack = state.slot_stack(slot);
         if stack.is_empty() {
             continue;
         }
-        let meta = side_metas
-            .as_ref()
-            .and_then(|metas| metas.get(slot))
-            .and_then(|m| m.as_ref());
-        let mut item =
-            super::brushable::item_stack_to_anvil(&stack, meta, None);
+        let meta = state.slot_meta(slot);
+        let mut item = super::brushable::item_stack_to_anvil(&stack, meta.as_ref(), None);
         item.set("Slot", AnvilTag::Byte(slot as i8));
         items.push(item);
     }

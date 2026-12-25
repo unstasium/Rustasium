@@ -3267,7 +3267,13 @@ impl App {
                 .iter()
                 .enumerate()
                 {
-                    let want = if state.bottle(i).is_some() { "true" } else { "false" };
+                    let want = if state.bottle(i).is_some()
+                        || state.glass_bottles.get(i).copied().unwrap_or(false)
+                    {
+                        "true"
+                    } else {
+                        "false"
+                    };
                     if crate::world::block::property(next, slot) == Some(want) {
                         continue;
                     }
@@ -4271,6 +4277,19 @@ impl App {
     /// l'appelant : la casse tient déjà le verrou du monde, et `chest_partner`
     /// le reprendrait sur le **même** `Mutex` (interblocage).
     pub fn drop_contents_with_partner(&mut self, pos: Pos, partner: Option<Pos>) {
+        // Alambic : sa table latérale dédiée porte les métadonnées complètes
+        // (potions personnalisées, bouteilles de verre, `ItemMeta` de
+        // l'ingrédient/carburant) ; `drop_at` ne rend que des piles nues.
+        // On le draine ici pour que chaque drop conserve son NBT Vanilla.
+        if let Some(mut state) = crate::container::brewing::take_state(pos) {
+            crate::container::brewing::clear_state(pos);
+            crate::world::block_entity::clear_lock_code(pos);
+            crate::world::block_entity::clear_item_meta(pos);
+            for (stack, meta) in state.drain_with_meta() {
+                self.drop_block_entity_stack_with_meta(pos, stack, meta);
+            }
+            return;
+        }
         let open_shulker = self
             .container
             .as_ref()
@@ -5845,7 +5864,7 @@ impl App {
             craft_ingredients,
             craft_grid: c.grid,
             craft_result: c.result,
-            brew_bottles: c.brewing.bottles,
+            brew_bottles: c.brewing.bottles.clone(),
             smithing_template,
             smithing_is_trim,
             smithing_result,
