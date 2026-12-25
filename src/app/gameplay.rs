@@ -13432,6 +13432,14 @@ impl App {
         {
             return self.open_jigsaw_editor_with_world(world, (bx, by, bz));
         }
+        // `CommandBlock.use` : `CommandBlockEntity` + `canUseGameMasterBlocks`
+        // (créatif/op) → `openCommandBlock` → `CommandBlockEditScreen` ;
+        // sinon PASS. Variante sans re-lock du monde.
+        if crate::world::command_block::is_command_block_block(id)
+            && self.game_mode.is_creative_like()
+        {
+            return self.open_command_block_editor_with_world(world, (bx, by, bz));
+        }
 
         let held_stack = self.inventory.selected_stack();
         let fire_starter = fire_starter_for_stack(&held_stack);
@@ -18154,6 +18162,60 @@ mod tests {
         assert_eq!(data.command, "say bonjour");
         assert!(data.auto);
         assert_eq!(data.custom_name.as_deref(), Some("Boucle"));
+    }
+
+    /// Bloc de commande : clic droit (`CommandBlock.use`) ouvre l'éditeur en
+    /// créatif/op (game master), reste PASS en survie, et applique la commande
+    /// saisie au `Done` sans deadlock (`use_block` tient déjà le monde).
+    #[test]
+    fn clic_droit_bloc_commande_ouvre_editeur_en_creatif() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        crate::world::block_entity::clear_registry();
+        let block = crate::minecraft_data::id_by_name("command_block").unwrap();
+        let mut app = App::new();
+        app.audio = None;
+        let pos = (2, 100, 2);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(pos.0, pos.1, pos.2, block);
+        }
+        let hit = hit_at(pos, Face::North, Point3::new(2.5, 100.5, 2.0));
+        let world_arc = app.world.clone();
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        {
+            let mut w = world_arc.lock().unwrap();
+            assert!(!app.use_block(&mut w, &hit), "survie : PASS");
+        }
+        assert!(!crate::ui::screens::command_block::editor_open());
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        {
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.use_block(&mut w, &hit), "créatif : ouvre l'éditeur");
+        }
+        assert!(crate::ui::screens::command_block::editor_open());
+        assert_eq!(
+            crate::ui::screens::command_block::with_editor(|e| e.pos)
+                .expect("éditeur ouvert"),
+            pos
+        );
+        // L'état est créé à la demande dans `World.command_blocks` si absent.
+        assert!(app.world.lock().unwrap().command_blocks.get(&pos).is_some());
+        assert!(app.on_container_text("say ok"));
+        app.confirm_command_block_editor();
+        assert!(!crate::ui::screens::command_block::editor_open());
+        assert_eq!(
+            app.world
+                .lock()
+                .unwrap()
+                .command_blocks
+                .get(&pos)
+                .unwrap()
+                .command,
+            "say ok"
+        );
+        crate::world::block_entity::clear_registry();
     }
 
     /// Juke-box : insertion d'un disque (avec ses métadonnées), `has_record`,

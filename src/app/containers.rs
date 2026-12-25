@@ -1667,26 +1667,35 @@ impl App {
     /// `GameState::Furnace` vers le dessin/les entrées (`ui/screens/
     /// command_block.rs`). `Done` applique l'édition (`handleSetCommandBlock`).
     pub fn open_command_block_editor(&mut self, pos: Pos) -> bool {
-        let (edit, last_output) = {
-            let Ok(mut world) = self.world.lock() else {
-                return false;
-            };
-            if world.command_blocks.get(&pos).is_none() {
-                let state = world.get_state_world(pos.0, pos.1, pos.2);
-                let Some(live) = crate::world::command_block::data_for_state(state) else {
-                    return false;
-                };
-                world.command_blocks.register(pos, live);
-            }
-            let Some(edit) = world.command_blocks.edit_snapshot(pos) else {
-                return false;
-            };
-            let out = world
-                .command_blocks
-                .get(&pos)
-                .and_then(|data| data.last_output.clone());
-            (edit, out)
+        let world_arc = self.world.clone();
+        let Ok(mut world) = world_arc.lock() else {
+            return false;
         };
+        self.open_command_block_editor_with_world(&mut world, pos)
+    }
+
+    /// Variante de [`Self::open_command_block_editor`] avec le monde **déjà
+    /// verrouillé** (appelée par `use_block(&mut World)` : rappeler
+    /// `self.world.lock()` y provoquerait un deadlock).
+    pub fn open_command_block_editor_with_world(
+        &mut self,
+        world: &mut crate::world::world::World,
+        pos: Pos,
+    ) -> bool {
+        if world.command_blocks.get(&pos).is_none() {
+            let state = world.get_state_world(pos.0, pos.1, pos.2);
+            let Some(live) = crate::world::command_block::data_for_state(state) else {
+                return false;
+            };
+            world.command_blocks.register(pos, live);
+        }
+        let Some(edit) = world.command_blocks.edit_snapshot(pos) else {
+            return false;
+        };
+        let last_output = world
+            .command_blocks
+            .get(&pos)
+            .and_then(|data| data.last_output.clone());
         if self.container.is_some() {
             self.close_container();
         }

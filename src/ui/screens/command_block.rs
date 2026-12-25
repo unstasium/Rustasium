@@ -43,9 +43,9 @@
 //     flèches haut/bas, Tab) n'est pas affichée : l'`EditBox` de commande reste
 //     éditable (saisie en fin de texte + retour arrière ; pas de curseur
 //     mobile/selection/suppression) ;
-//   · l'ouverture de l'écran depuis `CommandBlock.use` (clic droit) est à
-//     câbler dans `app/gameplay.rs` (hors périmètre) ; `App::
-//     open_command_block_editor` expose le routage.
+//   · l'ouverture de l'écran depuis `CommandBlock.use` (clic droit en
+//     créatif/op) est câblée dans `app/gameplay.rs::use_block`
+//     (`open_command_block_editor_with_world`).
 
 use std::cell::RefCell;
 

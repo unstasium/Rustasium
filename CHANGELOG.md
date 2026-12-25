@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Blocs de commande : ouverture de l'éditeur au clic droit
+- **`CommandBlock.use` câblé** dans `app/gameplay.rs::use_block` : un clic
+  droit sur `command_block`, `chain_command_block` ou `repeating_command_block`
+  par un joueur créatif/op (`canUseGameMasterBlocks`) ouvre `CommandBlockEditScreen`
+  (`App::open_command_block_editor_with_world`, variante sans re-lock du monde
+  pour éviter le deadlock) ; en survie/aventure le clic reste `PASS`.
+- L'état du bloc est créé à la demande dans `World.command_blocks`
+  (`data_for_state`) pour un bloc importé ou édité hors pose, puis relu par
+  l'éditeur ; `Done` applique commande, sortie, mode, conditionnel et
+  Always Active comme avant.
+- **Test** : `clic_droit_bloc_commande_ouvre_editeur_en_creatif` (survie/l
+  PASS, créatif ouvre l'éditeur, création de l'état, modification appliquée).
+- **Écart restant** : le paquet de retour `advMode.setCommand.success` n'est
+  toujours pas émis côté chat ; `/setblock` et import créent l'état comme
+  documenté dans `world/command_block.rs`.
+
 ### Commandes Vanilla 4e passe : `/defaultgamemode`, `/stopsound`, `/spreadplayers`
 - **`/defaultgamemode <gamemode>`** : `DefaultGameModeCommands` ; en solo le
   mode par défaut est appliqué au joueur local (`set_game_mode`, persistance

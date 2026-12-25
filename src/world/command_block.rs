@@ -38,8 +38,8 @@
 //
 // Écarts documentés :
 //   · l'ouverture de l'écran par clic droit (`CommandBlock.use` →
-//     `openCommandBlock`) n'est pas câblée depuis `app/gameplay.rs` (hors
-//     périmètre) ; `App::open_command_block_editor` existe pour le routage ;
+//     `openCommandBlock`) est câblée dans `app/gameplay.rs::use_block` pour
+//     les joueurs créatifs/op (`canUseGameMasterBlocks`) ;
 //   · le paquet de retour `advMode.setCommand.success` (« Command set: %s »)
 //     n'est pas émis côté chat : le retour de commande du bloc reste porté par
 //     `last_output`/`LastOutput` ;
