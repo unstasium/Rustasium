@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+### Animations des mobs restants : équidés, calmar, renard, lapin, tortue et ours polaire
+- **`AbstractHorse`** (`HorseAnimState`) : drapeaux `Eating`/`Standing`/
+  `MouthOpen`, compteurs `eatingCounter`/`mouthCounter`/`standCounter`/
+  `tailCounter`/`sprintCounter` et animations `eatAnim`/`standAnim`/`mouthAnim`
+  (avec leurs `*O`) portés depuis `AbstractHorse.aiStep`/`tick` ; repas d'herbe
+  (bloc `grass_block` dessous, `random.nextInt(300)`), queue (`1/200`), soin
+  `1/900`, cabrage `makeMad`/`standIfPossible` (lama/chameau exemptés),
+  blessure `1/3` (`AbstractHorse.hurt`), `handleEating` ouvre la bouche ;
+  `render_visuals`/`render_visuals_at` alimentent `horse_eat_animation`,
+  `horse_stand_animation`, `horse_mouth_animation`, `horse_tail_counter`,
+  interpolation comprise ; NBT `EatingHaystack` lu/écrit ; clear à la monte
+  (`doPlayerRide`) et tick des animations en monte (repas désactivé).
+- **Calmar** (`SquidState`) : `tentacleMovement`/`tentacleAngle`/
+  `oldTentacleAngle`/`tentacleSpeed`/`speed`/`rotateSpeed` (`Squid.aiStep`) :
+  bouclage `2π`, retirage `1/10` de `tentacleSpeed`, formules eau (`sin(f²π)`)
+  et hors eau (`|sin|`), alimentation de `squid_tentacle_angle` interpolé.
+- **Ours polaire** (`PolarBearState`) : `DATA_STANDING_ID` piloté par
+  `PolarBearMeleeAttackGoal.checkAndPerformAttack` (portée `4 + largeur`,
+  double portée, `attack_cooldown <= 10`), avertissement
+  `entity.polar_bear.warning` (cooldown 40 ticks), interpolation client
+  `0..6` → `polar_bear_standing_scale` ; `setStanding(false)` à l'arrêt du but.
+- **Renard** (`FoxAnimState`) : `interestedAngle`/`crouchAmount` (+`*O`),
+  réveil eau/orage/cible, `faceplanted`/`legMotionPos` (approximation par
+  tick documentée), rendu `fox_head_roll_angle`/`fox_crouch_amount` interpolés ;
+  NBT `Sitting`/`Crouching` lu/écrit en plus de `Sleeping`.
+- **Lapin** (`RabbitAnimState`) : `jumpTicks`/`jumpDuration`/`jumping`,
+  `startJumping` (10 ticks), saut au sol (`RabbitMoveControl` simplifié :
+  délai 10 ticks après atterrissage) et `rabbit_jump_completion` interpolé.
+- **Tortue** (`TurtleState`) : `hasEgg`/`layingEgg`/`layEggCounter`,
+  `setHasEgg`/`setLayingEgg`, rendu `turtle_has_egg`/`turtle_laying_egg` ;
+  NBT `HasEgg` lu/écrit.
+- **Écarts documentés** : buts `Fox Faceplant/StalkPrey/Sleep` et
+  `TurtleLayEggGoal` toujours hors sélecteur (états posés par API/NBT) ;
+  `legMotionPos` avance par tick (0,67) au lieu de la frame de rendu ;
+  hitbox dynamique de l'ours debout non mise à l'échelle ; délai de saut du
+  lapin fixé à 10 ticks (vitesse de navigation non exposée) ; tick d'animation
+  d'une monture pilotée hors `tick_vehicles` non couvert.
 ### Rendu : couche extérieure du noyé (`DrownedOuterLayer`)
 - **`DrownedModel.createBodyLayer(CubeDeformation)`** : `drowned.rs` expose
   `create_body_layer(deformation)` (`HumanoidModel.createMesh` gonflé, puis

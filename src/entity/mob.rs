@@ -3989,6 +3989,103 @@ impl PandaState {
     }
 }
 
+/// État d'animation d'`AbstractHorse` (`AbstractHorse.java` 1.20.1) :
+/// drapeaux `Eating`/`Standing`/`MouthOpen` (flags 16/32/64), compteurs
+/// `eatingCounter`/`mouthCounter`/`standCounter`/`tailCounter` et animations
+/// lissées `eatAnim`/`standAnim`/`mouthAnim` (et leurs `*O`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HorseAnimState {
+    pub eating: bool,
+    pub standing: bool,
+    pub mouth_open: bool,
+    pub eating_counter: i32,
+    pub mouth_counter: i32,
+    pub stand_counter: i32,
+    pub sprint_counter: i32,
+    pub tail_counter: i32,
+    pub eat_anim: f32,
+    pub eat_anim_o: f32,
+    pub stand_anim: f32,
+    pub stand_anim_o: f32,
+    pub mouth_anim: f32,
+    pub mouth_anim_o: f32,
+    pub allow_stand_sliding: bool,
+}
+
+/// État d'animation du calmar (`Squid.java` 1.20.1) : `tentacleMovement`,
+/// `tentacleAngle`, `oldTentacleAngle`, `tentacleSpeed`, `speed`,
+/// `rotateSpeed`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SquidState {
+    pub tentacle_movement: f32,
+    pub tentacle_angle: f32,
+    pub old_tentacle_angle: f32,
+    pub tentacle_speed: f32,
+    pub speed: f32,
+    pub rotate_speed: f32,
+}
+
+impl Default for SquidState {
+    fn default() -> Self {
+        Self {
+            tentacle_movement: 0.0,
+            tentacle_angle: 0.0,
+            old_tentacle_angle: 0.0,
+            // `1.0F / (random.nextFloat() + 1.0F) * 0.2F` au constructeur
+            // (seedée par l'ID Vanilla ; ici tirée du rng d'entité).
+            tentacle_speed: 0.1,
+            speed: 0.0,
+            rotate_speed: 0.0,
+        }
+    }
+}
+
+/// État de la tortue (`Turtle.java`) : `hasEgg`, `layingEgg` et
+/// `layEggCounter`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TurtleState {
+    pub has_egg: bool,
+    pub laying_egg: bool,
+    pub lay_egg_counter: i32,
+}
+
+/// État d'animation du renard (`Fox.java` 1.20.1) : `interestedAngle`,
+/// `crouchAmount` (et `*O`), `crouching`, `interested`, `faceplanted`,
+/// `legMotionPos` (`FoxModel`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FoxAnimState {
+    pub interested_angle: f32,
+    pub interested_angle_o: f32,
+    pub crouch_amount: f32,
+    pub crouch_amount_o: f32,
+    pub crouching: bool,
+    pub interested: bool,
+    pub faceplanted: bool,
+    pub leg_motion_pos: f32,
+}
+
+/// État d'animation du lapin (`Rabbit.java` 1.20.1) : `jumpTicks`,
+/// `jumpDuration`, `jumping`, `jumpDelayTicks`, `wasOnGround`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RabbitAnimState {
+    pub jump_ticks: i32,
+    pub jump_duration: i32,
+    pub jumping: bool,
+    pub jump_delay_ticks: i32,
+    pub was_on_ground: bool,
+}
+
+/// État d'animation de l'ours polaire (`PolarBear.java` 1.20.1) :
+/// `DATA_STANDING_ID`, `clientSideStandAnimation` (et `*O`),
+/// `warningSoundTicks`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolarBearState {
+    pub standing: bool,
+    pub stand_animation: f32,
+    pub stand_animation_o: f32,
+    pub warning_sound_ticks: i32,
+}
+
 /// Un mob vivant (monstre ou créature) : physique + IA.
 #[derive(Clone, Debug)]
 pub struct Mob {
@@ -4212,6 +4309,18 @@ pub struct Mob {
     pub in_water_flag: bool,
     /// État serveur du chat (`Cat.java`) : `None` pour les autres espèces.
     pub cat: Option<CatState>,
+    /// État d'animation d'`AbstractHorse` (`None` hors équidés/chameau).
+    pub horse_anim: Option<HorseAnimState>,
+    /// État d'animation du calmar (`None` hors calmar).
+    pub squid: Option<SquidState>,
+    /// État de la tortue (`None` hors tortue).
+    pub turtle: Option<TurtleState>,
+    /// État d'animation du renard (`None` hors renard).
+    pub fox_anim: Option<FoxAnimState>,
+    /// État d'animation du lapin (`None` hors lapin).
+    pub rabbit_anim: Option<RabbitAnimState>,
+    /// État d'animation de l'ours polaire (`None` hors ours polaire).
+    pub polar_bear: Option<PolarBearState>,
     /// `OcelotAttackGoal.attackTime` (chat et ocelot).
     pub ocelot_attack_time: i32,
     /// État serveur du Phantom (`Phantom.java`) : `None` pour les autres.
@@ -6463,6 +6572,17 @@ impl Mob {
     fn with_age(kind: MobKind, position: Vector3<f32>, baby: bool, rng: &mut u32) -> Self {
         let yaw = rand01(rng) * 360.0;
         let seed = ((rand01(rng) * (u32::MAX as f64) as f32) as u32) | 1;
+        // `Squid` constructeur : `random.setSeed(getId())` puis
+        // `tentacleSpeed = 1 / (nextFloat() + 1) * 0.2`. Le moteur n'a pas
+        // d'id d'entité au spawn : dérivé de la graine d'entité sans
+        // consommer le rng d'IA (écart documenté).
+        let squid = matches!(kind, MobKind::Squid | MobKind::GlowSquid).then(|| {
+            let v = ((seed >> 8) & 0x00FF_FFFF) as f32 / 16_777_216.0;
+            SquidState {
+                tentacle_speed: 1.0 / (v + 1.0) * 0.2,
+                ..SquidState::default()
+            }
+        });
         // `Slime.finalizeSpawn` (Slime.java:294-302) tire 1, 2 ou 4 ; défaut 4
         // (PV du registre 16 = 4², vitesse 0.6 = 0.2 + 0.1×4).
         let size = if matches!(kind, MobKind::Slime | MobKind::MagmaCube) {
@@ -6596,6 +6716,13 @@ impl Mob {
             panda: (kind == MobKind::Panda).then(PandaState::default),
             in_water_flag: false,
             cat: (kind == MobKind::Cat).then(CatState::default),
+            horse_anim: (is_horse_like(kind) || kind == MobKind::Camel)
+                .then(HorseAnimState::default),
+            squid,
+            turtle: (kind == MobKind::Turtle).then(TurtleState::default),
+            fox_anim: (kind == MobKind::Fox).then(FoxAnimState::default),
+            rabbit_anim: (kind == MobKind::Rabbit).then(RabbitAnimState::default),
+            polar_bear: (kind == MobKind::PolarBear).then(PolarBearState::default),
             ocelot_attack_time: 0,
             phantom,
             bee,
@@ -8474,6 +8601,13 @@ impl Mob {
         // flash (écart documenté).
         self.hurt_time = HURT_DURATION;
         self.ai.panic_ticks = PANIC_TICKS;
+        // `AbstractHorse.hurt` : 1 chance sur 3 de se cabrer (`standIfPossible`).
+        if self.is_abstract_horse()
+            && self.health > 0.0
+            && rand_int(&mut self.rng, 3) == 0
+        {
+            self.horse_stand_if_possible();
+        }
         // `Warden.hurt` : `increaseAngerAt(entity, ANGRY + 20, false)` puis,
         // sans cible, `setAttackTarget` si le coup est direct (le joueur).
         if let Some(w) = self.warden.as_mut() {
@@ -9247,6 +9381,7 @@ impl Mob {
                 self.velocity.z = 0.0;
             }
             self.apply_physics(world, in_water);
+            self.tick_horse_anim(world, false);
             self.update_head(player);
             return damage;
         }
@@ -9470,6 +9605,23 @@ impl Mob {
         // `vitesse × 0,5 + 0,05 vertical`).
         if self.kind == MobKind::Strider {
             self.strider_float(world);
+        }
+        // Animations des espèces hors Brain/sélecteur : calmar, renard,
+        // lapin, ours polaire et équidés/chameau (`AbstractHorse`).
+        if matches!(self.kind, MobKind::Squid | MobKind::GlowSquid) {
+            self.tick_squid(in_water);
+        }
+        if self.kind == MobKind::Fox {
+            self.tick_fox(world);
+        }
+        if self.kind == MobKind::Rabbit {
+            self.tick_rabbit_anim();
+        }
+        if self.kind == MobKind::PolarBear {
+            self.tick_polar_bear();
+        }
+        if self.is_abstract_horse() {
+            self.tick_horse_anim(world, false);
         }
         self.update_head(player);
         if self.kind == MobKind::Panda {
@@ -20096,6 +20248,371 @@ impl Mob {
         }
     }
 
+    /// `Mob.isAbstractHorse` côté moteur : équidés, lamas et chameau.
+    pub fn is_abstract_horse(&self) -> bool {
+        is_horse_like(self.kind) || self.kind == MobKind::Camel
+    }
+
+    /// `AbstractHorse.setEating(boolean)` (flag 16).
+    pub fn horse_set_eating(&mut self, eating: bool) {
+        if let Some(st) = self.horse_anim.as_mut() {
+            st.eating = eating;
+        }
+    }
+
+    /// `AbstractHorse.setStanding(boolean)` (flag 32 ; `true` efface Eating).
+    pub fn horse_set_standing(&mut self, standing: bool) {
+        if let Some(st) = self.horse_anim.as_mut() {
+            if standing {
+                st.eating = false;
+            }
+            st.standing = standing;
+        }
+    }
+
+    /// `AbstractHorse.openMouth()` : `mouthCounter = 1`, flag 64.
+    pub fn horse_open_mouth(&mut self) {
+        if let Some(st) = self.horse_anim.as_mut() {
+            st.mouth_counter = 1;
+            st.mouth_open = true;
+        }
+    }
+
+    /// `AbstractHorse.canPerformRearing()` : faux pour le lama et le chameau.
+    pub fn horse_can_perform_rearing(&self) -> bool {
+        !matches!(
+            self.kind,
+            MobKind::Llama | MobKind::TraderLlama | MobKind::Camel
+        )
+    }
+
+    /// `AbstractHorse.standIfPossible()` : `standCounter = 1` + `setStanding(true)`.
+    pub fn horse_stand_if_possible(&mut self) {
+        if !self.horse_can_perform_rearing() {
+            return;
+        }
+        if let Some(st) = self.horse_anim.as_mut() {
+            st.stand_counter = 1;
+        }
+        self.horse_set_standing(true);
+    }
+
+    /// `AbstractHorse.makeMad()` : se cabre si possible (le son est joué par
+    /// l'appelant). `isEffectiveAi()` est toujours vrai ici hors mob monté.
+    pub fn horse_make_mad(&mut self) {
+        if !self.horse_anim.as_ref().is_some_and(|st| st.standing) {
+            self.horse_stand_if_possible();
+        }
+    }
+
+    /// `AbstractHorse.aiStep` + `AbstractHorse.tick` (animations, repas,
+    /// queue, cabrage). `ridden` vaut vrai pour une monture pilotée par
+    /// l'app (le chauffeur n'est pas suivi par `Mob`, écart documenté sur
+    /// `isVehicle`).
+    /// Variante appelée par `app::mobs` pour une monture pilotée (le tick de
+    /// l'IA est suspendu pendant la monte).
+    pub(crate) fn tick_mounted_horse_anim(&mut self, world: &World) {
+        self.tick_horse_anim(world, true);
+    }
+
+    fn tick_horse_anim(&mut self, world: &World, ridden: bool) {
+        if self.horse_anim.is_none() {
+            return;
+        }
+        // `aiStep` : `if (random.nextInt(200) == 0) moveTail();`
+        if rand_int(&mut self.rng, 200) == 0 {
+            if let Some(st) = self.horse_anim.as_mut() {
+                st.tail_counter = 1;
+            }
+        }
+        if !self.is_dead() {
+            if rand_int(&mut self.rng, 900) == 0 && self.death_time == 0 {
+                self.heal(1.0);
+            }
+            let can_eat_grass =
+                !matches!(self.kind, MobKind::Llama | MobKind::TraderLlama);
+            if can_eat_grass {
+                let eating = self.horse_anim.as_ref().is_some_and(|st| st.eating);
+                if !eating && !ridden && rand_int(&mut self.rng, 300) == 0 {
+                    let x = self.position.x.floor() as i32;
+                    let y = self.position.y.floor() as i32;
+                    let z = self.position.z.floor() as i32;
+                    if world.get_block_world(x, y - 1, z) != crate::world::chunk::BLOCK_AIR
+                        && crate::minecraft_data::block_name(
+                            world.get_block_world(x, y - 1, z),
+                        ) == "grass_block"
+                    {
+                        if let Some(st) = self.horse_anim.as_mut() {
+                            st.eating = true;
+                        }
+                    }
+                }
+                if let Some(st) = self.horse_anim.as_mut() {
+                    if st.eating {
+                        st.eating_counter += 1;
+                        if st.eating_counter > 50 {
+                            st.eating_counter = 0;
+                            st.eating = false;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(mut st) = self.horse_anim.take() else {
+            return;
+        };
+        // `tick()` : compteurs.
+        if st.mouth_counter > 0 {
+            st.mouth_counter += 1;
+            if st.mouth_counter > 30 {
+                st.mouth_counter = 0;
+                st.mouth_open = false;
+            }
+        }
+        if st.stand_counter > 0 {
+            st.stand_counter += 1;
+            if st.stand_counter > 20 {
+                st.stand_counter = 0;
+                st.standing = false;
+            }
+        }
+        if st.tail_counter > 0 {
+            st.tail_counter += 1;
+            if st.tail_counter > 8 {
+                st.tail_counter = 0;
+            }
+        }
+        if st.sprint_counter > 0 {
+            st.sprint_counter += 1;
+            if st.sprint_counter > 300 {
+                st.sprint_counter = 0;
+            }
+        }
+        st.eat_anim_o = st.eat_anim;
+        if st.eating {
+            st.eat_anim += (1.0 - st.eat_anim) * 0.4 + 0.05;
+            if st.eat_anim > 1.0 {
+                st.eat_anim = 1.0;
+            }
+        } else {
+            st.eat_anim += (0.0 - st.eat_anim) * 0.4 - 0.05;
+            if st.eat_anim < 0.0 {
+                st.eat_anim = 0.0;
+            }
+        }
+        st.stand_anim_o = st.stand_anim;
+        if st.standing {
+            st.eat_anim = 0.0;
+            st.eat_anim_o = st.eat_anim;
+            st.stand_anim += (1.0 - st.stand_anim) * 0.4 + 0.05;
+            if st.stand_anim > 1.0 {
+                st.stand_anim = 1.0;
+            }
+        } else {
+            st.allow_stand_sliding = false;
+            st.stand_anim +=
+                (0.8 * st.stand_anim * st.stand_anim * st.stand_anim - st.stand_anim)
+                    * 0.6
+                    - 0.05;
+            if st.stand_anim < 0.0 {
+                st.stand_anim = 0.0;
+            }
+        }
+        st.mouth_anim_o = st.mouth_anim;
+        if st.mouth_open {
+            st.mouth_anim += (1.0 - st.mouth_anim) * 0.7 + 0.05;
+            if st.mouth_anim > 1.0 {
+                st.mouth_anim = 1.0;
+            }
+        } else {
+            st.mouth_anim += (0.0 - st.mouth_anim) * 0.7 - 0.05;
+            if st.mouth_anim < 0.0 {
+                st.mouth_anim = 0.0;
+            }
+        }
+        self.horse_anim = Some(st);
+    }
+
+    /// `Squid.aiStep` (partie animation) : avance `tentacleMovement`, gère
+    /// le bouclage `2π` (retirage de `tentacleSpeed` 1/10) et calcule
+    /// `tentacleAngle` dans l'eau / hors de l'eau.
+    fn tick_squid(&mut self, in_water: bool) {
+        let Some(mut st) = self.squid.take() else {
+            return;
+        };
+        st.old_tentacle_angle = st.tentacle_angle;
+        st.tentacle_movement += st.tentacle_speed;
+        if st.tentacle_movement as f64 > std::f64::consts::PI * 2.0 {
+            st.tentacle_movement -= (std::f64::consts::PI * 2.0) as f32;
+            if rand_int(&mut self.rng, 10) == 0 {
+                st.tentacle_speed = 1.0 / (rand01(&mut self.rng) + 1.0) * 0.2;
+            }
+        }
+        if in_water {
+            if st.tentacle_movement < std::f32::consts::PI {
+                let f = st.tentacle_movement / std::f32::consts::PI;
+                st.tentacle_angle =
+                    (f * f * std::f32::consts::PI).sin() * std::f32::consts::PI * 0.25;
+                if (f as f64) > 0.75 {
+                    st.speed = 1.0;
+                    st.rotate_speed = 1.0;
+                } else {
+                    st.rotate_speed *= 0.8;
+                }
+            } else {
+                st.tentacle_angle = 0.0;
+                st.speed *= 0.9;
+                st.rotate_speed *= 0.99;
+            }
+        } else {
+            st.tentacle_angle =
+                st.tentacle_movement.sin().abs() * std::f32::consts::PI * 0.25;
+        }
+        self.squid = Some(st);
+    }
+
+    /// `Fox.tick` (partie animation) : réveil dans l'eau/orage/cible,
+    /// `interestedAngle`, `crouchAmount` et `legMotionPos` (approximation
+    /// par tick du modèle client, documentée).
+    fn tick_fox(&mut self, world: &World) {
+        if self.fox_anim.is_none() {
+            return;
+        }
+        if self.in_water_flag || self.ai.target.is_some() || self.world_thundering {
+            self.variants.fox_sleeping = Some(false);
+            if let Some(st) = self.fox_anim.as_mut() {
+                st.interested = false;
+                st.crouching = false;
+            }
+        }
+        let sleeping = self.variants.fox_sleeping == Some(true);
+        if self.in_water_flag || sleeping {
+            self.sitting = false;
+            self.in_sitting_pose = false;
+        }
+        let Some(mut st) = self.fox_anim.take() else {
+            return;
+        };
+        st.interested_angle_o = st.interested_angle;
+        if st.interested {
+            st.interested_angle += (1.0 - st.interested_angle) * 0.4;
+        } else {
+            st.interested_angle += (0.0 - st.interested_angle) * 0.4;
+        }
+        st.crouch_amount_o = st.crouch_amount;
+        if st.crouching {
+            st.crouch_amount += 0.2;
+            if st.crouch_amount > 3.0 {
+                st.crouch_amount = 3.0;
+            }
+        } else {
+            st.crouch_amount = 0.0;
+        }
+        if st.faceplanted {
+            st.leg_motion_pos += 0.67;
+        } else {
+            st.leg_motion_pos = 0.0;
+        }
+        let _ = world;
+        self.fox_anim = Some(st);
+    }
+
+    /// `Rabbit.aiStep` : `jumpTicks`/`jumpDuration` (10 ticks de saut).
+    fn tick_rabbit_anim(&mut self) {
+        let Some(mut st) = self.rabbit_anim.take() else {
+            return;
+        };
+        if st.jump_ticks != st.jump_duration {
+            st.jump_ticks += 1;
+        } else if st.jump_duration != 0 {
+            st.jump_ticks = 0;
+            st.jump_duration = 0;
+            st.jumping = false;
+        }
+        self.rabbit_anim = Some(st);
+    }
+
+    /// `Rabbit.startJumping()` : `jumpDuration = 10`, `jumpTicks = 0`,
+    /// `jumping = true`.
+    pub fn rabbit_start_jumping(&mut self) {
+        if let Some(st) = self.rabbit_anim.as_mut() {
+            st.jumping = true;
+            st.jump_duration = 10;
+            st.jump_ticks = 0;
+        }
+    }
+
+    /// `Rabbit.customServerAiStep` + `RabbitMoveControl` : sur le sol,
+    /// décide du saut (délai après atterrissage : 10 ticks ici, la vitesse
+    /// de navigation Vanilla n'étant pas exposée par le sélecteur moteur).
+    fn tick_rabbit_hop_control(&mut self, in_water: bool) {
+        if !self.on_ground || in_water {
+            if !self.on_ground {
+                if let Some(st) = self.rabbit_anim.as_mut() {
+                    st.was_on_ground = false;
+                }
+            }
+            return;
+        }
+        let desired = self.ai.desired;
+        let moving = desired.x * desired.x + desired.z * desired.z > 1.0e-4;
+        let Some(st) = self.rabbit_anim.as_mut() else {
+            return;
+        };
+        if !st.was_on_ground {
+            st.was_on_ground = true;
+            st.jumping = false;
+            st.jump_delay_ticks = 10;
+        }
+        if st.jump_delay_ticks > 0 {
+            st.jump_delay_ticks -= 1;
+        }
+        if moving && st.jump_delay_ticks == 0 && !st.jumping {
+            self.rabbit_start_jumping();
+        }
+    }
+
+    /// `PolarBear.tick` : interpolation de `clientSideStandAnimation`
+    /// (0..6) et `warningSoundTicks`. La dimension dynamique
+    /// (`getDimensions` mis à l'échelle) n'est pas appliquée à la hitbox.
+    fn tick_polar_bear(&mut self) {
+        let Some(mut st) = self.polar_bear.take() else {
+            return;
+        };
+        st.stand_animation_o = st.stand_animation;
+        if st.standing {
+            st.stand_animation = (st.stand_animation + 1.0).clamp(0.0, 6.0);
+        } else {
+            st.stand_animation = (st.stand_animation - 1.0).clamp(0.0, 6.0);
+        }
+        if st.warning_sound_ticks > 0 {
+            st.warning_sound_ticks -= 1;
+        }
+        self.polar_bear = Some(st);
+    }
+
+    /// `PolarBear.setStanding(boolean)`.
+    pub fn polar_bear_set_standing(&mut self, standing: bool) {
+        if let Some(st) = self.polar_bear.as_mut() {
+            st.standing = standing;
+        }
+    }
+
+    /// `Turtle.setLayingEgg(boolean)` : `layEggCounter = b ? 1 : 0`.
+    pub fn turtle_set_laying_egg(&mut self, laying: bool) {
+        if let Some(st) = self.turtle.as_mut() {
+            st.lay_egg_counter = if laying { 1 } else { 0 };
+            st.laying_egg = laying;
+        }
+    }
+
+    /// `Turtle.setHasEgg(boolean)`.
+    pub fn turtle_set_has_egg(&mut self, has_egg: bool) {
+        if let Some(st) = self.turtle.as_mut() {
+            st.has_egg = has_egg;
+        }
+    }
+
     /// Téléportation `LivingEntity.randomTeleport(x, y, z, false)` : descend
     /// jusqu'au premier bloc porteur, vérifie collision/liquide, sinon reste.
     fn cat_random_teleport(&mut self, world: &World, x: f32, y: f32, z: f32) -> bool {
@@ -21528,6 +22045,10 @@ impl Mob {
                 // `MeleeAttackGoal.stop` : navigation.stop() (la cible du
                 // moteur est le joueur ; pas de champ cible à effacer).
                 self.ai.nav.stop();
+                // `PolarBearMeleeAttackGoal.stop` : `setStanding(false)`.
+                if self.kind == MobKind::PolarBear {
+                    self.polar_bear_set_standing(false);
+                }
             }
             Goal::Breed => {
                 // `BreedGoal.stop` (l. 50-53) : partner = null, loveTime = 0.
@@ -21955,6 +22476,9 @@ impl Mob {
         let target_pos = target.position;
         let delta = target_pos - self.position;
         self.yaw = yaw_between(self.position, target_pos);
+        if self.kind == MobKind::PolarBear {
+            self.polar_bear_melee_update(delta.magnitude2(), target.width);
+        }
         let range = self.width() * 2.0;
         let reach_sq = range * range + target.width;
         if delta.magnitude2() <= reach_sq {
@@ -22104,6 +22628,46 @@ impl Mob {
     /// (zombies/vindicator en difficulté hard) avant la poursuite directe.
     /// L'enderman y greffe sa téléportation (`EndermanLookForPlayerGoal.tick`,
     /// EnderMan.java:509-528).
+    /// `PolarBear.PolarBearMeleeAttackGoal.checkAndPerformAttack` : l'ours se
+    /// dresse quand la cible est à moins du double de la portée et que
+    /// l'attaque est imminente (`ticksUntilNextAttack <= 10`), avec
+    /// `playWarningSound` (son `entity.polar_bear.warning`, cooldown 40).
+    fn polar_bear_melee_update(&mut self, dist_sq: f32, target_width: f32) {
+        if self.kind != MobKind::PolarBear {
+            return;
+        }
+        // `getAttackReachSqr` = `4.0F + target.getBbWidth()`.
+        let reach_sq = 4.0 + target_width;
+        let time_to_attack = self.ai.attack_cooldown <= 0;
+        if dist_sq <= reach_sq && time_to_attack {
+            self.polar_bear_set_standing(false);
+        } else if dist_sq <= reach_sq * 2.0 {
+            if time_to_attack {
+                self.polar_bear_set_standing(false);
+                self.ai.attack_cooldown = ai::adjusted_tick_delay(
+                    Goal::MeleeAttack.requires_update_every_tick(),
+                    ATTACK_COOLDOWN_TICKS,
+                );
+            }
+            if self.ai.attack_cooldown <= 10 {
+                self.polar_bear_set_standing(true);
+                let warn = self
+                    .polar_bear
+                    .as_ref()
+                    .is_some_and(|st| st.warning_sound_ticks <= 0);
+                if warn {
+                    if let Some(st) = self.polar_bear.as_mut() {
+                        st.warning_sound_ticks = 40;
+                    }
+                    self.push_sound_event("entity.polar_bear.warning", 1.0, 1.0);
+                }
+            }
+        } else {
+            self.ai.attack_cooldown = 0;
+            self.polar_bear_set_standing(false);
+        }
+    }
+
     fn run_melee(
         &mut self,
         world: &mut World,
@@ -22132,6 +22696,10 @@ impl Mob {
         }
         let Some(p) = player else { return None };
         let target = Vector3::new(p.position.x, p.position.y, p.position.z);
+        if self.kind == MobKind::PolarBear {
+            let dist_sq = (target - self.position).magnitude2();
+            self.polar_bear_melee_update(dist_sq, crate::physics::PLAYER_WIDTH);
+        }
         if self.kind == MobKind::Enderman
             && (self.ai.stare_ticks >= ENDERMAN_AGGRO_TICKS || self.ai.anger_ticks > 0)
         {
@@ -23230,6 +23798,18 @@ impl Mob {
         }
 
         let desired = self.ai.desired;
+        // `Rabbit.customServerAiStep` + `RabbitMoveControl` : décide un saut
+        // avant la gravité du tick.
+        let mut rabbit_jump_now = false;
+        if self.kind == MobKind::Rabbit {
+            let was_jumping = self
+                .rabbit_anim
+                .as_ref()
+                .is_some_and(|st| st.jumping);
+            self.tick_rabbit_hop_control(in_water);
+            rabbit_jump_now = !was_jumping
+                && self.rabbit_anim.as_ref().is_some_and(|st| st.jumping);
+        }
         if desired.x != 0.0 || desired.z != 0.0 {
             self.velocity.x = desired.x;
             self.velocity.z = desired.z;
@@ -23270,7 +23850,7 @@ impl Mob {
         // Saut demandé par le chemin (`LivingEntity.jumpFromGround`) : appliqué
         // **avant le déplacement** pour conserver l'apex Vanilla (~1.25 bloc),
         // après la gravité du tick comme `LivingEntity.travel`.
-        if self.ai.jump && self.on_ground && !in_water {
+        if (self.ai.jump || rabbit_jump_now) && self.on_ground && !in_water {
             // `LivingEntity.getJumpPower` : +0,1 × niveau avec Jump Boost.
             self.velocity.y = crate::physics::player::jump_velocity(
                 &self.effects,
@@ -23662,6 +24242,40 @@ impl Mob {
                     lerp(st.relax_state_one_amount_o, st.relax_state_one_amount);
             }
         }
+        {
+            let lerp = |o: f32, c: f32| o + (c - o) * a;
+            if let Some(st) = self.horse_anim.as_ref() {
+                visual.animation.horse_eat_animation =
+                    lerp(st.eat_anim_o, st.eat_anim);
+                visual.animation.horse_stand_animation =
+                    lerp(st.stand_anim_o, st.stand_anim);
+                visual.animation.horse_mouth_animation =
+                    lerp(st.mouth_anim_o, st.mouth_anim);
+            }
+            if let Some(st) = self.squid.as_ref() {
+                visual.animation.squid_tentacle_angle =
+                    lerp(st.old_tentacle_angle, st.tentacle_angle);
+            }
+            if let Some(st) = self.fox_anim.as_ref() {
+                visual.animation.fox_head_roll_angle =
+                    lerp(st.interested_angle_o, st.interested_angle)
+                        * 0.11
+                        * std::f32::consts::PI;
+                visual.animation.fox_crouch_amount =
+                    lerp(st.crouch_amount_o, st.crouch_amount);
+            }
+            if let Some(st) = self.rabbit_anim.as_ref() {
+                visual.animation.rabbit_jump_completion = if st.jump_duration != 0 {
+                    (st.jump_ticks as f32 + a) / st.jump_duration as f32
+                } else {
+                    0.0
+                };
+            }
+            if let Some(st) = self.polar_bear.as_ref() {
+                visual.animation.polar_bear_standing_scale =
+                    lerp(st.stand_animation_o, st.stand_animation) / 6.0;
+            }
+        }
         // Interpolations `Mth.lerp(partialTick, o, courant)` des animations
         // clientes (abeille, gardien, allay, shulker) et temps d'état écoulé.
         let lerp = |o: f32, c: f32| o + (c - o) * a;
@@ -23864,6 +24478,39 @@ impl Mob {
         animation.vehicle = self.ai.ravager_rider.is_some();
         animation.aggressive = self.render_aggressive();
         animation.delta_movement = [self.velocity.x, self.velocity.y, self.velocity.z];
+        if let Some(st) = self.horse_anim.as_ref() {
+            animation.horse_eat_animation = st.eat_anim;
+            animation.horse_stand_animation = st.stand_anim;
+            animation.horse_mouth_animation = st.mouth_anim;
+            animation.horse_tail_counter = st.tail_counter != 0;
+            animation.eating = st.eating;
+        }
+        if let Some(st) = self.squid.as_ref() {
+            animation.squid_tentacle_angle = st.tentacle_angle;
+        }
+        if let Some(st) = self.turtle.as_ref() {
+            animation.turtle_laying_egg = st.laying_egg;
+            animation.turtle_has_egg = st.has_egg;
+        }
+        if let Some(st) = self.fox_anim.as_ref() {
+            animation.fox_head_roll_angle =
+                st.interested_angle * 0.11 * std::f32::consts::PI;
+            animation.fox_crouch_amount = st.crouch_amount;
+            animation.fox_faceplanted = st.faceplanted;
+            animation.fox_leg_motion_pos = st.leg_motion_pos;
+            animation.crouching = st.crouching;
+            animation.sitting = self.sitting || self.in_sitting_pose;
+        }
+        if let Some(st) = self.rabbit_anim.as_ref() {
+            animation.rabbit_jump_completion = if st.jump_duration == 0 {
+                0.0
+            } else {
+                st.jump_ticks as f32 / st.jump_duration as f32
+            };
+        }
+        if let Some(st) = self.polar_bear.as_ref() {
+            animation.polar_bear_standing_scale = st.stand_animation / 6.0;
+        }
         if self.kind == MobKind::Enderman {
             animation.carrying = self.ai.carried_block.is_some();
             animation.creepy = self.is_creepy();
@@ -32889,5 +33536,262 @@ mod brain_v3_tests {
         assert!(strider.animation.strider_suffocating);
         let horse = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
         assert!(!horse.render_visuals().animation.saddled);
+    }
+
+    // ── Animations restantes : équidés, calmar, renard, lapin, ours, tortue ──
+
+    #[test]
+    fn animation_equide_repas_cabrage_et_interpolation() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut horse = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
+        horse.horse_set_eating(true);
+        horse.tick(&mut world, None);
+        let st = horse.horse_anim.as_ref().unwrap();
+        assert!((st.eat_anim - 0.45).abs() < 1e-5, "0 + (1−0)·0.4 + 0.05");
+        let visuals = horse.render_visuals();
+        assert!((visuals.animation.horse_eat_animation - 0.45).abs() < 1e-5);
+        assert!(visuals.animation.eating);
+        let interp = horse.render_visuals_at(0.5);
+        assert!(
+            (interp.animation.horse_eat_animation - (0.0 + 0.45 * 0.5)).abs() < 1e-5
+        );
+
+        // Bouche ouverte (`openMouth`) : `mouthAnim` monte ×0.7 + 0.05.
+        horse.horse_open_mouth();
+        horse.tick(&mut world, None);
+        let mouth = horse.horse_anim.as_ref().unwrap().mouth_anim;
+        assert!((mouth - 0.75).abs() < 1e-5, "0 + (1−0)·0.7 + 0.05 = 0.75");
+        assert!(horse.render_visuals().animation.horse_mouth_animation > 0.0);
+
+        // Cabrage : `standAnim` monte ; après 20 ticks `standCounter` retombe.
+        let mut horse2 = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
+        horse2.horse_make_mad();
+        assert!(horse2.horse_anim.as_ref().unwrap().standing);
+        for _ in 0..6 {
+            horse2.tick(&mut world, None);
+        }
+        let st = horse2.horse_anim.as_ref().unwrap();
+        assert!(st.stand_anim > 0.9, "cabrage visible : {}", st.stand_anim);
+        let visuals = horse2.render_visuals();
+        assert!(visuals.animation.horse_stand_animation > 0.9);
+        for _ in 0..20 {
+            horse2.tick(&mut world, None);
+        }
+        assert!(!horse2.horse_anim.as_ref().unwrap().standing);
+
+        // Lama : `canPerformRearing == false` → `makeMad` ne cabre pas.
+        let mut llama = spawn(MobKind::Llama, 8.5, 300.0, 8.5);
+        llama.horse_make_mad();
+        assert!(!llama.horse_anim.as_ref().unwrap().standing);
+
+        // Repas d'herbe : `eatingCounter > 50` remet `Eating` à faux.
+        let mut horse3 = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
+        horse3.horse_set_eating(true);
+        for _ in 0..51 {
+            horse3.tick(&mut world, None);
+        }
+        assert!(!horse3.horse_anim.as_ref().unwrap().eating);
+        // `handleEating` ouvre la bouche.
+        let mut fed = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
+        let mut wheat = ItemStack::new_item(item_id("wheat"), 1);
+        let out = breeding::interact_with_item(&mut fed, &mut wheat, [1, 2, 3, 4], false);
+        assert!(out.changed());
+        assert!(fed.horse_anim.as_ref().unwrap().mouth_open);
+    }
+
+    #[test]
+    fn animation_calmar_tentacules_eau_et_air() {
+        data();
+        let mut world = water_world();
+        let squid = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
+        let speed = squid.squid.as_ref().unwrap().tentacle_speed;
+        assert!((0.0..0.2).contains(&speed));
+        let mut squid = squid;
+        // `tentacleMovement` avance de `tentacleSpeed` ; dans l'eau
+        // `f = movement / π < 0.75` → `sin(f²π)·π/4`.
+        squid.squid.as_mut().unwrap().tentacle_movement = 0.0;
+        squid.squid.as_mut().unwrap().tentacle_speed = 0.1;
+        squid.tick(&mut world, None);
+        let st = squid.squid.as_ref().unwrap();
+        assert!((st.tentacle_movement - 0.1).abs() < 1e-5);
+        let f = 0.1 / std::f32::consts::PI;
+        let expected = (f * f * std::f32::consts::PI).sin() * std::f32::consts::PI * 0.25;
+        assert!((st.tentacle_angle - expected).abs() < 1e-5);
+        assert_eq!(squid.render_visuals().animation.squid_tentacle_angle, st.tentacle_angle);
+        let interp = squid.render_visuals_at(0.5);
+        assert!(
+            (interp.animation.squid_tentacle_angle - expected * 0.5).abs() < 1e-5
+        );
+
+        // Hors de l'eau : `|sin(movement)|·π/4`.
+        let mut dry_world = world_with_floor(BLOCK_STONE_ID);
+        let mut dry = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
+        dry.squid.as_mut().unwrap().tentacle_movement = 0.5;
+        dry.squid.as_mut().unwrap().tentacle_speed = 0.0;
+        dry.tick(&mut dry_world, None);
+        let expected_dry = 0.5f32.sin().abs() * std::f32::consts::PI * 0.25;
+        assert!(
+            (dry.squid.as_ref().unwrap().tentacle_angle - expected_dry).abs() < 1e-5
+        );
+
+        // Bouclage : au-delà de 2π, soustraction de 2π.
+        let mut wrap = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
+        wrap.squid.as_mut().unwrap().tentacle_movement =
+            std::f32::consts::TAU - 0.01;
+        wrap.squid.as_mut().unwrap().tentacle_speed = 0.1;
+        wrap.tick(&mut dry_world, None);
+        let m = wrap.squid.as_ref().unwrap().tentacle_movement;
+        assert!(m > 0.0 && m < 0.2, "bouclage 2π : {m}");
+    }
+
+    #[test]
+    fn animation_ours_polaire_debout_et_avertissement() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut bear = spawn(MobKind::PolarBear, 8.5, 300.0, 8.5);
+        bear.polar_bear_set_standing(true);
+        bear.polar_bear.as_mut().unwrap().warning_sound_ticks = 40;
+        bear.tick(&mut world, None);
+        let st = bear.polar_bear.as_ref().unwrap();
+        assert_eq!(st.stand_animation, 1.0);
+        assert_eq!(st.warning_sound_ticks, 39);
+        assert!((bear.render_visuals().animation.polar_bear_standing_scale - 1.0 / 6.0).abs() < 1e-5);
+        let mid = bear.render_visuals_at(0.5);
+        assert!(
+            (mid.animation.polar_bear_standing_scale - 0.5 / 6.0).abs() < 1e-5,
+            "lerp(0, 1, 0.5) / 6"
+        );
+        for _ in 0..5 {
+            bear.tick(&mut world, None);
+        }
+        assert_eq!(bear.polar_bear.as_ref().unwrap().stand_animation, 6.0);
+        assert!((bear.render_visuals().animation.polar_bear_standing_scale - 1.0).abs() < 1e-5);
+        bear.polar_bear_set_standing(false);
+        bear.tick(&mut world, None);
+        let st = bear.polar_bear.as_ref().unwrap();
+        assert_eq!(st.stand_animation, 5.0);
+        let mid = bear.render_visuals_at(0.5);
+        assert!(
+            (mid.animation.polar_bear_standing_scale - 5.5 / 6.0).abs() < 1e-5
+        );
+
+        // `PolarBearMeleeAttackGoal` : se dresse et prévient quand la cible
+        // est à portée ×2 et `attack_cooldown <= 10`.
+        let mut melee = spawn(MobKind::PolarBear, 8.5, 300.0, 8.5);
+        melee.ai.attack_cooldown = 5;
+        melee.polar_bear_melee_update(6.0, 0.6);
+        assert!(melee.polar_bear.as_ref().unwrap().standing);
+        assert_eq!(melee.polar_bear.as_ref().unwrap().warning_sound_ticks, 40);
+        assert!(melee
+            .take_sound_events()
+            .iter()
+            .any(|s| s.name == "entity.polar_bear.warning"));
+        // Hors portée ×2 : cooldown remis à 0 et ours redescendu.
+        melee.polar_bear_melee_update(100.0, 0.6);
+        assert_eq!(melee.ai.attack_cooldown, 0);
+        assert!(!melee.polar_bear.as_ref().unwrap().standing);
+    }
+
+    #[test]
+    fn animation_renard_interesse_accroupi_faceplant_et_sommeil() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        {
+            let st = fox.fox_anim.as_mut().unwrap();
+            st.interested = true;
+            st.crouching = true;
+        }
+        fox.tick(&mut world, None);
+        let st = fox.fox_anim.as_ref().unwrap();
+        assert!((st.interested_angle - 0.4).abs() < 1e-5);
+        assert!((st.crouch_amount - 0.2).abs() < 1e-5);
+        let v = fox.render_visuals();
+        assert!((v.animation.fox_head_roll_angle - 0.4 * 0.11 * std::f32::consts::PI).abs() < 1e-5);
+        assert!((v.animation.fox_crouch_amount - 0.2).abs() < 1e-5);
+        assert!(v.animation.crouching);
+        let mid = fox.render_visuals_at(0.5);
+        assert!(
+            (mid.animation.fox_head_roll_angle - 0.2 * 0.11 * std::f32::consts::PI).abs() < 1e-5
+        );
+        // Accroupi 15 ticks → borne 3.0.
+        for _ in 0..15 {
+            fox.tick(&mut world, None);
+        }
+        assert_eq!(fox.fox_anim.as_ref().unwrap().crouch_amount, 3.0);
+        // Faceplant : `legMotionPos += 0.67` par tick (approximation client).
+        fox.fox_anim.as_mut().unwrap().faceplanted = true;
+        fox.tick(&mut world, None);
+        assert!((fox.render_visuals().animation.fox_leg_motion_pos - 0.67).abs() < 1e-5);
+        // Sommeil : l'eau réveille et fait asseoir (et `crouching`/`interested`
+        // retombent).
+        fox.variants.fox_sleeping = Some(true);
+        fox.sitting = true;
+        fox.in_sitting_pose = true;
+        let mut water = water_world();
+        fox.tick(&mut water, None);
+        assert_eq!(fox.variants.fox_sleeping, Some(false));
+        assert!(!fox.sitting);
+        let st = fox.fox_anim.as_ref().unwrap();
+        assert!(!st.crouching && !st.interested);
+        // Accroupi hors intérêt : chunk à 0 directement.
+        assert_eq!(fox.fox_anim.as_ref().unwrap().crouch_amount, 0.0);
+    }
+
+    #[test]
+    fn animation_lapin_saut_et_completion_interpolee() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut rabbit = spawn(MobKind::Rabbit, 8.5, 300.0, 8.5);
+        assert_eq!(rabbit.render_visuals().animation.rabbit_jump_completion, 0.0);
+        rabbit.rabbit_start_jumping();
+        let st = rabbit.rabbit_anim.as_ref().unwrap();
+        assert_eq!(st.jump_duration, 10);
+        assert_eq!(st.jump_ticks, 0);
+        rabbit.tick(&mut world, None);
+        assert_eq!(rabbit.rabbit_anim.as_ref().unwrap().jump_ticks, 1);
+        assert!((rabbit.render_visuals().animation.rabbit_jump_completion - 0.1).abs() < 1e-5);
+        let mid = rabbit.render_visuals_at(0.5);
+        assert!((mid.animation.rabbit_jump_completion - 0.15).abs() < 1e-5);
+        for _ in 0..9 {
+            rabbit.tick(&mut world, None);
+        }
+        assert_eq!(rabbit.render_visuals().animation.rabbit_jump_completion, 1.0);
+        rabbit.tick(&mut world, None);
+        let st = rabbit.rabbit_anim.as_ref().unwrap();
+        assert_eq!(st.jump_ticks, 0);
+        assert_eq!(st.jump_duration, 0);
+        assert!(!st.jumping);
+        assert_eq!(rabbit.render_visuals().animation.rabbit_jump_completion, 0.0);
+
+        // Contrôle au sol : délai de 10 ticks après atterrissage avant le
+        // prochain saut.
+        let mut hop = spawn(MobKind::Rabbit, 8.5, 300.0, 8.5);
+        hop.on_ground = true;
+        hop.ai.desired = Vector3::new(0.2, 0.0, 0.0);
+        hop.tick_rabbit_hop_control(false);
+        let st = hop.rabbit_anim.as_ref().unwrap();
+        assert!(st.was_on_ground);
+        assert_eq!(st.jump_delay_ticks, 9);
+        assert!(!st.jumping);
+        hop.rabbit_anim.as_mut().unwrap().jump_delay_ticks = 0;
+        hop.tick_rabbit_hop_control(false);
+        assert!(hop.rabbit_anim.as_ref().unwrap().jumping);
+    }
+
+    #[test]
+    fn animation_tortue_oeufs_et_pondaison() {
+        data();
+        let mut turtle = spawn(MobKind::Turtle, 8.5, 300.0, 8.5);
+        turtle.turtle_set_has_egg(true);
+        turtle.turtle_set_laying_egg(true);
+        let v = turtle.render_visuals().animation;
+        assert!(v.turtle_has_egg);
+        assert!(v.turtle_laying_egg);
+        assert_eq!(turtle.turtle.as_ref().unwrap().lay_egg_counter, 1);
+        turtle.turtle_set_laying_egg(false);
+        assert_eq!(turtle.turtle.as_ref().unwrap().lay_egg_counter, 0);
+        assert!(!turtle.render_visuals().animation.turtle_laying_egg);
     }
 }

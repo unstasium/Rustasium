@@ -16,14 +16,21 @@
 // états disponibles depuis la simulation (équipement/armes, illagers/piglins,
 // Enderman, gardien, ravager, golem de fer, hoglin/zoglin, warden, chameau,
 // grenouille, sniffer, allay, abeille, chauve-souris, shulker, phantom, vex,
-// axolotl, sorcière, chèvre, état d'eau/sol/monture/agressivité…).
+// axolotl, sorcière, chèvre, état d'eau/sol/monture/agressivité, renard,
+// lapin, calmar, tortue, ours polaire, équidés/chameau…).
 // Écarts restants documentés (aucune invention) :
 //   - `attack_ticks` (progression de swing `LivingEntity.attackAnim`) n'a pas
 //     de compteur dans `Mob` : les coups de mêlée gardent 0 ;
-//   - `fox_*` (accroupi/faceplant/roll), `rabbit_jump_completion`,
-//     `squid_tentacle_angle`, `turtle_*`, `polar_bear_standing_scale` et les
-//     animations d'`AbstractHorse` (`stand/eat/mouth/tailCounter`) supposent
-//     des états serveur non portés par `Mob` ;
+//   - `fox_*` : compteurs/interpolation portés (`FoxAnimState`), mais les buts
+//     `FaceplantGoal`/`StalkPreyGoal`/`SleepGoal` ne sont pas câblés au
+//     sélecteur moteur → `faceplanted`/`interested`/`crouching` viennent de
+//     l'API/NBT ; `fox_leg_motion_pos` avance par tick (0.67) au lieu de
+//     chaque frame cliente ;
+//   - `turtle_laying_egg` : `TurtleLayEggGoal` n'est pas porté, la pose est
+//     posée via `Turtle.setLayingEgg`/NBT ; `polar_bear_standing_scale` est
+//     alimenté mais la hitbox dynamique `getDimensions` n'est pas mise à
+//     l'échelle ; les animations d'`AbstractHorse` sont alimentées même en
+//     monte (le repas d'herbe est coupé) ;
 //   - `axolotl_rotation_values` (mémoire `LerpingModel` par entité) n'est pas
 //     persistée dans le rendu, `parrot_party`/`parrot_on_shoulder` ne sont pas
 //     modélisés côté `Mob`, et `guardian_eye_*` ne suit la caméra joueur que

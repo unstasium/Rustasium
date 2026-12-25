@@ -121,8 +121,9 @@
 //   · équidés sauvages : monture main vide + ruades (`RunAroundLikeCrazyGoal`,
 //     1/50 par tick, `nextInt(maxTemper) < temper` → domptage, sinon
 //     tempérament +5 + éjection) portées dans `app/mobs.rs` ; le déplacement
-//     de panique du cheval sauvage et `makeMad`/cabrage animé ne le sont pas ;
-//     un cheval dompté sans selle n'est pas contrôlable (comme Vanilla) ;
+//     de panique du cheval sauvage n'est pas simulé ; `makeMad` (cabrage
+//     `HorseAnimState` + son) est porté ; un cheval dompté sans selle n'est pas
+//     contrôlable (comme Vanilla) ;
 //   · objectifs d'IA d'apprivoisement : `SitWhenOrderedToGoal`,
 //     `FollowOwnerGoal` (loup/chat/perroquet), `BegGoal` (loup),
 //     `CatRelaxOnOwnerGoal`, `CatLieOnBedGoal`, `CatSitOnBlockGoal`,
@@ -1145,6 +1146,8 @@ fn horse_handle_eating(
         flag = true;
     }
     if flag {
+        // `AbstractHorse.handleEating` → `eating()` → `openMouth()`.
+        mob.horse_open_mouth();
         let r1 = crate::entity::rand01(&mut mob.rng);
         let r2 = crate::entity::rand01(&mut mob.rng);
         out.sound = Some(MobSoundCue {
@@ -1198,6 +1201,8 @@ fn interact_horse_like(
             return;
         }
         if !mob.horse_tamed {
+            // `AbstractHorse.mobInteract` : `makeMad()` (cabrage si permis).
+            mob.horse_make_mad();
             if let Some(sound) = horse_angry_sound(mob.kind) {
                 out.sound = Some(MobSoundCue {
                     name: sound,

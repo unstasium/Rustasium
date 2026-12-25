@@ -1669,6 +1669,10 @@ fn apply_horse_nbt(raw: &Tag, mob: &mut Mob) {
     if let Some(temper) = raw.get("Temper").and_then(nbt_int) {
         mob.horse_temper = temper.max(0);
     }
+    // `AbstractHorse.readAdditionalSaveData` : `setEating(getBoolean("EatingHaystack"))`.
+    if let Some(eating) = raw.get("EatingHaystack").and_then(nbt_bool) {
+        mob.horse_set_eating(eating);
+    }
     // `Attributes` (`AttributeInstance.save` : `{Name, Base}`) : vitesse,
     // saut et santé de base du cheval.
     if let Some(list) = raw.get("Attributes").and_then(Tag::as_list) {
@@ -1784,6 +1788,14 @@ fn write_horse_tags(nbt: &mut Tag, mob: &Mob) {
             elem_type: 10,
             items: attributes,
         },
+    );
+    nbt.set(
+        "EatingHaystack",
+        Tag::Byte(
+            mob.horse_anim
+                .as_ref()
+                .is_some_and(|st| st.eating) as i8,
+        ),
     );
     nbt.set("Tame", Tag::Byte(mob.horse_tamed as i8));
     nbt.set("Temper", Tag::Int(mob.horse_temper.max(0)));
@@ -2314,6 +2326,21 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
             if let Some(sleeping) = raw.get("Sleeping").and_then(nbt_bool) {
                 v.fox_sleeping = Some(sleeping);
             }
+            if let Some(sitting) = raw.get("Sitting").and_then(nbt_bool) {
+                mob.sitting = sitting;
+                mob.in_sitting_pose = sitting;
+            }
+            if let Some(crouching) = raw.get("Crouching").and_then(nbt_bool) {
+                if let Some(st) = mob.fox_anim.as_mut() {
+                    st.crouching = crouching;
+                }
+            }
+        }
+        MobKind::Turtle => {
+            // `Turtle.readAdditionalSaveData` : `HasEgg`.
+            if let Some(has_egg) = raw.get("HasEgg").and_then(nbt_bool) {
+                mob.turtle_set_has_egg(has_egg);
+            }
         }
         MobKind::Rabbit => {
             if let Some(id) = raw.get("RabbitType").and_then(nbt_int) {
@@ -2545,6 +2572,21 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
             }
             if let Some(sleeping) = v.fox_sleeping.or(fill_defaults.then_some(false)) {
                 nbt.set("Sleeping", Tag::Byte(sleeping as i8));
+            }
+            if fill_defaults || mob.sitting {
+                nbt.set("Sitting", Tag::Byte(mob.sitting as i8));
+            }
+            if let Some(st) = mob.fox_anim.as_ref() {
+                if fill_defaults || st.crouching {
+                    nbt.set("Crouching", Tag::Byte(st.crouching as i8));
+                }
+            }
+        }
+        MobKind::Turtle => {
+            if let Some(st) = mob.turtle.as_ref() {
+                if fill_defaults || st.has_egg {
+                    nbt.set("HasEgg", Tag::Byte(st.has_egg as i8));
+                }
             }
         }
         MobKind::Rabbit => {
@@ -5672,6 +5714,42 @@ mod tests {
 
     /// Chat (`variant` String ou index, `CollarColor`) : aller-retour NBT sans
     /// perdre les clés inconnues.
+    #[test]
+    fn nbt_animaux_equide_renard_tortue_etat_animation() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        // Cheval : `EatingHaystack`.
+        let mut horse = mob_of(MobKind::Horse);
+        apply_variant_nbt(&compound(&[("EatingHaystack", Tag::Byte(1))]), &mut horse);
+        assert!(horse.horse_anim.as_ref().unwrap().eating);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &horse);
+        assert_eq!(out.get("EatingHaystack").and_then(Tag::as_i8), Some(1));
+
+        // Renard : `Sitting` + `Crouching` (en plus de `Sleeping`).
+        let mut fox = mob_of(MobKind::Fox);
+        apply_variant_nbt(
+            &compound(&[
+                ("Sitting", Tag::Byte(1)),
+                ("Crouching", Tag::Byte(1)),
+                ("Sleeping", Tag::Byte(1)),
+            ]),
+            &mut fox,
+        );
+        assert!(fox.sitting && fox.in_sitting_pose);
+        assert!(fox.fox_anim.as_ref().unwrap().crouching);
+        assert_eq!(fox.variants.fox_sleeping, Some(true));
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &fox);
+        assert_eq!(out.get("Sitting").and_then(Tag::as_i8), Some(1));
+        assert_eq!(out.get("Crouching").and_then(Tag::as_i8), Some(1));
+        assert_eq!(out.get("Sleeping").and_then(Tag::as_i8), Some(1));
+
+        // Tortue : `HasEgg`.
+        let mut turtle = mob_of(MobKind::Turtle);
+        apply_variant_nbt(&compound(&[("HasEgg", Tag::Byte(1))]), &mut turtle);
+        assert!(turtle.turtle.as_ref().unwrap().has_egg);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &turtle);
+        assert_eq!(out.get("HasEgg").and_then(Tag::as_i8), Some(1));
+    }
+
     #[test]
     fn variante_chat_parse_et_round_trip() {
         let mut cat = mob_of(MobKind::Cat);

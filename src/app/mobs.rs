@@ -3366,6 +3366,10 @@ impl App {
                     && !mob.horse_tamed
                     && mob.health > 0.0;
                 if mountable {
+                    // `AbstractHorse.doPlayerRide` : setEating(false),
+                    // setStanding(false).
+                    self.mobs[i].horse_set_eating(false);
+                    self.mobs[i].horse_set_standing(false);
                     if let Some(p) = &mut self.player {
                         p.riding = Some(VehicleRef::Horse(i));
                     }
@@ -5797,6 +5801,9 @@ impl App {
                     if horse.kind == MobKind::Camel {
                         horse.camel_tick_mounted(in_water);
                     }
+                    // `AbstractHorse.tick` continue pendant la monte (queue,
+                    // animations) ; le repas d'herbe est désactivé (cavalière).
+                    horse.tick_mounted_horse_anim(&world);
                     // `RunAroundLikeCrazyGoal` : monture sauvage, tirage
                     // 1/50 par tick ; `nextInt(maxTemper) < temper` →
                     // `tameWithName`, sinon `modifyTemper(5)` + éjection +
@@ -5818,6 +5825,8 @@ impl App {
                                 horse.horse_temper = (horse.horse_temper
                                     + breeding::HORSE_BUCK_TEMPER_GAIN)
                                     .min(max_temper);
+                                // `RunAroundLikeCrazyGoal` → `makeMad()`.
+                                horse.horse_make_mad();
                                 untamed_eject = Some((
                                     horse.position,
                                     breeding::horse_angry_sound(horse.kind),

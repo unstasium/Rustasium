@@ -20,7 +20,8 @@
 // rament avec `cos(limbSwing·5)` (fréquence ×4 et amplitude ×2 si
 // `isLayingEgg`) ; `eggBelly.visible = !young && hasEgg`. Porté par
 // [`part_pose_ext`] via `EntityAnimationState::{in_water, on_ground,
-// turtle_laying_egg, turtle_has_egg, is_baby}` ; le chemin historique
+// turtle_laying_egg, turtle_has_egg, is_baby}` (alimentés par
+// `Mob::render_visuals` depuis `TurtleState`) ; le chemin historique
 // `part_rotation` garde l'approximation `limb_swing_amount > 0`.
 //
 // Convention du dépôt : `part_rotation` renvoie les valeurs de `setupAnim` en
