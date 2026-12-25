@@ -2238,13 +2238,15 @@ impl App {
                         ev.position.z as f64,
                     ];
                     let radius = ev.power.max(1) as f32;
+                    // `LargeFireball.onHit` : `level.explode(this, ...)` →
+                    // `Explosion.getIndirectSourceEntity` = `Projectile.getOwner`.
                     if mob_griefing {
-                        crate::world::block_entity::explosion::explode_with_decay(
-                            &mut world, center, radius, mob_decay,
+                        crate::world::block_entity::explosion::explode_with_decay_source(
+                            &mut world, center, radius, mob_decay, ev.owner,
                         );
                     } else {
-                        crate::world::block_entity::explosion::explode_keep_blocks(
-                            &mut world, center, radius,
+                        crate::world::block_entity::explosion::explode_keep_blocks_source(
+                            &mut world, center, radius, ev.owner,
                         );
                     }
                 }
@@ -12585,4 +12587,48 @@ mod tests {
         projectile::clear_projectiles();
     }
 
+
+    /// `LargeFireball.onHit` : l'explosion transmet `Projectile.getOwner`
+    /// aux TNT détruits (source indirecte `TntOwner::Mob(Ghast)`).
+    #[test]
+    fn boule_de_feu_transmet_le_proprietaire_aux_tnt() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        crate::world::block_entity::tnt::clear_primed();
+        let mut app = flat_app();
+        app.game_rules.set("mobGriefing", 1);
+        projectile::clear_projectiles();
+        let h = {
+            let mut w = app.world.lock().unwrap();
+            w.get_height(8.5, 8.5)
+        };
+        let tnt = crate::world::block_entity::tnt::tnt_block_id().unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_block_world(11, h + 1, 8, tnt);
+        }
+        let mut rng = 77u32;
+        let mut fireball = projectile::Projectile::large_fireball_from_mob(
+            Vector3::new(11.5, h as f32 + 2.0, 8.5),
+            0.0,
+            -1.0,
+            0.0,
+            1,
+            &mut rng,
+        );
+        fireball.owner = crate::entity::mob::projectile::ProjectileOwner::Mob;
+        fireball.owner_kind = Some(MobKind::Ghast);
+        fireball.velocity = Vector3::new(0.0, -3.0, 0.0);
+        projectile::spawn_projectile(fireball);
+        app.update_projectiles();
+        let primed = crate::world::block_entity::tnt::take_primed();
+        assert!(!primed.is_empty(), "le TNT proche explose en chaîne");
+        assert!(
+            primed
+                .iter()
+                .all(|p| p.owner == Some(crate::world::block_entity::tnt::TntOwner::Mob(MobKind::Ghast))),
+            "source indirecte propagée : {primed:?}"
+        );
+        crate::world::block_entity::tnt::clear_primed();
+        projectile::clear_projectiles();
+    }
 }

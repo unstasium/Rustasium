@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Explosions : source indirecte des boules de feu (`LargeFireball.onHit`)
+- **`FireballExplosionEvent`** porte désormais `owner: Option<TntOwner>`
+  (`Projectile.getOwner` : joueur ou `Mob(kind)`) ; `App::update_projectiles`
+  transmet cette source à `explode_with_decay_source`/`explode_keep_blocks_source`
+  (`Explosion.getIndirectSourceEntity` → `TntBlock.wasExploded`). Un TNT
+  détruit par une boule de feu de Ghast/Blaze naît donc avec le bon
+  propriétaire (attribution des dégâts/butin et héritage des chaînes de TNT).
+- **Écarts restants documentés** : les explosions de l'app sans entité source
+  indirecte vivante (cristal/pilier de l'End, wagonnet TNT, ancre de
+  réapparition) restent `owner = None`, comme `getIndirectSourceEntity` en
+  Vanilla ; le creeper ne déclenche pas d'explosion de blocs dans ce moteur.
+
 ### Seaux de mobs : capture et relâchement (poissons, axolotl, têtards)
 - **Capture joueur** (`Bucketable.bucketMobPickup`, `AbstractFish`/`Axolotl`/
   `Tadpole`) : un **seau d'eau** cliqué sur une morue, un saumon, un poisson

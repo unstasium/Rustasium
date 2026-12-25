@@ -614,6 +614,10 @@ impl FireworkExplosionEvent {
 pub struct FireballExplosionEvent {
     pub position: Vector3<f32>,
     pub power: i32,
+    /// `Explosion.getIndirectSourceEntity()` : `Projectile.getOwner()` du
+    /// lanceur (mob → `TntOwner::Mob(kind)`, joueur) pour propager la source
+    /// aux TNT détruits (`TntBlock.wasExploded`).
+    pub owner: Option<crate::world::block_entity::tnt::TntOwner>,
 }
 
 /// Fin de vie d'un œil de l'Ender (`EyeOfEnder.tick` quand `life > 80`).
@@ -1665,6 +1669,19 @@ impl Projectile {
         p
     }
 
+    /// Source indirecte d'une explosion de projectile (`Projectile.getOwner`).
+    fn explosion_owner(&self) -> Option<crate::world::block_entity::tnt::TntOwner> {
+        use crate::entity::mob::projectile::ProjectileOwner;
+        match self.owner {
+            ProjectileOwner::Player => {
+                Some(crate::world::block_entity::tnt::TntOwner::Player)
+            }
+            ProjectileOwner::Mob => self
+                .owner_kind
+                .map(crate::world::block_entity::tnt::TntOwner::Mob),
+        }
+    }
+
     /// Explosion de `LargeFireball` produite ce tick (consommée par l'app).
     pub fn take_fireball_explosion(&mut self) -> Option<FireballExplosionEvent> {
         self.fireball_explosion.take()
@@ -2207,6 +2224,7 @@ impl Projectile {
                         self.fireball_explosion = Some(FireballExplosionEvent {
                             position: self.position,
                             power: self.explosion_power.max(1),
+                            owner: self.explosion_owner(),
                         });
                     }
                 }
@@ -2217,6 +2235,7 @@ impl Projectile {
                         self.fireball_explosion = Some(FireballExplosionEvent {
                             position: self.position,
                             power: self.explosion_power.max(1),
+                            owner: self.explosion_owner(),
                         });
                     }
                 }
@@ -2232,6 +2251,7 @@ impl Projectile {
                 self.fireball_explosion = Some(FireballExplosionEvent {
                     position: self.position,
                     power: self.explosion_power.max(1),
+                    owner: self.explosion_owner(),
                 });
             }
             self.removed = true;
@@ -5419,12 +5439,20 @@ mod tests {
         );
         assert_eq!(large.kind, ProjectileKind::Fireball);
         assert_eq!(large.explosion_power, 1);
+        large.owner_kind = Some(crate::entity::registry::MobKind::Ghast);
         large.velocity = Vector3::new(2.0, 0.0, 0.0);
         let outcome = tick(&mut large, &world);
         assert_eq!(outcome, TickOutcome::Hit);
         assert!(large.is_removed());
         let explosion = large.take_fireball_explosion().expect("explosion");
         assert_eq!(explosion.power, 1);
+        assert_eq!(
+            explosion.owner,
+            Some(crate::world::block_entity::tnt::TntOwner::Mob(
+                crate::entity::registry::MobKind::Ghast
+            )),
+            "Projectile.getOwner → source indirecte de l'explosion"
+        );
         assert!((explosion.position.x - 3.5).abs() < 1e-4);
         assert!(large.take_fireball_block_fire().is_none());
     }

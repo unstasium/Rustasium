@@ -91,21 +91,17 @@
 //     porté et propagé ici, mais `super::explosion` ne transmet pas la source
 //     (`Explosion.getIndirectSourceEntity`) aux dégâts publiés — l'app lit
 //     `owner` (câblage ci-dessus) ;
-//   · propriétaire des TNT amorcés par une explosion **non-TNT** (creeper,
-//     lit, projectile…) : `super::explosion` porte les variantes
-//     [`explode_with_source`](super::explosion::explode_with_source) /
-//     [`explode_with_decay_source`](super::explosion::explode_with_decay_source) /
-//     [`explode_keep_blocks_source`](super::explosion::explode_keep_blocks_source)
-//     (`Explosion.source` → `getIndirectSourceEntity`, couvert par les tests
-//     de `explosion.rs`), mais tous les appels d'explosion de l'app
-//     (`app/mobs.rs`, `app/gameplay.rs` — hors périmètre ; aucune explosion
-//     non-TNT n'est déclenchée depuis `world/block`/`world/block_entity`)
-//     utilisent encore les variantes sans source : les TNT détruits par un
-//     creeper/un lit naissent `owner = None` tant qu'ils ne passent pas la source
-//     (`Some(TntOwner::Mob(mob.kind))` / `Some(TntOwner::Player)` pour le
-//     joueur). Les chaînes d'un TNT amorcé par un joueur **héritent** du
-//     propriétaire (`PrimedTnt::tick` passe `self.owner` à
-//     `explode_with_decay_source`) ;
+//   · propriétaire des TNT amorcés par une explosion **non-TNT** : les
+//     boules de feu (`LargeFireball.onHit`) transmettent désormais leur
+//     `Projectile.getOwner` via `explode_*_source` (`FireballExplosionEvent.owner`
+//     → `getIndirectSourceEntity`) ; les autres explosions de l'app sans entité
+//     source indirecte vivante (cristal/pilier de l'End, wagonnet TNT, ancre de
+//     réapparition) gardent `owner = None` (Vanilla : `getIndirectSourceEntity`
+//     null pour une source qui n'est ni `LivingEntity` ni `Projectile`). La
+//     destruction d'un TNT par un **creeper** n'est pas un appel d'explosion de
+//     l'app (`Creeper` ne détruit pas les blocs dans ce moteur) ; les chaînes
+//     d'un TNT amorcé par un joueur **héritent** du propriétaire
+//     (`PrimedTnt::tick` passe `self.owner` à `explode_with_decay_source`) ;
 //   · `GameEvent.PRIME_FUSE` : émis par [`prime_at_by`]/[`prime_unchecked_by`]
 //     pour les chemins `TntBlock.explode` (redstone, feu, casse joueur,
 //     projectile, `onPlace`) avec le propriétaire comme entité source ;
