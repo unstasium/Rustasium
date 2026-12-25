@@ -680,10 +680,12 @@ const CAMEL: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];
 /// `LongJumpToPreferredBlock` nénuphar/dripleaf 50 %, `LongJumpMidJump` son
 /// `entity.frog.step` vol 2), TONGUE (`ShootTongue` : langue 100 ticks,
 /// traction 0.75 à < 1.75, capture 6, eat 10 ticks, dégâts 10, sons tongue/
-/// eat vol 2, cibles inatteignables 5×100 ticks). Écarts : variante biome
-/// froid/tempéré/chaud non sélectionnée (champ `FrogState::variant` défaut
-/// tempéré ; froglight du tongue sans variante), ponte (`IS_PREGNANT`) non
-/// reliée à `resolve_breeding` (qui crée encore un bébé), `Frog.canEat`
+/// eat vol 2, cibles inatteignables 5×100 ticks). La variante biome
+/// froid/tempéré/chaud est choisie par `spawn::frog_variant_at_world`
+/// (`Frog.finalizeSpawn`), la ponte (`IS_PREGNANT`) est posée par
+/// `resolve_breeding` (plus de bébé direct) et l'éclosion du `frogspawn` en
+/// têtards est portée par `world::block::frogspawn` ; le tongue tue via
+/// `Mob::hurt_from_frog` (froglight selon la variante). Écarts : `Frog.canEat`
 /// limité à Slime/MagmaCube du registre (taille 1), nage 3D/physique de
 /// `SmoothSwimmingMoveControl` approchée, `onGround`/lave via monde.
 const FROG: &[GoalSpec] = &[g(0, Goal::Float), g(1, Goal::Breed)];

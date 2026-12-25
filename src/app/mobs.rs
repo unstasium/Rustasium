@@ -190,6 +190,8 @@ impl App {
         // Hurleurs sculk : Wardens dont le placement a été validé au tick
         // monde (`pending_warden_spawns`).
         self.spawn_pending_wardens();
+        // Frai de grenouille éclos au tick monde (`FrogspawnBlock.tick`).
+        self.spawn_pending_tadpoles();
 
         // ── Nouvelles mécaniques (boss / raids / véhicules / pêche) ─────────
         // Elles partagent le tick fixe 20 Hz de `update_mobs` : `frame.rs`
@@ -961,17 +963,31 @@ impl App {
                 .map(|mob| mob.kind)
                 .unwrap_or(MobKind::Zombie);
             let attacker_uid = self.mobs.get(attacker).map(|m| m.uid);
+            let attacker_frog_variant = self
+                .mobs
+                .get(attacker)
+                .and_then(|m| m.frog.as_ref())
+                .map(|st| st.variant);
             if let Some(victim) = self.mobs.get_mut(attack.target) {
                 if victim.is_alive() {
-                    let applied = match attacker_uid {
-                        Some(uid) => victim.hurt_from_mob_entity(
-                            attack.damage,
-                            attacker_kind,
-                            attacker,
-                            crate::entity::ai::EntityId::mob(uid),
-                        ),
-                        None => {
-                            victim.hurt_from_mob_index(attack.damage, attacker_kind, attacker)
+                    // `ShootTongue` / `Frog.doHurtTarget` : la source de dégâts
+                    // est la grenouille (`source_entity` = Frog de variante X),
+                    // ce qui déclenche le froglight du magma cube.
+                    let applied = if let (MobKind::Frog, Some(variant)) =
+                        (attacker_kind, attacker_frog_variant)
+                    {
+                        victim.hurt_from_frog(attack.damage, variant)
+                    } else {
+                        match attacker_uid {
+                            Some(uid) => victim.hurt_from_mob_entity(
+                                attack.damage,
+                                attacker_kind,
+                                attacker,
+                                crate::entity::ai::EntityId::mob(uid),
+                            ),
+                            None => {
+                                victim.hurt_from_mob_index(attack.damage, attacker_kind, attacker)
+                            }
                         }
                     };
                     victim.velocity = attack.knockback;
@@ -11287,6 +11303,44 @@ mod tests {
             assert_eq!(child.health, 1.0);
             assert_eq!(child.max_health(), 1.0);
         }
+    }
+
+    /// Coup de langue de grenouille (`pending_mob_attack` → `hurt_from_frog`)
+    /// : un magma cube tué par une grenouille froide lâche un
+    /// `verdant_froglight` (variante portée par la grenouille attaquante).
+    #[test]
+    fn langue_de_grenouille_donne_le_froglight_de_sa_variante() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xF409_0001u32;
+        let mut frog = Mob::new(
+            MobKind::Frog,
+            Vector3::new(p.x + 6.0, p.y, p.z),
+            &mut rng,
+        );
+        frog.frog.as_mut().unwrap().variant = drops::FrogVariant::Cold;
+        let mut cube = Mob::new(
+            MobKind::MagmaCube,
+            Vector3::new(p.x + 4.0, p.y, p.z),
+            &mut rng,
+        );
+        cube.set_slime_size(1, true);
+        cube.health = 1.0;
+        frog.ai.pending_mob_attack = Some(crate::entity::mob::MobAttack {
+            target: 1,
+            damage: 10.0,
+            knockback: Vector3::new(0.0, 0.0, 0.0),
+            poison_ticks: 0,
+        });
+        app.mobs.push(frog);
+        app.mobs.push(cube);
+        app.update_mobs();
+        let verdant = drops::item_id("verdant_froglight").unwrap();
+        assert!(app
+            .items
+            .iter()
+            .any(|it| it.item_id == verdant && it.count == 1));
     }
 
     /// Intégration du contexte de mort dans `app::mobs` : disques de creeper

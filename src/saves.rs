@@ -2210,6 +2210,8 @@ pub struct SavedMobVariants {
     /// Panda : gènes `MainGene`/`HiddenGene` (noms Vanilla).
     pub panda_main_gene: Option<String>,
     pub panda_hidden_gene: Option<String>,
+    /// Grenouille : `Frog.Variant` (`temperate`/`cold`/`warm`).
+    pub frog: Option<String>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -2318,6 +2320,9 @@ pub struct SavedMob {
     pub on_ground: bool,
     pub baby: bool,
     pub baby_age: i32,
+    /// `Tadpole.Age` (0..24000) ; 0 pour les autres espèces/anciens saves.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub tadpole_age: i32,
     pub age_ticks: i32,
     pub size: i32,
     pub rng: u32,
@@ -3134,6 +3139,7 @@ impl SavedMobVariants {
             snow_golem_pumpkin: v.snow_golem_pumpkin,
             panda_main_gene: v.panda_main_gene.map(|g| g.name().to_string()),
             panda_hidden_gene: v.panda_hidden_gene.map(|g| g.name().to_string()),
+            frog: None,
             extra: HashMap::new(),
         }
     }
@@ -3503,6 +3509,11 @@ fn equipment_slot_from_saved(
 impl SavedMob {
     /// Capture un mob vivant.
     pub fn from_mob(mob: &crate::entity::mob::Mob) -> Self {
+        let mut variants = SavedMobVariants::from_variants(&mob.variants);
+        variants.frog = mob
+            .frog
+            .as_ref()
+            .map(|st| st.variant.name().to_string());
         Self {
             kind: mob.kind.info().name.to_string(),
             position: SavedVec3::from_vec(mob.position),
@@ -3514,6 +3525,7 @@ impl SavedMob {
             on_ground: mob.on_ground,
             baby: mob.baby,
             baby_age: mob.baby_age,
+            tadpole_age: mob.tadpole_age,
             age_ticks: mob.age_ticks,
             size: mob.size,
             rng: mob.rng,
@@ -3529,7 +3541,7 @@ impl SavedMob {
             java_uuid: mob.java_uuid,
             boss_id: mob.boss_id,
             raid: mob.raid,
-            variants: SavedMobVariants::from_variants(&mob.variants),
+            variants,
             goat_screaming: mob.goat.as_ref().map(|g| g.screaming),
             villager: mob.villager.as_ref().map(SavedVillager::from_state),
             horse_movement_speed: mob.horse_movement_speed,
@@ -3614,6 +3626,7 @@ impl SavedMob {
         mob.on_ground = self.on_ground;
         mob.baby = self.baby;
         mob.baby_age = self.baby_age;
+        mob.tadpole_age = self.tadpole_age.clamp(0, crate::entity::mob::TADPOLE_TICKS_TO_FROG);
         mob.age_ticks = self.age_ticks;
         mob.size = self.size.max(1);
         mob.rng = if self.rng == 0 { mob.rng } else { self.rng };
@@ -3632,6 +3645,16 @@ impl SavedMob {
         mob.boss_id = self.boss_id;
         mob.raid = self.raid;
         mob.variants = self.variants.to_variants();
+        if let Some(variant) = self
+            .variants
+            .frog
+            .as_deref()
+            .and_then(crate::entity::drops::FrogVariant::from_name)
+        {
+            if let Some(st) = mob.frog.as_mut() {
+                st.variant = variant;
+            }
+        }
         if let (Some(screaming), Some(goat)) = (self.goat_screaming, mob.goat.as_mut()) {
             goat.screaming = screaming;
         }
@@ -7509,6 +7532,38 @@ mod tests {
         assert_eq!(back.horse_storage.len(), 12);
         assert_eq!(back.horse_storage[0].count, 12);
         assert_eq!(back.horse_storage[11].count, 5);
+    }
+
+    /// Grenouille : variante `cold` et âge de têtard conservés au rechargement
+    /// natif (`SavedMobVariants::frog`, `SavedMob::tadpole_age`).
+    #[test]
+    fn grenouille_variante_et_tetard_age_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 23u32;
+        let mut frog = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Frog,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        frog.frog.as_mut().unwrap().variant = crate::entity::drops::FrogVariant::Warm;
+        let saved = SavedMob::from_mob(&frog);
+        assert_eq!(saved.variants.frog.as_deref(), Some("warm"));
+        let back = saved.to_mob(&mut rng).expect("grenouille relue");
+        assert_eq!(
+            back.frog.as_ref().unwrap().variant,
+            crate::entity::drops::FrogVariant::Warm
+        );
+
+        let mut tadpole = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Tadpole,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        tadpole.tadpole_age = 9_000;
+        let saved = SavedMob::from_mob(&tadpole);
+        assert_eq!(saved.tadpole_age, 9_000);
+        let back = saved.to_mob(&mut rng).expect("têtard relu");
+        assert_eq!(back.tadpole_age, 9_000);
     }
 
 }

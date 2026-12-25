@@ -2281,7 +2281,8 @@ pub struct FrogState {
     pub try_find_land_idle_next: i64,
     pub try_find_land_swim_next: i64,
     pub try_find_land_lay_next: i64,
-    /// `Frog.Variant` (tempéré par défaut ; sélection biome non portée).
+    /// `Frog.Variant` (`Frog.finalizeSpawn` selon les tags de biome
+    /// `spawns_cold_variant_frogs`/`spawns_warm_variant_frogs`, tempéré sinon).
     pub variant: crate::entity::drops::FrogVariant,
     /// Activité courante (0 IDLE, 1 SWIM, 2 LONG_JUMP, 3 LAY_SPAWN, 4 TONGUE).
     pub activity: u8,
@@ -2480,6 +2481,11 @@ pub const FROG_TRY_FIND_LAND_COOLDOWN: i64 = 60;
 pub const FROG_TRY_FIND_LAND_NEAR_WATER_COOLDOWN: i64 = 40;
 /// `Frog.ATTACK_DAMAGE` (attribut) = 10.
 pub const FROG_ATTACK_DAMAGE: f32 = 10.0;
+/// `Tadpole.ticksToBeFrog` = `Math.abs(-24000)`.
+pub const TADPOLE_TICKS_TO_FROG: i32 = 24_000;
+/// Largeur de l'AABB du têtard (`Tadpole.HITBOX_WIDTH`) : demi-largeur
+/// utilisée pour le placement aléatoire du frai.
+pub const TADPOLE_HITBOX_WIDTH: f32 = 0.4;
 
 /// Invocation en attente (Vex d'Evoker), créée par `Mob::tick_evoker` et
 /// matérialisée par `app::mobs::update_mobs` (emprunt de `self.mobs`).
@@ -3835,6 +3841,9 @@ pub struct Mob {
     pub baby: bool,
     /// Ticks restants avant l'âge adulte (0 = adulte).
     pub baby_age: i32,
+    /// `Tadpole.Age` (0..24000, NBT `Age` du têtard ; 24 000 ticks → grenouille).
+    /// Champ propre au têtard : Vanilla n'en fait pas un `AgeableMob`.
+    pub tadpole_age: i32,
     /// Ticks de « love mode » restants (Vanilla `Animal.inLove`).
     pub in_love: i32,
     /// Ticks avant de pouvoir se reproduire (`Animal.setAge(6000)`).
@@ -6184,6 +6193,7 @@ impl Mob {
             rng: seed,
             baby,
             baby_age: if baby { breeding::baby_grow_ticks(kind) } else { 0 },
+            tadpole_age: 0,
             in_love: 0,
             breed_cooldown: 0,
             love_cause: None,
@@ -7951,6 +7961,11 @@ impl Mob {
         view: Option<&EntityView>,
     ) -> Option<f32> {
         self.age_ticks += 1;
+        // `Tadpole.aiStep` (Tadpole.java:88-92) : serveur, `setAge(age + 1)` ;
+        // à 24 000 ticks, conversion en grenouille (variante du biome courant).
+        if self.kind == MobKind::Tadpole && !self.is_dead() && self.tick_tadpole_growth(world) {
+            return None;
+        }
         // `LivingEntity.baseTick` : oubli de `lastHurtByMob` après 100 ticks
         // (`tickCount - lastHurtByMobTimestamp > 100`).
         if self.ai.last_hurt_by_mob.is_some()
@@ -8410,6 +8425,62 @@ impl Mob {
     /// à faire apparaître par l'app (`projectile::spawn_projectile`).
     pub fn take_pending_projectile(&mut self) -> Option<Projectile> {
         self.ai.pending_projectile.take()
+    }
+
+    /// `Tadpole.aiStep` (`setAge(age + 1)`) : avance l'âge du têtard et le
+    /// convertit en grenouille à `TADPOLE_TICKS_TO_FROG`. Retourne `true` si
+    /// la conversion a eu lieu.
+    pub fn tick_tadpole_growth(&mut self, world: &mut World) -> bool {
+        if self.kind != MobKind::Tadpole || self.is_dead() {
+            return false;
+        }
+        self.tadpole_age = self.tadpole_age.saturating_add(1);
+        if self.tadpole_age >= TADPOLE_TICKS_TO_FROG {
+            self.convert_tadpole_to_frog(world)
+        } else {
+            false
+        }
+    }
+
+    /// `Tadpole.setAge` / `ageUp()` (Tadpole.java:185-208) : crée une
+    /// `Frog` à la position du têtard (`finalizeSpawn` CONVERSION → variante
+    /// du biome), sans effets hérités, santé pleine, son `entity.tadpole.grow_up`
+    /// (volume 0,15, pitch 1,0).
+    pub fn convert_tadpole_to_frog(&mut self, world: &mut World) -> bool {
+        if self.kind != MobKind::Tadpole {
+            return false;
+        }
+        let variant = super::spawn::frog_variant_at_world(world, self.position);
+        self.kind = MobKind::Frog;
+        self.tadpole_age = 0;
+        self.health = self.kind.max_health();
+        self.frog = Some(FrogState {
+            variant,
+            ..FrogState::default()
+        });
+        self.effects = ActiveEffects::default();
+        self.sync_absorption_modifier();
+        self.ai.rebuild_goals_for(MobKind::Frog);
+        self.pending_sound_events.push(MobSoundEvent {
+            name: "entity.tadpole.grow_up",
+            volume: 0.15,
+            pitch: 1.0,
+        });
+        true
+    }
+
+    /// Nourrissage d'un têtard (`Tadpole.feed` : `ageUp(getSpeedUpSecondsWhenFeeding(...))`).
+    /// `age += ((ticksLeft / 20) * 0.1) * 20` ; la conversion éventuelle
+    /// (`age >= 24000`) est appliquée au tick suivant, l'interaction pure
+    /// n'ayant pas accès au monde pour la variante de biome.
+    pub fn tadpole_feed_age_up(&mut self) {
+        if self.kind != MobKind::Tadpole {
+            return;
+        }
+        let ticks_left = (TADPOLE_TICKS_TO_FROG - self.tadpole_age).max(0);
+        let seconds = ((ticks_left / 20) as f32 * 0.1) as i32;
+        self.tadpole_age = (self.tadpole_age + seconds * 20)
+            .clamp(0, TADPOLE_TICKS_TO_FROG);
     }
 
     /// Invocations d'Evoker du tick (Vex) — `EvokerSummonSpellGoal`.
@@ -12460,6 +12531,8 @@ impl Mob {
     /// Écarts : la monte joueur et le dash (`executeRidersJump`) ne sont pas
     /// reliés au contrôle du joueur (le chameau n'est pas `is_horse_like` dans
     /// le moteur) ; `dashCooldown`/`dashing` et le son `dash_ready` sont portés.
+    /// (La ponte `LAY_SPAWN` pose `frogspawn` et planifie son éclosion via
+    /// `world::block::frogspawn`.)
     fn tick_camel(
         &mut self,
         world: &mut World,
@@ -13247,6 +13320,12 @@ impl Mob {
                     }
                     if let Some(id) = crate::minecraft_data::id_by_name("frogspawn") {
                         world.set_block_world(above[0], above[1], above[2], id);
+                        // `FrogspawnBlock.onPlace` : planifie l'éclosion.
+                        crate::world::block::frogspawn::on_place(
+                            world,
+                            (above[0], above[1], above[2]),
+                            id,
+                        );
                     }
                     self.pending_sound_events.push(MobSoundEvent {
                         name: "entity.frog.lay_spawn",
@@ -21221,7 +21300,14 @@ impl Mob {
 
         // Priorité au villageois : `VillagerState` est la source historique,
         // les champs de variante (import NBT) la surchargent.
-        let variant = if self.villager.is_some()
+        let variant = if self.kind == MobKind::Frog {
+            EntityVariant::Frog(
+                self.frog
+                    .as_ref()
+                    .map(|st| st.variant)
+                    .unwrap_or_default(),
+            )
+        } else if self.villager.is_some()
             || v.villager_type.is_some()
             || v.villager_profession.is_some()
             || v.villager_level.is_some()
@@ -28468,6 +28554,52 @@ mod brain_v3_tests {
         assert!(!st.digging);
         assert_eq!(st.pose, SnifferPose::Idling);
         assert_eq!(st.dig_phase, 0);
+    }
+
+    // ── Grenouille / têtard ────────────────────────────────────────────────
+
+    /// `Tadpole.aiStep` : âge +1/tick, à 24 000 ticks conversion en `Frog`
+    /// (santé pleine, variante du biome, son `entity.tadpole.grow_up`).
+    #[test]
+    fn tetard_grandit_en_grenouille_avec_variante_du_biome() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed(31);
+        let mut rng = 0x4242u32;
+        let mut tadpole = Mob::new(MobKind::Tadpole, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        tadpole.tadpole_age = TADPOLE_TICKS_TO_FROG - 1;
+        tadpole.tick(&mut world, None);
+        assert_eq!(tadpole.kind, MobKind::Frog);
+        assert_eq!(tadpole.tadpole_age, 0);
+        assert_eq!(tadpole.health, MobKind::Frog.max_health());
+        let st = tadpole.frog.as_ref().expect("état Frog créé");
+        let expected = crate::entity::spawn::frog_variant_at_world(&world, tadpole.position);
+        assert_eq!(st.variant, expected);
+        let sounds = tadpole.take_sound_events();
+        assert!(sounds.iter().any(|s| s.name == "entity.tadpole.grow_up"
+            && (s.volume - 0.15).abs() < 1e-6
+            && (s.pitch - 1.0).abs() < 1e-6));
+        let visual = tadpole.render_visuals();
+        assert_eq!(
+            visual.variant,
+            crate::render::entity::variants::EntityVariant::Frog(expected)
+        );
+    }
+
+    #[test]
+    fn nourrir_un_tetard_avance_son_age_sans_depasser_le_seuil() {
+        let mut rng = 0x4243u32;
+        let mut tadpole = Mob::new(MobKind::Tadpole, Vector3::new(0.5, 300.0, 0.5), &mut rng);
+        tadpole.tadpole_feed_age_up();
+        assert_eq!(tadpole.tadpole_age, 2_400);
+        // Division entière Vanilla : `(ticksLeft / 20) * 0.1` tronqué à 0
+        // pour moins de 200 ticks restants.
+        tadpole.tadpole_age = TADPOLE_TICKS_TO_FROG - 20;
+        tadpole.tadpole_feed_age_up();
+        assert_eq!(tadpole.tadpole_age, TADPOLE_TICKS_TO_FROG - 20);
+        tadpole.tadpole_age = TADPOLE_TICKS_TO_FROG - 200;
+        tadpole.tadpole_feed_age_up();
+        assert_eq!(tadpole.tadpole_age, TADPOLE_TICKS_TO_FROG - 180);
+        assert_eq!(tadpole.kind, MobKind::Tadpole, "conversion au tick suivant");
     }
 
     // ── Camel ───────────────────────────────────────────────────────────────

@@ -93,6 +93,99 @@ use super::mob::Mob;
 use super::registry::{MobCategory, MobKind};
 use super::{rand01, rand_int};
 use crate::render::entity::variants::RabbitVariant;
+use super::drops::FrogVariant;
+
+/// `Frog.finalizeSpawn` (Frog.java:230-238) : variante selon les tags de
+/// biome `spawns_cold_variant_frogs` et `spawns_warm_variant_frogs`, sinon
+/// tempérée. Repli statique reprenant exactement les valeurs 1.20.1 des tags
+/// (tags imbriqués `#is_end`, `#is_jungle`, `#is_savanna`, `#is_nether`,
+/// `#is_badlands` dépliés) quand le générateur n'est pas disponible.
+pub fn frog_variant_for_biome(biome_key: &str) -> FrogVariant {
+    const COLD: &[&str] = &[
+        "minecraft:snowy_plains",
+        "minecraft:ice_spikes",
+        "minecraft:frozen_peaks",
+        "minecraft:jagged_peaks",
+        "minecraft:snowy_slopes",
+        "minecraft:frozen_ocean",
+        "minecraft:deep_frozen_ocean",
+        "minecraft:grove",
+        "minecraft:deep_dark",
+        "minecraft:frozen_river",
+        "minecraft:snowy_taiga",
+        "minecraft:snowy_beach",
+        // #minecraft:is_end
+        "minecraft:the_end",
+        "minecraft:end_highlands",
+        "minecraft:end_midlands",
+        "minecraft:small_end_islands",
+        "minecraft:end_barrens",
+    ];
+    const WARM: &[&str] = &[
+        "minecraft:desert",
+        "minecraft:warm_ocean",
+        // #minecraft:is_jungle
+        "minecraft:bamboo_jungle",
+        "minecraft:jungle",
+        "minecraft:sparse_jungle",
+        // #minecraft:is_savanna
+        "minecraft:savanna",
+        "minecraft:savanna_plateau",
+        "minecraft:windswept_savanna",
+        // #minecraft:is_nether
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+        // #minecraft:is_badlands
+        "minecraft:badlands",
+        "minecraft:eroded_badlands",
+        "minecraft:wooded_badlands",
+        "minecraft:mangrove_swamp",
+    ];
+    if COLD.contains(&biome_key) {
+        FrogVariant::Cold
+    } else if WARM.contains(&biome_key) {
+        FrogVariant::Warm
+    } else {
+        FrogVariant::Temperate
+    }
+}
+
+/// Variante de grenouille au point bloc d'un `World` : interroge les tags de
+/// biome du générateur (les vrais JSON, tags imbriqués résolus), avec repli
+/// sur [`frog_variant_for_biome`] si le générateur n'est pas disponible.
+pub fn frog_variant_at_world(world: &World, pos: Vector3<f32>) -> FrogVariant {
+    let x = pos.x.floor() as i32;
+    let y = pos.y.floor() as i32;
+    let z = pos.z.floor() as i32;
+    let seed = world.generator.seed() as i64;
+    let dim = world.dimension;
+    let tagged: Option<FrogVariant> = crate::world::gen::with_world_gen_dim(seed, dim, |g| {
+        let id = g.biome_at(x, y + g.settings.min_y, z);
+        if g.structures.biome_tags.get("spawns_cold_variant_frogs").contains(&id) {
+            Some(FrogVariant::Cold)
+        } else if g
+            .structures
+            .biome_tags
+            .get("spawns_warm_variant_frogs")
+            .contains(&id)
+        {
+            Some(FrogVariant::Warm)
+        } else {
+            Some(FrogVariant::Temperate)
+        }
+    })
+    .flatten();
+    if let Some(v) = tagged {
+        return v;
+    }
+    match biome_key_at(world, x, y, z) {
+        Some(key) => frog_variant_for_biome(key),
+        None => FrogVariant::Temperate,
+    }
+}
 
 /// `Rabbit.getRandomRabbitVariant` (Rabbit.java:372-382) : `nextInt(100)`
 /// puis variante selon les tags de biome `spawns_white_rabbits` (10 biomes
@@ -1213,6 +1306,12 @@ fn spawn_category_for_position(
                 let key = biome_key_at(world, x, y, z).unwrap_or("minecraft:plains");
                 mob.variants.rabbit = Some(rabbit_variant_for_biome(key, rng));
             }
+            if entry.kind == MobKind::Frog {
+                // `Frog.finalizeSpawn` : variante selon le biome d'apparition.
+                if let Some(st) = mob.frog.as_mut() {
+                    st.variant = frog_variant_at_world(world, mob.position);
+                }
+            }
             mobs.push(mob);
             counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
             spawned += 1;
@@ -1958,6 +2057,32 @@ mod tests {
                 m.position.y
             );
         }
+    }
+
+    /// `Frog.finalizeSpawn` : tags `spawns_cold_variant_frogs` /
+    /// `spawns_warm_variant_frogs` (tags imbriqués dépliés), tempéré sinon.
+    #[test]
+    fn variante_grenouille_par_biome() {
+        assert_eq!(
+            frog_variant_for_biome("minecraft:snowy_plains"),
+            FrogVariant::Cold
+        );
+        assert_eq!(frog_variant_for_biome("minecraft:the_end"), FrogVariant::Cold);
+        assert_eq!(frog_variant_for_biome("minecraft:deep_dark"), FrogVariant::Cold);
+        assert_eq!(frog_variant_for_biome("minecraft:desert"), FrogVariant::Warm);
+        assert_eq!(frog_variant_for_biome("minecraft:jungle"), FrogVariant::Warm);
+        assert_eq!(
+            frog_variant_for_biome("minecraft:crimson_forest"),
+            FrogVariant::Warm
+        );
+        assert_eq!(
+            frog_variant_for_biome("minecraft:mangrove_swamp"),
+            FrogVariant::Warm
+        );
+        assert_eq!(
+            frog_variant_for_biome("minecraft:plains"),
+            FrogVariant::Temperate
+        );
     }
 
     /// `Rabbit.getRandomRabbitVariant` : biomes neigeux → blancs, désert →

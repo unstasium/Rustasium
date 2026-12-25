@@ -53,11 +53,12 @@
 //     [`DamageSourceInfo`] pour les extensions) ;
 //   - côté `app::mobs`, le tueur identifié vient des API
 //     `Mob::hurt_from_mob`/`hurt_from_mob_projectile`/`hurt_from_frog`/
-//     `hurt_from_charged_creeper` ; l'IA Frog (qui mange les magma cubes) et
+//     `hurt_from_charged_creeper` ; le coup de langue de la grenouille
+//     (`ShootTongue` → `pending_mob_attack`) est appliqué via
+//     `Mob::hurt_from_frog` avec la variante de la grenouille (froglights) ;
 //     les flèches mob→mob (les projectiles de mobs ne ciblent que le joueur
-//     dans `entity::projectile`) ne sont pas branchées ici : les froglights et
-//     disques « squelette » sont prêts dans le tirage et testés via le
-//     contexte/ces API ; `Mob::hurt_by_player` reste un drapeau persistant
+//     dans `entity::projectile`) ne sont pas branchées ici ; les disques
+//     « squelette » ont le même chemin que les froglights ; `Mob::hurt_by_player` reste un drapeau persistant
 //     (au lieu de `lastHurtByPlayerTime` 100 ticks) pour `killed_by_player`.
 //
 // Les wrappers historiques [`roll_mob_drops`] et

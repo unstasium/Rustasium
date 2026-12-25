@@ -29,6 +29,8 @@
 //                     vers chaudron/argile, dégâts de stalagmite) ;
 //   - `big_dripleaf`: `BigDripleafBlock` (`tilt`, ticks planifiés, entité au
 //                     sol, signal voisin, impact de projectile, os en poudre) ;
+//   - `frogspawn`   : frai de grenouille (`FrogspawnBlock` : support eau,
+//                     tick planifié 3600..12000, éclosion en têtards) ;
 //   - `sapling`     : inclut `mangrove_propagule` (âge suspendu, arbre).
 //
 // Le passage de random ticks (`world::tick::World::random_tick_pass`) consomme
@@ -45,6 +47,7 @@ pub mod crops;
 pub mod dripstone;
 pub mod environment;
 pub mod fire;
+pub mod frogspawn;
 pub mod growth;
 pub mod leaves;
 pub mod lectern;
@@ -209,6 +212,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         crate::world::block_entity::brushable::scheduled_tick(world, pos)
     } else if big_dripleaf::is_big_dripleaf(block) {
         big_dripleaf::scheduled_tick(world, pos)
+    } else if frogspawn::is_frogspawn_block(block) {
+        frogspawn::scheduled_tick(world, pos)
     } else {
         Vec::new()
     }
@@ -259,6 +264,8 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         Vec::new()
     } else if big_dripleaf::is_big_dripleaf(block) {
         big_dripleaf::neighbor_update(world, pos)
+    } else if frogspawn::is_frogspawn_block(block) {
+        frogspawn::neighbor_update(world, pos)
     } else {
         Vec::new()
     }

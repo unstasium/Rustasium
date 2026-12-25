@@ -2109,7 +2109,13 @@ fn write_zombie_villager_data(nbt: &mut Tag, mob: &Mob) {
 /// `Owner`, `Tame`, `Sitting`, `Trusting`). Les valeurs numériques sont lues
 /// en Byte/Short/Int/Long (Vanilla écrit Int pour Age/ForcedAge/InLove).
 fn apply_breeding_state_nbt(raw: &Tag, mob: &mut Mob) {
-    if let Some(age) = raw.get("Age").and_then(nbt_int) {
+    if mob.kind == MobKind::Tadpole {
+        // `Tadpole.readAdditionalSaveData` : `Age` (0..24000), champ propre au
+        // têtard (ce n'est pas un `AgeableMob`).
+        if let Some(age) = raw.get("Age").and_then(nbt_int) {
+            mob.tadpole_age = age.clamp(0, crate::entity::mob::TADPOLE_TICKS_TO_FROG);
+        }
+    } else if let Some(age) = raw.get("Age").and_then(nbt_int) {
         if age < 0 {
             mob.baby = true;
             mob.baby_age = (-age).max(1);
@@ -2329,6 +2335,15 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
         MobKind::Mooshroom => {
             if let Some(name) = raw.get("Type").and_then(Tag::as_str) {
                 v.mooshroom = Some(MooshroomVariant::from_name(name));
+            }
+        }
+        MobKind::Frog => {
+            if let Some(name) = raw.get("variant").and_then(Tag::as_str) {
+                if let Some(variant) = crate::entity::drops::FrogVariant::from_name(name) {
+                    if let Some(st) = mob.frog.as_mut() {
+                        st.variant = variant;
+                    }
+                }
             }
         }
         MobKind::Panda => {
@@ -2563,6 +2578,19 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
                 nbt.set("IsScreamingGoat", Tag::Byte(screaming as i8));
             }
         }
+        MobKind::Frog => {
+            if fill_defaults || mob.frog.is_some() {
+                let variant = mob
+                    .frog
+                    .as_ref()
+                    .map(|st| st.variant)
+                    .unwrap_or_default();
+                nbt.set(
+                    "variant",
+                    Tag::String(format!("minecraft:{}", variant.name())),
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -2698,7 +2726,14 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
     );
     nbt.set("Health", Tag::Float(mob.health));
     nbt.set("OnGround", Tag::Byte(mob.on_ground as i8));
-    nbt.set("Age", Tag::Int(mob_age(mob)));
+    nbt.set(
+        "Age",
+        Tag::Int(if mob.kind == MobKind::Tadpole {
+            mob.tadpole_age
+        } else {
+            mob_age(mob)
+        }),
+    );
     nbt.set("ForcedAge", Tag::Int(mob.forced_age));
     nbt.set(
         "InLove",
@@ -7477,6 +7512,28 @@ mod tests {
         apply_variant_nbt(&compound(&[("ChestedHorse", Tag::Byte(1))]), &mut bare);
         assert_eq!(bare.llama_strength(), 1);
         assert_eq!(bare.horse_storage.len(), 3);
+    }
+
+    /// Grenouille : `variant` lu/écrit ; têtard : `Age` lu/écrit (pas de
+    /// bascule bébé `AgeableMob`).
+    #[test]
+    fn frog_variant_et_tadpole_age_java_roundtrip() {
+        data();
+        let mut frog = mob_of(MobKind::Frog);
+        apply_variant_nbt(&compound(&[("variant", Tag::String("minecraft:cold".into()))]), &mut frog);
+        assert_eq!(
+            frog.frog.as_ref().unwrap().variant,
+            crate::entity::drops::FrogVariant::Cold
+        );
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &frog);
+        assert_eq!(out.get("variant").and_then(Tag::as_str), Some("minecraft:cold"));
+
+        let mut tadpole = mob_of(MobKind::Tadpole);
+        apply_variant_nbt(&compound(&[("Age", Tag::Int(12345))]), &mut tadpole);
+        assert_eq!(tadpole.tadpole_age, 12345);
+        assert!(!tadpole.baby);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &tadpole);
+        assert_eq!(out.get("Age").and_then(Tag::as_i32), Some(12345));
     }
 
 }

@@ -447,6 +447,10 @@ pub struct World {
     pub pending_warden_spawns: Vec<
         crate::world::block_entity::sculk_shrieker::PendingWardenSpawn,
     >,
+    /// Têtards à créer par `FrogspawnBlock.tick` (`hatchFrogspawn`) :
+    /// `(x, y, z, yaw)` en coordonnées monde moteur, consommés par
+    /// `app::mobs::update_mobs`.
+    pub pending_tadpole_spawns: Vec<(f64, f64, f64, f32)>,
     /// Demandes `Warden.applyDarknessAround(..., 40)` de
     /// `SculkShriekerBlockEntity.tryRespond`, appliquées par l'app.
     pub pending_sculk_shrieker_darkness:
@@ -786,6 +790,7 @@ impl World {
             pending_sculk_shrieker_effects: Vec::new(),
             pending_sculk_shriek_particles: Vec::new(),
             pending_warden_spawns: Vec::new(),
+            pending_tadpole_spawns: Vec::new(),
             pending_sculk_shrieker_darkness: Vec::new(),
             vibration_log: Vec::new(),
             next_vibration_seq: 0,

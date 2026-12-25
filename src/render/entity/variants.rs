@@ -938,6 +938,9 @@ pub enum EntityVariant {
         color: LlamaColor,
         decor: LlamaDecor,
     },
+    /// Grenouille : variante `Frog.Variant` (`temperate`/`cold`/`warm`),
+    /// texture `textures/entity/frog/<nom>_frog.png`.
+    Frog(crate::entity::drops::FrogVariant),
     WanderingTrader,
 }
 
@@ -972,6 +975,17 @@ impl EntityVariant {
             EntityVariant::Rabbit(v) => v.texture_path(),
             EntityVariant::Panda(gene) => gene.texture_path(),
             EntityVariant::Llama { color, .. } => color.texture_path(),
+            EntityVariant::Frog(v) => match v {
+                crate::entity::drops::FrogVariant::Temperate => {
+                    "minecraft/textures/entity/frog/temperate_frog.png"
+                }
+                crate::entity::drops::FrogVariant::Cold => {
+                    "minecraft/textures/entity/frog/cold_frog.png"
+                }
+                crate::entity::drops::FrogVariant::Warm => {
+                    "minecraft/textures/entity/frog/warm_frog.png"
+                }
+            },
             EntityVariant::WanderingTrader => "minecraft/textures/entity/wandering_trader.png",
         })
     }
@@ -1120,6 +1134,7 @@ impl EntityVariant {
             EntityVariant::Rabbit(_) => kind == ModelKind::Rabbit,
             EntityVariant::Panda(_) => kind == ModelKind::Panda,
             EntityVariant::Llama { .. } => kind == ModelKind::Llama,
+            EntityVariant::Frog(_) => kind == ModelKind::Frog,
             EntityVariant::WanderingTrader => kind == ModelKind::WanderingTrader,
         }
     }

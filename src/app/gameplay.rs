@@ -2343,6 +2343,8 @@ fn placement_can_survive(
             let state = crate::world::block::default_state(block_id);
             crate::world::block::sapling::mangrove_can_survive(world, (x, y, z), state)
         }
+        // `FrogspawnBlock.canSurvive` : eau dessous, fluide vide dans le bloc.
+        "frogspawn" => crate::world::block::frogspawn::can_survive(world, (x, y, z)),
         _ => true,
     }
 }
@@ -8845,6 +8847,33 @@ impl App {
         }
     }
 
+    /// `FrogspawnBlock.spawnTadpoles` : crée les têtards mis en file par le
+    /// tick planifié du frai (`World::pending_tadpole_spawns`), position et
+    /// lacet déjà calculés par `world::block::frogspawn`.
+    pub fn spawn_pending_tadpoles(&mut self) -> usize {
+        let pending = match self.world.lock() {
+            Ok(mut world) => std::mem::take(&mut world.pending_tadpole_spawns),
+            Err(_) => return 0,
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+        let count = pending.len();
+        let mut rng = self.rng;
+        for (x, y, z, yaw) in pending {
+            let mut mob = crate::entity::mob::Mob::new(
+                crate::entity::registry::MobKind::Tadpole,
+                Vector3::new(x as f32, y as f32, z as f32),
+                &mut rng,
+            );
+            mob.yaw = yaw;
+            mob.head_yaw = yaw;
+            self.mobs.push(mob);
+        }
+        self.rng = rng;
+        count
+    }
+
     /// Fait apparaître les Wardens demandés par un hurleur sculk
     /// (`SculkShriekerBlockEntity.trySummonWarden` → `SpawnUtil`). Le `World`
     /// a déjà validé la position (sol plein, volume libre) ; l'app crée
@@ -8914,6 +8943,14 @@ impl App {
         let mut rng = self.rng;
         let mut mob = crate::entity::mob::Mob::new(kind, position, &mut rng);
         self.rng = rng;
+        // `Frog.finalizeSpawn` : variante selon le biome du point de spawn.
+        if kind == crate::entity::registry::MobKind::Frog {
+            if let Ok(world) = self.world.try_lock() {
+                if let Some(st) = mob.frog.as_mut() {
+                    st.variant = crate::entity::spawn::frog_variant_at_world(&world, position);
+                }
+            }
+        }
         // Le mob fait face au joueur (comme `EntityType.spawn` à la position
         // du regard) ; `Mob::new` a déjà tiré un yaw aléatoire.
         if let Some(player) = &self.player {
@@ -12279,6 +12316,12 @@ impl App {
             world,
             (place_x, place_y, place_z),
             old_placed_block,
+        );
+        // `FrogspawnBlock.onPlace` : planifie l'éclosion (3600..12000 ticks).
+        crate::world::block::frogspawn::on_place(
+            world,
+            (place_x, place_y, place_z),
+            placement.block_id,
         );
         // `NoteBlock.getStateForPlacement` → `setInstrument` : l'instrument
         // dépend du bloc au-dessus/en dessous dès la pose.

@@ -89,9 +89,13 @@
 //   · **mooshroom → mooshroom** (MushroomCow.java:218-225 : `EntityType.
 //     MOOSHROOM.create` — contrairement à une note de brief, ce n'est pas une
 //     vache) ;
-//   · grenouille/tortue/sniffer : `getBreedOffspring` rend la même espèce,
-//     mais Vanilla passe par un œuf (frogspawn, turtle_egg, sniffer_egg non
-//     modelés) → bébé direct, simplification documentée.
+//   · grenouille : `Frog.spawnChildFromBreeding` (Frog.java:225-228) marque
+//     la grenouille initiatrice `IS_PREGNANT` (aucun bébé) ; elle pond un bloc
+//     `frogspawn` (`LAY_SPAWN`, porté dans `Mob::tick_frog`), qui éclôt en
+//     têtards (cf. `world::block::frogspawn`) ;
+//   · tortue/sniffer : `getBreedOffspring` rend la même espèce, mais Vanilla
+//     passe par un œuf (turtle_egg, sniffer_egg non modelés) → bébé direct,
+//     simplification documentée.
 // Âge : `AgeableMob.BABY_START_AGE` = −24000 ticks (AgeableMob.java:17), −48000
 // pour le sniffer (Sniffer.java:391-393) ; échelle de rendu/AABB 0.5.
 // Héritage porté par `inherit_offspring` : mouton (mélange de teintures
@@ -218,8 +222,16 @@ fn advancement_mob_snapshot(mob: &Mob) -> crate::advancements::EntitySnapshotFul
                     .name()
             ),
         }),
-        // Variante de grenouille non portée par `Mob` (pas de champ dédié) :
-        // `None` plutôt qu'une variante inventée (aucun faux positif).
+        "frog" => Some(EntitySubPredicateSnapshot::Frog {
+            variant: format!(
+                "minecraft:{}",
+                mob.frog
+                    .as_ref()
+                    .map(|st| st.variant)
+                    .unwrap_or_default()
+                    .name()
+            ),
+        }),
         _ => None,
     };
     let effects: Vec<ActiveEffectSnapshot> = mob
@@ -1310,6 +1322,28 @@ fn interact_camel(
     }
 }
 
+/// `Tadpole.mobInteract` (Tadpole.java:113-123) : `slime_ball` (`isFood` =
+/// `Frog.TEMPTATION_ITEM`) nourrit et accélère la croissance de 10 % du temps
+/// restant ; sans item de nourriture, `Bucketable.bucketMobPickup` n'est pas
+/// porté ici (écart documenté : le seau de têtard n'est pas géré par
+/// l'interaction joueur).
+fn interact_tadpole(
+    mob: &mut Mob,
+    stack: &mut ItemStack,
+    name: Option<&str>,
+    creative: bool,
+    out: &mut MobInteraction,
+) {
+    if name != Some("slime_ball") {
+        out.result = InteractResult::Pass;
+        return;
+    }
+    consume_for_interaction(stack, creative, out);
+    mob.tadpole_feed_age_up();
+    out.aged = true;
+    out.result = InteractResult::Success;
+}
+
 /// `DyeItem.interactLivingEntity` sur un mouton (`Sheep` vivant, non tondu,
 /// couleur différente) : teint la laine, consomme 1 (même en créatif dans le
 /// code Vanilla), son `item.dye.use`.
@@ -1389,6 +1423,7 @@ pub fn interact_with_item_ctx(
             interact_horse_like(mob, stack, name, player_uuid, creative, sneaking, &mut out)
         }
         MobKind::Camel => interact_camel(mob, stack, name, player_uuid, creative, &mut out),
+        MobKind::Tadpole => interact_tadpole(mob, stack, name, creative, &mut out),
         MobKind::Allay => interact_allay(mob, stack, name, creative, &mut out),
         _ => {
             if interact_sheep_dye(mob, stack, name, &mut out) {
@@ -1953,9 +1988,25 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
             rng,
         ));
     }
+    let mut babies = 0usize;
     for pair in &pairs {
         let parent_snapshot = advancement_mob_snapshot(&mobs[pair.i]);
         let partner_snapshot = advancement_mob_snapshot(&mobs[pair.j]);
+        if pair.kind == MobKind::Frog {
+            // `Frog.spawnChildFromBreeding` (Frog.java:225-228) :
+            // `finalizeSpawnChildFromBreeding(level, partner, null)` puis
+            // `IS_PREGNANT` sur la grenouille initiatrice ; la ponte
+            // (`LAY_SPAWN` → bloc `frogspawn`) remplace le bébé direct.
+            if let Some(st) = mobs[pair.i].frog.as_mut() {
+                st.is_pregnant = true;
+            }
+            emit_advancement(crate::advancements::AdvancementTrigger::BredAnimals {
+                parent: Box::new(parent_snapshot),
+                partner: Box::new(partner_snapshot),
+                child: None,
+            });
+            continue;
+        }
         let mut baby = Mob::new_baby(pair.kind, pair.pos, rng);
         baby.baby_age = baby_grow_ticks(pair.kind);
         inherit_offspring(&mut baby, &pair.a, &pair.b, rng);
@@ -1967,8 +2018,10 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
             child: Some(Box::new(child_snapshot)),
         });
         mobs.push(baby);
+        babies += 1;
     }
-    born
+    let _ = born;
+    babies
 }
 
 #[cfg(test)]
@@ -2502,6 +2555,51 @@ mod tests {
         assert!(mobs[2].baby);
         assert_eq!(mobs[0].breed_cooldown, BREED_COOLDOWN_TICKS);
         assert_eq!(mobs[1].breed_cooldown, BREED_COOLDOWN_TICKS);
+    }
+
+    /// `Frog.spawnChildFromBreeding` : la grenouille initiatrice devient
+    /// `IS_PREGNANT` (aucun bébé), cooldown 6000 et XP Vanilla.
+    #[test]
+    fn grenouille_pondeuse_enceinte_sans_bebe() {
+        data();
+        crate::entity::xp_orb::clear_xp_orbs();
+        let mut rng = 0x77u32;
+        let mut mobs = vec![
+            adult(MobKind::Frog, 4.5, 4.5, &mut rng),
+            adult(MobKind::Frog, 5.5, 4.5, &mut rng),
+        ];
+        mobs[0].in_love = LOVE_TICKS;
+        mobs[1].in_love = LOVE_TICKS;
+        assert_eq!(resolve_breeding(&mut mobs, &mut rng), 0, "aucun bébé direct");
+        assert_eq!(mobs.len(), 2);
+        assert!(mobs[0].frog.as_ref().unwrap().is_pregnant);
+        assert!(!mobs[1].frog.as_ref().unwrap().is_pregnant);
+        assert_eq!(mobs[0].breed_cooldown, BREED_COOLDOWN_TICKS);
+        assert_eq!(mobs[0].in_love, 0);
+        let xp = crate::entity::xp_orb::with_xp_orbs(|l| l.iter().map(|o| o.value).sum::<i32>());
+        assert!((1..=7).contains(&xp), "XP Vanilla 1..7 : {xp}");
+        crate::entity::xp_orb::clear_xp_orbs();
+    }
+
+    /// `Tadpole.mobInteract` : `slime_ball` consommé, âge + 10 % du temps
+    /// restant ; un autre item est refusé.
+    #[test]
+    fn tetard_nourri_au_slime_ball() {
+        data();
+        let mut rng = 0x88u32;
+        let mut tadpole = Mob::new(MobKind::Tadpole, Vector3::new(4.5, 300.0, 4.5), &mut rng);
+        assert_eq!(tadpole.tadpole_age, 0);
+        let mut ball = stack_item("slime_ball");
+        let out = interact_with_item(&mut tadpole, &mut ball, [7, 0, 0, 1], false);
+        assert!(out.aged && out.consumed);
+        assert_eq!(out.result, InteractResult::Success);
+        // 24000/20 * 0.1 = 120 s → 2400 ticks.
+        assert_eq!(tadpole.tadpole_age, 2_400);
+        let mut fish = stack_item("cod");
+        let out2 = interact_with_item(&mut tadpole, &mut fish, [7, 0, 0, 1], false);
+        assert_eq!(out2.result, InteractResult::Pass);
+        assert!(!out2.changed());
+        assert_eq!(fish.count, 1);
     }
 
     /// Cooldown : après une naissance, nourrir puis ré-apparier ne suffit pas.

@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+### Grenouilles, têtards et frai (`FrogspawnBlock`)
+- **Variante de grenouille** : `spawn::frog_variant_for_biome` /
+  `frog_variant_at_world` appliquent `Frog.finalizeSpawn` (tags
+  `spawns_cold_variant_frogs` / `spawns_warm_variant_frogs`, tags imbriqués
+  dépliés, tempéré sinon) au spawn naturel, à l'œuf de grenouille et à la
+  conversion d'un têtard ; rendu `EntityVariant::Frog` (textures
+  `temperate`/`cold`/`warm_frog.png`), sous-prédicat d'advancement `frog`,
+  persistance native `SavedMobVariants::frog` et import/export Java
+  (`variant`).
+- **Reproduction** : `Frog.spawnChildFromBreeding` marque la grenouille
+  initiatrice `IS_PREGNANT` (aucun bébé direct, advancement `BredAnimals`
+  avec `child: null`, XP/cooldown Vanilla) ; la ponte `LAY_SPAWN` pose le
+  bloc `frogspawn` et planifie son éclosion.
+- **Fraï** (`world/block/frogspawn.rs`) : support eau dessous / fluide vide
+  dans le bloc (`canSurvive`, `updateShape` voisin), `onPlace` planifié
+  3600..12000 ticks, `tick` qui détruit sans support ou éclot en 2..5
+  têtards (`Pending tadpoles` drainés par `App::spawn_pending_tadpoles`),
+  son `block.frogspawn.hatch` ; branchement `place_block`,
+  `block_neighbor_update` et `scheduled_tick`.
+- **Têtards** : `Tadpole.Age` (0..24000) avancé de +1/tick, conversion en
+  `Frog` avec variante du biome, santé pleine et son `entity.tadpole.grow_up`
+  (volume 0,15) ; nourrissage `slime_ball` (+10 % du temps restant, formule
+  entière Vanilla) ; persistance native et Java (`Age`).
+- **Froglight** : le coup de langue (`pending_mob_attack`) passe par
+  `Mob::hurt_from_frog` avec la variante de la grenouille → un magma cube tué
+  par la langue lâche le froglight correspondant.
+- **Écarts restants documentés** : `FrogspawnBlock.entityInside` d'un bloc
+  tombant non branché ; pas de `Bucketable` (seau de têtard) à
+  l'interaction joueur ; IA `TadpoleAi` (nage/temptation) couverte par l'IA
+  générique de poisson, pas par un Brain dédié ; PRNG xorshift du moteur au
+  lieu de `RandomSource`.
+
 ### Entonnoirs : orientation, redstone, aspiration et wagonnet-entonnoir
 - **`HopperBlock.FACING`** : `HopperState.facing` (`down` par défaut ou
   horizontale) est relu sur l'état de bloc à chaque tick ; la poussée va
