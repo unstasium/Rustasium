@@ -12,6 +12,7 @@ pub mod hand;
 pub mod init;
 pub mod item_atlas;
 pub mod item_tint;
+pub mod lod_render;
 pub mod lightmap;
 pub mod lightning;
 pub mod models;
@@ -291,6 +292,11 @@ pub struct Renderer {
     size: winit::dpi::PhysicalSize<u32>,
     render_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
+    // Couche LOD de rendu lointain (`world::lod` → buffers wgpu).
+    lod_pipeline: wgpu::RenderPipeline,
+    lod_bind_group: wgpu::BindGroup,
+    lod_origins_buffer: wgpu::Buffer,
+    lod_layer: lod_render::LodLayer,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     /// Bind group du monde avec le sampler **GUI** (nearest, LOD 0) pour la
@@ -755,6 +761,23 @@ impl Renderer {
             assets_root,
         );
 
+        // Couche LOD de rendu lointain : pipeline opaque dédié, uniforme de
+        // scène partagé et buffer d'origines de colonnes.
+        let lod_bind_group_layout = lod_render::create_bind_group_layout(&device);
+        let lod_pipeline = lod_render::create_pipeline(
+            &device,
+            &lod_bind_group_layout,
+            config.format,
+        );
+        let lod_origins_buffer = lod_render::create_origins_buffer(&device);
+        let lod_bind_group = lod_render::create_bind_group(
+            &device,
+            &lod_bind_group_layout,
+            &uniform_buffer,
+            &lod_origins_buffer,
+        );
+        let lod_layer = lod_render::LodLayer::new();
+
         // Entités d'items au sol (drops) : réutilise le pipeline de chunks texturé.
         let (
             item_ubo,
@@ -995,6 +1018,10 @@ impl Renderer {
             size,
             render_pipeline,
             transparent_pipeline,
+            lod_pipeline,
+            lod_bind_group,
+            lod_origins_buffer,
+            lod_layer,
             uniform_buffer,
             uniform_bind_group,
             cutout_bind_group,

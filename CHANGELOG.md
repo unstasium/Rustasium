@@ -2,6 +2,38 @@
 
 ## [Unreleased]
 
+### Moteur : couche GPU LOD branchée dans le pipeline wgpu
+- **Rendu LOD** (`render/lod_render.rs`, `render/lod.wgsl`, `render/mod.rs`,
+  `render/passes.rs`, `app/frame.rs`) : `LodLayer` gère les colonnes LOD
+  chargées (buffers vertex `LodVertex` 16 o + index u32 par colonne, allocation
+  uniquement sur création/mise à jour), un pipeline opaque dédié (profondeur
+  LessEqual, culling arrière) et un bind group à part (uniforme de scène
+  partagé + buffer storage des origines `vec4<f32>` indexé par
+  `instance_index`). Le shader `lod.wgsl` applique le même brouillard linéaire
+  (ou exponentiel eau) que `shader.wgsl` et valide via naga
+  (`tous_les_shaders_wgsl_compilent`, 16 shaders).
+- **Sélection et budget** : `sync_lod_meshes(&World)` appelé après
+  `sync_chunk_meshes` extrait `World::build_lod_column` pour les colonnes
+  chargées hors rayon pleine résolution (`effective_settings` élargit
+  `near_radius` à `render_distance` pour ne jamais recouvrir les chunks 1:1),
+  à raison de `LOD_BUILDS_PER_FRAME = 4` colonnes/frame, triées par distance ;
+  élagage immédiat des colonnes déchargées, hors rayon ou de stride changé ;
+  révision par colonne `World::lod_column_revision` (max des révisions de
+  sections + mesh de colonne) ; `MC_NO_LOD=1` désactive la couche.
+- **Culling et dessin** : `LodLayer::cull` teste l'AABB de colonne
+  (`column_aabb`) contre le frustum CPU (même `Frustum` que les chunks) et la
+  distance de brouillard, puis la passe terrain dessine chaque colonne visible
+  (`draw_indexed`, instance = index d'ordre) après les chunks et le cutout ;
+  en mode panorama la visibilité LOD est vidée. Diagnostics :
+  `lod_drawn_columns`/`lod_culled_columns`/`lod_drawn_triangles`/`lod_column_count`.
+- **Tests** : `vertex_layout_compact_16_octets`, `origines_et_aabb_des_colonnes`,
+  `parametres_effectifs_ne_recouvrent_pas_la_pleine_resolution`,
+  `couche_vide_et_culling_sans_gpu` ; validation WGSL de `lod.wgsl`.
+- **Écarts restants** : la génération/chargement de chunks au-delà de la zone
+  streamée n'est pas encore branché (seules les colonnes déjà chargées sont
+  maillées en LOD), et la couche garde la coque de surface sans teinte biome
+  ni éclairage échantillonné (cf. `world/lod.rs`).
+
 ### Alambic : potions personnalisées, fioles vides et métadonnées de slot
 - **Potions personnalisées conservées** (`container/brewing.rs`) :
   `PotionExtras` (`CustomPotionEffects` + `CustomPotionColor`) est attaché à

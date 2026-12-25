@@ -3377,6 +3377,23 @@ impl World {
         total
     }
 
+    /// Révision LOD d'une colonne : maximum des révisions de mesh de ses
+    /// sections (et de l'ancien mesh pleine colonne). Sert à invalider les
+    /// buffers GPU de `render::lod_render` après une édition/re-maillage.
+    pub fn lod_column_revision(&self, key: ChunkKey) -> u64 {
+        let sections = (CHUNK_SIZE_Y / 16).min(u8::MAX as usize) as usize;
+        let mut rev = self.mesh_revisions.get(&key).copied().unwrap_or(0);
+        for sy in 0..sections {
+            if let Some(&r) = self
+                .section_mesh_revisions
+                .get(&SectionKey::at(key.0, key.1, sy))
+            {
+                rev = rev.max(r);
+            }
+        }
+        rev
+    }
+
     /// Récupère le mesh d'un chunk (pour le rendu)
     pub fn get_mesh(&self, chunk_x: i32, chunk_z: i32) -> Option<Arc<Mutex<Option<GreedyMesh>>>> {
         self.meshes.get(&(chunk_x, chunk_z)).cloned()

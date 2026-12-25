@@ -26,10 +26,11 @@
 // reste le maillage habituel par section 16³ (`render`/`AsyncMesher`) ; la LOD
 // ne prend le relais qu'au-delà de `near_radius`, puis passe à 2×, 4× et 8×.
 //
+// Rendu : la couche GPU `render::lod_render` consomme ce module (buffers
+// `LodVertex`/indices par colonne, pipeline wgpu, origines en storage buffer,
+// culling frustum + brouillard, budget de constructions par frame).
+//
 // Écarts documentés (aucune invention) :
-//   - les buffers GPU, le pipeline wgpu et le culling des colonnes LOD ne sont
-//     pas branchés dans `render/` : ce module fournit les données, le cache
-//     borné et la sélection de résolution prêts à consommer ;
 //   - le maillage échantillonne le **centre** de chaque cellule (pas de
 //     moyenne sur l'empreinte) et ignore les blocs non opaques (plantes,
 //     vitres, neige…) sauf l'eau et la lève prises comme surfaces de fluide ;

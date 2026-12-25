@@ -19,7 +19,7 @@ fn validate_wgsl(name: &str, source: &str) {
 
 #[test]
 fn tous_les_shaders_wgsl_compilent() {
-    let shaders: [(&str, &str); 15] = [
+    let shaders: [(&str, &str); 16] = [
         ("shader", include_str!("shader.wgsl")),
         ("player", include_str!("player.wgsl")),
         ("gui", include_str!("gui.wgsl")),
@@ -41,6 +41,7 @@ fn tous_les_shaders_wgsl_compilent() {
             "block_entity",
             crate::render::block_entity::BLOCK_ENTITY_WGSL,
         ),
+        ("lod", crate::render::lod_render::LOD_WGSL),
     ];
     for (name, source) in shaders {
         validate_wgsl(name, source);

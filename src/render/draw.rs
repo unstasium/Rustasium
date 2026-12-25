@@ -57,7 +57,7 @@ impl Frustum {
 
     /// Vrai si l'AABB `[min, max]` intersecte le frustum (test centre + rayon).
     /// Conservateur : jamais de faux négatif (un AABB partiellement visible passe).
-    fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+    pub(crate) fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
         let c = [
             (min[0] + max[0]) * 0.5,
             (min[1] + max[1]) * 0.5,

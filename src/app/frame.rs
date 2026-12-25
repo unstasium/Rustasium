@@ -2246,6 +2246,7 @@ impl App {
             if std::env::var("MC_NO_SYNC_MESH").is_err() {
                 if let (Some(renderer), Ok(mut world)) = (&mut self.renderer, self.world.lock()) {
                     let sync = renderer.sync_chunk_meshes(&mut world);
+                    renderer.sync_lod_meshes(&world);
                     if !sync.needs_mesh.is_empty() {
                         if let Some(mesher) = &self.mesher {
                             for key in sync.needs_mesh {

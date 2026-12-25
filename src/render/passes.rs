@@ -805,11 +805,15 @@ impl Renderer {
         if self.panorama_visible {
             self.visible_chunks.clear();
             self.chunks_drawn_last_frame = 0;
+            self.lod_layer.clear_visible();
         } else {
             self.cull_chunks(mvp);
             // `LevelRenderer.resortTransparency` : tri par quad des sections
             // translucides proches quand la section caméra change.
             self.resort_nearby_translucent();
+            let (_, lod_fog_end, lod_fog_kind, _) = self.fog_parameters();
+            self.lod_layer
+                .cull(mvp, self.camera_pos, lod_fog_end, lod_fog_kind);
         }
         self.cull_ms_last_frame = cull_start.elapsed().as_secs_f32() * 1000.0;
         let mut terrain_encode = std::time::Duration::ZERO;
@@ -1064,6 +1068,34 @@ impl Renderer {
                             0..chunk.cutout_index_count,
                             0,
                             slot..slot + 1,
+                        );
+                    }
+                }
+
+                // Couche LOD lointaine : après les chunks pleine résolution
+                // (et le cutout), même passe de profondeur, pipeline opaque
+                // dédié. Chaque colonne porte son origine dans le buffer
+                // storage via `instance_index = index d'ordre`.
+                if !self.lod_layer.visible().is_empty() {
+                    render_pass.set_pipeline(&self.lod_pipeline);
+                    render_pass.set_bind_group(0, &self.lod_bind_group, &[]);
+                    for &order_index in self.lod_layer.visible() {
+                        let Some(column) = self.lod_layer.column_at(order_index) else {
+                            continue;
+                        };
+                        let Some(buffers) = &column.buffers else {
+                            continue;
+                        };
+                        render_pass.set_vertex_buffer(0, buffers.vertex_buffer.slice(..));
+                        render_pass.set_index_buffer(
+                            buffers.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        let instance = order_index as u32;
+                        render_pass.draw_indexed(
+                            0..buffers.index_count,
+                            0,
+                            instance..instance + 1,
                         );
                     }
                 }
