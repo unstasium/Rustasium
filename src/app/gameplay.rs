@@ -9460,6 +9460,135 @@ impl App {
         use crate::world::fishing::FishingEvent;
 
         if self.worlds.fishing.cast {
+            // `HOOKED_IN_ENTITY` : `retrieve` tire l'entité ferrée
+            // (`pullEntity`), déclenche `fishing_rod_hooked` (butin vide) et
+            // use la canne de `3` (item) ou `5` (mob) points.
+            if let Some(hooked_kind) = self.worlds.fishing.hooked_entity {
+                use crate::world::fishing::HookedEntityKind;
+                let bob = self.worlds.fishing.bobber_pos;
+                let target = self.find_fishing_hooked_target(hooked_kind, bob, 1.5);
+                let slot = self.inventory.hotbar_selected;
+                let mut rod = self.inventory.slots[slot];
+                let rod_meta = self.inventory.meta(slot).cloned();
+                let rod_before_snapshot =
+                    Self::advancement_item_snapshot(rod, rod_meta.as_ref());
+                let old_damage = rod.damage;
+                let mut rng = self.rng;
+                let reel = self.worlds.fishing.reel_with_rod_meta(
+                    &mut rod,
+                    rod_meta.as_ref(),
+                    &mut rng,
+                );
+                self.rng = rng;
+                self.inventory.slots[slot] = rod;
+                if let Some(reel) = reel {
+                    if rod.damage != old_damage {
+                        if let Some(rod_snapshot) = rod_before_snapshot.clone() {
+                            self.advancement_item_durability_changed(
+                                rod_snapshot,
+                                old_damage,
+                                rod.damage,
+                            );
+                        }
+                    }
+                    let mut entity_snapshot = None;
+                    let mut hooked_item_snapshot = None;
+                    if let Some((idx, anchor)) = target {
+                        if let Some(player) = self.player {
+                            let owner = cgmath::Vector3::new(
+                                player.position.x,
+                                player.position.y,
+                                player.position.z,
+                            );
+                            let pull = (owner - anchor) * 0.1;
+                            match hooked_kind {
+                                HookedEntityKind::Item => {
+                                    if let Some(it) = self.items.get_mut(idx) {
+                                        it.velocity += pull;
+                                    }
+                                }
+                                HookedEntityKind::Mob => {
+                                    if let Some(mob) = self.mobs.get_mut(idx) {
+                                        mob.velocity += pull;
+                                    }
+                                }
+                            }
+                        }
+                        let dimension = advancement_current_dimension(self);
+                        let reference = self.player.map(|p| {
+                            (
+                                p.position.x as f64,
+                                p.position.y as f64,
+                                p.position.z as f64,
+                            )
+                        });
+                        match hooked_kind {
+                            HookedEntityKind::Item => {
+                                if let Some(it) = self.items.get(idx) {
+                                    use crate::advancements::{
+                                        EntityFlagsSnapshot, EntitySnapshot,
+                                        EntitySnapshotFull, LocationSnapshot,
+                                    };
+                                    entity_snapshot = Some(EntitySnapshotFull {
+                                        base: EntitySnapshot {
+                                            kind: "item".to_string(),
+                                            location: Some(LocationSnapshot {
+                                                x: it.position.x as f64,
+                                                y: it.position.y as f64,
+                                                z: it.position.z as f64,
+                                                dimension,
+                                                ..LocationSnapshot::default()
+                                            }),
+                                            flags: Some(EntityFlagsSnapshot::default()),
+                                            reference,
+                                            ..EntitySnapshot::default()
+                                        },
+                                        ..EntitySnapshotFull::default()
+                                    });
+                                    let stack = crate::inventory::pickup_stack(
+                                        it.item_id, it.block_id, 1,
+                                    );
+                                    hooked_item_snapshot =
+                                        Self::advancement_item_snapshot(stack, it.meta.as_ref());
+                                }
+                            }
+                            HookedEntityKind::Mob => {
+                                if let Some(mob) = self.mobs.get(idx) {
+                                    entity_snapshot = Some(Self::advancement_mob_snapshot_full(
+                                        mob,
+                                        reference,
+                                        &dimension,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(rod_snapshot) = rod_before_snapshot.clone() {
+                        self.advancement_fishing_rod_hooked(
+                            rod_snapshot,
+                            hooked_item_snapshot,
+                            Vec::new(),
+                            entity_snapshot,
+                        );
+                    }
+                    if reel.rod_broken {
+                        self.worlds.fishing_events.push(FishingEvent::RodBroke);
+                    }
+                    if let Some(player) = self.player {
+                        let pitch = crate::world::fishing::rod_sound_pitch(&mut self.rng);
+                        if let Some(audio) = &mut self.audio {
+                            audio.play_at_varied(
+                                crate::audio::SoundEvent::FishingBobberRetrieve,
+                                [player.position.x, player.position.y, player.position.z],
+                                crate::world::fishing::ROD_SOUND_RETRIEVE_VOLUME,
+                                pitch,
+                            );
+                        }
+                    }
+                    self.worlds.fishing_events.push(FishingEvent::Reel);
+                }
+                return;
+            }
             if self.worlds.fishing.is_biting() {
                 let slot = self.inventory.hotbar_selected;
                 let mut rod = self.inventory.slots[slot];
@@ -9531,20 +9660,50 @@ impl App {
                         self.worlds.fishing_events.push(FishingEvent::RodBroke);
                     }
                 }
-            } else if let Some(event) = self.worlds.fishing.reel_in() {
-                // `FishingRodItem.use` → `FISHING_BOBBER_RETRIEVE`, volume 1,0.
-                if let Some(player) = self.player {
-                    let pitch = crate::world::fishing::rod_sound_pitch(&mut self.rng);
-                    if let Some(audio) = &mut self.audio {
-                        audio.play_at_varied(
-                            crate::audio::SoundEvent::FishingBobberRetrieve,
-                            [player.position.x, player.position.y, player.position.z],
-                            crate::world::fishing::ROD_SOUND_RETRIEVE_VOLUME,
-                            pitch,
-                        );
+            } else {
+                // Remontée sans prise : `FishingHook.retrieve` use la canne
+                // de `2` au sol, `0` en vol (`FishingRodItem.use` →
+                // `hurtAndBreak(i)`), puis `FISHING_BOBBER_RETRIEVE`.
+                let slot = self.inventory.hotbar_selected;
+                let mut rod = self.inventory.slots[slot];
+                let rod_meta = self.inventory.meta(slot).cloned();
+                let rod_before_snapshot =
+                    Self::advancement_item_snapshot(rod, rod_meta.as_ref());
+                let old_damage = rod.damage;
+                let mut rng = self.rng;
+                let reel = self.worlds.fishing.reel_with_rod_meta(
+                    &mut rod,
+                    rod_meta.as_ref(),
+                    &mut rng,
+                );
+                self.rng = rng;
+                self.inventory.slots[slot] = rod;
+                if let Some(reel) = reel {
+                    if rod.damage != old_damage {
+                        if let Some(rod_snapshot) = rod_before_snapshot {
+                            self.advancement_item_durability_changed(
+                                rod_snapshot,
+                                old_damage,
+                                rod.damage,
+                            );
+                        }
                     }
+                    if reel.rod_broken {
+                        self.worlds.fishing_events.push(FishingEvent::RodBroke);
+                    }
+                    if let Some(player) = self.player {
+                        let pitch = crate::world::fishing::rod_sound_pitch(&mut self.rng);
+                        if let Some(audio) = &mut self.audio {
+                            audio.play_at_varied(
+                                crate::audio::SoundEvent::FishingBobberRetrieve,
+                                [player.position.x, player.position.y, player.position.z],
+                                crate::world::fishing::ROD_SOUND_RETRIEVE_VOLUME,
+                                pitch,
+                            );
+                        }
+                    }
+                    self.worlds.fishing_events.push(FishingEvent::Reel);
                 }
-                self.worlds.fishing_events.push(event);
             }
             return;
         }

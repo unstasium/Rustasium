@@ -7461,7 +7461,106 @@ impl App {
         true
     }
 
-    /// Un tick pour la pêche en cours (lecture de l'eau, touche).
+    /// Ancre du bouchon sur une entité ferrée : `Entity.getY(0.8)` (pieds +
+    /// `0.8 × hauteur`).
+    fn fishing_item_anchor(it: &ItemEntity) -> Vector3<f32> {
+        Vector3::new(
+            it.position.x,
+            it.position.y + crate::entity::ITEM_HEIGHT * 0.8,
+            it.position.z,
+        )
+    }
+
+    fn fishing_mob_anchor(mob: &Mob) -> Vector3<f32> {
+        Vector3::new(
+            mob.position.x,
+            mob.position.y + mob.height() * 0.8,
+            mob.position.z,
+        )
+    }
+
+    /// Retrouve l'entité ferrée (`ItemEntity` ou mob vivant) dont l'ancre est à
+    /// `radius` de `at` (le bouchon suit l'ancre chaque tick). Retourne son
+    /// index et son ancre courante.
+    pub(crate) fn find_fishing_hooked_target(
+        &self,
+        kind: crate::world::fishing::HookedEntityKind,
+        at: Vector3<f32>,
+        radius: f32,
+    ) -> Option<(usize, Vector3<f32>)> {
+        use crate::world::fishing::HookedEntityKind;
+        let r2 = radius * radius;
+        let mut best: Option<(usize, Vector3<f32>, f32)> = None;
+        match kind {
+            HookedEntityKind::Item => {
+                for (i, it) in self.items.iter().enumerate() {
+                    if it.expired() {
+                        continue;
+                    }
+                    let anchor = Self::fishing_item_anchor(it);
+                    let d2 = (anchor - at).magnitude2();
+                    if d2 <= r2 && best.map_or(true, |(_, _, bd)| d2 < bd) {
+                        best = Some((i, anchor, d2));
+                    }
+                }
+            }
+            HookedEntityKind::Mob => {
+                for (i, mob) in self.mobs.iter().enumerate() {
+                    if mob.is_dead() || mob.discarded {
+                        continue;
+                    }
+                    let anchor = Self::fishing_mob_anchor(mob);
+                    let d2 = (anchor - at).magnitude2();
+                    if d2 <= r2 && best.map_or(true, |(_, _, bd)| d2 < bd) {
+                        best = Some((i, anchor, d2));
+                    }
+                }
+            }
+        }
+        best.map(|(i, a, _)| (i, a))
+    }
+
+    /// Détection d'accroche (`FishingHook.checkCollision` → `onHitEntity`) :
+    /// point du bouchon dans l'AABB de l'entité gonflée de `0.3`.
+    fn find_fishing_hook_collision(
+        &self,
+        p: Vector3<f32>,
+    ) -> Option<(crate::world::fishing::HookedEntityKind, usize, Vector3<f32>)> {
+        use crate::world::fishing::HookedEntityKind;
+        const INFLATE: f32 = 0.3;
+        let inside = |bb: &crate::physics::Aabb| {
+            p.x >= bb.min.x - INFLATE
+                && p.x <= bb.max.x + INFLATE
+                && p.y >= bb.min.y - INFLATE
+                && p.y <= bb.max.y + INFLATE
+                && p.z >= bb.min.z - INFLATE
+                && p.z <= bb.max.z + INFLATE
+        };
+        let mut best: Option<(HookedEntityKind, usize, Vector3<f32>, f32)> = None;
+        for (i, it) in self.items.iter().enumerate() {
+            if it.expired() || !inside(&it.aabb()) {
+                continue;
+            }
+            let anchor = Self::fishing_item_anchor(it);
+            let d2 = (anchor - p).magnitude2();
+            if best.map_or(true, |(_, _, _, bd)| d2 < bd) {
+                best = Some((HookedEntityKind::Item, i, anchor, d2));
+            }
+        }
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.is_dead() || mob.discarded || !inside(&mob.aabb()) {
+                continue;
+            }
+            let anchor = Self::fishing_mob_anchor(mob);
+            let d2 = (anchor - p).magnitude2();
+            if best.map_or(true, |(_, _, _, bd)| d2 < bd) {
+                best = Some((HookedEntityKind::Mob, i, anchor, d2));
+            }
+        }
+        best.map(|(k, i, a, _)| (k, i, a))
+    }
+
+    /// Un tick pour la pêche en cours (lecture de l'eau, touche, accroche).
     pub fn tick_fishing(&mut self) {
         if !self.worlds.fishing.cast {
             return;
@@ -7478,12 +7577,35 @@ impl App {
             .fishing
             .sync_rod_enchantments(lure, luck);
 
+        // `HOOKED_IN_ENTITY` : le bouchon suit l'ancre de l'entité ferrée
+        // (`getY(0.8)`) ; si elle disparaît, `setHookedEntity(null)` repasse
+        // en vol (`FLYING`).
+        if let Some(kind) = self.worlds.fishing.hooked_entity {
+            let bob = self.worlds.fishing.bobber_pos;
+            if let Some((_, anchor)) = self.find_fishing_hooked_target(kind, bob, 1.5) {
+                self.worlds.fishing.update_hooked_position(anchor);
+            } else {
+                self.worlds.fishing.clear_hooked_entity();
+            }
+        }
         let owner = self.player.as_ref().map(|p| {
             cgmath::Vector3::new(p.position.x, p.position.y, p.position.z)
         });
         let mut events = Vec::new();
         if let Ok(world) = self.world.lock() {
             events = self.worlds.fishing.tick_with_owner(&world, owner);
+        }
+        // Accroche en vol : `FishingHook.checkCollision` (état `FLYING`
+        // seulement, avant l'entrée dans l'eau).
+        if self.worlds.fishing.cast
+            && self.worlds.fishing.hooked_entity.is_none()
+            && self.worlds.fishing.bobber_physics
+            && !self.worlds.fishing.bobber_bobbing
+        {
+            let pos = self.worlds.fishing.bobber_pos;
+            if let Some((kind, _, anchor)) = self.find_fishing_hook_collision(pos) {
+                self.worlds.fishing.hook_entity(kind, anchor);
+            }
         }
         // `FishingHook.catchingFish` : `FISHING_BOBBER_SPLASH` au moment où le
         // poisson mord (`Bite` = fin de `timeUntilHooked`). Pitch Vanilla
@@ -11477,6 +11599,67 @@ mod tests {
             .any(|e| matches!(e, FishingEvent::Catch(_))));
         assert!(app.worlds.experience.total > xp_before, "XP de pêche");
         assert!(app.worlds.fishing_xp >= 1);
+    }
+
+    /// `FishingHook` accroche un `ItemEntity` en vol, le bouchon suit son
+    /// ancre (`getY(0.8)`), puis la remontée le tire vers le joueur
+    /// (`pullEntity`) et use la canne de 3 points (`retrieve` → code 3).
+    #[test]
+    fn fishing_rod_hooks_item_and_pulls_on_reel() {
+        let mut app = combat_app();
+        let rod_id = crate::minecraft_data::item_id_by_name("fishing_rod")
+            .and_then(|i| u16::try_from(i).ok())
+            .expect("fishing_rod");
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(rod_id, 1);
+        assert!(app.try_use_item(), "lancer la ligne");
+        assert!(app.worlds.fishing.cast);
+
+        let player = app.player.as_ref().unwrap().position;
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap_or(1);
+        let mut rng = 0x51u32;
+        let mut item = crate::entity::ItemEntity::spawn_item(
+            stone,
+            stone,
+            1,
+            (player.x + 2.0).floor() as i32,
+            player.y.floor() as i32,
+            player.z.floor() as i32,
+            &mut rng,
+        );
+        item.position = Vector3::new(player.x + 2.0, player.y, player.z);
+        let anchor = Vector3::new(item.position.x, item.position.y + 0.2, item.position.z);
+        app.items.push(item);
+        // Bouchon en vol juste au-dessus de l'item : l'accroche se fait au tick.
+        app.worlds.fishing.bobber_pos = anchor + Vector3::new(0.0, 0.05, 0.0);
+        app.worlds.fishing.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        app.worlds.fishing.bobber_physics = true;
+        app.worlds.fishing.bobber_bobbing = false;
+        app.tick_fishing();
+        assert_eq!(
+            app.worlds.fishing.hooked_entity,
+            Some(crate::world::fishing::HookedEntityKind::Item),
+            "item accroché"
+        );
+
+        // La remontée tire l'item vers le joueur et consomme 3 de durabilité.
+        let before = app.items[0].velocity;
+        assert!(app.try_use_item(), "ferrer l'item");
+        assert!(!app.worlds.fishing.cast);
+        assert_eq!(app.worlds.fishing.hooked_entity, None);
+        assert_eq!(app.inventory.slots[0].damage, 3, "retrieve item → 3");
+        let after = app.items[0].velocity;
+        assert!(
+            after.x < before.x,
+            "traction vers le joueur : {} → {}",
+            before.x,
+            after.x
+        );
+        assert!(app
+            .worlds
+            .fishing_events
+            .iter()
+            .any(|e| matches!(e, FishingEvent::Reel)));
     }
 
     /// `ZombieVillager.mobInteract` : pomme dorée sur un zombie **affaibli**

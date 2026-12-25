@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Pêche : ferrer les entités et usure fidèle de `FishingHook.retrieve`
+- **Entité ferrée** (`world/fishing.rs`, `app/mobs.rs`, `app/gameplay.rs`) :
+  `FishingState::hook_entity` (`HOOKED_IN_ENTITY`) accroche un `ItemEntity` ou
+  un mob vivant quand le bouchon en vol touche leur AABB gonflée de 0,3 ; le
+  bouchon suit alors l'ancre Vanilla `getY(0.8)` (pieds + 0,8 × hauteur),
+  vitesse nulle et compteurs d'eau gelés. Si la cible disparaît,
+  `clear_hooked_entity` repasse en vol (`FLYING`). Libellés et écarts
+  (détection par proximité au lieu d'un raycast swept, entité ferrée non
+  persistée) documentés dans l'en-tête.
+- **Remontée fidèle** : `reel_with_rod_meta` applique les codes de retour de
+  `FishingHook.retrieve` via `ItemStack.hurt_with` (`3` pour un item ferré,
+  `5` pour un mob, `2` au sol, `0` en vol) ; `use_fishing_rod` tire la cible
+  (`pullEntity` : `(joueur − bouchon) × 0,1` ajouté à la vélocité) et déclenche
+  `fishing_rod_hooked` avec l'instantané de l'entité (item ou mob) et un butin
+  vide, ainsi que `item_durability_changed`.
+- **Tests** : `entite_ferree_physique_et_usure_retrieve` (gel des compteurs,
+  suivi d'ancre, codes 3/5/2/0, casse et `Unbreakable`),
+  `fishing_rod_hooks_item_and_pulls_on_reel` (intégration App : accroche,
+  traction, usure, événement) ; suites `fishing` (20), `world::fishing::tests`
+  (16) et `peche` (8) vertes.
+
 ### Moteur : éclairage lightmap fidèle de la couche LOD lointaine
 - **Lumière échantillonnée** (`world/lod.rs`) : chaque cellule LOD lit la
   lumière Vanilla au-dessus de sa surface (`Chunk::get_light`, air au-dessus

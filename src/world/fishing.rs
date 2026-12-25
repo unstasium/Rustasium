@@ -24,12 +24,21 @@
 // - propriétaire : ligne remontée si le bouchon s'éloigne de plus de 32 blocs
 //   (`distanceToSqr > 1024`).
 //
-// Écarts restants documentés : pas de ferrer une entité/objet ; collision du
-// bouchon approchée par une boîte `0,25` sur les blocs pleins (pas de formes
-// fines) ; hauteur d'eau constante `8/9` (pas de niveaux d'écoulement) ; pas
-// de particules `FISHING`/`BUBBLE`/`SPLASH` ; la canne changée en main n'est
-// pas vérifiée par ce module (l'app peut remonter via `reel_in`) ; vitesse et
-// état de vol non persistés dans `entities.json` (un bouchon rechargé reste
+// Ferror une entité (`FishingHook` en `HOOKED_IN_ENTITY`) : le bouchon
+// s'arrête (`bobber_velocity = 0`, compteurs d'eau gelés) et suit l'ancre de
+// l'entité ferrée (`getY(0.8)` : pieds + `0.8 × hauteur`) ; `retrieve` renvoie
+// `3` pour un `ItemEntity` et `5` pour un mob (dégâts de canne appliqués par
+// `ItemStack.hurt_with`), puis `pullEntity` ajoute `(joueur − bouchon) × 0,1`
+// à la vélocité de la cible. Le test de collision et l'entité ciblée sont
+// résolus par l'app (les entités vivent dans `App`) ; la ligne ne remonte que
+// si la cible reste à portée du bouchon, sinon l'état redevient `FLYING`.
+//
+// Écarts restants documentés : collision du bouchon approchée par une boîte
+// `0,25` sur les blocs pleins (pas de formes fines) ; test d'accroche par
+// proximité du point bouchon (pas de raycast swept exact) ; pas de particules
+// `FISHING`/`BUBBLE`/`SPLASH` ; la canne changée en main n'est pas vérifiée par
+// ce module (l'app peut remonter via `reel_in`) ; vitesse, état de vol et
+// entité ferrée non persistés dans `entities.json` (un bouchon rechargé reste
 // ancré à sa position sauvegardée).
 //
 // ## Règles Vanilla (1.20.1) reprises
@@ -145,6 +154,46 @@ impl FishingCategory {
     }
 }
 
+/// Type d'entité ferrée par le bouchon (`FishingHook.hookedIn`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookedEntityKind {
+    /// `ItemEntity` : `retrieve` renvoie `3` (3 points de durabilité).
+    Item,
+    /// Mob vivant (`LivingEntity`) : `retrieve` renvoie `5` (5 points).
+    Mob,
+}
+
+impl HookedEntityKind {
+    /// Code de retour `FishingHook.retrieve` (`i`), utilisé par
+    /// `FishingRodItem.use` comme montant de `hurtAndBreak`.
+    pub fn retrieve_code(self) -> u16 {
+        match self {
+            HookedEntityKind::Item => 3,
+            HookedEntityKind::Mob => 5,
+        }
+    }
+}
+
+/// Résultat d'une remontée avec la pile réelle (`reel_with_rod_meta`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FishingReel {
+    /// Ce que le bouchon ramenait.
+    pub kind: ReelKind,
+    /// La canne a cassé pendant l'usure.
+    pub rod_broken: bool,
+}
+
+/// Nature de la remontée (`FishingHook.retrieve`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReelKind {
+    /// Entité ferrée (`i = 3` item / `5` mob) : `pullEntity` + cadence.
+    Hooked(HookedEntityKind),
+    /// Bouchon posé au sol sans prise (`i = 2`).
+    Ground,
+    /// Ligne en vol sans prise (`i = 0`).
+    Empty,
+}
+
 /// Événements de pêche (son, particules, HUD) pour l'application.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FishingEvent {
@@ -219,6 +268,8 @@ pub struct FishingState {
     pub rng: u32,
     /// Dernière catégorie tirée (diagnostic/HUD).
     pub last_category: Option<FishingCategory>,
+    /// Entité ferrée (`FishingHook.hookedIn`), `None` = état `FLYING`/`BOBBING`.
+    pub hooked_entity: Option<HookedEntityKind>,
 }
 
 impl Default for FishingState {
@@ -250,6 +301,7 @@ impl FishingState {
             rod_broken: false,
             rng: if seed == 0 { 0xA5A5_5A5A } else { seed },
             last_category: None,
+            hooked_entity: None,
         }
     }
 
@@ -279,6 +331,7 @@ impl FishingState {
         self.bobber_bobbing = false;
         self.bobber_out_of_water = 0;
         self.bobber_life = 0;
+        self.hooked_entity = None;
         true
     }
 
@@ -366,9 +419,50 @@ impl FishingState {
         Some(FishingEvent::Reel)
     }
 
+    /// Vrai si le bouchon est accroché à une entité (`HOOKED_IN_ENTITY`).
+    pub fn is_hooked(&self) -> bool {
+        self.cast && self.hooked_entity.is_some()
+    }
+
+    /// Accroche le bouchon à une entité (`FishingHook.onHitEntity`) : autorisé
+    /// seulement en vol (`FLYING`), pas en `BOBBING` ni déjà accroché.
+    /// Retourne vrai si l'état a changé (`HOOKED_IN_ENTITY`).
+    pub fn hook_entity(&mut self, kind: HookedEntityKind, anchor: Vector3<f32>) -> bool {
+        if !self.cast
+            || !self.bobber_physics
+            || self.bobber_bobbing
+            || self.hooked_entity.is_some()
+        {
+            return false;
+        }
+        self.hooked_entity = Some(kind);
+        self.bobber_pos = anchor;
+        self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        true
+    }
+
+    /// Met à jour la position du bouchon sur l'ancre de l'entité ferrée
+    /// (`setPos(hookedIn.getX(), hookedIn.getY(0.8), …)`).
+    pub fn update_hooked_position(&mut self, anchor: Vector3<f32>) {
+        if self.hooked_entity.is_some() {
+            self.bobber_pos = anchor;
+            self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+        }
+    }
+
+    /// Libère l'entité ferrée (`setHookedEntity(null)`), le bouchon reprend
+    /// son vol (`currentState = FLYING`).
+    pub fn clear_hooked_entity(&mut self) {
+        self.hooked_entity = None;
+        self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+    }
+
     /// Vrai quand la touche est en cours et que [`Self::catch`] peut aboutir.
     pub fn is_biting(&self) -> bool {
-        self.cast && self.wait_ticks == 0 && self.bite_ticks == 0
+        self.cast
+            && self.hooked_entity.is_none()
+            && self.wait_ticks == 0
+            && self.bite_ticks == 0
     }
 
     /// Attente tirée dans `100..=600`, moins `100 × Lure`.
@@ -429,6 +523,12 @@ impl FishingState {
                 self.reset_line();
                 return Vec::new();
             }
+        }
+        // `HOOKED_IN_ENTITY` : le bouchon est collé à l'entité ferrée, vitesse
+        // nulle et compteurs gelés jusqu'à ce que l'app la libère.
+        if self.hooked_entity.is_some() {
+            self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
+            return Vec::new();
         }
         if self.bobber_physics && self.tick_bobber_physics(world) {
             return Vec::new();
@@ -554,7 +654,7 @@ impl FishingState {
 
     /// Un tick sans monde (tests, serveur sans chunks chargés).
     pub fn tick_with_water(&mut self, in_water: bool) -> Vec<FishingEvent> {
-        if !self.cast || !in_water {
+        if !self.cast || !in_water || self.hooked_entity.is_some() {
             return Vec::new();
         }
         let mut events = Vec::new();
@@ -636,6 +736,69 @@ impl FishingState {
         Some(caught)
     }
 
+    /// `FishingRodItem.use` quand le joueur remonte sans prise : applique
+    /// l'usure `FishingHook.retrieve` (`2` au sol, `3` item ferré, `5` mob
+    /// ferré, `0` en vol) et réinitialise la ligne. Retourne `None` si aucune
+    /// ligne n'est lancée.
+    pub fn reel_with_rod_meta(
+        &mut self,
+        rod: &mut ItemStack,
+        meta: Option<&ItemMeta>,
+        rng: &mut u32,
+    ) -> Option<FishingReel> {
+        if !self.cast {
+            return None;
+        }
+        let kind = if let Some(hooked) = self.hooked_entity {
+            ReelKind::Hooked(hooked)
+        } else if self.bobber_life > 0 {
+            // `onGround()` : le compteur `life` n'est incrémenté qu'au sol.
+            ReelKind::Ground
+        } else {
+            ReelKind::Empty
+        };
+        let amount = match kind {
+            ReelKind::Hooked(hooked) => hooked.retrieve_code(),
+            ReelKind::Ground => 2,
+            ReelKind::Empty => 0,
+        };
+        self.reset_line();
+        if amount > 0 {
+            self.apply_rod_stack_damage(rod, meta, rng, amount);
+        }
+        Some(FishingReel {
+            kind,
+            rod_broken: self.rod_broken,
+        })
+    }
+
+    /// `ItemStack.hurtAndBreak(amount, player, …)` sur la pile de canne :
+    /// décrémente la durabilité via `hurt_with` (Solidité/`Unbreakable`) et
+    /// vide la pile en cas de casse.
+    fn apply_rod_stack_damage(
+        &mut self,
+        rod: &mut ItemStack,
+        meta: Option<&ItemMeta>,
+        rng: &mut u32,
+        amount: u16,
+    ) -> bool {
+        if rod.is_empty() {
+            self.rod_broken = true;
+            return true;
+        }
+        let before = rod.damage;
+        let broke = rod.hurt_with(amount, meta, rng);
+        if broke {
+            rod.count = 0;
+            rod.damage = rod.max_damage();
+            self.rod_broken = true;
+        } else if rod.damage == before {
+            rod.damage = before;
+        }
+        self.rod_damage = rod.damage;
+        broke
+    }
+
     fn take_catch(&mut self) -> Option<FishingCatch> {
         if !self.is_biting() {
             return None;
@@ -689,6 +852,7 @@ impl FishingState {
         self.bobber_bobbing = false;
         self.bobber_out_of_water = 0;
         self.bobber_life = 0;
+        self.hooked_entity = None;
     }
 }
 
@@ -948,6 +1112,96 @@ mod tests {
         } else {
             crate::minecraft_data::block_name(stack.id)
         }
+    }
+
+    #[test]
+    fn entite_ferree_physique_et_usure_retrieve() {
+        data();
+        let mut f = FishingState::new(0, 0, 5);
+        let eye = Vector3::new(0.5, 64.0, 0.5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        let anchor = Vector3::new(1.25, 65.0, 0.75);
+        assert!(f.hook_entity(HookedEntityKind::Item, anchor));
+        assert!(f.is_hooked());
+        assert!(!f.is_biting(), "accroché : pas de touche");
+        let wait = f.wait_ticks;
+        assert!(f.tick_with_water(true).is_empty());
+        assert_eq!(f.wait_ticks, wait, "compteurs d'eau gelés");
+        let world = empty_world();
+        f.tick(&world);
+        assert_eq!(f.bobber_pos, anchor);
+        assert_eq!(f.bobber_velocity, Vector3::new(0.0, 0.0, 0.0));
+        // L'ancre suit l'entité.
+        let moved = Vector3::new(1.5, 65.2, 0.9);
+        f.update_hooked_position(moved);
+        assert_eq!(f.bobber_pos, moved);
+        // Une entité déjà accrochée ne peut pas être ré-accrochée.
+        assert!(!f.hook_entity(HookedEntityKind::Mob, moved));
+        // Libération : retour en vol (la ligne reste lancée).
+        f.clear_hooked_entity();
+        assert!(!f.is_hooked() && f.cast);
+
+        // `retrieve` : 3 points pour un item ferré.
+        let rod_id = crate::minecraft_data::item_id_by_name("fishing_rod").unwrap() as u16;
+        let mut rod = ItemStack::new_item(rod_id, 1);
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        assert!(f.hook_entity(HookedEntityKind::Item, anchor));
+        let mut rng = 0x1234u32;
+        let reel = f
+            .reel_with_rod_meta(&mut rod, None, &mut rng)
+            .expect("ligne lancée");
+        assert_eq!(reel.kind, ReelKind::Hooked(HookedEntityKind::Item));
+        assert_eq!(rod.damage, 3, "ItemEntity : hurtAndBreak(3)");
+        assert!(!f.cast && !f.is_hooked());
+
+        // Mob ferré : 5 points.
+        let mut rod = ItemStack::new_item(rod_id, 1);
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        assert!(f.hook_entity(HookedEntityKind::Mob, anchor));
+        let reel = f
+            .reel_with_rod_meta(&mut rod, None, &mut rng)
+            .expect("ligne lancée");
+        assert_eq!(reel.kind, ReelKind::Hooked(HookedEntityKind::Mob));
+        assert_eq!(rod.damage, 5, "mob : hurtAndBreak(5)");
+
+        // Bouchon posé au sol : 2 points.
+        let mut rod = ItemStack::new_item(rod_id, 1);
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        f.bobber_life = 1;
+        let reel = f.reel_with_rod_meta(&mut rod, None, &mut rng).unwrap();
+        assert_eq!(reel.kind, ReelKind::Ground);
+        assert_eq!(rod.damage, 2, "au sol : hurtAndBreak(2)");
+
+        // Ligne en vol sans prise : aucun point.
+        let mut rod = ItemStack::new_item(rod_id, 1);
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        let reel = f.reel_with_rod_meta(&mut rod, None, &mut rng).unwrap();
+        assert_eq!(reel.kind, ReelKind::Empty);
+        assert_eq!(rod.damage, 0, "en vol : hurtAndBreak(0)");
+
+        // Canne cassée par l'usure de l'entité ferrée (64 max, 62 + 5).
+        let mut rod = ItemStack::new_item(rod_id, 1);
+        rod.damage = 62;
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        assert!(f.hook_entity(HookedEntityKind::Mob, anchor));
+        let reel = f.reel_with_rod_meta(&mut rod, None, &mut rng).unwrap();
+        assert!(reel.rod_broken && f.rod_broken);
+        assert_eq!(rod.count, 0);
+        // `Unbreakable` annule l'usure.
+        let mut rod = ItemStack::new_item(rod_id, 1);
+        let mut meta = ItemMeta::new();
+        meta.unbreakable = true;
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(eye, 0.0, 90.0));
+        assert!(f.hook_entity(HookedEntityKind::Item, anchor));
+        let reel = f.reel_with_rod_meta(&mut rod, Some(&meta), &mut rng).unwrap();
+        assert!(!reel.rod_broken);
+        assert_eq!(rod.damage, 0);
     }
 
     #[test]
