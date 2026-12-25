@@ -7,13 +7,17 @@
 // puis la courbe gamma (`Brightness`). Le shader monde échantillonne cette
 // table par les deux niveaux interpolés du sommet.
 //
+// Branches Vanilla portées : vision nocturne (`GameRenderer.getNightVisionScale`,
+// fondu sous 200 ticks), **Conduit Power** (`LocalPlayer.getWaterVision` :
+// `waterVisionTime` 0..600, `0.6·f2 + 0.4·f3` si les yeux sont dans l'eau),
+// Darkness (`f3` gamma + `f4` soustraction, ignorés en `forceBrightLightmap`),
+// assombrissement du monde par les barres de boss (`darkenWorldAmount`,
+// `GameRenderer.tick` : +0,05 / −0,0125 par tick, interpolé).
+//
 // Différences assumées et documentées :
 // - format **Rgba8Unorm** (et non sRGB) : la lightmap est une **table de
 //   multiplication linéaire** (Vanilla `NativeImage` non-sRGB) ; la décoder en
 //   sRGB assombrirait tous les niveaux intermédiaires ;
-// - `smoke`/night vision/conduit power et l'effet Darkness ne sont pas encore
-//   simulés (`vignette`/effets à câbler) : les branches correspondantes sont
-//   absentes ;
 // - le scintillement utilise un xorshift déterministe au lieu de `Math.random`
 //   (même amplitude, reproductible pour les tests).
 use std::f32::consts::PI;
@@ -46,6 +50,9 @@ pub struct LightmapParams {
     /// `calculateDarknessScale(player, f3, partialTick) × darknessEffectScale`
     /// (`f4`) : soustrait à la lightmap (pulsation ~80 ticks).
     pub darkness_scale: f32,
+    /// `getDarkenWorldAmount(partialTick)` : 0..1, assombrit la composante
+    /// colorée (`v × (0,7 ; 0,6 ; 0,6)` puis `lerp`), hors `forceBrightLightmap`.
+    pub darken_world: f32,
 }
 
 impl Default for LightmapParams {
@@ -59,6 +66,7 @@ impl Default for LightmapParams {
             night_vision: 0.0,
             darkness_gamma: 0.0,
             darkness_scale: 0.0,
+            darken_world: 0.0,
         }
     }
 }
@@ -111,12 +119,16 @@ pub fn compute_pixels(params: &LightmapParams, flicker: f32) -> [[u8; 4]; 256] {
                 v[1] += sky[1];
                 v[2] += sky[2];
                 v = lerp3(v, [0.75, 0.75, 0.75], 0.04);
-                // Vanilla `clampColor` avant la courbe gamma.
-                clamp3(&mut v);
+                // `this.renderer.getDarkenWorldAmount(partialTick)` : voile
+                // rougeâtre des barres de boss (dragon/wither).
+                if params.darken_world > 0.0 {
+                    let darkened = [v[0] * 0.7, v[1] * 0.6, v[2] * 0.6];
+                    v = lerp3(v, darkened, params.darken_world);
+                }
             }
 
-            // Vision nocturne (`LightTexture.updateLightTexture`) : si le
-            // maximum RGB est < 1, normalise puis interpole par `f5`.
+            // Vision nocturne / Conduit Power (`LightTexture.updateLightTexture`) :
+            // si le maximum RGB est < 1, normalise puis interpole par `f5`.
             if params.night_vision > 0.0 {
                 let m = v[0].max(v[1]).max(v[2]);
                 if m > 1e-6 && m < 1.0 {
@@ -130,12 +142,15 @@ pub fn compute_pixels(params: &LightmapParams, flicker: f32) -> [[u8; 4]; 256] {
             }
 
             // Darkness (`LightTexture.updateLightTexture`) : `f4` est soustrait
-            // à la lightmap, puis `clampColor` avant la courbe gamma.
-            if params.darkness_scale > 0.0 {
-                let d = params.darkness_scale;
-                v[0] -= d;
-                v[1] -= d;
-                v[2] -= d;
+            // à la lightmap **hors** `forceBrightLightmap`, puis `clampColor`
+            // avant la courbe gamma.
+            if !params.end_bright {
+                if params.darkness_scale > 0.0 {
+                    let d = params.darkness_scale;
+                    v[0] -= d;
+                    v[1] -= d;
+                    v[2] -= d;
+                }
                 clamp3(&mut v);
             }
 
@@ -336,15 +351,67 @@ impl Lightmap {
     }
 }
 
-/// `GameRenderer.getNightVisionScale` (1.20.1) — utile quand les effets seront
-/// simulés : fondu de 6 ticks à la fin de l'effet.
+/// `GameRenderer.getNightVisionScale` (1.20.1) : au-delà de 200 ticks
+/// restants (`!endsWithin(200)`), échelle pleine ; en dessous,
+/// `0.7 + sin((durée - partiel) × PI × 0.2) × 0.3` (fondu de 10 s).
 pub fn night_vision_scale(duration_ticks: i32, partial_tick: f32) -> f32 {
     if duration_ticks > 200 {
         1.0
     } else {
-        // `0.7 + sin((duration - partial) * PI * 0.2) * 0.3`.
         let f = duration_ticks as f32 - partial_tick;
         0.7 + (f * PI * 0.2).sin() * 0.3
+    }
+}
+
+/// `LocalPlayer.getWaterVision` (1.20.1) : `waterVisionTime` monte de 1/tick
+/// (10 en spectateur) les yeux dans l'eau, redescend de 10/tick hors de l'eau,
+/// borné 0..=600. Renvoie `0` hors de l'eau (ou temps nul), `1` à 600, sinon
+/// `f2 × 0.6 + f3 × 0.4` avec `f2 = clamp(temps/100)`, `f3 = clamp((temps-100)/500)`.
+pub fn water_vision_scale(water_vision_time: i32, eye_in_water: bool) -> f32 {
+    if !eye_in_water {
+        return 0.0;
+    }
+    let t = water_vision_time.clamp(0, 600);
+    if t >= 600 {
+        return 1.0;
+    }
+    let f2 = (t as f32 / 100.0).clamp(0.0, 1.0);
+    let f3 = if t < 100 {
+        0.0
+    } else {
+        ((t as f32 - 100.0) / 500.0).clamp(0.0, 1.0)
+    };
+    f2 * 0.6 + f3 * 0.4
+}
+
+/// Pas de `LocalPlayer.waterVisionTime` dans `aiStep` : +1/tick les yeux dans
+/// l'eau (10 en spectateur), sinon −10/tick si > 0, borné 0..=600.
+pub fn step_water_vision_time(time: i32, eye_in_water: bool, spectator: bool) -> i32 {
+    if eye_in_water {
+        (time + if spectator { 10 } else { 1 }).clamp(0, 600)
+    } else if time > 0 {
+        (time - 10).clamp(0, 600)
+    } else {
+        0
+    }
+}
+
+/// `LightTexture.updateLightTexture` : `f5` = vision nocturne si l'effet
+/// Night Vision est présent, sinon `getWaterVision()` si Conduit Power est
+/// présent, sinon 0 (priorité Night Vision à Conduit Power, comme Vanilla).
+pub fn effective_light_vision(
+    night_vision_duration: Option<i32>,
+    has_conduit_power: bool,
+    water_vision_time: i32,
+    eye_in_water: bool,
+    partial_tick: f32,
+) -> f32 {
+    if let Some(duration) = night_vision_duration {
+        night_vision_scale(duration, partial_tick)
+    } else if has_conduit_power {
+        water_vision_scale(water_vision_time, eye_in_water)
+    } else {
+        0.0
     }
 }
 
@@ -566,7 +633,10 @@ mod tests {
             },
             0.0,
         );
-        assert!(px(&pulse, 15, 0)[0] < px(&base, 15, 0)[0]);
+        // `f4` est soustrait avant le clamp Vanilla : les pixels sous 1,0
+        // baissent ; un blocklight 15 déjà saturé (>1) reste à 1 après clamp.
+        assert!(px(&pulse, 0, 15)[0] < px(&base, 0, 15)[0]);
+        assert!(px(&pulse, 15, 0)[0] <= px(&base, 15, 0)[0]);
         assert!(px(&pulse, 0, 0)[0] <= px(&base, 0, 0)[0]);
 
         // `f3` réduit la gamma appliquée (donc assombrit les niveaux sombres).
@@ -586,5 +656,76 @@ mod tests {
             0.0,
         );
         assert!(px(&gamma, 4, 0)[0] <= px(&gamma_on, 4, 0)[0]);
+
+        // `forceBrightLightmap` (End) ignore Darkness (`f4`) comme Vanilla.
+        let end = LightmapParams {
+            end_bright: true,
+            ..Default::default()
+        };
+        let end_dark = LightmapParams {
+            end_bright: true,
+            darkness_scale: 0.5,
+            ..Default::default()
+        };
+        assert_eq!(compute_pixels(&end, 0.0), compute_pixels(&end_dark, 0.0));
+    }
+
+    /// Conduit Power : `LocalPlayer.getWaterVision` et intégration `f5`.
+    #[test]
+    fn conduit_power_water_vision_et_priorite() {
+        assert_eq!(water_vision_scale(500, false), 0.0);
+        assert_eq!(water_vision_scale(0, true), 0.0);
+        assert_eq!(water_vision_scale(50, true), 0.3);
+        assert_eq!(water_vision_scale(100, true), 0.6);
+        assert!((water_vision_scale(300, true) - (0.6 + 0.4 * 0.4)).abs() < 1e-5);
+        assert_eq!(water_vision_scale(600, true), 1.0);
+        assert_eq!(water_vision_scale(10_000, true), 1.0);
+
+        // `waterVisionTime` : +1/tick, +10 en spectateur, −10 hors de l'eau.
+        assert_eq!(step_water_vision_time(0, true, false), 1);
+        assert_eq!(step_water_vision_time(0, true, true), 10);
+        assert_eq!(step_water_vision_time(600, true, true), 600);
+        assert_eq!(step_water_vision_time(25, false, false), 15);
+        assert_eq!(step_water_vision_time(5, false, false), 0);
+        assert_eq!(step_water_vision_time(0, false, false), 0);
+
+        // Priorité : Night Vision > Conduit Power > aucun.
+        assert_eq!(effective_light_vision(Some(400), true, 600, true, 0.0), 1.0);
+        assert_eq!(effective_light_vision(None, true, 100, true, 0.0), 0.6);
+        assert_eq!(effective_light_vision(None, false, 600, true, 0.0), 0.0);
+        assert_eq!(effective_light_vision(None, true, 600, false, 0.0), 0.0);
+    }
+
+    /// `darkenWorldAmount` : voile `(0,7 ; 0,6 ; 0,6)` hors End uniquement.
+    #[test]
+    fn darken_world_assombrit_et_ignore_end() {
+        let base = compute_pixels(
+            &LightmapParams {
+                sky_darken: 0.2,
+                ..Default::default()
+            },
+            0.0,
+        );
+        let dark = compute_pixels(
+            &LightmapParams {
+                sky_darken: 0.2,
+                darken_world: 1.0,
+                ..Default::default()
+            },
+            0.0,
+        );
+        assert!(px(&dark, 0, 15)[0] < px(&base, 0, 15)[0]);
+        assert!(px(&dark, 0, 15)[2] < px(&base, 0, 15)[2]);
+        // End : `forceBrightLightmap` court-circuite le voile.
+        let end = LightmapParams {
+            end_bright: true,
+            ..Default::default()
+        };
+        let end_dark = LightmapParams {
+            end_bright: true,
+            darken_world: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(compute_pixels(&end, 0.0), compute_pixels(&end_dark, 0.0));
     }
 }

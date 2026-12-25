@@ -84,6 +84,7 @@ impl App {
             perf_tick_max_ms: 0.0,
             tick_accumulator: 0.0,
             player_walk: Default::default(),
+            player_water_vision_time: 0,
             mesh_requests: std::collections::HashSet::new(),
             debug_open: false,
             f3_held: false,

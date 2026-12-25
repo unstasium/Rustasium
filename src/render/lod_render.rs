@@ -13,13 +13,22 @@
 //     colonne avec `instance = index de la colonne` (origines compactées dans
 //     un buffer storage mis à jour seulement quand la liste change).
 //
+// Colonnes lointaines (`distant`) : au-delà des chunks streamés, `sync` génère
+// les colonnes LOD directement depuis le worldgen (`build_worldgen_column_lod`)
+// anneau par anneau (rayon `near_radius + 1` → `max_radius`), au budget
+// `LOD_BUILDS_PER_FRAME`, sans générer de chunk complet. Quand un chunk réel
+// arrive pour la même clé, sa colonne LOD est remplacée par le maillage exact
+// du chunk (révision suivie) ; au déchargement, la colonne redevient lointaine.
+//
 // Écarts documentés :
 //   · le maillage LOD reste la coque de surface de `world::lod` (pas de
-//     grottes ni de teinte biome) ;
+//     grottes ni de teinte biome fine : palette de sol par biome pour les
+//     colonnes lointaines) ;
 //   · l'éclairage n'est pas échantillonné : la couleur de carte et l'ombrage
 //     directionnel cuits dans les sommets sont rendus tels quels ;
-//   · la génération de chunks au-delà de la zone streamée n'est pas branchée
-//     ici : seules les colonnes déjà chargées sont maillées en LOD.
+//   · le Nether n'est pas généré en LOD lointain (toit de bedrock plat) ;
+//   · le nombre de colonnes GPU est plafonné par `MAX_LOD_COLUMNS` (les
+//     anneaux les plus proches sont prioritaires).
 
 use std::collections::HashMap;
 
@@ -201,9 +210,32 @@ pub struct LodColumn {
     pub stride: u8,
     pub min_y: f32,
     pub max_y: f32,
+    /// Vrai si le mesh vient du worldgen (`build_worldgen_column_lod`) et non
+    /// d'un chunk chargé ; remplacé dès qu'un chunk réel existe.
+    pub distant: bool,
     /// `None` = mesh vide (colonne gardée pour ne pas la reconstruire chaque
     /// frame tant que sa révision ne change pas).
     pub buffers: Option<LodBuffers>,
+}
+
+/// Budget maximal de colonnes examinées par frame lors du balayage des
+/// anneaux lointains (borne le coût du scan quand un anneau reste incomplet).
+pub const LOD_DISTANT_SCAN_BUDGET: usize = 4096;
+
+/// Révision synthétique d'une colonne LOD lointaine (jamais égale aux
+/// révisions de mesh chargées, qui démarrent à 1 et croissent par petits pas ;
+/// `distant` distingue de toute façon les deux sources).
+pub fn distant_revision(seed: i64, dimension: crate::world::gen::dimension::Dimension, stride: u8) -> u64 {
+    let d = match dimension {
+        crate::world::gen::dimension::Dimension::Overworld => 1u64,
+        crate::world::gen::dimension::Dimension::Nether => 2,
+        crate::world::gen::dimension::Dimension::End => 3,
+    };
+    (seed as u64)
+        .rotate_left(17)
+        ^ (d << 48)
+        ^ ((stride as u64) << 56)
+        ^ 0x9E37_79B9_7F4A_7C15
 }
 
 /// Origine monde d'une colonne (`chunk × 16`, y = 0).
@@ -248,8 +280,14 @@ pub struct LodLayer {
     origins: Vec<[f32; 4]>,
     origins_dirty: bool,
     visible: Vec<usize>,
+    /// Prochain anneau de Chebyshev à compléter en colonnes lointaines.
+    distant_ring: i32,
+    /// Dernier centre utilisé pour le balayage lointain (réinitialise
+    /// `distant_ring` après un déplacement important).
+    distant_center: Option<ChunkKey>,
     pub uploaded_columns: u64,
     pub uploaded_bytes: u64,
+    pub distant_built: u64,
     pub drawn_columns: usize,
     pub culled_columns: usize,
     pub drawn_triangles: usize,
@@ -271,8 +309,11 @@ impl LodLayer {
             origins: Vec::new(),
             origins_dirty: false,
             visible: Vec::new(),
+            distant_ring: 0,
+            distant_center: None,
             uploaded_columns: 0,
             uploaded_bytes: 0,
+            distant_built: 0,
             drawn_columns: 0,
             culled_columns: 0,
             drawn_triangles: 0,
@@ -331,18 +372,32 @@ impl LodLayer {
             (camera_pos[2].floor() as i32).div_euclid(16),
         );
 
-        // Élagage : colonnes déchargées, hors rayon, ou dont le stride change.
+        // Déplacement important (téléportation) : repartir du début des
+        // anneaux lointains pour combler d'abord la nouvelle zone proche.
+        if let Some(prev) = self.distant_center {
+            let jump = (prev.0 - center.0).abs().max((prev.1 - center.1).abs());
+            if jump > 2 {
+                self.distant_ring = settings.near_radius + 1;
+            }
+        }
+        self.distant_center = Some(center);
+        if self.distant_ring <= settings.near_radius {
+            self.distant_ring = settings.near_radius + 1;
+        }
+
+        // Élagage : colonnes hors rayon, stride changé, ou colonne chargée
+        // déchargée (une colonne lointaine survit sans chunk, une colonne
+        // chargée est remplacée par la version lointaine au déchargement).
         let doomed: Vec<ChunkKey> = self
             .columns
             .iter()
             .filter_map(|(key, col)| {
-                if !world.chunks.contains_key(key)
-                    || settings.stride_for_key(center, *key) != Some(col.stride)
-                {
-                    Some(*key)
-                } else {
-                    None
-                }
+                let stride_ok = settings.stride_for_key(center, *key) == Some(col.stride);
+                let loaded = world.chunks.contains_key(key);
+                let keep = settings.enabled
+                    && stride_ok
+                    && (loaded || col.distant);
+                (!keep).then_some(*key)
             })
             .collect();
         if !doomed.is_empty() {
@@ -361,10 +416,9 @@ impl LodLayer {
                     continue;
                 };
                 let revision = world.lod_column_revision(key);
-                let stale = self
-                    .columns
-                    .get(&key)
-                    .is_none_or(|c| c.revision != revision || c.stride != stride);
+                let stale = self.columns.get(&key).is_none_or(|c| {
+                    c.distant || c.revision != revision || c.stride != stride
+                });
                 if !stale {
                     continue;
                 }
@@ -394,6 +448,77 @@ impl LodLayer {
             self.columns.insert(key, column);
             self.order_dirty = true;
             built += 1;
+        }
+
+        // Colonnes lointaines : compléter les anneaux au-delà du rayon chargé,
+        // du plus proche au plus loin, sans générer de chunk complet.
+        let mut remaining = budget.saturating_sub(built);
+        if settings.enabled && remaining > 0 && self.columns.len() < MAX_LOD_COLUMNS {
+            let seed = world.generator.seed();
+            let dimension = world.dimension;
+            let max_radius = settings.max_radius;
+            let mut ring = self.distant_ring.max(settings.near_radius + 1);
+            let mut scanned = 0usize;
+            while ring <= max_radius
+                && remaining > 0
+                && scanned < LOD_DISTANT_SCAN_BUDGET
+                && self.columns.len() < MAX_LOD_COLUMNS
+            {
+                let mut ring_complete = true;
+                for key in crate::world::streaming::ring_columns(center, ring) {
+                    if scanned >= LOD_DISTANT_SCAN_BUDGET {
+                        ring_complete = false;
+                        break;
+                    }
+                    scanned += 1;
+                    let Some(stride) = settings.stride_for_key(center, key) else {
+                        continue;
+                    };
+                    if world.chunks.contains_key(&key) {
+                        continue; // géré par le chemin des chunks chargés
+                    }
+                    if self.columns.get(&key).is_some_and(|c| {
+                        c.distant && c.stride == stride
+                    }) {
+                        continue;
+                    }
+                    if remaining == 0 {
+                        ring_complete = false;
+                        break;
+                    }
+                    if self.columns.len() >= MAX_LOD_COLUMNS {
+                        ring_complete = false;
+                        break;
+                    }
+                    let revision = distant_revision(seed, dimension, stride);
+                    let Some(mesh) = crate::world::lod::build_worldgen_column_lod(
+                        seed, dimension, key, stride, revision,
+                    ) else {
+                        continue;
+                    };
+                    let mut column = upload_column(device, key, &mesh);
+                    if let Some(buffers) = &column.buffers {
+                        self.uploaded_bytes +=
+                            (mesh.vertices.len() * std::mem::size_of::<LodVertex>()
+                                + mesh.indices.len() * std::mem::size_of::<u32>())
+                                as u64;
+                        self.uploaded_columns += 1;
+                        let _ = buffers;
+                    }
+                    column.distant = true;
+                    self.columns.insert(key, column);
+                    self.order_dirty = true;
+                    self.distant_built += 1;
+                    built += 1;
+                    remaining -= 1;
+                }
+                if ring_complete {
+                    ring += 1;
+                } else {
+                    break;
+                }
+            }
+            self.distant_ring = ring;
         }
 
         if self.order_dirty {
@@ -489,6 +614,7 @@ pub fn upload_column(device: &wgpu::Device, key: ChunkKey, mesh: &LodMesh) -> Lo
         stride: mesh.stride,
         min_y: mesh.min_y,
         max_y: mesh.max_y,
+        distant: false,
         buffers,
     }
 }
@@ -559,6 +685,21 @@ mod tests {
         };
         let s = effective_settings(off, 12);
         assert_eq!(s.stride_at(20, 0), None);
+    }
+
+    #[test]
+    fn revisions_lointaines_distinctes_et_budget_scan_borne() {
+        use crate::world::gen::dimension::Dimension;
+        let a = distant_revision(42, Dimension::Overworld, 8);
+        let b = distant_revision(43, Dimension::Overworld, 8);
+        let c = distant_revision(42, Dimension::End, 8);
+        let d = distant_revision(42, Dimension::Overworld, 4);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert_eq!(a, distant_revision(42, Dimension::Overworld, 8));
+        assert!(LOD_DISTANT_SCAN_BUDGET >= LOD_BUILDS_PER_FRAME);
+        assert!(crate::world::lod::LodSettings::default().max_radius > 16);
     }
 
     #[test]

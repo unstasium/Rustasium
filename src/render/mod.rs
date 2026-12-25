@@ -312,8 +312,19 @@ pub struct Renderer {
     /// Option `Brightness` (gamma 0..1) — poussée par l'app via
     /// [`Renderer::set_brightness`].
     brightness: f32,
-    /// `getNightVisionScale` de la frame (0..1), publié par l'app.
+    /// `f5` de `LightTexture.updateLightTexture` (0..1) : vision nocturne ou
+    /// Conduit Power, publié par l'app.
     night_vision: f32,
+    /// `LocalPlayer.getWaterVision()` (0..1) : éclaircit aussi le brouillard
+    /// sous l'eau (`FogRenderer.setupColor`).
+    water_vision: f32,
+    /// `GameRenderer.darkenWorldAmount` / `darkenWorldAmountO` (barres de boss).
+    darken_world_amount: f32,
+    darken_world_amount_o: f32,
+    /// `darkenWorldAmount` interpolé à la dernière lightmap (`partialTick`).
+    darken_world_frame: f32,
+    /// `partialTick` de la frame courante (interpolation des barres de boss).
+    partial_tick: f32,
     /// `DarknessFogFunction` : facteur Darkness interpolé (0..1). 0 = aucun.
     darkness_factor: f32,
     /// `getDarknessGamma` × option `darknessEffectScale` (`f3` Vanilla).
@@ -1031,6 +1042,11 @@ impl Renderer {
             lightmap,
             brightness: 0.5,
             night_vision: 0.0,
+            water_vision: 0.0,
+            darken_world_amount: 0.0,
+            darken_world_amount_o: 0.0,
+            darken_world_frame: 0.0,
+            partial_tick: 0.0,
             darkness_factor: 0.0,
             darkness_gamma: 0.0,
             darkness_scale: 0.0,
@@ -1461,9 +1477,37 @@ impl Renderer {
         self.brightness = gamma.clamp(0.0, 1.0);
     }
 
-    /// Publie `getNightVisionScale` (0 = aucun effet, 1 = pleine vision).
+    /// Publie `f5` (`LightTexture` : vision nocturne ou Conduit Power, 0..1).
     pub fn set_night_vision(&mut self, scale: f32) {
         self.night_vision = scale.clamp(0.0, 1.0);
+    }
+
+    /// Publie `LocalPlayer.getWaterVision()` (0..1) pour le brouillard d'eau.
+    pub fn set_water_vision(&mut self, scale: f32) {
+        self.water_vision = scale.clamp(0.0, 1.0);
+    }
+
+    /// Publie le `partialTick` de la frame (interpolation `darkenWorldAmount`).
+    pub fn set_partial_tick(&mut self, partial: f32) {
+        self.partial_tick = partial.clamp(0.0, 1.0);
+    }
+
+    /// Un tick (`GameRenderer.tick`) de `darkenWorldAmount` : +0,05 si une
+    /// barre de boss assombrit l'écran (plafond 1,0), sinon −0,0125 (plancher 0).
+    pub fn tick_darken_world(&mut self, darken: bool) {
+        self.darken_world_amount_o = self.darken_world_amount;
+        if darken {
+            self.darken_world_amount = (self.darken_world_amount + 0.05).min(1.0);
+        } else if self.darken_world_amount > 0.0 {
+            self.darken_world_amount = (self.darken_world_amount - 0.0125).max(0.0);
+        }
+    }
+
+    /// `GameRenderer.getDarkenWorldAmount(partialTick)` arrondi/interpolé.
+    pub fn darken_world_amount(&self, partial: f32) -> f32 {
+        let p = partial.clamp(0.0, 1.0);
+        self.darken_world_amount_o
+            + (self.darken_world_amount - self.darken_world_amount_o) * p
     }
 
     /// Publie l'effet Darkness de la frame : `factor` = `FactorData.getFactor`
@@ -1520,6 +1564,7 @@ impl Renderer {
     pub(crate) fn update_lightmap(&mut self, dt: f32) {
         let (rain, thunder) = self.sky.levels();
         let sky_darken = draw::sky_darken(self.sky.time_of_day(), rain, thunder);
+        self.darken_world_frame = self.darken_world_amount(self.partial_tick);
         let params = lightmap::LightmapParams {
             sky_darken,
             ambient: match self.dimension {
@@ -1537,6 +1582,7 @@ impl Renderer {
             night_vision: self.night_vision,
             darkness_gamma: self.darkness_gamma,
             darkness_scale: self.darkness_scale,
+            darken_world: self.darken_world_frame,
         };
         let queue = std::sync::Arc::clone(&self.queue);
         self.lightmap.update(&queue, params, dt);
@@ -1608,12 +1654,39 @@ impl Renderer {
         } else {
             self.sky.fog_color()
         };
-        let lin = crate::render::sky::srgb_to_linear3(c);
+        let mut lin = crate::render::sky::srgb_to_linear3(c);
         // `FogRenderer.setupColor` : `getModifiedVoidDarkness` renvoie
         // `1 - factor`, élevé au carré ; lave et poudreuse sont exclues.
         if self.darkness_factor > 0.0 && !self.environment.lava && !self.environment.powder_snow {
             let s = crate::render::sky::darkness_fog_color_scale(self.darkness_factor);
-            return [lin[0] * s, lin[1] * s, lin[2] * s];
+            lin = [lin[0] * s, lin[1] * s, lin[2] * s];
+        }
+        // `darkenWorldAmount` (barres de boss) : `fog × (1 - a) + fog × (0,7 ;
+        // 0,6 ; 0,6) × a`, appliqué aux mêmes composantes que la lightmap.
+        let dark = self.darken_world_frame;
+        if dark > 0.0 {
+            lin = [
+                lin[0] * (1.0 - dark) + lin[0] * 0.7 * dark,
+                lin[1] * (1.0 - dark) + lin[1] * 0.6 * dark,
+                lin[2] * (1.0 - dark) + lin[2] * 0.6 * dark,
+            ];
+        }
+        // Éclaircissement du brouillard par la vision : sous l'eau, Vanilla
+        // utilise `getWaterVision()` ; ailleurs Night Vision (sans Darkness).
+        let fog_vision = if self.environment.underwater {
+            self.water_vision
+        } else if self.darkness_factor <= 0.0 {
+            self.night_vision
+        } else {
+            0.0
+        };
+        if fog_vision > 0.0 && lin[0] != 0.0 && lin[1] != 0.0 && lin[2] != 0.0 {
+            let f9 = (1.0 / lin[0]).min((1.0 / lin[1]).min(1.0 / lin[2]));
+            lin = [
+                lin[0] * (1.0 - fog_vision) + lin[0] * f9 * fog_vision,
+                lin[1] * (1.0 - fog_vision) + lin[1] * f9 * fog_vision,
+                lin[2] * (1.0 - fog_vision) + lin[2] * f9 * fog_vision,
+            ];
         }
         lin
     }

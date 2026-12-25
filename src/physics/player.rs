@@ -506,6 +506,9 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// `Entity.isInWater` (pieds **ou** yeux dans l'eau). Lu par
     /// `PlayerRenderer.setupRotations` (`f3 = isInWater() ? -90 - xRot : -90`).
     pub in_water: bool,
+    /// `Entity.isEyeInFluid(FluidTags.WATER)` : lu par
+    /// `LocalPlayer.waterVisionTime` et `getWaterVision` (Conduit Power).
+    pub eye_in_water: bool,
     /// En vol (Vanilla `Abilities.flying`) : créatif (double-tap saut) et
     /// spectateur (permanent). Voir `tick_flying` / `tick_spectator`.
     pub flying: bool,
@@ -680,6 +683,7 @@ impl PlayerPhysics {
             swim_amount: 0.0,
             prev_swim_amount: 0.0,
             in_water: false,
+            eye_in_water: false,
             flying: false,
             camera: Camera::new(CameraSettings::default()),
             fall_distance: 0.0,
@@ -1393,6 +1397,7 @@ impl PlayerPhysics {
         // normaux ne sont pas des fluides.
         let (in_water, eye_water) = self.water_state(world);
         self.in_water = in_water;
+        self.eye_in_water = eye_water;
 
         // `Entity.updateInWaterStateAndDoFluidPushing` : poussée des courants
         // d'eau (0.014) et de lave (0.0023333, 0.007 en ultra-chaud), avant

@@ -21,11 +21,6 @@
 //   `Player.hurtHelmet` (`HELMET_SLOT_ONLY`, dégâts `DAMAGES_HELMET`,
 //   `LivingEntity.hurt` l.1093-1096) par [`Inventory::hurt_helmet`] ; les
 //   variantes sans type (`hurt_armor`) gardent le comportement « aucun tag » ;
-// - la canne à pêche (`world::fishing::FishingState::catch_with_rod`, hors de
-//   ce module) appelle encore [`ItemStack::hurt`] sans tag : sa durabilité
-//   ignore donc Solidité/`Unbreakable` (`FishingRodItem.use` →
-//   `ItemStack.hurtAndBreak`, `ItemStack.java` l.331). Le branchement fidèle est
-//   [`ItemStack::hurt_with`] ;
 // - persistance : les piles des **block entities** conservent durabilité et
 //   métadonnées via `saves.rs::SavedStack` (`damage`, `meta`), réalignées sur
 //   `ItemStack.damage` à l'aller-retour sauvegarde/export Java.
@@ -160,9 +155,9 @@ impl ItemStack {
     /// [`ItemStack::hurt_with`] : la pile seule ne porte pas son tag
     /// (`ItemMeta`, table latérale [`Inventory::metas`]).
     ///
-    /// Écarts documentés : la canne à pêche
-    /// (`world::fishing::FishingState::catch_with_rod`, hors de ce module)
-    /// appelle encore cette variante sans tag — voir l'en-tête du module.
+    /// Variante sans métadonnée (Solidité/`Unbreakable` non vus) : le chemin
+    /// fidèle de la pêche est `FishingState::catch_with_rod_meta` →
+    /// [`ItemStack::hurt_with`].
     pub fn hurt(self, amount: u16) -> bool {
         self.is_damageable() && self.damage as u32 + amount as u32 >= self.max_damage() as u32
     }

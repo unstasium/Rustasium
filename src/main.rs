@@ -442,6 +442,10 @@ struct App {
     // distance parcourue (`calculateEntityAnimation`), lue au rendu avec le
     // `partialTick` (`LivingEntityRenderer`).
     player_walk: render::models::WalkAnimation,
+    /// `LocalPlayer.waterVisionTime` (0..=600) : avance dans `aiStep` les yeux
+    /// dans l'eau (+1/tick, +10 en spectateur, −10 hors de l'eau) et alimente
+    /// `getWaterVision` (Conduit Power + brouillard sous l'eau).
+    player_water_vision_time: i32,
     // Chunks déjà envoyés au mesher (évite les requêtes redondantes)
     mesh_requests: std::collections::HashSet<crate::world::world::SectionKey>,
     // Écran de debug F3

@@ -44,8 +44,9 @@
 //   (`gameplay/fishing/{fish,treasure,junk}`) via `minecraft_data::loot`,
 //   avec `set_damage` (canne/arc), `set_count` (encre ×10),
 //   `enchant_with_levels` (arc/canne/livre) et `set_potion` (fiole d'eau) ;
-// - durabilité : 1 point par prise (64 max pour une canne) ; la canne casse
-//   quand la durabilité est atteinte.
+// - durabilité : 1 point par prise (64 max pour une canne) via
+//   `ItemStack.hurt_with` (Solidité, `Unbreakable`) ; la canne casse quand la
+//   durabilité est atteinte.
 //
 // Les catalogues publics ([`FISH_CATALOG`], etc.) servent de repli si les
 // données JSON ne sont pas chargées et documentent les contenus attendus.
@@ -596,19 +597,38 @@ impl FishingState {
     }
 
     /// Comme [`Self::catch`], mais applique la durabilité à la pile de canne
-    /// réelle (`ItemStack.damage`) et vide la pile si elle casse.
+    /// réelle (`ItemStack.damage`) et vide la pile si elle casse. Variante
+    /// sans métadonnée : ignore Solidité/`Unbreakable` (cf.
+    /// [`Self::catch_with_rod_meta`] pour le chemin fidèle `hurtAndBreak`).
     pub fn catch_with_rod(&mut self, rod: &mut ItemStack) -> Option<FishingCatch> {
+        let mut rng = 0u32;
+        self.catch_with_rod_meta(rod, None, &mut rng)
+    }
+
+    /// `FishingHook.retrieve` → `ItemStack.hurtAndBreak(1, player, …)` :
+    /// applique [`ROD_DAMAGE_PER_CATCH`] via [`ItemStack::hurt_with`] avec la
+    /// métadonnée de la canne (`Unbreakable` annule, Solidité tire
+    /// `1/(niveau+1)` par point) et le PRNG `rng` ; la pile est vidée
+    /// (`shrink(1)`) et passe à la durabilité maximale si elle casse.
+    pub fn catch_with_rod_meta(
+        &mut self,
+        rod: &mut ItemStack,
+        meta: Option<&ItemMeta>,
+        rng: &mut u32,
+    ) -> Option<FishingCatch> {
         let mut caught = self.take_catch()?;
         if rod.is_empty() {
             self.rod_broken = true;
         } else {
-            let broke = rod.hurt(ROD_DAMAGE_PER_CATCH);
+            let before = rod.damage;
+            let broke = rod.hurt_with(ROD_DAMAGE_PER_CATCH, meta, rng);
             if broke {
                 rod.count = 0;
                 rod.damage = rod.max_damage();
                 self.rod_broken = true;
-            } else {
-                rod.damage = rod.damage.saturating_add(ROD_DAMAGE_PER_CATCH);
+            } else if rod.damage == before {
+                // Solidité/`Unbreakable` : aucun point appliqué, pile intacte.
+                rod.damage = before;
             }
             self.rod_damage = rod.damage;
         }
@@ -1110,6 +1130,58 @@ mod tests {
         let caught = f.catch_with_rod(&mut rod).expect("prise");
         assert!(!caught.rod_broken);
         assert_eq!(rod.damage, 1);
+    }
+
+    #[test]
+    fn catch_with_rod_unbreakable_et_solidite() {
+        data();
+        let rod_id = crate::minecraft_data::item_id_u16("fishing_rod").expect("fishing_rod");
+        // `Unbreakable` : aucune usure, la canne reste entière.
+        let mut rod = ItemStack::new_item(rod_id, 1);
+        let mut f = FishingState::new(0, 0, 3);
+        f.start_cast(Vector3::new(0.0, 63.5, 0.0));
+        f.wait_ticks = 0;
+        f.bite_ticks = 0;
+        let unbreakable = ItemMeta {
+            unbreakable: true,
+            ..Default::default()
+        };
+        let mut rng = 12345u32;
+        let caught = f
+            .catch_with_rod_meta(&mut rod, Some(&unbreakable), &mut rng)
+            .expect("prise");
+        assert!(!caught.rod_broken);
+        assert_eq!(rod.damage, 0, "Unbreakable annule hurtAndBreak");
+        assert_eq!(f.rod_damage, 0);
+
+        // Solidité III : sur 100 prises, environ 1/4 usent la canne (jamais
+        // 100 % ni 0 % de façon déterministe pour ce PRNG).
+        let mut rod2 = ItemStack::new_item(rod_id, 1);
+        let mut meta = ItemMeta::default();
+        meta.enchantments.push(crate::minecraft_data::EnchantmentInstance {
+            id: "minecraft:unbreaking".to_string(),
+            level: 3,
+        });
+        let mut damaged = 0u32;
+        let mut rng2 = 42u32;
+        for _ in 0..100 {
+            let mut f2 = FishingState::new(0, 0, 3);
+            f2.start_cast(Vector3::new(0.0, 63.5, 0.0));
+            f2.wait_ticks = 0;
+            f2.bite_ticks = 0;
+            let before = rod2.damage;
+            let caught = f2
+                .catch_with_rod_meta(&mut rod2, Some(&meta), &mut rng2)
+                .expect("prise");
+            assert!(!caught.rod_broken);
+            if rod2.damage > before {
+                damaged += 1;
+            }
+        }
+        assert!(
+            (10..=45).contains(&damaged),
+            "Solidité III : {damaged}/100 usures (≈ 25 %)"
+        );
     }
 
     #[test]

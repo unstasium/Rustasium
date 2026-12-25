@@ -38,8 +38,15 @@
 //     carte du bloc reste la référence ;
 //   - le relief du dessous (grottes, surplombs) n'est pas représenté : la LOD
 //     est une coque de surface vue de loin ;
-//   - l'éclairage n'est pas échantillonné (ombrage directionnel fixe), et il
-//     n'y a pas encore de génération de chunks au-delà de la zone streamée.
+//   - l'éclairage n'est pas échantillonné (ombrage directionnel fixe) ;
+//   - au-delà des chunks chargés, `build_worldgen_column_lod` échantillonne le
+//     worldgen (hauteur de surface + biome, sans générer le chunk) pour les
+//     colonnes lointaines : la palette de surface y est approchée par biome
+//     (herbe/sable/neige/pierre, eau si le biome est aquatique et le sommet
+//     sous le niveau de la mer), le Nether n'est pas généré en LOD (toit plat
+//     de bedrock) et les structures/features ne sont pas représentées ;
+//   - la coordonnée `y` d'un mesh LOD est l'index local du chunk (0..384,
+//     convention du mesher pleine résolution), sans décalage `min_y`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -48,7 +55,8 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::world::block::{block_of_state, default_state};
 use crate::world::chunk::{
-    Chunk, BLOCK_LAVA, BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
+    Chunk, BLOCK_GRASS_BLOCK, BLOCK_LAVA, BLOCK_SAND, BLOCK_SNOW_BLOCK, BLOCK_STONE, BLOCK_WATER,
+    CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
 };
 use crate::world::map::{calculate_rgb_color, map_color_of_state, Brightness};
 use crate::world::world::{ChunkKey, World};
@@ -272,7 +280,7 @@ fn state_rgb(state: u16) -> [u8; 3] {
 }
 
 /// Échantillonne une cellule de `stride × stride` au centre de son empreinte.
-fn sample_cell(chunk: &Chunk, min_y: i32, lx: usize, lz: usize) -> Option<LodCell> {
+fn sample_cell(chunk: &Chunk, lx: usize, lz: usize) -> Option<LodCell> {
     let mut ground: Option<(usize, u16)> = None;
     let mut fluid: Option<(usize, u16)> = None;
     for yi in (0..CHUNK_SIZE_Y).rev() {
@@ -297,7 +305,7 @@ fn sample_cell(chunk: &Chunk, min_y: i32, lx: usize, lz: usize) -> Option<LodCel
     let (ground_y, ground_state) = ground?;
     if let Some((fluid_y, fluid_state)) = fluid {
         if fluid_y > ground_y {
-            let y = (min_y + fluid_y as i32) as f32 + 0.875;
+            let y = fluid_y as f32 + 0.875;
             return Some(LodCell {
                 top_y: y,
                 rgb: state_rgb(fluid_state),
@@ -305,7 +313,7 @@ fn sample_cell(chunk: &Chunk, min_y: i32, lx: usize, lz: usize) -> Option<LodCel
         }
     }
     Some(LodCell {
-        top_y: (min_y + ground_y as i32 + 1) as f32,
+        top_y: (ground_y as i32 + 1) as f32,
         rgb: state_rgb(ground_state),
     })
 }
@@ -318,32 +326,15 @@ fn cell_key(cell: &LodCell) -> u64 {
         | cell.rgb[2] as u64
 }
 
-/// Construit le mesh LOD d'une colonne 16×16.
-///
-/// `min_y` est la coordonnée monde de l'index local `y = 0` du chunk
-/// (`Dimension::min_y` : −64 à l'Overworld, 0 au Nether/End). `stride` est
-/// normalisé (voir [`normalize_stride`]) ; `revision` est recopié dans le mesh
-/// pour la validation du cache.
-pub fn build_column_lod(
-    chunk: &Chunk,
-    min_y: i32,
+/// Construit le mesh LOD d'une colonne 16×16 à partir de sa grille grossière
+/// (`n × n` cellules, index `gx + gz * n`).
+fn build_mesh_from_grid(
+    grid: &[Option<LodCell>],
+    n: usize,
+    s: usize,
     stride: u8,
     revision: u64,
 ) -> LodMesh {
-    let stride = normalize_stride(stride);
-    let s = stride as usize;
-    let n = CHUNK_SIZE_X / s; // = 16 / stride (1, 2, 4, 8 ou 16)
-
-    // 1) Grille grossière : top surface par cellule.
-    let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
-    let center_off = if s == 1 { 0 } else { s / 2 };
-    for gz in 0..n {
-        for gx in 0..n {
-            let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
-            let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
-            grid[gx + gz * n] = sample_cell(chunk, min_y, lx, lz);
-        }
-    }
     let at = |gx: usize, gz: usize| -> Option<LodCell> { grid[gx + gz * n] };
 
     let mut builder = MeshBuilder::new(n * n * 16);
@@ -538,6 +529,141 @@ pub fn build_column_lod(
     builder.finish(stride, revision)
 }
 
+/// Construit le mesh LOD d'une colonne 16×16 chargée.
+///
+/// Les coordonnées `y` des sommets sont directement les indices locaux du
+/// chunk (`0..384`), comme le mesher pleine résolution : `top_y` vaut
+/// `index_du_bloc + 1` pour un sol ou `index_du_fluide + 0,875` pour une
+/// surface d'eau/lave. `stride` est normalisé (voir [`normalize_stride`]) ;
+/// `revision` est recopié dans le mesh pour la validation du cache.
+pub fn build_column_lod(chunk: &Chunk, stride: u8, revision: u64) -> LodMesh {
+    let stride = normalize_stride(stride);
+    let s = stride as usize;
+    let n = CHUNK_SIZE_X / s; // = 16 / stride (1, 2, 4, 8 ou 16)
+
+    // 1) Grille grossière : top surface par cellule.
+    let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
+    let center_off = if s == 1 { 0 } else { s / 2 };
+    for gz in 0..n {
+        for gx in 0..n {
+            let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
+            let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
+            grid[gx + gz * n] = sample_cell(chunk, lx, lz);
+        }
+    }
+    build_mesh_from_grid(&grid, n, s, stride, revision)
+}
+
+/// Cellule LOD lointaine à partir de la hauteur de worldgen et du biome.
+///
+/// `top_local` est l'index local du bloc de surface (premier non-air depuis le
+/// haut, `base_height - 1 - min_y`) ; `sea_local` = `to_local_y(sea_level)`.
+/// Un biome aquatique (`ocean`/`river` dans la clé) dont le sommet est sous le
+/// niveau de la mer devient une surface d'eau. La palette de sol suit le biome
+/// (sable pour désert/plage, neige pour les biomes enneigés, pierre pour les
+/// pics, mycelium pour champignon, herbe sinon, end_stone dans l'End), comme
+/// approximation documentée de la règle de surface Vanilla.
+fn distant_surface_cell(
+    dimension: crate::world::gen::dimension::Dimension,
+    biome_key: &str,
+    top_local: i32,
+    sea_local: i32,
+) -> LodCell {
+    use crate::world::gen::dimension::Dimension;
+    let short = biome_key.strip_prefix("minecraft:").unwrap_or(biome_key);
+    let lower = short.to_ascii_lowercase();
+    if dimension == Dimension::Overworld
+        && top_local < sea_local
+        && (lower.contains("ocean") || lower.contains("river"))
+    {
+        return LodCell {
+            top_y: top_local as f32 + 0.875,
+            rgb: state_rgb(default_state(BLOCK_WATER)),
+        };
+    }
+    let state_id = match dimension {
+        Dimension::End => crate::minecraft_data::id_by_name("end_stone").unwrap_or(BLOCK_STONE),
+        Dimension::Nether => crate::minecraft_data::id_by_name("netherrack").unwrap_or(BLOCK_STONE),
+        Dimension::Overworld => {
+            if lower.contains("desert")
+                || lower.contains("beach")
+                || lower.contains("badlands")
+                || lower.contains("dunes")
+            {
+                if lower.contains("badlands") {
+                    crate::minecraft_data::id_by_name("terracotta").unwrap_or(BLOCK_STONE)
+                } else {
+                    BLOCK_SAND
+                }
+            } else if lower.contains("snowy")
+                || lower.contains("frozen")
+                || lower.contains("ice")
+                || lower.contains("snow")
+                || lower.contains("grove")
+                || lower.contains("jagged_peaks")
+            {
+                BLOCK_SNOW_BLOCK
+            } else if lower.contains("peaks") || lower.contains("stony") {
+                BLOCK_STONE
+            } else if lower.contains("mushroom") {
+                crate::minecraft_data::id_by_name("mycelium").unwrap_or(BLOCK_GRASS_BLOCK)
+            } else {
+                BLOCK_GRASS_BLOCK
+            }
+        }
+    };
+    LodCell {
+        top_y: top_local as f32 + 1.0,
+        rgb: state_rgb(default_state(state_id)),
+    }
+}
+
+/// Construit le mesh LOD d'une colonne **non chargée** directement depuis le
+/// worldgen (hauteurs de surface + biome), sans générer le chunk complet.
+///
+/// Renvoie `None` si le générateur n'est pas disponible ou pour le Nether
+/// (toit de bedrock plat). Le maillage produit est identique à celui d'une
+/// colonne chargée pour une même grille de surface, au bruit près des
+/// structures/features non simulées.
+pub fn build_worldgen_column_lod(
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+    key: ChunkKey,
+    stride: u8,
+    revision: u64,
+) -> Option<LodMesh> {
+    use crate::world::gen::dimension::Dimension;
+    if dimension == Dimension::Nether {
+        return None;
+    }
+    let stride = normalize_stride(stride);
+    let s = stride as usize;
+    let n = CHUNK_SIZE_X / s;
+    let center_off = if s == 1 { 0 } else { s / 2 };
+    let grid = crate::world::gen::with_world_gen_dim(seed, dimension, |g| {
+        let sea_local = g.dimension.to_local_y(g.gen_settings.sea_level);
+        let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
+        for gz in 0..n {
+            for gx in 0..n {
+                let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
+                let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
+                let wx = key.0 * CHUNK_SIZE_X as i32 + lx as i32;
+                let wz = key.1 * CHUNK_SIZE_Z as i32 + lz as i32;
+                let base_y = g.base_height(wx, wz);
+                let top_local = base_y - 1 - g.settings.min_y;
+                let vanilla_y = base_y - 1;
+                let biome = g.biome_at(wx, vanilla_y, wz);
+                let biome_key = crate::world::gen::biome::biome_key(biome);
+                grid[gx + gz * n] = Some(distant_surface_cell(
+                    dimension, biome_key, top_local, sea_local,
+                ));
+            }
+        }
+        grid
+    })?;
+    Some(build_mesh_from_grid(&grid, n, s, stride, revision))
+}
+
 /// Entrée du cache LOD : mesh partagé + révision + horodatage LRU.
 struct LodStoreEntry {
     mesh: Arc<LodMesh>,
@@ -718,8 +844,7 @@ impl World {
     ) -> Option<LodMesh> {
         let arc = self.chunks.get(&key)?;
         let chunk = arc.lock().unwrap();
-        let min_y = self.dimension.min_y();
-        Some(build_column_lod(&chunk, min_y, stride, revision))
+        Some(build_column_lod(&chunk, stride, revision))
     }
 }
 
@@ -739,17 +864,16 @@ mod tests {
         crate::world::mesher::greedy::init_test_registry();
     }
 
-    /// Écrit un bloc en coordonnée monde (l'index local vaut `y - min_y`).
-    fn put(chunk: &mut Chunk, min_y: i32, x: usize, y: i32, z: usize, id: u16) {
-        let ly = (y - min_y) as usize;
-        chunk.set_block(x, ly, z, id);
+    /// Écrit un bloc à l'index local `y` (convention du mesher/rendu).
+    fn put(chunk: &mut Chunk, x: usize, y: i32, z: usize, id: u16) {
+        chunk.set_block(x, y as usize, z, id);
     }
 
-    fn flat_chunk(min_y: i32, y: i32, id: u16) -> Chunk {
+    fn flat_chunk(y: i32, id: u16) -> Chunk {
         let mut chunk = Chunk::new(0, 0);
         for x in 0..16 {
             for z in 0..16 {
-                put(&mut chunk, min_y, x, y, z, id);
+                put(&mut chunk, x, y, z, id);
             }
         }
         chunk
@@ -822,9 +946,8 @@ mod tests {
     #[test]
     fn maillage_plat_grosseur_et_bornes() {
         data();
-        let min_y = -64;
-        let chunk = flat_chunk(min_y, 64, BLOCK_GRASS_BLOCK);
-        let mesh = build_column_lod(&chunk, min_y, 4, 7);
+        let chunk = flat_chunk(64, BLOCK_GRASS_BLOCK);
+        let mesh = build_column_lod(&chunk, 4, 7);
         assert_eq!(mesh.stride, 4);
         assert_eq!(mesh.revision, 7);
         assert_eq!(top_quads(&mesh), 1, "un sol plat fusionne en un seul quad");
@@ -850,7 +973,6 @@ mod tests {
     #[test]
     fn resolution_grossiere_reduit_le_nombre_de_quads() {
         data();
-        let min_y = -64;
         for (stride, expected_top) in [(1u8, 256usize), (2, 64), (4, 16), (8, 4), (16, 1)] {
             let s = stride as usize;
             let mut chunk = Chunk::new(0, 0);
@@ -858,10 +980,10 @@ mod tests {
                 for z in 0..16 {
                     let checker = ((x / s) + (z / s)) % 2;
                     let y = 60 + 4 * checker as i32;
-                    put(&mut chunk, min_y, x, y, z, BLOCK_STONE);
+                    put(&mut chunk, x, y, z, BLOCK_STONE);
                 }
             }
-            let mesh = build_column_lod(&chunk, min_y, stride, 1);
+            let mesh = build_column_lod(&chunk, stride, 1);
             assert_eq!(mesh.stride, stride);
             assert_eq!(
                 top_quads(&mesh),
@@ -875,15 +997,14 @@ mod tests {
     #[test]
     fn falaise_et_flancs_fusionnes() {
         data();
-        let min_y = -64;
         let mut chunk = Chunk::new(0, 0);
         for x in 0..16 {
             for z in 0..16 {
                 let y = if x < 8 { 60 } else { 64 };
-                put(&mut chunk, min_y, x, y, z, BLOCK_STONE);
+                put(&mut chunk, x, y, z, BLOCK_STONE);
             }
         }
-        let mesh = build_column_lod(&chunk, min_y, 4, 1);
+        let mesh = build_column_lod(&chunk, 4, 1);
         // La falaise est au plan x = 8, de y = 61 (dessus voisin) à 65 (dessus
         // de la cellule haute) ; les deux cellules le long de z fusionnent.
         let mut cliff = 0;
@@ -905,17 +1026,16 @@ mod tests {
     #[test]
     fn eau_au_dessus_du_sol_et_couleur_de_carte() {
         data();
-        let min_y = -64;
         let mut chunk = Chunk::new(0, 0);
         for x in 0..16 {
             for z in 0..16 {
-                put(&mut chunk, min_y, x, 63, z, BLOCK_GRASS_BLOCK);
+                put(&mut chunk, x, 63, z, BLOCK_GRASS_BLOCK);
                 for y in 64..=66 {
-                    put(&mut chunk, min_y, x, y, z, BLOCK_WATER);
+                    put(&mut chunk, x, y, z, BLOCK_WATER);
                 }
             }
         }
-        let mesh = build_column_lod(&chunk, min_y, 4, 1);
+        let mesh = build_column_lod(&chunk, 4, 1);
         assert_eq!(top_quads(&mesh), 1);
         let expected_y = 66.0 + 0.875;
         let water = state_rgb(default_state(BLOCK_WATER));
@@ -1010,10 +1130,9 @@ mod tests {
         let arc = world.get_or_create_chunk(0, 0);
         {
             let mut chunk = arc.lock().unwrap();
-            let min_y = world.dimension.min_y();
             for x in 0..16 {
                 for z in 0..16 {
-                    put(&mut chunk, min_y, x, 64, z, BLOCK_GRASS_BLOCK);
+                    put(&mut chunk, x, 128, z, BLOCK_GRASS_BLOCK);
                 }
             }
         }
@@ -1023,6 +1142,66 @@ mod tests {
         assert_eq!(mesh.stride, 4);
         assert_eq!(mesh.revision, 9);
         assert!(mesh.quad_count() > 0);
+        // Alignement vertical : le dessus LOD coïncide avec le bloc local 128
+        // (y = 129) comme le mesh pleine résolution, sans décalage min_y.
+        assert!(mesh.max_y >= 129.0 - 1e-4, "max_y = {}", mesh.max_y);
+        let top_quads_y = mesh
+            .vertices
+            .iter()
+            .filter(|v| (v.position[1] - 129.0).abs() < 1e-4)
+            .count();
+        assert!(top_quads_y > 0, "dessus du bloc local 128 à y = 129");
+    }
+
+    #[test]
+    fn lod_alignee_sur_le_mesher_pleine_resolution() {
+        data();
+        let mut world = World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        {
+            let mut chunk = arc.lock().unwrap();
+            let local_y = world.dimension.to_local_y(64);
+            for x in 0..16 {
+                for z in 0..16 {
+                    put(&mut chunk, x, local_y, z, BLOCK_STONE);
+                }
+            }
+        }
+        let full = world.build_lod_column((0, 0), 1, 1).expect("stride 1");
+        let coarse = world.build_lod_column((0, 0), 8, 1).expect("stride 8");
+        let expected_top = world.dimension.to_local_y(64) as f32 + 1.0;
+        assert!((full.max_y - expected_top).abs() < 1e-4);
+        assert!((coarse.max_y - expected_top).abs() < 1e-4);
+    }
+
+    #[test]
+    fn worldgen_lod_lointain_et_palette_biome() {
+        data();
+        use crate::world::gen::dimension::Dimension;
+        // Cellule aquatique sous le niveau de la mer → eau à +0,875.
+        let sea = Dimension::Overworld.to_local_y(63);
+        let water = distant_surface_cell(Dimension::Overworld, "minecraft:deep_ocean", sea - 12, sea);
+        assert!((water.top_y - (sea as f32 - 12.0 + 0.875)).abs() < 1e-4);
+        assert_eq!(water.rgb, state_rgb(default_state(BLOCK_WATER)));
+        // Biome sec au-dessus de la mer → herbe.
+        let grass = distant_surface_cell(Dimension::Overworld, "minecraft:plains", sea + 4, sea);
+        assert_eq!(grass.rgb, state_rgb(default_state(BLOCK_GRASS_BLOCK)));
+        let desert = distant_surface_cell(Dimension::Overworld, "minecraft:desert", sea + 4, sea);
+        assert_eq!(desert.rgb, state_rgb(default_state(BLOCK_SAND)));
+        let snow = distant_surface_cell(Dimension::Overworld, "minecraft:snowy_plains", sea + 4, sea);
+        assert_eq!(snow.rgb, state_rgb(default_state(BLOCK_SNOW_BLOCK)));
+
+        // Colonne lointaine réelle générée sans chunk : déterministe et bornée.
+        let mesh = build_worldgen_column_lod(42, Dimension::Overworld, (3, -2), 8, 1)
+            .expect("worldgen disponible");
+        assert_eq!(mesh.stride, 8);
+        assert_eq!(mesh.revision, 1);
+        assert!(!mesh.is_empty());
+        assert!(mesh.min_y >= 0.0 && mesh.max_y <= 384.0, "y dans le monde");
+        let again = build_worldgen_column_lod(42, Dimension::Overworld, (3, -2), 8, 1).unwrap();
+        assert_eq!(mesh, again, "déterministe");
+        // Le Nether n'est pas maillé en LOD lointain (toit plat documenté).
+        assert!(build_worldgen_column_lod(42, Dimension::Nether, (0, 0), 8, 1).is_none());
     }
 
     /// **Bench (ignoré)** : coût et taille d'un mesh LOD vs colonne complète.
@@ -1031,7 +1210,6 @@ mod tests {
     #[ignore]
     fn lod_benchmark() {
         data();
-        let min_y = -64;
         let mut world = World::with_seed(42);
         let arc = world.get_or_create_chunk(0, 0);
         let chunk = arc.lock().unwrap();
@@ -1048,7 +1226,7 @@ mod tests {
         );
         for stride in [2u8, 4, 8, 16] {
             let t = std::time::Instant::now();
-            let mesh = build_column_lod(&chunk, min_y, stride, 1);
+            let mesh = build_column_lod(&chunk, stride, 1);
             let ms = t.elapsed().as_secs_f64() * 1000.0;
             println!(
                 "LOD stride {stride:2} : {:4} quads, {:5} octets en {:.3} ms",

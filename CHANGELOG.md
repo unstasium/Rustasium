@@ -2,6 +2,67 @@
 
 ## [Unreleased]
 
+### Moteur : LOD lointain généré depuis le worldgen + alignement vertical corrigé
+- **Alignement vertical LOD** (`world/lod.rs`) : le maillage LOD utilise
+  désormais directement l'index local du chunk (`y = 0..384`, comme le mesher
+  pleine résolution) au lieu d'ajouter `Dimension::min_y()` (décalage de −64
+  blocs en Overworld). `build_column_lod` n'a plus de paramètre `min_y` ;
+  tests mis à jour et nouveau test `lod_alignee_sur_le_mesher_pleine_resolution`
+  comparant stride 1, stride 8 et le dessus du bloc local.
+- **Colonnes lointaines sans chunk** (`world/lod.rs`) : nouveau
+  `build_worldgen_column_lod(seed, dimension, key, stride, revision)` qui
+  échantillonne le worldgen (`base_height` + `biome_at`, sans générer de chunk)
+  sur la grille du stride, avec palette de surface par biome (herbe, sable,
+  neige, pierre, terracotta, mycelium, end_stone) et eau si le biome est
+  aquatique et le sommet sous le niveau de la mer (`sea_local`). Le Nether est
+  exclu (toit de bedrock plat documenté).
+- **Branchage GPU** (`render/lod_render.rs`) : `LodColumn.distant` distingue
+  les colonnes worldgen des colonnes chargées ; `LodLayer::sync` complète les
+  anneaux `near_radius+1..=max_radius` par `ring_columns` au budget
+  `LOD_BUILDS_PER_FRAME`, avec `LOD_DISTANT_SCAN_BUDGET = 4096`, priorité aux
+  anneaux proches, révision synthétique `distant_revision`, remplacement par
+  le mesh exact dès qu'un chunk réel arrive, conservation au déchargement et
+  réinitialisation après un saut > 2 chunks ; diagnostics `distant_built`.
+- **Tests** : `worldgen_lod_lointain_et_palette_biome`,
+  `lod_alignee_sur_le_mesher_pleine_resolution`,
+  `revisions_lointaines_distinctes_et_budget_scan_borne` ; suites
+  `world::lod::tests` (9 + 1 ignoré), `render::lod_render::tests` (5),
+  `render::` (758) vertes.
+
+### Rendu : lightmap Vanilla (Conduit Power, Darkness, barres de boss) et brouillard
+- **Ordre Vanilla rétabli** (`render/lightmap.rs`) : le clamp est appliqué
+  après la soustraction Darkness (et non avant) ; `forceBrightLightmap` (End)
+  ignore Darkness et le voile `darkenWorldAmount`, comme
+  `LightTexture.updateLightTexture`.
+- **Conduit Power / vision sous l'eau** : `water_vision_scale` et
+  `step_water_vision_time` reproduisent `LocalPlayer.getWaterVision` et
+  `waterVisionTime` (0..600, +1/tick les yeux dans l'eau, +10 en spectateur,
+  −10 hors de l'eau), `effective_light_vision` applique la priorité
+  Night Vision > Conduit Power > aucun ; `PlayerPhysics.eye_in_water` est
+  exposé, `App::player_water_vision_time` est avancé à chaque tick.
+- **Barres de boss** (`render/mod.rs`, `app/frame.rs`) :
+  `darkenWorldAmount`/`darkenWorldAmountO` (+0,05 / −0,0125 par tick,
+  interpolation `partialTick`) alimentent `LightmapParams.darken_world` et le
+  brouillard `effective_fog_color` (mélange `(0,7 ; 0,6 ; 0,6)`), avec
+  `boss_overlay_darkens_screen()` aligné sur les barres HUD (dragon, wither,
+  raid, `/bossbar`). Le brouillard est aussi éclairci par `water_vision` sous
+  l'eau et par la vision nocturne hors Darkness (`FogRenderer.setupColor`).
+- **Tests** : `conduit_power_water_vision_et_priorite`,
+  `darken_world_assombrit_et_ignore_end`, `darkness_assombrit_la_lightmap`
+  ajusté à l'ordre Vanilla ; suite `render::lightmap::tests` (13/13) verte.
+
+### Pêche : durabilité de la canne fidèle (Solidité / Unbreakable)
+- **Ferraille** (`world/fishing.rs`, `app/gameplay.rs`) :
+  `FishingState::catch_with_rod_meta` applique `ItemStack.hurt_with` avec la
+  métadonnée de la canne et le PRNG de l'app (Solidité `1/(niveau+1)` par
+  point, `Unbreakable` annule, casse → pile vidée à durabilité maximale) ;
+  `catch_with_rod` reste un raccourci sans métadonnée. `use_fishing_rod`
+  l'utilise avec `rod_meta` et `self.rng` ; commentaires d'écart de
+  `inventory.rs` et `fishing.rs` mis à jour.
+- **Tests** : `catch_with_rod_unbreakable_et_solidite` (Unbreakable + Solidité
+  III ≈ 25 % sur 100 prises) ; suites `world::fishing::tests` (15/15),
+  `fishing` (18) et `peche` (8) vertes.
+
 ### Moteur : couche GPU LOD branchée dans le pipeline wgpu
 - **Rendu LOD** (`render/lod_render.rs`, `render/lod.wgsl`, `render/mod.rs`,
   `render/passes.rs`, `app/frame.rs`) : `LodLayer` gère les colonnes LOD

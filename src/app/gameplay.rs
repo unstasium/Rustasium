@@ -6806,6 +6806,13 @@ impl App {
                 .set_air(crate::entity::breath::MAX_AIR_SUPPLY);
         }
         let can_decrease = !invulnerable && !water_breathing;
+        // `LocalPlayer.aiStep` : `waterVisionTime` (+1/tick les yeux dans l'eau,
+        // +10 en spectateur, −10/tick hors de l'eau, borné 0..=600).
+        self.player_water_vision_time = crate::render::lightmap::step_water_vision_time(
+            self.player_water_vision_time,
+            eye_water,
+            self.game_mode == crate::gamerules::GameMode::Spectator,
+        );
         // Respiration (`LivingEntity.decreaseAirSupply`) : l'air ne baisse que
         // si `nextInt(niveau + 1) == 0` (75 % de garde au niveau III).
         let respiration = self.respiration_level();
@@ -9460,7 +9467,13 @@ impl App {
                 let rod_before_snapshot =
                     Self::advancement_item_snapshot(rod, rod_meta.as_ref());
                 let old_damage = rod.damage;
-                let caught = self.worlds.fishing.catch_with_rod(&mut rod);
+                let mut rng = self.rng;
+                let caught = self.worlds.fishing.catch_with_rod_meta(
+                    &mut rod,
+                    rod_meta.as_ref(),
+                    &mut rng,
+                );
+                self.rng = rng;
                 self.inventory.slots[slot] = rod;
                 if let Some(caught) = caught {
                     // `FishingHook.retrieve` → `FISHING_ROD_HOOKED.trigger(...)`

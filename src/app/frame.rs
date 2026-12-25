@@ -1939,6 +1939,11 @@ impl App {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.tick_particles(1);
                 }
+                // `GameRenderer.tick` : `darkenWorldAmount` des barres de boss.
+                let darken = self.boss_overlay_darkens_screen();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.tick_darken_world(darken);
+                }
                 self.tick_accumulator -= physics::TICK_SECONDS;
                 steps += 1;
             }
@@ -1972,16 +1977,33 @@ impl App {
                 // `LightTexture` : échelle de vision nocturne de la frame.
                 let partial = (self.tick_accumulator / physics::TICK_SECONDS)
                     .clamp(0.0, 1.0);
-                let nv = self
+                let nv_duration = self
                     .worlds
                     .effects
                     .get("minecraft:night_vision")
-                    .map(|e| {
-                        let duration = if e.is_infinite() { 400 } else { e.duration };
-                        crate::render::lightmap::night_vision_scale(duration, partial)
-                    })
-                    .unwrap_or(0.0);
+                    .map(|e| if e.is_infinite() { 400 } else { e.duration });
+                let has_conduit = self
+                    .worlds
+                    .effects
+                    .get("minecraft:conduit_power")
+                    .is_some();
+                let eye_in_water = self
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.eye_in_water);
+                let water_vision = crate::render::lightmap::water_vision_scale(
+                    self.player_water_vision_time,
+                    eye_in_water,
+                );
+                let nv = crate::render::lightmap::effective_light_vision(
+                    nv_duration,
+                    has_conduit,
+                    self.player_water_vision_time,
+                    eye_in_water,
+                    partial,
+                );
                 renderer.set_night_vision(nv);
+                renderer.set_water_vision(water_vision);
                 // Darkness : `FogRenderer` (facteur interpolé) + `LightTexture`
                 // (`f3 = factor × darknessEffectScale`,
                 // `f4 = calculateDarknessScale(...) × scale`).
@@ -2499,6 +2521,7 @@ impl App {
             self.flush_open_block_entity();
         }
         if let Some(renderer) = &mut self.renderer {
+            renderer.set_partial_tick(partial);
             renderer.update_uniforms(&self.mvp_matrix, [camera_pos.x, camera_pos.y, camera_pos.z]);
             renderer.set_camera_view(camera_view_yaw, camera_view_pitch);
 
@@ -3650,6 +3673,28 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// `BossOverlay.shouldDarkenScreen` : au moins une barre de boss visible
+    /// (dragon, wither, raid ou `/bossbar` personnalisée) demande l'assombrissement.
+    fn boss_overlay_darkens_screen(&self) -> bool {
+        let player_pos = self.player.as_ref().map(|p| {
+            cgmath::Vector3::new(p.position.x, p.position.y, p.position.z)
+        });
+        let custom_bars = self
+            .world
+            .lock()
+            .map(|world| world.custom_bossbars.states_for_player(&self.player_name))
+            .unwrap_or_default();
+        collect_hud_boss_bars(
+            player_pos,
+            &self.worlds.bosses,
+            self.worlds.end_fight.as_ref(),
+            &self.worlds.raids,
+            &custom_bars,
+        )
+        .iter()
+        .any(|bar| bar.visible && bar.darken_screen)
     }
 
     /// Exécute une fois `MC_AUTOPLAY_CMDS` (commandes séparées par `;`) dès que
