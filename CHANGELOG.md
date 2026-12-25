@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+### Commandes : `/datapack` et sélection `DataPacks.Enabled` des packs du monde
+- **Commande `/datapack`** (`command/commands.rs`, `command/dispatcher.rs`,
+  `command/types.rs`) : `list [available|enabled]`, `enable <name>
+  [first|last|before <existing>|after <existing>]` et `disable <name>`
+  (DataPackCommand 1.20.1), avec les identifiants `file/<nom>` (dossiers et
+  `.zip` de `<monde>/datapacks/`), les messages Vanilla (`commands.datapack.*`,
+  liste entre crochets), les erreurs `unknown`/`already enabled`/`not enabled`
+  et les suggestions échappées `UNSELECTED_PACKS`/`SELECTED_PACKS`
+  (`"file/Pack"`). L'ordre de `worlds.data_packs` (bas → haute priorité)
+  pilote `before`/`after`/`first`/`last`.
+- **Rechargement filtré** (`world/data_pack.rs`, `minecraft_data/datapack.rs`,
+  `app/session.rs`, `command/commands.rs`) : nouveaux
+  `DataPackRegistry::load_from_world_dir_selected`,
+  `World::load_world_data_packs_selected` et
+  `apply_world_datapacks_selected` ; seuls les packs activés sont chargés
+  (fonctions, tags, prédicats, modificateurs d'item, recettes, butin, tags
+  d'items) dans l'ordre exact de la liste, les packs désactivés restant dans
+  `report.disabled_packs`. Le chargement d'un monde natif, `/reload` et
+  `/datapack` utilisent cette sélection ; les événements `/schedule` en
+  attente sont conservés. `worlds.data_packs` est relu au chargement du monde
+  (`level.json`) et réécrit par `save_world` / `/datapack` (jamais pour un
+  monde Java en lecture seule).
+- **Correctif** : `/reload` et `/datapack` résolvent le vrai dossier du monde
+  (`WorldSave.path` ou `./saves/<dir>`) au lieu de prendre `save.dir` brut.
+- **Tests** : `datapack_list_enable_disable_ordre_et_suggestions`,
+  `chargement_filtre_par_data_packs_actifs_et_ordre`,
+  `apply_world_datapacks_selected_filtre_et_ordonne` ; suites
+  `command::commands::tests`, `world::data_pack::tests`,
+  `minecraft_data::datapack::tests`.
+- **Écarts restants** : `FeatureFlags`/`Pack.getRequestedFeatures` non
+  modélisés (pas de refus `enable.failed.no_flags`) ; seuls les packs intégrés
+  `vanilla`/`bundle` sont connus ; un identifiant avec `/` s'écrit entre
+  guillemets comme dans Brigadier.
+
 ### Chute des mobs et effets de statut physiques (Slow Falling, Lévitation, Grâce du dauphin)
 - **Dégâts de chute des mobs** (`entity/mob.rs`) : nouveau `Mob::fall_distance`
   accumulé par `move_and_collide` (`Entity.checkFallDamage`), remis à zéro à

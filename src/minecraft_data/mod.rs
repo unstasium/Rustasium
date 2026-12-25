@@ -61,7 +61,8 @@ pub use advancements::{
     AdvancementRegistry, DisplayInfo, Frame, Rewards, TextComponent, ADVANCEMENTS_DIR,
 };
 pub use datapack::{
-    apply_world_datapacks, discover_datapacks, discover_datapacks_in_dir, is_safe_relative_path,
+    apply_world_datapacks, apply_world_datapacks_selected, discover_datapacks,
+    discover_datapacks_in_dir, is_safe_relative_path,
     is_valid_namespace, safe_join, Datapack, DatapackApplyIssue, DatapackApplyKind,
     DatapackApplyReport, DatapackCounts, DatapackOverride, DatapackPriority, DatapackScan,
     PackError, PackIssue, PackMeta, PackSource, PACK_FORMAT_1_20_1,

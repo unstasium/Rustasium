@@ -44,6 +44,12 @@ pub struct SuggestionCtx {
     /// Identifiants des barres de boss personnalisées (`SUGGEST_BOSS_BAR` des
     /// commandes `/bossbar` et `/execute store … bossbar`).
     pub bossbars: Vec<String>,
+    /// Identifiants des data packs sélectionnés (`DataPacks.Enabled` :
+    /// `vanilla`, `bundle`, `file/<nom>`) pour `/datapack disable|after|before`.
+    pub datapacks_enabled: Vec<String>,
+    /// Identifiants des data packs disponibles dans `<monde>/datapacks/`
+    /// (`file/<nom>`, non sélectionnés) pour `/datapack enable <nom>`.
+    pub datapacks_available: Vec<String>,
 }
 
 impl Default for SuggestionCtx {
@@ -54,6 +60,8 @@ impl Default for SuggestionCtx {
             player_tags: Vec::new(),
             objectives: Vec::new(),
             bossbars: Vec::new(),
+            datapacks_enabled: Vec::new(),
+            datapacks_available: Vec::new(),
         }
     }
 }
@@ -1899,6 +1907,8 @@ mod tests {
                     player_tags: Vec::new(),
                     objectives: Vec::new(),
                     bossbars: Vec::new(),
+                    datapacks_enabled: Vec::new(),
+                    datapacks_available: Vec::new(),
                 }
             ),
             vec!["8".to_string(), "8 100".to_string(), "8 100 8".to_string()]

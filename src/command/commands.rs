@@ -45,6 +45,8 @@
 //   /trigger <objective> [add|set <value>] (TriggerCommand + verrou
 //     `Score.locked` et `/scoreboard players enable`)
 //   /recipe give|take <targets> <recipe|*> (RecipeCommand ; livre du joueur)
+//   /datapack list [available|enabled] | enable <nom> [first|last|before|after
+//     <existant>] | disable <nom> (DataPackCommand)
 //   /defaultgamemode <gamemode> (DefaultGameModeCommands)
 //   /stopsound <targets> [* <sound> | <source> [<sound>]] (StopSoundCommand)
 //   /spreadplayers <center> <spreadDistance> <maxRange> [under <maxHeight>]
@@ -52,9 +54,9 @@
 //   /spectate [<target> [<player>]] (SpectateCommand ; caméra détachée sur
 //     l'entité ciblée, un seul joueur local)
 //
-// Commandes Vanilla 1.20.1 encore non portées : /attribute, /datapack,
-// /debug, /fillbiome, /return, et les commandes d'administration
-// serveur (/kick, /ban, /op…).
+// Commandes Vanilla 1.20.1 encore non portées : /attribute, /debug,
+// /fillbiome, /return, et les commandes d'administration serveur (/kick,
+// /ban, /op…).
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
 // Porté : `as`, `at`, `positioned <pos>`, `positioned as <targets>`,
@@ -288,9 +290,9 @@ use cgmath::{Point3, Vector3};
 
 use super::components::{self, TextSegment};
 use super::dispatcher::{
-    CommandDispatcher, CommandSyntaxException, Condition, ConditionKind, Context, DataTargetKind,
-    DataTargetRef, RedirectAction, Relation, ScoreOp, SourceEntity, SourceOp, StoreDataType,
-    StoreKind,
+    CommandDispatcher, CommandFn, CommandSyntaxException, Condition, ConditionKind, Context,
+    DataTargetKind, DataTargetRef, RedirectAction, Relation, ScoreOp, SourceEntity, SourceOp,
+    StoreDataType, StoreKind,
 };
 use super::types::{mob_effect, ArgumentType, GameMode, SuggestionCtx, Weather};
 use crate::chatscreen::ChatLine;
@@ -892,6 +894,41 @@ fn build() -> CommandDispatcher {
     {
         let n = d.literal(root, "reload");
         d.executes(n, exec_reload);
+    }
+
+    // /datapack list [available|enabled] | enable <name> [first|last|before
+    // <existing>|after <existing>] | disable <name> (DataPackCommand).
+    {
+        let n = d.literal(root, "datapack");
+        let list = d.literal(n, "list");
+        d.executes(list, exec_datapack_list);
+        let available = d.literal(list, "available");
+        d.executes(available, exec_datapack_list_available);
+        let enabled = d.literal(list, "enabled");
+        d.executes(enabled, exec_datapack_list_enabled);
+
+        let enable = d.literal(n, "enable");
+        let name = d.argument(enable, "name", ArgumentType::String);
+        d.executes(name, exec_datapack_enable);
+        for (lit, exec) in [
+            ("first", exec_datapack_enable_first as CommandFn),
+            ("last", exec_datapack_enable_last),
+        ] {
+            let m = d.literal(name, lit);
+            d.executes(m, exec);
+        }
+        for (lit, exec) in [
+            ("before", exec_datapack_enable_before as CommandFn),
+            ("after", exec_datapack_enable_after),
+        ] {
+            let m = d.literal(name, lit);
+            let existing = d.argument(m, "existing", ArgumentType::String);
+            d.executes(existing, exec);
+        }
+
+        let disable = d.literal(n, "disable");
+        let name = d.argument(disable, "name", ArgumentType::String);
+        d.executes(name, exec_datapack_disable);
     }
 
     // /locate structure <structure> | /locate biome <biome>
@@ -11172,12 +11209,359 @@ fn exec_playsound(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntax
 }
 
 
+// ────────────────────── /datapack (DataPackCommand) ─────────────────────────
+//
+// Port de `DataPackCommand` (1.20.1) pour les packs du monde
+// (`<monde>/datapacks/`, dossiers et `.zip`) :
+//   · `list [available|enabled]` : respectivement les deux listes puis le
+//     total (`listPacks`), messages `commands.datapack.list.*`, identifiants
+//     affichés entre crochets ;
+//   · `enable <name> [first|last|before <existing>|after <existing>]` :
+//     ajoute l'identifiant `file/<nom>` (ou interne `vanilla`/`bundle`) à
+//     `worlds.data_packs` (ordre bas → haute priorité), `enable` seul et
+//     `last` ajoutent en fin, `first` en tête, `before`/`after` autour du pack
+//     existant ; erreurs `unknown`, `enable.failed` (déjà activé) et
+//     `disable.failed` (existant non sélectionné pour before/after) ;
+//   · `disable <name>` : retire le pack sélectionné ; `disable.failed` s'il
+//     n'est pas activé ;
+//   · après chaque modification : `apply_world_datapacks_selected` (recettes,
+//     butin, tags d'items dans l'ordre exact), rechargement du
+//     `DataPackRegistry` (fonctions/tags/prédicats/modificateurs) en
+//     conservant les `/schedule` en attente, et écriture de `level.json` pour
+//     un monde natif (jamais de monde Java, lecture seule) ;
+//   · suggestions `UNSELECTED_PACKS`/`SELECTED_PACKS` échappées
+//     (`StringArgumentType.escapeIfRequired`, ex. `"file/Pack"`).
+// Écart documenté : `Pack.getRequestedFeatures()`/`FeatureFlags` et les packs
+// intégrés autres que `vanilla`/`bundle` ne sont pas modélisés ; un identifiant
+// contenant `/` doit être saisi entre guillemets comme dans Brigadier.
+
+/// Chemin réel du dossier du monde courant : `WorldSave.path` s'il est
+/// renseigné (monde hors `./saves` ou liste), sinon `./saves/<dir>` ; un
+/// chemin absolu existant est utilisé tel quel.
+fn world_dir_path(app: &App) -> Option<std::path::PathBuf> {
+    let dir = app.world_dir.as_deref()?;
+    if let Some(save) = app.world_saves.iter().find(|s| s.dir == dir) {
+        if !save.path.as_os_str().is_empty() {
+            return Some(save.path.clone());
+        }
+    }
+    let direct = std::path::PathBuf::from(dir);
+    if direct.is_absolute() || direct.join("datapacks").is_dir() || direct.join("level.json").is_file() {
+        return Some(direct);
+    }
+    Some(crate::saves::world_path(dir))
+}
+
+/// `DataPacks.Enabled` courant du monde (liste basse → haute priorité, comme
+/// `PackRepository.getSelectedPacks`). Vide = défaut Vanilla `["vanilla"]`.
+fn datapack_enabled_ids(app: &App) -> Vec<String> {
+    if app.worlds.data_packs.is_empty() {
+        vec!["vanilla".to_string()]
+    } else {
+        app.worlds.data_packs.clone()
+    }
+}
+
+/// Data packs disponibles dans `<monde>/datapacks/` non sélectionnés :
+/// identifiants `file/<nom>` comme `FolderRepositorySource` (dossiers et
+/// archives `.zip`). Les erreurs de scan sont ignorées ici (elles restent dans
+/// `DataPackRegistry::issues` lors du rechargement).
+fn datapack_available_ids(app: &App) -> Vec<String> {
+    let Some(world_dir) = world_dir_path(app) else {
+        return Vec::new();
+    };
+    let enabled = datapack_enabled_ids(app);
+    let scan = crate::minecraft_data::discover_datapacks_in_dir(world_dir.join("datapacks"));
+    scan.packs
+        .into_iter()
+        .filter(|pack| {
+            let id = format!("file/{}", pack.name);
+            !enabled.iter().any(|e| e == &id || e == &pack.name)
+        })
+        .map(|pack| format!("file/{}", pack.name))
+        .collect()
+}
+
+fn datapack_list_text(ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| format!("[{id}]"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn datapack_error(key: &str, fallback: &'static str, arg: &str) -> CommandSyntaxException {
+    simple(fmt_msg(key, fallback, &[arg.to_string()]))
+}
+
+/// Recharge les registres globaux (recettes/butin/tags) et le
+/// `DataPackRegistry` du monde avec la sélection `enabled` (ordre exact),
+/// en conservant les événements `/schedule` en attente.
+fn reload_datapacks_selected(app: &mut App, enabled: &[String]) -> bool {
+    let Some(path) = world_dir_path(app) else {
+        return false;
+    };
+    let _report = crate::minecraft_data::apply_world_datapacks_selected(&path, enabled);
+    let Ok(mut world) = app.world.lock() else {
+        return false;
+    };
+    let pending_schedules = world.data_packs.scheduled_functions.clone();
+    world.load_world_data_packs_selected(&path, enabled);
+    world
+        .data_packs
+        .restore_scheduled_functions(pending_schedules);
+    true
+}
+
+/// Persiste `DataPacks.Enabled` dans `level.json` pour un monde natif (jamais
+/// pour un monde Java, lecture seule). L'écriture est best-effort comme la
+/// sauvegarde du monde.
+fn persist_datapack_selection(app: &mut App, enabled: &[String]) {
+    let Some(dir) = app.world_dir.clone() else {
+        return;
+    };
+    if crate::saves::is_java_world(&dir) {
+        return;
+    }
+    if let Some(mut save) = app
+        .world_saves
+        .iter()
+        .find(|s| s.dir == dir)
+        .cloned()
+    {
+        if save.data_packs != enabled {
+            save.data_packs = enabled.to_vec();
+            let _ = crate::saves::write(&save);
+        }
+    } else if let Some(world_dir) = world_dir_path(app) {
+        // Appel sans entrée en cache (tests/import direct) : réécrit le
+        // `level.json` existant s'il est présent.
+        if let Ok(txt) = std::fs::read_to_string(world_dir.join("level.json")) {
+            if let Ok(mut save) = serde_json::from_str::<crate::saves::WorldSave>(&txt) {
+                if save.data_packs != enabled {
+                    save.data_packs = enabled.to_vec();
+                    save.dir = dir.clone();
+                    let _ = crate::saves::write(&save);
+                }
+            }
+        }
+    }
+    if let Some(entry) = app.world_saves.iter_mut().find(|s| s.dir == dir) {
+        entry.data_packs = enabled.to_vec();
+    }
+}
+
+/// Résout un identifiant de pack (`vanilla`, `bundle`, `file/<nom>`) parmi
+/// les packs sélectionnés puis disponibles (`PackRepository.getPack`).
+fn resolve_datapack_id(app: &App, raw: &str) -> Result<String, CommandSyntaxException> {
+    if datapack_enabled_ids(app).iter().any(|id| id == raw) {
+        return Ok(raw.to_string());
+    }
+    if datapack_available_ids(app).iter().any(|id| id == raw) {
+        return Ok(raw.to_string());
+    }
+    Err(datapack_error(
+        "commands.datapack.unknown",
+        "Unknown data pack '%s'",
+        raw,
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DatapackInsert {
+    /// `enable <name>` : position par défaut `Pack.Position.TOP` → en fin de
+    /// liste (haute priorité), comme `enable … last`.
+    Default,
+    First,
+    Last,
+    Before,
+    After,
+}
+
+fn datapack_enable_mode(
+    app: &mut App,
+    ctx: &mut Context,
+    mode: DatapackInsert,
+) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_str(ctx, "name").unwrap_or_default();
+    let id = resolve_datapack_id(app, &raw)?;
+    let mut enabled = datapack_enabled_ids(app);
+    if enabled.iter().any(|e| e == &id) {
+        return Err(datapack_error(
+            "commands.datapack.enable.failed",
+            "Pack '%s' is already enabled!",
+            &raw,
+        ));
+    }
+    let position = match mode {
+        DatapackInsert::Default | DatapackInsert::Last => {
+            enabled.push(id.clone());
+            None
+        }
+        DatapackInsert::First => {
+            enabled.insert(0, id.clone());
+            None
+        }
+        DatapackInsert::Before | DatapackInsert::After => {
+            let existing_raw = arg_str(ctx, "existing").unwrap_or_default();
+            let existing_id = resolve_datapack_id(app, &existing_raw)?;
+            if !enabled.iter().any(|e| e == &existing_id) {
+                return Err(datapack_error(
+                    "commands.datapack.disable.failed",
+                    "Pack '%s' is not enabled!",
+                    &existing_raw,
+                ));
+            }
+            let index = enabled
+                .iter()
+                .position(|e| e == &existing_id)
+                .unwrap_or(enabled.len());
+            let insert = if mode == DatapackInsert::Before {
+                index
+            } else {
+                index + 1
+            };
+            enabled.insert(insert, id.clone());
+            Some(enabled.len())
+        }
+    };
+    app.worlds.data_packs = enabled.clone();
+    persist_datapack_selection(app, &enabled);
+    let _ = reload_datapacks_selected(app, &enabled);
+    success(
+        ctx,
+        fmt_msg(
+            "commands.datapack.modify.enable",
+            "Enabling data pack %s",
+            &[format!("[{id}]")],
+        ),
+    );
+    Ok(position.unwrap_or(enabled.len()) as i32)
+}
+
+fn exec_datapack_enable(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    datapack_enable_mode(app, ctx, DatapackInsert::Default)
+}
+
+fn exec_datapack_enable_first(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    datapack_enable_mode(app, ctx, DatapackInsert::First)
+}
+
+fn exec_datapack_enable_last(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    datapack_enable_mode(app, ctx, DatapackInsert::Last)
+}
+
+fn exec_datapack_enable_before(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    datapack_enable_mode(app, ctx, DatapackInsert::Before)
+}
+
+fn exec_datapack_enable_after(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    datapack_enable_mode(app, ctx, DatapackInsert::After)
+}
+
+fn exec_datapack_disable(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let raw = arg_str(ctx, "name").unwrap_or_default();
+    let id = resolve_datapack_id(app, &raw)?;
+    let mut enabled = datapack_enabled_ids(app);
+    let Some(index) = enabled.iter().position(|e| e == &id) else {
+        return Err(datapack_error(
+            "commands.datapack.disable.failed",
+            "Pack '%s' is not enabled!",
+            &raw,
+        ));
+    };
+    enabled.remove(index);
+    app.worlds.data_packs = enabled.clone();
+    persist_datapack_selection(app, &enabled);
+    let _ = reload_datapacks_selected(app, &enabled);
+    success(
+        ctx,
+        fmt_msg(
+            "commands.datapack.modify.disable",
+            "Disabling data pack %s",
+            &[format!("[{id}]")],
+        ),
+    );
+    Ok(enabled.len() as i32)
+}
+
+fn exec_datapack_list_enabled(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let ids = datapack_enabled_ids(app);
+    if ids.is_empty() {
+        success(
+            ctx,
+            msg(
+                "commands.datapack.list.enabled.none",
+                "There are no data packs enabled",
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.datapack.list.enabled.success",
+                "There are %s data pack(s) enabled: %s",
+                &[ids.len().to_string(), datapack_list_text(&ids)],
+            ),
+        );
+    }
+    Ok(ids.len() as i32)
+}
+
+fn exec_datapack_list_available(
+    app: &mut App,
+    ctx: &mut Context,
+) -> Result<i32, CommandSyntaxException> {
+    let ids = datapack_available_ids(app);
+    if ids.is_empty() {
+        success(
+            ctx,
+            msg(
+                "commands.datapack.list.available.none",
+                "There are no more data packs available",
+            ),
+        );
+    } else {
+        success(
+            ctx,
+            fmt_msg(
+                "commands.datapack.list.available.success",
+                "There are %s data pack(s) available: %s",
+                &[ids.len().to_string(), datapack_list_text(&ids)],
+            ),
+        );
+    }
+    Ok(ids.len() as i32)
+}
+
+fn exec_datapack_list(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let enabled = exec_datapack_list_enabled(app, ctx)?;
+    let available = exec_datapack_list_available(app, ctx)?;
+    Ok(enabled + available)
+}
+
 // ─────────────────────────── /reload (ReloadCommand) ───────────────────────
 
 /// `/reload` : recharge les data packs du monde courant (fonctions, tags,
 /// prédicats, modificateurs d'item) et réapplique les surcharges globales
-/// (recettes, tables de butin, tags d'items). Les événements `/schedule` en
-/// attente sont conservés (ils vivent dans `WorldData` côté Vanilla).
+/// (recettes, tables de butin, tags d'items). Un monde natif respecte sa
+/// sélection `DataPacks.Enabled` (`worlds.data_packs`/`level.json`), un monde
+/// Java son `level.dat`. Les événements `/schedule` en attente sont conservés
+/// (ils vivent dans `WorldData` côté Vanilla).
 fn exec_reload(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     let Some(dir) = app.world_dir.clone() else {
         return Err(simple(msg(
@@ -11185,10 +11569,22 @@ fn exec_reload(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
             "Reload failed; keeping old data",
         )));
     };
-    let path = std::path::PathBuf::from(&dir);
+    let Some(path) = world_dir_path(app) else {
+        return Err(simple(msg(
+            "commands.reload.failure",
+            "Reload failed; keeping old data",
+        )));
+    };
+    let is_java = crate::saves::is_java_world(&dir);
+    let enabled = datapack_enabled_ids(app);
     // `apply_world_datapacks` modifie les registres globaux (recettes, butin,
-    // tags d'items) ; les erreurs par fichier sont consignées sans panic.
-    let report = crate::minecraft_data::datapack::apply_world_datapacks(&path);
+    // tags d'items) ; les erreurs par fichier sont consignées sans panic. Un
+    // monde natif applique sa sélection `DataPacks.Enabled` (`level.json`).
+    let report = if is_java {
+        crate::minecraft_data::datapack::apply_world_datapacks(&path)
+    } else {
+        crate::minecraft_data::apply_world_datapacks_selected(&path, &enabled)
+    };
     let loaded = {
         let Ok(mut world) = app.world.lock() else {
             return Err(simple(msg(
@@ -11197,7 +11593,11 @@ fn exec_reload(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExc
             )));
         };
         let pending_schedules = world.data_packs.scheduled_functions.clone();
-        let count = world.load_world_data_packs(&path);
+        let count = if is_java {
+            world.load_world_data_packs(&path)
+        } else {
+            world.load_world_data_packs_selected(&path, &enabled)
+        };
         // Conserve les événements planifiés (même s'ils référencent une
         // fonction rechargée ou supprimée).
         world
@@ -14048,6 +14448,8 @@ pub fn suggestions_for_app(app: &App, input: &str) -> (usize, Vec<String>) {
             .lock()
             .map(|w| w.custom_bossbars.ids())
             .unwrap_or_default(),
+        datapacks_enabled: datapack_enabled_ids(app),
+        datapacks_available: datapack_available_ids(app),
     };
     dispatcher().suggestions(input, &ctx)
 }
@@ -19641,5 +20043,160 @@ mod tests {
             msg.contains("Could not spread 2 entity/entities"),
             "{msg}"
         );
+    }
+
+    // ── /datapack (DataPackCommand) ─────────────────────────────────────────
+
+    fn write_dp_pack(root: &std::path::Path, name: &str, function: &str, body: &str) {
+        let pack = root.join("datapacks").join(name);
+        std::fs::create_dir_all(pack.join("data/demo/functions")).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"pack_format":15,"description":"Test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pack.join("data/demo/functions").join(function),
+            body,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn datapack_list_enable_disable_ordre_et_suggestions() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let dir = format!("__test_datapack_cmd_{}_{}", std::process::id(), {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        });
+        let root = crate::saves::world_path(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        write_dp_pack(&root, "PackA", "a.mcfunction", "say A\n");
+        write_dp_pack(&root, "PackB", "b.mcfunction", "say B\n");
+        let save = crate::saves::WorldSave {
+            dir: dir.clone(),
+            path: root.clone(),
+            data_packs: vec!["vanilla".to_string()],
+            ..Default::default()
+        };
+        crate::saves::write(&save).unwrap();
+
+        let mut app = test_app();
+        app.world_dir = Some(dir.clone());
+        app.world_saves = vec![save];
+        app.worlds.data_packs = vec!["vanilla".to_string()];
+
+        // `list available` liste les deux dossiers en `file/<nom>`.
+        let lines = run_command(&mut app, "/datapack list available");
+        let msg = text(&lines);
+        assert!(msg.contains("2 data pack(s) available"), "{msg}");
+        assert!(msg.contains("file/PackA") && msg.contains("file/PackB"), "{msg}");
+        assert_eq!(
+            suggestions_for_app(&mut app, "/datapack enable file/").1,
+            vec!["\"file/PackA\"".to_string(), "\"file/PackB\"".to_string()]
+        );
+
+        // `enable file/PackA` : ajout en fin (haute priorité), fonction
+        // rechargée dans le `DataPackRegistry`, `level.json` mis à jour.
+        let lines = run_command(&mut app, "/datapack enable \"file/PackA\"");
+        assert!(
+            text(&lines).contains("Enabling data pack [file/PackA]"),
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(
+            app.worlds.data_packs,
+            vec!["vanilla".to_string(), "file/PackA".to_string()]
+        );
+        assert!(app
+            .world
+            .lock()
+            .unwrap()
+            .data_packs
+            .get_function("demo:a")
+            .is_some());
+        let persisted = crate::saves::list()
+            .into_iter()
+            .find(|s| s.dir == dir)
+            .expect("level.json relu");
+        assert_eq!(
+            persisted.data_packs,
+            vec!["vanilla".to_string(), "file/PackA".to_string()]
+        );
+        let lines = run_command(&mut app, "/datapack list enabled");
+        let msg = text(&lines);
+        assert!(msg.contains("2 data pack(s) enabled"), "{msg}");
+        assert!(msg.contains("vanilla") && msg.contains("file/PackA"), "{msg}");
+
+        // Déjà activé / inconnu.
+        let lines = run_command(&mut app, "/datapack enable \"file/PackA\"");
+        assert!(text(&lines).contains("already enabled"), "{}", text(&lines));
+        let lines = run_command(&mut app, "/datapack enable \"file/Absent\"");
+        assert!(text(&lines).contains("Unknown data pack 'file/Absent'"), "{}", text(&lines));
+
+        // Suggestions : `disable` montre les packs sélectionnés, `enable`
+        // seulement les packs disponibles.
+        let disable_sugg = suggestions_for_app(&mut app, "/datapack disable ").1;
+        assert!(disable_sugg.contains(&"\"file/PackA\"".to_string()));
+        assert!(disable_sugg.contains(&"vanilla".to_string()));
+        let enable_sugg = suggestions_for_app(&mut app, "/datapack enable file/").1;
+        assert_eq!(enable_sugg, vec!["\"file/PackB\"".to_string()]);
+
+        // Ordre : `first`, `after`, `before`.
+        run_command(&mut app, "/datapack enable \"file/PackB\" first");
+        assert_eq!(
+            app.worlds.data_packs,
+            vec![
+                "file/PackB".to_string(),
+                "vanilla".to_string(),
+                "file/PackA".to_string()
+            ]
+        );
+        run_command(&mut app, "/datapack disable \"file/PackB\"");
+        run_command(&mut app, "/datapack disable \"file/PackA\"");
+        run_command(&mut app, "/datapack enable \"file/PackA\"");
+        run_command(&mut app, "/datapack enable \"file/PackB\" after \"file/PackA\"");
+        assert_eq!(
+            app.worlds.data_packs,
+            vec![
+                "vanilla".to_string(),
+                "file/PackA".to_string(),
+                "file/PackB".to_string()
+            ]
+        );
+        run_command(&mut app, "/datapack disable \"file/PackB\"");
+        run_command(&mut app, "/datapack enable \"file/PackB\" before \"file/PackA\"");
+        assert_eq!(
+            app.worlds.data_packs,
+            vec![
+                "vanilla".to_string(),
+                "file/PackB".to_string(),
+                "file/PackA".to_string()
+            ]
+        );
+
+        // `disable` retire le pack et sa fonction du registre.
+        let lines = run_command(&mut app, "/datapack disable \"file/PackA\"");
+        assert!(
+            text(&lines).contains("Disabling data pack [file/PackA]"),
+            "{}",
+            text(&lines)
+        );
+        assert!(app
+            .world
+            .lock()
+            .unwrap()
+            .data_packs
+            .get_function("demo:a")
+            .is_none());
+        let lines = run_command(&mut app, "/datapack disable \"file/PackA\"");
+        assert!(text(&lines).contains("is not enabled"), "{}", text(&lines));
+        run_command(&mut app, "/datapack disable \"file/PackB\"");
+        let lines = run_command(&mut app, "/datapack enable \"file/PackB\" after \"file/PackA\"");
+        assert!(text(&lines).contains("is not enabled"), "{}", text(&lines));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

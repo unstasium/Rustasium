@@ -14,6 +14,9 @@
 // La découverte des packs (dossiers et `.zip`, `pack.mcmeta`, validation des
 // chemins) est déléguée à `minecraft_data::datapack` : un seul scanner pour
 // les recettes/tables de butin déjà appliquées et pour les fonctions.
+// `load_from_world_dir_selected` (et `World::load_world_data_packs_selected`)
+// applique la liste `DataPacks.Enabled` (`WorldSave.data_packs`, ordre basse
+// → haute priorité) utilisée par `/datapack` et `/reload`.
 //
 // L'exécution est **différée** : `World::tick` déplie la file de fonctions en
 // commandes (`take_tick_commands`) et l'application les exécute hors du verrou
@@ -180,6 +183,15 @@ impl DataPackRegistry {
         self.load_from_dir(&world_dir.join("datapacks"))
     }
 
+    /// Variante filtrée par `DataPacks.Enabled` (ordre basse → haute priorité,
+    /// comme `PackRepository.getSelectedPacks`). Seuls les packs dont
+    /// l'identifiant (`file/<nom>` ou `<nom>`) est activé sont chargés, dans
+    /// l'ordre de la liste ; un identifiant interne (`vanilla`, `bundle`) est
+    /// sans effet sur les packs de `<world_dir>/datapacks/`.
+    pub fn load_from_world_dir_selected(&mut self, world_dir: &Path, enabled: &[String]) -> usize {
+        self.load_from_dir_selected(&world_dir.join("datapacks"), enabled)
+    }
+
     /// Charge un dossier de data packs. Renvoie le nombre de packs retenus.
     pub fn load_from_dir(&mut self, dir: &Path) -> usize {
         self.clear();
@@ -188,6 +200,25 @@ impl DataPackRegistry {
             .extend(scan.errors.iter().map(|issue| issue.to_string()));
         for pack in &scan.packs {
             self.load_datapack(pack);
+        }
+        self.packs.len()
+    }
+
+    pub fn load_from_dir_selected(&mut self, dir: &Path, enabled: &[String]) -> usize {
+        self.clear();
+        let scan = discover_datapacks_in_dir(dir);
+        self.issues
+            .extend(scan.errors.iter().map(|issue| issue.to_string()));
+        let mut loaded = vec![false; scan.packs.len()];
+        for id in enabled {
+            for (index, pack) in scan.packs.iter().enumerate() {
+                if !loaded[index]
+                    && crate::minecraft_data::datapack::pack_matches_enabled_id(pack, id)
+                {
+                    loaded[index] = true;
+                    self.load_datapack(pack);
+                }
+            }
         }
         self.packs.len()
     }
@@ -587,6 +618,15 @@ impl World {
     pub fn load_world_data_packs(&mut self, world_dir: &Path) -> usize {
         self.data_packs.load_from_world_dir(world_dir)
     }
+
+    /// Variante filtrée par la liste `DataPacks.Enabled` du monde.
+    pub fn load_world_data_packs_selected(
+        &mut self,
+        world_dir: &Path,
+        enabled: &[String],
+    ) -> usize {
+        self.data_packs.load_from_world_dir_selected(world_dir, enabled)
+    }
 }
 
 #[cfg(test)]
@@ -814,6 +854,64 @@ mod tests {
         assert!(registry.schedule_event("#test:tag", 5, true));
         assert_eq!(registry.clear_scheduled("#test:tag"), 1);
         assert_eq!(registry.clear_scheduled("#test:tag"), 0);
+    }
+
+    /// Sélection `DataPacks.Enabled` : seuls les packs activés sont chargés,
+    /// dans l'ordre de la liste (bas → haut : le dernier écrase le précédent),
+    /// et les identifiants internes (`vanilla`, `bundle`) sont sans effet.
+    #[test]
+    fn chargement_filtre_par_data_packs_actifs_et_ordre() {
+        let root = temp_root("selected");
+        for (name, body) in [("PackA", "say A\n"), ("PackB", "say B\n")] {
+            let pack = root.join("datapacks").join(name);
+            write_file(&pack, "pack.mcmeta", META);
+            write_file(
+                &pack,
+                "data/demo/functions/shared.mcfunction",
+                body,
+            );
+        }
+        let mut registry = DataPackRegistry::default();
+        assert_eq!(registry.load_from_world_dir_selected(&root, &["vanilla".into()]), 0);
+        assert!(registry.get_function("demo:shared").is_none());
+
+        assert_eq!(
+            registry.load_from_world_dir_selected(
+                &root,
+                &["vanilla".into(), "file/PackA".into()]
+            ),
+            1
+        );
+        assert_eq!(
+            registry.get_function("demo:shared").unwrap().commands,
+            vec!["say A"]
+        );
+
+        assert_eq!(
+            registry.load_from_world_dir_selected(
+                &root,
+                &["file/PackA".into(), "file/PackB".into()]
+            ),
+            2
+        );
+        assert_eq!(
+            registry.get_function("demo:shared").unwrap().commands,
+            vec!["say B"],
+            "PackB (plus prioritaire) écrase PackA"
+        );
+        assert_eq!(
+            registry.load_from_world_dir_selected(
+                &root,
+                &["file/PackB".into(), "file/PackA".into()]
+            ),
+            2
+        );
+        assert_eq!(
+            registry.get_function("demo:shared").unwrap().commands,
+            vec!["say A"],
+            "l'ordre inverse fait gagner PackA"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

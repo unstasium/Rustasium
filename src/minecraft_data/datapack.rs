@@ -12,7 +12,9 @@
 //   - relire un fichier JSON namespacé en refusant tout chemin qui sortirait
 //     du pack (`..`, absolu, lecteur Windows, séparateurs inversés inclus) ;
 //   - appliquer les surcharges d'un monde aux registres en mémoire
-//     (`apply_world_datapacks`) : recettes, tables de butin, tags d'items.
+//     (`apply_world_datapacks`, ou `apply_world_datapacks_selected` avec une
+//     liste `DataPacks.Enabled` explicite de monde natif) : recettes, tables
+//     de butin, tags d'items.
 //
 // Les entrées invalides ne font jamais échouer l'ensemble du scan : elles sont
 // collectées dans `DatapackScan::errors` et le pack concerné est ignoré. À
@@ -932,7 +934,7 @@ fn enabled_data_packs(world_dir: &Path) -> Option<Vec<String>> {
         })
 }
 
-fn pack_matches_enabled_id(pack: &Datapack, id: &str) -> bool {
+pub(crate) fn pack_matches_enabled_id(pack: &Datapack, id: &str) -> bool {
     let file_name = pack
         .root
         .file_name()
@@ -955,10 +957,22 @@ fn order_packs(
     let Some(enabled) = enabled_data_packs(world_dir) else {
         return (packs, Vec::new(), DatapackPriority::SortedName);
     };
+    order_packs_by_ids(packs, &enabled, DatapackPriority::LevelDat)
+}
 
+/// Ordonne les packs selon une liste d'identifiants `Enabled` explicite
+/// (config `DataPacks.Enabled` d'un monde natif `level.json`).
+fn order_packs_by_ids(
+    packs: Vec<Datapack>,
+    enabled: &[String],
+    priority: DatapackPriority,
+) -> (Vec<Datapack>, Vec<String>, DatapackPriority) {
+    if packs.is_empty() {
+        return (packs, Vec::new(), DatapackPriority::None);
+    }
     let mut used = vec![false; packs.len()];
     let mut ordered = Vec::with_capacity(packs.len());
-    for id in &enabled {
+    for id in enabled {
         for (index, pack) in packs.iter().enumerate() {
             if !used[index] && pack_matches_enabled_id(pack, id) {
                 used[index] = true;
@@ -972,7 +986,7 @@ fn order_packs(
         .filter(|(index, _)| !used[*index])
         .map(|(_, pack)| pack.name.clone())
         .collect();
-    (ordered, disabled, DatapackPriority::LevelDat)
+    (ordered, disabled, priority)
 }
 
 /// Applique les datapacks du monde sur les registres Vanilla **en mémoire**.
@@ -995,9 +1009,33 @@ fn order_packs(
 /// prévue pour être appelée au chargement d'un monde, depuis le thread
 /// principal. Le dernier appel gagne ; aucun pack = registre Vanilla exact.
 pub fn apply_world_datapacks(world_dir: impl AsRef<Path>) -> DatapackApplyReport {
-    let world_dir = world_dir.as_ref();
+    apply_world_datapacks_inner(world_dir.as_ref(), None)
+}
+
+/// Variante de [`apply_world_datapacks`] avec une liste `DataPacks.Enabled`
+/// explicite (monde natif : `WorldSave.data_packs` dans `level.json`).
+/// Les packs découverts absents de `enabled` sont désactivés et consignés
+/// dans `report.disabled_packs`.
+pub fn apply_world_datapacks_selected(
+    world_dir: impl AsRef<Path>,
+    enabled: &[String],
+) -> DatapackApplyReport {
+    apply_world_datapacks_inner(world_dir.as_ref(), Some(enabled))
+}
+
+fn apply_world_datapacks_inner(
+    world_dir: &Path,
+    enabled_override: Option<&[String]>,
+) -> DatapackApplyReport {
     let scan = discover_datapacks(world_dir);
-    let (packs, disabled_packs, priority) = order_packs(scan.packs, world_dir);
+    let (packs, disabled_packs, priority) = match enabled_override {
+        Some(enabled) => order_packs_by_ids(
+            scan.packs,
+            enabled,
+            DatapackPriority::LevelDat,
+        ),
+        None => order_packs(scan.packs, world_dir),
+    };
 
     let mut report = DatapackApplyReport {
         packs: packs.iter().map(|pack| pack.name.clone()).collect(),
@@ -1732,6 +1770,29 @@ mod tests {
             "dernier pack activé = priorité la plus haute"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_world_datapacks_selected_filtre_et_ordonne() {
+        assert!(crate::minecraft_data::init(), "données Vanilla requises");
+        let _lock = apply_lock();
+        let _reset = OverrideReset;
+        let root = temp_root("selected");
+        folder_pack(&root, "PackA", Some(META_15), &[]);
+        folder_pack(&root, "PackB", Some(META_15), &[]);
+        let report = apply_world_datapacks_selected(
+            &root,
+            &["vanilla".to_string(), "file/PackB".to_string()],
+        );
+        assert_eq!(report.packs, vec!["PackB"]);
+        assert_eq!(report.disabled_packs, vec!["PackA"]);
+        assert_eq!(report.priority, DatapackPriority::LevelDat);
+        assert!(report.errors.is_empty());
+
+        let none = apply_world_datapacks_selected(&root, &["vanilla".to_string()]);
+        assert!(none.packs.is_empty());
+        assert_eq!(none.disabled_packs, vec!["PackA", "PackB"]);
         let _ = fs::remove_dir_all(&root);
     }
 }

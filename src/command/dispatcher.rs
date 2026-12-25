@@ -1207,6 +1207,28 @@ impl CommandDispatcher {
                         candidates.extend(suggest_resources(&ctx.bossbars, partial, None));
                         continue;
                     }
+                    // `DataPackCommand` : `UNSELECTED_PACKS` pour `enable
+                    // <name>` et `SELECTED_PACKS` pour `disable <name>` /
+                    // `after|before <existing>`.
+                    if matches!(self.nodes[child].name.as_str(), "name" | "existing")
+                        && parse.context.path.iter().any(|p| p == "datapack")
+                        && matches!(ty, ArgumentType::String)
+                    {
+                        let existing = self.nodes[child].name == "existing"
+                            || parse.context.path.iter().any(|p| p == "disable");
+                        let list = if existing {
+                            &ctx.datapacks_enabled
+                        } else {
+                            &ctx.datapacks_available
+                        };
+                        let filter = partial.trim_matches('"').to_ascii_lowercase();
+                        for id in list {
+                            if matches_substr(&filter, id) {
+                                candidates.push(escape_string_argument(id));
+                            }
+                        }
+                        continue;
+                    }
                     // `ColorArgument.color` de `/team modify <team> color` :
                     // les 16 couleurs `ChatFormatting` (`getNames(true, false)`).
                     if self.nodes[parent].name == "color"
@@ -1425,6 +1447,24 @@ pub(super) fn block_tag_names() -> Vec<String> {
 /// `SharedSuggestionProvider.filterResources` : restant sans `:` → namespace
 /// ou (si `minecraft`) chemin ; avec `:` → nom complet. `matchesSubStr` fait le
 /// reste (segments `_`).
+/// `StringArgumentType.escapeIfRequired` : entoure de guillemets (avec
+/// échappements `\\`/`\"`) si la chaîne contient un caractère hors
+/// `[0-9A-Za-z_.+-]` (ex. `file/Pack`).
+fn escape_string_argument(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'));
+    if plain {
+        text.to_string()
+    } else {
+        format!(
+            "\"{}\"",
+            text.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    }
+}
+
 fn suggest_resources(elements: &[String], partial: &str, tags: Option<&[String]>) -> Vec<String> {
     let remaining = partial.to_ascii_lowercase();
     let mut out = Vec::new();
@@ -3518,6 +3558,8 @@ mod tests {    use super::*;
             player_tags: Vec::new(),
             objectives: Vec::new(),
             bossbars: Vec::new(),
+            datapacks_enabled: Vec::new(),
+            datapacks_available: Vec::new(),
         }
     }
 

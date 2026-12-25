@@ -357,11 +357,16 @@ impl App {
         //     dimension) ;
         //   · generate_structures : appliqué par le worldgen (registre de
         //     structures vide, cf. `load_native_dimension_blocking`) ;
-        //   · bonus_chest / data_packs / experiments : persistés et relus,
-        //     sans consommateur moteur (pas de coffre bonus ni de packs).
+        //   · bonus_chest / experiments : persistés et relus, sans
+        //     consommateur moteur (pas de coffre bonus) ; `data_packs` est
+        //     relu dans `worlds.data_packs` et discipline le chargement des
+        //     data packs du monde (`/datapack`, `/reload`).
         self.worlds.difficulty = save.difficulty.min(3);
         self.worlds.allow_cheats = save.allow_cheats;
         self.worlds.world_type = save.world_type.min(saves::WORLD_TYPES.len() - 1);
+        // Data packs activés (`DataPackConfig` du `level.json`) : relus pour
+        // `/datapack` et `/reload` (liste basse → haute priorité).
+        self.worlds.data_packs = save.data_packs.clone();
         // Game rules du monde (`level.json`) : jusqu'ici seules celles de
         // `/gamerule` existaient en mémoire.
         self.game_rules = gamerules::GameRules::from_map(&save.game_rules);
@@ -1065,12 +1070,17 @@ impl App {
                 save.border = border;
                 changed = true;
             }
+            if save.data_packs != self.worlds.data_packs {
+                save.data_packs = self.worlds.data_packs.clone();
+                changed = true;
+            }
             if changed {
                 let _ = saves::write(&save);
             }
             if let Some(entry) = self.world_saves.iter_mut().find(|w| w.dir == dir) {
                 entry.game_mode = index;
                 entry.border = save.border;
+                entry.data_packs = save.data_packs.clone();
             }
         }
         // État joueur et progression (`player.json` / `progress.json`) : monde
@@ -1282,9 +1292,13 @@ pub fn load_dimension_key_blocking(
     }
     let mut loaded = load_native_dimension_blocking(save, dimension, render_distance);
     // Data packs du monde : fonctions `.mcfunction` et tags (les recettes et
-    // tables de butin sont déjà appliquées par `minecraft_data`).
+    // tables de butin sont déjà appliquées par `minecraft_data`). Filtre
+    // selon `DataPacks.Enabled` (`save.data_packs`, `level.json`).
     let world_dir = loaded.save.path.clone();
-    loaded.world.load_world_data_packs(&world_dir);
+    let enabled_packs = loaded.save.data_packs.clone();
+    loaded
+        .world
+        .load_world_data_packs_selected(&world_dir, &enabled_packs);
     loaded
 }
 
