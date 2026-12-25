@@ -174,7 +174,7 @@ thread_local! {
 fn registry() -> Option<&'static Registry> {
     #[cfg(not(test))]
     {
-        registry()
+        REGISTRY.get()
     }
     #[cfg(test)]
     {
@@ -185,7 +185,7 @@ fn registry() -> Option<&'static Registry> {
 fn install_registry(reg: Registry) -> bool {
     #[cfg(not(test))]
     {
-        install_registry(reg)
+        REGISTRY.set(reg).is_ok()
     }
     #[cfg(test)]
     {
