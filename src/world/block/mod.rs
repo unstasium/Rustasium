@@ -31,6 +31,10 @@
 //                     sol, signal voisin, impact de projectile, os en poudre) ;
 //   - `frogspawn`   : frai de grenouille (`FrogspawnBlock` : support eau,
 //                     tick planifié 3600..12000, éclosion en têtards) ;
+//   - `turtle_egg`  : œufs de tortue (`TurtleEggBlock` : empilement, éclosion
+//                     random tick sur sable, écrasement/chute) ;
+//   - `sniffer_egg` : œuf de sniffer (`SnifferEggBlock` : tick planifié
+//                     4000/8000 + rand(300), boost mousse, éclosion) ;
 //   - `sapling`     : inclut `mangrove_propagule` (âge suspendu, arbre).
 //
 // Le passage de random ticks (`world::tick::World::random_tick_pass`) consomme
@@ -54,7 +58,9 @@ pub mod lectern;
 pub mod portal;
 pub mod registry;
 pub mod sapling;
+pub mod sniffer_egg;
 pub mod state;
+pub mod turtle_egg;
 pub mod waterlog;
 
 use crate::world::chunk::{BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
@@ -104,6 +110,7 @@ pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
         || amethyst::is_budding_amethyst(block)
         || dripstone::is_pointed_dripstone(block)
         || growth::is_growth_block(block)
+        || turtle_egg::is_turtle_egg_block(block)
     {
         return RandomTickKind::World;
     }
@@ -147,6 +154,7 @@ pub fn random_tick_candidate_blocks() -> &'static [u16] {
         blocks.extend_from_slice(amethyst::candidate_blocks());
         blocks.extend_from_slice(dripstone::candidate_blocks());
         blocks.extend_from_slice(growth::candidate_blocks());
+        blocks.extend(crate::minecraft_data::id_by_name("turtle_egg"));
         blocks.sort_unstable();
         blocks.dedup();
         blocks
@@ -184,6 +192,8 @@ pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chun
         dripstone::random_tick(world, pos, rng)
     } else if growth::is_growth_block(block) {
         growth::random_tick(world, pos, state, rng)
+    } else if turtle_egg::is_turtle_egg_block(block) {
+        turtle_egg::random_tick(world, pos, rng)
     } else {
         Vec::new()
     }
@@ -214,6 +224,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         big_dripleaf::scheduled_tick(world, pos)
     } else if frogspawn::is_frogspawn_block(block) {
         frogspawn::scheduled_tick(world, pos)
+    } else if sniffer_egg::is_sniffer_egg_block(block) {
+        sniffer_egg::scheduled_tick(world, pos)
     } else {
         Vec::new()
     }

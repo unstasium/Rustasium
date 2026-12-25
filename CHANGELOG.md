@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+### Œufs de tortue et de Sniffer (`TurtleEggBlock`, `SnifferEggBlock`)
+- **Bloc `turtle_egg`** (`world/block/turtle_egg.rs`) : propriétés `eggs` 1..=4
+  et `hatch` 0..=2, formes `ONE_EGG_AABB`/`MULTIPLE_EGGS_AABB`, support
+  `#minecraft:sand`, empilement au clic droit (plafond 4, accroupi exclu),
+  random tick fidèle (`getTimeOfDay` dans `(0,65 ; 0,69)` ou 1/500, sons
+  `entity.turtle.egg_crack`/`egg_hatch` avec pitch aléatoire, éclosion en
+  `eggs` bébés tortues `age = -24000` et `HomePos = pos`), `onPlace`,
+  `playerDestroy` (`decreaseEggs` : tas décrémenté/restauré, son
+  `entity.turtle.egg_break`), écrasement `stepOn` (1/100, accroupi exclu) et
+  chute `fallOn` (1/3, zombies exclus) avec `canDestroyEgg` (tortue/chauve-
+  souris exclus, `mobGriefing` requis hors joueur).
+- **Bloc `sniffer_egg`** (`world/block/sniffer_egg.rs`) : `hatch` 0..=2,
+  `SHAPE`, boost par `moss_block` (`#minecraft:sniffer_egg_hatch_boost`),
+  planification `4000`/`8000 + rand(300)` ticks à la pose, fissure puis
+  éclosion (`block.sniffer_egg.crack`/`hatch`) d'un bébé Sniffer
+  (`setAge(-48000)`, lacet aléatoire).
+- **Intégration** : `World::pending_egg_spawns` (`EggSpawn`) consommé par
+  `App::spawn_pending_egg_spawns` (appelé dans `update_mobs`) ; `place_block`
+  gère l'empilement des œufs, la pose (`on_place`) et la casse restaurée
+  (`modified_blocks` = état restant) ; `update_environment` applique
+  `stepOn`/`fallOn` du joueur ; `environment::set_time_of_day` /
+  `dimension_time_of_day` alimentent l'heure Vanilla ; tag
+  `sniffer_egg_hatch_boost` ajouté à `world/gen/tags.rs`.
+- **Tests** : `turtle_egg` (7), `sniffer_egg` (3),
+  `oeufs_de_tortue_pose_casse_et_eclosion_dans_app`.
+- **Écarts restants** : particules `levelEvent(2005)`/`2001`/`3009` non
+  émises ; `mobs` (hors joueur) n'appellent pas encore `stepOn`/`fallOn` sur
+  les œufs (seul le joueur écrase) ; le bloc `turtle_egg` reste un cube de
+  collision générique (pas de forme fine dans le moteur physique).
+
 ### Alambic : potions consommables et transferts (hoppers, goutteurs, wagonnets-entonnoirs)
 - **Tag `Potion` des fioles** : `BrewedPotion::registry_name`/`potion_meta` et
   `from_item_meta` (relit `Potion` avec `long_`/`strong_`, eau par défaut si

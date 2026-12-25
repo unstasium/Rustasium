@@ -4042,13 +4042,20 @@ impl Default for SquidState {
     }
 }
 
-/// État de la tortue (`Turtle.java`) : `hasEgg`, `layingEgg` et
-/// `layEggCounter`.
+/// État de la tortue (`Turtle.java`) : `hasEgg`, `layingEgg`,
+/// `layEggCounter`, `HomePos` et `TravelPos` (les drapeaux synchronisés
+/// `goingHome`/`travelling` sont runtime).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurtleState {
     pub has_egg: bool,
     pub laying_egg: bool,
     pub lay_egg_counter: i32,
+    pub home_pos: [i32; 3],
+    pub travel_pos: [i32; 3],
+    pub going_home: bool,
+    pub travelling: bool,
+    /// `MoveToBlockGoal` de `TurtleLayEggGoal` (but 1).
+    pub lay_egg: MoveToBlockState,
 }
 
 /// État d'animation du renard (`Fox.java` 1.20.1) : `interestedAngle`,
@@ -20698,6 +20705,67 @@ impl Mob {
         if let Some(st) = self.turtle.as_mut() {
             st.has_egg = has_egg;
         }
+    }
+
+    /// `Turtle.hasEgg()`.
+    pub fn turtle_has_egg(&self) -> bool {
+        self.turtle.as_ref().is_some_and(|st| st.has_egg)
+    }
+
+    /// `Turtle.setHomePos(BlockPos)`.
+    pub fn turtle_set_home_pos(&mut self, pos: [i32; 3]) {
+        if let Some(st) = self.turtle.as_mut() {
+            st.home_pos = pos;
+        }
+    }
+
+    /// `Turtle.getHomePos()`.
+    pub fn turtle_home_pos(&self) -> [i32; 3] {
+        self.turtle.as_ref().map(|st| st.home_pos).unwrap_or([0; 3])
+    }
+
+    /// `Turtle.setTravelPos(BlockPos)`.
+    pub fn turtle_set_travel_pos(&mut self, pos: [i32; 3]) {
+        if let Some(st) = self.turtle.as_mut() {
+            st.travel_pos = pos;
+        }
+    }
+
+    /// `Turtle.getTravelPos()`.
+    pub fn turtle_travel_pos(&self) -> [i32; 3] {
+        self.turtle
+            .as_ref()
+            .map(|st| st.travel_pos)
+            .unwrap_or([0; 3])
+    }
+
+    /// `Turtle.isGoingHome()`.
+    pub fn turtle_is_going_home(&self) -> bool {
+        self.turtle.as_ref().is_some_and(|st| st.going_home)
+    }
+
+    /// `Turtle.setGoingHome(boolean)`.
+    pub fn turtle_set_going_home(&mut self, going_home: bool) {
+        if let Some(st) = self.turtle.as_mut() {
+            st.going_home = going_home;
+        }
+    }
+
+    /// `Turtle.isTravelling()`.
+    pub fn turtle_is_travelling(&self) -> bool {
+        self.turtle.as_ref().is_some_and(|st| st.travelling)
+    }
+
+    /// `Turtle.setTravelling(boolean)`.
+    pub fn turtle_set_travelling(&mut self, travelling: bool) {
+        if let Some(st) = self.turtle.as_mut() {
+            st.travelling = travelling;
+        }
+    }
+
+    /// `Turtle.isLayingEgg()`.
+    pub fn turtle_is_laying_egg(&self) -> bool {
+        self.turtle.as_ref().is_some_and(|st| st.laying_egg)
     }
 
     /// Téléportation `LivingEntity.randomTeleport(x, y, z, false)` : descend

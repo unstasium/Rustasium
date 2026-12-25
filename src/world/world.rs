@@ -231,6 +231,22 @@ pub struct NeighborBorders {
 }
 
 /// World gérant plusieurs chunks
+/// Demande d'apparition d'un mob issu d'un œuf éclos (`TurtleEggBlock`,
+/// `SnifferEggBlock`) : créée par le bloc pendant le tick monde, consommée par
+/// `App::spawn_pending_egg_spawns`. `age` est l'âge Java négatif
+/// (`setAge(-24000)` tortue, `-48000` sniffer) et `home_pos` le `HomePos`
+/// posé sur les bébés tortues.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EggSpawn {
+    pub kind: crate::entity::registry::MobKind,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub age: i32,
+    pub home_pos: Option<(i32, i32, i32)>,
+}
+
 pub struct World {
     pub chunks: HashMap<ChunkKey, Arc<Mutex<Chunk>>>,
     pub meshes: HashMap<ChunkKey, Arc<Mutex<Option<GreedyMesh>>>>,
@@ -451,6 +467,9 @@ pub struct World {
     /// `(x, y, z, yaw)` en coordonnées monde moteur, consommés par
     /// `app::mobs::update_mobs`.
     pub pending_tadpole_spawns: Vec<(f64, f64, f64, f32)>,
+    /// Bébés tortues/sniffers éclos par `TurtleEggBlock`/`SnifferEggBlock`,
+    /// consommés par `App::spawn_pending_egg_spawns` (`app/gameplay.rs`).
+    pub pending_egg_spawns: Vec<EggSpawn>,
     /// Demandes `Warden.applyDarknessAround(..., 40)` de
     /// `SculkShriekerBlockEntity.tryRespond`, appliquées par l'app.
     pub pending_sculk_shrieker_darkness:
@@ -791,6 +810,7 @@ impl World {
             pending_sculk_shriek_particles: Vec::new(),
             pending_warden_spawns: Vec::new(),
             pending_tadpole_spawns: Vec::new(),
+            pending_egg_spawns: Vec::new(),
             pending_sculk_shrieker_darkness: Vec::new(),
             vibration_log: Vec::new(),
             next_vibration_seq: 0,

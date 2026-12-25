@@ -36,6 +36,8 @@ fn tag_names(tag: &str) -> Option<&'static [&'static str]> {
             "muddy_mangrove_roots",
         ],
         "sand" => &["sand", "red_sand", "suspicious_sand"],
+        // `data/minecraft/tags/blocks/sniffer_egg_hatch_boost.json` (1.20.1).
+        "sniffer_egg_hatch_boost" => &["moss_block"],
         "terracotta" => &[
             "terracotta",
             "white_terracotta",

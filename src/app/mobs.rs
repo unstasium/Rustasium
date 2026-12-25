@@ -268,6 +268,8 @@ impl App {
         self.spawn_pending_wardens();
         // Frai de grenouille éclos au tick monde (`FrogspawnBlock.tick`).
         self.spawn_pending_tadpoles();
+        // Œufs de tortue et de sniffer éclos (`TurtleEggBlock`/`SnifferEggBlock`).
+        self.spawn_pending_egg_spawns();
 
         // ── Nouvelles mécaniques (boss / raids / véhicules / pêche) ─────────
         // Elles partagent le tick fixe 20 Hz de `update_mobs` : `frame.rs`

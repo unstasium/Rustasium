@@ -2127,6 +2127,17 @@ fn resolve_placement(
         }
     }
 
+    // Œuf de tortue : `TurtleEggBlock.getStateForPlacement` (`eggs` + 1 quand
+    // on clique un œuf existant, sinon état par défaut).
+    if name == "turtle_egg" {
+        let state = crate::world::block::turtle_egg::placement_state(world, (px, py, pz));
+        return Some(Placement {
+            block_id: held_id,
+            state,
+            extra: Vec::new(),
+        });
+    }
+
     if name.ends_with("_door") {
         // `hinge` : opposée à la porte voisine dans la direction **horaire** du
         // joueur (Vanilla `DoorBlock.getHinge`), sinon `left`. C'est ce qui
@@ -6309,6 +6320,9 @@ impl App {
         // les blocs d'environnement (feu, chaudrons, glace/neige, farmland).
         crate::world::block::environment::set_raining(self.weather >= 1);
         crate::world::block::environment::set_daytime(self.world_time.rem_euclid(24000) < 12000);
+        crate::world::block::environment::set_time_of_day(
+            crate::world::block::environment::dimension_time_of_day(self.world_time),
+        );
         let Some(player) = self.player else { return };
         // Contexte d'armure du tick : les dégâts de mobs/projectiles sont
         // appliqués par `app/frame.rs` hors de ce module via
@@ -6516,6 +6530,40 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+
+        // ── 3b. `TurtleEggBlock.stepOn` : un joueur qui marche sur des œufs de
+        //    tortue (sans être accroupi, `!isSteppingCarefully`) les écrase
+        //    avec un tirage 1/100 (`Entity.move` → `Block.stepOn`).
+        if can_collide
+            && on_ground
+            && !player.sneaking
+            && crate::world::block::turtle_egg::is_turtle_egg_state(landing_state)
+        {
+            let egg_pos = (
+                player.position.x.floor() as i32,
+                (player.position.y - 0.2).floor() as i32,
+                player.position.z.floor() as i32,
+            );
+            let mut crushed = Vec::new();
+            if let Ok(mut world) = self.world.lock() {
+                let mut rng = self.rng;
+                crushed = crate::world::block::turtle_egg::step_on(
+                    &mut world,
+                    egg_pos,
+                    landing_state,
+                    true,
+                    true,
+                    false,
+                    self.game_rules.get("mobGriefing") != 0,
+                    player.sneaking,
+                    &mut rng,
+                );
+                self.rng = rng;
+            }
+            for key in crushed {
+                self.request_remesh(key.0 * 16, key.1 * 16);
             }
         }
 
@@ -6894,6 +6942,37 @@ impl App {
         //    THICKNESS TIP) : `causeFallDamage(distance + 2, 2, stalagmite)`
         //    → `ceil((distance + 2 − 3) × 2)`.
         if on_ground {
+            // `TurtleEggBlock.fallOn` : une chute (1/3) écrase les œufs de
+            // tortue (sauf zombie ; joueur toujours autorisé).
+            if fall_distance > 0.0
+                && !climbable
+                && crate::world::block::turtle_egg::is_turtle_egg_state(landing_state)
+            {
+                let egg_pos = (
+                    player.position.x.floor() as i32,
+                    (player.position.y - 0.2).floor() as i32,
+                    player.position.z.floor() as i32,
+                );
+                let mut crushed = Vec::new();
+                if let Ok(mut world) = self.world.lock() {
+                    let mut rng = self.rng;
+                    crushed = crate::world::block::turtle_egg::fall_on(
+                        &mut world,
+                        egg_pos,
+                        landing_state,
+                        true,
+                        true,
+                        false,
+                        false,
+                        self.game_rules.get("mobGriefing") != 0,
+                        &mut rng,
+                    );
+                    self.rng = rng;
+                }
+                for key in crushed {
+                    self.request_remesh(key.0 * 16, key.1 * 16);
+                }
+            }
             if fall_distance > 0.0 && !climbable {
                 let name = crate::minecraft_data::block_name(landing_block);
                 let damage = if crate::world::block::dripstone::is_hurting_stalagmite(
@@ -9215,6 +9294,38 @@ impl App {
             );
             mob.yaw = yaw;
             mob.head_yaw = yaw;
+            self.mobs.push(mob);
+        }
+        self.rng = rng;
+        count
+    }
+
+    /// Fait apparaître les bébés tortues/sniffers éclos par les blocs œufs
+    /// (`TurtleEggBlock.tick`, `SnifferEggBlock.tick` →
+    /// `World::pending_egg_spawns`). `setAge` applique l'âge négatif Vanilla
+    /// et `HomePos` est posé sur les tortues.
+    pub fn spawn_pending_egg_spawns(&mut self) -> usize {
+        let pending = match self.world.lock() {
+            Ok(mut world) => std::mem::take(&mut world.pending_egg_spawns),
+            Err(_) => return 0,
+        };
+        if pending.is_empty() {
+            return 0;
+        }
+        let count = pending.len();
+        let mut rng = self.rng;
+        for spawn in pending {
+            let mut mob = crate::entity::mob::Mob::new(
+                spawn.kind,
+                Vector3::new(spawn.x as f32, spawn.y as f32, spawn.z as f32),
+                &mut rng,
+            );
+            mob.set_age(spawn.age);
+            mob.yaw = spawn.yaw;
+            mob.head_yaw = spawn.yaw;
+            if let Some(home) = spawn.home_pos {
+                mob.turtle_set_home_pos([home.0, home.1, home.2]);
+            }
             self.mobs.push(mob);
         }
         self.rng = rng;
@@ -11557,10 +11668,26 @@ impl App {
                         crate::entity::falling_block::fall_delay(above),
                     );
                     // `modified_blocks` stocke des **états** : l'air vaut 0.
-                    self.modified_blocks.insert(
-                        (bx, by, bz),
-                        crate::world::block::default_state(crate::world::chunk::BLOCK_AIR),
-                    );
+                    // `TurtleEggBlock.playerDestroy` (`decreaseEggs`) : casser
+                    // un tas d'œufs (sans soie) décrémente `eggs` et restaure
+                    // le bloc tant qu'il en reste ; le butin éventuel (soie)
+                    // a déjà été calculé sur `broken_state`.
+                    let mut stored_state =
+                        crate::world::block::default_state(crate::world::chunk::BLOCK_AIR);
+                    if crate::world::block::turtle_egg::is_turtle_egg_state(broken_state) {
+                        let mut rng = self.rng;
+                        let dirty = crate::world::block::turtle_egg::player_destroy(
+                            &mut world,
+                            (bx, by, bz),
+                            broken_state,
+                            &mut rng,
+                        );
+                        self.rng = rng;
+                        if !dirty.is_empty() {
+                            stored_state = world.get_state_world(bx, by, bz);
+                        }
+                    }
+                    self.modified_blocks.insert((bx, by, bz), stored_state);
                     // `Block.popResource` (contenus de block entities et
                     // `playerWillDestroy` de shulker) est soumis à
                     // `doTileDrops` ; l'état est retiré dans tous les cas. Le
@@ -12615,7 +12742,14 @@ impl App {
 
         // Cible Vanilla : le bloc cliqué s'il est remplaçable, sinon le voisin.
         let clicked_id = crate::world::block::block_of_state(world.get_state_world(bx, by, bz));
-        let replace_clicked = is_replaceable_clicked(clicked_id);
+        let clicked_state = world.get_state_world(bx, by, bz);
+        // `TurtleEggBlock.canBeReplaced` : poser un œuf sur un œuf existant
+        // (sans accroupissement, `eggs < 4`) remplace le bloc cliqué.
+        let egg_stack = crate::minecraft_data::block_name(held_id) == "turtle_egg"
+            && crate::world::block::turtle_egg::is_turtle_egg_state(clicked_state)
+            && !player.sneaking
+            && crate::world::block::turtle_egg::eggs(clicked_state) < 4;
+        let replace_clicked = egg_stack || is_replaceable_clicked(clicked_id);
         let (fx, fy, fz) = face.normal();
         let (place_x, place_y, place_z) = if replace_clicked {
             (bx, by, bz)
@@ -12625,7 +12759,7 @@ impl App {
 
         // Vanilla : remplacer si la cible est air ou « replaceable ».
         let current = world.get_block_world(place_x, place_y, place_z);
-        if !can_replace_at(current) {
+        if !(egg_stack || can_replace_at(current)) {
             return false;
         }
 
@@ -12710,6 +12844,18 @@ impl App {
         );
         // `FrogspawnBlock.onPlace` : planifie l'éclosion (3600..12000 ticks).
         crate::world::block::frogspawn::on_place(
+            world,
+            (place_x, place_y, place_z),
+            placement.block_id,
+        );
+        // `TurtleEggBlock.onPlace` (événement 2005 sur sable) et
+        // `SnifferEggBlock.onPlace` (tick planifié 4000/8000 + rand(300)).
+        crate::world::block::turtle_egg::on_place(
+            world,
+            (place_x, place_y, place_z),
+            placement.block_id,
+        );
+        crate::world::block::sniffer_egg::on_place(
             world,
             (place_x, place_y, place_z),
             placement.block_id,
@@ -16824,6 +16970,109 @@ mod tests {
 
         crate::entity::xp_orb::clear_xp_orbs();
         crate::world::block_entity::clear_registry();
+    }
+
+    /// Œufs de tortue : empilement au clic droit (plafond 4), casse qui
+    /// décrémente le tas, et création des bébés tortues/sniffers en attente
+    /// (`World::pending_egg_spawns`).
+    #[test]
+    fn oeufs_de_tortue_pose_casse_et_eclosion_dans_app() {
+        data();
+        use crate::entity::registry::MobKind;
+        use crate::world::block::turtle_egg;
+        use crate::world::world::EggSpawn;
+        let mut app = App::new();
+        app.audio = None;
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 91.0, 0.5)));
+        let egg = crate::minecraft_data::id_by_name("turtle_egg").unwrap();
+        let stone = BLOCK_STONE;
+        {
+            let mut w = app.world.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            w.set_block_world(0, 89, 0, stone);
+        }
+        app.inventory.slots[0] = crate::inventory::ItemStack::new(egg, 2);
+        let world_arc = app.world.clone();
+        // 1er clic : pose (eggs=1) sur le dessus de la pierre.
+        {
+            let mut w = world_arc.lock().unwrap();
+            let player = app.player.clone().unwrap();
+            assert!(app.place_block(&mut w, &flat_hit((0, 89, 0), Face::Up), &player));
+        }
+        {
+            let w = world_arc.lock().unwrap();
+            let s = w.get_state_world(0, 90, 0);
+            assert_eq!(turtle_egg::eggs(s), 1);
+        }
+        // 2e clic sur l'œuf : empile à 2.
+        {
+            let mut w = world_arc.lock().unwrap();
+            let player = app.player.clone().unwrap();
+            assert!(app.place_block(&mut w, &flat_hit((0, 90, 0), Face::Up), &player));
+        }
+        {
+            let w = world_arc.lock().unwrap();
+            let s = w.get_state_world(0, 90, 0);
+            assert_eq!(turtle_egg::eggs(s), 2);
+        }
+        // Casse d'un tas de 3 sans soie : le bloc reste avec 2 œufs, pas de drop.
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.set_state_world_no_update(2, 90, 0, turtle_egg::state_with_eggs(3, 0).unwrap());
+        }
+        app.inventory.slots[0] = crate::inventory::ItemStack::new(egg, 1);
+        app.items.clear();
+        app.targeted_block = Some((2, 90, 0));
+        app.mining_target = None;
+        app.mining_progress = 0.0;
+        app.destroy_cooldown = 0.0;
+        app.input_state.pressed_mouse.insert(MouseButton::Left);
+        let mut ticks = 0;
+        let mut done = false;
+        while ticks < 400 && !done {
+            app.update_mining(physics::TICK_SECONDS);
+            ticks += 1;
+            let w = world_arc.lock().unwrap();
+            done = w.get_block_world(2, 90, 0) == egg
+                && turtle_egg::eggs(w.get_state_world(2, 90, 0)) == 2;
+        }
+        let w = world_arc.lock().unwrap();
+        assert_eq!(w.get_block_world(2, 90, 0), egg, "tas restant");
+        assert_eq!(turtle_egg::eggs(w.get_state_world(2, 90, 0)), 2);
+        drop(w);
+        // Éclosion différée : bébé tortue avec HomePos, bébé sniffer.
+        {
+            let mut w = app.world.lock().unwrap();
+            w.pending_egg_spawns.push(EggSpawn {
+                kind: MobKind::Turtle,
+                x: 4.3,
+                y: 90.0,
+                z: 4.3,
+                yaw: 0.0,
+                age: -24000,
+                home_pos: Some((4, 90, 4)),
+            });
+            w.pending_egg_spawns.push(EggSpawn {
+                kind: MobKind::Sniffer,
+                x: 5.5,
+                y: 90.0,
+                z: 5.5,
+                yaw: 45.0,
+                age: -48000,
+                home_pos: None,
+            });
+        }
+        app.mobs.clear();
+        assert_eq!(app.spawn_pending_egg_spawns(), 2);
+        let turtle = app.mobs.iter().find(|m| m.kind == MobKind::Turtle).unwrap();
+        assert!(turtle.baby);
+        assert_eq!(turtle.get_age(), -24000);
+        assert_eq!(turtle.turtle_home_pos(), [4, 90, 4]);
+        let sniffer = app.mobs.iter().find(|m| m.kind == MobKind::Sniffer).unwrap();
+        assert!(sniffer.baby);
+        assert_eq!(sniffer.get_age(), -48000);
+        assert!((sniffer.yaw - 45.0).abs() < 1e-4);
     }
 
     /// **Plan lointain** : `render_distance × 64` (Vanilla), plus de coupure
