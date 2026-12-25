@@ -92,6 +92,9 @@
 //   | `LookAtPlayer`      | `LookAtPlayerGoal.java:862`                      |
 //   | `TakeBlock`         | `EnderMan.EndermanTakeBlockGoal` (EnderMan.java:544) |
 //   | `LeaveBlock`        | `EnderMan.EndermanLeaveBlockGoal` (EnderMan.java:412) |
+//   | `SitWhenOrderedToGoal` | `SitWhenOrderedToGoal.java` (loup, chat, perroquet) |
+//   | `FollowOwner`       | `FollowOwnerGoal.java` (loup 1.0/10/2, chat 1.0/10/5, perroquet vol 1.0/5/1) |
+//   | `Beg`               | `BegGoal.java` (loup, 8 blocs, `FOOD_WOLF` ou os apprivoisé) |
 //
 // Mais il y a des classes non portables (voir aussi les commentaires par mob
 // dans `tables.rs`) :
@@ -140,12 +143,13 @@
 //     `NearestHealableRaiderTargetGoal` (raids), `VindicatorJohnnyAttackGoal`
 //     (nom personnalisé), `ShulkerDefenseAttackGoal` (équipes), Brains ;
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
-//     `PathfindToRaidGoal`), dressage (`SitWhenOrderedToGoal`,
-//     `FollowOwnerGoal`), lit, commerce, jardinage, œufs de tortue, pillage
-//     de blocs (enderman), caravane de lamas, marcher sur la lave (strider),
-//     éviter le soleil (squelette), home/restriction ; les portes sont portées
-//     dans `mob.rs` (casse zombie en hard, ouverture villageois/vindicator/
-//     piglin) ;
+//     `PathfindToRaidGoal`), buts félins restants (`CatRelaxOnOwnerGoal`,
+//     `CatLieOnBedGoal`, `CatSitOnBlockGoal`, `OcelotAttackGoal`), perroquet
+//     (`LandOnOwnersShoulderGoal`, `FollowMobGoal`), lit, commerce, jardinage,
+//     œufs de tortue, pillage de blocs (enderman), caravane de lamas, marcher
+//     sur la lave (strider), éviter le soleil (squelette), home/restriction ;
+//     les portes sont portées dans `mob.rs` (casse zombie en hard, ouverture
+//     villageois/vindicator/piglin) ;
 //   - **regard** : `LookAtPlayerGoal` cible le joueur seulement (les variantes
 //     `<Mob>` sont non portables) ; les portées par mob sont portées
 //     (`look_at_player_range`) et la probabilité par tick de sélecteur est
@@ -319,6 +323,17 @@ pub enum Goal {
     /// Vanilla `EnderMan.EndermanLeaveBlockGoal` (`EnderMan.java:412-454`) :
     /// repose le bloc porté sur un sol valide.
     LeaveBlock,
+    /// Vanilla `SitWhenOrderedToGoal` (`SitWhenOrderedToGoal.java`) :
+    /// maintient la pose assise d'un animal apprivoisé (`orderedToSit`),
+    /// sauf dans l'eau, en l'air ou si le propriétaire est proche et blessé.
+    SitWhenOrderedToGoal,
+    /// Vanilla `FollowOwnerGoal` (`FollowOwnerGoal.java`) : suit le joueur
+    /// propriétaire (loup 1.0/10/2, chat 1.0/10/5, perroquet volant
+    /// 1.0/5/1) et se téléporte au propriétaire au-delà de 12 blocs.
+    FollowOwner,
+    /// Vanilla `BegGoal` (`BegGoal.java`) : le loup regarde le joueur qui tient
+    /// de la nourriture (ou un os s'il est apprivoisé) dans 8 blocs.
+    Beg,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -358,6 +373,9 @@ impl GoalMeta for Goal {
             Goal::RandomLookAround => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::LookAtPlayer => GoalFlags::LOOK,
             Goal::TakeBlock | Goal::LeaveBlock => GoalFlags::NONE,
+            Goal::SitWhenOrderedToGoal => GoalFlags::JUMP | GoalFlags::MOVE,
+            Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::Beg => GoalFlags::LOOK,
         }
     }
 
@@ -1901,6 +1919,13 @@ mod tests {
             (Goal::LookAtPlayer, GoalFlags::LOOK, false),
             (Goal::TakeBlock, GoalFlags::NONE, false), // aucun setFlags Java
             (Goal::LeaveBlock, GoalFlags::NONE, false), // aucun setFlags Java
+            (
+                Goal::SitWhenOrderedToGoal,
+                GoalFlags::JUMP | GoalFlags::MOVE,
+                false,
+            ),
+            (Goal::FollowOwner, GoalFlags::MOVE | GoalFlags::LOOK, false),
+            (Goal::Beg, GoalFlags::LOOK, false),
         ];
         for (goal, flags, every_tick) in cases {
             assert_eq!(goal.flags(), *flags, "flags de {goal:?}");
@@ -1924,6 +1949,8 @@ mod tests {
                 (0, Goal::Panic),
                 (0, Goal::Float),
                 (1, Goal::LookAtPlayer),
+                (2, Goal::SitWhenOrderedToGoal),
+                (2, Goal::FollowOwner),
                 (2, Goal::FlyingWander),
             ]
         );
@@ -2054,6 +2081,8 @@ mod tests {
                 (0, Goal::Panic),
                 (0, Goal::Float),
                 (1, Goal::LookAtPlayer),
+                (2, Goal::SitWhenOrderedToGoal),
+                (2, Goal::FollowOwner),
                 (2, Goal::FlyingWander),
             ]
         );

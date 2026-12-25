@@ -351,6 +351,8 @@ const WANDER_TIMEOUT_TICKS: i32 = 200;
 /// Essais de cible atteignable (A*) avant pause (Vanilla `DefaultRandomPos`
 /// essaie 10 positions ; 8 suffisent avec le budget A*).
 const WANDER_TARGET_TRIES: u32 = 8;
+/// `BegGoal` des loups (`Wolf.java:109` : `new BegGoal(this, 8.0F)`).
+const BEG_LOOK_DISTANCE: f32 = 8.0;
 /// Rayon d'attaque : AABB du mob gonflée (Vanilla `MeleeAttackGoal`).
 const ATTACK_INFLATE: f32 = 0.5;
 /// Fenêtre `lastHurtByMob` (ticks) — `PanicGoal.shouldPanic` réagit tant que
@@ -2711,6 +2713,15 @@ pub struct AiState {
     pub breed_love_time: i32,
     /// `FollowParentGoal.timeToRecalcPath` (`adjustedTickDelay(10)`).
     pub follow_parent_recalc: i32,
+    /// `FollowOwnerGoal.timeToRecalcPath` (`adjustedTickDelay(10)` = 5).
+    pub follow_owner_recalc: i32,
+    /// `BegGoal.lookTime` (`adjustedTickDelay(40 + nextInt(40))`).
+    pub beg_look_time: i32,
+    /// `Wolf.setIsInterested` (`BegGoal.start`/`stop`).
+    pub wolf_interested: bool,
+    /// Le joueur tient un os ce tick (alimenté par l'app) : `BegGoal` ne
+    /// l'accepte que si le loup est apprivoisé (`playerHoldingInteresting`).
+    pub player_holding_bone: bool,
     /// `MeleeAttackGoal.lastCanUseCheck` (horloge de jeu : `age_ticks`,
     /// délai de 20 ticks entre deux `canUse` successifs).
     pub melee_last_can_use: i64,
@@ -2964,6 +2975,10 @@ impl AiState {
             tempt_calm_down: 0,
             breed_love_time: 0,
             follow_parent_recalc: 0,
+            follow_owner_recalc: 0,
+            beg_look_time: 0,
+            wolf_interested: false,
+            player_holding_bone: false,
             melee_last_can_use: i64::MIN,
             desired: Vector3::new(0.0, 0.0, 0.0),
             jump: false,
@@ -3720,8 +3735,12 @@ pub struct Mob {
     pub tame: bool,
     /// `TamableAnimal.getOwnerUUID()` (NBT `Owner`, UUID IntArray).
     pub owner: Option<[i32; 4]>,
-    /// `TamableAnimal.isOrderedToSit()` / `isInSittingPose()` (NBT `Sitting`).
+    /// `TamableAnimal.isOrderedToSit()` (NBT `Sitting`).
     pub sitting: bool,
+    /// `TamableAnimal.isInSittingPose()` (synchro client, non sauvé) :
+    /// porté par `SitWhenOrderedToGoal.start`/`stop`, initialisé depuis
+    /// `Sitting` au chargement (`TamableAnimal.readAdditionalSaveData`).
+    pub in_sitting_pose: bool,
     /// `Ocelot.isTrusting()` (NBT `Trusting`). Un ocelot apprivoisé par
     /// confiance peut ensuite entrer en love.
     pub trusting: bool,
@@ -6047,6 +6066,7 @@ impl Mob {
             tame: false,
             owner: None,
             sitting: false,
+            in_sitting_pose: false,
             trusting: false,
             horse_temper: 0,
             size,
@@ -7172,6 +7192,10 @@ impl Mob {
         // `Animal.hurt` (Animal.java:71-78) : `this.inLove = 0` avant
         // `super.hurt` (tout coup non invulnérable annule le love mode).
         self.in_love = 0;
+        // `Wolf.hurt` (Wolf.java:287) : `setOrderedToSit(false)` côté serveur.
+        if self.kind == MobKind::Wolf {
+            self.sitting = false;
+        }
         // `LivingEntity.getDamageAfterMagicAbsorb` : Résistance réduit les
         // dégâts de `5 % × (amp + 1)`.
         let amount = amount * crate::entity::effect::resistance_damage_multiplier(&self.effects);
@@ -8095,34 +8119,19 @@ impl Mob {
             self.update_head(player);
             return None;
         }
-        // `SitWhenOrderedToGoal` : un animal apprivoisé et assis (loup, chat,
-        // perroquet) reste immobile et ne sélectionne aucun but de déplacement.
-        let seated = self.sitting && self.tame
-            && matches!(self.kind, MobKind::Wolf | MobKind::Cat | MobKind::Parrot);
-        let mut damage = if seated {
-            self.ai.goal_selector.reset_running_flags();
-            self.ai.target_selector.reset_running_flags();
-            self.ai.active = None;
-            self.ai.walk_target = None;
-            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
-            self.ai.jump = false;
-            self.ai.nav.stop();
-            self.fly_nav.stop();
-            self.flying_control.move_to = false;
-            None
-        } else {
-            // `Mob.serverAiStep` : cadence 1 tick/2 selon la parité
-            // `(tick du monde + entity_id)`, `goalSelector` + `targetSelector`
-            // puis `tickRunningGoals(true)` (tick des buts actifs).
-            self.tick_goal_selectors(
-                world,
-                in_water,
-                player,
-                holding_wheat,
-                difficulty,
-                view,
-            )
-        };
+        // `Mob.serverAiStep` : cadence 1 tick/2 selon la parité
+        // `(tick du monde + entity_id)`, `goalSelector` + `targetSelector`
+        // puis `tickRunningGoals(true)` (tick des buts actifs). La pose assise
+        // est verrouillée par `SitWhenOrderedToGoal` (drapeaux MOVE|JUMP),
+        // comme en Vanilla : les buts de regard et le ciblage continuent.
+        let mut damage = self.tick_goal_selectors(
+            world,
+            in_water,
+            player,
+            holding_wheat,
+            difficulty,
+            view,
+        );
         // `Creeper.tick` (Creeper.java:132-140) : hors `SwellGoal`, la mèche
         // redescend de 1/tick (`swell += swellDir`, dir = -1).
         if self.kind == MobKind::Creeper && !self.ai.goal_is_active(Goal::Swell) {
@@ -17959,6 +17968,98 @@ impl Mob {
                 .unwrap_or(false)
     }
 
+    /// `TamableAnimal.getOwner()` dans un moteur mono-joueur : le propriétaire
+    /// est le joueur local dès qu'un UUID `Owner` est porté par l'animal (la
+    /// comparaison d'UUID est faite à l'interaction, où `player_uuid` est connu).
+    fn has_local_owner(&self) -> bool {
+        self.tame && self.owner.is_some()
+    }
+
+    /// `FollowOwnerGoal.unableToMove()` : assis sur ordre, passager ou en laisse.
+    fn follow_owner_unable_to_move(&self) -> bool {
+        self.sitting || self.ai.riding.is_some() || self.leash.is_some()
+    }
+
+    /// Paramètres Vanilla de `FollowOwnerGoal` par espèce :
+    /// `(speedModifier, startDistance, stopDistance, canFly)`.
+    /// `Wolf.java:106` (1.0/10/2), `Cat.java:108` (1.0/10/5),
+    /// `Parrot.java:155` (1.0/5/1, volant).
+    fn follow_owner_params(&self) -> (f32, f32, f32, bool) {
+        match self.kind {
+            MobKind::Cat => (1.0, 10.0, 5.0, false),
+            MobKind::Parrot => (1.0, 5.0, 1.0, true),
+            _ => (1.0, 10.0, 2.0, false),
+        }
+    }
+
+    /// `BegGoal.playerHoldingInteresting` : le loup apprivoisé accepte aussi
+    /// un os ; `isFood` (viande) est porté par `holding_wheat` (déjà résolu
+    /// par espèce dans l'app via `breeding::is_tempt_item`, qui pour le loup
+    /// renvoie exactement `FOOD_WOLF`).
+    fn wolf_beg_interesting(&self, holding_wheat: bool) -> bool {
+        holding_wheat || (self.tame && self.ai.player_holding_bone)
+    }
+
+    /// `FollowOwnerGoal.canTeleportTo` : nœud `WALKABLE`
+    /// (`WalkNodeEvaluator.getBlockPathTypeStatic` : pieds/tête libres, sol
+    /// porteur non liquide), feuilles interdites si `!can_fly`, puis aucune
+    /// collision de l'AABB décalée vers le bloc cible.
+    fn follow_owner_can_teleport_to(&self, world: &World, x: i32, y: i32, z: i32, can_fly: bool) -> bool {
+        use crate::physics::collision::is_passable;
+        let feet = world.get_block_world(x, y, z);
+        let head = world.get_block_world(x, y + 1, z);
+        if !is_passable(feet) || !is_passable(head) {
+            return false;
+        }
+        if feet == BLOCK_WATER || head == BLOCK_WATER {
+            return false;
+        }
+        let below_state = world.get_state_world(x, y - 1, z);
+        let below = crate::world::block::block_of_state(below_state);
+        if below == BLOCK_LAVA || below == BLOCK_WATER || is_passable(below) {
+            return false;
+        }
+        if !can_fly && crate::minecraft_data::block_name(below).ends_with("_leaves") {
+            return false;
+        }
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let delta = Vector3::new((x - bx) as f32, (y - by) as f32, (z - bz) as f32);
+        let moved = self.aabb().offset(delta);
+        !crate::entity::pathfinding::aabb_collides(world, &moved)
+    }
+
+    /// `FollowOwnerGoal.teleportToOwner` : 10 essais dans
+    /// `[-3..=3] × [-1..=1] × [-3..=3]` autour du bloc du propriétaire, en
+    /// excluant le carré `< 2` autour de lui (`maybeTeleportTo`).
+    fn follow_owner_teleport_to_owner(&mut self, world: &World, player: &PlayerPhysics) {
+        let (_, _, _, can_fly) = self.follow_owner_params();
+        let ox = player.position.x.floor() as i32;
+        let oy = player.position.y.floor() as i32;
+        let oz = player.position.z.floor() as i32;
+        for _ in 0..10 {
+            let j = rand_int(&mut self.rng, 7) as i32 - 3;
+            let k = rand_int(&mut self.rng, 3) as i32 - 1;
+            let l = rand_int(&mut self.rng, 7) as i32 - 3;
+            let tx = ox + j;
+            let ty = oy + k;
+            let tz = oz + l;
+            if ((tx as f64) - player.position.x as f64).abs() < 2.0
+                && ((tz as f64) - player.position.z as f64).abs() < 2.0
+            {
+                continue;
+            }
+            if !self.follow_owner_can_teleport_to(world, tx, ty, tz, can_fly) {
+                continue;
+            }
+            self.position = Vector3::new(tx as f32 + 0.5, ty as f32, tz as f32 + 0.5);
+            self.ai.nav.stop();
+            self.fly_nav.stop();
+            return;
+        }
+    }
+
     /// Snapshot de la cible active (`AiState::target`).
     fn active_target_snapshot(&self, view: &EntityView) -> Option<EntitySnapshot> {
         self.ai.target.and_then(|id| view.find(id).cloned())
@@ -18453,6 +18554,53 @@ impl Mob {
             }
             Goal::TakeBlock => self.enderman_take_block_can_use(),
             Goal::LeaveBlock => self.enderman_leave_block_can_use(),
+            Goal::SitWhenOrderedToGoal => {
+                // `SitWhenOrderedToGoal.canUse` : apprivoisé, hors eau, au sol,
+                // puis propriétaire absent → vrai ; sinon refusé si le
+                // propriétaire est à < 12 blocs et qu'il a un dernier attaquant
+                // (`getLastHurtByMob() != null`), sinon `orderedToSit`.
+                if !self.tame || in_water || !self.on_ground {
+                    return false;
+                }
+                if self.owner.is_none() {
+                    return true;
+                }
+                let now = world.ticks.now() as i32;
+                let owner_hurt = self
+                    .ai
+                    .owner_last_hurt_by
+                    .is_some_and(|(_, t)| now.saturating_sub(t) <= 100);
+                let near_hurt_owner = player
+                    .map(|p| self.distance_sq_to_player(p) < 144.0)
+                    .unwrap_or(false)
+                    && owner_hurt;
+                if near_hurt_owner {
+                    false
+                } else {
+                    self.sitting
+                }
+            }
+            Goal::FollowOwner => {
+                // `FollowOwnerGoal.canUse` : propriétaire local non spectateur
+                // (`player` vaut `None` pour un spectateur côté app), animal
+                // mobile, distance² ≥ startDistance².
+                if !self.has_local_owner() || self.follow_owner_unable_to_move() {
+                    return false;
+                }
+                let Some(p) = player else { return false };
+                let (_, start, _, _) = self.follow_owner_params();
+                self.distance_sq_to_player(p) >= start * start
+            }
+            Goal::Beg => {
+                // `BegGoal.canUse` : joueur le plus proche dans 8 blocs tenant
+                // un item intéressant (`lookDistance = 8`).
+                player
+                    .map(|p| {
+                        self.distance_to_player(p) <= BEG_LOOK_DISTANCE
+                            && self.wolf_beg_interesting(holding_wheat)
+                    })
+                    .unwrap_or(false)
+            }
         }
     }
 
@@ -18590,6 +18738,42 @@ impl Mob {
             }
             Goal::TakeBlock => self.enderman_take_block_can_use(),
             Goal::LeaveBlock => self.enderman_leave_block_can_use(),
+            Goal::SitWhenOrderedToGoal => self.sitting,
+            Goal::FollowOwner => {
+                // `FollowOwnerGoal.canContinueToUse` : navigation non terminée,
+                // animal mobile, distance² > stopDistance².
+                if self.follow_owner_unable_to_move() {
+                    return false;
+                }
+                let (_, _, stop, can_fly) = self.follow_owner_params();
+                let nav_done = if can_fly {
+                    self.fly_nav.is_done()
+                } else {
+                    self.ai
+                        .nav
+                        .path
+                        .as_ref()
+                        .map_or(true, |p| p.is_done())
+                };
+                if nav_done {
+                    return false;
+                }
+                player
+                    .map(|p| {
+                        let d2 = self.distance_sq_to_player(p);
+                        !(d2 <= stop * stop)
+                    })
+                    .unwrap_or(false)
+            }
+            Goal::Beg => {
+                // `BegGoal.canContinueToUse` : joueur vivant (mono-joueur),
+                // distance² ≤ 64, lookTime > 0 et item toujours intéressant.
+                let Some(p) = player else { return false };
+                self.distance_sq_to_player(p)
+                    <= BEG_LOOK_DISTANCE * BEG_LOOK_DISTANCE
+                    && self.ai.beg_look_time > 0
+                    && self.wolf_beg_interesting(holding_wheat)
+            }
         }
     }
 
@@ -18690,6 +18874,28 @@ impl Mob {
                 }
                 self.ai.nav.stop();
             }
+            Goal::SitWhenOrderedToGoal => {
+                // `SitWhenOrderedToGoal.start` : `getNavigation().stop()`,
+                // `setInSittingPose(true)`.
+                self.ai.nav.stop();
+                self.fly_nav.stop();
+                self.in_sitting_pose = true;
+            }
+            Goal::FollowOwner => {
+                // `FollowOwnerGoal.start` : `timeToRecalcPath = 0` (le malus
+                // d'eau `setPathfindingMalus(WATER, 0)` n'existe pas dans le
+                // moteur, l'eau n'étant pas un coût de chemin ici).
+                self.ai.follow_owner_recalc = 0;
+            }
+            Goal::Beg => {
+                // `BegGoal.start` : `isInterested = true`,
+                // `lookTime = adjustedTickDelay(40 + nextInt(40))`.
+                self.ai.wolf_interested = true;
+                self.ai.beg_look_time = ai::adjusted_tick_delay(
+                    Goal::Beg.requires_update_every_tick(),
+                    40 + rand_int(&mut self.rng, 40) as i32,
+                );
+            }
             _ => {}
         }
     }
@@ -18774,6 +18980,25 @@ impl Mob {
                 self.ai.wander_force_trigger = true;
                 self.ai.nav.stop();
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::SitWhenOrderedToGoal => {
+                // `SitWhenOrderedToGoal.stop` : `setInSittingPose(false)`
+                // (`orderedToSit` est conservé tel quel).
+                self.in_sitting_pose = false;
+            }
+            Goal::FollowOwner => {
+                // `FollowOwnerGoal.stop` : `owner = null`, `navigation.stop()`
+                // (le propriétaire est le joueur local, rien à effacer ici).
+                self.ai.follow_owner_recalc = 0;
+                self.ai.nav.stop();
+                self.fly_nav.stop();
+                self.flying_control.move_to = false;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::Beg => {
+                // `BegGoal.stop` : `isInterested = false`, `player = null`.
+                self.ai.wolf_interested = false;
+                self.ai.beg_look_time = 0;
             }
             _ => {}
         }
@@ -18904,6 +19129,50 @@ impl Mob {
             }
             Goal::LeaveBlock => {
                 self.enderman_leave_block_action(world);
+                None
+            }
+            Goal::SitWhenOrderedToGoal => None,
+            Goal::FollowOwner => {
+                // `FollowOwnerGoal.tick` : regard vers le propriétaire (appliqué
+                // par `update_head`), puis toutes les `adjustedTickDelay(10)`
+                // = 5 ticks : téléportation si distance² ≥ 144, sinon
+                // `navigation.moveTo(owner, speedModifier)`.
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                let Some(p) = player else { return None };
+                let d2 = self.distance_sq_to_player(p);
+                self.ai.follow_owner_recalc -= 1;
+                if self.ai.follow_owner_recalc <= 0 {
+                    self.ai.follow_owner_recalc = ai::adjusted_tick_delay(
+                        Goal::FollowOwner.requires_update_every_tick(),
+                        10,
+                    );
+                    if d2 >= 144.0 {
+                        self.follow_owner_teleport_to_owner(world, p);
+                        return None;
+                    }
+                }
+                if d2 >= 144.0 {
+                    // Hors recalc, plus de chemin : la navigation Vanilla
+                    // poursuit la cible précédente ; ici on attend le prochain
+                    // recalc (5 ticks) pour retenter la téléportation.
+                    return None;
+                }
+                let (speed_mod, _, _, can_fly) = self.follow_owner_params();
+                let target = Vector3::new(p.position.x, p.position.y, p.position.z);
+                if can_fly {
+                    self.fly_nav.move_to(target, speed_mod);
+                } else {
+                    let speed = self.kind.speed() * speed_mod;
+                    if !self.follow_target(world, target, speed) {
+                        self.steer_directly(target, speed);
+                    }
+                }
+                None
+            }
+            Goal::Beg => {
+                // `BegGoal.tick` : regard vers le joueur (appliqué par
+                // `update_head`) et `--lookTime`.
+                self.ai.beg_look_time -= 1;
                 None
             }
         }
@@ -20496,7 +20765,9 @@ impl Mob {
                 && player.is_some())
             || ((self.ai.goal_is_active(Goal::MeleeAttack)
                 || self.ai.goal_is_active(Goal::LookAtPlayer)
-                || self.ai.goal_is_active(Goal::Stare))
+                || self.ai.goal_is_active(Goal::Stare)
+                || self.ai.goal_is_active(Goal::FollowOwner)
+                || self.ai.goal_is_active(Goal::Beg))
                 && player.is_some())
             || (self.ai.active.is_none()
                 && player
@@ -20709,6 +20980,7 @@ impl Mob {
         // intact.
         animation.hurt_time = self.hurt_time as f32 / HURT_DURATION as f32;
         animation.death_time = self.death_time as f32 / DEATH_TICKS as f32;
+        animation.sitting = self.in_sitting_pose;
         animation.eating = self.ai.eat_ticks > 0;
         // `Sheep.eatAnimationTick` : le but porte le compte à rebours exact
         // (`EatBlockGoal.eatAnimationTick`), utilisé par
@@ -21303,6 +21575,151 @@ mod tests {
         }
         let d2 = mob.distance_to_player(&player);
         assert!(d2 < 4.0, "elle s'arrête près du joueur : {d2}");
+    }
+
+    /// `SitWhenOrderedToGoal` + rendu : un loup apprivoisé assis verrouille
+    /// MOVE|JUMP, porte `in_sitting_pose` (animation `sitting`) et ne bouge
+    /// pas ; `Wolf.hurt` annule l'ordre de s'asseoir (`Wolf.java:287`).
+    #[test]
+    fn animal_assis_verrouille_deplacement_et_pose() {
+        let mut world = flat_world();
+        let player = player_at(12.5, 300.0, 8.5);
+        let mut wolf = spawn_mob(MobKind::Wolf, 8.5, 300.0, 8.5);
+        wolf.tame = true;
+        wolf.owner = Some(crate::entity::villager::LOCAL_PLAYER_UUID);
+        wolf.sitting = true;
+        let x0 = wolf.position.x;
+        for _ in 0..40 {
+            wolf.tick_ctx(&mut world, Some(&player), false, 2);
+        }
+        assert!(
+            wolf.ai.goal_is_active(Goal::SitWhenOrderedToGoal),
+            "SitWhenOrderedToGoal actif"
+        );
+        assert!(wolf.in_sitting_pose, "setInSittingPose(true)");
+        assert!(wolf.render_visuals().animation.sitting);
+        assert!((wolf.position.x - x0).abs() < 1e-3, "immobile assis");
+
+        // Coup reçu : `Wolf.hurt` remet `orderedToSit` à faux.
+        wolf.hurt_kind(1.0, DamageKind::Generic);
+        assert!(!wolf.sitting);
+        wolf.tick_ctx(&mut world, Some(&player), false, 2);
+        assert!(!wolf.in_sitting_pose, "stop → setInSittingPose(false)");
+    }
+
+    /// `FollowOwnerGoal` : le loup apprivoisé rejoint le propriétaire éloigné
+    /// (≥ 10 blocs, < 12) ; assis, il ne le suit pas.
+    #[test]
+    fn loup_apprivoise_suit_son_proprietaire() {
+        let mut world = flat_world();
+        let player = player_at(11.5, 300.0, 4.5);
+        let mut wolf = spawn_mob(MobKind::Wolf, 1.5, 300.0, 4.5);
+        wolf.tame = true;
+        wolf.owner = Some(crate::entity::villager::LOCAL_PLAYER_UUID);
+        for _ in 0..4 {
+            wolf.tick(&mut world, Some(&player));
+        }
+        assert!(wolf.ai.goal_is_active(Goal::FollowOwner));
+        let d0 = wolf.distance_to_player(&player);
+        for _ in 0..200 {
+            wolf.tick(&mut world, Some(&player));
+        }
+        let d1 = wolf.distance_to_player(&player);
+        assert!(d1 < d0 - 4.0, "le loup suit : {d0} → {d1}");
+        assert!(d1 <= 3.0, "il s'arrête à stopDistance 2 : {d1}");
+
+        // Assis : le but ne démarre pas et la position reste stable (après
+        // dissipation de la vitesse résiduelle, comme en Vanilla).
+        wolf.sitting = true;
+        wolf.ai.walk_target = None;
+        wolf.velocity = Vector3::new(0.0, 0.0, 0.0);
+        for _ in 0..5 {
+            wolf.tick(&mut world, Some(&player));
+        }
+        let pos = wolf.position;
+        for _ in 0..40 {
+            wolf.tick(&mut world, Some(&player));
+        }
+        assert!(!wolf.ai.goal_is_active(Goal::FollowOwner));
+        assert!((wolf.position - pos).magnitude() < 0.05);
+    }
+
+    /// `FollowOwnerGoal.teleportToOwner` : au-delà de 12 blocs (d² ≥ 144), le
+    /// loup est téléporté dans `±3 × ±1 × ±3` autour du propriétaire, hors du
+    /// carré `< 2` (`maybeTeleportTo`).
+    #[test]
+    fn loup_apprivoise_se_teleporte_pres_du_proprietaire() {
+        let mut world = flat_world();
+        let player = player_at(20.5, 300.0, 20.5);
+        let mut wolf = spawn_mob(MobKind::Wolf, 2.5, 300.0, 2.5);
+        wolf.tame = true;
+        wolf.owner = Some(crate::entity::villager::LOCAL_PLAYER_UUID);
+        let x0 = wolf.position;
+        for _ in 0..4 {
+            wolf.tick(&mut world, Some(&player));
+        }
+        assert!(
+            (wolf.position - x0).magnitude() > 5.0,
+            "téléportation depuis {} vers {}",
+            x0.x,
+            wolf.position.x
+        );
+        let d = wolf.distance_to_player(&player);
+        assert!(d < 8.0, "distance après téléportation : {d}");
+        assert!(wolf.on_ground || wolf.position.y >= 300.0);
+    }
+
+    /// `BegGoal` : le loup regarde le joueur à ≤ 8 blocs qui tient de la
+    /// viande (ou un os s'il est apprivoisé), `lookTime = 20..=40`, puis le
+    /// but s'arrête quand l'item disparaît.
+    #[test]
+    fn beg_loup_regarde_le_joueur_qui_tient_de_la_nourriture() {
+        let mut world = flat_world();
+        let player = player_at(12.5, 300.0, 8.5);
+        let mut wolf = spawn_mob(MobKind::Wolf, 8.5, 300.0, 8.5);
+        // Non apprivoisé + os seul : pas intéressant.
+        wolf.ai.player_holding_bone = true;
+        wolf.tick_ctx(&mut world, Some(&player), false, 2);
+        assert!(!wolf.ai.goal_is_active(Goal::Beg));
+        assert!(!wolf.ai.wolf_interested);
+
+        // Apprivoisé + os : Beg démarre.
+        wolf.tame = true;
+        let mut started = false;
+        for _ in 0..4 {
+            wolf.tick_ctx(&mut world, Some(&player), false, 2);
+            if wolf.ai.goal_is_active(Goal::Beg) {
+                started = true;
+                break;
+            }
+        }
+        assert!(started, "BegGoal doit démarrer avec un os apprivoisé");
+        assert!(wolf.ai.wolf_interested);
+        assert!((20..=40).contains(&wolf.ai.beg_look_time));
+
+        // Item lâché : canContinueToUse faux → stop.
+        wolf.ai.player_holding_bone = false;
+        wolf.tick_ctx(&mut world, Some(&player), false, 2);
+        assert!(!wolf.ai.goal_is_active(Goal::Beg));
+        assert!(!wolf.ai.wolf_interested);
+    }
+
+    /// Paramètres Vanilla de `FollowOwnerGoal` par espèce (distance de
+    /// départ/arrêt et vol du perroquet).
+    #[test]
+    fn follow_owner_parametres_par_espece() {
+        assert_eq!(
+            spawn_mob(MobKind::Wolf, 0.0, 300.0, 0.0).follow_owner_params(),
+            (1.0, 10.0, 2.0, false)
+        );
+        assert_eq!(
+            spawn_mob(MobKind::Cat, 0.0, 300.0, 0.0).follow_owner_params(),
+            (1.0, 10.0, 5.0, false)
+        );
+        assert_eq!(
+            spawn_mob(MobKind::Parrot, 0.0, 300.0, 0.0).follow_owner_params(),
+            (1.0, 5.0, 1.0, true)
+        );
     }
 
     /// `BreedGoal` (P5c) : deux adultes en love se rapprochent (chemin A*).

@@ -2120,6 +2120,7 @@ fn apply_breeding_state_nbt(raw: &Tag, mob: &mut Mob) {
             }
             if let Some(sitting) = raw.get("Sitting").and_then(nbt_bool) {
                 mob.sitting = sitting;
+                mob.in_sitting_pose = sitting;
             }
             if mob.tame {
                 // `CollarColor` par défaut rouge (Wolf/Cat defineSynchedData).

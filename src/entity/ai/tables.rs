@@ -131,13 +131,16 @@ const TRADER_LLAMA: &[GoalSpec] = &[
     g(9, Goal::RandomLookAround),
 ];
 
-/// Cat.java:100-119. Non portables : SitWhenOrderedGoal 2, CatRelaxOnOwner 3,
-/// CatLieOnBed 5, FollowOwnerGoal 6, CatSitOnBlock 7, OcelotAttackGoal 9
-/// (poules), sélecteurs de cible (lapins/tortues).
+/// Cat.java:100-119. `SitWhenOrderedToGoal` 2 et `FollowOwnerGoal` 6
+/// (1.0/10/5) sont portés ; non portables : CatRelaxOnOwner 3,
+/// CatLieOnBed 5, CatSitOnBlock 7, OcelotAttackGoal 9 (poules), sélecteurs
+/// de cible (lapins/tortues).
 const CAT: &[GoalSpec] = &[
     g(1, Goal::Float),
     g(1, Goal::Panic),
+    g(2, Goal::SitWhenOrderedToGoal),
     g(4, Goal::Tempt),
+    g(6, Goal::FollowOwner),
     g(8, Goal::Leap),
     g(10, Goal::Breed),
     g(11, Goal::Wander),
@@ -190,18 +193,22 @@ const STRIDER: &[GoalSpec] = &[
     g(8, Goal::RandomLookAround),
 ];
 
-/// Wolf.java:99-... Non portables : SitWhenOrderedGoal 2, FollowOwnerGoal 6,
-/// BegGoal 9 (viande) — `Avoid` 3 porte `AvoidEntityGoal<Llama>` (lama à ≤ 24,
+/// Wolf.java:99-120. `SitWhenOrderedToGoal` 2, `FollowOwnerGoal` 6
+/// (1.0/10/2) et `BegGoal` 9 (8 blocs, `FOOD_WOLF` ou os si apprivoisé)
+/// sont portés ; `Avoid` 3 porte `AvoidEntityGoal<Llama>` (lama à ≤ 24,
 /// loup non apprivoisé), `MeleeAttack` n'agit qu'en colère (gate moteur) ;
 /// les sélecteurs de cible sont dans `T_WOLF`.
 const WOLF: &[GoalSpec] = &[
     g(1, Goal::Float),
     g(1, Goal::Panic),
+    g(2, Goal::SitWhenOrderedToGoal),
     g(3, Goal::Avoid),
     g(4, Goal::Leap),
     g(5, Goal::MeleeAttack),
+    g(6, Goal::FollowOwner),
     g(7, Goal::Breed),
     g(8, Goal::Wander),
+    g(9, Goal::Beg),
     g(10, Goal::LookAtPlayer),
     g(10, Goal::RandomLookAround),
 ];
@@ -269,15 +276,18 @@ const BEE: &[GoalSpec] = &[
 
 /// Parrot.java:150-165. `ParrotWanderGoal` 2 (dérive de
 /// `WaterAvoidingRandomFlyingGoal`, `getTreePos()` prioritaire,
-/// `FlyingMoveControl(10, false)`) est porté par `FlyingWander` ; non
-/// portables : SitWhenOrderedGoal 2, FollowOwnerGoal 2,
-/// LandOnOwnersShoulderGoal 3, FollowMobGoal 3 (inter-entités). Ordre
-/// d'insertion Java conservé pour la priorité 0 : `PanicGoal` (l. 151) avant
-/// `FloatGoal` (l. 152).
+/// `FlyingMoveControl(10, false)`) est porté par `FlyingWander` ;
+/// `SitWhenOrderedToGoal` 2 et `FollowOwnerGoal` 2 (volant, 1.0/5/1) sont
+/// portés ; non portables : LandOnOwnersShoulderGoal 3, FollowMobGoal 3
+/// (inter-entités). Ordre d'insertion Java conservé pour la priorité 0 :
+/// `PanicGoal` (l. 151) avant `FloatGoal` (l. 152) ; pour la priorité 2 :
+/// Sit, FollowOwner puis ParrotWander.
 const PARROT: &[GoalSpec] = &[
     g(0, Goal::Panic),
     g(0, Goal::Float),
     g(1, Goal::LookAtPlayer),
+    g(2, Goal::SitWhenOrderedToGoal),
+    g(2, Goal::FollowOwner),
     g(2, Goal::FlyingWander),
 ];
 

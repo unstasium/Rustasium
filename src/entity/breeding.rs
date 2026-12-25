@@ -114,11 +114,13 @@
 //     tempérament +5 + éjection) portées dans `app/mobs.rs` ; le déplacement
 //     de panique du cheval sauvage et `makeMad`/cabrage animé ne le sont pas ;
 //     un cheval dompté sans selle n'est pas contrôlable (comme Vanilla) ;
-//   · objectifs d'IA d'apprivoisement non portés (`SitWhenOrderedToGoal` est
-//     approché par un gel du sélecteur de buts quand `sitting` ; pas de
-//     `FollowOwnerGoal`, `CatRelaxOnOwnerGoal`, `BegGoal`, `NonTameRandomTargetGoal`
-//     ni épaule du perroquet) ; les loups/chats domptés n'ont donc pas de
-//     suivi du propriétaire ni d'immunité d'attaque envers lui ;
+//   · objectifs d'IA d'apprivoisement : `SitWhenOrderedToGoal`,
+//     `FollowOwnerGoal` (loup/chat/perroquet) et `BegGoal` (loup) sont portés
+//     par le sélecteur (`ai/tables.rs`) ; restent non portés
+//     `CatRelaxOnOwnerGoal`, `CatLieOnBedGoal`, `CatSitOnBlockGoal`,
+//     `OcelotAttackGoal`, `LandOnOwnersShoulderGoal`, `FollowMobGoal`,
+//     `NonTameRandomTargetGoal` et l'immunité d'attaque envers le
+//     propriétaire ;
 //   · variantes non portées : gènes de panda (MainGene/HiddenGene), chèvre
 //     criarde, force du lama, variante de lapin tirée du biome (1/20 : repli
 //     parent A), collier/armure de lama au-delà du décor existant ;
@@ -837,6 +839,11 @@ fn interact_wolf(
         animal_base_interact(mob, stack, player_uuid, creative, out);
         if (!out.result.consumes_action() || mob.baby) && owner {
             mob.sitting = !mob.sitting;
+            // `Wolf.mobInteract` : `jumping = false`, `navigation.stop()`,
+            // `setTarget(null)`.
+            mob.ai.jump = false;
+            mob.ai.nav.stop();
+            mob.ai.target = None;
             out.toggled_sit = true;
             out.result = InteractResult::Success;
         }
@@ -900,6 +907,11 @@ fn interact_cat(
             }
             if !out.result.consumes_action() || mob.baby {
                 mob.sitting = !mob.sitting;
+                // `Cat.mobInteract` : `jumping = false`, `navigation.stop()`,
+                // `setTarget(null)`.
+                mob.ai.jump = false;
+                mob.ai.nav.stop();
+                mob.ai.target = None;
                 out.toggled_sit = true;
             }
             return;
@@ -994,6 +1006,11 @@ fn interact_parrot(
     }
     if mob.tame && mob.owner == Some(player_uuid) {
         mob.sitting = !mob.sitting;
+        // `Parrot.mobInteract` : `jumping = false`, `navigation.stop()`,
+        // `setTarget(null)`.
+        mob.ai.jump = false;
+        mob.ai.nav.stop();
+        mob.ai.target = None;
         out.toggled_sit = true;
         out.result = InteractResult::Success;
         return;

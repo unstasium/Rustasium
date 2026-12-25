@@ -237,6 +237,10 @@ impl App {
         // `TemptGoal` par espèce (`is_tempt_item`).
         let held_stack = self.inventory.selected_stack();
         let can_interact = self.game_mode.can_interact();
+        // `BegGoal.playerHoldingInteresting` : os pour un loup apprivoisé
+        // (la nourriture `Wolf.isFood` passe déjà par `holding_wheat`).
+        let holding_bone =
+            can_interact && breeding::stack_name(&held_stack) == Some("bone");
 
         // Partenaires de reproduction (P5c) : assignés avant les ticks pour que
         // `BreedGoal` les voie ce tick.
@@ -406,6 +410,7 @@ impl App {
                 mob.ai.piglin_player_wearing_gold = player_wears_gold;
                 mob.ai.piglin_player_holding_loved = player_holding_loved;
                 mob.ai.universal_anger = universal_anger;
+                mob.ai.player_holding_bone = holding_bone;
                 if let Some(state) = mob.villager.as_mut() {
                     state.night = night;
                     state.day_time = self.world_time.rem_euclid(24000);

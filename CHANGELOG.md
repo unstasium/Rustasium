@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Animaux apprivoisés — `SitWhenOrderedToGoal`, `FollowOwnerGoal` et `BegGoal`
+- **Nouveaux buts Vanilla** : `SitWhenOrderedToGoal` (loup/chat/perroquet,
+  drapeaux `MOVE|JUMP`, refus dans l'eau/en l'air ou propriétaire proche et
+  attaqué), `FollowOwnerGoal` (paramètres par espèce : loup 1.0/10/2, chat
+  1.0/10/5, perroquet volant 1.0/5/1, regard vers le propriétaire,
+  téléportation à d² ≥ 144 dans `±3×±1×±3` hors carré `< 2` et hors feuilles
+  si non volant, `canTeleportTo` avec collision AABB) et `BegGoal` (loup
+  apprivoisé ou non, 8 blocs, `FOOD_WOLF` ou os si apprivoisé,
+  `lookTime = adjustedTickDelay(40 + nextInt(40))`, `isInterested`).
+- **Tables de buts** : `WOLF`, `CAT` et `PARROT` complétées avec les priorités
+  et l'ordre d'insertion Vanilla ; le gel global du sélecteur des animaux
+  assis est retiré (les buts de regard et le ciblage continuent, comme en
+  Vanilla).
+- **Pose assise fidèle** : `Mob::in_sitting_pose` (`isInSittingPose`) séparé
+  de `Sitting` (`orderedToSit`), porté par `SitWhenOrderedToGoal.start/stop`,
+  initialisé depuis NBT à l'import/sauvegarde et réellement transmis au rendu
+  (`EntityAnimationState::sitting`) ; `Wolf.hurt` annule l'ordre de s'asseoir
+  (`Wolf.java:287`) ; les interactions loup/chat/perroquet coupent navigation,
+  cible et saut au basculement assis.
+- **Écarts restants documentés** : `CatRelaxOnOwnerGoal`, `CatLieOnBedGoal`,
+  `CatSitOnBlockGoal`, `OcelotAttackGoal`, `LandOnOwnersShoulderGoal`,
+  `FollowMobGoal`, `NonTameRandomTargetGoal` et l'immunité d'attaque envers le
+  propriétaire ; le `setPathfindingMalus(WATER, 0)` de `FollowOwnerGoal` n'a
+  pas d'équivalent (pas de coût d'eau dans le pathfinding moteur).
+
 ### Commandes Vanilla — 2e passe
 - **Nouvelles commandes** : `/tellraw` (composants JSON complets + placeholders
   `selector`/`score`/`nbt`), `/item` (`replace`/`modify` block|entity, 44 slots

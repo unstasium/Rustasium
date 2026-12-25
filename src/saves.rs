@@ -3598,6 +3598,8 @@ impl SavedMob {
         mob.tame = self.tame;
         mob.owner = self.owner;
         mob.sitting = self.sitting;
+        // `TamableAnimal.readAdditionalSaveData` : `setInSittingPose(orderedToSit)`.
+        mob.in_sitting_pose = self.sitting;
         mob.trusting = self.trusting;
         mob.horse_temper = self.horse_temper;
         mob.java_uuid = self.java_uuid;
