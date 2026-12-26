@@ -9,8 +9,10 @@
   → tête suivante `age + 1` avec baies `nextFloat() < 0,11`, ancienne tête
   convertie en `cave_vines_plant` en conservant ses baies ; support
   `canSurvive` (liane au-dessus ou face inférieure pleine), conversion
-  tête ↔ corps (`updateShape`, âge `nextInt(25)` pour le retour en tête) et
-  tick planifié de destruction (`GrowingPlantBlock.tick`).
+  tête ↔ corps (`updateShape`, âge `nextInt(25)` pour le retour en tête,
+  uniquement si le corps est encore soutenu au-dessus — une pose isolée
+  n'est pas convertie par un simple voisinage) et tick planifié de
+  destruction (`GrowingPlantBlock.tick`).
 - **Fleur de torche** (`world/block/crops.rs`, `world/block_entity/dispenser.rs`) :
   `torchflower_crop` intégrée aux cultures (`crop_max_age = 2`, pré-filtre,
   support farmland, `randomTick` avec tirage `nextInt(3) != 0` puis

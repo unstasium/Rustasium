@@ -1095,10 +1095,14 @@ pub fn cave_vines_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> 
         }
     } else {
         // Corps : si le dessous n'est ni tête ni corps → redevient tête
-        // (`updateHeadAfterConvertedFromBody`, âge `nextInt(25)`).
+        // (`updateHeadAfterConvertedFromBody`, âge `nextInt(25)`). Le corps
+        // doit encore être soutenu (une liane sans support au-dessus est
+        // simplement détruite par son tick planifié, et une pose isolée n'est
+        // pas convertie par un simple updateShape de voisinage).
         let below_state = world.get_state_world(pos.0, pos.1 - 1, pos.2);
         let below_block = block_of_state(below_state);
-        if !is_cave_vines(below_block) {
+        let supported = cave_vines_can_survive(world, pos, state);
+        if supported && !is_cave_vines(below_block) {
             let mut rng = world.random_tick_rng;
             let age = rand_int(&mut rng, 25);
             world.random_tick_rng = rng;
