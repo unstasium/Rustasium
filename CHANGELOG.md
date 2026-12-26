@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### IA : `LookAtPlayerGoal<Mob>` (`Goal::LookAtMob`)
+- **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
+  `Goal::LookAtMob` ajouté à la priorité 10 des tables `Ravager`,
+  `Vindicator`, `Pillager`, `Evoker`, `Illusioner`, `Vex` et
+  `WanderingTrader` (drapeau LOOK, cadence réduite). `canUse` tire
+  `nextFloat() < 0.02` puis choisit le mob vivant le plus proche (hors soi,
+  `Mob.class`) dans la boîte gonflée `(portée, 3, portée)` via
+  `TargetingConditions::forNonCombat().range(portée)` (ligne de vue et
+  visibilité comprises), mesuré depuis les yeux ; `canContinueToUse` exige
+  cible vivante, `d² ≤ portée²`, `lookTime > 0` ; `start` arme
+  `reducedTickDelay(40 + rand(40))` = 20..39 ; `tick` mémorise la position
+  des yeux `getEyeY()` et décrémente `lookTime` ; `stop` efface cible et
+  compteur ; `update_head` vise cette position des yeux (prise en compte
+  dans l'ordre de priorité du regard).
+- **Portées** (`entity/ai/behaviors.rs`) : `look_at_mob_range` = 15 pour le
+  Pillager (`Pillager.java:72`), 8 pour les six autres (`Vex.java:95`,
+  `Vindicator.java:75`, `Evoker.java:60`, `Ravager.java:71`,
+  `Illusioner.java:70`, `WanderingTrader.java:79`).
+- **Tests** : `regard_vers_le_mob_le_plus_proche_et_probabilite_0_02`
+  (probabilité, choix du plus proche, `start`/`tick`/`stop`, portée,
+  position des yeux), `regard_vers_mob_actif_apres_tick_du_selecteur`
+  (démarrage réel via `tick_ctx_with_view`) ; `flags_et_requires_every_tick_vanilla`
+  et prières Vex mis à jour.
+
 ### Moteur : index `by_kind` du registre des block entities
 - **Registre** (`world/block_entity/mod.rs`) : `Registry::by_kind`
   (`BlockEntityKind → HashSet<Pos>`, type rendu `Hash`) maintenu par

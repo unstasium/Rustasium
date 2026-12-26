@@ -159,8 +159,11 @@
 //     `StriderGoToLavaGoal`/`StriderPathNavigation` (lave) sont portés ;
 //     les portes sont portées dans `mob.rs` (casse zombie en hard, ouverture
 //     villageois/vindicator/piglin) ;
-//   - **regard** : `LookAtPlayerGoal` cible le joueur seulement (les variantes
-//     `<Mob>` sont non portables) ; les portées par mob sont portées
+//   - **regard** : `LookAtPlayerGoal<Player>` cible le joueur ; le second
+//     `LookAtPlayerGoal<Mob>` (illagers, Vex, Ravager, marchand errant) est
+//     porté par `Goal::LookAtMob` (portée 8, 15 pour le Pillager, probabilité
+//     0.02, `forNonCombat` avec ligne de vue) ; la variante d'une sous-classe
+//     précise (`LookAtPlayerGoal<Strider>` 9) reste non portée ; les portées par mob sont portées
 //     (`look_at_player_range`), la probabilité par tick de sélecteur est
 //     celle de Java (`look_at_player_probability` : 0.02 par défaut, 1.0 pour
 //     pillager/evoker/vindicator/vex/illusioner) et `onlyHorizontal` (shulker,
@@ -343,6 +346,14 @@ pub enum Goal {
     RandomLookAround,
     /// Vanilla `LookAtPlayerGoal` (`LookAtPlayerGoal.java:862`).
     LookAtPlayer,
+    /// Vanilla second `LookAtPlayerGoal(this, Mob.class, ...)`
+    /// (`LookAtPlayerGoal.java`, Illagers/Vex/Ravager/marchand errant
+    /// priorité 10) : regarde le mob vivant le plus proche (hors soi) dans la
+    /// boîte gonflée `(portée, 3, portée)`, `TargetingConditions.forNonCombat()
+    /// .range(portée)` (ligne de vue comprise), probabilité par défaut 0.02
+    /// (`look_at_mob_range` : 15 pour le Pillager, 8 sinon), `getEyeY()` de la
+    /// cible, drapeau LOOK, sans `requiresUpdateEveryTick`.
+    LookAtMob,
     /// Vanilla `EnderMan.EndermanTakeBlockGoal` (`EnderMan.java:544-579`) :
     /// ramasse un bloc `ENDERMAN_HOLDABLE` et le porte (`carriedBlock`).
     TakeBlock,
@@ -511,7 +522,7 @@ impl GoalMeta for Goal {
             Goal::Wander => GoalFlags::MOVE,
             Goal::FlyingWander => GoalFlags::MOVE, // RandomStrollGoal.setFlags(MOVE)
             Goal::RandomLookAround => GoalFlags::MOVE | GoalFlags::LOOK,
-            Goal::LookAtPlayer => GoalFlags::LOOK,
+            Goal::LookAtPlayer | Goal::LookAtMob => GoalFlags::LOOK,
             Goal::TakeBlock | Goal::LeaveBlock => GoalFlags::NONE,
             Goal::SitWhenOrderedToGoal => GoalFlags::JUMP | GoalFlags::MOVE,
             Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
@@ -2159,6 +2170,7 @@ mod tests {
             (Goal::FlyingWander, GoalFlags::MOVE, false),
             (Goal::RandomLookAround, GoalFlags::MOVE | GoalFlags::LOOK, true),
             (Goal::LookAtPlayer, GoalFlags::LOOK, false),
+            (Goal::LookAtMob, GoalFlags::LOOK, false),
             (Goal::TakeBlock, GoalFlags::NONE, false), // aucun setFlags Java
             (Goal::LeaveBlock, GoalFlags::NONE, false), // aucun setFlags Java
             (
@@ -2346,7 +2358,11 @@ mod tests {
         );
         assert_eq!(
             priorities(MobKind::Vex),
-            vec![(0, Goal::Float), (9, Goal::LookAtPlayer)]
+            vec![
+                (0, Goal::Float),
+                (9, Goal::LookAtPlayer),
+                (10, Goal::LookAtMob),
+            ]
         );
         assert!(priorities(MobKind::Bat).is_empty());
         assert!(priorities(MobKind::Phantom).is_empty());

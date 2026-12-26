@@ -393,57 +393,65 @@ const WITCH: &[GoalSpec] = &[
 /// `Mob::tick_ravager`. Le passager (`getControllingPassenger`) est porté par
 /// `AiState::ravager_rider`/`Mob::ravager_ai_enabled` (`updateControlFlags`) ;
 /// le pilier tire à l'arbalète via `Mob::tick_rider`. Non portables :
-/// HoldGroundAttackGoal 3, LookAtPlayerGoal<Mob> 10, sélecteurs de cible de raid.
+/// HoldGroundAttackGoal 3, sélecteurs de cible de raid.
+/// `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`.
 const RAVAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(4, Goal::MeleeAttack),
     g(5, Goal::Wander),
     g(6, Goal::LookAtPlayer),
+    g(10, Goal::LookAtMob),
 ];
 
 /// Vindicator.java:61-... `VindicatorBreakDoorGoal` 1 et `RaiderOpenDoorGoal`
 /// 2 portés par la casse/ouverture de porte de `MeleeAttack` (hard) ;
 /// `VindicatorJohnnyAttackGoal` 4 est dans le `targetSelector` ; non portables :
-/// HoldGroundAttackGoal 3, LookAtPlayerGoal<Mob> 10.
+/// HoldGroundAttackGoal 3. `LookAtPlayerGoal<Mob>` 10 est porté par
+/// `Goal::LookAtMob`.
 const VINDICATOR: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(4, Goal::MeleeAttack),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
+    g(10, Goal::LookAtMob),
 ];
 
 /// Pillager.java:65-... `RangedCrossbowAttackGoal` 3 est porté par
 /// `Mob::crossbow_attack_tick` (armement 25, pause 20..39, tir 1.6).
-/// Non portables : HoldGroundAttackGoal 2, LookAtPlayerGoal<Mob> 10, raids.
+/// Non portables : HoldGroundAttackGoal 2, raids. `LookAtPlayerGoal<Mob>`
+/// 10 (portée 15, probabilité 0.02) est porté par `Goal::LookAtMob`.
 const PILLAGER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
+    g(10, Goal::LookAtMob),
 ];
 
 /// Evoker.java:50-66. Les sorts (`EvokerAttackSpellGoal` 5,
 /// `EvokerSummonSpellGoal` 4, `EvokerWololoSpellGoal` 6 et
 /// `EvokerCastingSpellGoal` 1) sont portés par l'automate dédié
 /// `Mob::tick_evoker` (durées et cooldowns Vanilla) ; `Avoid` 2, `Wander` 8 et
-/// `LookAtPlayer` 9 restent dans le sélecteur générique. Non portables :
-/// `LookAtPlayerGoal<Mob>` 10, sélecteurs de cible.
+/// `LookAtPlayer` 9 restent dans le sélecteur générique ; `LookAtMob` 10
+/// porte `LookAtPlayerGoal<Mob>`. Non portables : sélecteurs de cible.
 const EVOKER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(2, Goal::Avoid),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
+    g(10, Goal::LookAtMob),
 ];
 
 /// Illusioner.java:61-78. Les sorts (`SpellcasterCastingSpellGoal` 1,
 /// `IllusionerMirrorSpellGoal` 4, `IllusionerBlindnessSpellGoal` 5) et
 /// `RangedBowAttackGoal` 6 (arc) sont portés par l'automate dédié
 /// `Mob::tick_illusioner`/`Mob::ranged_attack_tick` ; `Float` 0, `Wander` 8 et
-/// `LookAtPlayer` 9 restent dans le sélecteur générique. Non portable :
-/// `LookAtPlayerGoal<Mob>` 10.
+/// `LookAtPlayer` 9 et `LookAtMob` 10 (`LookAtPlayerGoal<Mob>`) restent dans
+/// le sélecteur générique.
 const ILLUSIONER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(8, Goal::Wander),
     g(9, Goal::LookAtPlayer),
+    g(10, Goal::LookAtMob),
 ];
 
 /// Shulker.java:91-99. `ShulkerAttackGoal` 4 (pic 100, projectile de shulker,
@@ -505,15 +513,20 @@ const WITHER: &[GoalSpec] = &[
 /// limitée) sont portés par l'automate dédié `Mob::tick_vex` (hors sélecteur) ;
 /// `Float` 0 et `LookAtPlayer` 9 restent en table ; le ciblage
 /// `VexCopyOwnerTargetGoal` 2 est dans `T_VEX` (`Vex::owner` = uid de
-/// l'Évocateur). Non portable : `LookAtPlayerGoal<Mob>` 10.
-const VEX: &[GoalSpec] = &[g(0, Goal::Float), g(9, Goal::LookAtPlayer)];
+/// l'Évocateur). `LookAtPlayerGoal<Mob>` 10 est porté par `Goal::LookAtMob`.
+const VEX: &[GoalSpec] = &[
+    g(0, Goal::Float),
+    g(9, Goal::LookAtPlayer),
+    g(10, Goal::LookAtMob),
+];
 
 /// WanderingTrader.java:57-... `DespawnDelay` (48000 au spawn naturel,
 /// décrémenté hors commerce, `Mob::tick_ctx_with_view`) et le spawner
 /// (`world::wandering_trader`, `WanderingTraderSpawner`) sont portés.
 /// Non portables : UseItemGoal 0 (invisibilité), TradeWithPlayerGoal 1,
 /// LookAtTradingPlayerGoal 1, WanderToPositionGoal 2 (home),
-/// MoveTowardsRestrictionGoal 4, InteractGoal 9, LookAtPlayerGoal<Mob> 10.
+/// MoveTowardsRestrictionGoal 4, InteractGoal 9 ; `LookAtPlayerGoal<Mob>` 10
+/// est porté par `Goal::LookAtMob`.
 /// `Avoid` 1 porte les `AvoidEntityGoal`
 /// Zombie/Evoker/Vindicator/Vex/Pillager/Illusioner/Zoglin (l. 66-72, via
 /// `behaviors::avoid_specs`).
@@ -522,6 +535,7 @@ const WANDERING_TRADER: &[GoalSpec] = &[
     g(1, Goal::Avoid),
     g(1, Goal::Panic),
     g(8, Goal::Wander),
+    g(10, Goal::LookAtMob),
 ];
 
 /// Squid.java:51-54 (aussi GlowSquid, extends Squid) : `SquidRandomMovement`

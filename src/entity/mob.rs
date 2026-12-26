@@ -321,6 +321,9 @@ pub const LEFT_HANDED_SPAWN_CHANCE: f32 = 0.05;
 /// Distance par défaut du `LookAtPlayerGoal` (blocs) — 8.0 Vanilla ; les
 /// portées par mob passent par `ai::look_at_player_range` (vache 6, renard 24…).
 pub const LOOK_AT_PLAYER_RANGE: f32 = 8.0;
+/// Probabilité par tick de sélecteur du second `LookAtPlayerGoal<Mob>`
+/// (`LookAtPlayerGoal.DEFAULT_PROBABILITY = 0.02F`, toujours le défaut).
+pub const LOOK_AT_MOB_PROBABILITY: f32 = 0.02;
 /// Cooldown entre deux attaques (ticks) — Vanilla `MeleeAttackGoal.attackInterval`
 /// = 20 (MeleeAttackGoal.java:21).
 pub const ATTACK_COOLDOWN_TICKS: i32 = 20;
@@ -2900,6 +2903,11 @@ pub struct AiState {
     pub attack_cooldown: i32,
     /// `LookAtPlayerGoal.lookTime` (compteur `adjustedTickDelay(40+rand(40))`).
     pub look_at_time: i32,
+    /// `LookAtPlayerGoal<Mob>.lookAt` : cible mob du second but de regard
+    /// (`Goal::LookAtMob`) et position des yeux visée au dernier tick (pour
+    /// `update_head`).
+    pub look_at_target: Option<EntityId>,
+    pub look_at_target_eye: Option<Vector3<f32>>,
     /// `TemptGoal.calmDown` (`reducedTickDelay(100)` à l'arrêt).
     pub tempt_calm_down: i32,
     /// `TemptGoal.px`/`py`/`pz` et `pRotX`/`pRotY` : dernière position/rotation
@@ -3200,6 +3208,8 @@ impl AiState {
             horse_next_stand: -HORSE_AMBIENT_STAND_INTERVAL,
             attack_cooldown: 0,
             look_at_time: 0,
+            look_at_target: None,
+            look_at_target_eye: None,
             tempt_calm_down: 0,
             tempt_px: 0.0,
             tempt_py: 0.0,
@@ -25197,6 +25207,54 @@ impl Mob {
                 look && !(self.kind == MobKind::Fox
                     && (self.fox_is_faceplanted() || self.fox_is_interested()))
             }
+            Goal::LookAtMob => {
+                // `LookAtPlayerGoal.canUse`, branche `lookAtType != Player` :
+                // probabilité 0.02, puis `getNearestEntity(getEntitiesOfClass
+                // (Mob.class, bbox.inflate(range, 3, range)), forNonCombat()
+                // .range(range))` — le mob vivant le plus proche (hors soi)
+                // mesuré depuis les yeux du mob, ligne de vue comprise.
+                if rand01(&mut self.rng) >= LOOK_AT_MOB_PROBABILITY {
+                    self.ai.look_at_target = None;
+                    self.ai.look_at_target_eye = None;
+                    return false;
+                }
+                let range = behaviors::look_at_mob_range(self.kind);
+                let self_id = EntityId::mob(self.uid);
+                let self_snap = self.target_self_snapshot(world, view);
+                let search = self_snap.inflated_aabb(range, 3.0, range);
+                let conditions = TargetingConditions::for_non_combat().range(range as f64);
+                let eye = self.eye_position();
+                let mut best: Option<(EntityId, f32)> = None;
+                for cand in view.entities() {
+                    if cand.id == self_id
+                        || !TargetClass::Mob.matches(cand.kind)
+                        || !cand.alive
+                        || !super::ai::entity_view::aabb_intersects(
+                            &search,
+                            &cand.aabb(),
+                        )
+                    {
+                        continue;
+                    }
+                    if !self.target_conditions_test(
+                        &conditions,
+                        cand,
+                        world,
+                        player,
+                        view,
+                        view.difficulty,
+                    ) {
+                        continue;
+                    }
+                    let d2 = (cand.position - eye).magnitude2();
+                    if best.map_or(true, |(_, bd)| d2 < bd) {
+                        best = Some((cand.id, d2));
+                    }
+                }
+                self.ai.look_at_target = best.map(|(id, _)| id);
+                self.ai.look_at_target_eye = None;
+                self.ai.look_at_target.is_some()
+            }
             Goal::TakeBlock => self.enderman_take_block_can_use(),
             Goal::LeaveBlock => self.enderman_leave_block_can_use(),
             Goal::SitWhenOrderedToGoal => {
@@ -25716,6 +25774,22 @@ impl Mob {
                     .unwrap_or(false)
                     && self.ai.look_at_time > 0
             }
+            Goal::LookAtMob => {
+                // `LookAtPlayerGoal.canContinueToUse` : cible vivante,
+                // `distanceToSqr(lookAt) <= lookDistance²`, `lookTime > 0`.
+                let Some(id) = self.ai.look_at_target else {
+                    return false;
+                };
+                let Some(target) = view.find(id) else {
+                    return false;
+                };
+                if !target.alive {
+                    return false;
+                }
+                let range = behaviors::look_at_mob_range(self.kind);
+                (target.position - self.position).magnitude2() <= range * range
+                    && self.ai.look_at_time > 0
+            }
             Goal::TakeBlock => self.enderman_take_block_can_use(),
             Goal::LeaveBlock => self.enderman_leave_block_can_use(),
             Goal::SitWhenOrderedToGoal => self.sitting,
@@ -26010,12 +26084,12 @@ impl Mob {
                 self.ai.look_dir = Vector3::new(ang.cos(), 0.0, ang.sin());
                 self.ai.look_ticks = 20 + rand_int(&mut self.rng, 20) as i32;
             }
-            Goal::LookAtPlayer => {
+            Goal::LookAtPlayer | Goal::LookAtMob => {
                 // `LookAtPlayerGoal.start` (l. 88-90) :
                 // `adjustedTickDelay(40 + nextInt(40))` (requires false →
                 // `reducedTickDelay`).
                 self.ai.look_at_time = ai::adjusted_tick_delay(
-                    Goal::LookAtPlayer.requires_update_every_tick(),
+                    goal.requires_update_every_tick(),
                     40 + rand_int(&mut self.rng, 40) as i32,
                 );
             }
@@ -26334,6 +26408,13 @@ impl Mob {
             }
             Goal::LookAtPlayer => {
                 // `LookAtPlayerGoal.stop` (l. 92-94) : lookAt = null.
+                self.ai.look_at_time = 0;
+            }
+            Goal::LookAtMob => {
+                // `LookAtPlayerGoal.stop` : lookAt = null, lookTime remis par
+                // `start` au prochain démarrage.
+                self.ai.look_at_target = None;
+                self.ai.look_at_target_eye = None;
                 self.ai.look_at_time = 0;
             }
             Goal::ShulkerAttack => {
@@ -26665,6 +26746,20 @@ impl Mob {
                 // `--lookTime` (le regard est appliqué par `update_head`).
                 if player.is_some() {
                     self.ai.look_at_time -= 1;
+                }
+                None
+            }
+            Goal::LookAtMob => {
+                // `LookAtPlayerGoal.tick` branche `Mob` : si la cible est
+                // vivante, mémorise sa position des yeux (`getEyeY`) et
+                // `--lookTime` ; `update_head` applique le regard.
+                if let Some(id) = self.ai.look_at_target {
+                    if let Some(t) = view.find(id) {
+                        if t.alive {
+                            self.ai.look_at_target_eye = Some(t.eye_position());
+                            self.ai.look_at_time -= 1;
+                        }
+                    }
                 }
                 None
             }
@@ -29231,6 +29326,15 @@ impl Mob {
         {
             // `FollowMobGoal.tick` : `lookControl.setLookAt(followingMob, 10,
             // maxHeadXRot)`.
+            let eye = self.eye_position();
+            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+        } else if let Some(target_eye) = self
+            .ai
+            .look_at_target_eye
+            .filter(|_| self.ai.goal_is_active(Goal::LookAtMob))
+        {
+            // `LookAtPlayerGoal.tick` (branche `Mob`, onlyHorizontal faux) :
+            // `setLookAt(lookAt.x, lookAt.getEyeY(), lookAt.z)`.
             let eye = self.eye_position();
             (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
         } else if look_at_player {
@@ -41578,6 +41682,149 @@ mod brain_v3_tests {
             "distance finale = {}",
             a.position.x - b.position.x
         );
+    }
+
+    // ── Regard vers un mob (`LookAtPlayerGoal<Mob>` → `Goal::LookAtMob`) ────
+
+    fn graine_probabilite_regard(sous_seuil: bool) -> u32 {
+        for s in 1..100_000u32 {
+            let mut r = s;
+            let v = crate::entity::rand01(&mut r);
+            if (v < LOOK_AT_MOB_PROBABILITY) == sous_seuil {
+                return s;
+            }
+        }
+        unreachable!("aucune graine trouvée")
+    }
+
+    #[test]
+    fn regard_vers_le_mob_le_plus_proche_et_probabilite_0_02() {
+        let world = flat_world();
+        let mut evoker = spawn(MobKind::Evoker, 8.5, 300.0, 8.5);
+        let near = spawn(MobKind::Cow, 12.5, 300.0, 8.5);
+        let far = spawn(MobKind::Sheep, 15.5, 300.0, 8.5);
+        let view = EntityView::capture(
+            &[evoker.clone(), near.clone(), far.clone()],
+            None,
+            Some(&world),
+            2,
+        );
+
+        // Tirage >= 0.02 : but refusé, aucune cible.
+        evoker.rng = graine_probabilite_regard(false);
+        assert!(!evoker.goal_can_use(
+            &world,
+            Goal::LookAtMob,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        assert_eq!(evoker.ai.look_at_target, None);
+
+        // Tirage < 0.02 : cible = mob vivant le plus proche (vache à 4 blocs).
+        evoker.rng = graine_probabilite_regard(true);
+        assert!(evoker.goal_can_use(
+            &world,
+            Goal::LookAtMob,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        assert_eq!(
+            evoker.ai.look_at_target,
+            Some(EntityId::mob(near.uid)),
+            "le mob le plus proche (hors soi) est choisi"
+        );
+        let mut world_mut = world;
+        evoker.goal_start(&mut world_mut, Goal::LookAtMob, None, false, &view);
+        assert!(evoker.goal_can_continue(
+            &world_mut,
+            Goal::LookAtMob,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        assert!(
+            (20..=39).contains(&evoker.ai.look_at_time),
+            "lookTime={}",
+            evoker.ai.look_at_time
+        );
+        let before = evoker.ai.look_at_time;
+        evoker.goal_tick(
+            &mut world_mut,
+            Goal::LookAtMob,
+            None,
+            false,
+            false,
+            2,
+            &view,
+        );
+        assert_eq!(evoker.ai.look_at_time, before - 1);
+        let expected_eye = view.find(EntityId::mob(near.uid)).unwrap().eye_position();
+        assert_eq!(evoker.ai.look_at_target_eye, Some(expected_eye));
+
+        // `stop` efface la cible et le compteur.
+        evoker.goal_stop(Goal::LookAtMob);
+        assert_eq!(evoker.ai.look_at_target, None);
+        assert_eq!(evoker.ai.look_at_target_eye, None);
+        assert_eq!(evoker.ai.look_at_time, 0);
+        assert!(!evoker.goal_can_continue(
+            &world_mut,
+            Goal::LookAtMob,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+
+        // Hors portée (Evoker 8 blocs) : continuation refusée.
+        evoker.ai.look_at_target = Some(EntityId::mob(near.uid));
+        evoker.ai.look_at_time = 10;
+        let mut far_view_mobs = vec![evoker.clone()];
+        let mut moved = near.clone();
+        moved.position = Vector3::new(25.5, 300.0, 8.5);
+        far_view_mobs.push(moved);
+        let view_far =
+            EntityView::capture(&far_view_mobs, None, Some(&world_mut), 2);
+        assert!(!evoker.goal_can_continue(
+            &world_mut,
+            Goal::LookAtMob,
+            false,
+            None,
+            false,
+            &view_far,
+            2
+        ));
+        // Portée du second regard : 15 pour le Pillager, 8 pour les autres.
+        assert_eq!(crate::entity::ai::behaviors::look_at_mob_range(MobKind::Pillager), 15.0);
+        assert_eq!(crate::entity::ai::behaviors::look_at_mob_range(MobKind::Evoker), 8.0);
+    }
+
+    #[test]
+    fn regard_vers_mob_actif_apres_tick_du_selecteur() {
+        let mut world = flat_world();
+        let mut evoker = spawn(MobKind::Evoker, 8.5, 300.0, 8.5);
+        let cow = spawn(MobKind::Cow, 12.5, 300.0, 8.5);
+        let mut seen = false;
+        for _ in 0..400 {
+            let mobs = [evoker.clone(), cow.clone()];
+            let view = EntityView::capture(&mobs, None, Some(&world), 2);
+            evoker.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if evoker.ai.goal_selector.is_running_goal(&Goal::LookAtMob) {
+                assert_eq!(evoker.ai.look_at_target, Some(EntityId::mob(cow.uid)));
+                assert!(evoker.ai.look_at_target_eye.is_some());
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "le but de regard vers un mob doit finir par démarrer (p=0.02/tick)");
     }
 
 }

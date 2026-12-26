@@ -1339,6 +1339,17 @@ pub const fn look_at_player_only_horizontal(kind: MobKind) -> bool {
     matches!(kind, MobKind::Shulker)
 }
 
+/// Portée du second `LookAtPlayerGoal(this, Mob.class, ...)` (Illagers,
+/// Vex, Ravager, marchand errant) : 15 pour le Pillager (Pillager.java:72),
+/// 8 pour tous les autres (Vex.java:95, Vindicator.java:75, Evoker.java:60,
+/// Ravager.java:71, Illusioner.java:70, WanderingTrader.java:79).
+pub fn look_at_mob_range(kind: MobKind) -> f32 {
+    match kind {
+        MobKind::Pillager => 15.0,
+        _ => 8.0,
+    }
+}
+
 /// Probabilité par tick de sélecteur de `LookAtPlayerGoal`
 /// (`LookAtPlayerGoal.DEFAULT_PROBABILITY = 0.02F`, LookAtPlayerGoal.java:20) ;
 /// surchargée à `1.0F` par `Pillager` (Pillager.java:71), `Vex`
