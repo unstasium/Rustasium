@@ -739,8 +739,12 @@ impl World {
     ///
     /// Le **pré-filtre par palette** (équivalent `LevelChunkSection.maybeHas`)
     /// évite de tirer des positions dans un chunk sans bloc réagissant aux
-    /// random ticks ; [`World::random_tick_samples`] compte les positions
-    /// réellement tirées (diagnostic et tests de taux).
+    /// random ticks, et le cache paresseux par section
+    /// (`Chunk::section_has_candidates`) reproduit `isRandomlyTicking` de
+    /// Vanilla : seules les sections 16³ contenant un bloc candidat tirent
+    /// `randomTickSpeed` positions (les sections vides ou minérales ne
+    /// consomment ni tirages RNG ni lectures) ; [`World::random_tick_samples`]
+    /// compte les positions réellement tirées (diagnostic et tests de taux).
     pub(crate) fn random_tick_pass(&mut self, rng: &mut u32, crop_only: bool) -> Vec<ChunkKey> {
         let mut dirty: Vec<ChunkKey> = Vec::new();
         if !is_installed() || self.random_tick_speed == 0 {
@@ -783,7 +787,13 @@ impl World {
                 if !chunk.contains_any_block_sorted(candidates) {
                     continue;
                 }
+                let candidate_slot = usize::from(crop_only);
                 for section in 0..SECTIONS_PER_CHUNK {
+                    // `LevelChunkSection.isRandomlyTicking()` : une section
+                    // sans bloc candidat ne tire aucune position (ni RNG).
+                    if !chunk.section_has_candidates(section, candidate_slot, candidates) {
+                        continue;
+                    }
                     for _ in 0..self.random_tick_speed {
                         let x = rand_int(rng, CHUNK_SIZE_X as u32) as usize;
                         let y = section * SECTION_HEIGHT
@@ -1254,6 +1264,10 @@ mod tests {
         let key = (0, 0);
         world.get_or_create_chunk(key.0, key.1);
         let seed_state = state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        // Vide le terrain généré : seules les sections 0 et 1 seront candidates.
+        for section in 0..SECTIONS_PER_CHUNK {
+            fill_section(&world, key, 0, section);
+        }
         for section in 0..2 {
             fill_section(&world, key, seed_state, section);
         }
@@ -1272,8 +1286,81 @@ mod tests {
         );
         assert_eq!(
             world.random_tick_samples - samples_before,
-            3 * SECTIONS_PER_CHUNK as u64,
-            "3 tirages par section du chunk"
+            3 * 2,
+            "3 tirages par section contenant un candidat (N = 2 sections cultivées)"
+        );
+    }
+
+    /// `LevelChunkSection.isRandomlyTicking()` : seules les sections qui
+    /// contiennent un bloc candidat tirent des positions ; l'invalidation par
+    /// `set_state` recalcule le cache de la section modifiée, et le créneau
+    /// `crop_only` (`tick_crops`) a son propre masque.
+    #[test]
+    fn random_tick_sections_candidates_et_invalidation() {
+        data();
+        let mut world = World::with_seed(12);
+        let key = (0, 0);
+        world.get_or_create_chunk(key.0, key.1);
+        let wheat = state_with(BLOCK_WHEAT, &[("age", "0")]).unwrap();
+        let stone = crate::world::block::default_state(BLOCK_STONE);
+        let leaves = crate::world::block::default_state(BLOCK_OAK_LEAVES);
+        // Vide le terrain généré pour ne garder que les sections posées ici.
+        for section in 0..SECTIONS_PER_CHUNK {
+            fill_section(&world, key, 0, section);
+        }
+        // Section 5 : blé ; section 2 : pierre (non candidate) ; section 20 :
+        // feuilles (candidate aux random ticks, pas aux cultures).
+        fill_section(&world, key, wheat, 5);
+        fill_section(&world, key, stone, 2);
+        fill_section(&world, key, leaves, 20);
+        world.set_random_tick_speed(3);
+        world.simulation_center = Some(key);
+        world.simulation_distance = 0;
+
+        let s0 = world.random_tick_samples;
+        world.tick_random();
+        assert_eq!(
+            world.random_tick_samples - s0,
+            3 * 2,
+            "seules les sections 5 (blé) et 20 (feuilles) tirent 3 positions"
+        );
+
+        // `tick_crops` : seul le blé de la section 5 compte (les feuilles ne
+        // sont pas des cultures) → 3 tirages.
+        let mut rng = 99u32;
+        let s0 = world.random_tick_samples;
+        world.tick_crops_seeded(&mut rng);
+        assert_eq!(
+            world.random_tick_samples - s0,
+            3,
+            "crop_only : seule la section 5 (blé) est candidate"
+        );
+
+        // Retrait du blé : la section 5 est invalidée et ne tire plus rien ;
+        // il reste les feuilles de la section 20 (3 tirages).
+        {
+            let arc = world.chunks[&key].clone();
+            let mut chunk = arc.lock().unwrap();
+            for y in 5 * SECTION_HEIGHT..(5 + 1) * SECTION_HEIGHT {
+                for z in 0..CHUNK_SIZE_Z {
+                    for x in 0..CHUNK_SIZE_X {
+                        chunk.set_state(x, y, z, 0);
+                    }
+                }
+            }
+        }
+        let s0 = world.random_tick_samples;
+        world.tick_random();
+        assert_eq!(world.random_tick_samples - s0, 3, "section 5 vide : sautée");
+
+        // Ajout d'un candidat dans une section auparavant vide (section 10).
+        fill_section(&world, key, wheat, 10);
+        let s0 = world.random_tick_samples;
+        world.tick_random();
+        assert_eq!(
+            world.random_tick_samples - s0,
+            3 * 2,
+            "section 10 nouvellement candidate recomptée"
         );
     }
 

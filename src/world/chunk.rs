@@ -215,6 +215,15 @@ pub struct Chunk {
     /// Bit `sy` à 1 si la section 16³ contient au moins un bloc non-air.
     /// Évite de scanner 98 304 voxels pour trouver les sections vides.
     section_non_air: u32,
+    /// Cache paresseux par section de `LevelChunkSection.isRandomlyTicking`
+    /// (`maybeHas`), indexé par `slot` (0 = blocs réagissant aux random ticks,
+    /// 1 = cultures seules pour `World::tick_crops`) : bit `sy` de `known` à 1
+    /// si la section a été analysée, bit `sy` de `candidates` à 1 si elle
+    /// contient au moins un bloc candidat. Invalidé pour la section touchée à
+    /// chaque `set_state` ; un chunk neuf/importé part avec `known = 0` et
+    /// calcule chaque section à la demande (4 096 indices, palette pré-filtrée).
+    rt_section_known: [u32; 2],
+    rt_section_candidates: [u32; 2],
     /// La lumière du chunk a-t-elle déjà été **calculée** (`flush_light`) ?
     /// `false` = la valeur par défaut (`FULL_SKY`) n'est qu'un provisoire.
     light_init: bool,
@@ -281,6 +290,8 @@ impl Chunk {
             // recalcul au premier `flush_light`.
             light: vec![FULL_SKY; VOXEL_COUNT].into_boxed_slice(),
             section_non_air: 0,
+            rt_section_known: [0; 2],
+            rt_section_candidates: [0; 2],
             light_init: false,
             light_stale: false,
             chunk_x,
@@ -367,6 +378,8 @@ impl Chunk {
             indices16,
             palette_index16,
             section_non_air,
+            rt_section_known: [0; 2],
+            rt_section_candidates: [0; 2],
             light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
             light_init: false,
             light_stale: false,
@@ -566,6 +579,58 @@ impl Chunk {
         sy < 32 && self.section_non_air & (1u32 << sy) == 0
     }
 
+    /// La section `sy` contient-elle au moins un bloc de `sorted_block_ids`
+    /// (liste triée) ? Équivalent paresseux et mémorisé de
+    /// `LevelChunkSection.isRandomlyTicking` (`maybeHas` sur la palette de la
+    /// section) : `slot` 0 = candidats aux random ticks, 1 = cultures seules.
+    ///
+    /// La première interrogation d'une section scanne ses 4 096 indices avec
+    /// une table `palette -> bool` (≤ 256 entrées en mode 8 bits) ; les
+    /// suivantes sont O(1). `set_state` invalide la section modifiée.
+    pub fn section_has_candidates(
+        &mut self,
+        sy: usize,
+        slot: usize,
+        sorted_block_ids: &[u16],
+    ) -> bool {
+        if sy >= 32 || slot >= 2 || sorted_block_ids.is_empty() {
+            return false;
+        }
+        let bit = 1u32 << sy;
+        if self.rt_section_known[slot] & bit != 0 {
+            return self.rt_section_candidates[slot] & bit != 0;
+        }
+        let mut found = false;
+        if self.section_non_air & bit != 0 {
+            let pal_ok: Vec<bool> = self
+                .palette
+                .iter()
+                .map(|&state| {
+                    sorted_block_ids
+                        .binary_search(&block_of_state(state))
+                        .is_ok()
+                })
+                .collect();
+            let start = sy * 4096;
+            let end = start + 4096;
+            found = match &self.indices16 {
+                Some(indices16) => indices16[start..end]
+                    .iter()
+                    .any(|&idx| pal_ok[idx as usize]),
+                None => self.indices[start..end]
+                    .iter()
+                    .any(|&idx| pal_ok[idx as usize]),
+            };
+        }
+        self.rt_section_known[slot] |= bit;
+        if found {
+            self.rt_section_candidates[slot] |= bit;
+        } else {
+            self.rt_section_candidates[slot] &= !bit;
+        }
+        found
+    }
+
     /// Coordonnée `y` locale du **plus haut bloc non-air** de la colonne
     /// `(x, z)` (premier bloc non-air en partant du haut, comme le heightmap
     /// `WORLD_SURFACE`), ou `None` si la colonne est vide.
@@ -615,6 +680,9 @@ impl Chunk {
             let old = self.get_at(i);
             if old != state {
                 self.set_at(i, state);
+                let section_bit = !(1u32 << (i / (16 * 16 * 16)));
+                self.rt_section_known[0] &= section_bit;
+                self.rt_section_known[1] &= section_bit;
                 if light_props_differ(old, state) {
                     self.light_stale = true;
                 }

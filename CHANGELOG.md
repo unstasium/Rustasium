@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur : random ticks par section candidate (`isRandomlyTicking`) et cache invalidé par édition
+- **Cache par section** (`world/chunk.rs`) : `Chunk` mémorise pour chaque
+  section 16³ (deux créneaux : candidats random ticks généraux / cultures
+  seules de `tick_crops`) si son `maybeHas` est vrai (`section_has_candidates`,
+  calcul paresseux à la première interrogation : palette pré-filtrée en
+  `Vec<bool>` puis 4 096 indices, O(1) ensuite). `Chunk::set_state` invalide
+  uniquement la section modifiée ; `Chunk::new`/`from_states` partent sans
+  cache.
+- **Boucle random ticks** (`world/tick.rs::random_tick_pass`) : seules les
+  sections contenant un bloc candidat tirent `randomTickSpeed` positions, comme
+  `LevelChunkSection.isRandomlyTicking()` dans `ServerLevel.tickChunk` ; les
+  sections vides ou minérales ne consomment plus ni tirages RNG ni lectures.
+  Un chunk typique passe de 72 à 3 tirages par tick (÷24 d'échantillons) ; la
+  croissance d'une culture isolée retrouve le taux Vanilla.
+- **Tests** : `random_tick_sections_candidates_et_invalidation` (sections blé /
+  pierre / feuilles, créneau `crop_only`, retrait puis ajout de candidat
+  invalidant le cache), `random_tick_taux_par_section_partiel` ajusté
+  (3 × 2 sections cultivées au lieu de 3 × 24) ; suites `random_tick` (15) et
+  `world::chunk::` (27 + 1 ignoré) vertes.
+
 
 ### IA : `FloatGoal` 0,8, `TemptGoal.canScare`, `LookAtPlayer.onlyHorizontal` et `FollowMobGoal` du perroquet
 - **Nage (`Float`)** (`entity/mob.rs`) : `FloatGoal.tick` / `Swim.tick` tire
