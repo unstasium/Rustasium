@@ -3695,6 +3695,8 @@ impl App {
                     let height = self.mobs[index].height();
                     self.mobs[index].kind = MobKind::Cow;
                     self.mobs[index].variants.mooshroom = None;
+                    self.mobs[index].variants.mooshroom_effect_id = None;
+                    self.mobs[index].variants.mooshroom_effect_duration = 0;
                     if let Some(a) = &mut self.audio {
                         a.play_named(
                             "entity.mooshroom.shear",

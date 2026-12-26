@@ -232,8 +232,14 @@
 //   · **blocs non liquides remplacés par un seau** : les drops
 //     (`destroyBlock(pos, true)`) ne sont pas émis ; `SimpleWaterloggedBlock`
 //     dont le bloc ne survit plus après `waterlogged=false` n'est pas cassé ;
-//   · **tonte manuelle par le joueur** (cisailles en main, hors distributeur)
-//     n'est pas portée ; les catégories audio restent `Blocks` uniformes.
+//   · **tonte manuelle par le joueur** (cisailles en main, hors distributeur) :
+//     portée par `App::try_shear_nearest_sheep` (mouton, vache champignon,
+//     golem de neige) ; les catégories audio du distributeur restent `Blocks`
+//     uniformes (la tonte manuelle joue en `PLAYERS`).
+//   · **effet de la vache champignon brune** (`EffectId`/`EffectDuration`
+//     NBT) : lu/écrit, persisté et utilisé par le bol (`suspicious_stew`) ;
+//     le distributeur ne donne pas de fleur (comportement Vanilla : aucune
+//     entrée `MushroomCow` dans `DispenseItemBehavior`).
 use cgmath::{InnerSpace, Vector3};
 
 use crate::entity::mob::projectile::{self, ProjectileKind};

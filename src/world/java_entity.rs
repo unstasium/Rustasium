@@ -2451,6 +2451,16 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
             if let Some(name) = raw.get("Type").and_then(Tag::as_str) {
                 v.mooshroom = Some(MooshroomVariant::from_name(name));
             }
+            // `MushroomCow.readAdditionalSaveData` : `EffectId` (MobEffect.byId,
+            // id inconnu → null) et `EffectDuration`.
+            if let Some(id) = raw.get("EffectId").and_then(nbt_int) {
+                if crate::minecraft_data::mob_effect_name(id).is_some() {
+                    v.mooshroom_effect_id = Some(id);
+                }
+            }
+            if let Some(duration) = raw.get("EffectDuration").and_then(nbt_int) {
+                v.mooshroom_effect_duration = duration;
+            }
         }
         MobKind::Frog => {
             if let Some(name) = raw.get("variant").and_then(Tag::as_str) {
@@ -2732,6 +2742,15 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
                     "Type",
                     Tag::String(v.mooshroom.unwrap_or_default().name().to_string()),
                 );
+            }
+            // `MushroomCow.addAdditionalSaveData` : `EffectId`/`EffectDuration`
+            // écrits seulement quand `effect != null`.
+            if let Some(id) = v.mooshroom_effect_id {
+                nbt.set("EffectId", Tag::Int(id));
+                nbt.set("EffectDuration", Tag::Int(v.mooshroom_effect_duration));
+            } else {
+                nbt.remove("EffectId");
+                nbt.remove("EffectDuration");
             }
         }
         MobKind::Panda => {
@@ -6174,11 +6193,31 @@ mod tests {
         assert_eq!(trader.variants.llama_trader, Some(true));
 
         let mut mooshroom = mob_of(MobKind::Mooshroom);
-        apply_variant_nbt(
-            &compound(&[("Type", Tag::String("brown".to_string()))]),
-            &mut mooshroom,
-        );
+        let moo_raw = compound(&[
+            ("Type", Tag::String("brown".to_string())),
+            ("EffectId", Tag::Int(16)),
+            ("EffectDuration", Tag::Int(100)),
+        ]);
+        apply_variant_nbt(&moo_raw, &mut mooshroom);
         assert_eq!(mooshroom.variants.mooshroom, Some(MooshroomVariant::Brown));
+        assert_eq!(mooshroom.variants.mooshroom_effect_id, Some(16));
+        assert_eq!(mooshroom.variants.mooshroom_effect_duration, 100);
+        let out = mob_entity_nbt(Some(&moo_raw), [1, 2, 3, 4], &mooshroom);
+        assert_eq!(out.get("EffectId").and_then(Tag::as_i32), Some(16));
+        assert_eq!(out.get("EffectDuration").and_then(Tag::as_i32), Some(100));
+        // Effet vidé (bol) : les deux clés sont retirées à l'export.
+        mooshroom.variants.mooshroom_effect_id = None;
+        mooshroom.variants.mooshroom_effect_duration = 0;
+        let out = mob_entity_nbt(Some(&moo_raw), [1, 2, 3, 4], &mooshroom);
+        assert!(out.get("EffectId").is_none());
+        assert!(out.get("EffectDuration").is_none());
+        // Id d'effet inconnu : `MobEffect.byId` null, ignoré.
+        let mut invalid = mob_of(MobKind::Mooshroom);
+        apply_variant_nbt(
+            &compound(&[("EffectId", Tag::Int(999))]),
+            &mut invalid,
+        );
+        assert_eq!(invalid.variants.mooshroom_effect_id, None);
 
         // Panda : `MainGene`/`HiddenGene` relus et réécrits.
         let mut panda = mob_of(MobKind::Panda);

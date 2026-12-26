@@ -1,6 +1,46 @@
 ## [Unreleased]
 
 
+### Entités : vache champignon brune (fleurs → ragoût suspect), tonte étendue (mooshroom, golem de neige)
+- **Fleurs sur vache champignon brune** (`MushroomCow.mobInteract`,
+  l.116-141 ; `app/mobs.rs::try_feed_brown_mooshroom`, appelé par
+  `App::try_use_item` après le bol) : une fleur de `#minecraft:small_flowers`
+  (table `container::suspicious_stew::flower_stew_effect`, 14 fleurs) sur une
+  mooshroom brune à portée mémorise l'effet (`MobVariantData::
+  mooshroom_effect_id`/`mooshroom_effect_duration`), consomme 1 fleur hors
+  créatif, émet 4 particules `EFFECT` (`x + rand/2`, `y + 0.5`, `z + rand/2`,
+  vélocité Y `rand/5`) et joue `entity.mooshroom.eat` (volume 2,0, NEUTRE) ;
+  si un effet est déjà présent, 2 particules `SMOKE` et fleur conservée.
+  Variante rouge ou item hors tag → `PASS`.
+- **Bol** (`try_bowl_nearest_mooshroom`) : si un effet est mémorisé, rend un
+  `suspicious_stew` avec `Effects: [{EffectId, EffectDuration}]`, vide
+  l'effet et joue `entity.mooshroom.suspicious_milk` (au lieu de
+  `mushroom_stew` + `entity.mooshroom.milk`).
+- **Tonte manuelle étendue** (`try_shear_nearest_sheep`, `Shearable`) :
+  cisailles sur mooshroom adulte → son `entity.mooshroom.shear` (PLAYERS),
+  conversion en `Cow` (variante et effet effacés), 5 champignons rouge/brun à
+  `y + bbHeight` (`new ItemEntity`, sans délai de ramassage), `GameEvent.SHEAR`,
+  durabilité −1 ; bébé → `PASS`. Cisailles sur golem de neige avec citrouille
+  → `snow_golem_pumpkin = Some(false)`, `carved_pumpkin` lâchée à `y + 1.7`
+  (`spawnAtLocation(…, 1.7F)`), son `entity.snow_golem.shear` (PLAYERS),
+  `GameEvent.SHEAR`, durabilité −1 ; sans citrouille → `PASS`. Le distributeur
+  efface aussi l'effet mémorisé lors de la tonte d'une mooshroom.
+- **Persistance** : `EffectId`/`EffectDuration` lus et réécrits en NBT Java
+  (`apply_variant_nbt`/`write_variant_tags`, id inconnu ignoré) et dans les
+  sauvegardes natives (`SavedMobVariants::mooshroom_effect_id`/
+  `mooshroom_effect_duration`).
+- **Tests** : `fleurs_mooshroom_brune_ragoût_suspect_et_tonte_etendue`
+  (coquelicot → effet 16/100 ticks + 4 `EFFECT`, seconde fleur → 2 `SMOKE`
+  sans consommation, bol → `suspicious_stew` avec `Effects`, mooshroom rouge
+  `PASS`, tonte → vache + 5 champignons bruns à `y + 1,4` sans délai, bébé
+  `PASS`, golem de neige → citrouille à `y + 1,7` puis `PASS`),
+  `variantes_numeriques_et_templates` étendu (aller-retour NBT
+  `EffectId`/`EffectDuration`, retrait à l'effet vidé, id inconnu ignoré) ;
+  suites `world::java_entity::tests` (53), `saves::tests` (57),
+  `dispenser_shears_mooshroom_and_snow_golem_via_app`, `traite_vache_mooshroom_et_bol`
+  et `cisailles_tondent_mouton_adulte` vertes.
+
+
 ### Joueur : mort fidèle (chute de l'inventaire, malédiction de disparition, orbes d'XP)
 - **Chute de l'inventaire** (`app/mod.rs`, `app/containers.rs`) :
   `App::check_player_death` reproduit `ServerPlayer.die` →

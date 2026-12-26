@@ -2210,6 +2210,10 @@ pub struct SavedMobVariants {
     pub llama_trader: Option<bool>,
     pub wolf_collar: Option<String>,
     pub mooshroom: Option<String>,
+    /// `MushroomCow.effect` : id numérique `MobEffect` (`EffectId` NBT).
+    pub mooshroom_effect_id: Option<i32>,
+    /// `MushroomCow.effectDuration` en ticks (`EffectDuration` NBT).
+    pub mooshroom_effect_duration: Option<i32>,
     pub snow_golem_pumpkin: Option<bool>,
     /// Panda : gènes `MainGene`/`HiddenGene` (noms Vanilla).
     pub panda_main_gene: Option<String>,
@@ -3207,6 +3211,10 @@ impl SavedMobVariants {
             llama_trader: v.llama_trader,
             wolf_collar: v.wolf_collar.map(sheep_color_name),
             mooshroom: v.mooshroom.map(|m| m.name().to_string()),
+            mooshroom_effect_id: v.mooshroom_effect_id,
+            mooshroom_effect_duration: v
+                .mooshroom_effect_id
+                .map(|_| v.mooshroom_effect_duration),
             snow_golem_pumpkin: v.snow_golem_pumpkin,
             panda_main_gene: v.panda_main_gene.map(|g| g.name().to_string()),
             panda_hidden_gene: v.panda_hidden_gene.map(|g| g.name().to_string()),
@@ -3306,6 +3314,8 @@ impl SavedMobVariants {
         out.llama_trader = self.llama_trader;
         out.wolf_collar = self.wolf_collar.as_deref().and_then(sheep_color_from);
         out.mooshroom = self.mooshroom.as_deref().map(MooshroomVariant::from_name);
+        out.mooshroom_effect_id = self.mooshroom_effect_id;
+        out.mooshroom_effect_duration = self.mooshroom_effect_duration.unwrap_or(0);
         out.snow_golem_pumpkin = self.snow_golem_pumpkin;
         out.panda_main_gene = self
             .panda_main_gene

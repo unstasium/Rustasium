@@ -7716,6 +7716,11 @@ impl App {
         if self.try_bowl_nearest_mooshroom() {
             return true;
         }
+        // Mooshroom brune : fleur (`#small_flowers`) → effet mémorisé pour le
+        // ragoût suspect (`MushroomCow.mobInteract`, l.116-141).
+        if self.try_feed_brown_mooshroom() {
+            return true;
+        }
         let stack = self.inventory.selected_stack();
         if stack.is_empty() {
             return false;

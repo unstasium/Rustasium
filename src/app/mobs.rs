@@ -7326,15 +7326,24 @@ impl App {
         false
     }
 
-    /// `Sheep.mobInteract` (Sheep.java:234-250) : cisailles sur le mouton le
-    /// plus proche à portée (≤ 3 blocs, 5 en créatif).
+    /// `mobInteract` des entités `Shearable` (cisailles en main, hors
+    /// distributeur) : `Sheep.mobInteract` (Sheep.java:234-250),
+    /// `MushroomCow.mobInteract` (MushroomCow.java:106-114) et
+    /// `SnowGolem.mobInteract` (SnowGolem.java:132-143). Cible l'entité
+    /// tondable la plus proche à portée (≤ 3 blocs, 5 en créatif).
     ///
-    /// Adulte non tondu (`readyForShearing`) → `shear` : `sheared=true`,
-    /// 1 + rand(3) laines de sa couleur lâchées au sol (une entité chacune),
-    /// son `entity.sheep.shear` (`SoundSource.PLAYERS`), `GameEvent.SHEAR`,
-    /// durabilité −1. Mouton déjà tondu ou bébé → `InteractionResult.CONSUME`
-    /// (clic consommé sans effet, sans usure). `false` si aucune cible ou item
-    /// différent de cisailles.
+    /// · **Mouton** : adulte non tondu → `shear`, 1 + rand(3) laines de sa
+    ///   couleur, son `entity.sheep.shear` (`PLAYERS`), durabilité −1 ;
+    ///   déjà tondu ou bébé → `CONSUME` sans effet ni usure.
+    /// · **Vache champignon** : adulte (`readyForShearing`) → son
+    ///   `entity.mooshroom.shear`, remplacement par une vache (`kind = Cow`,
+    ///   variante et effet effacés), 5 champignons de sa variante à
+    ///   `y + bbHeight` (`getY(1.0)`), `new ItemEntity` sans délai de
+    ///   ramassage, `GameEvent.SHEAR`, durabilité −1 ; bébé → `PASS`.
+    /// · **Golem de neige** : avec citrouille → son
+    ///   `entity.snow_golem.shear`, `snow_golem_pumpkin = Some(false)`,
+    ///   `carved_pumpkin` lâchée à `y + 1.7` (`spawnAtLocation(…, 1.7F)`),
+    ///   `GameEvent.SHEAR`, durabilité −1 ; sans citrouille → `PASS`.
     pub fn try_shear_nearest_sheep(&mut self) -> bool {
         if !self.game_mode.can_interact() {
             return false;
@@ -7356,7 +7365,9 @@ impl App {
         };
         let mut best: Option<(usize, f32)> = None;
         for (i, mob) in self.mobs.iter().enumerate() {
-            if mob.kind != MobKind::Sheep || mob.is_dead() {
+            if !matches!(mob.kind, MobKind::Sheep | MobKind::Mooshroom | MobKind::SnowGolem)
+                || mob.is_dead()
+            {
                 continue;
             }
             let d2 = (mob.position - p).magnitude2();
@@ -7367,23 +7378,123 @@ impl App {
         let Some((i, _)) = best else {
             return false;
         };
-        let ready = !self.mobs[i].baby
-            && !self.mobs[i].variants.sheep_sheared.unwrap_or(false);
-        if !ready {
-            // `InteractionResult.CONSUME` : clic absorbé, aucun changement.
-            return true;
-        }
+        let kind = self.mobs[i].kind;
         let pos = self.mobs[i].position;
-        let color = self.mobs[i].variants.sheep_color.unwrap_or_default();
-        self.mobs[i].variants.sheep_sheared = Some(true);
-        if let Some(a) = &mut self.audio {
-            a.play_named(
-                "entity.sheep.shear",
-                crate::audio::SoundCategory::Player,
-                [pos.x, pos.y + 0.5, pos.z],
-                1.0,
-                1.0,
-            );
+        let height = self.mobs[i].height();
+        match kind {
+            MobKind::Sheep => {
+                let ready = !self.mobs[i].baby
+                    && !self.mobs[i].variants.sheep_sheared.unwrap_or(false);
+                if !ready {
+                    // `InteractionResult.CONSUME` : clic absorbé, aucun changement.
+                    return true;
+                }
+                let color = self.mobs[i].variants.sheep_color.unwrap_or_default();
+                self.mobs[i].variants.sheep_sheared = Some(true);
+                if let Some(a) = &mut self.audio {
+                    a.play_named(
+                        "entity.sheep.shear",
+                        crate::audio::SoundCategory::Player,
+                        [pos.x, pos.y + 0.5, pos.z],
+                        1.0,
+                        1.0,
+                    );
+                }
+                // `shear` : `i = 1 + random.nextInt(3)`, chaque laine lâchée à
+                // `spawnAtLocation(item, 1)` avec une petite vitesse aléatoire.
+                let wool = color.wool_name();
+                if let Some(item_id) = crate::minecraft_data::item_id_u16(wool) {
+                    let block_id = crate::app::gameplay::item_render_block(wool);
+                    let mut rng = self.rng;
+                    let count = 1 + crate::entity::rand_int(&mut rng, 3);
+                    for _ in 0..count {
+                        let mut ent =
+                            ItemEntity::spawn_item(item_id, block_id, 1, 0, 0, 0, &mut rng);
+                        ent.position = Vector3::new(pos.x, pos.y + 1.0, pos.z);
+                        ent.prev_position = ent.position;
+                        ent.pickup_delay = crate::entity::DEFAULT_PICKUP_DELAY;
+                        let dx = crate::entity::rand01(&mut rng)
+                            - crate::entity::rand01(&mut rng);
+                        let dy = crate::entity::rand01(&mut rng);
+                        let dz = crate::entity::rand01(&mut rng)
+                            - crate::entity::rand01(&mut rng);
+                        ent.velocity =
+                            ent.velocity + Vector3::new(dx * 0.1, dy * 0.05, dz * 0.1);
+                        self.items.push(ent);
+                    }
+                    self.rng = rng;
+                }
+            }
+            MobKind::Mooshroom => {
+                // `readyForShearing` = `isAlive() && !isBaby()`.
+                if self.mobs[i].baby {
+                    return false; // `super.mobInteract` (Cow) → PASS
+                }
+                let variant = self.mobs[i].variants.mooshroom.unwrap_or_default();
+                if let Some(a) = &mut self.audio {
+                    a.play_named(
+                        "entity.mooshroom.shear",
+                        crate::audio::SoundCategory::Player,
+                        [pos.x, pos.y, pos.z],
+                        1.0,
+                        1.0,
+                    );
+                }
+                // `MushroomCow.shear` : nouvelle vache (`Cow`), puis 5
+                // champignons de la variante via `new ItemEntity(level, x,
+                // getY(1.0), z, stack)` (sans `setDefaultPickUpDelay`).
+                self.mobs[i].kind = MobKind::Cow;
+                self.mobs[i].variants.mooshroom = None;
+                self.mobs[i].variants.mooshroom_effect_id = None;
+                self.mobs[i].variants.mooshroom_effect_duration = 0;
+                let mushroom = match variant {
+                    crate::entity::mob::MooshroomVariant::Red => "red_mushroom",
+                    crate::entity::mob::MooshroomVariant::Brown => "brown_mushroom",
+                };
+                if let Some(item_id) = crate::minecraft_data::item_id_u16(mushroom) {
+                    let block_id = crate::container::furnace::visual_block(mushroom);
+                    let mut rng = self.rng;
+                    for _ in 0..5 {
+                        let mut ent =
+                            ItemEntity::spawn_item(item_id, block_id, 1, 0, 0, 0, &mut rng);
+                        ent.position =
+                            Vector3::new(pos.x, pos.y + height, pos.z);
+                        ent.prev_position = ent.position;
+                        ent.pickup_delay = 0;
+                        self.items.push(ent);
+                    }
+                    self.rng = rng;
+                }
+            }
+            MobKind::SnowGolem => {
+                if self.mobs[i].variants.snow_golem_pumpkin == Some(false) {
+                    return false; // `mobInteract` → PASS
+                }
+                if let Some(a) = &mut self.audio {
+                    a.play_named(
+                        "entity.snow_golem.shear",
+                        crate::audio::SoundCategory::Player,
+                        [pos.x, pos.y, pos.z],
+                        1.0,
+                        1.0,
+                    );
+                }
+                // `SnowGolem.shear` : `setPumpkin(false)` puis
+                // `spawnAtLocation(carved_pumpkin, 1.7F)` (pickup delay par
+                // défaut).
+                self.mobs[i].variants.snow_golem_pumpkin = Some(false);
+                if let Some(item_id) = crate::minecraft_data::item_id_u16("carved_pumpkin") {
+                    let block_id = crate::container::furnace::visual_block("carved_pumpkin");
+                    let mut rng = self.rng;
+                    let mut ent =
+                        ItemEntity::spawn_item(item_id, block_id, 1, 0, 0, 0, &mut rng);
+                    ent.position = Vector3::new(pos.x, pos.y + 1.7, pos.z);
+                    ent.prev_position = ent.position;
+                    self.rng = rng;
+                    self.items.push(ent);
+                }
+            }
+            _ => return false,
         }
         let sneaking = self.player.map(|p| p.sneaking).unwrap_or(false);
         if let Ok(mut world) = self.world.lock() {
@@ -7393,28 +7504,6 @@ impl App {
                 [pos.x as f64, pos.y as f64, pos.z as f64],
                 crate::world::game_event::GameEventContext::new(sneaking, None),
             );
-        }
-        // `shear` : `i = 1 + random.nextInt(3)`, chaque laine lâchée à
-        // `spawnAtLocation(item, 1)` avec une petite vitesse aléatoire.
-        let wool = color.wool_name();
-        if let Some(item_id) = crate::minecraft_data::item_id_u16(wool) {
-            let block_id = crate::app::gameplay::item_render_block(wool);
-            let mut rng = self.rng;
-            let count = 1 + crate::entity::rand_int(&mut rng, 3);
-            for _ in 0..count {
-                let mut ent =
-                    ItemEntity::spawn_item(item_id, block_id, 1, 0, 0, 0, &mut rng);
-                ent.position = Vector3::new(pos.x, pos.y + 1.0, pos.z);
-                ent.prev_position = ent.position;
-                ent.pickup_delay = crate::entity::DEFAULT_PICKUP_DELAY;
-                let dx = crate::entity::rand01(&mut rng) - crate::entity::rand01(&mut rng);
-                let dy = crate::entity::rand01(&mut rng);
-                let dz = crate::entity::rand01(&mut rng) - crate::entity::rand01(&mut rng);
-                ent.velocity = ent.velocity
-                    + Vector3::new(dx * 0.1, dy * 0.05, dz * 0.1);
-                self.items.push(ent);
-            }
-            self.rng = rng;
         }
         self.wear_held_tool(1);
         true
@@ -7477,8 +7566,10 @@ impl App {
     /// `MushroomCow.mobInteract` (MushroomCow.java:80-105) : bol sur un
     /// mooshroom adulte à portée → `mushroom_stew` via
     /// `ItemUtils.createFilledResult` (sans changer la variante en 1.20.1) et
-    /// son `entity.mooshroom.milk` (source NEUTRE, 1,0/1,0). Enfant ou autre
-    /// item → `PASS` (`false`).
+    /// son `entity.mooshroom.milk` (source NEUTRE, 1,0/1,0). Si une fleur a
+    /// été mémorisée (`effect != null`), rend un `suspicious_stew` portant
+    /// `Effects` (`SuspiciousStewItem.saveMobEffect`), vide l'effet et joue
+    /// `entity.mooshroom.suspicious_milk`. Enfant ou autre item → `PASS`.
     pub fn try_bowl_nearest_mooshroom(&mut self) -> bool {
         if !self.game_mode.can_interact() {
             return false;
@@ -7515,16 +7606,145 @@ impl App {
             return false;
         }
         let pos = self.mobs[i].position;
+        let effect_id = self.mobs[i]
+            .variants
+            .mooshroom_effect_id
+            .filter(|id| crate::minecraft_data::mob_effect_name(*id).is_some());
+        let duration = self.mobs[i].variants.mooshroom_effect_duration;
+        if effect_id.is_some() {
+            self.mobs[i].variants.mooshroom_effect_id = None;
+            self.mobs[i].variants.mooshroom_effect_duration = 0;
+        }
+        let sound = if effect_id.is_some() {
+            "entity.mooshroom.suspicious_milk"
+        } else {
+            "entity.mooshroom.milk"
+        };
         if let Some(a) = &mut self.audio {
             a.play_named(
-                "entity.mooshroom.milk",
+                sound,
                 crate::audio::SoundCategory::Neutral,
                 [pos.x, pos.y + 0.5, pos.z],
                 1.0,
                 1.0,
             );
         }
-        self.apply_filled_result("mushroom_stew");
+        if let Some(id) = effect_id {
+            let meta = crate::minecraft_data::ItemMeta {
+                stew_effects: vec![crate::minecraft_data::StewEffect {
+                    effect_id: id,
+                    duration,
+                }],
+                ..Default::default()
+            };
+            self.apply_filled_result_with_meta("suspicious_stew", Some(meta));
+        } else {
+            self.apply_filled_result("mushroom_stew");
+        }
+        true
+    }
+
+    /// `MushroomCow.mobInteract` (MushroomCow.java:116-141) : fleur de
+    /// `#minecraft:small_flowers` sur une vache champignon **brune** à portée.
+    ///
+    /// · un effet est déjà mémorisé (`effect != null`) → 2 particules
+    ///   `SMOKE` (`x + rand/2`, `y + 0.5`, `z + rand/2`, vélocité Y
+    ///   `rand/5`), fleur non consommée, succès ;
+    /// · sinon la fleur (`SuspiciousEffectHolder` : `container::suspicious_stew
+    ///   ::flower_stew_effect`) donne `(MobEffect, durée)` : la fleur est
+    ///   consommée hors créatif, 4 particules `EFFECT` (mêmes coordonnées),
+    ///   `mooshroom_effect_id`/`mooshroom_effect_duration` mémorisés, son
+    ///   `entity.mooshroom.eat` (volume 2,0, pitch 1,0, source NEUTRE).
+    /// Autre variante (rouge) ou item hors tag → `PASS` (`false`).
+    pub fn try_feed_brown_mooshroom(&mut self) -> bool {
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let stack = self.inventory.selected_stack();
+        if !stack.item {
+            return false;
+        }
+        let flower = match crate::minecraft_data::item_name_by_id(stack.id as u32) {
+            Some(name) => name,
+            None => return false,
+        };
+        let Some((effect_id, duration)) =
+            crate::container::suspicious_stew::flower_stew_effect(flower)
+        else {
+            return false;
+        };
+        let Some(player) = self.player else {
+            return false;
+        };
+        let p = Vector3::new(player.position.x, player.position.y, player.position.z);
+        let reach: f32 = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let mut best: Option<(usize, f32)> = None;
+        for (i, mob) in self.mobs.iter().enumerate() {
+            if mob.kind != MobKind::Mooshroom || mob.is_dead() {
+                continue;
+            }
+            let d2 = (mob.position - p).magnitude2();
+            if d2 <= reach * reach && best.map_or(true, |(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        let Some((i, _)) = best else {
+            return false;
+        };
+        if self.mobs[i].variants.mooshroom.unwrap_or_default()
+            != crate::entity::mob::MooshroomVariant::Brown
+        {
+            return false;
+        }
+        let mob_pos = self.mobs[i].position;
+        if self.mobs[i].variants.mooshroom_effect_id.is_some() {
+            // `this.effect != null` : 2 `SMOKE`, rien d'autre.
+            let mut rng = self.mobs[i].rng;
+            for _ in 0..2 {
+                let x = mob_pos.x + crate::entity::rand01(&mut rng) / 2.0;
+                let z = mob_pos.z + crate::entity::rand01(&mut rng) / 2.0;
+                let vy = crate::entity::rand01(&mut rng) / 5.0;
+                self.mobs[i].pending_particles.push(crate::entity::mob::MobParticle {
+                    kind: crate::entity::mob::MobParticleKind::Smoke,
+                    position: Vector3::new(x, mob_pos.y + 0.5, z),
+                    color: 0,
+                    velocity: Vector3::new(0.0, vy, 0.0),
+                });
+            }
+            self.mobs[i].rng = rng;
+            return true;
+        }
+        if !self.game_mode.is_creative_like() {
+            self.inventory.consume_held();
+        }
+        let mut rng = self.mobs[i].rng;
+        for _ in 0..4 {
+            let x = mob_pos.x + crate::entity::rand01(&mut rng) / 2.0;
+            let z = mob_pos.z + crate::entity::rand01(&mut rng) / 2.0;
+            let vy = crate::entity::rand01(&mut rng) / 5.0;
+            self.mobs[i].pending_particles.push(crate::entity::mob::MobParticle {
+                kind: crate::entity::mob::MobParticleKind::EntityEffect,
+                position: Vector3::new(x, mob_pos.y + 0.5, z),
+                color: 0xFFFFFF,
+                velocity: Vector3::new(0.0, vy, 0.0),
+            });
+        }
+        self.mobs[i].rng = rng;
+        self.mobs[i].variants.mooshroom_effect_id = Some(effect_id);
+        self.mobs[i].variants.mooshroom_effect_duration = duration;
+        if let Some(a) = &mut self.audio {
+            a.play_named(
+                "entity.mooshroom.eat",
+                crate::audio::SoundCategory::Neutral,
+                [mob_pos.x, mob_pos.y, mob_pos.z],
+                2.0,
+                1.0,
+            );
+        }
         true
     }
 
@@ -12697,6 +12917,142 @@ mod tests {
         hold_item_for_test(&mut app, "bowl", 1);
         assert!(!app.try_use_item(), "vache + bol : PASS");
         assert_eq!(held_item_for_test(&app), Some("bowl"));
+    }
+
+    /// Vache champignon brune : fleur (`#small_flowers`) → effet mémorisé
+    /// (`EffectId`/`EffectDuration`), particules `EFFECT`/`SMOKE`, ragoût
+    /// suspect au bol ; cisailles sur mooshroom et golem de neige.
+    #[test]
+    fn fleurs_mooshroom_brune_ragoût_suspect_et_tonte_etendue() {
+        use crate::entity::mob::{MooshroomVariant, MobParticleKind};
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x4200u32;
+        let mut moo = Mob::new(
+            MobKind::Mooshroom,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        );
+        moo.variants.mooshroom = Some(MooshroomVariant::Brown);
+        app.mobs.push(moo);
+
+        // Coquelicot (id MobEffect 16, 5 s = 100 ticks) : consommé, 4 EFFECT.
+        hold_item_for_test(&mut app, "poppy", 2);
+        assert!(app.try_use_item(), "fleur donnée à la mooshroom brune");
+        assert_eq!(app.inventory.selected_stack().count, 1, "une fleur consommée");
+        assert_eq!(app.mobs[0].variants.mooshroom_effect_id, Some(16));
+        assert_eq!(app.mobs[0].variants.mooshroom_effect_duration, 100);
+        assert_eq!(app.mobs[0].pending_particles.len(), 4);
+        assert!(app.mobs[0]
+            .pending_particles
+            .iter()
+            .all(|pt| pt.kind == MobParticleKind::EntityEffect
+                && (pt.position.y - (p.y + 0.5)).abs() < 1e-5
+                && pt.velocity.x == 0.0
+                && pt.velocity.z == 0.0
+                && pt.velocity.y >= 0.0
+                && pt.velocity.y < 0.2));
+
+        // Effet déjà mémorisé : 2 SMOKE, fleur non consommée, succès.
+        hold_item_for_test(&mut app, "allium", 1);
+        assert!(app.try_use_item(), "fleur sur mooshroom déjà imprégnée");
+        assert_eq!(app.inventory.selected_stack().count, 1, "fleur gardée");
+        assert_eq!(app.mobs[0].variants.mooshroom_effect_id, Some(16));
+        assert_eq!(app.mobs[0].pending_particles.len(), 6);
+        assert_eq!(app.mobs[0].pending_particles[4].kind, MobParticleKind::Smoke);
+        assert_eq!(app.mobs[0].pending_particles[5].kind, MobParticleKind::Smoke);
+
+        // Bol : ragoût suspect avec `Effects` [(16, 100)], effet vidé.
+        hold_item_for_test(&mut app, "bowl", 1);
+        assert!(app.try_use_item(), "bol sur mooshroom imprégnée");
+        assert_eq!(held_item_for_test(&app), Some("suspicious_stew"));
+        let meta = app.inventory.held_meta().expect("métadonnées du ragoût");
+        assert_eq!(
+            meta.stew_effects,
+            vec![crate::minecraft_data::StewEffect {
+                effect_id: 16,
+                duration: 100,
+            }]
+        );
+        assert_eq!(app.mobs[0].variants.mooshroom_effect_id, None);
+        assert_eq!(app.mobs[0].variants.mooshroom_effect_duration, 0);
+
+        // Variante rouge : la fleur est ignorée (PASS), rien n'est consommé.
+        let mut app_red = combat_app();
+        let p = app_red.player.as_ref().unwrap().position;
+        let mut red = Mob::new(
+            MobKind::Mooshroom,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        );
+        red.variants.mooshroom = Some(MooshroomVariant::Red);
+        app_red.mobs.push(red);
+        hold_item_for_test(&mut app_red, "poppy", 1);
+        assert!(!app_red.try_use_item(), "mooshroom rouge : PASS");
+        assert_eq!(app_red.inventory.selected_stack().count, 1);
+
+        // Cisailles sur mooshroom adulte : vache + 5 champignons bruns.
+        let mut app_shear = combat_app();
+        let p = app_shear.player.as_ref().unwrap().position;
+        let mut brown = Mob::new(
+            MobKind::Mooshroom,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        );
+        brown.variants.mooshroom = Some(MooshroomVariant::Brown);
+        brown.variants.mooshroom_effect_id = Some(16);
+        app_shear.mobs.push(brown);
+        hold_item_for_test(&mut app_shear, "shears", 1);
+        assert!(app_shear.try_use_item(), "tonte mooshroom");
+        assert_eq!(app_shear.mobs[0].kind, MobKind::Cow);
+        assert_eq!(app_shear.mobs[0].variants.mooshroom, None);
+        assert_eq!(app_shear.mobs[0].variants.mooshroom_effect_id, None);
+        assert_eq!(app_shear.items.len(), 5, "5 champignons");
+        let brown_mush = crate::minecraft_data::item_id_u16("brown_mushroom").unwrap();
+        for it in &app_shear.items {
+            assert_eq!(it.item_id, brown_mush);
+            assert!((it.position.y - (p.y + 1.4)).abs() < 1e-4, "getY(1.0)");
+            assert_eq!(it.pickup_delay, 0, "new ItemEntity sans délai");
+        }
+        assert_eq!(app_shear.inventory.selected_stack().damage, 1);
+
+        // Bébé mooshroom : `PASS` (bien que `super.mobInteract`), pas d'usure.
+        let mut app_baby = combat_app();
+        let p = app_baby.player.as_ref().unwrap().position;
+        app_baby.mobs.push(Mob::new_baby(
+            MobKind::Mooshroom,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app_baby, "shears", 1);
+        assert!(!app_baby.try_use_item(), "bébé mooshroom : PASS");
+        assert!(app_baby.items.is_empty());
+        assert_eq!(app_baby.inventory.selected_stack().damage, 0);
+
+        // Golem de neige : citrouille retirée puis lâchée à y + 1.7.
+        let mut app_golem = combat_app();
+        let p = app_golem.player.as_ref().unwrap().position;
+        app_golem.mobs.push(Mob::new(
+            MobKind::SnowGolem,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app_golem, "shears", 1);
+        assert!(app_golem.try_use_item(), "tonte golem de neige");
+        assert_eq!(app_golem.mobs[0].variants.snow_golem_pumpkin, Some(false));
+        assert_eq!(app_golem.items.len(), 1);
+        let pumpkin = crate::minecraft_data::item_id_u16("carved_pumpkin").unwrap();
+        assert_eq!(app_golem.items[0].item_id, pumpkin);
+        assert!((app_golem.items[0].position.y - (p.y + 1.7)).abs() < 1e-4);
+        assert_eq!(
+            app_golem.items[0].pickup_delay,
+            crate::entity::DEFAULT_PICKUP_DELAY
+        );
+        assert_eq!(app_golem.inventory.selected_stack().damage, 1);
+        // Déjà tondu : PASS, cisailles intactes, aucun nouveau drop.
+        assert!(!app_golem.try_use_item());
+        assert_eq!(app_golem.items.len(), 1);
+        assert_eq!(app_golem.inventory.selected_stack().damage, 1);
     }
 
     /// Division des slimes/magma cubes (`Slime.remove`) : `size > 1` laisse

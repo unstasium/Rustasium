@@ -3380,6 +3380,12 @@ pub struct MobVariantData {
     pub wolf_collar: Option<SheepColor>,
     /// Vache champignon (`Type` `red`/`brown`) — non représenté au rendu.
     pub mooshroom: Option<MooshroomVariant>,
+    /// `MushroomCow.effect` : `MobEffect` mémorisé par une fleur brune donnée
+    /// à une vache champignon brune (`EffectId` NBT, id numérique Vanilla).
+    pub mooshroom_effect_id: Option<i32>,
+    /// `MushroomCow.effectDuration` : durée en ticks de l'effet mémorisé
+    /// (`EffectDuration` NBT).
+    pub mooshroom_effect_duration: i32,
     /// Golem de neige : citrouille sur la tête (`SnowGolem.Pumpkin`, booléen
     /// NBT). `None` = valeur par défaut de l'espèce (`true`) ; `Some(false)` =
     /// citrouille tondue (cisailles / distributeur).
