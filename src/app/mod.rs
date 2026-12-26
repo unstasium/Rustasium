@@ -84,6 +84,7 @@ impl App {
             perf_tick_max_ms: 0.0,
             tick_accumulator: 0.0,
             player_walk: Default::default(),
+            player_elytra_rot: [0.0; 3],
             player_water_vision_time: 0,
             mesh_requests: std::collections::HashSet::new(),
             debug_open: false,
@@ -299,6 +300,7 @@ impl App {
                 }
             })
             .unwrap_or(spawn.y);
+        self.player_elytra_rot = [0.0; 3];
         if let Some(player) = &mut self.player {
             let pos = Point3::new(x + 0.5, y, z + 0.5);
             player.position = pos;

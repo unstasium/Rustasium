@@ -14,13 +14,13 @@
 // (`AbstractClientPlayer.elytraRotX/Y/Z += (cible − courant) × 0.1F` par
 // frame). [`setup_anim_player`] porte exactement cette étape (état
 // `elytraRotX/Y/Z` fourni par l'appelant, retourné mis à jour) ; le rendu
-// `player_elytra_layer` garde la cible non lissée tant que l'app n'a pas
-// d'état persistant par frame pour le joueur.
+// 3ᵉ personne du joueur passe par `player_extra_layers_smoothed` /
+// `player_elytra_layer_smoothed` (`App::player_elytra_rot`, réinitialisé au
+// chargement du monde et à la réapparition). `player_elytra_layer` reste la
+// cible non lissée pour l'aperçu d'inventaire et les tests de pose.
 //
-// Écarts documentés : lissage joueur non câblé dans l'app (variant lissée
-// disponible via [`setup_anim_player`] / `player_elytra_layer_smoothed` ;
-// identique à un `elytraRot` déjà stabilisé, et exactement Vanilla pour un mob
-// non-joueur via [`setup_anim`]).
+// Écarts documentés : aucun sur le lissage du joueur en 3ᵉ personne ; un mob
+// non-joueur utilise [`setup_anim`] (pas de lissage `AbstractClientPlayer`).
 use crate::render::entity::model::{Cube, ModelPart};
 use std::f32::consts::PI;
 

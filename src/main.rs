@@ -442,6 +442,9 @@ struct App {
     // distance parcourue (`calculateEntityAnimation`), lue au rendu avec le
     // `partialTick` (`LivingEntityRenderer`).
     player_walk: render::models::WalkAnimation,
+    /// `AbstractClientPlayer.elytraRotX/Y/Z` : rotations lissées des ailes
+    /// d'élytre du joueur (mise à jour à chaque frame × 0,1).
+    player_elytra_rot: [f32; 3],
     /// `LocalPlayer.waterVisionTime` (0..=600) : avance dans `aiStep` les yeux
     /// dans l'eau (+1/tick, +10 en spectateur, −10 hors de l'eau) et alimente
     /// `getWaterVision` (Conduit Power + brouillard sous l'eau).

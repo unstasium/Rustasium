@@ -1123,17 +1123,49 @@ pub fn player_extra_layers(
     equipment: &crate::render::entity::EntityEquipment,
     light: u8,
 ) -> Vec<crate::render::entity::EntityLayer> {
+    player_extra_layers_impl(data, equipment, light, None)
+}
+
+/// Variante fidèle `AbstractClientPlayer` : les ailes d'élytre du joueur
+/// passent par le lissage `elytraRotX/Y/Z += (cible − courant) × 0,1`
+/// (`player_elytra_layer_smoothed`), l'état `elytra_rot` persistant entre les
+/// frames (réinitialisé au chargement d'un monde et à la réapparition).
+pub fn player_extra_layers_smoothed(
+    data: &PlayerRenderData,
+    equipment: &crate::render::entity::EntityEquipment,
+    light: u8,
+    elytra_rot: &mut [f32; 3],
+) -> Vec<crate::render::entity::EntityLayer> {
+    player_extra_layers_impl(data, equipment, light, Some(elytra_rot))
+}
+
+fn player_extra_layers_impl(
+    data: &PlayerRenderData,
+    equipment: &crate::render::entity::EntityEquipment,
+    light: u8,
+    elytra_rot: Option<&mut [f32; 3]>,
+) -> Vec<crate::render::entity::EntityLayer> {
     let mut layers = player_armor_layers(data, equipment);
     // `ElytraLayer` sur le joueur : torse `Items.ELYTRA`. `ElytraModel.setupAnim`
     // reçoit `isFallFlying()` et `getDeltaMovement()` : ailes déployées en vol,
     // repliées (ou accroupies) au sol.
     if equipment.elytra {
-        layers.push(player_elytra_layer(
-            data,
-            data.fall_flying,
-            data.delta_movement,
-            data.sneaking,
-        ));
+        let layer = match elytra_rot {
+            Some(rot) => player_elytra_layer_smoothed(
+                data,
+                data.fall_flying,
+                data.delta_movement,
+                data.sneaking,
+                rot,
+            ),
+            None => player_elytra_layer(
+                data,
+                data.fall_flying,
+                data.delta_movement,
+                data.sneaking,
+            ),
+        };
+        layers.push(layer);
     }
     if let Some(kind) = equipment.head_skull {
         if let Some(layer) = player_custom_head_layer(data, kind) {
@@ -3842,6 +3874,48 @@ mod cape_elytra_tests {
         // En vol (chute nulle : `f4 = 1`), la pose s'ouvre.
         let flying = player_elytra_layer(&data, true, [0.0, 0.0, 0.0], false);
         assert_ne!(flying.vertices, layer.vertices);
+    }
+
+    /// 3ᵉ personne du joueur : l'état `elytra_rot` est lissé d'une frame à
+    /// l'autre (`× 0,1`), contrairement à la cible non lissée des tests et de
+    /// l'aperçu d'inventaire.
+    #[test]
+    fn elytre_joueur_lisse_entre_les_frames() {
+        use crate::render::entity::EntityEquipment;
+        let equipment = EntityEquipment {
+            elytra: true,
+            ..EntityEquipment::default()
+        };
+        let data = PlayerRenderData {
+            fall_flying: true,
+            delta_movement: [0.6, 0.0, 0.0],
+            ..PlayerRenderData::default()
+        };
+        let mut rot = [0.0f32; 3];
+        let first =
+            player_extra_layers_smoothed(&data, &equipment, 0xF0, &mut rot);
+        // Cible en vol horizontal : xRot = 0,34906584, zRot = −π/2 (Java f/f1).
+        assert!((rot[0] - 0.349_065_84 * 0.1).abs() < 1e-5, "rot {rot:?}");
+        assert!((rot[2] + std::f32::consts::FRAC_PI_2 * 0.1).abs() < 1e-5);
+        assert_eq!(first.len(), 1);
+        // La cible brute (sans lissage) diffère du premier pas lissé.
+        let raw = player_elytra_layer(&data, true, data.delta_movement, false);
+        assert_ne!(first[0].vertices, raw.vertices);
+        // Deuxième frame : la rotation converge vers la cible.
+        let saved = rot;
+        let _ = player_extra_layers_smoothed(&data, &equipment, 0xF0, &mut rot);
+        assert!(rot[0] > saved[0] && rot[2] < saved[2]);
+        assert!((rot[0] - 0.349_065_84 * 0.19).abs() < 1e-5);
+        // Sans élytre : aucune couche, état inchangé.
+        let mut unchanged = rot;
+        let no_elytra = player_extra_layers_smoothed(
+            &data,
+            &EntityEquipment::default(),
+            0xF0,
+            &mut unchanged,
+        );
+        assert!(no_elytra.is_empty());
+        assert_eq!(unchanged, rot);
     }
 
     /// Ailes déployées **seulement** quand le drapeau 7 est actif :

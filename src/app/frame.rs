@@ -2687,10 +2687,11 @@ impl App {
             let equipment_layers = if self.game_state == GameState::Playing
                 && self.camera_mode != 0
             {
-                crate::render::models::player_extra_layers(
+                crate::render::models::player_extra_layers_smoothed(
                     &player_pose,
                     &player_equipment,
                     player_light,
+                    &mut self.player_elytra_rot,
                 )
             } else {
                 Vec::new()

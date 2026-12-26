@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Rendu : lissage des ailes d'élytre du joueur (`elytraRotX/Y/Z`)
+- **Rendu joueur** (`render/models.rs`, `app/frame.rs`) : la 3ᵉ personne passe
+  par `player_extra_layers_smoothed` / `player_elytra_layer_smoothed` avec
+  l'état persistant `App::player_elytra_rot`, appliquant exactement
+  `elytraRot += (cible − courant) × 0,1` par frame comme
+  `AbstractClientPlayer` 1.20.1; l'état est remis à zéro au chargement d'un
+  monde et à la réapparition (`session.rs`/`respawn_player`). L'aperçu
+  d'inventaire et les appels existants gardent la cible non lissée.
+- **Tests** : `elytre_joueur_lisse_entre_les_frames` (premier pas 10 %,
+  convergence, absence de couche sans élytre) ; suites
+  `render::models::cape_elytra_tests` et `render::entity::models::elytra`.
+
 ### Entités : noms personnalisés des armor stands et `/summon armor_stand`
 - **NBT et import/export** (`world/java_entity.rs`) : `armor_stand_from_java` lit
   `CustomName` (composant JSON → texte brut, `Entity.readAdditionalSaveData`) et

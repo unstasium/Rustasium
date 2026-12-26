@@ -497,6 +497,7 @@ impl App {
         // chargement d'un autre monde).
         self.player_health.reset();
         self.scoreboard_criteria.reset();
+        self.player_elytra_rot = [0.0; 3];
         self.player = Some(player);
         // Le mode de jeu relu plus haut s'applique **au nouveau joueur** :
         // `set_game_mode` avait vu `player = None` (spectateur → vol permanent,
