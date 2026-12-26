@@ -45,6 +45,7 @@
 pub mod amethyst;
 pub mod big_dripleaf;
 pub mod cauldron;
+pub mod chorus;
 pub mod composter;
 pub mod copper;
 pub mod crops;
@@ -56,6 +57,7 @@ pub mod growth;
 pub mod infested;
 pub mod leaves;
 pub mod lectern;
+pub mod pitcher;
 pub mod portal;
 pub mod registry;
 pub mod sapling;
@@ -111,6 +113,8 @@ pub fn random_tick_dispatch(state: u16) -> RandomTickKind {
         || amethyst::is_budding_amethyst(block)
         || dripstone::is_pointed_dripstone(block)
         || growth::is_growth_block(block)
+        || pitcher::is_pitcher_crop(block)
+        || chorus::is_chorus_flower(block)
         || turtle_egg::is_turtle_egg_block(block)
     {
         return RandomTickKind::World;
@@ -155,6 +159,8 @@ pub fn random_tick_candidate_blocks() -> &'static [u16] {
         blocks.extend_from_slice(amethyst::candidate_blocks());
         blocks.extend_from_slice(dripstone::candidate_blocks());
         blocks.extend_from_slice(growth::candidate_blocks());
+        blocks.extend_from_slice(pitcher::candidate_blocks());
+        blocks.extend_from_slice(chorus::candidate_blocks());
         blocks.extend(crate::minecraft_data::id_by_name("turtle_egg"));
         blocks.sort_unstable();
         blocks.dedup();
@@ -193,6 +199,10 @@ pub fn random_tick_world(world: &mut World, pos: Pos, rng: &mut u32) -> Vec<Chun
         dripstone::random_tick(world, pos, rng)
     } else if growth::is_growth_block(block) {
         growth::random_tick(world, pos, state, rng)
+    } else if pitcher::is_pitcher_crop(block) {
+        pitcher::random_tick(world, pos, rng)
+    } else if chorus::is_chorus_flower(block) {
+        chorus::random_tick(world, pos, rng)
     } else if turtle_egg::is_turtle_egg_block(block) {
         turtle_egg::random_tick(world, pos, rng)
     } else {
@@ -232,6 +242,10 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         "farmland" | "dirt_path"
     ) {
         environment::scheduled_tick(world, pos, block)
+    } else if growth::is_cave_vines(block) {
+        growth::cave_vines_scheduled_tick(world, pos)
+    } else if chorus::is_chorus_flower(block) || chorus::is_chorus_plant(block) {
+        chorus::scheduled_tick(world, pos)
     } else {
         Vec::new()
     }
@@ -284,6 +298,12 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         Vec::new()
     } else if big_dripleaf::is_big_dripleaf(block) {
         big_dripleaf::neighbor_update(world, pos)
+    } else if growth::is_cave_vines(block) {
+        growth::cave_vines_neighbor_update(world, pos)
+    } else if pitcher::is_pitcher_crop(block) {
+        pitcher::neighbor_update(world, pos)
+    } else if chorus::is_chorus_flower(block) || chorus::is_chorus_plant(block) {
+        chorus::neighbor_update(world, pos)
     } else if frogspawn::is_frogspawn_block(block) {
         frogspawn::neighbor_update(world, pos)
     } else if matches!(

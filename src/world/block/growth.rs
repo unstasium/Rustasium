@@ -96,6 +96,8 @@ const GROWTH_NAMES: &[&str] = &[
     "twisting_vines",
     "weeping_vines",
     "vine",
+    "sweet_berry_bush",
+    "cave_vines",
 ];
 
 /// Une écriture d'état planifiée par une règle de croissance.
@@ -228,6 +230,8 @@ pub fn random_tick_plan<V: GrowthView + ?Sized>(
             -1,
         ),
         "vine" => vine_plan(view, pos, state, rng),
+        "sweet_berry_bush" => sweet_berry_plan(view, pos, state, rng),
+        "cave_vines" => cave_vines_plan(view, pos, state, rng),
         _ => Vec::new(),
     }
 }
@@ -955,6 +959,180 @@ fn vine_plan<V: GrowthView + ?Sized>(
     updates
 }
 
+// ─────────────────────── Buisson à baies sucrées ────────────────────────────
+
+/// `SweetBerryBushBlock.randomTick` : `age < 3`, `nextInt(5) == 0`, lumière
+/// brute au-dessus ≥ 9 → `age + 1` (l'ordre des tirages est celui de Java :
+/// `nextInt(5)` est consommé avant le test de lumière).
+fn sweet_berry_plan<V: GrowthView + ?Sized>(
+    view: &V,
+    pos: Pos,
+    state: u16,
+    rng: &mut u32,
+) -> Vec<BlockUpdate> {
+    let Some(age) = age_of(state) else {
+        return Vec::new();
+    };
+    if age >= 3 {
+        return Vec::new();
+    }
+    if rand_int(rng, 5) != 0 {
+        return Vec::new();
+    }
+    if view.brightness_at(above(pos)) < 9 {
+        return Vec::new();
+    }
+    with_age(state, age + 1)
+        .map(|next| vec![BlockUpdate { pos, state: next }])
+        .unwrap_or_default()
+}
+
+// ─────────────────────────── Lianes lumineuses ──────────────────────────────
+
+/// `CaveVinesBlock` : `GrowingPlantHeadBlock.randomTick` (direction DOWN,
+/// `growPerTickProbability = 0.1D`, âge < 25, `canGrowInto` = air) et
+/// `getGrowIntoState` qui tire les baies (`nextFloat() < 0.11F`) sur la
+/// nouvelle tête. L'ancienne tête devient `cave_vines_plant` en conservant
+/// ses propres baies (`updateBodyAfterConvertedFromHead`) : les deux écritures
+/// sont produites dans le plan, dans l'ordre tête→corps puis nouvelle tête.
+fn cave_vines_plan<V: GrowthView + ?Sized>(
+    view: &V,
+    pos: Pos,
+    state: u16,
+    rng: &mut u32,
+) -> Vec<BlockUpdate> {
+    let Some(age) = age_of(state) else {
+        return Vec::new();
+    };
+    if age >= AGE_25_MAX || (rand01(rng) as f64) >= 0.1 {
+        return Vec::new();
+    }
+    let target = below(pos);
+    if !view.is_air_at(target) {
+        return Vec::new();
+    }
+    let new_berries = if rand01(rng) < 0.11 { "true" } else { "false" };
+    let old_berries = property(state, "berries").unwrap_or("false");
+    let Some(body_base) = default_of("cave_vines_plant") else {
+        return Vec::new();
+    };
+    let Some(body) = crate::world::block::state_with_over(
+        body_base,
+        &[("berries", old_berries)],
+    ) else {
+        return Vec::new();
+    };
+    let age_text = (age + 1).to_string();
+    let Some(new_head) = crate::world::block::state_with_over(
+        state,
+        &[("age", age_text.as_str()), ("berries", new_berries)],
+    ) else {
+        return Vec::new();
+    };
+    vec![
+        BlockUpdate { pos, state: body },
+        BlockUpdate {
+            pos: target,
+            state: new_head,
+        },
+    ]
+}
+
+/// Vrai si `block` est une liane lumineuse (`cave_vines` tête ou
+/// `cave_vines_plant` corps).
+pub fn is_cave_vines(block: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(block),
+        "cave_vines" | "cave_vines_plant"
+    )
+}
+
+/// `GrowingPlantBlock.canSurvive` pour les lianes lumineuses (pousse vers le
+/// bas) : le bloc au-dessus est une liane lumineuse ou sa face inférieure est
+/// pleine (`isFaceSturdy(level, above, DOWN)`).
+pub fn cave_vines_can_survive(world: &World, pos: Pos, state: u16) -> bool {
+    let _ = state;
+    let above_pos = above(pos);
+    let above_state = world.get_state_world(above_pos.0, above_pos.1, above_pos.2);
+    let above_block = block_of_state(above_state);
+    if is_cave_vines(above_block) {
+        return true;
+    }
+    crate::world::block_model::is_face_full(
+        crate::physics::collision::block_collision_boxes_for_state(above_state),
+        crate::world::chunk::Face::Down,
+    )
+}
+
+/// `GrowingPlantBodyBlock.updateShape` / `updateHeadAfterConvertedFromBody`
+/// pour `cave_vines_plant` : si le bloc du dessous n'est plus une liane
+/// lumineuse, le corps devient une tête `cave_vines` (âge tiré
+/// `nextInt(25)`, baies conservées) ; sinon support perdu → tick planifié 1.
+pub fn cave_vines_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    let name = crate::minecraft_data::block_name(block);
+    if name != "cave_vines" && name != "cave_vines_plant" {
+        return dirty;
+    }
+    if name == "cave_vines" {
+        // `GrowingPlantHeadBlock.updateShape` : une tête avec une liane en
+        // dessous devient le corps (`getBodyBlock().defaultBlockState()` avec
+        // les baies de la tête).
+        let below_state = world.get_state_world(pos.0, pos.1 - 1, pos.2);
+        let below_block = block_of_state(below_state);
+        if is_cave_vines(below_block) {
+            let berries = property(state, "berries").unwrap_or("false");
+            if let Some(body_base) = default_of("cave_vines_plant") {
+                if let Some(body) = crate::world::block::state_with_over(
+                    body_base,
+                    &[("berries", berries)],
+                ) {
+                    edit_world(world, pos, body, &mut dirty);
+                }
+            }
+        }
+    } else {
+        // Corps : si le dessous n'est ni tête ni corps → redevient tête
+        // (`updateHeadAfterConvertedFromBody`, âge `nextInt(25)`).
+        let below_state = world.get_state_world(pos.0, pos.1 - 1, pos.2);
+        let below_block = block_of_state(below_state);
+        if !is_cave_vines(below_block) {
+            let mut rng = world.random_tick_rng;
+            let age = rand_int(&mut rng, 25);
+            world.random_tick_rng = rng;
+            let age_text = age.to_string();
+            let berries = property(state, "berries").unwrap_or("false");
+            if let Some(head_base) = default_of("cave_vines") {
+                if let Some(head) = crate::world::block::state_with_over(
+                    head_base,
+                    &[("age", age_text.as_str()), ("berries", berries)],
+                ) {
+                    edit_world(world, pos, head, &mut dirty);
+                }
+            }
+        }
+    }
+    if !cave_vines_can_survive(world, pos, state) {
+        let block_id = block_of_state(state);
+        world.schedule_block_tick(pos, block_id, 1, crate::world::tick::TickPriority::Normal);
+    }
+    dirty
+}
+
+/// Tick planifié d'une liane lumineuse (`GrowingPlantBlock.tick` : détruite si
+/// elle ne peut plus survivre ; les drops ne sont pas générés ici, comme les
+/// autres hooks `updateShape` du moteur).
+pub fn cave_vines_scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let mut dirty = Vec::new();
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    if is_cave_vines(block_of_state(state)) && !cave_vines_can_survive(world, pos, state) {
+        edit_world(world, pos, crate::world::chunk::BLOCK_AIR, &mut dirty);
+    }
+    dirty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1572,4 +1750,85 @@ mod tests {
         );
     }
 
+
+    /// `SweetBerryBushBlock.randomTick` et `CaveVinesBlock.randomTick` :
+    /// buisson âge 0..2 (tirage 1/5, lumière ≥ 9 au-dessus), liane lumineuse
+    /// (`nextDouble() < 0.1`, tête `cave_vines` → tige `cave_vines_plant` +
+    /// nouvelle tête âge+1 et baies `< 0.11`).
+    #[test]
+    fn buisson_a_baies_et_liane_lumineuse_croissance() {
+        data();
+        let mut view = TestView::new();
+        let bush = view.set_block((4, 64, 4), "sweet_berry_bush");
+        let plan = plan_eventually(&view, (4, 64, 4), bush, 64);
+        assert_eq!(plan.len(), 1, "buisson : +1 d'âge");
+        assert_eq!(property(plan[0].state, "age"), Some("1"));
+        // Saturation à 3 et lumière < 9 (aucun plan).
+        let mature = crate::world::block::state_with(id("sweet_berry_bush"), &[("age", "3")])
+            .unwrap();
+        assert!(random_tick_plan(&view, (4, 64, 4), mature, &mut 1).is_empty());
+        let mut dark = TestView::new();
+        dark.brightness = 8;
+        let b0 = dark.set_block((4, 64, 4), "sweet_berry_bush");
+        for seed in 1..200u32 {
+            assert!(random_tick_plan(&dark, (4, 64, 4), b0, &mut { seed }).is_empty());
+        }
+
+        // Liane lumineuse : tête sur un plafond plein, air en dessous.
+        let mut vines = TestView::new();
+        vines.set_block((0, 65, 0), "stone");
+        let head = vines.set_block((0, 64, 0), "cave_vines");
+        let plan = plan_eventually(&vines, (0, 64, 0), head, 200);
+        assert_eq!(plan.len(), 2, "ancienne tête + nouvelle tête");
+        let body = plan
+            .iter()
+            .find(|u| u.pos == (0, 64, 0))
+            .expect("tête convertie en corps");
+        assert_eq!(block_of_state(body.state), id("cave_vines_plant"));
+        assert_eq!(property(body.state, "berries"), Some("false"));
+        let new_head = plan
+            .iter()
+            .find(|u| u.pos == (0, 63, 0))
+            .expect("nouvelle tête en dessous");
+        assert_eq!(block_of_state(new_head.state), id("cave_vines"));
+        assert_eq!(property(new_head.state, "age"), Some("1"));
+        // Âge 25 : plus de croissance.
+        let old = crate::world::block::state_with(
+            id("cave_vines"),
+            &[("age", "25"), ("berries", "true")],
+        )
+        .unwrap();
+        assert!(random_tick_plan(&vines, (0, 64, 0), old, &mut 7).is_empty());
+    }
+
+    /// Support des lianes lumineuses : `cave_vines_can_survive` et conversion
+    /// tête ↔ corps dans `cave_vines_neighbor_update` / tick planifié.
+    #[test]
+    fn liane_lumineuse_support_et_conversion() {
+        data();
+        let mut w = World::with_seed(3);
+        w.chunks.insert(
+            (0, 0),
+            std::sync::Arc::new(std::sync::Mutex::new(Chunk::new(0, 0))),
+        );
+        let stone = default_state(id("stone"));
+        let head_state = default_state(id("cave_vines"));
+        w.set_state_world_no_update(2, 10, 2, stone);
+        w.set_state_world_no_update(2, 9, 2, head_state);
+        assert!(cave_vines_can_survive(&w, (2, 9, 2), head_state));
+        // Une tête avec un corps en dessous devient le corps (baies copiées).
+        let berry = state_with(id("cave_vines"), &[("berries", "true"), ("age", "4")]).unwrap();
+        w.set_state_world_no_update(2, 9, 2, berry);
+        w.set_state_world_no_update(2, 8, 2, head_state);
+        let _ = cave_vines_neighbor_update(&mut w, (2, 9, 2));
+        let converted = w.get_state_world(2, 9, 2);
+        assert_eq!(block_of_state(converted), id("cave_vines_plant"));
+        assert_eq!(property(converted, "berries"), Some("true"));
+        // Support retiré (plafond en air) : tick planifié puis destruction.
+        w.set_state_world_no_update(2, 10, 2, 0);
+        let _ = cave_vines_neighbor_update(&mut w, (2, 9, 2));
+        assert!(!w.ticks.is_empty(), "tick planifié");
+        let _ = cave_vines_scheduled_tick(&mut w, (2, 9, 2));
+        assert_eq!(w.get_state_world(2, 9, 2), 0, "liane détruite");
+    }
 }

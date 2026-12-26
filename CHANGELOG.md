@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Plantes : croissance par random ticks (baies sucrées, lianes lumineuses, fleur de torche, pitcher, chorus)
+- **Buisson à baies sucrées** (`world/block/growth.rs`) :
+  `SweetBerryBushBlock.randomTick` — `age < 3`, `nextInt(5) == 0` consommé
+  avant le test de lumière brute ≥ 9 au-dessus, puis `age + 1`.
+- **Lianes lumineuses** (`growth.rs`, `world/block/mod.rs`) :
+  `CaveVinesBlock.randomTick` (`nextDouble() < 0,1`, âge < 25, air en dessous)
+  → tête suivante `age + 1` avec baies `nextFloat() < 0,11`, ancienne tête
+  convertie en `cave_vines_plant` en conservant ses baies ; support
+  `canSurvive` (liane au-dessus ou face inférieure pleine), conversion
+  tête ↔ corps (`updateShape`, âge `nextInt(25)` pour le retour en tête) et
+  tick planifié de destruction (`GrowingPlantBlock.tick`).
+- **Fleur de torche** (`world/block/crops.rs`, `world/block_entity/dispenser.rs`) :
+  `torchflower_crop` intégrée aux cultures (`crop_max_age = 2`, pré-filtre,
+  support farmland, `randomTick` avec tirage `nextInt(3) != 0` puis
+  `CropBlock.randomTick`), âge 1 → bloc `torchflower` (`getStateForAge(2)`) ;
+  poudre d'os +1 sans tirage (distributeur et joueur via `growCrop`).
+- **Pitcher** (`world/block/pitcher.rs`) : `PitcherCropBlock` — `randomTick`
+  surmoitié basse (`getGrowthSpeed`, `nextInt((int)(25/f)+1) == 0`), `grow`
+  jusqu'à l'âge 4 et pose de la moitié haute à partir de l'âge 3 (écriture
+  basse flag 2 puis haute), lumière `getRawBrightness ≥ 8` ou ciel visible
+  approché, `updateShape`/`canSurvive` (farmland, lumière, moitié haute) avec
+  retrait immédiat en air.
+- **Chorus** (`world/block/chorus.rs`) : `ChorusFlowerBlock.randomTick` fidèle
+  (croissance vers le haut sur `end_stone`/tige/air, comptage `j`/`flag1`,
+  branches horizontales tirées `NORTH, EAST, SOUTH, WEST`, fleur morte âge 5,
+  `getStateForPlacement` de `chorus_plant`), `canSurvive` fleur/tige,
+  `updateShape` (connexions de tige, tick planifié 1 si support perdu),
+  `scheduled_tick` de destruction, sons `block.chorus_flower.grow`/`.death`
+  via `World::pending_block_sounds`.
+- **Tests** : `buisson_a_baies_et_liane_lumineuse_croissance`,
+  `liane_lumineuse_support_et_conversion`, `fleur_de_torche_age_et_transition`,
+  `pitcher_croissance_et_moitie_haute`, `pitcher_support_et_moitie_haute`,
+  `chorus_fleur_grandit_vers_le_haut`, `chorus_support_et_tick_planifie` ;
+  suites `world::block::growth` (17), `crops` (11), `pitcher` (2),
+  `chorus` (2), `dispenser` (49), `big_dripleaf` (4), `cargo check`.
+
 ### Poudre d'os : usage par le joueur et effets différés des distributeurs
 - **`BoneMealItem.useOn` côté joueur** (`world/block_entity/dispenser.rs`,
   `app/gameplay.rs`) : clic droit avec de la poudre d'os → `growCrop` sur le

@@ -47,6 +47,7 @@ pub fn crop_max_age(block_name: &str) -> Option<u32> {
     match block_name {
         "wheat" | "carrots" | "potatoes" | "pumpkin_stem" | "melon_stem" => Some(7),
         "beetroots" => Some(3),
+        "torchflower_crop" => Some(2),
         _ => None,
     }
 }
@@ -174,6 +175,7 @@ pub(crate) fn crop_blocks() -> &'static [u16] {
             "carrots",
             "potatoes",
             "beetroots",
+            "torchflower_crop",
             "pumpkin_stem",
             "melon_stem",
         ]
@@ -256,6 +258,12 @@ pub fn random_tick_crop_in_chunk(
     if age >= max_age {
         return None;
     }
+    // `TorchflowerCropBlock.randomTick` : `if (random.nextInt(3) != 0) super.randomTick(...)`
+    // (un tirage sur 3 annule la croissance avant tout autre tirage).
+    let is_torchflower = name_is_torchflower(block);
+    if is_torchflower && crate::entity::rand_int(rng, 3) == 0 {
+        return None;
+    }
     // `level.getRawBrightness(pos, 0) >= 9` (sans l'obscurité nocturne
     // temporelle : lumière brute ciel/bloc du chunk).
     let light = chunk.sky_light(x, y, z).max(chunk.block_light(x, y, z));
@@ -280,8 +288,17 @@ pub fn random_tick_crop_in_chunk(
     if crate::entity::rand_int(rng, bound.max(1)) != 0 {
         return None;
     }
-    let next_age = (age + 1).to_string();
+    let next_age = age + 1;
+    if is_torchflower && next_age >= 2 {
+        return crate::minecraft_data::id_by_name("torchflower").map(default_state);
+    }
+    let next_age = next_age.to_string();
     state_with(block, &[("age", next_age.as_str())])
+}
+
+/// Vrai si `block` est la culture `torchflower_crop` (`TorchflowerCropBlock`).
+fn name_is_torchflower(block: u16) -> bool {
+    crate::minecraft_data::block_name(block) == "torchflower_crop"
 }
 
 pub fn random_tick_crop(state: u16) -> Option<u16> {
@@ -293,7 +310,11 @@ pub fn random_tick_crop(state: u16) -> Option<u16> {
     if age >= max_age {
         return None;
     }
-    let next_age = (age + 1).to_string();
+    let next_age = age + 1;
+    if name_is_torchflower(block) && next_age >= 2 {
+        return crate::minecraft_data::id_by_name("torchflower").map(default_state);
+    }
+    let next_age = next_age.to_string();
     state_with(block, &[("age", next_age.as_str())])
 }
 
@@ -694,4 +715,25 @@ mod tests {
         assert_eq!(world.get_block_world(5, 300, 4), crate::world::chunk::BLOCK_AIR);
     }
 
+
+    /// `TorchflowerCropBlock` : âge max 2, `random_tick_crop` transforme
+    /// l'âge 1 en bloc `torchflower`, pré-filtre et `crop_of` cohérents.
+    #[test]
+    fn fleur_de_torche_age_et_transition() {
+        data();
+        assert_eq!(crop_max_age("torchflower_crop"), Some(2));
+        let id = crate::minecraft_data::id_by_name("torchflower_crop").unwrap();
+        assert!(crop_blocks().contains(&id));
+        assert_eq!(crop_of(id), Some(2));
+        let age0 = state_with(id, &[("age", "0")]).unwrap();
+        let age1 = state_with(id, &[("age", "1")]).unwrap();
+        let next = random_tick_crop(age0).expect("âge 1");
+        assert_eq!(block_of_state(next), id);
+        assert_eq!(property(next, "age"), Some("1"));
+        let torchflower = random_tick_crop(age1).expect("fleur de torche");
+        assert_eq!(
+            block_of_state(torchflower),
+            crate::minecraft_data::id_by_name("torchflower").unwrap()
+        );
+    }
 }

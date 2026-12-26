@@ -2918,6 +2918,24 @@ fn bonemeal_set_state(world: &mut World, pos: Pos, state: u16, dirty: &mut Vec<C
     }
 }
 
+/// `setBlock(..., 2)` (sans notification de voisinage) pour les écritures
+/// intermédiaires de `PitcherCropBlock.grow` : la moitié basse passée à
+/// l'âge 3 ne doit pas être retirée par son `updateShape` avant la pose de la
+/// moitié haute.
+fn bonemeal_set_state_no_update(
+    world: &mut World,
+    pos: Pos,
+    state: u16,
+    dirty: &mut Vec<ChunkKey>,
+) {
+    if world.set_state_world_no_update(pos.0, pos.1, pos.2, state) {
+        let key = chunk_key_of(pos);
+        if !dirty.contains(&key) {
+            dirty.push(key);
+        }
+    }
+}
+
 fn is_water_block(state: u16) -> bool {
     crate::minecraft_data::block_name(block_of_state(state)) == "water"
 }
@@ -3521,7 +3539,7 @@ fn pitcher_grow(world: &mut World, pos: Pos, state: u16, dirty: &mut Vec<ChunkKe
     if let Some(lower) =
         crate::world::block::state_with_over(state, &[("age", age_text.as_str())])
     {
-        bonemeal_set_state(world, pos, lower, dirty);
+        bonemeal_set_state_no_update(world, pos, lower, dirty);
         if next_age >= 3 {
             let Some(block) = crate::minecraft_data::id_by_name("pitcher_crop") else {
                 return;
@@ -4016,11 +4034,22 @@ fn bonemealable_perform(
             return;
         }
         // `CropBlock.performBonemeal` / `StemBlock.performBonemeal` :
-        // `Mth.nextInt(random, 2, 5)` = 2..=5 (inclusif).
-        let next_age = (age + 2 + rand_int(rng, 4)).min(max_age);
-        let age_text = next_age.to_string();
-        if let Some(next) = crate::world::block::state_with_over(state, &[("age", age_text.as_str())])
-        {
+        // `Mth.nextInt(random, 2, 5)` = 2..=5 (inclusif) ; la fleur de
+        // torche (`TorchflowerCropBlock.getBonemealAgeIncrease`) avance de 1
+        // sans tirage et devient le bloc `torchflower` à l'âge 2.
+        let is_torchflower = name == "torchflower_crop";
+        let next_age = if is_torchflower {
+            (age + 1).min(max_age)
+        } else {
+            (age + 2 + rand_int(rng, 4)).min(max_age)
+        };
+        let next = if is_torchflower && next_age >= 2 {
+            crate::minecraft_data::id_by_name("torchflower").map(default_state)
+        } else {
+            let age_text = next_age.to_string();
+            crate::world::block::state_with_over(state, &[("age", age_text.as_str())])
+        };
+        if let Some(next) = next {
             bonemeal_set_state(world, pos, next, dirty);
             // `StemBlock.performBonemeal` : à l'âge 7, appelle aussitôt
             // `state.randomTick(level, pos, random)` (tentative de fruit).
