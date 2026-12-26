@@ -1289,10 +1289,11 @@ impl App {
                         );
                     }
                     MobParticleKind::Poof => {
+                        // `ParticleTypes.POOF` = `ExplodeParticle`.
                         particles.spawn_with_velocity(
-                            ParticleKind::LargeSmoke,
+                            ParticleKind::Explosion,
                             p.position,
-                            Vector3::new(0.0, 0.0, 0.0),
+                            p.velocity,
                         );
                     }
                     MobParticleKind::Witch => {
@@ -1303,18 +1304,33 @@ impl App {
                             0x80_00_80,
                         );
                     }
-                }
-            }
-            for p in villager_particles {
-                match p.kind {
-                    crate::entity::villager::VillagerParticleKind::HappyVillager => {
+                    MobParticleKind::Heart => {
                         particles.spawn_with_velocity(
-                            ParticleKind::HappyVillager,
+                            ParticleKind::Heart,
+                            p.position,
+                            p.velocity,
+                        );
+                    }
+                    MobParticleKind::Smoke => {
+                        particles.spawn_with_velocity(
+                            ParticleKind::Smoke,
                             p.position,
                             p.velocity,
                         );
                     }
                 }
+            }
+            for p in villager_particles {
+                let kind = match p.kind {
+                    crate::entity::villager::VillagerParticleKind::HappyVillager => {
+                        ParticleKind::HappyVillager
+                    }
+                    crate::entity::villager::VillagerParticleKind::Heart => ParticleKind::Heart,
+                    crate::entity::villager::VillagerParticleKind::AngryVillager => {
+                        ParticleKind::AngryVillager
+                    }
+                };
+                particles.spawn_with_velocity(kind, p.position, p.velocity);
             }
         }
         if let Some(renderer) = &mut self.renderer {
@@ -1361,6 +1377,13 @@ impl App {
             };
             if dead && !loot_dropped {
                 self.mobs[i].death_loot_dropped = true;
+                // `LivingEntity.die` → `broadcastEntityEvent(60)` :
+                // `makePoofParticles` (20 `POOF`) drainées au tick suivant.
+                self.mobs[i].spawn_particle_event(
+                    crate::entity::mob::MobParticleKind::Poof,
+                    20,
+                    0.0,
+                );
                 let (kind, mob_pos, exploded, boss_linked, had_leash) = {
                     let m = &self.mobs[i];
                     (
@@ -6440,9 +6463,13 @@ impl App {
                 _ => None,
             } {
                 if let Some(horse) = self.mobs.get_mut(i) {
-                    // `broadcastEntityEvent(7)` : cœurs (particules non
-                    // portées ici, cf. doc breeding.rs).
+                    // `AbstractHorse.tameWithName` → `broadcastEntityEvent(7)`.
                     let _ = pos;
+                    horse.spawn_particle_event(
+                        crate::entity::mob::MobParticleKind::Heart,
+                        7,
+                        0.5,
+                    );
                     horse.velocity = Vector3::new(0.0, 0.0, 0.0);
                 }
             }
@@ -13927,5 +13954,26 @@ mod tests {
             new.as_secs_f64() * 1000.0 / iters as f64,
             old.as_secs_f64() / new.as_secs_f64().max(1e-9)
         );
+    }
+
+    /// `LivingEntity.die` (événement 60) : la mort d'un mob pousse 20
+    /// particules `POOF` en attente, rendues au tick suivant.
+    #[test]
+    fn mort_mob_emet_poof_event_60() {
+        let mut app = flat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 31u32;
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(p.x + 5.0, p.y, p.z), &mut rng);
+        cow.health = 0.0;
+        app.mobs.push(cow);
+        app.mob_spawn_cooldown = i32::MAX;
+        app.update_mobs();
+        let count = app
+            .mobs
+            .iter()
+            .flat_map(|m| m.pending_particles.iter())
+            .filter(|p| p.kind == crate::entity::mob::MobParticleKind::Poof)
+            .count();
+        assert_eq!(count, 20, "makePoofParticles → 20 POOF");
     }
 }

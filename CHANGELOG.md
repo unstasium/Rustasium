@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Entités : particules d'événements Vanilla (cœurs, fumée, `POOF`, villageois)
+- **Pipeline** (`entity/mob.rs`, `app/mobs.rs`) : `MobParticle` porte une
+  `velocity`, nouveaux `MobParticleKind::Heart`/`Smoke`, et `Poof` est
+  désormais rendu avec `ParticleKind::Explosion` (`ParticleTypes.POOF` =
+  `ExplodeParticle`, auparavant `LargeSmoke` par approximation). Helper
+  `Mob::spawn_particle_event` (positions `getRandomX/Y/Z` de l'AABB, vitesse
+  gaussienne ×0,02 via `entity::next_gaussian` Box-Muller, écart documenté sur
+  le RNG Java) et `MobParticle::velocity` propagée aux particules GPU.
+- **Déclencheurs** : `Animal.setInLove` et
+  `Animal.finalizeSpawnChildFromBreeding` → 7 cœurs (événement 18) ;
+  apprivoisement réussi (loup/chat/perroir/cheval) → 7 cœurs (événement 7),
+  échec loup/chat/perroir → 7 fumées (événement 6) ;
+  `LivingEntity.die` → 20 `POOF` (événement 60) ; villageois blessé vivant
+  par le joueur → `VillagerParticleEvent::AngryAroundSelf` (5 `ANGRY_VILLAGER`,
+  événement 13), variantes `HeartAroundSelf` et `VillagerParticleKind::Heart`
+  prêtes pour `VillagerMakeLove` (toujours non porté).
+- **Tests** : `particules_amour_apprivoisement_et_echec`,
+  `villageois_blesse_par_joueur_emet_angry_villager`,
+  `mort_mob_emet_poof_event_60` ; suites `entity::breeding` (35),
+  `entity::villager` (53), `app::mobs::tests` (94 passés + 1 ignoré, le test
+  parallèle `villageois_ramassage_et_trade_...` repassé seul) vertes.
+
 ### Entités et seaux : `Glowing`/`Invulnerable` communs et `BucketTag` complet
 - **Champs `Mob`** (`entity/mob.rs`) : `glowing` (`Entity.hasGlowingTag`,
   NBT `Glowing`) et `invulnerable` (`Entity.isInvulnerable`, NBT

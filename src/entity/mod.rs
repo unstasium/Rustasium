@@ -297,6 +297,15 @@ pub fn rand_int(rng: &mut u32, n: u32) -> u32 {
     (rand01(rng) * n as f32) as u32
 }
 
+/// Tirage gaussien centré réduit (Box-Muller, un tirage par appel). Utilisé
+/// pour les vitesses de particules Vanilla (`random.nextGaussian() * 0.02`) ;
+/// le `RandomSource` Java n'est pas reproduit bit à bit (écart documenté).
+pub fn next_gaussian(rng: &mut u32) -> f32 {
+    let u1 = rand01(rng).max(1e-7);
+    let u2 = rand01(rng);
+    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

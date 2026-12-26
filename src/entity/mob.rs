@@ -2587,10 +2587,16 @@ pub struct SummonSpawn {
 pub enum MobParticleKind {
     /// `ParticleTypes.ENTITY_EFFECT` avec la couleur du sort.
     EntityEffect,
-    /// `ParticleTypes.POOF` (rugissement du Ravager).
+    /// `ParticleTypes.POOF` (`ExplodeParticle` : rugissement du Ravager,
+    /// `LivingEntity.makePoofParticles`).
     Poof,
     /// `ParticleTypes.WITCH` (0.5, 0.0, 0.5), Witch.java:168.
     Witch,
+    /// `ParticleTypes.HEART` (`Animal.handleEntityEvent(18)`,
+    /// `TamableAnimal.spawnTamingParticles(true)`).
+    Heart,
+    /// `ParticleTypes.SMOKE` (`spawnTamingParticles(false)`).
+    Smoke,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -2599,6 +2605,8 @@ pub struct MobParticle {
     pub kind: MobParticleKind,
     pub position: Vector3<f32>,
     pub color: u32,
+    /// Vitesse initiale (particules d'événements Vanilla : gaussienne ×0,02).
+    pub velocity: Vector3<f32>,
 }
 
 /// Fangs en attente de création (l'entité vit dans `projectile`).
@@ -9071,6 +9079,15 @@ impl Mob {
             .iron_golem
             .map(|_| iron_golem_crackiness(self.health, self.max_health()));
         self.health -= amount;
+        // `Villager.setLastHurtByMob` : blessé vivant par un joueur →
+        // `broadcastEntityEvent(13)` (`ANGRY_VILLAGER`, résolu au tick de
+        // l'IA villageoise via `pending_particle_events`).
+        if self.kind == MobKind::Villager && kind == DamageKind::Player && self.health > 0.0 {
+            if let Some(v) = self.villager.as_mut() {
+                v.pending_particle_events
+                    .push(crate::entity::villager::VillagerParticleEvent::AngryAroundSelf);
+            }
+        }
         // `LivingEntity.hurt` : remplace `lastDamageSource` (source + entité
         // causante) pour les conditions de butin évaluées à la mort.
         self.last_damage_kind = kind;
@@ -10602,6 +10619,32 @@ impl Mob {
     /// Particules du tick (sorts, sorcière, rugissement).
     pub fn take_pending_particles(&mut self) -> Vec<MobParticle> {
         std::mem::take(&mut self.pending_particles)
+    }
+
+    /// `Entity.getRandomX/Y/Z` + `random.nextGaussian() * 0.02` :
+    /// `Animal.handleEntityEvent(18)` / `TamableAnimal.spawnTamingParticles`
+    /// (7 cœurs ou 7 fumées, `getRandomY() + 0.5`) et
+    /// `LivingEntity.makePoofParticles` (20 `POOF`, sans décalage Y).
+    /// Écart documenté : la loi gaussienne est approchée par Box-Muller sans
+    /// cache (le générateur moteur n'est pas le `RandomSource` Java).
+    pub fn spawn_particle_event(&mut self, kind: MobParticleKind, count: usize, y_offset: f32) {
+        let aabb = self.aabb();
+        let width = (aabb.max.x - aabb.min.x).max(0.0);
+        let height = (aabb.max.y - aabb.min.y).max(0.0);
+        for _ in 0..count {
+            let vx = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+            let vy = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+            let vz = crate::entity::next_gaussian(&mut self.rng) * 0.02;
+            let x = self.position.x + width * (2.0 * rand01(&mut self.rng) - 1.0);
+            let y = self.position.y + height * rand01(&mut self.rng) + y_offset;
+            let z = self.position.z + width * (2.0 * rand01(&mut self.rng) - 1.0);
+            self.pending_particles.push(MobParticle {
+                kind,
+                position: Vector3::new(x, y, z),
+                color: 0,
+                velocity: Vector3::new(vx, vy, vz),
+            });
+        }
     }
 
     /// Mouton bleu transformé par WOLOLO ce tick (index `self.mobs`).
@@ -18789,6 +18832,7 @@ impl Mob {
                             self.position.z + if dx < 0.0 { -s } else { s },
                         ),
                         color,
+                        velocity: Vector3::new(0.0, 0.0, 0.0),
                     });
                 }
             }
@@ -19403,6 +19447,7 @@ impl Mob {
                         self.position.z + offset(&mut self.rng),
                     ),
                     color: 0x80_00_80,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
                 });
             }
         }
@@ -19632,6 +19677,7 @@ impl Mob {
                                 + (rand01(&mut self.rng) * 0.6 - 0.3),
                         ),
                         color: 0x7F_83_92,
+                        velocity: Vector3::new(0.0, 0.0, 0.0),
                     });
                 }
                 if st.stun_ticks == 0 {
@@ -19678,6 +19724,7 @@ impl Mob {
                 kind: MobParticleKind::Poof,
                 position: center + v,
                 color: 0,
+                velocity: Vector3::new(0.0, 0.0, 0.0),
             });
         }
         damage

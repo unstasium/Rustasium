@@ -117,9 +117,10 @@
 //
 // ── Simplifications / écarts documentés ─────────────────────────────────────
 //   · particules (`ParticleTypes.HEART`, `SMOKE`, `HAPPY_VILLAGER`) :
-//     `render::particles` existe mais les événements d'entité 6/7/18/40/41 ne
-//     sont pas émis par ce module → cœurs/fumée non affichés ; les sons, eux,
-//     sont retournés dans `MobInteraction::sound` et joués par l'app ;
+//     les événements 6/7/18 sont émis (`Mob::spawn_particle_event` →
+//     `MobParticleKind::Heart`/`Smoke`, drainées au tick de l'app) ; les
+//     événements 40/41 de l'ocelot restent non émis ; les sons sont retournés
+//     dans `MobInteraction::sound` et joués par l'app ;
 //   · équidés sauvages : monture main vide + ruades (`RunAroundLikeCrazyGoal`,
 //     1/50 par tick, `nextInt(maxTemper) < temper` → domptage, sinon
 //     tempérament +5 + éjection) portées dans `app/mobs.rs` ; le déplacement
@@ -782,7 +783,8 @@ pub fn set_in_love(mob: &mut Mob, causer: Option<[i32; 4]>) {
     if let Some(uuid) = causer {
         mob.love_cause = Some(uuid);
     }
-    // `broadcastEntityEvent(18)` : 7 cœurs (particules non portées ici).
+    // `broadcastEntityEvent(18)` : 7 cœurs autour du mob.
+    mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Heart, 7, 0.5);
 }
 
 /// `Animal.canFallInLove()` : `inLove <= 0`.
@@ -828,6 +830,8 @@ fn tame_tamable(mob: &mut Mob, player_uuid: [i32; 4], out: &mut MobInteraction) 
     mob.tame = true;
     mob.owner = Some(player_uuid);
     out.tamed = true;
+    // `TamableAnimal` événement 7 (`spawnTamingParticles(true)`).
+    mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Heart, 7, 0.5);
     match mob.kind {
         MobKind::Wolf => {
             // `Wolf.setTame(true)` : MAX_HEALTH 20 et soin complet.
@@ -906,6 +910,9 @@ fn interact_wolf(
             tame_tamable(mob, player_uuid, out);
             mob.sitting = true;
             mob.ai.nav.stop();
+        } else {
+            // `Wolf.mobInteract` : événement 6 (7 fumées).
+            mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Smoke, 7, 0.5);
         }
         out.result = InteractResult::Success;
     } else {
@@ -982,6 +989,9 @@ fn interact_cat(
         if crate::entity::rand_int(&mut mob.rng, CAT_TAME_CHANCE) == 0 {
             tame_tamable(mob, player_uuid, out);
             mob.sitting = true;
+        } else {
+            // `Cat.mobInteract` : événement 6.
+            mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Smoke, 7, 0.5);
         }
         out.result = InteractResult::Consume;
         return;
@@ -1034,10 +1044,15 @@ fn interact_parrot(
             mob.tame = true;
             mob.owner = Some(player_uuid);
             out.tamed = true;
+            // `Parrot.mobInteract` événement 7 (7 cœurs).
+            mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Heart, 7, 0.5);
             // `TamableAnimal.tame` → `TAME_ANIMAL.trigger(player, this)`.
             emit_advancement(crate::advancements::AdvancementTrigger::TameAnimal(Box::new(
                 advancement_mob_snapshot(mob),
             )));
+        } else {
+            // `Parrot.mobInteract` : événement 6 (7 fumées).
+            mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Smoke, 7, 0.5);
         }
         out.result = InteractResult::Success;
         return;
@@ -2150,6 +2165,13 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
         mobs[pair.j].in_love = 0;
         mobs[pair.i].breed_cooldown = BREED_COOLDOWN_TICKS;
         mobs[pair.j].breed_cooldown = BREED_COOLDOWN_TICKS;
+        // `Animal.finalizeSpawnChildFromBreeding` : `broadcastEntityEvent(18)`
+        // sur le parent initiateur (7 cœurs).
+        mobs[pair.i].spawn_particle_event(
+            crate::entity::mob::MobParticleKind::Heart,
+            7,
+            0.5,
+        );
         // `Animal.finalizeSpawnChildFromBreeding` : orbe d'XP
         // `random.nextInt(7) + 1` à la position du parent initiateur.
         let xp = 1 + crate::entity::rand_int(rng, 7) as i32;
@@ -3853,5 +3875,72 @@ mod tests {
         assert_eq!(axo.baby_age, 600);
         assert_eq!(axo.variants.axolotl, Some(crate::render::entity::variants::AxolotlVariant::Gold));
         assert_eq!(axo.axolotl.unwrap().hunting_cooldown, 300);
+    }
+
+    /// Événements de particules Vanilla : `setInLove` et
+    /// `finalizeSpawnChildFromBreeding` émettent 7 cœurs ; l'apprivoisement
+    /// réussi émet 7 cœurs, l'échec 7 fumées (`TamableAnimal`/`Wolf`).
+    #[test]
+    fn particules_amour_apprivoisement_et_echec() {
+        data();
+        let mut rng = 5u32;
+        let mut cow = adult(MobKind::Cow, 4.5, 4.5, &mut rng);
+        set_in_love(&mut cow, Some([1, 2, 3, 4]));
+        let hearts: Vec<_> = cow
+            .take_pending_particles()
+            .into_iter()
+            .filter(|p| p.kind == crate::entity::mob::MobParticleKind::Heart)
+            .collect();
+        assert_eq!(hearts.len(), 7, "setInLove → 7 cœurs (événement 18)");
+        assert!(hearts.iter().all(|p| (p.position.y - (cow.position.y + 0.5)).abs() < 1.0));
+
+        // Apprivoisement réussi : `TamableAnimal.tame` → événement 7.
+        let mut wolf = adult(MobKind::Wolf, 4.5, 4.5, &mut rng);
+        let mut out = MobInteraction::pass();
+        tame_tamable(&mut wolf, [9, 8, 7, 6], &mut out);
+        assert!(out.tamed);
+        let wolf_hearts = wolf
+            .take_pending_particles()
+            .into_iter()
+            .filter(|p| p.kind == crate::entity::mob::MobParticleKind::Heart)
+            .count();
+        assert_eq!(wolf_hearts, 7);
+
+        // Échec d'apprivoisement du loup : événement 6 → 7 fumées.
+        let mut saw_fail = false;
+        for seed in 1..=64u32 {
+            let mut wolf = adult(MobKind::Wolf, 4.5, 4.5, &mut rng);
+            wolf.rng = seed.wrapping_mul(0x9E37_79B9);
+            let mut bone = stack_item("bone");
+            let out = interact_with_item(&mut wolf, &mut bone, [1, 2, 3, 4], false);
+            if !out.tamed {
+                let smoke = wolf
+                    .take_pending_particles()
+                    .into_iter()
+                    .filter(|p| p.kind == crate::entity::mob::MobParticleKind::Smoke)
+                    .count();
+                assert_eq!(smoke, 7, "échec de domptage → 7 fumées (seed {seed})");
+                saw_fail = true;
+                break;
+            }
+        }
+        assert!(saw_fail, "au moins une graine doit échouer au domptage");
+
+        // Reproduction : `finalizeSpawnChildFromBreeding` sur le parent initiateur.
+        let mut mobs = vec![
+            adult(MobKind::Cow, 4.5, 4.5, &mut rng),
+            adult(MobKind::Cow, 5.5, 4.5, &mut rng),
+        ];
+        mobs[0].in_love = LOVE_TICKS;
+        mobs[1].in_love = LOVE_TICKS;
+        let _ = mobs[0].take_pending_particles();
+        let _ = mobs[1].take_pending_particles();
+        assert_eq!(resolve_breeding(&mut mobs, &mut rng), 1);
+        let hearts0 = mobs[0]
+            .take_pending_particles()
+            .into_iter()
+            .filter(|p| p.kind == crate::entity::mob::MobParticleKind::Heart)
+            .count();
+        assert_eq!(hearts0, 7, "finalizeSpawnChildFromBreeding → 7 cœurs");
     }
 }

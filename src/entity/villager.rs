@@ -146,7 +146,9 @@
 //     commerce, promotion de métier, acquisition HOME/MEETING) et
 //     `levelEvent 1505` sont émises via `VillagerState::pending_particles`
 //     (drainées par `app::mobs`), l'événement 42 (`SPLASH` du raid) et les
-//     événements 12/13 (`HEART`/`ANGRY_VILLAGER`) restent non portés ;
+//     événements 12/13 (`HEART`/`ANGRY_VILLAGER`) : `AngryAroundSelf` est
+//     déclenché à la blessure par le joueur (`setLastHurtByMob`), `Heart` reste
+//     disponible pour `VillagerMakeLove` (non porté) ;
 //     `Inventory` est relu du NBT Java mais `world/java_entity.rs` (hors
 //     périmètre) ne le réécrit pas à l'export ;
 //   - `VillagerActivity` porte maintenant `PreRaid`/`Raid`/`Hide` (sérialisés
@@ -1115,6 +1117,10 @@ pub enum VillagerMoveGoal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VillagerParticleKind {
     HappyVillager,
+    /// `ParticleTypes.HEART` (événement 12).
+    Heart,
+    /// `ParticleTypes.ANGRY_VILLAGER` (événement 13).
+    AngryVillager,
 }
 
 /// Une particule concrète à émettre par l'app (position + vélocité).
@@ -1132,6 +1138,11 @@ pub enum VillagerParticleEvent {
     /// `broadcastEntityEvent(14)` → `AbstractVillager.addParticlesAroundSelf`
     /// (5 `HAPPY_VILLAGER` autour du mob).
     HappyAroundSelf,
+    /// `broadcastEntityEvent(12)` (5 `HEART`, `VillagerMakeLove`).
+    HeartAroundSelf,
+    /// `broadcastEntityEvent(13)` (5 `ANGRY_VILLAGER`, villageois blessé par
+    /// le joueur / `setLastHurtByMob`).
+    AngryAroundSelf,
     /// `levelEvent(1505, pos, data)` → `BoneMealItem.addGrowthParticles`.
     BoneMealGrowth { pos: Pos, data: i32 },
 }
@@ -4420,10 +4431,11 @@ fn next_gaussian(rng: &mut u32) -> f32 {
     (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
 }
 
-/// `AbstractVillager.addParticlesAroundSelf(HAPPY_VILLAGER)` : 5 particules
+/// `AbstractVillager.addParticlesAroundSelf` : 5 particules du type demandé
 /// dans l'AABB du villageois, `getRandomY() + 1.0`, vitesse gaussienne 0.02.
-fn push_happy_around_self(
+fn push_around_self(
     state: &mut VillagerState,
+    kind: VillagerParticleKind,
     position: Vector3<f32>,
     width: f32,
     height: f32,
@@ -4437,7 +4449,7 @@ fn push_happy_around_self(
         let y = position.y + height * crate::entity::rand01(rng) + 1.0;
         let z = position.z + width * (2.0 * crate::entity::rand01(rng) - 1.0);
         state.pending_particles.push(VillagerParticle {
-            kind: VillagerParticleKind::HappyVillager,
+            kind,
             position: Vector3::new(x, y, z),
             velocity: Vector3::new(vx, vy, vz),
         });
@@ -4525,7 +4537,34 @@ fn resolve_villager_particle_events(
     for event in events {
         match event {
             VillagerParticleEvent::HappyAroundSelf => {
-                push_happy_around_self(state, position, width, height, rng);
+                push_around_self(
+                    state,
+                    VillagerParticleKind::HappyVillager,
+                    position,
+                    width,
+                    height,
+                    rng,
+                );
+            }
+            VillagerParticleEvent::HeartAroundSelf => {
+                push_around_self(
+                    state,
+                    VillagerParticleKind::Heart,
+                    position,
+                    width,
+                    height,
+                    rng,
+                );
+            }
+            VillagerParticleEvent::AngryAroundSelf => {
+                push_around_self(
+                    state,
+                    VillagerParticleKind::AngryVillager,
+                    position,
+                    width,
+                    height,
+                    rng,
+                );
             }
             VillagerParticleEvent::BoneMealGrowth { pos, data } => {
                 resolve_bone_meal_growth_particles(state, world, pos, data, rng);
@@ -8318,5 +8357,62 @@ mod tests {
         assert_eq!(hear_bells(&mut mobs, &world), 0);
         assert_eq!(mobs[0].villager.as_ref().unwrap().heard_bell_time, Some(50));
         let _ = crate::world::block_entity::take(bell_pos);
+    }
+
+    /// `Villager.setLastHurtByMob` : blessé vivant par le joueur →
+    /// `AngryAroundSelf` (5 `ANGRY_VILLAGER` résolues au tick suivant).
+    #[test]
+    fn villageois_blesse_par_joueur_emet_angry_villager() {
+        data();
+        let mut rng = 21u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let _ = mob.villager.as_mut().unwrap().take_pending_particles();
+        mob.villager.as_mut().unwrap().pending_particle_events.clear();
+        // Dégâts de joueur (aucune armure sur le villageois par défaut).
+        assert!(mob.hurt_kind(1.0, crate::entity::mob::DamageKind::Player));
+        assert!(mob
+            .villager
+            .as_ref()
+            .unwrap()
+            .pending_particle_events
+            .contains(&VillagerParticleEvent::AngryAroundSelf));
+        // Résolution au tick d'IA : 5 particules ANGRY_VILLAGER.
+        let world = flat_world();
+        resolve_villager_particle_events(
+            mob.villager.as_mut().unwrap(),
+            &world,
+            mob.position,
+            0.6,
+            1.95,
+            &mut rng,
+        );
+        let particles = mob.villager.as_mut().unwrap().take_pending_particles();
+        assert_eq!(
+            particles
+                .iter()
+                .filter(|p| p.kind == VillagerParticleKind::AngryVillager)
+                .count(),
+            5
+        );
+        // Un dégât générique (feu) ne déclenche pas l'événement 13.
+        let mut other = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        other.villager.as_mut().unwrap().pending_particle_events.clear();
+        assert!(other.hurt_kind(1.0, crate::entity::mob::DamageKind::Generic));
+        assert!(!other
+            .villager
+            .as_ref()
+            .unwrap()
+            .pending_particle_events
+            .contains(&VillagerParticleEvent::AngryAroundSelf));
     }
 }
