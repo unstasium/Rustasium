@@ -192,8 +192,10 @@ pub struct BossRuntime {
 /// Projectile de boss en vol (boule de feu du dragon / crâne du wither).
 ///
 /// Les projectiles Vanilla ne sont pas dans `entity::projectile` (flèches,
-/// œufs, boules de neige uniquement) : ce runtime minimal avance le projectile
-/// en ligne droite et applique ses dégâts au joueur.
+/// œufs, boules de neige uniquement) : ce runtime porte la physique
+/// `AbstractHurtingProjectile` (accélération `direction × 0.1`, inertie
+/// 0.95 / 0.73 crâne bleu / 0.8 dans l'eau), les impacts bloc/joueur et les
+/// effets `onHit` (nuage du dragon, explosion rayon 1.0 du crâne).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BossProjectileRuntime {
     pub kind: crate::entity::boss::BossProjectile,
@@ -201,6 +203,10 @@ pub struct BossProjectileRuntime {
     /// `Entity.xo/yo/zo` : position au tick précédent (rendu interpolé).
     pub prev_position: cgmath::Vector3<f32>,
     pub direction: cgmath::Vector3<f32>,
+    /// `Entity.getDeltaMovement()` : vitesse courante du projectile
+    /// (`AbstractHurtingProjectile` : `v_0 = 0`, puis
+    /// `v_{n+1} = (v_n + direction × 0.1) × inertie`).
+    pub velocity: cgmath::Vector3<f32>,
     /// Ticks restants avant disparition.
     pub life: i32,
 }

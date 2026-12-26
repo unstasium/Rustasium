@@ -147,8 +147,11 @@
 //     = 20`) émet désormais `BossEvent::DestroyBlocks { center }` à zéro
 //     (`WitherBoss.customServerAiStep`) ; l'App applique la destruction 3×3×4
 //     autour du centre sous `mobGriefing`, le tag `wither_immune` et le son
-//     `entity.wither.break_block`. Les crânes du Wither ne cassent pas encore
-//     de blocs dans ce module.
+//     `entity.wither.break_block`. Les crânes du Wither (`BossEvent::
+//     SpawnProjectile`) suivent `AbstractHurtingProjectile` côté App
+//     (`app::mobs`) et explosent rayon 1.0 sur impact (`WitherSkull.onHit`,
+//     destruction sous `mobGriefing`, résistance plafonnée 0.8 pour le crâne
+//     bleu hors `wither_immune`) ; ce module reste sans monde.
 
 use cgmath::{InnerSpace, Point3, Vector3};
 

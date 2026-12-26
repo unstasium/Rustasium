@@ -5163,6 +5163,7 @@ impl App {
                                 position: origin,
                                 prev_position: origin,
                                 direction,
+                                velocity: Vector3::new(0.0, 0.0, 0.0),
                                 life: BOSS_PROJECTILE_LIFE,
                             });
                         }
@@ -5341,61 +5342,72 @@ impl App {
         }
         self.worlds.bosses = runtimes;
 
-        // 5) Projectiles de boss : la `DragonFireball` suit
-        // `AbstractHurlingProjectile.tick` (accélération 0.1, inertie 0.95,
-        // `onHit` → `AreaEffectCloud`), les crânes du Wither gardent leur
-        // ligne droite historique (impacts joueur, expiration).
+        // 5) Projectiles de boss : `DragonFireball` et `WitherSkull`
+        // étendent tous deux `AbstractHurtingProjectile` (`tick` :
+        // `v_0 = 0`, puis `v_{n+1} = (v_n + direction × 0.1) × inertie`,
+        // déplacement du tick par la vitesse précédente, test d'impact avant
+        // déplacement puis `onHit`). Inertie : 0.95 (dragon, crâne normal),
+        // 0.73 pour le crâne bleu dangereux, 0.8 dans l'eau (les particules de
+        // bulles/traînée ne sont pas émises ici — écart documenté).
+        let mob_explosion_decay = self.game_rules.get("mobExplosionDropDecay") != 0;
         projectiles.retain_mut(|p| {
             p.prev_position = p.position;
             p.life -= 1;
             if p.life <= 0 {
                 return false;
             }
-            if p.kind == BossProjectile::DragonFireball {
-                // `AbstractHurlingProjectile` : `v_0 = 0`, puis
-                // `v_{n+1} = (v_n + power) × 0.95` avec `power = direction
-                // normalisée × 0.1` (`DRAGON_FIREBALL_POWER`). Le tick ne
-                // déplace la boule qu'avec la vitesse **du tick précédent**
-                // (`d0 = x + vec3.x` avant `setDeltaMovement`). Faute de champ
-                // vitesse dans `BossProjectileRuntime` (`main.rs` hors du
-                // périmètre de ce lot), la vitesse est reconstruite depuis
-                // l'âge (`BOSS_PROJECTILE_LIFE − life − 1`), exact tant que
-                // l'inertie reste 0.95 (l'inertie aquatique 0.8 de
-                // `isInWater` n'est pas modélisée — écart documenté).
-                let age_prev = (BOSS_PROJECTILE_LIFE - p.life - 1).max(0);
-                let velocity = dragon_fireball_velocity(p.direction, age_prev);
-                let from = p.position;
-                let to = from + velocity;
+            let is_dragon = matches!(p.kind, BossProjectile::DragonFireball);
+            let is_dangerous = matches!(p.kind, BossProjectile::BlueWitherSkull);
+            let from = p.position;
+            let velocity = p.velocity;
+            let to = from + velocity;
+            let direction_len = p.direction.magnitude();
+            let power = if direction_len > 1.0e-6 {
+                p.direction / direction_len * crate::entity::boss::DRAGON_FIREBALL_POWER
+            } else {
+                Vector3::new(0.0, 0.0, 0.0)
+            };
+
+            let mut block_hit = false;
+            let mut in_water = false;
+            if let Ok(world) = self.world.lock() {
+                let state = world.get_state_world(
+                    from.x.floor() as i32,
+                    from.y.floor() as i32,
+                    from.z.floor() as i32,
+                );
+                in_water = crate::world::fluid::fluid_of_state_or_waterlogged(state)
+                    == Some(crate::world::fluid::FluidKind::Water);
                 let dist = velocity.magnitude();
-                let mut hit = false;
                 if dist > 1.0e-6 {
-                    if let Ok(world) = self.world.lock() {
-                        let dir = velocity / dist;
-                        if let Some(block_hit) = crate::world::raycast::raycast(
-                            &world,
-                            Point3::new(from.x, from.y, from.z),
-                            dir,
-                            dist,
-                        ) {
-                            if !crate::physics::collision::block_collision_boxes_for_state(
-                                block_hit.state,
-                            )
-                            .is_empty()
-                            {
-                                hit = true;
-                            }
+                    let dir = velocity / dist;
+                    if let Some(block_hit_result) = crate::world::raycast::raycast(
+                        &world,
+                        Point3::new(from.x, from.y, from.z),
+                        dir,
+                        dist,
+                    ) {
+                        if !crate::physics::collision::block_collision_boxes_for_state(
+                            block_hit_result.state,
+                        )
+                        .is_empty()
+                        {
+                            block_hit = true;
                         }
                     }
                 }
-                if !hit && targetable {
-                    if let Some(pos) = player_pos {
-                        let mid = pos + Vector3::new(0.0, 1.0, 0.0);
-                        if point_segment_distance_sq(from, to, mid) <= 1.5 * 1.5 {
-                            hit = true;
-                        }
+            }
+            let mut player_hit = false;
+            if !block_hit && targetable {
+                if let Some(pos) = player_pos {
+                    let mid = pos + Vector3::new(0.0, 1.0, 0.0);
+                    if point_segment_distance_sq(from, to, mid) <= 1.5 * 1.5 {
+                        player_hit = true;
                     }
                 }
-                if hit {
+            }
+            if block_hit || player_hit {
+                if is_dragon {
                     // `DragonFireball.onHit` (l. 30-55) : le nuage naît à la
                     // position de la boule (ou de la première LivingEntity à
                     // moins de 4 blocs, d² < 16) ; HARM II, rayon 3, 600 ticks.
@@ -5409,22 +5421,12 @@ impl App {
                     crate::entity::boss::push_area_effect_cloud(
                         crate::entity::boss::dragon_fireball_cloud(cloud_pos, seed),
                     );
-                    return false;
-                }
-                p.position = to;
-                return true;
-            }
-            p.position += p.direction * boss_projectile_speed(p.kind);
-            // Les crânes du Wither gardent leur comportement historique (pas
-            // de destruction de bloc).
-            if let Some(pos) = player_pos {
-                let hit = (pos + Vector3::new(0.0, 1.0, 0.0)) - p.position;
-                if hit.magnitude2() <= 1.5 * 1.5 {
-                    if targetable && !invulnerable {
+                } else {
+                    // `WitherSkull.onHitEntity` : dégâts 8 + Wither II 10 s en
+                    // normal, 40 s en hard, aucun effet en easy/peaceful.
+                    if player_hit && targetable && !invulnerable {
                         self.player_health.apply_damage(p.kind.damage());
                         let ticks = p.kind.wither_ticks();
-                        // `WitherSkull.onHitEntity` : Wither II 10 s en normal,
-                        // 40 s en hard, aucun effet en easy/peaceful.
                         if ticks > 0 && self.worlds.difficulty >= 2 {
                             let duration = if self.worlds.difficulty >= 3 {
                                 WITHER_DECAY_HARD_TICKS
@@ -5443,9 +5445,37 @@ impl App {
                                 });
                         }
                     }
-                    return false;
+                    // `WitherSkull.onHit` : `level.explode(this, x, y, z,
+                    // 1.0F, false, ExplosionInteraction.MOB)` puis `discard()`.
+                    // Le centre est la position courante (avant déplacement du
+                    // tick) ; `MOB` détruit les blocs seulement si `mobGriefing`
+                    // (avec décroissance selon `mobExplosionDropDecay`).
+                    if let Ok(mut world) = self.world.lock() {
+                        let center = [from.x as f64, from.y as f64, from.z as f64];
+                        crate::world::block_entity::explosion::explode_wither_skull(
+                            &mut world,
+                            center,
+                            1.0,
+                            mob_griefing,
+                            mob_explosion_decay,
+                            Some(crate::world::block_entity::tnt::TntOwner::Mob(
+                                MobKind::Wither,
+                            )),
+                            is_dangerous,
+                        );
+                    }
                 }
+                return false;
             }
+            p.position = to;
+            let inertia = if is_dangerous {
+                0.73f32
+            } else if in_water {
+                0.8f32
+            } else {
+                0.95f32
+            };
+            p.velocity = (velocity + power) * inertia;
             true
         });
         self.worlds.boss_projectiles = projectiles;
@@ -8629,21 +8659,6 @@ fn equip_ominous_banner(mob: &mut Mob) {
 /// Durée de vie des projectiles de boss (`BossProjectileRuntime.life`).
 const BOSS_PROJECTILE_LIFE: i32 = 100;
 
-/// `AbstractHurlingProjectile` : vitesse après `age` ticks,
-/// `v_0 = 0`, `v_{n+1} = (v_n + direction × power) × inertia` avec
-/// `power = 0.1` et `inertia = 0.95` → `v_n = power × 0.95 × (1 − 0.95^n) /
-/// (1 − 0.95)`.
-fn dragon_fireball_velocity(
-    direction: Vector3<f32>,
-    age: i32,
-) -> Vector3<f32> {
-    let inertia = 0.95f32;
-    let power = crate::entity::boss::DRAGON_FIREBALL_POWER;
-    let n = age.max(0);
-    let factor = inertia * (1.0 - inertia.powi(n)) / (1.0 - inertia);
-    direction * (power * factor)
-}
-
 /// Carré de la distance d'un point au segment `[a, b]` (test d'impact
 /// `DragonFireball` contre le joueur).
 fn point_segment_distance_sq(
@@ -8658,13 +8673,6 @@ fn point_segment_distance_sq(
     }
     let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
     (p - (a + ab * t)).magnitude2()
-}
-
-fn boss_projectile_speed(kind: BossProjectile) -> f32 {
-    match kind {
-        BossProjectile::DragonFireball => 0.9,
-        BossProjectile::WitherSkull | BossProjectile::BlueWitherSkull => 0.7,
-    }
 }
 
 /// `ThrownPotion.onHitBlock` → `dowseFire` (l.194-206) : le bloc devant la
@@ -13997,11 +14005,6 @@ mod tests {
     #[test]
     fn dragon_fireball_physique_vanilla_et_nuage_a_l_impact() {
         use crate::entity::boss::{clear_area_effect_clouds, with_area_effect_clouds};
-        let dir = Vector3::new(1.0, 0.0, 0.0);
-        assert_eq!(dragon_fireball_velocity(dir, 0), Vector3::new(0.0, 0.0, 0.0));
-        assert!((dragon_fireball_velocity(dir, 1).x - 0.095).abs() < 1e-6);
-        assert!((dragon_fireball_velocity(dir, 2).x - 0.18525).abs() < 1e-5);
-
         clear_area_effect_clouds();
         let mut app = combat_app();
         let p = app.player.as_ref().unwrap().position;
@@ -14011,6 +14014,7 @@ mod tests {
             position: start,
             prev_position: start,
             direction: Vector3::new(1.0, 0.0, 0.0),
+            velocity: Vector3::new(0.0, 0.0, 0.0),
             life: BOSS_PROJECTILE_LIFE,
         });
         app.tick_bosses();
@@ -14048,6 +14052,7 @@ mod tests {
             position: start,
             prev_position: start,
             direction: Vector3::new(1.0, 0.0, 0.0),
+            velocity: Vector3::new(0.0, 0.0, 0.0),
             life: BOSS_PROJECTILE_LIFE,
         });
         for _ in 0..80 {
@@ -14066,6 +14071,146 @@ mod tests {
             "AreaEffectCloud de DragonFireball.onHit"
         );
         clear_area_effect_clouds();
+    }
+
+    /// `WitherSkull` : `AbstractHurtingProjectile` (`v_0 = 0`, accélération
+    /// `direction × 0.1`, inertie 0.95 ; 0.73 pour le crâne bleu dangereux),
+    /// puis explosion de rayon 1.0 sur impact bloc/joueur.
+    #[test]
+    fn wither_skulls_physique_inertie_et_explosion_aux_impacts() {
+        use crate::world::block_entity::explosion::{
+            clear_explosion_drops, clear_pending_entity_damage, clear_targets,
+        };
+        clear_targets();
+        clear_pending_entity_damage();
+        clear_explosion_drops();
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let start = Vector3::new(p.x + 30.0, p.y + 15.0, p.z);
+        for (kind, inertia) in [
+            (BossProjectile::WitherSkull, 0.95f32),
+            (BossProjectile::BlueWitherSkull, 0.73f32),
+        ] {
+            app.worlds.boss_projectiles.clear();
+            app.worlds.boss_projectiles.push(crate::BossProjectileRuntime {
+                kind,
+                position: start,
+                prev_position: start,
+                direction: Vector3::new(1.0, 0.0, 0.0),
+                velocity: Vector3::new(0.0, 0.0, 0.0),
+                life: BOSS_PROJECTILE_LIFE,
+            });
+            app.tick_bosses();
+            assert!(
+                (app.worlds.boss_projectiles[0].position - start).magnitude() < 1e-5,
+                "{kind:?} : tick 1 sans déplacement (v_0 = 0)"
+            );
+            let v1 = 0.1 * inertia;
+            assert!(
+                (app.worlds.boss_projectiles[0].velocity.x - v1).abs() < 1e-6,
+                "{kind:?} : v_1 = 0.1 × inertie"
+            );
+            app.tick_bosses();
+            let pos2 = app.worlds.boss_projectiles[0].position;
+            assert!(
+                (pos2.x - (start.x + v1)).abs() < 1e-5,
+                "{kind:?} : tick 2 avance de v_1"
+            );
+            let v2 = (v1 + 0.1) * inertia;
+            assert!(
+                (app.worlds.boss_projectiles[0].velocity.x - v2).abs() < 1e-5,
+                "{kind:?} : v_2 = (v_1 + 0.1) × inertie"
+            );
+        }
+    }
+
+    /// `WitherSkull.onHit` : impact bloc → explosion rayon 1.0 à la position
+    /// courante, blocs détruits sous `mobGriefing`, conservés sinon, et
+    /// `wither_immune` (bedrock) jamais cassé.
+    #[test]
+    fn wither_skull_detruit_les_blocs_a_l_impact_et_respecte_les_regles() {
+        use crate::world::block_entity::explosion::{
+            clear_explosion_drops, clear_pending_entity_damage, clear_targets,
+        };
+        clear_targets();
+        clear_pending_entity_damage();
+        clear_explosion_drops();
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let bx = (p.x + 20.0).floor() as i32;
+        let by = p.y.floor() as i32 + 1;
+        let bz = p.z.floor() as i32;
+        let start = Vector3::new(bx as f32 - 0.05, by as f32 + 0.5, bz as f32 + 0.5);
+        let dirt = crate::minecraft_data::id_by_name("dirt").unwrap();
+        let bedrock = crate::minecraft_data::id_by_name("bedrock").unwrap();
+
+        let mut launch = |app: &mut App| {
+            app.worlds.boss_projectiles.clear();
+            app.worlds.boss_projectiles.push(crate::BossProjectileRuntime {
+                kind: BossProjectile::WitherSkull,
+                position: start,
+                prev_position: start,
+                direction: Vector3::new(1.0, 0.0, 0.0),
+                velocity: Vector3::new(0.0, 0.0, 0.0),
+                life: BOSS_PROJECTILE_LIFE,
+            });
+            for _ in 0..2 {
+                app.tick_bosses();
+            }
+        };
+
+        // `mobGriefing` actif : le bloc de terre touché est détruit.
+        app.game_rules.set("mobGriefing", 1);
+        app.world
+            .lock()
+            .unwrap()
+            .set_block_world(bx, by, bz, dirt);
+        launch(&mut app);
+        assert!(app.worlds.boss_projectiles.is_empty(), "projectile consommé");
+        assert_eq!(
+            app.world.lock().unwrap().get_block_world(bx, by, bz),
+            0,
+            "explosion du crâne : dirt détruit"
+        );
+        assert!(
+            crate::world::block_entity::explosion::take_explosion_drops()
+                .iter()
+                .any(|d| d.pos == (bx, by, bz)),
+            "butin du bloc détruit"
+        );
+        clear_explosion_drops();
+
+        // `mobGriefing = 0` (`ExplosionInteraction.MOB` → KEEP) : le bloc
+        // survit, l'explosion a bien lieu (projectile consommé).
+        app.game_rules.set("mobGriefing", 0);
+        app.world
+            .lock()
+            .unwrap()
+            .set_block_world(bx, by, bz, dirt);
+        launch(&mut app);
+        assert!(app.worlds.boss_projectiles.is_empty());
+        assert_eq!(
+            app.world.lock().unwrap().get_block_world(bx, by, bz),
+            dirt,
+            "mobGriefing=0 : bloc conservé"
+        );
+
+        // Bloc `wither_immune` : touché par le crâne mais jamais détruit.
+        app.game_rules.set("mobGriefing", 1);
+        app.world
+            .lock()
+            .unwrap()
+            .set_block_world(bx, by, bz, bedrock);
+        launch(&mut app);
+        assert!(app.worlds.boss_projectiles.is_empty());
+        assert_eq!(
+            app.world.lock().unwrap().get_block_world(bx, by, bz),
+            bedrock,
+            "bedrock wither_immune : conservé"
+        );
+        clear_targets();
+        clear_pending_entity_damage();
+        clear_explosion_drops();
     }
 
     /// Application côté app du Poison de `CaveSpider.doHurtTarget` : le

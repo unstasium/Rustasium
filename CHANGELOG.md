@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Projectiles de boss : physique et explosion des crânes du Wither (`WitherSkull`)
+- **Physique `AbstractHurtingProjectile`** (`main.rs`, `app/mobs.rs`) :
+  `BossProjectileRuntime` porte désormais `velocity` (`Entity.getDeltaMovement`) ;
+  `DragonFireball` et `WitherSkull` partagent la même intégration fidèle :
+  `v_0 = 0`, `v_{n+1} = (v_n + direction × 0.1) × inertie`, déplacement du tick
+  par la vitesse précédente, test d'impact avant déplacement, inertie `< 1` ;
+  inertie 0.95 (dragon, crâne normal), 0.73 pour le crâne bleu
+  (`WitherSkull.getInertia`), 0.8 dans l'eau (`isInWater`).
+- **Impact et explosion** (`app/mobs.rs`, `world/block_entity/explosion.rs`) :
+  le crâne du Wither détecte le bloc devant sa trajectoire (raycast DDA +
+  boîtes de collision de l'état) ou le joueur ; sur impact il applique
+  `WitherSkull.onHitEntity` (8 dégâts, Wither II 10 s / 40 s en hard) puis
+  `WitherSkull.onHit` : explosion de rayon 1.0 au centre courant, sans dégâts
+  de feu, avec `ExplosionInteraction.MOB` (`mobGriefing` contrôle la
+  destruction, `mobExplosionDropDecay` la décroissance du butin), source
+  `TntOwner::Mob(Wither)` pour les TNT en chaîne, et `discard()`.
+  `explode_wither_skull` implémente aussi la résistance plafonnée à 0.8 du
+  crâne bleu pour tout état non-air hors `minecraft:wither_immune`
+  (`WitherSkull.getBlockExplosionResistance`).
+- **Écarts documentés** : pas de particules de traînée `SMOKE`/`DRAGON_BREATH`
+  ni de bulles dans l'eau émises par ce runtime (rendu hors périmètre) ; les
+  impacts sur d'autres mobs que le joueur ne sont pas testés par le projectile
+  (l'explosion touche les mobs via les cibles publiées).
+- **Docs** : en-têtes `entity/boss.rs` et `main.rs` mis à jour (l'écart
+  « les crânes ne cassent pas de blocs » est retiré).
+- **Tests** : `wither_skulls_physique_inertie_et_explosion_aux_impacts`
+  (v_0/v_1/v_2, inertie 0.95 et 0.73), `wither_skull_detruit_les_blocs_a_l_impact_et_respecte_les_regles`
+  (destruction + butin sous `mobGriefing`, conservation sinon, bedrock
+  `wither_immune`), `wither_skull_explosion_dangerous_resistance_et_immunite`
+  (pierre : crâne normal ≠ bleu, bedrock) ; suites
+  `wither_skull` (5), `dragon_fireball` (3), `world::block_entity::explosion::tests`
+  (9) et `entity::boss::tests` (53) vertes.
+
 ### Moteur : random ticks par section candidate (`isRandomlyTicking`) et cache invalidé par édition
 - **Cache par section** (`world/chunk.rs`) : `Chunk` mémorise pour chaque
   section 16³ (deux créneaux : candidats random ticks généraux / cultures

@@ -224,7 +224,7 @@ pub fn clear_pending_explosion_particles() {
 /// [`explode_with_source`] / [`explode_with_decay_source`] /
 /// [`explode_keep_blocks_source`].
 pub fn explode(world: &mut World, center: [f64; 3], radius: f32) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, false, None)
+    explode_impl(world, center, radius, true, false, None, false)
 }
 
 /// Variante avec `Explosion.BlockInteraction.DESTROY_WITH_DECAY` (`decay =
@@ -237,13 +237,13 @@ pub fn explode_with_decay(
     radius: f32,
     decay: bool,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, decay, None)
+    explode_impl(world, center, radius, true, decay, None, false)
 }
 
 /// Variante `mobGriefing = false` (`Explosion.BlockInteraction.KEEP`) : mêmes
 /// dégâts aux entités et particules, **aucun bloc détruit** ni butin.
 pub fn explode_keep_blocks(world: &mut World, center: [f64; 3], radius: f32) -> ExplosionOutcome {
-    explode_impl(world, center, radius, false, false, None)
+    explode_impl(world, center, radius, false, false, None, false)
 }
 
 /// [`explode`] avec la source vive de l'explosion (`Explosion.source`) :
@@ -257,7 +257,7 @@ pub fn explode_with_source(
     radius: f32,
     source: Option<super::tnt::TntOwner>,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, false, source)
+    explode_impl(world, center, radius, true, false, source, false)
 }
 
 /// [`explode_with_decay`] avec la source vive (`getIndirectSourceEntity`).
@@ -268,7 +268,7 @@ pub fn explode_with_decay_source(
     decay: bool,
     source: Option<super::tnt::TntOwner>,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, true, decay, source)
+    explode_impl(world, center, radius, true, decay, source, false)
 }
 
 /// [`explode_keep_blocks`] avec la source vive (`getIndirectSourceEntity`).
@@ -278,7 +278,36 @@ pub fn explode_keep_blocks_source(
     radius: f32,
     source: Option<super::tnt::TntOwner>,
 ) -> ExplosionOutcome {
-    explode_impl(world, center, radius, false, false, source)
+    explode_impl(world, center, radius, false, false, source, false)
+}
+
+/// [`explode_with_decay_source`] pour un **crâne du Wither** (`WitherSkull`).
+///
+/// `dangerous = true` (crâne bleu, `WitherSkull.isDangerous`) reproduit
+/// `getBlockExplosionResistance` : pour tout état non-air hors tag
+/// `minecraft:wither_immune` (`WitherBoss.canDestroy`), la résistance est
+/// plafonnée à `0.8` (`Math.min(0.8F, valeur)`), ce qui laisse le rayon 1.0
+/// détruire davantage de blocs ; `dangerous = false` garde les résistances
+/// Vanilla normales. Le rayon de l'explosion reste 1.0 dans les deux cas
+/// (`WitherSkull.onHit`).
+pub fn explode_wither_skull(
+    world: &mut World,
+    center: [f64; 3],
+    radius: f32,
+    destroy_blocks: bool,
+    decay: bool,
+    source: Option<super::tnt::TntOwner>,
+    dangerous: bool,
+) -> ExplosionOutcome {
+    explode_impl(
+        world,
+        center,
+        radius,
+        destroy_blocks,
+        decay,
+        source,
+        dangerous,
+    )
 }
 
 fn explode_impl(
@@ -288,10 +317,11 @@ fn explode_impl(
     destroy_blocks: bool,
     decay: bool,
     source: Option<super::tnt::TntOwner>,
+    dangerous_wither_skull: bool,
 ) -> ExplosionOutcome {
     let mut rng = world.random_tick_rng;
     let mut to_blow = if destroy_blocks {
-        collect_blocks(world, center, radius, &mut rng)
+        collect_blocks(world, center, radius, &mut rng, dangerous_wither_skull)
     } else {
         Vec::new()
     };
@@ -385,7 +415,13 @@ fn explode_impl(
 
 /// `Explosion.explode` (partie blocs) : rayons de la coquille 16³, `f` décru
 /// par la résistance des blocs traversés ; renvoie les blocs `f > 0`.
-fn collect_blocks(world: &World, center: [f64; 3], radius: f32, rng: &mut u32) -> Vec<Pos> {
+fn collect_blocks(
+    world: &World,
+    center: [f64; 3],
+    radius: f32,
+    rng: &mut u32,
+    dangerous_wither_skull: bool,
+) -> Vec<Pos> {
     let mut out: Vec<Pos> = Vec::new();
     for j in 0..RAY_GRID {
         for k in 0..RAY_GRID {
@@ -419,7 +455,17 @@ fn collect_blocks(world: &World, center: [f64; 3], radius: f32, rng: &mut u32) -
                     // `ExplosionDamageCalculator.getBlockExplosionResistance` :
                     // bloc vide **et** sans fluide ⇒ aucune atténuation.
                     if !(is_air_state(state) && fluid_of_state(state).is_none()) {
-                        f -= (resistance_of(state) + 0.3) * RAY_BLOCK_DECAY;
+                        let mut resistance = resistance_of(state);
+                        if dangerous_wither_skull
+                            && !is_air_state(state)
+                            && !crate::world::gen::tags::is_in_tag(
+                                "minecraft:wither_immune",
+                                block_of_state(state),
+                            )
+                        {
+                            resistance = resistance.min(0.8);
+                        }
+                        f -= (resistance + 0.3) * RAY_BLOCK_DECAY;
                     }
                     // `shouldBlockExplode` (défaut : true) : collecté si `f > 0`.
                     if f > 0.0 && !is_air_state(state) && !out.contains(&pos) {
@@ -961,6 +1007,55 @@ mod tests {
             !outcome.destroyed.contains(&(8, 299, 8)),
             "l'obsidienne n'est pas dans la liste"
         );
+        clear_explosion_drops();
+    }
+
+    /// Crâne du Wither : rayon 1.0, et un crâne **bleu** (`dangerous = true`)
+    /// applique la résistance plafonnée à 0.8 de `WitherSkull.
+    /// getBlockExplosionResistance` pour tout état non-air hors
+    /// `minecraft:wither_immune` (la pierre ordinaire ne cède pas au crâne
+    /// normal, mais cède au bleu ; le bedrock reste immunisé).
+    #[test]
+    fn wither_skull_explosion_dangerous_resistance_et_immunite() {
+        data();
+        let _guard = test_lock();
+        clear_targets();
+        clear_explosion_drops();
+        let center = [8.5, 300.5, 8.5];
+
+        // Crâne normal : la pierre (résistance 6) absorbe le rayon 1.0.
+        let mut world = flat_world(4);
+        world.set_block_world(8, 300, 8, BLOCK_STONE);
+        let outcome = explode_wither_skull(&mut world, center, 1.0, true, false, None, false);
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            BLOCK_STONE,
+            "crâne normal : pierre conservée"
+        );
+        assert!(outcome.destroyed.is_empty());
+
+        // Crâne bleu dangereux : résistance plafonnée à 0.8 → pierre détruite.
+        let mut world = flat_world(5);
+        world.set_block_world(8, 300, 8, BLOCK_STONE);
+        let outcome = explode_wither_skull(&mut world, center, 1.0, true, false, None, true);
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            BLOCK_AIR,
+            "crâne bleu : pierre détruite (résistance min(0.8, 6))"
+        );
+        assert!(outcome.destroyed.contains(&(8, 300, 8)));
+
+        // `wither_immune` : le bedrock garde sa résistance et survit au bleu.
+        let bedrock = crate::minecraft_data::id_by_name("bedrock").unwrap();
+        let mut world = flat_world(6);
+        world.set_block_world(8, 300, 8, bedrock);
+        let outcome = explode_wither_skull(&mut world, center, 1.0, true, false, None, true);
+        assert_eq!(
+            world.get_block_world(8, 300, 8),
+            bedrock,
+            "bedrock wither_immune : résistance non plafonnée"
+        );
+        assert!(!outcome.destroyed.contains(&(8, 300, 8)));
         clear_explosion_drops();
     }
 
