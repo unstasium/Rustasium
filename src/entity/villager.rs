@@ -105,10 +105,21 @@
 //   - pas de `Brain` : `RunOne` pondéré reste approximé par l'ordre fixe
 //     récolte puis poudre d'os (les poids 2/4 du fermier, 5/7 des autres et
 //     les strolling `RunOne` ne sont pas tirés au sort) ; `SocializeAtBell`,
-//     `PlayTagWithOtherKids`, `VillagerMakeLove`/`InteractWith` bébés et
+//     `PlayTagWithOtherKids`, `InteractWith` bébés et
 //     `StrollToPoiList` (SECONDARY_JOB_SITE) ne sont pas portés ; pas de
 //     `VillageManager`/sections ni de capteur `GolemSensor` (golem géré par
 //     `app::mobs`) ;
+//   - `VillagerMakeLove` est porté par la passe inter-mobs
+//     `villager_breeding_tick` (`app::mobs` après `villager_social_tick`) :
+//     appariement `InteractWith` (IDLE, 8 blocs, ligne de vue), regard/marche
+//     mutuels 0.5, `birthTimestamp = now + 275 + nextInt(50)`, cœurs 1/35
+//     (événement 12), `eatAndDigestFood` et naissance au lit `HOME` libre
+//     ≤ 48 blocs (réservé à l'enfant, sinon événement 13 colère) ; type de
+//     l'enfant 50 % biome / 25 %/25 % parents, profession `None`, âge −24000,
+//     parents `setAge(6000)`. Écarts : `canReach` du lit approché par la
+//     présence du POI (`PoiManager.take` sans pathfinding), `targetIsValid`
+//     par ligne de vue du moteur, `BREED_TARGET` non persisté (comme le
+//     codec Vanilla absent) ;
 //   - `TradeWithVillager`/`YieldJobSite` sont appelés par la passe
 //     `villager_social_tick` d'`app::mobs` (le tick d'un mob ne voit pas les
 //     autres) et non dans `run_brain` monomob ; `yield_potential_job_site_to`
@@ -147,8 +158,9 @@
 //     `levelEvent 1505` sont émises via `VillagerState::pending_particles`
 //     (drainées par `app::mobs`), l'événement 42 (`SPLASH` du raid) et les
 //     événements 12/13 (`HEART`/`ANGRY_VILLAGER`) : `AngryAroundSelf` est
-//     déclenché à la blessure par le joueur (`setLastHurtByMob`), `Heart` reste
-//     disponible pour `VillagerMakeLove` (non porté) ;
+//     déclenché à la blessure par le joueur (`setLastHurtByMob`), et
+//     `VillagerMakeLove` émet cœurs (`HeartAroundSelf`, événement 12) et
+//     colère (`AngryAroundSelf`, événement 13) via `pending_particle_events` ;
 //     `Inventory` est relu du NBT Java mais `world/java_entity.rs` (hors
 //     périmètre) ne le réécrit pas à l'export ;
 //   - `VillagerActivity` porte maintenant `PreRaid`/`Raid`/`Hide` (sérialisés
@@ -1111,6 +1123,8 @@ pub enum VillagerMoveGoal {
     WantedItem,
     /// `LocateHidingPlace` (package HIDE ou RAID).
     Hide,
+    /// `VillagerMakeLove` (`lockGazeAndWalkToEachOther`, vitesse 0.5).
+    Breeding,
 }
 
 /// Type de particule de villageois différée vers l'app (`HAPPY_VILLAGER`).
@@ -1397,6 +1411,15 @@ pub struct VillagerState {
     pub pending_particles: Vec<VillagerParticle>,
     /// Feux d'artifice de `CelebrateVillagersSurvivedRaid` à créer par l'app.
     pub pending_fireworks: Vec<VillagerFirework>,
+    /// `Villager.foodLevel` (NBT `FoodLevel`, octet) : points de nourriture
+    /// digérés hors inventaire (`Villager.eatUntilFull`/`digestFood`).
+    pub food_level: i32,
+    /// `MemoryModuleType.BREED_TARGET` (non persistée en NBT, sans codec
+    /// Vanilla) : uid stable du partenaire de `VillagerMakeLove`.
+    pub breed_target: Option<u64>,
+    /// `VillagerMakeLove.birthTimestamp` : tick de naissance si le
+    /// comportement est en cours (`None` = arrêté).
+    pub breed_birth_time: Option<i64>,
     /// `MemoryModuleType.LOOK_TARGET` : point de visée (appliqué au yaw du
     /// mob en fin de tick d'IA).
     pub look_target: Option<Vector3<f32>>,
@@ -1477,6 +1500,9 @@ impl VillagerState {
             pending_particle_events: Vec::new(),
             pending_particles: Vec::new(),
             pending_fireworks: Vec::new(),
+            food_level: 0,
+            breed_target: None,
+            breed_birth_time: None,
             look_target: None,
         }
     }
@@ -1623,6 +1649,65 @@ impl VillagerState {
     /// `Villager.wantsMoreFood` : < 12 points de nourriture.
     pub fn wants_more_food(&self) -> bool {
         self.count_food_points_in_inventory() < BREEDING_FOOD_THRESHOLD
+    }
+
+    /// `Villager.canBreed` : `foodLevel + countFoodPointsInInventory() >= 12`
+    /// et pas endormi (l'âge/cooldown est porté par `Mob::get_age() == 0`).
+    pub fn can_breed_food(&self) -> bool {
+        self.food_level + self.count_food_points_in_inventory()
+            >= BREEDING_FOOD_THRESHOLD
+            && !self.sleeping
+    }
+
+    /// `Villager.eatUntilFull` : puise dans l'inventaire (ordre des slots,
+    /// nombre d'exemplaires) jusqu'à `foodLevel >= 12` ;
+    /// `FOOD_POINTS` = pain 4, pomme de terre/carotte/betterave 1.
+    pub fn eat_until_full(&mut self) {
+        if self.food_level >= BREEDING_FOOD_THRESHOLD
+            || self.count_food_points_in_inventory() == 0
+        {
+            return;
+        }
+        for i in 0..self.inventory.len() {
+            let stack = self.inventory[i];
+            if stack.is_empty() {
+                continue;
+            }
+            let Some(name) = crate::container::furnace::stack_name(stack) else {
+                continue;
+            };
+            let Some(points) = FOOD_POINTS
+                .iter()
+                .find_map(|&(food, p)| (food == name).then_some(p))
+            else {
+                continue;
+            };
+            let count = i32::from(stack.count);
+            for _ in 0..count {
+                self.food_level += points;
+                let slot = &mut self.inventory[i];
+                slot.count = slot.count.saturating_sub(1);
+                if slot.count == 0 {
+                    *slot = ItemStack::EMPTY;
+                }
+                if self.food_level >= BREEDING_FOOD_THRESHOLD {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `Villager.digestFood(food)` : retranche `food` du niveau de nourriture.
+    pub fn digest_food(&mut self, food: i32) {
+        self.food_level -= food;
+    }
+
+    /// `Villager.eatAndDigestFood` : mange jusqu'à satiété puis digère 12
+    /// points (appelé par les deux parents à la naissance, même si aucun lit
+    /// n'est disponible).
+    pub fn eat_and_digest_food(&mut self) {
+        self.eat_until_full();
+        self.digest_food(BREEDING_FOOD_THRESHOLD);
     }
 
     /// `Villager.hasFarmSeeds` : au moins une graine plantable.
@@ -2996,6 +3081,16 @@ pub fn state_from_java(
     }
     if let Some(restocks) = raw.get("RestocksToday").and_then(Tag::as_i32) {
         state.number_of_restocks_today = restocks;
+    }
+    // `Villager.addAdditionalSaveData` : `putByte("FoodLevel", ...)` ;
+    // `readAdditionalSaveData` : `getByte("FoodLevel")`.
+    if let Some(food) = raw.get("FoodLevel").and_then(|tag| match tag {
+        Tag::Byte(v) => Some(i32::from(*v)),
+        Tag::Short(v) => Some(i32::from(*v)),
+        Tag::Int(v) => Some(*v),
+        _ => None,
+    }) {
+        state.food_level = food;
     }
     if let Some(flag) = raw.get("AssignProfessionWhenSpawned").and_then(|tag| match tag {
         // `CompoundTag.getBoolean` accepte un octet (ou tout entier NBT).
@@ -4888,6 +4983,456 @@ pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
             );
         }
     }
+}
+
+/// `VillagerMakeLove.INTERACT_DIST_SQR` : distance² (5 blocs) sous laquelle
+/// les parents se regardent/marchent et peuvent donner naissance.
+pub const VILLAGER_BREED_INTERACT_DIST_SQR: f32 = 5.0;
+/// `InteractWith.of(VILLAGER, 8, ...)` : portée de recherche du partenaire.
+pub const VILLAGER_BREED_RANGE: f32 = 8.0;
+/// `VillagerMakeLove.start` : `birthTimestamp = now + 275 + nextInt(50)`.
+pub const VILLAGER_BREED_DELAY_MIN: i64 = 275;
+pub const VILLAGER_BREED_DELAY_JITTER: i64 = 50;
+/// `this.birthTimestamp` : tick courant de la naissance (arrêt ensuite).
+pub const VILLAGER_BREED_MOVE_TIMEOUT: i32 = 400;
+/// `VillagerMakeLove.takeVacantBed(..., 48)` et `AcquirePoi.SCAN_RANGE`.
+pub const VILLAGER_BREED_BED_RANGE: f64 = 48.0;
+
+/// `Villager.canBreed` + `AgeableMob.getAge() == 0` (adulte sans cooldown) et
+/// entité vivante.
+fn villager_can_breed(mob: &Mob) -> bool {
+    mob.kind == MobKind::Villager
+        && !mob.baby
+        && mob.breed_cooldown == 0
+        && !mob.is_dead()
+        && !mob.discarded
+        && mob.villager.as_ref().is_some_and(|s| s.can_breed_food())
+}
+
+/// Chunk chargé (comme la boucle de tick d'`app::mobs`, pour ne pas faire
+/// se reproduire des villageois hors simulation).
+fn mob_chunk_loaded(world: &World, mob: &Mob) -> bool {
+    let cx = (mob.position.x.floor() as i32).div_euclid(crate::world::chunk::CHUNK_SIZE_X as i32);
+    let cz = (mob.position.z.floor() as i32).div_euclid(crate::world::chunk::CHUNK_SIZE_Z as i32);
+    world.get_chunk(cx, cz).is_some()
+}
+
+/// Package IDLE actif pour `InteractWith`/`VillagerMakeLove` : emploi du
+/// temps IDLE, hors commerce/panique/raid/HIDE, sans `WALK_TARGET` (pour
+/// `InteractWith` seulement).
+fn villager_breed_idle_active(mob: &Mob) -> bool {
+    mob.villager.as_ref().is_some_and(|s| {
+        s.schedule == VillagerSchedule::Idle
+            && !s.trading
+            && s.raid.activity.is_none()
+            && s.heard_bell_time.is_none()
+            && !matches!(
+                s.activity,
+                VillagerActivity::Panic | VillagerActivity::Trade | VillagerActivity::Hide
+            )
+    })
+}
+
+/// `InteractWith` (package IDLE) : éligible pour choisir une cible
+/// `BREED_TARGET` ce tick.
+fn villager_breed_start_eligible(mob: &Mob) -> bool {
+    villager_can_breed(mob)
+        && villager_breed_idle_active(mob)
+        && mob.villager.as_ref().is_some_and(|s| s.target.is_none())
+}
+
+/// `VillagerMakeLove.isBreedingPossible` : cible vivante, visible (≤ 16
+/// blocs, ligne de vue du senseur `NearestLivingEntitySensor`), les deux
+/// partenaires `canBreed()`. Le `canReach` du lit est approché par la
+/// présence du POI `HOME` libre (cf. `AcquirePoi`).
+fn villager_breed_pair_valid(mobs: &[Mob], i: usize, j: usize, world: &World) -> bool {
+    if i == j || j >= mobs.len() {
+        return false;
+    }
+    if !villager_can_breed(&mobs[i]) || !villager_can_breed(&mobs[j]) {
+        return false;
+    }
+    // Senseur `NearestLivingEntitySensor` : AABB gonflée de 16 blocs.
+    let dist_sq = (mobs[j].position - mobs[i].position).magnitude2();
+    if dist_sq > 16.0 * 16.0 {
+        return false;
+    }
+    crate::entity::ai::behaviors::has_line_of_sight(
+        world,
+        mobs[i].eye_position(),
+        mobs[j].eye_position(),
+    )
+}
+
+fn two_mobs_mut(mobs: &mut [Mob], i: usize, j: usize) -> (&mut Mob, &mut Mob) {
+    if i < j {
+        let (a, b) = mobs.split_at_mut(j);
+        (&mut a[i], &mut b[0])
+    } else {
+        let (a, b) = mobs.split_at_mut(i);
+        (&mut b[0], &mut a[j])
+    }
+}
+
+/// Clé de biome courte (`desert`, `taiga`…) au point, pour
+/// `Villager.getBreedOffspring` (50 % biome du parent, 25 %/25 % types des
+/// parents). `None` si le worldgen de la dimension n'est pas disponible.
+fn villager_biome_key_at(world: &World, pos: Vector3<f32>) -> Option<String> {
+    let seed = world.generator.seed() as i64;
+    let dim = world.dimension;
+    let x = pos.x.floor() as i32;
+    let y = pos.y.floor() as i32;
+    let z = pos.z.floor() as i32;
+    crate::world::gen::with_world_gen_dim(seed, dim, |g| {
+        let key = g.biome_key_at(x, y + g.settings.min_y, z);
+        key.strip_prefix("minecraft:").unwrap_or(key).to_string()
+    })
+}
+
+/// Passe inter-villageois de reproduction (`VillagerMakeLove`, package IDLE)
+/// appelée par `app::mobs::update_mobs` après `villager_social_tick` (le tick
+/// d'un mob ne voit pas les autres). Retourne le nombre de naissances.
+///
+/// Déroulement fidèle à Vanilla :
+///   1. `InteractWith.of(VILLAGER, 8, canBreed, canBreed, BREED_TARGET,
+///      0.5, 2)` : un villageois IDLE libre choisit le villageois `canBreed`
+///      visible le plus proche ≤ 8 blocs (`breed_target` = uid) ;
+///   2. `VillagerMakeLove` : au démarrage, `lockGazeAndWalkToEachOther(0.5)`
+///      et `birthTimestamp = gameTime + 275 + nextInt(50)` (broadcast 18) ;
+///      tant que `now <= birthTimestamp` et que la paire reste valide, à
+///      ≤ `sqrt(5)` blocs les deux se regardent/marchent (0.5), 1/35 par tick
+///      émet `broadcastEntityEvent(12)` (5 cœurs) ; à l'échéance les deux
+///      `eatAndDigestFood()` puis `tryToGiveBirth` ;
+///   3. naissance : lit `HOME` libre le plus proche ≤ 48 blocs (réservé,
+///      affecté à `HOME` du bébé) ; sinon événement 13 (5 `ANGRY_VILLAGER`)
+///      aux deux parents. Sinon `getBreedOffspring` (type : 50 % biome du
+///      parent, 25 % type du parent, 25 % type du partenaire), profession
+///      `None`, âge `-24000`, position du parent, `Age` des parents `6000`
+///      (cooldown), événement 12 (cœurs) sur le bébé.
+///
+/// Écarts documentés : pas de `Brain` (les priorités `RunOne` ne sont pas
+/// tirées ; la passe tourne après `run_brain`), `canReach` du lit approché
+/// par la présence du POI, `targetIsValid` utilise la ligne de vue du moteur.
+pub fn villager_breeding_tick(
+    mobs: &mut [Mob],
+    world: &mut World,
+    spawned: &mut Vec<Mob>,
+    _rng: &mut u32,
+) -> usize {
+    let len = mobs.len();
+    let mut born = 0usize;
+    for i in 0..len {
+        if mobs[i].kind != MobKind::Villager
+            || mobs[i].villager.is_none()
+            || mobs[i].is_dead()
+            || mobs[i].discarded
+            || !mob_chunk_loaded(world, &mobs[i])
+        {
+            continue;
+        }
+        let game_time = mobs[i].villager.as_ref().map_or(0, |s| s.game_time);
+        let target = mobs[i].villager.as_ref().and_then(|s| s.breed_target);
+        let birth_time = mobs[i].villager.as_ref().and_then(|s| s.breed_birth_time);
+        match (target, birth_time) {
+            (Some(uid), Some(bt)) => {
+                // `canStillUse` : `now <= birthTimestamp` et paire valide.
+                let j = mobs.iter().position(|m| m.uid == uid);
+                let valid = j.is_some_and(|j| {
+                    j != i
+                        && mob_chunk_loaded(world, &mobs[j])
+                        && villager_breed_pair_valid(mobs, i, j, world)
+                });
+                if !valid || game_time > bt {
+                    let state = mobs[i].villager.as_mut().unwrap();
+                    state.breed_target = None;
+                    state.breed_birth_time = None;
+                    continue;
+                }
+                let j = j.unwrap();
+                let d2 = (mobs[j].position - mobs[i].position).magnitude2();
+                if d2 > VILLAGER_BREED_INTERACT_DIST_SQR {
+                    // `tick` ne fait rien au-delà de `sqrt(5)` (le
+                    // comportement reste actif jusqu'à l'échéance).
+                    continue;
+                }
+                let pos_i = mobs[i].position;
+                let pos_j = mobs[j].position;
+                {
+                    let (a, b) = two_mobs_mut(mobs, i, j);
+                    if let Some(si) = a.villager.as_mut() {
+                        si.look_target = Some(pos_j);
+                        set_move(
+                            si,
+                            VillagerMoveGoal::Breeding,
+                            pos_j,
+                            0.5,
+                            VILLAGER_BREED_MOVE_TIMEOUT,
+                        );
+                    }
+                    if let Some(sj) = b.villager.as_mut() {
+                        sj.look_target = Some(pos_i);
+                        set_move(
+                            sj,
+                            VillagerMoveGoal::Breeding,
+                            pos_i,
+                            0.5,
+                            VILLAGER_BREED_MOVE_TIMEOUT,
+                        );
+                    }
+                }
+                if game_time >= bt {
+                    // Les deux parents mangent et digèrent avant de tenter
+                    // la naissance (même sans lit libre).
+                    {
+                        let (a, b) = two_mobs_mut(mobs, i, j);
+                        if let Some(si) = a.villager.as_mut() {
+                            si.eat_and_digest_food();
+                        }
+                        if let Some(sj) = b.villager.as_mut() {
+                            sj.eat_and_digest_food();
+                        }
+                    }
+                    // `takeVacantBed` : POI HOME libre le plus proche ≤ 48.
+                    let from = block_pos(mobs[i].position);
+                    let bed = world
+                        .pois
+                        .nearest_free_within(from, PoiType::Home, VILLAGER_BREED_BED_RANGE)
+                        .map(|record| record.pos);
+                    let reserved = bed.is_some_and(|pos| world.pois.reserve(pos).is_ok());
+                    let Some(bed) = bed.filter(|_| reserved) else {
+                        let (a, b) = two_mobs_mut(mobs, i, j);
+                        if let Some(si) = a.villager.as_mut() {
+                            si.pending_particle_events
+                                .push(VillagerParticleEvent::AngryAroundSelf);
+                        }
+                        if let Some(sj) = b.villager.as_mut() {
+                            sj.pending_particle_events
+                                .push(VillagerParticleEvent::AngryAroundSelf);
+                        }
+                        // Le comportement s'arrêtera au tick suivant
+                        // (`now > birthTimestamp`).
+                        continue;
+                    };
+                    let mut rng_i = mobs[i].rng;
+                    let d0 = f64::from(crate::entity::rand01(&mut rng_i));
+                    let biome = if d0 < 0.5 {
+                        villager_biome_key_at(world, mobs[i].position)
+                    } else {
+                        None
+                    };
+                    let type_i = mobs[i]
+                        .villager
+                        .as_ref()
+                        .map(|s| s.villager_type.clone())
+                        .unwrap_or_else(|| DEFAULT_VILLAGER_TYPE.to_string());
+                    let type_j = mobs[j]
+                        .villager
+                        .as_ref()
+                        .map(|s| s.villager_type.clone())
+                        .unwrap_or_else(|| DEFAULT_VILLAGER_TYPE.to_string());
+                    let child_type = if d0 < 0.5 {
+                        villager_type_for_biome(biome.as_deref()).to_string()
+                    } else if d0 < 0.75 {
+                        type_i
+                    } else {
+                        type_j
+                    };
+                    let child_pos = mobs[i].position;
+                    let mut baby = spawn_villager(
+                        Profession::None,
+                        biome.as_deref(),
+                        child_pos,
+                        &mut rng_i,
+                    );
+                    mobs[i].rng = rng_i;
+                    if let Some(bs) = baby.villager.as_mut() {
+                        bs.villager_type = child_type;
+                        bs.offers = trades_for_type(
+                            Profession::None,
+                            bs.data.level,
+                            bs.seed,
+                            &bs.villager_type,
+                        );
+                        bs.uses = vec![0; bs.offers.len()];
+                        bs.offer_raw = vec![None; bs.offers.len()];
+                        bs.home = Some(bed);
+                        bs.pending_particle_events
+                            .push(VillagerParticleEvent::HeartAroundSelf);
+                    }
+                    // `villager.setAge(-24000)` ; `moveTo(..., 0.0F, 0.0F)`.
+                    baby.set_age(-24000);
+                    baby.yaw = 0.0;
+                    baby.prev_yaw = 0.0;
+                    baby.head_yaw = 0.0;
+                    baby.prev_head_yaw = 0.0;
+                    baby.head_pitch = 0.0;
+                    baby.prev_head_pitch = 0.0;
+                    {
+                        let (a, b) = two_mobs_mut(mobs, i, j);
+                        a.set_age(6000);
+                        b.set_age(6000);
+                        // `stop` du comportement : efface `BREED_TARGET`
+                        // (les parents ne peuvent plus se reproduire).
+                        if let Some(si) = a.villager.as_mut() {
+                            si.breed_target = None;
+                            si.breed_birth_time = None;
+                        }
+                        if let Some(sj) = b.villager.as_mut() {
+                            sj.breed_target = None;
+                            sj.breed_birth_time = None;
+                        }
+                    }
+                    spawned.push(baby);
+                    born += 1;
+                } else {
+                    // `else if (getRandom().nextInt(35) == 0)` → événement 12
+                    // (5 cœurs) sur les deux partenaires.
+                    let mut rng_i = mobs[i].rng;
+                    let hearts = crate::entity::rand_int(&mut rng_i, 35) == 0;
+                    mobs[i].rng = rng_i;
+                    if hearts {
+                        let (a, b) = two_mobs_mut(mobs, i, j);
+                        if let Some(si) = a.villager.as_mut() {
+                            si.pending_particle_events
+                                .push(VillagerParticleEvent::HeartAroundSelf);
+                        }
+                        if let Some(sj) = b.villager.as_mut() {
+                            sj.pending_particle_events
+                                .push(VillagerParticleEvent::HeartAroundSelf);
+                        }
+                    }
+                }
+            }
+            (Some(uid), None) => {
+                // Cible posée, comportement pas encore démarré :
+                // `checkExtraStartConditions` = `isBreedingPossible` (et
+                // package IDLE actif).
+                let j = mobs.iter().position(|m| m.uid == uid);
+                let valid = j.is_some_and(|j| {
+                    j != i
+                        && mob_chunk_loaded(world, &mobs[j])
+                        && villager_breed_pair_valid(mobs, i, j, world)
+                });
+                if !valid || !villager_breed_idle_active(&mobs[i]) {
+                    let state = mobs[i].villager.as_mut().unwrap();
+                    state.breed_target = None;
+                    continue;
+                }
+                let j = j.unwrap();
+                let mut rng_i = mobs[i].rng;
+                let delay = VILLAGER_BREED_DELAY_MIN
+                    + i64::from(crate::entity::rand_int(
+                        &mut rng_i,
+                        VILLAGER_BREED_DELAY_JITTER as u32,
+                    ));
+                mobs[i].rng = rng_i;
+                let pos_i = mobs[i].position;
+                let pos_j = mobs[j].position;
+                let (a, b) = two_mobs_mut(mobs, i, j);
+                if let Some(si) = a.villager.as_mut() {
+                    si.breed_birth_time = Some(game_time + delay);
+                    si.look_target = Some(pos_j);
+                    set_move(
+                        si,
+                        VillagerMoveGoal::Breeding,
+                        pos_j,
+                        0.5,
+                        VILLAGER_BREED_MOVE_TIMEOUT,
+                    );
+                }
+                if let Some(sj) = b.villager.as_mut() {
+                    sj.look_target = Some(pos_i);
+                    set_move(
+                        sj,
+                        VillagerMoveGoal::Breeding,
+                        pos_i,
+                        0.5,
+                        VILLAGER_BREED_MOVE_TIMEOUT,
+                    );
+                }
+            }
+            (None, Some(_)) => {
+                // `BREED_TARGET` absent : le comportement ne peut pas courir.
+                if let Some(s) = mobs[i].villager.as_mut() {
+                    s.breed_birth_time = None;
+                }
+            }
+            (None, None) => {
+                // `InteractWith` (IDLE) : choisit le villageois `canBreed`
+                // visible le plus proche dans 8 blocs. Le partenaire n'a pas
+                // besoin d'être IDLE (predicate `AgeableMob::canBreed`), et
+                // `findClosest` prend le plus proche de la liste triée.
+                if !villager_breed_start_eligible(&mobs[i]) {
+                    continue;
+                }
+                let eye = mobs[i].eye_position();
+                let pos_i = mobs[i].position;
+                let mut best: Option<(usize, f32)> = None;
+                for j in 0..len {
+                    if j == i
+                        || !villager_can_breed(&mobs[j])
+                        || !mob_chunk_loaded(world, &mobs[j])
+                    {
+                        continue;
+                    }
+                    let d2 = (mobs[j].position - pos_i).magnitude2();
+                    if d2 > VILLAGER_BREED_RANGE * VILLAGER_BREED_RANGE {
+                        continue;
+                    }
+                    if best.is_some_and(|(_, bd)| d2 >= bd) {
+                        continue;
+                    }
+                    if crate::entity::ai::behaviors::has_line_of_sight(
+                        world,
+                        eye,
+                        mobs[j].eye_position(),
+                    ) {
+                        best = Some((j, d2));
+                    }
+                }
+                if let Some((j, _)) = best {
+                    let uid = mobs[j].uid;
+                    let mut rng_i = mobs[i].rng;
+                    let delay = VILLAGER_BREED_DELAY_MIN
+                        + i64::from(crate::entity::rand_int(
+                            &mut rng_i,
+                            VILLAGER_BREED_DELAY_JITTER as u32,
+                        ));
+                    mobs[i].rng = rng_i;
+                    // Priorité 2 (`InteractWith`) puis priorité 3
+                    // (`VillagerMakeLove`) : le comportement démarre le même
+                    // tick (`start` pose `birthTimestamp` et fait se regarder
+                    // et marcher les deux à 0.5).
+                    let pos_i = mobs[i].position;
+                    let pos_j = mobs[j].position;
+                    let (a, b) = two_mobs_mut(mobs, i, j);
+                    if let Some(si) = a.villager.as_mut() {
+                        si.breed_target = Some(uid);
+                        si.breed_birth_time = Some(game_time + delay);
+                        si.look_target = Some(pos_j);
+                        set_move(
+                            si,
+                            VillagerMoveGoal::Breeding,
+                            pos_j,
+                            0.5,
+                            VILLAGER_BREED_MOVE_TIMEOUT,
+                        );
+                    }
+                    if let Some(sj) = b.villager.as_mut() {
+                        sj.look_target = Some(pos_i);
+                        set_move(
+                            sj,
+                            VillagerMoveGoal::Breeding,
+                            pos_i,
+                            0.5,
+                            VILLAGER_BREED_MOVE_TIMEOUT,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    born
 }
 
 /// `GoToWantedItem.create(0.5F, false, 4)` : si `NEAREST_VISIBLE_WANTED_ITEM`
@@ -8414,5 +8959,201 @@ mod tests {
             .unwrap()
             .pending_particle_events
             .contains(&VillagerParticleEvent::AngryAroundSelf));
+    }
+
+    /// `Villager.canBreed`/`eatUntilFull`/`digestFood` : seuil 12 points
+    /// (`FOOD_POINTS` pain 4, carotte 1), consommation complète des piles
+    /// entamées, échec endormi.
+    #[test]
+    fn nourriture_can_breed_eat_and_digest_food() {
+        data();
+        let mut s = VillagerState::new(Profession::Farmer, 1);
+        s.inventory[0] = stack_of("bread", 4);
+        assert_eq!(s.count_food_points_in_inventory(), 16);
+        assert!(s.can_breed_food());
+        s.eat_and_digest_food();
+        assert_eq!(s.food_level, 0, "mange 3 pains (12) puis digère 12");
+        assert_eq!(s.count_item("bread"), 1, "le 4e pain reste");
+        assert!(!s.can_breed_food());
+
+        s.food_level = 5;
+        s.inventory[0] = stack_of("carrot", 7);
+        assert_eq!(s.count_food_points_in_inventory(), 7);
+        assert!(s.can_breed_food(), "5 + 7 = 12");
+        s.eat_and_digest_food();
+        assert_eq!(s.food_level, 0);
+        assert_eq!(s.count_item("carrot"), 0, "les 7 carottes consommées");
+        assert!(!s.can_breed_food());
+
+        s.food_level = 12;
+        s.sleeping = true;
+        assert!(!s.can_breed_food(), "endormi : cannot breed");
+        s.sleeping = false;
+        assert!(s.can_breed_food());
+    }
+
+    fn prepare_breeder(mob: &mut Mob, t: i64) {
+        let state = mob.villager.as_mut().expect("villageois");
+        state.schedule = VillagerSchedule::Idle;
+        state.activity = VillagerActivity::Idle;
+        state.day_time = 500;
+        state.game_time = t;
+        state.trading = false;
+        state.sleeping = false;
+        state.target = None;
+        state.move_goal = VillagerMoveGoal::None;
+        state.heard_bell_time = None;
+        state.hostile = None;
+        state.inventory = vec![ItemStack::EMPTY; VILLAGER_INVENTORY_SIZE];
+        state.inventory[0] = stack_of("bread", 3);
+        state.food_level = 0;
+    }
+
+    /// `VillagerMakeLove` : deux adultes IDLE avec 12 points de nourriture
+    /// s'apparient, se regardent, émettent des cœurs, mangent puis donnent
+    /// naissance à un bébé (profession None, âge −24000, HOME = lit réservé),
+    /// parents `setAge(6000)`.
+    #[test]
+    fn make_love_naissance_au_lit_et_cooldown() {
+        data();
+        let mut world = flat_world();
+        let mut rng = 0x5151_2026u32;
+        let bed = pos(6, 65, 8);
+        world.pois.add_default(bed, PoiType::Home).unwrap();
+        let mut a = spawn_villager(
+            Profession::Farmer,
+            Some("taiga"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let mut b = spawn_villager(
+            Profession::Farmer,
+            Some("taiga"),
+            Vector3::new(9.5, 65.0, 8.5),
+            &mut rng,
+        );
+        prepare_breeder(&mut a, 1000);
+        prepare_breeder(&mut b, 1000);
+        let mut mobs = vec![a, b];
+        let mut spawned = Vec::new();
+        let mut born = 0usize;
+        let mut birth_tick = 0i64;
+        let mut saw_heart = false;
+        let mut t = 1000i64;
+        while t < 1400 && born == 0 {
+            for m in mobs.iter_mut() {
+                m.villager.as_mut().unwrap().game_time = t;
+            }
+            born += villager_breeding_tick(&mut mobs, &mut world, &mut spawned, &mut rng);
+            if born > 0 {
+                birth_tick = t;
+            } else {
+                for m in mobs.iter() {
+                    let s = m.villager.as_ref().unwrap();
+                    if s.pending_particle_events
+                        .contains(&VillagerParticleEvent::HeartAroundSelf)
+                    {
+                        saw_heart = true;
+                    }
+                }
+            }
+            t += 1;
+        }
+        assert_eq!(born, 1, "une naissance");
+        assert_eq!(spawned.len(), 1);
+        let delay = birth_tick - 1000;
+        assert!(
+            (VILLAGER_BREED_DELAY_MIN
+                ..VILLAGER_BREED_DELAY_MIN + VILLAGER_BREED_DELAY_JITTER)
+                .contains(&delay),
+            "délai Vanilla 275..324, obtenu {delay}"
+        );
+        assert!(saw_heart, "cœurs 1/35 pendant l'attente");
+        let baby = &spawned[0];
+        assert_eq!(baby.kind, MobKind::Villager);
+        assert!(baby.baby);
+        assert_eq!(baby.baby_age, 24_000);
+        assert_eq!(baby.position, Vector3::new(8.5, 65.0, 8.5));
+        assert_eq!(baby.yaw, 0.0);
+        let bs = baby.villager.as_ref().expect("état du bébé");
+        assert_eq!(bs.profession(), Profession::None);
+        assert_eq!(bs.home, Some(bed));
+        assert!(
+            bs.pending_particle_events
+                .contains(&VillagerParticleEvent::HeartAroundSelf),
+            "événement 12 sur le bébé"
+        );
+        assert!(
+            ["taiga", "plains", "snowy", "desert", "savanna", "swamp", "jungle"]
+                .contains(&bs.villager_type.as_str()),
+            "type {}",
+            bs.villager_type
+        );
+        for m in mobs.iter() {
+            assert!(!m.baby);
+            assert_eq!(m.breed_cooldown, 6000, "setAge(6000)");
+            let s = m.villager.as_ref().unwrap();
+            assert_eq!(s.count_item("bread"), 0, "3 pains consommés");
+            assert_eq!(s.food_level, 0);
+            assert!(s.breed_target.is_none());
+            assert!(s.breed_birth_time.is_none());
+        }
+        assert_eq!(
+            world.pois.get(bed).unwrap().free_tickets,
+            0,
+            "lit réservé à l'enfant"
+        );
+    }
+
+    /// Sans lit `HOME` libre à ≤ 48 blocs : événement 13 (`AngryAroundSelf`)
+    /// sur les deux parents, pas de bébé, nourriture tout de même consommée,
+    /// pas de cooldown de reproduction.
+    #[test]
+    fn make_love_sans_lit_angry_et_faim_consommee() {
+        data();
+        let mut world = flat_world();
+        let mut rng = 0x8888u32;
+        let mut a = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let mut b = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(9.5, 65.0, 8.5),
+            &mut rng,
+        );
+        prepare_breeder(&mut a, 500);
+        prepare_breeder(&mut b, 500);
+        let mut mobs = vec![a, b];
+        let mut spawned = Vec::new();
+        let mut t = 500i64;
+        let mut saw_angry = false;
+        while t < 900 && !saw_angry {
+            for m in mobs.iter_mut() {
+                m.villager.as_mut().unwrap().game_time = t;
+            }
+            let born = villager_breeding_tick(&mut mobs, &mut world, &mut spawned, &mut rng);
+            assert_eq!(born, 0);
+            saw_angry = mobs.iter().all(|m| {
+                m.villager
+                    .as_ref()
+                    .unwrap()
+                    .pending_particle_events
+                    .contains(&VillagerParticleEvent::AngryAroundSelf)
+            });
+            t += 1;
+        }
+        assert!(saw_angry, "événement 13 sur les deux parents");
+        assert!(spawned.is_empty());
+        for m in mobs.iter() {
+            assert_eq!(m.breed_cooldown, 0, "pas de setAge(6000) sans naissance");
+            let s = m.villager.as_ref().unwrap();
+            assert_eq!(s.count_item("bread"), 0);
+            assert_eq!(s.food_level, 0);
+        }
+        assert_eq!(world.pois.len(), 0);
     }
 }

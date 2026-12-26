@@ -30,6 +30,42 @@
   `app::mobs::tests` (94 passés + 1 ignoré, le test parallèle connu
   `villageois_ramassage_et_trade_...` repassé seul) vertes.
 
+### Villageois : reproduction `VillagerMakeLove` et `FoodLevel`
+- **État** (`entity/villager.rs`) : `VillagerState::food_level` (NBT
+  `FoodLevel`), `breed_target` (uid stable, `BREED_TARGET`), `breed_birth_time`
+  (`birthTimestamp`), `VillagerMoveGoal::Breeding` ; `can_breed_food`
+  (`foodLevel + points de l'inventaire >= 12` et non endormi),
+  `eat_until_full` (ordre des slots, `FOOD_POINTS` pain 4 / pomme de terre,
+  carotte, betterave 1, arrêt dès 12), `digest_food(12)` et
+  `eat_and_digest_food`.
+- **Comportement** (`villager_breeding_tick`, appelée par `app/mobs` après
+  `villager_social_tick`, dans le verrou du monde) : `InteractWith` IDLE
+  (partenaire `canBreed` visible ≤ 8 blocs, ligne de vue, sans
+  `WALK_TARGET`) ; démarrage `VillagerMakeLove` le même tick
+  (`lockGazeAndWalkToEachOther` 0.5, `birthTimestamp = now + 275 +
+  nextInt(50)`) ; à ≤ `sqrt(5)` blocs regard/marche mutuels, 1/35 par tick
+  événement 12 (`HeartAroundSelf`, 5 cœurs) ; à l'échéance les deux
+  `eatAndDigestFood()` puis naissance : POI `HOME` libre ≤ 48 blocs réservé
+  (sinon événement 13 `AngryAroundSelf`), type de l'enfant 50 % biome du
+  parent / 25 %/25 % types des parents, profession `None`, âge −24000,
+  position/zéro rotation du parent, `setAge(6000)` des parents, événement 12
+  sur le bébé, bébé poussé dans `summoned_mobs`. Les villageois hors chunks
+  chargés sont ignorés.
+- **Persistance** : `FoodLevel` relu/écrit dans le NBT Java
+  (`entity/villager.rs::state_from_java`, `world/java_entity.rs`) et
+  `food_level` ajouté à `SavedVillager` (JSON rétrocompatible, omis si nul).
+- **Documentation** : en-tête `entity/villager.rs` mis à jour (écarts
+  restants : `Brain`/`RunOne`, `PlayTagWithOtherKids`, `InteractWith` bébés,
+  `canReach` du lit approché par la présence du POI, `BREED_TARGET` non
+  persisté comme le codec Vanilla absent).
+- **Tests** : `nourriture_can_breed_eat_and_digest_food`,
+  `make_love_naissance_au_lit_et_cooldown` (délai 275..324, cœurs, bébé
+  `None`/âge 24000/`HOME` = lit réservé, parents cooldown 6000, pain
+  consommé), `make_love_sans_lit_angry_et_faim_consommee` (événement 13,
+  nourriture consommée, aucun cooldown) ; assertions `FoodLevel` dans
+  `villageois_round_trip_villager_data` et
+  `saved_villager_gossips_offers_et_inventaire`.
+
 ### Entités : particules d'événements Vanilla (cœurs, fumée, `POOF`, villageois)
 - **Pipeline** (`entity/mob.rs`, `app/mobs.rs`) : `MobParticle` porte une
   `velocity`, nouveaux `MobParticleKind::Heart`/`Smoke`, et `Poof` est

@@ -1009,6 +1009,15 @@ impl App {
                     &world,
                     &mut social_rng,
                 );
+                // `VillagerMakeLove` (package IDLE) : appariement, regards,
+                // cœurs et naissance au lit libre (les bébés entrent dans le
+                // monde après la boucle via `summoned_mobs`).
+                crate::entity::villager::villager_breeding_tick(
+                    &mut mobs,
+                    &mut world,
+                    &mut summoned_mobs,
+                    &mut social_rng,
+                );
                 self.rng = social_rng;
             }
             // Mémoire du propriétaire (`OwnerHurtByTargetGoal`) : le dernier

@@ -2274,6 +2274,9 @@ pub struct SavedVillager {
     /// `Villager.updateMerchantTimer` et le drapeau de montée de niveau.
     pub update_merchant_timer: i32,
     pub increase_profession_level_on_update: bool,
+    /// `Villager.foodLevel` (NBT `FoodLevel`, octet) : points digérés.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub food_level: i32,
     /// `AbstractVillager.inventory` (8 slots).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inventory: Vec<SavedVehicleStack>,
@@ -3368,6 +3371,7 @@ impl SavedVillager {
             last_restock_check_day_time: state.last_restock_check_day_time,
             update_merchant_timer: state.update_merchant_timer,
             increase_profession_level_on_update: state.increase_profession_level_on_update,
+            food_level: state.food_level,
             inventory: state
                 .inventory
                 .iter()
@@ -3422,6 +3426,7 @@ impl SavedVillager {
         state.last_restock_check_day_time = self.last_restock_check_day_time;
         state.update_merchant_timer = self.update_merchant_timer;
         state.increase_profession_level_on_update = self.increase_profession_level_on_update;
+        state.food_level = self.food_level;
         if !self.inventory.is_empty() {
             state.inventory = vec![crate::inventory::ItemStack::EMPTY; self.inventory.len()];
             for (dst, src) in state.inventory.iter_mut().zip(self.inventory.iter()) {
@@ -7368,6 +7373,7 @@ mod tests {
         state.last_restock_check_day_time = 555;
         state.update_merchant_timer = 17;
         state.increase_profession_level_on_update = true;
+        state.food_level = 7;
         if !state.uses.is_empty() {
             state.uses[0] = 3;
         }
@@ -7395,6 +7401,7 @@ mod tests {
         assert_eq!(back.last_restock_check_day_time, 555);
         assert_eq!(back.update_merchant_timer, 17);
         assert!(back.increase_profession_level_on_update);
+        assert_eq!(back.food_level, 7);
     }
 
     /// `player.json` : aller-retour complet (position, rotation, dimension,

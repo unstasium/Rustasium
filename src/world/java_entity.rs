@@ -1115,6 +1115,8 @@ fn write_villager_data(nbt: &mut Tag, mob: &Mob) {
             "RestocksToday",
             Tag::Int(state.number_of_restocks_today),
         );
+        // `Villager.addAdditionalSaveData` : `putByte("FoodLevel", ...)`.
+        nbt.set("FoodLevel", Tag::Byte(state.food_level as i8));
         // `AbstractVillager.addAdditionalSaveData` : `Offers` seulement si la
         // liste est non vide (`MerchantOffers.createTag`).
         if state.offers.is_empty() {
@@ -5163,6 +5165,7 @@ mod tests {
                 ]),
             ),
             ("Xp".to_string(), Tag::Int(321)),
+            ("FoodLevel".to_string(), Tag::Byte(9)),
             ("Health".to_string(), Tag::Float(17.0)),
             ("Brain".to_string(), Tag::Compound(vec![])),
             (
@@ -5226,6 +5229,7 @@ mod tests {
             "clé inconnue de VillagerData préservée"
         );
         assert_eq!(out.get("Xp").and_then(Tag::as_i32), Some(321));
+        assert_eq!(out.get("FoodLevel"), Some(&Tag::Byte(9)));
         assert_eq!(out.get("Brain"), raw.get("Brain"), "Brain intact");
         assert_eq!(out.get("Offers"), raw.get("Offers"), "Offers brut intact");
 
@@ -5243,6 +5247,7 @@ mod tests {
         );
         assert_eq!(state.level(), 4);
         assert_eq!(state.xp(), 321);
+        assert_eq!(state.food_level, 9, "FoodLevel Java relu");
         assert_eq!(state.villager_type, "taiga");
         assert_eq!(state.offers.len(), 1, "offre Java relue, pas régénérée");
         assert_eq!(state.uses, vec![2], "uses Java relus");
