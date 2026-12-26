@@ -75,9 +75,16 @@ pub struct Cube {
     pub tex_offs: [u32; 2],
     /// `CubeListBuilder.mirror()` : bornes x échangées + ordre des sommets inversé.
     pub mirror: bool,
-    /// Gonflement uniforme (`CubeDeformation`, ex. chapeau +0.5) : la géométrie
-    /// est étendue, le rectangle UV reste celui de la boîte non gonflée.
+    /// Gonflement uniforme historique (`CubeDeformation`, ex. chapeau +0.5) :
+    /// égal à `grow[0]` ; la géométrie est étendue selon [`Self::grow`], le
+    /// rectangle UV reste celui de la boîte non gonflée.
     pub inflate: f32,
+    /// Gonflement par axe (`CubeDeformation(growX, growY, growZ)` — 1.20.1
+    /// autorise les déformations non uniformes, ex. pattes bébé des équidés
+    /// `extend(0, 5.5, 0)`). Chaque face étend ses bornes X/Y/Z de la
+    /// composante correspondante (`ModelPart.Cube` : `x0 = maxX + growX`,
+    /// `y0 = minY − growY`, etc.).
+    pub grow: [f32; 3],
 }
 
 impl Cube {
@@ -89,6 +96,7 @@ impl Cube {
             tex_offs,
             mirror: false,
             inflate: 0.0,
+            grow: [0.0; 3],
         }
     }
 
@@ -96,6 +104,21 @@ impl Cube {
     pub fn inflated(tex_offs: [u32; 2], min: [f32; 3], size: [f32; 3], inflate: f32) -> Self {
         Self {
             inflate,
+            grow: [inflate; 3],
+            ..Self::new(tex_offs, min, size)
+        }
+    }
+
+    /// Cube gonflé par axe (`CubeDeformation(growX, growY, growZ)`).
+    pub fn inflated_xyz(
+        tex_offs: [u32; 2],
+        min: [f32; 3],
+        size: [f32; 3],
+        grow: [f32; 3],
+    ) -> Self {
+        Self {
+            inflate: grow[0],
+            grow,
             ..Self::new(tex_offs, min, size)
         }
     }
@@ -153,13 +176,14 @@ impl Cube {
     pub fn face_vertices(&self, face: Face, tex_size: [u32; 2]) -> [([f32; 3], [f32; 2]); 4] {
         // `mirror` échange les bornes x (gonflement compris), exactement comme
         // `ModelPart.Cube` : x0 = maxX + grow, x1 = minX − grow.
+        let [gx, gy, gz] = self.grow;
         let (x0, x1) = if self.mirror {
-            (self.max[0] + self.inflate, self.min[0] - self.inflate)
+            (self.max[0] + gx, self.min[0] - gx)
         } else {
-            (self.min[0] - self.inflate, self.max[0] + self.inflate)
+            (self.min[0] - gx, self.max[0] + gx)
         };
-        let (y0, y1) = (self.min[1] - self.inflate, self.max[1] + self.inflate);
-        let (z0, z1) = (self.min[2] - self.inflate, self.max[2] + self.inflate);
+        let (y0, y1) = (self.min[1] - gy, self.max[1] + gy);
+        let (z0, z1) = (self.min[2] - gz, self.max[2] + gz);
 
         // Coins, même indexation que `ModelPart.Cube` :
         // 0=v7, 1=v, 2=v1, 3=v2, 4=v3, 5=v4, 6=v5, 7=v6.
@@ -334,6 +358,19 @@ impl ModelPart {
     ) -> Self {
         self.cubes
             .push(Cube::inflated(tex_offs, min, size, inflate));
+        self
+    }
+
+    /// Ajoute un cube gonflé par axe (`CubeDeformation(growX, growY, growZ)`).
+    pub fn add_box_inflated_xyz(
+        mut self,
+        tex_offs: [u32; 2],
+        min: [f32; 3],
+        size: [f32; 3],
+        grow: [f32; 3],
+    ) -> Self {
+        self.cubes
+            .push(Cube::inflated_xyz(tex_offs, min, size, grow));
         self
     }
 
@@ -713,6 +750,27 @@ mod tests {
         assert!((min[1] - h_min[1]).abs() < 1e-6);
         assert!((max[0] - (h_max[0] + 0.5)).abs() < 1e-6);
         assert!((max[1] - h_max[1]).abs() < 1e-6);
+    }
+
+    /// Gonflement non uniforme (`CubeDeformation(0, 5.5, 0)` des pattes bébé
+    /// des équidés) : seule la composante Y étend le cube, les UV restent
+    /// ceux de la boîte non gonflée.
+    #[test]
+    fn inflate_non_uniforme_par_axe() {
+        let leg = Cube::inflated_xyz([48, 21], [-1.0, -1.01, -1.0], [4.0, 11.0, 4.0], [0.0, 5.5, 0.0]);
+        let verts = leg.face_vertices(Face::North, [64, 64]);
+        let ys: Vec<f32> = verts.iter().map(|(p, _)| p[1]).collect();
+        let xs: Vec<f32> = verts.iter().map(|(p, _)| p[0]).collect();
+        assert!((ys.iter().cloned().fold(f32::INFINITY, f32::min) - (-6.51)).abs() < 1e-5);
+        assert!((ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max) - 15.49).abs() < 1e-5);
+        assert_eq!(xs.iter().cloned().fold(f32::INFINITY, f32::min), -1.0);
+        assert_eq!(xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max), 3.0);
+        // `size()` et UV restent ceux de la boîte non gonflée.
+        assert_eq!(leg.size(), [4.0, 11.0, 4.0]);
+        let plain = Cube::new([48, 21], [-1.0, -1.01, -1.0], [4.0, 11.0, 4.0]);
+        assert_eq!(leg.face_uv_rect(Face::North, [64, 64]), plain.face_uv_rect(Face::North, [64, 64]));
+        assert_eq!(leg.inflate, 0.0);
+        assert_eq!(leg.grow, [0.0, 5.5, 0.0]);
     }
 
     /// Hiérarchie parent → enfant : la rotation du parent s'applique au pivot de

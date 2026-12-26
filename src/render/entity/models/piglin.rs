@@ -27,8 +27,10 @@
 // mais ne sont **jamais rendus** pour un piglin (`renderEars`/`renderCloak`
 // réservés au joueur).
 //
-// Écarts documentés : le cloak utilise un gonflement non uniforme
-// (growX=1, growY=0.5) non représentable par `Cube::inflated` → omis du mesh.
+// Écarts documentés : `cloak` n'est pas rendu pour un piglin (`PiglinRenderer`
+// n'appelle pas `renderCloak`, comme `ear`) ; les arguments `1.0F, 0.5F` de
+// `PlayerModel.createMesh` l.71 sont les échelles UV `uScale/vScale` (et non
+// un `CubeDeformation`), sans effet sur la géométrie.
 //
 // `setupAnim` : `PlayerModel` (`HumanoidModel.setupAnim` + copies
 // pantalons/manches/veste/chapeau) puis oreilles

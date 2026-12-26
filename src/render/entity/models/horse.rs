@@ -33,12 +33,12 @@
 // `part_rotation` porte le cas neutre exact (eat = stand = mouth = 0, à sec,
 // `tailCounter = 0`).
 // Écarts restants géométriques/état :
-//   - Le gonflement bébé est **vertical** (`extend(0, 5.5, 0)`), non
-//     représentable par `Cube::inflate` (uniforme) : les pattes bébé sont
-//     portées avec le gonflement nul (UV identiques à Java).
-//   - `Mob::render_visuals` fournit `saddled`/`vehicle`/`has_chest`, mais les
+//   - `Mob::render_visuals` alimente `saddled`/`vehicle`/`has_chest` et les
 //     compteurs `AbstractHorse.standAnim`/`eatAnim`/`mouthAnim`/`tailCounter`
-//     ne sont pas simulés par `Mob` : `horse_*_animation` restent à 0/false.
+//     (`tick_horse_anim`, `HorseAnimState`), interpolés par `render_visuals_at`.
+//   - Le gonflement bébé vertical (`p_170670_.extend(0, 5.5, 0)`, l.84) est
+//     porté par [`Cube::inflated_xyz`] (`grow = [deform, deform + 5.5,
+//     deform]`), UV inchangés comme `ModelPart.Cube`.
 use super::{apply_pose, clamp_head_yaw, AnimParams};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};
@@ -73,24 +73,29 @@ fn mirrored_deformed(
     tex_offs: [u32; 2],
     min: [f32; 3],
     size: [f32; 3],
-    inflate: f32,
+    grow: [f32; 3],
 ) -> ModelPart {
     let mut part = part;
-    part.cubes
-        .push(crate::render::entity::model::Cube::inflated(tex_offs, min, size, inflate).mirrored());
+    part.cubes.push(
+        crate::render::entity::model::Cube::inflated_xyz(tex_offs, min, size, grow).mirrored(),
+    );
     part
 }
 
 fn create_body_mesh_deformed(deform: f32) -> ModelPart {
     // Pattes : `texOffs(48, 21)`, gauche mirroité, droite normal.
-    let leg = |mirrored: bool, origin: [f32; 3], z: f32| {
+    // `leg` reçoit le gonflement par axe : uniforme `(deform)` pour les
+    // adultes, `deform.extend(0, 5.5, 0)` pour les bébés (l.84).
+    let leg = |mirrored: bool, origin: [f32; 3], z: f32, grow: [f32; 3]| {
         let part = ModelPart::new(origin);
         if mirrored {
-            mirrored_deformed(part, [48, 21], [-3.0, -1.01, z], [4.0, 11.0, 4.0], deform)
+            mirrored_deformed(part, [48, 21], [-3.0, -1.01, z], [4.0, 11.0, 4.0], grow)
         } else {
-            part.add_box_inflated([48, 21], [-1.0, -1.01, z], [4.0, 11.0, 4.0], deform)
+            part.add_box_inflated_xyz([48, 21], [-1.0, -1.01, z], [4.0, 11.0, 4.0], grow)
         }
     };
+    let adult_grow = [deform; 3];
+    let baby_grow = [deform, deform + 5.5, deform];
 
     let head = ModelPart::new([0.0, 0.0, 0.0])
         .add_box_inflated([0, 13], [-3.0, -11.0, -2.0], [6.0, 5.0, 7.0], deform)
@@ -205,18 +210,17 @@ fn create_body_mesh_deformed(deform: f32) -> ModelPart {
     ModelPart::new([0.0, 0.0, 0.0])
         .child("body", body)
         .child("head_parts", head_parts)
-        .child("left_hind_leg", leg(true, [4.0, 14.0, 7.0], -1.0))
-        .child("right_hind_leg", leg(false, [-4.0, 14.0, 7.0], -1.0))
-        .child("left_front_leg", leg(true, [4.0, 14.0, -12.0], -1.9))
-        .child("right_front_leg", leg(false, [-4.0, 14.0, -12.0], -1.9))
-        // Pattes bébé : `CubeDeformation.extend(0, 5.5, 0)` (y seul) n'est pas
-        // représentable → boîtes identiques aux pattes adultes (UV Java).
-        .child("left_hind_baby_leg", leg(true, [4.0, 14.0, 7.0], -1.0))
-        .child("right_hind_baby_leg", leg(false, [-4.0, 14.0, 7.0], -1.0))
-        .child("left_front_baby_leg", leg(true, [4.0, 14.0, -12.0], -1.9))
+        .child("left_hind_leg", leg(true, [4.0, 14.0, 7.0], -1.0, adult_grow))
+        .child("right_hind_leg", leg(false, [-4.0, 14.0, 7.0], -1.0, adult_grow))
+        .child("left_front_leg", leg(true, [4.0, 14.0, -12.0], -1.9, adult_grow))
+        .child("right_front_leg", leg(false, [-4.0, 14.0, -12.0], -1.9, adult_grow))
+        // Pattes bébé : `CubeDeformation.extend(0, 5.5, 0)` (y seul).
+        .child("left_hind_baby_leg", leg(true, [4.0, 14.0, 7.0], -1.0, baby_grow))
+        .child("right_hind_baby_leg", leg(false, [-4.0, 14.0, 7.0], -1.0, baby_grow))
+        .child("left_front_baby_leg", leg(true, [4.0, 14.0, -12.0], -1.9, baby_grow))
         .child(
             "right_front_baby_leg",
-            leg(false, [-4.0, 14.0, -12.0], -1.9),
+            leg(false, [-4.0, 14.0, -12.0], -1.9, baby_grow),
         )
 }
 
@@ -472,6 +476,12 @@ mod tests {
             assert_eq!(leg.cubes[0].mirror, mirrored, "{}", name);
             assert_eq!(leg.cubes[0].size(), [4.0, 11.0, 4.0], "{}", name);
             assert_eq!(leg.cubes[0].min[1], -1.01, "{}", name);
+            let expected = if name.contains("baby") {
+                [0.0, 5.5, 0.0]
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            assert_eq!(leg.cubes[0].grow, expected, "gonflement {name}");
         }
     }
 
@@ -500,6 +510,17 @@ mod tests {
                 (m.get(name).unwrap().cubes[0].inflate - 0.1).abs() < 1e-6,
                 "{name}"
             );
+        }
+        // Pattes bébé de la couche armure : `deform.extend(0, 5.5, 0)`.
+        for name in [
+            "left_hind_baby_leg",
+            "right_hind_baby_leg",
+            "left_front_baby_leg",
+            "right_front_baby_leg",
+        ] {
+            let g = m.get(name).unwrap().cubes[0].grow;
+            assert!((g[0] - 0.1).abs() < 1e-6 && (g[1] - 5.6).abs() < 1e-6 && (g[2] - 0.1).abs() < 1e-6,
+                "gonflement armure bébé {name} : {g:?}");
         }
         // La couche de base reste non gonflée (hors corps/selle/oreilles).
         let base = build();

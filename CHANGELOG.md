@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Rendu : gonflement de cube par axe (`CubeDeformation` 3 axes) et pattes bébé des équidés
+- **Modèle** (`render/entity/model.rs::Cube::grow`, `Cube::inflated_xyz`,
+  `ModelPart::add_box_inflated_xyz`) : chaque face étend ses bornes X/Y/Z de la
+  composante correspondante (`ModelPart.Cube` : `x0 = maxX + growX`,
+  `y0 = minY - growY`…), UV et `size()` inchangés ; `inflate` reste l'alias
+  uniforme historique (`grow[0]`), tous les modèles existants inchangés.
+- **Cheval / âne / mule / armure** (`models/horse.rs`) : pattes bébé avec
+  `p_170670_.extend(0, 5.5, 0)` (HorseModel.java l.84) — gonflement
+  `[deform, deform + 5.5, deform]` (couche de base `[0, 5.5, 0]`, armure
+  `[0.1, 5.6, 0.1]`), fin de l'écart documenté ; en-tête actualisé (les
+  compteurs d'animation équin sont bien simulés par `HorseAnimState`).
+- **Doc piglin** : clarification — `cloak` n'est pas rendu pour un piglin, et
+  `1.0F, 0.5F` de `PlayerModel.createMesh` sont les échelles UV `uScale`/
+  `vScale`, pas un gonflement non uniforme.
+- **Tests** : `inflate_non_uniforme_par_axe`, assertions `grow` dans
+  `boites_cheval_vanilla`/`boites_armure_cheval_vanilla` ; suites `horse`/
+  `chested_horse` (7 verts) et `render::entity::model::tests` (11 verts).
+
 ### Moteur : `Block.pushEntitiesUp` aux conversions de blocs (mud → argile, farmland → terre, neige, sculk, cadre de portail)
 - **Différence de formes de collision** (`physics/collision.rs::collision_only_second_boxes`) :
   calcul exact `new \ old` (`BooleanOp.ONLY_SECOND` de `Block.pushEntitiesUp`,
