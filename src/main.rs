@@ -435,6 +435,16 @@ struct App {
     perf_frames: std::collections::VecDeque<(Instant, f32)>,
     perf_update_ms: f32,
     perf_tick_max_ms: f32,
+    /// `/debug start` : instant de départ + tick du monde
+    /// (`MinecraftServer.debugCommandProfiler`).
+    debug_profiler: Option<(Instant, i64)>,
+    /// `/function` en cours d'exécution via une commande différée
+    /// (`ServerFunctionManager.ExecutionContext`) : appel et profondeur.
+    command_function_call: Option<u64>,
+    command_function_depth: Option<u32>,
+    /// `/return` dans une fonction :abandon des commandes restantes du même
+    /// appel à profondeur >= seuil (consommé par le lot de commandes en cours).
+    function_return_abort: Option<(u64, u32)>,
     // Accumulateur pour la physique à tick fixe (20 TPS)
     tick_accumulator: f32,
     // Animation de marche du joueur (`LivingEntity.walkAnimation` +

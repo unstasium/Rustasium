@@ -43,6 +43,22 @@ pub struct QueuedFunction {
     pub id: String,
     /// Nombre de lignes déjà dépliées.
     pub offset: usize,
+    /// Identifiant de l'appel de fonction de plus haut niveau
+    /// (`ServerFunctionManager.ExecutionContext`) : `/return` n'abandonne que
+    /// les commandes de ce même appel.
+    pub call: u64,
+    /// Profondeur d'appel dans la fonction (`QueuedCommand.depth` Vanilla) :
+    /// 0 pour la fonction de départ, +1 par `/function` imbriqué.
+    pub depth: u32,
+}
+
+/// Commande dépliée d'une fonction, avec son contexte d'exécution
+/// (`call`/`depth` : voir [`QueuedFunction`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployedFunctionCommand {
+    pub command: String,
+    pub call: u64,
+    pub depth: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -98,6 +114,7 @@ pub struct DataPackRegistry {
     /// Événements `/schedule` en attente (runtime, non persistés).
     pub scheduled_functions: Vec<ScheduledFunction>,
     next_schedule_seq: u64,
+    next_call_seq: u64,
     /// Horloge de jeu du registre (un pas par appel à `take_tick_commands`,
     /// c.-à-d. une fois par `World::tick`), utilisée par `/schedule`.
     game_time: i64,
@@ -175,6 +192,7 @@ impl DataPackRegistry {
         self.function_queue.clear();
         self.scheduled_functions.clear();
         self.next_schedule_seq = 0;
+        self.next_call_seq = 0;
         self.issues.clear();
     }
 
@@ -410,8 +428,17 @@ impl DataPackRegistry {
         }
     }
 
-    /// Planifie une fonction (`/function`). Faux si elle n'existe pas.
+    /// Planifie une fonction (`/function`) dans un nouvel appel de haut niveau
+    /// (profondeur 0). Faux si elle n'existe pas.
     pub fn schedule_function(&mut self, name: &str) -> bool {
+        let call = self.next_call_seq;
+        self.next_call_seq = self.next_call_seq.wrapping_add(1);
+        self.schedule_function_in_call(name, call, 0)
+    }
+
+    /// Planifie une fonction dans l'appel `call` à la profondeur `depth`
+    /// (appel imbriqué d'un `/function` exécuté à l'intérieur d'une fonction).
+    pub fn schedule_function_in_call(&mut self, name: &str, call: u64, depth: u32) -> bool {
         let id = normalize_function_id(name);
         if !self.functions.contains_key(&id) {
             return false;
@@ -419,8 +446,12 @@ impl DataPackRegistry {
         if self.function_queue.len() >= MAX_QUEUED_FUNCTIONS {
             return false;
         }
-        self.function_queue
-            .push_back(QueuedFunction { id, offset: 0 });
+        self.function_queue.push_back(QueuedFunction {
+            id,
+            offset: 0,
+            call,
+            depth,
+        });
         true
     }
 
@@ -436,6 +467,15 @@ impl DataPackRegistry {
     /// Traite aussi les événements `/schedule` échus pour le tick courant
     /// (enfilés avant dépliage, comme `TimerQueue.tick` dans `ServerLevel.tick`).
     pub fn take_tick_commands(&mut self, max: usize) -> Vec<String> {
+        self.take_tick_commands_ctx(max)
+            .into_iter()
+            .map(|deployed| deployed.command)
+            .collect()
+    }
+
+    /// Variante de [`Self::take_tick_commands`] conservant `call`/`depth` de
+    /// chaque ligne (utilisée par `World::tick` pour `/return`).
+    pub fn take_tick_commands_ctx(&mut self, max: usize) -> Vec<DeployedFunctionCommand> {
         self.game_time += 1;
         let due = self.take_due_scheduled(self.game_time);
         for event in due {
@@ -461,7 +501,13 @@ impl DataPackRegistry {
             let room = max - out.len();
             let remaining = &function.commands[queued.offset..];
             let take = remaining.len().min(room);
-            out.extend(remaining[..take].iter().cloned());
+            out.extend(remaining[..take].iter().cloned().map(|command| {
+                DeployedFunctionCommand {
+                    command,
+                    call: queued.call,
+                    depth: queued.depth,
+                }
+            }));
             queued.offset += take;
             if queued.offset < function.commands.len() {
                 // Reprise exacte au tick suivant (pas de rejeu).
@@ -469,6 +515,15 @@ impl DataPackRegistry {
             }
         }
         out
+    }
+
+    /// `/return` (`AbortingReturnValueConsumer` + `ExecutionContext.abortCurrentDepth`) :
+    /// abandonne les lignes restantes de l'appel `call` à une profondeur
+    /// `>= depth` (la fonction courante et ses appels imbriqués), sans toucher
+    /// aux autres appels ni aux lignes de profondeur inférieure (appelant).
+    pub fn abort_function(&mut self, call: u64, depth: u32) {
+        self.function_queue
+            .retain(|queued| !(queued.call == call && queued.depth >= depth));
     }
 
     /// Prédicat de butin chargé (`ns:chemin`).
@@ -599,6 +654,20 @@ impl DataPackRegistry {
         };
         for function in functions {
             self.schedule_function(&function);
+        }
+        true
+    }
+
+    /// Variante de [`Self::schedule_tag`] dans un appel/profondeur existants
+    /// (`/function #tag` imbriqué).
+    pub fn schedule_tag_in_call(&mut self, id: &str, call: u64, depth: u32) -> bool {
+        let Some(functions) = self.function_tag(id) else {
+            return false;
+        };
+        for function in functions {
+            if !self.schedule_function_in_call(&function, call, depth) {
+                return false;
+            }
         }
         true
     }
@@ -739,6 +808,40 @@ mod tests {
         assert_eq!(registry.take_tick_commands(4), vec!["say plain"]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn return_abort_ne_touche_que_l_appel_et_la_profondeur_cibles() {
+        let mut registry = DataPackRegistry::default();
+        registry.add_function("test:a", vec!["l1".into(), "l2".into(), "l3".into()]);
+        registry.add_function("test:b", vec!["b1".into()]);
+        assert!(registry.schedule_function("test:a"));
+        assert!(registry.schedule_function("test:b"));
+        // Une ligne de l'appel 0 (`a`), le reste de `a` est partiellement déplié.
+        let first = registry.take_tick_commands_ctx(1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].command, "l1");
+        let call = first[0].call;
+        // `/return` à profondeur 0 dans l'appel 0 : l2/l3 disparaissent.
+        registry.abort_function(call, 0);
+        let rest = registry.take_tick_commands_ctx(10);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].command, "b1");
+        // Appel imbriqué : l'abandon à profondeur 1 ne touche pas l'appelant
+        // (profondeur 0) du même appel.
+        let call2 = call.wrapping_add(1000);
+        registry.add_function("test:outer", vec!["o1".into(), "o2".into()]);
+        registry.add_function("test:inner", vec!["i1".into()]);
+        assert!(registry.schedule_function_in_call("test:outer", call2, 0));
+        assert!(registry.schedule_function_in_call("test:inner", call2, 1));
+        let deployed = registry.take_tick_commands_ctx(1);
+        assert_eq!(deployed[0].command, "o1");
+        assert_eq!(deployed[0].depth, 0);
+        registry.abort_function(call2, 1);
+        let remaining = registry.take_tick_commands_ctx(10);
+        assert_eq!(remaining.len(), 1, "{remaining:?}");
+        assert_eq!(remaining[0].command, "o2");
+        assert_eq!(remaining[0].call, call2);
     }
 
     #[test]

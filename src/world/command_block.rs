@@ -217,6 +217,10 @@ pub enum CommandSource {
 pub struct PendingCommand {
     pub source: CommandSource,
     pub command: String,
+    /// Contexte d'appel de fonction (`QueuedFunction::call`) ; 0 hors fonction.
+    pub function_call: u64,
+    /// Profondeur d'appel dans la fonction (`QueuedFunction::depth`).
+    pub function_depth: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

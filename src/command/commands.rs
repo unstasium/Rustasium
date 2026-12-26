@@ -54,9 +54,27 @@
 //     <respectTeams> <targets> (SpreadPlayersCommand)
 //   /spectate [<target> [<player>]] (SpectateCommand ; caméra détachée sur
 //     l'entité ciblée, un seul joueur local)
+//   /return <valeur> (ReturnCommand) ; /debug start|stop (DebugCommand)
 //
-// Commandes Vanilla 1.20.1 encore non portées : /debug, /return, et les
+// Commandes Vanilla 1.20.1 encore non portées : `/debug function` (trace
+// synchrone d'une fonction vers `debug/debug-trace-*.txt`, qui exige un
+// exécuteur de fonctions synchrone ; `/debug start`/`stop` sont portés) et les
 // commandes d'administration serveur (/kick, /ban, /op…).
+//
+// ── `/return` (ReturnCommand) ───────────────────────────────────────────────
+// `return <valeur>` : renvoie la valeur comme compteur d'exécution et, quand
+// la commande s'exécute dans une fonction différée, abandonne les commandes
+// restantes de cette fonction et de ses appels imbriqués (`call`/`depth`,
+// comme `ServerFunctionManager.ExecutionContext.abortCurrentDepth`) sans
+// toucher aux autres appels ni à l'appelant. Écart documenté : les fonctions
+// sont dépliées au tick suivant (`World::tick`), donc la valeur de retour
+// n'est pas encore propagée comme résultat immédiat du `/function` appelant.
+//
+// ── `/debug` (DebugCommand) ─────────────────────────────────────────────────
+// `/debug start` et `/debug stop` : profileur de ticks réel (durée écoulée,
+// compteur de ticks du monde, ticks/seconde), messages et code de retour
+// Vanilla (`commands.debug.started`/`alreadyRunning`/`notRunning`/`stopped`).
+// Écart documenté : `/debug function` n'est pas porté (voir ci-dessus).
 //
 // ── `/attribute` (AttributeCommand) ─────────────────────────────────────────
 // `attribute <target> <attribute> get [<scale>]`, `base set <value>`,
@@ -993,6 +1011,30 @@ fn build() -> CommandDispatcher {
         let n = d.literal(root, "function");
         let fname = d.argument(n, "name", ArgumentType::Function);
         d.executes(fname, exec_function);
+    }
+
+    // /return <value> (ReturnCommand) : valeur de retour + abandon de la
+    // fonction courante (cf. en-tête).
+    {
+        let n = d.literal(root, "return");
+        let value = d.argument(
+            n,
+            "value",
+            ArgumentType::Integer {
+                min: None,
+                max: None,
+            },
+        );
+        d.executes(value, exec_return);
+    }
+
+    // /debug start|stop (DebugCommand) : profileur de ticks.
+    {
+        let n = d.literal(root, "debug");
+        let start = d.literal(n, "start");
+        d.executes(start, exec_debug_start);
+        let stop = d.literal(n, "stop");
+        d.executes(stop, exec_debug_stop);
     }
 
     // /scoreboard objectives add|remove|list|setdisplay
@@ -9714,6 +9756,11 @@ fn exec_locate_biome(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyn
 
 fn exec_function(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     let raw = arg_str(ctx, "name").unwrap_or_default();
+    // `/function` imbriqué : même appel (`call`), profondeur +1 ; hors fonction
+    // il s'agit d'un nouvel appel de profondeur 0.
+    let nested = app
+        .command_function_call
+        .map(|call| (call, app.command_function_depth.unwrap_or(0) + 1));
     let scheduled = if let Some(tag) = raw.strip_prefix('#') {
         let id = crate::world::data_pack::normalize_function_id(tag);
         let mut world = app
@@ -9727,13 +9774,28 @@ fn exec_function(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
                 &[id],
             )));
         }
-        world.data_packs.schedule_tag(&id)
+        match nested {
+            Some((call, depth)) => world.data_packs.schedule_tag_in_call(&id, call, depth),
+            None => world.data_packs.schedule_tag(&id),
+        }
     } else {
         // Le registre normalise le namespace (`foo` → `minecraft:foo`).
-        app.world
-            .lock()
-            .map(|mut world| world.data_packs.schedule_function(&raw))
-            .unwrap_or(false)
+        match nested {
+            Some((call, depth)) => app
+                .world
+                .lock()
+                .map(|mut world| {
+                    world
+                        .data_packs
+                        .schedule_function_in_call(&raw, call, depth)
+                })
+                .unwrap_or(false),
+            None => app
+                .world
+                .lock()
+                .map(|mut world| world.data_packs.schedule_function(&raw))
+                .unwrap_or(false),
+        }
     };
     if !scheduled {
         return Err(simple(fmt_msg(
@@ -9745,6 +9807,76 @@ fn exec_function(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxE
     // Exécution au tick suivant (`World::tick` déplie la file), sans ligne
     // de chat : la sortie d'une fonction n'est pas un retour utilisateur.
     Ok(1)
+}
+
+
+
+fn exec_return(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let value = ctx.int("value").unwrap_or(0);
+    // `AbortingReturnValueConsumer` n'est installé que dans une fonction ; hors
+    // fonction le consommateur est `ReturnValueConsumer.EMPTY` : la valeur est
+    // simplement retournée, sans abandon.
+    if let (Some(call), Some(depth)) = (app.command_function_call, app.command_function_depth) {
+        app.function_return_abort = Some((call, depth));
+        if let Ok(mut world) = app.world.lock() {
+            world.abort_function(call, depth);
+        }
+    }
+    Ok(value)
+}
+
+fn exec_debug_start(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    if app.debug_profiler.is_some() {
+        return Err(simple(msg(
+            "commands.debug.alreadyRunning",
+            "The tick profiler is already started",
+        )));
+    }
+    let ticks = app
+        .world
+        .lock()
+        .map(|world| world.ticks.now() as i64)
+        .unwrap_or(0);
+    app.debug_profiler = Some((std::time::Instant::now(), ticks));
+    // `DebugCommand.start` : `sendSuccess(..., true)` et code de retour 0.
+    success(ctx, msg("commands.debug.started", "Started tick profiling"));
+    Ok(0)
+}
+
+fn exec_debug_stop(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let Some((started, start_ticks)) = app.debug_profiler.take() else {
+        return Err(simple(msg(
+            "commands.debug.notRunning",
+            "The tick profiler hasn't started",
+        )));
+    };
+    let end_ticks = app
+        .world
+        .lock()
+        .map(|world| world.ticks.now() as i64)
+        .unwrap_or(start_ticks);
+    // `ProfileResults` : durée murale en secondes, nombre de ticks écoulés,
+    // moyenne de ticks par seconde (`d1 = tickDuration / d0`).
+    let seconds = started.elapsed().as_secs_f64();
+    let tick_duration = (end_ticks - start_ticks).max(0);
+    let tps = if seconds > 0.0 {
+        tick_duration as f64 / seconds
+    } else {
+        0.0
+    };
+    success(
+        ctx,
+        fmt_msg(
+            "commands.debug.stopped",
+            "Stopped tick profiling after %s seconds and %s ticks (%s ticks per second)",
+            &[
+                format!("{:.2}", seconds),
+                tick_duration.to_string(),
+                format!("{:.2}", tps),
+            ],
+        ),
+    );
+    Ok(tps as i32)
 }
 
 // ── Scoreboard ───────────────────────────────────────────────────────────────
@@ -16291,6 +16423,126 @@ mod tests {
         assert!(run_command_silent(&mut app, &pending[0].command));
         let world = app.world.lock().expect("monde");
         assert!(world.scoreboard.objective("from_fn").is_some());
+    }
+
+    #[test]
+    fn return_hors_fonction_renvoie_la_valeur_sans_abandon() {
+        let mut app = test_app();
+        let (count, lines) = run_command_outcome(&mut app, "/return 7");
+        assert_eq!(count, 7);
+        assert!(lines.is_empty(), "{}", text(&lines));
+        let (count, _) = run_command_outcome(&mut app, "/return -3");
+        assert_eq!(count, -3);
+    }
+
+    #[test]
+    fn return_dans_une_fonction_abandonne_la_suite_et_preserve_les_autres_appels() {
+        let mut app = test_app();
+        {
+            let mut world = app.world.lock().expect("monde");
+            world.data_packs.add_function(
+                "demo:ret",
+                vec![
+                    "scoreboard objectives add avant dummy".to_string(),
+                    "return 42".to_string(),
+                    "scoreboard objectives add apres dummy".to_string(),
+                ],
+            );
+            world.data_packs.add_function(
+                "demo:autre",
+                vec!["scoreboard objectives add autre dummy".to_string()],
+            );
+        }
+        assert!(run_command(&mut app, "/function demo:ret").is_empty());
+        assert!(run_command(&mut app, "/function demo:autre").is_empty());
+        let batch = {
+            let mut world = app.world.lock().expect("monde");
+            world.tick();
+            world.drain_pending_commands(64)
+        };
+        assert_eq!(batch.len(), 4, "3 lignes + autre fonction : {batch:?}");
+        assert_eq!(app.execute_pending_batch(batch), 3, "avant + return + autre");
+        let world = app.world.lock().expect("monde");
+        assert!(world.scoreboard.objective("avant").is_some());
+        assert!(world.scoreboard.objective("apres").is_none(), "avortée par /return");
+        assert!(world.scoreboard.objective("autre").is_some(), "autre appel intact");
+    }
+
+    #[test]
+    fn return_imbrique_abandonne_la_profondeur_courante_seulement() {
+        let mut app = test_app();
+        {
+            let mut world = app.world.lock().expect("monde");
+            world.data_packs.add_function(
+                "demo:outer",
+                vec![
+                    "function demo:inner".to_string(),
+                    "scoreboard objectives add outer_after dummy".to_string(),
+                ],
+            );
+            world.data_packs.add_function(
+                "demo:inner",
+                vec![
+                    "return 5".to_string(),
+                    "scoreboard objectives add inner_after dummy".to_string(),
+                ],
+            );
+        }
+        assert!(run_command(&mut app, "/function demo:outer").is_empty());
+        // Tick 1 : `function demo:inner` (profondeur 0) puis outer_after.
+        let batch = {
+            let mut world = app.world.lock().expect("monde");
+            world.tick();
+            world.drain_pending_commands(64)
+        };
+        assert_eq!(batch.len(), 2);
+        app.execute_pending_batch(batch);
+        // Tick 2 : `return 5` puis inner_after (profondeur 1, call identique).
+        let batch = {
+            let mut world = app.world.lock().expect("monde");
+            world.tick();
+            world.drain_pending_commands(64)
+        };
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].function_depth, 1);
+        assert_eq!(batch[1].function_depth, 1);
+        assert_eq!(app.execute_pending_batch(batch), 1, "return exécuté, suite sautée");
+        let world = app.world.lock().expect("monde");
+        assert!(world.scoreboard.objective("outer_after").is_some());
+        assert!(world.scoreboard.objective("inner_after").is_none());
+    }
+
+    #[test]
+    fn debug_start_stop_profile_les_ticks_reels() {
+        let mut app = test_app();
+        let lines = run_command(&mut app, "/debug stop");
+        assert!(
+            text(&lines).contains("hasn't started"),
+            "{}",
+            text(&lines)
+        );
+        let (code, lines) = run_command_outcome(&mut app, "/debug start");
+        assert_eq!(code, 0);
+        assert_eq!(plain(&lines[0]), "Started tick profiling");
+        let lines = run_command(&mut app, "/debug start");
+        assert!(
+            text(&lines).contains("already started"),
+            "{}",
+            text(&lines)
+        );
+        {
+            let mut world = app.world.lock().expect("monde");
+            world.tick();
+            world.tick();
+        }
+        let (_, lines) = run_command_outcome(&mut app, "/debug stop");
+        let message = plain(&lines[0]);
+        assert!(
+            message.starts_with("Stopped tick profiling after ") && message.contains(" and 2 ticks ("),
+            "{message}"
+        );
+        let lines = run_command(&mut app, "/debug stop");
+        assert!(text(&lines).contains("hasn't started"));
     }
 
     /// `/locate structure` : erreur Vanilla pour un identifiant inconnu et

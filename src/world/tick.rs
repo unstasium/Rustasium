@@ -477,17 +477,22 @@ impl World {
                 // `BaseCommandBlock.performCommand` : `successCount` repart à
                 // 0 avant chaque exécution.
                 self.command_blocks.begin_command(pos);
-                self.push_pending_command(CommandSource::CommandBlock(pos), command);
+                self.push_pending_command(CommandSource::CommandBlock(pos), command, 0, 0);
             }
         }
 
         // Fonctions `/function` : dépliées ici, exécutées après le tick.
         let commands = self
             .data_packs
-            .take_tick_commands(crate::world::data_pack::MAX_FUNCTION_COMMANDS_PER_TICK);
-        for command in commands {
-            if !command.trim().is_empty() {
-                self.push_pending_command(CommandSource::Function, command);
+            .take_tick_commands_ctx(crate::world::data_pack::MAX_FUNCTION_COMMANDS_PER_TICK);
+        for deployed in commands {
+            if !deployed.command.trim().is_empty() {
+                self.push_pending_command(
+                    CommandSource::Function,
+                    deployed.command,
+                    deployed.call,
+                    deployed.depth,
+                );
             }
         }
 
@@ -501,10 +506,17 @@ impl World {
         &mut self,
         source: crate::world::command_block::CommandSource,
         command: String,
+        function_call: u64,
+        function_depth: u32,
     ) {
         if self.pending_commands.len() < Self::MAX_PENDING_COMMANDS {
             self.pending_commands
-                .push(crate::world::command_block::PendingCommand { source, command });
+                .push(crate::world::command_block::PendingCommand {
+                    source,
+                    command,
+                    function_call,
+                    function_depth,
+                });
         }
     }
 
@@ -518,6 +530,18 @@ impl World {
         self.pending_commands.drain(..take).collect()
     }
 
+    /// `/return` (`ServerFunctionManager.ExecutionContext.abortCurrentDepth`) :
+    /// retire les commandes en attente et les lignes encore en file de
+    /// l'appel `call` à une profondeur `>= depth`.
+    pub fn abort_function(&mut self, call: u64, depth: u32) {
+        self.pending_commands.retain(|pending| {
+            !(pending.source == CommandSource::Function
+                && pending.function_call == call
+                && pending.function_depth >= depth)
+        });
+        self.data_packs.abort_function(call, depth);
+    }
+
     /// Résultat d'un bloc de commande : compteurs (`successCount`) puis
     /// propagation au bloc `chain` suivant s'il est dans la direction du bloc
     /// et que sa condition est remplie.
@@ -525,7 +549,7 @@ impl World {
         self.command_blocks.record_result(pos, success);
         if let Some(next) = self.command_blocks.next_chain_block(pos, success) {
             if let Some(command) = self.command_blocks.command_at(next) {
-                self.push_pending_command(CommandSource::CommandBlock(next), command);
+                self.push_pending_command(CommandSource::CommandBlock(next), command, 0, 0);
             }
         }
     }

@@ -3740,19 +3740,51 @@ impl App {
             if batch.is_empty() {
                 break;
             }
-            for pending in batch {
-                executed += 1;
-                // Sortie silencieuse : le retour d'un bloc n'inonde pas le chat.
-                let success = crate::command::run_command_silent(self, &pending.command);
-                if let crate::world::command_block::CommandSource::CommandBlock(pos) =
-                    pending.source
-                {
-                    if let Ok(mut world) = self.world.lock() {
-                        world.report_command_result(pos, success);
-                    }
+            executed += batch.len();
+            self.execute_pending_batch(batch);
+        }
+    }
+
+    /// Exécute un lot de commandes différées (blocs de commande + fonctions).
+    /// Un `/return` dans une fonction abandonne les commandes restantes du même
+    /// appel à profondeur `>=` celle du `return` (y compris dans ce lot local,
+    /// que `World::abort_function` ne peut pas retirer).
+    pub(crate) fn execute_pending_batch(
+        &mut self,
+        batch: Vec<crate::world::command_block::PendingCommand>,
+    ) -> usize {
+        use crate::world::command_block::CommandSource;
+        let mut executed = 0usize;
+        self.function_return_abort = None;
+        for pending in batch {
+            if let (Some((call, depth)), CommandSource::Function) =
+                (self.function_return_abort, pending.source)
+            {
+                if pending.function_call == call && pending.function_depth >= depth {
+                    continue;
+                }
+            }
+            let is_function = pending.source == CommandSource::Function;
+            if is_function {
+                self.command_function_call = Some(pending.function_call);
+                self.command_function_depth = Some(pending.function_depth);
+            } else {
+                self.command_function_call = None;
+                self.command_function_depth = None;
+            }
+            // Sortie silencieuse : le retour d'un bloc n'inonde pas le chat.
+            let success = crate::command::run_command_silent(self, &pending.command);
+            self.command_function_call = None;
+            self.command_function_depth = None;
+            executed += 1;
+            if let CommandSource::CommandBlock(pos) = pending.source {
+                if let Ok(mut world) = self.world.lock() {
+                    world.report_command_result(pos, success);
                 }
             }
         }
+        self.function_return_abort = None;
+        executed
     }
 
     /// `MC_AUTOPLAY_CREATIVE=1` (outil de test, comme `MC_AUTOPLAY`) passe le

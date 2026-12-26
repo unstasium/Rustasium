@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+
+### Commandes et fonctions : `/return`, `/debug start|stop` et contexte d'appel
+- **Contexte d'appel des fonctions** (`world/data_pack.rs`, `world/command_block.rs`,
+  `world/tick.rs`, `app/frame.rs`) : chaque fonction planifiée porte un
+  identifiant d'appel de haut niveau (`call`) et une profondeur (`depth`, +1
+  par `/function` imbriqué) transmis dans `PendingCommand` ; `/function`
+  imbriqué réutilise l'appel courant. `DataPackRegistry::take_tick_commands_ctx`
+  expose ce contexte (l'ancien `take_tick_commands` reste compatible) et
+  `abort_function(call, depth)`/`World::abort_function` retirent les lignes en
+  attente de l'appel à profondeur ≥ cible, comme
+  `ServerFunctionManager.ExecutionContext.abortCurrentDepth`.
+- **`/return <valeur>`** (`command/commands.rs`, `ReturnCommand`) : renvoie la
+  valeur comme compteur d'exécution ; dans une fonction, abandonne la suite de
+  cette fonction et de ses appels imbriqués sans toucher aux autres appels ni
+  à l'appelant (y compris dans le lot de commandes déjà retiré du monde).
+  Écart documenté : les fonctions étant dépliées au tick suivant, la valeur de
+  retour n'est pas encore le résultat immédiat du `/function` appelant.
+- **`/debug start` / `/debug stop`** (`DebugCommand`) : profileur de ticks réel
+  (instant de départ + compteur `World::ticks.now()`), messages Vanilla
+  (`commands.debug.started`/`alreadyRunning`/`notRunning`/`stopped` avec durée
+  `%.2f`, ticks écoulés, ticks/seconde) et codes de retour Vanilla. Écart
+  documenté : `/debug function` (trace synchrone vers `debug/debug-trace-*.txt`)
+  reste non porté.
+- **Tests** : `return_hors_fonction_renvoie_la_valeur_sans_abandon`,
+  `return_dans_une_fonction_abandonne_la_suite_et_preserve_les_autres_appels`,
+  `return_imbrique_abandonne_la_profondeur_courante_seulement`,
+  `debug_start_stop_profile_les_ticks_reels`,
+  `return_abort_ne_touche_que_l_appel_et_la_profondeur_cibles` ; suites
+  `world::data_pack` (8), `command::commands::tests` ciblés et
+  `schedule_fonction_differee_append_replace_clear_et_tags` vertes.
+
 ### Gameplay et butin : `Player.getLuck()` (attribut + effets Luck/Unluck) consommé
 - **Effets Luck/Unluck traités** (`entity/effect.rs`) : `MobEffects.LUCK` /
   `UNLUCK` (`AttributeModifier.Operation.ADDITION` `+1` / `−1` par niveau,
