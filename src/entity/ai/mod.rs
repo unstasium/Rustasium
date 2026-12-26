@@ -95,6 +95,9 @@
 //   | `SitWhenOrderedToGoal` | `SitWhenOrderedToGoal.java` (loup, chat, perroquet) |
 //   | `FollowOwner`       | `FollowOwnerGoal.java` (loup 1.0/10/2, chat 1.0/10/5, perroquet vol 1.0/5/1) |
 //   | `Beg`               | `BegGoal.java` (loup, 8 blocs, `FOOD_WOLF` ou os apprivoisé) |
+//   | `SilverfishWakeFriends` | `Silverfish.SilverfishWakeUpFriendsGoal` (Silverfish.java:179) |
+//   | `SilverfishMerge`   | `Silverfish.SilverfishMergeWithStoneGoal` (Silverfish.java:125) |
+//   | `RandomStand`       | `RandomStandGoal.java` (équidés) |
 //
 // Mais il y a des classes non portables (voir aussi les commentaires par mob
 // dans `tables.rs`) :
@@ -385,6 +388,24 @@ pub enum Goal {
     /// lave la plus proche surmontée d'un espace franchissable ; recalcul
     /// toutes les 20 ticks (`tryTicks % 20 == 0`).
     StriderGoToLava,
+    /// Vanilla `Silverfish.SilverfishWakeUpFriendsGoal` (`Silverfish.java:179`)
+    /// : après une blessure (10 ticks `adjustedTickDelay(20)`, cadence des
+    /// buts non `requiresUpdateEveryTick`), parcourt la boîte ±10×±5×±10
+    /// autour de l'argenté et casse/convertit les blocs infestés, en
+    /// s'arrêtant aléatoirement sur `nextBoolean()`.
+    SilverfishWakeFriends,
+    /// Vanilla `Silverfish.SilverfishMergeWithStoneGoal`
+    /// (`Silverfish.java:125`, `RandomStrollGoal` 1.0, intervalle 10) : sans
+    /// cible et navigation terminée, tente 1/`reducedTickDelay(10)` de
+    /// fusionner dans un bloc hôte compatible adjacent (sous `mobGriefing`),
+    /// sinon erre aléatoirement.
+    SilverfishMerge,
+    /// Vanilla `RandomStandGoal` (`RandomStandGoal.java`) : les équidés
+    /// (`canPerformRearing()`) se cabrent aléatoirement au repos (compteur
+    /// `nextStand` initialisé à `-getAmbientStandInterval()`, tirage
+    /// `nextInt(1000) < nextStand`, puis `nextInt(10) == 0` si mobile) et
+    /// jouent leur son d'ambiance (`getAmbientStandSound`).
+    RandomStand,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -445,6 +466,10 @@ impl GoalMeta for Goal {
             Goal::RestrictSun => GoalFlags::NONE,
             Goal::FleeSun => GoalFlags::MOVE,
             Goal::StriderGoToLava => GoalFlags::MOVE | GoalFlags::JUMP,
+            // `SilverfishWakeUpFriendsGoal` ne pose aucun drapeau ; la fusion
+            // hérite de `RandomStrollGoal` (MOVE) ; `RandomStandGoal` aucun.
+            Goal::SilverfishWakeFriends | Goal::RandomStand => GoalFlags::NONE,
+            Goal::SilverfishMerge => GoalFlags::MOVE,
         }
     }
 
@@ -473,6 +498,8 @@ impl GoalMeta for Goal {
                 | Goal::TurtleLayEgg
                 | Goal::TurtleGoToWater
                 | Goal::StriderGoToLava
+                // `RandomStandGoal.requiresUpdateEveryTick()` = true.
+                | Goal::RandomStand
         )
     }
 }

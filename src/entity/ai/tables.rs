@@ -71,8 +71,11 @@ const SHEEP: &[GoalSpec] = &[
 ];
 
 /// AbstractHorse.java:146-166 + addBehaviourGoals (l. 161-164) : Horse,
-/// Donkey, Mule. Non portables : RunAroundLikeCrazyGoal 1 (monture),
-/// RandomStandGoal 9 (cabrage).
+/// Donkey, Mule. `RandomStandGoal` 9 (cabrage, `canPerformRearing()` vrai
+/// pour ces espèces et les chevaux morts) est porté par `Goal::RandomStand`.
+/// `RunAroundLikeCrazyGoal` 1 (monture sauvage) est porté côté app
+/// (`app::mobs::tick_vehicles` : tirage 1/50, domptage/éjection/makeMad) ;
+/// son déplacement de panique n'est pas simulé (écart documenté).
 const HORSE: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(1, Goal::Panic),
@@ -82,10 +85,12 @@ const HORSE: &[GoalSpec] = &[
     g(6, Goal::Wander),
     g(7, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),
+    g(9, Goal::RandomStand),
 ];
 
 /// SkeletonHorse.java:39-40 / ZombieHorse.java:57-58 : `addBehaviourGoals`
-/// vide → pas de Float ni Tempt (chevaux morts, cf. AbstractHorse.java:146).
+/// vide → pas de Float ni Tempt (chevaux morts, cf. AbstractHorse.java:146) ;
+/// `registerGoals` d'`AbstractHorse` s'applique (dont `RandomStandGoal` 9).
 const DEAD_HORSE: &[GoalSpec] = &[
     g(1, Goal::Panic),
     g(2, Goal::Breed),
@@ -93,6 +98,7 @@ const DEAD_HORSE: &[GoalSpec] = &[
     g(6, Goal::Wander),
     g(7, Goal::LookAtPlayer),
     g(8, Goal::RandomLookAround),
+    g(9, Goal::RandomStand),
 ];
 
 /// Llama.java:117-136. Non portables : RunAroundLikeCrazyGoal 1,
@@ -637,9 +643,18 @@ const ENDERMITE: &[GoalSpec] = &[
     g(8, Goal::RandomLookAround),
 ];
 
-/// Silverfish.java:44-53. Non portables : SilverfishWakeUpFriendsGoal 3
-/// (inter-entités), SilverfishMergeWithStoneGoal 5, sélecteurs de cible.
-const SILVERFISH: &[GoalSpec] = &[g(1, Goal::Float), g(4, Goal::MeleeAttack)];
+/// Silverfish.java:44-53. `SilverfishWakeUpFriendsGoal` 3 (réveil des blocs
+/// infestés voisins après blessure, `Mob::hurt_kind_sourced` notifie le
+/// compteur) et `SilverfishMergeWithStoneGoal` 5 (`RandomStrollGoal` 1.0,
+/// intervalle 10, fusion dans un hôte compatible sous `mobGriefing`) sont
+/// portés ; `ClimbOnTopOfPowderSnowGoal` 1 reste non porté (comme les autres
+/// mobs) et les sélecteurs de cible sont dans `T_SILVERFISH`.
+const SILVERFISH: &[GoalSpec] = &[
+    g(1, Goal::Float),
+    g(3, Goal::SilverfishWakeFriends),
+    g(4, Goal::MeleeAttack),
+    g(5, Goal::SilverfishMerge),
+];
 
 /// Slime.java:60-70 : `SlimeFloatGoal` 1 + `SlimeAttackGoal` 2 +
 /// `SlimeRandomDirectionGoal` 3 + `SlimeKeepOnJumpingGoal` 5 fusionnés en

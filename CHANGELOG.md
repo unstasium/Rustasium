@@ -1,5 +1,42 @@
 ## [Unreleased]
 
+### IA : argenté (réveil des amis, fusion dans la pierre infestée) et cabrage aléatoire des équidés
+- **Blocs infestés** (`world/block/infested.rs`) : correspondance fidèle
+  `InfestedBlock` hôte ↔ infesté pour les 7 couples Vanilla (stone,
+  cobblestone, stone_bricks, mossy/cracked/chiseled_stone_bricks, deepslate
+  avec propriété `axis` conservée) : `is_compatible_host_block`,
+  `is_infested_state`, `infested_state_by_host`, `host_state_by_infested`.
+- **Argenté** (`entity/mob.rs`, `entity/ai/{mod,tables}.rs`) :
+  `Goal::SilverfishWakeFriends` (priorité 3, aucun drapeau) — `Mob::hurt`
+  arme `silverfish_look_for_friends = adjustedTickDelay(20) = 10` sur blessure
+  par entité (joueur/projectile/créature), le tick décrémente puis scanne la
+  boîte ±10×±5×±10 dans l'ordre Java exact (`0,1,-1,2,-2,3,-3,4,-4,5,-5`)
+  et casse (`mobGriefing`) ou remet l'hôte sinon, en s'arrêtant sur
+  `nextBoolean()` ; `Goal::SilverfishMerge` (priorité 5, MOVE, RandomStroll
+  1.0 intervalle 10) — sans cible ni navigation, tirage 1/`reducedTickDelay(10)`
+  d'une direction (`Direction.getRandom`, ordre DOWN/UP/NORTH/SOUTH/WEST/EAST),
+  fusion immédiate dans `start` (bloc hôte → infesté, `discard()`), sinon
+  errance à vitesse 1.0 (`run_wander_at`). Écarts documentés : pas de particule
+  `spawnAnim`/événement de niveau 2001, table de butin infestée sans Silk Touch
+  donc aucun butin lors de la casse par le réveil.
+- **Équidés** (`entity/mob.rs`, `entity/ai/{mod,tables}.rs`) : `Goal::RandomStand`
+  (priorité 9 pour Horse/Donkey/Mule/SkeletonHorse/ZombieHorse,
+  `requires_update_every_tick`, aucun drapeau ; absent du lama/chameau comme
+  Vanilla `canPerformRearing()`) : `nextStand` initialisé à −400
+  (`getAmbientStandInterval`), incrément par `canUse`, tirage
+  `nextInt(1000) < nextStand` puis reset, `!isImmobile()` (mort monté sellé,
+  repas, cabré) et `nextInt(10) == 0` ; `start` cabre (`standIfPossible`) et
+  pousse le son d'ambiance par espèce (`entity.horse/donkey/mule/zombie_horse/
+  skeleton_horse(.ambient_water)/llama/camel.ambient`), `canContinueToUse`
+  faux. Écart documenté : `ai.riding` tient le rôle de `isVehicle` (le joueur
+  monté suspend l'IA côté app).
+- **API** : `Mob::goal_start` prend `&mut World` (la fusion modifie le bloc) ;
+  tests et appel `MobGoalRuntime::start` adaptés.
+- **Tests** : `silverfish_reveille_les_amis_et_fusionne_dans_la_pierre`,
+  `cheval_cabrage_aleatoire_et_son_ambiance`,
+  `correspondance_hote_infeste_et_proprietes` ; suites `silverfish`,
+  `cheval_cabrage`, `infeste` et `entity::ai::` vertes.
+
 ### Moteur : file LOD lointaine priorisée, annulation et éviction des tâches obsolètes
 - **File priorisée** (`world/lod_worker.rs`) : `LodJob::priority` (plus petit =
   plus urgent, ex æquo FIFO par numéro de séquence) ; les workers prennent la

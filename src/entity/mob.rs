@@ -350,6 +350,9 @@ const LEVITATION_VELOCITY: f32 = 0.05;
 const WANDER_RANGE: f32 = 10.0;
 /// Distance minimale d'une cible d'errance (blocs).
 const WANDER_MIN: f32 = 4.0;
+/// `AbstractHorse.getAmbientSoundInterval()` / `getAmbientStandInterval()`
+/// (`AbstractHorse.java:422,1129`) : 400 ticks pour tous les équidés.
+const HORSE_AMBIENT_STAND_INTERVAL: i32 = 400;
 /// Pause après une errance (ticks) — Vanilla se ré-évalue seul.
 const WANDER_PAUSE_MIN: i32 = 20;
 const WANDER_PAUSE_SPAN: i32 = 40;
@@ -2820,6 +2823,17 @@ pub struct AiState {
     pub walk_timeout: i32,
     /// Pause restante avant de reprendre une errance (ticks).
     pub wander_pause: i32,
+    /// `Silverfish.SilverfishWakeUpFriendsGoal.lookForFriends` : ticks
+    /// restants avant le scan des blocs infestés voisins (0 = inactif).
+    pub silverfish_look_for_friends: i32,
+    /// Direction tirée par `SilverfishMergeWithStoneGoal`
+    /// (`Direction.getRandom`) pour la tentative de fusion en cours.
+    pub silverfish_merge_dir: Option<(i32, i32, i32)>,
+    /// `SilverfishMergeWithStoneGoal.doMerge` : la fusion a été retenue.
+    pub silverfish_merge: bool,
+    /// `RandomStandGoal.nextStand` (initialisé à
+    /// `-getAmbientStandInterval()` = -400 par le constructeur Java).
+    pub horse_next_stand: i32,
     /// Cooldown d'attaque restant (ticks).
     pub attack_cooldown: i32,
     /// `LookAtPlayerGoal.lookTime` (compteur `adjustedTickDelay(40+rand(40))`).
@@ -3089,6 +3103,10 @@ impl AiState {
             walk_target: None,
             walk_timeout: 0,
             wander_pause: 0,
+            silverfish_look_for_friends: 0,
+            silverfish_merge_dir: None,
+            silverfish_merge: false,
+            horse_next_stand: -HORSE_AMBIENT_STAND_INTERVAL,
             attack_cooldown: 0,
             look_at_time: 0,
             tempt_calm_down: 0,
@@ -6108,8 +6126,8 @@ impl GoalRuntime<Goal> for MobGoalRuntime<'_> {
             view,
             ..
         } = self;
-        let world_read: &World = &**world;
-        mob.goal_start(world_read, *goal, *player, *in_water, *view);
+        let world_mut: &mut World = &mut **world;
+        mob.goal_start(world_mut, *goal, *player, *in_water, *view);
     }
 
     fn stop(&mut self, goal: &mut Goal) {
@@ -9023,6 +9041,23 @@ impl Mob {
         // les dégâts (aucune source du moteur ne porte BYPASSES_INVULNERABILITY).
         if self.invulnerable {
             return false;
+        }
+        // `Silverfish.hurt` (Silverfish.java:83-93) : si la source porte une
+        // entité (`getEntity() != null`) ou le tag `always_triggers_silverfish`
+        // (ici : joueur/projectile/créature ; le type `magic` n'est pas
+        // modélisé), `friendsGoal.notifyHurt()` arme le compteur
+        // `adjustedTickDelay(20)` avant `super.hurt`.
+        if self.kind == MobKind::Silverfish
+            && matches!(
+                kind,
+                DamageKind::Player | DamageKind::Projectile | DamageKind::Mob
+            )
+            && self.ai.silverfish_look_for_friends == 0
+        {
+            self.ai.silverfish_look_for_friends = ai::adjusted_tick_delay(
+                Goal::SilverfishWakeFriends.requires_update_every_tick(),
+                20,
+            );
         }
         // `Panda.hurt` (Panda.java:520-527) : toute blessure fait asseoir
         // (serveur) avant `super.hurt`.
@@ -23246,6 +23281,9 @@ impl Mob {
                 // `StriderGoToLavaGoal.canUse` : `!isInLava() && super.canUse()`.
                 !self.in_lava(world) && self.strider_move_to_block_can_use(world)
             }
+            Goal::SilverfishWakeFriends => self.ai.silverfish_look_for_friends > 0,
+            Goal::SilverfishMerge => self.silverfish_merge_can_use(world),
+            Goal::RandomStand => self.horse_random_stand_can_use(),
         }
     }
 
@@ -23508,6 +23546,22 @@ impl Mob {
             Goal::StriderGoToLava => {
                 !self.in_lava(world) && self.strider_move_to_block_can_continue(world)
             }
+            // `SilverfishWakeUpFriendsGoal` n'override pas `canContinueToUse` :
+            // `Goal.canContinueToUse` = `canUse` (`lookForFriends > 0`).
+            Goal::SilverfishWakeFriends => self.ai.silverfish_look_for_friends > 0,
+            // `SilverfishMergeWithStoneGoal.canContinueToUse` (l. 150-152) :
+            // `doMerge ? false : super.canContinueToUse()` (RandomStroll).
+            Goal::SilverfishMerge => {
+                if self.ai.silverfish_merge {
+                    false
+                } else {
+                    self.on_ground
+                        && self.ai.walk_target.is_some()
+                        && self.ai.walk_timeout > 0
+                }
+            }
+            // `RandomStandGoal.canContinueToUse()` = false.
+            Goal::RandomStand => false,
         }
     }
 
@@ -23515,7 +23569,7 @@ impl Mob {
     /// quand il passe actif).
     fn goal_start(
         &mut self,
-        _world: &World,
+        world: &mut World,
         goal: Goal,
         player: Option<&PlayerPhysics>,
         _in_water: bool,
@@ -23682,7 +23736,7 @@ impl Mob {
             Goal::CatLieOnBed | Goal::CatSitOnBlock => self.cat_move_to_block_start(goal),
             Goal::TurtleLayEgg | Goal::TurtleGoToWater => self.turtle_move_to_block_start(goal),
             Goal::TurtleGoHome => self.turtle_go_home_start(),
-            Goal::TurtleTravel => self.turtle_travel_start(_world),
+            Goal::TurtleTravel => self.turtle_travel_start(world),
             Goal::RestrictSun => {
                 // `RestrictSunGoal.start` : `setAvoidSun(true)`.
                 self.ai.nav.avoid_sun = true;
@@ -23693,6 +23747,21 @@ impl Mob {
                 self.ai.nav.stop();
             }
             Goal::StriderGoToLava => self.strider_move_to_block_start(),
+            // `SilverfishMergeWithStoneGoal.start` (l. 154-169) : si
+            // `doMerge`, remplace le bloc hôte visé par son état infesté,
+            // `spawnAnim()` (particule cliente hors périmètre) et `discard()`;
+            // sinon `super.start()` (navigation vers la cible d'errance).
+            Goal::SilverfishMerge => {
+                if self.ai.silverfish_merge {
+                    self.silverfish_merge_into_stone(world);
+                }
+            }
+            // `RandomStandGoal.start` : `standIfPossible()` + son
+            // `getAmbientStandSound()`.
+            Goal::RandomStand => {
+                self.horse_stand_if_possible();
+                self.horse_play_ambient_stand_sound(world);
+            }
             Goal::OcelotAttack => {}
             _ => {}
         }
@@ -23731,6 +23800,16 @@ impl Mob {
                 self.ai.nav.stop();
                 self.fly_nav.stop();
                 self.flying_control.move_to = false;
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::SilverfishMerge => {
+                // `RandomStrollGoal.stop` : navigation.stop() (hérité) ; le
+                // drapeau `doMerge` est propre à chaque passage du but.
+                self.ai.silverfish_merge = false;
+                self.ai.silverfish_merge_dir = None;
+                self.ai.walk_target = None;
+                self.ai.walk_timeout = 0;
+                self.ai.nav.stop();
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
             Goal::Swell => {}
@@ -24125,6 +24204,19 @@ impl Mob {
                 self.strider_move_to_block_tick(world);
                 None
             }
+            Goal::SilverfishWakeFriends => {
+                self.silverfish_wake_friends_tick(world);
+                None
+            }
+            Goal::SilverfishMerge => {
+                if !self.ai.silverfish_merge {
+                    self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                    // `RandomStrollGoal(this, 1.0D, 10)` : vitesse 1.0.
+                    self.run_wander_at(world, 1.0);
+                }
+                None
+            }
+            Goal::RandomStand => None,
             Goal::OcelotAttack => self.ocelot_attack_tick(world, player, view),
         }
     }
@@ -25192,6 +25284,14 @@ impl Mob {
     /// varie de 0.4 à 1.0 selon le mob — écart documenté), pause de 1-3 s à
     /// l'arrivée. Un délai de 200 ticks abandonne une cible inaccessible.
     fn run_wander(&mut self, world: &World) {
+        self.run_wander_at(world, 0.75);
+    }
+
+    /// Variante de [`Mob::run_wander`] avec le multiplicateur de vitesse du
+    /// but (`RandomStrollGoal.speedModifier` : 0,75 historique pour `Wander`,
+    /// 1,0 pour `SilverfishMergeWithStoneGoal`). Le reste (arrivée < 0,6,
+    /// pause, A*) est identique.
+    fn run_wander_at(&mut self, world: &World, speed_mult: f32) {
         let Some(target) = self.ai.walk_target else {
             return;
         };
@@ -25229,10 +25329,203 @@ impl Mob {
                 WANDER_PAUSE_MIN + rand_int(&mut self.rng, WANDER_PAUSE_SPAN as u32) as i32;
             return;
         }
-        let speed = self.kind.speed() * 0.75;
+        let speed = self.kind.speed() * speed_mult;
         if !self.follow_target(world, target, speed) {
             self.steer_directly(target, speed);
         }
+    }
+
+    /// `Direction.getRandom` : ordre de l'énumération Java
+    /// (`DOWN, UP, NORTH, SOUTH, WEST, EAST`).
+    fn random_direction(&mut self) -> (i32, i32, i32) {
+        const DIRECTIONS: [(i32, i32, i32); 6] = [
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
+            (-1, 0, 0),
+            (1, 0, 0),
+        ];
+        let i = rand_int(&mut self.rng, DIRECTIONS.len() as u32) as usize;
+        DIRECTIONS[i.min(DIRECTIONS.len() - 1)]
+    }
+
+    /// `Silverfish.SilverfishMergeWithStoneGoal.canUse` (`Silverfish.java:130-149`) :
+    /// sans cible ni navigation en cours, tente `1 / reducedTickDelay(10)` de
+    /// fusionner dans un bloc hôte compatible adjacent (sous `mobGriefing`) ;
+    /// sinon retombe sur `RandomStrollGoal.canUse` (intervalle 10).
+    fn silverfish_merge_can_use(&mut self, world: &World) -> bool {
+        let nav_done = self.ai.nav.path.as_ref().map_or(true, |p| p.is_done());
+        if self.ai.target.is_some() || !nav_done {
+            // `getTarget() != null` ou `!getNavigation().isDone()` → refus.
+            return false;
+        }
+        let interval = ai::reduced_tick_delay(10).max(1) as u32;
+        if self.mob_griefing && rand_int(&mut self.rng, interval) == 0 {
+            let dir = self.random_direction();
+            self.ai.silverfish_merge_dir = Some(dir);
+            let bx = self.position.x.floor() as i32;
+            let by = (self.position.y + 0.5).floor() as i32;
+            let bz = self.position.z.floor() as i32;
+            let state = world.get_state_world(bx + dir.0, by + dir.1, bz + dir.2);
+            if crate::world::block::infested::is_compatible_host_block(state) {
+                self.ai.silverfish_merge = true;
+                return true;
+            }
+        }
+        self.ai.silverfish_merge = false;
+        // `super.canUse()` (`RandomStrollGoal` 1.0, intervalle 10).
+        if !self.on_ground || self.ai.wander_pause > 0 {
+            return false;
+        }
+        if rand_int(&mut self.rng, interval) != 0 {
+            return false;
+        }
+        match self.pick_wander_target(world) {
+            Some(target) => {
+                self.ai.walk_target = Some(target);
+                self.ai.walk_timeout = WANDER_TIMEOUT_TICKS;
+                true
+            }
+            None => {
+                self.ai.wander_pause = WANDER_PAUSE_MIN;
+                false
+            }
+        }
+    }
+
+    /// `SilverfishMergeWithStoneGoal.start` (branche `doMerge`) : remplace le
+    /// bloc hôte visé par son état infesté, puis `discard()`.
+    ///
+    /// Écart documenté : `destroyBlock`/`spawnAnim` côté client (particule
+    /// `minecraft:poof`/animation d'apparition) ne sont pas émis ; la pose du
+    /// bloc infesté et le retrait du mob sont fidèles.
+    fn silverfish_merge_into_stone(&mut self, world: &mut World) {
+        let Some(dir) = self.ai.silverfish_merge_dir else {
+            return;
+        };
+        let bx = self.position.x.floor() as i32;
+        let by = (self.position.y + 0.5).floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let (x, y, z) = (bx + dir.0, by + dir.1, bz + dir.2);
+        let state = world.get_state_world(x, y, z);
+        if let Some(infested) =
+            crate::world::block::infested::infested_state_by_host(state)
+        {
+            world.set_state_world(x, y, z, infested);
+            self.discarded = true;
+        }
+    }
+
+    /// `Silverfish.SilverfishWakeUpFriendsGoal.tick` (`Silverfish.java:192-231`) :
+    /// décrémente le compteur ; à zéro, scanne la boîte `±10 × ±5 × ±10`
+    /// autour du bloc de l'argenté dans l'ordre Java exact
+    /// (`0,1,-1,2,-2,3,-3,4,-4,5,-5`), casse (`mobGriefing` vrai) ou remet
+    /// l'hôte (`mobGriefing` faux) chaque bloc infesté, et s'arrête dès que
+    /// `nextBoolean()` est vrai.
+    ///
+    /// Écarts documentés : `Level.destroyBlock(pos, true, silverfish)` ne
+    /// laisse aucune ressource ici (la table de butin des blocs infestés
+    /// exige Silk Touch et l'outil est vide) ; l'événement de niveau 2001
+    /// (particules/son de casse) n'est pas émis par le tick du mob.
+    fn silverfish_wake_friends_tick(&mut self, world: &mut World) {
+        self.ai.silverfish_look_for_friends -= 1;
+        if self.ai.silverfish_look_for_friends > 0 {
+            return;
+        }
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let air_state = crate::world::block::default_state(BLOCK_AIR);
+        let mut i = 0i32;
+        while i <= 5 && i >= -5 {
+            let mut j = 0i32;
+            while j <= 10 && j >= -10 {
+                let mut k = 0i32;
+                while k <= 10 && k >= -10 {
+                    let (px, py, pz) = (bx + j, by + i, bz + k);
+                    let state = world.get_state_world(px, py, pz);
+                    if let Some(host) =
+                        crate::world::block::infested::host_state_by_infested(state)
+                    {
+                        if self.mob_griefing {
+                            world.set_state_world(px, py, pz, air_state);
+                        } else {
+                            world.set_state_world(px, py, pz, host);
+                        }
+                        // `RandomSource.nextBoolean()` (vrai = 50 %).
+                        if rand_int(&mut self.rng, 2) == 1 {
+                            return;
+                        }
+                    }
+                    let step = if k <= 0 { 1 } else { 0 };
+                    k = step - k;
+                }
+                let step = if j <= 0 { 1 } else { 0 };
+                j = step - j;
+            }
+            let step = if i <= 0 { 1 } else { 0 };
+            i = step - i;
+        }
+    }
+
+    /// `RandomStandGoal.canUse` (`RandomStandGoal.java:27-37`) : incrémente
+    /// `nextStand`, tirage `nextInt(1000) < nextStand` (puis réinitialise à
+    /// `-getAmbientStandInterval()` = -400), et exige `!isImmobile()` puis
+    /// `nextInt(10) == 0`.
+    fn horse_random_stand_can_use(&mut self) -> bool {
+        if !self.is_abstract_horse() {
+            return false;
+        }
+        self.ai.horse_next_stand = self.ai.horse_next_stand.saturating_add(1);
+        if self.ai.horse_next_stand > 0
+            && rand_int(&mut self.rng, 1000) < self.ai.horse_next_stand as u32
+        {
+            self.ai.horse_next_stand = -HORSE_AMBIENT_STAND_INTERVAL;
+            return !self.horse_is_immobile() && rand_int(&mut self.rng, 10) == 0;
+        }
+        false
+    }
+
+    /// `AbstractHorse.isImmobile()` (`AbstractHorse.java:524-526`) :
+    /// `LivingEntity.isImmobile() && isVehicle && isSaddled || isEating ||
+    /// isStanding`. `ai.riding` tient le rôle de `isVehicle` ; le joueur
+    /// monté est géré par l'app (IA suspendue pendant la monte).
+    fn horse_is_immobile(&self) -> bool {
+        let eating = self.horse_anim.as_ref().is_some_and(|st| st.eating);
+        let standing = self.horse_anim.as_ref().is_some_and(|st| st.standing);
+        (self.is_dead() && self.ai.riding.is_some() && self.is_saddled())
+            || eating
+            || standing
+    }
+
+    /// `AbstractHorse.getAmbientStandSound()` = `getAmbientSound()` par
+    /// espèce (`Horse`, `Donkey`, `Mule`, `ZombieHorse`, `SkeletonHorse`
+    /// variante eau, `Llama`/`TraderLlama`, `Camel`).
+    fn horse_ambient_stand_sound(&self, world: &World) -> &'static str {
+        match self.kind {
+            MobKind::Horse => "entity.horse.ambient",
+            MobKind::Donkey => "entity.donkey.ambient",
+            MobKind::Mule => "entity.mule.ambient",
+            MobKind::ZombieHorse => "entity.zombie_horse.ambient",
+            MobKind::SkeletonHorse => {
+                if self.in_water(world) {
+                    "entity.skeleton_horse.ambient_water"
+                } else {
+                    "entity.skeleton_horse.ambient"
+                }
+            }
+            MobKind::Llama | MobKind::TraderLlama => "entity.llama.ambient",
+            MobKind::Camel => "entity.camel.ambient",
+            _ => "entity.horse.ambient",
+        }
+    }
+
+    /// `RandomStandGoal.playStandSound()` : `playSound(getAmbientStandSound())`
+    /// (volume/pitch 1 par défaut → `pending_sounds`).
+    fn horse_play_ambient_stand_sound(&mut self, world: &World) {
+        let sound = self.horse_ambient_stand_sound(world);
+        self.pending_sounds.push(sound);
     }
 
     /// Choisit une cible d'errance **atteignable** : quelques essais hors de
@@ -27039,7 +27332,7 @@ mod tests {
         PlayerPhysics::new(Point3::new(x, y, z))
     }
 
-    fn spawn_mob(kind: MobKind, x: f32, y: f32, z: f32) -> Mob {
+    fn spawn(kind: MobKind, x: f32, y: f32, z: f32) -> Mob {
         let mut rng = 0x1234_5678u32;
         Mob::new(kind, Vector3::new(x, y, z), &mut rng)
     }
@@ -27048,7 +27341,7 @@ mod tests {
     #[test]
     fn tombe_et_s_arrete_sur_le_sol() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zombie, 16.5, 305.0, 16.5);
+        let mut mob = spawn(MobKind::Zombie, 16.5, 305.0, 16.5);
         mob.ai.clear_goals(); // physique pure (pas d'IA)
         assert_eq!(mob.kind.height(), 1.95);
         for _ in 0..60 {
@@ -27073,7 +27366,7 @@ mod tests {
     #[test]
     fn wander_change_de_position_et_reste_dans_le_monde() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Cow, 16.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
         let start = mob.position;
         for _ in 0..300 {
             mob.tick(&mut world, None);
@@ -27092,7 +27385,7 @@ mod tests {
     #[test]
     fn look_at_player_tourne_la_tete_vers_le_joueur() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Cow, 0.5, 300.0, 0.5);
+        let mut mob = spawn(MobKind::Cow, 0.5, 300.0, 0.5);
         let player = player_at(3.5, 300.0, 0.5); // à l'est : yaw 0
         // `LookAtPlayerGoal.canUse` tire `nextFloat() < 0.02` (défaut) par
         // tick de sélecteur : on itère jusqu'à l'activation (≈ 50 ticks en
@@ -27116,7 +27409,7 @@ mod tests {
         );
 
         // Joueur au sud (z+) : yaw ≈ 90.
-        let mut mob2 = spawn_mob(MobKind::Pig, 0.5, 300.0, 0.5);
+        let mut mob2 = spawn(MobKind::Pig, 0.5, 300.0, 0.5);
         let player2 = player_at(0.5, 300.0, 4.0);
         let mut aimed = None;
         for _ in 0..1200 {
@@ -27143,7 +27436,7 @@ mod tests {
     #[test]
     fn melee_attaque_au_contact_avec_cooldown() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         let player = player_at(9.6, 300.0, 8.5);
 
         let mut hits: Vec<(i32, f32)> = Vec::new();
@@ -27172,7 +27465,7 @@ mod tests {
     #[test]
     fn melee_poursuit_le_joueur() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zombie, 4.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 4.5, 300.0, 8.5);
         let player = player_at(14.5, 300.0, 8.5);
         let d0 = mob.distance_to_player(&player);
         for _ in 0..30 {
@@ -27194,7 +27487,7 @@ mod tests {
                 world.set_block_world(10, y, z, BLOCK_STONE);
             }
         }
-        let mut mob = spawn_mob(MobKind::Zombie, 5.5, 300.0, 4.5);
+        let mut mob = spawn(MobKind::Zombie, 5.5, 300.0, 4.5);
         let player = player_at(14.5, 300.0, 4.5);
         let mut reached = false;
         let mut max_z = mob.position.z;
@@ -27226,7 +27519,7 @@ mod tests {
         for z in 0..32 {
             world.set_block_world(10, 300, z, BLOCK_STONE);
         }
-        let mut mob = spawn_mob(MobKind::Zombie, 5.5, 300.0, 4.5);
+        let mut mob = spawn(MobKind::Zombie, 5.5, 300.0, 4.5);
         let player = player_at(14.5, 300.0, 4.5);
         let mut max_y = 300.0f32;
         for _ in 0..300 {
@@ -27248,7 +27541,7 @@ mod tests {
     #[test]
     fn creature_n_attaque_pas() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Pig, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Pig, 8.5, 300.0, 8.5);
         let player = player_at(9.0, 300.0, 8.5);
         for _ in 0..40 {
             assert_eq!(mob.tick(&mut world, Some(&player)), None);
@@ -27263,7 +27556,7 @@ mod tests {
         for y in 300..=306 {
             world.set_block_world(8, y, 8, BLOCK_WATER);
         }
-        let mut mob = spawn_mob(MobKind::Cow, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
         let y0 = mob.position.y;
         for _ in 0..40 {
             mob.tick(&mut world, None);
@@ -27277,7 +27570,7 @@ mod tests {
         assert!(mob.ai.has_goal(Goal::Float));
 
         // Poule : même but, même poussée.
-        let mut chicken = spawn_mob(MobKind::Chicken, 8.5, 300.0, 8.5);
+        let mut chicken = spawn(MobKind::Chicken, 8.5, 300.0, 8.5);
         for _ in 0..40 {
             chicken.tick(&mut world, None);
         }
@@ -27298,7 +27591,7 @@ mod tests {
     #[test]
     fn selecteur_de_buts_par_priorite() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         let player = player_at(9.0, 300.0, 8.5);
         for _ in 0..5 {
             mob.tick(&mut world, Some(&player));
@@ -27310,7 +27603,7 @@ mod tests {
 
         // Créature au sol proche du joueur : itère jusqu'à ce que Wander (5)
         // démarre (tirage Vanilla `nextInt(reducedTickDelay(120)) == 0`).
-        let mut cow = spawn_mob(MobKind::Cow, 8.5, 300.0, 8.5);
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
         cow.on_ground = true;
         let mut wandered = false;
         for _ in 0..1500 {
@@ -27331,7 +27624,7 @@ mod tests {
     #[test]
     fn tempt_suit_le_joueur_au_ble() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Cow, 2.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Cow, 2.5, 300.0, 8.5);
         let player = player_at(11.5, 300.0, 8.5);
         // Sans blé : la vache n'est pas tentée (Wander/LookAtPlayer).
         for _ in 0..5 {
@@ -27365,7 +27658,7 @@ mod tests {
     fn animal_assis_verrouille_deplacement_et_pose() {
         let mut world = flat_world();
         let player = player_at(12.5, 300.0, 8.5);
-        let mut wolf = spawn_mob(MobKind::Wolf, 8.5, 300.0, 8.5);
+        let mut wolf = spawn(MobKind::Wolf, 8.5, 300.0, 8.5);
         wolf.tame = true;
         wolf.owner = Some(crate::entity::villager::LOCAL_PLAYER_UUID);
         wolf.sitting = true;
@@ -27394,7 +27687,7 @@ mod tests {
     fn loup_apprivoise_suit_son_proprietaire() {
         let mut world = flat_world();
         let player = player_at(11.5, 300.0, 4.5);
-        let mut wolf = spawn_mob(MobKind::Wolf, 1.5, 300.0, 4.5);
+        let mut wolf = spawn(MobKind::Wolf, 1.5, 300.0, 4.5);
         wolf.tame = true;
         wolf.owner = Some(crate::entity::villager::LOCAL_PLAYER_UUID);
         for _ in 0..4 {
@@ -27432,7 +27725,7 @@ mod tests {
     fn loup_apprivoise_se_teleporte_pres_du_proprietaire() {
         let mut world = flat_world();
         let player = player_at(20.5, 300.0, 20.5);
-        let mut wolf = spawn_mob(MobKind::Wolf, 2.5, 300.0, 2.5);
+        let mut wolf = spawn(MobKind::Wolf, 2.5, 300.0, 2.5);
         wolf.tame = true;
         wolf.owner = Some(crate::entity::villager::LOCAL_PLAYER_UUID);
         let x0 = wolf.position;
@@ -27457,7 +27750,7 @@ mod tests {
     fn beg_loup_regarde_le_joueur_qui_tient_de_la_nourriture() {
         let mut world = flat_world();
         let player = player_at(12.5, 300.0, 8.5);
-        let mut wolf = spawn_mob(MobKind::Wolf, 8.5, 300.0, 8.5);
+        let mut wolf = spawn(MobKind::Wolf, 8.5, 300.0, 8.5);
         // Non apprivoisé + os seul : pas intéressant.
         wolf.ai.player_holding_bone = true;
         wolf.tick_ctx(&mut world, Some(&player), false, 2);
@@ -27490,15 +27783,15 @@ mod tests {
     #[test]
     fn follow_owner_parametres_par_espece() {
         assert_eq!(
-            spawn_mob(MobKind::Wolf, 0.0, 300.0, 0.0).follow_owner_params(),
+            spawn(MobKind::Wolf, 0.0, 300.0, 0.0).follow_owner_params(),
             (1.0, 10.0, 2.0, false)
         );
         assert_eq!(
-            spawn_mob(MobKind::Cat, 0.0, 300.0, 0.0).follow_owner_params(),
+            spawn(MobKind::Cat, 0.0, 300.0, 0.0).follow_owner_params(),
             (1.0, 10.0, 5.0, false)
         );
         assert_eq!(
-            spawn_mob(MobKind::Parrot, 0.0, 300.0, 0.0).follow_owner_params(),
+            spawn(MobKind::Parrot, 0.0, 300.0, 0.0).follow_owner_params(),
             (1.0, 5.0, 1.0, true)
         );
     }
@@ -27545,7 +27838,7 @@ mod tests {
                 }
             }
         }
-        let mut mob = spawn_mob(MobKind::Cow, 16.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
         for _ in 0..120 {
             mob.tick(&mut world, None);
         }
@@ -27557,7 +27850,7 @@ mod tests {
 
         // Hors de la boîte : une cible atteignable est trouvée.
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Cow, 16.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
         let mut found = false;
         for _ in 0..300 {
             mob.tick(&mut world, None);
@@ -27591,7 +27884,7 @@ mod tests {
     /// et pose les timers Vanilla (panique 100 ticks, colère 400-780).
     #[test]
     fn hurt_et_mort() {
-        let mut mob = spawn_mob(MobKind::Chicken, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Chicken, 8.5, 300.0, 8.5);
         assert_eq!(mob.health, 4.0);
         assert!(mob.hurt(1.5));
         assert!((mob.health - 2.5).abs() < 1e-6);
@@ -27613,7 +27906,7 @@ mod tests {
     #[test]
     fn zombified_piglin_riposte_apres_coup() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::ZombifiedPiglin, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::ZombifiedPiglin, 8.5, 300.0, 8.5);
         let player = player_at(10.0, 300.0, 8.5);
         for _ in 0..5 {
             let _ = mob.tick(&mut world, Some(&player));
@@ -27656,7 +27949,7 @@ mod tests {
     #[test]
     fn timers_hurt_time_et_death_time() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         // Isole le timer du tirage `isSunBurnTick` (le PRNG de l'entité est
         // désormais consommé par les buts du sélecteur à la cadence Vanilla).
         mob.world_daytime = false;
@@ -27688,7 +27981,7 @@ mod tests {
     /// (0 = +Z, 90 = −X), `head_yaw` relatif au corps, phase de marche 0..1.
     #[test]
     fn render_data_conventions_vanilla() {
-        let mut mob = spawn_mob(MobKind::Cow, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
         mob.yaw = 90.0; // moteur : +Z → Vanilla 0
         mob.head_yaw = 90.0;
         mob.head_pitch = 12.0;
@@ -27723,7 +28016,7 @@ mod tests {
     fn no_ai_silent_et_gaucher() {
         use crate::entity::registry::MobKind;
         let mut world = flat_world();
-        let mut zombie = spawn_mob(MobKind::Zombie, 16.5, 305.0, 16.5);
+        let mut zombie = spawn(MobKind::Zombie, 16.5, 305.0, 16.5);
         zombie.no_ai = true;
         zombie.silent = true;
         zombie.head_yaw = 180.0;
@@ -27756,7 +28049,7 @@ mod tests {
         assert_eq!(zombie.take_pending_sounds(), vec!["entity.zombie.ambient"]);
 
         // LeftHanded : main principale à gauche et piles tenues échangées.
-        let mut gaucher = spawn_mob(MobKind::Zombie, 16.5, 300.0, 16.5);
+        let mut gaucher = spawn(MobKind::Zombie, 16.5, 300.0, 16.5);
         let item = crate::inventory::ItemStack::new_item(
             crate::minecraft_data::item_id_u16("diamond_sword").unwrap(),
             1,
@@ -28295,7 +28588,7 @@ mod tests {
     #[test]
     fn creeper_meche_1_5s_et_explosion() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Creeper, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
         let player = player_at(10.0, 300.0, 8.5); // 1.5 bloc : dans le rayon 3
         let mut hits: Vec<(i32, f32)> = Vec::new();
         for tick in 0..40 {
@@ -28315,7 +28608,7 @@ mod tests {
         // l. 132-140 ; `SwellGoal.tick` : d² > 49 → direction -1) et
         // l'explosion n'a pas lieu.
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Creeper, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
         let close = player_at(10.0, 300.0, 8.5);
         for _ in 0..5 {
             mob.tick(&mut world, Some(&close));
@@ -28335,7 +28628,7 @@ mod tests {
     #[test]
     fn enderman_aggro_au_regard_et_teleportation() {
         let mut world = teleport_world();
-        let mut mob = spawn_mob(MobKind::Enderman, 16.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Enderman, 16.5, 300.0, 16.5);
         let mut player = player_at(14.5, 300.0, 16.5); // 2 blocs
                                                        // Le joueur regarde les yeux de l'enderman (2.9 de haut) : pitch négatif.
         let mob_eye = mob.eye_position();
@@ -28384,7 +28677,7 @@ mod tests {
 
         // Sans regard, pas d'aggro.
         let mut world = teleport_world();
-        let mut calm = spawn_mob(MobKind::Enderman, 16.5, 300.0, 16.5);
+        let mut calm = spawn(MobKind::Enderman, 16.5, 300.0, 16.5);
         let away = player_at(14.5, 300.0, 16.5);
         for _ in 0..20 {
             calm.tick(&mut world, Some(&away)); // caméra yaw 0 → +X : le mob est derrière
@@ -28414,7 +28707,7 @@ mod tests {
                 world.set_block_world(x, 301, z, BLOCK_AIR);
             }
         }
-        let mut mob = spawn_mob(MobKind::Slime, 32.5, 300.0, 32.5);
+        let mut mob = spawn(MobKind::Slime, 32.5, 300.0, 32.5);
         assert_eq!(mob.size, 4, "taille par défaut (PV du registre = 4²)");
         assert!((mob.aabb().max.y - mob.aabb().min.y - 2.04 * 1.02).abs() < 1e-3);
         assert!((mob.width() - 2.04 * 1.02).abs() < 1e-3);
@@ -28447,14 +28740,14 @@ mod tests {
         );
 
         // Taille 2 : AABB × 0.51, vitesse 0.4.
-        let mut small = spawn_mob(MobKind::Slime, 8.5, 300.0, 8.5);
+        let mut small = spawn(MobKind::Slime, 8.5, 300.0, 8.5);
         small.size = 2;
         assert!((small.aabb().max.y - small.aabb().min.y - 2.04 * 0.51).abs() < 1e-3);
         assert_eq!(behaviors::slime_speed(small.size), 0.4);
 
         // Contact : joueur à 1 bloc, dégâts = taille (+2 magma).
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::MagmaCube, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::MagmaCube, 8.5, 300.0, 8.5);
         let player = player_at(9.5, 300.0, 8.5);
         let mut hits: Vec<f32> = Vec::new();
         for _ in 0..60 {
@@ -28479,7 +28772,7 @@ mod tests {
                 world.set_block_world(10, y, z, BLOCK_STONE);
             }
         }
-        let mut spider = spawn_mob(MobKind::Spider, 8.5, 300.0, 16.5);
+        let mut spider = spawn(MobKind::Spider, 8.5, 300.0, 16.5);
         spider.ai.clear_goals(); // physique seule : poussée horizontale vers le mur
         let mut max_y = spider.position.y;
         for _ in 0..40 {
@@ -28490,7 +28783,7 @@ mod tests {
         assert!(max_y > 300.5, "l'araignée doit grimper : max_y={max_y}");
 
         // Témoin : une vache poussée contre le même mur ne grimpe pas.
-        let mut cow = spawn_mob(MobKind::Cow, 8.5, 300.0, 16.5);
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 16.5);
         cow.ai.clear_goals();
         let mut cow_max = cow.position.y;
         for _ in 0..40 {
@@ -28507,7 +28800,7 @@ mod tests {
     fn mouton_mange_l_herbe() {
         let mut world = flat_world();
         world.set_block_world(8, 299, 8, BLOCK_GRASS_BLOCK);
-        let mut mob = spawn_mob(MobKind::Sheep, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Sheep, 8.5, 300.0, 8.5);
         mob.variants.sheep_sheared = Some(true);
         // `EatBlockGoal` n'exige pas de tick par tick : `start()` pose
         // `eatAnimationTick = adjustedTickDelay(40)` = 20 et le but n'est
@@ -28515,7 +28808,7 @@ mod tests {
         // de monde, `Mob.serverAiStep`) — soit 40 ticks de monde en Vanilla.
         // On exerce directement les 20 ticks de but (le tirage 1/1000 de
         // `canUse` est testé séparément par le sélecteur).
-        mob.goal_start(&world, Goal::EatBlock, None, false, &EntityView::default());
+        mob.goal_start(&mut world, Goal::EatBlock, None, false, &EntityView::default());
         assert_eq!(mob.ai.eat_ticks, EAT_ANIMATION_TICKS);
         for _ in 0..EAT_ANIMATION_TICKS {
             mob.goal_tick(&mut world, Goal::EatBlock, None, false, false, DEFAULT_DIFFICULTY, &EntityView::default());
@@ -28534,8 +28827,8 @@ mod tests {
         // Herbe haute aux pieds (`Blocks.GRASS` = BLOCK_GRASS_PLANT) : détruite.
         let mut world = flat_world();
         world.set_block_world(8, 300, 8, BLOCK_GRASS_PLANT);
-        let mut mob = spawn_mob(MobKind::Sheep, 8.5, 300.0, 8.5);
-        mob.goal_start(&world, Goal::EatBlock, None, false, &EntityView::default());
+        let mut mob = spawn(MobKind::Sheep, 8.5, 300.0, 8.5);
+        mob.goal_start(&mut world, Goal::EatBlock, None, false, &EntityView::default());
         assert_eq!(mob.ai.eat_ticks, EAT_ANIMATION_TICKS);
         for _ in 0..EAT_ANIMATION_TICKS {
             mob.goal_tick(&mut world, Goal::EatBlock, None, false, false, DEFAULT_DIFFICULTY, &EntityView::default());
@@ -28550,13 +28843,13 @@ mod tests {
     fn mouton_bebe_mange_sans_mob_griefing() {
         let mut world = flat_world();
         world.set_block_world(8, 299, 8, BLOCK_GRASS_BLOCK);
-        let mut mob = spawn_mob(MobKind::Sheep, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Sheep, 8.5, 300.0, 8.5);
         mob.set_baby(true);
         mob.mob_griefing = false;
         mob.variants.sheep_sheared = Some(true);
         let age_before = mob.get_age();
         assert!(age_before < 0, "bébé : âge négatif");
-        mob.goal_start(&world, Goal::EatBlock, None, false, &EntityView::default());
+        mob.goal_start(&mut world, Goal::EatBlock, None, false, &EntityView::default());
         for _ in 0..EAT_ANIMATION_TICKS {
             mob.goal_tick(&mut world, Goal::EatBlock, None, false, false, DEFAULT_DIFFICULTY, &EntityView::default());
         }
@@ -28575,7 +28868,7 @@ mod tests {
     #[test]
     fn squelette_tire_a_l_arc_pas_de_melee() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
         assert!(
             !mob.ai.has_goal(Goal::MeleeAttack),
             "pas de MeleeAttackGoal pour le squelette"
@@ -28608,7 +28901,7 @@ mod tests {
     #[test]
     fn squelette_cadence_de_tir_60_ticks() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
         let player = player_at(18.5, 300.0, 8.5); // 10 blocs : à portée (15)
         let mut fire_ticks: Vec<i32> = Vec::new();
         for tick in 1..=200 {
@@ -28633,7 +28926,7 @@ mod tests {
     #[test]
     fn squelette_recule_quand_la_cible_est_proche() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Skeleton, 16.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Skeleton, 16.5, 300.0, 16.5);
         let player = player_at(12.0, 300.0, 16.5); // 4.5 blocs < 7.5
                                                    // 20 ticks de vue puis strafe : le squelette doit s'éloigner.
         for _ in 0..25 {
@@ -28653,7 +28946,7 @@ mod tests {
     #[test]
     fn squelette_hors_portee_pas_de_tir() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
         let player = player_at(30.5, 300.0, 8.5); // 22 blocs
         for _ in 0..60 {
             mob.tick_ctx(&mut world, Some(&player), false, 2);
@@ -28668,7 +28961,7 @@ mod tests {
     #[test]
     fn stray_tire_comme_le_squelette() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Stray, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Stray, 8.5, 300.0, 8.5);
         let player = player_at(18.5, 300.0, 8.5);
         let mut fire_ticks: Vec<i32> = Vec::new();
         for tick in 1..=100 {
@@ -28696,7 +28989,7 @@ mod tests {
                 }
             }
         }
-        let mut mob = spawn_mob(MobKind::Cod, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Cod, 8.5, 300.0, 8.5);
         let start = mob.position;
         for _ in 0..200 {
             mob.tick(&mut world, None);
@@ -28715,7 +29008,7 @@ mod tests {
     #[test]
     fn panic_fuit_apres_une_blessure() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Cow, 16.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
         let player = player_at(16.5, 300.0, 16.5); // au contact
         assert!(mob.hurt(1.0));
         let mut fled = 0.0f32;
@@ -28738,7 +29031,7 @@ mod tests {
                 }
             }
         }
-        let mut mob = spawn_mob(MobKind::Cod, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Cod, 8.5, 300.0, 8.5);
         let player = player_at(9.5, 300.0, 8.5);
         let d0 = mob.distance_to_player(&player);
         for _ in 0..80 {
@@ -28789,7 +29082,7 @@ mod tests {
     #[test]
     fn melee_pose_un_recul_vers_le_joueur() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         let player = player_at(9.6, 300.0, 8.5);
         let mut knockback = None;
         for _ in 0..10 {
@@ -28822,7 +29115,7 @@ mod tests {
         .unwrap();
         world.set_state_world(10, 300, 8, lower);
         world.set_state_world(10, 301, 8, upper);
-        let mut mob = spawn_mob(MobKind::Zombie, 9.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 9.5, 300.0, 8.5);
         let player = player_at(10.5, 300.0, 8.5);
         assert!(mob.within_attack_reach(&player), "portée d'AABB");
         for _ in 0..10 {
@@ -28858,7 +29151,7 @@ mod tests {
                 world.set_block_world(13, y, z, BLOCK_STONE);
             }
         }
-        let mut mob = spawn_mob(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
         let player = player_at(18.5, 300.0, 8.5);
         for _ in 0..60 {
             mob.tick_ctx(&mut world, Some(&player), false, 2);
@@ -28909,7 +29202,7 @@ mod tests {
         world.set_state_world(10, 301, 16, upper);
 
         let player = player_at(14.5, 300.0, 16.5);
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 16.5);
         let mut reached = false;
         for _ in 0..420 {
             mob.tick_ctx(&mut world, Some(&player), false, 3);
@@ -28935,7 +29228,7 @@ mod tests {
         }
         world.set_state_world(10, 300, 16, lower);
         world.set_state_world(10, 301, 16, upper);
-        let mut normal = spawn_mob(MobKind::Zombie, 8.5, 300.0, 16.5);
+        let mut normal = spawn(MobKind::Zombie, 8.5, 300.0, 16.5);
         for _ in 0..300 {
             normal.tick_ctx(&mut world, Some(&player), false, 2);
         }
@@ -29023,7 +29316,7 @@ mod tests {
         world.set_state_world(10, 301, 16, upper);
 
         let player = player_at(14.5, 300.0, 16.5);
-        let mut mob = spawn_mob(MobKind::Vindicator, 8.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Vindicator, 8.5, 300.0, 16.5);
         for _ in 0..40 {
             mob.tick_ctx(&mut world, Some(&player), false, 2);
         }
@@ -29042,7 +29335,7 @@ mod tests {
         }
         world.set_state_world(10, 300, 16, lower);
         world.set_state_world(10, 301, 16, upper);
-        let mut mob = spawn_mob(MobKind::Vindicator, 8.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Vindicator, 8.5, 300.0, 16.5);
         for _ in 0..DOOR_BREAK_TICKS + 20 {
             mob.tick_ctx(&mut world, Some(&player), false, 3);
         }
@@ -29074,7 +29367,7 @@ mod tests {
         world.set_state_world(10, 301, 16, upper);
 
         let player = player_at(14.5, 300.0, 16.5);
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 16.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 16.5);
         for _ in 0..DOOR_BREAK_TICKS + 20 {
             mob.tick_ctx(&mut world, Some(&player), false, 3);
         }
@@ -29094,7 +29387,7 @@ mod tests {
     /// aller-retour, et sont retirés quand le timer est nul.
     #[test]
     fn nbt_des_goals_aller_retour() {
-        let mut mob = spawn_mob(MobKind::Creeper, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
         mob.ai.anger_ticks = 123;
         mob.ai.swell = 12;
         mob.ai.swell_dir = 1;
@@ -29104,7 +29397,7 @@ mod tests {
         assert_eq!(nbt.get("Fuse").and_then(|t| t.as_i16()), Some(12));
         assert_eq!(nbt.get("ignited").and_then(|t| t.as_i8()), Some(1));
 
-        let mut loaded = spawn_mob(MobKind::Creeper, 0.5, 300.0, 0.5);
+        let mut loaded = spawn(MobKind::Creeper, 0.5, 300.0, 0.5);
         loaded.apply_goal_nbt(&nbt);
         assert_eq!(loaded.ai.anger_ticks, 123);
         assert_eq!(loaded.ai.swell, 12);
@@ -29119,13 +29412,13 @@ mod tests {
         assert!(nbt.get("ignited").is_none());
 
         // `Zombie.CanBreakDoors` : capacité persistée.
-        let mut zombie = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut zombie = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         assert!(zombie.ai.can_break_doors, "zombie : casse les portes");
         zombie.ai.can_break_doors = false;
         let mut z_nbt = Tag::Compound(Vec::new());
         zombie.write_goal_nbt(&mut z_nbt);
         assert_eq!(z_nbt.get("CanBreakDoors").and_then(|t| t.as_i8()), Some(0));
-        let mut loaded = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut loaded = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         loaded.apply_goal_nbt(&z_nbt);
         assert!(!loaded.ai.can_break_doors);
     }
@@ -29232,7 +29525,7 @@ mod tests {
     // ── Warden (`Warden.java`, `WardenAi.java`, `AngerLevel`) ──────────────
 
     fn spawn_warden(x: f32, y: f32, z: f32) -> Mob {
-        let mut mob = spawn_mob(MobKind::Warden, x, y, z);
+        let mut mob = spawn(MobKind::Warden, x, y, z);
         mob.on_ground = true;
         mob
     }
@@ -29631,7 +29924,7 @@ mod tests {
     #[test]
     fn zoglin_cible_et_frappe_le_joueur() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zoglin, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zoglin, 8.5, 300.0, 8.5);
         let player = player_at(10.0, 300.0, 8.5);
         let mut hits = Vec::new();
         let mut sounds = Vec::new();
@@ -29738,7 +30031,7 @@ mod tests {
     #[test]
     fn zoglin_riposte_et_expiration_200_ticks() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Zoglin, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zoglin, 8.5, 300.0, 8.5);
         let player = player_at(10.0, 300.0, 8.5);
         assert!(mob.hurt_from_player(1.0));
         {
@@ -29761,7 +30054,7 @@ mod tests {
     #[test]
     fn hoglin_cible_et_frappe_le_joueur_au_nether() {
         let mut world = nether_world();
-        let mut mob = spawn_mob(MobKind::Hoglin, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Hoglin, 8.5, 300.0, 8.5);
         let player = player_at(10.0, 300.0, 8.5);
         let mut hits = Vec::new();
         let mut sounds = Vec::new();
@@ -29830,7 +30123,7 @@ mod tests {
         let fungus = crate::minecraft_data::id_by_name("warped_fungus").unwrap();
         let mut world = nether_world();
         world.set_block_world(5, 300, 8, fungus);
-        let mut mob = spawn_mob(MobKind::Hoglin, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Hoglin, 8.5, 300.0, 8.5);
         let player = player_at(12.5, 300.0, 8.5);
         let d0 = (mob.position - Vector3::new(5.5, 300.0, 8.5)).magnitude();
         let mut mobs = vec![mob];
@@ -29855,7 +30148,7 @@ mod tests {
     #[test]
     fn hoglin_conversion_en_zoglin_hors_nether() {
         let mut world = flat_world();
-        let mut hoglin = spawn_mob(MobKind::Hoglin, 8.5, 300.0, 8.5);
+        let mut hoglin = spawn(MobKind::Hoglin, 8.5, 300.0, 8.5);
         hoglin.ai.wander_pause = 100_000;
         for _ in 0..HOGLIN_CONVERSION_TIME {
             hoglin.tick(&mut world, None);
@@ -29872,7 +30165,7 @@ mod tests {
             .any(|s| *s == "entity.hoglin.converted_to_zombified"));
 
         // Immunisé : reste Hoglin.
-        let mut immune = spawn_mob(MobKind::Hoglin, 8.5, 300.0, 8.5);
+        let mut immune = spawn(MobKind::Hoglin, 8.5, 300.0, 8.5);
         immune.hoglin.as_mut().unwrap().immune_to_zombification = true;
         immune.ai.wander_pause = 100_000;
         for _ in 0..HOGLIN_CONVERSION_TIME + 5 {
@@ -29882,7 +30175,7 @@ mod tests {
 
         // Nether (`piglinSafe`) : reste Hoglin.
         let mut nether = nether_world();
-        let mut in_nether = spawn_mob(MobKind::Hoglin, 8.5, 300.0, 8.5);
+        let mut in_nether = spawn(MobKind::Hoglin, 8.5, 300.0, 8.5);
         in_nether.ai.wander_pause = 100_000;
         for _ in 0..HOGLIN_CONVERSION_TIME + 5 {
             in_nether.tick(&mut nether, None);
@@ -29968,7 +30261,7 @@ mod tests {
     fn piglin_brute_cible_et_frappe_le_joueur() {
         assert!(crate::minecraft_data::init(), "données requises");
         let mut world = nether_world();
-        let mut mob = spawn_mob(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
         let weapon = crate::minecraft_data::item_name_by_id(
             mob.equipment.main_hand.stack.id as u32,
         )
@@ -29993,7 +30286,7 @@ mod tests {
         assert!(mob.piglin_brute.as_ref().unwrap().target_player);
 
         // Hors des 12 blocs (et sans nemesis) : pas de ciblage.
-        let mut far = spawn_mob(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
+        let mut far = spawn(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
         let far_player = player_at(22.5, 300.0, 8.5); // 14 blocs
         for _ in 0..5 {
             assert!(far.tick_ctx(&mut world, Some(&far_player), false, 2).is_none());
@@ -30008,7 +30301,7 @@ mod tests {
     #[test]
     fn piglin_brute_colere_riposte_et_diffusion() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
         let player = player_at(12.5, 300.0, 8.5);
         assert!(mob.hurt_from_player(1.0));
         assert!(mob.piglin_brute.as_ref().unwrap().pending_anger_player);
@@ -30063,7 +30356,7 @@ mod tests {
     #[test]
     fn piglin_brute_conversion_hors_nether() {
         let mut world = flat_world();
-        let mut brute = spawn_mob(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
+        let mut brute = spawn(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
         brute.ai.wander_pause = 100_000;
         for _ in 0..PIGLIN_CONVERSION_TIME {
             brute.tick(&mut world, None);
@@ -30081,7 +30374,7 @@ mod tests {
         assert!(brute.health <= MobKind::ZombifiedPiglin.max_health());
 
         let mut nether = nether_world();
-        let mut in_nether = spawn_mob(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
+        let mut in_nether = spawn(MobKind::PiglinBrute, 8.5, 300.0, 8.5);
         in_nether.ai.wander_pause = 100_000;
         for _ in 0..PIGLIN_CONVERSION_TIME + 5 {
             in_nether.tick(&mut nether, None);
@@ -30099,11 +30392,11 @@ mod tests {
         let mut nbt = Tag::Compound(Vec::new());
         zoglin.write_goal_nbt(&mut nbt);
         assert_eq!(nbt.get("IsBaby").and_then(|t| t.as_i8()), Some(1));
-        let mut loaded = spawn_mob(MobKind::Zoglin, 0.5, 300.0, 0.5);
+        let mut loaded = spawn(MobKind::Zoglin, 0.5, 300.0, 0.5);
         loaded.apply_goal_nbt(&nbt);
         assert!(loaded.baby);
 
-        let mut hoglin = spawn_mob(MobKind::Hoglin, 0.5, 300.0, 0.5);
+        let mut hoglin = spawn(MobKind::Hoglin, 0.5, 300.0, 0.5);
         {
             let h = hoglin.hoglin.as_mut().unwrap();
             h.immune_to_zombification = true;
@@ -30115,20 +30408,20 @@ mod tests {
         assert_eq!(nbt.get("TimeInOverworld").and_then(|t| t.as_i32()), Some(123));
         assert_eq!(nbt.get("IsImmuneToZombification").and_then(|t| t.as_i8()), Some(1));
         assert_eq!(nbt.get("CannotBeHunted").and_then(|t| t.as_i8()), Some(1));
-        let mut loaded = spawn_mob(MobKind::Hoglin, 0.5, 300.0, 0.5);
+        let mut loaded = spawn(MobKind::Hoglin, 0.5, 300.0, 0.5);
         loaded.apply_goal_nbt(&nbt);
         let h = loaded.hoglin.as_ref().unwrap();
         assert!(h.immune_to_zombification && h.cannot_be_hunted);
         assert_eq!(h.converting_time, 123);
 
-        let mut brute = spawn_mob(MobKind::PiglinBrute, 0.5, 300.0, 0.5);
+        let mut brute = spawn(MobKind::PiglinBrute, 0.5, 300.0, 0.5);
         brute.ai.piglin_time_in_overworld = 42;
         brute.ai.piglin_immune_to_zombification = true;
         let mut nbt = Tag::Compound(Vec::new());
         brute.write_goal_nbt(&mut nbt);
         assert_eq!(nbt.get("TimeInOverworld").and_then(|t| t.as_i32()), Some(42));
         assert_eq!(nbt.get("IsImmuneToZombification").and_then(|t| t.as_i8()), Some(1));
-        let mut loaded = spawn_mob(MobKind::PiglinBrute, 0.5, 300.0, 0.5);
+        let mut loaded = spawn(MobKind::PiglinBrute, 0.5, 300.0, 0.5);
         loaded.apply_goal_nbt(&nbt);
         assert_eq!(loaded.ai.piglin_time_in_overworld, 42);
         assert!(loaded.ai.piglin_immune_to_zombification);
@@ -30149,7 +30442,7 @@ mod tests {
                 }
             }
         }
-        let mut mob = spawn_mob(MobKind::Squid, 12.5, 300.0, 12.5);
+        let mut mob = spawn(MobKind::Squid, 12.5, 300.0, 12.5);
         let player = player_at(13.5, 300.0, 12.5);
         let d0 = mob.distance_to_player(&player);
         for _ in 0..60 {
@@ -30173,7 +30466,7 @@ mod tests {
     #[test]
     fn enderman_teleportation_aleatoire_et_son() {
         let mut world = teleport_world();
-        let mut mob = spawn_mob(MobKind::Enderman, 32.5, 300.0, 32.5);
+        let mut mob = spawn(MobKind::Enderman, 32.5, 300.0, 32.5);
         let from = mob.position;
         // `EnderMan.hurt` sur projectile : 64 tentatives (l. 348-352).
         mob.ai.enderman_teleport_tries = ENDERMAN_PROJECTILE_TELEPORT_TRIES;
@@ -30196,7 +30489,7 @@ mod tests {
     /// oui (`random.nextInt(10) != 0` pour les autres sources).
     #[test]
     fn enderman_fuit_les_projectiles_mais_pas_le_joueur() {
-        let mut mob = spawn_mob(MobKind::Enderman, 0.5, 300.0, 0.5);
+        let mut mob = spawn(MobKind::Enderman, 0.5, 300.0, 0.5);
         mob.hurt_from_player(2.0);
         assert_eq!(mob.ai.enderman_teleport_tries, 0, "coup du joueur");
         mob.hurt_from_projectile(2.0);
@@ -30224,7 +30517,7 @@ mod tests {
     /// +0.15 (`SPEED_MODIFIER_ATTACKING`), colère persistante 20-39 s.
     #[test]
     fn enderman_colere_creepy_et_vitesse() {
-        let mut mob = spawn_mob(MobKind::Enderman, 0.5, 300.0, 0.5);
+        let mut mob = spawn(MobKind::Enderman, 0.5, 300.0, 0.5);
         assert!(!mob.is_creepy());
         assert_eq!(mob.movement_speed(), 0.3);
         mob.ai.stare_ticks = ENDERMAN_AGGRO_TICKS;
@@ -30250,7 +30543,7 @@ mod tests {
     #[test]
     fn enderman_transport_de_bloc_et_nbt() {
         assert!(crate::minecraft_data::init(), "données requises");
-        let mut mob = spawn_mob(MobKind::Enderman, 0.5, 300.0, 0.5);
+        let mut mob = spawn(MobKind::Enderman, 0.5, 300.0, 0.5);
         let stone = crate::minecraft_data::id_by_name("stone").unwrap();
         mob.set_carried_block(Some(stone));
         assert_eq!(mob.carried_block(), Some(stone));
@@ -30264,7 +30557,7 @@ mod tests {
             .expect("Name écrit");
         assert_eq!(name, "minecraft:stone");
 
-        let mut relu = spawn_mob(MobKind::Enderman, 0.5, 300.0, 0.5);
+        let mut relu = spawn(MobKind::Enderman, 0.5, 300.0, 0.5);
         relu.apply_goal_nbt(&nbt);
         assert_eq!(relu.carried_block(), Some(stone));
         relu.set_carried_block(None);
@@ -30293,7 +30586,7 @@ mod tests {
         let mut world = flat_world();
         let gold = crate::minecraft_data::item_id_by_name(PIGLIN_BARTERING_ITEM).unwrap() as u16;
         let mut make = |seed: u32| {
-            let mut mob = spawn_mob(MobKind::Piglin, 16.5, 300.0, 16.5);
+            let mut mob = spawn(MobKind::Piglin, 16.5, 300.0, 16.5);
             mob.rng = seed;
             let mut held = ItemStack::new_item(gold, 2);
             assert!(mob.piglin_interact(&mut held), "troc accepté");
@@ -30341,7 +30634,7 @@ mod tests {
     fn foudre_transformations_et_degats_vanilla() {
         assert!(crate::minecraft_data::init(), "données requises");
         // Base : feu 8 s + 5,0 dégâts ; creeper chargé.
-        let mut creeper = spawn_mob(MobKind::Creeper, 0.5, 300.0, 0.5);
+        let mut creeper = spawn(MobKind::Creeper, 0.5, 300.0, 0.5);
         creeper.fire_ticks = -1;
         let hp = creeper.health;
         creeper.thunder_hit_with(1, 1);
@@ -30350,7 +30643,7 @@ mod tests {
         assert_eq!(creeper.health, hp - 5.0, "5,0 dégâts lightningBolt");
 
         // Mooshroom : bascule rouge ↔ brune une fois par éclair, sans dégâts.
-        let mut cow = spawn_mob(MobKind::Mooshroom, 0.5, 300.0, 0.5);
+        let mut cow = spawn(MobKind::Mooshroom, 0.5, 300.0, 0.5);
         let hp = cow.health;
         cow.thunder_hit_with(1, 42);
         assert_eq!(cow.variants.mooshroom, Some(MooshroomVariant::Brown));
@@ -30369,7 +30662,7 @@ mod tests {
         assert_eq!(cow.variants.mooshroom, Some(MooshroomVariant::Red));
 
         // Tortue : `hurt(lightningBolt, Float.MAX_VALUE)`, pas de feu.
-        let mut turtle = spawn_mob(MobKind::Turtle, 0.5, 300.0, 0.5);
+        let mut turtle = spawn(MobKind::Turtle, 0.5, 300.0, 0.5);
         turtle.thunder_hit_with(1, 7);
         assert!(turtle.is_dead(), "tortue foudroyée");
         assert_eq!(turtle.fire_ticks, 0, "pas de feu sur la tortue");
@@ -30387,7 +30680,7 @@ mod tests {
         assert_eq!(pig.equipment.main_hand.stack, sword, "épée en or");
 
         // Paix : pas de conversion, dégâts de base à la place.
-        let mut peaceful_pig = spawn_mob(MobKind::Pig, 0.5, 300.0, 0.5);
+        let mut peaceful_pig = spawn(MobKind::Pig, 0.5, 300.0, 0.5);
         let hp = peaceful_pig.health;
         peaceful_pig.thunder_hit_with(0, 9);
         assert_eq!(peaceful_pig.kind, MobKind::Pig, "Paix : pas de conversion");
@@ -30395,7 +30688,7 @@ mod tests {
         assert_eq!(peaceful_pig.fire_ticks, 160);
 
         // Villageois : devient Witch hors Paix.
-        let mut villager = spawn_mob(MobKind::Villager, 2.5, 300.0, 2.5);
+        let mut villager = spawn(MobKind::Villager, 2.5, 300.0, 2.5);
         villager.thunder_hit_with(2, 11);
         assert_eq!(villager.kind, MobKind::Witch);
         assert!(villager.villager.is_none());
@@ -30404,7 +30697,7 @@ mod tests {
         assert_eq!(villager.health, villager.max_health());
         assert_eq!(villager.fire_ticks, 0, "pas de dégâts à la conversion");
 
-        let mut peaceful_villager = spawn_mob(MobKind::Villager, 2.5, 300.0, 2.5);
+        let mut peaceful_villager = spawn(MobKind::Villager, 2.5, 300.0, 2.5);
         peaceful_villager.thunder_hit_with(0, 11);
         assert_eq!(peaceful_villager.kind, MobKind::Villager);
         assert_eq!(peaceful_villager.fire_ticks, 160);
@@ -30422,7 +30715,7 @@ mod tests {
         )
         .unwrap();
         world.set_state_world(8, 300, 8, wet_slab);
-        let mut fish = spawn_mob(MobKind::Cod, 8.5, 300.0, 8.5);
+        let mut fish = spawn(MobKind::Cod, 8.5, 300.0, 8.5);
         fish.ai.clear_goals();
         assert!(fish.in_water(&world), "poisson dans une dalle waterloggée");
         assert!(world_pos_in_water(
@@ -30466,7 +30759,7 @@ mod tests {
             ItemStack::new_item(id, 1)
         };
         // Sans armure : 10 dégâts.
-        let mut bare = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        let mut bare = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         let hp = bare.health;
         bare.hurt(10.0);
         assert_eq!(bare.health, hp - 10.0);
@@ -30474,7 +30767,7 @@ mod tests {
 
         // Plastron diamant (8 défense, 2 robustesse) :
         // f = 2 + 2/4 = 2,5 ; absorbé = 8 − 10/2,5 = 4 ; 10 × (1 − 4/25) = 8,4.
-        let mut chest = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        let mut chest = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         chest.equipment.chest.stack = item("diamond_chestplate");
         assert_eq!(chest.armor_defense(), (8.0, 2.0));
         let hp = chest.health;
@@ -30484,7 +30777,7 @@ mod tests {
 
         // Full diamant (20 défense, 8 robustesse) : f = 4 ; absorbé = 20 − 2,5
         // = 17,5 ; 10 × (1 − 17,5/25) = 3,0.
-        let mut full = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        let mut full = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         full.equipment.feet.stack = item("diamond_boots");
         full.equipment.legs.stack = item("diamond_leggings");
         full.equipment.chest.stack = item("diamond_chestplate");
@@ -30495,7 +30788,7 @@ mod tests {
         assert!((full.health - (hp - 3.0)).abs() < 1e-4, "{}", full.health);
 
         // Protection IV sur le plastron : EPF 4 → ×(1 − 4/25) = 0,84.
-        let mut prot = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        let mut prot = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         prot.equipment.feet.stack = item("diamond_boots");
         prot.equipment.legs.stack = item("diamond_leggings");
         prot.equipment.chest.stack = item("diamond_chestplate");
@@ -30513,7 +30806,7 @@ mod tests {
         assert!((prot.health - (hp - 3.0 * 0.84)).abs() < 1e-4, "{}", prot.health);
 
         // Dégâts d'eau (noyade/gel) : l'armure est ignorée.
-        let mut drown = spawn_mob(MobKind::Zombie, 0.5, 300.0, 0.5);
+        let mut drown = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         drown.equipment.chest.stack = item("diamond_chestplate");
         let hp = drown.health;
         drown.hurt_kind(4.0, DamageKind::Water);
@@ -30525,7 +30818,7 @@ mod tests {
     #[test]
     fn piglin_armure_or_et_colere() {
         assert!(crate::minecraft_data::init(), "données requises");
-        let mut piglin = spawn_mob(MobKind::Piglin, 0.5, 300.0, 0.5);
+        let mut piglin = spawn(MobKind::Piglin, 0.5, 300.0, 0.5);
         let helmet = crate::minecraft_data::item_id_by_name("golden_helmet").unwrap() as u16;
         piglin.equipment.head.stack = ItemStack::new_item(helmet, 1);
         assert!(piglin.is_wearing_gold());
@@ -30550,7 +30843,7 @@ mod tests {
     fn piglin_danse_de_victoire() {
         let mut danced = false;
         for game_time in 0..200 {
-            let mut piglin = spawn_mob(MobKind::Piglin, 0.5, 300.0, 0.5);
+            let mut piglin = spawn(MobKind::Piglin, 0.5, 300.0, 0.5);
             if piglin.piglin_start_celebration(game_time) {
                 assert!(piglin.ai.piglin_dancing);
                 assert_eq!(piglin.ai.piglin_celebration_ticks, PIGLIN_CELEBRATION_TIME);
@@ -30577,7 +30870,7 @@ mod tests {
         let mut world = flat_world();
         let player = player_at(15.0, 300.0, 8.5); // 6,5 blocs du creeper
 
-        let mut normal = spawn_mob(MobKind::Creeper, 8.5, 300.0, 8.5);
+        let mut normal = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
         assert!(!normal.is_powered());
         assert_eq!(normal.creeper_explosion_radius(), 3.0);
         normal.ai.swell = CREEPER_MAX_SWELL - 1;
@@ -30586,7 +30879,7 @@ mod tests {
             .expect("explosion");
         assert!(normal.is_dead());
 
-        let mut powered = spawn_mob(MobKind::Creeper, 8.5, 300.0, 8.5);
+        let mut powered = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
         powered.thunder_hit();
         assert!(powered.is_powered(), "thunderHit charge le creeper");
         assert_eq!(powered.creeper_explosion_radius(), 6.0);
@@ -30605,7 +30898,7 @@ mod tests {
         powered.write_goal_nbt(&mut nbt);
         assert_eq!(nbt.get("powered").and_then(|t| t.as_i8()), Some(1));
         assert_eq!(nbt.get("ExplosionRadius").and_then(|t| t.as_i8()), Some(3));
-        let mut loaded = spawn_mob(MobKind::Creeper, 0.5, 300.0, 0.5);
+        let mut loaded = spawn(MobKind::Creeper, 0.5, 300.0, 0.5);
         loaded.apply_goal_nbt(&nbt);
         assert!(loaded.is_powered());
         assert_eq!(loaded.creeper_explosion_radius(), 6.0);
@@ -30627,7 +30920,7 @@ mod tests {
     #[test]
     fn phantom_phases_et_taille() {
         let mut world = flat_world();
-        let mut phantom = spawn_mob(MobKind::Phantom, 8.5, 300.0, 8.5);
+        let mut phantom = spawn(MobKind::Phantom, 8.5, 300.0, 8.5);
         let mut st = phantom.phantom.take().unwrap();
         st.scan_ticks = 0;
         st.has_target = false;
@@ -30657,7 +30950,7 @@ mod tests {
         phantom.write_goal_nbt(&mut nbt);
         assert_eq!(nbt.get("Size").and_then(|t| t.as_i32()), Some(64));
         assert!(nbt.get("AX").is_some() && nbt.get("AY").is_some() && nbt.get("AZ").is_some());
-        let mut loaded = spawn_mob(MobKind::Phantom, 0.5, 300.0, 0.5);
+        let mut loaded = spawn(MobKind::Phantom, 0.5, 300.0, 0.5);
         loaded.apply_goal_nbt(&nbt);
         assert_eq!(loaded.phantom_size(), 64);
         let _ = &mut world;
@@ -30677,7 +30970,7 @@ mod tests {
             .pois
             .add(crate::world::gen::feature::Pos::new(hive.0, hive.1, hive.2), crate::world::poi::PoiType::Beehive, 3)
             .unwrap();
-        let mut bee = spawn_mob(MobKind::Bee, 10.5, 301.0, 10.5);
+        let mut bee = spawn(MobKind::Bee, 10.5, 301.0, 10.5);
         bee.set_has_nectar(true);
         bee.world_daytime = false; // nuit : `wantsToEnterHive`
         assert!(bee.has_nectar());
@@ -30702,7 +30995,7 @@ mod tests {
         bee.write_goal_nbt(&mut nbt);
         assert_eq!(nbt.get("HasNectar").and_then(|t| t.as_i8()), Some(0));
         assert_eq!(nbt.get("HivePos").and_then(|t| t.get("X")).and_then(|t| t.as_i32()), Some(10));
-        let mut loaded = spawn_mob(MobKind::Bee, 0.5, 300.0, 0.5);
+        let mut loaded = spawn(MobKind::Bee, 0.5, 300.0, 0.5);
         loaded.apply_goal_nbt(&nbt);
         assert_eq!(loaded.hive_pos(), Some(hive));
 
@@ -30725,7 +31018,7 @@ mod tests {
     #[test]
     fn evoker_fangs_warmup_et_ligne_de_16_crocs() {
         let mut world = flat_world();
-        let mut evoker = spawn_mob(MobKind::Evoker, 8.5, 300.0, 8.5);
+        let mut evoker = spawn(MobKind::Evoker, 8.5, 300.0, 8.5);
         {
             let st = evoker.evoker.as_mut().unwrap();
             st.next_summon = i32::MAX / 2;
@@ -30759,7 +31052,7 @@ mod tests {
     #[test]
     fn evoker_invoque_trois_vex() {
         let mut world = flat_world();
-        let mut evoker = spawn_mob(MobKind::Evoker, 8.5, 300.0, 8.5);
+        let mut evoker = spawn(MobKind::Evoker, 8.5, 300.0, 8.5);
         let initial_rng = evoker.rng;
         {
             let st = evoker.evoker.as_mut().unwrap();
@@ -30785,7 +31078,7 @@ mod tests {
         assert_eq!(evoker.evoker.unwrap().next_summon, 341);
         // Les 3 Vex ont été produits avec le même PRNG d'entité : positions
         // variées mais reproductibles.
-        let mut again = spawn_mob(MobKind::Evoker, 8.5, 300.0, 8.5);
+        let mut again = spawn(MobKind::Evoker, 8.5, 300.0, 8.5);
         again.rng = initial_rng;
         again.evoker.as_mut().unwrap().next_fangs = i32::MAX / 2;
         again.evoker.as_mut().unwrap().next_wololo = i32::MAX / 2;
@@ -30802,8 +31095,8 @@ mod tests {
     #[test]
     fn evoker_wololo_cible_le_mouton_bleu() {
         let mut world = flat_world();
-        let mut evoker = spawn_mob(MobKind::Evoker, 8.5, 300.0, 8.5);
-        let mut sheep = spawn_mob(MobKind::Sheep, 12.5, 300.0, 8.5);
+        let mut evoker = spawn(MobKind::Evoker, 8.5, 300.0, 8.5);
+        let mut sheep = spawn(MobKind::Sheep, 12.5, 300.0, 8.5);
         sheep.variants.sheep_color = Some(SheepColor::Blue);
         {
             let st = evoker.evoker.as_mut().unwrap();
@@ -30828,7 +31121,7 @@ mod tests {
     #[test]
     fn vex_famine_toutes_les_20_ticks() {
         let mut world = flat_world();
-        let mut vex = spawn_mob(MobKind::Vex, 8.5, 300.0, 8.5);
+        let mut vex = spawn(MobKind::Vex, 8.5, 300.0, 8.5);
         {
             let st = vex.vex.as_mut().unwrap();
             st.limited_life = true;
@@ -30851,7 +31144,7 @@ mod tests {
     #[test]
     fn witch_lance_une_potion_toutes_les_60_ticks() {
         let mut world = flat_world();
-        let mut witch = spawn_mob(MobKind::Witch, 8.5, 300.0, 8.5);
+        let mut witch = spawn(MobKind::Witch, 8.5, 300.0, 8.5);
         let player = player_at(8.5, 300.0, 13.0); // 4.5 blocs, ligne de vue
         let mut thrown = None;
         for _ in 0..80 {
@@ -30872,7 +31165,7 @@ mod tests {
     #[test]
     fn witch_boit_et_applique_le_soin() {
         let mut world = flat_world();
-        let mut witch = spawn_mob(MobKind::Witch, 8.5, 300.0, 8.5);
+        let mut witch = spawn(MobKind::Witch, 8.5, 300.0, 8.5);
         witch.health = 10.0;
         {
             let st = witch.witch.as_mut().unwrap();
@@ -30891,7 +31184,7 @@ mod tests {
     #[test]
     fn ravager_rugit_apres_etourdissement() {
         let mut world = flat_world();
-        let mut ravager = spawn_mob(MobKind::Ravager, 8.5, 300.0, 8.5);
+        let mut ravager = spawn(MobKind::Ravager, 8.5, 300.0, 8.5);
         ravager.ravager.as_mut().unwrap().stun_ticks = 1;
         let player = player_at(10.5, 300.0, 8.5);
         let mut damage = None;
@@ -30911,7 +31204,7 @@ mod tests {
     #[test]
     fn iron_golem_attaque_le_joueur_en_colere() {
         let mut world = flat_world();
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         let player = player_at(9.4, 300.0, 8.5);
         // `NeutralMob` : le golem n'attaque le joueur qu'en colère
         // (`isAngryAt`, `IronGolem.canAttackType`).
@@ -30952,7 +31245,7 @@ mod tests {
     #[test]
     fn iron_golem_neutre_ignore_le_joueur() {
         let mut world = flat_world();
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         let player = player_at(9.4, 300.0, 8.5);
         for _ in 0..40 {
             assert!(
@@ -30967,7 +31260,7 @@ mod tests {
     #[test]
     fn iron_golem_construit_par_le_joueur_n_attaque_pas() {
         let mut world = flat_world();
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         golem.set_player_created(true);
         golem.ai.anger_ticks = 400;
         let player = player_at(9.4, 300.0, 8.5);
@@ -30983,7 +31276,7 @@ mod tests {
     /// « fissuration » joue `entity.iron_golem.damage`.
     #[test]
     fn iron_golem_colere_et_fissuration() {
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         golem.hurt(10.0);
         assert!(
             (IRON_GOLEM_ANGER_MIN_TICKS
@@ -31052,7 +31345,7 @@ mod tests {
     #[test]
     fn iron_golem_frappe_un_monstre() {
         let mut world = flat_world();
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         golem.ai.iron_golem_target = Some(IronGolemTarget {
             index: 0,
             position: Vector3::new(10.5, 300.0, 8.5),
@@ -31087,7 +31380,7 @@ mod tests {
     /// `offerFlowerTick` 400 (événement 11).
     #[test]
     fn iron_golem_offre_une_fleur() {
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         let villager = Vector3::new(10.5, 300.0, 8.5);
         let mut offered = false;
         for _ in 0..80_000 {
@@ -31106,7 +31399,7 @@ mod tests {
             IRON_GOLEM_OFFER_FLOWER_TICKS
         );
         // La nuit, jamais d'offrande (`level.isDay()`).
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         for _ in 0..80_000 {
             golem.tick_offer_flower(&[villager], false);
         }
@@ -31116,7 +31409,7 @@ mod tests {
     /// `IronGolem.mobInteract` : `heal(25)` borné, PV pleins → PASS.
     #[test]
     fn iron_golem_soin_lingot() {
-        let mut golem = spawn_mob(MobKind::IronGolem, 8.5, 300.0, 8.5);
+        let mut golem = spawn(MobKind::IronGolem, 8.5, 300.0, 8.5);
         golem.health = 50.0;
         golem.heal(IRON_GOLEM_HEAL_AMOUNT);
         assert_eq!(golem.health, 75.0);
@@ -31296,7 +31589,7 @@ mod tests {
         let mut world = flat_world();
         let player = player_at(14.5, 300.0, 8.5);
         let crossbow = crate::minecraft_data::item_id_by_name("crossbow").unwrap() as u16;
-        let mut piglin = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         piglin.equipment.main_hand.stack = ItemStack::new_item(crossbow, 1);
         piglin.ai.piglin_hunted_recently = 9999;
         let mut sounds = Vec::new();
@@ -31337,7 +31630,7 @@ mod tests {
         }
 
         // `BackUpIfTooClose` : à 3 blocs, le piglin recule (x négatif).
-        let mut close = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut close = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         close.equipment.main_hand.stack = ItemStack::new_item(crossbow, 1);
         close.ai.piglin_hunted_recently = 9999;
         let near_player = player_at(11.5, 300.0, 8.5);
@@ -31351,7 +31644,7 @@ mod tests {
         // Déterminisme : même graine → même tick de tir.
         let mut shot_ticks = Vec::new();
         for _ in 0..2 {
-            let mut p = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+            let mut p = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
             p.equipment.main_hand.stack = ItemStack::new_item(crossbow, 1);
             p.ai.piglin_hunted_recently = 9999;
             for tick in 1..=90 {
@@ -31373,7 +31666,7 @@ mod tests {
         let door = BLOCK_OAK_DOOR;
         world.set_block_world(9, 300, 8, door);
         world.set_block_world(9, 301, 8, door);
-        let mut piglin = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         assert!(piglin.can_open_doors());
         let target = Vector3::new(11.5, 300.0, 8.5);
         assert!(piglin.try_open_door(&mut world, target));
@@ -31385,7 +31678,7 @@ mod tests {
                 "porte ouverte en y={y}"
             );
         }
-        let pillager = spawn_mob(MobKind::Pillager, 8.5, 300.0, 8.5);
+        let pillager = spawn(MobKind::Pillager, 8.5, 300.0, 8.5);
         assert!(!pillager.can_open_doors(), "pillager : pas d'ouverture");
     }
 
@@ -31396,7 +31689,7 @@ mod tests {
     #[test]
     fn piglin_ramasse_et_inventaire_huit_slots() {
         assert!(crate::minecraft_data::init(), "données requises");
-        let mut piglin = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         piglin.equipment.main_hand.stack = ItemStack::EMPTY;
         piglin.ai.piglin_inventory = vec![ItemStack::EMPTY; PIGLIN_INVENTORY_SIZE];
         let gold = crate::minecraft_data::item_id_by_name("gold_ingot").unwrap() as u16;
@@ -31455,7 +31748,7 @@ mod tests {
         assert!(crate::minecraft_data::init(), "données requises");
         let world = nether_world();
         let sword = crate::minecraft_data::item_id_by_name("golden_sword").unwrap() as u16;
-        let mut piglin = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         piglin.equipment.main_hand.stack = ItemStack::EMPTY;
         piglin.ai.piglin_inventory = vec![ItemStack::EMPTY; PIGLIN_INVENTORY_SIZE];
         piglin.ai.piglin_offhand = Some(sword);
@@ -31485,7 +31778,7 @@ mod tests {
     fn piglin_zombification_300_ticks() {
         assert!(crate::minecraft_data::init(), "données requises");
         let world = flat_world();
-        let mut piglin = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         let gold = crate::minecraft_data::item_id_by_name("gold_ingot").unwrap() as u16;
         piglin.ai.piglin_offhand = Some(gold);
         piglin.ai.piglin_inventory[0] = ItemStack::new_item(gold, 3);
@@ -31507,13 +31800,13 @@ mod tests {
 
         // Nether : jamais de conversion.
         let nether = nether_world();
-        let mut piglin = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         for _ in 0..1000 {
             piglin.piglin_tick(&nether);
         }
         assert_eq!(piglin.kind, MobKind::Piglin);
         // Immunité (NBT `IsImmuneToZombification`).
-        let mut immune = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut immune = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         immune.ai.piglin_immune_to_zombification = true;
         for _ in 0..1000 {
             immune.piglin_tick(&world);
@@ -31531,7 +31824,7 @@ mod tests {
         let mut world = nether_world();
         let torch = crate::minecraft_data::id_by_name("soul_torch").unwrap();
         world.set_block_world(12, 300, 8, torch);
-        let mut piglin = spawn_mob(MobKind::Piglin, 8.5, 300.0, 8.5);
+        let mut piglin = spawn(MobKind::Piglin, 8.5, 300.0, 8.5);
         piglin.ai.piglin_hunted_recently = 9999;
         piglin.tick_ctx(&mut world, None, false, 2);
         assert!(piglin.ai.piglin_nearest_repellent.is_some());
@@ -31685,13 +31978,13 @@ mod tests {
 
         // Lave : 4 dégâts/tick et 15 s de feu ; Blaze immunisé.
         world.set_block_world(4, 300, 4, BLOCK_LAVA);
-        let mut zombie = spawn_mob(MobKind::Zombie, 4.5, 300.0, 4.5);
+        let mut zombie = spawn(MobKind::Zombie, 4.5, 300.0, 4.5);
         zombie.ai.clear_goals();
         let hp = zombie.health;
         zombie.tick(&mut world, None);
         assert_eq!(zombie.health, hp - 4.0, "lavaHurt : 4,0");
         assert_eq!(zombie.fire_ticks, 300, "setSecondsOnFire(15)");
-        let mut blaze = spawn_mob(MobKind::Blaze, 4.5, 300.0, 4.5);
+        let mut blaze = spawn(MobKind::Blaze, 4.5, 300.0, 4.5);
         let hp = blaze.health;
         blaze.tick(&mut world, None);
         assert_eq!(blaze.health, hp, "Blaze fireImmune : aucun dégât");
@@ -31701,7 +31994,7 @@ mod tests {
         let fire_id = crate::world::block::fire::fire_block();
         assert_ne!(fire_id, 0, "bloc fire");
         world.set_block_world(5, 300, 4, fire_id);
-        let mut z = spawn_mob(MobKind::Zombie, 5.5, 300.0, 4.5);
+        let mut z = spawn(MobKind::Zombie, 5.5, 300.0, 4.5);
         z.ai.clear_goals();
         let hp = z.health;
         z.tick(&mut world, None);
@@ -31710,7 +32003,7 @@ mod tests {
         let soul_id = crate::minecraft_data::id_by_name("soul_fire").unwrap_or(0);
         assert_ne!(soul_id, 0, "bloc soul_fire");
         world.set_block_world(6, 300, 4, soul_id as u16);
-        let mut z = spawn_mob(MobKind::Zombie, 6.5, 300.0, 4.5);
+        let mut z = spawn(MobKind::Zombie, 6.5, 300.0, 4.5);
         z.ai.clear_goals();
         let hp = z.health;
         z.tick(&mut world, None);
@@ -31733,7 +32026,7 @@ mod tests {
             }
             seed = seed.wrapping_add(1);
         }
-        let mut z = spawn_mob(MobKind::Zombie, 12.5, 300.0, 12.5);
+        let mut z = spawn(MobKind::Zombie, 12.5, 300.0, 12.5);
         z.ai.clear_goals();
         z.rng = seed;
         z.tick(&mut world, None);
@@ -31741,7 +32034,7 @@ mod tests {
         assert_eq!(z.fire_ticks, 160, "setSecondsOnFire(8)");
 
         // Husk : `isSunSensitive() == false`.
-        let mut husk = spawn_mob(MobKind::Husk, 13.5, 300.0, 12.5);
+        let mut husk = spawn(MobKind::Husk, 13.5, 300.0, 12.5);
         husk.ai.clear_goals();
         husk.rng = seed;
         husk.tick(&mut world, None);
@@ -31749,7 +32042,7 @@ mod tests {
 
         // Casque : bloque l'embrasement et s'use de rand(2).
         let helmet = crate::minecraft_data::item_id_by_name("leather_helmet").unwrap() as u16;
-        let mut armored = spawn_mob(MobKind::Zombie, 14.5, 300.0, 12.5);
+        let mut armored = spawn(MobKind::Zombie, 14.5, 300.0, 12.5);
         armored.ai.clear_goals();
         armored.rng = seed;
         armored.equipment.head.stack = ItemStack::new_item(helmet, 1);
@@ -31767,7 +32060,7 @@ mod tests {
     fn effets_de_statut_sur_les_mobs() {
         let mut world = flat_world();
         // Poison : 2 dégâts sur 50 ticks (déclenche à 50 puis 25 restants).
-        let mut cow = spawn_mob(MobKind::Cow, 8.5, 300.0, 8.5);
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
         cow.ai.clear_goals();
         cow.health = 10.0;
         cow.add_effect(ActiveEffect {
@@ -31787,7 +32080,7 @@ mod tests {
         cow.tick(&mut world, None);
         assert_eq!(cow.health, 8.0, "2e tick à 25 restants");
         // Poison ne tue pas : 1,5 PV → 0,5.
-        let mut low = spawn_mob(MobKind::Cow, 9.5, 300.0, 8.5);
+        let mut low = spawn(MobKind::Cow, 9.5, 300.0, 8.5);
         low.ai.clear_goals();
         low.health = 1.5;
         low.add_effect(ActiveEffect {
@@ -31805,7 +32098,7 @@ mod tests {
             low.health
         );
         // Morts-vivants : Poison/Régénération ignorés (`canBeAffected`).
-        let mut zombie = spawn_mob(MobKind::Zombie, 10.5, 300.0, 8.5);
+        let mut zombie = spawn(MobKind::Zombie, 10.5, 300.0, 8.5);
         zombie.add_effect(ActiveEffect {
             id: "minecraft:poison".into(),
             amplifier: 0,
@@ -31817,7 +32110,7 @@ mod tests {
         assert!(!zombie.has_effect("minecraft:poison"));
 
         // Wither : 1 dégât / 40 ticks.
-        let mut wither_cow = spawn_mob(MobKind::Cow, 11.5, 300.0, 8.5);
+        let mut wither_cow = spawn(MobKind::Cow, 11.5, 300.0, 8.5);
         wither_cow.ai.clear_goals();
         wither_cow.health = 10.0;
         wither_cow.add_effect(ActiveEffect {
@@ -31834,7 +32127,7 @@ mod tests {
         assert_eq!(wither_cow.health, 9.0, "wither : 1 dégât / 40 ticks");
 
         // Régénération : +1 PV / 50 ticks (max 10).
-        let mut regen_cow = spawn_mob(MobKind::Cow, 12.5, 300.0, 8.5);
+        let mut regen_cow = spawn(MobKind::Cow, 12.5, 300.0, 8.5);
         regen_cow.ai.clear_goals();
         regen_cow.health = 5.0;
         regen_cow.add_effect(ActiveEffect {
@@ -31849,8 +32142,8 @@ mod tests {
         assert_eq!(regen_cow.health, 6.0, "régénération immédiate (50 % 50)");
 
         // Vitesse / Lenteur sur movement_speed (MULTIPLY_TOTAL +20 % / −15 %).
-        let base = spawn_mob(MobKind::Cow, 13.5, 300.0, 8.5).movement_speed();
-        let mut fast = spawn_mob(MobKind::Cow, 13.5, 300.0, 8.5);
+        let base = spawn(MobKind::Cow, 13.5, 300.0, 8.5).movement_speed();
+        let mut fast = spawn(MobKind::Cow, 13.5, 300.0, 8.5);
         fast.add_effect(ActiveEffect {
             id: "minecraft:speed".into(),
             amplifier: 0,
@@ -31860,7 +32153,7 @@ mod tests {
             show_icon: true,
         });
         assert!((fast.movement_speed() - base * 1.2).abs() < 1e-5);
-        let mut slow = spawn_mob(MobKind::Cow, 13.5, 300.0, 8.5);
+        let mut slow = spawn(MobKind::Cow, 13.5, 300.0, 8.5);
         slow.add_effect(ActiveEffect {
             id: "minecraft:slowness".into(),
             amplifier: 0,
@@ -31872,7 +32165,7 @@ mod tests {
         assert!((slow.movement_speed() - base * 0.85).abs() < 1e-5);
 
         // Force / Faiblesse sur les dégâts de mêlée (`ATTACK_DAMAGE`).
-        let mut strong = spawn_mob(MobKind::Cow, 13.5, 300.0, 8.5);
+        let mut strong = spawn(MobKind::Cow, 13.5, 300.0, 8.5);
         strong.add_effect(ActiveEffect {
             id: "minecraft:strength".into(),
             amplifier: 0,
@@ -31882,7 +32175,7 @@ mod tests {
             show_icon: true,
         });
         assert!((strong.modified_attack_damage(2.0) - 5.0).abs() < 1e-5);
-        let mut weak = spawn_mob(MobKind::Cow, 13.5, 300.0, 8.5);
+        let mut weak = spawn(MobKind::Cow, 13.5, 300.0, 8.5);
         weak.add_effect(ActiveEffect {
             id: "minecraft:weakness".into(),
             amplifier: 0,
@@ -31894,7 +32187,7 @@ mod tests {
         assert_eq!(weak.modified_attack_damage(2.0), 0.0, "2 − 4 borné à 0");
 
         // Résistance I : −20 % (10 → 8 dégâts).
-        let mut resistant = spawn_mob(MobKind::Cow, 14.5, 300.0, 8.5);
+        let mut resistant = spawn(MobKind::Cow, 14.5, 300.0, 8.5);
         resistant.ai.clear_goals();
         resistant.health = 10.0;
         resistant.add_effect(ActiveEffect {
@@ -31913,7 +32206,7 @@ mod tests {
         );
 
         // Health Boost : +4 PV max, borné au retrait.
-        let mut boosted = spawn_mob(MobKind::Cow, 15.5, 300.0, 8.5);
+        let mut boosted = spawn(MobKind::Cow, 15.5, 300.0, 8.5);
         boosted.ai.clear_goals();
         assert_eq!(boosted.max_health(), 10.0);
         boosted.add_effect(ActiveEffect {
@@ -31939,7 +32232,7 @@ mod tests {
         assert!(crate::minecraft_data::init(), "données requises");
         let mut world = flat_world();
         let player = PlayerPhysics::new(Point3::new(6.5, 300.0, 8.5));
-        let mut blaze = spawn_mob(MobKind::Blaze, 14.5, 300.0, 8.5);
+        let mut blaze = spawn(MobKind::Blaze, 14.5, 300.0, 8.5);
         let mut charged = false;
         let mut fired = None;
         for tick in 1..=70 {
@@ -31975,7 +32268,7 @@ mod tests {
         assert!(crate::minecraft_data::init(), "données requises");
         let mut world = flat_world();
         let player = PlayerPhysics::new(Point3::new(6.5, 300.0, 8.5));
-        let mut ghast = spawn_mob(MobKind::Ghast, 14.5, 300.0, 8.5);
+        let mut ghast = spawn(MobKind::Ghast, 14.5, 300.0, 8.5);
         let mut sounds = Vec::new();
         let mut fired = None;
         for tick in 1..=25 {
@@ -32028,7 +32321,7 @@ mod tests {
             show_particles: true,
             show_icon: true,
         };
-        let mut cow = spawn_mob(MobKind::Cow, 8.5, 300.0, 8.5);
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
         cow.ai.clear_goals();
         cow.health = 10.0;
         cow.add_effect(absorption(0, 100));
@@ -32049,7 +32342,7 @@ mod tests {
         assert_eq!(cow.absorption_amount(), 0.0);
 
         // Expiration par tick : l'absorption est retirée au même tick.
-        let mut pig = spawn_mob(MobKind::Pig, 9.5, 300.0, 8.5);
+        let mut pig = spawn(MobKind::Pig, 9.5, 300.0, 8.5);
         pig.ai.clear_goals();
         pig.add_effect(absorption(0, 1));
         assert_eq!(pig.absorption_amount(), 4.0);
@@ -32269,7 +32562,7 @@ mod tests {
     fn noye_tire_au_trident_conditionne_et_melee_sinon() {
         assert!(crate::minecraft_data::init(), "données requises");
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Drowned, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Drowned, 8.5, 300.0, 8.5);
         mob.equipment.main_hand.stack = item_stack_by_name("trident", 1).unwrap();
         let player = player_at(10.5, 300.0, 8.5); // 2 blocs : aussi au contact de mêlée
         let mut fire_ticks = Vec::new();
@@ -32381,7 +32674,7 @@ mod tests {
         // `SwellGoal` (requiresUpdateEveryTick = true) ticke aussi aux ticks
         // intermédiaires : mèche +1 chaque tick de monde.
         let mut cworld = flat_world();
-        let mut creeper = spawn_mob(MobKind::Creeper, 8.5, 300.0, 8.5);
+        let mut creeper = spawn(MobKind::Creeper, 8.5, 300.0, 8.5);
         creeper.ai.goal_selector.remove_all_goals(|g| *g != Goal::Swell);
         creeper.entity_id = 0;
         let player = player_at(10.0, 300.0, 8.5);
@@ -32409,9 +32702,9 @@ mod tests {
     #[test]
     fn compteurs_adjusted_tick_delay_des_buts() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Sheep, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Sheep, 8.5, 300.0, 8.5);
         // `EatBlockGoal.start` : adustTickDelay(40) avec requires=false → 20.
-        mob.goal_start(&world, Goal::EatBlock, None, false, &EntityView::default());
+        mob.goal_start(&mut world, Goal::EatBlock, None, false, &EntityView::default());
         assert_eq!(
             mob.ai.eat_ticks,
             ai::adjusted_tick_delay(
@@ -32422,7 +32715,7 @@ mod tests {
         assert_eq!(mob.ai.eat_ticks, 20);
         // `LookAtPlayerGoal.start` : adjustedTickDelay(40 + rand(40)) → 20..=40.
         for _ in 0..16 {
-            mob.goal_start(&world, Goal::LookAtPlayer, None, false, &EntityView::default());
+            mob.goal_start(&mut world, Goal::LookAtPlayer, None, false, &EntityView::default());
             assert!(
                 (20..=40).contains(&mob.ai.look_at_time),
                 "look_at_time={}",
@@ -32432,7 +32725,7 @@ mod tests {
         }
         // `RandomLookAroundGoal.start` : 20 + rand(20) et direction unitaire.
         for _ in 0..16 {
-            mob.goal_start(&world, Goal::RandomLookAround, None, false, &EntityView::default());
+            mob.goal_start(&mut world, Goal::RandomLookAround, None, false, &EntityView::default());
             assert!((20..=39).contains(&mob.ai.look_ticks));
             assert!((mob.ai.look_dir.magnitude() - 1.0).abs() < 1e-4);
         }
@@ -32473,7 +32766,7 @@ mod tests {
     #[test]
     fn update_control_flags_tous_les_5_ticks() {
         let mut world = flat_world();
-        let mut mob = spawn_mob(MobKind::Ravager, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Ravager, 8.5, 300.0, 8.5);
         mob.ai.ravager_rider = Some(1);
         mob.ai.ravager_rider_is_raider = false;
         mob.age_ticks = 4; // le tick passe à 5 → updateControlFlags
@@ -32491,7 +32784,7 @@ mod tests {
         assert_eq!(mob.ai.goal_selector.disabled_flags, ai::GoalFlags::NONE);
 
         // Hors multiple de 5, aucun changement (la désactivation posée reste).
-        let mut cow = spawn_mob(MobKind::Cow, 8.5, 300.0, 8.5);
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
         cow.ai.goal_selector.disable_control_flag(ai::GoalFlags::MOVE);
         cow.age_ticks = 0; // le tick passe à 1
         cow.tick(&mut world, None);
@@ -32581,7 +32874,7 @@ mod tests {
         let mut world = flat_world();
         let player = player_at(10.5, 300.0, 8.5);
         // Graine où nextInt(5) != 0 : pas de cible ce tick.
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         mob.world_daytime = false;
         mob.ai.goal_selector.remove_all_goals(|_| true);
         mob.ai.target_rng = seed_intervalle5_zero(false);
@@ -32589,7 +32882,7 @@ mod tests {
         mob.tick_ctx_with_view(&mut world, Some(&player), false, DEFAULT_DIFFICULTY, Some(&view));
         assert_eq!(mob.ai.target, None, "nextInt(5) != 0 → skip");
         // Graine où nextInt(5) == 0 : le joueur à 2 blocs est ciblé.
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         mob.world_daytime = false;
         mob.ai.goal_selector.remove_all_goals(|_| true);
         mob.ai.target_rng = seed_intervalle5_zero(true);
@@ -32617,7 +32910,7 @@ mod tests {
     fn must_see_unseen_memory_ticks_60_et_300() {
         let mut world = flat_world();
         let player = player_at(10.5, 300.0, 8.5);
-        let mut mob = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut mob = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         mob.world_daytime = false;
         mob.ai.goal_selector.remove_all_goals(|_| true);
         mob.ai.target_rng = seed_intervalle5_zero(true);
@@ -32751,7 +33044,7 @@ mod tests {
         assert!(!hurt_running, "Drowned ignore les dégâts des Drowned");
 
         // `RULE_UNIVERSAL_ANGER` : pas de HurtByTargetGoal contre le joueur.
-        let mut z = spawn_mob(MobKind::Zombie, 8.5, 300.0, 8.5);
+        let mut z = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
         z.world_daytime = false;
         z.ai.goal_selector.remove_all_goals(|_| true);
         z.ai.universal_anger = true;
@@ -32816,7 +33109,7 @@ mod tests {
         assert_eq!(mobs[1].ai.anger_ticks, 0);
         assert_eq!(mobs[1].ai.target, None);
         // Sans la règle `universalAnger`, le but ne s'active pas.
-        let mut c = spawn_mob(MobKind::ZombifiedPiglin, 8.5, 300.0, 8.5);
+        let mut c = spawn(MobKind::ZombifiedPiglin, 8.5, 300.0, 8.5);
         c.world_daytime = false;
         c.ai.goal_selector.remove_all_goals(|_| true);
         c.age_ticks = 5;
@@ -33683,14 +33976,14 @@ mod tests {
     #[test]
     fn flying_move_control_vitesse_hover_et_chute() {
         let world = flat_world();
-        let mut parrot = spawn_mob(MobKind::Parrot, 8.5, 305.0, 8.5);
+        let mut parrot = spawn(MobKind::Parrot, 8.5, 305.0, 8.5);
         assert_eq!(parrot.flying_control.max_turn, 10);
         assert!(!parrot.flying_control.hovers_in_place);
         assert!(parrot.has_flying_move_control());
-        let mut bee = spawn_mob(MobKind::Bee, 8.5, 305.0, 8.5);
+        let mut bee = spawn(MobKind::Bee, 8.5, 305.0, 8.5);
         assert_eq!(bee.flying_control.max_turn, 20);
         assert!(bee.flying_control.hovers_in_place);
-        let wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        let wither = spawn(MobKind::Wither, 8.5, 305.0, 8.5);
         assert_eq!(wither.flying_control.max_turn, 10);
         assert!(!wither.flying_control.hovers_in_place);
 
@@ -33711,7 +34004,7 @@ mod tests {
         assert!(bee.no_gravity);
 
         // Au sol : `speedModifier × MOVEMENT_SPEED`.
-        let mut ground_bee = spawn_mob(MobKind::Bee, 8.5, 300.0, 8.5);
+        let mut ground_bee = spawn(MobKind::Bee, 8.5, 300.0, 8.5);
         ground_bee.on_ground = true;
         ground_bee.set_flight_wanted(Vector3::new(20.5, 300.0, 8.5), 1.25);
         ground_bee.tick_flying_move_control();
@@ -33739,7 +34032,7 @@ mod tests {
 
         // Perroquet à l'arrêt (hoversInPlace = false) : gravité + amortissement
         // de chute `calculateFlapping` (`vy × 0.6`).
-        let mut parrot_fall = spawn_mob(MobKind::Parrot, 8.5, 305.0, 8.5);
+        let mut parrot_fall = spawn(MobKind::Parrot, 8.5, 305.0, 8.5);
         let y0 = parrot_fall.position.y;
         for _ in 0..10 {
             parrot_fall.tick_flying_move_control();
@@ -33754,7 +34047,7 @@ mod tests {
         );
 
         // Wither en vol : 1.0 × 0.6.
-        let mut wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        let mut wither = spawn(MobKind::Wither, 8.5, 305.0, 8.5);
         wither.set_flight_wanted(Vector3::new(20.5, 305.0, 8.5), 1.0);
         wither.tick_flying_move_control();
         assert_eq!(wither.flying_control.speed, 0.6);
@@ -33766,7 +34059,7 @@ mod tests {
     fn flying_mob_travel_sans_gravite_ni_degats_de_chute() {
         let world = flat_world();
         for kind in [MobKind::Ghast, MobKind::Phantom] {
-            let mut mob = spawn_mob(kind, 16.5, 320.0, 16.5);
+            let mut mob = spawn(kind, 16.5, 320.0, 16.5);
             assert!(mob.is_flying_mob());
             let hp = mob.health;
             mob.velocity = Vector3::new(0.0, -1.0, 0.0);
@@ -33783,7 +34076,7 @@ mod tests {
                 mob.velocity.y
             );
             // Vitesse nulle : altitude strictement conservée.
-            let mut stationary = spawn_mob(kind, 16.5, 320.0, 16.5);
+            let mut stationary = spawn(kind, 16.5, 320.0, 16.5);
             for _ in 0..40 {
                 stationary.apply_flying_mob_travel(&world, false);
             }
@@ -33793,7 +34086,7 @@ mod tests {
                 stationary.position.y
             );
             // Longue chute : aucun dégât.
-            let mut falling = spawn_mob(kind, 16.5, 320.0, 16.5);
+            let mut falling = spawn(kind, 16.5, 320.0, 16.5);
             for _ in 0..60 {
                 falling.velocity.y = -0.5;
                 falling.apply_flying_mob_travel(&world, false);
@@ -33813,7 +34106,7 @@ mod tests {
         // Vache lâchée de 10,5 blocs : `checkFallDamage` ne compte pas le
         // déplacement du tick d'atterrissage ; distance accumulée ≈ 10 →
         // ceil((10 − 3) × 1) = 7 → 3 PV (comme Vanilla).
-        let mut cow = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        let mut cow = spawn(MobKind::Cow, 8.5, 310.5, 8.5);
         cow.ai.clear_goals();
         for _ in 0..80 {
             cow.tick(&mut world, None);
@@ -33826,7 +34119,7 @@ mod tests {
         assert_eq!(cow.fall_distance, 0.0, "fallDistance remis à zéro");
 
         // Poulet : immunisé (`fall_damage_immune`) → aucun dégât.
-        let mut chicken = spawn_mob(MobKind::Chicken, 12.5, 310.5, 8.5);
+        let mut chicken = spawn(MobKind::Chicken, 12.5, 310.5, 8.5);
         chicken.ai.clear_goals();
         for _ in 0..80 {
             chicken.tick(&mut world, None);
@@ -33845,7 +34138,7 @@ mod tests {
                 hay_world.set_state_world(x, 299, z, crate::world::block::default_state(hay));
             }
         }
-        let mut cow_hay = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        let mut cow_hay = spawn(MobKind::Cow, 8.5, 310.5, 8.5);
         cow_hay.ai.clear_goals();
         for _ in 0..80 {
             cow_hay.tick(&mut hay_world, None);
@@ -33863,7 +34156,7 @@ mod tests {
                 slime_world.set_state_world(x, 299, z, crate::world::block::default_state(slime));
             }
         }
-        let mut cow_slime = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        let mut cow_slime = spawn(MobKind::Cow, 8.5, 310.5, 8.5);
         cow_slime.ai.clear_goals();
         for _ in 0..80 {
             cow_slime.tick(&mut slime_world, None);
@@ -33882,7 +34175,7 @@ mod tests {
                 bed_world.set_state_world(x, 299, z, crate::world::block::default_state(bed));
             }
         }
-        let mut cow_bed = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        let mut cow_bed = spawn(MobKind::Cow, 8.5, 310.5, 8.5);
         cow_bed.ai.clear_goals();
         for _ in 0..80 {
             cow_bed.tick(&mut bed_world, None);
@@ -33894,7 +34187,7 @@ mod tests {
         assert!(cow_bed.velocity.y > 0.0, "lit : rebond");
 
         // Jump Boost I retire 1 bloc de chute : 4,5 → ceil(4,5 − 3 − 1) = 1.
-        let mut boosted = spawn_mob(MobKind::Cow, 14.5, 304.5, 8.5);
+        let mut boosted = spawn(MobKind::Cow, 14.5, 304.5, 8.5);
         boosted.ai.clear_goals();
         boosted.add_effect(ActiveEffect {
             id: "minecraft:jump_boost".into(),
@@ -33914,7 +34207,7 @@ mod tests {
 
         // Creeper : chute sans dégât mortel → mèche += (int)(distance × 1,5),
         // plafonnée à maxSwell − 5 = 25.
-        let mut creeper = spawn_mob(MobKind::Creeper, 16.5, 310.5, 16.5);
+        let mut creeper = spawn(MobKind::Creeper, 16.5, 310.5, 16.5);
         creeper.ai.clear_goals();
         for _ in 0..80 {
             creeper.tick(&mut world, None);
@@ -33926,13 +34219,13 @@ mod tests {
         assert_eq!(creeper.ai.swell, 14, "creeper : (int)(distance × 1,5)");
 
         // Formules directes par espèce.
-        let fox = spawn_mob(MobKind::Fox, 0.5, 300.0, 0.5);
+        let fox = spawn(MobKind::Fox, 0.5, 300.0, 0.5);
         assert_eq!(fox.calculate_fall_damage(10.0, 1.0), 5, "renard : seuil 5");
-        let frog = spawn_mob(MobKind::Frog, 0.5, 300.0, 0.5);
+        let frog = spawn(MobKind::Frog, 0.5, 300.0, 0.5);
         assert_eq!(frog.calculate_fall_damage(10.0, 1.0), 2, "grenouille -5");
-        let goat = spawn_mob(MobKind::Goat, 0.5, 300.0, 0.5);
+        let goat = spawn(MobKind::Goat, 0.5, 300.0, 0.5);
         assert_eq!(goat.calculate_fall_damage(10.0, 1.0), -3, "chèvre -10 (ignoré si <= 0)");
-        let horse = spawn_mob(MobKind::Horse, 0.5, 300.0, 0.5);
+        let horse = spawn(MobKind::Horse, 0.5, 300.0, 0.5);
         assert_eq!(horse.calculate_fall_damage(10.0, 1.0), 2, "cheval ×0,5");
     }
 
@@ -33944,7 +34237,7 @@ mod tests {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
         let mut world = flat_world();
 
-        let mut slow = spawn_mob(MobKind::Cow, 8.5, 310.5, 8.5);
+        let mut slow = spawn(MobKind::Cow, 8.5, 310.5, 8.5);
         slow.ai.clear_goals();
         slow.add_effect(ActiveEffect {
             id: "minecraft:slow_falling".into(),
@@ -33964,7 +34257,7 @@ mod tests {
             slow.position.y
         );
 
-        let mut lev = spawn_mob(MobKind::Cow, 12.5, 305.5, 8.5);
+        let mut lev = spawn(MobKind::Cow, 12.5, 305.5, 8.5);
         lev.ai.clear_goals();
         lev.add_effect(ActiveEffect {
             id: "minecraft:levitation".into(),
@@ -33992,7 +34285,7 @@ mod tests {
                 water_world.set_block_world(x, 301, z, BLOCK_WATER);
             }
         }
-        let mut bat = spawn_mob(MobKind::Bat, 4.5, 300.5, 4.5);
+        let mut bat = spawn(MobKind::Bat, 4.5, 300.5, 4.5);
         bat.set_resting(false);
         bat.velocity = Vector3::new(1.0, 0.0, 0.0);
         bat.apply_bat_physics(&water_world, true);
@@ -34001,7 +34294,7 @@ mod tests {
             "sans grâce : {}",
             bat.velocity.x
         );
-        let mut grace = spawn_mob(MobKind::Bat, 6.5, 300.5, 4.5);
+        let mut grace = spawn(MobKind::Bat, 6.5, 300.5, 4.5);
         grace.set_resting(false);
         grace.add_effect(ActiveEffect {
             id: "minecraft:dolphins_grace".into(),
@@ -34027,7 +34320,7 @@ mod tests {
     /// `speed = 0.1`.
     #[test]
     fn phantom_move_control_acceleration_et_amortissement() {
-        let mut phantom = spawn_mob(MobKind::Phantom, 8.5, 305.0, 8.5);
+        let mut phantom = spawn(MobKind::Phantom, 8.5, 305.0, 8.5);
         let mut st = phantom.phantom.take().unwrap();
         phantom.yaw = 90.0; // perpendiculaire à la cible (+X) → désaligné
         st.speed = 0.1;
@@ -34083,7 +34376,7 @@ mod tests {
     fn bat_repos_prise_de_vol_et_retour() {
         let mut world = flat_world();
         world.set_block_world(16, 303, 16, BLOCK_STONE);
-        let mut bat = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        let mut bat = spawn(MobKind::Bat, 16.5, 302.0, 16.5);
         assert!(bat.is_resting(), "repos initial côté serveur");
         bat.tick(&mut world, None);
         assert!(bat.is_resting(), "reste accrochée sous le plafond sans joueur");
@@ -34109,13 +34402,13 @@ mod tests {
 
         // Plafond retiré : réveil.
         world.set_block_world(16, 303, 16, BLOCK_AIR);
-        let mut bat2 = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        let mut bat2 = spawn(MobKind::Bat, 16.5, 302.0, 16.5);
         bat2.tick(&mut world, None);
         assert!(!bat2.is_resting(), "sans plafond conducteur : réveil");
 
         // Un coup la réveille (`Bat.hurt`).
         world.set_block_world(16, 303, 16, BLOCK_STONE);
-        let mut bat3 = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        let mut bat3 = spawn(MobKind::Bat, 16.5, 302.0, 16.5);
         bat3.hurt(1.0);
         assert!(!bat3.is_resting());
 
@@ -34124,7 +34417,7 @@ mod tests {
         bat3.set_resting(true);
         bat3.write_goal_nbt(&mut nbt);
         assert_eq!(nbt.get("BatFlags").and_then(|t| t.as_i8()), Some(1));
-        let mut loaded = spawn_mob(MobKind::Bat, 16.5, 302.0, 16.5);
+        let mut loaded = spawn(MobKind::Bat, 16.5, 302.0, 16.5);
         loaded.apply_goal_nbt(&nbt);
         assert!(loaded.is_resting());
     }
@@ -34136,7 +34429,7 @@ mod tests {
     #[test]
     fn vex_sans_gravite_acceleration_et_hover() {
         let world = flat_world();
-        let mut vex = spawn_mob(MobKind::Vex, 8.5, 305.0, 8.5);
+        let mut vex = spawn(MobKind::Vex, 8.5, 305.0, 8.5);
         {
             let st = vex.vex.as_mut().unwrap();
             st.limited_life = false;
@@ -34161,7 +34454,7 @@ mod tests {
         );
 
         // Errance : `wanted_speed_modifier = 0.25` → Δv = 0.25 × 0.05.
-        let mut vex = spawn_mob(MobKind::Vex, 8.5, 305.0, 8.5);
+        let mut vex = spawn(MobKind::Vex, 8.5, 305.0, 8.5);
         {
             let st = vex.vex.as_mut().unwrap();
             st.limited_life = false;
@@ -34193,7 +34486,7 @@ mod tests {
         );
 
         // À l'arrêt, vitesse nulle : l'altitude reste constante (pas de gravité).
-        let mut hover = spawn_mob(MobKind::Vex, 8.5, 305.0, 8.5);
+        let mut hover = spawn(MobKind::Vex, 8.5, 305.0, 8.5);
         hover.vex.as_mut().unwrap().limited_life = false;
         let y0 = hover.position.y;
         for _ in 0..30 {
@@ -34215,7 +34508,7 @@ mod tests {
     fn perroquet_et_wither_vol_et_chute() {
         let mut world = flat_world();
         // Perroquet avec cible de vol manuelle via `FlyingPathNavigation`.
-        let mut parrot = spawn_mob(MobKind::Parrot, 8.5, 305.0, 8.5);
+        let mut parrot = spawn(MobKind::Parrot, 8.5, 305.0, 8.5);
         parrot.ai.clear_goals();
         parrot
             .fly_nav
@@ -34246,7 +34539,7 @@ mod tests {
         );
 
         // Wither sans cible : gravité (hoversInPlace = false).
-        let mut wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        let mut wither = spawn(MobKind::Wither, 8.5, 305.0, 8.5);
         wither.ai.clear_goals();
         let y0 = wither.position.y;
         for _ in 0..20 {
@@ -34261,7 +34554,7 @@ mod tests {
 
         // Wither avec cible (joueur au-dessus) : `WitherBoss.aiStep` accélère
         // vers le haut et maintient la poursuite ; pas de gravité en vol.
-        let mut wither = spawn_mob(MobKind::Wither, 8.5, 305.0, 8.5);
+        let mut wither = spawn(MobKind::Wither, 8.5, 305.0, 8.5);
         wither.ai.clear_goals();
         let player = player_at(8.5, 315.0, 8.5);
         let mut max_y = wither.position.y;
@@ -34277,7 +34570,7 @@ mod tests {
     /// `0.3` au-delà de 3 blocs, lacet sur la vitesse si `h² > 0.05`.
     #[test]
     fn wither_ai_step_poursuite_verticale_et_horizontale() {
-        let mut wither = spawn_mob(MobKind::Wither, 8.5, 300.0, 8.5);
+        let mut wither = spawn(MobKind::Wither, 8.5, 300.0, 8.5);
         let player = player_at(18.5, 310.0, 8.5);
         wither.velocity = Vector3::new(0.0, 0.2, 0.0);
         wither.tick_wither_ai_step(Some(&player));
@@ -35314,10 +35607,10 @@ mod brain_v3_tests {
         assert!(puffer.puffer_scary_nearby(&view_with(&axo)));
 
         // Start/stop du but.
-        let world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = world_with_floor(BLOCK_STONE_ID);
         let np = crate::entity::ai::EntityView::single_mob(&puffer, None, Some(&world), 2);
         let mut p = puffer.clone();
-        p.goal_start(&world, Goal::Pufferfish, None, false, &np);
+        p.goal_start(&mut world, Goal::Pufferfish, None, false, &np);
         assert_eq!(p.puffer.as_ref().unwrap().inflate_counter, 1);
         assert_eq!(p.puffer.as_ref().unwrap().deflate_timer, 0);
         p.goal_stop(Goal::Pufferfish);
@@ -35501,7 +35794,7 @@ mod brain_v3_tests {
         baby.baby = true;
         baby.baby_age = -12000;
         let np = EntityView::single_mob(&baby, None, Some(&world), 2);
-        baby.goal_start(&world, Goal::PandaSneeze, None, false, &np);
+        baby.goal_start(&mut world, Goal::PandaSneeze, None, false, &np);
         assert!(baby.panda.as_ref().unwrap().is_sneezing());
         let mut pre = false;
         let mut sneezed = false;
@@ -35527,7 +35820,7 @@ mod brain_v3_tests {
         playful.variants.panda_hidden_gene = Some(PandaGene::Playful);
         playful.tick(&mut world, None);
         let np = EntityView::single_mob(&playful, None, Some(&world), 2);
-        playful.goal_start(&world, Goal::PandaRoll, None, false, &np);
+        playful.goal_start(&mut world, Goal::PandaRoll, None, false, &np);
         assert!(playful.panda.as_ref().unwrap().is_rolling());
         playful.tick_panda(&world, None, &np);
         assert!((playful.velocity.y - 0.27).abs() < 1e-5);
@@ -35591,7 +35884,7 @@ mod brain_v3_tests {
             Some([10, 302, 10])
         );
         // `CatLieOnBedGoal.start` puis cible atteinte → allongé.
-        cat.goal_start(&world, Goal::CatLieOnBed, None, false, &np);
+        cat.goal_start(&mut world, Goal::CatLieOnBed, None, false, &np);
         cat.position = Vector3::new(10.5, 303.0, 10.5);
         cat.goal_tick(&mut world, Goal::CatLieOnBed, None, false, false, 2, &np);
         assert!(cat.cat.as_ref().unwrap().is_lying, "allongé sur le lit");
@@ -35624,7 +35917,7 @@ mod brain_v3_tests {
             cat2.cat.as_ref().unwrap().sit_on_block.block_pos,
             Some([12, 299, 12])
         );
-        cat2.goal_start(&world2, Goal::CatSitOnBlock, None, false, &np2);
+        cat2.goal_start(&mut world2, Goal::CatSitOnBlock, None, false, &np2);
         cat2.position = Vector3::new(12.5, 300.0, 12.5);
         cat2.goal_tick(&mut world2, Goal::CatSitOnBlock, None, false, false, 2, &np2);
         assert!(cat2.in_sitting_pose, "assis sur le coffre");
@@ -35668,7 +35961,7 @@ mod brain_v3_tests {
             2
         ));
         assert!(cat.cat.as_ref().unwrap().relax_goal_pos.is_some());
-        cat.goal_start(&world, Goal::CatRelaxOnOwner, Some(&p), false, &np);
+        cat.goal_start(&mut world, Goal::CatRelaxOnOwner, Some(&p), false, &np);
         // Endormi près du propriétaire : 8 ticks → relaxation puis allongé.
         cat.cat.as_mut().unwrap().relax_goal_pos = Some([8, 300, 8]);
         for _ in 0..8 {
@@ -36360,7 +36653,7 @@ mod brain_v3_tests {
     fn squelette_restrict_sun_et_strider_go_to_lava() {
         data();
         let view = EntityView::default();
-        let world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = world_with_floor(BLOCK_STONE_ID);
         let mut rng = 0x1234_5678u32;
         let mut sk = Mob::new(MobKind::Skeleton, Vector3::new(8.5, 300.0, 8.5), &mut rng);
         assert!(!sk.ai.nav.avoid_sun);
@@ -36373,7 +36666,7 @@ mod brain_v3_tests {
             &view,
             DEFAULT_DIFFICULTY,
         ));
-        sk.goal_start(&world, Goal::RestrictSun, None, false, &view);
+        sk.goal_start(&mut world, Goal::RestrictSun, None, false, &view);
         assert!(sk.ai.nav.avoid_sun, "RestrictSunGoal active avoidSun");
         sk.goal_stop(Goal::RestrictSun);
         assert!(!sk.ai.nav.avoid_sun, "stop remet avoidSun à faux");
@@ -36421,7 +36714,7 @@ mod brain_v3_tests {
             &view,
             DEFAULT_DIFFICULTY,
         ));
-        strider.goal_start(&world, Goal::StriderGoToLava, None, false, &view);
+        strider.goal_start(&mut world, Goal::StriderGoToLava, None, false, &view);
         for _ in 0..3 {
             strider.goal_tick(
                 &mut world,
@@ -36439,6 +36732,202 @@ mod brain_v3_tests {
             strider.ai.desired
         );
         assert!(strider.ai.nav.path.is_some(), "chemin vers la lave calculé");
+    }
+
+    /// **Argenté** : `SilverfishWakeUpFriendsGoal` (compteur armé par une
+    /// blessure avec entité, scan ±10×±5×±10 qui casse/convertit les blocs
+    /// infestés) et `SilverfishMergeWithStoneGoal` (fusion dans un hôte
+    /// compatible adjacent sous `mobGriefing`).
+    #[test]
+    fn silverfish_reveille_les_amis_et_fusionne_dans_la_pierre() {
+        data();
+        let view = EntityView::default();
+        let infested_id = crate::minecraft_data::id_by_name("infested_stone").unwrap();
+        let stone_id = crate::minecraft_data::id_by_name("stone").unwrap();
+
+        // Blessure par le joueur : lookForFriends = adjustedTickDelay(20) = 10.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut sf = spawn(MobKind::Silverfish, 8.5, 300.0, 8.5);
+        assert_eq!(sf.ai.silverfish_look_for_friends, 0);
+        assert!(sf.hurt_kind(1.0, DamageKind::Player));
+        assert_eq!(sf.ai.silverfish_look_for_friends, 10);
+        // Sans entité (générique) : pas d'armement.
+        let mut sf2 = spawn(MobKind::Silverfish, 8.5, 300.0, 8.5);
+        assert!(sf2.hurt_kind(1.0, DamageKind::Generic));
+        assert_eq!(sf2.ai.silverfish_look_for_friends, 0);
+
+        // mobGriefing=false : le bloc infesté redevient son hôte.
+        world.set_block_world(9, 300, 8, infested_id);
+        sf.mob_griefing = false;
+        for _ in 0..10 {
+            sf.goal_tick(
+                &mut world,
+                Goal::SilverfishWakeFriends,
+                None,
+                false,
+                false,
+                DEFAULT_DIFFICULTY,
+                &view,
+            );
+        }
+        assert_eq!(world.get_block_world(9, 300, 8), stone_id);
+        assert_eq!(sf.ai.silverfish_look_for_friends, 0);
+
+        // mobGriefing=true : destroyBlock retire le bloc infesté (aucun butin
+        // sans Silk Touch dans la table de butin des blocs infestés).
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        world.set_block_world(7, 300, 8, infested_id);
+        let mut sf = spawn(MobKind::Silverfish, 8.5, 300.0, 8.5);
+        assert!(sf.hurt_kind(1.0, DamageKind::Player));
+        for _ in 0..10 {
+            sf.goal_tick(
+                &mut world,
+                Goal::SilverfishWakeFriends,
+                None,
+                false,
+                false,
+                DEFAULT_DIFFICULTY,
+                &view,
+            );
+        }
+        assert_eq!(world.get_block_world(7, 300, 8), BLOCK_AIR);
+        assert_eq!(sf.ai.silverfish_look_for_friends, 0);
+
+        // Fusion : six directions compatibles ; le tirage 1/5 finit par
+        // retenir doMerge, `start` remplace l'hôte par son état infesté et
+        // discard() le mob.
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        for (x, y, z) in [
+            (7, 300, 8),
+            (9, 300, 8),
+            (8, 300, 7),
+            (8, 300, 9),
+            (8, 301, 8),
+            (8, 303, 8),
+        ] {
+            world.set_block_world(x, y, z, BLOCK_STONE_ID);
+        }
+        world.set_block_world(8, 302, 8, BLOCK_STONE_ID);
+        // Remplit aussi les diagonales pour que la cible `down` (8,299,8) soit
+        // de la pierre : déjà le sol de `world_with_floor`.
+        world.set_block_world(8, 300, 8, BLOCK_AIR);
+        let mut sf = spawn(MobKind::Silverfish, 8.5, 300.0, 8.5);
+        sf.on_ground = true;
+        let mut merged = false;
+        for _ in 0..2000 {
+            if sf.goal_can_use(
+                &world,
+                Goal::SilverfishMerge,
+                false,
+                None,
+                false,
+                &view,
+                DEFAULT_DIFFICULTY,
+            ) {
+                merged = true;
+                break;
+            }
+            sf.ai.nav.stop();
+        }
+        assert!(merged, "SilverfishMergeWithStoneGoal finit par trouver un hôte");
+        assert!(sf.ai.silverfish_merge);
+        assert!(!sf.goal_can_continue(
+            &world,
+            Goal::SilverfishMerge,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        let dir = sf.ai.silverfish_merge_dir.expect("direction tirée");
+        let (tx, ty, tz) = (8 + dir.0, 300 + dir.1, 8 + dir.2);
+        assert_eq!(world.get_block_world(tx, ty, tz), BLOCK_STONE_ID);
+        sf.goal_start(&mut world, Goal::SilverfishMerge, None, false, &view);
+        assert_eq!(
+            world.get_block_world(tx, ty, tz),
+            infested_id,
+            "l'hôte visé est remplacé par infested_stone"
+        );
+        assert!(sf.is_discarded(), "SilverfishMergeWithStoneGoal.start → discard()");
+    }
+
+    /// **Équidés** : `RandomStandGoal` (cabrage aléatoire au repos) —
+    /// compteur initial −400, tirage `nextInt(1000) < nextStand` puis
+    /// `nextInt(10)==0` si mobile, `start` cabre et joue le son d'ambiance,
+    /// `canContinueToUse` toujours faux, immobilité (assis/repas) bloquante.
+    #[test]
+    fn cheval_cabrage_aleatoire_et_son_ambiance() {
+        data();
+        let view = EntityView::default();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut horse = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
+        assert_eq!(horse.ai.horse_next_stand, -400);
+        assert!(ai::goals_for(MobKind::Horse)
+            .iter()
+            .any(|g| g.goal == Goal::RandomStand && g.priority == 9));
+        // nextStand = 999 → +1 = 1000 : `nextInt(1000) < 1000` toujours vrai.
+        let mut triggered = false;
+        for _ in 0..2000 {
+            horse.ai.horse_next_stand = 999;
+            if horse.goal_can_use(
+                &world,
+                Goal::RandomStand,
+                false,
+                None,
+                false,
+                &view,
+                DEFAULT_DIFFICULTY,
+            ) {
+                triggered = true;
+                break;
+            }
+            assert_eq!(horse.ai.horse_next_stand, -400, "tirage raté → reset -400");
+        }
+        assert!(triggered, "nextInt(10)==0 finit par passer");
+        horse.pending_sounds.clear();
+        horse.goal_start(&mut world, Goal::RandomStand, None, false, &view);
+        assert!(horse.horse_anim.as_ref().unwrap().standing, "standIfPossible");
+        assert_eq!(horse.horse_anim.as_ref().unwrap().stand_counter, 1);
+        assert_eq!(horse.pending_sounds, vec!["entity.horse.ambient"]);
+        assert!(!horse.goal_can_continue(
+            &world,
+            Goal::RandomStand,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        // Immobile (déjà debout) : le tirage 1/1000 passe, mais nextInt(10)
+        // n'est pas atteint et le but refuse.
+        let mut horse2 = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
+        horse2.horse_anim.as_mut().unwrap().standing = true;
+        horse2.ai.horse_next_stand = 999;
+        assert!(!horse2.goal_can_use(
+            &world,
+            Goal::RandomStand,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        assert_eq!(horse2.ai.horse_next_stand, -400);
+        // Sons par espèce (`getAmbientStandSound`).
+        let mut donkey = spawn(MobKind::Donkey, 8.5, 300.0, 8.5);
+        assert_eq!(donkey.horse_ambient_stand_sound(&world), "entity.donkey.ambient");
+        let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
+        assert_eq!(camel.horse_ambient_stand_sound(&world), "entity.camel.ambient");
+        let mut llama = spawn(MobKind::Llama, 8.5, 300.0, 8.5);
+        assert_eq!(llama.horse_ambient_stand_sound(&world), "entity.llama.ambient");
+        let skel = spawn(MobKind::SkeletonHorse, 8.5, 300.0, 8.5);
+        assert_eq!(skel.horse_ambient_stand_sound(&world), "entity.skeleton_horse.ambient");
+        // Le lama ne peut pas se cabrer (`canPerformRearing=false`) et sa table
+        // (Llama.registerGoals) n'a pas de RandomStand.
+        assert!(!ai::goals_for(MobKind::Llama)
+            .iter()
+            .any(|g| g.goal == Goal::RandomStand));
     }
 }
 

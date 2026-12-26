@@ -53,6 +53,7 @@ pub mod environment;
 pub mod fire;
 pub mod frogspawn;
 pub mod growth;
+pub mod infested;
 pub mod leaves;
 pub mod lectern;
 pub mod portal;
