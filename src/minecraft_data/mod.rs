@@ -52,7 +52,8 @@ mod types;
 
 pub use access::{
     all_recipe_results, block_by_id, block_count, block_info, block_name, collision_boxes,
-    diggable, display_name, drops, hardness, id_by_name, is_fluid, item_count, item_id_by_name,
+    collision_boxes_for_state, diggable, display_name, drops, hardness, id_by_name, is_fluid,
+    item_count, item_id_by_name,
     item_id_u16, item_name_by_id, lang, lang_exists, material, recipe_count, recipes_for,
     recipes_for_block, stack_size,
 };

@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Moteur : météo ancrée sur le monde chargé, réactive aux éditions et formes d'état
+- **Hauteur `MOTION_BLOCKING` réelle** (`render/weather.rs`) : les colonnes de
+  pluie/neige utilisent d'abord `motion_blocking_height` du `World` chargé
+  (blocs posés/détruits compris, collision et fluides évalués par **état** via
+  `collision_boxes_for_state` ré-exporté), avec repli documenté sur la hauteur
+  worldgen pour les chunks non chargés puis `camY ± 10`. La géométrie est
+  reconstruite quand `World::edit_revision_value` change (nouvelle API) en plus
+  du déplacement caméra : une édition sous la pluie déplace la colonne à la
+  frame suivante. Le monde est verrouillé une seule fois par reconstruction
+  (hauteur + lumière + compteur) au lieu d'un verrou par colonne.
+- **Éclaboussures fidèles** (`splash_surface`) : la surface de pluie utilise la
+  forme de l'**état** (`VoxelShape.max(Axis.Y, d0, d1)`) au lieu de la forme du
+  bloc : dalles/escaliers ont leur hauteur réelle (écart supprimé).
+- **Tests** : `hauteur_pluie_suit_le_monde_charge_et_ses_editions`,
+  `eclaboussure_hauteur_de_dalle_par_etat` ; suite `render::weather` verte
+  (20 passés).
+
 ### Entités : Illusioner (sorts miroir/cécité, arc) et Vindicator « Johnny »
 - **Illusioner** (`entity/mob.rs`, `entity/ai/{mod,tables,behaviors,targeting}.rs`) :
   arc en main au spawn (`finalizeSpawn`) ; `RangedBowAttackGoal(0.5, 20, 15)`

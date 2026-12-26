@@ -2203,6 +2203,14 @@ impl World {
     }
 
     /// Obtient un chunk existant
+    /// Compteur global des éditions de blocs du monde (`edit_revision`) :
+    /// incrémenté à chaque [`World::set_state_world_no_update`] effective.
+    /// Permet aux consommateurs (météo, LOD, caches) de détecter une édition
+    /// sans parcourir les chunks.
+    pub fn edit_revision_value(&self) -> u64 {
+        self.edit_revision.load(Ordering::SeqCst)
+    }
+
     pub fn get_chunk(&self, chunk_x: i32, chunk_z: i32) -> Option<Arc<Mutex<Chunk>>> {
         self.chunks.get(&(chunk_x, chunk_z)).cloned()
     }

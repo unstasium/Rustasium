@@ -7,10 +7,13 @@
 // `coldEnoughToSnow` < 0.15).
 //
 // Écarts documentés par rapport à Vanilla :
-// - la colonne est ancrée sur la hauteur de surface **du worldgen**
-//   (`worldgen_surface_height_dim`, équivalent `MOTION_BLOCKING`) et non sur la
-//   heightmap du `World` chargé : les blocs posés/détruits ne déplacent pas la
-//   colonne tant que le chunk n'est pas régénéré. Repli `camY ± 10` sans graine ;
+// - la colonne est ancrée sur `World::motion_blocking_height` (heightmap
+//   `MOTION_BLOCKING` du chunk chargé, blocs posés/détruits compris) ; pour les
+//   colonnes dont le chunk n'est pas chargé, repli sur la hauteur de surface du
+//   worldgen (`base_height_of(MotionBlocking)`) puis `camY ± 10` sans graine.
+//   La géométrie est reconstruite dès que le compteur global d'éditions du
+//   monde change (`World::edit_revision_value`, en plus du déplacement de 2
+//   blocs) : une édition sous la pluie déplace la colonne à la frame suivante ;
 // - l'éclairage (`LevelRenderer.getLightColor`) est échantillonné par colonne
 //   dans le `World` à `l2 = max(sol, camY)` (voir [`weather_light`]) puis **cuit
 //   dans la couleur du sommet** : le pass météo ne dispose pas de la texture
@@ -799,7 +802,7 @@ pub(crate) fn tick_rain_sound_core(
 /// Équivalent de `world::block::environment::ice_and_snow_tick` : seuls les
 /// blocs avec boîte de collision ou les fluides bloquent (`MOTION_BLOCKING`).
 pub fn motion_blocking_height(world: &World, x: i32, z: i32) -> Option<i32> {
-    use crate::world::chunk::{BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+    use crate::world::chunk::{CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
     let cx = x.div_euclid(CHUNK_SIZE_X as i32);
     let cz = z.div_euclid(CHUNK_SIZE_Z as i32);
     let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
@@ -807,14 +810,13 @@ pub fn motion_blocking_height(world: &World, x: i32, z: i32) -> Option<i32> {
     let chunk_arc = world.get_chunk(cx, cz)?;
     let chunk = chunk_arc.lock().ok()?;
     for y in (0..CHUNK_SIZE_Y).rev() {
-        let block = chunk.get_block(lx, y, lz);
-        if block == BLOCK_AIR {
+        let state = chunk.get_state(lx, y, lz);
+        if state == 0 {
             continue;
         }
-        let solid = crate::minecraft_data::collision_boxes(block)
-            .map(|boxes| !boxes.is_empty())
-            .unwrap_or(false);
-        if solid || crate::minecraft_data::is_fluid(block) {
+        let solid = !crate::minecraft_data::collision_boxes_for_state(state).is_empty();
+        let fluid = crate::world::fluid::fluid_of_state(state).is_some();
+        if solid || fluid {
             return Some(y as i32 + 1);
         }
     }
@@ -824,20 +826,17 @@ pub fn motion_blocking_height(world: &World, x: i32, z: i32) -> Option<i32> {
 /// `VoxelShape.max(Axis.Y, d0, d1)` + hauteur de fluide du bloc sous la goutte,
 /// et détection des blocs qui produisent de la fumée (`tickRain`).
 ///
-/// Écart : `collision_boxes` donne la forme **du bloc** (pas de
-/// `collision_boxes_for_state`, non ré-exporté) ; dalles/escaliers utilisent
-/// donc la forme pleine. La hauteur de fluide, elle, est exacte
-/// (`FluidState.getHeight`).
+/// La forme est celle de **l'état** (`collision_boxes_for_state`) : dalles,
+/// escaliers et tapis utilisent leur hauteur réelle ; la hauteur de fluide
+/// est exacte (`FluidState.getHeight`).
 fn splash_surface(world: &World, x: i32, y: i32, z: i32, d0: f32, d1: f32) -> SplashSurface {
     let state = world.get_state_world(x, y, z);
     let block = crate::world::block::block_of_state(state);
     let mut height = 0.0f32;
-    if let Some(boxes) = crate::minecraft_data::collision_boxes(block) {
-        for b in boxes {
-            // Boîte relative `[minx,miny,minz,maxx,maxy,maxz]`.
-            if d0 >= b[0] && d0 <= b[3] && d1 >= b[2] && d1 <= b[5] {
-                height = height.max(b[4]);
-            }
+    for b in crate::minecraft_data::collision_boxes_for_state(state) {
+        // Boîte relative `[minx,miny,minz,maxx,maxy,maxz]`.
+        if d0 >= b[0] && d0 <= b[3] && d1 >= b[2] && d1 <= b[5] {
+            height = height.max(b[4]);
         }
     }
     let mut smoke = false;
@@ -968,6 +967,9 @@ pub struct WeatherRenderer {
     built_rain_level: f32,
     /// Rayon utilisé pour la dernière reconstruction (`useFancyGraphics`).
     built_radius: i32,
+    /// Dernier compteur d'éditions du monde utilisé pour reconstruire les
+    /// colonnes (`World::edit_revision_value`).
+    built_edit_revision: u64,
     precip_cache: HashMap<(i32, i32), Precipitation>,
     /// Sommets de colonne (`MOTION_BLOCKING`, y local) par (x, z), dérivés du
     /// worldgen de la graine (même cache que les précipitations).
@@ -1211,6 +1213,7 @@ impl WeatherRenderer {
             built_weather: WEATHER_CLEAR,
             built_rain_level: 0.0,
             built_radius: RAIN_RADIUS,
+            built_edit_revision: 0,
             precip_cache: HashMap::new(),
             height_cache: HashMap::new(),
             texture_rain,
@@ -1235,6 +1238,7 @@ impl WeatherRenderer {
             self.precip_cache.clear();
             self.height_cache.clear();
             self.built_at = None;
+            self.built_edit_revision = 0;
         }
     }
 
@@ -1267,10 +1271,20 @@ impl WeatherRenderer {
 
         let pos = (camera[0] as i32, camera[1] as i32, camera[2] as i32);
         let radius = rain_radius(crate::world::mesher::fancy_graphics());
+        // Verrou unique du monde pour la hauteur/lumière et le compteur
+        // d'éditions de cette reconstruction (lecture seule : aucun verrou
+        // de chunk imbriqué hors `World::get_chunk`).
+        let bound = bound_world();
+        let world_guard = bound.as_ref().and_then(|w| w.lock().ok());
+        let edit_revision = world_guard
+            .as_ref()
+            .map(|w| w.edit_revision_value())
+            .unwrap_or(0);
         let stale = match self.built_at {
             Some(prev) => {
                 self.built_weather != self.weather
                     || self.built_radius != radius
+                    || self.built_edit_revision != edit_revision
                     || (rain_level - self.built_rain_level).abs() > 0.01
                     || (pos.0 - prev.0).abs() >= 2
                     || (pos.2 - prev.2).abs() >= 2
@@ -1310,10 +1324,17 @@ impl WeatherRenderer {
                 cache.insert((x, z), p);
                 p
             };
-            // Sommet de colonne `MOTION_BLOCKING` : premier y d'air au-dessus du
-            // terrain généré (`base_height_of`, convention moteur 0-based comme
-            // les chunks). `None` → repli caméra.
+            // Sommet de colonne `MOTION_BLOCKING` : d'abord la heightmap du
+            // chunk chargé (blocs posés/détruits immédiatement visibles, comme
+            // `level.getHeight(MOTION_BLOCKING, x, z)`), sinon le terrain généré
+            // (`base_height_of`, convention moteur 0-based comme les chunks).
+            // `None` → repli caméra.
             let mut height_lookup = |x: i32, z: i32| -> Option<i32> {
+                if let Some(world) = world_guard.as_ref() {
+                    if let Some(h) = motion_blocking_height(world, x, z) {
+                        return Some(h);
+                    }
+                }
                 if let Some(&h) = heights.get(&(x, z)) {
                     return Some(h);
                 }
@@ -1338,11 +1359,9 @@ impl WeatherRenderer {
                 }
                 h
             };
-            let bound = bound_world();
             let mut light_lookup = |x: i32, y: i32, z: i32| -> u8 {
-                bound
+                world_guard
                     .as_ref()
-                    .and_then(|w| w.lock().ok())
                     .map(|w| w.get_light_world(x, y, z))
                     .unwrap_or(crate::world::chunk::light::FULL_SKY)
             };
@@ -1360,6 +1379,7 @@ impl WeatherRenderer {
             self.built_weather = self.weather;
             self.built_rain_level = rain_level;
             self.built_radius = radius;
+            self.built_edit_revision = edit_revision;
 
             if verts.len() > self.vertex_capacity {
                 self.vertex_capacity = verts.len().next_power_of_two();
@@ -1590,6 +1610,81 @@ mod tests {
         assert!((top - 80.0).abs() < 0.01);
         let bottom = verts.iter().map(|v| v.position[1]).fold(f32::MAX, f32::min);
         assert!((bottom - 60.0).abs() < 0.01);
+    }
+
+    /// La heightmap `MOTION_BLOCKING` lit le chunk chargé : poser un bloc
+    /// au-dessus du sol déplace la hauteur de la colonne de pluie et
+    /// incrémente `World::edit_revision_value` (invalidant la géométrie).
+    #[test]
+    fn hauteur_pluie_suit_le_monde_charge_et_ses_editions() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::chunk::{Chunk, BLOCK_AIR, BLOCK_STONE};
+        use std::sync::{Arc, Mutex};
+        let mut world = World::with_seed(42);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        assert_eq!(motion_blocking_height(&world, 3, 4), Some(0), "chunk vide");
+        let r0 = world.edit_revision_value();
+        world.set_state_world(
+            3,
+            70,
+            4,
+            crate::world::block::default_state(BLOCK_STONE),
+        );
+        assert_eq!(world.edit_revision_value(), r0 + 1);
+        assert_eq!(
+            motion_blocking_height(&world, 3, 4),
+            Some(71),
+            "premier air au-dessus du bloc posé"
+        );
+        // Un second bloc plus haut : la colonne monte encore.
+        world.set_state_world(
+            3,
+            74,
+            4,
+            crate::world::block::default_state(BLOCK_STONE),
+        );
+        assert_eq!(motion_blocking_height(&world, 3, 4), Some(75));
+        // Destruction : retour au premier air (0).
+        world.set_state_world(3, 74, 4, BLOCK_AIR);
+        world.set_state_world(3, 70, 4, BLOCK_AIR);
+        assert_eq!(motion_blocking_height(&world, 3, 4), Some(0));
+        assert_eq!(world.edit_revision_value(), r0 + 4);
+        // Chunk non chargé : `None` → repli worldgen/caméra.
+        assert_eq!(motion_blocking_height(&world, 400, 400), None);
+    }
+
+    /// L'éclaboussure de pluie lit la forme de l'état : une dalle basse a une
+    /// hauteur de 0,5 (et non 1,0 comme le bloc plein), comme
+    /// `VoxelShape.max(Axis.Y, d0, d1)` de `LevelRenderer.tickRain`.
+    #[test]
+    fn eclaboussure_hauteur_de_dalle_par_etat() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::chunk::Chunk;
+        use std::sync::{Arc, Mutex};
+        let mut world = World::with_seed(42);
+        world
+            .chunks
+            .insert((0, 0), Arc::new(Mutex::new(Chunk::new(0, 0))));
+        let bottom = crate::world::block::state_with(
+            crate::world::chunk::BLOCK_OAK_SLAB,
+            &[("type", "bottom")],
+        )
+        .expect("dalle basse");
+        world.set_state_world(3, 70, 4, bottom);
+        let s = splash_surface(&world, 3, 70, 4, 0.5, 0.5);
+        assert!((s.height - 0.5).abs() < 1e-5, "dalle basse : {}", s.height);
+        assert!(!s.smoke);
+        // Dalle supérieure (`type=top`) : la surface est à 1,0.
+        let top = crate::world::block::state_with(
+            crate::world::chunk::BLOCK_OAK_SLAB,
+            &[("type", "top")],
+        )
+        .expect("dalle haute");
+        world.set_state_world(3, 70, 4, top);
+        let s = splash_surface(&world, 3, 70, 4, 0.5, 0.5);
+        assert!((s.height - 1.0).abs() < 1e-5, "dalle haute : {}", s.height);
     }
 
     /// La table `rainSizeX/Z` est bien une rotation unitaire (norme 1) et
