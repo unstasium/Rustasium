@@ -1,5 +1,57 @@
 ## [Unreleased]
 
+### Moteur : recherche de chemin A* accélérée (caches et table plate)
+- **Pathfinding** (`entity/pathfinding.rs`) : `PathAccess` mémorise par
+  recherche les états de blocs lus (`World::get_state_world`) et les
+  résultats de `floor_node_mode(x, z, from_y)` ; les deux essais de
+  `find_path` (200 puis 512 nœuds) partagent ces caches (le monde est
+  immuable pendant la recherche). `g`/parent passent de deux
+  `HashMap<Node, _>` (SipHash) à une table plate `NodeMap` à adressage
+  ouvert. `can_reach_direction` réutilise un `PathAccess` sur ses pas.
+  Résultat strictement identique (mêmes voisins, coûts, ordre du tas et
+  lissage).
+- **Mesure** (`pathfinding_bench`, ignoré) : 200 recherches (mur de 20
+  blocs + piliers, 5 requêtes × 40 tours) avant **0,381 ms/recherche**
+  (76,28 ms total), après **0,133 ms/recherche** (26,55 ms total), gain
+  **×2,9**. Suites `entity::pathfinding` (19 passés + 1 ignoré),
+  `entity::boss::tests::dragon_node_graph_and_pathfinding` vertes.
+
+### Villageois : `SocializeAtBell`, `PlayTagWithOtherKids` et `StrollToPoiList`
+- **État** (`entity/villager.rs`) : `VillagerState::interaction_target`
+  (mémoire `INTERACTION_TARGET`, uid stable), `last_stroll_to_secondary`,
+  destinations `VillagerMoveGoal::SocializeBell`/`Play`/`PlayFlee`/
+  `SecondaryJobSite`.
+- **`SocializeAtBell`** (package MEET, passe inter-villageois) : 1/100 par
+  tick, cloche à moins de 4 blocs du centre, au moins un villageois visible
+  (capteur `NearestLivingEntitySensor`, AABB gonflée de 16 + ligne de vue),
+  cible visible la plus proche à distance² ≤ 32 → `INTERACTION_TARGET`,
+  `LOOK_TARGET` et marche 0.3 arrêt 1.
+- **`PlayTagWithOtherKids`** (package PLAY des bébés) : capteur
+  `VillagerBabiesSensor` reconstruit (bébés visibles triés par distance) ;
+  sans bébé visible, repli `VillageBoundRandomStroll` 0.5 borné à l'ancre ou
+  `DoNothing` (sans tirage 1/10) ; sinon 1/10 par tick sans `WALK_TARGET` :
+  si un bébé visible me poursuit, fuite vers un `LandRandomPos(20, 8)` dans
+  le village (10 essais) ; sinon poursuite d'un bébé chassé par 1..=5 amis
+  (sinon du premier bébé visible), `EntityTracker` actualisé à chaque passe,
+  vitesse 0.6 arrêt 1.
+- **`StrollToPoiList`** (package WORK) : tire un `SECONDARY_JOB_SITE`
+  (consomme le PRNG même si le compteur n'a pas expiré), exige l'établi à
+  moins de 6 blocs du centre, marche 0.5 arrêt 1 et arme le compteur à
+  +100 ticks (`game_time > last`).
+- **`TradeWithVillager`** : respecte `INTERACTION_TARGET` (cible imposée)
+  et efface la mémoire adulte quand la cible n'est plus une villageoise
+  vivante et visible.
+- **Écarts documentés** : restent non portés `InteractWith` bébés/adultes
+  générique et chats, `JumpOnBed`, `SetWalkTargetFromLookTarget`, le repli
+  pondéré exact du `RunOne` ; `isVillage` est approximé par un POI de
+  village occupé dans la section courante ou adjacente (sans
+  `DistanceTracker`), `LandRandomPos` sans `GoalUtils.mobRestricted`, et
+  les égalités de comptage des poursuivants sont départagées par uid.
+- **Tests** : `socialize_at_bell_approche_un_villageois_visible`,
+  `stroll_to_poi_list_tire_un_poi_secondaire`,
+  `play_tag_poursuite_fuite_et_repli` ; suite
+  `entity::villager::tests` (59) verte.
+
 ### Moteur : index spatial et index par identifiant dans `EntityView`
 - **Index spatial** (`entity/ai/entity_view.rs`) : `EntityGrid` interne à
   l'`EntityView` (cases cubiques de 16 blocs, entités insérées dans toutes
