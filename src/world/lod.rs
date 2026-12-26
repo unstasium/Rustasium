@@ -15,12 +15,15 @@
 //     masquer les fissures entre deux colonnes LOD voisines de hauteurs
 //     différentes.
 //
-// La couleur d'une cellule réutilise exactement la couleur de carte Vanilla
-// (`world::map::map_color_of_state` + `MapColor.Brightness`), avec un ombrage
-// par orientation (dessus 1,0 ; flancs N/S 0,8 ; flancs E/O 0,65). Le maillage
-// est **pur et déterministe** (aucun accès GPU), donc exécutable dans les
-// workers de streaming en arrière-plan : seule la lecture du `Chunk` est
-// nécessaire, le cache `LodStore` borne la mémoire côté thread principal.
+// La couleur d'une cellule utilise la couleur de carte Vanilla
+// (`world::map::map_color_of_state` + `MapColor.Brightness`), remplacée par
+// la teinte de biome Vanilla (`ChunkBiomeTints`/`BiomeColors`) pour les
+// blocs teintés de la surface (dessus d'herbe, feuilles, eau, nénuphar), avec
+// un ombrage par orientation (dessus 1,0 ; flancs N/S 0,8 ; flancs E/O 0,65).
+// Le maillage est **pur et déterministe** (aucun accès GPU), donc exécutable
+// dans les workers de streaming en arrière-plan : seule la lecture du
+// `Chunk` est nécessaire, le cache `LodStore` borne la mémoire côté thread
+// principal.
 // Les colonnes lointaines (sans chunk chargé) sont générées par
 // `world::lod_worker` sur des threads dédiés puis mises en cache dans
 // `LodStore` avant téléversement.
@@ -35,10 +38,18 @@
 //
 // Écarts documentés (aucune invention) :
 //   - le maillage échantillonne le **centre** de chaque cellule (pas de
-//     moyenne sur l'empreinte) et ignore les blocs non opaques (plantes,
-//     vitres, neige…) sauf l'eau et la lève prises comme surfaces de fluide ;
-//   - la teinte biome (herbe/feuilles) n'est pas appliquée : la couleur de
-//     carte du bloc reste la référence ;
+//     moyenne sur l'empreinte) ; la surface retenue est le premier bloc
+//     solide depuis le haut : opaque, **feuilles/lianes** (canopée, teintée
+//     du feuillage du biome) ou **couche de neige/poudreuse** (hauteur
+//     `layers / 8`, non teintée), hors eau/lave prises comme fluides. Les
+//     plantes, vitres et clôtures restent ignorées (le sol en dessous est
+//     retenu) ;
+//   - la teinte de biome s'applique comme **couleur pleine** du bloc teinté
+//     (herbe/feuillage/eau/nénuphar, `BlockColors`) : la luminance moyenne de
+//     la texture Vanilla n'est pas multipliée (pas d'atlas dans les workers),
+//     et un bloc teinté sur ses côtés (feuilles, eau) réutilise la teinte du
+//     dessus pour ses flancs ; sans graine ni surcharge `/fillbiome`
+//     (worldgen indisponible), la couleur de carte reste le repli ;
 //   - le relief du dessous (grottes, surplombs) n'est pas représenté : la LOD
 //     est une coque de surface vue de loin ;
 //   - l'éclairage est échantillonné en **un point par cellule** (air au-dessus
@@ -48,11 +59,12 @@
 //   - au-delà des chunks chargés, `build_worldgen_column_lod` échantillonne le
 //     worldgen (hauteur de surface + biome, sans générer le chunk) pour les
 //     colonnes lointaines : la palette de surface y est approchée par biome
-//     (herbe/sable/neige/pierre, eau si le biome est aquatique et le sommet
-//     sous le niveau de la mer ; Nether : netherrack et lave sous le niveau
-//     de la mer de lave), le toit de bedrock du Nether (`5` dernières couches)
-//     est ignoré pour exposer le terrain réel, et les structures/features ne
-//     sont pas représentées ;
+//     (herbe/sable/neige/pierre, **herbe et eau teintées par le biome** comme
+//     les chunks chargés, eau si le biome est aquatique et le sommet sous le
+//     niveau de la mer ; Nether : netherrack et lave sous le niveau de la mer
+//     de lave), le toit de bedrock du Nether (`5` dernières couches) est
+//     ignoré pour exposer le terrain réel, et les structures/features (dont
+//     la canopée des forêts lointaines) ne sont pas représentées ;
 //   - la coordonnée `y` d'un mesh LOD est l'index local du chunk (0..384,
 //     convention du mesher pleine résolution), sans décalage `min_y`.
 
@@ -61,12 +73,15 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::world::block::{block_of_state, default_state};
+use crate::world::block::{block_of_state, default_state, property};
 use crate::world::chunk::{
-    Chunk, BLOCK_GRASS_BLOCK, BLOCK_LAVA, BLOCK_SAND, BLOCK_SNOW_BLOCK, BLOCK_STONE, BLOCK_WATER,
-    CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
+    Chunk, Face, BLOCK_GRASS_BLOCK, BLOCK_LAVA, BLOCK_SAND, BLOCK_SNOW_BLOCK, BLOCK_STONE,
+    BLOCK_WATER, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
 };
 use crate::world::map::{calculate_rgb_color, map_color_of_state, Brightness};
+use crate::world::mesher::biome_color::{
+    grass_color_of, water_color_of, ChunkBiomeTints,
+};
 use crate::world::world::{ChunkKey, World};
 
 /// Profondeur de la jupe de bord d'une colonne LOD, en blocs.
@@ -294,9 +309,88 @@ fn state_rgb(state: u16) -> [u8; 3] {
     ]
 }
 
+/// Classe spéciale de surface LOD (blocs non opaques mais visibles de loin).
+const LOD_SURFACE_NONE: u8 = 0;
+/// Feuilles/lianes : canopée des forêts, teintée par le feuillage du biome.
+const LOD_SURFACE_LEAVES: u8 = 1;
+/// Couche de neige (`snow`, épaisseur `layers / 8`) ou poudreuse pleine.
+const LOD_SURFACE_SNOW: u8 = 2;
+
+/// Classification LOD d'un bloc (table dense, construite une fois).
+///
+/// Vanilla laisse passer ces blocs non opaques à travers `is_opaque`, mais ils
+/// forment la surface visible en forêt (feuilles) et en biome enneigé (couche
+/// de neige, poudreuse) : les ignorer faisait apparaître l'herbe du sol sous
+/// les arbres et les couches de neige.
+fn lod_surface_class(id: u16) -> u8 {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    if crate::minecraft_data::block_count() == 0 {
+        return LOD_SURFACE_NONE;
+    }
+    let table = TABLE.get_or_init(|| {
+        (0..crate::minecraft_data::block_count())
+            .map(|id| {
+                let name = crate::minecraft_data::block_name(id as u16);
+                if name == "vine" || name.ends_with("_leaves") {
+                    LOD_SURFACE_LEAVES
+                } else if name == "snow" || name == "powder_snow" {
+                    LOD_SURFACE_SNOW
+                } else {
+                    LOD_SURFACE_NONE
+                }
+            })
+            .collect()
+    });
+    table.get(id as usize).copied().unwrap_or(LOD_SURFACE_NONE)
+}
+
+/// `SnowLayerBlock` : `layers / 8` blocs (`layers` 1..=8) ; `powder_snow`
+/// remplit le bloc.
+fn snow_surface_height(state: u16, id: u16) -> f32 {
+    if crate::minecraft_data::block_name(id) == "powder_snow" {
+        return 1.0;
+    }
+    let layers = property(state, "layers")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    layers as f32 / 8.0
+}
+
+/// Couleur RVB d'une surface de bloc : teinte de biome Vanilla
+/// (`BlockColors`/`BiomeColors`, via [`ChunkBiomeTints::face_tint`]) pour les
+/// blocs teintés (herbe, feuillage, eau, nénuphar), sinon `MapColor`.
+fn tinted_surface_rgb(
+    state: u16,
+    tints: Option<&ChunkBiomeTints>,
+    lx: usize,
+    lz: usize,
+) -> [u8; 3] {
+    let id = block_of_state(state);
+    if let Some(tint) = tints.and_then(|t| t.face_tint(id, lx, lz, Face::Up)) {
+        return [
+            (tint[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (tint[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+            (tint[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        ];
+    }
+    state_rgb(state)
+}
+
 /// Échantillonne une cellule de `stride × stride` au centre de son empreinte.
-fn sample_cell(chunk: &Chunk, lx: usize, lz: usize, max_y_exclusive: usize) -> Option<LodCell> {
-    let mut ground: Option<(usize, u16)> = None;
+///
+/// Surface retenue (premier bloc solide rencontré du haut) : bloc opaque,
+/// canopée de feuilles/lianes, couche de neige ou poudreuse ; une eau/lave
+/// au-dessus prend la surface du fluide (`y + 0,875`), comme avant. Les
+/// plantes, vitres et clôtures restent ignorées.
+fn sample_cell(
+    chunk: &Chunk,
+    lx: usize,
+    lz: usize,
+    max_y_exclusive: usize,
+    tints: Option<&ChunkBiomeTints>,
+) -> Option<LodCell> {
+    let mut solid: Option<(usize, u16, u8)> = None;
     let mut fluid: Option<(usize, u16)> = None;
     let top = max_y_exclusive.min(CHUNK_SIZE_Y);
     for yi in (0..top).rev() {
@@ -311,31 +405,38 @@ fn sample_cell(chunk: &Chunk, lx: usize, lz: usize, max_y_exclusive: usize) -> O
             }
             continue;
         }
-        // Sol : premier bloc opaque (les plantes, vitres, clôtures… sont
-        // ignorés comme dans une coque de terrain lointaine).
-        if crate::registry::is_opaque(id) {
-            ground = Some((yi, state));
+        let class = lod_surface_class(id);
+        if crate::registry::is_opaque(id) || class != LOD_SURFACE_NONE {
+            solid = Some((yi, state, class));
             break;
         }
     }
-    let (ground_y, ground_state) = ground?;
+    let (solid_y, solid_state, class) = solid?;
     if let Some((fluid_y, fluid_state)) = fluid {
-        if fluid_y > ground_y {
+        if fluid_y > solid_y {
             let y = fluid_y as f32 + 0.875;
             let light = chunk.get_light(lx, fluid_y + 1, lz);
             return Some(LodCell {
                 top_y: y,
-                rgb: state_rgb(fluid_state),
+                rgb: tinted_surface_rgb(fluid_state, tints, lx, lz),
                 light,
             });
         }
     }
-    let light = chunk.get_light(lx, ground_y + 1, lz);
-    Some(LodCell {
-        top_y: (ground_y as i32 + 1) as f32,
-        rgb: state_rgb(ground_state),
-        light,
-    })
+    let light = chunk.get_light(lx, solid_y + 1, lz);
+    let (top_y, rgb) = if class == LOD_SURFACE_SNOW {
+        let id = block_of_state(solid_state);
+        (
+            solid_y as f32 + snow_surface_height(solid_state, id),
+            state_rgb(solid_state),
+        )
+    } else {
+        (
+            solid_y as f32 + 1.0,
+            tinted_surface_rgb(solid_state, tints, lx, lz),
+        )
+    };
+    Some(LodCell { top_y, rgb, light })
 }
 
 #[inline]
@@ -559,11 +660,24 @@ fn build_mesh_from_grid(
 /// surface d'eau/lave. `stride` est normalisé (voir [`normalize_stride`]) ;
 /// `revision` est recopié dans le mesh pour la validation du cache.
 pub fn build_column_lod(chunk: &Chunk, stride: u8, revision: u64) -> LodMesh {
-    build_column_lod_for_dimension(
+    build_column_lod_with_seed(chunk, stride, revision, None)
+}
+
+/// Variante avec graine explicite pour les teintes de biome (`None` = pas de
+/// worldgen : seules les palettes Anvil des chunks importés et les constantes
+/// Vanilla teintent, le reste garde la couleur de carte).
+pub fn build_column_lod_with_seed(
+    chunk: &Chunk,
+    stride: u8,
+    revision: u64,
+    seed: Option<i64>,
+) -> LodMesh {
+    build_column_lod_for_dimension_seed(
         chunk,
         stride,
         revision,
         crate::world::gen::dimension::Dimension::Overworld,
+        seed,
     )
 }
 
@@ -575,6 +689,18 @@ pub fn build_column_lod_for_dimension(
     revision: u64,
     dimension: crate::world::gen::dimension::Dimension,
 ) -> LodMesh {
+    let seed = crate::world::mesher::world_seed().map(|s| s as i64);
+    build_column_lod_for_dimension_seed(chunk, stride, revision, dimension, seed)
+}
+
+/// Variante par dimension avec graine de teinte explicite.
+pub fn build_column_lod_for_dimension_seed(
+    chunk: &Chunk,
+    stride: u8,
+    revision: u64,
+    dimension: crate::world::gen::dimension::Dimension,
+    seed: Option<i64>,
+) -> LodMesh {
     use crate::world::gen::dimension::Dimension;
     let stride = normalize_stride(stride);
     let s = stride as usize;
@@ -584,6 +710,10 @@ pub fn build_column_lod_for_dimension(
     } else {
         CHUNK_SIZE_Y
     };
+    // Teintes de biome (`ClientLevel.calculateBlockTint`) : les chunks Java
+    // lisent leur palette Anvil dans `ChunkBiomeTints`, les chunks natifs la
+    // graine du monde (celle du mesher si non fournie explicitement).
+    let tints = ChunkBiomeTints::new(chunk, seed);
 
     // 1) Grille grossière : top surface par cellule.
     let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
@@ -592,7 +722,7 @@ pub fn build_column_lod_for_dimension(
         for gx in 0..n {
             let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
             let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
-            grid[gx + gz * n] = sample_cell(chunk, lx, lz, max_y_exclusive);
+            grid[gx + gz * n] = sample_cell(chunk, lx, lz, max_y_exclusive, Some(&tints));
         }
     }
     build_mesh_from_grid(&grid, n, s, stride, revision)
@@ -610,19 +740,35 @@ pub fn build_column_lod_for_dimension(
 fn distant_surface_cell(
     dimension: crate::world::gen::dimension::Dimension,
     biome_key: &str,
+    biome: Option<&'static crate::world::gen::biome::Biome>,
+    wx: i32,
+    wz: i32,
     top_local: i32,
     sea_local: i32,
 ) -> LodCell {
     use crate::world::gen::dimension::Dimension;
     let short = biome_key.strip_prefix("minecraft:").unwrap_or(biome_key);
     let lower = short.to_ascii_lowercase();
+    // Teinte de biome Vanilla pour l'eau et l'herbe (comme le mesher) ;
+    // sans biome résolu ou sans colormap, repli sur la couleur de carte.
+    let tinted = |state: u16, tint: Option<u32>| -> [u8; 3] {
+        match tint {
+            Some(rgb) => [
+                ((rgb >> 16) & 0xFF) as u8,
+                ((rgb >> 8) & 0xFF) as u8,
+                (rgb & 0xFF) as u8,
+            ],
+            None => state_rgb(state),
+        }
+    };
     if dimension == Dimension::Overworld
         && top_local < sea_local
         && (lower.contains("ocean") || lower.contains("river"))
     {
+        let water = default_state(BLOCK_WATER);
         return LodCell {
             top_y: top_local as f32 + 0.875,
-            rgb: state_rgb(default_state(BLOCK_WATER)),
+            rgb: tinted(water, biome.map(water_color_of)),
             light: crate::world::chunk::light::FULL_SKY,
         };
     }
@@ -664,9 +810,15 @@ fn distant_surface_cell(
             }
         }
     };
+    let state = default_state(state_id);
+    let grass = if state_id == BLOCK_GRASS_BLOCK {
+        biome.and_then(|b| grass_color_of(b, wx, wz))
+    } else {
+        None
+    };
     LodCell {
         top_y: top_local as f32 + 1.0,
-        rgb: state_rgb(default_state(state_id)),
+        rgb: tinted(state, grass),
         // Colonne non chargée : plein ciel (la lightmap applique jour/nuit).
         light: crate::world::chunk::light::FULL_SKY,
     }
@@ -766,10 +918,11 @@ pub fn build_worldgen_column_lod_cancelled(
             let base_y = heights[index];
             let top_local = base_y - 1 - g.settings.min_y;
             let vanilla_y = base_y - 1;
-            let biome = g.biome_at(wx, vanilla_y, wz);
-            let biome_key = crate::world::gen::biome::biome_key(biome);
+            let biome_id = g.biome_at(wx, vanilla_y, wz);
+            let biome_key = crate::world::gen::biome::biome_key(biome_id);
+            let biome = crate::world::gen::biome::biome(biome_id);
             grid[index] = Some(distant_surface_cell(
-                dimension, biome_key, top_local, sea_local,
+                dimension, biome_key, biome, wx, wz, top_local, sea_local,
             ));
         }
         Some(grid)
@@ -961,11 +1114,12 @@ impl World {
     ) -> Option<LodMesh> {
         let arc = self.chunks.get(&key)?;
         let chunk = arc.lock().unwrap();
-        Some(build_column_lod_for_dimension(
+        Some(build_column_lod_for_dimension_seed(
             &chunk,
             stride,
             revision,
             self.dimension,
+            Some(self.generator.seed() as i64),
         ))
     }
 }
@@ -1370,19 +1524,73 @@ mod tests {
     #[test]
     fn worldgen_lod_lointain_et_palette_biome() {
         data();
+        use crate::world::gen::biome;
         use crate::world::gen::dimension::Dimension;
-        // Cellule aquatique sous le niveau de la mer → eau à +0,875.
+        let biome_of = |key: &str| {
+            let reg = biome::biome_registry().expect("registre de biomes");
+            biome::biome(reg.id(key).expect("biome")).expect("biome")
+        };
+        let rgb_of = |color: u32| [((color >> 16) & 0xFF) as u8, ((color >> 8) & 0xFF) as u8, (color & 0xFF) as u8];
+        let ocean = biome_of("minecraft:deep_ocean");
+        let plains = biome_of("minecraft:plains");
+        let desert_b = biome_of("minecraft:desert");
+        let snowy = biome_of("minecraft:snowy_plains");
+        // Cellule aquatique sous le niveau de la mer → eau à +0,875, teintée
+        // par la couleur d'eau du biome (`Biome.getWaterColor`).
         let sea = Dimension::Overworld.to_local_y(63);
-        let water = distant_surface_cell(Dimension::Overworld, "minecraft:deep_ocean", sea - 12, sea);
+        let water = distant_surface_cell(
+            Dimension::Overworld,
+            "minecraft:deep_ocean",
+            Some(ocean),
+            3,
+            -2,
+            sea - 12,
+            sea,
+        );
         assert!((water.top_y - (sea as f32 - 12.0 + 0.875)).abs() < 1e-4);
-        assert_eq!(water.rgb, state_rgb(default_state(BLOCK_WATER)));
-        // Biome sec au-dessus de la mer → herbe.
-        let grass = distant_surface_cell(Dimension::Overworld, "minecraft:plains", sea + 4, sea);
-        assert_eq!(grass.rgb, state_rgb(default_state(BLOCK_GRASS_BLOCK)));
-        let desert = distant_surface_cell(Dimension::Overworld, "minecraft:desert", sea + 4, sea);
+        assert_eq!(water.rgb, rgb_of(water_color_of(ocean)));
+        // Biome sec au-dessus de la mer → herbe teintée par le biome.
+        let grass = distant_surface_cell(
+            Dimension::Overworld,
+            "minecraft:plains",
+            Some(plains),
+            3,
+            -2,
+            sea + 4,
+            sea,
+        );
+        assert_eq!(grass.rgb, rgb_of(grass_color_of(plains, 3, -2).unwrap()));
+        let desert = distant_surface_cell(
+            Dimension::Overworld,
+            "minecraft:desert",
+            Some(desert_b),
+            3,
+            -2,
+            sea + 4,
+            sea,
+        );
         assert_eq!(desert.rgb, state_rgb(default_state(BLOCK_SAND)));
-        let snow = distant_surface_cell(Dimension::Overworld, "minecraft:snowy_plains", sea + 4, sea);
+        let snow = distant_surface_cell(
+            Dimension::Overworld,
+            "minecraft:snowy_plains",
+            Some(snowy),
+            3,
+            -2,
+            sea + 4,
+            sea,
+        );
         assert_eq!(snow.rgb, state_rgb(default_state(BLOCK_SNOW_BLOCK)));
+        // Sans biome résolu (données absentes) : repli sur la couleur de carte.
+        let fallback = distant_surface_cell(
+            Dimension::Overworld,
+            "minecraft:plains",
+            None,
+            3,
+            -2,
+            sea + 4,
+            sea,
+        );
+        assert_eq!(fallback.rgb, state_rgb(default_state(BLOCK_GRASS_BLOCK)));
 
         // Colonne lointaine réelle générée sans chunk : déterministe et bornée.
         let mesh = build_worldgen_column_lod(42, Dimension::Overworld, (3, -2), 8, 1)
@@ -1477,6 +1685,120 @@ mod tests {
                     .expect("référence")
             );
         }
+    }
+
+    /// Teinte de biome, canopée de feuilles, couche de neige et eau sur une
+    /// colonne chargée (override `/fillbiome` pour un biome déterministe).
+    #[test]
+    fn teinte_biome_canopee_et_couche_de_neige_lod() {
+        data();
+        use crate::world::gen::biome;
+        let reg = biome::biome_registry().expect("registre de biomes");
+        let warm = reg.id("minecraft:warm_ocean").expect("warm_ocean");
+        let jungle = reg.id("minecraft:jungle").expect("jungle");
+        let biome_of = |id| biome::biome(id).expect("biome");
+        let rgb_of = |color: u32| [((color >> 16) & 0xFF) as u8, ((color >> 8) & 0xFF) as u8, (color & 0xFF) as u8];
+
+        // Herbe teintée par le biome (override sur les quarts de la surface).
+        let mut chunk = flat_chunk(64, BLOCK_GRASS_BLOCK);
+        for qx in 0..4 {
+            for qz in 0..4 {
+                assert!(chunk.set_biome_override_local(qx, 16, qz, Some(jungle)));
+            }
+        }
+        let mesh = build_column_lod_with_seed(&chunk, 4, 1, None);
+        let expected_grass = rgb_of(grass_color_of(biome_of(jungle), 0, 0).unwrap());
+        assert_eq!(&mesh.vertices[0].color[..3], &expected_grass);
+        assert_ne!(expected_grass, state_rgb(default_state(BLOCK_GRASS_BLOCK)));
+
+        // Feuilles au-dessus de l'herbe : la canopée masque le sol et prend la
+        // teinte de feuillage du biome.
+        let leaves_id = crate::minecraft_data::id_by_name("oak_leaves").expect("oak_leaves");
+        for x in 0..16 {
+            for z in 0..16 {
+                put(&mut chunk, x, 68, z, leaves_id);
+            }
+        }
+        for qx in 0..4 {
+            for qz in 0..4 {
+                assert!(chunk.set_biome_override_local(qx, 17, qz, Some(jungle)));
+            }
+        }
+        let mesh = build_column_lod_with_seed(&chunk, 4, 1, None);
+        assert!(mesh.max_y >= 69.0 - 1e-4, "canopée à y = 69");
+        let expected_foliage = rgb_of(
+            crate::world::mesher::biome_color::foliage_color_of(biome_of(jungle)).unwrap(),
+        );
+        let map_leaves = state_rgb(default_state(leaves_id));
+        assert_ne!(expected_foliage, map_leaves);
+        let top_faces: Vec<&[LodVertex]> = mesh
+            .indices
+            .chunks_exact(6)
+            .filter_map(|idx| {
+                let base = idx[0] as usize;
+                let q = &mesh.vertices[base..base + 4];
+                q.iter()
+                    .all(|v| (v.position[1] - 69.0).abs() < 1e-4)
+                    .then_some(q)
+            })
+            .collect();
+        assert!(!top_faces.is_empty());
+        // Cellule (2,2) : ses 5×5 voisines sont dans le chunk surchargé ⇒
+        // teinte de feuillage uniforme (les cellules de bord, dont le mélange
+        // déborde sur les chunks voisins sans graine, gardent la carte).
+        let interior = top_faces
+            .iter()
+            .find(|q| q.iter().any(|v| v.position[0] == 0.0 && v.position[2] == 0.0))
+            .expect("quad de la cellule (2,2)");
+        assert!(interior
+            .iter()
+            .all(|v| &v.color[..3] == &expected_foliage));
+        assert!(top_faces.iter().all(|q| {
+            q.iter().all(|v| {
+                &v.color[..3] == &expected_foliage || &v.color[..3] == &map_leaves
+            })
+        }));
+
+        // Eau : couleur d'eau du biome (`warm_ocean` 0x43D5EE).
+        let mut chunk = Chunk::new(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                put(&mut chunk, x, 60, z, BLOCK_STONE);
+                put(&mut chunk, x, 64, z, BLOCK_WATER);
+            }
+        }
+        for qx in 0..4 {
+            for qz in 0..4 {
+                assert!(chunk.set_biome_override_local(qx, 16, qz, Some(warm)));
+            }
+        }
+        let mesh = build_column_lod_with_seed(&chunk, 4, 1, None);
+        let expected_water = rgb_of(water_color_of(biome_of(warm)));
+        let water_top = mesh
+            .vertices
+            .iter()
+            .find(|v| (v.position[1] - 64.875).abs() < 1e-4)
+            .expect("surface d'eau");
+        assert_eq!(&water_top.color[..3], &expected_water);
+        assert_eq!(expected_water, [0x43, 0xD5, 0xEE]);
+
+        // Couche de neige (`layers=4` → 0,5 bloc au-dessus du bloc 65).
+        let snow_id = crate::minecraft_data::id_by_name("snow").expect("snow");
+        let snow_state = crate::world::block::state_with(snow_id, &[("layers", "4")])
+            .expect("état snow[layer=4]");
+        let mut chunk = flat_chunk(64, BLOCK_GRASS_BLOCK);
+        for x in 0..16 {
+            for z in 0..16 {
+                assert!(chunk.set_state(x, 65, z, snow_state));
+            }
+        }
+        let mesh = build_column_lod_with_seed(&chunk, 4, 1, None);
+        assert!((mesh.max_y - 65.5).abs() < 1e-4, "neige à 65,5 (max {})", mesh.max_y);
+        assert_eq!(
+            &mesh.vertices[0].color[..3],
+            &state_rgb(snow_state),
+            "neige non teintée par le biome"
+        );
     }
 
     /// **Bench (ignoré)** : coût et taille d'un mesh LOD vs colonne complète.

@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur : LOD lointain teinté par biome, canopée et couches de neige
+- **Teinte de biome** (`world/lod.rs`, `render/lod_render.rs`) : les colonnes
+  LOD chargées appliquent la teinte Vanilla `BlockColors`/`BiomeColors`
+  (`ChunkBiomeTints::face_tint`) aux surfaces teintées (dessus d'herbe,
+  feuilles/lianes, eau/lave, nénuphar) au lieu de la seule couleur de carte ;
+  les cellules lointaines générées par `build_worldgen_column_lod` prennent
+  la couleur d'eau et d'herbe du biome (`Biome.getWaterColor`/`getGrassColor`),
+  avec repli documenté sur la couleur de carte sans graine/colormap. Nouvelle
+  API `build_column_lod_with_seed` / `build_column_lod_for_dimension_seed` ;
+  `World::build_lod_column` transmet la graine du générateur.
+- **Canopée et neige** (`world/lod.rs`) : la surface échantillonnée retient
+  désormais les feuilles/lianes (forêts visibles de loin au lieu de l'herbe du
+  sol) et la couche de neige (`layers / 8`, poudreuse pleine, non teintée) en
+  plus des blocs opaques et des fluides ; plantes, vitres et clôtures restent
+  ignorées. Écarts documentés : teinte pleine sans luminance de texture,
+  structure/canopée non simulées dans le worldgen lointain.
+- **Tests** : `teinte_biome_canopee_et_couche_de_neige_lod`,
+  `worldgen_lod_lointain_et_palette_biome` (attendu teinté + repli sans biome) ;
+  suites `world::lod` et `world::lod_worker` vertes.
+
 ### Scoreboard : critères dynamiques, morts, kills et score de l'écran de mort
 - **Critères Vanilla** (`world/scoreboard.rs`) : `Scoreboard::on_player_death`
   incrémente tous les objectifs `deathCount` (`ServerPlayer.die`) ;
