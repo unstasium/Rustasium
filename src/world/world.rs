@@ -3712,19 +3712,27 @@ impl World {
     fn has_pending_streaming(&self, center: ChunkKey) -> bool {
         let r = self.render_distance;
         let sr = r + self.stream_margin;
+        // Un seul parcours du carré de streaming : chunk manquant dans la
+        // marge, ou chunk chargé dans la distance de rendu sans mesh demandé.
+        // Avant, un second balayage parcourait **toutes** les clés chargées
+        // (`chunks.keys()`, O(N)) à chaque frame en jeu.
         for cx in (center.0 - sr)..=(center.0 + sr) {
+            let in_x = (cx - center.0).abs() <= r;
             for cz in (center.1 - sr)..=(center.1 + sr) {
-                if !self.chunks.contains_key(&(cx, cz)) {
+                let key = (cx, cz);
+                if !self.chunks.contains_key(&key) {
                     return true;
+                }
+                if in_x && (cz - center.1).abs() <= r {
+                    if !self.meshed_chunks.contains(&key)
+                        && !self.meshes.contains_key(&key)
+                    {
+                        return true;
+                    }
                 }
             }
         }
-        self.chunks.keys().any(|&(cx, cz)| {
-            (cx - center.0).abs() <= r
-                && (cz - center.1).abs() <= r
-                && !self.meshed_chunks.contains(&(cx, cz))
-                && !self.meshes.contains_key(&(cx, cz))
-        })
+        false
     }
 }
 

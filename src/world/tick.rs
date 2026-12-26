@@ -757,8 +757,32 @@ impl World {
         };
         // Ordre trié : le tirage est indépendant de l'ordre des chunks, mais
         // les chunks renvoyés/compteurs doivent être déterministes.
-        let mut keys: Vec<ChunkKey> = self.chunks.keys().copied().collect();
-        keys.sort_unstable();
+        //
+        // Avec un centre de simulation connu (jeu normal), on parcourt
+        // directement le carré `(2·simulation_distance+1)²` dans l'ordre
+        // `(cx, cz)` — identique au tri de `ChunkKey` — au lieu de collecter,
+        // trier et parcourir **tous** les chunks chargés (distance de rendu
+        // souvent bien supérieure) à chaque tick. Les clés absentes sont
+        // simplement ignorées par le `get` ci-dessous ; le comportement et
+        // l'ordre des tirages RNG sont inchangés.
+        let keys: Vec<ChunkKey> = match (crop_only, self.simulation_center) {
+            (false, Some(center)) if self.simulation_distance <= 64 => {
+                let r = self.simulation_distance.max(0);
+                let side = (2 * r + 1) as usize;
+                let mut keys = Vec::with_capacity(side * side);
+                for cx in (center.0 - r)..=(center.0 + r) {
+                    for cz in (center.1 - r)..=(center.1 + r) {
+                        keys.push((cx, cz));
+                    }
+                }
+                keys
+            }
+            _ => {
+                let mut keys: Vec<ChunkKey> = self.chunks.keys().copied().collect();
+                keys.sort_unstable();
+                keys
+            }
+        };
         // Scratch réutilisés d'un chunk à l'autre (aucune allocation par chunk
         // et par tick pour ces deux files).
         let mut world_ticks: Vec<(usize, usize, usize)> = Vec::new();
@@ -1856,5 +1880,58 @@ mod tests {
                 .map(|d| d.command.as_str()),
             Some("say garde")
         );
+    }
+
+    /// Mesure reproductible (ignorée) du coût de collecte des clés de random
+    /// ticks : ancien balayage complet trié de tous les chunks chargés (RD 32,
+    /// 65×65 = 4 225 chunks) contre parcours direct du carré de simulation
+    /// (distance 8, 17×17 = 289 clés). `cargo test ... -- --ignored`.
+    #[test]
+    #[ignore]
+    fn bench_collecte_cles_random_ticks() {
+        let mut world = World::with_seed(1);
+        for cx in -32..=32 {
+            for cz in -32..=32 {
+                world
+                    .chunks
+                    .insert((cx, cz), std::sync::Arc::new(std::sync::Mutex::new(
+                        crate::world::chunk::Chunk::new(cx, cz),
+                    )));
+            }
+        }
+        world.simulation_center = Some((0, 0));
+        world.simulation_distance = 8;
+        let iterations = 200;
+        let mut sum_old = 0usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let mut keys: Vec<ChunkKey> = world.chunks.keys().copied().collect();
+            keys.sort_unstable();
+            sum_old = sum_old.wrapping_add(keys.len());
+        }
+        let old = t0.elapsed();
+        let mut sum_new = 0usize;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let r = world.simulation_distance.max(0);
+            let side = (2 * r + 1) as usize;
+            let mut keys: Vec<ChunkKey> = Vec::with_capacity(side * side);
+            let center = world.simulation_center.unwrap();
+            for cx in (center.0 - r)..=(center.0 + r) {
+                for cz in (center.1 - r)..=(center.1 + r) {
+                    keys.push((cx, cz));
+                }
+            }
+            sum_new = sum_new.wrapping_add(keys.len());
+        }
+        let new = t1.elapsed();
+        println!(
+            "collecte clés random ticks: ancien={:.4} ms/tick ({} clés), nouveau={:.4} ms/tick ({} clés)",
+            old.as_secs_f64() * 1000.0 / iterations as f64,
+            sum_old / iterations as usize,
+            new.as_secs_f64() * 1000.0 / iterations as f64,
+            sum_new / iterations as usize,
+        );
+        assert!(sum_old > sum_new);
     }
 }

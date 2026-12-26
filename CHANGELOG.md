@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur : random ticks bornés au carré de simulation et streaming sans balayage global
+- **Random ticks** (`world/tick.rs::random_tick_pass`) : avec un centre de
+  simulation connu (jeu normal), la liste des clés est générée directement en
+  parcourant le carré `(2·simulation_distance+1)²` dans l'ordre `(cx, cz)` —
+  identique au tri de `ChunkKey` — au lieu de collecter, trier puis parcourir
+  **tous** les chunks chargés (distance de rendu) à chaque tick. Les clés
+  absentes restent ignorées par `chunks.get` ; les tirages RNG et les compteurs
+  `random_tick_samples` sont inchangés (hors simulation : même chemin trié
+  qu'avant, `crop_only` également).
+- **Streaming** (`world/world.rs::has_pending_streaming`) : un seul parcours
+  du carré de streaming (`render_distance + marge`) vérifie à la fois les
+  chunks manquants et les chunks chargés sans mesh dans la distance de rendu ;
+  le second balayage `chunks.keys()` O(N) à chaque frame du fast path
+  disparaît.
+- **Mesure reproductible** (`bench_collecte_cles_random_ticks`, ignoré) :
+  4 225 chunks chargés, distance de simulation 8, 200 itérations —
+  ancienne collecte+tri 0,0621 ms/tick (4 225 clés) contre 0,0003 ms/tick
+  (289 clés) sur ce poste.
+- **Tests** : `random_ticks_bornees_par_le_rayon_de_simulation`,
+  `pre_filtre_palette_random_ticks_equivalents_et_plus_rapide`,
+  `retain_pass_equivalence` (inchangés, verts).
+
 ### Sculk : garde `hasNearbyWarden` et advancement « It Spreads »
 - **Hurleur sculk** (`world/block_entity/sculk_shrieker.rs`) :
   `has_nearby_warden` (`WardenSpawnTracker.hasNearbyWarden`) teste les boîtes
