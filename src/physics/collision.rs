@@ -4,6 +4,8 @@ use crate::world::chunk::{
     Face, BLOCK_AIR, BLOCK_DANDELION, BLOCK_GRASS_PLANT, BLOCK_OAK_SLAB, BLOCK_OAK_STAIRS,
     BLOCK_POPPY, BLOCK_SNOW, BLOCK_WATER,
 };
+use crate::world::block::block_of_state;
+use crate::world::gen::blocks::BLOCK_POWDER_SNOW;
 use crate::world::world::World;
 use cgmath::{Point3, Vector3};
 
@@ -78,6 +80,30 @@ const BOX_STAIRS: [[f32; 6]; 2] = [
 const BOX_NONE: [[f32; 6]; 0] = [];
 /// Couche de neige `layers=1` (2/16) : forme représentative au niveau bloc.
 const BOX_SNOW_LAYER: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 0.125, 1.0]];
+/// `PowderSnowBlock.FALLING_COLLISION_SHAPE` : boîte 0..0,9 en Y, renvoyée
+/// quand l'entité a chuté de plus de 2,5 blocs (`fallDistance > 2.5F`).
+const POWDER_SNOW_FALLING_BOX: [[f32; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 0.9, 1.0]];
+
+/// Contexte d'entité pour les formes de collision dépendantes de l'entité
+/// (`EntityCollisionContext`, Minecraft 1.20.1). Seul `PowderSnowBlock` en
+/// dépend aujourd'hui : `getCollisionShape` renvoie
+///   · boîte 0..0,9 si `fallDistance > 2.5` ;
+///   · forme pleine du bloc si l'entité peut marcher sur la poudreuse
+///     (`#powder_snow_walkable_mobs` ou bottes en cuir), qu'elle est au-dessus
+///     du bloc (`entityBottom > y + 1 − 1e-5`) et ne descend pas (accroupie) ;
+///   · forme vide sinon.
+/// Sans contexte (`None`), la forme stockée (vide) est conservée.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntityCollisionContext {
+    /// `Entity.fallDistance`.
+    pub fall_distance: f32,
+    /// `PowderSnowBlock.canEntityWalkOnPowderSnow(entity)`.
+    pub walk_on_powder_snow: bool,
+    /// `Entity.isDescending()` (accroupi / `isShiftKeyDown`).
+    pub descending: bool,
+    /// `Entity.getY()` (bas de l'AABB) capturé pour le balayage.
+    pub entity_bottom: f32,
+}
 
 /// Les 8 formes de `snow` (`layers` 1..8, Vanilla `SnowLayerBlock` : hauteur
 /// `2·layers/16`, cube plein à 8).
@@ -241,7 +267,34 @@ pub fn block_collision_boxes_for_state_at(
     y: i32,
     z: i32,
 ) -> &'static [[f32; 6]] {
+    block_collision_boxes_for_state_at_ctx(world, x, y, z, None)
+}
+
+/// Variante contextuelle de [`block_collision_boxes_for_state_at`] : applique
+/// la forme de poudreuse dépendante de l'entité (`PowderSnowBlock
+/// .getCollisionShape`) avant la forme stockée du bloc.
+pub fn block_collision_boxes_for_state_at_ctx(
+    world: &World,
+    x: i32,
+    y: i32,
+    z: i32,
+    ctx: Option<&EntityCollisionContext>,
+) -> &'static [[f32; 6]] {
     let state = world.get_state_world(x, y, z);
+    if let Some(ctx) = ctx {
+        if block_of_state(state) == BLOCK_POWDER_SNOW {
+            if ctx.fall_distance > 2.5 {
+                return &POWDER_SNOW_FALLING_BOX;
+            }
+            if ctx.walk_on_powder_snow
+                && (ctx.entity_bottom as f64) > y as f64 + 1.0 - 1.0e-5
+                && !ctx.descending
+            {
+                return &BOX_FULL;
+            }
+            return &BOX_NONE;
+        }
+    }
     if crate::world::block_model::state_connect_family(state).is_none() {
         return block_collision_boxes_for_state(state);
     }
@@ -382,6 +435,18 @@ fn border_axis_clamp(
 /// La bordure du monde (`WorldBorder.getCollisionShape`) est traitée comme une
 /// forme de collision supplémentaire sur X/Z (`Entity.collideBoundingBox`).
 pub fn sweep_axis(world: &World, aabb: &Aabb, delta: f32, axis: usize) -> f32 {
+    sweep_axis_ctx(world, aabb, delta, axis, None)
+}
+
+/// Variante contextuelle de [`sweep_axis`] (formes dépendantes de l'entité,
+/// poudreuse).
+pub fn sweep_axis_ctx(
+    world: &World,
+    aabb: &Aabb,
+    delta: f32,
+    axis: usize,
+    ctx: Option<&EntityCollisionContext>,
+) -> f32 {
     if delta == 0.0 {
         return 0.0;
     }
@@ -411,7 +476,7 @@ pub fn sweep_axis(world: &World, aabb: &Aabb, delta: f32, axis: usize) -> f32 {
         for y in min_b[1]..=max_b[1] {
             for z in min_b[2]..=max_b[2] {
                 let origin = [x as f32, y as f32, z as f32];
-                for b in block_collision_boxes_for_state_at(world, x, y, z) {
+                for b in block_collision_boxes_for_state_at_ctx(world, x, y, z, ctx) {
                     let bmin = [origin[0] + b[0], origin[1] + b[1], origin[2] + b[2]];
                     let bmax = [origin[0] + b[3], origin[1] + b[4], origin[2] + b[5]];
 
@@ -454,11 +519,22 @@ pub fn sweep_axis(world: &World, aabb: &Aabb, delta: f32, axis: usize) -> f32 {
 /// (`Entity.collideWithShapes`) : **Y d'abord**, puis l'axe horizontal de plus
 /// grand |delta| (X si |dx| ≥ |dz|, sinon Z).
 pub(crate) fn sweep_movement(world: &World, aabb: &Aabb, delta: Vector3<f32>) -> Vector3<f32> {
+    sweep_movement_ctx(world, aabb, delta, None)
+}
+
+/// Variante contextuelle de [`sweep_movement`] (formes dépendantes de
+/// l'entité, poudreuse).
+pub(crate) fn sweep_movement_ctx(
+    world: &World,
+    aabb: &Aabb,
+    delta: Vector3<f32>,
+    ctx: Option<&EntityCollisionContext>,
+) -> Vector3<f32> {
     let mut box_now = *aabb;
 
     // Y
     let dy = if delta.y != 0.0 {
-        sweep_axis(world, &box_now, delta.y, 1)
+        sweep_axis_ctx(world, &box_now, delta.y, 1, ctx)
     } else {
         0.0
     };
@@ -469,17 +545,17 @@ pub(crate) fn sweep_movement(world: &World, aabb: &Aabb, delta: Vector3<f32>) ->
     let mut dx = 0.0;
     let mut dz = 0.0;
     if !x_first && delta.z != 0.0 {
-        dz = sweep_axis(world, &box_now, delta.z, 2);
+        dz = sweep_axis_ctx(world, &box_now, delta.z, 2, ctx);
         box_now = box_now.offset(Vector3::new(0.0, 0.0, dz));
     }
     if delta.x != 0.0 {
-        dx = sweep_axis(world, &box_now, delta.x, 0);
+        dx = sweep_axis_ctx(world, &box_now, delta.x, 0, ctx);
         if x_first {
             box_now = box_now.offset(Vector3::new(dx, 0.0, 0.0));
         }
     }
     if x_first && delta.z != 0.0 {
-        dz = sweep_axis(world, &box_now, delta.z, 2);
+        dz = sweep_axis_ctx(world, &box_now, delta.z, 2, ctx);
     }
 
     Vector3::new(dx, dy, dz)
@@ -493,8 +569,19 @@ pub(crate) fn resolve_collision(
     old_pos: Point3<f32>,
     velocity: Vector3<f32>,
 ) -> (Point3<f32>, bool, Vector3<f32>) {
+    resolve_collision_ctx(world, old_pos, velocity, None)
+}
+
+/// Variante contextuelle de [`resolve_collision`] (poudreuse dépendante de
+/// l'entité : `fallDistance`, bottes en cuir / tag, accroupi).
+pub(crate) fn resolve_collision_ctx(
+    world: &World,
+    old_pos: Point3<f32>,
+    velocity: Vector3<f32>,
+    ctx: Option<&EntityCollisionContext>,
+) -> (Point3<f32>, bool, Vector3<f32>) {
     let aabb = Aabb::new(old_pos, PLAYER_WIDTH, PLAYER_HEIGHT);
-    let disp = sweep_movement(world, &aabb, velocity);
+    let disp = sweep_movement_ctx(world, &aabb, velocity, ctx);
     let on_ground = velocity.y < 0.0 && disp.y > velocity.y + EPSILON;
 
     // --- Pas automatique (dalles/escaliers ≤ STEP_HEIGHT) ---
@@ -503,7 +590,7 @@ pub(crate) fn resolve_collision(
     let mut total = disp;
     let mut stepped = false;
     if on_ground && (blocked_x || blocked_z) {
-        if let Some(step) = try_step_up(world, old_pos, velocity, disp) {
+        if let Some(step) = try_step_up_ctx(world, old_pos, velocity, disp, ctx) {
             total = step;
             stepped = true;
         }
@@ -529,30 +616,32 @@ fn horizontal_sqr(v: Vector3<f32>) -> f32 {
 /// Le meilleur gain horizontal est retenu, puis on redescend jusqu'à la
 /// hauteur verticale demandée par le tick (`velocity.y`).
 /// `normal` est le déplacement sans montée, pour comparer le gain.
-fn try_step_up(
+fn try_step_up_ctx(
     world: &World,
     pos: Point3<f32>,
     velocity: Vector3<f32>,
     normal: Vector3<f32>,
+    ctx: Option<&EntityCollisionContext>,
 ) -> Option<Vector3<f32>> {
     let aabb = Aabb::new(pos, PLAYER_WIDTH, PLAYER_HEIGHT);
 
     // Sonde 1 : (dx, maxUpStep, dz)
-    let up1 = sweep_movement(
+    let up1 = sweep_movement_ctx(
         world,
         &aabb,
         Vector3::new(velocity.x, STEP_HEIGHT, velocity.z),
+        ctx,
     );
 
     // Sonde 2 : (0, maxUpStep, 0) avec la boîte élargie horizontalement
     let expanded = aabb.expand_towards(velocity.x, 0.0, velocity.z);
-    let up2 = sweep_movement(world, &expanded, Vector3::new(0.0, STEP_HEIGHT, 0.0));
+    let up2 = sweep_movement_ctx(world, &expanded, Vector3::new(0.0, STEP_HEIGHT, 0.0), ctx);
 
     let mut best = up1;
     if up2.y < STEP_HEIGHT {
         // Sonde 3 : avancer à la hauteur dégagée par la sonde 2
         let raised = aabb.offset(up2);
-        let fwd = sweep_movement(world, &raised, Vector3::new(velocity.x, 0.0, velocity.z));
+        let fwd = sweep_movement_ctx(world, &raised, Vector3::new(velocity.x, 0.0, velocity.z), ctx);
         let candidate = fwd + up2;
         if horizontal_sqr(candidate) > horizontal_sqr(best) {
             best = candidate;
@@ -565,10 +654,11 @@ fn try_step_up(
     }
 
     // Redescendre vers la hauteur demandée (bornée par le sol rencontré).
-    let fall = sweep_movement(
+    let fall = sweep_movement_ctx(
         world,
         &aabb.offset(best),
         Vector3::new(0.0, velocity.y - best.y, 0.0),
+        ctx,
     );
     Some(best + fall)
 }
@@ -1452,6 +1542,76 @@ mod tests {
         ] {
             assert_eq!(crate::world::block::property(updated, k), Some(v), "{k}");
         }
+    }
+
+    /// `PowderSnowBlock.getCollisionShape` contextuel : vide sans marche
+    /// possible, plein si l'entité peut marcher dessus (`#powder_snow_walkable_mobs`
+    /// ou bottes en cuir) et se trouve au-dessus, boîte 0..0,9 si chute
+    /// > 2,5 blocs, vide si accroupie.
+    #[test]
+    fn poudreuse_collision_contextuelle() {
+        data();
+        let mut world = flat_world();
+        let powder = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("powder_snow").unwrap(),
+        );
+        world.set_state_world(8, 300, 8, powder);
+
+        let empty = EntityCollisionContext {
+            fall_distance: 0.0,
+            walk_on_powder_snow: false,
+            descending: false,
+            entity_bottom: 301.0,
+        };
+        assert!(
+            block_collision_boxes_for_state_at_ctx(&world, 8, 300, 8, Some(&empty)).is_empty(),
+            "sans bottes : forme vide"
+        );
+        let boots = EntityCollisionContext {
+            walk_on_powder_snow: true,
+            ..empty
+        };
+        assert_eq!(
+            block_collision_boxes_for_state_at_ctx(&world, 8, 300, 8, Some(&boots)),
+            &BOX_FULL,
+            "au-dessus du bloc + bottes : plein"
+        );
+        let inside = EntityCollisionContext {
+            entity_bottom: 300.5,
+            ..boots
+        };
+        assert!(
+            block_collision_boxes_for_state_at_ctx(&world, 8, 300, 8, Some(&inside)).is_empty(),
+            "les pieds dans le bloc : forme vide"
+        );
+        let sneaking = EntityCollisionContext {
+            descending: true,
+            ..boots
+        };
+        assert!(
+            block_collision_boxes_for_state_at_ctx(&world, 8, 300, 8, Some(&sneaking)).is_empty(),
+            "accroupi : traversé"
+        );
+        let falling = EntityCollisionContext {
+            fall_distance: 2.6,
+            ..empty
+        };
+        assert_eq!(
+            block_collision_boxes_for_state_at_ctx(&world, 8, 300, 8, Some(&falling)),
+            &POWDER_SNOW_FALLING_BOX,
+            "chute > 2,5 : boîte 0..0,9"
+        );
+        assert_eq!(POWDER_SNOW_FALLING_BOX[0][4], 0.9);
+
+        // Balayage : bottes → arrêt au sommet (y = 301) ; sans bottes → chute libre.
+        let aabb = Aabb::new(Point3::new(8.5, 301.0, 8.5), PLAYER_WIDTH, PLAYER_HEIGHT);
+        let down = Vector3::new(0.0, -0.5, 0.0);
+        let dy_boots = sweep_movement_ctx(&world, &aabb, down, Some(&boots)).y;
+        assert!(dy_boots.abs() < 1e-6, "bottes bloquent : dy={dy_boots}");
+        let dy_none = sweep_movement_ctx(&world, &aabb, down, Some(&empty)).y;
+        assert!((dy_none + 0.5).abs() < 1e-6, "sans bottes : dy={dy_none}");
+        let dy_sneak = sweep_movement_ctx(&world, &aabb, down, Some(&sneaking)).y;
+        assert!((dy_sneak + 0.5).abs() < 1e-6, "accroupi : dy={dy_sneak}");
     }
 
     /// Mesure reproductible (`#[ignore]`) : balayage de collision d'un joueur

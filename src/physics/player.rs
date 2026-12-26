@@ -1,5 +1,8 @@
 // physics/player.rs - Caméra et état physique du joueur (gravité, mouvement, saut)
-use super::collision::{block_collision_boxes, maybe_back_off_from_edge, resolve_collision, Aabb};
+use super::collision::{
+    block_collision_boxes, maybe_back_off_from_edge, resolve_collision, resolve_collision_ctx,
+    Aabb, EntityCollisionContext,
+};
 use super::{
     EPSILON, GRAVITY, JUMP_VELOCITY, MIN_MOVEMENT_DISTANCE, PLAYER_EYE_HEIGHT,
     PLAYER_EYE_HEIGHT_CROUCHING, PLAYER_EYE_HEIGHT_SWIMMING, PLAYER_HEIGHT,
@@ -536,6 +539,10 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// `Player.tryToStartFallFlying`. Renseigné par `app::gameplay` avant le
     /// tick (la physique ne lit pas l'inventaire).
     pub elytra_fly_enabled: bool,
+    /// `PowderSnowBlock.canEntityWalkOnPowderSnow` pour le joueur : bottes en
+    /// cuir aux pieds (`EquipmentSlot.FEET`), renseigné par `app::gameplay`
+    /// avant le tick, comme `elytra_fly_enabled`.
+    pub wear_leather_boots: bool,
     /// `MobEffects.LEVITATION` actif : interdit démarrage et entretien du vol
     /// (`Player.tryToStartFallFlying`, `LivingEntity.updateFallFlying`).
     pub levitation: bool,
@@ -668,6 +675,19 @@ fn move_relative(velocity: &mut Vector3<f32>, input: Vector3<f32>, amount: f32) 
 }
 
 impl PlayerPhysics {
+    /// `EntityCollisionContext.of(player)` pour les formes dépendantes de
+    /// l'entité (`PowderSnowBlock.getCollisionShape`) : distance de chute,
+    /// bottes en cuir (`canEntityWalkOnPowderSnow`), accroupi (`isDescending`)
+    /// et bas de l'AABB.
+    fn collision_context(&self) -> EntityCollisionContext {
+        EntityCollisionContext {
+            fall_distance: self.fall_distance,
+            walk_on_powder_snow: self.wear_leather_boots,
+            descending: self.sneaking,
+            entity_bottom: self.position.y,
+        }
+    }
+
     pub fn new(spawn_pos: Point3<f32>) -> Self {
         Self {
             position: spawn_pos,
@@ -691,6 +711,7 @@ impl PlayerPhysics {
             fall_fly_ticks: 0,
             fly_dist: 0.0,
             elytra_fly_enabled: false,
+            wear_leather_boots: false,
             levitation: false,
             levitation_level: 0,
             slow_falling: false,
@@ -1327,8 +1348,9 @@ impl PlayerPhysics {
         ) {
             self.velocity = Vector3::new(0.0, 0.0, 0.0);
         }
+        let ctx = self.collision_context();
         let (final_pos, on_ground, disp) =
-            resolve_collision(world, self.position, move_delta);
+            resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
 
         // `Entity.move` annule les composantes bloquées.
         let blocked_x = (disp.x - move_delta.x).abs() > EPSILON;
@@ -1516,16 +1538,19 @@ impl PlayerPhysics {
             }
 
             // 4. Intégration + collision (Vanilla : accélérer → déplacer → traînée).
+            let ctx = self.collision_context();
             let (final_pos, on_ground, disp) =
-                resolve_collision(world, self.position, move_delta);
+                resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
             self.position = final_pos;
             self.on_ground = on_ground;
 
             // Annuler les composantes bloquées par une surface (`Entity.move`).
-            if (disp.x - move_delta.x).abs() > EPSILON {
+            let blocked_x = (disp.x - move_delta.x).abs() > EPSILON;
+            let blocked_z = (disp.z - move_delta.z).abs() > EPSILON;
+            if blocked_x {
                 self.velocity.x = 0.0;
             }
-            if (disp.z - move_delta.z).abs() > EPSILON {
+            if blocked_z {
                 self.velocity.z = 0.0;
             }
             if self.velocity.y < 0.0 && (disp.y - move_delta.y).abs() > EPSILON {
@@ -1533,6 +1558,23 @@ impl PlayerPhysics {
             }
             if self.velocity.y > 0.0 && (disp.y - move_delta.y).abs() > EPSILON {
                 self.velocity.y = 0.0;
+            }
+            // `LivingEntity.handleRelativeFrictionAndCalculateMovement`
+            // (LivingEntity.java:2149-2151) : collision horizontale ou saut
+            // avec les pieds dans la poudreuse et `canEntityWalkOnPowderSnow`
+            // → vitesse verticale portée à 0,2 (escalade du bloc).
+            if !in_water
+                && (blocked_x || blocked_z || input.jump)
+                && self.wear_leather_boots
+                && crate::minecraft_data::block_name(
+                    crate::world::block::block_of_state(world.get_state_world(
+                        self.position.x.floor() as i32,
+                        self.position.y.floor() as i32,
+                        self.position.z.floor() as i32,
+                    )),
+                ) == "powder_snow"
+            {
+                self.velocity.y = 0.2;
             }
 
             // 5. Gravité + traînée (après le déplacement, comme Vanilla).
@@ -1712,7 +1754,9 @@ impl PlayerPhysics {
         ) {
             self.velocity = Vector3::new(0.0, 0.0, 0.0);
         }
-        let (final_pos, on_ground, disp) = resolve_collision(world, self.position, move_delta);
+        let ctx = self.collision_context();
+        let (final_pos, on_ground, disp) =
+            resolve_collision_ctx(world, self.position, move_delta, Some(&ctx));
         self.position = final_pos;
         self.on_ground = on_ground;
         if (disp.x - self.velocity.x).abs() > EPSILON {
@@ -3661,6 +3705,54 @@ mod tests {
         );
         assert!(lev.velocity.y > 0.0);
         assert_eq!(lev.fall_distance, 0.0);
+    }
+
+    /// `PowderSnowBlock.getCollisionShape` côté joueur : avec des bottes en
+    /// cuir (`canEntityWalkOnPowderSnow`), le joueur marche sur la poudreuse ;
+    /// sans bottes ou accroupi (`isDescending`), il traverse le bloc.
+    #[test]
+    fn bottes_en_cuir_marchent_sur_la_poudreuse() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = flat_world();
+        let powder = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("powder_snow").unwrap(),
+        );
+        world.set_state_world(8, 300, 8, powder);
+        world.set_state_world(8, 301, 8, powder);
+
+        let mut boots = PlayerPhysics::new(Point3::new(8.5, 302.0, 8.5));
+        boots.wear_leather_boots = true;
+        for _ in 0..5 {
+            boots.tick(&world, &PlayerInput::default());
+        }
+        assert!(
+            (boots.position.y - 302.0).abs() < 1e-3,
+            "bottes : doit rester au sommet, y={}",
+            boots.position.y
+        );
+        assert!(boots.on_ground);
+
+        let mut bare = PlayerPhysics::new(Point3::new(8.5, 302.0, 8.5));
+        for _ in 0..20 {
+            bare.tick(&world, &PlayerInput::default());
+        }
+        assert!(
+            bare.position.y < 300.5,
+            "sans bottes : doit s'enfoncer, y={}",
+            bare.position.y
+        );
+
+        let mut sneaking = PlayerPhysics::new(Point3::new(8.5, 302.0, 8.5));
+        sneaking.wear_leather_boots = true;
+        sneaking.sneaking = true;
+        for _ in 0..20 {
+            sneaking.tick(&world, &PlayerInput::default());
+        }
+        assert!(
+            sneaking.position.y < 300.5,
+            "accroupi : doit s'enfoncer, y={}",
+            sneaking.position.y
+        );
     }
 
     /// Dolphin's Grace : traînée horizontale dans l'eau portée à 0,96

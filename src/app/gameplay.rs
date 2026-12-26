@@ -6157,6 +6157,16 @@ impl App {
             };
         let elytra_fly_enabled =
             chest_is_elytra && crate::entity::health::elytra_is_fly_enabled(chest.damage);
+        // `PowderSnowBlock.canEntityWalkOnPowderSnow` pour le joueur : bottes
+        // en cuir aux pieds (`EquipmentSlot.FEET`, slot d'armure 0).
+        let feet = self.inventory.slots[crate::inventory::Inventory::armor_slot(0)];
+        let wear_leather_boots = if feet.is_empty() {
+            false
+        } else if feet.item {
+            crate::minecraft_data::item_name_by_id(feet.id as u32) == Some("leather_boots")
+        } else {
+            crate::minecraft_data::block_name(feet.id) == "leather_boots"
+        };
         let levitation_level =
             crate::entity::effect::levitation_level(&self.worlds.effects);
         let levitation = levitation_level > 0;
@@ -6176,6 +6186,7 @@ impl App {
         player.movement_multiplier = movement_multiplier;
         player.jump_power = jump_power;
         player.elytra_fly_enabled = elytra_fly_enabled;
+        player.wear_leather_boots = wear_leather_boots;
         player.levitation = levitation;
         player.levitation_level = levitation_level;
         player.slow_falling = slow_falling;

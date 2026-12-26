@@ -273,7 +273,7 @@ use std::collections::HashMap;
 use crate::entity::effect::{ActiveEffect, ActiveEffects};
 use crate::inventory::ItemStack;
 use crate::minecraft_data::{BucketTag, ItemMeta};
-use crate::physics::collision::sweep_movement;
+use crate::physics::collision::{sweep_movement, sweep_movement_ctx, EntityCollisionContext};
 use crate::physics::collision::{block_collision_boxes_for_state, block_collision_boxes_for_state_at};
 use crate::physics::{self, Aabb, PlayerPhysics, EPSILON};
 use crate::render::entity::variants::{
@@ -4747,6 +4747,12 @@ pub struct Mob {
     /// `Entity.isInPowderSnow` : vrai si l'AABB intersecte de la poudreuse au
     /// dernier `checkInsideBlocks` (remis à faux au début du tick suivant).
     pub in_powder_snow: bool,
+    /// `Entity.wasInPowderSnow` : valeur d'`isInPowderSnow` au début du tick
+    /// courant (`baseTick` : `wasInPowderSnow = isInPowderSnow`).
+    pub was_in_powder_snow: bool,
+    /// `LivingEntity.jumping` : vrai pendant le `travel` du tick où un saut a
+    /// été demandé (`JumpControl.tick`), lu par l'escalade de poudreuse.
+    pub jumping: bool,
     /// Blocs de poudreuse traversés à détruire ce tick (`PowderSnowBlock.
     /// entityInside` : entité en feu + `mobGriefing` + `mayInteract`), drainés
     /// par `app::mobs::update_mobs` (écriture monde + son/particules).
@@ -7506,6 +7512,8 @@ impl Mob {
             pending_wololo_target: None,
             stuck_speed_multiplier: Vector3::new(0.0, 0.0, 0.0),
             in_powder_snow: false,
+            was_in_powder_snow: false,
+            jumping: false,
             pending_powder_snow_breaks: Vec::new(),
             pending_turtle_egg_breaks: Vec::new(),
         };
@@ -8698,6 +8706,62 @@ impl Mob {
     /// `Entity.isInPowderSnow` du dernier tick (`checkInsideBlocks`).
     pub fn is_in_powder_snow(&self) -> bool {
         self.in_powder_snow
+    }
+
+    /// `PowderSnowBlock.canEntityWalkOnPowderSnow(Entity)` : vrai pour les
+    /// espèces du tag `minecraft:powder_snow_walkable_mobs` (lapin, endermite,
+    /// silverfish, renard) ou une entité vivante portant des bottes en cuir.
+    pub fn can_walk_on_powder_snow(&self) -> bool {
+        if matches!(
+            self.kind,
+            MobKind::Rabbit | MobKind::Endermite | MobKind::Silverfish | MobKind::Fox
+        ) {
+            return true;
+        }
+        let feet = self.equipment.feet.stack;
+        if feet.is_empty() {
+            return false;
+        }
+        let name = if feet.item {
+            crate::minecraft_data::item_name_by_id(feet.id as u32)
+        } else {
+            Some(crate::minecraft_data::block_name(feet.id))
+        };
+        name == Some("leather_boots")
+    }
+
+    /// `ClimbOnTopOfPowderSnowGoal.canUse` (ClimbOnTopOfPowderSnowGoal.java:
+    /// 21-28) : `(wasInPowderSnow || isInPowderSnow)` et espèce du tag
+    /// `#powder_snow_walkable_mobs`, puis le bloc au-dessus est de la
+    /// poudreuse ou son `getCollisionShape` (sans contexte) est vide.
+    fn climb_on_powder_snow_can_use(&self, world: &World) -> bool {
+        if !(self.was_in_powder_snow || self.in_powder_snow) {
+            return false;
+        }
+        if !matches!(
+            self.kind,
+            MobKind::Rabbit | MobKind::Endermite | MobKind::Silverfish | MobKind::Fox
+        ) {
+            return false;
+        }
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32 + 1;
+        let bz = self.position.z.floor() as i32;
+        let state = world.get_state_world(bx, by, bz);
+        crate::world::block::block_of_state(state)
+            == crate::world::gen::blocks::BLOCK_POWDER_SNOW
+            || block_collision_boxes_for_state(state).is_empty()
+    }
+
+    /// `EntityCollisionContext.of(mob)` pour [`Mob::move_and_collide`] :
+    /// chute, marche sur la poudreuse, accroupi (jamais pour un mob) et pieds.
+    fn collision_context(&self) -> EntityCollisionContext {
+        EntityCollisionContext {
+            fall_distance: self.fall_distance,
+            walk_on_powder_snow: self.can_walk_on_powder_snow(),
+            descending: false,
+            entity_bottom: self.position.y,
+        }
     }
 
     /// `LivingEntity.isPushable` pour un mob : vivant, non spectateur (aucun
@@ -10471,6 +10535,7 @@ impl Mob {
         // (remis à vrai par `checkInsideBlocks` dans `move` ce tick). Fait
         // après `tick_freeze` qui lit l'état du `move` précédent (écart d'ordre
         // documenté sur `Mob::tick_freeze`).
+        self.was_in_powder_snow = self.in_powder_snow;
         self.in_powder_snow = false;
         self.effects.tick();
         self.sync_absorption_modifier();
@@ -24416,6 +24481,7 @@ impl Mob {
             // `FloatGoal.canUse` : `isInWater && fluidHeight > jumpThreshold
             // || isInLava` (le seuil est approché par `in_water`).
             Goal::Float => in_water || self.in_lava(world),
+            Goal::ClimbOnTopOfPowderSnow => self.climb_on_powder_snow_can_use(world),
             Goal::Stare => {
                 // `EndermanFreezeWhenLookedAt.canUse` (EnderMan.java:393-400) :
                 // cible joueur à ≤ 256 (d²) qui regarde l'enderman.
@@ -25243,6 +25309,7 @@ impl Mob {
     ) -> bool {
         match goal {
             Goal::Float => in_water || self.in_lava(world),
+            Goal::ClimbOnTopOfPowderSnow => self.climb_on_powder_snow_can_use(world),
             Goal::Stare => {
                 self.kind == MobKind::Enderman
                     && player
@@ -26217,6 +26284,11 @@ impl Mob {
             Goal::Float => {
                 self.ai.float_rolled = true;
                 self.ai.float_jump = rand01(&mut self.rng) < FLOAT_SWIM_CHANCE;
+                None
+            }
+            // `ClimbOnTopOfPowderSnowGoal.tick` : `JumpControl.jump()`.
+            Goal::ClimbOnTopOfPowderSnow => {
+                self.ai.jump = true;
                 None
             }
             Goal::Stare => self.run_stare(world, player),
@@ -28399,7 +28471,8 @@ impl Mob {
         // Saut demandé par le chemin (`LivingEntity.jumpFromGround`) : appliqué
         // **avant le déplacement** pour conserver l'apex Vanilla (~1.25 bloc),
         // après la gravité du tick comme `LivingEntity.travel`.
-        if (self.ai.jump || rabbit_jump_now) && self.on_ground && !in_water {
+        let jumped = self.ai.jump || rabbit_jump_now;
+        if jumped && self.on_ground && !in_water {
             // `LivingEntity.getJumpPower` : +0,1 × niveau avec Jump Boost.
             self.velocity.y = crate::physics::player::jump_velocity(
                 &self.effects,
@@ -28410,7 +28483,11 @@ impl Mob {
         }
         self.ai.jump = false;
 
+        // `LivingEntity.jumping` : vrai pendant le `travel` du tick où un saut
+        // a été demandé (`JumpControl.tick`), lu par l'escalade de poudreuse.
+        self.jumping = jumped;
         let moved = self.move_and_collide(world);
+        self.jumping = false;
 
         // Animation de marche Vanilla (`WalkAnimationState.update(f, 0.4)`,
         // f = distance horizontale × 4 bornée à 1).
@@ -28437,7 +28514,8 @@ impl Mob {
             self.velocity = Vector3::new(0.0, 0.0, 0.0);
         }
         let aabb = self.aabb();
-        let disp = sweep_movement(world, &aabb, delta);
+        let ctx = self.collision_context();
+        let disp = sweep_movement_ctx(world, &aabb, delta, Some(&ctx));
 
         let blocked_x = (delta.x - disp.x).abs() > EPSILON;
         let blocked_z = (delta.z - disp.z).abs() > EPSILON;
@@ -28445,7 +28523,7 @@ impl Mob {
         let mut total = disp;
         let mut stepped = false;
         if self.on_ground && (blocked_x || blocked_z) {
-            if let Some(step) = self.try_step_up(world) {
+            if let Some(step) = self.try_step_up(world, &ctx) {
                 total = step;
                 stepped = true;
             }
@@ -28562,6 +28640,21 @@ impl Mob {
                 .velocity
                 .z
                 .clamp(-CLIMB_HORIZONTAL_MAX, CLIMB_HORIZONTAL_MAX);
+        }
+        // `LivingEntity.handleRelativeFrictionAndCalculateMovement`
+        // (LivingEntity.java:2149-2151) : `(horizontalCollision || jumping)`
+        // avec les pieds dans la poudreuse et `canEntityWalkOnPowderSnow`
+        // → vitesse verticale portée à 0,2 (escalade pour sortir du bloc).
+        if (blocked_x || blocked_z || self.jumping) && ctx.walk_on_powder_snow {
+            let fx = self.position.x.floor() as i32;
+            let fy = self.position.y.floor() as i32;
+            let fz = self.position.z.floor() as i32;
+            if crate::minecraft_data::block_name(crate::world::block::block_of_state(
+                world.get_state_world(fx, fy, fz),
+            )) == "powder_snow"
+            {
+                self.velocity.y = CLIMB_VELOCITY;
+            }
         }
         // `Entity.move` → `tryCheckInsideBlocks` : blocs traversés.
         self.refresh_inside_blocks(world);
@@ -28715,25 +28808,40 @@ impl Mob {
     /// Pas automatique simplifié (Vanilla `Entity.collide` / `maxUpStep`) :
     /// monte de `STEP_HEIGHT`, avance horizontalement, redescend. Retenu
     /// seulement si le gain horizontal dépasse le déplacement bloqué.
-    fn try_step_up(&self, world: &World) -> Option<Vector3<f32>> {
+    fn try_step_up(
+        &self,
+        world: &World,
+        ctx: &EntityCollisionContext,
+    ) -> Option<Vector3<f32>> {
         let aabb = self.aabb();
         let step = self.max_up_step();
-        let up = sweep_movement(world, &aabb, Vector3::new(0.0, step, 0.0));
+        let up = sweep_movement_ctx(
+            world,
+            &aabb,
+            Vector3::new(0.0, step, 0.0),
+            Some(ctx),
+        );
         if up.y < step - EPSILON {
             return None; // plafond trop bas
         }
         let raised = aabb.offset(up);
-        let fwd = sweep_movement(
+        let fwd = sweep_movement_ctx(
             world,
             &raised,
             Vector3::new(self.velocity.x, 0.0, self.velocity.z),
+            Some(ctx),
         );
         let gain = fwd.x * fwd.x + fwd.z * fwd.z;
         let normal = self.velocity.x * self.velocity.x + self.velocity.z * self.velocity.z;
         if gain <= normal + 1.0e-6 {
             return None; // pas de gain : inutile de monter
         }
-        let down = sweep_movement(world, &raised.offset(fwd), Vector3::new(0.0, -up.y, 0.0));
+        let down = sweep_movement_ctx(
+            world,
+            &raised.offset(fwd),
+            Vector3::new(0.0, -up.y, 0.0),
+            Some(ctx),
+        );
         Some(up + fwd + down)
     }
 
@@ -30807,6 +30915,58 @@ mod tests {
             cube.tick(&mut world, None);
         }
         assert_eq!(cube.health, before, "immunisé au feu : aucun dégât magma");
+    }
+
+    /// `ClimbOnTopOfPowderSnowGoal` : le lapin (tag
+    /// `#powder_snow_walkable_mobs`) sort d'une colonne de poudreuse en
+    /// sautant (vitesse verticale 0,2 par tick) ; la vache n'a pas ce but et
+    /// reste dedans.
+    #[test]
+    fn escalade_poudreuse_des_mobs_marcheurs() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let powder = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("powder_snow").unwrap(),
+        );
+        world.set_state_world(16, 300, 16, powder);
+        world.set_state_world(16, 301, 16, powder);
+
+        assert!(ai::goals_for(MobKind::Rabbit)
+            .iter()
+            .any(|g| g.goal == ai::Goal::ClimbOnTopOfPowderSnow));
+        assert!(!ai::goals_for(MobKind::Cow)
+            .iter()
+            .any(|g| g.goal == ai::Goal::ClimbOnTopOfPowderSnow));
+
+        let mut rabbit = spawn(MobKind::Rabbit, 16.5, 300.0, 16.5);
+        rabbit.ai.clear_goals();
+        rabbit
+            .ai
+            .goal_selector
+            .add_goal(1, ai::Goal::ClimbOnTopOfPowderSnow);
+        for _ in 0..30 {
+            rabbit.tick(&mut world, None);
+        }
+        assert!(
+            rabbit.position.y > 301.9,
+            "le lapin doit émerger au sommet (y={})",
+            rabbit.position.y
+        );
+
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        for _ in 0..30 {
+            cow.tick(&mut world, None);
+        }
+        assert!(
+            cow.position.y < 300.5,
+            "la vache reste dans la poudreuse (y={})",
+            cow.position.y
+        );
+        assert!(rabbit.can_walk_on_powder_snow());
+        assert!(!cow.can_walk_on_powder_snow());
+        cow.equipment.feet.stack = ItemStack::new_item(crate::minecraft_data::item_id_u16("leather_boots").unwrap(), 1);
+        assert!(cow.can_walk_on_powder_snow(), "bottes en cuir : marche possible");
     }
 
     /// Gel des mobs (`LivingEntity.aiStep` bloc freezing + `canFreeze`) :

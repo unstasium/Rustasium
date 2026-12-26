@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Moteur et IA : poudreuse contextuelle et `ClimbOnTopOfPowderSnowGoal`
+- **Collision contextuelle de la poudreuse** (`physics/collision.rs`) :
+  `EntityCollisionContext` (`fall_distance`, `walk_on_powder_snow`,
+  `descending`, `entity_bottom`) et `block_collision_boxes_for_state_at_ctx` /
+  `sweep_axis_ctx` / `sweep_movement_ctx` / `resolve_collision_ctx`
+  reproduisent `PowderSnowBlock.getCollisionShape` 1.20.1 : forme vide par
+  défaut, boîte `0..0,9` si `fallDistance > 2,5`, forme pleine si l'entité
+  peut marcher sur la poudreuse (`#powder_snow_walkable_mobs` ou bottes en
+  cuir), est au-dessus du bloc (`entityBottom > y + 1 − 1e-5`, comparaison
+  f64 comme Vanilla) et ne descend pas (accroupie). Les balayages sans
+  contexte conservent la forme stockée.
+- **Joueur** (`physics/player.rs`, `app/gameplay.rs`) : champ
+  `wear_leather_boots` (bottes en cuir aux pieds, renseigné depuis
+  l'inventaire) ; avec bottes le joueur marche sur la poudreuse, sans bottes
+  ou accroupi il s'y enfonce. Escalade `handleRelativeFrictionAndCalculateMovement`
+  (vitesse verticale 0,2 en collision horizontale ou saut avec les pieds dans
+  la poudreuse).
+- **Mobs** (`entity/mob.rs`) : `can_walk_on_powder_snow` (lapin, endermite,
+  silverfish, renard ou bottes en cuir), `was_in_powder_snow` (mise à jour
+  `Entity.baseTick`), drapeau `jumping` du tick et escalade à 0,2 avec
+  collision contextuelle dans `move_and_collide` / `try_step_up`.
+- **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
+  `Goal::ClimbOnTopOfPowderSnow` (drapeau JUMP, tick chaque tick) ajouté aux
+  tables du renard (0), du lapin (1), de l'endermite (1) et du silverfish (1) :
+  si le mob était/est dans la poudreuse et que le bloc au-dessus est de la
+  poudreuse ou a une collision vide, il saute chaque tick.
+- **Tests** : `poudreuse_collision_contextuelle`,
+  `bottes_en_cuir_marchent_sur_la_poudreuse`,
+  `escalade_poudreuse_des_mobs_marcheurs`.
+
 ### Moteur : random ticks bornés au carré de simulation et streaming sans balayage global
 - **Random ticks** (`world/tick.rs::random_tick_pass`) : avec un centre de
   simulation connu (jeu normal), la liste des clés est générée directement en

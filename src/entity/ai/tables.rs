@@ -173,10 +173,12 @@ const OCELOT: &[GoalSpec] = &[
     g(11, Goal::LookAtPlayer),
 ];
 
-/// Rabbit.java:93-105. Non portables : ClimbOnTopOfPowderSnowGoal 1,
-/// RabbitAvoidEntityGoal<Wolf/Monster> 4 (inter-entités), RaidGardenGoal 5.
+/// Rabbit.java:93-105. `ClimbOnTopOfPowderSnowGoal` 1 est porté.
+/// Non portables : RabbitAvoidEntityGoal<Wolf/Monster> 4 (inter-entités),
+/// RaidGardenGoal 5.
 const RABBIT: &[GoalSpec] = &[
     g(1, Goal::Float),
+    g(1, Goal::ClimbOnTopOfPowderSnow),
     g(1, Goal::Panic),
     g(2, Goal::Breed),
     g(3, Goal::Tempt),
@@ -273,14 +275,15 @@ const PANDA: &[GoalSpec] = &[
 ];
 
 /// Fox.java:148-183 : table portée (priorités Vanilla, ordre d'insertion).
-/// Non portés (documentés) : `ClimbOnTopOfPowderSnowGoal` 0 (escalade de la
-/// poudreuse spécifique au renard), `FoxStrollThroughVillageGoal` 9
+/// `ClimbOnTopOfPowderSnowGoal` 0 (escalade de la poudreuse) est porté.
+/// Non portés (documentés) : `FoxStrollThroughVillageGoal` 9
 /// (`StrollThroughVillageGoal` villageois approximé seulement) et
 /// `FoxSearchForItemsGoal` 11 (la recherche d'items au sol vit côté app,
 /// `app::mobs::fox_pickup_items`, sans but dédié). Les sélecteurs de cible
 /// sont dans [`super::target_goals_for_fox`].
 const FOX: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(0, Goal::ClimbOnTopOfPowderSnow),
     g(1, Goal::FoxFaceplant),
     g(2, Goal::Panic),
     g(3, Goal::Breed),
@@ -656,10 +659,11 @@ const ENDERMAN: &[GoalSpec] = &[
     g(11, Goal::TakeBlock),
 ];
 
-/// Endermite.java:40-49. Non portables : ClimbOnTopOfPowderSnowGoal 1,
-/// sélecteurs de cible.
+/// Endermite.java:40-49. `ClimbOnTopOfPowderSnowGoal` 1 est porté ;
+/// non portables : sélecteurs de cible.
 const ENDERMITE: &[GoalSpec] = &[
     g(1, Goal::Float),
+    g(1, Goal::ClimbOnTopOfPowderSnow),
     g(2, Goal::MeleeAttack),
     g(3, Goal::Wander),
     g(7, Goal::LookAtPlayer),
@@ -670,10 +674,11 @@ const ENDERMITE: &[GoalSpec] = &[
 /// infestés voisins après blessure, `Mob::hurt_kind_sourced` notifie le
 /// compteur) et `SilverfishMergeWithStoneGoal` 5 (`RandomStrollGoal` 1.0,
 /// intervalle 10, fusion dans un hôte compatible sous `mobGriefing`) sont
-/// portés ; `ClimbOnTopOfPowderSnowGoal` 1 reste non porté (comme les autres
-/// mobs) et les sélecteurs de cible sont dans `T_SILVERFISH`.
+/// portés ; `ClimbOnTopOfPowderSnowGoal` 1 est porté (comme pour les autres
+/// mobs du tag) et les sélecteurs de cible sont dans `T_SILVERFISH`.
 const SILVERFISH: &[GoalSpec] = &[
     g(1, Goal::Float),
+    g(1, Goal::ClimbOnTopOfPowderSnow),
     g(3, Goal::SilverfishWakeFriends),
     g(4, Goal::MeleeAttack),
     g(5, Goal::SilverfishMerge),

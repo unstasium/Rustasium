@@ -267,6 +267,12 @@ pub use behaviors::{
 pub enum Goal {
     /// Vanilla `FloatGoal` : nage vers la surface (`FloatGoal.java:520`).
     Float,
+    /// Vanilla `ClimbOnTopOfPowderSnowGoal` (`ClimbOnTopOfPowderSnowGoal.java`,
+    /// 1.20.1) : un mob du tag `#powder_snow_walkable_mobs` (lapin, endermite,
+    /// silverfish, renard) qui était ou est dans la poudreuse et dont le bloc
+    /// au-dessus est de la poudreuse ou n'a aucune collision saute
+    /// (`JumpControl.jump`, drapeau JUMP), à chaque tick.
+    ClimbOnTopOfPowderSnow,
     /// Vanilla `EnderMan.EndermanFreezeWhenLookedAt` (`EnderMan.java:383`) :
     /// l'enderman se fige tant que le joueur le regarde (≤ 16 blocs).
     Stare,
@@ -472,6 +478,7 @@ impl GoalMeta for Goal {
     fn flags(&self) -> GoalFlags {
         match self {
             Goal::Float => GoalFlags::JUMP,                 // FloatGoal.java:12
+            Goal::ClimbOnTopOfPowderSnow => GoalFlags::JUMP, // ClimbOnTopOfPowderSnowGoal:20
             Goal::Stare => GoalFlags::JUMP | GoalFlags::MOVE, // EnderMan.java:390
             Goal::MeleeAttack => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::Breed => GoalFlags::MOVE | GoalFlags::LOOK,
@@ -544,6 +551,7 @@ impl GoalMeta for Goal {
         matches!(
             self,
             Goal::Float
+                | Goal::ClimbOnTopOfPowderSnow
                 | Goal::MeleeAttack
                 | Goal::Swell
                 | Goal::RandomLookAround
