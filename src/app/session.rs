@@ -201,6 +201,11 @@ impl App {
             .as_list()
             .is_some_and(|list| !list.is_empty())
             .then(|| crate::minecraft_data::tag_to_hex(&effects_tag));
+        let attributes_tag = self.player_attributes.to_nbt();
+        let attributes_nbt = attributes_tag
+            .as_list()
+            .is_some_and(|list| !list.is_empty())
+            .then(|| crate::minecraft_data::tag_to_hex(&attributes_tag));
         let player = self.player.as_ref();
         saves::PlayerSave {
             format: saves::PLAYER_SAVE_FORMAT,
@@ -225,6 +230,7 @@ impl App {
                 xp_seed: self.worlds.xp_seed,
             },
             effects_nbt,
+            attributes_nbt,
             inventory,
         }
     }
@@ -496,6 +502,7 @@ impl App {
         // Nouveau monde : vie remise à plein (`PlayerHealth` ne survit pas au
         // chargement d'un autre monde).
         self.player_health.reset();
+        self.player_attributes = crate::entity::attributes::AttributeMap::new();
         self.scoreboard_criteria.reset();
         self.player_elytra_rot = [0.0; 3];
         self.player = Some(player);
@@ -540,8 +547,23 @@ impl App {
                 player_save.experience.total,
             );
             self.worlds.xp_seed = player_save.experience.xp_seed;
+            if let Some(tag) = player_save
+                .attributes_nbt
+                .as_deref()
+                .and_then(crate::minecraft_data::hex_to_tag)
+            {
+                self.player_load_attributes_nbt(&tag);
+            }
             self.player_health
                 .restore_from_saved(&player_save.health, &self.worlds.effects);
+            // `restore_from_saved` repart d'un `PlayerHealth::new` : réapplique
+            // la base `MAX_HEALTH` de l'attribut (et Health Boost) puis borne
+            // les PV restaurés au maximum effectif.
+            self.sync_player_max_health();
+            self.player_health.health = self
+                .player_health
+                .health
+                .clamp(0.0, self.player_health.max_health());
             self.player_health
                 .food
                 .set_food_level(player_save.food.food_level);

@@ -32,6 +32,7 @@ use cgmath::{Point3, Vector3};
 
 pub mod ai;
 pub mod armor_stand;
+pub mod attributes;
 pub mod boss;
 pub mod breath;
 pub mod breeding;

@@ -3881,12 +3881,14 @@ impl App {
         // le champ `worlds.xp_seed` (et jamais réécrit à l'export Java).
         self.worlds.xp_seed = player.raw.get("XpSeed").and_then(|tag| tag.as_i32());
         self.worlds.effects = player.active_effects();
-        // Attributs d'effets importés (Health Boost / Résistance) : la vie
-        // Java peut dépasser 20 avec Health Boost.
-        self.player_health.set_max_health(
-            crate::entity::health::PLAYER_MAX_HEALTH
-                + crate::entity::effect::health_boost_bonus(&self.worlds.effects),
-        );
+        // Attributs du joueur (`LivingEntity.readAdditionalSaveData` :
+        // `Attributes`) puis Health Boost/Résistance des effets : la vie Java
+        // peut dépasser 20.
+        self.player_attributes = crate::entity::attributes::AttributeMap::new();
+        if let Some(tag) = player.raw.get("Attributes") {
+            self.player_load_attributes_nbt(tag);
+        }
+        self.sync_player_max_health();
         self.player_health.set_resistance_multiplier(
             crate::entity::effect::resistance_damage_multiplier(&self.worlds.effects),
         );

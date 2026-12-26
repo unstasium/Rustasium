@@ -5825,8 +5825,21 @@ impl App {
         } else {
             1.0
         };
+        // `MOVEMENT_SPEED` joueur (`Player.createAttributes` 0.1 ; instance
+        // `/attribute` prioritaire) ramené au multiplicateur relatif à 0.1.
+        let base_speed = match self
+            .player_attributes
+            .instances
+            .get(&crate::entity::attributes::Attribute::MovementSpeed)
+        {
+            Some(inst) => inst.value() as f32,
+            None => 0.1,
+        };
+        let attr_speed_factor = base_speed / 0.1;
         let movement_multiplier =
-            crate::physics::player::movement_multiplier(&self.worlds.effects) * frost_factor;
+            crate::physics::player::movement_multiplier(&self.worlds.effects)
+                * attr_speed_factor
+                * frost_factor;
         let jump_power = crate::physics::player::jump_velocity(
             &self.worlds.effects,
             physics::JUMP_VELOCITY,
@@ -6036,17 +6049,20 @@ impl App {
     /// Recopie l'armure et les EPF de l'inventaire dans `PlayerHealth`
     /// (contexte lu par les dégâts de mobs/projectiles hors gameplay).
     pub fn sync_armor_context(&mut self) {
-        let points = self.inventory.armor_points() as f32;
-        let toughness = self.inventory.armor_toughness();
+        // `ARMOR`/`ARMOR_TOUGHNESS` effectifs : attribut (base + modificateurs
+        // `/attribute`) + équipement de l'inventaire, bornés par l'attribut.
+        let points = self
+            .player_attribute_value(crate::entity::attributes::Attribute::Armor)
+            .unwrap_or_else(|| self.inventory.armor_points() as f64) as f32;
+        let toughness = self
+            .player_attribute_value(crate::entity::attributes::Attribute::ArmorToughness)
+            .unwrap_or_else(|| self.inventory.armor_toughness() as f64) as f32;
         let epf = self.inventory.armor_epf_all();
         self.player_health.set_armor_context(points, toughness, epf);
         // Attributs d'effets (Health Boost / Résistance) : recalculés ici pour
         // que les dégâts hors `update_environment` (mobs, projectiles) voient
         // les mêmes valeurs que `LivingEntity.getMaxHealth` / Résistance.
-        self.player_health.set_max_health(
-            crate::entity::health::PLAYER_MAX_HEALTH
-                + crate::entity::effect::health_boost_bonus(&self.worlds.effects),
-        );
+        self.sync_player_max_health();
         self.player_health.set_resistance_multiplier(
             crate::entity::effect::resistance_damage_multiplier(&self.worlds.effects),
         );
@@ -7044,8 +7060,7 @@ impl App {
         // `setHealth(1.0F)` + `removeAllEffects()` + les trois effets exacts.
         self.player_health.apply_totem();
         self.clear_player_effects();
-        self.player_health
-            .set_max_health(crate::entity::health::PLAYER_MAX_HEALTH);
+        self.sync_player_max_health();
         self.player_health.set_resistance_multiplier(1.0);
         for effect in crate::entity::health::totem_effects() {
             // `AbsoptionMobEffect.addAttributeModifiers` crédite les 8 points
@@ -8909,8 +8924,7 @@ impl App {
             // `AbsoptionMobEffect.removeAttributeModifiers` : plus d'absorption.
             self.player_health.set_absorption(0.0);
             // Retrait de Health Boost / Résistance (attributs recalculés).
-            self.player_health
-                .set_max_health(crate::entity::health::PLAYER_MAX_HEALTH);
+            self.sync_player_max_health();
             self.player_health.set_resistance_multiplier(1.0);
             // `LocalPlayer.removeEffectNoUpdate(CONFUSION)` : warp remis à zéro.
             if let Some(player) = &mut self.player {

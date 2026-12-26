@@ -278,6 +278,13 @@ pub enum ArgumentType {
     /// `FunctionArgument.functions()` : fonction (`ns:chemin`) ou tag de
     /// fonctions (`#ns:tag`), normalisé (namespace `minecraft` par défaut).
     Function,
+    /// `ResourceArgument.resource(Registries.ATTRIBUTE)` de `/attribute` :
+    /// identifiant d'attribut du registre 1.20.1 (`minecraft:generic.*`,
+    /// `minecraft:zombie.spawn_reinforcements`, `minecraft:horse.jump_strength`).
+    Attribute,
+    /// `UuidArgument.uuid()` de `/attribute` : UUID `8-4-4-4-12` (groupes plus
+    /// courts acceptés comme `UUID.fromString`), stocké en texte normalisé.
+    Uuid,
 }
 
 /// Heightmaps acceptés par `HeightmapTypeArgument` (`Heightmap.Types`
@@ -1546,6 +1553,52 @@ impl ArgumentType {
                     full
                 }))
             }
+            ArgumentType::Attribute => {
+                // `ResourceArgument.resource(Registries.ATTRIBUTE)` :
+                // `ResourceLocation.read` puis résolution immédiate du registre.
+                let location = reader.read_resource_location_checked()?;
+                let full = format!("{}:{}", location.namespace, location.path);
+                if crate::entity::attributes::Attribute::from_id(&full).is_some() {
+                    Ok(ArgValue::Str(full))
+                } else {
+                    Err(reader.error(format!(
+                        "Can't find element '{}' of type 'minecraft:attribute'",
+                        full
+                    )))
+                }
+            }
+            ArgumentType::Uuid => {
+                // `UuidArgument.parse` : lit `[-A-Fa-f0-9]+` puis
+                // `UUID.fromString` ; échec = `argument.uuid.invalid` sans
+                // contexte (`SimpleCommandExceptionType.create`).
+                let start = reader.cursor();
+                let mut raw = String::new();
+                while let Some(c) = reader.peek() {
+                    if c == '-' || c.is_ascii_hexdigit() {
+                        raw.push(c);
+                        reader.skip();
+                    } else {
+                        break;
+                    }
+                }
+                let _ = start;
+                match crate::entity::attributes::parse_uuid(&raw) {
+                    Some(uuid) => Ok(ArgValue::Str(
+                        crate::entity::attributes::format_uuid(uuid),
+                    )),
+                    None => {
+                        // `UuidArgument` ne consomme pas le curseur en échec.
+                        reader.set_cursor(start);
+                        Err(CommandSyntaxException::simple(
+                            if crate::minecraft_data::lang("argument.uuid.invalid").is_empty() {
+                                "Invalid UUID".to_string()
+                            } else {
+                                crate::minecraft_data::lang("argument.uuid.invalid").to_string()
+                            },
+                        ))
+                    }
+                }
+            }
         }
     }
 
@@ -1670,6 +1723,14 @@ impl ArgumentType {
                 suggest_resources(&names, partial)
             }
             ArgumentType::MobEffect => suggest_resources(&mob_effect_names(), partial),
+            ArgumentType::Attribute => {
+                let names: Vec<String> = crate::entity::attributes::Attribute::ALL
+                    .iter()
+                    .map(|a| a.id().to_string())
+                    .collect();
+                suggest_resources(&names, partial)
+            }
+            ArgumentType::Uuid => Vec::new(),
             ArgumentType::Enchantment => suggest_resources(&enchantment_names(), partial),
             ArgumentType::Sound => suggest_resources(&sound_names(), partial),
             // `ComponentArgument` n'a pas de suggestions (saisie libre).

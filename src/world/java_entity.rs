@@ -2263,6 +2263,12 @@ pub fn apply_entity_base_nbt(raw: &Tag, mob: &mut Mob) {
     if let Some(flag) = raw.get("Invulnerable").and_then(nbt_bool) {
         mob.invulnerable = flag;
     }
+    // `LivingEntity.readAdditionalSaveData` : `Attributes` (liste de
+    // compounds `Name`/`Base`/`Modifiers`, filtrés sur les attributs fournis
+    // par l'espèce comme `AttributeMap.load`/`getInstance`).
+    if let Some(attributes) = raw.get("Attributes") {
+        mob.load_attributes_nbt(attributes);
+    }
 }
 
 /// Remplit [`Mob::variants`] depuis le NBT Java d'une entité **du type du
@@ -2928,6 +2934,9 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
         rotation_tag(engine_yaw_to_java(mob.yaw), mob.head_pitch),
     );
     nbt.set("Health", Tag::Float(mob.health));
+    // `LivingEntity.addAdditionalSaveData` : `Attributes` (`AttributeMap.save`
+    // écrit les instances créées — liste vide si aucune).
+    nbt.set("Attributes", mob.attributes.to_nbt());
     nbt.set("OnGround", Tag::Byte(mob.on_ground as i8));
     // `Entity.addAdditionalSaveData` (`Entity.java:1586`).
     nbt.set("FallDistance", Tag::Float(mob.fall_distance));

@@ -675,6 +675,9 @@ struct App {
     /// (`app/frame.rs` → `player_health.apply_damage`), mort à 0 PV gérée par
     /// [`App::check_player_death`] (mêmes effets que `/kill`).
     player_health: entity::health::PlayerHealth,
+    /// Attributs du joueur (`Player.createAttributes` + instances créées par
+    /// `/attribute` ou le NBT `Attributes`, cf. `entity::attributes`).
+    player_attributes: entity::attributes::AttributeMap,
     /// État joueur Java importé (inventaire d'origine, pour préserver le NBT
     /// des piles inchangées lors de l'export). `None` pour un monde natif.
     java_player_source: Option<world::java_player::JavaPlayerState>,

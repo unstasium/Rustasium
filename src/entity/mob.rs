@@ -293,6 +293,7 @@ use super::ai::targeting::{
 use super::ai::{
     self, behaviors, GoalFlags, GoalMeta, GoalRuntime, GoalSelector, Sensing, TargetAlert,
 };
+use super::attributes::{self, Attribute, AttributeModifier};
 use super::breeding;
 use super::pathfinding::{Node, PathNavigation};
 use super::registry::MobKind;
@@ -4366,6 +4367,11 @@ pub struct Mob {
     /// villageois zombies en ont besoin ici (faiblesse / force / nausée), mais
     /// le champ est générique et tické pour tous les mobs.
     pub effects: ActiveEffects,
+    /// Attributs modifiés/lus (`LivingEntity.attributes` : `AttributeMap`),
+    /// instanciés à la demande depuis les valeurs par défaut de l'espèce
+    /// (`entity::attributes`). Vide tant qu'aucune commande/NBT n'a touché un
+    /// attribut.
+    pub attributes: super::attributes::AttributeMap,
     /// `LivingEntity.absorptionAmount` : points d'absorption restants
     /// (`AbsoptionMobEffect` : `4 × (amplificateur + 1)`), encaissés avant
     /// les PV par [`Mob::hurt_kind`].
@@ -6230,7 +6236,7 @@ impl Mob {
     /// `TargetGoal.getFollowDistance()` = `FOLLOW_RANGE × facteur` (0.5 pour
     /// `PolarBearAttackPlayersGoal`, 0.25 pour `LlamaAttackWolfGoal`).
     fn target_follow_distance(&self, follow_factor: f32) -> f64 {
-        ai::follow_range(self.kind) as f64 * follow_factor as f64
+        self.follow_range() as f64 * follow_factor as f64
     }
 
     /// `NearestAttackableTargetGoal.targetConditions` :
@@ -6441,7 +6447,7 @@ impl Mob {
         let victim_snap = view.find(victim_id);
         let self_id = EntityId::mob(self.uid);
         let self_snap = self.target_self_snapshot(world, view);
-        let follow = ai::follow_range(self.kind);
+        let follow = self.follow_range();
         let search = position_centered_aabb(self.position, follow, 10.0, follow);
         view.for_each_in_aabb(&search, |other| {
             if other.id == self_id || !other.alive {
@@ -6763,19 +6769,19 @@ impl Mob {
                     }
                     return false;
                 }
-                let follow = ai::follow_range(self.kind) as f64;
+                let follow = self.follow_range() as f64;
                 self.target_goal_base_continue(
                     goal, true, follow, world, player, view, difficulty,
                 )
             }
             TargetGoalKind::OwnerHurtBy | TargetGoalKind::OwnerHurtTarget => {
-                let follow = ai::follow_range(self.kind) as f64;
+                let follow = self.follow_range() as f64;
                 self.target_goal_base_continue(
                     goal, false, follow, world, player, view, difficulty,
                 )
             }
             TargetGoalKind::DefendVillage => {
-                let follow = ai::follow_range(self.kind) as f64;
+                let follow = self.follow_range() as f64;
                 self.target_goal_base_continue(
                     goal, false, follow, world, player, view, difficulty,
                 )
@@ -6849,7 +6855,7 @@ impl Mob {
                 if spec.alert_others_of_same_type {
                     let self_id = EntityId::mob(self.uid);
                     let self_kind = self.kind;
-                    let follow = ai::follow_range(self_kind);
+                    let follow = self.follow_range();
                     let search = position_centered_aabb(self.position, follow, 10.0, follow);
                     view.for_each_in_aabb(&search, |other| {
                         if other.id == self_id || !other.alive {
@@ -7086,6 +7092,7 @@ impl Mob {
                 None
             },
             effects: ActiveEffects::default(),
+            attributes: super::attributes::AttributeMap::new(),
             absorption: 0.0,
             absorption_effect_amplifier: None,
             pending_villager_converted: false,
@@ -8789,11 +8796,11 @@ impl Mob {
         }
     }
 
-    /// `LivingEntity.getMaxHealth()` : `MAX_HEALTH` de `createAttributes`
-    /// (les chevaux tirent leur propre valeur à la naissance) + Health Boost
-    /// (`+4 × niveau`, `HealthBoostMobEffect`).
-    pub fn max_health(&self) -> f32 {
-        let base = if self.kind == MobKind::Wolf && self.tame {
+    /// Base par défaut de `MAX_HEALTH` (`createAttributes`, chevaux tirés à la
+    /// naissance, tailles Slime, panda faible, loup apprivoisé) **sans** effets
+    /// ni attribut modifié.
+    pub fn base_max_health(&self) -> f32 {
+        if self.kind == MobKind::Wolf && self.tame {
             // `Wolf.setTame(true)` : `MAX_HEALTH` de base 20 (8 sinon).
             20.0
         } else if is_horse_like(self.kind) || self.kind == MobKind::Camel {
@@ -8807,6 +8814,141 @@ impl Mob {
             10.0
         } else {
             self.kind.max_health()
+        }
+    }
+
+    /// L'entité fournit-elle cet attribut (`AttributeMap.hasAttribute` :
+    /// fournisseur de l'espèce ou instance créée) ?
+    pub fn has_attribute(&self, attr: Attribute) -> bool {
+        self.attributes.has_instance(attr) || attributes::mob_has_default_attribute(self.kind, attr)
+    }
+
+    /// Valeur de base par défaut de l'attribut avant toute instance
+    /// (`AttributeSupplier.getValue` / `getBaseValue`) ; `None` si l'espèce ne
+    /// fournit pas l'attribut.
+    pub fn default_attribute_base(&self, attr: Attribute) -> Option<f64> {
+        if !attributes::mob_has_default_attribute(self.kind, attr) {
+            return None;
+        }
+        Some(match attr {
+            Attribute::MaxHealth => self.base_max_health() as f64,
+            Attribute::FollowRange => behaviors::follow_range(self.kind) as f64,
+            Attribute::KnockbackResistance => attributes::mob_knockback_resistance_default(self.kind),
+            Attribute::MovementSpeed => self.base_movement_speed() as f64,
+            Attribute::FlyingSpeed => self.kind.flying_speed() as f64,
+            Attribute::AttackDamage => {
+                if self.is_slime() {
+                    // `Slime.setSize` : `ATTACK_DAMAGE` = taille.
+                    self.size.clamp(1, 127) as f64
+                } else if self.kind == MobKind::Phantom {
+                    (PHANTOM_ATTACK_DAMAGE_BASE + self.phantom_size() as f32) as f64
+                } else if matches!(self.kind, MobKind::Hoglin | MobKind::Zoglin) && self.baby {
+                    // `HoglinBase` / `Zoglin.setBaby` : 0.5 pour un bébé.
+                    0.5
+                } else {
+                    attributes::mob_attack_damage_default(self.kind)?
+                }
+            }
+            Attribute::AttackKnockback => attributes::mob_attack_knockback_default(self.kind),
+            Attribute::Armor => {
+                if self.kind == MobKind::MagmaCube {
+                    // `MagmaCube.setSize` : `ARMOR` = taille × 3.
+                    self.size.clamp(1, 127) as f64 * 3.0
+                } else if self.kind == MobKind::Rabbit
+                    && self.variants.rabbit == Some(crate::render::entity::variants::RabbitVariant::Killer)
+                {
+                    // `Rabbit.setVariant(EVIL)` : `ARMOR` 8.
+                    8.0
+                } else {
+                    attributes::mob_armor_default(self.kind)
+                }
+            }
+            Attribute::ArmorToughness => 0.0,
+            Attribute::SpawnReinforcements => 0.0,
+            Attribute::JumpStrength => self.horse_jump_strength as f64,
+            Attribute::AttackSpeed | Attribute::Luck => unreachable!("attributs joueur"),
+        })
+    }
+
+    /// `LivingEntity.getAttributeBaseValue` : instance si créée, sinon défaut
+    /// de l'espèce.
+    pub fn attribute_base(&self, attr: Attribute) -> Option<f64> {
+        if let Some(inst) = self.attributes.instances.get(&attr) {
+            return Some(inst.base);
+        }
+        self.default_attribute_base(attr)
+    }
+
+    /// `LivingEntity.getAttributeValue` : instance si créée, sinon défaut de
+    /// l'espèce ; sans les effets appliqués par le moteur hors carte
+    /// (Health Boost, Vitesse/Lenteur, Force/Faiblesse), voir
+    /// [`Self::effective_attribute`].
+    pub fn attribute_value(&self, attr: Attribute) -> Option<f64> {
+        if let Some(inst) = self.attributes.instances.get(&attr) {
+            return Some(inst.value());
+        }
+        let base = self.default_attribute_base(attr)?;
+        Some(attr.sanitize(base))
+    }
+
+    /// Valeur effective telle que `/attribute get` la renvoie, effets de statut
+    /// du moteur compris (Health Boost sur `MAX_HEALTH`, Vitesse/Lenteur sur
+    /// `MOVEMENT_SPEED`, Force/Faiblesse sur `ATTACK_DAMAGE`).
+    pub fn effective_attribute(&self, attr: Attribute) -> Option<f64> {
+        if !self.has_attribute(attr) {
+            return None;
+        }
+        Some(match attr {
+            Attribute::MaxHealth => self.max_health() as f64,
+            Attribute::MovementSpeed => self.movement_speed() as f64,
+            Attribute::AttackDamage => {
+                let value = self.attribute_value(attr)?;
+                (value
+                    + crate::entity::effect::attack_damage_modifier(&self.effects) as f64)
+                    .max(0.0)
+            }
+            _ => self.attribute_value(attr)?,
+        })
+    }
+
+    /// `AttributeMap.getInstance` + `setBaseValue` (`/attribute … base set`).
+    /// Renvoie faux si l'entité ne fournit pas l'attribut.
+    pub fn set_attribute_base(&mut self, attr: Attribute, value: f64) -> bool {
+        let Some(default) = self.default_attribute_base(attr) else {
+            return false;
+        };
+        self.attributes.set_base(attr, default, value);
+        true
+    }
+
+    /// `AttributeInstance.addPermanentModifier` via la carte.
+    pub fn add_attribute_modifier(&mut self, attr: Attribute, modifier: AttributeModifier) -> bool {
+        let Some(default) = self.default_attribute_base(attr) else {
+            return false;
+        };
+        self.attributes.add_permanent_modifier(attr, default, modifier)
+    }
+
+    /// `AttributeInstance.removePermanentModifier`.
+    pub fn remove_attribute_modifier(&mut self, attr: Attribute, uuid: [i32; 4]) -> bool {
+        self.attributes.remove_permanent_modifier(attr, uuid)
+    }
+
+    /// `AttributeMap.load` filtré sur les attributs fournis par l'espèce.
+    pub fn load_attributes_nbt(&mut self, tag: &Tag) {
+        let kind = self.kind;
+        self.attributes
+            .load_nbt_filtered(tag, |attr| attributes::mob_has_default_attribute(kind, attr));
+    }
+
+    /// `LivingEntity.getMaxHealth()` : `MAX_HEALTH` de `createAttributes`
+    /// (les chevaux tirent leur propre valeur à la naissance ; instance
+    /// modifiée par `/attribute` prioritaire) + Health Boost
+    /// (`+4 × niveau`, `HealthBoostMobEffect`).
+    pub fn max_health(&self) -> f32 {
+        let base = match self.attributes.instances.get(&Attribute::MaxHealth) {
+            Some(inst) => inst.value() as f32,
+            None => self.base_max_health(),
         };
         base + crate::entity::effect::health_boost_bonus(&self.effects)
     }
@@ -18079,7 +18221,7 @@ impl Mob {
         };
         let target = Vector3::new(p.position.x, p.position.y, p.position.z);
         let d2 = self.distance_sq_to_player(p);
-        let follow = ai::follow_range(self.kind);
+        let follow = self.follow_range();
         if d2 > follow * follow {
             self.stop_crossbow();
             self.ai.crossbow_acquired = false;
@@ -18983,7 +19125,7 @@ impl Mob {
             st.warmup -= 1;
             if st.warmup == 0 {
                 let target = player.filter(|p| {
-                    self.distance_to_player(p) <= ai::follow_range(self.kind)
+                    self.distance_to_player(p) <= self.follow_range()
                 });
                 match st.current_spell {
                     SPELL_FANGS => {
@@ -19038,7 +19180,7 @@ impl Mob {
         // (priorité 2) garde la main si le joueur est à ≤ 8 blocs.
         let target_alive = player
             .map(|p| {
-                self.distance_to_player(p) <= ai::follow_range(self.kind)
+                self.distance_to_player(p) <= self.follow_range()
                     && self.distance_to_player(p) > ai::avoid_range(self.kind)
             })
             .unwrap_or(false);
@@ -19162,7 +19304,7 @@ impl Mob {
         // `SpellcasterUseSpellGoal.canUse` : cible vivante à portée, pas
         // d'incantation en cours, `tickCount >= nextAttackTickCount`.
         let in_range = player
-            .map(|p| self.distance_to_player(p) <= ai::follow_range(self.kind))
+            .map(|p| self.distance_to_player(p) <= self.follow_range())
             .unwrap_or(false);
         if in_range {
             // Priorité 4 : `IllusionerMirrorSpellGoal`, seulement sans
@@ -19483,7 +19625,7 @@ impl Mob {
             self.stop_blaze();
             return (false, None);
         };
-        let follow = ai::follow_range(self.kind);
+        let follow = self.follow_range();
         let d2 = self.distance_sq_to_player(p);
         if d2 > follow * follow {
             self.stop_blaze();
@@ -19616,7 +19758,7 @@ impl Mob {
     ) -> Option<f32> {
         let target_player = player.filter(|p| {
             (p.position.y - self.position.y).abs() <= GHAST_TARGET_Y_RANGE
-                && self.distance_to_player(p) <= ai::follow_range(self.kind)
+                && self.distance_to_player(p) <= self.follow_range()
         });
         // `RandomFloatAroundGoal.canUse` : pas de destination, arrivée < 1 ou
         // destination > 60 blocs.
@@ -20073,7 +20215,7 @@ impl Mob {
         };
         let target = Vector3::new(p.position.x, p.position.y, p.position.z);
         let d2 = self.distance_sq_to_player(p);
-        let follow = ai::follow_range(self.kind);
+        let follow = self.follow_range();
         if d2 > follow * follow {
             self.stop_ranged_attack();
             return false;
@@ -20330,7 +20472,7 @@ impl Mob {
                     self.stop_ranged_attack();
                     return false;
                 };
-                if self.distance_to_player(p) > ai::follow_range(self.kind) {
+                if self.distance_to_player(p) > self.follow_range() {
                     self.stop_ranged_attack();
                     return false;
                 }
@@ -23086,7 +23228,7 @@ impl Mob {
                 MobKind::Drowned => {
                     let armed = self.holds_trident();
                     let in_range = player
-                        .map(|p| self.distance_to_player(p) <= ai::follow_range(self.kind))
+                        .map(|p| self.distance_to_player(p) <= self.follow_range())
                         .unwrap_or(false);
                     armed && in_range
                 }
@@ -23612,7 +23754,7 @@ impl Mob {
                     self.holds_trident()
                         && player
                             .map(|p| {
-                                self.distance_to_player(p) <= ai::follow_range(self.kind)
+                                self.distance_to_player(p) <= self.follow_range()
                             })
                             .unwrap_or(false)
                 }
@@ -24496,7 +24638,7 @@ impl Mob {
                     Some(v) => v.find(id).is_some_and(|t| {
                         t.alive
                             && (t.position - self.position).magnitude2()
-                                <= ai::follow_range(self.kind).powi(2)
+                                <= self.follow_range().powi(2)
                     }),
                     // Sans vue (tests isolés), la cible mob du sélecteur est
                     // maintenue par ses buts (`canContinueToUse`).
@@ -24511,7 +24653,7 @@ impl Mob {
             return true;
         }
         let Some(p) = player else { return false };
-        if self.distance_to_player(p) > ai::follow_range(self.kind) {
+        if self.distance_to_player(p) > self.follow_range() {
             return false;
         }
         match self.kind {
@@ -24645,11 +24787,10 @@ impl Mob {
         None
     }
 
-    /// `MOVEMENT_SPEED` effectif : `EnderMan.setTarget` ajoute le modificateur
-    /// `SPEED_MODIFIER_ATTACKING` (+0.15, EnderMan.java:74) tant qu'il a une
-    /// cible. Les autres espèces gardent `MobKind::speed`.
-    pub fn movement_speed(&self) -> f32 {
-        let base = if self.is_slime() {
+    /// Base par défaut de `MOVEMENT_SPEED` (sans effets Speed/Slowness ni
+    /// instance modifiée) : variantes d'espèce déjà portées par le moteur.
+    pub fn base_movement_speed(&self) -> f32 {
+        if self.is_slime() {
             // `Slime.setSize` : `MOVEMENT_SPEED = 0.2 + 0.1 × taille`.
             behaviors::slime_speed(self.size.clamp(1, 127))
         } else if self.kind == MobKind::Enderman && self.is_creepy() {
@@ -24673,10 +24814,27 @@ impl Mob {
             self.kind.speed() * 0.66
         } else {
             self.kind.speed()
+        }
+    }
+
+    /// `MOVEMENT_SPEED` effectif : base d'espèce (ou instance `/attribute`) +
+    /// effets Speed / Slowness (`MobEffectMovementSpeed` : +20 % / −15 % par
+    /// niveau, MULTIPLY_TOTAL).
+    pub fn movement_speed(&self) -> f32 {
+        let base = match self.attributes.instances.get(&Attribute::MovementSpeed) {
+            Some(inst) => inst.value() as f32,
+            None => self.base_movement_speed(),
         };
-        // Effets Speed / Slowness (`MobEffectMovementSpeed` : +20 % / −15 %
-        // par niveau sur `MOVEMENT_SPEED`).
         base * crate::physics::player::movement_multiplier(&self.effects)
+    }
+
+    /// `LivingEntity.getAttributeValue(FOLLOW_RANGE)` : portée de poursuite
+    /// effective (instance `/attribute` prioritaire sur `MobKind`).
+    pub fn follow_range(&self) -> f32 {
+        match self.attributes.instances.get(&Attribute::FollowRange) {
+            Some(inst) => inst.value() as f32,
+            None => behaviors::follow_range(self.kind),
+        }
     }
 
     /// Dégâts de mêlée avec Force/Faiblesse (`ATTACK_DAMAGE`, `ADDITION` :
@@ -25387,7 +25545,7 @@ impl Mob {
         let speed = behaviors::slime_speed(self.size);
         let target_snapshot = self.current_target_snapshot(view, player);
         let target = target_snapshot.as_ref().map(|t| t.position);
-        let follow = ai::follow_range(self.kind);
+        let follow = self.follow_range();
         let attacking = target
             .map(|t| (t - self.position).magnitude2() <= follow * follow)
             .unwrap_or(false);
@@ -25872,10 +26030,14 @@ impl Mob {
     }
 
     /// `Attributes.FLYING_SPEED` effectif (blocs/tick) : `MobKind::flying_speed`
-    /// (défaut 0.4 ; Bee/Wither 0.6 ; Parrot 0.4). Lu par `FlyingMoveControl`
-    /// tant que le mob n'est pas au sol (`FlyingMoveControl.java:29-33`).
+    /// (défaut 0.4 ; Bee/Wither 0.6 ; Parrot 0.4) ou instance `/attribute`.
+    /// Lu par `FlyingMoveControl` tant que le mob n'est pas au sol
+    /// (`FlyingMoveControl.java:29-33`).
     pub fn flying_speed(&self) -> f32 {
-        self.kind.flying_speed()
+        match self.attributes.instances.get(&Attribute::FlyingSpeed) {
+            Some(inst) => inst.value() as f32,
+            None => self.kind.flying_speed(),
+        }
     }
 
     /// `Entity.isNoGravity()` (Entity.java:1098-1100).

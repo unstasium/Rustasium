@@ -222,6 +222,7 @@ impl App {
             sleep: crate::entity::sleep::SleepState::new(),
             sleep_last_hurt: 0,
             player_health: crate::entity::health::PlayerHealth::new(),
+            player_attributes: crate::entity::attributes::AttributeMap::new(),
             scoreboard_criteria: crate::world::scoreboard::ScoreboardCriteriaTracker::new(),
             java_player_source: None,
             java_block_entity_raw: std::collections::HashMap::new(),
@@ -569,4 +570,175 @@ mod tests {
         }
     }
 
+}
+
+impl App {
+    /// Base par défaut d'un attribut du joueur (`Player.createAttributes`) ;
+    /// `None` si le joueur ne possède pas l'attribut (Vanilla 1.20.1 :
+    /// `FOLLOW_RANGE`, `FLYING_SPEED`, `ATTACK_KNOCKBACK`,
+    /// `SPAWN_REINFORCEMENTS_CHANCE` et `JUMP_STRENGTH` absents).
+    pub(crate) fn player_default_attribute_base(
+        attr: crate::entity::attributes::Attribute,
+    ) -> Option<f64> {
+        use crate::entity::attributes::Attribute as A;
+        Some(match attr {
+            A::MaxHealth => crate::entity::health::PLAYER_MAX_HEALTH as f64,
+            A::KnockbackResistance => 0.0,
+            A::MovementSpeed => 0.1,
+            A::AttackDamage => 1.0,
+            A::AttackSpeed => 4.0,
+            A::Armor => 0.0,
+            A::ArmorToughness => 0.0,
+            A::Luck => 0.0,
+            _ => return None,
+        })
+    }
+
+    /// `LivingEntity.getAttributes().hasAttribute(attr)` pour le joueur.
+    pub(crate) fn player_has_attribute(
+        &self,
+        attr: crate::entity::attributes::Attribute,
+    ) -> bool {
+        self.player_attributes.has_instance(attr)
+            || Self::player_default_attribute_base(attr).is_some()
+    }
+
+    /// `getAttributeBaseValue` : instance créée sinon défaut.
+    pub(crate) fn player_attribute_base(
+        &self,
+        attr: crate::entity::attributes::Attribute,
+    ) -> Option<f64> {
+        if let Some(inst) = self.player_attributes.instances.get(&attr) {
+            return Some(inst.base);
+        }
+        Self::player_default_attribute_base(attr)
+    }
+
+    /// `getAttributeValue` : valeur effective (modificateurs de `/attribute`,
+    /// puis effets/équipement appliqués par le moteur : Health Boost, Vitesse/
+    /// Lenteur, Force/Faiblesse, points d'armure et robustesse de
+    /// l'inventaire).
+    pub(crate) fn player_attribute_value(
+        &self,
+        attr: crate::entity::attributes::Attribute,
+    ) -> Option<f64> {
+        use crate::entity::attributes::Attribute as A;
+        if !self.player_has_attribute(attr) {
+            return None;
+        }
+        let raw = match self.player_attributes.instances.get(&attr) {
+            Some(inst) => inst.value(),
+            None => attr.sanitize(Self::player_default_attribute_base(attr)?),
+        };
+        Some(match attr {
+            A::MaxHealth => {
+                raw + crate::entity::effect::health_boost_bonus(&self.worlds.effects) as f64
+            }
+            A::MovementSpeed => {
+                raw * crate::physics::player::movement_multiplier(&self.worlds.effects) as f64
+            }
+            A::AttackDamage => {
+                (raw + crate::entity::effect::attack_damage_modifier(&self.worlds.effects) as f64)
+                    .max(0.0)
+            }
+            A::Armor => A::Armor.sanitize(raw + self.inventory.armor_points() as f64),
+            A::ArmorToughness => {
+                A::ArmorToughness.sanitize(raw + self.inventory.armor_toughness() as f64)
+            }
+            _ => raw,
+        })
+    }
+
+    /// `AttributeMap.getInstance(...).setBaseValue` (`/attribute … base set`).
+    pub(crate) fn player_set_attribute_base(
+        &mut self,
+        attr: crate::entity::attributes::Attribute,
+        value: f64,
+    ) -> bool {
+        let Some(default) = Self::player_default_attribute_base(attr) else {
+            return false;
+        };
+        self.player_attributes.set_base(attr, default, value);
+        if attr == crate::entity::attributes::Attribute::MaxHealth {
+            self.sync_player_max_health();
+        }
+        true
+    }
+
+    pub(crate) fn player_add_attribute_modifier(
+        &mut self,
+        attr: crate::entity::attributes::Attribute,
+        modifier: crate::entity::attributes::AttributeModifier,
+    ) -> bool {
+        let Some(default) = Self::player_default_attribute_base(attr) else {
+            return false;
+        };
+        let added = self
+            .player_attributes
+            .add_permanent_modifier(attr, default, modifier);
+        if added && attr == crate::entity::attributes::Attribute::MaxHealth {
+            self.sync_player_max_health();
+        }
+        added
+    }
+
+    pub(crate) fn player_remove_attribute_modifier(
+        &mut self,
+        attr: crate::entity::attributes::Attribute,
+        uuid: [i32; 4],
+    ) -> bool {
+        let removed = self.player_attributes.remove_permanent_modifier(attr, uuid);
+        if removed && attr == crate::entity::attributes::Attribute::MaxHealth {
+            self.sync_player_max_health();
+        }
+        removed
+    }
+
+    pub(crate) fn player_has_attribute_modifier(
+        &self,
+        attr: crate::entity::attributes::Attribute,
+        uuid: [i32; 4],
+    ) -> bool {
+        self.player_attributes.has_modifier(attr, uuid)
+    }
+
+    pub(crate) fn player_attribute_modifier_value(
+        &self,
+        attr: crate::entity::attributes::Attribute,
+        uuid: [i32; 4],
+    ) -> Option<f64> {
+        self.player_attributes.modifier_value(attr, uuid)
+    }
+
+    /// `LivingEntity.getMaxHealth()` côté joueur : valeur de l'instance
+    /// `MAX_HEALTH` (ou 20) + Health Boost.
+    pub(crate) fn player_max_health_attribute(&self) -> f32 {
+        let base = match self.player_attributes.instances.get(&crate::entity::attributes::Attribute::MaxHealth) {
+            Some(inst) => inst.value() as f32,
+            None => crate::entity::health::PLAYER_MAX_HEALTH,
+        };
+        base + crate::entity::effect::health_boost_bonus(&self.worlds.effects)
+    }
+
+    /// Recalcule `PlayerHealth.max_health` depuis l'attribut `MAX_HEALTH` et
+    /// les effets actifs (borne les PV courants au nouveau maximum).
+    pub(crate) fn sync_player_max_health(&mut self) {
+        let base = match self.player_attributes.instances.get(&crate::entity::attributes::Attribute::MaxHealth) {
+            Some(inst) => inst.value() as f32,
+            None => crate::entity::health::PLAYER_MAX_HEALTH,
+        };
+        self.player_health.set_max_health_base(base);
+        self.player_health.set_max_health(
+            base + crate::entity::effect::health_boost_bonus(&self.worlds.effects),
+        );
+    }
+
+    /// `AttributeMap.load` du joueur (NBT `Attributes`, filtré sur les
+    /// attributs possédés).
+    pub(crate) fn player_load_attributes_nbt(&mut self, tag: &mc_anvil::nbt::Tag) {
+        self.player_attributes.load_nbt_filtered(tag, |attr| {
+            Self::player_default_attribute_base(attr).is_some()
+        });
+        self.sync_player_max_health();
+    }
 }

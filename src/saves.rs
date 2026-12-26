@@ -2440,6 +2440,11 @@ pub struct SavedMob {
     /// `FactorCalculationData` incluses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_effects_nbt: Option<String>,
+    /// Attributs modifiés/lus (`LivingEntity.attributes` : liste NBT
+    /// `Attributes` avec `Name`/`Base`/`Modifiers`, encodée en hexadécimal),
+    /// vide si aucune instance n'a été créée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes_nbt: Option<String>,
     /// Timers d'IA persistants Vanilla (`AngerTime`, `Fuse`/`ignited`,
     /// `PlayerCreated`, `HivePos`/`FlowerPos`, `carriedBlockState`…) encodés
     /// via `Mob::write_goal_nbt`/`apply_goal_nbt` (compound NBT hex).
@@ -3666,6 +3671,11 @@ impl SavedMob {
                 let has = tag.as_list().is_some_and(|list| !list.is_empty());
                 has.then(|| crate::minecraft_data::tag_to_hex(&tag))
             },
+            attributes_nbt: {
+                let tag = mob.attributes.to_nbt();
+                let has = tag.as_list().is_some_and(|list| !list.is_empty());
+                has.then(|| crate::minecraft_data::tag_to_hex(&tag))
+            },
             goal_nbt: {
                 let mut tag = Tag::Compound(Vec::new());
                 mob.write_goal_nbt(&mut tag);
@@ -3818,6 +3828,13 @@ impl SavedMob {
             .and_then(crate::minecraft_data::hex_to_tag)
         {
             mob.effects = crate::entity::effect::ActiveEffects::from_nbt(&tag);
+        }
+        if let Some(tag) = self
+            .attributes_nbt
+            .as_deref()
+            .and_then(crate::minecraft_data::hex_to_tag)
+        {
+            mob.load_attributes_nbt(&tag);
         }
         if let Some(tag) = self
             .goal_nbt
@@ -4830,6 +4847,10 @@ pub struct PlayerSave {
     /// `ActiveEffects` avec `HiddenEffect` récursif).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effects_nbt: Option<String>,
+    /// `Attributes` du joueur (liste NBT `Name`/`Base`/`Modifiers`) encodée
+    /// en NBT hexadécimal ; vide s'il n'y a que les valeurs par défaut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes_nbt: Option<String>,
     pub inventory: SavedInventory,
 }
 
@@ -4845,6 +4866,7 @@ impl Default for PlayerSave {
             food: SavedFood::default(),
             experience: SavedExperience::default(),
             effects_nbt: None,
+            attributes_nbt: None,
             inventory: SavedInventory::default(),
         }
     }
@@ -7533,6 +7555,7 @@ mod tests {
                 total: 420,
                 xp_seed: Some(987_654),
             },
+            attributes_nbt: None,
             effects_nbt: Some(effects_hex),
             inventory: SavedInventory {
                 slots,

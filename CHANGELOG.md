@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Commandes et entités : `/attribute` et attributs d'entité
+- **Attributs d'entité** (`entity/attributes.rs`) : portage de `Attributes.java`,
+  `AttributeModifier.java`, `AttributeInstance.java` et `AttributeMap.java` —
+  13 attributs du registre 1.20.1, bornes `RangedAttribute`, opérations
+  `ADDITION`/`MULTIPLY_BASE`/`MULTIPLY_TOTAL`, calcul exact, `sanitizeValue`,
+  modificateurs permanents, NBT `Name`/`Base`/`Modifiers` et chargement filtré
+  sur les attributs fournis par l'espèce (`DefaultAttributes`). Table des
+  attributs par espèce (santé, vitesse, portée, dégâts, recul, armure,
+  renforcement zombie, saut équin ; Slime/MagmaCube/Phantom par taille, bébés
+  Hoglin/Zoglin, lapin tueur).
+- **Intégration gameplay** : `Mob::max_health`, `movement_speed`,
+  `follow_range` et `flying_speed` consultent l'attribut (modifié par
+  `/attribute`), avec effets Speed/Slowness, Force/Faiblesse et Health Boost
+  toujours appliqués ; joueur : `MAX_HEALTH` pilote `PlayerHealth.max_health`
+  (base + Health Boost, bornage des PV), `MOVEMENT_SPEED` multiplie la vitesse
+  de déplacement, `ARMOR`/`ARMOR_TOUGHNESS` s'ajoutent à l'équipement dans le
+  contexte de dégâts et `get` inclut armure/robustesse/effets. Les remplacements
+  de `follow_range` dans l'IA des mobs utilisent la valeur effective.
+- **Commande `/attribute`** (`command/commands.rs`, `command/types.rs`) :
+  `get [scale]`, `base set|get`, `modifier add <uuid> <name> <value>
+  add|multiply|multiply_base`, `modifier remove`, `value get <uuid> [scale]` ;
+  arguments `ResourceArgument<Attribute>` et `UuidArgument` (erreur
+  `argument.uuid.invalid`, suggestions des 13 attributs), messages et
+  compteurs `(int)(valeur × échelle)` Vanilla, refus des entités non vivantes
+  (`commands.attribute.failed.entity`) et des attributs absents.
+- **Persistance** : `SavedMob.attributes_nbt` / `PlayerSave.attributes_nbt`
+  (NBT hexadécimal, rétrocompatibilité des anciennes sauvegardes), NBT Java
+  `Attributes` des mobs relu par `apply_variant_nbt` (import, `/summon NBT`) et
+  réécrit par `mob_entity_nbt` ; import `Attributes` du joueur Java.
+  Écarts documentés : attributs du joueur non réécrits à l'export Java
+  (NBT brut conservé), `attack_speed`/`luck`/`attack_damage` du joueur non
+  consommés par la boucle d'attaque/pêche, modificateurs transitoires
+  d'équipement/effets absents de la carte, bonus aléatoires de spawn du zombie
+  et états dynamiques d'espèce (Shulker couvert, armure de cheval) non
+  matérialisés en modificateurs.
+- **Tests** : `entity::attributes` (6), `attribute_command_tests` (4 :
+  joueur, mob/effets/attribut absent, suggestions/entités non vivantes,
+  persistance native + Java), suites `command::` (164), `entity::mob::tests`
+  (217), `entity::health` (41), `saves::tests` (57), `java_entity` (55) vertes.
+
 ### Moteur : météo ancrée sur le monde chargé, réactive aux éditions et formes d'état
 - **Hauteur `MOTION_BLOCKING` réelle** (`render/weather.rs`) : les colonnes de
   pluie/neige utilisent d'abord `motion_blocking_height` du `World` chargé

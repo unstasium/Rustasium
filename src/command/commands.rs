@@ -55,9 +55,26 @@
 //   /spectate [<target> [<player>]] (SpectateCommand ; caméra détachée sur
 //     l'entité ciblée, un seul joueur local)
 //
-// Commandes Vanilla 1.20.1 encore non portées : /attribute, /debug,
-// /return, et les commandes d'administration serveur (/kick,
-// /ban, /op…).
+// Commandes Vanilla 1.20.1 encore non portées : /debug, /return, et les
+// commandes d'administration serveur (/kick, /ban, /op…).
+//
+// ── `/attribute` (AttributeCommand) ─────────────────────────────────────────
+// `attribute <target> <attribute> get [<scale>]`, `base set <value>`,
+// `base get [<scale>]`, `modifier add <uuid> <name> <value> add|multiply|
+// multiply_base`, `modifier remove <uuid>`, `value get <uuid> [<scale>]`.
+// Cible : joueur local ou un mob vivant (bateau/wagonnet refusé avec
+// `commands.attribute.failed.entity`) ; attributs du registre `Attributes.java`
+// (`entity::attributes`) ; messages et compteurs `(int)(valeur × échelle)`
+// Vanilla. La base/modificateurs sont persistés (natif `entities.json` /
+// `player.json` ; NBT Java `Attributes` importé et exporté pour les mobs,
+// importé pour le joueur — l'export Java du joueur conserve son NBT brut
+// d'origine). Écarts documentés : les
+// modificateurs transitoires (équipement/effets) ne figurent pas dans la
+// carte d'attributs mais sont inclus dans `get` (armure/robustesse joueur,
+// Force/Faiblesse, Vitesse/Lenteur, Health Boost) ; `attack_speed`, `luck` et
+// `attack_damage` du joueur modifiés par `/attribute` ne sont pas encore
+// consommés par la boucle d'attaque/pêche. Les groupes d'UUID plus courts que
+// la forme canonique sont acceptés comme `UUID.fromString`.
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
 // Porté : `as`, `at`, `positioned <pos>`, `positioned as <targets>`,
@@ -1261,6 +1278,83 @@ fn build() -> CommandDispatcher {
             let k = d.literal(targets, kind);
             d.executes(k, exec_xp_query);
         }
+    }
+
+    // /attribute <target> <attribute> get [<scale>] | base set|get |
+    // modifier add|remove | value get (AttributeCommand, 1.20.1).
+    {
+        let n = d.literal(root, "attribute");
+        let target = d.argument(n, "target", ArgumentType::Entity);
+        let attr = d.argument(target, "attribute", ArgumentType::Attribute);
+
+        let get = d.literal(attr, "get");
+        d.executes(get, exec_attribute);
+        let scale = d.argument(
+            get,
+            "scale",
+            ArgumentType::Double {
+                min: None,
+                max: None,
+            },
+        );
+        d.executes(scale, exec_attribute);
+
+        let base = d.literal(attr, "base");
+        let set = d.literal(base, "set");
+        let value = d.argument(
+            set,
+            "value",
+            ArgumentType::Double {
+                min: None,
+                max: None,
+            },
+        );
+        d.executes(value, exec_attribute);
+        let base_get = d.literal(base, "get");
+        d.executes(base_get, exec_attribute);
+        let base_scale = d.argument(
+            base_get,
+            "scale",
+            ArgumentType::Double {
+                min: None,
+                max: None,
+            },
+        );
+        d.executes(base_scale, exec_attribute);
+
+        let modifier = d.literal(attr, "modifier");
+        let add = d.literal(modifier, "add");
+        let uuid = d.argument(add, "uuid", ArgumentType::Uuid);
+        let name = d.argument(uuid, "name", ArgumentType::String);
+        let amount = d.argument(
+            name,
+            "value",
+            ArgumentType::Double {
+                min: None,
+                max: None,
+            },
+        );
+        for operation in ["add", "multiply", "multiply_base"] {
+            let op = d.literal(amount, operation);
+            d.executes(op, exec_attribute);
+        }
+        let remove = d.literal(modifier, "remove");
+        let remove_uuid = d.argument(remove, "uuid", ArgumentType::Uuid);
+        d.executes(remove_uuid, exec_attribute);
+
+        let value_node = d.literal(attr, "value");
+        let value_get = d.literal(value_node, "get");
+        let value_uuid = d.argument(value_get, "uuid", ArgumentType::Uuid);
+        d.executes(value_uuid, exec_attribute);
+        let value_scale = d.argument(
+            value_uuid,
+            "scale",
+            ArgumentType::Double {
+                min: None,
+                max: None,
+            },
+        );
+        d.executes(value_scale, exec_attribute);
     }
 
     // /enchant <targets> <enchantment> [level] (EnchantCommand).
@@ -11215,6 +11309,340 @@ fn enchant_fullname(name: &str, level: i32, max_level: i32) -> String {
     format!("{} {}", base, numeral)
 }
 
+/// Cible de `/attribute` : joueur local ou mob vivant.
+enum AttributeTarget {
+    Player,
+    Mob(usize),
+}
+
+/// Résout `target` (`EntityArgument.entity()`), rejette les entités non
+/// vivantes avec `commands.attribute.failed.entity`, et fournit le nom
+/// d'affichage Vanilla.
+fn attribute_resolve_target(
+    app: &App,
+    ctx: &Context,
+) -> Result<(AttributeTarget, String), CommandSyntaxException> {
+    use crate::command::dispatcher::CommandEntity;
+    let raw = arg_entity(ctx, "target").ok_or_else(|| simple("Missing target"))?;
+    let entity = crate::command::dispatcher::resolve_command_entity(app, ctx, &raw)?;
+    let display = crate::command::dispatcher::command_entity_display_name(app, &entity);
+    match entity {
+        CommandEntity::Player => Ok((AttributeTarget::Player, display)),
+        CommandEntity::Mob(index) => Ok((AttributeTarget::Mob(index), display)),
+        CommandEntity::Boat(_) | CommandEntity::Minecart(_) => Err(simple(fmt_msg(
+            "commands.attribute.failed.entity",
+            "%s is not a valid entity for this command",
+            &[display],
+        ))),
+    }
+}
+
+/// `AttributeCommand.getAttributeDescription` : nom traduit de l'attribut.
+fn attribute_description(attr: crate::entity::attributes::Attribute) -> String {
+    attr.display_name()
+}
+
+/// Erreur `commands.attribute.failed.no_attribute`.
+fn attribute_no_attribute(display: &str, attr: crate::entity::attributes::Attribute) -> CommandSyntaxException {
+    let desc = attribute_description(attr);
+    simple(fmt_msg(
+        "commands.attribute.failed.no_attribute",
+        "Entity %s has no attribute %s",
+        &[display.to_string(), desc],
+    ))
+}
+
+/// Erreur `commands.attribute.failed.no_modifier`.
+fn attribute_no_modifier(
+    display: &str,
+    attr: crate::entity::attributes::Attribute,
+    uuid: [i32; 4],
+) -> CommandSyntaxException {
+    let desc = attribute_description(attr);
+    let uuid_text = crate::entity::attributes::format_uuid(uuid);
+    simple(fmt_msg(
+        "commands.attribute.failed.no_modifier",
+        "Attribute %s for entity %s has no modifier %s",
+        &[desc, display.to_string(), uuid_text],
+    ))
+}
+
+/// `Double.toString` / `String.valueOf(double)` des composants Vanilla.
+fn java_double_text(v: f64) -> String {
+    java_float_text(format!("{:?}", v))
+}
+
+fn attribute_target_has(
+    app: &App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+) -> bool {
+    match target {
+        AttributeTarget::Player => app.player_has_attribute(attr),
+        AttributeTarget::Mob(index) => app
+            .mobs
+            .get(*index)
+            .is_some_and(|mob| mob.has_attribute(attr)),
+    }
+}
+
+fn attribute_target_base(
+    app: &App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+) -> Option<f64> {
+    match target {
+        AttributeTarget::Player => app.player_attribute_base(attr),
+        AttributeTarget::Mob(index) => app.mobs.get(*index).and_then(|m| m.attribute_base(attr)),
+    }
+}
+
+fn attribute_target_value(
+    app: &App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+) -> Option<f64> {
+    match target {
+        AttributeTarget::Player => app.player_attribute_value(attr),
+        AttributeTarget::Mob(index) => app
+            .mobs
+            .get(*index)
+            .and_then(|m| m.effective_attribute(attr)),
+    }
+}
+
+fn attribute_target_set_base(
+    app: &mut App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+    value: f64,
+) -> bool {
+    match target {
+        AttributeTarget::Player => app.player_set_attribute_base(attr, value),
+        AttributeTarget::Mob(index) => app
+            .mobs
+            .get_mut(*index)
+            .is_some_and(|mob| mob.set_attribute_base(attr, value)),
+    }
+}
+
+fn attribute_target_has_modifier(
+    app: &App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+    uuid: [i32; 4],
+) -> bool {
+    match target {
+        AttributeTarget::Player => app.player_has_attribute_modifier(attr, uuid),
+        AttributeTarget::Mob(index) => app
+            .mobs
+            .get(*index)
+            .is_some_and(|mob| mob.attributes.has_modifier(attr, uuid)),
+    }
+}
+
+fn attribute_target_modifier_value(
+    app: &App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+    uuid: [i32; 4],
+) -> Option<f64> {
+    match target {
+        AttributeTarget::Player => app.player_attribute_modifier_value(attr, uuid),
+        AttributeTarget::Mob(index) => app
+            .mobs
+            .get(*index)
+            .and_then(|mob| mob.attributes.modifier_value(attr, uuid)),
+    }
+}
+
+fn attribute_target_add_modifier(
+    app: &mut App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+    modifier: crate::entity::attributes::AttributeModifier,
+) -> bool {
+    match target {
+        AttributeTarget::Player => app.player_add_attribute_modifier(attr, modifier),
+        AttributeTarget::Mob(index) => app
+            .mobs
+            .get_mut(*index)
+            .is_some_and(|mob| mob.add_attribute_modifier(attr, modifier)),
+    }
+}
+
+fn attribute_target_remove_modifier(
+    app: &mut App,
+    target: &AttributeTarget,
+    attr: crate::entity::attributes::Attribute,
+    uuid: [i32; 4],
+) -> bool {
+    match target {
+        AttributeTarget::Player => app.player_remove_attribute_modifier(attr, uuid),
+        AttributeTarget::Mob(index) => app
+            .mobs
+            .get_mut(*index)
+            .is_some_and(|mob| mob.remove_attribute_modifier(attr, uuid)),
+    }
+}
+
+/// `/attribute` (AttributeCommand, 1.20.1).
+fn exec_attribute(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    use crate::entity::attributes::{Attribute, AttributeModifier, Operation};
+
+    let (target, display) = attribute_resolve_target(app, ctx)?;
+    let raw_attr = arg_str(ctx, "attribute").unwrap_or_default();
+    let Some(attr) = Attribute::from_id(&raw_attr) else {
+        return Err(simple(format!(
+            "Can't find element '{}' of type 'minecraft:attribute'",
+            raw_attr
+        )));
+    };
+    let desc = attribute_description(attr);
+    let has_modifier_node = ctx.path.iter().any(|p| p == "modifier");
+    let is_base = ctx.path.iter().any(|p| p == "base");
+    let is_value = ctx.path.iter().any(|p| p == "value");
+    let is_set = ctx.path.iter().any(|p| p == "set");
+    let is_remove = ctx.path.iter().any(|p| p == "remove");
+    let is_add = has_modifier_node && ctx.path.iter().any(|p| p == "add");
+
+    if has_modifier_node && is_add {
+        let uuid_text = arg_str(ctx, "uuid").unwrap_or_default();
+        let Some(uuid) = crate::entity::attributes::parse_uuid(&uuid_text) else {
+            return Err(simple(msg("argument.uuid.invalid", "Invalid UUID")));
+        };
+        if !attribute_target_has(app, &target, attr) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        let name = arg_str(ctx, "name").unwrap_or_default();
+        let amount = ctx.double("value").unwrap_or(0.0);
+        let operation = match ctx.path.last().map(String::as_str) {
+            Some("multiply_base") => Operation::MultiplyBase,
+            Some("multiply") => Operation::MultiplyTotal,
+            _ => Operation::Addition,
+        };
+        let modifier = AttributeModifier::new(uuid, name, amount, operation);
+        let uuid_out = crate::entity::attributes::format_uuid(uuid);
+        if attribute_target_has_modifier(app, &target, attr, uuid) {
+            return Err(simple(fmt_msg(
+                "commands.attribute.failed.modifier_already_present",
+                "Modifier %s is already present on attribute %s for entity %s",
+                &[uuid_out, desc, display],
+            )));
+        }
+        if !attribute_target_add_modifier(app, &target, attr, modifier) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        success(
+            ctx,
+            fmt_msg(
+                "commands.attribute.modifier.add.success",
+                "Added modifier %s to attribute %s for entity %s",
+                &[uuid_out, desc, display],
+            ),
+        );
+        return Ok(1);
+    }
+
+    if has_modifier_node && is_remove {
+        let uuid_text = arg_str(ctx, "uuid").unwrap_or_default();
+        let Some(uuid) = crate::entity::attributes::parse_uuid(&uuid_text) else {
+            return Err(simple(msg("argument.uuid.invalid", "Invalid UUID")));
+        };
+        if !attribute_target_has(app, &target, attr) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        let uuid_out = crate::entity::attributes::format_uuid(uuid);
+        if !attribute_target_remove_modifier(app, &target, attr, uuid) {
+            return Err(attribute_no_modifier(&display, attr, uuid));
+        }
+        success(
+            ctx,
+            fmt_msg(
+                "commands.attribute.modifier.remove.success",
+                "Removed modifier %s from attribute %s for entity %s",
+                &[uuid_out, desc, display],
+            ),
+        );
+        return Ok(1);
+    }
+
+    // `getAttributeInstance` : la valeur de base `set` exige l'attribut.
+    if is_base && is_set {
+        if !attribute_target_has(app, &target, attr) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        let value = ctx.double("value").unwrap_or(0.0);
+        if !attribute_target_set_base(app, &target, attr, value) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        let value_text = java_double_text(value);
+        success(
+            ctx,
+            fmt_msg(
+                "commands.attribute.base_value.set.success",
+                "Base value for attribute %s for entity %s set to %s",
+                &[desc, display, value_text],
+            ),
+        );
+        return Ok(1);
+    }
+
+    // `get`, `base get`, `value get <uuid>`.
+    let scale = ctx.double("scale").unwrap_or(1.0);
+    let (value, translation, fallback, args): (f64, &str, &str, Vec<String>) = if is_value {
+        let uuid_text = arg_str(ctx, "uuid").unwrap_or_default();
+        let Some(uuid) = crate::entity::attributes::parse_uuid(&uuid_text) else {
+            return Err(simple(msg("argument.uuid.invalid", "Invalid UUID")));
+        };
+        if !attribute_target_has(app, &target, attr) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        let Some(v) = attribute_target_modifier_value(app, &target, attr, uuid) else {
+            return Err(attribute_no_modifier(&display, attr, uuid));
+        };
+        (
+            v,
+            "commands.attribute.modifier.value.get.success",
+            "Value of modifier %s on attribute %s for entity %s is %s",
+            vec![
+                crate::entity::attributes::format_uuid(uuid),
+                desc,
+                display,
+                java_double_text(v),
+            ],
+        )
+    } else if is_base {
+        if !attribute_target_has(app, &target, attr) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        let Some(v) = attribute_target_base(app, &target, attr) else {
+            return Err(attribute_no_attribute(&display, attr));
+        };
+        (
+            v,
+            "commands.attribute.base_value.get.success",
+            "Base value of attribute %s for entity %s is %s",
+            vec![desc, display, java_double_text(v)],
+        )
+    } else {
+        if !attribute_target_has(app, &target, attr) {
+            return Err(attribute_no_attribute(&display, attr));
+        }
+        let Some(v) = attribute_target_value(app, &target, attr) else {
+            return Err(attribute_no_attribute(&display, attr));
+        };
+        (
+            v,
+            "commands.attribute.value.get.success",
+            "Value of attribute %s for entity %s is %s",
+            vec![desc, display, java_double_text(v)],
+        )
+    };
+    success(ctx, fmt_msg(translation, fallback, &args));
+    Ok((value * scale) as i32)
+}
+
 fn exec_enchant(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
     if let Some(target) = ctx.word("targets") {
         if !is_self(app, ctx, target) {
@@ -20658,5 +21086,337 @@ mod tests {
         assert!(text(&lines).contains("is not enabled"), "{}", text(&lines));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod attribute_command_tests {
+    use super::*;
+    use crate::entity::attributes::{Attribute, AttributeModifier, Operation};
+    use crate::entity::mob::Mob;
+    use crate::entity::registry::MobKind;
+    use crate::physics::PlayerPhysics;
+    use cgmath::{Point3, Vector3};
+
+    fn app_with_zombie() -> App {
+        assert!(crate::minecraft_data::init(), "minecraft_data_json absent");
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(8.5, 100.0, 8.5)));
+        if let Ok(mut world) = app.world.lock() {
+            world.get_or_create_chunk(0, 0);
+        }
+        let mut rng = 0x1234_5678u32;
+        app.mobs.push(Mob::new(
+            MobKind::Zombie,
+            Vector3::new(10.0, 100.0, 8.5),
+            &mut rng,
+        ));
+        app
+    }
+
+    fn plain(lines: &[crate::chatscreen::ChatLine]) -> String {
+        use crate::command::components::{parse_legacy_spans, to_plain_text};
+        lines
+            .iter()
+            .map(|l| to_plain_text(&parse_legacy_spans(&l.text)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn attribute_joueur_get_base_modificateur_et_echelle() {
+        let mut app = app_with_zombie();
+        let lines = run_command_outcome(&mut app, "/attribute @s minecraft:generic.max_health get");
+        assert_eq!(
+            plain(&lines.1),
+            "Value of attribute Max Health for entity Player is 20.0"
+        );
+        assert_eq!(lines.0, 20, "compteur (int)(20.0 × 1.0)");
+
+        // Échelle : `get 2` → message 20.0, retour 40.
+        let lines =
+            run_command_outcome(&mut app, "/attribute @s minecraft:generic.max_health get 2");
+        assert!(plain(&lines.1).ends_with("is 20.0"), "{}", plain(&lines.1));
+        assert_eq!(lines.0, 40);
+
+        // base get / base set.
+        let lines = run_command_outcome(
+            &mut app,
+            "/attribute @s minecraft:generic.max_health base get 0.5",
+        );
+        assert_eq!(
+            plain(&lines.1),
+            "Base value of attribute Max Health for entity Player is 20.0"
+        );
+        assert_eq!(lines.0, 10);
+        let lines = run_command_outcome(
+            &mut app,
+            "/attribute @s minecraft:generic.max_health base set 40",
+        );
+        assert_eq!(
+            plain(&lines.1),
+            "Base value for attribute Max Health for entity Player set to 40.0"
+        );
+        assert_eq!(lines.0, 1);
+        assert_eq!(app.player_health.max_health(), 40.0);
+        let lines = run_command_outcome(&mut app, "/attribute @s minecraft:generic.max_health get");
+        assert_eq!(
+            plain(&lines.1),
+            "Value of attribute Max Health for entity Player is 40.0"
+        );
+
+        // Modificateur MULTIPLY_TOTAL 0.5 → 40 × 1.5 = 60.
+        let uuid = "dd12be42-52a9-4a91-a8a1-11c01849e498";
+        let lines = run_command_outcome(
+            &mut app,
+            &format!(
+                "/attribute @s minecraft:generic.max_health modifier add {uuid} \"bonus\" 0.5 multiply"
+            ),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            format!("Added modifier {uuid} to attribute Max Health for entity Player")
+        );
+        assert_eq!(lines.0, 1);
+        let lines = run_command_outcome(&mut app, "/attribute @s minecraft:generic.max_health get");
+        assert!(plain(&lines.1).ends_with("is 60.0"), "{}", plain(&lines.1));
+        assert_eq!(app.player_health.max_health(), 60.0);
+
+        // Doublon refusé.
+        let lines = run_command_outcome(
+            &mut app,
+            &format!(
+                "/attribute @s minecraft:generic.max_health modifier add {uuid} \"bonus\" 0.5 multiply"
+            ),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            format!(
+                "Modifier {uuid} is already present on attribute Max Health for entity Player"
+            )
+        );
+        assert_eq!(lines.0, 0);
+
+        // value get.
+        let lines = run_command_outcome(
+            &mut app,
+            &format!(
+                "/attribute @s minecraft:generic.max_health value get {uuid} 2"
+            ),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            format!(
+                "Value of modifier {uuid} on attribute Max Health for entity Player is 0.5"
+            )
+        );
+        assert_eq!(lines.0, 1);
+
+        // Suppression puis erreur « no modifier ».
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute @s minecraft:generic.max_health modifier remove {uuid}"),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            format!("Removed modifier {uuid} from attribute Max Health for entity Player")
+        );
+        assert_eq!(app.player_health.max_health(), 40.0);
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute @s minecraft:generic.max_health modifier remove {uuid}"),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            format!("Attribute Max Health for entity Player has no modifier {uuid}")
+        );
+        assert_eq!(lines.0, 0);
+    }
+
+    #[test]
+    fn attribute_mob_effets_et_attribut_absent() {
+        let mut app = app_with_zombie();
+        let target = "@e[type=minecraft:zombie,limit=1]";
+        // Zombie : MAX_HEALTH 20, FOLLOW_RANGE 35, ATTACK_DAMAGE 3, ARMOR 2.
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.follow_range get"),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            "Value of attribute Mob Follow Range for entity Zombie is 35.0"
+        );
+        assert_eq!(lines.0, 35);
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.attack_damage get"),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            "Value of attribute Attack Damage for entity Zombie is 3.0"
+        );
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.armor get"),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            "Value of attribute Armor for entity Zombie is 2.0"
+        );
+
+        // base set vitesse + effet Speed I : 0.5 × 1.2 = 0.6.
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.movement_speed base set 0.5"),
+        );
+        assert_eq!(lines.0, 1);
+        assert!((app.mobs[0].movement_speed() - 0.5).abs() < 1e-6);
+        app.mobs[0].effects.add(crate::entity::effect::ActiveEffect {
+            id: "minecraft:speed".to_string(),
+            amplifier: 0,
+            duration: 200,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        assert!((app.mobs[0].movement_speed() - 0.6).abs() < 1e-5);
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.movement_speed get"),
+        );
+        assert!(
+            plain(&lines.1).starts_with("Value of attribute Speed for entity Zombie is 0.6"),
+            "{}",
+            plain(&lines.1)
+        );
+
+        // max_health : base 40 + modificateur MULTIPLY_BASE 0.25 → 50.
+        run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.max_health base set 40"),
+        );
+        assert_eq!(app.mobs[0].max_health(), 40.0);
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        run_command_outcome(
+            &mut app,
+            &format!(
+                "/attribute {target} minecraft:generic.max_health modifier add {uuid} test 0.25 multiply_base"
+            ),
+        );
+        assert_eq!(app.mobs[0].max_health(), 50.0);
+        assert_eq!(
+            app.mobs[0].attributes.value_or(Attribute::MaxHealth, 20.0),
+            50.0
+        );
+
+        // Attribut absent pour un mob : Luck.
+        let lines = run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.luck get"),
+        );
+        assert_eq!(
+            plain(&lines.1),
+            "Entity Zombie has no attribute Luck"
+        );
+        assert_eq!(lines.0, 0);
+
+        // UUID invalide : `argument.uuid.invalid`.
+        let lines = run_command_outcome(
+            &mut app,
+            &format!(
+                "/attribute {target} minecraft:generic.max_health modifier remove pas-un-uuid"
+            ),
+        );
+        assert_eq!(plain(&lines.1), "Invalid UUID");
+    }
+
+    #[test]
+    fn attribute_suggestions_et_entites_non_vivantes() {
+        let (_, attrs) = suggestions_for_input("/attribute @s minecraft:generic.ma");
+        assert_eq!(attrs, vec!["minecraft:generic.max_health".to_string()]);
+        let (_, attrs) = suggestions_for_input("/attribute @s minecraft:horse.");
+        assert_eq!(attrs, vec!["minecraft:horse.jump_strength".to_string()]);
+
+        let mut app = app_with_zombie();
+        // Un wagonnet n'est pas une entité vivante.
+        app.worlds.minecarts.push(crate::world::vehicle::Minecart::new(
+            crate::world::vehicle::MinecartKind::Chest,
+            Vector3::new(0.0, 100.0, 0.0),
+        ));
+        let lines = run_command_outcome(
+            &mut app,
+            "/attribute @e[type=minecraft:chest_minecart,limit=1] minecraft:generic.max_health get",
+        );
+        assert!(
+            plain(&lines.1).contains("is not a valid entity for this command"),
+            "{}",
+            plain(&lines.1)
+        );
+    }
+
+    #[test]
+    fn attribute_modificateur_et_base_persistes_natif_et_java() {
+        let mut app = app_with_zombie();
+        let target = "@e[type=minecraft:zombie,limit=1]";
+        let uuid = "22222222-3333-4444-8555-666666666666";
+        run_command_outcome(
+            &mut app,
+            &format!("/attribute {target} minecraft:generic.max_health base set 30"),
+        );
+        run_command_outcome(
+            &mut app,
+            &format!(
+                "/attribute {target} minecraft:generic.follow_range modifier add {uuid} fueite 0.5 multiply"
+            ),
+        );
+        let mob = &app.mobs[0];
+
+        // Sauvegarde native `SavedMob` JSON.
+        let saved = crate::saves::SavedMob::from_mob(mob);
+        assert!(saved.attributes_nbt.is_some());
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: crate::saves::SavedMob = serde_json::from_str(&json).unwrap();
+        let mut rng = 7u32;
+        let back = parsed.to_mob(&mut rng).unwrap();
+        assert_eq!(back.max_health(), 30.0);
+        assert_eq!(back.attribute_base(Attribute::MaxHealth), Some(30.0));
+        assert!((back.follow_range() - 35.0 * 1.5).abs() < 1e-5);
+        let parsed_uuid = crate::entity::attributes::parse_uuid(uuid).unwrap();
+        assert_eq!(
+            back.attributes.modifier_value(Attribute::FollowRange, parsed_uuid),
+            Some(0.5)
+        );
+
+        // Ancien fichier sans `attributes_nbt` : valeurs par défaut.
+        let old: crate::saves::SavedMob = serde_json::from_str("{}").unwrap();
+        assert!(old.attributes_nbt.is_none());
+
+        // NBT Java : `Attributes` écrit et relu par `apply_variant_nbt`.
+        let nbt = crate::world::java_entity::mob_entity_nbt(None, [1, 2, 3, 4], mob);
+        assert!(nbt.get("Attributes").and_then(|t| t.as_list()).is_some());
+        let mut imported = Mob::new(MobKind::Zombie, Vector3::new(0.0, 100.0, 0.0), &mut rng);
+        crate::world::java_entity::apply_variant_nbt(&nbt, &mut imported);
+        assert_eq!(imported.max_health(), 30.0);
+        assert_eq!(
+            imported.attributes.modifier_value(Attribute::FollowRange, parsed_uuid),
+            Some(0.5)
+        );
+
+        // Attribut inconnu ou non possédé dans le NBT : ignoré.
+        let stray = mc_anvil::nbt::Tag::List {
+            elem_type: 10,
+            items: vec![mc_anvil::nbt::Tag::Compound(vec![
+                (
+                    "Name".to_string(),
+                    mc_anvil::nbt::Tag::String("minecraft:generic.luck".into()),
+                ),
+                ("Base".to_string(), mc_anvil::nbt::Tag::Double(5.0)),
+            ])],
+        };
+        let mut cow = Mob::new(MobKind::Cow, Vector3::new(0.0, 100.0, 0.0), &mut rng);
+        cow.load_attributes_nbt(&stray);
+        assert!(!cow.has_attribute(Attribute::Luck));
+        assert!(!cow.attributes.has_instance(Attribute::Luck));
     }
 }

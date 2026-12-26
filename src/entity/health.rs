@@ -353,6 +353,10 @@ pub struct PlayerHealth {
     pub health: f32,
     /// `Attributes.MAX_HEALTH` : 20 + `4 × (amp + 1)` avec Health Boost.
     pub max_health: f32,
+    /// Valeur de **base** de l'attribut `MAX_HEALTH` (20 par défaut ; modifiée
+    /// par `/attribute` ou le NBT `Attributes`), avant le bonus de Health
+    /// Boost (`4 × (amp + 1)`).
+    pub max_health_base: f32,
     /// Multiplicateur de Résistance (`MobEffectDamageResistance`,
     /// `LivingEntity.getDamageAfterMagicAbsorb`) appliqué aux dégâts.
     pub resistance_multiplier: f32,
@@ -420,6 +424,7 @@ impl PlayerHealth {
         Self {
             health: PLAYER_MAX_HEALTH,
             max_health: PLAYER_MAX_HEALTH,
+            max_health_base: PLAYER_MAX_HEALTH,
             resistance_multiplier: 1.0,
             invulnerable: 0,
             food: FoodData::new(),
@@ -454,6 +459,13 @@ impl PlayerHealth {
     /// `LivingEntity.getMaxHealth` : PV maximaux courants (Health Boost).
     pub fn max_health(&self) -> f32 {
         self.max_health.max(1.0)
+    }
+
+    /// Met à jour la base de `MAX_HEALTH` (attribut joueur) sans toucher aux
+    /// PV courants ; le maximum effectif est recalculé par
+    /// [`Self::tick_effects`] / `App::sync_player_max_health`.
+    pub fn set_max_health_base(&mut self, base: f32) {
+        self.max_health_base = base;
     }
 
     /// Met à jour `Attributes.MAX_HEALTH` (Health Boost) et borne les PV
@@ -865,7 +877,7 @@ impl PlayerHealth {
         // Attributs d'effets : Health Boost (`MAX_HEALTH`) et Résistance
         // (`getDamageAfterMagicAbsorb`), recalculés chaque tick.
         self.set_max_health(
-            PLAYER_MAX_HEALTH + crate::entity::effect::health_boost_bonus(effects),
+            self.max_health_base + crate::entity::effect::health_boost_bonus(effects),
         );
         self.set_resistance_multiplier(
             crate::entity::effect::resistance_damage_multiplier(effects),
@@ -986,7 +998,7 @@ impl PlayerHealth {
     ) {
         *self = Self::new();
         self.set_max_health(
-            PLAYER_MAX_HEALTH + crate::entity::effect::health_boost_bonus(effects),
+            self.max_health_base + crate::entity::effect::health_boost_bonus(effects),
         );
         self.set_resistance_multiplier(
             crate::entity::effect::resistance_damage_multiplier(effects),

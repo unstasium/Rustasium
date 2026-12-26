@@ -1288,6 +1288,16 @@ impl App {
                 // déclenchent une fois par tick de jeu (`tickEffects`), puis
                 // les durées finies décrémentent (une durée Vanilla est en
                 // ticks, 20/s) ; les effets infinis restent.
+                self.player_health.set_max_health_base(
+                    match self
+                        .player_attributes
+                        .instances
+                        .get(&crate::entity::attributes::Attribute::MaxHealth)
+                    {
+                        Some(inst) => inst.value() as f32,
+                        None => crate::entity::health::PLAYER_MAX_HEALTH,
+                    },
+                );
                 self.player_health.tick_effects(&self.worlds.effects);
                 self.worlds.effects.tick();
                 // `LivingEntity.tickEffects` : un effet expiré dans
@@ -3636,8 +3646,7 @@ impl App {
             .sync_absorption_effect(&self.worlds.effects);
         self.player_health.set_absorption(0.0);
         // Retrait de Health Boost / Résistance (`removeAttributeModifiers`).
-        self.player_health
-            .set_max_health(crate::entity::health::PLAYER_MAX_HEALTH);
+        self.sync_player_max_health();
         self.player_health.set_resistance_multiplier(1.0);
         // `LocalPlayer.removeEffectNoUpdate(CONFUSION)` : le warp retombe
         // immédiatement (mort, lait, `/effect clear`).
