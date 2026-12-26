@@ -2080,8 +2080,22 @@ impl App {
             self.mob_spawn_cooldown = spawn::SPAWN_INTERVAL_TICKS;
             let daytime = self.world_time.rem_euclid(24000) < 12000;
             let spawned_before = self.mobs.len();
+            // `Level.skyDarken` (server) + `getThunderLevel(1.0)` : la lumière de
+            // spawn réelle lit la lightmap du monde et ces deux valeurs.
+            let rain_level = self.weather_levels.rain_level();
+            let thunder_level = self.weather_levels.get_thunder_level(1.0);
+            let sky_darken = spawn::sky_darken_for_time(
+                self.world_time,
+                rain_level,
+                self.weather_levels.thunder_level(),
+            );
+            let env = spawn::SpawnEnv {
+                difficulty: self.worlds.difficulty.min(3) as u8,
+                sky_darken,
+                thunder_level,
+            };
             if let Ok(world) = self.world.lock() {
-                spawn::spawn_tick(&mut self.mobs, &world, player_pos, daytime, &mut rng);
+                spawn::spawn_tick(&mut self.mobs, &world, player_pos, env, &mut rng);
             }
             // `PatrollingMonster.finalizeSpawn` : hors PATROL/EVENT/STRUCTURE,
             // 6 % des pillagers/vindicators naturellement apparus sont chefs.
@@ -9410,13 +9424,14 @@ mod tests {
                 world.get_or_create_chunk(cx, cz);
             }
         }
+        world.flush_light();
         // Plateforme de pierre **à la hauteur du générateur**, couvrant tout le
         // rayon de spawn (24-48) : le test ne dépend ni du terrain réellement
         // généré (mer, montagnes) ni de la cohérence de `get_height`.
         let h = world.get_height(8.5, 8.5);
         for x in -40..=56 {
             for z in -40..=56 {
-                world.set_block_world(x, h, z, BLOCK_STONE);
+                world.set_block_world(x, h, z, crate::world::chunk::BLOCK_GRASS_BLOCK);
                 world.set_block_world(x, h + 1, z, 0);
                 world.set_block_world(x, h + 2, z, 0);
             }
@@ -9748,6 +9763,7 @@ mod tests {
     #[test]
     fn do_mob_spawning_reactive_sans_purge_au_changement() {
         let mut app = flat_app();
+        app.worlds.difficulty = 2; // Normal : monstres autorisés par la lumière
         app.game_rules.set("doMobSpawning", 0);
         app.sync_mob_spawning_rule();
         app.mob_spawn_cooldown = 1;
@@ -9892,6 +9908,7 @@ mod tests {
     #[test]
     fn update_mobs_tick_et_spawn() {
         let mut app = flat_app();
+        app.worlds.difficulty = 2; // Normal : monstres autorisés par la lumière
         // Horloge de spawn à 1 tick : un cycle au prochain tick.
         app.mob_spawn_cooldown = 1;
         app.rng = 0xDEAD_BEEFu32;

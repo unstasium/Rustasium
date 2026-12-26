@@ -43,15 +43,18 @@
 //     après 600 ticks sans action — le moteur ne suit pas `noActionTime`.
 //
 // Simplifications documentées :
-//   - **pas de moteur de lumière** : la lumière est approchée par `daytime`
-//     (`App::world_time`, 0 = aube, 12000 = crépuscule) + « ciel visible »
-//     (`y >= surface` : la position est au-dessus du dernier bloc non-air de
-//     la colonne, lu dans le chunk chargé — équivalent heightmap
-//     `WORLD_SURFACE`, repli `World::get_height` hors chunk chargé).
-//     Conséquences : sous un arbre ou un plafond le ciel est considéré caché ;
-//     les torches ne comptent pas ; `Bright` (Vanilla `getRawBrightness > 8`)
-//     = plein jour à ciel ouvert, `Dark` (Vanilla `isDarkEnoughToSpawn`) =
-//     nuit ou hors du ciel ;
+//   - **moteur de lumière réel** : les règles `checkSpawnRules` lisent la
+//     lumière packée du chunk (`World::get_light_world` : skylight + blocklight)
+//     comme Vanilla (`Monster.isDarkEnoughToSpawn`, `Animal.isBrightEnoughToSpawn`,
+//     `Bat.checkBatSpawnRules`, `GlowSquid.checkGlowSquideSpawnRules`,
+//     `Husk`/`Stray.checkSpawnRules`). `SpawnEnv` porte la difficulté du monde
+//     (Paix → aucun monstre), `Level.skyDarken` (0..11, calculé depuis
+//     `world_time` et les niveaux pluie/orage comme `Level.updateSkyBrightness`)
+//     et le niveau d'orage (`getThunderLevel(1.0)` > 0,9 → `getMaxLocalRawBrightness(pos, 10)`
+//     pour les monstres). Règles de dimension (`DimensionType.MonsterSettings`) :
+//     Overworld/End `block_light_limit = 0`, test `uniform 0..=7` ; Nether
+//     `block_light_limit = 15`, test constant `7`. Un chunk non chargé rend
+//     `FULL_SKY` (contrat de `World::get_light_world`, documenté) ;
 //   - **pas de génération de structures** : `isInNetherFortressBounds` et les
 //     listes de mobs de structure sont ignorées ;
 //   - **pas de `mobSpawnCost`** (`PotentialCalculator`/`MobSpawnCost`) ;
@@ -72,6 +75,10 @@
 //     registre moteur (`GroundRule`) : podzol, terre stérile, mycélium, argile,
 //     poudreuse et glace sont absents → replis documentés (`Solid`,
 //     `GrassSnow`, `StoneSnow`…) ;
+//   - **écarts lumineux documentés** : `Bat.checkBatSpawnRules` ignore le bonus
+//     Halloween (`j = 4` fixe) ; `Stray.checkStraySpawnRules` vérifie le ciel
+//     au sommet de la colonne de poudreuse au lieu de la position exacte de la
+//     boucle Vanilla ; `get_light_world` hors chunk chargé = `FULL_SKY` ;
 //   - l'aléatoire vient du RNG du monde (`App::rng`) : cycles déterministes.
 //
 // Outil de test : `autoplay_mobs` fait apparaître 3 mobs devant le spawn quand
@@ -360,8 +367,8 @@ pub enum SpawnPlacement {
     InLava,
 }
 
-/// Contrainte de lumière simplifiée (pas de moteur de lumière, cf. doc de
-/// module) : `daytime` + ciel visible + y local.
+/// Contrainte de lumière Vanilla (`checkSpawnRules`) évaluée sur la lumière
+/// réelle du monde (`World::get_light_world`), la difficulté et l'heure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnLight {
     /// `Monster.checkMonsterSpawnRules` : sombre (nuit ou hors du ciel).
@@ -1018,16 +1025,185 @@ pub fn placement_ok(world: &World, kind: MobKind, x: i32, y: i32, z: i32) -> boo
     collision_free(world, kind, x, y, z)
 }
 
-/// Contrainte de lumière pure (testable sans monde) : `sky_visible` = la
-/// position est au-dessus du dernier bloc non-air de la colonne.
-pub fn light_rule_ok(light: SpawnLight, y: i32, sky_visible: bool, daytime: bool) -> bool {
-    match light {
-        SpawnLight::Any => true,
-        SpawnLight::Dark => !daytime || !sky_visible,
-        SpawnLight::Bright => daytime && sky_visible,
-        SpawnLight::BatDark => y < SEA_LEVEL && (!daytime || !sky_visible),
-        SpawnLight::GlowDeep => y <= SEA_LEVEL - 33 && (!daytime || !sky_visible),
-        SpawnLight::DarkSky => !daytime && sky_visible,
+/// Contexte de tick du `NaturalSpawner` (Vanilla : `ServerLevel`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnEnv {
+    /// Difficulté du monde (0 Paix, 1 Facile, 2 Normal, 3 Difficile) :
+    /// `Monster.checkMonsterSpawnRules`/`checkAnyLightMonsterSpawnRules`
+    /// refusent tous les monstres en Paix.
+    pub difficulty: u8,
+    /// `Level.skyDarken` (0..11) : `(int)((1 − d2·d0·d1) × 11)` de
+    /// `Level.updateSkyBrightness` (voir [`sky_darken_for_time`]).
+    pub sky_darken: u8,
+    /// `Level.getThunderLevel(1.0F)` (déjà multiplié par la pluie) : > 0,9
+    /// rend `isThundering()` vrai en Overworld (dimension à ciel).
+    pub thunder_level: f32,
+}
+
+impl Default for SpawnEnv {
+    fn default() -> Self {
+        Self {
+            difficulty: 2,
+            sky_darken: 0,
+            thunder_level: 0.0,
+        }
+    }
+}
+
+/// `DimensionType.MonsterSettings` : limite de blocklight et intervalle du
+/// tirage `monster_spawn_light_level` (`UniformInt`/`ConstantInt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonsterSpawnRules {
+    pub block_light_limit: u8,
+    pub light_test_min: u8,
+    pub light_test_max: u8,
+}
+
+/// Règles par dimension (données 1.20.1) : Overworld/End limite 0 et
+/// `uniform 0..=7`, Nether limite 15 et constante 7.
+pub fn monster_spawn_rules(dimension: Dimension) -> MonsterSpawnRules {
+    match dimension {
+        Dimension::Nether => MonsterSpawnRules {
+            block_light_limit: 15,
+            light_test_min: 7,
+            light_test_max: 7,
+        },
+        Dimension::Overworld | Dimension::End => MonsterSpawnRules {
+            block_light_limit: 0,
+            light_test_min: 0,
+            light_test_max: 7,
+        },
+    }
+}
+
+/// `DimensionType.timeOfDay(dayTime)` (0 = midi, 0.5 = minuit).
+pub fn dimension_time_of_day(day_time: i64) -> f32 {
+    let d0 = ((day_time as f64) / 24000.0 - 0.25).rem_euclid(1.0);
+    let d1 = 0.5 - (d0 * std::f64::consts::PI).cos() / 2.0;
+    ((d0 * 2.0 + d1) / 3.0) as f32
+}
+
+/// `Level.updateSkyBrightness` → `skyDarken` entier 0..11 à partir de
+/// `dayTime`, `rainLevel` et `thunderLevel` (valeurs courantes `Level`).
+pub fn sky_darken_for_time(day_time: i64, rain_level: f32, thunder_level: f32) -> u8 {
+    let d0 = 1.0 - (rain_level.clamp(0.0, 1.0) * 5.0) / 16.0;
+    let d1 = 1.0 - (thunder_level.clamp(0.0, 1.0) * 5.0) / 16.0;
+    let cos = (dimension_time_of_day(day_time) * std::f32::consts::TAU).cos();
+    let d2 = 0.5 + 2.0 * cos.clamp(-0.25, 0.25);
+    (((1.0 - d2 * d0 * d1) * 11.0) as u8).min(11)
+}
+
+/// `LevelLightEngine.getRawBrightness(pos, subtract)` :
+/// `max(block_light, sky_light − subtract)`.
+pub fn raw_brightness(packed: u8, subtract: u8) -> u8 {
+    let sky = crate::world::chunk::light::sky_light_of(packed);
+    let block = crate::world::chunk::light::block_light_of(packed);
+    block.max(sky.saturating_sub(subtract))
+}
+
+/// `Monster.isDarkEnoughToSpawn` (Monster.java:81-94) avec un flux d'aléa
+/// explicite (ordre des tirages Vanilla : `nextInt(32)`, puis éventuel
+/// `nextInt(8)` de `UniformInt 0..7`).
+pub fn monster_is_dark_enough(
+    packed: u8,
+    rules: MonsterSpawnRules,
+    env: SpawnEnv,
+    thundering: bool,
+    rng: &mut u32,
+) -> bool {
+    let sky = crate::world::chunk::light::sky_light_of(packed);
+    let block = crate::world::chunk::light::block_light_of(packed);
+    if i32::from(sky) > rand_int(rng, 32) as i32 {
+        return false;
+    }
+    if rules.block_light_limit < 15 && block > rules.block_light_limit {
+        return false;
+    }
+    let j = if thundering {
+        raw_brightness(packed, 10)
+    } else {
+        raw_brightness(packed, env.sky_darken)
+    };
+    let sample = if rules.light_test_min == rules.light_test_max {
+        rules.light_test_min
+    } else {
+        rules.light_test_min
+            + rand_int(rng, rules.light_test_max as u32 - rules.light_test_min as u32 + 1) as u8
+    };
+    j <= sample
+}
+
+/// `Animal.isBrightEnoughToSpawn` : `getRawBrightness(pos, 0) > 8`.
+pub fn animal_is_bright_enough(packed: u8) -> bool {
+    raw_brightness(packed, 0) > 8
+}
+
+/// Évalue `checkSpawnRules` pour un type de règle de lumière à une position.
+fn light_check_ok(
+    world: &World,
+    profile: &SpawnProfile,
+    x: i32,
+    y: i32,
+    z: i32,
+    env: SpawnEnv,
+    rng: &mut u32,
+) -> bool {
+    match profile.light {
+        SpawnLight::Any => env.difficulty > 0,
+        SpawnLight::Dark => {
+            if env.difficulty == 0 {
+                return false;
+            }
+            let packed = world.get_light_world(x, y, z);
+            let thundering =
+                world.dimension == Dimension::Overworld && env.thunder_level > 0.9;
+            monster_is_dark_enough(
+                packed,
+                monster_spawn_rules(world.dimension),
+                env,
+                thundering,
+                rng,
+            )
+        }
+        SpawnLight::Bright => animal_is_bright_enough(world.get_light_world(x, y, z)),
+        SpawnLight::BatDark => {
+            if y >= SEA_LEVEL {
+                return false;
+            }
+            let packed = world.get_light_world(x, y, z);
+            let i = raw_brightness(packed, env.sky_darken);
+            // `else if (random.nextBoolean()) return false;`
+            if rand_int(rng, 2) != 0 {
+                return false;
+            }
+            i <= rand_int(rng, 4) as u8
+        }
+        SpawnLight::GlowDeep => {
+            if y > SEA_LEVEL - 33 {
+                return false;
+            }
+            let packed = world.get_light_world(x, y, z);
+            raw_brightness(packed, 0) == 0 && world.get_block_world(x, y, z) == BLOCK_WATER
+        }
+        SpawnLight::DarkSky => {
+            if env.difficulty == 0 {
+                return false;
+            }
+            let packed = world.get_light_world(x, y, z);
+            let thundering =
+                world.dimension == Dimension::Overworld && env.thunder_level > 0.9;
+            if !monster_is_dark_enough(
+                packed,
+                monster_spawn_rules(world.dimension),
+                env,
+                thundering,
+                rng,
+            ) {
+                return false;
+            }
+            // `canSeeSky(pos)` : skylight 15 (`BlockAndTintGetter.canSeeSky`).
+            crate::world::chunk::light::sky_light_of(packed) >= 15
+        }
     }
 }
 
@@ -1061,17 +1237,25 @@ fn column_surface(world: &World, x: i32, z: i32) -> i32 {
 }
 
 /// Règle de spawn complète pour un mob à une position : placement, lumière
-/// (`daytime` + ciel visible) et biome (si connu). Équivalent simplifié de
+/// (`checkSpawnRules` sur la lumière réelle du monde, la difficulté et
+/// l'orage) et biome (si connu). Équivalent de
 /// `isValidSpawnPostitionForType` + `isValidPositionForMob`.
-pub fn can_spawn_at(world: &World, kind: MobKind, x: i32, y: i32, z: i32, daytime: bool) -> bool {
+pub fn can_spawn_at(
+    world: &World,
+    kind: MobKind,
+    x: i32,
+    y: i32,
+    z: i32,
+    env: SpawnEnv,
+    rng: &mut u32,
+) -> bool {
     let Some(profile) = spawn_profile(kind) else {
         return false;
     };
     if !placement_ok(world, kind, x, y, z) {
         return false;
     }
-    let sky_visible = y >= column_surface(world, x, z);
-    if !light_rule_ok(profile.light, y, sky_visible, daytime) {
+    if !light_check_ok(world, &profile, x, y, z, env, rng) {
         return false;
     }
     if let Some(key) = biome_key_at(world, x, y, z) {
@@ -1248,7 +1432,7 @@ fn spawn_category_for_position(
     mobs: &mut Vec<Mob>,
     world: &World,
     player: Vector3<f32>,
-    daytime: bool,
+    env: SpawnEnv,
     pos: (i32, i32, i32),
     rng: &mut u32,
     counts: &mut [usize; 8],
@@ -1292,7 +1476,7 @@ fn spawn_category_for_position(
             if counts[idx] >= cap {
                 return spawned; // plafond par catégorie (`canSpawnForCategory`)
             }
-            if !can_spawn_at(world, entry.kind, x, y, z, daytime) {
+            if !can_spawn_at(world, entry.kind, x, y, z, env, rng) {
                 continue;
             }
             let cluster = spawn_profile(entry.kind).map_or(4, |p| p.cluster) as usize;
@@ -1331,7 +1515,7 @@ pub fn spawn_tick(
     mobs: &mut Vec<Mob>,
     world: &World,
     player: Vector3<f32>,
-    daytime: bool,
+    env: SpawnEnv,
     rng: &mut u32,
 ) -> usize {
     let mut counts = category_counts(mobs);
@@ -1348,7 +1532,7 @@ pub fn spawn_tick(
                 mobs,
                 world,
                 player,
-                daytime,
+                env,
                 pos,
                 rng,
                 &mut counts,
@@ -1446,6 +1630,8 @@ mod tests {
                 world.get_or_create_chunk(cx, cz);
             }
         }
+        // Éclairage réel des chunks (`get_light_world`) avant les règles de spawn.
+        world.flush_light();
         world
     }
 
@@ -1703,72 +1889,156 @@ mod tests {
         );
     }
 
-    /// Lumière : monstre (nuit/souterrain), créature (jour + ciel), chauve-
-    /// souris (sous la mer et sombre), calmar lumineux (profondeur), husk/stray
-    /// (sombre + ciel).
+    /// Lumière Vanilla : raw brightness, skyDarken horaire, règles par
+    /// dimension (`Monster.isDarkEnoughToSpawn`), créature (`raw > 8`).
     #[test]
     fn lumiere_jour_nuit_et_profondeur() {
-        use SpawnLight::*;
-        // Monstre : `Monster.isDarkEnoughToSpawn` simplifié.
-        assert!(!light_rule_ok(Dark, 70, true, true));
-        assert!(light_rule_ok(Dark, 70, true, false));
-        assert!(light_rule_ok(Dark, 40, false, true));
-        // Créature : `Animal.isBrightEnoughToSpawn` simplifié (jour + ciel).
-        assert!(light_rule_ok(Bright, 70, true, true));
-        assert!(!light_rule_ok(Bright, 70, true, false));
-        assert!(!light_rule_ok(Bright, 40, false, true));
-        // Chauve-souris : sous le niveau de la mer et sombre.
-        assert!(light_rule_ok(BatDark, SEA_LEVEL - 1, true, false));
-        assert!(!light_rule_ok(BatDark, SEA_LEVEL, true, false));
-        assert!(!light_rule_ok(BatDark, SEA_LEVEL - 1, true, true));
-        assert!(light_rule_ok(BatDark, SEA_LEVEL - 1, false, true));
-        // Calmar lumineux : mer − 33 et sombre.
-        assert!(light_rule_ok(GlowDeep, SEA_LEVEL - 33, false, true));
-        assert!(!light_rule_ok(GlowDeep, SEA_LEVEL - 32, false, true));
-        assert!(!light_rule_ok(GlowDeep, SEA_LEVEL - 40, true, true));
-        // Husk/Stray : sombre + ciel.
-        assert!(light_rule_ok(DarkSky, 70, true, false));
-        assert!(!light_rule_ok(DarkSky, 70, true, true));
-        assert!(!light_rule_ok(DarkSky, 40, false, false));
-        // Sans contrainte.
-        assert!(light_rule_ok(Any, 10, true, true));
+        use crate::world::chunk::light::pack_light;
+        // `getRawBrightness` : max(block, sky − soustraction).
+        assert_eq!(raw_brightness(pack_light(15, 0), 0), 15);
+        assert_eq!(raw_brightness(pack_light(15, 0), 11), 4);
+        assert_eq!(raw_brightness(pack_light(15, 0), 10), 5);
+        assert_eq!(raw_brightness(pack_light(0, 9), 11), 9);
+        // `Level.updateSkyBrightness` : midi 0, minuit 11, pluie au midi > 0.
+        assert_eq!(sky_darken_for_time(6000, 0.0, 0.0), 0);
+        assert_eq!(sky_darken_for_time(18000, 0.0, 0.0), 11);
+        assert!(sky_darken_for_time(6000, 1.0, 0.0) > 0);
+        assert_eq!(dimension_time_of_day(6000), 0.0);
+        assert!((dimension_time_of_day(18000) - 0.5).abs() < 1e-5);
+
+        // Créature : `getRawBrightness(pos, 0) > 8`.
+        assert!(animal_is_bright_enough(pack_light(15, 0)));
+        assert!(!animal_is_bright_enough(pack_light(8, 8)));
+        assert!(animal_is_bright_enough(pack_light(0, 9)));
+
+        // Monstre Overworld : plein jour à ciel ouvert (ciel 15) toujours refusé.
+        let day = SpawnEnv {
+            difficulty: 2,
+            sky_darken: 0,
+            thunder_level: 0.0,
+        };
+        let night = SpawnEnv {
+            sky_darken: 11,
+            ..day
+        };
+        let rules = monster_spawn_rules(Dimension::Overworld);
+        let mut rng = 12345u32;
+        for _ in 0..64 {
+            assert!(!monster_is_dark_enough(
+                pack_light(15, 0),
+                rules,
+                day,
+                false,
+                &mut rng
+            ));
+        }
+        // Nuit à ciel ouvert : certains tirages passent (ciel 15, raw 4 ≤ 0..7).
+        let mut day_night_ok = 0;
+        for _ in 0..128 {
+            if monster_is_dark_enough(pack_light(15, 0), rules, night, false, &mut rng) {
+                day_night_ok += 1;
+            }
+        }
+        assert!(day_night_ok > 0, "des monstres passent la nuit");
+        // Torche (blocklight > 0) en Overworld : limite 0 → refus.
+        for _ in 0..32 {
+            assert!(!monster_is_dark_enough(
+                pack_light(0, 1),
+                rules,
+                night,
+                false,
+                &mut rng
+            ));
+        }
+        // Nether : limite 15, test constant 7 (aucun tirage de seuil).
+        let nether = monster_spawn_rules(Dimension::Nether);
+        assert!(monster_is_dark_enough(
+            pack_light(0, 7),
+            nether,
+            night,
+            false,
+            &mut rng
+        ));
+        assert!(!monster_is_dark_enough(
+            pack_light(0, 8),
+            nether,
+            night,
+            false,
+            &mut rng
+        ));
+        // Orage : `getMaxLocalRawBrightness(pos, 10)` (ciel 15 → raw 5).
+        let mut storm_ok = 0;
+        for _ in 0..128 {
+            if monster_is_dark_enough(pack_light(15, 0), rules, night, true, &mut rng) {
+                storm_ok += 1;
+            }
+        }
+        assert!(storm_ok > 0);
+        // Paix : aucun monstre (vérifié via `can_spawn_at` ci-dessous).
     }
 
-    /// Intégration monde : `can_spawn_at` combine placement, lumière et biome
-    /// (jour/nuit, eau profonde pour le calmar lumineux).
+    /// Intégration monde : `can_spawn_at` combine placement, lumière réelle
+    /// (torches/ciel) et biome (jour/nuit, eau profonde pour le calmar lumineux).
     #[test]
     fn can_spawn_at_combine_les_regles() {
+        use crate::world::chunk::light::pack_light;
         let mut world = big_world();
         let (x, z) = (8, 8);
         let h = world.get_height(x as f32 + 0.5, z as f32 + 0.5);
         world.set_block_world(x, h, z, BLOCK_GRASS_BLOCK);
         world.set_block_world(x, h + 1, z, BLOCK_AIR);
         world.set_block_world(x, h + 2, z, BLOCK_AIR);
-        assert!(can_spawn_at(&world, MobKind::Cow, x, h + 1, z, true));
-        assert!(!can_spawn_at(&world, MobKind::Cow, x, h + 1, z, false));
-        assert!(!can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, true));
-        assert!(can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, false));
+        let day = SpawnEnv::default();
+        let night = SpawnEnv {
+            sky_darken: 11,
+            ..day
+        };
+        let mut rng = 0x1234_5678u32;
+        assert!(can_spawn_at(&world, MobKind::Cow, x, h + 1, z, day, &mut rng));
+        // `Animal.isBrightEnoughToSpawn` lit `getRawBrightness(pos, 0)` : sous
+        // ciel ouvert la lumière du ciel reste 15 même la nuit (source Vanilla).
+        assert!(can_spawn_at(&world, MobKind::Cow, x, h + 1, z, night, &mut rng));
+        assert!(!can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, day, &mut rng));
+        let mut night_zombie = false;
+        for _ in 0..128 {
+            if can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, night, &mut rng) {
+                night_zombie = true;
+                break;
+            }
+        }
+        assert!(night_zombie, "zombie possible la nuit");
+        // Difficulté Paix : même dans le noir, aucun monstre.
+        let peace = SpawnEnv {
+            difficulty: 0,
+            sky_darken: 11,
+            thunder_level: 0.0,
+        };
+        for _ in 0..32 {
+            assert!(!can_spawn_at(&world, MobKind::Zombie, x, h + 1, z, peace, &mut rng));
+        }
 
         // Eau profonde : `y = min(surface − 1, mer − 33)` (sous le ciel).
         let deep = (h - 1).min(SEA_LEVEL - 33);
         world.set_block_world(x, deep, z, BLOCK_WATER);
         world.set_block_world(x, deep + 1, z, BLOCK_WATER);
         assert!(deep < h);
-        assert!(can_spawn_at(&world, MobKind::GlowSquid, x, deep, z, true));
+        assert_eq!(world.get_light_world(x, deep, z), pack_light(0, 0));
+        assert!(can_spawn_at(&world, MobKind::GlowSquid, x, deep, z, day, &mut rng));
         assert!(!can_spawn_at(
             &world,
             MobKind::GlowSquid,
             x,
             deep + 1,
             z,
-            true
+            day,
+            &mut rng
         ));
         assert!(
-            !can_spawn_at(&world, MobKind::Squid, x, deep, z, true),
+            !can_spawn_at(&world, MobKind::Squid, x, deep, z, day, &mut rng),
             "squid : biome océan/rivière"
         );
         assert!(
-            !can_spawn_at(&world, MobKind::Axolotl, x, deep, z, true),
+            !can_spawn_at(&world, MobKind::Axolotl, x, deep, z, day, &mut rng),
             "axolotl : lush caves"
         );
     }
@@ -1909,8 +2179,13 @@ mod tests {
         let mut rng = 0xC0FFEEu32;
         for cycle in 0..200 {
             let daytime = cycle % 2 == 0;
+            let env = SpawnEnv {
+                difficulty: 2,
+                sky_darken: if daytime { 0 } else { 11 },
+                thunder_level: 0.0,
+            };
             let before = mobs.len();
-            spawn_tick(&mut mobs, &world, player, daytime, &mut rng);
+            spawn_tick(&mut mobs, &world, player, env, &mut rng);
             for category in ALL_CATEGORIES {
                 assert!(
                     count_category(&mobs, category) <= category_cap(category),
@@ -1955,8 +2230,13 @@ mod tests {
         let mut mobs: Vec<Mob> = (0..MONSTER_CAP_PER_PLAYER)
             .map(|_| Mob::new(MobKind::Zombie, Vector3::new(0.0, 80.0, 0.0), &mut rng))
             .collect();
+        let night = SpawnEnv {
+            difficulty: 2,
+            sky_darken: 11,
+            thunder_level: 0.0,
+        };
         for _ in 0..50 {
-            spawn_tick(&mut mobs, &world, player, false, &mut rng);
+            spawn_tick(&mut mobs, &world, player, night, &mut rng);
         }
         assert_eq!(
             count_category(&mobs, MobCategory::Monster),
@@ -1976,7 +2256,12 @@ mod tests {
             let mut rng = 0xDEADBEEFu32;
             let mut mobs: Vec<Mob> = Vec::new();
             for cycle in 0..200 {
-                spawn_tick(&mut mobs, world, player, cycle % 2 == 0, &mut rng);
+                let env = SpawnEnv {
+                    difficulty: 2,
+                    sky_darken: if cycle % 2 == 0 { 0 } else { 11 },
+                    thunder_level: 0.0,
+                };
+                spawn_tick(&mut mobs, world, player, env, &mut rng);
             }
             mobs.iter()
                 .map(|m| (m.kind, m.position.x, m.position.y, m.position.z))

@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Gameplay et moteur : apparition naturelle éclairée par la lumière réelle du monde
+- **Lumière de spawn réelle** (`entity/spawn.rs`, `app/mobs.rs`) : port de
+  `Monster.isDarkEnoughToSpawn` (`sky > nextInt(32)`, limite de blocklight par
+  dimension, `getMaxLocalRawBrightness(pos, skyDarken)` ou `(pos, 10)` en
+  orage, seuil `UniformInt 0..=7` Overworld/End, constante 7 et limite 15 au
+  Nether), `Animal.isBrightEnoughToSpawn` (`getRawBrightness(pos, 0) > 8`),
+  `Bat.checkBatSpawnRules` (sous la mer, `nextBoolean` + `nextInt(4)`),
+  `GlowSquid` (mer − 33, raw 0, eau), `Husk`/`Stray` (sombre + `canSeeSky`,
+  skylight 15). Le `World` fournit la lumière packée du chunk
+  (`get_light_world`) : les torches, plafonds et grottes suppriment ou
+  autorisent réellement les apparitions.
+- **Contexte serveur** (`entity/spawn.rs`, `app/mobs.rs`) : `SpawnEnv`
+  (`difficulty`, `sky_darken`, `thunder_level`) remplace le booléen `daytime` ;
+  `sky_darken_for_time` reproduit `Level.updateSkyBrightness` (heure, pluie,
+  orage) et `dimension_time_of_day` `DimensionType.timeOfDay`. Difficulté
+  Paix (`difficulty == 0`) bloque désormais tous les monstres
+  (`Dark`/`DarkSky`/`Any`), conformément à `Monster.checkMonsterSpawnRules`.
+- **Tests** (`entity/spawn.rs`) : lumière réelle (raw brightness, skyDarken,
+  règles Overworld/Nether, orage, créatures), intégration `can_spawn_at`
+  (jour/nuit, Paix, calmar lumineux en eau profonde), `spawn_tick` avec
+  `SpawnEnv`, harnais `flat_app` éclairé (herbe + difficulté Normal dans les
+  tests de spawn) ; 28 tests `entity::spawn` et les tests d'apparition
+  `app::mobs` verts. Initialisation de données ajoutée au test de vague de
+  spawner (`app/containers`).
+- **Écarts documentés** : bonus Halloween des chauves-souris non porté ;
+  `Stray` vérifie le ciel au sommet de la poudreuse ; pas de `mobSpawnCost`
+  ni de structures ; chunk non chargé = `FULL_SKY`.
+
 ### Rendu : pluie/neige éclairées par la `LightTexture` (météo fidèle jour/nuit/gamma)
 - **Vertices météo** (`render/weather.rs`) : `WeatherVertex` porte désormais
   `color = (1, 1, 1, alpha)` et un attribut `light = [block, sky]` (niveaux

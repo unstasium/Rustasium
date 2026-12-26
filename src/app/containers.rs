@@ -8777,6 +8777,7 @@ mod tests {
     #[test]
     fn spawner_wave_spawns_capped_mobs_gated_by_player_range() {
         use crate::entity::registry::MobKind;
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
         let (mut app, _registry_guard) = test_app_registry();
         let pos = (400, 300, 400); // chunk (25, 25), exclusif à ce test
         let spawner_id = crate::minecraft_data::id_by_name("spawner").expect("spawner");
