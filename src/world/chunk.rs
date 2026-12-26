@@ -219,6 +219,12 @@ pub struct Chunk {
     /// Bit `sy` à 1 si la section 16³ contient au moins un bloc non-air.
     /// Évite de scanner 98 304 voxels pour trouver les sections vides.
     section_non_air: u32,
+    /// Nombre exact de blocs non-air par section 16³ (`0..=4096`) : permet à
+    /// `set_state` de retirer le bit `section_non_air` quand le dernier bloc
+    /// d'une section est remplacé par de l'air, sans rescanner les 4 096
+    /// voxels. Sans ce compteur, une section vidée restait marquée non vide à
+    /// vie (re-maillée, scannée par la LOD et `highest_non_air_y`).
+    section_non_air_counts: [u16; 32],
     /// Cache paresseux par section de `LevelChunkSection.isRandomlyTicking`
     /// (`maybeHas`), indexé par `slot` (0 = blocs réagissant aux random ticks,
     /// 1 = cultures seules pour `World::tick_crops`) : bit `sy` de `known` à 1
@@ -297,6 +303,7 @@ impl Chunk {
             // recalcul au premier `flush_light`.
             light: vec![FULL_SKY; VOXEL_COUNT].into_boxed_slice(),
             section_non_air: 0,
+            section_non_air_counts: [0; 32],
             rt_section_known: [0; 2],
             rt_section_candidates: [0; 2],
             light_init: false,
@@ -377,9 +384,12 @@ impl Chunk {
         };
 
         let mut section_non_air = 0u32;
+        let mut section_non_air_counts = [0u16; 32];
         for (i, &state) in states.iter().enumerate() {
             if crate::world::block::block_of_state(state) != 0 {
-                section_non_air |= 1u32 << (i / (16 * 16 * 16));
+                let sy = i / (16 * 16 * 16);
+                section_non_air |= 1u32 << sy;
+                section_non_air_counts[sy] = section_non_air_counts[sy].saturating_add(1);
             }
         }
         Self {
@@ -390,6 +400,7 @@ impl Chunk {
             indices16,
             palette_index16,
             section_non_air,
+            section_non_air_counts,
             rt_section_known: [0; 2],
             rt_section_candidates: [0; 2],
             light: vec![0u8; VOXEL_COUNT].into_boxed_slice(),
@@ -529,9 +540,6 @@ impl Chunk {
 
     /// Écriture d'un état de voxel par index linéaire (gère palette et bascule 16 bits)
     fn set_at(&mut self, i: usize, state: u16) {
-        if crate::world::block::block_of_state(state) != 0 {
-            self.section_non_air |= 1u32 << (i / (16 * 16 * 16));
-        }
         if self.indices16.is_some() {
             let idx = self.index16_or_insert(state);
             self.indices16.as_mut().unwrap()[i] = idx;
@@ -694,7 +702,22 @@ impl Chunk {
             let old = self.get_at(i);
             if old != state {
                 self.set_at(i, state);
-                let section_bit = !(1u32 << (i / (16 * 16 * 16)));
+                let sy = i / (16 * 16 * 16);
+                let old_non_air = crate::world::block::block_of_state(old) != 0;
+                let new_non_air = crate::world::block::block_of_state(state) != 0;
+                if old_non_air != new_non_air {
+                    let count = &mut self.section_non_air_counts[sy];
+                    if new_non_air {
+                        *count = count.saturating_add(1);
+                        self.section_non_air |= 1u32 << sy;
+                    } else {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.section_non_air &= !(1u32 << sy);
+                        }
+                    }
+                }
+                let section_bit = !(1u32 << sy);
                 self.rt_section_known[0] &= section_bit;
                 self.rt_section_known[1] &= section_bit;
                 if light_props_differ(old, state) {
@@ -1519,6 +1542,39 @@ mod tests {
                 assert_eq!(chunk.highest_non_air_y(x, z), naive, "colonne ({x},{z})");
             }
         }
+    }
+
+    /// `section_non_air` est remis à zéro quand le dernier bloc non-air
+    /// d'une section est retiré (compteur par section), y compris après un
+    /// remplacement multi-blocs et un aller-retour `set_block`/`BLOCK_AIR`.
+    #[test]
+    fn section_videe_retrouve_section_is_empty() {
+        let mut chunk = Chunk::new(0, 0);
+        assert!(chunk.section_is_empty(5));
+        chunk.set_block(2, 80, 3, BLOCK_STONE);
+        assert!(!chunk.section_is_empty(5), "80 = section 5");
+        chunk.set_block(2, 80, 3, BLOCK_AIR);
+        assert!(chunk.section_is_empty(5), "dernier bloc retiré");
+        assert_eq!(chunk.highest_non_air_y(2, 3), None);
+
+        // Plusieurs blocs dans deux sections : seule la section vidée le devient.
+        chunk.set_block(0, 64, 0, BLOCK_STONE);
+        chunk.set_block(1, 64, 0, BLOCK_STONE);
+        chunk.set_block(0, 200, 0, BLOCK_DIRT);
+        chunk.set_block(0, 64, 0, BLOCK_AIR);
+        assert!(!chunk.section_is_empty(4), "il reste un bloc en section 4");
+        chunk.set_block(1, 64, 0, BLOCK_AIR);
+        assert!(chunk.section_is_empty(4));
+        assert!(!chunk.section_is_empty(12), "200 = section 12");
+        assert_eq!(chunk.highest_non_air_y(0, 0), Some(200));
+
+        // `from_states` initialise les compteurs (retrait → section vide).
+        let mut states = vec![0u16; VOXEL_COUNT];
+        states[Chunk::index(1, 90, 1)] = crate::world::block::default_state(BLOCK_STONE);
+        let mut rebuilt = Chunk::from_states(0, 0, &states);
+        assert!(!rebuilt.section_is_empty(5));
+        rebuilt.set_block(1, 90, 1, BLOCK_AIR);
+        assert!(rebuilt.section_is_empty(5));
     }
 
     #[test]

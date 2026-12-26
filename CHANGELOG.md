@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Moteur : sections vidées retirées de `section_non_air` (compteur exact par section)
+- **`Chunk`** (`world/chunk.rs`) : nouveau compteur `section_non_air_counts`
+  (`[u16; 32]`) maintenu en O(1) par `set_state` (initialisé dans
+  `from_states`) ; quand le dernier bloc non-air d'une section 16³ est
+  remplacé par de l'air, le bit correspondant de `section_non_air` est effacé.
+  Avant, le bit restait à 1 à vie : la section était re-maillée par
+  `World::mark_chunk_sections_dirty`, scannée par la LOD
+  (`sample_cell`) et `highest_non_air_y` parcourait 16 blocs d'air
+  supplémentaires par colonne.
+- **Tests** : `section_videe_retrouve_section_is_empty` (section 5 vidée après
+  pose/retrait, section 4 à deux blocs, `from_states` puis retrait).
+
 ### Boîtes de shulker : `BlockEntityTag.Lock` transporté par l'item (`ItemMeta::lock`)
 - **`ItemMeta`** (`minecraft_data/item_meta.rs`) : nouveau champ `lock`
   (`Option<String>`) lu depuis `BlockEntityTag.Lock` (`LockCode.fromTag`, clé
