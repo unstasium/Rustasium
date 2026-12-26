@@ -21,9 +21,13 @@
 //! Les marqueurs `banners` / `frames` sont sérialisés et rechargés au format
 //! Java (`MapBanner`, `MapFrame`) ; `tick_carried_by` crée/supprime les
 //! décorations joueur et `tick_framed_by` fait de même pour les cartes
-//! exposées dans un cadre. Les bannières n'ont pas encore de block entity
-//! monde : `toggle_banner`/`check_banners_at` sont fournis mais aucun appelant
-//! ne les alimente. Le contenu des entités bannière n'est donc pas rendu.
+//! exposées dans un cadre. Les bannières posées (`BannerBlockEntity`) sont
+//! câblées : clic droit d'une carte remplie sur une bannière
+//! (`MapItem.useOn` → `toggle_banner`, via `MapBanner::from_world`) et
+//! `checkBanners` pendant `MapItem.update` (`check_banners_at_world`) retirent
+//! ou suivent les marqueurs quand la bannière change/disparaît (couleur, nom
+//! personnalisé, démolition). Le nom personnalisé de la bannière est conservé
+//! (block entity, item, NBT Java et `banners` de la carte).
 //! Le rendu (cadres + main 1ʳᵉ personne) vit dans `render::entity::decoration`
 //! et `render::hand`/`render::draw`.
 
@@ -473,6 +477,20 @@ impl MapBanner {
     pub fn id(&self) -> String {
         format!("banner-{},{},{}", self.pos[0], self.pos[1], self.pos[2])
     }
+
+    /// `MapBanner.fromWorld` : lit la bannière du block entity à `pos`
+    /// (`getBaseColor` + `getCustomName` s'il est nommé). `None` si le block
+    /// entity n'est pas une bannière. Le registre des block entities est
+    /// global au moteur, d'où le paramètre `World` conservé pour la signature.
+    pub fn from_world(_world: &World, pos: [i32; 3]) -> Option<Self> {
+        let state = crate::world::block_entity::banner::state_at((pos[0], pos[1], pos[2]))?;
+        let color = crate::container::loom::dye_name(state.base_color).to_string();
+        let name = state
+            .custom_name
+            .as_deref()
+            .map(crate::minecraft_data::component_json_text);
+        Some(Self { pos, color, name })
+    }
 }
 
 /// `MapFrame` : marqueur de carte exposée dans un cadre (NBT `frames`).
@@ -697,6 +715,21 @@ impl MapItemSavedData {
         world_z: f64,
         y_rot: f64,
     ) {
+        self.add_decoration_named(kind, id, world_x, world_z, y_rot, None);
+    }
+
+    /// `MapItemSavedData.addDecoration` avec le nom du marqueur
+    /// (`Component` : `MapBanner.getName` pour une bannière, `None` sinon).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_decoration_named(
+        &mut self,
+        kind: MapDecorationType,
+        id: &str,
+        world_x: f64,
+        world_z: f64,
+        y_rot: f64,
+        name: Option<String>,
+    ) {
         let i = 1u32 << self.scale;
         let f = ((world_x - f64::from(self.center_x)) / f64::from(i)) as f32;
         let f1 = ((world_z - f64::from(self.center_z)) / f64::from(i)) as f32;
@@ -743,7 +776,7 @@ impl MapItemSavedData {
                 x: b0,
                 y: b1,
                 rot: b2,
-                name: None,
+                name,
             },
         );
     }
@@ -859,15 +892,35 @@ impl MapItemSavedData {
         if self.is_tracked_count_over_limit(TRACKED_DECORATION_LIMIT) {
             return false;
         }
-        self.banner_markers.insert(id.clone(), banner.clone());
-        self.add_decoration(
-            banner.decoration_type(),
-            &id,
-            x,
-            z,
-            180.0,
-        );
+        let decoration = banner.decoration_type();
+        let name = banner.name.clone();
+        self.banner_markers.insert(id.clone(), banner);
+        self.add_decoration_named(decoration, &id, x, z, 180.0, name);
         true
+    }
+
+    /// `MapItemSavedData.checkBanners` avec lecture du monde : pour chaque
+    /// marqueur de la colonne `(x, z)`, relit la bannière réelle
+    /// (`MapBanner::from_world`) et retire le marqueur/décor si elle a changé
+    /// ou disparu.
+    pub fn check_banners_at_world(&mut self, world: &World, x: i32, z: i32) {
+        if self.banner_markers.is_empty() {
+            return;
+        }
+        let stale: Vec<String> = self
+            .banner_markers
+            .values()
+            .filter(|banner| banner.pos[0] == x && banner.pos[2] == z)
+            .filter(|banner| {
+                let current = MapBanner::from_world(world, banner.pos);
+                current.as_ref() != Some(*banner)
+            })
+            .map(MapBanner::id)
+            .collect();
+        for id in stale {
+            self.banner_markers.remove(&id);
+            self.remove_decoration(&id);
+        }
     }
 
     /// `MapItemSavedData.checkBanners` : retire les marqueurs d'une colonne
@@ -931,6 +984,24 @@ impl MapItemSavedData {
                 let flag1 = i2 > (j1 - 2) * (j1 - 2);
                 let j2 = (j / i + k1 - 64) * i;
                 let k2 = (k / i + l1 - 64) * i;
+                // `MapItem.update` appelle `checkBanners(level, x, z)` pour
+                // chaque colonne de bloc échantillonnée (hors Nether, où le
+                // motif est synthétique) tant que le chunk est chargé.
+                if world.dimension != crate::world::gen::dimension::Dimension::Nether
+                    && !self.banner_markers.is_empty()
+                    && world
+                        .get_chunk(
+                            j2.div_euclid(CHUNK_SIZE_X as i32),
+                            k2.div_euclid(CHUNK_SIZE_Z as i32),
+                        )
+                        .is_some()
+                {
+                    for dx in 0..i {
+                        for dz in 0..i {
+                            self.check_banners_at_world(world, j2 + dx, k2 + dz);
+                        }
+                    }
+                }
                 let Some((color, d1_cell, fluid_cells)) = sample_cell(world, j2, k2, i)
                 else {
                     continue;
@@ -1068,14 +1139,12 @@ impl MapItemSavedData {
                 let Some(banner) = MapBanner::load(item) else {
                     continue;
                 };
-                map.banner_markers.insert(banner.id(), banner.clone());
-                map.add_decoration(
-                    banner.decoration_type(),
-                    &banner.id(),
-                    f64::from(banner.pos[0]),
-                    f64::from(banner.pos[2]),
-                    180.0,
-                );
+                let id = banner.id();
+                let kind = banner.decoration_type();
+                let name = banner.name.clone();
+                let (x, z) = (f64::from(banner.pos[0]), f64::from(banner.pos[2]));
+                map.banner_markers.insert(id.clone(), banner);
+                map.add_decoration_named(kind, &id, x, z, 180.0, name);
             }
         }
         if let Some(Tag::List { items, .. }) = tag.get("frames") {
@@ -2253,6 +2322,74 @@ mod tests {
         let id = crate::minecraft_data::id_by_name(nom).expect(nom);
         crate::world::block::state_with(id, props)
             .unwrap_or_else(|| crate::world::block::default_state(id))
+    }
+
+    /// Bannière du monde → marqueur de carte (`MapBanner::fromWorld`),
+    /// nom personnalisé conservé, `checkBanners` retire le marqueur quand la
+    /// bannière change ou disparaît, et `MapItem.update` l'appelle bien sur
+    /// la colonne échantillonnée.
+    #[test]
+    fn banniere_monde_marqueur_nom_et_controle_update() {
+        crate::minecraft_data::init();
+        let w: i32 = 128 * 900;
+        let (bx, by, bz) = (w + 3, 70, w + 4);
+        let mut world = World::new();
+        world.get_or_create_chunk(bx.div_euclid(16), bz.div_euclid(16));
+        let red_banner = crate::minecraft_data::id_by_name("red_banner").unwrap();
+        world.set_state_world_no_update(
+            bx,
+            by,
+            bz,
+            crate::world::block::default_state(red_banner),
+        );
+        crate::world::block_entity::store(
+            (bx, by, bz),
+            crate::world::block_entity::BlockEntity::Banner(crate::world::block_entity::BannerState {
+                base_color: 14,
+                patterns: vec![crate::minecraft_data::BannerPatternInstance::new("cre", 14)],
+                custom_name: Some("Guet".into()),
+            }),
+        );
+        let marker = MapBanner::from_world(&world, [bx, by, bz]).expect("bannière lue");
+        assert_eq!(marker.color, "red");
+        assert_eq!(marker.name.as_deref(), Some("{\"text\":\"Guet\"}"));
+        // Position non-bannière → `None`.
+        assert_eq!(MapBanner::from_world(&world, [bx + 1, by, bz]), None);
+
+        let mut map = MapItemSavedData::create_fresh(bx as f64, bz as f64, 0, true, false, DimensionKey::OVERWORLD);
+        assert!(map.toggle_banner(marker.clone()));
+        let deco = &map.decorations[&marker.id()];
+        assert_eq!(deco.kind, MapDecorationType::BannerRed);
+        assert_eq!(deco.name.as_deref(), Some("{\"text\":\"Guet\"}"));
+
+        // La bannière change de nom : `checkBanners` retire le marqueur obsolète.
+        crate::world::block_entity::store(
+            (bx, by, bz),
+            crate::world::block_entity::BlockEntity::Banner(crate::world::block_entity::BannerState {
+                base_color: 14,
+                patterns: vec![],
+                custom_name: Some("Autre".into()),
+            }),
+        );
+        map.check_banners_at_world(&world, bx, bz);
+        assert!(!map.banner_markers.contains_key(&marker.id()));
+        assert!(!map.decorations.contains_key(&marker.id()));
+
+        // Réajout avec le nouvel état, puis démolition : `MapItem.update`
+        // (bande `step & 15`) finit par appeler `checkBanners` et retire tout.
+        let marker2 = MapBanner::from_world(&world, [bx, by, bz]).unwrap();
+        assert!(map.toggle_banner(marker2.clone()));
+        crate::world::block_entity::take((bx, by, bz));
+        let mut removed = false;
+        for _ in 0..16 {
+            map.update(&world, w as f64, w as f64);
+            if !map.banner_markers.contains_key(&marker2.id()) {
+                removed = true;
+                break;
+            }
+        }
+        assert!(removed, "update doit contrôler les bannières de la colonne");
+        assert!(!map.decorations.contains_key(&marker2.id()));
     }
 
     /// `MapItem.update` / `getCorrectStateForFluidBlock` : un bloc

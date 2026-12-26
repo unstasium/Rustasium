@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Cartes et bannières : marqueurs de bannière fidèles (`MapItem.useOn`, `checkBanners`)
+- **Nom personnalisé des bannières** (`world/block_entity/banner.rs`,
+  `world/block_entity/structure.rs`, `app/java_import.rs`) : `BannerState`
+  porte `custom_name` (posé depuis `ItemMeta.custom_name`, rendu par
+  `item_meta()`, persisté en JSON natif `custom_name` et en NBT Java
+  `CustomName` en composant texte, relu à l'import Java). Écart résiduel :
+  le style riche d'un composant `CustomName` est réduit au texte brut comme
+  les autres noms de block entities.
+- **`MapBanner.fromWorld`** (`world/map.rs`) : lit le block entity bannière du
+  registre (couleur de base `DyeColor`, nom personnalisé en composant JSON) ;
+  `toggle_banner`/chargement NBT transmettent désormais le nom à la décoration
+  (`add_decoration_named`), comme `MapItemSavedData.addDecoration(..., name)`.
+- **`checkBanners` dans `MapItem.update`** (`world/map.rs`) : chaque colonne
+  de bloc échantillonnée (hors Nether, chunk chargé) relit la bannière réelle
+  (`check_banners_at_world`) et retire le marqueur + sa décoration si elle a
+  changé (couleur/nom) ou disparu.
+- **Clic droit carte remplie sur bannière** (`app/gameplay.rs::use_block`) :
+  `MapItem.useOn` bascule le marqueur (`toggle_banner`) sans consommer la
+  carte ni émettre de statistique `ITEM_USED`, comme Vanilla.
+- **Tests** : `banniere_monde_marqueur_nom_et_controle_update`,
+  `carte_remplie_sur_banniere_bascule_le_marqueur`, plus
+  `block_entity::banner` (3), `world::map::tests` (24) et
+  `app::java_import::tests` (48) verts.
+
+
 ### Moteur : tick des block entities sans clonage global (registre versionné)
 - **Registre versionné** (`world/block_entity/mod.rs`) : `Registry` interne
   (`entries` + `versions` par position + époque monotone) ; `insert`, `remove`,

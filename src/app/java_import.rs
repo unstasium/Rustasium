@@ -776,10 +776,10 @@ fn block_entity_nbt_for(
             }
             Some(tag)
         }
-        // Bannière : `BannerBlockEntity.saveAdditional` n'écrit que `Patterns`
-        // (la couleur de base vient de l'état de bloc). On repart du compound
-        // d'origine pour garder `CustomName` et tout champ inconnu, puis on
-        // réécrit les motifs édités côté moteur.
+        // Bannière : `BannerBlockEntity.saveAdditional` écrit `Patterns` et
+        // `CustomName` (la couleur de base vient de l'état de bloc). On repart
+        // du compound d'origine pour garder les champs inconnus, puis on
+        // réécrit les motifs et le nom édités côté moteur.
         BlockEntity::Banner(state) => {
             let mut tag = base("minecraft:banner");
             if state.patterns.is_empty() {
@@ -804,6 +804,15 @@ fn block_entity_nbt_for(
                             .collect(),
                     },
                 );
+            }
+            match &state.custom_name {
+                Some(name) => tag.set(
+                    "CustomName",
+                    Tag::String(crate::minecraft_data::component_json_text(name)),
+                ),
+                None => {
+                    tag.remove("CustomName");
+                }
             }
             Some(tag)
         }

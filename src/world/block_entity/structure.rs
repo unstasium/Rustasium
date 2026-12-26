@@ -1949,6 +1949,10 @@ pub fn block_entity_from_nbt(pos: Pos, tag: &AnvilTag, block_id: u16) -> Option<
         "minecraft:banner" => BlockEntity::Banner(super::BannerState {
             base_color: super::banner::base_color_of_block(block_id).unwrap_or(0),
             patterns: read_patterns(tag),
+            custom_name: tag
+                .get("CustomName")
+                .and_then(|t| t.as_str())
+                .map(crate::minecraft_data::component_plain_text),
         }),
         "minecraft:structure_block" => {
             BlockEntity::Structure(StructureState::from_nbt(&anvil_to_gen(tag)))

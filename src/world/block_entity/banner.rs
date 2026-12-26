@@ -4,8 +4,11 @@
 //   · `Patterns` : liste de `{Pattern:<hashname>, Color:<DyeColor id>}` ;
 //   · `getPatterns` ajoute **la base** (`BannerPatterns.BASE`, couleur du bloc)
 //     avant les motifs de l'item ;
-//   · `fromItem` copie `BlockEntityTag.Patterns` de l'item ;
-//   · `getItem` reconstruit la pile avec ces mêmes motifs ;
+//   · `fromItem` copie `BlockEntityTag.Patterns` **et** le nom personnalisé
+//     (`hasCustomHoverName` → `name`, posé sur le block entity) ;
+//   · `getItem` reconstruit la pile avec ces mêmes motifs et ce nom
+//     (`setHoverName`) ;
+//   · `saveAdditional`/`load` : `Patterns` et `CustomName` (composant JSON) ;
 //   · `MAX_PATTERNS = 6`.
 //
 // Les motifs sont portés par [`ItemMeta::patterns`] (format NBT Java exact) :
@@ -27,6 +30,9 @@ pub struct BannerState {
     pub base_color: u8,
     /// Motifs de l'item, **sans** la base (comme `itemPatterns`).
     pub patterns: Vec<BannerPatternInstance>,
+    /// `BannerBlockEntity.name` : nom personnalisé (`CustomName`, texte brut
+    /// décodé du composant JSON comme les autres noms de block entities).
+    pub custom_name: Option<String>,
 }
 
 impl BannerState {
@@ -34,6 +40,7 @@ impl BannerState {
         Self {
             base_color,
             patterns: Vec::new(),
+            custom_name: None,
         }
     }
 
@@ -43,6 +50,7 @@ impl BannerState {
         Self {
             base_color,
             patterns: meta.map(|m| m.patterns.clone()).unwrap_or_default(),
+            custom_name: meta.and_then(|m| m.custom_name.clone()),
         }
     }
 
@@ -50,6 +58,7 @@ impl BannerState {
     pub fn item_meta(&self) -> ItemMeta {
         ItemMeta {
             patterns: self.patterns.clone(),
+            custom_name: self.custom_name.clone(),
             ..ItemMeta::default()
         }
     }
@@ -78,6 +87,12 @@ impl BannerState {
                 .map(|p| serde_json::json!({ "pattern": p.pattern, "color": p.color }))
                 .collect();
             extra.insert("patterns".to_string(), serde_json::Value::Array(list));
+        }
+        if let Some(name) = &self.custom_name {
+            extra.insert(
+                "custom_name".to_string(),
+                serde_json::Value::String(name.clone()),
+            );
         }
     }
 
@@ -112,9 +127,14 @@ impl BannerState {
                     .collect()
             })
             .unwrap_or_default();
+        let custom_name = extra
+            .get("custom_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         Self {
             base_color,
             patterns,
+            custom_name,
         }
     }
 }
@@ -185,9 +205,15 @@ mod tests {
             ],
             ..ItemMeta::default()
         };
+        let meta = ItemMeta {
+            custom_name: Some("Étendard".into()),
+            ..meta
+        };
         let state = BannerState::from_item(0, Some(&meta));
         assert_eq!(state.patterns, meta.patterns);
+        assert_eq!(state.custom_name.as_deref(), Some("Étendard"));
         assert_eq!(state.item_meta().patterns, meta.patterns);
+        assert_eq!(state.item_meta().custom_name.as_deref(), Some("Étendard"));
         // `createPatterns` : base (hash `b`) en tête, puis l'item.
         assert_eq!(
             state.layers(),
@@ -204,6 +230,7 @@ mod tests {
         let state = BannerState {
             base_color: 11,
             patterns: vec![BannerPatternInstance::new("flo", 4)],
+            custom_name: Some("Bannière du port".into()),
         };
         let mut data = HashMap::new();
         let mut extra = HashMap::new();
@@ -216,6 +243,7 @@ mod tests {
         let mut extra = HashMap::new();
         plain.save_data(&mut data, &mut extra);
         assert!(!extra.contains_key("patterns"));
+        assert!(!extra.contains_key("custom_name"));
         assert_eq!(BannerState::load_data(&data, &extra), plain);
     }
 }

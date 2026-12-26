@@ -4609,6 +4609,7 @@ mod tests {
                 crate::minecraft_data::BannerPatternInstance::new("cre", 14),
                 crate::minecraft_data::BannerPatternInstance::new("bo", 1),
             ],
+            custom_name: None,
         };
         let data = build_block_entity_render_data(&[(pos, BlockEntity::Banner(state))], None);
         assert_eq!(data.len(), 1);

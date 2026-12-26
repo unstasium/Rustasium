@@ -14192,6 +14192,34 @@ impl App {
         let was_powered = property(state, "powered") == Some("true");
         let mut remesh: Vec<(i32, i32, i32)> = Vec::new();
 
+        // **Carte remplie sur une bannière** (`MapItem.useOn`) :
+        // `BlockTags.BANNERS` → `MapItemSavedData.toggleBanner(level, pos)`
+        // (ajoute/retire le marqueur + sa décoration) puis `sidedSuccess` ;
+        // un échec de `toggleBanner` (hors bornes, limite 256, bannière sans
+        // block entity) donne `FAIL` et consomme aussi le clic. Aucun item
+        // n'est consommé ni statistique `ITEM_USED` (Vanilla n'en émet pas
+        // dans `MapItem.useOn`).
+        if crate::world::block_entity::banner::is_banner_block(id) {
+            let held = self.inventory.selected_stack();
+            if held.item
+                && crate::minecraft_data::item_name_by_id(held.id as u32)
+                    == Some("filled_map")
+            {
+                let map_id = self
+                    .inventory
+                    .meta(self.inventory.selected_slot())
+                    .and_then(|m| m.map_id);
+                if let Some(map_id) = map_id {
+                    if let Some(banner) =
+                        crate::world::map::MapBanner::from_world(world, [bx, by, bz])
+                    {
+                        crate::world::map::toggle_banner(map_id, banner);
+                    }
+                }
+                return true;
+            }
+        }
+
         // **Panneaux** droits/muraux et suspendus (`SignBlock.use`) :
         // applicateurs (miel, teinture, encres), cirage, édition.
         if crate::world::block_entity::sign::is_sign_block(id)
@@ -22627,6 +22655,73 @@ mod tests {
         assert!((speed - 1.6).abs() < 0.1, "fusée 1.6 : {speed}");
         assert_eq!(app.inventory.selected_stack().damage, 3, "usure 3");
         projectile::clear_projectiles();
+    }
+
+    /// Carte remplie cliquée sur une bannière (`MapItem.useOn`) :
+    /// `toggleBanner` ajoute le marqueur avec le nom personnalisé, un second
+    /// clic (bannière inchangée) le retire ; aucun item consommé.
+    #[test]
+    fn carte_remplie_sur_banniere_bascule_le_marqueur() {
+        data();
+        let mut app = App::new();
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        let pos: (i32, i32, i32) = (907, 70, 903);
+        let mut world = World::new();
+        world.get_or_create_chunk(pos.0.div_euclid(16), pos.2.div_euclid(16));
+        let red_banner = crate::minecraft_data::id_by_name("red_banner").unwrap();
+        world.set_state_world_no_update(
+            pos.0,
+            pos.1,
+            pos.2,
+            crate::world::block::default_state(red_banner),
+        );
+        crate::world::block_entity::store(
+            (pos.0, pos.1, pos.2),
+            crate::world::block_entity::BlockEntity::Banner(crate::world::block_entity::BannerState {
+                base_color: 14,
+                patterns: vec![],
+                custom_name: Some("Guet".into()),
+            }),
+        );
+        let map_id = crate::world::map::with_registry(|r| {
+            let id = r.free_id();
+            r.insert(
+                id,
+                crate::world::map::MapItemSavedData::create_fresh(
+                    pos.0 as f64,
+                    pos.2 as f64,
+                    0,
+                    true,
+                    false,
+                    crate::world::dimension_key::DimensionKey::OVERWORLD,
+                ),
+            );
+            id
+        });
+        let filled_map = crate::minecraft_data::item_id_by_name("filled_map").unwrap() as u16;
+        app.inventory.slots[0] = ItemStack::new_item(filled_map, 1);
+        app.inventory.set_meta(
+            0,
+            Some(crate::minecraft_data::ItemMeta {
+                map_id: Some(map_id),
+                ..Default::default()
+            }),
+        );
+        app.inventory.select_slot(0);
+        let hit = flat_hit(pos, Face::Up);
+        assert!(app.use_block(&mut world, &hit));
+        let data = crate::world::map::map_data(map_id).expect("carte");
+        let id = format!("banner-{},{},{}", pos.0, pos.1, pos.2);
+        assert_eq!(data.banner_markers.len(), 1);
+        assert_eq!(data.decorations[&id].kind, crate::world::map::MapDecorationType::BannerRed);
+        assert_eq!(data.decorations[&id].name.as_deref(), Some("{\"text\":\"Guet\"}"));
+        assert_eq!(app.inventory.slots[0].count, 1, "carte non consommée");
+        // Second clic : même bannière → marqueur retiré.
+        assert!(app.use_block(&mut world, &hit));
+        let data = crate::world::map::map_data(map_id).expect("carte");
+        assert!(data.banner_markers.is_empty());
+        assert!(!data.decorations.contains_key(&id));
+        crate::world::block_entity::take((pos.0, pos.1, pos.2));
     }
 
     /// Fusée posée (`useOn`) : position `hit + face × 0.15`, `Fireworks`
