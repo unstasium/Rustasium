@@ -389,7 +389,7 @@ impl<'w> LightGrid<'w> {
         }
         let (lx, lz) = local_coords(x, z);
         self.with_chunk(chunk_key_of(x, z), |c| {
-            block_light_filter(c.get_block(lx, y as usize, lz))
+            state_light_filter(c.get_state(lx, y as usize, lz))
         })
     }
 
@@ -480,7 +480,7 @@ impl<'w> LightGrid<'w> {
             let Ok(mut chunk) = mutex.lock() else {
                 return (SpreadStep::Blocked, 0);
             };
-            let filter = block_light_filter(chunk.get_block(lx, y as usize, lz));
+            let filter = state_light_filter(chunk.get_state(lx, y as usize, lz));
             let new = level.saturating_sub(filter.max(1));
             if new == 0 {
                 return (SpreadStep::Blocked, 0);
@@ -513,7 +513,11 @@ impl<'w> LightGrid<'w> {
     /// Diffusion d'augmentation (Vanilla `LightEngine.propagateIncrease`) :
     /// `nouveau = niveau - max(1, filtre)` dans les 6 directions.
     fn increase(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
-        let mut queue: VecDeque<(i32, i32, i32, u8)> = seeds.into();
+        // Capacité initiale : un BFS de torche explore quelques dizaines de
+        // cellules ; évite les réallocations du VecDeque.
+        let mut queue: VecDeque<(i32, i32, i32, u8)> =
+            VecDeque::with_capacity(seeds.len().max(64));
+        queue.extend(seeds);
         while let Some((x, y, z, level)) = queue.pop_front() {
             if level <= 1 {
                 continue;
@@ -630,8 +634,9 @@ impl<'w> LightGrid<'w> {
     /// descendance des cellules en tête (niveau stocké avant retrait) et
     /// re-diffuse depuis les voisins restés plus forts.
     fn decrease(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
-        let mut queue: VecDeque<(i32, i32, i32, u8)> = VecDeque::new();
-        let mut increases: Vec<(i32, i32, i32, u8)> = Vec::new();
+        let mut queue: VecDeque<(i32, i32, i32, u8)> =
+            VecDeque::with_capacity(seeds.len().max(64));
+        let mut increases: Vec<(i32, i32, i32, u8)> = Vec::with_capacity(16);
         for (x, y, z, level) in seeds {
             if level == 0 {
                 continue;
