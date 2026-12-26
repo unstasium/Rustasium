@@ -2252,7 +2252,7 @@ fn resolve_placement(
 
 /// `BlockColors.getColor(état, niveau, pos, 0)` pour les particules de casse
 /// (`TerrainParticle` l'applique, sauf à `grass_block`). Blanc = pas de teinte.
-fn block_break_tint(world: &World, block_id: u16, x: i32, z: i32) -> [f32; 3] {
+pub(crate) fn block_break_tint(world: &World, block_id: u16, x: i32, z: i32) -> [f32; 3] {
     use crate::world::mesher::biome_color::{self, TintClass};
     if crate::minecraft_data::block_name(block_id) == "grass_block" {
         return [1.0, 1.0, 1.0];
@@ -7767,6 +7767,12 @@ impl App {
                 if self.use_block(&mut world, &hit) {
                     return;
                 }
+                // Poudre d'os (`BoneMealItem.useOn`) : après le PASS de
+                // `BlockState.use` et avant les autres `useOn` (un seul item
+                // est tenu ; l'ordre est celui de `ItemStack.useOn`).
+                if self.try_use_bone_meal_on(&mut world, &hit) {
+                    return;
+                }
                 // Briquet / charge de feu : feu au sol devant la face cliquée
                 // (`useOn`, après le PASS du bloc).
                 if self.try_use_fire_starter_on(&mut world, &hit, &player) {
@@ -10660,6 +10666,54 @@ impl App {
     /// la face cliquée (`place_fire_at`), joue le son et émet
     /// `GameEvent.BLOCK_PLACE` à la position cliquée. Retourne faux si aucun
     /// feu ne peut être posé (`InteractionResult.FAIL`).
+    /// `BoneMealItem.useOn` (clic droit joueur avec de la poudre d'os) :
+    /// `growCrop` sur le bloc cliqué, sinon `growWaterPlant` sur la case
+    /// devant une face pleine (`isFaceSturdy`). En cas de succès :
+    /// `levelEvent 1505` (particules `HAPPY_VILLAGER` + `item.bone_meal.use`,
+    /// mis en file par le module distributeur), `shrink(1)` hors créatif
+    /// (`ServerPlayerGameMode.useItemOn` restaure `getCount()` en créatif) et
+    /// statistique `ITEM_USED` (`ItemStack.useOn` → `awardStat`).
+    fn try_use_bone_meal_on(
+        &mut self,
+        world: &mut World,
+        hit: &crate::world::raycast::RaycastResult,
+    ) -> bool {
+        let stack = self.inventory.selected_stack();
+        if stack.is_empty() || !stack.item || stack.count == 0 {
+            return false;
+        }
+        if crate::minecraft_data::item_name_by_id(stack.id as u32) != Some("bone_meal") {
+            return false;
+        }
+        // `!player.getCooldowns().isOnCooldown(item)` (aucun cooldown par
+        // défaut pour la poudre d'os, mais un `/item`/NBT pourrait en poser).
+        if self.player_health.item_cooldown(stack.id) > 0 {
+            return false;
+        }
+        let mut rng = self.rng;
+        let result = crate::world::block_entity::dispenser::bone_meal_use_on(
+            world,
+            hit.block_pos,
+            hit.face,
+            &mut rng,
+        );
+        self.rng = rng;
+        let Some(result) = result else {
+            return false;
+        };
+        if !self.game_mode.is_creative_like() {
+            self.inventory.consume_held();
+        }
+        self.award_stat_item_used(stack);
+        if let Some(mesher) = &self.mesher {
+            for key in result.dirty {
+                mesher.request_mesh(key);
+            }
+        }
+        let _ = result.effect_pos;
+        true
+    }
+
     fn try_use_fire_starter_on(
         &mut self,
         world: &mut World,
@@ -30474,4 +30528,98 @@ mod tests {
         );
     }
 
+
+    /// `BoneMealItem.useOn` côté joueur : culture (`CropBlock`) poussée,
+    /// poudre consommée hors créatif (restaurée en créatif), `levelEvent 1505`
+    /// (son `item.bone_meal.use` + particules `HAPPY_VILLAGER`) ; sans effet
+    /// valide → PASS sans consommation ; `growWaterPlant` sur une source d'eau
+    /// devant une face pleine.
+    #[test]
+    fn poudre_d_os_joueur_culture_eau_et_creatif() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        let pos = (0, 90, 0);
+        let world_arc = app.world.clone();
+        let wheat = crate::minecraft_data::id_by_name("wheat").unwrap();
+        let crop0 = crate::world::block::state_with(wheat, &[("age", "0")]).unwrap();
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.get_or_create_chunk(0, 0);
+            // Culture sur terre labourée : sans support, l'updateShape voisin la
+            // retire comme en jeu.
+            let farmland = crate::minecraft_data::id_by_name("farmland").unwrap();
+            w.set_state_world(pos.0, pos.1 - 1, pos.2, crate::world::block::default_state(farmland));
+            w.set_state_world(pos.0, pos.1, pos.2, crop0);
+        }
+        // Hors créatif : une poudre consommée, âge avancé de 2 à 5.
+        hold_clean(&mut app, "bone_meal", 2);
+        {
+            let mut w = world_arc.lock().unwrap();
+            let _ = w.take_dispenser_sounds();
+            let _ = crate::world::block_entity::dispenser::take_dispenser_particles();
+            assert!(app.try_use_bone_meal_on(&mut w, &flat_hit(pos, Face::Up)));
+            let s = w.get_state_world(pos.0, pos.1, pos.2);
+            let age: u32 = crate::world::block::property(s, "age")
+                .and_then(|v| v.parse().ok())
+                .unwrap();
+            assert!((2..=5).contains(&age), "âge {age}");
+            let sounds = w.take_dispenser_sounds();
+            assert!(
+                sounds.iter().any(|(p, n, v, pt)| *p == pos
+                    && *n == "item.bone_meal.use"
+                    && (*v - 1.0).abs() < 1e-6
+                    && (*pt - 1.0).abs() < 1e-6),
+                "son item.bone_meal.use : {sounds:?}"
+            );
+            let particles =
+                crate::world::block_entity::dispenser::take_dispenser_particles();
+            assert!(
+                particles.iter().any(|p| p.kind
+                    == crate::world::block_entity::dispenser::DispenserParticleKind::HappyVillager),
+                "particules HAPPY_VILLAGER"
+            );
+        }
+        assert_eq!(app.inventory.selected_stack().count, 1, "poudre consommée");
+
+        // Créatif : `ServerPlayerGameMode.useItemOn` restaure `getCount()`.
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        {
+            let mut w = world_arc.lock().unwrap();
+            assert!(app.try_use_bone_meal_on(&mut w, &flat_hit(pos, Face::Up)));
+        }
+        assert_eq!(
+            app.inventory.selected_stack().count,
+            1,
+            "créatif : pile restaurée"
+        );
+
+        // Bloc non bonemealable (pierre) : PASS, rien n'est consommé.
+        app.game_mode = crate::gamerules::GameMode::Survival;
+        {
+            let mut w = world_arc.lock().unwrap();
+            w.set_state_world(pos.0, pos.1, pos.2, BLOCK_STONE);
+            w.set_state_world(pos.0, pos.1 + 1, pos.2, crate::world::chunk::BLOCK_AIR);
+            assert!(!app.try_use_bone_meal_on(&mut w, &flat_hit(pos, Face::Up)));
+        }
+        assert_eq!(app.inventory.selected_stack().count, 1);
+
+        // `growWaterPlant` : clic sur un bloc plein avec de l'eau devant.
+        let water_pos = (1, 90, 0);
+        let mut hit = flat_hit(pos, Face::East);
+        hit.hit_pos = Point3::new(1.0, 90.5, 0.5);
+        {
+            let mut w = world_arc.lock().unwrap();
+            let stone = crate::world::block::default_state(BLOCK_STONE);
+            let water = crate::world::block::default_state(
+                crate::minecraft_data::id_by_name("water").unwrap(),
+            );
+            w.set_state_world(pos.0, pos.1, pos.2, stone);
+            w.set_state_world(water_pos.0, water_pos.1, water_pos.2, water);
+            w.set_state_world(water_pos.0, water_pos.1 - 1, water_pos.2, stone);
+            assert!(app.try_use_bone_meal_on(&mut w, &hit), "plante aquatique");
+        }
+        assert!(app.inventory.selected_stack().is_empty(), "poudre consommée");
+    }
 }

@@ -2782,6 +2782,55 @@ fn bonemeal_action(
     grow_water_plant(world, target, rng, dirty)
 }
 
+/// Résultat d'un `BoneMealItem.useOn` côté joueur : position de l'effet
+/// (`levelEvent 1505`) et chunks dont un état a changé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoneMealUseResult {
+    pub effect_pos: Pos,
+    pub dirty: Vec<ChunkKey>,
+}
+
+/// `BoneMealItem.useOn` (clic droit joueur sur un bloc, 1.20.1) :
+///   · `growCrop(item, level, clicked)` : succès → `levelEvent(1505, clicked, 0)`
+///     (particules `HAPPY_VILLAGER` + son `item.bone_meal.use`) ;
+///   · sinon, si `clicked` a une face pleine vers `face`
+///     (`BlockState.isFaceSturdy(level, clicked, face)`), `growWaterPlant(item,
+///     level, clicked + face, face)` : succès → `levelEvent(1505, pos1, 0)` ;
+///   · sinon `None` (`InteractionResult.PASS` : l'item n'est pas consommé).
+///
+/// La consommation de la pile (`shrink(1)` hors créatif, via `setCount`
+/// restauré en créatif) et la statistique `ITEM_USED` restent à l'appelant.
+/// Le rayon `clicked_face` du `growWaterPlant` joueur est distingué du
+/// distributeur (qui passe `null`) pour les murs de coraux (`i == 0`).
+pub fn bone_meal_use_on(
+    world: &mut World,
+    clicked: Pos,
+    face: crate::world::chunk::Face,
+    rng: &mut u32,
+) -> Option<BoneMealUseResult> {
+    let mut dirty: Vec<ChunkKey> = Vec::new();
+    let effect_pos = if grow_crop(world, clicked, rng, &mut dirty) {
+        clicked
+    } else {
+        let dir = face.normal();
+        let state = world.get_state_world(clicked.0, clicked.1, clicked.2);
+        if !bonemeal_face_sturdy(state, dir) {
+            return None;
+        }
+        let target = (clicked.0 + dir.0, clicked.1 + dir.1, clicked.2 + dir.2);
+        if grow_water_plant_face(world, target, rng, &mut dirty, Some(dir)) {
+            target
+        } else {
+            return None;
+        }
+    };
+    // `levelEvent(1505, effect_pos, 0)` : le client ajoute les particules et
+    // joue le son local (`BoneMealItem.addGrowthParticles` + `BONE_MEAL_USE`).
+    add_growth_particles(world, effect_pos, 0);
+    queue_sound(world, effect_pos, "item.bone_meal.use", 1.0, 1.0);
+    Some(BoneMealUseResult { effect_pos, dirty })
+}
+
 /// `BoneMealItem.growCrop` : si le bloc cible est un `BonemealableBlock`
 /// valide, tire `isBonemealSuccess` puis appelle `performBonemeal` ; renvoie
 /// `true` (l'item est consommé par l'appelant) même si `isBonemealSuccess` est
@@ -4439,6 +4488,18 @@ fn grow_water_plant(
     rng: &mut u32,
     dirty: &mut Vec<ChunkKey>,
 ) -> bool {
+    grow_water_plant_face(world, target, rng, dirty, None)
+}
+
+/// Variante de [`grow_water_plant`] avec la face cliquée du joueur
+/// (`BoneMealItem.growWaterPlant(..., direction)` ; `None` pour le distributeur).
+fn grow_water_plant_face(
+    world: &mut World,
+    target: Pos,
+    rng: &mut u32,
+    dirty: &mut Vec<ChunkKey>,
+    clicked_face: Option<(i32, i32, i32)>,
+) -> bool {
     let state = world.get_state_world(target.0, target.1, target.2);
     if !is_water_block(state) || crate::world::fluid::state_amount(state) != 8 {
         return false;
@@ -4465,13 +4526,34 @@ fn grow_water_plant(
             continue;
         }
         let mut placed_state = seagrass_state;
-        if biome_produces_corals_from_bonemeal(world, blockpos)
-            && rand_int(rng, 4) == 0
-        {
-            let candidates = underwater_bonemeals_states();
-            if !candidates.is_empty() {
-                let pick = candidates[rand_int(rng, candidates.len() as u32) as usize];
-                placed_state = default_state(pick);
+        if biome_produces_corals_from_bonemeal(world, blockpos) {
+            let wall_dir = clicked_face
+                .filter(|&(fx, _, fz)| fx != 0 || fz != 0);
+            if i == 0 && wall_dir.is_some() {
+                // `i == 0 && face.getAxis().isHorizontal()` : un mur de corail
+                // orienté vers la face cliquée (`#minecraft:wall_corals`).
+                let wall_corals = crate::world::gen::tags::tag_blocks("minecraft:wall_corals");
+                if !wall_corals.is_empty() {
+                    let pick =
+                        wall_corals[rand_int(rng, wall_corals.len() as u32) as usize];
+                    let facing = match wall_dir.unwrap() {
+                        (0, _, -1) => "north",
+                        (0, _, 1) => "south",
+                        (-1, _, 0) => "west",
+                        _ => "east",
+                    };
+                    placed_state = crate::world::block::state_with_over(
+                        default_state(pick),
+                        &[("facing", facing)],
+                    )
+                    .unwrap_or_else(|| default_state(pick));
+                }
+            } else if rand_int(rng, 4) == 0 {
+                let candidates = underwater_bonemeals_states();
+                if !candidates.is_empty() {
+                    let pick = candidates[rand_int(rng, candidates.len() as u32) as usize];
+                    placed_state = default_state(pick);
+                }
             }
         }
         let placed_block = block_of_state(placed_state);

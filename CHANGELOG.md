@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Poudre d'os : usage par le joueur et effets différés des distributeurs
+- **`BoneMealItem.useOn` côté joueur** (`world/block_entity/dispenser.rs`,
+  `app/gameplay.rs`) : clic droit avec de la poudre d'os → `growCrop` sur le
+  bloc cliqué, sinon `growWaterPlant` sur la case devant une face pleine
+  (`isFaceSturdy`). Succès → `levelEvent 1505` (particules `HAPPY_VILLAGER` +
+  son `item.bone_meal.use` à `(volume 1, pitch 1)`), `shrink(1)` hors créatif
+  (pile restaurée en créatif comme `ServerPlayerGameMode.useItemOn`),
+  statistique `ITEM_USED` et re-maillage des chunks modifiés ; échec → PASS
+  sans consommation. Les murs de coraux du joueur reçoivent la face cliquée
+  (`growWaterPlant(..., direction)` : `i == 0` + face horizontale), le
+  distributeur garde `direction = null`.
+- **Effets différés du distributeur câblés** (`app/frame.rs`) :
+  `take_dispenser_particles()` (`HAPPY_VILLAGER` → `HappyVillager`,
+  `LARGE_SMOKE` → `LargeSmoke`) et `take_dispenser_level_events()` :
+  `levelEvent 2000` (10 `SMOKE` selon la formule `LevelRenderer`, orientation
+  de la face) et `levelEvent 2001` (particules de destruction teintées du
+  biome + son de casse `SoundType` via `play_block`). Ces files n'étaient
+  jusqu'ici jamais drainées par la frame.
+- **Tests** : `poudre_d_os_joueur_culture_eau_et_creatif` (culture poussée,
+  consommation/restauration créatif, particules/son, PASS sur pierre,
+  `growWaterPlant`), suites `dispenser_bone_meal*` (7 verts) et
+  `buisson_a_baies_et_lianes_lumineuses`, `cargo check`.
+
 ### Projectiles et rendu : particules `SPIT`/`END_ROD`/`EXPLOSION`/`CRIT`/`BUBBLE`
 - **Nouveaux types** (`render/particles.rs`) : `ParticleKind::Spit`
   (`SpitParticle` = `ExplodeParticle` gravité 0,5, `friction 0,9`, durée

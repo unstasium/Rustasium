@@ -1546,6 +1546,13 @@ impl App {
                     dispenser_mob_equip = world.take_dispenser_mob_equip();
                     dispenser_mobs = world.take_dispenser_mobs();
                     dispenser_egg_mobs = world.take_dispenser_spawn_eggs();
+                    // Effets différés du module distributeur : particules
+                    // (`HAPPY_VILLAGER`/`LARGE_SMOKE`) et `levelEvent`
+                    // 2000/2001 (animation de fumée, casse de bloc).
+                    let dispenser_particles =
+                        crate::world::block_entity::dispenser::take_dispenser_particles();
+                    let dispenser_level_events =
+                        crate::world::block_entity::dispenser::take_dispenser_level_events();
                     // Capteurs sculk : clics (`block.sculk_sensor.clicking[_stop]`)
                     // et particules `vibration` (trajet vers le capteur).
                     let sculk_clicks = world.take_sculk_clicks();
@@ -1581,6 +1588,92 @@ impl App {
                                 cgmath::Vector3::new(p.pos[0], p.pos[1], p.pos[2]),
                                 cgmath::Vector3::new(0.0, 0.0, 0.0),
                             );
+                        }
+                        // Particules différées des distributeurs
+                        // (`DispenserParticle` : poudre d'os, eau au Nether).
+                        for p in dispenser_particles {
+                            let kind = match p.kind {
+                                crate::world::block_entity::dispenser::DispenserParticleKind::HappyVillager => {
+                                    crate::render::particles::ParticleKind::HappyVillager
+                                }
+                                crate::world::block_entity::dispenser::DispenserParticleKind::LargeSmoke => {
+                                    crate::render::particles::ParticleKind::LargeSmoke
+                                }
+                            };
+                            renderer.particles_mut().spawn_with_velocity(
+                                kind,
+                                cgmath::Vector3::new(p.position[0], p.position[1], p.position[2]),
+                                cgmath::Vector3::new(p.velocity[0], p.velocity[1], p.velocity[2]),
+                            );
+                        }
+                        // `LevelRenderer.levelEvent` 2000 (`DispenserAnimation`)
+                        // et 2001 (`BlockBreak`) : fumée du distributeur (10
+                        // `SMOKE`) et particules de destruction du bloc.
+                        for ev in &dispenser_level_events {
+                            match ev {
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::DispenserAnimation {
+                                    pos,
+                                    facing,
+                                } => {
+                                    let (j, i1, k1) = facing.offset();
+                                    let (j, i1, k1) = (j as f64, i1 as f64, k1 as f64);
+                                    let d10 = pos.0 as f64 + j * 0.6 + 0.5;
+                                    let d14 = pos.1 as f64 + i1 * 0.6 + 0.5;
+                                    let d20 = pos.2 as f64 + k1 * 0.6 + 0.5;
+                                    let mut vrng = ((pos.0 as u32)
+                                        .wrapping_mul(73_856_093)
+                                        ^ (pos.1 as u32).wrapping_mul(19_349_663)
+                                        ^ (pos.2 as u32).wrapping_mul(83_492_791)
+                                        ^ 0x9E37_79B9)
+                                        | 1;
+                                    let mut next_gaussian = |rng: &mut u32| {
+                                        let u1 = (crate::entity::rand01(rng) as f64).max(1e-7);
+                                        let u2 = crate::entity::rand01(rng) as f64;
+                                        (-2.0 * u1.ln()).sqrt()
+                                            * (std::f64::consts::TAU * u2).cos()
+                                    };
+                                    for _ in 0..10 {
+                                        let d28 = crate::entity::rand01(&mut vrng) as f64 * 0.2 + 0.01;
+                                        let d2 = d10
+                                            + j * 0.01
+                                            + (crate::entity::rand01(&mut vrng) as f64 - 0.5) * k1 * 0.5;
+                                        let d3 = d14
+                                            + i1 * 0.01
+                                            + (crate::entity::rand01(&mut vrng) as f64 - 0.5) * i1 * 0.5;
+                                        let d32 = d20
+                                            + k1 * 0.01
+                                            + (crate::entity::rand01(&mut vrng) as f64 - 0.5) * j * 0.5;
+                                        let d4 = j * d28 + next_gaussian(&mut vrng) * 0.01;
+                                        let d5 = i1 * d28 + next_gaussian(&mut vrng) * 0.01;
+                                        let d6 = k1 * d28 + next_gaussian(&mut vrng) * 0.01;
+                                        renderer.particles_mut().spawn_with_velocity(
+                                            crate::render::particles::ParticleKind::Smoke,
+                                            cgmath::Vector3::new(d2 as f32, d3 as f32, d32 as f32),
+                                            cgmath::Vector3::new(d4 as f32, d5 as f32, d6 as f32),
+                                        );
+                                    }
+                                }
+                                crate::world::block_entity::dispenser::DispenserLevelEvent::BlockBreak {
+                                    pos,
+                                    state,
+                                } => {
+                                    let block = crate::world::block::block_of_state(*state);
+                                    if crate::minecraft_data::block_name(block) != "air" {
+                                        let tint = super::gameplay::block_break_tint(
+                                            &world, block, pos.0, pos.2,
+                                        );
+                                        renderer.particles_mut().spawn_block_break_tinted(
+                                            block,
+                                            cgmath::Vector3::new(
+                                                pos.0 as f32 + 0.5,
+                                                pos.1 as f32 + 0.5,
+                                                pos.2 as f32 + 0.5,
+                                            ),
+                                            tint,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     // `SculkShriekerBlockEntity.tryRespond` →
@@ -1725,6 +1818,28 @@ impl App {
                                 volume,
                                 pitch,
                             );
+                        }
+                        // `levelEvent` 2001 : son de casse du `SoundType`
+                        // (`playLocalSound(..., (volume + 1) / 2, pitch * 0.8)`).
+                        for ev in &dispenser_level_events {
+                            if let crate::world::block_entity::dispenser::DispenserLevelEvent::BlockBreak {
+                                pos,
+                                state,
+                            } = ev
+                            {
+                                let block = crate::world::block::block_of_state(*state);
+                                if crate::minecraft_data::block_name(block) != "air" {
+                                    a.play_block(
+                                        block,
+                                        crate::audio::BlockAction::Break,
+                                        [
+                                            pos.0 as f32 + 0.5,
+                                            pos.1 as f32 + 0.5,
+                                            pos.2 as f32 + 0.5,
+                                        ],
+                                    );
+                                }
+                            }
                         }
                     }
                     // Blocs détruits par un fluide (`WaterFluid.beforeDestroyingBlock`)
