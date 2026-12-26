@@ -15,12 +15,13 @@
 //   monde change (`World::edit_revision_value`, en plus du déplacement de 2
 //   blocs) : une édition sous la pluie déplace la colonne à la frame suivante ;
 // - l'éclairage (`LevelRenderer.getLightColor`) est échantillonné par colonne
-//   dans le `World` à `l2 = max(sol, camY)` (voir [`weather_light`]) puis **cuit
-//   dans la couleur du sommet** : le pass météo ne dispose pas de la texture
-//   `LightTexture` (pas de binding), donc l'heure/gamma de la lightmap ne sont
-//   pas rejoués — l'échelle est celle du jour (`getBrightness`), rafraîchie à
-//   chaque reconstruction. La neige utilise la formule Vanilla
-//   `(niveau·3 + 240)/4`, qui éclaircit les ombres (`0.75·niveau + 3.75`) ;
+//   dans le `World` à `l2 = max(sol, camY)` et porté par le sommet : la couleur
+//   est `(1, 1, 1, alpha)` et la lumière packée `[block, sky]` est échantillonnée
+//   dans la `LightTexture` 16×16 (`@group(1)` du shader, comme les entités et
+//   les particules), donc heure, météo, gamma et vision nocturne s'appliquent.
+//   La neige utilise la formule Vanilla `(niveau·16·3 + 240)/4`, soit
+//   `0.75·niveau + 3.75` en niveaux de lightmap, qui éclaircit les ombres ;
+//   [`weather_light`] reste le modèle monochrome CPU équivalent (tests/docs) ;
 // - la géométrie n'est reconstruite que quand la caméra a bougé de 2 blocs
 //   (le défilement des UV reste animé par l'uniform) : les appels de biome
 //   (multi-noise) sont ainsi amortis et mis en cache par colonne ;
@@ -364,7 +365,9 @@ impl Gaussian {
 /// Sommet d'une colonne de pluie/neige : position monde, `uv.x` = bord (0/1),
 /// `uv.y` = hash de défilement, `uv_v` = base de texture de la colonne
 /// (`j2`/`k2` Vanilla selon le sommet), `extra` = aléas par colonne,
-/// `color` = alpha.
+/// `color` = `(1, 1, 1, alpha)` (Vanilla `PARTICLE`), `light` =
+/// `[block_light, sky_light]` 0..15 (niveaux bruts en pluie, `(3·n+240)/4` en
+/// neige) pour la `LightTexture`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct WeatherVertex {
@@ -373,6 +376,7 @@ pub struct WeatherVertex {
     pub uv_v: f32,
     pub extra: [f32; 4],
     pub color: [f32; 4],
+    pub light: [f32; 2],
 }
 
 impl WeatherVertex {
@@ -405,6 +409,11 @@ impl WeatherVertex {
                     offset: 40,
                     shader_location: 4,
                     format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 56,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x2,
                 },
             ],
         }
@@ -559,11 +568,19 @@ pub fn build_columns_with_light(
             let alpha = alpha.clamp(0.0, 1.0);
             let hash = column_hash(x, z) as f32;
             // `getLightColor(level, pos.set(x, l2, z))` avec
-            // `l2 = max(sol, floor(camY))` ; la lumière est appliquée à la
-            // couleur (le pass météo n'a pas de binding LightTexture).
+            // `l2 = max(sol, floor(camY))`, puis `.color(1, 1, 1, alpha)` et
+            // `.uv2(light)` (échantillonnage de la LightTexture par le shader).
             let light_y = ground.map_or(cam_y, |g| g.max(cam_y));
-            let light = weather_light(light_at(x, light_y, z), precip == Precipitation::Snow);
-            let color = [light, light, light, alpha];
+            let packed = light_at(x, light_y, z);
+            let mut block = (packed & 15) as f32;
+            let mut sky = (packed >> 4) as f32;
+            if precip == Precipitation::Snow {
+                // `(niveau·3 + 240)/4` : `niveau·16` → niveaux de lightmap.
+                block = block * 0.75 + 3.75;
+                sky = sky * 0.75 + 3.75;
+            }
+            let color = [1.0, 1.0, 1.0, alpha];
+            let light = [block, sky];
 
             // Quad Vanilla : (x0,y1,z0), (x1,y1,z1), (x1,y0,z1), (x0,y0,z0).
             // Les deux sommets du haut portent `j2·0.25` (bas) et ceux du bas
@@ -592,6 +609,7 @@ pub fn build_columns_with_light(
                     uv_v,
                     extra,
                     color,
+                    light,
                 });
             }
             indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -985,6 +1003,7 @@ impl WeatherRenderer {
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         assets_root: &std::path::Path,
+        lightmap_layout: &wgpu::BindGroupLayout,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Weather Shader"),
@@ -1099,7 +1118,8 @@ impl WeatherRenderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Weather Pipeline Layout"),
-            bind_group_layouts: &[&bind_group_layout],
+            // Groupe 0 : texture pluie/neige + uniforms ; groupe 1 : lightmap.
+            bind_group_layouts: &[&bind_group_layout, lightmap_layout],
             push_constant_ranges: &[],
         });
 
@@ -1731,8 +1751,8 @@ mod tests {
         assert!((weather_light(pack_light(15, 0), true) - 1.0).abs() < 1e-6);
     }
 
-    /// La lumière échantillonnée par colonne est cuite dans la couleur RGB :
-    /// une colonne sans lumière est noire, une colonne au soleil est blanche.
+    /// La lumière est portée par le sommet (`light = [block, sky]` pour la
+    /// `LightTexture`) et la couleur reste `(1, 1, 1, alpha)` comme Vanilla.
     #[test]
     fn lumiere_appliquee_aux_colonnes() {
         let camera = [0.5, 70.0, 0.5];
@@ -1744,7 +1764,8 @@ mod tests {
             &mut |_, _| Some(64),
             &mut |_, _, _| 0, // sky 0, block 0
         );
-        assert!(sombres.iter().all(|v| v.color[0] == 0.0));
+        assert!(sombres.iter().all(|v| v.light == [0.0, 0.0]));
+        assert!(sombres.iter().all(|v| v.color[..3] == [1.0, 1.0, 1.0]));
         let (clair, _, _, _) = build_columns_with_light(
             camera,
             1.0,
@@ -1753,7 +1774,19 @@ mod tests {
             &mut |_, _| Some(64),
             &mut |_, _, _| pack_light(15, 0),
         );
-        assert!(clair.iter().all(|v| (v.color[0] - 1.0).abs() < 1e-6));
+        // pack_light(ciel, bloc) → light = [bloc, ciel] = [0, 15].
+        assert!(clair.iter().all(|v| v.light == [0.0, 15.0]));
+        // Neige : `0.75·niveau + 3.75` sur chaque canal.
+        let (neige, _, _, _) = build_columns_with_light(
+            camera,
+            1.0,
+            RAIN_RADIUS,
+            &mut |_, _| Precipitation::Snow,
+            &mut |_, _| Some(64),
+            &mut |_, _, _| pack_light(0, 0),
+        );
+        assert!(neige.iter().all(|v| v.light == [3.75, 3.75]));
+        assert!(neige.iter().all(|v| v.color[..3] == [1.0, 1.0, 1.0]));
         // La lumière est lue à `l2 = max(sol, camY)` = 70, pas au sol 64.
         let mut lu_y = None;
         let _ = build_columns_with_light(

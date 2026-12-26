@@ -966,7 +966,13 @@ impl Renderer {
         // `Renderer` (aucun câblage dans `src/app/**`).
         let sky = sky::SkyRenderer::new(&device, &queue, config.format, assets_root);
         let clouds = clouds::CloudRenderer::new(&device, &queue, config.format, assets_root);
-        let weather = weather::WeatherRenderer::new(&device, &queue, config.format, assets_root);
+        let weather = weather::WeatherRenderer::new(
+            &device,
+            &queue,
+            config.format,
+            assets_root,
+            &lightmap_bind_group_layout,
+        );
         let world_border =
             world_border::WorldBorderRenderer::new(&device, &queue, config.format, assets_root);
         let debug_lines = debug::DebugLineRenderer::new(&device, config.format);

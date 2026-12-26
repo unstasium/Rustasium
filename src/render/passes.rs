@@ -1586,6 +1586,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
+            render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
             self.weather.draw(&mut render_pass);
         }
 

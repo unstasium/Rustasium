@@ -10,10 +10,10 @@
 // Neige : `v += -((ticks & 511) + partial)/512 + r2 + t·0.001·g2`,
 //         `u += r1 + t·0.01·g1` (deux `nextDouble`/`nextGaussian` par colonne).
 //
-// La couleur du sommet porte l'alpha **et** l'éclairage `getLightColor` cuit
-// côté CPU (`weather_light` : ciel + blocklight, formule neige `(n·3+240)/4`).
-// Le pass météo n'a pas de binding `LightTexture` : ce facteur remplace
-// l'échantillonnage de la lightmap Vanilla.
+// La couleur du sommet porte `(1, 1, 1, alpha)` et `light` porte
+// `[block_light, sky_light]` (niveaux bruts en pluie, formule neige
+// `(n·3+240)/4`), échantillonnés dans la `LightTexture` 16×16 (`@group(1)`),
+// comme le shader monde, les entités et les particules.
 
 struct WeatherUniforms {
     mvp: mat4x4<f32>,
@@ -28,6 +28,9 @@ struct WeatherUniforms {
 @group(0) @binding(0) var weather_texture: texture_2d<f32>;
 @group(0) @binding(1) var weather_sampler: sampler;
 @group(0) @binding(2) var<uniform> u: WeatherUniforms;
+// Lightmap 16×16 (`LightTexture` 1.20.1) : x = block_light, y = sky_light.
+@group(1) @binding(0) var lightmap_tex: texture_2d<f32>;
+@group(1) @binding(1) var lightmap_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -35,6 +38,7 @@ struct VertexInput {
     @location(2) uv_v: f32,
     @location(3) extra: vec4<f32>,
     @location(4) color: vec4<f32>,
+    @location(5) light: vec2<f32>,
 }
 
 struct VertexOutput {
@@ -42,6 +46,7 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) world_pos: vec3<f32>,
+    @location(3) light: vec2<f32>,
 }
 
 const RAIN: u32 = 0u;
@@ -71,13 +76,19 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     out.uv = vec2<f32>(model.uv.x + u_off, model.uv_v + v_off);
     out.color = model.color;
     out.world_pos = model.position;
+    out.light = model.light;
     return out;
 }
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let tex = textureSample(weather_texture, weather_sampler, input.uv);
-    let color = tex * input.color;
+    let light = textureSample(
+        lightmap_tex,
+        lightmap_sampler,
+        vec2<f32>((input.light.x + 0.5) / 16.0, (input.light.y + 0.5) / 16.0),
+    ).rgb;
+    let color = tex * input.color * vec4<f32>(light, 1.0);
     // Brouillard linéaire du terrain (identique aux chunks).
     let dist = distance(input.world_pos, u.camera_pos.xyz);
     let span = max(u.fog_end - u.fog_start, 1e-3);

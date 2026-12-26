@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Rendu : pluie/neige éclairées par la `LightTexture` (météo fidèle jour/nuit/gamma)
+- **Vertices météo** (`render/weather.rs`) : `WeatherVertex` porte désormais
+  `color = (1, 1, 1, alpha)` et un attribut `light = [block, sky]` (niveaux
+  0..15 bruts en pluie, `0.75·niveau + 3.75` en neige selon
+  `(niveau·3 + 240)/4` de `LevelRenderer.renderSnowAndRain`), au lieu de cuire
+  la luminance dans la couleur RGB. La lumière reste échantillonnée à
+  `l2 = max(sol, camY)` dans le `World`.
+- **Pipeline GPU** (`render/weather.rs`, `render/weather.wgsl`, `render/mod.rs`,
+  `render/passes.rs`) : le layout météo reçoit la lightmap en `@group(1)` et le
+  pass lie `lightmap.bind_group` ; le fragment échantillonne la `LightTexture`
+  16×16 au centre des texels, ce qui applique heure, météo, gamma, vision
+  nocturne et `darkenWorldAmount` à la pluie et à la neige.
+- **Écarts documentés** : `weather_light` reste le modèle monochrome CPU
+  équivalent (tests/docs) ; l'échantillonnage se fait au centre de texel sans
+  interpolation matérielle du nibble (comme les particules).
+- **Tests** : `lumiere_appliquee_aux_colonnes` vérifie `light`/`color` (pluie
+  sombre/clair, formule neige) ; 18 tests `render::weather` et validation WGSL
+  verts.
+
 ### Rendu : éclairage des particules par la `LightTexture` (getLightColor Vanilla)
 - **Lumière par particule** (`render/particles.rs`) : port de `Particle.getLightColor`
   et de ses surcharges 1.20.1 — lumière du bloc échantillonnée via
