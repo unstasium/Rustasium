@@ -311,6 +311,9 @@ use projectile::Projectile;
 /// `Mob.createMobAttributes` `FOLLOW_RANGE` 16 (Mob.java:1072) ; les mobs qui
 /// l'écrasent passent par `ai::follow_range` (enderman 64, zombie 35…).
 pub const MELEE_FOLLOW_RANGE: f32 = 16.0;
+/// `Mob.finalizeSpawn` (Mob.java:1032-1036) : probabilité `nextFloat() < 0.05F`
+/// qu'un mob apparu soit gaucher (`LeftHanded` dans le NBT).
+pub const LEFT_HANDED_SPAWN_CHANCE: f32 = 0.05;
 /// Distance par défaut du `LookAtPlayerGoal` (blocs) — 8.0 Vanilla ; les
 /// portées par mob passent par `ai::look_at_player_range` (vache 6, renard 24…).
 pub const LOOK_AT_PLAYER_RANGE: f32 = 8.0;
@@ -7240,6 +7243,11 @@ impl Mob {
         };
         mob.ai.target_rng = seed.wrapping_mul(0x9E37_79B9).max(1);
         mob.apply_spawn_equipment(rng);
+        // `Mob.finalizeSpawn` (Mob.java:1032-1036) : `nextFloat() < 0.05F` →
+        // `setLeftHanded(true)`. Tiré après les équipements historiques du
+        // moteur pour ne pas modifier les séquences RNG existantes ; le NBT
+        // importé (`LeftHanded`) écrase ensuite cette valeur, comme `load`.
+        mob.left_handed = rand01(rng) < LEFT_HANDED_SPAWN_CHANCE;
         mob
     }
 
@@ -28796,6 +28804,35 @@ mod tests {
         assert_eq!(gauche.equipment.off_hand.item_id, item.id);
     }
 
+    /// `Mob.finalizeSpawn` (Mob.java:1032-1036) : 5 % des mobs apparus sont
+    /// gauchers, et `render_visuals().animation.main_arm_right` suit
+    /// `left_handed`.
+    #[test]
+    fn finalize_spawn_tire_5_pourcent_de_gauchers() {
+        let mut rng = 0x51ED_2A17u32;
+        let n = 4000usize;
+        let mut gauchers = 0usize;
+        let mut gauche_vu = false;
+        let mut droit_vu = false;
+        for _ in 0..n {
+            let mob = Mob::new(MobKind::Zombie, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+            if mob.left_handed {
+                gauchers += 1;
+                gauche_vu = true;
+                assert!(!mob.render_visuals().animation.main_arm_right);
+            } else {
+                droit_vu = true;
+                assert!(mob.render_visuals().animation.main_arm_right);
+            }
+        }
+        assert!(gauche_vu && droit_vu);
+        let ratio = gauchers as f64 / n as f64;
+        assert!(
+            (0.03..=0.07).contains(&ratio),
+            "ratio de gauchers {ratio} hors de [3 %, 7 %] (attendu ~5 %)"
+        );
+    }
+
     /// Visuels étendus : un mob fraîchement créé retourne exactement
     /// `EntityVisualData::default()` (donc l'ancienne géométrie) ; un
     /// villageois expose profession/niveau sans inventer d'équipement.
@@ -28863,8 +28900,10 @@ mod tests {
         let a = enderman.render_visuals().animation;
         assert!(a.carrying && a.creepy);
 
-        // Drowned : trident en main + cible → ThrowSpear.
+        // Drowned : trident en main + cible → ThrowSpear sur le bras principal
+        // (droit ici : le tirage `finalizeSpawn` de gaucher est fixé à faux).
         let mut drowned = spawn(MobKind::Drowned);
+        drowned.left_handed = false;
         drowned.equipment.main_hand.stack = item("trident");
         drowned.ai.target = Some(EntityId::PLAYER);
         let a = drowned.render_visuals().animation;

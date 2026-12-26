@@ -1,6 +1,31 @@
 ## [Unreleased]
 
 
+### Entités : tirage gaucher 5 % de `Mob.finalizeSpawn` (`LeftHanded`)
+- **Création** (`entity/mob.rs`) : `LEFT_HANDED_SPAWN_CHANCE = 0.05` et tirage
+  `rand01(rng) < 0.05` dans `Mob::with_age` (après les tirages d'équipement
+  existants pour ne pas décaler les séquences RNG historiques ; le NBT importé
+  `LeftHanded` écrase ensuite la valeur, comme `Mob.readAdditionalSaveData`).
+  Le rendu suit déjà `Mob::left_handed` (`main_arm_right`, piles tenues
+  échangées).
+- **Structures** (`app/mobs.rs`) : `finalize_structure_mob` rejoue aussi le
+  tirage gaucher de `Mob.finalizeSpawn` quand `finalize_spawn` est vrai
+  (`MobSpawnType.STRUCTURE`). Écart documenté restant : le bonus permanent de
+  `FOLLOW_RANGE` (`triangle(0, 0.11485)`, `MULTIPLY_BASE`) n'est pas modélisé.
+- **Docs** (`render/entity/animation.rs`) : l'écart « `main_arm_right` reste
+  vrai (NBT `LeftHanded` non modélisé) » est retiré.
+- **Tests** : `finalize_spawn_tire_5_pourcent_de_gauchers` (4000 zombies,
+  ratio ~5 % dans [3 %, 7 %], `main_arm_right` cohérent) ; adaptations des
+  tests sensibles à la séquence RNG : `render_visuals_cable_les_etats_animation`
+  (bras principal du noyé fixé droit pour vérifier `ThrowSpear`),
+  `heritage_lama_force_et_stockage` (borne 1..=5 conforme au bonus 3 % déjà
+  documenté), `play_tag_poursuite_fuite_et_repli` (`behavior_rng` forcé sur le
+  tirage `Stroll` du repli RunOne). Suites `entity::mob::tests` (220 verts),
+  `world::java_entity::tests` (53), `entity::spawn::tests` (18),
+  `structures_finalize_spawn_variantes_et_capture_entites` et suite complète
+  moteur : **4719 passés, 0 échec, 24 ignorés**.
+
+
 ### Tortue : particules `levelEvent(2001)` de ponte (`Turtle.aiStep`)
 - **Particules de casse** (`entity/mob.rs`) : `turtle_ai_step_particles` porte
   le bloc de `Turtle.aiStep` (l. 272-279) appelé en fin de tick (après le but

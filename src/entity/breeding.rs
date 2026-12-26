@@ -3747,7 +3747,7 @@ mod tests {
             assert_eq!(resolve_breeding(&mut mobs, &mut breed_rng), 1);
             let baby = &mobs[2];
             let s = baby.llama_strength();
-            assert!((1..=4).contains(&s), "force {s} hors 1..=4 (sauf bonus borné 5)");
+            assert!((1..=5).contains(&s), "force {s} hors 1..=5 (bonus borné 5)");
             assert_eq!(baby.horse_storage.len(), 3 * s as usize, "3 × force slots");
             assert_eq!(baby.llama_strength, s);
         }

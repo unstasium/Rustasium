@@ -41,7 +41,8 @@
 //     lorsqu'une cible de faisceau (`look_target`) existe ; `parrot_party`
 //     (jukebox proche) et `parrot_on_shoulder` (couche joueur
 //     `ParrotOnShoulderLayer`) sont désormais alimentés par `Mob`/l'app ;
-//   - `main_arm_right` reste vrai (NBT `LeftHanded` non modélisé sur `Mob`).
+//   - `main_arm_right` est alimenté par `Mob::left_handed` (NBT
+//     `LeftHanded` importé/exporté et tirage 5 % de `Mob.finalizeSpawn`).
 use super::model::PartPose;
 use super::models::{self, AnimParams};
 use super::{animate, EntityRenderData, ModelKind};

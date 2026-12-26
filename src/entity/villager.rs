@@ -10482,6 +10482,10 @@ mod tests {
             state.game_time = 100;
             state.target = None;
             state.move_goal = VillagerMoveGoal::None;
+            // Tirage pondéré du repli RunOne : 3 actions (`Stroll` 1,
+            // `DoNothing` 2) → forcer le tirage 0 (`Stroll` → `Random`), sans
+            // dépendre de la séquence RNG de `spawn_villager`.
+            state.behavior_rng = seed_for_roll(3, 0);
         }
         let mut mobs = vec![solo];
         villager_social_tick(&mut mobs, &world, &mut rng);

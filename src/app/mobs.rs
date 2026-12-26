@@ -106,11 +106,14 @@ use crate::world::vehicle::{
 ///   · `Sheep.finalizeSpawn` : `getRandomSheepColor` ;
 ///   · `Cat.finalizeSpawn` : robe aléatoire (`DEFAULT_SPAWNS`, 10 robes) ;
 ///   · `Villager.finalizeSpawn` : `assignProfessionWhenSpawned = true` (géré
-///     dans `spawn_pending_structure_entities`).
+///     dans `spawn_pending_structure_entities`) ;
+///   · `Mob.finalizeSpawn` : `leftHanded` 5 % (`LEFT_HANDED_SPAWN_CHANCE`).
 ///
-/// Écarts documentés : `Mob.finalizeSpawn` (`leftHanded` 5 %) n'est pas
-/// modélisé par `Mob` ; `Cat` ignore `CATS_SPAWN_AS_BLACK` (hutte de sorcière)
-/// et `FULL_MOON_SPAWNS` (`all_black` absent de `CatVariant`) ; `Llama`/
+/// Écarts documentés : le bonus permanent de `FOLLOW_RANGE`
+/// (`AttributeModifier("Random spawn bonus", triangle(0, 0.11485),
+/// MULTIPLY_BASE)`, Mob.java:1031) n'est pas modélisé par les attributs de
+/// mob ; `Cat` ignore `CATS_SPAWN_AS_BLACK` (hutte de sorcière) et
+/// `FULL_MOON_SPAWNS` (`all_black` absent de `CatVariant`) ; `Llama`/
 /// `AbstractHorse.randomizeAttributes` (attributs déjà tirés par `Mob::new`)
 /// et les tirages d'équipement des monstres ne sont pas rejoués.
 fn finalize_structure_mob(raw: &Tag, mob: &mut Mob, rng: &mut u32) {
@@ -151,6 +154,9 @@ fn finalize_structure_mob(raw: &Tag, mob: &mut Mob, rng: &mut u32) {
         }
         _ => {}
     }
+    // `Mob.finalizeSpawn` (Mob.java:1032-1036) : tirage 5 % gaucher.
+    mob.left_handed =
+        crate::entity::rand01(rng) < crate::entity::mob::LEFT_HANDED_SPAWN_CHANCE;
 }
 
 impl App {
