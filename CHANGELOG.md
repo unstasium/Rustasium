@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur : index des chunks à portail/passerelle de l'End (rendu sans scan verrouillé)
+- **Index maintenu** (`world/world.rs`) : `World::portal_chunks` recense les
+  chunks dont la palette contient un `end_portal` ou `end_gateway`, mis à jour
+  à l'insertion des chunks (génération, chargement Java, asynchrone,
+  dimensions custom), au déchargement, et sur les éditions de ces blocs dans
+  `set_state_world_no_update` (vérification exacte des voxels pour retirer la
+  clé quand le dernier portail/passerelle disparaît, la palette pouvant
+  retenir un état inutilisé).
+- **Rendu** (`app/frame.rs`) : `build_end_portal_render_data` ne verrouille
+  plus tous les chunks chargés à chaque frame (2 extractions de palette par
+  chunk) mais seule la liste triée de `portal_chunks`.
+- **Mesure reproductible** (`bench_end_portal_render_data`, ignoré) : sur
+  3 025 chunks sans portail, ancien balayage ≈ 0,042 ms/frame (verrous de
+  tous les chunks) contre ≈ 0,000 ms avec l'index.
+- **Tests** : `rendu_des_portails_end_utilise_l_index_des_chunks` (pose/retrait
+  de portail et de passerelle, portails multiples dans un même chunk, données
+  de rendu émises pour les seuls chunks concernés).
+
 ### Gameplay : œufs de tortue écrasés par les mobs et frai détruit par les blocs tombants
 - **Œufs de tortue (`TurtleEggBlock.stepOn`/`fallOn`)** (`entity/mob.rs`,
   `entity/registry.rs`, `app/mobs.rs`) : `Mob::move_and_collide` émet vers

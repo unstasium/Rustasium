@@ -303,6 +303,12 @@ pub struct EggSpawn {
 
 pub struct World {
     pub chunks: ChunkMap,
+    /// Index des chunks dont la palette contient un bloc `end_portal` ou
+    /// `end_gateway` (`app::frame::build_end_portal_render_data` évite de
+    /// verrouiller et scanner tous les chunks à chaque frame). Maintenu à
+    /// l'insertion/déchargement des chunks et sur les éditions de ces blocs
+    /// (cf. [`World::note_chunk_portals`]).
+    pub portal_chunks: HashSet<ChunkKey>,
     pub meshes: HashMap<ChunkKey, Arc<Mutex<Option<GreedyMesh>>>>,
     /// Dimension du monde (P7) : pilote les paramètres de génération
     /// (`noise_settings`), le stockage (`saves::dimension_path`) et les effets
@@ -760,6 +766,27 @@ pub struct World {
     village_chunks_scanned: HashSet<ChunkKey>,
 }
 
+/// Vrai si le chunk contient encore un `end_portal` ou `end_gateway` réel.
+/// `Chunk::contains_block` teste la palette (qui peut retenir un état
+/// inutilisé après édition) : pré-filtre O(palette), puis parcours exact des
+/// voxels seulement pour les rares chunks qui en contiennent dans la palette.
+fn chunk_has_end_portal_exact(
+    chunk: &crate::world::chunk::Chunk,
+    portal: u16,
+    gateway: u16,
+) -> bool {
+    if !chunk.contains_block(portal) && !chunk.contains_block(gateway) {
+        return false;
+    }
+    let found = std::sync::atomic::AtomicBool::new(false);
+    chunk.for_each_block(|_, _, _, block| {
+        if block == portal || block == gateway {
+            found.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    found.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl World {
     pub fn new() -> Self {
         Self::with_seed(42)
@@ -802,6 +829,7 @@ impl World {
             custom_dimension: false,
             java_world: None,
             chunks: ChunkMap::default(),
+            portal_chunks: HashSet::new(),
             meshes: HashMap::new(),
             mesh_revisions: HashMap::new(),
             section_meshes: HashMap::new(),
@@ -1208,6 +1236,7 @@ impl World {
                 self.carving_masks.insert(key, mask);
             }
             self.chunks.insert(key, Arc::new(Mutex::new(result.chunk)));
+            self.note_chunk_portals(key);
             if self.superflat {
                 self.decorated.insert(key);
             }
@@ -1653,6 +1682,7 @@ impl World {
                 }
                 let arc = Arc::new(Mutex::new(chunk));
                 self.chunks.insert(key, arc.clone());
+                self.note_chunk_portals(key);
                 self.decorate_known_len += 1;
                 return arc;
             }
@@ -1665,6 +1695,7 @@ impl World {
                 self.decorated.insert(key);
                 let arc = Arc::new(Mutex::new(chunk));
                 self.chunks.insert(key, arc.clone());
+                self.note_chunk_portals(key);
                 self.light_known_len += 1;
                 self.decorate_known_len += 1;
                 return arc;
@@ -1678,6 +1709,7 @@ impl World {
             self.decorated.insert(key);
             let arc = Arc::new(Mutex::new(chunk));
             self.chunks.insert(key, arc.clone());
+            self.note_chunk_portals(key);
             self.light_known_len += 1;
             self.decorate_known_len += 1;
             return arc;
@@ -1749,6 +1781,28 @@ impl World {
     /// Enregistre un chunk nouvellement chargé comme candidat de décoration
     /// (lui et ses 8 voisins déjà chargés) : un chunk devient décorable quand
     /// son voisinage 3×3 est complet.
+    /// Met à jour l'index [`World::portal_chunks`] pour la clé `key` en
+    /// scannant la palette du chunk (O(palette)) : le rendu des portails de
+    /// l'End n'a plus à verrouiller tous les chunks chargés chaque frame.
+    pub fn note_chunk_portals(&mut self, key: ChunkKey) {
+        let portal_id = crate::world::block::portal::end_portal_block_id();
+        let gateway_id = crate::world::block::portal::end_gateway_block_id();
+        let has = match self.chunks.get(&key) {
+            Some(arc) => match arc.lock() {
+                Ok(chunk) => chunk_has_end_portal_exact(&chunk, portal_id, gateway_id),
+                // Verrou empoisonné : on conserve la clé par prudence (le
+                // rendu saura ignorer le chunk).
+                Err(_) => true,
+            },
+            None => false,
+        };
+        if has {
+            self.portal_chunks.insert(key);
+        } else {
+            self.portal_chunks.remove(&key);
+        }
+    }
+
     fn note_chunk_loaded(&mut self, key: ChunkKey) {
         // Une nouvelle colonne peut contenir des sections à mailler : elle ne
         // peut pas être « complète » (le balayage la visitera dans l'ordre de
@@ -1798,6 +1852,7 @@ impl World {
                 chunk.mark_light_initialized();
                 self.decorated.insert(key);
                 self.chunks.insert(key, Arc::new(Mutex::new(chunk)));
+                self.note_chunk_portals(key);
                 self.light_known_len += 1;
                 self.decorate_known_len += 1;
                 fresh.push(key);
@@ -1833,6 +1888,7 @@ impl World {
                         self.light_dirty = true;
                     }
                     self.chunks.insert(key, Arc::new(Mutex::new(chunk)));
+                    self.note_chunk_portals(key);
                     self.light_known_len += 1;
                     self.decorate_known_len += 1;
                     fresh.push(key);
@@ -1850,6 +1906,7 @@ impl World {
                     chunk.mark_light_initialized();
                     self.decorated.insert(key);
                     self.chunks.insert(key, Arc::new(Mutex::new(chunk)));
+                    self.note_chunk_portals(key);
                     self.light_known_len += 1;
                     self.decorate_known_len += 1;
                     fresh.push(key);
@@ -1934,6 +1991,7 @@ impl World {
                 self.carving_masks.insert(key, mask);
             }
             self.chunks.insert(key, Arc::new(Mutex::new(chunk)));
+            self.note_chunk_portals(key);
             if self.superflat {
                 self.decorated.insert(key);
             }
@@ -2421,6 +2479,27 @@ impl World {
                     self.end_gateways.entry((x, y, z)).or_default();
                 } else if old_block == gateway {
                     self.end_gateways.remove(&(x, y, z));
+                }
+                // Index des chunks à portail/passerelle de l'End (rendu).
+                let portal = crate::world::block::portal::end_portal_block_id();
+                let old_portal = old_block == portal || old_block == gateway;
+                let new_portal = new_block == portal || new_block == gateway;
+                if old_portal || new_portal {
+                    let key = (chunk_x, chunk_z);
+                    let still = self
+                        .chunks
+                        .get(&key)
+                        .and_then(|arc| {
+                            arc.lock()
+                                .ok()
+                                .map(|chunk| chunk_has_end_portal_exact(&chunk, portal, gateway))
+                        })
+                        .unwrap_or(true);
+                    if still {
+                        self.portal_chunks.insert(key);
+                    } else {
+                        self.portal_chunks.remove(&key);
+                    }
                 }
                 // `LightningRodBlock` : POI `LIGHTNING_ROD` créé/retiré comme
                 // `PoiTypes` (`ServerLevel.onBlockStateChange`) pour que
@@ -3021,6 +3100,7 @@ impl World {
             let unloaded: HashSet<ChunkKey> = to_unload.iter().copied().collect();
             for key in &to_unload {
                 self.chunks.remove(key);
+                self.portal_chunks.remove(key);
                 self.meshes.remove(key);
                 self.mesh_revisions.remove(key);
                 self.meshed_chunks.remove(key);

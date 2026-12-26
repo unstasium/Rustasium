@@ -279,9 +279,10 @@ fn build_armor_stand_render_data(
 
 /// Blocs `end_portal` / `end_gateway` : le portail n'a pas de block entity
 /// dans le registre générique ; la passerelle porte son état dans
-/// `World::end_gateways` (`world::block_entity::end_gateway`). On les retrouve
-/// par palette de chunk (`contains_block`, O(palette)) puis on ne parcourt que
-/// les rares chunks concernés (`for_each_block`). Les faces de la passerelle
+/// `World::end_gateways` (`world::block_entity::end_gateway`). Seuls les
+/// chunks indexés dans `World::portal_chunks` (mis à jour à l'insertion et
+/// sur les éditions) sont verrouillés puis parcourus (`for_each_block`).
+/// Les faces de la passerelle
 /// viennent de `Chunk::should_render_face` (`Block.shouldRenderFace`) et
 /// l'âge et le refroidissement réels (`TheEndGatewayBlockEntity.age` /
 /// `teleportCooldown`) sont transmis pour le faisceau de spawn/cooldown.
@@ -294,7 +295,15 @@ fn build_end_portal_render_data(
     let portal_id = crate::world::block::portal::end_portal_block_id();
     let gateway_id = crate::world::block::portal::end_gateway_block_id();
     let mut out = Vec::new();
-    for chunk_arc in world.chunks.values() {
+    // Seuls les chunks indexés (palette contenant `end_portal`/`end_gateway`)
+    // sont verrouillés : plus de scan O(chunks) verrouillé à chaque frame.
+    let mut keys: Vec<crate::world::world::ChunkKey> =
+        world.portal_chunks.iter().copied().collect();
+    keys.sort_unstable();
+    for key in keys {
+        let Some(chunk_arc) = world.chunks.get(&key) else {
+            continue;
+        };
         let Ok(chunk) = chunk_arc.lock() else {
             continue;
         };
@@ -5223,5 +5232,115 @@ mod boss_bar_frame_tests {
         // `visible=false` masque la barre même pour un destinataire présent.
         custom.get_mut("demo:bar").unwrap().set_visible(false);
         assert!(custom.states_for_player("Player").is_empty());
+    }
+
+    /// L'index `World::portal_chunks` suit les poses/retraits de
+    /// `end_portal`/`end_gateway` et `build_end_portal_render_data` ne rend
+    /// que les chunks concernés.
+    #[test]
+    fn rendu_des_portails_end_utilise_l_index_des_chunks() {
+        use crate::render::block_entity::BlockEntityKind;
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = World::with_seed(7);
+        world.get_or_create_chunk(0, 0);
+        world.get_or_create_chunk(1, 0);
+        // Monde généré sans portail dans ces deux chunks (Overworld).
+        assert!(!world.portal_chunks.contains(&(0, 0)) || {
+            // Fort improbable : on nettoie pour le test.
+            let air = crate::world::block::default_state(crate::world::chunk::BLOCK_AIR);
+            world.set_state_world(8, 100, 8, air);
+            world.set_state_world(24, 100, 8, air);
+            !world.portal_chunks.contains(&(0, 0))
+        });
+        let portal_id = crate::world::block::portal::end_portal_block_id();
+        let gateway_id = crate::world::block::portal::end_gateway_block_id();
+        let portal = crate::world::block::default_state(portal_id);
+        let gateway = crate::world::block::default_state(gateway_id);
+        world.set_state_world(8, 100, 8, portal);
+        world.set_state_world(24, 100, 8, gateway);
+        assert!(world.portal_chunks.contains(&(0, 0)));
+        assert!(world.portal_chunks.contains(&(1, 0)));
+        let data = build_end_portal_render_data(&world);
+        let portals = data
+            .iter()
+            .filter(|d| matches!(d.kind, BlockEntityKind::EndPortal { .. }))
+            .count();
+        let gateways = data
+            .iter()
+            .filter(|d| matches!(d.kind, BlockEntityKind::EndGatewayFaces { .. }))
+            .count();
+        assert_eq!(portals, 1);
+        assert_eq!(gateways, 1);
+        // Retrait du portail : chunk 0 quitte l'index, plus de donnée rendue.
+        world.set_state_world(8, 100, 8, crate::world::block::default_state(0));
+        assert!(!world.portal_chunks.contains(&(0, 0)));
+        let data = build_end_portal_render_data(&world);
+        assert!(!data
+            .iter()
+            .any(|d| matches!(d.kind, BlockEntityKind::EndPortal { .. })));
+        assert_eq!(
+            data.iter()
+                .filter(|d| matches!(d.kind, BlockEntityKind::EndGatewayFaces { .. }))
+                .count(),
+            1
+        );
+        // Un second portail dans le même chunk que la passerelle : retirer
+        // l'un conserve l'index tant que l'autre est présent.
+        let other_portal = crate::world::block::default_state(portal_id);
+        world.set_state_world(26, 100, 8, other_portal);
+        world.set_state_world(24, 100, 8, crate::world::block::default_state(0));
+        assert!(world.portal_chunks.contains(&(1, 0)));
+        world.set_state_world(26, 100, 8, crate::world::block::default_state(0));
+        assert!(!world.portal_chunks.contains(&(1, 0)));
+    }
+
+    /// **Bench (ignoré)** : coût de `build_end_portal_render_data` sur 3 025
+    /// chunks chargés sans portail (rayon 27 typique de rendu étendu) :
+    /// ancien balayage verrouillé de tous les chunks vs index `portal_chunks`.
+    /// `cargo test --bin minecraft_rs --profile test bench_end_portal_render -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_end_portal_render_data() {
+        use std::sync::{Arc, Mutex};
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = World::with_seed(9);
+        for cx in -27..=27 {
+            for cz in -27..=27 {
+                let mut chunk = crate::world::chunk::Chunk::new(cx, cz);
+                chunk.set_block(0, 300, 0, crate::world::chunk::BLOCK_STONE);
+                world.chunks.insert((cx, cz), Arc::new(Mutex::new(chunk)));
+            }
+        }
+        let legacy = |world: &World| -> usize {
+            let portal_id = crate::world::block::portal::end_portal_block_id();
+            let gateway_id = crate::world::block::portal::end_gateway_block_id();
+            let mut n = 0usize;
+            for chunk_arc in world.chunks.values() {
+                let Ok(chunk) = chunk_arc.lock() else {
+                    continue;
+                };
+                if chunk.contains_block(portal_id) || chunk.contains_block(gateway_id) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let rounds = 200usize;
+        let t = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..rounds {
+            acc += legacy(&world);
+        }
+        let legacy_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            acc += build_end_portal_render_data(&world).len();
+        }
+        let indexed_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        println!(
+            "[PORTAILS-END] 3025 chunks : ancien balayage {legacy_ms:.3} ms/frame, \
+             indexé {indexed_ms:.3} ms/frame (acc={acc})"
+        );
+        assert!(indexed_ms < legacy_ms, "l'index doit être plus rapide");
     }
 }
