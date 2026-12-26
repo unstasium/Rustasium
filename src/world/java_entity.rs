@@ -2221,6 +2221,27 @@ fn write_breeding_state_nbt(nbt: &mut Tag, mob: &Mob) {
     }
 }
 
+/// Champs communs d'`Entity` et `Mob` (`Entity.readAdditionalSaveData`
+/// l.1692-1703, `Mob.readAdditionalSaveData` l.475-481) : `CustomName`,
+/// `CustomNameVisible`, `Silent`, `LeftHanded`, `NoAI`.
+pub fn apply_entity_base_nbt(raw: &Tag, mob: &mut Mob) {
+    if let Some(name) = raw.get("CustomName").and_then(Tag::as_str) {
+        mob.custom_name = Some(crate::minecraft_data::component_plain_text(name));
+    }
+    if let Some(flag) = raw.get("CustomNameVisible").and_then(nbt_bool) {
+        mob.custom_name_visible = flag;
+    }
+    if let Some(flag) = raw.get("Silent").and_then(nbt_bool) {
+        mob.silent = flag;
+    }
+    if let Some(flag) = raw.get("LeftHanded").and_then(nbt_bool) {
+        mob.left_handed = flag;
+    }
+    if let Some(flag) = raw.get("NoAI").and_then(nbt_bool) {
+        mob.no_ai = flag;
+    }
+}
+
 /// Remplit [`Mob::variants`] depuis le NBT Java d'une entité **du type du
 /// mob**, ainsi que [`Mob::equipment`] (`ArmorItems`/`HandItems`). Appelé par
 /// l'import (`app/mobs.rs`) ; ne touche pas au NBT brut, qui reste la source
@@ -2234,6 +2255,7 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
     }) {
         mob.fall_distance = distance.max(0.0);
     }
+    apply_entity_base_nbt(raw, mob);
     // L'équipement est commun à tous les types et doit être lu avant les
     // branches de variante (certaines retournent tôt, ex. villageois).
     apply_equipment_nbt(raw, mob);
@@ -2889,6 +2911,40 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
     // `Mob.addAdditionalSaveData` (Mob.java:359-362).
     nbt.set("CanPickUpLoot", Tag::Byte(mob.can_pick_up_loot as i8));
     nbt.set("PersistenceRequired", Tag::Byte(mob.persistence_required as i8));
+    // `Entity.addAdditionalSaveData` (`Entity.java:1593-1603`) : `CustomName`
+    // (composant JSON), `CustomNameVisible`/`Silent` seulement si vrais ;
+    // `Mob.addAdditionalSaveData` (`Mob.java:418-428`) : `LeftHanded` toujours,
+    // `NoAI` seulement si vrai.
+    if let Some(name) = &mob.custom_name {
+        let preserve_raw = raw
+            .and_then(|r| r.get("CustomName"))
+            .and_then(Tag::as_str)
+            .is_some_and(|existing| {
+                crate::minecraft_data::component_plain_text(existing) == *name
+            });
+        if !preserve_raw {
+            nbt.set(
+                "CustomName",
+                Tag::String(crate::minecraft_data::component_json_text(name)),
+            );
+        }
+    }
+    if mob.custom_name_visible {
+        nbt.set("CustomNameVisible", Tag::Byte(1));
+    } else {
+        nbt.remove("CustomNameVisible");
+    }
+    if mob.silent {
+        nbt.set("Silent", Tag::Byte(1));
+    } else {
+        nbt.remove("Silent");
+    }
+    nbt.set("LeftHanded", Tag::Byte(mob.left_handed as i8));
+    if mob.no_ai {
+        nbt.set("NoAI", Tag::Byte(1));
+    } else {
+        nbt.remove("NoAI");
+    }
     nbt.set(
         "Age",
         Tag::Int(if mob.kind == MobKind::Tadpole {
@@ -4605,6 +4661,59 @@ mod tests {
         baby.baby_age = 24_000;
         let out = mob_entity_nbt(None, uuid, &baby);
         assert_eq!(out.get("Age"), Some(&Tag::Int(-24_000)));
+    }
+
+    /// NBT communs `Entity`/`Mob` : `CustomName`, `CustomNameVisible`,
+    /// `Silent`, `LeftHanded`, `NoAI` lus à l'import et réécrits à l'export.
+    #[test]
+    fn mob_entity_champs_communs_base_roundtrip() {
+        assert!(data(), "données Prismarine requises");
+        let raw = Tag::Compound(vec![
+            (
+                "CustomName".to_string(),
+                Tag::String("{\"text\":\"Garde\"}".to_string()),
+            ),
+            ("CustomNameVisible".to_string(), Tag::Byte(1)),
+            ("Silent".to_string(), Tag::Byte(1)),
+            ("LeftHanded".to_string(), Tag::Byte(1)),
+            ("NoAI".to_string(), Tag::Byte(1)),
+        ]);
+        let mut mob = zombie();
+        apply_variant_nbt(&raw, &mut mob);
+        assert_eq!(mob.custom_name.as_deref(), Some("Garde"));
+        assert!(mob.custom_name_visible);
+        assert!(mob.silent);
+        assert!(mob.left_handed);
+        assert!(mob.no_ai);
+        // Description : la main principale bascule à gauche.
+        assert!(!mob.render_visuals().animation.main_arm_right);
+
+        let out = mob_entity_nbt(Some(&raw), uuid_from_parts(1, 2, 3, 4), &mob);
+        assert_eq!(out.get("CustomName"), raw.get("CustomName"));
+        assert_eq!(out.get("CustomNameVisible"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("Silent"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("LeftHanded"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("NoAI"), Some(&Tag::Byte(1)));
+
+        // Mob généré par défaut : `LeftHanded` toujours écrit, les drapeaux
+        // optionnels absents.
+        let fresh = zombie();
+        let fresh_out = new_mob_nbt(uuid_from_parts(1, 2, 3, 4), &fresh);
+        assert_eq!(fresh_out.get("LeftHanded"), Some(&Tag::Byte(0)));
+        assert!(fresh_out.get("CustomName").is_none());
+        assert!(fresh_out.get("Silent").is_none());
+        assert!(fresh_out.get("NoAI").is_none());
+        assert!(fresh_out.get("CustomNameVisible").is_none());
+
+        // Nom modifié : écrit en composant JSON 1.20.
+        let mut renamed = zombie();
+        renamed.custom_name = Some("Chef".to_string());
+        let renamed_out =
+            mob_entity_nbt(Some(&raw), uuid_from_parts(1, 2, 3, 4), &renamed);
+        assert_eq!(
+            renamed_out.get("CustomName").and_then(Tag::as_str),
+            Some("{\"text\":\"Chef\"}")
+        );
     }
 
     /// 6. `new_mob_nbt` : listes d'équipement vides + chances de drop.

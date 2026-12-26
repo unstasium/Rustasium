@@ -1476,6 +1476,49 @@ impl App {
                 distance_sq: dx * dx + dy * dy + dz * dz,
             });
         }
+        // Mobs vivants nommés (`LivingEntityRenderer.shouldShowName` : un nom
+        // personnalisé suffit, 64 blocs, équipe/invisibilité respectées).
+        for mob in &self.mobs {
+            if mob.is_dead() {
+                continue;
+            }
+            let Some(custom_name) = mob.custom_name.as_deref() else {
+                continue;
+            };
+            if custom_name.is_empty() {
+                continue;
+            }
+            let score_name = mob
+                .java_uuid
+                .map(crate::world::java_stats::java_uuid_string);
+            let entity_team = score_name
+                .as_deref()
+                .and_then(|name| sb.player_team(name));
+            let invisible = crate::entity::effect::is_invisible(&mob.effects);
+            let visible_to_viewer =
+                !is_invisible_to(entity_team, viewer_team, invisible);
+            if !name_tag_visible(entity_team, viewer_team, visible_to_viewer) {
+                continue;
+            }
+            let name = entity_team
+                .map(|team| team.formatted_member_name(custom_name))
+                .unwrap_or_else(|| custom_name.to_string());
+            let color = entity_team
+                .map(|team| menu::team_text_color(&team.color))
+                .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+            let pos = mob.position;
+            let anchor_y = pos.y + mob.height() + 0.5;
+            let dx = pos.x - camera_eye.x;
+            let dy = anchor_y - camera_eye.y;
+            let dz = pos.z - camera_eye.z;
+            tags.push(menu::WorldNameTag {
+                position: [pos.x, anchor_y, pos.z],
+                name,
+                color,
+                below_name: None,
+                distance_sq: dx * dx + dy * dy + dz * dz,
+            });
+        }
         // Les plus lointains d'abord (les proches dessinés au-dessus).
         tags.sort_by(|a, b| b.distance_sq.total_cmp(&a.distance_sq));
         tags
@@ -1609,6 +1652,35 @@ mod tests {
         // Échelle 2 : la géométrie est doublée.
         let s2 = gamemode_slots(320.0, 240.0, 2.0);
         assert_eq!(s2[0], [202.0, 178.0, 52.0, 52.0]);
+    }
+
+    /// Nametags de mobs : un mob nommé vivant expose son nom, un mob mort ou
+    /// sans nom n'apparaît pas, l'équipe (préfixe/couleur) s'applique.
+    #[test]
+    fn nametags_monde_des_mobs_nommes() {
+        let mut app = test_app();
+        app.player_name = "Player".to_string();
+        let mut player = PlayerPhysics::new(cgmath::Point3::new(8.5, 64.0, 8.5));
+        player.on_ground = true;
+        app.player = Some(player);
+        app.camera_mode = 0;
+        let mut rng = 9u32;
+        let mut mob = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Zombie,
+            cgmath::Vector3::new(10.5, 64.0, 8.5),
+            &mut rng,
+        );
+        app.mobs.push(mob);
+        assert!(app.world_name_tags().is_empty(), "mob sans nom : aucun tag");
+        app.mobs[0].custom_name = Some("Garde".to_string());
+        let tags = app.world_name_tags();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "Garde");
+        assert!(tags[0].position[1] > 64.0, "ancrage au-dessus de la tête");
+        // Mort : pas de nametag.
+        app.mobs[0].health = 0.0;
+        app.mobs[0].death_time = 20;
+        assert!(app.world_name_tags().is_empty());
     }
 
     /// Nametags monde : équipe (préfixe/suffixe/couleur), `below_name`,

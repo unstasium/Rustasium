@@ -232,6 +232,9 @@ pub enum ArgumentType {
     Particle,
     /// `NbtPathArgument.nbtPath()` de `/data` et `/execute if data`.
     NbtPath,
+    /// `CompoundTagArgument.compoundTag()` de `/summon … <nbt>` : texte SNBT
+    /// d'un compound `{…}` (stocké brut, analysé par `parse_snbt_compound`).
+    NbtCompound,
     /// `StringArgumentType.word()` de `/tag … add|remove <nom>` (suggestions
     /// restreintes aux tags de la cible).
     TagName,
@@ -939,6 +942,70 @@ fn suggest_coordinates(partial: &str, pos: [f64; 3]) -> Vec<String> {
 /// séparent l'argument que hors guillemets, compounds `{…}` et crochets `[…]`
 /// (comme `NbtPathArgument.parse`, qui consomme les clés quotées et les motifs
 /// SNBT avant de s'arrêter sur l'espace séparateur Brigadier).
+/// Lit un compound SNBT `{…}` équilibré (guillemets et échappements
+/// respectés), jusqu'à l'accolade fermante correspondante. `None` si le
+/// curseur ne pointe pas sur `{`.
+fn read_nbt_compound_raw(reader: &mut StringReader) -> Option<String> {
+    reader.skip_whitespace();
+    if reader.peek() != Some('{') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut braces = 0i32;
+    let mut brackets = 0i32;
+    while let Some(c) = reader.peek() {
+        if let Some(q) = quote {
+            out.push(c);
+            reader.skip();
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                out.push(c);
+                reader.skip();
+            }
+            '{' => {
+                braces += 1;
+                out.push(c);
+                reader.skip();
+            }
+            '}' => {
+                braces -= 1;
+                out.push(c);
+                reader.skip();
+                if braces == 0 && brackets == 0 {
+                    return Some(out);
+                }
+            }
+            '[' => {
+                brackets += 1;
+                out.push(c);
+                reader.skip();
+            }
+            ']' => {
+                brackets -= 1;
+                out.push(c);
+                reader.skip();
+            }
+            _ => {
+                out.push(c);
+                reader.skip();
+            }
+        }
+    }
+    Some(out)
+}
+
 fn read_nbt_path_raw(reader: &mut StringReader) -> String {
     let mut out = String::new();
     let mut quote: Option<char> = None;
@@ -1330,6 +1397,21 @@ impl ArgumentType {
                 }
                 Ok(ArgValue::Str(raw))
             }
+            ArgumentType::NbtCompound => {
+                // `CompoundTagArgument.compoundTag` : compound `{…}` brut,
+                // analysé à l'exécution (`argument.nbt.expected.value` sinon).
+                let raw = read_nbt_compound_raw(reader);
+                match raw {
+                    Some(text) if text.starts_with('{') && text.ends_with('}') => {
+                        Ok(ArgValue::Str(text))
+                    }
+                    _ => Err(reader.error(fmt(
+                        "argument.nbt.expected.value",
+                        "Expected value",
+                        &[],
+                    ))),
+                }
+            }
             ArgumentType::TagName => Ok(ArgValue::Str(reader.read_unquoted_string())),
             ArgumentType::Objective => {
                 let raw = reader.read_unquoted_string();
@@ -1619,7 +1701,7 @@ impl ArgumentType {
             }
             ArgumentType::IntRange => Vec::new(),
             ArgumentType::Particle => suggest_resources(&particle_names(), partial),
-            ArgumentType::NbtPath => Vec::new(),
+            ArgumentType::NbtPath | ArgumentType::NbtCompound => Vec::new(),
             ArgumentType::TagName => {
                 let p = partial.to_ascii_lowercase();
                 ctx.player_tags

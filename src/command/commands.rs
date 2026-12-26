@@ -7,7 +7,8 @@
 //     [<rotation> | facing <facingLocation> | facing entity <facingEntity>
 //     [<feet|eyes>]] | /teleport <destination>  (alias `/tp`)
 //   /give <joueur> <item> [nombre]
-//   /summon <entité> [x y z]  (+ extension /summon item <item> [nombre] [x y z])
+//   /summon <entité> [x y z] [<nbt SNBT>]
+//     (+ extension /summon item <item> [nombre] [x y z])
 //   /effect give|clear ...
 //   /time set <day|noon|night|midnight|<ticks>>, /time add <ticks>,
 //   /time query <daytime|gametime|day>
@@ -99,8 +100,10 @@
 //     `controller` et `leasher` sont portés ; `attacker`/`target`/`origin`
 //     restent absents (pas de champ moteur générique) ;
 //   · `summon <entity>` crée un mob (`MobKind`) à la position de la source et
-//     fork sur lui. `/summon` d'entités non-mobs (`item`, armor stand…) et le
-//     NBT de summon ne sont pas couverts ; un type inconnu échoue avec
+//     fork sur lui ; `/summon <entity> <pos> <nbt>` lit un compound SNBT
+//     (champs `Entity`/`Mob`/variantes/équipement/`Health`/`Rotation`/`Motion`).
+//     Les entités non-mobs (armor stand, item hors extension…) ne sont pas
+//     couvertes par cette branche ; un type inconnu échoue avec
 //     `commands.summon.failed` (au lieu de l'erreur de registre au parse) ;
 //   · `if predicate <id>` : charge `data/<ns>/predicates/**/*.json`
 //     (`DataPackRegistry::predicates`) et évalue avec le moteur de prédicats
@@ -556,13 +559,15 @@ fn build() -> CommandDispatcher {
         d.executes(count, exec_give);
     }
 
-    // /summon <entity> [x y z] + extension /summon item <item> [count] [pos]
+    // /summon <entity> [x y z] [<nbt>] + extension /summon item <item> [count] [pos]
     {
         let n = d.literal(root, "summon");
         let e = d.argument(n, "entity", ArgumentType::EntitySummon);
         d.executes(e, exec_summon_entity);
         let pos = d.argument(e, "pos", ArgumentType::Pos);
         d.executes(pos, exec_summon_entity);
+        let nbt = d.argument(pos, "nbt", ArgumentType::NbtCompound);
+        d.executes(nbt, exec_summon_entity);
         let item = d.argument(e, "item", ArgumentType::Item);
         d.executes(item, exec_summon_item);
         let count = d.argument(
@@ -7480,7 +7485,47 @@ fn exec_summon_entity(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSy
             "Invalid position for summon",
         )));
     }
-    let mob = Mob::new(kind, position, &mut app.rng);
+    let mut mob = Mob::new(kind, position, &mut app.rng);
+    // `SingleCommand` / `SummonCommand.createEntity` : `CompoundTag` du
+    // summon chargé via `Entity.load` puis `moveTo` (Pos/Rotation de la
+    // commande priment sur Pos, Rotation du NBT reste lue avant `moveTo`).
+    if let Some(raw_nbt) = ctx.word("nbt").map(str::to_string) {
+        let tag = parse_snbt_compound(&raw_nbt)?;
+        crate::world::java_entity::apply_variant_nbt(&tag, &mut mob);
+        if let Some(health) = tag.get("Health").and_then(|t| match t {
+            NbtTag::Float(v) => Some(*v),
+            NbtTag::Double(v) => Some(*v as f32),
+            _ => None,
+        }) {
+            mob.health = health.min(mob.max_health()).max(0.0);
+        }
+        if let Some(rotation) = tag.get("Rotation").and_then(|t| t.as_list()) {
+            let axis = |i: usize| match rotation.get(i) {
+                Some(NbtTag::Float(v)) => Some(*v),
+                Some(NbtTag::Double(v)) => Some(*v as f32),
+                _ => None,
+            };
+            if let (Some(java_yaw), Some(pitch)) = (axis(0), axis(1)) {
+                let engine_yaw = crate::world::java_entity::java_yaw_to_engine(java_yaw);
+                mob.yaw = engine_yaw;
+                mob.prev_yaw = engine_yaw;
+                mob.head_yaw = engine_yaw;
+                mob.prev_head_yaw = engine_yaw;
+                mob.head_pitch = pitch;
+                mob.prev_head_pitch = pitch;
+            }
+        }
+        if let Some(motion) = tag.get("Motion").and_then(|t| t.as_list()) {
+            let axis = |i: usize| match motion.get(i) {
+                Some(NbtTag::Double(v)) => Some(*v as f32),
+                Some(NbtTag::Float(v)) => Some(*v),
+                _ => None,
+            };
+            if let (Some(x), Some(y), Some(z)) = (axis(0), axis(1), axis(2)) {
+                mob.velocity = Vector3::new(x, y, z);
+            }
+        }
+    }
     app.mobs.push(mob);
     success(
         ctx,
@@ -14846,6 +14891,37 @@ mod tests {
         // Cible non joueur : `EntityArgument.players` refuse.
         let lines = run_command(&mut app, "/clear @e stone");
         assert_eq!(text(&lines), "No player was found");
+    }
+
+    #[test]
+    fn summon_mob_avec_nbt_et_champs_communs() {
+        let mut app = test_app();
+        let lines = run_command(
+            &mut app,
+            "/summon zombie 10 70 10 {CustomName:\"Garde\",CustomNameVisible:1b,Silent:1b,LeftHanded:1b,NoAI:1b,Health:12.5f}",
+        );
+        assert!(
+            text(&lines).contains("Summoned new Zombie"),
+            "{}",
+            text(&lines)
+        );
+        let mob = app.mobs.last().expect("zombie invoqué");
+        // `Vec3Argument.vec3()` centre les entiers : 10 → 10,5.
+        assert_eq!(mob.position.x, 10.5);
+        assert_eq!(mob.position.y, 70.0);
+        assert_eq!(mob.position.z, 10.5);
+        assert_eq!(mob.custom_name.as_deref(), Some("Garde"));
+        assert!(mob.custom_name_visible);
+        assert!(mob.silent);
+        assert!(mob.left_handed);
+        assert!(mob.no_ai);
+        assert!((mob.health - 12.5).abs() < 1e-4);
+
+        // NBT invalide : erreur de syntaxe, aucun mob ajouté.
+        let before = app.mobs.len();
+        let lines = run_command(&mut app, "/summon zombie 10 70 10 {NoAI:1b");
+        assert!(text(&lines).contains("Expected value"), "{}", text(&lines));
+        assert_eq!(app.mobs.len(), before);
     }
 
     #[test]

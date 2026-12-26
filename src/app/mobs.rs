@@ -3508,7 +3508,30 @@ impl App {
             })
             .collect();
         candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let name_tag_meta = self
+            .inventory
+            .meta(slot)
+            .and_then(|meta| meta.custom_name.clone());
+        let is_name_tag = original.item
+            && crate::minecraft_data::item_name_by_id(original.id as u32)
+                == Some("name_tag");
         for (i, _) in candidates {
+            // `NameTagItem.interactLivingEntity` : `ItemStack.hasCustomHoverName`
+            // et cible vivante → `setCustomName`, `Mob.setPersistenceRequired`,
+            // `shrink(1)` (même en créatif, comme Vanilla) ; `SUCCESS`.
+            if is_name_tag {
+                if let Some(name) = name_tag_meta.as_deref() {
+                    let mob = &mut self.mobs[i];
+                    mob.custom_name = Some(name.to_string());
+                    mob.persistence_required = true;
+                    if self.inventory.slots[slot].count > 1 {
+                        self.inventory.slots[slot].count -= 1;
+                    } else {
+                        self.inventory.slots[slot] = ItemStack::EMPTY;
+                    }
+                    return true;
+                }
+            }
             // `AbstractHorse.mobInteract`/`Camel.mobInteract` : accroupi sur
             // une monture apprivoisée (chameau toujours apprivoisé) ouvre
             // l'inventaire de la monture avant toute interaction d'item.
@@ -12345,6 +12368,43 @@ mod tests {
         } else {
             Some(crate::minecraft_data::block_name(stack.id))
         }
+    }
+
+    /// `NameTagItem.interactLivingEntity` : un nametag nommé renomme le mob,
+    /// le rend persistant et consomme une unité (même en créatif) ; sans nom,
+    /// l'interaction est ignorée.
+    #[test]
+    fn etiquettes_nom_renomment_et_persistent_le_mob() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x4321u32;
+        app.mobs.push(Mob::new(
+            MobKind::Cow,
+            Vector3::new(p.x, p.y, p.z + 1.0),
+            &mut rng,
+        ));
+        hold_item_for_test(&mut app, "name_tag", 2);
+        let meta = crate::minecraft_data::ItemMeta {
+            custom_name: Some("Marguerite".to_string()),
+            ..Default::default()
+        };
+        app.inventory.set_meta(0, Some(meta));
+        assert!(app.try_use_item(), "nametag nommé sur vache");
+        assert_eq!(app.mobs[0].custom_name.as_deref(), Some("Marguerite"));
+        assert!(app.mobs[0].persistence_required);
+        assert_eq!(app.inventory.slots[0].count, 1, "une étiquette consommée");
+
+        // En créatif : toujours consommée (Vanilla `shrink(1)` inconditionnel).
+        app.game_mode = crate::gamerules::GameMode::Creative;
+        assert!(app.try_use_item());
+        assert_eq!(app.mobs[0].custom_name.as_deref(), Some("Marguerite"));
+        assert!(app.inventory.slots[0].is_empty());
+
+        // Étiquette vierge : PASS, rien n'est consommé.
+        hold_item_for_test(&mut app, "name_tag", 1);
+        app.inventory.set_meta(0, None);
+        assert!(!app.try_use_item());
+        assert_eq!(app.inventory.slots[0].count, 1);
     }
 
     /// `Sheep.mobInteract` (Sheep.java:234-268) : cisailles sur un mouton

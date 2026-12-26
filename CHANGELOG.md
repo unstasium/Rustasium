@@ -1,6 +1,32 @@
-# Changelog
-
 ## [Unreleased]
+
+### Entités : NBT commun `CustomName`/`Silent`/`NoAI`/`LeftHanded`, `/summon <nbt>` et étiquettes
+- **Champs `Entity`/`Mob`** (`entity/mob.rs`, `world/java_entity.rs`, `saves.rs`) :
+  `custom_name` (texte brut du composant, `CustomName` JSON 1.20),
+  `custom_name_visible`, `silent`, `no_ai`, `left_handed`. Lus à l'import Java
+  (`apply_entity_base_nbt`, appelé par `apply_variant_nbt`) et réécrits à
+  l'export (`mob_entity_nbt` : `CustomName` préservé si le texte n'a pas changé,
+  `CustomNameVisible`/`Silent`/`NoAI` écrits seulement si vrais, `LeftHanded`
+  toujours) ; persistés dans `SavedMob` (JSON rétrocompatible, clés omises par
+  défaut).
+- **Effets en jeu** : `NoAI` saute buts/Brain/contrôles de déplacement mais
+  conserve gravité, physique, effets et animations ; `Silent` vide les files de
+  sons du mob (`take_*sounds`) ; `LeftHanded` inverse `main_arm_right` des
+  animations et échange les piles tenues de l'équipement rendu ; `custom_name`
+  affiche le nametag des mobs vivants (via `world_name_tags`, 64 blocs,
+  équipe/invisibilité respectées) ; `NameTagItem` sur un mob nommé applique le
+  nom, rend le mob persistant (`PersistenceRequired`) et consomme une unité.
+- **Commande** : `/summon <entité> [x y z] [<nbt>]` avec un compound SNBT
+  (`ArgumentType::NbtCompound`, équilibre accolades/guillemets) appliquant les
+  champs communs, variantes/équipement, `Health`, `Rotation` et `Motion` ;
+  erreurs de syntaxe rejetées sans invoquer l'entité.
+- **Tests** : `mob_entity_champs_communs_base_roundtrip`,
+  `mobs_champs_communs_persistent_nativement`, `no_ai_silent_et_gaucher`,
+  `summon_mob_avec_nbt_et_champs_communs`,
+  `etiquettes_nom_renomment_et_persistent_le_mob`,
+  `nametags_monde_des_mobs_nommes` ; suites `world::java_entity` (52),
+  `saves::tests` (55), `command::` (158), `entity::mob::tests` (210) et
+  nametags GUI vertes.
 
 ### Moteur : génération LOD lointaine déportée sur workers + cache CPU borné
 - **Pool de workers dédié** (`world/lod_worker.rs`, `world/mod.rs`) : nouveau

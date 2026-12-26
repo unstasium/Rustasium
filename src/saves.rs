@@ -2357,6 +2357,18 @@ pub struct SavedMob {
     /// `AbstractHorse.Temper`.
     pub horse_temper: i32,
     pub java_uuid: Option<[i32; 4]>,
+    /// `Entity`/`Mob` : `CustomName`, `CustomNameVisible`, `Silent`,
+    /// `LeftHanded`, `NoAI`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_name_visible: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub silent: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub left_handed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_ai: bool,
     pub boss_id: Option<u32>,
     pub raid: bool,
     pub variants: SavedMobVariants,
@@ -3577,6 +3589,11 @@ impl SavedMob {
             trusting: mob.trusting,
             horse_temper: mob.horse_temper,
             java_uuid: mob.java_uuid,
+            custom_name: mob.custom_name.clone(),
+            custom_name_visible: mob.custom_name_visible,
+            silent: mob.silent,
+            left_handed: mob.left_handed,
+            no_ai: mob.no_ai,
             boss_id: mob.boss_id,
             raid: mob.raid,
             variants,
@@ -3695,6 +3712,11 @@ impl SavedMob {
         mob.trusting = self.trusting;
         mob.horse_temper = self.horse_temper;
         mob.java_uuid = self.java_uuid;
+        mob.custom_name = self.custom_name.clone();
+        mob.custom_name_visible = self.custom_name_visible;
+        mob.silent = self.silent;
+        mob.left_handed = self.left_handed;
+        mob.no_ai = self.no_ai;
         mob.boss_id = self.boss_id;
         mob.raid = self.raid;
         mob.variants = self.variants.to_variants();
@@ -7713,6 +7735,35 @@ mod tests {
         assert!(tadpole.from_bucket, "Tadpole.fromBucket() → toujours vrai");
         let old: SavedMob = serde_json::from_str("{}").unwrap();
         assert!(!old.from_bucket, "ancien save rétrocompatible");
+    }
+
+    /// `CustomName`/`CustomNameVisible`/`Silent`/`LeftHanded`/`NoAI` :
+    /// persistance native `SavedMob` JSON et rétrocompatibilité.
+    #[test]
+    fn mobs_champs_communs_persistent_nativement() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::entity::mob::Mob;
+        use crate::entity::registry::MobKind;
+        let mut rng = 77u32;
+        let mut mob = Mob::new(MobKind::Zombie, cgmath::Vector3::new(1.0, 64.0, 2.0), &mut rng);
+        mob.custom_name = Some("Gérard".to_string());
+        mob.custom_name_visible = true;
+        mob.silent = true;
+        mob.left_handed = true;
+        mob.no_ai = true;
+        let saved = SavedMob::from_mob(&mob);
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedMob = serde_json::from_str(&json).unwrap();
+        let back = parsed.to_mob(&mut rng).expect("zombie relu");
+        assert_eq!(back.custom_name.as_deref(), Some("Gérard"));
+        assert!(back.custom_name_visible);
+        assert!(back.silent);
+        assert!(back.left_handed);
+        assert!(back.no_ai);
+        // Ancien save sans ces clés : valeurs par défaut.
+        let old: SavedMob = serde_json::from_str("{}").unwrap();
+        assert!(old.custom_name.is_none());
+        assert!(!old.silent && !old.no_ai && !old.left_handed && !old.custom_name_visible);
     }
 
     /// `ItemBasedSteering` cochon/strider : la selle (`Saddle`) persiste via

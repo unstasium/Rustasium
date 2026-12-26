@@ -78,8 +78,8 @@
 // coup de mêlée du joueur) et `OwnerHurtByTargetGoal` lit `owner_last_hurt_by`
 // (alimentée par `app/mobs.rs` après un coup au joueur) ;
 // `AiState::target_rng` est un flux PRNG dédié au `targetSelector` (écart
-// documenté dans `targeting.rs`) ; **lama** : les sons ne consultent pas
-// `isSilent`, `TraderLlamaDefendWanderingTraderGoal` et la caravane restent
+// documenté dans `targeting.rs`) ; **lama** : `TraderLlamaDefendWanderingTraderGoal`
+// et la caravane restent
 // non portés, `LlamaAttackWolfGoal` utilise le `targetSelector` et
 // `llama_spit_from_mob_at` (le projectile de mob peut toucher les loups grâce
 // à `owner_index`) ; **shulker** : la téléportation/duplication de `hurt` est
@@ -116,7 +116,7 @@
 // `apply_flying_control_physics` simplifiée ; `FloatGoal` garde la poussée
 // 0.04 sans tirage 0.8 ; `Ghast`/`Phantom` `checkFallDamage` vide (les autres
 // mobs encaissent les dégâts de chute, cf. `Mob::cause_fall_damage`) ; `Bat` ne consulte pas
-// `isSilent` et émet `entity.bat.takeoff` au lieu de `levelEvent(1025)` ;
+// émet `entity.bat.takeoff` au lieu de `levelEvent(1025)` ;
 // `Wither` poursuit le joueur du contexte (proxy de `getAlternativeTarget(0)`),
 // les crânes restent dans `entity::boss`/`app::mobs` ; `Vex` `noPhysics`
 // ignoré par le déplacement direct (`apply_vex_flight`) ; `Phantom` ignore
@@ -4189,6 +4189,21 @@ pub struct Mob {
     /// `FlyingMoveControl` (`setNoGravity(true)` en MOVE_TO, remis à faux en
     /// WAIT seulement si `!hoversInPlace`) et forcé à vrai par le Vex.
     pub no_gravity: bool,
+    /// `Entity.customName` : nom personnalisé (texte brut du composant,
+    /// NBT `CustomName` JSON) ; `None` = aucun nom.
+    pub custom_name: Option<String>,
+    /// `Entity.customNameVisible` (NBT `CustomNameVisible`). Un mob vivant
+    /// affiche son nom dès qu'il en a un (`LivingEntityRenderer.shouldShowName`
+    /// ne consulte pas ce drapeau), mais le champ est conservé pour le NBT.
+    pub custom_name_visible: bool,
+    /// `Entity.isSilent()` (NBT `Silent`) : aucun son émis par le mob.
+    pub silent: bool,
+    /// `Mob.isNoAi()` (NBT `NoAI`) : IA (buts, Brain, contrôles de
+    /// déplacement) suspendue, physique et effets toujours actifs.
+    pub no_ai: bool,
+    /// `Mob.isLeftHanded()` (NBT `LeftHanded`) : main principale à gauche
+    /// (`getMainArm()`), animations et objet tenu inversés.
+    pub left_handed: bool,
     /// Jour côté monde (`Level.isDay`, 0..12000 sur 24000) : alimenté par
     /// l'app avant `tick_ctx` pour la téléportation au soleil de l'enderman
     /// (`EnderMan.customServerAiStep`, EnderMan.java:238).
@@ -6712,6 +6727,11 @@ impl Mob {
             on_ground: false,
             horizontal_collision: false,
             no_gravity: false,
+            custom_name: None,
+            custom_name_visible: false,
+            silent: false,
+            no_ai: false,
+            left_handed: false,
             world_daytime: true,
             mob_griefing: true,
             world_raining: false,
@@ -9449,10 +9469,14 @@ impl Mob {
         }
         // `PiglinAi.updateActivity` : mémoires de troc/danse (le Brain Vanilla
         // les avance dans `customServerAiStep`).
-        self.piglin_tick(world);
+        if !self.no_ai {
+            self.piglin_tick(world);
+        }
         // `EnderMan.customServerAiStep` (EnderMan.java:237-247) : le soleil
         // efface la cible et déclenche `teleport()`.
-        self.enderman_sun_teleport_tick(world);
+        if !self.no_ai {
+            self.enderman_sun_teleport_tick(world);
+        }
         // `LivingEntity.aiStep` (LivingEntity.java:2579-2581) : un mob
         // `isSensitiveToWater` subit 1 dégât d'eau par tick. Enderman :
         // goutte/eau ; Strider : `isInWaterRainOrBubble` (eau ou pluie).
@@ -9466,7 +9490,7 @@ impl Mob {
             self.hurt_kind(1.0, DamageKind::Water);
         }
         // `EnderMan.hurt` différé : les `teleport()` tentés par le coup.
-        if self.ai.enderman_teleport_tries > 0 {
+        if !self.no_ai && self.ai.enderman_teleport_tries > 0 {
             let tries = std::mem::take(&mut self.ai.enderman_teleport_tries);
             self.enderman_teleport(world, tries);
         }
@@ -9540,6 +9564,39 @@ impl Mob {
         // ticks (`tickCount % 5 == 0`).
         if self.age_ticks % 5 == 0 {
             self.update_control_flags();
+        }
+        // `Mob.isNoAi()` : `LivingEntity.aiStep` saute `serverAiStep`
+        // (`isEffectiveAi()` faux) mais conserve le déplacement/la gravité/la
+        // friction (`travel`) et les animations de tête. Aucun but, Brain ou
+        // contrôle de déplacement n'est tické ; la vitesse résiduelle décroît
+        // par la physique habituelle.
+        if self.no_ai {
+            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            self.ai.jump = false;
+            self.ai.nav.stop();
+            if self.kind == MobKind::Vex {
+                self.apply_vex_flight();
+            } else if matches!(self.kind, MobKind::Phantom | MobKind::Ghast) {
+                self.apply_flying_mob_travel(world, in_water);
+            } else if self.has_flying_move_control() {
+                self.apply_flying_control_physics(world, in_water);
+            } else {
+                self.apply_physics(world, in_water);
+            }
+            if matches!(self.kind, MobKind::Squid | MobKind::GlowSquid) {
+                self.tick_squid(in_water);
+            }
+            if self.kind == MobKind::Rabbit {
+                self.tick_rabbit_anim();
+            }
+            if self.kind == MobKind::PolarBear {
+                self.tick_polar_bear();
+            }
+            if self.is_abstract_horse() {
+                self.tick_horse_anim(world, false);
+            }
+            self.update_head(player);
+            return None;
         }
         // `ElderGuardian.customServerAiStep` (ElderGuardian.java:60-68) :
         // `(tickCount + getId()) % 1200 == 0` → `DIG_SLOWDOWN` 6000 ticks
@@ -10319,6 +10376,9 @@ impl Mob {
                 .into_iter()
                 .map(|event| event.name),
         );
+        if self.silent {
+            return Vec::new();
+        }
         out
     }
 
@@ -10341,7 +10401,11 @@ impl Mob {
     /// Sons du tick à jouer par l'app (`entity.phantom.swoop`,
     /// `entity.bee.pollinate`, `entity.creeper.primed`…).
     pub fn take_pending_mob_sounds(&mut self) -> Vec<(&'static str, f32)> {
-        std::mem::take(&mut self.pending_mob_sounds)
+        let out = std::mem::take(&mut self.pending_mob_sounds);
+        if self.silent {
+            return Vec::new();
+        }
+        out
     }
 
     /// Tous les sons du tick avec volume/pitch (file historique
@@ -10357,6 +10421,9 @@ impl Mob {
             })
             .collect();
         out.extend(std::mem::take(&mut self.pending_sound_events));
+        if self.silent {
+            return Vec::new();
+        }
         out
     }
 
@@ -10426,7 +10493,8 @@ impl Mob {
     /// Écart documenté : les entités créées par Vanilla sont des entités
     /// neuves (position/rotation/vie pleine) ; ici la conversion se fait en
     /// place, ce qui conserve position, UUID, bébé et persistance, et remet
-    /// la vie à `max_health()`. `NoAI`/nom personnalisé ne sont pas des
+    /// la vie à `max_health()`. Les champs `NoAI`/nom personnalisé sont portés
+/// par `Mob::no_ai`/`Mob::custom_name` (ces commentaires historiques
     /// champs de `Mob` (NBT brut conservé tel quel).
     pub fn thunder_hit_with(&mut self, difficulty: i32, bolt_id: i64) {
         match self.kind {
@@ -25884,6 +25952,8 @@ impl Mob {
         let mut animation = crate::render::entity::EntityAnimationState::default();
         animation.age_in_ticks = self.age_ticks.max(0) as f32;
         animation.is_baby = self.baby;
+        // `Mob.getMainArm()` : `LeftHanded` inverse la main principale.
+        animation.main_arm_right = !self.left_handed;
         // Flash de dégâts et bascule de mort (`LivingEntity.hurtTime` /
         // `deathTime`) : 0 = aucun effet, donc aucun changement pour un mob
         // intact.
@@ -26416,9 +26486,16 @@ impl Mob {
             EntityVariant::None
         };
 
+        let mut equipment = self.equipment.render_equipment();
+        // `HumanoidMobRenderer`/`ItemInHandLayer` placent la main principale
+        // à droite sauf `getMainArm() == LEFT` : swap des piles tenues pour
+        // que `equipment_layers` (main → bras droit) reste correct.
+        if self.left_handed {
+            std::mem::swap(&mut equipment.main_hand, &mut equipment.off_hand);
+        }
         EntityVisualData {
             variant,
-            equipment: self.equipment.render_equipment(),
+            equipment,
             animation,
             light: None,
         }
@@ -27246,6 +27323,67 @@ mod tests {
         mob.yaw = 0.0;
         let d = mob.render_data();
         assert!((d.yaw - 270.0).abs() < 1e-3, "yaw Vanilla = {}", d.yaw);
+    }
+
+    /// `NoAI` suspend l'IA mais conserve la gravité/le déplacement ;
+    /// `Silent` vide les files de sons ; `LeftHanded` inverse la main
+    /// principale (animation + équipement de rendu).
+    #[test]
+    fn no_ai_silent_et_gaucher() {
+        use crate::entity::registry::MobKind;
+        let mut world = flat_world();
+        let mut zombie = spawn_mob(MobKind::Zombie, 16.5, 305.0, 16.5);
+        zombie.no_ai = true;
+        zombie.silent = true;
+        zombie.head_yaw = 180.0;
+        for _ in 0..60 {
+            zombie.tick(&mut world, None);
+        }
+        // Physique active : le zombie tombe et atterrit, mais aucune IA ne le
+        // déplace horizontalement et aucun but n'est actif.
+        assert!(zombie.on_ground);
+        assert!((zombie.position.y - 300.0).abs() < 1e-2);
+        assert!((zombie.position.x - 16.5).abs() < 1e-3);
+        assert!((zombie.position.z - 16.5).abs() < 1e-3);
+        assert!(zombie.ai.active.is_none());
+        assert!(zombie.ai.target.is_none());
+
+        // Silent : les sons mis en file ce tick sont consommés sans être émis.
+        zombie.pending_sounds.push("entity.zombie.ambient");
+        zombie.pending_sound_events.push(MobSoundEvent {
+            name: "entity.zombie.hurt",
+            volume: 1.0,
+            pitch: 1.0,
+        });
+        zombie.pending_mob_sounds.push(("entity.zombie.death", 1.0));
+        assert!(!zombie.take_sound_events().iter().any(|e| e.name == "entity.zombie.hurt"));
+        assert!(zombie.take_pending_mob_sounds().is_empty());
+        zombie.pending_sounds.push("entity.zombie.ambient");
+        assert!(zombie.take_pending_sounds().is_empty());
+        zombie.silent = false;
+        zombie.pending_sounds.push("entity.zombie.ambient");
+        assert_eq!(zombie.take_pending_sounds(), vec!["entity.zombie.ambient"]);
+
+        // LeftHanded : main principale à gauche et piles tenues échangées.
+        let mut gaucher = spawn_mob(MobKind::Zombie, 16.5, 300.0, 16.5);
+        let item = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("diamond_sword").unwrap(),
+            1,
+        );
+        let off = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("shield").unwrap(),
+            1,
+        );
+        gaucher.equipment.main_hand.stack = item;
+        gaucher.equipment.off_hand.stack = off;
+        let droit = gaucher.render_visuals();
+        assert!(droit.animation.main_arm_right);
+        assert_eq!(droit.equipment.main_hand.item_id, item.id);
+        gaucher.left_handed = true;
+        let gauche = gaucher.render_visuals();
+        assert!(!gauche.animation.main_arm_right);
+        assert_eq!(gauche.equipment.main_hand.item_id, off.id);
+        assert_eq!(gauche.equipment.off_hand.item_id, item.id);
     }
 
     /// Visuels étendus : un mob fraîchement créé retourne exactement
