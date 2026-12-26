@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### IA : caravane de lamas (`LlamaFollowCaravanGoal`)
+- **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
+  `Goal::LlamaFollowCaravan` ajouté à la priorité 2 des tables `Llama` et
+  `TraderLlama` (drapeau MOVE, cadence réduite comme Java). Un lama non
+  attaché et hors caravane cherche dans la boîte gonflée `(9, 4, 9)` la tête
+  de caravane la plus proche sans queue (`inCaravan && !hasCaravanTail`),
+  sinon un lama attaché sans queue (`isLeashed && !hasCaravanTail`), avec la
+  règle de distance `d² < 4` et `firstIsLeashed` (profondeur 8) ; il rejoint
+  la tête (`joinCaravan`) puis la suit à `max(distance − 2, 0)` blocs, accélère
+  de ×1,2 au-delà de 26 blocs (jusqu'à 3,0, compteur
+  `reducedTickDelay(40)` = 20) et abandonne quand la tête meurt, perd la
+  laisse ou reste trop loin (`stop` remet la vitesse à 2,1 et quitte la
+  caravane).
+- **Vue d'entités** (`entity/ai/entity_view.rs`) : `EntitySnapshot` porte
+  `leashed`, `caravan_head` et `has_caravan_tail` (ce dernier dérivé à la
+  capture `EntityView::capture` des relations montantes) ; snapshots de test
+  mis à jour. Écart documenté : la queue est dérivée des têtes à la capture
+  suivante (deux lamas qui rejoignent la même tête dans le même tick voient
+  le snapshot de début de tick).
+- **Tests** : `caravane_de_lamas_rejoint_la_tete_attachee_et_forme_une_chaine`,
+  `caravane_de_lamas_continuation_acceleration_et_arret`,
+  `caravane_de_lamas_suit_la_tete_en_marchant` ;
+  `flags_et_requires_every_tick_vanilla` et `priorites_vanilla_par_mob` mis à
+  jour pour la priorité 2.
+
 ### IA : `VexCopyOwnerTargetGoal` et propriétaire des Vex invoqués
 - **Propriétaire** (`entity/mob.rs` `VexState::owner`, `app/mobs.rs`) :
   l'Évocateur transmet son uid stable (`Mob::uid`) aux Vex qu'il invoque

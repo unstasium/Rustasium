@@ -105,6 +105,15 @@ pub struct EntitySnapshot {
     pub target: Option<EntityId>,
     /// `Villager.getPlayerReputation` (uniquement pour un villageois).
     pub player_reputation: Option<i32>,
+    /// `Entity.isLeashed()` (`getLeashHolder() != null`) : un lama en laisse
+    /// peut servir de tête de caravane (`LlamaFollowCaravanGoal`).
+    pub leashed: bool,
+    /// Tête de caravane du lama (`Llama.getCaravanHead()`, `None` hors
+    /// caravane). Seule la relation montante est stockée ; `has_caravan_tail`
+    /// en est dérivé à la capture (`EntityView::capture`).
+    pub caravan_head: Option<EntityId>,
+    /// `Llama.hasCaravanTail()` : au moins un lama suit ce mob.
+    pub has_caravan_tail: bool,
 }
 
 impl EntitySnapshot {
@@ -190,6 +199,9 @@ pub fn snapshot_mob(mob: &crate::entity::mob::Mob, index: Option<usize>, world: 
             .villager
             .as_ref()
             .map(|v| v.current_player_reputation()),
+        leashed: mob.leash.is_some(),
+        caravan_head: mob.ai.caravan_head,
+        has_caravan_tail: false,
     }
 }
 
@@ -218,6 +230,9 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         player_created: false,
         target: None,
         player_reputation: None,
+        leashed: false,
+        caravan_head: None,
+        has_caravan_tail: false,
     }
 }
 
@@ -355,6 +370,20 @@ impl EntityView {
         for (index, mob) in mobs.iter().enumerate() {
             entities.push(snapshot_mob(mob, Some(index), world));
         }
+        // `Llama.hasCaravanTail()` dérivé des relations montantes : un lama
+        // est la queue de sa tête (`caravanHead`) tant qu'un autre lama le
+        // désigne comme tête.
+        let heads: Vec<EntityId> = entities
+            .iter()
+            .filter_map(|e| e.caravan_head)
+            .collect();
+        if !heads.is_empty() {
+            for e in entities.iter_mut() {
+                if heads.contains(&e.id) {
+                    e.has_caravan_tail = true;
+                }
+            }
+        }
         Self::new(entities, difficulty)
     }
 
@@ -465,6 +494,9 @@ mod tests {
             player_created: false,
             target: None,
             player_reputation: None,
+            leashed: false,
+            caravan_head: None,
+            has_caravan_tail: false,
         }
     }
 

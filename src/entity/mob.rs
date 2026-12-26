@@ -82,8 +82,9 @@
 // (alimentée par `app/mobs.rs` après un coup au joueur) ;
 // `AiState::target_rng` est un flux PRNG dédié au `targetSelector` (écart
 // documenté dans `targeting.rs`) ; **lama** : `TraderLlamaDefendWanderingTraderGoal`
-// et la caravane restent
-// non portés, `LlamaAttackWolfGoal` utilise le `targetSelector` et
+// reste non porté, la caravane est portée par `Goal::LlamaFollowCaravan`
+// (`AiState::caravan_head`/`caravan_speed`/`caravan_dist_check`),
+// `LlamaAttackWolfGoal` utilise le `targetSelector` et
 // `llama_spit_from_mob_at` (le projectile de mob peut toucher les loups grâce
 // à `owner_index`) ; **shulker** : la téléportation/duplication de `hurt` est
 // différée au tick suivant avec le monde, l'AABB/poussée de
@@ -2922,6 +2923,14 @@ pub struct AiState {
     pub follow_mob_target: Option<EntityId>,
     pub follow_mob_recalc: i32,
     pub follow_mob_pos: Option<Vector3<f32>>,
+    /// `Llama.caravanHead` (`Llama.java:71`) : tête de caravane suivie par ce
+    /// lama (`Goal::LlamaFollowCaravan`). Non persisté en NBT, comme Vanilla.
+    pub caravan_head: Option<EntityId>,
+    /// `LlamaFollowCaravanGoal.speedModifier` (2.1 initial, jusqu'à ×1.2
+    /// lorsque la tête s'éloigne de plus de 26 blocs, remis à 2.1 à l'arrêt).
+    pub caravan_speed: f32,
+    /// `LlamaFollowCaravanGoal.distCheckCounter` (`reducedTickDelay(40)` = 20).
+    pub caravan_dist_check: i32,
     /// `BegGoal.lookTime` (`adjustedTickDelay(40 + nextInt(40))`).
     pub beg_look_time: i32,
     /// `Wolf.setIsInterested` (`BegGoal.start`/`stop`).
@@ -3203,6 +3212,9 @@ impl AiState {
             follow_mob_target: None,
             follow_mob_recalc: 0,
             follow_mob_pos: None,
+            caravan_head: None,
+            caravan_speed: 2.1,
+            caravan_dist_check: 0,
             beg_look_time: 0,
             wolf_interested: false,
             player_holding_bone: false,
@@ -24581,6 +24593,34 @@ impl Mob {
         d2 < CREEPER_ENGAGE_SQ
     }
 
+    /// `LlamaFollowCaravanGoal.firstIsLeashed(llama, depth)` : remonte la
+    /// chaîne des têtes de caravane depuis `start_head` (tête du lama testé)
+    /// jusqu'à une laisse, avec la borne de profondeur 8 de Vanilla.
+    fn llama_caravan_first_is_leashed(
+        start_head: Option<EntityId>,
+        view: &EntityView,
+        start_depth: i32,
+    ) -> bool {
+        let mut depth = start_depth;
+        let mut current = start_head;
+        loop {
+            if depth > 8 {
+                return false;
+            }
+            let Some(id) = current else {
+                return false;
+            };
+            let Some(snap) = view.find(id) else {
+                return false;
+            };
+            if snap.leashed {
+                return true;
+            }
+            current = snap.caravan_head;
+            depth += 1;
+        }
+    }
+
     /// `Goal.canUse` : condition d'activation du but (appelée par
     /// `GoalSelector.tick` au goalUpdate, en ordre d'insertion).
     fn goal_can_use(
@@ -25223,6 +25263,76 @@ impl Mob {
                 self.ai.follow_mob_target = found;
                 found.is_some()
             }
+            Goal::LlamaFollowCaravan => {
+                // `LlamaFollowCaravanGoal.canUse` (1.20.1) : lama non attaché
+                // et hors caravane ; cherche dans la boîte gonflée (9, 4, 9)
+                // le lama/trader llama le plus proche (`distanceToSqr`, à
+                // égalité le dernier rencontré) qui est tête de caravane sans
+                // queue, sinon un lama attaché sans queue. Refuse à moins de
+                // 4 blocs (d² < 4.0), si la chaîne de têtes n'aboutit pas à
+                // une laisse (`firstIsLeashed(candidate, 1)`), sinon
+                // `joinCaravan` (pose la tête suivie).
+                if !matches!(self.kind, MobKind::Llama | MobKind::TraderLlama)
+                    || self.leash.is_some()
+                    || self.ai.caravan_head.is_some()
+                {
+                    return false;
+                }
+                let self_id = EntityId::mob(self.uid);
+                let self_snap = self.target_self_snapshot(world, view);
+                let search = self_snap.inflated_aabb(9.0, 4.0, 9.0);
+                let mut head: Option<EntitySnapshot> = None;
+                let mut d0 = f32::MAX;
+                for pass in 0..2 {
+                    if head.is_some() {
+                        break;
+                    }
+                    for other in view.entities() {
+                        if other.id == self_id
+                            || !matches!(
+                                other.kind,
+                                Some(MobKind::Llama | MobKind::TraderLlama)
+                            )
+                            || !super::ai::entity_view::aabb_intersects(
+                                &search,
+                                &other.aabb(),
+                            )
+                        {
+                            continue;
+                        }
+                        let eligible = if pass == 0 {
+                            other.caravan_head.is_some() && !other.has_caravan_tail
+                        } else {
+                            other.leashed && !other.has_caravan_tail
+                        };
+                        if !eligible {
+                            continue;
+                        }
+                        let d1 = (other.position - self.position).magnitude2();
+                        if d1 <= d0 {
+                            d0 = d1;
+                            head = Some(other.clone());
+                        }
+                    }
+                }
+                let Some(head) = head else {
+                    return false;
+                };
+                if d0 < 4.0 {
+                    return false;
+                }
+                if !head.leashed
+                    && !Self::llama_caravan_first_is_leashed(
+                        head.caravan_head,
+                        view,
+                        1,
+                    )
+                {
+                    return false;
+                }
+                self.ai.caravan_head = Some(head.id);
+                true
+            }
             Goal::Beg => {
                 // `BegGoal.canUse` : joueur le plus proche dans 8 blocs tenant
                 // un item intéressant (`lookDistance = 8`).
@@ -25657,6 +25767,45 @@ impl Mob {
                     return false;
                 }
                 (target.position - self.position).magnitude2() > 9.0
+            }
+            Goal::LlamaFollowCaravan => {
+                // `LlamaFollowCaravanGoal.canContinueToUse` : en caravane,
+                // tête vivante et chaîne toujours rattachée à une laisse
+                // (`firstIsLeashed(this, 0)`). Au-delà de 26 blocs (d² > 676),
+                // accélère ×1.2 tant que `speedModifier <= 3.0` en armant
+                // `distCheckCounter = reducedTickDelay(40)` = 20 ; sinon
+                // abandonne quand le compteur est épuisé.
+                let Some(head_id) = self.ai.caravan_head else {
+                    return false;
+                };
+                let Some(head) = view.find(head_id) else {
+                    return false;
+                };
+                if !head.alive {
+                    return false;
+                }
+                if !Self::llama_caravan_first_is_leashed(
+                    self.ai.caravan_head,
+                    view,
+                    0,
+                ) {
+                    return false;
+                }
+                let d0 = (head.position - self.position).magnitude2();
+                if d0 > 676.0 {
+                    if self.ai.caravan_speed <= 3.0 {
+                        self.ai.caravan_speed *= 1.2;
+                        self.ai.caravan_dist_check = ai::reduced_tick_delay(40);
+                        return true;
+                    }
+                    if self.ai.caravan_dist_check == 0 {
+                        return false;
+                    }
+                }
+                if self.ai.caravan_dist_check > 0 {
+                    self.ai.caravan_dist_check -= 1;
+                }
+                true
             }
             Goal::Beg => {
                 // `BegGoal.canContinueToUse` : joueur vivant (mono-joueur),
@@ -26241,6 +26390,12 @@ impl Mob {
                 self.fly_nav.stop();
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
+            Goal::LlamaFollowCaravan => {
+                // `LlamaFollowCaravanGoal.stop` : `leaveCaravan()` (la tête
+                // n'est plus suivie) et `speedModifier = 2.1D`.
+                self.ai.caravan_head = None;
+                self.ai.caravan_speed = 2.1;
+            }
             Goal::Beg => {
                 // `BegGoal.stop` : `isInterested = false`, `player = null`.
                 self.ai.wolf_interested = false;
@@ -26614,6 +26769,35 @@ impl Mob {
                         self.ai.nav.stop();
                         self.fly_nav.stop();
                         self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                    }
+                }
+                None
+            }
+            Goal::LlamaFollowCaravan => {
+                // `LlamaFollowCaravanGoal.tick` : en caravane et non attaché à
+                // un nœud de clôture, se dirige vers la tête à
+                // `max(distance − 2, 0)` blocs le long du vecteur
+                // tête − soi, à `speedModifier` × vitesse de déplacement.
+                if let Some(head_id) = self.ai.caravan_head {
+                    if !matches!(
+                        self.leash,
+                        Some(super::leash::LeashHolder::Knot { .. })
+                    ) {
+                        if let Some(head) = view.find(head_id) {
+                            let delta = head.position - self.position;
+                            let d0 = delta.magnitude();
+                            if d0 <= 2.0 || d0 <= 1.0e-4 {
+                                self.ai.nav.stop();
+                                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                            } else {
+                                let target = self.position + delta / d0 * (d0 - 2.0);
+                                let speed =
+                                    self.movement_speed() * self.ai.caravan_speed;
+                                if !self.follow_target(world, target, speed) {
+                                    self.steer_directly(target, speed);
+                                }
+                            }
+                        }
                     }
                 }
                 None
@@ -38394,7 +38578,7 @@ mod brain_v3_tests {
     }
 
     fn water_world() -> World {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         for x in 0..32 {
             for z in 0..32 {
                 world.set_block_world(x, 300, z, BLOCK_WATER);
@@ -38420,7 +38604,7 @@ mod brain_v3_tests {
     #[test]
     fn allay_collecte_depose_et_ecoute_les_blocs_de_note() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let id = item_id("feather");
         let mut allay = spawn(MobKind::Allay, 8.5, 300.0, 8.5);
         allay.equipment.main_hand.stack = ItemStack::new_item(id, 1);
@@ -38535,7 +38719,7 @@ mod brain_v3_tests {
         assert!(!allay.take_allay_duplicate());
         // Cooldown décroît puis autorise à nouveau la duplication.
         allay.allay.as_mut().unwrap().duplication_cooldown = 1;
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         allay.tick(&mut world, None);
         assert!(allay.allay.as_ref().unwrap().can_duplicate);
         assert_eq!(allay.allay.as_ref().unwrap().duplication_cooldown, 0);
@@ -38649,7 +38833,7 @@ mod brain_v3_tests {
         assert!(mobs[0].axolotl.as_ref().unwrap().nearest_attackable.is_none());
 
         // Hors de l'eau, `hurt` ne déclenche pas PLAY_DEAD.
-        let mut land_world = world_with_floor(BLOCK_STONE_ID);
+        let mut land_world = flat_world();
         let mut land_axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
         land_axo.tick(&mut land_world, None);
         land_axo.health = 10.0;
@@ -38660,7 +38844,7 @@ mod brain_v3_tests {
 
     #[test]
     fn axolotl_cherche_l_eau_hors_de_l_eau_et_suit_la_tentation() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         world.set_block_world(10, 300, 8, BLOCK_WATER);
         world.set_block_world(10, 301, 8, BLOCK_AIR);
         let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
@@ -38672,7 +38856,7 @@ mod brain_v3_tests {
         let t = axo.ai.walk_target.unwrap();
         assert_eq!(world.get_block_world(t.x.floor() as i32, t.y.floor() as i32, t.z.floor() as i32), BLOCK_WATER);
 
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut axo = spawn(MobKind::Axolotl, 8.5, 300.0, 8.5);
         axo.ai.walk_target = None;
         let target = player(12.5, 300.0, 8.5);
@@ -38687,7 +38871,7 @@ mod brain_v3_tests {
 
     #[test]
     fn goat_ram_trouve_la_position_charge_et_assomme_le_joueur() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
         if let Some(st) = goat.goat.as_mut() {
             st.ram_cooldown = 0;
@@ -38719,7 +38903,7 @@ mod brain_v3_tests {
 
     #[test]
     fn goat_panique_tentation_et_saut_long() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         // Panique (2.0) : blessure → fuite pendant ~100 ticks.
         let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
         goat.goat.as_mut().unwrap().ram_cooldown = 100_000;
@@ -38738,7 +38922,7 @@ mod brain_v3_tests {
         );
 
         // Tentation (blé, 1.25) : suit le joueur.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
         goat.goat.as_mut().unwrap().ram_cooldown = 100_000;
         goat.goat.as_mut().unwrap().long_jump_cooldown = 100_000;
@@ -38750,7 +38934,7 @@ mod brain_v3_tests {
         assert!(goat.position.x > 9.0, "suit la tentation : {}", goat.position.x);
 
         // Saut long : préparation 40 ticks puis arc `LONG_JUMP_MID_JUMP`.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
         goat.goat.as_mut().unwrap().ram_cooldown = 100_000;
         goat.goat.as_mut().unwrap().long_jump_cooldown = 100_000;
@@ -38792,7 +38976,7 @@ mod brain_v3_tests {
     /// ou hurlant de la chèvre.
     #[test]
     fn goat_corne_lachee_porte_l_instrument_tire_par_uuid() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let log = crate::minecraft_data::id_by_name("oak_log").expect("oak_log");
         for x in 9..=12 {
             world.set_block_world(x, 300, 8, log);
@@ -39040,7 +39224,7 @@ mod brain_v3_tests {
 
     #[test]
     fn camel_assis_debout_transition_et_dash() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
         for _ in 0..3 {
             camel.tick(&mut world, None);
@@ -39085,7 +39269,7 @@ mod brain_v3_tests {
         assert!(!st.in_pose_transition());
 
         // Dash : `dashCooldown` 55, arrêt au sol après 6 ticks, son ready.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
         for _ in 0..3 {
             camel.tick(&mut world, None);
@@ -39109,7 +39293,7 @@ mod brain_v3_tests {
         assert_eq!(camel.camel.as_ref().unwrap().dash_cooldown, 0);
 
         // Tentation (cactus, 2.5) : suit le joueur.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
         let p = player(15.5, 300.0, 8.5);
         for _ in 0..10 {
@@ -39119,7 +39303,7 @@ mod brain_v3_tests {
         assert!(camel.position.x > 8.6, "suit le cactus : {}", camel.position.x);
 
         // Dans l'eau, un chameau assis se relève instantanément.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         world.set_block_world(8, 300, 8, BLOCK_WATER);
         world.set_block_world(8, 301, 8, BLOCK_WATER);
         let mut camel = spawn(MobKind::Camel, 8.5, 300.0, 8.5);
@@ -39136,7 +39320,7 @@ mod brain_v3_tests {
 
     #[test]
     fn frog_langue_mange_un_petit_slime() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut rng = 17u32;
         let frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
         let mut slime = Mob::new(MobKind::Slime, Vector3::new(9.5, 300.0, 8.5), &mut rng);
@@ -39192,7 +39376,7 @@ mod brain_v3_tests {
 
     #[test]
     fn frog_croasse_cherche_la_terre_et_pond_sur_l_eau() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
         // Croak : 60 ticks de pose CROAKING puis retour STANDING.
         let mut croaked = false;
@@ -39212,7 +39396,7 @@ mod brain_v3_tests {
         assert_ne!(frog.frog.as_ref().unwrap().idle_behavior, FrogIdleBehavior::Croak);
 
         // TryFindLand(8, 1.5) depuis l'eau vers une berge sèche.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         for x in 0..6 {
             for z in 0..32 {
                 world.set_block_world(x, 300, z, BLOCK_WATER);
@@ -39229,7 +39413,7 @@ mod brain_v3_tests {
         );
 
         // LaySpawn : grenouille enceinte au bord de l'eau → bloc frogspawn.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let spawn_block = block("frogspawn");
         world.set_block_world(9, 299, 8, BLOCK_WATER);
         let mut frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
@@ -39254,7 +39438,7 @@ mod brain_v3_tests {
 
     #[test]
     fn frog_saut_long_et_preference_du_nenuphar() {
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let lily = block("lily_pad");
         // Nénuphar au-dessus de l'eau : atterrissage accepté pour la grenouille
         // (tag `frog_prefer_jump_to`), refusé pour la chèvre.
@@ -39271,7 +39455,7 @@ mod brain_v3_tests {
             [10, 301, 10]
         ));
 
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut frog = spawn(MobKind::Frog, 8.5, 300.0, 8.5);
         frog.tick(&mut world, None);
         frog.tick(&mut world, None);
@@ -39418,7 +39602,7 @@ mod brain_v3_tests {
         assert!(puffer.puffer_scary_nearby(&view_with(&axo)));
 
         // Start/stop du but.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let np = crate::entity::ai::EntityView::single_mob(&puffer, None, Some(&world), 2);
         let mut p = puffer.clone();
         p.goal_start(&mut world, Goal::Pufferfish, None, false, &np);
@@ -39964,7 +40148,7 @@ mod brain_v3_tests {
     #[test]
     fn strider_suffocation_lave_vitesse_et_flottement() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut strider = spawn(MobKind::Strider, 8.5, 300.0, 8.5);
         // Sol de pierre : froid → suffocating, vitesse × 0,66.
         strider.strider_tick_suffocation(&world);
@@ -40001,13 +40185,13 @@ mod brain_v3_tests {
         assert!((strider.velocity.z - (-0.1)).abs() < 1e-5);
 
         // Eau / pluie : `isSensitiveToWater` inflige 1 dégât par tick.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         world.set_block_world(8, 300, 8, BLOCK_WATER);
         let mut wet = spawn(MobKind::Strider, 8.5, 300.0, 8.5);
         wet.tick(&mut world, None);
         assert_eq!(wet.health, 19.0, "strider sensible à l'eau");
         // La lave ne le brûle pas (immunité au feu).
-        let mut lava_world = world_with_floor(BLOCK_STONE_ID);
+        let mut lava_world = flat_world();
         lava_world.set_block_world(8, 300, 8, BLOCK_LAVA);
         lava_world.set_block_world(8, 301, 8, BLOCK_LAVA);
         let mut hot = spawn(MobKind::Strider, 8.5, 300.0, 8.5);
@@ -40039,7 +40223,7 @@ mod brain_v3_tests {
     #[test]
     fn animation_equide_repas_cabrage_et_interpolation() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut horse = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
         horse.horse_set_eating(true);
         horse.tick(&mut world, None);
@@ -40121,7 +40305,7 @@ mod brain_v3_tests {
         );
 
         // Hors de l'eau : `|sin(movement)|·π/4`.
-        let mut dry_world = world_with_floor(BLOCK_STONE_ID);
+        let mut dry_world = flat_world();
         let mut dry = spawn(MobKind::Squid, 8.5, 300.0, 8.5);
         dry.squid.as_mut().unwrap().tentacle_movement = 0.5;
         dry.squid.as_mut().unwrap().tentacle_speed = 0.0;
@@ -40144,7 +40328,7 @@ mod brain_v3_tests {
     #[test]
     fn animation_ours_polaire_debout_et_avertissement() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut bear = spawn(MobKind::PolarBear, 8.5, 300.0, 8.5);
         bear.polar_bear_set_standing(true);
         bear.polar_bear.as_mut().unwrap().warning_sound_ticks = 40;
@@ -40192,7 +40376,7 @@ mod brain_v3_tests {
     #[test]
     fn animation_renard_interesse_accroupi_faceplant_et_sommeil() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
         // `Fox.aiStep` remet accroupissement/intérêt à faux sans cible : on
         // pose une cible pour observer l'animation d'accroupissement.
@@ -40242,7 +40426,7 @@ mod brain_v3_tests {
     #[test]
     fn animation_lapin_saut_et_completion_interpolee() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut rabbit = spawn(MobKind::Rabbit, 8.5, 300.0, 8.5);
         assert_eq!(rabbit.render_visuals().animation.rabbit_jump_completion, 0.0);
         rabbit.rabbit_start_jumping();
@@ -40344,7 +40528,7 @@ mod brain_v3_tests {
         let mut pierre = spawn(MobKind::Turtle, 8.5, 300.0, 8.5);
         pierre.turtle_set_laying_egg(true);
         pierre.turtle.as_mut().unwrap().lay_egg_counter = 5;
-        let mut stone_world = world_with_floor(BLOCK_STONE_ID);
+        let mut stone_world = flat_world();
         pierre.turtle_ai_step_particles(&stone_world);
         assert!(pierre.pending_particles.is_empty());
         // Le sable remplacé par de l'air ne satisfait plus `onSand`.
@@ -40527,7 +40711,7 @@ mod brain_v3_tests {
     fn squelette_restrict_sun_et_strider_go_to_lava() {
         data();
         let view = EntityView::default();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut rng = 0x1234_5678u32;
         let mut sk = Mob::new(MobKind::Skeleton, Vector3::new(8.5, 300.0, 8.5), &mut rng);
         assert!(!sk.ai.nav.avoid_sun);
@@ -40569,7 +40753,7 @@ mod brain_v3_tests {
         ));
 
         // Strider : une seule source de lave à 4 blocs.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         world.set_block_world(12, 300, 8, BLOCK_LAVA);
         world.set_block_world(12, 301, 8, BLOCK_AIR);
         let mut rng = 0x1234_5678u32;
@@ -40620,7 +40804,7 @@ mod brain_v3_tests {
         let stone_id = crate::minecraft_data::id_by_name("stone").unwrap();
 
         // Blessure par le joueur : lookForFriends = adjustedTickDelay(20) = 10.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut sf = spawn(MobKind::Silverfish, 8.5, 300.0, 8.5);
         assert_eq!(sf.ai.silverfish_look_for_friends, 0);
         assert!(sf.hurt_kind(1.0, DamageKind::Player));
@@ -40649,7 +40833,7 @@ mod brain_v3_tests {
 
         // mobGriefing=true : destroyBlock retire le bloc infesté (aucun butin
         // sans Silk Touch dans la table de butin des blocs infestés).
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         world.set_block_world(7, 300, 8, infested_id);
         let mut sf = spawn(MobKind::Silverfish, 8.5, 300.0, 8.5);
         assert!(sf.hurt_kind(1.0, DamageKind::Player));
@@ -40670,7 +40854,7 @@ mod brain_v3_tests {
         // Fusion : six directions compatibles ; le tirage 1/5 finit par
         // retenir doMerge, `start` remplace l'hôte par son état infesté et
         // discard() le mob.
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         for (x, y, z) in [
             (7, 300, 8),
             (9, 300, 8),
@@ -40734,7 +40918,7 @@ mod brain_v3_tests {
     fn cheval_cabrage_aleatoire_et_son_ambiance() {
         data();
         let view = EntityView::default();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut horse = spawn(MobKind::Horse, 8.5, 300.0, 8.5);
         assert_eq!(horse.ai.horse_next_stand, -400);
         assert!(ai::goals_for(MobKind::Horse)
@@ -40928,7 +41112,7 @@ mod brain_v3_tests {
     #[test]
     fn renard_dort_de_jour_sous_abri_et_se_reveille() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         for x in 6..=11 {
             for z in 6..=11 {
                 world.set_block_world(x, 303, z, BLOCK_STONE_ID);
@@ -40974,7 +41158,7 @@ mod brain_v3_tests {
     #[test]
     fn renard_croule_et_plonge_sur_la_proie() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut rng = 77u32;
         let mut fox = Mob::new(MobKind::Fox, Vector3::new(8.5, 300.0, 8.5), &mut rng);
         let chicken = Mob::new(MobKind::Chicken, Vector3::new(9.6, 300.0, 8.5), &mut rng);
@@ -41028,7 +41212,7 @@ mod brain_v3_tests {
     #[test]
     fn renard_cueille_les_baies_sucrees() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let bush = block("sweet_berry_bush");
         let state = crate::world::block::default_state(bush);
         let mature = crate::world::block::state_with_over(state, &[("age", "3")]).unwrap();
@@ -41064,7 +41248,7 @@ mod brain_v3_tests {
     #[test]
     fn renard_evite_le_joueur_seulement_sans_confiance_et_mange_en_main() {
         data();
-        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut world = flat_world();
         let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
         let p = player(13.5, 300.0, 8.5);
         let view = EntityView::single_mob(&fox, Some(&p), Some(&world), 2);
@@ -41191,5 +41375,209 @@ mod brain_v3_tests {
         );
     }
 }
+
+    // ── Caravane de lamas (`LlamaFollowCaravanGoal`) ────────────────────────
+
+    #[test]
+    fn caravane_de_lamas_rejoint_la_tete_attachee_et_forme_une_chaine() {
+        let mut world = flat_world();
+        let mut a = spawn(MobKind::Llama, 8.5, 300.0, 8.5);
+        let mut b = spawn(MobKind::Llama, 13.5, 300.0, 8.5);
+
+        // Sans laisse sur la tête, aucune caravane ne se forme.
+        let view_nl = EntityView::capture(&[a.clone(), b.clone()], None, Some(&world), 2);
+        assert!(!b.goal_can_use(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view_nl,
+            2
+        ));
+        assert_eq!(b.ai.caravan_head, None);
+
+        // Tête en laisse à 5 blocs : B la rejoint (`joinCaravan`).
+        a.set_leashed_to(super::super::leash::LeashHolder::Knot {
+            x: 8,
+            y: 300,
+            z: 8,
+        });
+        let view = EntityView::capture(&[a.clone(), b.clone()], None, Some(&world), 2);
+        assert!(b.goal_can_use(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        assert_eq!(b.ai.caravan_head, Some(EntityId::mob(a.uid)));
+        // Déjà en caravane : canUse refuse.
+        assert!(!b.goal_can_use(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+
+        // A a maintenant une queue : C ne peut pas rejoindre A, mais rejoint B
+        // (en caravane, sans queue, chaîne rattachée à la laisse de A).
+        let mut c = spawn(MobKind::Llama, 11.5, 300.0, 12.5);
+        let view2 =
+            EntityView::capture(&[a.clone(), b.clone(), c.clone()], None, Some(&world), 2);
+        let snap_a = view2.find(EntityId::mob(a.uid)).unwrap();
+        assert!(snap_a.has_caravan_tail, "A porte la queue B");
+        assert!(!view2.find(EntityId::mob(b.uid)).unwrap().has_caravan_tail);
+        assert!(c.goal_can_use(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view2,
+            2
+        ));
+        assert_eq!(c.ai.caravan_head, Some(EntityId::mob(b.uid)));
+
+        // Trop proche (< 2 blocs, d² < 4) : refusé.
+        let mut near = spawn(MobKind::Llama, 10.0, 300.0, 8.5);
+        let view_near =
+            EntityView::capture(&[a.clone(), near.clone()], None, Some(&world), 2);
+        assert!(!near.goal_can_use(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view_near,
+            2
+        ));
+        let _ = &mut c;
+    }
+
+    #[test]
+    fn caravane_de_lamas_continuation_acceleration_et_arret() {
+        let world = flat_world();
+        let mut a = spawn(MobKind::Llama, 8.5, 300.0, 8.5);
+        let mut b = spawn(MobKind::Llama, 13.5, 300.0, 8.5);
+        a.set_leashed_to(super::super::leash::LeashHolder::Knot {
+            x: 8,
+            y: 300,
+            z: 8,
+        });
+        b.ai.caravan_head = Some(EntityId::mob(a.uid));
+
+        // Proche : continue, vitesse inchangée.
+        let view = EntityView::capture(&[a.clone(), b.clone()], None, Some(&world), 2);
+        assert!(b.goal_can_continue(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view,
+            2
+        ));
+        assert!((b.ai.caravan_speed - 2.1).abs() < 1e-6);
+
+        // Tête à 30 blocs (d² = 900 > 676) : ×1.2 puis armement 20.
+        let mut far = a.clone();
+        far.position = Vector3::new(43.5, 300.0, 8.5);
+        let view_far = EntityView::capture(&[far.clone(), b.clone()], None, Some(&world), 2);
+        assert!(b.goal_can_continue(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view_far,
+            2
+        ));
+        assert!((b.ai.caravan_speed - 2.52).abs() < 1e-4, "speed={}", b.ai.caravan_speed);
+        assert_eq!(b.ai.caravan_dist_check, 20);
+        // 2.52 × 1.2 = 3.024 > 3.0 : ne ré-accélère plus ; continue tant que
+        // le compteur n'est pas épuisé, puis abandonne.
+        assert!(b.goal_can_continue(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view_far,
+            2
+        ));
+        assert!((b.ai.caravan_speed - 3.024).abs() < 1e-3);
+        assert_eq!(b.ai.caravan_dist_check, 20, "armé de nouveau par la 2e accélération");
+        let mut dropped = false;
+        for _ in 0..40 {
+            if !b.goal_can_continue(
+                &world,
+                Goal::LlamaFollowCaravan,
+                false,
+                None,
+                false,
+                &view_far,
+                2,
+            ) {
+                dropped = true;
+                break;
+            }
+        }
+        assert!(dropped, "abandonne quand distCheckCounter atteint 0 au-delà de 26 blocs");
+
+        // Tête morte : arrêt.
+        let mut dead = a.clone();
+        dead.health = 0.0;
+        let view_dead =
+            EntityView::capture(&[dead, b.clone()], None, Some(&world), 2);
+        assert!(!b.goal_can_continue(
+            &world,
+            Goal::LlamaFollowCaravan,
+            false,
+            None,
+            false,
+            &view_dead,
+            2
+        ));
+
+        // stop : quitte la caravane et remet la vitesse à 2.1.
+        b.goal_stop(Goal::LlamaFollowCaravan);
+        assert_eq!(b.ai.caravan_head, None);
+        assert!((b.ai.caravan_speed - 2.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn caravane_de_lamas_suit_la_tete_en_marchant() {
+        let mut world = flat_world();
+        let mut a = spawn(MobKind::Llama, 13.5, 300.0, 8.5);
+        let mut b = spawn(MobKind::Llama, 8.5, 300.0, 8.5);
+        a.set_leashed_to(super::super::leash::LeashHolder::Knot {
+            x: 13,
+            y: 300,
+            z: 8,
+        });
+        let start_x = b.position.x;
+        for _ in 0..30 {
+            let view = EntityView::capture(&[a.clone(), b.clone()], None, Some(&world), 2);
+            b.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        }
+        assert_eq!(b.ai.caravan_head, Some(EntityId::mob(a.uid)));
+        assert!(
+            b.position.x > start_x + 0.5,
+            "le lama doit suivre sa tête : x={} (départ {start_x})",
+            b.position.x
+        );
+        // Il s'arrête à ~2 blocs de la tête.
+        assert!(
+            (a.position.x - b.position.x) >= 1.0,
+            "distance finale = {}",
+            a.position.x - b.position.x
+        );
+    }
 
 }

@@ -153,8 +153,9 @@
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
 //     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`), lit,
 //     commerce, jardinage,
-//     œufs de tortue, pillage de blocs (enderman), caravane de lamas,
-//     home/restriction ; `RestrictSunGoal`/`FleeSunGoal` (squelette) et
+//     œufs de tortue, pillage de blocs (enderman),
+//     home/restriction ; la caravane de lamas est portée par
+//     `Goal::LlamaFollowCaravan` ; `RestrictSunGoal`/`FleeSunGoal` (squelette) et
 //     `StriderGoToLavaGoal`/`StriderPathNavigation` (lave) sont portés ;
 //     les portes sont portées dans `mob.rs` (casse zombie en hard, ouverture
 //     villageois/vindicator/piglin) ;
@@ -361,6 +362,17 @@ pub enum Goal {
     /// perroquet, non invisible, vivant) à ≤ 7 blocs, s'arrête à 3 blocs et
     /// recalcule le chemin toutes les `adjustedTickDelay(10)` = 5 ticks.
     FollowMob,
+    /// Vanilla `LlamaFollowCaravanGoal` (`LlamaFollowCaravanGoal.java`,
+    /// 1.20.1, priorité 2 des lamas et lamas de marchand, vitesse 2.1) :
+    /// un lama non attaché rejoint la tête de caravane la plus proche
+    /// (`inCaravan() && !hasCaravanTail()`) ou, à défaut, un lama attaché
+    /// (`isLeashed() && !hasCaravanTail()`) dans la boîte gonflée
+    /// `(9, 4, 9)`, à condition que la chaîne de têtes remonte à une laisse
+    /// (`firstIsLeashed`, profondeur 8). Il suit ensuite sa tête à
+    /// `max(distance − 2, 0)` blocs ; au-delà de 26 blocs il accélère
+    /// (×1.2 jusqu'à 3.0) puis abandonne si la distance persiste. Drapeau
+    /// MOVE, sans `requiresUpdateEveryTick`.
+    LlamaFollowCaravan,
     /// Vanilla `BegGoal` (`BegGoal.java`) : le loup regarde le joueur qui tient
     /// de la nourriture (ou un os s'il est apprivoisé) dans 8 blocs.
     Beg,
@@ -504,6 +516,7 @@ impl GoalMeta for Goal {
             Goal::SitWhenOrderedToGoal => GoalFlags::JUMP | GoalFlags::MOVE,
             Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::FollowMob => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::LlamaFollowCaravan => GoalFlags::MOVE,
             Goal::Beg => GoalFlags::LOOK,
             Goal::PandaSit => GoalFlags::MOVE,
             Goal::PandaLieOnBack | Goal::PandaSneeze => GoalFlags::NONE,
@@ -2155,6 +2168,7 @@ mod tests {
             ),
             (Goal::FollowOwner, GoalFlags::MOVE | GoalFlags::LOOK, false),
             (Goal::FollowMob, GoalFlags::MOVE | GoalFlags::LOOK, false),
+            (Goal::LlamaFollowCaravan, GoalFlags::MOVE, false),
             (Goal::Beg, GoalFlags::LOOK, false),
         ];
         for (goal, flags, every_tick) in cases {
@@ -2266,11 +2280,13 @@ mod tests {
         // Drowned.java:70-83 : TridentAttackGoal 2 + DrownedAttackGoal 2.
         assert!(priorities(MobKind::Drowned).contains(&(2, Goal::RangedAttack)));
         assert!(priorities(MobKind::Drowned).contains(&(2, Goal::MeleeAttack)));
-        // Llama.java:117-136 / TraderLlama.java:51-55 : RangedAttackGoal 3.
+        // Llama.java:117-136 / TraderLlama.java:51-55 :
+        // LlamaFollowCaravanGoal 2, RangedAttackGoal 3.
         assert_eq!(
             priorities(MobKind::Llama),
             vec![
                 (0, Goal::Float),
+                (2, Goal::LlamaFollowCaravan),
                 (3, Goal::RangedAttack),
                 (3, Goal::Panic),
                 (4, Goal::Breed),
@@ -2281,6 +2297,7 @@ mod tests {
                 (9, Goal::RandomLookAround),
             ]
         );
+        assert!(priorities(MobKind::TraderLlama).contains(&(2, Goal::LlamaFollowCaravan)));
         assert!(priorities(MobKind::TraderLlama).contains(&(3, Goal::RangedAttack)));
         // Shulker.java:91-99 : ShulkerAttackGoal 4 + ShulkerPeekGoal 7.
         assert_eq!(

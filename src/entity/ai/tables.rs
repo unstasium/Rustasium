@@ -101,8 +101,10 @@ const DEAD_HORSE: &[GoalSpec] = &[
     g(9, Goal::RandomStand),
 ];
 
-/// Llama.java:117-136. Non portables : RunAroundLikeCrazyGoal 1,
-/// LlamaFollowCaravanGoal 2. `RangedAttackGoal(1.25, 40, 20.0F)` priorité 3
+/// Llama.java:117-136. Non portable : RunAroundLikeCrazyGoal 1 (ruade
+/// appliquée hors sélecteur par `app::mobs::tick_vehicles` ; déplacement de
+/// panique non simulé). `LlamaFollowCaravanGoal` 2 est porté par
+/// `Goal::LlamaFollowCaravan` (vitesse 2.1). `RangedAttackGoal(1.25, 40, 20.0F)` priorité 3
 /// porte le crachat (`Goal::RangedAttack` → `Mob::ranged_goal_tick` →
 /// `Projectile::llama_spit_from_mob_at`, `didSpit` remis par
 /// `LlamaHurtByTargetGoal` porté par `HurtByTargetGoal`). Les sélecteurs de
@@ -110,6 +112,7 @@ const DEAD_HORSE: &[GoalSpec] = &[
 /// apprivoisé) sont dans `T_LLAMA`.
 const LLAMA: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(2, Goal::LlamaFollowCaravan),
     g(3, Goal::RangedAttack),
     g(3, Goal::Panic),
     g(4, Goal::Breed),
@@ -128,6 +131,7 @@ const LLAMA: &[GoalSpec] = &[
 const TRADER_LLAMA: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(1, Goal::Panic),
+    g(2, Goal::LlamaFollowCaravan),
     g(3, Goal::RangedAttack),
     g(4, Goal::Breed),
     g(5, Goal::Tempt),
