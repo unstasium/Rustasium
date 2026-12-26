@@ -1,6 +1,29 @@
 ## [Unreleased]
 
 
+### Joueur : mort fidèle (chute de l'inventaire, malédiction de disparition, orbes d'XP)
+- **Chute de l'inventaire** (`app/mod.rs`, `app/containers.rs`) :
+  `App::check_player_death` reproduit `ServerPlayer.die` →
+  `Player.dropEquipment` → `Inventory.dropAll()` hors `keepInventory` et hors
+  spectateur. Chaque pile non vide est retirée de son slot (métadonnées
+  comprises) et lâchée au sol via `App::drop_item_stack_on_death`
+  (`Player.drop(stack, true, false)` : position `eyeY − 0.3`, vélocité
+  aléatoire `(-sin(angle)·f, 0.2, cos(angle)·f)` avec `f = rand × 0.5`,
+  `pickupDelay` 40 ticks, `ItemMeta` conservée). Avec `keepInventory` ou en
+  spectateur, l'inventaire et l'XP sont conservés.
+- **Malédiction de disparition** : `destroyVanishingCursedItems` retire sans
+  les lâcher les piles dont `ItemMeta` porte `vanishing_curse` (niveau > 0).
+- **XP de mort** : `Player.getExperienceReward` (`min(niveau × 7, 100)`) est
+  dispersé en orbes (`ExperienceOrb.award`) sauf si un catalyseur sculk les a
+  consommés (résultat `experience_consumed` de `GameEvent.EntityDie` exploité),
+  puis `XpLevel`/`XpP`/`XpTotal` sont remis à zéro ; l'holobar revient à 0.
+- **Tests** : `mort_joueur_lache_inventaire_detruit_vanishing_et_rend_xp`
+  (3 piles lâchées dont 64 pierres + 3 diamants + bouclier, bottes maudites
+  détruites, 49 orbes d'XP pour 7 niveaux, `pickupDelay` 40, cas
+  `keepInventory` sans drop ni perte d'XP) ; suites `app::tests` (6) et
+  `world::game_event` (5) vertes, `cargo check --bin minecraft_rs --profile test`.
+
+
 ### Moteur : pré-filtre de palette des random ticks accéléré (parcours unique + scratch réutilisés)
 - **Pré-filtre par palette** (`world/chunk.rs`, `world/block/crops.rs`,
   `world/tick.rs`) : `Chunk::contains_any_block_sorted` parcourt la palette

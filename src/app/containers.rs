@@ -6214,6 +6214,58 @@ impl App {
         }
         self.items.push(ent);
     }
+
+    /// `Player.drop(stack, true, false)` : lâcher **aléatoire** au sol utilisé
+    /// par `Player.dropEquipment` → `Inventory.dropAll()` à la mort
+    /// (`f = random × 0.5`, angle `2π`, vélocité `(-sin·f, 0.2, cos·f)`,
+    /// position aux pieds/yeux `eyeY − 0.3`, `pickupDelay` 40 ticks).
+    /// Les métadonnées de la pile (enchantements, nom, dégâts NBT) sont
+    /// conservées sur l'entité au sol.
+    pub fn drop_item_stack_on_death(
+        &mut self,
+        stack: ItemStack,
+        meta: Option<crate::minecraft_data::ItemMeta>,
+    ) {
+        if stack.is_empty() {
+            return;
+        }
+        let (item_id, block_id) = if stack.item {
+            let name = crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("");
+            (stack.id, crate::container::furnace::visual_block(name))
+        } else {
+            (
+                crate::minecraft_data::item_for_block(stack.id).unwrap_or(stack.id),
+                stack.id,
+            )
+        };
+        let mut ent = ItemEntity::spawn_item(
+            item_id,
+            block_id,
+            stack.count as u32,
+            0,
+            0,
+            0,
+            &mut self.rng,
+        );
+        match &self.player {
+            Some(p) => {
+                let f = crate::entity::rand01(&mut self.rng) * 0.5;
+                let f1 = crate::entity::rand01(&mut self.rng) * std::f32::consts::TAU;
+                let eye_y = p.eye_position().y;
+                ent.position = Vector3::new(p.position.x, eye_y - 0.3, p.position.z);
+                ent.prev_position = ent.position;
+                ent.velocity = Vector3::new(-f1.sin() * f, 0.2, f1.cos() * f);
+                ent.pickup_delay = 40;
+            }
+            None => {
+                ent.position =
+                    Vector3::new(self.spawn_pos.x, self.spawn_pos.y, self.spawn_pos.z);
+                ent.prev_position = ent.position;
+            }
+        }
+        ent.meta = meta;
+        self.items.push(ent);
+    }
 }
 
 #[cfg(test)]

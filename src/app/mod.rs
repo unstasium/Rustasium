@@ -382,6 +382,7 @@ impl App {
         } else {
             0
         };
+        let mut xp_consumed = false;
         if let Some(player_pos) = self.player.as_ref().map(|p| p.position) {
             if let Ok(mut world) = self.world.lock() {
                 let entity = crate::world::game_event::GameEventEntity::living(
@@ -390,14 +391,54 @@ impl App {
                     true,
                     reward,
                 );
-                let _ = crate::world::game_event::emit_detailed(
+                let outcome = crate::world::game_event::emit_detailed(
                     &mut world,
                     crate::world::game_event::GameEvent::EntityDie,
                     [player_pos.x as f64, player_pos.y as f64, player_pos.z as f64],
                     crate::world::game_event::GameEventContext::default()
                         .with_entity(entity),
                 );
+                xp_consumed = outcome.experience_consumed;
             }
+        }
+        // `ServerPlayer.die` → `LivingEntity.dropAllDeathLoot` :
+        // `Player.dropEquipment` détruit d'abord les objets maudits
+        // (`Vanishing Curse`), puis `Inventory.dropAll` lâche chaque pile
+        // aléatoirement (`Player.drop(stack, true, false)`), et
+        // `dropExperience` (via `Player.getExperienceReward`) disperse en
+        // orbes `min(level × 7, 100)` XP — sauf si un catalyseur sculk les a
+        // consommés. Avec `keepInventory` ou en spectateur, l'inventaire et
+        // l'XP sont conservés (`ServerPlayer.restoreFrom`).
+        if !keep_inventory && !spectator {
+            let slots = self.inventory.slots.len();
+            for slot in 0..slots {
+                let stack = self.inventory.slots[slot];
+                if stack.is_empty() {
+                    continue;
+                }
+                let meta = self.inventory.take_meta(slot);
+                self.inventory.slots[slot] = crate::inventory::ItemStack::EMPTY;
+                let vanishing = meta
+                    .as_ref()
+                    .is_some_and(|m| m.level("vanishing_curse") > 0);
+                if vanishing {
+                    // `destroyVanishingCursedItems` : la pile est retirée sans
+                    // être lâchée.
+                    continue;
+                }
+                self.drop_item_stack_on_death(stack, meta);
+            }
+            self.inventory.hotbar_selected = 0;
+            if reward > 0 && !xp_consumed {
+                if let Some(pos) = self.player.as_ref().map(|p| p.position) {
+                    let mut rng = self.rng;
+                    let pos = cgmath::Vector3::new(pos.x, pos.y, pos.z);
+                    let orbs = crate::entity::xp_orb::award(reward, pos, &mut rng);
+                    self.rng = rng;
+                    crate::entity::xp_orb::spawn_xp_orbs(orbs);
+                }
+            }
+            self.worlds.experience = crate::entity::experience::Experience::default();
         }
         self.targeted_block = None;
         self.mining_target = None;
@@ -498,6 +539,89 @@ mod tests {
             crate::entity::health::PLAYER_MAX_HEALTH,
             "vie remise à plein"
         );
+    }
+
+    /// `ServerPlayer.die` : sans `keepInventory`, l'inventaire est lâché au
+    /// sol (`Player.drop(stack, true, false)` aléatoire), les objets portant
+    /// `vanishing_curse` sont détruits, l'XP devient `min(level × 7, 100)`
+    /// orbes puis est remise à zéro ; avec `keepInventory`, tout est conservé.
+    #[test]
+    fn mort_joueur_lache_inventaire_detruit_vanishing_et_rend_xp() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let item = |name: &str, count: u8| {
+            crate::inventory::ItemStack::new_item(
+                crate::minecraft_data::item_id_u16(name).expect("item Vanilla"),
+                count,
+            )
+        };
+        let kill = |app: &mut App| {
+            for _ in 0..12 {
+                if app.player_health.is_dead() {
+                    break;
+                }
+                app.player_health.apply_damage(2.0);
+                for _ in 0..crate::entity::health::HURT_INVULNERABILITY_TICKS {
+                    app.player_health.tick();
+                }
+            }
+            assert!(app.player_health.is_dead());
+            app.check_player_death();
+        };
+
+        crate::entity::xp_orb::clear_xp_orbs();
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(crate::physics::PlayerPhysics::new(Point3::new(8.5, 70.0, 8.5)));
+        app.inventory.slots[0] = item("diamond", 3);
+        app.inventory.slots[40] = item("shield", 1);
+        let mut cursed = crate::minecraft_data::ItemMeta::new();
+        assert!(cursed.add("vanishing_curse", 1));
+        assert!(cursed.add("protection", 4));
+        app.inventory.slots[36] = item("diamond_boots", 1);
+        app.inventory.set_meta(36, Some(cursed.clone()));
+        app.inventory.slots[10] = item("stone", 64);
+        app.worlds.experience.set_from_java(7, 0.25, 100);
+
+        kill(&mut app);
+        assert!(
+            app.inventory.slots.iter().all(|s| s.is_empty()),
+            "inventaire vidé après la chute"
+        );
+        assert_eq!(app.inventory.hotbar_selected, 0);
+        assert_eq!(app.items.len(), 3, "3 piles lâchées, bottes maudites détruites");
+        assert!(
+            !app.items.iter().any(|e| e.count == 1
+                && e.item_id == crate::minecraft_data::item_id_u16("diamond_boots").unwrap()),
+            "Vanishing Curse : la pièce maudite n'est pas lâchée"
+        );
+        assert_eq!(app.items.iter().map(|e| e.count).sum::<u32>(), 3 + 1 + 64);
+        assert!(
+            app.items.iter().all(|e| e.pickup_delay == 40),
+            "pickupDelay 40 ticks"
+        );
+        // `getExperienceReward` : 7 × 7 = 49 XP en orbes, niveau remis à 0.
+        let orbs_total: i32 = crate::entity::xp_orb::with_xp_orbs(|orbs| {
+            orbs.iter().map(|o| o.value).sum()
+        });
+        assert_eq!(orbs_total, 49);
+        assert_eq!(app.worlds.experience, Default::default());
+        crate::entity::xp_orb::clear_xp_orbs();
+
+        // `keepInventory` : inventaire et XP conservés, aucun drop.
+        let mut kept = App::new();
+        kept.audio = None;
+        kept.player = Some(crate::physics::PlayerPhysics::new(Point3::new(8.5, 70.0, 8.5)));
+        kept.game_rules.set("keepInventory", 1);
+        kept.inventory.slots[0] = item("diamond", 3);
+        kept.inventory.set_meta(36, Some(cursed));
+        kept.inventory.slots[36] = item("diamond_boots", 1);
+        kept.worlds.experience.set_from_java(7, 0.25, 100);
+        kill(&mut kept);
+        assert_eq!(kept.inventory.slots[0].count, 3, "pile conservée");
+        assert_eq!(kept.inventory.slots[36].count, 1, "armure conservée");
+        assert!(kept.items.is_empty(), "aucun lâcher avec keepInventory");
+        assert_eq!(kept.worlds.experience.level, 7, "XP conservée");
+        assert_eq!(crate::entity::xp_orb::xp_orb_count(), 0);
     }
 
     /// Horloge du monde (`doDaylightCycle`) et expiration de la météo
