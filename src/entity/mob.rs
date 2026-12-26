@@ -229,8 +229,9 @@
 //   - **calmar** : `SquidFleeGoal` (priorité 1) fuit le joueur **dans l'eau**
 //     (cible aquatique, vitesse ×3) ;
 //   - **mouton** : broute l'herbe (`EatBlockGoal.java:63-129`, 1/1000 par tick,
-//     1/50 bébé ; herbe → terre ; le garde `mobGriefing` n'est pas consulté,
-//     `Mob::tick` n'a pas accès aux règles — documenté) ;
+//     1/50 bébé ; herbe → terre sous `mobGriefing` ; `Mob::ate` émet
+//     `GameEvent.EAT`, `Sheep.ate` retire le `Sheared` et fait grandir le bébé
+//     de 60 s) ;
 //   - **poule** : `FloatGoal` priorité 0 (Chicken.java:208) — flotte ;
 //   - **poisson** : nage aléatoire en eau (`FishSwimGoal` = `RandomSwimmingGoal`,
 //     AbstractFish.java:186-197), cible d'eau à ≤ 10 blocs ±7.
@@ -24956,13 +24957,35 @@ impl Mob {
         None
     }
 
+    /// `Mob.ate()` (`Mob.java:243-245`) + surcharge `Sheep.ate()`
+    /// (`Sheep.java:346-352`) : émet `GameEvent.EAT` à la position du mob,
+    /// retire l'état tondu et fait avancer l'âge du bébé de 60 s (1200 ticks).
+    fn ate(&mut self, world: &mut World) {
+        crate::world::game_event::emit(
+            world,
+            crate::world::game_event::GameEvent::Eat,
+            [
+                self.position.x as f64,
+                self.position.y as f64,
+                self.position.z as f64,
+            ],
+            crate::world::game_event::GameEventContext::new(false, None),
+        );
+        if self.kind == MobKind::Sheep {
+            self.variants.sheep_sheared = Some(false);
+            if self.baby {
+                self.age_up(60, false);
+            }
+        }
+    }
+
     /// `EatBlockGoal.tick` (EatBlockGoal.java:106-129) : décompte de
     /// l'animation (20 ticks de but = 40 ticks de monde à cadence 1/2, l.
     /// 63/89) ; à `adjustedTickDelay(4)` = 2 (l. 108), herbe haute aux pieds
     /// détruite, sinon bloc d'herbe dessous → terre
-    /// (l. 110-125). Le garde `mobGriefing` (l. 111/119) n'est pas consulté
-    /// (`Mob::tick` n'avait pas accès aux règles lors du portage initial) et
-    /// `mob.ate()` (repousse de laine) n'est pas porté — documentés.
+    /// (l. 110-125). Les éditions du monde sont conditionnées à la règle
+    /// `mobGriefing` (l. 111/119) ; `mob.ate()` est appelé dans les deux cas
+    /// (`Self::ate` : événement `EAT`, laine repoussée, bébé agrandi).
     fn run_eat(&mut self, world: &mut World) {
         self.ai.eat_ticks = (self.ai.eat_ticks - 1).max(0);
         let eat_at_tick = ai::adjusted_tick_delay(Goal::EatBlock.requires_update_every_tick(), 4);
@@ -24973,9 +24996,15 @@ impl Mob {
         let y = self.position.y.floor() as i32;
         let z = self.position.z.floor() as i32;
         if world.get_block_world(x, y, z) == BLOCK_GRASS_PLANT {
-            world.set_block_world(x, y, z, BLOCK_AIR);
+            if self.mob_griefing {
+                world.set_block_world(x, y, z, BLOCK_AIR);
+            }
+            self.ate(world);
         } else if world.get_block_world(x, y - 1, z) == BLOCK_GRASS_BLOCK {
-            world.set_block_world(x, y - 1, z, BLOCK_DIRT);
+            if self.mob_griefing {
+                world.set_block_world(x, y - 1, z, BLOCK_DIRT);
+            }
+            self.ate(world);
         }
     }
 
@@ -28479,6 +28508,7 @@ mod tests {
         let mut world = flat_world();
         world.set_block_world(8, 299, 8, BLOCK_GRASS_BLOCK);
         let mut mob = spawn_mob(MobKind::Sheep, 8.5, 300.0, 8.5);
+        mob.variants.sheep_sheared = Some(true);
         // `EatBlockGoal` n'exige pas de tick par tick : `start()` pose
         // `eatAnimationTick = adjustedTickDelay(40)` = 20 et le but n'est
         // tické qu'aux ticks complets du sélecteur (1 tick de but / 2 ticks
@@ -28495,6 +28525,11 @@ mod tests {
             BLOCK_DIRT,
             "l'herbe mangée devient de la terre"
         );
+        assert_eq!(
+            mob.variants.sheep_sheared,
+            Some(false),
+            "Sheep.ate() fait repousser la laine"
+        );
 
         // Herbe haute aux pieds (`Blocks.GRASS` = BLOCK_GRASS_PLANT) : détruite.
         let mut world = flat_world();
@@ -28506,6 +28541,32 @@ mod tests {
             mob.goal_tick(&mut world, Goal::EatBlock, None, false, false, DEFAULT_DIFFICULTY, &EntityView::default());
         }
         assert_eq!(world.get_block_world(8, 300, 8), BLOCK_AIR);
+    }
+
+    /// `EatBlockGoal.tick` : sans `mobGriefing`, le bloc n'est pas modifié mais
+    /// `mob.ate()` s'exécute quand même (`Sheep.ate` agrandit le bébé de 60 s
+    /// et retire `Sheared`).
+    #[test]
+    fn mouton_bebe_mange_sans_mob_griefing() {
+        let mut world = flat_world();
+        world.set_block_world(8, 299, 8, BLOCK_GRASS_BLOCK);
+        let mut mob = spawn_mob(MobKind::Sheep, 8.5, 300.0, 8.5);
+        mob.set_baby(true);
+        mob.mob_griefing = false;
+        mob.variants.sheep_sheared = Some(true);
+        let age_before = mob.get_age();
+        assert!(age_before < 0, "bébé : âge négatif");
+        mob.goal_start(&world, Goal::EatBlock, None, false, &EntityView::default());
+        for _ in 0..EAT_ANIMATION_TICKS {
+            mob.goal_tick(&mut world, Goal::EatBlock, None, false, false, DEFAULT_DIFFICULTY, &EntityView::default());
+        }
+        assert_eq!(
+            world.get_block_world(8, 299, 8),
+            BLOCK_GRASS_BLOCK,
+            "mobGriefing=false : herbe intacte"
+        );
+        assert_eq!(mob.get_age(), age_before + 60 * 20, "bébé grandi de 60 s");
+        assert_eq!(mob.variants.sheep_sheared, Some(false));
     }
 
     /// **Squelette** : le tir (`RangedBowAttackGoal`, AbstractSkeleton.java:50)

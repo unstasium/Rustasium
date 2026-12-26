@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Mouton : `Mob.ate()` (laine repoussée, bébé grandi) et `mobGriefing`
+- **`Mob::ate()`** (`entity/mob.rs`) : émet `GameEvent.EAT` à la position du
+  mob (entendu par les capteurs sculk/wither) ; surcharge `Sheep.ate` :
+  retire `Sheared` (`sheep_sheared = Some(false)`) et, pour un bébé, avance
+  l'âge de 60 s (`age_up(60, false)`).
+- **`EatBlockGoal.tick`** : la destruction de l'herbe haute et la conversion
+  herbe → terre sont désormais conditionnées à `mob_griefing` (règle
+  `mobGriefing`) ; `mob.ate()` reste appelé dans les deux cas comme Vanilla.
+- **Écarts documentés** : `levelEvent(2001)` (son/particules de casse) et
+  `GameEvent.EAT` porte un contexte sans entité source (pas d'identité d'entité
+  dans `GameEventContext`).
+- **Tests** : `mouton_mange_l_herbe` vérifie la repousse de laine,
+  `mouton_bebe_mange_sans_mob_griefing` (bloc intact, âge +1200 ticks, laine
+  repoussée) ; suite `entity::mob` ciblée verte.
+
 ### Moteur : mesher accéléré (état unique par voxel et émission de lumière rapide)
 - **Extraction greedy** (`world/mesher/greedy.rs`) : `greedy_2d_slice` lit
   l'état une seule fois par voxel (`ctx.state`), en dérive le bloc
