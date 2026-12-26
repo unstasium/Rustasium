@@ -216,28 +216,154 @@ impl GreedyMesher {
 
     /// Maille toutes les sections d'une colonne en résolvant les teintes de
     /// biome **une seule fois** (au lieu d'une fois par section).
+    ///
+    /// Les sections sont traitées par **fenêtre** de [`RUN_SECTIONS`] (celle
+    /// qui définit la fusion des runs verticaux) : la fenêtre de 64 blocs est
+    /// scannée **une seule fois** par face (les quads sont répartis vers la
+    /// section de leur `y` de départ) au lieu d'être rescannée pour chacune
+    /// des [`RUN_SECTIONS`] sections. Le résultat par section est identique
+    /// octet pour octet à `mesh_section_with_borders` appelé section par
+    /// section (même ordre de quads, même origine, mêmes fluides/modèles).
     pub fn mesh_column_sections(
         chunk: &Chunk,
         nb: &NeighborBorders,
     ) -> Vec<(u8, Option<GreedyMesh>)> {
         let tints = ChunkBiomeTints::new(chunk, world_seed().map(|s| s as i64));
-        (0..(CHUNK_SIZE_Y / SECTION_SIZE) as u8)
-            .map(|sy| {
-                if chunk.section_is_empty(sy as usize) {
-                    (sy, None)
+        let total_sections = CHUNK_SIZE_Y / SECTION_SIZE;
+        let mut out = Vec::with_capacity(total_sections);
+        let mut sy_first = 0usize;
+        while sy_first < total_sections {
+            let count = RUN_SECTIONS.min(total_sections - sy_first);
+            out.extend(Self::mesh_window_sections(
+                chunk, nb, sy_first, count, &tints,
+            ));
+            sy_first += RUN_SECTIONS;
+        }
+        out
+    }
+
+    /// Maille `count` sections consécutives à partir de `sy_first` en un
+    /// unique balayage de la fenêtre (voir [`Self::mesh_column_sections`]).
+    fn mesh_window_sections(
+        chunk: &Chunk,
+        nb: &NeighborBorders,
+        sy_first: usize,
+        count: usize,
+        tints: &ChunkBiomeTints,
+    ) -> Vec<(u8, Option<GreedyMesh>)> {
+        let scan_start = sy_first * SECTION_SIZE;
+        let scan_end = ((sy_first + count) * SECTION_SIZE).min(CHUNK_SIZE_Y);
+        let mut bufs: Vec<Option<MeshBuffers>> = (0..count)
+            .map(|i| {
+                if chunk.section_is_empty(sy_first + i) {
+                    None
                 } else {
-                    let (scan_start, scan_end) = section_scan_range(sy as usize);
-                    let start = sy as usize * SECTION_SIZE;
-                    let end = (start + SECTION_SIZE).min(CHUNK_SIZE_Y);
-                    (
-                        sy,
-                        Some(Self::mesh_range_with_tints(
-                            chunk, nb, scan_start, scan_end, start, end, &tints,
-                        )),
-                    )
+                    let y_start = (sy_first + i) * SECTION_SIZE;
+                    Some(MeshBuffers::new([
+                        chunk.chunk_x as f32 * CHUNK_SIZE_X as f32,
+                        y_start as f32,
+                        chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
+                    ]))
                 }
             })
-            .collect()
+            .collect();
+        let ctx = MeshCtx {
+            chunk,
+            nb,
+            origin: [
+                chunk.chunk_x as f32 * CHUNK_SIZE_X as f32,
+                scan_start as f32,
+                chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
+            ],
+        };
+        let mut quads = greedy::take_quads_scratch();
+        for &face in &Face::ALL {
+            Self::extract_quads(
+                &ctx, face, tints, &mut quads, scan_start, scan_end, scan_start, scan_end,
+            );
+            for quad in &quads {
+                let qy = quad.1;
+                let section = qy / SECTION_SIZE;
+                if qy >= scan_start && qy < scan_end && section >= sy_first {
+                    let rel = section - sy_first;
+                    if let Some(b) = bufs.get_mut(rel).and_then(|b| b.as_mut()) {
+                        b.push_greedy_quad(chunk, face, quad);
+                    }
+                }
+            }
+        }
+        greedy::return_quads_scratch(quads);
+
+        let mut out = Vec::with_capacity(count);
+        for (i, buf) in bufs.iter_mut().enumerate() {
+            let sy = sy_first + i;
+            let Some(b) = buf.as_mut() else {
+                out.push((sy as u8, None));
+                continue;
+            };
+            let y_start = sy * SECTION_SIZE;
+            let y_end = (y_start + SECTION_SIZE).min(CHUNK_SIZE_Y);
+            let sec_ctx = MeshCtx {
+                chunk,
+                nb,
+                origin: b.origin,
+            };
+            Self::emit_section_extras(&sec_ctx, tints, y_start, y_end, b);
+            let finished = std::mem::take(b).finish();
+            out.push((sy as u8, Some(finished)));
+        }
+        out
+    }
+
+    /// Fluides et blocs non cubiques d'une section (après les quads greedy).
+    fn emit_section_extras(
+        ctx: &MeshCtx,
+        tints: &ChunkBiomeTints,
+        y_start: usize,
+        y_end: usize,
+        b: &mut MeshBuffers,
+    ) {
+        Self::emit_fluid_blocks(
+            ctx,
+            tints,
+            y_start,
+            y_end,
+            &mut b.transparent_vertices,
+            &mut b.transparent_indices,
+        );
+        for y in y_start..y_end {
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    let state = ctx.state(x as i32, y as i32, z as i32);
+                    let id = block_of_state(state);
+                    if is_non_cube(id) {
+                        let mut layer = render_layer(id);
+                        if layer == crate::registry::RenderLayer::Solid && is_cross(id) {
+                            layer = crate::registry::RenderLayer::Cutout;
+                        }
+                        let alpha_test = !matches!(
+                            layer,
+                            crate::registry::RenderLayer::Solid
+                                | crate::registry::RenderLayer::Translucent
+                        );
+                        let (verts, inds) = match layer {
+                            crate::registry::RenderLayer::Translucent => {
+                                (&mut b.transparent_vertices, &mut b.transparent_indices)
+                            }
+                            crate::registry::RenderLayer::Cutout => {
+                                (&mut b.cutout_vertices, &mut b.cutout_indices)
+                            }
+                            _ => (&mut b.opaque_vertices, &mut b.opaque_indices),
+                        };
+                        let first = verts.len();
+                        Self::emit_model_block(ctx, x, y, z, state, tints, verts, inds);
+                        for v in &mut verts[first..] {
+                            v.set_alpha_test(alpha_test);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn mesh_range_with_seed(
@@ -271,13 +397,7 @@ impl GreedyMesher {
             chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
         ];
         let ctx = MeshCtx { chunk, nb, origin };
-        let mut opaque_vertices = Vec::new();
-        let mut opaque_indices = Vec::new();
-        let mut cutout_vertices = Vec::new();
-        let mut cutout_indices = Vec::new();
-        let mut transparent_vertices = Vec::new();
-        let mut transparent_indices = Vec::new();
-        let mut quad_count = 0;
+        let mut buffers = MeshBuffers::new(origin);
 
         // Les quads temporaires sont repris au scratch du thread puis rendus à
         // la fin de la boucle : leur capacité est conservée d'un chunk à l'autre.
@@ -286,205 +406,188 @@ impl GreedyMesher {
             Self::extract_quads(
                 &ctx, face, &tints, &mut quads, scan_start, scan_end, y_start, y_end,
             );
-
-            for &quad in &quads {
-                let (x, y, z, w, h, state, block_id, tint, ao_corners, light_corners) = quad;
-
-                // Couche Vanilla (`ItemBlockRenderTypes`) : cutout sans mips,
-                // cutout mipped/opaque avec mips, translucide trié.
-                let layer = render_layer(block_id);
-
-                // Obtenir les UVs pour ce bloc et cette face (vraies textures depuis l'atlas).
-                // Les blocs dont les variantes sont **tournées** (bûches `axis=x/z`,
-                // fourneaux `facing`…) remappent leurs textures par état ; les
-                // autres gardent strictement les faces du bloc (aucun changement).
-                let face_name = face_to_atlas_name(face);
-                let uvs = if state != default_state(block_id)
-                    && models::block_has_rotated_variants(block_id)
-                {
-                    state_face_uv(state, face).or_else(|| block_atlas_uv(block_id, face_name))
-                } else {
-                    block_atlas_uv(block_id, face_name)
-                }
-                .unwrap_or_else(|| UvRect::new(0, 0, 16, 16, 4096, 4096));
-
-                // Calculer les 4 coins du quad selon la face avec offset monde du chunk
-                let (v0, v1, v2, v3) = Self::quad_corners(ctx.chunk, face, x, y, z, w, h);
-
-                // UVs LOCALES du quad (0..1), le shader se charge du tiling via quad_size
-                let quad_uvs: [[f32; 2]; 4] = [
-                    [0.0, 1.0], // v0 - coin bas-gauche
-                    [1.0, 1.0], // v1 - coin bas-droit
-                    [1.0, 0.0], // v2 - coin haut-droit
-                    [0.0, 0.0], // v3 - coin haut-gauche
-                ];
-
-                // Données pour l'atlas et le tiling dans le shader
-                let atlas_uv_min = [uvs.u_min, uvs.v_min];
-                let atlas_uv_max = [uvs.u_max, uvs.v_max];
-
-                // Teinte biome de la face (calculée par colonne par
-                // `extract_quads`, cf. `biome_color::ChunkBiomeTints`).
-
-                // Choix de la diagonale de triangulation pour éviter l'anisotropie de l'AO
-                let (tri_a, tri_b, tri_c, tri_d) =
-                    if ao_corners[0] + ao_corners[2] > ao_corners[1] + ao_corners[3] {
-                        // Diagonale 0-2
-                        (0, 1, 2, 3)
-                    } else {
-                        // Diagonale 1-3
-                        (1, 2, 3, 0)
-                    };
-
-                // Helper pour ajouter un quad au bon buffer
-                let corners = [v0, v1, v2, v3];
-                // `RenderType` Java : le test d'alpha n'existe que pour
-                // `cutout`/`cutout_mipped`. `solid` (feuilles en Fast) écrit
-                // tous les texels, sans seuil.
-                let alpha_test = !matches!(
-                    layer,
-                    crate::registry::RenderLayer::Solid
-                        | crate::registry::RenderLayer::Translucent
-                );
-                let add_quad =
-                    |vertices: &mut Vec<GreedyVertex>, indices: &mut Vec<u32>, base: u32| {
-                        for (k, corner) in corners.iter().enumerate() {
-                            let mut v = GreedyVertex::new_packed_light_at(
-                                ctx.origin,
-                                *corner,
-                                quad_uvs[k],
-                                atlas_uv_min,
-                                atlas_uv_max,
-                                tint,
-                                ao_corners[k],
-                                light_corners[k],
-                                block_id,
-                                face as u8,
-                                [w, h],
-                            );
-                            v.set_alpha_test(alpha_test);
-                            vertices.push(v);
-                        }
-
-                        indices.extend_from_slice(&[
-                            base + tri_a,
-                            base + tri_b,
-                            base + tri_c,
-                            base + tri_a,
-                            base + tri_c,
-                            base + tri_d,
-                        ]);
-                    };
-
-                match layer {
-                    crate::registry::RenderLayer::Translucent => {
-                        let base = transparent_vertices.len() as u32;
-                        add_quad(&mut transparent_vertices, &mut transparent_indices, base);
-                    }
-                    crate::registry::RenderLayer::Cutout => {
-                        let base = cutout_vertices.len() as u32;
-                        add_quad(&mut cutout_vertices, &mut cutout_indices, base);
-                    }
-                    // Solid + CutoutMipped partagent la passe opaque (mips).
-                    _ => {
-                        let base = opaque_vertices.len() as u32;
-                        add_quad(&mut opaque_vertices, &mut opaque_indices, base);
-                    }
-                }
-
-                quad_count += 1;
+            for quad in &quads {
+                buffers.push_greedy_quad(chunk, face, quad);
             }
         }
         greedy::return_quads_scratch(quads);
+        Self::emit_section_extras(&ctx, tints, y_start, y_end, &mut buffers);
+        buffers.finish()
+    }
+}
 
-        // ===== Fluides : surfaces à hauteur variable =====
-        // L'eau et la lave sont exclues du greedy (ci-dessus) : elles sont
-        // émises ici avec la hauteur de surface Vanilla (source 8/9,
-        // `level` n → (8-n)/9) et le moyennage aux coins. L'eau prend la
-        // couleur du biome de la colonne.
-        Self::emit_fluid_blocks(
-            &ctx,
-            &tints,
-            y_start,
-            y_end,
-            &mut transparent_vertices,
-            &mut transparent_indices,
-        );
+/// Tampons de sortie d'**une** section (`origin` = coin monde de la section).
+struct MeshBuffers {
+    origin: [f32; 3],
+    opaque_vertices: Vec<GreedyVertex>,
+    opaque_indices: Vec<u32>,
+    cutout_vertices: Vec<GreedyVertex>,
+    cutout_indices: Vec<u32>,
+    transparent_vertices: Vec<GreedyVertex>,
+    transparent_indices: Vec<u32>,
+    quad_count: usize,
+}
 
-        // ===== Blocs non-cubiques (escaliers, dalles, croix) via modèles JSON =====
-        // La variante est choisie par **état** (facing/half/shape/axis…), avec sa
-        // rotation de blockstate. Les sommets du modèle (émis par `models.rs`)
-        // naissent en plein ciel : leur lumière est **remplie ici** avec la
-        // cellule du bloc (simplification documentée : pas d'échantillonnage par
-        // sommet comme le greedy, `models.rs` n'est pas modifié).
-        for y in y_start..y_end {
-            for z in 0..CHUNK_SIZE_Z {
-                for x in 0..CHUNK_SIZE_X {
-                    let state = ctx.state(x as i32, y as i32, z as i32);
-                    let id = block_of_state(state);
-                    if is_non_cube(id) {
-                        // Modèles : même routage que les cubes. Les croix
-                        // (plantes/fleurs) sont `cutout` Vanilla même si le nom
-                        // n'est pas dans la table explicite.
-                        let mut layer = render_layer(id);
-                        if layer == crate::registry::RenderLayer::Solid && is_cross(id) {
-                            layer = crate::registry::RenderLayer::Cutout;
-                        }
-                        let alpha_test = !matches!(
-                            layer,
-                            crate::registry::RenderLayer::Solid
-                                | crate::registry::RenderLayer::Translucent
-                        );
-                        let (verts, inds) = match layer {
-                            crate::registry::RenderLayer::Translucent => {
-                                (&mut transparent_vertices, &mut transparent_indices)
-                            }
-                            crate::registry::RenderLayer::Cutout => {
-                                (&mut cutout_vertices, &mut cutout_indices)
-                            }
-                            _ => (&mut opaque_vertices, &mut opaque_indices),
-                        };
-                        // `models.rs` échantillonne la lumière par sommet
-                        // (`face_light`) : aucune surcharge ici.
-                        let first = verts.len();
-                        Self::emit_model_block(
-                            &ctx, x, y, z, state, &tints, verts, inds,
-                        );
-                        for v in &mut verts[first..] {
-                            v.set_alpha_test(alpha_test);
-                        }
-                    }
-                }
-            }
-        }
+impl Default for MeshBuffers {
+    fn default() -> Self {
+        Self::new([0.0; 3])
+    }
+}
 
-        let opaque_triangle_count = opaque_indices.len() / 3;
-        let cutout_triangle_count = cutout_indices.len() / 3;
-        let transparent_triangle_count = transparent_indices.len() / 3;
-
-        GreedyMesh {
+impl MeshBuffers {
+    fn new(origin: [f32; 3]) -> Self {
+        Self {
             origin,
-            opaque_vertex_count: opaque_vertices.len(),
-            opaque_indices,
+            opaque_vertices: Vec::new(),
+            opaque_indices: Vec::new(),
+            cutout_vertices: Vec::new(),
+            cutout_indices: Vec::new(),
+            transparent_vertices: Vec::new(),
+            transparent_indices: Vec::new(),
+            quad_count: 0,
+        }
+    }
+
+    fn finish(mut self) -> GreedyMesh {
+        let opaque_triangle_count = self.opaque_indices.len() / 3;
+        let cutout_triangle_count = self.cutout_indices.len() / 3;
+        let transparent_triangle_count = self.transparent_indices.len() / 3;
+        let vertex_count = self.opaque_vertices.len()
+            + self.cutout_vertices.len()
+            + self.transparent_vertices.len();
+        GreedyMesh {
+            origin: self.origin,
+            opaque_vertex_count: self.opaque_vertices.len(),
             opaque_triangle_count,
-            cutout_vertex_count: cutout_vertices.len(),
-            cutout_indices,
+            cutout_vertex_count: self.cutout_vertices.len(),
             cutout_triangle_count,
-            transparent_vertex_count: transparent_vertices.len(),
-            transparent_indices,
+            transparent_vertex_count: self.transparent_vertices.len(),
             transparent_triangle_count,
-            vertex_count: opaque_vertices.len()
-                + cutout_vertices.len()
-                + transparent_vertices.len(),
+            vertex_count,
             triangle_count: opaque_triangle_count
                 + cutout_triangle_count
                 + transparent_triangle_count,
-            quad_count,
-            // Pour compatibilité avec l'ancien code
-            opaque_vertices,
-            cutout_vertices,
-            transparent_vertices,
+            quad_count: self.quad_count,
+            opaque_indices: std::mem::take(&mut self.opaque_indices),
+            cutout_indices: std::mem::take(&mut self.cutout_indices),
+            transparent_indices: std::mem::take(&mut self.transparent_indices),
+            opaque_vertices: std::mem::take(&mut self.opaque_vertices),
+            cutout_vertices: std::mem::take(&mut self.cutout_vertices),
+            transparent_vertices: std::mem::take(&mut self.transparent_vertices),
         }
+    }
+
+    /// Convertit un quad greedy (face + état/teinte/AO/lumière) en 4 sommets
+    /// et 6 indices dans la couche Vanilla appropriée.
+    fn push_greedy_quad(
+        &mut self,
+        chunk: &Chunk,
+        face: Face,
+        quad: &greedy::GreedyQuad,
+    ) {
+        let (x, y, z, w, h, state, block_id, tint, ao_corners, light_corners) = *quad;
+
+        // Couche Vanilla (`ItemBlockRenderTypes`) : cutout sans mips,
+        // cutout mipped/opaque avec mips, translucide trié.
+        let layer = render_layer(block_id);
+
+        // Obtenir les UVs pour ce bloc et cette face (vraies textures depuis l'atlas).
+        // Les blocs dont les variantes sont **tournées** (bûches `axis=x/z`,
+        // fourneaux `facing`…) remappent leurs textures par état ; les
+        // autres gardent strictement les faces du bloc (aucun changement).
+        let face_name = face_to_atlas_name(face);
+        let uvs = if state != default_state(block_id)
+            && models::block_has_rotated_variants(block_id)
+        {
+            state_face_uv(state, face).or_else(|| block_atlas_uv(block_id, face_name))
+        } else {
+            block_atlas_uv(block_id, face_name)
+        }
+        .unwrap_or_else(|| UvRect::new(0, 0, 16, 16, 4096, 4096));
+
+        // Calculer les 4 coins du quad selon la face avec offset monde du chunk
+        let (v0, v1, v2, v3) = GreedyMesher::quad_corners(chunk, face, x, y, z, w, h);
+
+        // UVs LOCALES du quad (0..1), le shader se charge du tiling via quad_size
+        let quad_uvs: [[f32; 2]; 4] = [
+            [0.0, 1.0], // v0 - coin bas-gauche
+            [1.0, 1.0], // v1 - coin bas-droit
+            [1.0, 0.0], // v2 - coin haut-droit
+            [0.0, 0.0], // v3 - coin haut-gauche
+        ];
+
+        // Données pour l'atlas et le tiling dans le shader
+        let atlas_uv_min = [uvs.u_min, uvs.v_min];
+        let atlas_uv_max = [uvs.u_max, uvs.v_max];
+
+        // Choix de la diagonale de triangulation pour éviter l'anisotropie de l'AO
+        let (tri_a, tri_b, tri_c, tri_d) =
+            if ao_corners[0] + ao_corners[2] > ao_corners[1] + ao_corners[3] {
+                // Diagonale 0-2
+                (0, 1, 2, 3)
+            } else {
+                // Diagonale 1-3
+                (1, 2, 3, 0)
+            };
+
+        let corners = [v0, v1, v2, v3];
+        // `RenderType` Java : le test d'alpha n'existe que pour
+        // `cutout`/`cutout_mipped`. `solid` (feuilles en Fast) écrit
+        // tous les texels, sans seuil.
+        let alpha_test = !matches!(
+            layer,
+            crate::registry::RenderLayer::Solid | crate::registry::RenderLayer::Translucent
+        );
+        let add_quad = |vertices: &mut Vec<GreedyVertex>, indices: &mut Vec<u32>, base: u32| {
+            for (k, corner) in corners.iter().enumerate() {
+                let mut v = GreedyVertex::new_packed_light_at(
+                    self.origin,
+                    *corner,
+                    quad_uvs[k],
+                    atlas_uv_min,
+                    atlas_uv_max,
+                    tint,
+                    ao_corners[k],
+                    light_corners[k],
+                    block_id,
+                    face as u8,
+                    [w, h],
+                );
+                v.set_alpha_test(alpha_test);
+                vertices.push(v);
+            }
+
+            indices.extend_from_slice(&[
+                base + tri_a,
+                base + tri_b,
+                base + tri_c,
+                base + tri_a,
+                base + tri_c,
+                base + tri_d,
+            ]);
+        };
+
+        match layer {
+            crate::registry::RenderLayer::Translucent => {
+                let base = self.transparent_vertices.len() as u32;
+                add_quad(
+                    &mut self.transparent_vertices,
+                    &mut self.transparent_indices,
+                    base,
+                );
+            }
+            crate::registry::RenderLayer::Cutout => {
+                let base = self.cutout_vertices.len() as u32;
+                add_quad(&mut self.cutout_vertices, &mut self.cutout_indices, base);
+            }
+            // Solid + CutoutMipped partagent la passe opaque (mips).
+            _ => {
+                let base = self.opaque_vertices.len() as u32;
+                add_quad(&mut self.opaque_vertices, &mut self.opaque_indices, base);
+            }
+        }
+
+        self.quad_count += 1;
     }
 }
 
@@ -731,6 +834,69 @@ mod tests {
             best.as_secs_f64() * 1000.0 / 16.0
         );
         assert!(best_quads > 0, "colonnes non vides");
+    }
+
+    /// `mesh_column_sections` (fenêtres scannées une seule fois) produit
+    /// exactement les mêmes meshes par section que `mesh_section_with_borders`
+    /// appelé section par section : mêmes sommets, indices, compteurs et
+    /// origines (runs verticaux à cheval sur plusieurs sections compris).
+    #[test]
+    fn mesh_column_sections_identique_aux_sections_isolees() {
+        data();
+        let mut world = World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        let mut chunk = arc.lock().unwrap();
+        // Tour de pierre sur 4 sections pour garantir des runs verticaux
+        // fusionnés à cheval sur les fenêtres, et de l'eau/plantes/bois pour
+        // couvrir fluides et blocs non cubiques.
+        for y in 20..84 {
+            chunk.set_block(4, y, 4, crate::world::chunk::BLOCK_STONE);
+        }
+        chunk.set_block(5, 64, 4, crate::world::chunk::BLOCK_OAK_LOG);
+        chunk.set_block(6, 64, 4, crate::world::chunk::BLOCK_DANDELION);
+        chunk.set_block(7, 64, 4, crate::world::chunk::BLOCK_WATER);
+        let nb = NeighborBorders::default();
+        let column = GreedyMesher::mesh_column_sections(&chunk, &nb);
+        assert_eq!(column.len(), CHUNK_SIZE_Y / SECTION_SIZE);
+        let mut non_empty = 0usize;
+        for (sy, mesh) in column {
+            let single = if chunk.section_is_empty(sy as usize) {
+                None
+            } else {
+                Some(GreedyMesher::mesh_section_with_borders(&chunk, &nb, sy))
+            };
+            match (mesh, single) {
+                (None, None) => {}
+                (Some(a), Some(b)) => {
+                    non_empty += 1;
+                    assert_eq!(a.origin, b.origin, "origine section {sy}");
+                    assert_eq!(
+                        a.opaque_vertices, b.opaque_vertices,
+                        "sommets opaques section {sy}"
+                    );
+                    assert_eq!(a.opaque_indices, b.opaque_indices, "indices opaques {sy}");
+                    assert_eq!(a.cutout_vertices, b.cutout_vertices, "sommets cutout {sy}");
+                    assert_eq!(a.cutout_indices, b.cutout_indices, "indices cutout {sy}");
+                    assert_eq!(
+                        a.transparent_vertices, b.transparent_vertices,
+                        "sommets transparents {sy}"
+                    );
+                    assert_eq!(
+                        a.transparent_indices, b.transparent_indices,
+                        "indices transparents {sy}"
+                    );
+                    assert_eq!(a.quad_count, b.quad_count, "quads section {sy}");
+                    assert_eq!(a.vertex_count, b.vertex_count);
+                    assert_eq!(a.triangle_count, b.triangle_count);
+                }
+                (a, b) => panic!(
+                    "section {sy} : column_sections vide={} / section isolée vide={}",
+                    a.is_none(),
+                    b.is_none()
+                ),
+            }
+        }
+        assert!(non_empty >= 3, "plusieurs sections non vides attendues : {non_empty}");
     }
 
     /// Les surcharges `/fillbiome` d'un chunk remplacent le biome du générateur

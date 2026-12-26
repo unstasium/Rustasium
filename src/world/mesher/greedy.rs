@@ -741,7 +741,9 @@ impl MeshCtx<'_> {
         let in_x = x >= 0 && x < CHUNK_SIZE_X as i32;
         let in_z = z >= 0 && z < CHUNK_SIZE_Z as i32;
         if in_x && in_z {
-            return self.chunk.get_block(x as usize, y as usize, z as usize);
+            return self
+                .chunk
+                .block_in_bounds(x as usize, y as usize, z as usize);
         }
         if in_x {
             // Ligne z du voisin (index [x * CHUNK_SIZE_Y + y]).
@@ -781,9 +783,29 @@ impl MeshCtx<'_> {
         let in_x = x >= 0 && x < CHUNK_SIZE_X as i32;
         let in_z = z >= 0 && z < CHUNK_SIZE_Z as i32;
         if in_x && in_z {
-            return self.chunk.get_state(x as usize, y as usize, z as usize);
+            return self
+                .chunk
+                .state_in_bounds(x as usize, y as usize, z as usize);
         }
         crate::world::block::default_state(self.block(x, y, z))
+    }
+
+    /// **État et bloc** d'une cellule locale en une seule lecture de palette
+    /// (chemin chaud de `greedy_2d_slice` : évite un `block_of_state` séparé).
+    #[inline]
+    pub fn state_and_block(&self, x: i32, y: i32, z: i32) -> (u16, u16) {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return (0, BLOCK_AIR);
+        }
+        let in_x = x >= 0 && x < CHUNK_SIZE_X as i32;
+        let in_z = z >= 0 && z < CHUNK_SIZE_Z as i32;
+        if in_x && in_z {
+            return self
+                .chunk
+                .state_and_block_in_bounds(x as usize, y as usize, z as usize);
+        }
+        let block = self.block(x, y, z);
+        (crate::world::block::default_state(block), block)
     }
 
     /// Bloc opaque pour l'AO (l'eau, le verre et les feuilles ne le sont pas ;
@@ -807,7 +829,9 @@ impl MeshCtx<'_> {
         let in_x = x >= 0 && x < CHUNK_SIZE_X as i32;
         let in_z = z >= 0 && z < CHUNK_SIZE_Z as i32;
         if in_x && in_z {
-            return self.chunk.get_light(x as usize, y as usize, z as usize);
+            return self
+                .chunk
+                .light_in_bounds(x as usize, y as usize, z as usize);
         }
         if in_x {
             let idx = x as usize * CHUNK_SIZE_Y + y as usize;
@@ -1208,8 +1232,7 @@ impl GreedyMesher {
                 let (xi, yi, zi) = (x as i32, y as i32, z as i32);
                 // Un seul accès au chunk par voxel : l'état donne le bloc et le
                 // fluide (`FluidKind::of_block` = comparaison eau/lave).
-                let state = ctx.state(xi, yi, zi);
-                let block_id = block_of_state(state);
+                let (state, block_id) = ctx.state_and_block(xi, yi, zi);
 
                 // Les fluides sont exclus du greedy : ils sont émis à hauteur
                 // variable par la passe fluide (`mesher::fluid`).

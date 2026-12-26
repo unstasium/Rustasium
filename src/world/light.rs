@@ -112,9 +112,63 @@ pub fn block_light_emission(block_id: u16) -> u8 {
         .unwrap_or(0)
 }
 
+/// Tables denses par **état** : `(filtre, émission)` précalculés une fois
+/// pour tous les états connus du registre (`state_count()`). Le mesher appelle
+/// `state_light_emission` pour chaque cellule voisine de chaque face : sans ce
+/// cache, chaque appel relisait `block_of_state`, `block_by_id` et — pour les
+/// fourneaux/lampe — la propriété `lit`. Si le registre n'est pas installé
+/// (données absentes, tests anciens), on retombe sur le calcul direct.
+static STATE_LIGHT_TABLES: std::sync::OnceLock<Vec<(u8, u8)>> = std::sync::OnceLock::new();
+
+#[inline]
+fn state_light_tables() -> Option<&'static [(u8, u8)]> {
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        return None;
+    }
+    let table = STATE_LIGHT_TABLES.get_or_init(|| {
+        (0..count)
+            .map(|state| {
+                let s = state as u16;
+                let block = block_of_state(s);
+                let filter = block_light_filter(block);
+                let base = block_light_emission(block);
+                let emission = match block {
+                    BLOCK_FURNACE | BLOCK_SMOKER | BLOCK_BLAST_FURNACE => {
+                        if property(s, "lit") == Some("true") {
+                            base.max(13)
+                        } else {
+                            base
+                        }
+                    }
+                    BLOCK_REDSTONE_LAMP => {
+                        if property(s, "lit") == Some("true") {
+                            base.max(15)
+                        } else {
+                            base
+                        }
+                    }
+                    _ => base,
+                };
+                (filter, emission)
+            })
+            .collect()
+    });
+    if table.len() == count {
+        Some(table)
+    } else {
+        None
+    }
+}
+
 /// Filtre de lumière d'un **état** : le filtre est porté par le bloc.
 #[inline]
 pub fn state_light_filter(state: u16) -> u8 {
+    if let Some(t) = state_light_tables() {
+        if let Some(&(filter, _)) = t.get(state as usize) {
+            return filter;
+        }
+    }
     block_light_filter(block_of_state(state))
 }
 
@@ -122,7 +176,13 @@ pub fn state_light_filter(state: u16) -> u8 {
 /// table par bloc, plus les émissions variables par état de 1.20.1 —
 /// `AbstractFurnaceBlock`/`RedstoneLampBlock` (`litBlockEmission(13/15)`,
 /// `lit=true`). `blocks.json` ne donne que l'état par défaut (éteint).
+#[inline]
 pub fn state_light_emission(state: u16) -> u8 {
+    if let Some(t) = state_light_tables() {
+        if let Some(&(_, emission)) = t.get(state as usize) {
+            return emission;
+        }
+    }
     let block = block_of_state(state);
     let base = block_light_emission(block);
     // Seuls quatre blocs ont une émission dépendante de l'état (`lit=true`) :
@@ -1537,6 +1597,67 @@ mod tests {
         )));
         world.chunks.insert((cx, cz), arc.clone());
         arc
+    }
+
+    /// Les tables denses par état (filtre, émission) donnent exactement le
+    /// calcul direct de `BlockState.getLightBlock`/`getLightEmission`, y
+    /// compris les états `lit=true` des fourneaux et de la lampe de redstone.
+    #[test]
+    fn tables_denses_filtre_emission_par_etat() {
+        data();
+        use crate::world::block::{default_state, state_with};
+        let lit_furnace =
+            state_with(BLOCK_FURNACE, &[("lit", "true")]).expect("état fourneau allumé");
+        let unlit_furnace =
+            state_with(BLOCK_FURNACE, &[("lit", "false")]).expect("état fourneau éteint");
+        let lit_lamp =
+            state_with(BLOCK_REDSTONE_LAMP, &[("lit", "true")]).expect("lampe allumée");
+        let unlit_lamp =
+            state_with(BLOCK_REDSTONE_LAMP, &[("lit", "false")]).expect("lampe éteinte");
+        for state in [
+            0,
+            default_state(BLOCK_STONE),
+            default_state(BLOCK_GLASS),
+            default_state(BLOCK_TORCH),
+            default_state(BLOCK_FURNACE),
+            unlit_furnace,
+            lit_furnace,
+            unlit_lamp,
+            lit_lamp,
+        ] {
+            let block = block_of_state(state);
+            let base = block_light_emission(block);
+            let direct_emission = match block {
+                BLOCK_FURNACE | BLOCK_SMOKER | BLOCK_BLAST_FURNACE => {
+                    if property(state, "lit") == Some("true") {
+                        base.max(13)
+                    } else {
+                        base
+                    }
+                }
+                BLOCK_REDSTONE_LAMP => {
+                    if property(state, "lit") == Some("true") {
+                        base.max(15)
+                    } else {
+                        base
+                    }
+                }
+                _ => base,
+            };
+            assert_eq!(
+                state_light_emission(state),
+                direct_emission,
+                "émission de l'état {state}"
+            );
+            assert_eq!(
+                state_light_filter(state),
+                block_light_filter(block),
+                "filtre de l'état {state}"
+            );
+        }
+        assert!(state_light_emission(lit_furnace) >= 13);
+        assert!(state_light_emission(lit_lamp) >= 15);
+        assert!(state_light_emission(unlit_lamp) < 15);
     }
 
     /// Colonne ouverte : 15 du haut jusqu'au sol ; sous une dalle pleine : 0 ;

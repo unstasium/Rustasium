@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Moteur : mesher par fenêtres de 4 sections, cache de blocs par palette et tables d'émission d'état
+- **Fenêtre unique par 4 sections** (`world/mesher/mod.rs`) :
+  `GreedyMesher::mesh_column_sections` (chemin du streaming) balaie désormais
+  chaque fenêtre `RUN_SECTIONS` (64 blocs) **une seule fois par face** et
+  répartit les quads vers la section de leur `y` de départ, au lieu de
+  rescanner la fenêtre complète pour chacune des 4 sections. Sortie par
+  section **identique octet pour octet** à `mesh_section_with_borders`
+  (sommets, indices, compteurs, origines, fluides et modèles inclus) ; code
+  d'émission des quads factorisé dans `MeshBuffers`.
+  Mesure reproductible `bench_mesh_column_sections_16` (16 colonnes, 84 717
+  quads) : **11,29 ms/colonne → 5,15 ms/colonne (×2,19)**.
+- **Cache de blocs par palette** (`world/chunk.rs`) : `Chunk` maintient
+  `palette_blocks` en parallèle de `palette` (mis à jour aux insertions 8/16
+  bits, `new` et `from_states`) ; `get_block`, `block_at_index` et le nouveau
+  `get_state_and_block` lisent le bloc sans repasser par `block_of_state` à
+  chaque voxel. Accès « déjà bornés » (`state_in_bounds`, `block_in_bounds`,
+  `state_and_block_in_bounds`, `light_in_bounds`) pour le mesher.
+- **Tables denses de lumière par état** (`world/light.rs`) :
+  `state_light_filter`/`state_light_emission` consultent une table
+  `(filtre, émission)` précalculée pour tous les états (fourneaux/fumoir/
+  haut-fourneau `lit` 13 et lampe de redstone `lit` 15 compris), au lieu de
+  refaire `block_of_state` + `block_by_id` + lecture de propriété à chaque
+  appel du mesher ou du moteur de lumière ; repli direct si le registre
+  d'états n'est pas installé.
+- **Tests** : `mesh_column_sections_identique_aux_sections_isolees` (égalité
+  exacte avec les sections isolées, tour de pierre sur 4 sections, eau,
+  bûche, fleur) et `tables_denses_filtre_emission_par_etat` ; suites
+  `world::mesher::tests` (7 verts + 2 ignorés), `world::chunk::` (28 verts
+  + 1 ignoré) et suite complète moteur verte.
+
 ### Projectiles de boss : physique et explosion des crânes du Wither (`WitherSkull`)
 - **Physique `AbstractHurtingProjectile`** (`main.rs`, `app/mobs.rs`) :
   `BossProjectileRuntime` porte désormais `velocity` (`Entity.getDeltaMovement`) ;

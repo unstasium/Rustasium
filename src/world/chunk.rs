@@ -196,6 +196,10 @@ pub struct Chunk {
     /// (`BLOCK_AIR` = 0 dans les données Prismarine), ce qui rend le
     /// remplissage initial (indices à 0) trivial.
     palette: Vec<u16>,
+    /// ID de **bloc** de chaque entrée de `palette` (cache parallèle) : le
+    /// mesher et la lumière lisent le bloc sans repasser par `block_of_state`
+    /// (une recherche de registre par appel de voxel).
+    palette_blocks: Vec<u16>,
     /// état -> index de palette (mode 8 bits, recherche O(1))
     palette_index: HashMap<u16, u8>,
     /// 1 octet par voxel : index dans `palette` (mode 8 bits, palette <= 256)
@@ -277,10 +281,13 @@ impl Chunk {
         // Tous les voxels sont de l'air : indices à 0, palette = [air]
         let mut palette = Vec::with_capacity(32);
         palette.push(BLOCK_AIR);
+        let mut palette_blocks = Vec::with_capacity(32);
+        palette_blocks.push(BLOCK_AIR);
         let mut palette_index = HashMap::with_capacity(32);
         palette_index.insert(BLOCK_AIR, 0u8);
         Self {
             palette,
+            palette_blocks,
             palette_index,
             indices: vec![0u8; VOXEL_COUNT],
             indices16: None,
@@ -333,6 +340,10 @@ impl Chunk {
                 palette.push(state);
             }
         }
+        let palette_blocks: Vec<u16> = palette
+            .iter()
+            .map(|&state| crate::world::block::block_of_state(state))
+            .collect();
 
         let use16 = palette.len() > u8::MAX as usize + 1;
         let mut indices = if use16 {
@@ -373,6 +384,7 @@ impl Chunk {
         }
         Self {
             palette,
+            palette_blocks,
             palette_index,
             indices,
             indices16,
@@ -532,6 +544,7 @@ impl Chunk {
             // Nouvelle valeur : on l'ajoute à la palette (256 entrées max en 8 bits)
             let idx = self.palette.len() as u8;
             self.palette.push(state);
+            self.palette_blocks.push(crate::world::block::block_of_state(state));
             self.palette_index.insert(state, idx);
             self.indices[i] = idx;
         } else {
@@ -550,6 +563,7 @@ impl Chunk {
         // donc cet index tient toujours dans un u16.
         let idx = self.palette.len() as u16;
         self.palette.push(state);
+        self.palette_blocks.push(crate::world::block::block_of_state(state));
         self.palette_index16.insert(state, idx);
         idx
     }
@@ -700,7 +714,79 @@ impl Chunk {
         if x >= CHUNK_SIZE_X || y >= CHUNK_SIZE_Y || z >= CHUNK_SIZE_Z {
             return BLOCK_AIR;
         }
-        block_of_state(self.get_at(Self::index(x, y, z)))
+        self.get_block_at(Self::index(x, y, z))
+    }
+
+    /// État d'une position locale **déjà validée** par l'appelant (pas de
+    /// rebouclage de bornes : chemin chaud du mesher).
+    #[inline]
+    pub(crate) fn state_in_bounds(&self, x: usize, y: usize, z: usize) -> u16 {
+        debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
+        self.get_at(Self::index(x, y, z))
+    }
+
+    /// Bloc d'une position locale **déjà validée** (`palette_blocks`).
+    #[inline]
+    pub(crate) fn block_in_bounds(&self, x: usize, y: usize, z: usize) -> u16 {
+        debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
+        self.get_block_at(Self::index(x, y, z))
+    }
+
+    /// État + bloc d'une position locale **déjà validée**.
+    #[inline]
+    pub(crate) fn state_and_block_in_bounds(
+        &self,
+        x: usize,
+        y: usize,
+        z: usize,
+    ) -> (u16, u16) {
+        debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
+        let i = Self::index(x, y, z);
+        if self.palette.len() == 1 {
+            return (self.palette[0], self.palette_blocks[0]);
+        }
+        let idx = match &self.indices16 {
+            Some(indices16) => indices16[i] as usize,
+            None => self.indices[i] as usize,
+        };
+        (self.palette[idx], self.palette_blocks[idx])
+    }
+
+    /// Lumière d'une position locale **déjà validée**.
+    #[inline]
+    pub(crate) fn light_in_bounds(&self, x: usize, y: usize, z: usize) -> u8 {
+        debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
+        self.light[Self::index(x, y, z)]
+    }
+
+    /// Bloc d'un index linéaire (via le cache de palette), air hors bornes.
+    #[inline]
+    fn get_block_at(&self, i: usize) -> u16 {
+        if self.palette_blocks.len() == 1 {
+            return self.palette_blocks[0];
+        }
+        match &self.indices16 {
+            Some(indices16) => self.palette_blocks[indices16[i] as usize],
+            None => self.palette_blocks[self.indices[i] as usize],
+        }
+    }
+
+    /// **État et bloc** d'un voxel local en une seule lecture de palette
+    /// (chemin chaud du mesher : évite un `block_of_state` séparé).
+    #[inline]
+    pub fn get_state_and_block(&self, x: usize, y: usize, z: usize) -> (u16, u16) {
+        if x >= CHUNK_SIZE_X || y >= CHUNK_SIZE_Y || z >= CHUNK_SIZE_Z {
+            return (0, BLOCK_AIR);
+        }
+        let i = Self::index(x, y, z);
+        if self.palette.len() == 1 {
+            return (self.palette[0], self.palette_blocks[0]);
+        }
+        let idx = match &self.indices16 {
+            Some(indices16) => indices16[i] as usize,
+            None => self.indices[i] as usize,
+        };
+        (self.palette[idx], self.palette_blocks[idx])
     }
 
     /// Définit le **bloc** à une position locale : écrit son état par défaut.
@@ -934,7 +1020,7 @@ impl Chunk {
     #[inline]
     pub fn block_at_index(&self, i: usize) -> u16 {
         if i < VOXEL_COUNT {
-            block_of_state(self.get_at(i))
+            self.get_block_at(i)
         } else {
             BLOCK_AIR
         }
