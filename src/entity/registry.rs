@@ -1440,6 +1440,21 @@ impl MobKind {
         matches!(self, MobKind::EnderDragon | MobKind::Wither)
     }
 
+    /// Instance de `Zombie` (ou sous-classe) côté Java 1.20.1 :
+    /// `Drowned`, `Husk`, `ZombieVillager`, `ZombifiedPiglin` (Giant n'hérite
+    /// pas de `Zombie`). Sert notamment à `TurtleEggBlock.fallOn` (les zombies
+    /// n'écrasent pas les œufs en tombant).
+    pub fn is_zombie(self) -> bool {
+        matches!(
+            self,
+            MobKind::Zombie
+                | MobKind::Drowned
+                | MobKind::Husk
+                | MobKind::ZombieVillager
+                | MobKind::ZombifiedPiglin
+        )
+    }
+
     /// Apparition naturelle du moteur (spawn au sol, cf. `entity::spawn`) :
     /// monstres et créatures Vanilla, **hors boss** et hors mobs qui
     /// n'apparaissent jamais naturellement en 1.20.1 (`Giant`, `Illusioner`).

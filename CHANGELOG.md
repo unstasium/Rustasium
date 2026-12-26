@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Gameplay : œufs de tortue écrasés par les mobs et frai détruit par les blocs tombants
+- **Œufs de tortue (`TurtleEggBlock.stepOn`/`fallOn`)** (`entity/mob.rs`,
+  `entity/registry.rs`, `app/mobs.rs`) : `Mob::move_and_collide` émet vers
+  `pending_turtle_egg_breaks` les demandes d'écrasement comme `Entity.move`
+  (`getOnPosLegacy` = `y − 0,2` : `fallOn` d'abord si `fallDistance > 0` hors
+  `Zombie` et sous-classes — `Zombie`, `Drowned`, `Husk`, `ZombieVillager`,
+  `ZombifiedPiglin` via `MobKind::is_zombie` — puis `stepOn` au sol). L'app
+  les consomme avec le PRNG du monde (`World::random_tick_rng`) et les
+  règles Vanilla : 1/3 en chute, 1/100 en marche, `mobGriefing` requis pour
+  les mobs, tortue et chauve-souris exemptées (`canDestroyEgg`), chunk
+  re-maillé et son `entity.turtle.egg_break` émis par `decrease_eggs`.
+- **Frai de grenouille (`FrogspawnBlock.entityInside`)** (`world/block/frogspawn.rs`,
+  `app/gameplay.rs`) : nouveau `entity_inside_falling_block` appelé par
+  `update_falling_blocks` pour chaque bloc tombant non retiré ; toute cellule
+  de frai croisée par son AABB est détruite (`destroyBlock(pos, false)` : air
+  sans têtards, son `block.frogspawn.break`, pitch `0,8 + rand × 0,4`), avec
+  re-maillage du chunk.
+- **Tests** : `mobs_demandent_ecrasement_des_oeufs_de_tortue` (demandes
+  chute+marche, exemption zombie, marche seule sans chute),
+  `un_mob_ecrase_un_oeuf_de_tortue_selon_mob_griefing` (intégration app avec
+  et sans `mobGriefing`), `bloc_tombant_detruit_le_frai_dans_son_aabb` et
+  `bloc_tombant_detruit_le_frai_de_grenouille` (chute réelle du sable).
+
 ### Entités : dégâts des mobs fidèles à `LivingEntity` — invulnérabilité, blocs traversés et gel
 - **Fenêtre d'invulnérabilité** (`entity/mob.rs`) : `Mob` porte `invulnerable_time`
   et `last_hurt` (constante `INVULNERABLE_TIME = 20`). `hurt_kind_sourced`

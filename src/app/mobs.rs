@@ -523,6 +523,9 @@ impl App {
         // (`PowderSnowBlock.entityInside`, `mobGriefing`) : positions pour le
         // son de casse et les particules hors verrou.
         let mut powder_snow_breaks: Vec<(i32, i32, i32)> = Vec::new();
+        // Chunks dont un œuf de tortue a été écrasé par un mob ce tick
+        // (`TurtleEggBlock.stepOn`/`fallOn`), re-maillés hors verrou.
+        let mut turtle_egg_dirty: Vec<crate::world::world::ChunkKey> = Vec::new();
         // `OfferFlowerGoal` (priorité 5, IronGolem.java:72) : le tick d'un mob
         // ne voit pas les villageois → leurs positions sont collectées avant
         // la boucle ; le tirage 1/8000 et la portée (6, 2, 6) sont dans
@@ -701,6 +704,56 @@ impl App {
                         );
                         powder_snow_breaks.push((bx, by, bz));
                     }
+                }
+                // `TurtleEggBlock.fallOn`/`stepOn` : un mob au sol sur des œufs
+                // de tortue les écrase avec le tirage Vanilla (1/3 en chute
+                // hors zombie, 1/100 en marche), sous réserve de `mobGriefing`
+                // (et hors tortue/chauve-souris, cf. `canDestroyEgg`). Le PRNG
+                // est `Level.random` (`World::random_tick_rng`).
+                let egg_requests = mob.take_turtle_egg_break_requests();
+                if !egg_requests.is_empty() {
+                    use crate::entity::mob::TurtleEggBreakMode;
+                    use crate::world::block::turtle_egg;
+                    let is_turtle_or_bat =
+                        matches!(mob.kind, MobKind::Turtle | MobKind::Bat);
+                    let is_zombie = mob.kind.is_zombie();
+                    let mut rng = world.random_tick_rng;
+                    for req in egg_requests {
+                        let state = world.get_state_world(req.pos.0, req.pos.1, req.pos.2);
+                        if !turtle_egg::is_turtle_egg_state(state) {
+                            continue;
+                        }
+                        let dirty = match req.mode {
+                            TurtleEggBreakMode::Fall => turtle_egg::fall_on(
+                                &mut world,
+                                req.pos,
+                                state,
+                                false,
+                                true,
+                                is_turtle_or_bat,
+                                is_zombie,
+                                mob_griefing,
+                                &mut rng,
+                            ),
+                            TurtleEggBreakMode::Step => turtle_egg::step_on(
+                                &mut world,
+                                req.pos,
+                                state,
+                                false,
+                                true,
+                                is_turtle_or_bat,
+                                mob_griefing,
+                                false,
+                                &mut rng,
+                            ),
+                        };
+                        for key in dirty {
+                            if !turtle_egg_dirty.contains(&key) {
+                                turtle_egg_dirty.push(key);
+                            }
+                        }
+                    }
+                    world.random_tick_rng = rng;
                 }
                 // `Warden.applyDarknessAround` : l'effet Darkness s'ajoute au
                 // joueur via `MobEffectUtil.addEffectToPlayersAround` (rayon 20,
@@ -1331,6 +1384,10 @@ impl App {
                 }
             }
             mobs[i].rng = rng;
+        }
+        // Œufs de tortue écrasés par des mobs : re-maillage des chunks touchés.
+        for key in turtle_egg_dirty {
+            self.request_remesh(key.0 * 16, key.1 * 16);
         }
         // Effets des blocs de poudreuse détruits par les mobs (hors verrou).
         if let Some(id) = crate::minecraft_data::id_by_name("powder_snow") {
@@ -15544,6 +15601,90 @@ mod tests {
             .expect("ancien diamant recraché");
         assert_eq!(spat.count, 1);
         assert_eq!(spat.pickup_delay, 40);
+    }
+
+    /// `TurtleEggBlock.stepOn` des mobs : un mob au sol sur un œuf de tortue
+    /// l'écrase (tirage 1/100, `mobGriefing` requis) ; sans `mobGriefing`
+    /// l'œuf reste intact.
+    #[test]
+    fn un_mob_ecrase_un_oeuf_de_tortue_selon_mob_griefing() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        // Avec `mobGriefing` : l'œuf est écrasé (devient air ou perd un œuf).
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        app.game_rules.set("mobGriefing", 1);
+        app.mobs.clear();
+        let (egg_y, egg_state) = {
+            let mut world = app.world.lock().unwrap();
+            let h = world.get_height(8.5, 8.5);
+            let egg_y = h + 1;
+            let egg_state = crate::world::block::default_state(
+                crate::minecraft_data::id_by_name("turtle_egg").unwrap(),
+            );
+            world.set_state_world(8, egg_y, 8, egg_state);
+            let mut seed = 1u32;
+            while crate::entity::rand_int(&mut seed.clone(), 100) != 0 {
+                seed = seed.wrapping_add(1);
+            }
+            world.random_tick_rng = seed;
+            (egg_y, egg_state)
+        };
+        let mut rng = 0x1234u32;
+        let mut cow = Mob::new(
+            MobKind::Cow,
+            Vector3::new(8.5, egg_y as f32 + 0.5, 8.5),
+            &mut rng,
+        );
+        cow.ai.clear_goals();
+        app.mobs.push(cow);
+        let mut broken = false;
+        for _ in 0..200 {
+            app.update_mobs();
+            let w = app.world.lock().unwrap();
+            if w.get_block_world(8, egg_y, 8) == crate::world::chunk::BLOCK_AIR {
+                broken = true;
+                break;
+            }
+        }
+        assert!(
+            broken,
+            "avec mobGriefing, un mob au sol doit finir par écraser l'œuf (état initial {egg_state})"
+        );
+
+        // Sans `mobGriefing` : `canDestroyEgg` refuse, l'œuf reste intact.
+        let mut app = flat_app();
+        app.game_rules.set("doMobSpawning", 0);
+        app.game_rules.set("mobGriefing", 0);
+        app.mobs.clear();
+        let egg_y = {
+            let mut world = app.world.lock().unwrap();
+            let h = world.get_height(8.5, 8.5);
+            let egg_y = h + 1;
+            let egg_state = crate::world::block::default_state(
+                crate::minecraft_data::id_by_name("turtle_egg").unwrap(),
+            );
+            world.set_state_world(8, egg_y, 8, egg_state);
+            egg_y
+        };
+        let mut rng = 0x1234u32;
+        let mut cow = Mob::new(
+            MobKind::Cow,
+            Vector3::new(8.5, egg_y as f32 + 0.5, 8.5),
+            &mut rng,
+        );
+        cow.ai.clear_goals();
+        app.mobs.push(cow);
+        for _ in 0..200 {
+            app.update_mobs();
+        }
+        let w = app.world.lock().unwrap();
+        assert_eq!(
+            crate::minecraft_data::block_name(
+                crate::world::block::block_of_state(w.get_state_world(8, egg_y, 8))
+            ),
+            "turtle_egg",
+            "sans mobGriefing, l'œuf reste en place"
+        );
     }
 
 }

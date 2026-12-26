@@ -2897,6 +2897,9 @@ impl App {
         // `DAMAGES_HELMET`) à appliquer après libération du verrou du monde
         // (joueur + mobs).
         let mut impacts: Vec<(crate::physics::Aabb, f32, bool)> = Vec::new();
+        // Chunks dont un frai de grenouille a été détruit par un bloc tombant
+        // (`FrogspawnBlock.entityInside(LEVEL, pos, FALLING_BLOCK)`).
+        let mut frogspawn_dirty: Vec<crate::world::world::ChunkKey> = Vec::new();
 
         if let Ok(mut world) = self.world.lock() {
             for (x, y, z) in due {
@@ -2907,6 +2910,19 @@ impl App {
             let mut kept = Vec::with_capacity(list.len());
             for mut entity in list.drain(..) {
                 let outcome = entity.tick(&world);
+                // `FallingBlockEntity` → `Entity.checkInsideBlocks` :
+                // `FrogspawnBlock.entityInside` détruit le frai traversé.
+                if !matches!(outcome, FallingBlockOutcome::Removed) {
+                    let aabb = entity.aabb();
+                    for key in crate::world::block::frogspawn::entity_inside_falling_block(
+                        &mut world,
+                        &aabb,
+                    ) {
+                        if !frogspawn_dirty.contains(&key) {
+                            frogspawn_dirty.push(key);
+                        }
+                    }
+                }
                 match outcome {
                     FallingBlockOutcome::Falling => kept.push(entity),
                     FallingBlockOutcome::Removed => {
@@ -3023,6 +3039,9 @@ impl App {
             list = kept;
         }
         falling_block::put_falling_blocks(list);
+        for key in frogspawn_dirty {
+            self.request_remesh(key.0 * 16, key.1 * 16);
+        }
 
         // `BrushableBlock.onBrokenAfterFall` : son de casse du bloc + particules
         // de destruction (`levelEvent 2001`, `BlockPos.containing` du centre).
@@ -31136,6 +31155,45 @@ mod tests {
         assert_eq!(
             app.worlds.last_death_location,
             Some(("minecraft:overworld".to_string(), [8, 300, 8]))
+        );
+    }
+
+    /// Un bloc tombant qui traverse un frai de grenouille le détruit
+    /// (`FrogspawnBlock.entityInside(LEVEL, pos, FALLING_BLOCK)`).
+    #[test]
+    fn bloc_tombant_detruit_le_frai_de_grenouille() {
+        data();
+        crate::entity::falling_block::clear_falling_blocks();
+        let mut app = App::new();
+        app.audio = None;
+        falling_world(&mut app);
+        {
+            let mut w = app.world.lock().unwrap();
+            let frog = crate::world::block::default_state(
+                crate::minecraft_data::id_by_name("frogspawn").unwrap(),
+            );
+            // Frai posé sans notification de support (le monde du test n'a
+            // pas d'eau sous la cellule) : seule la chute doit le détruire.
+            w.set_state_world_no_update(6, 300, 6, frog);
+            w.set_block_world(6, 303, 6, crate::world::chunk::BLOCK_SAND);
+        }
+        crate::entity::falling_block::schedule_fall_check(6, 303, 6, 2);
+        for _ in 0..120 {
+            app.update_falling_blocks();
+        }
+        let w = app.world.lock().unwrap();
+        assert!(
+            w.pending_block_sounds
+                .iter()
+                .any(|(p, n, ..)| *p == (6, 300, 6) && *n == "block.frogspawn.break"),
+            "son de casse du frai émis par entityInside ; bloc={} sons={:?}",
+            crate::minecraft_data::block_name(w.get_block_world(6, 300, 6)),
+            w.pending_block_sounds,
+        );
+        assert_eq!(
+            crate::minecraft_data::block_name(w.get_block_world(6, 300, 6)),
+            "sand",
+            "le sable atterrit ensuite dans la cellule libérée"
         );
     }
 }

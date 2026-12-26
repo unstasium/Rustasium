@@ -4751,6 +4751,29 @@ pub struct Mob {
     /// entityInside` : entité en feu + `mobGriefing` + `mayInteract`), drainés
     /// par `app::mobs::update_mobs` (écriture monde + son/particules).
     pub pending_powder_snow_breaks: Vec<(i32, i32, i32)>,
+    /// Écrasement d'œufs de tortue demandé par `Block.fallOn` / `Block.stepOn`
+    /// (`Entity.move` → `checkFallDamage` puis `stepOn`), drainé par
+    /// `app::mobs::update_mobs` (le monde n'est pas modifiable dans `move`).
+    pub pending_turtle_egg_breaks: Vec<TurtleEggBreakRequest>,
+}
+
+/// Origine d'une demande d'écrasement d'œufs de tortue par un mob
+/// (`TurtleEggBlock.fallOn` : tirage 1/3, ou `stepOn` : tirage 1/100).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurtleEggBreakMode {
+    /// `Entity.move` → `Block.stepOn` (marcher sur l'œuf).
+    Step,
+    /// `Entity.checkFallDamage` → `Block.fallOn` (chute sur l'œuf, hors zombie).
+    Fall,
+}
+
+/// Demande d'écrasement d'œufs de tortue émise par un mob lors de `move`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurtleEggBreakRequest {
+    /// Position du bloc `turtle_egg` (`getOnPosLegacy` : `y − 0,2`).
+    pub pos: (i32, i32, i32),
+    /// Mode Vanilla (`fallOn` ou `stepOn`).
+    pub mode: TurtleEggBreakMode,
 }
 
 // ── Attributs Vanilla d'`AbstractHorse` ─────────────────────────────────────
@@ -7484,6 +7507,7 @@ impl Mob {
             stuck_speed_multiplier: Vector3::new(0.0, 0.0, 0.0),
             in_powder_snow: false,
             pending_powder_snow_breaks: Vec::new(),
+            pending_turtle_egg_breaks: Vec::new(),
         };
         mob.ai.target_rng = seed.wrapping_mul(0x9E37_79B9).max(1);
         mob.apply_spawn_equipment(rng);
@@ -8664,6 +8688,13 @@ impl Mob {
         std::mem::take(&mut self.pending_powder_snow_breaks)
     }
 
+    /// Demandes d'écrasement d'œufs de tortue (`TurtleEggBlock.fallOn`/
+    /// `stepOn`) accumulées par le dernier déplacement, à consommer par l'app
+    /// avec le PRNG du monde (`Level.random`).
+    pub fn take_turtle_egg_break_requests(&mut self) -> Vec<TurtleEggBreakRequest> {
+        std::mem::take(&mut self.pending_turtle_egg_breaks)
+    }
+
     /// `Entity.isInPowderSnow` du dernier tick (`checkInsideBlocks`).
     pub fn is_in_powder_snow(&self) -> bool {
         self.in_powder_snow
@@ -9503,8 +9534,9 @@ impl Mob {
     /// Écarts documentés : `playBlockFallSound` (son du bloc sous les pieds)
     /// et les dégâts aux passagers d'une monture ne sont pas émis ici (le
     /// `Mob` ne voit ni le type de son de bloc ni l'état de vie du cavalier
-    /// joueur). `TurtleEggBlock.fallOn` (écrasement 1/3 hors zombie avec
-    /// `mobGriefing`) n'est pas branché faute de règle lue dans `Mob::tick`.
+    /// joueur). `TurtleEggBlock.fallOn`/`stepOn` sont émis par
+    /// `move_and_collide` vers `pending_turtle_egg_breaks`, consommés par
+    /// `app::mobs::update_mobs` (PRNG du monde, `mobGriefing`).
     pub fn cause_fall_damage(&mut self, distance: f32, multiplier: f32) -> bool {
         if self.fall_damage_immune() {
             return false;
@@ -28452,11 +28484,14 @@ impl Mob {
             if in_water_now || no_fall_effects {
                 self.fall_distance = 0.0;
             } else if self.on_ground {
+                // `Entity.move` : `getOnPosLegacy()` (`y − 0,2`) sert au
+                // `checkFallDamage` (fallOn) puis au `stepOn` du bloc.
+                let lx = self.position.x.floor() as i32;
+                let ly = (self.position.y - 0.2).floor() as i32;
+                let lz = self.position.z.floor() as i32;
+                let state = world.get_state_world(lx, ly, lz);
+                let egg = crate::world::block::turtle_egg::is_turtle_egg_state(state);
                 if self.fall_distance > 0.0 {
-                    let lx = self.position.x.floor() as i32;
-                    let ly = (self.position.y - 0.2).floor() as i32;
-                    let lz = self.position.z.floor() as i32;
-                    let state = world.get_state_world(lx, ly, lz);
                     let name = crate::minecraft_data::block_name(
                         crate::world::block::block_of_state(state),
                     );
@@ -28484,6 +28519,28 @@ impl Mob {
                             }
                         }
                     }
+                    // `TurtleEggBlock.fallOn` : `checkFallDamage` appelle
+                    // `fallOn` avant `stepOn` ; un `Zombie` (ou sous-classe)
+                    // n'écrase pas les œufs en tombant (`instanceof Zombie`).
+                    if egg
+                        && self.is_alive()
+                        && self.ai.riding.is_none()
+                        && !self.kind.is_zombie()
+                    {
+                        self.pending_turtle_egg_breaks.push(TurtleEggBreakRequest {
+                            pos: (lx, ly, lz),
+                            mode: TurtleEggBreakMode::Fall,
+                        });
+                    }
+                }
+                // `TurtleEggBlock.stepOn` : appelé dès que l'entité est au sol
+                // (`Entity.move`, l. 666-668), même sans chute ; un mob ne
+                // s'accroupit jamais (`isSteppingCarefully() == false`).
+                if egg && self.is_alive() && self.ai.riding.is_none() {
+                    self.pending_turtle_egg_breaks.push(TurtleEggBreakRequest {
+                        pos: (lx, ly, lz),
+                        mode: TurtleEggBreakMode::Step,
+                    });
                 }
                 self.fall_distance = 0.0;
             } else if total.y < 0.0 {
@@ -40749,6 +40806,76 @@ mod brain_v3_tests {
             Some("bowl")
         );
         let _ = &mut rng;
+    }
+
+    /// `TurtleEggBlock.fallOn`/`stepOn` côté mobs : `Entity.move` émet une
+    /// demande de chute (hors `Zombie` et sous-classes) puis de marche sur un
+    /// œuf de tortue sous les pieds (`getOnPosLegacy` = `y − 0,2`).
+    #[test]
+    fn mobs_demandent_ecrasement_des_oeufs_de_tortue() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = flat_world();
+        let egg = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("turtle_egg").unwrap(),
+        );
+        world.set_state_world(16, 300, 16, egg);
+
+        // Chute de 1,5 bloc sur l'œuf : `fallOn` puis `stepOn` (vache).
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.6, 16.5);
+        cow.ai.clear_goals();
+        cow.fall_distance = 1.5;
+        cow.velocity = Vector3::new(0.0, -0.2, 0.0);
+        cow.on_ground = false;
+        cow.move_and_collide(&world);
+        assert!(cow.on_ground, "la vache atterrit sur l'œuf");
+        let reqs = cow.take_turtle_egg_break_requests();
+        assert_eq!(
+            reqs,
+            vec![
+                TurtleEggBreakRequest {
+                    pos: (16, 300, 16),
+                    mode: TurtleEggBreakMode::Fall,
+                },
+                TurtleEggBreakRequest {
+                    pos: (16, 300, 16),
+                    mode: TurtleEggBreakMode::Step,
+                },
+            ],
+            "vache : chute puis marche"
+        );
+
+        // Zombie : `fallOn` exempté (`instanceof Zombie`), `stepOn` conservé.
+        let mut zombie = spawn(MobKind::Zombie, 16.5, 300.6, 16.5);
+        zombie.ai.clear_goals();
+        zombie.fall_distance = 1.5;
+        zombie.velocity = Vector3::new(0.0, -0.2, 0.0);
+        zombie.on_ground = false;
+        zombie.move_and_collide(&world);
+        let reqs = zombie.take_turtle_egg_break_requests();
+        assert_eq!(
+            reqs,
+            vec![TurtleEggBreakRequest {
+                pos: (16, 300, 16),
+                mode: TurtleEggBreakMode::Step,
+            }],
+            "zombie : pas de fallOn"
+        );
+
+        // Sans chute (`fallDistance == 0`) : seule la marche est demandée.
+        let mut cow2 = spawn(MobKind::Cow, 16.5, 300.6, 16.5);
+        cow2.ai.clear_goals();
+        cow2.fall_distance = 0.0;
+        cow2.velocity = Vector3::new(0.0, -0.2, 0.0);
+        cow2.on_ground = false;
+        cow2.move_and_collide(&world);
+        let reqs = cow2.take_turtle_egg_break_requests();
+        assert_eq!(
+            reqs,
+            vec![TurtleEggBreakRequest {
+                pos: (16, 300, 16),
+                mode: TurtleEggBreakMode::Step,
+            }]
+        );
     }
 }
 
