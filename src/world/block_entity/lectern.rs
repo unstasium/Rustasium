@@ -239,6 +239,40 @@ pub fn is_valid_written_book(meta: Option<&ItemMeta>) -> bool {
         .any(|page| page.encode_utf16().count() > PAGE_MAX_LENGTH)
 }
 
+/// `WrittenBookItem.resolveBookComponents` (sous-ensemble sans commandes ni
+/// entités) : si le tag existe et n'est pas déjà `resolved`, marque
+/// `resolved=true` ; si le tag est valide, normalise chaque page qui n'est pas
+/// déjà un composant JSON en littéral `{"text": …}`.
+///
+/// Renvoie `Some(meta)` si la métadonnée doit être réécrite, `None` si le tag
+/// est absent ou déjà résolu (aucun changement, comme Vanilla).
+///
+/// Écart documenté : les pages déjà JSON valides ne sont pas re-sérialisées
+/// (`Component.Serializer.toJson` de Vanilla réordonne/classe les composants)
+/// et les sélecteurs/scores ne sont pas résolus (aucun contexte serveur).
+pub fn resolve_written_book_meta(meta: Option<&ItemMeta>) -> Option<ItemMeta> {
+    let meta = meta?;
+    if meta.book_resolved {
+        return None;
+    }
+    let mut out = meta.clone();
+    out.book_resolved = true;
+    if !is_valid_written_book(Some(meta)) {
+        return Some(out);
+    }
+    out.book_pages = meta
+        .book_pages
+        .iter()
+        .map(|raw| match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Null) | Err(_) => {
+                serde_json::json!({ "text": raw }).to_string()
+            }
+            Ok(_) => raw.clone(),
+        })
+        .collect();
+    Some(out)
+}
+
 /// Pages affichées d'un livre (`BookViewScreen.BookAccess.fromItem`).
 pub fn display_pages_for(book: &ItemStack, meta: Option<&ItemMeta>) -> Vec<String> {
     match stack_name(book) {

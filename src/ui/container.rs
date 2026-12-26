@@ -2448,6 +2448,12 @@ pub fn draw_container(
     mouse: (f32, f32),
 ) {
     reset_player_preview_split();
+    // Éditeur de livre (`BookEditScreen`, état dans `ui/screens/book.rs`) :
+    // dessin dédié (fond livre, texte, curseur, boutons).
+    if crate::ui::screens::book::editor_open() {
+        crate::ui::screens::book::draw(gui, scale, mouse);
+        return;
+    }
     // Bureau de lecture : écran `LecternScreen`/`BookViewScreen` dédié (état
     // dans `ui/screens/lectern.rs`, livre/page dans le registre des block
     // entities).

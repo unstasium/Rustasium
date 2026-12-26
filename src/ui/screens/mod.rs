@@ -1,6 +1,7 @@
 // ui/screens/mod.rs (un fichier par ecran)
 pub mod advancements;
 pub mod alert;
+pub mod book;
 pub mod command_block;
 pub mod create_world;
 pub mod credits;

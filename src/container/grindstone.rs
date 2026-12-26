@@ -273,6 +273,8 @@ fn remove_non_curses(
         book_pages: base_meta.book_pages.clone(),
         book_title: base_meta.book_title.clone(),
         book_author: base_meta.book_author.clone(),
+        book_generation: base_meta.book_generation,
+        book_resolved: base_meta.book_resolved,
         block_entity_items: base_meta.block_entity_items.clone(),
         block_entity_record: base_meta.block_entity_record.clone(),
         skull_owner_nbt: base_meta.skull_owner_nbt.clone(),

@@ -81,25 +81,65 @@ const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 const DEFAULT_TEXT: components::Rgb = components::BLACK;
 
 #[derive(Debug, Clone)]
-struct OpenLectern {
-    pos: Pos,
-    may_build: bool,
+enum BookSource {
+    /// Bureau de lecture d'un bloc (`LecternScreen`).
+    Lectern { pos: Pos, may_build: bool },
+    /// Livre tenu en main (`WrittenBookItem.use` / `WritableBookItem.use` →
+    /// `BookViewScreen.BookAccess.fromItem`).
+    Item {
+        name: &'static str,
+        meta: Option<crate::minecraft_data::ItemMeta>,
+        page: i32,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct OpenBookScreen {
+    source: BookSource,
 }
 
 thread_local! {
-    static OPEN: RefCell<Option<OpenLectern>> = const { RefCell::new(None) };
+    static OPEN: RefCell<Option<OpenBookScreen>> = const { RefCell::new(None) };
 }
 
 /// Ouvre l'écran de lecture pour le bureau à `pos`.
 pub fn open(pos: Pos, may_build: bool) {
     OPEN.with(|slot| {
-        *slot.borrow_mut() = Some(OpenLectern { pos, may_build });
+        *slot.borrow_mut() = Some(OpenBookScreen {
+            source: BookSource::Lectern { pos, may_build },
+        });
+    });
+}
+
+/// Ouvre l'écran de lecture d'un livre tenu en main
+/// (`BookViewScreen.BookAccess.fromItem`). `None`/`false` si la pile n'est ni
+/// un `written_book` ni un `writable_book`.
+pub fn open_item(book: &crate::inventory::ItemStack, meta: Option<&crate::minecraft_data::ItemMeta>) {
+    let Some(name) = block_entity::lectern::stack_name(book) else {
+        return;
+    };
+    if !matches!(name, "written_book" | "writable_book") {
+        return;
+    }
+    OPEN.with(|slot| {
+        *slot.borrow_mut() = Some(OpenBookScreen {
+            source: BookSource::Item {
+                name,
+                meta: meta.cloned(),
+                page: 0,
+            },
+        });
     });
 }
 
 /// Ferme l'écran s'il est ouvert ; renvoie la position du bureau fermé.
 pub fn close() -> Option<Pos> {
-    OPEN.with(|slot| slot.borrow_mut().take().map(|open| open.pos))
+    OPEN.with(|slot| {
+        slot.borrow_mut().take().and_then(|open| match open.source {
+            BookSource::Lectern { pos, .. } => Some(pos),
+            BookSource::Item { .. } => None,
+        })
+    })
 }
 
 /// L'écran de lecture est-il ouvert ?
@@ -107,19 +147,102 @@ pub fn is_open() -> bool {
     OPEN.with(|slot| slot.borrow().is_some())
 }
 
+/// L'écran de lecture d'un livre tenu en main est-il ouvert ?
+pub fn is_item_open() -> bool {
+    OPEN.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|open| matches!(open.source, BookSource::Item { .. }))
+    })
+}
+
 /// L'écran est-il ouvert pour le bureau à `pos` ?
 pub fn is_open_at(pos: Pos) -> bool {
-    OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|open| open.pos == pos))
+    OPEN.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|open| {
+            matches!(open.source, BookSource::Lectern { pos: p, .. } if p == pos)
+        })
+    })
 }
 
 /// Position du bureau dont l'écran est ouvert.
 pub fn open_pos() -> Option<Pos> {
-    OPEN.with(|slot| slot.borrow().as_ref().map(|open| open.pos))
+    OPEN.with(|slot| {
+        slot.borrow().as_ref().and_then(|open| match open.source {
+            BookSource::Lectern { pos, .. } => Some(pos),
+            BookSource::Item { .. } => None,
+        })
+    })
 }
 
 /// Le joueur ouvrant l'écran peut-il retirer le livre (`mayBuild`) ?
 pub fn may_build() -> bool {
-    OPEN.with(|slot| slot.borrow().as_ref().is_some_and(|open| open.may_build))
+    OPEN.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|open| {
+            matches!(open.source, BookSource::Lectern { may_build: true, .. })
+        })
+    })
+}
+
+/// Tourne la page d'un livre tenu en main (`BookViewScreen.pageBack`/
+/// `pageForward`) : borne `0..pageCount-1`. Renvoie vrai si la page change.
+pub fn item_turn_page(delta: i32) -> bool {
+    OPEN.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(open) = borrow.as_mut() else {
+            return false;
+        };
+        let BookSource::Item { name, meta, page } = &mut open.source else {
+            return false;
+        };
+        let count = item_page_count(*name, meta.as_ref()) as i32;
+        if count <= 0 {
+            return false;
+        }
+        let target = (*page + delta).clamp(0, count - 1);
+        if target == *page {
+            return false;
+        }
+        *page = target;
+        true
+    })
+}
+
+/// Page absolue (`BookViewScreen.forcePage` : `setPage` borne la page).
+pub fn item_set_page(target: i32) -> bool {
+    OPEN.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(open) = borrow.as_mut() else {
+            return false;
+        };
+        let BookSource::Item { name, meta, page } = &mut open.source else {
+            return false;
+        };
+        let count = item_page_count(*name, meta.as_ref()) as i32;
+        if count <= 0 {
+            return false;
+        }
+        let target = target.clamp(0, count - 1);
+        if target == *page {
+            return false;
+        }
+        *page = target;
+        true
+    })
+}
+
+fn item_page_count(name: &str, meta: Option<&crate::minecraft_data::ItemMeta>) -> usize {
+    match name {
+        "written_book" => {
+            if block_entity::lectern::is_valid_written_book(meta) {
+                meta.map_or(0, |m| m.book_pages.len())
+            } else {
+                1
+            }
+        }
+        "writable_book" => meta.map_or(0, |m| m.book_pages.len()),
+        _ => 0,
+    }
 }
 
 /// Vue immuable de la page courante pour le dessin/les clics.
@@ -169,14 +292,17 @@ fn parse_written_page(raw: &str) -> Vec<TextSegment> {
     }
 }
 
-/// Construit la vue stylée depuis l'état du block entity.
-fn view_from_state(state: &LecternState) -> LecternView {
-    let book_name = block_entity::lectern::stack_name(&state.book);
+/// Construit la vue stylée depuis un nom de livre, ses métadonnées et la page.
+fn view_from_parts(
+    book_name: Option<&str>,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+    page: i32,
+) -> LecternView {
     let mut pages: Vec<String> = Vec::new();
     let mut styled_pages: Vec<Vec<TextSegment>> = Vec::new();
     match book_name {
         Some("written_book") => {
-            if !block_entity::lectern::is_valid_written_book(state.meta.as_ref()) {
+            if !block_entity::lectern::is_valid_written_book(meta) {
                 // `WrittenBookAccess.readPages` : page unique
                 // `book.invalid.tag` en `ChatFormatting.DARK_RED`.
                 let msg = crate::ui::lang_or("book.invalid.tag", "* Invalid book tag *");
@@ -188,7 +314,7 @@ fn view_from_state(state: &LecternState) -> LecternView {
                     click: None,
                     hover: None,
                 }]);
-            } else if let Some(meta) = &state.meta {
+            } else if let Some(meta) = meta {
                 for raw in &meta.book_pages {
                     let segments = parse_written_page(raw);
                     pages.push(components::to_plain_text(&segments));
@@ -197,7 +323,7 @@ fn view_from_state(state: &LecternState) -> LecternView {
             }
         }
         Some("writable_book") => {
-            if let Some(meta) = &state.meta {
+            if let Some(meta) = meta {
                 for raw in &meta.book_pages {
                     // `WritableBookAccess.getPageRaw` : `FormattedText.of(s)`
                     // (codes `§` interprétés par `StringDecomposer`).
@@ -210,20 +336,40 @@ fn view_from_state(state: &LecternState) -> LecternView {
         _ => {}
     }
     LecternView {
-        page: state.page,
+        page,
         pages,
         styled_pages,
     }
 }
 
-/// Lit l'état du bureau ouvert dans le registre des block entities.
+/// Construit la vue stylée depuis l'état du block entity.
+fn view_from_state(state: &LecternState) -> LecternView {
+    view_from_parts(
+        block_entity::lectern::stack_name(&state.book),
+        state.meta.as_ref(),
+        state.page,
+    )
+}
+
+/// Lit l'état du bureau ouvert dans le registre des block entities, ou le
+/// livre tenu en main s'il s'agit d'un écran de livre d'item.
 pub fn current_view() -> Option<LecternView> {
-    let pos = open_pos()?;
-    let state: Option<LecternState> = match block_entity::get(pos) {
-        Some(BlockEntity::Lectern(l)) => Some(l),
-        _ => None,
-    };
-    state.as_ref().map(view_from_state)
+    OPEN.with(|slot| {
+        let borrow = slot.borrow();
+        let open = borrow.as_ref()?;
+        match &open.source {
+            BookSource::Lectern { pos, .. } => {
+                let state: Option<LecternState> = match block_entity::get(*pos) {
+                    Some(BlockEntity::Lectern(l)) => Some(l),
+                    _ => None,
+                };
+                state.as_ref().map(view_from_state)
+            }
+            BookSource::Item { name, meta, page } => {
+                Some(view_from_parts(Some(name), meta.as_ref(), *page))
+            }
+        }
+    })
 }
 
 /// Géométrie de l'écran en pixels physiques (mêmes formules que
@@ -982,5 +1128,75 @@ mod tests {
         );
         close();
         crate::world::block_entity::forget(pos);
+    }
+
+    /// Livre tenu en main (`BookViewScreen.BookAccess.fromItem`) : pages
+    /// modifiables affichées, navigation `item_turn_page`/`item_set_page`,
+    /// livre écrit stylé JSON, tag invalide en rouge, `open_pos` None (pas de
+    /// bloc), fermeture.
+    #[test]
+    fn livre_en_main_ecran_de_lecture() {
+        data();
+        let writable = ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("writable_book").unwrap() as u16,
+            1,
+        );
+        let meta = ItemMeta {
+            book_pages: vec!["un".into(), "deux".into(), "trois".into()],
+            ..ItemMeta::default()
+        };
+        open_item(&writable, Some(&meta));
+        assert!(is_open());
+        assert!(is_item_open());
+        assert_eq!(open_pos(), None);
+        assert!(!may_build());
+        let view = current_view().unwrap();
+        assert_eq!(view.page, 0);
+        assert_eq!(view.pages, vec!["un", "deux", "trois"]);
+        assert!(item_turn_page(1));
+        assert_eq!(current_view().unwrap().page, 1);
+        assert!(item_set_page(2));
+        assert!(!item_turn_page(1), "dernière page : pas de changement");
+        assert!(item_turn_page(-1));
+        assert_eq!(current_view().unwrap().page, 1);
+        // Bouton Done pleine largeur (`may_build=false`) et pas de Take Book.
+        let l = layout(1280.0, 720.0, 2.0, false);
+        assert!(l.take_book.is_none());
+        let (dx, dy) = (l.done[0] + l.done[2] / 2.0, l.done[1] + l.done[3] / 2.0);
+        assert_eq!(
+            hit_action(dx, dy, 1280.0, 720.0, 2.0),
+            Some(LecternClick::Done)
+        );
+        assert_eq!(close(), None);
+        assert!(!is_open());
+
+        // Livre écrit : JSON stylé + `clickEvent`.
+        let written = ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("written_book").unwrap() as u16,
+            1,
+        );
+        let written_meta = ItemMeta {
+            book_pages: vec![r##"{"text":"Rouge","color":"red"}"##.into()],
+            book_title: Some("Titre".into()),
+            book_author: Some("Alice".into()),
+            ..ItemMeta::default()
+        };
+        open_item(&written, Some(&written_meta));
+        let view = current_view().unwrap();
+        assert_eq!(view.pages, vec!["Rouge"]);
+        assert_eq!(view.styled_pages[0][0].color, Some(components::RED));
+        close();
+
+        // Tag invalide (sans auteur) : page unique en DARK_RED.
+        let invalid = ItemMeta {
+            book_pages: vec!["p".into()],
+            book_title: Some("T".into()),
+            ..ItemMeta::default()
+        };
+        open_item(&written, Some(&invalid));
+        let view = current_view().unwrap();
+        assert_eq!(view.styled_pages.len(), 1);
+        assert_eq!(view.styled_pages[0][0].color, Some(components::DARK_RED));
+        close();
     }
 }

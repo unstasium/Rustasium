@@ -731,6 +731,12 @@ pub struct ItemMeta {
     pub book_title: Option<String>,
     /// `author` d'un livre écrit (`WrittenBookItem.TAG_AUTHOR`).
     pub book_author: Option<String>,
+    /// `generation` d'un livre écrit (`WrittenBookItem.TAG_GENERATION`, 0 par
+    /// défaut : `Original`, `1` copie, `2` copie de copie, `3` usé).
+    pub book_generation: i32,
+    /// `resolved` d'un livre écrit (`WrittenBookItem.TAG_RESOLVED`) : pages
+    /// déjà résolues par `resolveBookComponents`.
+    pub book_resolved: bool,
     /// `BlockEntityTag.Items` d'une boîte de shulker (27 slots max) : contenu
     /// porté par l'item lorsqu'elle est cassée/posée
     /// (`ShulkerBoxBlockEntity.saveToItem` / `BlockItem.updateCustomBlockEntityTag`).
@@ -792,6 +798,8 @@ impl ItemMeta {
             && self.book_pages.is_empty()
             && self.book_title.is_none()
             && self.book_author.is_none()
+            && self.book_generation == 0
+            && !self.book_resolved
             && self.block_entity_items.is_empty()
             && self.block_entity_record.is_none()
             && self.skull_owner_nbt.is_none()
@@ -1292,6 +1300,8 @@ impl ItemMeta {
         if self.book_pages.is_empty()
             && self.book_title.is_none()
             && self.book_author.is_none()
+            && self.book_generation == 0
+            && !self.book_resolved
         {
             tag.remove("pages");
         } else {
@@ -1320,6 +1330,16 @@ impl ItemMeta {
             None => {
                 tag.remove("author");
             }
+        }
+        if self.book_generation == 0 {
+            tag.remove("generation");
+        } else {
+            tag.set("generation", Tag::Int(self.book_generation));
+        }
+        if self.book_resolved {
+            tag.set("resolved", Tag::Byte(1));
+        } else {
+            tag.remove("resolved");
         }
 
         // `SkullOwner` d'une tête de joueur : compound GameProfile à la racine
@@ -1819,6 +1839,8 @@ impl ItemMeta {
             .get("author")
             .and_then(|t| t.as_str())
             .map(str::to_string);
+        meta.book_generation = tag.get("generation").and_then(tag_i32).unwrap_or(0);
+        meta.book_resolved = tag.get("resolved").and_then(tag_i32).is_some_and(|v| v != 0);
 
         meta.fireworks = tag.get("Fireworks").and_then(fireworks_from_nbt);
         meta.firework_explosion = tag
@@ -3491,5 +3513,30 @@ mod tests {
                 ..BucketTag::default()
             })
         );
+    }
+
+    /// Livre écrit : `generation` et `resolved` NBT (aller-retour, absence si
+    /// valeurs par défaut).
+    #[test]
+    fn livre_generation_et_resolved_nbt() {
+        let mut meta = ItemMeta {
+            book_pages: vec![r#"{"text":"page"}"#.to_string()],
+            book_title: Some("Titre".to_string()),
+            book_author: Some("Alice".to_string()),
+            book_generation: 2,
+            book_resolved: true,
+            ..ItemMeta::default()
+        };
+        let tag = meta.to_nbt();
+        assert_eq!(tag.get("generation"), Some(&Tag::Int(2)));
+        assert_eq!(tag.get("resolved"), Some(&Tag::Byte(1)));
+        assert_eq!(ItemMeta::from_nbt(&tag), meta);
+
+        meta.book_generation = 0;
+        meta.book_resolved = false;
+        let tag = meta.to_nbt();
+        assert!(tag.get("generation").is_none());
+        assert!(tag.get("resolved").is_none());
+        assert_eq!(ItemMeta::from_nbt(&tag), meta);
     }
 }

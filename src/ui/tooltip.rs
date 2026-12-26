@@ -328,8 +328,20 @@ pub fn item_lines_with(
         return Vec::new();
     }
     let rarity = item_rarity(stack, meta);
+    let written_book = stack.item
+        && crate::minecraft_data::item_name_by_id(stack.id as u32) == Some("written_book");
+    // `WrittenBookItem.getName` : titre du livre écrit s'il n'est pas vide
+    // (le nom personnalisé reste prioritaire via `getHoverName`).
+    let written_title = if written_book {
+        meta.and_then(|m| m.book_title.as_deref())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
     let name = meta
         .and_then(|m| m.custom_name.clone())
+        .or(written_title)
         .unwrap_or_else(|| crate::ui::container::stack_display_name(stack));
     let mut lines = vec![TooltipLine::new(name, rarity.color())];
 
@@ -365,6 +377,33 @@ pub fn item_lines_with(
                 color::GRAY,
             ));
         }
+    }
+
+    // `WrittenBookItem.appendHoverText` : auteur (`book.byAuthor`, gris) puis
+    // génération (`book.generation.<n>`, gris) — présents dès que le tag
+    // existe, masqués avec `HideFlags.ADDITIONAL`.
+    if written_book && tooltip_part_visible(meta.hide_flags, HIDE_ADDITIONAL) {
+        if let Some(author) = &meta.book_author {
+            if !author.is_empty() {
+                let fmt = crate::ui::lang_or("book.byAuthor", "by %1$s");
+                lines.push(TooltipLine::new(
+                    fmt.replace("%1$s", author),
+                    color::GRAY,
+                ));
+            }
+        }
+        let gen = meta.book_generation;
+        let fallback = match gen {
+            0 => "Original",
+            1 => "Copy of original",
+            2 => "Copy of a copy",
+            _ => "Tattered",
+        };
+        let key = format!("book.generation.{gen}");
+        lines.push(TooltipLine::new(
+            crate::ui::lang_or(&key, fallback),
+            color::GRAY,
+        ));
     }
 
     if tooltip_part_visible(meta.hide_flags, HIDE_ENCHANTMENTS) {
@@ -807,6 +846,40 @@ mod tests {
         meta.hide_flags = 1 | (1 << 2) | (1 << 5);
         let hidden = item_lines(banner, Some(&meta));
         assert_eq!(hidden.len(), 1, "seul le nom reste : {hidden:?}");
+    }
+
+    #[test]
+    fn infobulle_livre_ecrit_titre_auteur_generation() {
+        init();
+        let book = item("written_book");
+        let meta = ItemMeta {
+            book_pages: vec![r#"{"text":"p"}"#.to_string()],
+            book_title: Some("Mon carnet".to_string()),
+            book_author: Some("Alice".to_string()),
+            book_generation: 1,
+            ..ItemMeta::default()
+        };
+        let lines = item_lines_with(book, Some(&meta), false);
+        assert_eq!(lines[0].text, "Mon carnet", "WrittenBookItem.getName");
+        assert_eq!(lines[1].text, "by Alice");
+        assert_eq!(lines[1].color, color::GRAY);
+        assert_eq!(lines[2].text, "Copy of original");
+        assert_eq!(lines[2].color, color::GRAY);
+        // Sans titre : nom d'item standard, lignes auteur/génération gardées.
+        let untitled = ItemMeta {
+            book_title: Some(String::new()),
+            ..meta.clone()
+        };
+        let lines = item_lines_with(book, Some(&untitled), false);
+        assert_eq!(lines[0].text, crate::ui::container::stack_display_name(book));
+        // `HideFlags.ADDITIONAL` masque auteur et génération.
+        let hidden = ItemMeta {
+            hide_flags: HIDE_ADDITIONAL,
+            ..meta
+        };
+        let lines = item_lines_with(book, Some(&hidden), false);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Mon carnet");
     }
 
     /// Couleurs ARGB exactes de `TooltipRenderUtil`.

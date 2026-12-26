@@ -1347,6 +1347,12 @@ impl App {
         let swf = gw * scale;
         let shf = gh * scale;
 
+        // Éditeur de livre : seuls Done/Sign/Finalize/Cancel jouent
+        // `ui.button.click` ; les boutons de page jouent `item.book.page_turn`
+        // via l'action `PageChanged`.
+        if crate::ui::screens::book::editor_open() {
+            return crate::ui::screens::book::hit_ui_button(mx, my, swf, shf, scale);
+        }
         // Écran de lecture : seuls Done / Take Book jouent `ui.button.click`
         // (les boutons de page du lecteur laissent le son `item.book.page_turn`
         // au `levelEvent 1043` du changement de page).

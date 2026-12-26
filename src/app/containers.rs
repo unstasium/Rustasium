@@ -1349,6 +1349,124 @@ impl App {
         true
     }
 
+    /// Ouvre l'écran d'édition d'un livre modifiable
+    /// (`WritableBookItem.use` → `LocalPlayer.openItemGui` →
+    /// `BookEditScreen`). Le livre est lu dans le slot `slot` de l'inventaire ;
+    /// `false` si ce n'est pas un `writable_book`.
+    pub fn open_writable_book(&mut self, slot: usize) -> bool {
+        let Some(stack) = self.inventory.slots.get(slot).copied() else {
+            return false;
+        };
+        if block_entity::lectern::stack_name(&stack) != Some("writable_book") {
+            return false;
+        }
+        if self.container.is_some() {
+            self.close_container();
+        }
+        let pages = self
+            .inventory
+            .meta(slot)
+            .map(|m| m.book_pages.clone())
+            .unwrap_or_default();
+        crate::ui::screens::book::open_editor(slot, pages);
+        let mut c = Container::new(ContainerKind::Hopper);
+        c.refresh();
+        self.container = Some(c);
+        self.inventory.open = true;
+        self.game_state = GameState::Furnace;
+        self.release_mouse();
+        true
+    }
+
+    /// Ouvre l'écran de lecture d'un livre tenu en main
+    /// (`WrittenBookItem.use`/`WritableBookItem.use` → `openItemGui` →
+    /// `BookViewScreen`). Un `written_book` est résolu au passage
+    /// (`WrittenBookItem.resolveBookComponents`). `false` pour tout autre item.
+    pub fn open_book_in_hand(&mut self, slot: usize) -> bool {
+        let Some(stack) = self.inventory.slots.get(slot).copied() else {
+            return false;
+        };
+        let Some(name) = block_entity::lectern::stack_name(&stack) else {
+            return false;
+        };
+        if !matches!(name, "written_book" | "writable_book") {
+            return false;
+        }
+        if name == "written_book" {
+            let current = self.inventory.meta(slot).cloned();
+            if let Some(resolved) =
+                block_entity::lectern::resolve_written_book_meta(current.as_ref())
+            {
+                self.inventory.set_meta(slot, Some(resolved));
+            }
+        }
+        if self.container.is_some() {
+            self.close_container();
+        }
+        let meta = self.inventory.meta(slot).cloned();
+        crate::ui::screens::lectern::open_item(&stack, meta.as_ref());
+        let mut c = Container::new(ContainerKind::Hopper);
+        c.refresh();
+        self.container = Some(c);
+        self.inventory.open = true;
+        self.game_state = GameState::Furnace;
+        self.release_mouse();
+        true
+    }
+
+    /// Applique l'enregistrement de `BookEditScreen` au slot d'inventaire
+    /// (`ServerboundEditBookPacket` → `updateBookContents` / `signBook`).
+    fn apply_book_save(&mut self, save: crate::ui::screens::book::BookSave) {
+        let slot = save.slot;
+        let Some(stack) = self.inventory.slots.get(slot).copied() else {
+            return;
+        };
+        if block_entity::lectern::stack_name(&stack) != Some("writable_book") {
+            return;
+        }
+        let mut meta = self.inventory.meta(slot).cloned().unwrap_or_default();
+        if save.signed {
+            let Some(written) = crate::minecraft_data::item_id_u16("written_book") else {
+                return;
+            };
+            meta.book_pages = save.pages;
+            meta.book_title = Some(save.title);
+            meta.book_author = Some(self.player_name.clone());
+            meta.book_generation = 0;
+            meta.book_resolved = false;
+            self.inventory.slots[slot] = ItemStack::new_item(written, 1);
+            self.inventory.set_meta(slot, Some(meta));
+        } else {
+            meta.book_pages = save.pages;
+            self.inventory.set_meta(slot, Some(meta));
+        }
+    }
+
+    /// Exécute une action de l'éditeur de livre (`BookEditScreen`).
+    pub(crate) fn handle_book_edit_action(&mut self, action: crate::ui::screens::book::BookEditAction) {
+        use crate::ui::screens::book::BookEditAction;
+        match action {
+            BookEditAction::Consumed => {}
+            BookEditAction::PageChanged => {
+                if let Some(a) = &mut self.audio {
+                    a.play_ui(crate::audio::SoundEvent::BookPageTurn);
+                }
+            }
+            BookEditAction::Done => {
+                if let Some(save) = crate::ui::screens::book::save_and_close(false) {
+                    self.apply_book_save(save);
+                }
+                self.close_container();
+            }
+            BookEditAction::Finalize => {
+                if let Some(save) = crate::ui::screens::book::save_and_close(true) {
+                    self.apply_book_save(save);
+                }
+                self.close_container();
+            }
+        }
+    }
+
     /// Change la page du bureau de lecture (`LecternMenu` boutons 1/2) : borne
     /// la page (`setPage`), met à jour le block entity, déclenche
     /// `signalPageChange` (`powered=true`, tick planifié 2 ticks) et joue
@@ -1446,22 +1564,34 @@ impl App {
     /// Exécute un clic de l'écran de lecture (boutons de page, Done, Take Book).
     fn handle_lectern_click(&mut self, action: Option<crate::ui::screens::lectern::LecternClick>) {
         use crate::ui::screens::lectern::LecternClick;
-        let Some(pos) = crate::ui::screens::lectern::open_pos() else {
+        let item_screen = crate::ui::screens::lectern::is_item_open();
+        let pos = crate::ui::screens::lectern::open_pos();
+        if !item_screen && pos.is_none() {
             return;
-        };
+        }
         match action {
             Some(LecternClick::PrevPage) => {
-                self.lectern_change_page(pos, -1);
+                if let Some(pos) = pos {
+                    self.lectern_change_page(pos, -1);
+                } else {
+                    crate::ui::screens::lectern::item_turn_page(-1);
+                }
             }
             Some(LecternClick::NextPage) => {
-                self.lectern_change_page(pos, 1);
+                if let Some(pos) = pos {
+                    self.lectern_change_page(pos, 1);
+                } else {
+                    crate::ui::screens::lectern::item_turn_page(1);
+                }
             }
             Some(LecternClick::TakeBook) => {
-                if self.lectern_take_book(pos) {
-                    // `LecternBlockEntity.bookAccess.stillValid` devient faux :
-                    // `ServerPlayer.tick` ferme le conteneur (fermeture
-                    // immédiate ici).
-                    self.close_container();
+                if let Some(pos) = pos {
+                    if self.lectern_take_book(pos) {
+                        // `LecternBlockEntity.bookAccess.stillValid` devient faux :
+                        // `ServerPlayer.tick` ferme le conteneur (fermeture
+                        // immédiate ici).
+                        self.close_container();
+                    }
                 }
             }
             Some(LecternClick::Done) => {
@@ -1469,7 +1599,11 @@ impl App {
             }
             // `clickEvent` `change_page` : saut de page absolu (`forcePage`).
             Some(LecternClick::ChangePage(page)) => {
-                self.lectern_set_page(pos, page);
+                if let Some(pos) = pos {
+                    self.lectern_set_page(pos, page);
+                } else {
+                    crate::ui::screens::lectern::item_set_page(page);
+                }
             }
             // `clickEvent` `run_command` : `Screen.handleComponentClicked`
             // envoie la commande (filtrée, préfixée `/`) puis
@@ -2352,6 +2486,12 @@ impl App {
             if crate::ui::screens::lectern::is_open() {
                 crate::ui::screens::lectern::close();
             }
+            // Éditeur de livre : `Échap`/fermeture sans validation jette les
+            // modifications locales (`BookEditScreen` ne sauvegarde que via
+            // Done / Sign and Close).
+            if crate::ui::screens::book::editor_open() {
+                crate::ui::screens::book::close_editor();
+            }
             // `ChestBlockEntity.stopOpen` / `BarrelBlockEntity.stopOpen` :
             // son de fermeture + vibration `CONTAINER_CLOSE`. Les montures
             // (bateau-coffre, wagonnet) n'ont pas de `chest_pos` de bloc.
@@ -2824,10 +2964,15 @@ impl App {
     /// Un pas de 20 Hz : block entity ouvert + registre (sans élagage), puis
     /// effets différés (items cuits des feux de camp, vagues des générateurs).
     fn tick_block_entity_step(&mut self) {
+        // Éditeur de livre (`BookEditScreen.tick`) : seul le compteur
+        // d'animation du curseur avance (monde gelé en `GameState::Furnace`).
+        if crate::ui::screens::book::editor_open() {
+            crate::ui::screens::book::tick();
+        }
         // Écran de lecture ouvert : le monde est gelé (`GameState::Furnace`),
         // on sert uniquement les ticks planifiés du bureau (retour de
         // `powered=false` après 2 ticks) au rythme 20 Hz de cet appel.
-        if crate::ui::screens::lectern::is_open() {
+        if crate::ui::screens::lectern::open_pos().is_some() {
             let dirty = match self.world.lock() {
                 Ok(mut world) => world.tick_lectern_screen(),
                 Err(_) => Vec::new(),
@@ -4792,6 +4937,25 @@ impl App {
             self.on_creative_click_full(mx, my, right, shift);
             return;
         }
+        // Éditeur de livre (`BookEditScreen`) : boutons, pages et curseur
+        // dédiés.
+        if crate::ui::screens::book::editor_open() {
+            let (sw, sh) = self
+                .renderer
+                .as_ref()
+                .map(|r| r.screen_size())
+                .unwrap_or((1280, 720));
+            let scale = menu::gui_scale(sw, sh);
+            let shift = self.input_state.is_key_pressed(KeyCode::ShiftLeft)
+                || self.input_state.is_key_pressed(KeyCode::ShiftRight);
+            let action = if right {
+                crate::ui::screens::book::BookEditAction::Consumed
+            } else {
+                crate::ui::screens::book::click(mx, my, sw as f32, sh as f32, scale, shift)
+            };
+            self.handle_book_edit_action(action);
+            return;
+        }
         // Écran de lecture du bureau de lecture (`LecternScreen`) : écran
         // dédié avec sa propre géométrie ; seuls les boutons réagissent au
         // clic gauche (comme `AbstractWidget.mouseClicked`).
@@ -5554,6 +5718,10 @@ impl App {
         if self.container.is_none() {
             return false;
         }
+        // Éditeur de livre : page courante ou titre en signature.
+        if crate::ui::screens::book::editor_open() {
+            return crate::ui::screens::book::text(text);
+        }
         // Écran d'édition du bloc de commande : `commandEdit`.
         if crate::ui::screens::command_block::editor_open() {
             return crate::ui::screens::command_block::text(text);
@@ -5599,6 +5767,9 @@ impl App {
     pub fn on_container_backspace(&mut self) -> bool {
         if self.container.is_none() {
             return false;
+        }
+        if crate::ui::screens::book::editor_open() {
+            return crate::ui::screens::book::backspace();
         }
         if crate::ui::screens::command_block::editor_open() {
             return crate::ui::screens::command_block::backspace();
@@ -11796,5 +11967,157 @@ mod tests {
         let expected_y = (((tz - data.center_z) as f32 / scale as f32 * 2.0 + 0.5) as i32) as i8;
         assert_eq!((decoration.x, decoration.y), (expected_x, expected_y));
         assert!(tx != 0 || tz != 0, "structure réelle trouvée pour la graine 42");
+    }
+
+    /// Livre modifiable : clic droit → `BookEditScreen`, saisie, Done
+    /// (enregistre les pages), réouverture, Sign + titre + Sign and Close
+    /// (`written_book` avec auteur, titre trimé et pages JSON), puis clic
+    /// droit → `BookViewScreen` sur l'item avec résolution `resolved`.
+    #[test]
+    fn livre_modifiable_edition_signature_et_lecture_en_main() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let (mut app, _registry_guard) = test_app_registry();
+        use crate::ui::screens::book;
+        let slot = app.inventory.selected_slot();
+        let writable = crate::minecraft_data::item_id_u16("writable_book").expect("writable_book");
+        app.inventory.slots[slot] = ItemStack::new_item(writable, 1);
+        app.inventory.set_meta(slot, None);
+
+        // Clic droit : ouvre l'éditeur de livre, monde en pause, stat ITEM_USED.
+        assert!(app.try_use_item(), "livre modifiable ouvert");
+        assert!(book::editor_open());
+        assert!(crate::ui::screens::lectern::is_item_open() == false);
+        assert_eq!(app.game_state, GameState::Furnace);
+        let scale = menu::gui_scale(1280, 720);
+        let layout = book::layout(1280.0, 720.0, scale, false, false);
+        let center = |r: [f32; 4]| (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+
+        // Saisie puis page suivante (2e page) et texte.
+        assert!(app.on_container_text("Bonjour"));
+        let (fx, fy) = center(layout.forward);
+        app.on_container_click_full(fx, fy, false, false);
+        assert!(book::with_editor(|e| e.current_page == 1).unwrap());
+        assert!(app.on_container_text("Page deux"));
+        assert_eq!(
+            book::with_editor(|e| e.pages.clone()).unwrap(),
+            vec!["Bonjour".to_string(), "Page deux".to_string()]
+        );
+
+        // Done : enregistre les pages dans l'ItemMeta et ferme l'écran.
+        let (dx, dy) = center(layout.right_button);
+        app.on_container_click_full(dx, dy, false, false);
+        assert!(!book::editor_open());
+        assert!(app.container.is_none());
+        assert_eq!(app.game_state, GameState::Playing);
+        assert_eq!(
+            app.inventory.meta(slot).unwrap().book_pages,
+            vec!["Bonjour".to_string(), "Page deux".to_string()]
+        );
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(app.inventory.slots[slot].id as u32),
+            Some("writable_book")
+        );
+
+        // Réouverture : pages relues ; Sign → titre → Sign and Close.
+        assert!(app.try_use_item());
+        let loaded = book::with_editor(|e| (e.pages.clone(), e.title.clone())).unwrap();
+        assert_eq!(loaded.0, vec!["Bonjour", "Page deux"]);
+        assert_eq!(loaded.1, "");
+        let (sx, sy) = center(layout.left_button);
+        app.on_container_click_full(sx, sy, false, false);
+        assert!(book::with_editor(|e| e.is_signing).unwrap());
+        assert!(app.on_container_text("Mon Livre"));
+        // La page n'est plus éditable en signature : le texte va au titre.
+        assert!(app.on_container_text("X"));
+        assert_eq!(
+            book::with_editor(|e| (e.title.clone(), e.pages.clone())).unwrap(),
+            ("Mon LivreX".to_string(), vec!["Bonjour".to_string(), "Page deux".to_string()])
+        );
+        // Annuler puis refaire Sign (le titre est conservé par le champ).
+        let (cx, cy) = center(layout.right_button);
+        app.on_container_click_full(cx, cy, false, false);
+        assert!(!book::with_editor(|e| e.is_signing).unwrap());
+        app.on_container_click_full(sx, sy, false, false);
+        // Finalize (titre non vide).
+        app.on_container_click_full(sx, sy, false, false);
+        assert!(!book::editor_open());
+        assert!(app.container.is_none());
+        let written_id = crate::minecraft_data::item_id_u16("written_book").unwrap();
+        assert_eq!(app.inventory.slots[slot].id, written_id);
+        let meta = app.inventory.meta(slot).unwrap();
+        assert_eq!(meta.book_title.as_deref(), Some("Mon LivreX"));
+        assert_eq!(meta.book_author.as_deref(), Some("Player"));
+        assert_eq!(meta.book_generation, 0);
+        assert!(!meta.book_resolved);
+        assert_eq!(
+            meta.book_pages,
+            vec![
+                book::literal_component("Bonjour"),
+                book::literal_component("Page deux"),
+            ]
+        );
+
+        // Clic droit sur le livre écrit : écran de lecture sur l'item + tag
+        // `resolved=true` (aucune page réécrite car déjà JSON valide).
+        assert!(app.try_use_item(), "livre écrit ouvert");
+        assert!(crate::ui::screens::lectern::is_open());
+        assert!(crate::ui::screens::lectern::is_item_open());
+        assert_eq!(crate::ui::screens::lectern::open_pos(), None);
+        let view = crate::ui::screens::lectern::current_view().unwrap();
+        assert_eq!(view.pages, vec!["Bonjour", "Page deux"]);
+        assert!(app.inventory.meta(slot).unwrap().book_resolved);
+        app.close_container();
+        assert!(!crate::ui::screens::lectern::is_open());
+        assert_eq!(app.game_state, GameState::Playing);
+
+        // Fermeture Échap de l'éditeur sans Done : les modifications sont
+        // jetées (aucune écriture dans l'inventaire).
+        let slot2 = 1usize;
+        app.inventory.slots[slot2] = ItemStack::new_item(writable, 1);
+        app.inventory.set_meta(
+            slot2,
+            Some(crate::minecraft_data::ItemMeta {
+                book_pages: vec!["avant".to_string()],
+                ..Default::default()
+            }),
+        );
+        app.inventory.hotbar_selected = slot2;
+        assert!(app.try_use_item());
+        assert!(app.on_container_text(" modifié"));
+        app.close_container();
+        assert!(!book::editor_open());
+        assert_eq!(
+            app.inventory.meta(slot2).unwrap().book_pages,
+            vec!["avant".to_string()]
+        );
+
+        // Livre écrit au tag invalide (sans auteur) : page `book.invalid.tag`
+        // en rouge à l'ouverture, `resolved` posé quand même.
+        let slot3 = 2usize;
+        app.inventory.slots[slot3] = ItemStack::new_item(written_id, 1);
+        app.inventory.set_meta(
+            slot3,
+            Some(crate::minecraft_data::ItemMeta {
+                book_pages: vec!["brut".to_string()],
+                book_title: Some("T".to_string()),
+                ..Default::default()
+            }),
+        );
+        app.inventory.hotbar_selected = slot3;
+        assert!(app.try_use_item());
+        let resolved = app.inventory.meta(slot3).unwrap();
+        assert!(resolved.book_resolved, "resolved posé avant validation");
+        assert_eq!(
+            resolved.book_pages,
+            vec!["brut".to_string()],
+            "tag invalide : pages non réécrites"
+        );
+        let view = crate::ui::screens::lectern::current_view().unwrap();
+        assert_eq!(view.styled_pages.len(), 1);
+        assert_eq!(
+            view.styled_pages[0][0].text,
+            crate::ui::lang_or("book.invalid.tag", "* Invalid book tag *")
+        );
+        app.close_container();
     }
 }

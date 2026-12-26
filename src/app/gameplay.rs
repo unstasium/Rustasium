@@ -7936,6 +7936,26 @@ impl App {
         // Objet-au-bout-d'un-bâton (`FoodOnAStickItem.use`) : boost de la
         // monture pilotée (`Pig` avec carotte, `Strider` avec champignon
         // déformé), usure de 1 et remplacement par une canne si cassé.
+        // Livres (`WritableBookItem.use` / `WrittenBookItem.use` →
+        // `Player.openItemGui`) : `BookEditScreen` pour un livre modifiable,
+        // `BookViewScreen` (résolution des composants au passage) pour un
+        // livre écrit ; les deux accordent `Stats.ITEM_USED`.
+        if stack.item && matches!(held_name, "writable_book" | "written_book") {
+            let slot = self.inventory.selected_slot();
+            let opened = if held_name == "writable_book" {
+                self.open_writable_book(slot)
+            } else {
+                self.open_book_in_hand(slot)
+            };
+            if opened {
+                self.award_stat_item_used(stack);
+                return true;
+            }
+            return false;
+        }
+        // Objet-au-bout-d'un-bâton (`FoodOnAStickItem.use`) : boost de la
+        // monture pilotée (`Pig` avec carotte, `Strider` avec champignon
+        // déformé), usure de 1 et remplacement par une canne si cassé.
         if stack.item
             && matches!(held_name, "carrot_on_a_stick" | "warped_fungus_on_a_stick")
         {

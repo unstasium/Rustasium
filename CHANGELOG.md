@@ -1,5 +1,51 @@
 ## [Unreleased]
 
+### Livres : édition (`BookEditScreen`) et lecture en main (`BookViewScreen`)
+- **Édition d'un livre modifiable** (`ui/screens/book.rs`, `app/containers.rs`,
+  `app/keyboard.rs`) : portage de `WritableBookItem.use` →
+  `LocalPlayer.openItemGui` → `BookEditScreen` (clic droit sur un
+  `writable_book`) : fond `book.png`, texte sur 114 px / 14 lignes de 9 px,
+  indicateur de page, curseur clignotant (`frameTick / 6 % 2 == 0`), boutons
+  `PageButton`, `Sign`/`Done`, mode signature (`book.editTitle`,
+  `book.byAuthor`, `book.finalizeWarning`, `Sign and Close` actif seulement si
+  le titre `trim` est non vide, `Cancel`), caractères autorisés
+  `SharedConstants.isAllowedChatCharacter`, validation de page
+  (`length < 1024` UTF-16 et hauteur ≤ 128 px), titre `< 16` UTF-16, jusqu'à
+  100 pages (`appendPageToBook`), navigation curseur/sélection (flèches,
+  Ctrl=mot, Haut/Bas par ligne, Début/Fin, Maj, Page précédente/suivante,
+  Ctrl+A, clic dans le texte), `Done` = `saveChanges(false)` (supprime les
+  pages vides finales puis écrit `pages` dans `ItemMeta`), `Sign and Close` =
+  `ServerGamePacketListenerImpl.signBook` (`written_book` avec `author` =
+  nom du joueur, `title` trimé, pages converties en composants JSON
+  `{"text":…}`), Échap ferme sans enregistrer.
+- **Lecture en main** (`ui/screens/lectern.rs`, `app/containers.rs`,
+  `app/keyboard.rs`) : `WrittenBookItem.use` / `WritableBookItem.use` →
+  `BookViewScreen.BookAccess.fromItem` réutilise l'écran de lecture du bureau
+  (sans `Take Book`, `open_pos()` nul), pages stylées JSON des livres écrits,
+  `book.invalid.tag` en rouge, `PageUp/PageDown` et flèches tournent les pages
+  (`item.book.page_turn`), `clickEvent` `change_page`/`run_command` gérés.
+- **Résolution et métadonnées** (`world/block_entity/lectern.rs`,
+  `minecraft_data/item_meta.rs`, `ui/tooltip.rs`) :
+  `WrittenBookItem.resolveBookComponents` au clic droit (pose `resolved=true`,
+  enveloppe les pages non JSON en littéraux `{"text":…}` si le tag est
+  valide) ; `ItemMeta.book_generation`/`book_resolved` persistés en JSON
+  natif et NBT Java (`generation`, `resolved`) ; infobulle d'un livre écrit
+  (`WrittenBookItem.getName`, `book.byAuthor`, `book.generation.<n>`,
+  masqués par `HideFlags.ADDITIONAL`).
+- **Écarts documentés** : pas de presse-papiers (Ctrl+C/X/V consommés sans
+  effet), pas de sélection par double-clic/glisser, index de curseur en
+  `char` Rust (validation en UTF-16), pas de `filtered_pages`/`filtered_title`
+  (filtrage serveur absent en solo), pages JSON valides non re-sérialisées à
+  la résolution ; `updateLocalCopy` d'une liste vide reste sans page dans
+  `ItemMeta` (limite commune documentée).
+- **Tests** : `ui::screens::book::tests` (8 : validation, découpage,
+  saisie/curseur/mots, limites de page, boutons/pages/clics, titre/signature,
+  enregistrement/pages vides, clic texte), `livre_en_main_ecran_de_lecture`
+  (`ui::screens::lectern::tests`, 7 verts),
+  `livre_modifiable_edition_signature_et_lecture_en_main` (bout en bout),
+  `infobulle_livre_ecrit_titre_auteur_generation` (`ui::tooltip::tests`, 12
+  verts), `livre_generation_et_resolved_nbt`.
+
 ### Marchand errant : spawner naturel (`WanderingTraderSpawner`) et disparition (`DespawnDelay`)
 - **Spawner** (`world/wandering_trader.rs`, `app/mobs.rs`) : port de
   `WanderingTraderSpawner` (1.20.1) — `tickDelay` 1200, `spawnDelay` 24000,

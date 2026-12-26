@@ -887,6 +887,77 @@ impl App {
                 }
             },
             GameState::Inventory | GameState::Crafting | GameState::Furnace => {
+                // Éditeur de livre (`BookEditScreen`) : saisie, navigation
+                // curseur, pages, signature (Entrée valide le titre).
+                if crate::ui::screens::book::editor_open() {
+                    let shift = self.input_state.is_key_pressed(KeyCode::ShiftLeft)
+                        || self.input_state.is_key_pressed(KeyCode::ShiftRight);
+                    let ctrl = self.input_state.is_key_pressed(KeyCode::ControlLeft)
+                        || self.input_state.is_key_pressed(KeyCode::ControlRight);
+                    use crate::ui::screens::book;
+                    match key {
+                        PhysicalKey::Code(KeyCode::Escape) => self.close_container(),
+                        PhysicalKey::Code(KeyCode::Enter)
+                        | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+                            let action = book::enter();
+                            self.handle_book_edit_action(action);
+                        }
+                        PhysicalKey::Code(KeyCode::Backspace) => {
+                            if ctrl {
+                                book::backspace_word();
+                            } else {
+                                book::backspace();
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::Delete) => {
+                            if ctrl {
+                                book::delete_word();
+                            } else {
+                                book::delete();
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowLeft) => {
+                            book::move_by(-1, shift, ctrl);
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowRight) => {
+                            book::move_by(1, shift, ctrl);
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowUp) => {
+                            book::move_line(-1, shift);
+                        }
+                        PhysicalKey::Code(KeyCode::ArrowDown) => {
+                            book::move_line(1, shift);
+                        }
+                        PhysicalKey::Code(KeyCode::Home) => book::key_home(ctrl, shift),
+                        PhysicalKey::Code(KeyCode::End) => book::key_end(ctrl, shift),
+                        PhysicalKey::Code(KeyCode::PageUp) => {
+                            if book::page_back() {
+                                self.play_ui_sound(crate::audio::SoundEvent::BookPageTurn);
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::PageDown) => {
+                            if book::page_forward() {
+                                self.play_ui_sound(crate::audio::SoundEvent::BookPageTurn);
+                            }
+                        }
+                        PhysicalKey::Code(KeyCode::KeyA) if ctrl => {
+                            book::select_all();
+                        }
+                        PhysicalKey::Code(KeyCode::KeyC)
+                        | PhysicalKey::Code(KeyCode::KeyX)
+                        | PhysicalKey::Code(KeyCode::KeyV)
+                            if ctrl =>
+                        {
+                            // Presse-papiers non porté (écart documenté).
+                        }
+                        _ => {
+                            if let Some(text) = text {
+                                book::text(text);
+                            }
+                        }
+                    }
+                    return true;
+                }
                 // Écran de lecture du bureau (`LecternScreen`/`BookViewScreen`) :
                 // Échap/E ferment, PageUp/PageDown (codes GLFW 266/267 de
                 // `BookViewScreen.keyPressed`) et flèches gauche/droite tournent
@@ -901,12 +972,16 @@ impl App {
                         | PhysicalKey::Code(KeyCode::ArrowLeft) => {
                             if let Some(pos) = crate::ui::screens::lectern::open_pos() {
                                 self.lectern_change_page(pos, -1);
+                            } else if crate::ui::screens::lectern::item_turn_page(-1) {
+                                self.play_ui_sound(crate::audio::SoundEvent::BookPageTurn);
                             }
                         }
                         PhysicalKey::Code(KeyCode::PageDown)
                         | PhysicalKey::Code(KeyCode::ArrowRight) => {
                             if let Some(pos) = crate::ui::screens::lectern::open_pos() {
                                 self.lectern_change_page(pos, 1);
+                            } else if crate::ui::screens::lectern::item_turn_page(1) {
+                                self.play_ui_sound(crate::audio::SoundEvent::BookPageTurn);
                             }
                         }
                         _ => {}
