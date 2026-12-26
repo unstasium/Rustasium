@@ -61,9 +61,13 @@
 //   - `TargetingConditions::test` ne modélise pas l'invulnérabilité
 //     (`LivingEntity.isInvulnerable`) ; le joueur spectateur est déjà absent
 //     du snapshot et le créatif reste ciblable (cf. `entity_view.rs`) ;
-//   - `NearestAttackableWitchTargetGoal` (sorcière : `canAttack` piloté par la
-//     potion en cours) et `NearestHealableRaiderTargetGoal` (raids) sont
-//     déclarés mais non câblés dans les tables (système de raids absent) ;
+//   - `NearestAttackableWitchTargetGoal` (sorcière : `canAttack` piloté par
+//     la boisson ET le cooldown du but de soin) et
+//     `NearestHealableRaiderTargetGoal` (`HealableRaider`, priorité 2 de la
+//     sorcière) sont câblés ; le cooldown de 200 ticks réduits (100) vit dans
+//     `TargetGoalState::cooldown` et est décrémenté par `Mob::tick_witch`
+//     comme `Witch.aiStep` (`healRaidersGoal.decrementCooldown`), ce qui
+//     bloque `NearestAttackableWitchTargetGoal` tant qu'il est > 0 ;
 //   - `EndermanLookForPlayerGoal` : le délai `aggroTime` de 5 ticks après
 //     début du regard est déjà porté par `AiState::stare_ticks` (compteur du
 //     tick d'enderman) ; le but de ciblage utilise ce prédicat ;
@@ -179,7 +183,8 @@ pub enum TargetPredicate {
     SchoolingFish,
     /// `Shulker.ShulkerDefenseAttackGoal` : `instanceof Enemy`.
     ShulkerDefense,
-    /// `Witch` : `hasActiveRaid && target != Witch` (raids absents → jamais).
+    /// `Witch.NearestHealableRaiderTargetGoal` :
+    /// `hasActiveRaid && target != Witch` (cible de classe `Raider`).
     RaidHealable,
 }
 
@@ -886,17 +891,15 @@ pub struct ResetAngerSpec {
     pub alert_others_of_same_type: bool,
 }
 
-/// Spécification de `NearestHealableRaiderTargetGoal` / sorcière (déclaratif,
-/// non câblé : raids absents).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HealableRaiderSpec {
-    pub alert_others_of_same_type: bool,
-}
-
 /// Type de but de ciblage (partie statique, copiable dans les tables).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TargetGoalKind {
     Nearest(NearestSpec),
+    /// `NearestHealableRaiderTargetGoal` (sorcière, `Witch.java:59-61`) :
+    /// `canUse` exige `cooldown <= 0`, un tirage `nextBoolean`, un raid actif
+    /// et une cible raider non-sorcière (`RaidHealable`) ; `start` arme le
+    /// cooldown `reducedTickDelay(200)` et bloque le ciblage des joueurs.
+    HealableRaider(NearestSpec),
     HurtBy(HurtBySpec),
     ResetUniversalAnger(ResetAngerSpec),
     OwnerHurtBy,
@@ -920,7 +923,8 @@ pub struct TargetGoalState {
     pub timestamp: i32,
     /// `ResetUniversalAngerTargetGoal.lastHurtByPlayerTimestamp`.
     pub last_hurt_by_player_timestamp: i32,
-    /// `NearestHealableRaiderTargetGoal.cooldown` (non câblé).
+    /// `NearestHealableRaiderTargetGoal.cooldown` (`f_26085_`, décrémenté par
+    /// `Witch.aiStep` via `Mob::tick_witch`).
     pub cooldown: i32,
 }
 
@@ -934,7 +938,9 @@ pub struct TargetGoal {
 impl TargetGoal {
     pub fn new(kind: TargetGoalKind) -> Self {
         let unseen_memory_ticks = match kind {
-            TargetGoalKind::Nearest(spec) => spec.unseen_memory_ticks,
+            TargetGoalKind::Nearest(spec) | TargetGoalKind::HealableRaider(spec) => {
+                spec.unseen_memory_ticks
+            }
             TargetGoalKind::HurtBy(_) => 60,
             _ => 60,
         };
@@ -1018,6 +1024,8 @@ mod tests {
             velocity: Vector3::new(0.0, 0.0, 0.0),
             on_ground: true,
             alive: true,
+            health: 20.0,
+            max_health: 20.0,
             baby: false,
             in_water: false,
             tame: false,

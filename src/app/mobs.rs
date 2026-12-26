@@ -395,6 +395,9 @@ impl App {
             crate::entity::mob::is_piglin_loved_name(held_name)
         });
         let daytime = self.world_time.rem_euclid(24000) < 12000;
+        // `Raider.hasActiveRaid()` (`getCurrentRaid() != null && isActive()`) :
+        // miroir runtime pour le ciblage de soin de la sorcière.
+        let any_active_raid = self.worlds.raids.active_count() > 0;
         let mob_griefing = self.game_rules.get("mobGriefing") != 0;
         let do_mob_loot = self.game_rules.get("doMobLoot") != 0;
         // Règle `universalAnger` (`ResetUniversalAngerTargetGoal`/`HurtByTargetGoal`).
@@ -497,6 +500,7 @@ impl App {
                     continue;
                 }
                 mob.world_daytime = daytime;
+                mob.raid_active = mob.raid && any_active_raid;
                 mob.world_raining = self.weather >= 1;
                 mob.world_thundering = self.weather >= 2;
                 mob.world_do_mob_loot = do_mob_loot;

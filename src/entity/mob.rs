@@ -1522,6 +1522,13 @@ pub struct WitchState {
     pub see_time: i32,
     /// Potion bue (`Items.POTION` simulée) : effet appliqué à la fin des 32 ticks.
     pub drunk_potion: Option<&'static str>,
+    /// `NearestHealableRaiderTargetGoal.cooldown` (`f_26085_`) : armé à
+    /// `reducedTickDelay(200)` quand la sorcière cible un raider à soigner,
+    /// décrémenté à chaque `Witch.aiStep` ; > 0 bloque le ciblage des joueurs.
+    /// Porté par `WitchState` (et non par le but) car le `targetSelector` est
+    /// déplacé hors du mob pendant son tick ; `TargetGoalState::cooldown` en
+    /// conserve le miroir.
+    pub heal_cooldown: i32,
 }
 
 /// État du Ravager : attaque, étourdissement, rugissement et vitesse lissée.
@@ -4408,6 +4415,10 @@ pub struct Mob {
     pub boss_id: Option<u32>,
     /// Membre d'une vague de raid : survit à la purge `doMobSpawning=false`.
     pub raid: bool,
+    /// `Raider.hasActiveRaid()` (`getCurrentRaid() != null && isActive()`) :
+    /// miroir runtime posé par l'app depuis `RaidManager` avant le tick
+    /// (alimente `NearestHealableRaiderTargetGoal` de la sorcière).
+    pub raid_active: bool,
     /// Chef de patrouille / capitaine de raid (`PatrollingMonster.patrolLeader`,
     /// `Raider.isPatrolLeader`) : porte la bannière funeste en tête.
     pub patrol_leader: bool,
@@ -6035,6 +6046,8 @@ struct MobTargetAccess<'a> {
     is_day: bool,
     angry_at_player: bool,
     enderman_look: bool,
+    /// `Raider.hasActiveRaid()` de l'attaquant (`RaidHealable`).
+    has_active_raid: bool,
 }
 
 impl TargetingAccess for MobTargetAccess<'_> {
@@ -6068,7 +6081,9 @@ impl TargetingAccess for MobTargetAccess<'_> {
             TargetPredicate::AngryAtPlayer => target.is_player() && self.angry_at_player,
             TargetPredicate::DrownedOkTarget => !self.is_day || target.in_water,
             TargetPredicate::EndermanLook => target.is_player() && self.enderman_look,
-            TargetPredicate::RaidHealable => false,
+            TargetPredicate::RaidHealable => {
+                self.has_active_raid && target.kind != Some(MobKind::Witch)
+            }
             _ => false,
         }
     }
@@ -6301,6 +6316,7 @@ impl Mob {
             is_day,
             angry_at_player,
             enderman_look,
+            has_active_raid: self.raid_active,
         };
         conditions.test(&mut access, Some(&attacker), target)
     }
@@ -6438,7 +6454,11 @@ impl Mob {
             NearestExtra::ShulkerNearest => difficulty != 0,
             NearestExtra::ShulkerDefense => false,
             NearestExtra::WitchNotDrinking => {
+                // `NearestAttackableWitchTargetGoal.canUse` :
+                // `canAttack && super.canUse()` ; `canAttack` est posé par
+                // `Witch.aiStep` à `healRaidersGoal.getCooldown() <= 0`.
                 !self.witch.as_ref().is_some_and(|w| w.drinking)
+                    && self.witch_heal_cooldown() <= 0
             }
             NearestExtra::KillerRabbit => {
                 self.variants.rabbit == Some(RabbitVariant::Killer)
@@ -6557,6 +6577,25 @@ impl Mob {
                     return false;
                 }
                 let found = self.target_find_nearest(&spec, world, player, view, difficulty);
+                goal.state.target = found;
+                found.is_some()
+            }
+            TargetGoalKind::HealableRaider(spec) => {
+                // `NearestHealableRaiderTargetGoal.canUse` : cooldown nul,
+                // `random.nextBoolean()` (consommé avant le test de raid),
+                // raid actif du raider, puis `findTarget()` (classe Raider,
+                // prédicat `RaidHealable`, `mustSee`).
+                if self.witch_heal_cooldown() > 0 {
+                    return false;
+                }
+                if rand_int(&mut self.ai.target_rng, 2) != 0 {
+                    return false;
+                }
+                if !self.raid_active {
+                    return false;
+                }
+                let found =
+                    self.target_find_nearest(&spec, world, player, view, difficulty);
                 goal.state.target = found;
                 found.is_some()
             }
@@ -6766,6 +6805,12 @@ impl Mob {
                     goal, spec.must_see, follow, world, player, view, difficulty,
                 )
             }
+            TargetGoalKind::HealableRaider(spec) => {
+                let follow = self.target_follow_distance(spec.follow_factor);
+                self.target_goal_base_continue(
+                    goal, spec.must_see, follow, world, player, view, difficulty,
+                )
+            }
             TargetGoalKind::HurtBy(_) => {
                 // `Panda.PandaHurtByTargetGoal.canContinueToUse` : le panda
                 // abandonne la riposte s'il a reçu du bambou ou mordu sans
@@ -6827,6 +6872,19 @@ impl Mob {
     ) {
         match goal.kind {
             TargetGoalKind::Nearest(_) => {
+                if let Some(id) = goal.state.target {
+                    self.ai.target = Some(id);
+                }
+                self.target_goal_base_start(goal);
+            }
+            TargetGoalKind::HealableRaider(_) => {
+                // `NearestHealableRaiderTargetGoal.start` :
+                // `cooldown = reducedTickDelay(200)` puis `super.start()`.
+                let cooldown = ai::reduced_tick_delay(200);
+                goal.state.cooldown = cooldown;
+                if let Some(w) = self.witch.as_mut() {
+                    w.heal_cooldown = cooldown;
+                }
                 if let Some(id) = goal.state.target {
                     self.ai.target = Some(id);
                 }
@@ -7123,6 +7181,7 @@ impl Mob {
             pending_villager_converted: false,
             boss_id: None,
             raid: false,
+            raid_active: false,
             patrol_leader: false,
             hurt_by_player: false,
             last_damage_kind: DamageKind::Generic,
@@ -10446,7 +10505,20 @@ impl Mob {
                 special_freeze = special_ai;
             }
             MobKind::Witch => {
-                special_ai = self.tick_witch(world, player);
+                let local_view;
+                let witch_view = match view {
+                    Some(v) => v,
+                    None => {
+                        local_view = EntityView::single_mob(
+                            self,
+                            player,
+                            Some(&*world),
+                            difficulty,
+                        );
+                        &local_view
+                    }
+                };
+                special_ai = self.tick_witch(world, player, witch_view);
                 special_freeze = self.witch.map(|w| w.drinking).unwrap_or(false);
             }
             MobKind::Ravager => {
@@ -20006,7 +20078,18 @@ impl Mob {
     /// `RangedAttackGoal` 60 ticks / 10 blocs (l. 64). Retourne `true` quand
     /// l'automate prend la main (boisson ou tir), sinon le sélecteur générique
     /// fait errancer la sorcière.
-    fn tick_witch(&mut self, world: &World, player: Option<&PlayerPhysics>) -> bool {
+    fn tick_witch(
+        &mut self,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        view: &EntityView,
+    ) -> bool {
+        // `Witch.aiStep` : `healRaidersGoal.decrementCooldown()` avant tout ;
+        // `getCooldown() <= 0` débloque `attackPlayersGoal.canUse`
+        // (`NearestAttackableWitchTargetGoal`, cf. `WitchNotDrinking`).
+        if let Some(w) = self.witch.as_mut() {
+            w.heal_cooldown = w.heal_cooldown.saturating_sub(1);
+        }
         // `Witch.aiStep` (l. 153-155) : `nextFloat() < 7.5E-4` déclenche
         // l'événement 15 → 10 + rand(35) particules `WITCH` autour du haut de
         // l'AABB (`handleEntityEvent`, l. 165-174). `nextGaussian` est
@@ -20041,13 +20124,45 @@ impl Mob {
             self.witch = Some(st);
             return true;
         }
+        // Cible raider (`NearestHealableRaiderTargetGoal` → `RangedAttackGoal`
+        // → `performRangedAttack` branche `target instanceof Raider`) : la
+        // cible active doit être vivante et de classe raider, sinon on l'oublie.
+        let raider_target = self.ai.target.and_then(|id| {
+            if id.is_player() {
+                None
+            } else {
+                view.find(id)
+                    .filter(|t| t.alive && t.kind.is_some_and(is_raider_kind))
+                    .cloned()
+            }
+        });
+        if let Some(id) = self.ai.target {
+            if !id.is_player() && raider_target.is_none() {
+                self.ai.target = None;
+            }
+        }
         // Choix de la potion à boire (15 % / 15 % / 5 % / 50 %).
         let eye_in_water = state_is_water(world.get_state_world(
             self.position.x.floor() as i32,
             (self.position.y + 1.6).floor() as i32,
             self.position.z.floor() as i32,
         ));
-        let target = player.filter(|p| self.distance_to_player(p) <= WITCH_ATTACK_RADIUS);
+        // `NearestAttackableWitchTargetGoal.canUse` : `canAttack` exige le
+        // cooldown de soin écoulé (`WitchNotDrinking`), même pour l'attaque
+        // par proximité ci-dessous.
+        let target = player.filter(|p| {
+            self.witch_heal_cooldown() <= 0
+                && self.distance_to_player(p) <= WITCH_ATTACK_RADIUS
+        });
+        // `getTarget() != null && getTarget().distanceToSqr(this) > 121.0D` :
+        // la distance de la cible active (raider ou joueur) pour la Swiftness.
+        let target_distance_sq = if let Some(t) = &raider_target {
+            Some((t.position - self.position).magnitude2())
+        } else if self.ai.target == Some(EntityId::PLAYER) {
+            player.map(|p| self.distance_sq_to_player(p))
+        } else {
+            None
+        };
         let mut potion = None;
         if rand01(&mut self.rng) < WITCH_DRINK_CHANCE
             && eye_in_water
@@ -20064,10 +20179,8 @@ impl Mob {
         {
             potion = Some("healing");
         } else if rand01(&mut self.rng) < WITCH_SWIFT_CHANCE {
-            if let Some(p) = target {
-                if !self.has_effect("minecraft:speed")
-                    && self.distance_sq_to_player(p) > WITCH_SWIFT_RANGE_SQ
-                {
+            if let Some(d2) = target_distance_sq {
+                if !self.has_effect("minecraft:speed") && d2 > WITCH_SWIFT_RANGE_SQ {
                     potion = Some("swiftness");
                 }
             }
@@ -20080,7 +20193,43 @@ impl Mob {
             self.witch = Some(st);
             return true;
         }
-        // `RangedAttackGoal.tick` (l. 66-93).
+        // `RangedAttackGoal` sur la cible raider : suit la cible, s'arrête à
+        // portée + ligne de vue ≥ 5 ticks, puis lance soin/régénération.
+        if let Some(t) = raider_target {
+            let target_pos = Vector3::new(t.position.x, t.position.y, t.position.z);
+            let d2 = (target_pos - self.position).magnitude2();
+            let los = behaviors::has_line_of_sight(world, self.eye_position(), t.eye_position());
+            if los {
+                st.see_time += 1;
+            } else {
+                st.see_time = 0;
+            }
+            if d2 <= WITCH_ATTACK_RADIUS * WITCH_ATTACK_RADIUS && st.see_time >= 5 {
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                self.ai.jump = false;
+            } else {
+                let speed = self.kind.speed();
+                if !self.follow_target(world, target_pos, speed) {
+                    self.steer_directly(target_pos, speed);
+                }
+            }
+            st.attack_time -= 1;
+            if st.attack_time == 0 {
+                if los {
+                    self.perform_witch_raider_attack(&t);
+                    st.attack_time = WITCH_ATTACK_INTERVAL;
+                    st.see_time = 0;
+                }
+            } else if st.attack_time < 0 {
+                let f = (d2.sqrt() / WITCH_ATTACK_RADIUS).clamp(0.1, 1.0);
+                st.attack_time = (f * 0.0 + WITCH_ATTACK_INTERVAL as f32).floor() as i32;
+            }
+            self.ai.ranged.engaged = true;
+            self.witch = Some(st);
+            return true;
+        }
+        // `RangedAttackGoal.tick` (l. 66-93) sur le joueur.
         let Some(p) = target else {
             self.ai.ranged.engaged = false;
             self.witch = Some(st);
@@ -20131,10 +20280,48 @@ impl Mob {
         true
     }
 
-    /// `Witch.performRangedAttack` (Witch.java:189-223) : potion de dégâts par
-    /// défaut, lenteur au-delà de 8 blocs sans lenteur, poison si PV ≥ 8 sans
-    /// poison, faiblesse à ≤ 3 blocs (25 %). Ciblage joueur uniquement (le
-    /// moteur n'a pas d'identité de raider).
+    /// Branche `target instanceof Raider` de `Witch.performRangedAttack`
+    /// (`Witch.java:190-200`) : soin si la cible a ≤ 4 PV, sinon régénération,
+    /// `ThrownPotion` lancée à `shoot(dx, dy + d3×0.2, dz, 0.75, 8)`, puis
+    /// `setTarget(null)`.
+    fn perform_witch_raider_attack(&mut self, target: &crate::entity::ai::entity_view::EntitySnapshot) {
+        let potion = if target.health <= 4.0 {
+            "healing"
+        } else {
+            "regeneration"
+        };
+        let dx = target.position.x + target.velocity.x - self.position.x;
+        let dy = target.position.y + target.eye_height - 1.1 - self.position.y;
+        let dz = target.position.z + target.velocity.z - self.position.z;
+        let d3 = (dx * dx + dz * dz).sqrt();
+        let eye = self.eye_position();
+        let contents = projectile::PotionContents {
+            potion: potion.to_string(),
+            custom_effects: Vec::new(),
+            custom_color: None,
+            lingering: false,
+        };
+        let mut rng = self.rng;
+        let p = Projectile::potion_from_mob(
+            Point3::new(eye.x, eye.y, eye.z),
+            contents,
+            dx,
+            dy + d3 * 0.2,
+            dz,
+            WITCH_POTION_SPEED,
+            WITCH_POTION_INACCURACY,
+            &mut rng,
+        );
+        let pitch = 0.8 + rand01(&mut rng) * 0.4;
+        self.rng = rng;
+        self.ai.pending_projectile = Some(p);
+        self.ai.target = None;
+        self.push_sound_event("entity.witch.throw", 1.0, pitch);
+    }
+
+    /// `Witch.performRangedAttack` (Witch.java:189-223) sur le joueur :
+    /// lenteur au-delà de 8 blocs, faiblesse à ≤ 3 blocs (25 %), sinon
+    /// poison (les gardes d'effet/PV du joueur restent hors du tick mob).
     fn perform_witch_attack(&mut self, target: &PlayerPhysics, _power: f32) {
         let d0 = target.position.x + target.velocity.x - self.position.x;
         let d2 = target.position.z + target.velocity.z - self.position.z;
@@ -25004,6 +25191,13 @@ impl Mob {
             Some(inst) => inst.value() as f32,
             None => behaviors::follow_range(self.kind),
         }
+    }
+
+    /// `NearestHealableRaiderTargetGoal.getCooldown()` de la sorcière
+    /// (`Witch.aiStep` : `healRaidersGoal.getCooldown() <= 0` débloque le
+    /// ciblage des joueurs) ; 0 si le mob n'est pas une sorcière.
+    pub fn witch_heal_cooldown(&self) -> i32 {
+        self.witch.map_or(0, |w| w.heal_cooldown)
     }
 
     /// Dégâts de mêlée avec Force/Faiblesse (`ATTACK_DAMAGE`, `ADDITION` :
@@ -32100,6 +32294,171 @@ mod tests {
         assert_eq!(p.kind, projectile::ProjectileKind::Potion);
         assert_eq!(p.owner, projectile::ProjectileOwner::Mob);
         assert_eq!(p.potion.as_ref().unwrap().potion, "poison");
+    }
+
+    /// `Witch.NearestHealableRaiderTargetGoal` (`Witch.java:59-61`) : une
+    /// sorcière d'un raid actif cible un autre raider (jamais une sorcière),
+    /// lance soin (≤ 4 PV) ou régénération, efface sa cible et arme le
+    /// cooldown de 100 ticks qui bloque `NearestAttackableWitchTargetGoal`.
+    #[test]
+    fn witch_soigne_un_raider_et_bloque_le_joueur_pendant_le_cooldown() {
+        use crate::entity::ai::entity_view::{EntityId, EntityView};
+
+        let mut world = flat_world();
+        let player = player_at(8.5, 300.0, 14.0);
+        let mut witch = spawn(MobKind::Witch, 8.5, 300.0, 8.5);
+        let mut pillager = spawn(MobKind::Pillager, 12.5, 300.0, 8.5);
+        pillager.health = 3.0;
+        witch.raid = true;
+        witch.raid_active = true;
+        let mut pills_view = vec![witch.clone(), pillager.clone()];
+        // La sélection passe par le tirage `nextBoolean` du but : quelques
+        // ticks suffisent avec la graine déterministe.
+        let mut acquired = false;
+        for _ in 0..80 {
+            let view = EntityView::capture(&pills_view, None, Some(&world), 2);
+            let before = pills_view[0].ai.target;
+            pills_view[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if before.is_none() && pills_view[0].ai.target == Some(EntityId::mob(pillager.uid))
+            {
+                acquired = true;
+                break;
+            }
+        }
+        assert!(acquired, "la sorcière doit cibler le raider de son raid");
+        let target_id = EntityId::mob(pillager.uid);
+        assert_eq!(pills_view[0].ai.target, Some(target_id));
+        // `RangedAttackGoal` : 60 ticks puis potion de soin (PV ≤ 4).
+        let mut potion = None;
+        for _ in 0..300 {
+            let view = EntityView::capture(&pills_view, None, Some(&world), 2);
+            pills_view[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if let Some(p) = pills_view[0].take_pending_projectile() {
+                potion = Some(p);
+                break;
+            }
+        }
+        let potion = potion.expect("potion de soin lancée vers le raider");
+        assert_eq!(potion.kind, projectile::ProjectileKind::Potion);
+        assert_eq!(potion.potion.as_ref().unwrap().potion, "healing");
+        assert_eq!(pills_view[0].ai.target, None, "setTarget(null) après soin");
+        let cd = pills_view[0].witch_heal_cooldown();
+        assert!(cd > 0 && cd <= 100, "cooldown armé à 100 : {cd}");
+        // Fenêtre d'observation déterministe : réarme le cooldown au maximum
+        // (la boisson a pu consommer une partie des 100 ticks avant le jet).
+        if let Some(w) = pills_view[0].witch.as_mut() {
+            w.heal_cooldown = 100;
+        }
+
+        // Le joueur à portée n'est plus attaquable tant que le cooldown court
+        // (`NearestAttackableWitchTargetGoal.canAttack` faux).
+        pills_view[0].ai.target = None;
+        let pillager_view = pills_view[1].clone();
+        pills_view[0].take_pending_projectile();
+        for _ in 0..30 {
+            let view = EntityView::capture(
+                &[pills_view[0].clone(), pillager_view.clone()],
+                Some(&player),
+                Some(&world),
+                2,
+            );
+            pills_view[0].tick_ctx_with_view(&mut world, Some(&player), false, 2, Some(&view));
+            assert_ne!(
+                pills_view[0].ai.target,
+                Some(EntityId::PLAYER),
+                "WitchNotDrinking bloque le joueur pendant le cooldown"
+            );
+            assert!(
+                pills_view[0].take_pending_projectile().is_none(),
+                "aucune potion au joueur pendant le cooldown"
+            );
+        }
+        // Cooldown écoulé : la sorcière attaque de nouveau le joueur.
+        if let Some(w) = pills_view[0].witch.as_mut() {
+            w.heal_cooldown = 0;
+        }
+        let mut player_attacked = false;
+        for _ in 0..100 {
+            let view = EntityView::capture(
+                &[pills_view[0].clone(), pillager_view.clone()],
+                Some(&player),
+                Some(&world),
+                2,
+            );
+            pills_view[0].tick_ctx_with_view(&mut world, Some(&player), false, 2, Some(&view));
+            if pills_view[0].take_pending_projectile().is_some() {
+                player_attacked = true;
+                break;
+            }
+        }
+        assert!(player_attacked, "cooldown écoulé : le joueur est attaqué de nouveau");
+    }
+
+    /// `Witch.performRangedAttack` (`target instanceof Raider`) : au-dessus de
+    /// 4 PV la sorcière lance une potion de régénération (et efface sa cible).
+    #[test]
+    fn witch_soigne_avec_regeneration_au_dessus_de_4_pv() {
+        use crate::entity::ai::entity_view::{snapshot_mob, EntityId, EntityView};
+
+        let mut world = flat_world();
+        let mut witch = spawn(MobKind::Witch, 8.5, 300.0, 8.5);
+        let mut pillager = spawn(MobKind::Pillager, 12.5, 300.0, 8.5);
+        pillager.health = 10.0;
+        let target_id = EntityId::mob(pillager.uid);
+        witch.ai.target = Some(target_id);
+        witch.raid_active = true;
+        let mut thrown = None;
+        for _ in 0..120 {
+            let view = EntityView::new(
+                vec![
+                    snapshot_mob(&witch, Some(0), Some(&world)),
+                    snapshot_mob(&pillager, Some(1), Some(&world)),
+                ],
+                2,
+            );
+            witch.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if let Some(p) = witch.take_pending_projectile() {
+                thrown = Some(p);
+                break;
+            }
+            if witch.ai.target != Some(target_id) {
+                // Une potion bue peut retarder le tir : la cible reste posée
+                // tant qu'elle n'a pas été consommée par le jet.
+                witch.ai.target = Some(target_id);
+            }
+        }
+        let p = thrown.expect("potion de régénération");
+        assert_eq!(p.potion.as_ref().unwrap().potion, "regeneration");
+        assert_eq!(witch.ai.target, None);
+    }
+
+    /// `NearestHealableRaiderTargetGoal` : sans raid actif (`hasActiveRaid`
+    /// faux) la sorcière ne cible pas les raiders ; une autre sorcière est
+    /// exclue par le prédicat (`p.getType() != WITCH`).
+    #[test]
+    fn witch_soin_exige_un_raid_actif_et_exclut_les_sorcieres() {
+        use crate::entity::ai::entity_view::EntityView;
+
+        let mut world = flat_world();
+        let witch = spawn(MobKind::Witch, 8.5, 300.0, 8.5);
+        let pillager = spawn(MobKind::Pillager, 12.5, 300.0, 8.5);
+        let other_witch = spawn(MobKind::Witch, 11.5, 300.0, 8.5);
+        // Raid inactif (`raid_active` faux) : aucune cible raider.
+        let mut mobs = vec![witch.clone(), pillager.clone()];
+        for _ in 0..60 {
+            let view = EntityView::capture(&mobs, None, Some(&world), 2);
+            mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            assert_ne!(mobs[0].ai.target, Some(crate::entity::ai::entity_view::EntityId::mob(pillager.uid)));
+        }
+        // Raid actif mais seule une autre sorcière est présente : exclue.
+        let mut active = witch.clone();
+        active.raid_active = true;
+        let mut mobs2 = vec![active, other_witch];
+        for _ in 0..80 {
+            let view = EntityView::capture(&mobs2, None, Some(&world), 2);
+            mobs2[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            assert_eq!(mobs2[0].ai.target, None, "pas de ciblage d'une sorcière");
+        }
     }
 
     /// `Witch.aiStep` : la potion bue s'applique après 32 ticks (`PotionItem`

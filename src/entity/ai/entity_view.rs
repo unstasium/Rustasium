@@ -86,6 +86,11 @@ pub struct EntitySnapshot {
     pub velocity: Vector3<f32>,
     pub on_ground: bool,
     pub alive: bool,
+    /// `LivingEntity.getHealth()` (santé courante, nécessaire au choix
+    /// soin/régénération de la sorcière sur un raider).
+    pub health: f32,
+    /// `LivingEntity.getMaxHealth()`.
+    pub max_health: f32,
     pub baby: bool,
     pub in_water: bool,
     pub tame: bool,
@@ -171,6 +176,8 @@ pub fn snapshot_mob(mob: &crate::entity::mob::Mob, index: Option<usize>, world: 
         velocity: mob.velocity,
         on_ground: mob.on_ground,
         alive: mob.is_alive(),
+        health: mob.health,
+        max_health: mob.max_health(),
         baby: mob.baby,
         in_water,
         tame: mob.tame,
@@ -200,6 +207,8 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
         velocity: player.velocity,
         on_ground: player.on_ground,
         alive: true,
+        health: 20.0,
+        max_health: 20.0,
         baby: false,
         in_water: player.in_water,
         tame: false,
@@ -445,6 +454,8 @@ mod tests {
             velocity: Vector3::new(0.0, 0.0, 0.0),
             on_ground: true,
             alive: true,
+            health: 20.0,
+            max_health: 20.0,
             baby: false,
             in_water: false,
             tame: false,

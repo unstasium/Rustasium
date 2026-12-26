@@ -356,7 +356,11 @@ const SNOW_GOLEM: &[GoalSpec] = &[
 
 /// Witch.java:57-... `RangedAttackGoal` 2 (potions) est porté par
 /// `Mob::tick_witch` ; la boisson (`aiStep`) s'applique aussi hors sélecteur.
-/// Non portables : buts de raid (soigner les raiders / attaquer les joueurs).
+/// `NearestHealableRaiderTargetGoal` 2 et
+/// `NearestAttackableWitchTargetGoal<Player>` 3 sont portés par le
+/// `targetSelector` (`T_WITCH`) ; la sorcière lance soin/régénération à un
+/// raider blessé de son raid puis efface sa cible (`Witch.performRangedAttack`
+/// branche `target instanceof Raider`).
 const WITCH: &[GoalSpec] = &[
     g(1, Goal::Float),
     g(2, Goal::Wander),
@@ -983,7 +987,7 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
 // 16 → 8). `unseen(300)` = raiders (`Evoker`, `Illusioner`). Les buts de
 // ciblage encore non portés sont documentés dans `targeting.rs` et dans le
 // commentaire de la table du mob (Fox conditionnel, Rabbit tueur, Vex copie
-// du propriétaire, Witch soigneuse de raiders, TraderLlama, Wither, Brains).
+// du propriétaire, TraderLlama, Wither, Brains).
 
 const NO_CLASSES: &[TargetClass] = &[];
 const RAIDER_CLASSES: &[TargetClass] = &[TargetClass::Raider];
@@ -1438,12 +1442,26 @@ const T_RAVAGER: &[TargetGoalSpec] = &[
 ];
 
 /// Witch.java:68-70 : 1 HurtByTargetGoal(this, Raider.class) (sans alerte),
-///   2 NearestHealableRaiderTargetGoal (raids absents : non câblé),
-///   3 NearestAttackableWitchTargetGoal<Player>(10, true, false, null).
+///   2 NearestHealableRaiderTargetGoal<Raider>(Raider.class, true, predicate
+///     `p != null && hasActiveRaid() && p.getType() != WITCH`) — `mustSee`
+///     vrai, `randomInterval` 500 (`reducedTickDelay` 250) mais surchargé par
+///     un simple `nextBoolean` tant que le cooldown est nul ; le cooldown de
+///     200 ticks réduits (100) bloque ensuite le but et le ciblage joueur ;
+///   3 NearestAttackableWitchTargetGoal<Player>(10, true, false, null) :
+///     `canAttack` vrai seulement hors boisson ET hors cooldown du soin.
 const T_WITCH: &[TargetGoalSpec] = &[
     tg(
         1,
         TargetGoalKind::HurtBy(HurtBySpec::new(RAIDER_CLASSES)),
+    ),
+    tg(
+        2,
+        TargetGoalKind::HealableRaider(
+            NearestSpec::new(TargetClass::Raider)
+                .must_see(true)
+                .interval(0)
+                .predicate(TargetPredicate::RaidHealable),
+        ),
     ),
     tg(
         3,

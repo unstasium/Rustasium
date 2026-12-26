@@ -1,6 +1,39 @@
 ## [Unreleased]
 
 
+### IA et raids : sorcière soigneuse de raiders (`NearestHealableRaiderTargetGoal`)
+- **Ciblage** (`entity/ai/targeting.rs`, `entity/ai/tables.rs`) :
+  `TargetGoalKind::HealableRaider(NearestSpec)` câblé en priorité 2 de
+  `T_WITCH` (`Raider`, `mustSee`, prédicat `TargetPredicate::RaidHealable`) et
+  `NearestHealableRaiderTargetGoal.canUse` fidèle : cooldown nul, tirage
+  `nextBoolean`, `Raider.hasActiveRaid()` (`mob.raid_active`, miroir runtime
+  posé par `app::mobs` depuis `RaidManager`), cible raider différente d'une
+  sorcière ; `start` arme le cooldown `reducedTickDelay(200)` = 100 ticks
+  (`WitchState::heal_cooldown`, décrémenté à chaque tick comme `Witch.aiStep`,
+  miroir dans `TargetGoalState::cooldown`) ; `TargetPredicate::RaidHealable`
+  évalué par `MobTargetAccess::has_active_raid`.
+- **Combat** (`entity/mob.rs::tick_witch`) : `RangedAttackGoal` sur la cible
+  raider (suivi, arrêt à portée/ligne de vue ≥ 5 ticks, cadence 60) ;
+  `perform_witch_raider_attack` reproduit la branche `target instanceof
+  Raider` de `Witch.performRangedAttack` : potion jetable `healing` si
+  PV ≤ 4, sinon `regeneration`, `shoot(dx, dy + d3×0.2, dz, 0.75, 8)`, son
+  `entity.witch.throw`, puis `setTarget(null)` ; `EntitySnapshot` porte
+  désormais `health`/`max_health`.
+- **Verrouillage du joueur** : `NearestExtra::WitchNotDrinking` exige aussi
+  `heal_cooldown <= 0` (`NearestAttackableWitchTargetGoal.canAttack`), et
+  l'attaque de proximité du joueur dans `tick_witch` respecte ce cooldown ;
+  la potion de Swiftness lit la distance de la cible active (`getTarget()`).
+- **Docs** : écarts « raids absents »/« Witch soigneuse de raiders » retirés
+  de `entity/ai/{mod,targeting,tables}.rs`.
+- **Tests** : `witch_soigne_un_raider_et_bloque_le_joueur_pendant_le_cooldown`
+  (ciblage, soin à ≤ 4 PV, `setTarget(null)`, cooldown 100, joueur bloqué puis
+  réautorisé), `witch_soigne_avec_regeneration_au_dessus_de_4_pv`,
+  `witch_soin_exige_un_raid_actif_et_exclut_les_sorcieres` ; suites
+  `witch_` (9 verts), `entity::` (1557 verts, 5 ignorés) et
+  `app::mobs::` (98 verts + 1 ignoré ; `villageois_ramassage_et_trade_with_villager_dans_update_mobs`
+  connu flaky sous parallélisme, repasse seul vert).
+
+
 ### Entités : tirage gaucher 5 % de `Mob.finalizeSpawn` (`LeftHanded`)
 - **Création** (`entity/mob.rs`) : `LEFT_HANDED_SPAWN_CHANCE = 0.05` et tirage
   `rand01(rng) < 0.05` dans `Mob::with_age` (après les tirages d'équipement
