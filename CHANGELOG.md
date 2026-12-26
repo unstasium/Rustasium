@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Gameplay, rendu et audio : corne de chèvre (`InstrumentItem`/`Instruments`)
+- **Module des instruments** (`world/instrument.rs`) : les 8 instruments Vanilla
+  (`ponder`, `sing`, `seek`, `feel`, `admire`, `call`, `yearn`, `dream`), durée
+  140 ticks, portée 256 blocs (`range / 16` = volume 16,0), sons
+  `item.goat_horn.sound.0..7`, tags `regular_goat_horns`/`screaming_goat_horns`/
+  `goat_horns` et résolution `InstrumentItem.getInstrument` (tag `instrument`
+  valide, sinon repli `ponder_goat_horn`). `Goat.createHorn` est porté :
+  `UUID.hashCode()` (XOR des quatre `int` du tableau NBT) → graine
+  `LegacyRandomSource` → tirage dans le tag régulier ou hurlant.
+- **Métadonnée `instrument`** (`minecraft_data/item_meta.rs`) : lu/écrit en NBT
+  de premier niveau (`instrument`), compté par `nbt_tag_count`, préservé par
+  la meule ; `SavedItemMeta` le conserve via le compound complet.
+- **Utilisation joueur** (`app/gameplay.rs`) : `InstrumentItem.use` joue
+  l'événement `item.goat_horn.sound.<i>` en `SoundCategory::Records`, émet
+  `GameEvent::InstrumentPlay`, démarre l'utilisation de 140 ticks, pose un
+  cooldown de 140 ticks et accorde `ITEM_USED` sans consommer la corne. Le
+  maintien (`tick_item_use`) décompte `remaining` sans `finishUsingItem` ni
+  particules de nourriture.
+- **Butin de la chèvre** (`entity/mob.rs`, `app/mobs.rs`) : `MobItemDrop`
+  transporte désormais `meta: Option<ItemMeta>` ; la corne cassée sur un bloc
+  `#minecraft:snaps_goat_horn` porte l'instrument tiré par UUID et
+  l'`ItemEntity` déposée conserve la métadonnée.
+- **Infobulle** (`ui/tooltip.rs`) : ligne grise `instrument.minecraft.<id>`
+  ajoutée après le nom (`InstrumentItem.appendHoverText`), y compris sans
+  métadonnées (repli `Ponder`) et sans être masquée par `HideFlags`.
+- **Écarts documentés** : tags d'instruments figés (pas de rechargement data
+  pack) ; mob sans `java_uuid` (création hors App) → hachage 0.
+- **Tests** : 7 tests `world::instrument` (registre, tags, résolution, tirage
+  LegacyRandomSource, volume), NBT `corne_instrument_nbt_aller_retour`,
+  infobulle `corne_de_chevre_affiche_l_instrument`, gameplay
+  `corne_de_chevre_utilisation_cooldown_et_maintien`, butin
+  `goat_corne_lachee_porte_l_instrument_tire_par_uuid`.
+
 ### Moteur : copie des bordures voisins — verrou unique, extraction directe et bande de section (×1,62 à ×7,85)
 - **Extraction directe** (`world/chunk.rs`) : `Chunk::copy_border_column` /
   `copy_border_row` copient blocs (`palette_blocks`) et lumière packée en un

@@ -8098,6 +8098,49 @@ impl App {
             self.hand_main_height = 0.0;
             return true;
         }
+        // Corne de chèvre (`InstrumentItem.use`) : instrument résolu sur le
+        // tag `instrument` (sinon premier de `GOAT_HORNS`), son
+        // `item.goat_horn.sound.<i>` en source `RECORDS` au volume
+        // `range / 16` (16,0) et pitch 1,0, game event `INSTRUMENT_PLAY`,
+        // utilisation de `useDuration` ticks (140), cooldown de même durée,
+        // statistique `ITEM_USED` ; l'item n'est pas consommé.
+        if stack.item && held_name == "goat_horn" {
+            let instrument = *crate::world::instrument::resolve_horn(
+                self.inventory.held_meta(),
+            );
+            let Some(player) = self.player else {
+                return false;
+            };
+            let pos = [player.position.x, player.position.y, player.position.z];
+            if let Some(a) = &mut self.audio {
+                a.play_named(
+                    instrument.sound,
+                    crate::audio::SoundCategory::Records,
+                    pos,
+                    crate::world::instrument::play_volume(&instrument),
+                    1.0,
+                );
+            }
+            if let Ok(mut world) = self.world.lock() {
+                crate::world::game_event::emit(
+                    &mut world,
+                    crate::world::game_event::GameEvent::InstrumentPlay,
+                    [pos[0] as f64, pos[1] as f64, pos[2] as f64],
+                    crate::world::game_event::GameEventContext::new(player.sneaking, None),
+                );
+            }
+            self.player_health.use_item = Some(ItemUse {
+                item_id: stack.id,
+                is_item: stack.item,
+                remaining: instrument.use_duration,
+                duration: instrument.use_duration,
+            });
+            self.player_health
+                .add_item_cooldown(stack.id, instrument.use_duration);
+            self.hand_main_height = 0.0;
+            self.award_stat_item_used(stack);
+            return true;
+        }
         // Fusée d'élytre (`FireworkRocketItem.use`) : uniquement en vol plané
         // (`isFallFlying`) ; attache la fusée au joueur (`DATA_ATTACHED`
         // `OPTIONAL_UNSIGNED_INT`) et consomme 1 hors créatif.
@@ -10098,9 +10141,9 @@ impl App {
             self.tick_brush_use(state, held);
             return;
         }
-        // Bouclier / longue-vue : maintien pur (`onUseTick` absent), simple
-        // décompte de `useItemRemaining` sans consommation à l'échéance.
-        if held_name == "shield" || held_name == "spyglass" {
+        // Bouclier / longue-vue / corne : maintien pur (`onUseTick` absent),
+        // simple décompte de `useItemRemaining` sans consommation à l'échéance.
+        if held_name == "shield" || held_name == "spyglass" || held_name == "goat_horn" {
             if !held {
                 self.player_health.use_item = None;
                 return;
@@ -30709,5 +30752,71 @@ mod tests {
             assert!(app.try_use_bone_meal_on(&mut w, &hit), "plante aquatique");
         }
         assert!(app.inventory.selected_stack().is_empty(), "poudre consommée");
+    }
+
+    /// Corne de chèvre (`InstrumentItem.use`) : démarre l'utilisation 140
+    /// ticks (`getUseDuration` de l'instrument), pose le cooldown de 140,
+    /// n'est pas consommée, et le maintien se contente de décompter
+    /// `remaining` sans `finishUsingItem` ni particules de nourriture.
+    #[test]
+    fn corne_de_chevre_utilisation_cooldown_et_maintien() {
+        data();
+        use crate::world::instrument::{by_id, horn_meta};
+
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(0.5, 64.0, 0.5)));
+        let id = crate::minecraft_data::item_id_by_name("goat_horn").unwrap() as u16;
+        app.inventory.select_slot(0);
+        app.inventory.slots[0] = ItemStack::new_item(id, 1);
+        app.inventory.set_meta(
+            0,
+            Some(horn_meta(by_id("call_goat_horn").unwrap())),
+        );
+
+        assert!(app.try_use_item());
+        let state = app.player_health.use_item.expect("utilisation démarrée");
+        assert_eq!(state.duration, 140);
+        assert_eq!(state.remaining, 140);
+        assert_eq!(app.player_health.item_cooldown(id), 140);
+        assert_eq!(
+            app.inventory.selected_stack().count,
+            1,
+            "la corne n'est pas consommée"
+        );
+
+        // Clic maintenu : `remaining` décroît de 1 par tick, aucun changement
+        // d'item (`goat_horn` n'a pas de `finishUsingItem`).
+        app.input_state.pressed_mouse.insert(MouseButton::Right);
+        app.tick_item_use();
+        app.tick_item_use();
+        app.tick_item_use();
+        assert_eq!(app.player_health.use_item.unwrap().remaining, 137);
+        assert_eq!(app.inventory.selected_stack().count, 1);
+
+        // Relâcher : l'utilisation s'arrête, la corne reste en main.
+        app.input_state.pressed_mouse.remove(&MouseButton::Right);
+        app.tick_item_use();
+        assert!(app.player_health.use_item.is_none());
+        assert_eq!(app.inventory.selected_stack().count, 1);
+
+        // Cooldown actif : un nouvel usage immédiat est refusé (140 − 4 ticks
+        // écoulés par les appels à `tick_item_use` ci-dessus).
+        assert_eq!(app.player_health.item_cooldown(id), 136);
+        assert!(!app.try_use_item());
+        assert!(app.player_health.use_item.is_none());
+
+        // Corne sans tag `instrument` : l'instrument résolu est le premier de
+        // `GOAT_HORNS` (`ponder_goat_horn`, 140 ticks) et le cooldown écoulé
+        // autorise un nouveau usage.
+        app.inventory.set_meta(0, None);
+        for _ in 0..138 {
+            app.tick_item_use();
+        }
+        assert_eq!(app.player_health.item_cooldown(id), 0);
+        assert!(app.try_use_item());
+        let state = app.player_health.use_item.expect("corne sans tag");
+        assert_eq!(state.duration, 140);
+        assert_eq!(state.remaining, 140);
     }
 }

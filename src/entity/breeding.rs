@@ -1304,6 +1304,7 @@ fn interact_allay(
                     stack: inv,
                     position: mob.position,
                     velocity: Vector3::new(0.0, 0.2, 0.0),
+                    meta: None,
                 });
             }
         }
@@ -1437,6 +1438,7 @@ fn interact_panda(
                 mob.position.z,
             ),
             velocity: Vector3::new(0.0, 0.2, 0.0),
+            meta: None,
         });
     }
     let new_stack = if stack.item {
@@ -2210,6 +2212,7 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
                     stack: ItemStack::new_item(item, 1),
                     position: pair.xp_pos,
                     velocity: Vector3::new(0.0, 0.0, 0.0),
+                    meta: None,
                 });
             }
             let pitch = (crate::entity::rand01(rng) - crate::entity::rand01(rng)) * 0.2 + 0.5;

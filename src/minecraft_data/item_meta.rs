@@ -761,6 +761,12 @@ pub struct ItemMeta {
     /// Tag d'un seau de mob (`Bucketable.saveToBucketTag`) : PV, âge,
     /// variantes et cooldown de chasse de l'axolotl.
     pub bucket_tag: Option<BucketTag>,
+    /// `instrument` d'une corne de chèvre (`InstrumentItem.TAG_INSTRUMENT`,
+    /// 1.20.1) : identifiant de registre conservé tel quel
+    /// (`minecraft:ponder_goat_horn`, cf. `InstrumentItem.setSoundVariantId`).
+    /// `None` = tag absent : la corne résout le premier instrument du tag
+    /// `GOAT_HORNS` (`ponder_goat_horn`).
+    pub instrument: Option<String>,
 }
 
 impl Eq for ItemMeta {}
@@ -806,6 +812,7 @@ impl ItemMeta {
             && self.note_block_sound.is_none()
             && self.sherds.is_none()
             && self.bucket_tag.is_none()
+            && self.instrument.is_none()
     }
 
     /// `PotionUtils.getMobEffects(stack)` : effets de la potion de base puis
@@ -1292,6 +1299,14 @@ impl ItemMeta {
                     items,
                 },
             );
+        }
+
+        // Corne de chèvre : `InstrumentItem.TAG_INSTRUMENT` (chaîne simple).
+        match &self.instrument {
+            Some(id) => tag.set("instrument", Tag::String(id.clone())),
+            None => {
+                tag.remove("instrument");
+            }
         }
 
         // Livres (`WrittenBookItem` / `WritableBookItem`) : `pages` est une
@@ -1822,6 +1837,11 @@ impl ItemMeta {
                 });
             }
         }
+
+        meta.instrument = tag
+            .get("instrument")
+            .and_then(|t| t.as_str())
+            .map(str::to_string);
 
         // Livres : `pages` (`getList("pages", 8)`) ; les entrées non-texte
         // retombent sur une chaîne vide comme `ListTag.getString`.
@@ -3538,5 +3558,38 @@ mod tests {
         assert!(tag.get("generation").is_none());
         assert!(tag.get("resolved").is_none());
         assert_eq!(ItemMeta::from_nbt(&tag), meta);
+    }
+
+    /// Corne de chèvre : `instrument` (chaîne NBT de premier niveau) relu et
+    /// réécrit à l'identique, sans toucher aux champs inconnus.
+    #[test]
+    fn corne_instrument_nbt_aller_retour() {
+        let meta = ItemMeta {
+            instrument: Some("minecraft:call_goat_horn".to_string()),
+            ..ItemMeta::default()
+        };
+        assert!(!meta.is_empty());
+        let tag = meta.to_nbt();
+        assert_eq!(
+            tag.get("instrument"),
+            Some(&Tag::String("minecraft:call_goat_horn".to_string()))
+        );
+        assert_eq!(ItemMeta::from_nbt(&tag), meta);
+        assert_eq!(meta.nbt_tag_count(), 1);
+
+        // Corne sans tag : `instrument` absent.
+        assert!(ItemMeta::default().to_nbt().get("instrument").is_none());
+        assert!(ItemMeta::default().is_empty());
+        // Valeur non-chaîne : ignorée.
+        let mut wrong = Tag::Compound(Vec::new());
+        wrong.set("instrument", Tag::Int(7));
+        assert_eq!(ItemMeta::from_nbt(&wrong).instrument, None);
+        // Effacer retire la clé, préserve le reste.
+        let mut base = Tag::Compound(Vec::new());
+        base.set("instrument", Tag::String("minecraft:sing_goat_horn".into()));
+        base.set("Inconnu", Tag::Int(42));
+        let cleared = ItemMeta::default().to_nbt_preserving(&base);
+        assert!(cleared.get("instrument").is_none());
+        assert_eq!(cleared.get("Inconnu"), Some(&Tag::Int(42)));
     }
 }

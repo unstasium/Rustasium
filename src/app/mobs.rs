@@ -1045,6 +1045,7 @@ impl App {
                     self.rng = drop_rng;
                     entity.position = drop.position;
                     entity.prev_position = drop.position;
+                    entity.meta = drop.meta;
                     if drop.velocity.magnitude2() > 1.0e-8 {
                         entity.velocity = drop.velocity;
                     }

@@ -1816,6 +1816,8 @@ pub struct MobItemDrop {
     pub stack: ItemStack,
     pub position: Vector3<f32>,
     pub velocity: Vector3<f32>,
+    /// Métadonnées de la pile (corne de chèvre : `instrument`), `None` sinon.
+    pub meta: Option<ItemMeta>,
 }
 
 // ── Brain Allay (1.20.1) ────────────────────────────────────────────────────
@@ -10810,6 +10812,7 @@ impl Mob {
                             stack,
                             position: self.position,
                             velocity: Vector3::new(0.0, 0.2, 0.0),
+                            meta: None,
                         });
                     }
                 }
@@ -13381,6 +13384,7 @@ impl Mob {
                             stack: one,
                             position: pos,
                             velocity,
+                            meta: None,
                         });
                         st.pickup_cooldown = ALLAY_PICKUP_COOLDOWN;
                         if self.age_ticks % 7 == 0
@@ -14423,6 +14427,14 @@ impl Mob {
                             st.has_right_horn = false;
                         }
                         if let Some(stack) = item_stack_by_name("goat_horn", 1) {
+                            // `Goat.createHorn` : instrument tiré avec
+                            // `RandomSource.create(uuid.hashCode())` dans
+                            // `regular_goat_horns` ou `screaming_goat_horns`.
+                            let horn = crate::world::instrument::goat_horn_for_uuid(
+                                self.java_uuid,
+                                st.screaming,
+                            );
+                            let meta = crate::world::instrument::horn_meta(horn);
                             let velocity = Vector3::new(
                                 -0.2 + rand01(&mut self.rng) * 0.4,
                                 0.3 + rand01(&mut self.rng) * 0.4,
@@ -14432,6 +14444,7 @@ impl Mob {
                                 stack,
                                 position: self.position,
                                 velocity,
+                                meta: Some(meta),
                             });
                         }
                         self.pending_sounds.push(if st.screaming {
@@ -14931,6 +14944,7 @@ impl Mob {
                 stack,
                 position: pos,
                 velocity,
+                meta: None,
             });
         }
         self.pending_sounds.push("entity.sniffer.drop_seed");
@@ -23050,6 +23064,7 @@ impl Mob {
                     stack,
                     position: pos,
                     velocity: Vector3::new(0.0, 0.0, 0.0),
+                    meta: None,
                 });
             }
         }
@@ -24823,6 +24838,7 @@ impl Mob {
                             self.position.z,
                         ),
                         velocity: Vector3::new(0.0, 0.2, 0.0),
+                        meta: None,
                     });
                     self.panda_clear_main_hand();
                     let extra = if self.panda_is_lazy() {
@@ -36759,6 +36775,56 @@ mod brain_v3_tests {
         assert!(landing_event, "son de pas volume 2 à l'atterrissage");
         let st = goat.goat.as_ref().unwrap();
         assert!(st.long_jump_cooldown >= GOAT_LONG_JUMP_COOLDOWN_MIN);
+    }
+
+    /// `Goat.createHorn` : la corne lâchée à la casse porte la métadonnée
+    /// `instrument` tirée par UUID (LegacyRandomSource) dans le tag régulier
+    /// ou hurlant de la chèvre.
+    #[test]
+    fn goat_corne_lachee_porte_l_instrument_tire_par_uuid() {
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let log = crate::minecraft_data::id_by_name("oak_log").expect("oak_log");
+        for x in 9..=12 {
+            world.set_block_world(x, 300, 8, log);
+            world.set_block_world(x, 301, 8, log);
+        }
+        let mut goat = spawn(MobKind::Goat, 8.5, 300.0, 8.5);
+        let uuid = [0x1234_5678u32 as i32, 1, 2, 3];
+        goat.java_uuid = Some(uuid);
+        goat.velocity = Vector3::new(0.5, 0.0, 0.0);
+        let ram_target = Vector3::new(14.0, 300.0, 8.5);
+        {
+            let st = goat.goat.as_mut().unwrap();
+            st.ram_cooldown = 0;
+            st.long_jump_cooldown = 100_000;
+            st.screaming = false;
+            st.ram_target = Some(ram_target);
+            st.ram_started = true;
+            st.ram_direction = Vector3::new(1.0, 0.0, 0.0);
+        }
+        let mut dropped = None;
+        for _ in 0..20 {
+            goat.tick(&mut world, None);
+            if let Some(d) = goat
+                .take_pending_item_drops()
+                .into_iter()
+                .find(|d| {
+                    crate::minecraft_data::item_name_by_id(d.stack.id as u32)
+                        == Some("goat_horn")
+                })
+            {
+                dropped = Some(d);
+                break;
+            }
+        }
+        let horn = dropped.expect("corne lâchée sur tronc (#minecraft:snaps_goat_horn)");
+        let meta = horn.meta.as_ref().expect("instrument sur la corne");
+        let expected = crate::world::instrument::goat_horn_for_uuid(Some(uuid), false);
+        assert!(crate::world::instrument::REGULAR_GOAT_HORNS.contains(&expected.id));
+        assert_eq!(
+            meta.instrument.as_deref(),
+            Some(format!("minecraft:{}", expected.id).as_str())
+        );
     }
 
     // ── Sniffer ─────────────────────────────────────────────────────────────

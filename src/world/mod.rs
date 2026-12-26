@@ -11,6 +11,7 @@ pub mod fishing;
 pub mod fluid;
 pub mod game_event;
 pub mod gen;
+pub mod instrument;
 pub mod java;
 pub mod java_biomes;
 pub mod java_block_entities;

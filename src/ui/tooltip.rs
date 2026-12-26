@@ -345,6 +345,21 @@ pub fn item_lines_with(
         .unwrap_or_else(|| crate::ui::container::stack_display_name(stack));
     let mut lines = vec![TooltipLine::new(name, rarity.color())];
 
+    // `InstrumentItem.appendHoverText` : ligne grise
+    // `instrument.minecraft.<id>` (résolue sur le tag ou repli
+    // `ponder_goat_horn`), présente même sans métadonnées ; Vanilla ne la
+    // masque pas avec `HideFlags`.
+    if stack.item
+        && crate::minecraft_data::item_name_by_id(stack.id as u32) == Some("goat_horn")
+    {
+        let instrument = crate::world::instrument::resolve_horn(meta);
+        let key = format!("instrument.minecraft.{}", instrument.id);
+        lines.push(TooltipLine::new(
+            crate::ui::lang_or(&key, instrument.id),
+            color::GRAY,
+        ));
+    }
+
     let Some(meta) = meta else {
         // Pile sans métadonnées : seuls les champs portés par `ItemStack`
         // peuvent apparaître (dégâts importés du monde par exemple). Vanilla
@@ -890,5 +905,35 @@ mod tests {
             BORDER_BOTTOM,
             [0x28 as f32 / 255.0, 0.0, 0x7F as f32 / 255.0, 0x50 as f32 / 255.0]
         );
+    }
+
+    /// Corne de chèvre : `InstrumentItem.appendHoverText` ajoute la ligne
+    /// grise `instrument.minecraft.<id>` après le nom, même sans tag
+    /// (`ponder_goat_horn` par défaut), et `HideFlags` ne la masque pas.
+    #[test]
+    fn corne_de_chevre_affiche_l_instrument() {
+        init();
+        let horn = item("goat_horn");
+        let lines = item_lines_with(horn, None, false);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].text, "Goat Horn");
+        assert_eq!(lines[1].text, "Ponder");
+        assert_eq!(lines[1].color, color::GRAY);
+
+        let call = ItemMeta {
+            instrument: Some("minecraft:call_goat_horn".to_string()),
+            ..ItemMeta::default()
+        };
+        let lines = item_lines_with(horn, Some(&call), false);
+        assert_eq!(lines[1].text, "Call");
+        assert_eq!(lines[1].color, color::GRAY);
+
+        let hidden = ItemMeta {
+            instrument: Some("minecraft:dream_goat_horn".to_string()),
+            hide_flags: HIDE_ADDITIONAL,
+            ..ItemMeta::default()
+        };
+        let lines = item_lines_with(horn, Some(&hidden), false);
+        assert!(lines.iter().any(|l| l.text == "Dream"), "{lines:?}");
     }
 }
