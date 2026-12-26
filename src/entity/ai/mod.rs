@@ -200,6 +200,11 @@ pub fn target_goals_for(kind: MobKind) -> &'static [TargetGoalSpec] {
     tables::target_goals_for(kind)
 }
 
+/// Table `targetSelector` du renard selon sa variante (`Fox.setTargetGoals`).
+pub fn target_goals_for_fox(snow: bool) -> &'static [TargetGoalSpec] {
+    tables::target_goals_for_fox(snow)
+}
+
 /// Applique les alertes inter-mobs émises par le `targetSelector` pendant la
 /// boucle des ticks (`HurtByTargetGoal.alertOthers`, `ResetUniversalAngerTargetGoal`) :
 /// `SetTarget` → `other.setTarget(victime)` (si l'autre n'a toujours pas de
@@ -418,6 +423,37 @@ pub enum Goal {
     /// `nextInt(1000) < nextStand`, puis `nextInt(10) == 0` si mobile) et
     /// jouent leur son d'ambiance (`getAmbientStandSound`).
     RandomStand,
+    /// Vanilla `Fox.FaceplantGoal` (Fox.java:734-755) : faceplant dans la
+    /// neige (état `faceplanted`) pendant `adjustedTickDelay(40)` = 20 ticks,
+    /// drapeaux LOOK|JUMP|MOVE.
+    FoxFaceplant,
+    /// Vanilla `Fox.StalkPreyGoal` (Fox.java:1188-1243) : approche discrète
+    /// d'une proie (`STALKABLE_PREY` : poule/lapin) à plus de 6 blocs, puis
+    /// accroupi/intéressé dès 6 blocs, MOVE|LOOK.
+    FoxStalkPrey,
+    /// Vanilla `Fox.FoxPounceGoal` (Fox.java:1014-1094) : saut sur la cible
+    /// quand le renard est complètement accroupi et le chemin dégagé
+    /// (`Fox.isPathClear`), drapeaux MOVE|JUMP (`JumpGoal`), non
+    /// interruptible.
+    FoxPounce,
+    /// Vanilla `Fox.SleepGoal` (Fox.java:1129-1186) : dort de jour dans un
+    /// abri (`hasShelter`) sans entité alertable, compte à rebours
+    /// `reducedTickDelay(140)` = 70 ticks, MOVE|LOOK|JUMP.
+    FoxSleep,
+    /// Vanilla `Fox.SeekShelterGoal` (Fox.java:1096-1127) : abri contre
+    /// l'orage ou le soleil de jour (`FleeSunGoal` avec intervalle
+    /// `reducedTickDelay(100)` = 50 ticks), MOVE.
+    FoxSeekShelter,
+    /// Vanilla `Fox.FoxEatBerriesGoal` (Fox.java:921-1012) :
+    /// `MoveToBlockGoal` (1.2, portée 12, verticale 1, distance acceptée 2,
+    /// recalcul `tryTicks % 100 == 0`) : cueille les baies sucrées mûres
+    /// (`age >= 2`, repasse à 1) ou les baies lumineuses des lianes
+    /// (`CaveVines.use`), MOVE|JUMP, chaque tick.
+    FoxEatBerries,
+    /// Vanilla `Fox.PerchAndSearchGoal` (Fox.java:1042-1094) : s'assoit et
+    /// observe pendant 2..4 directions (`adjustedTickDelay(80 + rand(20))`),
+    /// MOVE|LOOK, rares conditions (`nextFloat() < 0.02`, aucun menaçant).
+    FoxPerchAndSearch,
 }
 
 /// Drapeaux de contrôle, interruptibilité et `requiresUpdateEveryTick` de
@@ -483,12 +519,22 @@ impl GoalMeta for Goal {
             // hérite de `RandomStrollGoal` (MOVE) ; `RandomStandGoal` aucun.
             Goal::SilverfishWakeFriends | Goal::RandomStand => GoalFlags::NONE,
             Goal::SilverfishMerge => GoalFlags::MOVE,
+            // Fox.java : drapeaux des classes internes (`JumpGoal` = MOVE|JUMP,
+            // `MoveToBlockGoal` = MOVE|JUMP, etc.).
+            Goal::FoxFaceplant => GoalFlags::LOOK | GoalFlags::JUMP | GoalFlags::MOVE,
+            Goal::FoxStalkPrey => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::FoxPounce => GoalFlags::MOVE | GoalFlags::JUMP,
+            Goal::FoxSleep => GoalFlags::MOVE | GoalFlags::LOOK | GoalFlags::JUMP,
+            Goal::FoxSeekShelter => GoalFlags::MOVE,
+            Goal::FoxEatBerries => GoalFlags::MOVE | GoalFlags::JUMP,
+            Goal::FoxPerchAndSearch => GoalFlags::MOVE | GoalFlags::LOOK,
         }
     }
 
     fn is_interruptable(&self) -> bool {
-        // `PandaRollGoal.isInterruptable()` (Panda.java:697-699) : false.
-        !matches!(self, Goal::PandaRoll)
+        // `PandaRollGoal.isInterruptable()` (Panda.java:697-699) : false ;
+        // `FoxPounceGoal.isInterruptable()` (Fox.java:1039-1042) : false.
+        !matches!(self, Goal::PandaRoll | Goal::FoxPounce)
     }
 
     fn requires_update_every_tick(&self) -> bool {
@@ -513,6 +559,8 @@ impl GoalMeta for Goal {
                 | Goal::StriderGoToLava
                 // `RandomStandGoal.requiresUpdateEveryTick()` = true.
                 | Goal::RandomStand
+                // `MoveToBlockGoal.requiresUpdateEveryTick()` = true.
+                | Goal::FoxEatBerries
         )
     }
 }

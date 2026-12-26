@@ -2355,6 +2355,10 @@ pub struct SavedMob {
     /// `Animal.loveCause` (UUID Java) et `AgeableMob.forcedAge`.
     pub love_cause: Option<[i32; 4]>,
     pub forced_age: i32,
+    /// `Fox.Trusted` (Fox.java:369-376) : UUID Java des joueurs de confiance
+    /// (au plus deux), ajoutés à la reproduction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fox_trusted: Vec<[i32; 4]>,
     /// `TamableAnimal` (loup/chat/perroquet) : `Tame`/`Owner`/`Sitting`.
     pub tame: bool,
     pub owner: Option<[i32; 4]>,
@@ -3637,6 +3641,7 @@ impl SavedMob {
             breed_cooldown: mob.breed_cooldown,
             love_cause: mob.love_cause,
             forced_age: mob.forced_age,
+            fox_trusted: mob.fox_trusted_uuids(),
             tame: mob.tame,
             owner: mob.owner,
             sitting: mob.sitting,
@@ -3767,6 +3772,12 @@ impl SavedMob {
         mob.breed_cooldown = self.breed_cooldown;
         mob.love_cause = self.love_cause;
         mob.forced_age = self.forced_age;
+        mob.fox_trusted = [None, None];
+        for uuid in &self.fox_trusted {
+            if mob.fox_trusted[0].is_none() || mob.fox_trusted[1].is_none() {
+                mob.fox_add_trusted(*uuid);
+            }
+        }
         mob.tame = self.tame;
         mob.owner = self.owner;
         mob.sitting = self.sitting;
@@ -3786,6 +3797,7 @@ impl SavedMob {
         mob.boss_id = self.boss_id;
         mob.raid = self.raid;
         mob.variants = self.variants.to_variants();
+        mob.fox_refresh_target_selector();
         if let Some(variant) = self
             .variants
             .frog

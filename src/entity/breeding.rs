@@ -1808,6 +1808,9 @@ struct ParentInfo {
     /// `Llama.getStrength()` (`Strength` NBT), hérité par
     /// `Llama.getBreedOffspring` (Llama.java:347-356).
     llama_strength: i32,
+    /// `Animal.loveCause` (UUID du joueur qui a mis en love) : redevient la
+    /// `Trusted` du renardeau (`Fox.FoxBreedGoal.breed`, Fox.java:812-825).
+    love_cause: Option<[i32; 4]>,
 }
 
 impl ParentInfo {
@@ -1819,6 +1822,7 @@ impl ParentInfo {
             owner: mob.owner,
             goat_screaming: mob.goat.as_ref().is_some_and(|g| g.screaming),
             llama_strength: mob.llama_strength(),
+            love_cause: mob.love_cause,
         }
     }
 }
@@ -2242,6 +2246,23 @@ pub fn resolve_breeding(mobs: &mut Vec<Mob>, rng: &mut u32) -> usize {
         let mut baby = Mob::new_baby(pair.kind, pair.pos, rng);
         baby.baby_age = baby_grow_ticks(pair.kind);
         inherit_offspring(&mut baby, &pair.a, &pair.b, rng);
+        if pair.kind == MobKind::Fox {
+            // `Fox.FoxBreedGoal.breed` (Fox.java:812-825) : le renardeau fait
+            // confiance au joueur initiateur (`animal.getLoveCause()`), sinon
+            // à celui du partenaire (`partner.getLoveCause()`), et aux deux
+            // s'ils diffèrent.
+            let cause_a = pair.a.love_cause;
+            let cause_b = pair.b.love_cause;
+            if let Some(uuid) = cause_a {
+                baby.fox_add_trusted(uuid);
+            }
+            if let Some(uuid) = cause_b {
+                if Some(uuid) != cause_a {
+                    baby.fox_add_trusted(uuid);
+                }
+            }
+            baby.fox_refresh_target_selector();
+        }
         let child_snapshot = advancement_mob_snapshot(&baby);
         // `Animal.spawnChildFromBreeding` → `BRED_ANIMALS.trigger(player, a, b, child)`.
         emit_advancement(crate::advancements::AdvancementTrigger::BredAnimals {

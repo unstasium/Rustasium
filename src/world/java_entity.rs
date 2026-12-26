@@ -2326,6 +2326,19 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
             }
         }
     }
+    if mob.kind == MobKind::Fox {
+        // `Fox.readAdditionalSaveData` (Fox.java:391-394) : liste `Trusted`
+        // d'UUID (IntArray), au plus deux emplacements.
+        if let Some(Tag::List { items, .. }) = raw.get("Trusted") {
+            for item in items {
+                if let Some(uuid) = uuid_from_nbt(item) {
+                    if mob.fox_trusted[0].is_none() || mob.fox_trusted[1].is_none() {
+                        mob.fox_add_trusted(uuid);
+                    }
+                }
+            }
+        }
+    }
     let v = &mut mob.variants;
     match mob.kind {
         MobKind::Cat => {
@@ -2406,6 +2419,9 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
                     st.crouching = crouching;
                 }
             }
+            // `Fox.setTargetGoals()` (Fox.java:316-330 + l. 398) : le
+            // `targetSelector` dépend de la variante.
+            mob.fox_refresh_target_selector();
         }
         MobKind::Turtle => {
             // `Turtle.readAdditionalSaveData` : `HomePosX/Y/Z`, `HasEgg`,
@@ -2665,6 +2681,24 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
                     FoxVariant::Snow => "snow",
                 };
                 nbt.set("Type", Tag::String(name.to_string()));
+            }
+            // `Fox.addAdditionalSaveData` (Fox.java:369-376) : `Trusted`
+            // (liste de ByteArray/IntArray d'UUID) et `Sleeping`.
+            let trusted: Vec<Tag> = mob
+                .fox_trusted_uuids()
+                .into_iter()
+                .map(|u| Tag::IntArray(u.to_vec()))
+                .collect();
+            if fill_defaults || !trusted.is_empty() {
+                nbt.set(
+                    "Trusted",
+                    Tag::List {
+                        elem_type: 11,
+                        items: trusted,
+                    },
+                );
+            } else {
+                nbt.remove("Trusted");
             }
             if let Some(sleeping) = v.fox_sleeping.or(fill_defaults.then_some(false)) {
                 nbt.set("Sleeping", Tag::Byte(sleeping as i8));

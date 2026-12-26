@@ -99,7 +99,7 @@ use crate::world::world::World;
 use super::mob::Mob;
 use super::registry::{MobCategory, MobKind};
 use super::{rand01, rand_int};
-use crate::render::entity::variants::RabbitVariant;
+use crate::render::entity::variants::{FoxVariant, RabbitVariant};
 use super::drops::FrogVariant;
 
 /// `Frog.finalizeSpawn` (Frog.java:230-238) : variante selon les tags de
@@ -107,6 +107,30 @@ use super::drops::FrogVariant;
 /// tempérée. Repli statique reprenant exactement les valeurs 1.20.1 des tags
 /// (tags imbriqués `#is_end`, `#is_jungle`, `#is_savanna`, `#is_nether`,
 /// `#is_badlands` dépliés) quand le générateur n'est pas disponible.
+/// `Fox.Type.byBiome` (Fox.java:1388-1390) : `SPAWNS_SNOW_FOXES` (10 biomes
+/// 1.20.1) → renard des neiges, sinon renard roux. Repli statique du tag
+/// `worldgen/tags/worldgen/biome/spawns_snow_foxes.json` quand le générateur
+/// n'est pas disponible.
+pub fn fox_variant_for_biome(biome_key: &str) -> FoxVariant {
+    const SNOW: &[&str] = &[
+        "minecraft:snowy_plains",
+        "minecraft:ice_spikes",
+        "minecraft:frozen_ocean",
+        "minecraft:snowy_taiga",
+        "minecraft:frozen_river",
+        "minecraft:snowy_beach",
+        "minecraft:frozen_peaks",
+        "minecraft:jagged_peaks",
+        "minecraft:snowy_slopes",
+        "minecraft:grove",
+    ];
+    if SNOW.contains(&biome_key) {
+        FoxVariant::Snow
+    } else {
+        FoxVariant::Red
+    }
+}
+
 pub fn frog_variant_for_biome(biome_key: &str) -> FrogVariant {
     const COLD: &[&str] = &[
         "minecraft:snowy_plains",
@@ -1496,6 +1520,12 @@ fn spawn_category_for_position(
                     st.variant = frog_variant_at_world(world, mob.position);
                 }
             }
+            if entry.kind == MobKind::Fox {
+                // `Fox.finalizeSpawn` (Fox.java:287-291) : `Type.byBiome`.
+                let key = biome_key_at(world, x, y, z).unwrap_or("minecraft:plains");
+                mob.variants.fox = Some(fox_variant_for_biome(key));
+                mob.fox_refresh_target_selector();
+            }
             mobs.push(mob);
             counts[idx] += 1; // `afterSpawn` : mobCategoryCounts.addTo
             spawned += 1;
@@ -2397,4 +2427,35 @@ mod tests {
             ));
         }
     }
+
+    /// `Fox.Type.byBiome` : tag `spawns_snow_foxes` 1.20.1 (10 biomes) →
+    /// renard des neiges, les autres biomes → renard roux.
+    #[test]
+    fn variante_renard_par_biome() {
+        for key in [
+            "minecraft:snowy_plains",
+            "minecraft:ice_spikes",
+            "minecraft:frozen_ocean",
+            "minecraft:snowy_taiga",
+            "minecraft:frozen_river",
+            "minecraft:snowy_beach",
+            "minecraft:frozen_peaks",
+            "minecraft:jagged_peaks",
+            "minecraft:snowy_slopes",
+            "minecraft:grove",
+        ] {
+            assert_eq!(fox_variant_for_biome(key), FoxVariant::Snow, "{key}");
+        }
+        for key in [
+            "minecraft:plains",
+            "minecraft:forest",
+            "minecraft:taiga",
+            "minecraft:desert",
+            "minecraft:the_nether",
+            "minecraft:the_end",
+        ] {
+            assert_eq!(fox_variant_for_biome(key), FoxVariant::Red, "{key}");
+        }
+    }
+
 }

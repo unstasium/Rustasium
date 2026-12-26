@@ -272,20 +272,30 @@ const PANDA: &[GoalSpec] = &[
     g(14, Goal::Wander),
 ];
 
-/// Fox.java:148-... Non portables : ClimbOnTopOfPowderSnowGoal 0,
-/// FaceplantGoal 1, AvoidEntityGoal<Wolf/PolarBear> 4, StalkPreyGoal 5,
-/// FoxPounceGoal 6, SeekShelterGoal 6, FoxMeleeAttackGoal 7 (proies),
-/// SleepGoal 7, FoxStrollThroughVillageGoal 9, FoxEatBerriesGoal 10,
-/// FoxSearchForItemsGoal 11, PerchAndSearchGoal 13, sélecteurs de cible.
+/// Fox.java:148-183 : table portée (priorités Vanilla, ordre d'insertion).
+/// Non portés (documentés) : `ClimbOnTopOfPowderSnowGoal` 0 (escalade de la
+/// poudreuse spécifique au renard), `FoxStrollThroughVillageGoal` 9
+/// (`StrollThroughVillageGoal` villageois approximé seulement) et
+/// `FoxSearchForItemsGoal` 11 (la recherche d'items au sol vit côté app,
+/// `app::mobs::fox_pickup_items`, sans but dédié). Les sélecteurs de cible
+/// sont dans [`super::target_goals_for_fox`].
 const FOX: &[GoalSpec] = &[
     g(0, Goal::Float),
+    g(1, Goal::FoxFaceplant),
     g(2, Goal::Panic),
     g(3, Goal::Breed),
     g(4, Goal::Avoid),
+    g(5, Goal::FoxStalkPrey),
+    g(6, Goal::FoxPounce),
+    g(6, Goal::FoxSeekShelter),
+    g(7, Goal::MeleeAttack),
+    g(7, Goal::FoxSleep),
     g(8, Goal::FollowParent),
+    g(10, Goal::FoxEatBerries),
     g(10, Goal::Leap),
     g(11, Goal::Wander),
     g(12, Goal::LookAtPlayer),
+    g(13, Goal::FoxPerchAndSearch),
 ];
 
 /// Bee.java:160-177. `BeeAttackGoal` 0 (colère), `BeeEnterHiveGoal` 1,
@@ -992,8 +1002,8 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
 // par défaut (sauf mention `interval(n)` déjà réduit : 5 → 3, 20 → 10,
 // 16 → 8). `unseen(300)` = raiders (`Evoker`, `Illusioner`). Les buts de
 // ciblage encore non portés sont documentés dans `targeting.rs` et dans le
-// commentaire de la table du mob (Fox conditionnel, Rabbit tueur, Vex copie
-// du propriétaire, TraderLlama, Wither, Brains).
+// commentaire de la table du mob (Rabbit tueur, Vex copie du propriétaire,
+// TraderLlama, Wither, Brains).
 
 const NO_CLASSES: &[TargetClass] = &[];
 const RAIDER_CLASSES: &[TargetClass] = &[TargetClass::Raider];
@@ -1675,10 +1685,67 @@ const T_LLAMA: &[TargetGoalSpec] = &[
     ),
 ];
 
-/// Fox.java:183 + 316-330 : buts conditionnels (`DefendTrustedTargetGoal` 3,
-/// land/turtle/fish 4/6 selon la variante) dépendant de la confiance et de la
-/// variante : non câblés (cf. `targeting.rs`).
-const T_FOX: &[TargetGoalSpec] = &[];
+/// Fox.java:183 + 316-330 : `DefendTrustedTargetGoal` 3 (vivant, confiance),
+/// puis cibles de proie selon la variante — rouge : `land` (Animal, poule ou
+/// lapin, intervalle 10 → 5) et tortueau 4, poissons d'école 6 (intervalle
+/// 20 → 10) ; neige : poissons 4 puis terre/tortue 6.
+const T_FOX_RED: &[TargetGoalSpec] = &[
+    tg(3, TargetGoalKind::DefendTrusted),
+    tg(
+        4,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::Animal).predicate(TargetPredicate::FoxLandPrey),
+        ),
+    ),
+    tg(
+        4,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::Turtle).predicate(TargetPredicate::BabyOnLand),
+        ),
+    ),
+    tg(
+        6,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::AbstractFish)
+                .interval(10)
+                .predicate(TargetPredicate::SchoolingFish),
+        ),
+    ),
+];
+
+const T_FOX_SNOW: &[TargetGoalSpec] = &[
+    tg(3, TargetGoalKind::DefendTrusted),
+    tg(
+        4,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::AbstractFish)
+                .interval(10)
+                .predicate(TargetPredicate::SchoolingFish),
+        ),
+    ),
+    tg(
+        6,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::Animal).predicate(TargetPredicate::FoxLandPrey),
+        ),
+    ),
+    tg(
+        6,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::Turtle).predicate(TargetPredicate::BabyOnLand),
+        ),
+    ),
+];
+
+/// Table `targetSelector` du renard selon sa variante
+/// (`Fox.setTargetGoals`, Fox.java:316-330).
+pub fn target_goals_for_fox(snow: bool) -> &'static [TargetGoalSpec] {
+    if snow {
+        T_FOX_SNOW
+    } else {
+        T_FOX_RED
+    }
+}
 
 /// Rabbit.java:348-350 : buts ajoutés uniquement pour la variante tueuse
 /// (`setVariant(EVIL)`) : non câblés.
@@ -1725,7 +1792,7 @@ pub fn target_goals_for(kind: MobKind) -> &'static [TargetGoalSpec] {
         MobKind::Enderman => T_ENDERMAN,
         MobKind::Endermite => T_ENDERMITE,
         MobKind::Evoker => T_EVOKER,
-        MobKind::Fox => T_FOX,
+        MobKind::Fox => T_FOX_RED,
         MobKind::Ghast => T_GHAST,
         MobKind::Guardian => T_GUARDIAN,
         MobKind::Husk => T_ZOMBIE,

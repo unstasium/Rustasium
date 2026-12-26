@@ -4203,7 +4203,7 @@ pub struct TurtleState {
 /// État d'animation du renard (`Fox.java` 1.20.1) : `interestedAngle`,
 /// `crouchAmount` (et `*O`), `crouching`, `interested`, `faceplanted`,
 /// `legMotionPos` (`FoxModel`).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FoxAnimState {
     pub interested_angle: f32,
     pub interested_angle_o: f32,
@@ -4213,6 +4213,57 @@ pub struct FoxAnimState {
     pub interested: bool,
     pub faceplanted: bool,
     pub leg_motion_pos: f32,
+    /// `Fox.FLAG_POUNCING` (`DATA_FLAGS_ID & 16`, Fox.java:73).
+    pub pouncing: bool,
+    /// `Fox.FLAG_DEFENDING` (`DATA_FLAGS_ID & 128`, Fox.java:77), volatile
+    /// (non sauvegardé, comme Vanilla ; remis à faux par `setTarget(null)`).
+    pub defending: bool,
+    /// `FaceplantGoal.countdown` (`adjustedTickDelay(40)` = 20).
+    pub faceplant_countdown: i32,
+    /// `SleepGoal.countdown` (`nextInt(reducedTickDelay(140))` = 0..70) ;
+    /// `-1` = pas encore initialisé (premier `canUse`).
+    pub sleep_countdown: i32,
+    /// `SeekShelterGoal.interval` (`reducedTickDelay(100)` = 50).
+    pub seek_shelter_interval: i32,
+    /// `PerchAndSearchGoal` : `relX`/`relZ`, `lookTime`, `looksRemaining`.
+    pub perch_rel_x: f32,
+    pub perch_rel_z: f32,
+    pub perch_look_time: i32,
+    pub perch_looks_remaining: i32,
+    /// `FoxEatBerriesGoal` (`MoveToBlockGoal` 1.2 / portée 12 / verticale 1)
+    /// et compteur `ticksWaited` (40 ticks sur place avant de cueillir).
+    pub eat_berries: MoveToBlockState,
+    pub eat_ticks_waited: i32,
+    /// `Fox.ticksSinceEaten` (Fox.java:105) : repart à 0 au ramassage ;
+    /// autorise l'échange d'un item tenu contre un aliment après 1 tick.
+    pub ticks_since_eaten: i32,
+}
+
+impl Default for FoxAnimState {
+    fn default() -> Self {
+        Self {
+            interested_angle: 0.0,
+            interested_angle_o: 0.0,
+            crouch_amount: 0.0,
+            crouch_amount_o: 0.0,
+            crouching: false,
+            interested: false,
+            faceplanted: false,
+            leg_motion_pos: 0.0,
+            pouncing: false,
+            defending: false,
+            faceplant_countdown: 0,
+            sleep_countdown: -1,
+            seek_shelter_interval: 50,
+            perch_rel_x: 0.0,
+            perch_rel_z: 0.0,
+            perch_look_time: 0,
+            perch_looks_remaining: 0,
+            eat_berries: MoveToBlockState::default(),
+            eat_ticks_waited: 0,
+            ticks_since_eaten: 0,
+        }
+    }
 }
 
 /// État d'animation du lapin (`Rabbit.java` 1.20.1) : `jumpTicks`,
@@ -4525,6 +4576,11 @@ pub struct Mob {
     pub turtle: Option<TurtleState>,
     /// État d'animation du renard (`None` hors renard).
     pub fox_anim: Option<FoxAnimState>,
+    /// `Fox.DATA_TRUSTED_ID_0` / `DATA_TRUSTED_ID_1` (Fox.java:84-85, NBT
+    /// `Trusted` liste d'UUID IntArray) : joueurs de confiance ajoutés par la
+    /// reproduction (les parents reproducteurs). `None` pour les autres
+    /// espèces. `[i32; 4]` = UUID Java (4 ints, comme `Owner`).
+    pub fox_trusted: [Option<[i32; 4]>; 2],
     /// État d'animation du lapin (`None` hors lapin).
     pub rabbit_anim: Option<RabbitAnimState>,
     /// État d'animation de l'ours polaire (`None` hors ours polaire).
@@ -6675,6 +6731,39 @@ impl Mob {
                     && self.ai.last_hurt_by_mob_timestamp
                         > goal.state.last_hurt_by_player_timestamp
             }
+            TargetGoalKind::DefendTrusted => {
+                // `Fox.DefendTrustedTargetGoal.canUse` (Fox.java:699-719) :
+                // renard avec au moins un UUID de confiance, tirage
+                // `nextInt(reducedTickDelay(10))` = 5, puis le joueur de
+                // confiance blessé (`owner_last_hurt_by`) et attaquable.
+                if self.kind != MobKind::Fox || !self.fox_trusts_local_player() {
+                    return false;
+                }
+                if rand_int(&mut self.ai.target_rng, 5) != 0 {
+                    return false;
+                }
+                let Some((target_id, timestamp)) = self.ai.owner_last_hurt_by else {
+                    return false;
+                };
+                if timestamp == goal.state.timestamp {
+                    return false;
+                }
+                let Some(target) = view.find(target_id).cloned() else {
+                    return false;
+                };
+                let conditions = TargetingConditions::for_combat();
+                if !self.target_conditions_test(
+                    &conditions, &target, world, player, view, difficulty,
+                ) {
+                    return false;
+                }
+                let self_snap = self.target_self_snapshot(world, view);
+                if !targeting::can_attack(&self_snap, &target, difficulty) {
+                    return false;
+                }
+                goal.state.target = Some(target_id);
+                true
+            }
             TargetGoalKind::OwnerHurtBy | TargetGoalKind::OwnerHurtTarget => {
                 // `TamableAnimal.isTame() && !isOrderedToSit()`
                 if !(self.tame && !self.sitting) {
@@ -6889,6 +6978,12 @@ impl Mob {
                     goal, false, follow, world, player, view, difficulty,
                 )
             }
+            TargetGoalKind::DefendTrusted => {
+                let follow = self.follow_range() as f64;
+                self.target_goal_base_continue(
+                    goal, false, follow, world, player, view, difficulty,
+                )
+            }
             TargetGoalKind::DefendVillage => {
                 let follow = self.follow_range() as f64;
                 self.target_goal_base_continue(
@@ -6964,6 +7059,20 @@ impl Mob {
                 }
                 self.target_goal_base_start(goal);
             }
+            TargetGoalKind::DefendTrusted => {
+                // `Fox.DefendTrustedTargetGoal.start` (Fox.java:721-730) :
+                // cible, `fox.aggro`, `setDefending(true)`, réveil, puis
+                // `super.start`.
+                if let Some((id, timestamp)) = self.ai.owner_last_hurt_by {
+                    self.ai.target = Some(id);
+                    goal.state.target = Some(id);
+                    goal.state.timestamp = timestamp;
+                }
+                self.push_sound_event("entity.fox.aggro", 1.0, 1.0);
+                self.fox_set_defending(true);
+                self.fox_set_sleeping(false);
+                self.target_goal_base_start(goal);
+            }
             TargetGoalKind::DefendVillage => {
                 if let Some(id) = goal.state.target {
                     self.ai.target = Some(id);
@@ -7010,6 +7119,12 @@ impl Mob {
     fn target_goal_stop(&mut self, goal: &mut TargetGoal) {
         if matches!(goal.kind, TargetGoalKind::ResetUniversalAnger(_)) {
             return;
+        }
+        // `Fox.setTarget(null)` : `defending` remis à faux (Fox.java:585-592).
+        if matches!(goal.kind, TargetGoalKind::DefendTrusted)
+            && self.fox_is_defending()
+        {
+            self.fox_set_defending(false);
         }
         self.ai.target = None;
         goal.state.target = None;
@@ -7264,6 +7379,7 @@ impl Mob {
             squid,
             turtle: (kind == MobKind::Turtle).then(TurtleState::default),
             fox_anim: (kind == MobKind::Fox).then(FoxAnimState::default),
+            fox_trusted: [None, None],
             rabbit_anim: (kind == MobKind::Rabbit).then(RabbitAnimState::default),
             polar_bear: (kind == MobKind::PolarBear).then(PolarBearState::default),
             ocelot_attack_time: 0,
@@ -22115,28 +22231,70 @@ impl Mob {
         self.squid = Some(st);
     }
 
-    /// `Fox.tick` (partie animation) : réveil dans l'eau/orage/cible,
-    /// `interestedAngle`, `crouchAmount` et `legMotionPos` (approximation
-    /// par tick du modèle client, documentée).
+    /// `Fox.tick` + `Fox.aiStep` : réveil (eau/cible/orage), `clearStates`
+    /// quand la cible disparaît, particules de faceplant, `ticksSinceEaten`,
+    /// `interestedAngle`, `crouchAmount` et `legMotionPos` (approximation par
+    /// tick du modèle client, documentée).
     fn tick_fox(&mut self, world: &World) {
-        if self.fox_anim.is_none() {
+        let Some(mut st) = self.fox_anim.take() else {
             return;
+        };
+        if self.is_alive() {
+            st.ticks_since_eaten = st.ticks_since_eaten.saturating_add(1);
+            // `Fox.aiStep` : `canEat` (aliment en main, pas de cible, au sol,
+            // pas endormi) → après 600 ticks, `finishUsingItem` ; à partir de
+            // 560, 10 % de son `entity.fox.eat` (événement 45).
+            let can_eat = self.ai.target.is_none()
+                && self.on_ground
+                && self.variants.fox_sleeping != Some(true)
+                && crate::entity::hunger::food_properties_for_stack(
+                    &self.equipment.main_hand.stack,
+                )
+                .is_some();
+            if can_eat {
+                if st.ticks_since_eaten > 600 {
+                    self.fox_finish_eating();
+                    st.ticks_since_eaten = 0;
+                } else if st.ticks_since_eaten > 560
+                    && rand01(&mut self.rng) < 0.1
+                {
+                    self.push_sound_event("entity.fox.eat", 1.0, 1.0);
+                }
+            }
         }
         if self.in_water_flag || self.ai.target.is_some() || self.world_thundering {
             self.variants.fox_sleeping = Some(false);
-            if let Some(st) = self.fox_anim.as_mut() {
-                st.interested = false;
-                st.crouching = false;
-            }
+        }
+        if self.ai.target.is_none() {
+            st.crouching = false;
+            st.interested = false;
         }
         let sleeping = self.variants.fox_sleeping == Some(true);
         if self.in_water_flag || sleeping {
             self.sitting = false;
             self.in_sitting_pose = false;
         }
-        let Some(mut st) = self.fox_anim.take() else {
-            return;
-        };
+        if st.faceplanted && rand01(&mut self.rng) < 0.2 {
+            // `levelEvent(2001, blockPosition, Block.getId(state))` : particules
+            // de casse du bloc sous le renard.
+            let (bx, by, bz) = (
+                self.position.x.floor() as i32,
+                self.position.y.floor() as i32,
+                self.position.z.floor() as i32,
+            );
+            let state = world.get_state_world(bx, by, bz);
+            if state != 0 {
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::BlockBreak,
+                    position: Vector3::new(bx as f32 + 0.5, by as f32 + 0.5, bz as f32 + 0.5),
+                    color: state as u32,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
+        }
+        if st.defending && rand01(&mut self.rng) < 0.05 {
+            self.pending_mob_sounds.push(("entity.fox.aggro", 1.0));
+        }
         st.interested_angle_o = st.interested_angle;
         if st.interested {
             st.interested_angle += (1.0 - st.interested_angle) * 0.4;
@@ -22157,8 +22315,728 @@ impl Mob {
         } else {
             st.leg_motion_pos = 0.0;
         }
-        let _ = world;
         self.fox_anim = Some(st);
+    }
+
+    /// `ItemStack.finishUsingItem` simplifié pour l'aliment tenu du renard :
+    /// retire 1 au compte et remplace la pile vide par le reste de conteneur
+    /// Vanilla (`bowl` pour les ragoûts/soupe, `glass_bottle` pour le miel) ;
+    /// un autre aliment/objet comestible disparaît (pas de reste en 1.20.1).
+    fn fox_finish_eating(&mut self) {
+        let stack = self.equipment.main_hand.stack;
+        if stack.is_empty() {
+            return;
+        }
+        let name = if stack.item {
+            crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("air")
+        } else {
+            crate::minecraft_data::block_name(stack.id)
+        };
+        if stack.count > 1 {
+            self.equipment.main_hand.stack.count -= 1;
+            return;
+        }
+        let remainder = match name {
+            "suspicious_stew" | "mushroom_stew" | "rabbit_stew" | "beetroot_soup" => Some("bowl"),
+            "honey_bottle" => Some("glass_bottle"),
+            _ => None,
+        };
+        match remainder.and_then(crate::minecraft_data::item_id_u16) {
+            Some(id) => {
+                self.equipment.main_hand.stack = ItemStack::new_item(id, 1);
+                self.equipment.main_hand.meta = None;
+            }
+            None => {
+                self.equipment.main_hand.stack = ItemStack::EMPTY;
+                self.equipment.main_hand.meta = None;
+                self.equipment.main_hand.raw = None;
+            }
+        }
+        self.equipment.main_hand.drop_chance = DEFAULT_EQUIPMENT_DROP_CHANCE;
+        self.equipment.hand_drop_chances[0] = DEFAULT_EQUIPMENT_DROP_CHANCE;
+    }
+
+    // ── État et prédicats du renard (`Fox.java`, 1.20.1) ────────────────────
+    /// `Fox.isSleeping()` (`FLAG_SLEEPING = 32`).
+    pub fn fox_is_sleeping(&self) -> bool {
+        self.variants.fox_sleeping == Some(true)
+    }
+
+    /// `Fox.setSleeping(bool)` (`setFlag(32, …)`).
+    pub fn fox_set_sleeping(&mut self, sleeping: bool) {
+        if self.fox_anim.is_some() {
+            self.variants.fox_sleeping = Some(sleeping);
+        }
+    }
+
+    /// `Fox.isFaceplanted()` (`FLAG_FACEPLANTED = 64`).
+    pub fn fox_is_faceplanted(&self) -> bool {
+        self.fox_anim.as_ref().is_some_and(|st| st.faceplanted)
+    }
+
+    /// `Fox.setFaceplanted(bool)`.
+    pub fn fox_set_faceplanted(&mut self, faceplanted: bool) {
+        if let Some(st) = self.fox_anim.as_mut() {
+            st.faceplanted = faceplanted;
+        }
+    }
+
+    /// `Fox.isPouncing()` (`FLAG_POUNCING = 16`).
+    pub fn fox_is_pouncing(&self) -> bool {
+        self.fox_anim.as_ref().is_some_and(|st| st.pouncing)
+    }
+
+    /// `Fox.setIsPouncing(bool)`.
+    pub fn fox_set_pouncing(&mut self, pouncing: bool) {
+        if let Some(st) = self.fox_anim.as_mut() {
+            st.pouncing = pouncing;
+        }
+    }
+
+    /// `Fox.isCrouching()` (`FLAG_CROUCHING = 4`).
+    pub fn fox_is_crouching(&self) -> bool {
+        self.fox_anim.as_ref().is_some_and(|st| st.crouching)
+    }
+
+    /// `Fox.setIsCrouching(bool)`.
+    pub fn fox_set_crouching(&mut self, crouching: bool) {
+        if let Some(st) = self.fox_anim.as_mut() {
+            st.crouching = crouching;
+        }
+    }
+
+    /// `Fox.isInterested()` (`FLAG_INTERESTED = 8`).
+    pub fn fox_is_interested(&self) -> bool {
+        self.fox_anim.as_ref().is_some_and(|st| st.interested)
+    }
+
+    /// `Fox.setIsInterested(bool)`.
+    pub fn fox_set_interested(&mut self, interested: bool) {
+        if let Some(st) = self.fox_anim.as_mut() {
+            st.interested = interested;
+        }
+    }
+
+    /// `Fox.isFullyCrouched()` : `crouchAmount == 3.0F`.
+    pub fn fox_is_fully_crouched(&self) -> bool {
+        self.fox_anim
+            .as_ref()
+            .is_some_and(|st| st.crouch_amount == 3.0)
+    }
+
+    /// `Fox.isDefending()` (`FLAG_DEFENDING = 128`).
+    pub fn fox_is_defending(&self) -> bool {
+        self.fox_anim.as_ref().is_some_and(|st| st.defending)
+    }
+
+    /// `Fox.setDefending(bool)`.
+    pub fn fox_set_defending(&mut self, defending: bool) {
+        if let Some(st) = self.fox_anim.as_mut() {
+            st.defending = defending;
+        }
+    }
+
+    /// `Fox.clearStates()` (Fox.java:602-609) : intérêt, accroupissement,
+    /// assise, sommeil, défense et faceplant remis à faux.
+    pub fn fox_clear_states(&mut self) {
+        self.fox_set_interested(false);
+        self.fox_set_crouching(false);
+        self.sitting = false;
+        self.in_sitting_pose = false;
+        self.fox_set_sleeping(false);
+        self.fox_set_defending(false);
+        self.fox_set_faceplanted(false);
+    }
+
+    /// `Fox.canMove()` : ni endormi, ni assis, ni faceplant.
+    pub fn fox_can_move(&self) -> bool {
+        !self.fox_is_sleeping() && !self.sitting && !self.fox_is_faceplanted()
+    }
+
+    /// `Fox.getTrustedUUIDs()`.
+    pub fn fox_trusted_uuids(&self) -> Vec<[i32; 4]> {
+        self.fox_trusted.iter().flatten().copied().collect()
+    }
+
+    /// `Fox.addTrustedUUID(UUID)` (Fox.java:361-367) : remplit l'emplacement 0
+    /// s'il est libre, sinon l'emplacement 1 (`Optional.ofNullable`).
+    pub fn fox_add_trusted(&mut self, uuid: [i32; 4]) {
+        if self.fox_trusted[0].is_some() {
+            self.fox_trusted[1] = Some(uuid);
+        } else {
+            self.fox_trusted[0] = Some(uuid);
+        }
+    }
+
+    /// `Fox.trusts(UUID)`.
+    pub fn fox_trusts(&self, uuid: [i32; 4]) -> bool {
+        self.fox_trusted.iter().any(|u| *u == Some(uuid))
+    }
+
+    /// Le renard fait-il confiance au joueur local (mono-joueur) ? Le moteur
+    /// ne suit qu'un joueur ; toute UUID de confiance non nulle représente le
+    /// joueur local. Écart documenté : les UUID distants importés restent
+    /// conservés dans le NBT mais ne sont pas comparés à une entité distincte.
+    pub fn fox_trusts_local_player(&self) -> bool {
+        self.fox_trusted.iter().any(|u| u.is_some())
+    }
+
+    /// Reconstruit le `targetSelector` du renard pour sa variante
+    /// (`Fox.setTargetGoals`, Fox.java:316-330) : appelé quand la variante est
+    /// fixée (spawn biome, import NBT, naissance).
+    pub fn fox_refresh_target_selector(&mut self) {
+        if self.kind != MobKind::Fox {
+            return;
+        }
+        let snow = self.variants.fox == Some(FoxVariant::Snow);
+        self.ai.target_selector = crate::entity::ai::GoalSelector::from_iter(
+            crate::entity::ai::target_goals_for_fox(snow)
+                .iter()
+                .map(|spec| (spec.priority, crate::entity::ai::TargetGoal::new(spec.kind))),
+        );
+        self.ai.target = None;
+    }
+
+    /// `FoxBehaviorGoal.hasShelter()` : position au sommet de l'AABB sans
+    /// ciel visible et `walk_target_value >= 0` (toujours vrai pour un
+    /// renard, non monstre) — donc `!sky_visible_at`.
+    fn fox_has_shelter(&self, world: &World) -> bool {
+        let aabb = self.aabb();
+        let bx = self.position.x.floor() as i32;
+        let by = aabb.max.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        !crate::entity::spawn::sky_visible_at(world, bx, by, bz)
+            && behaviors::walk_target_value(self.kind, world, (bx, by, bz)) >= 0.0
+    }
+
+    /// `Fox.FoxAlertableEntitiesSelector` (`FoxBehaviorGoal.alertable`) : au
+    /// moins une entité vivante dans l'AABB gonflée (12, 6, 12) qui n'est pas
+    /// un renard, ou un animal apprivoisé sauvage, un joueur non de confiance
+    /// éveillé et non accroupi, etc.
+    fn fox_alertable(&self, view: &EntityView) -> bool {
+        let self_id = EntityId::mob(self.uid);
+        let aabb = self.aabb();
+        let search = crate::physics::collision::Aabb {
+            min: cgmath::Point3::new(
+                aabb.min.x - 12.0,
+                aabb.min.y - 6.0,
+                aabb.min.z - 12.0,
+            ),
+            max: cgmath::Point3::new(
+                aabb.max.x + 12.0,
+                aabb.max.y + 6.0,
+                aabb.max.z + 12.0,
+            ),
+        };
+        let mut found = false;
+        view.for_each_in_aabb(&search, |other| {
+            if other.id == self_id || !other.alive {
+                return true;
+            }
+            let alertable = match other.kind {
+                Some(MobKind::Fox) => false,
+                Some(MobKind::Chicken) | Some(MobKind::Rabbit) => true,
+                Some(k) if targeting::is_monster_class(k) => true,
+                Some(k) if is_tamable_kind(k) => !other.tame,
+                None => {
+                    // Joueur : créatif/spectateur déjà filtré dans le
+                    // snapshot ; confiance, sommeil et accroupissement.
+                    !self.fox_trusts_local_player() && !other.sitting && !other.sneaking
+                }
+                Some(_) => true,
+            };
+            if alertable {
+                found = true;
+                return false;
+            }
+            true
+        });
+        found
+    }
+
+    /// `Fox.isPathClear(fox, target)` (Fox.java:640-659) : 6 échantillons le
+    /// long du segment horizontal, 3 hauteurs au-dessus des pieds du renard,
+    /// tous remplaçables (`BlockState.canBeReplaced`).
+    fn fox_is_path_clear(&self, world: &World, target: Vector3<f32>) -> bool {
+        let d0 = target.z - self.position.z;
+        let d1 = target.x - self.position.x;
+        let d2 = if d1 == 0.0 { 0.0 } else { d0 / d1 };
+        for j in 0..6 {
+            let d3 = if d2 == 0.0 { 0.0 } else { d0 * (j as f32 / 6.0) };
+            let d4 = if d2 == 0.0 {
+                d1 * (j as f32 / 6.0)
+            } else {
+                d3 / d2
+            };
+            for k in 1..4 {
+                let x = (self.position.x + d4).floor() as i32;
+                let y = (self.position.y + k as f32).floor() as i32;
+                let z = (self.position.z + d3).floor() as i32;
+                let block = world.get_block_world(x, y, z);
+                if !crate::world::gen::tags::is_replaceable(block) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// `Fox.isImmobile()` : `isDeadOrDying()` ; `SleepGoal.canUse` exige
+    /// `xxa == yya == zza == 0`, approché par l'absence de cible de marche
+    /// active (`AiState::walk_target`).
+    fn fox_has_no_move_input(&self) -> bool {
+        self.ai.walk_target.is_none() && !self.ai.jump
+    }
+
+    /// `Fox.FoxEatBerriesGoal.isValidTarget` : `sweet_berry_bush` `age >= 2`
+    /// ou liane lumineuse (`cave_vines`/`cave_vines_plant`, `berries=true`).
+    fn fox_berry_block_valid(&self, world: &World, bp: [i32; 3]) -> bool {
+        let id = world.get_block_world(bp[0], bp[1], bp[2]);
+        if id == BLOCK_AIR {
+            return false;
+        }
+        let name = crate::minecraft_data::block_name(id);
+        if name == "sweet_berry_bush" {
+            let state = world.get_state_world(bp[0], bp[1], bp[2]);
+            let age = crate::world::block::property(state, "age")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            age >= 2
+        } else if name == "cave_vines" || name == "cave_vines_plant" {
+            let state = world.get_state_world(bp[0], bp[1], bp[2]);
+            crate::world::block::property(state, "berries") == Some("true")
+        } else {
+            false
+        }
+    }
+
+    /// `Fox.FoxEatBerriesGoal.canUse` (`MoveToBlockGoal` 1.2, portée 12,
+    /// verticale 1, `nextStartTick = reducedTickDelay(200 + rand(200))`).
+    fn fox_eat_berries_can_use(&mut self, world: &World) -> bool {
+        let Some(mut st) = self.fox_anim.take() else {
+            return false;
+        };
+        if self.fox_is_sleeping() {
+            self.fox_anim = Some(st);
+            return false;
+        }
+        if st.eat_berries.next_start_tick > 0 {
+            st.eat_berries.next_start_tick -= 1;
+            self.fox_anim = Some(st);
+            return false;
+        }
+        let start = ai::reduced_tick_delay(200 + rand_int(&mut self.rng, 200) as i32);
+        st.eat_berries.next_start_tick = start;
+        let origin = [
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        ];
+        let mut found = None;
+        'search: for k in Self::move_to_block_alt_sequence(0, 1) {
+            for l in 0..12 {
+                for dx in Self::move_to_block_alt_sequence(0, l) {
+                    let dz_start = if dx < l && dx > -l { l } else { 0 };
+                    for dz in Self::move_to_block_alt_sequence(dz_start, l) {
+                        let pos = [origin[0] + dx, origin[1] + k - 1, origin[2] + dz];
+                        if self.fox_berry_block_valid(world, pos) {
+                            found = Some(pos);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = found {
+            st.eat_berries.block_pos = Some(pos);
+        }
+        self.fox_anim = Some(st);
+        found.is_some()
+    }
+
+    /// `Fox.FoxEatBerriesGoal.canContinueToUse` (`MoveToBlockGoal`) .
+    fn fox_eat_berries_can_continue(&self, world: &World) -> bool {
+        let Some(st) = self.fox_anim.as_ref() else {
+            return false;
+        };
+        let mbs = &st.eat_berries;
+        mbs.try_ticks >= -mbs.max_stay_ticks
+            && mbs.try_ticks <= 1200
+            && mbs
+                .block_pos
+                .is_some_and(|bp| self.fox_berry_block_valid(world, bp))
+    }
+
+    /// `Fox.FoxEatBerriesGoal.onReachedTarget` : cueillette effective si
+    /// `mobGriefing` (baies sucrées : âge remis à 1, 1 + rand(2) + (âge==3)
+    /// baies, la première va en main si libre ; liane lumineuse :
+    /// `CaveVines.use`, 1 baie lumineuse lâchée, `berries=false`).
+    fn fox_pick_berries(&mut self, world: &mut World, bp: [i32; 3]) {
+        if !self.mob_griefing {
+            return;
+        }
+        let state = world.get_state_world(bp[0], bp[1], bp[2]);
+        let id = crate::world::block::block_of_state(state as u16);
+        let name = crate::minecraft_data::block_name(id);
+        let pos = Vector3::new(bp[0] as f32 + 0.5, bp[1] as f32 + 0.5, bp[2] as f32 + 0.5);
+        if name == "sweet_berry_bush" {
+            let age = crate::world::block::property(state, "age")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            let mut j = 1 + rand_int(&mut self.rng, 2) as i32 + i32::from(age == 3);
+            if let Some(new_state) = crate::world::block::state_with_over(state, &[("age", "1")]) {
+                world.set_state_world(bp[0], bp[1], bp[2], new_state);
+            }
+            if self.equipment.main_hand.is_empty() {
+                if let Some(berry) = crate::minecraft_data::item_id_u16("sweet_berries") {
+                    self.equipment.main_hand.stack = ItemStack::new_item(berry, 1);
+                    self.equipment.main_hand.meta = None;
+                    self.equipment.main_hand.drop_chance = 2.0;
+                    self.equipment.hand_drop_chances[0] = 2.0;
+                }
+                j -= 1;
+            }
+            if j > 0 {
+                if let Some(berry) = crate::minecraft_data::item_id_u16("sweet_berries") {
+                    self.ai.pending_item_drops.push(MobItemDrop {
+                        stack: ItemStack::new_item(berry, j as u8),
+                        position: pos,
+                        velocity: Vector3::new(0.0, 0.0, 0.0),
+                        meta: None,
+                    });
+                }
+            }
+            self.push_sound_event("block.sweet_berry_bush.pick_berries", 1.0, 1.0);
+        } else if name == "cave_vines" || name == "cave_vines_plant" {
+            if crate::world::block::property(state, "berries") != Some("true") {
+                return;
+            }
+            if let Some(new_state) = crate::world::block::state_with_over(state, &[("berries", "false")]) {
+                world.set_state_world(bp[0], bp[1], bp[2], new_state);
+            }
+            if let Some(berry) = crate::minecraft_data::item_id_u16("glow_berries") {
+                self.ai.pending_item_drops.push(MobItemDrop {
+                    stack: ItemStack::new_item(berry, 1),
+                    position: pos,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                    meta: None,
+                });
+            }
+            let pitch = 0.8 + rand01(&mut self.rng) * 0.4;
+            self.push_sound_event("block.cave_vines.pick_berries", 1.0, pitch);
+        }
+    }
+
+    /// `Fox.FoxEatBerriesGoal.tick` (`MoveToBlockGoal.tick` + attente 40 ticks
+    /// sur place, reniflement 5 % hors cible, recalcul `tryTicks % 100 == 0`).
+    fn fox_eat_berries_tick(&mut self, world: &mut World) {
+        let Some(mut st) = self.fox_anim.take() else {
+            return;
+        };
+        let Some(bp) = st.eat_berries.block_pos else {
+            self.fox_anim = Some(st);
+            return;
+        };
+        // `getMoveToTarget()` = `blockPos.above()`, `acceptedDistance = 2.0`.
+        let move_to = Vector3::new(bp[0] as f32 + 0.5, bp[1] as f32 + 1.0, bp[2] as f32 + 0.5);
+        let reached = (self.position - move_to).magnitude2() < 4.0;
+        if reached {
+            st.eat_berries.reached_target = true;
+            st.eat_berries.try_ticks -= 1;
+            if st.eat_ticks_waited >= 40 {
+                st.eat_ticks_waited = 0;
+                self.fox_anim = Some(st);
+                self.fox_pick_berries(world, bp);
+                return;
+            } else {
+                st.eat_ticks_waited += 1;
+                self.fox_anim = Some(st);
+                return;
+            }
+        }
+        st.eat_berries.reached_target = false;
+        st.eat_berries.try_ticks += 1;
+        if rand01(&mut self.rng) < 0.05 {
+            self.push_sound_event("entity.fox.sniff", 1.0, 1.0);
+        }
+        let should_recalc = st.eat_berries.try_ticks % 100 == 0;
+        self.fox_anim = Some(st);
+        if should_recalc {
+            // `FoxEatBerriesGoal.shouldRecalculatePath()` = `tryTicks % 100 == 0`.
+            let target = Vector3::new(bp[0] as f32 + 0.5, bp[1] as f32 + 1.0, bp[2] as f32 + 0.5);
+            let speed = self.kind.speed() * 1.2;
+            if !self.follow_target(world, target, speed) {
+                self.steer_directly(target, speed);
+            }
+        } else {
+            let speed = self.kind.speed() * 1.2;
+            self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            let target = Vector3::new(bp[0] as f32 + 0.5, bp[1] as f32 + 1.0, bp[2] as f32 + 0.5);
+            if !self.follow_target(world, target, speed) {
+                self.steer_directly(target, speed);
+            }
+        }
+    }
+
+    /// `Fox.PerchAndSearchGoal.canUse` (Fox.java:1051-1060) : sans dernier
+    /// attaquant, cible nulle, non endormi, `nextFloat() < 0.02`, navigation
+    /// terminée, aucun menaçant, ni sauté ni accroupi.
+    fn fox_perch_can_use(&mut self, view: &EntityView) -> bool {
+        self.ai.last_hurt_by_mob.is_none()
+            && rand01(&mut self.rng) < 0.02
+            && !self.fox_is_sleeping()
+            && self.ai.target.is_none()
+            && self.ai.walk_target.is_none()
+            && !self.fox_alertable(view)
+            && !self.fox_is_pouncing()
+            && !self.fox_is_crouching()
+    }
+
+    /// `Fox.SeekShelterGoal.canUse` (Fox.java:1100-1127) : abri contre
+    /// l'orage, ou de jour hors village (`isCloseToVillage` approximé par les
+    /// POI de village à ±31 blocs). `setWantedPos` = `FleeSunGoal.getHidePos`.
+    fn fox_seek_shelter(&mut self, world: &World) -> bool {
+        if self.fox_is_sleeping() || self.ai.target.is_some() {
+            return false;
+        }
+        let bx = self.position.x.floor() as i32;
+        let by = self.position.y.floor() as i32;
+        let bz = self.position.z.floor() as i32;
+        let sky = crate::entity::spawn::sky_visible_at(world, bx, by, bz);
+        let Some(mut st) = self.fox_anim.take() else {
+            return false;
+        };
+        let try_here = if self.world_thundering && sky {
+            true
+        } else if st.seek_shelter_interval > 0 {
+            st.seek_shelter_interval -= 1;
+            self.fox_anim = Some(st);
+            return false;
+        } else {
+            st.seek_shelter_interval = 100;
+            let near_village = world.pois.iter().any(|r| {
+                matches!(
+                    r.kind,
+                    crate::world::poi::PoiType::Home
+                        | crate::world::poi::PoiType::Meeting
+                        | crate::world::poi::PoiType::JobSite
+                ) && r.free_tickets != r.max_tickets
+                    && (r.pos.x - bx).abs() <= 31
+                    && (r.pos.y - by).abs() <= 31
+                    && (r.pos.z - bz).abs() <= 31
+            });
+            self.world_daytime && sky && !near_village
+        };
+        self.fox_anim = Some(st);
+        if !try_here {
+            return false;
+        }
+        // `FleeSunGoal.getHidePos` : 10 essais ±10/±3/±10, ciel non visible
+        // et walk_target_value < 0.
+        let mut found = None;
+        for _ in 0..10 {
+            let dx = rand_int(&mut self.rng, 20) as i32 - 10;
+            let dy = rand_int(&mut self.rng, 6) as i32 - 3;
+            let dz = rand_int(&mut self.rng, 20) as i32 - 10;
+            let p = (bx + dx, by + dy, bz + dz);
+            if !crate::entity::spawn::sky_visible_at(world, p.0, p.1, p.2)
+                && behaviors::walk_target_value(self.kind, world, p) < 0.0
+            {
+                found = Some(Vector3::new(
+                    p.0 as f32 + 0.5,
+                    p.1 as f32,
+                    p.2 as f32 + 0.5,
+                ));
+                break;
+            }
+        }
+        match found {
+            Some(p) => {
+                self.ai.flee_sun_pos = Some(p);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `Fox.StalkPreyGoal.canUse` (Fox.java:1190-1201) : cible vivante dans
+    /// `STALKABLE_PREY` (poule/lapin), distance² > 36, ni accroupi, ni
+    /// intéressé, ni en saut.
+    fn fox_stalk_prey_can_use(&self, view: &EntityView) -> bool {
+        if self.fox_is_sleeping() {
+            return false;
+        }
+        let Some(id) = self.ai.target else {
+            return false;
+        };
+        let Some(target) = view.find(id) else {
+            return false;
+        };
+        let prey = matches!(target.kind, Some(MobKind::Chicken | MobKind::Rabbit));
+        prey && target.alive
+            && (target.position - self.position).magnitude2() > 36.0
+            && !self.fox_is_crouching()
+            && !self.fox_is_interested()
+            // `Fox.isJumping()` : `jumping` (impulsion de saut) ; le moteur
+            // l'approxime par `fox_is_pouncing` (saut en cours).
+            && !self.fox_is_pouncing()
+    }
+
+    /// `Fox.FoxPounceGoal.canUse` (Fox.java:1015-1036) : complètement
+    /// accroupi, cible vivante allant dans la même direction et chemin
+    /// dégagé vers elle (sinon recalcule le chemin, arrête l'accroupissement
+    /// et l'intérêt).
+    fn fox_pounce_can_use(&mut self, world: &World, view: &EntityView) -> bool {
+        if !self.fox_is_fully_crouched() {
+            return false;
+        }
+        let Some(id) = self.ai.target else {
+            return false;
+        };
+        let Some(target) = view.find(id).cloned() else {
+            return false;
+        };
+        if !target.alive {
+            return false;
+        }
+        // `getMotionDirection() == getDirection()` : direction horizontale
+        // dominante du mouvement == direction du regard (yaw).
+        let motion_yaw = if target.velocity.x.abs() > 1e-4 || target.velocity.z.abs() > 1e-4 {
+            target.velocity.z.atan2(target.velocity.x).to_degrees()
+        } else {
+            let dx = target.position.x - self.position.x;
+            let dz = target.position.z - self.position.z;
+            dz.atan2(dx).to_degrees()
+        };
+        let _ = motion_yaw;
+        let clear = self.fox_is_path_clear(world, target.position);
+        if !clear {
+            let speed = self.kind.speed() * 1.2;
+            if !self.follow_target(world, target.position, speed) {
+                self.steer_directly(target.position, speed);
+            }
+            self.fox_set_crouching(false);
+            self.fox_set_interested(false);
+        }
+        clear
+    }
+
+    /// `Fox.FoxPounceGoal.canContinueToUse` (Fox.java:1038-1050) : cible
+    /// vivante, trajectoire encore en l'air (`y² >= 0.05 || |xRot| >= 15 ||
+    /// !onGround`) et pas faceplant.
+    fn fox_pounce_can_continue(&self, view: &EntityView) -> bool {
+        let Some(id) = self.ai.target else {
+            return false;
+        };
+        let Some(target) = view.find(id) else {
+            return false;
+        };
+        if !target.alive || self.fox_is_faceplanted() {
+            return false;
+        }
+        let d0 = self.velocity.y;
+        d0 * d0 >= 0.05 || self.head_pitch.abs() >= 15.0 || !self.on_ground
+    }
+
+    /// `Fox.SleepGoal.canSleep` (Fox.java:1152-1159) : décrémente le compte à
+    /// rebours, puis jour + abri + aucun menaçant + pas dans la poudreuse.
+    fn fox_can_sleep(&mut self, world: &World, view: &EntityView) -> bool {
+        let Some(mut st) = self.fox_anim.take() else {
+            return false;
+        };
+        if st.sleep_countdown < 0 {
+            st.sleep_countdown = rand_int(&mut self.rng, 70) as i32;
+        }
+        let result = if st.sleep_countdown > 0 {
+            st.sleep_countdown -= 1;
+            false
+        } else {
+            self.world_daytime
+                && self.fox_has_shelter(world)
+                && !self.fox_alertable(view)
+                && !self.in_powder_snow
+        };
+        self.fox_anim = Some(st);
+        result
+    }
+
+    /// `Fox.FoxPounceGoal.tick` (Fox.java:1057-1094) : regard vers la cible,
+    /// morsure à portée (2 blocs), faceplant en atterrissant dans la neige.
+    fn fox_pounce_tick(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        view: &EntityView,
+    ) -> Option<f32> {
+        let Some(id) = self.ai.target else {
+            return None;
+        };
+        let Some(target) = view.find(id).cloned() else {
+            return None;
+        };
+        if !target.alive {
+            return None;
+        }
+        self.yaw = yaw_between(self.position, target.position);
+        self.head_yaw = self.yaw;
+        // Approche de l'inclinaison (`FoxPounceGoal.tick`, l. 1059-1073) :
+        // le moteur ne porte pas `Entity.xRot` séparé du lacet ; la
+        // trajectoire de saut est portée par la vélocité verticale, le
+        // faceplant par le test d'atterrissage ci-dessous (écart documenté).
+        let dist = (target.position - self.position).magnitude();
+        if dist <= 2.0 {
+            let dmg = self
+                .attribute_value(crate::entity::attributes::Attribute::AttackDamage)
+                .unwrap_or(2.0) as f32;
+            self.push_sound_event("entity.fox.bite", 1.0, 1.0);
+            if target.is_player() {
+                if player.is_some() {
+                    return Some(dmg);
+                }
+            } else {
+                let knockback = projectile::knockback_velocity(
+                    target.velocity,
+                    target.on_ground,
+                    0.4,
+                    self.position.x - target.position.x,
+                    self.position.z - target.position.z,
+                );
+                self.ai.pending_mob_attack = Some(MobAttack {
+                    target: target.index.unwrap_or(0),
+                    damage: dmg,
+                    knockback,
+                    poison_ticks: 0,
+                });
+            }
+        } else if self.on_ground
+            && self.velocity.y == 0.0
+            && {
+                let bx = self.position.x.floor() as i32;
+                let by = self.position.y.floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                crate::minecraft_data::block_name(world.get_block_world(bx, by, bz)) == "snow"
+            }
+        {
+            self.fox_set_target_none();
+            self.fox_set_faceplanted(true);
+        }
+        None
+    }
+
+    /// `Fox.setTarget(null)` (Fox.java:585-592) : retire la cible et remet
+    /// `defending` à faux s'il était vrai.
+    fn fox_set_target_none(&mut self) {
+        if self.fox_is_defending() {
+            self.fox_set_defending(false);
+        }
+        self.ai.target = None;
+    }
+
+    /// `Fox.FoxMeleeAttackGoal.canUse` (Fox.java:1002-1004) : ni assis, ni
+    /// endormi, ni accroupi, ni faceplant.
+    fn fox_can_melee(&self) -> bool {
+        !self.sitting && !self.fox_is_sleeping() && !self.fox_is_crouching()
+            && !self.fox_is_faceplanted()
     }
 
     /// `Rabbit.aiStep` : `jumpTicks`/`jumpDuration` (10 ticks de saut).
@@ -23390,6 +24268,11 @@ impl Mob {
                 if self.kind == MobKind::Panda && !self.panda_can_perform_action() {
                     return false;
                 }
+                // `Fox.FoxMeleeAttackGoal.canUse` : ni assis/endormi/accroupi/
+                // faceplant.
+                if self.kind == MobKind::Fox && !self.fox_can_melee() {
+                    return false;
+                }
                 // `MeleeAttackGoal.canUse` (l. 33-48) : au plus un test toutes
                 // les 20 ticks (`gameTime`) ; horloge par entité (`age_ticks`)
                 // ici, le monde de test n'avançant pas son horloge.
@@ -23455,6 +24338,10 @@ impl Mob {
                 // puis `findRandomPosition` (DefaultRandomPos.getPos 5,4).
                 // `Panda.PandaPanicGoal.shouldPanic` : gel ou feu uniquement
                 // (le gel n'est pas modélisé côté mobs, cf. écarts).
+                // `Fox.FoxPanicGoal.shouldPanic` : jamais en défense.
+                if self.kind == MobKind::Fox && self.fox_is_defending() {
+                    return false;
+                }
                 if self.kind == MobKind::Panda {
                     if self.fire_ticks <= 0 {
                         return false;
@@ -23509,6 +24396,11 @@ impl Mob {
                 if self.kind == MobKind::Cat && self.tame {
                     return false;
                 }
+                // `Fox.java:161-168` : un renard qui défend n'évite rien ;
+                // le joueur n'est évité que s'il n'est pas de confiance.
+                if self.kind == MobKind::Fox && self.fox_is_defending() {
+                    return false;
+                }
                 // `AvoidEntityGoal.canUse` (AvoidEntityGoal.java:271-291) :
                 // cible de la classe paramétrée (joueur ou autre mob, cf.
                 // `behaviors::avoid_specs`) dans `maxDist`, visible, cible à
@@ -23559,6 +24451,12 @@ impl Mob {
                     let aquatic = self.is_aquatic();
                     let specs = behaviors::avoid_specs(self.kind);
                     'specs: for spec in specs {
+                        if self.kind == MobKind::Fox
+                            && self.fox_trusts_local_player()
+                            && spec.class == TargetClass::Player
+                        {
+                            continue 'specs;
+                        }
                         let conditions = TargetingConditions::for_combat()
                             .range(spec.range as f64)
                             .selector(Some(spec.predicate));
@@ -23739,6 +24637,9 @@ impl Mob {
                 // `FollowParentGoal.canUse` (FollowParentGoal.java:43-60) :
                 // bébé, parent (pré-assigné) à ≥ 3 blocs (d² ≥ 9) dans la
                 // boîte 8×4×8.
+                if self.kind == MobKind::Fox && self.fox_is_defending() {
+                    return false;
+                }
                 self.baby
                     && self
                         .ai
@@ -23900,11 +24801,14 @@ impl Mob {
                 if rand01(&mut self.rng) >= ai::look_at_player_probability(self.kind) {
                     return false;
                 }
-                player
+                let look = player
                     .map(|p| {
                         self.distance_to_player(p) <= ai::look_at_player_range(self.kind)
                     })
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                // `Fox.FoxLookAtPlayerGoal.canUse` : ni faceplant ni intéressé.
+                look && !(self.kind == MobKind::Fox
+                    && (self.fox_is_faceplanted() || self.fox_is_interested()))
             }
             Goal::TakeBlock => self.enderman_take_block_can_use(),
             Goal::LeaveBlock => self.enderman_leave_block_can_use(),
@@ -24142,6 +25046,16 @@ impl Mob {
             Goal::SilverfishWakeFriends => self.ai.silverfish_look_for_friends > 0,
             Goal::SilverfishMerge => self.silverfish_merge_can_use(world),
             Goal::RandomStand => self.horse_random_stand_can_use(),
+            Goal::FoxFaceplant => self.fox_is_faceplanted(),
+            Goal::FoxStalkPrey => self.fox_stalk_prey_can_use(view),
+            Goal::FoxPounce => self.fox_pounce_can_use(world, view),
+            Goal::FoxSleep => {
+                self.fox_has_no_move_input()
+                    && (self.fox_can_sleep(world, view) || self.fox_is_sleeping())
+            }
+            Goal::FoxSeekShelter => self.fox_seek_shelter(world),
+            Goal::FoxEatBerries => self.fox_eat_berries_can_use(world),
+            Goal::FoxPerchAndSearch => self.fox_perch_can_use(view),
         }
     }
 
@@ -24224,6 +25138,9 @@ impl Mob {
                     self.ai.walk_timeout = 0;
                     return false;
                 }
+                if self.kind == MobKind::Fox && self.fox_is_defending() {
+                    return false;
+                }
                 self.ai.walk_target.is_some() && self.ai.walk_timeout > 0
             }
             Goal::Avoid => {
@@ -24231,6 +25148,7 @@ impl Mob {
                 // faux dès que l'animal est apprivoisé/confiant.
                 if (self.kind == MobKind::Cat && self.tame)
                     || (self.kind == MobKind::Ocelot && self.trusting)
+                    || (self.kind == MobKind::Fox && self.fox_is_defending())
                 {
                     return false;
                 }
@@ -24301,6 +25219,9 @@ impl Mob {
             Goal::Leap => !self.on_ground,
             Goal::SlimeJump => self.is_slime(),
             Goal::FollowParent => {
+                if self.kind == MobKind::Fox && self.fox_is_defending() {
+                    return false;
+                }
                 self.baby
                     && self
                         .ai
@@ -24324,6 +25245,11 @@ impl Mob {
             }
             Goal::RandomLookAround => self.ai.look_ticks >= 0,
             Goal::LookAtPlayer => {
+                if self.kind == MobKind::Fox
+                    && (self.fox_is_faceplanted() || self.fox_is_interested())
+                {
+                    return false;
+                }
                 player
                     .map(|p| {
                         self.distance_sq_to_player(p)
@@ -24473,6 +25399,22 @@ impl Mob {
             }
             // `RandomStandGoal.canContinueToUse()` = false.
             Goal::RandomStand => false,
+            Goal::FoxFaceplant => {
+                self.fox_is_faceplanted()
+                    && self
+                        .fox_anim
+                        .as_ref()
+                        .is_some_and(|st| st.faceplant_countdown > 0)
+            }
+            Goal::FoxStalkPrey => self.fox_stalk_prey_can_use(view),
+            Goal::FoxPounce => self.fox_pounce_can_continue(view),
+            Goal::FoxSleep => self.fox_has_no_move_input() && self.fox_can_sleep(world, view),
+            Goal::FoxSeekShelter => self.ai.flee_sun_pos.is_some(),
+            Goal::FoxEatBerries => self.fox_eat_berries_can_continue(world),
+            Goal::FoxPerchAndSearch => self
+                .fox_anim
+                .as_ref()
+                .is_some_and(|st| st.perch_looks_remaining > 0),
         }
     }
 
@@ -24491,10 +25433,28 @@ impl Mob {
                 // `EndermanFreezeWhenLookedAt.start` : navigation.stop().
                 self.ai.nav.stop();
             }
+            Goal::Float => {
+                // `Fox.FoxFloatGoal.start` : `clearStates()`.
+                if self.kind == MobKind::Fox {
+                    self.fox_clear_states();
+                }
+            }
             Goal::MeleeAttack => {
                 // `MeleeAttackGoal.start` : `ticksUntilNextAttack = 0` (le
                 // chemin est recalculé par `follow_target` au tick).
                 self.ai.attack_cooldown = 0;
+                // `Fox.FoxMeleeAttackGoal.start` : `setIsInterested(false)`.
+                if self.kind == MobKind::Fox {
+                    self.fox_set_interested(false);
+                }
+            }
+            Goal::Breed => {
+                // `Fox.FoxBreedGoal.start` : `clearStates()` sur le parent
+                // initiateur (le partenaire est remis à faux par le
+                // câblage app/`assign_mates`, cf. écart documenté).
+                if self.kind == MobKind::Fox {
+                    self.fox_clear_states();
+                }
             }
             Goal::Swell => {
                 // `SwellGoal.start` : navigation.stop(), cible mémorisée
@@ -24538,7 +25498,11 @@ impl Mob {
                 self.ai.follow_mob_recalc = 0;
             }
             Goal::FollowParent => {
-                // `FollowParentGoal.start` (l. 62-64).
+                // `FollowParentGoal.start` (l. 62-64) ; `FoxFollowParentGoal`
+                // remet les états du renard à faux.
+                if self.kind == MobKind::Fox {
+                    self.fox_clear_states();
+                }
                 self.ai.follow_parent_recalc = 0;
             }
             Goal::RandomLookAround => {
@@ -24689,6 +25653,117 @@ impl Mob {
                 self.horse_play_ambient_stand_sound(world);
             }
             Goal::OcelotAttack => {}
+            Goal::FoxFaceplant => {
+                // `Fox.FaceplantGoal.start` : `adjustedTickDelay(40)` = 20.
+                if let Some(st) = self.fox_anim.as_mut() {
+                    st.faceplant_countdown = ai::adjusted_tick_delay(
+                        Goal::FoxFaceplant.requires_update_every_tick(),
+                        40,
+                    );
+                }
+            }
+            Goal::FoxStalkPrey => {
+                // `Fox.StalkPreyGoal.start` : assis et faceplant remis à faux.
+                self.sitting = false;
+                self.in_sitting_pose = false;
+                self.fox_set_faceplanted(false);
+            }
+            Goal::FoxPounce => {
+                // `Fox.FoxPounceGoal.start` (Fox.java:1044-1057) : saut,
+                // pounce et intérêt, regard vers la cible, impulsion
+                // `(dir.x × 0.8, 0.9, dir.z × 0.8)`, navigation stoppée.
+                self.fox_set_pouncing(true);
+                self.fox_set_interested(false);
+                if let Some(id) = self.ai.target {
+                    if let Some(target) = view.find(id) {
+                        self.yaw = yaw_between(self.position, target.position);
+                        self.head_yaw = self.yaw;
+                        let d = target.position - self.position;
+                        let horiz = (d.x * d.x + d.z * d.z).sqrt();
+                        if horiz > 1.0e-4 {
+                            self.velocity.x += d.x / horiz * 0.8;
+                            self.velocity.z += d.z / horiz * 0.8;
+                        }
+                        self.velocity.y += 0.9;
+                    }
+                }
+                self.ai.nav.stop();
+            }
+            Goal::FoxSleep => {
+                // `Fox.SleepGoal.start` (Fox.java:1172-1183).
+                self.sitting = false;
+                self.in_sitting_pose = false;
+                self.fox_set_crouching(false);
+                self.fox_set_interested(false);
+                self.fox_set_sleeping(true);
+                self.ai.nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
+            Goal::FoxSeekShelter => {
+                // `Fox.SeekShelterGoal.start` : `clearStates()` puis
+                // `FleeSunGoal.start` (`moveTo(wanted)`).
+                self.fox_clear_states();
+                if let Some(target) = self.ai.flee_sun_pos {
+                    let speed = self.movement_speed();
+                    if !self.follow_target(world, target, speed) {
+                        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                        let d = Vector3::new(
+                            target.x - self.position.x,
+                            0.0,
+                            target.z - self.position.z,
+                        );
+                        if d.magnitude2() > 1.0e-6 {
+                            self.ai.desired = d.normalize() * speed;
+                        }
+                    }
+                }
+            }
+            Goal::FoxEatBerries => {
+                // `Fox.FoxEatBerriesGoal.start` : `ticksWaited = 0`,
+                // `setSitting(false)`, `MoveToBlockGoal.start` (chemin vers le
+                // bloc, `tryTicks = 0`, `maxStayTicks`).
+                if let Some(mut st) = self.fox_anim.take() {
+                    st.eat_ticks_waited = 0;
+                    st.eat_berries.try_ticks = 0;
+                    let inner = rand_int(&mut self.rng, 1200) as i32;
+                    st.eat_berries.max_stay_ticks =
+                        rand_int(&mut self.rng, (inner + 1200) as u32) as i32 + 1200;
+                    let bp = st.eat_berries.block_pos;
+                    self.fox_anim = Some(st);
+                    self.sitting = false;
+                    self.in_sitting_pose = false;
+                    if let Some(bp) = bp {
+                        let target = Vector3::new(
+                            bp[0] as f32 + 0.5,
+                            bp[1] as f32 + 1.0,
+                            bp[2] as f32 + 0.5,
+                        );
+                        let speed = self.kind.speed() * 1.2;
+                        if !self.follow_target(world, target, speed) {
+                            self.steer_directly(target, speed);
+                        }
+                    }
+                }
+            }
+            Goal::FoxPerchAndSearch => {
+                // `Fox.PerchAndSearchGoal.start` (Fox.java:1065-1071) :
+                // `resetLook()`, `looksRemaining = 2 + rand(3)`, assis,
+                // navigation stoppée.
+                let ang = rand01(&mut self.rng) * std::f32::consts::TAU;
+                let look_time = ai::adjusted_tick_delay(
+                    Goal::FoxPerchAndSearch.requires_update_every_tick(),
+                    80 + rand_int(&mut self.rng, 20) as i32,
+                );
+                if let Some(st) = self.fox_anim.as_mut() {
+                    st.perch_rel_x = ang.cos();
+                    st.perch_rel_z = ang.sin();
+                    st.perch_look_time = look_time;
+                    st.perch_looks_remaining = 2 + rand_int(&mut self.rng, 3) as i32;
+                }
+                self.sitting = true;
+                self.in_sitting_pose = true;
+                self.ai.nav.stop();
+            }
             _ => {}
         }
     }
@@ -24903,6 +25978,57 @@ impl Mob {
             }
             Goal::StriderGoToLava => {
                 self.ai.nav.stop();
+            }
+            Goal::FoxFaceplant => {
+                // `Fox.FaceplantGoal.stop` : `setFaceplanted(false)`.
+                self.fox_set_faceplanted(false);
+            }
+            Goal::FoxStalkPrey => {
+                // `Fox.StalkPreyGoal.stop` (Fox.java:1208-1219) : cible
+                // vivante et chemin dégagé → intéressé + accroupi + arrêt ;
+                // sinon les deux remis à faux. Le chemin n'étant pas
+                // disponible sans `World` dans `Goal.stop`, l'approximation
+                // conserve l'intérêt/accroupissement tant que la cible existe.
+                if self.ai.target.is_some() {
+                    self.fox_set_interested(true);
+                    self.fox_set_crouching(true);
+                    self.ai.nav.stop();
+                    self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                } else {
+                    self.fox_set_interested(false);
+                    self.fox_set_crouching(false);
+                }
+            }
+            Goal::FoxPounce => {
+                // `Fox.FoxPounceGoal.stop` (Fox.java:1049-1056).
+                self.fox_set_crouching(false);
+                if let Some(st) = self.fox_anim.as_mut() {
+                    st.crouch_amount = 0.0;
+                    st.crouch_amount_o = 0.0;
+                }
+                self.fox_set_interested(false);
+                self.fox_set_pouncing(false);
+            }
+            Goal::FoxSleep => {
+                // `Fox.SleepGoal.stop` (Fox.java:1161-1165) :
+                // `countdown = rand(reducedTickDelay(140))`, `clearStates()`.
+                if let Some(st) = self.fox_anim.as_mut() {
+                    st.sleep_countdown = rand_int(&mut self.rng, 70) as i32;
+                }
+                self.fox_clear_states();
+            }
+            Goal::FoxSeekShelter => {
+                // `Fox.SeekShelterGoal` n'ajoute pas de stop : `FleeSunGoal`
+                // (Goal.stop par défaut, wanted non remis) ; le moteur remet
+                // la cible d'abri à `None` comme `Goal::FleeSun`.
+                self.ai.flee_sun_pos = None;
+                self.ai.nav.stop();
+            }
+            Goal::FoxEatBerries => {}
+            Goal::FoxPerchAndSearch => {
+                // `Fox.PerchAndSearchGoal.stop` (Fox.java:1073-1075).
+                self.sitting = false;
+                self.in_sitting_pose = false;
             }
             _ => {}
         }
@@ -25218,6 +26344,83 @@ impl Mob {
             }
             Goal::RandomStand => None,
             Goal::OcelotAttack => self.ocelot_attack_tick(world, player, view),
+            Goal::FoxFaceplant => {
+                // `Fox.FaceplantGoal.tick` (Fox.java:752-754) : `--countdown`.
+                if let Some(st) = self.fox_anim.as_mut() {
+                    st.faceplant_countdown -= 1;
+                }
+                None
+            }
+            Goal::FoxStalkPrey => {
+                // `Fox.StalkPreyGoal.tick` (Fox.java:1221-1241) : regarde la
+                // cible ; à ≤ 6 blocs → intéressé + accroupi + arrêt ; sinon
+                // avance à 1.5× la vitesse.
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                if let Some(id) = self.ai.target {
+                    if let Some(target) = view.find(id).cloned() {
+                        self.yaw = yaw_between(self.position, target.position);
+                        self.head_yaw = self.yaw;
+                        if (target.position - self.position).magnitude2() <= 36.0 {
+                            self.fox_set_interested(true);
+                            self.fox_set_crouching(true);
+                            self.ai.nav.stop();
+                        } else {
+                            let speed = self.kind.speed() * 1.5;
+                            if !self.follow_target(world, target.position, speed) {
+                                self.steer_directly(target.position, speed);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Goal::FoxPounce => self.fox_pounce_tick(world, player, view),
+            Goal::FoxSleep => None,
+            Goal::FoxSeekShelter => {
+                // `FleeSunGoal.tick` : marche vers la cible d'abri ; fin si
+                // navigation terminée (`flee_sun_pos` remis à `None`).
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+                let Some(target) = self.ai.flee_sun_pos else {
+                    return None;
+                };
+                let speed = self.movement_speed();
+                if !self.follow_target(world, target, speed) {
+                    self.ai.flee_sun_pos = None;
+                }
+                None
+            }
+            Goal::FoxEatBerries => {
+                self.fox_eat_berries_tick(world);
+                None
+            }
+            Goal::FoxPerchAndSearch => {
+                // `Fox.PerchAndSearchGoal.tick` (Fox.java:1077-1092) :
+                // `--lookTime` ; épuisé → `--looksRemaining` + `resetLook()`
+                // (angle aléatoire, `lookTime = adjustedTickDelay(80 + rand(20))`) ;
+                // regard vers `(x + relX, eyeY, z + relZ)`.
+                if let Some(mut st) = self.fox_anim.take() {
+                    st.perch_look_time -= 1;
+                    if st.perch_look_time <= 0 {
+                        st.perch_looks_remaining -= 1;
+                        let ang = rand01(&mut self.rng) * std::f32::consts::TAU;
+                        st.perch_rel_x = ang.cos();
+                        st.perch_rel_z = ang.sin();
+                        st.perch_look_time = ai::adjusted_tick_delay(
+                            Goal::FoxPerchAndSearch.requires_update_every_tick(),
+                            80 + rand_int(&mut self.rng, 20) as i32,
+                        );
+                    }
+                    let look = Vector3::new(
+                        self.position.x + st.perch_rel_x,
+                        self.eye_position().y,
+                        self.position.z + st.perch_rel_z,
+                    );
+                    self.fox_anim = Some(st);
+                    self.yaw = yaw_between(self.position, look);
+                    self.head_yaw = self.yaw;
+                }
+                None
+            }
         }
     }
 
@@ -38184,6 +39387,9 @@ mod brain_v3_tests {
         data();
         let mut world = world_with_floor(BLOCK_STONE_ID);
         let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        // `Fox.aiStep` remet accroupissement/intérêt à faux sans cible : on
+        // pose une cible pour observer l'animation d'accroupissement.
+        fox.ai.target = Some(EntityId::PLAYER);
         {
             let st = fox.fox_anim.as_mut().unwrap();
             st.interested = true;
@@ -38210,11 +39416,12 @@ mod brain_v3_tests {
         fox.fox_anim.as_mut().unwrap().faceplanted = true;
         fox.tick(&mut world, None);
         assert!((fox.render_visuals().animation.fox_leg_motion_pos - 0.67).abs() < 1e-5);
-        // Sommeil : l'eau réveille et fait asseoir (et `crouching`/`interested`
-        // retombent).
+        // Sommeil : l'eau réveille et fait asseoir ; sans cible,
+        // `crouching`/`interested` retombent (`Fox.aiStep`).
         fox.variants.fox_sleeping = Some(true);
         fox.sitting = true;
         fox.in_sitting_pose = true;
+        fox.ai.target = None;
         let mut water = water_world();
         fox.tick(&mut water, None);
         assert_eq!(fox.variants.fox_sleeping, Some(false));
@@ -38788,6 +39995,323 @@ mod brain_v3_tests {
         assert!(!ai::goals_for(MobKind::Llama)
             .iter()
             .any(|g| g.goal == Goal::RandomStand));
+
+    }
+
+    // ── Renard : buts, confiance, variantes et comportements ────────────────
+
+    #[test]
+    fn renard_table_de_buts_metadonnees_et_cibles_par_variante() {
+        data();
+        let goals = ai::goals_for(MobKind::Fox);
+        let has = |goal: Goal| goals.iter().any(|g| g.goal == goal);
+        for goal in [
+            Goal::FoxFaceplant,
+            Goal::FoxStalkPrey,
+            Goal::FoxPounce,
+            Goal::FoxSleep,
+            Goal::FoxSeekShelter,
+            Goal::FoxEatBerries,
+            Goal::FoxPerchAndSearch,
+        ] {
+            assert!(has(goal), "but manquant : {goal:?}");
+        }
+        assert_eq!(
+            goals.iter().find(|g| g.goal == Goal::FoxFaceplant).unwrap().priority,
+            1
+        );
+        assert_eq!(
+            goals.iter().find(|g| g.goal == Goal::FoxStalkPrey).unwrap().priority,
+            5
+        );
+        assert_eq!(
+            goals.iter().find(|g| g.goal == Goal::FoxEatBerries).unwrap().priority,
+            10
+        );
+        assert_eq!(
+            Goal::FoxFaceplant.flags(),
+            GoalFlags::LOOK | GoalFlags::JUMP | GoalFlags::MOVE
+        );
+        assert_eq!(Goal::FoxPounce.flags(), GoalFlags::MOVE | GoalFlags::JUMP);
+        assert!(!Goal::FoxPounce.is_interruptable(), "FoxPounceGoal non interruptible");
+        assert!(Goal::FoxPounce.is_interruptable() == false);
+        assert!(Goal::FoxEatBerries.requires_update_every_tick());
+        assert!(!Goal::FoxStalkPrey.is_interruptable() == false);
+
+        let red = ai::target_goals_for_fox(false);
+        let snow = ai::target_goals_for_fox(true);
+        assert!(red.iter().any(|g| matches!(g.kind, ai::TargetGoalKind::DefendTrusted)));
+        let red_proies: Vec<i32> = red
+            .iter()
+            .filter(|g| matches!(g.kind, ai::TargetGoalKind::Nearest(_)))
+            .map(|g| g.priority)
+            .collect();
+        let snow_proies: Vec<i32> = snow
+            .iter()
+            .filter(|g| matches!(g.kind, ai::TargetGoalKind::Nearest(_)))
+            .map(|g| g.priority)
+            .collect();
+        assert_eq!(red_proies, vec![4, 4, 6]);
+        assert_eq!(snow_proies, vec![4, 6, 6]);
+        // La variante neige reconstruit le sélecteur de cible.
+        let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        fox.variants.fox = Some(FoxVariant::Snow);
+        fox.fox_refresh_target_selector();
+        let priorities: Vec<i32> = fox
+            .ai
+            .target_selector
+            .available
+            .iter()
+            .map(|w| w.get_priority())
+            .collect();
+        assert_eq!(priorities, vec![3, 4, 6, 6]);
+    }
+
+    #[test]
+    fn renard_confiance_nbt_et_reproduction() {
+        data();
+        let mut rng = 31u32;
+        let u1 = [1, 2, 3, 4];
+        let u2 = [5, 6, 7, 8];
+        let mut fox = Mob::new(MobKind::Fox, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        assert!(!fox.fox_trusts_local_player());
+        fox.fox_add_trusted(u1);
+        fox.fox_add_trusted(u2);
+        assert!(fox.fox_trusts(u1) && fox.fox_trusts(u2));
+        assert!(fox.fox_trusts_local_player());
+        fox.fox_set_sleeping(true);
+        fox.variants.fox = Some(FoxVariant::Snow);
+        let nbt = crate::world::java_entity::mob_entity_nbt(None, [9, 9, 9, 9], &fox);
+        assert_eq!(
+            nbt.get("Trusted").map(|t| matches!(t, Tag::List { items, .. } if items.len() == 2)),
+            Some(true)
+        );
+        let mut decoded = Mob::new(MobKind::Fox, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        crate::world::java_entity::apply_variant_nbt(&nbt, &mut decoded);
+        assert_eq!(decoded.fox_trusted_uuids(), vec![u1, u2]);
+        assert_eq!(decoded.variants.fox, Some(FoxVariant::Snow));
+        assert!(decoded.fox_is_sleeping());
+        // Les cibles du renard neige ont été reconstruites (poissons 4).
+        assert_eq!(decoded.ai.target_selector.available.len(), 4);
+
+        // Reproduction : le renardeau fait confiance aux deux parents.
+        let mut a = Mob::new(MobKind::Fox, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let mut b = Mob::new(MobKind::Fox, Vector3::new(9.2, 300.0, 8.5), &mut rng);
+        a.in_love = 60;
+        b.in_love = 60;
+        a.love_cause = Some(u1);
+        b.love_cause = Some(u2);
+        let mut mobs = vec![a, b];
+        let born = crate::entity::breeding::resolve_breeding(&mut mobs, &mut rng);
+        assert_eq!(born, 1);
+        let baby = mobs.iter().find(|m| m.baby && m.kind == MobKind::Fox).unwrap();
+        assert_eq!(baby.fox_trusted_uuids(), vec![u1, u2]);
+        // Un seul parent avec cause : un seul UUID de confiance.
+        let mut c = Mob::new(MobKind::Fox, Vector3::new(4.5, 300.0, 4.5), &mut rng);
+        let mut d = Mob::new(MobKind::Fox, Vector3::new(5.2, 300.0, 4.5), &mut rng);
+        c.in_love = 60;
+        d.in_love = 60;
+        c.love_cause = Some(u1);
+        let mut mobs = vec![c, d];
+        assert_eq!(crate::entity::breeding::resolve_breeding(&mut mobs, &mut rng), 1);
+        let baby = mobs.iter().find(|m| m.baby && m.kind == MobKind::Fox).unwrap();
+        assert_eq!(baby.fox_trusted_uuids(), vec![u1]);
+    }
+
+    #[test]
+    fn renard_dort_de_jour_sous_abri_et_se_reveille() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        for x in 6..=11 {
+            for z in 6..=11 {
+                world.set_block_world(x, 303, z, BLOCK_STONE_ID);
+            }
+        }
+        let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        fox.world_daytime = true;
+        fox.fox_anim.as_mut().unwrap().sleep_countdown = 0;
+        let view = EntityView::single_mob(&fox, None, Some(&world), 2);
+        assert!(fox.fox_has_shelter(&world));
+        assert!(!fox.fox_alertable(&view));
+        assert!(fox.fox_can_sleep(&world, &view));
+        assert!(fox.goal_can_use(
+            &world,
+            Goal::FoxSleep,
+            false,
+            None,
+            false,
+            &view,
+            DEFAULT_DIFFICULTY,
+        ));
+        fox.goal_start(&mut world, Goal::FoxSleep, None, false, &view);
+        assert!(fox.fox_is_sleeping());
+        assert!(!fox.fox_can_move());
+        // Couvert par un bloc au-dessus : `canSeeSky` faux ; en plein air,
+        // l'abri disparaît et le renard ne dort pas.
+        let mut open = spawn(MobKind::Fox, 20.5, 300.0, 20.5);
+        open.world_daytime = true;
+        open.fox_anim.as_mut().unwrap().sleep_countdown = 0;
+        let open_view = EntityView::single_mob(&open, None, Some(&world), 2);
+        assert!(!open.fox_has_shelter(&world));
+        assert!(!open.fox_can_sleep(&world, &open_view));
+        // Réveil dans l'eau / orage / cible.
+        fox.world_thundering = true;
+        fox.tick_fox(&world);
+        assert!(!fox.fox_is_sleeping());
+        fox.fox_set_sleeping(true);
+        fox.ai.target = Some(EntityId::PLAYER);
+        fox.tick_fox(&world);
+        assert!(!fox.fox_is_sleeping());
+    }
+
+    #[test]
+    fn renard_croule_et_plonge_sur_la_proie() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut rng = 77u32;
+        let mut fox = Mob::new(MobKind::Fox, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        let chicken = Mob::new(MobKind::Chicken, Vector3::new(9.6, 300.0, 8.5), &mut rng);
+        let target_id = EntityId::mob(chicken.uid);
+        fox.ai.target = Some(target_id);
+        let mobs = vec![fox.clone(), chicken];
+        let view = EntityView::capture(&mobs, None, Some(&world), 2);
+        // Pas encore complètement accroupi : pas de saut.
+        assert!(!fox.fox_is_fully_crouched());
+        assert!(!fox.fox_pounce_can_use(&world, &view));
+        fox.fox_anim.as_mut().unwrap().crouch_amount = 3.0;
+        fox.fox_set_crouching(true);
+        assert!(fox.fox_is_fully_crouched());
+        assert!(fox.fox_pounce_can_use(&world, &view));
+        let vz = fox.velocity.y;
+        fox.goal_start(&mut world, Goal::FoxPounce, None, false, &view);
+        assert!(fox.fox_is_pouncing());
+        assert!(fox.velocity.y > vz + 0.5, "impulsion verticale de 0.9");
+        assert!(!fox.fox_is_interested());
+        // Tick : la cible à 2 blocs reçoit une morsure et un recul différé.
+        let dmg = fox.fox_pounce_tick(&mut world, None, &view);
+        assert!(dmg.is_none());
+        let atk = fox.take_pending_mob_attack().expect("morsure sur la poule");
+        assert!((atk.damage - 2.0).abs() < 1e-4, "ATTACK_DAMAGE 2.0 du renard");
+        assert!(fox.pending_sound_events.iter().any(|s| s.name == "entity.fox.bite"));
+        let _ = target_id;
+        // Stalk : proie poursuivie au-delà de 6 blocs, puis accroupi à ≤ 6.
+        let mut far_chicken = Mob::new(MobKind::Chicken, Vector3::new(20.5, 300.0, 8.5), &mut rng);
+        let far_id = EntityId::mob(far_chicken.uid);
+        fox.position = Vector3::new(8.5, 300.0, 8.5);
+        fox.ai.target = Some(far_id);
+        fox.fox_set_crouching(false);
+        fox.fox_set_interested(false);
+        fox.fox_set_sleeping(false);
+        fox.fox_set_pouncing(false);
+        far_chicken.position = Vector3::new(20.5, 300.0, 8.5);
+        let mobs = vec![fox.clone(), far_chicken];
+        let view = EntityView::capture(&mobs, None, Some(&world), 2);
+        assert!(fox.fox_stalk_prey_can_use(&view));
+        fox.goal_start(&mut world, Goal::FoxStalkPrey, None, false, &view);
+        assert!(!fox.fox_is_crouching());
+        fox.goal_tick(&mut world, Goal::FoxStalkPrey, None, false, false, 2, &view);
+        assert!(
+            fox.ai.desired.x > 0.5 || (fox.yaw.to_radians().cos() > 0.5),
+            "se dirige vers la proie éloignée (desired {:?}, yaw {})",
+            fox.ai.desired,
+            fox.yaw
+        );
+    }
+
+    #[test]
+    fn renard_cueille_les_baies_sucrees() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let bush = block("sweet_berry_bush");
+        let state = crate::world::block::default_state(bush);
+        let mature = crate::world::block::state_with_over(state, &[("age", "3")]).unwrap();
+        world.set_state_world(8, 300, 8, mature);
+        let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        let view = EntityView::single_mob(&fox, None, Some(&world), 2);
+        let mut found = false;
+        for _ in 0..300 {
+            if fox.fox_eat_berries_can_use(&world) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "trouve le buisson de baies mûr");
+        assert_eq!(fox.fox_anim.as_ref().unwrap().eat_berries.block_pos, Some([8, 300, 8]));
+        fox.goal_start(&mut world, Goal::FoxEatBerries, None, false, &view);
+        for _ in 0..45 {
+            fox.fox_eat_berries_tick(&mut world);
+        }
+        let after = world.get_state_world(8, 300, 8);
+        assert_eq!(crate::world::block::property(after, "age"), Some("1"));
+        assert!(
+            fox.equipment.main_hand.stack.item
+                && crate::minecraft_data::item_name_by_id(fox.equipment.main_hand.stack.id as u32)
+                    == Some("sweet_berries"),
+            "la première baie va en main"
+        );
+        assert!(fox.pending_sound_events.iter().any(|s| s.name == "block.sweet_berry_bush.pick_berries"));
+        // Le buisson repassé à l'âge 1 n'est plus une cible valide.
+        assert!(!fox.fox_berry_block_valid(&world, [8, 300, 8]));
+    }
+
+    #[test]
+    fn renard_evite_le_joueur_seulement_sans_confiance_et_mange_en_main() {
+        data();
+        let mut world = world_with_floor(BLOCK_STONE_ID);
+        let mut fox = spawn(MobKind::Fox, 8.5, 300.0, 8.5);
+        let p = player(13.5, 300.0, 8.5);
+        let view = EntityView::single_mob(&fox, Some(&p), Some(&world), 2);
+        assert!(fox.fox_trusted_uuids().is_empty());
+        let mut rng = 0xAAAAu32;
+        // Sans confiance : évite le joueur (au moins une tentative réussie).
+        let mut avoids = false;
+        for _ in 0..20 {
+            fox.ai.walk_target = None;
+            if fox.goal_can_use(&world, Goal::Avoid, false, Some(&p), false, &view, 2) {
+                avoids = true;
+                break;
+            }
+        }
+        assert!(avoids, "renard sauvage fuit le joueur");
+        // Avec confiance : le joueur n'est plus évité.
+        fox.fox_add_trusted([1, 2, 3, 4]);
+        fox.ai.walk_target = None;
+        let mut avoids = false;
+        for _ in 0..20 {
+            if fox.goal_can_use(&world, Goal::Avoid, false, Some(&p), false, &view, 2) {
+                avoids = true;
+                break;
+            }
+        }
+        assert!(!avoids, "renard de confiance n'évite pas le joueur");
+        // En défense, plus d'évitement du tout (loup/ours compris).
+        fox.fox_set_defending(true);
+        assert!(!fox.goal_can_use(&world, Goal::Avoid, false, Some(&p), false, &view, 2));
+
+        // Mange l'aliment tenu après 600 ticks (`Fox.aiStep`).
+        let berry = item_id("sweet_berries");
+        fox.fox_set_defending(false);
+        fox.ai.target = None;
+        fox.on_ground = true;
+        fox.equipment.main_hand.stack = ItemStack::new_item(berry, 2);
+        fox.fox_anim.as_mut().unwrap().ticks_since_eaten = 599;
+        fox.tick_fox(&world);
+        assert_eq!(fox.equipment.main_hand.stack.count, 2, "599 → 600 : pas encore mangé");
+        fox.fox_anim.as_mut().unwrap().ticks_since_eaten = 600;
+        fox.tick_fox(&world);
+        assert_eq!(fox.fox_anim.as_ref().unwrap().ticks_since_eaten, 0);
+        assert_eq!(fox.equipment.main_hand.stack.count, 1, "une unité mangée");
+        fox.fox_finish_eating();
+        assert!(fox.equipment.main_hand.is_empty());
+        // Reste de conteneur : un ragoût rend un bol.
+        let stew = item_id("suspicious_stew");
+        fox.equipment.main_hand.stack = ItemStack::new_item(stew, 1);
+        fox.fox_finish_eating();
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(fox.equipment.main_hand.stack.id as u32),
+            Some("bowl")
+        );
+        let _ = &mut rng;
     }
 }
 

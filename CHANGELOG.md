@@ -1,5 +1,62 @@
 ## [Unreleased]
 
+### Entités : renard complet — buts (`Fox.java`), confiance, variante biome et ramassage
+- **Buts** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) : port des
+  classes internes de `Fox.java` (1.20.1) dans le sélecteur moteur —
+  `FoxFaceplant` 1 (20 ticks, LOOK|JUMP|MOVE), `FoxStalkPrey` 5 (approche
+  discrète > 6 blocs puis accroupi/intéressé, MOVE|LOOK), `FoxPounce` 6
+  (`JumpGoal` MOVE|JUMP, non interruptible : impulsion `(dir × 0,8, 0,9)`,
+  morsure à 2 blocs, faceplant dans la neige, `Fox.isPathClear` 6×3 blocs),
+  `FoxSleep` 7 (de jour, abri `hasShelter`, aucun menaçant, compte à rebours
+  `reducedTickDelay(140)`), `FoxSeekShelter` 6 (orage ou soleil hors village,
+  intervalle `reducedTickDelay(100)`, `getHidePos`), `FoxEatBerries` 10
+  (`MoveToBlockGoal` 1,2 / portée 12 / verticale 1 / distance acceptée 2 /
+  `tryTicks % 100`, attente 40 ticks : `sweet_berry_bush` âge ≥ 2 → âge 1 avec
+  butin `1 + rand(2) + (âge == 3)`, `CaveVines` baies lumineuses) et
+  `FoxPerchAndSearch` 13 (assis, 2..=4 regards `80 + rand(20)`).
+- **Comportements existants ajustés** : `FoxFloatGoal.start`/`FoxBreedGoal`
+  remettent les états à faux, `FoxPanicGoal`/`FoxMeleeAttackGoal`/
+  `FoxLookAtPlayerGoal`/`FoxFollowParentGoal`/`FoxAvoidEntityGoal` respectent
+  défense, confiance, sommeil/accroupissement/faceplant ; `Fox.aiStep` corrige
+  la remise à zéro (sans cible, pas quand une cible existe), le réveil
+  (eau/cible/orage), les particules `levelEvent(2001)` de faceplant et le son
+  `entity.fox.aggro` 5 % en défense ; `ticksSinceEaten` et `finishUsingItem`
+  (aliments 600 ticks, reste `bowl`/`glass_bottle`).
+- **Confiance et variantes** : `Fox.Trusted` (deux UUID, NBT Java `Trusted`
+  IntArray lu/écrit, `fox_trusted` local persisté), ajout des UUID des parents
+  reproducteurs au renardeau (`FoxBreedGoal.breed`), tirage `Fox.Type.byBiome`
+  au spawn naturel (`spawns_snow_foxes` : 10 biomes neige → `snow`), table de
+  ciblage par variante (`DefendTrustedTargetGoal` 3 via `owner_last_hurt_by`
+  miroité par l'app, poules/lapins 4 ou 6, tortueau `BABY_ON_LAND`, poissons
+  d'école 6 ou 4 selon rouge/neige) et reconstruction du `targetSelector`
+  après import/naissance.
+- **App** (`app/mobs.rs`) : `fox_pickup_items` (`Fox.pickUpItem`/`canHoldItem`/
+  `spitOutItem` : main vide ou aliment après `ticksSinceEaten > 0`, surplus
+  relâché, ancien objet recraché `entity.fox.spit` avec délai 40, main
+  garantie au drop) ; sons d'ambiance `entity.fox.sleep`/`fox.screech`
+  (volume 2,0, 1/10 la nuit sans joueur à ≤ 16 blocs)/`fox.ambient`.
+- **Écarts documentés** : `ClimbOnTopOfPowderSnowGoal`,
+  `FoxStrollThroughVillageGoal` et `FoxSearchForItemsGoal` (recherche d'items
+  au sol gérée côté app sans but dédié) non portés ; `FoxPounceGoal.tick` ne
+  maintient pas `xRot` séparé du lacet ; `FoxBehaviorGoal.alertable` approxime
+  les entités via `EntityView` et la confiance ne modélise que le joueur local
+  (UUID distants conservés en NBT) ; `isVillage` de `SeekShelterGoal` approxime
+  par les POI de village à ±31 blocs ; `Fox.Breed` ne remet les états du
+  partenaire à faux que via `assign_mates` ; particules d'item `handleEntityEvent(45)`
+  non émises.
+- **Tests** : 6 tests `entity::mob` (`renard_table_de_buts_metadonnees_et_cibles_par_variante`,
+  `renard_confiance_nbt_et_reproduction`,
+  `renard_dort_de_jour_sous_abri_et_se_reveille`,
+  `renard_croule_et_plonge_sur_la_proie`,
+  `renard_cueille_les_baies_sucrees`,
+  `renard_evite_le_joueur_seulement_sans_confiance_et_mange_en_main`),
+  `entity::spawn::tests::variante_renard_par_biome` et
+  `app::mobs::tests::renard_ramasse_item_surplus_et_recrache_l_ancien` ;
+  suites `entity::mob::tests` (234), `entity::spawn`, `entity::ai`,
+  `entity::breeding`, `world::java_entity`, `app::mobs` vertes (1 échec
+  transitoire connu `villageois_ramassage_et_trade_with_villager_dans_update_mobs`,
+  vert en repasse isolée).
+
 ### Gameplay et moteur : apparition naturelle éclairée par la lumière réelle du monde
 - **Lumière de spawn réelle** (`entity/spawn.rs`, `app/mobs.rs`) : port de
   `Monster.isDarkEnoughToSpawn` (`sky > nextInt(32)`, limite de blocklight par

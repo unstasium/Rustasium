@@ -23,11 +23,11 @@
 //     (`swing()` + `update_swing_time`), mais les attaques scriptées qui ne
 //     passent pas par ce point (tir, souffle, tongue de grenouille) ne
 //     déclenchent pas de swing, comme Vanilla ;
-//   - `fox_*` : compteurs/interpolation portés (`FoxAnimState`), mais les buts
-//     `FaceplantGoal`/`StalkPreyGoal`/`SleepGoal` ne sont pas câblés au
-//     sélecteur moteur → `faceplanted`/`interested`/`crouching` viennent de
-//     l'API/NBT ; `fox_leg_motion_pos` avance par tick (0.67) au lieu de
-//     chaque frame cliente ;
+//   - `fox_*` : compteurs/interpolation et buts portés (`FaceplantGoal`,
+//     `StalkPreyGoal`, `FoxPounceGoal`, `SleepGoal`, `SeekShelterGoal`,
+//     `FoxEatBerriesGoal`, `PerchAndSearchGoal`) ; `fox_leg_motion_pos`
+//     avance par tick (0.67) au lieu de chaque frame cliente ; le saut
+//     (`xRot` de `FoxPounceGoal.tick`) n'est pas interpolé séparément ;
 //   - `turtle_laying_egg` est alimenté par `TurtleLayEggGoal` porté
 //     (`TurtleState`, buts `TurtleLayEgg/GoToWater/GoHome/Travel`) ; les
 //     particules `levelEvent(2001)` de `Turtle.aiStep` sont émises via

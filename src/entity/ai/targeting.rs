@@ -74,9 +74,11 @@
 //   - `VindicatorJohnnyAttackGoal` est porté par `NearestSpec::johnny_only`
 //     (nom « Johnny », NBT `Johnny`) ; `LivingEntity::attackable` est vrai
 //     pour tous les mobs du moteur (l'ArmorStand n'est pas un `EntitySnapshot`)
-//     ; les cibles Fox (`DefendTrustedTargetGoal`, lapins/poissons) dépendent
-//     de la confiance non modélisée ; `ShulkerDefenseAttackGoal` exige une
-//     équipe (jamais ciblé ici) ;
+//     ; les cibles Fox (`DefendTrustedTargetGoal`, lapins/tortues/poissons
+//     selon la variante) sont portées : la confiance ne modélise que le
+//     joueur local (`fox_trusted`, `owner_last_hurt_by`), les UUID distants
+//     restent en NBT ; `ShulkerDefenseAttackGoal` exige une équipe (jamais
+//     ciblé ici) ;
 //   - `OwnerHurtTargetGoal` lit `AiState::owner_last_hurt_mob` (mémoire du
 //     propriétaire miroitée sur chaque animal apprivoisé par
 //     `app/gameplay.rs` au coup de mêlée, faute d'identité du joueur dans
@@ -905,6 +907,11 @@ pub enum TargetGoalKind {
     OwnerHurtBy,
     OwnerHurtTarget,
     DefendVillage,
+    /// `Fox.DefendTrustedTargetGoal` (Fox.java:685-732) : le renard défend un
+    /// joueur de confiance (`Trusted` NBT) qui vient d'être blessé. Le moteur
+    /// ne porte que le joueur local comme entité de confiance (`owner_last_hurt_by`
+    /// miroir de `LivingEntity.lastHurtByMob` du joueur, alimenté par l'app).
+    DefendTrusted,
 }
 
 /// État mutable d'un but de ciblage (champs Vanilla du but : `target`,

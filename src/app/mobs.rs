@@ -1086,6 +1086,27 @@ impl App {
                                 Some(mob.panda_ambient_sound())
                             } else if mob.kind == MobKind::Cat {
                                 Some(mob.cat_ambient_sound())
+                            } else if mob.kind == MobKind::Fox {
+                                // `Fox.getAmbientSound` (Fox.java:625-640) :
+                                // endormi → `fox.sleep` ; nuit, 1/10 et aucun
+                                // joueur à ≤ 16 blocs → `fox.screech` (volume
+                                // 2,0 par `playAmbientSound`) ; sinon
+                                // `fox.ambient`.
+                                Some(if mob.fox_is_sleeping() {
+                                    "entity.fox.sleep"
+                                } else if !mob.world_daytime
+                                    && crate::entity::rand01(&mut seed) < 0.1
+                                    && self.player.map_or(true, |p| {
+                                        let dx = p.position.x - mob.position.x;
+                                        let dy = p.position.y - mob.position.y;
+                                        let dz = p.position.z - mob.position.z;
+                                        dx * dx + dy * dy + dz * dz > 256.0
+                                    })
+                                {
+                                    "entity.fox.screech"
+                                } else {
+                                    "entity.fox.ambient"
+                                })
                             } else if mob.kind == MobKind::Parrot {
                                 // `Parrot.getAmbientSound` : 1/1000 hors
                                 // Peaceful d'imiter un mob, sinon ambiance.
@@ -1097,10 +1118,17 @@ impl App {
                                 mob.piglin_activity_sound()
                             };
                             if let Some(name) = special {
+                                // `Fox.playAmbientSound` : volume 2,0 pour
+                                // `entity.fox.screech`.
+                                let volume = if name == "entity.fox.screech" {
+                                    2.0
+                                } else {
+                                    1.0
+                                };
                                 mob_sounds.push((
                                     name,
                                     Vector3::new(pos[0], pos[1], pos[2]),
-                                    1.0,
+                                    volume,
                                     1.0,
                                 ));
                             } else if let Some(a) = &mut self.audio {
@@ -1179,7 +1207,9 @@ impl App {
             if let Some(uid) = player_hurt_by_uid {
                 let id = crate::entity::ai::EntityId::mob(uid);
                 for m in mobs.iter_mut() {
-                    if m.tame {
+                    if m.tame
+                        || (m.kind == MobKind::Fox && m.fox_trusts_local_player())
+                    {
                         m.ai.owner_last_hurt_by = Some((id, world_tick));
                     }
                 }
@@ -1394,6 +1424,7 @@ impl App {
         self.piglin_pickup_items();
         self.allay_pickup_items();
         self.panda_pickup_items();
+        self.fox_pickup_items();
         // Coups de mêlée inter-mobs (golem, chasse au hoglin du piglin,
         // Zoglin/Hoglin/PiglinBrute) : dégâts, recul et **attaquant** sont
         // posés par le tick, puis appliqués ici (le mob ne peut pas emprunter
@@ -3733,6 +3764,145 @@ impl App {
         }
         items.retain(|item| item.count > 0);
         self.items = items;
+    }
+
+    /// `Fox.pickUpItem` / `Fox.canHoldItem` / `Fox.spitOutItem` (Fox.java:
+    /// 452-516) : main vide, ou nourriture après `ticksSinceEaten > 0` quand la
+    /// main ne porte pas déjà un aliment. La pile entière est prise en main
+    /// (une unité), le surplus relâché au sol (`dropItemStack`), l'ancien
+    /// objet recraché (`entity.fox.spit`, délai de ramassage 40) ; la main
+    /// est garantie au drop (`setGuaranteedDrop`).
+    fn fox_pickup_items(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let mut items = std::mem::take(&mut self.items);
+        let mut new_drops: Vec<(u16, u16, u32, Vector3<f32>, Option<crate::minecraft_data::ItemMeta>, i32)> =
+            Vec::new();
+        for mob in self.mobs.iter_mut() {
+            if mob.kind != MobKind::Fox || mob.is_dead() {
+                continue;
+            }
+            let aabb = mob.aabb();
+            for item in items.iter_mut() {
+                if item.count == 0 || item.pickup_delay > 0 {
+                    continue;
+                }
+                let ia = item.aabb();
+                // `Mob.aiStep` : `getBoundingBox().inflate(1.0, 0.0, 1.0)`.
+                if ia.min.x > aabb.max.x + 1.0
+                    || ia.max.x < aabb.min.x - 1.0
+                    || ia.min.z > aabb.max.z + 1.0
+                    || ia.max.z < aabb.min.z - 1.0
+                    || ia.min.y > aabb.max.y
+                    || ia.max.y < aabb.min.y
+                {
+                    continue;
+                }
+                let stack =
+                    crate::inventory::pickup_stack(item.item_id, item.block_id, item.count);
+                if stack.is_empty() {
+                    continue;
+                }
+                let held = mob.equipment.main_hand.stack;
+                let held_edible =
+                    crate::entity::hunger::food_properties_for_stack(&held).is_some();
+                let new_edible =
+                    crate::entity::hunger::food_properties_for_stack(&stack).is_some();
+                let ticks_since_eaten = mob
+                    .fox_anim
+                    .as_ref()
+                    .map_or(0, |st| st.ticks_since_eaten);
+                let can_hold = held.is_empty()
+                    || (ticks_since_eaten > 0 && new_edible && !held_edible);
+                if !can_hold {
+                    continue;
+                }
+                let count = item.count;
+                if count > 1 {
+                    // `Fox.dropItemStack(itemstack.split(i - 1))` : surplus au
+                    // sol à la position du renard.
+                    new_drops.push((
+                        item.item_id,
+                        item.block_id,
+                        count - 1,
+                        Vector3::new(mob.position.x, mob.position.y, mob.position.z),
+                        item.meta.clone(),
+                        0,
+                    ));
+                }
+                // `Fox.spitOutItem` de l'ancienne main (s'il y en a une) :
+                // position yeux + regard, son `entity.fox.spit`, pickupDelay
+                // 40 (`setPickUpDelay(40)`).
+                if !mob.equipment.main_hand.is_empty() {
+                    let old = mob.equipment.main_hand.stack;
+                    let old_name = if old.item {
+                        crate::minecraft_data::item_name_by_id(old.id as u32).unwrap_or("air")
+                    } else {
+                        crate::minecraft_data::block_name(old.id)
+                    };
+                    let old_item = if old.item {
+                        old.id
+                    } else {
+                        crate::minecraft_data::item_id_u16(old_name).unwrap_or(old.id)
+                    };
+                    let old_block = if old.item {
+                        crate::app::gameplay::item_render_block(old_name)
+                    } else {
+                        old.id
+                    };
+                    let yaw = mob.yaw.to_radians();
+                    new_drops.push((
+                        old_item,
+                        old_block,
+                        old.count as u32,
+                        Vector3::new(
+                            mob.position.x + yaw.cos(),
+                            mob.position.y + 1.0,
+                            mob.position.z + yaw.sin(),
+                        ),
+                        mob.equipment.main_hand.meta.clone(),
+                        40,
+                    ));
+                    mob.push_sound_event("entity.fox.spit", 1.0, 1.0);
+                }
+                // `setItemSlot(MAINHAND, itemstack.split(1))` +
+                // `setGuaranteedDrop(MAINHAND)` + `ticksSinceEaten = 0`.
+                let single = crate::inventory::pickup_stack(item.item_id, item.block_id, 1);
+                mob.equipment.main_hand.stack = single;
+                mob.equipment.main_hand.meta = item.meta.clone();
+                mob.equipment.main_hand.raw = None;
+                mob.equipment.main_hand.drop_chance = 2.0;
+                mob.equipment.hand_drop_chances[0] = 2.0;
+                if let Some(st) = mob.fox_anim.as_mut() {
+                    st.ticks_since_eaten = 0;
+                }
+                item.count = 0;
+            }
+        }
+        items.retain(|item| item.count > 0);
+        self.items = items;
+        for (item_id, block_id, count, pos, meta, delay) in new_drops {
+            let mut drop_rng = self.rng;
+            let mut entity = crate::entity::ItemEntity::spawn_item(
+                item_id,
+                block_id,
+                count,
+                pos.x.floor() as i32,
+                pos.y.floor() as i32,
+                pos.z.floor() as i32,
+                &mut drop_rng,
+            );
+            self.rng = drop_rng;
+            entity.position = pos;
+            entity.prev_position = pos;
+            entity.meta = meta;
+            if delay != 0 {
+                entity.pickup_delay = delay;
+                entity.velocity = Vector3::new(0.0, 0.0, 0.0);
+            }
+            self.items.push(entity);
+        }
     }
 
     /// `PiglinAi.pickUpItem` (PiglinAi.java:221-245) : les piglins ramassent
@@ -15293,4 +15463,87 @@ mod tests {
         assert!(!parrot.parrot_party);
         crate::world::block_entity::take((bx, by, bz));
     }
+
+    /// `Fox.pickUpItem` : main vide → prend 1 item, relâche le surplus au sol ;
+    /// avec une main non comestible et `ticksSinceEaten > 0`, un aliment la
+    /// remplace et l'ancien objet est recraché (`entity.fox.spit`, délai 40).
+    #[test]
+    fn renard_ramasse_item_surplus_et_recrache_l_ancien() {
+        let mut app = flat_app();
+        let p = app.player.unwrap().position;
+        let mut rng = 7u32;
+        let fox_pos = Vector3::new(p.x + 2.5, p.y, p.z + 0.5);
+        let mut fox = Mob::new(MobKind::Fox, fox_pos, &mut rng);
+        fox.world_daytime = false;
+        app.mobs = vec![fox];
+        app.items.clear();
+        let diamond = crate::minecraft_data::item_id_u16("diamond").unwrap();
+        let mut it = crate::entity::ItemEntity::spawn_item(
+            diamond,
+            0,
+            3,
+            fox_pos.x.floor() as i32,
+            fox_pos.y.floor() as i32,
+            fox_pos.z.floor() as i32,
+            &mut rng,
+        );
+        it.position = fox_pos;
+        it.prev_position = fox_pos;
+        it.pickup_delay = 0;
+        app.items.push(it);
+        app.fox_pickup_items();
+        let fox = &app.mobs[0];
+        assert_eq!(fox.equipment.main_hand.stack.count, 1);
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(fox.equipment.main_hand.stack.id as u32),
+            Some("diamond")
+        );
+        assert_eq!(fox.equipment.main_hand.drop_chance, 2.0);
+        let surplus: u32 = app.items.iter().map(|i| i.count).sum();
+        assert_eq!(surplus, 2, "surplus de 2 diamants relâché au sol");
+
+        // Remplacement par un aliment après `ticksSinceEaten > 0`.
+        app.mobs[0]
+            .fox_anim
+            .as_mut()
+            .unwrap()
+            .ticks_since_eaten = 1;
+        let berry = crate::minecraft_data::item_id_u16("sweet_berries").unwrap();
+        let mut berry_it = crate::entity::ItemEntity::spawn_item(
+            berry,
+            0,
+            1,
+            fox_pos.x.floor() as i32,
+            fox_pos.y.floor() as i32,
+            fox_pos.z.floor() as i32,
+            &mut rng,
+        );
+        berry_it.position = fox_pos;
+        berry_it.prev_position = fox_pos;
+        berry_it.pickup_delay = 0;
+        app.items.clear();
+        app.items.push(berry_it);
+        app.fox_pickup_items();
+        let fox = &app.mobs[0];
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(fox.equipment.main_hand.stack.id as u32),
+            Some("sweet_berries")
+        );
+        assert_eq!(
+            fox.fox_anim.as_ref().unwrap().ticks_since_eaten,
+            0,
+            "ticksSinceEaten remis à 0 au ramassage"
+        );
+        assert!(fox.pending_sound_events.iter().any(|s| s.name == "entity.fox.spit"));
+        let spat = app
+            .items
+            .iter()
+            .find(|i| {
+                crate::minecraft_data::item_name_by_id(i.item_id as u32) == Some("diamond")
+            })
+            .expect("ancien diamant recraché");
+        assert_eq!(spat.count, 1);
+        assert_eq!(spat.pickup_delay, 40);
+    }
+
 }
