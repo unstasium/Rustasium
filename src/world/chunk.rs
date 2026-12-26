@@ -1140,6 +1140,111 @@ impl Chunk {
     }
 
     /// Récupère les UVs d'atlas pour un bloc et une face
+    /// Copie rapide d'une **colonne** `x` du chunk (blocs + lumière packée)
+    /// pour les bordures de voisins du mesher.
+    ///
+    /// `blocks` reçoit le bloc (`palette_blocks`) et `light` la lumière packée,
+    /// tous deux indexés `[z * CHUNK_SIZE_Y + y]` (`len = 16 × 384`). Seules
+    /// les lignes `y ∈ y0..y1` sont écrites (le reste est laissé intact) :
+    /// le maillage d'une section ne lit que la fenêtre de runs ±1 (bordures
+    /// partielles `copy_border_column_band`). Un chunk à palette constante
+    /// (air/pierre plein) remplit sans lire d'indices.
+    #[inline]
+    pub(crate) fn copy_border_column(
+        &self,
+        x: usize,
+        y0: usize,
+        y1: usize,
+        blocks: &mut [u16],
+        light: &mut [u8],
+    ) {
+        debug_assert_eq!(blocks.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
+        debug_assert_eq!(light.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
+        let y1 = y1.min(CHUNK_SIZE_Y);
+        if y0 >= y1 || x >= CHUNK_SIZE_X {
+            return;
+        }
+        let pal = &self.palette_blocks;
+        if pal.len() == 1 {
+            let value = pal[0];
+            for y in y0..y1 {
+                for z in 0..CHUNK_SIZE_Z {
+                    blocks[z * CHUNK_SIZE_Y + y] = value;
+                }
+            }
+        } else if let Some(indices16) = &self.indices16 {
+            for y in y0..y1 {
+                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
+                for z in 0..CHUNK_SIZE_Z {
+                    blocks[z * CHUNK_SIZE_Y + y] =
+                        pal[indices16[base + z * CHUNK_SIZE_X] as usize];
+                }
+            }
+        } else {
+            for y in y0..y1 {
+                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
+                for z in 0..CHUNK_SIZE_Z {
+                    blocks[z * CHUNK_SIZE_Y + y] =
+                        pal[self.indices[base + z * CHUNK_SIZE_X] as usize];
+                }
+            }
+        }
+        for y in y0..y1 {
+            let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
+            for z in 0..CHUNK_SIZE_Z {
+                light[z * CHUNK_SIZE_Y + y] = self.light[base + z * CHUNK_SIZE_X];
+            }
+        }
+    }
+
+    /// Idem [`Self::copy_border_column`] pour une **ligne** `z`
+    /// (`[x * CHUNK_SIZE_Y + y]`).
+    #[inline]
+    pub(crate) fn copy_border_row(
+        &self,
+        z: usize,
+        y0: usize,
+        y1: usize,
+        blocks: &mut [u16],
+        light: &mut [u8],
+    ) {
+        debug_assert_eq!(blocks.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
+        debug_assert_eq!(light.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
+        let y1 = y1.min(CHUNK_SIZE_Y);
+        if y0 >= y1 || z >= CHUNK_SIZE_Z {
+            return;
+        }
+        let pal = &self.palette_blocks;
+        if pal.len() == 1 {
+            let value = pal[0];
+            for y in y0..y1 {
+                for x in 0..CHUNK_SIZE_X {
+                    blocks[x * CHUNK_SIZE_Y + y] = value;
+                }
+            }
+        } else if let Some(indices16) = &self.indices16 {
+            for y in y0..y1 {
+                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
+                for x in 0..CHUNK_SIZE_X {
+                    blocks[x * CHUNK_SIZE_Y + y] = pal[indices16[base + x] as usize];
+                }
+            }
+        } else {
+            for y in y0..y1 {
+                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
+                for x in 0..CHUNK_SIZE_X {
+                    blocks[x * CHUNK_SIZE_Y + y] = pal[self.indices[base + x] as usize];
+                }
+            }
+        }
+        for y in y0..y1 {
+            let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
+            for x in 0..CHUNK_SIZE_X {
+                light[x * CHUNK_SIZE_Y + y] = self.light[base + x];
+            }
+        }
+    }
+
     pub fn get_atlas_uvs(&self, block_id: u16, face_name: &str) -> UvRect {
         // Mapping statique des UVs basé sur l'ordre dans l'atlas
         // L'atlas est généré dans l'ordre: dirt, grass_top, grass_side, stone, water

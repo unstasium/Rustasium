@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Moteur : copie des bordures voisins — verrou unique, extraction directe et bande de section (×1,62 à ×7,85)
+- **Extraction directe** (`world/chunk.rs`) : `Chunk::copy_border_column` /
+  `copy_border_row` copient blocs (`palette_blocks`) et lumière packée en un
+  seul parcours (indexation directe, boucles `y` extérieures pour la localité
+  mémoire, remplissage constant sans lecture d'indices pour une palette
+  homogène), à la place de `get_block`/`get_light` par voxel avec contrôle de
+  bornes et recherche de palette à chaque cellule.
+- **Un verrou par voisin** (`world/world.rs`, `neighbor_borders_range`) :
+  blocs + lumière du même voisin sont lus sous un seul verrou de chunk (4 au
+  lieu de 8, sans clonage d'`Arc`), toujours jamais deux chunks verrouillés à
+  la fois (anti-interblocage inchangé).
+- **Bande de section au remaillage** (`World::neighbor_borders_band`,
+  `render/draw.rs::update_chunk_mesh`) : le remaillage d'une section après
+  édition ne copie plus que la fenêtre de runs `[RUN_SECTIONS×16 ± 1]` lignes
+  (66 lignes au lieu de 384) ; les tableaux gardent leur indexation complète
+  `[z*384+y]`/`[x*384+y]`, donc le mesher et les flux de streaming complets
+  sont inchangés.
+- **Tests** : `neighbor_borders_band_egale_la_fenetre_du_complet` (égalité
+  exacte blocs/lumière sur la bande, zéros hors bande, monde 3×3),
+  `maillage_section_bande_egale_maillage_complet` (mesh identique champ pour
+  champ aux bordures complètes pour les 24 sections d'un terrain généré) ;
+  suites `world::world::tests` (42 verts, 3 ignorés) et `render::draw`
+  (40 verts) vertes.
+- **Mesure reproductible** (`bench_copier_bordures`, 2 000 copies d'une
+  colonne, 4 voisins) : **0,036 ms/colonne → 0,022 ms/colonne (×1,62)** pour
+  la copie complète ; **0,005 ms/section (×7,85 vs colonne avant)** pour la
+  bande de remaillage d'édition.
 ### Gameplay : rose du Wither (`WitherRoseBlock.entityInside`) et règle `doVinesSpread`
 - **Rose du Wither** (`app/gameplay.rs`, `update_environment`) : le scan des
   blocs traversés reconnaît `wither_rose` ; hors Peaceful et pour un joueur

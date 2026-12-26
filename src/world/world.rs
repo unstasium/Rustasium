@@ -2634,71 +2634,96 @@ impl World {
     /// Copie des bordures **sans** passage du moteur de lumière (le moteur
     /// lui-même l'utilise : un `flush_light` récursif serait infini).
     pub(crate) fn neighbor_borders_raw(&self, key: ChunkKey) -> NeighborBorders {
+        self.neighbor_borders_range(key, 0, CHUNK_SIZE_Y)
+    }
+
+    /// Bordures limitées à la fenêtre verticale `[y0, y1)` (lignes hors
+    /// fenêtre laissées à zéro). Le maillage d'une section ne lit que la
+    /// fenêtre de runs [`crate::world::mesher::RUN_SECTIONS`] sections ±1 :
+    /// le remaillage d'une section après édition copie ~66 lignes au lieu de
+    /// 384, sans changer les valeurs lues par le mesher.
+    pub(crate) fn neighbor_borders_band(&self, key: ChunkKey, sy: u8) -> NeighborBorders {
+        let first = (sy as usize / crate::world::mesher::RUN_SECTIONS)
+            * crate::world::mesher::RUN_SECTIONS
+            * SECTION_SIZE;
+        let end = ((sy as usize / crate::world::mesher::RUN_SECTIONS + 1)
+            * crate::world::mesher::RUN_SECTIONS
+            * SECTION_SIZE)
+            .min(CHUNK_SIZE_Y);
+        let y0 = first.saturating_sub(1);
+        let y1 = (end + 1).min(CHUNK_SIZE_Y);
+        self.neighbor_borders_range(key, y0, y1)
+    }
+
+    /// Copie des bordures des 4 voisins sur `y ∈ [y0, y1)` : chaque voisin est
+    /// verrouillé **une seule fois** (blocs + lumière), jamais deux à la fois.
+    fn neighbor_borders_range(
+        &self,
+        key: ChunkKey,
+        y0: usize,
+        y1: usize,
+    ) -> NeighborBorders {
         let (cx, cz) = key;
+        let (neg_x, neg_x_light) =
+            self.border_column_both(cx - 1, cz, CHUNK_SIZE_X - 1, y0, y1);
+        let (pos_x, pos_x_light) = self.border_column_both(cx + 1, cz, 0, y0, y1);
+        let (neg_z, neg_z_light) =
+            self.border_row_both(cx, cz - 1, CHUNK_SIZE_Z - 1, y0, y1);
+        let (pos_z, pos_z_light) = self.border_row_both(cx, cz + 1, 0, y0, y1);
         NeighborBorders {
-            neg_x: self.border_column(cx - 1, cz, CHUNK_SIZE_X - 1),
-            pos_x: self.border_column(cx + 1, cz, 0),
-            neg_z: self.border_row(cx, cz - 1, CHUNK_SIZE_Z - 1),
-            pos_z: self.border_row(cx, cz + 1, 0),
-            neg_x_light: self.border_column_light(cx - 1, cz, CHUNK_SIZE_X - 1),
-            pos_x_light: self.border_column_light(cx + 1, cz, 0),
-            neg_z_light: self.border_row_light(cx, cz - 1, CHUNK_SIZE_Z - 1),
-            pos_z_light: self.border_row_light(cx, cz + 1, 0),
+            neg_x,
+            pos_x,
+            neg_z,
+            pos_z,
+            neg_x_light,
+            pos_x_light,
+            neg_z_light,
+            pos_z_light,
         }
     }
 
-    /// Copie la colonne `x` d'un chunk voisin — index `[z * CHUNK_SIZE_Y + y]`.
-    fn border_column(&self, cx: i32, cz: i32, x: usize) -> Option<Box<[u16]>> {
-        let chunk_arc = self.chunks.get(&(cx, cz))?.clone();
-        let chunk = chunk_arc.lock().ok()?;
-        let mut out = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
-        for z in 0..CHUNK_SIZE_Z {
-            for y in 0..CHUNK_SIZE_Y {
-                out[z * CHUNK_SIZE_Y + y] = chunk.get_block(x, y, z);
-            }
-        }
-        Some(out.into_boxed_slice())
+    /// Colonne `x` d'un voisin (`[z * CHUNK_SIZE_Y + y]`), blocs + lumière
+    /// sous un seul verrou ; `None` si le voisin n'est pas chargé.
+    fn border_column_both(
+        &self,
+        cx: i32,
+        cz: i32,
+        x: usize,
+        y0: usize,
+        y1: usize,
+    ) -> (Option<Box<[u16]>>, Option<Box<[u8]>>) {
+        let Some(arc) = self.chunks.get(&(cx, cz)) else {
+            return (None, None);
+        };
+        let Ok(chunk) = arc.lock() else {
+            return (None, None);
+        };
+        let mut blocks = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
+        let mut light = vec![0u8; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
+        chunk.copy_border_column(x, y0, y1, &mut blocks, &mut light);
+        (Some(blocks.into_boxed_slice()), Some(light.into_boxed_slice()))
     }
 
-    /// Copie la ligne `z` d'un chunk voisin — index `[x * CHUNK_SIZE_Y + y]`.
-    fn border_row(&self, cx: i32, cz: i32, z: usize) -> Option<Box<[u16]>> {
-        let chunk_arc = self.chunks.get(&(cx, cz))?.clone();
-        let chunk = chunk_arc.lock().ok()?;
-        let mut out = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_X];
-        for x in 0..CHUNK_SIZE_X {
-            for y in 0..CHUNK_SIZE_Y {
-                out[x * CHUNK_SIZE_Y + y] = chunk.get_block(x, y, z);
-            }
-        }
-        Some(out.into_boxed_slice())
-    }
-
-    /// Lumière packée de la colonne `x` d'un chunk voisin (même indexation que
-    /// `border_column`).
-    fn border_column_light(&self, cx: i32, cz: i32, x: usize) -> Option<Box<[u8]>> {
-        let chunk_arc = self.chunks.get(&(cx, cz))?.clone();
-        let chunk = chunk_arc.lock().ok()?;
-        let mut out = vec![0u8; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
-        for z in 0..CHUNK_SIZE_Z {
-            for y in 0..CHUNK_SIZE_Y {
-                out[z * CHUNK_SIZE_Y + y] = chunk.get_light(x, y, z);
-            }
-        }
-        Some(out.into_boxed_slice())
-    }
-
-    /// Lumière packée de la ligne `z` d'un chunk voisin (même indexation que
-    /// `border_row`).
-    fn border_row_light(&self, cx: i32, cz: i32, z: usize) -> Option<Box<[u8]>> {
-        let chunk_arc = self.chunks.get(&(cx, cz))?.clone();
-        let chunk = chunk_arc.lock().ok()?;
-        let mut out = vec![0u8; CHUNK_SIZE_X * CHUNK_SIZE_Y];
-        for x in 0..CHUNK_SIZE_X {
-            for y in 0..CHUNK_SIZE_Y {
-                out[x * CHUNK_SIZE_Y + y] = chunk.get_light(x, y, z);
-            }
-        }
-        Some(out.into_boxed_slice())
+    /// Ligne `z` d'un voisin (`[x * CHUNK_SIZE_Y + y]`), blocs + lumière sous
+    /// un seul verrou ; `None` si le voisin n'est pas chargé.
+    fn border_row_both(
+        &self,
+        cx: i32,
+        cz: i32,
+        z: usize,
+        y0: usize,
+        y1: usize,
+    ) -> (Option<Box<[u16]>>, Option<Box<[u8]>>) {
+        let Some(arc) = self.chunks.get(&(cx, cz)) else {
+            return (None, None);
+        };
+        let Ok(chunk) = arc.lock() else {
+            return (None, None);
+        };
+        let mut blocks = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_X];
+        let mut light = vec![0u8; CHUNK_SIZE_Y * CHUNK_SIZE_X];
+        chunk.copy_border_row(z, y0, y1, &mut blocks, &mut light);
+        (Some(blocks.into_boxed_slice()), Some(light.into_boxed_slice()))
     }
 
     /// Obtient un bloc en coordonnées monde (niveau **bloc**)
@@ -4025,6 +4050,80 @@ mod tests {
     }
 
     /// Les bordures copient aussi la **lumière** : une torche du chunk voisin
+    /// La fenêtre partielle (`neighbor_borders_band`) contient exactement les
+    /// mêmes blocs/lumière que la copie complète sur la fenêtre de runs ±1, et
+    /// laisse le reste à zéro (le maillage d'une section n'en dépend pas).
+    #[test]
+    fn neighbor_borders_band_egale_la_fenetre_du_complet() {
+        use crate::world::block::default_state;
+        assert!(crate::minecraft_data::init());
+        let mut world = World::with_seed(19);
+        let states = [0u16, default_state(1), default_state(8), default_state(9), default_state(12)];
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let arc = Arc::new(Mutex::new(Chunk::new(cx, cz)));
+                {
+                    let mut c = arc.lock().unwrap();
+                    for y in 0..384 {
+                        for z in 0..16 {
+                            for x in 0..16 {
+                                let st = states[(x + z * 3 + y * 5 + cx.rem_euclid(3) as usize
+                                    + cz.rem_euclid(3) as usize * 7) % states.len()];
+                                c.set_state(x, y, z, st);
+                                c.set_light(x, y, z, ((x * 7 + y * 13 + z * 3) & 0xFF) as u8);
+                            }
+                        }
+                    }
+                }
+                world.chunks.insert((cx, cz), arc);
+            }
+        }
+        let full = world.neighbor_borders_raw((0, 0));
+        let pairs = [
+            (&full.neg_x, &full.neg_x_light),
+            (&full.pos_x, &full.pos_x_light),
+            (&full.neg_z, &full.neg_z_light),
+            (&full.pos_z, &full.pos_z_light),
+        ];
+        assert!(pairs.iter().all(|(b, l)| b.is_some() && l.is_some()));
+        for sy in 0..crate::world::world::SECTION_COUNT as u8 {
+            let band = world.neighbor_borders_band((0, 0), sy);
+            let first = (sy as usize / crate::world::mesher::RUN_SECTIONS)
+                * crate::world::mesher::RUN_SECTIONS
+                * SECTION_SIZE;
+            let end = (((sy as usize / crate::world::mesher::RUN_SECTIONS) + 1)
+                * crate::world::mesher::RUN_SECTIONS
+                * SECTION_SIZE)
+                .min(CHUNK_SIZE_Y);
+            let y0 = first.saturating_sub(1);
+            let y1 = (end + 1).min(CHUNK_SIZE_Y);
+            let b_pairs = [
+                (&band.neg_x, &band.neg_x_light),
+                (&band.pos_x, &band.pos_x_light),
+                (&band.neg_z, &band.neg_z_light),
+                (&band.pos_z, &band.pos_z_light),
+            ];
+            for ((fb, fl), (bb, bl)) in pairs.iter().zip(b_pairs.iter()) {
+                let fb = fb.as_ref().unwrap();
+                let fl = fl.as_ref().unwrap();
+                let bb = bb.as_ref().unwrap();
+                let bl = bl.as_ref().unwrap();
+                for y in 0..CHUNK_SIZE_Y {
+                    for t in 0..16 {
+                        let idx = t * CHUNK_SIZE_Y + y;
+                        if y >= y0 && y < y1 {
+                            assert_eq!(bb[idx], fb[idx], "bloc sy={sy} y={y} t={t}");
+                            assert_eq!(bl[idx], fl[idx], "lumière sy={sy} y={y} t={t}");
+                        } else {
+                            assert_eq!(bb[idx], 0, "hors bande bloc sy={sy} y={y}");
+                            assert_eq!(bl[idx], 0, "hors bande lumière sy={sy} y={y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// éclaire la colonne frontalière (le mesher éclaire les faces de bordure).
     #[test]
     fn neighbor_borders_copient_la_lumiere() {
@@ -5916,6 +6015,42 @@ mod tests {
         assert_ne!(h((1, 1)), h((0, 0)));
     }
 
+    /// Le maillage d'une section avec les bordures en **bande** (`±1` autour
+    /// de la fenêtre de runs) est identique champ pour champ au maillage avec
+    /// les bordures complètes, sur un terrain généré 3×3.
+    #[test]
+    fn maillage_section_bande_egale_maillage_complet() {
+        assert!(crate::minecraft_data::init());
+        let mut world = World::with_seed(42);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                world.get_or_create_chunk(cx, cz);
+            }
+        }
+        world.flush_light();
+        let full = world.neighbor_borders_raw((0, 0));
+        let chunk = world.get_chunk(0, 0).unwrap();
+        let chunk = chunk.lock().unwrap();
+        let mut nonempty = 0usize;
+        for sy in 0..crate::world::world::SECTION_COUNT as u8 {
+            let band = world.neighbor_borders_band((0, 0), sy);
+            let a = crate::world::mesher::GreedyMesher::mesh_section_with_borders(&chunk, &full, sy);
+            let b = crate::world::mesher::GreedyMesher::mesh_section_with_borders(&chunk, &band, sy);
+            assert_eq!(a.origin, b.origin, "origine sy={sy}");
+            assert_eq!(a.opaque_vertices, b.opaque_vertices, "sommets opaques sy={sy}");
+            assert_eq!(a.opaque_indices, b.opaque_indices, "indices opaques sy={sy}");
+            assert_eq!(a.cutout_vertices, b.cutout_vertices, "sommets cutout sy={sy}");
+            assert_eq!(a.cutout_indices, b.cutout_indices, "indices cutout sy={sy}");
+            assert_eq!(a.transparent_vertices, b.transparent_vertices, "sommets transparents sy={sy}");
+            assert_eq!(a.transparent_indices, b.transparent_indices, "indices transparents sy={sy}");
+            assert_eq!(a.quad_count, b.quad_count, "quads sy={sy}");
+            if a.vertex_count > 0 {
+                nonempty += 1;
+            }
+        }
+        assert!(nonempty > 0, "le terrain 3×3 a des sections non vides");
+    }
+
     /// **Bench (ignoré)** : accès `get_state_world` / `get_block_world` sur
     /// une zone chargée (simulation des scans physiques/rendu/LOD).
     /// `cargo test --bin minecraft_rs --profile test bench_acces_bloc_monde -- --ignored --nocapture`
@@ -5962,6 +6097,57 @@ mod tests {
             "[ACCES-BLOC] {n} get_state_world : {ms_state:.2} ms ({:.1} ns/appel), get_block_world : {ms_block:.2} ms ({:.1} ns/appel), acc={acc}",
             ms_state * 1e6 / n as f64,
             ms_block * 1e6 / n as f64
+        );
+    }
+
+    /// **Bench (ignoré)** : copie des 4 bordures de voisins (`neighbor_borders_raw`,
+    /// 4 × 16×384 blocs + lumière) pour une colonne à mailler.
+    /// `cargo test --bin minecraft_rs --profile test bench_copier_bordures -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_copier_bordures() {
+        assert!(crate::minecraft_data::init());
+        let mut world = World::with_seed(42);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let arc = Arc::new(Mutex::new(Chunk::new(cx, cz)));
+                {
+                    let mut c = arc.lock().unwrap();
+                    for x in 0..16 {
+                        for z in 0..16 {
+                            for y in 0..80 {
+                                c.set_block(x, y, z, if y < 60 { 1 } else { 8 });
+                            }
+                        }
+                    }
+                    for i in 0..crate::world::chunk::CHUNK_SIZE_Y * 16 {
+                        c.set_light(i % 16, i / 16, 0, 0xAB);
+                    }
+                }
+                world.chunks.insert((cx, cz), arc);
+            }
+        }
+        let n = 2000usize;
+        let mut acc = 0u64;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let nb = world.neighbor_borders_raw((0, 0));
+            acc = acc.wrapping_add(u64::from(nb.pos_x.as_ref().unwrap()[100]));
+            acc = acc.wrapping_add(u64::from(nb.neg_z_light.as_ref().unwrap()[100]));
+        }
+        let ms_full = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let sy = (i % 24) as u8;
+            let nb = world.neighbor_borders_band((0, 0), sy);
+            acc = acc.wrapping_add(u64::from(nb.pos_x.as_ref().unwrap()[100]));
+            acc = acc.wrapping_add(u64::from(nb.neg_z_light.as_ref().unwrap()[100]));
+        }
+        let ms_band = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[BORDURES] {n} complètes : {ms_full:.2} ms ({:.3} ms/colonne), bande section : {ms_band:.2} ms ({:.3} ms/section), acc={acc}",
+            ms_full / n as f64,
+            ms_band / n as f64
         );
     }
 }

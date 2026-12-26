@@ -2022,7 +2022,7 @@ impl Renderer {
         if let Some(chunk_arc) = world.chunks.get(&chunk_key.chunk_key()) {
             if let Ok(chunk) = chunk_arc.lock() {
                 if chunk.dirty {
-                    let nb = world.neighbor_borders_raw(chunk_key.chunk_key());
+                    let nb = world.neighbor_borders_band(chunk_key.chunk_key(), chunk_key.sy);
                     let mesh = GreedyMesher::mesh_section_with_borders(&chunk, &nb, chunk_key.sy);
                     let revision = world
                         .section_mesh_revisions
