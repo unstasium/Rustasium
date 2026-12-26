@@ -31,8 +31,11 @@
 //   · seules les colonnes **lointaines** sont déportées sur les workers ; les
 //     colonnes de chunks chargés sont extraites sur le thread principal
 //     (`World::build_lod_column`, verrou du chunk) ;
-//   · aucune priorisation fine des tâches en vol : les anneaux proches sont
-//     soumis d'abord et le canal FIFO conserve globalement cet ordre ;
+//   · les tâches en file sont priorisées par distance de Chebyshev au centre
+//     (`distant_job_priority`), annulées/repriorisées quand le centre bouge et
+//     la pire tâche en file peut être évincée au profit d'une plus proche
+//     (`DistantLodWorkers::submit_prioritized`) ; une tâche déjà commencée par
+//     un worker n'est pas interrompue (cf. `world::lod_worker`) ;
 //   · l'éclairage est échantillonné en un point par cellule (air au-dessus de
 //     la surface) et appliqué par la lightmap `@group(1)` ; les flancs
 //     réutilisent la lumière de la cellule de surface ;
@@ -46,7 +49,8 @@ use wgpu::util::DeviceExt;
 use crate::render::draw::Frustum;
 use crate::world::lod::{LodMesh, LodSettings, LodStore, LodVertex};
 use crate::world::lod_worker::{
-    DistantLodWorkers, LodJob, DEFAULT_LOD_WORKERS, DEFAULT_MAX_LOD_IN_FLIGHT,
+    DistantLodWorkers, LodJob, SubmitOutcome, DEFAULT_LOD_WORKERS,
+    DEFAULT_MAX_LOD_IN_FLIGHT,
 };
 use crate::world::world::{ChunkKey, World};
 
@@ -274,6 +278,17 @@ pub fn column_aabb(key: ChunkKey, min_y: f32, max_y: f32) -> ([f32; 3], [f32; 3]
     ([x, lo, z], [x + 16.0, hi, z + 16.0])
 }
 
+/// Priorité de file d'une colonne lointaine : distance de Chebyshev (en
+/// chunks) au centre joueur, plus petite = plus urgente. Strictement croissante
+/// d'un anneau au suivant, contrairement à la distance euclidienne qui
+/// inverserait les coins d'un anneau avec les côtés du suivant.
+#[inline]
+pub fn distant_job_priority(center: ChunkKey, key: ChunkKey) -> i64 {
+    let dx = (key.0 - center.0).abs() as i64;
+    let dz = (key.1 - center.1).abs() as i64;
+    dx.max(dz)
+}
+
 /// Paramètres LOD effectifs pour une frame : le rayon pleine résolution ne
 /// descend jamais sous la distance de rendu (`render_distance`) pour éviter
 /// que la LOD ne recouvre les chunks déjà dessinés en pleine résolution.
@@ -373,7 +388,7 @@ impl LodLayer {
         self.drawn_triangles = 0;
     }
 
-    /// Colonne à l'index de l'ordre stable (correspond à `instance_index`).
+        /// Colonne à l'index de l'ordre stable (correspond à `instance_index`).
     pub fn column_at(&self, order_index: usize) -> Option<&LodColumn> {
         let key = self.order.get(order_index)?;
         self.columns.get(key)
@@ -399,6 +414,7 @@ impl LodLayer {
             (camera_pos[2].floor() as i32).div_euclid(16),
         );
 
+        let center_changed = self.distant_center != Some(center);
         // Déplacement important (téléportation) : repartir du début des
         // anneaux lointains pour combler d'abord la nouvelle zone proche.
         if let Some(prev) = self.distant_center {
@@ -486,6 +502,28 @@ impl LodLayer {
         self.store.prune_outside(center, settings.max_radius);
         self.ready_distant
             .retain(|&key| settings.enabled && settings.stride_for_key(center, key).is_some());
+
+        // Annulation / repriorisation des tâches encore en file : une tâche
+        // devenue obsolète (hors rayon, stride/graine/dimension/révision
+        // changés, chunk chargé) est retirée avant d'être calculée ; les
+        // priorités restantes suivent le nouveau centre.
+        let mut cancelled_jobs = Vec::new();
+        if let Some(workers) = self.distant_workers.as_mut() {
+            cancelled_jobs = workers.cancel_queued(|job| {
+                settings.enabled
+                    && job.seed == seed
+                    && job.dimension == dimension
+                    && job.revision == distant_revision(seed, dimension, job.stride)
+                    && settings.stride_for_key(center, job.key) == Some(job.stride)
+                    && !world.chunks.contains_key(&job.key)
+            });
+            if center_changed {
+                workers.reprioritize_queued(|job| distant_job_priority(center, job.key));
+            }
+        }
+        for job in cancelled_jobs {
+            self.pending_distant.remove(&job.key);
+        }
 
         // 1. Résultats des workers → cache CPU borné (aucun blocage).
         let drained = match self.distant_workers.as_mut() {
@@ -605,22 +643,26 @@ impl LodLayer {
                     let workers = self
                         .distant_workers
                         .get_or_insert_with(|| DistantLodWorkers::new(DEFAULT_LOD_WORKERS));
-                    if workers.in_flight() >= DEFAULT_MAX_LOD_IN_FLIGHT {
-                        ring_complete = false;
-                        break;
-                    }
                     let job = LodJob {
                         key,
                         stride,
                         revision,
                         seed,
                         dimension,
+                        priority: distant_job_priority(center, key),
                     };
-                    if workers.submit(job) {
-                        self.pending_distant.insert(key, (stride, revision));
-                    } else {
-                        ring_complete = false;
-                        break;
+                    match workers.submit_prioritized(job, DEFAULT_MAX_LOD_IN_FLIGHT) {
+                        SubmitOutcome::Accepted => {
+                            self.pending_distant.insert(key, (stride, revision));
+                        }
+                        SubmitOutcome::Replaced(old) => {
+                            self.pending_distant.remove(&old.key);
+                            self.pending_distant.insert(key, (stride, revision));
+                        }
+                        SubmitOutcome::Rejected => {
+                            ring_complete = false;
+                            break;
+                        }
                     }
                 }
                 if ring_complete {
@@ -811,6 +853,21 @@ mod tests {
         assert_eq!(a, distant_revision(42, Dimension::Overworld, 8));
         assert!(LOD_DISTANT_SCAN_BUDGET >= LOD_BUILDS_PER_FRAME);
         assert!(crate::world::lod::LodSettings::default().max_radius > 16);
+    }
+
+    #[test]
+    fn priorite_chebyshev_par_anneau_croissant() {
+        let center = (0, 0);
+        assert_eq!(distant_job_priority(center, (0, 0)), 0);
+        assert_eq!(distant_job_priority(center, (3, -2)), 3);
+        assert_eq!(distant_job_priority(center, (-4, 1)), 4);
+        // Tout l'anneau 5 est prioritaire devant n'importe quel point de
+        // l'anneau 6, y compris ses coins (contrairement à la distance²).
+        for key5 in crate::world::streaming::ring_columns(center, 5) {
+            for key6 in crate::world::streaming::ring_columns(center, 6) {
+                assert!(distant_job_priority(center, key5) < distant_job_priority(center, key6));
+            }
+        }
     }
 
     #[test]

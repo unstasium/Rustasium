@@ -4,16 +4,31 @@
 // (`build_worldgen_column_lod`) **sur le thread principal**, ce qui provoquait
 // des hoquets lors des déplacements rapides. Ce module déporte ce calcul sur
 // des workers std dédiés : le thread principal ne fait plus que soumettre des
-// tâches (clé, stride, révision, graine, dimension) et récupérer les meshes
-// prêts à téléverser.
+// tâches (clé, stride, révision, graine, dimension, priorité) et récupérer les
+// meshes prêts à téléverser.
 //
 // Chaque worker possède son cache worldgen thread-local
 // (`gen::with_world_gen_dim`), chargé à la première tâche et réutilisé
 // ensuite : aucune donnée partagée entre threads, aucun verrou côté générateur.
 // Le nombre de tâches en vol est borné par l'appelant
-// (`submit_if_capacity`) pour que les résultats en attente ne s'accumulent pas
-// en mémoire. `Drop` ferme le canal et joint tous les workers (aucun thread
-// orphelin dans les tests).
+// (`submit_if_capacity` / `submit_prioritized`) pour que les résultats en
+// attente ne s'accumulent pas en mémoire. `Drop` ferme la file et joint tous
+// les workers (aucun thread orphelin dans les tests).
+//
+// File **priorisée** : chaque `LodJob` porte une priorité (plus petite = plus
+// urgente ; `render::lod_render` utilise la distance de Chebyshev au centre
+// joueur, donc les anneaux proches passent devant). Les ex æquo restent FIFO
+// (numéro de séquence). Trois opérations permettent de réagir aux
+// déplacements sans gaspiller de calcul :
+//   · `cancel_queued` retire de la file les tâches devenues obsolètes
+//     (hors rayon, stride changé, graine/dimension/révision changées, chunk
+//     chargé entre-temps) avant que les workers ne les commencent ;
+//   · `reprioritize_queued` recalcule les priorités restantes quand le centre
+//     change ;
+//   · `submit_prioritized` remplace la pire tâche encore en file quand le
+//     plafond est atteint et qu'une tâche plus urgente arrive.
+// Les tâches déjà en cours de calcul ne sont pas interrompues : leur résultat
+// reste filtré par `LodJobResult::matches` et par `pending_distant`.
 //
 // Écarts documentés (aucune invention) :
 //   · seules les colonnes **lointaines** (sans chunk chargé) sont déportées ;
@@ -22,11 +37,12 @@
 //   · le nombre de workers est fixe (`DEFAULT_LOD_WORKERS`) et ne s'adapte pas
 //     à la charge : le budget de constructions par frame et le plafond de
 //     tâches en vol bornent le travail ;
-//   · aucune priorisation entre tâches : le thread principal soumet les
-//     anneaux proches d'abord, le canal FIFO conserve globalement cet ordre.
+//   · une tâche en cours n'est pas annulable en plein calcul (pas de jeton
+//     coopératif dans `build_worldgen_column_lod`) ; seules les tâches en file
+//     sont annulées/évincées.
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::world::gen::dimension::Dimension;
@@ -48,6 +64,10 @@ pub struct LodJob {
     pub revision: u64,
     pub seed: i64,
     pub dimension: Dimension,
+    /// Priorité de file : plus petit = traité plus tôt (les ex æquo sont FIFO).
+    /// Utilisée par le pool pour ordonner la file et évincer la pire tâche
+    /// en attente ; n'affecte pas le calcul ni le résultat.
+    pub priority: i64,
 }
 
 /// Résultat produit par un worker.
@@ -85,14 +105,86 @@ impl LodJobResult {
     }
 }
 
+/// Issue d'une soumission priorisée (`submit_prioritized`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    /// Tâche acceptée dans la file.
+    Accepted,
+    /// Plafond atteint : la pire tâche en file a été remplacée par la nouvelle
+    /// (l'appelant doit oublier l'ancienne clé de ses tâches en vol).
+    Replaced(LodJob),
+    /// Refusée (pool fermé, ou toutes les tâches en vol sont déjà en cours).
+    Rejected,
+}
+
+struct QueuedJob {
+    job: LodJob,
+    seq: u64,
+}
+
+/// File d'attente partagée workers / thread principal (plafonnée par
+/// l'appelant, donc petite : une recherche linéaire de la meilleure ou de la
+/// pire tâche coûte au plus quelques dizaines de comparaisons).
+#[derive(Default)]
+struct QueueState {
+    jobs: Vec<QueuedJob>,
+    closed: bool,
+}
+
+impl QueueState {
+    fn push(&mut self, job: LodJob, seq: u64) {
+        self.jobs.push(QueuedJob { job, seq });
+    }
+
+    /// Meilleure tâche : priorité minimale, puis numéro de séquence minimal
+    /// (FIFO pour les ex æquo).
+    fn pop_next(&mut self) -> Option<QueuedJob> {
+        let idx = self
+            .jobs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, q)| (q.job.priority, q.seq))
+            .map(|(i, _)| i)?;
+        Some(self.jobs.swap_remove(idx))
+    }
+
+    /// Index de la pire tâche en file (priorité maximale, puis la plus
+    /// récente à priorité égale).
+    fn worst_queued_index(&self) -> Option<usize> {
+        self.jobs
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, q)| (q.job.priority, q.seq))
+            .map(|(i, _)| i)
+    }
+
+    /// Retire les tâches pour lesquelles `keep` renvoie faux et les retourne.
+    fn cancel_where(&mut self, keep: impl Fn(&LodJob) -> bool) -> Vec<LodJob> {
+        let mut kept = Vec::with_capacity(self.jobs.len());
+        let mut cancelled = Vec::new();
+        for q in self.jobs.drain(..) {
+            if keep(&q.job) {
+                kept.push(q);
+            } else {
+                cancelled.push(q.job);
+            }
+        }
+        self.jobs = kept;
+        cancelled
+    }
+}
+
 /// Pool de workers de génération LOD lointaine.
 pub struct DistantLodWorkers {
-    tx: Option<Sender<LodJob>>,
+    queue: Arc<(Mutex<QueueState>, Condvar)>,
     rx: Receiver<LodJobResult>,
     handles: Vec<JoinHandle<()>>,
+    next_seq: u64,
     in_flight: usize,
     submitted: u64,
     completed: u64,
+    cancelled: u64,
+    evicted: u64,
 }
 
 impl DistantLodWorkers {
@@ -100,26 +192,34 @@ impl DistantLodWorkers {
     /// générateur worldgen à la première tâche.
     pub fn new(workers: usize) -> Self {
         let workers = workers.max(1);
-        let (job_tx, job_rx) = mpsc::channel::<LodJob>();
+        let queue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let (res_tx, res_rx) = mpsc::channel::<LodJobResult>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
         let mut handles = Vec::with_capacity(workers);
         for i in 0..workers {
-            let job_rx = Arc::clone(&job_rx);
+            let queue = Arc::clone(&queue);
             let res_tx = res_tx.clone();
             let handle = thread::Builder::new()
                 .name(format!("mcrs-lod-{i}"))
                 .spawn(move || loop {
                     let job = {
-                        let guard = match job_rx.lock() {
+                        let (lock, cond) = &*queue;
+                        let mut guard = match lock.lock() {
                             Ok(g) => g,
                             // Verrou empoisonné : le pool est en cours de
                             // fermeture, le worker s'arrête proprement.
                             Err(_) => break,
                         };
-                        match guard.recv() {
-                            Ok(job) => job,
-                            Err(_) => break,
+                        loop {
+                            if let Some(q) = guard.pop_next() {
+                                break q.job;
+                            }
+                            if guard.closed {
+                                return;
+                            }
+                            guard = match cond.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
                         }
                     };
                     let mesh = build_worldgen_column_lod(
@@ -145,25 +245,48 @@ impl DistantLodWorkers {
             handles.push(handle);
         }
         // Le sender original du canal de résultats n'est pas gardé : quand
-        // tous les workers s'arrêtent (canal de tâches fermé), `rx` se
-        // déconnecte au lieu de bloquer sur un sender orphelin.
+        // tous les workers s'arrêtent, `rx` se déconnecte au lieu de bloquer
+        // sur un sender orphelin.
         drop(res_tx);
         Self {
-            tx: Some(job_tx),
+            queue,
             rx: res_rx,
             handles,
+            next_seq: 0,
             in_flight: 0,
             submitted: 0,
             completed: 0,
+            cancelled: 0,
+            evicted: 0,
         }
     }
 
-    /// Nombre de tâches soumises et pas encore drainées.
+    /// Pool sans worker (tests de file : soumission/éviction/annulation sans
+    /// concurrence).
+    #[cfg(test)]
+    fn new_sans_workers() -> Self {
+        let (res_tx, res_rx) = mpsc::channel::<LodJobResult>();
+        drop(res_tx);
+        Self {
+            queue: Arc::new((Mutex::new(QueueState::default()), Condvar::new())),
+            rx: res_rx,
+            handles: Vec::new(),
+            next_seq: 0,
+            in_flight: 0,
+            submitted: 0,
+            completed: 0,
+            cancelled: 0,
+            evicted: 0,
+        }
+    }
+
+    /// Nombre de tâches soumises et pas encore drainées (ou annulées/évincées).
     pub fn in_flight(&self) -> usize {
         self.in_flight
     }
 
-    /// Total de tâches soumises depuis la création du pool.
+    /// Total de tâches acceptées dans la file depuis la création du pool
+    /// (les tâches remplacées par éviction comptent aussi, voir `evicted`).
     pub fn submitted(&self) -> u64 {
         self.submitted
     }
@@ -173,19 +296,49 @@ impl DistantLodWorkers {
         self.completed
     }
 
+    /// Total de tâches retirées de la file avant exécution (`cancel_queued`).
+    pub fn cancelled(&self) -> u64 {
+        self.cancelled
+    }
+
+    /// Total de tâches évincées par une soumission plus prioritaire.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    /// Nombre de tâches encore en file (non commencées par un worker).
+    pub fn queued(&self) -> usize {
+        let (lock, _) = &*self.queue;
+        lock.lock()
+            .map(|g| g.jobs.len())
+            .unwrap_or_else(|e| e.into_inner().jobs.len())
+    }
+
+    /// Priorités des tâches en file (ordre interne, pour les tests).
+    #[cfg(test)]
+    fn queued_priorities(&self) -> Vec<i64> {
+        let (lock, _) = &*self.queue;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<i64> = guard.jobs.iter().map(|q| q.job.priority).collect();
+        out.sort_unstable();
+        out
+    }
+
     /// Soumet une tâche sans condition de capacité. Retourne `false` si le
     /// pool est fermé (workers arrêtés).
     pub fn submit(&mut self, job: LodJob) -> bool {
-        let Some(tx) = &self.tx else {
+        let (lock, cond) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
             return false;
-        };
-        if tx.send(job).is_ok() {
-            self.in_flight += 1;
-            self.submitted += 1;
-            true
-        } else {
-            false
         }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        guard.push(job, seq);
+        cond.notify_one();
+        self.in_flight += 1;
+        self.submitted += 1;
+        true
     }
 
     /// Soumet une tâche seulement si le nombre de tâches en vol est sous
@@ -195,6 +348,68 @@ impl DistantLodWorkers {
             return false;
         }
         self.submit(job)
+    }
+
+    /// Soumet une tâche en respectant le plafond `max_in_flight` ; si le
+    /// plafond est atteint et qu'une tâche **en file** est moins prioritaire
+    /// (priorité strictement plus grande), la pire est évincée au profit de la
+    /// nouvelle et retournée dans `SubmitOutcome::Replaced`. Les tâches déjà en
+    /// cours d'exécution ne sont jamais évincées.
+    pub fn submit_prioritized(
+        &mut self,
+        job: LodJob,
+        max_in_flight: usize,
+    ) -> SubmitOutcome {
+        let (lock, cond) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return SubmitOutcome::Rejected;
+        }
+        let mut evicted = None;
+        if self.in_flight >= max_in_flight {
+            let Some(worst) = guard.worst_queued_index() else {
+                return SubmitOutcome::Rejected;
+            };
+            if guard.jobs[worst].job.priority <= job.priority {
+                return SubmitOutcome::Rejected;
+            }
+            evicted = Some(guard.jobs.swap_remove(worst).job);
+            self.evicted += 1;
+            // `submitted` augmente pour la nouvelle tâche, `evicted` compense
+            // l'ancienne : `in_flight` reste inchangé.
+        } else {
+            self.in_flight += 1;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        guard.push(job, seq);
+        cond.notify_one();
+        self.submitted += 1;
+        match evicted {
+            Some(old) => SubmitOutcome::Replaced(old),
+            None => SubmitOutcome::Accepted,
+        }
+    }
+
+    /// Annule les tâches **encore en file** pour lesquelles `keep` renvoie
+    /// faux, et retourne leurs jobs (l'appelant nettoie ses clés en vol).
+    pub fn cancel_queued(&mut self, keep: impl Fn(&LodJob) -> bool) -> Vec<LodJob> {
+        let (lock, _) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = guard.cancel_where(keep);
+        self.in_flight = self.in_flight.saturating_sub(cancelled.len());
+        self.cancelled += cancelled.len() as u64;
+        cancelled
+    }
+
+    /// Recalcule la priorité des tâches encore en file (sans changer leur
+    /// numéro de séquence : les ex æquo restent FIFO).
+    pub fn reprioritize_queued(&mut self, priority: impl Fn(&LodJob) -> i64) {
+        let (lock, _) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for q in guard.jobs.iter_mut() {
+            q.job.priority = priority(&q.job);
+        }
     }
 
     /// Récupère sans bloquer jusqu'à `max` résultats prêts. Ne bloque jamais
@@ -217,9 +432,17 @@ impl DistantLodWorkers {
 
 impl Drop for DistantLodWorkers {
     fn drop(&mut self) {
-        // Ferme le canal de tâches : les workers terminent leur tâche
-        // courante puis sortent de leur boucle.
-        self.tx.take();
+        // Ferme la file et réveille les workers en attente : ils finissent
+        // leur tâche courante puis sortent de leur boucle.
+        let (lock, cond) = &*self.queue;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            drop(guard);
+            cond.notify_all();
+        } else {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+            cond.notify_all();
+        }
         for handle in self.handles.drain(..) {
             let _ = handle.join();
         }
@@ -233,6 +456,17 @@ mod tests {
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
         crate::world::mesher::greedy::init_test_registry();
+    }
+
+    fn test_job(key: ChunkKey, priority: i64) -> LodJob {
+        LodJob {
+            key,
+            stride: 8,
+            revision: 1,
+            seed: 42,
+            dimension: Dimension::Overworld,
+            priority,
+        }
     }
 
     fn wait_for_results(
@@ -252,6 +486,63 @@ mod tests {
     }
 
     #[test]
+    fn file_prioritaire_fifo_annulation_et_eviction() {
+        // Ordre pur de la file : priorité croissante, FIFO aux ex æquo.
+        let mut state = QueueState::default();
+        state.push(test_job((1, 0), 50), 0);
+        state.push(test_job((2, 0), 10), 1);
+        state.push(test_job((3, 0), 10), 2);
+        state.push(test_job((4, 0), 30), 3);
+        let order: Vec<ChunkKey> = (0..4)
+            .map(|_| state.pop_next().expect("file non vide").job.key)
+            .collect();
+        assert_eq!(order, vec![(2, 0), (3, 0), (4, 0), (1, 0)]);
+        assert!(state.pop_next().is_none());
+
+        // Annulation sélective et pire tâche en file.
+        let mut state = QueueState::default();
+        state.push(test_job((1, 0), 5), 0);
+        state.push(test_job((2, 0), 40), 1);
+        state.push(test_job((3, 0), 20), 2);
+        assert_eq!(state.worst_queued_index(), Some(1));
+        let cancelled = state.cancel_where(|j| j.key != (1, 0));
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].key, (1, 0));
+        assert_eq!(state.jobs.len(), 2);
+
+        // Plafond + éviction de la pire tâche en file (sans worker).
+        let mut pool = DistantLodWorkers::new_sans_workers();
+        assert!(matches!(pool.submit_prioritized(test_job((0, 0), 50), 2), SubmitOutcome::Accepted));
+        assert!(matches!(pool.submit_prioritized(test_job((1, 0), 10), 2), SubmitOutcome::Accepted));
+        assert_eq!(pool.in_flight(), 2);
+        // Plus prioritaire que la pire (50) : évince (0,0).
+        match pool.submit_prioritized(test_job((2, 0), 5), 2) {
+            SubmitOutcome::Replaced(old) => assert_eq!(old.key, (0, 0)),
+            other => panic!("éviction attendue, obtenu {other:?}"),
+        }
+        assert_eq!(pool.in_flight(), 2);
+        assert_eq!(pool.evicted(), 1);
+        // Moins prioritaire que toutes les tâches en file : refusée.
+        assert_eq!(
+            pool.submit_prioritized(test_job((3, 0), 80), 2),
+            SubmitOutcome::Rejected
+        );
+        assert_eq!(pool.in_flight(), 2);
+        assert_eq!(pool.queued_priorities(), vec![5, 10]);
+        // Repriorisation : le centre a bougé, (1,0) devient la plus urgente.
+        pool.reprioritize_queued(|j| if j.key == (1, 0) { 1 } else { 9 });
+        assert_eq!(pool.queued_priorities(), vec![1, 9]);
+        // Annulation de la plus lointaine.
+        let cancelled = pool.cancel_queued(|j| j.key == (2, 0));
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].key, (1, 0));
+        assert_eq!(pool.in_flight(), 1);
+        assert_eq!(pool.cancelled(), 1);
+        assert_eq!(pool.submitted(), 3);
+        assert_eq!(pool.queued(), 1);
+    }
+
+    #[test]
     fn workers_produisent_les_memes_meshes_que_le_synchrone() {
         data();
         let mut pool = DistantLodWorkers::new(2);
@@ -263,6 +554,7 @@ mod tests {
                 revision: 11,
                 seed: 42,
                 dimension: Dimension::Overworld,
+                priority: 1,
             },
             LodJob {
                 key: (-2, 3),
@@ -270,6 +562,7 @@ mod tests {
                 revision: 12,
                 seed: 42,
                 dimension: Dimension::Overworld,
+                priority: 5,
             },
             LodJob {
                 key: (0, 0),
@@ -277,6 +570,7 @@ mod tests {
                 revision: 13,
                 seed: 7,
                 dimension: Dimension::Overworld,
+                priority: 0,
             },
         ];
         for job in jobs {
@@ -327,6 +621,7 @@ mod tests {
             revision: 1,
             seed: 42,
             dimension: Dimension::Nether,
+            priority: 0,
         };
         assert!(pool.submit_if_capacity(job, 2));
         assert_eq!(pool.in_flight(), 1);
@@ -372,6 +667,7 @@ mod tests {
                 revision,
                 seed: 42,
                 dimension: Dimension::Overworld,
+                priority: 0,
             }));
         }
         let submit_ms = t1.elapsed().as_secs_f64() * 1000.0;
@@ -403,9 +699,10 @@ mod tests {
                 revision: 1,
                 seed: 42,
                 dimension: Dimension::Overworld,
+                priority: i as i64,
             }));
         }
-        // Aucun drain : `Drop` doit fermer le canal puis joindre les threads
+        // Aucun drain : `Drop` doit fermer la file puis joindre les threads
         // sans blocage (les résultats en attente sont simplement abandonnés).
         drop(pool);
     }

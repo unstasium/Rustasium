@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Moteur : file LOD lointaine priorisée, annulation et éviction des tâches obsolètes
+- **File priorisée** (`world/lod_worker.rs`) : `LodJob::priority` (plus petit =
+  plus urgent, ex æquo FIFO par numéro de séquence) ; les workers prennent la
+  meilleure tâche de la file au lieu d'un canal FIFO. `SubmitOutcome`
+  (`Accepted`/`Replaced`/`Rejected`) et `DistantLodWorkers::submit_prioritized`
+  remplacent la pire tâche **encore en file** par une plus urgente quand le
+  plafond de tâches en vol est atteint ; `cancel_queued` retire les tâches
+  devenues obsolètes avant calcul ; `reprioritize_queued` recalcule les
+  priorités quand le centre change ; compteurs `cancelled`/`evicted`/`queued`.
+  File `Vec<QueuedJob>` avec `Condvar` (capacité bornée par l'appelant) ;
+  `Drop` ferme la file et réveille les workers.
+- **Rendu LOD** (`render/lod_render.rs`) : priorité de Chebyshev
+  `distant_job_priority` (anneau croissant, contrairement à la distance² qui
+  inversait coins et côtés) ; à chaque frame, annulation des tâches devenues
+  obsolètes (graine/dimension/révision/stride changés, chunk chargé, hors
+  rayon), repriorisation si le centre a changé, et soumission avec éviction de
+  la pire tâche en attente (`pending_distant` nettoyé des jobs annulés/évincés).
+  Les tâches déjà en cours ne sont pas interrompues (écart documenté : pas de
+  jeton coopératif dans `build_worldgen_column_lod`).
+- **Tests** : `file_prioritaire_fifo_annulation_et_eviction` (ordre, annulation,
+  éviction/repriorisation, compteurs), `priorite_chebyshev_par_anneau_croissant`
+  (tout l'anneau 5 devant l'anneau 6) ; suites `lod` et `lod_worker` vertes
+  (24 passés + 3 ignorés), calcul worker inchangé bit à bit vs synchrone.
+
 ### Véhicules : attaque au clic gauche, dégâts/destruction fidèles et secousse de rendu
 - **Dégâts des véhicules** (`world/vehicle.rs`) : champs `hurt_time` (10 ticks,
   décrémenté par tick), `hurt_dir` (défaut `1`, inversé à chaque coup),
