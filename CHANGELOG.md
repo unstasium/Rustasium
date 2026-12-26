@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Pêche : particules `FISHING`/`BUBBLE`/`SPLASH`, `catchingFish` fidèle et pitch d'éclaboussure
+- **Particules** (`render/particles.rs`, `world/fishing.rs`) : nouveau type
+  `ParticleKind::Fishing` (`WakeParticle`, `ParticleTypes.FISHING`, frames
+  `splash_0..3`, taille 0,2..0,4, durée `8/(r·0,8+0,2)`, gravité nulle,
+  friction 0,98) ; `FishingHook.catchingFish` émet les paquets Vanilla
+  `BUBBLE`/`FISHING`/`SPLASH` (approche : deux `FISHING` par tick le long de
+  `fishAngle` + `BUBBLE` 15 % ; attente : `SPLASH` probabilistes `f5` à
+  `2+rand(2)` particules ; touche : 6 `BUBBLE` + 6 `FISHING`), avec contrôle du
+  bloc d'eau sous chaque point d'effet et dispersions gaussiennes client de
+  `ClientPacketListener` sur un flux visuel séparé (`fx_rng`, aucun tirage
+  supplémentaire sur le PRNG de jeu).
+- **Tick fidèle** : ordre Java `nibble → timeUntilHooked → timeUntilLured`,
+  `fishAngle += triangle(0, 9.188)`, tirage `SPLASH` (`f6`, `f7`,
+  `nextInt(2)`), `nibble = nextInt(20, 40)` et pitch Vanilla du son de touche
+  `1 + (rand − rand) × 0,4` (`bite_sound_pitch`).
+- **Câblage app** (`app/mobs.rs::tick_fishing`) : `take_particles()` →
+  `ParticleSystem::spawn_with_velocity`, son `entity.fishing_bobber.splash`
+  joué via `play_at_varied` avec le pitch calculé.
+- **Flottaison** (`world/fishing.rs`) : la surface visée est le haut de la
+  colonne d'eau contiguë (`top + 8/9`) au lieu du haut du bloc local, ce qui
+  stabilise le bouchon lorsqu'il entre dans l'eau à grande vitesse.
+- **Écarts documentés** : `fish_angle`, file de particules et pitch de touche
+  non persistés dans `entities.json`.
+- **Tests** : `particules_bulle_sillage_eclaboussure_et_pitch`,
+  `particules_respectent_le_bloc_d_eau_du_monde`, suite
+  `world::fishing::tests` (19 verts), suite `fishing` (23 verts), et
+  `render::particles::tests` (28 verts, 1 ignoré).
+
 ### Moteur : particules — tick sans allocation de traînée et extraction GPU réutilisable
 - **Tick** (`render/particles.rs`) : les étincelles de traînée des feux
   d'artifice (`SparkParticle.tick`) sont engendrées directement dans le

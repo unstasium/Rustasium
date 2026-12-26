@@ -8079,14 +8079,35 @@ impl App {
         }
         // `FishingHook.catchingFish` : `FISHING_BOBBER_SPLASH` au moment où le
         // poisson mord (`Bite` = fin de `timeUntilHooked`). Pitch Vanilla
-        // `1,0 + (rand − rand) × 0,4`.
+        // `1,0 + (rand − rand) × 0,4` calculé par `catching_fish` sur le PRNG
+        // du bouchon.
         if events.iter().any(|e| matches!(e, FishingEvent::Bite)) {
+            let pitch = self.worlds.fishing.bite_sound_pitch();
             if let Some(audio) = &mut self.audio {
                 let pos = self.worlds.fishing.bobber_pos;
-                audio.play_at(
+                audio.play_at_varied(
                     crate::audio::SoundEvent::FishingBobberSplash,
                     [pos.x, pos.y, pos.z],
+                    1.0,
+                    pitch,
                 );
+            }
+        }
+        // Particules `FISHING`/`BUBBLE`/`SPLASH` de `catchingFish` (issues du
+        // flux visuel séparé du bouchon) → `ParticleSystem` du renderer.
+        let fishing_particles = self.worlds.fishing.take_particles();
+        if let Some(renderer) = &mut self.renderer {
+            use crate::render::particles::ParticleKind;
+            let particles = renderer.particles_mut();
+            for p in fishing_particles {
+                let kind = match p.kind {
+                    crate::world::fishing::FishingParticleKind::Bubble => ParticleKind::Bubble,
+                    crate::world::fishing::FishingParticleKind::Fishing => {
+                        ParticleKind::Fishing
+                    }
+                    crate::world::fishing::FishingParticleKind::Splash => ParticleKind::Splash,
+                };
+                particles.spawn_with_velocity(kind, p.position, p.velocity);
             }
         }
         self.worlds.fishing_events.extend(events);

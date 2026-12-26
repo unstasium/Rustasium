@@ -101,6 +101,8 @@ pub enum ParticleKind {
     Splash,
     /// Bulle d'eau : `BubbleParticle`.
     Bubble,
+    /// Sillage de pêche : `WakeParticle` (`ParticleTypes.FISHING`).
+    Fishing,
     /// Fumée : `SmokeParticle`.
     Smoke,
     /// Grosse fumée : `LargeSmokeParticle`.
@@ -310,6 +312,18 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: -0.05, // +0.002/tick via -0.04·(-0.05)
             friction: 0.85,
+            curve: SizeCurve::Constant,
+        },
+        // `WakeParticle` (`ParticleTypes.FISHING`) : vitesse passée reprise
+        // telle quelle (`xd/yd/zd`), gravité nulle, `friction 0.98`,
+        // `quadSize` par défaut `0.1·(r·0.5+0.5)·2`, durée
+        // `8 / (r·0.8 + 0.2)`. `setSize(0.01)` ne modifie pas `quadSize`.
+        Fishing => KindSpec {
+            lifetime: (8, 40),
+            size: (0.2, 0.4),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: DEFAULT_FRICTION,
             curve: SizeCurve::Constant,
         },
         // `BaseAshSmokeParticle` (scale 1.0) : `gravity -0.1`, `friction 0.96`,
@@ -2115,6 +2129,8 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         ExplosionEmitter => &["explosion_0"],
         Splash => &["splash_0"],
         Bubble => &["bubble"],
+        // `fishing.json` : splash_0..splash_3 (`setSpriteFromAge`).
+        Fishing => &["splash_0", "splash_1", "splash_2", "splash_3"],
         // `smoke.json` / `large_smoke.json` : generic_7 → generic_0.
         Smoke | LargeSmoke => &[
             "generic_7",
@@ -3173,6 +3189,7 @@ mod tests {
             ParticleKind::Explosion,
             ParticleKind::Splash,
             ParticleKind::Bubble,
+            ParticleKind::Fishing,
             ParticleKind::Smoke,
             ParticleKind::LargeSmoke,
             ParticleKind::Flame,

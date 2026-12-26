@@ -33,13 +33,23 @@
 // résolus par l'app (les entités vivent dans `App`) ; la ligne ne remonte que
 // si la cible reste à portée du bouchon, sinon l'état redevient `FLYING`.
 //
+// `FishingHook.catchingFish` : l'attente, l'approche et la fenêtre de touche
+// suivent l'ordre et les tirages Java (probabilité d'éclaboussure `f5`,
+// `fishAngle += triangle(0, 9.188)`, contrôle du bloc d'eau sous chaque point
+// d'effet, `nibble = nextInt(20, 40)`, pitch du son d'éclaboussure
+// `1 + (rand − rand) × 0,4`). Les particules `FISHING` (`WakeParticle`),
+// `BUBBLE` et `SPLASH` sont accumulées dans une file pure (`FishingParticle`,
+// `take_particles`) avec les dispersions gaussiennes client de
+// `ClientPacketListener.handleParticleEvent` sur un flux visuel séparé (aucun
+// tirage supplémentaire sur le PRNG de jeu) ; `app::mobs::tick_fishing` les
+// injecte dans le `ParticleSystem`.
+//
 // Écarts restants documentés : collision du bouchon approchée par une boîte
 // `0,25` sur les blocs pleins (pas de formes fines) ; test d'accroche par
-// proximité du point bouchon (pas de raycast swept exact) ; pas de particules
-// `FISHING`/`BUBBLE`/`SPLASH` ; la canne changée en main n'est pas vérifiée par
-// ce module (l'app peut remonter via `reel_in`) ; vitesse, état de vol et
-// entité ferrée non persistés dans `entities.json` (un bouchon rechargé reste
-// ancré à sa position sauvegardée).
+// proximité du point bouchon (pas de raycast swept exact) ; la canne changée
+// en main n'est pas vérifiée par ce module (l'app peut remonter via `reel_in`) ;
+// angle `fishAngle`, file de particules et pitch de touche non persistés dans
+// `entities.json` (un bouchon rechargé repart avec un angle nul).
 //
 // ## Règles Vanilla (1.20.1) reprises
 //
@@ -197,6 +207,26 @@ pub enum ReelKind {
     Empty,
 }
 
+/// Type de particule `FishingHook.catchingFish` (Vanilla `ParticleTypes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FishingParticleKind {
+    /// `ParticleTypes.BUBBLE` (`BubbleParticle`).
+    Bubble,
+    /// `ParticleTypes.FISHING` (`WakeParticle`).
+    Fishing,
+    /// `ParticleTypes.SPLASH` (`SplashParticle`).
+    Splash,
+}
+
+/// Particule de pêche prête à être injectée dans le `ParticleSystem` de rendu
+/// (position et vitesse déjà résolues comme côté client Vanilla).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FishingParticle {
+    pub kind: FishingParticleKind,
+    pub position: Vector3<f32>,
+    pub velocity: Vector3<f32>,
+}
+
 /// Événements de pêche (son, particules, HUD) pour l'application.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FishingEvent {
@@ -277,6 +307,16 @@ pub struct FishingState {
     pub last_category: Option<FishingCategory>,
     /// Entité ferrée (`FishingHook.hookedIn`), `None` = état `FLYING`/`BOBBING`.
     pub hooked_entity: Option<HookedEntityKind>,
+    /// `FishingHook.fishAngle` (degrés) : direction de l'approche du poisson.
+    pub fish_angle: f32,
+    /// Flux visuel séparé (gaussiennes des paquets de particules client) :
+    /// ne touche jamais au PRNG de jeu `rng`.
+    fx_rng: u32,
+    /// Particules émises depuis le dernier drainage (`take_particles`).
+    pending_particles: Vec<FishingParticle>,
+    /// Dernier pitch du son `entity.fishing_bobber.splash`
+    /// (`1 + (rand − rand) × 0,4`), lu par l'app au moment de `Bite`.
+    bite_sound_pitch: f32,
 }
 
 impl Default for FishingState {
@@ -310,6 +350,10 @@ impl FishingState {
             rng: if seed == 0 { 0xA5A5_5A5A } else { seed },
             last_category: None,
             hooked_entity: None,
+            fish_angle: 0.0,
+            fx_rng: if seed == 0 { 0x9E37_79B9 } else { seed ^ 0x85EB_CA6B },
+            pending_particles: Vec::new(),
+            bite_sound_pitch: 1.0,
         }
     }
 
@@ -559,10 +603,11 @@ impl FishingState {
         let in_water = block_at_bobber(world, &self.bobber_pos) == BLOCK_WATER;
         if in_water {
             self.in_open_water = open_water(world, &self.bobber_pos);
+            self.catching_fish(Some(world))
         } else {
             self.in_open_water = false;
+            Vec::new()
         }
-        self.tick_with_water(in_water)
     }
 
     /// Physique d'un tick (`FishingHook.tick`). Renvoie `true` si le bouchon
@@ -581,12 +626,14 @@ impl FishingState {
             let bx = self.bobber_pos.x.floor();
             let by = self.bobber_pos.y.floor();
             let bz = self.bobber_pos.z.floor();
-            let fluid_height = if in_water {
-                water_fluid_height(world, bx as i32, by as i32, bz as i32)
+            // Colonne d'eau : la surface visée est le haut de la colonne
+            // d'eau contiguë (`top + 8/9`), pas le haut du bloc local quand
+            // le bouchon est immergé profondément (stabilité de la flottaison).
+            let surface = if in_water {
+                water_surface_height(world, bx as i32, by as i32, bz as i32)
             } else {
-                0.0
+                by
             };
-            let surface = by + fluid_height;
             let mut d0 = self.bobber_pos.y + self.bobber_velocity.y - surface;
             if d0.abs() < 0.01 {
                 d0 += d0.signum() * 0.1;
@@ -672,37 +719,13 @@ impl FishingState {
         (on_ground, horizontal)
     }
 
-    /// Un tick sans monde (tests, serveur sans chunks chargés).
+    /// Un tick sans monde (tests, serveur sans chunks chargés). Le bloc sous
+    /// chaque point d'effet est considéré comme de l'eau.
     pub fn tick_with_water(&mut self, in_water: bool) -> Vec<FishingEvent> {
         if !self.cast || !in_water || self.hooked_entity.is_some() {
             return Vec::new();
         }
-        let mut events = Vec::new();
-
-        if self.wait_ticks > 0 {
-            self.wait_ticks -= 1;
-            if self.wait_ticks == 0 {
-                // `timeUntilLured <= 0` → `timeUntilHooked = nextInt(20, 80)`.
-                self.bite_ticks = self.roll_bite_ticks();
-                events.push(FishingEvent::Splash);
-            }
-        } else if self.bite_ticks > 0 {
-            self.bite_ticks -= 1;
-            if self.bite_ticks == 0 {
-                // Fin de l'approche : éclaboussure, `nibble = nextInt(20, 40)`.
-                self.nibble_ticks = self.roll_nibble_ticks();
-                events.push(FishingEvent::Bite);
-            }
-        } else if self.nibble_ticks > 0 {
-            // Le poisson s'échappe si le joueur ne ferre pas dans la fenêtre :
-            // `timeUntilLured = 0` puis nouveau tirage au tick suivant.
-            self.nibble_ticks -= 1;
-            if self.nibble_ticks == 0 {
-                self.wait_lure = self.lure;
-                self.wait_ticks = self.roll_wait_ticks();
-            }
-        }
-        events
+        self.catching_fish(None)
     }
 
     /// Ferre et remonte le butin. `None` si la touche n'est pas en cours.
@@ -874,6 +897,221 @@ impl FishingState {
         self.bobber_out_of_water = 0;
         self.bobber_life = 0;
         self.hooked_entity = None;
+        self.fish_angle = 0.0;
+        self.pending_particles.clear();
+    }
+
+    /// Pitch du dernier son d'éclaboussure de touche
+    /// (`1 + (rand − rand) × 0,4`, `FishingHook.catchingFish`).
+    pub fn bite_sound_pitch(&self) -> f32 {
+        self.bite_sound_pitch
+    }
+
+    /// Drains les particules de pêche accumulées depuis le dernier appel.
+    pub fn take_particles(&mut self) -> Vec<FishingParticle> {
+        std::mem::take(&mut self.pending_particles)
+    }
+
+    /// `ServerLevel.sendParticles` + `ClientPacketListener.handleParticleEvent` :
+    /// `count == 0` envoie une particule à la position exacte avec la vitesse
+    /// `maxSpeed × (xDist, yDist, zDist)` ; `count > 0` tire pour chaque
+    /// particule 3 gaussiennes d'offset puis 3 gaussiennes de vitesse.
+    #[allow(clippy::too_many_arguments)]
+    fn send_particle_packet(
+        &mut self,
+        kind: FishingParticleKind,
+        x: f32,
+        y: f32,
+        z: f32,
+        count: i32,
+        x_dist: f32,
+        y_dist: f32,
+        z_dist: f32,
+        max_speed: f32,
+    ) {
+        if count <= 0 {
+            self.pending_particles.push(FishingParticle {
+                kind,
+                position: Vector3::new(x, y, z),
+                velocity: Vector3::new(
+                    max_speed * x_dist,
+                    max_speed * y_dist,
+                    max_speed * z_dist,
+                ),
+            });
+            return;
+        }
+        for _ in 0..count {
+            let dx = crate::entity::next_gaussian(&mut self.fx_rng) * x_dist;
+            let dy = crate::entity::next_gaussian(&mut self.fx_rng) * y_dist;
+            let dz = crate::entity::next_gaussian(&mut self.fx_rng) * z_dist;
+            let vx = crate::entity::next_gaussian(&mut self.fx_rng) * max_speed;
+            let vy = crate::entity::next_gaussian(&mut self.fx_rng) * max_speed;
+            let vz = crate::entity::next_gaussian(&mut self.fx_rng) * max_speed;
+            self.pending_particles.push(FishingParticle {
+                kind,
+                position: Vector3::new(x + dx, y + dy, z + dz),
+                velocity: Vector3::new(vx, vy, vz),
+            });
+        }
+    }
+
+    /// `FishingHook.catchingFish` (1.20.1, l. 276-347) : avance l'attente,
+    /// l'approche ou la fenêtre de touche et émet les particules/sons.
+    /// `world == None` (tests purs) considère le bloc sous chaque point
+    /// d'effet comme de l'eau.
+    fn catching_fish(&mut self, world: Option<&World>) -> Vec<FishingEvent> {
+        let mut events = Vec::new();
+        let is_water = |x: f32, y: f32, z: f32| -> bool {
+            match world {
+                Some(w) => {
+                    w.get_block_world(x.floor() as i32, y.floor() as i32, z.floor() as i32)
+                        == BLOCK_WATER
+                }
+                None => true,
+            }
+        };
+        // Java : `if (this.nibble > 0) { --nibble; ... }`
+        if self.nibble_ticks > 0 {
+            self.nibble_ticks -= 1;
+            if self.nibble_ticks == 0 {
+                self.wait_lure = self.lure;
+                self.wait_ticks = self.roll_wait_ticks();
+            }
+            return events;
+        }
+        if self.bite_ticks > 0 {
+            self.bite_ticks -= 1;
+            if self.bite_ticks > 0 {
+                // `fishAngle += random.triangle(0.0, 9.188)`
+                let r1 = crate::entity::rand01(&mut self.rng);
+                let r2 = crate::entity::rand01(&mut self.rng);
+                self.fish_angle += (r1 - r2) * 9.188;
+                let f = self.fish_angle.to_radians();
+                let f1 = f.sin();
+                let f2 = f.cos();
+                let d0 = self.bobber_pos.x
+                    + f1 * self.bite_ticks as f32 * 0.1;
+                let d1 = self.bobber_pos.y.floor() + 1.0;
+                let d2 = self.bobber_pos.z
+                    + f2 * self.bite_ticks as f32 * 0.1;
+                if is_water(d0, d1 - 1.0, d2) {
+                    if crate::entity::rand01(&mut self.rng) < 0.15 {
+                        self.send_particle_packet(
+                            FishingParticleKind::Bubble,
+                            d0,
+                            d1 - 0.1,
+                            d2,
+                            1,
+                            f1,
+                            0.1,
+                            f2,
+                            0.0,
+                        );
+                    }
+                    let f3 = f1 * 0.04;
+                    let f4 = f2 * 0.04;
+                    self.send_particle_packet(
+                        FishingParticleKind::Fishing,
+                        d0,
+                        d1,
+                        d2,
+                        0,
+                        f4,
+                        0.01,
+                        -f3,
+                        1.0,
+                    );
+                    self.send_particle_packet(
+                        FishingParticleKind::Fishing,
+                        d0,
+                        d1,
+                        d2,
+                        0,
+                        -f4,
+                        0.01,
+                        f3,
+                        1.0,
+                    );
+                }
+            } else {
+                // Fin de `timeUntilHooked` : son d'éclaboussure + particules.
+                let r1 = crate::entity::rand01(&mut self.rng);
+                let r2 = crate::entity::rand01(&mut self.rng);
+                self.bite_sound_pitch = 1.0 + (r1 - r2) * 0.4;
+                let d3 = self.bobber_pos.y + 0.5;
+                // `getBbWidth()` de `FishingHook` = 0.25 → `(int)(1 + 0.25·20)` = 6.
+                let count = (1.0 + 0.25 * 20.0) as i32;
+                self.send_particle_packet(
+                    FishingParticleKind::Bubble,
+                    self.bobber_pos.x,
+                    d3,
+                    self.bobber_pos.z,
+                    count,
+                    0.25,
+                    0.0,
+                    0.25,
+                    0.2,
+                );
+                self.send_particle_packet(
+                    FishingParticleKind::Fishing,
+                    self.bobber_pos.x,
+                    d3,
+                    self.bobber_pos.z,
+                    count,
+                    0.25,
+                    0.0,
+                    0.25,
+                    0.2,
+                );
+                self.nibble_ticks = self.roll_nibble_ticks();
+                events.push(FishingEvent::Bite);
+            }
+            return events;
+        }
+        if self.wait_ticks > 0 {
+            self.wait_ticks -= 1;
+            let mut f5 = 0.15f32;
+            if self.wait_ticks < 20 {
+                f5 += (20 - self.wait_ticks) as f32 * 0.05;
+            } else if self.wait_ticks < 40 {
+                f5 += (40 - self.wait_ticks) as f32 * 0.02;
+            } else if self.wait_ticks < 60 {
+                f5 += (60 - self.wait_ticks) as f32 * 0.01;
+            }
+            if crate::entity::rand01(&mut self.rng) < f5 {
+                let angle = crate::entity::rand01(&mut self.rng) * 360.0;
+                let radius = 25.0 + crate::entity::rand01(&mut self.rng) * 35.0;
+                let f6 = angle.to_radians();
+                let d4 = self.bobber_pos.x + f6.sin() * radius * 0.1;
+                let d5 = self.bobber_pos.y.floor() + 1.0;
+                let d6 = self.bobber_pos.z + f6.cos() * radius * 0.1;
+                if is_water(d4, d5 - 1.0, d6) {
+                    let count = 2 + crate::entity::rand_int(&mut self.rng, 2) as i32;
+                    self.send_particle_packet(
+                        FishingParticleKind::Splash,
+                        d4,
+                        d5,
+                        d6,
+                        count,
+                        0.1,
+                        0.0,
+                        0.1,
+                        0.0,
+                    );
+                }
+            }
+            if self.wait_ticks == 0 {
+                self.fish_angle = crate::entity::rand01(&mut self.rng) * 360.0;
+                self.bite_ticks = self.roll_bite_ticks();
+                events.push(FishingEvent::Splash);
+            }
+            return events;
+        }
+        // `else` Vanilla : tirage d'une nouvelle attente (Lure appliquée).
+        self.wait_lure = self.lure;
+        self.wait_ticks = self.roll_wait_ticks();
+        events
     }
 }
 
@@ -1006,17 +1244,20 @@ fn bobber_collides(world: &World, p: Vector3<f32>) -> bool {
     false
 }
 
-/// `FluidState.getHeight` de l'eau : 1,0 si le bloc au-dessus est aussi de
-/// l'eau (colonne pleine), sinon hauteur de surface `8/9` (`FlowingFluid`).
-fn water_fluid_height(world: &World, x: i32, y: i32, z: i32) -> f32 {
+/// Surface absolue de la colonne d'eau contiguë contenant `(x, y, z)` : haut
+/// du dernier bloc d'eau + `8/9` (`FlowingFluid.getHeight` d'un sommet de
+/// colonne). `0` si le bloc n'est pas de l'eau.
+fn water_surface_height(world: &World, x: i32, y: i32, z: i32) -> f32 {
     if block_at(world, &Vector3::new(x as f32, y as f32, z as f32)) != BLOCK_WATER {
         return 0.0;
     }
-    if block_at(world, &Vector3::new(x as f32, (y + 1) as f32, z as f32)) == BLOCK_WATER {
-        1.0
-    } else {
-        WATER_SURFACE_HEIGHT
+    let mut top = y;
+    while block_at(world, &Vector3::new(x as f32, (top + 1) as f32, z as f32))
+        == BLOCK_WATER
+    {
+        top += 1;
     }
+    top as f32 + WATER_SURFACE_HEIGHT
 }
 
 fn block_at(world: &World, pos: &Vector3<f32>) -> u16 {
@@ -1512,6 +1753,129 @@ mod tests {
         let caught = f.catch_with_rod_meta(&mut rod, None, &mut rng).expect("prise");
         assert!(!caught.loot.is_empty());
         assert!(!f.cast);
+    }
+
+    #[test]
+    fn particules_bulle_sillage_eclaboussure_et_pitch() {
+        data();
+        // Approche : `timeUntilHooked > 0` émet deux `FISHING` (count 0,
+        // vitesses `(f4, 0.01, -f3)` et `(-f4, 0.01, f3)`), plus parfois une
+        // `BUBBLE` (probabilité 0,15) ; sans aucun tirage sur le PRNG de jeu
+        // pour les gaussiennes client (flux visuel séparé).
+        let mut f = FishingState::new(0, 0, 7);
+        f.start_cast(Vector3::new(0.5, 63.5, 0.5));
+        f.wait_ticks = 0;
+        f.bite_ticks = 2;
+        f.fish_angle = 0.0;
+        let rng_before = f.rng;
+        let events = f.tick_with_water(true);
+        assert!(events.is_empty());
+        assert_eq!(f.bite_ticks, 1);
+        let parts = f.take_particles();
+        let fishing: Vec<_> = parts
+            .iter()
+            .filter(|p| p.kind == FishingParticleKind::Fishing)
+            .collect();
+        assert_eq!(fishing.len(), 2, "deux particules FISHING par tick d'approche");
+        let f1 = f.fish_angle.to_radians().sin();
+        let f2 = f.fish_angle.to_radians().cos();
+        let expected_speed = f2 * 0.04;
+        let expected_x = 0.5 + f1 * 1.0 * 0.1;
+        let expected_z = 0.5 + f2 * 1.0 * 0.1;
+        assert!(fishing.iter().all(|p| (p.position.x - expected_x).abs() < 1.0e-5));
+        assert!(fishing.iter().all(|p| (p.position.z - expected_z).abs() < 1.0e-5));
+        assert!(fishing.iter().all(|p| (p.velocity.y - 0.01).abs() < 1.0e-5));
+        assert!(
+            (fishing[0].velocity.x - expected_speed).abs() < 1.0e-4
+                && (fishing[1].velocity.x + expected_speed).abs() < 1.0e-4
+        );
+        // Le PRNG de jeu a fait : triangle (2 tirages) + nextFloat 0,15 (1 tirage).
+        assert_ne!(f.rng, rng_before);
+        assert!(parts.iter().all(|p| !p.position.x.is_nan()));
+
+        // Touche : `nibble = nextInt(20, 40)`, son `1 + (rand−rand)*0.4`,
+        // 6 `BUBBLE` + 6 `FISHING` centrées sur le bouchon (+0,5 en Y).
+        let mut g = FishingState::new(0, 0, 11);
+        g.start_cast(Vector3::new(2.5, 64.5, 3.5));
+        g.wait_ticks = 0;
+        g.bite_ticks = 1;
+        let events = g.tick_with_water(true);
+        assert_eq!(events, vec![FishingEvent::Bite]);
+        assert!(g.is_biting());
+        assert!((MIN_NIBBLE_TICKS..=MAX_NIBBLE_TICKS).contains(&g.nibble_ticks));
+        assert!((0.6 - 1.0e-4..=1.4 + 1.0e-4).contains(&g.bite_sound_pitch()));
+        let parts = g.take_particles();
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|p| p.kind == FishingParticleKind::Bubble)
+                .count(),
+            6
+        );
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|p| p.kind == FishingParticleKind::Fishing)
+                .count(),
+            6
+        );
+        for p in &parts {
+            assert!((p.position.y - 65.0).abs() < 1.0);
+            assert!(p.velocity.y.abs() <= 0.8, "vitesse maxSpeed 0,2 × gaussienne");
+        }
+
+        // Attente : les éclaboussures `SPLASH` sont probabilistes (`f5`) et
+        // toutes les particules générées sont retirées par `take_particles`.
+        let mut h = FishingState::new(0, 0, 3);
+        h.start_cast(Vector3::new(0.5, 63.5, 0.5));
+        h.wait_ticks = 25;
+        let mut saw_splash = false;
+        for _ in 0..25 {
+            h.tick_with_water(true);
+            for p in h.take_particles() {
+                if p.kind == FishingParticleKind::Splash {
+                    saw_splash = true;
+                }
+            }
+        }
+        assert!(saw_splash, "des SPLASH pendant l'attente");
+        assert_eq!(h.wait_ticks, 0);
+        assert!(h.bite_ticks > 0, "approche armée à la fin de l'attente");
+    }
+
+    #[test]
+    fn particules_respectent_le_bloc_d_eau_du_monde() {
+        data();
+        let mut world = empty_world();
+        // Bouchon hors d'une nappe d'eau : aucun `FISHING` n'est émis car le
+        // bloc sous le point d'effet n'est pas de l'eau.
+        let mut f = FishingState::new(0, 0, 7);
+        f.start_cast(Vector3::new(10.5, 70.5, 10.5));
+        f.wait_ticks = 0;
+        f.bite_ticks = 2;
+        f.tick_with_owner(&world, None);
+        assert!(f.take_particles().is_empty());
+
+        // Même tick avec l'eau sous le bouchon : deux `FISHING`.
+        for x in 14..=17 {
+            for z in 14..=17 {
+                for y in 68..=70 {
+                    set_water(&mut world, x, y, z);
+                }
+            }
+        }
+        let mut g = FishingState::new(0, 0, 7);
+        g.start_cast(Vector3::new(15.5, 70.5, 15.5));
+        g.wait_ticks = 0;
+        g.bite_ticks = 2;
+        g.tick_with_owner(&world, None);
+        assert_eq!(
+            g.take_particles()
+                .iter()
+                .filter(|p| p.kind == FishingParticleKind::Fishing)
+                .count(),
+            2
+        );
     }
 
     #[test]
