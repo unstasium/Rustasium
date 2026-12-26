@@ -38,8 +38,44 @@ pub struct Render {
 
 static RENDER: OnceLock<HashMap<u16, Render>> = OnceLock::new();
 
+// Table dense indexée par ID de bloc : le mesher et la lumière interrogent
+// `is_opaque`/`is_full_cube`/`tint` des dizaines de fois par face visible ;
+// un hachage `HashMap` (SipHash) par appel dominait le coût du maillage.
+const F_FULL_CUBE: u8 = 1 << 0;
+const F_OPAQUE: u8 = 1 << 1;
+const F_TRANSPARENT: u8 = 1 << 2;
+const F_MODEL: u8 = 1 << 3;
+
+struct DenseRegistry {
+    flags: Vec<u8>,
+    tints: Vec<[[f32; 3]; 3]>,
+}
+
+static DENSE: OnceLock<DenseRegistry> = OnceLock::new();
+
 /// Enregistre la classification de rendu (appelé une fois au démarrage).
 pub fn set_registry(map: HashMap<u16, Render>) {
+    let max_id = map.keys().copied().max().map_or(0, |m| m as usize);
+    let mut flags = vec![0u8; max_id + 1];
+    let mut tints = vec![[[1.0f32; 3]; 3]; max_id + 1];
+    for (&id, r) in &map {
+        let mut bits = 0u8;
+        if r.full_cube {
+            bits |= F_FULL_CUBE;
+        }
+        if r.opaque {
+            bits |= F_OPAQUE;
+        }
+        if r.transparent {
+            bits |= F_TRANSPARENT;
+        }
+        if matches!(r.kind, Kind::Model) {
+            bits |= F_MODEL;
+        }
+        flags[id as usize] = bits;
+        tints[id as usize] = r.tint;
+    }
+    let _ = DENSE.set(DenseRegistry { flags, tints });
     let _ = RENDER.set(map);
 }
 
@@ -54,40 +90,47 @@ pub fn get(id: u16) -> Option<&'static Render> {
 }
 
 #[inline]
+fn dense_flag(id: u16, flag: u8) -> bool {
+    if let Some(d) = DENSE.get() {
+        return d.flags.get(id as usize).is_some_and(|bits| bits & flag != 0);
+    }
+    false
+}
+
+#[inline]
 pub fn is_full_cube(id: u16) -> bool {
-    get(id).map(|r| r.full_cube).unwrap_or(false)
+    dense_flag(id, F_FULL_CUBE)
 }
 
 #[inline]
 pub fn has_model(id: u16) -> bool {
-    matches!(get(id).map(|r| r.kind), Some(Kind::Model))
+    dense_flag(id, F_MODEL)
 }
 
 #[inline]
 pub fn is_opaque(id: u16) -> bool {
-    get(id).map(|r| r.opaque).unwrap_or(false)
+    dense_flag(id, F_OPAQUE)
 }
 
 #[inline]
 pub fn is_transparent(id: u16) -> bool {
-    get(id).map(|r| r.transparent).unwrap_or(false)
+    dense_flag(id, F_TRANSPARENT)
 }
 
 #[inline]
 pub fn is_cutout(id: u16) -> bool {
-    match get(id) {
-        Some(r) => matches!(r.kind, Kind::Model) || !r.opaque,
-        None => false,
-    }
+    dense_flag(id, F_MODEL) || (dense_flag(id, F_OPAQUE) == false && get(id).is_some())
 }
 
 /// Teinte d'une face (0=top, 1=side, 2=bottom).
 #[inline]
 pub fn tint(id: u16, face_idx: usize) -> [f32; 3] {
-    match get(id) {
-        Some(r) => r.tint[face_idx.min(2)],
-        None => [1.0, 1.0, 1.0],
+    if let Some(d) = DENSE.get() {
+        if let Some(t) = d.tints.get(id as usize) {
+            return t[face_idx.min(2)];
+        }
     }
+    get(id).map(|r| r.tint[face_idx.min(2)]).unwrap_or([1.0, 1.0, 1.0])
 }
 
 /// Nom de la texture d'icône (face du dessus) d'un bloc.
@@ -115,23 +158,23 @@ pub enum RenderLayer {
 }
 
 
-/// Couche Vanilla d'un bloc (cache par id).
+/// Couche Vanilla d'un bloc (table dense par id, construite à la première
+/// utilisation quand les données Prismarine sont chargées).
 pub fn block_layer(id: u16) -> RenderLayer {
-    static CACHE: OnceLock<Mutex<HashMap<u16, RenderLayer>>> = OnceLock::new();
-    if crate::minecraft_data::block_count() == 0 {
+    static TABLE: OnceLock<Vec<RenderLayer>> = OnceLock::new();
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
         return RenderLayer::Solid;
     }
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some(&layer) = map.get(&id) {
-            return layer;
-        }
-    }
-    let layer = layer_for_name(crate::minecraft_data::block_name(id));
-    if let Ok(mut map) = cache.lock() {
-        map.insert(id, layer);
-    }
-    layer
+    let table = TABLE.get_or_init(|| {
+        (0..crate::minecraft_data::block_count())
+            .map(|id| layer_for_name(crate::minecraft_data::block_name(id as u16)))
+            .collect()
+    });
+    table
+        .get(id as usize)
+        .copied()
+        .unwrap_or_else(|| layer_for_name(crate::minecraft_data::block_name(id)))
 }
 
 /// Couche d'un nom Prismarine (`ItemBlockRenderTypes` + suffixes).

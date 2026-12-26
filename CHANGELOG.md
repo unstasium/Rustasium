@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur : tables denses du registre de blocs (mesher ×2,2)
+- **Registre de rendu** (`registry.rs`) : `set_registry` construit des tables
+  denses indexées par ID de bloc (`DENSE` : drapeaux cube plein/opaque/
+  transparent/modèle et teintes par face) ; `is_full_cube`/`is_opaque`/
+  `is_transparent`/`has_model`/`is_cutout`/`tint` n'effectuent plus de hachage
+  `HashMap` (SipHash) par appel — le mesher consulte ces prédicats des dizaines
+  de fois par face visible et la lumière par cellule. Comportement inchangé
+  pour tout ID enregistré, repli `false`/teinte blanche sinon.
+- **Couche de rendu** (`registry::block_layer`) : table dense
+  `Vec<RenderLayer>` au lieu d'un `Mutex<HashMap>` global.
+- **Teinte biome** (`world/mesher/biome_color.rs::tint_class`) : table dense
+  `Vec<TintClass>` construite une seule fois au lieu d'un `Mutex<HashMap>`
+  verrouillé à chaque face candidate (`face_tint`), ce qui sérialisait aussi
+  les workers de maillage.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, ignoré) :
+  `GreedyMesher::mesh_column_sections` sur 16 colonnes 4×4 déjà générées
+  (meilleure de 3 passes), avant **23,09 ms/colonne** (369 ms), après
+  **10,37 ms/colonne** (166 ms), gain **×2,23** à nombre de quads identique
+  (84 717). Suites `world::mesher` (76 passés + 2 ignorés) et `registry` vertes.
+
 ### Biomes : `/fillbiome` et surcharges de biomes par chunk
 - **Stockage** (`world/chunk.rs`) : surcharges quart 4×4×4 par chunk
   (`biome_overrides`, vide par défaut, index local `(qy*4+qz)*4+qx`),

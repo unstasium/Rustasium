@@ -316,21 +316,22 @@ fn classify_block(name: &str) -> TintClass {
 /// Sans données Prismarine chargées, renvoie `None` sans figer le cache.
 #[inline]
 pub fn tint_class(block_id: u16) -> TintClass {
-    static CACHE: OnceLock<Mutex<HashMap<u16, TintClass>>> = OnceLock::new();
+    // Table dense construite une fois : `face_tint` est appelé pour chaque
+    // face visible candidate du mesher ; un `Mutex<HashMap>` global par appel
+    // sérialisait les workers de maillage et dominait le coût.
+    static TABLE: OnceLock<Vec<TintClass>> = OnceLock::new();
     if crate::minecraft_data::block_count() == 0 {
         return TintClass::None;
     }
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some(&class) = map.get(&block_id) {
-            return class;
-        }
-    }
-    let class = classify_block(crate::minecraft_data::block_name(block_id));
-    if let Ok(mut map) = cache.lock() {
-        map.insert(block_id, class);
-    }
-    class
+    let table = TABLE.get_or_init(|| {
+        (0..crate::minecraft_data::block_count())
+            .map(|id| classify_block(crate::minecraft_data::block_name(id as u16)))
+            .collect()
+    });
+    table
+        .get(block_id as usize)
+        .copied()
+        .unwrap_or_else(|| classify_block(crate::minecraft_data::block_name(block_id)))
 }
 
 /// Indice de face des teintes du registre (`[top, side, bottom]`), même
