@@ -25,6 +25,7 @@
 //   - l'état `isInWater` d'une entité est calculé à la capture via le monde
 //     (approximation pieds/mi-hauteur de `Mob::in_water`).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cgmath::{InnerSpace, Point3, Vector3};
@@ -211,18 +212,121 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
     }
 }
 
+/// Grille spatiale interne de l'`EntityView` (cases cubiques de 16 blocs —
+/// une requête de portée 16 ne visite qu'au plus 8 cases, entités insérées
+/// dans toutes les cases que leur AABB recouvre). Accélère les requêtes
+/// `for_each_in_aabb` des buts de ciblage (`findTarget`) et des alertes
+/// inter-mobs sans changer l'ordre d'itération d'origine (indices triés
+/// croissants).
+#[derive(Clone, Debug, Default)]
+struct EntityGrid {
+    cells: HashMap<(i32, i32, i32), Vec<u32>>,
+    /// AABB non finies ou démesurées : retournées par toutes les requêtes.
+    overflow: Vec<u32>,
+}
+
+const ENTITY_GRID_CELL: f32 = 16.0;
+/// Au-delà de ce nombre de cases par entité/requête, repli sur le balayage
+/// complet (borné en mémoire et en temps).
+const ENTITY_GRID_MAX_CELLS: usize = 4096;
+
+fn aabb_is_finite(aabb: &Aabb) -> bool {
+    aabb.min.x.is_finite()
+        && aabb.min.y.is_finite()
+        && aabb.min.z.is_finite()
+        && aabb.max.x.is_finite()
+        && aabb.max.y.is_finite()
+        && aabb.max.z.is_finite()
+}
+
+fn grid_cells_for_aabb(aabb: &Aabb) -> Option<((i32, i32, i32), (i32, i32, i32))> {
+    if !aabb_is_finite(aabb) {
+        return None;
+    }
+    let cell = |v: f32| (v / ENTITY_GRID_CELL).floor() as i32;
+    let lo = (cell(aabb.min.x), cell(aabb.min.y), cell(aabb.min.z));
+    let hi = (cell(aabb.max.x), cell(aabb.max.y), cell(aabb.max.z));
+    let count = (i64::from(hi.0) - i64::from(lo.0) + 1)
+        .max(1) as usize
+        * (i64::from(hi.1) - i64::from(lo.1) + 1).max(1) as usize
+        * (i64::from(hi.2) - i64::from(lo.2) + 1).max(1) as usize;
+    (count <= ENTITY_GRID_MAX_CELLS).then_some((lo, hi))
+}
+
+impl EntityGrid {
+    fn build(entities: &[EntitySnapshot]) -> Self {
+        let mut cells: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+        let mut overflow = Vec::new();
+        for (index, entity) in entities.iter().enumerate() {
+            let aabb = entity.aabb();
+            let Some((lo, hi)) = grid_cells_for_aabb(&aabb) else {
+                overflow.push(index as u32);
+                continue;
+            };
+            for x in lo.0..=hi.0 {
+                for y in lo.1..=hi.1 {
+                    for z in lo.2..=hi.2 {
+                        cells.entry((x, y, z)).or_default().push(index as u32);
+                    }
+                }
+            }
+        }
+        Self { cells, overflow }
+    }
+
+    fn candidates_into(&self, aabb: &Aabb, total: usize, out: &mut Vec<usize>) {
+        out.clear();
+        let Some((lo, hi)) = grid_cells_for_aabb(aabb) else {
+            out.extend(0..total);
+            return;
+        };
+        out.extend(self.overflow.iter().map(|&i| i as usize));
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                for z in lo.2..=hi.2 {
+                    if let Some(list) = self.cells.get(&(x, y, z)) {
+                        out.extend(list.iter().map(|&i| i as usize));
+                    }
+                }
+            }
+        }
+        // Ordre d'origine (les buckets sont déjà croissants, mais une entité
+        // peut apparaître dans plusieurs cases).
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
 /// Vue immuable des entités d'un tick + difficulté du monde (`Difficulty` :
 /// 0 Peaceful, 1 Easy, 2 Normal, 3 Hard).
 #[derive(Clone, Debug, Default)]
 pub struct EntityView {
     entities: Vec<EntitySnapshot>,
+    /// `EntityId` → indice dans `entities` (première occurrence).
+    by_id: HashMap<EntityId, usize>,
+    /// Indices des snapshots joueur (`EntityId::PLAYER`).
+    player_indices: Vec<usize>,
+    /// Index spatial des AABB (requêtes `for_each_in_aabb`).
+    grid: EntityGrid,
     pub difficulty: i32,
 }
 
 impl EntityView {
     pub fn new(entities: Vec<EntitySnapshot>, difficulty: i32) -> Self {
+        let mut by_id = HashMap::with_capacity(entities.len());
+        let mut player_indices = Vec::new();
+        for (index, entity) in entities.iter().enumerate() {
+            by_id.entry(entity.id).or_insert(index);
+            if entity.is_player() {
+                player_indices.push(index);
+            }
+        }
+        let grid = EntityGrid::build(&entities);
         Self {
             entities,
+            by_id,
+            player_indices,
+            grid,
             difficulty,
         }
     }
@@ -242,10 +346,7 @@ impl EntityView {
         for (index, mob) in mobs.iter().enumerate() {
             entities.push(snapshot_mob(mob, Some(index), world));
         }
-        Self {
-            entities,
-            difficulty,
-        }
+        Self::new(entities, difficulty)
     }
 
     /// Vue mono-mob utilisée quand `Mob::tick_ctx` est appelé sans snapshot
@@ -262,10 +363,7 @@ impl EntityView {
             entities.push(snapshot_player(p));
         }
         entities.push(snapshot_mob(mob, None, world));
-        Self {
-            entities,
-            difficulty,
-        }
+        Self::new(entities, difficulty)
     }
 
     #[inline]
@@ -275,7 +373,7 @@ impl EntityView {
 
     #[inline]
     pub fn find(&self, id: EntityId) -> Option<&EntitySnapshot> {
-        self.entities.iter().find(|e| e.id == id)
+        self.by_id.get(&id).map(|&index| &self.entities[index])
     }
 
     #[inline]
@@ -283,12 +381,39 @@ impl EntityView {
         self.find(EntityId::PLAYER)
     }
 
+    /// Snapshots joueur (`EntityId::PLAYER`), dans l'ordre d'origine.
+    pub fn players(&self) -> impl Iterator<Item = &EntitySnapshot> {
+        self.player_indices
+            .iter()
+            .map(move |&index| &self.entities[index])
+    }
+
+    /// Itère les entités dont l'AABB **peut** intersecter `aabb`, dans
+    /// l'ordre d'origine de `entities` (comme un balayage complet filtré),
+    /// mais en ne visitant que les cases spatiales concernées. `f` retourne
+    /// `false` pour arrêter l'itération. Les AABB non finies ou démesurées
+    /// retombent sur un balayage complet.
+    pub fn for_each_in_aabb(
+        &self,
+        aabb: &Aabb,
+        mut f: impl FnMut(&EntitySnapshot) -> bool,
+    ) {
+        let mut indices = Vec::new();
+        self.grid
+            .candidates_into(aabb, self.entities.len(), &mut indices);
+        for index in indices {
+            if !f(&self.entities[index]) {
+                break;
+            }
+        }
+    }
+
     /// Vrai si l'entité `kind` est un sous-type Java de `class_kind` (même
     /// classe ou sous-classe dans la hiérarchie Vanilla). Utilisé par
     /// `HurtByTargetGoal.alertOthers` (`getEntitiesOfClass(this.getClass())`)
     /// et par les classes de cible (`Raider`, `Animal`, ...).
     pub fn contains_entity(&self, id: EntityId) -> bool {
-        self.find(id).is_some()
+        self.by_id.contains_key(&id)
     }
 }
 
@@ -301,4 +426,198 @@ pub fn aabb_intersects(a: &Aabb, b: &Aabb) -> bool {
         && a.max.y > b.min.y
         && a.min.z < b.max.z
         && a.max.z > b.min.z
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cgmath::Point3;
+
+    fn snap(id: u64, pos: Vector3<f32>, width: f32, height: f32) -> EntitySnapshot {
+        EntitySnapshot {
+            id: EntityId::mob(id),
+            index: None,
+            kind: Some(MobKind::Zombie),
+            position: pos,
+            width,
+            height,
+            eye_height: height * 0.85,
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+            on_ground: true,
+            alive: true,
+            baby: false,
+            in_water: false,
+            tame: false,
+            sitting: false,
+            sneaking: false,
+            invisible: false,
+            player_created: false,
+            target: None,
+            player_reputation: None,
+        }
+    }
+
+    fn box_aabb(min: [f32; 3], max: [f32; 3]) -> Aabb {
+        Aabb {
+            min: Point3::new(min[0], min[1], min[2]),
+            max: Point3::new(max[0], max[1], max[2]),
+        }
+    }
+
+    /// L'index spatial retourne exactement les mêmes candidats (ordre
+    /// d'origine, aucun manquant) qu'un balayage complet, y compris aux
+    /// frontières de cases, pour les AABB démesurées et les entités
+    /// chevauchant plusieurs cases.
+    #[test]
+    fn index_spatial_equivalent_au_balayage_complet() {
+        let mut entities = Vec::new();
+        let mut seed = 0x1234_5678u32;
+        for i in 0..160u64 {
+            // Positions pseudo-aléatoires réparties autour des frontières de
+            // cases (multiples de 8) et tailles variées (petites/grandes).
+            let x = (crate::entity::rand01(&mut seed) - 0.5) * 120.0;
+            let y = 64.0 + (crate::entity::rand01(&mut seed) - 0.5) * 32.0;
+            let z = (crate::entity::rand01(&mut seed) - 0.5) * 120.0;
+            let width = if i % 11 == 0 { 5.0 } else { 0.6 };
+            let height = if i % 13 == 0 { 4.0 } else { 1.95 };
+            entities.push(snap(i + 1, Vector3::new(x, y, z), width, height));
+        }
+        // Entité à cheval sur plusieurs cases et une à coordonnées non finies.
+        entities.push(snap(900, Vector3::new(8.0, 64.0, 8.0), 10.0, 6.0));
+        entities.push(snap(901, Vector3::new(f32::NAN, 64.0, 0.0), 0.6, 1.95));
+        let view = EntityView::new(entities, 2);
+        let mut queries = Vec::new();
+        for i in 0..200 {
+            let x = (crate::entity::rand01(&mut seed) - 0.5) * 140.0;
+            let y = 64.0 + (crate::entity::rand01(&mut seed) - 0.5) * 40.0;
+            let z = (crate::entity::rand01(&mut seed) - 0.5) * 140.0;
+            let r = if i % 17 == 0 { 120.0 } else { 8.0 };
+            queries.push(box_aabb(
+                [x - r, y - 4.0, z - r],
+                [x + r, y + 4.0, z + r],
+            ));
+        }
+        queries.push(box_aabb(
+            [f32::NEG_INFINITY, -1.0, -1.0],
+            [f32::INFINITY, 1.0, 1.0],
+        ));
+        for q in &queries {
+            let expected: Vec<u64> = view
+                .entities()
+                .iter()
+                .filter(|e| aabb_intersects(q, &e.aabb()))
+                .map(|e| e.id.0)
+                .collect();
+            let mut got = Vec::new();
+            let mut last_order = None;
+            view.for_each_in_aabb(q, |e| {
+                got.push(e.id.0);
+                // Strictement croissant = ordre d'origine respecté.
+                let pos = view
+                    .entities()
+                    .iter()
+                    .position(|x| x.id == e.id)
+                    .unwrap();
+                assert!(last_order.map_or(true, |o| pos > o));
+                last_order = Some(pos);
+                true
+            });
+            // Tous les intersecteurs sont présents (les candidats en trop
+            // sont filtrés par `aabb_intersects` côté appelant).
+            for id in &expected {
+                assert!(got.contains(id), "candidat {id} manquant pour {q:?}");
+            }
+        }
+        // `find` (HashMap) et `players` : mêmes résultats que le balayage.
+        for e in view.entities() {
+            assert_eq!(view.find(e.id).map(|s| s.id), Some(e.id));
+        }
+        assert!(view.find(EntityId::mob(999_999)).is_none());
+        assert_eq!(view.players().count(), 0);
+    }
+
+    /// Mesure reproductible (ignorée) : requêtes de ciblage sur 500 mobs
+    /// (AABB 16×8×16 centrées sur chaque mob) — balayage linéaire + filtre
+    /// d'intersection contre `for_each_in_aabb` + même filtre.
+    #[test]
+    #[ignore]
+    fn index_spatial_bench() {
+        let n = 500usize;
+        let mut entities = Vec::with_capacity(n);
+        let mut seed = 0x5151u32;
+        for i in 0..n {
+            let x = (crate::entity::rand01(&mut seed) - 0.5) * 128.0;
+            let z = (crate::entity::rand01(&mut seed) - 0.5) * 128.0;
+            entities.push(snap(
+                i as u64 + 1,
+                Vector3::new(x, 64.0, z),
+                0.6,
+                1.95,
+            ));
+        }
+        let queries: Vec<Aabb> = entities
+            .iter()
+            .map(|e| {
+                box_aabb(
+                    [e.position.x - 8.0, e.position.y - 4.0, e.position.z - 8.0],
+                    [e.position.x + 8.0, e.position.y + 4.0, e.position.z + 8.0],
+                )
+            })
+            .collect();
+        let view = EntityView::new(entities.clone(), 2);
+        let rounds = 50;
+        let mut checksum = 0usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..rounds {
+            for q in &queries {
+                for e in &entities {
+                    if aabb_intersects(q, &e.aabb()) {
+                        checksum += e.id.0 as usize;
+                    }
+                }
+            }
+        }
+        let linear = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        for _ in 0..rounds {
+            for q in &queries {
+                view.for_each_in_aabb(q, |e| {
+                    if aabb_intersects(q, &e.aabb()) {
+                        checksum += e.id.0 as usize;
+                    }
+                    true
+                });
+            }
+        }
+        let grid = t1.elapsed();
+        let t2 = std::time::Instant::now();
+        for _ in 0..rounds {
+            for e in &entities {
+                checksum += view.find(e.id).map_or(0, |s| s.id.0 as usize);
+            }
+        }
+        let find_map = t2.elapsed();
+        let t3 = std::time::Instant::now();
+        for _ in 0..rounds {
+            for e in &entities {
+                checksum += view
+                    .entities()
+                    .iter()
+                    .find(|s| s.id == e.id)
+                    .map_or(0, |s| s.id.0 as usize);
+            }
+        }
+        let find_linear = t3.elapsed();
+        assert!(checksum > 0);
+        let per_round = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / rounds as f64;
+        eprintln!(
+            "[entity_view bench] 500 requêtes × {rounds} tours : linéaire {:.3} ms/tour, grille {:.3} ms/tour (×{:.1}) ; find 500×{rounds} : HashMap {:.3} ms/tour, linéaire {:.3} ms/tour (×{:.1})",
+            per_round(linear),
+            per_round(grid),
+            linear.as_secs_f64() / grid.as_secs_f64().max(1e-9),
+            per_round(find_map),
+            per_round(find_linear),
+            find_linear.as_secs_f64() / find_map.as_secs_f64().max(1e-9),
+        );
+    }
 }

@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### Moteur : index spatial et index par identifiant dans `EntityView`
+- **Index spatial** (`entity/ai/entity_view.rs`) : `EntityGrid` interne à
+  l'`EntityView` (cases cubiques de 16 blocs, entités insérées dans toutes
+  les cases recouvrant leur AABB, repli balayage complet pour les AABB non
+  finies ou démesurées, ordre d'origine garanti par tri et déduplication des
+  indices). Nouvelle API `EntityView::for_each_in_aabb(aabb, f)` qui ne visite
+  que les candidats des cases concernées ; `players()` expose les snapshots
+  joueur.
+- **Index par identifiant** : `EntityView::find`/`contains_entity` passent
+  d'un balayage linéaire à une table `HashMap<EntityId, usize>` ; les
+  joueurs-index sont mémorisés (`player_indices`).
+- **Buts de ciblage et alertes** (`entity/mob.rs`) : `target_find_nearest`
+  (branche `Player.class` sans AABB conservée via `players()`),
+  `nearest_extra_allows` (ours polaire), `hurt_by_alert_others`,
+  `DefendVillageTargetGoal`, `ResetUniversalAngerTargetGoal`,
+  `puffer_scary_nearby`, `pufferfish_touch` et la boucle
+  `AvoidEntityGoal` de `avoid_threat_tick` utilisent l'index spatial avec
+  les mêmes filtres et le même ordre de candidats qu'avant.
+- **Tests** : `index_spatial_equivalent_au_balayage_complet` (160 mobs
+  aléatoires + entité multi-cases + coordonnées non finies, 201 requêtes,
+  ordre strictement croissant, aucun intersecteur manquant, `find`/`players`
+  cohérents) ; mesure reproductible ignorée `index_spatial_bench` : 500
+  requêtes 16×8×16 sur 500 mobs, balayage **0,690 ms/tour** contre grille
+  **0,234 ms/tour** (gain **×3,0**) ; `find` 500×50 : `HashMap`
+  **0,007 ms/tour** contre linéaire **0,062 ms/tour** (gain **×9,4**).
+  Suites `entity::ai::` (32 passés + 1 ignoré), `entity::mob::tests` (210),
+  `entity::villager` (56), `saves::tests` (55), `world::java_entity` (52) et
+  `app::mobs::tests` (94 passés + 1 ignoré, le test parallèle connu
+  `villageois_ramassage_et_trade_...` repassé seul) vertes.
+
 ### Entités : particules d'événements Vanilla (cœurs, fumée, `POOF`, villageois)
 - **Pipeline** (`entity/mob.rs`, `app/mobs.rs`) : `MobParticle` porte une
   `velocity`, nouveaux `MobParticleKind::Heart`/`Smoke`, et `Poof` est

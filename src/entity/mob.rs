@@ -6256,27 +6256,54 @@ impl Mob {
         let search_area = self_snap.inflated_aabb(follow, 4.0, follow);
         let conditions = self.target_conditions_for(spec);
         let mut best: Option<(EntityId, f32)> = None;
-        for cand in view.entities() {
-            if cand.id == self_id || !cand.can_be_seen_by_anyone() {
-                continue;
+        if spec.class == TargetClass::Player {
+            // `Player.class` : joueur le plus proche sans AABB (les conditions
+            // appliquent la portée), seul cas où `findTarget` ne filtre pas
+            // par `getTargetSearchArea`.
+            for cand in view.players() {
+                if cand.id == self_id || !cand.can_be_seen_by_anyone() {
+                    continue;
+                }
+                if !spec.class.matches(cand.kind) {
+                    continue;
+                }
+                if !self.target_conditions_test(
+                    &conditions, cand, world, player, view, difficulty,
+                ) {
+                    continue;
+                }
+                let d2 = (cand.position - self.position).magnitude2();
+                if best.map_or(true, |(_, bd)| d2 < bd) {
+                    best = Some((cand.id, d2));
+                }
             }
-            if !spec.class.matches(cand.kind) {
-                continue;
-            }
-            if spec.class != TargetClass::Player
-                && !super::ai::entity_view::aabb_intersects(&search_area, &cand.aabb())
-            {
-                continue;
-            }
-            if !self.target_conditions_test(
-                &conditions, cand, world, player, view, difficulty,
-            ) {
-                continue;
-            }
-            let d2 = (cand.position - self.position).magnitude2();
-            if best.map_or(true, |(_, bd)| d2 < bd) {
-                best = Some((cand.id, d2));
-            }
+        } else {
+            // Requête spatiale : mêmes candidats et même ordre qu'un balayage
+            // complet, filtrés par intersection d'AABB.
+            view.for_each_in_aabb(&search_area, |cand| {
+                if cand.id == self_id || !cand.can_be_seen_by_anyone() {
+                    return true;
+                }
+                if !spec.class.matches(cand.kind) {
+                    return true;
+                }
+                if !super::ai::entity_view::aabb_intersects(
+                    &search_area,
+                    &cand.aabb(),
+                ) {
+                    return true;
+                }
+                if !self.target_conditions_test(
+                    &conditions, cand, world, player, view, difficulty,
+                ) {
+                    return true;
+                }
+                let d2 = (cand.position - self.position).magnitude2();
+                if best.map_or(true, |(_, bd)| d2 < bd) {
+                    best = Some((cand.id, d2));
+                }
+                true
+            });
         }
         best.map(|(id, _)| id)
     }
@@ -6312,13 +6339,19 @@ impl Mob {
                 let self_snap = super::ai::entity_view::snapshot_mob(self, None, Some(world));
                 let search = self_snap.inflated_aabb(8.0, 4.0, 8.0);
                 let self_id = EntityId::mob(self.uid);
-                view.entities().iter().any(|e| {
-                    e.id != self_id
+                let mut found = false;
+                view.for_each_in_aabb(&search, |e| {
+                    let hit = e.id != self_id
                         && e.alive
                         && e.kind == Some(MobKind::PolarBear)
                         && e.baby
-                        && super::ai::entity_view::aabb_intersects(&search, &e.aabb())
-                })
+                        && super::ai::entity_view::aabb_intersects(&search, &e.aabb());
+                    if hit {
+                        found = true;
+                    }
+                    !found
+                });
+                found
             }
             NearestExtra::SpiderDark => self.light_level_magic(world) < 0.5,
             NearestExtra::ShulkerNearest => difficulty != 0,
@@ -6357,45 +6390,48 @@ impl Mob {
         let self_snap = self.target_self_snapshot(world, view);
         let follow = ai::follow_range(self.kind);
         let search = position_centered_aabb(self.position, follow, 10.0, follow);
-        for other in view.entities() {
+        view.for_each_in_aabb(&search, |other| {
             if other.id == self_id || !other.alive {
-                continue;
+                return true;
             }
-            let Some(other_kind) = other.kind else { continue };
+            let Some(other_kind) = other.kind else {
+                return true;
+            };
             if !targeting::kind_is_instance_of(self.kind, other_kind) {
-                continue;
+                return true;
             }
             if !super::ai::entity_view::aabb_intersects(&search, &other.aabb()) {
-                continue;
+                return true;
             }
             if !targeting::no_creative_or_spectator(other) {
-                continue;
+                return true;
             }
             if other.target.is_some() {
-                continue;
+                return true;
             }
             if is_tamable_kind(self.kind)
                 && is_tamable_kind(other_kind)
                 && self.tame != other.tame
             {
-                continue;
+                return true;
             }
             if let Some(v) = victim_snap {
                 if targeting::is_allied_to(other, v) {
-                    continue;
+                    return true;
                 }
             }
             if spec.ignore_alert.iter().any(|c| c.matches(Some(other_kind))) {
-                continue;
+                return true;
             }
             if spec.baby_alerts_only && other.baby {
-                continue;
+                return true;
             }
             let _ = &self_snap;
             self.ai
                 .pending_target_alerts
                 .push((other.id, TargetAlert::SetTarget(victim_id)));
-        }
+            true
+        });
     }
 
     /// `NeutralMob.stopBeingAngry()` : efface la colère, la cible, et
@@ -6533,23 +6569,24 @@ impl Mob {
                     return false;
                 }
                 let mut potential = false;
-                for e in view.entities() {
+                view.for_each_in_aabb(&search, |e| {
                     if e.kind != Some(MobKind::Villager) || !e.alive {
-                        continue;
+                        return true;
                     }
                     if !super::ai::entity_view::aabb_intersects(&search, &e.aabb()) {
-                        continue;
+                        return true;
                     }
                     if !self.target_conditions_test(
                         &conditions, e, world, player, view, difficulty,
                     ) {
-                        continue;
+                        return true;
                     }
                     if e.player_reputation.unwrap_or(0) <= -100 {
                         potential = true;
-                        break;
+                        return false;
                     }
-                }
+                    true
+                });
                 if !potential {
                     return false;
                 }
@@ -6754,26 +6791,30 @@ impl Mob {
                 self.stop_being_angry();
                 if spec.alert_others_of_same_type {
                     let self_id = EntityId::mob(self.uid);
-                    let follow = ai::follow_range(self.kind);
+                    let self_kind = self.kind;
+                    let follow = ai::follow_range(self_kind);
                     let search = position_centered_aabb(self.position, follow, 10.0, follow);
-                    for other in view.entities() {
+                    view.for_each_in_aabb(&search, |other| {
                         if other.id == self_id || !other.alive {
-                            continue;
+                            return true;
                         }
-                        let Some(other_kind) = other.kind else { continue };
-                        if !targeting::kind_is_instance_of(self.kind, other_kind) {
-                            continue;
+                        let Some(other_kind) = other.kind else {
+                            return true;
+                        };
+                        if !targeting::kind_is_instance_of(self_kind, other_kind) {
+                            return true;
                         }
                         if !super::ai::entity_view::aabb_intersects(&search, &other.aabb()) {
-                            continue;
+                            return true;
                         }
                         if !targeting::no_creative_or_spectator(other) {
-                            continue;
+                            return true;
                         }
                         self.ai
                             .pending_target_alerts
                             .push((other.id, TargetAlert::StopBeingAngry));
-                    }
+                        true
+                    });
                 }
             }
         }
@@ -10478,12 +10519,18 @@ impl Mob {
             max: Point3::new(bb.max.x + 2.0, bb.max.y + 2.0, bb.max.z + 2.0),
         };
         let self_id = crate::entity::ai::EntityId::mob(self.uid);
-        view.entities().iter().any(|snap| {
-            snap.id != self_id
+        let mut found = false;
+        view.for_each_in_aabb(&search, |snap| {
+            let hit = snap.id != self_id
                 && snap.alive
                 && Self::puffer_scary_snapshot(snap)
-                && super::ai::entity_view::aabb_intersects(&search, &snap.aabb())
-        })
+                && super::ai::entity_view::aabb_intersects(&search, &snap.aabb());
+            if hit {
+                found = true;
+            }
+            !found
+        });
+        found
     }
 
     /// `Pufferfish.aiStep` (`touch(mob)`) + `playerTouch` : piqûres du
@@ -10524,13 +10571,14 @@ impl Mob {
                 max: Point3::new(bb.max.x + 0.3, bb.max.y + 0.3, bb.max.z + 0.3),
             };
             let self_id = crate::entity::ai::EntityId::mob(self.uid);
-            for snap in view.entities() {
+            let mut attacks = Vec::new();
+            view.for_each_in_aabb(&search, |snap| {
                 if snap.id == self_id || !snap.alive || !Self::puffer_scary_snapshot(snap) {
-                    continue;
+                    return true;
                 }
-                let Some(index) = snap.index else { continue };
+                let Some(index) = snap.index else { return true };
                 if !super::ai::entity_view::aabb_intersects(&search, &snap.aabb()) {
-                    continue;
+                    return true;
                 }
                 let knockback = projectile::knockback_velocity(
                     snap.velocity,
@@ -10539,13 +10587,15 @@ impl Mob {
                     self.position.x - snap.position.x,
                     self.position.z - snap.position.z,
                 );
-                self.pending_puffer_attacks.push(MobAttack {
+                attacks.push(MobAttack {
                     target: index,
                     damage,
                     knockback,
                     poison_ticks: poison,
                 });
-            }
+                true
+            });
+            self.pending_puffer_attacks.extend(attacks);
         }
         player_damage
     }
@@ -22650,35 +22700,59 @@ impl Mob {
                             self.target_self_snapshot(world, view);
                         let search = self_snap.inflated_aabb(spec.range, 3.0, spec.range);
                         let mut best: Option<(EntitySnapshot, f32)> = None;
-                        for cand in view.entities() {
-                            if cand.id == self_id || !cand.alive {
-                                continue;
+                        if spec.class == TargetClass::Player {
+                            for cand in view.players() {
+                                if cand.id == self_id || !cand.alive {
+                                    continue;
+                                }
+                                if !spec.class.matches(cand.kind) {
+                                    continue;
+                                }
+                                if !self.target_conditions_test(
+                                    &conditions,
+                                    cand,
+                                    world,
+                                    player,
+                                    view,
+                                    view.difficulty,
+                                ) {
+                                    continue;
+                                }
+                                let d2 = (cand.position - self.position).magnitude2();
+                                if best.as_ref().map_or(true, |(_, bd)| d2 < *bd) {
+                                    best = Some((cand.clone(), d2));
+                                }
                             }
-                            if !spec.class.matches(cand.kind) {
-                                continue;
-                            }
-                            if spec.class != TargetClass::Player
-                                && !super::ai::entity_view::aabb_intersects(
+                        } else {
+                            view.for_each_in_aabb(&search, |cand| {
+                                if cand.id == self_id || !cand.alive {
+                                    return true;
+                                }
+                                if !spec.class.matches(cand.kind) {
+                                    return true;
+                                }
+                                if !super::ai::entity_view::aabb_intersects(
                                     &search,
                                     &cand.aabb(),
-                                )
-                            {
-                                continue;
-                            }
-                            if !self.target_conditions_test(
-                                &conditions,
-                                cand,
-                                world,
-                                player,
-                                view,
-                                view.difficulty,
-                            ) {
-                                continue;
-                            }
-                            let d2 = (cand.position - self.position).magnitude2();
-                            if best.as_ref().map_or(true, |(_, bd)| d2 < *bd) {
-                                best = Some((cand.clone(), d2));
-                            }
+                                ) {
+                                    return true;
+                                }
+                                if !self.target_conditions_test(
+                                    &conditions,
+                                    cand,
+                                    world,
+                                    player,
+                                    view,
+                                    view.difficulty,
+                                ) {
+                                    return true;
+                                }
+                                let d2 = (cand.position - self.position).magnitude2();
+                                if best.as_ref().map_or(true, |(_, bd)| d2 < *bd) {
+                                    best = Some((cand.clone(), d2));
+                                }
+                                true
+                            });
                         }
                         let Some((threat_entity, _)) = best else { continue };
                         let threat = threat_entity.position;
