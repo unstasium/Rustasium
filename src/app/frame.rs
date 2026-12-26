@@ -2910,6 +2910,33 @@ impl App {
                     ));
                 }
             }
+            // `CarriedBlockLayer` : bloc porté au-dessus de la tête des
+            // Endermans visibles (position/lacet interpolés, lumière du corps).
+            let carried_blocks: Vec<
+                crate::render::entity::projectile::CarriedBlockRenderData,
+            > = visible_mobs
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, &mob_index)| {
+                    let mob = &self.mobs[mob_index];
+                    if mob.kind != crate::entity::registry::MobKind::Enderman {
+                        return None;
+                    }
+                    let block_id = mob.carried_block()?;
+                    let rd = &entity_data[slot];
+                    Some(
+                        crate::render::entity::projectile::CarriedBlockRenderData {
+                            position: rd.position,
+                            yaw: rd.yaw,
+                            scale: rd.scale * rd.renderer_scale[0],
+                            block_id,
+                            light: entity_visuals[slot]
+                                .light
+                                .unwrap_or(crate::world::chunk::light::FULL_SKY),
+                        },
+                    )
+                })
+                .collect();
             let armor_stand_data = {
                 let world = self.world.lock().ok();
                 build_armor_stand_render_data(
@@ -3408,6 +3435,7 @@ impl App {
                     projectile_lights: &projectile_lights,
                     tnt_lights: &tnt_lights,
                     falling_lights: &falling_lights,
+                    carried_blocks: &carried_blocks,
                     xp_orb_lights: &xp_orb_lights,
                     boats: &self.worlds.boats,
                     boat_lights: &boat_lights,

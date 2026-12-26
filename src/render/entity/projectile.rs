@@ -20,6 +20,9 @@
 //   - `FallingBlockRenderer.java` : le modèle du bloc tombant, translaté de
 //     `(-0.5, 0, -0.5)` (l. 33), donc cube 1 × 1 × 1 centré à
 //     `position + (0, 0.5, 0)` ;
+//   - `CarriedBlockLayer.java` : bloc porté par l'Enderman (cube `[0,1]³`,
+//     échelle 0,5, rotations `Ry90·S(−0,5,−0,5,0,5)·T(0,25,0,1875,0,25)·
+//     Ry45·Rx20·T(0,0,6875,−0,75)` dans l'espace modèle de l'entité) ;
 //   - `EvokerFangsRenderer.java` + `EvokerFangsModel.java` : base 10×12×10 et
 //     deux mâchoires 4×14×8 (`illager/evoker_fangs.png` 64×32), animation
 //     `zRot = π ∓ (1 − min(2f,1)³)·0,35π`, descente
@@ -176,6 +179,27 @@ pub struct FishingRenderData {
     pub aspect: f32,
 }
 
+/// Bloc porté par un Enderman (`CarriedBlockLayer`, `EndermanRenderer.java`).
+///
+/// La transformation Vanilla complète est :
+/// `T(pos) · Ry(180−yaw) · S(−s,−s,s) · T(0,−1,5,0) ·
+///  T(0, 0,6875, −0,75) · Rx(20°) · Ry(45°) · T(0,25, 0,1875, 0,25) ·
+///  S(−0,5, −0,5, 0,5) · Ry(90°)`
+/// appliquée au cube de bloc `[0,1]³` (textures `top`/`bottom`/`side`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarriedBlockRenderData {
+    /// Pieds de l'Enderman (position interpolée).
+    pub position: [f32; 3],
+    /// Lacet du corps, convention `EntityRenderData` (Vanilla, 0 = +Z).
+    pub yaw: f32,
+    /// Échelle globale de l'entité (`scale × renderer_scale`).
+    pub scale: f32,
+    /// Id de bloc porté (`EnderMan.getCarriedBlock()`).
+    pub block_id: u16,
+    /// Lumière packée (`sky << 4 | blocklight`) à la position de l'entité.
+    pub light: u8,
+}
+
 /// Données d'une frame de rendu des entités non-vivantes.
 pub struct ProjectileFrame<'a> {
     pub projectiles: &'a [ProjectileRenderData],
@@ -189,6 +213,8 @@ pub struct ProjectileFrame<'a> {
     pub tnt_lights: &'a [u8],
     /// Lumière packée par bloc tombant.
     pub falling_lights: &'a [u8],
+    /// Blocs portés par les Endermans (`CarriedBlockLayer`).
+    pub carried_blocks: &'a [CarriedBlockRenderData],
     /// Lumière packée par orbe d'expérience.
     pub xp_orb_lights: &'a [u8],
     /// Bateaux (`BoatRenderer`) — état moteur `world::vehicle::Boat`.
@@ -221,6 +247,7 @@ impl<'a> ProjectileFrame<'a> {
             projectile_lights: &[],
             tnt_lights: &[],
             falling_lights: &[],
+            carried_blocks: &[],
             xp_orb_lights: &[],
             boats: &[],
             boat_lights: &[],
@@ -540,6 +567,24 @@ pub fn build_projectile_geometry(
             BLOCK_RENDER_SIZE,
             0.0,
             light,
+            origin,
+        );
+    }
+
+    // `CarriedBlockLayer` : bloc porté par un Enderman au-dessus de la tête.
+    for carried in frame.carried_blocks {
+        if !packed_in_range(carried.position, origin) {
+            continue;
+        }
+        let data = *carried;
+        let transform = move |p: [f32; 3]| carried_block_world_point(p, &data);
+        append_block_cube_transformed(
+            &mut vertices,
+            &mut indices,
+            carried.block_id,
+            &transform,
+            0.0,
+            carried.light,
             origin,
         );
     }
@@ -897,6 +942,36 @@ fn append_block_cube(
     light: u8,
     origin: [f32; 3],
 ) {
+    let transform = move |p: [f32; 3]| {
+        [
+            center[0] + p[0] * size,
+            center[1] + p[1] * size,
+            center[2] + p[2] * size,
+        ]
+    };
+    append_block_cube_transformed(
+        vertices,
+        indices,
+        block_id,
+        &transform,
+        white_mix,
+        light,
+        origin,
+    );
+}
+
+/// Cube de bloc `[-0,5, 0,5]³` transformé par `transform` (point local →
+/// position monde), avec les faces/UV/teintes d'`ItemRenderer`
+/// (`top`/`bottom`/`side`).
+fn append_block_cube_transformed(
+    vertices: &mut Vec<GreedyVertex>,
+    indices: &mut Vec<u32>,
+    block_id: u16,
+    transform: &dyn Fn([f32; 3]) -> [f32; 3],
+    white_mix: f32,
+    light: u8,
+    origin: [f32; 3],
+) {
     use crate::world::chunk::Face;
     let white_mix = white_mix.clamp(0.0, 1.0);
     // (face, nom de texture, index de teinte) — ordre `ItemRenderer` :
@@ -922,14 +997,9 @@ fn append_block_cube(
         let corners = crate::render::models::hand_face_corners(face);
         let base = vertices.len() as u32;
         for k in 0..4 {
-            let p = [
-                center[0] + corners[k][0] * size,
-                center[1] + corners[k][1] * size,
-                center[2] + corners[k][2] * size,
-            ];
             vertices.push(quad_vertex(
                 origin,
-                p,
+                transform(corners[k]),
                 quad_uvs[k],
                 uv,
                 tint,
@@ -939,6 +1009,32 @@ fn append_block_cube(
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
+}
+
+/// Transformation `CarriedBlockLayer.render` d'un point du cube de bloc :
+/// le cube modèle `[0,1]³` correspond à `corners + 0.5`.
+fn carried_block_world_point(p: [f32; 3], data: &CarriedBlockRenderData) -> [f32; 3] {
+    // Cube bloc `[0,1]³` dans l'espace du modèle Vanilla.
+    let mut q = [p[0] + 0.5, p[1] + 0.5, p[2] + 0.5];
+    // Couches de `CarriedBlockLayer.render` (de la dernière à la première) :
+    // Ry(90°), S(−0,5), T(0,25, 0,1875, 0,25), Ry(45°), Rx(20°),
+    // T(0, 0,6875, −0,75).
+    q = rot_y(q, 90.0);
+    q = [-0.5 * q[0], -0.5 * q[1], 0.5 * q[2]];
+    q = [q[0] + 0.25, q[1] + 0.1875, q[2] + 0.25];
+    q = rot_y(q, 45.0);
+    q = rot_x(q, 20.0);
+    q = [q[0], q[1] + 0.6875, q[2] - 0.75];
+    // Base `LivingEntityRenderer.render` : T(pos) · Ry(180−yaw) ·
+    // S(−s,−s,s) · T(0,−1,5,0).
+    q = [q[0], q[1] - 1.5, q[2]];
+    q = [-data.scale * q[0], -data.scale * q[1], data.scale * q[2]];
+    q = rot_y(q, 180.0 - data.yaw);
+    [
+        q[0] + data.position[0],
+        q[1] + data.position[1],
+        q[2] + data.position[2],
+    ]
 }
 
 /// Plein bright des projectiles lumineux (`getBlockLightLevel` = 15).
@@ -1781,6 +1877,71 @@ mod tests {
         let mut off = tnt;
         off.fuse = 79;
         assert!(!off.flash());
+    }
+
+    /// `CarriedBlockLayer` : bloc 0,5 porté par l'Enderman, transformé par
+    /// `T(pos)·Ry(180−yaw)·S(−1,−1,1)·T(0,−1,5,0)·T(0,0,6875,−0,75)·Rx20·
+    ///  Ry45·T(0,25,0,1875,0,25)·S(−0,5,−0,5,0,5)·Ry90` (cube `[0,1]³`).
+    #[test]
+    fn enderman_carried_block_layer() {
+        assert!(crate::minecraft_data::init());
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let carried = CarriedBlockRenderData {
+            position: [0.0, 64.0, 0.0],
+            yaw: 0.0,
+            scale: 1.0,
+            block_id: stone,
+            light: crate::world::chunk::light::FULL_SKY,
+        };
+        let frame = ProjectileFrame {
+            carried_blocks: &[carried],
+            ..ProjectileFrame::empty()
+        };
+        let lookup = |_: &str| Some(uv());
+        let (v, i) = build_projectile_geometry(&frame, &lookup, O);
+        assert_eq!(v.len(), 24);
+        assert_eq!(i.len(), 36);
+        let (min, max) = bounds(&v, O);
+        // Enveloppe du cube 0,5 tourné (centre à y = 64 + 0,8712,
+        // z = 0,7714 ; devant +Z à yaw 0).
+        // Les sommets `GreedyVertex` sont quantifiés (x/z 1/16, y 1/64) :
+        // tolérance de quantification sur les bornes.
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        assert!(near((min[0] + max[0]) * 0.5, 0.0), "centre x {:?}", min);
+        assert!(near((min[1] + max[1]) * 0.5, 64.0 + 0.8712), "centre y {:?}", min);
+        assert!(near((min[2] + max[2]) * 0.5, 0.7714), "centre z {:?}", min);
+        assert!(
+            ((max[0] - min[0]) - 0.7071).abs() < 0.08,
+            "largeur {:?}",
+            max[0] - min[0]
+        );
+        assert!(
+            ((max[1] - min[1]) - 0.7117).abs() < 0.08,
+            "hauteur {:?}",
+            max[1] - min[1]
+        );
+
+        // Lacet 90° : le bloc passe devant −X (même convention Vanilla).
+        let turned = CarriedBlockRenderData { yaw: 90.0, ..carried };
+        let frame = ProjectileFrame {
+            carried_blocks: &[turned],
+            ..ProjectileFrame::empty()
+        };
+        let (v, _) = build_projectile_geometry(&frame, &lookup, O);
+        let (min, max) = bounds(&v, O);
+        assert!(near((min[0] + max[0]) * 0.5, -0.7714), "centre x {:?}", min);
+        assert!(near((min[2] + max[2]) * 0.5, 0.0), "centre z {:?}", min);
+
+        // Échelle de l'entité (bébé/espèce) appliquée autour des pieds.
+        let half = CarriedBlockRenderData { scale: 0.5, ..carried };
+        let frame = ProjectileFrame {
+            carried_blocks: &[half],
+            ..ProjectileFrame::empty()
+        };
+        let (v, _) = build_projectile_geometry(&frame, &lookup, O);
+        let (min, max) = bounds(&v, O);
+        let dy = (min[1] + max[1]) * 0.5 - 64.0;
+        assert!((dy - 0.8712 * 0.5).abs() < 0.02, "demi-échelle y = {dy}");
     }
 
     /// Bloc qui tombe : cube 1 × 1 × 1 centré à `position + (0, 0.5, 0)`,

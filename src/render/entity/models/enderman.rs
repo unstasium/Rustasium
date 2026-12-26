@@ -23,9 +23,12 @@
 // (`enderman_eyes.png`) ajoutée par `entity_layers_ext` (sans shader émissif
 // `RenderType.eyes` : la couche est dessinée avec la géométrie de base).
 //
-// Écarts documentés : `CarriedBlockLayer` (bloc porté au-dessus de la tête) et
-// le `getRenderOffset` aléatoire de `isCreepy` restent hors du modèle ; couche
-// d'yeux sans shader émissif dédié (dessinée avec le blend standard).
+// `CarriedBlockLayer` (bloc porté dans les mains) est câblé hors modèle par
+// `app/frame.rs` → `render/entity/projectile.rs::CarriedBlockRenderData`
+// (transformation Vanilla exacte, cube `[0,1]³` texturé par l'atlas des blocs).
+// Écarts documentés : le `getRenderOffset` aléatoire de `isCreepy` reste hors
+// du modèle ; couche d'yeux sans shader émissif dédié (dessinée avec le blend
+// standard).
 use super::{apply_pose, clamp_head_yaw, swing, AnimParams, ARM_SWING, LEG_SWING, LEG_YAW_RAD};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};
