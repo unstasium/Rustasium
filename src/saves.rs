@@ -2439,6 +2439,10 @@ pub struct SavedMob {
     /// `FallDistance`). `serde(default)` : anciens fichiers = 0.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub fall_distance: f32,
+    /// `WanderingTrader.despawnDelay` (NBT Java `DespawnDelay`) : 48000 au
+    /// spawn par le spawner, décrémenté hors commerce.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub despawn_delay: i32,
     /// `ActiveEffects` complet encodé en NBT hexadécimal
     /// (`ActiveEffects::to_nbt`/`from_nbt` : chaînes `hiddenEffect` et
     /// `FactorCalculationData` incluses).
@@ -2894,6 +2898,17 @@ impl SavedDragonFight {
     }
 }
 
+/// Spawner du marchand errant (`WanderingTraderSpawner`) : délai avant le
+/// prochain cycle (24000 par défaut) et chance courante (25..=75). Les deux à
+/// 0 (fichier absent/ancien) redeviennent `24000`/`25` au chargement, règle du
+/// constructeur Vanilla.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedWanderingTrader {
+    pub spawn_delay: i32,
+    pub spawn_chance: i32,
+}
+
 /// État dynamique complet d'une dimension native (`entities.json`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -2907,6 +2922,11 @@ pub struct SavedEntities {
     pub bosses: Vec<SavedBoss>,
     pub next_boss_id: u32,
     pub raids: SavedRaidState,
+    /// État du spawner du marchand errant (Overworld). Vanilla le range dans
+    /// `level.dat` (`WanderingTraderSpawnDelay`/`WanderingTraderSpawnChance`) ;
+    /// le moteur natif le range ici avec les autres systèmes dynamiques
+    /// (écart de localisation documenté, mêmes champs et mêmes défauts).
+    pub wandering_trader: SavedWanderingTrader,
     pub fishing: Option<SavedFishing>,
     pub fishing_xp: u32,
     /// Combat du dragon de l'End (`None` hors de l'End).
@@ -3676,6 +3696,7 @@ impl SavedMob {
             death_loot_dropped: mob.death_loot_dropped,
             fire_ticks: mob.fire_ticks,
             fall_distance: mob.fall_distance,
+            despawn_delay: mob.despawn_delay,
             active_effects_nbt: {
                 let tag = mob.effects.to_nbt();
                 let has = tag.as_list().is_some_and(|list| !list.is_empty());
@@ -3832,6 +3853,7 @@ impl SavedMob {
         }
         mob.fire_ticks = self.fire_ticks;
         mob.fall_distance = self.fall_distance.max(0.0);
+        mob.despawn_delay = self.despawn_delay;
         if let Some(tag) = self
             .active_effects_nbt
             .as_deref()
@@ -6263,6 +6285,10 @@ mod tests {
                 raids: Vec::new(),
                 raid_seed: 0xFEED,
                 extra: HashMap::new(),
+            },
+            wandering_trader: SavedWanderingTrader {
+                spawn_delay: 1200,
+                spawn_chance: 50,
             },
             fishing: Some(SavedFishing {
                 cast: true,

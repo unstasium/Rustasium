@@ -4566,6 +4566,9 @@ pub struct Mob {
     /// Support de la laisse (`Mob.leashHolder`, 1.20.1) : joueur ou nœud de
     /// clôture (`entity::leash`). `None` = mob non attaché.
     pub leash: Option<super::leash::LeashHolder>,
+    /// `WanderingTrader.despawnDelay` (NBT `DespawnDelay`) : compte à rebours
+    /// avant disparition (`maybeDespawn`, décrémenté hors commerce).
+    pub despawn_delay: i32,
     /// Laisse lâchée pendant le tick (rupture `> 10` ou mort du support),
     /// consommée par `app::mobs` qui fait apparaître l'item `lead`.
     pub pending_lead_drop: bool,
@@ -7289,6 +7292,7 @@ impl Mob {
             pending_mob_sounds: Vec::new(),
             discarded: false,
             leash: None,
+            despawn_delay: 0,
             pending_lead_drop: false,
             horse_max_health,
             horse_movement_speed,
@@ -10725,6 +10729,18 @@ impl Mob {
         // incrémente `layEggCounter`).
         if self.kind == MobKind::Turtle {
             self.turtle_ai_step_particles(&*world);
+        }
+        // `WanderingTrader.aiStep` → `maybeDespawn` : hors commerce,
+        // `--despawnDelay == 0` fait `discard()` (retiré par l'app en fin de
+        // tick, cf. `app::mobs`).
+        if self.kind == MobKind::WanderingTrader && self.despawn_delay > 0 {
+            let trading = self.villager.as_ref().is_some_and(|st| st.trading);
+            if !trading {
+                self.despawn_delay -= 1;
+                if self.despawn_delay == 0 {
+                    self.discarded = true;
+                }
+            }
         }
         damage
     }
@@ -18962,6 +18978,11 @@ impl Mob {
         } else {
             nbt.remove("AngerTime");
         }
+        // `WanderingTrader.addAdditionalSaveData` (WanderingTrader.java:131) :
+        // `DespawnDelay` (Int, toujours écrit pour un marchand errant).
+        if self.kind == MobKind::WanderingTrader {
+            nbt.set("DespawnDelay", Tag::Int(self.despawn_delay));
+        }
         // `IronGolem.addAdditionalSaveData` (l. 132-136) : `PlayerCreated`
         // toujours écrit (`putBoolean` → octet).
         if self.kind == MobKind::IronGolem {
@@ -19151,6 +19172,15 @@ impl Mob {
         {
             let max = ANGER_MIN_TICKS + ANGER_SPAN_TICKS as i32;
             self.ai.anger_ticks = if (1..=max).contains(&anger) { anger } else { 0 };
+        }
+        // `WanderingTrader.readAdditionalSaveData` (l. 141-143) :
+        // `DespawnDelay` puis `setAge(max(0, getAge()))`.
+        if self.kind == MobKind::WanderingTrader {
+            if let Some(delay) = raw.get("DespawnDelay").and_then(|t| t.as_i32()) {
+                self.despawn_delay = delay;
+            }
+            let age = self.get_age();
+            self.set_age(age.max(0));
         }
         // `IronGolem.readAdditionalSaveData` (l. 138-142).
         if self.kind == MobKind::IronGolem {

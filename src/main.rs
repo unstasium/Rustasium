@@ -358,6 +358,8 @@ struct WorldsUi {
     pub minecarts: Vec<world::vehicle::Minecart>,
     /// Événements de véhicules du/des derniers ticks (borné).
     pub vehicle_events: Vec<world::vehicle::VehicleEvent>,
+    /// Spawner du marchand errant (`WanderingTraderSpawner` : délais/chance).
+    pub wandering_trader_spawner: crate::world::wandering_trader::WanderingTraderSpawner,
     /// Partie de pêche courante (canne lancée ou non).
     pub fishing: world::fishing::FishingState,
     /// Événements de pêche consommés (borné).

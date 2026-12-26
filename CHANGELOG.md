@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Marchand errant : spawner naturel (`WanderingTraderSpawner`) et disparition (`DespawnDelay`)
+- **Spawner** (`world/wandering_trader.rs`, `app/mobs.rs`) : port de
+  `WanderingTraderSpawner` (1.20.1) — `tickDelay` 1200, `spawnDelay` 24000,
+  `spawnChance` 25 bornée `+25` sur `[25, 75]` (tirage `nextInt(100) >
+  ancienneChance`, succès → chance remise à 25), règle `doTraderSpawning`
+  (retour immédiat sans décrément) et `doMobSpawning` (coupe après remise à
+  24000 du délai). L'appel est branché chaque tick dans `update_mobs`
+  (Overworld uniquement, comme le `CustomSpawner` de `ServerLevel`).
+- **Apparition** : tirage 1/10, POI `meeting` le plus proche dans 48 blocs du
+  joueur (repli position du joueur), `findSpawnPositionNear` (10 essais ±48,
+  heightmap `WORLD_SURFACE`, placement `ON_GROUND` par formes de collision),
+  volume 2×3×2 libre (`hasEnoughSpace`), biome hors
+  `#minecraft:without_wandering_trader_spawns` ; création du marchand
+  (`spawn_villager_kind`, offres 5+1, `DespawnDelay = 48000`) et de deux
+  `TraderLlama` dans ±4 blocs.
+- **Disparition** (`entity/mob.rs`) : `Mob::despawn_delay`, `maybeDespawn`
+  hors commerce (`isTrading` lu sur `VillagerState::trading`) ; persistance
+  native (`SavedMob.despawn_delay`), NBT Java `DespawnDelay`
+  (`write_goal_nbt`/`apply_goal_nbt`).
+- **Persistance du spawner** : `SavedEntities.wandering_trader`
+  (`SavedWanderingTrader` : `spawn_delay`, `spawn_chance`, défauts 0 → 24000/25
+  comme le constructeur Vanilla) écrit/relu dans `entities.json` (écart
+  documenté : Vanilla range ces champs dans `level.dat`).
+- **Écarts documentés** : laisse marchand→lama non attachée (`LeashHolder`
+  sans support entité, les lamas sont créés à côté) ; `PoiManager.find`
+  remplacé par le POI `Meeting` le plus proche chargé ; PRNG du spawner =
+  `App::rng` au lieu d'un `RandomSource` dédié ; objectifs `UseItemGoal`
+  (invisibilité nuit / lait le jour), `WanderToPositionGoal` et restriction
+  restent hors table (déjà documentés).
+- **Tests** : `chance_et_delais_du_spawner_fideles`,
+  `montee_de_chance_et_remise_a_25_apres_succes`,
+  `volume_has_enough_space_et_surface`,
+  `spawn_trouve_un_emplacement_sur_le_sol`,
+  `marchand_errant_spawn_et_etat_persistant`,
+  `marchand_errant_disparait_apres_despawn_delay_hors_commerce`.
+
 ### Moteur : mesher par fenêtres de 4 sections, cache de blocs par palette et tables d'émission d'état
 - **Fenêtre unique par 4 sections** (`world/mesher/mod.rs`) :
   `GreedyMesher::mesh_column_sections` (chemin du streaming) balaie désormais

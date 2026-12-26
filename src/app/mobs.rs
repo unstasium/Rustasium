@@ -236,6 +236,104 @@ impl App {
         self.rng = rng;
     }
 
+    /// `WanderingTraderSpawner.tick` + `spawn` (Overworld uniquement) :
+    /// compteurs/délais persistants, tirage 1/100, tirage 1/10, POI `meeting`
+    /// dans 48 blocs, position `ON_GROUND` (±48) avec volume 2×3×2 libre, biome
+    /// autorisé, marchand (`DespawnDelay` 48000) et deux lamas marchands (±4).
+    ///
+    /// Écart documenté : la laisse marchand→lama n'est pas attachée (le
+    /// `LeashHolder` moteur ne porte pas d'entité support) ; voir
+    /// `world::wandering_trader`.
+    fn tick_wandering_trader(&mut self, player: &PlayerPhysics) {
+        use crate::world::wandering_trader as wt;
+        {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            if world.dimension != crate::world::gen::dimension::Dimension::Overworld {
+                return;
+            }
+        }
+        let do_trader = self.game_rules.get("doTraderSpawning") != 0;
+        let do_mob = self.game_rules.do_mob_spawning();
+        let attempted = self
+            .worlds
+            .wandering_trader_spawner
+            .tick_decision(do_trader, do_mob, &mut self.rng);
+        if !attempted {
+            return;
+        }
+        // `spawn()` : `getRandomPlayer()` ; sans joueur, Java renvoie `true`
+        // (succès sans entité) et remet la chance à 25.
+        if self.player.is_none() {
+            self.worlds.wandering_trader_spawner.on_spawn_result(true);
+            return;
+        }
+        if crate::entity::rand_int(&mut self.rng, wt::SPAWN_ONE_IN_X_CHANCE) != 0 {
+            return;
+        }
+        let ppos = (
+            player.position.x.floor() as i32,
+            player.position.y.floor() as i32,
+            player.position.z.floor() as i32,
+        );
+        let (pos, biome_key) = {
+            let Ok(world) = self.world.lock() else {
+                return;
+            };
+            let meeting = wt::meeting_point_or_player(&world, ppos);
+            let Some(pos) = wt::find_spawn_position_near(
+                &world,
+                meeting,
+                wt::TRADER_SPAWN_RANGE,
+                &mut self.rng,
+            ) else {
+                return;
+            };
+            if !wt::has_enough_space(&world, pos.0, pos.1, pos.2) {
+                return;
+            }
+            if wt::biome_forbids_trader_spawn(&world, pos.0, pos.1, pos.2) {
+                return;
+            }
+            let biome = world
+                .biome_id_at(pos.0, pos.1, pos.2)
+                .map(|id| crate::world::gen::biome::biome_key(id).to_string());
+            (pos, biome)
+        };
+        // `EntityType.WANDERING_TRADER.spawn(..., EVENT)` : `finalizeSpawn` du
+        // marchand (`spawn_villager_kind` consomme le RNG pour les offres).
+        let feet = wt::spawn_feet(pos);
+        let mut trader = crate::entity::villager::spawn_villager_kind(
+            MobKind::WanderingTrader,
+            Profession::None,
+            biome_key.as_deref(),
+            feet,
+            &mut self.rng,
+        );
+        trader.despawn_delay = wt::TRADER_DESPAWN_DELAY;
+        self.mobs.push(trader);
+        // `tryToSpawnLlamaFor(level, trader, 4)` × 2 : `TraderLlama.spawn`.
+        for _ in 0..wt::TRADER_LLAMA_COUNT {
+            let llama_pos = {
+                let Ok(world) = self.world.lock() else {
+                    break;
+                };
+                wt::find_spawn_position_near(
+                    &world,
+                    pos,
+                    wt::LLAMA_SPAWN_RANGE,
+                    &mut self.rng,
+                )
+            };
+            if let Some(lp) = llama_pos {
+                let llama = Mob::new(MobKind::TraderLlama, wt::spawn_feet(lp), &mut self.rng);
+                self.mobs.push(llama);
+            }
+        }
+        self.worlds.wandering_trader_spawner.on_spawn_result(true);
+    }
+
     /// Un tick (20 Hz) pour chaque mob + nourrissage + butin + reproduction +
     /// désépawn + cycle de spawn + répulsion. Retourne les dégâts infligés au
     /// joueur ce tick (`None` = aucun coup) — à appliquer via
@@ -305,6 +403,11 @@ impl App {
         let Some(player) = self.player else {
             return None;
         };
+
+        // `ServerChunkCache.tick` → `tickCustomSpawners` : le spawner du
+        // marchand errant est un `CustomSpawner` de l'Overworld, tické chaque
+        // tick (il s'auto-filtre par `doTraderSpawning`/`doMobSpawning`).
+        self.tick_wandering_trader(&player);
 
         // Ciblage : le spectateur n'est jamais une cible de l'IA (le créatif
         // reste poursuivi, ses dégâts sont filtrés plus bas).
@@ -8321,6 +8424,10 @@ impl App {
                 &self.worlds.raids,
                 self.worlds.raid_seed,
             ),
+            wandering_trader: saves::SavedWanderingTrader {
+                spawn_delay: self.worlds.wandering_trader_spawner.spawn_delay,
+                spawn_chance: self.worlds.wandering_trader_spawner.spawn_chance,
+            },
             fishing: saves::SavedFishing::from_state(&self.worlds.fishing),
             fishing_xp: self.worlds.fishing_xp,
             // Le combat n'existe que dans l'End ; ne jamais l'écrire dans le
@@ -8400,6 +8507,11 @@ impl App {
             .min(crate::world::raid::MAX_BAD_OMEN_LEVEL);
         self.worlds.hero_of_village = data.raids.hero_state();
         self.worlds.raid_seed = data.raids.raid_seed;
+        self.worlds.wandering_trader_spawner =
+            crate::world::wandering_trader::WanderingTraderSpawner::from_saved(
+                data.wandering_trader.spawn_delay,
+                data.wandering_trader.spawn_chance,
+            );
         self.worlds.fishing = data
             .fishing
             .as_ref()
@@ -9311,6 +9423,100 @@ mod tests {
         app.world = Arc::new(Mutex::new(world));
         app.player = Some(PlayerPhysics::new(Point3::new(8.5, (h + 1) as f32, 8.5)));
         app
+    }
+
+    /// Spawner du marchand errant : cycle de 1200 ticks, chance +25 bornée,
+    /// apparition du marchand (`DespawnDelay` 48000, offres 5+1) et de deux
+    /// lamas marchands dans 4 blocs ; la chance revient à 25 après succès.
+    #[test]
+    fn marchand_errant_spawn_et_etat_persistant() {
+        let mut app = flat_app();
+        app.game_rules.set("doTraderSpawning", 1);
+        // Choisit une graine où le tirage 1/100 puis 1/10 passent vite.
+        app.rng = 0x1357_9BDF;
+        let player = app.player.expect("joueur");
+        let mut spawned = false;
+        for _ in 0..256 {
+            app.worlds.wandering_trader_spawner.spawn_delay = 1200;
+            app.worlds.wandering_trader_spawner.tick_delay = 1;
+            app.worlds.wandering_trader_spawner.spawn_chance = 75;
+            let before = app.mobs.len();
+            app.tick_wandering_trader(&player);
+            if app.mobs.len() > before {
+                spawned = true;
+                break;
+            }
+        }
+        assert!(spawned, "le marchand errant doit apparaître");
+        let trader = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::WanderingTrader)
+            .expect("marchand errant");
+        assert_eq!(trader.despawn_delay, crate::world::wandering_trader::TRADER_DESPAWN_DELAY);
+        let state = trader.villager.as_ref().expect("état marchand (offres)");
+        assert_eq!(state.offers.len(), 6, "5 offres + 1 offre rare");
+        let llamas = app
+            .mobs
+            .iter()
+            .filter(|m| m.kind == MobKind::TraderLlama)
+            .count();
+        assert!(llamas >= 1, "au moins un lama marchand à côté : {llamas}");
+        assert!(llamas <= 2, "au plus deux lamas marchands : {llamas}");
+        assert_eq!(
+            app.worlds.wandering_trader_spawner.spawn_chance,
+            25,
+            "succès → chance remise à 25"
+        );
+        // L'état du spawner survit à l'aller-retour `entities.json`.
+        let snapshot = app.native_entities_snapshot();
+        assert_eq!(snapshot.wandering_trader.spawn_delay, 24000);
+        let mut rng = 7u32;
+        let restored = snapshot.mobs[0].to_mob(&mut rng).expect("mob relu");
+        assert_eq!(
+            snapshot
+                .mobs
+                .iter()
+                .find(|m| m.kind == "minecraft:wandering_trader")
+                .map(|m| m.despawn_delay),
+            Some(crate::world::wandering_trader::TRADER_DESPAWN_DELAY),
+            "DespawnDelay persisté"
+        );
+        assert_eq!(restored.kind, crate::entity::registry::MobKind::WanderingTrader);
+    }
+
+    /// `WanderingTrader.aiStep` → `maybeDespawn` : le délai décroît hors
+    /// commerce puis retire le marchand à 0 ; en commerce il est gelé.
+    #[test]
+    fn marchand_errant_disparait_apres_despawn_delay_hors_commerce() {
+        let mut app = flat_app();
+        let mut rng = 3u32;
+        let pos = cgmath::Vector3::new(8.5, app.player.unwrap().position.y, 8.5);
+        let mut trader = crate::entity::villager::spawn_villager_kind(
+            MobKind::WanderingTrader,
+            Profession::None,
+            Some("plains"),
+            pos,
+            &mut rng,
+        );
+        trader.despawn_delay = 2;
+        let player = app.player.expect("joueur");
+        {
+            let mut world = app.world.lock().unwrap();
+            // En commerce : le compteur reste à 2.
+            trader.villager.as_mut().unwrap().trading = true;
+            trader.tick_ctx(&mut world, Some(&player), false, 2);
+            assert_eq!(trader.despawn_delay, 2);
+            assert!(!trader.discarded);
+            // Hors commerce : 2 → 1 → 0 et `discard()`.
+            trader.villager.as_mut().unwrap().trading = false;
+            trader.tick_ctx(&mut world, Some(&player), false, 2);
+            assert_eq!(trader.despawn_delay, 1);
+            assert!(!trader.discarded);
+            trader.tick_ctx(&mut world, Some(&player), false, 2);
+            assert_eq!(trader.despawn_delay, 0);
+            assert!(trader.discarded, "désépawnsé à 0");
+        }
     }
 
     /// `SkeletonTrapGoal` : un cheval-squelette piégé à ≤ 10 blocs du joueur

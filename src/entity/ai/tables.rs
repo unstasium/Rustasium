@@ -491,10 +491,13 @@ const WITHER: &[GoalSpec] = &[
 /// Evoker, pas d'identité inter-mobs).
 const VEX: &[GoalSpec] = &[g(0, Goal::Float), g(9, Goal::LookAtPlayer)];
 
-/// WanderingTrader.java:57-... Non portables : UseItemGoal 0 (invisibilité),
-/// TradeWithPlayerGoal 1, LookAtTradingPlayerGoal 1, WanderToPositionGoal 2
-/// (home), MoveTowardsRestrictionGoal 4, InteractGoal 9,
-/// LookAtPlayerGoal<Mob> 10. `Avoid` 1 porte les `AvoidEntityGoal`
+/// WanderingTrader.java:57-... `DespawnDelay` (48000 au spawn naturel,
+/// décrémenté hors commerce, `Mob::tick_ctx_with_view`) et le spawner
+/// (`world::wandering_trader`, `WanderingTraderSpawner`) sont portés.
+/// Non portables : UseItemGoal 0 (invisibilité), TradeWithPlayerGoal 1,
+/// LookAtTradingPlayerGoal 1, WanderToPositionGoal 2 (home),
+/// MoveTowardsRestrictionGoal 4, InteractGoal 9, LookAtPlayerGoal<Mob> 10.
+/// `Avoid` 1 porte les `AvoidEntityGoal`
 /// Zombie/Evoker/Vindicator/Vex/Pillager/Illusioner/Zoglin (l. 66-72, via
 /// `behaviors::avoid_specs`).
 const WANDERING_TRADER: &[GoalSpec] = &[

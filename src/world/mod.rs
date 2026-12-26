@@ -37,5 +37,6 @@ pub mod streaming;
 pub mod structure_block;
 pub mod tick;
 pub mod vehicle;
+pub mod wandering_trader;
 pub mod world;
 pub mod world_border;
