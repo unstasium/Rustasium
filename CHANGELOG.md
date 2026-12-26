@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Rendu : texte des panneaux en glyphes bitmap Vanilla (`SignRenderer.renderSignText`)
+- **Glyphes réels** (`render/block_entity.rs`) : chaque ligne de panneau (debout,
+  mural, suspendu, recto/verso) est rendue avec les glyphes de la police
+  bitmap Vanilla (`font/ascii.png`, `accented.png`, `nonlatin_european.png`)
+  au lieu d'un quad plat unique : `translateSignText` exact (`Ry(180°)` verso,
+  `TEXT_OFFSET`, `scale(f, -f, f)` avec `f = 0,015625 × 2/3` ou `× 0,9`),
+  centrage `font.width / 2` (division entière Java), avance par glyphe,
+  première ligne de `Font.split` (`LineBreakFinder` : saut de ligne, dernier
+  espace, coupure au débordement ; largeur max 90 / 60 px), teinte
+  `getDarkColor` (`couleur × 0,4`) hors glow, plein jour + contour 8×
+  `drawInBatch8xOutline` (crème `0xFFF0EBCC` pour du noir, `couleur × 0,4`
+  sinon) en glow.
+- **Police partagée** (`render/gui/text.rs`) : `FontGlyph::tex_size` (planche
+  source en pixels) et `cached_font_glyphs()` (`OnceLock`) partagent la table
+  des glyphes entre le GUI et les panneaux (chargement unique).
+- **Écarts documentés** : le contour des textes lumineux colorés est toujours
+  dessiné (la règle Vanilla de distance 16 blocs / lunette de visée n'est pas
+  évaluée faute de position caméra dans cette passe pure) ; pas de filtrage
+  Unicode/bidi ni de styles par caractère (les lignes de panneau sont du texte
+  brut).
+- **Tests** : `panneau_texte_glyphes_uv_largeur_et_glow` (UV de la planche
+  ASCII, 4 sommets/glyphe, centrage, espace sans géométrie, contour crème +
+  glyphe noir), `panneau_texte_premiere_ligne_et_coupure` (saut de ligne,
+  dernier espace, débordement, largeur max suspendue), mise à jour de
+  `transformations_texte_panneau` ; suite `render::block_entity::tests`
+  (39 verts, 1 ignoré) et `app::frame::tests` (14 verts).
+
 ### Moteur : cache de géométrie des block entities statiques (`BlockEntityRenderer::prepare`)
 - **Court-circuit par valeur** (`render/block_entity.rs`) : `set_data` et
   `set_decorations` comparent la liste à la précédente (`PartialEq`) et

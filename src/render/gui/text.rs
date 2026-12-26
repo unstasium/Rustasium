@@ -62,6 +62,9 @@ pub struct FontGlyph {
     pub y_offset: f32,
     /// Avance en pixels GUI (`(int)(0.5 + inkWidth * f) + 1`).
     pub advance: f32,
+    /// Dimensions de la planche source en pixels (`ascii.png` : 128×128) :
+    /// sert à convertir [`Self::src`] en UV relatives à la région d'atlas.
+    pub tex_size: [f32; 2],
 }
 
 impl FontGlyph {
@@ -73,6 +76,7 @@ impl FontGlyph {
             size: [8.0, 8.0],
             y_offset: 0.0,
             advance: 6.0,
+            tex_size: [128.0, 128.0],
         }
     }
 }
@@ -96,6 +100,7 @@ fn default_ascii_glyphs() -> HashMap<char, FontGlyph> {
                 size: [8.0, 8.0],
                 y_offset: 0.0,
                 advance: widths[code as usize].max(1.0) + 1.0,
+                tex_size: [128.0, 128.0],
             },
         );
     }
@@ -189,6 +194,7 @@ fn load_bitmap_provider(provider: &serde_json::Value, out: &mut HashMap<char, Fo
                     size: [cell_w as f32 * f, cell_h as f32 * f],
                     y_offset,
                     advance,
+                    tex_size: [img_w as f32, img_h as f32],
                 },
             );
         }
@@ -233,6 +239,7 @@ pub(super) fn load_font_glyphs() -> HashMap<char, FontGlyph> {
                                     size: [0.0; 2],
                                     y_offset: 0.0,
                                     advance: 4.0,
+                                    tex_size: [0.0, 0.0],
                                 });
                                 glyphs.entry('\u{200c}').or_insert(FontGlyph {
                                     region: "",
@@ -240,6 +247,7 @@ pub(super) fn load_font_glyphs() -> HashMap<char, FontGlyph> {
                                     size: [0.0; 2],
                                     y_offset: 0.0,
                                     advance: 0.0,
+                                    tex_size: [0.0, 0.0],
                                 });
                             } else if id.ends_with("include/default") {
                                 load_bitmap_include(
@@ -264,6 +272,13 @@ pub(super) fn load_font_glyphs() -> HashMap<char, FontGlyph> {
         glyphs.entry(ch).or_insert(glyph);
     }
     glyphs
+}
+
+/// Table des glyphes partagée (chargée une seule fois) : utilisée par le GUI
+/// et par le texte des panneaux (`SignRenderer.renderSignText`).
+pub(crate) fn cached_font_glyphs() -> &'static HashMap<char, FontGlyph> {
+    static GLYPHS: std::sync::OnceLock<HashMap<char, FontGlyph>> = std::sync::OnceLock::new();
+    GLYPHS.get_or_init(load_font_glyphs)
 }
 
 /// Code CP437 d'un caractère pour `ascii.png` : la texture Vanilla suit la

@@ -13,9 +13,11 @@
 //     `1-(1-o)³`), variantes normal / trapped / ender, **simple et double**
 //     (`ChestSide::Left/Right`) ;
 //   - panneaux : debout (poteau + planche) ou mural (planche seule), texte
-//     **non rastérisé** (pas de police liée à cette passe) : chaque ligne est
-//     un quad plat teinté (couleur × 0.4 hors glow), recto/verso, glow en
-//     plein jour ;
+//     rendu en glyphes de la police bitmap Vanilla (`font/ascii.png`,
+//     `accented.png`, `nonlatin_european.png`) : `SignRenderer.renderSignText`
+//     exact (centrage `font.width / 2`, `translateSignText`, `scale(f,-f,f)`,
+//     coupure `font.split` sur la première ligne, teinte `couleur × 0.4` hors
+//     glow, plein jour + contour 8× `drawInBatch8xOutline` en glow) ;
 //   - bannières : mât + barre + tissu 20×40×1, oscillation Vanilla, une passe
 //     par motif (texture de motif Vanilla), debout ou murale ;
 //   - lits : tête/pied + pieds, texture par couleur (`entity/bed/*`) ;
@@ -2508,7 +2510,7 @@ fn push_sign(
         );
     }
 
-    // Texte recto (planches plates teintées ; aucune police n'est liée ici).
+    // Texte recto (glyphes bitmap de la police Vanilla).
     push_sign_text(out, idx, front, true, &text_origin, uvs);
     // Texte verso (miroir horizontal).
     push_sign_text(out, idx, back, false, &text_origin, uvs);
@@ -2623,9 +2625,10 @@ fn push_hanging_sign(
     push_hanging_sign_text(out, idx, back, false, &text_origin, uvs);
 }
 
-/// Texte d'un panneau suspendu : même rendu en quads teintés que
-/// [`push_sign_text`], avec l'échelle `0.9`, le décalage `0.073`, la hauteur
-/// de ligne 9 et la largeur max 60 px (`HangingSignBlockEntity`).
+/// Texte d'un panneau suspendu (`HangingSignRenderer.renderSignText` via
+/// [`SignRenderer.renderSignText`]) : échelle `0.9`, décalage `(0, -0.32,
+/// 0.073)`, hauteur de ligne 9, largeur max 60 px.
+#[allow(clippy::too_many_arguments)]
 fn push_hanging_sign_text(
     out: &mut Vec<BlockEntityVertex>,
     idx: &mut Vec<u32>,
@@ -2634,69 +2637,27 @@ fn push_hanging_sign_text(
     origin: &Matrix4<f32>,
     uvs: &HashMap<String, UvRect>,
 ) {
-    let rect = resolve_uv(uvs, TEXT_WHITE_TEXTURE);
-    let offset_z = 0.073;
-    let z = if front {
-        0.5 + offset_z
-    } else {
-        0.5 - offset_z
-    };
-    let f = 0.015625 * 0.9;
-    let mut tint = text.color;
-    if !text.glow {
-        tint[0] *= 0.4;
-        tint[1] *= 0.4;
-        tint[2] *= 0.4;
-    } else if tint[0] < 0.01 && tint[1] < 0.01 && tint[2] < 0.01 {
-        tint = [240.0 / 255.0, 235.0 / 255.0, 204.0 / 255.0, 1.0];
-    }
-    let light = if text.glow { GLOW_LIGHT } else { [0.0, 15.0] };
-    let max_width = 60.0 * f;
-    let line_height = 9.0;
-    for (i, line) in text.lines.iter().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let width = (line.chars().count() as f32 * 6.0 * f).clamp(0.0, max_width);
-        let y_top = f * (2.0 * line_height - line_height * i as f32);
-        let y_bottom = y_top - 9.0 * f;
-        let (x0, x1) = (0.5 - width * 0.5, 0.5 + width * 0.5);
-        let uvs_line = if front {
-            [
-                [rect.u_min, rect.v_max],
-                [rect.u_max, rect.v_max],
-                [rect.u_max, rect.v_min],
-                [rect.u_min, rect.v_min],
-            ]
-        } else {
-            [
-                [rect.u_max, rect.v_max],
-                [rect.u_min, rect.v_max],
-                [rect.u_min, rect.v_min],
-                [rect.u_max, rect.v_min],
-            ]
-        };
-        let corners = if front {
-            [
-                [x0, y_bottom, z],
-                [x1, y_bottom, z],
-                [x1, y_top, z],
-                [x0, y_top, z],
-            ]
-        } else {
-            [
-                [x1, y_bottom, z],
-                [x0, y_bottom, z],
-                [x0, y_top, z],
-                [x1, y_top, z],
-            ]
-        };
-        push_quad_light(out, idx, corners, uvs_line, origin, tint, light);
-    }
+    // Le décalage vertical `-0.32` est déjà replié dans `origin` par
+    // `push_hanging_sign` ; `translateSignText` applique `TEXT_OFFSET` restant
+    // `(0, 0, 0.073)` puis `scale(f, -f, f)` avec `f = 0.015625 × 0.9`.
+    push_sign_text_quads(
+        out,
+        idx,
+        text,
+        front,
+        origin,
+        0.0,
+        0.073,
+        0.015625 * 0.9,
+        9.0,
+        60.0,
+        uvs,
+    );
 }
 
-/// Texte de panneau : quads plats teintés, positionnés comme
-/// `SignRenderer.renderSignText` (pas encore de police rastérisée).
+/// `getSignTextRenderScale() = 0.6666667`, `TEXT_OFFSET = (0, 0.33333334,
+/// 0.046666667)`, hauteur de ligne `10`, largeur max `90` (`SignRenderer` /
+/// `SignBlockEntity`).
 #[allow(clippy::too_many_arguments)]
 fn push_sign_text(
     out: &mut Vec<BlockEntityVertex>,
@@ -2706,69 +2667,211 @@ fn push_sign_text(
     origin: &Matrix4<f32>,
     uvs: &HashMap<String, UvRect>,
 ) {
-    let rect = resolve_uv(uvs, TEXT_WHITE_TEXTURE);
-    // `TEXT_OFFSET.z` (7/150) et `-TEXT_OFFSET.z` pour le verso ; la
-    // translation murale est déjà portée par `origin`.
-    let z = if front {
-        0.5 + 7.0 / 150.0
-    } else {
-        0.5 - 7.0 / 150.0
-    };
-    // `getSignTextRenderScale() = 2/3`, `0.015625`.
-    let f = 0.015625 * (2.0 / 3.0);
-    // Vanilla : `getDarkColor` = couleur × 0.4 ; glow = couleur pleine.
-    // Texte noir lumineux : `drawInBatch8xOutline` dessine un contour
-    // `0xFFF0EBCC` (240,235,204) derrière le noir ; sans police, on rend le
-    // contour (seule partie lisible) plutôt qu'un quad noir invisible.
-    let mut tint = text.color;
-    if !text.glow {
-        tint[0] *= 0.4;
-        tint[1] *= 0.4;
-        tint[2] *= 0.4;
-    } else if tint[0] < 0.01 && tint[1] < 0.01 && tint[2] < 0.01 {
-        tint = [240.0 / 255.0, 235.0 / 255.0, 204.0 / 255.0, 1.0];
+    push_sign_text_quads(
+        out,
+        idx,
+        text,
+        front,
+        origin,
+        0.33333334,
+        7.0 / 150.0,
+        0.015625 * (2.0 / 3.0),
+        10.0,
+        90.0,
+        uvs,
+    );
+}
+
+/// Premier glyphe de repli (`FontSet.computeBakedGlyph` → `SpecialGlyphs.MISSING`
+/// / `?` ASCII) ; `None` si la table n'a aucun glyphe.
+fn sign_glyph(
+    glyphs: &HashMap<char, crate::render::gui::text::FontGlyph>,
+    ch: char,
+) -> Option<crate::render::gui::text::FontGlyph> {
+    glyphs
+        .get(&ch)
+        .copied()
+        .or_else(|| glyphs.get(&'?').copied())
+}
+
+/// Avance d'un caractère pour la police bitmap par défaut (largeur `Font.width`).
+fn sign_glyph_advance(
+    glyphs: &HashMap<char, crate::render::gui::text::FontGlyph>,
+    ch: char,
+) -> f32 {
+    sign_glyph(glyphs, ch).map(|g| g.advance).unwrap_or(0.0)
+}
+
+/// Première ligne de `Font.split(message, maxWidth)` (`StringSplitter.
+/// LineBreakFinder` + `splitLines(..., keepLeadingSpaces = false)`) : retourne
+/// les caractères rendus et leur largeur cumulée en unités de police.
+///
+/// `LineBreakFinder` coupe sur un saut de ligne, sur le dernier espace si la largeur
+/// dépasse `maxWidth`, sinon avant le caractère qui déborde ; le séparateur
+/// coupé n'est pas dessiné.
+fn sign_first_line(
+    line: &str,
+    max_width: f32,
+    glyphs: &HashMap<char, crate::render::gui::text::FontGlyph>,
+) -> (Vec<char>, f32) {
+    let max = max_width.max(1.0);
+    let chars: Vec<char> = line.chars().collect();
+    let mut width = 0.0f32;
+    let mut had_nonzero = false;
+    let mut last_space: Option<usize> = None;
+    let mut split = chars.len();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '\n' {
+            split = i;
+            break;
+        }
+        if ch == ' ' {
+            last_space = Some(i);
+        }
+        let adv = sign_glyph_advance(glyphs, ch);
+        width += adv;
+        if had_nonzero && width > max {
+            split = last_space.unwrap_or(i);
+            break;
+        }
+        had_nonzero |= adv != 0.0;
     }
+    let rendered = chars[..split].to_vec();
+    let width = rendered
+        .iter()
+        .map(|&ch| sign_glyph_advance(glyphs, ch))
+        .sum();
+    (rendered, width)
+}
+
+/// Texte de panneau fidèle à `SignRenderer.renderSignText` : chaque glyphe est
+/// un quad de la planche bitmap Vanilla (`font/ascii.png`, `accented.png`,
+/// `nonlatin_european.png`), placé par `translateSignText` (`Ry(180°)` verso,
+/// `TEXT_OFFSET`, `scale(f, -f, f)`) et la ligne centrée par `font.width / 2`.
+///
+/// Le texte lumineux (`hasGlowingText`) est en plein jour et porte le contour
+/// `drawInBatch8xOutline` (8 copies décalées d'un pixel de police : crème
+/// `0xFFF0EBCC` pour du noir, `couleur × 0.4` sinon). Hors glow, la teinte est
+/// `couleur × 0.4` (`getDarkColor`).
+#[allow(clippy::too_many_arguments)]
+fn push_sign_text_quads(
+    out: &mut Vec<BlockEntityVertex>,
+    idx: &mut Vec<u32>,
+    text: &SignText,
+    front: bool,
+    origin: &Matrix4<f32>,
+    y_offset: f32,
+    z_offset: f32,
+    scale: f32,
+    line_height: f32,
+    max_width: f32,
+    uvs: &HashMap<String, UvRect>,
+) {
+    let glyphs = crate::render::gui::text::cached_font_glyphs();
+    let base = *origin * Matrix4::from_translation(cgmath::vec3(0.5, y_offset, 0.5));
+    let anchor = if front {
+        base
+    } else {
+        base * Matrix4::from_angle_y(Rad(std::f32::consts::PI))
+    };
+    let text_transform = anchor
+        * Matrix4::from_translation(cgmath::vec3(0.0, 0.0, z_offset))
+        * Matrix4::from_nonuniform_scale(scale, -scale, scale);
+    let color = text.color;
+    let dark = [
+        color[0] * 0.4,
+        color[1] * 0.4,
+        color[2] * 0.4,
+        color[3],
+    ];
+    let black = color[0] < 0.01 && color[1] < 0.01 && color[2] < 0.01;
+    let tint = if text.glow { color } else { dark };
+    let outline_tint = if black {
+        [240.0 / 255.0, 235.0 / 255.0, 204.0 / 255.0, color[3]]
+    } else {
+        dark
+    };
     let light = if text.glow { GLOW_LIGHT } else { [0.0, 15.0] };
-    let max_width = 90.0 * f;
+
     for (i, line) in text.lines.iter().enumerate() {
-        if line.trim().is_empty() {
+        let (chars, width) = sign_first_line(line, max_width, glyphs);
+        if chars.is_empty() {
             continue;
         }
-        let width = (line.chars().count() as f32 * 6.0 * f).clamp(0.0, max_width);
-        let y_top = 0.33333334 + f * (20.0 - 10.0 * i as f32);
-        let y_bottom = y_top - 9.0 * f;
-        let (x0, x1) = (0.5 - width * 0.5, 0.5 + width * 0.5);
-        let uvs_line = if front {
-            [
-                [rect.u_min, rect.v_max],
-                [rect.u_max, rect.v_max],
-                [rect.u_max, rect.v_min],
-                [rect.u_min, rect.v_min],
-            ]
-        } else {
-            [
-                [rect.u_max, rect.v_max],
-                [rect.u_min, rect.v_max],
-                [rect.u_min, rect.v_min],
-                [rect.u_max, rect.v_min],
-            ]
-        };
-        let corners = if front {
-            [
-                [x0, y_bottom, z],
-                [x1, y_bottom, z],
-                [x1, y_top, z],
-                [x0, y_top, z],
-            ]
-        } else {
-            [
-                [x1, y_bottom, z],
-                [x0, y_bottom, z],
-                [x0, y_top, z],
-                [x1, y_top, z],
-            ]
-        };
-        push_quad_light(out, idx, corners, uvs_line, origin, tint, light);
+        // `float f = (float)(-this.font.width(...) / 2)` : division entière
+        // Java après `ceil` de la largeur.
+        let width_int = width.ceil() as i32;
+        let mut x = -(width_int / 2) as f32;
+        let line_y = i as f32 * line_height - 2.0 * line_height;
+        for ch in chars {
+            let Some(g) = sign_glyph(glyphs, ch) else {
+                continue;
+            };
+            if !g.region.is_empty() && g.tex_size[0] > 0.0 && g.tex_size[1] > 0.0 {
+                if let Some(rect) = uvs.get(g.region).copied() {
+                    let u0 = rect.u_min
+                        + (rect.u_max - rect.u_min) * (g.src[0] / g.tex_size[0]);
+                    let u1 = rect.u_min
+                        + (rect.u_max - rect.u_min)
+                            * ((g.src[0] + g.src[2]) / g.tex_size[0]);
+                    let v0 = rect.v_min
+                        + (rect.v_max - rect.v_min) * (g.src[1] / g.tex_size[1]);
+                    let v1 = rect.v_min
+                        + (rect.v_max - rect.v_min)
+                            * ((g.src[1] + g.src[3]) / g.tex_size[1]);
+                    let glyph_uvs = [[u0, v0], [u0, v1], [u1, v1], [u1, v0]];
+                    let x0 = x;
+                    let x1 = x + g.size[0];
+                    let y0 = line_y + g.y_offset;
+                    let y1 = y0 + g.size[1];
+                    if text.glow {
+                        // `drawInBatch8xOutline` : 8 copies à ±1 px de police
+                        // (`GlyphInfo.getShadowOffset`), dessinées avant le
+                        // glyphe principal.
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let ox = dx as f32;
+                                let oy = dy as f32;
+                                let corners = [
+                                    [x0 + ox, y0 + oy, 0.0],
+                                    [x0 + ox, y1 + oy, 0.0],
+                                    [x1 + ox, y1 + oy, 0.0],
+                                    [x1 + ox, y0 + oy, 0.0],
+                                ];
+                                push_quad_light(
+                                    out,
+                                    idx,
+                                    corners,
+                                    glyph_uvs,
+                                    &text_transform,
+                                    outline_tint,
+                                    light,
+                                );
+                            }
+                        }
+                    }
+                    let corners = [
+                        [x0, y0, 0.0],
+                        [x0, y1, 0.0],
+                        [x1, y1, 0.0],
+                        [x1, y0, 0.0],
+                    ];
+                    push_quad_light(
+                        out,
+                        idx,
+                        corners,
+                        glyph_uvs,
+                        &text_transform,
+                        tint,
+                        light,
+                    );
+                }
+            }
+            x += g.advance;
+        }
     }
 }
 
@@ -4724,6 +4827,9 @@ mod tests {
             SOUL_CAMPFIRE_FIRE_TEXTURE,
             CAMPFIRE_LOG_TEXTURE,
             SPAWNER_TEXTURE,
+            "minecraft_textures_font_ascii",
+            "minecraft_textures_font_accented",
+            "minecraft_textures_font_nonlatin_european",
         ];
         names.extend([
             ChestVariant::Normal.texture_name(),
@@ -5108,9 +5214,15 @@ mod tests {
         // Recto devant la planche (z > 0.5), verso derrière (z < 0.4583).
         assert!(red.iter().all(|v| v.position[2] > 0.5));
         assert!(green.iter().all(|v| v.position[2] < 0.4583));
-        // Une seule ligne, centrée horizontalement.
+        // Une seule ligne, centrée horizontalement selon la largeur d'avance
+        // (`font.width("A") = 6`, `x = -(6/2) = -3`) ; la cellule du glyphe
+        // fait 8 px de large (`left = 0`, `right = 8`), d'où un centre de
+        // cellule à `( -3 + 5 ) / 2 = +1 px` de police = +1/96 bloc.
         let cx = red.iter().map(|v| v.position[0]).sum::<f32>() / red.len() as f32;
-        assert!((cx - 0.5).abs() < 1e-4);
+        assert!(
+            (cx - (0.5 + 1.0 / 96.0)).abs() < 1e-4,
+            "centre glyphe {cx}"
+        );
 
         // Yaw 90° (rotation=4) : Vanilla tourne de -rotation·22.5°, le recto
         // passe donc du côté -X (rotation autour du centre).
@@ -5128,12 +5240,135 @@ mod tests {
             .collect();
         assert!(!red.is_empty());
         assert!(red.iter().all(|v| v.position[0] < 0.5));
+        // Après Ry(90°), le décalage de demi-cellule du glyphe (+1 px de
+        // police) se retrouve sur Z : 0.5 + 1/96.
         let mean_z = red.iter().map(|v| v.position[2]).sum::<f32>() / red.len() as f32;
         assert!(
-            (mean_z - 0.5).abs() < 1e-3,
+            (mean_z - (0.5 + 1.0 / 96.0)).abs() < 1e-3,
             "centre z : {mean_z} ; positions : {:?}",
             red.iter().map(|v| v.position).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn panneau_texte_glyphes_uv_largeur_et_glow() {
+        let map = uvs();
+        let ascii = map.get("minecraft_textures_font_ascii").copied().unwrap();
+        let f = 0.015625 * (2.0 / 3.0);
+        let verts = |kind: BlockEntityKind| -> Vec<BlockEntityVertex> {
+            let data = BlockEntityRenderData {
+                kind,
+                ..data_with_sign()
+            };
+            let inst = block_entity_instances(&[data], 0.0);
+            block_entity_vertices(&inst[0], &map, 0.0).0
+        };
+        let glyph_verts = |vs: &[BlockEntityVertex]| -> Vec<BlockEntityVertex> {
+            // Le texte est le seul quad dont l'UV tombe dans la planche ASCII.
+            vs.iter()
+                .copied()
+                .filter(|v| {
+                    v.uv[0] >= ascii.u_min - 1e-6
+                        && v.uv[0] <= ascii.u_max + 1e-6
+                        && v.uv[1] >= ascii.v_min - 1e-6
+                        && v.uv[1] <= ascii.v_max + 1e-6
+                })
+                .collect()
+        };
+
+        // Texte noir non lumineux : teinte assombrie × 0.4, 4 sommets par
+        // glyphe (« A »), largeur centrée par `font.width / 2` (avance 6).
+        let mut text = SignText::default();
+        text.lines[0] = "A".to_string();
+        text.color = [1.0, 0.5, 0.25, 1.0];
+        let vs = verts(BlockEntityKind::Sign {
+            wood: SignWood::Oak,
+            front: text.clone(),
+            back: SignText::default(),
+        });
+        let glyphs = glyph_verts(&vs);
+        assert_eq!(glyphs.len(), 4, "un glyphe = un quad");
+        assert!(glyphs
+            .iter()
+            .all(|v| (v.tint[0] - 0.4).abs() < 1e-4
+                && (v.tint[1] - 0.2).abs() < 1e-4
+                && (v.tint[2] - 0.1).abs() < 1e-4));
+        let xmin = glyphs.iter().map(|v| v.position[0]).fold(f32::INFINITY, f32::min);
+        let xmax = glyphs.iter().map(|v| v.position[0]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((xmin - (0.5 - 3.0 * f)).abs() < 1e-5, "xmin {xmin}");
+        assert!((xmax - (0.5 + 5.0 * f)).abs() < 1e-5, "xmax {xmax}");
+        assert!(glyphs
+            .iter()
+            .all(|v| (v.position[2] - (0.5 + 7.0 / 150.0)).abs() < 1e-5));
+
+        // Deux caractères (dont un espace, sans géométrie) : la largeur
+        // cumulée décale le centrage (`width("A B")`).
+        text.lines[0] = "A B".to_string();
+        let vs2 = verts(BlockEntityKind::Sign {
+            wood: SignWood::Oak,
+            front: text.clone(),
+            back: SignText::default(),
+        });
+        let glyphs2 = glyph_verts(&vs2);
+        assert_eq!(glyphs2.len(), 8, "l'espace n'émet aucun quad");
+        let xmin2 = glyphs2.iter().map(|v| v.position[0]).fold(f32::INFINITY, f32::min);
+        assert!(xmin2 < xmin - 1e-4, "centrage sur trois avances");
+
+        // Texte lumineux noir : 8 copies de contour crème + le glyphe noir
+        // (`drawInBatch8xOutline`), plein jour `[15, 15]`.
+        let mut glow = SignText::default();
+        glow.lines[0] = "A".to_string();
+        glow.glow = true;
+        let vsg = verts(BlockEntityKind::Sign {
+            wood: SignWood::Oak,
+            front: glow,
+            back: SignText::default(),
+        });
+        let gg = glyph_verts(&vsg);
+        assert_eq!(gg.len(), 9 * 4, "8 contours + glyphe");
+        let cream = gg
+            .iter()
+            .filter(|v| (v.tint[0] - 240.0 / 255.0).abs() < 1e-4)
+            .count();
+        let black = gg
+            .iter()
+            .filter(|v| v.tint[0] < 0.01 && v.tint[1] < 0.01 && v.tint[2] < 0.01)
+            .count();
+        assert_eq!(cream, 8 * 4);
+        assert_eq!(black, 4);
+        assert!(gg.iter().all(|v| v.light == [15.0, 15.0]));
+    }
+
+    #[test]
+    fn panneau_texte_premiere_ligne_et_coupure() {
+        let glyphs = crate::render::gui::text::cached_font_glyphs();
+        let adv = |s: &str| -> f32 {
+            s.chars()
+                .map(|c| sign_glyph_advance(glyphs, c))
+                .sum::<f32>()
+        };
+        // Tient en entier : pas de coupure.
+        let (chars, width) = sign_first_line("AB", 90.0, glyphs);
+        assert_eq!(chars, vec!['A', 'B']);
+        assert!((width - adv("AB")).abs() < 1e-4);
+        // Saut de ligne : coupé avant.
+        let (chars, _) = sign_first_line("AB\nCD", 90.0, glyphs);
+        assert_eq!(chars, vec!['A', 'B']);
+        // Débordement sur un mot : coupé avant le caractère qui déborde.
+        let word = "WWWWWWWWWWWWWWWWWWWW";
+        let (chars, width) = sign_first_line(word, 90.0, glyphs);
+        assert!(width <= 90.0);
+        assert!(chars.len() < word.chars().count());
+        assert!(width + sign_glyph_advance(glyphs, 'W') > 90.0);
+        // Débordement après un espace : coupure au dernier espace (exclu).
+        let (chars, width) = sign_first_line("AAAA AAAA", adv("AAAA") + 1.0, glyphs);
+        assert_eq!(chars, vec!['A', 'A', 'A', 'A']);
+        assert!(width <= adv("AAAA") + 1.0);
+        // Limite des panneaux suspendus (60 px) : « Bonjour » tient,
+        // un texte plus long est tronqué.
+        let (chars, width) = sign_first_line("Bonjour le monde", 60.0, glyphs);
+        assert!(width <= 60.0);
+        assert!(chars.len() < "Bonjour le monde".chars().count());
     }
 
     fn data_with_sign() -> BlockEntityRenderData {
@@ -6792,6 +7027,9 @@ mod tests {
             SOUL_CAMPFIRE_FIRE_TEXTURE,
             CAMPFIRE_LOG_TEXTURE,
             SPAWNER_TEXTURE,
+            "minecraft_textures_font_ascii",
+            "minecraft_textures_font_accented",
+            "minecraft_textures_font_nonlatin_european",
         ];
         for v in [
             ChestVariant::Normal,
