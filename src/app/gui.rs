@@ -138,6 +138,9 @@ impl App {
         let tool_highlight_bg = (self.opts.index(options::Opt::BackgroundForChatOnly) == 1)
             .then(|| self.opts.get(options::Opt::TextBackgroundOpacity) as f32);
 
+        // Recharge d'attaque (attribut `ATTACK_SPEED` + arme + effets) lue avant
+        // l'emprunt mutable du renderer.
+        let player_attack_speed = self.player_attack_speed();
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -594,8 +597,7 @@ impl App {
                 // Indicateur d'attaque (`Options.attackIndicator`) : progression
                 // `getAttackStrengthScale(0.0)` et délai de l'item en main
                 // (`getCurrentItemAttackStrengthDelay`).
-                let attack_speed = self.inventory.held_attack_speed()
-                    * crate::entity::effect::attack_speed_multiplier(&self.worlds.effects);
+                let attack_speed = player_attack_speed;
                 let attack = menu::AttackIndicatorState {
                     mode: self.opts.index(options::Opt::AttackIndicator),
                     strength: self.player.as_ref().map_or(1.0, |p| {

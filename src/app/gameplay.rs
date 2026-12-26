@@ -5716,8 +5716,7 @@ impl App {
             self.hand_main_item = current;
         }
         if let Some(p) = &self.player {
-            let attack_speed = self.inventory.held_attack_speed()
-                * crate::entity::effect::attack_speed_multiplier(&self.worlds.effects);
+            let attack_speed = self.player_attack_speed();
             let f = p.get_attack_strength_scale(1.0, attack_speed);
             let target = if same { f * f * f } else { 0.0 };
             self.hand_main_height += (target - self.hand_main_height).clamp(-0.4, 0.4);
@@ -11203,8 +11202,7 @@ impl App {
             })
             .unwrap_or(false);
         const PLAYER_ATTRIBUTE_MOVEMENT_SPEED: f32 = 0.1; // `Attributes.MOVEMENT_SPEED`
-        let attack_speed = self.inventory.held_attack_speed()
-            * crate::entity::effect::attack_speed_multiplier(&self.worlds.effects);
+        let attack_speed = self.player_attack_speed();
         let strength = player.get_attack_strength_scale(0.5, attack_speed);
         let strong = strength > 0.9;
         let critical = strong
@@ -11236,9 +11234,7 @@ impl App {
         // Force/Faiblesse) multiplié par `0.2 + f2² × 0.8`, bonus
         // d'enchantement (Tranchant/Châtiment/Fléau/Impaling) multiplié par
         // `f2`, critique ×1,5 sur la base seule, puis `f += f1`.
-        let base_attack_damage = (self.inventory.held_attack_damage()
-            + crate::entity::effect::attack_damage_modifier(&self.worlds.effects))
-            .max(0.0);
+        let base_attack_damage = self.player_attack_damage();
         let target_kind = crate::entity::mob::mob_target_kind(self.mobs[index].kind);
         let weapon_bonus = self.inventory.held_meta().map_or(0.0, |meta| {
             crate::entity::enchant_effects::attack_damage_bonus(meta, target_kind)
@@ -12467,13 +12463,10 @@ impl App {
 
         // `Player.attack` : attribut `ATTACK_DAMAGE` × force d'attaque ;
         // `flag2` (critique) exige `instanceof LivingEntity` → jamais vrai ici.
-        let attack_speed = self.inventory.held_attack_speed()
-            * crate::entity::effect::attack_speed_multiplier(&self.worlds.effects);
+        let attack_speed = self.player_attack_speed();
         let strength = player.get_attack_strength_scale(0.5, attack_speed);
         let strong = strength > 0.9;
-        let base_attack_damage = (self.inventory.held_attack_damage()
-            + crate::entity::effect::attack_damage_modifier(&self.worlds.effects))
-            .max(0.0);
+        let base_attack_damage = self.player_attack_damage();
         let weapon_bonus = self.inventory.held_meta().map_or(0.0, |meta| {
             crate::entity::enchant_effects::attack_damage_bonus(
                 meta,
@@ -24590,6 +24583,60 @@ mod tests {
                 "pitch {pitch} hors bornes Vanilla"
             );
         }
+    }
+
+    /// Attributs `ATTACK_DAMAGE` et `ATTACK_SPEED` du joueur (`/attribute`)
+    /// consommés par la mêlée et la recharge d'attaque : base modifiée +
+    /// bonus d'arme, sans changer le comportement par défaut.
+    #[test]
+    fn attributs_attack_damage_et_attack_speed_consommes() {
+        use crate::entity::attributes::{Attribute, AttributeModifier, Operation};
+        let mut app = melee_app();
+        hold_item(&mut app, "diamond_sword", 1);
+        // Défauts inchangés : vitesse 4,0 − 2,4 = 1,6 ; dégâts 1,0 + 6,0 = 7,0.
+        assert!((app.player_attack_speed() - 1.6).abs() < 1e-5);
+        assert!((app.player_attack_damage() - 7.0).abs() < 1e-5);
+
+        // Base `ATTACK_SPEED` relevée à 8,0 → 8,0 − 2,4 = 5,6 (recharge ~×3,5).
+        assert!(app.player_set_attribute_base(Attribute::AttackSpeed, 8.0));
+        assert!((app.player_attack_speed() - 5.6).abs() < 1e-5);
+        app.player.as_mut().unwrap().attack_strength_ticker = 0;
+        assert!(
+            app.player
+                .unwrap()
+                .get_attack_strength_scale(0.5, app.player_attack_speed())
+                > app
+                    .player
+                    .unwrap()
+                    .get_attack_strength_scale(0.5, 1.6),
+            "recharge accélérée par l'attribut"
+        );
+
+        // Base `ATTACK_DAMAGE` 5,0 + bonus d'épée 6,0 = 11,0 dégâts en mêlée.
+        assert!(app.player_set_attribute_base(Attribute::AttackDamage, 5.0));
+        assert!((app.player_attack_damage() - 11.0).abs() < 1e-5);
+        push_front_mob(&mut app, crate::entity::registry::MobKind::Zombie);
+        let before = app.mobs[0].health;
+        app.player.as_mut().unwrap().attack_strength_ticker = 100;
+        assert!(app.attack_mob_with_item(), "zombie touché");
+        assert!(
+            (before - app.mobs[0].health - 11.0).abs() < 1e-4,
+            "11 dégâts attendus, obtenu {}",
+            before - app.mobs[0].health
+        );
+
+        // Modificateur permanent `ADDITION` de `/attribute` : +3 → 14,0.
+        let modifier = AttributeModifier::new(
+            [1, 2, 3, 4],
+            "bonus",
+            3.0,
+            Operation::Addition,
+        );
+        assert!(app.player_add_attribute_modifier(Attribute::AttackDamage, modifier));
+        assert!((app.player_attack_damage() - 14.0).abs() < 1e-5);
+        // Main nue : attribut 8,0 (5 + 3) sans bonus d'arme.
+        app.inventory.slots[0] = ItemStack::EMPTY;
+        assert!((app.player_attack_damage() - 8.0).abs() < 1e-5);
     }
 
     /// **Dégâts d'attaque par item** (`Player.attack` : base 1,0 +

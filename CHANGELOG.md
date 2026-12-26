@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Attributs joueur : `ATTACK_DAMAGE` et `ATTACK_SPEED` consommés en combat
+- **Calculs centralisés** (`app/mod.rs`) : `App::player_attack_damage()`
+  (attribut `ATTACK_DAMAGE` — base + modificateurs `/attribute`, Force/
+  Faiblesse — plus le bonus de l'arme tenue au-dessus de la base nue) et
+  `App::player_attack_speed()` (attribut `ATTACK_SPEED` + modificateur d'arme
+  au-dessus de 4,0, puis multiplicateur d'effets existant). Sans
+  `/attribute`, les valeurs restent strictement identiques aux anciennes
+  (`held_attack_damage + effets`, `held_attack_speed × multiplicateur`).
+- **Câblage** : mêlée des mobs et des véhicules (`app/gameplay.rs`), recharge
+  de l'attaque à la main (`tick_hand_heights`) et indicateur d'attaque du HUD
+  (`app/gui.rs`). Écart restant documenté : `LUCK` n'est pas encore transmis
+  aux contextes de butin/pêche.
+- **Tests** : `attributs_attack_damage_et_attack_speed_consommes` (défauts,
+  base, modificateur permanent, dégâts réels en mêlée, recharge accélérée) ;
+  `degats_d_attaque_par_item`, `attribute` (11), `app::gui` (8) verts.
+
+
 ### Cartes et bannières : marqueurs de bannière fidèles (`MapItem.useOn`, `checkBanners`)
 - **Nom personnalisé des bannières** (`world/block_entity/banner.rs`,
   `world/block_entity/structure.rs`, `app/java_import.rs`) : `BannerState`

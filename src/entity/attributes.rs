@@ -32,7 +32,12 @@
 //   · la mise à jour de la base par défaut lorsqu'un état d'espèce change
 //     après une modification explicite par `/attribute` (ex. loup apprivoisé,
 //     Slime redimensionné) ne réécrit pas une instance déjà créée : écart
-//     documenté, sans invention.
+//     documenté, sans invention ;
+//   · côté joueur, `ATTACK_DAMAGE` et `ATTACK_SPEED` sont consommés (mêlée,
+//     véhicules, recharge/HUD : `App::player_attack_damage` /
+//     `player_attack_speed`), `MAX_HEALTH`/`MOVEMENT_SPEED`/`ARMOR`/
+//     `ARMOR_TOUGHNESS` via les chemins existants ; `LUCK` n'est pas encore
+//     lu par les tirages de butin ni la pêche.
 
 use std::collections::BTreeMap;
 

@@ -649,6 +649,35 @@ impl App {
         })
     }
 
+    /// Dégâts d'attaque effectifs du joueur (`LivingEntity.getAttributeValue`
+    /// de `ATTACK_DAMAGE`) : attribut (base + modificateurs `/attribute`,
+    /// Force/Faiblesse) additionné au bonus de l'arme tenue au-dessus de la
+    /// base nue 1,0 (`ItemAttributeModifiers` du `SwordItem`/`DiggerItem`).
+    /// Sans `/attribute`, égale `held_attack_damage + effet Force/Faiblesse`.
+    pub(crate) fn player_attack_damage(&self) -> f32 {
+        let attr = self
+            .player_attribute_value(crate::entity::attributes::Attribute::AttackDamage)
+            .unwrap_or(1.0) as f32;
+        let tool_bonus = self.inventory.held_attack_damage() - 1.0;
+        (attr + tool_bonus).max(0.0)
+    }
+
+    /// Vitesse d'attaque effective du joueur (`LivingEntity.getAttributeValue`
+    /// de `ATTACK_SPEED`) : attribut (base + modificateurs `/attribute`)
+    /// additionné au modificateur d'arme au-dessus de la base nue 4,0
+    /// (`BASE_ATTACK_SPEED`), puis multiplicateur d'effets existant
+    /// (`attack_speed_multiplier`). Sans `/attribute`, égale
+    /// `held_attack_speed × multiplicateur`.
+    pub(crate) fn player_attack_speed(&self) -> f32 {
+        let attr = self
+            .player_attribute_value(crate::entity::attributes::Attribute::AttackSpeed)
+            .unwrap_or(crate::inventory::BASE_ATTACK_SPEED as f64) as f32;
+        let tool_delta =
+            self.inventory.held_attack_speed() - crate::inventory::BASE_ATTACK_SPEED;
+        (attr + tool_delta).max(0.0)
+            * crate::entity::effect::attack_speed_multiplier(&self.worlds.effects)
+    }
+
     /// `AttributeMap.getInstance(...).setBaseValue` (`/attribute … base set`).
     pub(crate) fn player_set_attribute_base(
         &mut self,

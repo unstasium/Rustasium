@@ -71,9 +71,11 @@
 // d'origine). Écarts documentés : les
 // modificateurs transitoires (équipement/effets) ne figurent pas dans la
 // carte d'attributs mais sont inclus dans `get` (armure/robustesse joueur,
-// Force/Faiblesse, Vitesse/Lenteur, Health Boost) ; `attack_speed`, `luck` et
-// `attack_damage` du joueur modifiés par `/attribute` ne sont pas encore
-// consommés par la boucle d'attaque/pêche. Les groupes d'UUID plus courts que
+// Force/Faiblesse, Vitesse/Lenteur, Health Boost) ; `attack_damage` et
+// `attack_speed` du joueur sont consommés par la mêlée, les véhicules, la
+// recharge d'attaque et l'indicateur du HUD (`App::player_attack_damage` /
+// `player_attack_speed`, bonus d'arme ajouté par-dessus l'attribut) ; `luck`
+// reste à câbler au butin et à la pêche. Les groupes d'UUID plus courts que
 // la forme canonique sont acceptés comme `UUID.fromString`.
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
