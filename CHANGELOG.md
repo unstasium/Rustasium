@@ -1,6 +1,22 @@
 ## [Unreleased]
 
 
+### Joueur : soin de 1 PV tous les 20 ticks en Peaceful (`Player.aiStep`)
+- **Santé** (`entity/health.rs`) : `PlayerHealth::tick_survival` applique
+  désormais la moitié santé du bloc Peaceful de `Player.aiStep` (l.480-481) :
+  sous `difficulty == Peaceful && naturalRegeneration`, si
+  `health > 0 && health < max_health && tickCount % 20 == 0` →
+  `heal(1.0)` **avant** `FoodData.tick` (comme `Player.tick` l.236 puis
+  l.244), avec le `tickCount` de `Breath` ; aucun soin hors Peaceful, règle
+  éteinte, PV pleins ou joueur mort.
+- **Constante et docs** (`entity/hunger.rs`) : `PEACEFUL_HEAL_INTERVAL = 20` ;
+  les écarts documentés « moitié santé hors périmètre » sont retirés.
+- **Tests** : `soin_peaceful_tous_les_20_ticks` (pas de soin avant le 20e
+  tick, +1 PV au tick 20, pas de double soin, règle éteinte, Normal, PV
+  pleins) ; suites `entity::health` (42 verts), `entity::hunger` (11 verts)
+  et `faim_peaceful_un_point_tous_les_10_ticks`.
+
+
 ### Rendu : fissures du golem de fer (`IronGolemCrackinessLayer`)
 - **État de rendu** (`render/entity/animation.rs`) : nouveau champ
   `EntityAnimationState::iron_golem_crackiness` (encodage Vanilla 0 = HIGH,

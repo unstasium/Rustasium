@@ -42,6 +42,7 @@ use crate::entity::effect::{ActiveEffect, ActiveEffects};
 use crate::entity::enchant_effects::{final_damage, DamageType};
 use crate::entity::hunger::{
     Difficulty, FoodData, FoodProperties, FoodTickOutcome, ItemUse, EXHAUSTION_DAMAGE,
+    PEACEFUL_HEAL_INTERVAL,
 };
 
 /// Points de vie maximaux du joueur (`Player.MAX_HEALTH`).
@@ -818,8 +819,9 @@ impl PlayerHealth {
     }
 
     /// Un tick de survie Vanilla : invulnérabilité, `Player.aiStep` Peaceful
-    /// (faim +1 / 10 ticks) puis `FoodData.tick`
-    /// (effet de l'exhaustion, régénération rapide/lente, famine).
+    /// (soin +1 PV / 20 ticks si blessé, faim +1 / 10 ticks) puis
+    /// `FoodData.tick` (effet de l'exhaustion, régénération rapide/lente,
+    /// famine).
     ///
     /// - `difficulty` : difficulté du monde (`App.worlds.difficulty`) ;
     /// - `natural_regeneration` : règle de jeu `naturalRegeneration` ;
@@ -832,12 +834,23 @@ impl PlayerHealth {
         can_starve: bool,
     ) {
         self.tick();
-        // `Player.aiStep` (Player.java l.479-487), partie **faim** :
-        // `needsFood() && tickCount % 10 == 0` → `setFoodLevel(+1)` en
-        // Peaceful. Avant `FoodData.tick`, comme `Player.tick` (l.236 puis
+        // `Player.aiStep` (Player.java l.479-487) en Peaceful, sous la garde
+        // `difficulty == PEACEFUL && RULE_NATURAL_REGENERATION` :
+        //   · santé (l.480-481) : `getHealth() < getMaxHealth() &&
+        //     tickCount % 20 == 0` → `heal(1.0F)` ;
+        //   · faim (l.484-485) : `needsFood() && tickCount % 10 == 0` →
+        //     `setFoodLevel(+1)`, sans saturation (`FoodData::tick_peaceful`).
+        // Les deux précèdent `FoodData.tick`, comme `Player.tick` (l.236 puis
         // l.244) ; `tickCount` = [`Breath::tick_count`] (incrémenté par
-        // `App::update_environment` avant ce tick). Écarts (moitié santé du
-        // bloc, saturation) : voir `entity::hunger`.
+        // `App::update_environment` avant ce tick).
+        if difficulty == Difficulty::Peaceful
+            && natural_regeneration
+            && self.health > 0.0
+            && self.health < self.max_health()
+            && self.breath.tick_count() % PEACEFUL_HEAL_INTERVAL == 0
+        {
+            self.heal(1.0);
+        }
         self.food.tick_peaceful(
             difficulty,
             natural_regeneration,
@@ -1147,6 +1160,63 @@ mod tests {
             h.tick_survival(Difficulty::Normal, false, true);
         }
         assert_eq!(h.health, 17.0, "naturalRegeneration=false");
+    }
+
+    /// `Player.aiStep` l.480-481 : en Peaceful + `naturalRegeneration`,
+    /// `heal(1.0F)` tous les 20 ticks (`tickCount % 20 == 0`) tant que
+    /// `health < max_health` ; coupé en Normal ou sans la règle, et sans
+    /// effet à PV pleins.
+    #[test]
+    fn soin_peaceful_tous_les_20_ticks() {
+        let mut h = PlayerHealth::new();
+        h.apply_damage(5.0);
+        // Faim 17 et saturation nulle : `FoodData.tick` ne soigne pas dans
+        // cette fenêtre courte (timer lent 80 ticks), seul l'est `aiStep`.
+        h.food.set_food_level(17);
+        h.food.set_saturation(0.0);
+        h.food.set_exhaustion(0.0);
+        for _ in 0..19 {
+            h.breath.tick_freezing(false, false);
+            h.tick_survival(Difficulty::Peaceful, true, true);
+        }
+        assert_eq!(h.health, 15.0, "pas de soin avant le 20e tick");
+        h.breath.tick_freezing(false, false);
+        h.tick_survival(Difficulty::Peaceful, true, true);
+        assert_eq!(h.health, 16.0, "heal(1.0F) au tickCount 20");
+        // Tick suivant : pas de second soin.
+        h.breath.tick_freezing(false, false);
+        h.tick_survival(Difficulty::Peaceful, true, true);
+        assert_eq!(h.health, 16.0);
+        // Règle éteinte : aucun soin même aux multiples de 20.
+        let mut off = PlayerHealth::new();
+        off.apply_damage(5.0);
+        off.food.set_food_level(17);
+        off.food.set_saturation(0.0);
+        off.food.set_exhaustion(0.0);
+        for _ in 0..40 {
+            off.breath.tick_freezing(false, false);
+            off.tick_survival(Difficulty::Peaceful, false, true);
+        }
+        assert_eq!(off.health, 15.0, "naturalRegeneration=false");
+        // Hors Peaceful (Normal) : le bloc `aiStep` est inactif.
+        let mut normal = PlayerHealth::new();
+        normal.apply_damage(5.0);
+        normal.food.set_food_level(0);
+        normal.food.set_saturation(0.0);
+        normal.food.set_exhaustion(0.0);
+        for _ in 0..20 {
+            normal.breath.tick_freezing(false, false);
+            normal.tick_survival(Difficulty::Normal, true, true);
+        }
+        assert_eq!(normal.health, 15.0, "pas de soin Peaceful en Normal");
+        // PV pleins : borné à max_health.
+        let mut full = PlayerHealth::new();
+        full.food.set_food_level(17);
+        for _ in 0..25 {
+            full.breath.tick_freezing(false, false);
+            full.tick_survival(Difficulty::Peaceful, true, true);
+        }
+        assert_eq!(full.health, PLAYER_MAX_HEALTH);
     }
 
     /// Famine : faim ≤ 0 → 1 dégât / 80 ticks (`FoodData`), PV > 10 en Normal.

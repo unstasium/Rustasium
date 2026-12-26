@@ -38,7 +38,8 @@
 //     aucune ligne de 1.20.1 : la source Java n'ajoute pas de saturation) ;
 //   - la moitié **santé** du même bloc `Player.aiStep` (l.480-481 :
 //     `getHealth() < getMaxHealth() && tickCount % 20 == 0` → `heal(1.0F)`)
-//     n'est pas portée ici (lot santé, hors périmètre de ce module) ;
+//     est portée par `PlayerHealth::tick_survival` (`entity::health`) avant
+//     `FoodData.tick`, avec la même garde Peaceful + `naturalRegeneration` ;
 //   - `Item.getCraftingRemainingItem` (reste de **crafting**, ex. : seau
 //     vide dans une recette) n'est pas lié à la consommation : porté par le
 //     lot crafts ;
@@ -82,6 +83,9 @@ pub const EXHAUSTION_DAMAGE: f32 = 0.1;
 /// Cadence de la montée de faim en Peaceful (`Player.aiStep` l.484 :
 /// `tickCount % 10 == 0`).
 pub const PEACEFUL_FOOD_INTERVAL: u64 = 10;
+/// Cadence du soin de 1 PV en Peaceful (`Player.aiStep` l.480 :
+/// `tickCount % 20 == 0`), appliqué par `PlayerHealth::tick_survival`.
+pub const PEACEFUL_HEAL_INTERVAL: u64 = 20;
 
 /// Difficulté du monde (`Difficulty`, indices Vanilla 0..3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,10 +342,10 @@ impl FoodData {
     /// `tick_count` est celui de l'entité (`Entity.tickCount`, incrémenté par
     /// `ServerLevel.tickNonPassenger` avant `tick()`).
     ///
-    /// Retourne vrai si la faim a monté. Écart documenté : la formule Java
-    /// n'ajoute **aucune saturation** (`setFoodLevel` nu) — et la moitié
-    /// **santé** du même bloc (`heal(1.0F)` tous les 20 ticks) reste hors de
-    /// ce module (voir la tête de module).
+    /// Retourne vrai si la faim a monté. La formule Java n'ajoute **aucune
+    /// saturation** (`setFoodLevel` nu) ; la moitié **santé** du même bloc
+    /// (`heal(1.0F)` tous les `PEACEFUL_HEAL_INTERVAL` ticks) est appliquée
+    /// par `PlayerHealth::tick_survival` (`entity::health`).
     pub fn tick_peaceful(
         &mut self,
         difficulty: Difficulty,
