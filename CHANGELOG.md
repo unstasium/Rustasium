@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Moteur : annulation coopérative des tâches LOD en cours de calcul
+- **Hauteurs worldgen annulables** (`world/gen/chunk_gen.rs`) :
+  `column_base_heights_batched_cancelled` consulte un prédicat
+  d'annulation entre les colonnes et les tranches verticales et renvoie
+  `None` dès qu'il est levé ; `column_base_heights_batched` délègue avec un
+  prédicat toujours faux (résultat identique bit à bit, vérifié par les
+  tests existants).
+- **Colonnes LOD lointaines** (`world/lod.rs`) :
+  `build_worldgen_column_lod_cancelled` vérifie l'annulation avant/pendant
+  l'échantillonnage (hauteurs batchées ou ponctuelles, points de biome) et
+  avant le maillage ; `build_worldgen_column_lod` garde son API et délègue.
+- **Pool de workers** (`world/lod_worker.rs`) : chaque tâche en cours porte
+  un jeton `AtomicBool` enregistré dans l'état partagé ; `cancel_running`
+  lève le jeton des tâches devenues obsolètes (compteur
+  `cancelled_running`, `running()` exposé pour les tests), le worker
+  s'arrête au point de contrôle suivant et libère sa place normalement.
+  `queue` reste priorisée/FIFO, `Drop` joint toujours les workers.
+- **Rendu LOD** (`render/lod_render.rs`) : `cancel_running` est appelé avec
+  le même prédicat que `cancel_queued` à chaque frame ; les résultats
+  annulés restent filtrés par `matches`/`pending_distant`.
+- **Tests** : `worldgen_lod_annulation_cooperative` (jeton levé avant,
+  annulation en cours, parité bit à bit stride 1/8/16),
+  `annulation_cooperative_des_taches_en_cours` (jeton d'une tâche en cours,
+  non-recomptage, tâche non annulée inchangée) ; suites `world::lod` et
+  `lod_worker` vertes (17 passés + 3 ignorés).
 ### IA : argenté (réveil des amis, fusion dans la pierre infestée) et cabrage aléatoire des équidés
 - **Blocs infestés** (`world/block/infested.rs`) : correspondance fidèle
   `InfestedBlock` hôte ↔ infesté pour les 7 couples Vanilla (stone,

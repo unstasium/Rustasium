@@ -26,9 +26,12 @@
 //   · `reprioritize_queued` recalcule les priorités restantes quand le centre
 //     change ;
 //   · `submit_prioritized` remplace la pire tâche encore en file quand le
-//     plafond est atteint et qu'une tâche plus urgente arrive.
-// Les tâches déjà en cours de calcul ne sont pas interrompues : leur résultat
-// reste filtré par `LodJobResult::matches` et par `pending_distant`.
+//     plafond est atteint et qu'une tâche plus urgente arrive ;
+//   · `cancel_running` lève un jeton coopératif partagé avec le worker : la
+//     tâche en cours s'arrête au prochain point de contrôle
+//     (`build_worldgen_column_lod_cancelled` /
+//     `column_base_heights_batched_cancelled`) et renvoie `None` ; son
+//     résultat reste filtré par `LodJobResult::matches` et `pending_distant`.
 //
 // Écarts documentés (aucune invention) :
 //   · seules les colonnes **lointaines** (sans chunk chargé) sont déportées ;
@@ -37,16 +40,18 @@
 //   · le nombre de workers est fixe (`DEFAULT_LOD_WORKERS`) et ne s'adapte pas
 //     à la charge : le budget de constructions par frame et le plafond de
 //     tâches en vol bornent le travail ;
-//   · une tâche en cours n'est pas annulable en plein calcul (pas de jeton
-//     coopératif dans `build_worldgen_column_lod`) ; seules les tâches en file
-//     sont annulées/évincées.
+//   · l'annulation en cours est coopérative : le worker ne s'interrompt
+//     qu'aux points de contrôle (colonnes/tranches verticales des hauteurs,
+//     points de biome) et pas au milieu d'un appel de bruit ; le générateur
+//     worldgen reste en cache thread-local.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::world::gen::dimension::Dimension;
-use crate::world::lod::{build_worldgen_column_lod, LodMesh};
+use crate::world::lod::{build_worldgen_column_lod_cancelled, LodMesh};
 use crate::world::world::ChunkKey;
 
 /// Nombre de workers par défaut (reste modeste : le serveur a déjà les
@@ -122,12 +127,21 @@ struct QueuedJob {
     seq: u64,
 }
 
+/// Tâche actuellement calculée par un worker : jeton d'annulation coopératif
+/// partagé avec le thread principal (`cancel_running`).
+struct RunningJob {
+    seq: u64,
+    job: LodJob,
+    cancel: Arc<AtomicBool>,
+}
+
 /// File d'attente partagée workers / thread principal (plafonnée par
 /// l'appelant, donc petite : une recherche linéaire de la meilleure ou de la
 /// pire tâche coûte au plus quelques dizaines de comparaisons).
 #[derive(Default)]
 struct QueueState {
     jobs: Vec<QueuedJob>,
+    running: Vec<RunningJob>,
     closed: bool,
 }
 
@@ -184,6 +198,7 @@ pub struct DistantLodWorkers {
     submitted: u64,
     completed: u64,
     cancelled: u64,
+    cancelled_running: u64,
     evicted: u64,
 }
 
@@ -201,7 +216,7 @@ impl DistantLodWorkers {
             let handle = thread::Builder::new()
                 .name(format!("mcrs-lod-{i}"))
                 .spawn(move || loop {
-                    let job = {
+                    let (seq, job, cancel) = {
                         let (lock, cond) = &*queue;
                         let mut guard = match lock.lock() {
                             Ok(g) => g,
@@ -211,7 +226,13 @@ impl DistantLodWorkers {
                         };
                         loop {
                             if let Some(q) = guard.pop_next() {
-                                break q.job;
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                guard.running.push(RunningJob {
+                                    seq: q.seq,
+                                    job: q.job,
+                                    cancel: Arc::clone(&cancel),
+                                });
+                                break (q.seq, q.job, cancel);
                             }
                             if guard.closed {
                                 return;
@@ -222,13 +243,24 @@ impl DistantLodWorkers {
                             };
                         }
                     };
-                    let mesh = build_worldgen_column_lod(
-                        job.seed,
-                        job.dimension,
-                        job.key,
-                        job.stride,
-                        job.revision,
-                    );
+                    let mesh = if cancel.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        build_worldgen_column_lod_cancelled(
+                            job.seed,
+                            job.dimension,
+                            job.key,
+                            job.stride,
+                            job.revision,
+                            &|| cancel.load(Ordering::Relaxed),
+                        )
+                    };
+                    {
+                        let (lock, _) = &*queue;
+                        if let Ok(mut guard) = lock.lock() {
+                            guard.running.retain(|r| r.seq != seq);
+                        }
+                    }
                     let result = LodJobResult {
                         key: job.key,
                         stride: job.stride,
@@ -257,6 +289,7 @@ impl DistantLodWorkers {
             submitted: 0,
             completed: 0,
             cancelled: 0,
+            cancelled_running: 0,
             evicted: 0,
         }
     }
@@ -276,6 +309,7 @@ impl DistantLodWorkers {
             submitted: 0,
             completed: 0,
             cancelled: 0,
+            cancelled_running: 0,
             evicted: 0,
         }
     }
@@ -299,6 +333,20 @@ impl DistantLodWorkers {
     /// Total de tâches retirées de la file avant exécution (`cancel_queued`).
     pub fn cancelled(&self) -> u64 {
         self.cancelled
+    }
+
+    /// Total de tâches en cours de calcul signalées obsolètes
+    /// (`cancel_running`), arrêtées coopérativement par leur worker.
+    pub fn cancelled_running(&self) -> u64 {
+        self.cancelled_running
+    }
+
+    /// Nombre de tâches actuellement en cours de calcul (workers actifs).
+    pub fn running(&self) -> usize {
+        let (lock, _) = &*self.queue;
+        lock.lock()
+            .map(|g| g.running.len())
+            .unwrap_or_else(|e| e.into_inner().running.len())
     }
 
     /// Total de tâches évincées par une soumission plus prioritaire.
@@ -402,6 +450,26 @@ impl DistantLodWorkers {
         cancelled
     }
 
+    /// Signale aux workers les tâches **en cours de calcul** pour lesquelles
+    /// `keep` renvoie faux : leur jeton coopératif est levé et le calcul
+    /// s'arrête au prochain point de contrôle. Retourne le nombre de tâches
+    /// nouvellement signalées (les tâches déjà signalées ne sont pas
+    /// recomptées). Les tâches restent comptées dans `in_flight()` jusqu'à ce
+    /// que leur résultat (`mesh == None`) soit drainé.
+    pub fn cancel_running(&mut self, keep: impl Fn(&LodJob) -> bool) -> usize {
+        let (lock, _) = &*self.queue;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut marked = 0usize;
+        for running in guard.running.iter() {
+            if !keep(&running.job) && !running.cancel.swap(true, Ordering::Relaxed) {
+                marked += 1;
+            }
+        }
+        drop(guard);
+        self.cancelled_running += marked as u64;
+        marked
+    }
+
     /// Recalcule la priorité des tâches encore en file (sans changer leur
     /// numéro de séquence : les ex æquo restent FIFO).
     pub fn reprioritize_queued(&mut self, priority: impl Fn(&LodJob) -> i64) {
@@ -452,6 +520,7 @@ impl Drop for DistantLodWorkers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::lod::build_worldgen_column_lod;
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
@@ -633,6 +702,63 @@ mod tests {
         // Capacité nulle : aucune tâche acceptée.
         assert!(!pool.submit_if_capacity(job, 0));
         assert_eq!(pool.in_flight(), 0);
+    }
+
+    #[test]
+    fn annulation_cooperative_des_taches_en_cours() {
+        data();
+        // Stride 1 : calcul assez long pour qu'au moins un worker soit encore
+        // en cours quand le thread principal signale l'obsolescence.
+        let mut pool = DistantLodWorkers::new(1);
+        let job = LodJob {
+            key: (2, 2),
+            stride: 1,
+            revision: 3,
+            seed: 42,
+            dimension: Dimension::Overworld,
+            priority: 0,
+        };
+        assert!(pool.submit(job));
+        // Attend que le worker ait commencé (tâche retirée de la file).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pool.running() == 0 && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(pool.running(), 1, "tâche en cours de calcul");
+        let marked = pool.cancel_running(|_| false);
+        assert_eq!(marked, 1);
+        assert_eq!(pool.cancelled_running(), 1);
+        // Un second appel ne recompte pas la même tâche.
+        assert_eq!(pool.cancel_running(|_| false), 0);
+        let results = wait_for_results(&mut pool, 1, std::time::Duration::from_secs(60));
+        assert_eq!(results.len(), 1);
+        // Selon la fenêtre de course (tâche finie juste avant le signal), le
+        // résultat peut être complet ou annulé ; s'il est annulé, le worker a
+        // bien libéré sa place et le canal reste cohérent.
+        assert_eq!(pool.in_flight(), 0);
+        assert_eq!(pool.completed(), 1);
+        assert_eq!(pool.running(), 0);
+
+        // Une tâche non annulée produit toujours le mesh de référence après
+        // utilisation de `cancel_running(true)`.
+        let mut pool = DistantLodWorkers::new(1);
+        let job = LodJob {
+            key: (4, -1),
+            stride: 8,
+            revision: 9,
+            seed: 42,
+            dimension: Dimension::Overworld,
+            priority: 0,
+        };
+        assert!(pool.submit(job));
+        assert_eq!(pool.cancel_running(|_| true), 0);
+        let results = wait_for_results(&mut pool, 1, std::time::Duration::from_secs(60));
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].mesh.as_ref().expect("mesh non annulé"),
+            &build_worldgen_column_lod(42, Dimension::Overworld, (4, -1), 8, 9)
+                .expect("référence")
+        );
     }
 
     /// **Bench (ignoré)** : coût bloquant du thread principal pour 8 colonnes

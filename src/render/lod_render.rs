@@ -34,8 +34,10 @@
 //   · les tâches en file sont priorisées par distance de Chebyshev au centre
 //     (`distant_job_priority`), annulées/repriorisées quand le centre bouge et
 //     la pire tâche en file peut être évincée au profit d'une plus proche
-//     (`DistantLodWorkers::submit_prioritized`) ; une tâche déjà commencée par
-//     un worker n'est pas interrompue (cf. `world::lod_worker`) ;
+//     (`DistantLodWorkers::submit_prioritized`) ; une tâche déjà commencée est
+//     annulée coopérativement (`DistantLodWorkers::cancel_running` +
+//     `build_worldgen_column_lod_cancelled`) : le worker s'arrête au prochain
+//     point de contrôle (cf. `world::lod_worker`) ;
 //   · l'éclairage est échantillonné en un point par cellule (air au-dessus de
 //     la surface) et appliqué par la lightmap `@group(1)` ; les flancs
 //     réutilisent la lumière de la cellule de surface ;
@@ -509,14 +511,19 @@ impl LodLayer {
         // priorités restantes suivent le nouveau centre.
         let mut cancelled_jobs = Vec::new();
         if let Some(workers) = self.distant_workers.as_mut() {
-            cancelled_jobs = workers.cancel_queued(|job| {
+            let job_still_needed = |job: &LodJob| {
                 settings.enabled
                     && job.seed == seed
                     && job.dimension == dimension
                     && job.revision == distant_revision(seed, dimension, job.stride)
                     && settings.stride_for_key(center, job.key) == Some(job.stride)
                     && !world.chunks.contains_key(&job.key)
-            });
+            };
+            cancelled_jobs = workers.cancel_queued(job_still_needed);
+            // Les tâches déjà calculées par un worker reçoivent le même
+            // signal coopératif : elles s'arrêtent au prochain point de
+            // contrôle au lieu de finir un calcul devenu inutile.
+            workers.cancel_running(job_still_needed);
             if center_changed {
                 workers.reprioritize_queued(|job| distant_job_priority(center, job.key));
             }

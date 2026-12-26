@@ -686,14 +686,37 @@ pub fn build_worldgen_column_lod(
     stride: u8,
     revision: u64,
 ) -> Option<LodMesh> {
+    build_worldgen_column_lod_cancelled(seed, dimension, key, stride, revision, &|| false)
+}
+
+/// Variante coopérativement annulable de [`build_worldgen_column_lod`] :
+/// `cancelled` est consulté avant et pendant l'échantillonnage des hauteurs
+/// (`column_base_heights_batched_cancelled`), entre les points de biome et
+/// avant le maillage. Dès qu'il renvoie `true`, le calcul s'arrête et renvoie
+/// `None` (résultat « annulé » indistinct d'un générateur indisponible ; le
+/// pool de workers décide de le jeter d'après son jeton).
+pub fn build_worldgen_column_lod_cancelled(
+    seed: i64,
+    dimension: crate::world::gen::dimension::Dimension,
+    key: ChunkKey,
+    stride: u8,
+    revision: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<LodMesh> {
     use crate::world::gen::dimension::Dimension;
     let stride = normalize_stride(stride);
+    if cancelled() {
+        return None;
+    }
     let s = stride as usize;
     let n = CHUNK_SIZE_X / s;
     let center_off = if s == 1 { 0 } else { s / 2 };
     let min_block_x = key.0 * CHUNK_SIZE_X as i32;
     let min_block_z = key.1 * CHUNK_SIZE_Z as i32;
-    let grid = crate::world::gen::with_world_gen_dim(seed, dimension, |g| {
+    let grid = crate::world::gen::with_world_gen_dim(seed, dimension, |g| -> Option<Vec<Option<LodCell>>> {
+        if cancelled() {
+            return None;
+        }
         let sea_local = g.dimension.to_local_y(g.gen_settings.sea_level);
         let top_exclusive = g.lod_top_y_exclusive();
         // Coordonnées des points d'échantillonnage (centre de cellule).
@@ -709,17 +732,37 @@ pub fn build_worldgen_column_lod(
         // ×10 mesuré) ; au-delà (4 ou 16 points), les colonnes ponctuelles
         // restent moins coûteuses.
         let heights: Vec<i32> = if stride <= 4 {
-            g.column_base_heights_batched(min_block_x, min_block_z, &points, Some(top_exclusive))
+            g.column_base_heights_batched_cancelled(
+                min_block_x,
+                min_block_z,
+                &points,
+                Some(top_exclusive),
+                cancelled,
+            )?
         } else if top_exclusive < g.settings.min_y + g.settings.height {
-            points
-                .iter()
-                .map(|&(wx, wz)| g.base_height_below(wx, wz, top_exclusive))
-                .collect()
+            let mut heights = Vec::with_capacity(points.len());
+            for &(wx, wz) in &points {
+                if cancelled() {
+                    return None;
+                }
+                heights.push(g.base_height_below(wx, wz, top_exclusive));
+            }
+            heights
         } else {
-            points.iter().map(|&(wx, wz)| g.base_height(wx, wz)).collect()
+            let mut heights = Vec::with_capacity(points.len());
+            for &(wx, wz) in &points {
+                if cancelled() {
+                    return None;
+                }
+                heights.push(g.base_height(wx, wz));
+            }
+            heights
         };
         let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
         for (index, &(wx, wz)) in points.iter().enumerate() {
+            if cancelled() {
+                return None;
+            }
             let base_y = heights[index];
             let top_local = base_y - 1 - g.settings.min_y;
             let vanilla_y = base_y - 1;
@@ -729,8 +772,12 @@ pub fn build_worldgen_column_lod(
                 dimension, biome_key, top_local, sea_local,
             ));
         }
-        grid
-    })?;
+        Some(grid)
+    })
+    .flatten()?;
+    if cancelled() {
+        return None;
+    }
     Some(build_mesh_from_grid(&grid, n, s, stride, revision))
 }
 
@@ -1354,6 +1401,82 @@ mod tests {
         assert!(!nether.indices.is_empty(), "maillage non vide");
         let max_y = nether.max_y;
         assert!(max_y <= 123.0, "toit de bedrock ignoré (max_y {max_y})");
+    }
+
+    #[test]
+    fn worldgen_lod_annulation_cooperative() {
+        data();
+        use crate::world::gen::dimension::Dimension;
+        // Jeton déjà levé : aucun calcul, `None` immédiat.
+        let none = build_worldgen_column_lod_cancelled(
+            42,
+            Dimension::Overworld,
+            (3, -2),
+            8,
+            1,
+            &|| true,
+        );
+        assert!(none.is_none(), "annulé avant de commencer");
+
+        // Annulation en cours de route (après quelques points) : le calcul
+        // s'arrête et ne renvoie pas de mesh partiel.
+        let calls = std::cell::Cell::new(0usize);
+        let partial = build_worldgen_column_lod_cancelled(
+            42,
+            Dimension::Overworld,
+            (3, -2),
+            8,
+            1,
+            &|| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                n > 6
+            },
+        );
+        assert!(partial.is_none(), "annulé pendant l'échantillonnage");
+        assert!(calls.get() <= 10, "arrêt rapide ({} contrôles)", calls.get());
+
+        // Sans annulation : identique bit à bit à la version historique.
+        let normal = build_worldgen_column_lod(42, Dimension::Overworld, (3, -2), 8, 1)
+            .expect("worldgen");
+        let live = build_worldgen_column_lod_cancelled(
+            42,
+            Dimension::Overworld,
+            (3, -2),
+            8,
+            1,
+            &|| false,
+        )
+        .expect("non annulé");
+        assert_eq!(live, normal);
+
+        // Même chose pour stride 1 (hauteurs batchées avec points de contrôle)
+        // et pour le chemin hauteurs ponctuelles (stride > 4).
+        for stride in [1u8, 16] {
+            let cancelled = build_worldgen_column_lod_cancelled(
+                42,
+                Dimension::Overworld,
+                (0, 0),
+                stride,
+                2,
+                &|| true,
+            );
+            assert!(cancelled.is_none(), "stride {stride} annulé");
+            let live = build_worldgen_column_lod_cancelled(
+                42,
+                Dimension::Overworld,
+                (0, 0),
+                stride,
+                2,
+                &|| false,
+            )
+            .expect("stride non annulé");
+            assert_eq!(
+                live,
+                build_worldgen_column_lod(42, Dimension::Overworld, (0, 0), stride, 2)
+                    .expect("référence")
+            );
+        }
     }
 
     /// **Bench (ignoré)** : coût et taille d'un mesh LOD vs colonne complète.
