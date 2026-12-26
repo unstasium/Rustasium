@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+
+### Rendu : champignons des vaches champignon (`MushroomCowMushroomLayer`)
+- **Géométrie et couches** (`render/entity/projectile.rs`) : trois blocs croisés
+  (`block/cross`, deux plans diagonaux `0.05..0.95` en `rescale` 45°, faces
+  avant et arrière) émis en quads `GreedyVertex` texturés
+  `block/red_mushroom` ou `block/brown_mushroom`. Chaînes de transformation
+  Vanilla exactes : corps `T(0.2,−0.35,0.5)·Ry(−48°)·S(−1,−1,1)·T(−0.5)`,
+  second corps `T(0.2,−0.35,0.5)·Ry(42°)·T(0.1,0,−0.6)·Ry(−48°)·S·T(−0.5)`,
+  tête `head.translateAndRotate` (pivot `(0,4,−8)/16`, ZYX lacet/tangage)
+  `·T(0,−0.7,−0.2)·Ry(−78°)·S·T(−0.5)` puis transformation racine de
+  l'entité (`T(pos)·Ry(180−yaw)·S(−s)·T(0,−1.5,0)`). Nouveau
+  `MooshroomMushroomRenderData` + champ `ProjectileFrame::mooshrooms`.
+- **Câblage app** (`app/frame.rs`, `render/draw.rs`) : collecte des vaches
+  champignon adultes visibles (variante rouge/brune, position/lacet/tête
+  interpolés, lumière du corps) ; le pass des entités non-vivantes est sauté
+  seulement quand aucune n'est présente.
+- **Tests** : `couche_champignons_vache_champignon` (24 sommets / 72 indices,
+  bornes, texture rouge/brune, sensibilité à la rotation de tête, culling
+  hors fenêtre) ; suite `render::entity::projectile` (25 verts).
+
 ### Plantes : croissance par random ticks (baies sucrées, lianes lumineuses, fleur de torche, pitcher, chorus)
 - **Buisson à baies sucrées** (`world/block/growth.rs`) :
   `SweetBerryBushBlock.randomTick` — `age < 3`, `nextInt(5) == 0` consommé

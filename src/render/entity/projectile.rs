@@ -23,6 +23,11 @@
 //   - `CarriedBlockLayer.java` : bloc porté par l'Enderman (cube `[0,1]³`,
 //     échelle 0,5, rotations `Ry90·S(−0,5,−0,5,0,5)·T(0,25,0,1875,0,25)·
 //     Ry45·Rx20·T(0,0,6875,−0,75)` dans l'espace modèle de l'entité) ;
+//   - `MushroomCowMushroomLayer.java` : trois blocs `red_mushroom`/
+//     `brown_mushroom` (modèle croisé `cross`, deux plans diagonaux) sur le
+//     dos et la tête des vaches champignon adultes, avec les trois chaînes de
+//     transformation Vanilla (`Ry(-48°)`/`Ry(42°)→Ry(-48°)` sur le corps,
+//     `head.translateAndRotate` puis `Ry(-78°)` sur la tête) ;
 //   - `EvokerFangsRenderer.java` + `EvokerFangsModel.java` : base 10×12×10 et
 //     deux mâchoires 4×14×8 (`illager/evoker_fangs.png` 64×32), animation
 //     `zRot = π ∓ (1 − min(2f,1)³)·0,35π`, descente
@@ -94,6 +99,15 @@ pub const WHITE_TEXTURE: &str = "minecraft_textures_misc_white";
 /// Texture Vanilla des orbes d'expérience (`ExperienceOrbRenderer` :
 /// `textures/entity/experience_orb.png`, planche 64×64 de 11 sprites 16×16).
 pub const EXPERIENCE_ORB_TEXTURE: &str = "minecraft_textures_entity_experience_orb";
+/// Texture du champignon rouge (`MushroomCow.MushroomType.RED`
+/// `Blocks.RED_MUSHROOM`, modèle croisé `block/red_mushroom`).
+pub const MOOSHROOM_RED_MUSHROOM_TEXTURE: &str = "minecraft_textures_block_red_mushroom";
+/// Texture du champignon brun (`MushroomCow.MushroomType.BROWN`
+/// `Blocks.BROWN_MUSHROOM`, modèle croisé `block/brown_mushroom`).
+pub const MOOSHROOM_BROWN_MUSHROOM_TEXTURE: &str = "minecraft_textures_block_brown_mushroom";
+/// Demi-largeur en blocs d'un plan du modèle `block/cross` : `from 0.8..15.2`
+/// sur 16 px, avec `rescale` 45° → plan diagonal de `0.05` à `0.95`.
+pub const CROSS_PLANE_INSET: f32 = 0.8 / 16.0;
 
 /// Échelle du modèle de flèche (`ArrowRenderer.java:44`).
 pub const ARROW_MODEL_SCALE: f32 = 0.05625;
@@ -200,6 +214,34 @@ pub struct CarriedBlockRenderData {
     pub light: u8,
 }
 
+/// Couche des champignons d'une vache champignon adulte
+/// (`MushroomCowMushroomLayer`, `MushroomCowRenderer.java`).
+///
+/// Trois blocs croisés : deux sur le corps (transformations `Ry(-48°)` et
+/// `T(0.1,0,-0.6)·Ry(-48°)` après `Ry(42°)`) et un sur la tête
+/// (`getHead().translateAndRotate` puis `T(0,-0,7,-0,2)·Ry(-78°)`). Le modèle
+/// `block/cross` est émis en quads (deux plans diagonaux, faces avant et
+/// arrière) texturés par `block/red_mushroom` ou `block/brown_mushroom`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MooshroomMushroomRenderData {
+    /// Pieds de l'entité (position interpolée).
+    pub position: [f32; 3],
+    /// Lacet du corps en degrés (0 = +Z comme Vanilla).
+    pub yaw: f32,
+    /// Échelle d'âge (`0.5` bébé, `1.0` adulte ; la couche est vide si bébé).
+    pub scale: f32,
+    /// Échelle par axe du renderer (`[1.0; 3]` pour la vache champignon).
+    pub renderer_scale: [f32; 3],
+    /// Variante (`MushroomCow.MushroomType.BROWN`) : choisit la texture.
+    pub brown: bool,
+    /// Lacet de la tête en degrés (déjà écrêté comme `setupAnim`).
+    pub head_yaw: f32,
+    /// Tangage de la tête en degrés.
+    pub head_pitch: f32,
+    /// Lumière packée (`sky << 4 | blocklight`) à la position de l'entité.
+    pub light: u8,
+}
+
 /// Données d'une frame de rendu des entités non-vivantes.
 pub struct ProjectileFrame<'a> {
     pub projectiles: &'a [ProjectileRenderData],
@@ -215,6 +257,9 @@ pub struct ProjectileFrame<'a> {
     pub falling_lights: &'a [u8],
     /// Blocs portés par les Endermans (`CarriedBlockLayer`).
     pub carried_blocks: &'a [CarriedBlockRenderData],
+    /// Champignons des vaches champignon adultes
+    /// (`MushroomCowMushroomLayer`).
+    pub mooshrooms: &'a [MooshroomMushroomRenderData],
     /// Lumière packée par orbe d'expérience.
     pub xp_orb_lights: &'a [u8],
     /// Bateaux (`BoatRenderer`) — état moteur `world::vehicle::Boat`.
@@ -248,6 +293,7 @@ impl<'a> ProjectileFrame<'a> {
             tnt_lights: &[],
             falling_lights: &[],
             carried_blocks: &[],
+            mooshrooms: &[],
             xp_orb_lights: &[],
             boats: &[],
             boat_lights: &[],
@@ -587,6 +633,28 @@ pub fn build_projectile_geometry(
             carried.light,
             origin,
         );
+    }
+
+    // `MushroomCowMushroomLayer` : trois blocs croisés sur les mooshrooms
+    // adultes (le corps et la tête portent la texture rouge ou brune).
+    for mushroom in frame.mooshrooms {
+        if !packed_in_range(mushroom.position, origin) {
+            continue;
+        }
+        let key = if mushroom.brown {
+            MOOSHROOM_BROWN_MUSHROOM_TEXTURE
+        } else {
+            MOOSHROOM_RED_MUSHROOM_TEXTURE
+        };
+        if let Some(uv) = lookup(key) {
+            append_mooshroom_mushrooms(
+                &mut vertices,
+                &mut indices,
+                mushroom,
+                uv,
+                origin,
+            );
+        }
     }
 
     for (index, orb) in frame.experience_orbs.iter().enumerate() {
@@ -1035,6 +1103,136 @@ fn carried_block_world_point(p: [f32; 3], data: &CarriedBlockRenderData) -> [f32
         q[1] + data.position[1],
         q[2] + data.position[2],
     ]
+}
+
+/// Quads du modèle `block/cross` : deux plans diagonaux verticaux
+/// (`(u, y, 1-u)` et `(u, y, u)` pour `u` de `CROSS_PLANE_INSET` à
+/// `1 - CROSS_PLANE_INSET`), avec les coins bas-gauche/bas-droit/haut-droit/
+/// haut-gauche et leurs UV `0..1` (texture pleine).
+fn cross_plane_corners() -> [[[f32; 3]; 4]; 2] {
+    let a = CROSS_PLANE_INSET;
+    let b = 1.0 - CROSS_PLANE_INSET;
+    [
+        [
+            [a, 0.0, 1.0 - a],
+            [b, 0.0, 1.0 - b],
+            [b, 1.0, 1.0 - b],
+            [a, 1.0, 1.0 - a],
+        ],
+        [
+            [a, 0.0, a],
+            [b, 0.0, b],
+            [b, 1.0, b],
+            [a, 1.0, a],
+        ],
+    ]
+}
+
+/// Transformation locale d'un sommet `q ∈ [0,1]³` du modèle croisé pour la
+/// couche `MushroomCowMushroomLayer` (`mushroom` = 0 corps, 1 corps décalé,
+/// 2 tête), dans l'espace modèle de la vache (blocs, `y` vers le bas).
+///
+/// Reproduit les trois `PoseStack` Vanilla :
+///   - 0 : `T(0,2,−0,35,0,5)·Ry(−48°)·S(−1,−1,1)·T(−0,5,−0,5,−0,5)` ;
+///   - 1 : `T(0,2,−0,35,0,5)·Ry(42°)·T(0,1,0,−0,6)·Ry(−48°)·S·T(−0,5)` ;
+///   - 2 : `T(0,4/16,−8/16)·Rz(0)·Ry(headYaw)·Rx(headPitch)·
+///          T(0,−0,7,−0,2)·Ry(−78°)·S(−1,−1,1)·T(−0,5,−0,5,−0,5)`.
+fn mooshroom_local_point(
+    q: [f32; 3],
+    mushroom: usize,
+    head_yaw_deg: f32,
+    head_pitch_deg: f32,
+) -> [f32; 3] {
+    // `translate(-0.5, -0.5, -0.5)` puis `scale(-1, -1, 1)`.
+    let mut p = [-(q[0] - 0.5), -(q[1] - 0.5), q[2] - 0.5];
+    match mushroom {
+        0 => {
+            p = rot_y(p, -48.0);
+            [p[0] + 0.2, p[1] - 0.35, p[2] + 0.5]
+        }
+        1 => {
+            p = rot_y(p, -48.0);
+            p = [p[0] + 0.1, p[1], p[2] - 0.6];
+            p = rot_y(p, 42.0);
+            [p[0] + 0.2, p[1] - 0.35, p[2] + 0.5]
+        }
+        _ => {
+            p = rot_y(p, -78.0);
+            p = [p[0], p[1] - 0.7, p[2] - 0.2];
+            // `ModelPart.translateAndRotate` : rotation ZYX (Z=0, Y=headYaw,
+            // X=headPitch), puis translation du pivot de la tête.
+            p = rot_x(p, head_pitch_deg);
+            p = rot_y(p, head_yaw_deg);
+            [p[0], p[1] + 4.0 / 16.0, p[2] - 8.0 / 16.0]
+        }
+    }
+}
+
+/// Transforme un point de l'espace modèle de la vache en position monde :
+/// `T(pos)·Ry(180−yaw)·S(−s·rx,−s·ry,s·rz)·T(0,−1,5,0)` (même convention que
+/// `render::entity::model::world_transform`).
+fn mooshroom_world_point(p: [f32; 3], data: &MooshroomMushroomRenderData) -> [f32; 3] {
+    let s = data.scale;
+    let [rx, ry, rz] = data.renderer_scale;
+    let mut q = [p[0], p[1] - 1.5, p[2]];
+    q = [-s * rx * q[0], -s * ry * q[1], s * rz * q[2]];
+    q = rot_y(q, 180.0 - data.yaw);
+    [
+        q[0] + data.position[0],
+        q[1] + data.position[1],
+        q[2] + data.position[2],
+    ]
+}
+
+/// Émet les trois blocs croisés d'une vache champignon (chaque plan est émis
+/// dans les deux sens, le modèle `cross` étant sans culling).
+fn append_mooshroom_mushrooms(
+    vertices: &mut Vec<GreedyVertex>,
+    indices: &mut Vec<u32>,
+    data: &MooshroomMushroomRenderData,
+    uv: UvRect,
+    origin: [f32; 3],
+) {
+    const QUAD_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+    let planes = cross_plane_corners();
+    for mushroom in 0..3 {
+        for plane in &planes {
+            let base = vertices.len() as u32;
+            for (corner, tex) in plane.iter().zip(QUAD_UVS.iter()) {
+                let local = mooshroom_local_point(
+                    *corner,
+                    mushroom,
+                    data.head_yaw,
+                    data.head_pitch,
+                );
+                vertices.push(quad_vertex(
+                    origin,
+                    mooshroom_world_point(local, data),
+                    *tex,
+                    uv,
+                    1.0,
+                    data.light,
+                    5,
+                ));
+            }
+            indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 2,
+                base,
+                base + 2,
+                base + 3,
+            ]);
+            indices.extend_from_slice(&[
+                base,
+                base + 2,
+                base + 1,
+                base,
+                base + 3,
+                base + 2,
+            ]);
+        }
+    }
 }
 
 /// Plein bright des projectiles lumineux (`getBlockLightLevel` = 15).
@@ -1877,6 +2075,81 @@ mod tests {
         let mut off = tnt;
         off.fuse = 79;
         assert!(!off.flash());
+    }
+
+    /// `MushroomCowMushroomLayer` : trois blocs croisés (2 plans × 2 sens =
+    /// 12 faces = 24 sommets, 72 indices), texture rouge ou brune selon la
+    /// variante, absents pour un bébé ou hors de la fenêtre de packing.
+    #[test]
+    fn couche_champignons_vache_champignon() {
+        let mut red = MooshroomMushroomRenderData {
+            position: [0.0, 64.0, 0.0],
+            yaw: 0.0,
+            scale: 1.0,
+            renderer_scale: [1.0; 3],
+            brown: false,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            light: crate::world::chunk::light::FULL_SKY,
+        };
+        let frame = ProjectileFrame {
+            mooshrooms: std::slice::from_ref(&red),
+            ..ProjectileFrame::empty()
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            (name == MOOSHROOM_RED_MUSHROOM_TEXTURE).then(uv)
+        };
+        let (v, i) = build_projectile_geometry(&frame, &lookup, O);
+        assert_eq!(*asked.borrow(), vec![MOOSHROOM_RED_MUSHROOM_TEXTURE.to_string()]);
+        assert_eq!(v.len(), 24);
+        assert_eq!(i.len(), 72);
+        let (min, max) = bounds(&v, O);
+        // Les champignons du corps sont au-dessus (~1,8–2,2) et en arrière
+        // (z positif) de la vache ; la tête (z négatif) porte le troisième.
+        assert!(min[1] > 65.0 && max[1] < 66.6, "y {:?}", (min[1], max[1]));
+        assert!(min[2] < -0.5 && max[2] > 0.5, "z {:?}", (min[2], max[2]));
+        assert!(min[0] < 0.0 && max[0] > 0.0, "x {:?}", (min[0], max[0]));
+
+        // Variante brune : texture `brown_mushroom`.
+        red.brown = true;
+        let frame = ProjectileFrame {
+            mooshrooms: std::slice::from_ref(&red),
+            ..ProjectileFrame::empty()
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let lookup_brown = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            (name == MOOSHROOM_BROWN_MUSHROOM_TEXTURE).then(uv)
+        };
+        let (v, _) = build_projectile_geometry(&frame, &lookup_brown, O);
+        assert_eq!(*asked.borrow(), vec![MOOSHROOM_BROWN_MUSHROOM_TEXTURE.to_string()]);
+        assert_eq!(v.len(), 24);
+
+        // Rotation de la tête : le champignon de tête se déplace (angle
+        // Vanilla `head.translateAndRotate`).
+        let turn = MooshroomMushroomRenderData {
+            head_yaw: 60.0,
+            head_pitch: -20.0,
+            ..red
+        };
+        let q = [0.5, 0.9, 0.5];
+        let a = mooshroom_world_point(mooshroom_local_point(q, 2, 0.0, 0.0), &red);
+        let b = mooshroom_world_point(mooshroom_local_point(q, 2, 60.0, -20.0), &turn);
+        assert!((a[0] - b[0]).abs() + (a[2] - b[2]).abs() > 0.05);
+
+        // Hors fenêtre de packing : rien n'est émis.
+        let far = MooshroomMushroomRenderData {
+            position: [100.0, 64.0, 100.0],
+            ..red
+        };
+        let frame = ProjectileFrame {
+            mooshrooms: &[far],
+            ..ProjectileFrame::empty()
+        };
+        let (v, i) = build_projectile_geometry(&frame, &lookup_brown, O);
+        assert!(v.is_empty() && i.is_empty());
     }
 
     /// `CarriedBlockLayer` : bloc 0,5 porté par l'Enderman, transformé par

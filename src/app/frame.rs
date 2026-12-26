@@ -3068,6 +3068,39 @@ impl App {
                     )
                 })
                 .collect();
+            // `MushroomCowMushroomLayer` : champignons des vaches champignon
+            // adultes visibles (position/lacet/tête interpolés, lumière du
+            // corps), texte rouge ou brun selon la variante.
+            let mooshrooms: Vec<
+                crate::render::entity::projectile::MooshroomMushroomRenderData,
+            > = visible_mobs
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, &mob_index)| {
+                    let mob = &self.mobs[mob_index];
+                    if mob.kind != crate::entity::registry::MobKind::Mooshroom || mob.baby {
+                        return None;
+                    }
+                    let rd = &entity_data[slot];
+                    Some(
+                        crate::render::entity::projectile::MooshroomMushroomRenderData {
+                            position: rd.position,
+                            yaw: rd.yaw,
+                            scale: rd.scale,
+                            renderer_scale: rd.renderer_scale,
+                            brown: mob.variants.mooshroom.unwrap_or_default()
+                                == crate::entity::mob::MooshroomVariant::Brown,
+                            head_yaw: crate::render::entity::models::clamp_head_yaw(
+                                rd.head_yaw,
+                            ),
+                            head_pitch: rd.head_pitch,
+                            light: entity_visuals[slot]
+                                .light
+                                .unwrap_or(crate::world::chunk::light::FULL_SKY),
+                        },
+                    )
+                })
+                .collect();
             let armor_stand_data = {
                 let world = self.world.lock().ok();
                 build_armor_stand_render_data(
@@ -3567,6 +3600,7 @@ impl App {
                     tnt_lights: &tnt_lights,
                     falling_lights: &falling_lights,
                     carried_blocks: &carried_blocks,
+                    mooshrooms: &mooshrooms,
                     xp_orb_lights: &xp_orb_lights,
                     boats: &self.worlds.boats,
                     boat_lights: &boat_lights,

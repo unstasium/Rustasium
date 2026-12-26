@@ -2892,6 +2892,7 @@ impl Renderer {
             && frame.fishing.is_none()
             && frame.leashes.is_empty()
             && frame.guardian_beams.is_empty()
+            && frame.mooshrooms.is_empty()
         {
             self.projectile_index_count = 0;
             self.glint.set_projectile(

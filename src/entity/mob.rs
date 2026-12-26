@@ -3297,9 +3297,10 @@ impl AiState {
 
 /// Variante de vache champignon (`MushroomCow.MushroomType`, 1.20.1).
 ///
-/// `render::entity::variants` ne définit pas encore de variante mooshroom :
-/// la donnée est portée par [`MobVariantData::mooshroom`] et le rendu garde la
-/// texture de famille (`ModelKind::Mooshroom`) tant qu'aucune couche n'existe.
+/// La donnée est portée par [`MobVariantData::mooshroom`] ; le rendu choisit
+/// `red_mooshroom.png`/`brown_mooshroom.png` (`EntityVariant::Mooshroom`) et
+/// la couche `MushroomCowMushroomLayer` (`render::entity::projectile`)
+/// ajoute les champignons `red_mushroom`/`brown_mushroom` sur les adultes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum MooshroomVariant {
     #[default]
@@ -3332,8 +3333,8 @@ impl MooshroomVariant {
 /// (`world::java_entity::apply_variant_nbt`) ou par le gameplay ; elles sont
 /// relues par [`Mob::render_visuals`] pour construire
 /// `render::entity::variants::EntityVisualData`. Les variantes que le module de
-/// rendu ne sait pas encore représenter (collier de chat/loup, mooshroom)
-/// restent exposées ici : les données sont prêtes pour la couche suivante.
+/// rendu ne sait pas encore représenter (collier de chat/loup) restent
+/// exposées ici : les données sont prêtes pour la couche suivante.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MobVariantData {
     /// Robe de chat (`CatVariant`, 10 valeurs, NBT `variant`).
