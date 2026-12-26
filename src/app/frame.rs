@@ -1465,6 +1465,10 @@ impl App {
                         self.game_rules.get("snowAccumulationHeight").clamp(0, 8) as i32;
                     // `GameRules.RULE_DOFIRETICK` (feu + `LavaFluid.randomTick`).
                     world.do_fire_tick = self.game_rules.get("doFireTick") != 0;
+                    // `GameRules.RULE_DOVINESSPREAD` (`VineBlock.randomTick`).
+                    crate::world::block::growth::set_do_vines_spread(
+                        self.game_rules.get("doVinesSpread") != 0,
+                    );
                     // `GameRules.RULE_TNT_EXPLOSION_DROP_DECAY` (TNT amorcée et
                     // wagonnet de TNT, tickés dans le monde).
                     world.tnt_explosion_drop_decay =

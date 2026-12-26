@@ -6540,6 +6540,7 @@ impl App {
         let mut water_cauldron: Option<(i32, i32, i32)> = None; // 1er contenu où le joueur en feu est dedans
         let mut in_lava_cauldron = false; // `LavaCauldronBlock.entityInside`
         let mut sweet_berry_aged = false; // `SweetBerryBushBlock.entityInside` (`AGE > 0`)
+        let mut wither_rose = false; // `WitherRoseBlock.entityInside`
         let mut campfire_burn: Option<f32> = None; // `CampfireBlock.entityInside`
         let mut big_dripleaf_cells: Vec<(i32, i32, i32)> = Vec::new();
         let mut in_wall = false; // `Entity.isInWall` (boîte des yeux)
@@ -6622,6 +6623,12 @@ impl App {
                                 {
                                     sweet_berry_aged = true;
                                 }
+                            }
+                            "wither_rose" => {
+                                // `WitherRoseBlock.entityInside` (l.43-53) :
+                                // `LivingEntity` non invulnérable au Wither et
+                                // difficulté Non-Peaceful → Wither 40 ticks.
+                                wither_rose = true;
                             }
                             "campfire" | "soul_campfire" => {
                                 // `CampfireBlock.entityInside` (l.84-90) :
@@ -6719,6 +6726,20 @@ impl App {
                     }
                 }
             }
+        }
+
+        // `WitherRoseBlock.entityInside` : appliqué après le scan du monde
+        // (`addEffect` n'a pas accès au verrou du monde). En Peaceful ou pour
+        // un joueur invulnérable (créatif/spectateur), rien.
+        if wither_rose && self.worlds.difficulty != 0 && !invulnerable {
+            self.add_player_effect(crate::entity::effect::ActiveEffect {
+                id: "minecraft:wither".to_string(),
+                amplifier: 0,
+                duration: 40,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+            });
         }
 
         // `Player.tick` : sons d'ambiance des perroquets sur l'épaule et
@@ -23744,6 +23765,53 @@ mod tests {
             app.player_health.health, 18.0,
             "nouveau contact après 10 ticks"
         );
+    }
+
+    /// **Rose du Wither** (`WitherRoseBlock.entityInside`) : applique Wither
+    /// 40 ticks (amplificateur 0) en difficulté Non-Peaceful, rien en Peaceful
+    /// ni en créatif.
+    #[test]
+    fn rose_du_wither_applique_wither_40_ticks() {
+        let mut app = env_app(300.0);
+        app.worlds.difficulty = 2;
+        let rose = crate::minecraft_data::id_by_name("wither_rose").unwrap();
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, crate::world::block::default_state(rose));
+        }
+        app.update_environment();
+        let effect = app
+            .worlds
+            .effects
+            .get("minecraft:wither")
+            .expect("Wither appliqué");
+        assert_eq!(effect.duration, 40);
+        assert_eq!(effect.amplifier, 0);
+
+        // Peaceful : aucun effet.
+        let mut peaceful = env_app(300.0);
+        peaceful.worlds.difficulty = 0;
+        {
+            let mut w = peaceful.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, crate::world::block::default_state(rose));
+        }
+        peaceful.update_environment();
+        assert!(peaceful.worlds.effects.get("minecraft:wither").is_none());
+
+        // Créatif (invulnérable) : aucun effet.
+        let mut creative = env_app(300.0);
+        creative.worlds.difficulty = 2;
+        creative.game_mode = crate::gamerules::GameMode::Creative;
+        {
+            let mut w = creative.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, crate::world::block::default_state(rose));
+        }
+        creative.update_environment();
+        assert!(creative
+            .worlds
+            .effects
+            .get("minecraft:wither")
+            .is_none());
     }
 
     /// **Feu de camp** (`CampfireBlock.entityInside`, l.84-90) : 1,0 dégât

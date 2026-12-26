@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Gameplay : rose du Wither (`WitherRoseBlock.entityInside`) et règle `doVinesSpread`
+- **Rose du Wither** (`app/gameplay.rs`, `update_environment`) : le scan des
+  blocs traversés reconnaît `wither_rose` ; hors Peaceful et pour un joueur
+  non invulnérable (créatif/spectateur), applique `minecraft:wither` durée
+  40 ticks, amplificateur 0 (`WitherRoseBlock.java:43-53`), via
+  `add_player_effect` (synchro HUD/advancements, sans tenir le verrou du
+  monde). Écart documenté : seuls le joueur local est couvert (les mobs n'ont
+  pas de `checkInsideBlocks` d'effets dans ce moteur).
+- **Règle `doVinesSpread`** (`app/frame.rs`) : synchronisée chaque tick monde
+  vers `block::growth::set_do_vines_spread` (comme `doFireTick`), la règle
+  Vanilla pilotait déjà `VineBlock.randomTick` mais n'était pas alimentée.
+- **Tests** : `rose_du_wither_applique_wither_40_ticks` (Normal = 40 ticks /
+  amplificateur 0, Peaceful = rien, Créatif = rien) ; suite
+  `app::gameplay::tests` ciblée verte.
 ### Rendu : ambiances `animateTick` des blocs — alambic, redstone, spores, miel, bulles et portails
 - **Émetteurs ajoutés** (`render/particles_ambient.rs`) : `BrewingStandBlock`
   (fumée), `CryingObsidianBlock`/`WetSpongeBlock` (goutte sur les faces non
