@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Villageois : `InteractWith`, `SetWalkTargetFromLookTarget` et `JumpOnBed`
+- **`InteractWith`** (`entity/villager.rs`) : cibles villageois/chats visibles
+  à ≤ 8 blocs (senseur 16 blocs + ligne de vue, `INTERACTION_TARGET`,
+  `LOOK_TARGET`, `WALK_TARGET` 0.5 arrêt 2) dans le `RunOne` IDLE
+  (adultes/bébés) et le repli PLAY ; l'`EntityTracker` suit la cible et
+  `validate_social_interaction_targets` accepte chats et bébés (chat vivant
+  tant que chargé, villageois visible comme `TradeWithVillager`).
+- **`SetWalkTargetFromLookTarget`** : pose une marche 0.5 arrêt 2 vers
+  `LOOK_TARGET` (`VillagerMoveGoal::LookTarget`).
+- **`JumpOnBed`** : bébé + lit `HOME` à ≤ 48 blocs (`NearestBedSensor`
+  simplifié), 100 ticks pour rejoindre, 3..=6 sauts espacés de 5 ticks,
+  `jump_requested` consommé par `run_brain` (transmis à `Mob.ai.jump` même
+  sans cible de marche), arrêt après le dernier saut ou sur lit invalide.
+- **`RunOne` IDLE/PLAY** : tirage pondéré déterministe avec `behavior_rng`
+  dédié (poids Vanilla 2/1/1/1/2/2, `DoNothing(20, 40)` en PLAY et
+  `(30, 60)` en IDLE) ; le package WORK garde son ordre fixe documenté.
+- **Écarts documentés** : ordre fixe des candidats au lieu du `ShufflingList`
+  permuté, `NearestBedSensor` sans cache par lots ni `canReach` A*, `BedJump`
+  toujours actif hors IDLE/PLAY arrêté proprement.
+- **Tests** : `interact_with_villageois_et_chat` (chat suivi puis effacé,
+  bébé vers villageois), `set_walk_target_from_look_target` (pose puis
+  arrivée < 2 blocs), `jump_on_bed_bebe_saute_et_sarrete` (démarrage,
+  décompte, saut/cooldown, `run_brain`, arrêt) ; suite
+  `entity::villager::tests` (62) verte.
+
 ### Moteur : cache de chunks locaux pour la lumière incrémentale
 - **Lumière incrémentale** (`world/light.rs`) : `LightGrid` mémorise pendant
   une édition (`update_light_on_edit`) les verrous `&Mutex<Chunk>` des chunks
