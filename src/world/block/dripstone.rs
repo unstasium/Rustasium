@@ -18,7 +18,7 @@
 //     5,859375 % ; au-dessus d'une stalactite (`getFluidAboveStalactite` :
 //     bloc non-pointed au-dessus de la chaîne, fluide de la case au-dessus,
 //     ou eau si cette case est du `mud` hors Nether) :
-//       · si `mud` + eau → `clay` (`Block.pushEntitiesUp` non porté) ;
+//       · si `mud` + eau → `clay` (avec `Block.pushEntitiesUp`) ;
 //       · sinon chaudron recevable sous la pointe (`canDripThrough`,
 //         11 blocs) → tick planifié du chaudron à `50 + (tipY - cauldronY)` ;
 //   - `tick` planifié (`scheduled_tick`) : stalagmite non supportée →
@@ -46,8 +46,8 @@
 //     planificateur déduplique déjà `(pos, bloc)` ; la garde Vanilla évite
 //     seulement de recalculer l'épaisseur pendant l'attente, sans effet
 //     observable ici car on ne modifie l'état que si l'épaisseur change) ;
-//   - pas de `Block.pushEntitiesUp` lors de la conversion mud → clay, pas de
-//     `levelEvent` (particules/sons 1504/1045/1046/1047) ni d'item lâché par
+//   - pas de `levelEvent` (particules/sons 1504/1045/1046/1047) lors de la
+//     conversion mud → clay, ni d'item lâché par
 //     `destroyBlock` d'une stalagmite non supportée (le monde ne porte pas
 //     les drops ; `onBrokenAfterFall`/drop d'atterrissage passent par le
 //     système d'items de l'app) ;
@@ -633,7 +633,15 @@ pub fn maybe_transfer_fluid(
         && world.dimension != Dimension::Nether
     {
         if let Some(clay) = crate::minecraft_data::id_by_name("clay") {
-            edit_world(world, info.pos, default_state(clay), &mut dirty);
+            let clay_state = default_state(clay);
+            // `Block.pushEntitiesUp(sourceState, clay, level, pos)`.
+            crate::world::block::push_entities_up(
+                world,
+                info.pos,
+                info.source_state,
+                clay_state,
+            );
+            edit_world(world, info.pos, clay_state, &mut dirty);
         }
     } else if let Some(cauldron_pos) =
         find_fillable_cauldron_below_stalactite_tip(world, tip_pos, fluid)

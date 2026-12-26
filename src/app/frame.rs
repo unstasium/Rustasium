@@ -1419,6 +1419,7 @@ impl App {
                 // Ticks unifiés (Vanilla) : planifiés → voisins → random ticks →
                 // fluides → redstone ; renvoie l'union des chunks à re-mailler.
                 let mut fluid_drops = Vec::new();
+                let mut entity_pushes = Vec::new();
                 let mut piston_drops = Vec::new();
                 let mut fluid_fizz = Vec::new();
                 let mut scheduled_block_sounds: Vec<(
@@ -1721,9 +1722,13 @@ impl App {
                     // Blocs détruits par un fluide (`WaterFluid.beforeDestroyingBlock`)
                     // et fizz de la lave (`levelEvent(1501)`) : traités hors verrou.
                     fluid_drops = world.take_fluid_drops();
+                    entity_pushes = world.take_pending_entity_pushes();
                     piston_drops = world.take_piston_drops();
                     fluid_fizz = world.take_fluid_fizz();
                 }
+                // `Block.pushEntitiesUp` du tick monde : soulève joueur/mobs
+                // immédiatement (avant le tick de physique suivant).
+                self.apply_entity_pushes(entity_pushes);
                 // Abeilles relâchées par un distributeur (ruche vidée par une
                 // bouteille ou des cisailles) : sortie sur la face +X.
                 for (pos, mut mob) in dispenser_mobs {

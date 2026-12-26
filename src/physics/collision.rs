@@ -8,7 +8,7 @@ use crate::world::world::World;
 use cgmath::{Point3, Vector3};
 
 /// AABB (Axis-Aligned Bounding Box) pour collision
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {
     pub min: Point3<f32>,
     pub max: Point3<f32>,
@@ -597,6 +597,156 @@ pub(crate) fn maybe_back_off_from_edge(
     (d, e)
 }
 
+// ── `Block.pushEntitiesUp` : différence de formes de collision ──────────────
+//
+// Vanilla (`Block.java:120-132`, 1.20.1) :
+//
+// ```java
+// VoxelShape shape = Shapes.joinUnoptimized(oldState.getCollisionShape(...),
+//         newState.getCollisionShape(...), BooleanOp.ONLY_SECOND)
+//         .move(pos.x, pos.y, pos.z);
+// if (!shape.isEmpty()) {
+//    for (Entity entity : level.getEntities(null, shape.bounds())) {
+//       double d0 = Shapes.collide(Axis.Y,
+//           entity.getBoundingBox().move(0, 1, 0), List.of(shape), -1.0);
+//       entity.teleportRelative(0, 1 + d0, 0);
+//    }
+// }
+// ```
+//
+// Le moteur représente les formes par des listes de boîtes ; la différence
+// ensembliste `new \ old` est calculée exactement par découpage de boîtes
+// (résultat en unions de boîtes disjointes, comme `ONLY_SECOND`). Le
+// déplacement vertical est ensuite calculé par boîte avec la même formule que
+// `Shapes.collide(Axis.Y, bb.move(0,1,0), [shape], -1)` : `1 + d0` place le
+// bas de l'entité au sommet de la boîte rencontrée, borné à `[0, 1]`.
+
+/// Soustrait la boîte `b` de la boîte `a` (`a \ b`) en boîtes disjointes.
+/// Renvoie `[a]` si les boîtes ne se chevauchent pas.
+fn subtract_box_local(a: [f32; 6], b: [f32; 6]) -> Vec<[f32; 6]> {
+    const E: f32 = 1.0e-6;
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let iz0 = a[2].max(b[2]);
+    let ix1 = a[3].min(b[3]);
+    let iy1 = a[4].min(b[4]);
+    let iz1 = a[5].min(b[5]);
+    if ix1 - ix0 <= E || iy1 - iy0 <= E || iz1 - iz0 <= E {
+        return vec![a];
+    }
+    let mut out = Vec::new();
+    let mut push = |x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32| {
+        if x1 - x0 > E && y1 - y0 > E && z1 - z0 > E {
+            out.push([x0, y0, z0, x1, y1, z1]);
+        }
+    };
+    // Tranches selon X : avant, milieu, après.
+    push(a[0], a[1], a[2], ix0, a[4], a[5]);
+    push(ix1, a[1], a[2], a[3], a[4], a[5]);
+    // Milieu X découpé selon Y : dessous, milieu, dessus.
+    push(ix0, a[1], a[2], ix1, iy0, a[5]);
+    push(ix0, iy1, a[2], ix1, a[4], a[5]);
+    // Milieu X/Y découpé selon Z : arrière, milieu, avant.
+    push(ix0, iy0, a[2], ix1, iy1, iz0);
+    push(ix0, iy0, iz1, ix1, iy1, a[5]);
+    out
+}
+
+/// Boîtes **monde** de `new_state \ old_state` (`BooleanOp.ONLY_SECOND` de
+/// `Block.pushEntitiesUp`) pour un bloc à `pos`. Vide si la nouvelle forme ne
+/// ajoute aucun volume (conversion plein → plein, etc.).
+pub fn collision_only_second_boxes(old_state: u16, new_state: u16, pos: [i32; 3]) -> Vec<Aabb> {
+    let old = block_collision_boxes_for_state(old_state);
+    let new = block_collision_boxes_for_state(new_state);
+    let mut fragments: Vec<[f32; 6]> = new.to_vec();
+    for b in old {
+        let len = fragments.len();
+        let mut next = Vec::with_capacity(len);
+        for a in fragments.into_iter().take(len) {
+            next.extend(subtract_box_local(a, *b));
+        }
+        fragments = next;
+        if fragments.is_empty() {
+            break;
+        }
+    }
+    fragments
+        .into_iter()
+        .map(|b| Aabb {
+            min: Point3::new(
+                pos[0] as f32 + b[0],
+                pos[1] as f32 + b[1],
+                pos[2] as f32 + b[2],
+            ),
+            max: Point3::new(
+                pos[0] as f32 + b[3],
+                pos[1] as f32 + b[4],
+                pos[2] as f32 + b[5],
+            ),
+        })
+        .collect()
+}
+
+/// Entité à soulever suite à un `Block.pushEntitiesUp` (mis en file par le
+/// monde, appliqué par l'app aux joueurs et mobs : le monde ne possède pas
+/// les entités).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingEntityPush {
+    pub pos: (i32, i32, i32),
+    pub boxes: Vec<Aabb>,
+}
+
+impl PendingEntityPush {
+    /// Déplacement vertical (`teleportRelative(0, 1 + d0, 0)`) à appliquer à
+    /// une entité d'AABB `aabb`, ou `None` si elle n'est pas concernée.
+    ///
+    /// Sélection : `getEntities(null, shape.bounds())` — l'AABB doit
+    /// intersecter la boîte englobante de la forme `new \ old` ; le calcul
+    /// `Shapes.collide(Y, bb.move(0,1,0), [shape], -1)` se résume alors au
+    /// plus haut sommet de boîte horizontalement recouvert, borné à 1 bloc.
+    pub fn displacement_for(&self, aabb: &Aabb) -> Option<f32> {
+        if self.boxes.is_empty() {
+            return None;
+        }
+        let mut bounds = self.boxes[0];
+        for b in &self.boxes[1..] {
+            bounds.min.x = bounds.min.x.min(b.min.x);
+            bounds.min.y = bounds.min.y.min(b.min.y);
+            bounds.min.z = bounds.min.z.min(b.min.z);
+            bounds.max.x = bounds.max.x.max(b.max.x);
+            bounds.max.y = bounds.max.y.max(b.max.y);
+            bounds.max.z = bounds.max.z.max(b.max.z);
+        }
+        if !aabb.intersects(&bounds) {
+            return None;
+        }
+        let mut best = 0.0f32;
+        let mut any = false;
+        for b in &self.boxes {
+            let horizontal = aabb.min.x < b.max.x
+                && aabb.max.x > b.min.x
+                && aabb.min.z < b.max.z
+                && aabb.max.z > b.min.z;
+            if !horizontal {
+                continue;
+            }
+            // `bb.move(0, 1, 0)` : la boîte ne doit pas être entièrement
+            // au-dessus de la tête décalée.
+            if b.min.y >= aabb.max.y + 1.0 {
+                continue;
+            }
+            let dy = (b.max.y - aabb.min.y).clamp(0.0, 1.0);
+            if dy > 0.0 {
+                any = true;
+                if dy > best {
+                    best = dy;
+                }
+            }
+        }
+        any.then_some(best)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1161,4 +1311,44 @@ mod tests {
         let c = sweep_axis(&world, &aabb, 0.5, 2);
         assert_eq!(a.to_bits(), c.to_bits());
     }
+
+    /// `Block.pushEntitiesUp` : différence exacte `new \ old` et déplacement
+    /// vertical (`1 + d0` borné à 1) pour une entité recouverte.
+    #[test]
+    fn push_entities_up_diff_et_deplacement() {
+        data();
+        let snow = crate::minecraft_data::id_by_name("snow").unwrap();
+        let s1 = crate::world::block::state_with(snow, &[("layers", "1")]).unwrap();
+        let s2 = crate::world::block::state_with(snow, &[("layers", "2")]).unwrap();
+        let boxes = collision_only_second_boxes(s1, s2, [4, 300, 4]);
+        assert_eq!(boxes.len(), 1, "neige 1→2 : une tranche ajoutée");
+        assert!((boxes[0].min.x - 4.0).abs() < 1e-6);
+        assert!((boxes[0].min.y - 300.125).abs() < 1e-6);
+        assert!((boxes[0].max.y - 300.25).abs() < 1e-6);
+        // Plein → plein : aucune forme ajoutée.
+        let stone = crate::world::block::default_state(BLOCK_STONE);
+        let dirt = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("dirt").unwrap(),
+        );
+        assert!(collision_only_second_boxes(stone, dirt, [4, 300, 4]).is_empty());
+
+        let push = PendingEntityPush {
+            pos: (4, 300, 4),
+            boxes: boxes.clone(),
+        };
+        // Entité posée sur l'ancienne surface (y = 300.125) : soulevée de 1/8.
+        let pieds = Aabb::new(Point3::new(4.5, 300.125, 4.5), PLAYER_WIDTH, PLAYER_HEIGHT);
+        let dy = push.displacement_for(&pieds).expect("concernée");
+        assert!((dy - 0.125).abs() < 1e-6, "dy={dy}");
+        // Déjà au sommet de la nouvelle forme : pas concernée.
+        let au_dessus = Aabb::new(Point3::new(4.5, 300.25, 4.5), PLAYER_WIDTH, PLAYER_HEIGHT);
+        assert_eq!(push.displacement_for(&au_dessus), None);
+        // En dehors de la colonne : pas concernée.
+        let ailleurs = Aabb::new(Point3::new(9.0, 300.125, 4.5), PLAYER_WIDTH, PLAYER_HEIGHT);
+        assert_eq!(push.displacement_for(&ailleurs), None);
+        // Pieds 0,75 sous le nouveau sommet : d0 = −0,25 → 1 + d0 = 0,75.
+        let bas = Aabb::new(Point3::new(4.5, 299.5, 4.5), PLAYER_WIDTH, PLAYER_HEIGHT);
+        assert_eq!(push.displacement_for(&bas), Some(0.75));
+    }
+
 }

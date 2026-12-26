@@ -368,6 +368,36 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
 /// (`FireBlock.checkBurnOut` → mise à l'air), `TntBlock` s'**amorce** au lieu
 /// de disparaître (`TntBlock.explode` — le feu est le seul chemin de mise à
 /// l'air d'un TNT qui passe par ici).
+
+/// `Block.pushEntitiesUp(oldState, newState, level, pos)` (1.20.1) : calcule
+/// la forme de collision `newState \ oldState` en coordonnées monde et, si
+/// elle est non vide, met en file le soulèvement des entités qui la
+/// recouvrent (`World::pending_entity_pushes`, drainé par l'app qui possède
+/// joueur et mobs : `App::apply_pending_entity_pushes`).
+///
+/// À appeler **avant ou après** l'écriture du bloc (les deux états sont
+/// passés explicitement, comme Vanilla qui reçoit `blockstate`/`blockstate1`).
+/// Retourne vrai si une forme non vide a été enregistrée.
+pub fn push_entities_up(
+    world: &mut World,
+    pos: Pos,
+    old_state: u16,
+    new_state: u16,
+) -> bool {
+    let boxes = crate::physics::collision::collision_only_second_boxes(
+        old_state,
+        new_state,
+        [pos.0, pos.1, pos.2],
+    );
+    if boxes.is_empty() {
+        return false;
+    }
+    world
+        .pending_entity_pushes
+        .push(crate::physics::collision::PendingEntityPush { pos, boxes });
+    true
+}
+
 pub(crate) fn edit_world(
     world: &mut World,
     pos: Pos,

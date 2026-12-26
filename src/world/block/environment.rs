@@ -617,7 +617,10 @@ pub fn turn_to_dirt(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let mut dirty: Vec<ChunkKey> = Vec::new();
     let state = world.get_state_world(pos.0, pos.1, pos.2);
     if is_farmland_or_path_block(block_of_state(state)) {
-        edit_world(world, pos, default_state(BLOCK_DIRT), &mut dirty);
+        let dirt = default_state(BLOCK_DIRT);
+        // `FarmBlock.turnToDirt` : `pushEntitiesUp(state, dirt)`.
+        crate::world::block::push_entities_up(world, pos, state, dirt);
+        edit_world(world, pos, dirt, &mut dirty);
     }
     dirty
 }
@@ -1449,6 +1452,14 @@ pub fn ice_and_snow_tick(
                         snow,
                         &[("layers", (layers + 1).to_string().as_str())],
                     ) {
+                        // `ServerLevel.tickChunk` (`iceandsnow`) :
+                        // `Block.pushEntitiesUp(blockstate, blockstate1)`.
+                        crate::world::block::push_entities_up(
+                            world,
+                            (x, ay, z),
+                            state,
+                            next,
+                        );
                         world.set_state_world(x, ay, z, next);
                         dirty.push(key);
                     }

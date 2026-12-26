@@ -42,8 +42,6 @@
 //     événement ne l'a touché ;
 //   · `CriteriaTriggers.KILL_MOB_NEAR_SCULK_CATALYST` (advancement « It
 //     Spreads ») n'est pas déclenché depuis ce module ;
-//   · `Block.pushEntitiesUp` à la conversion en `sculk` est absent (le moteur
-//     ne pousse pas les entités lors des éditions de blocs par le tick) ;
 //   · `levelEvent(3006, …)` (particules `sculk_charge`/`sculk_charge_pop` des
 //     curseurs) n'est pas rendu : les types de particules correspondants
 //     n'existent pas dans `render::particles` ; les sons de bloom/spread et les
@@ -1222,7 +1220,14 @@ fn vein_attempt_place_sculk(
         if tags::is_in_tag(cfg.replaceable_tag, block_of_state(neighbor_state)) {
             let sculk = block_state("sculk");
             write_block(world, dirty, neighbor, sculk, true);
-            // `Block.pushEntitiesUp` : non modélisé (cf. en-tête).
+            // `SculkVeinBlock.attemptPlaceSculk` :
+            // `Block.pushEntitiesUp(blockstate1, sculk, level, blockpos)`.
+            crate::world::block::push_entities_up(
+                world,
+                neighbor,
+                neighbor_state,
+                sculk,
+            );
             push_sound(world, neighbor, SOUND_SPREAD, 1.0, 1.0);
             let _ = vein_spread_all(world, dirty, sculk, neighbor, &DEFAULT_SPREAD_TYPES);
             let opposite = direction.opposite();

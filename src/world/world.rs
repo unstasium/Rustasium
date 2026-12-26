@@ -407,6 +407,11 @@ pub struct World {
     /// Blocs de note à tête personnalisée (`custom_head`) dont le son vient de
     /// `note_block_sound` de la tête au-dessus (`NoteBlock.getCustomSoundId`).
     pub pending_note_block_custom: Vec<((i32, i32, i32), String)>,
+    /// Demandes de `Block.pushEntitiesUp` (conversion de bloc qui ajoute de
+    /// la collision, ex. mud → clay, farmland → dirt, neige qui s'épaissit,
+    /// œil dans un cadre de portail) : boîtes monde `new \ old` à soulever
+    /// pour le joueur et les mobs, drainées par l'app.
+    pub pending_entity_pushes: Vec<crate::physics::collision::PendingEntityPush>,
     /// Blocs détruits par un **fluide** (`FlowingFluid.spreadTo` →
     /// `WaterFluid.beforeDestroyingBlock` → `Block.dropResources`) : état du
     /// bloc remplacé, drainé par l'app pour créer les items au sol.
@@ -839,6 +844,7 @@ impl World {
             snow_accumulation_height: 1,
             pending_note_blocks: Vec::new(),
             pending_note_block_custom: Vec::new(),
+            pending_entity_pushes: Vec::new(),
             pending_fluid_drops: Vec::new(),
             pending_piston_drops: Vec::new(),
             pending_fluid_fizz: Vec::new(),
@@ -1369,6 +1375,11 @@ impl World {
     /// Retire et renvoie les villages en attente. L'app les consomme pour créer
     /// les villageois (`app::mobs::spawn_pending_village_villagers`). Les starts
     /// restent marqués « vus » : un rechargement ne les remet pas en attente.
+    /// Draine les demandes de `Block.pushEntitiesUp` à appliquer aux entités.
+    pub fn take_pending_entity_pushes(&mut self) -> Vec<crate::physics::collision::PendingEntityPush> {
+        std::mem::take(&mut self.pending_entity_pushes)
+    }
+
     /// Draine les blocs de note joués (`NoteBlock.playNote`).
     pub fn take_note_block_events(&mut self) -> Vec<((i32, i32, i32), &'static str, u8)> {
         std::mem::take(&mut self.pending_note_blocks)

@@ -6310,7 +6310,54 @@ impl App {
     ///     (le serveur — destruction, facteur, `isInPowderSnow` — est porté) ;
     ///   · cramming des passagers de mobs (leur tick `rideTick` n'appelle pas
     ///     `aiStep` dans ce moteur).
+    /// Applique les `Block.pushEntitiesUp` mis en file par le monde : le
+    /// joueur et les mobs recouverts par la forme `new \ old` sont soulevés
+    /// comme `Entity.teleportRelative(0, 1 + d0, 0)` (`Entity.moveTo` :
+    /// position et `prev_position` recalées, vélocité conservée).
+    pub(crate) fn apply_pending_entity_pushes(&mut self) {
+        let pushes = match self.world.lock() {
+            Ok(mut world) => world.take_pending_entity_pushes(),
+            Err(_) => return,
+        };
+        self.apply_entity_pushes(pushes);
+    }
+
+    /// Variante sans verrou, pour les files déjà drainées par l'appelant.
+    pub(crate) fn apply_entity_pushes(
+        &mut self,
+        pushes: Vec<crate::physics::collision::PendingEntityPush>,
+    ) {
+        if pushes.is_empty() {
+            return;
+        }
+        use cgmath::{Point3, Vector3};
+        for push in &pushes {
+            if let Some(p) = self.player.as_mut() {
+                let aabb = crate::physics::Aabb::new(
+                    p.position,
+                    crate::physics::PLAYER_WIDTH,
+                    crate::physics::PLAYER_HEIGHT,
+                );
+                if let Some(dy) = push.displacement_for(&aabb) {
+                    let next = Point3::new(p.position.x, p.position.y + dy, p.position.z);
+                    p.position = next;
+                    p.prev_position = next;
+                }
+            }
+            for m in self.mobs.iter_mut() {
+                let aabb = m.aabb();
+                if let Some(dy) = push.displacement_for(&aabb) {
+                    m.position = Vector3::new(m.position.x, m.position.y + dy, m.position.z);
+                    m.prev_position = m.position;
+                }
+            }
+        }
+    }
+
     pub fn update_environment(&mut self) {
+        // `Block.pushEntitiesUp` : soulève les entités recouvertes par la
+        // forme de collision ajoutée (conversions de blocs du tick monde).
+        self.apply_pending_entity_pushes();
         // Pousse l'heure et la météo de l'app dans l'état thread-local lu par
         // les blocs d'environnement (feu, chaudrons, glace/neige, farmland).
         crate::world::block::environment::set_raining(self.weather >= 1);
@@ -30197,4 +30244,51 @@ mod tests {
         app.update_camera_with_proj(Matrix4::identity(), 0.0);
         assert!(app.spectate_target.is_none());
     }
+
+    /// `Block.pushEntitiesUp` appliqué par l'app : joueur et mobs recouverts
+    /// par la forme ajoutée sont soulevés (`Entity.teleportRelative`), avec
+    /// `prev_position` recalée (`moveTo` → `setOldPosAndRot`), sans toucher
+    /// aux entités hors de la colonne.
+    #[test]
+    fn push_entities_up_soulève_joueur_et_mobs() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = App::new();
+        app.audio = None;
+        let snow = crate::minecraft_data::id_by_name("snow").unwrap();
+        let s1 = crate::world::block::state_with(snow, &[("layers", "1")]).unwrap();
+        let s2 = crate::world::block::state_with(snow, &[("layers", "2")]).unwrap();
+        let boxes = crate::physics::collision::collision_only_second_boxes(
+            s1,
+            s2,
+            [4, 300, 4],
+        );
+        let push = crate::physics::collision::PendingEntityPush {
+            pos: (4, 300, 4),
+            boxes,
+        };
+        app.player = Some(PlayerPhysics::new(Point3::new(4.5, 300.125, 4.5)));
+        let mut rng = 9u32;
+        let mut m = Mob::new(
+            crate::entity::registry::MobKind::Cow,
+            Vector3::new(4.5, 300.125, 4.5),
+            &mut rng,
+        );
+        m.prev_position = Vector3::new(4.5, 299.0, 4.5);
+        let mut loin = Mob::new(
+            crate::entity::registry::MobKind::Cow,
+            Vector3::new(12.0, 300.125, 4.5),
+            &mut rng,
+        );
+        loin.prev_position = loin.position;
+        app.mobs.push(m);
+        app.mobs.push(loin);
+        app.apply_entity_pushes(vec![push]);
+        let p = app.player.as_ref().unwrap();
+        assert!((p.position.y - 300.25).abs() < 1e-6, "joueur soulevé");
+        assert!((p.prev_position.y - 300.25).abs() < 1e-6);
+        assert!((app.mobs[0].position.y - 300.25).abs() < 1e-6);
+        assert!((app.mobs[0].prev_position.y - 300.25).abs() < 1e-6);
+        assert!((app.mobs[1].position.y - 300.125).abs() < 1e-6, "mob distant intact");
+    }
+
 }

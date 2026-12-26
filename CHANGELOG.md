@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur : `Block.pushEntitiesUp` aux conversions de blocs (mud → argile, farmland → terre, neige, sculk, cadre de portail)
+- **Différence de formes de collision** (`physics/collision.rs::collision_only_second_boxes`) :
+  calcul exact `new \ old` (`BooleanOp.ONLY_SECOND` de `Block.pushEntitiesUp`,
+  `Block.java:120-132`) par soustraction booléenne de boîtes (découpage en
+  tranches X/Y/Z), en coordonnées monde.
+- **File monde** (`World::pending_entity_pushes` / `take_pending_entity_pushes`,
+  `world::block::push_entities_up`) : chaque conversion ajoute les boîtes
+  ajoutées ; `PendingEntityPush::displacement_for` reproduit
+  `getEntities(null, shape.bounds())` puis
+  `Shapes.collide(Y, bb.move(0,1,0), [shape], -1)` →
+  `teleportRelative(0, 1 + d0, 0)` borné à 1 bloc.
+- **Application app** (`App::apply_entity_pushes`, drainé juste après
+  `World::tick` dans `app/frame.rs` et au début de `update_environment`) :
+  joueur et mobs recouverts sont soulevés, `prev_position` recalée comme
+  `Entity.moveTo` → `setOldPosAndRot`, vélocité conservée ; entités hors
+  forme intactes.
+- **Câblage fidèle** : `PointedDripstoneBlock` mud + eau → argile (`dripstone.rs`),
+  `FarmBlock.turnToDirt` farmland/chemin → terre (`environment.rs`), couche de
+  neige qui s'épaissit (`ServerLevel.tickChunk` `iceandsnow`), conversion en
+  `sculk` par une veine (`SculkVeinBlock.attemptPlaceSculk`,
+  `sculk_catalyst.rs`), œil de l'Ender dans un cadre de portail
+  (`EnderEyeItem.useOn`, `portal.rs`).
+- **Tests** : `push_entities_up_diff_et_deplacement`,
+  `push_entities_up_soulève_joueur_et_mobs` ; suites `portal` (15 verts),
+  `environment` (14 verts), `dripstone` (8 verts), `sculk_catalyst` (13 verts).
+
 
 ### Moteur : accès bloc monde accéléré (table de chunks FxHash, lecture sans clone d'Arc, palette unique) (×2,21)
 - **Table `World::chunks`** (`world/world.rs::ChunkHasher`/`ChunkMap`) : hasher

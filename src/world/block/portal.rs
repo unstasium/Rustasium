@@ -1028,6 +1028,9 @@ pub fn try_insert_end_eye(world: &mut World, pos: (i32, i32, i32)) -> EndEyeInse
             activated: false,
         };
     };
+    // `EnderEyeItem.useOn` : `Block.pushEntitiesUp(blockstate, blockstate1)`
+    // avant `level.setBlock` (le cadre avec œil est plus haut de 3/16).
+    crate::world::block::push_entities_up(world, pos, state, next);
     world.set_state_world(pos.0, pos.1, pos.2, next);
     let activated = end_portal_center_from_frame(world, pos)
         .map(|center| activate_end_portal(world, center))
@@ -1586,6 +1589,15 @@ mod tests {
             center.1,
             center.2 - 2
         )));
+        // `EnderEyeItem.useOn` : `Block.pushEntitiesUp` surépaissit le cadre
+        // (yeux absents 13/16 → œil présent 1 bloc) : une demande est mise en file.
+        let pushes = world.take_pending_entity_pushes();
+        assert_eq!(pushes.len(), 1, "pushEntitiesUp du cadre de portail");
+        assert!(pushes[0].displacement_for(&crate::physics::Aabb::new(
+            Point3::new(center.0 as f32 - 0.5, center.1 as f32 + 0.9375, center.2 as f32 - 1.5),
+            0.6,
+            1.8,
+        )).is_some());
         // Réinsertion sur un cadre plein : refusée, état inchangé.
         let again = try_insert_end_eye(&mut world, (center.0 - 1, center.1, center.2 - 2));
         assert!(!again.inserted && !again.activated);
