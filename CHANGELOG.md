@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur : lumière incrémentale — filtre par état dense et files BFS pré-dimensionnées (×1,07)
+- **Filtre par état** (`world/light.rs`) : `LightGrid::spread_cell` et
+  `LightGrid::filter_at` passent de `block_light_filter(chunk.get_block(..))`
+  (recherche `block_by_id` par cellule) à
+  `state_light_filter(chunk.get_state(..))` sur la table dense par état déjà
+  utilisée par le mesher et `state_light_emission` ; même valeur en 1.20.1
+  (le filtre est porté par le bloc), chemin d'accès unique et sans `Option`.
+- **Files BFS** (`LightGrid::increase`/`decrease`) : `VecDeque` initialisé avec
+  une capacité de `max(seeds, 64)` et `increases` de capacité 16 pour éviter
+  les réallocations pendant la diffusion d'une torche.
+- **Mesure reproductible** (`bench_incremental_torch_toggle`, 500 allers-retours
+  torche) : **0,604 ms → 0,565 ms par aller-retour (×1,07)**.
+- **Tests** : suite `world::chunk::light::tests` (16 verts, 1 ignoré).
+
 ### Gameplay, rendu et audio : corne de chèvre (`InstrumentItem`/`Instruments`)
 - **Module des instruments** (`world/instrument.rs`) : les 8 instruments Vanilla
   (`ponder`, `sing`, `seek`, `feel`, `admire`, `call`, `yearn`, `dream`), durée
