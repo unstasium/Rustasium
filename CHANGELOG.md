@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Sculk : garde `hasNearbyWarden` et advancement « It Spreads »
+- **Hurleur sculk** (`world/block_entity/sculk_shrieker.rs`) :
+  `has_nearby_warden` (`WardenSpawnTracker.hasNearbyWarden`) teste les boîtes
+  des Wardens vivants (`World::warden_boxes`, cube de 48 blocs centré sur le
+  bloc, soit ±24) ; `try_to_warn` renvoie faux quand un Warden est à portée,
+  donc ni incrément de `warning_level` ni hurlement (`tryShriek`), comme
+  Vanilla. L'app publie `world.warden_boxes` depuis `App::mobs` (Wardens
+  vivants, AABB réelle) juste avant `world.tick()` (`app/frame.rs`).
+- **Advancement « It Spreads »** (`world/game_event.rs`,
+  `world/block_entity/sculk_catalyst.rs`, `app/mobs.rs`) :
+  `EmitOutcome::catalyst_bloom` porte la position du catalyseur qui a reçu
+  `ENTITY_DIE` et fleuri ; à la mort d'un mob tué par le joueur
+  (`Mob::hurt_by_player`, approximation de `getLastHurtByMob() instanceof
+  ServerPlayer`), l'app construit l'instantané complet de la victime et une
+  source `minecraft:player_attack` puis déclenche
+  `advancement_kill_mob_near_sculk_catalyst` — l'advancement
+  `adventure/kill_mob_near_sculk_catalyst` est désormais atteignable.
+- **Tests** : `nearby_warden_blocks_warning_increase` (AABB à 24 blocs
+  bloque, 25 blocs laisse passer), `mort_pres_d_un_catalyseur_declenche_it_spreads`
+  (avec et sans crédit joueur).
+- **Écarts restants** : `World` ne porte toujours pas les entités ; la
+  publication de `warden_boxes` se fait dans la boucle de frame, pas dans un
+  `ServerLevel` unifié ; la source de dégâts exacte (`lastDamageSource`,
+  flèche, etc.) reste approximée en `player_attack`.
+
 ### Blocs : `BlockEntityTag.Lock` des conteneurs appliqué à la pose
 - **`place_block`** (`app/gameplay.rs`) : après `register_placed_block_entity`,
   si le bloc posé est un conteneur à `LockCode` (`BaseContainerBlockEntity`

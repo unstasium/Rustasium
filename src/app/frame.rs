@@ -1496,6 +1496,23 @@ impl App {
                     // `WorldRedstone` pendant le tick du monde (plaques, fils de
                     // déclenchement, wagonnets sur rails).
                     self.publish_redstone_entity_snapshots();
+                    // `WardenSpawnTracker.hasNearbyWarden` : boîtes des
+                    // Wardens vivants pour le hurleur sculk (rayon 48).
+                    world.warden_boxes = self
+                        .mobs
+                        .iter()
+                        .filter(|m| {
+                            m.kind == crate::entity::registry::MobKind::Warden
+                                && !m.is_dead()
+                        })
+                        .map(|m| {
+                            let b = m.aabb();
+                            (
+                                [b.min.x as f64, b.min.y as f64, b.min.z as f64],
+                                [b.max.x as f64, b.max.y as f64, b.max.z as f64],
+                            )
+                        })
+                        .collect();
                     let t_tick = std::time::Instant::now();
                     let keys = world.tick();
                     crate::redstone::integration::clear_extra_trigger_entities();

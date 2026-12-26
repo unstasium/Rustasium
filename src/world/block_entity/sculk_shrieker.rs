@@ -23,8 +23,8 @@
 // Warden dans le `World`) :
 //   · `WardenSpawnTracker.tryWarn` est porté par chaque hurleur (le Vanilla le
 //     stocke sur le joueur) : sur une session locale à un joueur le résultat
-//     est identique ; `hasNearbyWarden` (rayon 48) n'est pas consulté, le
-//     garde-fou d'entités vivantes reste à l'app ;
+//     est identique ; `hasNearbyWarden` consulte `World::warden_boxes`,
+//     boîtes des Wardens vivants publiées par l'app avant le tick du monde ;
 //   · `trySummonWarden` effectue exactement la recherche `SpawnUtil` (20
 //     essais, ±5 XZ, ±6 Y, `ON_TOP_OF_COLLIDER`) et publie la position dans
 //     `World::pending_warden_spawns` ; la création du `Mob` Warden est faite
@@ -436,9 +436,33 @@ pub fn try_shriek(world: &mut World, pos: Pos, st: &mut SculkShriekerState) {
     }
 }
 
-/// `SculkShriekerBlockEntity.tryToWarn` : incrémente le tracker si possible.
-fn try_to_warn(_world: &mut World, _pos: Pos, st: &mut SculkShriekerState) -> bool {
-    // `WardenSpawnTracker.tryWarn` : cooldown → aucun nouvel avertissement.
+/// `WardenSpawnTracker.hasNearbyWarden` : un Warden dont l'AABB coupe
+/// `AABB.ofSize(center(BlockPos), 48, 48, 48)` bloque tout nouvel
+/// avertissement (rayon 24 autour du centre du bloc).
+pub fn has_nearby_warden(world: &World, pos: Pos) -> bool {
+    let cx = pos.0 as f64 + 0.5;
+    let cy = pos.1 as f64 + 0.5;
+    let cz = pos.2 as f64 + 0.5;
+    const HALF: f64 = 24.0;
+    let (min_x, min_y, min_z) = (cx - HALF, cy - HALF, cz - HALF);
+    let (max_x, max_y, max_z) = (cx + HALF, cy + HALF, cz + HALF);
+    world.warden_boxes.iter().any(|&(min, max)| {
+        min[0] < max_x
+            && max[0] > min_x
+            && min[1] < max_y
+            && max[1] > min_y
+            && min[2] < max_z
+            && max[2] > min_z
+    })
+}
+
+/// `SculkShriekerBlockEntity.tryToWarn` : incrémente le tracker si possible
+/// (`WardenSpawnTracker.tryWarn` : vide si un Warden est à moins de 24 blocs
+/// du centre ou si le cooldown court).
+fn try_to_warn(world: &mut World, pos: Pos, st: &mut SculkShriekerState) -> bool {
+    if has_nearby_warden(world, pos) {
+        return false;
+    }
     if st.tracker.on_cooldown() {
         return false;
     }
@@ -958,6 +982,43 @@ mod tests {
             0
         );
         assert!(world.sculk_shriekers[&pos].selector.candidate().is_none());
+    }
+
+    /// `WardenSpawnTracker.hasNearbyWarden` : un Warden dont l'AABB coupe le
+    /// cube de 48 blocs autour du hurleur rend `tryWarn` vide (ni incrément
+    /// d'avertissement, ni hurlement).
+    #[test]
+    fn nearby_warden_blocks_warning_increase() {
+        let mut world = test_world();
+        let pos = (4, 100, 4);
+        set_floor(&mut world, 4, 99, 4);
+        assert!(install(&mut world, pos, true));
+        let mut st = SculkShriekerState::default();
+        // Warden à 24 blocs du centre sur X : bord de AABB incluse (le cube
+        // s'étend de x+0.5−24 à x+0.5+24).
+        world.warden_boxes.push((
+            [4.5 + 23.5, 99.0, 3.8],
+            [4.5 + 24.5, 102.0, 4.8],
+        ));
+        assert!(has_nearby_warden(&world, pos));
+        try_shriek(&mut world, pos, &mut st);
+        assert_eq!(st.warning_level, 0, "aucun avertissement près d'un Warden");
+        assert!(
+            !is_shrieking(world.get_state_world(4, 100, 4)),
+            "tryWarn vide : pas de hurlement"
+        );
+
+        // Warden à 25 blocs : hors du cube, l'avertissement reprend.
+        let mut world = test_world();
+        assert!(install(&mut world, pos, true));
+        world.warden_boxes.push((
+            [4.5 + 25.0, 99.0, 3.8],
+            [4.5 + 26.0, 102.0, 4.8],
+        ));
+        assert!(!has_nearby_warden(&world, pos));
+        let mut st = SculkShriekerState::default();
+        try_shriek(&mut world, pos, &mut st);
+        assert_eq!(st.warning_level, 1);
     }
 
     /// La sérialisation conserve `warning_level`, le cooldown et le compteur.

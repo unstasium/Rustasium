@@ -1833,6 +1833,7 @@ impl App {
                 // consomme l'XP (`skipDropExperience`) et le convertit en
                 // curseurs de propagation ; les orbes ne tombent alors pas.
                 let mut xp_consumed = false;
+                let mut catalyst_bloom = None;
                 if !exploded {
                     if let Ok(mut world) = self.world.lock() {
                         let entity = crate::world::game_event::GameEventEntity::living(
@@ -1853,7 +1854,47 @@ impl App {
                                 .with_entity(entity),
                         );
                         xp_consumed = outcome.experience_consumed;
+                        catalyst_bloom = outcome.catalyst_bloom;
                     }
+                }
+                // `CatalystListener.tryAwardItSpreadsAdvancement` : la mort
+                // d'un mob tué par le joueur près d'un catalyseur sculk qui a
+                // fleuri déclenche `kill_mob_near_sculk_catalyst`.
+                if mob.hurt_by_player && catalyst_bloom.is_some() {
+                    let dimension = self
+                        .world
+                        .try_lock()
+                        .ok()
+                        .map(|w| w.dimension_key.as_str().to_string())
+                        .unwrap_or_else(|| "minecraft:overworld".to_string());
+                    let reference = self
+                        .player
+                        .as_ref()
+                        .map(|p| (p.position.x as f64, p.position.y as f64, p.position.z as f64));
+                    let victim = Self::advancement_mob_snapshot_full(&mob, reference, &dimension);
+                    let attacker = crate::advancements::EntitySnapshotFull::new(
+                        crate::advancements::EntitySnapshot {
+                            kind: "player".to_string(),
+                            location: Some(crate::advancements::LocationSnapshot {
+                                x: reference.map_or(0.0, |r| r.0),
+                                y: reference.map_or(0.0, |r| r.1),
+                                z: reference.map_or(0.0, |r| r.2),
+                                dimension: dimension.clone(),
+                                ..crate::advancements::LocationSnapshot::default()
+                            }),
+                            reference,
+                            ..crate::advancements::EntitySnapshot::default()
+                        },
+                    );
+                    let damage_source = crate::advancements::DamageSourceSnapshot {
+                        damage_type: Some("minecraft:player_attack".to_string()),
+                        direct_entity: Some(Box::new(attacker.clone())),
+                        source_entity: Some(Box::new(attacker)),
+                    };
+                    self.advancement_kill_mob_near_sculk_catalyst(
+                        Some(victim),
+                        Some(damage_source),
+                    );
                 }
                 if xp > 0 && !xp_consumed && mob_loot {
                     crate::entity::xp_orb::spawn_xp_orbs(crate::entity::xp_orb::award(
@@ -10283,6 +10324,75 @@ mod tests {
             assert!(effects
                 .iter()
                 .any(|e| e.sound == crate::world::block_entity::sculk_catalyst::SOUND_BLOOM));
+            crate::world::block_entity::sculk_catalyst::forget(&mut world, catalyst_pos);
+        }
+    }
+
+    /// Advancement « It Spreads » (`kill_mob_near_sculk_catalyst`) : la mort
+    /// d'un mob tué par le joueur près d'un catalyseur qui fleurit déclenche
+    /// l'advancement ; sans crédit joueur ou sans catalyseur, rien.
+    #[test]
+    fn mort_pres_d_un_catalyseur_declenche_it_spreads() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = flat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let cow_pos = Vector3::new(p.x + 6.0, p.y, p.z);
+        let catalyst_pos = (
+            cow_pos.x.floor() as i32,
+            cow_pos.y.floor() as i32 + 2,
+            cow_pos.z.floor() as i32,
+        );
+        {
+            let mut world = app.world.lock().unwrap();
+            assert!(crate::world::block_entity::sculk_catalyst::install(
+                &mut world,
+                catalyst_pos
+            ));
+        }
+        let mut rng = 17u32;
+        let mut cow = Mob::new(MobKind::Cow, cow_pos, &mut rng);
+        assert!(cow.hurt(100.0));
+        cow.hurt_by_player = true;
+        app.mobs.push(cow);
+        app.mob_spawn_cooldown = i32::MAX;
+        app.update_mobs();
+        assert!(
+            app.advancement_done("adventure/kill_mob_near_sculk_catalyst"),
+            "advancement It Spreads déclenché"
+        );
+        {
+            let mut world = app.world.lock().unwrap();
+            crate::world::block_entity::sculk_catalyst::forget(&mut world, catalyst_pos);
+        }
+
+        // Sans crédit joueur (`lastHurtByMob` non joueur) : pas d'advancement.
+        let mut app = flat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let cow_pos = Vector3::new(p.x + 6.0, p.y, p.z);
+        let catalyst_pos = (
+            cow_pos.x.floor() as i32,
+            cow_pos.y.floor() as i32 + 2,
+            cow_pos.z.floor() as i32,
+        );
+        {
+            let mut world = app.world.lock().unwrap();
+            assert!(crate::world::block_entity::sculk_catalyst::install(
+                &mut world,
+                catalyst_pos
+            ));
+        }
+        let mut cow = Mob::new(MobKind::Cow, cow_pos, &mut rng);
+        assert!(cow.hurt(100.0));
+        cow.hurt_by_player = false;
+        app.mobs.push(cow);
+        app.mob_spawn_cooldown = i32::MAX;
+        app.update_mobs();
+        assert!(
+            !app.advancement_done("adventure/kill_mob_near_sculk_catalyst"),
+            "sans joueur à l'origine de la mort, pas d'advancement"
+        );
+        {
+            let mut world = app.world.lock().unwrap();
             crate::world::block_entity::sculk_catalyst::forget(&mut world, catalyst_pos);
         }
     }

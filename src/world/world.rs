@@ -559,6 +559,11 @@ pub struct World {
     /// `doWardenSpawning`, consultées par `SculkShriekerBlockEntity.canRespond`.
     pub difficulty: u8,
     pub do_warden_spawning: bool,
+    /// Boîtes englobantes `(min, max)` des Wardens vivants, publiées par
+    /// l'app avant le tick du monde : `WardenSpawnTracker.hasNearbyWarden`
+    /// (`AABB.ofSize(center, 48, 48, 48)`) les consulte avant d'augmenter
+    /// l'avertissement d'un hurleur sculk.
+    pub warden_boxes: Vec<([f64; 3], [f64; 3])>,
     /// Règle de jeu `doFireTick` (lue par `FireBlock.tick` et
     /// `LavaFluid.randomTick`). Synchronisée par l'app depuis `gamerules`.
     pub do_fire_tick: bool,
@@ -909,6 +914,7 @@ impl World {
             // `Difficulty.NORMAL` et `doWardenSpawning=true` (défauts Vanilla).
             difficulty: 2,
             do_warden_spawning: true,
+            warden_boxes: Vec::new(),
             // Règle `doFireTick` (défaut Vanilla true), synchronisée par l'app.
             do_fire_tick: true,
             // Règle `tntExplosionDropDecay` (défaut Vanilla false).

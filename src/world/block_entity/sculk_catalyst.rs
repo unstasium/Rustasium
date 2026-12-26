@@ -41,7 +41,11 @@
 //     catalyseur sans curseur ni tick n'a pas d'entrée persistée tant qu'aucun
 //     événement ne l'a touché ;
 //   · `CriteriaTriggers.KILL_MOB_NEAR_SCULK_CATALYST` (advancement « It
-//     Spreads ») n'est pas déclenché depuis ce module ;
+//     Spreads ») : ce module sans entités publie la position du catalyseur
+//     qui a fleuri dans `EmitOutcome::catalyst_bloom` ; l'app déclenche
+//     l'advancement depuis `app::mobs` quand la victime a été tuée par le
+//     joueur (`Mob::hurt_by_player`, approximation de
+//     `getLastHurtByMob() instanceof ServerPlayer`) ;
 //   · `levelEvent(3006, …)` (particules `sculk_charge`/`sculk_charge_pop` des
 //     curseurs) n'est pas rendu : les types de particules correspondants
 //     n'existent pas dans `render::particles` ; les sons de bloom/spread et les

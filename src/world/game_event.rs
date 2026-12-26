@@ -510,6 +510,10 @@ pub struct EmitOutcome {
     /// mourante (`LivingEntity.skipDropExperience`) : l'appelant ne doit pas
     /// créer d'orbes d'XP pour cette mort.
     pub experience_consumed: bool,
+    /// Position du catalyseur qui a reçu `ENTITY_DIE` et fleuri
+    /// (`CatalystListener.bloom`) : déclenche l'advancement « It Spreads »
+    /// (`CriteriaTriggers.KILL_MOB_NEAR_SCULK_CATALYST`) côté app.
+    pub catalyst_bloom: Option<(i32, i32, i32)>,
 }
 
 /// Émet un événement de jeu : chaque capteur sculk dans son rayon de 8 reçoit
@@ -568,9 +572,13 @@ pub fn emit_detailed(
         });
         for (_, pos) in catalysts {
             if let Some(e) = entity.as_mut() {
+                let already_consumed = consumed;
                 e.was_experience_consumed = consumed;
                 if sculk_catalyst::handle_game_event(world, pos, event, source, e) {
                     outcome.accepted += 1;
+                    if !already_consumed && outcome.catalyst_bloom.is_none() {
+                        outcome.catalyst_bloom = Some(pos);
+                    }
                     if e.was_experience_consumed {
                         consumed = true;
                     }
