@@ -2546,6 +2546,9 @@ pub struct SavedArmorStand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hands_raw: Vec<Option<String>>,
     pub uuid: Option<[i32; 4]>,
+    /// `Entity.hasCustomName()` / `CustomName` (`None` = nom par défaut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -4025,6 +4028,7 @@ impl SavedArmorStand {
                 }
             },
             uuid: stand.uuid,
+            custom_name: stand.custom_name.clone(),
             extra: HashMap::new(),
         }
     }
@@ -4043,6 +4047,7 @@ impl SavedArmorStand {
         stand.no_base_plate = self.no_base_plate;
         stand.marker = self.marker;
         stand.disabled_slots = self.disabled_slots;
+        stand.custom_name = self.custom_name.clone();
         for (part, rot) in PosePart::ALL.iter().zip(self.poses) {
             stand.set_pose(*part, Rotations::new(rot[0], rot[1], rot[2]));
         }
@@ -6984,6 +6989,7 @@ mod tests {
         stand.small = true;
         stand.show_arms = true;
         stand.disabled_slots = 1 << 9;
+        stand.custom_name = Some("Sentinelle".to_string());
         stand.set_pose(PosePart::Head, Rotations::new(1.0, 2.0, 3.0));
         stand.set_item(
             EquipSlot::Head,

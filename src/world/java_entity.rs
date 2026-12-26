@@ -3444,6 +3444,22 @@ pub fn armor_stand_nbt(
     nbt.set("Invisible", Tag::Byte(stand.invisible as i8));
     nbt.set("Small", Tag::Byte(stand.small as i8));
     nbt.set("ShowArms", Tag::Byte(stand.show_arms as i8));
+    // `Entity.addAdditionalSaveData` (`Entity.java:1593-1603`) : `CustomName`
+    // (composant JSON) réécrit seulement s'il a changé depuis le NBT importé.
+    if let Some(name) = &stand.custom_name {
+        let preserve_raw = raw
+            .and_then(|r| r.get("CustomName"))
+            .and_then(Tag::as_str)
+            .is_some_and(|existing| {
+                crate::minecraft_data::component_plain_text(existing) == *name
+            });
+        if !preserve_raw {
+            nbt.set(
+                "CustomName",
+                Tag::String(crate::minecraft_data::component_json_text(name)),
+            );
+        }
+    }
     nbt.set("DisabledSlots", Tag::Int(stand.disabled_slots));
     nbt.set("NoBasePlate", Tag::Byte(stand.no_base_plate as i8));
     if stand.marker {
@@ -3535,6 +3551,11 @@ pub fn armor_stand_from_java(
     stand.no_base_plate = flag("NoBasePlate");
     stand.marker = flag("Marker");
     stand.disabled_slots = raw.get("DisabledSlots").and_then(nbt_int).unwrap_or(0);
+    // `Entity.readAdditionalSaveData` : `CustomName` (composant JSON) est lu
+    // pour toutes les entités, armor stand compris (étiquette visible).
+    if let Some(name) = raw.get("CustomName").and_then(Tag::as_str) {
+        stand.custom_name = Some(crate::minecraft_data::component_plain_text(name));
+    }
 
     let slot = |key: &str, index: usize| {
         raw.get(key)
@@ -6340,6 +6361,7 @@ mod tests {
         stand.disabled_slots = (1 << 8) | (1 << 20);
         stand.set_pose(PosePart::Head, Rotations::new(10.0, 20.0, 30.0));
         stand.set_pose(PosePart::LeftArm, Rotations::new(0.0, 0.0, 0.0));
+        stand.custom_name = Some("Sentinelle".to_string());
         let helmet = crate::inventory::ItemStack::new_item(
             crate::minecraft_data::item_id_u16("iron_helmet").unwrap(),
             1,
@@ -6354,6 +6376,13 @@ mod tests {
         );
         let nbt = armor_stand_nbt(None, uuid, &stand);
         assert_eq!(nbt.get("id").and_then(Tag::as_str), Some("minecraft:armor_stand"));
+        assert_eq!(
+            nbt.get("CustomName")
+                .and_then(Tag::as_str)
+                .map(crate::minecraft_data::component_plain_text)
+                .as_deref(),
+            Some("Sentinelle")
+        );
         assert_eq!(nbt.get("Small").and_then(Tag::as_i8), Some(1));
         assert_eq!(nbt.get("ShowArms").and_then(Tag::as_i8), Some(1));
         assert_eq!(nbt.get("NoBasePlate").and_then(Tag::as_i8), Some(1));
@@ -6390,6 +6419,7 @@ mod tests {
         assert_eq!(back.pose(PosePart::Body), crate::entity::armor_stand::DEFAULT_BODY_POSE);
         assert_eq!(back.item(EquipSlot::Head).stack, helmet);
         assert!(back.has_item_in_slot(EquipSlot::MainHand));
+        assert_eq!(back.custom_name.as_deref(), Some("Sentinelle"));
     }
 
     /// Cheval-squelette : `SkeletonTrap` et `SkeletonTrapTime` sont lus puis

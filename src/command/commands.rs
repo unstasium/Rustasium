@@ -102,8 +102,10 @@
 //   · `summon <entity>` crée un mob (`MobKind`) à la position de la source et
 //     fork sur lui ; `/summon <entity> <pos> <nbt>` lit un compound SNBT
 //     (champs `Entity`/`Mob`/variantes/équipement/`Health`/`Rotation`/`Motion`).
-//     Les entités non-mobs (armor stand, item hors extension…) ne sont pas
-//     couvertes par cette branche ; un type inconnu échoue avec
+//     L'armor stand (`minecraft:armor_stand`) est porté via
+//     `armor_stand_from_java` (position de commande, NBT `Rotation`/`Motion`/
+//     `Pose`/équipement/flags/`CustomName`, UUID aléatoire si absent) ; les
+//     autres entités non-mobs hors extension (`item`) échouent avec
 //     `commands.summon.failed` (au lieu de l'erreur de registre au parse) ;
 //   · `if predicate <id>` : charge `data/<ns>/predicates/**/*.json`
 //     (`DataPackRegistry::predicates`) et évalue avec le moteur de prédicats
@@ -7467,12 +7469,16 @@ fn exec_summon_entity(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSy
         ));
     }
     // Mobs vivants (P5a) : `minecraft:zombie`, `cow`… (cf. `MobKind::from_name`).
-    let Some(kind) = MobKind::from_name(path) else {
+    // L'armor stand (`ArmorStand`, hors `MobKind`) est accepté comme entité
+    // décorative (`ArmorStandItem`/`EntityType.ARMOR_STAND`).
+    let is_armor_stand = crate::entity::registry::is_armor_stand(path);
+    let kind_opt = MobKind::from_name(path);
+    if !is_armor_stand && kind_opt.is_none() {
         return Err(simple(msg(
             "commands.summon.failed",
             "Unable to summon entity",
         )));
-    };
+    }
     let (origin, yaw, pitch) = player_pose(app, ctx)?;
     let pos = match ctx.pos("pos") {
         Some(c) => c.resolve(origin, yaw, pitch),
@@ -7497,6 +7503,56 @@ fn exec_summon_entity(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSy
             "Invalid position for summon",
         )));
     }
+    if is_armor_stand {
+        // `SummonCommand.createEntity` : compound `{id}` + NBT éventuel chargé
+        // via `Entity.load` (les champs `Pos` de la commande priment sur `Pos`
+        // du NBT, `Rotation`/`Motion`/équipement/`Pose` sont lus par
+        // `armor_stand_from_java`) ; UUID aléatoire v4 si absent.
+        let raw_nbt = match ctx.word("nbt").map(str::to_string) {
+            Some(raw) => parse_snbt_compound(&raw)?,
+            None => NbtTag::Compound(vec![]),
+        };
+        let uuid = match raw_nbt.get("UUID") {
+            Some(NbtTag::IntArray(values)) if values.len() == 4 => {
+                [values[0], values[1], values[2], values[3]]
+            }
+            _ => crate::entity::new_java_uuid(&mut app.rng),
+        };
+        let health = raw_nbt.get("Health").and_then(|t| match t {
+            NbtTag::Float(v) => Some(*v),
+            NbtTag::Double(v) => Some(*v as f32),
+            _ => None,
+        });
+        let java_entity = crate::world::java::JavaEntity {
+            id: "minecraft:armor_stand".to_string(),
+            pos: cgmath::Point3::new(pos[0] as f32, pos[1] as f32, pos[2] as f32),
+            health,
+            item: None,
+            item_meta: None,
+            uuid: Some(uuid),
+            raw: raw_nbt,
+        };
+        let Some(stand) =
+            crate::world::java_entity::armor_stand_from_java(&java_entity)
+        else {
+            return Err(simple(msg(
+                "commands.summon.failed",
+                "Unable to summon entity",
+            )));
+        };
+        app.worlds.armor_stands.push(stand);
+        success(
+            ctx,
+            fmt_msg("commands.summon.success", "Summoned new %s", &["Armor Stand".to_string()]),
+        );
+        return Ok(1);
+    }
+    let Some(kind) = kind_opt else {
+        return Err(simple(msg(
+            "commands.summon.failed",
+            "Unable to summon entity",
+        )));
+    };
     let mut mob = Mob::new(kind, position, &mut app.rng);
     // `SingleCommand` / `SummonCommand.createEntity` : `CompoundTag` du
     // summon chargé via `Entity.load` puis `moveTo` (Pos/Rotation de la
@@ -15170,6 +15226,66 @@ mod tests {
         assert_eq!(app.mobs.len(), 3, "{}", text(&lines));
         assert_eq!(app.mobs[2].kind, MobKind::Pig);
         assert!(text(&lines).contains("Summoned new Pig"));
+    }
+
+    /// `/summon minecraft:armor_stand` : entité décorative hors `MobKind`,
+    /// position de commande, NBT (`CustomName`, flags, `Pose`, équipement,
+    /// `Rotation`, `Motion`) et UUID aléatoire si absent.
+    #[test]
+    fn summon_armor_stand_avec_nbt_et_nom() {
+        let mut app = test_app();
+        let lines = run_command(
+            &mut app,
+            "/summon minecraft:armor_stand 10 70 10 {CustomName:\"Sentinelle\",ShowArms:1b,Small:1b,Marker:1b,Rotation:[180f,15f],Motion:[0.0,0.5,0.0],Pose:{Head:[10f,20f,30f]},HandItems:[{id:\"minecraft:stick\",Count:1b},{}]}",
+        );
+        assert!(
+            text(&lines).contains("Summoned new Armor Stand"),
+            "{}",
+            text(&lines)
+        );
+        assert_eq!(app.worlds.armor_stands.len(), 1);
+        let stand = &app.worlds.armor_stands[0];
+        assert_eq!(stand.position, Vector3::new(10.5, 70.0, 10.5));
+        assert_eq!(
+            stand.custom_name.as_deref(),
+            Some("Sentinelle"),
+            "CustomName doit être lu pour l'armor stand"
+        );
+        assert!(stand.show_arms && stand.small && stand.marker);
+        // `Rotation` Java [180°, 15°] → lacet moteur +90° = 270°, pitch 15°.
+        assert!((stand.yaw - 270.0).abs() < 1e-4, "yaw {}", stand.yaw);
+        assert!((stand.pitch - 15.0).abs() < 1e-4);
+        assert!((stand.velocity.y - 0.5).abs() < 1e-4);
+        assert_eq!(
+            stand.pose(crate::entity::armor_stand::PosePart::Head),
+            crate::entity::armor_stand::Rotations::new(10.0, 20.0, 30.0)
+        );
+        assert!(!stand.item(crate::entity::armor_stand::EquipSlot::MainHand).is_empty());
+        let first_uuid = stand.uuid;
+        assert!(first_uuid.is_some());
+
+        // Sans NBT ni position : position du joueur, rotation par défaut
+        // (Java 0° → moteur 90°), UUID généré.
+        let lines = run_command(&mut app, "/summon armor_stand");
+        assert!(text(&lines).contains("Summoned new Armor Stand"));
+        assert_eq!(app.worlds.armor_stands.len(), 2);
+        let second = &app.worlds.armor_stands[1];
+        assert_eq!(second.position, Vector3::new(8.5, 100.0, 8.5));
+        assert!((second.yaw - 90.0).abs() < 1e-4, "yaw {}", second.yaw);
+        assert!(second.custom_name.is_none());
+        assert!(second.uuid.is_some());
+        assert_ne!(second.uuid, first_uuid);
+
+        // Position hors bornes (`Level.isInSpawnableBounds`).
+        let before = app.worlds.armor_stands.len();
+        let lines = run_command(&mut app, "/summon armor_stand 0 20000000 0");
+        assert!(text(&lines).contains("Invalid position for summon"));
+        assert_eq!(app.worlds.armor_stands.len(), before);
+
+        // NBT invalide : erreur de syntaxe, aucune entité ajoutée.
+        let lines = run_command(&mut app, "/summon armor_stand 0 100 0 {NoAI:1b");
+        assert!(text(&lines).contains("Expected value"), "{}", text(&lines));
+        assert_eq!(app.worlds.armor_stands.len(), before);
     }
 
     /// Bout-en-bout `/summon chicken` (mob P5b) : registre, position, message.

@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Entités : noms personnalisés des armor stands et `/summon armor_stand`
+- **NBT et import/export** (`world/java_entity.rs`) : `armor_stand_from_java` lit
+  `CustomName` (composant JSON → texte brut, `Entity.readAdditionalSaveData`) et
+  `armor_stand_nbt` réécrit `CustomName` s'il diffère du NBT importé (même
+  préservation que `mob_entity_nbt`), au lieu de laisser le nom ignoré.
+- **Sauvegarde native** (`saves.rs`, `SavedArmorStand`) : champ
+  `custom_name` rétrocompatible (`skip_serializing_if`) aller-retour JSON.
+- **Commande** (`command/commands.rs`) : `/summon [minecraft:]armor_stand
+  [<pos>] [<nbt>]` crée un `ArmorStand` via `armor_stand_from_java` (position
+  de commande, `Rotation`/`Motion`/`Pose`/équipement/flags/`CustomName`, UUID
+  v4 aléatoire si absent), bornes `Level.isInSpawnableBounds` et message
+  `Summoned new Armor Stand` ; les entités non-mobs restent refusées hors ce
+  type et `item`. Écart documenté : sélecteurs `@e[type=armor_stand]` et
+  `/execute summon armor_stand` ne sont pas encore branchés.
+- **Tests** : `summon_armor_stand_avec_nbt_et_nom`,
+  `armor_stand_nbt_round_trip` (nom), `armor_stand_sauvegarde_native` (nom) ;
+  suites `command::commands::tests::summon`, `saves::tests::armor_stand`,
+  `world::java_entity::tests::armor_stand` et `entity::armor_stand` vertes.
+
 ### Moteur : LOD lointain teinté par biome, canopée et couches de neige
 - **Teinte de biome** (`world/lod.rs`, `render/lod_render.rs`) : les colonnes
   LOD chargées appliquent la teinte Vanilla `BlockColors`/`BiomeColors`

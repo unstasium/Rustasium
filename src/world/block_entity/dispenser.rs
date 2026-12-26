@@ -217,10 +217,10 @@
 //     absent) ; harnais de cheval/lama : inexistant en 1.20.1 (ajouté plus
 //     tard) ;
 //   · **noms personnalisés** : `ArmorStand::custom_name` et
-//     `Minecart::custom_name` sont des champs additifs minimaux (non
-//     persistés dans `saves.rs` ni affichés au rendu) ; `EntityTag` NBT des
-//     armor stands/wagonnets non appliqué ; `custom_name` des mobs issus de
-//     seaux/œufs non modélisé ;
+//     `Minecart::custom_name` sont persistés (`saves.rs`), lus/écrits en NBT
+//     Java (`armor_stand_nbt`/`armor_stand_from_java`) et affichés au HUD
+//     (étiquette du stand) ; `EntityTag` NBT des armor stands/wagonnets non
+//     appliqué ; `custom_name` des mobs issus de seaux/œufs non modélisé ;
 //   · **particules/événements différés** : [`take_dispenser_particles`] et
 //     [`take_dispenser_level_events`] doivent être drainés par l'app
 //     (`ParticleSystem`/audio) ; l'aléa visuel est local (Box-Muller au lieu
