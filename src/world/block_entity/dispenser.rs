@@ -886,29 +886,7 @@ fn mob_bucket_info(name: &str) -> Option<(MobKind, &'static str)> {
 /// chaque `setItemSlot` réussi (le premier tick d'existence est ignoré côté
 /// Vanilla ; non modélisé ici).
 fn equip_sound_for_name(name: &str) -> &'static str {
-    if name == "elytra" {
-        return "item.armor.equip_elytra";
-    }
-    if name == "turtle_helmet" {
-        return "item.armor.equip_turtle";
-    }
-    if name.starts_with("leather_") {
-        "item.armor.equip_leather"
-    } else if name.starts_with("chainmail_") {
-        "item.armor.equip_chain"
-    } else if name.starts_with("iron_") {
-        "item.armor.equip_iron"
-    } else if name.starts_with("golden_") {
-        "item.armor.equip_gold"
-    } else if name.starts_with("diamond_") {
-        "item.armor.equip_diamond"
-    } else if name.starts_with("netherite_") {
-        "item.armor.equip_netherite"
-    } else {
-        // `Equipable.getEquipSound()` par défaut : crânes/têtes, citrouille
-        // sculptée, bouclier (`SoundEvents.ARMOR_EQUIP_GENERIC`).
-        "item.armor.equip_generic"
-    }
+    crate::inventory::equip_sound_for_name(name)
 }
 
 /// `DispenserBlock.getDispenseMethod` : comportement par item.

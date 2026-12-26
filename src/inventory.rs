@@ -447,6 +447,61 @@ pub fn armor_info(stack: ItemStack) -> Option<ArmorInfo> {
     })
 }
 
+/// Slot d'inventaire visé par `Equipable.swapWithEquipmentSlot` au clic droit
+/// (`ArmorItem.use`, `ElytraItem.use`) : pièce d'armure classique ou élytre
+/// (torse). `None` pour les blocs équipables (citrouille sculptée, têtes), que
+/// le clic droit ne fait pas basculer dans `use()` en 1.20.1.
+pub fn equip_swap_slot(stack: ItemStack) -> Option<usize> {
+    if let Some(info) = armor_info(stack) {
+        return Some(Inventory::armor_slot(info.slot));
+    }
+    if stack.item
+        && crate::minecraft_data::item_name_by_id(stack.id as u32) == Some("elytra")
+    {
+        return Some(Inventory::armor_slot(2));
+    }
+    None
+}
+
+/// Son d'équipement (`Equipable.getEquipSound` : `SoundEvents.ARMOR_EQUIP_*`)
+/// pour un nom technique d'item/bloc. Partagé par le joueur
+/// (`equip_held_armor`) et les distributeurs (`ArmorItem.DISPENSE_ITEM_BEHAVIOR`).
+pub fn equip_sound_for_name(name: &str) -> &'static str {
+    if name == "elytra" {
+        return "item.armor.equip_elytra";
+    }
+    if name == "turtle_helmet" {
+        return "item.armor.equip_turtle";
+    }
+    if name.starts_with("leather_") {
+        "item.armor.equip_leather"
+    } else if name.starts_with("chainmail_") {
+        "item.armor.equip_chain"
+    } else if name.starts_with("iron_") {
+        "item.armor.equip_iron"
+    } else if name.starts_with("golden_") {
+        "item.armor.equip_gold"
+    } else if name.starts_with("diamond_") {
+        "item.armor.equip_diamond"
+    } else if name.starts_with("netherite_") {
+        "item.armor.equip_netherite"
+    } else {
+        // `Equipable.getEquipSound()` par défaut : crânes/têtes, citrouille
+        // sculptée, bouclier (`SoundEvents.ARMOR_EQUIP_GENERIC`).
+        "item.armor.equip_generic"
+    }
+}
+
+/// Son d'équipement d'une pile (item pur ou pile de bloc).
+pub fn equip_sound_for_stack(stack: ItemStack) -> &'static str {
+    let name = if stack.item {
+        crate::minecraft_data::item_name_by_id(stack.id as u32).unwrap_or("")
+    } else {
+        crate::minecraft_data::block_name(stack.id)
+    };
+    equip_sound_for_name(name)
+}
+
 /// Slot d'équipement (index armure : 0 pieds … 3 tête) accepté par
 /// `Mob.getEquipmentSlotForItem` : pièces d'armure classiques, citrouille
 /// sculptée / têtes de mobs (tête) et élytres (torse). `None` pour le reste.
@@ -1294,24 +1349,33 @@ impl Inventory {
         true
     }
 
-    /// `Equipable.swapWithEquipmentSlot` (`ArmorItem.use`) : échange l'item en
-    /// main avec la pièce du slot d'armure correspondant ; si le slot est vide,
+    /// `Equipable.swapWithEquipmentSlot` (`ArmorItem.use`, `ElytraItem.use`) :
+    /// échange l'item en main avec la pièce du slot d'armure correspondant
+    /// (casque/torse/jambes/pieds, élytre au torse) ; si le slot est vide,
     /// l'item y passe et la main se vide. Retourne vrai si l'échange a eu lieu
     /// (faux si la pièce portée est identique à celle en main,
-    /// `ItemStack.matches`).
+    /// `ItemStack.matches`, ou porte la malédiction du lien
+    /// `EnchantmentHelper.hasBindingCurse`).
     ///
-    /// **Non portés** (documentés) : le son d'équipement
-    /// (`SoundEvents.ARMOR_EQUIP_*`, absent de `audio::SoundEvent`), la
-    /// malédiction du lien (`EnchantmentHelper.hasBindingCurse` : pas
-    /// d'enchantements) et la résistance au recul du netherite
+    /// Le son d'équipement (`SoundEvents.ARMOR_EQUIP_*` / `ARMOR_EQUIP_ELYTRA`)
+    /// est joué par l'appelant (`app::gameplay`, `LivingEntity.onEquipItem`),
+    /// via [`equip_sound_for_stack`].
+    ///
+    /// **Non porté** (documenté) : la résistance au recul du netherite
     /// (`Attributes.KNOCKBACK_RESISTANCE`, pas de recul joueur simulé).
     pub fn equip_held_armor(&mut self) -> bool {
         let stack = self.selected_stack();
-        let Some(info) = armor_info(stack) else {
+        let Some(slot) = equip_swap_slot(stack) else {
             return false;
         };
-        let slot = Self::armor_slot(info.slot);
         let worn = self.slots[slot];
+        // `EnchantmentHelper.hasBindingCurse(itemstack1)`.
+        if self
+            .meta(slot)
+            .is_some_and(|m| m.level("binding_curse") > 0)
+        {
+            return false;
+        }
         // `!ItemStack.matches(itemstack, itemstack1)` : même item, même
         // compte et même durabilité → rien à faire.
         if !worn.is_empty()
@@ -1992,6 +2056,36 @@ mod tests {
         // Un bloc n'est pas équipable.
         inv.slots[0] = ItemStack::new(BLOCK_STONE, 1);
         assert!(!inv.equip_held_armor());
+
+        // Élytre (`ElytraItem.use` → `swapWithEquipmentSlot`) : torse, slot 38.
+        inv.slots[0] = ItemStack::new_item(item("elytra"), 1);
+        inv.slots[Inventory::armor_slot(2)] = ItemStack::EMPTY;
+        inv.set_meta(Inventory::armor_slot(2), None);
+        assert!(inv.equip_held_armor());
+        assert_eq!(inv.slots[Inventory::armor_slot(2)].id, item("elytra"));
+        assert!(inv.slots[0].is_empty());
+        // Même élytre : aucun échange.
+        inv.slots[0] = ItemStack::new_item(item("elytra"), 1);
+        assert!(!inv.equip_held_armor());
+        // Malédiction du lien sur la pièce portée : échange refusé.
+        let mut curse = ItemMeta::new();
+        assert!(curse.add("binding_curse", 1));
+        inv.set_meta(Inventory::armor_slot(2), Some(curse));
+        inv.slots[0] = ItemStack::new_item(item("netherite_chestplate"), 1);
+        assert!(!inv.equip_held_armor(), "binding curse bloque l'échange");
+        assert_eq!(inv.slots[0].id, item("netherite_chestplate"));
+        assert_eq!(inv.slots[Inventory::armor_slot(2)].id, item("elytra"));
+
+        // Sons d'équipement (`Equipable.getEquipSound`).
+        assert_eq!(equip_sound_for_name("diamond_helmet"), "item.armor.equip_diamond");
+        assert_eq!(equip_sound_for_name("chainmail_boots"), "item.armor.equip_chain");
+        assert_eq!(equip_sound_for_name("golden_leggings"), "item.armor.equip_gold");
+        assert_eq!(equip_sound_for_name("leather_chestplate"), "item.armor.equip_leather");
+        assert_eq!(equip_sound_for_name("iron_helmet"), "item.armor.equip_iron");
+        assert_eq!(equip_sound_for_name("netherite_boots"), "item.armor.equip_netherite");
+        assert_eq!(equip_sound_for_name("turtle_helmet"), "item.armor.equip_turtle");
+        assert_eq!(equip_sound_for_name("elytra"), "item.armor.equip_elytra");
+        assert_eq!(equip_sound_for_name("carved_pumpkin"), "item.armor.equip_generic");
 
         // `hurt_armor` : chaque pièce prend `max(1, brut/4)`.
         inv.slots[39] = ItemStack::new_item(item("diamond_helmet"), 1);

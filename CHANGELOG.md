@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### Joueur : élytre équipée au clic droit, malédiction du lien et sons d'équipement (`Equipable.swapWithEquipmentSlot`)
+- **Élytre** (`inventory.rs::equip_swap_slot`, `equip_held_armor`) : le clic
+  droit avec une élytre suit `ElytraItem.use` → `Equipable.swapWithEquipmentSlot`
+  (torse, slot 38 ; la main se vide ou échange avec la pièce portée) ;
+  `app::gameplay::try_use_item` route désormais armures **et** élytre.
+- **Malédiction du lien** : `EnchantmentHelper.hasBindingCurse(itemstack1)` —
+  une pièce portée avec `binding_curse` (métadonnées du slot) bloque l'échange
+  (`InteractionResultHolder.fail`).
+- **Sons d'équipement** (`inventory::equip_sound_for_name`/`equip_sound_for_stack`) :
+  table unique `item.armor.equip_{leather,chain,iron,gold,diamond,netherite,turtle,elytra,generic}`
+  partagée avec le distributeur ; `LivingEntity.onEquipItem` joue le son à la
+  position du joueur (volume 1, pitch 1, catégorie `PLAYERS`) après un échange
+  réussi.
+- **Tests** : `elytra_equipee_au_clic_droit`, extension de
+  `usure_et_equipement` (élytre, binding curse, table des sons) ; suites
+  `inventory::tests` (26 verts) et `dispenser_armor_equips_mob_pickup_loot_and_refuses_panda`.
+
 ### Rendu : gonflement de cube par axe (`CubeDeformation` 3 axes) et pattes bébé des équidés
 - **Modèle** (`render/entity/model.rs::Cube::grow`, `Cube::inflated_xyz`,
   `ModelPart::add_box_inflated_xyz`) : chaque face étend ses bornes X/Y/Z de la

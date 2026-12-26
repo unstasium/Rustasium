@@ -7850,15 +7850,27 @@ impl App {
                 return true;
             }
         }
-        // Armure (`ArmorItem.use` → `Equipable.swapWithEquipmentSlot`) :
-        // échange l'item en main avec la pièce d'armure correspondante (slot
-        // vide → la pièce s'équipe, la main se vide ; sinon échange). `fail`
-        // Vanilla (pièce identique) consomme aussi le clic.
-        if armor_info(stack).is_some() {
+        // Armure / élytre (`ArmorItem.use`, `ElytraItem.use` →
+        // `Equipable.swapWithEquipmentSlot`) : échange l'item en main avec la
+        // pièce d'armure correspondante (slot vide → la pièce s'équipe, la
+        // main se vide ; sinon échange). `fail` Vanilla (pièce identique ou
+        // malédiction du lien) consomme aussi le clic.
+        if crate::inventory::equip_swap_slot(stack).is_some() {
             // `Equipable.swapWithEquipmentSlot` :
-            // `awardStat(Stats.ITEM_USED.get(item))` si l'échange réussit.
+            // `awardStat(Stats.ITEM_USED.get(item))` si l'échange réussit ;
+            // `LivingEntity.onEquipItem` joue ensuite `getEquipSound()` à la
+            // position du joueur (volume 1, pitch 1, source `PLAYERS`).
             if self.inventory.equip_held_armor() {
                 self.award_stat_item_used(stack);
+                if let (Some(a), Some(p)) = (&mut self.audio, &self.player) {
+                    a.play_named(
+                        crate::inventory::equip_sound_for_stack(stack),
+                        crate::audio::SoundCategory::Player,
+                        [p.position.x, p.position.y, p.position.z],
+                        1.0,
+                        1.0,
+                    );
+                }
             }
             self.hand_main_height = 0.0; // `ItemInHandRenderer.itemUsed`
             return true;
@@ -30289,6 +30301,30 @@ mod tests {
         assert!((app.mobs[0].position.y - 300.25).abs() < 1e-6);
         assert!((app.mobs[0].prev_position.y - 300.25).abs() < 1e-6);
         assert!((app.mobs[1].position.y - 300.125).abs() < 1e-6, "mob distant intact");
+    }
+
+
+    /// Clic droit avec une élytre : `ElytraItem.use` →
+    /// `Equipable.swapWithEquipmentSlot` l'équipe au torse (slot 38), la main
+    /// se vide ; même élytre déjà portée → `fail` sans échange.
+    #[test]
+    fn elytra_equipee_au_clic_droit() {
+        let mut app = env_app(300.0);
+        let elytra = hold_clean(&mut app, "elytra", 1);
+        assert!(app.try_use_item(), "clic droit élytre");
+        assert_eq!(
+            app.inventory.slots[crate::inventory::Inventory::armor_slot(2)].id,
+            elytra
+        );
+        assert!(app.inventory.selected_stack().is_empty());
+        // Une seconde élytre en main face à une élytre portée : `matches`
+        // refuse l'échange (`use` renvoie `fail`, le clic est consommé).
+        hold_clean(&mut app, "elytra", 1);
+        assert!(app.try_use_item());
+        assert_eq!(
+            app.inventory.slots[crate::inventory::Inventory::armor_slot(2)].id,
+            elytra
+        );
     }
 
 }
