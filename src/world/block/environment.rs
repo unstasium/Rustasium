@@ -11,6 +11,11 @@
 //     `pos(-4,0,-4)..=pos(4,1,4)`, ou pluie) → `moisture = 7` ; sinon
 //     séchage (`moisture - 1`) et retour en terre si `moisture == 0` et
 //     qu'aucune culture ne « maintient » le farmland (`#maintains_farmland`) ;
+//   - `FarmBlock.updateShape`/`tick` et `DirtPathBlock.updateShape`/`tick` :
+//     un bloc solide posé au-dessus (`BlockState.isSolid`, calcul `legacySolid`
+//     de Vanilla : volume/dimensions moyennes de la forme de collision ≥ 35/48
+//     ou hauteur ≥ 1, sauf `fence_gate`/`moving_piston`) planifie un tick à
+//     1 tick qui retransforme farmland/chemin en terre (`turnToDirt`) ;
 //   - `SpreadingSnowyDirtBlock.randomTick` : herbe/mycelium → terre si
 //     `canBeGrass` est faux (bloc plein au-dessus / eau) ; sinon, si la
 //     lumière au-dessus est ≥ 9, 4 tentatives d'extension sur une terre
@@ -395,6 +400,16 @@ fn farmland_block() -> u16 {
     *ID.get_or_init(|| crate::minecraft_data::id_by_name("farmland").unwrap_or(0))
 }
 
+/// Bloc `dirt_path`.
+fn dirt_path_block() -> u16 {
+    static ID: OnceLock<u16> = OnceLock::new();
+    *ID.get_or_init(|| crate::minecraft_data::id_by_name("dirt_path").unwrap_or(0))
+}
+
+fn is_farmland_or_path_block(block: u16) -> bool {
+    block == farmland_block() || block == dirt_path_block()
+}
+
 /// Vrai si `block` est un bloc d'environnement à random tick.
 pub fn is_environment_block(block: u16) -> bool {
     matches!(
@@ -532,12 +547,76 @@ pub fn tick_farmland(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     dirty
 }
 
-/// `FarmBlock.turnToDirt` : farmland → terre (les cultures au-dessus ne sont
-/// pas retirées par ce module ; l'appelant peut les casser).
+/// `BlockState.isSolid` / `legacySolid` (1.20.1) : forme de collision non vide
+/// dont les dimensions moyennes `(x+y+z)/3 >= 35/48` ou la hauteur `y >= 1`
+/// (`forceSolidOn`/`forceSolidOff` ne concernent aucun bloc de ce test).
+pub fn is_legacy_solid_state(state: u16) -> bool {
+    let boxes = crate::minecraft_data::collision_boxes_for_state(state);
+    if boxes.is_empty() {
+        return false;
+    }
+    let (mut min_x, mut min_y, mut min_z) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y, mut max_z) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for b in &boxes {
+        min_x = min_x.min(b[0]);
+        min_y = min_y.min(b[1]);
+        min_z = min_z.min(b[2]);
+        max_x = max_x.max(b[3]);
+        max_y = max_y.max(b[4]);
+        max_z = max_z.max(b[5]);
+    }
+    let size_x = max_x - min_x;
+    let size_y = max_y - min_y;
+    let size_z = max_z - min_z;
+    let avg = (size_x + size_y + size_z) / 3.0;
+    avg >= 0.729_166_7 || size_y >= 1.0
+}
+
+/// `FarmBlock.canSurvive` / `DirtPathBlock.canSurvive` : le bloc au-dessus
+/// n'est pas solide, ou est une barrière (`fence_gate`) ou un piston mobile
+/// (`moving_piston`).
+pub fn can_survive(world: &World, pos: Pos) -> bool {
+    let above = world.get_state_world(pos.0, pos.1 + 1, pos.2);
+    let name = crate::minecraft_data::block_name(block_of_state(above));
+    if name == "fence_gate" || name.ends_with("_fence_gate") || name == "moving_piston" {
+        return true;
+    }
+    !is_legacy_solid_state(above)
+}
+
+/// `FarmBlock.updateShape` / `DirtPathBlock.updateShape` : si un bloc solide
+/// est au-dessus, planifie un tick à 1 tick (`scheduleTick(pos, this, 1)`).
+pub fn neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let block = block_of_state(state);
+    if is_farmland_or_path_block(block) && !can_survive(world, pos) {
+        world.schedule_block_tick(pos, block, 1, crate::world::tick::TickPriority::Normal);
+    }
+    Vec::new()
+}
+
+/// Tick planifié de `FarmBlock` / `DirtPathBlock` : `turnToDirt`.
+pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> {
+    if block == farmland_block() {
+        if can_survive(world, pos) {
+            return Vec::new();
+        }
+        turn_to_dirt(world, pos)
+    } else if block == dirt_path_block() {
+        // `DirtPathBlock.tick` appelle `FarmBlock.turnToDirt` sans revérifier
+        // `canSurvive`.
+        turn_to_dirt(world, pos)
+    } else {
+        Vec::new()
+    }
+}
+
+/// `FarmBlock.turnToDirt` : farmland / chemin → terre (les cultures au-dessus
+/// ne sont pas retirées par ce module ; l'appelant peut les casser).
 pub fn turn_to_dirt(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
     let mut dirty: Vec<ChunkKey> = Vec::new();
     let state = world.get_state_world(pos.0, pos.1, pos.2);
-    if block_of_state(state) == farmland_block() {
+    if is_farmland_or_path_block(block_of_state(state)) {
         edit_world(world, pos, default_state(BLOCK_DIRT), &mut dirty);
     }
     dirty
@@ -679,6 +758,60 @@ mod tests {
 
     fn ice_state() -> u16 {
         crate::world::block::default_state(ice_block())
+    }
+
+    /// `FarmBlock`/`DirtPathBlock.updateShape`/`tick` : un bloc solide
+    /// au-dessus planifie un tick à 1 tick qui retransforme en terre ; une
+    /// barrière (`fence_gate`) ou un bloc non solide laisse survivre.
+    #[test]
+    fn farmland_et_dirt_path_retournent_en_terre_sous_un_bloc_solide() {
+        data();
+        set_raining(false);
+        let farmland = state_with(farmland_block(), &[("moisture", "7")]).unwrap();
+        let path = default_state(dirt_path_block());
+
+        // Farmland sous pierre : tick planifié puis terre au tick suivant.
+        let mut world = empty_world(11);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, farmland);
+        assert!(can_survive(&world, (8, 300, 8)), "air au-dessus");
+        world.set_block_world(8, 301, 8, BLOCK_STONE);
+        assert!(!can_survive(&world, (8, 300, 8)));
+        neighbor_update(&mut world, (8, 300, 8));
+        assert!(world.tick().contains(&(0, 0)), "le tick planifié change le bloc");
+        assert_eq!(world.get_block_world(8, 300, 8), BLOCK_DIRT);
+
+        // Dirt path sous pierre : retour en terre via le tick planifié.
+        let mut world = empty_world(12);
+        world.set_block_world(10, 299, 8, BLOCK_STONE);
+        world.set_state_world(10, 300, 8, path);
+        assert!(can_survive(&world, (10, 300, 8)));
+        world.set_block_world(10, 301, 8, BLOCK_STONE);
+        assert!(!can_survive(&world, (10, 300, 8)));
+        neighbor_update(&mut world, (10, 300, 8));
+        world.tick();
+        assert_eq!(world.get_block_world(10, 300, 8), BLOCK_DIRT);
+
+        // Barrière au-dessus : autorisée par `canSurvive`, pas de conversion.
+        let gate = crate::minecraft_data::id_by_name("oak_fence_gate").unwrap();
+        let mut world = empty_world(13);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, farmland);
+        world.set_state_world(8, 301, 8, default_state(gate));
+        assert!(can_survive(&world, (8, 300, 8)));
+        assert!(neighbor_update(&mut world, (8, 300, 8)).is_empty());
+        world.tick();
+        assert_eq!(world.get_block_world(8, 300, 8), farmland_block());
+
+        // Bloc non solide (neige fine) au-dessus : le farmland survit.
+        let snow = state_with(BLOCK_SNOW, &[("layers", "1")]).unwrap();
+        let mut world = empty_world(14);
+        world.set_block_world(8, 299, 8, BLOCK_STONE);
+        world.set_state_world(8, 300, 8, farmland);
+        world.set_state_world(8, 301, 8, snow);
+        assert!(can_survive(&world, (8, 300, 8)));
+        world.tick();
+        assert_eq!(world.get_block_world(8, 300, 8), farmland_block());
     }
 
     /// La glace fond au random tick quand le ciel est visible et qu'il fait

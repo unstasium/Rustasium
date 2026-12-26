@@ -227,6 +227,11 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
         frogspawn::scheduled_tick(world, pos)
     } else if sniffer_egg::is_sniffer_egg_block(block) {
         sniffer_egg::scheduled_tick(world, pos)
+    } else if matches!(
+        crate::minecraft_data::block_name(block),
+        "farmland" | "dirt_path"
+    ) {
+        environment::scheduled_tick(world, pos, block)
     } else {
         Vec::new()
     }
@@ -243,6 +248,8 @@ pub fn scheduled_tick(world: &mut World, pos: Pos, block: u16) -> Vec<ChunkKey> 
 ///   - cultures et tiges attachées : retrait si le `farmland` ou la lumière
 ///     manquent (`CropBlock.canSurvive`) ;
 ///   - `bell` : support perdu → air, mur simple ↔ double (`BellBlock.updateShape`) ;
+///   - `farmland`/`dirt_path` : bloc solide au-dessus → tick planifié à 1 tick
+///     (retour en terre, `FarmBlock`/`DirtPathBlock.updateShape`) ;
 ///   - blocs suspects (`BrushableBlock.updateShape`) : planification du
 ///     contrôle de chute à 2 ticks (`schedule_fall_check`).
 pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
@@ -279,6 +286,11 @@ pub fn block_neighbor_update(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
         big_dripleaf::neighbor_update(world, pos)
     } else if frogspawn::is_frogspawn_block(block) {
         frogspawn::neighbor_update(world, pos)
+    } else if matches!(
+        crate::minecraft_data::block_name(block),
+        "farmland" | "dirt_path"
+    ) {
+        environment::neighbor_update(world, pos)
     } else {
         Vec::new()
     }

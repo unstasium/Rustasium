@@ -1,6 +1,25 @@
 ## [Unreleased]
 
 
+### Farmland et chemin de terre : survie sous un bloc solide (`FarmBlock`/`DirtPathBlock`)
+- **`canSurvive` fidèle** (`world/block/environment.rs`) : calcul
+  `BlockState.isSolid` / `legacySolid` de Vanilla à partir des boîtes de
+  collision de l'état (`(x+y+z)/3 >= 35/48` ou hauteur `≥ 1`), en autorisant
+  explicitement les barrières (`*_fence_gate`) et `moving_piston` comme
+  `FarmBlock`/`DirtPathBlock.canSurvive`.
+- **`updateShape`** (`block::block_neighbor_update`) : quand un bloc solide est
+  posé au-dessus d'un `farmland` ou `dirt_path`, un tick de bloc à 1 tick est
+  planifié (`scheduleTick(pos, this, 1)`).
+- **`tick`** (`block::scheduled_tick` → `environment::scheduled_tick`) :
+  `farmland` sans support redevient `dirt` (`FarmBlock.tick`), `dirt_path`
+  redevient `dirt` (`DirtPathBlock.tick` → `FarmBlock.turnToDirt`) ; un
+  `farmland` dont le support est revenu avant le tick survit. `turn_to_dirt`
+  convertit désormais aussi `dirt_path`.
+- **Tests** : `farmland_et_dirt_path_retournent_en_terre_sous_un_bloc_solide`
+  (pierre au-dessus → conservation avant tick puis terre, `oak_fence_gate` et
+  couche de neige laissent survivre) ; suite `world::block::environment` verte.
+
+
 ### Commandes et fonctions : `/return`, `/debug start|stop` et contexte d'appel
 - **Contexte d'appel des fonctions** (`world/data_pack.rs`, `world/command_block.rs`,
   `world/tick.rs`, `app/frame.rs`) : chaque fonction planifiée porte un
