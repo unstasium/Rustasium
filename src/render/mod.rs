@@ -627,6 +627,9 @@ pub struct Renderer {
     // Particules (simulation pure + pass GPU instancié)
     particles: particles::ParticleSystem,
     particle_renderer: particles::ParticleRenderer,
+    /// Tampon réutilisé entre frames pour l'extraction des particules
+    /// (`ParticleSystem::render_data_into`), évite une allocation par frame.
+    particle_scratch: Vec<particles::ParticleRenderData>,
     // Ombres portées des entités (quad `misc/shadow.png` au sol)
     shadows: shadows::ShadowRenderer,
     // Overlays plein écran (eau, lave, poudre de neige, portail, vignette)
@@ -1231,6 +1234,7 @@ impl Renderer {
             lightning,
             particles,
             particle_renderer,
+            particle_scratch: Vec::new(),
             shadows,
             overlay,
             render_distance: 12,

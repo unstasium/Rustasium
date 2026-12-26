@@ -888,12 +888,13 @@ impl Renderer {
                 self.render_distance,
                 self.animation_time,
             );
+            self.particles.render_data_into(&mut self.particle_scratch);
             self.particle_renderer.prepare(
                 &self.device,
                 &self.queue,
                 mvp,
                 self.camera_pos,
-                &self.particles.render_data(),
+                &self.particle_scratch,
                 fog,
                 fog_start,
                 fog_end,

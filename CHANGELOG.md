@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur : particules — tick sans allocation de traînée et extraction GPU réutilisable
+- **Tick** (`render/particles.rs`) : les étincelles de traînée des feux
+  d'artifice (`SparkParticle.tick`) sont engendrées directement dans le
+  `Vec` des particules à partir des parents présents en début de tick, sans
+  `Vec` intermédiaire collecté chaque tick (même règle : pas de cascade dans
+  le même tick).
+- **Extraction de rendu** : `ParticleSystem::render_data_into(&mut Vec<...>)`
+  vide et remplit un tampon réutilisé ; `render_data()` délègue avec une
+  capacité pré-réservée. Le `Renderer` conserve `particle_scratch`
+  (`render/mod.rs`) et le pass GPU (`render/passes.rs`) l'utilise : plus
+  d'allocation d'un `Vec` de 8 000 instances à chaque frame.
+- **Perf reproductible** (`bench_particules_tick_et_render`, ignoré, 8 000
+  particules × 60 frames, profil test) : tick **2,22 ms → 2,02 ms** ;
+  extraction **3,03 ms → 1,83 ms (×1,66)** ; avec tampon réutilisé **1,80 ms
+  (×1,68)**.
+- **Tests** : suite `render::particles::tests` (28 verts, 1 ignoré), dont le
+  test déterministe de traînée des feux d'artifice et l'extraction.
+
 ### Moteur : snapshot de rendu des block entities partagé par frame (`snapshot_all_shared`)
 - **Cache par `epoch`** (`world/block_entity/mod.rs`) : `snapshot_all_shared()`
   renvoie un `Arc` de la liste triée des états, réutilisé tant que le registre

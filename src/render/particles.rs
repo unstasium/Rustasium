@@ -1788,27 +1788,29 @@ impl ParticleSystem {
             }
             // `SparkParticle.tick` : une étincelle de traînée tous les 2 ticks
             // tant que `age < lifetime / 2`, à la même couleur, âge forcé à
-            // `lifetime / 2`.
-            let trails: Vec<Particle> = self
-                .particles
-                .iter()
-                .filter_map(|p| {
-                    if let ParticleKind::Firework { trail: true, .. } = p.kind {
-                        if p.age < p.max_age / 2 && (p.age + p.max_age) % 2 == 0 {
-                            let mut child = p.clone();
-                            child.age = child.max_age / 2;
-                            child.velocity = Vector3::new(0.0, 0.0, 0.0);
-                            return Some(child);
-                        }
+            // `lifetime / 2`. Seuls les parents déjà présents au début du tick
+            // engendrent (pas de cascade dans le même tick), comme la copie
+            // intermédiaire Vanilla ; on n'alloue pas de `Vec` intermédiaire.
+            let parents = self.particles.len();
+            for idx in 0..parents {
+                let child = match &self.particles[idx] {
+                    p @ Particle {
+                        kind: ParticleKind::Firework { trail: true, .. },
+                        ..
+                    } if p.age < p.max_age / 2 && (p.age + p.max_age) % 2 == 0 => {
+                        let mut child = p.clone();
+                        child.age = child.max_age / 2;
+                        child.velocity = Vector3::new(0.0, 0.0, 0.0);
+                        Some(child)
                     }
-                    None
-                })
-                .collect();
-            for child in trails {
-                if self.particles.len() >= MAX_PARTICLES {
-                    break;
+                    _ => None,
+                };
+                if let Some(child) = child {
+                    if self.particles.len() >= MAX_PARTICLES {
+                        break;
+                    }
+                    self.particles.push(child);
                 }
-                self.particles.push(child);
             }
             self.retain_alive();
         }
@@ -1878,33 +1880,42 @@ impl ParticleSystem {
     /// `CampfireSmokeParticle` : un consommateur GPU n'a plus qu'à dessiner
     /// le quad. Les types `NoRender` (`ExplosionEmitter`) sont omis.
     pub fn render_data(&self) -> Vec<ParticleRenderData> {
-        let mut out: Vec<ParticleRenderData> = self
-            .particles
-            .iter()
-            .filter(|p| {
-                if p.kind == ParticleKind::ExplosionEmitter {
-                    return false;
+        let mut out = Vec::with_capacity(self.particles.len() + self.vibrations.len());
+        self.render_data_into(&mut out);
+        out
+    }
+
+    /// Variante de [`Self::render_data`] qui réutilise `out` (vidé puis
+    /// rempli) : le pass GPU conserve son tampon d'instances d'une frame à
+    /// l'autre et n'alloue plus un `Vec` par frame.
+    pub fn render_data_into(&self, out: &mut Vec<ParticleRenderData>) {
+        out.clear();
+        let needed = self.particles.len() + self.vibrations.len();
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
+        for p in &self.particles {
+            if p.kind == ParticleKind::ExplosionEmitter {
+                continue;
+            }
+            // `SparkParticle.render` : un `Flicker` n'est visible que
+            // pendant le premier tiers, puis une frame sur deux.
+            if let ParticleKind::Firework { flicker: true, .. } = p.kind {
+                if !(p.age < p.max_age / 3 || (p.age + p.max_age) / 3 % 2 == 0) {
+                    continue;
                 }
-                // `SparkParticle.render` : un `Flicker` n'est visible que
-                // pendant le premier tiers, puis une frame sur deux.
-                if let ParticleKind::Firework { flicker: true, .. } = p.kind {
-                    return p.age < p.max_age / 3 || (p.age + p.max_age) / 3 % 2 == 0;
-                }
-                true
-            })
-            .map(|p| {
-                let denom = p.max_age.max(1) as f32;
-                let age01 = (p.age.max(0) as f32 / denom).clamp(0.0, 1.0);
-                let spec = kind_spec(p.kind);
-                ParticleRenderData {
-                    kind: p.kind,
-                    position: p.position,
-                    size: (p.size * spec.curve.scale(age01)).max(0.0),
-                    color: [p.color[0], p.color[1], p.color[2], render_alpha(p)],
-                    age01,
-                }
-            })
-            .collect();
+            }
+            let denom = p.max_age.max(1) as f32;
+            let age01 = (p.age.max(0) as f32 / denom).clamp(0.0, 1.0);
+            let spec = kind_spec(p.kind);
+            out.push(ParticleRenderData {
+                kind: p.kind,
+                position: p.position,
+                size: (p.size * spec.curve.scale(age01)).max(0.0),
+                color: [p.color[0], p.color[1], p.color[2], render_alpha(p)],
+                age01,
+            });
+        }
         // `VibrationSignalParticle` : rendue comme une particule ordinaire, à
         // sa position de trajet courante.
         for signal in &self.vibrations {
@@ -1917,7 +1928,6 @@ impl ParticleSystem {
                 age01: (signal.age.max(0) as f32 / denom).clamp(0.0, 1.0),
             });
         }
-        out
     }
 }
 
@@ -3801,5 +3811,73 @@ mod tests {
         assert!(spark.color[2] > 0.2, "fondu vers FadeColors (bleu)");
         assert_eq!(kind_texture_name(ParticleKind::Firework { trail: false, flicker: false, fade: None }), "spark_7");
         assert_eq!(kind_texture_name(ParticleKind::FireworkFlash), "flash");
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût d'un tick + extraction de
+    /// rendu sur 8 000 particules stables pendant 60 frames simulées.
+    /// `cargo test --bin minecraft_rs --profile test bench_particules_tick_et_render -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_particules_tick_et_render() {
+        let build = || {
+            let mut ps = ParticleSystem::new(42);
+            for i in 0..8000usize {
+                let kind = if i % 80 == 0 {
+                    ParticleKind::Firework { trail: true, flicker: true, fade: Some(0x112233) }
+                } else if i % 3 == 0 {
+                    ParticleKind::Smoke
+                } else {
+                    ParticleKind::Flame
+                };
+                ps.particles.push(Particle {
+                    kind,
+                    position: v(0.0, 64.0, 0.0),
+                    velocity: Vector3::new(0.01, 0.02, -0.01),
+                    age: 0,
+                    max_age: 1000,
+                    size: 0.2,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    gravity: if i % 80 == 0 { 0.0 } else { 0.1 },
+                    friction: 0.98,
+                });
+            }
+            ps
+        };
+        let mut best_tick = std::time::Duration::MAX;
+        let mut best_render = std::time::Duration::MAX;
+        let mut best_reuse = std::time::Duration::MAX;
+        let mut total = 0usize;
+        for _ in 0..3 {
+            let mut ps = build();
+            let t0 = std::time::Instant::now();
+            for _ in 0..60 {
+                ps.tick(1);
+            }
+            let tick = t0.elapsed();
+            let t1 = std::time::Instant::now();
+            for _ in 0..60 {
+                total += ps.render_data().len();
+            }
+            let render = t1.elapsed();
+            let mut scratch = Vec::new();
+            let t2 = std::time::Instant::now();
+            for _ in 0..60 {
+                ps.render_data_into(&mut scratch);
+                total += scratch.len();
+            }
+            let reuse = t2.elapsed();
+            if tick < best_tick { best_tick = tick; }
+            if render < best_render { best_render = render; }
+            if reuse < best_reuse { best_reuse = reuse; }
+        }
+        eprintln!(
+            "particules 8000 × 60 frames : tick {:?} ({:.3} ms/frame), render_data {:?} ({:.3} ms/frame), render_data_into {:?} ({:.3} ms/frame), total {total}",
+            best_tick,
+            best_tick.as_secs_f64() * 1000.0 / 60.0,
+            best_render,
+            best_render.as_secs_f64() * 1000.0 / 60.0,
+            best_reuse,
+            best_reuse.as_secs_f64() * 1000.0 / 60.0,
+        );
     }
 }
