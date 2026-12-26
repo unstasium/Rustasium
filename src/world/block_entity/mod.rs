@@ -1376,9 +1376,87 @@ pub fn container_signal_at(world: &crate::world::world::World, pos: Pos) -> Opti
 
 // ────────────────────────── Registre (par position) ─────────────────────────
 
-fn registry() -> &'static Mutex<HashMap<Pos, BlockEntity>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<Pos, BlockEntity>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+/// Registre des block entities avec estampilles de mutation par position.
+///
+/// `tick_filtered` copie hors verrou uniquement les entités à ticker (et les
+/// conteneurs nécessaires aux hoppers), puis ne réécrit une entrée que si sa
+/// version n'a pas changé entre-temps (`store`/`take` concurrent). Une version
+/// est incrémentée à chaque `insert`, `remove`, `get_mut` et `clear` ; sans
+/// changement concurrent, l'écriture est inconditionnelle (une seule copie au
+/// lieu de deux clones complets du registre par tick).
+struct Registry {
+    entries: HashMap<Pos, BlockEntity>,
+    versions: HashMap<Pos, u64>,
+    epoch: u64,
+}
+
+impl Registry {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            versions: HashMap::new(),
+            epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn version(&self, pos: Pos) -> u64 {
+        self.versions.get(&pos).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn touch(&mut self, pos: Pos) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+        self.versions.insert(pos, self.epoch);
+    }
+
+    fn insert(&mut self, pos: Pos, be: BlockEntity) -> Option<BlockEntity> {
+        self.touch(pos);
+        self.entries.insert(pos, be)
+    }
+
+    fn remove(&mut self, pos: Pos) -> Option<BlockEntity> {
+        let old = self.entries.remove(&pos);
+        if old.is_some() {
+            self.touch(pos);
+        }
+        old
+    }
+
+    fn get_mut(&mut self, pos: Pos) -> Option<&mut BlockEntity> {
+        if self.entries.contains_key(&pos) {
+            self.touch(pos);
+            self.entries.get_mut(&pos)
+        } else {
+            None
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.versions.clear();
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.epoch = 1;
+            }
+        }
+    }
+
+    fn replace_all(&mut self, map: HashMap<Pos, BlockEntity>) {
+        self.clear();
+        for (pos, be) in map {
+            self.insert(pos, be);
+        }
+    }
+}
+
+fn registry() -> &'static Mutex<Registry> {
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Registry::new()))
 }
 
 /// Compounds NBT bruts des métadonnées d'item importées d'un
@@ -1496,7 +1574,7 @@ impl BlockEntity {
 
 /// Reprend l'état sauvegardé d'une position (`None` si absent).
 pub fn take(pos: Pos) -> Option<BlockEntity> {
-    let out = registry().lock().ok().and_then(|mut map| map.remove(&pos));
+    let out = registry().lock().ok().and_then(|mut map| map.remove(pos));
     if out.is_some() {
         unmark_owner(pos);
     }
@@ -1510,7 +1588,7 @@ pub fn get(pos: Pos) -> Option<BlockEntity> {
     registry()
         .lock()
         .ok()
-        .and_then(|map| map.get(&pos).cloned())
+        .and_then(|map| map.entries.get(&pos).cloned())
 }
 
 /// Exécute `f` sur l'état sauvegardé d'une position, **sous verrou** (aucun
@@ -1518,7 +1596,7 @@ pub fn get(pos: Pos) -> Option<BlockEntity> {
 /// ressusciter une entrée retirée). `None` si la position est absente.
 pub fn with_entity_mut<R>(pos: Pos, f: impl FnOnce(&mut BlockEntity) -> R) -> Option<R> {
     let mut map = registry().lock().ok()?;
-    map.get_mut(&pos).map(f)
+    map.get_mut(pos).map(f)
 }
 
 /// Sauvegarde l'état d'un block entity à sa position.
@@ -1624,7 +1702,7 @@ pub fn forget(pos: Pos) -> bool {
     crate::container::brewing::clear_state(pos);
     let removed = registry()
         .lock()
-        .map(|mut map| map.remove(&pos).is_some())
+        .map(|mut map| map.remove(pos).is_some())
         .unwrap_or(false);
     unmark_owner(pos);
     removed
@@ -1634,7 +1712,7 @@ pub fn forget(pos: Pos) -> bool {
 pub fn is_registered(pos: Pos) -> bool {
     registry()
         .lock()
-        .map(|map| map.contains_key(&pos))
+        .map(|map| map.entries.contains_key(&pos))
         .unwrap_or(false)
 }
 
@@ -1643,14 +1721,14 @@ pub fn kind_at(pos: Pos) -> Option<BlockEntityKind> {
     registry()
         .lock()
         .ok()
-        .and_then(|map| map.get(&pos).map(|be| be.kind()))
+        .and_then(|map| map.entries.get(&pos).map(|be| be.kind()))
 }
 
 /// Positions des block entities sauvegardés.
 pub fn registered_positions() -> Vec<Pos> {
     registry()
         .lock()
-        .map(|map| map.keys().copied().collect())
+        .map(|map| map.entries.keys().copied().collect())
         .unwrap_or_default()
 }
 
@@ -1662,8 +1740,11 @@ pub fn snapshot_all() -> Vec<(Pos, BlockEntity)> {
     let Ok(guard) = registry().lock() else {
         return Vec::new();
     };
-    let mut out: Vec<(Pos, BlockEntity)> =
-        guard.iter().map(|(&pos, be)| (pos, be.clone())).collect();
+    let mut out: Vec<(Pos, BlockEntity)> = guard
+        .entries
+        .iter()
+        .map(|(&pos, be)| (pos, be.clone()))
+        .collect();
     out.sort_by_key(|(pos, _)| *pos);
     out
 }
@@ -1673,7 +1754,8 @@ pub fn positions_of(kind: BlockEntityKind) -> Vec<Pos> {
     registry()
         .lock()
         .map(|map| {
-            map.iter()
+            map.entries
+                .iter()
                 .filter(|(_, be)| be.kind() == kind)
                 .map(|(pos, _)| *pos)
                 .collect()
@@ -1683,7 +1765,7 @@ pub fn positions_of(kind: BlockEntityKind) -> Vec<Pos> {
 
 /// Nombre de block entities sauvegardés (tests).
 pub fn registered_count() -> usize {
-    registry().lock().map(|map| map.len()).unwrap_or(0)
+    registry().lock().map(|map| map.entries.len()).unwrap_or(0)
 }
 
 /// Vide le registre (tests / chargement de monde).
@@ -1746,12 +1828,13 @@ pub fn forget_kind(kind: BlockEntityKind) -> usize {
         return 0;
     };
     let keys: Vec<Pos> = map
+        .entries
         .iter()
         .filter(|(_, be)| be.kind() == kind)
         .map(|(pos, _)| *pos)
         .collect();
     for key in &keys {
-        map.remove(key);
+        map.remove(*key);
     }
     keys.len()
 }
@@ -1812,22 +1895,89 @@ pub fn tick_kind(kind: BlockEntityKind) {
 }
 
 /// Tick commun : `only = None` → tout le registre.
+/// Types dont `BlockEntity::tick_with_world_items_carts` effectue un vrai
+/// travail (mutation d'état) : les autres variantes n'ont pas de `serverTick`
+/// serveur en 1.20.1 (panneaux, bannières, crânes, structure, sculpté…).
+fn block_entity_needs_tick(kind: BlockEntityKind) -> bool {
+    matches!(
+        kind,
+        BlockEntityKind::Chest
+            | BlockEntityKind::Hopper
+            | BlockEntityKind::Furnace
+            | BlockEntityKind::Barrel
+            | BlockEntityKind::Spawner
+            | BlockEntityKind::Campfire
+            | BlockEntityKind::Dispenser
+            | BlockEntityKind::Dropper
+            | BlockEntityKind::Beacon
+            | BlockEntityKind::ShulkerBox
+            | BlockEntityKind::Jukebox
+            | BlockEntityKind::Bell
+    )
+}
+
+/// Conteneurs que `HopperBlockEntity.tick` lit/modifie via la carte voisine
+/// (`getContainerAt`, `is_hopper_container_block_entity`) : seuls ceux-ci
+/// doivent figurer dans la carte de travail quand un hopper tick.
+fn is_hopper_container(be: &BlockEntity) -> bool {
+    matches!(
+        be,
+        BlockEntity::Chest(_)
+            | BlockEntity::Hopper(_)
+            | BlockEntity::Furnace(_)
+            | BlockEntity::Barrel(_)
+            | BlockEntity::Dispenser(_)
+            | BlockEntity::ShulkerBox(_)
+            | BlockEntity::Jukebox(_)
+            | BlockEntity::ChiseledBookShelf(_)
+    )
+}
+
 fn tick_filtered(
     only: Option<BlockEntityKind>,
     mut world: Option<&mut crate::world::world::World>,
     mut items: Option<&mut Vec<crate::entity::ItemEntity>>,
     mut carts: Option<&mut Vec<crate::world::vehicle::Minecart>>,
 ) {
-    let snapshot = match registry().lock() {
-        Ok(guard) => guard.clone(),
-        Err(_) => return,
+    // Copie hors verrou des seules entités utiles :
+    //   · les entités sélectionnées qui ont un tick serveur réel ;
+    //   · si un hopper tick, les conteneurs voisins qu'il peut lire/modifier.
+    // Les panneaux/bannières/crânes (très nombreux, sans tick serveur) ne sont
+    // plus clonés du tout ; chaque entité active n'est clonée qu'une fois (et
+    // non deux fois tout le registre). La version par position permet de ne
+    // réécrire que les entrées inchangées depuis la copie : un `store`/`take`
+    // concurrent (fermeture de fenêtre, test parallèle) n'est jamais écrasé
+    // par un état périmé.
+    let (mut map, versions, keys): (HashMap<Pos, BlockEntity>, HashMap<Pos, u64>, Vec<Pos>) = {
+        let Ok(reg) = registry().lock() else {
+            return;
+        };
+        let any_hopper = reg.entries.iter().any(|(_, be)| {
+            be.kind() == BlockEntityKind::Hopper
+                && only.map_or(true, |k| k == BlockEntityKind::Hopper)
+        });
+        let mut map = HashMap::new();
+        let mut versions = HashMap::new();
+        let mut keys = Vec::new();
+        for (&pos, be) in &reg.entries {
+            let kind = be.kind();
+            let selected = only.map_or(true, |k| k == kind);
+            let selected_tick = selected && block_entity_needs_tick(kind);
+            let neighbor = any_hopper && is_hopper_container(be);
+            if !selected_tick && !neighbor {
+                continue;
+            }
+            if selected_tick {
+                keys.push(pos);
+            }
+            versions.insert(pos, reg.version(pos));
+            map.insert(pos, be.clone());
+        }
+        (map, versions, keys)
     };
-    let mut map = snapshot.clone();
-    let keys: Vec<Pos> = map
-        .iter()
-        .filter(|(_, be)| only.map(|k| be.kind() == k).unwrap_or(true))
-        .map(|(pos, _)| *pos)
-        .collect();
+    if keys.is_empty() {
+        return;
+    }
     for pos in keys {
         let Some(mut be) = map.remove(&pos) else {
             continue;
@@ -1843,10 +1993,7 @@ fn tick_filtered(
     }
     if let Ok(mut guard) = registry().lock() {
         for (pos, be) in map {
-            // Ne réécrit que les entrées **inchangées** depuis le snapshot :
-            // un `store`/`take` concurrent (fermeture de fenêtre, test
-            // parallèle) n'est jamais écrasé par un état périmé.
-            if guard.get(&pos) == snapshot.get(&pos) {
+            if versions.get(&pos) == Some(&guard.version(pos)) {
                 guard.insert(pos, be);
             }
         }
@@ -2107,7 +2254,7 @@ pub fn take_chest(pos: Pos, partner: Option<Pos>) -> ChestState {
     let mut found: Vec<(Pos, ChestState)> = Vec::new();
     if let Ok(mut map) = registry().lock() {
         for key in chest_keys(pos, partner) {
-            if let Some(BlockEntity::Chest(c)) = map.remove(&key) {
+            if let Some(BlockEntity::Chest(c)) = map.remove(key) {
                 found.push((key, c));
             }
         }
@@ -2143,7 +2290,7 @@ pub fn store_chest(pos: Pos, partner: Option<Pos>, state: ChestState) {
     let key = chest::canonical_pos(pos, partner);
     if let Ok(mut map) = registry().lock() {
         for k in chest_keys(pos, partner) {
-            map.remove(&k);
+            map.remove(k);
         }
         map.insert(key, BlockEntity::Chest(state));
     }
@@ -2166,7 +2313,7 @@ fn drop_chest_pair(pos: Pos, partner: Pos, rng: &mut u32) -> Option<Vec<ItemStac
     let mut found: Vec<(Pos, ChestState)> = Vec::new();
     if let Ok(mut map) = registry().lock() {
         for key in chest_keys(pos, Some(partner)) {
-            if let Some(BlockEntity::Chest(c)) = map.remove(&key) {
+            if let Some(BlockEntity::Chest(c)) = map.remove(key) {
                 found.push((key, c));
             }
         }
@@ -2250,9 +2397,9 @@ pub fn drop_at(pos: Pos, partner: Option<Pos>, rng: &mut u32) -> Vec<ItemStack> 
         state.unpack_loot(rng);
         return state.drain();
     }
-    if let Ok(mut map) = registry().lock() {
-        if let Some(mut be) = map.remove(&pos) {
-            drop(map);
+    let removed = registry().lock().ok().and_then(|mut map| map.remove(pos));
+    if let Some(mut be) = removed {
+        {
             clear_item_meta(pos);
             if let BlockEntity::Chest(c) = &mut be {
                 if c.loot_table.is_none() {
@@ -2317,7 +2464,7 @@ pub fn export_all() -> Vec<SavedBlockEntity> {
         .lock()
         .map(|raw| raw.clone())
         .unwrap_or_default();
-    let mut positions: Vec<Pos> = guard.keys().copied().collect();
+    let mut positions: Vec<Pos> = guard.entries.keys().copied().collect();
     positions.sort();
     let mut out: Vec<SavedBlockEntity> = positions
         .into_iter()
@@ -2331,7 +2478,7 @@ pub fn export_all() -> Vec<SavedBlockEntity> {
             {
                 return None;
             }
-            let be = guard.get(&pos)?;
+            let be = guard.entries.get(&pos)?;
             let mut saved = be.to_saved(pos);
             let metas = crate::container::block_entity_meta_at(pos);
             let raw_slots = raw_map.get(&pos);
@@ -2452,8 +2599,7 @@ pub fn import_all(list: &[SavedBlockEntity]) -> usize {
         restored += 1;
     }
     if let Ok(mut guard) = registry().lock() {
-        guard.clear();
-        guard.extend(map);
+        guard.replace_all(map);
     }
     for saved in list {
         if let Some((pos, _)) = from_saved(saved) {
@@ -2780,6 +2926,43 @@ mod tests {
             other => panic!("fourneau attendu, obtenu {other:?}"),
         }
         forget(hopper_pos);
+    }
+
+    /// `tick_all` copie au tick les entités actives (et les conteneurs
+    /// voisins d'un hopper) sans perdre les entités sans tick serveur
+    /// (panneaux…) ni casser les transferts hopper → coffre.
+    #[test]
+    fn tick_all_preserve_les_panneaux_et_transfert_hopper() {
+        data();
+        let hopper_pos = (410, 64, 0);
+        let chest_pos = (410, 63, 0);
+        let sign_pos = (411, 64, 0);
+        let shelf_pos = (409, 64, 0);
+        let mut h = HopperState::default();
+        h.slots[0] = ItemStack::new(BLOCK_STONE, 1);
+        store(hopper_pos, BlockEntity::Hopper(h));
+        store(chest_pos, BlockEntity::Chest(ChestState::single()));
+        let mut sign = crate::world::block_entity::sign::SignState::default();
+        sign.front[0] = "ligne".to_string();
+        store(sign_pos, BlockEntity::Sign(sign.clone()));
+        store(
+            shelf_pos,
+            BlockEntity::ChiseledBookShelf(Default::default()),
+        );
+
+        tick_all();
+
+        match take(chest_pos) {
+            Some(BlockEntity::Chest(c)) => assert_eq!(c.slots[0].count, 1),
+            other => panic!("coffre attendu, obtenu {other:?}"),
+        }
+        match take(sign_pos) {
+            Some(BlockEntity::Sign(back)) => assert_eq!(back, sign),
+            other => panic!("panneau conservé attendu, obtenu {other:?}"),
+        }
+        assert!(kind_at(shelf_pos) == Some(BlockEntityKind::ChiseledBookShelf));
+        forget(hopper_pos);
+        forget(shelf_pos);
     }
 
     /// Le fourneau sauvegardé dans le registre générique cuit bien via
@@ -4240,4 +4423,46 @@ mod tests {
         assert!(positions_of(BlockEntityKind::Jukebox).contains(&p));
         forget(p);
     }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût de `tick_all` avec un gros
+    /// registre de block entities sans tick serveur (panneaux) mêlés à quelques
+    /// conteneurs actifs. Avant l'optimisation, le registre entier était cloné
+    /// deux fois par tick ; après, seules les entités réellement tickées (et
+    /// les conteneurs voisins d'un hopper) sont copiées une fois.
+    /// `cargo test --bin minecraft_rs --profile test bench_tick_registre_signes -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_tick_registre_signes() {
+        data();
+        clear_registry();
+        for i in 0..2000 {
+            store(
+                (i, 64, 0),
+                BlockEntity::Sign(crate::world::block_entity::sign::SignState::default()),
+            );
+        }
+        for i in 0..40 {
+            store(
+                (i, 63, 0),
+                BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+            );
+        }
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                tick_all();
+            }
+            let elapsed = t.elapsed();
+            if elapsed < best {
+                best = elapsed;
+            }
+        }
+        println!(
+            "bench tick_all (2000 panneaux + 40 coffres, 100 ticks) : {:.2} ms/tick",
+            best.as_secs_f64() * 1000.0 / 100.0
+        );
+        clear_registry();
+    }
+
 }

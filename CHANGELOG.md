@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur : tick des block entities sans clonage global (registre versionné)
+- **Registre versionné** (`world/block_entity/mod.rs`) : `Registry` interne
+  (`entries` + `versions` par position + époque monotone) ; `insert`, `remove`,
+  `get_mut` et `clear` incrémentent la version de la position. Le tick
+  (hors verrou) ne réécrit une entrée que si sa version n'a pas changé entre-
+  temps : la concurrence `store`/`take` (fermeture de fenêtre, tests) reste
+  protégée sans comparer des copies complètes.
+- **Copie ciblée hors verrou** : `tick_filtered` ne clone plus tout le registre
+  deux fois par tick. Seules sont copiées (une fois) les entités ayant un vrai
+  tick serveur (`Chest`, `Hopper`, `Furnace`, `Barrel`, `Spawner`, `Campfire`,
+  `Dispenser`/`Dropper`, `Beacon`, `ShulkerBox`, `Jukebox`, `Bell`) et, si un
+  hopper tick, les conteneurs voisins qu'il peut lire/modifier. Les panneaux,
+  bannières, crânes, blocs structure, sculptés et tables sans `serverTick`
+  ne sont plus clonés ni réécrits.
+- **Mesure reproductible** (`bench_tick_registre_signes`, `#[ignore]`, même
+  machine) : 2 000 panneaux + 40 coffres, `tick_all` × 100 →
+  **2,86 ms/tick → 0,02 ms/tick** (≈ ×140) ; test de non-régression
+  `tick_all_preserve_les_panneaux_et_transfert_hopper` (panneau/sculpté
+  conservés, hopper → coffre), suite `world::block_entity` (332 tests) verte.
+
 ### Commandes et entités : `/attribute` et attributs d'entité
 - **Attributs d'entité** (`entity/attributes.rs`) : portage de `Attributes.java`,
   `AttributeModifier.java`, `AttributeInstance.java` et `AttributeMap.java` —
