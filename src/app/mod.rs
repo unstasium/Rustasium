@@ -410,6 +410,40 @@ impl App {
 mod tests {
     use super::*;
 
+    /// `Player.getLuck()` = attribut `generic.luck` (base/modificateurs
+    /// `/attribute`) + effets Luck/Unluck (`+1`/`−1` par niveau).
+    #[test]
+    fn player_luck_attribut_et_effets() {
+        use crate::entity::effect::{ActiveEffect, LUCK_EFFECT, UNLUCK_EFFECT};
+        let mut app = App::new();
+        assert_eq!(app.player_luck(), 0.0);
+        app.worlds.effects.add(ActiveEffect {
+            id: LUCK_EFFECT.to_string(),
+            amplifier: 1,
+            duration: 100,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        assert_eq!(app.player_luck(), 2.0, "Luck II = +2");
+        app.worlds.effects.add(ActiveEffect {
+            id: UNLUCK_EFFECT.to_string(),
+            amplifier: 0,
+            duration: 100,
+            ambient: false,
+            show_particles: true,
+            show_icon: true,
+        });
+        assert_eq!(app.player_luck(), 1.0, "Luck II + Unluck I = +1");
+        app.worlds.effects.clear();
+        app.player_set_attribute_base(crate::entity::attributes::Attribute::Luck, 2.5);
+        assert_eq!(app.player_luck(), 2.5, "base /attribute");
+        assert_eq!(
+            app.player_attribute_value(crate::entity::attributes::Attribute::Luck),
+            Some(2.5)
+        );
+    }
+
     /// Les dégâts des mobs (appliqués via `PlayerHealth`) mènent à l'écran de
     /// mort idempotent, et le respawn remet la vie à plein (P5b).
     #[test]
@@ -645,8 +679,18 @@ impl App {
             A::ArmorToughness => {
                 A::ArmorToughness.sanitize(raw + self.inventory.armor_toughness() as f64)
             }
+            A::Luck => A::Luck.sanitize(
+                raw + crate::entity::effect::luck_modifier(&self.worlds.effects),
+            ),
             _ => raw,
         })
+    }
+
+    /// `Player.getLuck()` : `(float) getAttributeValue(Attributes.LUCK)`
+    /// (base + modificateurs `/attribute` + effets Luck/Unluck).
+    pub(crate) fn player_luck(&self) -> f32 {
+        self.player_attribute_value(crate::entity::attributes::Attribute::Luck)
+            .unwrap_or(0.0) as f32
     }
 
     /// Dégâts d'attaque effectifs du joueur (`LivingEntity.getAttributeValue`

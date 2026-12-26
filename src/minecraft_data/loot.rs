@@ -37,7 +37,9 @@
 // - `looting_enchant` / `random_chance_with_looting` supposent un tueur
 //   joueur : le niveau vient de `LootContext::looting` (0 par défaut, comme
 //   sans Looting) ; `killed_by_player` reste permissif ;
-// - `bonus_rolls` (luck) ignoré : seuls `rolls` sont tirés ;
+// - `bonus_rolls` : `rolls + floor(bonus_rolls.getFloat × luck)` comme
+//   `LootPool.addRandomItems` (`bonus_rolls` vaut `0.0` dans toutes les tables
+//   Vanilla 1.20.1 livrées, le terme est donc nul sauf datapack) ;
 // - `table_bonus` utilise le niveau de Fortune de l'outil (`chances[level]`) ;
 // - `entity_properties` : seul le prédicat `fishing_hook.in_open_water` est
 //   évalué (`LootContext::open_water`) ; les autres prédicats d'entité sont
@@ -367,6 +369,7 @@ struct LootTable {
 struct Pool {
     conditions: Vec<Condition>,
     rolls: CountFn,
+    bonus_rolls: CountFn,
     entries: Vec<Entry>,
 }
 
@@ -884,7 +887,9 @@ fn generate_table(
         if !conditions_pass(&pool.conditions, ctx, rng) {
             continue;
         }
-        let rolls = pool.rolls.sample(rng).max(0);
+        let rolls = (pool.rolls.sample(rng)
+            + (pool.bonus_rolls.sample_f32(rng) * ctx.luck).floor() as i32)
+            .max(0);
         if pool.entries.is_empty() || rolls == 0 {
             continue;
         }
@@ -1490,6 +1495,10 @@ fn parse_pool(json: &Value) -> Pool {
             .get("rolls")
             .map(parse_count)
             .unwrap_or(CountFn::Fixed(1.0)),
+        bonus_rolls: json
+            .get("bonus_rolls")
+            .map(parse_count)
+            .unwrap_or(CountFn::Fixed(0.0)),
         entries: json
             .get("entries")
             .and_then(|v| v.as_array())
@@ -1795,6 +1804,35 @@ mod tests {
 
     fn data() {
         assert!(crate::minecraft_data::init(), "données Prismarine requises");
+    }
+
+    /// `bonus_rolls` : `rolls + floor(bonus_rolls.getFloat × luck)`, comme
+    /// `LootPool.addRandomItems` (les tables Vanilla livrées portent `0.0`).
+    #[test]
+    fn bonus_rolls_depend_de_la_chance() {
+        data();
+        let table = parse_table(&serde_json::json!({
+            "pools": [{
+                "rolls": 1.0,
+                "bonus_rolls": 0.5,
+                "entries": [{
+                    "type": "minecraft:item",
+                    "name": "minecraft:stone",
+                    "weight": 1
+                }]
+            }]
+        }));
+        let sample = |luck: f32, rng_seed: u32| {
+            let ctx = LootContext::bare().with_luck(luck);
+            let mut rng = rng_seed;
+            let mut out = Vec::new();
+            generate_table(&table, &ctx, &mut rng, &mut out);
+            out.len()
+        };
+        assert_eq!(sample(0.0, 1), 1, "sans chance : rolls seuls");
+        assert_eq!(sample(4.0, 1), 3, "1 + floor(0.5 × 4) = 3");
+        assert_eq!(sample(-2.0, 1), 0, "1 + floor(-1) = 0");
+        assert_eq!(sample(1.0, 1), 1, "1 + floor(0.5) = 1");
     }
 
     /// Le registre indexe les tables extraites ; les compteurs par type

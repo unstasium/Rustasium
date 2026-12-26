@@ -1285,6 +1285,12 @@ impl Minecart {
     /// Le seed non nul est utilisé comme graine ; sinon `rng` est consommé.
     /// Retourne `true` si une table a été tirée (même si le tirage est vide).
     pub fn unpack_loot(&mut self, rng: &mut u32) -> bool {
+        self.unpack_loot_with_luck(0.0, rng)
+    }
+
+    /// Variante avec la chance du joueur (`ContainerEntity.unpackChestVehicleLootTable`
+    /// : `withLuck(player.getLuck())`).
+    pub fn unpack_loot_with_luck(&mut self, luck: f32, rng: &mut u32) -> bool {
         if !matches!(self.kind, MinecartKind::Chest | MinecartKind::Hopper) {
             return false;
         }
@@ -1301,7 +1307,7 @@ impl Minecart {
         } else {
             *rng
         };
-        let ctx = crate::minecraft_data::loot::LootContext::bare();
+        let ctx = crate::minecraft_data::loot::LootContext::bare().with_luck(luck);
         let stacks = crate::minecraft_data::loot::roll_index(index, &ctx, &mut local);
         if seed == 0 {
             *rng = local;

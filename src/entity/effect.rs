@@ -675,6 +675,8 @@ pub const INVISIBILITY_EFFECT: &str = "minecraft:invisibility";
 pub const NIGHT_VISION_EFFECT: &str = "minecraft:night_vision";
 pub const HUNGER_EFFECT: &str = "minecraft:hunger";
 pub const GLOWING_EFFECT: &str = "minecraft:glowing";
+pub const LUCK_EFFECT: &str = "minecraft:luck";
+pub const UNLUCK_EFFECT: &str = "minecraft:unluck";
 
 /// Amplificateur maximal (0 = niveau I) parmi `ids`, `None` si absent.
 fn max_amplifier(effects: &ActiveEffects, ids: &[&str]) -> Option<i32> {
@@ -773,6 +775,21 @@ pub fn has_night_vision(effects: &ActiveEffects) -> bool {
     effects.get(NIGHT_VISION_EFFECT).is_some()
 }
 
+/// Modificateur de l'attribut `generic.luck` : Luck `+1 × (amp + 1)` et
+/// Unluck `−1 × (amp + 1)` (`MobEffects.LUCK`/`UNLUCK`,
+/// `AttributeModifier.Operation.ADDITION`). Les deux modificateurs
+/// s'additionnent, comme `MobEffect.addAttributeModifiers`.
+pub fn luck_modifier(effects: &ActiveEffects) -> f64 {
+    let mut modifier = 0.0f64;
+    if let Some(effect) = effects.get(LUCK_EFFECT) {
+        modifier += (effect.amplifier.max(0) + 1) as f64;
+    }
+    if let Some(effect) = effects.get(UNLUCK_EFFECT) {
+        modifier -= (effect.amplifier.max(0) + 1) as f64;
+    }
+    modifier
+}
+
 /// `MobEffect.applyEffectTick` (HUNGER) : `0,005 × (amp + 1)` d'exhaustion par
 /// tick ; 0 sans effet.
 pub fn hunger_exhaustion_per_tick(effects: &ActiveEffects) -> f32 {
@@ -807,6 +824,23 @@ mod tests {
             show_particles: true,
             show_icon: true,
         }
+    }
+
+    /// Luck/Unluck : modificateur `+1 × (amp + 1)` / `−1 × (amp + 1)` sur
+    /// `generic.luck`, les deux s'additionnent (`MobEffects.LUCK`/`UNLUCK`).
+    #[test]
+    fn luck_et_unluck_modifient_attribut_luck() {
+        use crate::entity::effect::{luck_modifier, LUCK_EFFECT, UNLUCK_EFFECT};
+        let mut effects = ActiveEffects::default();
+        assert_eq!(luck_modifier(&effects), 0.0);
+        effects.add(effect(LUCK_EFFECT, 0, 100));
+        assert_eq!(luck_modifier(&effects), 1.0);
+        effects.add(effect(LUCK_EFFECT, 1, 100));
+        assert_eq!(luck_modifier(&effects), 2.0);
+        effects.add(effect(UNLUCK_EFFECT, 0, 100));
+        assert_eq!(luck_modifier(&effects), 1.0);
+        effects.add(effect(UNLUCK_EFFECT, 2, 100));
+        assert_eq!(luck_modifier(&effects), -1.0);
     }
 
     /// Ajout puis fusion : le plus fort l'emporte, la durée la plus longue est

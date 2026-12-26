@@ -337,13 +337,19 @@ impl ChestState {
     /// table (Vanilla tire une seule fois, même si le tirage ne remplit rien).
     /// Retourne `true` si un tirage a eu lieu.
     pub fn unpack_loot(&mut self, rng: &mut u32) -> bool {
+        self.unpack_loot_with_luck(0.0, rng)
+    }
+
+    /// Variante avec la chance du joueur (`RandomizableContainerBlockEntity.
+    /// unpackLootTable` : `withLuck(player.getLuck())`).
+    pub fn unpack_loot_with_luck(&mut self, luck: f32, rng: &mut u32) -> bool {
         let Some(index) = self.loot_table.take() else {
             return false;
         };
         if !self.is_empty() {
             return false;
         }
-        let ctx = crate::minecraft_data::loot::LootContext::bare();
+        let ctx = crate::minecraft_data::loot::LootContext::bare().with_luck(luck);
         let stacks = crate::minecraft_data::loot::roll_index(index, &ctx, rng);
         self.fill(stacks);
         true

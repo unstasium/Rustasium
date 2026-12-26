@@ -140,6 +140,7 @@ impl App {
                     // carburant s'ajoute par interaction, pas par un écran.
                     _ => return false,
                 };
+                let player_luck = self.player_luck();
                 let (slots, unpacked_loot_table) = {
                     let mut rng = self.rng;
                     let Some(cart) = self.worlds.minecarts.get_mut(i) else {
@@ -150,7 +151,7 @@ impl App {
                     // de butin du wagonnet de mineshaft est tirée à la première
                     // ouverture.
                     let loot_table = cart.loot_table.clone();
-                    let unpacked = cart.unpack_loot(&mut rng);
+                    let unpacked = cart.unpack_loot_with_luck(player_luck, &mut rng);
                     self.rng = rng;
                     (cart.inventory.clone(), if unpacked { loot_table } else { None })
                 };
@@ -877,8 +878,9 @@ impl App {
             .loot_table
             .and_then(crate::minecraft_data::loot::table_name)
             .map(str::to_string);
+        let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -982,8 +984,9 @@ impl App {
             .loot_table
             .and_then(crate::minecraft_data::loot::table_name)
             .map(str::to_string);
+        let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1067,8 +1070,9 @@ impl App {
             .loot_table
             .and_then(crate::minecraft_data::loot::table_name)
             .map(str::to_string);
+        let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {
@@ -1201,8 +1205,9 @@ impl App {
             .loot_table
             .and_then(crate::minecraft_data::loot::table_name)
             .map(str::to_string);
+        let player_luck = self.player_luck();
         let mut rng = self.rng;
-        let unpacked = state.unpack_loot(&mut rng);
+        let unpacked = state.unpack_loot_with_luck(player_luck, &mut rng);
         self.rng = rng;
         if unpacked {
             if let Some(table) = loot_table {

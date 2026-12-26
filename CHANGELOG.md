@@ -1,5 +1,37 @@
 ## [Unreleased]
 
+### Gameplay et butin : `Player.getLuck()` (attribut + effets Luck/Unluck) consommé
+- **Effets Luck/Unluck traités** (`entity/effect.rs`) : `MobEffects.LUCK` /
+  `UNLUCK` (`AttributeModifier.Operation.ADDITION` `+1` / `−1` par niveau,
+  amplificateur compris) via `luck_modifier`, additionnés aux effets actifs
+  comme Vanilla.
+- **`App::player_luck()`** (`app/mod.rs`) : `Player.getLuck()` =
+  `(float) getAttributeValue(Attributes.LUCK)` ; la valeur de l'attribut
+  `generic.luck` inclut désormais les modificateurs Luck/Unluck dans
+  `player_attribute_value` (visible aussi par `/attribute … luck get`).
+- **Pêche** (`world/fishing.rs`, `app/mobs.rs`) : `FishingState` porte
+  `player_luck` (synchronisée chaque tick depuis `Player.getLuck()`) et
+  `total_luck() = Luck of the Sea + Player.getLuck()` sans plafond.
+  Catégories et table de butin utilisent la chance flottante exacte
+  `floor(weight + quality × luck)` (`category_weights_with_luck`,
+  `roll_category_with_luck`, `roll_loot_drops_with_luck`), comme
+  `FishingHook.retrieve` (`withLuck((float)this.luck + player.getLuck())`).
+- **Conteneurs et blocs suspects** : `unpack_loot_with_luck(luck, rng)` sur
+  coffre, tonneau, boîte de shulker, distributeur et wagonnet-coffre (les
+  ouvertures par le joueur transmettent `player_luck()`, les tirages sans
+  joueur gardent 0) ; `BrushItem` transmet la chance du joueur à
+  `brush_world` (`BrushableBlockEntity.unpackLootTable(player)`).
+- **`bonus_rolls` des tables de butin** (`minecraft_data/loot.rs`) :
+  `rolls + floor(bonus_rolls.getFloat × luck)` comme
+  `LootPool.addRandomItems` (toutes les tables Vanilla 1.20.1 livrées portent
+  `0.0` ; le terme agit sur les datapacks).
+- **Tests** : `luck_et_unluck_modifient_attribut_luck`,
+  `player_luck_attribut_et_effets`,
+  `chance_du_joueur_ajoutee_au_luck_of_the_sea`,
+  `bonus_rolls_depend_de_la_chance` ; suites `world::fishing` (17),
+  `entity::effect` (23), `minecraft_data::loot` (15), `world::vehicle` (18),
+  `app::tests` (5) et tests ciblés des conteneurs/pinceau verts.
+
 ### Moteur : échantillonnage des cartes accéléré (verrou unique par cellule, table de couleurs)
 - **Cellule `i×i` sous un seul verrou** (`world/map.rs`) : `sample_cell`
   verrouille le chunk une fois par cellule (`i = 1..16`, alignée donc dans un

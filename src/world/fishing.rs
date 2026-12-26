@@ -47,8 +47,11 @@
 // - approche : `20..=80` ticks (`timeUntilHooked`) puis fenêtre de touche
 //   `nibble` de `20..=40` ticks avant que le poisson ne s'échappe ;
 // - butin : trois catégories — poisson (85), trésor (5, eau libre seulement),
-//   déchet (10). Luck of the Sea déplace les poids par `quality × luck`
-//   (`fish: -1`, `treasure: +2`, `junk: -2`, poids borné à 0) ;
+//   déchet (10). Luck of the Sea **et** `Player.getLuck()` (attribut
+//   `generic.luck` + effets Luck/Unluck) déplacent les poids par
+//   `floor(weight + quality × luck)` (`fish: -1`, `treasure: +2`, `junk: -2`,
+//   poids borné à 0), comme `FishingHook.retrieve` (`((float)this.luck +
+//   player.getLuck())`) ;
 // - les piles sont tirées des **tables de butin extraites**
 //   (`gameplay/fishing/{fish,treasure,junk}`) via `minecraft_data::loot`,
 //   avec `set_damage` (canne/arc), `set_count` (encre ×10),
@@ -256,6 +259,10 @@ pub struct FishingState {
     pub lure: u8,
     /// Niveau de Luck of the Sea (0-3) : déplace les poids de butin.
     pub luck: u8,
+    /// `Player.getLuck()` au moment de la prise (attribut `generic.luck` +
+    /// effets Luck/Unluck), ajouté au niveau de Luck of the Sea comme
+    /// `FishingHook.retrieve` (`(float)this.luck + player.getLuck()`).
+    pub player_luck: f32,
     /// Eau libre autour du bouchon (condition du trésor).
     pub in_open_water: bool,
     /// Durabilité consommée sur la canne.
@@ -295,6 +302,7 @@ impl FishingState {
             bobber_life: 0,
             lure: lure.min(3),
             luck: luck.min(3),
+            player_luck: 0.0,
             in_open_water: false,
             rod_damage: 0,
             rod_max_damage: ROD_MAX_DAMAGE,
@@ -388,6 +396,18 @@ impl FishingState {
         self.bobber_velocity = velocity;
         self.bobber_physics = true;
         true
+    }
+
+    /// Synchronise la chance du joueur (`Player.getLuck()`) utilisée au
+    /// tirage de la prise (catégorie et table, `FishingHook.retrieve`).
+    pub fn sync_player_luck(&mut self, luck: f32) {
+        self.player_luck = luck;
+    }
+
+    /// Chance totale de pêche : niveau de Luck of the Sea + chance du joueur,
+    /// sans plafond (Vanilla : `(float)this.luck + player.getLuck()`).
+    pub fn total_luck(&self) -> f32 {
+        self.luck as f32 + self.player_luck
     }
 
     /// Synchronise Lure et Luck of the Sea depuis la canne tenue
@@ -803,8 +823,9 @@ impl FishingState {
         if !self.is_biting() {
             return None;
         }
-        let category = roll_category(&mut self.rng, self.luck, self.in_open_water);
-        let drops = roll_loot_drops(category, self.luck, self.in_open_water, &mut self.rng);
+        let luck = self.total_luck();
+        let category = roll_category_with_luck(&mut self.rng, luck, self.in_open_water);
+        let drops = roll_loot_drops_with_luck(category, luck, self.in_open_water, &mut self.rng);
         let (loot, loot_meta): (Vec<ItemStack>, Vec<Option<ItemMeta>>) = drops
             .into_iter()
             .map(|drop| (drop.stack, drop.meta))
@@ -859,20 +880,29 @@ impl FishingState {
 /// Poids Vanilla des catégories, modifiés par `Luck of the Sea`
 /// (`weight + quality × luck`, borné à 0 ; trésor seulement en eau libre).
 pub fn category_weights(luck: u8, open_water: bool) -> (u32, u32, u32) {
-    let luck = luck.min(3) as i32;
-    let fish = (85 - luck).max(0) as u32;
-    let junk = (10 - 2 * luck).max(0) as u32;
-    let treasure = if open_water {
-        (5 + 2 * luck).max(0) as u32
-    } else {
-        0
-    };
+    category_weights_with_luck(luck.min(3) as f32, open_water)
+}
+
+/// Poids Vanilla des catégories pour une chance flottante (`quality × luck`
+/// de `gameplay/fishing.json` : poisson 85/−1, trésor 5/+2, déchet 10/−2,
+/// chaque poids `floor(weight + quality × luck)` borné à 0).
+pub fn category_weights_with_luck(luck: f32, open_water: bool) -> (u32, u32, u32) {
+    let weight = |base: f32, quality: f32| (base + quality * luck).floor().max(0.0) as u32;
+    let fish = weight(85.0, -1.0);
+    let junk = weight(10.0, -2.0);
+    let treasure = if open_water { weight(5.0, 2.0) } else { 0 };
     (fish, treasure, junk)
 }
 
 /// Tirage pondéré d'une catégorie (déterministe pour un `rng` donné).
 pub fn roll_category(rng: &mut u32, luck: u8, open_water: bool) -> FishingCategory {
-    let (fish, treasure, junk) = category_weights(luck, open_water);
+    roll_category_with_luck(rng, luck.min(3) as f32, open_water)
+}
+
+/// Tirage pondéré d'une catégorie avec la chance totale (Luck of the Sea +
+/// `Player.getLuck()`).
+pub fn roll_category_with_luck(rng: &mut u32, luck: f32, open_water: bool) -> FishingCategory {
+    let (fish, treasure, junk) = category_weights_with_luck(luck, open_water);
     let total = fish + treasure + junk;
     if total == 0 {
         return FishingCategory::Fish;
@@ -895,16 +925,26 @@ pub fn roll_category(rng: &mut u32, luck: u8, open_water: bool) -> FishingCatego
 ///
 /// `luck` et `open_water` sont portés par le contexte (la catégorie a déjà
 /// été tirée par [`roll_category`]) ; `Luck of the Sea` y ajoute son niveau
-/// comme `FishingHook.retrieve` (`luck + player.getLuck()`, ce dernier à 0
-/// ici — pas d'attribut `generic.luck` côté joueur).
+/// comme `FishingHook.retrieve` (`luck + player.getLuck()`).
 pub fn roll_loot_drops(
     category: FishingCategory,
     luck: u8,
     open_water: bool,
     rng: &mut u32,
 ) -> Vec<LootDrop> {
+    roll_loot_drops_with_luck(category, luck.min(3) as f32, open_water, rng)
+}
+
+/// Variante de [`roll_loot_drops`] avec la chance totale flottante
+/// (`Luck of the Sea + Player.getLuck()`, `LootContext.withLuck`).
+pub fn roll_loot_drops_with_luck(
+    category: FishingCategory,
+    luck: f32,
+    open_water: bool,
+    rng: &mut u32,
+) -> Vec<LootDrop> {
     let ctx = LootContext::bare()
-        .with_luck(luck.min(3) as f32)
+        .with_luck(luck)
         .with_open_water(open_water)
         .with_meta_functions();
     let drops = loot::roll_drops(category.loot_table(), &ctx, rng);
@@ -1436,6 +1476,42 @@ mod tests {
             (10..=45).contains(&damaged),
             "Solidité III : {damaged}/100 usures (≈ 25 %)"
         );
+    }
+
+    /// Chance totale = Luck of the Sea + `Player.getLuck()`, sans plafond :
+    /// poids `floor(weight + quality × luck)` (poisson 85/−1, trésor 5/+2,
+    /// déchet 10/−2) et prise qui utilise cette chance.
+    #[test]
+    fn chance_du_joueur_ajoutee_au_luck_of_the_sea() {
+        data();
+        assert_eq!(category_weights_with_luck(3.0, true), (82, 11, 4));
+        assert_eq!(category_weights_with_luck(2.5, true), (82, 10, 5));
+        assert_eq!(category_weights_with_luck(-2.0, true), (87, 1, 14));
+        assert_eq!(category_weights_with_luck(3.0, false), (82, 0, 4));
+        assert_eq!(category_weights(2, true), category_weights_with_luck(2.0, true));
+
+        let mut f = FishingState::new(1, 2, 9);
+        assert_eq!(f.total_luck(), 2.0);
+        f.sync_player_luck(1.75);
+        assert_eq!(f.player_luck, 1.75);
+        assert_eq!(f.total_luck(), 3.75);
+
+        // Prise : la catégorie et la table reçoivent la chance totale.
+        let mut rod = ItemStack::new_item(
+            crate::minecraft_data::item_id_by_name("fishing_rod").unwrap() as u16,
+            1,
+        );
+        f.start_cast(Vector3::new(0.5, 63.5, 0.5));
+        f.wait_ticks = 0;
+        f.bite_ticks = 0;
+        f.in_open_water = true;
+        f.nibble_ticks = 5;
+        f.sync_player_luck(5.0);
+        assert_eq!(f.total_luck(), 7.0);
+        let mut rng = 1234;
+        let caught = f.catch_with_rod_meta(&mut rod, None, &mut rng).expect("prise");
+        assert!(!caught.loot.is_empty());
+        assert!(!f.cast);
     }
 
     #[test]

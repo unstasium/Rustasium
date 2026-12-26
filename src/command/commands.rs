@@ -75,7 +75,9 @@
 // `attack_speed` du joueur sont consommés par la mêlée, les véhicules, la
 // recharge d'attaque et l'indicateur du HUD (`App::player_attack_damage` /
 // `player_attack_speed`, bonus d'arme ajouté par-dessus l'attribut) ; `luck`
-// reste à câbler au butin et à la pêche. Les groupes d'UUID plus courts que
+// alimente `Player.getLuck()` (attribut + effets Luck/Unluck), consommé par
+// la pêche (`FishingHook`), le butin des conteneurs à l'ouverture et le
+// brossage des blocs suspects. Les groupes d'UUID plus courts que
 // la forme canonique sont acceptés comme `UUID.fromString`.
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────

@@ -7667,6 +7667,8 @@ impl App {
         self.worlds
             .fishing
             .sync_rod_enchantments(lure, luck);
+        let player_luck = self.player_luck();
+        self.worlds.fishing.sync_player_luck(player_luck);
 
         // `HOOKED_IN_ENTITY` : le bouchon suit l'ancre de l'entité ferrée
         // (`getY(0.8)`) ; si elle disparaît, `setHookedEntity(null)` repasse

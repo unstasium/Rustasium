@@ -10023,13 +10023,15 @@ impl App {
                     sound_pos,
                 );
             }
-            // `!level.isClientSide` : progression du block entity.
+            // `!level.isClientSide` : progression du block entity
+            // (`BrushableBlockEntity.brush(..., player)` : `withLuck(player.getLuck())`).
+            let player_luck = self.player_luck();
             let mut rng = self.rng;
             let outcome = crate::world::block_entity::brushable::brush_world(
                 &mut world,
                 hit.block_pos,
                 hit.face,
-                0.0,
+                player_luck,
                 &mut rng,
             );
             self.rng = rng;
