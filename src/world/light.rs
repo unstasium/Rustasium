@@ -241,6 +241,13 @@ struct LightGrid<'w> {
     world: &'w World,
     /// Chunks touchés : à re-mailler.
     touched: HashSet<ChunkKey>,
+    /// Cache des verrous de chunks pour la durée d'une édition : le BFS lit et
+    /// écrit des milliers de cellules dans la même poignée de chunks voisins ;
+    /// mémoriser `&Mutex<Chunk>` (la table `World::chunks` est immuable pendant
+    /// `update_light_on_edit`) évite un hachage SipHash par accès. Entrées
+    /// négatives mémorisées aussi (`None` = chunk absent, ne peut pas changer
+    /// pendant l'édition).
+    chunk_cache: RefCell<Vec<(ChunkKey, Option<&'w std::sync::Mutex<crate::world::chunk::Chunk>>)>>,
 }
 
 impl<'w> LightGrid<'w> {
@@ -248,7 +255,22 @@ impl<'w> LightGrid<'w> {
         Self {
             world,
             touched: HashSet::new(),
+            chunk_cache: RefCell::new(Vec::with_capacity(16)),
         }
+    }
+
+    /// Verrou du chunk `key`, mémorisé dans le cache local de l'édition.
+    #[inline]
+    fn chunk_lock(&self, key: ChunkKey) -> Option<&'w std::sync::Mutex<crate::world::chunk::Chunk>> {
+        {
+            let cache = self.chunk_cache.borrow();
+            if let Some((_, slot)) = cache.iter().find(|(k, _)| *k == key) {
+                return *slot;
+            }
+        }
+        let slot = self.world.chunks.get(&key).map(|arc| arc.as_ref());
+        self.chunk_cache.borrow_mut().push((key, slot));
+        slot
     }
 
     /// Verrou bref en **lecture** sur le chunk contenant `(x, z)`.
@@ -257,8 +279,8 @@ impl<'w> LightGrid<'w> {
         key: ChunkKey,
         f: impl FnOnce(&crate::world::chunk::Chunk) -> R,
     ) -> Option<R> {
-        let arc = self.world.chunks.get(&key)?.clone();
-        let chunk = arc.lock().ok()?;
+        let mutex = self.chunk_lock(key)?;
+        let chunk = mutex.lock().ok()?;
         Some(f(&chunk))
     }
 
@@ -268,8 +290,8 @@ impl<'w> LightGrid<'w> {
         key: ChunkKey,
         f: impl FnOnce(&mut crate::world::chunk::Chunk) -> R,
     ) -> Option<R> {
-        let arc = self.world.chunks.get(&key)?.clone();
-        let mut chunk = arc.lock().ok()?;
+        let mutex = self.chunk_lock(key)?;
+        let mut chunk = mutex.lock().ok()?;
         Some(f(&mut chunk))
     }
 
@@ -1867,5 +1889,48 @@ mod tests {
         }
         assert_eq!(total, 6);
         assert!(world.light_pending_chunks().is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]` : dépend de la machine) du coût
+    /// d'une édition incrémentale de lumière : allumage/extinction répétés
+    /// d'une torche au centre d'une région 3×3 de chunks déjà éclairés
+    /// (diffusion du blocklight sur les 4 voisins). Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_incremental_torch_toggle -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "mesure manuelle"]
+    fn bench_incremental_torch_toggle() {
+        use crate::world::block::default_state;
+        use crate::world::chunk::BLOCK_TORCH;
+        use std::time::Instant;
+        data();
+        let mut world = World::with_seed(77);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                empty_chunk(&mut world, cx, cz);
+            }
+        }
+        world.flush_light();
+        let torch = default_state(BLOCK_TORCH);
+        let (x, y, z) = (8, 100, 8);
+        // Échauffement (premier parcours du cache, allocation des files).
+        world.set_state_world_no_update(x, y, z, torch);
+        world.set_state_world_no_update(x, y, z, BLOCK_AIR);
+        let rounds = 500;
+        let start = Instant::now();
+        for _ in 0..rounds {
+            assert!(world.set_state_world_no_update(x, y, z, torch));
+            assert!(world.set_state_world_no_update(x, y, z, BLOCK_AIR));
+        }
+        let elapsed = start.elapsed();
+        // Vérifie que l'état final est bien sans lumière résiduelle.
+        let chunk = world.get_chunk(0, 0).unwrap();
+        let chunk = chunk.lock().unwrap();
+        assert_eq!(chunk.block_light(8, 100, 8), 0);
+        eprintln!(
+            "[MEASURE] édition lumière incrémentale : {} allers-retours torche en {:?} ({:.3} ms/aller-retour)",
+            rounds,
+            elapsed,
+            elapsed.as_secs_f64() * 1000.0 / rounds as f64
+        );
     }
 }

@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### Moteur : cache de chunks locaux pour la lumière incrémentale
+- **Lumière incrémentale** (`world/light.rs`) : `LightGrid` mémorise pendant
+  une édition (`update_light_on_edit`) les verrous `&Mutex<Chunk>` des chunks
+  touchés (entrées positives et négatives), au lieu de refaire un hachage
+  SipHash de `World::chunks` à chaque lecture/écriture/filtre du BFS. La table
+  `World::chunks` est immuable pendant l'édition : le cache reste valide pour
+  toute la durée du `LightGrid` (résultat strictement identique).
+- **Mesure** (`bench_incremental_torch_toggle`, ignoré) : 500 allers-retours
+  torche au centre d'une région 3×3 déjà éclairée, avant **1,971 ms/aller-retour**
+  (985 ms), après **0,981 ms/aller-retour** (490 ms), gain **×2,01**. Suite
+  `world::chunk::light::tests` (15 passés + 1 ignoré) verte.
+
 ### Moteur : recherche de chemin A* accélérée (caches et table plate)
 - **Pathfinding** (`entity/pathfinding.rs`) : `PathAccess` mémorise par
   recherche les états de blocs lus (`World::get_state_world`) et les
