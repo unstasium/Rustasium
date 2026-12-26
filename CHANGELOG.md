@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Scoreboard : critères dynamiques, morts, kills et score de l'écran de mort
+- **Critères Vanilla** (`world/scoreboard.rs`) : `Scoreboard::on_player_death`
+  incrémente tous les objectifs `deathCount` (`ServerPlayer.die`) ;
+  `Scoreboard::on_kill` incrémente `totalKillCount` du tueur,
+  `playerKillCount` si la victime est un joueur, `teamkill.<couleur>` du
+  tueur (couleur de l'équipe de la victime) et `killedByTeam.<couleur>` de
+  la victime (couleur de l'équipe du tueur), en ignorant les équipes sans
+  couleur (`RESET`), comme `awardKillScore`/`handleTeamKill`.
+  `set_criteria_value` reproduit `updateScoreForCriteria`.
+- **Valeurs vivantes** (`ScoreboardCriteriaTracker`,
+  `PlayerCriteriaValues`) : suivi des `lastRecorded*` de `ServerPlayer.doTick`
+  (santé + absorption avec `Mth.ceil`, faim, air, armure, XP totale,
+  niveau) ; `App::update_scoreboard_criteria` est appelé chaque tick de jeu
+  après le tick du joueur, et le suivi est remis à zéro au chargement d'un
+  monde et à la réapparition (`respawn_player`).
+- **Branchement mort/kill** (`app/mod.rs`, `app/mobs.rs`,
+  `app/gameplay.rs`, `app/session.rs`) : `check_player_death` compte une
+  mort (une seule fois, garde idempotente) ; la mort d'un mob tué par le
+  joueur crédite `on_kill` (hors creeper qui explose, retiré sans `die()`).
+- **Écran de mort** (`app/frame.rs`, `death.rs`) : la ligne `Score: N` est
+  désormais toujours dessinée comme `DeathScreen.render` (la source est
+  l'XP totale du joueur en attendant `Player.Score` distinct) ; la cause de
+  mort reste non modélisée (documenté dans `death.rs`).
+- **Tests** : `criteres_dynamiques_mort_et_kills`,
+  `suivi_criteres_lecture_seule_et_changements`,
+  `criteres_scoreboard_mort_et_valeurs_vivantes`,
+  `score_toujours_dessine` ; suites `world::scoreboard`, `app::tests`,
+  `death` et `app::mobs` vertes (le test villageois
+  `villageois_ramassage_et_trade_with_villager_dans_update_mobs`, instable
+  en suite complète, repasse seul).
+
 ### Moteur : annulation coopérative des tâches LOD en cours de calcul
 - **Hauteurs worldgen annulables** (`world/gen/chunk_gen.rs`) :
   `column_base_heights_batched_cancelled` consulte un prédicat

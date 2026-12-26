@@ -221,6 +221,7 @@ impl App {
             sleep: crate::entity::sleep::SleepState::new(),
             sleep_last_hurt: 0,
             player_health: crate::entity::health::PlayerHealth::new(),
+            scoreboard_criteria: crate::world::scoreboard::ScoreboardCriteriaTracker::new(),
             java_player_source: None,
             java_block_entity_raw: std::collections::HashMap::new(),
             java_entity_raw: std::collections::HashMap::new(),
@@ -276,6 +277,7 @@ impl App {
         self.death_ticks = 0;
         self.death_time = 0;
         self.player_health.reset();
+        self.scoreboard_criteria.reset();
         let spawn = self.spawn_pos;
         let x = spawn.x.floor();
         let z = spawn.z.floor();
@@ -354,6 +356,10 @@ impl App {
         }
         self.dead = true;
         self.death_ticks = 0;
+        // `ServerPlayer.die` : `forAllObjectives(DEATH_COUNT, ..., increment)`.
+        if let Ok(mut world) = self.world.lock() {
+            world.scoreboard.on_player_death(&self.player_name);
+        }
         // `entity_killed_player` (Vanilla `ServerPlayer.die` →
         // `CriteriaTriggers.ENTITY_KILLED_PLAYER`) : la garde ci-dessus rend
         // l'appel unique par mort (pas de doublon de critère).
@@ -498,4 +504,67 @@ mod tests {
         assert!(app.weather_levels.get_rain_level(0.0) > 0.99);
         assert!(app.weather_levels.get_rain_level(1.0) < 1.0);
     }
+
+    /// Critères scoreboard branchés sur l'App : mort → `deathCount`, et
+    /// `update_scoreboard_criteria` reporte santé/faim/air/armure/XP/niveau.
+    #[test]
+    fn criteres_scoreboard_mort_et_valeurs_vivantes() {
+        use crate::world::scoreboard::ScoreboardCriterion;
+        let mut app = App::new();
+        {
+            let mut world = app.world.lock().unwrap();
+            assert!(world.scoreboard.add_objective(
+                "morts",
+                ScoreboardCriterion::DeathCount,
+                "Morts"
+            ));
+            assert!(world.scoreboard.add_objective(
+                "vie",
+                ScoreboardCriterion::Health,
+                "Vie"
+            ));
+            assert!(world.scoreboard.add_objective(
+                "niveau",
+                ScoreboardCriterion::Level,
+                "Niveau"
+            ));
+        }
+        app.player_health.kill();
+        app.check_player_death();
+        assert!(app.dead);
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.scoreboard.get_score("morts", "Player"), Some(1));
+        }
+        // Un second appel (idempotent) ne recompte pas la mort.
+        app.check_player_death();
+        assert_eq!(
+            app.world
+                .lock()
+                .unwrap()
+                .scoreboard
+                .get_score("morts", "Player"),
+            Some(1)
+        );
+
+        // Valeurs vivantes : santé plafonnée/arrondie au plafond, niveau.
+        app.player_health.health = 12.2;
+        app.player_health.absorption = 3.0;
+        app.worlds.experience.level = 7;
+        app.update_scoreboard_criteria();
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.scoreboard.get_score("vie", "Player"), Some(16));
+            assert_eq!(world.scoreboard.get_score("niveau", "Player"), Some(7));
+        }
+        app.player_health.health = 5.0;
+        app.worlds.experience.level = 8;
+        app.update_scoreboard_criteria();
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.scoreboard.get_score("vie", "Player"), Some(8));
+            assert_eq!(world.scoreboard.get_score("niveau", "Player"), Some(8));
+        }
+    }
+
 }

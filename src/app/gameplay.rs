@@ -3042,6 +3042,26 @@ impl App {
     /// Progression runtime dérivée de `worlds.java_advancements` (état initial
     /// Java inclus). Aucun état global : la liste Java reste la source de
     /// vérité pour l'écran et l'écriture (`java_stats::write_advancements`).
+    /// `ServerPlayer.doTick` : reporte les critères en lecture seule du
+    /// scoreboard (`health`, `food`, `air`, `armor`, `xp`, `level`) quand ils
+    /// changent (`lastRecorded*` suivis par `scoreboard_criteria`). Les
+    /// valeurs reproduisent celles de Java : santé + absorption, faim, air,
+    /// points d'armure, expérience totale et niveau.
+    pub fn update_scoreboard_criteria(&mut self) {
+        let values = crate::world::scoreboard::PlayerCriteriaValues {
+            health_absorption: self.player_health.health + self.player_health.absorption,
+            food: self.player_health.food.food_level(),
+            air: self.player_health.breath.air(),
+            armor: self.inventory.armor_points().max(0),
+            xp: self.worlds.experience.total,
+            level: self.worlds.experience.level,
+        };
+        if let Ok(mut world) = self.world.lock() {
+            self.scoreboard_criteria
+                .update(&mut world.scoreboard, &self.player_name, &values);
+        }
+    }
+
     pub fn advancement_progress(&self) -> crate::advancements::AdvancementProgress {
         crate::advancements::AdvancementProgress::from_java(&self.worlds.java_advancements)
     }

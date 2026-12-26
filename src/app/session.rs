@@ -496,6 +496,7 @@ impl App {
         // Nouveau monde : vie remise à plein (`PlayerHealth` ne survit pas au
         // chargement d'un autre monde).
         self.player_health.reset();
+        self.scoreboard_criteria.reset();
         self.player = Some(player);
         // Le mode de jeu relu plus haut s'applique **au nouveau joueur** :
         // `set_game_mode` avait vu `player = None` (spectateur → vol permanent,

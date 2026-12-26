@@ -1305,6 +1305,10 @@ impl App {
                 let can_starve = !self.game_mode.is_invulnerable();
                 self.player_health
                     .tick_survival(difficulty, natural_regen, can_starve);
+                // `ServerPlayer.doTick` : critères scoreboard dynamiques
+                // (santé, faim, air, armure, XP, niveau) après le tick du
+                // joueur, avant la mort comme Vanilla.
+                self.update_scoreboard_criteria();
                 // `LivingEntity.hurt` : le tilt de dégâts suit les coups
                 // réellement encaissés ce tick (mobs, environnement, famine).
                 {
@@ -2399,7 +2403,9 @@ impl App {
                     scale,
                     &layout,
                     false,
-                    0,
+                    // `DeathScreen` lit `player.getScore()` : dans le moteur,
+                    // le score suit l'XP totale gagnée (`worlds.experience`).
+                    self.worlds.experience.total.max(0),
                     None,
                     self.death_ticks >= death::BUTTON_DELAY,
                     mouse,

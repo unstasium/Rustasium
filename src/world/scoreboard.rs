@@ -1067,6 +1067,192 @@ impl Scoreboard {
     pub fn death_message_visible_to(&self, dead: &str, viewer: &str) -> bool {
         death_message_visible(self.player_team(dead), self.player_team(viewer))
     }
+
+    /// Incrémente le score de `holder` dans tous les objectifs satisfaisant
+    /// `matches` (`Scoreboard.forAllObjectives(..., Score::increment)`).
+    /// Retourne le nombre d'objectifs mis à jour.
+    fn increment_matching(
+        &mut self,
+        matches: impl Fn(&ScoreboardCriterion) -> bool,
+        holder: &str,
+    ) -> usize {
+        let mut updated = 0usize;
+        for objective in self.objectives.values_mut() {
+            if !matches(&objective.criterion) {
+                continue;
+            }
+            let score = objective.scores.entry(holder.to_string()).or_insert(0);
+            *score = score.saturating_add(1);
+            updated += 1;
+        }
+        updated
+    }
+
+    /// Affecte `value` au score de `holder` dans tous les objectifs du critère
+    /// exact (`ServerPlayer.updateScoreForCriteria` → `Score::setScore`).
+    /// Retourne le nombre d'objectifs mis à jour.
+    pub fn set_criteria_value(
+        &mut self,
+        criterion: &ScoreboardCriterion,
+        holder: &str,
+        value: i32,
+    ) -> usize {
+        let mut updated = 0usize;
+        for objective in self.objectives.values_mut() {
+            if &objective.criterion == criterion {
+                objective.scores.insert(holder.to_string(), value);
+                updated += 1;
+            }
+        }
+        updated
+    }
+
+    /// `ServerPlayer.die` : `forAllObjectives(ObjectiveCriteria.DEATH_COUNT,
+    /// scoreboardName, Score::increment)`. Retourne le nombre d'objectifs
+    /// `deathCount` incrémentés.
+    pub fn on_player_death(&mut self, holder: &str) -> usize {
+        self.increment_matching(
+            |criterion| matches!(criterion, ScoreboardCriterion::DeathCount),
+            holder,
+        )
+    }
+
+    /// `ServerPlayer.awardKillScore` + `handleTeamKill` : incrémente
+    /// `totalKillCount` pour le tueur, `playerKillCount` si la victime est un
+    /// joueur, `teamkill.<couleur>` du tueur (couleur de l'équipe de la
+    /// victime) et `killedByTeam.<couleur>` de la victime (couleur de
+    /// l'équipe du tueur). Les équipes `RESET` (sans couleur) n'incrémentent
+    /// aucun objectif d'équipe, comme `PlayerTeam.getColor().getId() == -1`.
+    pub fn on_kill(&mut self, killer: &str, victim: &str, victim_is_player: bool) -> usize {
+        let team_color = |board: &Scoreboard, member: &str| -> Option<String> {
+            board
+                .player_team(member)
+                .map(|team| team.color.as_str())
+                .filter(|color| !is_reset_color(color))
+                .and_then(chat_color_by_name)
+                .map(str::to_string)
+        };
+        let victim_color = team_color(self, victim);
+        let killer_color = team_color(self, killer);
+        let mut updated = 0usize;
+        updated += self.increment_matching(
+            |criterion| matches!(criterion, ScoreboardCriterion::TotalKillCount),
+            killer,
+        );
+        if victim_is_player {
+            updated += self.increment_matching(
+                |criterion| matches!(criterion, ScoreboardCriterion::PlayerKillCount),
+                killer,
+            );
+        }
+        if let Some(color) = victim_color {
+            updated += self.increment_matching(
+                |criterion| matches!(criterion, ScoreboardCriterion::TeamKill(c) if *c == color),
+                killer,
+            );
+        }
+        if let Some(color) = killer_color {
+            updated += self.increment_matching(
+                |criterion| matches!(criterion, ScoreboardCriterion::KilledByTeam(c) if *c == color),
+                victim,
+            );
+        }
+        updated
+    }
+}
+
+/// Valeurs du joueur local lues par `ServerPlayer.doTick` pour les objectifs
+/// en lecture seule (`ObjectiveCriteria.HEALTH/FOOD/AIR/ARMOR/EXPERIENCE/LEVEL`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerCriteriaValues {
+    /// `getHealth() + getAbsorptionAmount()`.
+    pub health_absorption: f32,
+    /// `FoodData.getFoodLevel()`.
+    pub food: i32,
+    /// `Entity.getAirSupply()`.
+    pub air: i32,
+    /// `Player.getArmorValue()`.
+    pub armor: i32,
+    /// `Player.totalExperience`.
+    pub xp: i32,
+    /// `Player.experienceLevel`.
+    pub level: i32,
+}
+
+/// Suivi des `lastRecorded*` de `ServerPlayer.doTick` : dès qu'une valeur
+/// change, tous les objectifs du critère correspondant reçoivent la nouvelle
+/// valeur (`Mth.ceil` pour la santé et les flottants). Les champs sont
+/// initialisés au premier tick (sentinelles Vanilla `MIN_VALUE`), puis les
+/// critères ne sont réécrits que sur changement, comme Java.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScoreboardCriteriaTracker {
+    initialized: bool,
+    health_absorption: f32,
+    food: i32,
+    air: i32,
+    armor: i32,
+    xp: i32,
+    level: i32,
+}
+
+impl ScoreboardCriteriaTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Réinitialise le suivi (nouveau monde ou réapparition : nouveau
+    /// `ServerPlayer` avec sentinelles).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Met à jour les objectifs en lecture seule du tableau de bord depuis les
+    /// valeurs courantes du joueur. Retourne le nombre de critères modifiés
+    /// (0 si rien n'a changé).
+    pub fn update(
+        &mut self,
+        board: &mut Scoreboard,
+        holder: &str,
+        values: &PlayerCriteriaValues,
+    ) -> usize {
+        let mut changed = 0usize;
+        if !self.initialized || self.health_absorption != values.health_absorption {
+            self.health_absorption = values.health_absorption;
+            board.set_criteria_value(
+                &ScoreboardCriterion::Health,
+                holder,
+                values.health_absorption.ceil() as i32,
+            );
+            changed += 1;
+        }
+        if !self.initialized || self.food != values.food {
+            self.food = values.food;
+            board.set_criteria_value(&ScoreboardCriterion::Food, holder, values.food);
+            changed += 1;
+        }
+        if !self.initialized || self.air != values.air {
+            self.air = values.air;
+            board.set_criteria_value(&ScoreboardCriterion::Air, holder, values.air);
+            changed += 1;
+        }
+        if !self.initialized || self.armor != values.armor {
+            self.armor = values.armor;
+            board.set_criteria_value(&ScoreboardCriterion::Armor, holder, values.armor);
+            changed += 1;
+        }
+        if !self.initialized || self.xp != values.xp {
+            self.xp = values.xp;
+            board.set_criteria_value(&ScoreboardCriterion::Xp, holder, values.xp);
+            changed += 1;
+        }
+        if !self.initialized || self.level != values.level {
+            self.level = values.level;
+            board.set_criteria_value(&ScoreboardCriterion::Level, holder, values.level);
+            changed += 1;
+        }
+        self.initialized = true;
+        changed
+    }
 }
 
 #[cfg(test)]
@@ -1590,4 +1776,104 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn criteres_dynamiques_mort_et_kills() {
+        let mut board = Scoreboard::new();
+        assert!(board.add_objective("deaths", ScoreboardCriterion::DeathCount, "Deaths"));
+        assert!(board.add_objective("kills", ScoreboardCriterion::TotalKillCount, "Kills"));
+        assert!(board.add_objective("pkills", ScoreboardCriterion::PlayerKillCount, "PKills"));
+        assert!(board.add_objective("tk_blue", ScoreboardCriterion::TeamKill("blue".into()), "TK"));
+        assert!(board.add_objective("kbt_red", ScoreboardCriterion::KilledByTeam("red".into()), "KBT"));
+
+        // Mort du joueur : deathCount uniquement.
+        assert_eq!(board.on_player_death("Player"), 1);
+        assert_eq!(board.get_score("deaths", "Player"), Some(1));
+        assert_eq!(board.get_score("kills", "Player"), None);
+
+        // Tueur dans l'équipe rouge, victime dans l'équipe bleue.
+        board.add_team(Team {
+            name: "rouge".into(),
+            color: "red".into(),
+            members: vec!["Tueur".into()],
+            ..Default::default()
+        });
+        board.add_team(Team {
+            name: "bleu".into(),
+            color: "blue".into(),
+            members: vec!["Victime".into()],
+            ..Default::default()
+        });
+        assert_eq!(board.on_kill("Tueur", "Victime", true), 4);
+        assert_eq!(board.get_score("kills", "Tueur"), Some(1));
+        assert_eq!(board.get_score("pkills", "Tueur"), Some(1));
+        assert_eq!(board.get_score("tk_blue", "Tueur"), Some(1));
+        assert_eq!(board.get_score("kbt_red", "Victime"), Some(1));
+
+        // Victime non-joueur sans équipe : totalKillCount du tueur + (le
+        // tueur rouge ayant une couleur) killedByTeam.red pour la victime ;
+        // pas de playerKillCount ni de teamkill (la victime n'a pas d'équipe).
+        assert_eq!(board.on_kill("Tueur", "Zombie", false), 2);
+        assert_eq!(board.get_score("kills", "Tueur"), Some(2));
+        assert_eq!(board.get_score("pkills", "Tueur"), Some(1));
+        assert_eq!(board.get_score("tk_blue", "Tueur"), Some(1));
+        assert_eq!(board.get_score("kbt_red", "Zombie"), Some(1));
+
+        // Tueur sans couleur d'équipe (RESET) : son total augmente et la
+        // victime bleue lui donne toujours `teamkill.blue`, mais aucune
+        // victime ne reçoit `killedByTeam` (couleur du tueur absente).
+        board.add_team(Team {
+            name: "neutre".into(),
+            color: "".into(),
+            members: vec!["SansCouleur".into()],
+            ..Default::default()
+        });
+        assert_eq!(board.on_kill("SansCouleur", "Victime", false), 2);
+        assert_eq!(board.get_score("kills", "SansCouleur"), Some(1));
+        assert_eq!(board.get_score("tk_blue", "SansCouleur"), Some(1));
+        assert_eq!(board.get_score("kbt_red", "Victime"), Some(1));
+    }
+
+    #[test]
+    fn suivi_criteres_lecture_seule_et_changements() {
+        let mut board = Scoreboard::new();
+        assert!(board.add_objective("vie", ScoreboardCriterion::Health, "Vie"));
+        assert!(board.add_objective("faim", ScoreboardCriterion::Food, "Faim"));
+        assert!(board.add_objective("air", ScoreboardCriterion::Air, "Air"));
+        assert!(board.add_objective("armure", ScoreboardCriterion::Armor, "Armure"));
+        assert!(board.add_objective("xp", ScoreboardCriterion::Xp, "XP"));
+        assert!(board.add_objective("niveau", ScoreboardCriterion::Level, "Niveau"));
+        let mut tracker = ScoreboardCriteriaTracker::new();
+        let mut values = PlayerCriteriaValues {
+            health_absorption: 15.5,
+            food: 18,
+            air: 300,
+            armor: 7,
+            xp: 123,
+            level: 4,
+        };
+        assert_eq!(tracker.update(&mut board, "Player", &values), 6);
+        assert_eq!(board.get_score("vie", "Player"), Some(16), "Mth.ceil(15.5)");
+        assert_eq!(board.get_score("faim", "Player"), Some(18));
+        assert_eq!(board.get_score("air", "Player"), Some(300));
+        assert_eq!(board.get_score("armure", "Player"), Some(7));
+        assert_eq!(board.get_score("xp", "Player"), Some(123));
+        assert_eq!(board.get_score("niveau", "Player"), Some(4));
+
+        // Aucun changement : 0 mise à jour.
+        assert_eq!(tracker.update(&mut board, "Player", &values), 0);
+
+        // Seule la santé change.
+        values.health_absorption = 8.0;
+        assert_eq!(tracker.update(&mut board, "Player", &values), 1);
+        assert_eq!(board.get_score("vie", "Player"), Some(8));
+        assert_eq!(board.get_score("faim", "Player"), Some(18));
+
+        // Réinitialisation (nouveau joueur) : toutes les valeurs repoussées.
+        tracker.reset();
+        values.food = 20;
+        assert_eq!(tracker.update(&mut board, "Player", &values), 6);
+        assert_eq!(board.get_score("faim", "Player"), Some(20));
+    }
+
 }

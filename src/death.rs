@@ -21,8 +21,10 @@
 // bouton `deathScreen.spectate` (« Spectate World ») au lieu de `deathScreen.respawn`.
 // Il n'existe pas de libellé textuel « Hardcore » dans DeathScreen 1.20.1.
 //
-// Score : ligne « Score: N » en (width/2, 100), nombre jaune ; affichée seulement si
-// `score > 0` (aucune source de score dans ce moteur : `app/frame.rs` passe 0 → masquée).
+// Score : ligne « Score: N » en (width/2, 100), nombre jaune, toujours affichée
+// (`DeathScreen.render` la dessine sans condition). `app/frame.rs` fournit le
+// score du joueur depuis l'XP totale (`worlds.experience.total`, approximation
+// documentée du champ `Player.Score`).
 // Cause de mort : `causeOfDeath` est `null` dans notre moteur (aucune source de dégâts) →
 // `None` ; la ligne ne serait dessinée que si elle existait.
 //
@@ -56,11 +58,11 @@ pub fn buttons_active(ticks: u32) -> bool {
     ticks >= BUTTON_DELAY
 }
 
-/// La ligne « Score: N » est-elle dessinée ? Vanilla la dessine toujours ;
-/// l'audit retenu pour ce port ne l'affiche que si le joueur a un score > 0.
-/// Le moteur n'a pas encore de source de score (`app/frame.rs` passe 0).
-pub fn shows_score(score: i32) -> bool {
-    score > 0
+/// La ligne « Score: N » est-elle dessinée ? `DeathScreen.render` la dessine
+/// toujours (`drawCenteredString(this.deathScore, ...)` sans condition), y
+/// compris pour 0 ou une valeur négative.
+pub fn shows_score(_score: i32) -> bool {
+    true
 }
 
 /// Accumulateur de ticks (20 Hz) façon `tick_accumulator` de la physique :
@@ -287,8 +289,7 @@ pub fn draw_death(
     }
 
     // « Score: N » centré en (width/2, 100) : base blanche, nombre jaune.
-    // Affiché seulement si le joueur a un score > 0 (aucune source de score dans
-    // ce moteur : `app/frame.rs` passe 0, la ligne reste masquée).
+    // Toujours dessiné comme `DeathScreen.render` (source : XP totale du joueur).
     if shows_score(score) {
         let prefix = format!("{}: ", label("deathScreen.score", "Score"));
         let number = score.to_string();
@@ -417,11 +418,11 @@ mod tests {
         assert!(buttons_active(d3.ticks()));
     }
 
-    /// Score : la ligne « Score: N » n'est dessinée que si `score > 0`.
+    /// Score : la ligne « Score: N » est toujours dessinée, même à 0/négatif.
     #[test]
-    fn score_only_drawn_when_positive() {
-        assert!(!shows_score(0));
-        assert!(!shows_score(-3));
+    fn score_toujours_dessine() {
+        assert!(shows_score(0));
+        assert!(shows_score(-3));
         assert!(shows_score(1));
         assert!(shows_score(42));
     }

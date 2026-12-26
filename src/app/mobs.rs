@@ -1423,6 +1423,17 @@ impl App {
                     a.play_at(ev, [mob_pos.x, mob_pos.y + 0.8, mob_pos.z]);
                 }
                 self.stat_mob_kill(mob.kind);
+                // `ServerPlayer.awardKillScore` : `totalKillCount` (et
+                // `teamkill.*` si la victime a une équipe colorée) pour le
+                // joueur qui a porté le coup mortel. Un creeper qui explose
+                // est retiré sans `die()` (aucun crédit, comme Vanilla).
+                if !exploded && mob.hurt_by_player {
+                    if let Ok(mut world) = self.world.lock() {
+                        world
+                            .scoreboard
+                            .on_kill(&self.player_name, mob.kind.path(), false);
+                    }
+                }
                 // `player_killed_entity` : kill_a_mob / kill_all_mobs / root…
                 self.advancement_mob_killed(mob.kind.path());
                 // XP de `Mob.getExperienceReward` : Vanilla `ExperienceOrb

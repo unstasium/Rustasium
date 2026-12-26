@@ -690,6 +690,9 @@ struct App {
     dead: bool,
     /// Frames écoulées depuis la mort (délai des boutons du DeathScreen).
     death_ticks: u32,
+    /// Suivi des critères de scoreboard en lecture seule
+    /// (`ServerPlayer.lastRecorded*` : santé, faim, air, armure, XP, niveau).
+    scoreboard_criteria: crate::world::scoreboard::ScoreboardCriteriaTracker,
     /// Titre / sous-titre / action bar du HUD (`/title`, `Gui.title` et
     /// `overlayMessageString`) : textes convertis + minuterie Vanilla.
     title_display: crate::ui::hud::TitleDisplay,
