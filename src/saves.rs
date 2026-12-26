@@ -2676,6 +2676,9 @@ pub struct SavedRaid {
     pub spawned: Vec<SavedRaidSpawn>,
     pub seed: u64,
     pub started: bool,
+    /// `Raid.raidCooldownTicks` (pré-raid ou délai entre vagues). Absent des
+    /// anciennes sauvegardes (`None`).
+    pub pre_raid_ticks: Option<u32>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -4557,16 +4560,20 @@ impl SavedRaid {
                 .collect(),
             seed: raid.seed(),
             started: raid.started(),
+            pre_raid_ticks: Some(raid.pre_raid_ticks()),
             extra: HashMap::new(),
         }
     }
 
     /// Reconstruit un raid dans `manager`.
     ///
-    /// Limitation documentée : `next_wave_in` (privé dans `world::raid`) n'est
-    /// pas persisté ; un raid dont la vague courante est vide redémarre la
-    /// suivante sans le délai de 300 ticks. Les raids jamais démarrés sont
-    /// ignorés (l'API publique n'insère un raid qu'en le démarrant).
+    /// Le compteur `Raid.raidCooldownTicks` (pré-raid de 300 ticks ou délai
+    /// entre vagues) est persisté (`PreRaidTicks`, `None` pour les anciennes
+    /// sauvegardes : le raid reprend alors sans délai). Le raid est réinséré
+    /// par [`RaidManager::begin_raid_with_difficulty`] (aucune vague
+    /// synthétique n'est apparue, le RNG repart de la graine comme Vanilla) ;
+    /// seuls les raiders sauvés sont restaurés. Les raids jamais démarrés sont
+    /// ignorés.
     pub fn apply(&self, manager: &mut crate::world::raid::RaidManager) -> bool {
         use crate::world::raid::RaidStatus;
         if !self.started {
@@ -4574,7 +4581,12 @@ impl SavedRaid {
         }
         let center = pos_from_array(self.center);
         if manager
-            .start_raid(center, self.bad_omen_level, self.seed)
+            .begin_raid_with_difficulty(
+                center,
+                self.bad_omen_level,
+                crate::world::raid::Difficulty::Normal,
+                self.seed,
+            )
             .is_none()
         {
             return false;
@@ -4601,6 +4613,7 @@ impl SavedRaid {
         if raid.status != RaidStatus::Ongoing {
             raid.spawned.clear();
         }
+        raid.set_pre_raid_ticks(self.pre_raid_ticks.unwrap_or(0));
         true
     }
 }
@@ -7812,4 +7825,53 @@ mod tests {
             assert!(back.is_saddled(), "{kind:?} sellé après sauvegarde");
         }
     }
+    /// Raid en pré-raid : `pre_raid_ticks` (`raidCooldownTicks`) persiste
+    /// dans `SavedRaid` et reprend au tick exact au rechargement ; les
+    /// sauvegardes antérieures (champ absent) restent lisibles.
+    #[test]
+    fn raid_pre_raid_persiste_et_reprend_au_meme_tick() {
+        use crate::world::gen::feature::Pos;
+        use crate::world::raid::{Difficulty, PRE_RAID_TICKS, RaidManager};
+        let mut manager = RaidManager::new();
+        let center = Pos::new(16, 64, -32);
+        assert_eq!(
+            manager.begin_raid_with_difficulty(center, 2, Difficulty::Normal, 0xABCD),
+            Some(6)
+        );
+        for _ in 0..100 {
+            manager.tick_all();
+        }
+        let raid = manager.raid_at(center).unwrap();
+        assert_eq!(raid.wave, 0);
+        assert_eq!(raid.pre_raid_ticks(), PRE_RAID_TICKS - 100);
+        let saved = SavedRaidState::from_app(0, None, &manager, 0);
+        assert_eq!(saved.raids.len(), 1);
+        assert_eq!(saved.raids[0].pre_raid_ticks, Some(PRE_RAID_TICKS - 100));
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedRaidState = serde_json::from_str(&json).unwrap();
+        let mut restored = parsed.to_manager();
+        let raid = restored.raid_at(center).expect("raid restauré");
+        assert_eq!(raid.pre_raid_ticks(), PRE_RAID_TICKS - 100);
+        assert_eq!(raid.wave, 0);
+        assert!(raid.spawned.is_empty());
+        // Il reste exactement 200 ticks avant la vague 1.
+        let mut spawned_at = None;
+        for i in 1..=PRE_RAID_TICKS {
+            if !restored.tick_all().is_empty() {
+                spawned_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(spawned_at, Some(PRE_RAID_TICKS - 100));
+        let raid = restored.raid_at(center).unwrap();
+        assert_eq!(raid.wave, 1);
+
+        // Rétrocompatibilité : JSON sans `pre_raid_ticks`.
+        let legacy: SavedRaid = serde_json::from_str(
+            r#"{"center":[16,64,-32],"bad_omen_level":1,"wave":2,"ticks":10,"status":"ongoing","heroes":[],"spawned":[],"seed":1,"started":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.pre_raid_ticks, None);
+    }
+
 }

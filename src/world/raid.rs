@@ -36,10 +36,14 @@
 //
 // ## Déroulement
 //
-// - `start()` fait apparaître la vague 1 immédiatement. **Écart documenté** :
-//   Vanilla attend `DEFAULT_PRE_RAID_TICKS` (300 ticks) avant la première
-//   vague ; ce délai de pré-raid n'est pas modélisé (l'API de démarrage et la
-//   sauvegarde existantes supposent une première vague synchrone).
+// - `begin()` arme le raid et démarre le **pré-raid** de
+//   `DEFAULT_PRE_RAID_TICKS` (300 ticks, `P0 = PRE_RAID_TICKS`) avant la
+//   première vague, comme le constructeur Vanilla (`raidCooldownTicks = 300`)
+//   et `Raid.tick` (décrément chaque tick, barre de boss qui se remplit de 0 à
+//   1). C'est le chemin utilisé par le jeu (`App::tick_raids`) et la
+//   sauvegarde (`PreRaidTicks`). `start()` reste une commodité de
+//   test/administration qui saute le pré-raid et fait apparaître la vague 1
+//   immédiatement.
 // - Entre deux vagues : `WAVE_DELAY_TICKS` (300 ticks), barre de boss qui se
 //   remplit pendant l'attente.
 // - Victoire : après la dernière vague, `POST_RAID_TICKS` (40 ticks) puis
@@ -437,7 +441,9 @@ pub struct Raid {
     seed: u64,
     started: bool,
     stopped: bool,
-    next_wave_in: Option<u32>,
+    /// `Raid.raidCooldownTicks` : ticks restants avant la prochaine vague
+    /// (pré-raid initial de 300 ticks, puis 300 ticks entre deux vagues).
+    pre_raid_ticks: u32,
     post_raid_ticks: u32,
     celebration_ticks: u32,
     /// Taille de la vague courante (cavaliers compris), pour la barre.
@@ -477,7 +483,7 @@ impl Raid {
             seed,
             started: false,
             stopped: false,
-            next_wave_in: None,
+            pre_raid_ticks: PRE_RAID_TICKS,
             post_raid_ticks: 0,
             celebration_ticks: 0,
             wave_size: 0,
@@ -590,9 +596,42 @@ impl Raid {
             && self.wave < self.total_waves()
     }
 
-    /// Ticks restants avant la prochaine vague, si une attente est en cours.
+    /// Ticks restants avant la prochaine vague, si une attente est en cours
+    /// (pré-raid initial ou délai entre deux vagues).
     pub fn next_wave_ticks(&self) -> Option<u32> {
-        self.next_wave_in
+        (self.started
+            && !self.stopped
+            && self.status == RaidStatus::Ongoing
+            && self.spawned.is_empty()
+            && self.has_more_waves()
+            && self.pre_raid_ticks > 0)
+            .then_some(self.pre_raid_ticks)
+    }
+
+    /// `Raid.raidCooldownTicks` : ticks restants de pré-raid ou d'entre-vagues.
+    pub fn pre_raid_ticks(&self) -> u32 {
+        self.pre_raid_ticks
+    }
+
+    /// Restaure le compteur de pré-raid/entre-vagues (sauvegarde).
+    pub fn set_pre_raid_ticks(&mut self, ticks: u32) {
+        self.pre_raid_ticks = ticks;
+    }
+
+    /// `Raid.isBetweenWaves` : première vague apparue, tous les raiders morts
+    /// et délai entre vagues en cours.
+    pub fn is_between_waves(&self) -> bool {
+        self.started
+            && !self.stopped
+            && self.status == RaidStatus::Ongoing
+            && self.wave > 0
+            && self.spawned.is_empty()
+            && self.pre_raid_ticks > 0
+    }
+
+    /// `Raid.hasFirstWaveSpawned`.
+    pub fn has_first_wave_spawned(&self) -> bool {
+        self.wave > 0
     }
 
     /// `Raid.hasMoreWaves`.
@@ -600,14 +639,15 @@ impl Raid {
         self.wave < self.total_waves()
     }
 
-    /// Démarre le raid et fait apparaître la vague 1.
+    /// `Raid` créé puis activé : arme le raid et démarre le **pré-raid** de
+    /// [`PRE_RAID_TICKS`] ticks avant la vague 1 (chemin fidèle Vanilla).
     ///
-    /// Renvoie `None` si le niveau de Bad Omen est 0, si la difficulté est
-    /// paisible ou si le raid est déjà terminé. Un raid déjà terminé est
-    /// réinitialisé : `ticks`, `wave`, `heroes` et `spawned` repartent de zéro.
-    pub fn start(&mut self) -> Option<RaidWave> {
+    /// Renvoie `false` si le niveau de Bad Omen est 0 ou la difficulté
+    /// paisible. Un raid déjà terminé est réinitialisé (`ticks`, `wave`,
+    /// `heroes`, `spawned`, RNG de composition/position).
+    pub fn begin(&mut self) -> bool {
         if self.bad_omen_level == 0 || self.total_waves() == 0 {
-            return None;
+            return false;
         }
         self.started = true;
         self.stopped = false;
@@ -616,12 +656,26 @@ impl Raid {
         self.ticks = 0;
         self.heroes.clear();
         self.spawned.clear();
-        self.next_wave_in = None;
+        self.pre_raid_ticks = PRE_RAID_TICKS;
         self.post_raid_ticks = 0;
         self.celebration_ticks = 0;
         self.wave_size = 0;
         self.composition_rng = RaidRng::new(self.seed);
         self.position_rng = RaidRng::new(self.seed ^ 0x5DEECE66D);
+        true
+    }
+
+    /// Démarre le raid et fait apparaître la vague 1 **immédiatement**
+    /// (commodité tests/administration : saute le pré-raid de 300 ticks).
+    ///
+    /// Le chemin de jeu fidèle est [`Raid::begin`] puis [`Raid::tick`].
+    /// Renvoie `None` si le niveau de Bad Omen est 0 ou la difficulté
+    /// paisible.
+    pub fn start(&mut self) -> Option<RaidWave> {
+        if !self.begin() {
+            return None;
+        }
+        self.pre_raid_ticks = 0;
         self.spawn_wave()
     }
 
@@ -701,7 +755,7 @@ impl Raid {
         self.spawned.extend(spawns.iter().cloned());
         self.spawned.extend(passengers.iter().cloned());
         self.wave = wave_no;
-        self.next_wave_in = None;
+        self.pre_raid_ticks = 0;
         self.post_raid_ticks = 0;
         self.wave_size = (spawns.len() + passengers.len()) as u32;
         Some(RaidWave {
@@ -749,24 +803,19 @@ impl Raid {
             return None;
         }
 
-        // Attente entre deux vagues.
-        if let Some(remaining) = self.next_wave_in {
-            if remaining > 1 {
-                self.next_wave_in = Some(remaining - 1);
-            } else {
-                self.next_wave_in = None;
-                if self.spawned.is_empty() && self.wave < self.total_waves() {
-                    return self.spawn_wave();
+        // Pré-raid initial puis délai entre deux vagues
+        // (`Raid.raidCooldownTicks` : décrémenté tant que `i == 0` et qu'il
+        // reste des vagues ; la vague apparaît le tick où le compteur tombe à
+        // 0, comme `shouldSpawnGroup`).
+        if self.spawned.is_empty() && self.has_more_waves() {
+            if self.pre_raid_ticks > 0 {
+                self.pre_raid_ticks -= 1;
+            }
+            if self.pre_raid_ticks == 0 {
+                if let Some(wave) = self.spawn_wave() {
+                    return Some(wave);
                 }
             }
-        }
-
-        // Filet de sécurité : raid chargé avec une vague vide sans délai.
-        if self.next_wave_in.is_none()
-            && self.spawned.is_empty()
-            && self.has_more_waves()
-        {
-            self.next_wave_in = Some(WAVE_DELAY_TICKS);
             return None;
         }
 
@@ -816,7 +865,6 @@ impl Raid {
     /// la barre de boss.
     pub fn stop(&mut self) {
         self.stopped = true;
-        self.next_wave_in = None;
     }
 
     /// Termine le raid avec `status` (Victory ou Loss).
@@ -829,7 +877,6 @@ impl Raid {
             return false;
         }
         self.status = status;
-        self.next_wave_in = None;
         true
     }
 
@@ -871,8 +918,8 @@ impl Raid {
             RaidStatus::Victory => (RAID_BAR_VICTORY.to_string(), 0.0),
             RaidStatus::Loss => (RAID_BAR_DEFEAT.to_string(), 0.0),
             RaidStatus::Ongoing => {
-                if let Some(remaining) = self.next_wave_in {
-                    let done = WAVE_DELAY_TICKS.saturating_sub(remaining);
+                if self.spawned.is_empty() && self.has_more_waves() && self.pre_raid_ticks > 0 {
+                    let done = WAVE_DELAY_TICKS.saturating_sub(self.pre_raid_ticks);
                     (
                         RAID_BAR_NAME.to_string(),
                         (done as f32 / WAVE_DELAY_TICKS as f32).clamp(0.0, 1.0),
@@ -1002,7 +1049,7 @@ impl Raid {
         self.spawned.remove(index);
 
         if self.spawned.is_empty() && self.has_more_waves() {
-            self.next_wave_in = Some(WAVE_DELAY_TICKS);
+            self.pre_raid_ticks = WAVE_DELAY_TICKS;
         }
         false
     }
@@ -1277,7 +1324,49 @@ impl RaidManager {
         self.start_raid_with_difficulty(center, bad_omen_level, Difficulty::Normal, seed)
     }
 
-    /// Démarre un raid avec la difficulté du monde.
+    /// Arme un raid fidèle Vanilla : pré-raid de 300 ticks avant la vague 1
+    /// (la vague est produite plus tard par [`RaidManager::tick_all`]).
+    ///
+    /// Renvoie le nombre total de vagues, ou `None` si le niveau est 0, si la
+    /// difficulté est paisible ou si un raid est déjà actif dans le chunk.
+    pub fn begin_raid_with_difficulty(
+        &mut self,
+        center: Pos,
+        bad_omen_level: u8,
+        difficulty: Difficulty,
+        seed: u64,
+    ) -> Option<u32> {
+        let key = chunk_key(center);
+        if self
+            .raids
+            .get(&key)
+            .is_some_and(|raid| raid.status == RaidStatus::Ongoing && !raid.is_stopped())
+        {
+            return None;
+        }
+        let mut raid = Raid::new_with_difficulty(center, bad_omen_level, difficulty, seed);
+        if !raid.begin() {
+            return None;
+        }
+        let total = raid.total_waves();
+        self.raids.insert(key, raid);
+        Some(total)
+    }
+
+    /// Variante [`BadOmen`] de [`RaidManager::begin_raid_with_difficulty`].
+    pub fn begin_from_bad_omen_with_difficulty(
+        &mut self,
+        center: Pos,
+        omen: BadOmen,
+        difficulty: Difficulty,
+        seed: u64,
+    ) -> Option<u32> {
+        self.begin_raid_with_difficulty(center, omen.level, difficulty, seed)
+    }
+
+    /// Démarre un raid avec la difficulté du monde (vague 1 immédiate,
+    /// commodité tests/administration ; le chemin de jeu est
+    /// [`RaidManager::begin_raid_with_difficulty`]).
     ///
     /// Renvoie la vague 1, ou `None` si le niveau est 0, si la difficulté est
     /// paisible ou si un raid est déjà actif dans le chunk.
@@ -1983,6 +2072,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pre_raid_delay_300_ticks_and_boss_bar() {
+        let mut raid = Raid::new(center(), 1, 0x5EED);
+        assert!(!raid.started());
+        assert!(raid.begin());
+        assert!(raid.started(), "raid armé");
+        assert_eq!(raid.pre_raid_ticks(), PRE_RAID_TICKS);
+        assert!(raid.spawned.is_empty());
+        assert_eq!(raid.boss_bar().name, RAID_BAR_NAME);
+        assert_eq!(raid.boss_bar().progress, 0.0);
+        assert_eq!(raid.next_wave_ticks(), Some(PRE_RAID_TICKS));
+        assert!(!raid.is_between_waves(), "pas de première vague encore");
+        // Les 299 premiers ticks ne font apparaître personne ; la barre se
+        // remplit progressivement (300 - cooldown) / 300.
+        for i in 1..PRE_RAID_TICKS {
+            assert!(raid.tick().is_none(), "tick {i}");
+            assert!(raid.spawned.is_empty());
+            let expected = i as f32 / PRE_RAID_TICKS as f32;
+            assert!(
+                (raid.boss_bar().progress - expected).abs() < 1e-5,
+                "progression tick {i}: {}",
+                raid.boss_bar().progress
+            );
+        }
+        let wave = raid.tick().expect("vague 1 au 300e tick");
+        assert_eq!(wave.wave, 1);
+        assert_eq!(raid.wave, 1);
+        assert_eq!(raid.pre_raid_ticks(), 0);
+        assert!(raid.has_first_wave_spawned());
+        assert_eq!(raid.ticks, PRE_RAID_TICKS);
+        assert_eq!(raid.next_wave_ticks(), None);
+        assert!(!raid.spawned.is_empty());
+    }
+
+    #[test]
+    fn manager_begin_delays_first_wave_until_tick_300() {
+        let mut manager = RaidManager::new();
+        let center = center();
+        assert_eq!(
+            manager.begin_raid_with_difficulty(center, 2, Difficulty::Normal, 11),
+            Some(6),
+            "5 groupes + vague bonus"
+        );
+        assert_eq!(manager.active_count(), 1);
+        assert!(manager
+            .begin_raid_with_difficulty(center, 1, Difficulty::Normal, 12)
+            .is_none(),
+            "même chunk refusé");
+        for _ in 0..PRE_RAID_TICKS - 1 {
+            assert!(manager.tick_all().is_empty());
+        }
+        let waves = manager.tick_all();
+        assert_eq!(waves.len(), 1);
+        assert_eq!(waves[0].0, center);
+        assert_eq!(waves[0].1.wave, 1);
+        assert_eq!(waves[0].1.total_waves, 6);
     }
 
     #[test]

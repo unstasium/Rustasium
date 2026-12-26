@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Raids : pré-raid de 300 ticks fidèle (`Raid.raidCooldownTicks`) et persistance
+- **Raid** (`world/raid.rs`) : remplacement de `next_wave_in` par
+  `pre_raid_ticks` (`raidCooldownTicks`, initialisé à `PRE_RAID_TICKS = 300`
+  comme le constructeur Vanilla). Nouvelle `Raid::begin()` fidèle (arme le
+  raid, pré-raid 300 ticks avant la vague 1) ; `Raid::tick()` décrémente le
+  compteur chaque tick, la barre de boss se remplit `(300 − restant) / 300`, et
+  la vague n'apparaît que lorsque le compteur tombe à 0 (le tick même, comme
+  `shouldSpawnGroup`). Entre deux vagues, la mort du dernier raider remet 300
+  ticks. `start()` reste la commodité test/admin à vague immédiate (utilisée par
+  les tests existants et `App::start_raid_at`), documentée comme telle.
+- **API** : `Raid::pre_raid_ticks`/`set_pre_raid_ticks`,
+  `next_wave_ticks`, `is_between_waves` (`Raid.isBetweenWaves`),
+  `has_first_wave_spawned` ; `RaidManager::begin_raid_with_difficulty` /
+  `begin_from_bad_omen_with_difficulty` renvoient le total de vagues sans
+  synthétiser la première.
+- **Câblage jeu** (`app/mobs.rs::tick_raids`) : le déclenchement par Bad Omen
+  passe par `begin_from_bad_omen_with_difficulty` (événement `Started` immédiat,
+  effacement de l'omen, aucune vague avant 300 ticks) ; la vague 1 est ensuite
+  instanciée par `tick_all` avec `RaidEvent::Wave`.
+- **Sauvegarde** (`saves.rs`) : `SavedRaid.pre_raid_ticks` (optionnel,
+  rétrocompatible) persiste le compteur ; `SavedRaid::apply` réinsère le raid
+  via `begin_raid_with_difficulty` puis restaure le compteur exact. Écart
+  documenté restant : la difficulté n'est pas stockée dans `SavedRaid`
+  (restauration en Normal, comportement précédent).
+- **Tests** : `pre_raid_delay_300_ticks_and_boss_bar`,
+  `manager_begin_delays_first_wave_until_tick_300`,
+  `raid_pre_raid_persiste_et_reprend_au_meme_tick`, adaptations de
+  `raid_triggers_waves_and_ends_with_hero` et
+  `raid_captain_carries_and_drops_ominous_banner` (pré-raid vérifié puis 300
+  ticks) ; suites `raid` (35) et `saves::tests` (56) vertes.
+
 ### Moteur : tables denses du registre de blocs (mesher ×2,2)
 - **Registre de rendu** (`registry.rs`) : `set_registry` construit des tables
   denses indexées par ID de bloc (`DENSE` : drapeaux cube plein/opaque/

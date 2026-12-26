@@ -5677,16 +5677,18 @@ impl App {
                             self.worlds.raid_seed = seed;
                             seed
                         };
-                        if let Some(wave) = self
+                        if let Some(total_waves) = self
                             .worlds
                             .raids
-                            .start_from_bad_omen_with_difficulty(center, omen, difficulty, seed)
+                            .begin_from_bad_omen_with_difficulty(center, omen, difficulty, seed)
                         {
-                            self.spawn_raid_wave(&wave);
+                            // Pré-raid de 300 ticks (Vanilla `raidCooldownTicks =
+                            // 300`) : la vague 1 est instanciée par `tick_all`
+                            // plus bas quand le compteur retombe à 0.
                             self.worlds.raid_events.push(RaidEvent::Started {
                                 center: [center.x, center.y, center.z],
                                 level,
-                                total_waves: wave.total_waves,
+                                total_waves,
                             });
                             // L'effet est consommé par le raid.
                             self.worlds.bad_omen = 0;
@@ -11009,6 +11011,17 @@ mod tests {
         app.worlds.difficulty = 2; // NORMAL : un raid démarre
         app.worlds.bad_omen = 1;
         app.update_mobs();
+        assert_eq!(app.worlds.raids.active_count(), 1, "raid armé");
+        assert!(
+            !app.mobs.iter().any(|mob| mob.raid),
+            "pré-raid de 300 ticks : aucune vague avant le délai"
+        );
+        for _ in 0..crate::world::raid::PRE_RAID_TICKS {
+            app.update_mobs();
+            if app.mobs.iter().any(|mob| mob.raid) {
+                break;
+            }
+        }
         let captains: Vec<usize> = app
             .mobs
             .iter()
@@ -11174,15 +11187,26 @@ mod tests {
         app.update_mobs();
         assert_eq!(app.worlds.raids.active_count(), 1, "raid démarré");
         assert!(
-            app.mobs.iter().any(|m| m.raid),
-            "première vague instanciée via les mobs normaux"
-        );
-        assert!(
             app.worlds
                 .raid_events
                 .iter()
                 .any(|e| matches!(e, RaidEvent::Started { .. })),
             "événement Started exposé"
+        );
+        // Pré-raid Vanilla : `raidCooldownTicks = 300`, aucune vague avant.
+        assert!(
+            !app.mobs.iter().any(|m| m.raid),
+            "aucune vague pendant le pré-raid"
+        );
+        for _ in 0..crate::world::raid::PRE_RAID_TICKS {
+            app.update_mobs();
+            if app.mobs.iter().any(|m| m.raid) {
+                break;
+            }
+        }
+        assert!(
+            app.mobs.iter().any(|m| m.raid),
+            "première vague instanciée après 300 ticks via les mobs normaux"
         );
 
         let mut victory = false;
