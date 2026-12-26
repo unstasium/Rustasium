@@ -686,6 +686,22 @@ impl App {
                             .sync_absorption_effect(&self.worlds.effects);
                     }
                 }
+                // `IllusionerBlindnessSpellGoal.performSpellCasting` (l. 189) :
+                // Cécité 400 ticks appliquée à la cible joueur.
+                if let Some(duration) = mob.take_pending_player_blindness_ticks() {
+                    if targetable {
+                        self.worlds.effects.add(crate::entity::effect::ActiveEffect {
+                            id: "minecraft:blindness".to_string(),
+                            amplifier: 0,
+                            duration,
+                            ambient: false,
+                            show_particles: true,
+                            show_icon: true,
+                        });
+                        self.player_health
+                            .sync_absorption_effect(&self.worlds.effects);
+                    }
+                }
                 // Morsure d'araignée des cavernes (`CaveSpider.doHurtTarget`,
                 // l. 30-49) : Poison 7 s (Normal) / 15 s (Hard), 0 sinon.
                 if targetable && !invulnerable {
@@ -3568,7 +3584,7 @@ impl App {
             if is_name_tag {
                 if let Some(name) = name_tag_meta.as_deref() {
                     let mob = &mut self.mobs[i];
-                    mob.custom_name = Some(name.to_string());
+                    mob.set_custom_name(Some(name.to_string()));
                     mob.persistence_required = true;
                     if self.inventory.slots[slot].count > 1 {
                         self.inventory.slots[slot].count -= 1;

@@ -2229,7 +2229,21 @@ fn write_breeding_state_nbt(nbt: &mut Tag, mob: &Mob) {
 /// `Invulnerable`.
 pub fn apply_entity_base_nbt(raw: &Tag, mob: &mut Mob) {
     if let Some(name) = raw.get("CustomName").and_then(Tag::as_str) {
-        mob.custom_name = Some(crate::minecraft_data::component_plain_text(name));
+        mob.set_custom_name(Some(crate::minecraft_data::component_plain_text(name)));
+    }
+    // `Vindicator.readAdditionalSaveData` (Vindicator.java:136-142).
+    if raw.get("Johnny").is_some() {
+        if let Some(v) = raw.get("Johnny").and_then(nbt_bool) {
+            if v && mob.kind == MobKind::Vindicator {
+                mob.is_johnny = true;
+            }
+        }
+    }
+    // `SpellcasterIllager.readAdditionalSaveData` (l. 33-36).
+    if let Some(ticks) = raw.get("SpellTicks").and_then(|t| t.as_i32()) {
+        if let Some(st) = mob.evoker.as_mut() {
+            st.spell_ticks = ticks.max(0);
+        }
     }
     if let Some(flag) = raw.get("CustomNameVisible").and_then(nbt_bool) {
         mob.custom_name_visible = flag;
@@ -2953,6 +2967,16 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
         nbt.set("NoAI", Tag::Byte(1));
     } else {
         nbt.remove("NoAI");
+    }
+    // `Vindicator.addAdditionalSaveData` (Vindicator.java:116-122) et
+    // `SpellcasterIllager.addAdditionalSaveData` (l. 38-41).
+    if mob.is_johnny {
+        nbt.set("Johnny", Tag::Byte(1));
+    } else {
+        nbt.remove("Johnny");
+    }
+    if let Some(st) = mob.evoker.as_ref() {
+        nbt.set("SpellTicks", Tag::Int(st.spell_ticks));
     }
     // `Entity.addAdditionalSaveData` : `Glowing` / `Invulnerable` seulement
     // s'ils sont vrais.
@@ -4765,6 +4789,39 @@ mod tests {
             renamed_out.get("CustomName").and_then(Tag::as_str),
             Some("{\"text\":\"Chef\"}")
         );
+    }
+
+    /// `Vindicator` Johnny (`Johnny` NBT + nom) et `SpellTicks` de
+    /// `SpellcasterIllager` (Evoker/Illusioner) : import et export Java.
+    #[test]
+    fn vindicator_johnny_et_spell_ticks_roundtrip() {
+        assert!(data(), "données Prismarine requises");
+        let raw = Tag::Compound(vec![
+            (
+                "CustomName".to_string(),
+                Tag::String("{\"text\":\"Johnny\"}".to_string()),
+            ),
+            ("Johnny".to_string(), Tag::Byte(1)),
+            ("SpellTicks".to_string(), Tag::Int(7)),
+        ]);
+        let mut vindicator = mob_of(MobKind::Vindicator);
+        apply_variant_nbt(&raw, &mut vindicator);
+        assert_eq!(vindicator.custom_name.as_deref(), Some("Johnny"));
+        assert!(vindicator.is_johnny);
+        let out = mob_entity_nbt(None, uuid_from_parts(9, 8, 7, 6), &vindicator);
+        assert_eq!(out.get("Johnny"), Some(&Tag::Byte(1)));
+
+        let mut illusioner = mob_of(MobKind::Illusioner);
+        apply_variant_nbt(&raw, &mut illusioner);
+        assert_eq!(
+            illusioner.evoker.as_ref().map(|st| st.spell_ticks),
+            Some(7)
+        );
+        let out = mob_entity_nbt(None, uuid_from_parts(9, 8, 7, 5), &illusioner);
+        assert_eq!(out.get("SpellTicks"), Some(&Tag::Int(7)));
+        // Vindicator n'est pas un SpellcasterIllager : pas de SpellTicks.
+        let plain = mob_entity_nbt(None, uuid_from_parts(9, 8, 7, 4), &vindicator);
+        assert!(plain.get("SpellTicks").is_none());
     }
 
     /// 6. `new_mob_nbt` : listes d'équipement vides + chances de drop.

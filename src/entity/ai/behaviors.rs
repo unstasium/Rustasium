@@ -1298,6 +1298,7 @@ pub fn follow_range(kind: MobKind) -> f32 {
         MobKind::Wither => 40.0,
         MobKind::Vindicator => 12.0, // Vindicator.java:1953
         MobKind::Evoker => 12.0,   // Evoker.java:1370
+        MobKind::Illusioner => 18.0, // Illusioner.java:78
         _ => 16.0,
     }
 }

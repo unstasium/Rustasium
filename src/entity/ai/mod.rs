@@ -143,8 +143,9 @@
 //     crachat de lama accepte un monstre via `llama_spit_from_mob_at`),
 //     projectiles de shulker vers un mob (`HurtByTargetGoal` non joueur),
 //     cibles conditionnelles de Fox/Rabbit tueur, `VexCopyOwnerTargetGoal`,
-//     `NearestHealableRaiderTargetGoal` (raids), `VindicatorJohnnyAttackGoal`
-//     (nom personnalisé), `ShulkerDefenseAttackGoal` (équipes), Brains ;
+//     `NearestHealableRaiderTargetGoal` (raids), `ShulkerDefenseAttackGoal`
+//     (équipes, jamais ciblé) ; `VindicatorJohnnyAttackGoal` est porté via
+//     `NearestSpec::johnny_only` (`Mob::is_johnny`, nom « Johnny ») ;
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
 //     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`,
 //     `FollowMobGoal`), lit, commerce, jardinage,

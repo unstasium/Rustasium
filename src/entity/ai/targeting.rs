@@ -67,10 +67,12 @@
 //   - `EndermanLookForPlayerGoal` : le délai `aggroTime` de 5 ticks après
 //     début du regard est déjà porté par `AiState::stare_ticks` (compteur du
 //     tick d'enderman) ; le but de ciblage utilise ce prédicat ;
-//   - `VindicatorJohnnyAttackGoal` (nom « Johnny ») et les cibles Fox
-//     (`DefendTrustedTargetGoal`, lapins/poissons) dépendent du nom/confiance
-//     non modélisés ; `ShulkerDefenseAttackGoal` exige une équipe (jamais
-//     ciblé ici) ;
+//   - `VindicatorJohnnyAttackGoal` est porté par `NearestSpec::johnny_only`
+//     (nom « Johnny », NBT `Johnny`) ; `LivingEntity::attackable` est vrai
+//     pour tous les mobs du moteur (l'ArmorStand n'est pas un `EntitySnapshot`)
+//     ; les cibles Fox (`DefendTrustedTargetGoal`, lapins/poissons) dépendent
+//     de la confiance non modélisée ; `ShulkerDefenseAttackGoal` exige une
+//     équipe (jamais ciblé ici) ;
 //   - `OwnerHurtTargetGoal` lit `AiState::owner_last_hurt_mob` (mémoire du
 //     propriétaire miroitée sur chaque animal apprivoisé par
 //     `app/gameplay.rs` au coup de mêlée, faute d'identité du joueur dans
@@ -774,6 +776,9 @@ pub struct NearestSpec {
     pub predicate: TargetPredicate,
     /// `NonTameRandomTargetGoal` : inactif si apprivoisé (`isTame()`).
     pub non_tame: bool,
+    /// `VindicatorJohnnyAttackGoal` : but actif seulement si le vindicator est
+    /// « Johnny » (Vindicator.java:211-213).
+    pub johnny_only: bool,
     pub extra: NearestExtra,
 }
 
@@ -788,6 +793,7 @@ impl NearestSpec {
             follow_factor: 1.0,
             predicate: TargetPredicate::Any,
             non_tame: false,
+            johnny_only: false,
             extra: NearestExtra::None,
         }
     }
@@ -824,6 +830,11 @@ impl NearestSpec {
 
     pub const fn non_tame(mut self, non_tame: bool) -> Self {
         self.non_tame = non_tame;
+        self
+    }
+
+    pub const fn johnny_only(mut self) -> Self {
+        self.johnny_only = true;
         self
     }
 

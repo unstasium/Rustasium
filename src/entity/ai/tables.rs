@@ -378,9 +378,9 @@ const RAVAGER: &[GoalSpec] = &[
 ];
 
 /// Vindicator.java:61-... `VindicatorBreakDoorGoal` 1 et `RaiderOpenDoorGoal`
-/// 2 portés par la casse/ouverture de porte de `MeleeAttack` (hard) ; non
-/// portables : HoldGroundAttackGoal 3, LookAtPlayerGoal<Mob> 10,
-/// VindicatorJohnnyAttackGoal 4, sélecteurs de cible.
+/// 2 portés par la casse/ouverture de porte de `MeleeAttack` (hard) ;
+/// `VindicatorJohnnyAttackGoal` 4 est dans le `targetSelector` ; non portables :
+/// HoldGroundAttackGoal 3, LookAtPlayerGoal<Mob> 10.
 const VINDICATOR: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(4, Goal::MeleeAttack),
@@ -410,9 +410,12 @@ const EVOKER: &[GoalSpec] = &[
     g(9, Goal::LookAtPlayer),
 ];
 
-/// Illusioner.java:61-78. Non portables : SpellcasterCastingSpellGoal 1,
-/// IllusionerMirrorSpellGoal 4, IllusionerBlindnessSpellGoal 5,
-/// RangedBowAttackGoal 6 (arc), LookAtPlayerGoal<Mob> 10.
+/// Illusioner.java:61-78. Les sorts (`SpellcasterCastingSpellGoal` 1,
+/// `IllusionerMirrorSpellGoal` 4, `IllusionerBlindnessSpellGoal` 5) et
+/// `RangedBowAttackGoal` 6 (arc) sont portés par l'automate dédié
+/// `Mob::tick_illusioner`/`Mob::ranged_attack_tick` ; `Float` 0, `Wander` 8 et
+/// `LookAtPlayer` 9 restent dans le sélecteur générique. Non portable :
+/// `LookAtPlayerGoal<Mob>` 10.
 const ILLUSIONER: &[GoalSpec] = &[
     g(0, Goal::Float),
     g(8, Goal::Wander),
@@ -1329,7 +1332,10 @@ const T_PILLAGER: &[TargetGoalSpec] = &[
     ),
 ];
 
-/// Vindicator.java:68-71 (+ Johnny 4 non porté : nom personnalisé absent).
+/// Vindicator.java:68-71 : 1 HurtBy(Raider).alert, 2 Nearest<Player>(true),
+/// 3 Nearest<AbstractVillager>(true) / Nearest<IronGolem>(true),
+/// 4 `VindicatorJohnnyAttackGoal` (`Nearest<LivingEntity>(0, true, true,
+/// LivingEntity::attackable)` actif seulement si `isJohnny`).
 const T_VINDICATOR: &[TargetGoalSpec] = &[
     tg(1, TargetGoalKind::HurtBy(hurt_ignore_raiders_alert())),
     tg(2, TargetGoalKind::Nearest(nearest_player(true))),
@@ -1343,6 +1349,16 @@ const T_VINDICATOR: &[TargetGoalSpec] = &[
         3,
         TargetGoalKind::Nearest(
             NearestSpec::new(TargetClass::IronGolem).must_see(true),
+        ),
+    ),
+    tg(
+        4,
+        TargetGoalKind::Nearest(
+            NearestSpec::new(TargetClass::LivingEntity)
+                .interval(0)
+                .must_see(true)
+                .must_reach(true)
+                .johnny_only(),
         ),
     ),
 ];

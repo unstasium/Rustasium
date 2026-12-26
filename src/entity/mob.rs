@@ -1364,6 +1364,26 @@ pub const EVOKER_FANGS_DAMAGE: f32 = 6.0;
 pub const SPELL_SUMMON_VEX: u8 = 1;
 pub const SPELL_FANGS: u8 = 2;
 pub const SPELL_WOLOLO: u8 = 3;
+/// `SpellcasterIllager.IllagerSpell` : `DISAPPEAR` (4) et `BLINDNESS` (5),
+/// utilisés par l'Illusioner (SpellcasterIllager.java:99-104).
+pub const SPELL_DISAPPEAR: u8 = 4;
+pub const SPELL_BLINDNESS: u8 = 5;
+
+/// `Illusioner.registerGoals` (Illusioner.java:59) :
+/// `new RangedBowAttackGoal<>(this, 0.5D, 20, 15.0F)`.
+pub const ILLUSIONER_BOW_SPEED: f32 = 0.5;
+pub const ILLUSIONER_BOW_INTERVAL: i32 = 20;
+pub const ILLUSIONER_ATTACK_RADIUS: f32 = 15.0;
+/// `Illusioner.IllusionerMirrorSpellGoal` (Illusioner.java:196-224) :
+/// `getCastingTime` 20, `getCastingInterval` 340, invisibilité 1200 ticks.
+pub const ILLUSIONER_MIRROR_CAST_TICKS: i32 = 20;
+pub const ILLUSIONER_MIRROR_INTERVAL: i32 = 340;
+pub const ILLUSIONER_INVISIBILITY_DURATION: i32 = 1200;
+/// `Illusioner.IllusionerBlindnessSpellGoal` (Illusioner.java:166-194) :
+/// `getCastingTime` 20, `getCastingInterval` 180, cécité 400 ticks (Hard).
+pub const ILLUSIONER_BLINDNESS_CAST_TICKS: i32 = 20;
+pub const ILLUSIONER_BLINDNESS_INTERVAL: i32 = 180;
+pub const ILLUSIONER_BLINDNESS_DURATION: i32 = 400;
 
 /// `Vex.createAttributes` : ATTACK_DAMAGE 4 (Vex.java:102) ; PV 14.
 pub const VEX_ATTACK_DAMAGE: f32 = 4.0;
@@ -1449,6 +1469,12 @@ pub struct EvokerState {
     /// Index du mouton bleu ciblé (`Evoker.wololoTarget`), choisi par
     /// `ai::assign_evoker_context`.
     pub wololo_target: Option<usize>,
+    /// Illusioner : prochains ticks des sorts miroir (340) et cécité (180)
+    /// (`IllusionerMirrorSpellGoal`/`IllusionerBlindnessSpellGoal`).
+    pub next_mirror: i32,
+    pub next_blindness: i32,
+    /// Illusioner : dernière cible de cécité (`lastTargetId`, Illusioner.java:168).
+    pub last_blindness_target: Option<super::ai::entity_view::EntityId>,
 }
 
 /// État du Vex : origine liée, durée de vie limitée, charge.
@@ -4220,6 +4246,9 @@ pub struct Mob {
     /// `Entity.customName` : nom personnalisé (texte brut du composant,
     /// NBT `CustomName` JSON) ; `None` = aucun nom.
     pub custom_name: Option<String>,
+    /// `Vindicator.isJohnny` (NBT `Johnny`) : nommé « Johnny » (une fois
+    /// vrai, reste vrai comme `Vindicator.setCustomName`, Vindicator.java:146-152).
+    pub is_johnny: bool,
     /// `Entity.customNameVisible` (NBT `CustomNameVisible`). Un mob vivant
     /// affiche son nom dès qu'il en a un (`LivingEntityRenderer.shouldShowName`
     /// ne consulte pas ce drapeau), mais le champ est conservé pour le NBT.
@@ -4499,7 +4528,8 @@ pub struct Mob {
     pub skeleton_trap: bool,
     /// `SkeletonHorse.trapTime` (NBT `SkeletonTrapTime`, 18 000 ticks max).
     pub skeleton_trap_time: i32,
-    /// État `SpellcasterIllager` de l'Evoker (`None` pour les autres espèces).
+    /// État `SpellcasterIllager` de l'Evoker **et de l'Illusioner**
+    /// (`None` pour les autres espèces).
     pub evoker: Option<EvokerState>,
     /// État du Vex (`None` pour les autres espèces).
     pub vex: Option<VexState>,
@@ -4540,6 +4570,10 @@ pub struct Mob {
     /// `ElderGuardian.customServerAiStep` : effet `DIG_SLOWDOWN` à appliquer
     /// au joueur (survie/aventure, ≤ 50 blocs) — consommé par l'app.
     pub pending_elder_guardian_curse: bool,
+    /// Illusioner : durée de cécité à appliquer au joueur ce tick
+    /// (`IllusionerBlindnessSpellGoal.performSpellCasting`, 400 ticks) —
+    /// consommé par `app::mobs::update_mobs`.
+    pub pending_player_blindness_ticks: i32,
     /// Particules à émettre ce tick par l'app.
     pub pending_particles: Vec<MobParticle>,
     /// Mouton bleu à teindre en rouge (`wololoTarget`) : index dans `self.mobs`.
@@ -6482,6 +6516,10 @@ impl Mob {
                 if spec.non_tame && self.tame {
                     return false;
                 }
+                // `VindicatorJohnnyAttackGoal.canUse` (Vindicator.java:211-213).
+                if spec.johnny_only && !(self.kind == MobKind::Vindicator && self.is_johnny) {
+                    return false;
+                }
                 if !self.nearest_extra_allows(&spec, world, view, difficulty) {
                     return false;
                 }
@@ -7006,6 +7044,7 @@ impl Mob {
             horizontal_collision: false,
             no_gravity: false,
             custom_name: None,
+            is_johnny: false,
             custom_name_visible: false,
             silent: false,
             no_ai: false,
@@ -7145,7 +7184,7 @@ impl Mob {
             horse_jumping: false,
             skeleton_trap: false,
             skeleton_trap_time: 0,
-            evoker: (kind == MobKind::Evoker).then(EvokerState::default),
+            evoker: matches!(kind, MobKind::Evoker | MobKind::Illusioner).then(EvokerState::default),
             vex: (kind == MobKind::Vex).then(VexState::default),
             witch: (kind == MobKind::Witch).then(WitchState::default),
             ravager: (kind == MobKind::Ravager).then(RavagerState::default),
@@ -7163,6 +7202,7 @@ impl Mob {
             pending_puffer_attacks: Vec::new(),
             pending_player_puffer_sting: false,
             pending_elder_guardian_curse: false,
+            pending_player_blindness_ticks: 0,
             pending_particles: Vec::new(),
             pending_wololo_target: None,
             stuck_speed_multiplier: Vector3::new(0.0, 0.0, 0.0),
@@ -7306,6 +7346,21 @@ impl Mob {
                 // `PiglinBrute.populateDefaultEquipmentSlots` (l. 55-57) :
                 // hache en or systématique en main principale.
                 if let Some(stack) = item_stack_by_name("golden_axe", 1) {
+                    self.equipment.main_hand.stack = stack;
+                }
+            }
+            MobKind::Vindicator => {
+                // `Vindicator.populateDefaultEquipmentSlots` (l. 124-128) :
+                // hache en fer hors raid (les raiders reçoivent
+                // `applyRaidBuffs` à la création de la vague).
+                if let Some(stack) = item_stack_by_name("iron_axe", 1) {
+                    self.equipment.main_hand.stack = stack;
+                }
+            }
+            MobKind::Illusioner => {
+                // `Illusioner.finalizeSpawn` (l. 82-85) : arc en main
+                // principale.
+                if let Some(stack) = item_stack_by_name("bow", 1) {
                     self.equipment.main_hand.stack = stack;
                 }
             }
@@ -9523,6 +9578,19 @@ impl Mob {
         self.absorption_effect_amplifier = new;
     }
 
+    /// `Entity.setCustomName` + `Vindicator.setCustomName`
+    /// (Vindicator.java:146-152) : un vindicator nommé « Johnny » devient
+    /// Johnny de façon définitive.
+    pub fn set_custom_name(&mut self, name: Option<String>) {
+        if self.kind == MobKind::Vindicator
+            && !self.is_johnny
+            && name.as_deref() == Some("Johnny")
+        {
+            self.is_johnny = true;
+        }
+        self.custom_name = name;
+    }
+
     /// `LivingEntity.addEffect(MobEffectInstance)`.
     pub fn add_effect(&mut self, effect: ActiveEffect) {
         if !self.can_be_affected(&effect.id) {
@@ -10110,6 +10178,10 @@ impl Mob {
         match self.kind {
             MobKind::Evoker => {
                 special_ai = self.tick_evoker(world, player);
+                special_freeze = special_ai;
+            }
+            MobKind::Illusioner => {
+                special_ai = self.tick_illusioner(world, player, difficulty);
                 special_freeze = special_ai;
             }
             MobKind::Witch => {
@@ -10804,6 +10876,12 @@ impl Mob {
     /// blocs au tick d'effet, l'app applique `DIG_SLOWDOWN` (survie/aventure).
     pub fn take_pending_elder_guardian_curse(&mut self) -> bool {
         std::mem::take(&mut self.pending_elder_guardian_curse)
+    }
+
+    /// Durée de cécité à appliquer au joueur ce tick (`None` si aucune).
+    pub fn take_pending_player_blindness_ticks(&mut self) -> Option<i32> {
+        let ticks = std::mem::take(&mut self.pending_player_blindness_ticks);
+        (ticks > 0).then_some(ticks)
     }
 
     /// Clone de shulker demandé par `hitByShulkerBullet` (position d'origine),
@@ -18610,6 +18688,16 @@ impl Mob {
                 nbt.remove("CannotBeHunted");
             }
         }
+        // `Vindicator.addAdditionalSaveData` (Vindicator.java:116-122).
+        if self.is_johnny {
+            nbt.set("Johnny", Tag::Byte(1));
+        } else {
+            nbt.remove("Johnny");
+        }
+        // `SpellcasterIllager.addAdditionalSaveData` (l. 38-41).
+        if let Some(st) = self.evoker.as_ref() {
+            nbt.set("SpellTicks", Tag::Int(st.spell_ticks));
+        }
         // `Piglin.addAdditionalSaveData` (Piglin.java:83-94).
         if self.kind == MobKind::Piglin {
             if self.baby {
@@ -18657,6 +18745,21 @@ impl Mob {
         }
         if let Some(v) = raw.get("PersistenceRequired").and_then(|t| t.as_i8()) {
             self.persistence_required = v != 0;
+        }
+        // `Vindicator.readAdditionalSaveData` (Vindicator.java:136-142) :
+        // `if (tag.contains("Johnny", 99)) isJohnny = tag.getBoolean("Johnny")`.
+        if raw.get("Johnny").is_some() {
+            if let Some(v) = raw.get("Johnny").and_then(|t| t.as_i8()) {
+                if v != 0 && self.kind == MobKind::Vindicator {
+                    self.is_johnny = true;
+                }
+            }
+        }
+        // `SpellcasterIllager.readAdditionalSaveData` (l. 33-36).
+        if let Some(st) = self.evoker.as_mut() {
+            if let Some(ticks) = raw.get("SpellTicks").and_then(|t| t.as_i32()) {
+                st.spell_ticks = ticks.max(0);
+            }
         }
         // `Bat.readAdditionalSaveData` (Bat.java:183-186) : `BatFlags`.
         if let Some(bat) = self.bat.as_mut() {
@@ -18832,7 +18935,10 @@ impl Mob {
 
     /// Le mob tire-t-il à distance (`RangedAttackMob`) ?
     fn is_ranged_attacker(&self) -> bool {
-        matches!(self.kind, MobKind::Skeleton | MobKind::Stray)
+        matches!(
+            self.kind,
+            MobKind::Skeleton | MobKind::Stray | MobKind::Illusioner
+        )
     }
 
     // ── Evoker (`Evoker.java` / `SpellcasterIllager.java`) ──────────────────
@@ -18843,6 +18949,8 @@ impl Mob {
             SPELL_SUMMON_VEX => (0.7, 0.7, 0.8),
             SPELL_FANGS => (0.4, 0.3, 0.35),
             SPELL_WOLOLO => (0.7, 0.5, 0.2),
+            SPELL_DISAPPEAR => (0.3, 0.3, 0.8),
+            SPELL_BLINDNESS => (0.1, 0.1, 0.2),
             _ => (0.0, 0.0, 0.0),
         }
     }
@@ -18969,6 +19077,122 @@ impl Mob {
             self.pending_sounds.push("entity.evoker.prepare_wololo");
             self.evoker = Some(st);
             return true;
+        }
+        self.evoker = Some(st);
+        false
+    }
+
+    /// Automate de l'Illusioner (`Illusioner.java` / `SpellcasterIllager.java`).
+    /// Retourne `true` quand le mob est immobilisé ce tick (incantation en
+    /// cours) : miroir (invisibilité 1200 ticks, priorité 4), cécité (400
+    /// ticks, Hard uniquement et une fois par cible, priorité 5). Hors
+    /// incantation, le tir à l'arc (`RangedBowAttackGoal`, priorité 6) est
+    /// assuré par [`Mob::ranged_attack_tick`].
+    ///
+    /// Écarts documentés : les 4 illusions client (`clientSideIllusionOffsets`)
+    /// et les particules `CLOUD`/son `entity.illusioner.mirror_move` de
+    /// `Illusioner.aiStep` côté client ne sont pas rendus.
+    fn tick_illusioner(
+        &mut self,
+        _world: &World,
+        player: Option<&PlayerPhysics>,
+        difficulty: i32,
+    ) -> bool {
+        let Some(mut st) = self.evoker else {
+            return false;
+        };
+        // `SpellcasterIllager.customServerAiStep` : --spellCastingTickCount.
+        if st.spell_ticks > 0 {
+            st.spell_ticks -= 1;
+        }
+        let mut casting = st.spell_ticks > 0;
+        // `SpellcasterUseSpellGoal.tick` : --attackWarmupDelay puis sort.
+        if st.warmup > 0 {
+            st.warmup -= 1;
+            if st.warmup == 0 {
+                match st.current_spell {
+                    SPELL_DISAPPEAR => {
+                        // `performSpellCasting` : Invisibilité 1200 ticks.
+                        self.add_effect(ActiveEffect {
+                            id: "minecraft:invisibility".to_string(),
+                            amplifier: 0,
+                            duration: ILLUSIONER_INVISIBILITY_DURATION,
+                            ambient: false,
+                            show_particles: true,
+                            show_icon: true,
+                        });
+                        // `getCastingSoundEvent` : ILLUSIONER_CAST_SPELL.
+                        self.push_sound_event("entity.illusioner.cast_spell", 1.0, 1.0);
+                    }
+                    SPELL_BLINDNESS => {
+                        // `performSpellCasting` : Cécité 400 ticks sur la cible.
+                        if player.is_some() {
+                            self.pending_player_blindness_ticks =
+                                ILLUSIONER_BLINDNESS_DURATION;
+                        }
+                        self.push_sound_event("entity.illusioner.cast_spell", 1.0, 1.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        casting |= st.warmup > 0;
+        // `SpellcasterIllager.tick` (l. 76-90) : particules ENTITY_EFFECT aux
+        // deux épaules, couleur du sort.
+        if casting {
+            let rad =
+                self.yaw.to_radians() + (self.age_ticks as f32 * 0.6662).cos() * 0.25;
+            let (c, s) = (rad.cos() * 0.6, rad.sin() * 0.6);
+            let color = Self::spell_color_packed(st.current_spell);
+            for dx in [-c, c] {
+                self.pending_particles.push(MobParticle {
+                    kind: MobParticleKind::EntityEffect,
+                    position: Vector3::new(
+                        self.position.x + dx,
+                        self.position.y + 1.8,
+                        self.position.z + if dx < 0.0 { -s } else { s },
+                    ),
+                    color,
+                    velocity: Vector3::new(0.0, 0.0, 0.0),
+                });
+            }
+            self.evoker = Some(st);
+            return true;
+        }
+        // `SpellcasterUseSpellGoal.canUse` : cible vivante à portée, pas
+        // d'incantation en cours, `tickCount >= nextAttackTickCount`.
+        let in_range = player
+            .map(|p| self.distance_to_player(p) <= ai::follow_range(self.kind))
+            .unwrap_or(false);
+        if in_range {
+            // Priorité 4 : `IllusionerMirrorSpellGoal`, seulement sans
+            // Invisibilité active.
+            if self.age_ticks >= st.next_mirror
+                && !self.has_effect("minecraft:invisibility")
+            {
+                st.current_spell = SPELL_DISAPPEAR;
+                st.warmup = ILLUSIONER_MIRROR_CAST_TICKS - 1;
+                st.spell_ticks = ILLUSIONER_MIRROR_CAST_TICKS - 1;
+                st.next_mirror = self.age_ticks + ILLUSIONER_MIRROR_INTERVAL;
+                self.push_sound_event("entity.illusioner.prepare_mirror", 1.0, 1.0);
+                self.evoker = Some(st);
+                return true;
+            }
+            // Priorité 5 : `IllusionerBlindnessSpellGoal`, difficulté > Normal
+            // (`isHarderThan(NORMAL.ordinal())`) et nouvelle cible.
+            if difficulty >= 3
+                && self.age_ticks >= st.next_blindness
+                && st.last_blindness_target != Some(super::ai::entity_view::EntityId::PLAYER)
+            {
+                st.current_spell = SPELL_BLINDNESS;
+                st.warmup = ILLUSIONER_BLINDNESS_CAST_TICKS - 1;
+                st.spell_ticks = ILLUSIONER_BLINDNESS_CAST_TICKS - 1;
+                st.next_blindness = self.age_ticks + ILLUSIONER_BLINDNESS_INTERVAL;
+                st.last_blindness_target = Some(super::ai::entity_view::EntityId::PLAYER);
+                self.push_sound_event("entity.illusioner.prepare_blindness", 1.0, 1.0);
+                self.evoker = Some(st);
+                return true;
+            }
         }
         self.evoker = Some(st);
         false
@@ -19875,13 +20099,34 @@ impl Mob {
         // `flag` (ligne de vue) toujours vrai → `++seeTime` (l. 69-79).
         self.ai.ranged.see_time += 1;
 
-        let radius_sq = RANGED_BOW_RADIUS * RANGED_BOW_RADIUS;
+        // Paramètres du `RangedBowAttackGoal` : squelette/stray vitesse 1.0,
+        // intervalle 40 (20 en Hard, `AbstractSkeleton.reassessWeaponGoal`),
+        // portée 15 ; Illusioner vitesse 0.5, intervalle 20, portée 15
+        // (`Illusioner.registerGoals`, Illusioner.java:59).
+        let (bow_speed, bow_interval, bow_radius) = if self.kind == MobKind::Illusioner {
+            (
+                ILLUSIONER_BOW_SPEED,
+                ILLUSIONER_BOW_INTERVAL,
+                ILLUSIONER_ATTACK_RADIUS,
+            )
+        } else {
+            (
+                RANGED_BOW_SPEED,
+                if difficulty >= 3 {
+                    RANGED_BOW_INTERVAL / 2
+                } else {
+                    RANGED_BOW_INTERVAL
+                },
+                RANGED_BOW_RADIUS,
+            )
+        };
+        let radius_sq = bow_radius * bow_radius;
         if d2 <= radius_sq && self.ai.ranged.see_time >= RANGED_BOW_SEE_TICKS {
             // À portée et vue stable : la navigation s'arrête, strafe (l. 81-83).
             self.ai.nav.stop();
             self.ai.ranged.strafing_time += 1;
         } else {
-            let speed = self.kind.speed() * RANGED_BOW_SPEED;
+            let speed = self.kind.speed() * bow_speed;
             if !self.follow_target(world, target, speed) {
                 self.steer_directly(target, speed);
             }
@@ -19937,13 +20182,17 @@ impl Mob {
             if self.ai.ranged.charge_ticks >= RANGED_BOW_CHARGE_TICKS {
                 self.ai.ranged.charging = false;
                 self.ai.ranged.charge_ticks = 0;
-                self.ai.ranged.attack_time = RANGED_BOW_INTERVAL;
+                self.ai.ranged.attack_time = bow_interval;
                 // `performRangedAttack` : l'état du PRNG est copié (le tireur
                 // est emprunté en lecture par `arrow_from_mob`).
                 let mut rng = self.rng;
                 let arrow = Projectile::arrow_from_mob(self, p, difficulty, &mut rng);
                 self.rng = rng;
                 self.ai.pending_projectile = Some(arrow);
+                // `Illusioner.performRangedAttack` : `SKELETON_SHOOT` (pitch
+                // `1 / (rand × 0.4 + 0.8)`), identique au squelette.
+                let pitch = 1.0 / (rand01(&mut self.rng) * 0.4 + 0.8);
+                self.push_sound_event("entity.skeleton.shoot", 1.0, pitch);
             }
         } else {
             self.ai.ranged.attack_time -= 1;
@@ -26231,7 +26480,7 @@ impl Mob {
         // (`RangedBowAttackGoal.java:81/117`, `RangedAttackGoal.java:81`).
         let look_at_player =
             ((self.ai.ranged.engaged && self.ai.snow_golem_target.is_none()) && player.is_some())
-            || (self.kind == MobKind::Evoker
+            || (matches!(self.kind, MobKind::Evoker | MobKind::Illusioner)
                 && self
                     .evoker
                     .map(|e| e.spell_ticks > 0 || e.warmup > 0)
@@ -27008,7 +27257,13 @@ impl Mob {
                     }
                 }
                 MobKind::Illusioner => {
-                    if animation.aggressive {
+                    if self
+                        .evoker
+                        .as_ref()
+                        .is_some_and(|e| e.spell_ticks > 0 || e.warmup > 0)
+                    {
+                        IllagerArmPose::Spellcasting
+                    } else if animation.aggressive {
                         IllagerArmPose::BowAndArrow
                     } else {
                         IllagerArmPose::Crossed
@@ -31114,6 +31369,182 @@ mod tests {
         }
         assert_eq!(waited, 40, "getCastWarmupTime 40 (Evoker.java:308)");
         assert_eq!(mobs[0].take_pending_wololo_target(), Some(1));
+    }
+
+    /// Illusioner : arc au spawn, miroir (invisibilité 1200 ticks, armement
+    /// 20 ticks, gel pendant l'incantation) et pose de bras SPELLCASTING
+    /// (`Illusioner.java:59-89`, `IllusionerMirrorSpellGoal` l. 196-224).
+    #[test]
+    fn illusioner_miroir_invisibilite_et_pose_de_sort() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let mut mob = spawn(MobKind::Illusioner, 8.5, 300.0, 8.5);
+        let weapon = crate::minecraft_data::item_name_by_id(
+            mob.equipment.main_hand.stack.id as u32,
+        )
+        .unwrap_or("");
+        assert_eq!(weapon, "bow", "Illusioner.finalizeSpawn : arc en main");
+        let player = player_at(18.5, 300.0, 8.5);
+        let mut sounds = Vec::new();
+        mob.tick_ctx(&mut world, Some(&player), false, 2);
+        assert_eq!(
+            mob.render_visuals().animation.illager_arm_pose,
+            crate::render::entity::IllagerArmPose::Spellcasting,
+            "tick de sort : Spellcasting"
+        );
+        assert!(mob.evoker.as_ref().unwrap().spell_ticks > 0);
+        sounds.extend(
+            mob.take_sound_events()
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>(),
+        );
+        for _ in 0..25 {
+            mob.tick_ctx(&mut world, Some(&player), false, 2);
+            sounds.extend(
+                mob.take_sound_events()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let invis = mob
+            .effects
+            .get("minecraft:invisibility")
+            .expect("Invisibilité appliquée par le miroir");
+        assert!(invis.duration > ILLUSIONER_INVISIBILITY_DURATION - 30);
+        assert!(mob.has_effect("minecraft:invisibility"));
+        assert!(sounds.contains(&"entity.illusioner.prepare_mirror"));
+        assert!(sounds.contains(&"entity.illusioner.cast_spell"));
+        let st = mob.evoker.unwrap();
+        assert!(st.next_mirror >= ILLUSIONER_MIRROR_INTERVAL);
+        // Sans Invisibilité (expirée), le miroir peut repartir après le
+        // cooldown ; avec l'effet actif, il ne se relance pas.
+        mob.evoker.as_mut().unwrap().next_mirror = 0;
+        let before = mob.evoker.as_ref().unwrap().spell_ticks;
+        mob.tick_ctx(&mut world, Some(&player), false, 2);
+        let after = mob.evoker.as_ref().unwrap().spell_ticks;
+        assert!(after <= before, "pas de nouvelle incantation pendant l'effet");
+    }
+
+    /// Illusioner : cécité 400 ticks en Hard uniquement, une seule fois par
+    /// cible (`IllusionerBlindnessSpellGoal`, Illusioner.java:166-194).
+    #[test]
+    fn illusioner_cecite_en_hard_une_fois_par_cible() {
+        let mut world = flat_world();
+        let player = player_at(18.5, 300.0, 8.5);
+        // Normal : jamais de cécité.
+        let mut normal = spawn(MobKind::Illusioner, 8.5, 300.0, 8.5);
+        normal.evoker.as_mut().unwrap().next_mirror = i32::MAX / 2;
+        for _ in 0..30 {
+            normal.tick_ctx(&mut world, Some(&player), false, 2);
+        }
+        assert_eq!(normal.take_pending_player_blindness_ticks(), None);
+        // Hard : incantation de 20 ticks puis 400 ticks de cécité.
+        let mut hard = spawn(MobKind::Illusioner, 8.5, 300.0, 8.5);
+        hard.evoker.as_mut().unwrap().next_mirror = i32::MAX / 2;
+        let mut sounds = Vec::new();
+        for _ in 0..25 {
+            hard.tick_ctx(&mut world, Some(&player), false, 3);
+            sounds.extend(
+                hard.take_sound_events()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            hard.take_pending_player_blindness_ticks(),
+            Some(ILLUSIONER_BLINDNESS_DURATION)
+        );
+        assert_eq!(
+            hard.evoker.as_ref().unwrap().last_blindness_target,
+            Some(EntityId::PLAYER)
+        );
+        assert!(sounds.contains(&"entity.illusioner.prepare_blindness"));
+        // Même cible : pas de nouvelle cécité même avec le cooldown écoulé.
+        hard.evoker.as_mut().unwrap().next_blindness = 0;
+        for _ in 0..25 {
+            hard.tick_ctx(&mut world, Some(&player), false, 3);
+        }
+        assert_eq!(hard.take_pending_player_blindness_ticks(), None);
+    }
+
+    /// Illusioner : `RangedBowAttackGoal(0.5, 20, 15)` — 20 ticks d'armement
+    /// puis 20 ticks d'intervalle (tir tous les 40 ticks), son de tir.
+    #[test]
+    fn illusioner_arc_cadence_20_ticks() {
+        let mut world = flat_world();
+        let mut mob = spawn(MobKind::Illusioner, 8.5, 300.0, 8.5);
+        {
+            let st = mob.evoker.as_mut().unwrap();
+            st.next_mirror = i32::MAX / 2;
+            st.next_blindness = i32::MAX / 2;
+        }
+        let player = player_at(18.5, 300.0, 8.5);
+        let mut fire_ticks = Vec::new();
+        let mut shoot_sounds = 0;
+        for tick in 1..=200 {
+            mob.tick_ctx(&mut world, Some(&player), false, 2);
+            if mob.take_pending_projectile().is_some() {
+                fire_ticks.push(tick);
+            }
+            shoot_sounds += mob
+                .take_sound_events()
+                .iter()
+                .filter(|s| s.name == "entity.skeleton.shoot")
+                .count();
+        }
+        assert_eq!(fire_ticks.len(), 5, "5 tirs en 200 ticks : {fire_ticks:?}");
+        assert!((19..=21).contains(&fire_ticks[0]), "{fire_ticks:?}");
+        for w in fire_ticks.windows(2) {
+            assert_eq!(w[1] - w[0], 40, "20 armement + 20 intervalle : {fire_ticks:?}");
+        }
+        assert_eq!(shoot_sounds, 5);
+    }
+
+    /// Vindicator : hache en fer au spawn et « Johnny » (nom personnalisé +
+    /// NBT `Johnny`) qui cible toutes les entités vivantes non alliées
+    /// (`Vindicator.java:116-152`, `VindicatorJohnnyAttackGoal` l. 206-219).
+    #[test]
+    fn vindicator_hache_fer_et_johnny_cible_tout() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        // Hache en fer systématique hors raid.
+        let normal = spawn(MobKind::Vindicator, 8.5, 300.0, 8.5);
+        let weapon = crate::minecraft_data::item_name_by_id(
+            normal.equipment.main_hand.stack.id as u32,
+        )
+        .unwrap_or("");
+        assert_eq!(weapon, "iron_axe");
+        // Nom « Johnny » → isJohnny (définitif même si le nom change ensuite).
+        let mut johnny = spawn(MobKind::Vindicator, 8.5, 300.0, 8.5);
+        assert!(!johnny.is_johnny);
+        johnny.set_custom_name(Some("Johnny".to_string()));
+        assert!(johnny.is_johnny);
+        johnny.set_custom_name(Some("Bob".to_string()));
+        assert!(johnny.is_johnny, "isJohnny reste vrai (Vindicator.java:148)");
+        // Un mouton à 4 blocs : seul Johnny le prend pour cible.
+        johnny.ai.goal_selector.remove_all_goals(|_| true);
+        let mut sheep = Mob::new(MobKind::Sheep, Vector3::new(12.5, 300.0, 8.5), &mut 7u32);
+        sheep.health = sheep.max_health();
+        let mut mobs = vec![johnny, sheep];
+        let view = view_capture(&mobs, None, &world);
+        mobs[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        assert_eq!(
+            mobs[0].ai.target,
+            Some(EntityId::mob(mobs[1].uid)),
+            "Johnny cible le mouton via VindicatorJohnnyAttackGoal (priorité 4)"
+        );
+        // Vindicator normal : le mouton n'est pas ciblé.
+        let mut plain = spawn(MobKind::Vindicator, 8.5, 300.0, 8.5);
+        plain.ai.goal_selector.remove_all_goals(|_| true);
+        let mut sheep2 = Mob::new(MobKind::Sheep, Vector3::new(12.5, 300.0, 8.5), &mut 8u32);
+        sheep2.health = sheep2.max_health();
+        let mut mobs2 = vec![plain, sheep2];
+        let view2 = view_capture(&mobs2, None, &world);
+        mobs2[0].tick_ctx_with_view(&mut world, None, false, 2, Some(&view2));
+        assert_eq!(mobs2[0].ai.target, None);
     }
 
     /// `Vex.tick` : vie limitée → 1 dégât de famine toutes les 20 ticks

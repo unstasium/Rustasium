@@ -2364,6 +2364,9 @@ pub struct SavedMob {
     /// `LeftHanded`, `NoAI`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_name: Option<String>,
+    /// `Vindicator.isJohnny` (NBT `Johnny`) : persiste même si le nom change.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_johnny: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub custom_name_visible: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -3606,6 +3609,7 @@ impl SavedMob {
             horse_temper: mob.horse_temper,
             java_uuid: mob.java_uuid,
             custom_name: mob.custom_name.clone(),
+            is_johnny: mob.is_johnny,
             custom_name_visible: mob.custom_name_visible,
             silent: mob.silent,
             left_handed: mob.left_handed,
@@ -3730,7 +3734,8 @@ impl SavedMob {
         mob.trusting = self.trusting;
         mob.horse_temper = self.horse_temper;
         mob.java_uuid = self.java_uuid;
-        mob.custom_name = self.custom_name.clone();
+        mob.set_custom_name(self.custom_name.clone());
+        mob.is_johnny = self.is_johnny;
         mob.custom_name_visible = self.custom_name_visible;
         mob.silent = self.silent;
         mob.left_handed = self.left_handed;
@@ -6304,6 +6309,29 @@ mod tests {
         let old: SavedMob = serde_json::from_str("{}").unwrap();
         assert!(!old.skeleton_trap);
         assert_eq!(old.skeleton_trap_time, 0);
+    }
+
+    /// Vindicator Johnny : `is_johnny` persiste dans la sauvegarde native même
+    /// si le nom personnalisé change ensuite (`Vindicator.java:148`).
+    #[test]
+    fn vindicator_johnny_roundtrip_natif() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut rng = 23u32;
+        let mut mob = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Vindicator,
+            cgmath::Vector3::new(1.0, 64.0, 2.0),
+            &mut rng,
+        );
+        mob.set_custom_name(Some("Johnny".to_string()));
+        assert!(mob.is_johnny);
+        let saved = SavedMob::from_mob(&mob);
+        assert!(saved.is_johnny);
+        let back = saved.to_mob(&mut rng).expect("vindicator relu");
+        assert!(back.is_johnny);
+        assert_eq!(back.custom_name.as_deref(), Some("Johnny"));
+        // Ancien JSON sans `is_johnny` : défaut faux.
+        let old: SavedMob = serde_json::from_str("{}").unwrap();
+        assert!(!old.is_johnny);
     }
 
     /// Cheval : `Tame`, `Owner`, selle, armure et coffre 15 slots font

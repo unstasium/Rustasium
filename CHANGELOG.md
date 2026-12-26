@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Entités : Illusioner (sorts miroir/cécité, arc) et Vindicator « Johnny »
+- **Illusioner** (`entity/mob.rs`, `entity/ai/{mod,tables,behaviors,targeting}.rs`) :
+  arc en main au spawn (`finalizeSpawn`) ; `RangedBowAttackGoal(0.5, 20, 15)`
+  porté par `Mob::ranged_attack_tick` avec les paramètres propres à l'espèce
+  (20 ticks d'armement + 20 d'intervalle, son `entity.skeleton.shoot`),
+  `FOLLOW_RANGE` 18 et `LookAtPlayer` 1.0 ; automate `SpellcasterIllager`
+  dédié (`Mob::tick_illusioner`) : miroir (priorité 4, 20 ticks de sort,
+  Invisibilité 1200 ticks, cooldown 340, seulement sans Invisibilité active),
+  cécité (priorité 5, 20 ticks, 400 ticks sur le joueur en difficulté Hard
+  uniquement et une fois par cible, cooldown 180), sons
+  `entity.illusioner.prepare_mirror`/`prepare_blindness`/`cast_spell`, particules
+  `ENTITY_EFFECT` couleur du sort, gel du mob et regard sur la cible pendant
+  l'incantation, pose de bras `SPELLCASTING`. Écarts documentés : les 4
+  illusions client (`clientSideIllusionOffsets`), particules `CLOUD` et son
+  `mirror_move` ne sont pas rendus.
+- **Vindicator** (`entity/mob.rs`, `entity/ai/targeting.rs`, `saves.rs`,
+  `world/java_entity.rs`) : hache en fer au spawn ; `is_johnny` (`Johnny`
+  NBT) activé définitivement par le nom personnalisé « Johnny »
+  (`set_custom_name`), cible `VindicatorJohnnyAttackGoal` priorité 4 via
+  `NearestSpec::johnny_only` (toute entité vivante non alliée, `randomInterval`
+  0, `mustSee`/`mustReach`), persistance native (`SavedMob::is_johnny`) et
+  aller-retour Java `Johnny`. `SpellTicks` de `SpellcasterIllager` est
+  désormais lu/écrit en NBT (Evoker et Illusioner). Écart documenté : les
+  bonus de raid (`applyRaidBuffs`, Éclat selon `enchantOdds`) restent à câbler.
+- **Tests** : `illusioner_miroir_invisibilite_et_pose_de_sort`,
+  `illusioner_cecite_en_hard_une_fois_par_cible`,
+  `illusioner_arc_cadence_20_ticks`, `vindicator_hache_fer_et_johnny_cible_tout`,
+  `vindicator_johnny_et_spell_ticks_roundtrip`,
+  `vindicator_johnny_roundtrip_natif` ; suites illagers/évocateur/squelette/
+  sorcière/illager vertes.
+
 ### Rendu : lissage des ailes d'élytre du joueur (`elytraRotX/Y/Z`)
 - **Rendu joueur** (`render/models.rs`, `app/frame.rs`) : la 3ᵉ personne passe
   par `player_extra_layers_smoothed` / `player_elytra_layer_smoothed` avec
