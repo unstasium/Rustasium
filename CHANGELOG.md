@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur : cache de géométrie des block entities statiques (`BlockEntityRenderer::prepare`)
+- **Court-circuit par valeur** (`render/block_entity.rs`) : `set_data` et
+  `set_decorations` comparent la liste à la précédente (`PartialEq`) et
+  réutilisent le `Vec` existant ; plus de clonage ni de reconstruction quand
+  l'app renvoie la même liste à la frame suivante.
+- **Classification horloge** : `block_entity_kind_animates_with_time`
+  (bannière, beacon, conduit, livre de table, shulker, portail/passerelle de
+  l'End) et `decoration_animates_with_time` (cristaux/faisceaux de l'End) ;
+  `block_entity_geometry_needs_rebuild` saute entièrement `prepare`
+  (instances, maillage, glint des cadres) quand rien n'a changé et qu'aucun
+  élément n'est animé par `time`/`game_time`. Les buffers GPU précédents
+  restent valides ; compteur diagnostic `geometry_rebuild_count`.
+- **Perf reproductible** (`bench_prepare_block_entities_statiques`, ignoré) :
+  300 entités statiques (200 panneaux + 100 coffres) × 60 frames :
+  **52,369 ms → 0,832 ms (×62,9)** en debug/test (une seule reconstruction).
+- **Tests** : `cache_geometrie_block_entities_statiques` (classification
+  animé/statique et décision de reconstruction), suite
+  `render::block_entity::tests` (37 verts, 1 ignoré).
+
 ### Rendu : `CampfireRenderer` — items en cuisson des feux de camp
 - **Géométrie** (`render/block_entity.rs::push_campfire`) : les items des 4
   slots (`CampfireBlockEntity.getItems`) sont rendus selon

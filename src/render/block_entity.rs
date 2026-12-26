@@ -4332,6 +4332,56 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Vrai si la géométrie d'une block entity dépend de l'horloge de rendu
+/// (`time` en secondes ou `game_time` de journée) ou de la caméra :
+/// bannière (ondulation), beacon (défilement UV), conduit (rotation/œil),
+/// livre de table (bob/pages), boîte de shulker (interpolation `progress`),
+/// portail et passerelle de l'End (shader animé). Toutes les autres espèces
+/// sont statiques : leur géométrie ne change que lorsque les données changent.
+pub fn block_entity_kind_animates_with_time(kind: &BlockEntityKind) -> bool {
+    matches!(
+        kind,
+        BlockEntityKind::Banner { .. }
+            | BlockEntityKind::Beacon { .. }
+            | BlockEntityKind::Conduit { .. }
+            | BlockEntityKind::EnchantingTableBook { .. }
+            | BlockEntityKind::Shulker { .. }
+            | BlockEntityKind::EndPortal { .. }
+            | BlockEntityKind::EndGateway { .. }
+            | BlockEntityKind::EndGatewayFaces { .. }
+    )
+}
+
+/// Vrai si la géométrie d'une décoration dépend de l'horloge de rendu
+/// (`EndCrystalRenderer` : flottement/rotation/faisceau) ; cadres et tableaux
+/// sont statiques (le reflet d'enchantement du cadre est animé par shader).
+pub fn decoration_animates_with_time(
+    decoration: &crate::render::entity::decoration::DecorationRenderData,
+) -> bool {
+    use crate::render::entity::decoration::DecorationRenderData;
+    matches!(
+        decoration,
+        DecorationRenderData::EndCrystal(_) | DecorationRenderData::EndCrystalBeam(_)
+    )
+}
+
+/// Décide si `BlockEntityRenderer::prepare` doit reconstruire instances et
+/// géométrie : faux quand rien n'a changé et qu'aucune espèce n'est animée
+/// par l'horloge (cas courant des panneaux/coffres/feux de camp statiques).
+pub fn block_entity_geometry_needs_rebuild(
+    data_dirty: bool,
+    decorations_dirty: bool,
+    data: &[BlockEntityRenderData],
+    decorations: &[crate::render::entity::decoration::DecorationRenderData],
+) -> bool {
+    data_dirty
+        || decorations_dirty
+        || data
+            .iter()
+            .any(|d| block_entity_kind_animates_with_time(&d.kind))
+        || decorations.iter().any(decoration_animates_with_time)
+}
+
 /// Rendu GPU des block entities : pipeline + buffers dynamiques + cache UV.
 pub struct BlockEntityRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -4361,6 +4411,14 @@ pub struct BlockEntityRenderer {
     camera_pitch: f32,
     /// Empreinte des derniers sommets uploadés.
     mesh_hash: u64,
+    /// Les données ont changé depuis le dernier `prepare` (comparaison par
+    /// valeur dans `set_data`, sans ré-allocation quand elles sont identiques).
+    data_dirty: bool,
+    /// Idem pour les décorations.
+    decorations_dirty: bool,
+    /// Nombre de `prepare` ayant réellement reconstruit la géométrie
+    /// (diagnostic/tests de perf sans GPU).
+    geometry_rebuilds: u64,
 }
 
 impl BlockEntityRenderer {
@@ -4421,6 +4479,9 @@ impl BlockEntityRenderer {
             camera_yaw: 0.0,
             camera_pitch: 0.0,
             mesh_hash: 0,
+            data_dirty: false,
+            decorations_dirty: false,
+            geometry_rebuilds: 0,
         }
     }
 
@@ -4432,18 +4493,30 @@ impl BlockEntityRenderer {
     }
 
     /// Stocke les block entities fournies par l'app (aucun accès au monde).
+    /// L'app reconstruit la liste à chaque frame : si elle est identique
+    /// (comparaison par valeur), aucune copie ni reconstruction de géométrie
+    /// n'a lieu.
     pub fn set_data(&mut self, data: &[BlockEntityRenderData]) {
-        self.data = data.to_vec();
+        if self.data.as_slice() == data {
+            return;
+        }
+        self.data.clear();
+        self.data.extend_from_slice(data);
+        self.data_dirty = true;
     }
 
-    /// Stocke les entités décoratives (cadres d'objet, tableaux). Elles sont
-    /// converties en quads à chaque `prepare`, dans le même buffer/pipeline
-    /// que les block entities (atlas dynamique partagé).
+    /// Stocke les entités décoratives (cadres d'objet, tableaux, cristaux).
+    /// Même court-circuit par valeur que [`Self::set_data`].
     pub fn set_decorations(
         &mut self,
         decorations: &[crate::render::entity::decoration::DecorationRenderData],
     ) {
-        self.decorations = decorations.to_vec();
+        if self.decorations.as_slice() == decorations {
+            return;
+        }
+        self.decorations.clear();
+        self.decorations.extend_from_slice(decorations);
+        self.decorations_dirty = true;
     }
 
     /// Convertit les données en instances puis reconstruit la géométrie
@@ -4452,6 +4525,11 @@ impl BlockEntityRenderer {
     /// `time` = horloge d'animation (secondes) ; `game_time` =
     /// `RenderSystem.getShaderGameTime()` (fraction de journée 0..1) pour
     /// `rendertype_end_portal`.
+    ///
+    /// **Cache statique** : si les données et décorations sont inchangées et
+    /// qu'aucun élément n'est animé par l'horloge ([`block_entity_kind_animates_with_time`],
+    /// [`decoration_animates_with_time`]), la préparation est sautée et les
+    /// buffers GPU précédents restent valides.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -4459,6 +4537,17 @@ impl BlockEntityRenderer {
         time: f32,
         game_time: f32,
     ) {
+        if !block_entity_geometry_needs_rebuild(
+            self.data_dirty,
+            self.decorations_dirty,
+            &self.data,
+            &self.decorations,
+        ) {
+            return;
+        }
+        self.data_dirty = false;
+        self.decorations_dirty = false;
+        self.geometry_rebuilds = self.geometry_rebuilds.saturating_add(1);
         self.instances =
             block_entity_instances_with_camera(&self.data, time, [self.camera_yaw, self.camera_pitch]);
         // Reflet des items de cadres : indépendant de l'empreinte des quads
@@ -4551,6 +4640,11 @@ impl BlockEntityRenderer {
     /// Instances de la dernière préparation (diagnostic/tests).
     pub fn instances(&self) -> &[BlockEntityInstance] {
         &self.instances
+    }
+
+    /// Nombre de préparations ayant reconstruit la géométrie (diagnostic).
+    pub fn geometry_rebuild_count(&self) -> u64 {
+        self.geometry_rebuilds
     }
 
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
@@ -6496,6 +6590,161 @@ mod tests {
                 .zip(v90.iter())
                 .any(|(a, b)| (a.position[0] - b.position[0]).abs() > 0.1),
             "la rotation facing doit déplacer l'item"
+        );
+    }
+
+    #[test]
+    fn cache_geometrie_block_entities_statiques() {
+        use crate::render::entity::decoration::{
+            DecorationRenderData, EndCrystalBeamRenderData, EndCrystalRenderData,
+            PaintingRenderData,
+        };
+        let chest = BlockEntityKind::Chest {
+            variant: ChestVariant::Normal,
+            lid_open: 0.0,
+        };
+        let banner = BlockEntityKind::Banner {
+            base_color: [1.0; 4],
+            patterns: Vec::new(),
+            standing: true,
+        };
+        assert!(!block_entity_kind_animates_with_time(&chest));
+        assert!(!block_entity_kind_animates_with_time(&BlockEntityKind::Sign {
+            wood: SignWood::Oak,
+            front: SignText::default(),
+            back: SignText::default(),
+        }));
+        assert!(!block_entity_kind_animates_with_time(&BlockEntityKind::Campfire {
+            soul: false,
+            lit: true,
+            items: [crate::inventory::ItemStack::EMPTY; 4],
+        }));
+        assert!(block_entity_kind_animates_with_time(&banner));
+        let painting = DecorationRenderData::Painting(PaintingRenderData {
+            position: [0.0; 3],
+            direction: crate::world::chunk::Face::Up,
+            variant: "kebab".to_string(),
+            width: 16,
+            height: 16,
+            light: crate::world::chunk::light::FULL_SKY,
+        });
+        let crystal = DecorationRenderData::EndCrystal(EndCrystalRenderData {
+            position: [0.0; 3],
+            beam_target: None,
+            show_bottom: true,
+            time: 0,
+            light: crate::world::chunk::light::FULL_SKY,
+        });
+        let beam = DecorationRenderData::EndCrystalBeam(EndCrystalBeamRenderData {
+            start: [0.0; 3],
+            end: [0.0; 3],
+            time: 0.0,
+            light: crate::world::chunk::light::FULL_SKY,
+        });
+        assert!(!decoration_animates_with_time(&painting));
+        assert!(decoration_animates_with_time(&crystal));
+        assert!(decoration_animates_with_time(&beam));
+
+        let data = [BlockEntityRenderData {
+            kind: chest.clone(),
+            position: [0.0; 3],
+            yaw: 0.0,
+            light: crate::world::chunk::light::FULL_SKY,
+        }];
+        // Rien de sale et aucune animation : pas de reconstruction.
+        assert!(!block_entity_geometry_needs_rebuild(false, false, &data, &[]));
+        // Données sales : reconstruction.
+        assert!(block_entity_geometry_needs_rebuild(true, false, &data, &[]));
+        // Données animées : reconstruction à chaque frame même sans changement.
+        let animated = [BlockEntityRenderData {
+            kind: banner,
+            position: [0.0; 3],
+            yaw: 0.0,
+            light: crate::world::chunk::light::FULL_SKY,
+        }];
+        assert!(block_entity_geometry_needs_rebuild(
+            false,
+            false,
+            &animated,
+            &[]
+        ));
+        // Cristal animé côté décorations.
+        assert!(block_entity_geometry_needs_rebuild(
+            false,
+            false,
+            &data,
+            &[crystal]
+        ));
+    }
+
+    /// Avant/après du cache de géométrie statique : un ensemble de 200
+    /// panneaux + 100 coffres est reconstruit à chaque frame sans le cache
+    /// (`build_block_entity_mesh` + instances) ; avec le cache, seule la
+    /// première frame construit la géométrie.
+    /// Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_prepare_block_entities_statiques -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_prepare_block_entities_statiques() {
+        use std::time::Instant;
+        let mut sign = SignText::default();
+        sign.lines[0] = "Bonjour le monde".to_string();
+        sign.lines[1] = "Minecraft 1.20.1".to_string();
+        let mut data = Vec::new();
+        for i in 0..100 {
+            data.push(BlockEntityRenderData {
+                kind: BlockEntityKind::Chest {
+                    variant: ChestVariant::Normal,
+                    lid_open: 0.0,
+                },
+                position: [i as f32, 64.0, 0.0],
+                yaw: 0.0,
+                light: crate::world::chunk::light::FULL_SKY,
+            });
+        }
+        for i in 0..200 {
+            data.push(BlockEntityRenderData {
+                kind: BlockEntityKind::Sign {
+                    wood: SignWood::Oak,
+                    front: sign.clone(),
+                    back: SignText::default(),
+                },
+                position: [i as f32, 65.0, 0.0],
+                yaw: 0.0,
+                light: crate::world::chunk::light::FULL_SKY,
+            });
+        }
+        let frames = 60usize;
+        let map = uvs();
+        let time_dependent = data
+            .iter()
+            .any(|d| block_entity_kind_animates_with_time(&d.kind));
+        // Avant : instances + mesh reconstruits à chaque frame.
+        let start = Instant::now();
+        for frame in 0..frames {
+            let instances = block_entity_instances(&data, frame as f32 / 20.0);
+            let _ = build_block_entity_mesh(&instances, &map, frame as f32 / 20.0, 0.0);
+        }
+        let before = start.elapsed();
+        // Après : seule la première frame reconstruit, puis le cache saute.
+        let start = Instant::now();
+        let mut dirty = true;
+        for frame in 0..frames {
+            if !block_entity_geometry_needs_rebuild(dirty, false, &data, &[]) {
+                continue;
+            }
+            dirty = false;
+            let instances = block_entity_instances(&data, frame as f32 / 20.0);
+            let _ = build_block_entity_mesh(&instances, &map, frame as f32 / 20.0, 0.0);
+        }
+        let after = start.elapsed();
+        assert!(!time_dependent, "jeu de données statique");
+        let ratio = before.as_secs_f64() / after.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[bench block entities statiques] 300 entités × {frames} frames : avant {:.3} ms, après {:.3} ms (×{:.1})",
+            before.as_secs_f64() * 1000.0,
+            after.as_secs_f64() * 1000.0,
+            ratio
         );
     }
 
