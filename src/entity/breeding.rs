@@ -163,8 +163,8 @@
 //     initiateur ; les orbes suivent `xp_orb::award` (découpage aux paliers) ;
 //   · `LoveCause` n'est pas effacée par `resetLove()` (Vanilla non plus) ;
 //   · `TemptGoal` : l'app passe désormais le test par espèce (`is_tempt_item`)
-//     au lieu du seul blé ; le comportement de fuite `canScare` reste simplifié
-//     dans le sélecteur de buts ;
+//     au lieu du seul blé ; le comportement `canScare` (chat/ocelot, arrêt si
+//     le joueur proche bouge ou tourne) est porté dans `Mob::goal_can_continue` ;
 //   · l'app vise le mob le plus proche à portée (`FEED_RANGE`, 5 blocs en
 //     créatif) au lieu du raycast d'entité Vanilla.
 

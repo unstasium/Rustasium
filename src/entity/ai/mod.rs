@@ -94,6 +94,7 @@
 //   | `LeaveBlock`        | `EnderMan.EndermanLeaveBlockGoal` (EnderMan.java:412) |
 //   | `SitWhenOrderedToGoal` | `SitWhenOrderedToGoal.java` (loup, chat, perroquet) |
 //   | `FollowOwner`       | `FollowOwnerGoal.java` (loup 1.0/10/2, chat 1.0/10/5, perroquet vol 1.0/5/1) |
+//   | `FollowMob`         | `FollowMobGoal.java` (perroquet 1.0/3/7, premier mob d'une autre classe) |
 //   | `Beg`               | `BegGoal.java` (loup, 8 blocs, `FOOD_WOLF` ou os apprivoisé) |
 //   | `SilverfishWakeFriends` | `Silverfish.SilverfishWakeUpFriendsGoal` (Silverfish.java:179) |
 //   | `SilverfishMerge`   | `Silverfish.SilverfishMergeWithStoneGoal` (Silverfish.java:125) |
@@ -150,8 +151,8 @@
 //     prédicat `RaidHealable` sur `mob.raid_active`) + `WitchNotDrinking`
 //     (boisson et cooldown de soin) ;
 //   - **systèmes absents** : villages/raids (`MoveThroughVillageGoal`,
-//     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`,
-//     `FollowMobGoal`), lit, commerce, jardinage,
+//     `PathfindToRaidGoal`), perroquet (`LandOnOwnersShoulderGoal`), lit,
+//     commerce, jardinage,
 //     œufs de tortue, pillage de blocs (enderman), caravane de lamas,
 //     home/restriction ; `RestrictSunGoal`/`FleeSunGoal` (squelette) et
 //     `StriderGoToLavaGoal`/`StriderPathNavigation` (lave) sont portés ;
@@ -159,11 +160,12 @@
 //     villageois/vindicator/piglin) ;
 //   - **regard** : `LookAtPlayerGoal` cible le joueur seulement (les variantes
 //     `<Mob>` sont non portables) ; les portées par mob sont portées
-//     (`look_at_player_range`) et la probabilité par tick de sélecteur est
+//     (`look_at_player_range`), la probabilité par tick de sélecteur est
 //     celle de Java (`look_at_player_probability` : 0.02 par défaut, 1.0 pour
-//     pillager/evoker/vindicator/vex/illusioner) ; le `ShulkerLookControl`
-//     (lacet projeté sur l'axe de la face d'attache) et `onlyHorizontal` ne
-//     sont pas modélisés (regard tête standard borné à 30°/tick) ;
+//     pillager/evoker/vindicator/vex/illusioner) et `onlyHorizontal` (shulker,
+//     `look_at_player_only_horizontal`) vise le lacet sans tangage ; le
+//     `ShulkerLookControl` (lacet projeté sur l'axe de la face d'attache) ne
+//     reste pas modélisé (regard tête standard borné à 30°/tick) ;
 //
 // `goals_for(kind)` renvoie `&'static [GoalSpec]` (but + priorité Vanilla) —
 // l'esquisse `&[Goal]` ne portait pas les priorités par mob (un même but a des
@@ -250,7 +252,8 @@ use crate::render::entity::variants::SheepColor;
 
 pub use behaviors::{
     avoid_range, avoid_speeds, breed_speed, follow_parent_speed, follow_range,
-    look_at_player_probability, look_at_player_range, panic_speed, tempt_speed,
+    look_at_player_only_horizontal, look_at_player_probability, look_at_player_range,
+    panic_speed, tempt_speed,
 };
 
 /// Buts d'IA portés depuis `net.minecraft.world.entity.ai.goal` (1.20.1).
@@ -342,6 +345,11 @@ pub enum Goal {
     /// propriétaire (loup 1.0/10/2, chat 1.0/10/5, perroquet volant
     /// 1.0/5/1) et se téléporte au propriétaire au-delà de 12 blocs.
     FollowOwner,
+    /// Vanilla `FollowMobGoal` (`FollowMobGoal.java`, perroquet priorité 3,
+    /// 1.0/3/7) : suit le premier mob d'une autre classe (ici tout mob hors
+    /// perroquet, non invisible, vivant) à ≤ 7 blocs, s'arrête à 3 blocs et
+    /// recalcule le chemin toutes les `adjustedTickDelay(10)` = 5 ticks.
+    FollowMob,
     /// Vanilla `BegGoal` (`BegGoal.java`) : le loup regarde le joueur qui tient
     /// de la nourriture (ou un os s'il est apprivoisé) dans 8 blocs.
     Beg,
@@ -452,6 +460,7 @@ impl GoalMeta for Goal {
             Goal::TakeBlock | Goal::LeaveBlock => GoalFlags::NONE,
             Goal::SitWhenOrderedToGoal => GoalFlags::JUMP | GoalFlags::MOVE,
             Goal::FollowOwner => GoalFlags::MOVE | GoalFlags::LOOK,
+            Goal::FollowMob => GoalFlags::MOVE | GoalFlags::LOOK,
             Goal::Beg => GoalFlags::LOOK,
             Goal::PandaSit => GoalFlags::MOVE,
             Goal::PandaLieOnBack | Goal::PandaSneeze => GoalFlags::NONE,
@@ -2089,6 +2098,7 @@ mod tests {
                 false,
             ),
             (Goal::FollowOwner, GoalFlags::MOVE | GoalFlags::LOOK, false),
+            (Goal::FollowMob, GoalFlags::MOVE | GoalFlags::LOOK, false),
             (Goal::Beg, GoalFlags::LOOK, false),
         ];
         for (goal, flags, every_tick) in cases {
@@ -2116,6 +2126,7 @@ mod tests {
                 (2, Goal::SitWhenOrderedToGoal),
                 (2, Goal::FollowOwner),
                 (2, Goal::FlyingWander),
+                (3, Goal::FollowMob),
             ]
         );
         let bear = priorities(MobKind::PolarBear);
@@ -2248,6 +2259,7 @@ mod tests {
                 (2, Goal::SitWhenOrderedToGoal),
                 (2, Goal::FollowOwner),
                 (2, Goal::FlyingWander),
+                (3, Goal::FollowMob),
             ]
         );
         assert!(priorities(MobKind::Bee).contains(&(8, Goal::FlyingWander)));

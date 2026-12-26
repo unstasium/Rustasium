@@ -1066,8 +1066,8 @@ pub fn avoid_range(kind: MobKind) -> f32 {
 ///
 /// Écarts documentés : conditions `isWorried()/canPerformAction()` du panda
 /// sont désormais posées dans `Mob::goal_can_use` (`Goal::Avoid`) ; la
-/// confiance/`isDefending()` du renard, `getStrength()` du lama face au loup
-/// et `canScare` ne sont pas modélisées ; la fuite utilise les vitesses
+/// confiance/`isDefending()` du renard et `getStrength()` du lama face au loup
+/// ne sont pas modélisées ; la fuite utilise les vitesses
 /// déclarées ici et la cible active la plus proche par `TargetingConditions`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AvoidSpec {
@@ -1329,6 +1329,14 @@ pub fn look_at_player_range(kind: MobKind) -> f32 {
         | MobKind::Ravager => 6.0,
         _ => 8.0, // Blaze.java:1192, Spider.java:1808, Zombie.java:2051, Guardian.java:1440…
     }
+}
+
+/// `LookAtPlayerGoal.onlyHorizontal` (constructeur `Shulker.java` :
+/// `new LookAtPlayerGoal(this, Player.class, 8.0F, 0.02F, true)`) : seul le
+/// shulker vise le lacet du joueur sans incliner la tête (cible à la hauteur
+/// des yeux du mob).
+pub const fn look_at_player_only_horizontal(kind: MobKind) -> bool {
+    matches!(kind, MobKind::Shulker)
 }
 
 /// Probabilité par tick de sélecteur de `LookAtPlayerGoal`

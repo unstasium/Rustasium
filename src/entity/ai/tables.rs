@@ -307,8 +307,10 @@ const BEE: &[GoalSpec] = &[
 /// `WaterAvoidingRandomFlyingGoal`, `getTreePos()` prioritaire,
 /// `FlyingMoveControl(10, false)`) est porté par `FlyingWander` ;
 /// `SitWhenOrderedToGoal` 2 et `FollowOwnerGoal` 2 (volant, 1.0/5/1) sont
-/// portés ; non portables : LandOnOwnersShoulderGoal 3, FollowMobGoal 3
-/// (inter-entités). Ordre d'insertion Java conservé pour la priorité 0 :
+/// portés ; `FollowMobGoal` 3 (1.0/3/7, inter-entités) est porté par
+/// `Goal::FollowMob` ; `LandOnOwnersShoulderGoal` 3 reste porté hors
+/// sélecteur par `entity::shoulder`/`app` (même règle de grâce).
+/// Ordre d'insertion Java conservé pour la priorité 0 :
 /// `PanicGoal` (l. 151) avant `FloatGoal` (l. 152) ; pour la priorité 2 :
 /// Sit, FollowOwner puis ParrotWander.
 const PARROT: &[GoalSpec] = &[
@@ -318,6 +320,7 @@ const PARROT: &[GoalSpec] = &[
     g(2, Goal::SitWhenOrderedToGoal),
     g(2, Goal::FollowOwner),
     g(2, Goal::FlyingWander),
+    g(3, Goal::FollowMob),
 ];
 
 /// IronGolem.java:67-83. `GolemRandomStrollInVillageGoal` 4 est porté par

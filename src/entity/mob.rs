@@ -65,11 +65,14 @@
 //
 // Écarts documentés de ce portage : `Mob::entity_id` (pas de compteur global
 // d'IDs, 0 par défaut) ; `update_control_flags` ne connaît que le cavalier de
-// Ravager (pas de passager `Mob`/bateau générique) ; `Float` garde sa poussée
-// d'eau constante dans `apply_physics` (tirage 0,8 de `FloatGoal.tick` non
-// porté) ; `Panic` ne modélise pas l'incendie/le gel ; `Avoid` ne modélise
-// pas `canScare` ; `Wander`/`Swim` gardent la garde `on_ground`/pause et
-// l'absence de `noActionTime` ; `LookAtPlayer` ne modélise pas `onlyHorizontal` ;
+// Ravager (pas de passager `Mob`/bateau générique) ; `Float` applique le
+// tirage 0,8 de `FloatGoal.tick`/`Swim.tick` (`float_jump`) ; `Panic` ne
+// modélise pas l'incendie/le gel ; `Avoid` ne modélise pas `canScare` de
+// `AvoidEntityGoal` (le `canScare` de `TemptGoal` chat/ocelot est porté par
+// `goal_can_continue`) ; `Wander`/`Swim` gardent la garde `on_ground`/pause
+// et l'absence de `noActionTime` ; `LookAtPlayer` porte `onlyHorizontal`
+// (shulker) ; `FollowMob` (perroquet) suit le premier mob non-perroquet à
+// ≤ 7 blocs ;
 // `RangedBowAttackGoal`/`RangedCrossbowAttackGoal` restent hors sélecteur
 // (ils écrasent les intentions de mouvement des buts génériques quand ils
 // tirent) et ne tirent que sur le joueur (une cible mob suspend le tir) ; les
@@ -113,8 +116,8 @@
 // **vol** : `FlyingPathNavigation` ne porte pas le `FlyNodeEvaluator` 3D (cible
 // + `speedModifier` + ligne de vol libre, `pathfinding.rs`) ; friction de bloc
 // constante 0.6 (pas de friction par bloc) ; branche eau/lave de
-// `apply_flying_control_physics` simplifiée ; `FloatGoal` garde la poussée
-// 0.04 sans tirage 0.8 ; `Ghast`/`Phantom` `checkFallDamage` vide (les autres
+// `apply_flying_control_physics` simplifiée ; `Ghast`/`Phantom`
+// `checkFallDamage` vide (les autres
 // mobs encaissent les dégâts de chute, cf. `Mob::cause_fall_damage`) ; `Bat` ne consulte pas
 // émet `entity.bat.takeoff` au lieu de `levelEvent(1025)` ;
 // `Wither` poursuit le joueur du contexte (proxy de `getAlternativeTarget(0)`),
@@ -330,6 +333,9 @@ pub const TEMPT_SPEED_MULTIPLIER: f32 = 1.25;
 const HEAD_TURN_PER_TICK: f32 = 30.0;
 /// Poussée de nage vers la surface (Vanilla `jumpInLiquid`).
 const WATER_UP_PUSH: f32 = 0.04;
+/// `FloatGoal.tick` / `Swim.tick` : probabilité `nextFloat() < 0.8F` de
+/// demander le saut de nage à chaque tick.
+const FLOAT_SWIM_CHANCE: f32 = 0.8;
 const WATER_DRAG: f32 = 0.8;
 const WATER_GRAVITY: f32 = 0.08 / 16.0;
 /// Frictions horizontales (`LivingEntity.travel`) : sol = friction bloc × 0.91.
@@ -2880,12 +2886,27 @@ pub struct AiState {
     pub look_at_time: i32,
     /// `TemptGoal.calmDown` (`reducedTickDelay(100)` à l'arrêt).
     pub tempt_calm_down: i32,
+    /// `TemptGoal.px`/`py`/`pz` et `pRotX`/`pRotY` : dernière position/rotation
+    /// du joueur mémorisée (`start`/`canContinueToUse`), utilisées par
+    /// `canScare` (chat, ocelot) pour interrompre la tentation si le joueur
+    /// bouge de plus de 0.1 bloc ou tourne de plus de 5° à moins de 6 blocs.
+    pub tempt_px: f32,
+    pub tempt_py: f32,
+    pub tempt_pz: f32,
+    pub tempt_p_rot_x: f32,
+    pub tempt_p_rot_y: f32,
     /// `BreedGoal.loveTime` (compteur de tick du but, `adjustedTickDelay(60)`).
     pub breed_love_time: i32,
     /// `FollowParentGoal.timeToRecalcPath` (`adjustedTickDelay(10)`).
     pub follow_parent_recalc: i32,
     /// `FollowOwnerGoal.timeToRecalcPath` (`adjustedTickDelay(10)` = 5).
     pub follow_owner_recalc: i32,
+    /// `FollowMobGoal.followingMob` (cible stable) et `timeToRecalcPath`
+    /// (`adjustedTickDelay(10)` = 5) ; `follow_mob_pos` est la position des
+    /// yeux de la cible suivie pour le regard (`LookControl.setLookAt`).
+    pub follow_mob_target: Option<EntityId>,
+    pub follow_mob_recalc: i32,
+    pub follow_mob_pos: Option<Vector3<f32>>,
     /// `BegGoal.lookTime` (`adjustedTickDelay(40 + nextInt(40))`).
     pub beg_look_time: i32,
     /// `Wolf.setIsInterested` (`BegGoal.start`/`stop`).
@@ -2900,6 +2921,12 @@ pub struct AiState {
     pub desired: Vector3<f32>,
     /// Saut demandé par le chemin pour ce tick (Vanilla `jumpFromGround`).
     pub jump: bool,
+    /// `FloatGoal.tick` : tirage `nextFloat() < 0.8` du saut de nage du tick.
+    pub float_jump: bool,
+    /// Vrai quand `Goal::Float` a été tické ce tick (sélecteur) ; faux pour
+    /// les Brains qui posent `active = Some(Float)` hors sélecteur : la
+    /// physique retombe alors sur le tirage 0.8 de `Swim.tick`.
+    pub float_rolled: bool,
     /// Position du partenaire de reproduction (`BreedGoal`, P5c) — remplie par
     /// `entity::breeding::assign_mates` avant les ticks.
     pub mate_pos: Option<Vector3<f32>>,
@@ -3150,15 +3177,25 @@ impl AiState {
             attack_cooldown: 0,
             look_at_time: 0,
             tempt_calm_down: 0,
+            tempt_px: 0.0,
+            tempt_py: 0.0,
+            tempt_pz: 0.0,
+            tempt_p_rot_x: 0.0,
+            tempt_p_rot_y: 0.0,
             breed_love_time: 0,
             follow_parent_recalc: 0,
             follow_owner_recalc: 0,
+            follow_mob_target: None,
+            follow_mob_recalc: 0,
+            follow_mob_pos: None,
             beg_look_time: 0,
             wolf_interested: false,
             player_holding_bone: false,
             melee_last_can_use: i64::MIN,
             desired: Vector3::new(0.0, 0.0, 0.0),
             jump: false,
+            float_jump: false,
+            float_rolled: false,
             mate_pos: None,
             nav: {
                 let mut nav = PathNavigation::new();
@@ -10086,6 +10123,8 @@ impl Mob {
             self.parrot_ride_cooldown = self.parrot_ride_cooldown.saturating_add(1);
         }
         self.age_ticks += 1;
+        self.ai.float_rolled = false;
+        self.ai.float_jump = false;
         // `SkeletonHorse.aiStep` : `if (isTrap && trapTime++ >= 18000) discard()`.
         if self.kind == MobKind::SkeletonHorse && self.skeleton_trap {
             if self.skeleton_trap_time >= SKELETON_TRAP_MAX_LIFE {
@@ -11564,7 +11603,7 @@ impl Mob {
     /// accrochage `y = floor(y) + 1 − hauteur` ; en vol `vy × 0.6`.
     fn apply_bat_physics(&mut self, world: &World, in_water: bool) {
         if in_water {
-            if self.ai.goal_is_active(Goal::Float) {
+            if self.ai.goal_is_active(Goal::Float) && self.float_swim_jump() {
                 self.velocity.y += WATER_UP_PUSH;
             }
             let input = Vector3::new(0.0, 0.0, self.flying_control.zza * 0.98);
@@ -23861,6 +23900,33 @@ impl Mob {
                 let (_, start, _, _) = self.follow_owner_params();
                 self.distance_sq_to_player(p) >= start * start
             }
+            Goal::FollowMob => {
+                // `FollowMobGoal.canUse` : premier mob d'une autre classe dans
+                // l'AABB gonflée de `areaSize` = 7 (ici tout mob non perroquet,
+                // vivant, non invisible), ordre de la vue conservé. La prédicat
+                // Java `getClass() != other.getClass()` exclut tout perroquet.
+                let self_id = EntityId::mob(self.uid);
+                let self_snap = self.target_self_snapshot(world, view);
+                let search = self_snap.inflated_aabb(7.0, 7.0, 7.0);
+                let mut found = None;
+                for other in view.entities() {
+                    if other.id == self_id
+                        || !other.alive
+                        || other.kind.is_none()
+                        || other.kind == Some(MobKind::Parrot)
+                        || other.invisible
+                    {
+                        continue;
+                    }
+                    if !super::ai::entity_view::aabb_intersects(&search, &other.aabb()) {
+                        continue;
+                    }
+                    found = Some(other.id);
+                    break;
+                }
+                self.ai.follow_mob_target = found;
+                found.is_some()
+            }
             Goal::Beg => {
                 // `BegGoal.canUse` : joueur le plus proche dans 8 blocs tenant
                 // un item intéressant (`lookDistance = 8`).
@@ -24069,8 +24135,38 @@ impl Mob {
                     && self.ai.breed_love_time < 60
             }
             Goal::Tempt => {
-                !(self.kind == MobKind::Cat && self.tame)
-                    && self.tempt_usable(player, holding_wheat)
+                if (self.kind == MobKind::Cat && self.tame)
+                    || !self.tempt_usable(player, holding_wheat)
+                {
+                    return false;
+                }
+                // `TemptGoal.canScare` (chat/ocelot : constructeur avec
+                // `canScare = true`) : à moins de 6 blocs, le joueur doit
+                // rester immobile (±0.1 bloc, d² ≤ 0.01) et ne pas tourner de
+                // plus de 5° ; sinon la tentation s'arrête `canContinueToUse`.
+                if matches!(self.kind, MobKind::Cat | MobKind::Ocelot) {
+                    if let Some(p) = player {
+                        let dx = p.position.x - self.ai.tempt_px;
+                        let dy = p.position.y - self.ai.tempt_py;
+                        let dz = p.position.z - self.ai.tempt_pz;
+                        let player_moved_sq = dx * dx + dy * dy + dz * dz;
+                        if self.distance_sq_to_player(p) < 36.0 {
+                            if player_moved_sq > 0.01
+                                || (p.camera.pitch - self.ai.tempt_p_rot_x).abs() > 5.0
+                                || (p.camera.yaw - self.ai.tempt_p_rot_y).abs() > 5.0
+                            {
+                                return false;
+                            }
+                        } else {
+                            self.ai.tempt_px = p.position.x;
+                            self.ai.tempt_py = p.position.y;
+                            self.ai.tempt_pz = p.position.z;
+                        }
+                        self.ai.tempt_p_rot_x = p.camera.pitch;
+                        self.ai.tempt_p_rot_y = p.camera.yaw;
+                    }
+                }
+                true
             }
             Goal::Panic => {
                 // `Panda.PandaPanicGoal.canContinueToUse` : assis → arrêt
@@ -24220,6 +24316,29 @@ impl Mob {
                     })
                     .unwrap_or(false)
             }
+            Goal::FollowMob => {
+                // `FollowMobGoal.canContinueToUse` : cible non nulle,
+                // navigation non terminée et distance² > stopDistance² (9).
+                let Some(id) = self.ai.follow_mob_target else {
+                    return false;
+                };
+                let Some(target) = view.find(id) else {
+                    return false;
+                };
+                let nav_done = if self.has_flying_move_control() {
+                    self.fly_nav.is_done()
+                } else {
+                    self.ai
+                        .nav
+                        .path
+                        .as_ref()
+                        .map_or(true, |p| p.is_done())
+                };
+                if nav_done {
+                    return false;
+                }
+                (target.position - self.position).magnitude2() > 9.0
+            }
             Goal::Beg => {
                 // `BegGoal.canContinueToUse` : joueur vivant (mono-joueur),
                 // distance² ≤ 64, lookTime > 0 et item toujours intéressant.
@@ -24357,6 +24476,21 @@ impl Mob {
                 // `LeapAtTargetGoal.start` (l. 579-587) : impulsion vers la
                 // cible + `yd` vertical (`ai::behaviors::leap_velocity`).
                 self.run_leap(player, view);
+            }
+            Goal::Tempt => {
+                // `TemptGoal.start` : mémorise position et rotations du joueur
+                // (`px/py/pz`, `pRotX/pRotY`) pour `canScare`.
+                if let Some(p) = player {
+                    self.ai.tempt_px = p.position.x;
+                    self.ai.tempt_py = p.position.y;
+                    self.ai.tempt_pz = p.position.z;
+                    self.ai.tempt_p_rot_x = p.camera.pitch;
+                    self.ai.tempt_p_rot_y = p.camera.yaw;
+                }
+            }
+            Goal::FollowMob => {
+                // `FollowMobGoal.start` : `timeToRecalcPath = 0`.
+                self.ai.follow_mob_recalc = 0;
             }
             Goal::FollowParent => {
                 // `FollowParentGoal.start` (l. 62-64).
@@ -24629,6 +24763,16 @@ impl Mob {
                 self.flying_control.move_to = false;
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             }
+            Goal::FollowMob => {
+                // `FollowMobGoal.stop` : `followingMob = null`,
+                // `navigation.stop()`.
+                self.ai.follow_mob_target = None;
+                self.ai.follow_mob_pos = None;
+                self.ai.follow_mob_recalc = 0;
+                self.ai.nav.stop();
+                self.fly_nav.stop();
+                self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
+            }
             Goal::Beg => {
                 // `BegGoal.stop` : `isInterested = false`, `player = null`.
                 self.ai.wolf_interested = false;
@@ -24731,9 +24875,13 @@ impl Mob {
         view: &EntityView,
     ) -> Option<f32> {
         match goal {
-            // La poussée verticale de `FloatGoal` est appliquée par
-            // `apply_physics` (écart documenté : tirage 0.8 non porté).
-            Goal::Float => None,
+            // `FloatGoal.tick` : `nextFloat() < 0.8F` → `getJumpControl().jump()`
+            // (saut de nage `jumpInLiquid` +0.04, appliqué par la physique).
+            Goal::Float => {
+                self.ai.float_rolled = true;
+                self.ai.float_jump = rand01(&mut self.rng) < FLOAT_SWIM_CHANCE;
+                None
+            }
             Goal::Stare => self.run_stare(world, player),
             Goal::MeleeAttack => {
                 self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
@@ -24882,6 +25030,65 @@ impl Mob {
                     let speed = self.kind.speed() * speed_mod;
                     if !self.follow_target(world, target, speed) {
                         self.steer_directly(target, speed);
+                    }
+                }
+                None
+            }
+            Goal::FollowMob => {
+                // `FollowMobGoal.tick` (FollowMobGoal.java:79-109) : regard vers
+                // la cible (appliqué par `update_head`), puis toutes les
+                // `adjustedTickDelay(10)` = 5 ticks, recalcule la distance :
+                // > 3 blocs → avance vers elle ; ≤ 3 → s'écarte (mob − delta)
+                // ; sinon arrête la navigation. Ignoré si le mob est en laisse.
+                self.ai.follow_mob_pos = None;
+                let Some(id) = self.ai.follow_mob_target else {
+                    return None;
+                };
+                if self.leash.is_some() {
+                    return None;
+                }
+                let Some(target) = view.find(id).cloned() else {
+                    return None;
+                };
+                self.ai.follow_mob_pos = Some(target.eye_position());
+                self.ai.follow_mob_recalc -= 1;
+                if self.ai.follow_mob_recalc <= 0 {
+                    self.ai.follow_mob_recalc = ai::adjusted_tick_delay(
+                        Goal::FollowMob.requires_update_every_tick(),
+                        10,
+                    );
+                    let d3 = (target.position - self.position).magnitude2();
+                    let stop_distance = 3.0f32;
+                    let speed_modifier = 1.0f32;
+                    if d3 > stop_distance * stop_distance {
+                        if self.has_flying_move_control() {
+                            self.fly_nav.move_to(target.position, speed_modifier);
+                        } else {
+                            let speed = self.kind.speed() * speed_modifier;
+                            if !self.follow_target(world, target.position, speed) {
+                                self.steer_directly(target.position, speed);
+                            }
+                        }
+                    } else if d3 <= stop_distance {
+                        // `navigation.moveTo(mob.x - d4, mob.y, mob.z - d5)` :
+                        // point symétrique de la cible par rapport au mob.
+                        let away = Vector3::new(
+                            self.position.x - (target.position.x - self.position.x),
+                            self.position.y,
+                            self.position.z - (target.position.z - self.position.z),
+                        );
+                        if self.has_flying_move_control() {
+                            self.fly_nav.move_to(away, speed_modifier);
+                        } else {
+                            let speed = self.kind.speed() * speed_modifier;
+                            if !self.follow_target(world, away, speed) {
+                                self.steer_directly(away, speed);
+                            }
+                        }
+                    } else {
+                        self.ai.nav.stop();
+                        self.fly_nav.stop();
+                        self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
                     }
                 }
                 None
@@ -26679,12 +26886,28 @@ impl Mob {
         }
     }
 
+    /// `FloatGoal.tick` / `Swim.tick` : décide si le saut de nage (+0.04)
+    /// s'applique ce tick. `float_rolled` vrai si `Goal::Float` a été tické
+    /// par le sélecteur ; sinon (Brain hors sélecteur) on fait le tirage 0.8
+    /// ici, comme `Swim.tick` (`nextFloat() < 0.8F`). Repli non consommé deux
+    /// fois : un seul appel par tick.
+    fn float_swim_jump(&mut self) -> bool {
+        if self.ai.float_rolled {
+            self.ai.float_jump
+        } else {
+            self.ai.float_rolled = true;
+            self.ai.float_jump = rand01(&mut self.rng) < FLOAT_SWIM_CHANCE;
+            self.ai.float_jump
+        }
+    }
+
     /// Physique d'un tick : vitesse horizontale voulue (ou freinage), gravité /
     /// flottabilité, saut demandé par le chemin, déplacement avec balayage +
     /// pas automatique, animation.
     fn apply_physics(&mut self, world: &World, in_water: bool) {
-        // `FloatGoal` : poussée vers la surface dans l'eau.
-        if in_water && self.ai.goal_is_active(Goal::Float) {
+        // `FloatGoal` / `Swim` : `jumpInLiquid` +0.04 les ticks où le tirage
+        // 0.8 a demandé un saut.
+        if in_water && self.ai.goal_is_active(Goal::Float) && self.float_swim_jump() {
             self.velocity.y += WATER_UP_PUSH;
         }
 
@@ -27075,14 +27298,26 @@ impl Mob {
             let eye = self.eye_position();
             let target_eye = Vector3::new(t.position.x, t.position.y + t.eye_height, t.position.z);
             (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
+        } else if let Some(target_eye) = self
+            .ai
+            .follow_mob_pos
+            .filter(|_| self.ai.goal_is_active(Goal::FollowMob))
+        {
+            // `FollowMobGoal.tick` : `lookControl.setLookAt(followingMob, 10,
+            // maxHeadXRot)`.
+            let eye = self.eye_position();
+            (yaw_between(eye, target_eye), pitch_between(eye, target_eye))
         } else if look_at_player {
             let p = player.unwrap();
             let eye = self.eye_position();
-            let pe = Vector3::new(
-                p.position.x,
-                p.position.y + physics::PLAYER_EYE_HEIGHT,
-                p.position.z,
-            );
+            let target_y = if ai::look_at_player_only_horizontal(self.kind) {
+                // `LookAtPlayerGoal.tick` : `onlyHorizontal ? mob.getEyeY() :
+                // lookAt.getEyeY()` (shulker).
+                eye.y
+            } else {
+                p.position.y + physics::PLAYER_EYE_HEIGHT
+            };
+            let pe = Vector3::new(p.position.x, target_y, p.position.z);
             (yaw_between(eye, pe), pitch_between(eye, pe))
         } else if self.ai.goal_is_active(Goal::RandomLookAround) {
             // `RandomLookAroundGoal.tick` (RandomLookAroundGoal.java:624-627) :
@@ -28466,6 +28701,175 @@ mod tests {
             }
         }
         assert!(wandered, "Wander doit finir par démarrer à la cadence Vanilla");
+    }
+
+    /// `FloatGoal.tick` / `Swim.tick` : tirage `nextFloat() < 0.8F` par tick
+    /// (le saut de nage n'est demandé qu'au succès).
+    #[test]
+    fn float_goal_tire_80_pourcent_par_tick() {
+        let mut world = flat_world();
+        let mut mob = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        let view = EntityView::default();
+        let mut jumps = 0;
+        for _ in 0..1000 {
+            mob.ai.float_rolled = false;
+            mob.goal_tick(&mut world, Goal::Float, None, false, true, 2, &view);
+            assert!(mob.ai.float_rolled);
+            if mob.ai.float_jump {
+                jumps += 1;
+            }
+        }
+        assert!(
+            (750..=850).contains(&jumps),
+            "tirage 0.8 attendu (~800/1000), obtenu {jumps}"
+        );
+        // La physique ne pousse (+0.04) que si le tirage a réussi.
+        mob.ai.active = Some(Goal::Float);
+        world.set_block_world(8, 300, 8, BLOCK_WATER);
+        world.set_block_world(8, 301, 8, BLOCK_WATER);
+        mob.position = Vector3::new(8.5, 300.0, 8.5);
+        mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+        mob.ai.float_rolled = true;
+        mob.ai.float_jump = false;
+        mob.apply_physics(&world, true);
+        let vy_no_jump = mob.velocity.y;
+        mob.position = Vector3::new(8.5, 300.0, 8.5);
+        mob.velocity = Vector3::new(0.0, 0.0, 0.0);
+        mob.ai.float_rolled = true;
+        mob.ai.float_jump = true;
+        mob.apply_physics(&world, true);
+        assert!(
+            mob.velocity.y > vy_no_jump + 0.02,
+            "le saut de nage ajoute 0.04 : sans={vy_no_jump}, avec={}",
+            mob.velocity.y
+        );
+    }
+
+    /// `TemptGoal.canScare` (chat/ocelot, `canScare = true`) : à moins de 6
+    /// blocs, une rotation du joueur > 5° (ou un mouvement > 0.1) interrompt
+    /// la tentation ; un animal sans canScare (vache) continue.
+    #[test]
+    fn tempt_can_scare_chat_et_ocelot() {
+        let mut world = flat_world();
+        for kind in [MobKind::Cat, MobKind::Ocelot] {
+            let mut mob = spawn(kind, 8.5, 300.0, 8.5);
+            let mut player = player_at(12.5, 300.0, 8.5); // 4 blocs (< 6)
+            mob.tick_ctx(&mut world, Some(&player), true, 2);
+            assert_eq!(
+                mob.ai.active,
+                Some(Goal::Tempt),
+                "{kind:?} : tenté par le joueur qui tient du blé"
+            );
+            // Immobile et sans rotation : la tentation continue.
+            mob.tick_ctx(&mut world, Some(&player), true, 2);
+            assert_eq!(mob.ai.active, Some(Goal::Tempt));
+            // Rotation > 5° : `canContinueToUse` faux → arrêt + calmDown.
+            player.camera.yaw += 10.0;
+            mob.tick_ctx(&mut world, Some(&player), true, 2);
+            assert_ne!(
+                mob.ai.active,
+                Some(Goal::Tempt),
+                "{kind:?} : la tentation s'arrête après rotation du joueur"
+            );
+            assert!(mob.ai.tempt_calm_down > 0, "calmDown = reducedTickDelay(100)");
+        }
+        // Témoin : la vache (canScare = false) n'est pas affectée par la rotation.
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        let mut player = player_at(12.5, 300.0, 8.5);
+        cow.tick_ctx(&mut world, Some(&player), true, 2);
+        assert_eq!(cow.ai.active, Some(Goal::Tempt));
+        player.camera.yaw += 20.0;
+        cow.tick_ctx(&mut world, Some(&player), true, 2);
+        assert_eq!(cow.ai.active, Some(Goal::Tempt));
+    }
+
+    /// `LookAtPlayerGoal.onlyHorizontal` (`Shulker` : cible à la hauteur des
+    /// yeux du mob, tangage nul) vs une vache qui incline la tête vers le joueur.
+    #[test]
+    fn look_at_player_only_horizontal_pour_le_shulker() {
+        let world = flat_world();
+        let player = player_at(8.5, 303.0, 13.0);
+        let mut shulker = spawn(MobKind::Shulker, 8.5, 300.0, 8.5);
+        shulker.ai.active = Some(Goal::LookAtPlayer);
+        shulker.ai.look_at_time = 40;
+        for _ in 0..10 {
+            shulker.update_head(Some(&player));
+        }
+        assert!(shulker.head_pitch.abs() < 1e-3, "shulker horizontal : {}", shulker.head_pitch);
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        cow.ai.active = Some(Goal::LookAtPlayer);
+        cow.ai.look_at_time = 40;
+        for _ in 0..10 {
+            cow.update_head(Some(&player));
+        }
+        assert!(
+            cow.head_pitch.abs() > 10.0,
+            "une vache incline la tête : {}",
+            cow.head_pitch
+        );
+        let _ = world;
+    }
+
+    /// `FollowMobGoal` (perroquet, priorité 3) : suit le premier mob d'une
+    /// autre classe dans 7 blocs, ignore les autres perroquets et les mobs
+    /// invisibles, et s'approche de sa cible.
+    #[test]
+    fn follow_mob_perroquet_suit_un_autre_mob() {
+        use crate::entity::ai::entity_view::{EntityId, EntityView};
+
+        let mut world = flat_world();
+        let mut parrot = spawn(MobKind::Parrot, 4.5, 301.0, 8.5);
+        let mut cow = spawn(MobKind::Cow, 10.5, 300.0, 8.5);
+        let other_parrot = spawn(MobKind::Parrot, 5.5, 301.0, 8.5);
+        let mut invisible_cow = spawn(MobKind::Cow, 5.5, 300.0, 8.5);
+        invisible_cow.effects.add(ActiveEffect {
+            id: "minecraft:invisibility".to_string(),
+            amplifier: 0,
+            duration: 1000,
+            ambient: false,
+            show_particles: false,
+            show_icon: false,
+        });
+        // Isole FollowMob pour ne pas être préempté par FlyingWander.
+        parrot
+            .ai
+            .goal_selector
+            .remove_all_goals(|g| *g != Goal::FollowMob);
+        let d0 = (cow.position - parrot.position).magnitude();
+        let mut followed = None;
+        for _ in 0..80 {
+            let view = EntityView::capture(
+                &[parrot.clone(), cow.clone(), other_parrot.clone(), invisible_cow.clone()],
+                None,
+                Some(&world),
+                2,
+            );
+            parrot.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+            if parrot.ai.goal_selector.is_running_goal(&Goal::FollowMob) {
+                followed = parrot.ai.follow_mob_target;
+                break;
+            }
+            let _ = &mut cow;
+        }
+        assert_eq!(
+            followed,
+            Some(EntityId::mob(cow.uid)),
+            "le perroquet cible la vache visible (pas le perroquet, pas le mob invisible)"
+        );
+        for _ in 0..120 {
+            let view = EntityView::capture(
+                &[parrot.clone(), cow.clone(), other_parrot.clone(), invisible_cow.clone()],
+                None,
+                Some(&world),
+                2,
+            );
+            parrot.tick_ctx_with_view(&mut world, None, false, 2, Some(&view));
+        }
+        let d1 = (cow.position - parrot.position).magnitude();
+        assert!(
+            d1 < d0 - 1.0,
+            "le perroquet se rapproche de la vache : {d0} → {d1}"
+        );
     }
 
     /// `TemptGoal` (P5c) : la vache suit le joueur qui tient du blé

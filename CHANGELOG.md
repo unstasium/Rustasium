@@ -1,6 +1,38 @@
 ## [Unreleased]
 
 
+### IA : `FloatGoal` 0,8, `TemptGoal.canScare`, `LookAtPlayer.onlyHorizontal` et `FollowMobGoal` du perroquet
+- **Nage (`Float`)** (`entity/mob.rs`) : `FloatGoal.tick` / `Swim.tick` tire
+  `nextFloat() < 0.8F` chaque tick (`float_jump`/`float_rolled` sur `AiState`) ;
+  `apply_physics` et `apply_flying_control_physics` n'ajoutent la poussée
+  `jumpInLiquid` +0,04 que les ticks réussis (les Brains qui posent
+  `active = Some(Float)` hors sélecteur font le même tirage dans
+  `float_swim_jump`).
+- **Tentation (`Tempt`)** : `canScare` (chat/ocelot, `canScare = true`) porté
+  par `goal_can_continue` : à moins de 6 blocs, un joueur qui bouge de plus de
+  0,1 bloc ou tourne de plus de 5° interrompt la tentation ; position et
+  rotations mémorisées dans `start` (`tempt_px/py/pz`, `tempt_p_rot_{x,y}`).
+- **Regard (`LookAtPlayer`)** : `onlyHorizontal` (shulker,
+  `behaviors::look_at_player_only_horizontal`) vise la hauteur des yeux du mob
+  (tangage nul) au lieu des yeux du joueur.
+- **`FollowMobGoal`** (`Goal::FollowMob`, table `PARROT` priorité 3, 1.0/3/7) :
+  cible le premier mob vivant non invisible d'une autre classe (hors
+  perroquet) dans l'AABB gonflée de 7, en ordre de vue ; suivi par
+  `FlyingPathNavigation` (perroquet) ou `follow_target`, recalcul toutes les 5
+  ticks (`adjustedTickDelay(10)`), arrêt/écart autour de 3 blocs, regard vers
+  la cible (`follow_mob_pos`), ignoré en laisse ; `stop` libère cible et
+  navigation.
+- **Docs** : écarts `Float` 0,8, `canScare`, `onlyHorizontal`, `FollowMobGoal`
+  et `NearestHealableRaiderTargetGoal` mis à jour dans `entity/ai/*`,
+  `entity/mob.rs` et `entity/breeding.rs`.
+- **Tests** : `float_goal_tire_80_pourcent_par_tick` (≈800/1000 et poussée
+  conditionnée), `tempt_can_scare_chat_et_ocelot` (rotation > 5°, témoin
+  vache), `look_at_player_only_horizontal_pour_le_shulker` (tangage nul vs
+  vache), `follow_mob_perroquet_suit_un_autre_mob` (vache visible suivie,
+  perroquet et mob invisible ignorés) ; suite `entity::` (1561 verts, 5
+  ignorés) et suite complète moteur : **4726 passés, 0 échec, 24 ignorés**.
+
+
 ### IA et raids : sorcière soigneuse de raiders (`NearestHealableRaiderTargetGoal`)
 - **Ciblage** (`entity/ai/targeting.rs`, `entity/ai/tables.rs`) :
   `TargetGoalKind::HealableRaider(NearestSpec)` câblé en priorité 2 de
