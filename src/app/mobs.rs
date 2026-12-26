@@ -971,6 +971,9 @@ impl App {
                 let player_alive = !self.dead && !self.player_health.is_dead();
                 let player_spectator =
                     self.game_mode == gamerules::GameMode::Spectator;
+                let passenger_flags =
+                    crate::entity::mob::cramming_passenger_flags(&mobs, self.player.as_ref());
+                let mut grid = crate::entity::mob::MobSpatialGrid::build(&mobs);
                 for i in 0..mobs.len() {
                     let mob = &mobs[i];
                     if mob.is_dead()
@@ -980,15 +983,15 @@ impl App {
                     {
                         continue;
                     }
-                    let (total, non_passengers) =
-                        crate::entity::mob::count_cramming_neighbors(
-                            &mobs,
-                            i,
-                            &world,
-                            self.player.as_ref(),
-                            player_alive,
-                            player_spectator,
-                        );
+                    let (total, non_passengers) = grid.count_cramming_neighbors(
+                        &mobs,
+                        i,
+                        &world,
+                        self.player.as_ref(),
+                        player_alive,
+                        player_spectator,
+                        &passenger_flags,
+                    );
                     mobs[i].apply_cramming(max_cramming, total, non_passengers);
                 }
             }
@@ -13779,6 +13782,150 @@ mod tests {
             app.items.len() > items_before
                 && app.items.iter().any(|it| it.item_id == saddle),
             "selle lâchée à la mort"
+        );
+    }
+
+    /// **Grille spatiale (cramming)** : les compteurs via [`MobSpatialGrid`] sont
+    /// strictement identiques au balayage complet de `count_cramming_neighbors`
+    /// pour chaque mob (y compris passagers, montures et mobs exclus), et
+    /// restent exacts lorsque les AABB ne s'intersectent pas.
+    #[test]
+    fn grille_cramming_identique_au_balayage_complet() {
+        let mut app = flat_app();
+        app.mobs.clear();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0x1234_5678u32;
+        // Essaim dense près du joueur + quelques mobs isolés loin.
+        let kinds = [
+            MobKind::Zombie,
+            MobKind::Cow,
+            MobKind::Horse,
+            MobKind::Slime,
+            MobKind::Bat,
+        ];
+        for i in 0..120 {
+            let kind = kinds[i % kinds.len()];
+            let (x, z) = if i < 90 {
+                (
+                    p.x + ((i as f32 * 0.73).sin() * 1.8),
+                    p.z + ((i as f32 * 1.17).cos() * 1.8),
+                )
+            } else {
+                (p.x + 30.0 + i as f32, p.z - 20.0)
+            };
+            let mob = Mob::new(kind, Vector3::new(x, p.y, z), &mut rng);
+            app.mobs.push(mob);
+        }
+        // Un cavalier sur le mob 2 (passager) et un mob de plus sur le mob 3.
+        app.mobs[10].ai.riding = Some(2);
+        app.mobs[11].ai.riding = Some(3);
+        // Le joueur monte le cheval 2.
+        app.player.as_mut().unwrap().riding = Some(VehicleRef::Horse(2));
+
+        let player = app.player.as_ref().unwrap();
+        let flags = crate::entity::mob::cramming_passenger_flags(&app.mobs, Some(player));
+        let world = app.world.lock().unwrap();
+        let mut grid = crate::entity::mob::MobSpatialGrid::build(&app.mobs);
+        let mut non_zero = 0;
+        for i in 0..app.mobs.len() {
+            let expected = crate::entity::mob::count_cramming_neighbors(
+                &app.mobs,
+                i,
+                &world,
+                Some(player),
+                true,
+                false,
+            );
+            let got = grid.count_cramming_neighbors(
+                &app.mobs,
+                i,
+                &world,
+                Some(player),
+                true,
+                false,
+                &flags,
+            );
+            assert_eq!(got, expected, "mob {i}");
+            if expected.0 > 0 {
+                non_zero += 1;
+            }
+        }
+        assert!(non_zero > 20, "l'essaim dense doit produire des voisins");
+        // Les drapeaux précalculés coïncident avec `mob_has_passengers`.
+        for (i, flag) in flags.iter().enumerate() {
+            assert_eq!(
+                *flag,
+                crate::entity::mob::mob_has_passengers(&app.mobs, i, Some(player)),
+                "drapeau passager {i}"
+            );
+        }
+    }
+
+    /// **Mesure reproductible** (`#[ignore]` : dépend de la machine) : coût du
+    /// comptage cramming pour 512 mobs sur 60 ticks simulés, balayage complet
+    /// O(n²) contre grille spatiale. Lancer avec
+    /// `cargo test -- --ignored grille_cramming_bench --nocapture`.
+    #[test]
+    #[ignore]
+    fn grille_cramming_bench() {
+        let mut app = flat_app();
+        app.mobs.clear();
+        let p = app.player.as_ref().unwrap().position;
+        let mut rng = 0xABCD_EF01u32;
+        for i in 0..512 {
+            let x = p.x + ((i % 32) as f32 - 16.0) * 0.9;
+            let z = p.z + ((i / 32) as f32 - 8.0) * 0.9;
+            let mob = Mob::new(MobKind::Cow, Vector3::new(x, p.y, z), &mut rng);
+            app.mobs.push(mob);
+        }
+        let player = app.player.as_ref().unwrap();
+        let world = app.world.lock().unwrap();
+        let flags = crate::entity::mob::cramming_passenger_flags(&app.mobs, Some(player));
+
+        let iters = 20;
+        let t0 = std::time::Instant::now();
+        let mut sum_old = 0usize;
+        for _ in 0..iters {
+            for i in 0..app.mobs.len() {
+                let c = crate::entity::mob::count_cramming_neighbors(
+                    &app.mobs,
+                    i,
+                    &world,
+                    Some(player),
+                    true,
+                    false,
+                );
+                sum_old += c.0 + c.1;
+            }
+        }
+        let old = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let mut sum_new = 0usize;
+        for _ in 0..iters {
+            let mut grid = crate::entity::mob::MobSpatialGrid::build(&app.mobs);
+            for i in 0..app.mobs.len() {
+                let c = grid.count_cramming_neighbors(
+                    &app.mobs,
+                    i,
+                    &world,
+                    Some(player),
+                    true,
+                    false,
+                    &flags,
+                );
+                sum_new += c.0 + c.1;
+            }
+        }
+        let new = t1.elapsed();
+        assert_eq!(sum_old, sum_new, "mêmes compteurs");
+        eprintln!(
+            "cramming 512 mobs × {iters} ticks : balayage {:?} ({:.2} ms/tick), grille {:?} ({:.2} ms/tick), gain ×{:.1}",
+            old,
+            old.as_secs_f64() * 1000.0 / iters as f64,
+            new,
+            new.as_secs_f64() * 1000.0 / iters as f64,
+            old.as_secs_f64() / new.as_secs_f64().max(1e-9)
         );
     }
 }

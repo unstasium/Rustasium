@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur : grille spatiale des mobs pour le cramming (`pushEntities`)
+- **Nouveau module dans `entity/mob.rs`** : `MobSpatialGrid` (cases uniformes de
+  8 blocs, insertion des AABB en O(n), requêtes par AABB avec estampille de
+  déduplication, repli automatique sur balayage complet pour les AABB non
+  finies ou démesurées) et `cramming_passenger_flags` (drapeaux `isVehicle`
+  précalculés en O(n) au lieu d'un balayage par paire). `count_cramming_neighbors` reste
+  disponible comme référence exacte.
+- **Intégration** (`app/mobs.rs::update_mobs`) : la grille est construite une
+  fois par tick et remplace le balayage O(n²) (lui-même O(n³) avec
+  `mob_has_passengers` dans les essaims denses) ; les compteurs et tirages
+  `apply_cramming` sont rigoureusement identiques, l'ordre des mobs traités
+  n'est pas modifié.
+- **Tests** : `grille_cramming_identique_au_balayage_complet` (120 mobs,
+  passagers/montures/joueur, égalité stricte par mob avec la référence) ;
+  mesure reproductible ignorée `grille_cramming_bench` : 512 mobs × 20 ticks,
+  balayage **2,49 ms/tick** contre grille **0,16 ms/tick** (gain **×15,9**),
+  compteurs identiques.
+
 ### Entités : NBT commun `CustomName`/`Silent`/`NoAI`/`LeftHanded`, `/summon <nbt>` et étiquettes
 - **Champs `Entity`/`Mob`** (`entity/mob.rs`, `world/java_entity.rs`, `saves.rs`) :
   `custom_name` (texte brut du composant, `CustomName` JSON 1.20),

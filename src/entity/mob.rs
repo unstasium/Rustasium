@@ -264,6 +264,7 @@
 
 use cgmath::{InnerSpace, Point3, Vector3};
 use mc_anvil::nbt::Tag;
+use std::collections::HashMap;
 
 use crate::entity::effect::{ActiveEffect, ActiveEffects};
 use crate::inventory::ItemStack;
@@ -5661,6 +5662,207 @@ pub fn mob_has_passengers(
         return true;
     }
     mobs.iter().any(|m| m.ai.riding == Some(index))
+}
+
+/// `has_passengers[j]` précalculé en O(n) : `index` porte-t-il des passagers
+/// (`isVehicle` : un autre mob assis dessus ou le joueur qui le monte) — pour
+/// `AbstractHorse.isPushable`. Équivalent vectoriel de [`mob_has_passengers`]
+/// qui évite un balayage complet des mobs pour chaque paire testée.
+pub fn cramming_passenger_flags(
+    mobs: &[Mob],
+    player: Option<&PlayerPhysics>,
+) -> Vec<bool> {
+    let mut flags = vec![false; mobs.len()];
+    if let Some(p) = player {
+        if let Some(crate::world::vehicle::VehicleRef::Horse(index)) = p.riding {
+            if let Some(f) = flags.get_mut(index) {
+                *f = true;
+            }
+        }
+    }
+    for m in mobs {
+        if let Some(index) = m.ai.riding {
+            if let Some(f) = flags.get_mut(index) {
+                *f = true;
+            }
+        }
+    }
+    flags
+}
+
+/// Grille spatiale uniforme des `Mob` (AABB par case de 8 blocs) pour les
+/// requêtes de voisinage par AABB (`pushEntities`/cramming). Construite une
+/// fois par tick en O(n), elle donne le **même ensemble** de candidats que le
+/// balayage complet (les AABB qui s'intersectent partagent au moins une case)
+/// sans changer l'ordre des résultats : le comptage et les tirages RNG
+/// restent identiques.
+#[derive(Debug)]
+pub struct MobSpatialGrid {
+    cells: HashMap<(i32, i32, i32), Vec<u32>>,
+    aabbs: Vec<Aabb>,
+    seen: Vec<u32>,
+    query_id: u32,
+    fallback: bool,
+}
+
+impl MobSpatialGrid {
+    /// Taille de case en blocs (assez grande pour que chaque mob standard
+    /// tienne dans une ou deux cases, assez fine pour limiter les candidats).
+    pub const CELL_SIZE: f32 = 8.0;
+
+    fn cell_bounds(aabb: &Aabb) -> (i32, i32, i32, i32, i32, i32) {
+        let inv = 1.0 / Self::CELL_SIZE;
+        (
+            (aabb.min.x * inv).floor() as i32,
+            (aabb.max.x * inv).floor() as i32,
+            (aabb.min.y * inv).floor() as i32,
+            (aabb.max.y * inv).floor() as i32,
+            (aabb.min.z * inv).floor() as i32,
+            (aabb.max.z * inv).floor() as i32,
+        )
+    }
+
+    /// Construit la grille depuis les AABB courantes des mobs.
+    pub fn build(mobs: &[Mob]) -> Self {
+        let aabbs: Vec<Aabb> = mobs.iter().map(|m| m.aabb()).collect();
+        let mut cells: HashMap<(i32, i32, i32), Vec<u32>> =
+            HashMap::with_capacity(mobs.len().min(1024));
+        let mut bounds = Vec::with_capacity(mobs.len());
+        let mut fallback = false;
+        for aabb in &aabbs {
+            if !aabb.min.x.is_finite()
+                || !aabb.min.y.is_finite()
+                || !aabb.min.z.is_finite()
+                || !aabb.max.x.is_finite()
+                || !aabb.max.y.is_finite()
+                || !aabb.max.z.is_finite()
+            {
+                fallback = true;
+                break;
+            }
+            let b = Self::cell_bounds(aabb);
+            // Un AABB pathologique (position immense) ne doit pas créer des
+            // millions de cases : on abandonne la grille et les requêtes
+            // retombent sur le balayage complet (résultats identiques).
+            let span = (b.1.saturating_sub(b.0) as i64 + 1)
+                .saturating_mul(b.3.saturating_sub(b.2) as i64 + 1)
+                .saturating_mul(b.5.saturating_sub(b.4) as i64 + 1);
+            if span > 4096 {
+                fallback = true;
+                break;
+            }
+            bounds.push(b);
+        }
+        if !fallback {
+            for (i, (x0, x1, y0, y1, z0, z1)) in bounds.into_iter().enumerate() {
+                for x in x0..=x1 {
+                    for y in y0..=y1 {
+                        for z in z0..=z1 {
+                            cells.entry((x, y, z)).or_default().push(i as u32);
+                        }
+                    }
+                }
+            }
+        } else {
+            cells.clear();
+        }
+        let n = aabbs.len();
+        Self {
+            cells,
+            aabbs,
+            seen: vec![0; n],
+            query_id: 0,
+            fallback,
+        }
+    }
+
+    /// Appelle `f` pour chaque mob dont l'AABB intersecte `aabb`, une seule
+    /// fois par index. `f` peut recevoir les candidats dans un ordre différent
+    /// du balayage complet, mais les compteurs produits sont identiques.
+    pub fn for_each_candidate(&mut self, aabb: &Aabb, mut f: impl FnMut(usize)) {
+        if self.fallback {
+            for j in 0..self.aabbs.len() {
+                if self.aabbs[j].intersects(aabb) {
+                    f(j);
+                }
+            }
+            return;
+        }
+        self.query_id = self.query_id.wrapping_add(1);
+        if self.query_id == 0 {
+            self.seen.fill(0);
+            self.query_id = 1;
+        }
+        let q = self.query_id;
+        let (x0, x1, y0, y1, z0, z1) = Self::cell_bounds(aabb);
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                for z in z0..=z1 {
+                    let Some(list) = self.cells.get(&(x, y, z)) else {
+                        continue;
+                    };
+                    for &raw in list {
+                        let idx = raw as usize;
+                        if self.seen[idx] == q {
+                            continue;
+                        }
+                        self.seen[idx] = q;
+                        if self.aabbs[idx].intersects(aabb) {
+                            f(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`count_cramming_neighbors`] via la grille, avec `has_passengers`
+    /// précalculé par [`cramming_passenger_flags`]. Résultat rigoureusement
+    /// identique (compteurs) au balayage complet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_cramming_neighbors(
+        &mut self,
+        mobs: &[Mob],
+        source_index: usize,
+        world: &World,
+        player: Option<&PlayerPhysics>,
+        player_alive: bool,
+        player_spectator: bool,
+        has_passengers: &[bool],
+    ) -> (usize, usize) {
+        let Some(source_aabb) = self.aabbs.get(source_index).copied() else {
+            return (0, 0);
+        };
+        let mut total = 0usize;
+        let mut non_passengers = 0usize;
+        self.for_each_candidate(&source_aabb, |j| {
+            if j == source_index {
+                return;
+            }
+            let m = &mobs[j];
+            let passenger = has_passengers.get(j).copied().unwrap_or(false);
+            if !m.is_pushable(world, passenger) {
+                return;
+            }
+            total += 1;
+            if m.ai.riding.is_none() {
+                non_passengers += 1;
+            }
+        });
+        if let Some(p) = player {
+            if player_alive
+                && !player_spectator
+                && p.aabb().intersects(&source_aabb)
+                && !on_climbable_block(world, p.position.x, p.position.y, p.position.z)
+            {
+                total += 1;
+                if p.riding.is_none() {
+                    non_passengers += 1;
+                }
+            }
+        }
+        (total, non_passengers)
+    }
 }
 
 /// Compte les entités poussables dans l'AABB du mob `source_index`
