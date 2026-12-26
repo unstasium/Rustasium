@@ -1559,6 +1559,27 @@ pub fn can_unlock_at(
     }
 }
 
+/// Bloc dont le block entity Vanilla porte un `LockCode`
+/// (`BaseContainerBlockEntity.lockKey`) : tous les conteneurs de base et la
+/// balise (`BeaconBlockEntity`, 1.20.1). La boîte de shulker est exclue : son
+/// verrou vit dans `ShulkerBoxState.lock`, pas dans la table latérale.
+pub fn is_lockable_container_block(id: u16) -> bool {
+    matches!(
+        crate::minecraft_data::block_name(id),
+        "chest"
+            | "trapped_chest"
+            | "barrel"
+            | "hopper"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "dispenser"
+            | "dropper"
+            | "brewing_stand"
+            | "beacon"
+    )
+}
+
 impl BlockEntity {
     /// `LockCode` porté par l'état runtime (`ShulkerBoxState.lock`) ; les
     /// autres conteneurs passent par [`lock_code_at`] (table par position).

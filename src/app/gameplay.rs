@@ -14220,6 +14220,18 @@ impl App {
         // **tické** (fourneau qui cuit, hopper qui transfère) sans devoir être
         // ouvert d'abord.
         self.register_placed_block_entity(place_x, place_y, place_z, placement.state);
+        // `BlockItem.updateCustomBlockEntityTag` → `BlockEntity.load` : le
+        // `BlockEntityTag.Lock` de la pile posée pose le cadenas
+        // (`BaseContainerBlockEntity.lockKey` / `BeaconBlockEntity.lockKey`)
+        // sur tous les conteneurs concernés ; la boîte de shulker le reçoit
+        // dans son propre état ci-dessous.
+        if crate::world::block_entity::is_lockable_container_block(placement.block_id) {
+            let lock = self.inventory.held_meta().and_then(|m| m.lock.clone());
+            crate::world::block_entity::store_lock_key(
+                (place_x, place_y, place_z),
+                lock.as_deref(),
+            );
+        }
         // `EnchantmentTableBlock.setPlacedBy` : un item renommé transmet son
         // nom personnalisé (`CustomName`) au block entity posé.
         if crate::world::block_entity::enchanting_table::is_enchanting_table_block(
@@ -31453,5 +31465,84 @@ mod tests {
             "sand",
             "le sable atterrit ensuite dans la cellule libérée"
         );
+    }
+
+    /// `BlockEntityTag.Lock` d'un item posé : le cadenas est appliqué au
+    /// block entity de tous les conteneurs Vanilla (coffre, tonneau, hopper,
+    /// fourneau, distributeur, alambic, balise), et le nom personnalisé de la
+    /// main ouvre le cadenas (`LockCode.unlocks_with`).
+    #[test]
+    fn pose_conteneur_applique_le_verrou_de_l_item() {
+        data();
+        let _guard = crate::world::block_entity::test_lock();
+        for name in [
+            "chest",
+            "trapped_chest",
+            "barrel",
+            "hopper",
+            "furnace",
+            "blast_furnace",
+            "smoker",
+            "dispenser",
+            "dropper",
+            "brewing_stand",
+            "beacon",
+        ] {
+            crate::world::block_entity::clear_registry();
+            let mut app = App::new();
+            app.audio = None;
+            let id = crate::minecraft_data::id_by_name(name).unwrap();
+            app.inventory.select_slot(0);
+            app.inventory.slots[0] = ItemStack::new(id, 1);
+            let slot = app.inventory.selected_slot();
+            let mut meta = crate::minecraft_data::ItemMeta::new();
+            meta.lock = Some("clef".to_string());
+            app.inventory.set_meta(slot, Some(meta));
+            {
+                let mut world = app.world.lock().unwrap();
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(std::sync::Mutex::new(
+                        crate::world::chunk::Chunk::new(0, 0),
+                    )),
+                );
+                world.set_block_world(1, 90, 1, BLOCK_STONE);
+                world.set_block_world(1, 91, 1, BLOCK_AIR);
+            }
+            let player = PlayerPhysics::new(Point3::new(100.0, 100.0, 100.0));
+            let hit = RaycastResult {
+                block_pos: (1, 90, 1),
+                face: Face::Up,
+                hit_pos: Point3::new(1.5, 91.0, 1.5),
+                distance: 2.0,
+                state: crate::world::block::default_state(BLOCK_STONE),
+            };
+            let world_arc = app.world.clone();
+            let mut world = world_arc.lock().unwrap();
+            assert!(app.place_block(&mut world, &hit, &player), "pose {name}");
+            drop(world);
+            let pos = (1, 91, 1);
+            assert!(
+                crate::world::block_entity::lock_code_at(pos).is_some(),
+                "verrou posé sur {name}"
+            );
+            assert!(
+                !crate::world::block_entity::can_unlock_at(pos, false, None),
+                "{name} verrouillé sans clé"
+            );
+            assert!(
+                !crate::world::block_entity::can_unlock_at(pos, false, Some("autre")),
+                "{name} refuse une autre clé"
+            );
+            assert!(
+                crate::world::block_entity::can_unlock_at(pos, false, Some("clef")),
+                "{name} s'ouvre avec le nom de la main"
+            );
+            assert!(
+                crate::world::block_entity::can_unlock_at(pos, true, None),
+                "spectateur toujours autorisé sur {name}"
+            );
+        }
+        crate::world::block_entity::clear_registry();
     }
 }

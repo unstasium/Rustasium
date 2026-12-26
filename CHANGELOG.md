@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Blocs : `BlockEntityTag.Lock` des conteneurs appliqué à la pose
+- **`place_block`** (`app/gameplay.rs`) : après `register_placed_block_entity`,
+  si le bloc posé est un conteneur à `LockCode` (`BaseContainerBlockEntity`
+  — coffre, coffre piégé, tonneau, hopper, fourneau/fumoir/haut fourneau,
+  distributeur/goutteur -, alambic et balise `BeaconBlockEntity`), la clé
+  `ItemMeta::lock` (`BlockEntityTag.Lock` de la pile tenue) est enregistrée
+  dans la table latérale (`store_lock_key`) ; une pile sans verrou efface un
+  éventuel verrou résiduel. La boîte de shulker reste gérée par son propre
+  état (`ShulkerBoxState.lock`).
+- **`world::block_entity::is_lockable_container_block`** : liste exacte des
+  blocs concernés (le bibliothèque sculptée n'a pas de `LockCode` en 1.20.1).
+- **Comportement** : `/give chest{BlockEntityTag:{Lock:"clef"}}` posé produit
+  un coffre verrouillé : sans clé ou avec un autre nom d'item, l'ouverture est
+  refusée ; avec un item nommé « clef » en main, elle passe
+  (`can_unlock_at`) ; spectateur toujours autorisé.
+- **Tests** : `pose_conteneur_applique_le_verrou_de_l_item` (les 11 blocs
+  concernés : pose, verrou présent, refus sans clé/autre clé, ouverture avec
+  la clé, spectateur).
+- **Écarts restants** : à la casse, les conteneurs autres que la boîte de
+  shulker ne transportent toujours pas `BlockEntityTag` dans l'item
+  (Vanilla `BlockEntity.saveToItem` ne le fait pas pour eux ; seuls les
+  champs que le jeu écrit explicitement sont concernés). `CustomName` de
+  `BlockEntityTag` n'est toujours pas distingué de `display.Name` dans
+  `ItemMeta`.
+
 ### Moteur : sections vidées retirées de `section_non_air` (compteur exact par section)
 - **`Chunk`** (`world/chunk.rs`) : nouveau compteur `section_non_air_counts`
   (`[u16; 32]`) maintenu en O(1) par `set_state` (initialisé dans
