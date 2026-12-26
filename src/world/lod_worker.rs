@@ -52,7 +52,7 @@ pub struct LodJob {
 
 /// Résultat produit par un worker.
 ///
-/// `mesh == None` : la colonne n'a pas de LOD (Nether, ou générateur
+/// `mesh == None` : la colonne n'a pas de LOD (générateur
 /// indisponible). L'appelant doit tout de même oublier la clé de ses tâches
 /// en vol pour ne pas la redemander indéfiniment.
 #[derive(Debug)]
@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn nether_sans_lod_et_capacite_en_vol_bornee() {
+    fn nether_lod_sous_le_toit_et_capacite_en_vol_bornee() {
         data();
         let mut pool = DistantLodWorkers::new(1);
         let job = LodJob {
@@ -332,7 +332,9 @@ mod tests {
         assert_eq!(pool.in_flight(), 1);
         let results = wait_for_results(&mut pool, 1, std::time::Duration::from_secs(60));
         assert_eq!(results.len(), 1);
-        assert!(results[0].mesh.is_none(), "le Nether n'a pas de LOD lointain");
+        let mesh = results[0].mesh.as_ref().expect("le Nether a un LOD lointain");
+        assert!(!mesh.indices.is_empty());
+        assert!(mesh.max_y <= 123.0, "toit de bedrock ignoré");
         // Capacité nulle : aucune tâche acceptée.
         assert!(!pool.submit_if_capacity(job, 0));
         assert_eq!(pool.in_flight(), 0);

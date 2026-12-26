@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur : LOD lointain du Nether et hauteurs worldgen groupées (×16,1 en stride 1)
+- **Nether en LOD lointain** (`world/lod.rs`, `world/lod_worker.rs`) : le
+  Nether n'est plus exclu (`None`). Les colonnes lointaines sont désormais
+  maillées sous le toit de bedrock (`lod_top_y_exclusive` = `height − 5`,
+  règle `bedrock_roof` du `surface_rule`), avec palette netherrack et lave
+  sous le niveau de la mer de lave (`sea_level` 32). Les chunks Nether
+  **chargés** ignorent aussi le toit de bedrock dans `sample_cell`
+  (`build_column_lod_for_dimension`) au lieu de rendre un toit plat ; le
+  documentaire de `render/lod_render.rs` et le test worker sont mis à jour.
+- **Hauteurs worldgen groupées** (`world/gen/chunk_gen.rs`) :
+  `column_base_heights_batched` calcule les hauteurs `WORLD_SURFACE_WG` de
+  toute une colonne 16×16 avec un seul `NoiseChunk` (au lieu d'un par point),
+  résultat identique bit à bit à `base_height_below` point par point (test
+  `hauteurs_batch_identiques_au_ponctuel_et_toit_nether_ignore` sur
+  Overworld/End/Nether). La LOD lointaine l'utilise pour `stride ≤ 4` et
+  garde le chemin ponctuel au-delà (le batch y est plus lent : ×0,80).
+- **Mesure reproductible** (`bench_lod_hauteurs_batch_vs_ponctuel`, ignoré) :
+  sur 1 colonne (graine 42, Overworld), ponctuel → batch :
+  stride 1 (256 points) **180,611 ms → 11,188 ms (×16,14)** ;
+  stride 2 (64 points) **44,784 ms → 6,478 ms (×6,91)** ;
+  stride 4 (16 points) **11,221 ms → 5,120 ms (×2,19)** ;
+  stride 8 (4 points) **2,790 ms → 3,475 ms (×0,80, chemin ponctuel gardé)**.
+- **Écart restant** : la LOD lointaine du Nether reste une coque de surface
+  (pas de structures/forteresses, palette netherrack/lave approchée, pas de
+  teinte de biome fine).
+
 ### Raids : pré-raid de 300 ticks fidèle (`Raid.raidCooldownTicks`) et persistance
 - **Raid** (`world/raid.rs`) : remplacement de `next_wave_in` par
   `pre_raid_ticks` (`raidCooldownTicks`, initialisé à `PRE_RAID_TICKS = 300`

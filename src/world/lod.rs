@@ -49,8 +49,10 @@
 //     worldgen (hauteur de surface + biome, sans générer le chunk) pour les
 //     colonnes lointaines : la palette de surface y est approchée par biome
 //     (herbe/sable/neige/pierre, eau si le biome est aquatique et le sommet
-//     sous le niveau de la mer), le Nether n'est pas généré en LOD (toit plat
-//     de bedrock) et les structures/features ne sont pas représentées ;
+//     sous le niveau de la mer ; Nether : netherrack et lave sous le niveau
+//     de la mer de lave), le toit de bedrock du Nether (`5` dernières couches)
+//     est ignoré pour exposer le terrain réel, et les structures/features ne
+//     sont pas représentées ;
 //   - la coordonnée `y` d'un mesh LOD est l'index local du chunk (0..384,
 //     convention du mesher pleine résolution), sans décalage `min_y`.
 
@@ -293,10 +295,11 @@ fn state_rgb(state: u16) -> [u8; 3] {
 }
 
 /// Échantillonne une cellule de `stride × stride` au centre de son empreinte.
-fn sample_cell(chunk: &Chunk, lx: usize, lz: usize) -> Option<LodCell> {
+fn sample_cell(chunk: &Chunk, lx: usize, lz: usize, max_y_exclusive: usize) -> Option<LodCell> {
     let mut ground: Option<(usize, u16)> = None;
     let mut fluid: Option<(usize, u16)> = None;
-    for yi in (0..CHUNK_SIZE_Y).rev() {
+    let top = max_y_exclusive.min(CHUNK_SIZE_Y);
+    for yi in (0..top).rev() {
         let state = chunk.get_state(lx, yi, lz);
         let id = block_of_state(state);
         if id == 0 {
@@ -556,9 +559,31 @@ fn build_mesh_from_grid(
 /// surface d'eau/lave. `stride` est normalisé (voir [`normalize_stride`]) ;
 /// `revision` est recopié dans le mesh pour la validation du cache.
 pub fn build_column_lod(chunk: &Chunk, stride: u8, revision: u64) -> LodMesh {
+    build_column_lod_for_dimension(
+        chunk,
+        stride,
+        revision,
+        crate::world::gen::dimension::Dimension::Overworld,
+    )
+}
+
+/// Variante par dimension : le Nether ignore son toit de bedrock (`5`
+/// dernières couches, `bedrock_roof`) pour échantillonner le terrain réel.
+pub fn build_column_lod_for_dimension(
+    chunk: &Chunk,
+    stride: u8,
+    revision: u64,
+    dimension: crate::world::gen::dimension::Dimension,
+) -> LodMesh {
+    use crate::world::gen::dimension::Dimension;
     let stride = normalize_stride(stride);
     let s = stride as usize;
     let n = CHUNK_SIZE_X / s; // = 16 / stride (1, 2, 4, 8 ou 16)
+    let max_y_exclusive = if dimension == Dimension::Nether {
+        (Dimension::Nether.height() - 5).max(0) as usize
+    } else {
+        CHUNK_SIZE_Y
+    };
 
     // 1) Grille grossière : top surface par cellule.
     let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
@@ -567,7 +592,7 @@ pub fn build_column_lod(chunk: &Chunk, stride: u8, revision: u64) -> LodMesh {
         for gx in 0..n {
             let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
             let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
-            grid[gx + gz * n] = sample_cell(chunk, lx, lz);
+            grid[gx + gz * n] = sample_cell(chunk, lx, lz, max_y_exclusive);
         }
     }
     build_mesh_from_grid(&grid, n, s, stride, revision)
@@ -598,6 +623,13 @@ fn distant_surface_cell(
         return LodCell {
             top_y: top_local as f32 + 0.875,
             rgb: state_rgb(default_state(BLOCK_WATER)),
+            light: crate::world::chunk::light::FULL_SKY,
+        };
+    }
+    if dimension == Dimension::Nether && top_local < sea_local {
+        return LodCell {
+            top_y: top_local as f32 + 0.875,
+            rgb: state_rgb(default_state(BLOCK_LAVA)),
             light: crate::world::chunk::light::FULL_SKY,
         };
     }
@@ -655,31 +687,47 @@ pub fn build_worldgen_column_lod(
     revision: u64,
 ) -> Option<LodMesh> {
     use crate::world::gen::dimension::Dimension;
-    if dimension == Dimension::Nether {
-        return None;
-    }
     let stride = normalize_stride(stride);
     let s = stride as usize;
     let n = CHUNK_SIZE_X / s;
     let center_off = if s == 1 { 0 } else { s / 2 };
+    let min_block_x = key.0 * CHUNK_SIZE_X as i32;
+    let min_block_z = key.1 * CHUNK_SIZE_Z as i32;
     let grid = crate::world::gen::with_world_gen_dim(seed, dimension, |g| {
         let sea_local = g.dimension.to_local_y(g.gen_settings.sea_level);
-        let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
+        let top_exclusive = g.lod_top_y_exclusive();
+        // Coordonnées des points d'échantillonnage (centre de cellule).
+        let mut points = Vec::with_capacity(n * n);
         for gz in 0..n {
             for gx in 0..n {
                 let lx = (gx * s + center_off).min(CHUNK_SIZE_X - 1);
                 let lz = (gz * s + center_off).min(CHUNK_SIZE_Z - 1);
-                let wx = key.0 * CHUNK_SIZE_X as i32 + lx as i32;
-                let wz = key.1 * CHUNK_SIZE_Z as i32 + lz as i32;
-                let base_y = g.base_height(wx, wz);
-                let top_local = base_y - 1 - g.settings.min_y;
-                let vanilla_y = base_y - 1;
-                let biome = g.biome_at(wx, vanilla_y, wz);
-                let biome_key = crate::world::gen::biome::biome_key(biome);
-                grid[gx + gz * n] = Some(distant_surface_cell(
-                    dimension, biome_key, top_local, sea_local,
-                ));
+                points.push((min_block_x + lx as i32, min_block_z + lz as i32));
             }
+        }
+        // Un seul `NoiseChunk` pour toute la colonne jusqu'à stride 4 (×2,5 à
+        // ×10 mesuré) ; au-delà (4 ou 16 points), les colonnes ponctuelles
+        // restent moins coûteuses.
+        let heights: Vec<i32> = if stride <= 4 {
+            g.column_base_heights_batched(min_block_x, min_block_z, &points, Some(top_exclusive))
+        } else if top_exclusive < g.settings.min_y + g.settings.height {
+            points
+                .iter()
+                .map(|&(wx, wz)| g.base_height_below(wx, wz, top_exclusive))
+                .collect()
+        } else {
+            points.iter().map(|&(wx, wz)| g.base_height(wx, wz)).collect()
+        };
+        let mut grid: Vec<Option<LodCell>> = vec![None; n * n];
+        for (index, &(wx, wz)) in points.iter().enumerate() {
+            let base_y = heights[index];
+            let top_local = base_y - 1 - g.settings.min_y;
+            let vanilla_y = base_y - 1;
+            let biome = g.biome_at(wx, vanilla_y, wz);
+            let biome_key = crate::world::gen::biome::biome_key(biome);
+            grid[index] = Some(distant_surface_cell(
+                dimension, biome_key, top_local, sea_local,
+            ));
         }
         grid
     })?;
@@ -866,7 +914,12 @@ impl World {
     ) -> Option<LodMesh> {
         let arc = self.chunks.get(&key)?;
         let chunk = arc.lock().unwrap();
-        Some(build_column_lod(&chunk, stride, revision))
+        Some(build_column_lod_for_dimension(
+            &chunk,
+            stride,
+            revision,
+            self.dimension,
+        ))
     }
 }
 
@@ -1228,6 +1281,46 @@ mod tests {
     }
 
     #[test]
+    fn hauteurs_batch_identiques_au_ponctuel_et_toit_nether_ignore() {
+        data();
+        use crate::world::gen::dimension::Dimension;
+        for dimension in [Dimension::Overworld, Dimension::End, Dimension::Nether] {
+            crate::world::gen::with_world_gen_dim(42, dimension, |g| {
+                let top = g.lod_top_y_exclusive();
+                let points: Vec<(i32, i32)> = (0..4)
+                    .flat_map(|gz| (0..4).map(move |gx| (gx * 4 + 2, gz * 4 + 2)))
+                    .collect();
+                let batched = g.column_base_heights_batched(0, 0, &points, Some(top));
+                for (index, &(x, z)) in points.iter().enumerate() {
+                    let expected = g.base_height_below(x, z, top);
+                    assert_eq!(
+                        batched[index], expected,
+                        "{dimension:?} ({x},{z}) batch != ponctuel"
+                    );
+                    if dimension == Dimension::Nether {
+                        assert!(
+                            batched[index] <= 123,
+                            "le toit de bedrock Nether est ignoré (y={})",
+                            batched[index]
+                        );
+                    }
+                }
+            })
+            .expect("générateur");
+        }
+        // Un chunk Nether chargé échantillonne aussi sous le toit.
+        let mut chunk = Chunk::new(0, 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                put(&mut chunk, x, 120, z, BLOCK_STONE);
+                put(&mut chunk, x, 127, z, crate::world::gen::blocks::BLOCK_BEDROCK);
+            }
+        }
+        let mesh = build_column_lod_for_dimension(&chunk, 8, 1, Dimension::Nether);
+        assert!((mesh.max_y - 121.0).abs() < 1e-4, "sol sous le toit : {}", mesh.max_y);
+    }
+
+    #[test]
     fn worldgen_lod_lointain_et_palette_biome() {
         data();
         use crate::world::gen::dimension::Dimension;
@@ -1253,12 +1346,66 @@ mod tests {
         assert!(mesh.min_y >= 0.0 && mesh.max_y <= 384.0, "y dans le monde");
         let again = build_worldgen_column_lod(42, Dimension::Overworld, (3, -2), 8, 1).unwrap();
         assert_eq!(mesh, again, "déterministe");
-        // Le Nether n'est pas maillé en LOD lointain (toit plat documenté).
-        assert!(build_worldgen_column_lod(42, Dimension::Nether, (0, 0), 8, 1).is_none());
+        // Le Nether est désormais maillé en LOD lointain sous son toit de
+        // bedrock (terrain + lave), au lieu de renvoyer `None`.
+        let nether = build_worldgen_column_lod(42, Dimension::Nether, (0, 0), 8, 1)
+            .expect("LOD lointain du Nether");
+        assert_eq!(nether.stride, 8);
+        assert!(!nether.indices.is_empty(), "maillage non vide");
+        let max_y = nether.max_y;
+        assert!(max_y <= 123.0, "toit de bedrock ignoré (max_y {max_y})");
     }
 
     /// **Bench (ignoré)** : coût et taille d'un mesh LOD vs colonne complète.
     /// `cargo test -p minecraft_rs lod_benchmark -- --ignored --nocapture`
+    /// **Bench (ignoré)** : coût des hauteurs worldgen LOD par colonne,
+    /// batch (1 `NoiseChunk`/colonne) vs ponctuel, stride 1/2/4/8. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_lod_hauteurs -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_lod_hauteurs_batch_vs_ponctuel() {
+        data();
+        use crate::world::gen::dimension::Dimension;
+        crate::world::gen::with_world_gen_dim(42, Dimension::Overworld, |g| {
+            for stride in [1u8, 2, 4, 8] {
+                let s = stride as usize;
+                let n = 16 / s;
+                let center_off = if s == 1 { 0 } else { s / 2 };
+                let points: Vec<(i32, i32)> = (0..n)
+                    .flat_map(|gz| {
+                        (0..n).map(move |gx| {
+                            (
+                                (gx * s + center_off) as i32,
+                                (gz * s + center_off) as i32,
+                            )
+                        })
+                    })
+                    .collect();
+                let top = g.lod_top_y_exclusive();
+                let iterations = if stride <= 2 { 4 } else { 12 };
+                let t0 = std::time::Instant::now();
+                for _ in 0..iterations {
+                    let _ = g.column_base_heights_batched(0, 0, &points, Some(top));
+                }
+                let batch_ms = t0.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+                let t1 = std::time::Instant::now();
+                for _ in 0..iterations {
+                    let _: Vec<i32> = points
+                        .iter()
+                        .map(|&(x, z)| g.base_height_below(x, z, top))
+                        .collect();
+                }
+                let single_ms = t1.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+                println!(
+                    "[LOD-HEIGHTS] stride {stride} ({} points) : ponctuel {single_ms:.3} ms, batch {batch_ms:.3} ms, gain ×{:.2}",
+                    points.len(),
+                    single_ms / batch_ms.max(1e-6)
+                );
+            }
+        })
+        .expect("générateur");
+    }
+
     #[test]
     #[ignore]
     fn lod_benchmark() {

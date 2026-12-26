@@ -1246,12 +1246,135 @@ impl OverworldGenerator {
                 }
             }
         };
-        self.iterate_noise_column(x, z, predicate)
+        self.iterate_noise_column(x, z, self.top_y_exclusive(), predicate)
+    }
+
+    /// Borne haute exclusive du heightmap `WORLD_SURFACE_WG` : sommet normal
+    /// de la dimension, ou sous le toit de bedrock du Nether (`height - 5`
+    /// couches, `surface_rule` `not(vertical_gradient bedrock_roof)`).
+    pub fn lod_top_y_exclusive(&self) -> i32 {
+        let top = self.settings.min_y + self.settings.height;
+        if self.dimension == Dimension::Nether {
+            // `bedrock_roof` couvre les 5 dernières couches (`below_top` 0..5).
+            top - 5
+        } else {
+            top
+        }
+    }
+
+    fn top_y_exclusive(&self) -> i32 {
+        self.settings.min_y + self.settings.height
+    }
+
+    /// `getBaseHeight(..., WORLD_SURFACE_WG)` borné sous `top_exclusive_y` :
+    /// premier bloc non-air en dessous de cette borne, + 1. Utilisé par la LOD
+    /// lointaine du Nether pour ignorer le toit de bedrock (le toit est plein
+    /// ou percé selon la graine et masquerait tout le terrain).
+    pub fn base_height_below(&self, x: i32, z: i32, top_exclusive_y: i32) -> i32 {
+        self.iterate_noise_column(x, z, top_exclusive_y, |block| {
+            !is_air_state(default_state(block))
+        })
+    }
+
+    /// Équivalent de `iterateNoiseColumn` sur une colonne entière 16×16 :
+    /// calcule `WORLD_SURFACE_WG` pour plusieurs points d'une même colonne
+    /// avec **un seul** `NoiseChunk` (au lieu d'un par point). Les points
+    /// doivent être dans `[min_block_x, min_block_x + 16) × [min_block_z,
+    /// min_block_z + 16)`. Le résultat est identique bit à bit à
+    /// [`Self::base_height_below`] appliqué point par point.
+    pub fn column_base_heights_batched(
+        &self,
+        min_block_x: i32,
+        min_block_z: i32,
+        points: &[(i32, i32)],
+        top_exclusive_y: Option<i32>,
+    ) -> Vec<i32> {
+        let settings = self.settings;
+        let cell_height = settings.cell_height();
+        let cell_width = settings.cell_width();
+        let cells_xz = 16 / cell_width;
+        let k = settings.min_y.div_euclid(cell_height);
+        let l = settings.height.div_euclid(cell_height);
+        let top = top_exclusive_y
+            .unwrap_or(settings.min_y + settings.height)
+            .min(settings.min_y + settings.height);
+        let mut result = vec![settings.min_y; points.len()];
+        if l <= 0 || points.is_empty() || cell_width <= 0 || cells_xz <= 0 {
+            return result;
+        }
+        type Pending = (usize, i32, f64, i32, f64);
+        let mut cells: Vec<Vec<Pending>> = vec![Vec::new(); (cells_xz * cells_xz) as usize];
+        for (index, &(x, z)) in points.iter().enumerate() {
+            let lx = x - min_block_x;
+            let lz = z - min_block_z;
+            let cx = lx.div_euclid(cell_width);
+            let cz = lz.div_euclid(cell_width);
+            if cx < 0 || cx >= cells_xz || cz < 0 || cz >= cells_xz {
+                continue;
+            }
+            let rx = lx - cx * cell_width;
+            let rz = lz - cz * cell_width;
+            cells[(cx * cells_xz + cz) as usize].push((
+                index,
+                x,
+                rx as f64 / cell_width as f64,
+                z,
+                rz as f64 / cell_width as f64,
+            ));
+        }
+        let mut nc = self.noise_chunk(min_block_x, min_block_z, cells_xz);
+        nc.initialize_for_first_cell_x();
+        for cx in 0..cells_xz {
+            nc.advance_cell_x(cx);
+            for cz in 0..cells_xz {
+                let slot = (cx * cells_xz + cz) as usize;
+                if cells[slot].is_empty() {
+                    continue;
+                }
+                'y: for l2 in (0..l).rev() {
+                    nc.select_cell_yz(l2, cz);
+                    for i3 in (0..cell_height).rev() {
+                        let block_y = (k + l2) * cell_height + i3;
+                        if block_y >= top {
+                            continue;
+                        }
+                        nc.update_for_y(block_y, i3 as f64 / cell_height as f64);
+                        let mut i = 0usize;
+                        while i < cells[slot].len() {
+                            let (index, x, fx, z, fz) = cells[slot][i];
+                            nc.update_for_x(x, fx);
+                            nc.update_for_z(z, fz);
+                            let block =
+                                nc.get_interpolated_state().unwrap_or(self.default_block);
+                            if !is_air_state(default_state(block)) {
+                                result[index] = block_y + 1;
+                                cells[slot].swap_remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if cells[slot].is_empty() {
+                            break 'y;
+                        }
+                    }
+                }
+            }
+            nc.swap_slices();
+        }
+        nc.stop_interpolation();
+        result
     }
 
     /// `NoiseBasedChunkGenerator.iterateNoiseColumn` : premier y (de haut en
-    /// bas) satisfaisant `predicate`, + 1 ; `min_y` si aucun.
-    fn iterate_noise_column(&self, x: i32, z: i32, predicate: impl Fn(u16) -> bool) -> i32 {
+    /// bas, sous `top_exclusive_y`) satisfaisant `predicate`, + 1 ; `min_y` si
+    /// aucun.
+    fn iterate_noise_column(
+        &self,
+        x: i32,
+        z: i32,
+        top_exclusive_y: i32,
+        predicate: impl Fn(u16) -> bool,
+    ) -> i32 {
         let settings = self.settings;
         let cell_height = settings.cell_height();
         let cell_width = settings.cell_width();
@@ -1275,6 +1398,9 @@ impl OverworldGenerator {
             nc.select_cell_yz(l2, 0);
             for i3 in (0..cell_height).rev() {
                 let j3 = (k + l2) * cell_height + i3;
+                if j3 >= top_exclusive_y {
+                    continue;
+                }
                 nc.update_for_y(j3, i3 as f64 / cell_height as f64);
                 nc.update_for_x(x, d0);
                 nc.update_for_z(z, d1);

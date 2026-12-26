@@ -36,7 +36,6 @@
 //   · l'éclairage est échantillonné en un point par cellule (air au-dessus de
 //     la surface) et appliqué par la lightmap `@group(1)` ; les flancs
 //     réutilisent la lumière de la cellule de surface ;
-//   · le Nether n'est pas généré en LOD lointain (toit de bedrock plat) ;
 //   · le nombre de colonnes GPU est plafonné par `MAX_LOD_COLUMNS` (les
 //     anneaux les plus proches sont prioritaires).
 
