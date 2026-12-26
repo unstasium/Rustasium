@@ -134,7 +134,7 @@ pub use skull::SkullState;
 pub use spawner::{SpawnWave, SpawnerState};
 pub use structure::{StructureMode, StructureState};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::inventory::ItemStack;
@@ -146,7 +146,7 @@ pub type Pos = (i32, i32, i32);
 
 /// Type d'un block entity (pour l'élagage par le bloc du monde et la
 /// persistance).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockEntityKind {
     Chest,
     Hopper,
@@ -1387,6 +1387,10 @@ pub fn container_signal_at(world: &crate::world::world::World, pos: Pos) -> Opti
 struct Registry {
     entries: HashMap<Pos, BlockEntity>,
     versions: HashMap<Pos, u64>,
+    /// Index `type → positions` tenu à jour par `insert`/`remove`/`clear` :
+    /// `positions_of` et `tick_filtered` ne parcourent plus tout le registre
+    /// (des milliers de panneaux sans tick) pour trouver un type.
+    by_kind: HashMap<BlockEntityKind, HashSet<Pos>>,
     epoch: u64,
 }
 
@@ -1395,6 +1399,7 @@ impl Registry {
         Self {
             entries: HashMap::new(),
             versions: HashMap::new(),
+            by_kind: HashMap::new(),
             epoch: 0,
         }
     }
@@ -1413,14 +1418,50 @@ impl Registry {
         self.versions.insert(pos, self.epoch);
     }
 
+    fn index_add(&mut self, pos: Pos, kind: BlockEntityKind) {
+        self.by_kind.entry(kind).or_default().insert(pos);
+    }
+
+    fn index_remove(&mut self, pos: Pos, kind: BlockEntityKind) {
+        let empty = match self.by_kind.get_mut(&kind) {
+            Some(set) => {
+                set.remove(&pos);
+                set.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.by_kind.remove(&kind);
+        }
+    }
+
+    fn positions_of_kind(&self, kind: BlockEntityKind) -> Vec<Pos> {
+        self.by_kind
+            .get(&kind)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     fn insert(&mut self, pos: Pos, be: BlockEntity) -> Option<BlockEntity> {
         self.touch(pos);
-        self.entries.insert(pos, be)
+        let kind = be.kind();
+        let old = self.entries.insert(pos, be);
+        match old.as_ref().map(BlockEntity::kind) {
+            Some(old_kind) if old_kind != kind => {
+                self.index_remove(pos, old_kind);
+                self.index_add(pos, kind);
+            }
+            Some(_) => {}
+            None => self.index_add(pos, kind),
+        }
+        old
     }
 
     fn remove(&mut self, pos: Pos) -> Option<BlockEntity> {
         let old = self.entries.remove(&pos);
-        if old.is_some() {
+        if let Some(be) = old.as_ref() {
+            let kind = be.kind();
+            self.index_remove(pos, kind);
             self.touch(pos);
         }
         old
@@ -1438,6 +1479,7 @@ impl Registry {
     fn clear(&mut self) {
         if !self.entries.is_empty() {
             self.entries.clear();
+            self.by_kind.clear();
             self.versions.clear();
             self.epoch = self.epoch.wrapping_add(1);
             if self.epoch == 0 {
@@ -1821,13 +1863,7 @@ pub fn snapshot_all_shared() -> std::sync::Arc<Vec<(Pos, BlockEntity)>> {
 pub fn positions_of(kind: BlockEntityKind) -> Vec<Pos> {
     registry()
         .lock()
-        .map(|map| {
-            map.entries
-                .iter()
-                .filter(|(_, be)| be.kind() == kind)
-                .map(|(pos, _)| *pos)
-                .collect()
-        })
+        .map(|map| map.positions_of_kind(kind))
         .unwrap_or_default()
 }
 
@@ -1895,12 +1931,7 @@ pub fn forget_kind(kind: BlockEntityKind) -> usize {
     let Ok(mut map) = registry().lock() else {
         return 0;
     };
-    let keys: Vec<Pos> = map
-        .entries
-        .iter()
-        .filter(|(_, be)| be.kind() == kind)
-        .map(|(pos, _)| *pos)
-        .collect();
+    let keys: Vec<Pos> = map.positions_of_kind(kind);
     for key in &keys {
         map.remove(*key);
     }
@@ -1987,17 +2018,21 @@ fn block_entity_needs_tick(kind: BlockEntityKind) -> bool {
 /// Conteneurs que `HopperBlockEntity.tick` lit/modifie via la carte voisine
 /// (`getContainerAt`, `is_hopper_container_block_entity`) : seuls ceux-ci
 /// doivent figurer dans la carte de travail quand un hopper tick.
-fn is_hopper_container(be: &BlockEntity) -> bool {
+/// Type de conteneur que `HopperBlockEntity.tick` lit/modifie via la carte
+/// voisine (`getContainerAt`, `is_hopper_container_block_entity`) : seuls
+/// ceux-ci doivent figurer dans la carte de travail quand un hopper tick
+/// (interrogé par type sur l'index `by_kind` du registre).
+fn is_hopper_container_kind(kind: BlockEntityKind) -> bool {
     matches!(
-        be,
-        BlockEntity::Chest(_)
-            | BlockEntity::Hopper(_)
-            | BlockEntity::Furnace(_)
-            | BlockEntity::Barrel(_)
-            | BlockEntity::Dispenser(_)
-            | BlockEntity::ShulkerBox(_)
-            | BlockEntity::Jukebox(_)
-            | BlockEntity::ChiseledBookShelf(_)
+        kind,
+        BlockEntityKind::Chest
+            | BlockEntityKind::Hopper
+            | BlockEntityKind::Furnace
+            | BlockEntityKind::Barrel
+            | BlockEntityKind::Dispenser
+            | BlockEntityKind::ShulkerBox
+            | BlockEntityKind::Jukebox
+            | BlockEntityKind::ChiseledBookShelf
     )
 }
 
@@ -2020,26 +2055,61 @@ fn tick_filtered(
         let Ok(reg) = registry().lock() else {
             return;
         };
-        let any_hopper = reg.entries.iter().any(|(_, be)| {
-            be.kind() == BlockEntityKind::Hopper
-                && only.map_or(true, |k| k == BlockEntityKind::Hopper)
-        });
+        let any_hopper = only.map_or(true, |k| k == BlockEntityKind::Hopper)
+            && reg
+                .by_kind
+                .get(&BlockEntityKind::Hopper)
+                .is_some_and(|set| !set.is_empty());
         let mut map = HashMap::new();
         let mut versions = HashMap::new();
         let mut keys = Vec::new();
-        for (&pos, be) in &reg.entries {
-            let kind = be.kind();
-            let selected = only.map_or(true, |k| k == kind);
-            let selected_tick = selected && block_entity_needs_tick(kind);
-            let neighbor = any_hopper && is_hopper_container(be);
+        let mut take_pos = |pos: Pos,
+                            selected_tick: bool,
+                            neighbor: bool,
+                            map: &mut HashMap<Pos, BlockEntity>,
+                            versions: &mut HashMap<Pos, u64>,
+                            keys: &mut Vec<Pos>| {
             if !selected_tick && !neighbor {
-                continue;
+                return;
             }
+            let Some(be) = reg.entries.get(&pos) else {
+                return;
+            };
             if selected_tick {
                 keys.push(pos);
             }
             versions.insert(pos, reg.version(pos));
             map.insert(pos, be.clone());
+        };
+        match only {
+            Some(k) => {
+                if let Some(positions) = reg.by_kind.get(&k) {
+                    let selected_tick = block_entity_needs_tick(k);
+                    let neighbor = any_hopper && is_hopper_container_kind(k);
+                    for &pos in positions {
+                        take_pos(pos, selected_tick, neighbor, &mut map, &mut versions, &mut keys);
+                    }
+                }
+            }
+            None => {
+                for (&kind, positions) in &reg.by_kind {
+                    let selected_tick = block_entity_needs_tick(kind);
+                    let neighbor = any_hopper && is_hopper_container_kind(kind);
+                    if !selected_tick && !neighbor {
+                        continue;
+                    }
+                    for &pos in positions {
+                        take_pos(
+                            pos,
+                            selected_tick,
+                            neighbor,
+                            &mut map,
+                            &mut versions,
+                            &mut keys,
+                        );
+                    }
+                }
+            }
         }
         (map, versions, keys)
     };
@@ -4606,6 +4676,79 @@ mod tests {
         println!(
             "bench tick_all (2000 panneaux + 40 coffres, 100 ticks) : {:.2} ms/tick",
             best.as_secs_f64() * 1000.0 / 100.0
+        );
+        clear_registry();
+    }
+
+    /// L'index `by_kind` du registre reste cohérent quand une position change
+    /// de type (`store` remplace), est oubliée ou que le registre est vidé.
+    #[test]
+    fn index_par_type_coherent_apres_mutations() {
+        clear_registry();
+        let pos = (7000, 64, 7000);
+        let pos2 = (7001, 64, 7000);
+        store(pos, BlockEntity::Sign(sign::SignState::default()));
+        store(
+            pos2,
+            BlockEntity::Chest(chest::ChestState::single()),
+        );
+        assert_eq!(positions_of(BlockEntityKind::Sign), vec![pos]);
+        assert!(positions_of(BlockEntityKind::Chest).contains(&pos2));
+        // Remplacement par un autre type à la même position.
+        store(pos, BlockEntity::Chest(chest::ChestState::single()));
+        assert!(positions_of(BlockEntityKind::Sign).is_empty());
+        assert_eq!(positions_of(BlockEntityKind::Chest).len(), 2);
+        // `forget` retire de l'index.
+        assert!(forget(pos));
+        assert_eq!(positions_of(BlockEntityKind::Chest), vec![pos2]);
+        // `forget_kind` retire tout un type sans toucher les autres.
+        store(pos, BlockEntity::Sign(sign::SignState::default()));
+        assert_eq!(forget_kind(BlockEntityKind::Sign), 1);
+        assert!(positions_of(BlockEntityKind::Sign).is_empty());
+        assert_eq!(positions_of(BlockEntityKind::Chest), vec![pos2]);
+        // `clear_registry` vide l'index.
+        clear_registry();
+        assert!(positions_of(BlockEntityKind::Chest).is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût de `positions_of` avec un
+    /// gros registre mêlant panneaux (sans tick) et quelques conteneurs.
+    /// `cargo test --bin minecraft_rs --profile test bench_positions_of_registre -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_positions_of_registre() {
+        data();
+        clear_registry();
+        for i in 0..2000 {
+            store(
+                (i, 64, 0),
+                BlockEntity::Sign(crate::world::block_entity::sign::SignState::default()),
+            );
+        }
+        for i in 0..40 {
+            store(
+                (i, 63, 0),
+                BlockEntity::Chest(crate::world::block_entity::chest::ChestState::single()),
+            );
+        }
+        let mut best = std::time::Duration::MAX;
+        let mut acc = 0usize;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            for _ in 0..1000 {
+                let v = positions_of(BlockEntityKind::Chest);
+                acc += v.len();
+                let v = positions_of(BlockEntityKind::Sign);
+                acc += v.len();
+            }
+            let elapsed = t.elapsed();
+            if elapsed < best {
+                best = elapsed;
+            }
+        }
+        println!(
+            "bench positions_of (2000 panneaux + 40 coffres, 2000 appels) : {:.3} ms/appel, acc={acc}",
+            best.as_secs_f64() * 1000.0 / 2000.0
         );
         clear_registry();
     }

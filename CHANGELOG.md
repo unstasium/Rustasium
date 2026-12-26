@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur : index `by_kind` du registre des block entities
+- **Registre** (`world/block_entity/mod.rs`) : `Registry::by_kind`
+  (`BlockEntityKind → HashSet<Pos>`, type rendu `Hash`) maintenu par
+  `insert`/`remove`/`clear` (y compris remplacement d'une position par un
+  autre type). `positions_of` (appelé plusieurs fois par tick par les
+  conteneurs, particules, villageois, sculk…) et `forget_kind` ne parcourent
+  plus tout le registre (des milliers de panneaux sans tick).
+- **Tick** (`tick_filtered`) : ne sélectionne plus les block entities d'un
+  type donné et les conteneurs voisins d'un hopper qu'à travers l'index
+  (`block_entity_needs_tick` / `is_hopper_container_kind`), sans balayage
+  complet des panneaux/bannières/crânes.
+- **Mesure reproductible** (`bench_positions_of_registre`, ignoré) : 2 000
+  panneaux + 40 coffres, 2 000 appels `positions_of(Chest)`/`Sign)` —
+  0,006 ms/appel avant, 0,001 ms/appel après (×6) sur ce poste ;
+  `bench_tick_registre_signes` reste à ~0,02 ms/tick.
+- **Tests** : `index_par_type_coherent_apres_mutations` (remplacement de
+  type, `forget`, `forget_kind`, `clear_registry`) ; les 40 tests
+  `world::block_entity::tests` restent verts.
+
 ### IA : caravane de lamas (`LlamaFollowCaravanGoal`)
 - **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
   `Goal::LlamaFollowCaravan` ajouté à la priorité 2 des tables `Llama` et
