@@ -280,6 +280,7 @@ fn remove_non_curses(
         skull_owner_nbt: base_meta.skull_owner_nbt.clone(),
         note_block_sound: base_meta.note_block_sound.clone(),
         sherds: base_meta.sherds.clone(),
+        lock: base_meta.lock.clone(),
         bucket_tag: base_meta.bucket_tag.clone(),
         instrument: base_meta.instrument.clone(),
         // Tags de boussole magnétisée (`CompassItem`) : hors enchantements,

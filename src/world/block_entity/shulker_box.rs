@@ -78,8 +78,8 @@
 //     sauvegarde native (`extra.lock_key`), aux templates et à l'export Java
 //     (`Lock`). Les autres conteneurs utilisent la même table latérale
 //     `lock_codes` de `world::block_entity` ; le `BlockEntityTag.Lock` d'un
-//     item boîte de shulker n'est pas encore transporté par `ItemMeta`
-//     (champ `Lock` hors modèle `ItemMeta`).
+//     item boîte de shulker est transporté par `ItemMeta::lock`
+//     (`item_meta_from_state` à la casse, `apply_item_meta_to_state` à la pose).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -756,6 +756,10 @@ pub fn item_meta_from_state(
     ItemMeta {
         custom_name: state.custom_name.clone(),
         block_entity_items: items,
+        lock: state
+            .lock
+            .is_locked()
+            .then(|| state.lock.key.clone()),
         ..ItemMeta::default()
     }
 }
@@ -774,10 +778,13 @@ pub fn apply_item_meta_to_state(
     state.slots = [ItemStack::EMPTY; SHULKER_BOX_SLOTS];
     state.loot_table = None;
     state.custom_name = meta.and_then(|m| m.custom_name.clone());
-    // `BlockEntity.load` lit `Lock` s'il est présent dans `BlockEntityTag` ;
-    // `ItemMeta` ne transporte pas ce champ (écart documenté), donc la pose
-    // d'un item repart sans verrou.
-    state.lock = LockCode::no_lock();
+    // `BlockEntity.load` lit `Lock` s'il est présent dans `BlockEntityTag`
+    // (`LockCode.fromTag` : clé vide = NO_LOCK, transportée par `ItemMeta`).
+    state.lock = meta
+        .and_then(|m| m.lock.as_deref())
+        .filter(|key| !key.is_empty())
+        .map(LockCode::new)
+        .unwrap_or_else(LockCode::no_lock);
     *metas = vec![None; SHULKER_BOX_SLOTS];
     let Some(meta) = meta else {
         return;
@@ -1160,6 +1167,56 @@ mod tests {
         )
         .expect("NBT de boîte");
         assert!(tag.get("Lock").is_none());
+    }
+
+    /// `BlockEntityTag.Lock` transporté par l'item : casse d'une boîte
+    /// verrouillée → `ItemMeta::lock`, pose → `ShulkerBoxState.lock`, NBT
+    /// aller-retour et effacement quand la clé est retirée.
+    #[test]
+    fn lock_transporte_par_l_item_shulker() {
+        data();
+        let mut state = ShulkerBoxState::new();
+        state.lock = LockCode::new("Sésame");
+        let meta = item_meta_from_state(&state, &[], |_| None);
+        assert_eq!(meta.lock.as_deref(), Some("Sésame"));
+        let tag = meta.to_nbt();
+        let bet = match tag.get("BlockEntityTag") {
+            Some(mc_anvil::nbt::Tag::Compound(v)) => v,
+            other => panic!("BlockEntityTag attendu : {other:?}"),
+        };
+        assert_eq!(
+            bet.iter().find(|(k, _)| k == "Lock").and_then(|(_, v)| v.as_str()),
+            Some("Sésame")
+        );
+        assert_eq!(
+            bet.iter().find(|(k, _)| k == "id").and_then(|(_, v)| v.as_str()),
+            Some("minecraft:shulker_box")
+        );
+        let reread = ItemMeta::from_nbt(&tag);
+        assert_eq!(reread.lock.as_deref(), Some("Sésame"));
+
+        let mut placed = ShulkerBoxState::new();
+        let mut metas = Vec::new();
+        apply_item_meta_to_state(Some(&reread), &mut placed, &mut metas);
+        assert_eq!(placed.lock, LockCode::new("Sésame"));
+
+        // Clé retirée : le champ `Lock` disparaît (et l'`id` seul est nettoyé).
+        let cleared = ItemMeta::default().to_nbt_preserving(&tag);
+        assert!(cleared.get("BlockEntityTag").is_none());
+
+        // Clé vide dans le tag : pas de verrou (NO_LOCK).
+        let mut empty_lock = mc_anvil::nbt::Tag::Compound(Vec::new());
+        let mut bet = mc_anvil::nbt::Tag::Compound(Vec::new());
+        bet.set("Lock", mc_anvil::nbt::Tag::String(String::new()));
+        empty_lock.set("BlockEntityTag", bet);
+        assert!(ItemMeta::from_nbt(&empty_lock).lock.is_none());
+        let mut boxed = ShulkerBoxState::new();
+        apply_item_meta_to_state(
+            Some(&ItemMeta::from_nbt(&empty_lock)),
+            &mut boxed,
+            &mut metas,
+        );
+        assert!(!boxed.lock.is_locked());
     }
 
 }

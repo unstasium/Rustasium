@@ -758,6 +758,11 @@ pub struct ItemMeta {
     /// `back, left, right, front` (`minecraft:brick` pour une face nue).
     /// `None` = champ absent (pot neuf sans NBT de block entity).
     pub sherds: Option<[String; 4]>,
+    /// `BlockEntityTag.Lock` (`BaseContainerBlockEntity.Lock`, `LockCode`) :
+    /// clé de cadenas transportée par l'item d'une boîte de shulker
+    /// (`ShulkerBoxBlockEntity.saveToItem` → `saveWithoutMetadata`). `None`
+    /// = pas de verrou (ou clé vide, `LockCode.NO_LOCK`).
+    pub lock: Option<String>,
     /// Tag d'un seau de mob (`Bucketable.saveToBucketTag`) : PV, âge,
     /// variantes et cooldown de chasse de l'axolotl.
     pub bucket_tag: Option<BucketTag>,
@@ -822,6 +827,7 @@ impl ItemMeta {
             && self.skull_owner_nbt.is_none()
             && self.note_block_sound.is_none()
             && self.sherds.is_none()
+            && self.lock.is_none()
             && self.bucket_tag.is_none()
             && self.instrument.is_none()
             && self.lodestone_pos.is_none()
@@ -1448,26 +1454,33 @@ impl ItemMeta {
         let has_sherds_field = existing_bet
             .as_ref()
             .is_some_and(|v| v.iter().any(|(k, _)| k == "sherds"));
+        let has_lock_field = existing_bet
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|(k, _)| k == "Lock"));
         let has_banner = !self.patterns.is_empty() || self.shield_base.is_some();
         let has_container_items = !self.block_entity_items.is_empty();
         let has_record = self.block_entity_record.is_some();
         let has_note_sound = self.note_block_sound.is_some();
         let has_sherds = self.sherds.is_some();
+        let has_lock = self.lock.is_some();
         let banner_removed = !has_banner && (has_patterns_field || has_base_field);
         let items_removed = !has_container_items && has_items_field;
         let record_removed = !has_record && has_record_field;
         let note_sound_removed = !has_note_sound && has_note_sound_field;
         let sherds_removed = !has_sherds && has_sherds_field;
+        let lock_removed = !has_lock && has_lock_field;
         if has_banner
             || has_container_items
             || has_record
             || has_note_sound
             || has_sherds
+            || has_lock
             || banner_removed
             || items_removed
             || record_removed
             || note_sound_removed
             || sherds_removed
+            || lock_removed
         {
             let mut bet = Tag::Compound(existing_bet.unwrap_or_default());
             if has_note_sound {
@@ -1594,6 +1607,30 @@ impl ItemMeta {
                             == Some("minecraft:jukebox");
                     if only_id {
                         bet.remove("id");
+                    }
+                }
+            }
+            // `LockCode.addToTag` : `Lock` String écrit seulement si non vide.
+            if has_lock {
+                if !has_banner && !has_container_items && !has_record {
+                    bet.set("id", Tag::String("minecraft:shulker_box".to_string()));
+                }
+                if let Some(lock) = &self.lock {
+                    bet.set("Lock", Tag::String(lock.clone()));
+                }
+            } else if lock_removed {
+                bet.remove("Lock");
+                if !has_banner && !has_container_items && !has_record {
+                    if let Tag::Compound(entries) = &bet {
+                        let only_id = entries.iter().all(|(k, _)| k == "id")
+                            && entries
+                                .iter()
+                                .find(|(k, _)| k == "id")
+                                .and_then(|(_, v)| v.as_str())
+                                == Some("minecraft:shulker_box");
+                        if only_id {
+                            bet.remove("id");
+                        }
                     }
                 }
             }
@@ -2011,6 +2048,14 @@ impl ItemMeta {
                 };
                 meta.sherds = Some([sherd(0), sherd(1), sherd(2), sherd(3)]);
             }
+            // `BaseContainerBlockEntity.Lock` : clé `Lock` (String) dans
+            // `BlockEntityTag` (`LockCode.fromTag` : clé vide = NO_LOCK).
+            meta.lock = bet
+                .iter()
+                .find(|(k, _)| k == "Lock")
+                .and_then(|(_, v)| v.as_str())
+                .filter(|key| !key.is_empty())
+                .map(str::to_string);
             // `BlockEntityTag.Items` : contenu d'une boîte de shulker
             // (`ContainerHelper.loadAllItems`).
             if let Some(Tag::List { items, .. }) =

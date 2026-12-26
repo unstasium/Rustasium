@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Boîtes de shulker : `BlockEntityTag.Lock` transporté par l'item (`ItemMeta::lock`)
+- **`ItemMeta`** (`minecraft_data/item_meta.rs`) : nouveau champ `lock`
+  (`Option<String>`) lu depuis `BlockEntityTag.Lock` (`LockCode.fromTag`, clé
+  vide ignorée = `NO_LOCK`), réécrit par `to_nbt`/`write_to_nbt` (avec `id`
+  `minecraft:shulker_box` s'il ne reste que le verrou) et comparé par
+  `is_empty`.
+- **Boîte de shulker** (`world/block_entity/shulker_box.rs`) :
+  `item_meta_from_state` (casse) recopie `state.lock` dans l'item ;
+  `apply_item_meta_to_state` (pose, distributeur) restaure le verrou depuis
+  l'item — un item `/give` avec `BlockEntityTag:{Lock:"…"}` verrouille donc la
+  boîte posée, et une boîte verrouillée cassée puis reposée garde son cadenas.
+- **Meule** (`container/grindstone.rs`) : `lock` conservé comme les autres
+  champs non-enchantement.
+- **Persistance** : `item_meta` voyage dans le NBT complet de `SavedItemMeta`
+  et dans l'export Java `BlockEntityTag.Lock` (aller-retour).
+- **Tests** : `lock_transporte_par_l_item_shulker` (casse → item → pose, NBT
+  aller-retour, effacement de la clé, clé vide = `NO_LOCK`).
+- **Écarts restants** : `BlockEntityTag.Lock` des autres conteneurs (coffre,
+  tonneau, entonnoir, fourneau, distributeur) n'est toujours pas appliqué à la
+  pose : seul le bloc `shulker_box` consomme les champs `BlockEntityTag` de
+  l'item.
+
 ### Advancements : récompenses `AdvancementRewards.grant` (XP, butin, recettes, fonction)
 - **XP** (`app/gameplay.rs`) : un advancement nouvellement obtenu (déclencheur,
   scan d'inventaire, `/advancement grant`) verse `rewards.experience` via
