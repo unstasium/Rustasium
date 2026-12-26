@@ -704,14 +704,20 @@ fn generate_biome_keys(
             for qx in 0..4 {
                 // Centre de la cellule quart en coordonnées monde, comme
                 // `NoiseBasedChunkGenerator` / `fillBiomesFromNoise` (le biome
-                // est échantillonné sur la grille quart).
+                // est échantillonné sur la grille quart). Une surcharge
+                // `/fillbiome` du chunk est prioritaire.
                 let x = chunk.chunk_x * 16 + qx * 4 + 2;
                 let y = section_y * 16 + qy * 4 + 2;
                 let z = chunk.chunk_z * 16 + qz * 4 + 2;
-                let key = generator
-                    .as_ref()
-                    .map(|generator| crate::world::gen::biome_key(generator.biome_at(x, y, z)))
-                    .unwrap_or(FALLBACK_BIOME);
+                let overridden = chunk.biome_override_world(x, y, z);
+                let key = if let Some(id) = overridden {
+                    crate::world::gen::biome_key(id)
+                } else {
+                    generator
+                        .as_ref()
+                        .map(|generator| crate::world::gen::biome_key(generator.biome_at(x, y, z)))
+                        .unwrap_or(FALLBACK_BIOME)
+                };
                 keys.push(if key == "minecraft:unknown" || key.is_empty() {
                     FALLBACK_BIOME.to_string()
                 } else {

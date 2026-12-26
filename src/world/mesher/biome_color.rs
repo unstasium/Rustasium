@@ -423,8 +423,9 @@ impl<'a> ChunkBiomeTints<'a> {
         let radius = if blend { biome_blend_radius() } else { 0 };
         // Cache global des colonnes natives (une fois par colonne, pas par
         // section) : la teinte ne dépend que de la graine, de la colonne et du
-        // rayon de mélange.
-        let native_key = if blend {
+        // rayon de mélange — sauf si le chunk porte des surcharges `/fillbiome`
+        // (on saute alors le cache pour refléter le biome courant).
+        let native_key = if blend && !self.chunk.has_biome_overrides() {
             self.seed.map(|seed| (seed, wx, wz, local_y as i32, radius))
         } else {
             None
@@ -510,13 +511,22 @@ impl<'a> ChunkBiomeTints<'a> {
         registry.biome(id)
     }
 
-    /// Biome de génération procédurale (chunk natif ou repli Java).
+    /// Biome de génération procédurale (chunk natif ou repli Java), surcharges
+    /// `/fillbiome` du chunk prioritaires.
     fn worldgen_biome(&self, local_y: usize, wx: i32, wz: i32) -> Option<&'static Biome> {
-        let seed = self.seed?;
         let key = (wx, local_y as i32, wz);
         if let Some(cached) = self.biome_memo.borrow().get(&key).copied() {
             return cached;
         }
+        if let Some(id) = self
+            .chunk
+            .biome_override_world(wx, local_y as i32, wz)
+        {
+            let biome = biome::biome(id);
+            self.biome_memo.borrow_mut().insert(key, biome);
+            return biome;
+        }
+        let seed = self.seed?;
         // `biome_at_fiddled` attend un y **Vanilla** (-64..319) ; les chunks du
         // moteur sont indexés de 0 à 383 (`min_y`).
         let min_y = crate::world::gen::world_gen_rc(seed)?.settings.min_y;

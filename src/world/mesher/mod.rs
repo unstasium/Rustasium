@@ -476,7 +476,7 @@ mod tests {
     use super::biome_color::{color_tint, ChunkBiomeTints};
     use super::greedy::pack_tint;
     use super::*;
-    use crate::world::chunk::{Face, BLOCK_GRASS_BLOCK, CHUNK_SIZE_X, CHUNK_SIZE_Z};
+    use crate::world::chunk::{Face, BLOCK_AIR, BLOCK_GRASS_BLOCK, CHUNK_SIZE_X, CHUNK_SIZE_Z};
     use crate::world::world::World;
     use std::collections::HashSet;
 
@@ -714,6 +714,38 @@ mod tests {
             best.as_secs_f64() * 1000.0 / 16.0
         );
         assert!(best_quads > 0, "colonnes non vides");
+    }
+
+    /// Les surcharges `/fillbiome` d'un chunk remplacent le biome du générateur
+    /// dans les teintes du mesher (herbe/feuillage/eau).
+    #[test]
+    fn surcharge_fillbiome_change_la_teinte_du_mesher() {
+        data();
+        let mut world = World::with_seed(42);
+        let arc = world.get_or_create_chunk(0, 0);
+        let mut chunk = arc.lock().unwrap();
+        let surface_y = (0..CHUNK_SIZE_Y)
+            .rev()
+            .find(|&y| chunk.get_block(8, y, 8) != BLOCK_AIR)
+            .expect("surface");
+        let before = ChunkBiomeTints::new(&chunk, Some(42))
+            .column(8, 8)
+            .expect("teinte avant")
+            .grass;
+        let desert = crate::world::gen::biome::biome_registry()
+            .unwrap()
+            .id("minecraft:desert")
+            .unwrap();
+        assert!(chunk.set_biome_override_local(
+            8 / 4,
+            surface_y / 4,
+            8 / 4,
+            Some(desert)
+        ));
+        let tints = ChunkBiomeTints::new(&chunk, Some(42));
+        let column = tints.column(8, 8).expect("teinte après");
+        assert_eq!(column.biome, "minecraft:desert");
+        assert_ne!(column.grass, before, "la teinte d'herbe change");
     }
 
     /// Déterminisme : même chunk + même graine ⇒ sommets identiques ; une

@@ -56,7 +56,7 @@
 //     l'entité ciblée, un seul joueur local)
 //
 // Commandes Vanilla 1.20.1 encore non portées : /attribute, /debug,
-// /fillbiome, /return, et les commandes d'administration serveur (/kick,
+// /return, et les commandes d'administration serveur (/kick,
 // /ban, /op…).
 //
 // ── `/execute` : sous-ensemble porté ────────────────────────────────────────
@@ -832,6 +832,18 @@ fn build() -> CommandDispatcher {
         let from = d.literal(n, "from");
         let source_dimension = d.argument(from, "sourceDimension", ArgumentType::Dimension);
         register_clone_body(&mut d, source_dimension);
+    }
+
+    // /fillbiome <from> <to> <biome> [replace <filter>] (FillBiomeCommand).
+    {
+        let n = d.literal(root, "fillbiome");
+        let from = d.argument(n, "from", ArgumentType::BlockPos);
+        let to = d.argument(from, "to", ArgumentType::BlockPos);
+        let biome = d.argument(to, "biome", ArgumentType::Biome);
+        d.executes(biome, exec_fillbiome);
+        let replace = d.literal(biome, "replace");
+        let filter = d.argument(replace, "filter", ArgumentType::Biome);
+        d.executes(filter, exec_fillbiome);
     }
 
     // /gamerule <règle> [valeur] — un littéral par règle (comme Vanilla).
@@ -8430,6 +8442,168 @@ fn exec_fill(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxExcep
     Ok(count as i32)
 }
 
+/// `/fillbiome <from> <to> <biome> [replace <filter>]` (`FillBiomeCommand`,
+/// 1.20.1) : quantifie les coins sur la grille quart (`QuartPos.toBlock`),
+/// vérifie le volume contre `commandModificationBlockLimit`, exige tous les
+/// chunks de la boîte chargés, puis pose les surcharges de biome cellule par
+/// cellule (celles revenant au biome du générateur sont retirées). Compte
+/// comme Vanilla les cellules dont le biome **avant** remplissage satisfait le
+/// filtre, même si le biome cible est déjà le même.
+fn exec_fillbiome(app: &mut App, ctx: &mut Context) -> Result<i32, CommandSyntaxException> {
+    let raw_biome = arg_str(ctx, "biome").ok_or_else(|| simple("Missing biome"))?;
+    let (is_tag, name) = split_resource_or_tag(&raw_biome);
+    if is_tag {
+        return Err(simple(format!("Invalid ID '{}'", raw_biome)));
+    }
+    let biome_registry =
+        crate::world::gen::biome::biome_registry().map_err(|e| simple(e.to_string()))?;
+    let target = biome_registry
+        .id(&name)
+        .ok_or_else(|| simple(format!("Can't find element '{}'", name)))?;
+
+    let filter_raw = arg_str(ctx, "filter");
+    let filter_tag = filter_raw
+        .as_deref()
+        .and_then(|raw| raw.strip_prefix('#').map(|_| raw.to_string()));
+    let filter_name = filter_raw
+        .as_deref()
+        .filter(|raw| !raw.starts_with('#'))
+        .map(|raw| split_resource_or_tag(raw).1);
+
+    let a = loaded_block_pos(app, ctx, "from")?;
+    let b = loaded_block_pos(app, ctx, "to")?;
+    // `FillBiomeCommand.quantize` : `QuartPos.toBlock(QuartPos.fromBlock(x))`.
+    let quantize = |v: i32| (v >> 2) << 2;
+    let (x0, x1) = (quantize(a[0]).min(quantize(b[0])), quantize(a[0]).max(quantize(b[0])));
+    let (y0, y1) = (quantize(a[1]).min(quantize(b[1])), quantize(a[1]).max(quantize(b[1])));
+    let (z0, z1) = (quantize(a[2]).min(quantize(b[2])), quantize(a[2]).max(quantize(b[2])));
+    let volume = (x1 - x0 + 1) as i64 * (y1 - y0 + 1) as i64 * (z1 - z0 + 1) as i64;
+    let limit = app.game_rules.get("commandModificationBlockLimit");
+    if volume > limit {
+        return Err(simple(fmt_msg(
+            "commands.fillbiome.toobig",
+            "Too many blocks in the specified volume (maximum %s, specified %s)",
+            &[limit.to_string(), volume.to_string()],
+        )));
+    }
+
+    let (qx0, qx1) = (x0 >> 2, x1 >> 2);
+    let (qy0, qy1) = (y0 >> 2, y1 >> 2);
+    let (qz0, qz1) = (z0 >> 2, z1 >> 2);
+    let mut keys: Vec<(i32, i32)> = Vec::new();
+    for cx in (x0.div_euclid(16))..=(x1.div_euclid(16)) {
+        for cz in (z0.div_euclid(16))..=(z1.div_euclid(16)) {
+            keys.push((cx, cz));
+        }
+    }
+
+    let mut modified = 0i64;
+    let mut changed_chunks: Vec<(i32, i32)> = Vec::new();
+    {
+        let world_arc = app.world.clone();
+        let mut world = world_arc
+            .lock()
+            .map_err(|_| simple("World lock poisoned"))?;
+        for &key in &keys {
+            if world.get_chunk(key.0, key.1).is_none() {
+                return Err(simple(msg(
+                    "argument.pos.unloaded",
+                    "That position is not loaded",
+                )));
+            }
+        }
+        let seed = world.generator.seed();
+        let dimension = world.dimension;
+        let filter_ids: Option<Vec<crate::world::gen::biome::BiomeId>> =
+            filter_tag.as_ref().map(|raw| {
+                let (_, tag) = split_resource_or_tag(raw);
+                crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
+                    gen.structures.biome_tags.get(&tag).to_vec()
+                })
+                .unwrap_or_default()
+            });
+        for &(cx, cz) in &keys {
+            let Some(arc) = world.get_chunk(cx, cz) else {
+                continue;
+            };
+            let mut chunk = arc
+                .lock()
+                .map_err(|_| simple("Chunk lock poisoned"))?;
+            let mut changed = false;
+            for qz in qz0..=qz1 {
+                if qz.div_euclid(4) != cz {
+                    continue;
+                }
+                for qy in qy0..=qy1 {
+                    for qx in qx0..=qx1 {
+                        if qx.div_euclid(4) != cx {
+                            continue;
+                        }
+                        let base = world.worldgen_biome_id_at_quart(qx, qy, qz);
+                        let current = chunk
+                            .biome_override_quart_global(qx, qy, qz)
+                            .or(base);
+                        let Some(current) = current else {
+                            continue;
+                        };
+                        let accepted = if filter_ids.is_some() || filter_name.is_some() {
+                            if let Some(ids) = &filter_ids {
+                                ids.contains(&current)
+                            } else if let Some(want) = &filter_name {
+                                crate::world::gen::biome::biome_key(current) == want
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        };
+                        if !accepted {
+                            continue;
+                        }
+                        modified += 1;
+                        if current != target {
+                            let replacement = if base == Some(target) {
+                                None
+                            } else {
+                                Some(target)
+                            };
+                            let lqx = qx.rem_euclid(4) as usize;
+                            let lqz = qz.rem_euclid(4) as usize;
+                            if chunk.set_biome_override_local(lqx, qy as usize, lqz, replacement) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed {
+                chunk.dirty = true;
+                changed_chunks.push((cx, cz));
+            }
+        }
+        for key in &changed_chunks {
+            world.mark_chunk_sections_dirty(*key);
+        }
+    }
+    let changed_set: HashSet<(i32, i32)> = changed_chunks.into_iter().collect();
+    request_remesh(app, &changed_set);
+    let coords: Vec<String> = [x0, y0, z0, x1, y1, z1]
+        .iter()
+        .map(|v| v.to_string())
+        .collect();
+    let mut args = vec![modified.to_string()];
+    args.extend(coords);
+    success(
+        ctx,
+        fmt_msg(
+            "commands.fillbiome.success.count",
+            "%s biome entry/entries set between %s, %s, %s and %s, %s, %s",
+            &args,
+        ),
+    );
+    Ok(modified as i32)
+}
+
 /// `BoundingBox.intersects` (3D).
 fn boxes_intersect(a: [i32; 6], b: [i32; 6]) -> bool {
     a[0] <= b[3] && a[3] >= b[0] && a[1] <= b[4] && a[4] >= b[1] && a[2] <= b[5] && a[5] >= b[2]
@@ -15651,6 +15825,99 @@ mod tests {
         );
     }
 
+    /// `/fillbiome <from> <to> <biome> [replace <filtre>]` : surcharges quart
+    /// 4×4×4, comptage Vanilla, filtre par biome ou tag, erreurs de volume et
+    /// de chunk non chargé.
+    #[test]
+    fn fillbiome_pose_filtre_et_erreurs() {
+        use crate::world::gen::biome::{biome, biome_key, biome_registry};
+        let mut app = test_app();
+        let desert = biome_registry().unwrap().id("minecraft:desert").unwrap();
+        let snowy = biome_registry()
+            .unwrap()
+            .id("minecraft:snowy_plains")
+            .unwrap();
+
+        // 0..7 → coins quantifiés 0 et 4 → 2×2×2 = 8 cellules quart.
+        let lines = run_command(&mut app, "/fillbiome 0 0 0 7 7 7 minecraft:desert");
+        assert_eq!(
+            text(&lines),
+            "8 biome entry/entries set between 0, 0, 0 and 4, 4, 4"
+        );
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.biome_id_at(0, 0, 0), Some(desert));
+            assert_eq!(world.biome_id_at(7, 7, 7), Some(desert));
+            assert_eq!(
+                crate::world::block::environment::biome_at(&world, (4, 4, 4)).map(|b| b.key),
+                Some("minecraft:desert")
+            );
+        }
+
+        // Filtre : seule la cellule (0,0,0) encore désert parmi les cellules
+        // 0..=1 en x/z et y=0/4 ? On remet d'abord une seule cellule.
+        let lines = run_command(&mut app, "/fillbiome 0 0 0 3 3 3 minecraft:plains");
+        assert!(text(&lines).starts_with("1 biome entry/entries"), "{}", text(&lines));
+        // Tag `#minecraft:is_overworld` couvre plains parmi les 8 cellules.
+        let lines = run_command(
+            &mut app,
+            "/fillbiome 0 0 0 7 7 7 minecraft:snowy_plains replace #minecraft:is_overworld",
+        );
+        assert!(
+            text(&lines).starts_with("8 biome entry/entries"),
+            "{}",
+            text(&lines)
+        );
+        {
+            let world = app.world.lock().unwrap();
+            assert_eq!(world.biome_id_at(0, 0, 0), Some(snowy));
+            assert_eq!(
+                biome_key(world.biome_id_at(4, 4, 4).unwrap()),
+                "minecraft:snowy_plains"
+            );
+        }
+        // `replace` par biome exact.
+        let lines = run_command(
+            &mut app,
+            "/fillbiome 0 0 0 7 7 7 minecraft:desert replace minecraft:snowy_plains",
+        );
+        assert!(
+            text(&lines).starts_with("8 biome entry/entries"),
+            "{}",
+            text(&lines)
+        );
+        // Rien à remplacer : 0 cellule comptée (Vanilla renvoie 0).
+        let lines = run_command(
+            &mut app,
+            "/fillbiome 0 0 0 7 7 7 minecraft:plains replace minecraft:snowy_plains",
+        );
+        assert!(
+            text(&lines).starts_with("0 biome entry/entries"),
+            "{}",
+            text(&lines)
+        );
+        let world = app.world.lock().unwrap();
+        assert_eq!(world.biome_id_at(0, 0, 0), Some(desert));
+        assert_eq!(biome(biome_registry().unwrap().id("minecraft:plains").unwrap()).unwrap().key, "minecraft:plains");
+        drop(world);
+
+        // Chunk voisin non chargé.
+        let lines = run_command(&mut app, "/fillbiome -3 0 0 3 3 3 minecraft:desert");
+        assert_eq!(plain(&lines[0]), "That position is not loaded");
+        // Volume > `commandModificationBlockLimit` (32768 par défaut).
+        app.game_rules.set("commandModificationBlockLimit", 100);
+        let lines = run_command(&mut app, "/fillbiome 0 0 0 7 7 7 minecraft:desert");
+        assert!(
+            plain(&lines[0])
+                .starts_with("Too many blocks in the specified volume"),
+            "{}",
+            plain(&lines[0])
+        );
+        // Biome cible en tag refusé (`ResourceArgument` non-tag).
+        let lines = run_command(&mut app, "/fillbiome 0 0 0 3 3 3 #minecraft:is_overworld");
+        assert!(plain(&lines[0]).contains("Invalid ID"), "{}", plain(&lines[0]));
+    }
+
     #[test]
     fn locate_suggestions_structures_et_biomes() {
         let (_, structures) = suggestions_for_input("/locate structure ");
@@ -16003,13 +16270,14 @@ mod tests {
         let lines = run_command(&mut app, "/execute if dimension minecraft:the_nether");
         assert_eq!(text(&lines), "Test failed");
 
-        // `biome` : le biome réel de la colonne (déterministe).
+        // `biome` : le biome réel de la colonne (`y` moteur → y Vanilla).
         let (seed, dimension) = {
             let world = app.world.lock().unwrap();
             (world.generator.seed(), world.dimension)
         };
+        let vanilla_quart_y = dimension.to_vanilla_y(100) >> 2;
         let key = crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
-            crate::world::gen::biome::biome_key(gen.biome_at_quart_cached(0, 100 >> 2, 0))
+            crate::world::gen::biome::biome_key(gen.biome_at_quart_cached(0, vanilla_quart_y, 0))
         })
         .expect("générateur");
         let lines = run_command(&mut app, &format!("/execute if biome 0 100 0 {key}"));

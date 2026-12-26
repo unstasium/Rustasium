@@ -3206,18 +3206,23 @@ fn condition_holds(app: &crate::App, ctx: &Context, kind: &ConditionKind) -> boo
             let Ok(world) = app.world.lock() else {
                 return false;
             };
-            let (seed, dimension) = (world.generator.seed(), world.dimension);
-            drop(world);
+            // Surcharges `/fillbiome` comprises : biome effectif du monde à la
+            // cellule quart (y local moteur).
+            let Some(id) = world.biome_id_at_quart(p[0] >> 2, p[1] >> 2, p[2] >> 2) else {
+                return false;
+            };
             let (is_tag, name) = super::commands::split_resource_or_tag(biome);
-            crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
-                let id = gen.biome_at_quart_cached(p[0] >> 2, p[1] >> 2, p[2] >> 2);
-                if is_tag {
+            if is_tag {
+                let seed = world.generator.seed();
+                let dimension = world.dimension;
+                drop(world);
+                crate::world::gen::with_world_gen_dim(seed, dimension, |gen| {
                     gen.structures.biome_tags.get(&name).contains(&id)
-                } else {
-                    crate::world::gen::biome::biome_key(id) == name
-                }
-            })
-            .unwrap_or(false)
+                })
+                .unwrap_or(false)
+            } else {
+                crate::world::gen::biome_key(id) == name
+            }
         }
     }
 }

@@ -1,5 +1,37 @@
 ## [Unreleased]
 
+### Biomes : `/fillbiome` et surcharges de biomes par chunk
+- **Stockage** (`world/chunk.rs`) : surcharges quart 4×4×4 par chunk
+  (`biome_overrides`, vide par défaut, index local `(qy*4+qz)*4+qx`),
+  accesseurs locaux/globaux (`biome_override_world`,
+  `biome_override_quart_global`, `set_biome_override_local`).
+- **Résolution** (`world/world.rs`) : `World::biome_id_at_quart` /
+  `biome_id_at` consultent la surcharge du chunk puis le générateur ;
+  `worldgen_biome_id_at_quart` reste le biome d'origine (conversion y moteur →
+  Vanilla). `biome_id_at_quart` est utilisé par `environment::biome_at`,
+  `precipitation_at` (les cellules surchargées court-circuitent le cache),
+  `/execute if|unless biome` (y Vanilla corrigé) et les teintes du mesher
+  (`ChunkBiomeTints::worldgen_biome` ; cache de colonnes désactivé pour un
+  chunk surchargé).
+- **Commande** (`/fillbiome <from> <to> <biome> [replace <filtre>]`,
+  `FillBiomeCommand`) : coins quantifiés `QuartPos.toBlock`, volume comparé à
+  `commandModificationBlockLimit`, chunks chargés exigés, filtre biome exact ou
+  tag (`#minecraft:…`), comptage Vanilla des cellules retenues avant écriture,
+  retrait de la surcharge quand le biome cible est le biome du générateur,
+  sections non vides marquées à re-mailler. Export Anvil : les palettes de
+  biomes reflètent les surcharges.
+- **Écarts documentés** : les surcharges ne sont pas persistées dans la
+  sauvegarde native (`states.json` ne stocke que les états ; un rechargement
+  régénère les biomes du générateur) ; `/locate biome` reste sur le worldgen ;
+  l'import Java d'un chunk conserve sa palette importée jusqu'à une surcharge ;
+  le format binaire exact des réseaux de biomes n'est pas simulé.
+- **Tests** : `fillbiome_pose_filtre_et_erreurs` (multi-cellules, filtre par
+  biome et tag, comptage 0, chunk non chargé, volume, tag refusé),
+  `surcharge_fillbiome_change_la_teinte_du_mesher` ; suites `biome` (78/79
+  avant correction du test d'`execute if biome` à la conversion y Vanilla,
+  repassé vert), `world::block::environment` (13) et `java_chunk_export` (15)
+  vertes.
+
 ### Mouton : `Mob.ate()` (laine repoussée, bébé grandi) et `mobGriefing`
 - **`Mob::ate()`** (`entity/mob.rs`) : émet `GameEvent.EAT` à la position du
   mob (entendu par les capteurs sculk/wither) ; surcharge `Sheep.ate` :

@@ -148,21 +148,28 @@ fn dimension_cache_key(dim: Dimension) -> u8 {
 
 /// `Biome` du monde à une position **moteur** (`y` local 0..384 converti en
 /// y Vanilla par `Dimension::to_vanilla_y`) : équivalent `Level.getBiome`.
+/// Les surcharges `/fillbiome` du chunk priment sur le générateur.
 pub fn biome_at(world: &World, pos: Pos) -> Option<&'static Biome> {
-    let seed = world.generator.seed();
-    let vanilla_y = world.dimension.to_vanilla_y(pos.1);
-    let id = crate::world::gen::with_world_gen_dim(seed, world.dimension, |g| {
-        g.biome_at(pos.0, vanilla_y, pos.2)
-    })?;
+    let id = world.biome_id_at(pos.0, pos.1, pos.2)?;
     crate::world::gen::biome::biome(id)
 }
 
 /// `Biome.getPrecipitationAt` au point (cache borné par graine/dimension/y
-/// Vanilla) ; `None` si le worldgen n'est pas disponible.
+/// Vanilla) ; `None` si le worldgen n'est pas disponible. Les cellules
+/// surchargées par `/fillbiome` court-circuitent le cache (leur biome peut
+/// changer en cours de partie).
 pub fn precipitation_at(world: &World, pos: Pos) -> Option<Precipitation> {
+    let vanilla_y = world.dimension.to_vanilla_y(pos.1);
+    if let Some(id) = world.biome_override_at_quart(
+        pos.0.div_euclid(4),
+        pos.1.div_euclid(4),
+        pos.2.div_euclid(4),
+    ) {
+        return crate::world::gen::biome::biome(id)
+            .map(|b| b.get_precipitation_at(pos.0, vanilla_y, pos.2));
+    }
     let seed = world.generator.seed();
     let dim_key = dimension_cache_key(world.dimension);
-    let vanilla_y = world.dimension.to_vanilla_y(pos.1);
     let key = (seed, dim_key, pos.0, vanilla_y, pos.2);
     if let Some(p) = PRECIPITATION_CACHE.with(|c| c.borrow().get(&key).copied()) {
         return Some(p);

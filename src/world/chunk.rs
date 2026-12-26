@@ -21,6 +21,7 @@
 //           comme avant. La palette reste alors partagée par tous les voxels.
 use crate::render::atlas::UvRect;
 use crate::world::block::{block_of_state, default_state, is_air_state};
+use crate::world::gen::biome::BiomeId;
 use std::collections::HashMap;
 use std::fmt;
 // Moteur de lumière (`world/light.rs`) : déclaré depuis `chunk.rs` (son
@@ -253,6 +254,13 @@ pub struct Chunk {
     /// (`end_gateway::adopt_pending_gateways`). Vide pour un chunk natif/Java
     /// sans feature `end_gateway`.
     pub pending_end_gateways: Vec<((i32, i32, i32), Option<(i32, i32, i32)>, bool)>,
+
+    /// Surcharges de biomes par cellule quart 4×4×4 (`/fillbiome`,
+    /// `LevelChunk.fillBiomesFromNoise`). Index local = `(qy * 4 + qz) * 4 +
+    /// qx` avec `qx`/`qz` dans `0..4` et `qy` dans `0..96` (y moteur / 4).
+    /// Une cellule absente reprend le biome du générateur worldgen ; vide
+    /// par défaut (aucune allocation par chunk).
+    pub(crate) biome_overrides: HashMap<usize, BiomeId>,
 }
 
 impl Chunk {
@@ -283,6 +291,7 @@ impl Chunk {
             structure_item_spawns: Vec::new(),
             structure_template_entity_spawns: Vec::new(),
             pending_end_gateways: Vec::new(),
+            biome_overrides: HashMap::new(),
         }
     }
 
@@ -369,7 +378,88 @@ impl Chunk {
             structure_item_spawns: Vec::new(),
             structure_template_entity_spawns: Vec::new(),
             pending_end_gateways: Vec::new(),
+            biome_overrides: HashMap::new(),
         }
+    }
+
+    /// Surcharge de biome d'une cellule quart **locale** (`qx`/`qz` dans
+    /// `0..4`, `qy` dans `0..96`).
+    #[inline]
+    pub fn biome_override_local(&self, qx: usize, qy: usize, qz: usize) -> Option<BiomeId> {
+        if qx >= 4 || qz >= 4 || qy >= CHUNK_SIZE_Y / 4 {
+            return None;
+        }
+        self.biome_overrides
+            .get(&((qy * 4 + qz) * 4 + qx))
+            .copied()
+    }
+
+    /// Pose (ou retire avec `None`) la surcharge d'une cellule quart locale.
+    /// Renvoie `true` si l'état a changé.
+    pub fn set_biome_override_local(
+        &mut self,
+        qx: usize,
+        qy: usize,
+        qz: usize,
+        biome: Option<BiomeId>,
+    ) -> bool {
+        if qx >= 4 || qz >= 4 || qy >= CHUNK_SIZE_Y / 4 {
+            return false;
+        }
+        let idx = (qy * 4 + qz) * 4 + qx;
+        match biome {
+            Some(id) => {
+                if self.biome_overrides.get(&idx) == Some(&id) {
+                    false
+                } else {
+                    self.biome_overrides.insert(idx, id);
+                    true
+                }
+            }
+            None => self.biome_overrides.remove(&idx).is_some(),
+        }
+    }
+
+    /// Surcharge de biome à une position **monde** (coordonnées moteur),
+    /// `None` si la cellule n'appartient pas à ce chunk ou n'est pas surchargée.
+    #[inline]
+    pub fn biome_override_world(&self, wx: i32, wy: i32, wz: i32) -> Option<BiomeId> {
+        if wy < 0 || wy >= CHUNK_SIZE_Y as i32 {
+            return None;
+        }
+        let qx = wx.div_euclid(4);
+        let qz = wz.div_euclid(4);
+        if qx.div_euclid(4) != self.chunk_x || qz.div_euclid(4) != self.chunk_z {
+            return None;
+        }
+        self.biome_override_local(
+            qx.rem_euclid(4) as usize,
+            (wy / 4) as usize,
+            qz.rem_euclid(4) as usize,
+        )
+    }
+
+    /// Le chunk porte-t-il au moins une surcharge de biome (`/fillbiome`) ?
+    #[inline]
+    pub fn has_biome_overrides(&self) -> bool {
+        !self.biome_overrides.is_empty()
+    }
+
+    /// Surcharge de biome d'une cellule quart **globale** `(qx, qy, qz)` en
+    /// coordonnées moteur (`qy` = y local / 4), `None` si hors de ce chunk.
+    #[inline]
+    pub fn biome_override_quart_global(&self, qx: i32, qy: i32, qz: i32) -> Option<BiomeId> {
+        if qy < 0 || qy >= (CHUNK_SIZE_Y / 4) as i32 {
+            return None;
+        }
+        if qx.div_euclid(4) != self.chunk_x || qz.div_euclid(4) != self.chunk_z {
+            return None;
+        }
+        self.biome_override_local(
+            qx.rem_euclid(4) as usize,
+            qy as usize,
+            qz.rem_euclid(4) as usize,
+        )
     }
 
     /// Données Java brutes (si le chunk vient d'Anvil).

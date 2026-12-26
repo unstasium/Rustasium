@@ -2207,6 +2207,64 @@ impl World {
         self.chunks.get(&(chunk_x, chunk_z)).cloned()
     }
 
+    /// Surcharge de biome (`/fillbiome`) d'une cellule quart globale en
+    /// coordonnées **moteur** (`qx`/`qz` monde / 4, `qy` = y local / 4).
+    pub fn biome_override_at_quart(
+        &self,
+        qx: i32,
+        qy: i32,
+        qz: i32,
+    ) -> Option<crate::world::gen::biome::BiomeId> {
+        if !(0..(CHUNK_SIZE_Y / 4) as i32).contains(&qy) {
+            return None;
+        }
+        let key = (qx.div_euclid(4), qz.div_euclid(4));
+        let arc = self.chunks.get(&key)?;
+        let chunk = arc.lock().ok()?;
+        chunk.biome_override_quart_global(qx, qy, qz)
+    }
+
+    /// Biome **du générateur** (sans surcharge `/fillbiome`) à une cellule
+    /// quart globale en coordonnées moteur (`vanilla_qy = qy + min_y / 4`).
+    pub fn worldgen_biome_id_at_quart(
+        &self,
+        qx: i32,
+        qy_engine: i32,
+        qz: i32,
+    ) -> Option<crate::world::gen::biome::BiomeId> {
+        let seed = self.generator.seed();
+        let dimension = self.dimension;
+        let vanilla_qy = self.dimension.to_vanilla_y(qy_engine * 4) >> 2;
+        crate::world::gen::with_world_gen_dim(seed, dimension, |g| {
+            g.biome_at_quart_cached(qx, vanilla_qy, qz)
+        })
+    }
+
+    /// Biome effectif (surcharge `/fillbiome` puis générateur) à une cellule
+    /// quart globale en coordonnées moteur.
+    pub fn biome_id_at_quart(
+        &self,
+        qx: i32,
+        qy_engine: i32,
+        qz: i32,
+    ) -> Option<crate::world::gen::biome::BiomeId> {
+        if let Some(id) = self.biome_override_at_quart(qx, qy_engine, qz) {
+            return Some(id);
+        }
+        self.worldgen_biome_id_at_quart(qx, qy_engine, qz)
+    }
+
+    /// Biome effectif à un point bloc en coordonnées **moteur** (`y` local
+    /// `0..384`), sur la grille quart (`Level.getBiome`).
+    pub fn biome_id_at(
+        &self,
+        x: i32,
+        y_engine: i32,
+        z: i32,
+    ) -> Option<crate::world::gen::biome::BiomeId> {
+        self.biome_id_at_quart(x.div_euclid(4), y_engine.div_euclid(4), z.div_euclid(4))
+    }
+
     /// Définit un bloc en coordonnées monde (niveau **bloc** : écrit l'état par
     /// défaut du bloc, cf. [`World::set_state_world`]).
     pub fn set_block_world(&mut self, x: i32, y: i32, z: i32, block_id: u16) {
@@ -2379,7 +2437,7 @@ impl World {
     /// pas se limiter aux sections déjà dans `meshed_sections` : un job de
     /// l'`AsyncMesher` peut être en vol au moment de la décoration et produire
     /// un mesh calculé avant les features ; il doit être remplacé lui aussi.
-    fn mark_chunk_sections_dirty(&mut self, key: ChunkKey) {
+    pub fn mark_chunk_sections_dirty(&mut self, key: ChunkKey) {
         let Some(arc) = self.chunks.get(&key).cloned() else {
             return;
         };
