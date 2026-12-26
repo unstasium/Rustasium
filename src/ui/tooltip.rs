@@ -342,7 +342,7 @@ pub fn item_lines_with(
     let name = meta
         .and_then(|m| m.custom_name.clone())
         .or(written_title)
-        .unwrap_or_else(|| crate::ui::container::stack_display_name(stack));
+        .unwrap_or_else(|| crate::ui::container::stack_display_name_meta(stack, meta));
     let mut lines = vec![TooltipLine::new(name, rarity.color())];
 
     // `InstrumentItem.appendHoverText` : ligne grise
@@ -935,5 +935,36 @@ mod tests {
         };
         let lines = item_lines_with(horn, Some(&hidden), false);
         assert!(lines.iter().any(|l| l.text == "Dream"), "{lines:?}");
+    }
+
+    /// Boussole magnétisée : nom `item.minecraft.lodestone_compass` et reflet
+    /// `CompassItem.isFoil` (déduit du `ItemMeta`, plus d'un booléen séparé).
+    #[test]
+    fn boussole_magnetisee_nom_et_reflet() {
+        init();
+        let compass = ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("compass").unwrap(),
+            1,
+        );
+        let mut meta = ItemMeta::new();
+        meta.set_lodestone([1, 100, 2], "minecraft:overworld");
+        let lines = item_lines_with(compass, Some(&meta), false);
+        let expected = if lang("item.minecraft.lodestone_compass").is_empty() {
+            "Lodestone Compass".to_string()
+        } else {
+            lang("item.minecraft.lodestone_compass").to_string()
+        };
+        assert_eq!(lines[0].text, expected);
+        assert!(crate::render::entity::glint::is_foil(Some("compass"), Some(&meta)));
+        assert!(!crate::render::entity::glint::is_foil(
+            Some("compass"),
+            Some(&ItemMeta::new())
+        ));
+        // La boussole ordinaire garde son nom.
+        let plain = item_lines_with(compass, None, false);
+        assert_eq!(
+            plain[0].text,
+            crate::ui::container::stack_display_name(compass)
+        );
     }
 }

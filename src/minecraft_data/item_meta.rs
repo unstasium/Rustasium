@@ -767,6 +767,17 @@ pub struct ItemMeta {
     /// `None` = tag absent : la corne résout le premier instrument du tag
     /// `GOAT_HORNS` (`ponder_goat_horn`).
     pub instrument: Option<String>,
+    /// `CompassItem.TAG_LODESTONE_POS` (`LodestonePos`, compound `{X,Y,Z}`) :
+    /// position **moteur** (y = y_java + 64) de la magnétite visée. `None` =
+    /// boussole ordinaire (ou magnétite retirée par `inventoryTick`).
+    pub lodestone_pos: Option<[i32; 3]>,
+    /// `CompassItem.TAG_LODESTONE_DIMENSION` (`LodestoneDimension`, chaîne
+    /// ResourceKey : `"minecraft:overworld"`…).
+    pub lodestone_dimension: Option<String>,
+    /// `CompassItem.TAG_LODESTONE_TRACKED` (`LodestoneTracked`, Byte) :
+    /// `Some(false)` désactive la vérification de présence de la magnétite ;
+    /// `None` (absent) = valeur Vanilla par défaut (`true`).
+    pub lodestone_tracked: Option<bool>,
 }
 
 impl Eq for ItemMeta {}
@@ -813,6 +824,23 @@ impl ItemMeta {
             && self.sherds.is_none()
             && self.bucket_tag.is_none()
             && self.instrument.is_none()
+            && self.lodestone_pos.is_none()
+            && self.lodestone_dimension.is_none()
+            && self.lodestone_tracked.is_none()
+    }
+
+    /// `CompassItem.isLodestoneCompass` : `LodestoneDimension` ou
+    /// `LodestonePos` présent.
+    pub fn is_lodestone_compass(&self) -> bool {
+        self.lodestone_pos.is_some() || self.lodestone_dimension.is_some()
+    }
+
+    /// `CompassItem.addLodestoneTags` : écrit la position (moteur), la
+    /// dimension et `LodestoneTracked = true`.
+    pub fn set_lodestone(&mut self, pos: [i32; 3], dimension: impl Into<String>) {
+        self.lodestone_pos = Some(pos);
+        self.lodestone_dimension = Some(dimension.into());
+        self.lodestone_tracked = Some(true);
     }
 
     /// `PotionUtils.getMobEffects(stack)` : effets de la potion de base puis
@@ -1306,6 +1334,34 @@ impl ItemMeta {
             Some(id) => tag.set("instrument", Tag::String(id.clone())),
             None => {
                 tag.remove("instrument");
+            }
+        }
+
+        // Boussole magnétisée (`CompassItem`) : `LodestonePos` en coordonnées
+        // **Java** (y_monde = y_moteur − 64), `LodestoneDimension` et
+        // `LodestoneTracked` (Byte). Ce sont des tags de premier niveau.
+        match self.lodestone_pos {
+            Some([x, y, z]) => {
+                let mut pos = Tag::Compound(Vec::new());
+                pos.set("X", Tag::Int(x));
+                pos.set("Y", Tag::Int(y - 64));
+                pos.set("Z", Tag::Int(z));
+                tag.set("LodestonePos", pos);
+            }
+            None => {
+                tag.remove("LodestonePos");
+            }
+        }
+        match &self.lodestone_dimension {
+            Some(dim) => tag.set("LodestoneDimension", Tag::String(dim.clone())),
+            None => {
+                tag.remove("LodestoneDimension");
+            }
+        }
+        match self.lodestone_tracked {
+            Some(tracked) => tag.set("LodestoneTracked", Tag::Byte(tracked as i8)),
+            None => {
+                tag.remove("LodestoneTracked");
             }
         }
 
@@ -1842,6 +1898,26 @@ impl ItemMeta {
             .get("instrument")
             .and_then(|t| t.as_str())
             .map(str::to_string);
+
+        // Boussole magnétisée : `LodestonePos` relu en coordonnées moteur
+        // (`Y + 64`), `LodestoneDimension` et `LodestoneTracked` (Byte).
+        meta.lodestone_pos = tag.get("LodestonePos").and_then(|p| {
+            let c = p.as_compound()?;
+            let get = |k: &str| {
+                c.iter()
+                    .find(|(name, _)| name == k)
+                    .and_then(|(_, v)| tag_i32(v))
+            };
+            Some([get("X")?, get("Y")?.saturating_add(64), get("Z")?])
+        });
+        meta.lodestone_dimension = tag
+            .get("LodestoneDimension")
+            .and_then(|t| t.as_str())
+            .map(str::to_string);
+        meta.lodestone_tracked = tag
+            .get("LodestoneTracked")
+            .and_then(tag_i32)
+            .map(|v| v != 0);
 
         // Livres : `pages` (`getList("pages", 8)`) ; les entrées non-texte
         // retombent sur une chaîne vide comme `ListTag.getString`.
@@ -3591,5 +3667,52 @@ mod tests {
         let cleared = ItemMeta::default().to_nbt_preserving(&base);
         assert!(cleared.get("instrument").is_none());
         assert_eq!(cleared.get("Inconnu"), Some(&Tag::Int(42)));
+    }
+
+    /// Boussole magnétisée : `CompassItem.addLodestoneTags` écrit
+    /// `LodestonePos` (coordonnées Java, y − 64), `LodestoneDimension` et
+    /// `LodestoneTracked` ; la relecture remet `y` en coordonnées moteur.
+    #[test]
+    fn boussole_magnetisee_lodestone_nbt_aller_retour() {
+        let mut meta = ItemMeta::default();
+        assert!(meta.is_empty());
+        assert!(!meta.is_lodestone_compass());
+        meta.set_lodestone([4, 100, -7], "minecraft:overworld");
+        assert!(meta.is_lodestone_compass());
+        assert_eq!(meta.nbt_tag_count(), 3);
+        let tag = meta.to_nbt();
+        let pos = tag
+            .get("LodestonePos")
+            .and_then(|p| p.as_compound())
+            .expect("LodestonePos");
+        let get = |k: &str| {
+            pos.iter()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.as_i32())
+        };
+        assert_eq!((get("X"), get("Y"), get("Z")), (Some(4), Some(36), Some(-7)));
+        assert_eq!(
+            tag.get("LodestoneDimension"),
+            Some(&Tag::String("minecraft:overworld".into()))
+        );
+        assert_eq!(tag.get("LodestoneTracked"), Some(&Tag::Byte(1)));
+        assert_eq!(ItemMeta::from_nbt(&tag), meta);
+
+        // Effacer `LodestonePos` retire la clé sans toucher aux deux autres,
+        // et `is_lodestone_compass` reste vrai (comme `CompassItem`).
+        let mut cleared_meta = meta.clone();
+        cleared_meta.lodestone_pos = None;
+        assert!(cleared_meta.is_lodestone_compass());
+        let cleared = cleared_meta.to_nbt_preserving(&tag);
+        assert!(cleared.get("LodestonePos").is_none());
+        assert!(cleared.get("LodestoneDimension").is_some());
+        assert!(cleared.get("LodestoneTracked").is_some());
+
+        // `LodestoneTracked = false` relu comme `Some(false)`.
+        let mut untracked = meta.clone();
+        untracked.lodestone_tracked = Some(false);
+        let tag = untracked.to_nbt();
+        assert_eq!(tag.get("LodestoneTracked"), Some(&Tag::Byte(0)));
+        assert_eq!(ItemMeta::from_nbt(&tag).lodestone_tracked, Some(false));
     }
 }

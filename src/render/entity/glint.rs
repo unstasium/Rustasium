@@ -362,12 +362,14 @@ fn short_name(name: &str) -> &str {
 ///   - `HideFlags` ne masque que les **infobulles**, jamais le reflet
 ///     (`ItemStack.java` l. 599-746).
 pub fn is_foil(item_name: Option<&str>, meta: Option<&ItemMeta>) -> bool {
-    is_foil_with_lodestone(item_name, meta, false)
+    let lodestone_compass = meta.is_some_and(|m| m.is_lodestone_compass());
+    is_foil_with_lodestone(item_name, meta, lodestone_compass)
 }
 
 /// Variante avec l'état « boussole de magnétite » (`CompassItem.isFoil` =
-/// `isLodestoneCompass(stack) || super.isFoil(stack)`), que [`ItemMeta`] ne
-/// conserve pas.
+/// `isLodestoneCompass(stack) || super.isFoil(stack)`), porté par
+/// `ItemMeta::is_lodestone_compass` (le paramètre reste pour les appels et
+/// tests directs).
 pub fn is_foil_with_lodestone(
     item_name: Option<&str>,
     meta: Option<&ItemMeta>,

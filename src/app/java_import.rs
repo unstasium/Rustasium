@@ -3075,6 +3075,16 @@ impl App {
                     self.worlds.shoulder_right.as_ref(),
                     player_uuid,
                 )),
+                last_death_location: self
+                    .worlds
+                    .last_death_location
+                    .as_ref()
+                    .map(|(dimension, pos)| {
+                        (
+                            dimension.clone(),
+                            [pos[0], pos[1].saturating_sub(64), pos[2]],
+                        )
+                    }),
             });
         (edits, player, skipped)
     }
@@ -3921,6 +3931,12 @@ impl App {
             .get("ShoulderEntityRight")
             .and_then(crate::entity::shoulder::ShoulderParrot::from_java_tag);
         self.worlds.shoulder_time = 0;
+        // `Player.LastDeathLocation` (`GlobalPos.CODEC`) : cible de la
+        // boussole de récupération (y converti en coordonnées moteur).
+        self.worlds.last_death_location = player
+            .raw
+            .get("LastDeathLocation")
+            .and_then(crate::world::java_player::parse_last_death_location);
         // Attributs du joueur (`LivingEntity.readAdditionalSaveData` :
         // `Attributes`) puis Health Boost/Résistance des effets : la vie Java
         // peut dépasser 20.

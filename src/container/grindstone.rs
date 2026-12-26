@@ -282,6 +282,11 @@ fn remove_non_curses(
         sherds: base_meta.sherds.clone(),
         bucket_tag: base_meta.bucket_tag.clone(),
         instrument: base_meta.instrument.clone(),
+        // Tags de boussole magnétisée (`CompassItem`) : hors enchantements,
+        // conservés par `GrindstoneMenu.removeNonCurses` (copie du tag).
+        lodestone_pos: base_meta.lodestone_pos,
+        lodestone_dimension: base_meta.lodestone_dimension.clone(),
+        lodestone_tracked: base_meta.lodestone_tracked,
     };
     // `AnvilMenu.calculateIncreasedRepairCost` : base * 2 + 1, appliqué une
     // fois par malédiction (la base est relue après chaque écriture).

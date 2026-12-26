@@ -2443,6 +2443,28 @@ impl World {
                         self.pois.remove(pos);
                     }
                 }
+                // `LodestoneBlock` : POI `LODESTONE` créé/retiré
+                // (`PoiTypes`, `CompassItem.inventoryTick` consulte
+                // `PoiManager.existsAtPosition`).
+                let old_lodestone =
+                    crate::minecraft_data::block_name(old_block) == "lodestone";
+                let new_lodestone =
+                    crate::minecraft_data::block_name(new_block) == "lodestone";
+                if new_lodestone && !old_lodestone {
+                    let pos = crate::world::gen::feature::Pos::new(x, y, z);
+                    if !self.pois.contains(pos) {
+                        let _ = self.pois.add_default(pos, PoiType::Lodestone);
+                    }
+                } else if old_lodestone && !new_lodestone {
+                    let pos = crate::world::gen::feature::Pos::new(x, y, z);
+                    if self
+                        .pois
+                        .get(pos)
+                        .is_some_and(|r| r.kind == PoiType::Lodestone)
+                    {
+                        self.pois.remove(pos);
+                    }
+                }
             }
         }
 

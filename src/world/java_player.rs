@@ -164,6 +164,35 @@ fn list_items(tag: Option<&Tag>) -> Vec<JavaItemStack> {
 
 // ─────────────────────────────────────────────────────────────── parsing
 
+/// `Player.LastDeathLocation` (`GlobalPos.CODEC`) : compound
+/// `{dimension: "<clé>", pos: [I; x,y,z]}` → `(dimension, position moteur)`
+/// avec `y_moteur = y_java + 64`.
+pub fn parse_last_death_location(tag: &Tag) -> Option<(String, [i32; 3])> {
+    let c = tag.as_compound()?;
+    let dimension = c
+        .iter()
+        .find(|(k, _)| k == "dimension")
+        .and_then(|(_, v)| v.as_str())?
+        .to_string();
+    let pos_tag = c.iter().find(|(k, _)| k == "pos").map(|(_, v)| v)?;
+    let coords: Vec<i32> = match pos_tag {
+        Tag::IntArray(values) if values.len() == 3 => values.clone(),
+        Tag::List { items, .. } if items.len() == 3 => items
+            .iter()
+            .map(tag_i32)
+            .collect::<Option<Vec<i32>>>()?,
+        _ => return None,
+    };
+    Some((
+        dimension,
+        [
+            coords[0],
+            coords[1].saturating_add(64),
+            coords[2],
+        ],
+    ))
+}
+
 /// `level.dat` → `Data.Player`.
 ///
 /// Renvoie `None` si `player` n'est pas un `Compound`. En revanche un compound
@@ -518,5 +547,38 @@ mod tests {
         let speed = effects.get("minecraft:speed").expect("speed");
         assert_eq!(speed.amplifier, 2);
         assert_eq!(speed.duration, 300);
+    }
+
+    /// `LastDeathLocation` (`GlobalPos.CODEC`) : dimension + `pos` IntArray en
+    /// coordonnées Java, converti en y moteur (`+64`).
+    #[test]
+    fn derniere_mort_java_convertie_en_coordonnees_moteur() {
+        let tag = Tag::Compound(vec![
+            (
+                "dimension".to_string(),
+                Tag::String("minecraft:the_nether".to_string()),
+            ),
+            ("pos".to_string(), Tag::IntArray(vec![12, -5, 34])),
+        ]);
+        assert_eq!(
+            parse_last_death_location(&tag),
+            Some(("minecraft:the_nether".to_string(), [12, 59, 34]))
+        );
+        // Forme liste tolérée ; clé manquante → None.
+        let list = Tag::Compound(vec![
+            ("dimension".to_string(), Tag::String("minecraft:overworld".into())),
+            (
+                "pos".to_string(),
+                Tag::List {
+                    elem_type: 3,
+                    items: vec![Tag::Int(1), Tag::Int(2), Tag::Int(3)],
+                },
+            ),
+        ]);
+        assert_eq!(
+            parse_last_death_location(&list),
+            Some(("minecraft:overworld".to_string(), [1, 66, 3]))
+        );
+        assert_eq!(parse_last_death_location(&Tag::Compound(vec![])), None);
     }
 }

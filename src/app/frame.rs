@@ -1273,6 +1273,10 @@ impl App {
                 self.update_items(); // physique + ramassage des drops
                 // `MapItem.inventoryTick` : cartes portées (main/secondaire).
                 self.tick_held_maps();
+                // `CompassItem.inventoryTick` : vérification des boussoles
+                // magnétisées (retrait de `LodestonePos` si la magnétite a
+                // disparu).
+                self.tick_lodestone_compasses();
                 // Blocs qui tombent (`FallingBlockEntity`) : contrôles
                 // planifiés (sable/gravier sans support) puis physique.
                 self.update_falling_blocks();
@@ -2450,6 +2454,10 @@ impl App {
         // de la liste SelectWorld et type de monde de CreateWorld.
         crate::ui::screens::select_world::set_world_scroll(self.worlds.scroll);
         crate::ui::screens::create_world::set_world_type_index(self.worlds.create_world_type);
+
+        // Propriétés d'items client (`ItemProperties` : horloge, boussoles) :
+        // contexte monde/joueur publié avant le dessin GUI et des entités.
+        self.publish_item_property_context();
 
         // Construire l'interface 2D (menus / HUD)
         self.build_gui();

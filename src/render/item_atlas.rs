@@ -888,6 +888,33 @@ pub fn item_icon_for_state(
     use_duration: i32,
     crossbow_charge_duration: i32,
 ) -> String {
+    item_icon_for_state_ctx(
+        item_id,
+        meta,
+        using,
+        use_remaining,
+        use_duration,
+        crossbow_charge_duration,
+        None,
+        0,
+    )
+}
+
+/// Variante de [`item_icon_for_state`] avec une entité porteuse explicite
+/// (items au sol : position/lacet de l'entité) et la graine `ItemOverrides`
+/// (`seed`). Sans surcharge, le contexte publié par `App` (joueur local) est
+/// utilisé.
+#[allow(clippy::too_many_arguments)]
+pub fn item_icon_for_state_ctx(
+    item_id: u16,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+    using: bool,
+    use_remaining: i32,
+    use_duration: i32,
+    crossbow_charge_duration: i32,
+    entity_override: Option<crate::render::item_properties::EntityOverride>,
+    seed: i32,
+) -> String {
     let name = crate::minecraft_data::item_name_by_id(item_id as u32).unwrap_or("");
     let tex = |suffix: &str| format!("minecraft_textures_item_{suffix}");
     match name {
@@ -931,6 +958,17 @@ pub fn item_icon_for_state(
                 tex("bow_pulling_0")
             }
         }
+        // `ItemProperties` : horloge (`time`), boussole / boussole de
+        // récupération (`angle`) — texture dynamique selon le contexte monde.
+        "clock" | "compass" | "recovery_compass" => {
+            crate::render::item_properties::texture_key_for_state(
+                name,
+                meta,
+                seed,
+                entity_override,
+            )
+            .unwrap_or_else(|| crate::minecraft_data::item_icon(item_id))
+        }
         _ => crate::minecraft_data::item_icon(item_id),
     }
 }
@@ -968,10 +1006,32 @@ pub fn item_icon_candidates_tinted(
     item_id: u16,
     ctx: &crate::render::item_tint::ItemTintContext,
 ) -> Vec<(String, [f32; 4])> {
+    item_icon_candidates_tinted_meta(item_id, None, ctx)
+}
+
+/// Variante de [`item_icon_candidates_tinted`] avec les métadonnées NBT de la
+/// pile : les items à propriétés d'état (`ItemProperties` : arbalète chargée,
+/// arc, horloge, boussole magnétisée / de récupération) résolvent leur
+/// première texture via [`item_icon_for_state`].
+pub fn item_icon_candidates_tinted_meta(
+    item_id: u16,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+    ctx: &crate::render::item_tint::ItemTintContext,
+) -> Vec<(String, [f32; 4])> {
     let mut out: Vec<(String, [f32; 4])> = Vec::new();
-    if let Some(tex) = crate::minecraft_data::item_icon_texture(item_id) {
+    let name = crate::minecraft_data::item_name_by_id(item_id as u32).unwrap_or("");
+    let stateful = matches!(
+        name,
+        "crossbow" | "bow" | "clock" | "compass" | "recovery_compass"
+    );
+    let first = if stateful {
+        Some(item_icon_for_state(item_id, meta, false, 0, 0, 25))
+    } else {
+        crate::minecraft_data::item_icon_texture(item_id).map(str::to_string)
+    };
+    if let Some(tex) = first {
         out.push((
-            tex.to_string(),
+            tex,
             item_icon_tint_with(item_id, ctx).unwrap_or(WHITE),
         ));
     }
@@ -1178,16 +1238,26 @@ pub fn stack_icon_candidates_layered(
     stack: ItemStack,
     ctx: &crate::render::item_tint::ItemTintContext,
 ) -> Vec<(String, [f32; 4])> {
+    stack_icon_candidates_layered_meta(stack, None, ctx)
+}
+
+/// Variante de [`stack_icon_candidates_layered`] avec les métadonnées NBT de
+/// la pile (boussole magnétisée, arbalète chargée…).
+pub fn stack_icon_candidates_layered_meta(
+    stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+    ctx: &crate::render::item_tint::ItemTintContext,
+) -> Vec<(String, [f32; 4])> {
     if stack.is_empty() {
         return Vec::new();
     }
     if stack.item {
         if let Some(name) = item_layers_name(stack.id) {
             let mut out = vec![(name, WHITE)];
-            out.extend(item_icon_candidates_tinted(stack.id, ctx));
+            out.extend(item_icon_candidates_tinted_meta(stack.id, meta, ctx));
             return out;
         }
-        item_icon_candidates_tinted(stack.id, ctx)
+        item_icon_candidates_tinted_meta(stack.id, meta, ctx)
     } else {
         block_icon_candidates(stack.id)
     }
@@ -1224,6 +1294,57 @@ mod tests {
             candidates.last().unwrap().0,
             crate::minecraft_data::ITEM_ICON_FALLBACK
         );
+    }
+
+    /// Intégration des propriétés d'items (`ItemProperties`) dans les clés
+    /// d'atlas : horloge et boussole dynamiques selon le contexte publié.
+    #[test]
+    fn icones_horloge_et_boussole_dynamiques() {
+        data();
+        use crate::render::item_properties::{clear_context, set_context, ItemPropertyContext};
+        let clock = crate::minecraft_data::item_id_by_name("clock").unwrap() as u16;
+        let compass = crate::minecraft_data::item_id_by_name("compass").unwrap() as u16;
+        let stack = |id| ItemStack::new_item(id, 1);
+        let tint = crate::render::item_tint::ItemTintContext::new();
+        clear_context();
+        // Sans entité : frame 00 / compass_16 (comme avant le portage).
+        assert_eq!(
+            stack_icon_candidates_layered_meta(stack(clock), None, &tint)[0].0,
+            "minecraft_textures_item_clock_00"
+        );
+        assert_eq!(
+            stack_icon_candidates_layered_meta(stack(compass), None, &tint)[0].0,
+            "minecraft_textures_item_compass_16"
+        );
+        // Contexte joueur au midi : l'horloge et la boussole restent des clés
+        // d'atlas valides et changent selon l'état.
+        let ctx = ItemPropertyContext {
+            has_entity: true,
+            entity_x: 0.5,
+            entity_y: 100.0,
+            entity_z: 0.5,
+            entity_yaw_deg: 0.0,
+            is_local_player: true,
+            game_time: 10,
+            day_time: 18000,
+            natural_dimension: true,
+            spawn_pos: [10, 100, 0],
+            current_dimension: "minecraft:overworld".into(),
+            last_death: None,
+        };
+        set_context(ctx);
+        let clock_key = stack_icon_candidates_layered_meta(stack(clock), None, &tint)[0]
+            .0
+            .clone();
+        assert!(clock_key.starts_with("minecraft_textures_item_clock_"), "{clock_key}");
+        // Boussole magnétisée : même item, métadonnée transmise.
+        let mut meta = crate::minecraft_data::ItemMeta::default();
+        meta.set_lodestone([10, 100, 0], "minecraft:overworld");
+        let key = stack_icon_candidates_layered_meta(stack(compass), Some(&meta), &tint)[0]
+            .0
+            .clone();
+        assert!(key.starts_with("minecraft_textures_item_compass_"), "{key}");
+        clear_context();
     }
 
     /// `ItemColors` sur l'icône d'item : cuir teinté de sa couleur par défaut

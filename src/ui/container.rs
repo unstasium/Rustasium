@@ -2670,7 +2670,13 @@ pub fn draw_container(
         {
             continue;
         }
-        draw_stack(gui, scale, gs.rect, c.slot_stack(gs.slot, inv));
+        draw_stack_meta(
+            gui,
+            scale,
+            gs.rect,
+            c.slot_stack(gs.slot, inv),
+            c.slot_meta(gs.slot, inv).as_ref(),
+        );
     }
 
     // Recette fantôme (sous le curseur, comme `renderGhostRecipe`).
@@ -2680,7 +2686,7 @@ pub fn draw_container(
     if !c.cursor.is_empty() {
         let s = 16.0 * scale;
         let rect = [mouse.0 - s / 2.0, mouse.1 - s / 2.0, s, s];
-        draw_stack(gui, scale, rect, c.cursor);
+        draw_stack_meta(gui, scale, rect, c.cursor, c.cursor_meta.as_ref());
     }
 
     // Bouton « livre » puis panneau ouvert (le panneau passe au-dessus du
@@ -2765,10 +2771,22 @@ pub fn draw_container(
 
 /// Dessine une pile dans un rectangle (icône + compteur + durabilité).
 pub fn draw_stack(gui: &mut GuiRenderer, scale: f32, rect: [f32; 4], stack: ItemStack) {
+    draw_stack_meta(gui, scale, rect, stack, None);
+}
+
+/// Variante de [`draw_stack`] avec les métadonnées NBT de la pile (icônes
+/// dynamiques : horloge, boussole magnétisée, arbalète chargée).
+pub fn draw_stack_meta(
+    gui: &mut GuiRenderer,
+    scale: f32,
+    rect: [f32; 4],
+    stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+) {
     if stack.is_empty() {
         return;
     }
-    let (tex, tint) = resolved_stack_icon(gui, stack);
+    let (tex, tint) = resolved_stack_icon_meta(gui, stack, meta);
     if let Some(tex) = tex {
         gui.draw_region(&tex, rect, [0.0, 0.0, 16.0, 16.0], tint);
     }
@@ -2800,11 +2818,22 @@ pub fn stack_icon(stack: ItemStack) -> (Option<String>, [f32; 4]) {
 /// Icône d'une pile **résolue dans l'atlas GUI** : la première candidate
 /// réellement chargée (texture d'item, icône de bloc, puis repli neutre).
 pub fn resolved_stack_icon(gui: &GuiRenderer, stack: ItemStack) -> (Option<String>, [f32; 4]) {
+    resolved_stack_icon_meta(gui, stack, None)
+}
+
+/// Variante de [`resolved_stack_icon`] avec les métadonnées NBT de la pile
+/// (propriétés `ItemProperties` : boussole magnétisée, arbalète chargée…).
+pub fn resolved_stack_icon_meta(
+    gui: &GuiRenderer,
+    stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+) -> (Option<String>, [f32; 4]) {
     // Rendu GUI : les items multi-couches (`item/generated` layer0..4) passent
     // par la clé synthétique `item_layers:<id>` pour que chaque couche garde sa
     // teinte `ItemColors` (œufs de spawn, cuir, potions).
-    let candidates = crate::render::item_atlas::stack_icon_candidates_layered(
+    let candidates = crate::render::item_atlas::stack_icon_candidates_layered_meta(
         stack,
+        meta,
         &crate::render::item_tint::ItemTintContext::new(),
     );
     match crate::render::item_atlas::first_present(&candidates, |n| gui.has_region(n)) {
@@ -2832,6 +2861,26 @@ pub fn stack_display_name(stack: ItemStack) -> String {
         return "Unknown".to_string();
     }
     crate::minecraft_data::display_name(stack.id).to_string()
+}
+
+/// Variante [`stack_display_name`] avec les métadonnées NBT : une boussole
+/// magnétisée affiche `item.minecraft.lodestone_compass` (« Lodestone
+/// Compass »), comme `CompassItem.getDescriptionId`.
+pub fn stack_display_name_meta(
+    stack: ItemStack,
+    meta: Option<&crate::minecraft_data::ItemMeta>,
+) -> String {
+    if stack.item
+        && crate::minecraft_data::item_name_by_id(stack.id as u32) == Some("compass")
+        && meta.is_some_and(|m| m.is_lodestone_compass())
+    {
+        let translated = crate::minecraft_data::lang("item.minecraft.lodestone_compass");
+        if !translated.is_empty() {
+            return translated.to_string();
+        }
+        return "Lodestone Compass".to_string();
+    }
+    stack_display_name(stack)
 }
 
 /// « iron_ingot » → « Iron Ingot » (repli sans `language.json`).

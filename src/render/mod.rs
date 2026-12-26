@@ -11,6 +11,7 @@ pub mod gui;
 pub mod hand;
 pub mod init;
 pub mod item_atlas;
+pub mod item_properties;
 pub mod item_tint;
 pub mod lod_render;
 pub mod lightmap;

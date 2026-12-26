@@ -1,5 +1,55 @@
 ## [Unreleased]
 
+### Gameplay, rendu et import/export Java : boussoles (magnétite, récupération, dernière mort) et icônes dynamiques
+- **Boussole de magnétite** (`minecraft_data/item_meta.rs`, `app/gameplay.rs`,
+  `world/world.rs`) : tags `LodestonePos` (coordonnées Java en NBT, conversion
+  `y ± 64` au passage du moteur), `LodestoneDimension` et `LodestoneTracked`
+  portés par `ItemMeta` (`is_lodestone_compass`, `set_lodestone`) et préservés
+  par la meule ; `CompassItem.useOn` sur un bloc `lodestone` (clic droit,
+  son `item.lodestone_compass.lock`, cas pile unique hors créatif vs nouvelle
+  boussole avec copie du tag + consommation/lâcher si inventaire plein) ;
+  `CompassItem.inventoryTick` vérifie chaque tick que la magnétite existe
+  encore dans sa dimension (sauf `LodestoneTracked=false`) et retire
+  `LodestonePos` sinon. `LodestoneBlock` crée/retire le POI `LODESTONE`
+  (`PoiTypes`) dans `World::set_state_world`. Nom d'infobulle
+  `item.minecraft.lodestone_compass` et reflet `CompassItem.isFoil` déduits du
+  `ItemMeta` (`render/entity/glint.rs`, `ui/container.rs`, `ui/tooltip.rs`,
+  surbrillance du nom tenu).
+- **Boussole de récupération / `LastDeathLocation`** (`app/mod.rs`,
+  `saves.rs`, `app/session.rs`, `app/java_import.rs`, `world/java_player.rs`,
+  `tools/mc-anvil/src/world.rs`) : la mort enregistre la dimension et
+  `blockPosition()` (coordonnées moteur) dans `WorldsUi::last_death_location`,
+  persisté dans `player.json` (`SavedGlobalPos`) et le NBT Java
+  (`LastDeathLocation` `{dimension, pos}` importé/exporté via `PlayerEdit`).
+- **Propriétés d'items client** (`render/item_properties.rs`,
+  `render/item_atlas.rs`, `app/frame.rs`, `ui/container.rs`, `ui/hud.rs`) :
+  portage de `ItemProperties` / `CompassItemPropertyFunction` —
+  `DimensionType.timeOfDay` et `Wobble` pour l'horloge (`clock_00..63` selon
+  les seuils de `models/item/clock.json`), direction vers le spawn partagé ou
+  la magnétite / la dernière mort pour les boussoles (`compass_00..31`,
+  `recovery_compass_00..31`), wobble local 0,8, rotation aléatoire sans cible
+  valide. Contexte monde/joueur publié une fois par frame (sans allocation par
+  icône), routé pour les icônes GUI, hotbar, main 1ʳᵉ personne, items au sol et
+  block entities ; variantes `*_meta` qui transmettent aussi le NBT des piles
+  (boussole magnétisée, arbalète chargée).
+- **Écarts documentés** : tirages `Math.random()` client remplacés par un
+  hachage déterministe de `gameTime` ; un chunk porteur non chargé conserve le
+  verrou de magnétite (pas d'effacement d'une boussole lointaine) ; un item au
+  sol / dans un cadre utilise le contexte joueur publié (direction de boussole
+  relative au joueur) ; `LodestonePos` validé par le bloc réel quand le chunk
+  est chargé.
+- **Tests** : `boussole_magnetisee_lodestone_nbt_aller_retour`,
+  `boussole_magnetisee_nom_et_reflet`,
+  `boussole_magnetisee_verrouillage_et_validation`,
+  `mort_enregistre_la_derniere_position_de_mort`,
+  `derniere_mort_java_convertie_en_coordonnees_moteur`,
+  `player_save_derniere_mort_aller_retour`, 6 tests
+  `render::item_properties`, `icones_horloge_et_boussole_dynamiques` ;
+  suites ciblées `item_atlas`, `ui::tooltip`, `container::grindstone`,
+  `mc-anvil` vertes ; suite moteur complète 4791/4792 (seul échec transitoire
+  `villageois_ramassage_et_trade_with_villager_dans_update_mobs`, vert en
+  repasse isolée).
+
 ### Moteur : lumière incrémentale — filtre par état dense et files BFS pré-dimensionnées (×1,07)
 - **Filtre par état** (`world/light.rs`) : `LightGrid::spread_cell` et
   `LightGrid::filter_at` passent de `block_light_filter(chunk.get_block(..))`

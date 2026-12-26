@@ -303,6 +303,10 @@ struct WorldsUi {
     pub xp_seed: Option<i32>,
     /// Effets de statut actifs (importés ou persistés dans `player.json`).
     pub effects: crate::entity::effect::ActiveEffects,
+    /// `Player.LastDeathLocation` (`GlobalPos` : dimension, bloc en
+    /// coordonnées moteur) — cible de la boussole de récupération, persistée
+    /// dans `player.json` et le NBT Java `LastDeathLocation`.
+    pub last_death_location: Option<(String, [i32; 3])>,
     /// Statistiques du joueur Java (`stats/<uuid>.json`) — `None` pour un monde
     /// natif, lu à la fin du chargement (`finish_world_load`).
     pub java_stats: Option<crate::world::java_stats::JavaStats>,

@@ -2726,6 +2726,115 @@ impl App {
         }
     }
 
+    /// `CompassItem.inventoryTick` (serveur) : une boussole magnétisée
+    /// (`LodestonePos` + `LodestoneDimension`) vérifie chaque tick que la
+    /// magnétite existe encore dans sa dimension, sauf `LodestoneTracked =
+    /// false`. Sinon `compoundtag.remove("LodestonePos")` (la dimension et le
+    /// drapeau restent dans le NBT, comme Vanilla).
+    ///
+    /// Écart documenté : `PoiManager.existsAtPosition` n'est pas encore
+    /// alimenté pour tous les chunks chargés hors pose/import ; on considère
+    /// donc la magnétite absente si le chunk porteur est chargé et que le bloc
+    /// n'est plus `lodestone` (un chunk non chargé conserve le verrou, pour ne
+    /// pas effacer une boussole lointaine).
+    pub fn tick_lodestone_compasses(&mut self) {
+        let world_arc = self.world.clone();
+        let Ok(world) = world_arc.lock() else {
+            return;
+        };
+        let current_dimension = world.dimension_key.as_str();
+        let mut to_remove: Vec<usize> = Vec::new();
+        for slot in 0..crate::inventory::INVENTORY_TOTAL {
+            let Some(meta) = self.inventory.meta(slot) else {
+                continue;
+            };
+            if !meta.is_lodestone_compass() || meta.lodestone_tracked == Some(false) {
+                continue;
+            }
+            let Some(pos) = meta.lodestone_pos else {
+                continue;
+            };
+            if meta.lodestone_dimension.as_deref() != Some(current_dimension) {
+                continue;
+            }
+            if pos[1] < 0 || pos[1] >= crate::world::chunk::CHUNK_SIZE_Y as i32 {
+                to_remove.push(slot);
+                continue;
+            }
+            let cx = pos[0].div_euclid(crate::world::chunk::CHUNK_SIZE_X as i32);
+            let cz = pos[2].div_euclid(crate::world::chunk::CHUNK_SIZE_Z as i32);
+            if world.get_chunk(cx, cz).is_none() {
+                continue;
+            }
+            let block = world.get_block_world(pos[0], pos[1], pos[2]);
+            if crate::minecraft_data::block_name(block) != "lodestone" {
+                to_remove.push(slot);
+            }
+        }
+        drop(world);
+        for slot in to_remove {
+            let Some(mut meta) = self.inventory.meta(slot).cloned() else {
+                continue;
+            };
+            meta.lodestone_pos = None;
+            if meta.is_empty() {
+                self.inventory.take_meta(slot);
+            } else {
+                self.inventory.set_meta(slot, Some(meta));
+            }
+        }
+    }
+
+    /// Publie le contexte des propriétés d'items client (`ItemProperties` :
+    /// horloge `time`, boussoles `angle`) pour la frame : heure, dimension,
+    /// position/lacet du joueur, spawn partagé et dernière mort. Appelé une
+    /// fois par frame avant le dessin GUI et des entités.
+    pub(crate) fn publish_item_property_context(&mut self) {
+        let (current_dimension, natural_dimension) = match self.world.lock() {
+            Ok(world) => (
+                world.dimension_key.as_str().to_string(),
+                world.dimension == crate::world::gen::dimension::Dimension::Overworld,
+            ),
+            Err(_) => (
+                crate::world::dimension_key::DimensionKey::OVERWORLD
+                    .as_str()
+                    .to_string(),
+                true,
+            ),
+        };
+        let spawn_pos = [
+            self.spawn_pos.x.floor() as i32,
+            self.spawn_pos.y.floor() as i32,
+            self.spawn_pos.z.floor() as i32,
+        ];
+        let (has_entity, ex, ey, ez, yaw) = match self.player.as_ref() {
+            Some(p) => (
+                true,
+                p.position.x as f64,
+                p.position.y as f64,
+                p.position.z as f64,
+                crate::entity::sleep::rust_yaw_to_java(p.camera.yaw),
+            ),
+            None => (false, 0.0, 0.0, 0.0, 0.0),
+        };
+        crate::render::item_properties::set_context(
+            crate::render::item_properties::ItemPropertyContext {
+                has_entity,
+                entity_x: ex,
+                entity_y: ey,
+                entity_z: ez,
+                entity_yaw_deg: yaw,
+                is_local_player: has_entity,
+                game_time: self.level_render_ticks as i64,
+                day_time: self.world_time,
+                natural_dimension,
+                spawn_pos,
+                current_dimension,
+                last_death: self.worlds.last_death_location.clone(),
+            },
+        );
+    }
+
     /// `MapItem.inventoryTick` : met à jour les cartes remplies portées (main
     /// principale et main secondaire) — décorations joueur (`tickCarriedBy`)
     /// et échantillonnage des blocs (`MapItem.update`, une bande de 16
@@ -7438,7 +7547,9 @@ impl App {
         let meta = self.inventory.held_meta();
         let name = meta
             .and_then(|m| m.custom_name.clone())
-            .unwrap_or_else(|| crate::ui::container::stack_display_name(current));
+            .unwrap_or_else(|| {
+                crate::ui::container::stack_display_name_meta(current, meta)
+            });
         // `itemstack.is(last.getItem()) && getHoverName().equals(...)` : l'id
         // d'item (bloc/item) et le nom seulement, pas les dégâts/enchantements.
         let same = !self.tool_highlight.is_empty()
@@ -7792,6 +7903,12 @@ impl App {
                 // `BlockState.use` et avant les autres `useOn` (un seul item
                 // est tenu ; l'ordre est celui de `ItemStack.useOn`).
                 if self.try_use_bone_meal_on(&mut world, &hit) {
+                    return;
+                }
+                // Boussole sur magnétite (`CompassItem.useOn`) : verrouille la
+                // boussole sur le bloc (tags `LodestonePos`/`Dimension`/
+                // `Tracked`) et joue `item.lodestone_compass.lock`.
+                if self.try_use_compass_on_lodestone(&world, &hit) {
                     return;
                 }
                 // Briquet / charge de feu : feu au sol devant la face cliquée
@@ -12533,6 +12650,18 @@ impl App {
     /// Fait apparaître une pile à une position d'entité (`spawnAtLocation`),
     /// sans la lier au regard du joueur. Utilisé par les cadres/tableaux.
     fn spawn_drop_at(&mut self, stack: ItemStack, position: Vector3<f32>) {
+        self.spawn_drop_at_with_meta(stack, None, position);
+    }
+
+    /// Variante conservant les métadonnées de la pile (`ItemStack.save` →
+    /// `EntityData.Item.tag`) pour un drop créé par un item spécial (boussole
+    /// magnétisée, etc.). Écart documenté : seul ce chemin transmet `meta`.
+    fn spawn_drop_at_with_meta(
+        &mut self,
+        stack: ItemStack,
+        meta: Option<crate::minecraft_data::ItemMeta>,
+        position: Vector3<f32>,
+    ) {
         if stack.is_empty() {
             return;
         }
@@ -12552,7 +12681,87 @@ impl App {
         entity.position = position;
         entity.velocity = Vector3::new(0.0, 0.0, 0.0);
         entity.pickup_delay = 10;
+        entity.meta = meta.filter(|m| !m.is_empty());
         self.items.push(entity);
+    }
+
+    /// `CompassItem.useOn` (1.20.1) : clic droit avec une boussole sur une
+    /// magnétite. Joue `item.lodestone_compass.lock` (Players, 1.0/1.0) puis :
+    ///   · si la pile est **unique** et hors créatif (`!instabuild &&
+    ///     count == 1`), écrit les tags de magnétite dans cette pile ;
+    ///   · sinon crée une **nouvelle** boussole (copie du tag existant) avec
+    ///     les tags de magnétite, consomme une unité hors créatif et l'ajoute
+    ///     à l'inventaire (ou la lâche devant le joueur s'il est plein).
+    fn try_use_compass_on_lodestone(
+        &mut self,
+        world: &crate::world::world::World,
+        hit: &crate::world::raycast::RaycastResult,
+    ) -> bool {
+        let stack = self.inventory.selected_stack();
+        if stack.is_empty() || !stack.item {
+            return false;
+        }
+        if crate::minecraft_data::item_name_by_id(stack.id as u32) != Some("compass") {
+            return false;
+        }
+        let (bx, by, bz) = hit.block_pos;
+        let block = world.get_block_world(bx, by, bz);
+        if crate::minecraft_data::block_name(block) != "lodestone" {
+            return false;
+        }
+        let dimension = world.dimension_key.as_str().to_string();
+        // `level.playSound(null, blockPos, SoundEvents.LODESTONE_COMPASS_LOCK,
+        // SoundSource.PLAYERS, 1.0F, 1.0F)`.
+        self.play_named(
+            "item.lodestone_compass.lock",
+            [bx as f32 + 0.5, by as f32 + 0.5, bz as f32 + 0.5],
+            1.0,
+            1.0,
+        );
+        let creative = self.game_mode.is_creative_like();
+        let slot = self.inventory.selected_slot();
+        let pos = [bx, by, bz];
+        if !creative && self.inventory.slots[slot].count == 1 {
+            let mut meta = self.inventory.meta(slot).cloned().unwrap_or_default();
+            meta.set_lodestone(pos, dimension);
+            self.inventory.set_meta(slot, Some(meta));
+            return true;
+        }
+        // `new ItemStack(Items.COMPASS, 1)` + copie du tag existant
+        // (`compoundtag = itemstack.hasTag() ? itemstack.getTag().copy() : new`)
+        let mut meta = self.inventory.meta(slot).cloned().unwrap_or_default();
+        meta.set_lodestone(pos, dimension);
+        if !creative {
+            let count = self.inventory.slots[slot].count;
+            if count <= 1 {
+                self.inventory.slots[slot] = ItemStack::EMPTY;
+                self.inventory.take_meta(slot);
+            } else {
+                self.inventory.slots[slot].count = count - 1;
+            }
+        }
+        if let Some(compass_id) = crate::minecraft_data::item_id_u16("compass") {
+            let new_stack = ItemStack::new_item(compass_id, 1);
+            let remainder = self.inventory.add_stack_with_meta_remainder(
+                new_stack,
+                Some(meta.clone()),
+            );
+            if !remainder.is_empty() {
+                let drop_pos = self
+                    .player
+                    .as_ref()
+                    .map(|p| {
+                        Vector3::new(
+                            p.position.x,
+                            p.position.y + 0.3,
+                            p.position.z,
+                        )
+                    })
+                    .unwrap_or(Vector3::new(bx as f32 + 0.5, by as f32 + 1.0, bz as f32 + 0.5));
+                self.spawn_drop_at_with_meta(remainder, Some(meta), drop_pos);
+            }
+        }
+        true
     }
 
     /// Clic droit sur un cadre (`ItemFrame.interact`, 1.20.1) :
@@ -30818,5 +31027,114 @@ mod tests {
         let state = app.player_health.use_item.expect("corne sans tag");
         assert_eq!(state.duration, 140);
         assert_eq!(state.remaining, 140);
+    }
+
+    /// `CompassItem.useOn` sur une magnétite : verrouille la boussole
+    /// (`LodestonePos`/`Dimension`/`Tracked`), puis `CompassItem.inventoryTick`
+    /// retire `LodestonePos` quand la magnétite a disparu (sauf
+    /// `LodestoneTracked = false`).
+    #[test]
+    fn boussole_magnetisee_verrouillage_et_validation() {
+        data();
+        let mut app = env_app(300.0);
+        let lodestone_id = crate::minecraft_data::id_by_name("lodestone").unwrap();
+        let lodestone = crate::world::block::default_state(lodestone_id);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, lodestone);
+        }
+        hold_clean(&mut app, "compass", 1);
+        let hit = crate::world::raycast::RaycastResult {
+            block_pos: (8, 300, 8),
+            face: Face::Up,
+            hit_pos: Point3::new(8.5, 301.0, 8.5),
+            distance: 1.0,
+            state: lodestone,
+        };
+        {
+            let world_arc = app.world.clone();
+            let w = world_arc.lock().unwrap();
+            assert!(app.try_use_compass_on_lodestone(&w, &hit));
+        }
+        {
+            let meta = app.inventory.held_meta().expect("métadonnées");
+            assert_eq!(meta.lodestone_pos, Some([8, 300, 8]));
+            assert_eq!(meta.lodestone_dimension.as_deref(), Some("minecraft:overworld"));
+            assert_eq!(meta.lodestone_tracked, Some(true));
+            assert!(meta.is_lodestone_compass());
+        }
+        // Magnétite retirée : le tick suivant efface `LodestonePos` (la
+        // dimension et `LodestoneTracked` restent, comme Vanilla).
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, 0);
+        }
+        app.tick_lodestone_compasses();
+        {
+            let meta = app.inventory.held_meta().expect("métadonnées");
+            assert_eq!(meta.lodestone_pos, None);
+            assert_eq!(meta.lodestone_dimension.as_deref(), Some("minecraft:overworld"));
+        }
+        // `LodestoneTracked = false` : la vérification est désactivée.
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, lodestone);
+        }
+        {
+            let world_arc = app.world.clone();
+            let w = world_arc.lock().unwrap();
+            assert!(app.try_use_compass_on_lodestone(&w, &hit));
+        }
+        {
+            let mut meta = app.inventory.held_meta().unwrap().clone();
+            meta.lodestone_tracked = Some(false);
+            let slot = app.inventory.selected_slot();
+            app.inventory.set_meta(slot, Some(meta));
+        }
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, 0);
+        }
+        app.tick_lodestone_compasses();
+        assert_eq!(
+            app.inventory.held_meta().unwrap().lodestone_pos,
+            Some([8, 300, 8]),
+            "LodestoneTracked=false conserve la cible"
+        );
+        // Pile de 2 en survie : une nouvelle boussole (avec tags) est créée,
+        // la pile d'origine perd une unité.
+        let mut app = env_app(300.0);
+        {
+            let mut w = app.world.lock().unwrap();
+            w.set_state_world(8, 300, 8, lodestone);
+        }
+        hold_clean(&mut app, "compass", 2);
+        {
+            let world_arc = app.world.clone();
+            let w = world_arc.lock().unwrap();
+            assert!(app.try_use_compass_on_lodestone(&w, &hit));
+        }
+        assert_eq!(app.inventory.selected_stack().count, 1, "pile décrémentée");
+        let infused = (0..crate::inventory::INVENTORY_TOTAL).filter(|&slot| {
+            app.inventory
+                .meta(slot)
+                .is_some_and(|m| m.lodestone_pos == Some([8, 300, 8]))
+        }).count();
+        assert_eq!(infused, 1, "une nouvelle boussole magnétisée");
+    }
+
+    /// `Player.die` : la mort enregistre `LastDeathLocation` (dimension +
+    /// `blockPosition()` en coordonnées moteur).
+    #[test]
+    fn mort_enregistre_la_derniere_position_de_mort() {
+        data();
+        let mut app = env_app(300.0);
+        app.player_health.health = 0.0;
+        app.check_player_death();
+        assert!(app.dead);
+        assert_eq!(
+            app.worlds.last_death_location,
+            Some(("minecraft:overworld".to_string(), [8, 300, 8]))
+        );
     }
 }

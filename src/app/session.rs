@@ -233,6 +233,16 @@ impl App {
             attributes_nbt,
             shoulder_left: self.worlds.shoulder_left.as_ref().map(|p| p.to_saved()),
             shoulder_right: self.worlds.shoulder_right.as_ref().map(|p| p.to_saved()),
+            last_death_location: self
+                .worlds
+                .last_death_location
+                .as_ref()
+                .map(|(dimension, pos)| saves::SavedGlobalPos {
+                    dimension: dimension.clone(),
+                    x: pos[0],
+                    y: pos[1],
+                    z: pos[2],
+                }),
             inventory,
         }
     }
@@ -536,6 +546,7 @@ impl App {
         self.worlds.shoulder_left = None;
         self.worlds.shoulder_right = None;
         self.worlds.shoulder_time = 0;
+        self.worlds.last_death_location = None;
         // Monde natif : état joueur complet relu de `player.json` (santé,
         // faim, XP, effets, inventaire + ItemMeta + curseur). L'absence de
         // sidecar laisse les valeurs par défaut ci-dessus.
@@ -592,6 +603,10 @@ impl App {
                 .shoulder_right
                 .as_ref()
                 .map(crate::entity::shoulder::ShoulderParrot::from_saved);
+            self.worlds.last_death_location = player_save
+                .last_death_location
+                .as_ref()
+                .map(|p| (p.dimension.clone(), [p.x, p.y, p.z]));
             self.inventory.restore_from_saved(&player_save.inventory);
             // Curseur d'une fenêtre ouverte à la sauvegarde : replacé dans la
             // fenêtre si elle est encore ouverte, sinon dans le premier

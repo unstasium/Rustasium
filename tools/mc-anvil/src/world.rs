@@ -187,6 +187,9 @@ pub struct PlayerEdit {
     pub shoulder_left: Option<Tag>,
     /// `ShoulderEntityRight` : même convention.
     pub shoulder_right: Option<Tag>,
+    /// `LastDeathLocation` (`GlobalPos` : dimension + bloc en coordonnées
+    /// **Java**) ; `None` conserve le NBT d'origine.
+    pub last_death_location: Option<(String, [i32; 3])>,
 }
 
 #[derive(Default)]
@@ -1249,6 +1252,15 @@ fn patch_player_tag(player: &mut Tag, edit: &PlayerEdit) -> bool {
             },
         );
     }
+    if let Some((dimension, pos)) = &edit.last_death_location {
+        player.set(
+            "LastDeathLocation",
+            Tag::Compound(vec![
+                ("dimension".to_string(), Tag::String(dimension.clone())),
+                ("pos".to_string(), Tag::IntArray(pos.to_vec())),
+            ]),
+        );
+    }
     true
 }
 
@@ -2161,6 +2173,7 @@ mod tests {
                     dimension: None,
                     shoulder_left: None,
                     shoulder_right: None,
+                    last_death_location: None,
                 }),
             )
             .unwrap();
@@ -2226,6 +2239,7 @@ mod tests {
             dimension: Some("minecraft:the_nether".into()),
             shoulder_left: None,
             shoulder_right: None,
+            last_death_location: None,
         };
         world
             .export_with_edits_and_player(&out, &[], Some(&player))
@@ -2366,6 +2380,7 @@ mod tests {
                     dimension: Some("minecraft:the_nether".into()),
                     shoulder_left: None,
                     shoulder_right: None,
+                    last_death_location: None,
                 }),
             )
             .unwrap();
@@ -2890,6 +2905,7 @@ mod tests {
             dimension: Some("minecraft:overworld".into()),
             shoulder_left: None,
             shoulder_right: None,
+            last_death_location: None,
         }
     }
 

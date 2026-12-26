@@ -363,6 +363,24 @@ impl App {
         }
         self.dead = true;
         self.death_ticks = 0;
+        // `Player.die` (l.593) : `setLastDeathLocation(GlobalPos.of(dimension,
+        // blockPosition()))` — cible de la boussole de récupération. La
+        // position est convertie en bloc moteur (y déjà moteur).
+        if let Some(player) = self.player.as_ref() {
+            let pos = [
+                player.position.x.floor() as i32,
+                player.position.y.floor() as i32,
+                player.position.z.floor() as i32,
+            ];
+            let dimension = self
+                .world
+                .lock()
+                .ok()
+                .map(|w| w.dimension_key.as_str().to_string());
+            if let Some(dimension) = dimension {
+                self.worlds.last_death_location = Some((dimension, pos));
+            }
+        }
         // `ServerPlayer.die` : `forAllObjectives(DEATH_COUNT, ..., increment)`.
         if let Ok(mut world) = self.world.lock() {
             world.scoreboard.on_player_death(&self.player_name);

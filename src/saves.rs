@@ -4858,6 +4858,18 @@ pub struct SavedInventory {
     pub cursor: Option<SavedVehicleStack>,
 }
 
+/// Position globale persistée (`GlobalPos` Java : dimension + position de
+/// bloc, coordonnées **moteur** pour `y`). Utilisée par
+/// `Player.LastDeathLocation` (boussole de récupération).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SavedGlobalPos {
+    /// Clé de dimension (`minecraft:overworld`, `minecraft:the_nether`…).
+    pub dimension: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
 /// État complet du joueur natif (`player.json`, format 1).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -4889,6 +4901,9 @@ pub struct PlayerSave {
     /// Perroquet sur l'épaule droite (`ShoulderEntityRight`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shoulder_right: Option<crate::entity::shoulder::SavedShoulderParrot>,
+    /// `Player.LastDeathLocation` (`GlobalPos` : dimension + bloc, y moteur).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_death_location: Option<SavedGlobalPos>,
     pub inventory: SavedInventory,
 }
 
@@ -4907,6 +4922,7 @@ impl Default for PlayerSave {
             attributes_nbt: None,
             shoulder_left: None,
             shoulder_right: None,
+            last_death_location: None,
             inventory: SavedInventory::default(),
         }
     }
@@ -7606,6 +7622,7 @@ mod tests {
                 custom_name: Some("Poli".into()),
             }),
             shoulder_right: None,
+            last_death_location: None,
             effects_nbt: Some(effects_hex),
             inventory: SavedInventory {
                 slots,
@@ -7659,6 +7676,25 @@ mod tests {
             Some("keep")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `player.json` : `last_death_location` (`GlobalPos`) sérialisé et relu,
+    /// défaut `None` sur un ancien fichier sans le champ.
+    #[test]
+    fn player_save_derniere_mort_aller_retour() {
+        let mut save = PlayerSave::default();
+        assert!(save.last_death_location.is_none());
+        save.last_death_location = Some(SavedGlobalPos {
+            dimension: "minecraft:the_nether".into(),
+            x: 12,
+            y: 59,
+            z: -34,
+        });
+        let json = serde_json::to_string(&save).unwrap();
+        let back: PlayerSave = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.last_death_location, save.last_death_location);
+        let legacy: PlayerSave = serde_json::from_str("{}").unwrap();
+        assert!(legacy.last_death_location.is_none());
     }
 
     /// `progress.json` : stats/advancements/livre, défauts sur `{}`, clés
