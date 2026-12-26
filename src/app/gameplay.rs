@@ -11622,7 +11622,8 @@ impl App {
             let hit_mob = self.attack_end_crystal_with_item()
                 || self.attack_mob_with_item()
                 || self.attack_armor_stand_with_item()
-                || self.attack_decoration_with_item();
+                || self.attack_decoration_with_item()
+                || self.attack_vehicle_with_item();
             // `Minecraft.startAttack` / `MultiPlayerGameMode.attack` : le ticker
             // de recharge repart à zéro sur un coup d'entité ou un clic dans le
             // vide ; le début du minage d'un bloc ne le remet pas à zéro
@@ -12344,6 +12345,338 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// Attaque au clic gauche sur un bateau ou un wagonnet (`Player.attack`
+    /// sur une entité non vivante → `Boat.hurt` / `AbstractMinecart.hurt`) :
+    /// sélection par rayon sur les AABB des véhicules (portée 3 / 5 en
+    /// créatif), dégâts `ATTACK_DAMAGE × (0.2 + force² × 0.8)` + Tranchant
+    /// (`MobType.UNDEFINED`, pas de critique sur une entité non vivante),
+    /// recul d'enchantement (`push`), sons de coup. Un véhicule dont `damage`
+    /// dépasse 40 (ou un coup en créatif `instabuild`) est détruit :
+    ///   · bateau : item `*_boat`/`*_chest_boat` (ou `*_raft`/`*_chest_raft`)
+    ///     si `doEntityDrops` hors créatif, contenu du coffre lâché dans tous
+    ///     les cas (`ChestBoat.remove`), passager éjecté ;
+    ///   · wagonnet : item `getDropItem` (`MinecartSpawner`/`CommandBlock` →
+    ///     `minecart`), contenu lâché pour `Chest`/`Hopper`, passager éjecté.
+    ///     Wagonnet de TNT : `MinecartTNT.destroy` — si sa vitesse horizontale²
+    ///     est ≥ `0.01`, la destruction amorce la mèche (`primeFuse` + tirage
+    ///     `nextInt(20) + nextInt(20)` sur l'aléa de l'entité, son
+    ///     `entity.tnt.primed`) au lieu de lâcher l'item ; en créatif le
+    ///     véhicule est simplement écarté (`discard`).
+    ///
+    /// Écarts documentés : le nom personnalisé du wagonnet n'est pas recopié
+    /// sur l'item lâché (`setHoverName`), et les métadonnées d'items du
+    /// conteneur ne sont pas transmises par `spawn_drop_at`.
+    pub fn attack_vehicle_with_item(&mut self) -> bool {
+        let Some(player) = self.player else {
+            return false;
+        };
+        if !self.game_mode.can_interact() {
+            return false;
+        }
+        let eye = player.eye_position();
+        let dir = player.camera.forward_vector();
+        let reach = if self.game_mode.is_creative_like() {
+            5.0
+        } else {
+            3.0
+        };
+        let origin = [eye.x, eye.y, eye.z];
+        let direction = [dir.x, dir.y, dir.z];
+        #[derive(Clone, Copy)]
+        enum Target {
+            Boat(usize, f32),
+            Minecart(usize, f32),
+        }
+        let mut best: Option<Target> = None;
+        for (index, boat) in self.worlds.boats.iter().enumerate() {
+            let b = boat.aabb();
+            if let Some(t) = crate::entity::decoration::ray_aabb(
+                origin,
+                direction,
+                reach,
+                &crate::entity::decoration::Aabb {
+                    min: [b[0], b[1], b[2]],
+                    max: [b[3], b[4], b[5]],
+                },
+            ) {
+                if best.map_or(true, |cur| {
+                    let bt = match cur {
+                        Target::Boat(_, t) | Target::Minecart(_, t) => t,
+                    };
+                    t < bt
+                }) {
+                    best = Some(Target::Boat(index, t));
+                }
+            }
+        }
+        for (index, cart) in self.worlds.minecarts.iter().enumerate() {
+            let b = cart.aabb();
+            if let Some(t) = crate::entity::decoration::ray_aabb(origin, direction, reach, &crate::entity::decoration::Aabb {
+                min: [b[0], b[1], b[2]],
+                max: [b[3], b[4], b[5]],
+            }) {
+                if best.map_or(true, |cur| {
+                    let bt = match cur {
+                        Target::Boat(_, t) | Target::Minecart(_, t) => t,
+                    };
+                    t < bt
+                }) {
+                    best = Some(Target::Minecart(index, t));
+                }
+            }
+        }
+        let Some(target) = best else {
+            return false;
+        };
+
+        // `Player.attack` : attribut `ATTACK_DAMAGE` × force d'attaque ;
+        // `flag2` (critique) exige `instanceof LivingEntity` → jamais vrai ici.
+        let attack_speed = self.inventory.held_attack_speed()
+            * crate::entity::effect::attack_speed_multiplier(&self.worlds.effects);
+        let strength = player.get_attack_strength_scale(0.5, attack_speed);
+        let strong = strength > 0.9;
+        let base_attack_damage = (self.inventory.held_attack_damage()
+            + crate::entity::effect::attack_damage_modifier(&self.worlds.effects))
+            .max(0.0);
+        let weapon_bonus = self.inventory.held_meta().map_or(0.0, |meta| {
+            crate::entity::enchant_effects::attack_damage_bonus(
+                meta,
+                crate::entity::enchant_effects::TargetKind::Normal,
+            )
+        }) * strength;
+        let mut damage = base_attack_damage * (0.2 + strength * strength * 0.8) + weapon_bonus;
+        if damage <= 0.0 {
+            return false;
+        }
+        let mut knockback_bonus = self.inventory.held_enchant_level("knockback");
+        let sprint_knockback = player.sprinting && strong;
+        if sprint_knockback {
+            knockback_bonus += 1;
+            if let Some(a) = &mut self.audio {
+                a.play_at(
+                    crate::audio::SoundEvent::PlayerAttackKnockback,
+                    [player.position.x, player.position.y, player.position.z],
+                );
+            }
+        }
+        let creative = self.game_mode.is_creative_like();
+        let entity_drops = self.game_rules.get("doEntityDrops") != 0;
+        let player_pos = [player.position.x, player.position.y, player.position.z];
+        let yaw = player.camera.yaw.to_radians();
+        let push_dir = [yaw.cos(), yaw.sin()];
+        let mut hit = false;
+        match target {
+            Target::Boat(index, _) => {
+                let (destroyed, pos, drop_name, chest, inventory) = {
+                    let boat = &mut self.worlds.boats[index];
+                    let destroyed = boat.hurt(damage);
+                    (
+                        destroyed,
+                        boat.position,
+                        boat.drop_item_name(),
+                        boat.chest,
+                        if boat.chest {
+                            boat.inventory.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                };
+                hit = true;
+                // Recul (entité non vivante : `Entity.push`).
+                if knockback_bonus > 0 {
+                    let push = knockback_bonus as f32 * 0.5;
+                    if let Some(boat) = self.worlds.boats.get_mut(index) {
+                        boat.velocity.x += push_dir[0] * push;
+                        boat.velocity.y += 0.1;
+                        boat.velocity.z += push_dir[1] * push;
+                    }
+                }
+                if creative || destroyed {
+                    if self.player.as_ref().is_some_and(|p| {
+                        p.riding == Some(crate::world::vehicle::VehicleRef::Boat(index))
+                    }) {
+                        self.dismount_vehicle();
+                    }
+                    if !creative && entity_drops {
+                        if let Some(id) = item_id(drop_name) {
+                            self.spawn_drop_at(ItemStack::new_item(id, 1), pos);
+                        }
+                    }
+                    if chest {
+                        for stack in inventory {
+                            if !stack.is_empty() {
+                                self.spawn_drop_at(stack, pos);
+                            }
+                        }
+                    }
+                    self.remove_boat_at(index);
+                }
+            }
+            Target::Minecart(index, _) => {
+                let (destroyed, kind, pos, fuse_none, speed_sqr, custom_name, inventory, rng_seed) = {
+                    let cart = &mut self.worlds.minecarts[index];
+                    let destroyed = cart.hurt(damage);
+                    (
+                        destroyed,
+                        cart.kind,
+                        cart.position,
+                        cart.fuse.is_none(),
+                        cart.velocity.x * cart.velocity.x + cart.velocity.z * cart.velocity.z,
+                        cart.custom_name.clone(),
+                        cart.inventory.clone(),
+                        cart.rng,
+                    )
+                };
+                hit = true;
+                if knockback_bonus > 0 {
+                    let push = knockback_bonus as f32 * 0.5;
+                    if let Some(cart) = self.worlds.minecarts.get_mut(index) {
+                        cart.velocity.x += push_dir[0] * push;
+                        cart.velocity.y += 0.1;
+                        cart.velocity.z += push_dir[1] * push;
+                    }
+                }
+                if creative || destroyed {
+                    // `MinecartTNT.destroy` : vitesse ≥ 0.01 → amorçage court
+                    // (la destruction passe par `destroy`, pas `discard`).
+                    if !creative
+                        && kind == crate::world::vehicle::MinecartKind::Tnt
+                        && speed_sqr >= crate::world::vehicle::MINECART_TNT_IMPACT_SPEED_SQR
+                    {
+                        if self.player.as_ref().is_some_and(|p| {
+                            p.riding == Some(crate::world::vehicle::VehicleRef::Minecart(index))
+                        }) {
+                            self.dismount_vehicle();
+                        }
+                        if fuse_none {
+                            let mut sound = false;
+                            if let Some(cart) = self.worlds.minecarts.get_mut(index) {
+                                sound = cart.prime_tnt();
+                                let mut rng = rng_seed;
+                                let a = crate::entity::rand_int(&mut rng, 20) as u8;
+                                let b = crate::entity::rand_int(&mut rng, 20) as u8;
+                                cart.fuse = Some(a + b);
+                                cart.rng = rng;
+                            }
+                            if sound {
+                                if let Some(a) = &mut self.audio {
+                                    a.play_named(
+                                        "entity.tnt.primed",
+                                        crate::audio::SoundCategory::Blocks,
+                                        [pos.x, pos.y, pos.z],
+                                        1.0,
+                                        1.0,
+                                    );
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    if self.player.as_ref().is_some_and(|p| {
+                        p.riding == Some(crate::world::vehicle::VehicleRef::Minecart(index))
+                    }) {
+                        self.dismount_vehicle();
+                    }
+                    let discard_without_drop = creative && custom_name.is_none();
+                    if !discard_without_drop && entity_drops {
+                        if let Some(id) = item_id(kind.drop_item_name()) {
+                            self.spawn_drop_at(ItemStack::new_item(id, 1), pos);
+                        }
+                    }
+                    if matches!(
+                        kind,
+                        crate::world::vehicle::MinecartKind::Chest
+                            | crate::world::vehicle::MinecartKind::Hopper
+                    ) {
+                        for stack in inventory {
+                            if !stack.is_empty() {
+                                self.spawn_drop_at(stack, pos);
+                            }
+                        }
+                    }
+                    self.remove_minecart_at(index);
+                }
+            }
+        }
+        if hit {
+            // Sons de coup (`Player.attack` : `PLAYER_ATTACK_STRONG`/`WEAK`) et
+            // `resetAttackStrengthTicker` + exhaustion.
+            if let Some(a) = &mut self.audio {
+                a.play_at(
+                    if strong {
+                        crate::audio::SoundEvent::PlayerAttackStrong
+                    } else {
+                        crate::audio::SoundEvent::PlayerAttackWeak
+                    },
+                    player_pos,
+                );
+            }
+            self.player_health.food.add_exhaustion(0.1);
+            if knockback_bonus > 0 {
+                if let Some(pl) = &mut self.player {
+                    pl.velocity.x *= 0.6;
+                    pl.velocity.z *= 0.6;
+                    pl.sprinting = false;
+                }
+            }
+        }
+        hit
+    }
+
+    /// Retire un bateau détruit et décale les références d'index (joueur à
+    /// bord, fenêtre de coffre ouverte).
+    fn remove_boat_at(&mut self, index: usize) {
+        if index >= self.worlds.boats.len() {
+            return;
+        }
+        self.worlds.boats.remove(index);
+        if let Some(p) = &mut self.player {
+            if let Some(crate::world::vehicle::VehicleRef::Boat(i)) = p.riding {
+                if i == index {
+                    p.riding = None;
+                } else if i > index {
+                    p.riding = Some(crate::world::vehicle::VehicleRef::Boat(i - 1));
+                }
+            }
+        }
+        if let Some(c) = &mut self.container {
+            if let Some(i) = c.boat_entity {
+                if i == index {
+                    c.boat_entity = None;
+                } else if i > index {
+                    c.boat_entity = Some(i - 1);
+                }
+            }
+        }
+    }
+
+    /// Retire un wagonnet détruit et décale les références d'index.
+    fn remove_minecart_at(&mut self, index: usize) {
+        if index >= self.worlds.minecarts.len() {
+            return;
+        }
+        self.worlds.minecarts.remove(index);
+        if let Some(p) = &mut self.player {
+            if let Some(crate::world::vehicle::VehicleRef::Minecart(i)) = p.riding {
+                if i == index {
+                    p.riding = None;
+                } else if i > index {
+                    p.riding = Some(crate::world::vehicle::VehicleRef::Minecart(i - 1));
+                }
+            }
+        }
+        if let Some(c) = &mut self.container {
+            if let Some(i) = c.minecart_entity {
+                if i == index {
+                    c.minecart_entity = None;
+                } else if i > index {
+                    c.minecart_entity = Some(i - 1);
+                }
+            }
+        }
     }
 
     /// Dégâts sur un armor stand : créatif → destruction immédiate sans drop ;
@@ -24239,6 +24572,104 @@ mod tests {
         let front = Vector3::new(eye.x + dir.x * 2.0, p.position.y, eye.z + dir.z * 2.0);
         app.mobs
             .push(crate::entity::mob::Mob::new(kind, front, &mut app.rng));
+    }
+
+    #[test]
+    fn attaque_bateau_et_wagonnet_degats_drops_et_tnt() {
+        use crate::gamerules::GameMode;
+        use crate::world::vehicle::{Boat, BoatKind, Minecart, MinecartKind, VehicleRef};
+        let mut app = melee_app();
+        let p = app.player.unwrap();
+        let eye = p.eye_position();
+        let dir = p.camera.forward_vector();
+        let front = Vector3::new(
+            eye.x + dir.x * 2.0,
+            p.position.y + 1.2,
+            eye.z + dir.z * 2.0,
+        );
+        let stone = item_id("stone").unwrap();
+
+        // Bateau main nue : 10 dégâts par coup (×(0.2 + 0.8)), `hurt_time` 10,
+        // destruction stricte au-delà de 40 (5 coups), drop `oak_boat`.
+        app.worlds.boats.push(Boat::new(BoatKind::Oak, front));
+        assert!(app.attack_vehicle_with_item());
+        assert_eq!(app.worlds.boats.len(), 1, "pas détruit au premier coup");
+        assert_eq!(app.worlds.boats[0].hurt_time, 10);
+        assert_eq!(app.worlds.boats[0].hurt_dir, -1);
+        assert!((app.worlds.boats[0].damage - 10.0).abs() < 1e-5);
+        for _ in 0..4 {
+            assert!(app.attack_vehicle_with_item());
+        }
+        assert!(app.worlds.boats.is_empty(), "détruit au 5ᵉ coup (> 40)");
+        assert_eq!(app.items.len(), 1, "un drop de bateau");
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(app.items[0].item_id as u32),
+            Some("oak_boat")
+        );
+        app.items.clear();
+
+        // Bateau-coffre + épée en diamant : détruit en un coup, drop
+        // `birch_chest_boat` ET le contenu du coffre.
+        hold_item(&mut app, "diamond_sword", 1);
+        let mut chest_boat = Boat::with_chest(BoatKind::Birch, front);
+        chest_boat.inventory[0] = ItemStack::new_item(stone, 3);
+        app.worlds.boats.push(chest_boat);
+        assert!(app.attack_vehicle_with_item());
+        assert!(app.worlds.boats.is_empty());
+        let names: Vec<Option<&str>> = app
+            .items
+            .iter()
+            .map(|i| crate::minecraft_data::item_name_by_id(i.item_id as u32))
+            .collect();
+        assert!(names.contains(&Some("birch_chest_boat")), "{names:?}");
+        assert!(names.contains(&Some("stone")), "{names:?}");
+        app.items.clear();
+
+        // Wagonnet de TNT à l'arrêt : détruit → item `tnt_minecart`.
+        app.worlds.minecarts.push(Minecart::new(MinecartKind::Tnt, front));
+        assert!(app.attack_vehicle_with_item());
+        assert!(app.worlds.minecarts.is_empty());
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(app.items[0].item_id as u32),
+            Some("tnt_minecart")
+        );
+        app.items.clear();
+
+        // Wagonnet de TNT en mouvement (v² ≥ 0.01) : la destruction amorce une
+        // mèche courte `nextInt(20) + nextInt(20)` (< 40) sans item lâché.
+        let mut moving = Minecart::with_rng(MinecartKind::Tnt, front, 42);
+        moving.velocity.x = 0.2;
+        app.worlds.minecarts.push(moving);
+        assert!(app.attack_vehicle_with_item());
+        assert_eq!(app.worlds.minecarts.len(), 1, "reste pour exploser");
+        let fuse = app.worlds.minecarts[0].fuse.expect("mèche amorcée");
+        assert!(fuse < 40, "mèche courte ({fuse})");
+        assert!(app.items.is_empty(), "aucun item lâché");
+        app.worlds.minecarts.clear();
+
+        // Wagonnet-coffre : drop `chest_minecart` + contenu.
+        let mut cart = Minecart::new(MinecartKind::Chest, front);
+        cart.inventory[0] = ItemStack::new_item(stone, 2);
+        app.worlds.minecarts.push(cart);
+        assert!(app.attack_vehicle_with_item());
+        assert!(app.worlds.minecarts.is_empty());
+        let names: Vec<Option<&str>> = app
+            .items
+            .iter()
+            .map(|i| crate::minecraft_data::item_name_by_id(i.item_id as u32))
+            .collect();
+        assert!(names.contains(&Some("chest_minecart")), "{names:?}");
+        assert!(names.contains(&Some("stone")), "{names:?}");
+        app.items.clear();
+
+        // Créatif : destruction sans drop d'item ; le passager est éjecté.
+        app.game_mode = GameMode::Creative;
+        app.worlds.boats.push(Boat::new(BoatKind::Spruce, front));
+        app.player.as_mut().unwrap().riding = Some(VehicleRef::Boat(0));
+        assert!(app.attack_vehicle_with_item());
+        assert!(app.worlds.boats.is_empty());
+        assert!(app.items.is_empty(), "aucun drop en créatif");
+        assert!(app.player.unwrap().riding.is_none(), "passager éjecté");
     }
 
     /// Ordre exact de `frame.rs` : `input_to_actions` calcule le front montant

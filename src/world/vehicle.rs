@@ -40,6 +40,12 @@
 //
 // [`Boat::paddle`] et les constantes `BOAT_PADDLE_*` restent un helper de
 // haut niveau (non utilisé par `Boat::tick`).
+//
+// Dégâts des véhicules (`Boat.hurt` / `AbstractMinecart.hurt`) : `hurt_time`
+// (10 ticks), `hurt_dir` (inversé à chaque coup), `damage` (+= dégâts × 10,
+// décroît de 1/tick) ; destruction au-delà de 40 (ou en créatif pour un
+// joueur en `instabuild`). Les drops et la destruction des entités vivent
+// dans `app::gameplay` (accès au monde/aux items/inventaires).
 
 use cgmath::{InnerSpace, Vector3};
 
@@ -95,6 +101,11 @@ pub const BOAT_WATER_DRAG: f32 = 0.90;
 pub const BOAT_LAND_FRICTION: f32 = 0.60;
 /// Gravité appliquée hors de l'eau (blocs/tick²) — utilisée par les chevaux.
 pub const GRAVITY: f32 = 0.08;
+
+/// `EntityType.MINECART.sized(0.98F, 0.7F)` : largeur du wagonnet.
+pub const MINECART_WIDTH: f32 = 0.98;
+/// Hauteur de l'AABB d'un wagonnet (`0.7F`).
+pub const MINECART_HEIGHT: f32 = 0.7;
 
 /// Accélération d'un rail propulsé alimenté (`AbstractMinecart.moveAlongTrack`,
 /// `AbstractMinecart.java:511-516` : `0.06` ajouté à la vitesse horizontale).
@@ -344,6 +355,22 @@ impl BoatKind {
         }
     }
 
+    /// Item lâché par un `ChestBoat` (`ChestBoat.getDropItem`) : `*_chest_boat`
+    /// ou `bamboo_chest_raft`.
+    pub fn chest_item_name(self) -> &'static str {
+        match self {
+            BoatKind::Oak => "oak_chest_boat",
+            BoatKind::Spruce => "spruce_chest_boat",
+            BoatKind::Birch => "birch_chest_boat",
+            BoatKind::Jungle => "jungle_chest_boat",
+            BoatKind::Acacia => "acacia_chest_boat",
+            BoatKind::DarkOak => "dark_oak_chest_boat",
+            BoatKind::Mangrove => "mangrove_chest_boat",
+            BoatKind::Cherry => "cherry_chest_boat",
+            BoatKind::Bamboo => "bamboo_chest_raft",
+        }
+    }
+
     /// Toutes les essences (ordre des matériaux Vanilla).
     pub const ALL: [BoatKind; 9] = [
         BoatKind::Oak,
@@ -401,6 +428,20 @@ impl MinecartKind {
             | MinecartKind::Tnt
             | MinecartKind::Spawner
             | MinecartKind::CommandBlock => 0,
+        }
+    }
+
+    /// Item lâché à la destruction (`getDropItem` des sous-classes) :
+    /// `MinecartSpawner`/`MinecartCommandBlock` lâchent un wagonnet vide.
+    pub fn drop_item_name(self) -> &'static str {
+        match self {
+            MinecartKind::Rideable
+            | MinecartKind::Spawner
+            | MinecartKind::CommandBlock => "minecart",
+            MinecartKind::Chest => "chest_minecart",
+            MinecartKind::Furnace => "furnace_minecart",
+            MinecartKind::Hopper => "hopper_minecart",
+            MinecartKind::Tnt => "tnt_minecart",
         }
     }
 }
@@ -518,6 +559,16 @@ pub struct Boat {
     /// `Boat.lastYd` : vitesse verticale du tick précédent
     /// (`checkFallDamage`), utilisée par `getWaterLevelAbove`.
     pub last_yd: f64,
+    /// `Entity.hurtTime` (10 à chaque coup, décrémenté par tick).
+    pub hurt_time: i32,
+    /// `Entity.hurtDir` (inversé à chaque coup, secousse de rendu).
+    pub hurt_dir: i32,
+    /// `Boat.damage` : cumul des dégâts × 10, décroît de 1 par tick ;
+    /// destruction quand il dépasse 40 (`Boat.hurt`).
+    pub damage: f32,
+    /// `Boat.paddlePositions[0/1]` (radians, avance de π/8 par tick quand la
+    /// rame correspondante est active, sinon remis à 0).
+    pub paddle_positions: [f32; 2],
 }
 
 impl Boat {
@@ -543,6 +594,10 @@ impl Boat {
             water_level: -f64::MAX,
             inv_friction: BOAT_AIR_FRICTION,
             last_yd: 0.0,
+            hurt_time: 0,
+            hurt_dir: 1,
+            damage: 0.0,
+            paddle_positions: [0.0, 0.0],
         }
     }
 
@@ -615,6 +670,26 @@ impl Boat {
             up,
             down,
         };
+    }
+
+    /// `Boat.hurt(DamageSource, float)` (hors créatif/invulnérabilité gérés
+    /// par l'appelant) : inverse `hurt_dir`, remet `hurt_time` à 10, ajoute
+    /// `amount × 10` à `damage`, retourne `true` si `damage > 40` (le véhicule
+    /// doit être détruit). Renvoie toujours `true` (coup accepté).
+    pub fn hurt(&mut self, amount: f32) -> bool {
+        self.hurt_dir = -self.hurt_dir;
+        self.hurt_time = 10;
+        self.damage += amount * 10.0;
+        self.damage > 40.0
+    }
+
+    /// `Boat.getDropItem` / `ChestBoat.getDropItem` : nom d'item lâché.
+    pub fn drop_item_name(&self) -> &'static str {
+        if self.chest {
+            self.kind.chest_item_name()
+        } else {
+            self.kind.item_name()
+        }
     }
 
     /// `Boat.controlBoat` (`Boat.java:613-639`) : A/D font tourner d'un degré
@@ -952,6 +1027,13 @@ impl Boat {
 
         self.old_status = self.status;
         self.status = self.get_status(world);
+        // `Boat.tick` (l.273-279) : décroissance des compteurs de dégâts.
+        if self.hurt_time > 0 {
+            self.hurt_time -= 1;
+        }
+        if self.damage > 0.0 {
+            self.damage = (self.damage - 1.0).max(0.0);
+        }
         if matches!(
             self.status,
             BoatStatus::InWater | BoatStatus::UnderWater | BoatStatus::UnderFlowingWater
@@ -973,6 +1055,14 @@ impl Boat {
         self.velocity.y = self.velocity.y.clamp(-4.0, 4.0);
         self.position += self.velocity;
         self.snap_to_ground(world, &mut events);
+        // `Boat.tick` (l.301-318) : avance de π/8 les rames actives.
+        for seat in 0..2 {
+            if self.paddle_state[seat] {
+                self.paddle_positions[seat] += std::f32::consts::PI / 8.0;
+            } else {
+                self.paddle_positions[seat] = 0.0;
+            }
+        }
         // `Entity.checkFallDamage` : `lastYd = deltaMovement.y` (après `move`).
         self.last_yd = self.velocity.y as f64;
 
@@ -1138,6 +1228,13 @@ pub struct Minecart {
     /// activateur alimenté le désactive, un rail activateur non alimenté le
     /// réactive (`MinecartHopper.activateMinecart`).
     pub enabled: bool,
+    /// `Entity.hurtTime` (10 à chaque coup, décrémenté par tick).
+    pub hurt_time: i32,
+    /// `Entity.hurtDir` (inversé à chaque coup).
+    pub hurt_dir: i32,
+    /// `AbstractMinecart.damage` (cumul des dégâts × 10, décroît de 1/tick ;
+    /// destruction au-delà de 40).
+    pub damage: f32,
 }
 
 impl Minecart {
@@ -1177,6 +1274,9 @@ impl Minecart {
             loot_table: None,
             loot_table_seed: 0,
             enabled: true,
+            hurt_time: 0,
+            hurt_dir: 1,
+            damage: 0.0,
         }
     }
 
@@ -1275,6 +1375,29 @@ impl Minecart {
     /// `AbstractMinecart.getPassengersRidingOffset()` = 0.
     pub fn passengers_riding_offset(&self) -> f32 {
         0.0
+    }
+
+    /// AABB d'un wagonnet (`EntityType.MINECART.sized(0.98F, 0.7F)`), centre
+    /// en x/z et `position.y` au sol comme `Entity.makeBoundingBox`.
+    pub fn aabb(&self) -> [f32; 6] {
+        let hw = MINECART_WIDTH * 0.5;
+        [
+            self.position.x - hw,
+            self.position.y,
+            self.position.z - hw,
+            self.position.x + hw,
+            self.position.y + MINECART_HEIGHT,
+            self.position.z + hw,
+        ]
+    }
+
+    /// `AbstractMinecart.hurt` : inverse `hurt_dir`, remet `hurt_time` à 10,
+    /// ajoute `amount × 10` à `damage` ; retourne `damage > 40` (destruction).
+    pub fn hurt(&mut self, amount: f32) -> bool {
+        self.hurt_dir = -self.hurt_dir;
+        self.hurt_time = 10;
+        self.damage += amount * 10.0;
+        self.damage > 40.0
     }
 
     /// Démarre l'amorçage TNT (rail activateur ou `/summon`).
@@ -1404,6 +1527,13 @@ impl Minecart {
         let from = self.position;
         let mut events = Vec::new();
 
+        // `AbstractMinecart.tick` (l.264-270).
+        if self.hurt_time > 0 {
+            self.hurt_time -= 1;
+        }
+        if self.damage > 0.0 {
+            self.damage = (self.damage - 1.0).max(0.0);
+        }
         self.detector_powered = false;
         self.activator_powered = false;
         let rail = self.rail_under(world);

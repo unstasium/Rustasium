@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Véhicules : attaque au clic gauche, dégâts/destruction fidèles et secousse de rendu
+- **Dégâts des véhicules** (`world/vehicle.rs`) : champs `hurt_time` (10 ticks,
+  décrémenté par tick), `hurt_dir` (défaut `1`, inversé à chaque coup),
+  `damage` (`+= dégâts × 10`, décroît de 1/tick, destruction si `> 40`) sur
+  `Boat` et `Minecart` (`hurt_time`/`hurt_dir`/`damage` lus par
+  `render/entity/vehicle.rs` au lieu de zéros) ; `Boat` avance aussi
+  `paddle_positions` de π/8 par tick de rame active (comme `Boat.tick`) et le
+  rendu consomme `paddle_state`/`paddle_positions`. `Minecart::aabb`
+  (`0.98 × 0.7`) et noms d'items de destruction (`BoatKind::chest_item_name`,
+  `MinecartKind::drop_item_name` : `MinecartSpawner`/`CommandBlock` →
+  `minecart`) ajoutés.
+- **Attaque joueur** (`app/gameplay.rs::attack_vehicle_with_item`, branchée
+  dans la chaîne du clic gauche après les mobs/armor stands/décorations) :
+  sélection par rayon sur les AABB des bateaux/wagonnets (portée 3 / 5 en
+  créatif), dégâts `ATTACK_DAMAGE × (0,2 + force² × 0,8)` + Tranchant
+  (`MobType.UNDEFINED`, pas de critique sur entité non vivante), recul
+  d'enchantement (`push`), sons de coup forts/faibles et exhaustion 0,1.
+  Destruction (`damage > 40` ou `instabuild` créatif) : item lâché selon
+  `doEntityDrops` hors créatif (bateau/coffre-bateau, wagonnet, variantes
+  coffre/entonnoir/fourneau/TNT/spawner/commande), contenu des coffres /
+  wagonnets-coffres/entonnoirs lâché, passager éjecté, références d'index
+  (monture du joueur, fenêtre de conteneur) recalées. `MinecartTNT.destroy` :
+  à vitesse horizontale² ≥ 0,01 hors créatif, la destruction amorce la mèche
+  (`primeFuse` puis `nextInt(20) + nextInt(20)` sur l'aléa de l'entité, son
+  `entity.tnt.primed`) au lieu de lâcher l'item.
+- **Écarts documentés** : le nom personnalisé d'un wagonnet n'est pas recopié
+  sur l'item lâché, les métadonnées d'items du conteneur ne passent pas par
+  `spawn_drop_at`, et un wagonnet TNT qui explose laisse toujours son entrée
+  dans le vecteur (comportement antérieur, hors périmètre).
+- **Tests** : `attaque_bateau_et_wagonnet_degats_drops_et_tnt` (bateau main nue
+  en 5 coups, bateau-coffre + contenu, TNT à l'arrêt et en mouvement, wagonnet
+  coffre, créatif sans drop + éjection), `etat_degrade_et_rames_lus_depuis_le_vehicule` ;
+  suites ciblées `world::vehicle` (18), `render::entity::vehicle` (16),
+  `app::gameplay::tests` (233) et `app::mobs::tests` (94 + test villageois
+  repassé seul, vert) vertes.
+
 ### Moteur : LOD lointain du Nether et hauteurs worldgen groupées (×16,1 en stride 1)
 - **Nether en LOD lointain** (`world/lod.rs`, `world/lod_worker.rs`) : le
   Nether n'est plus exclu (`None`). Les colonnes lointaines sont désormais

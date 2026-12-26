@@ -29,11 +29,9 @@
 //   - `Minecart` ne porte pas l'id d'entité utilisé par la gigue
 //     `(id·493286711)²…` : aucun décalage n'est appliqué (au lieu d'une gigue
 //     inventée pour l'id 0) ;
-//   - `Boat`/`Minecart` du moteur ne portent pas `hurtTime`/`damage`/
-//     `hurtDir`/`paddleState` : `BoatRenderData::from_boat` les initialise à
-//     zéro (bateau vide, non blessé), ce qui est l'état Vanilla correspondant.
-//     Les champs restent exposés pour que l'app les renseigne quand la
-//     mécanique de dégâts/rames sera branchée ;
+//   - `Minecart` n'a pas d'état de bulle ni de rame ; `Boat` alimente
+//     désormais `hurt_time`/`hurt_dir`/`damage`/`paddle_state` et
+//     `paddle_positions` depuis sa simulation ;
 //   - l'angle de bulle est appliqué autour d'un axe `(1,0,1)` **normalisé**
 //     (JOML reçoit l'axe non normalisé ; écart invisible, bulle rare) ;
 //   - le bloc de display est rendu par le modèle de bloc résolu
@@ -102,19 +100,19 @@ pub struct BoatRenderData {
 }
 
 impl BoatRenderData {
-    /// État du moteur : bateau vide, non blessé (`Boat` ne porte pas encore la
-    /// mécanique de dégâts ni la rame).
+    /// État du moteur : dégâts (`hurt_time`/`hurt_dir`/`damage`) et rames
+    /// (`paddle_state`/`paddle_positions`) lus depuis `Boat`.
     pub fn from_boat(boat: &Boat) -> Self {
         Self {
             kind: boat.kind,
             chest: boat.chest,
             position: [boat.position.x, boat.position.y, boat.position.z],
             yaw: boat.yaw,
-            paddle_state: [false, false],
-            paddle_positions: [0.0, 0.0],
-            hurt_time: 0.0,
-            hurt_dir: 0,
-            damage: 0.0,
+            paddle_state: boat.paddle_state,
+            paddle_positions: boat.paddle_positions,
+            hurt_time: boat.hurt_time as f32,
+            hurt_dir: boat.hurt_dir,
+            damage: boat.damage,
             bubble_angle: 0.0,
         }
     }
@@ -187,9 +185,9 @@ impl MinecartRenderData {
             position: [cart.position.x, cart.position.y, cart.position.z],
             yaw: minecart_yaw(cart),
             pitch: minecart_pitch(cart),
-            hurt_time: 0.0,
-            hurt_dir: 0,
-            damage: 0.0,
+            hurt_time: cart.hurt_time as f32,
+            hurt_dir: cart.hurt_dir,
+            damage: cart.damage,
             fuse: cart.fuse,
         }
     }
@@ -916,6 +914,27 @@ mod tests {
 
     fn uv() -> UvRect {
         UvRect::new(0, 0, 128, 64, 4096, 4096)
+    }
+
+    #[test]
+    fn etat_degrade_et_rames_lus_depuis_le_vehicule() {
+        let mut boat = Boat::new(BoatKind::Oak, Vector3::new(1.0, 2.0, 3.0));
+        boat.hurt(2.0);
+        boat.paddle_state = [true, false];
+        boat.paddle_positions = [0.5, 0.0];
+        let data = BoatRenderData::from_boat(&boat);
+        assert_eq!(data.hurt_time, 10.0);
+        assert_eq!(data.hurt_dir, -1);
+        assert!((data.damage - 20.0).abs() < 1e-5);
+        assert_eq!(data.paddle_state, [true, false]);
+        assert!((data.paddle_positions[0] - 0.5).abs() < 1e-6);
+
+        let mut cart = Minecart::new(MinecartKind::Rideable, Vector3::new(0.0, 1.0, 0.0));
+        cart.hurt(1.5);
+        let mdata = MinecartRenderData::from_minecart(&cart);
+        assert_eq!(mdata.hurt_time, 10.0);
+        assert_eq!(mdata.hurt_dir, -1);
+        assert!((mdata.damage - 15.0).abs() < 1e-5);
     }
 
     fn boat_data(kind: BoatKind, yaw: f32) -> BoatRenderData {
