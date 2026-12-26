@@ -878,6 +878,22 @@ impl Chunk {
             .any(|&state| block_of_state(state) == block_id)
     }
 
+    /// Pré-filtre par palette pour une **liste triée** d'IDs de blocs
+    /// (`LevelChunkSection.maybeHas` sur plusieurs blocs) : un seul parcours
+    /// de la palette avec recherche binaire par entrée, au lieu d'un parcours
+    /// complet de la palette pour chaque bloc candidat.
+    #[inline]
+    pub fn contains_any_block_sorted(&self, sorted_block_ids: &[u16]) -> bool {
+        if sorted_block_ids.is_empty() {
+            return false;
+        }
+        self.palette.iter().any(|&state| {
+            sorted_block_ids
+                .binary_search(&block_of_state(state))
+                .is_ok()
+        })
+    }
+
     /// Vérifie si un bloc est solide (possède une boîte de collision)
     #[inline]
     pub fn is_solid(block_id: u16) -> bool {

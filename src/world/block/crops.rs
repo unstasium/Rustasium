@@ -169,7 +169,7 @@ pub fn crop_of(block_id: u16) -> Option<u32> {
 pub(crate) fn crop_blocks() -> &'static [u16] {
     static BLOCKS: OnceLock<Vec<u16>> = OnceLock::new();
     BLOCKS.get_or_init(|| {
-        [
+        let mut blocks: Vec<u16> = [
             "wheat",
             "carrots",
             "potatoes",
@@ -179,7 +179,10 @@ pub(crate) fn crop_blocks() -> &'static [u16] {
         ]
         .iter()
         .filter_map(|n| crate::minecraft_data::id_by_name(n))
-        .collect()
+        .collect();
+        // Trié pour `Chunk::contains_any_block_sorted` (pré-filtre par palette).
+        blocks.sort_unstable();
+        blocks
     })
 }
 

@@ -1,6 +1,25 @@
 ## [Unreleased]
 
 
+### Moteur : pré-filtre de palette des random ticks accéléré (parcours unique + scratch réutilisés)
+- **Pré-filtre par palette** (`world/chunk.rs`, `world/block/crops.rs`,
+  `world/tick.rs`) : `Chunk::contains_any_block_sorted` parcourt la palette
+  **une seule fois** avec une recherche binaire par entrée, au lieu de
+  rescanner toute la palette pour chaque bloc candidat
+  (`candidates.iter().any(contains_block)`). Les listes de candidats
+  (`random_tick_candidate_blocks`, `crop_blocks`) sont triées pour cela et
+  `contains_block` reste inchangé pour la compatibilité.
+- **Scratch réutilisés** (`World::random_tick_pass`) : les vecteurs
+  `world_ticks` et `in_place_changes` sont réutilisés d'un chunk à l'autre
+  (plus d'allocation par chunk et par tick).
+- **Tests / mesure** : `pre_filtre_palette_random_ticks_equivalents_et_plus_rapide`
+  vérifie l'équivalence exacte des verdicts (candidats complets, cultures,
+  liste vide, chunk sans candidat puis avec blé variante) et mesure le
+  micro-bench reproductible (10 000 itérations, chunk 24 états, 55 candidats) :
+  ancien 6,74 ms → nouveau 1,14 ms (≈ ×5,9). Suites `world::tick::tests`
+  (19) et `world::chunk::tests` (11) vertes.
+
+
 ### Farmland et chemin de terre : survie sous un bloc solide (`FarmBlock`/`DirtPathBlock`)
 - **`canSurvive` fidèle** (`world/block/environment.rs`) : calcul
   `BlockState.isSolid` / `legacySolid` de Vanilla à partir des boîtes de

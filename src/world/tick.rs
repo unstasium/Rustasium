@@ -755,6 +755,10 @@ impl World {
         // les chunks renvoyés/compteurs doivent être déterministes.
         let mut keys: Vec<ChunkKey> = self.chunks.keys().copied().collect();
         keys.sort_unstable();
+        // Scratch réutilisés d'un chunk à l'autre (aucune allocation par chunk
+        // et par tick pour ces deux files).
+        let mut world_ticks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut in_place_changes: Vec<(usize, usize, usize)> = Vec::new();
         for key in keys {
             if !crop_only && !self.chunk_in_simulation_range(key) {
                 continue;
@@ -764,18 +768,19 @@ impl World {
             };
             let mut changed = false;
             let mut samples = 0u64;
-            // Positions à comportement monde, traitées verrou relâché.
-            let mut world_ticks: Vec<(usize, usize, usize)> = Vec::new();
+            world_ticks.clear();
             // Écritures `InPlace` : elles écrivent **directement** dans le chunk
             // (verrou tenu) sans passer par `set_state_world`, donc sans marquer
             // la section exacte ; l'appelant remaillait alors toute la colonne
             // (~24 sections) pour un seul bloc. Positions marquées après
             // libération du verrou.
-            let mut in_place_changes: Vec<(usize, usize, usize)> = Vec::new();
+            in_place_changes.clear();
             if let Ok(mut chunk) = arc.lock() {
                 // Vanilla `LevelChunkSection.maybeHas` : un chunk sans bloc
-                // réagissant aux random ticks est ignoré en O(palette).
-                if !candidates.iter().any(|&id| chunk.contains_block(id)) {
+                // réagissant aux random ticks est ignoré en O(palette · log
+                // candidats) ; la palette est parcourue une seule fois au lieu
+                // de l'être pour chaque bloc candidat.
+                if !chunk.contains_any_block_sorted(candidates) {
                     continue;
                 }
                 for section in 0..SECTIONS_PER_CHUNK {
@@ -832,7 +837,7 @@ impl World {
                 }
             }
             self.random_tick_samples += samples;
-            for (lx, ly, lz) in in_place_changes {
+            for &(lx, ly, lz) in &in_place_changes {
                 // Cultures/feuilles/plantes : modèles non fusionnés en runs
                 // verticaux → une seule section à re-mailler (pas 4).
                 self.mark_block_section_shallow(
@@ -843,7 +848,7 @@ impl World {
             }
             // Comportements monde : le verrou du chunk est relâché (accès
             // voisins / colonne de ciel / worldgen).
-            for (lx, ly, lz) in world_ticks {
+            for &(lx, ly, lz) in &world_ticks {
                 let pos = (
                     key.0 * CHUNK_SIZE_X as i32 + lx as i32,
                     ly as i32,
@@ -1107,6 +1112,82 @@ mod tests {
         assert!(world.neighbor_updates.is_empty());
         assert!(dirty.is_empty(), "aucun état de bloc n'a changé");
         assert!(world.ticks.is_empty());
+    }
+
+    /// Pré-filtre par palette du passage de random ticks : le parcours unique
+    /// de la palette (`contains_any_block_sorted`) donne exactement le même
+    /// verdict que le balayage candidat par candidat, avec un coût réduit.
+    #[test]
+    fn pre_filtre_palette_random_ticks_equivalents_et_plus_rapide() {
+        data();
+        use crate::world::chunk::Chunk;
+        use crate::world::block::crops::crop_blocks;
+        use crate::world::block::random_tick_candidate_blocks;
+
+        let mut chunk = Chunk::new(0, 0);
+        let names = [
+            "stone", "dirt", "granite", "diorite", "andesite", "deepslate",
+            "cobblestone", "oak_planks", "oak_log", "glass", "sand", "gravel",
+            "sandstone", "obsidian", "bedrock", "coal_ore", "iron_ore",
+            "gold_ore", "diamond_ore", "emerald_ore", "clay", "bricks",
+            "oak_stairs", "oak_slab",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let id = crate::minecraft_data::id_by_name(name)
+                .unwrap_or_else(|| panic!("bloc {name}"));
+            chunk.set_block(i % 16, 10 + i / 16, 3, id);
+        }
+        for candidates in [
+            random_tick_candidate_blocks(),
+            crop_blocks(),
+            &[][..],
+        ] {
+            let old = candidates.iter().any(|&id| chunk.contains_block(id));
+            let new = chunk.contains_any_block_sorted(candidates);
+            assert_eq!(old, new, "verdict identique ({} candidats)", candidates.len());
+        }
+        assert!(!chunk.contains_any_block_sorted(random_tick_candidate_blocks()));
+
+        // Mesure reproductible (micro-bench, même machine) sur le pré-filtre,
+        // sur un chunk **sans** bloc candidat (cas majoritaire d'un monde
+        // normal : la boucle doit rejeter le chunk au plus vite).
+        let candidates = random_tick_candidate_blocks();
+        let iters = 10_000usize;
+        let t0 = std::time::Instant::now();
+        let mut old_hits = 0usize;
+        for _ in 0..iters {
+            if candidates.iter().any(|&id| chunk.contains_block(id)) {
+                old_hits += 1;
+            }
+        }
+        let old = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut new_hits = 0usize;
+        for _ in 0..iters {
+            if chunk.contains_any_block_sorted(candidates) {
+                new_hits += 1;
+            }
+        }
+        let new = t1.elapsed();
+        assert_eq!(old_hits, new_hits);
+        eprintln!(
+            "pré-filtre palette ({} candidats, {} états) × {iters} : ancien {:?}, nouveau {:?}, gain ×{:.1}",
+            candidates.len(),
+            names.len(),
+            old,
+            new,
+            old.as_secs_f64() / new.as_secs_f64().max(1e-9)
+        );
+        assert!(
+            new < old,
+            "le parcours unique de palette doit être plus rapide ({old:?} → {new:?})"
+        );
+
+        // Avec un bloc réagissant (blé, état variante) : les deux disent vrai.
+        let wheat_state = state_with(BLOCK_WHEAT, &[("age", "3")]).unwrap();
+        chunk.set_state(7, 40, 7, wheat_state);
+        assert!(chunk.contains_any_block_sorted(random_tick_candidate_blocks()));
+        assert!(crop_blocks().iter().any(|&id| chunk.contains_block(id)));
     }
 
     /// Taux de random ticks : `speed` positions par section de 16³ et par tick.
