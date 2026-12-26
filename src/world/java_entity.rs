@@ -2223,7 +2223,8 @@ fn write_breeding_state_nbt(nbt: &mut Tag, mob: &Mob) {
 
 /// Champs communs d'`Entity` et `Mob` (`Entity.readAdditionalSaveData`
 /// l.1692-1703, `Mob.readAdditionalSaveData` l.475-481) : `CustomName`,
-/// `CustomNameVisible`, `Silent`, `LeftHanded`, `NoAI`.
+/// `CustomNameVisible`, `Silent`, `LeftHanded`, `NoAI`, `Glowing`,
+/// `Invulnerable`.
 pub fn apply_entity_base_nbt(raw: &Tag, mob: &mut Mob) {
     if let Some(name) = raw.get("CustomName").and_then(Tag::as_str) {
         mob.custom_name = Some(crate::minecraft_data::component_plain_text(name));
@@ -2239,6 +2240,12 @@ pub fn apply_entity_base_nbt(raw: &Tag, mob: &mut Mob) {
     }
     if let Some(flag) = raw.get("NoAI").and_then(nbt_bool) {
         mob.no_ai = flag;
+    }
+    if let Some(flag) = raw.get("Glowing").and_then(nbt_bool) {
+        mob.glowing = flag;
+    }
+    if let Some(flag) = raw.get("Invulnerable").and_then(nbt_bool) {
+        mob.invulnerable = flag;
     }
 }
 
@@ -2944,6 +2951,18 @@ pub fn mob_entity_nbt(raw: Option<&Tag>, uuid: [i32; 4], mob: &Mob) -> Tag {
         nbt.set("NoAI", Tag::Byte(1));
     } else {
         nbt.remove("NoAI");
+    }
+    // `Entity.addAdditionalSaveData` : `Glowing` / `Invulnerable` seulement
+    // s'ils sont vrais.
+    if mob.glowing {
+        nbt.set("Glowing", Tag::Byte(1));
+    } else {
+        nbt.remove("Glowing");
+    }
+    if mob.invulnerable {
+        nbt.set("Invulnerable", Tag::Byte(1));
+    } else {
+        nbt.remove("Invulnerable");
     }
     nbt.set(
         "Age",
@@ -4677,6 +4696,8 @@ mod tests {
             ("Silent".to_string(), Tag::Byte(1)),
             ("LeftHanded".to_string(), Tag::Byte(1)),
             ("NoAI".to_string(), Tag::Byte(1)),
+            ("Glowing".to_string(), Tag::Byte(1)),
+            ("Invulnerable".to_string(), Tag::Byte(1)),
         ]);
         let mut mob = zombie();
         apply_variant_nbt(&raw, &mut mob);
@@ -4685,6 +4706,9 @@ mod tests {
         assert!(mob.silent);
         assert!(mob.left_handed);
         assert!(mob.no_ai);
+        assert!(mob.glowing);
+        assert!(mob.invulnerable);
+        assert!(!mob.hurt_kind(4.0, crate::entity::mob::DamageKind::Player));
         // Description : la main principale bascule à gauche.
         assert!(!mob.render_visuals().animation.main_arm_right);
 
@@ -4694,6 +4718,8 @@ mod tests {
         assert_eq!(out.get("Silent"), Some(&Tag::Byte(1)));
         assert_eq!(out.get("LeftHanded"), Some(&Tag::Byte(1)));
         assert_eq!(out.get("NoAI"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("Glowing"), Some(&Tag::Byte(1)));
+        assert_eq!(out.get("Invulnerable"), Some(&Tag::Byte(1)));
 
         // Mob généré par défaut : `LeftHanded` toujours écrit, les drapeaux
         // optionnels absents.
@@ -4704,6 +4730,8 @@ mod tests {
         assert!(fresh_out.get("Silent").is_none());
         assert!(fresh_out.get("NoAI").is_none());
         assert!(fresh_out.get("CustomNameVisible").is_none());
+        assert!(fresh_out.get("Glowing").is_none());
+        assert!(fresh_out.get("Invulnerable").is_none());
 
         // Nom modifié : écrit en composant JSON 1.20.
         let mut renamed = zombie();

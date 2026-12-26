@@ -8414,6 +8414,11 @@ impl App {
         if let Some(tag) = &bucket_tag {
             mob.apply_bucket_tag(tag);
         }
+        // `EntityType.spawn(level, itemstack, …)` → `appendCustomNameConfig` :
+        // le nom du seau (`display.Name`) est réappliqué au mob relâché.
+        if let Some(name) = held_meta.as_ref().and_then(|m| m.custom_name.clone()) {
+            mob.custom_name = Some(name);
+        }
         self.mobs.push(mob);
         if let Some((pos, evaporated)) = sound {
             if let Some(a) = &mut self.audio {
@@ -29475,21 +29480,45 @@ mod tests {
         assert!((cod.position.x - 1.5).abs() < 1e-4);
         assert!((cod.position.z - 0.5).abs() < 1e-4);
 
+        // Champs communs avancés : CustomName → display.Name du seau,
+        // NoAI/Silent/NoGravity/Glowing/Invulnerable dans le BucketTag.
+        app.mobs[0].custom_name = Some("Nemo".to_string());
+        app.mobs[0].no_ai = true;
+        app.mobs[0].silent = true;
+        app.mobs[0].no_gravity = true;
+        app.mobs[0].glowing = true;
+        app.mobs[0].invulnerable = true;
+
         // Recapture au seau d'eau : seau de morue avec Health 2.5, entité retirée.
         hold_clean(&mut app, "water_bucket", 1);
         assert!(app.try_interact_nearest_mob(), "capture au seau d'eau");
         assert_eq!(held_item_name(&app), Some("cod_bucket"));
-        let tag = app
-            .inventory
-            .held_meta()
-            .and_then(|m| m.bucket_tag.clone())
-            .expect("BucketTag sur le seau");
+        let held_meta = app.inventory.held_meta().cloned().expect("méta du seau");
+        assert_eq!(held_meta.custom_name.as_deref(), Some("Nemo"));
+        let tag = held_meta.bucket_tag.clone().expect("BucketTag sur le seau");
         assert_eq!(tag.health, Some(2.5));
+        assert_eq!(tag.no_ai, Some(true));
+        assert_eq!(tag.silent, Some(true));
+        assert_eq!(tag.no_gravity, Some(true));
+        assert_eq!(tag.glowing, Some(true));
+        assert_eq!(tag.invulnerable, Some(true));
         assert!(app.mobs[0].discarded);
         assert!(
             app.advancement_done("husbandry/tactical_fishing"),
             "filled_bucket déclenché par la capture"
         );
+
+        // Relâcher le seau : tous les champs sont restaurés sur la morue.
+        app.try_use_item();
+        let cod = app.mobs.iter().find(|m| m.kind == crate::entity::registry::MobKind::Cod && !m.discarded).unwrap();
+        assert_eq!(cod.custom_name.as_deref(), Some("Nemo"));
+        assert!(cod.no_ai && cod.silent && cod.no_gravity && cod.glowing && cod.invulnerable);
+        assert!(cod.from_bucket);
+        // Invulnérable : les dégâts sont annulés.
+        let mut inv = cod.clone();
+        let hp = inv.health;
+        assert!(!inv.hurt_kind(5.0, crate::entity::mob::DamageKind::Player));
+        assert_eq!(inv.health, hp);
 
         // Dans le Nether, l'eau s'évapore mais la morue est bien relâchée.
         let mut nether = App::new();

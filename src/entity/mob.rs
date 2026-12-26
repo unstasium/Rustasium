@@ -4205,6 +4205,14 @@ pub struct Mob {
     /// `Mob.isLeftHanded()` (NBT `LeftHanded`) : main principale à gauche
     /// (`getMainArm()`), animations et objet tenu inversés.
     pub left_handed: bool,
+    /// `Entity.hasGlowingTag()` (NBT `Glowing`) : marqueur lumineux d'entité
+    /// (flèches spectrales, `/data`). Écart documenté : le contour lumineux
+    /// n'est pas encore dessiné par `render/entity` ; l'état est porté pour le
+    /// NBT, les seaux de mobs et `isCurrentlyGlowing`.
+    pub glowing: bool,
+    /// `Entity.isInvulnerable()` (NBT `Invulnerable`) : annule les dégâts
+    /// (aucune source du moteur ne porte `BYPASSES_INVULNERABILITY`).
+    pub invulnerable: bool,
     /// Jour côté monde (`Level.isDay`, 0..12000 sur 24000) : alimenté par
     /// l'app avant `tick_ctx` pour la téléportation au soleil de l'enderman
     /// (`EnderMan.customServerAiStep`, EnderMan.java:238).
@@ -6934,6 +6942,8 @@ impl Mob {
             silent: false,
             no_ai: false,
             left_handed: false,
+            glowing: false,
+            invulnerable: false,
             world_daytime: true,
             mob_griefing: true,
             world_raining: false,
@@ -8957,6 +8967,11 @@ impl Mob {
         charged_creeper: bool,
     ) -> bool {
         if amount <= 0.0 || self.is_dead() {
+            return false;
+        }
+        // `LivingEntity.isInvulnerableTo` : `Entity.isInvulnerable()` annule
+        // les dégâts (aucune source du moteur ne porte BYPASSES_INVULNERABILITY).
+        if self.invulnerable {
             return false;
         }
         // `Panda.hurt` (Panda.java:520-527) : toute blessure fait asseoir
@@ -16847,6 +16862,13 @@ impl Mob {
     pub fn bucket_tag(&self) -> BucketTag {
         let mut tag = BucketTag {
             health: Some(self.health),
+            // `Bucketable.saveDefaultDataToBucketTag` : `putBoolean` seulement
+            // si le drapeau est vrai (l'absence signifie faux).
+            no_ai: self.no_ai.then_some(true),
+            silent: self.silent.then_some(true),
+            no_gravity: self.no_gravity.then_some(true),
+            glowing: self.glowing.then_some(true),
+            invulnerable: self.invulnerable.then_some(true),
             ..BucketTag::default()
         };
         match self.kind {
@@ -16882,6 +16904,23 @@ impl Mob {
     /// (`setFromBucket(true)`), appliqué au mob relâché depuis un seau.
     pub fn apply_bucket_tag(&mut self, tag: &BucketTag) {
         self.from_bucket = true;
+        // `Bucketable.loadDefaultDataFromBucketTag` : chaque drapeau n'est
+        // appliqué que s'il est présent dans le tag.
+        if let Some(v) = tag.no_ai {
+            self.no_ai = v;
+        }
+        if let Some(v) = tag.silent {
+            self.silent = v;
+        }
+        if let Some(v) = tag.no_gravity {
+            self.no_gravity = v;
+        }
+        if let Some(v) = tag.glowing {
+            self.glowing = v;
+        }
+        if let Some(v) = tag.invulnerable {
+            self.invulnerable = v;
+        }
         if let Some(h) = tag.health {
             self.health = if h > 0.0 {
                 h.min(self.max_health())

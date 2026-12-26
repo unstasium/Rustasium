@@ -623,10 +623,10 @@ pub struct BlockEntityItem {
 /// Champs Vanilla 1.20.1 portés au tag racine de la pile :
 ///   `Health` (Float), `Age` (Int, axolotl/têtard), `Variant` (Int, axolotl),
 ///   `BucketVariantTag` (Int, poisson tropical), `HuntingCooldown` (Long,
-///   axolotl). Écarts documentés : `CustomName`, `NoAI`, `Silent`, `NoGravity`,
-///   `Glowing` et `Invulnerable` de `saveDefaultDataToBucketTag` ne sont pas
-///   modélisés par `Mob`/`ItemMeta` ; ils restent dans le compound NBT brut
-///   des piles importées (`SavedItemMeta.nbt`) sans être relus.
+///   axolotl), et les drapeaux communs de `Bucketable.saveDefaultDataToBucketTag`
+///   (`NoAI`, `Silent`, `NoGravity`, `Glowing`, `Invulnerable`, booléens écrits
+///   seulement s'ils sont vrais). Le nom personnalisé passe par
+///   `ItemStack.setHoverName` → `ItemMeta::custom_name` (`display.Name`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BucketTag {
     /// `Health` (PV du mob au moment de la capture ; absent = PV par défaut).
@@ -639,6 +639,16 @@ pub struct BucketTag {
     pub bucket_variant_tag: Option<i32>,
     /// `HuntingCooldown` (ticks restants de `HAS_HUNTING_COOLDOWN` de l'axolotl).
     pub hunting_cooldown: Option<i64>,
+    /// `NoAI` (écrit seulement si vrai à la capture).
+    pub no_ai: Option<bool>,
+    /// `Silent`.
+    pub silent: Option<bool>,
+    /// `NoGravity`.
+    pub no_gravity: Option<bool>,
+    /// `Glowing`.
+    pub glowing: Option<bool>,
+    /// `Invulnerable`.
+    pub invulnerable: Option<bool>,
 }
 
 impl Eq for BucketTag {}
@@ -650,6 +660,11 @@ impl BucketTag {
             && self.variant.is_none()
             && self.bucket_variant_tag.is_none()
             && self.hunting_cooldown.is_none()
+            && self.no_ai.is_none()
+            && self.silent.is_none()
+            && self.no_gravity.is_none()
+            && self.glowing.is_none()
+            && self.invulnerable.is_none()
     }
 }
 
@@ -1552,6 +1567,20 @@ impl ItemMeta {
                     tag.remove("HuntingCooldown");
                 }
             }
+            for (key, value) in [
+                ("NoAI", bucket.no_ai),
+                ("Silent", bucket.silent),
+                ("NoGravity", bucket.no_gravity),
+                ("Glowing", bucket.glowing),
+                ("Invulnerable", bucket.invulnerable),
+            ] {
+                match value {
+                    Some(flag) => tag.set(key, Tag::Byte(flag as i8)),
+                    None => {
+                        tag.remove(key);
+                    }
+                }
+            }
         }
     }
 
@@ -1985,11 +2014,27 @@ impl ItemMeta {
             Tag::Int(v) => Some(*v as i64),
             _ => None,
         });
+        let bucket_flag = |key: &str| -> Option<bool> {
+            tag.get(key).and_then(|t| match t {
+                Tag::Byte(v) => Some(*v != 0),
+                _ => None,
+            })
+        };
+        let bucket_no_ai = bucket_flag("NoAI");
+        let bucket_silent = bucket_flag("Silent");
+        let bucket_no_gravity = bucket_flag("NoGravity");
+        let bucket_glowing = bucket_flag("Glowing");
+        let bucket_invulnerable = bucket_flag("Invulnerable");
         if bucket_health.is_some()
             || bucket_age.is_some()
             || bucket_variant.is_some()
             || bucket_variant_tag.is_some()
             || bucket_hunting.is_some()
+            || bucket_no_ai.is_some()
+            || bucket_silent.is_some()
+            || bucket_no_gravity.is_some()
+            || bucket_glowing.is_some()
+            || bucket_invulnerable.is_some()
         {
             meta.bucket_tag = Some(BucketTag {
                 health: bucket_health,
@@ -1997,6 +2042,11 @@ impl ItemMeta {
                 variant: bucket_variant,
                 bucket_variant_tag,
                 hunting_cooldown: bucket_hunting,
+                no_ai: bucket_no_ai,
+                silent: bucket_silent,
+                no_gravity: bucket_no_gravity,
+                glowing: bucket_glowing,
+                invulnerable: bucket_invulnerable,
             });
         }
 
@@ -3404,6 +3454,11 @@ mod tests {
                 variant: Some(3),
                 bucket_variant_tag: Some(0x0810_0201),
                 hunting_cooldown: Some(400),
+                no_ai: Some(true),
+                silent: Some(true),
+                no_gravity: Some(true),
+                glowing: Some(true),
+                invulnerable: Some(true),
             }),
             ..ItemMeta::default()
         };
@@ -3414,6 +3469,11 @@ mod tests {
         assert_eq!(tag.get("Variant"), Some(&Tag::Int(3)));
         assert_eq!(tag.get("BucketVariantTag"), Some(&Tag::Int(0x0810_0201)));
         assert_eq!(tag.get("HuntingCooldown"), Some(&Tag::Long(400)));
+        assert_eq!(tag.get("NoAI"), Some(&Tag::Byte(1)));
+        assert_eq!(tag.get("Silent"), Some(&Tag::Byte(1)));
+        assert_eq!(tag.get("NoGravity"), Some(&Tag::Byte(1)));
+        assert_eq!(tag.get("Glowing"), Some(&Tag::Byte(1)));
+        assert_eq!(tag.get("Invulnerable"), Some(&Tag::Byte(1)));
         assert_eq!(ItemMeta::from_nbt(&tag), meta);
 
         // Un item quelconque sans `BucketTag` ne perd pas ses clés inconnues.

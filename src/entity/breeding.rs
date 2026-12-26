@@ -147,9 +147,11 @@
 //     interaction bambou/gâteau et ramassage (particules `ITEM`/`SNEEZE`
 //     encore non émises, gel du `PandaPanicGoal` non modélisé côté mobs) ;
 //   · seaux de mobs (`Bucketable.bucketMobPickup`) : capture, relâchement et
-//     `BucketTag` portés ; `saveDefaultDataToBucketTag` ne conserve pas
-//     `CustomName`/`NoAI`/`Silent`/`NoGravity`/`Glowing`/`Invulnerable`
-//     (absents du modèle `Mob`/`ItemMeta`) ;
+//     `BucketTag` portés, y compris `Health`, `NoAI`, `Silent`, `NoGravity`,
+//     `Glowing`, `Invulnerable` et le nom personnalisé (`setHoverName` →
+//     `ItemMeta::custom_name`, réappliqué au relâchement comme
+//     `EntityType.appendCustomNameConfig`) ; le contour lumineux de `Glowing`
+//     n'est pas encore dessiné côté rendu ;
 //   · les bébés nourris (`AgeableMob.ageUp`) suivent exactement la bytecode
 //     1.20.1 : `forcedAge` accumule le delta et, si l'âge atteint 0 pendant un
 //     `ageUp`, `setAge(forcedAge)` s'applique (comportement Vanilla conservé) ;
@@ -1556,6 +1558,9 @@ pub fn interact_with_item_ctx(
         if let Some((bucket_item, sound_name)) = bucket_info_for_kind(mob.kind) {
             let meta = crate::minecraft_data::ItemMeta {
                 bucket_tag: Some(mob.bucket_tag()),
+                // `Bucketable.saveDefaultDataToBucketTag` :
+                // `if (hasCustomName()) item.setHoverName(getCustomName())`.
+                custom_name: mob.custom_name.clone(),
                 ..crate::minecraft_data::ItemMeta::default()
             };
             out.result = InteractResult::Success;

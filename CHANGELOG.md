@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Entités et seaux : `Glowing`/`Invulnerable` communs et `BucketTag` complet
+- **Champs `Mob`** (`entity/mob.rs`) : `glowing` (`Entity.hasGlowingTag`,
+  NBT `Glowing`) et `invulnerable` (`Entity.isInvulnerable`, NBT
+  `Invulnerable` qui annule les dégâts dans `hurt_kind_sourced`). Lus/écrits
+  avec les autres champs communs à l'import/export Java
+  (`apply_entity_base_nbt`/`mob_entity_nbt`) et persistés dans `SavedMob`
+  (JSON rétrocompatible). Écart documenté : le contour lumineux de `Glowing`
+  n'est pas encore dessiné par `render/entity` (l'état est porté pour le NBT,
+  les seaux et `isCurrentlyGlowing`).
+- **Seaux de mobs** (`minecraft_data/item_meta.rs`, `entity/mob.rs`,
+  `entity/breeding.rs`, `app/gameplay.rs`) : `BucketTag` porte désormais
+  `NoAI`, `Silent`, `NoGravity`, `Glowing`, `Invulnerable` (écrits seulement
+  s'ils sont vrais à la capture, relus sur le mob au relâchement) ; le nom
+  personnalisé passe par `ItemMeta::custom_name` (`Bucketable` →
+  `ItemStack.setHoverName` → `display.Name`, réappliqué via
+  `EntityType.appendCustomNameConfig` au relâchement). `is_empty`,
+  sérialisation NBT et relecture des piles complétés ; `Health`/âge/variante
+  inchangés.
+- **Tests** : `filet_seau_de_mob_bucket_tag_roundtrip`,
+  `mob_entity_champs_communs_base_roundtrip`,
+  `mobs_champs_communs_persistent_nativement`,
+  `seau_de_mob_relache_puis_recapture` (nom, cinq drapeaux, invulnérabilité,
+  aller-retour seau) ; suites `minecraft_data::item_meta` (31), `saves::tests`
+  (55), `world::java_entity` (52), `entity::breeding` (34) vertes.
+
 ### Moteur : grille spatiale des mobs pour le cramming (`pushEntities`)
 - **Nouveau module dans `entity/mob.rs`** : `MobSpatialGrid` (cases uniformes de
   8 blocs, insertion des AABB en O(n), requêtes par AABB avec estampille de

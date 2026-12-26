@@ -2369,6 +2369,11 @@ pub struct SavedMob {
     pub left_handed: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_ai: bool,
+    /// `Entity.Glowing` / `Entity.Invulnerable` (drapeaux communs).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub glowing: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invulnerable: bool,
     pub boss_id: Option<u32>,
     pub raid: bool,
     pub variants: SavedMobVariants,
@@ -3594,6 +3599,8 @@ impl SavedMob {
             silent: mob.silent,
             left_handed: mob.left_handed,
             no_ai: mob.no_ai,
+            glowing: mob.glowing,
+            invulnerable: mob.invulnerable,
             boss_id: mob.boss_id,
             raid: mob.raid,
             variants,
@@ -3717,6 +3724,8 @@ impl SavedMob {
         mob.silent = self.silent;
         mob.left_handed = self.left_handed;
         mob.no_ai = self.no_ai;
+        mob.glowing = self.glowing;
+        mob.invulnerable = self.invulnerable;
         mob.boss_id = self.boss_id;
         mob.raid = self.raid;
         mob.variants = self.variants.to_variants();
@@ -7751,6 +7760,8 @@ mod tests {
         mob.silent = true;
         mob.left_handed = true;
         mob.no_ai = true;
+        mob.glowing = true;
+        mob.invulnerable = true;
         let saved = SavedMob::from_mob(&mob);
         let json = serde_json::to_string(&saved).unwrap();
         let parsed: SavedMob = serde_json::from_str(&json).unwrap();
@@ -7760,10 +7771,13 @@ mod tests {
         assert!(back.silent);
         assert!(back.left_handed);
         assert!(back.no_ai);
+        assert!(back.glowing);
+        assert!(back.invulnerable);
         // Ancien save sans ces clés : valeurs par défaut.
         let old: SavedMob = serde_json::from_str("{}").unwrap();
         assert!(old.custom_name.is_none());
         assert!(!old.silent && !old.no_ai && !old.left_handed && !old.custom_name_visible);
+        assert!(!old.glowing && !old.invulnerable);
     }
 
     /// `ItemBasedSteering` cochon/strider : la selle (`Saddle`) persiste via
