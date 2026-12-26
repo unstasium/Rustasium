@@ -6354,6 +6354,145 @@ impl App {
         }
     }
 
+    /// `Player.tick` : perroquets sur les épaules.
+    ///   · `removeEntitiesOnShoulder` : si chute > 0,5, eau, vol, sommeil ou
+    ///     poudreuse, et `timeEntitySatOnShoulder + 20 < gameTime`, chaque
+    ///     perroquet réapparaît à `(x, y + 0,7, z)` avec le joueur comme
+    ///     propriétaire ;
+    ///   · `playShoulderEntityAmbientSound` : tirage 1/200 par épaule non
+    ///     silencieuse ; `imitateNearbyMobs` d'abord (volume 0,7), sinon
+    ///     `Parrot.getAmbient` (volume 1,0), pitch `Parrot.getPitch`.
+    pub(crate) fn tick_shoulder_parrots(
+        &mut self,
+        in_water: bool,
+        in_powder_snow: bool,
+        fall_distance: f32,
+        game_time: u64,
+    ) {
+        let Some(player) = self.player else { return };
+        if self.worlds.shoulder_left.is_none() && self.worlds.shoulder_right.is_none() {
+            return;
+        }
+        let forced = fall_distance > 0.5
+            || in_water
+            || player.flying
+            || self.sleep.sleeping
+            || in_powder_snow;
+        if forced
+            && self.worlds.shoulder_time
+                + crate::entity::shoulder::SHOULDER_DISMOUNT_GRACE_TICKS
+                < game_time
+        {
+            self.respawn_shoulder_parrots(player.position);
+            return;
+        }
+        // `playShoulderEntityAmbientSound` : gauche puis droite.
+        let shoulders = [
+            self.worlds.shoulder_left.as_ref().map(|p| p.silent),
+            self.worlds.shoulder_right.as_ref().map(|p| p.silent),
+        ];
+        let peaceful = self.worlds.difficulty == 0;
+        let pos = [player.position.x, player.position.y, player.position.z];
+        for silent in shoulders.into_iter().flatten() {
+            if silent {
+                continue;
+            }
+            let mut rng = self.rng;
+            if crate::entity::rand_int(
+                &mut rng,
+                crate::entity::shoulder::SHOULDER_AMBIENT_INTERVAL as u32,
+            ) != 0
+            {
+                self.rng = rng;
+                continue;
+            }
+            let (name, volume, pitch) =
+                if let Some((sound, pitch)) =
+                    crate::app::mobs::parrot_imitate_nearby(&self.mobs, player.aabb(), &mut rng)
+                {
+                    (
+                        sound,
+                        crate::entity::shoulder::PARROT_IMITATE_VOLUME,
+                        pitch,
+                    )
+                } else {
+                    (
+                        crate::entity::shoulder::parrot_ambient_sound(peaceful, &mut rng),
+                        1.0,
+                        crate::entity::shoulder::parrot_pitch(&mut rng),
+                    )
+                };
+            self.rng = rng;
+            if let Some(a) = &mut self.audio {
+                a.play_named(
+                    name,
+                    crate::audio::SoundCategory::Player,
+                    pos,
+                    volume,
+                    pitch,
+                );
+            }
+        }
+    }
+
+    /// `Player.respawnEntityOnShoulder` : recrée les perroquets des deux
+    /// épaules à `position + (0, 0.7, 0)` (propriétaire = joueur local) puis
+    /// vide les emplacements.
+    fn respawn_shoulder_parrots(&mut self, position: cgmath::Point3<f32>) {
+        let owner = self
+            .java_player_source
+            .as_ref()
+            .and_then(|p| p.uuid)
+            .unwrap_or(crate::entity::villager::LOCAL_PLAYER_UUID);
+        let respawn = Vector3::new(
+            position.x,
+            position.y + crate::entity::shoulder::SHOULDER_RESPAWN_Y_OFFSET,
+            position.z,
+        );
+        let parrots: Vec<_> = [
+            self.worlds.shoulder_left.take(),
+            self.worlds.shoulder_right.take(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut rng = self.rng;
+        for parrot in parrots {
+            let mut mob = crate::entity::mob::Mob::new(
+                crate::entity::registry::MobKind::Parrot,
+                respawn,
+                &mut rng,
+            );
+            mob.variants.parrot = Some(parrot.variant);
+            mob.silent = parrot.silent;
+            mob.custom_name = parrot.custom_name.clone();
+            mob.tame = true;
+            mob.owner = Some(owner);
+            mob.sitting = false;
+            mob.in_sitting_pose = false;
+            self.mobs.push(mob);
+        }
+        self.rng = rng;
+    }
+
+    /// `Player.startAutoSpinAttack` (riptide) : `removeEntitiesOnShoulder`
+    /// (même grâce de 20 ticks que le tick ordinaire).
+    fn remove_shoulder_parrots_on_spin(&mut self) {
+        if self.worlds.shoulder_left.is_none() && self.worlds.shoulder_right.is_none() {
+            return;
+        }
+        let Some(player) = self.player else { return };
+        let Ok(world) = self.world.lock() else { return };
+        let now = world.ticks.now();
+        drop(world);
+        if self.worlds.shoulder_time
+            + crate::entity::shoulder::SHOULDER_DISMOUNT_GRACE_TICKS
+            < now
+        {
+            self.respawn_shoulder_parrots(player.position);
+        }
+    }
+
     pub fn update_environment(&mut self) {
         // `Block.pushEntitiesUp` : soulève les entités recouvertes par la
         // forme de collision ajoutée (conversions de blocs du tick monde).
@@ -6410,8 +6549,10 @@ impl App {
         let mut min_y = -64;
         let mut landing_block = 0u16; // bloc d'atterrissage (`getOnPosLegacy`)
         let mut landing_state = 0u16;
+        let mut game_time = 0u64;
         {
             let Ok(world) = self.world.lock() else { return };
+            game_time = world.ticks.now();
             min_y = world.dimension.min_y();
             let x0 = (aabb.min.x + 1.0e-7).floor() as i32;
             let y0 = (aabb.min.y + 1.0e-7).floor() as i32;
@@ -6579,6 +6720,11 @@ impl App {
                 }
             }
         }
+
+        // `Player.tick` : sons d'ambiance des perroquets sur l'épaule et
+        // démontage (`removeEntitiesOnShoulder`) si chute/eau/vol/sommeil/
+        // poudreuse après la grâce de 20 ticks.
+        self.tick_shoulder_parrots(in_water, in_powder_snow, fall_distance, game_time);
 
         // ── 3b. `TurtleEggBlock.stepOn` : un joueur qui marche sur des œufs de
         //    tortue (sans être accroupi, `!isSteppingCarefully`) les écrase
@@ -10971,6 +11117,7 @@ impl App {
                 }
                 start_riptide_spin();
                 let pos = [p.position.x, p.position.y + 1.5, p.position.z];
+                self.remove_shoulder_parrots_on_spin();
                 self.play_named(sound, pos, 1.0, 1.0);
             }
         }

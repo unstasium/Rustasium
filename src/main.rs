@@ -358,6 +358,12 @@ struct WorldsUi {
     pub fishing_events: Vec<world::fishing::FishingEvent>,
     /// XP de pêche cumulée créditée au joueur.
     pub fishing_xp: u32,
+    /// Perroquet sur l'épaule gauche (`Player.ShoulderEntityLeft`).
+    pub shoulder_left: Option<crate::entity::shoulder::ShoulderParrot>,
+    /// Perroquet sur l'épaule droite (`Player.ShoulderEntityRight`).
+    pub shoulder_right: Option<crate::entity::shoulder::ShoulderParrot>,
+    /// `Player.timeEntitySatOnShoulder` : tick monde de la dernière pose.
+    pub shoulder_time: u64,
     /// Éclairs actifs (`LightningBolt`) : état serveur + rendu de la frame.
     pub lightnings: Vec<crate::entity::lightning::LightningBolt>,
     /// `ClientLevel.skyFlashTime` : 0 = aucun flash, 2..1 = flash restant

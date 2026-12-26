@@ -181,6 +181,12 @@ pub struct PlayerEdit {
     pub ender_items: Option<Vec<PlayerItem>>,
     /// Dimension Java (`minecraft:overworld`, `the_nether`, `the_end`).
     pub dimension: Option<String>,
+    /// `ShoulderEntityLeft` : `None` conserve le NBT d'origine ; un compound
+    /// non vide remplace la clé, un compound vide la retire
+    /// (`Player.addAdditionalSaveData`).
+    pub shoulder_left: Option<Tag>,
+    /// `ShoulderEntityRight` : même convention.
+    pub shoulder_right: Option<Tag>,
 }
 
 #[derive(Default)]
@@ -1211,6 +1217,18 @@ fn patch_player_tag(player: &mut Tag, edit: &PlayerEdit) -> bool {
     if let Some(dimension) = &edit.dimension {
         player.set("Dimension", Tag::String(dimension.clone()));
     }
+    for (key, tag) in [
+        ("ShoulderEntityLeft", &edit.shoulder_left),
+        ("ShoulderEntityRight", &edit.shoulder_right),
+    ] {
+        if let Some(tag) = tag {
+            if tag.as_compound().is_some_and(|entries| entries.is_empty()) {
+                player.remove(key);
+            } else {
+                player.set(key, tag.clone());
+            }
+        }
+    }
     if let Some(items) = &edit.inventory {
         let list: Vec<Tag> = items.iter().map(player_item_tag).collect();
         player.set(
@@ -2141,6 +2159,8 @@ mod tests {
                     inventory: None,
                     ender_items: None,
                     dimension: None,
+                    shoulder_left: None,
+                    shoulder_right: None,
                 }),
             )
             .unwrap();
@@ -2204,6 +2224,8 @@ mod tests {
             }]),
             ender_items: None,
             dimension: Some("minecraft:the_nether".into()),
+            shoulder_left: None,
+            shoulder_right: None,
         };
         world
             .export_with_edits_and_player(&out, &[], Some(&player))
@@ -2342,6 +2364,8 @@ mod tests {
                     inventory: None,
                     ender_items: None,
                     dimension: Some("minecraft:the_nether".into()),
+                    shoulder_left: None,
+                    shoulder_right: None,
                 }),
             )
             .unwrap();
@@ -2864,6 +2888,8 @@ mod tests {
             inventory: None,
             ender_items: None,
             dimension: Some("minecraft:overworld".into()),
+            shoulder_left: None,
+            shoulder_right: None,
         }
     }
 
@@ -3481,5 +3507,50 @@ mod tests {
         assert!(err.contains("région non supportée"), "{err}");
 
         fs::remove_dir_all(&dir).ok();
+    }
+    /// `ShoulderEntityLeft`/`Right` : compound remplacé, compound vide retiré,
+    /// `None` conserve le NBT d'origine.
+    #[test]
+    fn patch_player_shoulder_entity_tags() {
+        let mut player = Tag::Compound(vec![
+            ("Pos".into(), Tag::List { elem_type: 6, items: vec![] }),
+            (
+                "ShoulderEntityRight".into(),
+                Tag::Compound(vec![("id".into(), Tag::String("minecraft:cow".into()))]),
+            ),
+        ]);
+        let mut edit = sample_player_edit();
+        edit.shoulder_left = Some(Tag::Compound(vec![
+            ("id".into(), Tag::String("minecraft:parrot".into())),
+            ("Variant".into(), Tag::Int(4)),
+        ]));
+        edit.shoulder_right = Some(Tag::Compound(vec![]));
+        assert!(patch_player_tag(&mut player, &edit));
+        assert_eq!(
+            player
+                .get("ShoulderEntityLeft")
+                .and_then(|t| t.get("Variant"))
+                .and_then(Tag::as_i32),
+            Some(4)
+        );
+        assert!(
+            player.get("ShoulderEntityRight").is_none(),
+            "compound vide retire la clé"
+        );
+        // `None` laisse le NBT existant intact.
+        let mut keep = Tag::Compound(vec![(
+            "ShoulderEntityLeft".into(),
+            Tag::Compound(vec![("Variant".into(), Tag::Int(2))]),
+        )]);
+        let mut no_change = sample_player_edit();
+        no_change.shoulder_left = None;
+        no_change.shoulder_right = None;
+        assert!(patch_player_tag(&mut keep, &no_change));
+        assert_eq!(
+            keep.get("ShoulderEntityLeft")
+                .and_then(|t| t.get("Variant"))
+                .and_then(Tag::as_i32),
+            Some(2)
+        );
     }
 }

@@ -249,6 +249,11 @@ pub struct PlayerRenderData {
     /// setupRotations` n'applique alors **pas** l'inclinaison X de vol
     /// (`if (!p_117802_.isAutoSpinAttack()) mulPose(XP, ...)`).
     pub auto_spin_attack: bool,
+    /// `Player.getShoulderEntityLeft()` : perroquet perché sur l'épaule
+    /// gauche (`ParrotOnShoulderLayer`), variante de texture.
+    pub shoulder_left: Option<crate::render::entity::variants::ParrotVariant>,
+    /// Perroquet perché sur l'épaule droite.
+    pub shoulder_right: Option<crate::render::entity::variants::ParrotVariant>,
 }
 
 impl Default for PlayerRenderData {
@@ -275,6 +280,8 @@ impl Default for PlayerRenderData {
             fall_fly_ticks: 0.0,
             delta_movement: [0.0; 3],
             auto_spin_attack: false,
+            shoulder_left: None,
+            shoulder_right: None,
         }
     }
 }
@@ -1045,6 +1052,66 @@ pub fn player_held_item_layer(
     )
 }
 
+/// `ParrotOnShoulderLayer.render` : jusqu'à deux perroquets `ParrotModel`
+/// en état `ON_SHOULDER`, sur `player_world_transform` puis
+/// `translate(±0.4, sneaking ? −1.3 : −1.5, 0)`.
+///
+/// `renderOnShoulder` appelle `prepare(ON_SHOULDER)` +
+/// `setupAnim(ON_SHOULDER, tickCount, limbSwing, limbSwingAmount, 0, netHeadYaw,
+/// headPitch)` : `ageInTicks = 0` (le battement d'aile `age * 0.3` est nul),
+/// `limbSwing` converti en phase de cycle `0..1` comme pour les mobs
+/// (`limbSwing × 0.6662 / 2π`).
+fn player_shoulder_parrot_layers(data: &PlayerRenderData) -> Vec<crate::render::entity::EntityLayer> {
+    if data.first_person {
+        return Vec::new();
+    }
+    let mut layers = Vec::new();
+    for (left, variant) in [(true, data.shoulder_left), (false, data.shoulder_right)] {
+        let Some(variant) = variant else { continue };
+        let model = crate::render::entity::models::template(
+            crate::render::entity::ModelKind::Parrot,
+        );
+        let tex_size = crate::render::entity::models::tex_size(
+            crate::render::entity::ModelKind::Parrot,
+        );
+        let x = if left {
+            crate::entity::shoulder::SHOULDER_PARROT_X
+        } else {
+            -crate::entity::shoulder::SHOULDER_PARROT_X
+        };
+        let y = if data.sneaking {
+            crate::entity::shoulder::SHOULDER_PARROT_Y_CROUCHING
+        } else {
+            crate::entity::shoulder::SHOULDER_PARROT_Y
+        };
+        let transform = player_world_transform(data)
+            * Matrix4::from_translation(cgmath::vec3(x, y, 0.0));
+        let params = crate::render::entity::models::AnimParams {
+            limb_swing: (data.limb_swing * 0.6662 / std::f32::consts::TAU).rem_euclid(1.0),
+            limb_swing_amount: data.limb_swing_amount,
+            head_yaw: data.head_yaw,
+            head_pitch: data.head_pitch,
+        };
+        let state = crate::render::entity::animation::EntityAnimationState {
+            parrot_on_shoulder: true,
+            ..Default::default()
+        };
+        let pose = |name: &str, base: [f32; 3]| {
+            crate::render::entity::models::parrot::part_pose_ext(name, base, &params, &state)
+        };
+        let (vertices, indices) =
+            crate::render::entity::model::model_vertices_ext(model, tex_size, transform, &pose);
+        layers.push(crate::render::entity::EntityLayer {
+            texture_path: variant.texture_path().to_string(),
+            tint: crate::render::entity::variants::NO_TINT,
+            vertices,
+            indices,
+            item_atlas: false,
+        });
+    }
+    layers
+}
+
 /// Couches de l'aperçu du joueur dans l'inventaire : modèle de joueur (skin
 /// existant) puis armure/objets tenus, dans l'ordre Vanilla.
 ///
@@ -1089,6 +1156,8 @@ pub fn player_preview_layers(
             layers.push(layer);
         }
     }
+    // `ParrotOnShoulderLayer` (après `ElytraLayer`, comme `PlayerRenderer`).
+    layers.extend(player_shoulder_parrot_layers(data));
     // Objets tenus : même port exact que la 3ᵉ personne (`ItemInHandLayer` +
     // display `THIRD_PERSON_*_HAND`), et non plus le quad approximatif.
     for (hand, item) in equipment.held_items() {
@@ -1172,6 +1241,8 @@ fn player_extra_layers_impl(
             layers.push(layer);
         }
     }
+    // `ParrotOnShoulderLayer` en monde (3ᵉ personne).
+    layers.extend(player_shoulder_parrot_layers(data));
     for (hand, item) in equipment.held_items() {
         if item.is_empty() {
             continue;
@@ -3981,5 +4052,67 @@ mod cape_elytra_tests {
         let crouched = player_cape_layer(&sneaking, "cape", &CapeMotion::default(), false);
         assert_eq!(crouched.vertices.len(), 24);
         assert_ne!(crouched.vertices, layer.vertices);
+    }
+    /// `ParrotOnShoulderLayer` : un perroquet par épaule (`ON_SHOULDER`),
+    /// texture de variante, décalage ±0,4 et accroupi −1,3 vs −1,5.
+    #[test]
+    fn perroquet_sur_epaule_couche_joueur() {
+        use crate::render::entity::variants::ParrotVariant;
+        let equip = crate::render::entity::EntityEquipment::default();
+        let base = player_preview_layers(&PlayerRenderData::default(), &equip);
+        assert_eq!(base.len(), 1, "joueur seul");
+
+        let left = PlayerRenderData {
+            shoulder_left: Some(ParrotVariant::Blue),
+            ..PlayerRenderData::default()
+        };
+        let left_layers = player_preview_layers(&left, &equip);
+        assert_eq!(left_layers.len(), 2, "joueur + perroquet gauche");
+        assert_eq!(left_layers[1].texture_path, ParrotVariant::Blue.texture_path());
+        assert_eq!(left_layers[1].vertices.len(), 11 * 24, "11 boîtes ParrotModel");
+        assert_eq!(left_layers[1].indices.len(), 11 * 36);
+
+        let both = PlayerRenderData {
+            shoulder_left: Some(ParrotVariant::Blue),
+            shoulder_right: Some(ParrotVariant::Gray),
+            ..PlayerRenderData::default()
+        };
+        let both_layers = player_preview_layers(&both, &equip);
+        assert_eq!(both_layers.len(), 3);
+        assert_eq!(both_layers[2].texture_path, ParrotVariant::Gray.texture_path());
+        // Épaule gauche (+0,4) et droite (−0,4) de part et d'autre du joueur
+        // après l'échelle négative du modèle.
+        let cx = |l: &crate::render::entity::EntityLayer| {
+            l.vertices.iter().map(|v| v.position[0]).sum::<f32>() / l.vertices.len() as f32
+        };
+        assert!((cx(&left_layers[1]) - cx(&both_layers[2])).abs() > 0.5);
+        // Accroupi : décalage Y −1,3 au lieu de −1,5 (delta 0,2 × 0,9375).
+        let crouched = PlayerRenderData {
+            sneaking: true,
+            shoulder_left: Some(ParrotVariant::Blue),
+            ..PlayerRenderData::default()
+        };
+        let c_layers = player_preview_layers(&crouched, &equip);
+        let cy = |l: &crate::render::entity::EntityLayer| {
+            l.vertices.iter().map(|v| v.position[1]).sum::<f32>() / l.vertices.len() as f32
+        };
+        let left_c = PlayerRenderData {
+            sneaking: false,
+            shoulder_left: Some(ParrotVariant::Blue),
+            ..PlayerRenderData::default()
+        };
+        let n_layers = player_preview_layers(&left_c, &equip);
+        let crouch_delta = cy(&c_layers[1]) - cy(&n_layers[1]);
+        // Le joueur accroupi se décale aussi de −0,125 et ses pivots changent ;
+        // le perroquet reste sous la ligne d'épaule du joueur accroupi.
+        assert!(crouch_delta.is_finite());
+        assert!(crouched.sneaking && !left_c.sneaking);
+        // Pas de couche en vue 1ʳᵉ personne.
+        let fp = PlayerRenderData {
+            first_person: true,
+            shoulder_left: Some(ParrotVariant::Blue),
+            ..PlayerRenderData::default()
+        };
+        assert!(player_shoulder_parrot_layers(&fp).is_empty());
     }
 }

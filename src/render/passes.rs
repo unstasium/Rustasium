@@ -216,6 +216,16 @@ impl Renderer {
         };
     }
 
+    /// Perroquets sur les épaules affichés dans l'aperçu d'inventaire
+    /// (`ParrotOnShoulderLayer` inclus dans `InventoryScreen.renderEntityInInventory`).
+    pub fn set_player_preview_shoulders(
+        &mut self,
+        left: Option<crate::render::entity::variants::ParrotVariant>,
+        right: Option<crate::render::entity::variants::ParrotVariant>,
+    ) {
+        self.player_preview_shoulders = (left, right);
+    }
+
     /// Position souris (pixels physiques) pour l'aperçu d'inventaire : le
     /// modèle suit la souris comme `renderEntityInInventoryFollowsMouse`.
     pub fn set_player_preview_mouse(&mut self, mouse: (f32, f32)) {
@@ -621,6 +631,8 @@ impl Renderer {
         // `InventoryScreen.renderEntityInInventoryFollowsMouse` : centre
         // (left+51, top+75), référence Y (top+25), atan(dx/40).
         let mut data = crate::render::models::PlayerRenderData::default();
+        data.shoulder_left = self.player_preview_shoulders.0;
+        data.shoulder_right = self.player_preview_shoulders.1;
         if let Some((mx, my)) = self.player_preview_mouse {
             let gui = (rect[2] / 49.0).max(1.0);
             let center_x = rect[0] + 25.0 * gui;

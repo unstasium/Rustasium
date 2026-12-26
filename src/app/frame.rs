@@ -2359,6 +2359,10 @@ impl App {
             } else {
                 renderer.set_player_preview(None, Default::default(), None);
             }
+            renderer.set_player_preview_shoulders(
+                self.worlds.shoulder_left.as_ref().map(|p| p.variant),
+                self.worlds.shoulder_right.as_ref().map(|p| p.variant),
+            );
         }
 
         // XP + effets de statut par-dessus le HUD, **uniquement en jeu** : Vanilla
@@ -2638,6 +2642,8 @@ impl App {
                                 fall_fly_ticks: p.fall_fly_ticks as f32 + partial,
                                 delta_movement: [p.velocity.x, p.velocity.y, p.velocity.z],
                                 auto_spin_attack: super::gameplay::riptide_spin_active(),
+                                shoulder_left: self.worlds.shoulder_left.as_ref().map(|s| s.variant),
+                                shoulder_right: self.worlds.shoulder_right.as_ref().map(|s| s.variant),
                             },
                         )
                     } else {
@@ -2667,6 +2673,8 @@ impl App {
                                 fall_fly_ticks: p.fall_fly_ticks as f32 + partial,
                                 delta_movement: [p.velocity.x, p.velocity.y, p.velocity.z],
                                 auto_spin_attack: super::gameplay::riptide_spin_active(),
+                                shoulder_left: self.worlds.shoulder_left.as_ref().map(|s| s.variant),
+                                shoulder_right: self.worlds.shoulder_right.as_ref().map(|s| s.variant),
                             },
                         )
                     }

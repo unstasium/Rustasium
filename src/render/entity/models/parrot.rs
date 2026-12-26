@@ -25,7 +25,10 @@
 // absolues (`head.y`, `body.y`, `tail.y`, ailes `.x/.y`, pattes `.y`),
 // `age_in_ticks` (terme `ageInTicks * 0.3` des ailes et oscillation PARTY) et
 // `tickCount` (entier, `age_in_ticks.floor()`). Le chemin `part_rotation` reste
-// l'état `STANDING` historique (sans positions, âge 0).
+// l'état `STANDING` historique (sans positions, âge 0). L'état `ON_SHOULDER`
+// est utilisé par la couche `ParrotOnShoulderLayer` du joueur
+// (`render/models.rs::player_shoulder_parrot_layers`, âge 0 et tickCount du
+// joueur, bras/queue comme `renderOnShoulder`).
 use super::{apply_pose, clamp_head_yaw, swing, AnimParams, LEG_SWING};
 use crate::render::entity::animation::EntityAnimationState;
 use crate::render::entity::model::{ModelPart, PartPose};

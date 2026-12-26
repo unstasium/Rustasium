@@ -231,6 +231,8 @@ impl App {
             },
             effects_nbt,
             attributes_nbt,
+            shoulder_left: self.worlds.shoulder_left.as_ref().map(|p| p.to_saved()),
+            shoulder_right: self.worlds.shoulder_right.as_ref().map(|p| p.to_saved()),
             inventory,
         }
     }
@@ -531,6 +533,9 @@ impl App {
         self.worlds.experience = Default::default();
         self.worlds.xp_seed = None;
         self.worlds.effects = Default::default();
+        self.worlds.shoulder_left = None;
+        self.worlds.shoulder_right = None;
+        self.worlds.shoulder_time = 0;
         // Monde natif : état joueur complet relu de `player.json` (santé,
         // faim, XP, effets, inventaire + ItemMeta + curseur). L'absence de
         // sidecar laisse les valeurs par défaut ci-dessus.
@@ -579,6 +584,14 @@ impl App {
             self.player_health
                 .food
                 .set_last_food_level(player_save.food.last_food_level);
+            self.worlds.shoulder_left = player_save
+                .shoulder_left
+                .as_ref()
+                .map(crate::entity::shoulder::ShoulderParrot::from_saved);
+            self.worlds.shoulder_right = player_save
+                .shoulder_right
+                .as_ref()
+                .map(crate::entity::shoulder::ShoulderParrot::from_saved);
             self.inventory.restore_from_saved(&player_save.inventory);
             // Curseur d'une fenêtre ouverte à la sauvegarde : replacé dans la
             // fenêtre si elle est encore ouverte, sinon dans le premier

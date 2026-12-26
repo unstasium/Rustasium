@@ -1,5 +1,42 @@
 ## [Unreleased]
 
+### Entités et rendu : perroquets sur l'épaule du joueur, danse et imitations (`ShoulderRidingEntity`/`Parrot`)
+- **Module `entity::shoulder`** : `ShoulderParrot` (variante, `Silent`, nom
+  personnalisé, compound NBT Java brut optionnel), conversions NBT
+  `ShoulderEntityLeft`/`Right` (`id` perroquet, `Variant` borné par
+  `ByIdMap.CLAMP`, `Silent`, `Owner`, `CustomName`) et sauvegarde native
+  (`SavedShoulderParrot`), carte exacte des 33 imitations
+  `entity.parrot.imitate.*` (dont `CaveSpider`/`Spider` → `spider`),
+  `parrot_ambient_sound` (1/1000 hors Peaceful), `parrot_pitch`.
+- **Pose sur l'épaule** (`app::mobs::update_mobs`) : `LandOnOwnersShoulderGoal`
+  (perroquet apprivoisé du joueur, non assis, sans laisse, cooldown
+  `rideCooldownCounter > 100`, AABB en intersection, propriétaire au sol hors
+  eau/poudreuse/vol/spectateur, épaule gauche puis droite), retrait du mob.
+- **Démontage et sons** (`app::gameplay::update_environment`) :
+  `Player.removeEntitiesOnShoulder` (chute > 0,5, eau, vol, sommeil,
+  poudreuse, grâce de 20 ticks puis réapparition à `(x, y + 0,7, z)` avec
+  propriétaire réassigné), riptide `startAutoSpinAttack`, ambiance 1/200 par
+  épaule (`imitateNearbyMobs` volume 0,7 prioritaire puis `getAmbient`
+  volume 1,0).
+- **Danse et imitations des perroquets** : `Parrot.aiStep` (jukebox en lecture
+  à moins de 3,46 blocs → `partyParrot`, rendu `parrot_party`), tirage
+  `nextInt(400)` d'imitation des mobs proches (20 blocs, volume 0,7) et
+  ambiance `getAmbient` hors Peaceful.
+- **Rendu** (`render/models.rs::player_shoulder_parrot_layers`) :
+  `ParrotOnShoulderLayer` sur le modèle joueur 3ᵉ personne et l'aperçu
+  d'inventaire (`Renderer::set_player_preview_shoulders`), modèle
+  `ParrotModel` état `ON_SHOULDER`, `T(±0,4, accroupi ? −1,3 : −1,5, 0)` après
+  `player_world_transform`, texture de variante, lumière d'entité.
+- **Persistance et Java** : `player.json` (`shoulder_left`/`shoulder_right`),
+  lecture `ShoulderEntityLeft`/`Right` à l'import Java et écriture via
+  `mc_anvil::world::PlayerEdit` (`Some(compound)` remplace, compound vide
+  retire la clé, `None` conserve).
+- **Tests** : `entity::shoulder::tests` (4), `perroquet_sur_epaule_couche_joueur`,
+  `perroquet_epaule_atterrissage_et_demontage`,
+  `perroquet_danse_pres_du_jukebox_en_lecture`,
+  `patch_player_shoulder_entity_tags` ; suites `perroquet` (11 verts) et
+  `mc-anvil` (53 verts).
+
 ### Rendu : `CarriedBlockLayer` — bloc porté des Endermans
 - **Géométrie** (`render/entity/projectile.rs::CarriedBlockRenderData`) : le
   bloc porté (`EnderMan.getCarriedBlock()`, cube `[0,1]³` 0,5, faces

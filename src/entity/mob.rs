@@ -4349,6 +4349,14 @@ pub struct Mob {
     /// porté par `SitWhenOrderedToGoal.start`/`stop`, initialisé depuis
     /// `Sitting` au chargement (`TamableAnimal.readAdditionalSaveData`).
     pub in_sitting_pose: bool,
+    /// `ShoulderRidingEntity.rideCooldownCounter` : incrémenté par tick ;
+    /// `canSitOnShoulder()` exige `> 100` (`ShoulderRidingEntity.java`).
+    pub parrot_ride_cooldown: i32,
+    /// `Parrot.partyParrot` : danse à proximité d'un juke-box en lecture
+    /// (`Parrot.isPartyParrot`, non persisté).
+    pub parrot_party: bool,
+    /// `Parrot.jukebox` : position du juke-box qui fait danser (non persisté).
+    pub parrot_jukebox: Option<[i32; 3]>,
     /// `Ocelot.isTrusting()` (NBT `Trusting`). Un ocelot apprivoisé par
     /// confiance peut ensuite entrer en love.
     pub trusting: bool,
@@ -7087,6 +7095,9 @@ impl Mob {
             owner: None,
             sitting: false,
             in_sitting_pose: false,
+            parrot_ride_cooldown: 0,
+            parrot_party: false,
+            parrot_jukebox: None,
             trusting: false,
             horse_temper: 0,
             size,
@@ -8288,6 +8299,18 @@ impl Mob {
     /// `Mob.canBeLeashed` : `!isLeashed() && !(this instanceof Enemy)`.
     pub fn can_be_leashed(&self) -> bool {
         super::leash::can_be_leashed(self.kind.category(), self.leash.is_some())
+    }
+
+    /// `ShoulderRidingEntity.canSitOnShoulder` : `rideCooldownCounter > 100`.
+    pub fn parrot_can_sit_on_shoulder(&self) -> bool {
+        self.parrot_ride_cooldown > super::shoulder::SHOULDER_RIDE_COOLDOWN
+    }
+
+    /// `Parrot.setRecordPlayingNearby` : `jukebox` = position du bloc qui
+    /// joue (`Some`) ou arrêt de la danse (`None`).
+    pub fn set_parrot_party(&mut self, jukebox: Option<[i32; 3]>) {
+        self.parrot_jukebox = jukebox;
+        self.parrot_party = jukebox.is_some();
     }
 
     /// `Mob.setLeashedTo(entity, true)` : attache et coupe la conduite.
@@ -9985,6 +10008,11 @@ impl Mob {
         difficulty: i32,
         view: Option<&EntityView>,
     ) -> Option<f32> {
+        // `ShoulderRidingEntity.tick` : `++rideCooldownCounter` puis
+        // `super.tick()` (perroquet uniquement ; inoffensif ailleurs).
+        if self.kind == MobKind::Parrot {
+            self.parrot_ride_cooldown = self.parrot_ride_cooldown.saturating_add(1);
+        }
         self.age_ticks += 1;
         // `SkeletonHorse.aiStep` : `if (isTrap && trapTime++ >= 18000) discard()`.
         if self.kind == MobKind::SkeletonHorse && self.skeleton_trap {
@@ -27427,10 +27455,10 @@ impl Mob {
                 || self.yaw != self.prev_yaw;
         }
         if self.kind == MobKind::Parrot {
-            // `Parrot.isFlying()` = `!onGround()`. `partyParrot` (jukebox) et
-            // la pose sur l'épaule du joueur ne sont pas portés par `Mob`
-            // (écarts documentés dans `models/parrot.rs`).
+            // `Parrot.isFlying()` = `!onGround()` ; `partyParrot` est piloté
+            // par le juke-box en lecture le plus proche (`Parrot.aiStep`).
             animation.parrot_flying = !self.on_ground;
+            animation.parrot_party = self.parrot_party;
         }
         if self.kind == MobKind::Vex {
             if let Some(st) = self.vex.as_ref() {

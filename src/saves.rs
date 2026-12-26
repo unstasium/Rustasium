@@ -4861,6 +4861,12 @@ pub struct PlayerSave {
     /// en NBT hexadécimal ; vide s'il n'y a que les valeurs par défaut.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attributes_nbt: Option<String>,
+    /// Perroquet sur l'épaule gauche (`ShoulderEntityLeft`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shoulder_left: Option<crate::entity::shoulder::SavedShoulderParrot>,
+    /// Perroquet sur l'épaule droite (`ShoulderEntityRight`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shoulder_right: Option<crate::entity::shoulder::SavedShoulderParrot>,
     pub inventory: SavedInventory,
 }
 
@@ -4877,6 +4883,8 @@ impl Default for PlayerSave {
             experience: SavedExperience::default(),
             effects_nbt: None,
             attributes_nbt: None,
+            shoulder_left: None,
+            shoulder_right: None,
             inventory: SavedInventory::default(),
         }
     }
@@ -7566,6 +7574,12 @@ mod tests {
                 xp_seed: Some(987_654),
             },
             attributes_nbt: None,
+            shoulder_left: Some(crate::entity::shoulder::SavedShoulderParrot {
+                variant: "gray".into(),
+                silent: false,
+                custom_name: Some("Poli".into()),
+            }),
+            shoulder_right: None,
             effects_nbt: Some(effects_hex),
             inventory: SavedInventory {
                 slots,

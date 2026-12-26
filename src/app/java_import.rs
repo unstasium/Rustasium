@@ -3067,6 +3067,14 @@ impl App {
                 ender_items,
                 selected_slot: Some(self.inventory.hotbar_selected as i32),
                 dimension: Some(key.as_str().to_string()),
+                shoulder_left: Some(self.java_shoulder_tag(
+                    self.worlds.shoulder_left.as_ref(),
+                    player_uuid,
+                )),
+                shoulder_right: Some(self.java_shoulder_tag(
+                    self.worlds.shoulder_right.as_ref(),
+                    player_uuid,
+                )),
             });
         (edits, player, skipped)
     }
@@ -3877,6 +3885,20 @@ impl App {
         self.import_java_pois();
     }
 
+    /// `ShoulderEntityLeft`/`Right` Java : compound du perroquet, ou compound
+    /// vide pour retirer la clé (`Player.addAdditionalSaveData` n'écrit que si
+    /// le compound n'est pas vide).
+    fn java_shoulder_tag(
+        &self,
+        parrot: Option<&crate::entity::shoulder::ShoulderParrot>,
+        owner: [i32; 4],
+    ) -> Tag {
+        match parrot {
+            Some(p) => p.to_java_tag(Some(owner)),
+            None => Tag::Compound(Vec::new()),
+        }
+    }
+
     /// Applique la vie, la faim, l'inventaire, l'orientation, **l'XP et les
     /// effets de statut** du joueur Java.
     ///
@@ -3890,6 +3912,15 @@ impl App {
         // le champ `worlds.xp_seed` (et jamais réécrit à l'export Java).
         self.worlds.xp_seed = player.raw.get("XpSeed").and_then(|tag| tag.as_i32());
         self.worlds.effects = player.active_effects();
+        self.worlds.shoulder_left = player
+            .raw
+            .get("ShoulderEntityLeft")
+            .and_then(crate::entity::shoulder::ShoulderParrot::from_java_tag);
+        self.worlds.shoulder_right = player
+            .raw
+            .get("ShoulderEntityRight")
+            .and_then(crate::entity::shoulder::ShoulderParrot::from_java_tag);
+        self.worlds.shoulder_time = 0;
         // Attributs du joueur (`LivingEntity.readAdditionalSaveData` :
         // `Attributes`) puis Health Boost/Résistance des effets : la vie Java
         // peut dépasser 20.

@@ -49,6 +49,7 @@ pub mod lightning;
 pub mod mob;
 pub mod pathfinding;
 pub mod registry;
+pub mod shoulder;
 pub mod sleep;
 pub mod spawn;
 pub mod villager;

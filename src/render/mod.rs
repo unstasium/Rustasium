@@ -589,6 +589,11 @@ pub struct Renderer {
     /// Frontière de sommet GUI (fond → slots/items/textes) sous l'aperçu.
     player_preview_gui_split: Option<usize>,
     player_preview_equipment: crate::render::entity::EntityEquipment,
+    /// Perroquets sur les épaules pour l'aperçu d'inventaire.
+    player_preview_shoulders: (
+        Option<crate::render::entity::variants::ParrotVariant>,
+        Option<crate::render::entity::variants::ParrotVariant>,
+    ),
     /// Position souris (pixels physiques) pour l'orientation Vanilla de
     /// `InventoryScreen.renderEntityInInventoryFollowsMouse`.
     player_preview_mouse: Option<(f32, f32)>,
@@ -1204,6 +1209,7 @@ impl Renderer {
             player_preview_rect: None,
             player_preview_gui_split: None,
             player_preview_equipment: crate::render::entity::EntityEquipment::default(),
+            player_preview_shoulders: (None, None),
             player_preview_mouse: None,
             player_preview_ubo,
             player_preview_bind_group,

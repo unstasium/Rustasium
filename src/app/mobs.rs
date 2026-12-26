@@ -468,6 +468,9 @@ impl App {
             );
             let mut player_hurt_by_uid: Option<u64> = None;
             let world_tick = world.ticks.now() as i32;
+            // `Parrot.aiStep` : `partyParrot` si un juke-box en lecture est à
+            // moins de 3,46 blocs du centre (`JukeboxBlockEntity.isRecordPlaying`).
+            let playing_jukeboxes = playing_jukeboxes(&world);
             for (mob_index, mob) in mobs.iter_mut().enumerate() {
                 // `ServerLevel.tickNonPassenger` (`EntityTickList`) n'avance que
                 // les entités des chunks **chargés**. Sans ce test, un mob
@@ -500,6 +503,19 @@ impl App {
                 mob.ai.piglin_player_holding_loved = player_holding_loved;
                 mob.ai.universal_anger = universal_anger;
                 mob.ai.player_holding_bone = holding_bone;
+                if mob.kind == MobKind::Parrot {
+                    let mut party = None;
+                    for (pos, center) in &playing_jukeboxes {
+                        let d2 = (mob.position - *center).magnitude2();
+                        if (d2 as f64) < crate::entity::shoulder::PARROT_PARTY_RADIUS
+                            * crate::entity::shoulder::PARROT_PARTY_RADIUS
+                        {
+                            party = Some(*pos);
+                            break;
+                        }
+                    }
+                    mob.set_parrot_party(party);
+                }
                 if let Some(state) = mob.villager.as_mut() {
                     state.night = night;
                     state.day_time = self.world_time.rem_euclid(24000);
@@ -956,6 +972,13 @@ impl App {
                                 Some(mob.panda_ambient_sound())
                             } else if mob.kind == MobKind::Cat {
                                 Some(mob.cat_ambient_sound())
+                            } else if mob.kind == MobKind::Parrot {
+                                // `Parrot.getAmbientSound` : 1/1000 hors
+                                // Peaceful d'imiter un mob, sinon ambiance.
+                                Some(crate::entity::shoulder::parrot_ambient_sound(
+                                    difficulty == 0,
+                                    &mut seed,
+                                ))
                             } else {
                                 mob.piglin_activity_sound()
                             };
@@ -1047,6 +1070,123 @@ impl App {
                     }
                 }
             }
+            // `LandOnOwnersShoulderGoal` : un perroquet apprivoisé, non assis
+            // et sans laisse dont l'AABB croise celle du propriétaire monte
+            // sur l'épaule libre (`Player.setEntityOnShoulder`) puis est retiré.
+            if self.worlds.shoulder_left.is_none() || self.worlds.shoulder_right.is_none() {
+                let spectator = self.game_mode == gamerules::GameMode::Spectator;
+                let player_uuid = self
+                    .java_player_source
+                    .as_ref()
+                    .and_then(|p| p.uuid)
+                    .unwrap_or(crate::entity::villager::LOCAL_PLAYER_UUID);
+                let mut player_in_powder = false;
+                if !spectator && !player.flying && !player.in_water {
+                    let pb = player.aabb();
+                    let x0 = (pb.min.x + 1.0e-7).floor() as i32;
+                    let y0 = (pb.min.y + 1.0e-7).floor() as i32;
+                    let z0 = (pb.min.z + 1.0e-7).floor() as i32;
+                    let x1 = (pb.max.x - 1.0e-7).floor() as i32;
+                    let y1 = (pb.max.y - 1.0e-7).floor() as i32;
+                    let z1 = (pb.max.z - 1.0e-7).floor() as i32;
+                    'scan: for x in x0..=x1 {
+                        for y in y0..=y1 {
+                            for z in z0..=z1 {
+                                let id = world.get_block_world(x, y, z);
+                                if crate::minecraft_data::block_name(id) == "powder_snow" {
+                                    player_in_powder = true;
+                                    break 'scan;
+                                }
+                            }
+                        }
+                    }
+                }
+                let can_store = player.riding.is_none()
+                    && player.on_ground
+                    && !player.in_water
+                    && !player_in_powder;
+                if !spectator
+                    && !player.flying
+                    && !player.in_water
+                    && !player_in_powder
+                    && can_store
+                {
+                    let player_box = player.aabb();
+                    let now = world.ticks.now();
+                    for mob in mobs.iter_mut() {
+                        if mob.kind != MobKind::Parrot
+                            || mob.is_dead()
+                            || !mob.tame
+                            || mob.owner != Some(player_uuid)
+                            || mob.sitting
+                            || mob.in_sitting_pose
+                            || mob.leash.is_some()
+                            || mob.ai.riding.is_some()
+                            || !mob.parrot_can_sit_on_shoulder()
+                        {
+                            continue;
+                        }
+                        if !player_box.intersects(&mob.aabb()) {
+                            continue;
+                        }
+                        if self.worlds.shoulder_left.is_none() {
+                            if let Some(parrot) =
+                                crate::entity::shoulder::ShoulderParrot::from_mob(mob)
+                            {
+                                self.worlds.shoulder_left = Some(parrot);
+                                mob.discarded = true;
+                                self.worlds.shoulder_time = now;
+                            }
+                        } else if self.worlds.shoulder_right.is_none() {
+                            if let Some(parrot) =
+                                crate::entity::shoulder::ShoulderParrot::from_mob(mob)
+                            {
+                                self.worlds.shoulder_right = Some(parrot);
+                                mob.discarded = true;
+                                self.worlds.shoulder_time = now;
+                            }
+                        }
+                        if self.worlds.shoulder_left.is_some()
+                            && self.worlds.shoulder_right.is_some()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // `Parrot.aiStep` : `level.random.nextInt(400) == 0` déclenche
+        // `imitateNearbyMobs` (volume 0,7, pitch aléatoire) ; le tirage et la
+        // sélection se font ici car le tick d'un mob ne voit pas les autres.
+        for i in 0..mobs.len() {
+            if mobs[i].kind != MobKind::Parrot {
+                continue;
+            }
+            let (position, silent, alive, bounds) = {
+                let m = &mobs[i];
+                (m.position, m.silent, m.is_alive(), m.aabb())
+            };
+            if !alive || silent {
+                continue;
+            }
+            let mut rng = mobs[i].rng;
+            if crate::entity::rand_int(
+                &mut rng,
+                crate::entity::shoulder::PARROT_IMITATE_INTERVAL as u32,
+            ) == 0
+            {
+                if let Some((sound, pitch)) =
+                    parrot_imitate_nearby(&mobs, bounds, &mut rng)
+                {
+                    mob_sounds.push((
+                        sound,
+                        Vector3::new(position.x, position.y + 0.8, position.z),
+                        crate::entity::shoulder::PARROT_IMITATE_VOLUME,
+                        pitch,
+                    ));
+                }
+            }
+            mobs[i].rng = rng;
         }
         // Effets des blocs de poudreuse détruits par les mobs (hors verrou).
         if let Some(id) = crate::minecraft_data::id_by_name("powder_snow") {
@@ -7957,6 +8097,75 @@ impl App {
     }
 }
 
+// ─────────────────── Perroquets : juke-box et imitation ─────────────────────
+
+/// Juke-box en lecture dans le monde (`JukeboxBlockEntity.isRecordPlaying`),
+/// position du bloc et centre (`BlockPos.getCenter`).
+fn playing_jukeboxes(
+    world: &crate::world::world::World,
+) -> Vec<([i32; 3], Vector3<f32>)> {
+    use crate::world::block_entity::{get, jukebox, positions_of, BlockEntity, BlockEntityKind};
+    let mut out = Vec::new();
+    for pos in positions_of(BlockEntityKind::Jukebox) {
+        if !jukebox::is_jukebox_block(world.get_block_world(pos.0, pos.1, pos.2)) {
+            continue;
+        }
+        if let Some(BlockEntity::Jukebox(state)) = get(pos) {
+            if state.is_record_playing() {
+                out.push((
+                    [pos.0, pos.1, pos.2],
+                    Vector3::new(pos.0 as f32 + 0.5, pos.1 as f32 + 0.5, pos.2 as f32 + 0.5),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// `Parrot.imitateNearbyMobs(level, entity)` : `nextInt(2) == 0`, puis un mob
+/// vivant imitable (`MOB_SOUND_MAP`) dans l'AABB gonflée de 20 blocs ; le son
+/// joué est celui de l'espèce choisie, volume 0,7, pitch `getPitch(rand)`.
+/// Retourne `None` quand le tirage échoue (dont le cas « aucun mob » ou mob
+/// silencieux) : l'appelant joue alors l'ambiance du perroquet.
+pub(crate) fn parrot_imitate_nearby(
+    mobs: &[Mob],
+    origin_aabb: crate::physics::Aabb,
+    rng: &mut u32,
+) -> Option<(&'static str, f32)> {
+    if crate::entity::rand_int(rng, 2) != 0 {
+        return None;
+    }
+    let r = crate::entity::shoulder::PARROT_IMITATE_RADIUS as f32;
+    let min = cgmath::Point3::new(origin_aabb.min.x - r, origin_aabb.min.y - r, origin_aabb.min.z - r);
+    let max = cgmath::Point3::new(origin_aabb.max.x + r, origin_aabb.max.y + r, origin_aabb.max.z + r);
+    let mut candidates: Vec<(MobKind, bool)> = Vec::new();
+    for mob in mobs {
+        if crate::entity::shoulder::imitate_sound_for_kind(mob.kind).is_none() {
+            continue;
+        }
+        let b = mob.aabb();
+        if b.max.x >= min.x
+            && b.min.x <= max.x
+            && b.max.y >= min.y
+            && b.min.y <= max.y
+            && b.max.z >= min.z
+            && b.min.z <= max.z
+        {
+            candidates.push((mob.kind, mob.silent));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let idx = crate::entity::rand_int(rng, candidates.len() as u32) as usize;
+    let (kind, silent) = candidates[idx];
+    if silent {
+        return None;
+    }
+    let sound = crate::entity::shoulder::imitate_sound_for_kind(kind)?;
+    Some((sound, crate::entity::shoulder::parrot_pitch(rng)))
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Persistance de l'état dynamique natif (`entities.json` / `poi.json`)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -14524,5 +14733,129 @@ mod tests {
             .filter(|p| p.kind == crate::entity::mob::MobParticleKind::Poof)
             .count();
         assert_eq!(count, 20, "makePoofParticles → 20 POOF");
+    }
+    /// `ShoulderRidingEntity` : un perroquet apprivoisé, non assis et hors
+    /// cooldown dont l'AABB croise le joueur monte sur l'épaule gauche puis
+    /// droite ; le démontage après grâce de 20 ticks le recrée à `y + 0,7`.
+    #[test]
+    fn perroquet_epaule_atterrissage_et_demontage() {
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        app.player.as_mut().unwrap().on_ground = true;
+        let owner = crate::entity::villager::LOCAL_PLAYER_UUID;
+        let mut rng = 4242u32;
+        let mut parrot = Mob::new(MobKind::Parrot, Vector3::new(p.x, p.y, p.z), &mut rng);
+        parrot.variants.parrot =
+            Some(crate::render::entity::variants::ParrotVariant::Blue);
+        parrot.tame = true;
+        parrot.owner = Some(owner);
+        parrot.parrot_ride_cooldown = 101;
+        parrot.no_ai = true;
+        app.mobs.push(parrot);
+        app.update_mobs();
+        assert!(
+            app.mobs.iter().all(|m| m.kind != MobKind::Parrot),
+            "perroquet monté et retiré des mobs"
+        );
+        let left = app.worlds.shoulder_left.as_ref().expect("épaule gauche");
+        assert_eq!(
+            left.variant,
+            crate::render::entity::variants::ParrotVariant::Blue
+        );
+
+        // Grâce de 20 ticks : pas de démontage à `shoulder_time + 20`.
+        app.tick_shoulder_parrots(false, false, 1.0, app.worlds.shoulder_time + 20);
+        assert!(app.worlds.shoulder_left.is_some(), "grâce de 20 ticks");
+        // Au-delà : réapparition à `y + 0,7`, propriétaire réassigné.
+        let t = app.worlds.shoulder_time + 21;
+        app.tick_shoulder_parrots(false, false, 1.0, t);
+        assert!(app.worlds.shoulder_left.is_none());
+        let respawn = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::Parrot)
+            .expect("perroquet réapparu");
+        assert!(respawn.tame);
+        assert_eq!(respawn.owner, Some(owner));
+        assert_eq!(
+            respawn.variants.parrot,
+            Some(crate::render::entity::variants::ParrotVariant::Blue)
+        );
+        assert!((respawn.position.y - (p.y + 0.7)).abs() < 1e-3);
+        assert!(respawn.parrot_ride_cooldown < 100, "cooldown remis à zéro");
+
+        // Cooldown `canSitOnShoulder` : <= 100 → pas de nouvelle pose.
+        let mut fresh = Mob::new(
+            MobKind::Parrot,
+            Vector3::new(p.x, p.y, p.z),
+            &mut rng,
+        );
+        fresh.tame = true;
+        fresh.owner = Some(owner);
+        fresh.parrot_ride_cooldown = 99;
+        fresh.no_ai = true;
+        app.mobs.clear();
+        app.mobs.push(fresh);
+        app.update_mobs();
+        assert!(app.worlds.shoulder_left.is_none());
+        assert!(app.mobs.iter().any(|m| m.kind == MobKind::Parrot));
+    }
+
+    /// Juke-box en lecture à moins de 3,46 blocs : `partyParrot=true` et
+    /// `render_visuals().animation.parrot_party` ; l'arrêt du disque coupe la danse.
+    #[test]
+    fn perroquet_danse_pres_du_jukebox_en_lecture() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut app = combat_app();
+        let p = app.player.as_ref().unwrap().position;
+        let bx = p.x.floor() as i32 + 2;
+        let by = p.y.floor() as i32 - 1;
+        let bz = p.z.floor() as i32;
+        {
+            let mut world = app.world.lock().unwrap();
+            let jukebox = crate::minecraft_data::id_by_name("jukebox").unwrap();
+            world.set_block_world(bx, by, bz, jukebox);
+        }
+        let mut rng = 7u32;
+        let mut parrot = Mob::new(
+            MobKind::Parrot,
+            Vector3::new(p.x, p.y, p.z),
+            &mut rng,
+        );
+        parrot.no_ai = true;
+        app.mobs.push(parrot);
+        let mut state = crate::world::block_entity::JukeboxState::new();
+        let disc = crate::minecraft_data::item_id_u16("music_disc_cat").unwrap();
+        state.item = ItemStack::new_item(disc, 1);
+        state.is_playing = true;
+        crate::world::block_entity::store(
+            (bx, by, bz),
+            crate::world::block_entity::BlockEntity::Jukebox(state),
+        );
+        app.update_mobs();
+        let parrot = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::Parrot)
+            .unwrap();
+        assert!(parrot.parrot_party, "danse près du juke-box");
+        assert!(parrot.render_visuals().animation.parrot_party);
+        // Disque arrêté : plus de danse.
+        crate::world::block_entity::with_entity_mut(
+            (bx, by, bz),
+            |be| {
+                if let crate::world::block_entity::BlockEntity::Jukebox(j) = be {
+                    j.is_playing = false;
+                }
+            },
+        );
+        app.update_mobs();
+        let parrot = app
+            .mobs
+            .iter()
+            .find(|m| m.kind == MobKind::Parrot)
+            .unwrap();
+        assert!(!parrot.parrot_party);
+        crate::world::block_entity::take((bx, by, bz));
     }
 }

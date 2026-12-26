@@ -36,9 +36,10 @@
 //     d'`AbstractHorse` sont alimentées même en monte (le repas d'herbe est
 //     coupé) ;
 //   - `axolotl_rotation_values` (mémoire `LerpingModel` par entité) n'est pas
-//     persistée dans le rendu, `parrot_party`/`parrot_on_shoulder` ne sont pas
-//     modélisés côté `Mob`, et `guardian_eye_*` ne suit la caméra joueur que
-//     lorsqu'une cible de faisceau (`look_target`) existe ;
+//     persistée dans le rendu, `guardian_eye_*` ne suit la caméra joueur que
+//     lorsqu'une cible de faisceau (`look_target`) existe ; `parrot_party`
+//     (jukebox proche) et `parrot_on_shoulder` (couche joueur
+//     `ParrotOnShoulderLayer`) sont désormais alimentés par `Mob`/l'app ;
 //   - `main_arm_right` reste vrai (NBT `LeftHanded` non modélisé sur `Mob`).
 use super::model::PartPose;
 use super::models::{self, AnimParams};
