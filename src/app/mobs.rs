@@ -1440,6 +1440,10 @@ impl App {
             }
         }
         if let Some(renderer) = &mut self.renderer {
+            // Verrou du monde en `try_lock` (jamais bloquant : si l'appelant
+            // tient déjà le monde, la teinte de biome retombe sur le blanc
+            // neutre). Portée limitée à ce bloc pour libérer `self`.
+            let mob_particle_world = self.world.try_lock().ok();
             use crate::entity::mob::MobParticleKind;
             use crate::render::particles::ParticleKind;
             let particles = renderer.particles_mut();
@@ -1482,6 +1486,23 @@ impl App {
                             p.position,
                             p.velocity,
                         );
+                    }
+                    MobParticleKind::BlockBreak => {
+                        // `levelEvent(2001)` : état de bloc stocké dans `color`.
+                        let state = p.color as u16;
+                        let block = crate::world::block::block_of_state(state);
+                        if crate::minecraft_data::block_name(block) != "air" {
+                            let tint = match mob_particle_world.as_deref() {
+                                Some(world) => super::gameplay::block_break_tint(
+                                    world,
+                                    block,
+                                    p.position.x.floor() as i32,
+                                    p.position.z.floor() as i32,
+                                ),
+                                None => [1.0, 1.0, 1.0],
+                            };
+                            particles.spawn_block_break_tinted(block, p.position, tint);
+                        }
                     }
                 }
             }

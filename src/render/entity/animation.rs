@@ -30,7 +30,8 @@
 //     chaque frame cliente ;
 //   - `turtle_laying_egg` est alimenté par `TurtleLayEggGoal` porté
 //     (`TurtleState`, buts `TurtleLayEgg/GoToWater/GoHome/Travel`) ; les
-//     particules `levelEvent(2001)` de `Turtle.aiStep` ne sont pas émises ;
+//     particules `levelEvent(2001)` de `Turtle.aiStep` sont émises via
+//     `MobParticleKind::BlockBreak` ;
 //     `polar_bear_standing_scale` est alimenté mais la hitbox dynamique
 //     `getDimensions` n'est pas mise à l'échelle ; les animations
 //     d'`AbstractHorse` sont alimentées même en monte (le repas d'herbe est

@@ -1,6 +1,28 @@
 ## [Unreleased]
 
 
+### Tortue : particules `levelEvent(2001)` de ponte (`Turtle.aiStep`)
+- **Particules de casse** (`entity/mob.rs`) : `turtle_ai_step_particles` porte
+  le bloc de `Turtle.aiStep` (l. 272-279) appelé en fin de tick (après le but
+  qui incrémente `layEggCounter`) : tortue vivante, `laying_egg`,
+  `layEggCounter >= 1` et multiple de 5, `TurtleEggBlock.onSand` vrai sur le
+  bloc courant, puis `levelEvent(2001, blockpos, Block.getId(état du bloc
+  dessous))`. Le bloc courant n'est pas l'air ; les particules naissent au
+  centre du bloc courant (`blockPosition`) avec la texture du bloc **sous** la
+  tortue. Nouvelle variante `MobParticleKind::BlockBreak` (état de bloc porté
+  par `MobParticle::color`, aucun champ ajouté à la structure).
+- **App** (`app/mobs.rs`) : drain des particules via
+  `spawn_block_break_tinted` avec la teinte de biome du bloc (`block_break_tint`)
+  sous `try_lock` non bloquant (repli blanc neutre si le monde est déjà verrouillé).
+- **Docs** (`render/entity/animation.rs`) : l'écart « particules 2001 non
+  émises » est retiré.
+- **Tests** : `tortue_ponte_emets_particules_casse_toutes_les_5_ticks`
+  (cadence 5 ticks, position/état du bloc dessous, hors ponte, mort, sol non
+  sableux, sable remplacé par de l'air) ; suites `tortue_` (10 verts),
+  `app::mobs::tests` (98 verts + 1 ignoré ; `villageois_ramassage_et_trade_with_villager_dans_update_mobs`
+  connu flaky sous parallélisme, repasse seul vert).
+
+
 ### Moteur : échantillonnage LOD et teintes de biome par sections non vides, caches denses du mesher
 - **LOD lointain** (`world/lod.rs`) : `sample_cell` parcourt les sections 16³
   de haut en bas et saute celles vides via `Chunk::section_is_empty`

@@ -2628,6 +2628,9 @@ pub enum MobParticleKind {
     Heart,
     /// `ParticleTypes.SMOKE` (`spawnTamingParticles(false)`).
     Smoke,
+    /// `levelEvent(2001)` (`BlockBreak`) : particules de destruction du bloc
+    /// dont l'état est porté par `MobParticle::color` (`state as u32`).
+    BlockBreak,
 }
 
 /// Une particule différée du tick (position + éventuelle couleur RGB).
@@ -10597,6 +10600,12 @@ impl Mob {
         }
         if self.kind == MobKind::Cat {
             self.tick_cat(world);
+        }
+        // `Turtle.aiStep` : particules `levelEvent(2001)` toutes les 5 ticks
+        // pendant la ponte (après `super.aiStep()`, donc après le but qui
+        // incrémente `layEggCounter`).
+        if self.kind == MobKind::Turtle {
+            self.turtle_ai_step_particles(&*world);
         }
         damage
     }
@@ -22377,6 +22386,50 @@ impl Mob {
         if goal == Goal::TurtleLayEgg {
             self.turtle_lay_egg_action(world, reached);
         }
+    }
+
+    /// `Turtle.aiStep` (l. 272-279) : `isAlive() && isLayingEgg() &&
+    /// layEggCounter >= 1 && layEggCounter % 5 == 0`, puis si
+    /// `TurtleEggBlock.onSand(level, blockPosition)`, `levelEvent(2001,
+    /// blockpos, Block.getId(level.getBlockState(blockpos.below())))`.
+    ///
+    /// Côté client, `levelEvent(2001)` appelle `addDestroyBlockEffect` : les
+    /// particules de casse du bloc **sous** la tortue naissent au centre du
+    /// bloc courant (`blockPosition`). Le moteur publie un
+    /// `MobParticleKind::BlockBreak` (état dans `color`) drainé par l'app.
+    fn turtle_ai_step_particles(&mut self, world: &World) {
+        if self.health <= 0.0 {
+            return;
+        }
+        let Some(st) = self.turtle.as_ref() else {
+            return;
+        };
+        if !st.laying_egg || st.lay_egg_counter < 1 || st.lay_egg_counter % 5 != 0 {
+            return;
+        }
+        let block_pos = (
+            self.position.x.floor() as i32,
+            self.position.y.floor() as i32,
+            self.position.z.floor() as i32,
+        );
+        if !crate::world::block::turtle_egg::on_sand(world, block_pos) {
+            return;
+        }
+        let state = world.get_state_world(block_pos.0, block_pos.1 - 1, block_pos.2);
+        let block = crate::world::block::block_of_state(state);
+        if crate::minecraft_data::block_name(block) == "air" {
+            return;
+        }
+        self.pending_particles.push(MobParticle {
+            kind: MobParticleKind::BlockBreak,
+            position: Vector3::new(
+                block_pos.0 as f32 + 0.5,
+                block_pos.1 as f32 + 0.5,
+                block_pos.2 as f32 + 0.5,
+            ),
+            color: state as u32,
+            velocity: Vector3::new(0.0, 0.0, 0.0),
+        });
     }
 
     /// Partie `TurtleLayEggGoal.tick` après `super.tick()` : compteur de
@@ -37328,6 +37381,65 @@ mod brain_v3_tests {
         turtle.turtle_set_laying_egg(false);
         assert_eq!(turtle.turtle.as_ref().unwrap().lay_egg_counter, 0);
         assert!(!turtle.render_visuals().animation.turtle_laying_egg);
+    }
+
+    /// `Turtle.aiStep` : `levelEvent(2001)` (particules de casse du bloc sous
+    /// la tortue) toutes les 5 ticks de ponte, seulement si le dessous est du
+    /// sable (tag `#minecraft:sand`), la tortue vivante et en ponte.
+    #[test]
+    fn tortue_ponte_emets_particules_casse_toutes_les_5_ticks() {
+        data();
+        let sand = crate::minecraft_data::id_by_name("sand").expect("sable");
+        let mut world = world_with_floor(sand);
+        let mut turtle = spawn(MobKind::Turtle, 8.5, 300.0, 8.5);
+        turtle.turtle_set_has_egg(true);
+        turtle.turtle_set_laying_egg(true);
+        turtle.turtle.as_mut().unwrap().lay_egg_counter = 4;
+        turtle.turtle_ai_step_particles(&world);
+        assert!(turtle.pending_particles.is_empty(), "compteur 4 : rien");
+
+        turtle.turtle.as_mut().unwrap().lay_egg_counter = 5;
+        turtle.turtle_ai_step_particles(&world);
+        assert_eq!(turtle.pending_particles.len(), 1);
+        let p = turtle.pending_particles[0];
+        assert_eq!(p.kind, MobParticleKind::BlockBreak);
+        assert_eq!(
+            p.position,
+            Vector3::new(8.5, 300.5, 8.5),
+            "particules au centre du bloc courant (`blockPosition`)"
+        );
+        let below = world.get_state_world(8, 299, 8);
+        assert_eq!(p.color as u16, below, "état du bloc sous la tortue");
+        assert_eq!(
+            crate::world::block::block_of_state(p.color as u16),
+            sand
+        );
+        turtle.pending_particles.clear();
+
+        // Compteur 10 mais plus en ponte → rien.
+        turtle.turtle.as_mut().unwrap().lay_egg_counter = 10;
+        turtle.turtle_set_laying_egg(false);
+        turtle.turtle_ai_step_particles(&world);
+        assert!(turtle.pending_particles.is_empty());
+        // Mort → rien (la mort remet aussi `laying_egg`, mais on teste le garde).
+        turtle.turtle_set_laying_egg(true);
+        turtle.turtle.as_mut().unwrap().lay_egg_counter = 15;
+        turtle.health = 0.0;
+        turtle.turtle_ai_step_particles(&world);
+        assert!(turtle.pending_particles.is_empty());
+
+        // Sol non sableux (pierre) → pas de particules.
+        let mut pierre = spawn(MobKind::Turtle, 8.5, 300.0, 8.5);
+        pierre.turtle_set_laying_egg(true);
+        pierre.turtle.as_mut().unwrap().lay_egg_counter = 5;
+        let mut stone_world = world_with_floor(BLOCK_STONE_ID);
+        pierre.turtle_ai_step_particles(&stone_world);
+        assert!(pierre.pending_particles.is_empty());
+        // Le sable remplacé par de l'air ne satisfait plus `onSand`.
+        stone_world.set_block_world(8, 299, 8, sand);
+        stone_world.set_block_world(8, 299, 8, BLOCK_AIR);
+        pierre.turtle_ai_step_particles(&stone_world);
+        assert!(pierre.pending_particles.is_empty());
     }
 
     /// Tortue : buts Vanilla (`TurtleLayEgg`, `GoToWater`, `GoHome`, `Travel`),
