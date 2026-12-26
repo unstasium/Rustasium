@@ -566,6 +566,32 @@ impl Chunk {
         sy < 32 && self.section_non_air & (1u32 << sy) == 0
     }
 
+    /// Coordonnée `y` locale du **plus haut bloc non-air** de la colonne
+    /// `(x, z)` (premier bloc non-air en partant du haut, comme le heightmap
+    /// `WORLD_SURFACE`), ou `None` si la colonne est vide.
+    ///
+    /// Le parcours saute les sections 16³ entièrement vides via
+    /// `section_non_air` : équivalent exact de `(0..CHUNK_SIZE_Y).rev().find(
+    /// |&y| chunk.get_block(x, y, z) != BLOCK_AIR)` mais sans balayer les
+    /// ~15 sections d'air au-dessus du terrain (teintes de biome, LOD).
+    pub fn highest_non_air_y(&self, x: usize, z: usize) -> Option<usize> {
+        if x >= CHUNK_SIZE_X || z >= CHUNK_SIZE_Z {
+            return None;
+        }
+        for sy in (0..CHUNK_SIZE_Y / 16).rev() {
+            if self.section_is_empty(sy) {
+                continue;
+            }
+            let base = sy * 16;
+            for y in (base..base + 16).rev() {
+                if self.get_block(x, y, z) != BLOCK_AIR {
+                    return Some(y);
+                }
+            }
+        }
+        None
+    }
+
     pub fn get_state(&self, x: usize, y: usize, z: usize) -> u16 {
         if x >= CHUNK_SIZE_X || y >= CHUNK_SIZE_Y || z >= CHUNK_SIZE_Z {
             return 0;
@@ -1212,6 +1238,30 @@ mod tests {
     }
 
     /// `for_each_block` et `non_air_count` sont cohérents avec le contenu.
+    #[test]
+    fn highest_non_air_y_egale_le_balayage_naif() {
+        let mut chunk = Chunk::new(0, 0);
+        assert_eq!(chunk.highest_non_air_y(0, 0), None, "chunk vide");
+        chunk.set_block(3, 5, 7, BLOCK_STONE);
+        chunk.set_block(3, 300, 7, BLOCK_DIRT);
+        chunk.set_block(4, 383, 15, BLOCK_GRASS_BLOCK);
+        // L'air posé au-dessus (section 23) ne doit pas masquer le terrain.
+        chunk.set_block(3, 320, 7, BLOCK_AIR);
+        assert_eq!(chunk.highest_non_air_y(3, 7), Some(300));
+        assert_eq!(chunk.highest_non_air_y(4, 15), Some(383));
+        assert_eq!(chunk.highest_non_air_y(3, 8), None);
+        assert_eq!(chunk.highest_non_air_y(16, 0), None, "hors bornes");
+        // Équivalence avec le balayage historique sur toutes les colonnes.
+        for x in 0..CHUNK_SIZE_X {
+            for z in 0..CHUNK_SIZE_Z {
+                let naive = (0..CHUNK_SIZE_Y)
+                    .rev()
+                    .find(|&y| chunk.get_block(x, y, z) != BLOCK_AIR);
+                assert_eq!(chunk.highest_non_air_y(x, z), naive, "colonne ({x},{z})");
+            }
+        }
+    }
+
     #[test]
     fn for_each_block_matches_non_air_count() {
         let mut chunk = Chunk::new(0, 0);

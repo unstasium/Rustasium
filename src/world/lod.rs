@@ -393,22 +393,37 @@ fn sample_cell(
     let mut solid: Option<(usize, u16, u8)> = None;
     let mut fluid: Option<(usize, u16)> = None;
     let top = max_y_exclusive.min(CHUNK_SIZE_Y);
-    for yi in (0..top).rev() {
-        let state = chunk.get_state(lx, yi, lz);
-        let id = block_of_state(state);
-        if id == 0 {
+    // Parcours des sections 16³ de haut en bas : `section_non_air` permet de
+    // sauter d'un coup les sections entièrement vides (la grande majorité au-
+    // dessus du terrain). Sans ce filtre, chaque échantillon parcourait les
+    // 384 blocs de la colonne, y compris les ~15 sections d'air au-dessus du
+    // sol. Sémantique identique : premier bloc solide du haut, premier fluide
+    // rencontré au-dessus.
+    const SECTION: usize = 16;
+    let sections = top.div_ceil(SECTION);
+    'sections: for sy in (0..sections).rev() {
+        if chunk.section_is_empty(sy) {
             continue;
         }
-        if id == BLOCK_WATER || id == BLOCK_LAVA {
-            if fluid.is_none() {
-                fluid = Some((yi, state));
+        let start = sy * SECTION;
+        let end = ((sy + 1) * SECTION).min(top);
+        for yi in (start..end).rev() {
+            let state = chunk.get_state(lx, yi, lz);
+            let id = block_of_state(state);
+            if id == 0 {
+                continue;
             }
-            continue;
-        }
-        let class = lod_surface_class(id);
-        if crate::registry::is_opaque(id) || class != LOD_SURFACE_NONE {
-            solid = Some((yi, state, class));
-            break;
+            if id == BLOCK_WATER || id == BLOCK_LAVA {
+                if fluid.is_none() {
+                    fluid = Some((yi, state));
+                }
+                continue;
+            }
+            let class = lod_surface_class(id);
+            if crate::registry::is_opaque(id) || class != LOD_SURFACE_NONE {
+                solid = Some((yi, state, class));
+                break 'sections;
+            }
         }
     }
     let (solid_y, solid_state, class) = solid?;
@@ -1801,6 +1816,35 @@ mod tests {
         );
     }
 
+    /// L'échantillonnage saute les sections vides sans changer la surface
+    /// retenue : terrain bas (section 0..1), terrain haut (section 18) et
+    /// fluide posé au-dessus du sol.
+    #[test]
+    fn echantillonnage_saute_les_sections_vides() {
+        data();
+        use crate::world::chunk::BLOCK_WATER;
+        let low = flat_chunk(20, BLOCK_STONE);
+        let mesh = build_column_lod(&low, 4, 1);
+        assert!((mesh.max_y - 21.0).abs() < 1e-4, "surface basse : {}", mesh.max_y);
+
+        let mut pool = flat_chunk(20, BLOCK_STONE);
+        for x in 0..16 {
+            for z in 0..16 {
+                put(&mut pool, x, 21, z, BLOCK_WATER);
+            }
+        }
+        let mesh = build_column_lod(&pool, 4, 1);
+        assert!(
+            (mesh.max_y - 21.875).abs() < 1e-4,
+            "eau au-dessus du sol : {}",
+            mesh.max_y
+        );
+
+        let high = flat_chunk(300, BLOCK_STONE);
+        let mesh = build_column_lod(&high, 4, 1);
+        assert!((mesh.max_y - 301.0).abs() < 1e-4, "surface haute : {}", mesh.max_y);
+    }
+
     /// **Bench (ignoré)** : coût et taille d'un mesh LOD vs colonne complète.
     /// `cargo test -p minecraft_rs lod_benchmark -- --ignored --nocapture`
     /// **Bench (ignoré)** : coût des hauteurs worldgen LOD par colonne,
@@ -1880,5 +1924,56 @@ mod tests {
                 ms
             );
         }
+    }
+
+    /// **Bench (ignoré)** : coût de `build_column_lod` sur un chunk réaliste
+    /// (terrain aux sections basses, grande plage d'air au-dessus) pour les
+    /// strides 2/4/8/16. Mesure reproductible avant/après l'optimisation par
+    /// sections non vides. Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_lod_colonne_terrain -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_lod_colonne_terrain() {
+        data();
+        let mut chunk = Chunk::new(0, 0);
+        for y in 0..64 {
+            for x in 0..16 {
+                for z in 0..16 {
+                    let id = if (x as i32 * 7 + z as i32 * 13 + y as i32 * 3) % 97 == 0 {
+                        BLOCK_GRASS_BLOCK
+                    } else {
+                        BLOCK_STONE
+                    };
+                    chunk.set_block(x, y, z, id);
+                }
+            }
+        }
+        for x in 0..16 {
+            for z in 0..16 {
+                chunk.set_block(x, 64, z, BLOCK_GRASS_BLOCK);
+            }
+        }
+        let mut results = Vec::new();
+        for stride in [2u8, 4, 8, 16] {
+            let iterations = 40;
+            let mut best = std::time::Duration::MAX;
+            let mut quads = 0usize;
+            for _ in 0..iterations {
+                let t = std::time::Instant::now();
+                let mesh = build_column_lod(&chunk, stride, 1);
+                let elapsed = t.elapsed();
+                quads = mesh.quad_count();
+                std::hint::black_box(mesh.byte_size());
+                if elapsed < best {
+                    best = elapsed;
+                }
+            }
+            results.push((stride, best, quads));
+            println!(
+                "[LOD-TERRAIN] stride {stride:2} : {quads:4} quads, meilleur {:.3} ms",
+                best.as_secs_f64() * 1000.0
+            );
+        }
+        assert!(results.iter().all(|(_, _, q)| *q > 0));
     }
 }

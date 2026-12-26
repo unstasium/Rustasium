@@ -100,18 +100,35 @@ pub fn render_layer_for_name(name: &str, fancy: bool) -> crate::registry::Render
     crate::registry::layer_for_name(name)
 }
 
+/// Table dense `bloc -> feuilles ?`, construite une fois les données chargées :
+/// le mesher appelle `render_layer` à chaque quad ; tester le suffixe du nom
+/// (`block_name(...).ends_with("_leaves")`) à chaque quad coûtait une
+/// recherche de chaîne inutile.
+fn is_leaves_block(id: u16) -> bool {
+    static TABLE: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
+    let count = crate::minecraft_data::block_count();
+    if count == 0 {
+        return false;
+    }
+    let table = TABLE.get_or_init(|| {
+        (0..count)
+            .map(|block| crate::minecraft_data::block_name(block as u16).ends_with("_leaves"))
+            .collect()
+    });
+    table.get(id as usize).copied().unwrap_or(false)
+}
+
 /// Couche Vanilla effective d'un bloc, mode graphique courant inclus.
 ///
 /// Remplace `registry::block_layer` dans le mesher : la table du registre
 /// décrit l'état Fancy, et `Fast` abaisse uniquement les feuilles en `solid`.
 pub fn render_layer(id: u16) -> crate::registry::RenderLayer {
     let layer = crate::registry::block_layer(id);
-    if crate::minecraft_data::block_count() == 0 {
+    if crate::minecraft_data::block_count() == 0 || fancy_graphics() {
         return layer;
     }
-    let name = crate::minecraft_data::block_name(id);
-    if name.ends_with("_leaves") {
-        render_layer_for_name(name, fancy_graphics())
+    if is_leaves_block(id) {
+        crate::registry::RenderLayer::Solid
     } else {
         layer
     }

@@ -412,9 +412,7 @@ impl<'a> ChunkBiomeTints<'a> {
     fn resolve(&self, x: usize, z: usize) -> Option<ColumnTint> {
         // Surface de la colonne = premier bloc non-air en partant du haut
         // (l'eau compte comme un bloc, comme le heightmap `WORLD_SURFACE`).
-        let local_y = (0..CHUNK_SIZE_Y)
-            .rev()
-            .find(|&y| self.chunk.get_block(x, y, z) != BLOCK_AIR)?;
+        let local_y = self.chunk.highest_non_air_y(x, z)?;
         let wx = self.chunk.chunk_x * CHUNK_SIZE_X as i32 + x as i32;
         let wz = self.chunk.chunk_z * CHUNK_SIZE_Z as i32 + z as i32;
         // `ClientLevel.calculateBlockTint` : rayon de mélange de l'option

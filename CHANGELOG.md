@@ -1,6 +1,32 @@
 ## [Unreleased]
 
 
+### Moteur : échantillonnage LOD et teintes de biome par sections non vides, caches denses du mesher
+- **LOD lointain** (`world/lod.rs`) : `sample_cell` parcourt les sections 16³
+  de haut en bas et saute celles vides via `Chunk::section_is_empty`
+  (`section_non_air`) au lieu de balayer les 384 blocs par échantillon ;
+  sémantique identique (premier solide du haut, premier fluide au-dessus).
+  Bench reproductible `bench_lod_colonne_terrain` (chunk terrain 16×16,
+  meilleur de 40 passes) : stride 2 `0,082 → 0,041 ms` (×2,0), stride 4
+  `0,021 → 0,011 ms` (×1,9), stride 8 `0,006 → 0,003 ms` (×2,0), stride 16
+  `0,002 → 0,001 ms` (×2,0). Test `echantillonnage_saute_les_sections_vides`
+  (sol bas, sol haut y=300, eau posée au-dessus).
+- **Surface la plus haute** (`world/chunk.rs`) : nouvelle méthode
+  `Chunk::highest_non_air_y(x, z)` (parcours par sections non vides, équivalent
+  exact du balayage `(0..384).rev()`), utilisée par la résolution des teintes
+  de biome (`world/mesher/biome_color.rs`) pour éviter de rescanner les
+  sections d'air à chaque colonne ; test d'équivalence
+  `highest_non_air_y_egale_le_balayage_naif` sur toutes les colonnes.
+- **Mesher** (`world/mesher/{atlas,models,mod}.rs`) : table dense des faces
+  d'atlas (`block_atlas_uv` sans hachage par quad), table dense `bloc ->
+  feuilles` pour le routage Fancy/Fast (`render_layer` sans test de suffixe
+  par quad), cache atomique dense des variantes tournées (fin du
+  `Mutex<HashMap>` par quad à état non par défaut) et cache thread-local du
+  dernier état dans `variant_entries`. Bench `bench_mesh_column_sections_16`
+  neutre dans le bruit (11,44 vs 11,56 ms/colonne), suite `world::mesher::`
+  (76 verts), `world::chunk::tests` (12) et `world::lod::tests` (14) verte.
+
+
 ### Joueur : soin de 1 PV tous les 20 ticks en Peaceful (`Player.aiStep`)
 - **Santé** (`entity/health.rs`) : `PlayerHealth::tick_survival` applique
   désormais la moitié santé du bloc Peaceful de `Player.aiStep` (l.480-481) :

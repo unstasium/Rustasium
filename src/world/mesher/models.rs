@@ -371,7 +371,9 @@ pub struct StateVariant {
 static VARIANTS: OnceLock<Mutex<HashMap<(u16, u16), Arc<Vec<Arc<VariantEntry>>>>>> =
     OnceLock::new();
 static MODELS: OnceLock<Mutex<HashMap<String, Option<Arc<ResolvedModel>>>>> = OnceLock::new();
-static ROTATED_BLOCKS: OnceLock<Mutex<HashMap<u16, bool>>> = OnceLock::new();
+/// Cache dense `bloc -> variantes tournées ?` : `0` = inconnu, `1` = non,
+/// `2` = oui. Évite le verrou `Mutex<HashMap>` par quad à état non par défaut.
+static ROTATED_BLOCKS: OnceLock<Vec<std::sync::atomic::AtomicU8>> = OnceLock::new();
 
 fn blockstates_path(name: &str) -> PathBuf {
     Path::new("./assets/minecraft/blockstates").join(format!("{}.json", name))
@@ -564,16 +566,36 @@ fn variant_entries(block_id: u16, state: u16) -> Arc<Vec<Arc<VariantEntry>>> {
     if !crate::world::block::is_installed() {
         return Arc::new(Vec::new());
     }
+    // Le mesher émet les quads d'une même face par blocs/états consécutifs :
+    // un cache thread-local du dernier état évite de verrouiller la table
+    // globale pour les quatre sommets et les quads voisins.
+    thread_local! {
+        static LAST_VARIANT: std::cell::RefCell<
+            Option<((u16, u16), Arc<Vec<Arc<VariantEntry>>>)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(entries) = LAST_VARIANT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|((b, s), _)| *b == block_id && *s == state)
+            .map(|(_, entries)| entries.clone())
+    }) {
+        return entries;
+    }
     let cache = VARIANTS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(map) = cache.lock() {
         if let Some(entry) = map.get(&(block_id, state)) {
-            return entry.clone();
+            let entry = entry.clone();
+            drop(map);
+            LAST_VARIANT.with(|cell| cell.borrow_mut().replace(((block_id, state), entry.clone())));
+            return entry;
         }
     }
     let built = Arc::new(build_variants(block_id, state));
     if let Ok(mut map) = cache.lock() {
         map.insert((block_id, state), built.clone());
     }
+    LAST_VARIANT.with(|cell| cell.borrow_mut().replace(((block_id, state), built.clone())));
     built
 }
 
@@ -598,10 +620,22 @@ pub fn state_variant(block_id: u16, state: u16) -> Option<StateVariant> {
 /// (`x`/`y` non nuls) : seuls ces blocs ont besoin du remappage par état dans
 /// le greedy meshing (bûches `axis`, fourneaux `facing`…).
 pub fn block_has_rotated_variants(block_id: u16) -> bool {
-    let cache = ROTATED_BLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some(&has) = map.get(&block_id) {
-            return has;
+    use std::sync::atomic::Ordering;
+    let count = crate::minecraft_data::block_count();
+    let dense = if count == 0 {
+        None
+    } else {
+        Some(ROTATED_BLOCKS.get_or_init(|| {
+            (0..count)
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect()
+        }))
+    };
+    if let Some(slot) = dense.and_then(|table| table.get(block_id as usize)) {
+        match slot.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
         }
     }
     let rotated = |v: &RawVariant| v.x % 360.0 != 0.0 || v.y % 360.0 != 0.0;
@@ -627,8 +661,8 @@ pub fn block_has_rotated_variants(block_id: u16) -> bool {
             in_variants || in_multipart
         })
         .unwrap_or(false);
-    if let Ok(mut map) = cache.lock() {
-        map.insert(block_id, has);
+    if let Some(slot) = dense.and_then(|table| table.get(block_id as usize)) {
+        slot.store(if has { 2 } else { 1 }, Ordering::Relaxed);
     }
     has
 }
