@@ -7405,6 +7405,78 @@ impl Mob {
         }
     }
 
+    /// `Raider.applyRaidBuffs` (1.20.1) : équipement de raid à l'apparition
+    /// dans une vague (`Raid.joinRaid`). Seuls Pillager et Vindicator
+    /// surchargent la méthode (`Evoker`/`Illusioner`/`Witch`/`Ravager` sont
+    /// vides) :
+    ///   - Pillager : tirage `random.nextFloat() <= raid.getEnchantOdds()` ;
+    ///     si vrai, arbalète neuve avec Multishot I et Quick Charge II quand
+    ///     `wave > getNumGroups(NORMAL)` (=5), Quick Charge I quand
+    ///     `wave > getNumGroups(EASY)` (=3), sinon seulement Multishot ;
+    ///   - Vindicator : hache en fer neuve en main principale dans tous les
+    ///     cas ; si le tirage réussit, Sharpness II quand
+    ///     `wave > getNumGroups(NORMAL)`, sinon Sharpness I.
+    ///
+    /// Le tirage est consommé pour les deux espèces, même quand
+    /// `enchant_odds == 0.0` (comme `nextFloat() <= 0.0F` en Java).
+    pub fn apply_raid_buffs(&mut self, wave: u32, enchant_odds: f32, rng: &mut u32) {
+        match self.kind {
+            MobKind::Pillager => {
+                if rand01(rng) <= enchant_odds {
+                    let Some(stack) = item_stack_by_name("crossbow", 1) else {
+                        return;
+                    };
+                    let mut meta = ItemMeta::new();
+                    let normal = crate::world::raid::Difficulty::Normal.get_num_groups();
+                    let easy = crate::world::raid::Difficulty::Easy.get_num_groups();
+                    if wave > normal {
+                        meta.enchantments.push(
+                            crate::minecraft_data::EnchantmentInstance::new("quick_charge", 2),
+                        );
+                    } else if wave > easy {
+                        meta.enchantments.push(
+                            crate::minecraft_data::EnchantmentInstance::new("quick_charge", 1),
+                        );
+                    }
+                    meta.enchantments.push(
+                        crate::minecraft_data::EnchantmentInstance::new("multishot", 1),
+                    );
+                    self.equipment.main_hand = EquippedItem {
+                        stack,
+                        meta: Some(meta),
+                        raw: None,
+                        drop_chance: DEFAULT_EQUIPMENT_DROP_CHANCE,
+                    };
+                }
+            }
+            MobKind::Vindicator => {
+                let level = if wave > crate::world::raid::Difficulty::Normal.get_num_groups() {
+                    2
+                } else {
+                    1
+                };
+                let enchanted = rand01(rng) <= enchant_odds;
+                let Some(stack) = item_stack_by_name("iron_axe", 1) else {
+                    return;
+                };
+                let meta = enchanted.then(|| {
+                    let mut meta = ItemMeta::new();
+                    meta.enchantments.push(
+                        crate::minecraft_data::EnchantmentInstance::new("sharpness", level),
+                    );
+                    meta
+                });
+                self.equipment.main_hand = EquippedItem {
+                    stack,
+                    meta,
+                    raw: None,
+                    drop_chance: DEFAULT_EQUIPMENT_DROP_CHANCE,
+                };
+            }
+            _ => {}
+        }
+    }
+
     /// `SkeletonTrapGoal.createSkeleton` : arc en main principale, casque en
     /// fer si la tête est vide, puis `EnchantmentHelper.enchantItem` niveau
     /// `5 + specialMultiplier × rand(18)` sur les deux pièces (tirage séparé

@@ -5727,8 +5727,14 @@ impl App {
         }
 
         // Vagues suivantes (délai de 300 ticks géré par `raid.rs`).
-        for (_, wave) in self.worlds.raids.tick_all() {
-            self.spawn_raid_wave(&wave);
+        for (center, wave) in self.worlds.raids.tick_all() {
+            let odds = self
+                .worlds
+                .raids
+                .raid_at(center)
+                .map(|raid| raid.enchant_odds())
+                .unwrap_or(0.0);
+            self.spawn_raid_wave_with_enchant_odds(&wave, odds);
             self.worlds.raid_events.push(RaidEvent::Wave {
                 wave: wave.wave,
                 total: wave.total_waves,
@@ -5829,6 +5835,12 @@ impl App {
     /// pour les spawns naturels (`addFreshEntityWithPassengers` accepte
     /// plusieurs entités superposées).
     fn spawn_raid_wave(&mut self, wave: &RaidWave) {
+        // Entrée historique sans contexte de raid (tests/vague isolée) :
+        // `getEnchantOdds` nul, donc aucun équipement enchanté de raid.
+        self.spawn_raid_wave_with_enchant_odds(wave, 0.0);
+    }
+
+    fn spawn_raid_wave_with_enchant_odds(&mut self, wave: &RaidWave, enchant_odds: f32) {
         let mut rng = self.rng;
         let spawn_start = self.mobs.len();
         for spawn in wave.spawns.iter() {
@@ -5842,6 +5854,7 @@ impl App {
             );
             let mut mob = Mob::new(kind, position, &mut rng);
             mob.raid = true;
+            mob.apply_raid_buffs(wave.wave, enchant_odds, &mut rng);
             if spawn.captain {
                 equip_ominous_banner(&mut mob);
             }
@@ -5859,6 +5872,7 @@ impl App {
             );
             let mut mob = Mob::new(kind, position, &mut rng);
             mob.raid = true;
+            mob.apply_raid_buffs(wave.wave, enchant_odds, &mut rng);
             if spawn.captain {
                 equip_ominous_banner(&mut mob);
             }
@@ -5901,7 +5915,10 @@ impl App {
             .worlds
             .raids
             .start_raid_with_difficulty(center, bad_omen_level, difficulty, seed)?;
-        self.spawn_raid_wave(&wave);
+        let odds = crate::world::raid::Raid::enchant_odds_for_level(
+            bad_omen_level.min(crate::world::raid::MAX_BAD_OMEN_LEVEL),
+        );
+        self.spawn_raid_wave_with_enchant_odds(&wave, odds);
         self.worlds.raid_events.push(RaidEvent::Started {
             center: [center.x, center.y, center.z],
             level: bad_omen_level.min(crate::world::raid::MAX_BAD_OMEN_LEVEL),
@@ -12243,6 +12260,120 @@ mod tests {
         );
         // Le Ravager garde son IA (cavalier raider : MOVE/LOOK/TARGET actifs).
         assert!(app.mobs[0].ravager_ai_enabled());
+    }
+
+    /// `Pillager.applyRaidBuffs` / `Vindicator.applyRaidBuffs` : arbalète
+    /// Multishot (+ Quick Charge selon la vague) et hache en fer Sharpness
+    /// selon `Raid.getEnchantOdds()`, tirées dans le RNG de spawn.
+    #[test]
+    fn raid_buffs_equipent_pillagers_et_vindicators() {
+        assert!(crate::minecraft_data::init());
+        let mut rng = 0x1234u32;
+        let pos = Vector3::new(0.0, 64.0, 0.0);
+        let enchants = |m: &Mob| -> Vec<(String, i32)> {
+            m.equipment
+                .main_hand
+                .meta
+                .as_ref()
+                .map(|meta| {
+                    meta.enchantments
+                        .iter()
+                        .map(|e| (e.id.clone(), e.level))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Pillager, odds 1.0 : vague 3 → Multishot seul ; vague 4 → Multishot
+        // + Quick Charge I ; vague 6 → Multishot + Quick Charge II.
+        let mut p3 = Mob::new(MobKind::Pillager, pos, &mut rng);
+        p3.apply_raid_buffs(3, 1.0, &mut rng);
+        assert_eq!(enchants(&p3), vec![("multishot".to_string(), 1)]);
+        let mut p4 = Mob::new(MobKind::Pillager, pos, &mut rng);
+        p4.apply_raid_buffs(4, 1.0, &mut rng);
+        assert_eq!(
+            enchants(&p4),
+            vec![
+                ("quick_charge".to_string(), 1),
+                ("multishot".to_string(), 1),
+            ]
+        );
+        let mut p6 = Mob::new(MobKind::Pillager, pos, &mut rng);
+        p6.apply_raid_buffs(6, 1.0, &mut rng);
+        assert_eq!(
+            enchants(&p6),
+            vec![
+                ("quick_charge".to_string(), 2),
+                ("multishot".to_string(), 1),
+            ]
+        );
+
+        // Vindicator, odds 1.0 : Sharpness I (vague ≤ 5) ou II (vague > 5),
+        // toujours avec une hache en fer neuve.
+        let mut v5 = Mob::new(MobKind::Vindicator, pos, &mut rng);
+        v5.apply_raid_buffs(5, 1.0, &mut rng);
+        assert_eq!(enchants(&v5), vec![("sharpness".to_string(), 1)]);
+        let mut v6 = Mob::new(MobKind::Vindicator, pos, &mut rng);
+        v6.apply_raid_buffs(6, 1.0, &mut rng);
+        assert_eq!(enchants(&v6), vec![("sharpness".to_string(), 2)]);
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(v6.equipment.main_hand.item_id() as u32),
+            Some("iron_axe")
+        );
+
+        // Odds 0.0 : aucun enchantement de raid (le tirage est consommé).
+        let before = rng;
+        let mut p0 = Mob::new(MobKind::Pillager, pos, &mut rng);
+        p0.apply_raid_buffs(6, 0.0, &mut rng);
+        assert!(enchants(&p0).is_empty());
+        assert_ne!(rng, before, "le tirage nextFloat est consommé");
+        let mut v0 = Mob::new(MobKind::Vindicator, pos, &mut rng);
+        v0.apply_raid_buffs(6, 0.0, &mut rng);
+        assert!(enchants(&v0).is_empty());
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(v0.equipment.main_hand.item_id() as u32),
+            Some("iron_axe")
+        );
+
+        // Intégration vague : `spawn_raid_wave_with_enchant_odds` applique les
+        // buffs aux deux espèces (odds 1.0).
+        let mut app = flat_app();
+        let pp = app.player.unwrap().position;
+        let bp = crate::world::gen::feature::Pos::new(
+            pp.x.floor() as i32,
+            pp.y.floor() as i32,
+            pp.z.floor() as i32,
+        );
+        let wave = crate::world::raid::RaidWave {
+            wave: 6,
+            total_waves: 6,
+            spawns: vec![
+                crate::world::raid::RaidSpawn {
+                    kind: "minecraft:pillager".to_string(),
+                    pos: bp,
+                    wave: 6,
+                    captain: false,
+                },
+                crate::world::raid::RaidSpawn {
+                    kind: "minecraft:vindicator".to_string(),
+                    pos: bp,
+                    wave: 6,
+                    captain: false,
+                },
+            ],
+            passengers: Vec::new(),
+            bonus_wave: false,
+        };
+        app.spawn_raid_wave_with_enchant_odds(&wave, 1.0);
+        assert_eq!(app.mobs.len(), 2);
+        assert_eq!(
+            enchants(&app.mobs[0]),
+            vec![
+                ("quick_charge".to_string(), 2),
+                ("multishot".to_string(), 1),
+            ]
+        );
+        assert_eq!(enchants(&app.mobs[1]), vec![("sharpness".to_string(), 2)]);
     }
 
     /// `PiglinAi.broadcastAngerTarget`/`StartHuntingHoglin` : la chasse

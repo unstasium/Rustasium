@@ -522,6 +522,24 @@ impl Raid {
         self.difficulty
     }
 
+    /// `Raid.getEnchantOdds()` (Raid.java:780-791) : probabilité qu'un
+    /// pillager ou vindicator reçoive son équipement de raid enchanté
+    /// (`applyRaidBuffs`), selon le niveau de Bad Omen du raid.
+    pub fn enchant_odds(&self) -> f32 {
+        Self::enchant_odds_for_level(self.bad_omen_level)
+    }
+
+    /// Table `getEnchantOdds` pour un niveau de Bad Omen (1..=5).
+    pub fn enchant_odds_for_level(bad_omen_level: u8) -> f32 {
+        match bad_omen_level {
+            2 => 0.1,
+            3 => 0.25,
+            4 => 0.5,
+            5 => 0.75,
+            _ => 0.0,
+        }
+    }
+
     /// `Raid.numGroups`.
     pub fn num_groups(&self) -> u32 {
         self.num_groups
@@ -2152,6 +2170,22 @@ mod tests {
         assert!(raid.start().is_some(), "start réinitialise un raid terminé");
         assert_eq!(raid.status, RaidStatus::Ongoing);
         assert_eq!(raid.wave, 1);
+    }
+
+    #[test]
+    fn enchant_odds_suit_le_niveau_de_bad_omen() {
+        // `Raid.getEnchantOdds` : 0 pour 0/1, 0.1 pour 2, 0.25 pour 3,
+        // 0.5 pour 4, 0.75 pour 5.
+        assert_eq!(Raid::enchant_odds_for_level(0), 0.0);
+        assert_eq!(Raid::enchant_odds_for_level(1), 0.0);
+        assert_eq!(Raid::enchant_odds_for_level(2), 0.1);
+        assert_eq!(Raid::enchant_odds_for_level(3), 0.25);
+        assert_eq!(Raid::enchant_odds_for_level(4), 0.5);
+        assert_eq!(Raid::enchant_odds_for_level(5), 0.75);
+        for level in 1..=5u8 {
+            let raid = Raid::new(Pos::new(0, 64, 0), level, 7);
+            assert_eq!(raid.enchant_odds(), Raid::enchant_odds_for_level(level));
+        }
     }
 }
 
