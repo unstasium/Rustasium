@@ -418,8 +418,14 @@ pub struct EntityRenderData {
     pub limb_swing: f32,
     /// Amplitude de marche 0..1.
     pub limb_swing_amount: f32,
-    /// Échelle (1.0 adulte, 0.5 bébé).
+    /// Échelle d'âge / d'espèce de base (1.0 adulte, 0.5 bébé, 6.0 géant).
     pub scale: f32,
+    /// Échelle par axe du renderer Vanilla (`XxxRenderer.scale`, appliquée
+    /// après `scale(-1, -1, 1)` et avant `translate(0, -1.501, 0)`), ex.
+    /// villageois/illagers/sorcière `0.9375`, husk `1.0625`, ours polaire et
+    /// wither squelette `1.2`, ghast `4.5`, chauve-souris `0.35`, slime
+    /// `[f3, 1/f3, f3]`. `[1.0; 3]` par défaut (aucune échelle renderer).
+    pub renderer_scale: [f32; 3],
 }
 
 /// Sommet d'un modèle d'entité : position **monde**, UV de la texture et teinte.
@@ -1042,6 +1048,7 @@ mod tests {
 
     fn data(model: ModelKind) -> EntityRenderData {
         EntityRenderData {
+            renderer_scale: [1.0; 3],
             model,
             position: [0.0; 3],
             yaw: 0.0,
@@ -1911,6 +1918,7 @@ mod tests {
     #[test]
     fn panda_setup_rotations_assise_et_roulade() {
         let data = EntityRenderData {
+               renderer_scale: [1.0; 3],
             model: ModelKind::Panda,
             position: [0.0; 3],
             yaw: 0.0,
@@ -1951,6 +1959,7 @@ mod tests {
     #[test]
     fn couches_selle_pig_strider_et_texture_froide() {
         let data = |model| EntityRenderData {
+                renderer_scale: [1.0; 3],
             model,
             position: [0.0; 3],
             yaw: 0.0,

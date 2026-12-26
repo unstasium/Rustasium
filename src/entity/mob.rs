@@ -27026,10 +27026,27 @@ impl Mob {
     ///     différence la plus courte entre tête et corps ;
     ///   - `limb_swing` : phase 0..1 d'un cycle complet ; Vanilla utilise
     ///     `cos(position × 0.6662)`, d'où `position × 0.6662 / 2π` modulo 1 ;
-    ///   - `scale` : 1.0 adulte, 0.5 bébé (P5c) × `0.255·taille` slime
-    ///     (`Slime.getDimensions`, Slime.java:200-202).
+    ///   - `scale` : échelle d'âge/espèce (1.0 adulte, 0.5 bébé ; slime/magma
+    ///     cube `taille` car `SlimeRenderer.scale` multiplie le modèle par
+    ///     `getSize()` — la physique garde `Mob::scale()` = `0.255·taille` ;
+    ///     géant `6.0` comme `GiantMobRenderer`) ; les échelles propres aux
+    ///     renderers Vanilla vivent dans [`EntityRenderData::renderer_scale`]
+    ///     (`Mob::renderer_scale`).
     pub fn render_data(&self) -> EntityRenderData {
+        let render_base = if self.baby { 0.5 } else { 1.0 }
+            * if self.is_slime() {
+                // `Slime.getDimensions` (0.255·taille) est physique ;
+                // `SlimeRenderer.scale` rend le modèle 8 px × `taille`.
+                self.size as f32
+            } else if self.kind == MobKind::Giant {
+                // `GiantMobRenderer` (`EntityRenderers.java:135`, scale 6.0) :
+                // modèle zombie ×6 au rendu seulement.
+                6.0
+            } else {
+                1.0
+            };
         EntityRenderData {
+            renderer_scale: self.renderer_scale(),
             model: self.kind.model(),
             position: [self.position.x, self.position.y, self.position.z],
             yaw: (self.yaw - 90.0).rem_euclid(360.0),
@@ -27044,12 +27061,63 @@ impl Mob {
             } else {
                 self.limb_swing_amount.clamp(0.0, 1.0)
             },
-            // `GiantMobRenderer` (`EntityRenderers.java:135`, `scale = 6.0F`) :
-            // `GiantZombieModel` est le modèle zombie ×6 au rendu seulement
-            // (les dimensions physiques du registre valent déjà 3,6×12).
-            scale: self.scale()
-                * self.phantom_dimension_factor()
-                * if self.kind == MobKind::Giant { 6.0 } else { 1.0 },
+            scale: render_base,
+        }
+    }
+
+    /// `XxxRenderer.scale(entity, poseStack, partialTick)` (1.20.1), échelle
+    /// **par axe** appliquée après `scale(-1, -1, 1)` et avant
+    /// `translate(0, -1.501, 0)` :
+    /// - `IllagerRenderer` (illusioner/évocateur/vindicateur/pilleur) 0.9375 ;
+    /// - `VillagerRenderer` / `WanderingTraderRenderer` / `WitchRenderer`
+    ///   0.9375 (le bébé villageois a déjà `scale = 0.5`, total 0.46875) ;
+    /// - `CatRenderer` 0.8, `CaveSpiderRenderer` 0.7, `HuskRenderer` 1.0625 ;
+    /// - `WitherSkeletonRenderer` 1.2, `PolarBearRenderer` 1.2,
+    ///   `GhastRenderer` 4.5, `BatRenderer` 0.35 ;
+    /// - `ElderGuardianRenderer` `ELDER_SIZE_SCALE` =
+    ///   `1.9975 / 0.85` = 2.35 ;
+    /// - `AbstractHorseRenderer` : cheval 1.1, âne 0.87, mule 0.92,
+    ///   chevaux squelettes/zombies 1.0 ;
+    /// - `PhantomRenderer` `1 + 0.15 × getPhantomSize()` ;
+    /// - `SlimeRenderer` / `MagmaCubeRenderer` `0.999` (le facteur de
+    ///   `squish` anisotrope `f3`/`1/f3` n'est pas encore modélisé côté
+    ///   serveur : `squish` vaut 0, donc `f3 = 1`) ;
+    /// - `WitherBossRenderer` 2.0 (la croissance pendant l'invulnérabilité de
+    ///   naissance `2 − (ticks − partial)/220 × 0.5` n'est pas transmise au
+    ///   rendu des mobs : écart documenté).
+    ///
+    /// `GiantMobRenderer` (6.0) est porté par `scale` (comme l'ancien
+    /// `render_data().scale`), `CreeperRenderer` (gonflement) par
+    /// `models::creeper::part_pose_ext`, et le joueur par `render::models`.
+    pub fn renderer_scale(&self) -> [f32; 3] {
+        let uniform = |s: f32| [s, s, s];
+        match self.kind {
+            MobKind::Illusioner
+            | MobKind::Evoker
+            | MobKind::Vindicator
+            | MobKind::Pillager
+            | MobKind::Villager
+            | MobKind::WanderingTrader
+            | MobKind::Witch => uniform(0.9375),
+            MobKind::Cat => uniform(0.8),
+            MobKind::CaveSpider => uniform(0.7),
+            MobKind::Husk => uniform(1.0625),
+            MobKind::WitherSkeleton | MobKind::PolarBear => uniform(1.2),
+            MobKind::Ghast => uniform(4.5),
+            // `ElderGuardian.ELDER_SIZE_SCALE = EntityType.ELDER_GUARDIAN
+            // .getWidth() / EntityType.GUARDIAN.getWidth()` = 1.9975 / 0.85.
+            MobKind::ElderGuardian => uniform(1.9975 / 0.85),
+            MobKind::Bat => uniform(0.35),
+            MobKind::Horse => uniform(1.1),
+            MobKind::Donkey => uniform(0.87),
+            MobKind::Mule => uniform(0.92),
+            MobKind::SkeletonHorse | MobKind::ZombieHorse => uniform(1.0),
+            MobKind::Phantom => {
+                uniform(1.0 + 0.15 * self.phantom_size() as f32)
+            }
+            MobKind::Slime | MobKind::MagmaCube => uniform(0.999),
+            MobKind::Wither => uniform(2.0),
+            _ => uniform(1.0),
         }
     }
 
@@ -28470,6 +28538,85 @@ mod tests {
         // (`!isAlive()`), donc membres figés.
         assert_eq!(mob.render_data().limb_swing_amount, 0.0);
         assert_eq!(mob.render_visuals().animation.death_time, 1.0);
+    }
+
+    /// Échelles des renderers Vanilla (`XxxRenderer.scale`) : table par
+    /// espèce, `PhantomRenderer` dynamique, slime (taille de rendu ≠ physique)
+    /// et composition bébé × renderer (villageois).
+    #[test]
+    fn echelles_renderer_vanilla() {
+        use crate::render::entity::model::world_transform;
+        use cgmath::Transform;
+
+        let sp = |kind| {
+            let mut mob = spawn(kind, 0.0, 64.0, 0.0);
+            mob.yaw = 90.0; // dos au nord : boîte alignée sur les axes
+            mob
+        };
+
+        assert_eq!(sp(MobKind::Villager).renderer_scale(), [0.9375; 3]);
+        assert_eq!(sp(MobKind::WanderingTrader).renderer_scale(), [0.9375; 3]);
+        assert_eq!(sp(MobKind::Witch).renderer_scale(), [0.9375; 3]);
+        for kind in [
+            MobKind::Illusioner,
+            MobKind::Evoker,
+            MobKind::Vindicator,
+            MobKind::Pillager,
+        ] {
+            assert_eq!(sp(kind).renderer_scale(), [0.9375; 3], "{kind:?}");
+        }
+        assert_eq!(sp(MobKind::Cat).renderer_scale(), [0.8; 3]);
+        assert_eq!(sp(MobKind::CaveSpider).renderer_scale(), [0.7; 3]);
+        assert_eq!(sp(MobKind::Husk).renderer_scale(), [1.0625; 3]);
+        assert_eq!(sp(MobKind::WitherSkeleton).renderer_scale(), [1.2; 3]);
+        assert_eq!(sp(MobKind::PolarBear).renderer_scale(), [1.2; 3]);
+        assert_eq!(sp(MobKind::Ghast).renderer_scale(), [4.5; 3]);
+        assert_eq!(sp(MobKind::Bat).renderer_scale(), [0.35; 3]);
+        assert_eq!(sp(MobKind::Horse).renderer_scale(), [1.1; 3]);
+        assert_eq!(sp(MobKind::Donkey).renderer_scale(), [0.87; 3]);
+        assert_eq!(sp(MobKind::Mule).renderer_scale(), [0.92; 3]);
+        assert_eq!(sp(MobKind::SkeletonHorse).renderer_scale(), [1.0; 3]);
+        assert_eq!(sp(MobKind::ZombieHorse).renderer_scale(), [1.0; 3]);
+        assert_eq!(sp(MobKind::Wither).renderer_scale(), [2.0; 3]);
+        assert!((sp(MobKind::ElderGuardian).renderer_scale()[0] - 2.35).abs() < 1e-6);
+        assert_eq!(sp(MobKind::Zombie).renderer_scale(), [1.0; 3]);
+
+        // Slime : le rendu suit `SlimeRenderer.scale` (modèle × taille, 0.999)
+        // tandis que la physique garde `0.255 × taille`.
+        let mut slime = sp(MobKind::Slime);
+        slime.set_slime_size(4, true);
+        slime.yaw = 90.0;
+        assert!((slime.scale() - 0.255 * 4.0).abs() < 1e-5);
+        let rd = slime.render_data();
+        assert_eq!(rd.scale, 4.0);
+        assert_eq!(rd.renderer_scale, [0.999; 3]);
+        // Largeur modèle extérieure (8 px = 0.5) × 4 × 0.999 ≈ 2 blocs.
+        let verts = crate::render::entity::entity_vertices(&rd).0;
+        let xs: Vec<f32> = verts.iter().map(|v| v.position[0]).collect();
+        let w = xs.iter().cloned().fold(f32::MIN, f32::max)
+            - xs.iter().cloned().fold(f32::MAX, f32::min);
+        assert!((w - 0.5 * 4.0 * 0.999).abs() < 0.02, "largeur slime = {w}");
+
+        // Villageois bébé : `scale` 0.5 (âge) × `renderer_scale` 0.9375.
+        let mut baby = sp(MobKind::Villager);
+        baby.baby = true;
+        let rd = baby.render_data();
+        assert_eq!(rd.scale, 0.5);
+        assert_eq!(rd.renderer_scale, [0.9375; 3]);
+        // Un point modèle à 16 unités (1 bloc) sous l'origine devient
+        // 1.5 × 0.5 × 0.9375 bloc au-dessus des pieds.
+        let m = world_transform(&rd);
+        let p = m.transform_point(cgmath::Point3::new(0.0, 0.0, 0.0));
+        assert!((p.y - (64.0 + 1.5 * 0.5 * 0.9375)).abs() < 1e-5, "y = {}", p.y);
+
+        // Phantom : `PhantomRenderer.scale` = `1 + 0.15 × taille`, l'échelle
+        // physique `getDimensions` n'entre plus dans le rendu.
+        let mut phantom = sp(MobKind::Phantom);
+        phantom.set_phantom_size(10);
+        let rd = phantom.render_data();
+        assert_eq!(rd.scale, 1.0);
+        assert!((rd.renderer_scale[0] - 2.5).abs() < 1e-5);
+        assert!((phantom.width() - (0.9 + 0.2 * 10.0)).abs() < 1e-4);
     }
 
     /// Conversions de conventions vers `render::entity` : yaw Vanilla
@@ -31436,10 +31583,11 @@ mod tests {
         assert_eq!(phantom.phantom.as_ref().unwrap().attack_damage(), 70.0);
         // Dimensions : `(0.9 + 0.2 × 64) / 0.9` (Phantom.java:197-202).
         assert!((phantom.width() - (0.9 + 0.2 * 64.0)).abs() < 1e-4);
-        assert!(
-            (phantom.render_data().scale - (0.9 + 0.2 * 64.0) / 0.9).abs() < 1e-4,
-            "le rendu suit getDimensions"
-        );
+        // Rendu : `PhantomRenderer.scale` = `1 + 0.15 × taille` (l'échelle
+        // `getDimensions` reste physique, `render_data().scale` = 1.0).
+        let rd = phantom.render_data();
+        assert_eq!(rd.scale, 1.0);
+        assert!((rd.renderer_scale[0] - (1.0 + 0.15 * 64.0)).abs() < 1e-4);
 
         let mut nbt = Tag::Compound(Vec::new());
         phantom.write_goal_nbt(&mut nbt);

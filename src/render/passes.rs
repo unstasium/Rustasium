@@ -2067,6 +2067,9 @@ fn entity_layers_fingerprint(
         ] {
             mix(&mut h, value.to_bits() as u64);
         }
+        for value in entity.renderer_scale {
+            mix(&mut h, value.to_bits() as u64);
+        }
 
         let visual = visuals.get(index).copied().unwrap_or_default();
         if let Some(path) = visual.variant.texture_path() {

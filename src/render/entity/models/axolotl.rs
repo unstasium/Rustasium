@@ -786,6 +786,7 @@ mod tests {
         use crate::render::entity::animation::part_pose_ext as dispatch;
         use crate::render::entity::{EntityRenderData, ModelKind};
         let data = EntityRenderData {
+               renderer_scale: [1.0; 3],
             model: ModelKind::Axolotl,
             position: [0.0; 3],
             yaw: 0.0,

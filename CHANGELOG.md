@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Rendu : échelles des renderers Vanilla des mobs (`XxxRenderer.scale`)
+- **Champ `EntityRenderData::renderer_scale: [f32; 3]`** (défaut
+  `[1.0; 3]`) appliqué par `model::world_transform` entre `scale(-1,-1,1)` et
+  `translate(0,-1,5,0)` comme `LivingEntityRenderer.render` ; la géométrie des
+  équipements, les empreintes de cache (`draw.rs`/`passes.rs`) et les couches
+  (`entity_layers_ext`) partagent la même transformation.
+- **Table `Mob::renderer_scale`** (1.20.1) : villageois, commerçant errant,
+  sorcière et illagers `0.9375` ; chat `0.8` ; araignée des cavernes `0.7` ;
+  husk `1.0625` ; wither squelette et ours polaire `1.2` ; ghast `4.5` ;
+  gardien ancien `1.9975 / 0.85 = 2.35` (`ELDER_SIZE_SCALE`) ; chauve-souris
+  `0.35` ; cheval `1.1`, âne `0.87`, mule `0.92` ; phantom
+  `1 + 0.15 × getPhantomSize()` ; slime/magma cube `0.999` ; wither `2.0`.
+- **Slime / magma cube** : `render_data().scale` suit `SlimeRenderer.scale`
+  (`× getSize()` du modèle 8 px) au lieu de l'échelle physique
+  `0.255 × taille` (la physique `Mob::scale()`/AABB reste inchangée) ;
+  l'écart `squish` anisotrope `f3`/`1/f3` est documenté.
+- **Phantom** : l'échelle `getDimensions` reste physique (AABB) ; le rendu
+  utilise `1 + 0.15 × taille` (l'ancien facteur `(0.9 + 0.2·taille)/0.9`
+  n'est plus appliqué au modèle).
+- **Écarts documentés** : `WitherBossRenderer` n'anime pas la croissance
+  d'invulnérabilité de naissance (échelle fixe 2.0) ; `PhantomRenderer`
+  n'applique pas la translation `(0, 1.3125, 0.1875)`.
+- **Tests** : `echelles_renderer_vanilla` (table, slime, bébé villageois,
+  phantom) ; `render::entity::` (412 verts), `phantom_phases_et_taille`,
+  `render_visuals_*`.
+
 ### Joueur : élytre équipée au clic droit, malédiction du lien et sons d'équipement (`Equipable.swapWithEquipmentSlot`)
 - **Élytre** (`inventory.rs::equip_swap_slot`, `equip_held_armor`) : le clic
   droit avec une élytre suit `ElytraItem.use` → `Equipable.swapWithEquipmentSlot`

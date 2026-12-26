@@ -190,6 +190,7 @@ mod tests {
 
     fn data(model: ModelKind) -> EntityRenderData {
         EntityRenderData {
+            renderer_scale: [1.0; 3],
             model,
             position: [0.0; 3],
             yaw: 0.0,

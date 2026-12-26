@@ -589,15 +589,20 @@ pub fn model_vertices_ext(
 ///   l'avant monde de l'entité (yaw 0 = +Z comme Vanilla).
 pub fn world_transform(data: &super::EntityRenderData) -> Mat4 {
     let s = data.scale;
+    let [rx, ry, rz] = data.renderer_scale;
     let yaw = Rad((180.0 - data.yaw).to_radians());
     let position = Matrix4::from_translation(cgmath::vec3(
         data.position[0],
         data.position[1],
         data.position[2],
     ));
+    // `LivingEntityRenderer.render` : `T(pos) · Ry(180−yaw) · S(−1,−1,1) ·
+    // scale(renderer) · T(0,−1,501,0)`. `T(0,−1,5)` reste à droite de
+    // l'échelle : les pieds du modèle restent sur `position` quelle que soit
+    // l'échelle du renderer (comme Vanilla).
     position
         * Matrix4::from_angle_y(yaw)
-        * Matrix4::from_nonuniform_scale(-s, -s, s)
+        * Matrix4::from_nonuniform_scale(-s * rx, -s * ry, s * rz)
         * Matrix4::from_translation(cgmath::vec3(0.0, -24.0 / UNITS_PER_BLOCK, 0.0))
 }
 
@@ -805,6 +810,7 @@ mod tests {
     #[test]
     fn y_vers_le_bas_pivot_negatif_au_dessus() {
         let data = EntityRenderData {
+               renderer_scale: [1.0; 3],
             model: ModelKind::Zombie,
             position: [0.0, 0.0, 0.0],
             yaw: 0.0,
@@ -836,6 +842,7 @@ mod tests {
     #[test]
     fn orientation_yaw_vanilla() {
         let base = EntityRenderData {
+               renderer_scale: [1.0; 3],
             model: ModelKind::Zombie,
             position: [10.0, 64.0, -3.0],
             yaw: 0.0,

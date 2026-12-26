@@ -958,6 +958,7 @@ mod tests {
 
     fn data(kind: ModelKind) -> EntityRenderData {
         EntityRenderData {
+            renderer_scale: [1.0; 3],
             model: kind,
             position: [0.0; 3],
             yaw: 0.0,

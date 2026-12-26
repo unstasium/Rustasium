@@ -3275,6 +3275,9 @@ fn entity_fingerprint(
         ] {
             mix(&mut h, v.to_bits() as u64);
         }
+        for v in e.renderer_scale {
+            mix(&mut h, v.to_bits() as u64);
+        }
 
         let visual = visuals
             .get(index)
