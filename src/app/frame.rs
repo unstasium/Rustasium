@@ -2208,6 +2208,7 @@ impl App {
                 // Éclairage des colonnes de pluie/neige (`getLightColor`) : le
                 // `Renderer` ne porte pas le `World`, on publie donc le handle.
                 crate::render::weather::bind_world(&self.world);
+                crate::render::particles::bind_world(&self.world);
             }
 
             // `ScreenEffectRenderer.renderScreenEffect` n'est appelé que par

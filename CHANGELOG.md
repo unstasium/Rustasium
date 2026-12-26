@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Rendu : éclairage des particules par la `LightTexture` (getLightColor Vanilla)
+- **Lumière par particule** (`render/particles.rs`) : port de `Particle.getLightColor`
+  et de ses surcharges 1.20.1 — lumière du bloc échantillonnée via
+  `World::get_light_world` (`get_light_world` verrouillé une fois par frame,
+  handle publié par `app/frame.rs` comme pour la météo) puis surcharges :
+  plein bright `15728880` (`SimpleAnimatedParticle` : `EndRod`, `Firework`,
+  `Totem`, `HugeExplosion`, `SweepAttack`), `240` bloc 15 seul (`Shriek`,
+  `Vibration`, `SculkSoul` émissif, `DrippingObsidianTear`), `Lava` (bloc 15,
+  ciel conservé), montée du blocklight avec l'âge pour `Flame`/`SmallFlame`/
+  `SoulFlame`/`Glow`/`WaxOn`/`WaxOff`/`ElectricSpark`, montée du skylight en
+  `f⁴` pour `Portal`/`ReversePortal`/`Enchantment`.
+- **Pipeline GPU** (`render/particles.rs`, `render/particles.wgsl`,
+  `render/mod.rs`, `render/passes.rs`) : le layout de pipeline particules
+  reçoit la lightmap en `@group(1)`, l'instance porte `[block, sky]` (attribut
+  `location 6`, stride 56 o) et le fragment multiplie la couleur par
+  `textureSample(lightmap_tex, ...)` au centre des texels ; le pass particules
+  lie `self.lightmap.bind_group` en groupe 1.
+- **Écarts documentés** : sans monde lié (tests/rendu hors session) repli
+  `FULL_SKY` ; âge sans `partialTick` ; `TerrainParticle` échantillonne la
+  lumière au centre de la particule (comme `Particle.getLightColor`).
+- **Tests** : 4 tests `render::particles` (`eclairage_par_defaut_conserve_la_lumiere_du_monde`,
+  `eclairage_plein_bright_et_240_vanilla`,
+  `eclairage_flamme_et_lueur_monte_avec_l_age`,
+  `eclairage_portail_et_table_enchantement_monte_le_ciel`) + validation WGSL
+  (`shader_validation`) ; 54 tests `render::particles`/`particles_ambient`
+  verts.
+
 ### Gameplay, rendu et import/export Java : boussoles (magnétite, récupération, dernière mort) et icônes dynamiques
 - **Boussole de magnétite** (`minecraft_data/item_meta.rs`, `app/gameplay.rs`,
   `world/world.rs`) : tags `LodestonePos` (coordonnées Java en NBT, conversion

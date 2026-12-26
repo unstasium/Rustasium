@@ -43,8 +43,16 @@
 //   supplémentaire de `SnowflakeParticle` (`×0.95`/`×0.9`) et le
 //   assombrissement de `CritParticle` (`gCol ×0.96`, `bCol ×0.9`) ne sont pas
 //   simulés ;
-// - les particules ne sont pas éclairées par la lumière du monde (pas de
-//   `getLightColor`, ni émissivité `Flame`/`Lava`/`Glow`) ;
+// - **éclairage** : chaque particule échantillonne la `LightTexture` du monde
+//   (`Particle.getLightColor` + surcharges Vanilla `FlameParticle`,
+//   `LavaParticle`, `GlowParticle`, `PortalParticle`/`EnchantmentTableParticle`,
+//   `SoulParticle` émissif, `DripParticle` lumineux, `AttackSweepParticle`,
+//   `HugeExplosionParticle`, `SimpleAnimatedParticle`, `ShriekParticle`,
+//   `VibrationSignalParticle`). Écarts documentés : `TerrainParticle` ne
+//   relit pas `getLightColor` au pos exact (base au centre de la particule,
+//   ou `FULL_SKY` si le chunk n'est pas chargé et hors session) ; l'éclairage
+//   utilise `age / lifetime` sans `partialTick` (écart < 1 tick) ; sans monde
+//   lié (tests/rendu hors session), repli `FULL_SKY` ;
 // - la casse de bloc échantillonne bien la texture du bloc (`TerrainParticle`,
 //   cellule 4×4), via l'atlas dynamique et son second bind group ; la teinte
 //   biome de l'herbe/des feuilles n'est pas appliquée (0.6 de Vanilla) ;
@@ -56,9 +64,13 @@
 // - le nombre de particules est plafonné (`MAX_PARTICLES`, identique à
 //   `ParticleEngine.MAX_PARTICLES_PER_LAYER`).
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use cgmath::Vector3;
 
 use crate::minecraft_data::{FireworkExplosion, FireworkShape, Fireworks};
+use crate::world::chunk::light::{block_light_of, pack_light, sky_light_of, FULL_SKY};
+use crate::world::world::World;
 
 /// Plafond dur du système (particules vivantes). Identique à
 /// `ParticleEngine.MAX_PARTICLES_PER_LAYER` (1.20.1).
@@ -71,6 +83,79 @@ pub const MAX_SPAWN_PER_CALL: usize = 4_096;
 /// Nombre maximal de ticks simulés par appel de `tick` (borne moteur du pire
 /// cas, sans équivalent Vanilla).
 const MAX_TICK_STEP: u32 = 1_000;
+
+// ─────────────────────────── Éclairage (`getLightColor`) ─────────────────────
+
+/// Handle vers le `World`, câblé par `app/frame.rs` (même approche que la
+/// météo : le `Renderer` ne transporte pas le monde). Sert uniquement à
+/// échantillonner `get_light_world` lors de la préparation des instances.
+static WORLD_HANDLE: OnceLock<Mutex<Option<Arc<Mutex<World>>>>> = OnceLock::new();
+
+fn world_slot() -> &'static Mutex<Option<Arc<Mutex<World>>>> {
+    WORLD_HANDLE.get_or_init(|| Mutex::new(None))
+}
+
+/// Publie le `World` courant pour l'éclairage des particules.
+pub fn bind_world(world: &Arc<Mutex<World>>) {
+    let mut slot = world_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let same = slot
+        .as_ref()
+        .is_some_and(|bound| Arc::ptr_eq(bound, world));
+    if !same {
+        *slot = Some(world.clone());
+    }
+}
+
+fn bound_world() -> Option<Arc<Mutex<World>>> {
+    world_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// `Particle.getLightColor` + surcharges 1.20.1 : à partir de la lumière
+/// packée du bloc (`sky << 4 | block`), renvoie la lumière packée utilisée
+/// comme coordonnée de la `LightTexture`. `age01 = age / lifetime` borné.
+///
+/// Correspondances Vanilla :
+/// - `15728880` (`0xF000F0` : bloc 15 + ciel 15) : `SimpleAnimatedParticle`
+///   (`EndRod`, `Firework`/`SparkParticle`, `Totem`), `HugeExplosionParticle`,
+///   `AttackSweepParticle` ;
+/// - `240` (bloc 15, ciel 0) : `ShriekParticle`, `VibrationSignalParticle`,
+///   `SoulParticle.EmissiveProvider` (`SculkSoul`), `DripParticle` lumineux
+///   (`DrippingObsidianTear`) ;
+/// - `LavaParticle` : bloc 15, ciel conservé ;
+/// - `FlameParticle` (`Flame`/`SoulFlame`/`SmallFlame`) et `GlowParticle`
+///   (`Glow`/`WaxOn`/`WaxOff`/`ElectricSpark`) : bloc += `(age01 · 15)`
+///   (échelle 0..240), plafonné à 15 ;
+/// - `PortalParticle` / `ReversePortal` / `EnchantmentTableParticle` :
+///   ciel += `age01⁴ · 15` (échelle 0..240), plafonné à 15.
+pub fn particle_light_color(kind: ParticleKind, age01: f32, base: u8) -> u8 {
+    use ParticleKind::*;
+    let sky = sky_light_of(base) as u32;
+    let block = block_light_of(base) as u32;
+    let f = age01.clamp(0.0, 1.0);
+    let full = pack_light(15, 15);
+    match kind {
+        HugeExplosion | SweepAttack | EndRod | Firework { .. } | Totem => full,
+        Shriek | Vibration | SculkSoul | DrippingObsidianTear => pack_light(0, 15),
+        Lava => pack_light(sky as u8, 15),
+        Flame | SmallFlame | SoulFlame | Glow | WaxOn | WaxOff | ElectricSpark => {
+            // `j += (int)(f * 15.0F * 16.0F)` sur l'octet 0..240, plafonné 240.
+            let b = (block * 16 + (f * 15.0 * 16.0) as u32).min(240);
+            pack_light(sky as u8, (b / 16) as u8)
+        }
+        Enchantment | Portal | ReversePortal => {
+            // `f *= f; f *= f; k += (int)(f * 15.0F * 16.0F)` sur l'octet ciel.
+            let q = f * f * f * f;
+            let s = (sky * 16 + (q * 15.0 * 16.0) as u32).min(240);
+            pack_light((s / 16) as u8, block as u8)
+        }
+        _ => base,
+    }
+}
 
 /// Traînée par défaut (`Particle.friction = 0.98F`).
 const DEFAULT_FRICTION: f32 = 0.98;
@@ -2605,6 +2690,9 @@ struct ParticleInstance {
     color: [f32; 4],
     uv_min: [f32; 2],
     uv_max: [f32; 2],
+    /// `[block_light, sky_light]` 0..15 pour échantillonner la lightmap
+    /// (`Particle.getLightColor`).
+    light: [f32; 2],
 }
 
 impl ParticleInstance {
@@ -2636,6 +2724,11 @@ impl ParticleInstance {
                 wgpu::VertexAttribute {
                     offset: 40,
                     shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 6,
                     format: wgpu::VertexFormat::Float32x2,
                 },
             ],
@@ -2688,6 +2781,7 @@ impl ParticleRenderer {
         format: wgpu::TextureFormat,
         assets_root: &std::path::Path,
         texture_atlas: &crate::render::atlas_dynamic::DynamicTextureAtlas,
+        lightmap_layout: &wgpu::BindGroupLayout,
     ) -> Self {
         use wgpu::util::DeviceExt;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2752,7 +2846,8 @@ impl ParticleRenderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Particle Pipeline Layout"),
-            bind_group_layouts: &[&bind_group_layout],
+            // Groupe 0 : atlas/texture + uniforms ; groupe 1 : lightmap 16×16.
+            bind_group_layouts: &[&bind_group_layout, lightmap_layout],
             push_constant_ranges: &[],
         });
         let ubo = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2949,11 +3044,24 @@ impl ParticleRenderer {
         let limit = data.len().min(MAX_PARTICLES);
         let mut normal: Vec<ParticleInstance> = Vec::new();
         let mut items: Vec<ParticleInstance> = Vec::new();
+        // Un seul verrou du monde pour échantillonner `get_light_world` de
+        // toutes les particules (`Particle.getLightColor`).
+        let bound = bound_world();
+        let world_guard = bound.as_ref().and_then(|w| w.lock().ok());
         for d in data.iter().take(limit) {
             let (uv_min, uv_max) = self.instance_uv(d);
             // L'alpha est déjà calculé par `ParticleSystem::render_data`
             // (fondu du feu de camp) : plus de fondu générique inventé.
             let alpha = d.color[3].clamp(0.0, 1.0);
+            let base_light = match world_guard.as_ref() {
+                Some(world) => world.get_light_world(
+                    d.position.x.floor() as i32,
+                    d.position.y.floor() as i32,
+                    d.position.z.floor() as i32,
+                ),
+                None => FULL_SKY,
+            };
+            let packed = particle_light_color(d.kind, d.age01, base_light);
             let instance = ParticleInstance {
                 position: [
                     d.position.x - camera[0],
@@ -2964,6 +3072,10 @@ impl ParticleRenderer {
                 color: [d.color[0], d.color[1], d.color[2], alpha],
                 uv_min,
                 uv_max,
+                light: [
+                    block_light_of(packed) as f32,
+                    sky_light_of(packed) as f32,
+                ],
             };
             // `Item` et `BlockBreak` échantillonnent l'atlas des blocs/items
             // (deuxième bind group) ; les autres restent sur l'atlas de
@@ -4062,5 +4174,124 @@ mod tests {
             best_reuse,
             best_reuse.as_secs_f64() * 1000.0 / 60.0,
         );
+    }
+    /// `Particle.getLightColor` par défaut : la lumière du bloc est conservée.
+    #[test]
+    fn eclairage_par_defaut_conserve_la_lumiere_du_monde() {
+        let base = pack_light(11, 4);
+        for kind in [
+            ParticleKind::Smoke,
+            ParticleKind::CriticalHit,
+            ParticleKind::Note,
+            ParticleKind::Soul,
+            ParticleKind::DrippingWater,
+            ParticleKind::DrippingHoney,
+            ParticleKind::BlockBreak { block_id: 3, u: 1, v: 2 },
+            ParticleKind::Item { item_id: 1, u: 0, v: 0 },
+        ] {
+            assert_eq!(particle_light_color(kind, 0.5, base), base);
+        }
+    }
+
+    /// Surémissions Vanilla : `15728880` (bloc+ciel 15) et `240` (bloc 15 seul).
+    #[test]
+    fn eclairage_plein_bright_et_240_vanilla() {
+        let low = pack_light(0, 0);
+        for kind in [
+            ParticleKind::HugeExplosion,
+            ParticleKind::SweepAttack,
+            ParticleKind::EndRod,
+            ParticleKind::Firework { trail: false, flicker: false, fade: None },
+            ParticleKind::Totem,
+        ] {
+            assert_eq!(
+                particle_light_color(kind, 0.3, low),
+                pack_light(15, 15),
+                "{kind:?} plein bright"
+            );
+        }
+        for kind in [
+            ParticleKind::Shriek,
+            ParticleKind::Vibration,
+            ParticleKind::SculkSoul,
+            ParticleKind::DrippingObsidianTear,
+        ] {
+            assert_eq!(
+                particle_light_color(kind, 0.3, pack_light(12, 9)),
+                pack_light(0, 15),
+                "{kind:?} = 240"
+            );
+        }
+        // LavaParticle : bloc 15, ciel d'origine conservé.
+        assert_eq!(
+            particle_light_color(ParticleKind::Lava, 0.5, pack_light(7, 1)),
+            pack_light(7, 15)
+        );
+    }
+
+    /// `FlameParticle` / `GlowParticle` : montée du blocklight avec l'âge.
+    #[test]
+    fn eclairage_flamme_et_lueur_monte_avec_l_age() {
+        let base = pack_light(10, 3);
+        for kind in [
+            ParticleKind::Flame,
+            ParticleKind::SmallFlame,
+            ParticleKind::SoulFlame,
+            ParticleKind::Glow,
+            ParticleKind::WaxOn,
+            ParticleKind::WaxOff,
+            ParticleKind::ElectricSpark,
+        ] {
+            assert_eq!(
+                particle_light_color(kind, 0.0, base),
+                pack_light(10, 3),
+                "{kind:?} à l'âge 0"
+            );
+            // f = 0,5 → +7 niveaux (int(0.5·15·16)/16 = 7).
+            assert_eq!(
+                particle_light_color(kind, 0.5, base),
+                pack_light(10, 10),
+                "{kind:?} à mi-vie"
+            );
+            // Plafonné à 240 → niveau 15, jamais de dépassement.
+            assert_eq!(
+                particle_light_color(kind, 1.0, base),
+                pack_light(10, 15),
+                "{kind:?} en fin de vie"
+            );
+            assert_eq!(
+                particle_light_color(kind, 2.0, pack_light(10, 14)),
+                pack_light(10, 15)
+            );
+        }
+    }
+
+    /// `PortalParticle` / `EnchantmentTableParticle` : montée du skylight en f⁴.
+    #[test]
+    fn eclairage_portail_et_table_enchantement_monte_le_ciel() {
+        let base = pack_light(4, 9);
+        for kind in [
+            ParticleKind::Enchantment,
+            ParticleKind::Portal,
+            ParticleKind::ReversePortal,
+        ] {
+            assert_eq!(particle_light_color(kind, 0.0, base), base);
+            // f = 0,5 → f⁴ = 0,0625 → int(0.0625·240)/16 = 0 niveau ajouté.
+            assert_eq!(
+                particle_light_color(kind, 0.5, base),
+                pack_light(4, 9),
+                "{kind:?} à mi-vie"
+            );
+            // f = 1 → +15 niveaux de ciel, plafonné à 15, bloc inchangé.
+            assert_eq!(
+                particle_light_color(kind, 1.0, base),
+                pack_light(15, 9),
+                "{kind:?} en fin de vie"
+            );
+            assert_eq!(
+                particle_light_color(kind, 1.0, pack_light(14, 2)),
+                pack_light(15, 2)
+            );
+        }
     }
 }

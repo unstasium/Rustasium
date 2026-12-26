@@ -6,7 +6,9 @@
 // caméra ; `mvp` vaut `mvp · T(caméra)`, d'où aucune grande coordonnée f32.
 //
 // Texture : atlas des `assets/minecraft/textures/particle/*.png` ; couleur et
-// alpha viennent de `ParticleRenderData` (fondu de fin de vie).
+// alpha viennent de `ParticleRenderData` (fondu de fin de vie). L'éclairage
+// échantillonne la `LightTexture` 16×16 (`@group(1)`, comme le shader monde et
+// les entités) avec la lumière packée de `Particle.getLightColor`.
 
 struct ParticleUniforms {
     mvp: mat4x4<f32>,
@@ -22,6 +24,9 @@ struct ParticleUniforms {
 @group(0) @binding(0) var particle_texture: texture_2d<f32>;
 @group(0) @binding(1) var particle_sampler: sampler;
 @group(0) @binding(2) var<uniform> u: ParticleUniforms;
+// Lightmap 16×16 (`LightTexture` 1.20.1) : x = block_light, y = sky_light.
+@group(1) @binding(0) var lightmap_tex: texture_2d<f32>;
+@group(1) @binding(1) var lightmap_sampler: sampler;
 
 struct VertexInput {
     @location(0) corner: vec2<f32>,
@@ -31,6 +36,7 @@ struct VertexInput {
     @location(3) color: vec4<f32>,
     @location(4) uv_min: vec2<f32>,
     @location(5) uv_max: vec2<f32>,
+    @location(6) light: vec2<f32>,
 }
 
 struct VertexOutput {
@@ -38,6 +44,7 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) camera_dist: f32,
+    @location(3) light: vec2<f32>,
 }
 
 @vertex
@@ -53,6 +60,7 @@ fn vs_main(model: VertexInput) -> VertexOutput {
     );
     out.color = model.color;
     out.camera_dist = length(model.position);
+    out.light = model.light;
     return out;
 }
 
@@ -62,7 +70,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (tex.a < 0.02) {
         discard;
     }
-    let color = tex * input.color;
+    let light = textureSample(
+        lightmap_tex,
+        lightmap_sampler,
+        vec2<f32>((input.light.x + 0.5) / 16.0, (input.light.y + 0.5) / 16.0),
+    ).rgb;
+    let color = tex * input.color * vec4<f32>(light, 1.0);
     let span = max(u.fog_end - u.fog_start, 1e-3);
     let fog_factor = clamp((input.camera_dist - u.fog_start) / span, 0.0, 1.0);
     let rgb = mix(color.rgb, u.fog_color.rgb, fog_factor);

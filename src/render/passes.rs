@@ -1456,6 +1456,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
+            render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
             self.particle_renderer.draw(&mut render_pass);
         }
         entity_encode += entity_pass_start.elapsed();

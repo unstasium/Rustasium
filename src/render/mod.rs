@@ -972,8 +972,14 @@ impl Renderer {
         let debug_lines = debug::DebugLineRenderer::new(&device, config.format);
         let lightning = lightning::LightningRenderer::new(&device, config.format);
         let particles = particles::ParticleSystem::default();
-        let particle_renderer =
-            particles::ParticleRenderer::new(&device, &queue, config.format, assets_root, &atlas);
+        let particle_renderer = particles::ParticleRenderer::new(
+            &device,
+            &queue,
+            config.format,
+            assets_root,
+            &atlas,
+            &lightmap_bind_group_layout,
+        );
         let shadows = shadows::ShadowRenderer::new(&device, &queue, config.format, assets_root);
         let overlay = overlay::OverlayRenderer::new(
             &device,
