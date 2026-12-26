@@ -171,22 +171,32 @@ pub fn property(state: u16, name: &str) -> Option<&'static str> {
 /// pas pour ce bloc.
 pub fn state_with_over(state: u16, props: &[(&str, &str)]) -> Option<u16> {
     let block = block_of_state(state);
-    let mut pairs: Vec<(String, String)> = state_properties(state).to_vec();
-    if pairs.is_empty() {
-        // Bloc sans propriétés (ou registre absent) : repli sur `state_with`.
+    let Some(reg) = REGISTRY.get() else {
+        return state_with(block, props);
+    };
+    let Some(def) = reg.blocks_by_id.get(block as usize).and_then(|d| d.as_ref()) else {
+        return state_with(block, props);
+    };
+    if def.properties.is_empty() {
         return state_with(block, props);
     }
-    for (name, value) in props {
-        match pairs.iter_mut().find(|(n, _)| n == *name) {
-            Some(pair) => pair.1 = (*value).to_string(),
-            None => return None,
-        }
+    if state < def.min_state || state > def.max_state {
+        return state_with(block, props);
     }
-    let refs: Vec<(&str, &str)> = pairs
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    state_with(block, &refs)
+    // Décode les indices courants directement depuis l'offset d'état
+    // (encodage mixte Prismarine), sans passer par les chaînes de propriétés.
+    let mut indices = vec![0usize; def.properties.len()];
+    let mut data = (state - def.min_state) as u32;
+    for i in (0..def.properties.len()).rev() {
+        let n = def.properties[i].num_values.max(1) as u32;
+        indices[i] = (data % n) as usize;
+        data /= n;
+    }
+    for (name, value) in props {
+        let i = def.properties.iter().position(|p| p.name == *name)?;
+        indices[i] = def.properties[i].index_of(value)?;
+    }
+    Some(def.encode(&indices))
 }
 
 /// Toutes les propriétés d'un état : `&[(nom, valeur)]` dans l'ordre de

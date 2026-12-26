@@ -292,7 +292,7 @@ impl GreedyMesher {
 /// bordure de chunk se connecte donc correctement par tag, mais la variante
 /// exacte d'un voisin orienté (barrière de clôture) n'est pas connue.
 fn virtual_state(ctx: &MeshCtx, x: usize, y: usize, z: usize, state: u16) -> u16 {
-    if block_model::connect_family(block_of_state(state)).is_none() {
+    if block_model::state_connect_family(state).is_none() {
         return state;
     }
     block_model::connected_state(state, |dx, dy, dz| {

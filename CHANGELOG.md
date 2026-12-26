@@ -1,5 +1,37 @@
 ## [Unreleased]
 
+### Moteur : collisions — tables denses d'états, `connected_state` sans allocation et `state_with_over` rapide
+- **Tables denses de collision** (`physics/collision.rs`) :
+  `STATE_COLLISION_BOXES` précalcule une fois par état la tranche `'static` des
+  boîtes (`block_collision_boxes_for_state` n'appelle plus `block_of_state` +
+  `block_by_id` + `state_index` + cas neige à chaque voxel balayé) ;
+  `block_collision_boxes_for_state_at` consulte `state_connect_family` (table
+  dense `état → ConnectFamily`) au lieu de refaire `block_of_state` +
+  `connect_family` (`block_name` + suffixes) par voxel. Repli direct si le
+  registre n'est pas installé ou change de taille.
+- **`connected_state` sans allocation** (`world/block_model.rs`,
+  `world/mesher/models.rs`) : table dense `état → famille` partagée par le
+  mesher et les collisions ; les tableaux de propriétés
+  (`north`/`east`/`south`/`west`/`up`) sont empilés au lieu d'allouer un `Vec`
+  par appel.
+- **`state_with_over` sans chaînes** (`world/block/registry.rs`) : les indices
+  de propriétés de l'état courant sont décodés directement depuis l'offset
+  d'état (encodage mixte Prismarine) puis surchargés par indice — plus de
+  clonage de `Vec<(String, String)>` ni de reconstruction de références à
+  chaque changement de connexion ou de propriété.
+- **Mesure reproductible** (`bench_collision_marche_et_obstacles`, 200 000
+  `resolve_collision` sur terrain plat + dalle/escalier/barrière/muret) :
+  **178,73 ms → 107,03 ms (×1,67)** ; étapes intermédiaires mesurées : tables
+  denses ×1,15 (156,01 ms), déballage de `state_with_over` ×1,46 (107,03 ms).
+  Une capture de grille de chunks par balayage a été testée puis rejetée
+  (162,76 ms : copie + allocation plus coûteuses que les verrous de chunk sur
+  les petites boîtes de balayage).
+- **Tests** : `tables_denses_collision_et_connexions_equivalentes` (équivalence
+  exacte avec le calcul direct pour tous les états du registre),
+  `state_with_over_fidele_sur_plusieurs_blocs` ; suites
+  `physics::collision::tests` (20 verts + 1 ignoré), `world::block_model` (16),
+  `world::block::` (177) vertes.
+
 ### Livres : édition (`BookEditScreen`) et lecture en main (`BookViewScreen`)
 - **Édition d'un livre modifiable** (`ui/screens/book.rs`, `app/containers.rs`,
   `app/keyboard.rs`) : portage de `WritableBookItem.use` →

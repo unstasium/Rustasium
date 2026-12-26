@@ -484,6 +484,31 @@ pub fn connect_family(block_id: u16) -> Option<ConnectFamily> {
     }
 }
 
+/// Table dense `état → famille à connexions` (`ConnectFamily`) : évite
+/// `block_of_state` + `block_name` (suffixes `_fence`/`_wall`/`_pane`) à chaque
+/// voxel du mesher et des collisions.
+static STATE_CONNECT_FAMILY: std::sync::OnceLock<Vec<Option<ConnectFamily>>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+pub fn state_connect_family(state: u16) -> Option<ConnectFamily> {
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        return connect_family(block_of_state(state));
+    }
+    let table = STATE_CONNECT_FAMILY.get_or_init(|| {
+        (0..count)
+            .map(|s| connect_family(block_of_state(s as u16)))
+            .collect()
+    });
+    if table.len() == count {
+        if let Some(&family) = table.get(state as usize) {
+            return family;
+        }
+    }
+    connect_family(block_of_state(state))
+}
+
 /// Face opposée (le voisin nous tourne sa face opposée à la direction qui mène
 /// à lui).
 fn opposite(dir: Face) -> Face {
@@ -865,10 +890,10 @@ pub fn connected_state<F>(state: u16, neighbor: F) -> u16
 where
     F: Fn(i32, i32, i32) -> u16,
 {
-    let block = block_of_state(state);
-    let Some(family) = connect_family(block) else {
+    let Some(family) = state_connect_family(state) else {
         return state;
     };
+    let block = block_of_state(state);
 
     // Connexions horizontales : `updateShape` de chaque famille.
     let dirs = [Face::North, Face::East, Face::South, Face::West];
@@ -884,13 +909,14 @@ where
         };
     }
 
+    let b = |c: bool| if c { "true" } else { "false" };
     if family != ConnectFamily::Wall {
-        let names = ["north", "east", "south", "west"];
-        let props: Vec<(&str, &str)> = names
-            .iter()
-            .zip(conn)
-            .map(|(n, c)| (*n, if c { "true" } else { "false" }))
-            .collect();
+        let props = [
+            ("north", b(conn[0])),
+            ("east", b(conn[1])),
+            ("south", b(conn[2])),
+            ("west", b(conn[3])),
+        ];
         return set_props_if_changed(state, &props);
     }
 
@@ -938,12 +964,12 @@ where
         }
     };
 
-    let props: Vec<(&str, &str)> = vec![
+    let props = [
         ("north", sides[0]),
         ("east", sides[1]),
         ("south", sides[2]),
         ("west", sides[3]),
-        ("up", if up { "true" } else { "false" }),
+        ("up", b(up)),
     ];
     set_props_if_changed(state, &props)
 }

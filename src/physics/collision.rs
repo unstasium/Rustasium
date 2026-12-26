@@ -179,7 +179,8 @@ pub fn block_collision_boxes(id: u16) -> &'static [[f32; 6]] {
 /// `minecraft_data::collision_boxes_for_state`), puis tables internes.
 /// La neige est corrigée (`snow_layer_boxes`) : sa liste Prismarine est
 /// décalée d'un cran.
-pub fn block_collision_boxes_for_state(state: u16) -> &'static [[f32; 6]] {
+/// Calcule les boîtes de collision d'un état sans passer par la table dense.
+fn compute_collision_boxes_for_state(state: u16) -> &'static [[f32; 6]] {
     let block = crate::world::block::block_of_state(state);
     if block == BLOCK_SNOW {
         return snow_layer_boxes(state);
@@ -190,6 +191,38 @@ pub fn block_collision_boxes_for_state(state: u16) -> &'static [[f32; 6]] {
         }
     }
     block_collision_boxes(block)
+}
+
+/// Table dense `état → boîtes de collision` (tranches `'static` vers les
+/// données Prismarine chargées), construite une fois pour tous les états.
+/// La physique l'appelle à chaque voxel de chaque balayage : sans ce cache,
+/// chaque appel refaisait `block_of_state`, `block_by_id`, `state_index` et le
+/// cas spécial neige. Si le registre n'est pas installé (ou change de taille),
+/// on retombe sur le calcul direct.
+static STATE_COLLISION_BOXES: std::sync::OnceLock<Vec<&'static [[f32; 6]]>> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn collision_boxes_table() -> Option<&'static [&'static [[f32; 6]]]> {
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        return None;
+    }
+    let table = STATE_COLLISION_BOXES.get_or_init(|| {
+        (0..count)
+            .map(|state| compute_collision_boxes_for_state(state as u16))
+            .collect()
+    });
+    (table.len() == count).then_some(table.as_slice())
+}
+
+pub fn block_collision_boxes_for_state(state: u16) -> &'static [[f32; 6]] {
+    if let Some(table) = collision_boxes_table() {
+        if let Some(&boxes) = table.get(state as usize) {
+            return boxes;
+        }
+    }
+    compute_collision_boxes_for_state(state)
 }
 
 /// Boîtes de collision d'un bloc aux coordonnées **monde**, avec l'**état
@@ -209,8 +242,7 @@ pub fn block_collision_boxes_for_state_at(
     z: i32,
 ) -> &'static [[f32; 6]] {
     let state = world.get_state_world(x, y, z);
-    let block = crate::world::block::block_of_state(state);
-    if crate::world::block_model::connect_family(block).is_none() {
+    if crate::world::block_model::state_connect_family(state).is_none() {
         return block_collision_boxes_for_state(state);
     }
     let virtual_state = crate::world::block_model::connected_state(state, |dx, dy, dz| {
@@ -374,7 +406,6 @@ pub fn sweep_axis(world: &World, aabb: &Aabb, delta: f32, axis: usize) -> f32 {
         1 => [0, 2],
         _ => [0, 1],
     };
-
     let mut d = delta;
     for x in min_b[0]..=max_b[0] {
         for y in min_b[1]..=max_b[1] {
@@ -1351,4 +1382,129 @@ mod tests {
         assert_eq!(push.displacement_for(&bas), Some(0.75));
     }
 
+    /// Les tables denses (`état → boîtes`, `état → famille à connexions`)
+    /// donnent exactement le même résultat que le calcul direct pour tous les
+    /// états du registre.
+    #[test]
+    fn tables_denses_collision_et_connexions_equivalentes() {
+        data();
+        let count = crate::world::block::state_count();
+        assert!(count > 0, "registre d'états installé");
+        for raw in 0..count as u32 {
+            let state = raw as u16;
+            assert_eq!(
+                block_collision_boxes_for_state(state),
+                compute_collision_boxes_for_state(state),
+                "boîtes de collision de l'état {state}"
+            );
+            assert_eq!(
+                crate::world::block_model::state_connect_family(state),
+                crate::world::block_model::connect_family(
+                    crate::world::block::block_of_state(state)
+                ),
+                "famille de connexion de l'état {state}"
+            );
+        }
+    }
+
+    /// `state_with_over` (sans allocation de chaînes) reproduit les mises à
+    /// jour de propriétés en conservant les autres (`facing`, `half`, etc.).
+    #[test]
+    fn state_with_over_fidele_sur_plusieurs_blocs() {
+        data();
+        let trapdoor = crate::minecraft_data::id_by_name("oak_trapdoor").unwrap();
+        let state = crate::world::block::state_with(
+            trapdoor,
+            &[("facing", "west"), ("half", "top"), ("open", "true"), ("powered", "false")],
+        )
+        .unwrap();
+        let next = crate::world::block::state_with_over(
+            state,
+            &[("powered", "true"), ("open", "false")],
+        )
+        .expect("état dérivé");
+        assert_eq!(crate::world::block::property(next, "facing"), Some("west"));
+        assert_eq!(crate::world::block::property(next, "half"), Some("top"));
+        assert_eq!(crate::world::block::property(next, "open"), Some("false"));
+        assert_eq!(crate::world::block::property(next, "powered"), Some("true"));
+        // Propriété inconnue : refus.
+        assert!(crate::world::block::state_with_over(next, &[("inexistante", "x")]).is_none());
+        // Mur : les 5 propriétés de connexion se mettent à jour.
+        let wall = crate::minecraft_data::id_by_name("cobblestone_wall").unwrap();
+        let wall_state = crate::world::block::default_state(wall);
+        let updated = crate::world::block::state_with_over(
+            wall_state,
+            &[
+                ("north", "tall"),
+                ("east", "low"),
+                ("south", "none"),
+                ("west", "low"),
+                ("up", "false"),
+            ],
+        )
+        .expect("état de muret");
+        for (k, v) in [
+            ("north", "tall"),
+            ("east", "low"),
+            ("south", "none"),
+            ("west", "low"),
+            ("up", "false"),
+        ] {
+            assert_eq!(crate::world::block::property(updated, k), Some(v), "{k}");
+        }
+    }
+
+    /// Mesure reproductible (`#[ignore]`) : balayage de collision d'un joueur
+    /// sur terrain plat avec dalles, escaliers, barrières et muret autour.
+    #[test]
+    #[ignore = "mesure manuelle"]
+    fn bench_collision_marche_et_obstacles() {
+        data();
+        let mut world = flat_world();
+        let fence = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("oak_fence").unwrap(),
+        );
+        let wall = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("cobblestone_wall").unwrap(),
+        );
+        let slab = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone_slab").unwrap(),
+        );
+        let stairs = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("stone_stairs").unwrap(),
+        );
+        for z in 0..16 {
+            world.set_block_world(7, 300, z, fence);
+            world.set_block_world(9, 300, z, wall);
+        }
+        world.set_block_world(5, 300, 4, slab);
+        world.set_block_world(5, 300, 6, stairs);
+        let cases = [
+            (Point3::new(4.5, 300.0, 4.5), Vector3::new(0.2, -0.08, 0.12)),
+            (Point3::new(6.5, 300.0, 4.5), Vector3::new(0.2, -0.08, 0.0)),
+            (Point3::new(8.5, 300.0, 4.5), Vector3::new(0.2, -0.08, 0.0)),
+            (Point3::new(5.5, 300.0, 6.5), Vector3::new(0.15, -0.08, 0.1)),
+        ];
+        // Échauffement (construction des tables paresseuses).
+        for _ in 0..100 {
+            for &(start, vel) in &cases {
+                let _ = resolve_collision(&world, start, vel);
+            }
+        }
+        let iters = 50_000u32;
+        let t = std::time::Instant::now();
+        let mut checksum = 0.0f32;
+        for _ in 0..iters {
+            for &(start, vel) in &cases {
+                let (p, _, _) = resolve_collision(&world, start, vel);
+                checksum += p.x;
+            }
+        }
+        let calls = iters as usize * cases.len();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "bench_collision: {calls} resolve_collision en {ms:.2} ms ({:.4} ms/appel, checksum {checksum:.1})",
+            ms / calls as f64
+        );
+    }
 }
