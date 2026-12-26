@@ -491,6 +491,11 @@ impl Chunk {
     /// Lecture d'un état de voxel par index linéaire (via la palette)
     #[inline]
     fn get_at(&self, i: usize) -> u16 {
+        // Section homogène (palette à une seule entrée, ex. air/stone plein) :
+        // inutile d'aller lire l'index.
+        if self.palette.len() == 1 {
+            return self.palette[0];
+        }
         match &self.indices16 {
             Some(indices16) => self.palette[indices16[i] as usize],
             None => self.palette[self.indices[i] as usize],

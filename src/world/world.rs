@@ -11,12 +11,66 @@ use crate::world::poi::{PoiManager, PoiType};
 use cgmath::Point3;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 /// Clé de chunk (chunk_x, chunk_z)
 pub type ChunkKey = (i32, i32);
+
+/// Hasher rapide (style FxHash) pour la table `World::chunks`, clé entière
+/// `(i32, i32)` : remplace SipHash sur le chemin d'accès bloc le plus chaud
+/// (`get_state_world`/`get_block_world`/`get_light_world`, physique, rendu,
+/// LOD). Aucun usage cryptographique : seulement des clés de chunk internes.
+#[derive(Default)]
+pub struct ChunkHasher {
+    hash: u64,
+}
+
+impl ChunkHasher {
+    #[inline]
+    fn add(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value)
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for ChunkHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.hash;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add(u64::from(i as u32));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+/// Table `World::chunks` (`ChunkHasher` au lieu du SipHash par défaut).
+pub type ChunkMap =
+    HashMap<ChunkKey, Arc<Mutex<Chunk>>, BuildHasherDefault<ChunkHasher>>;
 
 /// Taille verticale d'une section de rendu/mesh.
 pub const SECTION_SIZE: usize = 16;
@@ -248,7 +302,7 @@ pub struct EggSpawn {
 }
 
 pub struct World {
-    pub chunks: HashMap<ChunkKey, Arc<Mutex<Chunk>>>,
+    pub chunks: ChunkMap,
     pub meshes: HashMap<ChunkKey, Arc<Mutex<Option<GreedyMesh>>>>,
     /// Dimension du monde (P7) : pilote les paramètres de génération
     /// (`noise_settings`), le stockage (`saves::dimension_path`) et les effets
@@ -742,7 +796,7 @@ impl World {
             flat_layers: None,
             custom_dimension: false,
             java_world: None,
-            chunks: HashMap::new(),
+            chunks: ChunkMap::default(),
             meshes: HashMap::new(),
             mesh_revisions: HashMap::new(),
             section_meshes: HashMap::new(),
@@ -2327,7 +2381,7 @@ impl World {
 
         let mut old_state = 0u16;
         let mut light_ready = false;
-        let edited = match self.get_chunk(chunk_x, chunk_z) {
+        let edited = match self.chunks.get(&(chunk_x, chunk_z)) {
             Some(chunk_arc) => match chunk_arc.lock() {
                 Ok(mut chunk) => {
                     old_state = chunk.get_state(lx, y as usize, lz);
@@ -2386,7 +2440,7 @@ impl World {
             self.update_light_on_edit(x, y, z, old_state, state);
             // La lumière est de nouveau exacte : `Chunk::set_state` avait posé
             // `light_stale`, l'incrémental l'a résorbé.
-            if let Some(arc) = self.chunks.get(&(chunk_x, chunk_z)).cloned() {
+            if let Some(arc) = self.chunks.get(&(chunk_x, chunk_z)) {
                 if let Ok(mut chunk) = arc.lock() {
                     chunk.clear_light_stale();
                 }
@@ -2643,7 +2697,7 @@ impl World {
         let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
         let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
 
-        if let Some(chunk_arc) = self.get_chunk(chunk_x, chunk_z) {
+        if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
             if let Ok(chunk) = chunk_arc.lock() {
                 return chunk.get_block(lx, y as usize, lz);
             }
@@ -2659,7 +2713,7 @@ impl World {
         let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
         let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
 
-        if let Some(chunk_arc) = self.get_chunk(chunk_x, chunk_z) {
+        if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
             if let Ok(chunk) = chunk_arc.lock() {
                 return chunk.get_state(lx, y as usize, lz);
             }
@@ -2680,7 +2734,7 @@ impl World {
         let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
         let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
         let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
-        if let Some(chunk_arc) = self.get_chunk(chunk_x, chunk_z) {
+        if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
             if let Ok(chunk) = chunk_arc.lock() {
                 return chunk.get_light(lx, y as usize, lz);
             }
@@ -5831,8 +5885,72 @@ mod tests {
             }
             other => panic!("coffre attendu, obtenu {other:?}"),
         }
-        block_entity::clear_registry();
+         block_entity::clear_registry();
         block_entity::clear_pending_chest_loot();
         template::clear_pending_block_entities();
+    }
+
+    #[test]
+    fn chunk_hasher_stable_et_distinct_sur_cles_voisines() {
+        use std::hash::{Hash, Hasher};
+        let h = |k: ChunkKey| {
+            let mut hasher = ChunkHasher::default();
+            k.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(h((0, 0)), h((0, 0)));
+        assert_eq!(h((-1, 2)), h((-1, 2)));
+        assert_ne!(h((0, 0)), h((0, 1)));
+        assert_ne!(h((0, 0)), h((1, 0)));
+        assert_ne!(h((1, 1)), h((0, 0)));
+    }
+
+    /// **Bench (ignoré)** : accès `get_state_world` / `get_block_world` sur
+    /// une zone chargée (simulation des scans physiques/rendu/LOD).
+    /// `cargo test --bin minecraft_rs --profile test bench_acces_bloc_monde -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_acces_bloc_monde() {
+        assert!(crate::minecraft_data::init());
+        let mut world = World::with_seed(42);
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                let arc = Arc::new(Mutex::new(Chunk::new(cx, cz)));
+                {
+                    let mut c = arc.lock().unwrap();
+                    for x in 0..16 {
+                        for z in 0..16 {
+                            for y in 0..80 {
+                                c.set_block(x, y, z, if y < 60 { 1 } else { 0 });
+                            }
+                        }
+                    }
+                }
+                world.chunks.insert((cx, cz), arc);
+            }
+        }
+        let mut acc = 0u64;
+        let n = 2_000_000usize;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let x = (i as i32 % 80) - 40;
+            let z = ((i as i32 / 80) % 80) - 40;
+            let y = (i as i32 % 90) - 5;
+            acc = acc.wrapping_add(u64::from(world.get_state_world(x, y, z)));
+        }
+        let ms_state = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        for i in 0..n {
+            let x = (i as i32 % 80) - 40;
+            let z = ((i as i32 / 80) % 80) - 40;
+            let y = (i as i32 % 90) - 5;
+            acc = acc.wrapping_add(u64::from(world.get_block_world(x, y, z)));
+        }
+        let ms_block = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[ACCES-BLOC] {n} get_state_world : {ms_state:.2} ms ({:.1} ns/appel), get_block_world : {ms_block:.2} ms ({:.1} ns/appel), acc={acc}",
+            ms_state * 1e6 / n as f64,
+            ms_block * 1e6 / n as f64
+        );
     }
 }
