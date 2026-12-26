@@ -80,7 +80,7 @@ pub fn has_line_of_sight(world: &World, from: Vector3<f32>, to: Vector3<f32>) ->
 
 /// Point candidat `DefaultRandomPos.getPos(mob, horizontal, vertical)` :
 /// distance horizontale ∈ [min, range], hauteur ∈ ±vertical.
-fn random_candidate(
+pub(crate) fn random_candidate(
     from: Vector3<f32>,
     rng: &mut u32,
     range: f32,

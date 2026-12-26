@@ -50,7 +50,10 @@
 //      activité `Hide`, lit à ≤ 32 blocs, compteur d'incrément à ≤ 3 blocs,
 //      sortie à `heard + 300 <= now` ou après 300 ticks ;
 //   5. **social** : cible `Socialize` posée par `villager_social_tick`
-//      (`TradeWithVillager`/`InteractWith`, arrêt à 2) ;
+//      (`TradeWithVillager`/`InteractWith`, arrêt à 2) ; packages MEET/PLAY
+//      inter-mobs : `SocializeAtBell` (1/100, cloche < 4, approche 0.3 arrêt
+//      1) et `PlayTagWithOtherKids` (bébés, 1/10, poursuite 0.6 / fuite
+//      `LandRandomPos(20, 8)` dans le village, repli `VillageBoundRandomStroll`) ;
 //   6. **item voulu** (`GoToWantedItem`) : `NEAREST_VISIBLE_WANTED_ITEM` à
 //      ≤ 4 blocs et aucune cible → regarde et marche à 0.5 ;
 //   7. **POI / profession** : `ValidateNearbyPoi` (16 blocs),
@@ -71,7 +74,15 @@
 //   - `TradeWithVillager` (packages MEET/IDLE) : approche mutuelle 0.5
 //     (`Socialize`, portée 8, arrêt 2), puis `trade_with_villager` (potins,
 //     moitié de nourriture en excès, blé > 32 pour un fermier, objets
-//     demandés par l'autre métier).
+//     demandés par l'autre métier) ; `INTERACTION_TARGET` posé par
+//     `SocializeAtBell`/`PlayTagWithOtherKids` est respecté et validé
+//     (cible villageoise vivante et visible) ;
+//   - `SocializeAtBell` (MEET) et `PlayTagWithOtherKids` (PLAY des bébés)
+//     tournent dans la même passe (le tick d'un mob ne voit pas les autres),
+//     avec le capteur `VillagerBabiesSensor` reconstruit à la volée (AABB
+//     gonflée de 16 + ligne de vue) ; `StrollToPoiList` (`SECONDARY_JOB_SITE`,
+//     tirage d'un POI secondaire, établi à < 6 blocs, 0.5 arrêt 1, compteur
+//     +100 ticks) tourne dans le package WORK de `run_brain`.
 //   - `NearestItemSensor` (`assign_villager_wanted_items`) et
 //     `InventoryCarrier.pickUpItem` (`villager_pickup_items`, AABB gonflée
 //     (1, 0, 1), `mobGriefing` requis) tournent aussi dans `app::mobs`.
@@ -102,13 +113,20 @@
 //
 // ## Écarts documentés
 //
-//   - pas de `Brain` : `RunOne` pondéré reste approximé par l'ordre fixe
-//     récolte puis poudre d'os (les poids 2/4 du fermier, 5/7 des autres et
-//     les strolling `RunOne` ne sont pas tirés au sort) ; `SocializeAtBell`,
-//     `PlayTagWithOtherKids`, `InteractWith` bébés et
-//     `StrollToPoiList` (SECONDARY_JOB_SITE) ne sont pas portés ; pas de
+//   - pas de `Brain` : `RunOne` pondéré reste approximé par un ordre fixe
+//     (récolte, poudre d'os, établi, strolling ; les poids 2/4/5/7/... ne
+//     sont pas tirés au sort) ; `SocializeAtBell`, `PlayTagWithOtherKids`,
+//     `StrollToPoiList` sont portés, mais restent non portés `InteractWith`
+//     bébés/adultes (`INTERACTION_TARGET` générique hors reproduction/cloche)
+//     et chats, `JumpOnBed`, `SetWalkTargetFromLookTarget` et le repli
+//     pondéré exact du `RunOne` PLAY (errance 0.5 en attendant) ; pas de
 //     `VillageManager`/sections ni de capteur `GolemSensor` (golem géré par
-//     `app::mobs`) ;
+//     `app::mobs`) ; `isVillage` de `PlayTagWithOtherKids` est approximé par
+//     un POI de village occupé dans la section courante ou une section
+//     adjacente (pas de `DistanceTracker`), `LandRandomPos.getPos` par un
+//     tirage 10×10 avec stabilité/eau/malus (sans `GoalUtils.mobRestricted`),
+//     les égalités de `checkHowManyChasersEachFriendHas` sont départagées
+//     par uid et `EntityTracker` est actualisé à la passe sociale ;
 //   - `VillagerMakeLove` est porté par la passe inter-mobs
 //     `villager_breeding_tick` (`app::mobs` après `villager_social_tick`) :
 //     appariement `InteractWith` (IDLE, 8 blocs, ligne de vue), regard/marche
@@ -806,6 +824,29 @@ pub const MEET_WALK_TIMEOUT: i32 = 200;
 /// `StrollAroundPoi.create(MEETING_POINT, 0.4F, 40)` : le villageois doit
 /// rester à ≤ 40 blocs de la cloche pour flâner.
 pub const MEET_STROLL_RADIUS: f64 = 40.0;
+/// `SocializeAtBell` : `nextInt(100) == 0`, cloche à < 4 blocs, cible
+/// villageoise visible à ≤ 32 (distance²), approche 0.3 arrêt 1.
+pub const SOCIALIZE_AT_BELL_CHANCE: u32 = 100;
+pub const SOCIALIZE_AT_BELL_BELL_RANGE_SQ: f64 = 16.0;
+pub const SOCIALIZE_AT_BELL_TARGET_RANGE_SQ: f64 = 32.0;
+pub const SOCIALIZE_AT_BELL_SPEED: f32 = 0.3;
+pub const SOCIALIZE_AT_BELL_STOP_DISTANCE: f32 = 1.0;
+/// `StrollToPoiList.create(SECONDARY_JOB_SITE, 0.5F, 1, 6, JOB_SITE)` :
+/// tirage d'un POI secondaire, établi à < 6 blocs (centre), intervalle 100.
+pub const STROLL_TO_POI_LIST_SPEED: f32 = ACTIVITY_SPEED_MODIFIER;
+pub const STROLL_TO_POI_LIST_STOP_DISTANCE: i32 = 1;
+pub const STROLL_TO_POI_LIST_JOB_DISTANCE: f64 = 6.0;
+pub const STROLL_TO_POI_LIST_INTERVAL: i64 = 100;
+/// `PlayTagWithOtherKids` : 1/10 par tick, fuite `LandRandomPos(20, 8)`,
+/// poursuite 0.6 arrêt 1, au plus 5 poursuivants par cible.
+pub const PLAY_TAG_CHANCE: u32 = 10;
+pub const PLAY_TAG_FLEE_XZ: f32 = 20.0;
+pub const PLAY_TAG_FLEE_Y: i32 = 8;
+pub const PLAY_TAG_SPEED: f32 = 0.6;
+pub const PLAY_TAG_STOP_DISTANCE: f32 = 1.0;
+pub const PLAY_TAG_MAX_CHASERS: u32 = 5;
+/// `NearestLivingEntitySensor` (`VillagerBabiesSensor`) : AABB gonflée de 16.
+pub const VILLAGER_SENSOR_RANGE: f32 = 16.0;
 /// `VillageBoundRandomStroll` : `MAX_XZ_DIST` 10, `MAX_Y_DIST` 7.
 pub const WANDER_RADIUS: f32 = 10.0;
 pub const WANDER_Y: i32 = 7;
@@ -1125,6 +1166,14 @@ pub enum VillagerMoveGoal {
     Hide,
     /// `VillagerMakeLove` (`lockGazeAndWalkToEachOther`, vitesse 0.5).
     Breeding,
+    /// `SocializeAtBell` (approche 0.3, arrêt 1).
+    SocializeBell,
+    /// `PlayTagWithOtherKids` (poursuite 0.6, arrêt 1).
+    Play,
+    /// `PlayTagWithOtherKids` (fuite `LandRandomPos`, 0.6, arrêt 1).
+    PlayFlee,
+    /// `StrollToPoiList` (`SECONDARY_JOB_SITE`, vitesse 0.5, arrêt 1).
+    SecondaryJobSite,
 }
 
 /// Type de particule de villageois différée vers l'app (`HAPPY_VILLAGER`).
@@ -1332,6 +1381,9 @@ pub struct VillagerState {
     pub last_job_stroll: i64,
     /// `StrollToPoi` (établi) : dernière cible de marche vers l'établi.
     pub last_stroll_to_job: i64,
+    /// `StrollToPoiList` : tick avant lequel on ne re-tire pas de POI
+    /// secondaire (`MutableLong` Vanilla, `now > last`).
+    pub last_stroll_to_secondary: i64,
     /// `StrollAroundPoi` (cloche) : dernier flânage.
     pub last_meet_stroll: i64,
     /// `Mob.ambientSoundTime` (`getAmbientSoundInterval` = 80).
@@ -1417,6 +1469,9 @@ pub struct VillagerState {
     /// `MemoryModuleType.BREED_TARGET` (non persistée en NBT, sans codec
     /// Vanilla) : uid stable du partenaire de `VillagerMakeLove`.
     pub breed_target: Option<u64>,
+    /// `MemoryModuleType.INTERACTION_TARGET` : uid stable de la cible
+    /// d'interaction (`SocializeAtBell`, `PlayTagWithOtherKids`).
+    pub interaction_target: Option<u64>,
     /// `VillagerMakeLove.birthTimestamp` : tick de naissance si le
     /// comportement est en cours (`None` = arrêté).
     pub breed_birth_time: Option<i64>,
@@ -1464,6 +1519,7 @@ impl VillagerState {
             last_worked_at_poi: 0,
             last_job_stroll: 0,
             last_stroll_to_job: 0,
+            last_stroll_to_secondary: 0,
             last_meet_stroll: 0,
             ambient_sound_time: 0,
             next_home_scan: 0,
@@ -1503,6 +1559,7 @@ impl VillagerState {
             food_level: 0,
             breed_target: None,
             breed_birth_time: None,
+            interaction_target: None,
             look_target: None,
         }
     }
@@ -4860,6 +4917,483 @@ fn social_eligible(mob: &Mob) -> bool {
         })
 }
 
+/// Un villageois `target` est-il dans le champ du capteur
+/// `NearestLivingEntitySensor` (AABB gonflée de 16) et visible (ligne de
+/// vue des yeux) du villageois `observer` ?
+fn villager_visible(world: &World, observer: &Mob, target: &Mob, range: f32) -> bool {
+    if observer.uid == target.uid {
+        return false;
+    }
+    let dx = (target.position.x - observer.position.x).abs();
+    let dz = (target.position.z - observer.position.z).abs();
+    let dy = (target.position.y - observer.position.y).abs();
+    let hx = range + (observer.width() + target.width()) * 0.5;
+    let hy = range + observer.height() + target.height();
+    if dx > hx || dz > hx || dy > hy {
+        return false;
+    }
+    crate::entity::ai::behaviors::has_line_of_sight(
+        world,
+        observer.eye_position(),
+        target.eye_position(),
+    )
+}
+
+/// Package PLAY actif pour `PlayTagWithOtherKids` (bébé villageois vivant,
+/// emploi du temps PLAY, hors panique/raid/HIDE/commerce).
+fn play_active(mob: &Mob) -> bool {
+    mob.kind == MobKind::Villager
+        && mob.baby
+        && !mob.is_dead()
+        && !mob.discarded
+        && mob.villager.as_ref().is_some_and(|s| {
+            s.schedule == VillagerSchedule::Play
+                && !s.sleeping
+                && !s.trading
+                && s.raid.activity.is_none()
+                && s.heard_bell_time.is_none()
+                && !matches!(
+                    s.activity,
+                    VillagerActivity::Panic | VillagerActivity::Trade | VillagerActivity::Hide
+                )
+        })
+}
+
+/// `SocializeAtBell` : adulte en activité MEET avec cloche, sans cible
+/// d'interaction, hors panique/raid/HIDE/commerce.
+fn bell_social_eligible(mob: &Mob) -> bool {
+    mob.kind == MobKind::Villager
+        && !mob.baby
+        && !mob.is_dead()
+        && !mob.discarded
+        && mob.villager.as_ref().is_some_and(|s| {
+            s.schedule == VillagerSchedule::Meet
+                && s.meeting.is_some()
+                && s.interaction_target.is_none()
+                && !s.sleeping
+                && !s.trading
+                && s.raid.activity.is_none()
+                && s.heard_bell_time.is_none()
+                && !matches!(
+                    s.activity,
+                    VillagerActivity::Panic | VillagerActivity::Trade | VillagerActivity::Hide
+                )
+        })
+}
+
+/// Approximation de `ServerLevel.isVillage(BlockPos)` (`sectionsToVillage <= 1`
+/// via `PoiManager.DistanceTracker`) : au moins un POI de village
+/// (`home`/`meeting`/`job_site`, `PoiTypeTags.VILLAGE`) occupé
+/// (`isOccupied` : au moins un ticket pris) dans la section 16³ courante ou
+/// une section adjacente (Chebyshev ≤ 1). Écart documenté : le BFS de
+/// sections n'est pas porté, seuls les POI chargés de `world.pois` comptent.
+fn is_close_to_village(world: &World, pos: Vector3<f32>) -> bool {
+    let bx = pos.x.floor() as i32;
+    let by = pos.y.floor() as i32;
+    let bz = pos.z.floor() as i32;
+    world.pois.iter().any(|r| {
+        matches!(r.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
+            && r.free_tickets != r.max_tickets
+            && (r.pos.x - bx).abs() <= 31
+            && (r.pos.y - by).abs() <= 31
+            && (r.pos.z - bz).abs() <= 31
+    })
+}
+
+/// `LandRandomPos.getPos(mob, xz, y)` simplifié : jusqu'à 10 candidats
+/// (`DefaultRandomPos`), remontée hors sol (`movePosUpOutOfSolid`), rejet de
+/// l'eau, de la lave/du feu (`hasMalus`) et d'une destination instable
+/// (bloc du dessous non solide). Écart : `GoalUtils.isRestricted` n'est pas
+/// évalué (pas de bordure de village dans le moteur).
+fn land_random_pos(
+    world: &World,
+    from: Vector3<f32>,
+    rng: &mut u32,
+    xz: f32,
+    y: i32,
+) -> Option<Vector3<f32>> {
+    let min_y = world.dimension.min_y();
+    let max_y = world.dimension.min_y() + world.dimension.height();
+    for _ in 0..10 {
+        let cand = crate::entity::ai::behaviors::random_candidate(from, rng, xz, 0.0, y);
+        let bx = cand.x.floor() as i32;
+        let bz = cand.z.floor() as i32;
+        let mut by = cand.y.floor() as i32;
+        if by < min_y || by >= max_y {
+            continue;
+        }
+        while by < max_y
+            && crate::world::chunk::Chunk::is_solid(world.get_block_world(bx, by, bz))
+        {
+            by += 1;
+        }
+        if by >= max_y {
+            continue;
+        }
+        let feet = world.get_block_world(bx, by, bz);
+        let above = world.get_block_world(bx, by + 1, bz);
+        let below = world.get_block_world(bx, by - 1, bz);
+        use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER};
+        if feet == BLOCK_WATER
+            || above == BLOCK_WATER
+            || below == BLOCK_WATER
+            || feet == BLOCK_LAVA
+            || above == BLOCK_LAVA
+            || below == BLOCK_LAVA
+        {
+            continue;
+        }
+        let malus = |id: u16| {
+            let name = crate::minecraft_data::block_name(id);
+            name == "fire" || name == "soul_fire"
+        };
+        if malus(feet) || malus(above) {
+            continue;
+        }
+        if !crate::world::chunk::Chunk::is_solid(below) {
+            continue; // destination instable (`isNotStable`)
+        }
+        return Some(Vector3::new(
+            bx as f32 + 0.5,
+            by as f32,
+            bz as f32 + 0.5,
+        ));
+    }
+    None
+}
+
+/// Vérifie `INTERACTION_TARGET` des adultes : cible villageoise vivante et
+/// visible (`BehaviorUtils.targetIsValid`), sinon efface la mémoire (fin de
+/// `TradeWithVillager`/`SocializeAtBell`).
+fn validate_social_interaction_targets(mobs: &mut [Mob], world: &World) {
+    let n = mobs.len();
+    for i in 0..n {
+        if mobs[i].kind != MobKind::Villager || mobs[i].baby {
+            continue;
+        }
+        let Some(uid) = mobs[i]
+            .villager
+            .as_ref()
+            .and_then(|s| s.interaction_target)
+        else {
+            continue;
+        };
+        let valid = (0..n).any(|j| {
+            j != i
+                && mobs[j].uid == uid
+                && mobs[j].kind == MobKind::Villager
+                && !mobs[j].is_dead()
+                && !mobs[j].discarded
+                && mob_chunk_loaded(world, &mobs[j])
+                && villager_visible(world, &mobs[i], &mobs[j], VILLAGER_SENSOR_RANGE)
+        });
+        if !valid {
+            if let Some(state) = mobs[i].villager.as_mut() {
+                state.interaction_target = None;
+            }
+        }
+    }
+}
+
+/// `PlayTagWithOtherKids` (package PLAY des bébés villageois) et repli
+/// `RunOne` quand `VISIBLE_VILLAGER_BABIES` est vide :
+///   - `EntityTracker` : une cible de poursuite (`Play`) suit le bébé visé ;
+///   - 1/10 par tick, sans `WALK_TARGET` : si un bébé visible me poursuit
+///     (`INTERACTION_TARGET == moi`), fuite vers un `LandRandomPos(20, 8)`
+///     dans le village (10 essais) ; sinon poursuite d'un bébé chassé par
+///     1..=5 amis, sinon du premier bébé visible (vitesse 0.6, arrêt 1) ;
+///   - sans bébé visible : repli `VillageBoundRandomStroll` (0.5, 10, 7)
+///     borné à l'ancre et `DoNothing` (`wander_pause`), comme le `RunOne`.
+/// Écarts documentés : `InteractWith` bébés/chats, `JumpOnBed` et le tirage
+/// pondéré exact du `RunOne` ne sont pas portés ; le tri des cibles chassées
+/// départage les égalités par uid (HashMap Java non déterministe).
+fn tick_baby_play(mobs: &mut [Mob], world: &World) {
+    let n = mobs.len();
+    if n == 0 {
+        return;
+    }
+    // 1) `EntityTracker` : actualise la position de la cible poursuivie.
+    for i in 0..n {
+        let following = mobs[i].villager.as_ref().is_some_and(|s| {
+            s.move_goal == VillagerMoveGoal::Play && s.target.is_some()
+        });
+        if !following {
+            continue;
+        }
+        let Some(uid_t) = mobs[i]
+            .villager
+            .as_ref()
+            .and_then(|s| s.interaction_target)
+        else {
+            continue; // fuite sans cible d'interaction
+        };
+        let found = (0..n).find(|&j| {
+            j != i
+                && mobs[j].uid == uid_t
+                && mobs[j].kind == MobKind::Villager
+                && mobs[j].baby
+                && !mobs[j].is_dead()
+                && !mobs[j].discarded
+        });
+        if let Some(j) = found {
+            let p = mobs[j].position;
+            if let Some(state) = mobs[i].villager.as_mut() {
+                state.target = Some(p);
+                state.target_ticks = state.target_ticks.max(1);
+                state.look_target = Some(p);
+            }
+        } else if let Some(state) = mobs[i].villager.as_mut() {
+            clear_move(state);
+            state.interaction_target = None;
+        }
+    }
+    let uids: Vec<u64> = mobs.iter().map(|m| m.uid).collect();
+    let targets: Vec<Option<u64>> = mobs
+        .iter()
+        .map(|m| m.villager.as_ref().and_then(|s| s.interaction_target))
+        .collect();
+    let positions: Vec<Vector3<f32>> = mobs.iter().map(|m| m.position).collect();
+    // 2) `VillagerBabiesSensor` : bébés villageois visibles (triés par distance).
+    let mut visible: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        if !play_active(&mobs[i]) {
+            continue;
+        }
+        let mut list: Vec<(usize, f32)> = Vec::new();
+        for j in 0..n {
+            if i == j
+                || mobs[j].kind != MobKind::Villager
+                || !mobs[j].baby
+                || mobs[j].is_dead()
+                || mobs[j].discarded
+                || !mob_chunk_loaded(world, &mobs[j])
+            {
+                continue;
+            }
+            if villager_visible(world, &mobs[i], &mobs[j], VILLAGER_SENSOR_RANGE) {
+                let d2 = (positions[j] - positions[i]).magnitude2();
+                list.push((j, d2));
+            }
+        }
+        list.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        visible[i] = list.into_iter().map(|(j, _)| j).collect();
+    }
+    // 3) Comportement (`absent(WALK_TARGET)` puis 1/10).
+    for i in 0..n {
+        if !play_active(&mobs[i]) {
+            continue;
+        }
+        let no_walk = mobs[i]
+            .villager
+            .as_ref()
+            .is_some_and(|s| s.target.is_none());
+        if !no_walk {
+            continue;
+        }
+        let list = visible[i].clone();
+        if list.is_empty() {
+            // `VISIBLE_VILLAGER_BABIES` absent (liste vide effacée par
+            // `Brain.setMemoryInternal`) : PlayTag ne s'exécute pas, le
+            // `RunOne` de repli prend la main (`VillageBoundRandomStroll`
+            // 0.5 ou `DoNothing`) — aucun tirage 1/10.
+            let pos = positions[i];
+            let width = mobs[i].width();
+            let height = mobs[i].height();
+            let anchor = mobs[i]
+                .villager
+                .as_ref()
+                .map_or(pos, |s| s.anchor);
+            let mut rng = mobs[i].rng;
+            let picked = crate::entity::ai::behaviors::pick_random_target(
+                world,
+                pos,
+                width,
+                height,
+                &mut rng,
+                WANDER_RADIUS,
+                0.0,
+                WANDER_Y,
+                WANDER_TRIES,
+                false,
+            );
+            let pause = WANDER_PAUSE_MIN
+                + crate::entity::rand_int(&mut rng, WANDER_PAUSE_SPAN) as i32;
+            mobs[i].rng = rng;
+            let picked = picked.map(|mut t| {
+                let d = Vector3::new(t.x - anchor.x, 0.0, t.z - anchor.z);
+                if d.magnitude() > WANDER_RADIUS {
+                    let clamped = anchor + d.normalize() * WANDER_RADIUS;
+                    t.x = clamped.x;
+                    t.z = clamped.z;
+                }
+                t
+            });
+            if let Some(state) = mobs[i].villager.as_mut() {
+                match picked {
+                    Some(t) => set_move(
+                        state,
+                        VillagerMoveGoal::Random,
+                        t,
+                        ACTIVITY_SPEED_MODIFIER,
+                        WANDER_TIMEOUT,
+                    ),
+                    None => state.wander_pause = pause,
+                }
+            }
+            continue;
+        }
+        let mut rng = mobs[i].rng;
+        let roll = crate::entity::rand_int(&mut rng, PLAY_TAG_CHANCE);
+        mobs[i].rng = rng;
+        if roll != 0 {
+            continue;
+        }
+        // `isFriendChasingMe` : un bébé visible a `INTERACTION_TARGET == moi`.
+        let chased_by_friend = list
+            .iter()
+            .copied()
+            .find(|&j| targets[j] == Some(uids[i]));
+        if chased_by_friend.is_some() {
+            let pos = positions[i];
+            let width = mobs[i].width();
+            let height = mobs[i].height();
+            let mut rng = mobs[i].rng;
+            let mut flee = None;
+            for _ in 0..10 {
+                if let Some(cand) =
+                    land_random_pos(world, pos, &mut rng, PLAY_TAG_FLEE_XZ, PLAY_TAG_FLEE_Y)
+                {
+                    if is_close_to_village(world, cand) {
+                        flee = Some(cand);
+                        break;
+                    }
+                }
+            }
+            mobs[i].rng = rng;
+            if let (Some(target), Some(state)) = (flee, mobs[i].villager.as_mut()) {
+                set_move(
+                    state,
+                    VillagerMoveGoal::PlayFlee,
+                    target,
+                    PLAY_TAG_SPEED,
+                    WANDER_TIMEOUT,
+                );
+            }
+            continue;
+        }
+        // `findSomeoneBeingChased` : compte les poursuivants de chaque cible.
+        let mut counts: Vec<(u64, u32)> = Vec::new();
+        for &j in &list {
+            if let Some(t) = targets[j] {
+                if let Some(e) = counts.iter_mut().find(|(u, _)| *u == t) {
+                    e.1 += 1;
+                } else {
+                    counts.push((t, 1));
+                }
+            }
+        }
+        counts.sort_by_key(|&(uid, c)| (c, uid));
+        let chased_uid = counts
+            .iter()
+            .find(|(_, c)| *c > 0 && *c <= PLAY_TAG_MAX_CHASERS)
+            .map(|(u, _)| *u);
+        let target_idx = chased_uid
+            .and_then(|uid| {
+                (0..n).find(|&k| {
+                    k != i
+                        && uids[k] == uid
+                        && mobs[k].kind == MobKind::Villager
+                        && mobs[k].baby
+                        && !mobs[k].is_dead()
+                        && !mobs[k].discarded
+                })
+            })
+            .or_else(|| list.first().copied());
+        if let Some(k) = target_idx {
+            let target_pos = positions[k];
+            let target_uid = uids[k];
+            if let Some(state) = mobs[i].villager.as_mut() {
+                state.interaction_target = Some(target_uid);
+                state.look_target = Some(target_pos);
+                set_move(
+                    state,
+                    VillagerMoveGoal::Play,
+                    target_pos,
+                    PLAY_TAG_SPEED,
+                    WANDER_TIMEOUT,
+                );
+            }
+        }
+    }
+}
+
+/// `SocializeAtBell` (package MEET) : 1/100 par tick, cloche à moins de 4
+/// blocs (`closerToCenterThan`), au moins un villageois visible, et cible la
+/// villageoise visible la plus proche à distance² ≤ 32 : pose
+/// `INTERACTION_TARGET`, `LOOK_TARGET` et `WALK_TARGET` (0.3, arrêt 1).
+fn tick_socialize_at_bell(mobs: &mut [Mob], world: &World) {
+    let n = mobs.len();
+    for i in 0..n {
+        if !bell_social_eligible(&mobs[i]) {
+            continue;
+        }
+        let Some(meeting) = mobs[i].villager.as_ref().and_then(|s| s.meeting) else {
+            continue;
+        };
+        let pos_i = mobs[i].position;
+        if f64::from(center_dist_sq(meeting, pos_i)) >= SOCIALIZE_AT_BELL_BELL_RANGE_SQ {
+            continue;
+        }
+        let mut rng = mobs[i].rng;
+        let roll = crate::entity::rand_int(&mut rng, SOCIALIZE_AT_BELL_CHANCE);
+        mobs[i].rng = rng;
+        if roll != 0 {
+            continue;
+        }
+        let mut any_visible = false;
+        let mut best: Option<(usize, f32)> = None;
+        for j in 0..n {
+            if i == j
+                || mobs[j].kind != MobKind::Villager
+                || mobs[j].is_dead()
+                || mobs[j].discarded
+                || !mob_chunk_loaded(world, &mobs[j])
+            {
+                continue;
+            }
+            if !villager_visible(world, &mobs[i], &mobs[j], VILLAGER_SENSOR_RANGE) {
+                continue;
+            }
+            any_visible = true;
+            let d2 = (mobs[j].position - pos_i).magnitude2();
+            if f64::from(d2) <= SOCIALIZE_AT_BELL_TARGET_RANGE_SQ
+                && best.map_or(true, |(_, bd)| d2 < bd)
+            {
+                best = Some((j, d2));
+            }
+        }
+        if !any_visible {
+            continue;
+        }
+        let Some((j, _)) = best else {
+            continue;
+        };
+        let target_pos = mobs[j].position;
+        let uid = mobs[j].uid;
+        if let Some(state) = mobs[i].villager.as_mut() {
+            state.interaction_target = Some(uid);
+            state.look_target = Some(target_pos);
+            set_move(
+                state,
+                VillagerMoveGoal::SocializeBell,
+                target_pos,
+                SOCIALIZE_AT_BELL_SPEED,
+                WANDER_TIMEOUT,
+            );
+        }
+    }
+}
+
 /// Passe inter-villageois exécutée par `app::mobs::update_mobs` (le tick d'un
 /// mob ne voit pas les autres) :
 ///   - `YieldJobSite.create(0.5F)` : un villageois `None` avec
@@ -4870,6 +5404,10 @@ fn social_eligible(mob: &Mob) -> bool {
 ///     `trade_with_villager` (potins, partage de nourriture/objets).
 pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
     let len = mobs.len();
+    // Validation d'`INTERACTION_TARGET` puis packages MEET/PLAY inter-mobs.
+    validate_social_interaction_targets(mobs, world);
+    tick_baby_play(mobs, world);
+    tick_socialize_at_bell(mobs, world);
     // YieldJobSite
     for i in 0..len {
         if mobs[i].kind != MobKind::Villager
@@ -4939,9 +5477,25 @@ pub fn villager_social_tick(mobs: &mut [Mob], world: &World, rng: &mut u32) {
             .villager
             .as_ref()
             .map_or(0, |s| s.game_time);
+        let want_i = mobs[i]
+            .villager
+            .as_ref()
+            .and_then(|s| s.interaction_target);
         let mut partner: Option<(usize, f32)> = None;
         for j in (i + 1)..len {
             if !social_eligible(&mobs[j]) {
+                continue;
+            }
+            // `TradeWithVillager` : `INTERACTION_TARGET` présent impose la
+            // cible (`targetIsValid`), sinon la paire est la plus proche.
+            if want_i.is_some_and(|u| mobs[j].uid != u) {
+                continue;
+            }
+            let want_j = mobs[j]
+                .villager
+                .as_ref()
+                .and_then(|s| s.interaction_target);
+            if want_j.is_some_and(|u| mobs[i].uid != u) {
                 continue;
             }
             let d2 = (mobs[j].position - pos_i).magnitude2();
@@ -5473,6 +6027,43 @@ fn tick_go_to_wanted_item(state: &mut VillagerState, position: Vector3<f32>) -> 
     false
 }
 
+/// `StrollToPoiList.create(SECONDARY_JOB_SITE, 0.5F, 1, 6, JOB_SITE)` :
+/// tire un POI secondaire même si le compteur n'a pas expiré (comme le
+/// `nextInt` Java), exige l'établi à moins de 6 blocs du centre et ne pose
+/// une cible que lorsque `game_time > last_stroll_to_secondary` (puis +100).
+fn tick_stroll_to_poi_list(
+    state: &mut VillagerState,
+    position: Vector3<f32>,
+    rng: &mut u32,
+) -> bool {
+    let Some(job) = state.job_site else {
+        return false;
+    };
+    if state.secondary_job_site.is_empty() {
+        return false;
+    }
+    let idx = crate::entity::rand_int(rng, state.secondary_job_site.len() as u32) as usize;
+    let Some(&target) = state.secondary_job_site.get(idx) else {
+        return false;
+    };
+    let close_job = (center_dist_sq(job, position) as f64)
+        < STROLL_TO_POI_LIST_JOB_DISTANCE * STROLL_TO_POI_LIST_JOB_DISTANCE;
+    if !close_job {
+        return false;
+    }
+    if state.game_time > state.last_stroll_to_secondary {
+        state.last_stroll_to_secondary = state.game_time + STROLL_TO_POI_LIST_INTERVAL;
+        set_move(
+            state,
+            VillagerMoveGoal::SecondaryJobSite,
+            pos_vec(target),
+            STROLL_TO_POI_LIST_SPEED,
+            WANDER_TIMEOUT,
+        );
+    }
+    true
+}
+
 /// Tick d'IA villageoise, appelé par `Mob::tick_ctx` pour tout mob dont
 /// `villager` est `Some`. Pose `mob.ai.desired` / `mob.yaw` ; la physique et
 /// le regard restent ceux de `mob.rs`.
@@ -5688,11 +6279,25 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
             }
         // `TradeWithVillager` / `InteractWith` : approche mutuelle ou arrêt
         // à 2 blocs (`Socialize`), la passe inter-mobs gère potins/partage.
-        } else if state.move_goal == VillagerMoveGoal::Socialize && state.target.is_some() {
+        } else if matches!(
+            state.move_goal,
+            VillagerMoveGoal::Socialize
+                | VillagerMoveGoal::SocializeBell
+                | VillagerMoveGoal::Play
+                | VillagerMoveGoal::PlayFlee
+        ) && state.target.is_some()
+        {
+            let stop = if state.move_goal == VillagerMoveGoal::Socialize {
+                VILLAGER_SOCIAL_STOP_DISTANCE
+            } else {
+                1.0
+            };
             if state
                 .target
-                .is_some_and(|t| horizontal_dist(mob.position, t) < VILLAGER_SOCIAL_STOP_DISTANCE)
+                .is_some_and(|t| horizontal_dist(mob.position, t) < stop)
             {
+                // Arrivé : `MoveToTargetSink` efface WALK_TARGET (la mémoire
+                // INTERACTION_TARGET éventuelle est conservée, comme Java).
                 clear_move(state);
             }
         // `GoToWantedItem` (core, priorité 5) : approche l'item voulu à ≤ 4.
@@ -5931,6 +6536,10 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
                                 STROLL_SPEED_MODIFIER,
                                 WANDER_TIMEOUT,
                             );
+                        } else if tick_stroll_to_poi_list(state, mob.position, &mut mob.rng) {
+                            // `StrollToPoiList` du `RunOne` WORK (priorité 5) :
+                            // cible un POI secondaire (terre agricole) quand
+                            // l'établi est à moins de 6 blocs.
                         } else if state.move_goal != VillagerMoveGoal::JobSite
                             && state.move_goal != VillagerMoveGoal::Random
                         {
@@ -5998,9 +6607,9 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
                         }
                     }
                 }
-                // `getIdlePackage` / `getPlayPackage` : VillageBoundRandomStroll
-                // (0.5, 10, 7) et DoNothing(30, 60).
-                VillagerSchedule::Idle | VillagerSchedule::Play => {
+                // `getIdlePackage` : VillageBoundRandomStroll (0.5, 10, 7)
+                // et DoNothing(30, 60).
+                VillagerSchedule::Idle => {
                     state.activity = if state.wander_pause > 0 {
                         VillagerActivity::Idle
                     } else {
@@ -6049,6 +6658,17 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
                             }
                         }
                     }
+                }
+                // `getPlayPackage` : PlayTagWithOtherKids (priorité 5, 1/10
+                // par tick) ou, quand `VISIBLE_VILLAGER_BABIES` est absent
+                // (liste vide), le `RunOne` de repli (errance bornée ici,
+                // géré par `villager_social_tick` pour voir les autres bébés).
+                VillagerSchedule::Play => {
+                    state.activity = if state.wander_pause > 0 {
+                        VillagerActivity::Idle
+                    } else {
+                        VillagerActivity::Wander
+                    };
                 }
             }
         }
@@ -6174,13 +6794,17 @@ pub(crate) fn run_brain(mob: &mut Mob, world: &mut World, player: Option<&Player
         mob.try_open_door(world, target);
         mob.steer_directly(target, speed);
     }
-    // Arrivé sur une cible d'errance : libère la cible et arme `DoNothing`.
-    if horizontal_dist(mob.position, target) < 0.6
-        && matches!(
-            goal,
-            VillagerMoveGoal::Random | VillagerMoveGoal::Flee | VillagerMoveGoal::WantedItem
-        )
-    {
+    // Arrivé sur une cible : libère la cible (et arme `DoNothing` pour une
+    // errance). `StrollToPoiList` s'arrête à 1 bloc (`WalkTarget` stop 1).
+    let reach = match goal {
+        VillagerMoveGoal::SecondaryJobSite => STROLL_TO_POI_LIST_STOP_DISTANCE as f32,
+        VillagerMoveGoal::Random
+        | VillagerMoveGoal::Flee
+        | VillagerMoveGoal::WantedItem
+        | VillagerMoveGoal::PlayFlee => 0.6,
+        _ => 0.0,
+    };
+    if reach > 0.0 && horizontal_dist(mob.position, target) < reach {
         if let Some(state) = mob.villager.as_mut() {
             clear_move(state);
             if goal == VillagerMoveGoal::Random {
@@ -9155,5 +9779,227 @@ mod tests {
             assert_eq!(s.food_level, 0);
         }
         assert_eq!(world.pois.len(), 0);
+    }
+
+    /// Seed dont le premier tirage `rand_int(rng, modulus)` vaut `wanted`.
+    fn seed_for_roll(modulus: u32, wanted: u32) -> u32 {
+        let mut seed = 0u32;
+        loop {
+            let mut x = seed;
+            if crate::entity::rand_int(&mut x, modulus) == wanted {
+                return seed;
+            }
+            seed = seed.wrapping_add(1);
+        }
+    }
+
+    /// `SocializeAtBell` (package MEET) : 1/100, cloche à < 4 blocs, cible
+    /// villageoise visible à ≤ √32 → `INTERACTION_TARGET`, `LOOK_TARGET` et
+    /// marche 0.3 (arrêt 1). Un lancer non nul ne fait rien.
+    #[test]
+    fn socialize_at_bell_approche_un_villageois_visible() {
+        data();
+        let mut world = flat_world();
+        let mut rng = 0x9090u32;
+        let meeting = pos(10, 65, 8);
+        world.pois.add_default(meeting, PoiType::Meeting).unwrap();
+        let mut adult = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let mut baby = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(9.5, 65.0, 9.5),
+            &mut rng,
+        );
+        baby.set_age(-24000);
+        {
+            let state = adult.villager.as_mut().unwrap();
+            state.schedule = VillagerSchedule::Meet;
+            state.meeting = Some(meeting);
+            state.activity = VillagerActivity::Idle;
+            state.day_time = 10_000;
+            state.game_time = 500;
+        }
+        adult.rng = seed_for_roll(SOCIALIZE_AT_BELL_CHANCE, 0);
+        let mut mobs = vec![adult, baby];
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        let state = mobs[0].villager.as_ref().unwrap();
+        assert_eq!(state.interaction_target, Some(mobs[1].uid));
+        assert_eq!(state.move_goal, VillagerMoveGoal::SocializeBell);
+        assert!((state.target_speed - SOCIALIZE_AT_BELL_SPEED).abs() < 1e-6);
+        let target = state.target.expect("cible de marche");
+        assert!((target - mobs[1].position).magnitude2() < 1e-6);
+        assert_eq!(state.look_target, Some(mobs[1].position));
+
+        // Tirage non nul : aucun effet.
+        mobs[0].villager.as_mut().unwrap().interaction_target = None;
+        mobs[0].villager.as_mut().unwrap().target = None;
+        mobs[0].villager.as_mut().unwrap().move_goal = VillagerMoveGoal::None;
+        mobs[0].rng = seed_for_roll(SOCIALIZE_AT_BELL_CHANCE, 1);
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        let state = mobs[0].villager.as_ref().unwrap();
+        assert_eq!(state.interaction_target, None);
+        assert_eq!(state.move_goal, VillagerMoveGoal::None);
+
+        // Cloche trop lointaine (> 4 blocs) : le tirage n'est même pas fait.
+        mobs[0].position = Vector3::new(20.5, 65.0, 20.5);
+        mobs[0].rng = seed_for_roll(SOCIALIZE_AT_BELL_CHANCE, 0);
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        assert_eq!(
+            mobs[0].villager.as_ref().unwrap().interaction_target,
+            None
+        );
+    }
+
+    /// `StrollToPoiList` (package WORK) : tire un `SECONDARY_JOB_SITE` quand
+    /// l'établi est à < 6 blocs, pose une marche 0.5 (arrêt 1) et arme le
+    /// compteur à +100 ticks (`game_time > last`).
+    #[test]
+    fn stroll_to_poi_list_tire_un_poi_secondaire() {
+        data();
+        let mut world = flat_world();
+        let mut rng = 0x6161u32;
+        let mut mob = spawn_villager(
+            Profession::Farmer,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let job = pos(12, 65, 8);
+        job_site(&mut world, job, "composter");
+        let secondary = vec![pos(5, 64, 5), pos(6, 64, 5)];
+        {
+            let state = mob.villager.as_mut().unwrap();
+            state.job_site = Some(job);
+            state.schedule = VillagerSchedule::Work;
+            state.activity = VillagerActivity::GoToWork;
+            state.day_time = 3_000;
+            state.game_time = 1_001;
+            state.last_schedule_update = 1_001;
+            state.last_work_check = 1_001;
+            state.last_stroll_to_job = 1_001;
+            state.last_stroll_to_secondary = 0;
+            state.secondary_job_site = secondary.clone();
+        }
+        mob.age_ticks = 1;
+        run_brain(&mut mob, &mut world, None);
+        let state = mob.villager.as_ref().unwrap();
+        assert_eq!(state.move_goal, VillagerMoveGoal::SecondaryJobSite);
+        assert!((state.target_speed - STROLL_TO_POI_LIST_SPEED).abs() < 1e-6);
+        let target = state.target.expect("cible secondaire");
+        assert!(
+            secondary.iter().any(|p| (pos_vec(*p) - target).magnitude2() < 1e-6),
+            "cible parmi SECONDARY_JOB_SITE : {target:?}"
+        );
+        assert_eq!(
+            state.last_stroll_to_secondary,
+            state.game_time + STROLL_TO_POI_LIST_INTERVAL
+        );
+    }
+
+    /// `PlayTagWithOtherKids` (package PLAY des bébés) : poursuite (1/10),
+    /// fuite `LandRandomPos` dans le village quand un bébé visible me
+    /// poursuit, et repli errance quand aucun bébé n'est visible.
+    #[test]
+    fn play_tag_poursuite_fuite_et_repli() {
+        data();
+        let mut world = flat_world();
+        // POI de village occupé (`isVillage` = section adjacente à un POI).
+        let center = pos(10, 65, 8);
+        world.pois.add_default(center, PoiType::Meeting).unwrap();
+        world.pois.reserve(center).unwrap();
+        let mut rng = 0x6565u32;
+        let mut a = spawn_villager(
+            Profession::None,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        let mut b = spawn_villager(
+            Profession::None,
+            Some("plains"),
+            Vector3::new(11.5, 65.0, 8.5),
+            &mut rng,
+        );
+        for m in [&mut a, &mut b] {
+            m.set_age(-24000);
+            let state = m.villager.as_mut().unwrap();
+            state.schedule = VillagerSchedule::Play;
+            state.activity = VillagerActivity::Idle;
+            state.day_time = 3_000;
+            state.game_time = 100;
+            state.target = None;
+            state.move_goal = VillagerMoveGoal::None;
+            state.interaction_target = None;
+        }
+        a.rng = seed_for_roll(PLAY_TAG_CHANCE, 0);
+        b.rng = seed_for_roll(PLAY_TAG_CHANCE, 1);
+        let uid_a = a.uid;
+        let uid_b = b.uid;
+        let pos_b = b.position;
+        let mut mobs = vec![a, b];
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        {
+            let state = mobs[0].villager.as_ref().unwrap();
+            assert_eq!(state.interaction_target, Some(uid_b));
+            assert_eq!(state.move_goal, VillagerMoveGoal::Play);
+            assert_eq!(state.target, Some(pos_b));
+            assert_eq!(state.look_target, Some(pos_b));
+            assert!((state.target_speed - PLAY_TAG_SPEED).abs() < 1e-6);
+            assert!(
+                mobs[1].villager.as_ref().unwrap().target.is_none(),
+                "lancer ≠ 0 : le second bébé ne fait rien"
+            );
+        }
+
+        // Fuite : B poursuit A (`B.INTERACTION_TARGET == A`) → A fuit vers une
+        // position de village (`LandRandomPos(20, 8)`), lancer de A = 0.
+        for m in mobs.iter_mut() {
+            let state = m.villager.as_mut().unwrap();
+            state.target = None;
+            state.move_goal = VillagerMoveGoal::None;
+            state.interaction_target = None;
+            state.wander_pause = 0;
+        }
+        mobs[1].villager.as_mut().unwrap().interaction_target = Some(uid_a);
+        mobs[0].rng = seed_for_roll(PLAY_TAG_CHANCE, 0);
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        {
+            let state = mobs[0].villager.as_ref().unwrap();
+            assert_eq!(state.move_goal, VillagerMoveGoal::PlayFlee);
+            assert!(
+                state.target.is_some(),
+                "cible de fuite dans le village"
+            );
+            assert!((state.target_speed - PLAY_TAG_SPEED).abs() < 1e-6);
+        }
+
+        // Repli sans bébé visible : errance bornée 0.5 (sans tirage 1/10).
+        let mut solo = spawn_villager(
+            Profession::None,
+            Some("plains"),
+            Vector3::new(8.5, 65.0, 8.5),
+            &mut rng,
+        );
+        solo.set_age(-24000);
+        {
+            let state = solo.villager.as_mut().unwrap();
+            state.schedule = VillagerSchedule::Play;
+            state.activity = VillagerActivity::Idle;
+            state.day_time = 3_000;
+            state.game_time = 100;
+            state.target = None;
+            state.move_goal = VillagerMoveGoal::None;
+        }
+        let mut mobs = vec![solo];
+        villager_social_tick(&mut mobs, &world, &mut rng);
+        let state = mobs[0].villager.as_ref().unwrap();
+        assert_eq!(state.move_goal, VillagerMoveGoal::Random);
+        assert!((state.target_speed - ACTIVITY_SPEED_MODIFIER).abs() < 1e-6);
+        assert!(state.target.is_some());
     }
 }
