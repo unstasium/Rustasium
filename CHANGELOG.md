@@ -22,7 +22,7 @@
   (probabilité, choix du plus proche, `start`/`tick`/`stop`, portée,
   position des yeux), `regard_vers_mob_actif_apres_tick_du_selecteur`
   (démarrage réel via `tick_ctx_with_view`) ; `flags_et_requires_every_tick_vanilla`
-  et prières Vex mis à jour.
+  et priorités Vex mis à jour.
 
 ### Moteur : index `by_kind` du registre des block entities
 - **Registre** (`world/block_entity/mod.rs`) : `Registry::by_kind`
