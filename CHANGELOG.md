@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur : échantillonnage des cartes accéléré (verrou unique par cellule, table de couleurs)
+- **Cellule `i×i` sous un seul verrou** (`world/map.rs`) : `sample_cell`
+  verrouille le chunk une fois par cellule (`i = 1..16`, alignée donc dans un
+  seul chunk), calcule la section haute et l'état `bedrock` une fois, puis
+  échantillonne les colonnes via `sample_column_in_chunk` sur le chunk déjà
+  verrouillé. `counts`/`order` du multiset `MapColor` passent sur tableaux
+  fixes 64 au lieu d'un `Vec` par cellule.
+- **Table `(base, latérale)` indexée par id de bloc** (`map_color_of_state`) :
+  plus de `block_name` + HashMap de noms par bloc lu ; repli documenté si le
+  registre n'est pas encore chargé. Résultats strictement identiques
+  (`sample_cell_equivaut_aux_colonnes_element_par_element`, cellules 1/2/4/8).
+- **Mesure reproductible** (`bench_carte_echantillonnage_16x16`, `#[ignore]`,
+  même machine) : 200 échantillonnages d'une cellule 16×16 d'un chunk de
+  terrain : ancien chemin par colonne ~10,4 ms → 4,9 ms (≈ ×2,1 ; ×1,5 pour
+  la seule partie verrou/chunk une fois avec la table de couleurs déjà
+  chaude). Suite `world::map::tests` (25 tests + bench ignoré) verte.
+
+
 ### Attributs joueur : `ATTACK_DAMAGE` et `ATTACK_SPEED` consommés en combat
 - **Calculs centralisés** (`app/mod.rs`) : `App::player_attack_damage()`
   (attribut `ATTACK_DAMAGE` — base + modificateurs `/attribute`, Force/

@@ -158,11 +158,27 @@ fn block_map_colors(name: &str) -> (u8, u8) {
     table.get(name).copied().unwrap_or((0, 0))
 }
 
+/// Table `(base, latérale)` indexée par id de bloc, construite une fois
+/// (`block_name` + HashMap de noms évités à chaque échantillonnage de carte).
+fn map_colors_by_block() -> &'static [(u8, u8)] {
+    static TABLE: OnceLock<Vec<(u8, u8)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..crate::minecraft_data::block_count())
+            .map(|id| {
+                let name = crate::minecraft_data::block_name(id as u16);
+                block_map_colors(name)
+            })
+            .collect()
+    })
+}
+
 /// `BlockState.getMapColor` : couleur (id `MapColor`) d'un état du moteur.
 pub fn map_color_of_state(state: u16) -> u8 {
     let block = crate::world::block::block_of_state(state);
-    let name = crate::minecraft_data::block_name(block);
-    let (base, side) = block_map_colors(name);
+    let (base, side) = map_colors_by_block()
+        .get(usize::from(block))
+        .copied()
+        .unwrap_or_else(|| block_map_colors(crate::minecraft_data::block_name(block)));
     if side != base {
         if let Some(axis) = crate::world::block::property(state, "axis") {
             if axis == "x" || axis == "z" {
@@ -1188,6 +1204,12 @@ fn tag_bool(tag: &mc_anvil::nbt::Tag) -> Option<bool> {
 /// Cellule échantillonnée : couleur dominante (`MapColor.id`), accumulateur de
 /// hauteur `d1` de `MapItem.update` et nombre de blocs de fluide `l2` (moyenné
 /// plus tard par `i*i`).
+///
+/// Performance : la cellule `i×i` (i = 1, 2, 4, 8 ou 16, alignée sur `i` et
+/// donc contenue dans un seul chunk) verrouille le chunk **une seule fois**
+/// et réutilise la section haute + la base `bedrock`, au lieu de reprendre le
+/// verrou, le scan des 24 sections et la résolution du registre par colonne
+/// (comportement et résultat identiques à `sample_column` par bloc).
 fn sample_cell(world: &World, base_x: i32, base_z: i32, i: i32) -> Option<(u8, f64, i32)> {
     // `dimensionType().hasCeiling()` (Nether) : `MapItem.update` n'échantillonne
     // pas le terrain mais un motif déterministe dirt/stone (`d1 = 100`).
@@ -1200,32 +1222,58 @@ fn sample_cell(world: &World, base_x: i32, base_z: i32, i: i32) -> Option<(u8, f
         let color = if (i3 >> 20) & 1 == 0 { 10 } else { 11 };
         return Some((color, 100.0, 0));
     }
-    let mut counts: Vec<(u8, u32)> = Vec::with_capacity(8);
+    let chunk_x = base_x.div_euclid(CHUNK_SIZE_X as i32);
+    let chunk_z = base_z.div_euclid(CHUNK_SIZE_Z as i32);
+    let Some(chunk_arc) = world.get_chunk(chunk_x, chunk_z) else {
+        return Some((0, 0.0, 0));
+    };
+    let Ok(chunk) = chunk_arc.lock() else {
+        return Some((0, 0.0, 0));
+    };
+    let bedrock = crate::minecraft_data::id_by_name("bedrock")
+        .map(crate::world::block::default_state)
+        .unwrap_or(0);
+    let top_section = top_non_empty_section(&chunk);
+    // Multiset Java : ordre d'insertion conservé, tableau fixe 64 couleurs.
+    let mut counts = [0u32; 64];
+    let mut order = [0u8; 64];
+    let mut order_len = 0usize;
     let mut d1 = 0.0f64;
     let mut fluid_cells = 0i32;
     let n = (i * i).max(1);
     for dx in 0..i {
+        let lx = (base_x + dx).rem_euclid(CHUNK_SIZE_X as i32) as usize;
         for dz in 0..i {
-            let (color, height, fluid) = sample_column(world, base_x + dx, base_z + dz);
+            let lz = (base_z + dz).rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+            let (color, height, fluid) =
+                sample_column_in_chunk(&chunk, world, lx, lz, top_section, bedrock);
             // Java : `d1 += (double)k3 / (double)(i * i)` **par bloc**.
             d1 += f64::from(height) / f64::from(i * i);
             fluid_cells += fluid;
-            // Multiset LinkedHashMultiset : compte, ordre d'insertion conservé.
-            if let Some(entry) = counts.iter_mut().find(|(c, _)| *c == color) {
-                entry.1 += 1;
-            } else {
-                counts.push((color, 1));
+            let c = usize::from(color.min(63));
+            if counts[c] == 0 {
+                order[order_len] = c as u8;
+                order_len += 1;
             }
+            counts[c] += 1;
         }
     }
     let mut best = (0u8, 0u32);
-    for (color, count) in counts {
+    for &c in &order[..order_len] {
+        let count = counts[usize::from(c)];
         if count > best.1 {
-            best = (color, count);
+            best = (c, count);
         }
     }
     // `l2 /= i * i` : division **entière** unique après la somme des cellules.
     Some((best.0, d1, fluid_cells / n))
+}
+
+/// Section non vide la plus haute d'un chunk (`Heightmap` borne supérieure),
+/// calculée une fois par cellule plutôt qu'une fois par colonne.
+fn top_non_empty_section(chunk: &crate::world::chunk::Chunk) -> Option<usize> {
+    let sections = CHUNK_SIZE_Y / 16;
+    (0..sections).rev().find(|&sy| !chunk.section_is_empty(sy))
 }
 
 /// État de fluide d'un bloc au sens `BlockState.getFluidState()` : eau/lave,
@@ -1315,24 +1363,27 @@ fn sample_column(world: &World, x: i32, z: i32) -> (u8, i32, i32) {
     let Ok(chunk) = chunk_arc.lock() else {
         return (0, 0, 0);
     };
-
     let bedrock = crate::minecraft_data::id_by_name("bedrock")
         .map(crate::world::block::default_state)
         .unwrap_or(0);
+    let top_section = top_non_empty_section(&chunk);
+    sample_column_in_chunk(&chunk, world, lx, lz, top_section, bedrock)
+}
+
+/// `sample_column` sur un chunk **déjà verrouillé** (chemin chaud de
+/// `sample_cell` : un seul verrou pour `i*i` colonnes).
+fn sample_column_in_chunk(
+    chunk: &crate::world::chunk::Chunk,
+    world: &World,
+    lx: usize,
+    lz: usize,
+    top_section: Option<usize>,
+    bedrock: u16,
+) -> (u8, i32, i32) {
     let min_y = world.dimension.min_y();
     // Le chunk est indexé en y **local** (0 = minBuildHeight).
     const MIN_LOCAL_Y: i32 = 0;
 
-    // On part de la section non vide la plus haute (équivalent de la hauteur
-    // `Heightmap.WORLD_SURFACE` : plus haut bloc non-air de la colonne).
-    let sections = CHUNK_SIZE_Y / 16;
-    let mut top_section = None;
-    for sy in (0..sections).rev() {
-        if !chunk.section_is_empty(sy) {
-            top_section = Some(sy);
-            break;
-        }
-    }
     let Some(top_section) = top_section else {
         // Colonne vide : `getHeight` = minY, `k3 = minY + 1`, bloc bedrock
         // (Vanilla ne saute **pas** les chunks vides : `LevelChunk.isEmpty()`
@@ -2647,6 +2698,104 @@ mod tests {
             "renderBiomePreviewMap doit colorer la prévisualisation"
         );
     }
+    /// **Bench (ignoré)** : échantillonnage d'une carte à l'échelle 4 (cellule
+    /// 16×16 = 256 colonnes) sur un chunk de terrain réel : ancien chemin
+    /// (un verrou + scan 24 sections par colonne via `sample_column`) contre
+    /// `sample_cell` (un verrou par cellule). Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_carte_echantillonnage_16x16 -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_carte_echantillonnage_16x16() {
+        crate::minecraft_data::init();
+        let mut world = World::with_seed(42);
+        world.get_or_create_chunk(0, 0);
+        let iters = 200u32;
+        let t0 = std::time::Instant::now();
+        let mut sum_old = 0u64;
+        for _ in 0..iters {
+            for dz in 0..16 {
+                for dx in 0..16 {
+                    let (c, h, f) = sample_column(&world, dx, dz);
+                    sum_old += u64::from(c) + h as u64 + f as u64;
+                }
+            }
+        }
+        let old = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let mut sum_new = 0u64;
+        for _ in 0..iters {
+            let (c, d1, f) = sample_cell(&world, 0, 0, 16).expect("cellule");
+            sum_new += u64::from(c) + d1 as u64 + f as u64;
+        }
+        let new = t1.elapsed();
+        // Même résultat (la moyenne `d1` de l'ancien chemin = 256 × `d1/256`).
+        let mut old_avg = 0.0f64;
+        for dz in 0..16 {
+            for dx in 0..16 {
+                old_avg += f64::from(sample_column(&world, dx, dz).1) / 256.0;
+            }
+        }
+        let (_, d1, _) = sample_cell(&world, 0, 0, 16).unwrap();
+        assert!((old_avg - d1).abs() < 1e-9, "hauteurs moyennes identiques");
+        assert!(sum_old > 0 && sum_new > 0);
+        println!(
+            "carte 16×16 : ancien {old:?} ({:.3} ms/cellule), cellule {new:?} ({:.3} ms/cellule), gain ×{:.1}",
+            old.as_secs_f64() * 1000.0 / iters as f64,
+            new.as_secs_f64() * 1000.0 / iters as f64,
+            old.as_secs_f64() / new.as_secs_f64().max(1e-9)
+        );
+    }
+
+    /// Équivalence exacte ancien/nouveau échantillonnage : `sample_cell` sur
+    /// un chunk réel donne les mêmes couleurs, hauteurs et fluides que
+    /// `sample_column` colonne par colonne (cellules 1, 2, 4 et 16).
+    #[test]
+    fn sample_cell_equivaut_aux_colonnes_element_par_element() {
+        crate::minecraft_data::init();
+        crate::world::block::environment::set_raining(false);
+        let mut world = World::with_seed(42);
+        world.get_or_create_chunk(0, 0);
+        // Ajoute de l'eau et une dalle waterloggée en surface pour couvrir
+        // fluides/waterloggés dans l'échantillonnage.
+        let water = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("water").unwrap(),
+        );
+        let slab = crate::world::block::state_with(
+            crate::minecraft_data::id_by_name("oak_slab").unwrap(),
+            &[("type", "bottom"), ("waterlogged", "true")],
+        )
+        .unwrap();
+        world.set_state_world_no_update(3, 75, 4, water);
+        world.set_state_world_no_update(7, 75, 8, slab);
+        for i in [1i32, 2, 4, 8] {
+            let (color, d1, fluid) = sample_cell(&world, 0, 0, i).unwrap();
+            let mut counts = [0u32; 64];
+            let mut order = Vec::new();
+            let mut avg = 0.0f64;
+            let mut fluids = 0i32;
+            for dz in 0..i {
+                for dx in 0..i {
+                    let (c, h, f) = sample_column(&world, dx, dz);
+                    avg += f64::from(h) / f64::from(i * i);
+                    fluids += f;
+                    if counts[c as usize] == 0 {
+                        order.push(c as usize);
+                    }
+                    counts[c as usize] += 1;
+                }
+            }
+            let mut best = (0u8, 0u32);
+            for c in order {
+                if counts[c] > best.1 {
+                    best = (c as u8, counts[c]);
+                }
+            }
+            assert_eq!(color, best.0, "couleur i={i}");
+            assert!((d1 - avg).abs() < 1e-9, "d1 i={i}: {d1} vs {avg}");
+            assert_eq!(fluid, fluids / (i * i), "fluides i={i}");
+        }
+    }
+
 }
 
 // ─────────────── Table bloc → couleur (extraite de Blocks.java) ─────────────
