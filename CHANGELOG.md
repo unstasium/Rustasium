@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### IA : `VexCopyOwnerTargetGoal` et propriétaire des Vex invoqués
+- **Propriétaire** (`entity/mob.rs` `VexState::owner`, `app/mobs.rs`) :
+  l'Évocateur transmet son uid stable (`Mob::uid`) aux Vex qu'il invoque
+  (`EvokerSummonSpellGoal.performSpellCasting` → `Vex.setOwner`).
+- **But de ciblage** (`entity/ai/targeting.rs`, `entity/mob.rs`,
+  `entity/ai/tables.rs`) : `TargetGoalKind::VexCopyOwnerTarget` à la priorité
+  2 de `T_VEX`, entre `HurtByTargetGoal` et `Nearest<Player>(true)`. Le Vex
+  copie la cible de son propriétaire lorsque
+  `TargetingConditions.forNonCombat().ignoreLineOfSight().ignoreInvisibilityTesting()`
+  et `canAttack` la valident ; il la poursuit dans `FOLLOW_RANGE` et la
+  perd avec la cible de l'Évocateur.
+- **Tests** : `vex_recopie_la_cible_de_son_evocateur` (copie puis absence de
+  cible propriétaire).
+
 ### Moteur et IA : poudreuse contextuelle et `ClimbOnTopOfPowderSnowGoal`
 - **Collision contextuelle de la poudreuse** (`physics/collision.rs`) :
   `EntityCollisionContext` (`fall_distance`, `walk_on_powder_snow`,

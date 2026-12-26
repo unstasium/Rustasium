@@ -912,6 +912,11 @@ pub enum TargetGoalKind {
     /// ne porte que le joueur local comme entité de confiance (`owner_last_hurt_by`
     /// miroir de `LivingEntity.lastHurtByMob` du joueur, alimenté par l'app).
     DefendTrusted,
+    /// `Vex.VexCopyOwnerTargetGoal` (Vex.java:271-286) : le Vex recopie la
+    /// cible de son propriétaire (`Vex.owner`, l'Évocateur qui l'a invoqué) si
+    /// elle passe `TargetingConditions.forNonCombat().ignoreLineOfSight()
+    /// .ignoreInvisibilityTesting()`. Priorité 2 du `targetSelector` de Vex.
+    VexCopyOwnerTarget,
 }
 
 /// État mutable d'un but de ciblage (champs Vanilla du but : `target`,

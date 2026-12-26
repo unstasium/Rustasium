@@ -499,9 +499,9 @@ const WITHER: &[GoalSpec] = &[
 /// Vex.java:89-... `VexChargeAttackGoal` 4 et `VexRandomMoveGoal` 8 (vol sans
 /// collision `noPhysics`, `setNoGravity(true)`, `VexMoveControl`, durée de vie
 /// limitée) sont portés par l'automate dédié `Mob::tick_vex` (hors sélecteur) ;
-/// `Float` 0 et `LookAtPlayer` 9 restent en table. Non portables :
-/// `LookAtPlayerGoal<Mob>` 10, `VexCopyOwnerTargetGoal` 2 (propriétaire
-/// Evoker, pas d'identité inter-mobs).
+/// `Float` 0 et `LookAtPlayer` 9 restent en table ; le ciblage
+/// `VexCopyOwnerTargetGoal` 2 est dans `T_VEX` (`Vex::owner` = uid de
+/// l'Évocateur). Non portable : `LookAtPlayerGoal<Mob>` 10.
 const VEX: &[GoalSpec] = &[g(0, Goal::Float), g(9, Goal::LookAtPlayer)];
 
 /// WanderingTrader.java:57-... `DespawnDelay` (48000 au spawn naturel,
@@ -1007,8 +1007,8 @@ pub fn goals_for(kind: MobKind) -> &'static [GoalSpec] {
 // par défaut (sauf mention `interval(n)` déjà réduit : 5 → 3, 20 → 10,
 // 16 → 8). `unseen(300)` = raiders (`Evoker`, `Illusioner`). Les buts de
 // ciblage encore non portés sont documentés dans `targeting.rs` et dans le
-// commentaire de la table du mob (Rabbit tueur, Vex copie du propriétaire,
-// TraderLlama, Wither, Brains).
+// commentaire de la table du mob (Rabbit tueur, TraderLlama, Wither,
+// Brains).
 
 const NO_CLASSES: &[TargetClass] = &[];
 const RAIDER_CLASSES: &[TargetClass] = &[TargetClass::Raider];
@@ -1208,9 +1208,11 @@ const T_SILVERFISH: &[TargetGoalSpec] = &[
 ];
 
 /// Vex.java:96-98 : 1 HurtByTargetGoal(this, Raider.class).setAlertOthers(),
-/// 2 VexCopyOwnerTargetGoal (propriétaire = Evoker, non porté), 3 Nearest<Player>(true).
+/// 2 VexCopyOwnerTargetGoal (propriétaire = Evocateur, `Vex::owner`),
+/// 3 Nearest<Player>(true).
 const T_VEX: &[TargetGoalSpec] = &[
     tg(1, TargetGoalKind::HurtBy(hurt_ignore_raiders_alert())),
+    tg(2, TargetGoalKind::VexCopyOwnerTarget),
     tg(3, TargetGoalKind::Nearest(nearest_player(true))),
 ];
 

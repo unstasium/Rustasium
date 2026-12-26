@@ -143,7 +143,7 @@
 //     `trident_from_mob`/arbalète n'acceptent que `PlayerPhysics`, seul le
 //     crachat de lama accepte un monstre via `llama_spit_from_mob_at`),
 //     projectiles de shulker vers un mob (`HurtByTargetGoal` non joueur),
-//     cibles conditionnelles de Fox/Rabbit tueur, `VexCopyOwnerTargetGoal`,
+//     cibles conditionnelles de Fox/Rabbit tueur,
 //     `ShulkerDefenseAttackGoal` (équipes, jamais ciblé) ;
 //     `VindicatorJohnnyAttackGoal` est porté via `NearestSpec::johnny_only`
 //     (`Mob::is_johnny`, nom « Johnny ») et la sorcière via

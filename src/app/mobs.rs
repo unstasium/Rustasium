@@ -943,6 +943,7 @@ impl App {
                     mob.rng = fang_rng;
                 }
                 // Invocations de Vex (`EvokerSummonSpellGoal`).
+                let owner_uid = mob.uid;
                 for spawn in mob.take_pending_summons() {
                     let mut summon_rng = mob.rng;
                     let mut vex = Mob::new(spawn.kind, spawn.position, &mut summon_rng);
@@ -951,6 +952,8 @@ impl App {
                         state.limited_life = true;
                         state.life_ticks = spawn.life_ticks;
                         state.bound_origin = Some(spawn.position);
+                        // `Evoker.setOwner(vex)` (`Vex.owner`).
+                        state.owner = Some(owner_uid);
                     }
                     summoned_mobs.push(vex);
                 }

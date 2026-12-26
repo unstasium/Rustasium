@@ -1501,6 +1501,9 @@ pub struct EvokerState {
 pub struct VexState {
     /// `Vex.boundOrigin` (BlockPos).
     pub bound_origin: Option<Vector3<f32>>,
+    /// `Vex.owner` : uid stable du mob propriétaire (l'Évocateur qui a invoqué
+    /// le Vex, `Evoker.summon`), lu par `VexCopyOwnerTargetGoal`.
+    pub owner: Option<u64>,
     /// `limitedLifeTicks` ; `hasLimitedLife` = `limited_life`.
     pub life_ticks: i32,
     pub limited_life: bool,
@@ -1519,6 +1522,7 @@ impl Default for VexState {
     fn default() -> Self {
         Self {
             bound_origin: None,
+            owner: None,
             life_ticks: 0,
             limited_life: false,
             charging: false,
@@ -6783,6 +6787,44 @@ impl Mob {
                     && self.ai.last_hurt_by_mob_timestamp
                         > goal.state.last_hurt_by_player_timestamp
             }
+            TargetGoalKind::VexCopyOwnerTarget => {
+                // `Vex.VexCopyOwnerTargetGoal.canUse` (Vex.java:278-281) :
+                // propriétaire non nul, cible du propriétaire non nulle, et
+                // `canAttack(owner.getTarget(), copyOwnerTargeting)`
+                // (`forNonCombat().ignoreLineOfSight().ignoreInvisibilityTesting()`).
+                if self.kind != MobKind::Vex {
+                    return false;
+                }
+                let Some(owner_uid) = self.vex.as_ref().and_then(|v| v.owner) else {
+                    return false;
+                };
+                let Some(owner) = view.find(EntityId::mob(owner_uid)) else {
+                    return false;
+                };
+                let Some(target_id) = owner.target else {
+                    return false;
+                };
+                let Some(target) = view.find(target_id).cloned() else {
+                    return false;
+                };
+                let conditions = TargetingConditions::for_non_combat()
+                    .ignore_line_of_sight()
+                    .ignore_invisibility_testing();
+                if !self.target_conditions_test(
+                    &conditions, &target, world, player, view, difficulty,
+                ) {
+                    return false;
+                }
+                let self_snap = self.target_self_snapshot(world, view);
+                if !targeting::can_attack(&self_snap, &target, difficulty)
+                    || !targeting::can_attack_type(&self_snap, &target)
+                    || targeting::is_allied_to(&self_snap, &target)
+                {
+                    return false;
+                }
+                goal.state.target = Some(target_id);
+                true
+            }
             TargetGoalKind::DefendTrusted => {
                 // `Fox.DefendTrustedTargetGoal.canUse` (Fox.java:699-719) :
                 // renard avec au moins un UUID de confiance, tirage
@@ -7030,6 +7072,12 @@ impl Mob {
                     goal, false, follow, world, player, view, difficulty,
                 )
             }
+            TargetGoalKind::VexCopyOwnerTarget => {
+                let follow = self.follow_range() as f64;
+                self.target_goal_base_continue(
+                    goal, false, follow, world, player, view, difficulty,
+                )
+            }
             TargetGoalKind::DefendTrusted => {
                 let follow = self.follow_range() as f64;
                 self.target_goal_base_continue(
@@ -7108,6 +7156,13 @@ impl Mob {
                     self.ai.target = Some(id);
                     goal.state.target = Some(id);
                     goal.state.timestamp = timestamp;
+                }
+                self.target_goal_base_start(goal);
+            }
+            TargetGoalKind::VexCopyOwnerTarget => {
+                // `VexCopyOwnerTargetGoal.start` : `setTarget(owner.getTarget())`.
+                if let Some(id) = goal.state.target {
+                    self.ai.target = Some(id);
                 }
                 self.target_goal_base_start(goal);
             }
@@ -10748,8 +10803,18 @@ impl Mob {
         }
         // Vex : vol sans gravité (`Vex.tick` : `noPhysics`, `setNoGravity`),
         // charge et durée de vie limitée (`Vex.java`). `noPhysics` est porté
-        // par un déplacement direct (pas de balayage de collision).
+        // par un déplacement direct (pas de balayage de collision). Le
+        // `targetSelector` Vanilla (`Mob.serverAiStep`) tourne avant le tick
+        // dédié pour alimenter `VexCopyOwnerTargetGoal` / `HurtByTargetGoal`.
         if self.kind == MobKind::Vex {
+            let _ = self.tick_target_selector_only(
+                world,
+                player,
+                in_water,
+                holding_wheat,
+                difficulty,
+                view,
+            );
             let damage = self.tick_vex(world, player);
             self.apply_vex_flight();
             self.update_head(player);
@@ -24313,6 +24378,57 @@ impl Mob {
         damage
     }
 
+    /// Variante `serverAiStep` limitée au `targetSelector` (mobs à IA dédiée
+    /// hors sélecteur générique comme le Vex) : même cadence et même
+    /// `Sensing.tick()` que [`Mob::tick_goal_selectors`].
+    fn tick_target_selector_only(
+        &mut self,
+        world: &mut World,
+        player: Option<&PlayerPhysics>,
+        in_water: bool,
+        holding_wheat: bool,
+        difficulty: i32,
+        view: Option<&EntityView>,
+    ) -> Option<f32> {
+        self.ai.sensing.tick();
+        let local_view;
+        let view: &EntityView = match view {
+            Some(v) => v,
+            None => {
+                local_view = EntityView::single_mob(self, player, Some(&*world), difficulty);
+                &local_view
+            }
+        };
+        let i = (world.ticks.now() as i64).wrapping_add(self.entity_id as i64);
+        let full_tick = !(i.rem_euclid(2) != 0 && self.age_ticks > 1);
+        if full_tick {
+            self.ai.jump = false;
+        }
+        let mut target_selector = std::mem::take(&mut self.ai.target_selector);
+        let mut damage = None;
+        {
+            let mut rt = MobGoalRuntime {
+                mob: self,
+                world,
+                player,
+                holding_wheat,
+                in_water,
+                difficulty,
+                view,
+                damage: None,
+            };
+            if full_tick {
+                target_selector.tick(&mut rt);
+            } else {
+                target_selector.tick_running_goals(false, &mut rt);
+            }
+            damage = rt.damage;
+        }
+        self.ai.target_selector = target_selector;
+        self.refresh_active_goal();
+        damage
+    }
+
     /// `EatBlockGoal.canUse` (EatBlockGoal.java:75-86) : herbe haute aux pieds
     /// (`Blocks.GRASS` = `BLOCK_GRASS_PLANT` du moteur) ou bloc d'herbe dessous.
     fn eat_block_ready(&self, world: &World) -> bool {
@@ -30915,6 +31031,43 @@ mod tests {
             cube.tick(&mut world, None);
         }
         assert_eq!(cube.health, before, "immunisé au feu : aucun dégât magma");
+    }
+
+    /// `VexCopyOwnerTargetGoal` : le Vex recopie la cible de son Évocateur
+    /// propriétaire (`Vex.owner`) si elle passe les conditions non-combat
+    /// (sans ligne de vue ni test d'invisibilité) ; sans cible du
+    /// propriétaire, il n'en acquiert aucune.
+    #[test]
+    fn vex_recopie_la_cible_de_son_evocateur() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let mut rng = 31u32;
+        let zombie = Mob::new(MobKind::Zombie, Vector3::new(12.5, 300.0, 8.5), &mut rng);
+        let zombie_id = EntityId::mob(zombie.uid);
+        let mut evoker = Mob::new(MobKind::Evoker, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        evoker.ai.target = Some(zombie_id);
+        let owner_uid = evoker.uid;
+        let mut vex = Mob::new(MobKind::Vex, Vector3::new(9.5, 301.0, 8.5), &mut rng);
+        vex.vex.as_mut().unwrap().owner = Some(owner_uid);
+        vex.ai.goal_selector.remove_all_goals(|_| true);
+        let mobs = vec![evoker.clone(), vex.clone(), zombie.clone()];
+        let view = view_capture(&mobs, None, &world);
+        let mut vex_run = vex.clone();
+        vex_run.ai.goal_selector.remove_all_goals(|_| true);
+        vex_run.tick_ctx_with_view(&mut world, None, false, DEFAULT_DIFFICULTY, Some(&view));
+        assert_eq!(vex_run.ai.target, Some(zombie_id));
+
+        // Propriétaire sans cible : aucun ciblage.
+        let mut calm = evoker;
+        calm.ai.target = None;
+        let mut vex2 = vex;
+        vex2.ai.target = None;
+        let mobs = vec![calm.clone(), vex2.clone(), zombie];
+        let view = view_capture(&mobs, None, &world);
+        let mut vex2_run = vex2;
+        vex2_run.ai.goal_selector.remove_all_goals(|_| true);
+        vex2_run.tick_ctx_with_view(&mut world, None, false, DEFAULT_DIFFICULTY, Some(&view));
+        assert_eq!(vex2_run.ai.target, None);
     }
 
     /// `ClimbOnTopOfPowderSnowGoal` : le lapin (tag
