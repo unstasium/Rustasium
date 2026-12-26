@@ -232,6 +232,10 @@ pub struct EntityAnimationState {
     pub iron_golem_attack_tick: f32,
     /// `IronGolem.getOfferFlowerTick()`.
     pub iron_golem_offer_flower_tick: f32,
+    /// `IronGolem.getCrackiness().ordinal()` (même encodage que
+    /// `entity::mob::iron_golem_crackiness` : 0 = HIGH, 1 = MEDIUM,
+    /// 2 = LOW, 3 = NONE). Choisit la couche `IronGolemCrackinessLayer`.
+    pub iron_golem_crackiness: u8,
     /// `HoglinBase.getAttackAnimationRemainingTicks()` (ticks).
     pub hoglin_attack_ticks: f32,
     /// `Villager` : compteur « malheureux » (`AbstractVillager.getUnhappyCounter`)
@@ -437,6 +441,7 @@ impl Default for EntityAnimationState {
             has_chest: false,
             iron_golem_attack_tick: 0.0,
             iron_golem_offer_flower_tick: 0.0,
+            iron_golem_crackiness: 3,
             hoglin_attack_ticks: 0.0,
             polar_bear_standing_scale: 0.0,
             villager_unhappy_counter: 0.0,
@@ -624,6 +629,7 @@ impl EntityAnimationState {
             && !self.has_chest
             && self.iron_golem_attack_tick <= 0.0
             && self.iron_golem_offer_flower_tick <= 0.0
+            && self.iron_golem_crackiness == 3
             && self.hoglin_attack_ticks <= 0.0
             && self.polar_bear_standing_scale <= 0.0
             && self.villager_unhappy_counter <= 0.0

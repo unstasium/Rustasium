@@ -624,6 +624,17 @@ fn panda_render_transform(
     Some(to * r * local * r_inv * from)
 }
 
+/// Couche `IronGolemCrackinessLayer` (`IronGolem.Crackiness` : 0 = HIGH,
+/// 1 = MEDIUM, 2 = LOW, 3 = NONE). `None` pour un golem intact.
+pub fn iron_golem_crack_texture(crackiness: u8) -> Option<&'static str> {
+    Some(match crackiness {
+        0 => "minecraft/textures/entity/iron_golem/iron_golem_crackiness_high.png",
+        1 => "minecraft/textures/entity/iron_golem/iron_golem_crackiness_medium.png",
+        2 => "minecraft/textures/entity/iron_golem/iron_golem_crackiness_low.png",
+        _ => return None,
+    })
+}
+
 /// Couches étendues d'une entité : modèle de base (variante de texture),
 /// overlay de variante (laine, profession, motif…) et équipement (armures,
 /// objets tenus). Chaque couche porte sa texture ; l'app peut les lier dans
@@ -781,6 +792,21 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
             indices: layer_indices,
             item_atlas: false,
         });
+    }
+
+    // `IronGolemCrackinessLayer` : couche de fissures selon
+    // `IronGolem.getCrackiness()` (même géométrie que le golem de base,
+    // texture `iron_golem_crackiness_{high,medium,low}.png`).
+    if data.model == ModelKind::IronGolem {
+        if let Some(path) = iron_golem_crack_texture(visuals.animation.iron_golem_crackiness) {
+            layers.push(EntityLayer {
+                texture_path: path.to_string(),
+                tint: variants::NO_TINT,
+                vertices: vertices.clone(),
+                indices: indices.clone(),
+                item_atlas: false,
+            });
+        }
     }
 
     layers.extend(equipment::equipment_layers_with_animation(
@@ -2001,4 +2027,45 @@ mod tests {
             warm[0].vertices[0].position
         );
     }
+
+    /// `IronGolemCrackinessLayer` : la couche de fissures suit la santé du
+    /// golem (HIGH < 25 %, MEDIUM, LOW ≥ 50 %, NONE ≥ 75 %), avec la même
+    /// géométrie que le modèle et la texture Vanilla dédiée.
+    #[test]
+    fn couche_fissures_golem_de_fer() {
+        let golem = data(ModelKind::IronGolem);
+        let intact = EntityVisualData::default();
+        let base = entity_layers_ext(&golem, &intact);
+        assert!(
+            base.iter()
+                .all(|l| !l.texture_path.contains("crackiness")),
+            "golem intact sans couche de fissures"
+        );
+        for (crack, name) in [
+            (0u8, "iron_golem_crackiness_high.png"),
+            (1, "iron_golem_crackiness_medium.png"),
+            (2, "iron_golem_crackiness_low.png"),
+        ] {
+            let mut visuals = EntityVisualData::default();
+            visuals.animation.iron_golem_crackiness = crack;
+            let layers = entity_layers_ext(&golem, &visuals);
+            let layer = layers
+                .iter()
+                .find(|l| l.texture_path.ends_with(name))
+                .unwrap_or_else(|| panic!("couche {name} attendue"));
+            assert_eq!(
+                layer.texture_path,
+                format!("minecraft/textures/entity/iron_golem/{name}")
+            );
+            assert_eq!(layer.vertices.len(), base[0].vertices.len());
+            assert!(!layer.item_atlas);
+        }
+        assert_eq!(iron_golem_crack_texture(3), None);
+        // Seuil de santé : `IronGolem.Crackiness.byFraction`.
+        assert_eq!(crate::entity::mob::iron_golem_crackiness(20.0, 100.0), 0);
+        assert_eq!(crate::entity::mob::iron_golem_crackiness(30.0, 100.0), 1);
+        assert_eq!(crate::entity::mob::iron_golem_crackiness(60.0, 100.0), 2);
+        assert_eq!(crate::entity::mob::iron_golem_crackiness(80.0, 100.0), 3);
+    }
+
 }

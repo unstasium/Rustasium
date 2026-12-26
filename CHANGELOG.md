@@ -1,6 +1,20 @@
 ## [Unreleased]
 
 
+### Rendu : fissures du golem de fer (`IronGolemCrackinessLayer`)
+- **État de rendu** (`render/entity/animation.rs`) : nouveau champ
+  `EntityAnimationState::iron_golem_crackiness` (encodage Vanilla 0 = HIGH,
+  1 = MEDIUM, 2 = LOW, 3 = NONE, valeur par défaut 3) alimenté par
+  `Mob::render_visuals` depuis `iron_golem_crackiness(health, max_health)`
+  (désormais publique dans `entity/mob.rs`, seuils 0,25/0,5/0,75).
+- **Couche** (`render/entity/mod.rs`) : `IronGolemCrackinessLayer` ajoute sur
+  le modèle de base du golem la texture
+  `iron_golem_crackiness_{high,medium,low}.png` (même géométrie, sans
+  équipement), absente pour un golem intact.
+- **Tests** : `couche_fissures_golem_de_fer` (absence à 3, trois textures et
+  géométrie conforme aux seuils de santé) ; suite `render::entity` (415 verts).
+
+
 ### Rendu : champignons des vaches champignon (`MushroomCowMushroomLayer`)
 - **Géométrie et couches** (`render/entity/projectile.rs`) : trois blocs croisés
   (`block/cross`, deux plans diagonaux `0.05..0.95` en `rescale` 45°, faces

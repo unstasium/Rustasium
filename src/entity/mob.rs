@@ -4836,9 +4836,10 @@ pub fn is_enderman_holdable(block: u16) -> bool {
 }
 
 /// `IronGolem.Crackiness.byFraction` (l. 316-329) : niveau de fissuration
-/// 0 = HIGH (< 0.25), 1 = MEDIUM, 2 = LOW, 3 = NONE (≥ 0.75). Comparaison
-/// d'égalité uniquement (l'énumération Vanilla n'est pas exposée au rendu ici).
-fn iron_golem_crackiness(health: f32, max_health: f32) -> u8 {
+/// 0 = HIGH (< 0.25), 1 = MEDIUM, 2 = LOW, 3 = NONE (≥ 0.75). Exposé au rendu
+/// via `EntityAnimationState::iron_golem_crackiness` (couche
+/// `IronGolemCrackinessLayer`).
+pub fn iron_golem_crackiness(health: f32, max_health: f32) -> u8 {
     if max_health <= 0.0 {
         return 3;
     }
@@ -27311,6 +27312,7 @@ impl Mob {
         if let Some(st) = self.iron_golem.as_ref() {
             animation.iron_golem_attack_tick = st.attack_animation_ticks.max(0) as f32;
             animation.iron_golem_offer_flower_tick = st.offer_flower_ticks.max(0) as f32;
+            animation.iron_golem_crackiness = iron_golem_crackiness(self.health, self.max_health());
         }
         if let Some(st) = self.hoglin.as_ref() {
             animation.hoglin_attack_ticks = st.attack_animation.max(0) as f32;
