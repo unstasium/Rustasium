@@ -3031,11 +3031,11 @@ impl App {
             // Block entities dynamiques : snapshot lecture seule du registre
             // (coffres, panneaux, feux de camp, générateurs). Le verrou du monde
             // n'est pris que pour lire l'état/orientation des blocs.
-            let block_entities = crate::world::block_entity::snapshot_all();
+            let block_entities = crate::world::block_entity::snapshot_all_shared();
             let mut block_entity_data = {
                 let world = self.world.lock().ok();
                 let mut data = build_block_entity_render_data_partial(
-                    &block_entities,
+                    block_entities.as_slice(),
                     world.as_deref(),
                     partial,
                 );

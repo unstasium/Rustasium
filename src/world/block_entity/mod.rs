@@ -1749,6 +1749,53 @@ pub fn snapshot_all() -> Vec<(Pos, BlockEntity)> {
     out
 }
 
+/// Cache du snapshot de rendu partagé, indexé sur l'`epoch` du registre.
+struct SnapshotCache {
+    epoch: Option<u64>,
+    data: std::sync::Arc<Vec<(Pos, BlockEntity)>>,
+}
+
+fn snapshot_cache() -> &'static Mutex<SnapshotCache> {
+    static CACHE: OnceLock<Mutex<SnapshotCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(SnapshotCache {
+            epoch: None,
+            data: std::sync::Arc::new(Vec::new()),
+        })
+    })
+}
+
+/// Comme [`snapshot_all`], mais **partage** la copie triée entre les frames
+/// tant que le registre n'a pas changé (`Registry::epoch`, incrémenté par
+/// `insert`/`remove`/`get_mut`/`clear`). Le rendu (`app/frame.rs`) évite ainsi
+/// de cloner tous les panneaux/coffres et de retrier à chaque frame ; un
+/// `Arc` est renvoyé (clone O(1) sur cache chaud). En cas de changement,
+/// l'instantané est reconstruit sous le verrou du registre (ordre
+/// registre → cache, jamais l'inverse).
+pub fn snapshot_all_shared() -> std::sync::Arc<Vec<(Pos, BlockEntity)>> {
+    let Ok(reg) = registry().lock() else {
+        return std::sync::Arc::new(Vec::new());
+    };
+    let epoch = reg.epoch;
+    if let Ok(cache) = snapshot_cache().lock() {
+        if cache.epoch == Some(epoch) {
+            return cache.data.clone();
+        }
+    }
+    let mut out: Vec<(Pos, BlockEntity)> = reg
+        .entries
+        .iter()
+        .map(|(&pos, be)| (pos, be.clone()))
+        .collect();
+    out.sort_by_key(|(pos, _)| *pos);
+    let arc = std::sync::Arc::new(out);
+    if let Ok(mut cache) = snapshot_cache().lock() {
+        cache.epoch = Some(epoch);
+        cache.data = arc.clone();
+    }
+    arc
+}
+
 /// Positions sauvegardées d'un type donné.
 pub fn positions_of(kind: BlockEntityKind) -> Vec<Pos> {
     registry()
@@ -3749,6 +3796,83 @@ mod tests {
 
     /// `snapshot_all` retourne une copie triée sans retirer l'état du registre
     /// (lecture seule pour le rendu) ; un registre vide donne une liste vide.
+    #[test]
+    fn snapshot_all_shared_voit_les_mutations_triees() {
+        let p0 = (100_000, 64, 0);
+        let p1 = (100_001, 64, 0);
+        forget(p0);
+        forget(p1);
+        store(p1, BlockEntity::Sign(sign::SignState::default()));
+        store(p0, BlockEntity::Sign(sign::SignState::default()));
+        let snap = snapshot_all_shared();
+        let i0 = snap.iter().position(|(p, _)| *p == p0);
+        let i1 = snap.iter().position(|(p, _)| *p == p1);
+        assert!(i0.is_some() && i1.is_some(), "les deux panneaux sont présents");
+        assert!(i0.unwrap() < i1.unwrap(), "instantané trié par position");
+        // Une mutation en place (`with_entity_mut` → `get_mut` → `touch`)
+        // produit un nouvel instantané qui reflète la nouvelle valeur.
+        let changed = with_entity_mut(p0, |be| {
+            if let BlockEntity::Sign(s) = be {
+                s.set_line(true, 0, "modifie");
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(changed, Some(true));
+        let snap2 = snapshot_all_shared();
+        let updated = snap2
+            .iter()
+            .find(|(p, _)| *p == p0)
+            .and_then(|(_, be)| match be {
+                BlockEntity::Sign(s) => Some(s.front[0] == "modifie"),
+                _ => None,
+            });
+        assert_eq!(updated, Some(true));
+        forget(p0);
+        forget(p1);
+    }
+
+    /// Avant/après du snapshot de rendu pour 2000 panneaux (60 frames,
+    /// registre inchangé) : `snapshot_all` clone les 2000 états + trie à
+    /// chaque frame ; `snapshot_all_shared` réutilise l'`Arc` après la
+    /// première frame.
+    /// Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_snapshot_all_partage -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark long"]
+    fn bench_snapshot_all_partage() {
+        use std::time::Instant;
+        clear_registry();
+        for i in 0..2000 {
+            store(
+                (i, 64, 0),
+                BlockEntity::Sign(sign::SignState::default()),
+            );
+        }
+        let frames = 60usize;
+        let mut sink = 0usize;
+        let start = Instant::now();
+        for _ in 0..frames {
+            let snap = snapshot_all();
+            sink += snap.len();
+        }
+        let before = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..frames {
+            let snap = snapshot_all_shared();
+            sink += snap.len();
+        }
+        let after = start.elapsed();
+        eprintln!(
+            "[SNAPSHOT] {frames} frames × 2000 panneaux : avant {:.3} ms, après {:.3} ms (×{:.1}), sink={sink}",
+            before.as_secs_f64() * 1e3,
+            after.as_secs_f64() * 1e3,
+            before.as_secs_f64() / after.as_secs_f64().max(1e-9),
+        );
+        clear_registry();
+    }
+
     #[test]
     fn snapshot_all_is_read_only_sorted_and_empty_safe() {
         let _guard = test_lock();

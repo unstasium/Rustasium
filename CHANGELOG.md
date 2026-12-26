@@ -1,5 +1,18 @@
 ## [Unreleased]
 
+### Moteur : snapshot de rendu des block entities partagé par frame (`snapshot_all_shared`)
+- **Cache par `epoch`** (`world/block_entity/mod.rs`) : `snapshot_all_shared()`
+  renvoie un `Arc` de la liste triée des états, réutilisé tant que le registre
+  n'a pas changé (`Registry::epoch`, incrémenté par `insert`/`remove`/
+  `get_mut`/`clear`). Le rendu (`app/frame.rs`) n'clone plus tous les
+  panneaux/coffres ni ne retrie à chaque frame ; `snapshot_all()` reste
+  disponible pour les appelants/tests existants.
+- **Perf reproductible** (`bench_snapshot_all_partage`, ignoré) : 2000 panneaux
+  × 60 frames à registre inchangé : **54,158 ms → 0,741 ms (×73,0)** en
+  debug/test ; cache invalidé correctement sur `store` et `with_entity_mut`.
+- **Tests** : `snapshot_all_shared_voit_les_mutations_triees` plus le test
+  existant `snapshot_all_is_read_only_sorted_and_empty_safe`.
+
 ### Rendu : texte des panneaux en glyphes bitmap Vanilla (`SignRenderer.renderSignText`)
 - **Glyphes réels** (`render/block_entity.rs`) : chaque ligne de panneau (debout,
   mural, suspendu, recto/verso) est rendue avec les glyphes de la police
