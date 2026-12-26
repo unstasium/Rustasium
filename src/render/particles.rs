@@ -22,7 +22,11 @@
 //   `CampfireSmokeParticle`, `WaxOnParticle`, `WaxOffParticle`,
 //   `SculkSoulParticle`, `ElectricSparkParticle`, `TotemParticle`,
 //   `DragonBreathParticle`, `AttackSweepParticle`, `DustParticle`,
-//   `BreakingItemParticle` (`ParticleTypes.ITEM`).
+//   `BreakingItemParticle` (`ParticleTypes.ITEM`), `DripParticle` (miel, larme
+//   d'obsidienne, spore de fleur de spore), `ReversePortalParticle`,
+//   `BubbleColumnUpParticle`, `WaterCurrentDownParticle`, `SuspendedParticle`
+//   (spore en suspension), `CherryParticle`, `SuspendedTownParticle`
+//   (mycélium).
 //
 // Les intervalles de durée/taille et les constantes `gravity`/`friction`
 // ci-dessous sont dérivés des constructeurs Java (formules `random.nextFloat()`
@@ -134,6 +138,24 @@ pub enum ParticleKind {
     Enchantment,
     /// Goutte d'eau qui tombe : `DripParticle.DrippingWaterHangParticle`.
     DrippingWater,
+    /// Goutte de miel qui tombe (`DripParticle.createHoneyHangParticle`).
+    DrippingHoney,
+    /// Larme d'obsidienne qui tombe (`DripParticle.createObsidianTearHangParticle`).
+    DrippingObsidianTear,
+    /// Portail inverse (ancre de réapparition chargée, `ReversePortalParticle`).
+    ReversePortal,
+    /// Colonne de bulles montante (`BubbleColumnUpParticle`).
+    BubbleColumnUp,
+    /// Courant d'eau descendant (`WaterCurrentDownParticle`).
+    CurrentDown,
+    /// Fleur de spore qui tombe (`DripParticle.createSporeBlossomFallParticle`).
+    FallingSporeBlossom,
+    /// Spore en suspension d'une fleur de spore (`SuspendedParticle.SporeBlossomAirProvider`).
+    SporeBlossomAir,
+    /// Pétale de cerisier (`CherryParticle`).
+    CherryLeaves,
+    /// Spore de mycélium (`SuspendedTownParticle`).
+    Mycelium,
     /// Pluie : `RainParticle`.
     Rain,
     /// Flocon : `SnowflakeParticle`.
@@ -469,8 +491,100 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             lifetime: (40, 40),
             size: (0.2, 0.4),
             color: [0.2, 0.3, 1.0, 1.0],
-            gravity: 0.03, // 0.06·0.02 / 0.04
+            // `DripParticle` (gravity 0.06) puis `DripHangParticle` (×0.02) :
+            // 0.0012, appliqué par `yd -= 0.04 · gravity`.
+            gravity: 0.0012,
             friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `DripParticle.createHoneyHangParticle` : `DripHangParticle`
+        // (gravity ×0.02) puis ×0.01, durée 100, `(0.622, 0.508, 0.082)`.
+        DrippingHoney => KindSpec {
+            lifetime: (100, 100),
+            size: (0.2, 0.4),
+            color: [0.622, 0.508, 0.082, 1.0],
+            gravity: 0.000_012,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `DripParticle.createObsidianTearHangParticle` : même géométrie que
+        // le miel, couleur `(0.51171875, 0.03125, 0.890625)`.
+        DrippingObsidianTear => KindSpec {
+            lifetime: (100, 100),
+            size: (0.2, 0.4),
+            color: [0.511_718_75, 0.031_25, 0.890_625, 1.0],
+            gravity: 0.000_012,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `ReversePortalParticle` : `PortalParticle` avec `quadSize ×1.5`
+        // (largeur 0.15..0.21) et durée `rand·2 + 60` (60..=61).
+        ReversePortal => KindSpec {
+            lifetime: (60, 61),
+            size: (0.15, 0.21),
+            color: [0.63, 0.21, 0.70, 1.0],
+            gravity: 0.0,
+            friction: 0.99,
+            curve: SizeCurve::Portal,
+        },
+        // `BubbleColumnUpParticle` : `gravity -0.125`, `friction 0.85`,
+        // `quadSize *= r·0.6+0.2` (largeur 0.04..0.16), durée 40..200.
+        BubbleColumnUp => KindSpec {
+            lifetime: (40, 200),
+            size: (0.04, 0.16),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: -0.125,
+            friction: 0.85,
+            curve: SizeCurve::Constant,
+        },
+        // `WaterCurrentDownParticle` : durée 30..90, gravité 0.002,
+        // `quadSize *= r·0.6+0.2` (largeur 0.04..0.16).
+        CurrentDown => KindSpec {
+            lifetime: (30, 90),
+            size: (0.04, 0.16),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.002,
+            friction: 0.98,
+            curve: SizeCurve::Constant,
+        },
+        // `DripParticle.createSporeBlossomFallParticle` : `FallingParticle`
+        // gravité 0.005, durée `64 / randomBetween(0.1, 0.9)` (71..=640).
+        FallingSporeBlossom => KindSpec {
+            lifetime: (71, 640),
+            size: (0.2, 0.4),
+            color: [0.32, 0.5, 0.22, 1.0],
+            gravity: 0.005,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedParticle.SporeBlossomAirProvider` : durée 500..=1000,
+        // gravité 0.01, friction 1.0, `quadSize *= r·0.6+0.2`.
+        SporeBlossomAir => KindSpec {
+            lifetime: (500, 1000),
+            size: (0.04, 0.16),
+            color: [0.32, 0.5, 0.22, 1.0],
+            gravity: 0.01,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `CherryParticle` : durée 300, gravité 0.00075, friction 1.0,
+        // `quadSize` 0.05 ou 0.075 (largeur 0.1..0.15).
+        CherryLeaves => KindSpec {
+            lifetime: (300, 300),
+            size: (0.1, 0.15),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.000_75,
+            friction: 1.0,
+            curve: SizeCurve::Constant,
+        },
+        // `SuspendedTownParticle` (mycélium) : durée 20..=100, friction 0.99,
+        // `quadSize *= r·0.6+0.5` (largeur 0.1..0.22), gris 0.2..0.3.
+        Mycelium => KindSpec {
+            lifetime: (20, 100),
+            size: (0.1, 0.22),
+            color: [0.25, 0.25, 0.25, 1.0],
+            gravity: 0.0,
+            friction: 0.99,
             curve: SizeCurve::Constant,
         },
         // `WaterDropParticle` : `gravity 0.06` appliquée directement,
@@ -873,7 +987,7 @@ impl ParticleSystem {
             // `TotemParticle` : 1 cas sur 4 couleur « claire », sinon sombre.
             ParticleKind::Totem => self.next_totem_color(),
             // `PortalParticle` : `f = r·0.6+0.4`, `(0.9f, 0.3f, f)`.
-            ParticleKind::Portal => {
+            ParticleKind::Portal | ParticleKind::ReversePortal => {
                 let f = self.next_f32() * 0.6 + 0.4;
                 [f * 0.9, f * 0.3, f, 1.0]
             }
@@ -2193,8 +2307,20 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         AngryVillager => &["angry"],
         // `enchant.json` : sga_a..sga_z, tiré au hasard par particule.
         Enchantment => &["sga_a"],
-        // `DrippingWater` = `DripHangParticle` (suspendu) → drip_hang.
-        DrippingWater => &["drip_hang"],
+        // `DrippingWater`/`DrippingHoney`/`DrippingObsidianTear` =
+        // `DripHangParticle` (suspendu) → drip_hang.
+        DrippingWater | DrippingHoney | DrippingObsidianTear => &["drip_hang"],
+        // `FallingSporeBlossom` (et `SPORE_BLOSSOM_AIR`, même sprite drip_fall).
+        FallingSporeBlossom | SporeBlossomAir => &["drip_fall"],
+        // `reverse_portal.json` / `mycelium.json` : generic_0..7 (pickSprite).
+        ReversePortal | Mycelium => &["generic_0"],
+        // `bubble_column_up.json` / `current_down.json` : sprite bubble.
+        BubbleColumnUp | CurrentDown => &["bubble"],
+        // `cherry_leaves.json` : 12 frames cherry_0..cherry_11.
+        CherryLeaves => &[
+            "cherry_0", "cherry_1", "cherry_2", "cherry_3", "cherry_4", "cherry_5",
+            "cherry_6", "cherry_7", "cherry_8", "cherry_9", "cherry_10", "cherry_11",
+        ],
         Rain => &["splash_0"],
         // `snowflake.json` : generic_7 → generic_0.
         Snowflake => &[

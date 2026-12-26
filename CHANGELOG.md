@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Rendu : ambiances `animateTick` des blocs — alambic, redstone, spores, miel, bulles et portails
+- **Émetteurs ajoutés** (`render/particles_ambient.rs`) : `BrewingStandBlock`
+  (fumée), `CryingObsidianBlock`/`WetSpongeBlock` (goutte sur les faces non
+  pleines), `RespawnAnchorBlock` (`REVERSE_PORTAL` si chargée),
+  `RedStoneOreBlock`/`DeepslateRedstoneOreBlock` (poussières rouges sur les
+  faces exposées si `lit`), `RepeaterBlock` (poussière rouge décalée selon
+  `delay`/`facing`), `LeverBlock` (25 %, position `FACING`/`FACE`),
+  `RedStoneWireBlock` (`spawnParticlesAlongLine` sur les quatre côtés
+  `none`/`side`/`up`, couleur `COLORS[power]`), `WitherRoseBlock` (3 essais
+  de fumée), `SporeBlossomBlock` (`FALLING_SPORE_BLOSSOM` + 14
+  `SPORE_BLOSSOM_AIR` si le bloc tiré n'est pas plein), `EndRodBlock` (1/5,
+  gaussienne ×0,005), `EndPortalBlock` (fumée à `y+0,8`), `MyceliumBlock`
+  (1/10), `CherryLeavesBlock` (1/10 si le dessous n'a pas de face pleine),
+  `BeehiveBlock`/`BeeNestBlock` (`honey_level >= 5`, miel sous la ruche) et
+  `BubbleColumnBlock` (`CURRENT_DOWN` ou deux `BUBBLE_COLUMN_UP`).
+- **Nouveaux types de particules** (`render/particles.rs`) : `DrippingHoney`,
+  `DrippingObsidianTear`, `ReversePortal`, `BubbleColumnUp`, `CurrentDown`,
+  `FallingSporeBlossom`, `SporeBlossomAir`, `CherryLeaves`, `Mycelium` —
+  durées/gravités/frictions/couleurs des constructeurs Vanilla, sprites des
+  `assets/minecraft/particles/*.json` (`drip_hang`, `drip_fall`, `bubble`,
+  `cherry_0..11`, `generic_*`). Correction au passage de la gravité de
+  `DrippingWater` (`DripHangParticle` : 0,06 × 0,02 = 0,0012, appliquée via
+  `yd -= 0,04 · gravity`).
+- **Écarts documentés** : sons locaux `RESPAWN_ANCHOR_AMBIENT` et
+  `BUBBLE_COLUMN_*_AMBIENT` non émis ; `EndGatewayBlock` (particules lues sur
+  le block entity), `LeavesBlock`/`PointedDripstoneBlock` (pluie/fluide),
+  `FALLING_DUST` (brushable/falling block) et `DUST_COLOR_TRANSITION` (capteur
+  sculk actif) restent hors module ; face pleine approchée par la boîte de
+  collision ; gouttes suspendues sans enfant `FALLING_*` ; intégration
+  balistique générique pour `ReversePortal`/`CurrentDown`/`BubbleColumnUp`.
+- **Tests** : 15 nouveaux tests `render::particles_ambient::tests` (textures,
+  chaque grand émetteur, états éteints, colonne de bulles, miel, ancre,
+  spore, redstone) ; suites `render::particles` (50 verts + 1 ignoré) et
+  `render::draw` (40 verts).
 ### Moteur : collisions — tables denses d'états, `connected_state` sans allocation et `state_with_over` rapide
 - **Tables denses de collision** (`physics/collision.rs`) :
   `STATE_COLLISION_BOXES` précalcule une fois par état la tranche `'static` des

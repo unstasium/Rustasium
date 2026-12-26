@@ -35,7 +35,41 @@
 // - `LanternBlock` / `SoulLanternBlock` : **aucun** `animateTick` Vanilla →
 //   rien n'est émis (la lumière reste portée par le maillage/lightmap) ;
 // - `NoteBlock.triggerEvent` (particule `NOTE`) est émis côté app, au moment
-//   où le bloc de note joue (voir `App::tick`), pas ici.
+//   où le bloc de note joue (voir `App::tick`), pas ici ;
+// - **blocs ajoutés** (2e passe) : `BrewingStandBlock` (fumée),
+//   `CryingObsidianBlock`/`WetSpongeBlock` (gouttes sur faces non pleines),
+//   `RespawnAnchorBlock` (`REVERSE_PORTAL` si chargé), `RedStoneOreBlock`
+//   (poussière rouge sur faces exposées si `lit`), `RepeaterBlock`,
+//   `LeverBlock`, `RedStoneWireBlock` (poussières colorées par `power`),
+//   `WitherRoseBlock`, `SporeBlossomBlock` (`FALLING_SPORE_BLOSSOM` +
+//   `SPORE_BLOSSOM_AIR`), `EndRodBlock`, `EndPortalBlock`, `MyceliumBlock`,
+//   `CherryLeavesBlock`, `BeehiveBlock`/`BeeNestBlock` (miel si
+//   `honey_level >= 5`) et `BubbleColumnBlock` (`CURRENT_DOWN` /
+//   `BUBBLE_COLUMN_UP`) ; nouveaux `ParticleKind` : `DrippingHoney`,
+//   `DrippingObsidianTear`, `ReversePortal`, `BubbleColumnUp`, `CurrentDown`,
+//   `FallingSporeBlossom`, `SporeBlossomAir`, `CherryLeaves`, `Mycelium`.
+//
+// Écarts restants documentés (aucune invention) :
+// - les sons locaux de `RespawnAnchorBlock` (`RESPAWN_ANCHOR_AMBIENT`) et
+//   `BubbleColumnBlock` (`BUBBLE_COLUMN_*_AMBIENT`) ne sont pas émis par ce
+//   module (pas de variante `AmbientSound`/piste audio dédiée) ;
+// - `EndGatewayBlock.animateTick` (nombre de particules lu sur le block
+//   entity `end_gateway`) n'est pas branché ici (le block entity vit hors
+//   `World` verrouillé ; `end_gateway` garde son rendu de faisceau) ;
+// - `LeavesBlock`/`PointedDripstoneBlock` dépendent de la pluie/du fluide
+//   au-dessus (non disponibles dans `World` cloné par ce module) ;
+// - `BlockParticleOption` (`FALLING_DUST` de `BrushableBlock`/`FallingBlock`)
+//   et `DustColorTransitionOptions` (`SculkSensorBlock` actif) ne sont pas
+//   modélisés ; le voisin « face pleine » est approché par la boîte de
+//   collision (`is_face_full`) et `isCollisionShapeFullBlock` par
+//   `is_full_cube` ;
+// - les gouttes suspendues (`Dripping*`) ne relâchent pas leur enfant
+//   `FALLING_*` à expiration ; `BubbleColumnUp`/`CurrentDown`/`ReversePortal`
+//   utilisent l'intégration balistique générique (pas de `move()` ni de
+//   trajectoire paramétrique) ; `CherryLeaves` ne simule pas le balancement
+//   latéral ; `Mycelium` garde un gris fixe 0,25 au lieu du tirage 0,2..0,3 ;
+// - couleurs `RedStoneWireBlock` quantifiées en u8 (packed RGB) au lieu du
+//   `Vector3f` flottant de `DustParticleOptions`.
 //
 // Écarts assumés :
 // - le RNG est déterministe (`ParticleSystem::ambient_rng`) au lieu du
@@ -575,6 +609,408 @@ fn animate_tick(
                 }
             }
         }
+        // `BrewingStandBlock.animateTick` : une `SMOKE` à
+        // `(x+0.4+r·0.2, y+0.7+r·0.3, z+0.4+r·0.2)` à chaque évaluation.
+        "brewing_stand" => {
+            let d0 = fx + 0.4 + next_f64(rng) as f32 * 0.2;
+            let d1 = fy + 0.7 + next_f64(rng) as f32 * 0.3;
+            let d2 = fz + 0.4 + next_f64(rng) as f32 * 0.2;
+            particles.spawn_with_velocity(
+                ParticleKind::Smoke,
+                Vector3::new(d0, d1, d2),
+                Vector3::new(0.0, 0.0, 0.0),
+            );
+        }
+        // `CryingObsidianBlock.animateTick` : 1/5, direction aléatoire sauf UP,
+        // voisin dont la face opposée n'est pas pleine → `DRIPPING_OBSIDIAN_TEAR`.
+        "crying_obsidian" => {
+            if next_int(rng, 5) == 0 {
+                if let Some(dir) = random_direction_except_up(rng) {
+                    let (nx, ny, nz) = (x + dir[0], y + dir[1], z + dir[2]);
+                    if !neighbor_face_sturdy(world, (nx, ny, nz), opposite_face_dir(dir)) {
+                        let d0 = if dir[0] == 0 {
+                            next_f64(rng)
+                        } else {
+                            0.5 + dir[0] as f64 * 0.6
+                        };
+                        let d1 = if dir[1] == 0 {
+                            next_f64(rng)
+                        } else {
+                            0.5 + dir[1] as f64 * 0.6
+                        };
+                        let d2 = if dir[2] == 0 {
+                            next_f64(rng)
+                        } else {
+                            0.5 + dir[2] as f64 * 0.6
+                        };
+                        particles.spawn_with_velocity(
+                            ParticleKind::DrippingObsidianTear,
+                            Vector3::new(fx + d0 as f32, fy + d1 as f32, fz + d2 as f32),
+                            Vector3::new(0.0, 0.0, 0.0),
+                        );
+                    }
+                }
+            }
+        }
+        // `WetSpongeBlock.animateTick` : direction aléatoire sauf UP, voisin
+        // dont la face n'est pas pleine → `DRIPPING_WATER`.
+        "wet_sponge" => {
+            if let Some(dir) = random_direction_except_up(rng) {
+                let (nx, ny, nz) = (x + dir[0], y + dir[1], z + dir[2]);
+                if !neighbor_face_sturdy(world, (nx, ny, nz), opposite_face_dir(dir)) {
+                    let mut d0 = fx as f64;
+                    let mut d1 = fy as f64;
+                    let mut d2 = fz as f64;
+                    if dir[1] == -1 {
+                        d1 -= 0.05;
+                        d0 += next_f64(rng);
+                        d2 += next_f64(rng);
+                    } else {
+                        d1 += next_f64(rng) * 0.8;
+                        if dir[0] != 0 {
+                            d2 += next_f64(rng);
+                            if dir[0] == 1 {
+                                d0 += 1.0;
+                            } else {
+                                d0 += 0.05;
+                            }
+                        } else {
+                            d0 += next_f64(rng);
+                            if dir[2] == 1 {
+                                d2 += 1.0;
+                            } else {
+                                d2 += 0.05;
+                            }
+                        }
+                    }
+                    particles.spawn_with_velocity(
+                        ParticleKind::DrippingWater,
+                        Vector3::new(d0 as f32, d1 as f32, d2 as f32),
+                        Vector3::new(0.0, 0.0, 0.0),
+                    );
+                }
+            }
+        }
+        // `RespawnAnchorBlock.animateTick` : si `charge != 0`, une
+        // `REVERSE_PORTAL` au-dessus (`y+1`) avec `yd = nextFloat·0.04`.
+        "respawn_anchor" => {
+            let charge = property(state, "charges").and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
+            if charge != 0 {
+                let d0 = fx + 0.5 + (0.5 - next_f64(rng)) as f32;
+                let d1 = fy + 1.0;
+                let d2 = fz + 0.5 + (0.5 - next_f64(rng)) as f32;
+                let d3 = next_f32(rng) * 0.04;
+                particles.spawn_with_velocity(
+                    ParticleKind::ReversePortal,
+                    Vector3::new(d0, d1, d2),
+                    Vector3::new(0.0, d3, 0.0),
+                );
+            }
+        }
+        // `RedStoneOreBlock.spawnParticles` (si `lit=true`) : pour chacune des
+        // 6 directions, si le voisin n'est pas un bloc plein, une poussière
+        // rouge sur la face correspondante.
+        "redstone_ore" | "deepslate_redstone_ore" => {
+            if property(state, "lit") == Some("true") {
+                for dir in [
+                    [0, -1, 0],
+                    [0, 1, 0],
+                    [0, 0, -1],
+                    [0, 0, 1],
+                    [-1, 0, 0],
+                    [1, 0, 0],
+                ] {
+                    let (nx, ny, nz) = (x + dir[0], y + dir[1], z + dir[2]);
+                    let neighbor = world.get_state_world(nx, ny, nz);
+                    if !crate::world::chunk::Chunk::is_solid(
+                        crate::world::block::block_of_state(neighbor),
+                    ) {
+                        let d1 = if dir[0] != 0 {
+                            0.5 + 0.5625 * dir[0] as f64
+                        } else {
+                            next_f64(rng)
+                        };
+                        let d2 = if dir[1] != 0 {
+                            0.5 + 0.5625 * dir[1] as f64
+                        } else {
+                            next_f64(rng)
+                        };
+                        let d3 = if dir[2] != 0 {
+                            0.5 + 0.5625 * dir[2] as f64
+                        } else {
+                            next_f64(rng)
+                        };
+                        particles.spawn_dust(
+                            Vector3::new(fx + d1 as f32, fy + d2 as f32, fz + d3 as f32),
+                            0xFF0000,
+                        );
+                    }
+                }
+            }
+        }
+        // `RepeaterBlock.animateTick` : si `powered`, poussière rouge au centre
+        // (`±0.2/2` aléatoire), décalée le long de `FACING` par `f/16`
+        // (`f = -5` ou `delay·2−1`).
+        "repeater" => {
+            if property(state, "powered") == Some("true") {
+                let d0 = fx + 0.5 + ((next_f64(rng) - 0.5) * 0.2) as f32;
+                let d1 = fy + 0.4 + ((next_f64(rng) - 0.5) * 0.2) as f32;
+                let d2 = fz + 0.5 + ((next_f64(rng) - 0.5) * 0.2) as f32;
+                let mut f = -5.0f32;
+                if next_bool(rng) {
+                    let delay = property(state, "delay")
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .unwrap_or(1);
+                    f = (delay * 2 - 1) as f32;
+                }
+                f /= 16.0;
+                let (step_x, step_z, _, _) = facing_step(state);
+                let d3 = f * step_x;
+                let d4 = f * step_z;
+                particles.spawn_dust(
+                    Vector3::new(d0 as f32 + d3, d1 as f32, d2 as f32 + d4),
+                    0xFF0000,
+                );
+            }
+        }
+        // `LeverBlock.animateTick` : si `powered` et 25 %, poussière rouge à
+        // `0.5 + 0.1·opposite(FACING) + 0.2·opposite(connectedDirection)`.
+        "lever" => {
+            if property(state, "powered") == Some("true") && next_f32(rng) < 0.25 {
+                let (face_x, face_z) = direction_step(property(state, "facing").unwrap_or("north"));
+                let (dir_x, dir_y, dir_z) = (-face_x, 0.0f32, -face_z);
+                let connected = match property(state, "face").unwrap_or("wall") {
+                    "floor" => (0.0f32, -1.0f32),  // UP -> opposite DOWN
+                    "ceiling" => (0.0f32, 1.0f32), // DOWN -> opposite UP
+                    _ => (dir_x, dir_z),
+                };
+                let (d0, d1, d2) = if property(state, "face").unwrap_or("wall") == "wall" {
+                    (fx + 0.5 + 0.1 * dir_x + 0.2 * dir_x, fy + 0.5, fz + 0.5 + 0.1 * dir_z + 0.2 * dir_z)
+                } else {
+                    (fx + 0.5 + 0.1 * dir_x, fy + 0.5 + 0.2 * connected.1, fz + 0.5 + 0.1 * dir_z)
+                };
+                let _ = (dir_y, connected.0);
+                particles.spawn_dust(Vector3::new(d0, d1, d2), 0xFF0000);
+            }
+        }
+        // `RedStoneWireBlock.animateTick` : si `power != 0`, poussière colorée
+        // le long de chaque côté connecté (`COLORS[power]`).
+        "redstone_wire" => {
+            let power = property(state, "power")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            if power != 0 {
+                let f = power as f32 / 15.0;
+                let f1 = f * 0.6 + if f > 0.0 { 0.4 } else { 0.3 };
+                let f2 = (f * f * 0.7 - 0.5).clamp(0.0, 1.0);
+                let f3 = (f * f * 0.6 - 0.7).clamp(0.0, 1.0);
+                let rgb = ((f1 * 255.0) as u32) << 16
+                    | ((f2 * 255.0) as u32) << 8
+                    | (f3 * 255.0) as u32;
+                for (prop, side_dir) in [
+                    ("north", (0.0f32, 0.0f32, -1.0f32)),
+                    ("east", (1.0f32, 0.0f32, 0.0f32)),
+                    ("south", (0.0f32, 0.0f32, 1.0f32)),
+                    ("west", (-1.0f32, 0.0f32, 0.0f32)),
+                ] {
+                    let side = property(state, prop).unwrap_or("none");
+                    let down = (0.0f32, -1.0f32, 0.0f32);
+                    let up = (0.0f32, 1.0f32, 0.0f32);
+                    match side {
+                        "up" => {
+                            spawn_dust_along_line(
+                                particles, rng, (fx, fy, fz), rgb, side_dir, up, -0.5, 0.5,
+                            );
+                            spawn_dust_along_line(
+                                particles, rng, (fx, fy, fz), rgb, down, side_dir, 0.0, 0.5,
+                            );
+                        }
+                        "side" => {
+                            spawn_dust_along_line(
+                                particles, rng, (fx, fy, fz), rgb, down, side_dir, 0.0, 0.5,
+                            );
+                        }
+                        _ => {
+                            spawn_dust_along_line(
+                                particles, rng, (fx, fy, fz), rgb, down, side_dir, 0.0, 0.3,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // `WitherRoseBlock.animateTick` : 3 essais, `nextBoolean` puis `SMOKE`
+        // autour du centre de la forme (`(0.5, 0.5, 0.5)`).
+        "wither_rose" => {
+            let d0 = fx + 0.5;
+            let d1 = fz + 0.5;
+            for _ in 0..3 {
+                if next_bool(rng) {
+                    particles.spawn_with_velocity(
+                        ParticleKind::Smoke,
+                        Vector3::new(
+                            d0 + next_f64(rng) as f32 / 5.0,
+                            fy + (0.5 - next_f64(rng)) as f32,
+                            d1 + next_f64(rng) as f32 / 5.0,
+                        ),
+                        Vector3::new(0.0, 0.0, 0.0),
+                    );
+                }
+            }
+        }
+        // `SporeBlossomBlock.animateTick` : une `FALLING_SPORE_BLOSSOM` sous la
+        // fleur (`y+0.7`) puis 14 `SPORE_BLOSSOM_AIR` dans le cube autour, si
+        // le bloc tiré n'a pas de forme de collision pleine.
+        "spore_blossom" => {
+            particles.spawn_with_velocity(
+                ParticleKind::FallingSporeBlossom,
+                Vector3::new(
+                    fx + next_f64(rng) as f32,
+                    fy + 0.7,
+                    fz + next_f64(rng) as f32,
+                ),
+                Vector3::new(0.0, 0.0, 0.0),
+            );
+            for _ in 0..14 {
+                let px = x + (next_int(rng, 21) - 10);
+                let py = y - next_int(rng, 10);
+                let pz = z + (next_int(rng, 21) - 10);
+                let st = world.get_state_world(px, py, pz);
+                if !is_full_collision_block(st) {
+                    particles.spawn_with_velocity(
+                        ParticleKind::SporeBlossomAir,
+                        Vector3::new(
+                            px as f32 + next_f64(rng) as f32,
+                            py as f32 + next_f64(rng) as f32,
+                            pz as f32 + next_f64(rng) as f32,
+                        ),
+                        Vector3::new(0.0, 0.0, 0.0),
+                    );
+                }
+            }
+        }
+        // `EndRodBlock.animateTick` : à 1/5, une `END_ROD` autour du centre
+        // décalée le long de `FACING` par `d3 = 0.4 − (r1+r2)·0.4`, vitesse
+        // gaussienne ×0.005.
+        "end_rod" => {
+            let d0 = fx + 0.55 - next_f32(rng) * 0.1;
+            let d1 = fy + 0.55 - next_f32(rng) * 0.1;
+            let d2 = fz + 0.55 - next_f32(rng) * 0.1;
+            let d3 = 0.4 - (next_f32(rng) + next_f32(rng)) * 0.4;
+            if next_int(rng, 5) == 0 {
+                let (sx, sy, sz) = facing_vector(state, "facing", (0, 1, 0));
+                particles.spawn_with_velocity(
+                    ParticleKind::EndRod,
+                    Vector3::new(d0 + sx * d3, d1 + sy * d3, d2 + sz * d3),
+                    Vector3::new(
+                        next_gaussian(rng) as f32 * 0.005,
+                        next_gaussian(rng) as f32 * 0.005,
+                        next_gaussian(rng) as f32 * 0.005,
+                    ),
+                );
+            }
+        }
+        // `EndPortalBlock.animateTick` : une `SMOKE` à `y + 0.8`.
+        "end_portal" => {
+            particles.spawn_with_velocity(
+                ParticleKind::Smoke,
+                Vector3::new(
+                    fx + next_f64(rng) as f32,
+                    fy + 0.8,
+                    fz + next_f64(rng) as f32,
+                ),
+                Vector3::new(0.0, 0.0, 0.0),
+            );
+        }
+        // `MyceliumBlock.animateTick` : 1/10, une `MYCELIUM` à `y + 1.1`.
+        "mycelium" => {
+            if next_int(rng, 10) == 0 {
+                particles.spawn_with_velocity(
+                    ParticleKind::Mycelium,
+                    Vector3::new(
+                        fx + next_f64(rng) as f32,
+                        fy + 1.1,
+                        fz + next_f64(rng) as f32,
+                    ),
+                    Vector3::new(0.0, 0.0, 0.0),
+                );
+            }
+        }
+        // `CherryLeavesBlock.animateTick` : 1/10, si le bloc du dessous n'a pas
+        // de face supérieure pleine, une `CHERRY_LEAVES` à `y − 0.05`.
+        "cherry_leaves" => {
+            if next_int(rng, 10) == 0 {
+                let below = world.get_state_world(x, y - 1, z);
+                let boxes = crate::physics::collision::block_collision_boxes_for_state(below);
+                if !crate::world::block_model::is_face_full(
+                    &boxes,
+                    crate::world::chunk::Face::Up,
+                ) {
+                    particles.spawn_with_velocity(
+                        ParticleKind::CherryLeaves,
+                        Vector3::new(
+                            fx + next_f64(rng) as f32,
+                            fy - 0.05,
+                            fz + next_f64(rng) as f32,
+                        ),
+                        Vector3::new(0.0, 0.0, 0.0),
+                    );
+                }
+            }
+        }
+        // `BeehiveBlock.animateTick` : `honey_level >= 5`, 1 essai ; si le
+        // liquide est vide, `nextFloat() >= 0.3` et le bloc du dessous n'est
+        // ni plein ni fluide → `DRIPPING_HONEY` à `y − 0.05`.
+        "beehive" | "bee_nest" => {
+            let honey = property(state, "honey_level")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            if honey >= 5 && next_f32(rng) >= 0.3 {
+                let (bx, by, bz) = (x, y - 1, z);
+                let below = world.get_state_world(bx, by, bz);
+                let below_block = crate::world::block::block_of_state(below);
+                let below_non_full = !is_full_collision_block(below);
+                let below_no_fluid = !crate::world::fluid::is_water_state(below)
+                    && crate::minecraft_data::block_name(below_block) != "lava";
+                if below_non_full && below_no_fluid {
+                    particles.spawn_with_velocity(
+                        ParticleKind::DrippingHoney,
+                        Vector3::new(
+                            fx + next_f64(rng) as f32,
+                            fy - 0.05,
+                            fz + next_f64(rng) as f32,
+                        ),
+                        Vector3::new(0.0, 0.0, 0.0),
+                    );
+                }
+            }
+        }
+        // `BubbleColumnBlock.animateTick` : `drag_down` → `CURRENT_DOWN` au
+        // centre (`+0.5, +0.8`) ; sinon deux `BUBBLE_COLUMN_UP` (`y+0.008`).
+        "bubble_column" => {
+            if property(state, "drag") == Some("true") {
+                particles.spawn_with_velocity(
+                    ParticleKind::CurrentDown,
+                    Vector3::new(fx + 0.5, fy + 0.8, fz),
+                    Vector3::new(0.0, -0.05, 0.0),
+                );
+            } else {
+                particles.spawn_with_velocity(
+                    ParticleKind::BubbleColumnUp,
+                    Vector3::new(fx + 0.5, fy, fz + 0.5),
+                    Vector3::new(0.0, 0.008, 0.0),
+                );
+                particles.spawn_with_velocity(
+                    ParticleKind::BubbleColumnUp,
+                    Vector3::new(
+                        fx + next_f32(rng),
+                        fy + next_f32(rng),
+                        fz + next_f32(rng),
+                    ),
+                    Vector3::new(0.0, 0.008, 0.0),
+                );
+            }
+        }
         // `RedstoneTorchBlock` : `DustParticleOptions.REDSTONE` non modélisé.
         // `LanternBlock`/`SoulLanternBlock` : pas d'`animateTick` Vanilla.
         _ => {}
@@ -741,6 +1177,113 @@ fn tick_campfire_block_entities(
             }
         }
     }
+}
+
+/// Direction `Direction.getRandom` (ordre de l'enum Java : DOWN, UP, NORTH,
+/// SOUTH, WEST, EAST) sauf `UP`.
+fn random_direction_except_up(rng: &mut u32) -> Option<[i32; 3]> {
+    match next_int(rng, 6) {
+        0 => Some([0, -1, 0]),
+        1 => None, // UP exclu
+        2 => Some([0, 0, -1]),
+        3 => Some([0, 0, 1]),
+        4 => Some([-1, 0, 0]),
+        _ => Some([1, 0, 0]),
+    }
+}
+
+/// Face du voisin tournée vers le bloc (`direction.getOpposite()`) pour
+/// `isFaceSturdy`.
+fn opposite_face_dir(dir: [i32; 3]) -> crate::world::chunk::Face {
+    use crate::world::chunk::Face;
+    match dir {
+        [0, 1, 0] => Face::Down,
+        [0, -1, 0] => Face::Up,
+        [0, 0, -1] => Face::South,
+        [0, 0, 1] => Face::North,
+        [-1, 0, 0] => Face::East,
+        _ => Face::West,
+    }
+}
+
+/// `blockstate.isFaceSturdy(level, pos, direction)` approché par la forme de
+/// collision de l'état voisin (`is_face_full`). Les blocs sans boîte (air,
+/// fleurs) ne sont pas pleins.
+fn neighbor_face_sturdy(
+    world: &World,
+    pos: (i32, i32, i32),
+    face: crate::world::chunk::Face,
+) -> bool {
+    let state = world.get_state_world(pos.0, pos.1, pos.2);
+    let boxes = crate::physics::collision::block_collision_boxes_for_state(state);
+    crate::world::block_model::is_face_full(&boxes, face)
+}
+
+/// Forme de collision pleine (cube 1×1×1) : approximation de
+/// `isCollisionShapeFullBlock` par le cube plein du registre.
+fn is_full_collision_block(state: u16) -> bool {
+    let block = crate::world::block::block_of_state(state);
+    crate::world::chunk::is_full_cube(block)
+}
+
+/// `RedStoneWireBlock.spawnParticlesAlongLine` : poussière rouge le long d'un
+/// segment `base + f2·side` (`f2 ∈ [start, end]`), avec probabilité
+/// `0.2 · (end − start)`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_dust_along_line(
+    particles: &mut ParticleSystem,
+    rng: &mut u32,
+    pos: (f32, f32, f32),
+    rgb: u32,
+    base: (f32, f32, f32),
+    side: (f32, f32, f32),
+    start: f32,
+    end: f32,
+) {
+    let f = end - start;
+    if next_f32(rng) >= 0.2 * f {
+        return;
+    }
+    let f2 = start + f * next_f32(rng);
+    let d0 = 0.5 + 0.4375 * base.0 + f2 * side.0;
+    let d1 = 0.5 + 0.4375 * base.1 + f2 * side.1;
+    let d2 = 0.5 + 0.4375 * base.2 + f2 * side.2;
+    particles.spawn_dust(Vector3::new(pos.0 + d0, pos.1 + d1, pos.2 + d2), rgb);
+}
+
+/// Composante horizontale de `FACING` (`Direction.getStepX/Z`), pour le
+/// levier et le répéteur.
+fn direction_step(name: &str) -> (f32, f32) {
+    match name {
+        "east" => (1.0, 0.0),
+        "west" => (-1.0, 0.0),
+        "south" => (0.0, 1.0),
+        "north" => (0.0, -1.0),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Vecteur pas complet d'une propriété directionnelle (`facing` avec valeur
+/// `up`/`down`/horizontale), avec repli.
+fn facing_vector(state: u16, prop: &str, fallback: (i32, i32, i32)) -> (f32, f32, f32) {
+    let (x, y, z) = match property(state, prop) {
+        Some("up") => (0, 1, 0),
+        Some("down") => (0, -1, 0),
+        Some("north") => (0, 0, -1),
+        Some("south") => (0, 0, 1),
+        Some("west") => (-1, 0, 0),
+        Some("east") => (1, 0, 0),
+        _ => fallback,
+    };
+    (x as f32, y as f32, z as f32)
+}
+
+/// Gaussienne standard (Box-Muller) pour les vitesses `nextGaussian` de
+/// `EndRodBlock.animateTick`.
+fn next_gaussian(rng: &mut u32) -> f64 {
+    let u1 = (next_f64(rng)).max(1.0e-12);
+    let u2 = next_f64(rng);
+    (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -930,5 +1473,316 @@ mod tests {
         assert!(is_candle_block_name("red_candle"));
         assert!(is_candle_block_name("black_candle_cake"));
         assert!(!is_candle_block_name("torch"));
+    }
+
+    fn etat_de(name: &str, props: &[(&str, &str)]) -> u16 {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = crate::minecraft_data::id_by_name(name).unwrap_or_else(|| panic!("bloc {name}"));
+        let base = crate::world::block::default_state(id);
+        if props.is_empty() {
+            base
+        } else {
+            crate::world::block::state_with_over(base, props).expect("propriétés")
+        }
+    }
+
+    fn eval(
+        world: &World,
+        state: u16,
+        pos: (i32, i32, i32),
+        seed: u32,
+    ) -> (ParticleSystem, Vec<AmbientSoundEvent>) {
+        let mut ps = ParticleSystem::new(seed);
+        let mut rng = seed | 1;
+        let mut sounds = Vec::new();
+        animate_tick(world, &mut ps, &mut rng, state, pos, &mut sounds);
+        (ps, sounds)
+    }
+
+    /// Les nouveaux types d'ambiance ont une texture réelle dans l'atlas
+    /// (`assets/minecraft/particles/*.json`).
+    #[test]
+    fn nouvelles_particules_ont_une_texture() {
+        for (kind, name) in [
+            (ParticleKind::DrippingHoney, "drip_hang"),
+            (ParticleKind::DrippingObsidianTear, "drip_hang"),
+            (ParticleKind::FallingSporeBlossom, "drip_fall"),
+            (ParticleKind::SporeBlossomAir, "drip_fall"),
+            (ParticleKind::ReversePortal, "generic_0"),
+            (ParticleKind::BubbleColumnUp, "bubble"),
+            (ParticleKind::CurrentDown, "bubble"),
+            (ParticleKind::Mycelium, "generic_0"),
+            (ParticleKind::CherryLeaves, "cherry_0"),
+        ] {
+            assert_eq!(ParticleKindTextureName(kind), name, "{kind:?}");
+        }
+    }
+
+    #[allow(non_snake_case)]
+    fn ParticleKindTextureName(kind: ParticleKind) -> &'static str {
+        crate::render::particles::kind_texture_name(kind)
+    }
+
+    /// Alambic : `SMOKE` à chaque évaluation, position `(0.4..0.6, 0.7..1.0)`.
+    #[test]
+    fn alambic_emet_une_fumee() {
+        let world = World::with_seed(1);
+        let state = etat_de("brewing_stand", &[]);
+        let (ps, _) = eval(&world, state, (3, 64, 5), 11);
+        assert_eq!(ps.len(), 1);
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::Smoke);
+        assert!(p.position.x >= 3.4 && p.position.x <= 3.6);
+        assert!(p.position.y >= 64.7 && p.position.y <= 65.0);
+        assert!(p.position.z >= 5.4 && p.position.z <= 5.6);
+    }
+
+    /// Minerai de redstone : allumé → poussières rouges sur les faces non
+    /// pleines ; éteint → aucune.
+    #[test]
+    fn minerai_de_redstone_allume_emet_des_poussieres() {
+        let world = World::with_seed(2);
+        let side = etat_de("deepslate_redstone_ore", &[("lit", "true")]);
+        let (ps, _) = eval(&world, side, (0, 70, 0), 3);
+        assert_eq!(ps.len(), 6, "une poussière par face exposée");
+        assert!(ps
+            .particles
+            .iter()
+            .all(|p| matches!(p.kind, ParticleKind::Dust { rgb: 0xFF0000 })));
+        let off = etat_de("deepslate_redstone_ore", &[("lit", "false")]);
+        let (ps, _) = eval(&world, off, (0, 70, 0), 3);
+        assert!(ps.is_empty());
+    }
+
+    /// Répéteur alimenté : une poussière rouge, éteint : aucune.
+    #[test]
+    fn repetiteur_alimente_emet_une_poussiere() {
+        let world = World::with_seed(4);
+        let on = etat_de(
+            "repeater",
+            &[("powered", "true"), ("facing", "east"), ("delay", "3")],
+        );
+        let (ps, _) = eval(&world, on, (8, 60, 8), 5);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.particles[0].kind, ParticleKind::Dust { rgb: 0xFF0000 });
+        let off = etat_de("repeater", &[("powered", "false")]);
+        let (ps, _) = eval(&world, off, (8, 60, 8), 5);
+        assert!(ps.is_empty());
+    }
+
+    /// Levier alimenté : 25 % de chance ; sur plusieurs appels, des poussières
+    /// rouges sont émises avec la position du levier.
+    #[test]
+    fn levier_alimente_emet_parfois_une_poussiere() {
+        let world = World::with_seed(6);
+        for face in ["floor", "ceiling", "wall"] {
+            let st = etat_de(
+                "lever",
+                &[("powered", "true"), ("face", face), ("facing", "east")],
+            );
+            let mut ps = ParticleSystem::new(7);
+            let mut rng = 7u32;
+            for _ in 0..200 {
+                animate_tick(&world, &mut ps, &mut rng, st, (1, 80, 2), &mut Vec::new());
+            }
+            assert!(!ps.is_empty(), "face {face} : émision attendue");
+            assert!(ps
+                .particles
+                .iter()
+                .all(|p| matches!(p.kind, ParticleKind::Dust { rgb: 0xFF0000 })));
+        }
+    }
+
+    /// Fil de redstone alimenté : poussières colorées (pas seulement rouge vif
+    /// quand la puissance est intermédiaire), même avec des côtés `none`.
+    #[test]
+    fn fil_de_redstone_alimente_emet_des_poussieres() {
+        let world = World::with_seed(8);
+        let st = etat_de("redstone_wire", &[("power", "8")]);
+        let mut ps = ParticleSystem::new(9);
+        let mut rng = 9u32;
+        for _ in 0..80 {
+            animate_tick(&world, &mut ps, &mut rng, st, (4, 70, 4), &mut Vec::new());
+        }
+        assert!(!ps.is_empty(), "le fil sous tension émet");
+        for p in &ps.particles {
+            let ParticleKind::Dust { rgb } = p.kind else {
+                panic!("poussière attendue");
+            };
+            assert_ne!(rgb, 0xFF0000, "couleur dépendante de la puissance");
+        }
+    }
+
+    /// Ancre de réapparition chargée : `REVERSE_PORTAL` au-dessus ; charge 0 :
+    /// rien.
+    #[test]
+    fn ancre_de_reapparition_chargee_emet_un_portail_inverse() {
+        let world = World::with_seed(10);
+        let charged = etat_de("respawn_anchor", &[("charges", "2")]);
+        let (ps, _) = eval(&world, charged, (2, 90, 2), 13);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.particles[0].kind, ParticleKind::ReversePortal);
+        assert!((ps.particles[0].position.y - 91.0).abs() < 1e-6);
+        let empty = etat_de("respawn_anchor", &[]);
+        let (ps, _) = eval(&world, empty, (2, 90, 2), 13);
+        assert!(ps.is_empty());
+    }
+
+    /// Fleur de spore : une `FALLING_SPORE_BLOSSOM` à `y+0.7` et 14
+    /// `SPORE_BLOSSOM_AIR` dans un monde d'air.
+    #[test]
+    fn fleur_de_spore_emet_fleur_tombante_et_spores() {
+        let world = World::with_seed(12);
+        let st = etat_de("spore_blossom", &[]);
+        let (ps, _) = eval(&world, st, (0, 100, 0), 15);
+        assert_eq!(ps.len(), 15);
+        let falling = ps
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::FallingSporeBlossom)
+            .count();
+        let air = ps
+            .particles
+            .iter()
+            .filter(|p| p.kind == ParticleKind::SporeBlossomAir)
+            .count();
+        assert_eq!(falling, 1);
+        assert_eq!(air, 14);
+    }
+
+    /// Rose du Wither : 3 essais de `SMOKE` par tick ; émission sur plusieurs
+    /// appels avec la bonne plage de positions.
+    #[test]
+    fn rose_du_wither_emet_de_la_fumee() {
+        let world = World::with_seed(14);
+        let st = etat_de("wither_rose", &[]);
+        let mut ps = ParticleSystem::new(17);
+        let mut rng = 17u32;
+        for _ in 0..40 {
+            animate_tick(&world, &mut ps, &mut rng, st, (6, 80, 6), &mut Vec::new());
+        }
+        assert!(!ps.is_empty());
+        assert!(ps
+            .particles
+            .iter()
+            .all(|p| p.kind == ParticleKind::Smoke
+                && (p.position.x - 6.5).abs() <= 0.2
+                && (p.position.z - 6.5).abs() <= 0.2));
+    }
+
+    /// Colonne de bulles : `drag_down` → `CURRENT_DOWN` ; sinon deux
+    /// `BUBBLE_COLUMN_UP`.
+    #[test]
+    fn colonne_de_bulles_emet_les_bonnes_particules() {
+        let world = World::with_seed(16);
+        let down = etat_de("bubble_column", &[("drag", "true")]);
+        let (ps, _) = eval(&world, down, (1, 50, 1), 18);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.particles[0].kind, ParticleKind::CurrentDown);
+        let up = etat_de("bubble_column", &[("drag", "false")]);
+        let (ps, _) = eval(&world, up, (1, 50, 1), 18);
+        assert_eq!(ps.len(), 2);
+        assert!(ps
+            .particles
+            .iter()
+            .all(|p| p.kind == ParticleKind::BubbleColumnUp));
+    }
+
+    /// Ruche pleine : goutte de miel sous le bloc ; vide : aucune.
+    #[test]
+    fn ruche_pleine_emet_une_goutte_de_miel() {
+        let world = World::with_seed(18);
+        let full = etat_de("beehive", &[("honey_level", "5")]);
+        let mut ps = ParticleSystem::new(19);
+        let mut rng = 19u32;
+        for _ in 0..100 {
+            animate_tick(&world, &mut ps, &mut rng, full, (0, 70, 0), &mut Vec::new());
+        }
+        assert!(!ps.is_empty());
+        assert!(ps
+            .particles
+            .iter()
+            .all(|p| p.kind == ParticleKind::DrippingHoney
+                && (p.position.y - 69.95).abs() < 1e-4));
+        let empty = etat_de("beehive", &[("honey_level", "0")]);
+        let mut rng = 19u32;
+        let (ps, _) = {
+            let mut ps = ParticleSystem::new(19);
+            let mut sounds = Vec::new();
+            animate_tick(&world, &mut ps, &mut rng, empty, (0, 70, 0), &mut sounds);
+            (ps, sounds)
+        };
+        assert!(ps.is_empty());
+    }
+
+    /// Obsidienne pleurante et éponge mouillée : gouttes sur les faces non
+    /// pleines (air).
+    #[test]
+    fn obsidienne_pleurante_et_eponge_mouillee_gouttent() {
+        let world = World::with_seed(20);
+        let obsidian = etat_de("crying_obsidian", &[]);
+        let mut ps = ParticleSystem::new(21);
+        let mut rng = 21u32;
+        for _ in 0..80 {
+            animate_tick(&world, &mut ps, &mut rng, obsidian, (0, 70, 0), &mut Vec::new());
+        }
+        assert!(ps
+            .particles
+            .iter()
+            .any(|p| p.kind == ParticleKind::DrippingObsidianTear));
+        let sponge = etat_de("wet_sponge", &[]);
+        let mut ps = ParticleSystem::new(22);
+        let mut rng = 22u32;
+        for _ in 0..40 {
+            animate_tick(&world, &mut ps, &mut rng, sponge, (0, 70, 0), &mut Vec::new());
+        }
+        assert!(ps
+            .particles
+            .iter()
+            .any(|p| p.kind == ParticleKind::DrippingWater));
+    }
+
+    /// Mycelium, feuilles de cerisier et baguette de l'End émettent leurs
+    /// particules au fil des appels.
+    #[test]
+    fn mycelium_cerisier_et_baguette_end() {
+        let world = World::with_seed(24);
+        let mycelium = etat_de("mycelium", &[]);
+        let mut ps = ParticleSystem::new(25);
+        let mut rng = 25u32;
+        for _ in 0..100 {
+            animate_tick(&world, &mut ps, &mut rng, mycelium, (0, 70, 0), &mut Vec::new());
+        }
+        assert!(ps.particles.iter().all(|p| p.kind == ParticleKind::Mycelium));
+        assert!(!ps.is_empty());
+
+        let cherry = etat_de("cherry_leaves", &[]);
+        let mut ps = ParticleSystem::new(26);
+        let mut rng = 26u32;
+        for _ in 0..100 {
+            animate_tick(&world, &mut ps, &mut rng, cherry, (0, 70, 0), &mut Vec::new());
+        }
+        assert!(ps.particles.iter().all(|p| p.kind == ParticleKind::CherryLeaves));
+        assert!(!ps.is_empty());
+
+        let rod = etat_de("end_rod", &[("facing", "up")]);
+        let mut ps = ParticleSystem::new(27);
+        let mut rng = 27u32;
+        for _ in 0..100 {
+            animate_tick(&world, &mut ps, &mut rng, rod, (0, 70, 0), &mut Vec::new());
+        }
+        assert!(ps.particles.iter().all(|p| p.kind == ParticleKind::EndRod));
+        assert!(!ps.is_empty());
+    }
+
+    /// Portail de l'End : une `SMOKE` à `y + 0.8` à chaque évaluation.
+    #[test]
+    fn portail_de_l_end_emet_une_fumee() {
+        let world = World::with_seed(28);
+        let st = etat_de("end_portal", &[]);
+        let (ps, _) = eval(&world, st, (0, 40, 0), 29);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps.particles[0].kind, ParticleKind::Smoke);
+        assert!((ps.particles[0].position.y - 40.8).abs() < 1e-6);
     }
 }
