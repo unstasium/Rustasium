@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Rendu : `CampfireRenderer` — items en cuisson des feux de camp
+- **Géométrie** (`render/block_entity.rs::push_campfire`) : les items des 4
+  slots (`CampfireBlockEntity.getItems`) sont rendus selon
+  `CampfireRenderer.render` : pour chaque slot `j` occupé,
+  `T(0,5, 0,44921875, 0,5) · Ry(facing − 90°·j) · Rx(90°) ·
+  T(−0,3125, −0,3125, 0) · S(0,375) · display.fixed` (après
+  `T(−0,5, −0,5, −0,5)` absorbé par le quad centré) ; faces recto/verso à
+  l'icône d'atlas et teinte `ItemColors` de la pile (`stack_icon_candidates`).
+- **Transformation `FIXED`** (`render/entity/equipment.rs`) : le contexte
+  `item_model_display_transform("fixed")` et l'aide
+  `stack_fixed_display_transform` résolvent `display.fixed` du modèle
+  d'item/de bloc (`item/generated` : rotation Y 180° ; `block/block` :
+  échelle 0,5), avec cache et repli identité sans asset JSON.
+- **Câblage app** (`app/frame.rs`) : `BlockEntityKind::Campfire` porte les
+  4 slots et le lacet `facing` du blockstate ; le livre/géométrie du feu de
+  camp reste le modèle de bloc (`template_campfire`).
+- **Écarts documentés** : les piles sont dessinées comme les items de cadre
+  (quads plats, pas de cube de bloc extrudé ni de reflet d'enchantement —
+  les repas cuits ne portent pas de `ItemMeta` dans `CampfireState`).
+- **Tests** : `campfire_dessine_les_items_des_slots` (2 quads/slot, hauteur
+  0,44921875, rotation `facing`), extension de
+  `block_entity_render_data_maps_chest_sign_and_campfire` ; suite
+  `render::block_entity::tests` (36 verts) et `block_entity_render_data_maps`
+  (8 verts).
+
 ### Entités et rendu : perroquets sur l'épaule du joueur, danse et imitations (`ShoulderRidingEntity`/`Parrot`)
 - **Module `entity::shoulder`** : `ShoulderParrot` (variante, `Silent`, nom
   personnalisé, compound NBT Java brut optionnel), conversions NBT

@@ -498,13 +498,21 @@ fn build_block_entity_render_data_partial(
                 };
                 (kind, sign_yaw_degrees(&name, state))
             }
-            wb::BlockEntity::Campfire(c) => (
-                rb::BlockEntityKind::Campfire {
-                    soul: name == "soul_campfire",
-                    lit: c.is_lit(),
-                },
-                0.0,
-            ),
+            wb::BlockEntity::Campfire(c) => {
+                // `CampfireRenderer` lit `CampfireBlock.FACING` pour orienter
+                // les 4 emplacements d'items ; le lacet du renderer est le
+                // même que celui des autres blocks horizontaux (`facing`).
+                let facing = crate::world::block::property(state, "facing")
+                    .unwrap_or("north");
+                (
+                    rb::BlockEntityKind::Campfire {
+                        soul: name == "soul_campfire",
+                        lit: c.is_lit(),
+                        items: c.slots,
+                    },
+                    facing_yaw_degrees(facing),
+                )
+            }
             wb::BlockEntity::Spawner(_) => (rb::BlockEntityKind::Spawner { spin: 0.0 }, 0.0),
             wb::BlockEntity::Beacon(b) => {
                 // `getBeamSections` : aucun faisceau à niveau 0 (ou bloqué).
@@ -4366,10 +4374,12 @@ mod tests {
         let mut sign = SignState::default();
         sign.set_line(true, 0, "avant");
         sign.set_line(false, 1, "arriere");
+        let mut fire = CampfireState::new(true);
+        fire.slots[0] = crate::inventory::ItemStack::new_item(1, 1);
         let snapshot = vec![
             (chest_pos, BlockEntity::Chest(ChestState::single())),
             (sign_pos, BlockEntity::Sign(sign)),
-            (fire_pos, BlockEntity::Campfire(CampfireState::new(true))),
+            (fire_pos, BlockEntity::Campfire(fire)),
         ];
 
         let data = build_block_entity_render_data(&snapshot, None);
@@ -4396,12 +4406,15 @@ mod tests {
         }
 
         match &data[2].kind {
-            BlockEntityKind::Campfire { soul, lit } => {
+            BlockEntityKind::Campfire { soul, lit, items } => {
                 assert!(!soul);
                 assert!(*lit, "feu allumé conservé");
+                assert!(!items[0].is_empty(), "item du slot 0 transmis au rendu");
+                assert!(items[1..].iter().all(|s| s.is_empty()));
             }
             other => panic!("feu de camp attendu, obtenu {other:?}"),
         }
+        assert_eq!(data[2].yaw, 180.0, "facing par défaut north");
     }
 
     /// Panneau suspendu : genre `HangingSign` (plafond `attached`/mural

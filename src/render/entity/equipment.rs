@@ -837,10 +837,10 @@ fn load_item_hand_transforms(item_id: u16) -> Option<ItemHandTransforms> {
 /// Résout `display.<contexte>` d'un modèle d'item arbitraire
 /// (`item/shield`, `item/shield_blocking`…) en remontant la chaîne `parent`.
 ///
-/// `context` vaut `"thirdperson"` ou `"firstperson"` ; `left` applique le repli
-/// `ItemTransforms.Deserializer` (la main gauche retombe sur la droite quand
-/// elle n'est pas définie). La résolution est mise en cache (appelée chaque
-/// frame pour les boucliers tenus, y compris en 1ʳᵉ personne).
+/// `context` vaut `"thirdperson"`, `"firstperson"` ou `"fixed"` ; `left`
+/// applique le repli `ItemTransforms.Deserializer` (la main gauche retombe sur
+/// la droite quand elle n'est pas définie ; `fixed` est toujours la droite,
+/// comme `ItemDisplayContext.FIXED`). La résolution est mise en cache.
 pub fn item_model_display_transform(
     model: &str,
     context: &str,
@@ -872,6 +872,7 @@ fn load_item_model_display_transform(
     let (right_key, left_key) = match context {
         "thirdperson" => ("thirdperson_righthand", "thirdperson_lefthand"),
         "firstperson" => ("firstperson_righthand", "firstperson_lefthand"),
+        "fixed" => ("fixed", "fixed"),
         _ => return None,
     };
     let mut current = model.to_string();
@@ -911,7 +912,7 @@ fn load_item_model_display_transform(
                 })
             };
             let right = parse(right_key).unwrap_or(ItemDisplayTransform::IDENTITY);
-            if !left {
+            if !left || context == "fixed" {
                 return Some(right);
             }
             return Some(parse(left_key).unwrap_or(right));
@@ -923,6 +924,30 @@ fn load_item_model_display_transform(
             .to_string();
     }
     None
+}
+
+/// Matrice `display.fixed` d'une pile (`ItemRenderer.renderStatic` avec
+/// `ItemDisplayContext.FIXED`, utilisé par `CampfireRenderer`). Résout le
+/// modèle d'item (`item/<nom>`) ou l'item de bloc (`item_for_block`), puis
+/// applique `ItemTransform`. Sans asset JSON, identité (repli documenté).
+pub fn stack_fixed_display_transform(
+    stack: crate::inventory::ItemStack,
+) -> ItemDisplayTransform {
+    if stack.is_empty() {
+        return ItemDisplayTransform::IDENTITY;
+    }
+    let item_id = if stack.item {
+        Some(stack.id)
+    } else {
+        crate::minecraft_data::item_for_block(stack.id)
+    };
+    let model = item_id
+        .and_then(|id| crate::minecraft_data::item_name_by_id(id as u32))
+        .map(|name| format!("item/{name}"));
+    model
+        .as_deref()
+        .and_then(|m| item_model_display_transform(m, "fixed", false))
+        .unwrap_or(ItemDisplayTransform::IDENTITY)
 }
 
 /// Transformation d'un bouclier tenu dans une main d'entité :

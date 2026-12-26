@@ -30,8 +30,9 @@
 //   - cloche : corps 6×7×6 + base 8×2×8 balancés autour du pivot Vanilla ;
 //   - shulker : base + couvercle qui se soulève et tourne (`ShulkerModel`,
 //     ouverture interpolée `progressOld`→`progress` et `FACING` six faces) ;
-//   - feu de camp / spawner : aucune géométrie propre (items/entité non
-//     exposés ; flammes/cage = modèle de bloc) ;
+//   - feu de camp : items des 4 slots (`CampfireRenderer`) ; bûches/flammes
+//     = modèle de bloc ; spawner : aucune géométrie propre (entité affichée
+//     non exposée, cage = modèle de bloc) ;
 //   - End : portail (`TheEndPortalRenderer` : 2 quads Y, y 0.375/0.75) et
 //     passerelle (`TheEndGatewayRenderer` : faisceau de spawn/cooldown façon
 //     `BeaconRenderer.renderBeaconBeam` + cube y 0..1 filtré par
@@ -847,9 +848,17 @@ pub enum BlockEntityKind {
         progress: f32,
         progress_old: f32,
     },
-    /// Feu de camp : aucune géométrie propre (items en cuisson non exposés ;
-    /// flammes/bûches = modèle de bloc `template_campfire`).
-    Campfire { soul: bool, lit: bool },
+    /// Feu de camp : `CampfireRenderer` dessine les items des 4 slots
+    /// (`items`) autour du centre (`0.5, 0.44921875, 0.5`), tournés par la
+    /// direction du bloc (`yaw` = lacet `facing`) et inclinés de 90° en X.
+    /// Les flammes/bûches restent le modèle de bloc `template_campfire`.
+    /// `soul`/`lit` sont conservés (état) ; les items restent rendus hors
+    /// cuisson comme en Vanilla.
+    Campfire {
+        soul: bool,
+        lit: bool,
+        items: [crate::inventory::ItemStack; 4],
+    },
     /// Spawner : entité affichée non exposée (le cube de cage est le modèle de
     /// bloc) ; `spin` en degrés reste disponible pour un futur rendu d'entité.
     Spawner { spin: f32 },
@@ -999,6 +1008,7 @@ pub enum BlockEntityInstanceKind {
     Campfire {
         soul: bool,
         lit: bool,
+        items: [crate::inventory::ItemStack; 4],
     },
     Spawner {
         /// Angle de rotation en radians.
@@ -1305,10 +1315,13 @@ pub fn block_entity_instances_with_camera(
                         peek,
                     }
                 }
-                BlockEntityKind::Campfire { soul, lit } => BlockEntityInstanceKind::Campfire {
-                    soul: *soul,
-                    lit: *lit,
-                },
+                BlockEntityKind::Campfire { soul, lit, items } => {
+                    BlockEntityInstanceKind::Campfire {
+                        soul: *soul,
+                        lit: *lit,
+                        items: *items,
+                    }
+                }
                 BlockEntityKind::Spawner { spin } => BlockEntityInstanceKind::Spawner {
                     spin: spin.to_radians(),
                 },
@@ -1627,8 +1640,10 @@ fn block_entity_vertices_with_aux(
         BlockEntityInstanceKind::Shulker { color, facing, peek } => {
             push_shulker(&mut out, &mut idx, *color, *facing, *peek, &world, uvs);
         }
-        BlockEntityInstanceKind::Campfire { soul, lit } => {
-            push_campfire(&mut out, &mut idx, *soul, *lit, time, &world, uvs);
+        BlockEntityInstanceKind::Campfire { soul, lit, items } => {
+            push_campfire(
+                &mut out, &mut idx, *soul, *lit, items, time, &world, uvs,
+            );
         }
         BlockEntityInstanceKind::Spawner { spin } => {
             push_spawner(&mut out, &mut idx, *spin, &world, uvs);
@@ -3499,22 +3514,81 @@ fn push_shulker(
     );
 }
 
-/// Feu de camp : **aucune géométrie de block entity**.
+/// Feu de camp (`CampfireRenderer.render`, 1.20.1) : uniquement les items
+/// des 4 slots (`getItems`), les bûches et flammes étant déjà le modèle de
+/// bloc `template_campfire`.
 ///
-/// `CampfireRenderer` ne rend que les items en cuisson (`getItems`) ; les
-/// bûches et les flammes font partie du modèle de bloc (`template_campfire`),
-/// déjà rendu par le mesher de chunks. Les dupliquer ici afficherait deux
-/// flammes décalées. Aucun item de cuisson n'est exposé par
-/// `BlockEntityKind::Campfire` : rien à émettre.
+/// Pour chaque slot `j` occupé, la pile est rendue en `FIXED` :
+/// `T(0.5, 0.44921875, 0.5) · Ry(-direction1.toYRot()) · Rx(90°) ·
+/// T(-0.3125, -0.3125, 0) · S(0.375) · display.fixed`.
+/// `world` porte déjà `Ry(facing_yaw)` (le lacet `facing` du bloc, même
+/// convention que les autres renderers) : `direction1.toYRot =
+/// direction.toYRot + 90°·j`, donc la rotation locale restante est `-90°·j`.
+/// La pile est dessinée comme les items de cadre (`item/generated` : deux
+/// quads opposés à l'icône d'atlas, teinte `ItemColors`) ; les modèles de
+/// bloc pleins ne sont pas extrudés (écart documenté commun aux items hors
+/// inventaire).
+#[allow(clippy::too_many_arguments)]
 fn push_campfire(
-    _out: &mut Vec<BlockEntityVertex>,
-    _idx: &mut Vec<u32>,
+    out: &mut Vec<BlockEntityVertex>,
+    idx: &mut Vec<u32>,
     _soul: bool,
     _lit: bool,
+    items: &[crate::inventory::ItemStack; 4],
     _time: f32,
-    _world: &Matrix4<f32>,
-    _uvs: &HashMap<String, UvRect>,
+    world: &Matrix4<f32>,
+    uvs: &HashMap<String, UvRect>,
 ) {
+    use crate::render::entity::equipment::stack_fixed_display_transform;
+    for (j, stack) in items.iter().enumerate() {
+        if stack.is_empty() {
+            continue;
+        }
+        let Some((key, tint)) = crate::render::item_atlas::stack_icon_candidates(*stack)
+            .into_iter()
+            .find(|(key, _)| uvs.contains_key(key))
+        else {
+            continue;
+        };
+        let atlas = resolve_uv(uvs, &key);
+        let transform = *world
+            * Matrix4::from_translation(cgmath::vec3(0.5, 0.44921875, 0.5))
+            * Matrix4::from_angle_y(Rad((-90.0 * j as f32).to_radians()))
+            * Matrix4::from_angle_x(Rad(90.0f32.to_radians()))
+            * Matrix4::from_translation(cgmath::vec3(-0.3125, -0.3125, 0.0))
+            * Matrix4::from_scale(0.375)
+            * stack_fixed_display_transform(*stack).matrix(false);
+
+        let front_uvs = [
+            map_uv(atlas, 0.0, 1.0, 1.0, 1.0),
+            map_uv(atlas, 1.0, 1.0, 1.0, 1.0),
+            map_uv(atlas, 1.0, 0.0, 1.0, 1.0),
+            map_uv(atlas, 0.0, 0.0, 1.0, 1.0),
+        ];
+        let back_uvs = [
+            map_uv(atlas, 1.0, 1.0, 1.0, 1.0),
+            map_uv(atlas, 0.0, 1.0, 1.0, 1.0),
+            map_uv(atlas, 0.0, 0.0, 1.0, 1.0),
+            map_uv(atlas, 1.0, 0.0, 1.0, 1.0),
+        ];
+        let s = 0.5;
+        push_quad(
+            out,
+            idx,
+            [[-s, -s, 0.0], [s, -s, 0.0], [s, s, 0.0], [-s, s, 0.0]],
+            front_uvs,
+            &transform,
+            tint,
+        );
+        push_quad(
+            out,
+            idx,
+            [[s, s, 0.0], [-s, s, 0.0], [-s, -s, 0.0], [s, -s, 0.0]],
+            back_uvs,
+            &transform,
+            tint,
+        );
+    }
 }
 
 /// Générateur de monstres : `SpawnerRenderer` ne rend que l'entité affichée
@@ -4745,6 +4819,7 @@ mod tests {
             BlockEntityKind::Campfire {
                 soul: false,
                 lit: true,
+                items: [crate::inventory::ItemStack::EMPTY; 4],
             },
             BlockEntityKind::Spawner { spin: 90.0 },
             BlockEntityKind::EndPortal { layers: 0 },
@@ -5157,6 +5232,7 @@ mod tests {
             BlockEntityKind::Campfire {
                 soul: true,
                 lit: true,
+                items: [crate::inventory::ItemStack::EMPTY; 4],
             },
             BlockEntityKind::Spawner { spin: 0.0 },
             BlockEntityKind::EndPortal { layers: 0 },
@@ -6347,11 +6423,80 @@ mod tests {
             BlockEntityKind::Campfire {
                 soul: false,
                 lit: true,
+                items: [crate::inventory::ItemStack::EMPTY; 4],
             },
             BlockEntityKind::Spawner { spin: 90.0 },
         ] {
             assert!(verts_of(kind, 0.0, 1.0).is_empty());
         }
+    }
+
+    /// `CampfireRenderer.render` : un quad recto/verso par slot occupé, centré
+    /// autour de `(0.5, 0.44921875, 0.5)`, tourné par `FACING` et `-90°·slot`,
+    /// incliné de 90° en X, échelle 0.375 × `display.fixed`.
+    #[test]
+    fn campfire_dessine_les_items_des_slots() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let beef = crate::inventory::ItemStack::new_item(
+            crate::minecraft_data::item_id_u16("beef").expect("beef"),
+            1,
+        );
+        let mut uvs = uvs();
+        for (key, _) in crate::render::item_atlas::stack_icon_candidates(beef) {
+            uvs.entry(key).or_insert(UvRect {
+                u_min: 0.1,
+                v_min: 0.1,
+                u_max: 0.2,
+                v_max: 0.2,
+            });
+        }
+        let empty = crate::inventory::ItemStack::EMPTY;
+        // Slot 1 occupé seulement : un item, pas de géométrie des slots vides.
+        let kind = BlockEntityKind::Campfire {
+            soul: false,
+            lit: true,
+            items: [empty, beef, empty, empty],
+        };
+        let data = BlockEntityRenderData {
+            kind: kind.clone(),
+            position: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            light: crate::world::chunk::light::FULL_SKY,
+        };
+        let instances = block_entity_instances(&[data], 0.0);
+        let (v, i) = block_entity_vertices(&instances[0], &uvs, 0.0);
+        assert_eq!(v.len(), 8, "deux quads (avant/arrière) pour un item");
+        assert_eq!(i.len(), 12);
+        // Le plan est horizontal : seule la composante Y est constante, à la
+        // hauteur du translate Vanilla (0.44921875).
+        let ys: Vec<f32> = v.iter().map(|v| v.position[1]).collect();
+        assert!(ys.iter().all(|y| (*y - 0.449_218_75).abs() < 1e-4), "{ys:?}");
+        // L'item reste dans la cellule du bloc (centré sur un coin intérieur).
+        let positions: Vec<[f32; 3]> = v.iter().map(|v| v.position).collect();
+        assert!(
+            positions.iter().all(|p| {
+                p[0] >= -0.01 && p[0] <= 1.01 && p[2] >= -0.01 && p[2] <= 1.01
+            }),
+            "{positions:?}"
+        );
+        // La teinte de l'item est conservée (bœuf : blanc).
+        assert!(v.iter().all(|v| v.tint == [1.0, 1.0, 1.0, 1.0]));
+        // Changer le lacet `facing` fait tourner les items autour du centre.
+        let data90 = BlockEntityRenderData {
+            kind,
+            position: [0.0, 0.0, 0.0],
+            yaw: 90.0,
+            light: crate::world::chunk::light::FULL_SKY,
+        };
+        let instances90 = block_entity_instances(&[data90], 0.0);
+        let (v90, _) = block_entity_vertices(&instances90[0], &uvs, 0.0);
+        assert_eq!(v90.len(), 8);
+        assert!(
+            v.iter()
+                .zip(v90.iter())
+                .any(|(a, b)| (a.position[0] - b.position[0]).abs() > 0.1),
+            "la rotation facing doit déplacer l'item"
+        );
     }
 
     /// Toutes les clés d'atlas référencées par les block entities correspondent
