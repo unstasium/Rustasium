@@ -1,6 +1,26 @@
 ## [Unreleased]
 
 
+### Moteur : lumière incrémentale à verrou unique par cellule (×1,76)
+- **Propagation incrémentale** (`world/chunk.rs::light`/`LightGrid`) : la
+  diffusion d'augmentation (`LightGrid::spread_cell`) et le retrait
+  (`LightGrid::decrease_neighbor`) lisent le filtre (`block_light_filter`), le
+  niveau courant, l'émission éventuelle et écrivent la lumière **sous un seul
+  verrou de chunk** au lieu de trois (`filter_at` + `get` + `set` ou
+  `get` + `set` + `emission_at`). Les graines de propagation sont désormais
+  renvoyées directement par `spread_cell`/`decrease_neighbor`, sans relecture
+  du filtre. Comportement Vanilla inchangé : `nouveau = niveau − max(1,
+  filtre)`, restauration d'émission de bloc au retrait, graines d'augmentation
+  des voisins restés plus clairs, ensembles `touched` identiques.
+- **Mesure reproductible** (`bench_incremental_torch_toggle`, 500
+  allers-retours torche sur une région 3×3 éclairée, même machine) :
+  **522,0 ms → 296,0 ms** (1,044 → 0,592 ms/aller-retour, **≈ ×1,76**).
+- **Tests** : suite complète `world::chunk::light::tests` (15 tests verts,
+  dont `pose_et_casse_de_torche_mise_a_jour_incrementale`,
+  `blocklight_inter_chunks`, `colonne_de_ciel_pose_et_casse`,
+  `light_flush_budget_finishes_progressively`).
+
+
 ### Entités : vache champignon brune (fleurs → ragoût suspect), tonte étendue (mooshroom, golem de neige)
 - **Fleurs sur vache champignon brune** (`MushroomCow.mobInteract`,
   l.116-141 ; `app/mobs.rs::try_feed_brown_mooshroom`, appelé par

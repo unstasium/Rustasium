@@ -248,6 +248,17 @@ struct FocusGrid {
     writes: Vec<(ChunkKey, usize, Layer, u8)>,
 }
 
+/// Issue de la propagation d'un niveau vers une cellule voisine (`increase`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpreadStep {
+    /// Cellule hors monde, chunk absent, filtre/plafond ou niveau déjà ≥.
+    Blocked,
+    /// Niveau écrit, mais ≤ 1 : pas de nouvelle propagation.
+    Done,
+    /// Niveau > 1 écrit : la cellule voisine doit propager à son tour.
+    Propagate,
+}
+
 /// Accès « grille » **incrémental** à la lumière du monde : lit/écrit une
 /// cellule en verrouillant **un chunk à la fois** (même invariant anti-
 /// interblocage que `World::neighbor_borders` : jamais deux verrous de chunk
@@ -380,6 +391,65 @@ impl<'w> LightGrid<'w> {
         wrote
     }
 
+    /// Diffuse un niveau vers une cellule voisine en **un seul verrou** de
+    /// chunk : filtre (`block_light_filter`), niveau courant et écriture sont
+    /// lus/écrits sous le même verrou (l'ancien chemin verrouillait trois fois
+    /// la même cellule : `filter_at` + `get` + `set`).
+    ///
+    /// Même règle Vanilla que `LightGrid::increase` : `nouveau = niveau -
+    /// max(1, filtre)` ; refus si cellule hors monde / chunk non chargé, si
+    /// `new == 0`, ou si `new <=` niveau courant. Retourne `(issue, niveau
+    /// écrit)` pour propager sans relire la cellule.
+    fn spread_cell(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        layer: Layer,
+        level: u8,
+    ) -> (SpreadStep, u8) {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return (SpreadStep::Blocked, 0);
+        }
+        let key = chunk_key_of(x, z);
+        let Some(mutex) = self.chunk_lock(key) else {
+            return (SpreadStep::Blocked, 0);
+        };
+        let (lx, lz) = local_coords(x, z);
+        let new = {
+            let Ok(mut chunk) = mutex.lock() else {
+                return (SpreadStep::Blocked, 0);
+            };
+            let filter = block_light_filter(chunk.get_block(lx, y as usize, lz));
+            let new = level.saturating_sub(filter.max(1));
+            if new == 0 {
+                return (SpreadStep::Blocked, 0);
+            }
+            let cur = chunk.get_light(lx, y as usize, lz);
+            let cur_n = match layer {
+                Layer::Sky => sky_light_of(cur),
+                Layer::Block => block_light_of(cur),
+            };
+            if new <= cur_n {
+                return (SpreadStep::Blocked, 0);
+            }
+            let next = match layer {
+                Layer::Sky => with_sky_light(cur, new),
+                Layer::Block => with_block_light(cur, new),
+            };
+            if !chunk.set_light(lx, y as usize, lz, next) {
+                return (SpreadStep::Blocked, 0);
+            }
+            new
+        };
+        self.touched.insert(key);
+        if new > 1 {
+            (SpreadStep::Propagate, new)
+        } else {
+            (SpreadStep::Done, new)
+        }
+    }
+
     /// Diffusion d'augmentation (Vanilla `LightEngine.propagateIncrease`) :
     /// `nouveau = niveau - max(1, filtre)` dans les 6 directions.
     fn increase(&mut self, layer: Layer, seeds: Vec<(i32, i32, i32, u8)>) {
@@ -390,20 +460,11 @@ impl<'w> LightGrid<'w> {
             }
             for (dx, dy, dz) in DIRS {
                 let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                let Some(filter) = self.filter_at(nx, ny, nz) else {
-                    continue;
-                };
-                let new = level.saturating_sub(filter.max(1));
-                if new == 0 || new <= self.get(nx, ny, nz, layer) {
-                    continue;
-                }
-                // `set` échoue hors des chunks chargés / des bordures connues :
-                // ne pas empiler, sinon la diffusion tourne à l'infini.
-                if !self.set(nx, ny, nz, layer, new) {
-                    continue;
-                }
-                if new > 1 {
-                    queue.push_back((nx, ny, nz, new));
+                match self.spread_cell(nx, ny, nz, layer, level) {
+                    (SpreadStep::Propagate, new) => {
+                        queue.push_back((nx, ny, nz, new));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -430,6 +491,81 @@ impl<'w> LightGrid<'w> {
         }
     }
 
+    /// Traite un voisin lors d'un `decrease` en **un seul verrou** : lit le
+    /// niveau, l'éteint s'il est inférieur au niveau qui se retire (puis
+    /// restaure une éventuelle émission de bloc), sinon l'ajoute aux graines
+    /// d'augmentation. Retourne le niveau retiré (à remettre en file) ou
+    /// `None`.
+    fn decrease_neighbor(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        layer: Layer,
+        level: u8,
+        increases: &mut Vec<(i32, i32, i32, u8)>,
+    ) -> Option<u8> {
+        if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+            return None;
+        }
+        let key = chunk_key_of(x, z);
+        let Some(mutex) = self.chunk_lock(key) else {
+            return None;
+        };
+        let (lx, lz) = local_coords(x, z);
+        let mut cleared = None;
+        let mut kept = 0u8;
+        let mut emitted = 0u8;
+        {
+            let Ok(mut chunk) = mutex.lock() else {
+                return None;
+            };
+            let cur = chunk.get_light(lx, y as usize, lz);
+            let nl = match layer {
+                Layer::Sky => sky_light_of(cur),
+                Layer::Block => block_light_of(cur),
+            };
+            if nl == 0 {
+                return None;
+            }
+            if nl < level {
+                let next = match layer {
+                    Layer::Sky => with_sky_light(cur, 0),
+                    Layer::Block => with_block_light(cur, 0),
+                };
+                if !chunk.set_light(lx, y as usize, lz, next) {
+                    return None;
+                }
+                if layer == Layer::Block {
+                    // `restore_emission` : une source de bloc se rallume à sa
+                    // propre émission sous le même verrou.
+                    emitted = state_light_emission(chunk.get_state(lx, y as usize, lz));
+                    if emitted > 0 {
+                        let restored = with_block_light(next, emitted);
+                        chunk.set_light(lx, y as usize, lz, restored);
+                    }
+                }
+                cleared = Some(nl);
+            } else {
+                kept = nl;
+            }
+        }
+        if let Some(nl) = cleared {
+            self.touched.insert(key);
+            if emitted > 0 {
+                increases.push((x, y, z, emitted));
+            }
+            Some(nl)
+        } else {
+            // Voisin resté plus clair : graine d'augmentation (même branche
+            // `else` que `decrease` sur les deux couches).
+            if kept > 0 {
+                increases.push((x, y, z, kept));
+            }
+            None
+        }
+    }
+
     /// Retrait de lumière (Vanilla `LightEngine.propagateDecrease`) : retire la
     /// descendance des cellules en tête (niveau stocké avant retrait) et
     /// re-diffuse depuis les voisins restés plus forts.
@@ -449,18 +585,15 @@ impl<'w> LightGrid<'w> {
         while let Some((x, y, z, level)) = queue.pop_front() {
             for (dx, dy, dz) in DIRS {
                 let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                let nl = self.get(nx, ny, nz, layer);
-                if nl == 0 {
-                    continue;
-                }
-                if nl < level {
-                    if !self.set(nx, ny, nz, layer, 0) {
-                        continue;
-                    }
+                if let Some(nl) = self.decrease_neighbor(
+                    nx,
+                    ny,
+                    nz,
+                    layer,
+                    level,
+                    &mut increases,
+                ) {
                     queue.push_back((nx, ny, nz, nl));
-                    self.restore_emission(nx, ny, nz, layer, &mut increases);
-                } else {
-                    increases.push((nx, ny, nz, nl));
                 }
             }
         }
