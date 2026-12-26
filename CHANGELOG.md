@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Rendu : `CarriedBlockLayer` — bloc porté des Endermans
+- **Géométrie** (`render/entity/projectile.rs::CarriedBlockRenderData`) : le
+  bloc porté (`EnderMan.getCarriedBlock()`, cube `[0,1]³` 0,5, faces
+  `top`/`bottom`/`side` de l'atlas, teinte biome) est transformé comme
+  `CarriedBlockLayer.render` : `T(pos) · Ry(180−yaw) · S(−s,−s,s) ·
+  T(0,−1,5,0) · T(0, 0,6875, −0,75) · Rx(20°) · Ry(45°) ·
+  T(0,25, 0,1875, 0,25) · S(−0,5, −0,5, 0,5) · Ry(90°)` ; dessiné par la passe
+  items/atlas existante (`append_block_cube_transformed`).
+- **Câblage app** (`app/frame.rs`) : un `CarriedBlockRenderData` par Enderman
+  visible portant un bloc, position/lacet interpolés au tick partiel, échelle
+  `scale × renderer_scale`, lumière du corps (`CarriedBlockLayer` reçoit la
+  lumière packée de l'entité) ; culling de fenêtre de packing conservé.
+- **Doc** (`models/enderman.rs`) : l'écart `CarriedBlockLayer` est levé ; reste
+  documenté le `getRenderOffset` aléatoire de `isCreepy`.
+- **Tests** : `enderman_carried_block_layer` (24 sommets/36 indices, centre et
+  enveloppe du cube tourné à yaw 0 et 90°, demi-échelle aux pieds) ; suites
+  `render::entity::projectile::tests` et `render::entity::` vertes.
+
 ### Rendu : échelles des renderers Vanilla des mobs (`XxxRenderer.scale`)
 - **Champ `EntityRenderData::renderer_scale: [f32; 3]`** (défaut
   `[1.0; 3]`) appliqué par `model::world_transform` entre `scale(-1,-1,1)` et
