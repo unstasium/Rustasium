@@ -3951,6 +3951,10 @@ impl App {
     /// `maxCommandChainLength` (65 536 commandes par tick).
     fn run_pending_world_commands(&mut self) {
         const MAX_COMMANDS_PER_TICK: usize = 65_536;
+        // Fonctions récompense d'advancements différées (mutex du monde tenu
+        // au moment de l'obtention) : à planifier avant de drainer les
+        // commandes du tick.
+        self.flush_pending_advancement_functions();
         let mut executed = 0usize;
         while executed < MAX_COMMANDS_PER_TICK {
             let batch = match self.world.lock() {

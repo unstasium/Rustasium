@@ -3287,6 +3287,142 @@ impl App {
         java[index].done = Self::advancement_requirements_met(short, &criteria);
     }
 
+    /// `AdvancementRewards.grant` (1.20.1) : récompenses d'un advancement
+    /// **nouvellement** obtenu — points d'expérience (`giveExperiencePoints`,
+    /// avec le son `entity.player.levelup` tous les 5 niveaux), tables de
+    /// butin (`loot`, ajoutées à l'inventaire avec `ItemMeta`, le surplus
+    /// tombé au sol), recettes (`ServerPlayer.awardRecipesByKey` →
+    /// `ServerRecipeBook.addRecipes` et `RECIPE_UNLOCKED`) et fonction
+    /// (`CommandFunction`, planifiée dans les data packs du monde ; si le
+    /// mutex du monde est déjà tenu par l'appelant, elle est différée au
+    /// prochain drainage, cf. [`Self::flush_pending_advancement_functions`]).
+    ///
+    /// Écarts documentés : `giveExperiencePoints` n'appelle pas Mending
+    /// (Vanilla ne le fait que sur une orbe) ; le butin tombé au sol suit
+    /// `drop_stack_with_meta` (délai de ramassage moteur, Vanilla le met à
+    /// zéro et cible le joueur) ; la fonction s'exécute au tick suivant
+    /// (`World::tick` déplie la file) au lieu d'immédiatement.
+    pub fn grant_advancement_rewards(&mut self, id: &str) {
+        let short = Self::advancement_short_id(id).to_string();
+        let Some(def) = crate::minecraft_data::advancement_registry().get(&short) else {
+            return;
+        };
+        let rewards = def.rewards.clone();
+
+        // `p_9990_.giveExperiencePoints(this.experience)`
+        if rewards.experience != 0 {
+            let levels = self.worlds.experience.add_points(rewards.experience);
+            if levels > 0 && self.worlds.experience.level % 5 == 0 {
+                let level = self.worlds.experience.level;
+                let f = if level > 30 { 1.0 } else { level as f32 / 30.0 };
+                if let Some(p) = &self.player {
+                    let pos = [p.position.x, p.position.y, p.position.z];
+                    if let Some(a) = &mut self.audio {
+                        a.play_at_varied(
+                            crate::audio::SoundEvent::PlayerLevelUp,
+                            pos,
+                            f * 0.75,
+                            1.0,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Tables de butin : `LootTable.getRandomItems(...)` puis `addItem` /
+        // `player.drop` (son `entity.item.pickup` si au moins une pile entre).
+        if !rewards.loot.is_empty() {
+            let ctx = crate::minecraft_data::loot::LootContext::bare().with_meta_functions();
+            let mut rng = self.rng;
+            let mut drops = Vec::new();
+            for table in &rewards.loot {
+                drops.extend(crate::minecraft_data::loot::roll_drops(
+                    table, &ctx, &mut rng,
+                ));
+            }
+            self.rng = rng;
+            let mut picked_up = false;
+            for drop in drops {
+                if drop.stack.is_empty() {
+                    continue;
+                }
+                let rem = self
+                    .inventory
+                    .add_stack_with_meta_remainder(drop.stack, drop.meta.clone());
+                if rem.is_empty() {
+                    picked_up = true;
+                } else {
+                    self.drop_stack_with_meta(rem, drop.meta);
+                }
+            }
+            if picked_up {
+                let pitch = {
+                    let r1 = crate::entity::rand01(&mut self.rng);
+                    let r2 = crate::entity::rand01(&mut self.rng);
+                    ((r1 - r2) * 0.7 + 1.0) * 2.0
+                };
+                if let Some(p) = &self.player {
+                    let pos = [p.position.x, p.position.y, p.position.z];
+                    if let Some(a) = &mut self.audio {
+                        a.play_at_varied(
+                            crate::audio::SoundEvent::ItemPickup,
+                            pos,
+                            0.2,
+                            pitch,
+                        );
+                    }
+                }
+            }
+        }
+
+        // `awardRecipesByKey` : `ServerRecipeBook.addRecipes` débloque la
+        // recette et déclenche `RECIPE_UNLOCKED` pour chaque nouvelle recette.
+        if !rewards.recipes.is_empty() {
+            let mut newly_learned = Vec::new();
+            for recipe_id in &rewards.recipes {
+                if let Some(recipe) = crate::minecraft_data::recipe_by_id(recipe_id) {
+                    if crate::container::recipe_book::learn(recipe) {
+                        newly_learned.push(recipe_id.clone());
+                    }
+                }
+            }
+            for recipe_id in newly_learned {
+                self.advancement_recipe_unlocked(&recipe_id);
+            }
+        }
+
+        // `function` : `CommandFunction` exécutée avec la source du joueur
+        // (permission 2, sortie supprimée).
+        if let Some(function) = rewards.function {
+            self.pending_advancement_functions.push(function);
+            self.flush_pending_advancement_functions();
+        }
+    }
+
+    /// Planifie les fonctions récompense d'advancements en attente
+    /// (`pending_advancement_functions`) dès que le mutex du monde est libre.
+    /// Sans monde tenu par un autre appelant, les fonctions sont enfilées
+    /// dans `World::data_packs` ; sinon elles restent en attente pour le tick
+    /// suivant. Appelée par `App::grant_advancement_rewards` et par la boucle
+    /// de commandes différées (`app/frame.rs`).
+    pub fn flush_pending_advancement_functions(&mut self) {
+        if self.pending_advancement_functions.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_advancement_functions);
+        match self.world.try_lock() {
+            Ok(mut world) => {
+                for function in pending {
+                    let _ = world.data_packs.schedule_function(&function);
+                }
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.pending_advancement_functions = pending;
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {}
+        }
+    }
+
     /// `AdvancementCommands.Action.GRANT` sur un advancement complet : toutes
     /// les conditions sont accordées, `done` recalculé. `true` si l'état a
     /// changé (Vanilla : faux si déjà obtenu).
@@ -3305,6 +3441,15 @@ impl App {
             entry.criteria.entry(criterion).or_insert_with(|| now.clone());
         }
         Self::advancement_recompute_done(&mut self.worlds.java_advancements, &short);
+        let now_done = self
+            .worlds
+            .java_advancements
+            .iter()
+            .find(|entry| Self::advancement_short_id(&entry.id) == short)
+            .is_some_and(|entry| entry.done);
+        if now_done {
+            self.grant_advancement_rewards(&short);
+        }
         true
     }
 
@@ -3328,12 +3473,23 @@ impl App {
         let short = Self::advancement_short_id(id).to_string();
         let now = Self::advancement_timestamp_now();
         let entry = Self::advancement_java_entry(&mut self.worlds.java_advancements, &short);
+        let was_done = entry.done;
         let inserted = entry
             .criteria
             .insert(criterion.to_string(), now)
             .is_none();
         if inserted {
             Self::advancement_recompute_done(&mut self.worlds.java_advancements, &short);
+            if !was_done
+                && self
+                    .worlds
+                    .java_advancements
+                    .iter()
+                    .find(|entry| Self::advancement_short_id(&entry.id) == short)
+                    .is_some_and(|entry| entry.done)
+            {
+                self.grant_advancement_rewards(&short);
+            }
         }
         inserted
     }
@@ -3368,8 +3524,10 @@ impl App {
         // Annonce chat (`PlayerAdvancements.award` → `broadcastSystemMessage`,
         // `chat.type.advancement.<frame>`) si `announce_to_chat` et gamerule.
         let mut announced: Vec<(String, String)> = Vec::new();
+        let mut newly_done: Vec<String> = Vec::new();
         for id in progress.done_ids() {
             if !before.contains(id) {
+                newly_done.push(id.to_string());
                 if let Some(def) = crate::minecraft_data::advancement_registry().get(id) {
                     crate::ui::toast::push_advancement(def);
                     // `ToastComponent.addToast` : `UI_TOAST_IN`, ou
@@ -3397,6 +3555,11 @@ impl App {
             }
         }
         progress.sync_to_java(&mut self.worlds.java_advancements);
+        // `PlayerAdvancements.award` : `getRewards().grant(player)` quand un
+        // advancement passe de non obtenu à obtenu (avant le message de chat).
+        for id in newly_done {
+            self.grant_advancement_rewards(&id);
+        }
         if self.game_rules.get("announceAdvancements") != 0 {
             for (frame, title) in announced {
                 let key = format!("chat.type.advancement.{frame}");
@@ -5056,11 +5219,22 @@ impl App {
         };
         let mut progress =
             crate::advancements::AdvancementProgress::from_java(&self.worlds.java_advancements);
+        let before: std::collections::BTreeSet<String> =
+            progress.done_ids().map(str::to_string).collect();
         let changed = progress.apply(&crate::advancements::AdvancementTrigger::InventorySnapshot(
             snapshot,
         ));
+        let mut newly_done: Vec<String> = Vec::new();
         if changed {
+            for id in progress.done_ids() {
+                if !before.contains(id) {
+                    newly_done.push(id.to_string());
+                }
+            }
             progress.sync_to_java(&mut self.worlds.java_advancements);
+        }
+        for id in newly_done {
+            self.grant_advancement_rewards(&id);
         }
         let recipe_changed = self.sync_recipe_unlocked_advancements();
         changed || recipe_changed
@@ -21121,6 +21295,90 @@ mod tests {
                 .criteria
                 .len(),
             1
+        );
+    }
+
+    /// `AdvancementRewards.grant` : un déclencheur qui complète un
+    /// advancement verse son expérience une seule fois (`giveExperiencePoints`).
+    #[test]
+    fn advancement_recompense_xp_du_declencheur() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        let start = crate::advancements::LocationSnapshot::default();
+        let end = crate::advancements::LocationSnapshot {
+            x: 8000.0,
+            ..Default::default()
+        };
+        let trigger = crate::advancements::AdvancementTrigger::NetherTravel {
+            start: Box::new(start),
+            end: Box::new(end),
+        };
+        assert!(app.apply_advancement_trigger(&trigger));
+        assert!(app.advancement_done("nether/fast_travel"));
+        let mut expected = crate::entity::experience::Experience::default();
+        expected.add_points(100);
+        assert_eq!(app.worlds.experience.total, 100, "100 XP de fast_travel");
+        assert_eq!(app.worlds.experience.level, expected.level);
+        assert_eq!(app.worlds.experience.progress, expected.progress);
+        // Rejouer le même déclencheur ne redonne rien (déjà obtenu).
+        assert!(!app.apply_advancement_trigger(&trigger));
+        assert_eq!(app.worlds.experience.total, 100);
+    }
+
+    /// `/advancement grant` complet : les récompenses de recettes
+    /// (`awardRecipesByKey` → `ServerRecipeBook.addRecipes`) débloquent la
+    /// recette, une seule fois.
+    #[test]
+    fn advancement_recompense_recette_debloquee() {
+        data();
+        crate::container::recipe_book::reset_session();
+        let mut app = App::new();
+        app.audio = None;
+        let recipe = crate::minecraft_data::recipe_by_id("oak_planks").expect("recette");
+        assert!(!crate::container::recipe_book::is_known(recipe));
+        assert!(app.advancement_grant_all("recipes/building_blocks/oak_planks"));
+        assert!(app.advancement_done("recipes/building_blocks/oak_planks"));
+        assert!(
+            crate::container::recipe_book::is_known(recipe),
+            "oak_planks débloquée par AdvancementRewards.recipes"
+        );
+        assert!(!app.advancement_grant_all("recipes/building_blocks/oak_planks"));
+        assert_eq!(app.worlds.experience.total, 0, "aucune XP pour cette récompense");
+    }
+
+    /// Fonction récompense différée si le mutex du monde est tenu, puis
+    /// planifiée dans les data packs au drainage suivant.
+    #[test]
+    fn advancement_recompense_fonction_differee() {
+        data();
+        let mut app = App::new();
+        app.audio = None;
+        {
+            let mut world = app.world.lock().unwrap();
+            world
+                .data_packs
+                .add_function("test:hello", vec!["say hello".to_string()]);
+        }
+        app.pending_advancement_functions
+            .push("test:hello".to_string());
+        let world_arc = app.world.clone();
+        let guard = world_arc.lock().unwrap();
+        app.flush_pending_advancement_functions();
+        assert_eq!(
+            app.pending_advancement_functions,
+            vec!["test:hello".to_string()],
+            "monde verrouillé : fonction conservée en attente"
+        );
+        drop(guard);
+        app.flush_pending_advancement_functions();
+        assert!(app.pending_advancement_functions.is_empty());
+        let mut world = app.world.lock().unwrap();
+        let deployed = world.data_packs.take_tick_commands(10);
+        assert!(
+            deployed.iter().any(|c| c == "say hello"),
+            "fonction planifiée dans les data packs : {:?}",
+            deployed
         );
     }
 

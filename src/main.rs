@@ -463,6 +463,10 @@ struct App {
     /// `/return` dans une fonction :abandon des commandes restantes du même
     /// appel à profondeur >= seuil (consommé par le lot de commandes en cours).
     function_return_abort: Option<(u64, u32)>,
+    /// Fonctions récompense d'advancements (`AdvancementRewards.grant`) en
+    /// attente de planification quand le mutex du monde était déjà tenu par
+    /// l'appelant (`apply_advancement_trigger` peut être appelé sous verrou).
+    pending_advancement_functions: Vec<String>,
     // Accumulateur pour la physique à tick fixe (20 TPS)
     tick_accumulator: f32,
     // Animation de marche du joueur (`LivingEntity.walkAnimation` +

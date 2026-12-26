@@ -86,6 +86,7 @@ impl App {
             command_function_call: None,
             command_function_depth: None,
             function_return_abort: None,
+            pending_advancement_functions: Vec::new(),
             tick_accumulator: 0.0,
             player_walk: Default::default(),
             player_elytra_rot: [0.0; 3],

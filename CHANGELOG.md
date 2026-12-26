@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Advancements : récompenses `AdvancementRewards.grant` (XP, butin, recettes, fonction)
+- **XP** (`app/gameplay.rs`) : un advancement nouvellement obtenu (déclencheur,
+  scan d'inventaire, `/advancement grant`) verse `rewards.experience` via
+  `Experience::add_points` (`Player.giveExperiencePoints`) et joue
+  `entity.player.levelup` quand un palier de 5 niveaux est franchi — une seule
+  fois (rejouer le déclencheur ou re-granter ne redonne rien).
+- **Butin** : tables `rewards.loot` tirées avec `LootContext::bare()` et
+  `with_meta_functions()`, ajoutées à l'inventaire avec leur `ItemMeta`
+  (surplus jeté via `drop_stack_with_meta`) et son `entity.item.pickup`
+  (volume 0,2, pitch Vanilla) si au moins une pile est rangée.
+- **Recettes** : `awardRecipesByKey` → `recipe_book::learn` puis
+  `recipe_unlocked` pour chaque recette nouvellement débloquée.
+- **Fonction** : `rewards.function` planifiée dans `World::data_packs`
+  (`schedule_function`) ; si le mutex du monde était déjà tenu par l'appelant,
+  la fonction est conservée dans `App::pending_advancement_functions` et
+  planifiée par `flush_pending_advancement_functions` (appelé en tête de
+  `run_pending_world_commands`).
+- **Tests** : `advancement_recompense_xp_du_declencheur`,
+  `advancement_recompense_recette_debloquee`,
+  `advancement_recompense_fonction_differee`.
+- **Écarts documentés** : `giveExperiencePoints` n'appelle pas Mending (comme
+  Vanilla, qui ne le fait qu'au ramassage d'une orbe) ; le surplus de butin
+  garde le délai de ramassage moteur au lieu d'être marqué sans délai et ciblé
+  sur le joueur ; une fonction récompense s'exécute au tick suivant (file des
+  data packs) au lieu d'immédiatement.
+
 ### Moteur : index des chunks à portail/passerelle de l'End (rendu sans scan verrouillé)
 - **Index maintenu** (`world/world.rs`) : `World::portal_chunks` recense les
   chunks dont la palette contient un `end_portal` ou `end_gateway`, mis à jour
