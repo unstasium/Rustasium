@@ -103,6 +103,12 @@ pub enum ParticleKind {
     Bubble,
     /// Sillage de pêche : `WakeParticle` (`ParticleTypes.FISHING`).
     Fishing,
+    /// Crachat de lama : `SpitParticle` (`ParticleTypes.SPIT`), `ExplodeParticle`
+    /// avec gravité 0,5.
+    Spit,
+    /// Traînée du projectile de shulker : `EndRodParticle`
+    /// (`ParticleTypes.END_ROD`).
+    EndRod,
     /// Fumée : `SmokeParticle`.
     Smoke,
     /// Grosse fumée : `LargeSmokeParticle`.
@@ -324,6 +330,28 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             color: [1.0, 1.0, 1.0, 1.0],
             gravity: 0.0,
             friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Constant,
+        },
+        // `SpitParticle` étend `ExplodeParticle` avec `gravity = 0.5` :
+        // `friction 0.9`, `lifetime = 16/(r·0.8+0.2)+2`, couleur grise
+        // `r·0.3+0.7`, `quadSize = 0.1·(r·r·6+1)`.
+        Spit => KindSpec {
+            lifetime: (18, 82),
+            size: (0.2, 1.4),
+            color: gray(0.85),
+            gravity: 0.5,
+            friction: 0.9,
+            curve: SizeCurve::Constant,
+        },
+        // `EndRodParticle` (`SimpleAnimatedParticle`, gravité 0.0125,
+        // friction 0.91, `quadSize *= 0.75`, durée 60 + nextInt(12),
+        // `setFadeColor(15916745)` ; le fondu de couleur n'est pas simulé).
+        EndRod => KindSpec {
+            lifetime: (60, 71),
+            size: (0.15, 0.3),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0125,
+            friction: 0.91,
             curve: SizeCurve::Constant,
         },
         // `BaseAshSmokeParticle` (scale 1.0) : `gravity -0.1`, `friction 0.96`,
@@ -2131,6 +2159,16 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         Bubble => &["bubble"],
         // `fishing.json` : splash_0..splash_3 (`setSpriteFromAge`).
         Fishing => &["splash_0", "splash_1", "splash_2", "splash_3"],
+        // `spit.json` : generic_7 → generic_0.
+        Spit => &[
+            "generic_7", "generic_6", "generic_5", "generic_4", "generic_3", "generic_2",
+            "generic_1", "generic_0",
+        ],
+        // `end_rod.json` : glitter_7 → glitter_0.
+        EndRod => &[
+            "glitter_7", "glitter_6", "glitter_5", "glitter_4", "glitter_3", "glitter_2",
+            "glitter_1", "glitter_0",
+        ],
         // `smoke.json` / `large_smoke.json` : generic_7 → generic_0.
         Smoke | LargeSmoke => &[
             "generic_7",
@@ -3190,6 +3228,8 @@ mod tests {
             ParticleKind::Splash,
             ParticleKind::Bubble,
             ParticleKind::Fishing,
+            ParticleKind::Spit,
+            ParticleKind::EndRod,
             ParticleKind::Smoke,
             ParticleKind::LargeSmoke,
             ParticleKind::Flame,

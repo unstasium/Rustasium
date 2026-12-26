@@ -111,15 +111,19 @@
 //     eau/pluie), le choix de la flèche (`ItemTags.ARROWS`, NBT `Potion`
 //     conservé) et le niveau `Piercing` de l'arbalète (`CrossbowItem.getArrow`
 //     → `setPierceLevel((byte) niveau)`) sont câblés dans `app::gameplay` ;
-//   - **crachat de lama — écarts** : les particules `SPIT` de
-//     `recreateFromPacket` ne sont pas modélisées ; `Projectile.onHitBlock`
-//     est publié (`block_hit`) et dispatché par `world::projectile_hit` ;
-//     `isNoGravity` n'a pas de champ dédié (toujours gravité) ;
+//   - **crachat de lama — écarts** : les 7 particules `SPIT` de
+//     `recreateFromPacket` sont émises au premier tick (`age == 0`) via la
+//     file `ProjectileParticle` ; le jitter `±0,05` du constructeur
+//     `ExplodeParticle` n'est pas ajouté ; `Projectile.onHitBlock` est publié
+//     (`block_hit`) et dispatché par `world::projectile_hit` ; `isNoGravity`
+//     n'a pas de champ dédié (toujours gravité) ;
 //   - **shulker — écarts** : `finalTarget` est modélisé par le `player`
 //     passé à `tick` (le moteur ne suit pas d'UUID de cible et les
 //     projectiles de mob ne visent que le joueur — un `None` correspond à
 //     `finalTarget == null`/cible non ciblable, d'où la gravité de repli) ;
-//     particules `END_ROD`/`EXPLOSION`/`CRIT` non modélisées ;
+//     particules `END_ROD` (chaque tick), `EXPLOSION` (impact bloc, 2) et
+//     `CRIT` (`hurt`, 15) émises via `ProjectileParticle` (paquets client,
+//     dispersions gaussiennes sur un flux visuel séparé `fx_rng`) ;
 //     `checkInsideBlocks` (portails, feu, etc.) et
 //     `doEnchantDamageEffects` non modélisés ; `destroy()` ne publie pas de
 //     `GameEvent.ENTITY_DAMAGE` ; `canHitEntity` exclut `noPhysics` côté
@@ -132,9 +136,13 @@
 //     explosions `Fireworks` portées (NBT `Fireworks` : vol, durée
 //     `10×(1+Flight)`, rayon/dégâts, particules et sons dans `app::mobs`) ;
 //   - **flèches — écarts** :
-//       · particules (crit/eau/`Arrow.makeParticle`, `SpectralArrow`
-//         `INSTANT_EFFECT`) et couleur rendue non modélisées ; la couleur
-//         `PotionContents::color` reste exposée pour le NBT/ramassage ;
+//       · particules `CRIT` (flèche critique, 4/tick) et `BUBBLE` (dans
+//         l'eau, 4/tick) émises via `ProjectileParticle` avec les vitesses
+//         effectives des constructeurs Vanilla (`×0,5` pour `CritParticle`,
+//         `×0,2` pour `BubbleParticle`) ; `SpectralArrow` `INSTANT_EFFECT`, le
+//         jitter aléatoire des particules et la couleur rendue restent non
+//         modélisés ; la couleur `PotionContents::color` reste exposée pour le
+//         NBT/ramassage ;
 //       · `pierced_mobs` mémorise des **index** de la slice `mobs` (le moteur
 //         n'a pas d'ID d'entité stable) : si un mob meurt et que `App::mobs`
 //         est compacté entre deux ticks, l'ignorance de percement peut viser
@@ -573,6 +581,30 @@ pub enum TickOutcome {
     Expired,
 }
 
+/// Particule de projectile prête à être injectée dans le `ParticleSystem`
+/// (position/vitesse finales, sans jitter client).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectileParticleKind {
+    /// `ParticleTypes.SPIT` (`SpitParticle`).
+    Spit,
+    /// `ParticleTypes.CRIT` (`CritParticle`).
+    Crit,
+    /// `ParticleTypes.BUBBLE` (`BubbleParticle`).
+    Bubble,
+    /// `ParticleTypes.END_ROD` (`EndRodParticle`).
+    EndRod,
+    /// `ParticleTypes.EXPLOSION` (`HugeExplosionParticle`).
+    Explosion,
+}
+
+/// Particule émise par un projectile (file drainée par l'app).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectileParticle {
+    pub kind: ProjectileParticleKind,
+    pub position: Vector3<f32>,
+    pub velocity: Vector3<f32>,
+}
+
 /// Explosion d'une fusée (`FireworkRocketEntity.explode` /
 /// `handleEntityEvent(17)`) publiée pour l'app : dégâts, particules et sons.
 ///
@@ -898,6 +930,12 @@ pub struct Projectile {
     /// `ShulkerBullet.targetDeltaX/Y/Z` : vitesse cible du guidage par
     /// segments (module 0.15 après sélection, ×1.025 par tick, bornée ±1).
     pub target_delta: Vector3<f32>,
+    /// Particules à injecter dans le `ParticleSystem` par l'app.
+    pending_particles: Vec<ProjectileParticle>,
+    /// Flux visuel séparé pour les dispersions gaussiennes des paquets
+    /// (`ClientPacketListener.handleParticleEvent`) : ne touche jamais au
+    /// PRNG de jeu `rng`.
+    fx_rng: u32,
     removed: bool,
 }
 
@@ -968,7 +1006,73 @@ impl Projectile {
             shulker_move_direction: None,
             flight_steps: 0,
             target_delta: Vector3::new(0.0, 0.0, 0.0),
+            pending_particles: Vec::new(),
+            fx_rng: if seed == 0 { 0x9E37_79B9 } else { seed ^ 0x85EB_CA6B },
             removed: false,
+        }
+    }
+
+    /// Drains les particules de projectile accumulées depuis le dernier appel.
+    pub fn take_particles(&mut self) -> Vec<ProjectileParticle> {
+        std::mem::take(&mut self.pending_particles)
+    }
+
+    fn push_particle(
+        &mut self,
+        kind: ProjectileParticleKind,
+        position: Vector3<f32>,
+        velocity: Vector3<f32>,
+    ) {
+        self.pending_particles.push(ProjectileParticle {
+            kind,
+            position,
+            velocity,
+        });
+    }
+
+    /// `ServerLevel.sendParticles` + `ClientPacketListener.handleParticleEvent` :
+    /// `count == 0` → une particule à la position exacte avec la vitesse
+    /// `maxSpeed × (xDist, yDist, zDist)` ; `count > 0` → pour chaque particule
+    /// 3 gaussiennes d'offset puis 3 gaussiennes de vitesse. Ce sont les
+    /// vitesses brutes du paquet (avant les facteurs propres aux constructeurs
+    /// `CritParticle`/`BubbleParticle`).
+    #[allow(clippy::too_many_arguments)]
+    fn send_particle_packet(
+        &mut self,
+        kind: ProjectileParticleKind,
+        x: f32,
+        y: f32,
+        z: f32,
+        count: i32,
+        x_dist: f32,
+        y_dist: f32,
+        z_dist: f32,
+        max_speed: f32,
+    ) {
+        if count <= 0 {
+            self.push_particle(
+                kind,
+                Vector3::new(x, y, z),
+                Vector3::new(
+                    max_speed * x_dist,
+                    max_speed * y_dist,
+                    max_speed * z_dist,
+                ),
+            );
+            return;
+        }
+        for _ in 0..count {
+            let dx = crate::entity::next_gaussian(&mut self.fx_rng) * x_dist;
+            let dy = crate::entity::next_gaussian(&mut self.fx_rng) * y_dist;
+            let dz = crate::entity::next_gaussian(&mut self.fx_rng) * z_dist;
+            let vx = crate::entity::next_gaussian(&mut self.fx_rng) * max_speed;
+            let vy = crate::entity::next_gaussian(&mut self.fx_rng) * max_speed;
+            let vz = crate::entity::next_gaussian(&mut self.fx_rng) * max_speed;
+            self.push_particle(
+                kind,
+                Vector3::new(x + dx, y + dy, z + dz),
+                Vector3::new(vx, vy, vz),
+            );
         }
     }
 
@@ -2165,9 +2269,27 @@ impl Projectile {
             }
         }
 
-        // l. 201-243 : déplacement (vélocité **avant** traînée), rotation,
-        // traînée puis gravité.
+        // l. 201-243 : particules `CRIT` (flèche critique) et `BUBBLE` (dans
+        // l'eau) avant le déplacement, avec les vitesses effectives des
+        // constructeurs (`CritParticle` ×0,5, `BubbleParticle` ×0,2).
         let v = self.velocity;
+        if self.kind.is_arrow() {
+            if self.crit {
+                for i in 0..4 {
+                    let t = i as f32 / 4.0;
+                    let pos = self.position + v * t;
+                    let vel = Vector3::new(-v.x, -v.y + 0.2, -v.z) * 0.5;
+                    self.push_particle(ProjectileParticleKind::Crit, pos, vel);
+                }
+            }
+            if self.in_water(world) {
+                for _ in 0..4 {
+                    let pos = self.position + v * 0.75;
+                    let vel = v * 0.2;
+                    self.push_particle(ProjectileParticleKind::Bubble, pos, vel);
+                }
+            }
+        }
         self.position += v;
         self.update_rotation(v);
         let f = if self.in_water(world) {
@@ -2334,6 +2456,20 @@ impl Projectile {
         mobs: &mut [Mob],
         on_hit_player: &mut dyn FnMut(f32, Vector3<f32>, bool) -> bool,
     ) -> TickOutcome {
+        // `LlamaSpit.recreateFromPacket` : 7 `SPIT` au point d'apparition,
+        // vitesse `(xd × (0,4 + 0,1·i), yd, zd × (0,4 + 0,1·i))`.
+        if self.age == 0 {
+            let v = self.velocity;
+            let pos = self.position;
+            for i in 0..7 {
+                let d3 = 0.4 + 0.1 * i as f32;
+                self.push_particle(
+                    ProjectileParticleKind::Spit,
+                    pos,
+                    Vector3::new(v.x * d3, v.y, v.z * d3),
+                );
+            }
+        }
         let from = Point3::new(self.position.x, self.position.y, self.position.z);
         let to = Point3::new(
             from.x + self.velocity.x,
@@ -2468,6 +2604,19 @@ impl Projectile {
     /// n'a pas encore de test de collision joueur→projectile).
     pub fn hurt(&mut self) -> bool {
         self.pending_sound = Some("entity.shulker_bullet.hurt");
+        let pos = self.position;
+        // `ShulkerBullet.hurt` : 15 `CRIT` (paquet : dispersion 0,2, vitesse 0).
+        self.send_particle_packet(
+            ProjectileParticleKind::Crit,
+            pos.x,
+            pos.y,
+            pos.z,
+            15,
+            0.2,
+            0.2,
+            0.2,
+            0.0,
+        );
         self.removed = true;
         true
     }
@@ -2651,8 +2800,20 @@ impl Projectile {
             self.shulker_destroy();
             hit = true;
         } else if let Some((hit_pos, block_pos, _state, face)) = block_hit {
-            // `ShulkerBullet.onHitBlock` : 2 particules EXPLOSION (non
-            // modélisées) + son, puis `onHit` → `destroy()`.
+            // `ShulkerBullet.onHitBlock` : 2 particules `EXPLOSION`
+            // (dispersion 0,2, vitesse 0) + son, puis `onHit` → `destroy()`.
+            let pos = self.position;
+            self.send_particle_packet(
+                ProjectileParticleKind::Explosion,
+                pos.x,
+                pos.y,
+                pos.z,
+                2,
+                0.2,
+                0.2,
+                0.2,
+                0.0,
+            );
             self.record_block_hit(hit_pos, block_pos, face);
             self.pending_sound = Some("entity.shulker_bullet.hit");
             self.shulker_destroy();
@@ -2661,7 +2822,14 @@ impl Projectile {
         // `checkInsideBlocks()` non modélisé (cf. en-tête).
         self.position += self.velocity;
         self.rotate_towards_movement(0.5);
-        // Particule END_ROD côté client non modélisée.
+        // `ShulkerBullet.tick` branche cliente : `END_ROD` à l'ancienne
+        // position (`setPos` puis `getX() - vec31.x`, `+0.15` en Y).
+        let old = self.position - self.velocity;
+        self.push_particle(
+            ProjectileParticleKind::EndRod,
+            Vector3::new(old.x, old.y + 0.15, old.z),
+            Vector3::new(0.0, 0.0, 0.0),
+        );
         if let Some(p) = player {
             if self.flight_steps > 0 {
                 self.flight_steps -= 1;
@@ -6900,5 +7068,131 @@ mod tests {
         s.check_despawn(&world);
         assert!(s.is_removed());
         world.difficulty = 2;
+    }
+
+    /// Particules `SPIT` (7 au premier tick du crachat de lama),
+    /// `END_ROD`/`EXPLOSION`/`CRIT` du projectile de shulker et
+    /// `CRIT`/`BUBBLE` des flèches (vitesses effectives des constructeurs).
+    #[test]
+    fn particules_des_projectiles_spit_end_rod_explosion_crit_bubble() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let mut rng = 101u32;
+        // ── LlamaSpit : 7 `SPIT` au tick 0 ─────────────────────────────────
+        let llama = Mob::new(MobKind::Llama, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let player = PlayerPhysics::new(Point3::new(12.5, 300.0, 8.5));
+        let mut spit = Projectile::llama_spit_from_mob(&llama, &player, &mut rng);
+        let v = spit.velocity;
+        let pos = spit.position;
+        let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
+        spit.tick(&world, Some(&player), &mut [], &mut no_hit);
+        let parts = spit.take_particles();
+        assert_eq!(parts.len(), 7, "7 particules SPIT à l'apparition");
+        for (i, p) in parts.iter().enumerate() {
+            assert_eq!(p.kind, ProjectileParticleKind::Spit);
+            assert_eq!(p.position, pos);
+            let d3 = 0.4 + 0.1 * i as f32;
+            assert!((p.velocity.x - v.x * d3).abs() < 1e-5);
+            assert!((p.velocity.y - v.y).abs() < 1e-5);
+            assert!((p.velocity.z - v.z * d3).abs() < 1e-5);
+        }
+        // Tick 1 : plus de burst.
+        spit.tick(&world, Some(&player), &mut [], &mut no_hit);
+        assert!(spit.take_particles().is_empty());
+
+        // ── ShulkerBullet : END_ROD chaque tick, EXPLOSION au bloc, CRIT au hurt
+        let shooter = Mob::new(MobKind::Shulker, Vector3::new(4.5, 300.0, 8.5), &mut rng);
+        let far = PlayerPhysics::new(Point3::new(40.5, 300.0, 40.5));
+        let mut bullet =
+            Projectile::shulker_bullet_from_mob(&world, &shooter, &far, DirectionAxis::X, &mut rng);
+        bullet.position = Vector3::new(12.5, 320.5, 12.5);
+        bullet.velocity = Vector3::new(0.1, 0.0, 0.0);
+        bullet.target_delta = Vector3::new(0.1, 0.0, 0.0);
+        bullet.shulker_move_direction = None;
+        bullet.flight_steps = 1000;
+        bullet.tick(&world, Some(&far), &mut [], &mut no_hit);
+        let parts = bullet.take_particles();
+        let rod: Vec<_> = parts
+            .iter()
+            .filter(|p| p.kind == ProjectileParticleKind::EndRod)
+            .collect();
+        assert_eq!(rod.len(), 1);
+        assert!((rod[0].position.x - 12.5).abs() < 1e-5, "ancienne position");
+        assert!((rod[0].position.y - 320.65).abs() < 1e-5, "+0,15 en Y");
+        assert_eq!(rod[0].velocity, Vector3::new(0.0, 0.0, 0.0));
+
+        // Bloc adjacent à l'est → impact bloc : 2 EXPLOSION (+ END_ROD).
+        world.set_block_world(13, 320, 12, BLOCK_STONE);
+        let mut bullet2 = Projectile::shulker_bullet_from_mob(
+            &world,
+            &shooter,
+            &far,
+            DirectionAxis::X,
+            &mut rng,
+        );
+        bullet2.position = Vector3::new(12.5, 320.5, 12.5);
+        bullet2.velocity = Vector3::new(0.5, 0.0, 0.0);
+        bullet2.target_delta = Vector3::new(0.5, 0.0, 0.0);
+        bullet2.shulker_move_direction = None;
+        bullet2.flight_steps = 1000;
+        bullet2.tick(&world, Some(&far), &mut [], &mut no_hit);
+        let parts = bullet2.take_particles();
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|p| p.kind == ProjectileParticleKind::Explosion)
+                .count(),
+            2,
+            "2 EXPLOSION à l'impact bloc"
+        );
+        world.set_block_world(13, 320, 12, BLOCK_AIR);
+
+        let mut bullet3 = Projectile::shulker_bullet_from_mob(
+            &world,
+            &shooter,
+            &far,
+            DirectionAxis::X,
+            &mut rng,
+        );
+        bullet3.position = Vector3::new(30.5, 320.5, 12.5);
+        assert!(bullet3.hurt());
+        let crits: Vec<_> = bullet3
+            .take_particles()
+            .into_iter()
+            .filter(|p| p.kind == ProjectileParticleKind::Crit)
+            .collect();
+        assert_eq!(crits.len(), 15, "15 CRIT à la destruction");
+
+        // ── Flèche critique dans l'eau : 4 CRIT + 4 BUBBLE ─────────────────
+        let mut arrow = Projectile::new(ProjectileKind::Arrow, ProjectileOwner::Player, &mut rng);
+        arrow.position = Vector3::new(20.5, 320.5, 20.5);
+        arrow.velocity = Vector3::new(0.8, 0.0, 0.0);
+        arrow.crit = true;
+        world.set_block_world(20, 320, 20, BLOCK_WATER);
+        world.set_block_world(21, 320, 20, BLOCK_WATER);
+        let v = arrow.velocity;
+        let pos = arrow.position;
+        arrow.tick(&world, Some(&player), &mut [], &mut no_hit);
+        let parts = arrow.take_particles();
+        let crits: Vec<_> = parts
+            .iter()
+            .filter(|p| p.kind == ProjectileParticleKind::Crit)
+            .collect();
+        assert_eq!(crits.len(), 4);
+        for (i, p) in crits.iter().enumerate() {
+            let t = i as f32 / 4.0;
+            assert!((p.position.x - (pos.x + v.x * t)).abs() < 1e-5);
+            assert!((p.velocity.x + v.x * 0.5).abs() < 1e-5, "vitesse CRIT ×0,5");
+            assert!((p.velocity.y - (-v.y + 0.2) * 0.5).abs() < 1e-5);
+        }
+        let bubbles: Vec<_> = parts
+            .iter()
+            .filter(|p| p.kind == ProjectileParticleKind::Bubble)
+            .collect();
+        assert_eq!(bubbles.len(), 4, "4 BUBBLE dans l'eau");
+        for b in bubbles {
+            assert!((b.position.x - (pos.x + v.x * 0.75)).abs() < 1e-5);
+            assert!((b.velocity.x - v.x * 0.2).abs() < 1e-5, "vitesse BUBBLE ×0,2");
+        }
     }
 }

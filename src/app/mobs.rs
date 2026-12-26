@@ -2123,6 +2123,9 @@ impl App {
         let mut fireball_block_fires: Vec<((i32, i32, i32), (i32, i32, i32))> = Vec::new();
         // Sons différés des projectiles (crocs d'Evoker).
         let mut projectile_sounds: Vec<(&'static str, [f32; 3])> = Vec::new();
+        // Particules de projectiles (`SPIT`, `CRIT`, `BUBBLE`, `END_ROD`,
+        // `EXPLOSION`) drainées après le verrou du monde.
+        let mut projectile_particles: Vec<projectile::ProjectileParticle> = Vec::new();
         // Impacts bloc des projectiles (`Projectile.onHitBlock`) à traiter
         // hors verrou en lecture : `TntBlock.onProjectileHit` et
         // `CampfireBlock.onProjectileHit` (`(impact, tireur joueur, owner TNT)`).
@@ -2238,6 +2241,7 @@ impl App {
                         applied
                     })
                 };
+                projectile_particles.extend(p.take_particles());
                 if let Some(impact) = p.take_potion_impact() {
                     potion_impacts.push(impact);
                 }
@@ -2933,6 +2937,16 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             use crate::render::particles::ParticleKind;
             let particles = renderer.particles_mut();
+            for p in projectile_particles {
+                let kind = match p.kind {
+                    projectile::ProjectileParticleKind::Spit => ParticleKind::Spit,
+                    projectile::ProjectileParticleKind::Crit => ParticleKind::CriticalHit,
+                    projectile::ProjectileParticleKind::Bubble => ParticleKind::Bubble,
+                    projectile::ProjectileParticleKind::EndRod => ParticleKind::EndRod,
+                    projectile::ProjectileParticleKind::Explosion => ParticleKind::Explosion,
+                };
+                particles.spawn_with_velocity(kind, p.position, p.velocity);
+            }
             for pos in &firework_trails {
                 particles.spawn_with_velocity(
                     ParticleKind::Firework {

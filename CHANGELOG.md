@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Projectiles et rendu : particules `SPIT`/`END_ROD`/`EXPLOSION`/`CRIT`/`BUBBLE`
+- **Nouveaux types** (`render/particles.rs`) : `ParticleKind::Spit`
+  (`SpitParticle` = `ExplodeParticle` gravité 0,5, `friction 0,9`, durée
+  `16/(r·0,8+0,2)+2`, sprites `generic_7..0`) et `ParticleKind::EndRod`
+  (`EndRodParticle`, gravité 0,0125, friction 0,91, taille ×0,75, durée
+  `60+rand(12)`, sprites `glitter_7..0`), avec tests de textures.
+- **File pure `ProjectileParticle`** (`entity/projectile.rs`) :
+  `take_particles()` draine les particules émises par les projectiles ;
+  les dispersions de paquets (`ServerLevel.sendParticles` +
+  `ClientPacketListener`) utilisent un flux visuel séparé `fx_rng` (aucun
+  tirage sur le PRNG de jeu).
+- **Émissions fidèles** :
+  · `LlamaSpit` : 7 `SPIT` au premier tick (`age == 0`, vitesses
+    `(v × (0,4+0,1·i), v.y, v.z × (0,4+0,1·i))`, `recreateFromPacket`) ;
+  · `ShulkerBullet` : 1 `END_ROD` par tick à l'ancienne position `+0,15 Y`,
+    2 `EXPLOSION` (dispersion 0,2) à l'impact bloc, 15 `CRIT` sur `hurt()` ;
+  · flèches (`Arrow`/`SpectralArrow`/`Trident`) : 4 `CRIT` par tick si
+    critique (positions le long de la vitesse, vitesse effective ×0,5) et
+    4 `BUBBLE` par tick dans l'eau (vitesse effective ×0,2).
+- **Câblage app** (`app/mobs.rs::update_projectiles`) : drainage par tick et
+  injection dans le `ParticleSystem` du renderer (`ParticleKind` mappé).
+- **Écarts documentés** : jitter `±0,05` de `ExplodeParticle`, jitter
+  aléatoire des constructeurs `CritParticle`/`BubbleParticle`, particules
+  `SpectralArrow` `INSTANT_EFFECT` et fondu de couleur d'`EndRod` non simulés.
+- **Tests** : `particules_des_projectiles_spit_end_rod_explosion_crit_bubble`,
+  suites `render::particles::tests` (28 verts, 1 ignoré),
+  `shulker_bullet` (7 verts) et `cargo check`.
+
 ### Pêche : particules `FISHING`/`BUBBLE`/`SPLASH`, `catchingFish` fidèle et pitch d'éclaboussure
 - **Particules** (`render/particles.rs`, `world/fishing.rs`) : nouveau type
   `ParticleKind::Fishing` (`WakeParticle`, `ParticleTypes.FISHING`, frames
