@@ -671,6 +671,51 @@ mod tests {
         );
     }
 
+    /// **Bench (ignoré par défaut)** : coût réel du maillage streamé
+    /// (`GreedyMesher::mesh_column_sections`) sur 16 colonnes 4×4 déjà
+    /// générées (3 passes, meilleure moyenne retenue). À lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_mesh_column_sections_16 -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_mesh_column_sections_16() {
+        use std::time::Instant;
+        data();
+        let mut world = World::with_seed(42);
+        let nb = NeighborBorders::default();
+        let mut chunks = Vec::new();
+        for cx in -2..2 {
+            for cz in -2..2 {
+                let arc = world.get_or_create_chunk(cx, cz);
+                chunks.push(arc);
+            }
+        }
+        let guards: Vec<_> = chunks.iter().map(|arc| arc.lock().unwrap()).collect();
+        let mut best = std::time::Duration::MAX;
+        let mut best_quads = 0usize;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let mut quads = 0usize;
+            for chunk in &guards {
+                for (_, mesh) in GreedyMesher::mesh_column_sections(chunk, &nb) {
+                    if let Some(mesh) = mesh {
+                        quads += mesh.quad_count;
+                    }
+                }
+            }
+            let elapsed = t.elapsed();
+            if elapsed < best {
+                best = elapsed;
+                best_quads = quads;
+            }
+            std::hint::black_box(quads);
+        }
+        println!(
+            "bench mesh_column_sections : 16 colonnes en {best:?} ({:.2} ms/colonne, {best_quads} quads)",
+            best.as_secs_f64() * 1000.0 / 16.0
+        );
+        assert!(best_quads > 0, "colonnes non vides");
+    }
+
     /// Déterminisme : même chunk + même graine ⇒ sommets identiques ; une
     /// autre graine change les teintes (biome résolu par colonne).
     #[test]

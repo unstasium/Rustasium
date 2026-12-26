@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur : mesher accéléré (état unique par voxel et émission de lumière rapide)
+- **Extraction greedy** (`world/mesher/greedy.rs`) : `greedy_2d_slice` lit
+  l'état une seule fois par voxel (`ctx.state`), en dérive le bloc
+  (`block_of_state`) et le test de fluide (`FluidKind::of_block`) au lieu de
+  refaire `ctx.block`, deux `ctx.state`, `fluid_of_state` et
+  `should_render_face` (qui relisait la cellule). Nouvelle
+  `MeshCtx::should_render_face_for_block` (même règle et même ordre de
+  lectures voisines que `should_render_face`, qui délègue).
+- **Lumière** (`world/mesher/greedy.rs`, `world/light.rs`) :
+  `MeshCtx::light_color` court-circuite les cellules d'air (`state == 0`) sans
+  consulter l'émission ; `state_light_emission` ne cherche plus la propriété
+  `lit` que pour les quatre états concernés (fourneau/fumoir/haut-fourneau et
+  lampe de redstone), au lieu de toute propriété pour chaque cellule.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, ignoré) :
+  `GreedyMesher::mesh_column_sections` sur 16 colonnes déjà générées
+  (meilleure de 3 passes), avant **26,95 ms/colonne** (431 ms), après
+  **22,10 ms/colonne** (354 ms), gain **×1,22** à nombre de quads identique
+  (84 717). Suites `world::mesher` (75 passés + 2 ignorés) et
+  `world::chunk::light` (15 passés + 1 ignoré) vertes.
+
 ### Villageois : `InteractWith`, `SetWalkTargetFromLookTarget` et `JumpOnBed`
 - **`InteractWith`** (`entity/villager.rs`) : cibles villageois/chats visibles
   à ≤ 8 blocs (senseur 16 blocs + ligne de vue, `INTERACTION_TARGET`,

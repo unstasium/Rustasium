@@ -1,6 +1,7 @@
 // world/mesher/greedy.rs - Greedy meshing : vertices, extraction de quads et Ambient Occlusion
 use std::cell::RefCell;
 
+use crate::world::block::block_of_state;
 use crate::world::chunk::{
     is_non_cube, Chunk, Face, BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
 };
@@ -835,7 +836,8 @@ impl MeshCtx<'_> {
     /// les faces voisines qui les échantillonnent.
     #[inline]
     pub fn light_color(&self, x: i32, y: i32, z: i32) -> u8 {
-        if crate::world::chunk::light::state_light_emission(self.state(x, y, z)) > 0 {
+        let state = self.state(x, y, z);
+        if state != 0 && crate::world::chunk::light::state_light_emission(state) > 0 {
             return crate::world::chunk::light::FULL_BRIGHT;
         }
         self.light(x, y, z)
@@ -848,6 +850,20 @@ impl MeshCtx<'_> {
     ///  - sinon (air, eau, verre, feuilles, croix, modèle) → face visible.
     pub fn should_render_face(&self, x: i32, y: i32, z: i32, face: Face) -> bool {
         let block_id = self.block(x, y, z);
+        self.should_render_face_for_block(x, y, z, block_id, face)
+    }
+
+    /// Variante de [`Self::should_render_face`] quand l'appelant connaît déjà
+    /// le bloc de la cellule (le greedy lit l'état une seule fois par voxel).
+    #[inline]
+    pub fn should_render_face_for_block(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_id: u16,
+        face: Face,
+    ) -> bool {
         if block_id == BLOCK_AIR {
             return false;
         }
@@ -1189,17 +1205,19 @@ impl GreedyMesher {
         for v in 0..dim_v {
             for u in 0..dim_u {
                 let (x, y, z) = coord_map(u, v);
-                let block_id = ctx.block(x as i32, y as i32, z as i32);
+                let (xi, yi, zi) = (x as i32, y as i32, z as i32);
+                // Un seul accès au chunk par voxel : l'état donne le bloc et le
+                // fluide (`FluidKind::of_block` = comparaison eau/lave).
+                let state = ctx.state(xi, yi, zi);
+                let block_id = block_of_state(state);
 
                 // Les fluides sont exclus du greedy : ils sont émis à hauteur
                 // variable par la passe fluide (`mesher::fluid`).
                 if block_id != BLOCK_AIR
                     && !is_non_cube(block_id)
-                    && crate::world::fluid::fluid_of_state(ctx.state(x as i32, y as i32, z as i32))
-                        .is_none()
-                    && ctx.should_render_face(x as i32, y as i32, z as i32, face)
+                    && crate::world::fluid::FluidKind::of_block(block_id).is_none()
+                    && ctx.should_render_face_for_block(xi, yi, zi, block_id, face)
                 {
-                    let state = ctx.state(x as i32, y as i32, z as i32);
                     // Teinte de biome de la colonne (repli : teinte du registre).
                     let tint = tints.face_tint(block_id, x, z, face).unwrap_or_else(|| {
                         crate::registry::tint(block_id, registry_tint_index(face))

@@ -125,9 +125,24 @@ pub fn state_light_filter(state: u16) -> u8 {
 pub fn state_light_emission(state: u16) -> u8 {
     let block = block_of_state(state);
     let base = block_light_emission(block);
-    match (block, property(state, "lit")) {
-        (BLOCK_FURNACE | BLOCK_SMOKER | BLOCK_BLAST_FURNACE, Some("true")) => base.max(13),
-        (BLOCK_REDSTONE_LAMP, Some("true")) => base.max(15),
+    // Seuls quatre blocs ont une émission dépendante de l'état (`lit=true`) :
+    // éviter la recherche de propriété (chaîne `lit`) pour tous les autres
+    // états, très majoritaires dans les lectures du mesher et de la lumière.
+    match block {
+        BLOCK_FURNACE | BLOCK_SMOKER | BLOCK_BLAST_FURNACE => {
+            if property(state, "lit") == Some("true") {
+                base.max(13)
+            } else {
+                base
+            }
+        }
+        BLOCK_REDSTONE_LAMP => {
+            if property(state, "lit") == Some("true") {
+                base.max(15)
+            } else {
+                base
+            }
+        }
         _ => base,
     }
 }
