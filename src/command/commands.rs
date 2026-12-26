@@ -20520,6 +20520,8 @@ mod tests {
             plain(&lines[0]),
             "Only one entity is allowed, but the provided selector allows more than one"
         );
+        // Hors fenêtre d'invulnérabilité de 10 ticks du coup précédent.
+        app.mobs[0].invulnerable_time = 0;
         let lines = run_command(
             &mut app,
             "/damage @e[type=zombie,limit=1] 1 minecraft:player_attack by @s",

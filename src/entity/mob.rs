@@ -524,9 +524,18 @@ pub const SNOW_GOLEM_MELTS_BIOMES: [&str; 12] = [
 /// `IronGolem.Crackiness` : fractions 1.0/0.75/0.5/0.25 (l. 300-330) ; le son
 /// `entity.iron_golem.damage` est joué quand la classe change (`hurt`, l. 191).
 pub const IRON_GOLEM_CRACK_STEPS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+/// `SweetBerryBushBlock.HURT_SPEED_THRESHOLD` (0,003F) : vitesse horizontale
+/// minimale (|dx| ou |dz| depuis le début du tick) pour être piqué par un
+/// buisson à baies d'âge > 0 (`SweetBerryBushBlock.java:74`).
+pub const SWEET_BERRY_BUSH_HURT_SPEED_THRESHOLD: f32 = 0.003;
 /// `LivingEntity.hurtDuration` / `hurtTime` : 10 ticks (`LivingEntity.java:1090`,
 /// `handleDamageEvent` l. 1524). Durée du flash rouge de dégâts.
 pub const HURT_DURATION: i32 = 10;
+/// `LivingEntity.invulnerableTime` posé à `20` par un coup complet
+/// (`LivingEntity.java:1087`) ; tant qu'il reste `> 10`, seuls les coups de
+/// dégâts bruts **supérieurs** à `lastHurt` infligent la différence
+/// (`LivingEntity.java:1077-1084`) et ne relancent ni le flash ni le son.
+pub const INVULNERABLE_TIME: i32 = 20;
 /// `SkeletonHorse.TRAP_MAX_LIFE` : durée de vie d'un piège (18 000 ticks).
 pub const SKELETON_TRAP_MAX_LIFE: i32 = 18_000;
 /// `LivingEntity.tickDeath` : retrait à `deathTime >= 20` (LivingEntity.java:540).
@@ -4318,6 +4327,14 @@ pub struct Mob {
     /// [`HURT_DURATION`] par le point unique de dégâts [`Mob::hurt`] et
     /// décrémenté à chaque tick (`LivingEntity.baseTick`, l. 394-396).
     pub hurt_time: i32,
+    /// `LivingEntity.invulnerableTime` : fenêtre d'invulnérabilité de 20 ticks
+    /// (`LivingEntity.hurt`, l. 1077-1087), décrémentée de 1/tick dans
+    /// `LivingEntity.baseTick` (l. 398-400). Pendant les 10 premiers ticks
+    /// (`> 10`), les dégâts bruts `<= last_hurt` sont ignorés.
+    pub invulnerable_time: i32,
+    /// `LivingEntity.lastHurt` : derniers dégâts bruts acceptés dans la
+    /// fenêtre d'invulnérabilité courante.
+    pub last_hurt: f32,
     /// `LivingEntity.swingTime` : progression du coup en ticks (`-1` à
     /// l'amorce par [`Mob::swing`], puis `0..swing_duration`).
     pub swing_time: i32,
@@ -4339,6 +4356,12 @@ pub struct Mob {
     /// Une flèche Flamme embrase la cible de 5 s = 100 ticks ; 1 dégât
     /// `on_fire` tous les 20 ticks (`Entity.baseTick`).
     pub fire_ticks: i32,
+    /// `Entity.ticksFrozen` (`DATA_TICKS_FROZEN`) : 0..=`TICKS_REQUIRED_TO_FREEZE`
+    /// (140). +1 par tick dans la poudreuse (`canFreeze`), −2/tick sinon ;
+    /// dégât `freeze` 1,0 tous les 40 ticks une fois entièrement gelé
+    /// (`LivingEntity.aiStep`). Le ralentissement `−0,05 × percentFrozen` est
+    /// appliqué à `MOVEMENT_SPEED` par [`Mob::movement_speed`].
+    pub ticks_frozen: i32,
     /// `Entity.fallDistance` (blocs tombés depuis le dernier contact) :
     /// accumulé par [`Mob::move_and_collide`] (`checkFallDamage`), remis à
     /// zéro à l'atterrissage, dans l'eau et sous Slow Falling/Lévitation.
@@ -7275,6 +7298,8 @@ impl Mob {
             prev_head_pitch: 0.0,
             health,
             hurt_time: 0,
+            invulnerable_time: 0,
+            last_hurt: 0.0,
             swing_time: 0,
             swinging: false,
             attack_anim: 0.0,
@@ -7282,6 +7307,7 @@ impl Mob {
             death_time: 0,
             death_loot_dropped: false,
             fire_ticks: 0,
+            ticks_frozen: 0,
             fall_distance: 0.0,
             on_ground: false,
             horizontal_collision: false,
@@ -9297,6 +9323,79 @@ impl Mob {
     /// (`1` / `40 >> ampl`, létal), Régénération (`1` / `50 >> ampl`, +1 PV,
     /// morts-vivants insensibles). Appelé avant `ActiveEffects::tick` (durée
     /// restante encore intacte, comme `MobEffectInstance.tick`).
+    /// `Entity.canFreeze` + `LivingEntity.canFreeze` (l. 3292-3298) : immunité
+    /// de type (`#freeze_immune_entity_types` : Stray, Polar Bear, Snow Golem,
+    /// Wither), ou armure `#freeze_immune_wearables` (cuir, y compris l'armure
+    /// de cheval). Un mob n'est jamais spectateur.
+    pub fn can_freeze(&self) -> bool {
+        if matches!(
+            self.kind,
+            MobKind::Stray | MobKind::PolarBear | MobKind::SnowGolem | MobKind::Wither
+        ) {
+            return false;
+        }
+        if self
+            .equipment
+            .armor_slots()
+            .into_iter()
+            .any(|slot| {
+                crate::minecraft_data::item_name_by_id(slot.stack.id as u32)
+                    .is_some_and(|name| {
+                        matches!(
+                            name,
+                            "leather_boots"
+                                | "leather_leggings"
+                                | "leather_chestplate"
+                                | "leather_helmet"
+                                | "leather_horse_armor"
+                        )
+                    })
+            })
+        {
+            return false;
+        }
+        true
+    }
+
+    /// `Entity.getPercentFrozen` : `min(ticksFrozen, required) / required`.
+    pub fn percent_frozen(&self) -> f32 {
+        self.ticks_frozen
+            .clamp(0, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE) as f32
+            / crate::entity::breath::TICKS_REQUIRED_TO_FREEZE as f32
+    }
+
+    /// `Entity.isFullyFrozen` : `ticksFrozen >= 140`.
+    pub fn is_fully_frozen(&self) -> bool {
+        self.ticks_frozen >= crate::entity::breath::TICKS_REQUIRED_TO_FREEZE
+    }
+
+    /// `LivingEntity.aiStep` (l. 2555-2568), bloc « freezing » : gel dans la
+    /// poudreuse, dégel hors poudreuse, dégât `freeze` 1,0 tous les 40 ticks
+    /// une fois entièrement gelé. Écart documenté : `isInPowderSnow` est celui
+    /// du `move` du tick précédent (`checkInsideBlocks` tourne après la
+    /// physique dans ce moteur), d'où un tick de latence sur l'entrée/sortie.
+    fn tick_freeze(&mut self, _world: &World) {
+        if self.is_dead() {
+            return;
+        }
+        let freeze = crate::entity::breath::TICKS_REQUIRED_TO_FREEZE;
+        if self.in_powder_snow && self.can_freeze() {
+            self.ticks_frozen = (self.ticks_frozen + crate::entity::breath::FREEZE_INCREASE).min(freeze);
+        } else {
+            self.ticks_frozen =
+                (self.ticks_frozen - crate::entity::breath::FREEZE_DECREASE).max(0);
+        }
+        if self.age_ticks % crate::entity::breath::FREEZE_DAMAGE_INTERVAL as i32 == 0
+            && self.is_fully_frozen()
+            && self.can_freeze()
+        {
+            self.hurt_kind(
+                crate::entity::breath::FREEZE_DAMAGE,
+                DamageKind::Water,
+            );
+        }
+    }
+
     fn tick_mob_effects(&mut self) {
         fn due(duration: i32, amplifier: i32, base: i32, age: i32) -> bool {
             let interval = base >> amplifier.clamp(0, 31);
@@ -9563,6 +9662,7 @@ impl Mob {
         frog_variant: Option<crate::entity::drops::FrogVariant>,
         charged_creeper: bool,
     ) -> bool {
+        let mut amount = amount;
         if amount <= 0.0 || self.is_dead() {
             return false;
         }
@@ -9641,6 +9741,26 @@ impl Mob {
         {
             return false;
         }
+        // `LivingEntity.hurt` (l. 1077-1091) : fenêtre d'invulnérabilité.
+        // `(float)invulnerableTime > 10` et source sans `BYPASSES_COOLDOWN`
+        // (aucun type du moteur n'en porte : `out_of_world`/`generic_kill` ne
+        // sont pas modélisés) : les dégâts bruts `<= lastHurt` sont ignorés,
+        // sinon seule la différence est appliquée sans relancer le flash
+        // (`hurtDuration`/`hurtTime`). Sinon le coup est complet : `lastHurt`
+        // et `invulnerableTime = 20` sont posés.
+        let mut full_hit = true;
+        if self.invulnerable_time > 10 {
+            if amount <= self.last_hurt {
+                return false;
+            }
+            let diff = amount - self.last_hurt;
+            self.last_hurt = amount;
+            amount = diff;
+            full_hit = false;
+        } else {
+            self.last_hurt = amount;
+            self.invulnerable_time = INVULNERABLE_TIME;
+        }
         // `Bat.hurt` (Bat.java:173-182) : côté serveur, un coup réveille la
         // chauve-souris (`setResting(false)`) avant `super.hurt`.
         if self.kind == MobKind::Bat && self.is_resting() {
@@ -9706,10 +9826,11 @@ impl Mob {
             }
         }
         // `LivingEntity.hurt` (l. 1088-1091) : `hurtDuration = 10 ;
-        // hurtTime = hurtDuration` à chaque coup appliqué. Le moteur n'a pas
-        // d'`invulnerableTime` pour les mobs : chaque coup réel relance le
-        // flash (écart documenté).
-        self.hurt_time = HURT_DURATION;
+        // hurtTime = hurtDuration` uniquement pour un coup complet (`flag1`),
+        // pas pour la différence d'un coup plus fort dans la fenêtre.
+        if full_hit {
+            self.hurt_time = HURT_DURATION;
+        }
         self.ai.panic_ticks = PANIC_TICKS;
         // `AbstractHorse.hurt` : 1 chance sur 3 de se cabrer (`standIfPossible`).
         if self.is_abstract_horse()
@@ -10274,12 +10395,14 @@ impl Mob {
             self.ai.last_hurt_by_mob = None;
             self.ai.last_hurt_by_mob_timestamp = self.age_ticks;
         }
-        // `Entity.baseTick` : `wasInPowderSnow = isInPowderSnow; isInPowderSnow = false`
-        // (remis à vrai par `checkInsideBlocks` dans `move` ce tick).
-        self.in_powder_snow = false;
         // `LivingEntity.baseTick` (l. 394-396) : `if (hurtTime > 0) --hurtTime`.
         if self.hurt_time > 0 {
             self.hurt_time -= 1;
+        }
+        // `LivingEntity.baseTick` (l. 398-400) : `if (invulnerableTime > 0 &&
+        // !(this instanceof ServerPlayer)) --invulnerableTime`.
+        if self.invulnerable_time > 0 {
+            self.invulnerable_time -= 1;
         }
         // `LivingEntity.baseTick` (l. 402-404) : `if (isDeadOrDying() &&
         // level.shouldTickDeath(this)) tickDeath();`. Le cadavre ne joue plus
@@ -10311,6 +10434,12 @@ impl Mob {
         // `LivingEntity.tickEffects` : Poison / Wither / Régénération, puis
         // durée −1/tick et retrait à 0 ; Health Boost expiré borne les PV.
         self.tick_mob_effects();
+        self.tick_freeze(world);
+        // `Entity.baseTick` : `wasInPowderSnow = isInPowderSnow; isInPowderSnow = false`
+        // (remis à vrai par `checkInsideBlocks` dans `move` ce tick). Fait
+        // après `tick_freeze` qui lit l'état du `move` précédent (écart d'ordre
+        // documenté sur `Mob::tick_freeze`).
+        self.in_powder_snow = false;
         self.effects.tick();
         self.sync_absorption_modifier();
         if self.health > self.max_health() {
@@ -18409,6 +18538,9 @@ impl Mob {
         if self.hurt_time > 0 {
             self.hurt_time -= 1;
         }
+        if self.invulnerable_time > 0 {
+            self.invulnerable_time -= 1;
+        }
         if self.is_dead() {
             self.tick_death();
             return None;
@@ -18418,6 +18550,7 @@ impl Mob {
         self.tick_fire(world);
         self.tick_sun_burn(world);
         self.tick_mob_effects();
+        self.tick_freeze(world);
         self.effects.tick();
         self.sync_absorption_modifier();
         if self.health > self.max_health() {
@@ -26637,7 +26770,17 @@ impl Mob {
             Some(inst) => inst.value() as f32,
             None => self.base_movement_speed(),
         };
-        base * crate::physics::player::movement_multiplier(&self.effects)
+        // `LivingEntity.tryAddFrost` : modificateur ADDITION
+        // `SPEED_MODIFIER_POWDER_SNOW_ADDITION` = `−0,05 × getPercentFrozen()`
+        // (appliqué seulement si le bloc sous les pieds n'est pas de l'air ;
+        // ici tant que `ticksFrozen > 0`).
+        let frost = if self.ticks_frozen > 0 {
+            -0.05 * self.percent_frozen()
+        } else {
+            0.0
+        };
+        (base + frost).max(0.0)
+            * crate::physics::player::movement_multiplier(&self.effects)
     }
 
     /// `LivingEntity.getAttributeValue(FOLLOW_RANGE)` : portée de poursuite
@@ -28281,6 +28424,10 @@ impl Mob {
         let falling = delta.y < 0.0;
         self.on_ground = falling && total.y > delta.y + EPSILON;
 
+        if self.on_ground {
+            self.magma_step_on(world);
+        }
+
         if (total.x - delta.x).abs() > EPSILON {
             self.velocity.x = 0.0;
         }
@@ -28366,9 +28513,12 @@ impl Mob {
 
     /// `Entity.checkInsideBlocks` pour un mob : parcourt les cellules
     /// intersectées par l'AABB (bornes Vanilla ±1e-7) et appelle l'équivalent
-    /// de `SweetBerryBushBlock.entityInside` (facteur 0,8/0,75/0,8 sauf
-    /// renard/abeille) et `PowderSnowBlock.entityInside` (facteur 0,9/1,5/0,9
-    /// si le bloc aux pieds est de la poudreuse ; `isInPowderSnow = true` ;
+    /// de `CactusBlock.entityInside` (1,0 dégât `cactus` dès qu'une cellule de
+    /// l'AABB touche le bloc), `SweetBerryBushBlock.entityInside` (facteur
+    /// 0,8/0,75/0,8 sauf renard/abeille ; `AGE > 0` et mouvement horizontal
+    /// ≥ 0,003 → 1,0 dégât `sweet_berry_bush`, sans condition d'accroupissement
+    /// en 1.20.1), et `PowderSnowBlock.entityInside` (facteur 0,9/1,5/0,9 si
+    /// le bloc aux pieds est de la poudreuse ; `isInPowderSnow = true` ;
     /// destruction si en feu + `mobGriefing` ; extinction du feu). Le dernier
     /// `makeStuckInBlock` rencontré (ordre x, y, z) écrase le précédent.
     fn refresh_inside_blocks(&mut self, world: &World) {
@@ -28390,6 +28540,8 @@ impl Mob {
         let z1 = (aabb.max.z as f64 - 1.0e-7).floor() as i32;
         let mut stuck = None;
         let mut in_powder = false;
+        let mut cactus = false;
+        let mut sweet_berry_aged = false;
         let mut breaks = Vec::new();
         for x in x0..=x1 {
             for y in y0..=y1 {
@@ -28407,6 +28559,17 @@ impl Mob {
                         )
                     {
                         stuck = Some(factor);
+                    }
+                    if name == "cactus" {
+                        cactus = true;
+                    } else if name == "sweet_berry_bush"
+                        && !is_fox_or_bee
+                        && crate::world::block::property(state, "age")
+                            .and_then(|a| a.parse::<u8>().ok())
+                            .unwrap_or(0)
+                            > 0
+                    {
+                        sweet_berry_aged = true;
                     }
                     if name == "powder_snow" {
                         in_powder = true;
@@ -28430,6 +28593,55 @@ impl Mob {
         // (les mobs n'ont pas de `getFireImmuneTicks` > 1 : extinction à 0).
         if in_powder && self.is_on_fire() {
             self.extinguish_fire();
+        }
+        // `CactusBlock.entityInside` : `hurt(cactus, 1.0F)`, sans condition de
+        // mouvement. La fenêtre d'invulnérabilité (`LivingEntity.hurt`) borne
+        // les dégâts à un coup toutes les 10 ticks comme Vanilla.
+        if cactus {
+            self.hurt_kind(1.0, DamageKind::Generic);
+        }
+        // `SweetBerryBushBlock.entityInside` : `AGE > 0` et déplacement
+        // horizontal depuis le début du tick ≥ 0,003 (`xOld`/`zOld` =
+        // `prev_position`, mémorisé par `begin_render_tick`).
+        if sweet_berry_aged {
+            let dx = (self.position.x - self.prev_position.x).abs();
+            let dz = (self.position.z - self.prev_position.z).abs();
+            if dx >= SWEET_BERRY_BUSH_HURT_SPEED_THRESHOLD
+                || dz >= SWEET_BERRY_BUSH_HURT_SPEED_THRESHOLD
+            {
+                self.hurt_kind(1.0, DamageKind::Generic);
+            }
+        }
+    }
+
+    /// `MagmaBlock.stepOn` (`MagmaBlock.java:22-28`) : au contact du sol, hors
+    /// Frost Walker et sources de feu (immunité au feu / Résistance au feu
+    /// annulent `hot_floor`, tag `IS_FIRE`), 1,0 dégât `hot_floor`. Appelé par
+    /// `move_and_collide` quand `on_ground` vient d'être posé, avec le même
+    /// bloc `getOnPosLegacy` (`y − 0,2`) que la chute vanilla.
+    fn magma_step_on(&mut self, world: &World) {
+        if self.is_fire_immune() || self.has_effect("minecraft:fire_resistance") {
+            return;
+        }
+        if self
+            .equipment
+            .feet
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.level("frost_walker") > 0)
+        {
+            return;
+        }
+        let ly = (self.position.y - 0.2).floor() as i32;
+        let state = world.get_state_world(
+            self.position.x.floor() as i32,
+            ly,
+            self.position.z.floor() as i32,
+        );
+        if crate::minecraft_data::block_name(crate::world::block::block_of_state(state))
+            == "magma_block"
+        {
+            self.hurt_kind(1.0, DamageKind::Generic);
         }
     }
 
@@ -30402,6 +30614,218 @@ mod tests {
         assert!(!mob.hurt(1.0), "un mort ne prend plus de dégâts");
     }
 
+    /// `LivingEntity.hurt` (l. 1077-1091) : fenêtre d'invulnérabilité de
+    /// 20 ticks (`invulnerableTime > 10` bloque), coup plus fort = différence
+    /// seule sans relancer `hurtTime`, décrément d'un tick dans `baseTick`.
+    #[test]
+    fn fenetre_invulnerabilite_et_coup_plus_fort() {
+        let mut world = flat_world();
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        cow.ai.clear_goals();
+        cow.world_daytime = false;
+        cow.health = 10.0;
+        assert_eq!(cow.invulnerable_time, 0);
+
+        // Coup complet : 2 PV, invulnérabilité 20, flash 10.
+        assert!(cow.hurt(2.0));
+        assert!((cow.health - 8.0).abs() < 1e-6);
+        assert_eq!(cow.invulnerable_time, INVULNERABLE_TIME);
+        assert_eq!(cow.hurt_time, HURT_DURATION);
+        assert_eq!(cow.last_hurt, 2.0);
+
+        // Même force ou moins dans la fenêtre (> 10) : ignoré.
+        assert!(!cow.hurt(2.0));
+        assert!(!cow.hurt(1.0));
+        assert!((cow.health - 8.0).abs() < 1e-6);
+
+        // Coup plus fort : seule la différence s'applique, sans relancer le
+        // flash (flag1 = false dans LivingEntity.hurt).
+        for _ in 0..1 {
+            cow.tick(&mut world, None); // invulnerableTime 20 → 19, hurtTime 9
+        }
+        assert!(cow.hurt(5.0));
+        assert!((cow.health - 5.0).abs() < 1e-6, "différence 3 PV");
+        assert_eq!(cow.hurt_time, HURT_DURATION - 1, "flash non relancé");
+        assert_eq!(cow.invulnerable_time, INVULNERABLE_TIME - 1, "pas de reset");
+        assert_eq!(cow.last_hurt, 5.0);
+
+        // Après 9 ticks de plus, invulnerableTime == 10 (<= 10) : nouveau
+        // coup complet.
+        for _ in 0..9 {
+            cow.tick(&mut world, None);
+        }
+        assert_eq!(cow.invulnerable_time, 10);
+        assert!(cow.hurt(1.0));
+        assert!((cow.health - 4.0).abs() < 1e-6);
+        assert_eq!(cow.invulnerable_time, INVULNERABLE_TIME);
+        assert_eq!(cow.hurt_time, HURT_DURATION);
+        assert_eq!(cow.last_hurt, 1.0);
+
+        // Décrément complet jusqu'à 0 dans baseTick.
+        for _ in 0..25 {
+            cow.tick(&mut world, None);
+        }
+        assert_eq!(cow.invulnerable_time, 0);
+        assert_eq!(cow.hurt_time, 0);
+    }
+
+    /// Blocs traversés côté mobs (`checkInsideBlocks` + `MagmaBlock.stepOn`) :
+    /// cactus, buisson à baies (`AGE > 0`, déplacement ≥ 0,003, renard/abeille
+    /// exclus), magma (immunité au feu respectée), bornés par la fenêtre
+    /// d'invulnérabilité de `LivingEntity.hurt`.
+    #[test]
+    fn degats_environnementaux_des_mobs_cactus_baies_magma() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = flat_world();
+        let cactus = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("cactus").unwrap(),
+        );
+        let berry_id = crate::minecraft_data::id_by_name("sweet_berry_bush").unwrap();
+        let berry0 = crate::world::block::state_with(berry_id, &[("age", "0")]).unwrap();
+        let berry3 = crate::world::block::state_with(berry_id, &[("age", "3")]).unwrap();
+        let magma = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("magma_block").unwrap(),
+        );
+
+        // Cactus : 1 dégât par fenêtre de 10 ticks.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.health = 10.0;
+        world.set_state_world(16, 300, 16, cactus);
+        for _ in 0..1 {
+            cow.tick(&mut world, None);
+        }
+        assert_eq!(cow.health, 9.0, "cactus : 1 dégât");
+        cow.tick(&mut world, None);
+        assert_eq!(cow.health, 9.0, "fenêtre d'invulnérabilité bloque le 2e tick");
+        world.set_state_world(16, 300, 16, crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("air").unwrap(),
+        ));
+
+        // Buisson à baies : âge 0 inoffensif, âge 3 blesse au déplacement.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.health = 10.0;
+        world.set_state_world(16, 300, 16, berry0);
+        cow.prev_position = Vector3::new(16.4, 300.0, 16.5);
+        cow.position = Vector3::new(16.5, 300.0, 16.5);
+        cow.velocity = Vector3::new(0.0, 0.0, 0.0);
+        cow.move_and_collide(&world);
+        assert_eq!(cow.health, 10.0, "âge 0 : aucun dégât");
+        cow.invulnerable_time = 0;
+        world.set_state_world(16, 300, 16, berry3);
+        cow.prev_position = Vector3::new(16.4, 300.0, 16.5);
+        cow.position = Vector3::new(16.5, 300.0, 16.5);
+        cow.velocity = Vector3::new(0.0, 0.0, 0.0);
+        cow.move_and_collide(&world);
+        assert_eq!(cow.health, 9.0, "âge 3 + déplacement 0,1 : 1 dégât");
+        // Renard : exempté (facteur et dégâts).
+        let mut fox = spawn(MobKind::Fox, 16.5, 300.0, 16.5);
+        fox.ai.clear_goals();
+        fox.health = 10.0;
+        fox.prev_position = Vector3::new(16.0, 300.0, 16.5);
+        fox.position = Vector3::new(16.5, 300.0, 16.5);
+        fox.velocity = Vector3::new(0.0, 0.0, 0.0);
+        fox.move_and_collide(&world);
+        assert_eq!(fox.health, 10.0, "renard insensible aux baies");
+        world.set_state_world(16, 300, 16, crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("air").unwrap(),
+        ));
+
+        // Magma sous les pieds : 1 dégât `hot_floor` (Generic ici), sauté par
+        // un mob immunisé au feu.
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.health = 10.0;
+        world.set_state_world(16, 299, 16, magma);
+        for _ in 0..2 {
+            cow.tick(&mut world, None);
+        }
+        assert_eq!(cow.health, 9.0, "magma : 1 dégât au contact");
+        let mut cube = spawn(MobKind::MagmaCube, 20.5, 300.0, 20.5);
+        cube.ai.clear_goals();
+        let before = cube.health;
+        world.set_state_world(20, 299, 20, magma);
+        for _ in 0..2 {
+            cube.tick(&mut world, None);
+        }
+        assert_eq!(cube.health, before, "immunisé au feu : aucun dégât magma");
+    }
+
+    /// Gel des mobs (`LivingEntity.aiStep` bloc freezing + `canFreeze`) :
+    /// poudreuse +1/tick jusqu'à 140, −2/tick dehors, dégât `freeze` 1,0 aux
+    /// ticks multiples de 40 une fois gelé, ralentissement −0,05, armure de
+    /// cuir et types immunisés (`#freeze_immune_entity_types`).
+    #[test]
+    fn gel_des_mobs_poudreuse_ralentissement_et_immunites() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = flat_world();
+        let powder = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("powder_snow").unwrap(),
+        );
+        let ice = crate::world::block::default_state(
+            crate::minecraft_data::id_by_name("ice").unwrap(),
+        );
+        world.set_state_world(16, 300, 16, powder);
+        world.set_state_world(16, 301, 16, powder);
+
+        let mut cow = spawn(MobKind::Cow, 16.5, 300.0, 16.5);
+        cow.ai.clear_goals();
+        cow.world_daytime = false;
+        cow.health = 20.0;
+        let base_speed = cow.movement_speed();
+        for _ in 0..141 {
+            cow.tick(&mut world, None);
+        }
+        assert_eq!(cow.ticks_frozen, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE);
+        assert!(cow.is_fully_frozen());
+        assert!((cow.percent_frozen() - 1.0).abs() < 1e-6);
+        assert!(
+            (cow.movement_speed() - (base_speed - 0.05)).abs() < 1e-5,
+            "gel : −0,05 sur MOVEMENT_SPEED"
+        );
+        // Ticks 142..=160 : à 160 (multiple de 40) un dégât freeze tombe.
+        let before = cow.health;
+        for _ in 0..19 {
+            cow.tick(&mut world, None);
+        }
+        assert!((before - cow.health - 1.0).abs() < 1e-5, "dégât freeze à 160");
+        // Hors poudreuse : dégel −2/tick et plus de dégâts.
+        world.set_state_world(16, 300, 16, ice);
+        world.set_state_world(16, 301, 16, ice);
+        // Latence d'un tick documentée : le `move` du tick pose
+        // `in_powder_snow = false`, le dégel commence au tick suivant.
+        cow.tick(&mut world, None);
+        assert_eq!(cow.ticks_frozen, 140, "état de poudreuse du move précédent");
+        cow.tick(&mut world, None);
+        assert_eq!(cow.ticks_frozen, 138, "−2 par tick hors poudreuse");
+        assert!((cow.movement_speed() - (base_speed - 0.05 * 138.0 / 140.0)).abs() < 1e-4);
+        for _ in 0..80 {
+            cow.tick(&mut world, None);
+        }
+        assert_eq!(cow.ticks_frozen, 0);
+
+        // Armure de cuir : `canFreeze` faux, aucun gel.
+        let mut leather = spawn(MobKind::Cow, 24.5, 300.0, 16.5);
+        leather.ai.clear_goals();
+        leather.health = 20.0;
+        leather.equipment.feet.stack = item_stack_by_name("leather_boots", 1).unwrap();
+        assert!(!leather.can_freeze());
+        world.set_state_world(24, 300, 16, powder);
+        world.set_state_world(24, 301, 16, powder);
+        for _ in 0..100 {
+            leather.tick(&mut world, None);
+        }
+        assert_eq!(leather.ticks_frozen, 0);
+
+        // Types immunisés : Stray, ours polaire, golem de neige, Wither.
+        for kind in [MobKind::Stray, MobKind::PolarBear, MobKind::SnowGolem, MobKind::Wither] {
+            let mob = spawn(kind, 28.5, 300.0, 16.5);
+            assert!(!mob.can_freeze(), "{kind:?} immunisé au gel");
+        }
+        assert!(spawn(MobKind::Zombie, 28.5, 300.0, 16.5).can_freeze());
+    }
+
     /// `ZombifiedPiglin` neutre : n'attaque pas ; touché par le joueur, il
     /// devient en colère puis passe en `MeleeAttack` au prochain test éligible
     /// de `MeleeAttackGoal.canUse` (`lastCanUseCheck` 20 ticks, Vanilla).
@@ -30424,6 +30848,11 @@ mod tests {
             mob.ai.anger_ticks, 0,
             "feu/soleil : pas de colère sans attaquant"
         );
+        // Hors fenêtre d'invulnérabilité (sinon un coup de même force serait
+        // ignoré par `LivingEntity.hurt`).
+        for _ in 0..11 {
+            let _ = mob.tick(&mut world, Some(&player));
+        }
         assert!(mob.hurt_from_player(1.0), "le coup blesse le piglin zombie");
         assert!(mob.ai.anger_ticks > 0, "colère persistante déclenchée");
         assert_eq!(mob.hurt_time, HURT_DURATION);
@@ -32469,6 +32898,7 @@ mod tests {
             w.attack_target = false;
             w.sonic_cooldown = 5;
         }
+        mob.invulnerable_time = 0;
         assert!(mob.hurt_from_player(5.0));
         let w = mob.warden_state().unwrap();
         assert_eq!(w.anger, WARDEN_MAX_ANGER);
@@ -32941,6 +33371,7 @@ mod tests {
             mobs[0].piglin_brute.as_ref().unwrap().angry_mob.is_none(),
             "AbstractPiglin ignoré"
         );
+        mobs[0].invulnerable_time = 0; // nouveau coup hors fenêtre
         assert!(
             mobs[0].hurt_from_mob_index(1.0, MobKind::Zombie, 2),
             "zombie attaquant"
@@ -33104,6 +33535,7 @@ mod tests {
         let mut mob = spawn(MobKind::Enderman, 0.5, 300.0, 0.5);
         mob.hurt_from_player(2.0);
         assert_eq!(mob.ai.enderman_teleport_tries, 0, "coup du joueur");
+        mob.invulnerable_time = 0; // hors fenêtre de 10 ticks
         mob.hurt_from_projectile(2.0);
         assert_eq!(
             mob.ai.enderman_teleport_tries, ENDERMAN_PROJECTILE_TELEPORT_TRIES,
@@ -33116,6 +33548,7 @@ mod tests {
         for _ in 0..20 {
             mob.ai.enderman_teleport_tries = 0;
             mob.health = 40.0;
+            mob.invulnerable_time = 0;
             mob.hurt_kind(1.0, DamageKind::Water);
             if mob.ai.enderman_teleport_tries > 0 {
                 fled = true;
@@ -33139,8 +33572,10 @@ mod tests {
         // d'environnement (eau/générique) ne doivent pas colérer un Enderman.
         mob.hurt(1.0);
         assert_eq!(mob.ai.anger_ticks, 0, "dégâts génériques : pas de colère");
+        mob.invulnerable_time = 0;
         mob.hurt_kind(1.0, DamageKind::Water);
         assert_eq!(mob.ai.anger_ticks, 0, "eau : pas de colère");
+        mob.invulnerable_time = 0;
         mob.hurt_from_player(1.0);
         let anger = mob.ai.anger_ticks;
         assert!(
@@ -34245,6 +34680,7 @@ mod tests {
         );
         // 100 → 20 PV = 0.2 < 0.25 : HIGH, le son de fissuration tombe.
         golem.health = 30.0;
+        golem.invulnerable_time = 0;
         golem.hurt(15.0);
         assert!(
             golem
@@ -35289,6 +35725,7 @@ mod tests {
         // Niveau II : retire l'ancien (0) puis ajoute 8.
         cow.add_effect(absorption(1, 100));
         assert_eq!(cow.absorption_amount(), 8.0);
+        cow.invulnerable_time = 0;
         cow.hurt(2.0);
         assert_eq!(cow.absorption_amount(), 6.0);
         assert_eq!(cow.health, 9.0);

@@ -1,5 +1,44 @@
 ## [Unreleased]
 
+### Entités : dégâts des mobs fidèles à `LivingEntity` — invulnérabilité, blocs traversés et gel
+- **Fenêtre d'invulnérabilité** (`entity/mob.rs`) : `Mob` porte `invulnerable_time`
+  et `last_hurt` (constante `INVULNERABLE_TIME = 20`). `hurt_kind_sourced`
+  reproduit `LivingEntity.hurt` (1.20.1, l. 1077-1091) : tant que
+  `invulnerable_time > 10`, un coup brut `<= last_hurt` est ignoré ; un coup
+  plus fort n'inflige que la différence, sans relancer `hurt_time`/le flash ;
+  sinon le coup est complet (`last_hurt` posé, `invulnerable_time = 20`,
+  `hurt_time = HURT_DURATION`). Décrément de 1/tick dans `baseTick` (tick
+  normal et `tick_rider`). Les dégâts continus (feu, lave, eau, cactus, magma,
+  poison…) sont désormais bornés à un coup toutes les 10 ticks comme Vanilla
+  au lieu de s'empiler chaque tick ; les dégâts instantanés dans la même
+  fenêtre (flèche + Harming) ne dépassent plus le brut le plus fort.
+- **Blocs traversés côté mobs** (`entity/mob.rs`) : `refresh_inside_blocks`
+  applique `CactusBlock.entityInside` (1,0 dégât `cactus` au contact de la
+  cellule), `SweetBerryBushBlock.entityInside` (`AGE > 0`, déplacement
+  horizontal ≥ 0,003 depuis `prev_position`, renard/abeille exemptés) et
+  `MagmaBlock.stepOn` (1,0 `hot_floor` au sol via `getOnPosLegacy` `y − 0,2`,
+  sauté par l'immunité au feu, la Résistance au feu et Frost Walker).
+- **Gel** (`entity/mob.rs`, constante `entity::breath`) : `ticks_frozen`
+  (0..=140), `can_freeze` (`#freeze_immune_entity_types` : Stray, Polar Bear,
+  Snow Golem, Wither ; armure `#freeze_immune_wearables` en cuir, y compris
+  l'armure de cheval), +1/tick dans la poudreuse, −2/tick dehors, dégât
+  `freeze` 1,0 tous les 40 ticks une fois entièrement gelé (source `Water`,
+  sans armure, EPF conservés) et ralentissement `−0,05 × percentFrozen` sur
+  `MOVEMENT_SPEED` (`tryAddFrost`, lu par `Mob::movement_speed`).
+- **Tests** (`entity/mob.rs`, `entity/projectile.rs`, `app/gameplay.rs`,
+  `command/commands.rs`) : nouveau `fenetre_invulnerabilite_et_coup_plus_fort`,
+  `degats_environnementaux_des_mobs_cactus_baies_magma`,
+  `gel_des_mobs_poudreuse_ralentissement_et_immunites` ; tests existants
+  ajustés pour tenir compte de la fenêtre (flèche enflammée : 4 brûlures
+  restantes, Harming en fenêtre = différence, coups successifs hors fenêtre).
+- **Écarts documentés** : `TicksFrozen` n'est pas encore persisté/importé ;
+  la latence d'un tick du gel en poudreuse (`isInPowderSnow` du `move`
+  précédent) et le modificateur de gel appliqué dès `ticks_frozen > 0` sans
+  vérifier le bloc sous les pieds (Vanilla l'omet si le bloc est de l'air) ;
+  `DamageKind` ne distingue toujours pas les tags `IS_FIRE`/`IS_FREEZING`/
+  `hot_floor` (garde-feu explicites sur le feu, magma et le gel) ; les
+  `BYPASSES_COOLDOWN` (`out_of_world`/`generic_kill`) ne sont pas modélisés.
+
 ### Entités : renard complet — buts (`Fox.java`), confiance, variante biome et ramassage
 - **Buts** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) : port des
   classes internes de `Fox.java` (1.20.1) dans le sélecteur moteur —

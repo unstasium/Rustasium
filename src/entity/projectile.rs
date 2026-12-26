@@ -5154,7 +5154,11 @@ mod tests {
         for _ in 0..100 {
             mobs[0].tick(&mut world, None);
         }
-        assert_eq!(mobs[0].health, after_arrow - 5.0, "5 × 1 dégât on_fire");
+        // La fenêtre d'invulnérabilité de 20 ticks du coup de flèche
+        // recouvre le premier tick de brûlure (`fireTicks == 100` tombe le
+        // même tick que l'impact) : 4 × 1 dégât `on_fire` restants, comme
+        // dans `LivingEntity.hurt`.
+        assert_eq!(mobs[0].health, after_arrow - 4.0, "4 × 1 dégât on_fire");
         assert_eq!(mobs[0].fire_ticks, 0);
         assert!(!mobs[0].is_on_fire());
     }
@@ -5910,7 +5914,9 @@ mod tests {
         let poison = mobs[0].effects.get("minecraft:poison").expect("poison");
         assert_eq!((poison.duration, poison.amplifier), (112, 0));
 
-        // Harming I : 6 dégâts magiques sur une vache (10 → 10 − 3 − 6 = 1).
+        // Harming I : 6 dégâts bruts magiques la même fenêtre que les 3 de
+        // la flèche (`LivingEntity.hurt` : seule la différence 6 − 3 = 3
+        // s'ajoute), soit 10 → 10 − 3 − 3 = 4.
         let mut mobs = vec![Mob::new(
             MobKind::Cow,
             Vector3::new(12.5, 300.0, 8.5),
@@ -5918,9 +5924,10 @@ mod tests {
         )];
         mobs[0].health = 10.0;
         fleche_trempee_sur_premier_mob(&world, &mut mobs, Some("harming"), &[]);
-        assert_eq!(mobs[0].health, 1.0, "Harming I : 6 dégâts");
+        assert_eq!(mobs[0].health, 4.0, "Harming I : différence 3 dans la fenêtre");
 
-        // Strong harming (amp 1) : 12 dégâts magiques (20 → 20 − 3 − 12 = 5).
+        // Strong harming (amp 1) : 12 bruts → différence 12 − 3 = 9 ajoutée
+        // aux 3 de la flèche (20 → 20 − 12 = 8).
         let mut mobs = vec![Mob::new(
             MobKind::Cow,
             Vector3::new(12.5, 300.0, 8.5),
@@ -5928,7 +5935,7 @@ mod tests {
         )];
         mobs[0].health = 20.0;
         fleche_trempee_sur_premier_mob(&world, &mut mobs, Some("strong_harming"), &[]);
-        assert_eq!(mobs[0].health, 5.0, "Strong harming : 12 dégâts");
+        assert_eq!(mobs[0].health, 8.0, "Strong harming : 9 de différence");
 
         // Healing I sur vache : soin +4 mais plafonne aux 10 PV max (10 − 3 + 4 → 10).
         let mut mobs = vec![Mob::new(
@@ -5974,7 +5981,8 @@ mod tests {
         fleche_trempee_sur_premier_mob(&world, &mut mobs, Some("harming"), &[]);
         assert_eq!(mobs[0].health, 11.0, "10 − 3 + 4 (soin inversé)");
 
-        // Healing sur zombie : inversion → 6 dégâts (10 − 3 − 6 = 1).
+        // Healing sur zombie : inversion → 6 bruts dans la fenêtre de la
+        // flèche (différence 3) : 10 → 10 − 3 − 3 = 4.
         let mut mobs = vec![Mob::new(
             MobKind::Zombie,
             Vector3::new(12.5, 300.0, 8.5),
@@ -5982,7 +5990,7 @@ mod tests {
         )];
         mobs[0].health = 10.0;
         fleche_trempee_sur_premier_mob(&world, &mut mobs, Some("healing"), &[]);
-        assert_eq!(mobs[0].health, 1.0, "10 − 3 − 6 (dégâts inversés)");
+        assert_eq!(mobs[0].health, 4.0, "10 − 3 − 3 (différence inversée)");
 
         // Effet existant plus fort et plus long : non écrasé par l'effet de
         // base plus faible de la flèche (`ActiveEffects::add`).

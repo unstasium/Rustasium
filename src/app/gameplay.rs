@@ -25609,6 +25609,7 @@ mod tests {
         // Une brûlure plus longue n'est pas raccourcie (`setSecondsOnFire` max).
         app.mobs[0].set_seconds_on_fire(10);
         app.mobs[0].health = 20.0;
+        app.mobs[0].invulnerable_time = 0; // hors fenêtre de 10 ticks
         app.player.as_mut().unwrap().attack_strength_ticker = 100;
         assert!(app.attack_mob_with_item());
         assert_eq!(app.mobs[0].fire_ticks, 200, "10 s conservées");
