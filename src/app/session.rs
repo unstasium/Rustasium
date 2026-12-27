@@ -3436,6 +3436,16 @@ mod tests {
         fishing.rod_damage = 4;
         app.worlds.fishing = fishing;
         app.worlds.fishing_xp = 3;
+        crate::world::block_entity::tnt::clear_primed();
+        crate::world::block_entity::tnt::restore_primed(vec![
+            crate::world::block_entity::tnt::PrimedTnt {
+                position: cgmath::Vector3::new(4.5, 71.0, -2.5),
+                velocity: cgmath::Vector3::new(0.1, 0.2, -0.05),
+                fuse: 53,
+                on_ground: false,
+                owner: Some(crate::world::block_entity::tnt::TntOwner::Player),
+            },
+        ]);
         if let Ok(mut world) = app.world.lock() {
             world
                 .pois_mut()
@@ -3485,6 +3495,18 @@ mod tests {
         assert!(app.worlds.hero_of_village.is_some());
         assert!(app.worlds.fishing.cast);
         assert_eq!(app.worlds.fishing.rod_damage, 4);
+        let restored_tnt = crate::world::block_entity::tnt::snapshot_primed();
+        assert_eq!(restored_tnt.len(), 1);
+        assert_eq!(restored_tnt[0].fuse, 53);
+        assert_eq!(
+            restored_tnt[0].position,
+            cgmath::Vector3::new(4.5, 71.0, -2.5)
+        );
+        assert_eq!(
+            restored_tnt[0].velocity,
+            cgmath::Vector3::new(0.1, 0.2, -0.05)
+        );
+        assert!(restored_tnt[0].owner.is_none());
         assert_eq!(
             app.world
                 .lock()
@@ -3493,6 +3515,7 @@ mod tests {
             1,
             "un seul POI (aucun doublon)"
         );
+        crate::world::block_entity::tnt::clear_primed();
     }
 
     /// Monde Java : `save_world` ne crée jamais `entities.json` / `poi.json`

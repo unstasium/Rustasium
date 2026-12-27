@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Entités : persistance native des TNT amorcés
+- **`SavedPrimedTnt`** (`saves.rs`, `entities.json` `primed_tnt`) : position,
+  vélocité, `fuse` et `on_ground` sont sérialisés (`serde(default)`,
+  rétrocompatible avec les anciens `entities.json`), comme
+  `PrimedTnt.addAdditionalSaveData` (`Fuse`) + la base `Entity`
+  (`Pos`/`Motion`/`OnGround`). Le propriétaire n'est pas persisté (`None` au
+  rechargement), fidèle au NBT Vanilla qui n'écrit que `Fuse`.
+- **Registre TNT** (`world/block_entity/tnt.rs`) : `snapshot_primed` /
+  `restore_primed` à côté de `clear_primed` ; `native_entities_snapshot`
+  (`app/mobs.rs`) et `restore_native_entities` les utilisent ;
+  `reset_native_dynamic_state` vide en plus les TNT amorcés et leurs effets
+  en attente pour qu'un changement de monde n'hérite de rien.
+- **Tests** : aller-retour JSON et disque de `primed_tnt` (`saves::tests`,
+  59 verts), snapshot/restauration App avec TNT et propriétaire effacé
+  (`native_dynamic_state_snapshot_restore`), `block_entity::tnt` 15 verts.
+
 ### Moteur et pêche : balayage de collision complet et bouchon sur formes réelles
 - **Balayage directionnel + marge Vanilla** (`physics/collision.rs`,
   `sweep_axis_ctx`) : la requête de boîtes est étendue selon le signe du

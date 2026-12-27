@@ -2147,7 +2147,8 @@ fn write_block_entities_in(root: &Path, dir: &str, list: &[SavedBlockEntity]) {
 // ─────────────── Entités dynamiques (`entities.json`, format 1) ──────────────
 //
 // Format 1 : `{"format": 1, "mobs": [...], "items": [...], "boats": [...],
-// "minecarts": [...], "bosses": [...], "raids": {...}, "fishing": {...}}`.
+// "minecarts": [...], "bosses": [...], "primed_tnt": [...], "raids": {...},
+// "fishing": {...}}`.
 //
 // **Monde natif uniquement** : les mondes Java utilisent l'export Anvil
 // (`level.dat`/région) et ces sidecars ne sont jamais lus ni écrits pour eux.
@@ -2928,6 +2929,60 @@ pub struct SavedWanderingTrader {
     pub spawn_chance: i32,
 }
 
+/// TNT amorcé persisté (`PrimedTnt`, entité `minecraft:tnt`).
+///
+/// Champs de `PrimedTnt.addAdditionalSaveData` + base `Entity` : `Fuse`,
+/// `Pos`, `Motion`, `OnGround`. `owner` n'est **pas** écrit par Vanilla
+/// (`PrimedTnt.addAdditionalSaveData` n'écrit que `Fuse`), donc `None` après
+/// rechargement.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedPrimedTnt {
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    #[serde(default = "default_primed_tnt_fuse")]
+    pub fuse: i32,
+    pub on_ground: bool,
+}
+
+fn default_primed_tnt_fuse() -> i32 {
+    crate::world::block_entity::tnt::TNT_FUSE
+}
+
+impl Default for SavedPrimedTnt {
+    fn default() -> Self {
+        Self {
+            position: SavedVec3::default(),
+            velocity: SavedVec3::default(),
+            fuse: default_primed_tnt_fuse(),
+            on_ground: false,
+        }
+    }
+}
+
+impl SavedPrimedTnt {
+    /// Capture l'état d'un [`crate::world::block_entity::tnt::PrimedTnt`].
+    pub fn from_primed(tnt: &crate::world::block_entity::tnt::PrimedTnt) -> Self {
+        Self {
+            position: SavedVec3::from_vec(tnt.position),
+            velocity: SavedVec3::from_vec(tnt.velocity),
+            fuse: tnt.fuse,
+            on_ground: tnt.on_ground,
+        }
+    }
+
+    /// Reconstruit le TNT amorcé (propriétaire `None`, comme Vanilla).
+    pub fn to_primed(&self) -> crate::world::block_entity::tnt::PrimedTnt {
+        crate::world::block_entity::tnt::PrimedTnt {
+            position: self.position.to_vec(),
+            velocity: self.velocity.to_vec(),
+            fuse: self.fuse,
+            on_ground: self.on_ground,
+            owner: None,
+        }
+    }
+}
+
 /// État dynamique complet d'une dimension native (`entities.json`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -2938,6 +2993,7 @@ pub struct SavedEntities {
     pub armor_stands: Vec<SavedArmorStand>,
     pub boats: Vec<SavedBoat>,
     pub minecarts: Vec<SavedMinecart>,
+    pub primed_tnt: Vec<SavedPrimedTnt>,
     pub bosses: Vec<SavedBoss>,
     pub next_boss_id: u32,
     pub raids: SavedRaidState,
@@ -6363,6 +6419,12 @@ mod tests {
                 last_phase: "Flee".into(),
                 extra: HashMap::new(),
             }],
+            primed_tnt: vec![SavedPrimedTnt {
+                position: SavedVec3::new(2.5, 70.0, -3.5),
+                velocity: SavedVec3::new(-0.04, 0.2, 0.01),
+                fuse: 67,
+                on_ground: false,
+            }],
             next_boss_id: 4,
             raids: SavedRaidState {
                 bad_omen: 3,
@@ -6437,6 +6499,12 @@ mod tests {
         assert_eq!(back.bosses[0].health, 150.0);
         assert_eq!(back.raids.bad_omen, 3);
         assert_eq!(back.fishing.as_ref().unwrap().rod_damage, 13);
+        assert_eq!(back.primed_tnt.len(), 1);
+        let primed = back.primed_tnt[0].to_primed();
+        assert_eq!(primed.fuse, 67);
+        assert_eq!(primed.position, cgmath::Vector3::new(2.5, 70.0, -3.5));
+        assert_eq!(primed.velocity, cgmath::Vector3::new(-0.04, 0.2, 0.01));
+        assert!(primed.owner.is_none());
         std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap()).ok();
     }
 

@@ -119,9 +119,11 @@
 //     `!wasTouchingWater && !firstTick`, or `PrimedTnt.tick` ne passe jamais
 //     par `Entity.baseTick` qui seul remet `firstTick` à faux : `firstTick`
 //     reste vrai pour un TNT, donc Vanilla ne joue jamais l'éclaboussure ;
-//   · `PrimedTnt` : sauvegarde NBT (`Fuse`/`NoGravity`) : le moteur ne
-//     persiste aucune entité `PrimedTnt` (registre de module), donc pas de
-//     sérialisation NBT de `PrimedTnt` ; `isNoGravity` est toujours faux (pas
+//   · `PrimedTnt` : la persistance native est portée (`entities.json`
+//     `primed_tnt` : `position`, `velocity`, `fuse`, `on_ground`, comme
+//     `PrimedTnt.addAdditionalSaveData` + base `Entity` ; `owner` non écrit
+//     par Vanilla) ; pas de sérialisation NBT Java runtime dédiée (`tnt` brut
+//     préservé à l'import/export) ; `isNoGravity` est toujours faux (pas
 //     de champ) ; `noPhysics` non modélisé ; [`PrimedTnt::is_pickable`] et
 //     [`PrimedTnt::eye_height`] (`getEyeHeight` = 0.15) sont exposés pour le
 //     raycast/rendu ;
@@ -654,6 +656,17 @@ pub fn take_primed() -> Vec<PrimedTnt> {
 /// Vide le registre (tests, changement de monde).
 pub fn clear_primed() {
     PRIMED.with(|slot| slot.borrow_mut().clear());
+}
+
+/// Copie l'état courant des TNT amorcés (sauvegarde native).
+pub fn snapshot_primed() -> Vec<PrimedTnt> {
+    with_primed(|list| list.to_vec())
+}
+
+/// Remplace le registre par une liste restaurée (les TNT en attente d'un
+/// monde précédent ne doivent pas subsister).
+pub fn restore_primed(list: Vec<PrimedTnt>) {
+    PRIMED.with(|slot| *slot.borrow_mut() = list);
 }
 
 #[cfg(test)]

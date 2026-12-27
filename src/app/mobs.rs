@@ -8928,6 +8928,10 @@ impl App {
                 .iter()
                 .map(saves::SavedMinecart::from_minecart)
                 .collect(),
+            primed_tnt: crate::world::block_entity::tnt::snapshot_primed()
+                .iter()
+                .map(saves::SavedPrimedTnt::from_primed)
+                .collect(),
             bosses: self
                 .worlds
                 .bosses
@@ -9001,6 +9005,9 @@ impl App {
                 self.worlds.minecarts.push(cart);
             }
         }
+        crate::world::block_entity::tnt::restore_primed(
+            data.primed_tnt.iter().map(|saved| saved.to_primed()).collect(),
+        );
         self.worlds.bosses = data
             .bosses
             .iter()
@@ -9132,6 +9139,8 @@ impl App {
         self.worlds.raid_seed = 0;
         self.worlds.boats.clear();
         self.worlds.minecarts.clear();
+        crate::world::block_entity::tnt::clear_primed();
+        crate::world::block_entity::tnt::clear_pending_fx();
         self.worlds.decorations.clear();
         self.worlds.armor_stands.clear();
         self.worlds.vehicle_events.clear();
