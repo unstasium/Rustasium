@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur : section vide du mesher court-circuitée (sans grille de fenêtre)
+- **Mesher** (`world/mesher/mod.rs`) : `mesh_section_with_seed` renvoie
+  directement un `GreedyMesh` vide à l'origine exacte de la section quand
+  toute sa plage est vide (`Chunk::section_is_empty`) au lieu de construire la
+  `MeshGrid` de la fenêtre `RUN_SECTIONS` (64 blocs) et de parcourir 6 faces.
+  Les runs verticaux restent émis par la section de leur `y` de départ : le
+  résultat est identique (aucun quad ne peut démarrer dans une section vide,
+  aucun extra n'y existe), vérifié par le test d'équivalence
+  `mesh_column_sections_identique_aux_sections_isolees`.
+- **Mesure reproductible** (`bench_gain_32_colonnes`, 32 colonnes générées,
+  `--ignored`) : maillage des 24 sections par colonne **327,0 ms → 198,1–202,2
+  ms** (≈ −39 %) ; `bench_mesh_column_sections_16` inchangé à 3,74 ms/colonne
+  (84 717 quads, même sortie). Les sections vidées par une édition ne coûtent
+  plus qu'une allocation vide au lieu d'un scan de fenêtre.
+- **Tests** : `section_vide_maillage_vide_sans_scan`,
+  `mesh_column_sections_identique_aux_sections_isolees` ; `world::mesher`
+  vert.
+
+
 ### Gameplay : clic gauche/droit sur blocs de note, minerais de redstone et œuf de dragon
 - **Bloc de note** (`app/gameplay.rs`, `statistics.rs`, `saves.rs`) :
   `NoteBlock.attack` au clic gauche en survie (`MultiPlayerGameMode.startDestroyBlock`,

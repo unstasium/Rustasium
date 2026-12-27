@@ -193,9 +193,23 @@ impl GreedyMesher {
         sy: u8,
         seed: Option<u64>,
     ) -> GreedyMesh {
-        let (scan_start, scan_end) = section_scan_range(sy as usize);
         let start = sy as usize * SECTION_SIZE;
         let end = (start + SECTION_SIZE).min(CHUNK_SIZE_Y);
+        let origin = [
+            chunk.chunk_x as f32 * CHUNK_SIZE_X as f32,
+            start as f32,
+            chunk.chunk_z as f32 * CHUNK_SIZE_Z as f32,
+        ];
+        // Section vide : aucun quad ne peut démarrer dans sa plage (les runs
+        // verticaux sont émis par la section de leur `y` de départ) et les
+        // extras n'y trouvent rien — inutile de construire la grille de la
+        // fenêtre de [`RUN_SECTIONS`] sections (64 blocs) pour rien.
+        if (start / SECTION_SIZE..end.div_ceil(SECTION_SIZE))
+            .all(|section| chunk.section_is_empty(section))
+        {
+            return MeshBuffers::new(origin).finish();
+        }
+        let (scan_start, scan_end) = section_scan_range(sy as usize);
         Self::mesh_range_with_seed(chunk, nb, seed, scan_start, scan_end, start, end)
     }
 
@@ -841,6 +855,34 @@ mod tests {
             best.as_secs_f64() * 1000.0 / 16.0
         );
         assert!(best_quads > 0, "colonnes non vides");
+    }
+
+    /// Une section vide ne construit pas la grille de sa fenêtre : mesh vide
+    /// avec l'origine exacte de la section (même résultat que le maillage
+    /// complet, sans scan).
+    #[test]
+    fn section_vide_maillage_vide_sans_scan() {
+        data();
+        let mut chunk = crate::world::chunk::Chunk::new(0, 0);
+        // Une seule section non vide (sy = 2) : les 23 autres sont vides.
+        chunk.set_block(3, 2 * 16 + 4, 5, crate::world::gen::blocks::BLOCK_STONE);
+        let nb = NeighborBorders::default();
+        for sy in 0..(CHUNK_SIZE_Y / 16) as u8 {
+            let mesh = GreedyMesher::mesh_section_with_borders(&chunk, &nb, sy);
+            assert_eq!(
+                mesh.origin,
+                [0.0, f32::from(sy) * 16.0, 0.0],
+                "origine de la section {sy}"
+            );
+            if sy == 2 {
+                assert!(mesh.quad_count > 0, "une face visible dans la section 2");
+            } else {
+                assert_eq!(mesh.quad_count, 0, "section {sy} vide");
+                assert!(mesh.opaque_vertices.is_empty());
+                assert!(mesh.cutout_vertices.is_empty());
+                assert!(mesh.transparent_vertices.is_empty());
+            }
+        }
     }
 
     /// `mesh_column_sections` (fenêtres scannées une seule fois) produit
