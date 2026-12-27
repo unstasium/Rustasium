@@ -21,8 +21,10 @@
 //     (`isBurnedOut`), re-planifiée à 160 ticks ; tant qu'elle est brûlée elle
 //     ne se rallume pas. L'historique vit dans [`RedstoneTicks`].
 //
-// Simplification documentée : pas de `canPlaceAt` (une torche sans support
-// n'est pas cassée).
+// Support : `TorchBlock.canSurvive` exige `canSupportCenter(below, UP)` ;
+// `WallTorchBlock.canSurvive` exige que le bloc d'accroche
+// (`pos + facing.opposite()`) ait une face rigide `facing`. La perte de support
+// est traitée par le noyau (`check_can_survive` : butin + retrait + voisinage).
 use super::power::emitted_power;
 use super::props::{prop_bool, prop_dir, with_bool};
 use super::registry::{self, Kind};

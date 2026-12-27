@@ -65,9 +65,11 @@
 //!   `PistonStructureResolver`, cf. `redstone::piston`) ;
 //! - comparateur sans `BlockEntity` : sortie recalculée à la volée, cache
 //!   transitoire dans [`RedstoneTicks`] pour la propagation ;
-//! - pas de `canPlaceAt` (une poudre/torche sans support n'est pas cassée) ;
-//! - les têtes de piston posées par une extension ne sont pas « cassées » si
-//!   le piston disparaît ;
+//! - `canSurvive` : la poudre, les torches (sol/murales), les répéteurs/
+//!   comparateurs, boutons/leviers et plaques sont cassés avec leur butin
+//!   (`drop_block_resources`) et leur voisinage notifié dès que leur support
+//!   disparaît (`check_can_survive`) ; les têtes de piston orphelines sont
+//!   nettoyées par `PistonHeadBlock.canSurvive` (`piston_head_neighbor_update`) ;
 //! - solidité/poussabilité par défaut = heuristique sur les noms de blocs,
 //!   surchargeable via les méthodes fournies de [`RedstoneWorld`] ;
 //! - les mises à jour de voisinage sont mises en file de travail bornée
@@ -353,6 +355,38 @@ pub trait RedstoneWorld {
     /// Défaut : aucun effet.
     fn piston_drop_block(&mut self, pos: Pos, state: u16) {
         let _ = (pos, state);
+    }
+
+    /// `BlockState.isFaceSturdy(dir, SupportType.FULL)` du bloc à `pos`
+    /// (`canSurvive` des torches murales, boutons/leviers). Défaut : `true`
+    /// (monde de test sans formes) ; l'adaptateur réel évalue les formes de
+    /// collision (`shape_update::is_face_sturdy`).
+    fn supports_face(&self, pos: Pos, dir: Dir) -> bool {
+        let _ = (pos, dir);
+        true
+    }
+
+    /// `BlockState.isFaceSturdy(UP, SupportType.RIGID)` du bloc à `pos`
+    /// (`canSupportRigidBlock` : répéteurs, comparateurs, plaques). Défaut :
+    /// `true` (monde de test).
+    fn supports_rigid(&self, pos: Pos) -> bool {
+        let _ = pos;
+        true
+    }
+
+    /// `Block.canSupportCenter(level, pos, dir)` du bloc à `pos` (torches au
+    /// sol, `SupportType.CENTER` avec exclusion des portillons vers le bas).
+    /// Défaut : `true` (monde de test).
+    fn supports_center(&self, pos: Pos, dir: Dir) -> bool {
+        let _ = (pos, dir);
+        true
+    }
+
+    /// `RedStoneWireBlock.canSurviveOn` : face supérieure rigide OU bloc
+    /// `hopper`. Défaut : `true` (monde de test).
+    fn supports_wire(&self, pos: Pos) -> bool {
+        let _ = pos;
+        true
     }
 
     /// `BaseRailBlock.neighborChanged` → `Block.dropResources` quand un rail
@@ -791,6 +825,48 @@ pub(crate) fn set_state_notify_around(
     }
 }
 
+/// `canSurvive` des composants redstone dont le support a pu disparaître
+/// (Vanilla `neighborChanged`/`updateShape` → `dropResources` + retrait) :
+/// poudre (face UP ou hopper dessous), torche au sol (`canSupportCenter`),
+/// torche murale (face `facing` du bloc d'accroche), répéteur/comparateur
+/// (support rigide dessous), bouton/levier (face `connected` du support),
+/// plaque (rigide OU centre dessous).
+///
+/// Renvoie `true` si le bloc a été cassé (avec son butin via
+/// [`RedstoneWorld::drop_block_resources`]) et son voisinage notifié.
+fn check_can_survive(
+    world: &mut impl RedstoneWorld,
+    pending: &mut Pending,
+    pos: Pos,
+    state: u16,
+) -> bool {
+    let kind = registry::kind(world.block_id(state));
+    let alive = match kind {
+        Kind::Wire => world.supports_wire(dir::offset(pos, Dir::Down)),
+        Kind::Torch => world.supports_center(dir::offset(pos, Dir::Down), Dir::Up),
+        Kind::WallTorch => match props::prop_dir(state, "facing") {
+            Some(facing) => world.supports_face(dir::offset(pos, facing.opposite()), facing),
+            None => true,
+        },
+        Kind::Repeater | Kind::Comparator => world.supports_rigid(dir::offset(pos, Dir::Down)),
+        Kind::Lever | Kind::Button => match power::wall_mounted_direction(state) {
+            Some(dir) => world.supports_face(dir::offset(pos, dir.opposite()), dir),
+            None => true,
+        },
+        Kind::Plate => {
+            let below = dir::offset(pos, Dir::Down);
+            world.supports_rigid(below) || world.supports_center(below, Dir::Up)
+        }
+        _ => true,
+    };
+    if alive {
+        return false;
+    }
+    world.drop_block_resources(pos, state);
+    set_state_notify_around(world, pending, pos, props::default_state(0));
+    true
+}
+
 /// Réaction d'un bloc à un changement de voisinage (`neighborUpdate`).
 fn neighbor_update(
     world: &mut impl RedstoneWorld,
@@ -800,6 +876,9 @@ fn neighbor_update(
     source: Pos,
 ) {
     let state = world.get_state(pos);
+    if check_can_survive(world, pending, pos, state) {
+        return;
+    }
     match registry::kind(world.block_id(state)) {
         Kind::Wire => wire::neighbor_update(world, pending, pos, state),
         Kind::Torch | Kind::WallTorch => torch::neighbor_update(world, ticks, pos, state),

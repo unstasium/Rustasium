@@ -235,6 +235,10 @@ struct Grid {
     /// Bornes de construction (défaut : sans limite).
     min_y: i32,
     max_y: i32,
+    /// Active les règles de support (`canSurvive`) : un bloc d'air sous un
+    /// composant ne le porte pas. Désactivé par défaut pour que les tests
+    /// historiques posent des composants en l'air.
+    shapes: bool,
 }
 
 impl Default for Grid {
@@ -259,7 +263,20 @@ impl Default for Grid {
             piston_drops: Vec::new(),
             min_y: i32::MIN / 2,
             max_y: i32::MAX / 2,
+            shapes: false,
         }
+    }
+}
+
+impl Grid {
+    /// Support présent en monde factice `shapes = true` : tout bloc autre que
+    /// l'air.
+    fn support_present(&self, pos: Pos) -> bool {
+        if !self.shapes {
+            return true;
+        }
+        let state = self.get_state(pos);
+        !matches!(name_of(self.block_id(state)), "air" | "cave_air" | "void_air")
     }
 }
 
@@ -364,6 +381,23 @@ impl RedstoneWorld for Grid {
 
     fn piston_drop_block(&mut self, pos: Pos, state: u16) {
         self.piston_drops.push((pos, state));
+    }
+
+    fn supports_face(&self, pos: Pos, _dir: Dir) -> bool {
+        self.support_present(pos)
+    }
+
+    fn supports_rigid(&self, pos: Pos) -> bool {
+        self.support_present(pos)
+    }
+
+    fn supports_center(&self, pos: Pos, _dir: Dir) -> bool {
+        self.support_present(pos)
+    }
+
+    fn supports_wire(&self, pos: Pos) -> bool {
+        let state = self.get_state(pos);
+        name_of(self.block_id(state)) == "hopper" || self.support_present(pos)
     }
 }
 
@@ -4230,4 +4264,120 @@ fn piston_butin_bornes_et_tete_orpheline() {
         Kind::PistonHead,
         "tête supportée par moving_piston conservée"
     );
+}
+
+// ── Support (`canSurvive`) des composants ────────────────────────────────────
+
+/// Poudre de redstone : cassée avec son butin quand le bloc dessous
+/// disparaît ; un hopper dessous la porte (Vanilla `canSurviveOn`).
+#[test]
+fn poudre_tombe_sans_support_et_hopper_porte() {
+    setup();
+    let mut world = Grid::default();
+    world.shapes = true;
+    let mut ticks = RedstoneTicks::new();
+    place(&mut world, &mut ticks, (0, -1, 0), stone());
+    place(&mut world, &mut ticks, (0, 0, 0), wire(0));
+    assert_eq!(kind_at(&world, (0, 0, 0)), Kind::Wire);
+    // Retrait du support : la poudre est détruite et dépose son butin.
+    world.set_state((0, -1, 0), air());
+    on_neighbor_changed(&mut world, &mut ticks, (0, -1, 0));
+    assert_eq!(kind_at(&world, (0, 0, 0)), Kind::Other, "air");
+    assert!(
+        world
+            .piston_drops
+            .iter()
+            .any(|(p, s)| *p == (0, 0, 0) && world.block_id(*s) == id_of("redstone_wire").unwrap()),
+        "dropResources de la poudre : {:?}",
+        world.piston_drops
+    );
+
+    // Un hopper sous la poudre la porte.
+    let mut world = Grid::default();
+    world.shapes = true;
+    let mut ticks = RedstoneTicks::new();
+    place(&mut world, &mut ticks, (2, -1, 0), hopper("down", true));
+    place(&mut world, &mut ticks, (2, 0, 0), wire(0));
+    assert_eq!(kind_at(&world, (2, 0, 0)), Kind::Wire);
+}
+
+/// Torches au sol et murales : `canSurvive` les casse avec butin dès que le
+/// support (dessous / mur d'accroche) manque.
+#[test]
+fn torches_tombent_sans_support() {
+    setup();
+    let mut world = Grid::default();
+    world.shapes = true;
+    let mut ticks = RedstoneTicks::new();
+    let torch = st("redstone_torch", &[("lit", "true")]);
+    let wall_torch = st(
+        "redstone_wall_torch",
+        &[("facing", "north"), ("lit", "true")],
+    );
+    place(&mut world, &mut ticks, (0, -1, 0), stone());
+    place(&mut world, &mut ticks, (0, 0, 0), torch);
+    place(&mut world, &mut ticks, (1, 0, 1), stone());
+    place(&mut world, &mut ticks, (1, 0, 0), wall_torch);
+    assert_eq!(kind_at(&world, (0, 0, 0)), Kind::Torch);
+    assert_eq!(kind_at(&world, (1, 0, 0)), Kind::WallTorch);
+
+    // Un voisin sans rapport ne casse rien.
+    place(&mut world, &mut ticks, (5, 0, 5), stone());
+    on_neighbor_changed(&mut world, &mut ticks, (5, 0, 5));
+    assert_eq!(kind_at(&world, (0, 0, 0)), Kind::Torch);
+    assert_eq!(kind_at(&world, (1, 0, 0)), Kind::WallTorch);
+
+    // Support mural (nord de la torche murale orientée north) : (1,0,1).
+    world.set_state((1, 0, 1), air());
+    on_neighbor_changed(&mut world, &mut ticks, (1, 0, 1));
+    assert_eq!(kind_at(&world, (1, 0, 0)), Kind::Other);
+    assert!(world.piston_drops.contains(&((1, 0, 0), wall_torch)));
+
+    world.set_state((0, -1, 0), air());
+    on_neighbor_changed(&mut world, &mut ticks, (0, -1, 0));
+    assert_eq!(kind_at(&world, (0, 0, 0)), Kind::Other);
+    assert!(world.piston_drops.contains(&((0, 0, 0), torch)));
+}
+
+/// Répéteurs, comparateurs, leviers, boutons et plaques : tous exigent un
+/// support dessous et tombent avec leur butin quand il disparaît.
+#[test]
+fn diodes_boutons_leviers_plaques_tombent_sans_support() {
+    setup();
+    let mut world = Grid::default();
+    world.shapes = true;
+    let mut ticks = RedstoneTicks::new();
+    let components: [(i32, u16); 5] = [
+        (0, repeater("north", 1)),
+        (1, comparator("north", "compare")),
+        (2, floor_lever()),
+        (3, st("stone_button", &[("face", "floor"), ("facing", "north"), ("powered", "false")])),
+        (4, st("stone_pressure_plate", &[("powered", "false")])),
+    ];
+    for (x, state) in components {
+        place(&mut world, &mut ticks, (x, -1, 0), stone());
+        place(&mut world, &mut ticks, (x, 0, 0), state);
+    }
+    // Support du comparateur retiré : lui seul tombe.
+    world.set_state((1, -1, 0), air());
+    on_neighbor_changed(&mut world, &mut ticks, (1, -1, 0));
+    assert_eq!(kind_at(&world, (1, 0, 0)), Kind::Other);
+    assert_eq!(kind_at(&world, (0, 0, 0)), Kind::Repeater);
+
+    for (x, state) in components {
+        if x == 1 {
+            continue;
+        }
+        world.set_state((x, -1, 0), air());
+        on_neighbor_changed(&mut world, &mut ticks, (x, -1, 0));
+        assert_eq!(
+            kind_at(&world, (x, 0, 0)),
+            Kind::Other,
+            "composant {x} détruit sans support"
+        );
+        assert!(
+            world.piston_drops.contains(&((x, 0, 0), state)),
+            "butin du composant {x}"
+        );
+    }
 }

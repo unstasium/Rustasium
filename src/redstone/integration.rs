@@ -122,6 +122,18 @@ pub fn clear_minecart_probes() {
     MINECART_PROBES.with(|slot| slot.borrow_mut().clear());
 }
 
+fn gen_dir(dir: super::Dir) -> crate::world::gen::block_predicate::Dir {
+    use crate::world::gen::block_predicate::Dir as G;
+    match dir {
+        super::Dir::Down => G::Down,
+        super::Dir::Up => G::Up,
+        super::Dir::North => G::North,
+        super::Dir::South => G::South,
+        super::Dir::West => G::West,
+        super::Dir::East => G::East,
+    }
+}
+
 impl<'a> RedstoneWorld for WorldRedstone<'a> {
     fn get_state(&self, pos: Pos) -> u16 {
         self.world.get_state_world(pos.0, pos.1, pos.2)
@@ -130,6 +142,35 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
     fn supports_rail(&self, pos: Pos) -> bool {
         let state = self.world.get_state_world(pos.0, pos.1, pos.2);
         crate::world::gen::shape_update::can_support_rigid_block(state)
+    }
+
+    fn supports_face(&self, pos: Pos, dir: super::Dir) -> bool {
+        let state = self.world.get_state_world(pos.0, pos.1, pos.2);
+        crate::world::gen::shape_update::is_face_sturdy(state, gen_dir(dir))
+    }
+
+    fn supports_rigid(&self, pos: Pos) -> bool {
+        let state = self.world.get_state_world(pos.0, pos.1, pos.2);
+        crate::world::gen::shape_update::is_face_rigid(
+            state,
+            crate::world::gen::block_predicate::Dir::Up,
+        )
+    }
+
+    fn supports_center(&self, pos: Pos, dir: super::Dir) -> bool {
+        let state = self.world.get_state_world(pos.0, pos.1, pos.2);
+        crate::world::gen::shape_update::can_support_center_state(state, gen_dir(dir))
+    }
+
+    fn supports_wire(&self, pos: Pos) -> bool {
+        let state = self.world.get_state_world(pos.0, pos.1, pos.2);
+        if crate::minecraft_data::block_name(crate::world::block::block_of_state(state)) == "hopper" {
+            return true;
+        }
+        crate::world::gen::shape_update::is_face_sturdy(
+            state,
+            crate::world::gen::block_predicate::Dir::Up,
+        )
     }
 
     fn note_block_play(&mut self, pos: Pos, instrument: &'static str, note: u8) {
@@ -924,4 +965,60 @@ mod tests {
         assert_eq!(drops, vec![(pos, state)]);
         assert!(world.take_piston_drops().is_empty());
     }
+    /// `canSurvive` branché sur les formes réelles du monde : une torche posée
+    /// sur de la pierre OU sur une barrière (support CENTER) survit, tombe avec
+    /// son butin quand son support disparaît ; une poudre au-dessus d'un hopper
+    /// survit (`canSurviveOn`).
+    #[test]
+    fn support_des_composants_sur_formes_reelles() {
+        data();
+        let _guard = block_entity::test_lock();
+        let mut world = empty_world(7);
+        let name_id = |n: &str| crate::minecraft_data::id_by_name(n).unwrap();
+        let air = crate::world::block::default_state(name_id("air"));
+        let stone = crate::world::block::default_state(name_id("stone"));
+        let fence = crate::world::block::default_state(name_id("oak_fence"));
+        let torch_state = crate::world::block::default_state(name_id("redstone_torch"));
+        let wire_state = crate::world::block::default_state(name_id("redstone_wire"));
+        let hopper_state = crate::world::block::default_state(name_id("hopper"));
+
+        // Torche sur pierre : support CENTER présent.
+        let torch = (2000, 64, 2000);
+        world.set_state_world(2000, 63, 2000, stone);
+        world.set_state_world(torch.0, torch.1, torch.2, torch_state);
+        world.redstone_neighbor_changed(torch);
+        assert_eq!(world.get_block_world(torch.0, torch.1, torch.2), name_id("redstone_torch"));
+        // Retrait de la pierre : la torche tombe et dépose son butin.
+        world.set_state_world(2000, 63, 2000, air);
+        world.redstone_neighbor_changed((2000, 63, 2000));
+        assert_eq!(world.get_block_world(torch.0, torch.1, torch.2), name_id("air"));
+        assert!(world.take_piston_drops().contains(&(torch, torch_state)));
+
+        // Torche sur une barrière (boîte centrale) : `SupportType.CENTER` OK.
+        let torch2 = (2002, 64, 2000);
+        world.set_state_world(2002, 63, 2000, fence);
+        world.set_state_world(torch2.0, torch2.1, torch2.2, torch_state);
+        world.redstone_neighbor_changed(torch2);
+        assert_eq!(world.get_block_world(torch2.0, torch2.1, torch2.2), name_id("redstone_torch"));
+
+        // Poudre au-dessus d'un hopper : acceptée même sans face rigide.
+        let wire = (2004, 64, 2000);
+        world.set_state_world(2004, 63, 2000, hopper_state);
+        world.set_state_world(wire.0, wire.1, wire.2, wire_state);
+        world.redstone_neighbor_changed(wire);
+        assert_eq!(world.get_block_world(wire.0, wire.1, wire.2), name_id("redstone_wire"));
+        // Hopper retiré : la poudre tombe avec son butin.
+        world.set_state_world(2004, 63, 2000, air);
+        world.redstone_neighbor_changed((2004, 63, 2000));
+        assert_eq!(world.get_block_world(wire.0, wire.1, wire.2), name_id("air"));
+        assert!(
+            world.take_piston_drops().iter().any(|(p, s)| {
+                *p == wire
+                    && crate::world::block::block_of_state(*s)
+                        == name_id("redstone_wire")
+            }),
+            "butin de la poudre de redstone"
+        );
+    }
+
 }

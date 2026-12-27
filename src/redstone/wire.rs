@@ -18,10 +18,12 @@
 //   - **Émission** (`getWeakRedstonePower`) : vers le bas toujours, vers le
 //     haut jamais, horizontalement seulement vers un côté connecté.
 //
-// Simplifications documentées : la poudre n'est pas cassée si le bloc de
-// support disparaît (pas de `canPlaceAt`/drop), et l'émission lit la forme
-// **mémorisée** (maintenue à jour par `shape`) au lieu de recalculer
-// `getPlacementState` à chaque requête.
+// `RedStoneWireBlock.canSurvive`/`canSurviveOn` : la poudre exige un support
+// de face supérieure rigide sous elle (ou un `hopper`) ; la perte de support
+// est détectée par le noyau (`check_can_survive` : butin + retrait + voisinage).
+// Simplification documentée : l'émission lit la forme **mémorisée** (maintenue
+// à jour par `shape`) au lieu de recalculer `getPlacementState` à chaque
+// requête.
 use super::dir::offset;
 use super::power::received_power;
 use super::props::{prop_u8, with_str, with_u8};

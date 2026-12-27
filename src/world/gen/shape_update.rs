@@ -573,6 +573,28 @@ pub fn update_shape<W: ShapeWorld + ?Sized>(
         }
         return state;
     }
+    // `DiodeBlock.canSurvive` : `canSupportRigidBlock(level, pos.below())`.
+    if name == "repeater" || name == "comparator" {
+        if dir == Dir::Down && !can_support_rigid_block(neighbor) {
+            return BLOCK_AIR;
+        }
+        return state;
+    }
+    // `ButtonBlock`/`LeverBlock` (`FaceAttachedHorizontalDirectionalBlock`) :
+    // `getConnectedDirection(state).getOpposite() == dir` et support rigide
+    // de face `connected` (sol → dessous UP, plafond → dessus DOWN, mur →
+    // `facing`).
+    if name == "lever" || name.ends_with("_button") {
+        let connected = match property(state, "face") {
+            Some("ceiling") => Dir::Down,
+            Some("floor") => Dir::Up,
+            _ => facing_of(state).unwrap_or(Dir::North),
+        };
+        if dir == connected.opposite() && !support_face_sturdy(connected, neighbor) {
+            return BLOCK_AIR;
+        }
+        return state;
+    }
     if name == "sea_pickle" {
         if !sea_pickle_can_survive(world, pos) {
             return BLOCK_AIR;
@@ -738,6 +760,29 @@ pub fn can_support_rigid_block(state: u16) -> bool {
     support_rigid_face(Dir::Up, state)
 }
 
+/// `BlockState.isFaceSturdy(dir, SupportType.FULL)` (mêmes exceptions que
+/// [`support_face_full`]) : utilisé par le noyau redstone pour le support des
+/// torches, boutons/leviers et de la poudre de redstone.
+pub fn is_face_sturdy(state: u16, dir: Dir) -> bool {
+    support_face_full(state, dir)
+}
+
+/// `BlockState.isFaceSturdy(dir, SupportType.RIGID)` (rails, répéteurs,
+/// comparateurs, plaques).
+pub fn is_face_rigid(state: u16, dir: Dir) -> bool {
+    support_rigid_face(dir, state)
+}
+
+/// `Block.canSupportCenter(level, pos, dir)` à partir de l'état du support :
+/// `SupportType.CENTER` (torches au sol, lanternes…) avec l'exclusion
+/// `UNSTABLE_BOTTOM_CENTER` (`#fence_gates` pour `dir == DOWN`).
+pub fn can_support_center_state(state: u16, dir: Dir) -> bool {
+    if dir == Dir::Down && block_name(block_of_state(state)).ends_with("_fence_gate") {
+        return false;
+    }
+    support_center_face(dir, state)
+}
+
 /// `SupportType.RIGID` : la bordure de 2/16 autour de la face est couverte.
 fn support_rigid_face(dir: Dir, neighbor: u16) -> bool {
     let name = block_name(block_of_state(neighbor));
@@ -766,11 +811,7 @@ fn support_rigid_face(dir: Dir, neighbor: u16) -> bool {
 /// `Block.canSupportCenter(level, pos, dir)` (avec `UNSTABLE_BOTTOM_CENTER` =
 /// `#fence_gates` pour `dir == DOWN`).
 fn can_support_center<W: ShapeWorld + ?Sized>(world: &W, pos: (i32, i32, i32), dir: Dir) -> bool {
-    let s = world.get_state(pos.0, pos.1, pos.2);
-    if dir == Dir::Down && block_name(block_of_state(s)).ends_with("_fence_gate") {
-        return false;
-    }
-    support_center_face(dir, s)
+    can_support_center_state(world.get_state(pos.0, pos.1, pos.2), dir)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1764,4 +1805,64 @@ mod tests {
         });
         assert_eq!(face_count, 6);
     }
+    /// `ButtonBlock`/`LeverBlock`/`DiodeBlock` : support requis selon la face
+    /// (bouton mural attaché au mur, au sol sur le dessous, diodes rigides).
+    #[test]
+    fn boutons_leviers_et_diodes_exigent_un_support() {
+        let stone = st("stone");
+        let lever_floor = state_with_over(
+            st("lever"),
+            &[("face", "floor"), ("facing", "north")],
+        )
+        .unwrap();
+        let button_wall = state_with_over(
+            st("stone_button"),
+            &[("face", "wall"), ("facing", "north")],
+        )
+        .unwrap();
+        let repeater = st("repeater");
+        let comparator = st("comparator");
+
+        // Avec support : conservés.
+        let stone_below = MapWorld::new(&[((0, -1, 0), stone)]);
+        assert_eq!(
+            update_from_neighbour_shapes(lever_floor, &stone_below, (0, 0, 0)),
+            lever_floor,
+            "levier au sol sur pierre"
+        );
+        let wall_north = MapWorld::new(&[((0, 0, 1), stone)]); // sud de (0,0,0)
+        assert_eq!(
+            update_from_neighbour_shapes(button_wall, &wall_north, (0, 0, 0)),
+            button_wall,
+            "bouton mural facing north attaché au mur sud"
+        );
+        assert_eq!(
+            update_from_neighbour_shapes(repeater, &stone_below, (0, 0, 0)),
+            repeater
+        );
+        assert_eq!(
+            update_from_neighbour_shapes(comparator, &stone_below, (0, 0, 0)),
+            comparator
+        );
+
+        // Sans support : air.
+        let none = MapWorld::new(&[]);
+        assert_eq!(
+            update_from_neighbour_shapes(lever_floor, &none, (0, 0, 0)),
+            BLOCK_AIR
+        );
+        assert_eq!(
+            update_from_neighbour_shapes(button_wall, &none, (0, 0, 0)),
+            BLOCK_AIR
+        );
+        assert_eq!(
+            update_from_neighbour_shapes(repeater, &none, (0, 0, 0)),
+            BLOCK_AIR
+        );
+        assert_eq!(
+            update_from_neighbour_shapes(comparator, &none, (0, 0, 0)),
+            BLOCK_AIR
+        );
+    }
+
 }

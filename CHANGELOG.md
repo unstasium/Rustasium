@@ -1,5 +1,29 @@
 ## [Unreleased]
 
+### Redstone : `canSurvive` des composants (support, butin et retrait)
+- **Formes de support** (`world/gen/shape_update.rs`) : helpers publics
+  `is_face_sturdy`, `is_face_rigid` et `can_support_center_state` (exclusion
+  `#fence_gates` vers le bas) ; `update_shape` porte désormais
+  `DiodeBlock.canSurvive` (répéteur/comparateur sur support rigide dessous) et
+  `FaceAttachedHorizontalDirectionalBlock` (boutons/leviers : face `floor`,
+  `ceiling` ou `wall` selon `connected`).
+- **Noyau redstone** (`redstone/mod.rs`) : nouveaux hooks `supports_face`,
+  `supports_rigid`, `supports_center`, `supports_wire` (défaut `true` pour les
+  grilles de test sans formes) ; `check_can_survive` casse avec son butin
+  (`drop_block_resources`) et notifie le voisinage quand le support disparaît :
+  poudre (`isFaceSturdy(UP)` ou `hopper` dessous, `RedStoneWireBlock.
+  canSurviveOn`), torche au sol (`canSupportCenter(UP)`), torche murale (face
+  `facing` du bloc d'accroche), répéteur/comparateur (support rigide dessous),
+  bouton/levier (face `connected`), plaque (rigide ou centre dessous).
+- **Intégration** (`redstone/integration.rs`) : `WorldRedstone` évalue les
+  formes réelles du monde (`is_face_sturdy`/`is_face_rigid`/
+  `can_support_center_state`, hopper pour la poudre).
+- **Tests** : `poudre_tombe_sans_support_et_hopper_porte`,
+  `torches_tombent_sans_support`, `diodes_boutons_leviers_plaques_tombent_sans_support`,
+  `support_des_composants_sur_formes_reelles` (pierre, barrière CENTER, hopper),
+  `boutons_leviers_et_diodes_exigent_un_support` ; `redstone::` 105 verts,
+  `shape_update` 7 verts.
+
 ### Environnement : random ticks sur la lumière réelle du moteur
 - **Lumière réelle** (`world/block/environment.rs`) : `block_light_at`,
   `sky_light_at`, `raw_brightness_at` et `max_local_raw_brightness` lisent le
