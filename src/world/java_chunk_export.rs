@@ -66,10 +66,20 @@
 //!
 //! # Limites assumées
 //!
-//! - `block_entities`, `block_ticks` et `fluid_ticks` sont fournis par
-//!   l'appelant via [`ChunkExportExtras`] (registre moteur) ; les ticks du
-//!   planificateur ne sont pas encore exposés par `World`, donc laissés vides
-//!   par l'intégration actuelle ;
+//! - `block_entities` sont fournis par l'appelant via [`ChunkExportExtras`]
+//!   (registre moteur) ; `block_ticks` / `fluid_ticks` sont sérialisés depuis
+//!   la file unifiée du monde ([`World::ticks`], `pending_ticks`) au format
+//!   `SavedTick` 1.20.1 : `i` (`minecraft:...`), `x`/`y`/`z` (Y **monde** =
+//!   Y moteur − 64), `t` (délai restant `due_tick − now`, comme
+//!   `ChunkSerializer.saveTicks` qui passe le `gameTime` et
+//!   `SavedTick.saveTick` qui soustrait `triggerTick − gameTime`), `p`
+//!   (priorité Vanilla : `HIGH` = -1, `NORMAL` = 0) ; cf.
+//!   [`ticks_by_chunk`] / [`scheduled_tick_to_java`] ;
+//! - `PostProcessing` reste une liste vide par section : le worldgen moteur
+//!   n'émet pas de `markForPostProcessing` (lacunes/`LakeFeature` ne
+//!   s'appuient pas sur cette passe après génération) ; un chunk importé
+//!   conserve son `PostProcessing` brut dans son fichier région (il n'est pas
+//!   ré-exporté) ;
 //! - `SkyLight`/`BlockLight` sont exportés quand la lumière moteur a été
 //!   calculée (nibbles 2048 octets par section) et `isLightOn` vaut alors 1,
 //!   comme Vanilla. Sans lumière calculée, `isLightOn` vaut 0 et Java relighte
@@ -91,9 +101,14 @@ use std::collections::HashMap;
 use mc_anvil::nbt::Tag;
 
 use crate::world::block::is_air_state;
-use crate::world::chunk::{block_name, Chunk, BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z};
+use crate::world::chunk::{
+    block_name, Chunk, BLOCK_AIR, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z,
+};
+use crate::world::fluid::FluidKind;
 use crate::world::gen::dimension::Dimension;
 use crate::world::java_biomes::{self, JavaBiomeSection, BIOME_SECTION_VALUES};
+use crate::world::tick::{ScheduledTick, TickKind};
+use crate::world::world::ChunkKey;
 
 /// `DataVersion` de Minecraft Java 1.20.1 (le dernier 1.20.x).
 pub const DATA_VERSION_1_20_1: i32 = 3465;
@@ -244,6 +259,110 @@ pub fn y_pos(dimension: Dimension) -> i32 {
 /// ne doit donc pas dépendre de la dimension : section Java `Y=0` → moteur 64.
 pub fn engine_local_y_start(section_y: i32) -> i32 {
     section_y * 16 + 64
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ticks planifiés (`block_ticks` / `fluid_ticks`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Décalage vertical entre l'Y moteur (0..384) et l'Y **monde** Java
+/// (-64..319), identique aux entités et aux ticks importés
+/// (`java_runtime::engine_tick_pos`).
+pub const ENGINE_Y_OFFSET: i32 = 64;
+
+/// Construit un compound `SavedTick` 1.20.1 :
+/// `{ i: "minecraft:…", x, y, z, t: délai, p: priorité }`
+/// (`SavedTick.saveTick`). `y` est l'Y **monde** Java.
+pub fn java_tick_tag(id: &str, x: i32, y: i32, z: i32, delay: i32, priority: i32) -> Tag {
+    Tag::Compound(vec![
+        ("i".to_string(), Tag::String(id.to_string())),
+        ("x".to_string(), Tag::Int(x)),
+        ("y".to_string(), Tag::Int(y)),
+        ("z".to_string(), Tag::Int(z)),
+        ("t".to_string(), Tag::Int(delay)),
+        ("p".to_string(), Tag::Int(priority)),
+    ])
+}
+
+/// Convertit un tick de la file unifiée en compound Anvil.
+///
+/// Retourne `(est_fluide, tag)`. `now` est l'horloge du planificateur
+/// (`World::ticks.now()`, équivalent du `gameTime` Vanilla) : le champ `t`
+/// vaut `due_tick − now` borné à `0..=i32::MAX` comme
+/// `SavedTick.saveTick(type, pos, (int)(triggerTick − gameTime), priority)`.
+/// `y` est ramené en coordonnées monde Java (`pos.1 − 64`).
+pub fn scheduled_tick_to_java(tick: &ScheduledTick, now: u64) -> (bool, Tag) {
+    let delay = tick.due_tick.saturating_sub(now).min(i32::MAX as u64) as i32;
+    let (is_fluid, id) = match tick.kind {
+        TickKind::Block(block) => (
+            false,
+            format!("minecraft:{}", block_name(block)),
+        ),
+        TickKind::Fluid(FluidKind::Water) => (true, "minecraft:water".to_string()),
+        TickKind::Fluid(FluidKind::Lava) => (true, "minecraft:lava".to_string()),
+    };
+    let tag = java_tick_tag(
+        &id,
+        tick.pos.0,
+        tick.pos.1 - ENGINE_Y_OFFSET,
+        tick.pos.2,
+        delay,
+        tick.priority.java_value(),
+    );
+    (is_fluid, tag)
+}
+
+/// Répartit les ticks en attente par chunk (`(cx, cz)`), en séparant
+/// `block_ticks` et `fluid_ticks`. L'ordre de la file (échéance, priorité,
+/// ordre d'insertion) est conservé dans chaque liste (HashMap non ordonné
+/// pour les clés, comme les chunks).
+pub fn ticks_by_chunk(
+    ticks: &[ScheduledTick],
+    now: u64,
+) -> HashMap<ChunkKey, (Vec<Tag>, Vec<Tag>)> {
+    let mut map: HashMap<ChunkKey, (Vec<Tag>, Vec<Tag>)> = HashMap::new();
+    for tick in ticks {
+        // Vanilla répartit chaque tick dans le chunk de sa position
+        // (`ChunkPos(pos)`), y compris aux bordures négatives (`div_euclid`).
+        let key = (
+            tick.pos.0.div_euclid(CHUNK_SIZE_X as i32),
+            tick.pos.2.div_euclid(CHUNK_SIZE_Z as i32),
+        );
+        let (is_fluid, tag) = scheduled_tick_to_java(tick, now);
+        let entry = map.entry(key).or_default();
+        if is_fluid {
+            entry.1.push(tag);
+        } else {
+            entry.0.push(tag);
+        }
+    }
+    map
+}
+
+/// Ticks en attente d'un chunk donné, sous la forme
+/// `(block_ticks, fluid_ticks)` prêts pour [`ChunkExportExtras`].
+pub fn ticks_for_chunk(
+    ticks: &[ScheduledTick],
+    now: u64,
+    cx: i32,
+    cz: i32,
+) -> (Vec<Tag>, Vec<Tag>) {
+    let mut block = Vec::new();
+    let mut fluid = Vec::new();
+    for tick in ticks {
+        if tick.pos.0.div_euclid(CHUNK_SIZE_X as i32) != cx
+            || tick.pos.2.div_euclid(CHUNK_SIZE_Z as i32) != cz
+        {
+            continue;
+        }
+        let (is_fluid, tag) = scheduled_tick_to_java(tick, now);
+        if is_fluid {
+            fluid.push(tag);
+        } else {
+            block.push(tag);
+        }
+    }
+    (block, fluid)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1810,5 +1929,108 @@ mod tests {
 
         let parsed = roundtrip(&root);
         assert_eq!(children_of(&parsed, &id), children);
+    }
+
+    /// 11. Ticks planifiés : format `SavedTick` Vanilla (Y monde = Y moteur −
+    ///     64, `t` = délai restant, `p` priorité), routage fluide/bloc,
+    ///     découpage par chunk (y compris bords négatifs) et priorité `High`.
+    #[test]
+    fn scheduled_ticks_export_vanilla_shape_and_chunk_routing() {
+        use crate::world::tick::{
+            ScheduledTick, TickKind, TickPriority,
+        };
+        if !data() {
+            eprintln!("données Prismarine absentes — test ignoré");
+            return;
+        }
+        let ticks = vec![
+            ScheduledTick {
+                due_tick: 25,
+                priority: TickPriority::Normal,
+                seq: 1,
+                pos: (3, 64 + 70, 7),
+                kind: TickKind::Block(crate::world::block::fire::fire_block()),
+            },
+            ScheduledTick {
+                due_tick: 30,
+                priority: TickPriority::High,
+                seq: 2,
+                pos: (-1, 64 - 60, -17),
+                kind: TickKind::Fluid(crate::world::fluid::FluidKind::Water),
+            },
+            ScheduledTick {
+                due_tick: 5,
+                priority: TickPriority::Normal,
+                seq: 3,
+                pos: (4, 64 + 5, 8),
+                kind: TickKind::Fluid(crate::world::fluid::FluidKind::Lava),
+            },
+        ];
+        let map = ticks_by_chunk(&ticks, 20);
+        // Chunk (0, 0) : feu + lave ; chunk (-1, -2) : eau.
+        let (b0, f0) = map.get(&(0, 0)).expect("chunk (0,0)");
+        assert_eq!(b0.len(), 1);
+        assert_eq!(f0.len(), 1);
+        let fire = &b0[0];
+        assert_eq!(
+            fire.get("i").and_then(Tag::as_str),
+            Some("minecraft:fire")
+        );
+        assert_eq!(fire.get("x").and_then(Tag::as_i32), Some(3));
+        assert_eq!(fire.get("y").and_then(Tag::as_i32), Some(70), "Y monde");
+        assert_eq!(fire.get("z").and_then(Tag::as_i32), Some(7));
+        assert_eq!(fire.get("t").and_then(Tag::as_i32), Some(5), "25 − 20");
+        assert_eq!(fire.get("p").and_then(Tag::as_i32), Some(0));
+        let lava = &f0[0];
+        assert_eq!(
+            lava.get("i").and_then(Tag::as_str),
+            Some("minecraft:lava")
+        );
+        assert_eq!(lava.get("t").and_then(Tag::as_i32), Some(0), "échu borné à 0");
+
+        let (b1, f1) = map.get(&(-1, -2)).expect("chunk (-1,-2)");
+        assert!(b1.is_empty());
+        assert_eq!(f1.len(), 1);
+        let water = &f1[0];
+        assert_eq!(
+            water.get("i").and_then(Tag::as_str),
+            Some("minecraft:water")
+        );
+        assert_eq!(water.get("y").and_then(Tag::as_i32), Some(-60));
+        assert_eq!(water.get("t").and_then(Tag::as_i32), Some(10));
+        assert_eq!(water.get("p").and_then(Tag::as_i32), Some(-1));
+
+        // Le même tick injecté dans les extras d'un export de chunk survit
+        // à l'aller-retour NBT.
+        let chunk = Chunk::new(0, 0);
+        let block_slice: Vec<Tag> = b0.clone();
+        let fluid_slice: Vec<Tag> = f0.clone();
+        let extras = ChunkExportExtras {
+            block_entities: &[],
+            block_ticks: &block_slice,
+            fluid_ticks: &fluid_slice,
+        };
+        let root = export_chunk_nbt_with(&chunk, Dimension::Overworld, 0, extras);
+        let parsed = roundtrip(&root);
+        assert_eq!(
+            parsed
+                .get("block_ticks")
+                .and_then(Tag::as_list)
+                .map(|l| l.len()),
+            Some(1)
+        );
+        assert_eq!(
+            parsed
+                .get("fluid_ticks")
+                .and_then(Tag::as_list)
+                .and_then(|l| l.first())
+                .and_then(|t| t.get("t"))
+                .and_then(Tag::as_i32),
+            Some(0)
+        );
+        // `ticks_for_chunk` renvoie la même répartition.
+        let (tb, tf) = ticks_for_chunk(&ticks, 20, 0, 0);
+        assert_eq!(tb, block_slice);
+        assert_eq!(tf, fluid_slice);
     }
 }

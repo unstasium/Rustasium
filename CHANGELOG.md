@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Export Java : ticks planifiés (`block_ticks`/`fluid_ticks`) fidèles
+- **Export Anvil** (`world/java_chunk_export.rs`, `app/java_import.rs`) : les
+  ticks en attente de la file unifiée (`World::ticks`, snapshot trié
+  `TickScheduler::pending_ticks`) sont répartis par chunk
+  (`ticks_by_chunk`/`ticks_for_chunk`) et écrits au format `SavedTick` 1.20.1 :
+  `i` (`minecraft:<bloc>` / `minecraft:water`/`lava`), `x`/`y`/`z` en Y
+  **monde** (`y_moteur − 64`), `t` = délai restant `due_tick − now` (comme
+  `ChunkSerializer.saveTicks` → `SavedTick.saveTick`), `p` = priorité Vanilla
+  (`HIGH` = -1, `NORMAL` = 0). Les ticks de blocs et de fluides sont
+  désormais exportés avec leurs chunks générés (au lieu de listes vides).
+- **Import Java** (`world/java_ticks.rs`, `world/java_runtime.rs`) : `t` est
+  correctement interprété comme un **délai restant** (`SavedTick.unpack`
+  ajoute le délai au `gameTime`), et non comme une échéance absolue ; `p`
+  négatif (`EXTREMELY_HIGH`/`VERY_HIGH`/`HIGH`) mappe sur
+  `TickPriority::High`, sinon `Normal` (écart documenté pour LOW+).
+- **`PostProcessing`** reste vide par section : le worldgen moteur n'émet pas
+  de `markForPostProcessing` (écart documenté) ; les chunks importés
+  conservent leur NBT brut.
+- **Tests** : `java_ticks` **6 passés**, `java_runtime` **7 passés** (dont
+  `delay_and_priority_mapping`), `java_chunk_export`
+  `scheduled_ticks_export_vanilla_shape_and_chunk_routing`,
+  `export_java_ecrit_les_ticks_planifies_du_chunk`.
+
 ### IA villages : `MoveThroughVillageGoal` (zombies) et `StrollThroughVillageGoal` (renards)
 - **`Goal::MoveThroughVillage`** (`entity/ai/mod.rs`, `entity/mob.rs`,
   `entity/ai/tables.rs`) : but Vanilla 1.20.1 des zombies/husks/zombies

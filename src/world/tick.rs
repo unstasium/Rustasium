@@ -106,6 +106,17 @@ pub enum TickPriority {
     Normal = 0,
 }
 
+impl TickPriority {
+    /// Valeur Vanilla `TickPriority.getValue()` (`HIGH` = -1, `NORMAL` = 0),
+    /// écrite dans le champ NBT `p` de `SavedTick`.
+    pub fn java_value(self) -> i32 {
+        match self {
+            TickPriority::High => -1,
+            TickPriority::Normal => 0,
+        }
+    }
+}
+
 /// Nature d'un tick planifié (la déduplication se fait par `(position, kind)`,
 /// comme Vanilla déduplique par `(position, type de tick)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -204,6 +215,15 @@ impl TickScheduler {
             kind,
         }));
         true
+    }
+
+    /// Snapshot **trié** des ticks en attente (ordre Vanilla de service :
+    /// échéance, priorité, ordre d'insertion). Utilisé par l'export Anvil
+    /// (`block_ticks`/`fluid_ticks`, cf. `world::java_chunk_export`).
+    pub fn pending_ticks(&self) -> Vec<ScheduledTick> {
+        let mut ticks: Vec<ScheduledTick> = self.queue.iter().map(|r| r.0).collect();
+        ticks.sort_unstable();
+        ticks
     }
 
     /// Nombre de ticks en attente.

@@ -1651,6 +1651,11 @@ impl App {
         let source = world.java_world.as_deref().or(fallback);
         let key = world.dimension_key;
         let custom = !key.builtin();
+        // Ticks planifiés en attente de la file unifiée (`block_ticks` /
+        // `fluid_ticks` Vanilla, délai restant `due_tick − now`).
+        let scheduled = world.ticks.pending_ticks();
+        let ticks_by_chunk =
+            crate::world::java_chunk_export::ticks_by_chunk(&scheduled, world.ticks.now());
         // Chunks custom réellement édités (bloc ou block entity) : seuls ceux-là
         // justifient d'exporter un chunk vide (void). Sinon un simple
         // chargement de dimension ne créerait que de l'air.
@@ -1686,13 +1691,19 @@ impl App {
                 .filter(|be| be.x.div_euclid(16) == cx && be.z.div_euclid(16) == cz)
                 .map(|be| be.nbt.clone())
                 .collect();
+            let (empty, empty2) = (Vec::new(), Vec::new());
+            let (block_ticks, fluid_ticks) = ticks_by_chunk
+                .get(&(cx, cz))
+                .map(|(b, f)| (b, f))
+                .unwrap_or((&empty, &empty2));
             let root = crate::world::java_chunk_export::export_chunk_nbt_with(
                 &chunk,
                 dimension,
                 seed,
                 crate::world::java_chunk_export::ChunkExportExtras {
                     block_entities: &be_tags,
-                    ..Default::default()
+                    block_ticks,
+                    fluid_ticks,
                 },
             );
             out.push(mc_anvil::world::NewChunk {
@@ -7043,6 +7054,104 @@ mod tests {
         assert_eq!(level_data.get("SpawnY"), Some(&Tag::Int(64)));
         assert_eq!(level_data.get("SpawnZ"), Some(&Tag::Int(0)));
         // `dir` et `out_root` (TempDir) sont supprimés à la fin du scope.
+    }
+
+    /// Export Java : les ticks planifiés en attente du planificateur moteur
+    /// sont écrits dans `block_ticks` / `fluid_ticks` du chunk (format
+    /// `SavedTick`, Y monde et délai restant).
+    #[test]
+    fn export_java_ecrit_les_ticks_planifies_du_chunk() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::world::chunk::Chunk;
+        use crate::world::dimension_key::DimensionKey;
+        use crate::world::gen::dimension::Dimension;
+        use crate::world::tick::TickPriority;
+        use mc_anvil::nbt::{Root, Tag};
+
+        let _guard = block_entity::test_lock();
+        block_entity::clear_registry();
+
+        let dir = tempfile::TempDir::new().expect("dossier source temporaire unique");
+        let data = Tag::Compound(vec![
+            ("DataVersion".to_string(), Tag::Int(3465)),
+            ("LevelName".to_string(), Tag::String("TicksExport".into())),
+            ("SpawnX".to_string(), Tag::Int(0)),
+            ("SpawnY".to_string(), Tag::Int(64)),
+            ("SpawnZ".to_string(), Tag::Int(0)),
+        ]);
+        std::fs::write(
+            dir.path().join("level.dat"),
+            mc_anvil::nbt::write_gzip(&Root::new(Tag::Compound(vec![("Data".to_string(), data)])))
+                .unwrap(),
+        )
+        .unwrap();
+        let save = crate::saves::java_save_at(dir.path()).expect("monde Java");
+
+        let key = DimensionKey::parse("test:ticks").unwrap();
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = crate::world::world::World::with_seed_and_dimension_key_i64(42, key);
+        world.dimension = Dimension::Overworld;
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap();
+        let mut chunk = Chunk::new(32, 32);
+        chunk.set_block(1, 0, 1, stone);
+        world.chunks.insert((32, 32), Arc::new(Mutex::new(chunk)));
+        world.java_world = Some(Arc::new(JavaWorld::open(&dir).unwrap()));
+
+        // Horloge à 3 : feu planifié dans 7 ticks (échéance 10), eau dans 0
+        // (échéance 3, servie au prochain tick).
+        world.ticks.advance();
+        world.ticks.advance();
+        world.ticks.advance();
+        let fire = crate::world::block::fire::fire_block();
+        assert!(world.schedule_block_tick(
+            (32 * 16 + 1, 64 + 70, 32 * 16 + 1),
+            fire,
+            7,
+            TickPriority::High,
+        ));
+        assert!(world.schedule_fluid_tick(
+            (32 * 16 + 2, 64 + 65, 32 * 16 + 2),
+            crate::world::fluid::FluidKind::Water,
+            0,
+        ));
+
+        let mut app = test_app();
+        app.world_saves = vec![save.clone()];
+        app.world_dir = Some(save.dir.clone());
+        app.world = Arc::new(Mutex::new(world));
+
+        let out_root = tempfile::TempDir::new().expect("dossier de sortie temporaire unique");
+        let out = out_root.path().join("out");
+        app.export_java_world(&out).expect("export ticks");
+
+        let exported = JavaWorld::open(&out).expect("monde exporté");
+        let chunk = exported
+            .load_chunk_by_key(32, 32, key)
+            .expect("chunk exporté");
+        let data = chunk.java_data().expect("données Java du chunk");
+        assert_eq!(data.block_ticks.len(), 1, "un block_tick");
+        assert_eq!(data.fluid_ticks.len(), 1, "un fluid_tick");
+        let bt = &data.block_ticks[0];
+        assert_eq!(
+            bt.get("i").and_then(Tag::as_str),
+            Some("minecraft:fire")
+        );
+        assert_eq!(bt.get("x").and_then(Tag::as_i32), Some(32 * 16 + 1));
+        assert_eq!(bt.get("y").and_then(Tag::as_i32), Some(70), "Y monde");
+        assert_eq!(bt.get("z").and_then(Tag::as_i32), Some(32 * 16 + 1));
+        assert_eq!(bt.get("t").and_then(Tag::as_i32), Some(7));
+        assert_eq!(bt.get("p").and_then(Tag::as_i32), Some(-1));
+        let ft = &data.fluid_ticks[0];
+        assert_eq!(
+            ft.get("i").and_then(Tag::as_str),
+            Some("minecraft:water")
+        );
+        assert_eq!(ft.get("x").and_then(Tag::as_i32), Some(32 * 16 + 2));
+        assert_eq!(ft.get("y").and_then(Tag::as_i32), Some(65));
+        assert_eq!(ft.get("z").and_then(Tag::as_i32), Some(32 * 16 + 2));
+        assert_eq!(ft.get("t").and_then(Tag::as_i32), Some(0));
+        assert_eq!(ft.get("p").and_then(Tag::as_i32), Some(0));
     }
 
     /// Exporte les POI du registre moteur (`World.pois`) vers `poi/`, en

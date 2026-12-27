@@ -15,13 +15,13 @@
 //!
 //! ## Horloge du monde
 //!
-//! Le moteur n'a **pas** d'horloge de game time Java : [`crate::world::tick::TickScheduler::now`]
-//! démarre à 0 au chargement. Les échéances Java (`t`, absolue en game time)
-//! sont donc converties avec `current_game_time = 0` : `delay = t.clamp(0,
-//! i32::MAX)`. À 20 ticks/s, un tick Java échu « en jeu » est ainsi rejoué dans
-//! l'ordre exact de ses échéances relatives, mais **décalé** du temps réel
-//! écoulé dans la sauvegarde. Brancher une vraie horloge (day_time du
-//! `level.dat`) reste à faire quand le moteur en aura une.
+//! Le champ NBT `t` de `SavedTick` est un **délai restant** en ticks
+//! (`triggerTick − gameTime` à la sauvegarde, cf. `java_ticks`) : il est
+//! planifié tel quel dans la file unifiée ([`World::ticks`]) à partir de son
+//! horloge courante (`TickScheduler::schedule` ajoute `delay` à `now`), comme
+//! `SavedTick.unpack(gameTime)` au chargement Vanilla. Aucune horloge de
+//! `day_time` n'est nécessaire ; les ticks échus dans la sauvegarde (délai
+//! négatif ou nul) sont servis au prochain tick moteur.
 
 use std::collections::{HashMap, HashSet};
 
@@ -94,18 +94,23 @@ fn block_id_of(id: &str) -> Option<u16> {
     crate::minecraft_data::id_by_name(name)
 }
 
-/// Convertit une échéance Java absolue en délai moteur, avec l'horloge du monde
-/// comme origine (cf. documentation du module : `current_game_time`).
-fn delay_of(due: i64, current_game_time: i64) -> u32 {
-    (due - current_game_time).clamp(0, i32::MAX as i64) as u32
+/// Délai moteur d'un tick Java (`t` est déjà un délai restant en ticks).
+/// Borné à `0..=i32::MAX` : un tick échu est servi au prochain tick.
+fn delay_of(delay: i64) -> u32 {
+    delay.clamp(0, i32::MAX as i64) as u32
 }
 
-/// Priorité moteur d'un tick Java. Le moteur ne connaît que
-/// [`TickPriority::High`] / [`TickPriority::Normal`] ; le champ Java `p` (0..3)
-/// n'a pas de correspondance fiable, et l'ordre de service est déjà porté par
-/// l'échéance. Tous les ticks importés sont donc `Normal`.
-fn priority_of(_java_priority: i32) -> TickPriority {
-    TickPriority::Normal
+/// Priorité moteur d'un tick Java. Le champ `p` est la valeur Vanilla
+/// `TickPriority.getValue()` (`-3..=3`) ; le moteur ne modélise que
+/// [`TickPriority::High`] (`-1`) et [`TickPriority::Normal`] (`0`) : les
+/// priorités négatives (`EXTREMELY_HIGH`/`VERY_HIGH`/`HIGH`) passent en
+/// `High`, les positives (`LOW`…) en `Normal` (écart documenté).
+fn priority_of(java_priority: i32) -> TickPriority {
+    if java_priority < 0 {
+        TickPriority::High
+    } else {
+        TickPriority::Normal
+    }
 }
 
 /// Position **moteur** d'un tick Java : `y = y_monde + 64` (le NBT
@@ -126,12 +131,6 @@ fn engine_tick_pos(tick: &JavaTick) -> (i32, i32, i32) {
 /// `(position, kind)`). Les échéances identiques gardent la **première**
 /// rencontrée dans l'ordre trié des chunks.
 pub fn schedule_java_ticks(world: &mut World) -> JavaScheduleStats {
-    schedule_java_ticks_at(world, 0)
-}
-
-/// Comme [`schedule_java_ticks`], avec une origine d'horloge explicite
-/// (`delay = (due - current_game_time).clamp(0, i32::MAX)`).
-pub fn schedule_java_ticks_at(world: &mut World, current_game_time: i64) -> JavaScheduleStats {
     let mut stats = JavaScheduleStats::default();
     if world.java_world.is_none() {
         return stats;
@@ -165,7 +164,7 @@ pub fn schedule_java_ticks_at(world: &mut World, current_game_time: i64) -> Java
         // Les ticks Java sont en coordonnées **monde** ; le moteur stocke
         // `y_moteur = y_monde + 64` (comme les entités/block entities).
         let pos = engine_tick_pos(&tick);
-        let delay = delay_of(tick.due, current_game_time);
+        let delay = delay_of(tick.delay);
 
         // Fluides : `fluid_ticks` (et tout id de fluide rencontré dans
         // `block_ticks`) passe par la file fluide de la file unifiée.
@@ -298,13 +297,22 @@ mod tests {
         assert_eq!(before, after, "aucun chunk créé");
     }
 
-    /// Délai borné, y compris pour une échéance négative ou colossale.
+    /// Délai borné, y compris pour un délai négatif ou colossal.
     #[test]
     fn delay_is_clamped() {
-        assert_eq!(delay_of(-5, 0), 0);
-        assert_eq!(delay_of(10, 0), 10);
-        assert_eq!(delay_of(10, 4), 6);
-        assert_eq!(delay_of(i64::MAX, 0), i32::MAX as u32);
+        assert_eq!(delay_of(-5), 0);
+        assert_eq!(delay_of(10), 10);
+        assert_eq!(delay_of(i64::MAX), i32::MAX as u32);
+    }
+
+    /// `t` est un délai (pas une échéance absolue) et `p` mappe les
+    /// priorités Vanilla négatives sur `High`.
+    #[test]
+    fn delay_and_priority_mapping() {
+        assert_eq!(priority_of(-3), TickPriority::High);
+        assert_eq!(priority_of(-1), TickPriority::High);
+        assert_eq!(priority_of(0), TickPriority::Normal);
+        assert_eq!(priority_of(3), TickPriority::Normal);
     }
 
     /// Le tick NBT est en Y monde : la file moteur attend `y + 64`.
@@ -316,7 +324,7 @@ mod tests {
             y: -60,
             z: 7,
             id: "minecraft:fire".to_string(),
-            due: 10,
+            delay: 10,
             priority: 0,
             raw: mc_anvil::nbt::Tag::Compound(Vec::new()),
         };

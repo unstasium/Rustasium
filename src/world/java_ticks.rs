@@ -7,8 +7,15 @@
 //! pour un export lossless.
 //!
 //! Le format vanilla (1.20.1) d'une entrée est un compound :
-//! `i` (String, identifiant), `x`/`y`/`z` (Int, position monde), `t` (Long,
-//! échéance absolue en game time) et `p` (Int, priorité 0..3).
+//! `i` (String, identifiant), `x`/`y`/`z` (Int, position monde), `t` (Int,
+//! **délai restant** en ticks) et `p` (Int, priorité `-3..=3`).
+//!
+//! `t` est un délai, pas une échéance absolue : `ChunkSerializer.saveTicks`
+//! passe le `gameTime` du niveau à `LevelChunkTicks.save(gameTime)`, qui
+//! appelle `SavedTick.saveTick(type, pos, (int)(triggerTick - gameTime),
+//! priority)` ; au chargement, `SavedTick.unpack(gameTime)` ajoute le délai au
+//! `gameTime` courant (`loadTick` lit `t` avec `getInt`). Les anciennes
+//! données produites à la main avec un Long sont tolérées.
 
 use mc_anvil::nbt::Tag;
 
@@ -30,8 +37,9 @@ pub struct JavaTick {
     pub z: i32,
     /// `i` : "minecraft:fire", "minecraft:water"…
     pub id: String,
-    /// `t` : échéance absolue (game time Java).
-    pub due: i64,
+    /// `t` : délai restant en ticks depuis la sauvegarde
+    /// (`triggerTick − gameTime`, comme `SavedTick`).
+    pub delay: i64,
     /// `p` : priorité 0..3.
     pub priority: i32,
     /// Compound NBT brut, conservé tel quel.
@@ -69,7 +77,7 @@ fn parse_tick(tag: &Tag, kind: JavaTickKind) -> Option<JavaTick> {
         y,
         z,
         id,
-        due: tag.get("t").map(due_of).unwrap_or(0),
+        delay: tag.get("t").map(due_of).unwrap_or(0),
         priority: tag.get("p").map(priority_of).unwrap_or(0),
         raw: tag.clone(),
     })
@@ -180,7 +188,7 @@ mod tests {
             "y monde hors bornes : {}",
             first.y
         );
-        assert!(first.due >= 0, "échéance négative : {}", first.due);
+        assert!(first.delay >= 0, "délai négatif : {}", first.delay);
         assert!(
             (0..=3).contains(&first.priority),
             "priorité hors 0..3 : {}",
@@ -228,16 +236,16 @@ mod tests {
         let ticks = parse_ticks(&data);
         assert_eq!(ticks.len(), 3);
 
-        assert_eq!(ticks[0].due, 42);
+        assert_eq!(ticks[0].delay, 42);
         assert_eq!(ticks[0].priority, 0);
         assert_eq!(ticks[0].kind, JavaTickKind::Block);
 
         assert_eq!(ticks[1].id, "minecraft:water");
-        assert_eq!(ticks[1].due, 0);
+        assert_eq!(ticks[1].delay, 0);
         assert_eq!(ticks[1].priority, 0);
 
         assert_eq!(ticks[2].kind, JavaTickKind::Fluid);
-        assert_eq!(ticks[2].due, 7_000);
+        assert_eq!(ticks[2].delay, 7_000);
         assert_eq!(ticks[2].priority, 3);
         assert_eq!(
             ticks[2].raw.get("i").and_then(|t| t.as_str()),
