@@ -63,11 +63,11 @@
 //   de particule dans `ParticleSystem`) ; `spawnDripParticle` consomme le RNG
 //   séparé des particules (`ParticleSystem::rng`) au lieu du RNG partagé de
 //   `Level.random` ;
-// - `BlockParticleOption` (`FALLING_DUST` de `BrushableBlock`/`FallingBlock`)
-//   et `DustColorTransitionOptions` (`SculkSensorBlock` actif) ne sont pas
-//   modélisés ; le voisin « face pleine » est approché par la boîte de
-//   collision (`is_face_full`) et `isCollisionShapeFullBlock` par
-//   `is_full_cube` ;
+// - `FALLING_DUST` (`FallingBlock.animateTick`, `BrushableBlock.animateTick`)
+//   et `DUST_COLOR_TRANSITION` (`SculkSensorBlock.animateTick` actif) sont
+//   portés (`ParticleKind::FallingDust`/`DustColorTransition`) ; le voisin
+//   « face pleine » est approché par la boîte de collision (`is_face_full`) et
+//   `isCollisionShapeFullBlock` par `is_full_cube` ;
 // - les gouttes suspendues (`Dripping*`) ne relâchent pas leur enfant
 //   `FALLING_*` à expiration ; `BubbleColumnUp`/`CurrentDown`/`ReversePortal`
 //   utilisent l'intégration balistique générique (pas de `move()` ni de
@@ -250,6 +250,74 @@ fn animate_tick(
     let name = crate::minecraft_data::block_name(block);
     let (x, y, z) = pos;
     let (fx, fy, fz) = (x as f32, y as f32, z as f32);
+
+    // `FallingBlock.animateTick` / `BrushableBlock.animateTick` : tirage 1/16,
+    // si le bloc du dessous est libre (`FallingBlock.isFree` = air/feu/fluide/
+    // remplaçable) → `FALLING_DUST` (`BlockParticleOption`) à
+    // `(x + rand, y - 0.05, z + rand)` (`ParticleUtils.spawnParticleBelow`).
+    if crate::entity::falling_block::is_falling_block(block)
+        || crate::world::block_entity::brushable::is_brushable_block(block)
+    {
+        if next_int(rng, 16) == 0 {
+            let below = world.get_state_world(x, y - 1, z);
+            if crate::entity::falling_block::is_free_block(block_of_state(below)) {
+                let d0 = fx as f64 + next_f64(rng);
+                let d1 = fy as f64 - 0.05;
+                let d2 = fz as f64 + next_f64(rng);
+                particles.spawn_falling_dust(
+                    block,
+                    Vector3::new(d0 as f32, d1 as f32, d2 as f32),
+                    Vector3::new(0.0, 0.0, 0.0),
+                );
+            }
+        }
+        return;
+    }
+    // `SculkSensorBlock.animateTick` (et `CalibratedSculkSensorBlock`) : en
+    // phase `ACTIVE`, `Direction.getRandom` (nextInt(6)) ; si la direction
+    // n'est ni UP ni DOWN, une `DUST_COLOR_TRANSITION` `SCULK_TO_REDSTONE`
+    // (`from = 3790560`, `to = 0xFF0000`) sur la face latérale :
+    // `d0 = x+0.5 + (stepX == 0 ? 0.5 - rand : stepX·0.6)`,
+    // `d1 = y+0.25`, `d2 = z+0.5 + (stepZ == 0 ? 0.5 - rand : stepZ·0.6)`,
+    // `yd = nextFloat · 0.04`.
+    if crate::world::block_entity::sculk_sensor::is_any_sensor_block(block) {
+        if crate::world::block_entity::sculk_sensor::phase_of(state)
+            == crate::world::block_entity::sculk_sensor::SculkSensorPhase::Active
+        {
+            // Ordre `Direction.values()` : DOWN, UP, NORTH, SOUTH, WEST, EAST.
+            let dir = next_int(rng, 6);
+            if dir < 2 {
+                return;
+            }
+            let (sx, sz) = match dir {
+                2 => (0.0, -1.0),
+                3 => (0.0, 1.0),
+                4 => (-1.0, 0.0),
+                _ => (1.0, 0.0),
+            };
+            let d0 = fx as f64 + 0.5
+                + if sx == 0.0 {
+                    0.5 - next_f64(rng)
+                } else {
+                    sx * 0.6
+                };
+            let d1 = fy as f64 + 0.25;
+            let d2 = fz as f64 + 0.5
+                + if sz == 0.0 {
+                    0.5 - next_f64(rng)
+                } else {
+                    sz * 0.6
+                };
+            let d3 = next_f32(rng) as f64 * 0.04;
+            particles.spawn_dust_color_transition(
+                Vector3::new(d0 as f32, d1 as f32, d2 as f32),
+                Vector3::new(0.0, d3 as f32, 0.0),
+                3_790_560,
+                0xFF0000,
+            );
+        }
+        return;
+    }
 
     // `LeavesBlock.animateTick` : sous la pluie (`isRainingAt(pos.above())`),
     // tirage 1/15 ; si le bloc dessous n'occulte pas ou que sa face du dessus
@@ -1921,6 +1989,106 @@ mod tests {
         assert!((p.position.y - (200.0 - 0.05)).abs() < 1e-4);
         assert!((p.position.x - 2.0).abs() <= 1.0 + 1e-4);
         assert!((p.position.z - 2.0).abs() <= 1.0 + 1e-4);
+    }
+
+    /// `FallingBlock.animateTick` : 1/16, uniquement si le bloc dessous est
+    /// libre ; `BrushableBlock` (sable suspect) émet aussi `FALLING_DUST`.
+    #[test]
+    fn bloc_tombant_et_brushable_emettent_falling_dust() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut world = World::with_seed(51);
+        world.get_or_create_chunk(0, 0);
+        world.set_block_world(2, 79, 2, crate::world::chunk::BLOCK_AIR);
+        world.set_block_world(4, 79, 4, crate::world::chunk::BLOCK_AIR);
+        let sand_id = crate::minecraft_data::id_by_name("sand").unwrap();
+        let sand = etat_de("sand", &[]);
+        let stone = etat_de("stone", &[]);
+        let mut ps = ParticleSystem::new(51);
+        let mut rng = 51u32;
+        let mut emitted = false;
+        for _ in 0..120 {
+            animate_tick(&world, &mut ps, &mut rng, sand, (2, 80, 2), &mut Vec::new());
+            if !ps.is_empty() {
+                emitted = true;
+                break;
+            }
+        }
+        assert!(emitted, "sable sur air : poussière attendue");
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::FallingDust { block_id: sand_id });
+        assert!((p.position.y - (80.0 - 0.05)).abs() < 1e-4);
+        assert!((p.position.x - 2.0).abs() <= 1.0 + 1e-4);
+        assert!((p.position.z - 2.0).abs() <= 1.0 + 1e-4);
+        assert_eq!(p.velocity, Vector3::new(0.0, 0.0, 0.0));
+
+        // Bloc dessous non libre : aucune poussière.
+        world.set_block_world(2, 79, 2, stone);
+        let mut ps = ParticleSystem::new(52);
+        let mut rng = 52u32;
+        for _ in 0..200 {
+            animate_tick(&world, &mut ps, &mut rng, sand, (2, 80, 2), &mut Vec::new());
+        }
+        assert!(ps.is_empty(), "sable sur pierre : rien");
+
+        // Sable suspect (`BrushableBlock`).
+        let suspicious_id = crate::minecraft_data::id_by_name("suspicious_sand").unwrap();
+        let suspicious = etat_de("suspicious_sand", &[]);
+        let mut ps = ParticleSystem::new(53);
+        let mut rng = 53u32;
+        let mut emitted = false;
+        for _ in 0..120 {
+            animate_tick(&world, &mut ps, &mut rng, suspicious, (4, 80, 4), &mut Vec::new());
+            if !ps.is_empty() {
+                emitted = true;
+                break;
+            }
+        }
+        assert!(emitted, "sable suspect : poussière attendue");
+        assert_eq!(
+            ps.particles[0].kind,
+            ParticleKind::FallingDust { block_id: suspicious_id }
+        );
+    }
+
+    /// `SculkSensorBlock.animateTick` : en phase active, direction horizontale
+    /// tirée par `nextInt(6)` (UP/DOWN écartés), `DUST_COLOR_TRANSITION`
+    /// `SCULK_TO_REDSTONE` à `y + 0.25` avec `yd = nextFloat·0.04`.
+    #[test]
+    fn capteur_sculk_actif_emet_transition_de_couleur() {
+        let world = World::with_seed(54);
+        let active = etat_de(
+            "sculk_sensor",
+            &[("sculk_sensor_phase", "active")],
+        );
+        let mut ps = ParticleSystem::new(54);
+        let mut rng = 54u32;
+        let mut emitted = false;
+        for _ in 0..80 {
+            animate_tick(&world, &mut ps, &mut rng, active, (3, 40, 5), &mut Vec::new());
+            if !ps.is_empty() {
+                emitted = true;
+                break;
+            }
+        }
+        assert!(emitted, "capteur actif : poussière attendue");
+        let p = &ps.particles[0];
+        assert!(matches!(p.kind, ParticleKind::DustColorTransition { .. }));
+        assert!((p.position.y - 40.25).abs() < 1e-4);
+        assert!(p.position.x >= 2.9 && p.position.x <= 4.1, "x={}", p.position.x);
+        assert!(p.position.z >= 4.9 && p.position.z <= 6.1, "z={}", p.position.z);
+        assert!(p.velocity.x == 0.0 && p.velocity.z == 0.0);
+        assert!(p.velocity.y >= 0.0 && p.velocity.y < 0.04);
+
+        let inactive = etat_de(
+            "sculk_sensor",
+            &[("sculk_sensor_phase", "inactive")],
+        );
+        let mut ps = ParticleSystem::new(55);
+        let mut rng = 55u32;
+        for _ in 0..80 {
+            animate_tick(&world, &mut ps, &mut rng, inactive, (3, 40, 5), &mut Vec::new());
+        }
+        assert!(ps.is_empty(), "capteur inactif : rien");
     }
 
     fn leaf_block_id() -> u16 {

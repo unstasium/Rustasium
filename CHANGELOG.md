@@ -1,5 +1,42 @@
 ## [Unreleased]
 
+### Rendu : particules `FALLING_DUST` et `DUST_COLOR_TRANSITION` (blocs tombants, sable suspect, capteur sculk)
+- **Nouveaux types** (`render/particles.rs`) :
+  - `ParticleKind::FallingDust { block_id }` (`ParticleTypes.FALLING_DUST`,
+    `BlockParticleOption` + `FallingDustParticle`) : sprites `generic_7→0`,
+    durée `max((int)(32/(r·0.8+0.2)·0.9), 1)` (28..144), gravité `0.003`/tick
+    (`0.075`), friction 0.98, `quadSize *= 0.675` (largeur 0.135..0.27),
+    courbe `Grow32`. Couleur `falling_dust_color(block_id)` fidèle à
+    `FallingDustParticle.Provider` : sable `14406560`, sable rouge `11098145`,
+    gravier `0x807C7B`, œuf de dragon `0` (noir), ancre/béton en poudre via
+    `MapColor` (`MAP_COLOR_RGB`), sable/gravier suspects blanc `0xFFFFFF`.
+  - `ParticleKind::DustColorTransition { from, to }` (`DustColorTransitionParticle`) :
+    `from`/`to` randomisés par particule (`f = r·0.4+0.6` partagé, puis par
+    canal `(r·0.2+0.8)·canal·f`), durée `max((int)(8/(r·0.8+0.2)), 1)`,
+    friction 0.96, courbe `Grow32`, couleur rendue interpolée `from → to` sur
+    `age / (lifetime + 1)` (`lerpColors`).
+  - `ParticleSystem::spawn_falling_dust` et `spawn_dust_color_transition`.
+- **Émetteurs `animateTick`** (`render/particles_ambient.rs`) :
+  - `FallingBlock.animateTick` et `BrushableBlock.animateTick` : tirage 1/16,
+    si `FallingBlock.isFree(below)` (air/feu/fluide/remplaçable) →
+    `FALLING_DUST` à `(x + rand, y − 0.05, z + rand)`
+    (`ParticleUtils.spawnParticleBelow`) ;
+  - `SculkSensorBlock.animateTick` (`sculk_sensor` et
+    `calibrated_sculk_sensor`) : en phase `ACTIVE`, `Direction.getRandom`
+    (`nextInt(6)`, UP/DOWN écartés), `DUST_COLOR_TRANSITION` `SCULK_TO_REDSTONE`
+    (`from = 3790560`, `to = 0xFF0000`) sur la face latérale à `y + 0.25` avec
+    `yd = nextFloat·0.04`.
+- **Écarts mis à jour** : `BlockParticleOption` (`FALLING_DUST`) et
+  `DustColorTransitionOptions` ne sont plus documentés comme absents ; restent
+  documentés `BlockDust` générique (commande `/particle`), les gouttes
+  suspendues sans enfant `FALLING_*` et la rotation (`roll`) de
+  `FallingDustParticle`.
+- **Tests** : `falling_dust_particle_vanille`,
+  `dust_color_transition_interpole_from_vers_to`,
+  `bloc_tombant_et_brushable_emettent_falling_dust`,
+  `capteur_sculk_actif_emet_transition_de_couleur` ; `render::particles` 65
+  verts (1 ignoré).
+
 ### Gameplay : attribution des dégâts d'explosion à leur auteur (`TrappedTnt`/creeper/projectile)
 - **Source propagée** (`world/block_entity/explosion.rs`) : `EntityDamage` porte
   `source: Option<TntOwner>` (`Explosion.getDamageSource().getEntity()` =

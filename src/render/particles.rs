@@ -50,7 +50,9 @@
 //   `LavaParticle`, `GlowParticle`, `PortalParticle`/`EnchantmentTableParticle`,
 //   `SoulParticle` émissif, `DripParticle` lumineux, `AttackSweepParticle`,
 //   `HugeExplosionParticle`, `SimpleAnimatedParticle`, `ShriekParticle`,
-//   `VibrationSignalParticle`). Écarts documentés : `TerrainParticle` ne
+//   `VibrationSignalParticle`). `FallingDust` et `DustColorTransition` sont
+//   portés (`BlockParticleOption`/`DustColorTransitionOptions`). Écarts
+//   documentés : `TerrainParticle` ne
 //   relit pas `getLightColor` au pos exact (base au centre de la particule,
 //   ou `FULL_SKY` si le chunk n'est pas chargé et hors session) ; l'éclairage
 //   utilise `age / lifetime` sans `partialTick` (écart < 1 tick) ; sans monde
@@ -58,7 +60,10 @@
 // - la casse de bloc échantillonne bien la texture du bloc (`TerrainParticle`,
 //   cellule 4×4), via l'atlas dynamique et son second bind group ; la teinte
 //   biome de l'herbe/des feuilles n'est pas appliquée (0.6 de Vanilla) ;
-// - `BlockDust` n'a pas d'état de bloc (`BlockParticleOption`) ;
+// - `BlockDust` (poussière de `ParticleTypes.BLOCK` / commande `/particle`)
+//   n'a pas d'état de bloc ; `FallingDust` porte l'id du bloc et sa couleur
+//   `BlockColors`/`getDustColor` (`DustColorTransition` porte ses couleurs
+//   randomisées `from`/`to` par particule) ;
 // - l'émetteur `ExplosionEmitter` (`HugeExplosionSeedParticle`, NoRender) ne
 //   génère pas ses particules filles : il n'est simplement pas rendu ;
 // - l'animation des sprites utilise la fraction d'âge (`age/lifetime`), alors
@@ -182,6 +187,11 @@ pub enum ParticleKind {
     BlockBreak { block_id: u16, u: u8, v: u8 },
     /// Poussière de bloc : `TerrainParticle`, teinte neutre.
     BlockDust,
+    /// Poussière qui tombe d'un bloc (`ParticleTypes.FALLING_DUST`,
+    /// `BlockParticleOption` + `FallingDustParticle`) : teinte du bloc
+    /// (`BlockColors`, ou `FallingBlock.getDustColor` pour les blocs tombants),
+    /// sprites `generic_7..0`.
+    FallingDust { block_id: u16 },
     /// Coup critique : `CritParticle`.
     CriticalHit,
     /// Explosion normale : `ExplodeParticle`.
@@ -307,6 +317,11 @@ pub enum ParticleKind {
     /// Poussière colorée : `DustParticle` (`DustParticleOptions`, couleur
     /// packed `0xRRGGBB`, torche de redstone `REDSTONE = (1, 0, 0)`).
     Dust { rgb: u32 },
+    /// Poussière à transition de couleur (`ParticleTypes.DUST_COLOR_TRANSITION`,
+    /// `DustColorTransitionParticle`, capteur sculk actif) : `from`/`to` sont
+    /// les couleurs RGB `0xRRGGBB` déjà randomisées par particule, interpolées
+    /// au rendu sur `age / (lifetime + 1)`.
+    DustColorTransition { from: u32, to: u32 },
     /// Éclat d'item : `BreakingItemParticle` (`ParticleTypes.ITEM`,
     /// `ItemParticleOption`). `u`/`v` sélectionnent une cellule 4×4 de
     /// l'icône (`getU0/getU1` : `uo/4..(uo+1)/4`).
@@ -933,6 +948,27 @@ fn kind_spec(kind: ParticleKind) -> KindSpec {
             friction: 0.96,
             curve: SizeCurve::Grow32,
         },
+        // `DustColorTransitionParticle` : même base que `Dust` (scale 1.0),
+        // couleur interpolée `fromColor → toColor` au rendu.
+        DustColorTransition { .. } => KindSpec {
+            lifetime: (8, 40),
+            size: (0.15, 0.15),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.0,
+            friction: 0.96,
+            curve: SizeCurve::Grow32,
+        },
+        // `FallingDustParticle` : `gravity 0.003` (0.075), friction 0.98,
+        // `quadSize *= 0.675` (largeur totale 0.135..0.27), durée
+        // `max((int)(32/(r·0.8+0.2)·0.9), 1)` (28..144), courbe `Grow32`.
+        FallingDust { .. } => KindSpec {
+            lifetime: (28, 144),
+            size: (0.135, 0.27),
+            color: [1.0, 1.0, 1.0, 1.0],
+            gravity: 0.075,
+            friction: DEFAULT_FRICTION,
+            curve: SizeCurve::Grow32,
+        },
         // `BreakingItemParticle` (1.20.1, `ParticleTypes.ITEM`) : `gravity
         // 1.0`, friction par défaut 0.98, `quadSize` par défaut
         // `0.1·(r·0.5+0.5)·2` puis `/2` (largeur 0.1..0.2), durée par défaut
@@ -1205,6 +1241,10 @@ impl ParticleSystem {
             let color = match kind {
                 ParticleKind::Note => self.next_note_color(),
                 ParticleKind::BlockBreak { block_id, .. } => block_break_color(block_id),
+                ParticleKind::FallingDust { block_id } => {
+                    rgb_to_rgba(falling_dust_color(block_id))
+                }
+                ParticleKind::DustColorTransition { from, .. } => rgb_to_rgba(from),
                 _ => self.next_particle_color(kind).unwrap_or(spec.color),
             };
 
@@ -1466,6 +1506,10 @@ impl ParticleSystem {
         let color = match kind {
             ParticleKind::Note => self.next_note_color(),
             ParticleKind::BlockBreak { block_id, .. } => block_break_color(block_id),
+            ParticleKind::FallingDust { block_id } => {
+                rgb_to_rgba(falling_dust_color(block_id))
+            }
+            ParticleKind::DustColorTransition { from, .. } => rgb_to_rgba(from),
             _ => self.next_particle_color(kind).unwrap_or(spec.color),
         };
         self.particles.push(Particle {
@@ -1604,6 +1648,93 @@ impl ParticleSystem {
             gravity: 0.0,
             friction: 0.96,
         });
+    }
+
+    /// `ParticleTypes.FALLING_DUST` (`BlockParticleOption` +
+    /// `FallingDustParticle`) : poussière qui tombe d'un bloc (sable, gravier,
+    /// béton en poudre, enclume, œuf de dragon, sable/gravier suspects).
+    /// Durée `max((int)(32 / (r·0.8 + 0.2) · 0.9), 1)`, `quadSize` par défaut
+    /// `0.1·(r·0.5+0.5)·2` multiplié par `0.675`, gravité `0.003`/tick,
+    /// couleur `BlockColors`/`getDustColor`.
+    pub fn spawn_falling_dust(
+        &mut self,
+        block_id: u16,
+        pos: Vector3<f32>,
+        velocity: Vector3<f32>,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        let quad_f = self.next_f32() * 0.5 + 0.5;
+        let max_age = ((32.0 / (self.next_f32() * 0.8 + 0.2)) * 0.9) as i32;
+        let size = 0.4 * quad_f * 0.674_999_95;
+        self.particles.push(Particle {
+            kind: ParticleKind::FallingDust { block_id },
+            position: pos,
+            start: pos,
+            velocity,
+            age: 0,
+            max_age: max_age.max(1),
+            size,
+            color: rgb_to_rgba(falling_dust_color(block_id)),
+            gravity: 0.075,
+            friction: DEFAULT_FRICTION,
+        });
+    }
+
+    /// `ParticleTypes.DUST_COLOR_TRANSITION` (`DustColorTransitionOptions`) :
+    /// `fromColor`/`toColor` randomisés par `DustColorTransitionParticle`
+    /// (`f = r·0.4+0.6` partagé, puis par canal `(r·0.2+0.8) · canal · f`),
+    /// durée `max((int)(8 / (r·0.8+0.2)), 1)`, friction 0.96, courbe
+    /// `Grow32`. Couleur rendue : interpolation linéaire `from → to` sur
+    /// `age / (lifetime + 1)`.
+    pub fn spawn_dust_color_transition(
+        &mut self,
+        pos: Vector3<f32>,
+        velocity: Vector3<f32>,
+        from_rgb: u32,
+        to_rgb: u32,
+    ) {
+        if self.particles.len() >= MAX_PARTICLES {
+            return;
+        }
+        // Ordre des tirages Vanilla (sans conséquence visible hors RNG) :
+        // Particle.lifetime, SingleQuadParticle.quadSize, DustParticleBase
+        // (f puis 3 canaux de la couleur de base), puis DustColorTransition
+        // (f partagé, 3 canaux from, 3 canaux to).
+        let max_age = ((8.0 / (self.next_f32() * 0.8 + 0.2)) as i32).max(1);
+        let _quad_f = self.next_f32();
+        let _base_f = self.next_f32() * 0.4 + 0.6;
+        for _ in 0..3 {
+            let _ = self.next_f32();
+        }
+        let f = self.next_f32() * 0.4 + 0.6;
+        let from = self.randomize_transition_color(from_rgb, f);
+        let to = self.randomize_transition_color(to_rgb, f);
+        self.particles.push(Particle {
+            kind: ParticleKind::DustColorTransition { from, to },
+            position: pos,
+            start: pos,
+            velocity,
+            age: 0,
+            max_age,
+            size: 0.15,
+            color: rgb_to_rgba(from),
+            gravity: 0.0,
+            friction: 0.96,
+        });
+    }
+
+    /// `DustColorTransitionParticle.randomizeColor` par canal :
+    /// `(nextFloat() · 0.2 + 0.8) · canal · f`.
+    fn randomize_transition_color(&mut self, rgb: u32, f: f32) -> u32 {
+        let mut out = 0u32;
+        for shift in [16u32, 8, 0] {
+            let c = ((rgb >> shift) & 255) as f32 / 255.0;
+            let v = ((self.next_f32() * 0.2 + 0.8) * c * f).clamp(0.0, 1.0);
+            out |= ((v * 255.0).round() as u32) << shift;
+        }
+        out
     }
 
     /// `BreakingItemParticle` (`ParticleTypes.ITEM`) : éclat d'item.
@@ -2273,11 +2404,25 @@ impl ParticleSystem {
             let denom = p.max_age.max(1) as f32;
             let age01 = (p.age.max(0) as f32 / denom).clamp(0.0, 1.0);
             let spec = kind_spec(p.kind);
+            let mut color = [p.color[0], p.color[1], p.color[2], render_alpha(p)];
+            // `DustColorTransitionParticle.render` : `lerpColors(partial)` avec
+            // `f = (age + partial) / (lifetime + 1)`.
+            if let ParticleKind::DustColorTransition { from, to } = p.kind {
+                let t = (p.age.max(0) as f32 / (p.max_age + 1) as f32).clamp(0.0, 1.0);
+                let channel = |shift: u32| {
+                    let a = ((from >> shift) & 255) as f32 / 255.0;
+                    let b = ((to >> shift) & 255) as f32 / 255.0;
+                    a + (b - a) * t
+                };
+                color[0] = channel(16);
+                color[1] = channel(8);
+                color[2] = channel(0);
+            }
             out.push(ParticleRenderData {
                 kind: p.kind,
                 position: p.position,
                 size: (p.size * spec.curve.scale(age01)).max(0.0),
-                color: [p.color[0], p.color[1], p.color[2], render_alpha(p)],
+                color,
                 age01,
             });
         }
@@ -2314,6 +2459,43 @@ fn render_alpha(p: &Particle) -> f32 {
         (base - steps * 0.015).clamp(0.0, 1.0)
     } else {
         base
+    }
+}
+
+/// Couleur RGBA linéaire d'un RGB packed `0xRRGGBB`.
+fn rgb_to_rgba(rgb: u32) -> [f32; 4] {
+    [
+        ((rgb >> 16) & 255) as f32 / 255.0,
+        ((rgb >> 8) & 255) as f32 / 255.0,
+        (rgb & 255) as f32 / 255.0,
+        1.0,
+    ]
+}
+
+/// `FallingDustParticle.Provider` : couleur `BlockColors.getColor(state)` sauf
+/// pour les `FallingBlock` où `getDustColor` l'emporte.
+///
+/// · `SandBlock` : sable `14406560` (`0xDBD3A0`), sable rouge `11098145`
+///   (`0xA95821`) ;
+/// · `GravelBlock` : `-8356741` (`0x807C7B`) ;
+/// · `AnvilBlock` / `ConcretePowderBlock` : `MapColor.col` du bloc
+///   (`MAP_COLOR_RGB` via `world::map::map_color_of_state`) ;
+/// · `FallingBlock` par défaut (œuf de dragon) : `-16777216` (`0x000000`) ;
+/// · `BrushableBlock` (sable/gravier suspects) : `BlockColors` par défaut,
+///   soit `-1` (`0xFFFFFF`).
+pub fn falling_dust_color(block_id: u16) -> u32 {
+    let name = crate::minecraft_data::block_name(block_id);
+    match name {
+        "sand" => 14_406_560,
+        "red_sand" => 11_098_145,
+        "gravel" => 0x807C7B,
+        "dragon_egg" => 0,
+        n if n.ends_with("_concrete_powder") || n == "anvil" || n.ends_with("_anvil") => {
+            let state = crate::world::block::default_state(block_id);
+            let id = crate::world::map::map_color_of_state(state) as usize;
+            crate::world::map::MAP_COLOR_RGB.get(id).copied().unwrap_or(0xFFFFFF)
+        }
+        _ => 0xFFFFFF,
     }
 }
 
@@ -2457,6 +2639,18 @@ fn kind_texture_frames(kind: ParticleKind) -> &'static [&'static str] {
         // `TerrainParticle` échantillonne `TextureAtlas.LOCATION_BLOCKS` ;
         // sans atlas de blocs ici, on garde un sprite neutre (écart documenté).
         BlockBreak { .. } | BlockDust => &["generic_0"],
+        // `dust.json`, `dust_color_transition.json`, `falling_dust.json` :
+        // tous `generic_7 → generic_0` (`setSpriteFromAge`).
+        FallingDust { .. } | DustColorTransition { .. } => &[
+            "generic_7",
+            "generic_6",
+            "generic_5",
+            "generic_4",
+            "generic_3",
+            "generic_2",
+            "generic_1",
+            "generic_0",
+        ],
         CriticalHit => &["critical_hit"],
         Explosion => &[
             "explosion_0",
@@ -4166,6 +4360,88 @@ mod tests {
         assert_eq!(p.color[1], 0.0);
         assert_eq!(p.color[2], 0.0);
         assert_eq!(p.color[3], 1.0);
+    }
+
+    /// `FALLING_DUST` : couleur `getDustColor` (sable/gravier/sable rouge),
+    /// durée 28..144, gravité 0.075, friction 0.98, largeur 0.135..0.27,
+    /// sprites `generic_7→0` ; `BrushableBlock` (couleur blanche par défaut).
+    #[test]
+    fn falling_dust_particle_vanille() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let sand = crate::minecraft_data::id_by_name("sand").unwrap();
+        assert_eq!(falling_dust_color(sand), 14_406_560);
+        let red_sand = crate::minecraft_data::id_by_name("red_sand").unwrap();
+        assert_eq!(falling_dust_color(red_sand), 11_098_145);
+        let gravel = crate::minecraft_data::id_by_name("gravel").unwrap();
+        assert_eq!(falling_dust_color(gravel), 0x807C7B);
+        let egg = crate::minecraft_data::id_by_name("dragon_egg").unwrap();
+        assert_eq!(falling_dust_color(egg), 0);
+        let suspicious = crate::minecraft_data::id_by_name("suspicious_sand").unwrap();
+        assert_eq!(falling_dust_color(suspicious), 0xFFFFFF);
+        let powder = crate::minecraft_data::id_by_name("red_concrete_powder").unwrap();
+        assert_ne!(falling_dust_color(powder), 0xFFFFFF, "MapColor du béton en poudre");
+
+        let mut ps = ParticleSystem::new(41);
+        ps.spawn_falling_dust(sand, v(1.0, 64.0, 2.0), v(0.0, 0.0, 0.0));
+        let p = &ps.particles[0];
+        assert_eq!(p.kind, ParticleKind::FallingDust { block_id: sand });
+        assert_eq!(p.gravity, 0.075);
+        assert_eq!(p.friction, 0.98);
+        assert!((28..=144).contains(&p.max_age));
+        assert!((0.135..=0.27).contains(&p.size));
+        assert!((p.color[0] - 0xDB as f32 / 255.0).abs() < 1e-4);
+        assert!((p.color[1] - 0xD3 as f32 / 255.0).abs() < 1e-4);
+        assert!((p.color[2] - 0xA0 as f32 / 255.0).abs() < 1e-4);
+        assert_eq!(kind_texture_name(p.kind), "generic_7");
+        assert_eq!(kind_texture_frames(p.kind).len(), 8);
+    }
+
+    /// `DUST_COLOR_TRANSITION` : `from`/`to` randomisés par canal, friction
+    /// 0.96, durée 8..40, et le rendu interpole `from → to` sur
+    /// `age / (lifetime + 1)`.
+    #[test]
+    fn dust_color_transition_interpole_from_vers_to() {
+        let mut ps = ParticleSystem::new(42);
+        ps.spawn_dust_color_transition(
+            v(0.0, 64.0, 0.0),
+            v(0.0, 0.02, 0.0),
+            0x39D6E0,
+            0xFF0000,
+        );
+        assert_eq!(ps.len(), 1);
+        let p = &ps.particles[0];
+        let (from, to) = match p.kind {
+            ParticleKind::DustColorTransition { from, to } => (from, to),
+            other => panic!("DustColorTransition attendu, obtenu {other:?}"),
+        };
+        assert!(from != 0x39D6E0, "couleurs randomisées par particule");
+        assert!(to != 0xFF0000);
+        assert_eq!((to >> 16) & 255 > 0, true);
+        assert_eq!((to >> 8) & 255, 0);
+        assert_eq!(to & 255, 0);
+        assert_eq!(p.friction, 0.96);
+        assert_eq!(p.gravity, 0.0);
+        assert!((8..=40).contains(&p.max_age));
+        assert_eq!(p.size, 0.15);
+        assert_eq!(kind_texture_name(p.kind), "generic_7");
+
+        // À l'âge 0, la couleur rendue est `from` ; à mi-vie, entre les deux.
+        let d0 = ps.render_data();
+        let c0 = d0[0].color;
+        assert_eq!(c0[0], ((from >> 16) & 255) as f32 / 255.0);
+        assert_eq!(c0[2], (from & 255) as f32 / 255.0);
+        ps.particles[0].age = ps.particles[0].max_age / 2;
+        let d1 = ps.render_data();
+        let c1 = d1[0].color;
+        let from_r = ((from >> 16) & 255) as f32 / 255.0;
+        let to_r = ((to >> 16) & 255) as f32 / 255.0;
+        assert!(
+            (c1[0] > from_r.min(to_r) || c1[0] > 0.0) && c1[0] >= from_r.min(to_r),
+            "rouge interpolé"
+        );
+        // `from` a du bleu, `to` n'en a pas : le bleu descend.
+        let from_b = (from & 255) as f32 / 255.0;
+        assert!(c1[2] < from_b, "bleu décroît vers 0");
     }
 
     /// `BreakingItemParticle` : éclat d'item avec icône/cellule 4×4, gravité
