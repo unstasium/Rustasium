@@ -2891,6 +2891,31 @@ impl World {
         FULL_SKY
     }
 
+    /// Bloc, état et lumière d'une position monde lus sous **un seul verrou**
+    /// de chunk (un seul hachage). Utilisé par le rendu des block entities et
+    /// des décorations, qui lisait auparavant bloc, état et lumière par trois
+    /// appels distincts (`get_block_world` + `get_state_world` +
+    /// `get_light_world`). Hors bornes verticales / chunk absent : air, état 0,
+    /// `FULL_SKY`, comme les accesseurs séparés.
+    pub fn block_state_light_world(&self, x: i32, y: i32, z: i32) -> (u16, u16, u8) {
+        use crate::world::chunk::light::FULL_SKY;
+        let chunk_x = x.div_euclid(CHUNK_SIZE_X as i32);
+        let chunk_z = z.div_euclid(CHUNK_SIZE_Z as i32);
+        let lx = x.rem_euclid(CHUNK_SIZE_X as i32) as usize;
+        let lz = z.rem_euclid(CHUNK_SIZE_Z as i32) as usize;
+        if let Some(chunk_arc) = self.chunks.get(&(chunk_x, chunk_z)) {
+            if let Ok(chunk) = chunk_arc.lock() {
+                if y >= 0 && (y as usize) < CHUNK_SIZE_Y {
+                    let (state, block) = chunk.get_state_and_block(lx, y as usize, lz);
+                    let light = chunk.get_light(lx, y as usize, lz);
+                    return (block, state, light);
+                }
+                return (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY);
+            }
+        }
+        (crate::world::chunk::BLOCK_AIR, 0, FULL_SKY)
+    }
+
     /// Obtient la hauteur du terrain à une position monde (X, Z) : hauteur
     /// Vanilla de la dimension (`getBaseHeight`), repli FBM historique.
     ///
@@ -6260,6 +6285,36 @@ mod tests {
             }
         }
         assert!(nonempty > 0, "le terrain 3×3 a des sections non vides");
+    }
+
+    /// `block_state_light_world` donne exactement les mêmes bloc, état et
+    /// lumière que les trois accesseurs séparés (chunk chargé, chunk absent,
+    /// y hors bornes).
+    #[test]
+    fn bloc_etat_lumiere_groupe_equivaut_aux_accesseurs() {
+        let mut world = World::with_seed(5);
+        world.get_or_create_chunk(0, 0);
+        world.set_block_world(3, 70, 4, crate::world::chunk::BLOCK_STONE);
+        let cases = [
+            (3, 70, 4),
+            (0, 0, 0),
+            (15, 383, 15),
+            (3, -1, 4),
+            (3, 400, 4),
+            (40, 70, 40),
+        ];
+        for (x, y, z) in cases {
+            let separate = (
+                world.get_block_world(x, y, z),
+                world.get_state_world(x, y, z),
+                world.get_light_world(x, y, z),
+            );
+            assert_eq!(
+                world.block_state_light_world(x, y, z),
+                separate,
+                "position ({x},{y},{z})"
+            );
+        }
     }
 
     /// **Bench (ignoré)** : accès `get_state_world` / `get_block_world` sur

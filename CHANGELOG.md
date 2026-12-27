@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur de rendu : lecture groupée bloc+état+lumière des block entities
+- **`World::block_state_light_world`** (`world/world.rs`) : un seul hachage
+  de chunk et un seul verrou donnent `(bloc, état, lumière)` ; équivalent exact
+  des trois accesseurs séparés (chunk absent et `y` hors bornes → air / 0 /
+  `FULL_SKY`).
+- **Block entities** (`app/frame.rs`) : `build_block_entity_render_data_partial`
+  ne fait plus 3 lectures monde par entrée ; le partenaire de double coffre
+  compare l'id de bloc (plus de `block_name`), la lumière des deux moitiés vient
+  de la lecture groupée. `build_piston_render_data` lit état + lumière du
+  piston/des blocs tirés en une passe, et la boucle des coffres de l'End fait
+  de même. `build_end_portal_render_data` sort immédiatement si
+  `portal_chunks` est vide.
+- **Mesure reproductible** (`bench_block_entity_lookup_groupe`, ignoré) :
+  1024 lectures séparées 0,028 ms vs groupées 0,010 ms (×2,91, même poste).
+- **Tests** : `bloc_etat_lumiere_groupe_equivaut_aux_accesseurs` (6 cas dont
+  hors bornes/absent), `app::frame::tests` 14 verts.
 ### Moteur LOD : mémoires des colonnes compacte et éviction en masse
 - **Capacités du `MeshBuilder`** (`world/lod.rs`) : l'indice de réservation
   passe de `cells × 16` sommets (`cells × 32` indices) à `cells × 4` sommets

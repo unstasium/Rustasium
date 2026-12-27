@@ -292,6 +292,11 @@ fn build_end_portal_render_data(
     use crate::render::block_entity as rb;
     use crate::world::chunk::Face;
 
+    // Aucun chunk connu ne contient de portail/passerelle : sortie immédiate
+    // sans allocation ni lecture de tables de blocs.
+    if world.portal_chunks.is_empty() {
+        return Vec::new();
+    }
     let portal_id = crate::world::block::portal::end_portal_block_id();
     let gateway_id = crate::world::block::portal::end_gateway_block_id();
     let mut out = Vec::new();
@@ -401,7 +406,16 @@ fn build_block_entity_render_data_partial(
     let mut out = Vec::new();
     for (pos, be) in snapshot {
         let (x, y, z) = *pos;
-        let block = world.map(|w| w.get_block_world(x, y, z));
+        // Bloc + état + lumière sous un seul verrou de chunk (au lieu de
+        // trois hachages/verrous `get_block_world`/`get_state_world`/
+        // `get_light_world` par block entity et par frame).
+        let (block, state, light) = match world {
+            Some(w) => {
+                let (id, st, li) = w.block_state_light_world(x, y, z);
+                (Some(id), st, li)
+            }
+            None => (None, 0, crate::world::chunk::light::FULL_SKY),
+        };
         let name = block
             .map(crate::minecraft_data::block_name)
             .unwrap_or_default();
@@ -420,7 +434,6 @@ fn build_block_entity_render_data_partial(
             }
         }
 
-        let state = world.map(|w| w.get_state_world(x, y, z)).unwrap_or(0);
         let position = [x as f32, y as f32, z as f32];
         let (kind, yaw) = match be {
             wb::BlockEntity::Chest(c) => {
@@ -438,15 +451,12 @@ fn build_block_entity_render_data_partial(
                 // Même règle que `block_entity::chest::find_partner` : la paire
                 // se forme uniquement sur l'axe X (les tonneaux/coffres
                 // voisins en Z ne doivent pas être fusionnés au rendu).
+                let chest_id = block.unwrap_or(0);
                 let partner = world.and_then(|w| {
                     [(1, 0), (-1, 0)]
                         .into_iter()
                         .map(|(dx, dz)| (x + dx, y, z + dz))
-                        .find(|(px, py, pz)| {
-                            crate::minecraft_data::block_name(w.get_block_world(
-                                *px, *py, *pz,
-                            )) == name
-                        })
+                        .find(|(px, py, pz)| w.get_block_world(*px, *py, *pz) == chest_id)
                 });
                 if let Some(p) = partner {
                     if (x, z) < (p.0, p.2) {
@@ -463,7 +473,7 @@ fn build_block_entity_render_data_partial(
                                 position: [pp.0 as f32, pp.1 as f32, pp.2 as f32],
                                 yaw,
                                 light: world
-                                    .map(|w| w.get_light_world(pp.0, pp.1, pp.2))
+                                    .map(|w| w.block_state_light_world(pp.0, pp.1, pp.2).2)
                                     .unwrap_or(
                                         crate::world::chunk::light::FULL_SKY,
                                     ),
@@ -757,10 +767,9 @@ fn build_block_entity_render_data_partial(
             kind,
             position,
             yaw,
-            // Lightmap : lumière du bloc de la block entity.
-            light: world
-                .map(|w| w.get_light_world(x, y, z))
-                .unwrap_or(crate::world::chunk::light::FULL_SKY),
+            // Lightmap : lumière du bloc de la block entity (même lecture
+            // groupée que bloc/état ci-dessus).
+            light,
         });
     }
     // `end_portal`/`end_gateway` n'ont pas d'entrée dans le registre générique
@@ -794,7 +803,7 @@ fn build_piston_render_data(
         let progress = rp::render_progress(&moving, now, partial);
         let position =
             rp::render_position(pos, moving.facing, moving.extending, moving.head, progress);
-        let state = world.get_state_world(pos.0, pos.1, pos.2);
+        let (_, state, light) = world.block_state_light_world(pos.0, pos.1, pos.2);
         // `moving_piston[facing, type]` : le type (collant) n'est porté que par
         // l'état du bloc temporaire, la tête rétractée étant résolue en air.
         let sticky = crate::world::block::property(state, "type") == Some("sticky");
@@ -812,7 +821,7 @@ fn build_piston_render_data(
             },
             position,
             yaw: if moving.head { rp::head_yaw(moving.facing) } else { 0.0 },
-            light: world.get_light_world(pos.0, pos.1, pos.2),
+            light,
         });
         // Rétraction avec bloc tiré : le module pose **un seul**
         // `moving_piston` à `front` (le bloc tiré), alors que Vanilla anime
@@ -821,8 +830,9 @@ fn build_piston_render_data(
         // progression ; le cas sans bloc tiré porte déjà `head = true`.
         if !moving.head && !moving.extending {
             let base = moving.piston;
-            let base_name =
-                crate::minecraft_data::block_name(world.get_block_world(base.0, base.1, base.2));
+            let (base_id, _, base_light) =
+                world.block_state_light_world(base.0, base.1, base.2);
+            let base_name = crate::minecraft_data::block_name(base_id);
             if matches!(base_name, "piston" | "sticky_piston") {
                 let head_pos = rp::render_position(pos, moving.facing, false, true, progress);
                 out.push(rb::BlockEntityRenderData {
@@ -834,7 +844,7 @@ fn build_piston_render_data(
                     },
                     position: head_pos,
                     yaw: rp::head_yaw(moving.facing),
-                    light: world.get_light_world(base.0, base.1, base.2),
+                    light: base_light,
                 });
             }
         }
@@ -3233,14 +3243,14 @@ impl App {
                     // Coffre de l'Ender : `EnderChestBlockEntity.getOpenNess`
                     // (couvercle suivi hors registre, cf. `ender_chest.rs`).
                     for pos in crate::world::block_entity::ender_chest::lid_positions() {
-                        let id = world.get_block_world(pos.0, pos.1, pos.2);
+                        let (id, state, light) =
+                            world.block_state_light_world(pos.0, pos.1, pos.2);
                         if !crate::world::block_entity::ender_chest::is_ender_chest_block(id)
                         {
                             continue;
                         }
                         let lid_open =
                             crate::world::block_entity::ender_chest::lid_open_at(pos, partial);
-                        let state = world.get_state_world(pos.0, pos.1, pos.2);
                         let yaw = facing_yaw_degrees(
                             crate::world::block::property(state, "facing").unwrap_or("north"),
                         );
@@ -3268,7 +3278,7 @@ impl App {
                             },
                             position,
                             yaw,
-                            light: world.get_light_world(pos.0, pos.1, pos.2),
+                            light,
                         });
                     }
                 }
@@ -5313,6 +5323,45 @@ mod boss_bar_frame_tests {
         assert!(world.portal_chunks.contains(&(1, 0)));
         world.set_state_world(26, 100, 8, crate::world::block::default_state(0));
         assert!(!world.portal_chunks.contains(&(1, 0)));
+    }
+
+    /// **Bench (ignoré)** : lecture groupée bloc+état+lumière par block
+    /// entity (1 verrou de chunk) vs trois accesseurs séparés (3 verrous).
+    /// `cargo test --bin minecraft_rs --profile test bench_block_entity_lookup_groupe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_block_entity_lookup_groupe() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        let mut world = World::with_seed(11);
+        world.get_or_create_chunk(0, 0);
+        world.get_or_create_chunk(1, 0);
+        let positions: Vec<(i32, i32, i32)> = (0..1024)
+            .map(|i| ((i % 31) as i32, 64 + (i % 5) as i32, ((i / 31) % 31) as i32))
+            .collect();
+        let rounds = 200usize;
+        let mut acc = 0usize;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            for &(x, y, z) in &positions {
+                acc += world.get_block_world(x, y, z) as usize;
+                acc += world.get_state_world(x, y, z) as usize;
+                acc += world.get_light_world(x, y, z) as usize;
+            }
+        }
+        let sep_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            for &(x, y, z) in &positions {
+                let (b, st, li) = world.block_state_light_world(x, y, z);
+                acc += b as usize + st as usize + li as usize;
+            }
+        }
+        let grp_ms = t.elapsed().as_secs_f64() * 1000.0 / rounds as f64;
+        println!(
+            "[BE-LOOKUP] 1024 lectures : séparé {sep_ms:.3} ms, groupé {grp_ms:.3} ms              (gain ×{:.2}, acc={acc})",
+            sep_ms / grp_ms.max(1e-6)
+        );
+        assert!(grp_ms < sep_ms);
     }
 
     /// **Bench (ignoré)** : coût de `build_end_portal_render_data` sur 3 025
