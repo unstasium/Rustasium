@@ -8188,6 +8188,8 @@ impl App {
             remaining: 200,
             duration: 200,
         });
+        // `LivingEntity.startUsingItem` (pinceau) : ITEM_INTERACT_START.
+        self.emit_player_game_event(crate::world::game_event::GameEvent::ItemInteractStart);
         self.hand_main_height = 0.0;
         true
     }
@@ -8199,6 +8201,18 @@ impl App {
     /// `LivingEntity.startUsingItem`, 32 ticks ou 16 `fastFood`). Renvoie vrai
     /// si l'action démarre (le clic droit est consommé).
     pub fn try_use_item(&mut self) -> bool {
+        let was_using = self.player_health.use_item.is_some();
+        let result = self.try_use_item_inner();
+        // `LivingEntity.startUsingItem` : `gameEvent(ITEM_INTERACT_START)`
+        // quand une utilisation démarre réellement (pas pour les interactions
+        // consommées sans `useItem` : villageois, tonte, etc.).
+        if !was_using && self.player_health.use_item.is_some() {
+            self.emit_player_game_event(crate::world::game_event::GameEvent::ItemInteractStart);
+        }
+        result
+    }
+
+    fn try_use_item_inner(&mut self) -> bool {
         if self.player_health.use_item.is_some() {
             return false; // déjà en train d'utiliser un item (`isUsingItem`)
         }
@@ -8376,6 +8390,8 @@ impl App {
             // position du joueur (volume 1, pitch 1, source `PLAYERS`).
             if self.inventory.equip_held_armor() {
                 self.award_stat_item_used(stack);
+                // `LivingEntity.onEquipItem` : `gameEvent(GameEvent.EQUIP)`.
+                self.emit_player_game_event(crate::world::game_event::GameEvent::Equip);
                 if let (Some(a), Some(p)) = (&mut self.audio, &self.player) {
                     a.play_named(
                         crate::inventory::equip_sound_for_stack(stack),
@@ -9497,6 +9513,30 @@ impl App {
         }
     }
 
+    /// Émet un événement de jeu à la position du joueur (contexte
+    /// accroupi, sans état de bloc) pour les capteurs sculk / le Warden.
+    /// Verrou non bloquant : si le monde est déjà verrouillé par l'appelant,
+    /// l'événement est omis plutôt que de risquer un inter-blocage.
+    fn emit_player_game_event(&mut self, event: crate::world::game_event::GameEvent) {
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        let pos = [
+            player.position.x as f64,
+            player.position.y as f64,
+            player.position.z as f64,
+        ];
+        let sneaking = player.sneaking;
+        if let Ok(mut world) = self.world.try_lock() {
+            crate::world::game_event::emit(
+                &mut world,
+                event,
+                pos,
+                crate::world::game_event::GameEventContext::new(sneaking, None),
+            );
+        }
+    }
+
     /// `LivingEntity.completeUsingItem` (l.2945-2965) : joue
     /// `triggerItemUseEffects(useItem, 16)` (DRINK : son de boisson ; EAT :
     /// 16 éclats `ParticleTypes.ITEM` + son de repas), puis
@@ -9586,12 +9626,17 @@ impl App {
             // `player.awardStat(Stats.ITEM_USED.get(this))`.
             self.award_stat_item_used(stack);
             self.advancement_item_consumed_stack(stack, meta);
+            // `PotionItem.finishUsingItem` : `gameEvent(GameEvent.DRINK)`.
+            self.emit_player_game_event(crate::world::game_event::GameEvent::Drink);
             return;
         }
         let Some(props) = food_properties_for_stack(&stack) else {
             return;
         };
         self.player_health.eat(&props);
+        // `LivingEntity.eat` (l.3205) : `gameEvent(GameEvent.EAT)` après la
+        // consommation (aliments, miel compris).
+        self.emit_player_game_event(crate::world::game_event::GameEvent::Eat);
         // `Player.eat` : `awardStat(Stats.ITEM_USED.get(item))` (aliments,
         // miel compris).
         self.award_stat_item_used(stack);
@@ -10418,6 +10463,17 @@ impl App {
     /// [`Self::finish_eating`]. L'armement de l'arc dure `getUseDuration` =
     /// 72000 ticks (`BowItem.java:93-95`), aucune consommation automatique.
     pub fn tick_item_use(&mut self) {
+        let was_using = self.player_health.use_item.is_some();
+        self.tick_item_use_inner();
+        // `LivingEntity.stopUsingItem` : `gameEvent(ITEM_INTERACT_FINISH)`
+        // quand une utilisation était active et vient de s'arrêter (fin
+        // naturelle via `finish_eating`, relâchement, changement d'item…).
+        if was_using && self.player_health.use_item.is_none() {
+            self.emit_player_game_event(crate::world::game_event::GameEvent::ItemInteractFinish);
+        }
+    }
+
+    fn tick_item_use_inner(&mut self) {
         // `ItemCooldowns.tick` : cooldown du bouclier (désactivation par
         // hache) et cooldowns génériques (perle, chorus) chaque tick de jeu.
         if self.player_health.shield_cooldown > 0 {
@@ -31578,5 +31634,77 @@ mod tests {
             );
         }
         crate::world::block_entity::clear_registry();
+    }
+
+    /// Événements de jeu Vanilla lus par les capteurs sculk : `EAT`/`DRINK`
+    /// à la consommation, `ITEM_INTERACT_FINISH` à la fin d'utilisation,
+    /// `EQUIP` à l'équipement d'armure (fréquences 8 / 3 / 5).
+    #[test]
+    fn evenements_de_jeu_consommation_et_equipement() {
+        data();
+        use crate::world::game_event::GameEvent;
+        let mut app = App::new();
+        app.audio = None;
+        app.player = Some(PlayerPhysics::new(Point3::new(4.5, 70.0, 4.5)));
+
+        // Pomme mangée en maintenant le clic droit jusqu'à l'échéance :
+        // `LivingEntity.eat` (EAT) puis `stopUsingItem` (ITEM_INTERACT_FINISH).
+        hold_item(&mut app, "apple", 2);
+        app.player_health.food.set_food_level(10);
+        app.world.lock().unwrap().vibration_log.clear();
+        assert!(app.try_use_item(), "consommation démarrée");
+        assert!(app.player_health.use_item.is_some());
+        app.input_state.pressed_mouse.insert(MouseButton::Right);
+        for _ in 0..32 {
+            app.tick_item_use();
+        }
+        assert!(app.player_health.use_item.is_none(), "consommation terminée");
+        {
+            let world = app.world.lock().unwrap();
+            let events: Vec<GameEvent> = world
+                .vibration_log
+                .iter()
+                .map(|(_, event, _)| *event)
+                .collect();
+            let eat = events
+                .iter()
+                .position(|&e| e == GameEvent::Eat)
+                .expect("EAT journalisé");
+            let finish = events
+                .iter()
+                .position(|&e| e == GameEvent::ItemInteractFinish)
+                .expect("ITEM_INTERACT_FINISH journalisé");
+            assert!(eat < finish, "EAT avant la fin d'utilisation : {events:?}");
+        }
+
+        // Potion bue : `PotionItem.finishUsingItem` → DRINK.
+        hold_item(&mut app, "potion", 1);
+        app.world.lock().unwrap().vibration_log.clear();
+        app.finish_eating();
+        {
+            let world = app.world.lock().unwrap();
+            assert!(
+                world
+                    .vibration_log
+                    .iter()
+                    .any(|(_, e, _)| *e == GameEvent::Drink),
+                "DRINK journalisé"
+            );
+        }
+
+        // Casque en fer équipé (`LivingEntity.onEquipItem` → EQUIP).
+        hold_item(&mut app, "iron_helmet", 1);
+        app.world.lock().unwrap().vibration_log.clear();
+        assert!(app.try_use_item(), "casque équipé");
+        {
+            let world = app.world.lock().unwrap();
+            assert!(
+                world
+                    .vibration_log
+                    .iter()
+                    .any(|(_, e, _)| *e == GameEvent::Equip),
+                "EQUIP journalisé"
+            );
+        }
     }
 }

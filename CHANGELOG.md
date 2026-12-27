@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Événements de jeu : explosions, consommation, utilisation d'item et équipement (capteurs sculk)
+- **`Explosion.explode`** (`world/block_entity/explosion.rs`) : tout
+  `explode_impl` (TNT, creepers, lits, crânes du Wither, fusées…) émet
+  d'abord `GameEvent::Explode` (fréquence 15) au centre via
+  `game_event::emit`, au lieu de ne jamais alimenter les capteurs sculk / le
+  Warden.
+- **Cycle d'utilisation d'item** (`app/gameplay.rs`) : `try_use_item` et
+  `tick_item_use` deviennent des enveloppes autour de leur logique existante
+  et émettent `ItemInteractStart` quand `use_item` démarre réellement
+  (arc, bouclier, nourriture, arbalète, trident, pinceau…) et
+  `ItemInteractFinish` (fréquence 3) quand une utilisation active s'arrête
+  (fin naturelle, relâchement, changement d'item, pinceau terminé).
+- **Consommation** : `finish_eating` émet `GameEvent::Drink` (fréquence 8)
+  pour les potions bues (`PotionItem.finishUsingItem`) et `GameEvent::Eat`
+  pour les aliments et le miel (`LivingEntity.eat`), avant la fin
+  d'utilisation.
+- **Équipement** : `equip_held_armor` réussi émet `GameEvent::Equip`
+  (fréquence 5) comme `LivingEntity.onEquipItem`.
+- **Contexte** : émission à la position du joueur avec le drapeau accroupi
+  via un verrou non bloquant (`try_lock`) pour ne jamais risquer d'inter-blocage
+  si le monde est déjà verrouillé par l'appelant.
+- **Tests** : `evenements_de_jeu_consommation_et_equipement` (EAT puis
+  ITEM_INTERACT_FINISH dans l'ordre, DRINK sur potion, EQUIP sur casque) et
+  `explosion_emet_game_event_explode` (EXPLODE journalisé au centre, fréquence
+  15) ; 10 tests explosion et tests de consommation verts.
+
 ### Moteur : arène GPU unique et multi-draw indirect pour la couche LOD lointaine
 - **Arène LOD partagée** (`render/lod_render.rs`) : `LodArena` (vertex + index
   uniques, `ArenaAllocator` avec free-list, croissance par doublement avec

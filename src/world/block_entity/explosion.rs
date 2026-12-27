@@ -319,6 +319,14 @@ fn explode_impl(
     source: Option<super::tnt::TntOwner>,
     dangerous_wither_skull: bool,
 ) -> ExplosionOutcome {
+    // `Explosion.explode` (l.124) : `level.gameEvent(source, EXPLODE, centre)`
+    // avant de collecter les blocs (fréquence 15, capteurs sculk / Warden).
+    crate::world::game_event::emit(
+        world,
+        crate::world::game_event::GameEvent::Explode,
+        center,
+        crate::world::game_event::GameEventContext::new(false, None),
+    );
     let mut rng = world.random_tick_rng;
     let mut to_blow = if destroy_blocks {
         collect_blocks(world, center, radius, &mut rng, dangerous_wither_skull)
@@ -1444,5 +1452,29 @@ mod tests {
         assert!(resistance_of(obsidian) > 1000.0, "obsidienne : 1200");
         let water = crate::world::fluid::fluid_source_state(crate::world::fluid::FluidKind::Water);
         assert_eq!(resistance_of(water), FLUID_RESISTANCE);
+    }
+
+    /// `Explosion.explode` émet `GameEvent::Explode` (fréquence 15) au centre,
+    /// lu par les capteurs sculk et le journal de vibrations (Warden).
+    #[test]
+    fn explosion_emet_game_event_explode() {
+        data();
+        let _guard = test_lock();
+        clear_targets();
+        clear_explosion_drops();
+        let mut world = flat_world(11);
+        world.vibration_log.clear();
+        explode(&mut world, [8.5, 300.5, 8.5], 4.0);
+        let entry = world
+            .vibration_log
+            .iter()
+            .find(|(_, event, _)| *event == crate::world::game_event::GameEvent::Explode)
+            .expect("EXPLODE journalisé");
+        assert_eq!(entry.2, [8.5, 300.5, 8.5]);
+        assert_eq!(
+            crate::world::game_event::GameEvent::Explode.frequency(),
+            15
+        );
+        clear_explosion_drops();
     }
 }
