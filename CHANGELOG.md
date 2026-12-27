@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur LOD : mémoires des colonnes compacte et éviction en masse
+- **Capacités du `MeshBuilder`** (`world/lod.rs`) : l'indice de réservation
+  passe de `cells × 16` sommets (`cells × 32` indices) à `cells × 4` sommets
+  (`cells × 6` indices), et `finish` appelle `shrink_to_fit` sur les deux
+  `Vec` avant la mise en cache : une colonne plate stride 1 ne retient plus
+  ~98 Kio mais ~0,4 Kio (×~223), une colonne stride 4 ~6 Kio → ~0,4 Kio.
+- **`LodMesh::byte_size`** compte désormais la **capacité** allouée des `Vec`
+  (et non `len`), donc `LodStore` ne sous-estime plus le budget mémoire.
+- **`LodStore::evict_until_fit`** : un seul tri des victimes par `last_used`
+  puis retrait jusqu'à tenir dans le budget, au lieu d'un `min_by_key` sur
+  toute la table par victime (O(n²) lors d'une baisse de budget/du
+  rattrapage).
+- **Tests** : capacité compacte vérifiée dans `maillage_plat_grosseur_et_bornes`,
+  nouveau `eviction_en_masse_garde_les_plus_recentes` (200 colonnes, budget
+  réduit à 10), `lod` 34 verts (5 ignorés) + bench `bench_lod_colonne_terrain`
+  reproductible.
 ### Inventaire : malédiction du lien (`ArmorSlot.mayPickup`)
 - **`Container::player_creative`** (`container/mod.rs`, `stations.rs`) :
   `set_station_creative` mémorise le mode créatif du joueur et

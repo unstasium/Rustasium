@@ -223,11 +223,13 @@ impl LodMesh {
         self.indices.is_empty() || self.vertices.is_empty()
     }
 
-    /// Empreinte mémoire CPU du mesh (sommets + indices + en-tête).
+    /// Empreinte mémoire CPU du mesh (sommets + indices + en-tête), calculée
+    /// sur la **capacité** allouée des `Vec` : le budget du cache reflète la
+    /// mémoire réellement retenue par une colonne.
     pub fn byte_size(&self) -> usize {
         std::mem::size_of::<LodMesh>()
-            + self.vertices.len() * LOD_VERTEX_BYTES
-            + self.indices.len() * std::mem::size_of::<u32>()
+            + self.vertices.capacity() * LOD_VERTEX_BYTES
+            + self.indices.capacity() * std::mem::size_of::<u32>()
     }
 }
 
@@ -251,10 +253,14 @@ struct MeshBuilder {
 }
 
 impl MeshBuilder {
-    fn new(capacity_hint: usize) -> Self {
+    /// Indice de capacité dimensionné sur le nombre de cellules `cells` :
+    /// au pire un quad supérieur par cellule (4 sommets, 6 indices), les
+    /// flancs fusionnés en ajoutent peu. L'ancien `cells * 16` sommets
+    /// réservait 4 quads par cellule (96 Kio pour une colonne plate stride 1).
+    fn new(cells: usize) -> Self {
         Self {
-            vertices: Vec::with_capacity(capacity_hint),
-            indices: Vec::with_capacity(capacity_hint * 2),
+            vertices: Vec::with_capacity(cells * 4),
+            indices: Vec::with_capacity(cells * 6),
             min_y: f32::INFINITY,
             max_y: f32::NEG_INFINITY,
         }
@@ -270,12 +276,17 @@ impl MeshBuilder {
         self.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
-    fn finish(self, stride: u8, revision: u64) -> LodMesh {
+    fn finish(mut self, stride: u8, revision: u64) -> LodMesh {
         let (min_y, max_y) = if self.vertices.is_empty() {
             (0.0, 0.0)
         } else {
             (self.min_y, self.max_y)
         };
+        // Compacte avant la mise en cache : les terrains plats/fusionnés
+        // n'ont que quelques quads et ne doivent pas retenir la capacité
+        // pré-réservée dans `LodStore`.
+        self.vertices.shrink_to_fit();
+        self.indices.shrink_to_fit();
         LodMesh {
             vertices: self.vertices,
             indices: self.indices,
@@ -474,7 +485,7 @@ fn build_mesh_from_grid(
 ) -> LodMesh {
     let at = |gx: usize, gz: usize| -> Option<LodCell> { grid[gx + gz * n] };
 
-    let mut builder = MeshBuilder::new(n * n * 16);
+    let mut builder = MeshBuilder::new(n * n);
 
     // 2) Faces supérieures : fusion gloutonne en rectangles (même hauteur et
     //    même couleur RVB).
@@ -1101,16 +1112,26 @@ impl LodStore {
     }
 
     fn evict_until_fit(&mut self, extra: usize, keep: Option<ChunkKey>) {
-        while self.bytes + extra > self.budget_bytes {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| Some(**k) != keep)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k);
-            let Some(victim) = victim else { break };
-            self.remove(victim);
-            self.evictions += 1;
+        if self.bytes + extra <= self.budget_bytes {
+            return;
+        }
+        // Tri unique des victimes candidates par ancienneté (LRU) au lieu d'un
+        // parcours complet de la table par éviction (O(n²) lors d'une baisse
+        // de budget ou du rattrapage d'un cache plein).
+        let mut victims: Vec<(u64, ChunkKey)> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| Some(**k) != keep)
+            .map(|(k, e)| (e.last_used, *k))
+            .collect();
+        victims.sort_unstable_by_key(|(last_used, _)| *last_used);
+        for (_, key) in victims {
+            if self.bytes + extra <= self.budget_bytes {
+                break;
+            }
+            if self.remove(key) {
+                self.evictions += 1;
+            }
         }
     }
 }
@@ -1257,9 +1278,20 @@ mod tests {
         assert_eq!(side_quads(&mesh), 4, "quatre jupes fusionnées par côté");
         assert!((mesh.min_y - (65.0 - LOD_SKIRT_DEPTH)).abs() < 1e-4);
         assert!((mesh.max_y - 65.0).abs() < 1e-4);
-        assert_eq!(mesh.byte_size(), std::mem::size_of::<LodMesh>()
-            + mesh.vertices.len() * LOD_VERTEX_BYTES
-            + mesh.indices.len() * 4);
+        assert_eq!(
+            mesh.byte_size(),
+            std::mem::size_of::<LodMesh>()
+                + mesh.vertices.capacity() * LOD_VERTEX_BYTES
+                + mesh.indices.capacity() * 4
+        );
+        // Colonne plate : 5 quads (60 sommets, 30 indices) et pas de capacité
+        // creuse héritée de l'ancien sur-dimensionnement.
+        assert!(
+            mesh.vertices.capacity() <= 120 && mesh.indices.capacity() <= 80,
+            "capacités compactes : {} sommets, {} indices",
+            mesh.vertices.capacity(),
+            mesh.indices.capacity()
+        );
     }
 
     #[test]
@@ -1435,6 +1467,48 @@ mod tests {
         store.set_budget(0);
         assert!(store.is_empty());
         assert_eq!(store.bytes(), 0);
+    }
+
+    /// Éviction en masse (`set_budget`) : tri LRU unique, les colonnes les
+    /// plus récemment utilisées survivent, l'empreinte reste sous le budget.
+    #[test]
+    fn eviction_en_masse_garde_les_plus_recentes() {
+        let mesh = || LodMesh {
+            vertices: vec![
+                LodVertex {
+                    position: [0.0; 3],
+                    color: [0; 4],
+                };
+                10
+            ],
+            indices: vec![0; 12],
+            stride: 4,
+            revision: 1,
+            min_y: 0.0,
+            max_y: 0.0,
+        };
+        let one = mesh().byte_size();
+        let mut store = LodStore::new(one * 500);
+        for i in 0..200i32 {
+            assert!(store.insert((i, 0), 1, mesh()));
+        }
+        assert_eq!(store.len(), 200);
+        // Rafraîchit les 10 dernières (les plus récentes avant la baisse).
+        for i in 190..200i32 {
+            assert!(store.get((i, 0), 1).is_some());
+        }
+        // Budget pour 10 colonnes : seules les 10 plus récentes restent.
+        store.set_budget(one * 10 + std::mem::size_of::<LodMesh>() * 10);
+        let remaining = store.len();
+        assert!(remaining >= 10 && remaining <= 12, "restant : {remaining}");
+        assert!(store.bytes() <= store.budget_bytes());
+        for i in 190..200i32 {
+            assert!(
+                store.get((i, 0), 1).is_some(),
+                "colonne récente ({i},0) conservée"
+            );
+        }
+        assert!(store.get((0, 0), 1).is_none(), "colonne ancienne évincée");
     }
 
     /// Accès de test sans exposer `contains_key` dans l'API publique.
