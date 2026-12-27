@@ -3260,6 +3260,19 @@ fn entity_fingerprint(
         let mut equipment = std::collections::hash_map::DefaultHasher::new();
         visual.equipment.hash(&mut equipment);
         mix(&mut h, equipment.finish());
+        // Transformation monde supplémentaire (entité affichée d'un block
+        // entity, ex. rotation du mob de spawner) : matrice en colonnes.
+        match visual.render_transform {
+            Some(m) => {
+                mix(&mut h, 1);
+                for column in [m.x, m.y, m.z, m.w] {
+                    for v in [column.x, column.y, column.z, column.w] {
+                        mix(&mut h, v.to_bits() as u64);
+                    }
+                }
+            }
+            None => mix(&mut h, 0),
+        }
         // Animation : toutes les valeurs influencent `pose_ext`.
         let a = visual.animation;
         for v in [

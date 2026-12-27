@@ -120,6 +120,78 @@ fn render_sign_text(
     }
 }
 
+/// `SpawnerRenderer.render` : entité affichée d'un générateur de monstres.
+///
+/// Vanilla charge une entité par défaut depuis `SpawnData.id`
+/// (`BaseSpawner.getOrCreateDisplayEntity`, soit `state.entity` ici), la place
+/// au centre du bloc avec la transformation exacte :
+/// `T(bloc) · T(0.5, 0, 0.5) · T(0, 0.4, 0) · Ry(spin × 10°) ·
+///  T(0, −0.2, 0) · Rx(−30°) · S(f)`, où `f = 0.53125` puis
+/// `f /= max(bbWidth, bbHeight)` si cette taille dépasse 1
+/// (« `renderEntityInBox` »). La rotation interpolée vient de
+/// `spawner::spin_degrees_at(pos, partial)`. La lumière est celle du bloc du
+/// spawner (`LevelRenderer.getLightColor`).
+fn build_spawner_display_entities(
+    partial: f32,
+    world: Option<&World>,
+) -> Vec<(
+    crate::render::entity::EntityRenderData,
+    crate::render::entity::EntityVisualData,
+)> {
+    use crate::render::entity::{EntityRenderData, EntityVisualData};
+    use crate::world::block_entity::{spawner, BlockEntity, BlockEntityKind};
+    use cgmath::{Matrix4, Rad, Vector3};
+
+    let mut out = Vec::new();
+    for pos in crate::world::block_entity::positions_of(BlockEntityKind::Spawner) {
+        let Some(BlockEntity::Spawner(state)) = crate::world::block_entity::get(pos) else {
+            continue;
+        };
+        let Some(kind) = state.entity else {
+            continue;
+        };
+        let angle = spawner::spin_degrees_at(pos, partial).unwrap_or(0.0);
+        let f1 = kind.width().max(kind.height());
+        let mut f = 0.53125f32;
+        if f1 > 1.0 {
+            f /= f1;
+        }
+        let m = Matrix4::from_translation(Vector3::new(pos.0 as f32, pos.1 as f32, pos.2 as f32))
+            * Matrix4::from_translation(Vector3::new(0.5, 0.0, 0.5))
+            * Matrix4::from_translation(Vector3::new(0.0, 0.4, 0.0))
+            * Matrix4::from_angle_y(Rad(angle.to_radians()))
+            * Matrix4::from_translation(Vector3::new(0.0, -0.2, 0.0))
+            * Matrix4::from_angle_x(Rad((-30.0f32).to_radians()))
+            * Matrix4::from_scale(f);
+        let scale = if kind == crate::entity::registry::MobKind::Giant {
+            6.0
+        } else {
+            1.0
+        };
+        let data = EntityRenderData {
+            model: kind.model(),
+            position: [0.0; 3],
+            yaw: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            limb_swing: 0.0,
+            limb_swing_amount: 0.0,
+            scale,
+            renderer_scale: crate::entity::mob::default_renderer_scale(kind),
+        };
+        let light = world
+            .map(|w| w.get_light_world(pos.0, pos.1, pos.2))
+            .unwrap_or(crate::world::chunk::light::FULL_SKY);
+        let visual = EntityVisualData {
+            light: Some(light),
+            render_transform: Some(m),
+            ..Default::default()
+        };
+        out.push((data, visual));
+    }
+    out
+}
+
 /// Construit les données de rendu des entités décoratives (cadres d'objet,
 /// tableaux) : lumière packée échantillonnée à la position de chaque entité,
 /// item/rotation/variante tels quels. `world` absent → plein ciel.
@@ -532,7 +604,17 @@ fn build_block_entity_render_data_partial(
                     facing_yaw_degrees(facing),
                 )
             }
-            wb::BlockEntity::Spawner(_) => (rb::BlockEntityKind::Spawner { spin: 0.0 }, 0.0),
+            wb::BlockEntity::Spawner(_) => (
+                rb::BlockEntityKind::Spawner {
+                    spin: crate::world::block_entity::spawner::spin_degrees_at(
+                        (x, y, z),
+                        partial,
+                    )
+                    .map(|deg| deg.to_radians())
+                    .unwrap_or(0.0),
+                },
+                0.0,
+            ),
             wb::BlockEntity::Beacon(b) => {
                 // `getBeamSections` : aucun faisceau à niveau 0 (ou bloqué).
                 if !b.beam_active() {
@@ -3284,7 +3366,7 @@ impl App {
                     .map(|(index, _)| index)
                     .collect()
             };
-            let entity_data: Vec<crate::render::entity::EntityRenderData> = visible_mobs
+            let mut entity_data: Vec<crate::render::entity::EntityRenderData> = visible_mobs
                 .iter()
                 .map(|&index| self.mobs[index].render_data_at(partial))
                 .collect();
@@ -3404,6 +3486,17 @@ impl App {
                 )
             };
             renderer.set_armor_stands(&armor_stand_data);
+            // `SpawnerRenderer` : entités affichées des générateurs (même
+            // passe entités, transformation `render_transform`).
+            {
+                let world = self.world.lock().ok();
+                for (data, visual) in
+                    build_spawner_display_entities(partial, world.as_deref())
+                {
+                    entity_data.push(data);
+                    entity_visuals.push(visual);
+                }
+            }
             renderer.set_entities_layers(&entity_data, &entity_visuals);
 
             // Aides de débogage F3 : hitboxes (F3+B) et bordures de chunks
@@ -5862,5 +5955,59 @@ mod situational_music_tests {
             situational_music(Dimension::Overworld, GameMode::Survival, false, false, false, None, false),
             MusicSituation::Game
         );
+    }
+}
+
+#[cfg(test)]
+mod spawner_display_tests {
+    use super::build_spawner_display_entities;
+    use crate::entity::registry::MobKind;
+    use crate::render::entity::ModelKind;
+    use crate::world::block_entity as wb;
+
+    /// `SpawnerRenderer.render` : l'entité affichée est bien créée avec la
+    /// transformation Vanilla `T(bloc) · T(0.5,0,0.5) · T(0,0.4,0) · Ry ·
+    /// T(0,-0.2,0) · Rx(-30°) · S(0.53125 / max(w,h))` et la lumière du bloc.
+    #[test]
+    fn entite_affichee_du_spawner_transformation_vanilla() {
+        let pos = (9100, 64, 9100);
+        wb::forget(pos);
+        wb::spawner::remove_client_spin(pos);
+        let mut state = wb::SpawnerState::default();
+        state.set_entity(MobKind::Zombie);
+        wb::store(pos, wb::BlockEntity::Spawner(state));
+        let near = Some([pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5]);
+        assert!(wb::spawner::client_tick_all(near).contains(&pos));
+
+        let out = build_spawner_display_entities(1.0, None);
+        let (data, visual) = out
+            .iter()
+            .find(|(d, v)| {
+                d.model == ModelKind::Zombie
+                    && v.render_transform.is_some_and(|m| {
+                        let p = m * cgmath::Vector4::new(0.0, 0.0, 0.0, 1.0);
+                        (p.x - (pos.0 as f32 + 0.5)).abs() < 1e-4
+                            && (p.y - (pos.1 as f32 + 0.2)).abs() < 1e-4
+                            && (p.z - (pos.2 as f32 + 0.5)).abs() < 1e-4
+                    })
+            })
+            .expect("entité affichée du spawner");
+        assert_eq!(data.scale, 1.0);
+        assert_eq!(data.renderer_scale, [1.0, 1.0, 1.0]);
+        assert_eq!(
+            visual.light,
+            Some(crate::world::chunk::light::FULL_SKY),
+            "sans monde : plein ciel"
+        );
+        // Zombie : largeur 0,6, hauteur 1,95 → f = 0,53125 / 1,95.
+        let m = visual.render_transform.unwrap();
+        let f = 0.53125 / 1.95;
+        assert!((m.x.x.hypot(m.x.y).hypot(m.x.z) - f).abs() < 1e-4);
+        // Inclinaison -30° : la colonne Y est tournée vers le bas/arrière.
+        assert!(m.y.y > 0.0 && m.y.y < 1.0);
+
+        // Retrait du bloc : plus aucune entité affichée pour cette position.
+        wb::forget(pos);
+        wb::spawner::remove_client_spin(pos);
     }
 }

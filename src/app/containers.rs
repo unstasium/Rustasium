@@ -2803,7 +2803,7 @@ impl App {
     /// `SkullBlockEntity.animation`) : le monde n'est verrouillé que si des
     /// entrées suivies existent.
     fn tick_block_entity_client_animations(&mut self) {
-        use crate::world::block_entity::{ender_chest, skull};
+        use crate::world::block_entity::{ender_chest, skull, spawner};
         if ender_chest::has_lids() {
             if let Ok(world) = self.world.lock() {
                 ender_chest::tick_lids(&world);
@@ -2812,6 +2812,46 @@ impl App {
         if !block_entity::positions_of(block_entity::BlockEntityKind::Skull).is_empty() {
             if let Ok(world) = self.world.lock() {
                 skull::tick_animations(&world);
+            }
+        }
+        // `BaseSpawner.clientTick` (20 Hz) : rotation du mob affiché +
+        // particules `SMOKE` puis `FLAME` à une position aléatoire dans le
+        // bloc quand le joueur est à portée et que l'entité affichée existe.
+        let player = self.player.map(|p| {
+            [
+                p.position.x as f64,
+                p.position.y as f64,
+                p.position.z as f64,
+            ]
+        });
+        let active = spawner::client_tick_all(player);
+        if !active.is_empty() {
+            if let Some(renderer) = &mut self.renderer {
+                let particles = renderer.particles_mut();
+                for pos in active {
+                    for kind in [
+                        crate::render::particles::ParticleKind::Smoke,
+                        crate::render::particles::ParticleKind::Flame,
+                    ] {
+                        let mut next_double = || {
+                            particles.ambient_rng = particles
+                                .ambient_rng
+                                .wrapping_mul(1664525)
+                                .wrapping_add(1013904223);
+                            (particles.ambient_rng >> 8) as f64 / 16_777_216.0
+                        };
+                        let position = cgmath::Vector3::new(
+                            pos.0 as f32 + next_double() as f32,
+                            pos.1 as f32 + next_double() as f32,
+                            pos.2 as f32 + next_double() as f32,
+                        );
+                        particles.spawn_with_velocity(
+                            kind,
+                            position,
+                            cgmath::Vector3::new(0.0, 0.0, 0.0),
+                        );
+                    }
+                }
             }
         }
     }

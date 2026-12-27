@@ -54,9 +54,18 @@
 //   (`structures/mineshaft.rs`).
 // **Ni `/setblock` ni le NBT ne portent d'entité** (`commands.rs` n'écrit
 // qu'un id de bloc) : un spawner posé à la main naît sans entité et reste
-// inerte. Le rendu (mob qui tourne au-dessus du spawner) est cliente, non
-// porté.
+// inerte. Le rendu client (`SpawnerRenderer`) est porté : l'entité affichée
+// tourne au-dessus du bloc (`BaseSpawner.clientTick` : `oSpin`/`spin`,
+// `getOrCreateDisplayEntity`) et deux particules `SMOKE` + `FLAME` sont
+// émises par tick client à une position aléatoire du bloc quand le joueur
+// est à portée (`requiredPlayerRange`) et que l'entité affichée existe.
+// L'état de rotation est une table latérale (`spin_at`) mise à jour par
+// l'app à 20 Hz : il ne touche pas le registre des block entities (aucune
+// invalidation du snapshot de rendu). Écart documenté : le `spawnDelay`
+// client distinct de Vanilla n'est pas dupliqué (le moteur n'a qu'un seul
+// compteur serveur) ; la vitesse de rotation utilise ce délai courant.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use crate::entity::registry::MobKind;
@@ -416,6 +425,85 @@ pub fn reset_rng(seed: i64) {
     if let Ok(mut guard) = rng().lock() {
         *guard = LegacyRandomSource::new(seed);
     }
+}
+
+// ────────────────────────── Rendu client (`SpawnerRenderer`) ─────────────────
+
+/// État de rotation client d'un spawner (`BaseSpawner.spin`/`oSpin`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ClientSpin {
+    spin: f64,
+    o_spin: f64,
+}
+
+fn client_spins() -> &'static Mutex<HashMap<Pos, ClientSpin>> {
+    static SPINS: OnceLock<Mutex<HashMap<Pos, ClientSpin>>> = OnceLock::new();
+    SPINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Oublie la rotation cliente d'une position (retrait du block entity).
+pub fn remove_client_spin(pos: Pos) {
+    if let Ok(mut map) = client_spins().lock() {
+        map.remove(&pos);
+    }
+}
+
+/// Vide toute la table de rotation cliente (changement de monde/registre).
+pub fn clear_client_spins() {
+    if let Ok(mut map) = client_spins().lock() {
+        map.clear();
+    }
+}
+
+/// Un tick client des spawners (`BaseSpawner.clientTick`, 20 Hz) :
+///   - met à jour `oSpin`/`spin` pour chaque spawner enregistré
+///     (`isNearPlayer(requiredPlayerRange)` et `displayEntity != null`, soit
+///     `state.entity.is_some()` ici) : hors portée ou sans entité `oSpin =
+///     spin` (aucune avance), sinon `spin += 1000 / (spawnDelay + 200)` modulo
+///     360 (division en `f32` comme Java, stockage en `f64`) ;
+///   - élague les entrées disparues du registre ;
+///   - retourne les positions des spawners actifs (ceux pour lesquels
+///     `clientTick` émet `SMOKE` puis `FLAME` à une position aléatoire du
+///     bloc : l'app consomme cette liste pour ses particules visuelles).
+pub fn client_tick_all(player: Option<[f64; 3]>) -> Vec<Pos> {
+    let positions = super::positions_of(super::BlockEntityKind::Spawner);
+    let mut active = Vec::new();
+    let Ok(mut map) = client_spins().lock() else {
+        return active;
+    };
+    if map.len() > positions.len() {
+        map.retain(|pos, _| positions.contains(pos));
+    }
+    for pos in positions {
+        let Some(super::BlockEntity::Spawner(state)) = super::get(pos) else {
+            map.remove(&pos);
+            continue;
+        };
+        let entry = map.entry(pos).or_default();
+        let near = player.map_or(false, |p| state.is_near_player(pos, p));
+        if !near {
+            entry.o_spin = entry.spin;
+            continue;
+        }
+        if state.entity.is_some() {
+            let rate = (1000.0f32 / (state.spawn_delay as f32 + 200.0f32)) as f64;
+            entry.o_spin = entry.spin;
+            entry.spin = (entry.spin + rate) % 360.0;
+            active.push(pos);
+        }
+    }
+    active
+}
+
+/// Rotation interpolée d'un spawner en degrés (`Mth.lerp(partial, oSpin,
+/// spin) * 10.0F`, utilisée comme lacet Y par `SpawnerRenderer.render`).
+/// `None` si le spawner n'a pas encore d'état client.
+pub fn spin_degrees_at(pos: Pos, partial: f32) -> Option<f32> {
+    let map = client_spins().lock().ok()?;
+    let spin = map.get(&pos)?;
+    let a = partial.clamp(0.0, 1.0) as f64;
+    let lerp = spin.o_spin + (spin.spin - spin.o_spin) * a;
+    Some((lerp * 10.0) as f32)
 }
 
 /// Fin de vague (`serverTick` : `if (flag) delay(...)`) : si au moins un mob a
@@ -794,4 +882,72 @@ mod tests {
         orphan.insert("potential_2_entity".to_string(), 100_000);
         assert_eq!(load_data(&orphan).potentials[2].entity, None);
     }
+    /// `BaseSpawner.clientTick` (rotation cliente) : avance seulement à portée
+    /// du joueur et quand l'entité affichée existe, au rythme
+    /// `1000 / (spawnDelay + 200)` degrés/tick, avec interpolation
+    /// `oSpin → spin` sur `partialTick`.
+    #[test]
+    fn client_spin_avance_a_portee_et_s_interpole() {
+        let pos = (1700, 64, 1700);
+        remove_client_spin(pos);
+        let mut state = SpawnerState::default();
+        state.set_entity(MobKind::Zombie);
+        state.spawn_delay = 20;
+        crate::world::block_entity::store(pos, BlockEntity::Spawner(state));
+        let near = Some([pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5]);
+        let far = Some([pos.0 as f64 + 17.0, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5]);
+
+        // Sans joueur : aucune avance, `spin_degrees_at` inégal à 0 seulement
+        // après création de l'entrée (valeur initiale 0).
+        assert!(!client_tick_all(None).contains(&pos));
+        assert_eq!(spin_degrees_at(pos, 0.0), Some(0.0));
+
+        // À portée : actif, avance de `1000 / 220` degrés (stockés ×10).
+        let active = client_tick_all(near);
+        assert!(active.contains(&pos), "spawner actif listé pour les particules");
+        let expected = ((1000.0f32 / 220.0f32) as f64 * 10.0) as f32;
+        // `Mth.lerp(partial, oSpin, spin)` : à partial 0 on voit l'ancienne
+        // valeur `oSpin` (0), à 1 la nouvelle (`spin`).
+        assert!(spin_degrees_at(pos, 0.0).unwrap().abs() < 1e-3);
+        let mid = spin_degrees_at(pos, 0.5).unwrap();
+        assert!((mid - expected / 2.0).abs() < 1e-3, "interpolation oSpin→spin");
+        let end = spin_degrees_at(pos, 1.0).unwrap();
+        assert!((end - expected).abs() < 1e-3, "end={end} expected={expected}");
+
+        // Deuxième tick : cumul à 2×.
+        assert!(client_tick_all(near).contains(&pos));
+        assert!((spin_degrees_at(pos, 1.0).unwrap() - 2.0 * expected).abs() < 1e-3);
+
+        // Hors portée : `oSpin = spin`, plus listé, la valeur ne bouge plus.
+        assert!(!client_tick_all(far).contains(&pos));
+        assert!((spin_degrees_at(pos, 0.0).unwrap() - 2.0 * expected).abs() < 1e-3);
+        assert!((spin_degrees_at(pos, 0.5).unwrap() - 2.0 * expected).abs() < 1e-3);
+
+        // Modulo 360 : 359,9° + 5° (délai 0 → 1000/200 = 5) → 4,9°.
+        crate::world::block_entity::forget(pos);
+        remove_client_spin(pos);
+        let mut state = SpawnerState::default();
+        state.set_entity(MobKind::Zombie);
+        state.spawn_delay = 0;
+        crate::world::block_entity::store(pos, BlockEntity::Spawner(state));
+        client_spins()
+            .lock()
+            .unwrap()
+            .insert(pos, ClientSpin { spin: 359.9, o_spin: 359.9 });
+        assert!(client_tick_all(near).contains(&pos));
+        let wrapped = spin_degrees_at(pos, 1.0).unwrap();
+        assert!((wrapped - 49.0).abs() < 1e-3, "359,9 + 5 → 4,9 × 10 = 49° ({wrapped})");
+
+        // Sans entité affichée : jamais listé ni avancé même à portée.
+        crate::world::block_entity::forget(pos);
+        remove_client_spin(pos);
+        let state = SpawnerState::default();
+        crate::world::block_entity::store(pos, BlockEntity::Spawner(state));
+        assert!(!client_tick_all(near).contains(&pos));
+        assert_eq!(spin_degrees_at(pos, 0.0), Some(0.0));
+
+        crate::world::block_entity::forget(pos);
+        remove_client_spin(pos);
+    }
+
 }

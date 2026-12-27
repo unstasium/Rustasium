@@ -892,6 +892,24 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
             }
         }
     }
+    // Transformation monde supplémentaire (entité affichée d'un block
+    // entity, ex. `SpawnerRenderer`) : appliquée en dernier à toutes les
+    // couches (base, variantes, équipement) pour rester alignées.
+    if let Some(m) = visuals.render_transform {
+        use cgmath::Matrix4;
+        for layer in &mut layers {
+            for v in &mut layer.vertices {
+                let p = m
+                    * cgmath::Vector4::new(
+                        v.position[0],
+                        v.position[1],
+                        v.position[2],
+                        1.0,
+                    );
+                v.position = [p.x, p.y, p.z];
+            }
+        }
+    }
     layers
 }
 
@@ -2087,6 +2105,28 @@ mod tests {
         assert_eq!(crate::entity::mob::iron_golem_crackiness(30.0, 100.0), 1);
         assert_eq!(crate::entity::mob::iron_golem_crackiness(60.0, 100.0), 2);
         assert_eq!(crate::entity::mob::iron_golem_crackiness(80.0, 100.0), 3);
+    }
+
+    /// `EntityVisualData::render_transform` applique la matrice monde finale à
+    /// toutes les couches après `world_transform` (cas `SpawnerRenderer`).
+    #[test]
+    fn render_transform_applique_echelle_et_translation() {
+        use cgmath::{Matrix4, Vector3};
+        let d = data(ModelKind::Zombie);
+        let (v0, _) = entity_vertices_ext(&d, &EntityVisualData::default());
+        let m = Matrix4::from_translation(Vector3::new(10.0, 64.0, 20.0))
+            * Matrix4::from_scale(0.5f32);
+        let vis = EntityVisualData {
+            render_transform: Some(m),
+            ..Default::default()
+        };
+        let (v1, _) = entity_vertices_ext(&d, &vis);
+        assert_eq!(v0.len(), v1.len());
+        for (a, b) in v0.iter().zip(v1.iter()) {
+            assert!((b.position[0] - (a.position[0] * 0.5 + 10.0)).abs() < 1e-4);
+            assert!((b.position[1] - (a.position[1] * 0.5 + 64.0)).abs() < 1e-4);
+            assert!((b.position[2] - (a.position[2] * 0.5 + 20.0)).abs() < 1e-4);
+        }
     }
 
 }

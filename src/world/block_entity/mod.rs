@@ -1773,6 +1773,7 @@ pub fn clear_item_meta_slot(pos: Pos, slot: usize) {
 pub fn forget(pos: Pos) -> bool {
     clear_item_meta(pos);
     clear_lock_code(pos);
+    spawner::remove_client_spin(pos);
     crate::container::brewing::clear_state(pos);
     let removed = registry()
         .lock()
@@ -1792,6 +1793,7 @@ pub fn forget_many(positions: &[Pos]) -> usize {
     for &pos in positions {
         clear_item_meta(pos);
         clear_lock_code(pos);
+        spawner::remove_client_spin(pos);
         crate::container::brewing::clear_state(pos);
     }
     let mut removed = 0usize;
@@ -1943,6 +1945,7 @@ pub fn clear_registry() {
         raw.clear();
     }
     clear_all_lock_codes();
+    spawner::clear_client_spins();
     crate::container::brewing::clear_all_states();
     shulker_box::clear_collision_pushes();
     beehive::clear_all();
@@ -1996,6 +1999,9 @@ pub fn forget_kind(kind: BlockEntityKind) -> usize {
     let keys: Vec<Pos> = map.positions_of_kind(kind);
     for key in &keys {
         map.remove(*key);
+        if kind == BlockEntityKind::Spawner {
+            spawner::remove_client_spin(*key);
+        }
     }
     keys.len()
 }

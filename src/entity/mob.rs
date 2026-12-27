@@ -6594,6 +6594,39 @@ fn is_tamable_kind(kind: MobKind) -> bool {
     matches!(kind, MobKind::Wolf | MobKind::Cat | MobKind::Parrot)
 }
 
+/// `XxxRenderer.scale` par défaut d'une espèce (sans état d'entité ; le
+/// Phantom utilise `Mob::renderer_scale` pour sa taille courante). Utilisé
+/// par le rendu des mobs affichés de spawner (`SpawnerRenderer` charge une
+/// entité par défaut sans état).
+pub fn default_renderer_scale(kind: MobKind) -> [f32; 3] {
+    let uniform = |s: f32| [s, s, s];
+    match kind {
+        MobKind::Illusioner
+        | MobKind::Evoker
+        | MobKind::Vindicator
+        | MobKind::Pillager
+        | MobKind::Villager
+        | MobKind::WanderingTrader
+        | MobKind::Witch => uniform(0.9375),
+        MobKind::Cat => uniform(0.8),
+        MobKind::CaveSpider => uniform(0.7),
+        MobKind::Husk => uniform(1.0625),
+        MobKind::WitherSkeleton | MobKind::PolarBear => uniform(1.2),
+        MobKind::Ghast => uniform(4.5),
+        // `ElderGuardian.ELDER_SIZE_SCALE = EntityType.ELDER_GUARDIAN
+        // .getWidth() / EntityType.GUARDIAN.getWidth()` = 1.9975 / 0.85.
+        MobKind::ElderGuardian => uniform(1.9975 / 0.85),
+        MobKind::Bat => uniform(0.35),
+        MobKind::Horse => uniform(1.1),
+        MobKind::Donkey => uniform(0.87),
+        MobKind::Mule => uniform(0.92),
+        MobKind::SkeletonHorse | MobKind::ZombieHorse => uniform(1.0),
+        MobKind::Slime | MobKind::MagmaCube => uniform(0.999),
+        MobKind::Wither => uniform(2.0),
+        _ => uniform(1.0),
+    }
+}
+
 impl Mob {
     /// Snapshot de ce mob (pour `TargetingConditions`, même si la vue fournie
     /// ne le contient pas).
@@ -31183,35 +31216,11 @@ impl Mob {
     /// `render_data().scale`), `CreeperRenderer` (gonflement) par
     /// `models::creeper::part_pose_ext`, et le joueur par `render::models`.
     pub fn renderer_scale(&self) -> [f32; 3] {
-        let uniform = |s: f32| [s, s, s];
-        match self.kind {
-            MobKind::Illusioner
-            | MobKind::Evoker
-            | MobKind::Vindicator
-            | MobKind::Pillager
-            | MobKind::Villager
-            | MobKind::WanderingTrader
-            | MobKind::Witch => uniform(0.9375),
-            MobKind::Cat => uniform(0.8),
-            MobKind::CaveSpider => uniform(0.7),
-            MobKind::Husk => uniform(1.0625),
-            MobKind::WitherSkeleton | MobKind::PolarBear => uniform(1.2),
-            MobKind::Ghast => uniform(4.5),
-            // `ElderGuardian.ELDER_SIZE_SCALE = EntityType.ELDER_GUARDIAN
-            // .getWidth() / EntityType.GUARDIAN.getWidth()` = 1.9975 / 0.85.
-            MobKind::ElderGuardian => uniform(1.9975 / 0.85),
-            MobKind::Bat => uniform(0.35),
-            MobKind::Horse => uniform(1.1),
-            MobKind::Donkey => uniform(0.87),
-            MobKind::Mule => uniform(0.92),
-            MobKind::SkeletonHorse | MobKind::ZombieHorse => uniform(1.0),
-            MobKind::Phantom => {
-                uniform(1.0 + 0.15 * self.phantom_size() as f32)
-            }
-            MobKind::Slime | MobKind::MagmaCube => uniform(0.999),
-            MobKind::Wither => uniform(2.0),
-            _ => uniform(1.0),
+        if self.kind == MobKind::Phantom {
+            let s = 1.0 + 0.15 * self.phantom_size() as f32;
+            return [s, s, s];
         }
+        default_renderer_scale(self.kind)
     }
 
     /// Données visuelles **étendues** (variante, équipement, animation) pour
@@ -31986,6 +31995,7 @@ impl Mob {
             equipment,
             animation,
             light: None,
+            render_transform: None,
         }
     }
 }

@@ -33,8 +33,10 @@
 //   - shulker : base + couvercle qui se soulève et tourne (`ShulkerModel`,
 //     ouverture interpolée `progressOld`→`progress` et `FACING` six faces) ;
 //   - feu de camp : items des 4 slots (`CampfireRenderer`) ; bûches/flammes
-//     = modèle de bloc ; spawner : aucune géométrie propre (entité affichée
-//     non exposée, cage = modèle de bloc) ;
+//     = modèle de bloc ; spawner : aucune géométrie dans cette passe (cage =
+//     modèle de bloc ; l'entité affichée tournante `SpawnerRenderer` est
+//     émise par la passe entités via `EntityVisualData::render_transform`,
+//     cf. `app/frame.rs::build_spawner_display_entities`) ;
 //   - End : portail (`TheEndPortalRenderer` : 2 quads Y, y 0.375/0.75) et
 //     passerelle (`TheEndGatewayRenderer` : faisceau de spawn/cooldown façon
 //     `BeaconRenderer.renderBeaconBeam` + cube y 0..1 filtré par
@@ -3694,10 +3696,12 @@ fn push_campfire(
 }
 
 /// Générateur de monstres : `SpawnerRenderer` ne rend que l'entité affichée
-/// (rotation `spin·10°`, inclinaison X −30°, échelle 0.53125). Le cube de la
-/// cage est le modèle de bloc, pas la block entity ; aucune entité n'est
-/// exposée par `BlockEntityKind::Spawner`, donc rien n'est émis (aucun cube
-/// inventé).
+/// (rotation `spin·10°`, inclinaison X −30°, échelle 0.53125 / max(w, h)).
+/// Le cube de la cage est le modèle de bloc, pas la block entity ; cette
+/// passe atlas n'émet donc aucun quad. L'entité affichée est rendue par la
+/// passe entités (`app/frame.rs::build_spawner_display_entities` →
+/// `EntityVisualData::render_transform`), ce qui réutilise les modèles et
+/// textures vanilla des mobs (`SpawnerRenderer.render`).
 fn push_spawner(
     _out: &mut Vec<BlockEntityVertex>,
     _idx: &mut Vec<u32>,

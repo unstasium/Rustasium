@@ -1180,6 +1180,12 @@ pub struct EntityVisualData {
     /// Lumière packée (`sky << 4 | blocklight`) à la position de l'entité,
     /// échantillonnée par l'app (`World::get_light_world`). `None` = plein ciel.
     pub light: Option<u8>,
+    /// Transformation **monde** finale appliquée aux sommets de toutes les
+    /// couches après `world_transform` (et la bascule de mort) : sert aux
+    /// entités affichées par un block entity (`SpawnerRenderer` :
+    /// `T(bloc) · T(0.5,0,0.5) · T(0,0.4,0) · Ry(yaw) · T(0,-0.2,0) ·
+    /// Rx(-30°) · S(f)`). `None` = aucune transformation supplémentaire.
+    pub render_transform: Option<cgmath::Matrix4<f32>>,
 }
 
 impl EntityVisualData {

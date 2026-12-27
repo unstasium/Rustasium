@@ -1,5 +1,39 @@
 ## [Unreleased]
 
+### Rendu : entité affichée et particules des générateurs de monstres (`SpawnerRenderer`)
+- **`world::block_entity::spawner`** : rotation cliente fidèle à
+  `BaseSpawner.clientTick` dans une table latérale (`spin`/`oSpin`, sans
+  invalidation du snapshot des block entities) : hors portée du joueur ou sans
+  entité affichée, `oSpin = spin` ; sinon `spin += 1000 / (spawnDelay + 200)`
+  modulo 360, à 20 Hz par `App::tick_block_entity_client_animations`. La
+  fonction `client_tick_all` retourne les spawners actifs (émission des
+  particules `SMOKE` puis `FLAME` à une position aléatoire du bloc) et
+  `spin_degrees_at(pos, partial)` fournit `Mth.lerp(partial, oSpin, spin) × 10`.
+  Nettoyage de la table sur `forget`/`forget_many`/`forget_kind`/`clear_registry`.
+- **`render::entity::EntityVisualData::render_transform`** : transformation
+  monde finale optionnelle appliquée à toutes les couches de l'entité après
+  `world_transform`/bascule de mort, intégrée à l'empreinte GPU de
+  `Renderer::set_entities_with_visuals` (ré-upload dès que la rotation change).
+- **`app/frame.rs`** : `build_spawner_display_entities` reproduit
+  `SpawnerRenderer.render` : entité par défaut de `SpawnData.id`
+  (`state.entity`), transformation `T(bloc) · T(0.5,0,0.5) · T(0,0.4,0) ·
+  Ry(spin × 10°) · T(0,−0.2,0) · Rx(−30°) · S(f)` avec
+  `f = 0.53125 / max(bbWidth, bbHeight)` si > 1, échelle Giant 6.0 et
+  `default_renderer_scale` par espèce (`entity::mob`), lumière du bloc du
+  spawner. Le rendu passe par la passe entités existante (modèles/textures
+  Vanilla des mobs) ; la passe atlas des block entities n'émet toujours aucun
+  quad pour le spawner.
+- **Écarts documentés** : le `spawnDelay` client distinct de Vanilla n'est pas
+  dupliqué (le moteur n'a qu'un compteur serveur, utilisé pour la vitesse) ;
+  l'aléa des particules clientes utilise le flux visuel `ambient_rng` séparé
+  au lieu du `Level.random` partagé ; les propriétés NBT `SpawnData` d'entité
+  (variantes, équipement, nom) ne sont pas reflétées par l'entité affichée.
+- **Tests** : `world::block_entity::spawner::tests` **10 passés** (nouveau
+  `client_spin_avance_a_portee_et_s_interpole`), `render::entity` **416
+  passés** (nouveau `render_transform_applique_echelle_et_translation`),
+  `app::frame::spawner_display_tests` **1 passé**, `block_entity` **406
+  passés** (6 ignorés).
+
 ### Apparition naturelle : bébés zombies, jockeys poulet/araignée, effets d'araignée et squelettes armés
 - **`Zombie.finalizeSpawn` / `ZombieGroupData`** : tirage bébé 5 %
   (`nextFloat() < 0.05`) partagé par le groupe (`zombie_baby`), tirage
