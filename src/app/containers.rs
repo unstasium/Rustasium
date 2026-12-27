@@ -6175,12 +6175,19 @@ impl App {
             }
             row += 1;
         }
-        let source = crate::minecraft_data::match_crafting_recipe(&cells, d)
-            .map(|recipe| recipe.source.as_str())
-            .or_else(|| {
-                crate::minecraft_data::match_shapeless_recipe(&cells, d)
-                    .map(|recipe| recipe.source.as_str())
-            });
+        // Recette spéciale du pot décoré : le registre typé la compte sans
+        // l'instancier ; `RecipeCraftedTrigger` doit recevoir `decorated_pot`
+        // avec les quatre ingrédients de la croix (cases 1, 3, 5, 7).
+        let source = if crate::container::decorated_pot::matches(&cells, d) {
+            Some("minecraft:decorated_pot.json")
+        } else {
+            crate::minecraft_data::match_crafting_recipe(&cells, d)
+                .map(|recipe| recipe.source.as_str())
+                .or_else(|| {
+                    crate::minecraft_data::match_shapeless_recipe(&cells, d)
+                        .map(|recipe| recipe.source.as_str())
+                })
+        };
         let recipe = source.map(|source| {
             source
                 .trim_end_matches(".json")

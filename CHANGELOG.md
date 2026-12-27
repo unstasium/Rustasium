@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Artisanat : recette spéciale du pot décoré (`DecoratedPotRecipe`)
+- **Module `container/decorated_pot.rs`** : portage fidèle de
+  `DecoratedPotRecipe` (3×3 uniquement, cases en croix 1/3/5/7 avec un item du
+  tag `#minecraft:decorated_pot_ingredients` — brique ou fragment de poterie —
+  et les cinq autres cases vides) ; le résultat `decorated_pot` porte
+  `BlockEntityTag.sherds` dans l'ordre `Decorations(back, left, right, front)`
+  = grille 1, 3, 5, 7, préfixé `minecraft:` comme `Decorations.save`. Le pot
+  posé reprend ensuite ses quatre faces par le chemin existant
+  (`DecoratedPotBlockEntity.setFromItem`).
+- **Conteneur** (`container/mod.rs`) : `Container::refresh` évalue la recette
+  spéciale après bouclier/ragoût et transmet `result_meta` jusqu'au curseur.
+- **Advancement** (`app/containers.rs`) : `advancement_craft_snapshot`
+  identifie `decorated_pot` et transmet les quatre ingrédients de la croix à
+  `RecipeCraftedTrigger` (déclenche `adventure/craft_decorated_pot_using_only_sherds`
+  uniquement quand les quatre sont des fragments, pas des briques).
+- **Tests** : `container::decorated_pot::tests::` **2 passés**,
+  `container::tests::pot_decore_recette_speciale_et_sherds`, `container::`
+  **233 passés**, `ragoût_suspect` **5 passés**, `decorated_pot` **9 passés**.
+
 ### Moteur mesher : fenêtres entièrement vides ignorées dans `mesh_column_sections`
 - **Court-circuit** (`world/mesher/mod.rs`) : `GreedyMesher::mesh_column_sections`
   ne construit plus la grille dense 18 × 66 × 18 ni n'extrait les six faces

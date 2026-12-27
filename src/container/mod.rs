@@ -26,6 +26,7 @@ pub mod beacon;
 pub mod brewing;
 pub mod cartography;
 pub mod creative;
+pub mod decorated_pot;
 pub mod enchanting;
 pub mod furnace;
 pub mod grindstone;
@@ -1458,6 +1459,14 @@ impl Container {
         if let Some(stew) = crate::container::suspicious_stew::match_suspicious_stew(&cells) {
             self.result = Some(stew.stack);
             self.result_meta = Some(stew.meta);
+            return;
+        }
+        // Recette spéciale `DecoratedPotRecipe` : croix 3×3 de briques/fragments
+        // → pot décoré portant `BlockEntityTag.sherds` (ordre back/left/right/
+        // front = cases 1, 3, 5, 7).
+        if let Some(pot) = crate::container::decorated_pot::match_decorated_pot(&cells, d) {
+            self.result = Some(pot.stack);
+            self.result_meta = Some(pot.meta);
             return;
         }
         self.result = crate::minecraft_data::match_any_crafting(&cells, d).map(|r| r.to_stack());
@@ -5633,6 +5642,55 @@ mod tests {
             15,
             "coffre de cheval = 3 × 5 (HorseInventoryMenu)"
         );
+    }
+
+    /// `DecoratedPotRecipe` : croix 3×3 (cases 1/3/5/7) de briques/fragments →
+    /// pot décoré avec `sherds` ; la prise consomme les 4 ingrédients et
+    /// transporte `BlockEntityTag.sherds` sur le curseur.
+    #[test]
+    fn pot_decore_recette_speciale_et_sherds() {
+        if !crate::minecraft_data::init() {
+            return;
+        }
+        let mut inv = Inventory::default();
+        let mut c = Container::new(ContainerKind::Crafting);
+        let heart = crate::minecraft_data::item_id_by_name("heart_pottery_sherd").unwrap() as u16;
+        let brick = crate::minecraft_data::item_id_by_name("brick").unwrap() as u16;
+        let skull = crate::minecraft_data::item_id_by_name("skull_pottery_sherd").unwrap() as u16;
+        c.grid[1] = ItemStack::new_item(heart, 1);
+        c.grid[3] = ItemStack::new_item(brick, 1);
+        c.grid[5] = ItemStack::new_item(skull, 1);
+        c.grid[7] = ItemStack::new_item(brick, 1);
+        c.refresh();
+        let result = c.result.expect("pot décoré");
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(result.id as u32),
+            Some("decorated_pot")
+        );
+        let expected = [
+            "minecraft:heart_pottery_sherd".to_string(),
+            "minecraft:brick".to_string(),
+            "minecraft:skull_pottery_sherd".to_string(),
+            "minecraft:brick".to_string(),
+        ];
+        assert_eq!(
+            c.result_meta.as_ref().and_then(|m| m.sherds.clone()),
+            Some(expected.clone())
+        );
+        c.click(SlotRef::Result, false, &mut inv);
+        assert_eq!(
+            crate::minecraft_data::item_name_by_id(c.cursor.id as u32),
+            Some("decorated_pot")
+        );
+        assert_eq!(
+            c.cursor_meta.as_ref().and_then(|m| m.sherds.clone()),
+            Some(expected)
+        );
+        assert!(c.grid[1].is_empty()
+            && c.grid[3].is_empty()
+            && c.grid[5].is_empty()
+            && c.grid[7].is_empty());
+        assert!(c.result.is_none() && c.result_meta.is_none());
     }
 
     /// `SuspiciousStewRecipe` : bol + champignon brun + champignon rouge +
