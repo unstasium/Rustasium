@@ -272,7 +272,7 @@ const NEIGHBOR_OFFSETS_8: [(i32, i32); 8] = [
 ///
 /// `None` = voisin non chargé, donc air (comportement historique : les faces
 /// de bordure sont émises) et `FULL_SKY` côté lumière.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct NeighborBorders {
     pub neg_x: Option<Box<[u16]>>,
     pub pos_x: Option<Box<[u16]>>,
@@ -289,6 +289,52 @@ pub struct NeighborBorders {
     pub pos_x_state: Option<Box<[u16]>>,
     pub neg_z_state: Option<Box<[u16]>>,
     pub pos_z_state: Option<Box<[u16]>>,
+    /// Première couche `y` couverte par les tableaux compacts (`0` pour une
+    /// copie complète, `y0` de la bande pour [`World::neighbor_borders_band`]).
+    pub y0: usize,
+    /// Nombre de couches `y` stockées par colonne/ligne (`CHUNK_SIZE_Y` pour
+    /// une copie complète). Les tableaux ont `rows × 16` cellules : l'index
+    /// d'une cellule `(t, y)` est `t * rows + (y - y0)` (voir
+    /// [`NeighborBorders::cell_index`]).
+    pub rows: usize,
+}
+
+impl Default for NeighborBorders {
+    fn default() -> Self {
+        Self::full_window(0, CHUNK_SIZE_Y)
+    }
+}
+
+impl NeighborBorders {
+    /// Bordures vides pour la fenêtre verticale `[y0, y0 + rows)`.
+    pub fn full_window(y0: usize, rows: usize) -> Self {
+        Self {
+            neg_x: None,
+            pos_x: None,
+            neg_z: None,
+            pos_z: None,
+            neg_x_light: None,
+            pos_x_light: None,
+            neg_z_light: None,
+            pos_z_light: None,
+            neg_x_state: None,
+            pos_x_state: None,
+            neg_z_state: None,
+            pos_z_state: None,
+            y0,
+            rows,
+        }
+    }
+
+    /// Index d'une cellule `(t, y)` dans les tableaux compacts, ou `None` si
+    /// `y` est hors de la fenêtre couverte.
+    #[inline]
+    pub fn cell_index(&self, t: usize, y: usize) -> Option<usize> {
+        if self.rows == 0 || y < self.y0 || y >= self.y0 + self.rows {
+            return None;
+        }
+        Some(t * self.rows + (y - self.y0))
+    }
 }
 
 /// World gérant plusieurs chunks
@@ -2918,6 +2964,7 @@ impl World {
         let (neg_z, neg_z_state, neg_z_light) =
             self.border_row_both(cx, cz - 1, CHUNK_SIZE_Z - 1, y0, y1);
         let (pos_z, pos_z_state, pos_z_light) = self.border_row_both(cx, cz + 1, 0, y0, y1);
+        let rows = y1.saturating_sub(y0);
         NeighborBorders {
             neg_x,
             pos_x,
@@ -2931,6 +2978,8 @@ impl World {
             pos_x_state,
             neg_z_state,
             pos_z_state,
+            y0,
+            rows,
         }
     }
 
@@ -2950,9 +2999,10 @@ impl World {
         let Ok(chunk) = arc.lock() else {
             return (None, None, None);
         };
-        let mut blocks = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
-        let mut states = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
-        let mut light = vec![0u8; CHUNK_SIZE_Y * CHUNK_SIZE_Z];
+        let rows = y1.saturating_sub(y0);
+        let mut blocks = vec![0u16; rows * CHUNK_SIZE_Z];
+        let mut states = vec![0u16; rows * CHUNK_SIZE_Z];
+        let mut light = vec![0u8; rows * CHUNK_SIZE_Z];
         chunk.copy_border_column(x, y0, y1, &mut blocks, &mut states, &mut light);
         (
             Some(blocks.into_boxed_slice()),
@@ -2977,9 +3027,10 @@ impl World {
         let Ok(chunk) = arc.lock() else {
             return (None, None, None);
         };
-        let mut blocks = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_X];
-        let mut states = vec![0u16; CHUNK_SIZE_Y * CHUNK_SIZE_X];
-        let mut light = vec![0u8; CHUNK_SIZE_Y * CHUNK_SIZE_X];
+        let rows = y1.saturating_sub(y0);
+        let mut blocks = vec![0u16; rows * CHUNK_SIZE_X];
+        let mut states = vec![0u16; rows * CHUNK_SIZE_X];
+        let mut light = vec![0u8; rows * CHUNK_SIZE_X];
         chunk.copy_border_row(z, y0, y1, &mut blocks, &mut states, &mut light);
         (
             Some(blocks.into_boxed_slice()),
@@ -4482,23 +4533,29 @@ mod tests {
                 (&band.neg_z, &band.neg_z_light),
                 (&band.pos_z, &band.pos_z_light),
             ];
+            let rows = y1 - y0;
+            assert_eq!(band.y0, y0, "début de fenêtre sy={sy}");
+            assert_eq!(band.rows, rows, "hauteur de fenêtre sy={sy}");
+            assert_eq!(full.y0, 0);
+            assert_eq!(full.rows, CHUNK_SIZE_Y);
             for ((fb, fl), (bb, bl)) in pairs.iter().zip(b_pairs.iter()) {
                 let fb = fb.as_ref().unwrap();
                 let fl = fl.as_ref().unwrap();
                 let bb = bb.as_ref().unwrap();
                 let bl = bl.as_ref().unwrap();
-                for y in 0..CHUNK_SIZE_Y {
+                assert_eq!(bb.len(), 16 * rows, "tableau compact blocs sy={sy}");
+                assert_eq!(bl.len(), 16 * rows, "tableau compact lumière sy={sy}");
+                for y in y0..y1 {
                     for t in 0..16 {
-                        let idx = t * CHUNK_SIZE_Y + y;
-                        if y >= y0 && y < y1 {
-                            assert_eq!(bb[idx], fb[idx], "bloc sy={sy} y={y} t={t}");
-                            assert_eq!(bl[idx], fl[idx], "lumière sy={sy} y={y} t={t}");
-                        } else {
-                            assert_eq!(bb[idx], 0, "hors bande bloc sy={sy} y={y}");
-                            assert_eq!(bl[idx], 0, "hors bande lumière sy={sy} y={y}");
-                        }
+                        let full_idx = t * CHUNK_SIZE_Y + y;
+                        let band_idx = band.cell_index(t, y).expect("index dans la bande");
+                        assert_eq!(band_idx, t * rows + (y - y0));
+                        assert_eq!(bb[band_idx], fb[full_idx], "bloc sy={sy} y={y} t={t}");
+                        assert_eq!(bl[band_idx], fl[full_idx], "lumière sy={sy} y={y} t={t}");
                     }
                 }
+                assert!(band.cell_index(0, y0.wrapping_sub(1)).is_none());
+                assert!(band.cell_index(0, y1).is_none());
             }
         }
     }

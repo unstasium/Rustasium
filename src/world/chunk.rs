@@ -1448,16 +1448,15 @@ impl Chunk {
         CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z
     }
 
-    /// Récupère les UVs d'atlas pour un bloc et une face
-    /// Copie rapide d'une **colonne** `x` du chunk (blocs + lumière packée)
-    /// pour les bordures de voisins du mesher.
+    /// Copie rapide d'une **colonne** `x` du chunk (blocs + états + lumière
+    /// packée) pour les bordures de voisins du mesher.
     ///
-    /// `blocks` reçoit le bloc (`palette_blocks`) et `light` la lumière packée,
-    /// tous deux indexés `[z * CHUNK_SIZE_Y + y]` (`len = 16 × 384`). Seules
-    /// les lignes `y ∈ y0..y1` sont écrites (le reste est laissé intact) :
-    /// le maillage d'une section ne lit que la fenêtre de runs ±1 (bordures
-    /// partielles `copy_border_column_band`). Un chunk à palette constante
-    /// (air/pierre plein) remplit sans lire d'indices.
+    /// Les tableaux de sortie sont **compacts** sur la fenêtre verticale
+    /// `y ∈ y0..y1` : `rows = y1 - y0`, longueur `16 × rows`, index
+    /// `[z * rows + (y - y0)]` (voir `NeighborBorders::cell_index`). Une copie
+    /// complète (`y0 = 0`, `y1 = 384`) garde exactement l'ancienne disposition
+    /// `[z * 384 + y]` ; une bande de section ne réserve plus que ~1/6 de la
+    /// mémoire. Un chunk à palette constante remplit sans lire d'indices.
     #[inline]
     pub(crate) fn copy_border_column(
         &self,
@@ -1468,53 +1467,58 @@ impl Chunk {
         states: &mut [u16],
         light: &mut [u8],
     ) {
-        debug_assert_eq!(blocks.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
-        debug_assert_eq!(states.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
-        debug_assert_eq!(light.len(), CHUNK_SIZE_Y * CHUNK_SIZE_Z);
         let y1 = y1.min(CHUNK_SIZE_Y);
         if y0 >= y1 || x >= CHUNK_SIZE_X {
             return;
         }
+        let rows = y1 - y0;
+        debug_assert_eq!(blocks.len(), rows * CHUNK_SIZE_Z);
+        debug_assert_eq!(states.len(), rows * CHUNK_SIZE_Z);
+        debug_assert_eq!(light.len(), rows * CHUNK_SIZE_Z);
         let pal = &self.palette_blocks;
         let spal = &self.palette;
         if pal.len() == 1 {
             let value = pal[0];
             let svalue = spal[0];
             for y in y0..y1 {
+                let dy = y - y0;
                 for z in 0..CHUNK_SIZE_Z {
-                    blocks[z * CHUNK_SIZE_Y + y] = value;
-                    states[z * CHUNK_SIZE_Y + y] = svalue;
+                    let dst = z * rows + dy;
+                    let src = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                    blocks[dst] = value;
+                    states[dst] = svalue;
+                    light[dst] = self.light[src];
                 }
             }
         } else if let Some(indices16) = &self.indices16 {
             for y in y0..y1 {
-                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
+                let dy = y - y0;
                 for z in 0..CHUNK_SIZE_Z {
-                    let pi = indices16[base + z * CHUNK_SIZE_X] as usize;
-                    blocks[z * CHUNK_SIZE_Y + y] = pal[pi];
-                    states[z * CHUNK_SIZE_Y + y] = spal[pi];
+                    let dst = z * rows + dy;
+                    let src = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                    let pi = indices16[src] as usize;
+                    blocks[dst] = pal[pi];
+                    states[dst] = spal[pi];
+                    light[dst] = self.light[src];
                 }
             }
         } else {
             for y in y0..y1 {
-                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
+                let dy = y - y0;
                 for z in 0..CHUNK_SIZE_Z {
-                    let pi = self.indices[base + z * CHUNK_SIZE_X] as usize;
-                    blocks[z * CHUNK_SIZE_Y + y] = pal[pi];
-                    states[z * CHUNK_SIZE_Y + y] = spal[pi];
+                    let dst = z * rows + dy;
+                    let src = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                    let pi = self.indices[src] as usize;
+                    blocks[dst] = pal[pi];
+                    states[dst] = spal[pi];
+                    light[dst] = self.light[src];
                 }
-            }
-        }
-        for y in y0..y1 {
-            let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + x;
-            for z in 0..CHUNK_SIZE_Z {
-                light[z * CHUNK_SIZE_Y + y] = self.light[base + z * CHUNK_SIZE_X];
             }
         }
     }
 
-    /// Idem [`Self::copy_border_column`] pour une **ligne** `z`
-    /// (`[x * CHUNK_SIZE_Y + y]`).
+    /// Idem [`Self::copy_border_column`] pour une **ligne** `z` : index compact
+    /// `[x * rows + (y - y0)]`.
     #[inline]
     pub(crate) fn copy_border_row(
         &self,
@@ -1525,47 +1529,52 @@ impl Chunk {
         states: &mut [u16],
         light: &mut [u8],
     ) {
-        debug_assert_eq!(blocks.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
-        debug_assert_eq!(states.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
-        debug_assert_eq!(light.len(), CHUNK_SIZE_Y * CHUNK_SIZE_X);
         let y1 = y1.min(CHUNK_SIZE_Y);
         if y0 >= y1 || z >= CHUNK_SIZE_Z {
             return;
         }
+        let rows = y1 - y0;
+        debug_assert_eq!(blocks.len(), rows * CHUNK_SIZE_X);
+        debug_assert_eq!(states.len(), rows * CHUNK_SIZE_X);
+        debug_assert_eq!(light.len(), rows * CHUNK_SIZE_X);
         let pal = &self.palette_blocks;
         let spal = &self.palette;
         if pal.len() == 1 {
             let value = pal[0];
             let svalue = spal[0];
             for y in y0..y1 {
+                let dy = y - y0;
                 for x in 0..CHUNK_SIZE_X {
-                    blocks[x * CHUNK_SIZE_Y + y] = value;
-                    states[x * CHUNK_SIZE_Y + y] = svalue;
+                    let dst = x * rows + dy;
+                    let src = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                    blocks[dst] = value;
+                    states[dst] = svalue;
+                    light[dst] = self.light[src];
                 }
             }
         } else if let Some(indices16) = &self.indices16 {
             for y in y0..y1 {
-                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
+                let dy = y - y0;
                 for x in 0..CHUNK_SIZE_X {
-                    let pi = indices16[base + x] as usize;
-                    blocks[x * CHUNK_SIZE_Y + y] = pal[pi];
-                    states[x * CHUNK_SIZE_Y + y] = spal[pi];
+                    let dst = x * rows + dy;
+                    let src = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                    let pi = indices16[src] as usize;
+                    blocks[dst] = pal[pi];
+                    states[dst] = spal[pi];
+                    light[dst] = self.light[src];
                 }
             }
         } else {
             for y in y0..y1 {
-                let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
+                let dy = y - y0;
                 for x in 0..CHUNK_SIZE_X {
-                    let pi = self.indices[base + x] as usize;
-                    blocks[x * CHUNK_SIZE_Y + y] = pal[pi];
-                    states[x * CHUNK_SIZE_Y + y] = spal[pi];
+                    let dst = x * rows + dy;
+                    let src = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x;
+                    let pi = self.indices[src] as usize;
+                    blocks[dst] = pal[pi];
+                    states[dst] = spal[pi];
+                    light[dst] = self.light[src];
                 }
-            }
-        }
-        for y in y0..y1 {
-            let base = y * CHUNK_SIZE_X * CHUNK_SIZE_X + z * CHUNK_SIZE_X;
-            for x in 0..CHUNK_SIZE_X {
-                light[x * CHUNK_SIZE_Y + y] = self.light[base + x];
             }
         }
     }

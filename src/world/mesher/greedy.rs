@@ -746,21 +746,25 @@ impl MeshCtx<'_> {
                 .block_in_bounds(x as usize, y as usize, z as usize);
         }
         if in_x {
-            // Ligne z du voisin (index [x * CHUNK_SIZE_Y + y]).
-            let idx = x as usize * CHUNK_SIZE_Y + y as usize;
+            // Ligne z du voisin (index compact `x * rows + (y - y0)`).
             let row = if z < 0 {
                 &self.nb.neg_z
             } else {
                 &self.nb.pos_z
             };
+            let Some(idx) = self.nb.cell_index(x as usize, y as usize) else {
+                return BLOCK_AIR;
+            };
             row.as_ref().map_or(BLOCK_AIR, |r| r[idx])
         } else if in_z {
-            // Colonne x du voisin (index [z * CHUNK_SIZE_Y + y]).
-            let idx = z as usize * CHUNK_SIZE_Y + y as usize;
+            // Colonne x du voisin (index compact `z * rows + (y - y0)`).
             let col = if x < 0 {
                 &self.nb.neg_x
             } else {
                 &self.nb.pos_x
+            };
+            let Some(idx) = self.nb.cell_index(z as usize, y as usize) else {
+                return BLOCK_AIR;
             };
             col.as_ref().map_or(BLOCK_AIR, |c| c[idx])
         } else {
@@ -834,19 +838,23 @@ impl MeshCtx<'_> {
                 .light_in_bounds(x as usize, y as usize, z as usize);
         }
         if in_x {
-            let idx = x as usize * CHUNK_SIZE_Y + y as usize;
             let row = if z < 0 {
                 &self.nb.neg_z_light
             } else {
                 &self.nb.pos_z_light
             };
+            let Some(idx) = self.nb.cell_index(x as usize, y as usize) else {
+                return FULL_SKY;
+            };
             row.as_ref().map_or(FULL_SKY, |r| r[idx])
         } else if in_z {
-            let idx = z as usize * CHUNK_SIZE_Y + y as usize;
             let col = if x < 0 {
                 &self.nb.neg_x_light
             } else {
                 &self.nb.pos_x_light
+            };
+            let Some(idx) = self.nb.cell_index(z as usize, y as usize) else {
+                return FULL_SKY;
             };
             col.as_ref().map_or(FULL_SKY, |c| c[idx])
         } else {

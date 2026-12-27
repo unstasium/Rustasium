@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Moteur mesher : bordures de voisins compactées sur la bande de section
+- **Fenêtre compacte** (`world/world.rs`, `world/chunk.rs`, `world/mesher/greedy.rs`,
+  `world/light.rs`) : `NeighborBorders` porte `y0`/`rows` et
+  `cell_index(t, y)` ; `neighbor_borders_band` n'alloue plus 12 tableaux de
+  `16 × 384` cellules (≈ 123 Kio) par re-maillage de section mais
+  `16 × rows` (≈ 21 Kio pour une fenêtre de 66 couches, ×6 moins), et
+  `copy_border_column`/`copy_border_row` écrivent l'index compact
+  `[t * rows + (y − y0)]` avec la lumière copiée dans la même boucle. La copie
+  complète (`y0 = 0`, `rows = 384`) garde exactement l'ancienne disposition
+  `[t * 384 + y]` (aucun changement pour le mesher asynchrone ni la lumière).
+  `MeshCtx::block`/`light` et `FocusGrid::border_cell` passent par
+  `cell_index`.
+- **Mesure reproductible**
+  (`world::world::tests::bench_copier_bordures`, `--ignored`, 2 000 copies,
+  même machine/profil test) : bande de section **14,31 ms → 11,95 ms**
+  (≈ −17 %), copie complète inchangée (≈ 64 ms).
+- **Tests** : `world::world::tests::neighbor_borders_band_egale_la_fenetre_du_complet`
+  vérifie en plus `y0`/`rows`, la longueur compacte des tableaux et les bornes
+  de `cell_index` ; `mesher::` **79 passés**, `world::chunk::` **30 passés**,
+  `neighbor_borders` **3 passés**.
+
 ### Rendu : cœurs gelés, tremblement `isShaking` et brouillard de cécité
 - **Cœurs gelés** (`ui/hud.rs`, `app/gui.rs`) : `heart_type_for_effects`
   prend `fully_frozen` (`Player.isFullyFrozen()` = `ticks_frozen >= 140`) après

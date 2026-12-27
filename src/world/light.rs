@@ -742,7 +742,7 @@ impl FocusGrid {
         let yi = y as usize;
         let (blocks, states, lights, idx) =
             if lz >= 0 && lz < CHUNK_SIZE_Z as i32 && (lx == -1 || lx == CHUNK_SIZE_X as i32) {
-                let idx = lz as usize * CHUNK_SIZE_Y + yi;
+                let idx = self.nb.cell_index(lz as usize, yi)?;
                 if lx < 0 {
                     (&self.nb.neg_x, &self.nb.neg_x_state, &self.nb.neg_x_light, idx)
                 } else {
@@ -750,7 +750,7 @@ impl FocusGrid {
                 }
             } else if lx >= 0 && lx < CHUNK_SIZE_X as i32 && (lz == -1 || lz == CHUNK_SIZE_Z as i32)
             {
-                let idx = lx as usize * CHUNK_SIZE_Y + yi;
+                let idx = self.nb.cell_index(lx as usize, yi)?;
                 if lz < 0 {
                     (&self.nb.neg_z, &self.nb.neg_z_state, &self.nb.neg_z_light, idx)
                 } else {
