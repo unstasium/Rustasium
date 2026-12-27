@@ -102,6 +102,13 @@ impl World {
 /// `budget == None` laisse la liste intacte (comportement historique : le tri
 /// de `generate_missing_chunks` s'occupe du déterminisme de la décoration).
 /// `budget == Some(0)` vide la liste (aucune génération).
+#[inline]
+fn distance_order_key(key: ChunkKey, center: ChunkKey) -> (i64, i32, i32) {
+    let dx = (key.0 as i64) - (center.0 as i64);
+    let dz = (key.1 as i64) - (center.1 as i64);
+    (dx * dx + dz * dz, key.0, key.1)
+}
+
 pub(crate) fn limit_to_nearest(
     missing: &mut Vec<ChunkKey>,
     center: ChunkKey,
@@ -111,23 +118,25 @@ pub(crate) fn limit_to_nearest(
     if missing.len() <= budget {
         return;
     }
-    missing.sort_by_key(|&(x, z)| {
-        let dx = (x as i64) - (center.0 as i64);
-        let dz = (z as i64) - (center.1 as i64);
-        (dx * dx + dz * dz, x, z)
-    });
+    // Sélection O(M) des `budget` premiers selon l'ordre total (distance², x,
+    // z), puis tri des seuls éléments retenus : même ensemble et même ordre que
+    // le tri complet + troncature, sans trier les ~2 000 clés écartées à
+    // chaque frame de streaming.
+    if budget == 0 {
+        missing.clear();
+        return;
+    }
+    let last = budget - 1;
+    missing.select_nth_unstable_by_key(last, |&key| distance_order_key(key, center));
     missing.truncate(budget);
+    missing.sort_unstable_by_key(|&key| distance_order_key(key, center));
 }
 
 /// Trie `missing` du plus proche au plus loin, **sans troncature** (chemin
 /// asynchrone : la file d'envoi est bornée par le nombre de jobs en vol, pas
 /// par le budget d'insertion).
 pub(crate) fn sort_by_distance(missing: &mut [ChunkKey], center: ChunkKey) {
-    missing.sort_by_key(|&(x, z)| {
-        let dx = (x as i64) - (center.0 as i64);
-        let dz = (z as i64) - (center.1 as i64);
-        (dx * dx + dz * dz, x, z)
-    });
+    missing.sort_unstable_by_key(|&key| distance_order_key(key, center));
 }
 
 /// Distance² (en chunks) entre `key` et `center`, utilisée comme priorité de
@@ -590,6 +599,64 @@ mod tests {
         let mut none_left = vec![(0, 0)];
         limit_to_nearest(&mut none_left, (0, 0), Some(0));
         assert!(none_left.is_empty());
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : sélection des 16 chunks les
+    /// plus proches parmi un carré 47×47 (2 209 clés, config rayon 20 + marge
+    /// 3) ; compare le tri complet (ancien) à `select_nth` + tri des 16.
+    /// `cargo test --bin minecraft_rs --profile test bench_limit_to_nearest -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_limit_to_nearest() {
+        let radius = 20 + 3;
+        let all: Vec<ChunkKey> = (-radius..=radius)
+            .flat_map(|x| (-radius..=radius).map(move |z| (x, z)))
+            .collect();
+        let center = (0, 0);
+        let iterations = 50usize;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..iterations {
+            let mut keys = all.clone();
+            let budget = 16usize;
+            if keys.len() > budget {
+                keys.sort_by_key(|&(x, z)| {
+                    let dx = (x as i64) - (center.0 as i64);
+                    let dz = (z as i64) - (center.1 as i64);
+                    (dx * dx + dz * dz, x, z)
+                });
+                keys.truncate(budget);
+            }
+            acc += keys.len();
+            std::hint::black_box(&keys);
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        let mut expected_acc = 0usize;
+        for _ in 0..iterations {
+            let mut keys = all.clone();
+            limit_to_nearest(&mut keys, center, Some(16));
+            expected_acc += keys.len();
+            std::hint::black_box(&keys);
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(acc, expected_acc);
+        // Même ensemble et même ordre que le tri complet.
+        let mut ref_keys = all.clone();
+        ref_keys.sort_by_key(|&(x, z)| {
+            let dx = (x as i64) - (center.0 as i64);
+            let dz = (z as i64) - (center.1 as i64);
+            (dx * dx + dz * dz, x, z)
+        });
+        ref_keys.truncate(16);
+        let mut got = all.clone();
+        limit_to_nearest(&mut got, center, Some(16));
+        assert_eq!(got, ref_keys);
+        println!(
+            "[STREAM-LIMIT] {} clés × {iterations} : tri complet {old_ms:.2} ms, select_nth {new_ms:.2} ms, gain ×{:.1}",
+            all.len(),
+            old_ms / new_ms.max(1e-6)
+        );
     }
 
     /// Les anneaux de maillage couvrent exactement le carré de rayon `r`, sans

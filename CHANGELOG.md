@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur streaming : sélection des chunks manquants sans tri complet
+- **Sélection** (`world/streaming.rs`) : `limit_to_nearest` utilise
+  `select_nth_unstable_by_key` (clé totale identique `(distance², x, z)`) pour
+  isoler les `budget` clés les plus proches parmi toutes les clés manquantes,
+  puis ne trie que ces `budget` clés (16 par défaut en jeu) au lieu de trier
+  les ~2 000–2 600 clés du carré de streaming à chaque frame ; `budget == 0`
+  vide directement la liste. `sort_by_distance` partage la même clé et passe
+  en tri instable (déjà uniquement ordonné par clé totale). Ensemble et ordre
+  finaux strictement identiques à l'ancien tri complet + troncature.
+- **Mesure reproductible**
+  (`world::streaming::tests::bench_limit_to_nearest`, `--ignored`, 2 209 clés
+  47×47, budget 16, 50 itérations) : tri complet **4,79 ms** → sélection
+  **1,20 ms** (≈ ×4), avec vérification d'égalité exacte de la liste obtenue.
+- **Tests** : `world::streaming::tests` **8 passés** (1 ignoré : bench),
+  dont `limit_to_nearest_orders_and_truncates`.
+
 ### Moteur block entities : ticks stables sans réécriture ni invalidation du snapshot de rendu
 - **Registre** (`world/block_entity/mod.rs`) : `Registry::insert_if_changed`
   compare l'entité (dérivation `PartialEq`) et ne réécrit ni ne bumpe la
