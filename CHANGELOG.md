@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### Distributeur : `BucketTag` complet et nom personnalisé des seaux/œufs
+- **`world::block_entity::dispenser`** (`Behavior::MobBucket`) : le
+  distributeur relit désormais le `ItemMeta` du slot comme l'utilisation
+  manuelle (`App::use_mob_bucket`) : `from_bucket = true` (`MobBucketItem.spawn`
+  → `setFromBucket(true)`), `Mob::apply_bucket_tag` sur `ItemMeta::bucket_tag`
+  (`BucketVariantTag` du poisson tropical/axolotl, `Variant`, `Health`, `Age`,
+  `HuntingCooldown`, drapeaux `NoAI`/`Silent`/`NoGravity`/`Glowing`/
+  `Invulnerable`) et nom personnalisé du seau (`display.Name` →
+  `appendCustomNameConfig`).
+- **`Behavior::SpawnEgg`** : un œuf de spawn renommé transmet aussi son
+  `ItemMeta::custom_name` au mob créé (`EntityType.spawn(level, stack, …)` →
+  `appendCustomNameConfig`).
+- **Tests** : `world::block_entity::dispenser` **50 passés** (nouveau
+  `dispenser_mob_bucket_applique_bucket_tag_et_nom`).
+
 ### Moteur rendu/mesher : fin du double rendu des blocs à block entity (BER)
 - **`world::block_model::uses_block_entity_renderer`** : nouvelle table des
   blocs dont la géométrie Vanilla est entièrement produite par un

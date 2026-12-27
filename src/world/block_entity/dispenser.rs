@@ -192,17 +192,17 @@
 //     `minecraft:warm_ocean` via `environment::biome_at`, tirage 1/4 dans
 //     `#underwater_bonemeals` = `seagrass` + `#corals` + `#wall_corals`,
 //     réorientation 4× des wall fans, `canSurvive` par type) ;
-//   · **seaux de mobs** : `BucketVariantTag` (axolotl/poisson tropical),
-//     `Health`, `Age` et nom personnalisé du seau ne sont pas lisibles depuis
-//     `ItemMeta` (aucun champ de tag brut/bucket dans `ItemMeta`, hors
-//     périmètre `minecraft_data`) ; `Mob` porte désormais `variants.axolotl`/
-//     `tropical_fish`, `health`, `set_age` et `baby`/`baby_age`, mais cette
-//     source NBT manque ; `FromBucket` n'a toujours pas de champ dans `Mob`
-//     (et le nom personnalisé non plus) → variante par défaut, mob vivant
-//     sans état « sorti du seau » ;
-//     `pending_dispenser_spawn_eggs` fait jouer un son d'ambiance par l'app
-//     (comme `EntityType.create` → `Mob.playAmbientSound`, donc conforme au
-//     spawn Vanilla) ;
+//   · **seaux de mobs** : le distributeur relit `ItemMeta::bucket_tag`
+//     (`BucketVariantTag`, `Health`, `Age`, `HuntingCooldown`, drapeaux
+//     `NoAI`/`Silent`/`NoGravity`/`Glowing`/`Invulnerable`) via
+//     `Mob::apply_bucket_tag`, marque `from_bucket` (`MobBucketItem.spawn`
+//     → `setFromBucket(true)`) et réapplique le nom personnalisé
+//     (`appendCustomNameConfig`), comme l'utilisation manuelle du seau
+//     (`App::use_mob_bucket`) ; les œufs de spawn reprennent aussi le nom
+//     personnalisé de la pile (`EntityType.spawn(level, stack, …)` →
+//     `appendCustomNameConfig`) ; `pending_dispenser_spawn_eggs` fait jouer un
+//     son d'ambiance par l'app (comme `EntityType.create` →
+//     `Mob.playAmbientSound`, donc conforme au spawn Vanilla) ;
 //   · **équipement d'armure sur mobs** : porté (`App::resolve_dispenser_armor`
 //     résout armor stands puis `Mob.canTakeItem` : emplacement vide +
 //     `canPickUpLoot`, surcharges `Panda`/`Fox`/`Dolphin` main principale
@@ -1606,7 +1606,19 @@ fn dispenser_dispense(
                         front.1 as f32,
                         front.2 as f32 + 0.5,
                     );
-                    let mob = crate::entity::mob::Mob::new(kind, position, rng);
+                    let mut mob = crate::entity::mob::Mob::new(kind, position, rng);
+                    // `MobBucketItem.spawn` : `loadFromBucketTag` puis
+                    // `setFromBucket(true)` et `appendCustomNameConfig` sur le
+                    // nom personnalisé du seau (`display.Name`).
+                    mob.from_bucket = true;
+                    if let Some(meta) = slot_meta {
+                        if let Some(tag) = &meta.bucket_tag {
+                            mob.apply_bucket_tag(tag);
+                        }
+                        if let Some(name) = &meta.custom_name {
+                            mob.custom_name = Some(name.clone());
+                        }
+                    }
                     world.pending_dispenser_spawn_eggs.push(mob);
                     crate::world::game_event::emit(
                         world,
@@ -1906,7 +1918,14 @@ fn dispenser_dispense(
                     front.1 as f32,
                     front.2 as f32 + 0.5,
                 );
-                let mob = crate::entity::mob::Mob::new(kind, position, rng);
+                let mut mob = crate::entity::mob::Mob::new(kind, position, rng);
+                // `EntityType.spawn(level, itemstack, …)` → `appendCustomNameConfig` :
+                // un œuf de spawn renommé transmet son nom au mob.
+                if let Some(meta) = slot_meta {
+                    if let Some(name) = &meta.custom_name {
+                        mob.custom_name = Some(name.clone());
+                    }
+                }
                 world.pending_dispenser_spawn_eggs.push(mob);
                 crate::world::game_event::emit(
                     world,
@@ -7278,6 +7297,78 @@ mod tests {
         }
         super::super::forget(pos);
         clear_dispensed_items();
+    }
+
+    /// Seau de mob avec `ItemMeta` (`BucketTag` + nom personnalisé) : le
+    /// distributeur applique `loadFromBucketTag`, `setFromBucket(true)` et
+    /// `appendCustomNameConfig` (variante, PV, âge, cooldown, drapeaux, nom).
+    /// Un œuf de spawn renommé transmet aussi son nom.
+    #[test]
+    fn dispenser_mob_bucket_applique_bucket_tag_et_nom() {
+        data();
+        let _guard = super::super::test_lock();
+        clear_dispensed_items();
+        clear_dispenser_particles();
+        clear_dispenser_level_events();
+        let pos = (2, 300, 2);
+        let front = (3, 300, 2);
+        let mut world = empty_world(77);
+        let mut be = DispenserState::new(false);
+        be.slots[0] = named_item("axolotl_bucket", 1);
+        place_dispenser(&mut world, pos, "east", false, be);
+        let meta = ItemMeta {
+            custom_name: Some("Lulu".to_string()),
+            bucket_tag: Some(crate::minecraft_data::BucketTag {
+                health: Some(7.0),
+                age: Some(-100),
+                variant: Some(2),
+                hunting_cooldown: Some(45),
+                no_ai: Some(true),
+                silent: Some(true),
+                glowing: Some(true),
+                invulnerable: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::container::store_block_entity_meta(pos, vec![Some(meta.clone())]);
+        let mut dirty = Vec::new();
+        assert!(dispense_from(&mut world, pos, &mut dirty));
+        let mobs = world.take_dispenser_spawn_eggs();
+        assert_eq!(mobs.len(), 1);
+        let mob = &mobs[0];
+        assert_eq!(mob.kind, MobKind::Axolotl);
+        assert!(mob.from_bucket, "MobBucketItem.spawn → setFromBucket(true)");
+        assert_eq!(mob.health, 7.0, "Health du seau");
+        assert!(mob.baby, "Age négatif → bébé axolotl");
+        assert_eq!(mob.baby_age, 100);
+        assert_eq!(mob.variants.axolotl, Some(crate::render::entity::variants::AxolotlVariant::ALL[2]));
+        assert_eq!(mob.axolotl.as_ref().unwrap().hunting_cooldown, 45);
+        assert!(mob.no_ai && mob.silent && mob.glowing && mob.invulnerable);
+        assert_eq!(mob.custom_name.as_deref(), Some("Lulu"));
+        super::super::clear_item_meta_slot(pos, 0);
+        super::super::forget(pos);
+        clear_dispenser_level_events();
+
+        // Œuf de spawn renommé : le nom du composant est posé sur le mob.
+        clear_dispensed_items();
+        let mut world = empty_world(78);
+        let mut be = DispenserState::new(false);
+        be.slots[0] = named_item("zombie_spawn_egg", 1);
+        place_dispenser(&mut world, pos, "east", false, be);
+        let egg_meta = ItemMeta {
+            custom_name: Some("Bobby".to_string()),
+            ..Default::default()
+        };
+        crate::container::store_block_entity_meta(pos, vec![Some(egg_meta)]);
+        assert!(dispense_from(&mut world, pos, &mut dirty));
+        let mobs = world.take_dispenser_spawn_eggs();
+        assert_eq!(mobs.len(), 1);
+        assert_eq!(mobs[0].custom_name.as_deref(), Some("Bobby"));
+        super::super::clear_item_meta_slot(pos, 0);
+        super::super::forget(pos);
+        clear_dispensed_items();
+        clear_dispenser_level_events();
     }
 
     /// Demandes d'armure : chaque `DispenserArmorRequest` porte le son
