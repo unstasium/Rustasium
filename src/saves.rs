@@ -7215,6 +7215,9 @@ mod tests {
         mob.ai.anger_ticks = 123;
         mob.ai.swell = 12;
         mob.ai.swell_dir = 1;
+        // Creeper allumé (`ignited`) : la lecture de `Fuse` rétablit
+        // `swell_dir = 1` (sinon `-1`, Creeper.java l.128-132).
+        mob.creeper_ignited = true;
         mob.powered = true;
         mob.explosion_radius = 5.0;
 
@@ -7272,6 +7275,7 @@ mod tests {
         assert!(weakness.ambient);
         assert_eq!(back.ai.anger_ticks, 123);
         assert_eq!(back.ai.swell, 12);
+        assert!(back.creeper_ignited);
         assert_eq!(back.ai.swell_dir, 1);
         assert!(back.powered);
         assert!((back.explosion_radius - 5.0).abs() < 1e-4);

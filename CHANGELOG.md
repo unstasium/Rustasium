@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### Correctifs : test de persistance du creeper allumé
+- `saved_mob_persistance_etendue` (`saves.rs`) marque désormais le creeper
+  `ignited` avant l'aller-retour : `Creeper.readAdditionalSaveData` rétablit
+  `swell_dir = 1` depuis `Fuse` uniquement si `ignited` est vrai (sinon `-1`),
+  ce qui alignait le test sur un état incohérent depuis le portage de
+  l'allumage du creeper.
+
 ### Événements de jeu : explosions, consommation, utilisation d'item et équipement (capteurs sculk)
 - **`Explosion.explode`** (`world/block_entity/explosion.rs`) : tout
   `explode_impl` (TNT, creepers, lits, crânes du Wither, fusées…) émet
