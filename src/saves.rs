@@ -2690,6 +2690,9 @@ pub struct SavedFishing {
     pub rod_max_damage: u16,
     pub rod_broken: bool,
     pub rng: u32,
+    /// `FishingHook.fishAngle` (degrés) : direction de l'approche du poisson.
+    /// Absent des anciennes sauvegardes → 0.0 (`serde(default)`).
+    pub fish_angle: f32,
     pub last_category: Option<String>,
     #[serde(flatten, default)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -4830,6 +4833,7 @@ impl SavedFishing {
             rod_max_damage: state.rod_max_damage,
             rod_broken: state.rod_broken,
             rng: state.rng,
+            fish_angle: state.fish_angle,
             last_category: state
                 .last_category
                 .map(|c| Self::category_name(c).to_string()),
@@ -4850,6 +4854,7 @@ impl SavedFishing {
         state.rod_damage = self.rod_damage;
         state.rod_max_damage = self.rod_max_damage.max(1);
         state.rod_broken = self.rod_broken;
+        state.fish_angle = self.fish_angle;
         state.last_category = self.last_category.as_deref().and_then(Self::category_from);
         state
     }
@@ -6606,6 +6611,7 @@ mod tests {
                 rod_max_damage: 64,
                 rod_broken: false,
                 rng: 123,
+                fish_angle: 42.5,
                 last_category: Some("treasure".into()),
                 extra: HashMap::new(),
             }),
@@ -6651,6 +6657,12 @@ mod tests {
         assert_eq!(back.bosses[0].health, 150.0);
         assert_eq!(back.raids.bad_omen, 3);
         assert_eq!(back.fishing.as_ref().unwrap().rod_damage, 13);
+        assert_eq!(back.fishing.as_ref().unwrap().fish_angle, 42.5);
+        assert_eq!(
+            back.fishing.as_ref().unwrap().to_state().fish_angle,
+            42.5,
+            "fishAngle restauré dans l'état"
+        );
         assert_eq!(back.primed_tnt.len(), 1);
         let primed = back.primed_tnt[0].to_primed();
         assert_eq!(primed.fuse, 67);

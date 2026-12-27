@@ -1,5 +1,36 @@
 ## [Unreleased]
 
+### Pêche : arrêt sans canne, accroche balayée et persistance de `fishAngle`
+- **Arrêt de la ligne** (`world/fishing.rs`, `app/mobs.rs`) : portage de
+  `FishingHook.shouldStopFishing` — nouvelle API
+  `tick_with_owner_and_rod(world, owner, has_rod)` / `should_stop_fishing`.
+  `App::tick_fishing` vérifie qu'une canne (`fishing_rod`) est tenue en main
+  principale **ou** en seconde main (`Inventory.slots[OFFHAND_SLOT]`) ; sinon
+  la ligne est remontée silencieusement (`discard()`, sans son ni usure),
+  comme changer d'objet en main en jeu. L'ancienne
+  `tick_with_owner` reste équivalente avec `has_rod = true`.
+- **Accroche balayée** (`world/fishing.rs`, `app/mobs.rs`) : le bouchon
+  expose `bobber_prev_pos` → `bobber_pos` (déplacement réel du tick) et
+  `App::find_fishing_hook_collision` teste le segment contre chaque AABB
+  d'entité gonflée de `0,3` (`clip_segment_aabb` / `swept_aabb_hit`, méthode
+  des dalles, `Some(0)` si déjà dedans), en retenant l'intersection la plus
+  proche du départ (`ProjectileUtil.getHitResultOnMoveVector` /
+  `EntityHitResult`). Un bouchon rapide ne traverse plus une entité entre deux
+  positions.
+- **Persistance** (`saves.rs`) : `SavedFishing::fish_angle` (défaut `0.0`
+  pour les anciennes sauvegardes) sauvegarde/restaure
+  `FishingHook.fishAngle` ; la file de particules et le pitch de touche
+  restent documentés comme non persistés.
+- **Écarts mis à jour** : en-tête de `world/fishing.rs` (vanilla teste
+  `position + deltaMovement` avant gravité/déplacement, écart < 1 tick de
+  gravité ; l'état « joueur retiré/mort » reste évalué par l'appelant).
+- **Tests** : `should_stop_fishing_exige_une_canne`,
+  `accroche_balayee_segment_aabb`,
+  `positions_balayees_du_bouchon_mises_a_jour`,
+  `fishing_rod_changement_d_item_remonte_la_ligne`,
+  `entities_round_trip_villager_item_boat_boss` (round-trip `fish_angle`) ;
+  `world::fishing` 24 verts, pêche `app::mobs` 3 verts.
+
 ### Moteur : section vide du mesher court-circuitée (sans grille de fenêtre)
 - **Mesher** (`world/mesher/mod.rs`) : `mesh_section_with_seed` renvoie
   directement un `GreedyMesh` vide à l'origine exacte de la section quand

@@ -44,11 +44,15 @@
 // tirage supplémentaire sur le PRNG de jeu) ; `app::mobs::tick_fishing` les
 // injecte dans le `ParticleSystem`.
 //
-// Écarts restants documentés : test d'accroche par proximité du point bouchon
-// (pas de raycast swept exact) ; la canne changée en main n'est pas vérifiée
-// par ce module (l'app peut remonter via `reel_in`) ; angle `fishAngle`, file
-// de particules et pitch de touche non persistés dans `entities.json` (un
-// bouchon rechargé repart avec un angle nul).
+// Écarts restants documentés : `shouldStopFishing` vérifie la canne en main
+// ou en seconde main via l'appelant (`tick_with_owner_and_rod`), mais l'état
+// « joueur retiré/mort » n'est pas représenté par ce module ; la file de
+// particules et le pitch de touche ne sont pas persistés dans `entities.json`.
+// L'accroche est balayée le long du déplacement réel du bouchon
+// (`bobber_prev_pos` → `bobber_pos`, AABB gonflée de 0,3) ; Vanilla teste le
+// vecteur `position → position + deltaMovement` avant gravité et déplacement
+// (écart < 1 tick de gravité). `fishAngle` est désormais persisté
+// (`SavedFishing::fish_angle`).
 //
 // ## Règles Vanilla (1.20.1) reprises
 //
@@ -278,6 +282,9 @@ pub struct FishingState {
     pub wait_lure: u8,
     /// Position du bouchon (monde).
     pub bobber_pos: Vector3<f32>,
+    /// Position du bouchon au début du dernier déplacement (segment balayé
+    /// pour l'accroche des entités, `ProjectileUtil.getHitResultOnMoveVector`).
+    pub bobber_prev_pos: Vector3<f32>,
     /// Vitesse courante du bouchon (blocs/tick).
     pub bobber_velocity: Vector3<f32>,
     /// Physique active (lancer joueur) ; `false` = bouchon ancré (`start_cast`).
@@ -338,6 +345,7 @@ impl FishingState {
             nibble_ticks: 0,
             wait_lure: 0,
             bobber_pos: Vector3::new(0.0, 0.0, 0.0),
+            bobber_prev_pos: Vector3::new(0.0, 0.0, 0.0),
             bobber_velocity: Vector3::new(0.0, 0.0, 0.0),
             bobber_physics: false,
             bobber_bobbing: false,
@@ -374,6 +382,7 @@ impl FishingState {
         }
         self.cast = true;
         self.bobber_pos = bobber_pos;
+        self.bobber_prev_pos = bobber_pos;
         self.wait_lure = self.lure;
         self.wait_ticks = self.roll_wait_ticks();
         self.bite_ticks = 0;
@@ -504,6 +513,7 @@ impl FishingState {
         }
         self.hooked_entity = Some(kind);
         self.bobber_pos = anchor;
+        self.bobber_prev_pos = anchor;
         self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
         true
     }
@@ -513,6 +523,7 @@ impl FishingState {
     pub fn update_hooked_position(&mut self, anchor: Vector3<f32>) {
         if self.hooked_entity.is_some() {
             self.bobber_pos = anchor;
+            self.bobber_prev_pos = anchor;
             self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
         }
     }
@@ -581,15 +592,25 @@ impl FishingState {
         world: &World,
         owner: Option<Vector3<f32>>,
     ) -> Vec<FishingEvent> {
+        self.tick_with_owner_and_rod(world, owner, true)
+    }
+
+    /// Comme [`Self::tick_with_owner`], avec le test `has_rod` de
+    /// `FishingHook.shouldStopFishing` : une canne doit être tenue en main
+    /// principale **ou** en seconde main (`Items.FISHING_ROD`), sinon la ligne
+    /// est remontée silencieusement (`discard()`, sans son ni usure).
+    pub fn tick_with_owner_and_rod(
+        &mut self,
+        world: &World,
+        owner: Option<Vector3<f32>>,
+        has_rod: bool,
+    ) -> Vec<FishingEvent> {
         if !self.cast {
             return Vec::new();
         }
-        if let Some(owner) = owner {
-            let d = owner - self.bobber_pos;
-            if d.magnitude2() > MAX_OWNER_DISTANCE * MAX_OWNER_DISTANCE {
-                self.reset_line();
-                return Vec::new();
-            }
+        if self.should_stop_fishing(owner, has_rod) {
+            self.reset_line();
+            return Vec::new();
         }
         // `HOOKED_IN_ENTITY` : le bouchon est collé à l'entité ferrée, vitesse
         // nulle et compteurs gelés jusqu'à ce que l'app la libère.
@@ -611,6 +632,23 @@ impl FishingState {
             self.in_open_water = false;
             Vec::new()
         }
+    }
+
+    /// `FishingHook.shouldStopFishing` : la ligne doit être remontée si le
+    /// propriétaire est absent, s'éloigne de plus de 32 blocs
+    /// (`distanceToSqr > 1024`) ou ne tient plus de canne (`has_rod` faux).
+    /// L'état « joueur retiré/mort » est évalué par l'appelant.
+    pub fn should_stop_fishing(&self, owner: Option<Vector3<f32>>, has_rod: bool) -> bool {
+        if !has_rod {
+            return true;
+        }
+        if let Some(owner) = owner {
+            let d = owner - self.bobber_pos;
+            if d.magnitude2() > MAX_OWNER_DISTANCE * MAX_OWNER_DISTANCE {
+                return true;
+            }
+        }
+        false
     }
 
     /// Physique d'un tick (`FishingHook.tick`). Renvoie `true` si le bouchon
@@ -656,6 +694,7 @@ impl FishingState {
         if !in_water {
             self.bobber_velocity.y -= BOBBER_GRAVITY;
         }
+        self.bobber_prev_pos = self.bobber_pos;
         let (on_ground, horizontal_collision) = self.move_bobber(world);
         if !self.bobber_bobbing && (on_ground || horizontal_collision) {
             self.bobber_velocity = Vector3::new(0.0, 0.0, 0.0);
@@ -884,6 +923,7 @@ impl FishingState {
         self.bobber_life = 0;
         self.hooked_entity = None;
         self.fish_angle = 0.0;
+        self.bobber_prev_pos = self.bobber_pos;
         self.pending_particles.clear();
     }
 
@@ -1330,6 +1370,62 @@ fn open_water(world: &World, pos: &Vector3<f32>) -> bool {
         previous = current;
     }
     true
+}
+
+/// `AABB.clip(start, end)` : paramètre `t ∈ [0, 1]` de la première entrée du
+/// segment `start → end` dans la boîte `[min, max]`, `None` si aucun contact
+/// (méthode des dalles, arêtes/coins inclus). Un `start` déjà dans la boîte
+/// renvoie `Some(0.0)` comme Vanilla.
+pub fn clip_segment_aabb(
+    start: Vector3<f32>,
+    end: Vector3<f32>,
+    min: cgmath::Point3<f32>,
+    max: cgmath::Point3<f32>,
+) -> Option<f32> {
+    let d = end - start;
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    for (s, dv, lo, hi) in [
+        (start.x, d.x, min.x, max.x),
+        (start.y, d.y, min.y, max.y),
+        (start.z, d.z, min.z, max.z),
+    ] {
+        if dv.abs() < 1.0e-8 {
+            if s < lo || s > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dv;
+            let mut t1 = (lo - s) * inv;
+            let mut t2 = (hi - s) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Accroche balayée (`ProjectileUtil.getEntityHitResult`) : paramètre `t` du
+/// segment `start → end` contre l'AABB `[min, max]` gonflée de `inflate`.
+pub fn swept_aabb_hit(
+    start: Vector3<f32>,
+    end: Vector3<f32>,
+    min: cgmath::Point3<f32>,
+    max: cgmath::Point3<f32>,
+    inflate: f32,
+) -> Option<f32> {
+    clip_segment_aabb(
+        start,
+        end,
+        min - Vector3::new(inflate, inflate, inflate),
+        max + Vector3::new(inflate, inflate, inflate),
+    )
 }
 
 #[cfg(test)]
@@ -2130,4 +2226,94 @@ mod tests {
             g.bobber_pos.y
         );
     }
+
+    /// `shouldStopFishing` : sans canne (main + seconde main), la ligne est
+    /// remontée sans usure ni événement ; avec canne, les compteurs avancent.
+    #[test]
+    fn should_stop_fishing_exige_une_canne() {
+        data();
+        let world = empty_world();
+        let owner = Some(Vector3::new(0.5, 64.0, 0.5));
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(Vector3::new(0.5, 64.0, 0.5), 0.0, 90.0));
+        assert!(!f.should_stop_fishing(owner, true));
+        assert!(f.should_stop_fishing(owner, false));
+        // Hors portée (> 32 blocs) : remontée.
+        assert!(f.should_stop_fishing(Some(Vector3::new(100.0, 64.0, 0.5)), true));
+
+        let events = f.tick_with_owner_and_rod(&world, owner, false);
+        assert!(events.is_empty(), "discard silencieux");
+        assert!(!f.cast, "ligne remontée quand la canne n'est plus tenue");
+        assert_eq!(f.rod_damage, 0, "aucune usure à la remontée automatique");
+        // Une canne toujours tenue : la ligne reste lancée.
+        let mut g = FishingState::new(0, 0, 5);
+        assert!(g.start_cast_from_player(Vector3::new(0.5, 64.0, 0.5), 0.0, 90.0));
+        g.bobber_physics = false; // bouchon ancré : compteurs d'eau stables
+        let wait_before = g.wait_ticks;
+        g.wait_ticks = 3;
+        g.tick_with_owner_and_rod(&world, owner, true);
+        assert!(g.cast);
+        assert_eq!(g.wait_ticks, 3, "ligne conservée : compteur inchangé hors eau");
+        let _ = wait_before;
+    }
+
+    /// Accroche balayée : un bouchon rapide qui traverse l'AABB entre deux
+    /// positions accroche quand même l'entité, au paramètre d'entrée le plus
+    /// proche ; un segment qui passe à côté ne touche rien.
+    #[test]
+    fn accroche_balayee_segment_aabb() {
+        let min = cgmath::Point3::new(1.0, 64.0, 1.0);
+        let max = cgmath::Point3::new(1.5, 66.0, 1.5);
+        // Traversée en x de -1 vers 3 à y=65, z=1.2 : entrée dans l'AABB
+        // gonflée de 0.3 à x=0.7 → t = (0.7 - (-1)) / 4 = 0.425.
+        let t = swept_aabb_hit(
+            Vector3::new(-1.0, 65.0, 1.2),
+            Vector3::new(3.0, 65.0, 1.2),
+            min,
+            max,
+            0.3,
+        )
+        .expect("le segment traverse l'entité");
+        assert!((t - 0.425).abs() < 1.0e-5, "t={t}");
+        // Segment au-dessus (y=67) : aucune intersection.
+        assert!(swept_aabb_hit(
+            Vector3::new(-1.0, 67.0, 1.2),
+            Vector3::new(3.0, 67.0, 1.2),
+            min,
+            max,
+            0.3
+        )
+        .is_none());
+        // Départ déjà dans la boîte gonflée : t = 0.
+        let t0 = swept_aabb_hit(
+            Vector3::new(1.2, 65.0, 1.2),
+            Vector3::new(2.0, 65.0, 1.2),
+            min,
+            max,
+            0.3,
+        )
+        .unwrap();
+        assert_eq!(t0, 0.0);
+    }
+
+    /// Le déplacement d'un tick du bouchon expose bien le segment balayé.
+    #[test]
+    fn positions_balayees_du_bouchon_mises_a_jour() {
+        data();
+        let world = empty_world();
+        let mut f = FishingState::new(0, 0, 5);
+        assert!(f.start_cast_from_player(Vector3::new(8.5, 70.0, 8.5), 0.0, 0.0));
+        let start = f.bobber_pos;
+        let vel_before = f.bobber_velocity;
+        assert!(vel_before.x > 0.5);
+        for _ in 0..3 {
+            f.tick_with_owner_and_rod(&world, Some(Vector3::new(8.5, 70.0, 8.5)), true);
+        }
+        assert_ne!(f.bobber_pos, start);
+        assert!(
+            (f.bobber_pos - f.bobber_prev_pos).magnitude() > 0.1,
+            "segment du dernier tick non nul"
+        );
+    }
+
 }

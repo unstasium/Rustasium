@@ -8791,41 +8791,43 @@ impl App {
         best.map(|(i, a, _)| (i, a))
     }
 
-    /// Détection d'accroche (`FishingHook.checkCollision` → `onHitEntity`) :
-    /// point du bouchon dans l'AABB de l'entité gonflée de `0.3`.
+    /// Détection d'accroche (`FishingHook.checkCollision` → `onHitEntity` →
+    /// `ProjectileUtil.getHitResultOnMoveVector` → `EntityHitResult`) : segment
+    /// balayé `start → end` du déplacement du bouchon contre chaque AABB
+    /// d'entité gonflée de `0.3`, entité dont l'intersection est la plus
+    /// proche de `start` (t minimal).
     fn find_fishing_hook_collision(
         &self,
-        p: Vector3<f32>,
+        start: Vector3<f32>,
+        end: Vector3<f32>,
     ) -> Option<(crate::world::fishing::HookedEntityKind, usize, Vector3<f32>)> {
         use crate::world::fishing::HookedEntityKind;
         const INFLATE: f32 = 0.3;
-        let inside = |bb: &crate::physics::Aabb| {
-            p.x >= bb.min.x - INFLATE
-                && p.x <= bb.max.x + INFLATE
-                && p.y >= bb.min.y - INFLATE
-                && p.y <= bb.max.y + INFLATE
-                && p.z >= bb.min.z - INFLATE
-                && p.z <= bb.max.z + INFLATE
-        };
         let mut best: Option<(HookedEntityKind, usize, Vector3<f32>, f32)> = None;
         for (i, it) in self.items.iter().enumerate() {
-            if it.expired() || !inside(&it.aabb()) {
+            if it.expired() {
                 continue;
             }
-            let anchor = Self::fishing_item_anchor(it);
-            let d2 = (anchor - p).magnitude2();
-            if best.map_or(true, |(_, _, _, bd)| d2 < bd) {
-                best = Some((HookedEntityKind::Item, i, anchor, d2));
+            let bb = it.aabb();
+            let Some(t) = crate::world::fishing::swept_aabb_hit(start, end, bb.min, bb.max, INFLATE)
+            else {
+                continue;
+            };
+            if best.map_or(true, |(_, _, _, bt)| t < bt) {
+                best = Some((HookedEntityKind::Item, i, Self::fishing_item_anchor(it), t));
             }
         }
         for (i, mob) in self.mobs.iter().enumerate() {
-            if mob.is_dead() || mob.discarded || !inside(&mob.aabb()) {
+            if mob.is_dead() || mob.discarded {
                 continue;
             }
-            let anchor = Self::fishing_mob_anchor(mob);
-            let d2 = (anchor - p).magnitude2();
-            if best.map_or(true, |(_, _, _, bd)| d2 < bd) {
-                best = Some((HookedEntityKind::Mob, i, anchor, d2));
+            let bb = mob.aabb();
+            let Some(t) = crate::world::fishing::swept_aabb_hit(start, end, bb.min, bb.max, INFLATE)
+            else {
+                continue;
+            };
+            if best.map_or(true, |(_, _, _, bt)| t < bt) {
+                best = Some((HookedEntityKind::Mob, i, Self::fishing_mob_anchor(mob), t));
             }
         }
         best.map(|(k, i, a, _)| (k, i, a))
@@ -8864,9 +8866,22 @@ impl App {
         let owner = self.player.as_ref().map(|p| {
             cgmath::Vector3::new(p.position.x, p.position.y, p.position.z)
         });
+        // `FishingHook.shouldStopFishing` : une canne (`Items.FISHING_ROD`)
+        // doit être tenue en main principale ou en seconde main.
+        let is_fishing_rod = |stack: &ItemStack| {
+            !stack.is_empty()
+                && stack.item
+                && crate::minecraft_data::item_name_by_id(stack.id as u32)
+                    == Some("fishing_rod")
+        };
+        let has_rod = is_fishing_rod(&self.inventory.selected_stack())
+            || is_fishing_rod(&self.inventory.slots[crate::inventory::OFFHAND_SLOT]);
         let mut events = Vec::new();
         if let Ok(world) = self.world.lock() {
-            events = self.worlds.fishing.tick_with_owner(&world, owner);
+            events = self
+                .worlds
+                .fishing
+                .tick_with_owner_and_rod(&world, owner, has_rod);
         }
         // Accroche en vol : `FishingHook.checkCollision` (état `FLYING`
         // seulement, avant l'entrée dans l'eau).
@@ -8876,7 +8891,8 @@ impl App {
             && !self.worlds.fishing.bobber_bobbing
         {
             let pos = self.worlds.fishing.bobber_pos;
-            if let Some((kind, _, anchor)) = self.find_fishing_hook_collision(pos) {
+            let prev = self.worlds.fishing.bobber_prev_pos;
+            if let Some((kind, _, anchor)) = self.find_fishing_hook_collision(prev, pos) {
                 self.worlds.fishing.hook_entity(kind, anchor);
             }
         }
@@ -13238,6 +13254,41 @@ mod tests {
             .any(|e| matches!(e, FishingEvent::Catch(_))));
         assert!(app.worlds.experience.total > xp_before, "XP de pêche");
         assert!(app.worlds.fishing_xp >= 1);
+    }
+
+    /// `FishingHook.shouldStopFishing` : changer d'item en main (sans canne
+    /// en seconde main) remonte la ligne silencieusement ; une canne en
+    /// seconde main suffit à la conserver.
+    #[test]
+    fn fishing_rod_changement_d_item_remonte_la_ligne() {
+        let mut app = combat_app();
+        let rod_id = crate::minecraft_data::item_id_by_name("fishing_rod")
+            .and_then(|i| u16::try_from(i).ok())
+            .expect("fishing_rod");
+        let stone = crate::minecraft_data::id_by_name("stone").unwrap_or(1);
+        app.inventory.hotbar_selected = 0;
+        app.inventory.slots[0] = ItemStack::new_item(rod_id, 1);
+        app.inventory.slots[1] = ItemStack::new_item(stone, 1);
+        assert!(app.try_use_item(), "lancer la ligne");
+        assert!(app.worlds.fishing.cast);
+
+        // Canne rangée en seconde main : la ligne reste.
+        app.inventory.slots[crate::inventory::OFFHAND_SLOT] =
+            ItemStack::new_item(rod_id, 1);
+        app.inventory.select_slot(1);
+        app.tick_fishing();
+        assert!(app.worlds.fishing.cast, "canne en seconde main conservée");
+
+        // Plus aucune canne tenue : la ligne est remontée sans usure.
+        app.inventory.slots[crate::inventory::OFFHAND_SLOT] = ItemStack::EMPTY;
+        app.tick_fishing();
+        assert!(!app.worlds.fishing.cast, "ligne remontée sans canne");
+        assert_eq!(app.inventory.slots[0].damage, 0, "aucune usure");
+        assert!(app
+            .worlds
+            .fishing_events
+            .iter()
+            .all(|e| !matches!(e, FishingEvent::Reel)), "discard silencieux");
     }
 
     /// `FishingHook` accroche un `ItemEntity` en vol, le bouchon suit son
