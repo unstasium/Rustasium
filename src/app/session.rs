@@ -3773,6 +3773,25 @@ mod tests {
         falling.fall_distance = 2.5;
         falling.set_hurts_entities(0.5, 20);
         crate::entity::falling_block::spawn_falling_block(falling);
+        crate::entity::boss::clear_area_effect_clouds();
+        let mut cloud = crate::entity::boss::AreaEffectCloud::new(
+            cgmath::Vector3::new(6.5, 70.0, 6.5),
+            0x5EED_C10D,
+        );
+        cloud.set_wait_time(10);
+        cloud.set_radius(2.5);
+        cloud.set_potion(Some("swiftness"));
+        cloud.add_effect(crate::entity::boss::CloudEffect {
+            id: "minecraft:poison".to_string(),
+            amplifier: 1,
+            duration: 120,
+            ambient: false,
+            visible: true,
+            instant: false,
+            color: crate::minecraft_data::mob_effect_color(19),
+        });
+        cloud.set_tick_count(7);
+        crate::entity::boss::push_area_effect_cloud(cloud);
         if let Ok(mut world) = app.world.lock() {
             world
                 .pois_mut()
@@ -3854,6 +3873,19 @@ mod tests {
             restored_falling[0].velocity,
             cgmath::Vector3::new(0.05, -0.4, 0.0)
         );
+        crate::entity::boss::with_area_effect_clouds(|clouds| {
+            assert_eq!(clouds.len(), 1, "nuage d'effet restauré sans doublon");
+            let cloud = &clouds[0];
+            assert_eq!(cloud.position(), cgmath::Vector3::new(6.5, 70.0, 6.5));
+            assert_eq!(cloud.radius(), 2.5);
+            assert_eq!(cloud.wait_time(), 10);
+            assert_eq!(cloud.tick_count(), 7);
+            assert_eq!(cloud.potion(), Some("minecraft:swiftness"));
+            assert_eq!(cloud.effects().len(), 1);
+            assert_eq!(cloud.effects()[0].id, "minecraft:poison");
+            assert_eq!(cloud.effects()[0].duration, 120);
+            assert_eq!(cloud.rng_state(), 0x5EED_C10D);
+        });
         assert_eq!(
             app.world
                 .lock()
@@ -3865,6 +3897,7 @@ mod tests {
         crate::world::block_entity::tnt::clear_primed();
         crate::entity::xp_orb::clear_xp_orbs();
         crate::entity::falling_block::clear_falling_blocks();
+        crate::entity::boss::clear_area_effect_clouds();
     }
 
     /// Monde Java : `save_world` ne crée jamais `entities.json` / `poi.json`

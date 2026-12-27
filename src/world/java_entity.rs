@@ -4423,24 +4423,20 @@ fn matching_raw_cloud_effect<'a>(
 
 /// NBT Java d'un nuage d'effet (`AreaEffectCloud.addAdditionalSaveData`).
 ///
-/// `Age`, `Duration`, `WaitTime`, `ReapplicationDelay`, `DurationOnUse`,
-/// `RadiusOnUse`, `RadiusPerTick`, `Radius`, `Particle`, `Effects` et
-/// éventuellement `Color` sont écrits depuis l'état moteur. `Owner`, `Potion`
-/// et les champs inconnus du brut sont conservés ; `Color` n'est écrit que si
-/// le brut en portait un ou si la couleur diffère de la couleur automatique
-/// des effets (le moteur n'expose pas `fixedColor`).
+/// Tous les champs Vanilla sont écrits depuis l'état moteur : `Age`,
+/// `Duration`, `WaitTime`, `ReapplicationDelay`, `DurationOnUse`,
+/// `RadiusOnUse`, `RadiusPerTick`, `Radius`, `Particle`, `Color` (seulement
+/// si `fixedColor`), `Potion` (si non vide) et `Effects` (effets ajoutés
+/// uniquement ; la potion de base reste dans `Potion`, comme Vanilla).
 ///
-/// Écarts documentés : `AreaEffectCloud` n'a pas de setter pour `Age`,
-/// `ReapplicationDelay` ni `Potion` ; `Age` et `ReapplicationDelay` bruts sont
-/// donc préservés tant que le runtime ne les a pas fait avancer
-/// (`tick_count == 0` pour `Age`), et `Potion`/`Owner` restent dans le
-/// compound brut. Les champs inconnus de chaque `Effects[i]` sont conservés.
+/// Écarts documentés : `Owner` (UUID) n'est pas modélisé et reste dans le
+/// compound brut ; les champs inconnus de chaque `Effects[i]` sont conservés.
 pub fn area_effect_cloud_nbt(
     raw: Option<&Tag>,
     uuid: [i32; 4],
     cloud: &crate::entity::boss::AreaEffectCloud,
 ) -> Tag {
-    use crate::entity::boss::{potion_color, CloudEffect};
+    use crate::entity::boss::CloudEffect;
     let mut nbt = entity_base(raw, "minecraft:area_effect_cloud", uuid);
     nbt.set(
         "Pos",
@@ -4452,38 +4448,26 @@ pub fn area_effect_cloud_nbt(
     if nbt.get("Rotation").is_none() {
         nbt.set("Rotation", rotation_tag(0.0, 0.0));
     }
-    // `Age` : le runtime ne restaure pas `tickCount` à l'import ; tant qu'il
-    // n'a pas tické, on préserve l'âge brut plutôt que d'écrire 0.
-    let raw_age = raw.and_then(|r| r.get("Age")).and_then(nbt_int);
-    let age = if cloud.tick_count() == 0 {
-        raw_age.unwrap_or(0)
-    } else {
-        cloud.tick_count()
-    };
-    nbt.set("Age", Tag::Int(age));
+    nbt.set("Age", Tag::Int(cloud.tick_count()));
     nbt.set("Duration", Tag::Int(cloud.duration()));
     nbt.set("WaitTime", Tag::Int(cloud.wait_time()));
-    let reapplication = raw
-        .and_then(|r| r.get("ReapplicationDelay"))
-        .and_then(nbt_int)
-        .unwrap_or_else(|| cloud.reapplication_delay());
-    nbt.set("ReapplicationDelay", Tag::Int(reapplication));
+    nbt.set("ReapplicationDelay", Tag::Int(cloud.reapplication_delay()));
     nbt.set("DurationOnUse", Tag::Int(cloud.duration_on_use()));
     nbt.set("RadiusOnUse", Tag::Float(cloud.radius_on_use()));
     nbt.set("RadiusPerTick", Tag::Float(cloud.radius_per_tick()));
     nbt.set("Radius", Tag::Float(cloud.radius()));
     nbt.set("Particle", Tag::String(cloud_particle_name(cloud.particle()).to_string()));
-    let effects: Vec<CloudEffect> = cloud.effects().to_vec();
-    let auto_color = if effects.is_empty() {
-        0
-    } else {
-        potion_color(&effects)
-    };
-    if raw.and_then(|r| r.get("Color")).is_some() || cloud.color() != auto_color {
+    if cloud.is_fixed_color() {
         nbt.set("Color", Tag::Int(cloud.color() as i32));
     } else {
         nbt.remove("Color");
     }
+    if let Some(potion) = cloud.potion() {
+        nbt.set("Potion", Tag::String(potion.to_string()));
+    } else {
+        nbt.remove("Potion");
+    }
+    let effects: Vec<CloudEffect> = cloud.effects().to_vec();
     let raw_effects: Vec<Tag> = raw
         .and_then(|r| r.get("Effects"))
         .and_then(Tag::as_list)
@@ -4548,11 +4532,12 @@ pub fn area_effect_cloud_nbt(
 /// Convertit une entité Java `minecraft:area_effect_cloud` en
 /// [`crate::entity::boss::AreaEffectCloud`].
 ///
-/// `Age` (`tickCount`), `ReapplicationDelay`, `Owner`, `Potion` et le RNG ne
-/// sont pas restaurables par les setters publics de la structure moteur
-/// (écarts documentés) ; `Duration`, `WaitTime`, `DurationOnUse`,
-/// `Radius`/`RadiusOnUse`/`RadiusPerTick`, `Particle`, `Color` et `Effects`
-/// sont relus fidèlement.
+/// `Age` (`tickCount`), `Duration`, `WaitTime`, `ReapplicationDelay`,
+/// `DurationOnUse`, `Radius`/`RadiusOnUse`/`RadiusPerTick`, `Particle`,
+/// `Color` (`fixedColor`), `Potion` (potion de base, `mapDuration(d / 4)`
+/// appliqué au tick) et `Effects` (effets ajoutés) sont relus fidèlement.
+/// Écart documenté : `Owner` (UUID) n'est pas modélisé ; le RNG visuel
+/// repart d'une graine fixe (aucun effet sur la simulation).
 pub fn area_effect_cloud_from_java(
     entity: &crate::world::java::JavaEntity,
 ) -> Option<crate::entity::boss::AreaEffectCloud> {
@@ -4566,8 +4551,14 @@ pub fn area_effect_cloud_from_java(
     let raw = &entity.raw;
     let position = cgmath::Vector3::new(entity.pos.x, entity.pos.y, entity.pos.z);
     let mut cloud = AreaEffectCloud::new(position, 1);
+    cloud.set_tick_count(raw.get("Age").and_then(nbt_int).unwrap_or(0));
     cloud.set_duration(raw.get("Duration").and_then(nbt_int).unwrap_or(CLOUD_DEFAULT_DURATION));
     cloud.set_wait_time(raw.get("WaitTime").and_then(nbt_int).unwrap_or(CLOUD_DEFAULT_WAIT_TIME));
+    cloud.set_reapplication_delay(
+        raw.get("ReapplicationDelay")
+            .and_then(nbt_int)
+            .unwrap_or(crate::entity::boss::CLOUD_REAPPLICATION_DELAY),
+    );
     cloud.set_duration_on_use(raw.get("DurationOnUse").and_then(nbt_int).unwrap_or(0));
     cloud.set_radius_on_use(raw.get("RadiusOnUse").and_then(tag_f32_value).unwrap_or(0.0));
     cloud.set_radius_per_tick(raw.get("RadiusPerTick").and_then(tag_f32_value).unwrap_or(0.0));
@@ -4576,6 +4567,14 @@ pub fn area_effect_cloud_from_java(
         Some("minecraft:dragon_breath") | Some("dragon_breath") => CloudParticle::DragonBreath,
         _ => CloudParticle::EntityEffect,
     });
+    // Ordre de `readAdditionalSaveData` : `Color` (fixedColor) avant
+    // `Potion` et `Effects`, pour ne pas écraser une couleur fixée.
+    if let Some(color) = raw.get("Color").and_then(nbt_int) {
+        cloud.set_fixed_color(color as u32);
+    }
+    if let Some(potion) = raw.get("Potion").and_then(Tag::as_str) {
+        cloud.set_potion(Some(potion));
+    }
     if let Some(items) = raw.get("Effects").and_then(Tag::as_list) {
         for item in items {
             // `MobEffectInstance.load` : `Id` (Int, 1..33) ; un `id` texte
@@ -4606,9 +4605,6 @@ pub fn area_effect_cloud_from_java(
                 color: crate::minecraft_data::mob_effect_color(effect_id),
             });
         }
-    }
-    if let Some(color) = raw.get("Color").and_then(nbt_int) {
-        cloud.set_fixed_color(color as u32);
     }
     Some(cloud)
 }
@@ -7896,7 +7892,10 @@ mod tests {
         ]);
         let entity = crate::world::java::parse_entity(&raw).expect("JavaEntity");
         let mut cloud = area_effect_cloud_from_java(&entity).expect("AreaEffectCloud");
-        assert_eq!(cloud.tick_count(), 0);
+        assert_eq!(cloud.tick_count(), 40, "Age restauré");
+        assert_eq!(cloud.reapplication_delay(), 7, "ReapplicationDelay restauré");
+        assert_eq!(cloud.potion(), Some("minecraft:strong_harming"));
+        assert!(cloud.is_fixed_color());
         assert_eq!(cloud.effects().len(), 1);
         assert!(!cloud.effects()[0].visible, "ShowParticles=0 lu");
 
@@ -7946,17 +7945,75 @@ mod tests {
             Some("garde")
         );
 
-        // Le runtime a tické : `Age` reflète `tickCount` (1).
+        // Le runtime a tické : `Age` reflète `tickCount` (40 restauré + 1).
         cloud.set_wait_time(100);
         assert!(cloud.tick(&[]).is_some(), "nuage en attente");
-        assert_eq!(cloud.tick_count(), 1);
+        assert_eq!(cloud.tick_count(), 41);
         let out = area_effect_cloud_nbt(Some(&raw), uuid, &cloud);
-        assert_eq!(out.get("Age"), Some(&Tag::Int(1)));
+        assert_eq!(out.get("Age"), Some(&Tag::Int(41)));
         assert_eq!(
             out.get("ReapplicationDelay"),
             Some(&Tag::Int(7)),
-            "toujours préservé (aucun setter)"
+            "ReapplicationDelay du runtime réécrit"
         );
+    }
+
+    /// Potion de base (`Potion`) et effets ajoutés (`Effects`) séparés :
+    /// export NBT fidèle, relecture et durée divisée par 4 au tick du nuage.
+    #[test]
+    fn area_effect_cloud_potion_de_base_et_effets_separes() {
+        use crate::entity::boss::{AreaEffectCloud, CloudEffect, CloudTarget};
+        let uuid = [201, 202, 203, 204];
+        let mut cloud = AreaEffectCloud::new(Vector3::new(1.0, 65.0, 2.0), 5);
+        cloud.set_potion(Some("swiftness"));
+        cloud.add_effect(CloudEffect {
+            id: "minecraft:poison".to_string(),
+            amplifier: 1,
+            duration: 200,
+            ambient: false,
+            visible: true,
+            instant: false,
+            color: crate::minecraft_data::mob_effect_color(19),
+        });
+        let out = area_effect_cloud_nbt(None, uuid, &cloud);
+        assert_eq!(
+            out.get("Potion").and_then(Tag::as_str),
+            Some("minecraft:swiftness")
+        );
+        let effects = out.get("Effects").and_then(Tag::as_list).expect("Effects");
+        assert_eq!(effects.len(), 1, "seul l'effet ajouté, pas la potion de base");
+        assert_eq!(effects[0].get("Id"), Some(&Tag::Int(19)));
+        assert_eq!(effects[0].get("Duration"), Some(&Tag::Int(200)));
+        assert!(out.get("Color").is_none(), "couleur non fixée : pas de tag Color");
+
+        let entity = crate::world::java::parse_entity(&out).expect("JavaEntity cloud");
+        let mut back = area_effect_cloud_from_java(&entity).expect("AreaEffectCloud");
+        assert_eq!(back.potion(), Some("minecraft:swiftness"));
+        assert_eq!(back.effects().len(), 1);
+        assert_eq!(back.effects()[0].id, "minecraft:poison");
+        assert_eq!(back.color(), cloud.color());
+
+        back.set_wait_time(0);
+        let target = CloudTarget {
+            id: 1,
+            position: Vector3::new(1.0, 65.0, 2.0),
+            affected_by_potions: true,
+        };
+        let mut hits = Vec::new();
+        for _ in 0..5 {
+            hits.extend(back.tick(&[target]).expect("nuage actif"));
+        }
+        let speed = hits
+            .iter()
+            .find(|hit| hit.effect.id == "minecraft:speed")
+            .expect("effet de la potion de base");
+        assert_eq!(speed.effect.duration, 900, "3600 / 4");
+        let poison = hits
+            .iter()
+            .find(|hit| hit.effect.id == "minecraft:poison")
+            .expect("effet ajouté");
+        assert_eq!(poison.effect.duration, 200);
+        assert_eq!(poison.effect.amplifier, 1);
     }
 
     /// `DropItem=false` d'un bloc tombant et `Passengers` d'un bateau sont

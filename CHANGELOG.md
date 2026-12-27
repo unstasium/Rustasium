@@ -15,6 +15,36 @@
   `from_states_builds_palette_and_16bit` (palette 8 bits, bascule 16 bits,
   unicité, air en index 0).
 
+### Nuages d'effet : potion de base, NBT Java complet et persistance native (`entities.json`)
+- **`entity::boss::AreaEffectCloud`** : ajout du champ `potion` (`setPotion` /
+  `getPotion`) séparé des effets `addEffect`. Au tick, les effets de la potion
+  de base sont reconstruits avec `mapDuration(d / 4)` puis suivis des effets
+  ajoutés, comme `AreaEffectCloud.tick` ; `updateColor` suit
+  `PotionUtils.getColor(getAllEffects)` (0 sans potion ni effet, couleur
+  `NO_EFFECT_POTION_COLOR` pour une potion sans effet, `fixedColor` prioritaire).
+  Nouveaux setters de persistance : `tick_count`, `reapplication_delay`,
+  `rng_state`, `breath_cloud`, `is_fixed_color`. `ThrownPotion` d'une potion
+  persistante enregistre désormais la potion de base dans `Potion` et ne
+  recopie plus ses effets dans `Effects`.
+- **Export/import Java** (`world::java_entity`) : `area_effect_cloud_nbt`
+  écrit `Age`, `ReapplicationDelay`, `Potion` et `Color` (seulement si
+  `fixedColor`) depuis l'état moteur ; `area_effect_cloud_from_java` restaure
+  `Age`, `ReapplicationDelay` et `Potion` dans l'ordre Vanilla (couleur fixée
+  avant potion/effets). Seul `Owner` (UUID) reste non modélisé et conservé brut.
+- **Persistance native** (`saves::SavedAreaEffectCloud` / `SavedCloudEffect`,
+  `entities.json`) : tous les champs Vanilla (position, rayon, `RadiusOnUse`,
+  `RadiusPerTick`, durée, attente, réapplication, `DurationOnUse`, âge, couleur
+  fixée ou dérivée, particule, potion, effets) + `rng_state` et `breath_cloud`
+  moteur. Snapshot dans `App::native_entities_snapshot`, restauration dans
+  `App::restore_native_entities` (sans doublon, après nettoyage du registre).
+  Écart : `victims` reste transitoire, comme Vanilla.
+- **Tests** : `entity::boss::tests` **57 passés** (nouveau
+  `cloud_potion_de_base_et_couleur_aucun_effet`), `world::java_entity::tests`
+  **55 passés** (nouveau `area_effect_cloud_potion_de_base_et_effets_separes`,
+  préservation brute mise à jour), `saves::tests` **61 passés** (nouveau
+  `saved_area_effect_cloud_round_trip`), `projectile::tests::potion` **7
+  passés**, `app::session::tests::native_dynamic_state_snapshot_restore` OK.
+
 ### Moteur : voyage de portail chargé en arrière-plan (fin du gel de 2–4 s)
 - **Chargement asynchrone des dimensions** (`app/session.rs`, `app/frame.rs`,
   `main.rs`) : `try_portal_travel` ne bloque plus le thread de rendu. Après

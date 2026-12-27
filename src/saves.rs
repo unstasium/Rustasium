@@ -3220,6 +3220,187 @@ impl SavedFallingBlock {
     }
 }
 
+/// Effet d'un nuage persisté (`CloudEffect` de `entity::boss`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedCloudEffect {
+    pub id: String,
+    pub amplifier: i32,
+    pub duration: i32,
+    pub ambient: bool,
+    pub visible: bool,
+    pub instant: bool,
+    pub color: u32,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Default for SavedCloudEffect {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            amplifier: 0,
+            duration: 0,
+            ambient: false,
+            visible: true,
+            instant: false,
+            color: 0,
+            extra: HashMap::new(),
+        }
+    }
+}
+
+impl SavedCloudEffect {
+    pub fn from_cloud(effect: &crate::entity::boss::CloudEffect) -> Self {
+        Self {
+            id: effect.id.clone(),
+            amplifier: effect.amplifier,
+            duration: effect.duration,
+            ambient: effect.ambient,
+            visible: effect.visible,
+            instant: effect.instant,
+            color: effect.color,
+            extra: HashMap::new(),
+        }
+    }
+
+    pub fn to_cloud(&self) -> crate::entity::boss::CloudEffect {
+        crate::entity::boss::CloudEffect {
+            id: self.id.clone(),
+            amplifier: self.amplifier,
+            duration: self.duration,
+            ambient: self.ambient,
+            visible: self.visible,
+            instant: self.instant,
+            color: self.color,
+        }
+    }
+}
+
+fn default_cloud_particle() -> String {
+    "minecraft:entity_effect".to_string()
+}
+
+/// Nuage d'effet persisté (`AreaEffectCloud`, entité `minecraft:area_effect_cloud`).
+///
+/// Champs de `AreaEffectCloud.addAdditionalSaveData` (`Age`, `Duration`,
+/// `WaitTime`, `ReapplicationDelay`, `DurationOnUse`, `RadiusOnUse`,
+/// `RadiusPerTick`, `Radius`, `Particle`, `Color` si fixée, `Potion`,
+/// `Effects`) + position. Champs propres au moteur : `rng_state` (flux de
+/// particules déterministe) et `breath_cloud` (nuage du souffle du dragon,
+/// détruit par `DragonSittingFlamingPhase.end()`). Les victimes déjà touchées
+/// (`victims`) ne sont pas sauvées par Vanilla (transitoires).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedAreaEffectCloud {
+    pub position: SavedVec3,
+    pub radius: f32,
+    pub radius_on_use: f32,
+    pub radius_per_tick: f32,
+    pub duration: i32,
+    pub wait_time: i32,
+    pub reapplication_delay: i32,
+    pub duration_on_use: i32,
+    pub tick_count: i32,
+    pub color: u32,
+    pub fixed_color: bool,
+    pub particle: String,
+    pub potion: Option<String>,
+    pub effects: Vec<SavedCloudEffect>,
+    pub rng_state: u32,
+    pub breath_cloud: bool,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Default for SavedAreaEffectCloud {
+    fn default() -> Self {
+        Self {
+            position: SavedVec3::default(),
+            radius: crate::entity::boss::CLOUD_DEFAULT_RADIUS,
+            radius_on_use: 0.0,
+            radius_per_tick: 0.0,
+            duration: crate::entity::boss::CLOUD_DEFAULT_DURATION,
+            wait_time: crate::entity::boss::CLOUD_DEFAULT_WAIT_TIME,
+            reapplication_delay: crate::entity::boss::CLOUD_REAPPLICATION_DELAY,
+            duration_on_use: 0,
+            tick_count: 0,
+            color: 0,
+            fixed_color: false,
+            particle: default_cloud_particle(),
+            potion: None,
+            effects: Vec::new(),
+            rng_state: 1,
+            breath_cloud: false,
+            extra: HashMap::new(),
+        }
+    }
+}
+
+impl SavedAreaEffectCloud {
+    pub fn from_cloud(cloud: &crate::entity::boss::AreaEffectCloud) -> Self {
+        use crate::entity::boss::CloudParticle;
+        let particle = match cloud.particle() {
+            CloudParticle::EntityEffect => "minecraft:entity_effect",
+            CloudParticle::DragonBreath => "minecraft:dragon_breath",
+        };
+        Self {
+            position: SavedVec3::from_vec(cloud.position()),
+            radius: cloud.radius(),
+            radius_on_use: cloud.radius_on_use(),
+            radius_per_tick: cloud.radius_per_tick(),
+            duration: cloud.duration(),
+            wait_time: cloud.wait_time(),
+            reapplication_delay: cloud.reapplication_delay(),
+            duration_on_use: cloud.duration_on_use(),
+            tick_count: cloud.tick_count(),
+            color: cloud.color(),
+            fixed_color: cloud.is_fixed_color(),
+            particle: particle.to_string(),
+            potion: cloud.potion().map(str::to_string),
+            effects: cloud
+                .effects()
+                .iter()
+                .map(SavedCloudEffect::from_cloud)
+                .collect(),
+            rng_state: cloud.rng_state(),
+            breath_cloud: cloud.is_breath_cloud(),
+            extra: HashMap::new(),
+        }
+    }
+
+    pub fn to_cloud(&self) -> crate::entity::boss::AreaEffectCloud {
+        use crate::entity::boss::{AreaEffectCloud, CloudParticle};
+        let position = self.position.to_vec();
+        let mut cloud = AreaEffectCloud::new(position, self.rng_state);
+        cloud.set_radius(self.radius);
+        cloud.set_radius_on_use(self.radius_on_use);
+        cloud.set_radius_per_tick(self.radius_per_tick);
+        cloud.set_duration(self.duration);
+        cloud.set_wait_time(self.wait_time);
+        cloud.set_reapplication_delay(self.reapplication_delay);
+        cloud.set_duration_on_use(self.duration_on_use);
+        cloud.set_tick_count(self.tick_count);
+        cloud.set_particle(match self.particle.as_str() {
+            "minecraft:dragon_breath" | "dragon_breath" => CloudParticle::DragonBreath,
+            _ => CloudParticle::EntityEffect,
+        });
+        if self.fixed_color {
+            cloud.set_fixed_color(self.color);
+        }
+        cloud.set_potion(self.potion.as_deref());
+        for effect in &self.effects {
+            cloud.add_effect(effect.to_cloud());
+        }
+        cloud.set_rng_state(self.rng_state);
+        cloud.set_breath_cloud(self.breath_cloud);
+        // Couleur non fixée : `updateColor` l'a recalculée depuis la potion et
+        // les effets ; si un ancien fichier porte une couleur divergente,
+        // la valeur recalculée (règle Vanilla) fait foi.
+        cloud
+    }
+}
+
 /// État dynamique complet d'une dimension native (`entities.json`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -3235,6 +3416,8 @@ pub struct SavedEntities {
     pub xp_orbs: Vec<SavedXpOrb>,
     /// Blocs tombants vivants (`FallingBlock` du registre thread-local).
     pub falling_blocks: Vec<SavedFallingBlock>,
+    /// Nuages d'effet vivants (`AreaEffectCloud` du registre thread-local).
+    pub area_effect_clouds: Vec<SavedAreaEffectCloud>,
     pub bosses: Vec<SavedBoss>,
     pub next_boss_id: u32,
     pub raids: SavedRaidState,
@@ -6631,6 +6814,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Nuage d'effet natif : tous les champs `AreaEffectCloud` (potion de
+    /// base, effets ajoutés, couleur fixée, RNG, marqueur de souffle) font
+    /// l'aller-retour `entities.json` sans perte.
+    #[test]
+    fn saved_area_effect_cloud_round_trip() {
+        use crate::entity::boss::{AreaEffectCloud, CloudEffect, CloudParticle};
+        let mut cloud = AreaEffectCloud::new(cgmath::Vector3::new(4.5, 70.25, -2.5), 0xC0FF_EE11);
+        cloud.set_radius(4.25);
+        cloud.set_radius_on_use(-0.5);
+        cloud.set_radius_per_tick(-0.005);
+        cloud.set_duration(420);
+        cloud.set_wait_time(15);
+        cloud.set_reapplication_delay(7);
+        cloud.set_duration_on_use(-5);
+        cloud.set_tick_count(33);
+        cloud.set_particle(CloudParticle::DragonBreath);
+        cloud.set_potion(Some("strong_harming"));
+        cloud.add_effect(CloudEffect {
+            id: "minecraft:poison".to_string(),
+            amplifier: 2,
+            duration: 180,
+            ambient: true,
+            visible: false,
+            instant: false,
+            color: crate::minecraft_data::mob_effect_color(19),
+        });
+        cloud.set_breath_cloud(true);
+        // Avance le RNG visuel puis vérifie sa persistance exacte.
+        let _ = cloud.tick(&[]);
+        let saved = SavedAreaEffectCloud::from_cloud(&cloud);
+        assert_eq!(saved.potion.as_deref(), Some("minecraft:strong_harming"));
+        assert_eq!(saved.effects.len(), 1);
+        assert_eq!(saved.effects[0].id, "minecraft:poison");
+        assert_eq!(saved.effects[0].amplifier, 2);
+        assert_eq!(saved.effects[0].duration, 180);
+        assert!(saved.effects[0].ambient);
+        assert!(!saved.effects[0].visible);
+
+        let json = serde_json::to_string(&saved).unwrap();
+        let reread: SavedAreaEffectCloud = serde_json::from_str(&json).unwrap();
+        assert_eq!(reread, saved);
+
+        let back = reread.to_cloud();
+        assert_eq!(back.position(), cgmath::Vector3::new(4.5, 70.25, -2.5));
+        assert!((back.radius() - 4.245).abs() < 1e-6, "4,25 − radiusPerTick au tick");
+        assert_eq!(back.radius_on_use(), -0.5);
+        assert_eq!(back.radius_per_tick(), -0.005);
+        assert_eq!(back.duration(), 420);
+        assert_eq!(back.wait_time(), 15);
+        assert_eq!(back.reapplication_delay(), 7);
+        assert_eq!(back.duration_on_use(), -5);
+        assert_eq!(back.tick_count(), 34, "tick_count avancé par le tick");
+        assert_eq!(back.particle(), CloudParticle::DragonBreath);
+        assert_eq!(back.potion(), Some("minecraft:strong_harming"));
+        assert!(back.is_breath_cloud());
+        assert_eq!(back.rng_state(), cloud.rng_state());
+        assert_eq!(back.effects(), cloud.effects());
+        assert_eq!(back.color(), cloud.color());
+
+        // Couleur fixée : `fixed_color` et `Color` persistent.
+        let mut fixed = AreaEffectCloud::new(cgmath::Vector3::new(0.0, 64.0, 0.0), 9);
+        fixed.set_fixed_color(0x11_2233);
+        let saved = SavedAreaEffectCloud::from_cloud(&fixed);
+        assert!(saved.fixed_color);
+        assert_eq!(saved.color, 0x11_2233);
+        let back = saved.to_cloud();
+        assert!(back.is_fixed_color());
+        assert_eq!(back.color(), 0x11_2233);
+
+        // Fichier natif complet : le nuage survit à `entities.json`.
+        let base = tmp_root("cloud").join("w");
+        let entities = SavedEntities {
+            area_effect_clouds: vec![saved],
+            ..Default::default()
+        };
+        write_entities_to(&base, &entities);
+        let from_disk = load_entities_from(&base);
+        assert_eq!(from_disk.area_effect_clouds, entities.area_effect_clouds);
+        let _ = std::fs::remove_dir_all(tmp_root("cloud"));
+    }
+
     /// Aller-retour `entities.json` : villageois (métier/niveau/XP), item
     /// enchanté (ItemMeta), bateau, boss (phase/PV), raid, pêche.
     #[test]
@@ -6708,6 +6972,7 @@ mod tests {
             }],
             xp_orbs: Vec::new(),
             falling_blocks: Vec::new(),
+            area_effect_clouds: Vec::new(),
             next_boss_id: 4,
             raids: SavedRaidState {
                 bad_omen: 3,

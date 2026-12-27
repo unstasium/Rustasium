@@ -3447,7 +3447,7 @@ impl Projectile {
     /// `ThrownPotion.makeAreaOfEffectCloud` (l.165-188) : rayon 3,
     /// `radiusOnUse = -0.5`, attente 10, `radiusPerTick = -rayon/durée`,
     /// potion de base (durée / 4) puis effets personnalisés, couleur forcée.
-    fn make_area_effect_cloud(&mut self, contents: &PotionContents, effects: &[PotionEffectInstance]) {
+    fn make_area_effect_cloud(&mut self, contents: &PotionContents, _effects: &[PotionEffectInstance]) {
         use crate::entity::boss::{push_area_effect_cloud, AreaEffectCloud, CloudEffect};
         let seed = rand_int(&mut self.rng, u32::MAX - 1) + 1;
         let mut cloud = AreaEffectCloud::new(self.position, seed);
@@ -3455,22 +3455,16 @@ impl Projectile {
         cloud.set_radius_on_use(LINGERING_RADIUS_ON_USE);
         cloud.set_wait_time(LINGERING_WAIT_TIME);
         cloud.set_radius_per_tick(-cloud.radius() / cloud.duration() as f32);
-        // `setPotion(potion)` : la liste de base subit `mapDuration(d / 4)`,
+        // `setPotion(potion)` : la potion de base est portée par le nuage
+        // (`mapDuration(d / 4)` appliqué à chaque application dans `tick`),
         // les effets personnalisés sont ajoutés tels quels.
-        let base_len = potion_base_effects(&contents.potion)
-            .map(|v| v.len())
-            .unwrap_or(0);
-        for (index, effect) in effects.iter().enumerate() {
-            let duration = if index < base_len {
-                effect.duration / 4
-            } else {
-                effect.duration
-            };
+        cloud.set_potion(Some(contents.potion.as_str()));
+        for effect in &contents.custom_effects {
             let name = effect.name().unwrap_or("");
             cloud.add_effect(CloudEffect {
                 id: format!("minecraft:{name}"),
                 amplifier: effect.amplifier,
-                duration,
+                duration: effect.duration,
                 ambient: effect.ambient,
                 visible: effect.show_particles,
                 instant: effect.is_instant(),
@@ -5047,9 +5041,22 @@ mod tests {
             assert_eq!(cloud.wait_time(), 10);
             assert_eq!(cloud.radius_on_use(), -0.5);
             assert!((cloud.radius_per_tick() + 3.0 / 600.0).abs() < 1e-6);
-            let effect = cloud.effects().first().expect("effet du nuage");
-            assert_eq!(effect.id, "minecraft:speed");
-            assert_eq!(effect.duration, 900, "3600 / 4");
+            assert_eq!(cloud.potion(), Some("minecraft:swiftness"));
+            assert!(cloud.effects().is_empty(), "pas de copie dans Effects");
+            let mut probe = cloud.clone();
+            probe.set_wait_time(0);
+            let target = crate::entity::boss::CloudTarget {
+                id: 0,
+                position: cgmath::Vector3::new(0.0, 300.0, 0.0),
+                affected_by_potions: true,
+            };
+            let mut hits = Vec::new();
+            for _ in 0..5 {
+                hits.extend(probe.tick(&[target]).expect("nuage actif"));
+            }
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].effect.id, "minecraft:speed");
+            assert_eq!(hits[0].effect.duration, 900, "3600 / 4");
         });
         crate::entity::boss::clear_area_effect_clouds();
     }

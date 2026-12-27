@@ -9119,6 +9119,11 @@ impl App {
                     .map(saves::SavedFallingBlock::from_falling)
                     .collect()
             }),
+            area_effect_clouds: crate::entity::boss::with_area_effect_clouds(|list| {
+                list.iter()
+                    .map(saves::SavedAreaEffectCloud::from_cloud)
+                    .collect()
+            }),
             bosses: self
                 .worlds
                 .bosses
@@ -9200,6 +9205,10 @@ impl App {
         crate::entity::falling_block::clear_falling_blocks();
         for saved in &data.falling_blocks {
             crate::entity::falling_block::spawn_falling_block(saved.to_falling());
+        }
+        crate::entity::boss::clear_area_effect_clouds();
+        for saved in &data.area_effect_clouds {
+            crate::entity::boss::push_area_effect_cloud(saved.to_cloud());
         }
         self.worlds.bosses = data
             .bosses

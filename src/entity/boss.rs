@@ -1091,6 +1091,16 @@ impl BossRng {
     pub fn range_f32(&mut self, min: f32, max: f32) -> f32 {
         min + self.next_f32() * (max - min)
     }
+
+    /// État interne (persistance exacte du flux de particules/décisions).
+    pub fn state(&self) -> u32 {
+        self.state
+    }
+
+    /// Reconstruit depuis l'état interne (0 forcé à 1, comme `new`).
+    pub fn from_state(state: u32) -> Self {
+        Self::new(state)
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4764,14 +4774,28 @@ impl Boss {
 // (thread-local, comme le registre de `entity::projectile`) et drainées par
 // `app::frame` au tick de rendu.
 //
+// Potion de base (`setPotion`/`getPotion`) : le nom est conservé (`Potion`
+// NBT) et ses effets sont reconstruits au tick avec `mapDuration(d / 4)`
+// (`AreaEffectCloud.tick`), séparés des effets `addEffect` (`Effects`).
+// La couleur suit `updateColor` (`PotionUtils.getColor(getAllEffects)`),
+// couleur « aucun effet » comprise.
+//
+// Persistance : les champs Vanilla (`Age`, `Duration`, `WaitTime`,
+// `ReapplicationDelay`, `DurationOnUse`, `Radius*`, `Particle`, `Color` si
+// fixée, `Potion`, `Effects`) sont sauvés dans `entities.json` natif et dans
+// le NBT Java (`world::java_entity::area_effect_cloud_nbt`), avec en plus
+// l'état du RNG visuel et le marqueur `breath_cloud` côté natif.
+//
 // Écarts documentés (aucune valeur inventée) :
-//   · le registre de potions (`setPotion` → effets de potion mappés `durée/4`)
-//     n'est pas porté : seuls les `addEffect` directs le sont ;
-//   · le nuage n'est pas persisté dans la sauvegarde (état thread-local, vidé
-//     au changement de monde) ;
+//   · `Owner` (UUID du lanceur) n'est pas modélisé : `readAdditionalSaveData`
+//     le conserve brut à l'export Java, mais `applyInstantenousEffect` ne
+//     reçoit pas d'entité source ;
+//   · `victims` (réapplication par cible) est transitoire et n'est pas
+//     persisté, comme Vanilla ;
 //   · `DragonSittingFlamingPhase.end()` détruit son nuage en quittant la
-//     phase ; ici le nuage vit ses 200 ticks complets (≤ 10 ticks d'écart
-//     pour le premier, apparu au tick 10 de la phase) ;
+//     phase (`DismissBreathCloud` → `dismiss_dragon_breath_clouds`, marqueur
+//     `breath_cloud` persisté côté natif ; le NBT Java n'a pas de champ
+//     équivalent et un nuage importé n'est jamais marqué) ;
 //   · `indirectMagic` n'a pas d'entité source au niveau `PlayerHealth` : les
 //     dégâts sont appliqués comme magie directe (sans armure, avec EPF de
 //     Protection).
@@ -4904,6 +4928,11 @@ pub struct AreaEffectCloud {
     fixed_color: bool,
     particle: CloudParticle,
     waiting: bool,
+    /// Potion de base (`Potion` Vanilla, ex. `minecraft:swiftness`) : ses
+    /// effets sont ajoutés au tick avec `mapDuration(d / 4)` comme
+    /// `AreaEffectCloud.tick`, sans être copiés dans `effects`.
+    potion: Option<String>,
+    /// Effets `addEffect` (personnalisés) uniquement.
     effects: Vec<CloudEffect>,
     /// `Map<Entity, Integer>` : id de cible → tick d'expiration.
     victims: Vec<(u64, i32)>,
@@ -4931,6 +4960,7 @@ impl AreaEffectCloud {
             fixed_color: false,
             particle: CloudParticle::EntityEffect,
             waiting: false,
+            potion: None,
             effects: Vec::new(),
             victims: Vec::new(),
             rng: BossRng::new(seed),
@@ -5003,9 +5033,33 @@ impl AreaEffectCloud {
         self.wait_time = wait_time;
     }
 
-    /// `getReapplicationDelay` (pas de setter Vanilla, lecture/diagnostic).
+    /// `getReapplicationDelay` / setter de persistance (champ NBT
+    /// `ReapplicationDelay`).
     pub fn reapplication_delay(&self) -> i32 {
         self.reapplication_delay
+    }
+
+    pub fn set_reapplication_delay(&mut self, reapplication_delay: i32) {
+        self.reapplication_delay = reapplication_delay;
+    }
+
+    /// `tickCount` (`Age` NBT) : lecture/restauration.
+    pub fn set_tick_count(&mut self, tick_count: i32) {
+        self.tick_count = tick_count;
+    }
+
+    /// État du RNG du flux visuel (persistance native).
+    pub fn rng_state(&self) -> u32 {
+        self.rng.state()
+    }
+
+    pub fn set_rng_state(&mut self, state: u32) {
+        self.rng = BossRng::from_state(state);
+    }
+
+    /// Marqueur interne du nuage de souffle du dragon (persistance native).
+    pub fn set_breath_cloud(&mut self, breath_cloud: bool) {
+        self.breath_cloud = breath_cloud;
     }
 
     /// Âge en ticks (`tickCount`).
@@ -5018,10 +5072,59 @@ impl AreaEffectCloud {
         self.color
     }
 
+    /// `fixedColor` : vrai si la couleur a été forcée (`Color` NBT).
+    pub fn is_fixed_color(&self) -> bool {
+        self.fixed_color
+    }
+
     /// `setFixedColor` : fige la couleur, `addEffect` ne la recalcule plus.
     pub fn set_fixed_color(&mut self, color: u32) {
         self.fixed_color = true;
         self.color = color & 0x00FF_FFFF;
+    }
+
+    /// `getPotion` : nom canonique (`minecraft:swiftness`) ou `None` pour
+    /// `Potions.EMPTY`.
+    pub fn potion(&self) -> Option<&str> {
+        self.potion.as_deref()
+    }
+
+    /// `setPotion` : enregistre la potion de base et recalcule la couleur
+    /// (sauf couleur fixée). `None`/inconnue/vide = `Potions.EMPTY`.
+    pub fn set_potion(&mut self, potion: Option<&str>) {
+        self.potion = potion
+            .filter(|name| !crate::minecraft_data::potion_is_empty(Some(name)))
+            .map(|name| {
+                let short = name.strip_prefix("minecraft:").unwrap_or(name);
+                format!("minecraft:{short}")
+            });
+        if !self.fixed_color {
+            self.update_color();
+        }
+    }
+
+    /// Effets de la potion de base convertis en [`CloudEffect`] ; `quarter`
+    /// applique `mapDuration(d / 4)` (`AreaEffectCloud.tick`, l.235-239).
+    fn base_potion_effects(&self, quarter: bool) -> Vec<CloudEffect> {
+        let Some(name) = self.potion.as_deref() else {
+            return Vec::new();
+        };
+        crate::minecraft_data::potion_base_effects(name)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|effect| {
+                let id_name = effect.name().unwrap_or("");
+                CloudEffect {
+                    id: format!("minecraft:{id_name}"),
+                    amplifier: effect.amplifier,
+                    duration: if quarter { effect.duration / 4 } else { effect.duration },
+                    ambient: effect.ambient,
+                    visible: effect.show_particles,
+                    instant: effect.is_instant(),
+                    color: crate::minecraft_data::mob_effect_color(effect.effect_id),
+                }
+            })
+            .collect()
     }
 
     /// Vrai pour le nuage de `DragonSittingFlamingPhase` (rayon 5, durée 200,
@@ -5053,19 +5156,28 @@ impl AreaEffectCloud {
         }
     }
 
-    /// Effets portés (ordre d'insertion).
+    /// Effets ajoutés par `addEffect` (ordre d'insertion ; la potion de base
+    /// est portée séparément par `potion`).
     pub fn effects(&self) -> &[CloudEffect] {
         &self.effects
     }
 
     /// `updateColor` (`PotionUtils.getColor(PotionUtils.getAllEffects(...))`) :
-    /// moyenne pondérée `amplifier + 1` des effets **visibles** ; 0 si aucun.
+    /// moyenne pondérée `amplifier + 1` des effets **visibles** de la potion
+    /// de base et des effets ajoutés ; 0 sans potion ni effet, couleur
+    /// « aucun effet » (3694022) pour une potion sans effet.
     fn update_color(&mut self) {
-        if self.effects.is_empty() {
+        if self.potion.is_none() && self.effects.is_empty() {
             self.color = 0;
             return;
         }
-        self.color = potion_color(&self.effects);
+        let mut all = self.base_potion_effects(false);
+        all.extend(self.effects.iter().cloned());
+        if all.is_empty() {
+            self.color = crate::minecraft_data::NO_EFFECT_POTION_COLOR as u32;
+        } else {
+            self.color = potion_color(&all);
+        }
     }
 
     /// `EntityDimensions.scalable(getRadius() * 2, 0.5F)`.
@@ -5128,7 +5240,8 @@ impl AreaEffectCloud {
         let mut hits = Vec::new();
         if self.tick_count % CLOUD_TIME_BETWEEN_APPLICATIONS == 0 {
             self.victims.retain(|(_, expiry)| self.tick_count < *expiry);
-            let list = self.effects.clone();
+            let mut list = self.base_potion_effects(true);
+            list.extend(self.effects.iter().cloned());
             if list.is_empty() {
                 self.victims.clear();
             } else {
@@ -7319,6 +7432,73 @@ mod tests {
         fixed.set_fixed_color(0x12_34_56);
         fixed.add_effect(CloudEffect::harm(0));
         assert_eq!(fixed.color(), 0x12_34_56);
+    }
+
+    #[test]
+    fn cloud_potion_de_base_et_couleur_aucun_effet() {
+        clear_area_effect_clouds();
+        let mut cloud = AreaEffectCloud::new(v(0.0, 64.0, 0.0), 31);
+        assert_eq!(cloud.potion(), None);
+        assert!(!cloud.is_fixed_color());
+
+        cloud.set_potion(Some("swiftness"));
+        assert_eq!(cloud.potion(), Some("minecraft:swiftness"));
+        assert!(cloud.effects().is_empty());
+        assert_eq!(cloud.color(), crate::minecraft_data::mob_effect_color(1));
+        assert_eq!(
+            cloud.color(),
+            crate::minecraft_data::potion_effects_color(
+                &crate::minecraft_data::potion_base_effects("swiftness").unwrap()
+            ) as u32
+        );
+
+        // Potion sans effet : couleur « aucun effet » de PotionUtils.getColor.
+        let mut water = AreaEffectCloud::new(v(0.0, 64.0, 0.0), 32);
+        water.set_potion(Some("water"));
+        assert_eq!(water.potion(), Some("minecraft:water"));
+        assert_eq!(
+            water.color(),
+            crate::minecraft_data::NO_EFFECT_POTION_COLOR as u32
+        );
+
+        // Potion vide/inconnue : Potions.EMPTY, couleur 0.
+        let mut empty = AreaEffectCloud::new(v(0.0, 64.0, 0.0), 33);
+        empty.set_potion(Some("empty"));
+        assert_eq!(empty.potion(), None);
+        assert_eq!(empty.color(), 0);
+        empty.set_potion(Some("inconnue"));
+        assert_eq!(empty.potion(), None);
+
+        // Couleur fixée : setPotion ne la recalcule pas.
+        let mut fixed = AreaEffectCloud::new(v(0.0, 64.0, 0.0), 34);
+        fixed.set_fixed_color(0x12_34_56);
+        fixed.set_potion(Some("swiftness"));
+        assert_eq!(fixed.color(), 0x12_34_56);
+        assert!(fixed.is_fixed_color());
+
+        // Tick : effets de base (durée / 4) puis effets ajoutés.
+        let mut ticking = AreaEffectCloud::new(v(0.0, 64.0, 0.0), 35);
+        ticking.set_wait_time(0);
+        ticking.set_potion(Some("swiftness"));
+        ticking.add_effect(CloudEffect {
+            id: "minecraft:poison".to_string(),
+            amplifier: 1,
+            duration: 200,
+            ambient: false,
+            visible: true,
+            instant: false,
+            color: crate::minecraft_data::mob_effect_color(19),
+        });
+        let targets = [cloud_target(0, 0.0, 0.0)];
+        let mut hits = Vec::new();
+        for _ in 0..5 {
+            hits.extend(ticking.tick(&targets).expect("nuage actif"));
+        }
+        assert_eq!(hits.len(), 2);
+        let speed = hits.iter().find(|h| h.effect.id == "minecraft:speed").unwrap();
+        assert_eq!(speed.effect.duration, 900, "3600 / 4");
+        let poison = hits.iter().find(|h| h.effect.id == "minecraft:poison").unwrap();
+        assert_eq!(poison.effect.duration, 200);
     }
 
     #[test]
