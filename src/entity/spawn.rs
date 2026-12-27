@@ -99,18 +99,18 @@
 //     3ᵉ membre), variantes (lapin par biome, renard, grenouille, perroquet,
 //     gènes de panda, couleur de mouton `getRandomSheepColor`), taille des
 //     slimes/magma cubes (`Slime.finalizeSpawn` : `nextInt(3)` + bonus de
-//     difficulté locale). Restent hors de ce chemin les équipements/objets
-//     de `finalizeSpawn` : coquille de nautile du noyé et armes/armures
-//     (`apply_spawn_equipment` via `Mob::new`), bébés zombies
-//     (`ZombieGroupData` 5 % partagé + jockeys poulet sur poule existante ou
-//     nouvelle poule, `IsChickenJockey`), araignées (squelette cavalier 1 %,
-//     `SpiderEffectsGroupData` vitesse/force/régénération/invisibilité en
-//     Hard 10 % × special, partagé) et équipement des squelettes
-//     (`AbstractSkeleton` arc, `WitherSkeleton` épée en pierre). Restent
-//     hors de ce chemin : `Zombie.handleAttributes` (bonus aléatoires de
+//     difficulté locale), coquille de nautile du noyé et armes/armures de
+//     `apply_spawn_equipment` via `Mob::new` (arc `AbstractSkeleton`,
+//     épée en pierre `WitherSkeleton`), `Zombie.finalizeSpawn`
+//     (`ZombieGroupData` bébé 5 % partagé, `canPickUpLoot` 55 % × special,
+//     `canBreakDoors` 10 % × special, jockeys poulet 5 % sur poule existante
+//     ou nouvelle poule avec `IsChickenJockey`) et `Spider.finalizeSpawn`
+//     (squelette cavalier 1 %, `SpiderEffectsGroupData` vitesse/force/
+//     régénération/invisibilité en Hard 10 % × special, partagé).
+//     Restent non portés : `Zombie.handleAttributes` (bonus aléatoires de
 //     résistance/recul/portée/leader, renforts), décorations Halloween
-//     (citrouille le 31/10), ramassage d'objets (`canPickUpLoot` 55 % ×
-//     special) et tirage d'armes propre à `Zombie`/`AbstractSkeleton`.
+//     (citrouille le 31/10) et le tirage d'armes propre à `Zombie`/
+//     `AbstractSkeleton` (au-delà des équipements de base ci-dessus).
 //   - **règles de biome minimales** (`BiomeRule::Only`, ensembles exacts de
 //     clés issues des JSON) ; sans données worldgen le filtre est désactivé ;
 //     blocs alternatifs des ours polaires ignorés ; `REDUCED_WATER_AMBIENT_SPAWNS`
