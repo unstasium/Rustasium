@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Entités et moteur : Shulker complet (état, armure, persistance, variante)
+- **État** (`entity/mob.rs`) : `ShulkerState.color` (`Option<SheepColor>`
+  pour `DATA_COLOR_ID`), AABB dynamique `makeBoundingBox` étirée le long de
+  `opposite(attachFace)` par `getPhysicalPeek(currentPeekAmount)` (1×1 fermé,
+  jusqu'à 2 blocs ouvert), œil à 0,5 (`getStandingEyeHeight`), poussée
+  `onPeekAmountChange` exposée par `ShulkerPushEvent`/`take_shulker_push`
+  (tranche balayée `getProgressDeltaAabb`, delta `step × f2`, appliquée aux
+  mobs et au joueur par `app::mobs` — écart : déplacement direct sans
+  balayage de collision), et `GameEvent::CONTAINER_OPEN`/`CONTAINER_CLOSE`
+  (changement de pic) / `TELEPORT` (téléportation) émis effectivement.
+- **Armure couverte** : modificateur permanent `Covered armor bonus` (+20
+  `ARMOR`, UUID Vanilla `7E0292F2-9434-48D5-A29F-9583AF7DF27F`) présent
+  fermé et retiré ouvert (`sync_shulker_covered_armor`) ; `Mob::armor_defense`
+  additionne désormais l'attribut `ARMOR` (base d'espèce, modificateurs dont
+  `/attribute`) aux pièces portées, et `effective_attribute` les reflète.
+  Corollaire fidèle : le Zombie de base a 2 points d'armure Vanilla
+  (`Zombie.createAttributes`), ce qui ajuste ses dégâts nets (feu, lave,
+  projectiles) dans les tests concernés.
+- **Variante et rendu** (`render/entity/variants.rs`) : `EntityVariant::Shulker
+  { color }` résout `textures/entity/shulker/shulker[_<couleur>].png` (17
+  textures) ; `Mob::render_visuals` expose la couleur ; le clone de
+  `hitByShulkerBullet` recopie la variante (`setVariant(getVariant())`).
+- **Persistance** (`saves.rs`) : `SavedShulker { attach_face, raw_peek, color }`
+  dans `SavedMob` (JSON natif) ; resynchronisation de l'armure couverte au
+  chargement.
+- **Import/export Java** (`world/java_entity.rs`) : `AttachFace`, `Peek` et
+  `Color` (byte 16 = incolore) relus et réécrits, avec armure couverte
+  resynchronisée.
+- **Tests** : `shulker_aabb_peek_armure_et_poussee`,
+  `shulker_persiste_face_peek_couleur_et_armure`,
+  `shulker_java_import_export_champs`, `variantes_shulker_textures` ;
+  mises à jour des attentes d'armure des mobs et de la poussée de clone.
+
 ### IA : `LookAtPlayerGoal<Mob>` (`Goal::LookAtMob`)
 - **But** (`entity/ai/mod.rs`, `entity/ai/tables.rs`, `entity/mob.rs`) :
   `Goal::LookAtMob` ajouté à la priorité 10 des tables `Ravager`,

@@ -941,7 +941,34 @@ pub enum EntityVariant {
     /// Grenouille : variante `Frog.Variant` (`temperate`/`cold`/`warm`),
     /// texture `textures/entity/frog/<nom>_frog.png`.
     Frog(crate::entity::drops::FrogVariant),
+    /// Shulker : `Optional<DyeColor>` (`Shulker.getColor`), texture
+    /// `textures/entity/shulker/shulker_<couleur>.png` ou `shulker.png`.
+    Shulker { color: Option<SheepColor> },
     WanderingTrader,
+}
+
+/// `ShulkerRenderer.getTextureLocation(DyeColor)` : 16 textures teintées +
+/// la texture par défaut `shulker.png` quand `getColor() == null`.
+fn shulker_texture(color: Option<SheepColor>) -> &'static str {
+    match color {
+        None => "minecraft/textures/entity/shulker/shulker.png",
+        Some(SheepColor::White) => "minecraft/textures/entity/shulker/shulker_white.png",
+        Some(SheepColor::Orange) => "minecraft/textures/entity/shulker/shulker_orange.png",
+        Some(SheepColor::Magenta) => "minecraft/textures/entity/shulker/shulker_magenta.png",
+        Some(SheepColor::LightBlue) => "minecraft/textures/entity/shulker/shulker_light_blue.png",
+        Some(SheepColor::Yellow) => "minecraft/textures/entity/shulker/shulker_yellow.png",
+        Some(SheepColor::Lime) => "minecraft/textures/entity/shulker/shulker_lime.png",
+        Some(SheepColor::Pink) => "minecraft/textures/entity/shulker/shulker_pink.png",
+        Some(SheepColor::Gray) => "minecraft/textures/entity/shulker/shulker_gray.png",
+        Some(SheepColor::LightGray) => "minecraft/textures/entity/shulker/shulker_light_gray.png",
+        Some(SheepColor::Cyan) => "minecraft/textures/entity/shulker/shulker_cyan.png",
+        Some(SheepColor::Purple) => "minecraft/textures/entity/shulker/shulker_purple.png",
+        Some(SheepColor::Blue) => "minecraft/textures/entity/shulker/shulker_blue.png",
+        Some(SheepColor::Brown) => "minecraft/textures/entity/shulker/shulker_brown.png",
+        Some(SheepColor::Green) => "minecraft/textures/entity/shulker/shulker_green.png",
+        Some(SheepColor::Red) => "minecraft/textures/entity/shulker/shulker_red.png",
+        Some(SheepColor::Black) => "minecraft/textures/entity/shulker/shulker_black.png",
+    }
 }
 
 impl EntityVariant {
@@ -986,6 +1013,7 @@ impl EntityVariant {
                     "minecraft/textures/entity/frog/warm_frog.png"
                 }
             },
+            EntityVariant::Shulker { color } => shulker_texture(*color),
             EntityVariant::WanderingTrader => "minecraft/textures/entity/wandering_trader.png",
         })
     }
@@ -1135,6 +1163,7 @@ impl EntityVariant {
             EntityVariant::Panda(_) => kind == ModelKind::Panda,
             EntityVariant::Llama { .. } => kind == ModelKind::Llama,
             EntityVariant::Frog(_) => kind == ModelKind::Frog,
+            EntityVariant::Shulker { .. } => kind == ModelKind::Shulker,
             EntityVariant::WanderingTrader => kind == ModelKind::WanderingTrader,
         }
     }
@@ -1435,5 +1464,22 @@ mod tests {
             visuals.texture_path(ModelKind::Pig),
             ModelKind::Pig.texture_path()
         );
+    }
+    /// Shulker : 17 textures (`shulker.png` + 16 couleurs) résolues par
+    /// variante et associées à `ModelKind::Shulker`.
+    #[test]
+    fn variantes_shulker_textures() {
+        let plain = EntityVariant::Shulker { color: None };
+        assert_eq!(plain.texture_path(), Some("minecraft/textures/entity/shulker/shulker.png"));
+        assert!(plain.matches_kind(ModelKind::Shulker));
+        assert!(!plain.matches_kind(ModelKind::Zombie));
+        for color in SheepColor::ALL {
+            let v = EntityVariant::Shulker { color: Some(color) };
+            let path = v.texture_path().unwrap();
+            assert!(path.starts_with("minecraft/textures/entity/shulker/shulker_"));
+            assert!(path.ends_with(".png"));
+            let exe_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+            assert!(exe_dir.join(path).exists(), "texture absente : {path}");
+        }
     }
 }

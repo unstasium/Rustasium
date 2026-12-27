@@ -6985,7 +6985,8 @@ mod tests {
         let mut no_hit = |_d: f32, _k: Vector3<f32>, _f: bool| true;
         let outcome = p.tick(&world, None, &mut mobs, &mut no_hit);
         assert_eq!(outcome, TickOutcome::Hit);
-        assert_eq!(mobs[0].health, hp - 4.0, "4.0 dégâts");
+        // 4,0 dégâts de base ; Zombie `ARMOR` 2 → 4 × (1 − 0,4/25) = 3,936.
+        assert!((mobs[0].health - (hp - 3.936)).abs() < 1e-4, "3,936 nets : {}", mobs[0].health);
         let eff = mobs[0]
             .effects
             .get("minecraft:levitation")

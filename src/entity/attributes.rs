@@ -26,9 +26,11 @@
 //     effectives exposées par `/attribute get` les incluent) ;
 //   · les tirages de bonus à l'apparition (`Zombie.finalizeSpawn` :
 //     résistance au recul aléatoire, bonus de portée/santé du chef) et les
-//     modificateurs dynamiques d'espèce (Shulker couvert, armure de cheval,
-//     Slime/Taille, lapin tueur) ne sont pas matérialisés dans cette carte :
-//     leurs valeurs de base par défaut sont recalculées par `Mob` ;
+//     modificateurs dynamiques d'espèce (armure de cheval, Slime/Taille,
+//     lapin tueur) ne sont pas matérialisés dans cette carte : leurs valeurs
+//     de base par défaut sont recalculées par `Mob` ; le Shulker couvert
+//     porte, lui, le modificateur permanent `Covered armor bonus` (+20) dans
+//     la carte et `Mob::armor_defense` additionne attribut `ARMOR` et pièces ;
 //   · la mise à jour de la base par défaut lorsqu'un état d'espèce change
 //     après une modification explicite par `/attribute` (ex. loup apprivoisé,
 //     Slime redimensionné) ne réécrit pas une instance déjà créée : écart

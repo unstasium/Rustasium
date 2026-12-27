@@ -2507,6 +2507,23 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
                 v.panda_hidden_gene = Some(PandaGene::by_name(name));
             }
         }
+        MobKind::Shulker => {
+            // `Shulker.readAdditionalSaveData` (Shulker.java:158-166) :
+            // `AttachFace` (byte `Direction.get3DDataValue`), `Peek` (byte,
+            // 0..=100), `Color` (byte `DyeColor`, 16 = incolore).
+            if let Some(st) = mob.shulker.as_mut() {
+                if let Some(value) = raw.get("AttachFace").and_then(nbt_int) {
+                    st.attach_face =
+                        crate::entity::decoration::face_from_3d_data(value as i8);
+                }
+                if let Some(value) = raw.get("Peek").and_then(nbt_int) {
+                    st.raw_peek = value.clamp(0, 100);
+                }
+                if raw.get("Color").is_some() {
+                    st.color = raw.get("Color").and_then(dye_from_tag);
+                }
+            }
+        }
 
         MobKind::Villager | MobKind::ZombieVillager => {
             if let Some(data) = raw.get("VillagerData") {
@@ -2525,6 +2542,9 @@ pub fn apply_variant_nbt(raw: &Tag, mob: &mut Mob) {
     }
     if mob.kind == MobKind::ZombieVillager {
         apply_zombie_villager_nbt(raw, mob);
+    }
+    if mob.kind == MobKind::Shulker {
+        mob.resync_shulker_covered_armor();
     }
     // `Bucketable` (`AbstractFish`, `Axolotl` ; le têtard renvoie toujours
     // vrai) : `FromBucket`.
@@ -2734,6 +2754,25 @@ fn write_variant_tags(nbt: &mut Tag, mob: &Mob, fill_defaults: bool) {
                 let id = rabbit_id(v.rabbit.unwrap_or_default());
                 nbt.set("RabbitType", Tag::Int(id));
             }
+        }
+        MobKind::Shulker => {
+            // `Shulker.addAdditionalSaveData` (Shulker.java:168-176) :
+            // `AttachFace`/`Peek`/`Color` toujours écrits (Color 16 si nul).
+            let st = mob.shulker.as_ref();
+            let face = st
+                .map(|s| s.attach_face)
+                .unwrap_or(crate::world::chunk::Face::Down);
+            let peek = st.map(|s| s.raw_peek).unwrap_or(0).clamp(0, 100);
+            let color = st.and_then(|s| s.color);
+            nbt.set(
+                "AttachFace",
+                Tag::Byte(crate::entity::decoration::face_3d_data(face)),
+            );
+            nbt.set("Peek", Tag::Byte(peek as i8));
+            nbt.set(
+                "Color",
+                Tag::Byte(color.map(dye_id).unwrap_or(16)),
+            );
         }
         MobKind::Llama | MobKind::TraderLlama => {
             // `Llama.addAdditionalSaveData` (Llama.java:94-101) : `Strength`
@@ -8168,5 +8207,41 @@ mod tests {
         assert_eq!(out.get("FallDistance"), Some(&Tag::Float(3.5)));
         let old = mob_entity_nbt(None, [1, 2, 3, 4], &mob_of(MobKind::Cow));
         assert_eq!(old.get("FallDistance"), Some(&Tag::Float(0.0)));
+    }
+    /// Shulker NBT Java : `AttachFace`/`Peek`/`Color` (byte 16 = incolore)
+    /// relus à l'import et réécrits à l'export, armure couverte synchronisée.
+    #[test]
+    fn shulker_java_import_export_champs() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let mut shulker = mob_of(MobKind::Shulker);
+        apply_variant_nbt(
+            &compound(&[
+                ("AttachFace", Tag::Byte(1)), // UP
+                ("Peek", Tag::Byte(40)),
+                ("Color", Tag::Byte(11)), // BLUE
+            ]),
+            &mut shulker,
+        );
+        let st = shulker.shulker.as_ref().unwrap();
+        assert_eq!(st.attach_face, Face::Up);
+        assert_eq!(st.raw_peek, 40);
+        assert_eq!(
+            st.color,
+            Some(crate::render::entity::variants::SheepColor::Blue)
+        );
+        assert_eq!(shulker.armor_defense(), (0.0, 0.0), "ouvert : pas de bonus");
+
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &shulker);
+        assert_eq!(out.get("AttachFace").and_then(nbt_int), Some(1));
+        assert_eq!(out.get("Peek").and_then(nbt_int), Some(40));
+        assert_eq!(out.get("Color").and_then(nbt_int), Some(11));
+
+        // Sans couleur : Color = 16 (incolore), fermé → +20 armure.
+        let closed = mob_of(MobKind::Shulker);
+        let out = mob_entity_nbt(None, [1, 2, 3, 4], &closed);
+        assert_eq!(out.get("AttachFace").and_then(nbt_int), Some(0));
+        assert_eq!(out.get("Peek").and_then(nbt_int), Some(0));
+        assert_eq!(out.get("Color").and_then(nbt_int), Some(16));
+        assert_eq!(closed.armor_defense(), (20.0, 0.0));
     }
 }

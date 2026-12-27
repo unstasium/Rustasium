@@ -815,12 +815,17 @@ impl App {
                     }
                 }
                 // `Shulker.hitByShulkerBullet` (Shulker.java:417-431) : le clone
-                // naît à l'ancienne position avec un état neuf (couleur non
-                // modélisée par le moteur, attach face par défaut DOWN).
+                // naît à l'ancienne position avec un état neuf et la même
+                // variante (`shulker.setVariant(this.getVariant())`), attach
+                // face par défaut DOWN et pic 0.
                 if let Some(pos) = mob.take_pending_shulker_clone() {
+                    let clone_color = mob.shulker.as_ref().and_then(|st| st.color);
                     let mut clone_rng = self.rng;
-                    let clone = Mob::new(MobKind::Shulker, pos, &mut clone_rng);
+                    let mut clone = Mob::new(MobKind::Shulker, pos, &mut clone_rng);
                     self.rng = clone_rng;
+                    if let Some(st) = clone.shulker.as_mut() {
+                        st.color = clone_color;
+                    }
                     summoned_mobs.push(clone);
                 }
                 // `Allay.duplicateAllay` (Allay.java:466-481) : améthyste
@@ -1450,6 +1455,32 @@ impl App {
             }
         }
         self.mobs = mobs;
+        // `Shulker.onPeekAmountChange` (Shulker.java:237-244) : à l'ouverture
+        // du couvercle, les entités de la tranche balayée (hors shulkers et
+        // passagers du même véhicule) sont poussées de `f2 × step(opposite)`.
+        // Écart documenté : déplacement direct sans balayage de collision.
+        let shulker_pushes: Vec<crate::entity::mob::ShulkerPushEvent> = self
+            .mobs
+            .iter_mut()
+            .filter_map(|mob| mob.take_shulker_push())
+            .collect();
+        for push in shulker_pushes {
+            for mob in self.mobs.iter_mut() {
+                if mob.kind == MobKind::Shulker {
+                    continue;
+                }
+                if push.intersects_aabb(&mob.aabb()) {
+                    mob.position += push.delta;
+                    mob.prev_position += push.delta;
+                }
+            }
+            if let Some(player) = self.player.as_mut() {
+                if push.intersects_aabb(&player.aabb()) {
+                    player.position += push.delta;
+                    player.prev_position += push.delta;
+                }
+            }
+        }
         // `SkeletonTrapGoal` (`SkeletonTrapGoal.java`) : un cheval-squelette
         // piégé dont le joueur vivant non spectateur s'approche à ≤ 10 blocs
         // libère un éclair visuel et quatre squelettes montés (le cheval
@@ -14903,6 +14934,8 @@ mod tests {
         );
         let clone_pos = Vector3::new(p.x + 9.0, p.y, p.z);
         shulker.shulker.as_mut().unwrap().pending_clone = Some(clone_pos);
+        shulker.shulker.as_mut().unwrap().color =
+            Some(crate::render::entity::variants::SheepColor::Red);
         app.mobs.push(shulker);
         app.update_mobs();
         let shulkers: Vec<&Mob> = app
@@ -14914,6 +14947,11 @@ mod tests {
         assert!(
             shulkers.iter().any(|m| (m.position - clone_pos).magnitude() < 1e-4),
             "clone à l'ancienne position"
+        );
+        assert!(
+            shulkers.iter().all(|m| m.shulker.as_ref().unwrap().color
+                == Some(crate::render::entity::variants::SheepColor::Red)),
+            "variante recopiée sur le clone (`setVariant(getVariant())`)"
         );
     }
 

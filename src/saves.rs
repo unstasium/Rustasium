@@ -2297,6 +2297,18 @@ pub struct SavedTurtle {
     pub travel_pos: [i32; 3],
 }
 
+/// État Shulker persisté (`AttachFace`, `Peek`, `Color` — `Shulker.java:158-176`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct SavedShulker {
+    /// Face d'attache (`down`/`up`/`north`/`south`/`west`/`east`).
+    pub attach_face: String,
+    /// `DATA_PEEK_ID` (0..=100).
+    pub raw_peek: i32,
+    /// Couleur `DyeColor` (`None` = incolore, byte 16 en NBT Java).
+    pub color: Option<String>,
+}
+
 /// Laisse persistée (`Mob.leash`, NBT `Leash` : UUID joueur ou nœud).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 #[serde(default)]
@@ -2397,6 +2409,9 @@ pub struct SavedMob {
     /// Chameau : `Camel.LAST_POSE_CHANGE_TICK` (NBT `LastPoseTick`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camel_last_pose_tick: Option<i64>,
+    /// Shulker : `AttachFace`/`Peek`/`Color`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shulker: Option<SavedShulker>,
     pub turtle: Option<SavedTurtle>,
     pub villager: Option<SavedVillager>,
     // ── Cheval (`AbstractHorse` / `AbstractChestedHorse`) ────────────────
@@ -3204,6 +3219,33 @@ fn sheep_color_from(name: &str) -> Option<crate::render::entity::variants::Sheep
     debug_from_all(&SheepColor::ALL, name)
 }
 
+/// Nom persisté d'une face d'attache du shulker.
+fn shulker_face_name(face: crate::world::chunk::Face) -> &'static str {
+    use crate::world::chunk::Face;
+    match face {
+        Face::Down => "down",
+        Face::Up => "up",
+        Face::North => "north",
+        Face::South => "south",
+        Face::West => "west",
+        Face::East => "east",
+    }
+}
+
+/// Relit une face d'attache persistée.
+fn shulker_face_from_name(name: &str) -> Option<crate::world::chunk::Face> {
+    use crate::world::chunk::Face;
+    Some(match name {
+        "down" => Face::Down,
+        "up" => Face::Up,
+        "north" => Face::North,
+        "south" => Face::South,
+        "west" => Face::West,
+        "east" => Face::East,
+        _ => return None,
+    })
+}
+
 impl SavedMobVariants {
     /// Extrait les variantes d'un mob.
     pub fn from_variants(v: &crate::entity::mob::MobVariantData) -> Self {
@@ -3664,6 +3706,11 @@ impl SavedMob {
                 .camel
                 .as_ref()
                 .map(|st| st.last_pose_change_tick),
+            shulker: mob.shulker.as_ref().map(|st| SavedShulker {
+                attach_face: shulker_face_name(st.attach_face).to_string(),
+                raw_peek: st.raw_peek,
+                color: st.color.map(sheep_color_name),
+            }),
             turtle: mob.turtle.as_ref().map(|st| SavedTurtle {
                 has_egg: st.has_egg,
                 home_pos: st.home_pos,
@@ -3814,6 +3861,14 @@ impl SavedMob {
         if let (Some(tick), Some(camel)) = (self.camel_last_pose_tick, mob.camel.as_mut()) {
             camel.last_pose_change_tick = tick;
         }
+        if let Some(saved) = self.shulker.as_ref() {
+            if let Some(st) = mob.shulker.as_mut() {
+                st.attach_face = shulker_face_from_name(&saved.attach_face)
+                    .unwrap_or(crate::world::chunk::Face::Down);
+                st.raw_peek = saved.raw_peek.clamp(0, 100);
+                st.color = saved.color.as_deref().and_then(sheep_color_from);
+            }
+        }
         if let (Some(saved), Some(st)) = (self.turtle.as_ref(), mob.turtle.as_mut()) {
             st.has_egg = saved.has_egg;
             st.home_pos = saved.home_pos;
@@ -3886,6 +3941,11 @@ impl SavedMob {
             .and_then(crate::minecraft_data::hex_to_tag)
         {
             mob.apply_goal_nbt(&tag);
+        }
+        // Le chargement des attributs peut avoir réécrit le modificateur
+        // d'armure couvert : on le resynchronise sur `raw_peek` (fermé = +20).
+        if kind == crate::entity::registry::MobKind::Shulker {
+            mob.resync_shulker_covered_armor();
         }
         let default_chance = crate::world::java_entity::DEFAULT_EQUIPMENT_DROP_CHANCE;
         let armor_chance = |i: usize| {
@@ -8029,4 +8089,42 @@ mod tests {
         assert_eq!(legacy.pre_raid_ticks, None);
     }
 
+    /// Shulker persisté : `AttachFace`, `Peek`, `Color` aller-retour JSON et
+    /// resynchronisation de l'armure couverte au chargement.
+    #[test]
+    fn shulker_persiste_face_peek_couleur_et_armure() {
+        assert!(crate::minecraft_data::init(), "données requises");
+        use crate::world::chunk::Face;
+        let mut rng = 0x5711u32;
+        let mut shulker = crate::entity::mob::Mob::new(
+            crate::entity::registry::MobKind::Shulker,
+            cgmath::Vector3::new(8.5, 300.0, 8.5),
+            &mut rng,
+        );
+        {
+            let st = shulker.shulker.as_mut().unwrap();
+            st.attach_face = Face::East;
+            st.raw_peek = 30;
+            st.color = Some(crate::render::entity::variants::SheepColor::Blue);
+        }
+        let saved = SavedMob::from_mob(&shulker);
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: SavedMob = serde_json::from_str(&json).unwrap();
+        let restored = parsed.to_mob(&mut rng).unwrap();
+        let st = restored.shulker.as_ref().expect("état shulker");
+        assert_eq!(st.attach_face, Face::East);
+        assert_eq!(st.raw_peek, 30);
+        assert_eq!(
+            st.color,
+            Some(crate::render::entity::variants::SheepColor::Blue)
+        );
+        assert_eq!(restored.armor_defense(), (0.0, 0.0));
+
+        // Fermé : le chargement repose le bonus d'armure couvert (+20).
+        let mut closed = shulker.clone();
+        closed.shulker.as_mut().unwrap().raw_peek = 0;
+        let closed_saved = SavedMob::from_mob(&closed);
+        let closed_restored = closed_saved.to_mob(&mut rng).unwrap();
+        assert_eq!(closed_restored.armor_defense(), (20.0, 0.0));
+    }
 }

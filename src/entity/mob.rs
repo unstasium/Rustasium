@@ -87,14 +87,17 @@
 // `LlamaAttackWolfGoal` utilise le `targetSelector` et
 // `llama_spit_from_mob_at` (le projectile de mob peut toucher les loups grâce
 // à `owner_index`) ; **shulker** : la téléportation/duplication de `hurt` est
-// différée au tick suivant avec le monde, l'AABB/poussée de
-// `onPeekAmountChange`, le `ShulkerLookControl`, la couleur et les
-// `GameEvent.CONTAINER_OPEN/CLOSE/TELEPORT` ne sont pas modélisés,
-// `ShulkerDefenseAttackGoal` exige une équipe (jamais), une cible mob (riposte
-// non joueur) ne produit pas de projectile (`shulker_bullet_from_mob` prend un
-// `PlayerPhysics`), et `setTarget(null)` sur `d² ≥ 400` est stocké par
-// `AiState::target` (l'immunité aux flèches fermé est portée par
-// `Mob::hurt_from_arrow`) ; **gardien** : les deux `hurt` du rayon
+// différée au tick suivant avec le monde ; l'AABB dynamique
+// (`makeBoundingBox`), la poussée d'ouverture (`onPeekAmountChange`, appliquée
+// par `app::mobs` par déplacement direct sans balayage de collision), la
+// couleur (`DATA_COLOR_ID`), l'armure couverte (`Covered armor bonus` +20
+// fermé), les `GameEvent.CONTAINER_OPEN/CLOSE/TELEPORT` et la copie de
+// couleur au clonage sont portés ; `ShulkerLookControl` reste approché par le
+// `look_target`, `ShulkerDefenseAttackGoal` exige une équipe (jamais), une
+// cible mob (riposte non joueur) ne produit pas de projectile
+// (`shulker_bullet_from_mob` prend un `PlayerPhysics`), et `setTarget(null)`
+// sur `d² ≥ 400` est stocké par `AiState::target` (l'immunité aux flèches
+// fermé est portée par `Mob::hurt_from_arrow`) ; **gardien** : les deux `hurt` du rayon
 // (`indirectMagic` puis `mobAttack`) tombent dans le même tick et la règle
 // d'i-frames de `LivingEntity.hurt` les réduit à `max(f, ATTACK_DAMAGE)` =
 // le `mobAttack` (6/8) rendu via `Mob::tick` ; le split armure/magie et les
@@ -520,11 +523,12 @@ pub const SNOW_GOLEM_MELTS_BIOMES: [&str; 12] = [
     "minecraft:windswept_savanna",
     "minecraft:wooded_badlands",
 ];
-/// Écarts restants côté shulker : l'AABB/poussée de `onPeekAmountChange` et
-/// les `GameEvent.CONTAINER_OPEN/CLOSE/TELEPORT` ne sont pas modélisés ; la
-/// téléportation/duplication de `hurt` est différée d'un tick (le `hurt` n'a
-/// pas accès au monde) ; le clonage ne copie pas la couleur (non portée par
-/// `Mob`). L'immunité aux flèches fermé est portée par `Mob::hurt_from_arrow`.
+/// Écarts restants côté shulker : la poussée de `onPeekAmountChange` déplace
+/// les entités directement sans balayage de collision (Vanilla `Entity.move`
+/// avec collisions) ; la téléportation/duplication de `hurt` est différée
+/// d'un tick (le `hurt` n'a pas accès au monde) ; `ShulkerLookControl` est
+/// approché par `look_target`. L'immunité aux flèches fermé est portée par
+/// `Mob::hurt_from_arrow`.
 /// `IronGolem.Crackiness` : fractions 1.0/0.75/0.5/0.25 (l. 300-330) ; le son
 /// `entity.iron_golem.damage` est joué quand la classe change (`hurt`, l. 191).
 pub const IRON_GOLEM_CRACK_STEPS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
@@ -2740,6 +2744,9 @@ pub struct LlamaState {
 pub struct ShulkerState {
     /// `Shulker.DATA_ATTACH_FACE_ID` (`Direction`, défaut `DOWN`).
     pub attach_face: crate::world::chunk::Face,
+    /// `Shulker.DATA_COLOR_ID` (`VariantHolder<Optional<DyeColor>>` : `None`
+    /// = couleur par défaut, id 16 dans le NBT).
+    pub color: Option<SheepColor>,
     /// `Shulker.DATA_PEEK_ID` (0..=100, `getRawPeekAmount`).
     pub raw_peek: i32,
     /// `Shulker.currentPeekAmount` / `currentPeekAmountO` (animation lissée
@@ -2767,6 +2774,7 @@ impl Default for ShulkerState {
     fn default() -> Self {
         Self {
             attach_face: crate::world::chunk::Face::Down,
+            color: None,
             raw_peek: 0,
             current_peek: 0.0,
             current_peek_old: 0.0,
@@ -2779,6 +2787,40 @@ impl Default for ShulkerState {
         }
     }
 }
+
+/// `Shulker.onPeekAmountChange` : poussée de tous les non-shulkers pris dans
+/// la tranche d'AABB balayée par l'ouverture du couvercle.
+/// `min`/`max` : région monde (`getProgressDeltaAabb` décalé du bloc) ;
+/// `delta` : vecteur de déplacement (`step(opposite(attachFace)) × (f − f1)`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShulkerPushEvent {
+    pub min: Vector3<f32>,
+    pub max: Vector3<f32>,
+    pub delta: Vector3<f32>,
+}
+
+impl ShulkerPushEvent {
+    /// L'AABB de l'entité intersecte-t-elle la tranche balayée ?
+    pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
+        aabb.max.x >= self.min.x
+            && aabb.min.x <= self.max.x
+            && aabb.max.y >= self.min.y
+            && aabb.min.y <= self.max.y
+            && aabb.max.z >= self.min.z
+            && aabb.min.z <= self.max.z
+    }
+}
+
+/// UUID Vanilla du modificateur `Covered armor bonus` du Shulker
+/// (`Shulker.COVERED_ARMOR_MODIFIER_UUID` : `7E0292F2-9434-48D5-A29F-9583AF7DF27F`).
+pub const SHULKER_COVERED_ARMOR_UUID: [i32; 4] = [
+    0x7E0292F2,
+    0x943448D5u32 as i32,
+    0xA29F9583u32 as i32,
+    0xAF7DF27Fu32 as i32,
+];
+/// Montant du bonus d'armure du shulker fermé (`getArmorValue` +20).
+pub const SHULKER_COVERED_ARMOR_BONUS: f64 = 20.0;
 
 /// État serveur du `Guardian` / `ElderGuardian` (`GuardianAttackGoal`,
 /// `clientSideAttackTime` du rendu et cible du faisceau). `None` pour les
@@ -4742,6 +4784,12 @@ pub struct Mob {
     /// (`playSound(name, source, vol, pitch)` Vanilla : lama, shulker,
     /// golem de neige, noyé, sorcière, gardien).
     pub pending_sound_events: Vec<MobSoundEvent>,
+    /// `Shulker.onPeekAmountChange` : poussée d'ouverture produite ce tick,
+    /// consommée par `app::mobs::update_mobs`.
+    pub pending_shulker_push: Option<ShulkerPushEvent>,
+    /// Événements de jeu différés du tick (`Shulker.setRawPeekAmount` :
+    /// `CONTAINER_OPEN`/`CONTAINER_CLOSE`), émis par le tick du mob.
+    pub pending_game_events: Vec<crate::world::game_event::GameEvent>,
     /// Poison de morsure d'araignée des cavernes à appliquer au joueur ce
     /// tick (`CaveSpider.doHurtTarget`, durée en ticks) — consommé par
     /// `app::mobs::update_mobs`.
@@ -5161,23 +5209,59 @@ fn shulker_loaded_can_stand_on_face(
     crate::world::block_model::is_face_full(boxes, face)
 }
 
+/// `Shulker.getPhysicalPeek(peek)` (l. 214-216) :
+/// `0.5 − sin((0.5 + peek) × π) × 0.5` (0 fermé, 1 ouvert).
+pub fn shulker_physical_peek(peek: f32) -> f32 {
+    0.5 - ((0.5 + peek) * std::f32::consts::PI).sin() * 0.5
+}
+
+/// `Shulker.getProgressDeltaAabb(direction, f1, f2)` (l. 250-255) : cube de
+/// bloc `[0,1]³` étiré le long de `direction` de `max(f1,f2)` puis contracté
+/// de l'autre côté de `min(f1,f2)` (tranche balayée).
+fn shulker_progress_delta_aabb(direction: Face, f1: f32, f2: f32) -> Aabb {
+    let d0 = f1.max(f2);
+    let d1 = f1.min(f2);
+    let mut min = [0.0f32; 3];
+    let mut max = [1.0f32; 3];
+    let step = direction.normal();
+    let step = [step.0 as f32, step.1 as f32, step.2 as f32];
+    for axis in 0..3 {
+        if step[axis] > 0.0 {
+            max[axis] += step[axis] * d0;
+        } else if step[axis] < 0.0 {
+            min[axis] += step[axis] * d0;
+        }
+    }
+    for axis in 0..3 {
+        let contract = -step[axis] * (1.0 + d1);
+        if contract < 0.0 {
+            min[axis] -= contract;
+        } else if contract > 0.0 {
+            max[axis] -= contract;
+        }
+    }
+    Aabb {
+        min: Point3::new(min[0], min[1], min[2]),
+        max: Point3::new(max[0], max[1], max[2]),
+    }
+}
+
 /// `Shulker.getProgressAabb(direction, f)` (l. 246-248) : cube de bloc étiré
 /// de `f` le long de `direction` et dégonflé de `1e-6`.
 fn shulker_progress_aabb(direction: Face, f: f32, pos: (i32, i32, i32)) -> Aabb {
-    let mut min = [pos.0 as f32, pos.1 as f32, pos.2 as f32];
-    let mut max = [min[0] + 1.0, min[1] + 1.0, min[2] + 1.0];
-    match direction {
-        Face::East => max[0] += f,
-        Face::West => min[0] -= f,
-        Face::Up => max[1] += f,
-        Face::Down => min[1] -= f,
-        Face::South => max[2] += f,
-        Face::North => min[2] -= f,
-    }
+    let rel = shulker_progress_delta_aabb(direction, -1.0, f);
     let eps = 1.0e-6;
     Aabb {
-        min: Point3::new(min[0] + eps, min[1] + eps, min[2] + eps),
-        max: Point3::new(max[0] - eps, max[1] - eps, max[2] - eps),
+        min: Point3::new(
+            pos.0 as f32 + rel.min.x + eps,
+            pos.1 as f32 + rel.min.y + eps,
+            pos.2 as f32 + rel.min.z + eps,
+        ),
+        max: Point3::new(
+            pos.0 as f32 + rel.max.x - eps,
+            pos.1 as f32 + rel.max.y - eps,
+            pos.2 as f32 + rel.max.z - eps,
+        ),
     }
 }
 
@@ -7580,6 +7664,8 @@ impl Mob {
             pending_fangs: Vec::new(),
             pending_sounds: Vec::new(),
             pending_sound_events: Vec::new(),
+            pending_shulker_push: None,
+            pending_game_events: Vec::new(),
             pending_player_poison_ticks: 0,
             pending_puffer_attacks: Vec::new(),
             pending_player_puffer_sting: false,
@@ -7595,6 +7681,11 @@ impl Mob {
             pending_turtle_egg_breaks: Vec::new(),
         };
         mob.ai.target_rng = seed.wrapping_mul(0x9E37_79B9).max(1);
+        // `Shulker` naît fermé (`DATA_PEEK_ID = 0`) : le modificateur d'armure
+        // couvert (`Covered armor bonus` +20) est posé dès la construction.
+        if kind == MobKind::Shulker {
+            mob.sync_shulker_covered_armor();
+        }
         mob.apply_spawn_equipment(rng);
         // `Mob.finalizeSpawn` (Mob.java:1032-1036) : `nextFloat() < 0.05F` →
         // `setLeftHanded(true)`. Tiré après les équipements historiques du
@@ -8542,7 +8633,27 @@ impl Mob {
     }
 
     /// AABB du mob à sa position courante (dimensions du registre × échelle).
+    /// Pour le Shulker : `makeBoundingBox()` étire le cube du bloc le long de
+    /// `opposite(attachFace)` selon `getPhysicalPeek(currentPeekAmount)`
+    /// (`Shulker.java:204-212`, 1×1 fermé, 1×2 entièrement ouvert en Down).
     pub fn aabb(&self) -> Aabb {
+        if self.kind == MobKind::Shulker {
+            let (face, peek) = self
+                .shulker
+                .as_ref()
+                .map(|st| (st.attach_face, st.current_peek))
+                .unwrap_or((Face::Down, 0.0));
+            let direction = face_opposite(face);
+            let f = shulker_physical_peek(peek);
+            let rel = shulker_progress_delta_aabb(direction, -1.0, f);
+            let ox = self.position.x - 0.5;
+            let oy = self.position.y;
+            let oz = self.position.z - 0.5;
+            return Aabb {
+                min: Point3::new(rel.min.x + ox, rel.min.y + oy, rel.min.z + oz),
+                max: Point3::new(rel.max.x + ox, rel.max.y + oy, rel.max.z + oz),
+            };
+        }
         let s = self.scale();
         let f = self.phantom_dimension_factor() * self.puffer_dimension_factor();
         Aabb::new(
@@ -8613,6 +8724,9 @@ impl Mob {
         } else if self.kind == MobKind::SnowGolem {
             // `SnowGolem.getStandingEyeHeight` (l. 127-129) : 1.7.
             SNOW_GOLEM_EYE_HEIGHT
+        } else if self.kind == MobKind::Shulker {
+            // `Shulker.getStandingEyeHeight` (l. 480-482) : 0.5.
+            0.5
         } else if matches!(self.kind, MobKind::Guardian | MobKind::ElderGuardian) {
             // `Guardian.getStandingEyeHeight` (l. 175-177) : `height × 0.5`.
             self.height() * 0.5
@@ -9431,6 +9545,8 @@ impl Mob {
         Some(match attr {
             Attribute::MaxHealth => self.max_health() as f64,
             Attribute::MovementSpeed => self.movement_speed() as f64,
+            Attribute::Armor => self.armor_defense().0 as f64,
+            Attribute::ArmorToughness => self.armor_defense().1 as f64,
             Attribute::AttackDamage => {
                 let value = self.attribute_value(attr)?;
                 (value
@@ -11083,6 +11199,24 @@ impl Mob {
             self.velocity = Vector3::new(0.0, 0.0, 0.0);
             self.ai.desired = Vector3::new(0.0, 0.0, 0.0);
             self.update_head(player);
+            // `Shulker.setRawPeekAmount` : événements sonores de conteneur
+            // émis depuis le tick (buts `start`/`stop`).
+            if !self.pending_game_events.is_empty() {
+                let events = std::mem::take(&mut self.pending_game_events);
+                let source = [
+                    self.position.x as f64,
+                    self.position.y as f64 + 0.5,
+                    self.position.z as f64,
+                ];
+                for event in events {
+                    crate::world::game_event::emit(
+                        world,
+                        event,
+                        source,
+                        crate::world::game_event::GameEventContext::new(false, None),
+                    );
+                }
+            }
             return damage;
         }
         // `Panda.PandaMoveControl.tick` : n'applique le déplacement que si
@@ -11824,8 +11958,13 @@ impl Mob {
     /// `detectEquipmentUpdates` ajoute les modificateurs de `ArmorItem`).
     /// Retourne `(points d'armure, robustesse)`.
     pub fn armor_defense(&self) -> (f32, f32) {
-        let mut points = 0.0f32;
-        let mut toughness = 0.0f32;
+        // `LivingEntity.getArmorValue()` / `getAttributeValue(ARMOR)` :
+        // valeur d'attribut (base de l'espèce, modificateurs permanents dont
+        // `Covered armor bonus` du Shulker et `/attribute`) + pièces portées.
+        let mut points = self.attribute_value(Attribute::Armor).unwrap_or(0.0) as f32;
+        let mut toughness = self
+            .attribute_value(Attribute::ArmorToughness)
+            .unwrap_or(0.0) as f32;
         for slot in self.equipment.armor_slots() {
             if let Some(info) = crate::inventory::armor_info(slot.stack) {
                 points += info.defense as f32;
@@ -21451,20 +21590,67 @@ impl Mob {
     /// et joue `entity.shulker.open` (valeur ≠ 0) ou `entity.shulker.close`
     /// (valeur 0), volume 1, pitch 1.
     fn set_shulker_raw_peek(&mut self, amount: i32) {
-        let Some(st) = self.shulker.as_mut() else {
+        let amount = amount.clamp(0, 100);
+        if self.shulker.is_none() {
             return;
-        };
-        st.raw_peek = amount.clamp(0, 100);
+        }
+        if let Some(st) = self.shulker.as_mut() {
+            st.raw_peek = amount;
+        }
+        // `Shulker.setRawPeekAmount` (l. 460-476) : retire toujours le
+        // modificateur d'armure, le repose si le pic retombe à 0 (fermé),
+        // puis joue le son et émet `CONTAINER_OPEN`/`CONTAINER_CLOSE`.
+        self.sync_shulker_covered_armor();
         if amount == 0 {
             self.pending_sounds.push("entity.shulker.close");
+            self.pending_game_events
+                .push(crate::world::game_event::GameEvent::ContainerClose);
         } else {
             self.pending_sounds.push("entity.shulker.open");
+            self.pending_game_events
+                .push(crate::world::game_event::GameEvent::ContainerOpen);
         }
+    }
+
+    /// `Shulker.setRawPeekAmount` : `Covered armor bonus` (+20 `ARMOR`) est
+    /// présent quand `rawPeekAmount == 0` et retiré sinon.
+    fn sync_shulker_covered_armor(&mut self) {
+        if self.kind != MobKind::Shulker {
+            return;
+        }
+        let closed = self.shulker.as_ref().is_none_or(|st| st.raw_peek == 0);
+        let _ = self.attributes.remove_permanent_modifier(
+            Attribute::Armor,
+            SHULKER_COVERED_ARMOR_UUID,
+        );
+        if closed {
+            let modifier = AttributeModifier::new(
+                SHULKER_COVERED_ARMOR_UUID,
+                "Covered armor bonus",
+                SHULKER_COVERED_ARMOR_BONUS,
+                attributes::Operation::Addition,
+            );
+            self.attributes
+                .add_permanent_modifier(Attribute::Armor, 0.0, modifier);
+        }
+    }
+
+    /// Variante publique (crate) pour la restauration d'état
+    /// (`saves::SavedMob::to_mob` et import NBT) : resynchronise le
+    /// modificateur d'armure couvert après avoir fixé `raw_peek`.
+    pub(crate) fn resync_shulker_covered_armor(&mut self) {
+        self.sync_shulker_covered_armor();
+    }
+
+    /// Poussée d'ouverture du couvercle produite ce tick
+    /// (`Shulker.onPeekAmountChange`), consommée par `app::mobs`.
+    pub fn take_shulker_push(&mut self) -> Option<ShulkerPushEvent> {
+        self.pending_shulker_push.take()
     }
 
     /// Tick d'état du shulker (`Shulker.tick` l. 184-197 + `Shulker.hurt`
     /// différé : téléportation/duplication). Appelé avant les sélecteurs.
-    fn shulker_tick_state(&mut self, world: &World, view: Option<&EntityView>) {
+    fn shulker_tick_state(&mut self, world: &mut World, view: Option<&EntityView>) {
         if self.kind != MobKind::Shulker || self.is_dead() {
             return;
         }
@@ -21504,15 +21690,43 @@ impl Mob {
             }
         }
         // `Shulker.updatePeekAmount` (l. 219-235) : animation lissée ±0,05
-        // vers `rawPeekAmount × 0,01`.
+        // vers `rawPeekAmount × 0,01` ; si le pic change,
+        // `onPeekAmountChange` (l. 237-244) pousse les entités de la tranche
+        // balayée quand le couvercle s'ouvre (`f2 > 0`).
+        let mut sweep = None;
         if let Some(st) = self.shulker.as_mut() {
-            st.current_peek_old = st.current_peek;
+            let old = st.current_peek;
+            st.current_peek_old = old;
             let target = st.raw_peek as f32 * 0.01;
             if st.current_peek > target {
                 st.current_peek = (st.current_peek - 0.05).max(target).min(1.0);
             } else if st.current_peek < target {
                 st.current_peek = (st.current_peek + 0.05).min(target).max(0.0);
             }
+            if st.current_peek != old {
+                let f = shulker_physical_peek(st.current_peek);
+                let f1 = shulker_physical_peek(old);
+                if f - f1 > 0.0 {
+                    sweep = Some((face_opposite(st.attach_face), f1, f));
+                }
+            }
+        }
+        if let Some((direction, f1, f)) = sweep {
+            let f2 = f - f1;
+            let rel = shulker_progress_delta_aabb(direction, f1, f);
+            let ox = self.position.x - 0.5;
+            let oy = self.position.y;
+            let oz = self.position.z - 0.5;
+            let step = direction.normal();
+            self.pending_shulker_push = Some(ShulkerPushEvent {
+                min: Vector3::new(rel.min.x + ox, rel.min.y + oy, rel.min.z + oz),
+                max: Vector3::new(rel.max.x + ox, rel.max.y + oy, rel.max.z + oz),
+                delta: Vector3::new(
+                    step.0 as f32 * f2,
+                    step.1 as f32 * f2,
+                    step.2 as f32 * f2,
+                ),
+            });
         }
     }
 
@@ -21656,7 +21870,7 @@ impl Mob {
     /// adjacent), son `entity.shulker.teleport`, position centrée, pic 0,
     /// cible effacée. Écart : la bordure du monde n'est pas vérifiée (le
     /// moteur n'a pas de bordure Vanilla équivalente dans ce contexte).
-    fn shulker_teleport_somewhere(&mut self, world: &World) -> bool {
+    fn shulker_teleport_somewhere(&mut self, world: &mut World) -> bool {
         if self.is_dead() {
             return false;
         }
@@ -21706,11 +21920,24 @@ impl Mob {
             }
             self.ai.riding = None;
             self.push_sound_event("entity.shulker.teleport", 1.0, 1.0);
+            // `Shulker.teleportSomewhere` (l. 369) : `gameEvent(TELEPORT,
+            // blockpos, Context.of(this))` sur l'ancienne position.
+            crate::world::game_event::emit(
+                world,
+                crate::world::game_event::GameEvent::Teleport,
+                [
+                    origin.0 as f64 + 0.5,
+                    origin.1 as f64 + 0.5,
+                    origin.2 as f64 + 0.5,
+                ],
+                crate::world::game_event::GameEventContext::new(false, None),
+            );
             self.position = Vector3::new(
                 candidate.0 as f32 + 0.5,
                 candidate.1 as f32,
                 candidate.2 as f32 + 0.5,
             );
+            self.sync_shulker_covered_armor();
             self.ai.target = None;
             return true;
         }
@@ -21721,7 +21948,7 @@ impl Mob {
     /// se téléporte, compte les shulkers vivants dans l'AABB gonflée de 8
     /// blocs ; `f = (i − 1) / 5` ; si `rand >= f`, un clone naît à l'ancienne
     /// position (`pending_clone` consommé par l'app).
-    fn shulker_hit_by_bullet(&mut self, world: &World, view: Option<&EntityView>) {
+    fn shulker_hit_by_bullet(&mut self, world: &mut World, view: Option<&EntityView>) {
         if self.is_shulker_closed() {
             return;
         }
@@ -30280,6 +30507,10 @@ impl Mob {
                 color: v.llama_color.unwrap_or_default(),
                 decor,
             }
+        } else if self.kind == MobKind::Shulker {
+            EntityVariant::Shulker {
+                color: self.shulker.as_ref().and_then(|st| st.color),
+            }
         } else {
             EntityVariant::None
         };
@@ -34464,33 +34695,36 @@ mod tests {
             ItemStack::new_item(id, 1)
         };
         // Sans armure : 10 dégâts.
+        // Zombie : `Attributes.ARMOR` de base = 2 (`Zombie.createAttributes`),
+        // sans pièce : f = 2 ; absorbé = 2 − 10/2 = 0 borné à 0,4 ;
+        // 10 × (1 − 0,4/25) = 9,84.
         let mut bare = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         let hp = bare.health;
         bare.hurt(10.0);
-        assert_eq!(bare.health, hp - 10.0);
-        assert_eq!(bare.armor_defense(), (0.0, 0.0));
+        assert!((bare.health - (hp - 9.84)).abs() < 1e-4, "{}", bare.health);
+        assert_eq!(bare.armor_defense(), (2.0, 0.0));
 
-        // Plastron diamant (8 défense, 2 robustesse) :
-        // f = 2 + 2/4 = 2,5 ; absorbé = 8 − 10/2,5 = 4 ; 10 × (1 − 4/25) = 8,4.
+        // Plastron diamant (8 défense, 2 robustesse) + base 2 :
+        // f = 2 + 2/4 = 2,5 ; absorbé = 10 − 10/2,5 = 6 ; 10 × (1 − 6/25) = 7,6.
         let mut chest = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         chest.equipment.chest.stack = item("diamond_chestplate");
-        assert_eq!(chest.armor_defense(), (8.0, 2.0));
+        assert_eq!(chest.armor_defense(), (10.0, 2.0));
         let hp = chest.health;
         chest.hurt(10.0);
-        assert!((chest.health - (hp - 8.4)).abs() < 1e-4, "{}", chest.health);
+        assert!((chest.health - (hp - 7.6)).abs() < 1e-4, "{}", chest.health);
         assert_eq!(chest.equipment.chest.stack.damage, 0, "aucune usure mob");
 
-        // Full diamant (20 défense, 8 robustesse) : f = 4 ; absorbé = 20 − 2,5
-        // = 17,5 ; 10 × (1 − 17,5/25) = 3,0.
+        // Full diamant (20 défense, 8 robustesse) + base 2 : f = 4 ;
+        // absorbé = 22 − 2,5 = 19,5 ; 10 × (1 − 19,5/25) = 2,2.
         let mut full = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
         full.equipment.feet.stack = item("diamond_boots");
         full.equipment.legs.stack = item("diamond_leggings");
         full.equipment.chest.stack = item("diamond_chestplate");
         full.equipment.head.stack = item("diamond_helmet");
-        assert_eq!(full.armor_defense(), (20.0, 8.0));
+        assert_eq!(full.armor_defense(), (22.0, 8.0));
         let hp = full.health;
         full.hurt(10.0);
-        assert!((full.health - (hp - 3.0)).abs() < 1e-4, "{}", full.health);
+        assert!((full.health - (hp - 2.2)).abs() < 1e-4, "{}", full.health);
 
         // Protection IV sur le plastron : EPF 4 → ×(1 − 4/25) = 0,84.
         let mut prot = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
@@ -34508,7 +34742,7 @@ mod tests {
         assert_eq!(prot.armor_epf(DamageKind::Projectile), 4);
         let hp = prot.health;
         prot.hurt(10.0);
-        assert!((prot.health - (hp - 3.0 * 0.84)).abs() < 1e-4, "{}", prot.health);
+        assert!((prot.health - (hp - 2.2 * 0.84)).abs() < 1e-4, "{}", prot.health);
 
         // Dégâts d'eau (noyade/gel) : l'armure est ignorée.
         let mut drown = spawn(MobKind::Zombie, 0.5, 300.0, 0.5);
@@ -36030,7 +36264,12 @@ mod tests {
         zombie.ai.clear_goals();
         let hp = zombie.health;
         zombie.tick(&mut world, None);
-        assert_eq!(zombie.health, hp - 4.0, "lavaHurt : 4,0");
+        // 4,0 bruts `lava` ; Zombie `ARMOR` 2 → 4 × (1 − 0,4/25) = 3,936.
+        assert!(
+            (zombie.health - (hp - 3.936)).abs() < 1e-4,
+            "lavaHurt : 3,936 nets ({})",
+            zombie.health
+        );
         assert_eq!(zombie.fire_ticks, 300, "setSecondsOnFire(15)");
         let mut blaze = spawn(MobKind::Blaze, 4.5, 300.0, 4.5);
         let hp = blaze.health;
@@ -36046,7 +36285,12 @@ mod tests {
         z.ai.clear_goals();
         let hp = z.health;
         z.tick(&mut world, None);
-        assert_eq!(z.health, hp - 1.0, "in_fire 1,0");
+        // 1,0 brut `in_fire` × (1 − 1,5/25) = 0,94 (armure 2 du zombie).
+        assert!(
+            (z.health - (hp - 0.94)).abs() < 1e-4,
+            "in_fire 0,94 net ({})",
+            z.health
+        );
         assert_eq!(z.fire_ticks, 160, "setSecondsOnFire(8)");
         let soul_id = crate::minecraft_data::id_by_name("soul_fire").unwrap_or(0);
         assert_ne!(soul_id, 0, "bloc soul_fire");
@@ -36055,7 +36299,12 @@ mod tests {
         z.ai.clear_goals();
         let hp = z.health;
         z.tick(&mut world, None);
-        assert_eq!(z.health, hp - 2.0, "soul_fire : 2,0");
+        // 2,0 bruts `in_fire` × (1 − 1/25) = 1,92.
+        assert!(
+            (z.health - (hp - 1.92)).abs() < 1e-4,
+            "soul_fire 1,92 net ({})",
+            z.health
+        );
 
         // Ciel dégagé au-dessus des zones de test du soleil.
         for y in 300..=335 {
@@ -37612,10 +37861,10 @@ mod tests {
                 Vector3::new(8.5, 300.0, 8.5),
                 &mut rng,
             );
-            shulker.shulker.as_mut().unwrap().raw_peek = 100;
+            shulker.set_shulker_raw_peek(100);
             shulker.ai.anger_ticks = 100; // pas de tirage de colère avant le rand(4)
             assert!(shulker.hurt_from_shulker_bullet(4.0));
-            assert_eq!(shulker.health, 26.0);
+            assert_eq!(shulker.health, 26.0, "ouvert : sans armure couverte");
             assert!(shulker.shulker.as_ref().unwrap().pending_hit_by_bullet);
             let old_pos = shulker.position;
             shulker.tick_ctx(&mut world, None, false, DEFAULT_DIFFICULTY);
@@ -37660,7 +37909,8 @@ mod tests {
         shulker.ai.anger_ticks = 100;
         shulker.rng = seed;
         assert!(shulker.hurt_from_projectile(1.0));
-        assert_eq!(shulker.health, 9.0);
+        // Fermé : armure couverte +20 → 1,0 × (1 − 19,5/25) = 0,22.
+        assert!((shulker.health - 9.78).abs() < 1e-4, "{}", shulker.health);
         assert!(
             shulker.shulker.as_ref().unwrap().pending_teleport,
             "rand(4) == 0 sous 50 % PV → teleportSomewhere"
@@ -37670,7 +37920,7 @@ mod tests {
         let mut open =
             Mob::new(MobKind::Shulker, Vector3::new(8.5, 300.0, 8.5), &mut rng2);
         open.health = 20.0;
-        open.shulker.as_mut().unwrap().raw_peek = 100;
+        open.set_shulker_raw_peek(100);
         open.ai.anger_ticks = 100;
         assert!(open.hurt_from_projectile(1.0));
         assert!(!open.shulker.as_ref().unwrap().pending_teleport);
@@ -37687,9 +37937,69 @@ mod tests {
         assert_eq!(shulker.shulker.as_ref().unwrap().raw_peek, 0);
         assert!(!shulker.hurt_from_arrow(5.0), "fermé : flèche ignorée");
         assert_eq!(shulker.health, 30.0);
-        shulker.shulker.as_mut().unwrap().raw_peek = 30;
+        shulker.set_shulker_raw_peek(30);
+        assert_eq!(shulker.armor_defense().0, 0.0, "ouvert : armure couverte retirée");
         assert!(shulker.hurt_from_arrow(5.0), "ouvert : flèche encaissée");
         assert_eq!(shulker.health, 25.0);
+    }
+
+    /// Shulker : AABB étirée par `currentPeekAmount` (`makeBoundingBox`),
+    /// armure couverte +20 quand fermé, œil à 0,5, poussée d'ouverture
+    /// (`onPeekAmountChange`) et événements `CONTAINER_OPEN`/`CLOSE`.
+    #[test]
+    fn shulker_aabb_peek_armure_et_poussee() {
+        use crate::world::game_event::GameEvent;
+        let mut world = flat_world();
+        let mut rng = 0x5A1Bu32;
+        let mut shulker =
+            Mob::new(MobKind::Shulker, Vector3::new(8.5, 300.0, 8.5), &mut rng);
+        assert_eq!(shulker.shulker.as_ref().unwrap().raw_peek, 0);
+        assert_eq!(shulker.aabb().min, Point3::new(8.0, 300.0, 8.0));
+        assert_eq!(shulker.aabb().max, Point3::new(9.0, 301.0, 9.0));
+        assert_eq!(shulker.armor_defense(), (20.0, 0.0));
+        assert!((shulker.eye_position().y - 300.5).abs() < 1e-6);
+        assert!((shulker_physical_peek(0.0) - 0.0).abs() < 1e-6);
+        assert!((shulker_physical_peek(1.0) - 1.0).abs() < 1e-6);
+        assert!((shulker_physical_peek(0.5) - 0.5).abs() < 1e-6);
+
+        // Ouvre à 100 : le modificateur d'armure est retiré et
+        // `CONTAINER_OPEN` est mis en file.
+        shulker.set_shulker_raw_peek(100);
+        assert_eq!(shulker.armor_defense(), (0.0, 0.0));
+        assert!(shulker
+            .pending_game_events
+            .contains(&GameEvent::ContainerOpen));
+        shulker.pending_game_events.clear();
+        // 20 ticks à +0,05 → 1,0 ; la poussée de chaque tick monte vers +Y.
+        let mut saw_push = false;
+        for _ in 0..20 {
+            shulker.shulker_tick_state(&mut world, None);
+            if let Some(push) = shulker.take_shulker_push() {
+                assert_eq!(push.delta.x, 0.0);
+                assert!(push.delta.y > 0.0);
+                assert_eq!(push.delta.z, 0.0);
+                assert!(push.min.y >= 301.0 && push.min.y < push.max.y);
+                saw_push = true;
+            }
+        }
+        assert!(saw_push, "ouverture : poussée de la tranche balayée");
+        assert!((shulker.shulker.as_ref().unwrap().current_peek - 1.0).abs() < 1e-6);
+        assert_eq!(shulker.aabb().min, Point3::new(8.0, 300.0, 8.0));
+        assert_eq!(shulker.aabb().max, Point3::new(9.0, 302.0, 9.0));
+
+        // Referme : armure couverte restaurée, `CONTAINER_CLOSE` en file.
+        shulker.set_shulker_raw_peek(0);
+        assert_eq!(shulker.armor_defense(), (20.0, 0.0));
+        assert!(shulker
+            .pending_game_events
+            .contains(&GameEvent::ContainerClose));
+
+        // Face latérale (attach EAST) : l'AABB s'étire vers l'ouest (-X).
+        shulker.shulker.as_mut().unwrap().attach_face = Face::East;
+        shulker.shulker.as_mut().unwrap().current_peek = 1.0;
+        let aabb = shulker.aabb();
+        assert!((aabb.min.x - 7.0).abs() < 1e-5, "{:?}", aabb);
+        assert!((aabb.max.x - 9.0).abs() < 1e-5, "{:?}", aabb);
     }
 
     // ── Gardien / Gardien ancien (`Guardian.java`, `ElderGuardian.java`) ────
