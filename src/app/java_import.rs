@@ -1654,8 +1654,11 @@ impl App {
         // Ticks planifiés en attente de la file unifiée (`block_ticks` /
         // `fluid_ticks` Vanilla, délai restant `due_tick − now`).
         let scheduled = world.ticks.pending_ticks();
-        let ticks_by_chunk =
-            crate::world::java_chunk_export::ticks_by_chunk(&scheduled, world.ticks.now());
+        let ticks_by_chunk = crate::world::java_chunk_export::ticks_by_chunk(
+            &scheduled,
+            world.ticks.now(),
+            dimension,
+        );
         // Chunks custom réellement édités (bloc ou block entity) : seuls ceux-là
         // justifient d'exporter un chunk vide (void). Sinon un simple
         // chargement de dimension ne créerait que de l'air.
