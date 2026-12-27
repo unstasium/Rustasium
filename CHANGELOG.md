@@ -1,5 +1,27 @@
 ## [Unreleased]
 
+### Moteur météo et ticks : chunks ticking de simulation, cache palette chaudron, tampon de clés
+- **`world::tick::collect_tick_chunk_keys`** : liste triée des clés à ticker —
+  carré `(2·simulation_distance+1)²` autour de `simulation_center` s'il est
+  connu (Vanilla `ServerChunkCache.tickChunks` ne ticke que les chunks
+  « ticking »), sinon tous les chunks chargés triés ; tampon
+  `World::tick_keys_scratch` réutilisé entre ticks (aucune allocation/tri de
+  la carte complète).
+- **`precipitation_tick`** et **`ice_and_snow_tick`** restreints aux chunks
+  ticking quand un joueur est connu (fidélité + performance : les chunks hors
+  distance de simulation ne consomment plus de tirages RNG et ne sont plus
+  verrouillés) ; `random_tick_pass` réutilise aussi le tampon et évite le
+  clonage d'`Arc` par chunk.
+- **`Chunk::cauldron_positions`** : pré-filtre de palette avant le balayage
+  des sections (un chunk sans chaudron mémorise une liste vide sans parcourir
+  98 304 voxels) ; `precipitation_tick` s'appuie directement sur ce cache.
+- **Mesures reproductibles** : `bench_meteo_simulation_carre` (65×65 chunks
+  RD 32, carré de simulation 289 chunks) : **0,272 → 0,010 ms/tick (×27,8)** ;
+  `bench_precipitation_et_neige` reste à ~0,14 ms/tick (RNG identique).
+- **Tests** : `world::block::environment::tests` **15 passés** (nouveau
+  `precipitation_et_glace_restreints_aux_chunks_ticking`), `world::tick::tests`
+  **20 passés** (1 ignoré, dont `random_ticks_bornees_par_le_rayon_de_simulation`).
+
 ### Apparition naturelle : règles aquatiques/slime et `finalizeSpawn` complet
 - **`entity::spawn` — règles d'espèce fidèles (1.20.1)** :
   - `Slime.checkSlimeSpawnRules` : branche marais/mangrove (`y` Vanilla

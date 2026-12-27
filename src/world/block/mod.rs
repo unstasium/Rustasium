@@ -342,30 +342,24 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
     if !is_installed() || !environment::is_raining() {
         return Vec::new();
     }
-    let cauldron_ids = cauldron::block_ids();
-    if cauldron_ids.is_empty() {
+    if cauldron::block_ids().is_empty() {
         return Vec::new();
     }
     let mut dirty: Vec<ChunkKey> = Vec::new();
-    // Ne retenir que les chunks dont la palette contient un chaudron (filtre
-    // O(palette)), puis trier ces seules clés : l'ordre des tirages RNG reste
-    // exactement l'ordre trié de Vanilla, sans trier tous les chunks chargés.
-    let mut keys: Vec<_> = world
-        .chunks
-        .iter()
-        .filter(|(_, arc)| {
-            arc.lock()
-                .map(|chunk| chunk.contains_any_block_ids(cauldron_ids))
-                .unwrap_or(false)
-        })
-        .map(|(&key, arc)| (key, std::sync::Arc::clone(arc)))
-        .collect();
-    keys.sort_unstable_by_key(|(key, _)| *key);
-    for (key, arc) in keys {
+    // Vanilla `ServerChunkCache.tickChunks` ne parcourt que les chunks
+    // « ticking » (distance de simulation) ; sans joueur, tous les chunks
+    // chargés triés. Le tampon de clés est réutilisé entre ticks.
+    let mut keys = std::mem::take(&mut world.tick_keys_scratch);
+    crate::world::tick::collect_tick_chunk_keys(world, &mut keys);
+    for &key in &keys {
         // Positions en cache dans le chunk (invalidées à chaque pose/retrait
-        // de chaudron) : les ticks de pluie ne re-scannent plus les 98 304
-        // voxels du chunk.
+        // de chaudron ; un chunk sans chaudron mémorise une liste vide après
+        // le simple contrôle de palette) : les ticks de pluie ne re-scannent
+        // plus les 98 304 voxels du chunk.
         let positions: Vec<(i32, i32, i32)> = {
+            let Some(arc) = world.chunks.get(&key) else {
+                continue;
+            };
             let Ok(mut chunk) = arc.lock() else {
                 continue;
             };
@@ -382,13 +376,14 @@ pub fn precipitation_tick(world: &mut World, rng: &mut u32) -> Vec<ChunkKey> {
                 .collect()
         };
         for pos in positions {
-            for key in cauldron::handle_precipitation(world, pos, rng) {
-                if !dirty.contains(&key) {
-                    dirty.push(key);
+            for changed_key in cauldron::handle_precipitation(world, pos, rng) {
+                if !dirty.contains(&changed_key) {
+                    dirty.push(changed_key);
                 }
             }
         }
     }
+    world.tick_keys_scratch = keys;
     dirty
 }
 

@@ -85,6 +85,32 @@ pub(crate) fn chunk_key_of(pos: Pos) -> ChunkKey {
     )
 }
 
+/// Remplit `out` avec les clés des chunks à ticker, dans l'ordre trié
+/// `(cx, cz)` : carré `(2·simulation_distance+1)²` autour du centre de
+/// simulation s'il est connu (Vanilla `ServerChunkCache.tickChunks` ne ticke
+/// que les chunks « ticking » dans la distance de simulation), sinon tous les
+/// chunks chargés triés (tests, mondes sans joueur). Les clés du carré qui ne
+/// sont pas chargées sont présentes : l'appelant doit tester `chunks`.
+pub(crate) fn collect_tick_chunk_keys(world: &World, out: &mut Vec<ChunkKey>) {
+    out.clear();
+    match world.simulation_center {
+        Some(center) if world.simulation_distance <= 64 => {
+            let r = world.simulation_distance.max(0);
+            let side = (2 * r + 1) as usize;
+            out.reserve(side * side);
+            for cx in (center.0 - r)..=(center.0 + r) {
+                for cz in (center.1 - r)..=(center.1 + r) {
+                    out.push((cx, cz));
+                }
+            }
+        }
+        _ => {
+            out.extend(world.chunks.keys().copied());
+            out.sort_unstable();
+        }
+    }
+}
+
 /// Ajoute `src` à `dst` en dédupliquant (listes de chunks sales par tick :
 /// parcours linéaire suffisant).
 fn extend_unique(dst: &mut Vec<ChunkKey>, src: impl IntoIterator<Item = ChunkKey>) {
@@ -785,35 +811,25 @@ impl World {
         // souvent bien supérieure) à chaque tick. Les clés absentes sont
         // simplement ignorées par le `get` ci-dessous ; le comportement et
         // l'ordre des tirages RNG sont inchangés.
-        let keys: Vec<ChunkKey> = match (crop_only, self.simulation_center) {
-            (false, Some(center)) if self.simulation_distance <= 64 => {
-                let r = self.simulation_distance.max(0);
-                let side = (2 * r + 1) as usize;
-                let mut keys = Vec::with_capacity(side * side);
-                for cx in (center.0 - r)..=(center.0 + r) {
-                    for cz in (center.1 - r)..=(center.1 + r) {
-                        keys.push((cx, cz));
-                    }
-                }
-                keys
-            }
-            _ => {
-                let mut keys: Vec<ChunkKey> = self.chunks.keys().copied().collect();
-                keys.sort_unstable();
-                keys
-            }
-        };
+        let mut keys = std::mem::take(&mut self.tick_keys_scratch);
+        if crop_only {
+            keys.clear();
+            keys.extend(self.chunks.keys().copied());
+            keys.sort_unstable();
+        } else {
+            collect_tick_chunk_keys(self, &mut keys);
+        }
         // Scratch réutilisés d'un chunk à l'autre (aucune allocation par chunk
         // et par tick pour ces deux files).
         let mut world_ticks: Vec<(usize, usize, usize)> = Vec::new();
         let mut in_place_changes: Vec<(usize, usize, usize)> = Vec::new();
-        for key in keys {
+        for &key in &keys {
             if !crop_only && !self.chunk_in_simulation_range(key) {
                 continue;
             }
-            let Some(arc) = self.chunks.get(&key).cloned() else {
+            if !self.chunks.contains_key(&key) {
                 continue;
-            };
+            }
             let mut changed = false;
             let mut samples = 0u64;
             world_ticks.clear();
@@ -823,7 +839,13 @@ impl World {
             // (~24 sections) pour un seul bloc. Positions marquées après
             // libération du verrou.
             in_place_changes.clear();
-            if let Ok(mut chunk) = arc.lock() {
+            {
+            let Some(arc) = self.chunks.get(&key) else {
+                continue;
+            };
+            let Ok(mut chunk) = arc.lock() else {
+                continue;
+            };
                 // Vanilla `LevelChunkSection.maybeHas` : un chunk sans bloc
                 // réagissant aux random ticks est ignoré en O(palette · log
                 // candidats) ; la palette est parcourue une seule fois au lieu
@@ -923,6 +945,7 @@ impl World {
                 }
             }
         }
+        self.tick_keys_scratch = keys;
         dirty
     }
 
@@ -1913,7 +1936,8 @@ mod tests {
     /// Mesure reproductible (ignorée) du coût de collecte des clés de random
     /// ticks : ancien balayage complet trié de tous les chunks chargés (RD 32,
     /// 65×65 = 4 225 chunks) contre parcours direct du carré de simulation
-    /// (distance 8, 17×17 = 289 clés). `cargo test ... -- --ignored`.
+    /// (distance 8, 17×17 = 289 clés), tampon réutilisé sans allocation.
+    /// `cargo test ... -- --ignored`.
     #[test]
     #[ignore]
     fn bench_collecte_cles_random_ticks() {
@@ -1939,18 +1963,11 @@ mod tests {
         }
         let old = t0.elapsed();
         let mut sum_new = 0usize;
+        let mut scratch: Vec<ChunkKey> = Vec::new();
         let t1 = std::time::Instant::now();
         for _ in 0..iterations {
-            let r = world.simulation_distance.max(0);
-            let side = (2 * r + 1) as usize;
-            let mut keys: Vec<ChunkKey> = Vec::with_capacity(side * side);
-            let center = world.simulation_center.unwrap();
-            for cx in (center.0 - r)..=(center.0 + r) {
-                for cz in (center.1 - r)..=(center.1 + r) {
-                    keys.push((cx, cz));
-                }
-            }
-            sum_new = sum_new.wrapping_add(keys.len());
+            collect_tick_chunk_keys(&world, &mut scratch);
+            sum_new = sum_new.wrapping_add(scratch.len());
         }
         let new = t1.elapsed();
         println!(

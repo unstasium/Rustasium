@@ -1377,7 +1377,11 @@ impl Chunk {
         if self.cauldron_cache.is_none() {
             let ids = crate::world::block::cauldron::block_ids();
             let mut out: Vec<(u16, u16, u16)> = Vec::new();
-            if !ids.is_empty() && self.section_non_air != 0 {
+            // Pré-filtre par palette : un chunk sans chaudron dans sa palette
+            // (cas majoritaire) évite le balayage complet des sections.
+            let has_cauldron_in_palette =
+                !ids.is_empty() && self.palette_blocks.iter().any(|block| ids.contains(block));
+            if has_cauldron_in_palette && self.section_non_air != 0 {
                 let pal_ok: Vec<bool> = self
                     .palette_blocks
                     .iter()

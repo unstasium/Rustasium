@@ -1622,6 +1622,127 @@ mod tests {
             snow / iterations as f64
         );
     }
+
+    fn weather_chunk_world(outside: bool, center: Option<(i32, i32)>, distance: i32) -> World {
+        let mut world = World::with_seed(23);
+        let cauldron = default_state(
+            crate::minecraft_data::id_by_name("cauldron").unwrap(),
+        );
+        let mut keys: Vec<(i32, i32)> = Vec::new();
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                keys.push((cx, cz));
+            }
+        }
+        if outside {
+            keys.push((5, 5));
+        }
+        for (cx, cz) in keys {
+            let mut chunk = Chunk::new(cx, cz);
+            chunk.set_state(8, 100, 8, cauldron);
+            world
+                .chunks
+                .insert((cx, cz), Arc::new(Mutex::new(chunk)));
+        }
+        world.simulation_center = center;
+        world.simulation_distance = distance;
+        world
+    }
+
+    /// `ServerChunkCache.tickChunks` ne ticke que les chunks « ticking » dans
+    /// la distance de simulation : précipitation et `iceandsnow` ignorent les
+    /// chunks chargés hors du carré (aucun tirage RNG ni verrou), alors que
+    /// sans centre de simulation (tests) ils parcourent tous les chunks.
+    #[test]
+    fn precipitation_et_glace_restreints_aux_chunks_ticking() {
+        data();
+        set_raining(true);
+        let run = |world: &mut World, rng: &mut u32| {
+            for _ in 0..40 {
+                let _ = crate::world::block::precipitation_tick(world, rng);
+                let _ = ice_and_snow_tick(world, rng);
+            }
+        };
+
+        let mut rng_a = 0xA11CEu32;
+        let mut a = weather_chunk_world(false, Some((0, 0)), 1);
+        run(&mut a, &mut rng_a);
+
+        // Même carré de simulation + un chunk hors rayon : aucun effet et
+        // suite RNG identique (le chunk hors rayon n'est même pas visité).
+        let mut rng_b = 0xA11CEu32;
+        let mut b = weather_chunk_world(true, Some((0, 0)), 1);
+        run(&mut b, &mut rng_b);
+        assert_eq!(rng_a, rng_b, "chunks hors rayon sans tirage");
+        assert_eq!(
+            a.get_state_world(8, 100, 8),
+            b.get_state_world(8, 100, 8),
+            "même chaudron dans le rayon"
+        );
+        assert_eq!(
+            b.get_state_world(5 * 16 + 8, 100, 5 * 16 + 8),
+            default_state(crate::minecraft_data::id_by_name("cauldron").unwrap()),
+            "chaudron hors rayon intact"
+        );
+
+        // Sans centre (aucun joueur), tous les chunks chargés sont visités :
+        // la suite RNG diffère du carré de simulation.
+        let mut rng_c = 0xA11CEu32;
+        let mut c = weather_chunk_world(true, None, 1);
+        run(&mut c, &mut rng_c);
+        assert_ne!(rng_a, rng_c, "sans centre : tous les chunks chargés");
+        set_raining(false);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : phases météo sur 65×65 chunks
+    /// chargés (distance de rendu 32), centre de simulation à distance 8
+    /// (17×17 = 289 chunks ticking) contre balayage de tous les chunks (ancien
+    /// comportement / monde sans joueur). Lancer avec
+    /// `cargo test --bin minecraft_rs --profile test bench_meteo_simulation_carre -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_meteo_simulation_carre() {
+        data();
+        set_raining(true);
+        let make_world = |center: Option<(i32, i32)>| {
+            let mut world = World::with_seed(29);
+            for cx in -32..=32 {
+                for cz in -32..=32 {
+                    world.chunks.insert(
+                        (cx, cz),
+                        Arc::new(Mutex::new(Chunk::new(cx, cz))),
+                    );
+                }
+            }
+            world.simulation_center = center;
+            world.simulation_distance = 8;
+            world
+        };
+        let iterations = 50usize;
+        let mut world = make_world(None);
+        let mut rng = 12345u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = crate::world::block::precipitation_tick(&mut world, &mut rng);
+            let _ = ice_and_snow_tick(&mut world, &mut rng);
+        }
+        let all_ms = t0.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+
+        let mut world = make_world(Some((0, 0)));
+        let mut rng2 = 12345u32;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            let _ = crate::world::block::precipitation_tick(&mut world, &mut rng2);
+            let _ = ice_and_snow_tick(&mut world, &mut rng2);
+        }
+        let sim_ms = t1.elapsed().as_secs_f64() * 1000.0 / iterations as f64;
+        set_raining(false);
+        println!(
+            "[METEO-SIM] {iterations} ticks sur 4225 chunks : tous={all_ms:.3} ms/tick, carré 289={sim_ms:.3} ms/tick, gain ×{:.1}",
+            all_ms / sim_ms.max(1e-9)
+        );
+        assert!(sim_ms < all_ms, "le carré de simulation doit être plus rapide");
+    }
 }
 
 /// `ServerLevel.tickChunk` — phase `iceandsnow` : un échantillon 1/16 par chunk
@@ -1648,9 +1769,16 @@ pub fn ice_and_snow_tick(
     let snow = snow_block();
     let snow_default = crate::world::block::default_state(snow);
 
-    let mut keys: Vec<crate::world::world::ChunkKey> = world.chunks.keys().copied().collect();
-    keys.sort_unstable();
-    for key in keys {
+    // Chunks « ticking » uniquement (distance de simulation quand un joueur
+    // est connu, sinon tous les chunks chargés triés), tampon réutilisé.
+    let mut keys = std::mem::take(&mut world.tick_keys_scratch);
+    crate::world::tick::collect_tick_chunk_keys(world, &mut keys);
+    for &key in &keys {
+        // Clé du carré de simulation non chargée : ignorée sans tirage RNG,
+        // comme Vanilla qui n'itère que les chunks chargés.
+        if !world.chunks.contains_key(&key) {
+            continue;
+        }
         if crate::entity::rand_int(rng, 16) != 0 {
             continue;
         }
@@ -1733,6 +1861,7 @@ pub fn ice_and_snow_tick(
             }
         }
     }
+    world.tick_keys_scratch = keys;
     dirty.sort_unstable();
     dirty.dedup();
     dirty

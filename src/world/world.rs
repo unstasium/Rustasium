@@ -703,6 +703,11 @@ pub struct World {
     /// [`World::update_around_player`]). `None` = tous les chunks chargés
     /// (tests, mondes sans joueur).
     pub simulation_center: Option<ChunkKey>,
+    /// Tampon réutilisé par les phases de tick par chunk (`random_tick_pass`,
+    /// `precipitation_tick`, `ice_and_snow_tick`) : la liste triée des clés
+    /// du carré de simulation (ou de tous les chunks chargés sans joueur).
+    /// Évite une allocation + un tri de tous les chunks à chaque tick.
+    pub(crate) tick_keys_scratch: Vec<ChunkKey>,
     /// Rayon (en chunks, carré) des random ticks autour du joueur
     /// (Vanilla `simulationDistance`).
     pub simulation_distance: i32,
@@ -1058,6 +1063,7 @@ impl World {
             // Règle `tntExplosionDropDecay` (défaut Vanilla false).
             tnt_explosion_drop_decay: false,
             simulation_center: None,
+            tick_keys_scratch: Vec::new(),
             simulation_distance: RENDER_DISTANCE,
             // PRNG xorshift des random ticks, dérivé de la graine (jamais 0).
             random_tick_rng: (seed as u64).wrapping_mul(0x9E37_79B9) as u32 | 1,
