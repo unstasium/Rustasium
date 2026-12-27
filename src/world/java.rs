@@ -404,7 +404,12 @@ impl JavaWorld {
     /// Charge un chunk `full` depuis Anvil. `None` si le chunk est absent,
     /// partiel, ou si la région est illisible.
     pub fn load_chunk(&self, chunk_x: i32, chunk_z: i32, dimension: Dimension) -> Option<Chunk> {
-        self.load_chunk_from_dir(chunk_x, chunk_z, &self.region_dir(dimension))
+        self.load_chunk_from_dir_with_min_y(
+            chunk_x,
+            chunk_z,
+            &self.region_dir(dimension),
+            dimension.min_y(),
+        )
     }
 
     /// Charge un chunk `full` pour une clé de dimension.
@@ -425,8 +430,23 @@ impl JavaWorld {
         self.load_chunk_from_dir(chunk_x, chunk_z, &dir)
     }
 
-    /// Lecture Anvil commune (région déjà résolue).
+    /// Lecture Anvil commune (région déjà résolue). Les dimensions custom
+    /// gardent `min_y = -64` (convention historique du moteur) jusqu'à ce que
+    /// leur `DimensionType` soit résolu ici.
     fn load_chunk_from_dir(&self, chunk_x: i32, chunk_z: i32, dir: &Path) -> Option<Chunk> {
+        self.load_chunk_from_dir_with_min_y(chunk_x, chunk_z, dir, -64)
+    }
+
+    /// Lecture Anvil d'un chunk avec le `min_y` de sa dimension
+    /// (`Dimension::min_y` : -64 Overworld, 0 Nether/End) pour convertir
+    /// `y_local = y_vanilla − min_y`.
+    fn load_chunk_from_dir_with_min_y(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        dir: &Path,
+        min_y: i32,
+    ) -> Option<Chunk> {
         let path = region::region_path(dir, chunk_x, chunk_z);
         let rf = self.region_file(&path)?;
         let rec = rf
@@ -445,7 +465,7 @@ impl JavaWorld {
         {
             return None;
         }
-        import_chunk(chunk_x, chunk_z, &rec.nbt, &path, rec.timestamp)
+        import_chunk(chunk_x, chunk_z, &rec.nbt, &path, rec.timestamp, min_y)
     }
 
     /// Dossier des régions d'entités d'une dimension (`entities/`, 1.17+).
@@ -1208,6 +1228,7 @@ fn import_chunk(
     root: &nbt::Root,
     region_path: &std::path::Path,
     timestamp: u32,
+    min_y: i32,
 ) -> Option<Chunk> {
     let sections = root.tag.get("sections").and_then(|t| t.as_list())?;
     let mut states = vec![BLOCK_AIR; VOXELS];
@@ -1219,7 +1240,8 @@ fn import_chunk(
         let Some(section_y) = section.get("Y").and_then(tag_i32) else {
             continue;
         };
-        let base_y = section_y * 16 + 64;
+        // `y_local = y_vanilla − min_y` (Overworld : +64 ; Nether/End : 0).
+        let base_y = section_y * 16 - min_y;
         if base_y < 0 || base_y + 16 > CHUNK_SIZE_Y as i32 {
             continue;
         }
@@ -2020,9 +2042,10 @@ mod tests {
         use crate::world::chunk::{BLOCK_GRASS_BLOCK, BLOCK_STONE};
         for dimension in [Dimension::Nether, Dimension::End] {
             let mut original = Chunk::new(0, 0);
+            // Nether/End : `min_y = 0`, Y monde == Y local moteur.
             // Y monde 0 et 255 (dernier bloc de la hauteur 256).
-            original.set_block(3, 64, 7, default_state(BLOCK_STONE));
-            original.set_block(4, 319, 7, default_state(BLOCK_GRASS_BLOCK));
+            original.set_block(3, 0, 7, default_state(BLOCK_STONE));
+            original.set_block(4, 255, 7, default_state(BLOCK_GRASS_BLOCK));
 
             let root = crate::world::java_chunk_export::export_chunk_nbt(&original, dimension, 0);
             let imported = import_chunk(
@@ -2031,20 +2054,21 @@ mod tests {
                 &nbt::Root::new(root),
                 Path::new("test_worlds/roundtrip"),
                 0,
+                dimension.min_y(),
             )
             .expect("chunk exporté réimportable");
             assert_eq!(
-                imported.get_state(3, 64, 7),
-                original.get_state(3, 64, 7),
+                imported.get_state(3, 0, 7),
+                original.get_state(3, 0, 7),
                 "{dimension:?} : Y monde 0"
             );
             assert_eq!(
-                imported.get_state(4, 319, 7),
-                original.get_state(4, 319, 7),
+                imported.get_state(4, 255, 7),
+                original.get_state(4, 255, 7),
                 "{dimension:?} : Y monde 255"
             );
-            // Aucun bloc fantôme décalé de 64 vers le bas.
-            assert_eq!(imported.get_state(3, 0, 7), BLOCK_AIR);
+            // Aucun bloc fantôme décalé de 64 vers le bas/le haut.
+            assert_eq!(imported.get_state(3, 64, 7), BLOCK_AIR);
         }
     }
 
@@ -2091,6 +2115,7 @@ mod tests {
             &nbt::Root::new(root),
             Path::new("test_worlds/unknown"),
             0,
+            -64,
         )
         .expect("chunk lisible");
         // La section connue reste intacte ; l'inconnue devient de l'air mais

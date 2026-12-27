@@ -47,9 +47,19 @@
   Overworld, inchangé en Nether/End). L'export des ticks
   (`scheduled_tick_to_java`/`ticks_by_chunk`) applique la conversion inverse
   `Dimension::to_vanilla_y` selon la dimension du monde exporté.
+- **Import Anvil** (`world/java.rs`) : `import_chunk` reçoit le `min_y` de la
+  dimension (`Dimension::min_y`) et calcule `base_y = section_y * 16 − min_y`
+  (Overworld +64, Nether/End 0) ; `load_chunk`/`load_chunk_from_dir_with_min_y`
+  propagent le `min_y` (dimensions custom : convention historique `-64`).
+  Écart restant documenté : les positions du joueur et des entités Java
+  (`parse_entity`, `player_pos`, POI) restent converties en `y + 64` universel
+  dans ce module, à raccorder au `min_y` de la dimension dans une vague
+  dédiée.
 - **Tests** : `nether_and_end_export_use_engine_y_offset` corrigé (Y monde 0/1
   ↔ y moteur 0/1), `tick_y_is_converted_to_engine_space` couvre Overworld,
-  Nether et End ; `scheduled_ticks_export_vanilla_shape_and_chunk_routing` et
+  Nether et End, `nether_end_export_import_roundtrip_preserves_y` (Y monde
+  0/255) et `world::java` **166 passés** (1 ignoré) ;
+  `scheduled_ticks_export_vanilla_shape_and_chunk_routing` et
   `export_java_ecrit_les_ticks_planifies_du_chunk` passent.
 
 ### Export Java : ticks planifiés (`block_ticks`/`fluid_ticks`) fidèles
