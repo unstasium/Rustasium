@@ -55,6 +55,10 @@ impl GreedyMesher {
             // rotation.
             let name = crate::minecraft_data::block_name(id);
             let props = state_properties(state);
+            if block_model::uses_block_entity_renderer(name) {
+                // Bloc rendu par sa block entity : aucune géométrie statique.
+                return;
+            }
             if let Some(m) = block_model::code_model(name, props) {
                 let m = Arc::new(m);
                 Self::emit_model_part(ctx, x, y, z, id, &m, 0.0, 0.0, false, tints, vertices, indices);
@@ -484,9 +488,13 @@ fn condition_matches(cond: &str, props: &[(String, String)]) -> bool {
 /// Construit la variante d'un état depuis `variants` : meilleure clé (le plus de
 /// propriétés satisfaites, tie-break lexicographique pour être déterministe).
 ///
-/// Le modèle JSON peut être **vide** (bloc rendu par entité en Vanilla : les
-/// assets n'ont qu'une texture `particle`) : la géométrie vient alors de la
-/// table de code (`block_model::code_model`, MCP-Reborn) pour cet état.
+/// Le modèle JSON peut être **vide** : c'est le cas des blocs rendus par un
+/// `BlockEntityRenderer` Vanilla (assets avec seulement une texture
+/// `particle`, modèle `builtin/entity`). Leur géométrie vient exclusivement de
+/// la passe block entity (`render/block_entity.rs`) : on ne produit donc
+/// aucune variante statique (`None`), pour éviter le double rendu. Les deux
+/// exceptions à base statique (lit, pot décoré) gardent le repli
+/// `block_model::code_model`.
 fn build_variant_entry(
     raw: &RawVariant,
     block_name: &str,
@@ -494,7 +502,12 @@ fn build_variant_entry(
 ) -> Option<Arc<VariantEntry>> {
     let model = match load_model_cached(&raw.model) {
         Some(m) if !m.boxes.is_empty() => m,
-        _ => Arc::new(block_model::code_model(block_name, props)?),
+        _ => {
+            if block_model::uses_block_entity_renderer(block_name) {
+                return None;
+            }
+            Arc::new(block_model::code_model(block_name, props)?)
+        }
     };
     let face_textures = rotated_face_textures(&model, raw.x, raw.y);
     Some(Arc::new(VariantEntry {
@@ -1728,7 +1741,7 @@ mod tests {
             .any(|v| v.face_id() == Face::Down as u8));
     }
 
-    // ── Blocs à entité (géométrie de code, assets sans `elements`) ──────────
+    // ── Blocs à entité (BER : statique vide) et bases statiques (lit, pot) ─
 
     /// Maillage brut du chemin modèle pour un état : (sommets, indices).
     fn model_mesh(state: u16) -> (Vec<GreedyVertex>, Vec<u32>) {
@@ -1746,43 +1759,31 @@ mod tests {
         (verts, indices)
     }
 
-    /// **Coffre** : visible (sommets > 0), 3 boîtes (bas + couvercle + loquet),
-    /// et le loquet suit `facing` (au sud sans rotation, au nord/est/ouest
-    /// après rotation de blockstate).
+    /// **Coffres** : rendus uniquement par `render/block_entity.rs`
+    /// (`BlockEntityRenderer` Vanilla) — aucune géométrie statique dans le
+    /// maillage du chunk, pour éviter le double rendu (le couvercle animé se
+    /// superposait au couvercle statique resté fermé).
     #[test]
-    fn coffre_visible_et_oriente_par_facing() {
+    fn coffres_rendus_par_block_entity_sans_maillage_statique() {
         data();
         let chest = id("chest");
         let state = |f: &str| state_with(chest, &[("facing", f)]).unwrap();
-
         for f in ["north", "south", "west", "east"] {
             let (v, i) = model_mesh(state(f));
-            assert_eq!(v.len(), 72, "coffre facing={f} : 3 boîtes × 6 faces");
-            assert_eq!(i.len(), 108, "coffre facing={f} : 18 quads");
+            assert!(v.is_empty() && i.is_empty(), "coffre facing={f} : statique vide");
         }
-
-        // facing=south : loquet au sud (z local 15..16), bas 1..15.
-        let south = model_positions(state("south"));
-        assert!(south.iter().any(|p| p[2] == 16), "loquet au sud");
-        assert_eq!(
-            south.iter().map(|p| p[2]).min(),
-            Some(1),
-            "bas reculé de 1/16"
-        );
-        // facing=north : loquet au nord (z 0..1).
-        let north = model_positions(state("north"));
-        assert!(north.iter().any(|p| p[2] == 0), "loquet au nord");
-        assert_eq!(north.iter().map(|p| p[2]).max(), Some(15));
-        // facing=east / west : loquet à l'est / à l'ouest.
-        assert!(model_positions(state("east")).iter().any(|p| p[0] == 16));
-        assert!(model_positions(state("west")).iter().any(|p| p[0] == 0));
-        // Le coffre double (type=left/right) change la boîte (15 de large).
         let left = state_with(chest, &[("facing", "south"), ("type", "left")]).unwrap();
         let right = state_with(chest, &[("facing", "south"), ("type", "right")]).unwrap();
-        assert_eq!(model_mesh(left).0.len(), 72);
-        assert_eq!(model_mesh(right).0.len(), 72);
-        assert_ne!(model_positions(left), model_positions(right));
-        assert_ne!(model_positions(left), model_positions(state("south")));
+        assert!(model_mesh(left).0.is_empty());
+        assert!(model_mesh(right).0.is_empty());
+        for name in ["trapped_chest", "ender_chest"] {
+            let block = id(name);
+            assert!(model_mesh(default_state(block)).0.is_empty(), "{name} : statique vide");
+        }
+        // La table de code conserve la géométrie pour les icônes d'item.
+        let props: Vec<(String, String)> = vec![("facing".into(), "south".into())];
+        let model = crate::world::block_model::code_model("chest", &props).unwrap();
+        assert_eq!(model.boxes.len(), 3);
     }
 
     /// **Lit** : tête et pied orientés — jambes distinctes, emprise identique,
@@ -1845,203 +1846,100 @@ mod tests {
         );
     }
 
-    /// **Boîte de shulker** : base + couvercle (2 boîtes), orientée par
-    /// `facing` — le couvercle est du côté `facing` (`up` → dessus, `north` →
-    /// nord, `down` → dessous).
+    /// **Boîtes de shulker** : rendues par `ShulkerBoxRenderer` (BER) —
+    /// maillage statique vide, le couvercle animé vient de la block entity.
     #[test]
-    fn shulker_oriente_par_facing() {
+    fn shulker_rendu_par_block_entity_sans_maillage_statique() {
         data();
-        let shulker = id("black_shulker_box");
-        let st = |f: &str| state_with(shulker, &[("facing", f)]).unwrap();
-
-        let (v, _) = model_mesh(st("up"));
-        assert_eq!(v.len(), 48, "base + couvercle");
-        let up = model_positions(st("up"));
-        assert!(up.iter().any(|p| p[1] == 0), "base au sol");
-        assert!(up.iter().any(|p| p[1] == 16), "couvercle au sommet");
-
-        // facing=north : couvercle au nord (z 0..12), base au sud (z 8..16).
-        let north = model_positions(st("north"));
-        assert_ne!(up, north, "orientation prise en compte");
-        assert!(north.iter().any(|p| p[2] == 0), "couvercle au nord");
-        assert!(north.iter().any(|p| p[2] == 16), "base au sud");
-        // facing=down : couvercle sous la base.
-        let down = model_positions(st("down"));
-        assert!(down.iter().any(|p| p[1] == 0), "couvercle en bas");
-        assert!(down.iter().any(|p| p[1] == 16), "base en haut");
-        // facing=east : couvercle à l'est.
-        assert!(model_positions(st("east")).iter().any(|p| p[0] == 16));
+        for name in ["shulker_box", "black_shulker_box", "light_blue_shulker_box"] {
+            let shulker = id(name);
+            for f in ["up", "north", "down", "east"] {
+                let st = state_with(shulker, &[("facing", f)]).unwrap();
+                let (v, i) = model_mesh(st);
+                assert!(v.is_empty() && i.is_empty(), "{name} facing={f} : statique vide");
+            }
+        }
     }
 
-    /// **Panneaux** : debout (planche + pied, rotation 0..15 × 22,5°) vs mural
-    /// (planche seule, contre la face `facing`) — géométries et compteurs
-    /// distincts.
+    /// **Panneaux** : rendus par `SignRenderer` (BER) — maillage statique
+    /// vide pour les panneaux debout, muraux et suspendus.
     #[test]
-    fn panneaux_debout_vs_mural() {
+    fn panneaux_rendus_par_block_entity_sans_maillage_statique() {
         data();
-        let sign = id("oak_sign");
-        let wall = id("oak_wall_sign");
-        let standing = state_with(sign, &[("rotation", "0")]).unwrap();
-        let wall_north = state_with(wall, &[("facing", "north")]).unwrap();
-
-        assert_eq!(model_mesh(standing).0.len(), 48, "planche + pied");
-        assert_eq!(model_mesh(wall_north).0.len(), 24, "planche seule");
-        let p0 = model_positions(standing);
-        assert!(
-            p0.iter().any(|p| p[1] > 16),
-            "planche debout au-dessus du bloc"
-        );
-        assert!(p0.iter().any(|p| p[1] == 0), "pied au sol");
-        assert!(
-            p0.iter().any(|p| p[0] == 0) && p0.iter().any(|p| p[0] == 16),
-            "planche large en x (rotation 0)"
-        );
-        assert!(
-            p0.iter().all(|p| (7..=9).contains(&p[2])),
-            "planche fine en z"
-        );
-
-        // Mural `facing=north` : contre le bord sud, sous le plafond.
-        let pw = model_positions(wall_north);
-        assert!(
-            pw.iter().all(|p| (14..=16).contains(&p[2])),
-            "planche murale au sud"
-        );
-        assert!(
-            pw.iter().all(|p| (0..=13).contains(&p[1])),
-            "sous le plafond"
-        );
-        assert!(pw.iter().all(|p| p[0] >= 0 && p[0] <= 16));
-
-        // rotation 4 (90°) : planche large en z, fine en x.
-        let p4 = model_positions(state_with(sign, &[("rotation", "4")]).unwrap());
-        assert!(
-            p4.iter().any(|p| p[2] == 0) && p4.iter().any(|p| p[2] == 16),
-            "rotation 4 : large en z"
-        );
-        assert!(
-            p4.iter().all(|p| (7..=9).contains(&p[0])),
-            "rotation 4 : fine en x"
-        );
-        // Mural facing=east : contre le bord ouest.
-        let east = state_with(wall, &[("facing", "east")]).unwrap();
-        assert!(
-            model_positions(east)
-                .iter()
-                .all(|p| (0..=2).contains(&p[0])),
-            "mural à l'est : planche à l'ouest"
-        );
+        for (name, props) in [
+            ("oak_sign", vec![("rotation", "0")]),
+            ("oak_sign", vec![("rotation", "4")]),
+            ("oak_wall_sign", vec![("facing", "north")]),
+            ("oak_wall_sign", vec![("facing", "east")]),
+        ] {
+            let block = id(name);
+            let st = state_with(block, &props).unwrap();
+            let (v, i) = model_mesh(st);
+            assert!(v.is_empty() && i.is_empty(), "{name} {props:?} : statique vide");
+        }
     }
 
-    /// **Panneaux suspendus** : mural (planche + 4 chaînes) vs plafond
-    /// (`normalChains` non attaché, `vChains` attaché) — compteurs exacts.
+    /// **Panneaux suspendus** : rendus par `HangingSignRenderer` (BER) —
+    /// maillage statique vide (mural comme plafond).
     #[test]
-    fn panneaux_suspendus_mural_et_plafond() {
+    fn panneaux_suspendus_sans_maillage_statique() {
         data();
-        let wall = id("oak_wall_hanging_sign");
-        let ceil = id("oak_hanging_sign");
-        let wall_n = state_with(wall, &[("facing", "north")]).unwrap();
-        // 2 boîtes pleines (24×2) + 4 chaînes plates (2 faces × 4).
-        assert_eq!(
-            model_mesh(wall_n).0.len(),
-            80,
-            "planche + planchette + 4 chaînes"
-        );
-        let free = state_with(ceil, &[("attached", "false"), ("rotation", "0")]).unwrap();
-        assert_eq!(model_mesh(free).0.len(), 32, "4 chaînes plates");
-        let attached = state_with(ceil, &[("attached", "true"), ("rotation", "0")]).unwrap();
-        assert_eq!(model_mesh(attached).0.len(), 8, "chaînes en V");
-        assert_ne!(model_positions(free), model_positions(attached));
-        // Le mural est sous le plafond (au plus jusqu'en haut du bloc).
-        assert!(model_positions(wall_n).iter().all(|p| p[1] <= 16));
+        for (name, props) in [
+            ("oak_wall_hanging_sign", vec![("facing", "north")]),
+            ("oak_hanging_sign", vec![("attached", "false"), ("rotation", "0")]),
+            ("oak_hanging_sign", vec![("attached", "true"), ("rotation", "0")]),
+        ] {
+            let block = id(name);
+            let st = state_with(block, &props).unwrap();
+            let (v, i) = model_mesh(st);
+            assert!(v.is_empty() && i.is_empty(), "{name} {props:?} : statique vide");
+        }
     }
 
-    /// **Bannières** : debout (drapeau + barre + mât) vs murale (sans mât).
+    /// **Bannières** : rendues par `BannerRenderer` (BER) — maillage
+    /// statique vide (debout et murale).
     #[test]
-    fn bannieres_debout_vs_murale() {
+    fn bannieres_sans_maillage_statique() {
         data();
-        let banner = id("white_banner");
-        let wall = id("white_wall_banner");
-        let standing = state_with(banner, &[("rotation", "0")]).unwrap();
-        let wall_n = state_with(wall, &[("facing", "north")]).unwrap();
-        assert_eq!(model_mesh(standing).0.len(), 72, "drapeau + barre + mât");
-        assert_eq!(model_mesh(wall_n).0.len(), 48, "drapeau + barre");
-        assert_ne!(model_positions(standing), model_positions(wall_n));
-        // Murale : contre le bord sud, mât absent (rien au-dessus de y=16).
-        assert!(model_positions(wall_n).iter().all(|p| p[2] >= 14));
-        assert!(model_positions(wall_n).iter().all(|p| p[1] <= 16));
+        for (name, props) in [
+            ("white_banner", vec![("rotation", "0")]),
+            ("white_wall_banner", vec![("facing", "north")]),
+        ] {
+            let block = id(name);
+            let st = state_with(block, &props).unwrap();
+            let (v, i) = model_mesh(st);
+            assert!(v.is_empty() && i.is_empty(), "{name} {props:?} : statique vide");
+        }
     }
 
-    /// **Crânes / têtes** : sol (`rotation`) et mural (`facing`), modèles par
-    /// type (crâne mobile, humanoïde + chapeau, piglin + oreilles, dragon).
+    /// **Crânes / têtes** : rendus par `SkullBlockRenderer` (BER, animation
+    /// mâchoire/oreilles) — maillage statique vide pour tous les types.
     #[test]
-    fn cranes_sol_et_mural() {
+    fn cranes_sans_maillage_statique() {
         data();
-        let skull = id("skeleton_skull");
-        let wall = id("skeleton_wall_skull");
-        // Sol rotation 0 : face texturée (région (8,8)-(16,16) de la texture,
-        // soit [2,4,4,8] en 16ièmes) au nord ; rotation 8 : au sud.
-        let r0 = state_with(skull, &[("rotation", "0")]).unwrap();
-        let r8 = state_with(skull, &[("rotation", "8")]).unwrap();
-        assert_eq!(model_mesh(r0).0.len(), 24);
-        let face_dir = |state: u16| -> u8 {
-            variant_entries(skull, state)[0].model.boxes[0]
-                .faces
-                .iter()
-                .find(|f| f.uv == [2.0, 4.0, 4.0, 8.0])
-                .map(|f| f.dir)
-                .expect("face texturée du crâne")
-        };
-        assert_eq!(face_dir(r0), Face::North as u8, "rotation 0 : face au nord");
-        assert_eq!(face_dir(r8), Face::South as u8, "rotation 8 : face au sud");
-        // Le crâne est cubique : la rotation ne change pas les positions.
-        assert_eq!(model_positions(r0), model_positions(r8));
-
-        // Mural facing=north : centré vers le mur sud (z local 8..16),
-        // surélevé de 0.25 (y local 4..12).
-        let wall_n = model_positions(state_with(wall, &[("facing", "north")]).unwrap());
-        assert!(wall_n.iter().any(|p| p[2] >= 12), "décalé vers le mur");
-        assert!(wall_n.iter().all(|p| p[1] >= 4), "surélevé (0.25)");
-        // facing=east : décalé vers le mur ouest (x local 0..8).
-        let wall_e = model_positions(state_with(wall, &[("facing", "east")]).unwrap());
-        assert!(
-            wall_e.iter().all(|p| p[0] <= 8),
-            "mural à l'est : vers l'ouest"
-        );
-        // Tête humanoïde : chapeau (2 boîtes) ; piglin : 6 boîtes ; dragon : 7.
-        let player = id("player_head");
-        assert_eq!(
-            model_mesh(default_state(player)).0.len(),
-            48,
-            "tête + chapeau"
-        );
-        let piglin = id("piglin_head");
-        assert_eq!(
-            model_mesh(default_state(piglin)).0.len(),
-            144,
-            "tête + oreilles"
-        );
-        let dragon = id("dragon_head");
-        assert_eq!(
-            model_mesh(default_state(dragon)).0.len(),
-            168,
-            "tête + mâchoire"
-        );
+        for name in [
+            "skeleton_skull",
+            "skeleton_wall_skull",
+            "zombie_head",
+            "player_head",
+            "creeper_head",
+            "dragon_head",
+            "piglin_head",
+        ] {
+            let block = id(name);
+            let (v, i) = model_mesh(default_state(block));
+            assert!(v.is_empty() && i.is_empty(), "{name} : statique vide");
+        }
     }
 
-    /// **Conduit** et **pot décoré** : visibles, compteurs exacts.
+    /// **Conduit** (rendu par `ConduitRenderer`, BER) : statique vide ;
+    /// **pot décoré** (base statique + surcouche BER) : toujours visible.
     #[test]
-    fn conduit_et_pot_decore_visibles() {
+    fn conduit_sans_maillage_et_pot_decore_visible() {
         data();
         let conduit = id("conduit");
-        assert_eq!(
-            model_mesh(default_state(conduit)).0.len(),
-            24,
-            "coquille 6³"
-        );
-        let c = model_positions(default_state(conduit));
-        assert_eq!(c.iter().map(|p| p[0]).min(), Some(5));
-        assert_eq!(c.iter().map(|p| p[0]).max(), Some(11));
+        let (v, i) = model_mesh(default_state(conduit));
+        assert!(v.is_empty() && i.is_empty(), "conduit : statique vide");
 
         let pot = id("decorated_pot");
         // col (2 cubes) + couvercle + fond (2 plans) + 4 faces d'un seul quad.
@@ -2061,25 +1959,28 @@ mod tests {
     fn compteurs_de_sommets_des_familles_a_entite() {
         data();
         let counts: Vec<(&str, u16, usize)> = vec![
-            ("chest", id("chest"), 72),
-            ("trapped_chest", id("trapped_chest"), 72),
-            ("ender_chest", id("ender_chest"), 72),
+            // Blocs rendus par block entity : aucun maillage statique.
+            ("chest", id("chest"), 0),
+            ("trapped_chest", id("trapped_chest"), 0),
+            ("ender_chest", id("ender_chest"), 0),
+            ("shulker_box", id("shulker_box"), 0),
+            ("oak_sign", id("oak_sign"), 0),
+            ("oak_wall_sign", id("oak_wall_sign"), 0),
+            ("oak_hanging_sign", id("oak_hanging_sign"), 0),
+            ("oak_wall_hanging_sign", id("oak_wall_hanging_sign"), 0),
+            ("white_banner", id("white_banner"), 0),
+            ("white_wall_banner", id("white_wall_banner"), 0),
+            ("skeleton_skull", id("skeleton_skull"), 0),
+            ("skeleton_wall_skull", id("skeleton_wall_skull"), 0),
+            ("zombie_head", id("zombie_head"), 0),
+            ("player_head", id("player_head"), 0),
+            ("creeper_head", id("creeper_head"), 0),
+            ("dragon_head", id("dragon_head"), 0),
+            ("piglin_head", id("piglin_head"), 0),
+            ("conduit", id("conduit"), 0),
+            // Base statique conservée : lit (pas de block entity émise) et
+            // pot décoré (le BER n'ajoute que les faces de motif).
             ("red_bed", id("red_bed"), 72),
-            ("shulker_box", id("shulker_box"), 48),
-            ("oak_sign", id("oak_sign"), 48),
-            ("oak_wall_sign", id("oak_wall_sign"), 24),
-            ("oak_hanging_sign", id("oak_hanging_sign"), 32),
-            ("oak_wall_hanging_sign", id("oak_wall_hanging_sign"), 80),
-            ("white_banner", id("white_banner"), 72),
-            ("white_wall_banner", id("white_wall_banner"), 48),
-            ("skeleton_skull", id("skeleton_skull"), 24),
-            ("skeleton_wall_skull", id("skeleton_wall_skull"), 24),
-            ("zombie_head", id("zombie_head"), 48),
-            ("player_head", id("player_head"), 48),
-            ("creeper_head", id("creeper_head"), 24),
-            ("dragon_head", id("dragon_head"), 168),
-            ("piglin_head", id("piglin_head"), 144),
-            ("conduit", id("conduit"), 24),
             ("decorated_pot", id("decorated_pot"), 80),
         ];
         for (name, block, expected) in counts {
@@ -2090,11 +1991,13 @@ mod tests {
             // Déterminisme : même état → même géométrie.
             assert_eq!(model_mesh(state).0.len(), v.len(), "{name} : déterministe");
         }
-        // Les 16 variantes de lits / 17 shulkers / 22 panneaux partagent les
-        // mêmes compteurs (texture seule).
+        // Les 16 variantes de lits partagent le même compteur (texture seule) ;
+        // les 17 shulkers restent sans géométrie statique.
         for color in ["white", "orange", "black"] {
             let bed = id(&format!("{color}_bed"));
             assert_eq!(model_mesh(default_state(bed)).0.len(), 72, "lit {color}");
+            let shulker = id(&format!("{color}_shulker_box"));
+            assert_eq!(model_mesh(default_state(shulker)).0.len(), 0, "shulker {color}");
         }
     }
     /// **Mesure reproductible** (`#[ignore]`) : résolution répétée de variantes

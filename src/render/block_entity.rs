@@ -2369,13 +2369,12 @@ fn push_decorated_pot(
 /// Les cubes sont exprimés en texels/16 (`addBox`) et la charnière du couvercle
 /// est `PartPose.offset(0, 9, 1)`.
 ///
-/// **Glitch connu (hors de ce module)** : le maillage statique du chunk émet
-/// déjà un coffre fermé (`world::block_model::code_model("chest")`, utilisé
-/// quand le blockstate est sans `elements`) tandis que cette passe dessine le
-/// coffre animé par-dessus. Le couvercle statique reste donc visible quand le
-/// couvercle animé s'ouvre. La correction propre est d'exclure les blocs
-/// `BlockEntityRenderer` du maillage statique (ou de mettre à jour le
-/// blockstate `type`), dans `world/mesher` / `render/init.rs`.
+/// **Pas de double rendu** : les blocs `BlockEntityRenderer` (coffres,
+/// shulker, conduit, panneaux, bannières, crânes) sont exclus du maillage
+/// statique par `world::block_model::uses_block_entity_renderer` (le mesher
+/// n'émet pas leur `code_model`) : cette passe est l'unique source de leur
+/// géométrie, comme en Vanilla (`builtin/entity`). Le `code_model` reste
+/// utilisé pour les icônes d'item (`render/item_atlas`) et les wagonnets.
 #[allow(clippy::too_many_arguments)]
 fn push_chest(
     out: &mut Vec<BlockEntityVertex>,

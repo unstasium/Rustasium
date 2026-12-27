@@ -1679,6 +1679,30 @@ pub fn code_model(block_name: &str, props: &[(String, String)]) -> Option<Resolv
     }
 }
 
+/// Vrai pour les blocs dont la géométrie Vanilla est entièrement produite par
+/// un `BlockEntityRenderer` (`blockstates` → modèle `builtin/entity` vide) :
+/// coffres, boîtes de shulker, conduit, panneaux (y compris suspendus),
+/// bannières et crânes/têtes. Le mesher ne doit **pas** émettre leur
+/// `code_model` dans le maillage statique du chunk (sinon la géométrie
+/// statique se superpose au rendu animé de la block entity : couvercle de
+/// coffre resté fermé, crânes/bannières en double…).
+///
+/// Exceptions : le **lit** est rendu par le maillage statique (le moteur
+/// n'émet pas de block entity `Bed`, cf. `app/frame.rs`) et le **pot décoré**
+/// garde sa base statique (`DecoratedPotRenderer` n'ajoute que les faces de
+/// motif). Ces deux familles restent dans [`code_model`].
+pub fn uses_block_entity_renderer(block_name: &str) -> bool {
+    match block_name {
+        "chest" | "trapped_chest" | "ender_chest" | "shulker_box" | "conduit" => true,
+        _ => {
+            block_name.ends_with("_shulker_box")
+                || block_name.ends_with("_sign")
+                || block_name.ends_with("_banner")
+                || SKULL_BLOCKS.contains(&block_name)
+        }
+    }
+}
+
 /// Blocs `AbstractSkullBlock` (crânes et têtes) — `piston_head` exclu.
 const SKULL_BLOCKS: &[&str] = &[
     "skeleton_skull",

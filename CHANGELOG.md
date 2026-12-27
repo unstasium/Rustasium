@@ -1,5 +1,28 @@
 ## [Unreleased]
 
+### Moteur rendu/mesher : fin du double rendu des blocs à block entity (BER)
+- **`world::block_model::uses_block_entity_renderer`** : nouvelle table des
+  blocs dont la géométrie Vanilla est entièrement produite par un
+  `BlockEntityRenderer` (`blockstates` → `builtin/entity` vide) : coffres
+  (`chest`/`trapped_chest`/`ender_chest`), boîtes de shulker, conduit,
+  panneaux (debout, muraux et suspendus), bannières et crânes/têtes.
+  Exceptions conservées en base statique : **lit** (le moteur n'émet pas de
+  block entity `Bed` dans `app/frame.rs`) et **pot décoré** (son BER n'ajoute
+  que les faces de motif par-dessus la base statique).
+- **`world::mesher::models`** : `build_variant_entry` renvoie `None` quand le
+  modèle JSON est vide pour ces familles (au lieu du repli `code_model`), et
+  le repli sans `blockstate` de `emit_model_block` les ignore aussi. Résultat
+  visible : plus de couvercle de coffre statique resté fermé sous le couvercle
+  animé, plus de crânes/bannières/panneaux/shulkers/conduits dessinés en
+  double en z-fighting. `code_model` reste utilisé pour les icônes d'item
+  (`render/item_atlas`), les wagonnets et les tests `world::block_model`.
+- **Documentation** : commentaires « glitch connu » corrigés dans
+  `render/block_entity.rs`, `world/block_entity/ender_chest.rs` et
+  `world/block_entity/skull.rs`.
+- **Tests** : `world::mesher` **79 passés** (4 ignorés ; tests des familles
+  BER mis à jour pour vérifier le maillage statique vide, lit et pot décoré
+  conservés), `world::block_model` **16 passés**.
+
 ### Projectiles : collisions mob→mob complètes (`Projectile.canHitEntity`)
 - **`entity::projectile::Projectile::find_hit_entity`** : la branche
   `ProjectileOwner::Mob` ne se limite plus au joueur ni aux exceptions

@@ -61,9 +61,8 @@
 //     lot et ne connaît pas `ender_chest`) ;
 //   · rendu du couvercle : entrée `BlockEntityKind::Chest` variante `Ender`
 //     injectée dans `app/frame.rs` pour chaque couvercle suivi ; le maillage
-//     statique du chunk (`block_model::chest_code_model`) continue de dessiner
-//     le coffre fermé par-dessus/derrière (même glitch connu que les coffres
-//     ordinaires, documenté dans `render/block_entity.rs`) ;
+//     statique du chunk n'émet plus de coffre (`uses_block_entity_renderer`),
+//     donc la seule géométrie est celle de la block entity animée ;
 //   · les hoppers ne peuvent ni extraire ni insérer (Vanilla :
 //     `EnderChestBlockEntity` n'implémente pas `Container`, donc
 //     `HopperBlockEntity.getContainerAt` renvoie `null`) ;

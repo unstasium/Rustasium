@@ -33,10 +33,9 @@
 //     chargement d'un skin personnalisé par `SkullOwner.Properties` exige le
 //     `SkinManager`/service de session Minecraft (réseau + cache de textures)
 //     absent du moteur headless ; `SkullOwner` reste persisté et exporté ;
-//   · le modèle de bloc statique du chunk (`world/block_model.rs`) continue
-//     de dessiner la tête à la pose par défaut en plus du rendu block entity
-//     animé (même glitch connu que les coffres, documenté dans
-//     `render/block_entity.rs`) ;
+//   · la tête n'a plus de maillage statique dans le chunk : le mesher omet
+//     les blocs rendus par block entity (`uses_block_entity_renderer`), seule
+//     la passe `render/block_entity.rs` (animée) la dessine, comme Vanilla ;
 //   · `NoteBlock.getCustomSoundId` est porté pour l'instrument `custom_head`
 //     (tête de joueur au-dessus) via `note_block_sound` ; les autres têtes
 //     utilisent leurs instruments Vanilla (`zombie`, `skeleton`, …). En
