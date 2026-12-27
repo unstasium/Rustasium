@@ -6248,6 +6248,12 @@ impl App {
             .is_some();
         let dolphins_grace =
             crate::entity::effect::has_dolphins_grace(&self.worlds.effects);
+        // Enchantements de déplacement lus sur l'armure équipée (la physique
+        // ne lit pas l'inventaire) : Depth Strider (bottes, borné à 3 dans
+        // `LivingEntity.travel`), Swift Sneak (jambières) et Soul Speed (bottes).
+        let depth_strider = self.depth_strider_level().clamp(0, 3);
+        let swift_sneak = self.swift_sneak_level().max(0);
+        let soul_speed = self.soul_speed_level().max(0);
 
         let Some(player) = &mut self.player else {
             return;
@@ -6262,6 +6268,9 @@ impl App {
         player.levitation_level = levitation_level;
         player.slow_falling = slow_falling;
         player.dolphins_grace = dolphins_grace;
+        player.depth_strider = depth_strider;
+        player.swift_sneak = swift_sneak;
+        player.soul_speed = soul_speed;
         // `LocalPlayer.aiStep` : utilisation d'item → impulsions à 20 %.
         player.using_item = self.player_health.use_item.is_some();
         player.sprinting = actions.contains(&Action::Sprint) && !actions.contains(&Action::Sneak);
@@ -6333,6 +6342,9 @@ impl App {
         // (appliqués après la libération de l'emprunt mutable du joueur).
         let elytra_wear = player.elytra_wear;
         let fly_into_wall_damage = player.fly_into_wall_damage;
+        let soul_speed_active = player.soul_speed_active;
+        let soul_position = player.position;
+        let soul_velocity = player.velocity;
 
         // Déplacement 3D du tick (`Player.checkMovementStatistics`).
         let dx = (player.position.x - before.x) as f64;
@@ -6352,6 +6364,73 @@ impl App {
         ));
         let (sneaking, sprinting) = (player.sneaking, player.sprinting);
         drop(world);
+
+        // `LivingEntity.tryAddSoulSpeed` : sur un bloc d'âme avec Soul Speed
+        // actif, 4 % de chance par tick d'user les bottes de 1 point
+        // (`hurtAndBreak(1)`, hors créatif). `spawnSoulSpeedParticle` :
+        // `tickCount % 5 == 0`, vitesse horizontale non nulle, hors spectateur
+        // → particule `SOUL` + son `particle.soul_escape` (volume 0 ou 0,6,
+        // pitch `0,6 + rand × 0,4`).
+        if soul_speed_active {
+            if !self.game_mode.is_creative_like()
+                && self.game_mode != gamerules::GameMode::Spectator
+            {
+                let mut rng = self.rng;
+                if crate::entity::rand01(&mut rng)
+                    < crate::entity::enchant_effects::SOUL_SPEED_DURABILITY_CHANCE
+                {
+                    let slot = crate::inventory::Inventory::armor_slot(0);
+                    self.inventory.damage_slot_unbreaking(slot, 1, &mut rng);
+                }
+                self.rng = rng;
+            }
+            if self.game_mode != gamerules::GameMode::Spectator
+                && self.player_health.breath.tick_count() % 5 == 0
+                && soul_velocity.x != 0.0
+                && soul_velocity.z != 0.0
+            {
+                let mut rng = self.rng;
+                let half_w = physics::PLAYER_WIDTH * 0.5;
+                let ox = (crate::entity::rand01(&mut rng) as f64 - 0.5) * (half_w * 2.0) as f64;
+                let oz = (crate::entity::rand01(&mut rng) as f64 - 0.5) * (half_w * 2.0) as f64;
+                let volume = if crate::entity::rand01(&mut rng) * 0.4
+                    + crate::entity::rand01(&mut rng)
+                    > 0.9
+                {
+                    0.6
+                } else {
+                    0.0
+                };
+                let pitch = 0.6 + crate::entity::rand01(&mut rng) * 0.4;
+                self.rng = rng;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.particles_mut().spawn_with_velocity(
+                        crate::render::particles::ParticleKind::Soul,
+                        cgmath::Vector3::new(
+                            soul_position.x + ox as f32,
+                            soul_position.y + 0.1,
+                            soul_position.z + oz as f32,
+                        ),
+                        cgmath::Vector3::new(
+                            soul_velocity.x * -0.2,
+                            0.1,
+                            soul_velocity.z * -0.2,
+                        ),
+                    );
+                }
+                if volume > 0.0 {
+                    if let Some(audio) = &mut self.audio {
+                        audio.play_named(
+                            "particle.soul_escape",
+                            crate::audio::SoundCategory::Player,
+                            [soul_position.x, soul_position.y + 0.1, soul_position.z],
+                            volume,
+                            pitch,
+                        );
+                    }
+                }
+            }
+        }
 
         // Exhaustion de sprint (`Player.checkMovementStatistics`, branche
         // `onGround` : `0.1 × round(mètres × 100) / 100` par tick).
@@ -25824,6 +25903,46 @@ mod tests {
             (235..=265).contains(&air),
             "Respiration III : ~50 baisses sur 200 ticks (air = {air})"
         );
+    }
+
+    /// Les enchantements de déplacement équipés sont transmis à `PlayerPhysics`
+    /// avant chaque tick (`update_physics`) et Soul Speed s'active sur un bloc
+    /// d'âme sous les pieds.
+    #[test]
+    fn enchantements_de_deplacement_transmis_a_la_physique() {
+        let mut app = env_app(300.0);
+        {
+            let mut w = app.world.lock().unwrap();
+            let soul = crate::world::block::default_state(
+                crate::minecraft_data::id_by_name("soul_sand").unwrap(),
+            );
+            for x in 0..16 {
+                for z in 0..16 {
+                    w.set_state_world(x, 299, z, soul);
+                }
+            }
+        }
+        let boots = crate::minecraft_data::item_id_by_name("diamond_boots").unwrap() as u16;
+        app.inventory.slots[crate::inventory::Inventory::armor_slot(0)] =
+            ItemStack::new_item(boots, 1);
+        let mut boot_meta = crate::minecraft_data::ItemMeta::new();
+        assert!(boot_meta.add("depth_strider", 2));
+        assert!(boot_meta.add("soul_speed", 1));
+        app.inventory
+            .set_meta(crate::inventory::Inventory::armor_slot(0), Some(boot_meta));
+        let legs = crate::minecraft_data::item_id_by_name("diamond_leggings").unwrap() as u16;
+        app.inventory.slots[crate::inventory::Inventory::armor_slot(1)] =
+            ItemStack::new_item(legs, 1);
+        let mut leg_meta = crate::minecraft_data::ItemMeta::new();
+        assert!(leg_meta.add("swift_sneak", 3));
+        app.inventory
+            .set_meta(crate::inventory::Inventory::armor_slot(1), Some(leg_meta));
+        app.update_physics(&[]);
+        let p = app.player.as_ref().expect("joueur");
+        assert_eq!(p.depth_strider, 2);
+        assert_eq!(p.swift_sneak, 3);
+        assert_eq!(p.soul_speed, 1);
+        assert!(p.soul_speed_active, "Soul Speed actif sur sable des âmes");
     }
 
     /// Helpers de déplacement (`depth_strider`, `swift_sneak`, `soul_speed`,

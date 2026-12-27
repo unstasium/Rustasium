@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### Gameplay : enchantements de déplacement (Depth Strider, Swift Sneak, Soul Speed)
+- **Physique** (`physics/player.rs`) : les trois enchantements de bottes/jambières
+  étaient calculés par `entity::enchant_effects` mais jamais consommés par la
+  physique. `PlayerPhysics` porte désormais `depth_strider`, `swift_sneak` et
+  `soul_speed` (renseignés par `App::update_physics`), et applique les formules
+  Vanilla 1.20.1 :
+  · **Depth Strider** (`LivingEntity.travel`, branche eau) : niveau borné à 3,
+    ×0,5 hors sol ; traînée horizontale `f4 += (0.54600006 − f4) × f6/3`
+    (sprint 0,9 / nage 0,8, puis `DOLPHINS_GRACE` 0,96 prioritaire) et impulsion
+    `f5 += (getSpeed() − 0,02) × f6/3` ;
+  · **Swift Sneak** (`LocalPlayer.aiStep` → `Input.tick`) : facteur accroupi
+    `clamp(0.3 + 0.15 × niveau, 0, 1)` au lieu de 0,3 fixe (III = 75 %) ;
+  · **Soul Speed** (`LivingEntity.baseTick` / `tryAddSoulSpeed` /
+    `getBlockSpeedFactor`) : actif sur `soul_sand`/`soul_soil` sous
+    `getBlockPosBelowThatAffectsMyMovement`, hors vol et hors vol plané, bloc des
+    pieds non aérien ; annule le ×0,4 du sable des âmes et applique
+    `1.3 + 0.105 × niveau` à l'attribut `MOVEMENT_SPEED` (I = 1,405).
+- **Câblage app** (`app/gameplay.rs`) : niveaux relus sur l'armure avant chaque
+  tick ; Soul Speed actif → usure des bottes 4 %/tick hors créatif
+  (`tryAddSoulSpeed`, avec Solidité) et particules `SOUL` + son
+  `particle.soul_escape` (`tickCount % 5 == 0`, vitesse horizontale non nulle,
+  hors spectateur, volume 0/0,6 et pitch `0,6 + rand × 0,4`).
+- **Tests** : `physics::player::tests::depth_strider_trainee_aquatique`,
+  `swift_sneak_accelere_l_accroupi`,
+  `soul_speed_annule_ralentissement_et_accelere`,
+  `app::gameplay::tests::enchantements_de_deplacement_transmis_a_la_physique` ;
+  `physics::player::tests` **66 passés**.
+
 ### Rendu : collisions de blocs et `move()` des particules (`Particle.move`)
 - **Physique des particules** (`render/particles.rs`) : portage de
   `Particle.move` quand un monde est lié (`bind_world`, verrou `try_lock`

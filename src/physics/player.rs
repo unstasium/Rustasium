@@ -20,9 +20,9 @@ use cgmath::{InnerSpace, Matrix4, Point3, Rad, Vector3};
 const BASE_MOVEMENT_SPEED: f32 = 0.1;
 /// Accélération en l'air (`Player.getFlyingSpeed` : 0.02, 0.026 en sprint).
 const AIR_MOVEMENT_SPEED: f32 = 0.02;
-/// Multiplicateurs Vanilla : sprint ×1.3 (attribut), accroupi ×0.3 (`Input.tick`).
+/// Multiplicateur Vanilla : sprint ×1.3 (attribut). L'accroupi vaut
+/// `0.3 + 0.15 × Swift Sneak` (`Input.tick` / `EnchantmentHelper.getSneakingSpeedBonus`).
 const SPRINT_MULTIPLIER: f32 = 1.3;
-const SNEAK_MULTIPLIER: f32 = 0.3;
 /// Facteur d'accélération Vanilla au sol : `0.16277136 = (0.6 × 0.91)³`,
 /// utilisé dans `speed × 0.16277136 / f³` avec `f = friction × 0.91`.
 const ACCELERATION_FACTOR: f32 = 0.16277136;
@@ -32,6 +32,9 @@ const INPUT_SCALE: f32 = 0.98;
 /// traînée verticale 0.8, gravité immergée 0.08/16, saut additif +0.04.
 const WATER_DRAG: f32 = 0.8;
 const WATER_SPRINT_DRAG: f32 = 0.9;
+/// Depth Strider : cible de la traînée horizontale dans l'eau (Java
+/// `f4 += (0.54600006F - f4) * f6 / 3.0F`).
+const WATER_DEPTH_STRIDER_DRAG: f32 = 0.546_000_06;
 const WATER_JUMP: f32 = 0.04;
 const WATER_GRAVITY: f32 = GRAVITY / 16.0; // 0.005
 const WATER_SNAP: f32 = 0.003;
@@ -541,6 +544,21 @@ pub struct PlayerPhysics {    /// Position des pieds (bas de l'AABB) — positio
     /// cuir aux pieds (`EquipmentSlot.FEET`), renseigné par `app::gameplay`
     /// avant le tick, comme `elytra_fly_enabled`.
     pub wear_leather_boots: bool,
+    /// Niveau de Depth Strider des bottes (`EnchantmentHelper.getDepthStrider`,
+    /// borné à 3 dans `LivingEntity.travel`), renseigné par `app::gameplay`
+    /// avant le tick (la physique ne lit pas l'inventaire).
+    pub depth_strider: i32,
+    /// Niveau de Swift Sneak des jambières (`EnchantmentHelper.
+    /// getSneakingSpeedBonus` : `0.15 × niveau` ajouté au facteur accroupi
+    /// `0.3`), renseigné par `app::gameplay` avant le tick.
+    pub swift_sneak: i32,
+    /// Niveau de Soul Speed des bottes (`EnchantmentHelper.getEnchantmentLevel`),
+    /// renseigné par `app::gameplay` avant le tick.
+    pub soul_speed: i32,
+    /// Sortie du tick : `tryAddSoulSpeed` actif (bloc d'âme sous les pieds,
+    /// niveau > 0, ni vol ni vol plané, bloc des pieds non aérien). Lu par
+    /// `app::gameplay` pour l'usure des bottes (4 %) et les particules/son.
+    pub soul_speed_active: bool,
     /// `MobEffects.LEVITATION` actif : interdit démarrage et entretien du vol
     /// (`Player.tryToStartFallFlying`, `LivingEntity.updateFallFlying`).
     pub levitation: bool,
@@ -713,6 +731,10 @@ impl PlayerPhysics {
             fly_dist: 0.0,
             elytra_fly_enabled: false,
             wear_leather_boots: false,
+            depth_strider: 0,
+            swift_sneak: 0,
+            soul_speed: 0,
+            soul_speed_active: false,
             levitation: false,
             levitation_level: 0,
             slow_falling: false,
@@ -1195,7 +1217,9 @@ impl PlayerPhysics {
         }
         v *= INPUT_SCALE;
         if self.sneaking {
-            v *= SNEAK_MULTIPLIER;
+            // `LocalPlayer.aiStep` : `Mth.clamp(0.3F + getSneakingSpeedBonus, 0, 1)`
+            // (`Swift Sneak` : `+0.15` par niveau).
+            v *= crate::entity::enchant_effects::swift_sneak_speed(self.swift_sneak);
         }
         // `LocalPlayer.aiStep` : `if (this.isUsingItem() && !this.isPassenger())
         // { input.leftImpulse *= 0.2F; input.forwardImpulse *= 0.2F; }`.
@@ -1399,6 +1423,7 @@ impl PlayerPhysics {
         // Sorties du tick remises à zéro (consommées par `app::gameplay`).
         self.elytra_wear = false;
         self.fly_into_wall_damage = 0.0;
+        self.soul_speed_active = false;
         // `Entity.tick` d'un passager : `positionRider` est appliqué par la
         // monture après son propre tick, aucune physique autonome.
         if self.riding.is_some() {
@@ -1442,6 +1467,41 @@ impl PlayerPhysics {
 
         // Nage (Vanilla `Entity.updateSwimming`) : sprint + sous l'eau.
         self.swimming = self.sprinting && in_water && eye_water;
+
+        // `LivingEntity.baseTick` → `removeSoulSpeed`/`tryAddSoulSpeed` :
+        // le modificateur `MOVEMENT_SPEED` (`ADDITION` `0.03 × (1 + 0.35 ×
+        // niveau)`) n'est actif que sur un bloc du tag `#soul_speed_blocks`
+        // (`soul_sand`, `soul_soil`) sous `getBlockPosBelowThatAffectsMyMovement`,
+        // hors vol (`Player.onSoulSpeedBlock`), hors vol plané et quand le bloc
+        // sous les pieds (`getOnPosLegacy`, 0.2) n'est pas de l'air. Le
+        // facteur relatif `1.3 + 0.105 × niveau` est appliqué à l'attribut
+        // comme `movement_multiplier` ; `getBlockSpeedFactor` vaut 1.0 sur le
+        // bloc d'âme dans ce cas (`LivingEntity.getBlockSpeedFactor`).
+        let soul_speed_active = if self.soul_speed > 0 && !self.flying && !self.fall_flying {
+            let below = crate::world::block::block_below_affects_movement(
+                world,
+                self.position.x,
+                self.position.y,
+                self.position.z,
+            );
+            let below_name = crate::minecraft_data::block_name(below);
+            if below_name == "soul_sand" || below_name == "soul_soil" {
+                let bx = self.position.x.floor() as i32;
+                let by = (self.position.y - 0.2_f32).floor() as i32;
+                let bz = self.position.z.floor() as i32;
+                !crate::world::block::is_air_state(world.get_state_world(bx, by, bz))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.soul_speed_active = soul_speed_active;
+        let soul_factor = if soul_speed_active {
+            crate::entity::enchant_effects::soul_speed_multiplier(self.soul_speed)
+        } else {
+            1.0
+        };
 
         // `LocalPlayer.aiStep` (l.708-713) : saut **maintenu** en l'air, hors
         // échelle, avec élytre au torse → `tryToStartFallFlying`. Le test se
@@ -1525,9 +1585,38 @@ impl PlayerPhysics {
             } else {
                 1.0
             };
-            let effect_mult = self.movement_multiplier;
+            let effect_mult = self.movement_multiplier * soul_factor;
+            // `LivingEntity.travel` branche eau : Depth Strider (`f6`, borné à
+            // 3, ×0,5 hors sol) rapproche la traînée de `0.54600006` et
+            // l'impulsion de `getSpeed()` (`f5 += (getSpeed() - f5) * f6/3`).
+            let depth = if self.depth_strider > 0 {
+                let mut f6 = self.depth_strider.min(3) as f32;
+                if !self.on_ground {
+                    f6 *= 0.5;
+                }
+                f6
+            } else {
+                0.0
+            };
+            let mut water_drag = if self.sprinting {
+                WATER_SPRINT_DRAG
+            } else {
+                WATER_DRAG
+            };
+            if depth > 0.0 {
+                water_drag += (WATER_DEPTH_STRIDER_DRAG - water_drag) * depth / 3.0;
+            }
+            if self.dolphins_grace {
+                // `if (hasEffect(DOLPHINS_GRACE)) f4 = 0.96F` (prioritaire).
+                water_drag = 0.96;
+            }
             let accel = if in_water {
-                0.02 // `moveRelative(0.02, input)` dans l'eau (Speed non appliqué)
+                let mut f5 = 0.02; // `moveRelative(0.02, input)` dans l'eau
+                if depth > 0.0 {
+                    let speed = BASE_MOVEMENT_SPEED * speed_mult * effect_mult;
+                    f5 += (speed - f5) * depth / 3.0;
+                }
+                f5
             } else if self.on_ground {
                 BASE_MOVEMENT_SPEED
                     * speed_mult
@@ -1568,12 +1657,18 @@ impl PlayerPhysics {
             // eau/bulles sans repli sur le bloc du dessous) multiplie le
             // vecteur vitesse horizontal après le déplacement, avant la
             // traînée `f3` de `LivingEntity.travel`.
-            let block_speed = crate::world::block::speed_factor_at(
-                world,
-                self.position.x,
-                self.position.y,
-                self.position.z,
-            );
+            let block_speed = if soul_speed_active {
+                // `LivingEntity.getBlockSpeedFactor` : 1.0 sur un bloc d'âme
+                // dès que Soul Speed est actif (annule le ×0,4 de `soul_sand`).
+                1.0
+            } else {
+                crate::world::block::speed_factor_at(
+                    world,
+                    self.position.x,
+                    self.position.y,
+                    self.position.z,
+                )
+            };
             if block_speed != 1.0 {
                 self.velocity.x *= block_speed;
                 self.velocity.z *= block_speed;
@@ -1614,15 +1709,9 @@ impl PlayerPhysics {
 
             // 5. Gravité + traînée (après le déplacement, comme Vanilla).
             if in_water {
-                // `LivingEntity.travel` : `if (hasEffect(DOLPHINS_GRACE)) f4 = 0.96F`
-                // (prioritaire sur le sprint 0.9 et l'eau 0.8).
-                let h_drag = if self.dolphins_grace {
-                    0.96
-                } else if self.sprinting {
-                    WATER_SPRINT_DRAG
-                } else {
-                    WATER_DRAG
-                };
+                // Traînée `f4` : sprint 0,9 / eau 0,8, ajustée par Depth
+                // Strider puis DOLPHINS_GRACE (0,96 prioritaire).
+                let h_drag = water_drag;
                 self.velocity.x *= h_drag;
                 self.velocity.z *= h_drag;
                 self.velocity.y *= WATER_DRAG;
@@ -1755,6 +1844,7 @@ impl PlayerPhysics {
         self.fall_fly_ticks = 0;
         self.elytra_wear = false;
         self.fly_into_wall_damage = 0.0;
+        self.soul_speed_active = false;
 
         let in_water = self.water_state(world).0;
         let input_vec = self.world_input(input);
@@ -1883,6 +1973,7 @@ impl PlayerPhysics {
         self.fall_fly_ticks = 0;
         self.elytra_wear = false;
         self.fly_into_wall_damage = 0.0;
+        self.soul_speed_active = false;
 
         let input_vec = self.world_input(input);
         let fly_speed = if self.sprinting {
@@ -4016,5 +4107,147 @@ mod tests {
             Vector3::new(0.0, 0.0, 0.0),
             "aucun nouveau facteur en vol créatif"
         );
+    }
+
+    /// Depth Strider (`LivingEntity.travel`) : la traînée aquatique passe de
+    /// 0,8 à `0.54600006` selon `f6/3` (niveau borné à 3, ×0,5 hors sol).
+    #[test]
+    fn depth_strider_trainee_aquatique() {
+        let mut world = flat_world();
+        for y in 300..=302 {
+            world.set_block_world(8, y, 8, BLOCK_WATER);
+        }
+        let drag = |level: i32, on_ground: bool, sprint: bool| -> f32 {
+            let mut p = PlayerPhysics::new(Point3::new(8.5, 300.0, 8.5));
+            p.depth_strider = level;
+            p.on_ground = on_ground;
+            p.sprinting = sprint;
+            p.velocity = Vector3::new(1.0, 0.0, 0.0);
+            p.tick(&world, &PlayerInput::default());
+            p.velocity.x
+        };
+        // Au sol, niveau 2 : f6 = 2 → 0.8 + (0.54600006 - 0.8) * 2/3.
+        let expected2 = WATER_DRAG + (WATER_DEPTH_STRIDER_DRAG - WATER_DRAG) * (2.0 / 3.0);
+        assert!(
+            (drag(2, true, false) - expected2).abs() < 1e-4,
+            "Depth Strider II au sol : {} vs {expected2}",
+            drag(2, true, false)
+        );
+        // Hors sol : f6 = 2 × 0,5 = 1 → facteur /3.
+        let expected_air = WATER_DRAG + (WATER_DEPTH_STRIDER_DRAG - WATER_DRAG) / 3.0;
+        assert!(
+            (drag(2, false, false) - expected_air).abs() < 1e-4,
+            "Depth Strider II en nage : {} vs {expected_air}",
+            drag(2, false, false)
+        );
+        // Niveau 3 au sol = 0.54600006 ; au-delà, borné à 3.
+        assert!((drag(3, true, false) - WATER_DEPTH_STRIDER_DRAG).abs() < 1e-4);
+        assert!((drag(9, true, false) - WATER_DEPTH_STRIDER_DRAG).abs() < 1e-4);
+        // Sprint + Depth Strider III : la cible 0.54600006 s'applique aussi.
+        assert!((drag(3, true, true) - WATER_DEPTH_STRIDER_DRAG).abs() < 1e-4);
+    }
+
+    /// Swift Sneak : le facteur accroupi suit `0.3 + 0.15 × niveau` (III =
+    /// 0,75), soit 2,5× la vitesse accroupie de base.
+    #[test]
+    fn swift_sneak_accelere_l_accroupi() {
+        let world = flat_world();
+        let input = PlayerInput {
+            forward: true,
+            sneak: true,
+            ..Default::default()
+        };
+        let run = |level: i32| -> f32 {
+            let mut p = grounded(1.5, 8.5);
+            p.sneaking = true;
+            p.swift_sneak = level;
+            let mut last = 0.0;
+            for _ in 0..100 {
+                let before = p.position.x;
+                p.tick(&world, &input);
+                last = p.position.x - before;
+            }
+            last
+        };
+        let base = run(0);
+        let swift = run(3);
+        assert!((base - SNEAK_SPEED).abs() < 1e-3, "accroupi de base {base}");
+        let expected = WALK_SPEED * 0.75;
+        assert!(
+            (swift - expected).abs() < 2e-3,
+            "Swift Sneak III : {swift} vs {expected}"
+        );
+        assert!(
+            (swift / base - 2.5).abs() < 0.02,
+            "ratio Swift Sneak III : {}",
+            swift / base
+        );
+    }
+
+    /// Soul Speed : sur sable/terre des âmes, annule le ×0,4 du bloc et
+    /// applique `1.3 + 0.105 × niveau` (I = 1.405) ; inactif sans
+    /// enchantement, en vol ou hors bloc d'âme.
+    #[test]
+    fn soul_speed_annule_ralentissement_et_accelere() {
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        let id = |n: &str| crate::minecraft_data::id_by_name(n).expect(n);
+        let input = PlayerInput {
+            forward: true,
+            ..Default::default()
+        };
+        let run = |floor: &str, level: i32| -> (f32, bool) {
+            let mut world = flat_world();
+            let st = crate::world::block::default_state(id(floor));
+            for x in 0..32 {
+                for z in 0..16 {
+                    world.set_state_world(x, 299, z, st);
+                }
+            }
+            let mut p = grounded(1.5, 8.5);
+            p.soul_speed = level;
+            let mut last = 0.0;
+            for _ in 0..50 {
+                let before = p.position.x;
+                p.tick(&world, &input);
+                last = p.position.x - before;
+            }
+            (last, p.soul_speed_active)
+        };
+        let (stone, active_stone) = run("stone", 1);
+        assert!(!active_stone, "pas de bloc d'âme : inactif");
+        let (soul_none, active_none) = run("soul_sand", 0);
+        assert!(!active_none, "sans Soul Speed : inactif");
+        assert!(
+            soul_none < stone * 0.8,
+            "sable des âmes ralentit : {soul_none} vs {stone}"
+        );
+        let (soul1, active1) = run("soul_sand", 1);
+        assert!(active1, "Soul Speed actif sur sable des âmes");
+        let expected = stone * crate::entity::enchant_effects::soul_speed_multiplier(1);
+        assert!(
+            (soul1 - expected).abs() < 3e-3,
+            "Soul Speed I : {soul1} vs {expected}"
+        );
+        // Terre des âmes : même tag `#soul_speed_blocks`.
+        let (soil3, active_soil) = run("soul_soil", 3);
+        assert!(active_soil);
+        let expected3 = stone * crate::entity::enchant_effects::soul_speed_multiplier(3);
+        assert!(
+            (soil3 - expected3).abs() < 4e-3,
+            "Soul Speed III : {soil3} vs {expected3}"
+        );
+        // En vol : `Player.onSoulSpeedBlock` renvoie faux.
+        let mut world = flat_world();
+        let st = crate::world::block::default_state(id("soul_sand"));
+        for x in 0..32 {
+            for z in 0..16 {
+                world.set_state_world(x, 299, z, st);
+            }
+        }
+        let mut fly = grounded(1.5, 8.5);
+        fly.soul_speed = 3;
+        fly.flying = true;
+        fly.tick_flying(&world, &input);
+        assert!(!fly.soul_speed_active, "Soul Speed inactif en vol");
     }
 }
