@@ -3448,6 +3448,28 @@ mod tests {
                 owner: Some(crate::world::block_entity::tnt::TntOwner::Player),
             },
         ]);
+        crate::entity::xp_orb::clear_xp_orbs();
+        crate::entity::xp_orb::spawn_xp_orbs([
+            crate::entity::xp_orb::XpOrb {
+                value: 7,
+                position: cgmath::Vector3::new(2.5, 70.25, 3.5),
+                prev_position: cgmath::Vector3::new(2.5, 70.25, 3.5),
+                velocity: cgmath::Vector3::new(-0.1, 0.2, 0.05),
+                age: 77,
+                health: 4,
+                count: 2,
+                on_ground: false,
+            },
+            crate::entity::xp_orb::XpOrb::new(3, cgmath::Vector3::new(4.5, 70.0, 4.5)),
+        ]);
+        crate::entity::falling_block::clear_falling_blocks();
+        let sand = crate::world::chunk::BLOCK_SAND;
+        let mut falling = crate::entity::falling_block::FallingBlock::from_block(sand, 3, 72, 5);
+        falling.velocity = cgmath::Vector3::new(0.05, -0.4, 0.0);
+        falling.age = 11;
+        falling.fall_distance = 2.5;
+        falling.set_hurts_entities(0.5, 20);
+        crate::entity::falling_block::spawn_falling_block(falling);
         if let Ok(mut world) = app.world.lock() {
             world
                 .pois_mut()
@@ -3509,6 +3531,26 @@ mod tests {
             cgmath::Vector3::new(0.1, 0.2, -0.05)
         );
         assert!(restored_tnt[0].owner.is_none());
+        let restored_orbs = crate::entity::xp_orb::with_xp_orbs(|list| list.clone());
+        assert_eq!(restored_orbs.len(), 2, "orbes persistées sans doublon");
+        assert_eq!(restored_orbs[0].value, 7);
+        assert_eq!(restored_orbs[0].count, 2);
+        assert_eq!(restored_orbs[0].health, 4);
+        assert_eq!(restored_orbs[0].age, 77);
+        assert_eq!(restored_orbs[0].velocity, cgmath::Vector3::new(-0.1, 0.2, 0.05));
+        let restored_falling =
+            crate::entity::falling_block::with_falling_blocks(|list| list.clone());
+        assert_eq!(restored_falling.len(), 1, "bloc tombant restauré");
+        assert_eq!(restored_falling[0].block_id, sand);
+        assert_eq!(restored_falling[0].age, 11);
+        assert_eq!(restored_falling[0].fall_distance, 2.5);
+        assert!(restored_falling[0].hurts_entities);
+        assert_eq!(restored_falling[0].fall_damage_per_distance, 0.5);
+        assert_eq!(restored_falling[0].fall_damage_max, 20);
+        assert_eq!(
+            restored_falling[0].velocity,
+            cgmath::Vector3::new(0.05, -0.4, 0.0)
+        );
         assert_eq!(
             app.world
                 .lock()
@@ -3518,6 +3560,8 @@ mod tests {
             "un seul POI (aucun doublon)"
         );
         crate::world::block_entity::tnt::clear_primed();
+        crate::entity::xp_orb::clear_xp_orbs();
+        crate::entity::falling_block::clear_falling_blocks();
     }
 
     /// Monde Java : `save_world` ne crée jamais `entities.json` / `poi.json`

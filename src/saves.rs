@@ -2147,8 +2147,8 @@ fn write_block_entities_in(root: &Path, dir: &str, list: &[SavedBlockEntity]) {
 // ─────────────── Entités dynamiques (`entities.json`, format 1) ──────────────
 //
 // Format 1 : `{"format": 1, "mobs": [...], "items": [...], "boats": [...],
-// "minecarts": [...], "bosses": [...], "primed_tnt": [...], "raids": {...},
-// "fishing": {...}}`.
+// "minecarts": [...], "bosses": [...], "primed_tnt": [...], "xp_orbs": [...],
+// "falling_blocks": [...], "raids": {...}, "fishing": {...}}`.
 //
 // **Monde natif uniquement** : les mondes Java utilisent l'export Anvil
 // (`level.dat`/région) et ces sidecars ne sont jamais lus ni écrits pour eux.
@@ -2983,6 +2983,144 @@ impl SavedPrimedTnt {
     }
 }
 
+/// Orbe d'expérience persistée (`entities.json` natif).
+///
+/// Champs Vanilla `ExperienceOrb.addAdditionalSaveData` (`Value`, `Count`,
+/// `Health`, `Age`) + position/vélocité d'entité ; `Count`/`Health` ont les
+/// défauts Vanilla (1 et 5) pour relire un ancien fichier ou un JSON partiel.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedXpOrb {
+    pub value: i32,
+    pub count: i32,
+    pub health: i32,
+    pub age: i32,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub on_ground: bool,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Default for SavedXpOrb {
+    fn default() -> Self {
+        Self {
+            value: 0,
+            count: 1,
+            health: crate::entity::xp_orb::XP_ORB_DEFAULT_HEALTH,
+            age: 0,
+            position: SavedVec3::default(),
+            velocity: SavedVec3::default(),
+            on_ground: false,
+            extra: HashMap::new(),
+        }
+    }
+}
+
+impl SavedXpOrb {
+    pub fn from_orb(orb: &crate::entity::xp_orb::XpOrb) -> Self {
+        Self {
+            value: orb.value,
+            count: orb.count.max(1),
+            health: orb.health,
+            age: orb.age,
+            position: SavedVec3::from_vec(orb.position),
+            velocity: SavedVec3::from_vec(orb.velocity),
+            on_ground: orb.on_ground,
+            extra: HashMap::new(),
+        }
+    }
+
+    pub fn to_orb(&self) -> crate::entity::xp_orb::XpOrb {
+        let position = self.position.to_vec();
+        crate::entity::xp_orb::XpOrb {
+            value: self.value,
+            position,
+            prev_position: position,
+            velocity: self.velocity.to_vec(),
+            age: self.age,
+            health: self.health,
+            count: self.count.max(1),
+            on_ground: self.on_ground,
+        }
+    }
+}
+
+/// Bloc tombant persisté (`entities.json` natif).
+///
+/// Champs Vanilla `FallingBlockEntity.addAdditionalSaveData` (`BlockState`,
+/// `Time`, `DropItem`/`cancelDrop`, `HurtEntities`,
+/// `FallDamagePerDistance`, `FallDamageMax`) + position/vélocité.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedFallingBlock {
+    pub block_id: u16,
+    pub block_state: u16,
+    pub position: SavedVec3,
+    pub velocity: SavedVec3,
+    pub age: i32,
+    pub fall_distance: f32,
+    pub hurts_entities: bool,
+    pub fall_damage_per_distance: f32,
+    pub fall_damage_max: i32,
+    pub cancel_drop: bool,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Default for SavedFallingBlock {
+    fn default() -> Self {
+        Self {
+            block_id: 0,
+            block_state: 0,
+            position: SavedVec3::default(),
+            velocity: SavedVec3::default(),
+            age: 0,
+            fall_distance: 0.0,
+            hurts_entities: false,
+            fall_damage_per_distance: 0.0,
+            fall_damage_max: 40,
+            cancel_drop: false,
+            extra: HashMap::new(),
+        }
+    }
+}
+
+impl SavedFallingBlock {
+    pub fn from_falling(falling: &crate::entity::falling_block::FallingBlock) -> Self {
+        Self {
+            block_id: falling.block_id,
+            block_state: falling.block_state,
+            position: SavedVec3::from_vec(falling.position),
+            velocity: SavedVec3::from_vec(falling.velocity),
+            age: falling.age,
+            fall_distance: falling.fall_distance,
+            hurts_entities: falling.hurts_entities,
+            fall_damage_per_distance: falling.fall_damage_per_distance,
+            fall_damage_max: falling.fall_damage_max,
+            cancel_drop: falling.cancel_drop,
+            extra: HashMap::new(),
+        }
+    }
+
+    pub fn to_falling(&self) -> crate::entity::falling_block::FallingBlock {
+        let position = self.position.to_vec();
+        crate::entity::falling_block::FallingBlock {
+            block_id: self.block_id,
+            block_state: self.block_state,
+            position,
+            prev_position: position,
+            velocity: self.velocity.to_vec(),
+            age: self.age,
+            fall_distance: self.fall_distance,
+            hurts_entities: self.hurts_entities,
+            fall_damage_per_distance: self.fall_damage_per_distance,
+            fall_damage_max: self.fall_damage_max,
+            cancel_drop: self.cancel_drop,
+        }
+    }
+}
+
 /// État dynamique complet d'une dimension native (`entities.json`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -2994,6 +3132,10 @@ pub struct SavedEntities {
     pub boats: Vec<SavedBoat>,
     pub minecarts: Vec<SavedMinecart>,
     pub primed_tnt: Vec<SavedPrimedTnt>,
+    /// Orbes d'expérience vivantes (`ExperienceOrb` du registre thread-local).
+    pub xp_orbs: Vec<SavedXpOrb>,
+    /// Blocs tombants vivants (`FallingBlock` du registre thread-local).
+    pub falling_blocks: Vec<SavedFallingBlock>,
     pub bosses: Vec<SavedBoss>,
     pub next_boss_id: u32,
     pub raids: SavedRaidState,
@@ -6425,6 +6567,8 @@ mod tests {
                 fuse: 67,
                 on_ground: false,
             }],
+            xp_orbs: Vec::new(),
+            falling_blocks: Vec::new(),
             next_boss_id: 4,
             raids: SavedRaidState {
                 bad_omen: 3,
@@ -8159,6 +8303,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.pre_raid_ticks, None);
+    }
+
+    /// Orbes d'expérience et blocs tombants persistés : aller-retour JSON
+    /// complet et rétrocompatibilité d'un `entities.json` sans ces champs.
+    #[test]
+    fn xp_orbs_et_blocs_tombants_serialises_et_retrocompatibles() {
+        use crate::entity::falling_block::FallingBlock;
+        use crate::entity::xp_orb::XpOrb;
+        let orb = XpOrb {
+            value: 17,
+            position: SavedVec3::new(1.5, 70.0, -2.5).to_vec(),
+            prev_position: SavedVec3::new(1.5, 70.0, -2.5).to_vec(),
+            velocity: SavedVec3::new(0.1, -0.2, 0.3).to_vec(),
+            age: 42,
+            health: 3,
+            count: 5,
+            on_ground: true,
+        };
+        let saved = SavedXpOrb::from_orb(&orb);
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedXpOrb = serde_json::from_str(&json).unwrap();
+        let restored = back.to_orb();
+        assert_eq!(restored.value, 17);
+        assert_eq!(restored.count, 5);
+        assert_eq!(restored.health, 3);
+        assert_eq!(restored.age, 42);
+        assert!(restored.on_ground);
+        assert_eq!(restored.velocity, orb.velocity);
+
+        let mut falling = FallingBlock::from_block(crate::world::chunk::BLOCK_SAND, 3, 72, 5);
+        falling.velocity = SavedVec3::new(0.05, -0.4, 0.0).to_vec();
+        falling.age = 9;
+        falling.fall_distance = 1.75;
+        falling.set_hurts_entities(0.5, 20);
+        falling.disable_drop();
+        let saved = SavedFallingBlock::from_falling(&falling);
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedFallingBlock = serde_json::from_str(&json).unwrap();
+        let restored = back.to_falling();
+        assert_eq!(restored.block_id, falling.block_id);
+        assert_eq!(restored.block_state, falling.block_state);
+        assert_eq!(restored.age, 9);
+        assert_eq!(restored.fall_distance, 1.75);
+        assert!(restored.hurts_entities);
+        assert_eq!(restored.fall_damage_per_distance, 0.5);
+        assert_eq!(restored.fall_damage_max, 20);
+        assert!(restored.cancel_drop);
+        assert_eq!(restored.velocity, falling.velocity);
+
+        // Ancien fichier : champs absents → valeurs par défaut, puis défauts
+        // Vanilla après reconstruction (`Count` 1, `Health` 5, `FallDamageMax` 40).
+        let legacy: SavedEntities = serde_json::from_str("{}").unwrap();
+        assert!(legacy.xp_orbs.is_empty());
+        assert!(legacy.falling_blocks.is_empty());
+        let orb_default = SavedXpOrb::default().to_orb();
+        assert_eq!(orb_default.count, 1);
+        assert_eq!(orb_default.health, 5);
+        assert_eq!(SavedFallingBlock::default().fall_damage_max, 40);
     }
 
     /// Shulker persisté : `AttachFace`, `Peek`, `Color` aller-retour JSON et

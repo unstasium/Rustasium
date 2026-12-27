@@ -9010,6 +9010,14 @@ impl App {
                 .iter()
                 .map(saves::SavedPrimedTnt::from_primed)
                 .collect(),
+            xp_orbs: crate::entity::xp_orb::with_xp_orbs(|list| {
+                list.iter().map(saves::SavedXpOrb::from_orb).collect()
+            }),
+            falling_blocks: crate::entity::falling_block::with_falling_blocks(|list| {
+                list.iter()
+                    .map(saves::SavedFallingBlock::from_falling)
+                    .collect()
+            }),
             bosses: self
                 .worlds
                 .bosses
@@ -9086,6 +9094,12 @@ impl App {
         crate::world::block_entity::tnt::restore_primed(
             data.primed_tnt.iter().map(|saved| saved.to_primed()).collect(),
         );
+        crate::entity::xp_orb::clear_xp_orbs();
+        crate::entity::xp_orb::spawn_xp_orbs(data.xp_orbs.iter().map(|saved| saved.to_orb()));
+        crate::entity::falling_block::clear_falling_blocks();
+        for saved in &data.falling_blocks {
+            crate::entity::falling_block::spawn_falling_block(saved.to_falling());
+        }
         self.worlds.bosses = data
             .bosses
             .iter()
@@ -9219,6 +9233,8 @@ impl App {
         self.worlds.minecarts.clear();
         crate::world::block_entity::tnt::clear_primed();
         crate::world::block_entity::tnt::clear_pending_fx();
+        crate::entity::xp_orb::clear_xp_orbs();
+        crate::entity::falling_block::clear_falling_blocks();
         self.worlds.decorations.clear();
         self.worlds.armor_stands.clear();
         self.worlds.vehicle_events.clear();

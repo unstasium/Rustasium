@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Persistance native : orbes d'expérience et blocs tombants dans `entities.json`
+- **Schéma** (`saves.rs`) : `SavedEntities` gagne `xp_orbs` (valeur, `count`,
+  `health`, âge, position, vélocité, `on_ground`) et `falling_blocks`
+  (`block_id`, `block_state`, position, vélocité, âge, `fall_distance`,
+  `hurt_entities`, `fall_damage_per_distance`, `fall_damage_max`,
+  `cancel_drop`) ; structs `SavedXpOrb`/`SavedFallingBlock` avec défauts
+  Vanilla (`Count` 1, `Health` 5, `FallDamageMax` 40) et `extra` aplati, donc
+  rétrocompatibles avec les anciens `entities.json` (champs absents → vides).
+- **Câblage** (`app/mobs.rs`, `app/session.rs`) : `native_entities_snapshot`
+  capture les deux registres thread-local (orbes et blocs tombants vivants) ;
+  `restore_native_entities` les remplace sans doublon ; au changement de monde
+  ou de dimension, `reset_native_dynamic_state` vide aussi les orbes et blocs
+  tombants (aucune fuite d'état d'une dimension à l'autre). Les mondes Java
+  restent en lecture seule (export Anvil inchangé).
+- **Tests** : `xp_orbs_et_blocs_tombants_serialises_et_retrocompatibles`
+  (aller-retour JSON, défauts, ancien fichier vide) ;
+  `native_dynamic_state_snapshot_restore` étendu aux orbes (`Count` 2,
+  `Health` 4, âge, vélocité) et au bloc tombant (`hurtEntities`, âge,
+  distance de chute) ; `saves::tests` verts.
+
 ### Orbes d'expérience : physique, fusion, `Count`, `takeXpDelay` et Mending fidèles
 - **Physique** (`entity/xp_orb.rs`) : portage complet de `ExperienceOrb.tick` :
   œil dans l'eau → poussée `(×0,99, +0,0005 borné à 0,06, ×0,99)` sans
