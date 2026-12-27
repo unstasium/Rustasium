@@ -777,6 +777,58 @@ fn aquifer_pressure_matches_java_reference() {
     }
 }
 
+/// L'accès rapide par positions pré-décodées (`select_three_nearest_xyz`,
+/// utilisé par l'aquifère) donne exactement les mêmes trois centres et
+/// distances que la version historique sur positions packées `BlockPos.asLong`.
+#[test]
+fn aquifer_nearest_xyz_equivalent_a_packed() {
+    use super::aquifer::{select_three_nearest, select_three_nearest_xyz};
+    let as_long = |x: i32, y: i32, z: i32| -> i64 {
+        (((x as i64) & 0x3FF_FFFF) << 38) | ((y as i64) & 0xFFF) | (((z as i64) & 0x3FF_FFFF) << 12)
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..32 {
+        let mut packed = [0i64; 12];
+        let mut xyz = [(0i32, 0i32, 0i32); 12];
+        for i in 0..12 {
+            let v = next();
+            let x = ((v & 0xFF) as i32) - 128;
+            let y = (((v >> 8) & 0xFF) as i32) - 128;
+            let z = (((v >> 16) & 0xFF) as i32) - 128;
+            // Quelques doublons pour couvrir les égalités `>=` de Java.
+            let (x, y, z) = if i % 5 == 0 { (x & !15, y & !15, z & !15) } else { (x, y, z) };
+            packed[i] = as_long(x, y, z);
+            xyz[i] = (x, y, z);
+        }
+        for p in [
+            Point { x: 0, y: 0, z: 0 },
+            Point { x: -37, y: 19, z: 54 },
+            Point { x: 12, y: -60, z: -8 },
+        ] {
+            let (j2, k2, l2, k1, l1, i2) = select_three_nearest(&packed, p);
+            let (a, b, c, ak, al, ai) = select_three_nearest_xyz(&xyz, p);
+            let decode = |v: i64| -> (i32, i32, i32) {
+                (
+                    (v >> 38) as i32,
+                    ((v << 52) >> 52) as i32,
+                    ((v << 26) >> 38) as i32,
+                )
+            };
+            assert_eq!(
+                (decode(j2), decode(k2), decode(l2), k1, l1, i2),
+                (a, b, c, ak, al, ai),
+                "cas {case} point {p:?}"
+            );
+        }
+    }
+}
+
 /// **Cross-validation Java** de la sélection des 3 centres d'aquifère
 /// (`/tmp/opencode/refgen2/AquiferNearest.java`), y compris les égalités.
 #[test]

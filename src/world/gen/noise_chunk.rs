@@ -73,28 +73,35 @@ pub fn quart_to_block(v: i32) -> i32 {
 }
 
 /// Contexte mutable du chunk (`NoiseChunk implements FunctionContext`).
-#[derive(Clone, Copy, Debug, Default)]
+///
+/// Tous les champs sont des `Cell` (valeurs `Copy` uniquement) : le contexte
+/// est partagé par `Rc` entre le `NoiseChunk` et ses nœuds dense/interpolés,
+/// et la boucle `fillFromNoise` lit/écrit ces champs à chaque voxel — `Cell`
+/// évite les contrôles d'emprunt runtime d'un `RefCell` (sémantique identique,
+/// aucun emprunt long n'étant possible).
+#[derive(Clone, Debug, Default)]
 pub struct Ctx {
-    pub cell_start_block_x: i32,
-    pub cell_start_block_y: i32,
-    pub cell_start_block_z: i32,
-    pub in_cell_x: i32,
-    pub in_cell_y: i32,
-    pub in_cell_z: i32,
-    pub interpolation_counter: i64,
-    pub array_interpolation_counter: i64,
-    pub array_index: i32,
-    pub interpolating: bool,
-    pub filling_cell: bool,
+    pub cell_start_block_x: Cell<i32>,
+    pub cell_start_block_y: Cell<i32>,
+    pub cell_start_block_z: Cell<i32>,
+    pub in_cell_x: Cell<i32>,
+    pub in_cell_y: Cell<i32>,
+    pub in_cell_z: Cell<i32>,
+    pub interpolation_counter: Cell<i64>,
+    pub array_interpolation_counter: Cell<i64>,
+    pub array_index: Cell<i32>,
+    pub interpolating: Cell<bool>,
+    pub filling_cell: Cell<bool>,
 }
 
 impl Ctx {
     /// `NoiseChunk.blockX/blockY/blockZ`.
+    #[inline]
     pub fn block_pos(&self) -> Point {
         Point {
-            x: self.cell_start_block_x + self.in_cell_x,
-            y: self.cell_start_block_y + self.in_cell_y,
-            z: self.cell_start_block_z + self.in_cell_z,
+            x: self.cell_start_block_x.get() + self.in_cell_x.get(),
+            y: self.cell_start_block_y.get() + self.in_cell_y.get(),
+            z: self.cell_start_block_z.get() + self.in_cell_z.get(),
         }
     }
 }
@@ -126,7 +133,7 @@ pub struct InterpolatorState {
     value_z0: Cell<f64>,
     value_z1: Cell<f64>,
     value: Cell<f64>,
-    ctx: Rc<RefCell<Ctx>>,
+    ctx: Rc<Ctx>,
     cell_width: i32,
     cell_height: i32,
 }
@@ -134,7 +141,7 @@ pub struct InterpolatorState {
 impl InterpolatorState {
     fn new(
         inner: DfRef,
-        ctx: Rc<RefCell<Ctx>>,
+        ctx: Rc<Ctx>,
         cell_width: i32,
         cell_height: i32,
         cell_count_xz: i32,
@@ -216,16 +223,13 @@ impl InterpolatorState {
         if !in_chunk {
             return self.inner.compute_ctx(p, false);
         }
-        let (interpolating, filling, ix, iy, iz) = {
-            let c = self.ctx.borrow();
-            (
-                c.interpolating,
-                c.filling_cell,
-                c.in_cell_x,
-                c.in_cell_y,
-                c.in_cell_z,
-            )
-        };
+        let (interpolating, filling, ix, iy, iz) = (
+            self.ctx.interpolating.get(),
+            self.ctx.filling_cell.get(),
+            self.ctx.in_cell_x.get(),
+            self.ctx.in_cell_y.get(),
+            self.ctx.in_cell_z.get(),
+        );
         // Java lève IllegalStateException hors boucle ; repli documenté : on
         // évalue directement (jamais atteint par le remplissage de chunk).
         if !interpolating {
@@ -340,11 +344,11 @@ pub struct CacheOnceState {
     last_array_counter: Cell<i64>,
     last_value: Cell<f64>,
     last_array: RefCell<Option<Vec<f64>>>,
-    ctx: Rc<RefCell<Ctx>>,
+    ctx: Rc<Ctx>,
 }
 
 impl CacheOnceState {
-    fn new(inner: DfRef, ctx: Rc<RefCell<Ctx>>) -> Self {
+    fn new(inner: DfRef, ctx: Rc<Ctx>) -> Self {
         Self {
             inner,
             last_counter: Cell::new(i64::MIN),
@@ -360,14 +364,11 @@ impl CacheOnceState {
         if !in_chunk {
             return self.inner.compute_ctx(p, false);
         }
-        let (counter, array_counter, array_index) = {
-            let c = self.ctx.borrow();
-            (
-                c.interpolation_counter,
-                c.array_interpolation_counter,
-                c.array_index,
-            )
-        };
+        let (counter, array_counter, array_index) = (
+            self.ctx.interpolation_counter.get(),
+            self.ctx.array_interpolation_counter.get(),
+            self.ctx.array_index.get(),
+        );
         if let Some(arr) = self.last_array.borrow().as_ref() {
             if self.last_array_counter.get() == array_counter {
                 return arr[array_index as usize];
@@ -389,13 +390,13 @@ impl CacheOnceState {
 pub struct CellCacheState {
     inner: DfRef,
     values: RefCell<Vec<f64>>,
-    ctx: Rc<RefCell<Ctx>>,
+    ctx: Rc<Ctx>,
     cell_width: i32,
     cell_height: i32,
 }
 
 impl CellCacheState {
-    fn new(inner: DfRef, ctx: Rc<RefCell<Ctx>>, cell_width: i32, cell_height: i32) -> Self {
+    fn new(inner: DfRef, ctx: Rc<Ctx>, cell_width: i32, cell_height: i32) -> Self {
         let len = (cell_width * cell_width * cell_height) as usize;
         Self {
             inner,
@@ -411,10 +412,12 @@ impl CellCacheState {
         if !in_chunk {
             return self.inner.compute_ctx(p, false);
         }
-        let (interpolating, i, j, k) = {
-            let c = self.ctx.borrow();
-            (c.interpolating, c.in_cell_x, c.in_cell_y, c.in_cell_z)
-        };
+        let (interpolating, i, j, k) = (
+            self.ctx.interpolating.get(),
+            self.ctx.in_cell_x.get(),
+            self.ctx.in_cell_y.get(),
+            self.ctx.in_cell_z.get(),
+        );
         if !interpolating {
             return self.inner.compute_ctx(p, false);
         }
@@ -431,6 +434,16 @@ impl CellCacheState {
             self.inner.compute_ctx(p, false)
         }
     }
+
+    /// Emprunte le tableau dense de la cellule courante (rempli par
+    /// `select_cell_yz`) : le remplissage de chunk lit la densité sans repasser
+    /// par `DensityFunction::compute_ctx` ni par le contexte emprunté à chaque
+    /// voxel. Index : `((cellHeight - 1 - inCellY) * cellWidth + inCellX) *
+    /// cellWidth + inCellZ` (même formule que [`Self::compute`]).
+    #[inline]
+    pub(crate) fn borrow_values(&self) -> std::cell::Ref<'_, Vec<f64>> {
+        self.values.borrow()
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -439,7 +452,7 @@ impl CellCacheState {
 
 /// Visiteur `NoiseChunk.wrap` : remplace les marqueurs par leurs nœuds locaux.
 pub struct ChunkWrapVisitor {
-    ctx: Rc<RefCell<Ctx>>,
+    ctx: Rc<Ctx>,
     interpolators: Vec<Rc<InterpolatorState>>,
     cell_caches: Vec<Rc<CellCacheState>>,
     /// Mémoïsation par nœud d'origine (identité) : un sous-graphe partagé
@@ -573,13 +586,17 @@ pub struct NoiseChunk {
     pub first_noise_x: i32,
     pub first_noise_z: i32,
     pub noise_size_xz: i32,
-    ctx: Rc<RefCell<Ctx>>,
+    ctx: Rc<Ctx>,
     interpolators: Vec<Rc<InterpolatorState>>,
     cell_caches: Vec<Rc<CellCacheState>>,
     /// `initialDensityNoJaggedness` (mappé).
     pub initial_density_no_jaggedness: DfRef,
     /// `cacheAllInCell(add(finalDensity, beardifier))` (mappé).
     pub density: DfRef,
+    /// Cache dense `cache_all_in_cell` de la densité finale (`density` est
+    /// toujours `ChunkCellCache` dans le routeur Vanilla) : accès direct pendant
+    /// `fillFromNoise` sans traversée du graphe.
+    density_cache: Option<Rc<CellCacheState>>,
     pub aquifer: Rc<dyn Aquifer>,
     pub ore_veinifier: Option<OreVeinifier>,
 }
@@ -619,7 +636,7 @@ impl NoiseChunk {
         let first_noise_z = quart_from_block(min_block_z);
         let noise_size_xz = quart_from_block(cell_count_xz * cell_width);
 
-        let ctx = Rc::new(RefCell::new(Ctx::default()));
+        let ctx = Rc::new(Ctx::default());
         let mut visitor = ChunkWrapVisitor {
             ctx: ctx.clone(),
             interpolators: Vec::new(),
@@ -658,6 +675,10 @@ impl NoiseChunk {
             DensityFunction::new(Kind::Beardifier(beardifier)),
         ));
         let density = visitor.apply(DensityFunction::new(Kind::CacheAllInCell(with_beardifier)));
+        let density_cache = match density.kind() {
+            Kind::ChunkCellCache(st) => Some(st.clone()),
+            _ => None,
+        };
 
         let interpolators = std::mem::take(&mut visitor.interpolators);
         let cell_caches = std::mem::take(&mut visitor.cell_caches);
@@ -715,51 +736,46 @@ impl NoiseChunk {
             cell_caches,
             initial_density_no_jaggedness,
             density,
+            density_cache,
             aquifer,
             ore_veinifier,
         }
     }
     /// `NoiseChunk.blockX/blockY/blockZ` (contexte courant).
     pub fn block_pos(&self) -> Point {
-        self.ctx.borrow().block_pos()
+        self.ctx.block_pos()
     }
 
     /// `NoiseChunk.initializeForFirstCellX`.
     pub fn initialize_for_first_cell_x(&mut self) {
-        {
-            let mut c = self.ctx.borrow_mut();
-            assert!(
-                !c.interpolating,
-                "début d'interpolation sur un chunk déjà actif"
-            );
-            c.interpolating = true;
-            c.interpolation_counter = 0;
-        }
+        assert!(
+            !self.ctx.interpolating.get(),
+            "début d'interpolation sur un chunk déjà actif"
+        );
+        self.ctx.interpolating.set(true);
+        self.ctx.interpolation_counter.set(0);
         self.fill_slice(true, self.first_cell_x);
     }
 
     /// `NoiseChunk.advanceCellX`.
     pub fn advance_cell_x(&mut self, k: i32) {
         self.fill_slice(false, self.first_cell_x + k + 1);
-        let mut c = self.ctx.borrow_mut();
-        c.cell_start_block_x = (self.first_cell_x + k) * self.cell_width;
+        self.ctx
+            .cell_start_block_x
+            .set((self.first_cell_x + k) * self.cell_width);
     }
 
     /// `NoiseChunk.fillSlice`.
     fn fill_slice(&mut self, first: bool, x_cell: i32) {
-        {
-            let mut c = self.ctx.borrow_mut();
-            c.cell_start_block_x = x_cell * self.cell_width;
-            c.in_cell_x = 0;
-        }
+        self.ctx.cell_start_block_x.set(x_cell * self.cell_width);
+        self.ctx.in_cell_x.set(0);
         for i in 0..=self.cell_count_xz {
             let z_cell = self.first_cell_z + i;
-            {
-                let mut c = self.ctx.borrow_mut();
-                c.cell_start_block_z = z_cell * self.cell_width;
-                c.in_cell_z = 0;
-                c.array_interpolation_counter += 1;
-            }
+            self.ctx.cell_start_block_z.set(z_cell * self.cell_width);
+            self.ctx.in_cell_z.set(0);
+            self.ctx
+                .array_interpolation_counter
+                .set(self.ctx.array_interpolation_counter.get() + 1);
             for interp in &self.interpolators {
                 let inner = interp.inner.clone();
                 if first {
@@ -773,7 +789,9 @@ impl NoiseChunk {
                 }
             }
         }
-        self.ctx.borrow_mut().array_interpolation_counter += 1;
+        self.ctx
+            .array_interpolation_counter
+            .set(self.ctx.array_interpolation_counter.get() + 1);
     }
 
     /// `NoiseChunk.selectCellYZ`.
@@ -781,50 +799,58 @@ impl NoiseChunk {
         for interp in &self.interpolators {
             interp.select_cell_yz(y, z);
         }
-        {
-            let mut c = self.ctx.borrow_mut();
-            c.filling_cell = true;
-            c.cell_start_block_y = (y + self.cell_noise_min_y) * self.cell_height;
-            c.cell_start_block_z = (self.first_cell_z + z) * self.cell_width;
-            c.array_interpolation_counter += 1;
-        }
+        self.ctx.filling_cell.set(true);
+        self.ctx
+            .cell_start_block_y
+            .set((y + self.cell_noise_min_y) * self.cell_height);
+        self.ctx
+            .cell_start_block_z
+            .set((self.first_cell_z + z) * self.cell_width);
+        self.ctx
+            .array_interpolation_counter
+            .set(self.ctx.array_interpolation_counter.get() + 1);
         for cache in &self.cell_caches {
             let inner = cache.inner.clone();
             let mut values = cache.values.borrow_mut();
             self.fill_array(&inner, &mut values, FillKind::Cell);
         }
-        {
-            let mut c = self.ctx.borrow_mut();
-            c.array_interpolation_counter += 1;
-            c.filling_cell = false;
-        }
+        self.ctx
+            .array_interpolation_counter
+            .set(self.ctx.array_interpolation_counter.get() + 1);
+        self.ctx.filling_cell.set(false);
     }
 
     /// `NoiseChunk.updateForY`.
+    #[inline]
     pub fn update_for_y(&mut self, y: i32, t: f64) {
-        let start = self.ctx.borrow().cell_start_block_y;
-        self.ctx.borrow_mut().in_cell_y = y - start;
+        self.ctx
+            .in_cell_y
+            .set(y - self.ctx.cell_start_block_y.get());
         for interp in &self.interpolators {
             interp.update_for_y(t);
         }
     }
 
     /// `NoiseChunk.updateForX`.
+    #[inline]
     pub fn update_for_x(&mut self, x: i32, t: f64) {
-        let start = self.ctx.borrow().cell_start_block_x;
-        self.ctx.borrow_mut().in_cell_x = x - start;
+        self.ctx
+            .in_cell_x
+            .set(x - self.ctx.cell_start_block_x.get());
         for interp in &self.interpolators {
             interp.update_for_x(t);
         }
     }
 
     /// `NoiseChunk.updateForZ`.
+    #[inline]
     pub fn update_for_z(&mut self, z: i32, t: f64) {
-        {
-            let mut c = self.ctx.borrow_mut();
-            c.in_cell_z = z - c.cell_start_block_z;
-            c.interpolation_counter += 1;
-        }
+        self.ctx
+            .in_cell_z
+            .set(z - self.ctx.cell_start_block_z.get());
+        self.ctx
+            .interpolation_counter
+            .set(self.ctx.interpolation_counter.get() + 1);
         for interp in &self.interpolators {
             interp.update_for_z(t);
         }
@@ -839,9 +865,11 @@ impl NoiseChunk {
 
     /// `NoiseChunk.stopInterpolation`.
     pub fn stop_interpolation(&mut self) {
-        let mut c = self.ctx.borrow_mut();
-        assert!(c.interpolating, "fin d'interpolation sur un chunk inactif");
-        c.interpolating = false;
+        assert!(
+            self.ctx.interpolating.get(),
+            "fin d'interpolation sur un chunk inactif"
+        );
+        self.ctx.interpolating.set(false);
     }
 
     /// `NoiseChunk.getInterpolatedState` : `blockStateRule.calculate(this)`
@@ -849,6 +877,13 @@ impl NoiseChunk {
     pub fn get_interpolated_state(&self) -> Option<u16> {
         let p = self.block_pos();
         let density = self.density.compute_ctx(p, true);
+        self.state_from_density(p, density)
+    }
+
+    /// `MaterialRuleList.calculate` à partir d'une densité déjà connue
+    /// (aquifère puis filons ; `None` = bloc par défaut).
+    #[inline]
+    pub(crate) fn state_from_density(&self, p: Point, density: f64) -> Option<u16> {
         if let Some(substance) = self.aquifer.compute_substance(p, density) {
             return Some(substance);
         }
@@ -858,37 +893,43 @@ impl NoiseChunk {
         None
     }
 
+    /// Cache dense de la densité finale (emprunté une fois par cellule pendant
+    /// le remplissage : `borrow_values()[idx]` avec
+    /// `idx = ((cellHeight - 1 - k2) * cellWidth + k3) * cellWidth + j4`).
+    #[inline]
+    pub(crate) fn density_cell_cache(&self) -> Option<Rc<CellCacheState>> {
+        self.density_cache.clone()
+    }
+
     /// `DensityFunction.ContextProvider.fillAllDirectly` / `forIndex`.
     fn fill_all_directly(&self, df: &DfRef, array: &mut [f64], kind: FillKind) {
         match kind {
             FillKind::Slice => {
                 for (index, slot) in array.iter_mut().enumerate() {
-                    let pos = {
-                        let cell_height = self.cell_height;
-                        let cell_noise_min_y = self.cell_noise_min_y;
-                        let mut c = self.ctx.borrow_mut();
-                        c.cell_start_block_y = (index as i32 + cell_noise_min_y) * cell_height;
-                        c.interpolation_counter += 1;
-                        c.in_cell_y = 0;
-                        c.array_index = index as i32;
-                        c.block_pos()
-                    };
+                    let cell_height = self.cell_height;
+                    let cell_noise_min_y = self.cell_noise_min_y;
+                    self.ctx
+                        .cell_start_block_y
+                        .set((index as i32 + cell_noise_min_y) * cell_height);
+                    self.ctx
+                        .interpolation_counter
+                        .set(self.ctx.interpolation_counter.get() + 1);
+                    self.ctx.in_cell_y.set(0);
+                    self.ctx.array_index.set(index as i32);
+                    let pos = self.ctx.block_pos();
                     *slot = df.compute_ctx(pos, true);
                 }
             }
             FillKind::Cell => {
                 let mut index = 0usize;
                 for i in (0..self.cell_height).rev() {
-                    self.ctx.borrow_mut().in_cell_y = i;
+                    self.ctx.in_cell_y.set(i);
                     for j in 0..self.cell_width {
-                        self.ctx.borrow_mut().in_cell_x = j;
+                        self.ctx.in_cell_x.set(j);
                         for k in 0..self.cell_width {
-                            {
-                                let mut c = self.ctx.borrow_mut();
-                                c.in_cell_z = k;
-                                c.array_index = index as i32;
-                            }
-                            let pos = self.ctx.borrow().block_pos();
+                            self.ctx.in_cell_z.set(k);
+                            self.ctx.array_index.set(index as i32);
+                            let pos = self.ctx.block_pos();
                             array[index] = df.compute_ctx(pos, true);
                             index += 1;
                         }
@@ -903,7 +944,7 @@ impl NoiseChunk {
     fn fill_array(&self, df: &DfRef, array: &mut [f64], kind: FillKind) {
         match df.kind() {
             Kind::ChunkInterpolator(st) => {
-                if self.ctx.borrow().filling_cell {
+                if self.ctx.filling_cell.get() {
                     self.fill_all_directly(df, array, kind);
                 } else {
                     let inner = st.inner.clone();
@@ -911,7 +952,7 @@ impl NoiseChunk {
                 }
             }
             Kind::ChunkCacheOnce(st) => {
-                let array_counter = self.ctx.borrow().array_interpolation_counter;
+                let array_counter = self.ctx.array_interpolation_counter.get();
                 let reuse = {
                     let last = st.last_array.borrow();
                     if st.last_array_counter.get() == array_counter {
@@ -1020,13 +1061,11 @@ mod tests {
                 z: nc.first_cell_z * nc.cell_width + in_cell_z,
             };
             // `cache_all_in_cell` : l'index lu correspond exactement.
-            let mut ctx = nc.ctx.borrow_mut();
-            ctx.interpolating = true;
-            ctx.filling_cell = false;
-            ctx.in_cell_x = in_cell_x;
-            ctx.in_cell_y = in_cell_y;
-            ctx.in_cell_z = in_cell_z;
-            drop(ctx);
+            nc.ctx.interpolating.set(true);
+            nc.ctx.filling_cell.set(false);
+            nc.ctx.in_cell_x.set(in_cell_x);
+            nc.ctx.in_cell_y.set(in_cell_y);
+            nc.ctx.in_cell_z.set(in_cell_z);
             let read = cache.compute(p, true);
             assert_eq!(read.to_bits(), value.to_bits(), "index {idx}");
         }

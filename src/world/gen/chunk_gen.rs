@@ -77,6 +77,23 @@ impl VerticalGradientRule {
         min_y: i32,
         height: i32,
     ) -> bool {
+        self.test_lazy(|| random.clone(), x, y, z, min_y, height)
+    }
+
+    /// Comme [`Self::test`], mais ne résout la fabrique positionnelle que dans
+    /// la bande de transition `i < y < j` où un tirage aléatoire est réellement
+    /// consommé (`true` en dessous, `false` au-dessus, sans RNG). Le résultat
+    /// et les tirages sont identiques à [`Self::test`].
+    #[inline]
+    pub fn test_lazy<F: FnOnce() -> PositionalFactory>(
+        &self,
+        random: F,
+        x: i32,
+        y: i32,
+        z: i32,
+        min_y: i32,
+        height: i32,
+    ) -> bool {
         let i = self.true_at_and_below.resolve_y(min_y, height);
         let j = self.false_at_and_above.resolve_y(min_y, height);
         let value = if y <= i {
@@ -85,7 +102,8 @@ impl VerticalGradientRule {
             false
         } else {
             let d0 = mth_map(y as f64, i as f64, j as f64, 1.0, 0.0);
-            (random.at(x, y, z).next_float() as f64) < d0
+            let factory = random();
+            (factory.at(x, y, z).next_float() as f64) < d0
         };
         value != self.inverted
     }
@@ -1205,29 +1223,50 @@ impl OverworldGenerator {
             for l1 in 0..cells_xz {
                 for j2 in (0..nc.cell_count_y).rev() {
                     nc.select_cell_yz(j2, l1);
+                    // Densité finale : lecture directe du tableau dense de la
+                    // cellule (`CacheAllInCell`) — même valeur que
+                    // `density.compute_ctx`, sans traversée du graphe.
+                    let density_cache = nc.density_cell_cache();
+                    let density_values = density_cache.as_ref().map(|c| c.borrow_values());
                     for k2 in (0..cell_height).rev() {
                         let block_y = (nc.cell_noise_min_y + j2) * cell_height + k2;
                         nc.update_for_y(block_y, k2 as f64 / cell_height as f64);
+                        let ly = (block_y - self.settings.min_y) as usize;
                         for k3 in 0..cell_width {
                             let block_x = min_block_x + k1 * cell_width + k3;
+                            let lx = (block_x - min_block_x) as usize;
                             nc.update_for_x(block_x, k3 as f64 / cell_width as f64);
                             for j4 in 0..cell_width {
                                 let block_z = min_block_z + l1 * cell_width + j4;
+                                let lz = (block_z - min_block_z) as usize;
                                 nc.update_for_z(block_z, j4 as f64 / cell_width as f64);
+                                let p = crate::world::gen::density::Point {
+                                    x: block_x,
+                                    y: block_y,
+                                    z: block_z,
+                                };
+                                let density = match &density_values {
+                                    Some(values) => {
+                                        let idx = (((cell_height - 1 - k2) * cell_width + k3)
+                                            * cell_width
+                                            + j4) as usize;
+                                        values[idx]
+                                    }
+                                    None => nc.density.compute_ctx(p, true),
+                                };
                                 // IDs de **blocs** (aquifère/filons), convertis en
                                 // états par défaut à l'écriture.
-                                let block =
-                                    nc.get_interpolated_state().unwrap_or(self.default_block);
+                                let block = nc
+                                    .state_from_density(p, density)
+                                    .unwrap_or(self.default_block);
                                 let block =
                                     self.apply_vertical_gradients(block, block_x, block_y, block_z);
                                 if block != BLOCK_AIR {
-                                    let lx = (block_x - min_block_x) as usize;
                                     // y **local moteur** = y monde - min_y (le
                                     // chunk couvre min_y..min_y+height : -64..320
                                     // pour l'Overworld, 0..128 pour le Nether).
-                                    let ly = (block_y - self.settings.min_y) as usize;
-                                    let lz = (block_z - min_block_z) as usize;
-                                    chunk.set_state(lx, ly, lz, default_state(block));
+                                    let state = default_state(block);
+                                    chunk.set_state(lx, ly, lz, state);
                                 }
                             }
                         }
@@ -1259,16 +1298,25 @@ impl OverworldGenerator {
     /// règles avec les mêmes fabriques (valeurs identiques).
     ///
     /// Entrée/sortie : ID de **bloc** (comme `get_interpolated_state`).
+    #[inline]
     fn apply_vertical_gradients(&self, block: u16, x: i32, y: i32, z: i32) -> u16 {
-        if block != self.default_block {
+        if block != self.default_block || self.gen_settings.gradient_rules.is_empty() {
             return block;
         }
         for rule in &self.gen_settings.gradient_rules {
             if rule.block_id == self.default_block {
                 continue;
             }
-            let factory = self.gradient_random(&rule.random_name);
-            if rule.test(&factory, x, y, z, self.settings.min_y, self.settings.height) {
+            // Fabrique résolue paresseusement : uniquement dans la bande de
+            // transition (la majorité des blocs de pierre sont hors bandes).
+            if rule.test_lazy(
+                || self.gradient_random(&rule.random_name),
+                x,
+                y,
+                z,
+                self.settings.min_y,
+                self.settings.height,
+            ) {
                 return rule.block_id;
             }
         }

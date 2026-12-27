@@ -1,5 +1,41 @@
 ## [Unreleased]
 
+### Moteur worldgen : boucle `fillFromNoise` accélérée (densité directe, aquifères précalculés, gradients paresseux)
+- **Densité finale lue directement** (`world/gen/noise_chunk.rs`,
+  `world/gen/chunk_gen.rs`) : le cache dense `cache_all_in_cell` de la
+  densité finale est exposé (`density_cell_cache`/`borrow_values`) et
+  `fill_from_noise` lit la valeur interpolée par index dans le tableau de la
+  cellule au lieu de traverser le graphe `DensityFunction` à chaque voxel ;
+  `state_from_density` applique ensuite la règle matériau (aquifère puis
+  filons) sur cette densité déjà connue. Même valeur bit-à-bit
+  (`cache_all_in_cell` + `fillFromNoise`).
+- **Contexte `NoiseChunk` sans `RefCell`** (`noise_chunk.rs`) : `Ctx` passe
+  de `Rc<RefCell<Ctx>>` à `Rc<Ctx>` avec champs `Cell` (valeurs `Copy`
+  seulement) ; `update_for_y/x/z` et les caches dense/interpolateur lisent et
+  écrivent les champs sans contrôle d'emprunt runtime (mêmes valeurs,
+  `block_pos` inchangé).
+- **Aquifères précalculés par nœud de grille** (`world/gen/aquifer.rs`) :
+  les 12 centres `(x, y, z)` de chaque nœud 16×12×16 sont calculés une fois
+  par chunk dans `candidate_positions` (`PositionalFactory::at` est sans état,
+  aucun ordre de tirage partagé) ; `compute_substance` ne reconstruit plus
+  les centres ni ne décode `BlockPos.asLong` à chaque voxel
+  (`select_three_nearest_xyz`, mêmes comparaisons `>=` que Java) et
+  `get_aquifer_status` prend les coordonnées décodées avec un seul emprunt
+  mutable au cache.
+- **Gradients verticaux paresseux** (`world/gen/chunk_gen.rs`) :
+  `VerticalGradientRule::test_lazy` ne résout la fabrique positionnelle
+  (`gradient_random`, emprunt `RefCell` + clonage) que dans la bande de
+  transition `i < y < j` où un tirage est réellement consommé ; en dessous
+  (`true`) / au-dessus (`false`) la fabrique n'est pas touchée. Tirages et
+  résultats identiques.
+- **Mesures reproductibles** (`structures_performance`, 16 chunks
+  `generate_chunk` graine 42, même machine, test profile) :
+  **18,24 ms/chunk → 15,21–15,30 ms/chunk** (≈ −17 %) ; ablation interne :
+  `fill` ~13,2 → ~11,2 ms/chunk dont aquifère ~5,6 → ~3,7 ms/chunk.
+- **Tests** : `world::gen::` **264 passés** (5 ignorés), dont déterminisme,
+  cross-validation Java des aquifères/gradients et `aquifer_nearest_xyz_equivalent_a_packed` (32 jeux
+  aléatoires × 3 points, égalités incluses) ; `world::gen::tests_structures::structures_performance` vert.
+
 ### Pêche : arrêt sans canne, accroche balayée et persistance de `fishAngle`
 - **Arrêt de la ligne** (`world/fishing.rs`, `app/mobs.rs`) : portage de
   `FishingHook.shouldStopFishing` — nouvelle API
