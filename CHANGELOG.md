@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Moteur block entities : ticks stables sans réécriture ni invalidation du snapshot de rendu
+- **Registre** (`world/block_entity/mod.rs`) : `Registry::insert_if_changed`
+  compare l'entité (dérivation `PartialEq`) et ne réécrit ni ne bumpe la
+  version/`epoch` que si le tick a réellement changé l'état ; `tick_filtered`
+  l'utilise à la réécriture. `registered_entries()` (couples position/type en
+  un verrou) et `forget_many()` (retraits en un verrou, mêmes nettoyages
+  latéraux que `forget`) réduisent les verrous globaux de l'élagage
+  (`app/containers.rs::prune_block_entity_registry`, désormais un
+  `registered_entries` + un `forget_many` au lieu d'un `registered_positions`,
+  un `kind_at` et un `forget` par position).
+- **Sculk** (`sculk_sensor.rs`, `sculk_shrieker.rs`, `sculk_catalyst.rs`) :
+  l'état adopté est mémorisé avant tick et l'écriture persistée n'a lieu que
+  s'il a changé (ou s'il n'était pas encore enregistré). Un capteur/hurleur/
+  catalyseur au repos ne bumpe plus l'epoch du registre à 20 Hz, ce qui laisse
+  le snapshot de rendu partagé valide (fin des clones/tris de toutes les block
+  entities 20 fois par seconde).
+- **Mesure reproductible**
+  (`world::block_entity::tests::bench_snapshot_partage_apres_tick`, `--ignored`,
+  2040 block entities, 100 itérations) : clone/tri systématique **88,21 ms**
+  (0,882 ms/itération) → cache partagé + `tick_all` **2,32 ms**
+  (0,023 ms/itération, ≈ ×38).
+- **Tests** : `world::block_entity::tests::tick_sans_changement_ne_bumpe_pas_la_version`,
+  `world::block_entity::sculk_sensor::tests::capteur_au_repos_ne_reecrit_pas_l_etat`,
+  `sculk_` **48 passés**, `world::block_entity::tests` **41 passés** (les deux
+  tests historiques sans `test_lock` repassent seuls, flakiness préexistante).
+
 ### Moteur météo : précipitation et hauteur de ciel accélérées (cache de chaudrons, tables denses)
 - **Précipitation** (`world/block/mod.rs`, `world/block/cauldron.rs`,
   `world/chunk.rs`) : `precipitation_tick` ne trie plus toutes les clés de

@@ -1829,14 +1829,18 @@ pub fn ensure_state(world: &mut World, pos: Pos) -> &mut SculkCatalystState {
     world.sculk_catalysts.entry(pos).or_default()
 }
 
-fn adopt_state(world: &World, pos: Pos) -> SculkCatalystState {
+/// Renvoie l'état adopté et `true` s'il venait du registre persisté.
+fn adopt_state(world: &World, pos: Pos) -> (SculkCatalystState, bool) {
     match block_entity::get(pos) {
-        Some(BlockEntity::SculkCatalyst(state)) => state,
-        _ => world
-            .sculk_catalysts
-            .get(&pos)
-            .cloned()
-            .unwrap_or_default(),
+        Some(BlockEntity::SculkCatalyst(state)) => (state, true),
+        _ => (
+            world
+                .sculk_catalysts
+                .get(&pos)
+                .cloned()
+                .unwrap_or_default(),
+            false,
+        ),
     }
 }
 
@@ -1935,9 +1939,12 @@ pub fn scheduled_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
 
 /// `SculkCatalystBlockEntity.serverTick` : `updateCursors(..., true)`.
 pub fn server_tick(world: &mut World, pos: Pos) -> Vec<ChunkKey> {
-    let mut state = adopt_state(world, pos);
+    let (mut state, registered) = adopt_state(world, pos);
+    let before = state.clone();
     let dirty = state.spreader.update_cursors(world, pos, true);
-    store_state(pos, &state);
+    if !registered || state != before {
+        store_state(pos, &state);
+    }
     world.sculk_catalysts.insert(pos, state);
     dirty
 }

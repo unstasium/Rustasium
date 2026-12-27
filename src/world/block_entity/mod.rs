@@ -1442,6 +1442,17 @@ impl Registry {
             .unwrap_or_default()
     }
 
+    /// Insère seulement si l'entité diffère de l'entrée présente : un tick
+    /// sans changement ne bump ni la version ni l'`epoch` du snapshot de rendu
+    /// (sinon le cache de rendu était invalidé à chaque tick de 20 Hz).
+    fn insert_if_changed(&mut self, pos: Pos, be: BlockEntity) -> bool {
+        if self.entries.get(&pos) == Some(&be) {
+            return false;
+        }
+        self.insert(pos, be);
+        true
+    }
+
     fn insert(&mut self, pos: Pos, be: BlockEntity) -> Option<BlockEntity> {
         self.touch(pos);
         let kind = be.kind();
@@ -1771,12 +1782,48 @@ pub fn forget(pos: Pos) -> bool {
     removed
 }
 
+/// Oublie plusieurs positions avec **un seul verrou** du registre (mêmes
+/// nettoyages latéraux que [`forget`] pour chacune). Renvoie le nombre
+/// d'entrées effectivement retirées.
+pub fn forget_many(positions: &[Pos]) -> usize {
+    if positions.is_empty() {
+        return 0;
+    }
+    for &pos in positions {
+        clear_item_meta(pos);
+        clear_lock_code(pos);
+        crate::container::brewing::clear_state(pos);
+    }
+    let mut removed = 0usize;
+    if let Ok(mut map) = registry().lock() {
+        for &pos in positions {
+            if map.remove(pos).is_some() {
+                removed += 1;
+            }
+        }
+    }
+    for &pos in positions {
+        unmark_owner(pos);
+    }
+    removed
+}
+
 /// Vrai si un block entity est sauvegardé à cette position.
 pub fn is_registered(pos: Pos) -> bool {
     registry()
         .lock()
         .map(|map| map.entries.contains_key(&pos))
         .unwrap_or(false)
+}
+
+/// Estampille de mutation courante d'une position (0 si absente). Réservé aux
+/// tests : vérifie qu'un tick sans changement n'incrémente pas la version.
+#[cfg(test)]
+pub(crate) fn version_at(pos: Pos) -> u64 {
+    registry()
+        .lock()
+        .map(|map| map.entries.get(&pos).map(|_| map.version(pos)).unwrap_or(0))
+        .unwrap_or(0)
 }
 
 /// Type du block entity sauvegardé à cette position.
@@ -1792,6 +1839,21 @@ pub fn registered_positions() -> Vec<Pos> {
     registry()
         .lock()
         .map(|map| map.entries.keys().copied().collect())
+        .unwrap_or_default()
+}
+
+/// Couples `(position, type)` de tout le registre, sous un seul verrou.
+/// Utilisé par l'élagage (`app::containers`) : évite un `kind_at` (verrou
+/// global) par position.
+pub fn registered_entries() -> Vec<(Pos, BlockEntityKind)> {
+    registry()
+        .lock()
+        .map(|map| {
+            map.entries
+                .iter()
+                .map(|(&pos, be)| (pos, be.kind()))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -2132,7 +2194,7 @@ fn tick_filtered(
     if let Ok(mut guard) = registry().lock() {
         for (pos, be) in map {
             if versions.get(&pos) == Some(&guard.version(pos)) {
-                guard.insert(pos, be);
+                guard.insert_if_changed(pos, be);
             }
         }
     }
@@ -4637,6 +4699,72 @@ mod tests {
         store(p, be);
         assert!(positions_of(BlockEntityKind::Jukebox).contains(&p));
         forget(p);
+    }
+
+    /// Un tick sans changement ne réécrit pas l'entrée : la version par
+    /// position (et donc l'epoch du snapshot de rendu) reste stable. Une
+    /// mutation réelle la bump bien.
+    #[test]
+    fn tick_sans_changement_ne_bumpe_pas_la_version() {
+        data();
+        let pos = (771_771, 64, 771_771);
+        store(pos, BlockEntity::Furnace(FurnaceState::default()));
+        let v0 = version_at(pos);
+        tick_all();
+        let v1 = version_at(pos);
+        assert_eq!(v0, v1, "tick stable : entrée inchangée, version intacte");
+        with_entity_mut(pos, |be| {
+            if let BlockEntity::Furnace(f) = be {
+                f.cooking_progress = 7;
+            }
+        });
+        assert_ne!(version_at(pos), v1, "mutation réelle : version bumpée");
+        forget(pos);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : le snapshot de rendu partagé
+    /// reste en cache après des ticks stables (epoch inchangée), au lieu de
+    /// cloner/trier tout le registre à chaque tick. Compare `snapshot_all`
+    /// (ancien coût systématique) à `snapshot_all_shared` après `tick_all`.
+    /// `cargo test --bin minecraft_rs --profile test bench_snapshot_partage_apres_tick -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_snapshot_partage_apres_tick() {
+        data();
+        clear_registry();
+        for i in 0..2000 {
+            store(
+                (i, 64, 0),
+                BlockEntity::Sign(crate::world::block_entity::sign::SignState::default()),
+            );
+        }
+        for i in 0..40 {
+            store(
+                (i, 63, 0),
+                BlockEntity::Chest(chest::ChestState::single()),
+            );
+        }
+        tick_all();
+        let iterations = 100usize;
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for _ in 0..iterations {
+            acc += snapshot_all().len();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        for _ in 0..iterations {
+            tick_all();
+            let snap = snapshot_all_shared();
+            acc += snap.len();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(acc);
+        println!(
+            "[SNAPSHOT-BE] {iterations} itérations (2040 BE) : clone systématique {old_ms:.2} ms,              cache partagé + tick_all {new_ms:.2} ms ({:.3} ms/iteration)",
+            new_ms / iterations as f64
+        );
+        clear_registry();
     }
 
     /// **Mesure reproductible** (`#[ignore]`) : coût de `tick_all` avec un gros

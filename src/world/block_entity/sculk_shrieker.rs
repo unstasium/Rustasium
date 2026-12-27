@@ -347,7 +347,8 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
             crate::world::block_entity::forget(pos);
             continue;
         }
-        let mut st = adopt_state(world, pos);
+        let (mut st, registered) = adopt_state(world, pos);
+        let before = st.clone();
         st.tracker.tick();
         st.warning_level = st.tracker.warning_level;
 
@@ -387,21 +388,27 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
             }
         }
 
-        store_state(pos, &st);
+        if !registered || st != before {
+            store_state(pos, &st);
+        }
         world.sculk_shriekers.insert(pos, st);
     }
     dirty
 }
 
-fn adopt_state(world: &World, pos: Pos) -> SculkShriekerState {
+/// Renvoie l'état adopté et `true` s'il venait du registre persisté.
+fn adopt_state(world: &World, pos: Pos) -> (SculkShriekerState, bool) {
     // Registre prioritaire (source persistée) ; cache du monde en repli.
     match crate::world::block_entity::get(pos) {
-        Some(crate::world::block_entity::BlockEntity::SculkShrieker(st)) => st,
-        _ => world
-            .sculk_shriekers
-            .get(&pos)
-            .cloned()
-            .unwrap_or_default(),
+        Some(crate::world::block_entity::BlockEntity::SculkShrieker(st)) => (st, true),
+        _ => (
+            world
+                .sculk_shriekers
+                .get(&pos)
+                .cloned()
+                .unwrap_or_default(),
+            false,
+        ),
     }
 }
 

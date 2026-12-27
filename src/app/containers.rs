@@ -4311,22 +4311,29 @@ impl App {
     /// l'id du monde à son prédicat (`BlockEntityKind::matches_block` :
     /// panneau = toutes les essences, feu de camp = `campfire`/`soul_campfire`).
     fn prune_block_entity_registry(&mut self) {
-        let positions = block_entity::registered_positions();
-        if positions.is_empty() {
+        // Un seul verrou pour lire `(position, type)` (au lieu d'un
+        // `registered_positions` + un `kind_at` par position), puis un seul
+        // `forget_many` pour retirer les entrées périmées.
+        let entries = block_entity::registered_entries();
+        if entries.is_empty() {
             return;
         }
         let Ok(world) = self.world.lock() else { return };
-        for pos in positions {
+        let mut stale: Vec<(i32, i32, i32)> = Vec::new();
+        for (pos, kind) in entries {
             let (cx, cz) = (pos.0.div_euclid(16), pos.2.div_euclid(16));
             if !world.chunks.contains_key(&(cx, cz)) {
                 continue; // chunk déchargé : on conserve l'état
             }
-            let Some(kind) = block_entity::kind_at(pos) else {
-                continue;
-            };
             let id = world.get_block_world(pos.0, pos.1, pos.2);
             if !kind.matches_block(id) {
-                block_entity::forget(pos);
+                stale.push(pos);
+            }
+        }
+        drop(world);
+        if !stale.is_empty() {
+            block_entity::forget_many(&stale);
+            for pos in stale {
                 crate::container::clear_block_entity_meta(pos);
             }
         }

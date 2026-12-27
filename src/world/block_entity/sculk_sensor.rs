@@ -300,7 +300,8 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
             crate::world::block_entity::forget(pos);
             continue;
         }
-        let mut state = adopt_state(world, pos);
+        let (mut state, registered) = adopt_state(world, pos);
+        let before = state.clone();
         let phase = phase_of(block_state);
         // État de vibration absent/rechargé : reprend les compteurs depuis la
         // phase de bloc (les ticks planifiés Vanilla ne sont pas persistés).
@@ -392,19 +393,25 @@ pub fn tick_world(world: &mut World) -> Vec<ChunkKey> {
             }
         }
 
-        store_state(pos, &state);
+        // N'écrit l'état persisté que s'il a changé (ou s'il n'était pas
+        // encore enregistré) : un capteur au repos ne bump plus l'epoch du
+        // registre/rendu à chaque tick.
+        if !registered || state != before {
+            store_state(pos, &state);
+        }
         world.sculk_sensors.insert(pos, state);
     }
     dirty
 }
 
-fn adopt_state(world: &World, pos: Pos) -> SculkSensorState {
-    // Le registre est la source persistée et est réécrit à chaque tick : il
-    // prime sur la map (évite qu'un état d'une autre dimension ne survive au
-    // rechargement). La map sert de repli pour un état non encore enregistré.
+/// Renvoie l'état adopté et `true` s'il venait du registre persisté.
+fn adopt_state(world: &World, pos: Pos) -> (SculkSensorState, bool) {
+    // Le registre est la source persistée ; il prime sur la map (évite qu'un
+    // état d'une autre dimension ne survive au rechargement). La map sert de
+    // repli pour un état non encore enregistré.
     match crate::world::block_entity::get(pos) {
-        Some(crate::world::block_entity::BlockEntity::SculkSensor(state)) => state,
-        _ => world.sculk_sensors.get(&pos).cloned().unwrap_or_default(),
+        Some(crate::world::block_entity::BlockEntity::SculkSensor(state)) => (state, true),
+        _ => (world.sculk_sensors.get(&pos).cloned().unwrap_or_default(), false),
     }
 }
 
@@ -689,6 +696,41 @@ mod tests {
         }
         let wet = sensor_state(SculkSensorPhase::Inactive, 0, true).unwrap();
         assert_eq!(property(wet, "waterlogged"), Some("true"));
+    }
+
+    /// Un capteur au repos ne réécrit pas son état persisté à chaque tick
+    /// (version stable) ; une vibration qui modifie l'état la bumpe.
+    #[test]
+    fn capteur_au_repos_ne_reecrit_pas_l_etat() {
+        let mut world = test_world();
+        let sensor = (10, 90, 10);
+        install(&mut world, sensor);
+        let v0 = crate::world::block_entity::version_at(sensor);
+        world.tick();
+        world.tick();
+        assert_eq!(
+            crate::world::block_entity::version_at(sensor),
+            v0,
+            "capteur inactif : état persisté inchangé"
+        );
+        set_stone(&mut world, 12, 90, 10);
+        assert_eq!(
+            game_event::emit(
+                &mut world,
+                GameEvent::Step,
+                [12.5, 90.5, 10.5],
+                GameEventContext::default()
+            ),
+            1
+        );
+        world.tick();
+        world.tick();
+        assert!(
+            crate::world::block_entity::version_at(sensor) > v0,
+            "vibration reçue : état persisté réécrit"
+        );
+        crate::world::block_entity::forget(sensor);
+        world.sculk_sensors.remove(&sensor);
     }
 
     /// Un pas à côté du capteur active le capteur après `floor(distance)`
