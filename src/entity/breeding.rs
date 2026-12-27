@@ -117,10 +117,11 @@
 //
 // ── Simplifications / écarts documentés ─────────────────────────────────────
 //   · particules (`ParticleTypes.HEART`, `SMOKE`, `HAPPY_VILLAGER`) :
-//     les événements 6/7/18 sont émis (`Mob::spawn_particle_event` →
-//     `MobParticleKind::Heart`/`Smoke`, drainées au tick de l'app) ; les
-//     événements 40/41 de l'ocelot restent non émis ; les sons sont retournés
-//     dans `MobInteraction::sound` et joués par l'app ;
+//     les événements 6/7/18 et 40/41 de l'ocelot sont émis
+//     (`Mob::spawn_particle_event` → `MobParticleKind::Heart`/`Smoke`,
+//     drainées au tick de l'app : 7 particules, positions `getRandomX(1)`/
+//     `getRandomY()+0,5`/`getRandomZ(1)`, vitesses gaussiennes ×0,02) ; les
+//     sons sont retournés dans `MobInteraction::sound` et joués par l'app ;
 //   · équidés sauvages : monture main vide + ruades (`RunAroundLikeCrazyGoal`,
 //     1/50 par tick, `nextInt(maxTemper) < temper` → domptage, sinon
 //     tempérament +5 + éjection) portées dans `app/mobs.rs` ; le déplacement
@@ -1017,6 +1018,11 @@ fn interact_ocelot(
         if crate::entity::rand_int(&mut mob.rng, OCELOT_TRUST_CHANCE) == 0 {
             mob.trusting = true;
             out.tamed = true;
+            // Événement 41 : 7 cœurs (`spawnTrustingParticles(true)`).
+            mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Heart, 7, 0.5);
+        } else {
+            // Événement 40 : 7 fumées (`spawnTrustingParticles(false)`).
+            mob.spawn_particle_event(crate::entity::mob::MobParticleKind::Smoke, 7, 0.5);
         }
         out.result = InteractResult::Success;
         return;
@@ -3447,6 +3453,29 @@ mod tests {
         assert!(out.consumed && out.tamed);
         assert!(ocelot.trusting);
         assert_eq!(ocelot.in_love, 0);
+        let particles = ocelot.take_pending_particles();
+        assert_eq!(particles.len(), 7, "événement 41 : 7 cœurs");
+        assert!(particles
+            .iter()
+            .all(|p| p.kind == crate::entity::mob::MobParticleKind::Heart));
+        // Échec (2/3) : événement 40, 7 fumées, ocelot reste sauvage.
+        let mut rng = 13u32;
+        let mut wild_ocelot = adult(MobKind::Ocelot, 4.5, 4.5, &mut rng);
+        wild_ocelot.rng = (1..100_000u32)
+            .find(|seed| {
+                let mut r = *seed;
+                crate::entity::rand_int(&mut r, OCELOT_TRUST_CHANCE) != 0
+            })
+            .expect("graine ocelot échec");
+        let mut cod_fail = stack_item("cod");
+        let out = interact_with_item(&mut wild_ocelot, &mut cod_fail, owner, false);
+        assert!(out.consumed && !out.tamed);
+        assert!(!wild_ocelot.trusting);
+        let particles = wild_ocelot.take_pending_particles();
+        assert_eq!(particles.len(), 7, "événement 40 : 7 fumées");
+        assert!(particles
+            .iter()
+            .all(|p| p.kind == crate::entity::mob::MobParticleKind::Smoke));
         let mut cod2 = stack_item("cod");
         let out = interact_with_item(&mut ocelot, &mut cod2, owner, false);
         assert!(out.loved && out.consumed);

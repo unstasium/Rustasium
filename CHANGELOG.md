@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Ocelot : particules de confiance (événements 40/41)
+- **`Ocelot.mobInteract`** (`entity/breeding.rs`) : après un poisson cru/cuit
+  consommé, tirage 1/3 → `Trusting=true` + `spawnTrustingParticles(true)`
+  (7 `HEART`, événement 41), sinon `spawnTrustingParticles(false)` (7 `SMOKE`,
+  événement 40) via `Mob::spawn_particle_event` (positions `getRandomX(1)`/
+  `getRandomY()+0,5`/`getRandomZ(1)` et vitesses gaussiennes ×0,02, comme
+  Vanilla) ; l'écart documenté des événements 40/41 est levé.
+- **Tests** : `ocelot_confiance_et_perroquet` (7 cœurs au succès, 7 fumées à
+  l'échec, ocelot toujours sauvage).
+
 ### Moteur : palette de chunk à hachage rapide et `from_states` en une passe
 - **Hasher de palette** (`world/chunk.rs`) : `StateHasher` (style FxHash) pour
   les tables `palette_index` / `palette_index16` (`u16 → u8/u16`), qui
