@@ -168,11 +168,34 @@ pub fn is_full_cube(id: u16) -> bool {
     crate::registry::is_full_cube(id)
 }
 
+/// Table dense `bloc -> occulte ?` (un octet par bloc) : `is_occluding` est
+/// appelé 8 fois par face visible du mesher (AO) et pour chaque voisin de
+/// face ; sans cache, deux `OnceLock` (`DENSE`) et un parcours de tranche à
+/// chaque appel.
+static OCCLUDING_TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+
 /// Le bloc **occulte-t-il** les faces voisines (et l'AO) ? Les blocs maillés en
 /// modèle — cactus compris — ne sont pas pleins : ils n'occultent rien.
 #[inline]
 pub fn is_occluding(id: u16) -> bool {
-    crate::registry::is_opaque(id) && !MODEL_MESHED_CUBES.contains(&id)
+    if let Some(table) = OCCLUDING_TABLE.get() {
+        return table.get(id as usize).copied().unwrap_or(false);
+    }
+    let count = crate::minecraft_data::block_count();
+    // Ne jamais figer la table avant l'installation du registre de rendu :
+    // sans lui `is_opaque` répondrait `false` pour tous les blocs.
+    if count == 0 || !crate::registry::is_ready() {
+        return crate::registry::is_opaque(id) && !MODEL_MESHED_CUBES.contains(&id);
+    }
+    let table = OCCLUDING_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| {
+                let b = b as u16;
+                crate::registry::is_opaque(b) && !MODEL_MESHED_CUBES.contains(&b)
+            })
+            .collect()
+    });
+    table.get(id as usize).copied().unwrap_or(false)
 }
 
 /// Le bloc est-il en alpha-cutout (feuilles, croix, verre) ?
@@ -557,7 +580,7 @@ impl Chunk {
 
     /// Convertit coordonnées locales (0-15, 0-383, 0-15) en index linéaire
     #[inline]
-    fn index(x: usize, y: usize, z: usize) -> usize {
+    pub(crate) fn index(x: usize, y: usize, z: usize) -> usize {
         (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X + x
     }
 
@@ -838,6 +861,53 @@ impl Chunk {
             None => self.indices[i] as usize,
         };
         (self.palette[idx], self.palette_blocks[idx])
+    }
+
+    /// État, bloc et lumière d'une position locale **déjà validée** en un seul
+    /// calcul d'index (chemin chaud du mesher : AO + lumière par coin).
+    #[inline]
+    pub(crate) fn state_block_light_in_bounds(
+        &self,
+        x: usize,
+        y: usize,
+        z: usize,
+    ) -> (u16, u16, u8) {
+        debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
+        self.state_block_light_at_index(Self::index(x, y, z))
+    }
+
+    /// État, bloc et lumière d'un **index linéaire** déjà validé.
+    #[inline]
+    pub(crate) fn state_block_light_at_index(&self, i: usize) -> (u16, u16, u8) {
+        debug_assert!(i < VOXEL_COUNT);
+        if self.palette.len() == 1 {
+            return (self.palette[0], self.palette_blocks[0], self.light[i]);
+        }
+        let idx = match &self.indices16 {
+            Some(indices16) => indices16[i] as usize,
+            None => self.indices[i] as usize,
+        };
+        (self.palette[idx], self.palette_blocks[idx], self.light[i])
+    }
+
+    /// État et lumière d'une position locale **déjà validée**.
+    #[inline]
+    pub(crate) fn state_and_light_in_bounds(
+        &self,
+        x: usize,
+        y: usize,
+        z: usize,
+    ) -> (u16, u8) {
+        debug_assert!(x < CHUNK_SIZE_X && y < CHUNK_SIZE_Y && z < CHUNK_SIZE_Z);
+        let i = Self::index(x, y, z);
+        if self.palette.len() == 1 {
+            return (self.palette[0], self.light[i]);
+        }
+        let idx = match &self.indices16 {
+            Some(indices16) => indices16[i] as usize,
+            None => self.indices[i] as usize,
+        };
+        (self.palette[idx], self.light[i])
     }
 
     /// Lumière d'une position locale **déjà validée**.

@@ -90,10 +90,17 @@ impl GreedyMesher {
         vertices: &mut Vec<GreedyVertex>,
         indices: &mut Vec<u32>,
     ) {
+        let chunk = ctx.chunk;
         for y in y_start..y_end {
             for z in 0..CHUNK_SIZE_Z {
+                let row = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X;
                 for x in 0..CHUNK_SIZE_X {
-                    let state = ctx.state(x as i32, y as i32, z as i32);
+                    // Cellule locale déjà bornée : lecture linéaire de la
+                    // palette (l'air est l'état 0, majoritaire dans une section).
+                    let state = chunk.state_at_index_in_bounds(row + x);
+                    if state == 0 {
+                        continue;
+                    }
                     let Some(kind) = fluid_of_state_or_waterlogged(state) else {
                         continue;
                     };

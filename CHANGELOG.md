@@ -1,5 +1,45 @@
 ## [Unreleased]
 
+### Moteur : mesher en grille dense de fenêtre et caches d'états (fluide, lumière, occlusion)
+- **Mesher** (`world/mesher/greedy.rs`, `world/mesher/mod.rs`) : nouvelle
+  `MeshGrid` construite une seule fois par fenêtre de maillage (18 × H+2 × 18,
+  bordure de 1 bloc) qui préextrait état, bloc, lumière colorée
+  (`getLightColor`, émissions comprises) et opacité AO pour chaque cellule
+  (grille du chunk, snapshots `NeighborBorders`, bornes verticales et hors
+  monde compris). Le greedy 2D et le calcul AO + lumière par coin lisent
+  ensuite leurs voisins par simple index linéaire au lieu de ~35 accès
+  palette/bornes par face visible ; AO et lumière sont calculés ensemble en
+  une seule passe sur les 9 cellules. Sortie identique au maillage précédent
+  (test de colonne section par section + nouveau test d'égalité exacte de la
+  grille avec `MeshCtx` sur toutes les cellules/bornes).
+- **Caches d'états** (`world/fluid/mod.rs`, `world/light.rs`,
+  `world/chunk.rs`) : tables denses construites une fois par état
+  `fluid + waterlogged` (1 octet : type de fluide, `waterlogged` vrai,
+  présence de la propriété) et chemin rapide `OnceLock` des tables de lumière
+  par état (plus de relecture de `REGISTRY`/`state_count` à chaque appel) ;
+  table dense `bloc -> occulte ?` pour `is_occluding` (8 appels par face
+  visible de l'AO + culling), avec repli sûr tant que le registre de rendu
+  n'est pas installé.
+- **Accès chauds** (`world/chunk.rs`, `world/mesher/greedy.rs`) : lecture
+  combinée état/bloc/lumière en un seul calcul d'index
+  (`state_block_light_in_bounds`/`state_block_light_at_index`,
+  `state_and_light_in_bounds`), `MeshCtx::light_color` en accès direct dans le
+  chunk, balayages fluides/modèles par index linéaire en sautant l'air.
+- **Mesures reproductibles** (`bench_mesh_column_sections_16`, 16 colonnes
+  4×4, `--ignored`) : **4,89 ms/colonne** (78,3 ms) avant → **3,91–3,97
+  ms/colonne** (62,5–63,6 ms) après, soit **~19 %** de temps de maillage en
+  moins, à nombre de quads identique (84 717) ; `extract` 64,1 → ~55 ms,
+  `extras` 13,3 → 12,3 ms.
+- **Stabilité des tests** : fixture de
+  `render::particles_ambient::tests::passerelle_de_l_end_emet_ses_particules_portail`
+  dégagée autour de la passerelle (le terrain du seed 44 pouvait être rocheux,
+  donc occulter 2 faces dès que le registre de rendu était installé par un
+  autre test du binaire).
+- **Tests** : `grille_de_fenetre_egale_les_lectures_mesh_ctx` ;
+  `world::mesher` 78 verts (3 ignorés), `world::chunk` 29, `world::light` 5,
+  `world::fluid` 29, `physics::` 90 ; suite complète 4 888 verts (hors 33
+  ignorés) après correction de la fixture ci-dessus.
+
 ### Rendu : particules paramétriques et `animateTick` manquants (feuilles, dripstone, passerelle de l'End)
 - **Trajectoires fidèles** (`render/particles.rs`) : `Particle` porte sa
   position de naissance (`start`) ; `PortalParticle` (origine + vitesse ×

@@ -122,6 +122,12 @@ static STATE_LIGHT_TABLES: std::sync::OnceLock<Vec<(u8, u8)>> = std::sync::OnceL
 
 #[inline]
 fn state_light_tables() -> Option<&'static [(u8, u8)]> {
+    // Chemin rapide : une fois la table construite (registre installé une
+    // seule fois), un seul `OnceLock::get` suffit — sans relire `REGISTRY`
+    // ni recompter les états à chaque appel (AO/lumière du mesher).
+    if let Some(table) = STATE_LIGHT_TABLES.get() {
+        return Some(table.as_slice());
+    }
     let count = crate::world::block::state_count();
     if count == 0 {
         return None;

@@ -860,6 +860,19 @@ impl MeshCtx<'_> {
     /// les faces voisines qui les échantillonnent.
     #[inline]
     pub fn light_color(&self, x: i32, y: i32, z: i32) -> u8 {
+        if y >= 0 && y < CHUNK_SIZE_Y as i32 {
+            let in_x = x >= 0 && x < CHUNK_SIZE_X as i32;
+            let in_z = z >= 0 && z < CHUNK_SIZE_Z as i32;
+            if in_x && in_z {
+                let (state, light) =
+                    self.chunk
+                        .state_and_light_in_bounds(x as usize, y as usize, z as usize);
+                if state != 0 && crate::world::chunk::light::state_light_emission(state) > 0 {
+                    return crate::world::chunk::light::FULL_BRIGHT;
+                }
+                return light;
+            }
+        }
         let state = self.state(x, y, z);
         if state != 0 && crate::world::chunk::light::state_light_emission(state) > 0 {
             return crate::world::chunk::light::FULL_BRIGHT;
@@ -898,6 +911,162 @@ impl MeshCtx<'_> {
             return false;
         }
         !crate::world::chunk::is_occluding(neighbor_id)
+    }
+}
+
+/// Grille densifiée d'une fenêtre de maillage (`scan_start..scan_end`) avec
+/// une bordure de 1 bloc dans les 3 axes.
+///
+/// Le greedy 2D interrogeait la palette du chunk et les snapshots voisins pour
+/// chaque cellule analysée, puis ~35 fois par face visible (visibilité, AO,
+/// lumière). La grille est construite **une seule fois** par fenêtre (18 × H+2
+/// × 18 cases) : état, bloc, lumière colorée (`getLightColor`, émissions
+/// comprises) et opacité AO sont ensuite lus par simple index linéaire.
+pub(super) struct MeshGrid {
+    scan_start: usize,
+    states: Vec<u16>,
+    blocks: Vec<u16>,
+    light: Vec<u8>,
+    opaque: Vec<u8>,
+}
+
+const GRID_DIM_X: usize = CHUNK_SIZE_X + 2;
+const GRID_DIM_Z: usize = CHUNK_SIZE_Z + 2;
+const GRID_STRIDE_Z: isize = GRID_DIM_Z as isize;
+const GRID_STRIDE_Y: isize = (GRID_DIM_X * GRID_DIM_Z) as isize;
+
+impl MeshGrid {
+    /// Construit la grille via `ctx` (mêmes valeurs que `MeshCtx::state/block/
+    /// light_color/should_render_face` pour toutes les cellules, bordures et
+    /// hors-bornes compris).
+    pub(super) fn build(ctx: &MeshCtx, scan_start: usize, scan_end: usize) -> Self {
+        use crate::world::chunk::light::{state_light_emission, FULL_BRIGHT, FULL_SKY};
+        let height = scan_end.saturating_sub(scan_start);
+        let rows = height + 2;
+        let n = rows * GRID_DIM_X * GRID_DIM_Z;
+        let mut states = vec![0u16; n];
+        let mut blocks = vec![0u16; n];
+        let mut light = vec![FULL_SKY; n];
+        let mut opaque = vec![0u8; n];
+        for gy in 0..rows {
+            let y = scan_start as i32 - 1 + gy as i32;
+            if y < 0 || y >= CHUNK_SIZE_Y as i32 {
+                continue;
+            }
+            for gz in 0..GRID_DIM_Z {
+                let z = gz as i32 - 1;
+                let z_in = z >= 0 && z < CHUNK_SIZE_Z as i32;
+                for gx in 0..GRID_DIM_X {
+                    let x = gx as i32 - 1;
+                    let idx = (gy * GRID_DIM_Z + gz) * GRID_DIM_X + gx;
+                    let (state, block, lc) =
+                        if x >= 0 && x < CHUNK_SIZE_X as i32 && z_in {
+                            let (st, bl, li) = ctx.chunk.state_block_light_in_bounds(
+                                x as usize,
+                                y as usize,
+                                z as usize,
+                            );
+                            let lc = if st != 0 && state_light_emission(st) > 0 {
+                                FULL_BRIGHT
+                            } else {
+                                li
+                            };
+                            (st, bl, lc)
+                        } else {
+                            let bl = ctx.block(x, y, z);
+                            let st = ctx.state(x, y, z);
+                            let lc = if st != 0 && state_light_emission(st) > 0 {
+                                FULL_BRIGHT
+                            } else {
+                                ctx.light(x, y, z)
+                            };
+                            (st, bl, lc)
+                        };
+                    states[idx] = state;
+                    blocks[idx] = block;
+                    light[idx] = lc;
+                    opaque[idx] = u8::from(crate::world::chunk::is_occluding(block));
+                }
+            }
+        }
+        Self {
+            scan_start,
+            states,
+            blocks,
+            light,
+            opaque,
+        }
+    }
+
+    #[inline]
+    fn index(&self, x: usize, y: usize, z: usize) -> usize {
+        let gy = y - self.scan_start + 1;
+        (gy * GRID_DIM_Z + (z + 1)) * GRID_DIM_X + (x + 1)
+    }
+
+    #[inline]
+    fn offset(dx: isize, dy: isize, dz: isize) -> isize {
+        dx + dz * GRID_STRIDE_Z + dy * GRID_STRIDE_Y
+    }
+
+    /// AO et lumière par sommet d'une face, lus dans la grille.
+    #[inline]
+    fn face_ao_light(
+        &self,
+        base: usize,
+        face: Face,
+    ) -> ([f32; 4], [u8; 4]) {
+        use crate::world::chunk::light::{block_light_of, pack_light, sky_light_of};
+        use crate::world::mesher::greedy::GreedyMesher;
+
+        let (dx, dy, dz) = face.normal();
+        let p = base as isize + Self::offset(dx as isize, dy as isize, dz as isize);
+        let ((ux, uy, uz), (vx, vy, vz)) = face.uv_axes();
+        let du = Self::offset(ux as isize, uy as isize, uz as isize);
+        let dv = Self::offset(vx as isize, vy as isize, vz as isize);
+
+        let at = |i: isize| -> (bool, u8) {
+            let i = i as usize;
+            (self.opaque[i] != 0, self.light[i])
+        };
+        let (s_left, l_left) = at(p - du);
+        let (s_right, l_right) = at(p + du);
+        let (s_bottom, l_bottom) = at(p - dv);
+        let (s_top, l_top) = at(p + dv);
+        let (c_bl, lc_bl) = at(p - du - dv);
+        let (c_br, lc_br) = at(p + du - dv);
+        let (c_tr, lc_tr) = at(p + du + dv);
+        let (c_tl, lc_tl) = at(p - du + dv);
+        let l_plane = self.light[p as usize];
+
+        let ao = [
+            GreedyMesher::ao_factor(GreedyMesher::vertex_ao(s_left, s_bottom, c_bl)),
+            GreedyMesher::ao_factor(GreedyMesher::vertex_ao(s_right, s_bottom, c_br)),
+            GreedyMesher::ao_factor(GreedyMesher::vertex_ao(s_right, s_top, c_tr)),
+            GreedyMesher::ao_factor(GreedyMesher::vertex_ao(s_left, s_top, c_tl)),
+        ];
+        let blend = |a: u8, b: u8, c: u8| -> u8 {
+            let fix = |v: u8| if v == 0 { l_plane } else { v };
+            let (a, b, c) = (fix(a), fix(b), fix(c));
+            let sky = (sky_light_of(a) as u32
+                + sky_light_of(b) as u32
+                + sky_light_of(c) as u32
+                + sky_light_of(l_plane) as u32)
+                / 4;
+            let block = (block_light_of(a) as u32
+                + block_light_of(b) as u32
+                + block_light_of(c) as u32
+                + block_light_of(l_plane) as u32)
+                / 4;
+            pack_light(sky as u8, block as u8)
+        };
+        let light = [
+            blend(l_left, l_bottom, lc_bl),
+            blend(l_right, l_bottom, lc_br),
+            blend(l_right, l_top, lc_tr),
+            blend(l_left, l_top, lc_tl),
+        ];
+        (ao, light)
     }
 }
 
@@ -1111,7 +1280,7 @@ impl GreedyMesher {
     /// est horizontal et chaque section n'émet que ses propres tranches `y`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn extract_quads(
-        ctx: &MeshCtx,
+        grid: &MeshGrid,
         face: Face,
         tints: &ChunkBiomeTints,
         quads: &mut Vec<GreedyQuad>,
@@ -1144,7 +1313,7 @@ impl GreedyMesher {
                 Face::North | Face::South => {
                     for z in 0..CHUNK_SIZE_Z {
                         Self::greedy_2d_slice(
-                            ctx,
+                            grid,
                             face,
                             tints,
                             z,
@@ -1161,7 +1330,7 @@ impl GreedyMesher {
                 Face::West | Face::East => {
                     for x in 0..CHUNK_SIZE_X {
                         Self::greedy_2d_slice(
-                            ctx,
+                            grid,
                             face,
                             tints,
                             x,
@@ -1182,7 +1351,7 @@ impl GreedyMesher {
                     // dessus/dessous de la colonne).
                     for y in emit_start..emit_start + emit_height {
                         Self::greedy_2d_slice(
-                            ctx,
+                            grid,
                             face,
                             tints,
                             y,
@@ -1207,7 +1376,7 @@ impl GreedyMesher {
     /// l'**AO** et la **lumière** par coin (deux faces d'éclairage différent ne
     /// fusionnent pas : chaque sommet garde sa lumière).
     fn greedy_2d_slice<F>(
-        ctx: &MeshCtx,
+        grid: &MeshGrid,
         face: Face,
         tints: &ChunkBiomeTints,
         _slice_coord: usize,
@@ -1226,29 +1395,36 @@ impl GreedyMesher {
         let cells = dim_u * dim_v;
         mask[..cells].fill(EMPTY_MASK_CELL);
 
+        let (ndx, ndy, ndz) = face.normal();
+        let n_off = MeshGrid::offset(ndx as isize, ndy as isize, ndz as isize);
         for v in 0..dim_v {
             for u in 0..dim_u {
                 let (x, y, z) = coord_map(u, v);
-                let (xi, yi, zi) = (x as i32, y as i32, z as i32);
-                // Un seul accès au chunk par voxel : l'état donne le bloc et le
-                // fluide (`FluidKind::of_block` = comparaison eau/lave).
-                let (state, block_id) = ctx.state_and_block(xi, yi, zi);
-
+                let base = grid.index(x, y, z);
+                let state = grid.states[base];
+                let block_id = grid.blocks[base];
+                if block_id == BLOCK_AIR {
+                    continue;
+                }
                 // Les fluides sont exclus du greedy : ils sont émis à hauteur
                 // variable par la passe fluide (`mesher::fluid`).
-                if block_id != BLOCK_AIR
-                    && !is_non_cube(block_id)
-                    && crate::world::fluid::FluidKind::of_block(block_id).is_none()
-                    && ctx.should_render_face_for_block(xi, yi, zi, block_id, face)
+                if is_non_cube(block_id)
+                    || crate::world::fluid::FluidKind::of_block(block_id).is_some()
                 {
-                    // Teinte de biome de la colonne (repli : teinte du registre).
-                    let tint = tints.face_tint(block_id, x, z, face).unwrap_or_else(|| {
-                        crate::registry::tint(block_id, registry_tint_index(face))
-                    });
-                    let ao = Self::face_ao(ctx, x, y, z, face);
-                    let light = Self::face_light(ctx, x, y, z, face);
-                    mask[u + v * dim_u] = pack_mask_cell(state, block_id, tint, ao, light);
+                    continue;
                 }
+                // `should_render_face_for_block` : même bloc ou voisin opaque
+                // plein masque la face (grille déjà indexée).
+                let n_idx = (base as isize + n_off) as usize;
+                if grid.blocks[n_idx] == block_id || grid.opaque[n_idx] != 0 {
+                    continue;
+                }
+                // Teinte de biome de la colonne (repli : teinte du registre).
+                let tint = tints.face_tint(block_id, x, z, face).unwrap_or_else(|| {
+                    crate::registry::tint(block_id, registry_tint_index(face))
+                });
+                let (ao, light) = grid.face_ao_light(base, face);
+                mask[u + v * dim_u] = pack_mask_cell(state, block_id, tint, ao, light);
             }
         }
 
@@ -2064,6 +2240,76 @@ mod tests {
             assert_eq!(a.opaque_vertices, b.opaque_vertices, "sy={sy}");
             assert_eq!(a.opaque_indices, b.opaque_indices, "sy={sy}");
             assert_eq!(a.transparent_vertices, b.transparent_vertices);
+        }
+    }
+
+    /// La grille densifiée de fenêtre reproduit exactement les lectures
+    /// `MeshCtx` (état, bloc, lumière colorée avec émissions, opacité) pour
+    /// toutes les cellules intérieures, les bordures de voisin et les
+    /// bornes verticales hors monde.
+    #[test]
+    fn grille_de_fenetre_egale_les_lectures_mesh_ctx() {
+        init_test_registry();
+        assert!(crate::minecraft_data::init(), "données Prismarine requises");
+        use crate::world::chunk::light::FULL_SKY;
+        use crate::world::chunk::CHUNK_SIZE_Y;
+
+        let mut chunk = Chunk::new(0, 0);
+        // Blocs variés près des bordures et au milieu : opaque, émissif,
+        // non cubique, fluide.
+        chunk.set_block(0, 48, 0, crate::world::chunk::BLOCK_STONE);
+        chunk.set_block(15, 60, 15, crate::world::chunk::BLOCK_STONE);
+        chunk.set_block(7, 64, 3, crate::world::chunk::BLOCK_TORCH);
+        chunk.set_block(3, 70, 9, crate::world::chunk::BLOCK_WATER);
+        chunk.set_block(9, 70, 12, crate::world::chunk::BLOCK_OAK_DOOR);
+        chunk.set_block(5, 111, 5, crate::world::chunk::BLOCK_GLASS);
+        chunk.set_light(1, 65, 1, 0x7A);
+        chunk.set_light(0, 48, 0, 0x03);
+
+        let mut nb = NeighborBorders::default();
+        let mut row = vec![BLOCK_AIR; CHUNK_SIZE_X * CHUNK_SIZE_Y];
+        let mut row_light = vec![0u8; CHUNK_SIZE_X * CHUNK_SIZE_Y];
+        let idx = 8 * CHUNK_SIZE_Y + 60;
+        row[idx] = BLOCK_STONE;
+        row_light[idx] = 0xAB;
+        nb.neg_z = Some(row.into_boxed_slice());
+        nb.neg_z_light = Some(row_light.into_boxed_slice());
+
+        let scan_start = 48usize;
+        let scan_end = 112usize;
+        let ctx = MeshCtx {
+            chunk: &chunk,
+            nb: &nb,
+            origin: [0.0, scan_start as f32, 0.0],
+        };
+        let grid = MeshGrid::build(&ctx, scan_start, scan_end);
+        assert_eq!(grid.states.len(), (scan_end - scan_start + 2) * 18 * 18);
+        for y in (scan_start - 1)..=(scan_end) {
+            for z in -1i32..=16 {
+                for x in -1i32..=16 {
+                    let xi = x as i32;
+                    let yi = y as i32;
+                    let zi = z as i32;
+                    let gy = y + 1 - scan_start;
+                    let g = (gy * 18 + (z + 1) as usize) * 18 + (x + 1) as usize;
+                    let expected_state = ctx.state(xi, yi, zi);
+                    let expected_block = ctx.block(xi, yi, zi);
+                    let expected_light = ctx.light_color(xi, yi, zi);
+                    let expected_opaque =
+                        crate::world::chunk::is_occluding(expected_block);
+                    if yi < 0 || yi >= CHUNK_SIZE_Y as i32 {
+                        assert_eq!(grid.light[g], FULL_SKY);
+                    }
+                    assert_eq!(grid.states[g], expected_state, "état ({x},{y},{z})");
+                    assert_eq!(grid.blocks[g], expected_block, "bloc ({x},{y},{z})");
+                    assert_eq!(grid.light[g], expected_light, "lumière ({x},{y},{z})");
+                    assert_eq!(
+                        grid.opaque[g] != 0,
+                        expected_opaque,
+                        "opacité ({x},{y},{z})"
+                    );
+                }
+            }
         }
     }
 }

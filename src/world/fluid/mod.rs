@@ -55,6 +55,7 @@ pub use flow::{fluid_height, get_flow};
 
 use crate::world::block::{block_of_state, property, state_with};
 use crate::world::chunk::{BLOCK_LAVA, BLOCK_WATER};
+use std::sync::OnceLock;
 
 /// Hauteur de la surface d'une source / d'un fluide en chute
 /// (`FlowingFluid.getOwnHeight` = `amount / 9` = 8/9 pour une source).
@@ -170,7 +171,73 @@ impl FluidKind {
 
     /// L'état est-il un état de ce fluide ?
     pub fn matches_state(self, state: u16) -> bool {
-        Self::of_state(state) == Some(self)
+        fluid_of_state(state) == Some(self)
+    }
+}
+
+// ─────────────── Cache dense par état (fluide + waterlogged) ───────────────
+//
+// Le mesher (balayage de chaque section 16³, deux passes fluide/modèle), la
+// physique et la simulation interrogent `fluid_of_state_or_waterlogged` /
+// `is_waterlogged` des dizaines de milliers de fois par chunk : sans cache,
+// chaque état non liquide relisait `state_properties` et comparait des
+// chaînes (`"waterlogged"`, `"true"`). Cette table d'un octet par état
+// (≤ 32 Kio pour ~24 000 états) est construite une seule fois après
+// l'installation du registre ; sans données, on retombe sur le calcul direct.
+
+/// 0 = aucun, 1 = eau (`water`), 2 = lave (`lava`).
+const FLUID_MASK: u8 = 0b11;
+/// `BlockStateProperties.WATERLOGGED` vaut `true`.
+const FLAG_WATERLOGGED: u8 = 1 << 2;
+/// L'état possède une propriété `waterlogged` (quelle que soit sa valeur).
+const FLAG_HAS_WATERLOGGED: u8 = 1 << 3;
+
+static STATE_FLUID_FLAGS: OnceLock<Vec<u8>> = OnceLock::new();
+
+#[inline]
+fn state_fluid_flags() -> Option<&'static [u8]> {
+    if let Some(table) = STATE_FLUID_FLAGS.get() {
+        return Some(table.as_slice());
+    }
+    let count = crate::world::block::state_count();
+    if count == 0 {
+        return None;
+    }
+    let table = STATE_FLUID_FLAGS.get_or_init(|| {
+        (0..count)
+            .map(|state| {
+                let s = state as u16;
+                let block = block_of_state(s);
+                let mut flags = if block == BLOCK_WATER {
+                    1
+                } else if block == BLOCK_LAVA {
+                    2
+                } else {
+                    0
+                };
+                match property(s, "waterlogged") {
+                    Some("true") => flags |= FLAG_WATERLOGGED | FLAG_HAS_WATERLOGGED,
+                    Some(_) => flags |= FLAG_HAS_WATERLOGGED,
+                    None => {}
+                }
+                flags
+            })
+            .collect()
+    });
+    if table.len() == count {
+        Some(table.as_slice())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn fluid_kind_of_flags(flags: u8) -> Option<FluidKind> {
+    match flags & FLUID_MASK {
+        1 => Some(FluidKind::Water),
+        2 => Some(FluidKind::Lava),
+        _ if flags & FLAG_WATERLOGGED != 0 => Some(FluidKind::Water),
+        _ => None,
     }
 }
 
@@ -179,18 +246,31 @@ impl FluidKind {
 /// Un bloc **waterloggé** n'est pas un bloc liquide : c'est
 /// [`fluid_of_state_or_waterlogged`] qui expose sa source d'eau.
 pub fn fluid_of_state(state: u16) -> Option<FluidKind> {
+    if let Some(&flags) = state_fluid_flags().and_then(|t| t.get(state as usize)) {
+        return match flags & FLUID_MASK {
+            1 => Some(FluidKind::Water),
+            2 => Some(FluidKind::Lava),
+            _ => None,
+        };
+    }
     FluidKind::of_state(state)
 }
 
 /// `BlockStateProperties.WATERLOGGED` : l'état porte `waterlogged=true`
 /// (`SimpleWaterloggedBlock`).
 pub fn is_waterlogged(state: u16) -> bool {
+    if let Some(&flags) = state_fluid_flags().and_then(|t| t.get(state as usize)) {
+        return flags & FLAG_WATERLOGGED != 0;
+    }
     property(state, "waterlogged") == Some("true")
 }
 
 /// Vrai si l'état est un `SimpleWaterloggedBlock` (la propriété
 /// `waterlogged` existe, quelle que soit sa valeur).
 pub fn has_waterlogged_property(state: u16) -> bool {
+    if let Some(&flags) = state_fluid_flags().and_then(|t| t.get(state as usize)) {
+        return flags & FLAG_HAS_WATERLOGGED != 0;
+    }
     property(state, "waterlogged").is_some()
 }
 
@@ -199,6 +279,9 @@ pub fn has_waterlogged_property(state: u16) -> bool {
 /// `TrapDoorBlock.getFluidState`/`SlabBlock.getFluidState` :
 /// `waterlogged ? Fluids.WATER.getSource(false) : super.getFluidState()`).
 pub fn fluid_of_state_or_waterlogged(state: u16) -> Option<FluidKind> {
+    if let Some(&flags) = state_fluid_flags().and_then(|t| t.get(state as usize)) {
+        return fluid_kind_of_flags(flags);
+    }
     match fluid_of_state(state) {
         Some(kind) => Some(kind),
         None if is_waterlogged(state) => Some(FluidKind::Water),

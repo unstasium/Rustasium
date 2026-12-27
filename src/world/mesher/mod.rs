@@ -277,9 +277,10 @@ impl GreedyMesher {
             ],
         };
         let mut quads = greedy::take_quads_scratch();
+        let grid = greedy::MeshGrid::build(&ctx, scan_start, scan_end);
         for &face in &Face::ALL {
             Self::extract_quads(
-                &ctx, face, tints, &mut quads, scan_start, scan_end, scan_start, scan_end,
+                &grid, face, tints, &mut quads, scan_start, scan_end, scan_start, scan_end,
             );
             for quad in &quads {
                 let qy = quad.1;
@@ -331,10 +332,17 @@ impl GreedyMesher {
             &mut b.transparent_vertices,
             &mut b.transparent_indices,
         );
+        let chunk = ctx.chunk;
         for y in y_start..y_end {
             for z in 0..CHUNK_SIZE_Z {
+                let row = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X;
                 for x in 0..CHUNK_SIZE_X {
-                    let state = ctx.state(x as i32, y as i32, z as i32);
+                    // Balayage local déjà borné (0..16, 0..384) : accès
+                    // linéaire direct à la palette, sans revalider x/y/z.
+                    let state = chunk.state_at_index_in_bounds(row + x);
+                    if state == 0 {
+                        continue;
+                    }
                     let id = block_of_state(state);
                     if is_non_cube(id) {
                         let mut layer = render_layer(id);
@@ -402,9 +410,10 @@ impl GreedyMesher {
         // Les quads temporaires sont repris au scratch du thread puis rendus à
         // la fin de la boucle : leur capacité est conservée d'un chunk à l'autre.
         let mut quads = greedy::take_quads_scratch();
+        let grid = greedy::MeshGrid::build(&ctx, scan_start, scan_end);
         for &face in &Face::ALL {
             Self::extract_quads(
-                &ctx, face, &tints, &mut quads, scan_start, scan_end, y_start, y_end,
+                &grid, face, &tints, &mut quads, scan_start, scan_end, y_start, y_end,
             );
             for quad in &quads {
                 buffers.push_greedy_quad(chunk, face, quad);
@@ -1031,4 +1040,5 @@ mod tests {
         );
         validator.validate(&module).expect("validation WGSL");
     }
+
 }

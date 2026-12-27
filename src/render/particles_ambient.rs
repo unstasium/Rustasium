@@ -1983,6 +1983,16 @@ mod tests {
         let mut world = World::with_seed(44);
         world.get_or_create_chunk(0, 0);
         let gateway = etat_de("end_gateway", &[]);
+        // Dégage le cube voisin : le terrain du seed 44 peut contenir de la
+        // roche opaque autour de (3,100,3) selon le registre de rendu installé
+        // par les autres tests du binaire (6 faces visibles attendues).
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    world.set_block_world(3 + dx, 100 + dy, 3 + dz, crate::world::chunk::BLOCK_AIR);
+                }
+            }
+        }
         world.set_block_world(3, 100, 3, gateway);
         let (ps, _) = eval(&world, gateway, (3, 100, 3), 17);
         assert_eq!(ps.len(), 6, "six faces rendues → six particules PORTAL");
