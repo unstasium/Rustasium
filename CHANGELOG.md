@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur : palette de chunk à hachage rapide et `from_states` en une passe
+- **Hasher de palette** (`world/chunk.rs`) : `StateHasher` (style FxHash) pour
+  les tables `palette_index` / `palette_index16` (`u16 → u8/u16`), qui
+  utilisaient SipHash à chaque `set_state` ; les 256 entrées de palette sont
+  indexées sans hachage cryptographique.
+- **`set_state` sans `block_of_state` redondant** : `set_at` /
+  `index16_or_insert` renvoient l'ID de bloc depuis `palette_blocks`
+  (calculé une seule fois à l'insertion dans la palette) ; l'ancien état lit
+  `get_block_at` au lieu de `block_of_state(old)`.
+- **`from_states` en une passe** : la palette, `palette_blocks`, les indices
+  et les compteurs `section_non_air` sont construits dans un seul parcours
+  des 98 304 états (au lieu de deux + conversion `HashMap`), avec la table
+  rapide ; comportement identique (palette 8/16 bits, invariant air=0).
+- **Mesure reproductible** (`bench_palette_chunk`, ignorée, même poste) :
+  `from_states` 2,32 → 0,90 ms/chunk (×2,58) ; `set_state` (204 800 éditions)
+  18,6 → 11,8 ns/édition (×1,58), compteur de contrôle identique (4 874 200).
+- **Tests** : `from_states_builds_palette_and_16bit`,
+  `section_videe_retrouve_section_is_empty`, round-trip palette, etc. verts.
+
 ### Dragon de l'End : effets client (particules, ailes, rugissements) et sons de boss fidèles
 - **`doClientTick` émulé** (`entity/boss.rs`) : `EnderDragon` suit désormais
   `flapTime`/`oFlapTime` (`f9 = 0,2 / (vitesse horizontale × 10 + 1) × 2^vy`,

@@ -24,6 +24,7 @@ use crate::world::block::{block_of_state, default_state, is_air_state};
 use crate::world::gen::biome::BiomeId;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 // Moteur de lumière (`world/light.rs`) : déclaré depuis `chunk.rs` (son
 // stockage) avec `#[path]`, pour ne pas toucher `world/mod.rs` (hors
 // périmètre) — chemin public : `crate::world::chunk::light`.
@@ -39,6 +40,54 @@ pub const CHUNK_SIZE_Z: usize = 16;
 
 /// Nombre de voxels par chunk (98 304)
 const VOXEL_COUNT: usize = CHUNK_SIZE_X * CHUNK_SIZE_Y * CHUNK_SIZE_Z;
+
+/// Hasher rapide (style FxHash) pour les tables `état → index de palette`
+/// (`u16`) : remplace SipHash sur le chemin chaud de `Chunk::set_state` /
+/// `from_states` (génération worldgen, décoration, éditions).
+#[derive(Default)]
+pub struct StateHasher {
+    hash: u64,
+}
+
+impl StateHasher {
+    #[inline]
+    fn add(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value)
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for StateHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.hash;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u16(&mut self, value: u16) {
+        self.add(u64::from(value));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+}
+
+/// Table `u16 → u8` (palette 8 bits) à hasher rapide.
+type PaletteIndex8 = HashMap<u16, u8, BuildHasherDefault<StateHasher>>;
+/// Table `u16 → u16` (palette 16 bits) à hasher rapide.
+type PaletteIndex16 = HashMap<u16, u16, BuildHasherDefault<StateHasher>>;
 
 /// IDs officiels de blocs (Prismarine / minecraft-data = index de blocks.json)
 pub const BLOCK_AIR: u16 = 0;
@@ -201,14 +250,14 @@ pub struct Chunk {
     /// (une recherche de registre par appel de voxel).
     palette_blocks: Vec<u16>,
     /// état -> index de palette (mode 8 bits, recherche O(1))
-    palette_index: HashMap<u16, u8>,
+    palette_index: PaletteIndex8,
     /// 1 octet par voxel : index dans `palette` (mode 8 bits, palette <= 256)
     indices: Vec<u8>,
     /// Fallback 16 bits, activé si la palette dépasse 256 valeurs distinctes
     /// (les valeurs référencées restent des index dans `palette`).
     indices16: Option<Vec<u16>>,
     /// état -> index de palette (mode 16 bits)
-    palette_index16: HashMap<u16, u16>,
+    palette_index16: PaletteIndex16,
 
     /// **Lumière** par voxel, 1 octet par bloc : `skylight << 4 | blocklight`
     /// (deux nibbles comme Vanilla, cf. `world::light`). Indexé comme les
@@ -289,7 +338,7 @@ impl Chunk {
         palette.push(BLOCK_AIR);
         let mut palette_blocks = Vec::with_capacity(32);
         palette_blocks.push(BLOCK_AIR);
-        let mut palette_index = HashMap::with_capacity(32);
+        let mut palette_index = PaletteIndex8::with_capacity_and_hasher(32, Default::default());
         palette_index.insert(BLOCK_AIR, 0u8);
         Self {
             palette,
@@ -297,7 +346,7 @@ impl Chunk {
             palette_index,
             indices: vec![0u8; VOXEL_COUNT],
             indices16: None,
-            palette_index16: HashMap::new(),
+            palette_index16: PaletteIndex16::default(),
             // Provisoire : plein ciel (un chunk non encore éclairé reste
             // lisible plutôt que noir) ; `light_init = false` force le
             // recalcul au premier `flush_light`.
@@ -336,21 +385,21 @@ impl Chunk {
             states.len()
         );
 
-        let mut unique: HashMap<u16, u16> = HashMap::with_capacity(64);
+        let mut unique: PaletteIndex16 =
+            PaletteIndex16::with_capacity_and_hasher(64, Default::default());
         let mut palette: Vec<u16> = Vec::with_capacity(64);
+        let mut palette_blocks: Vec<u16> = Vec::with_capacity(64);
         unique.insert(BLOCK_AIR, 0);
         palette.push(BLOCK_AIR);
+        palette_blocks.push(crate::world::block::block_of_state(BLOCK_AIR));
         for &state in states {
             if !unique.contains_key(&state) {
                 let idx = palette.len() as u16;
                 unique.insert(state, idx);
                 palette.push(state);
+                palette_blocks.push(crate::world::block::block_of_state(state));
             }
         }
-        let palette_blocks: Vec<u16> = palette
-            .iter()
-            .map(|&state| crate::world::block::block_of_state(state))
-            .collect();
 
         let use16 = palette.len() > u8::MAX as usize + 1;
         let mut indices = if use16 {
@@ -363,8 +412,15 @@ impl Chunk {
         } else {
             None
         };
+        let mut section_non_air = 0u32;
+        let mut section_non_air_counts = [0u16; 32];
         for (i, &state) in states.iter().enumerate() {
             let idx = unique[&state];
+            if palette_blocks[idx as usize] != 0 {
+                let sy = i / (16 * 16 * 16);
+                section_non_air |= 1u32 << sy;
+                section_non_air_counts[sy] = section_non_air_counts[sy].saturating_add(1);
+            }
             if let Some(v) = indices16.as_mut() {
                 v[i] = idx;
             } else {
@@ -372,26 +428,17 @@ impl Chunk {
             }
         }
         let (palette_index, palette_index16) = if use16 {
-            (HashMap::new(), unique)
+            (PaletteIndex8::default(), unique)
         } else {
             (
                 unique
                     .into_iter()
                     .map(|(state, idx)| (state, idx as u8))
                     .collect(),
-                HashMap::new(),
+                PaletteIndex16::default(),
             )
         };
 
-        let mut section_non_air = 0u32;
-        let mut section_non_air_counts = [0u16; 32];
-        for (i, &state) in states.iter().enumerate() {
-            if crate::world::block::block_of_state(state) != 0 {
-                let sy = i / (16 * 16 * 16);
-                section_non_air |= 1u32 << sy;
-                section_non_air_counts[sy] = section_non_air_counts[sy].saturating_add(1);
-            }
-        }
         Self {
             palette,
             palette_blocks,
@@ -538,42 +585,49 @@ impl Chunk {
         }
     }
 
-    /// Écriture d'un état de voxel par index linéaire (gère palette et bascule 16 bits)
-    fn set_at(&mut self, i: usize, state: u16) {
+    /// Écriture d'un état de voxel par index linéaire (gère palette et bascule
+    /// 16 bits). Renvoie l'ID de **bloc** de l'état écrit (`palette_blocks`),
+    /// ce qui évite un `block_of_state` redondant dans `set_state`.
+    fn set_at(&mut self, i: usize, state: u16) -> u16 {
         if self.indices16.is_some() {
-            let idx = self.index16_or_insert(state);
+            let (idx, block) = self.index16_or_insert(state);
             self.indices16.as_mut().unwrap()[i] = idx;
-            return;
+            return block;
         }
 
         if let Some(&idx) = self.palette_index.get(&state) {
             self.indices[i] = idx;
+            self.palette_blocks[idx as usize]
         } else if self.palette.len() <= u8::MAX as usize {
             // Nouvelle valeur : on l'ajoute à la palette (256 entrées max en 8 bits)
             let idx = self.palette.len() as u8;
+            let block = crate::world::block::block_of_state(state);
             self.palette.push(state);
-            self.palette_blocks.push(crate::world::block::block_of_state(state));
+            self.palette_blocks.push(block);
             self.palette_index.insert(state, idx);
             self.indices[i] = idx;
+            block
         } else {
             // Palette pleine : bascule automatique en 16 bits puis ré-écriture
             self.expand_to_16bit();
-            self.set_at(i, state);
+            self.set_at(i, state)
         }
     }
 
     /// Index de palette d'un état en mode 16 bits, en l'insérant si besoin.
-    fn index16_or_insert(&mut self, state: u16) -> u16 {
+    /// Renvoie `(index, block_id)`.
+    fn index16_or_insert(&mut self, state: u16) -> (u16, u16) {
         if let Some(&idx) = self.palette_index16.get(&state) {
-            return idx;
+            return (idx, self.palette_blocks[idx as usize]);
         }
         // Une palette ne peut pas dépasser 65 536 valeurs distinctes (u16),
         // donc cet index tient toujours dans un u16.
         let idx = self.palette.len() as u16;
+        let block = crate::world::block::block_of_state(state);
         self.palette.push(state);
-        self.palette_blocks.push(crate::world::block::block_of_state(state));
+        self.palette_blocks.push(block);
         self.palette_index16.insert(state, idx);
-        idx
+        (idx, block)
     }
 
     /// Bascule vers des indices 16 bits (> 256 valeurs distinctes).
@@ -589,7 +643,7 @@ impl Chunk {
             .collect();
         // Libère le stockage 8 bits devenu inutile
         self.indices = Vec::new();
-        self.palette_index = HashMap::new();
+        self.palette_index = PaletteIndex8::default();
     }
 
     /// Obtient l'**état** à une position locale (avec bounds checking).
@@ -701,10 +755,11 @@ impl Chunk {
             let i = Self::index(x, y, z);
             let old = self.get_at(i);
             if old != state {
-                self.set_at(i, state);
+                let old_block = self.get_block_at(i);
+                let new_block = self.set_at(i, state);
                 let sy = i / (16 * 16 * 16);
-                let old_non_air = crate::world::block::block_of_state(old) != 0;
-                let new_non_air = crate::world::block::block_of_state(state) != 0;
+                let old_non_air = old_block != 0;
+                let new_non_air = new_block != 0;
                 if old_non_air != new_non_air {
                     let count = &mut self.section_non_air_counts[sy];
                     if new_non_air {
@@ -1699,5 +1754,59 @@ mod tests {
         assert_eq!(chunk.get_state(x, y, z), 756);
         assert_eq!(chunk.get_block(x, y, z), block_of_state(756));
         assert_eq!(chunk.non_air_count(), 756);
+    }
+
+    /// **Mesure reproductible** (`#[ignore]`) : coût de `from_states` (98 304
+    /// états, ~20 valeurs distinctes) et de `set_state` sur un chunk réel
+    /// (édition d'une section complète, palette déjà peuplée).
+    /// `cargo test --bin minecraft_rs --profile test bench_palette_chunk -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_palette_chunk() {
+        let states_in: Vec<u16> = (0..VOXEL_COUNT)
+            .map(|i| match i % 20 {
+                0 => BLOCK_AIR,
+                1 => BLOCK_STONE,
+                2 => BLOCK_DIRT,
+                3 => BLOCK_GRASS_BLOCK,
+                4 => BLOCK_WATER,
+                5 => BLOCK_SAND,
+                6 => BLOCK_OAK_LOG,
+                7 => BLOCK_OAK_LEAVES,
+                8 => default_state(BLOCK_OAK_STAIRS),
+                9 => default_state(BLOCK_OAK_SLAB),
+                n => 200 + n as u16,
+            })
+            .collect();
+        let iterations = 50usize;
+        let t = std::time::Instant::now();
+        let mut acc = 0u64;
+        for _ in 0..iterations {
+            let chunk = Chunk::from_states(0, 0, &states_in);
+            acc = acc.wrapping_add(chunk.non_air_count() as u64);
+        }
+        let from = t.elapsed();
+        let mut chunk = Chunk::from_states(0, 0, &states_in);
+        let t = std::time::Instant::now();
+        for round in 0..iterations {
+            for i in 0..4096usize {
+                let x = i % 16;
+                let z = (i / 16) % 16;
+                let y = (i / 256) % 16;
+                let state = states_in[(i + round) % states_in.len()];
+                if chunk.set_state(x, y, z, state) {
+                    acc = acc.wrapping_add(1);
+                }
+            }
+        }
+        let edits = t.elapsed();
+        println!(
+            "[PALETTE-CHUNK] {} from_states : {:.2} ms/op ; {} édititions set_state : {:.2} ms ({:.1} ns/édition), acc={acc}",
+            iterations,
+            from.as_secs_f64() * 1000.0 / iterations as f64,
+            iterations * 4096,
+            edits.as_secs_f64() * 1000.0,
+            edits.as_secs_f64() * 1e9 / (iterations * 4096) as f64,
+        );
     }
 }
