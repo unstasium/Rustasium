@@ -2,17 +2,21 @@
 //
 // Consomme `world::lod` (sélection de résolution, maillage grossier et cache)
 // et branche le rendu wgpu :
-//   · buffer vertex `LodVertex` compact (16 o : position f32×3 + couleur RGB
-//     unorm8×3 + lumière packée dans l'alpha unorm8) et buffer d'index u32 par
-//     colonne, créés à la demande ;
+//   · arène GPU partagée par toutes les colonnes LOD (`LodArena`) : un seul
+//     vertex buffer `LodVertex` compact (16 o : position f32×3 + couleur RGB
+//     unorm8×3 + lumière packée dans l'alpha unorm8) et un seul index buffer
+//     u32, avec free-list (`ArenaAllocator`) pour recycler les colonnes
+//     déchargées ou remplacées ;
 //   · sélection des colonnes chargées au-delà de la distance de rendu pleine
 //     résolution (`LodSettings`, `near_radius` élargi à `render_distance`
 //     pour ne jamais recouvrir les chunks pleine résolution) ;
 //   · budget de constructions par frame (évite les hoquets lors d'un
 //     déplacement rapide), élagage des colonnes déchargées ou hors rayon ;
-//   · culling frustum + brouillard, puis dessin d'un `draw_indexed` par
-//     colonne avec `instance = index de la colonne` (origines compactées dans
-//     un buffer storage mis à jour seulement quand la liste change).
+//   · culling frustum + brouillard, puis dessin groupé : un `multi_draw_indexed_indirect`
+//     (si `MULTI_DRAW_INDIRECT` + `INDIRECT_FIRST_INSTANCE`, comme les chunks
+//     opaques) ou un `draw_indexed` par colonne en repli, tous sur l'arène
+//     unique ; `instance = index de la colonne` (origines compactées dans un
+//     buffer storage mis à jour seulement quand la liste change).
 //
 // Colonnes lointaines (`distant`) : au-delà des chunks streamés, `sync`
 // demande les colonnes LOD du worldgen (`world::lod_worker`, pool de workers
@@ -46,9 +50,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use wgpu::util::DeviceExt;
-
-use crate::render::draw::Frustum;
+use crate::render::draw::{ArenaAlloc, ArenaAllocator, Frustum};
 use crate::world::lod::{LodMesh, LodSettings, LodStore, LodVertex};
 use crate::world::lod_worker::{
     DistantLodWorkers, LodJob, SubmitOutcome, DEFAULT_LOD_WORKERS,
@@ -216,11 +218,17 @@ pub fn create_pipeline(
     })
 }
 
-/// Buffers GPU d'une colonne LOD non vide.
-pub struct LodBuffers {
-    pub vertex_buffer: wgpu::Buffer,
-    pub index_buffer: wgpu::Buffer,
+/// Placement d'une colonne LOD dans l'arène GPU partagée (aucun buffer par
+/// colonne).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LodRange {
     pub index_count: u32,
+    /// Premier index dans l'index buffer de l'arène (indices u32).
+    pub first_index: u32,
+    /// Base des sommets dans le vertex buffer de l'arène (`offset / 16`).
+    pub base_vertex: i32,
+    pub vertex_alloc: ArenaAlloc,
+    pub index_alloc: ArenaAlloc,
 }
 
 /// Colonne LOD suivie par la couche GPU.
@@ -235,7 +243,234 @@ pub struct LodColumn {
     pub distant: bool,
     /// `None` = mesh vide (colonne gardée pour ne pas la reconstruire chaque
     /// frame tant que sa révision ne change pas).
-    pub buffers: Option<LodBuffers>,
+    pub buffers: Option<LodRange>,
+}
+
+/// Placements d'arène d'un mesh LOD (calcul pur, testable sans GPU).
+pub fn lod_range_for(
+    index_count: usize,
+    vertex_alloc: ArenaAlloc,
+    index_alloc: ArenaAlloc,
+) -> Option<LodRange> {
+    if index_count == 0 || vertex_alloc.used == 0 || index_alloc.used == 0 {
+        return None;
+    }
+    debug_assert_eq!(vertex_alloc.offset % LOD_VERTEX_STRIDE as u64, 0);
+    debug_assert_eq!(index_alloc.offset % 4, 0);
+    Some(LodRange {
+        index_count: index_count as u32,
+        first_index: (index_alloc.offset / 4) as u32,
+        base_vertex: (vertex_alloc.offset / LOD_VERTEX_STRIDE as u64) as i32,
+        vertex_alloc,
+        index_alloc,
+    })
+}
+
+/// Taille d'un sommet LOD côté GPU (`LodVertex`, 16 octets).
+const LOD_VERTEX_STRIDE: usize = std::mem::size_of::<LodVertex>();
+
+/// Arène GPU partagée par toutes les colonnes LOD : un vertex buffer et un
+/// index buffer uniques, agrandis par doublement et copiés intégralement
+/// (comme `OpaqueArena`). Les allocations sont recyclées par `ArenaAllocator`.
+pub struct LodArena {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    vertices: ArenaAllocator,
+    indices: ArenaAllocator,
+    growths: u64,
+}
+
+const LOD_ARENA_INITIAL_VERTEX_BYTES: u64 = 1 << 20;
+const LOD_ARENA_INITIAL_INDEX_BYTES: u64 = 1 << 19;
+
+impl LodArena {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let vertex_buffer = Self::create_buffer(
+            device,
+            "LOD Vertex Arena",
+            LOD_ARENA_INITIAL_VERTEX_BYTES,
+            wgpu::BufferUsages::VERTEX,
+        );
+        let index_buffer = Self::create_buffer(
+            device,
+            "LOD Index Arena",
+            LOD_ARENA_INITIAL_INDEX_BYTES,
+            wgpu::BufferUsages::INDEX,
+        );
+        let mut vertices = ArenaAllocator::default();
+        vertices.set_capacity(LOD_ARENA_INITIAL_VERTEX_BYTES);
+        let mut indices = ArenaAllocator::default();
+        indices.set_capacity(LOD_ARENA_INITIAL_INDEX_BYTES);
+        Self {
+            vertex_buffer,
+            index_buffer,
+            vertices,
+            indices,
+            growths: 0,
+        }
+    }
+
+    fn create_buffer(
+        device: &wgpu::Device,
+        label: &str,
+        size: u64,
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size.max(4),
+            usage: usage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub fn vertex_buffer(&self) -> &wgpu::Buffer {
+        &self.vertex_buffer
+    }
+
+    pub fn index_buffer(&self) -> &wgpu::Buffer {
+        &self.index_buffer
+    }
+
+    pub fn growths(&self) -> u64 {
+        self.growths
+    }
+
+    pub fn bytes(&self) -> (u64, u64, u64, u64) {
+        (
+            self.vertices.used(),
+            self.vertices.capacity(),
+            self.indices.used(),
+            self.indices.capacity(),
+        )
+    }
+
+    fn alloc_vertex(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, len: u64) -> ArenaAlloc {
+        let align = LOD_VERTEX_STRIDE as u64;
+        loop {
+            if let Some(alloc) = self.vertices.allocate(len, align) {
+                return alloc;
+            }
+            let required = self.vertices.required_capacity(len, align);
+            let capacity = required
+                .max(self.vertices.capacity().saturating_mul(2))
+                .next_power_of_two();
+            self.grow_vertex(device, queue, capacity);
+        }
+    }
+
+    fn alloc_index(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, len: u64) -> ArenaAlloc {
+        loop {
+            if let Some(alloc) = self.indices.allocate(len, 4) {
+                return alloc;
+            }
+            let required = self.indices.required_capacity(len, 4);
+            let capacity = required
+                .max(self.indices.capacity().saturating_mul(2))
+                .next_power_of_two();
+            self.grow_index(device, queue, capacity);
+        }
+    }
+
+    fn grow_vertex(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, capacity: u64) {
+        let new_buffer = Self::create_buffer(
+            device,
+            "LOD Vertex Arena (grown)",
+            capacity,
+            wgpu::BufferUsages::VERTEX,
+        );
+        Self::copy_growth(
+            device,
+            queue,
+            &self.vertex_buffer,
+            &new_buffer,
+            self.vertices.used(),
+        );
+        self.vertex_buffer = new_buffer;
+        self.vertices.set_capacity(capacity);
+        self.growths += 1;
+    }
+
+    fn grow_index(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, capacity: u64) {
+        let new_buffer = Self::create_buffer(
+            device,
+            "LOD Index Arena (grown)",
+            capacity,
+            wgpu::BufferUsages::INDEX,
+        );
+        Self::copy_growth(
+            device,
+            queue,
+            &self.index_buffer,
+            &new_buffer,
+            self.indices.used(),
+        );
+        self.index_buffer = new_buffer;
+        self.indices.set_capacity(capacity);
+        self.growths += 1;
+    }
+
+    fn copy_growth(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        old: &wgpu::Buffer,
+        new: &wgpu::Buffer,
+        bytes: u64,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("LOD Arena Growth Copy"),
+        });
+        encoder.copy_buffer_to_buffer(old, 0, new, 0, bytes);
+        queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    fn free_range(&mut self, range: LodRange) {
+        self.vertices.free(range.vertex_alloc);
+        self.indices.free(range.index_alloc);
+    }
+
+    /// Téléverse un mesh dans l'arène et retourne la colonne prête au dessin.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: ChunkKey,
+        revision: u64,
+        stride: u8,
+        mesh: &LodMesh,
+    ) -> LodColumn {
+        let range = if mesh.is_empty() {
+            None
+        } else {
+            let vertex_bytes = (mesh.vertices.len() * LOD_VERTEX_STRIDE) as u64;
+            let index_bytes = (mesh.indices.len() * std::mem::size_of::<u32>()) as u64;
+            let vertex_alloc = self.alloc_vertex(device, queue, vertex_bytes);
+            let index_alloc = self.alloc_index(device, queue, index_bytes);
+            queue.write_buffer(
+                &self.vertex_buffer,
+                vertex_alloc.offset,
+                bytemuck::cast_slice(&mesh.vertices),
+            );
+            queue.write_buffer(
+                &self.index_buffer,
+                index_alloc.offset,
+                bytemuck::cast_slice(&mesh.indices),
+            );
+            lod_range_for(mesh.indices.len(), vertex_alloc, index_alloc)
+        };
+        LodColumn {
+            key,
+            revision,
+            stride,
+            min_y: mesh.min_y,
+            max_y: mesh.max_y,
+            distant: false,
+            buffers: range,
+        }
+    }
 }
 
 /// Budget maximal de colonnes examinées par frame lors du balayage des
@@ -369,6 +604,8 @@ pub struct LodLayer {
     /// Tampons réutilisés entre frames (évite les allocations de `sync`).
     doomed_scratch: Vec<ChunkKey>,
     candidates_scratch: Vec<(i64, ChunkKey, u8, u64)>,
+    /// Arène GPU unique (créée au premier `sync` avec le device).
+    arena: Option<LodArena>,
 }
 
 impl Default for LodLayer {
@@ -404,6 +641,7 @@ impl LodLayer {
             loaded_scan_pending: false,
             doomed_scratch: Vec::new(),
             candidates_scratch: Vec::new(),
+            arena: None,
         }
     }
 
@@ -433,10 +671,73 @@ impl LodLayer {
         self.drawn_triangles = 0;
     }
 
-        /// Colonne à l'index de l'ordre stable (correspond à `instance_index`).
+    /// Remplace ou insère une colonne en libérant l'ancienne allocation
+    /// d'arène (si elle existait).
+    fn insert_column(&mut self, key: ChunkKey, column: LodColumn) {
+        if let Some(old) = self.columns.insert(key, column) {
+            if let (Some(range), Some(arena)) = (old.buffers, self.arena.as_mut()) {
+                arena.free_range(range);
+            }
+        }
+    }
+
+    /// Retire une colonne et rend ses plages à l'arène.
+    fn remove_column(&mut self, key: ChunkKey) -> Option<LodColumn> {
+        let old = self.columns.remove(&key)?;
+        if let (Some(range), Some(arena)) = (old.buffers, self.arena.as_mut()) {
+            arena.free_range(range);
+        }
+        Some(old)
+    }
+
+    /// Buffers GPU de l'arène (vertex, index), si l'arène a déjà été créée.
+    pub fn arena_buffers(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer)> {
+        self.arena
+            .as_ref()
+            .map(|arena| (arena.vertex_buffer(), arena.index_buffer()))
+    }
+
+    /// Statistiques de l'arène LOD : `(sommets utilisés, capacité sommets,
+    /// indices utilisés, capacité indices, croissance)`.
+    pub fn arena_stats(&self) -> (u64, u64, u64, u64, u64) {
+        match &self.arena {
+            Some(arena) => {
+                let (vu, vc, iu, ic) = arena.bytes();
+                (vu, vc, iu, ic, arena.growths())
+            }
+            None => (0, 0, 0, 0, 0),
+        }
+    }
+
+    /// Placement d'arène d'une colonne visible (index d'ordre stable).
+    pub fn range_at(&self, order_index: usize) -> Option<LodRange> {
+        let key = self.order.get(order_index)?;
+        self.columns.get(key)?.buffers
+    }
+
+    /// Colonne à l'index de l'ordre stable (correspond à `instance_index`).
     pub fn column_at(&self, order_index: usize) -> Option<&LodColumn> {
         let key = self.order.get(order_index)?;
         self.columns.get(key)
+    }
+
+    /// Construit les arguments `draw_indexed_indirect` des colonnes visibles :
+    /// `[index_count, 1, first_index, base_vertex, first_instance]`. Utilise
+    /// l'index d'ordre stable comme `instance_index` (origine de colonne).
+    pub fn build_indirect_args(&self, out: &mut Vec<[u32; 5]>) {
+        out.clear();
+        for &order_index in &self.visible {
+            let Some(range) = self.range_at(order_index) else {
+                continue;
+            };
+            out.push([
+                range.index_count,
+                1,
+                range.first_index,
+                range.base_vertex as u32,
+                order_index as u32,
+            ]);
+        }
     }
 
     /// Synchronise les colonnes LOD depuis les chunks **déjà chargés** du
@@ -453,6 +754,9 @@ impl LodLayer {
         render_distance: i32,
         budget: usize,
     ) -> usize {
+        if self.arena.is_none() {
+            self.arena = Some(LodArena::new(device));
+        }
         let settings = effective_settings(self.settings, render_distance);
         let center = (
             (camera_pos[0].floor() as i32).div_euclid(16),
@@ -515,7 +819,7 @@ impl LodLayer {
             }));
             if !doomed.is_empty() {
                 for &key in &doomed {
-                    self.columns.remove(&key);
+                    self.remove_column(key);
                 }
                 self.order_dirty = true;
             }
@@ -553,16 +857,18 @@ impl LodLayer {
                 let Some(mesh) = world.build_lod_column(key, stride, revision) else {
                     continue;
                 };
-                let column = upload_column(device, key, &mesh);
-                if let Some(buffers) = &column.buffers {
-                    self.uploaded_bytes += (mesh.vertices.len()
-                        * std::mem::size_of::<LodVertex>()
+                let mut column = {
+                    let arena = self.arena.as_mut().expect("arène LOD initialisée");
+                    arena.upload(device, queue, key, mesh.revision, mesh.stride, &mesh)
+                };
+                column.distant = false;
+                if column.buffers.is_some() {
+                    self.uploaded_bytes += (mesh.vertices.len() * LOD_VERTEX_STRIDE
                         + mesh.indices.len() * std::mem::size_of::<u32>())
                         as u64;
                     self.uploaded_columns += 1;
-                    let _ = buffers;
                 }
-                self.columns.insert(key, column);
+                self.insert_column(key, column);
                 self.order_dirty = true;
                 built += 1;
             }
@@ -666,16 +972,18 @@ impl LodLayer {
             let Some(mesh) = self.store.get(key, revision) else {
                 continue; // évincé faute de budget mémoire : sera redemandé
             };
-            let mut column = upload_column(device, key, &mesh);
-            if let Some(buffers) = &column.buffers {
-                self.uploaded_bytes += (mesh.vertices.len() * std::mem::size_of::<LodVertex>()
+            let mut column = {
+                let arena = self.arena.as_mut().expect("arène LOD initialisée");
+                arena.upload(device, queue, key, revision, stride, &mesh)
+            };
+            if column.buffers.is_some() {
+                self.uploaded_bytes += (mesh.vertices.len() * LOD_VERTEX_STRIDE
                     + mesh.indices.len() * std::mem::size_of::<u32>())
                     as u64;
                 self.uploaded_columns += 1;
-                let _ = buffers;
             }
             column.distant = true;
-            self.columns.insert(key, column);
+            self.insert_column(key, column);
             self.order_dirty = true;
             self.distant_built += 1;
             built += 1;
@@ -824,38 +1132,6 @@ impl LodLayer {
     }
 }
 
-/// Crée les buffers GPU d'une colonne LOD (vide → aucun buffer).
-pub fn upload_column(device: &wgpu::Device, key: ChunkKey, mesh: &LodMesh) -> LodColumn {
-    let buffers = if mesh.is_empty() {
-        None
-    } else {
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("LOD Vertex Buffer"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("LOD Index Buffer"),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        Some(LodBuffers {
-            vertex_buffer,
-            index_buffer,
-            index_count: mesh.indices.len() as u32,
-        })
-    };
-    LodColumn {
-        key,
-        revision: mesh.revision,
-        stride: mesh.stride,
-        min_y: mesh.min_y,
-        max_y: mesh.max_y,
-        distant: false,
-        buffers,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,6 +1273,64 @@ mod tests {
     }
 
     #[test]
+    fn arguments_indirects_et_ranges_d_arene() {
+        let vertex = ArenaAlloc {
+            offset: 64,
+            capacity: 160,
+            used: 160,
+        };
+        let index = ArenaAlloc {
+            offset: 20,
+            capacity: 24,
+            used: 24,
+        };
+        let range = lod_range_for(6, vertex, index).expect("mesh non vide");
+        assert_eq!(range.index_count, 6);
+        assert_eq!(range.first_index, 5);
+        assert_eq!(range.base_vertex, 4);
+        assert!(lod_range_for(0, vertex, index).is_none(), "mesh vide → aucun range");
+
+        let mut layer = LodLayer::new();
+        layer.columns.insert(
+            (0, 0),
+            LodColumn {
+                key: (0, 0),
+                revision: 1,
+                stride: 2,
+                min_y: 0.0,
+                max_y: 10.0,
+                distant: false,
+                buffers: Some(range),
+            },
+        );
+        // Colonne sans géométrie : ignorée par la liste d'arguments.
+        layer.columns.insert(
+            (1, 0),
+            LodColumn {
+                key: (1, 0),
+                revision: 1,
+                stride: 2,
+                min_y: 0.0,
+                max_y: 0.0,
+                distant: false,
+                buffers: None,
+            },
+        );
+        layer.order = vec![(0, 0), (1, 0)];
+        layer.visible = vec![0, 1];
+        let mut args = Vec::new();
+        layer.build_indirect_args(&mut args);
+        assert_eq!(args, vec![[6, 1, 5, 4, 0]]);
+        let mut empty = Vec::new();
+        layer.build_indirect_args(&mut empty);
+        assert_eq!(empty, vec![[6, 1, 5, 4, 0]]);
+        assert_eq!(layer.range_at(0), Some(range));
+        assert!(layer.range_at(1).is_none());
+        assert!(layer.arena_buffers().is_none(), "pas encore d'arène sans device");
+        assert_eq!(layer.arena_stats(), (0, 0, 0, 0, 0));
+    }
+
+    #[test]
     fn couche_vide_et_culling_sans_gpu() {
         let mut layer = LodLayer::new();
         assert!(layer.is_empty());
@@ -1040,6 +1374,17 @@ impl super::Renderer {
     /// Colonnes LOD actuellement en mémoire GPU.
     pub fn lod_column_count(&self) -> usize {
         self.lod_layer.len()
+    }
+
+    /// Nombre de draw calls LOD émis à la dernière frame (1 en multi-draw).
+    pub fn lod_draw_calls_last_frame(&self) -> usize {
+        self.lod_draws_last_frame
+    }
+
+    /// Statistiques de l'arène LOD : `(sommets utilisés, capacité sommets,
+    /// indices utilisés, capacité indices, croissances)`.
+    pub fn lod_arena_stats(&self) -> (u64, u64, u64, u64, u64) {
+        self.lod_layer.arena_stats()
     }
 
     /// Synchronise les buffers GPU de la couche LOD depuis les chunks déjà

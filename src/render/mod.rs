@@ -356,6 +356,11 @@ pub struct Renderer {
     multi_draw_indirect: bool,
     opaque_indirect_buffer: wgpu::Buffer,
     opaque_indirect_args: Vec<[u32; 5]>,
+    // Arguments indirects de la couche LOD (arène unique, un draw groupé).
+    lod_indirect_buffer: wgpu::Buffer,
+    lod_indirect_args: Vec<[u32; 5]>,
+    // Nombre de draw calls LOD émis à la dernière frame (1 en multi-draw).
+    lod_draws_last_frame: usize,
     // Scratch de compactage des indices opaques (u32 mesher → u16 section).
     opaque_index_scratch: Vec<u16>,
     // Scratch des plages de draw opaques (une seule sauf section > 65 536 sommets).
@@ -1013,6 +1018,12 @@ impl Renderer {
             usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lod_indirect_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("LOD Indirect Args"),
+            size: 20 * 1024,
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let gpu_query = if std::env::var("MC_GPU_TIMER").is_ok()
             && device.features().contains(wgpu::Features::TIMESTAMP_QUERY)
@@ -1087,6 +1098,9 @@ impl Renderer {
             multi_draw_indirect,
             opaque_indirect_buffer,
             opaque_indirect_args: Vec::new(),
+            lod_indirect_buffer,
+            lod_indirect_args: Vec::new(),
+            lod_draws_last_frame: 0,
             opaque_index_scratch: Vec::new(),
             opaque_range_scratch: Vec::new(),
             sync_scratch: Vec::new(),

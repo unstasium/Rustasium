@@ -1090,27 +1090,52 @@ impl Renderer {
                 // dédié. Chaque colonne porte son origine dans le buffer
                 // storage via `instance_index = index d'ordre`.
                 if !self.lod_layer.visible().is_empty() {
-                    render_pass.set_pipeline(&self.lod_pipeline);
-                    render_pass.set_bind_group(0, &self.lod_bind_group, &[]);
-                    render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
-                    for &order_index in self.lod_layer.visible() {
-                        let Some(column) = self.lod_layer.column_at(order_index) else {
-                            continue;
-                        };
-                        let Some(buffers) = &column.buffers else {
-                            continue;
-                        };
-                        render_pass.set_vertex_buffer(0, buffers.vertex_buffer.slice(..));
-                        render_pass.set_index_buffer(
-                            buffers.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        let instance = order_index as u32;
-                        render_pass.draw_indexed(
-                            0..buffers.index_count,
-                            0,
-                            instance..instance + 1,
-                        );
+                    if let Some((lod_vb, lod_ib)) = self.lod_layer.arena_buffers() {
+                        render_pass.set_pipeline(&self.lod_pipeline);
+                        render_pass.set_bind_group(0, &self.lod_bind_group, &[]);
+                        render_pass.set_bind_group(1, &self.lightmap.bind_group, &[]);
+                        render_pass.set_vertex_buffer(0, lod_vb.slice(..));
+                        render_pass
+                            .set_index_buffer(lod_ib.slice(..), super::lod_render::LOD_INDEX_FORMAT);
+                        if self.multi_draw_indirect {
+                            self.lod_layer.build_indirect_args(&mut self.lod_indirect_args);
+                            if !self.lod_indirect_args.is_empty() {
+                                Renderer::reserve_indirect_args(
+                                    &self.device,
+                                    &mut self.lod_indirect_buffer,
+                                    self.lod_indirect_args.len(),
+                                );
+                                self.queue.write_buffer(
+                                    &self.lod_indirect_buffer,
+                                    0,
+                                    bytemuck::cast_slice(&self.lod_indirect_args),
+                                );
+                                render_pass.multi_draw_indexed_indirect(
+                                    &self.lod_indirect_buffer,
+                                    0,
+                                    self.lod_indirect_args.len() as u32,
+                                );
+                                self.lod_draws_last_frame = 1;
+                            } else {
+                                self.lod_draws_last_frame = 0;
+                            }
+                        } else {
+                            let mut calls = 0usize;
+                            for &order_index in self.lod_layer.visible() {
+                                let Some(range) = self.lod_layer.range_at(order_index) else {
+                                    continue;
+                                };
+                                let instance = order_index as u32;
+                                render_pass.draw_indexed(
+                                    range.first_index
+                                        ..range.first_index + range.index_count,
+                                    range.base_vertex,
+                                    instance..instance + 1,
+                                );
+                                calls += 1;
+                            }
+                            self.lod_draws_last_frame = calls;
+                        }
                     }
                 }
             }

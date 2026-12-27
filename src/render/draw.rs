@@ -653,7 +653,7 @@ impl ArenaAllocator {
         self.free.clear();
     }
 
-    fn set_capacity(&mut self, capacity: u64) {
+    pub(crate) fn set_capacity(&mut self, capacity: u64) {
         self.capacity = capacity;
     }
 
@@ -742,7 +742,7 @@ impl ArenaAllocator {
     }
 
     /// Capacité nécessaire pour ajouter `len` octets en fin de zone utilisée.
-    fn required_capacity(&self, len: u64, align: u64) -> u64 {
+    pub(crate) fn required_capacity(&self, len: u64, align: u64) -> u64 {
         let align = align.max(1);
         self.used.div_ceil(align) * align + len
     }

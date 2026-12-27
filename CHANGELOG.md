@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### Moteur : arène GPU unique et multi-draw indirect pour la couche LOD lointaine
+- **Arène LOD partagée** (`render/lod_render.rs`) : `LodArena` (vertex + index
+  uniques, `ArenaAllocator` avec free-list, croissance par doublement avec
+  copie GPU) remplace les deux buffers créés par colonne ; chaque colonne ne
+  conserve que son `LodRange` (`first_index`, `base_vertex`, allocations
+  libérées au déchargement/remplacement) et les téléversements écrivent
+  directement dans l'arène (`queue.write_buffer` à l'offset alloué).
+- **Dessin groupé** (`render/passes.rs`, `render/mod.rs`) : les colonnes
+  visibles sont dessinées sur l'arène unique avec `multi_draw_indexed_indirect`
+  (arguments `index_count, 1, first_index, base_vertex, instance = index
+  d'ordre`) quand `MULTI_DRAW_INDIRECT` + `INDIRECT_FIRST_INSTANCE` sont
+  disponibles, sinon repli `draw_indexed` par colonne sans changement de
+  buffers ; le nombre de draws LOD est exposé (`lod_draw_calls_last_frame`)
+  avec les statistiques d'arène (`lod_arena_stats`). Le nombre de draw calls
+  passe de jusqu'à 8192 à 1 sur GPU compatible, sans changer le rendu.
+- **Tests** : `arguments_indirects_et_ranges_d_arene` (offset → `first_index`/
+  `base_vertex`, colonne vide ignorée, args indirects exacts), 8 tests
+  `render::lod_render` verts.
+
 ### Ocelot : particules de confiance (événements 40/41)
 - **`Ocelot.mobInteract`** (`entity/breeding.rs`) : après un poisson cru/cuit
   consommé, tirage 1/3 → `Trusting=true` + `spawnTrustingParticles(true)`
