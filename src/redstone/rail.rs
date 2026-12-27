@@ -23,9 +23,23 @@
 //     (`MinecartTNT` → amorçage, wagonnet à entonnoir → désactivation, etc.,
 //     côté intégration).
 //
-// `rail` simple : aucun comportement. La forme n'est pas recalculée
-// automatiquement (pas de `RailState`/connexions) : les états posés par le
-// moteur sont conservés.
+// Les quatre rails (`rail`, `powered_rail`, `detector_rail`, `activator_rail`)
+// portent le portage complet de `BaseRailBlock`/`RailBlock`/`RailState` :
+//   - `getStateForPlacement` (côté app) : axe selon la direction du joueur ;
+//   - `onPlace` → `updateState(..., true)` → `RailState.place(true, …)` :
+//     la forme suit les connexions voisines (droite, courbe, pente
+//     ascendante), avec propagation de la forme aux rails voisins ;
+//   - `neighborChanged` : suppression + butin (`dropResources`) si le support
+//     manque (dessous, ou côté de la pente ascendante), sinon `updateState`
+//     spécifique au type (`RailBlock.updateState` recalcule la forme d'un
+//     carrefour à 3 connexions si la source est un émetteur ; rails
+//     propulsé/activateur mettent à jour `powered` ; le rail détecteur ne
+//     change pas de forme sur voisinage, comme la source Java) ;
+//   - `isStraight` : seuls les rails simples courbent (les trois autres
+//     gardent des formes droites/ascendantes).
+// Écart documenté : `BaseRailBlock.updateShape` (tick d'eau du waterlogged)
+// n'est pas planifié ici ; `canSupportRigidBlock` utilise la forme de
+// collision réelle (`shape_update::can_support_rigid_block`).
 use super::dir::offset;
 use super::power::is_receiving_power;
 use super::props::{prop_bool, with_bool};
@@ -232,6 +246,10 @@ fn check_pressed(
     pos: Pos,
     state: u16,
 ) -> bool {
+    // `DetectorRailBlock.checkPressed` : `if (this.canSurvive(...))`.
+    if should_be_removed(world, pos, shape_of(state)) {
+        return false;
+    }
     let occupied = world.minecart_on_rail(pos);
     let powered = prop_bool(state, "powered").unwrap_or(false);
     let mut changed = false;
@@ -307,4 +325,494 @@ pub fn rail_shape(world: &impl RedstoneWorld, pos: Pos) -> Option<&'static str> 
         return None;
     }
     Some(shape_of(state))
+}
+
+// ── `BaseRailBlock` / `RailState` : formes et connexions ────────────────────
+
+/// Les quatre blocs de rail (`BlockTags.RAILS` + `BaseRailBlock`).
+fn is_rail_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Rail | Kind::PoweredRail | Kind::DetectorRail | Kind::ActivatorRail
+    )
+}
+
+fn is_rail_state(world: &impl RedstoneWorld, state: u16) -> bool {
+    is_rail_kind(registry::kind(world.block_id(state)))
+}
+
+fn kind_of_state(world: &impl RedstoneWorld, state: u16) -> Kind {
+    registry::kind(world.block_id(state))
+}
+
+/// Vrai si `kind` est droit (`PoweredRailBlock`/`DetectorRailBlock`/
+/// `ActivatorRailBlock` : `isStraight = true`, seul `RailBlock` courbe).
+fn is_straight_kind(kind: Kind) -> bool {
+    matches!(kind, Kind::PoweredRail | Kind::DetectorRail | Kind::ActivatorRail)
+}
+
+fn north_of(pos: Pos) -> Pos {
+    (pos.0, pos.1, pos.2 - 1)
+}
+fn south_of(pos: Pos) -> Pos {
+    (pos.0, pos.1, pos.2 + 1)
+}
+fn west_of(pos: Pos) -> Pos {
+    (pos.0 - 1, pos.1, pos.2)
+}
+fn east_of(pos: Pos) -> Pos {
+    (pos.0 + 1, pos.1, pos.2)
+}
+fn above(pos: Pos) -> Pos {
+    (pos.0, pos.1 + 1, pos.2)
+}
+
+/// `RailState` : connexions et forme d'un rail.
+#[derive(Clone, Debug)]
+struct RailState {
+    pos: Pos,
+    state: u16,
+    is_straight: bool,
+    connections: Vec<Pos>,
+}
+
+impl RailState {
+    fn new(world: &impl RedstoneWorld, pos: Pos, state: u16) -> Self {
+        let is_straight = is_straight_kind(kind_of_state(world, state));
+        let shape = shape_of(state);
+        let mut rs = Self {
+            pos,
+            state,
+            is_straight,
+            connections: Vec::new(),
+        };
+        rs.update_connections(shape);
+        rs
+    }
+
+    /// `RailState.updateConnections`.
+    fn update_connections(&mut self, shape: &str) {
+        self.connections.clear();
+        match shape {
+            "north_south" => {
+                self.connections.push(north_of(self.pos));
+                self.connections.push(south_of(self.pos));
+            }
+            "east_west" => {
+                self.connections.push(west_of(self.pos));
+                self.connections.push(east_of(self.pos));
+            }
+            "ascending_east" => {
+                self.connections.push(west_of(self.pos));
+                self.connections.push(above(east_of(self.pos)));
+            }
+            "ascending_west" => {
+                self.connections.push(above(west_of(self.pos)));
+                self.connections.push(east_of(self.pos));
+            }
+            "ascending_north" => {
+                self.connections.push(above(north_of(self.pos)));
+                self.connections.push(south_of(self.pos));
+            }
+            "ascending_south" => {
+                self.connections.push(north_of(self.pos));
+                self.connections.push(above(south_of(self.pos)));
+            }
+            "south_east" => {
+                self.connections.push(east_of(self.pos));
+                self.connections.push(south_of(self.pos));
+            }
+            "south_west" => {
+                self.connections.push(west_of(self.pos));
+                self.connections.push(south_of(self.pos));
+            }
+            "north_west" => {
+                self.connections.push(west_of(self.pos));
+                self.connections.push(north_of(self.pos));
+            }
+            "north_east" => {
+                self.connections.push(east_of(self.pos));
+                self.connections.push(north_of(self.pos));
+            }
+            _ => {}
+        }
+    }
+
+    fn has_connection(&self, pos: Pos) -> bool {
+        self.connections
+            .iter()
+            .any(|c| c.0 == pos.0 && c.2 == pos.2)
+    }
+
+    /// `RailState.connectsTo(other)`.
+    fn connects_to(&self, other: &RailState) -> bool {
+        self.has_connection(other.pos)
+    }
+
+    /// `RailState.canConnectTo(other)`.
+    fn can_connect_to(&self, other: &RailState) -> bool {
+        self.connects_to(other) || self.connections.len() != 2
+    }
+
+    /// `RailState.hasRail`.
+    fn has_rail(world: &impl RedstoneWorld, pos: Pos) -> bool {
+        is_rail_state(world, world.get_state(pos))
+            || is_rail_state(world, world.get_state(above(pos)))
+            || is_rail_state(world, world.get_state((pos.0, pos.1 - 1, pos.2)))
+    }
+
+    /// `RailState.getRail` : rail à `pos`, sinon au-dessus, sinon en dessous.
+    fn get_rail(world: &impl RedstoneWorld, pos: Pos) -> Option<RailState> {
+        let state = world.get_state(pos);
+        if is_rail_state(world, state) {
+            return Some(RailState::new(world, pos, state));
+        }
+        let up = above(pos);
+        let state = world.get_state(up);
+        if is_rail_state(world, state) {
+            return Some(RailState::new(world, up, state));
+        }
+        let down = (pos.0, pos.1 - 1, pos.2);
+        let state = world.get_state(down);
+        if is_rail_state(world, state) {
+            return Some(RailState::new(world, down, state));
+        }
+        None
+    }
+
+    /// `RailState.removeSoftConnections`.
+    fn remove_soft_connections(&mut self, world: &impl RedstoneWorld) {
+        let mut i = 0;
+        while i < self.connections.len() {
+            let conn = self.connections[i];
+            match Self::get_rail(world, conn) {
+                Some(other) if other.connects_to(self) => {
+                    self.connections[i] = other.pos;
+                    i += 1;
+                }
+                _ => {
+                    self.connections.remove(i);
+                }
+            }
+        }
+    }
+
+    /// `RailState.hasNeighborRail`.
+    fn has_neighbor_rail(world: &impl RedstoneWorld, pos: Pos, this: &RailState) -> bool {
+        match Self::get_rail(world, pos) {
+            None => false,
+            Some(mut other) => {
+                other.remove_soft_connections(world);
+                other.can_connect_to(this)
+            }
+        }
+    }
+
+    /// `RailState.countPotentialConnections`.
+    fn count_potential_connections(&self, world: &impl RedstoneWorld) -> i32 {
+        let mut i = 0;
+        for p in [
+            north_of(self.pos),
+            south_of(self.pos),
+            west_of(self.pos),
+            east_of(self.pos),
+        ] {
+            if Self::has_rail(world, p) {
+                i += 1;
+            }
+        }
+        i
+    }
+
+    /// `RailState.connectTo(other)` : ajoute `other` aux connexions et recalcule
+    /// la forme en conséquence.
+    fn connect_to(
+        &mut self,
+        world: &mut impl RedstoneWorld,
+        pending: &mut Pending,
+        other_pos: Pos,
+    ) {
+        self.connections.push(other_pos);
+        let n = north_of(self.pos);
+        let s = south_of(self.pos);
+        let w = west_of(self.pos);
+        let e = east_of(self.pos);
+        let flag = self.has_connection(n);
+        let flag1 = self.has_connection(s);
+        let flag2 = self.has_connection(w);
+        let flag3 = self.has_connection(e);
+        let mut railshape: Option<&'static str> = None;
+        if flag || flag1 {
+            railshape = Some("north_south");
+        }
+        if flag2 || flag3 {
+            railshape = Some("east_west");
+        }
+        if !self.is_straight {
+            if flag1 && flag3 && !flag && !flag2 {
+                railshape = Some("south_east");
+            }
+            if flag1 && flag2 && !flag && !flag3 {
+                railshape = Some("south_west");
+            }
+            if flag && flag2 && !flag1 && !flag3 {
+                railshape = Some("north_west");
+            }
+            if flag && flag3 && !flag1 && !flag2 {
+                railshape = Some("north_east");
+            }
+        }
+        if railshape == Some("north_south") {
+            if is_rail_state(world, world.get_state(above(n))) {
+                railshape = Some("ascending_north");
+            }
+            if is_rail_state(world, world.get_state(above(s))) {
+                railshape = Some("ascending_south");
+            }
+        }
+        if railshape == Some("east_west") {
+            if is_rail_state(world, world.get_state(above(e))) {
+                railshape = Some("ascending_east");
+            }
+            if is_rail_state(world, world.get_state(above(w))) {
+                railshape = Some("ascending_west");
+            }
+        }
+        let shape = railshape.unwrap_or("north_south");
+        if let Some(next) = super::props::with_str(self.state, "shape", shape) {
+            self.state = next;
+        }
+        self.update_connections(shape);
+        set_state_notify(world, pending, self.pos, self.state);
+    }
+
+    /// `RailState.place` : recalcule la forme d'après les voisins, l'écrit si
+    /// besoin (ou si `force`) et propage aux rails connectés.
+    fn place(
+        &mut self,
+        world: &mut impl RedstoneWorld,
+        pending: &mut Pending,
+        powered: bool,
+        force: bool,
+        initial_shape: &'static str,
+    ) {
+        let n = north_of(self.pos);
+        let s = south_of(self.pos);
+        let w = west_of(self.pos);
+        let e = east_of(self.pos);
+        let flag = Self::has_neighbor_rail(world, n, self);
+        let flag1 = Self::has_neighbor_rail(world, s, self);
+        let flag2 = Self::has_neighbor_rail(world, w, self);
+        let flag3 = Self::has_neighbor_rail(world, e, self);
+        let mut railshape: Option<&'static str> = None;
+        let flag4 = flag || flag1;
+        let flag5 = flag2 || flag3;
+        if flag4 && !flag5 {
+            railshape = Some("north_south");
+        }
+        if flag5 && !flag4 {
+            railshape = Some("east_west");
+        }
+        let flag6 = flag1 && flag3;
+        let flag7 = flag1 && flag2;
+        let flag8 = flag && flag3;
+        let flag9 = flag && flag2;
+        if !self.is_straight {
+            if flag6 && !flag && !flag2 {
+                railshape = Some("south_east");
+            }
+            if flag7 && !flag && !flag3 {
+                railshape = Some("south_west");
+            }
+            if flag9 && !flag1 && !flag3 {
+                railshape = Some("north_west");
+            }
+            if flag8 && !flag1 && !flag2 {
+                railshape = Some("north_east");
+            }
+        }
+        if railshape.is_none() {
+            if flag4 && flag5 {
+                railshape = Some(initial_shape);
+            } else if flag4 {
+                railshape = Some("north_south");
+            } else if flag5 {
+                railshape = Some("east_west");
+            }
+            if !self.is_straight {
+                if powered {
+                    if flag6 {
+                        railshape = Some("south_east");
+                    }
+                    if flag7 {
+                        railshape = Some("south_west");
+                    }
+                    if flag8 {
+                        railshape = Some("north_east");
+                    }
+                    if flag9 {
+                        railshape = Some("north_west");
+                    }
+                } else {
+                    if flag9 {
+                        railshape = Some("north_west");
+                    }
+                    if flag8 {
+                        railshape = Some("north_east");
+                    }
+                    if flag7 {
+                        railshape = Some("south_west");
+                    }
+                    if flag6 {
+                        railshape = Some("south_east");
+                    }
+                }
+            }
+        }
+        if railshape == Some("north_south") {
+            if is_rail_state(world, world.get_state(above(n))) {
+                railshape = Some("ascending_north");
+            }
+            if is_rail_state(world, world.get_state(above(s))) {
+                railshape = Some("ascending_south");
+            }
+        }
+        if railshape == Some("east_west") {
+            if is_rail_state(world, world.get_state(above(e))) {
+                railshape = Some("ascending_east");
+            }
+            if is_rail_state(world, world.get_state(above(w))) {
+                railshape = Some("ascending_west");
+            }
+        }
+        let shape = railshape.unwrap_or(initial_shape);
+        self.update_connections(shape);
+        if let Some(next) = super::props::with_str(self.state, "shape", shape) {
+            self.state = next;
+        }
+        if force || world.get_state(self.pos) != self.state {
+            set_state_notify(world, pending, self.pos, self.state);
+            let conns = self.connections.clone();
+            for conn in conns {
+                if let Some(mut other) = Self::get_rail(world, conn) {
+                    other.remove_soft_connections(world);
+                    if other.can_connect_to(self) {
+                        other.connect_to(world, pending, self.pos);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `BaseRailBlock.updateDir` : `(new RailState).place(hasNeighborSignal,
+/// movedByPiston, shape).getState()`.
+fn update_dir(
+    world: &mut impl RedstoneWorld,
+    pending: &mut Pending,
+    pos: Pos,
+    state: u16,
+    force: bool,
+) -> u16 {
+    let initial = shape_of(state);
+    let powered = is_receiving_power(world, pos);
+    let mut rs = RailState::new(world, pos, state);
+    rs.place(world, pending, powered, force, initial);
+    rs.state
+}
+
+/// `BaseRailBlock.shouldBeRemoved`.
+fn should_be_removed(world: &impl RedstoneWorld, pos: Pos, shape: &str) -> bool {
+    let below = (pos.0, pos.1 - 1, pos.2);
+    if !world.supports_rail(below) {
+        return true;
+    }
+    match shape {
+        "ascending_east" => !world.supports_rail(east_of(pos)),
+        "ascending_west" => !world.supports_rail(west_of(pos)),
+        "ascending_north" => !world.supports_rail(north_of(pos)),
+        "ascending_south" => !world.supports_rail(south_of(pos)),
+        _ => false,
+    }
+}
+
+/// `BaseRailBlock.onPlace`/`neighborChanged` pour les quatre rails.
+///
+/// `source` vaut `pos` (ou `None`) quand le bloc vient d'être posé/édité
+/// (`onPlace` Vanilla) ; sinon c'est la position du voisin dont le changement a
+/// déclenché `neighborChanged`.
+pub(crate) fn rail_neighbor_update(
+    world: &mut impl RedstoneWorld,
+    ticks: &mut RedstoneTicks,
+    pending: &mut Pending,
+    pos: Pos,
+    state: u16,
+    source: Option<Pos>,
+) {
+    let kind = kind_of_state(world, state);
+    if !is_rail_kind(kind) {
+        return;
+    }
+    let on_place = match source {
+        None => true,
+        Some(src) => src == pos,
+    };
+    if on_place {
+        // `BaseRailBlock.onPlace` → `updateState(state, level, pos, true)` :
+        // `updateDir` puis, si le rail est droit, `neighborChanged` sur lui-même.
+        let updated = update_dir(world, pending, pos, state, true);
+        let current = {
+            let s = world.get_state(pos);
+            if is_rail_state(world, s) {
+                s
+            } else {
+                updated
+            }
+        };
+        if is_straight_kind(kind) {
+            if should_be_removed(world, pos, shape_of(current)) {
+                world.drop_block_resources(pos, current);
+                set_state_notify(world, pending, pos, 0);
+                return;
+            }
+            match kind {
+                Kind::PoweredRail | Kind::ActivatorRail => {
+                    powered_neighbor_update(world, pending, pos, current)
+                }
+                Kind::DetectorRail => {
+                    // `DetectorRailBlock.onPlace` : `updateState` puis
+                    // `checkPressed`.
+                    check_pressed(world, ticks, pending, pos, current);
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    // `BaseRailBlock.neighborChanged`.
+    if should_be_removed(world, pos, shape_of(state)) {
+        world.drop_block_resources(pos, state);
+        set_state_notify(world, pending, pos, 0);
+        return;
+    }
+    match kind {
+        Kind::Rail => {
+            // `RailBlock.updateState(state, level, pos, block)` : recalcule la
+            // forme d'un carrefour à 3 connexions si la source est un émetteur.
+            let src = source.unwrap_or(pos);
+            let src_state = world.get_state(src);
+            if registry::emits(kind_of_state(world, src_state)) {
+                let rs = RailState::new(world, pos, state);
+                if rs.count_potential_connections(world) == 3 {
+                    let _ = update_dir(world, pending, pos, state, false);
+                }
+            }
+        }
+        Kind::PoweredRail | Kind::ActivatorRail => {
+            powered_neighbor_update(world, pending, pos, state)
+        }
+        Kind::DetectorRail => {}
+        _ => {}
+    }
 }

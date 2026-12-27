@@ -731,6 +731,13 @@ fn support_center_face(dir: Dir, neighbor: u16) -> bool {
     )
 }
 
+/// `BaseRailBlock.canSurvive`/`shouldBeRemoved` : `canSupportRigidBlock(level,
+/// pos)` = face supérieure `SupportType.RIGID` de l'état `state`
+/// (`BlockState.isFaceSturdy(..., Direction.UP, SupportType.RIGID)`).
+pub fn can_support_rigid_block(state: u16) -> bool {
+    support_rigid_face(Dir::Up, state)
+}
+
 /// `SupportType.RIGID` : la bordure de 2/16 autour de la face est couverte.
 fn support_rigid_face(dir: Dir, neighbor: u16) -> bool {
     let name = block_name(block_of_state(neighbor));

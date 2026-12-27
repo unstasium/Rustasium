@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### Rails : formes `RailState` fidèles (courbes, pentes, carrefours) et support
+- **`RailState`/`BaseRailBlock`** (`redstone/rail.rs`) : portage de
+  `RailState.updateConnections`/`removeSoftConnections`/`hasNeighborRail`/
+  `countPotentialConnections`/`connectTo`/`place` et de `BaseRailBlock.onPlace`/
+  `neighborChanged`/`updateDir`/`shouldBeRemoved`. Les quatre rails (`rail`,
+  `powered_rail`, `detector_rail`, `activator_rail`) recalculent désormais leur
+  forme à la pose et au voisinage : lignes, courbes (`south_east`,
+  `south_west`, `north_west`, `north_east` pour le rail simple), pentes
+  ascendantes (`ascending_*`) et propagation de la forme aux rails connectés ;
+  les trois rails `isStraight` gardent leurs formes droites/ascendantes.
+  `RailBlock.updateState` recalcule un carrefour à 3 connexions quand la source
+  du changement est un émetteur (`registry::emits`) ; `PoweredRailBlock`/
+  `ActivatorRailBlock` gardent la mise à jour de `powered` ; le rail détecteur
+  re-vérifie `checkPressed` à la pose et refuse d'émettre sans support
+  (`DetectorRailBlock.checkPressed`).
+- **Support et butin** : `canSupportRigidBlock` réutilise la forme de collision
+  réelle (`shape_update::can_support_rigid_block` : `isFaceSturdy(UP,
+  SupportType.RIGID)` via les boîtes de collision, avec les exceptions
+  Vanilla) ; un rail sans support dessous (ou sans support du côté de sa pente
+  ascendante) est détruit avec son butin (`drop_block_resources` →
+  `pending_piston_drops`, drainé par l'app).
+- **Pose joueur** (`app/gameplay.rs`) : `BaseRailBlock.getStateForPlacement`
+  (axe `east_west`/`north_south` selon la direction horizontale du joueur,
+  `waterlogged` selon l'eau présente) et `canSurvive` (support rigide dessous
+  et côté de pente) dans `resolve_placement`/`placement_can_survive`.
+- **Câblage** (`redstone/integration.rs`) : `WorldRedstone::supports_rail` lit
+  la forme de collision exacte ; nouveau hook `RedstoneWorld::drop_block_resources`.
+- **Tests** : `rail_simple_courbe_au_carrefour_et_propage_la_forme`,
+  `rail_pente_ascendante_et_destruction_sans_support`,
+  `rails_propulses_se_alignent_sur_leur_axe_place`,
+  `placement_graines_et_redstone_supports_vanilla` (rails) ; `redstone::` 115
+  verts, intégration rails comprise.
+
 ### Rendu : ombres portées des entités fidèles (`EntityRenderDispatcher.renderShadow`)
 - **Géométrie CPU** (`render/shadows.rs` `ShadowCaster`, `ShadowQuad`,
   `build_shadow_quads`, `World::shadow_cell_world`) : remplace le quad unique

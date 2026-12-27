@@ -127,6 +127,11 @@ impl<'a> RedstoneWorld for WorldRedstone<'a> {
         self.world.get_state_world(pos.0, pos.1, pos.2)
     }
 
+    fn supports_rail(&self, pos: Pos) -> bool {
+        let state = self.world.get_state_world(pos.0, pos.1, pos.2);
+        crate::world::gen::shape_update::can_support_rigid_block(state)
+    }
+
     fn note_block_play(&mut self, pos: Pos, instrument: &'static str, note: u8) {
         if instrument == "custom_head" {
             // `NoteBlock.triggerEvent` → `getCustomSoundId` : lit
@@ -795,6 +800,13 @@ mod tests {
         };
         let mut world = empty_world(4);
         let rail_pos = (2000, 64, 2000);
+        let stone_id = crate::minecraft_data::id_by_name("stone").unwrap();
+        world.set_state_world(
+            rail_pos.0,
+            rail_pos.1 - 1,
+            rail_pos.2,
+            crate::world::block::default_state(stone_id),
+        );
         let rail_id = crate::minecraft_data::id_by_name("detector_rail").unwrap();
         let rail_state = crate::world::block::default_state(rail_id);
         world.set_state_world(rail_pos.0, rail_pos.1, rail_pos.2, rail_state);

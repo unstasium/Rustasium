@@ -379,6 +379,11 @@ fn place(world: &mut Grid, ticks: &mut RedstoneTicks, pos: Pos, state: u16) {
     on_neighbor_changed(world, ticks, pos);
 }
 
+/// Support rigide sous un rail (pierre) : `BaseRailBlock.canSurvive`.
+fn support_below(world: &mut Grid, pos: Pos) {
+    world.set_state((pos.0, pos.1 - 1, pos.2), st("stone", &[]));
+}
+
 /// Joue `n` ticks : transfère les ticks planifiés (hook) dans la file du
 /// module (dédupliqué), puis draine la file.
 fn run(world: &mut Grid, ticks: &mut RedstoneTicks, n: usize) {
@@ -939,6 +944,7 @@ fn comparateur_lit_un_rail_detecteur() {
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
     let rail_pos = (1, 0, 0);
+    support_below(&mut world, rail_pos);
     place(
         &mut world,
         &mut ticks,
@@ -1876,6 +1882,9 @@ fn rail_propulse_propage_sur_huit_blocs() {
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
     // Ligne est-ouest x = 2..=10 (8 blocs après la source).
+    for x in 2..=11 {
+        support_below(&mut world, (x, 0, 0));
+    }
     for x in 2..=10 {
         place(
             &mut world,
@@ -1908,6 +1917,7 @@ fn rail_detecteur_wagonnet_et_decroissance() {
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
     let pos = (2, 0, 4);
+    support_below(&mut world, pos);
     place(
         &mut world,
         &mut ticks,
@@ -1947,6 +1957,7 @@ fn rail_activateur_alimente_active_le_wagonnet() {
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
     let pos = (4, 0, 6);
+    support_below(&mut world, pos);
     place(
         &mut world,
         &mut ticks,
@@ -1978,6 +1989,7 @@ fn rail_activateur_ne_propage_pas() {
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
     for x in 2..=4 {
+        support_below(&mut world, (x, 0, 8));
         place(
             &mut world,
             &mut ticks,
@@ -1988,6 +2000,82 @@ fn rail_activateur_ne_propage_pas() {
     place(&mut world, &mut ticks, (1, 0, 8), st("redstone_block", &[]));
     assert_eq!(prop_of(&world, (2, 0, 8), "powered"), Some("true"));
     assert_eq!(prop_of(&world, (3, 0, 8), "powered"), Some("false"));
+}
+
+#[test]
+fn rail_simple_courbe_au_carrefour_et_propage_la_forme() {
+    setup();
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    let a = (0, 0, 0);
+    let b = (0, 0, 1);
+    let c = (1, 0, 1);
+    for pos in [a, b, c] {
+        support_below(&mut world, pos);
+    }
+    place(&mut world, &mut ticks, a, rail("rail", "north_south", false));
+    place(&mut world, &mut ticks, b, rail("rail", "north_south", false));
+    assert_eq!(prop_of(&world, a, "shape"), Some("north_south"));
+    assert_eq!(prop_of(&world, b, "shape"), Some("north_south"));
+
+    // Troisième rail à l'est de B : C devient est-ouest et B se courbe en
+    // north_east (connexions nord A et est C), comme `RailState.place`.
+    place(&mut world, &mut ticks, c, rail("rail", "north_south", false));
+    assert_eq!(prop_of(&world, c, "shape"), Some("east_west"));
+    assert_eq!(prop_of(&world, b, "shape"), Some("north_east"));
+    assert_eq!(prop_of(&world, a, "shape"), Some("north_south"));
+}
+
+#[test]
+fn rail_pente_ascendante_et_destruction_sans_support() {
+    setup();
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    let a = (0, 0, 0);
+    let b = (0, 0, 1);
+    let upper = (0, 1, 2);
+    for pos in [a, b] {
+        support_below(&mut world, pos);
+    }
+    // Le rail supérieur repose sur un bloc plein en (0, 0, 2), qui sert aussi
+    // de support à la pente ascendante de B (`shouldBeRemoved`).
+    world.set_state((0, 0, 2), st("stone", &[]));
+    place(&mut world, &mut ticks, a, rail("rail", "north_south", false));
+    place(&mut world, &mut ticks, b, rail("rail", "north_south", false));
+    place(&mut world, &mut ticks, upper, rail("rail", "north_south", false));
+    assert_eq!(prop_of(&world, b, "shape"), Some("ascending_south"));
+    assert_eq!(prop_of(&world, upper, "shape"), Some("north_south"));
+
+    // Retrait du support sous B : le voisinage est notifié, B est détruit et
+    // son butin est mis en file (`dropResources`).
+    let b_state = world.get_state(b);
+    world.set_state((0, -1, 1), 0);
+    on_neighbor_changed(&mut world, &mut ticks, (0, -1, 1));
+    assert_eq!(world.get_state(b), 0, "rail sans support retiré");
+    assert!(
+        world.piston_drops.contains(&(b, b_state)),
+        "butin du rail détruit : {:?}",
+        world.piston_drops
+    );
+}
+
+#[test]
+fn rails_propulses_se_alignent_sur_leur_axe_place() {
+    setup();
+    let mut world = Grid::default();
+    let mut ticks = RedstoneTicks::new();
+    let a = (2, 0, 0);
+    let b = (2, 0, 1);
+    support_below(&mut world, a);
+    support_below(&mut world, b);
+    // Isolé : la forme de pose (`east_west`) est conservée ; dès qu'un second
+    // rail droit apparaît au sud, les deux s'alignent north_south (connexion
+    // propageant la forme d'un rail droit vers son voisin).
+    place(&mut world, &mut ticks, a, rail("powered_rail", "east_west", false));
+    assert_eq!(prop_of(&world, a, "shape"), Some("east_west"));
+    place(&mut world, &mut ticks, b, rail("powered_rail", "north_south", false));
+    assert_eq!(prop_of(&world, a, "shape"), Some("north_south"));
+    assert_eq!(prop_of(&world, b, "shape"), Some("north_south"));
 }
 
 // ── Cloche, paratonnerre, jukebox ───────────────────────────────────────────
@@ -2063,6 +2151,7 @@ fn rail_detecteur_sortie_analogique_wagonnet() {
     let mut world = Grid::default();
     let mut ticks = RedstoneTicks::new();
     let pos = (2, 0, 10);
+    support_below(&mut world, pos);
     place(
         &mut world,
         &mut ticks,

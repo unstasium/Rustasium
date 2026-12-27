@@ -2219,6 +2219,30 @@ fn resolve_placement(
         return Some(simple(state));
     }
 
+    // Rails (`BaseRailBlock.getStateForPlacement`) : axe selon la direction
+    // horizontale du joueur (`est`/`ouest` → `east_west`, sinon
+    // `north_south`) ; `waterlogged` si la case contient de l'eau. La forme
+    // finale (courbe, pente ascendante) est ensuite posée par `RailState` à
+    // l'`onPlace` redstone.
+    if matches!(
+        name,
+        "rail" | "powered_rail" | "detector_rail" | "activator_rail"
+    ) {
+        let facing = player_horizontal_facing(player_yaw);
+        let shape = if matches!(facing, "east" | "west") {
+            "east_west"
+        } else {
+            "north_south"
+        };
+        let water = is_water_at(world, (px, py, pz));
+        let state = state_with(
+            held_id,
+            &[("shape", shape), ("waterlogged", bool_str(water))],
+        )
+        .unwrap_or_else(|| default_state(held_id));
+        return Some(simple(state));
+    }
+
     // Propagule de palétuvier : `age=4`, `hanging=false`, `waterlogged` selon
     // l'eau présente (`MangrovePropaguleBlock.getStateForPlacement`).
     if name == "mangrove_propagule" {
@@ -2356,6 +2380,27 @@ fn placement_can_survive(
         }
         // `FrogspawnBlock.canSurvive` : eau dessous, fluide vide dans le bloc.
         "frogspawn" => crate::world::block::frogspawn::can_survive(world, (x, y, z)),
+        // `BaseRailBlock.canSurvive` : face supérieure rigide dessous ; une
+        // pente ascendante exige aussi le support du côté vers lequel elle
+        // monte (`shouldBeRemoved`).
+        "rail" | "powered_rail" | "detector_rail" | "activator_rail" => {
+            let support = |x: i32, y: i32, z: i32| {
+                crate::world::gen::shape_update::can_support_rigid_block(
+                    world.get_state_world(x, y, z),
+                )
+            };
+            if !support(x, y - 1, z) {
+                false
+            } else {
+                match property(state, "shape").unwrap_or("north_south") {
+                    "ascending_east" => support(x + 1, y, z),
+                    "ascending_west" => support(x - 1, y, z),
+                    "ascending_north" => support(x, y, z - 1),
+                    "ascending_south" => support(x, y, z + 1),
+                    _ => true,
+                }
+            }
+        }
         _ => true,
     }
 }
@@ -19179,6 +19224,36 @@ mod tests {
         assert!(!app.place_block(&mut w, &flat_hit((4, 90, 1), Face::Up), &player));
         assert_eq!(w.get_block_world(4, 91, 1), BLOCK_AIR);
         assert_eq!(app.inventory.selected_stack().count, 2);
+
+        // Rails (`BaseRailBlock.getStateForPlacement` + `canSurvive`) : axe
+        // est-ouest pour un joueur orienté est, posé seulement sur support
+        // solide ; refusé dans le vide.
+        let rail_item = crate::minecraft_data::item_id_by_name("rail").unwrap() as u16;
+        w.set_block_world(5, 90, 1, BLOCK_STONE);
+        w.set_block_world(5, 91, 1, BLOCK_AIR);
+        w.set_block_world(6, 90, 1, BLOCK_AIR);
+        w.set_block_world(6, 91, 1, BLOCK_AIR);
+        app.inventory.slots[0] = crate::inventory::ItemStack::new_item(rail_item, 4);
+        let east_player = PlayerPhysics::new(Point3::new(100.0, 100.0, 100.0));
+        assert_eq!(
+            player_horizontal_facing(east_player.camera.yaw),
+            "east"
+        );
+        assert!(app.place_block(&mut w, &flat_hit((5, 90, 1), Face::Up), &east_player));
+        let placed = w.get_state_world(5, 91, 1);
+        assert_eq!(
+            crate::world::block::block_of_state(placed),
+            crate::minecraft_data::id_by_name("rail").unwrap()
+        );
+        assert_eq!(
+            crate::world::block::property(placed, "shape"),
+            Some("east_west")
+        );
+        assert_eq!(app.inventory.selected_stack().count, 3);
+        // Sans support dessous : refus, aucune consommation.
+        assert!(!app.place_block(&mut w, &flat_hit((6, 90, 1), Face::Up), &east_player));
+        assert_eq!(w.get_block_world(6, 91, 1), BLOCK_AIR);
+        assert_eq!(app.inventory.selected_stack().count, 3);
     }
 
     /// Interaction complète : clic sur la moitié haute/gauche (slot 0) avec un

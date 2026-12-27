@@ -355,6 +355,22 @@ pub trait RedstoneWorld {
         let _ = (pos, state);
     }
 
+    /// `BaseRailBlock.neighborChanged` → `Block.dropResources` quand un rail
+    /// perd son support (ou celui de sa pente ascendante). Défaut : délègue à
+    /// [`RedstoneWorld::piston_drop_block`] (même mécanisme de butin).
+    fn drop_block_resources(&mut self, pos: Pos, state: u16) {
+        self.piston_drop_block(pos, state);
+    }
+
+    /// `Block.canSupportRigidBlock(level, pos)` : le bloc à `pos` porte une
+    /// face supérieure rigide (rails, `BaseRailBlock.canSurvive`). Défaut :
+    /// heuristique [`RedstoneWorld::is_solid`] ; l'adaptateur du monde réel
+    /// utilise la forme de collision exacte (`can_support_rigid_block`).
+    fn supports_rail(&self, pos: Pos) -> bool {
+        let state = self.get_state(pos);
+        self.is_solid(state)
+    }
+
     /// Vrai si un wagonnet occupe la case du rail à `pos` (AABB Vanilla :
     /// 0,2 bloc de marge horizontale, 0,2 sous le plafond). Utilisé par le rail
     /// détecteur. Défaut : aucun wagonnet.
@@ -801,10 +817,9 @@ fn neighbor_update(
         Kind::Tnt => dispense::tnt_neighbor_update(world, pending, pos),
         Kind::DaylightDetector => daylight::neighbor_update(world, ticks, pending, pos, state),
         Kind::NoteBlock => note::neighbor_update(world, pending, pos, state),
-        Kind::PoweredRail | Kind::ActivatorRail => {
-            rail::powered_neighbor_update(world, pending, pos, state)
+        Kind::Rail | Kind::PoweredRail | Kind::DetectorRail | Kind::ActivatorRail => {
+            rail::rail_neighbor_update(world, ticks, pending, pos, state, Some(source))
         }
-        Kind::DetectorRail => rail::detector_neighbor_update(world, ticks, pending, pos, state),
         Kind::Bell => misc::bell_neighbor_update(world, pending, pos, state),
         Kind::Hopper => simple::hopper_neighbor_update(world, pending, pos, state),
         Kind::Target => target::neighbor_update(world, ticks, pending, pos, state, source),
