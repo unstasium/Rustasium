@@ -5038,23 +5038,16 @@ fn bell_social_eligible(mob: &Mob) -> bool {
         })
 }
 
-/// Approximation de `ServerLevel.isVillage(BlockPos)` (`sectionsToVillage <= 1`
-/// via `PoiManager.DistanceTracker`) : au moins un POI de village
-/// (`home`/`meeting`/`job_site`, `PoiTypeTags.VILLAGE`) occupé
-/// (`isOccupied` : au moins un ticket pris) dans la section 16³ courante ou
-/// une section adjacente (Chebyshev ≤ 1). Écart documenté : le BFS de
-/// sections n'est pas porté, seuls les POI chargés de `world.pois` comptent.
+/// `ServerLevel.isVillage(BlockPos)` (`sectionsToVillage <= 1`) : délégué à
+/// `World::is_village_at` (POI de village occupés, distance de Manhattan en
+/// sections 16³) — corrige l'ancienne boîte en coordonnées de blocs qui
+/// comptait à tort les sections négatives et les sections diagonales.
 fn is_close_to_village(world: &World, pos: Vector3<f32>) -> bool {
-    let bx = pos.x.floor() as i32;
-    let by = pos.y.floor() as i32;
-    let bz = pos.z.floor() as i32;
-    world.pois.iter().any(|r| {
-        matches!(r.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
-            && r.free_tickets != r.max_tickets
-            && (r.pos.x - bx).abs() <= 31
-            && (r.pos.y - by).abs() <= 31
-            && (r.pos.z - bz).abs() <= 31
-    })
+    world.is_village_at(Pos::new(
+        pos.x.floor() as i32,
+        pos.y.floor() as i32,
+        pos.z.floor() as i32,
+    ))
 }
 
 /// `LandRandomPos.getPos(mob, xz, y)` simplifié : jusqu'à 10 candidats

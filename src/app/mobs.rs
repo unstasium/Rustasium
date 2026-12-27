@@ -12680,6 +12680,8 @@ mod tests {
         );
         let mut world = app.world.lock().unwrap();
         let _ = world.pois.add_default(pos, crate::world::poi::PoiType::Meeting);
+        // `PoiManager.isVillageCenter` exige un POI occupé (`IS_OCCUPIED`).
+        let _ = world.pois.reserve(pos);
     }
 
     #[test]

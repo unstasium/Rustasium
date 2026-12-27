@@ -1,5 +1,25 @@
 ## [Unreleased]
 
+### Moteur villages : `sectionsToVillage` fidèle (POI occupés, Manhattan 3D par sections)
+- **`World::sections_to_village` / `is_village_at` / `is_close_to_village`**
+  (`world/world.rs`) : portage du `PoiManager.DistanceTracker` /
+  `ServerLevel.isVillage`/`isCloseToVillage` — distance de Manhattan 3D en
+  sections 16³ au POI de village (`home`/`meeting`/`job_site`) **occupé** le
+  plus proche (`isOccupied` : `free_tickets != max_tickets`, donc un POI
+  libre ne crée plus de centre de village), plafond 7 et refus des distances
+  > 6 comme Vanilla ; `nearby_village_section_center` ignore également les POI
+  non occupés. `is_village_at` et `nearby_village_section_center` passent par
+  `sections_to_village`.
+- **Villageois** (`entity/villager.rs`, `is_close_to_village`) : délègue à
+  `World::is_village_at` — corrige l'ancienne boîte `±31` en coordonnées de
+  blocs qui comptait à tort les sections négatives (`-31 >> 4 == -2`) et les
+  sections diagonales (Manhattan 2).
+- **Tests** : `world::world::raid_world_tests` **2 passés** (nouveau
+  `sections_to_village_manhattan_occupe_et_negatif` : POI libre ignoré,
+  Manhattan/limites 6-7, section négative, POI non-village) ;
+  filtre `raid` **43 passés** ; `app::mobs` seed de village occupé ajusté
+  (`PoiManager::reserve`).
+
 ### Commandes : `/debug function` (trace synchrone des fonctions avec `DebugCommand.Tracer`)
 - **`/debug function <nom|#tag>`** (`command/commands.rs`) : exécute les
   fonctions d'un data pack **synchroniquement** en écrivant une trace

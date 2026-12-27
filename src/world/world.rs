@@ -1546,24 +1546,46 @@ impl World {
         (below == "snow" && at == "air").then_some(y)
     }
 
-    /// `ServerLevel.isVillage(BlockPos)` (approximation documentée de
-    /// `PoiManager.sectionsToVillage <= 1`) : un POI de village
-    /// (`home`/`meeting`/`job_site`, tag `PoiTypeTags.VILLAGE`) existe dans la
-    /// section 16³ de `pos` ou une section adjacente par une face.
+    /// `PoiManager.sectionsToVillage(SectionPos)` : distance de Manhattan en
+    /// sections 16³ au centre de village occupé le plus proche (niveau 0 pour
+    /// un POI de village `PoiTypeTags.VILLAGE` — `home`/`meeting`/`job_site` —
+    /// **occupé** : `isOccupied` = `freeTickets != maxTickets`), plafonnée à 7
+    /// (`Level` sans village, `isCloseToVillage` refuse > 6). Le `DistanceTracker`
+    /// de Vanilla est un BFS multi-source sur le graphe des sections (faces) :
+    /// la distance minimale est exactement la distance de Manhattan 3D.
     ///
     /// Écart documenté : seuls les POI chargés de `world.pois` comptent (pas de
-    /// BFS au-delà d'une section, pas de chargement à la demande).
+    /// chargement paresseux des sections non chargées).
+    pub fn sections_to_village(&self, section: (i32, i32, i32)) -> i32 {
+        let mut best = 7;
+        for record in self.pois.iter() {
+            if !matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
+                || record.free_tickets == record.max_tickets
+            {
+                continue;
+            }
+            let d = ((record.pos.x >> 4) - section.0).abs()
+                + ((record.pos.y >> 4) - section.1).abs()
+                + ((record.pos.z >> 4) - section.2).abs();
+            if d < best {
+                best = d;
+                if best == 0 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// `ServerLevel.isVillage(BlockPos)` : `sectionsToVillage <= 1`.
     pub fn is_village_at(&self, pos: Pos) -> bool {
-        let sx = pos.x >> 4;
-        let sy = pos.y >> 4;
-        let sz = pos.z >> 4;
-        self.pois.iter().any(|record| {
-            matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
-                && ((record.pos.x >> 4) - sx).abs()
-                    + ((record.pos.y >> 4) - sy).abs()
-                    + ((record.pos.z >> 4) - sz).abs()
-                    <= 1
-        })
+        self.sections_to_village((pos.x >> 4, pos.y >> 4, pos.z >> 4)) <= 1
+    }
+
+    /// `ServerLevel.isCloseToVillage(BlockPos, int)`: `distance > 6` est faux,
+    /// sinon `sectionsToVillage(section) <= distance`.
+    pub fn is_close_to_village(&self, pos: Pos, distance: i32) -> bool {
+        distance <= 6 && self.sections_to_village((pos.x >> 4, pos.y >> 4, pos.z >> 4)) <= distance
     }
 
     /// `Raid.moveRaidCenterToNearbyVillageSection` : centre de section
@@ -1576,7 +1598,10 @@ impl World {
         let csz = center.z >> 4;
         let mut best: Option<(i64, Pos)> = None;
         for record in self.pois.iter() {
-            if !matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite) {
+            // `isVillageCenter` : POI de village **occupé** uniquement.
+            if !matches!(record.kind, PoiType::Home | PoiType::Meeting | PoiType::JobSite)
+                || record.free_tickets == record.max_tickets
+            {
                 continue;
             }
             let rsx = record.pos.x >> 4;
@@ -6899,6 +6924,10 @@ mod raid_world_tests {
             .pois
             .add_default(poi, PoiType::Meeting)
             .expect("POI ajouté");
+        // `PoiManager.isVillageCenter` exige un POI **occupé**
+        // (`Occupancy.IS_OCCUPIED`) : libre, il ne crée pas de village.
+        assert!(!world.is_village_at(center), "POI libre = pas un centre de village");
+        world.pois.reserve(poi).expect("ticket pris");
         assert!(world.is_village_at(center));
         assert!(!world.is_village_at(Pos::new(32, 101, 32)), "section diagonale hors village");
         assert!(world.is_village_at(Pos::new(16, 101, 0)), "section +X adjacente");
@@ -6914,5 +6943,45 @@ mod raid_world_tests {
             world.nearby_village_section_center(Pos::new(200, 101, 200)),
             None
         );
+    }
+
+    /// `sections_to_village` / `is_close_to_village` : distance de Manhattan
+    /// par sections (et non une boîte en coordonnées de blocs), POI occupés
+    /// seulement, section négative correcte (`-31 >> 4 == -2`).
+    #[test]
+    fn sections_to_village_manhattan_occupe_et_negatif() {
+        let mut world = World::new();
+        let poi = Pos::new(2, 101, 2); // section (0, 6, 0)
+        world.pois.add_default(poi, PoiType::Meeting).unwrap();
+        assert_eq!(world.sections_to_village((0, 6, 0)), 7);
+        assert!(!world.is_close_to_village(Pos::new(2, 101, 2), 6));
+        world.pois.reserve(poi).unwrap();
+        assert_eq!(world.sections_to_village((0, 6, 0)), 0);
+        assert_eq!(world.sections_to_village((1, 6, 0)), 1);
+        assert_eq!(world.sections_to_village((-1, 6, 0)), 1);
+        assert_eq!(world.sections_to_village((0, 7, 0)), 1);
+        assert_eq!(world.sections_to_village((0, 6, -1)), 1);
+        // Deux sections en diagonale : Manhattan 2, donc hors `isVillage`.
+        assert_eq!(world.sections_to_village((1, 6, 1)), 2);
+        assert_eq!(world.sections_to_village((1, 7, 1)), 3);
+        assert_eq!(world.sections_to_village((2, 6, 2)), 4);
+        assert!(!world.is_village_at(Pos::new(32, 101, 32)));
+        assert!(world.is_close_to_village(Pos::new(32, 101, 32), 4));
+        assert!(!world.is_close_to_village(Pos::new(32, 101, 32), 3));
+        assert!(!world.is_village_at(Pos::new(16, 101, 16)), "diagonale 1+1");
+        // Bloc à -31 dans la section -2 : à 2 sections (Manhattan) du centre,
+        // l'ancien test par différences de blocs (≤ 31) le croyait proche.
+        let p_neg = Pos::new(-31, 101, -31); // section (-2, 6, -2), distance 4
+        assert_eq!(world.sections_to_village((-2, 6, -2)), 4);
+        assert!(!world.is_village_at(p_neg));
+        assert!(!world.is_close_to_village(p_neg, 1));
+        // Section à 6 : limite `isCloseToVillage`, au-delà (7) toujours faux.
+        assert!(world.is_close_to_village(Pos::new(6 * 16, 101, 0), 6));
+        assert!(!world.is_close_to_village(Pos::new(7 * 16, 101, 0), 6));
+        assert!(!world.is_close_to_village(Pos::new(0, 101, 0), 7));
+        // POI non-village (lit seul `Bed`, cloche seule `Bell`) ignoré.
+        world.pois.add_default(Pos::new(500, 64, 500), PoiType::Bed).unwrap();
+        world.pois.reserve(Pos::new(500, 64, 500)).unwrap();
+        assert_eq!(world.sections_to_village((31, 4, 31)), 7);
     }
 }
