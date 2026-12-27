@@ -96,10 +96,12 @@
 //       du podium est approximée par `perch.y` (niveau de la mer = 0) ; les
 //       collisions horizontale/verticale sont toujours fausses (le dragon
 //       Vanilla est `noPhysics`) ; `inWall` reste fourni par `checkWalls` ;
-//     - `doClientTick` (particules de `Landing`/`SittingFlaming`, `onFlap`,
-//       rugissement d'ambiance aléatoire) n'est pas émis ; le rugissement de
-//       `SittingAttacking` est représenté par un `BossEvent::Sound`
-//       (`DragonGrowl`) par tick ;
+//     - `doClientTick` est émulé dans le même tick : particules `DRAGON_BREATH`
+//       de `Landing` (8/tick) et `SittingFlaming` (8×6 aux ticks pairs < 10),
+//       `onFlap` (`isFlapping` sur `oFlapTime`/`flapTime` → `DragonFlap`) et
+//       rugissement d'ambiance aléatoire (`growlTime = 100`, `200 + rand(200)`)
+//       hors phases assises ; le rugissement de `SittingAttacking` est
+//       représenté par un `BossEvent::Sound` (`DragonGrowl`) par tick ;
 //     - `DragonSittingFlamingPhase.end()` ne peut pas détruire son nuage
 //       (`AreaEffectCloud` vit dans le registre de l'App) : il vit ses 200
 //       ticks complets ;
@@ -139,10 +141,13 @@
 //     du combat (au lieu du RNG par entité) ; le feu utilise
 //     `world::block::place_fire_at` (mêmes règles `BaseFireBlock.getState`
 //     avec vérification de survie).
-//   · `tickDeath` : les particules d'explosion restent condensées en
-//     `BossEvent::Explosion { power: 0.0 }` entre 150 et 200 ticks (Vanilla :
-//     `addParticle` à chaque tick 180..200) ; hors combat de l'End,
-//     `xp_reward` est fixé à 500 par l'App (Vanilla `dragonFight == null`).
+//   · `tickDeath` : `ParticleTypes.EXPLOSION_EMITTER` est émis via
+//     `BossEvent::Particle` à chaque tick 180..=200 (décalages aléatoires
+//     `(rand−0.5)×8`, `(rand−0.5)×4`, `(rand−0.5)×8`, `y+2`) et le dragon
+//     monte de 0,1 bloc/tick (`move(SELF, (0, 0.1, 0))`) ; les tirages
+//     visuels utilisent un flux `fx_rng` distinct pour ne pas décaler les
+//     décisions de phase ; hors combat de l'End, `xp_reward` est fixé à 500
+//     par l'App (Vanilla `dragonFight == null`).
 //   · Wither : le compteur `destroy_blocks_ticks` (Vanilla `destroyBlocksTick
 //     = 20`) émet désormais `BossEvent::DestroyBlocks { center }` à zéro
 //     (`WitherBoss.customServerAiStep`) ; l'App applique la destruction 3×3×4
@@ -829,6 +834,17 @@ pub enum BossItem {
     DragonEgg,
 }
 
+/// Particule demandée par un boss (`EnderDragon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BossParticleKind {
+    /// `ParticleTypes.DRAGON_BREATH` (`DragonLandingPhase`/`SittingFlaming`).
+    DragonBreath,
+    /// `ParticleTypes.EXPLOSION` (`HugeExplosionParticle`).
+    Explosion,
+    /// `ParticleTypes.EXPLOSION_EMITTER` (`HugeExplosionSeedParticle`).
+    ExplosionEmitter,
+}
+
 /// Événements produits par [`EnderDragon::tick`] / [`Wither::tick`].
 ///
 /// Tout est **copiable** et sans référence : l'App peut les collecter pendant
@@ -843,8 +859,14 @@ pub enum BossEvent {
         origin: Vector3<f32>,
         direction: Vector3<f32>,
     },
-    /// Explosion (naissance du Wither, animation de mort du dragon).
+    /// Explosion (naissance du Wither).
     Explosion { position: Vector3<f32>, power: f32 },
+    /// Particule cliente (`EnderDragon.doClientTick` / `tickDeath`).
+    Particle {
+        particle: BossParticleKind,
+        position: Vector3<f32>,
+        velocity: Vector3<f32>,
+    },
     /// Nuage de souffle du dragon (`AreaEffectCloud` de `DRAGON_BREATH`).
     BreathAttack {
         origin: Vector3<f32>,
@@ -1058,6 +1080,21 @@ impl BossRng {
 // ─────────────────────────────────────────────────────────────────────────────
 // Aides géométriques
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// `Vec3.yRot(angle)` : rotation autour de l'axe Y.
+fn rotate_y(v: Vector3<f32>, angle: f32) -> Vector3<f32> {
+    let (s, c) = angle.sin_cos();
+    Vector3::new(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
+}
+
+/// Tirage gaussien (Box-Muller) sur le flux visuel du dragon. Vanilla utilise
+/// `RandomSource.nextGaussian` ; la distribution est identique, la séquence
+/// reste propre au flux visuel local.
+fn fx_gaussian(rng: &mut BossRng) -> f32 {
+    let u1 = rng.next_f32().max(1.0e-7);
+    let u2 = rng.next_f32();
+    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
 
 fn distance_sq(a: Vector3<f32>, b: Vector3<f32>) -> f32 {
     let d = a - b;
@@ -1635,6 +1672,16 @@ pub struct EnderDragon {
     death_ticks: i32,
     dead: bool,
     death_event_emitted: bool,
+    /// `EnderDragon.flapTime` / `oFlapTime` (animation des ailes, sons).
+    flap_time: f32,
+    o_flap_time: f32,
+    /// `EnderDragon.growlTime` : compte à rebours du rugissement d'ambiance.
+    growl_time: i32,
+    /// Compteur client de `SittingFlamingPhase.flameTicks`.
+    client_flame_ticks: i32,
+    /// Flux RNG visuel distinct (particules/sons client) pour ne pas décaler
+    /// les décisions de phase déterministes du flux principal.
+    fx_rng: BossRng,
     /// `tickDeath` : 12000 à la première mise à mort, 500 ensuite
     /// (`EndDragonFight.hasPreviouslyKilledDragon`).
     xp_reward: i32,
@@ -1695,6 +1742,11 @@ impl EnderDragon {
             death_ticks: 0,
             dead: false,
             death_event_emitted: false,
+            flap_time: 0.0,
+            o_flap_time: 0.0,
+            growl_time: 100,
+            client_flame_ticks: 0,
+            fx_rng: BossRng::new(seed ^ 0x9E37_79B9),
             xp_reward: DRAGON_XP,
             portal: Vector3::new(px, py, pz),
             perch: Vector3::new(hx, hy, hz),
@@ -1779,6 +1831,23 @@ impl EnderDragon {
     /// Lacet en degrés.
     pub fn yaw(&self) -> f32 {
         self.yaw
+    }
+
+    /// `EnderDragon.flapTime` (phase du battement d'ailes).
+    pub fn flap_time(&self) -> f32 {
+        self.flap_time
+    }
+
+    /// `EnderDragon.oFlapTime` (phase du tick précédent).
+    pub fn o_flap_time(&self) -> f32 {
+        self.o_flap_time
+    }
+
+    /// `EnderDragon.isFlapping()` : `cos(oFlap·2π) <= −0,3 && cos(flap·2π) >= −0,3`.
+    pub fn is_flapping(&self) -> bool {
+        let f = (self.flap_time * std::f32::consts::TAU).cos();
+        let f1 = (self.o_flap_time * std::f32::consts::TAU).cos();
+        f1 <= -0.3 && f >= -0.3
     }
 
     /// `EnderDragon.yRotA` (vitesse angulaire lissée).
@@ -1899,6 +1968,9 @@ impl EnderDragon {
 
     /// `DragonPhaseInstance.begin()` de chaque phase.
     fn begin_phase(&mut self, phase: DragonPhase) {
+        if phase == DragonPhase::SittingFlaming {
+            self.client_flame_ticks = 0;
+        }
         match phase {
             DragonPhase::HoldingPattern => {
                 self.holding_path = None;
@@ -2274,8 +2346,113 @@ impl EnderDragon {
         }
 
         self.tick_collision(ctx, &mut events);
+        self.tick_client_effects(&mut events);
         self.report_phase(&mut events);
         events
+    }
+
+    /// Émulation du `doClientTick` et des sons/particules d'`aiStep` côté
+    /// client (session locale unique) : rugissements, battement d'ailes et
+    /// particules `DRAGON_BREATH` des phases `Landing`/`SittingFlaming`.
+    fn tick_client_effects(&mut self, events: &mut Vec<BossEvent>) {
+        // `EnderDragon.aiStep` : rugissement d'ambiance hors phases assises
+        // (le rugissement de `SittingAttacking` vient de sa phase).
+        if !self.phase.is_sitting() {
+            self.growl_time -= 1;
+            if self.growl_time < 0 {
+                events.push(BossEvent::Sound {
+                    sound: BossSound::DragonGrowl,
+                    position: self.position,
+                });
+                self.growl_time = 200 + self.fx_rng.next_int(200) as i32;
+            }
+        }
+
+        // `EnderDragon.aiStep` : `oFlapTime = flapTime` puis avance.
+        self.o_flap_time = self.flap_time;
+        let horizontal = (self.velocity.x * self.velocity.x
+            + self.velocity.z * self.velocity.z)
+            .sqrt();
+        let mut f9 = 0.2 / (horizontal * 10.0 + 1.0);
+        f9 *= 2.0_f32.powf(self.velocity.y);
+        if self.phase.is_sitting() {
+            self.flap_time += 0.1;
+        } else if self.in_wall {
+            self.flap_time += f9 * 0.5;
+        } else {
+            self.flap_time += f9;
+        }
+        if self.is_flapping() {
+            events.push(BossEvent::Sound {
+                sound: BossSound::DragonFlap,
+                position: self.position,
+            });
+        }
+
+        // `DragonLandingPhase.doClientTick` : 8 `DRAGON_BREATH` par tick.
+        // `DragonSittingFlamingPhase.doClientTick` : 8×6 particules aux ticks
+        // pairs `flameTicks < 10`.
+        match self.phase {
+            DragonPhase::Landing => {
+                self.emit_dragon_breath_ring(events, 1, 1);
+            }
+            DragonPhase::SittingFlaming => {
+                self.client_flame_ticks += 1;
+                if self.client_flame_ticks % 2 == 0 && self.client_flame_ticks < 10 {
+                    self.emit_dragon_breath_ring(events, 6, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Anneau de 8 directions autour de la tête (`getHeadLookVector` tourné de
+    /// `-π/4`, puis de `0.19634955` rad par itération) : `Landing` tire 1
+    /// particule par direction (`DRAGON_BREATH` avec `-dir*0.08` et la vitesse
+    /// du dragon), `SittingFlaming` en tire `inner` (6) par direction avec
+    /// `x/z = -dir*0.08*j` et `y = -dir.y*0.6`.
+    fn emit_dragon_breath_ring(
+        &mut self,
+        events: &mut Vec<BossEvent>,
+        inner: usize,
+        _mode: usize,
+    ) {
+        let mut dir = normalize_or_zero(self.head_look_vector());
+        dir = rotate_y(dir, -std::f32::consts::FRAC_PI_4);
+        let head = self.head_position();
+        let velocity = self.velocity;
+        for _ in 0..8 {
+            let p = Vector3::new(
+                head.x + fx_gaussian(&mut self.fx_rng) / 2.0,
+                head.y + fx_gaussian(&mut self.fx_rng) / 2.0,
+                head.z + fx_gaussian(&mut self.fx_rng) / 2.0,
+            );
+            if inner == 1 {
+                events.push(BossEvent::Particle {
+                    particle: BossParticleKind::DragonBreath,
+                    position: p,
+                    velocity: Vector3::new(
+                        -dir.x * 0.08 + velocity.x,
+                        -dir.y * 0.3 + velocity.y,
+                        -dir.z * 0.08 + velocity.z,
+                    ),
+                });
+            } else {
+                for j in 0..inner {
+                    let jf = j as f32;
+                    events.push(BossEvent::Particle {
+                        particle: BossParticleKind::DragonBreath,
+                        position: p,
+                        velocity: Vector3::new(
+                            -dir.x * 0.08 * jf,
+                            -dir.y * 0.6,
+                            -dir.z * 0.08 * jf,
+                        ),
+                    });
+                }
+            }
+            dir = rotate_y(dir, 0.196_349_55);
+        }
     }
 
     /// Applique `doServerTick` de la phase courante.
@@ -3007,6 +3184,7 @@ impl EnderDragon {
 
     fn tick_death(&mut self, events: &mut Vec<BossEvent>) {
         self.death_ticks += 1;
+        self.o_flap_time = self.flap_time;
         self.velocity = Vector3::new(0.0, 0.0, 0.0);
 
         if self.death_ticks == 1 {
@@ -3015,13 +3193,21 @@ impl EnderDragon {
                 position: self.position,
             });
         }
-        // `tickDeath` : explosions de particules entre 150 et 200 ticks.
-        if (150..=200).contains(&self.death_ticks) && self.death_ticks % 10 == 0 {
-            events.push(BossEvent::Explosion {
-                position: self.position + Vector3::new(0.0, 2.0, 0.0),
-                power: 0.0,
+        // `EnderDragon.tickDeath` : `levelEvent 1028` (mort) puis, de 180 à
+        // 200 inclus, un `EXPLOSION_EMITTER` par tick avec décalages
+        // `(rand−0.5)×8`, `(rand−0.5)×4`, `(rand−0.5)×8` et `y + 2`.
+        if (180..=200).contains(&self.death_ticks) {
+            let f = (self.fx_rng.next_f32() - 0.5) * 8.0;
+            let f1 = (self.fx_rng.next_f32() - 0.5) * 4.0;
+            let f2 = (self.fx_rng.next_f32() - 0.5) * 8.0;
+            events.push(BossEvent::Particle {
+                particle: BossParticleKind::ExplosionEmitter,
+                position: self.position + Vector3::new(f, 2.0 + f1, f2),
+                velocity: Vector3::new(0.0, 0.0, 0.0),
             });
         }
+        // `this.move(MoverType.SELF, new Vec3(0.0D, 0.1D, 0.0D))` (noPhysics).
+        self.position.y += 0.1;
         // `tickDeath` : XP fractionné — tant que `deathTime > 150` et
         // `% 5 == 0`, `ExperienceOrb.award(floor(i × 0.08F))` (sous doMobLoot,
         // filtré par l'App).
@@ -5380,6 +5566,83 @@ mod tests {
     }
 
     #[test]
+    fn dragon_client_effects_particules_et_sons() {
+        // `DragonLandingPhase.doClientTick` : 8 `DRAGON_BREATH` par tick.
+        let mut landing = dragon().with_targets(v(0.0, 100.0, 0.0), v(100.0, 100.0, 100.0));
+        landing.set_phase(DragonPhase::Landing);
+        landing.collision_cooldown = i32::MAX;
+        let events = landing.tick(&BossContext::default());
+        let breath: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                BossEvent::Particle {
+                    particle: BossParticleKind::DragonBreath,
+                    ..
+                }
+            ))
+            .collect();
+        assert_eq!(breath.len(), 8, "8 particules DRAGON_BREATH par tick de Landing");
+        assert_eq!(landing.phase(), DragonPhase::Landing);
+
+        // `DragonSittingFlamingPhase.doClientTick` : 8×6 aux ticks pairs < 10.
+        let mut flaming =
+            dragon().with_targets(v(100.0, 100.0, 100.0), v(100.0, 100.0, 100.0));
+        flaming.set_phase(DragonPhase::SittingFlaming);
+        let mut counts = Vec::new();
+        for _ in 0..4 {
+            let events = flaming.tick(&BossContext::default());
+            let n = events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    BossEvent::Particle {
+                        particle: BossParticleKind::DragonBreath,
+                        ..
+                    }
+                ))
+                .count();
+            counts.push(n);
+        }
+        assert_eq!(counts, vec![0, 48, 0, 48]);
+
+        // Rugissement d'ambiance : `growlTime` 100 → premier rugissement au
+        // 101e tick hors phase assise (`Landing`), puis `200 + rand(200)`.
+        let mut growler = dragon().with_targets(v(0.0, 100.0, 0.0), v(100.0, 100.0, 100.0));
+        growler.set_phase(DragonPhase::Landing);
+        growler.collision_cooldown = i32::MAX;
+        let events = step(&mut growler, &BossContext::default(), 100);
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            BossEvent::Sound {
+                sound: BossSound::DragonGrowl,
+                ..
+            }
+        )));
+        let events = growler.tick(&BossContext::default());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BossEvent::Sound {
+                sound: BossSound::DragonGrowl,
+                ..
+            }
+        )));
+
+        // Battement : `flapTime` avance et `isFlapping` déclenche `DragonFlap`.
+        let mut sitting = dragon();
+        sitting.set_phase(DragonPhase::SittingScanning);
+        let events = step(&mut sitting, &BossContext::default(), 8);
+        assert!((sitting.flap_time() - 0.8).abs() < 1e-4, "{}", sitting.flap_time());
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BossEvent::Sound {
+                sound: BossSound::DragonFlap,
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn dragon_death_animation_emits_xp_12000() {
         let mut dragon = dragon();
         assert!(dragon.damage(10_000.0));
@@ -5421,12 +5684,20 @@ mod tests {
             })
             .count();
         assert_eq!(eggs, 1, "un seul œuf de dragon");
-        // Explosions de l'animation de mort entre 150 et 200 ticks.
-        let explosions = events
+        // `tickDeath` : `move(SELF, (0, 0.1, 0))` à chaque tick (200 × 0.1).
+        assert!((dragon.position().y - 120.0).abs() < 1e-2, "y={}", dragon.position().y);
+        // `tickDeath` : `EXPLOSION_EMITTER` à chaque tick 180..=200 (21).
+        let emitters = events
             .iter()
-            .filter(|e| matches!(e, BossEvent::Explosion { .. }))
+            .filter(|e| matches!(
+                e,
+                BossEvent::Particle {
+                    particle: BossParticleKind::ExplosionEmitter,
+                    ..
+                }
+            ))
             .count();
-        assert!(explosions >= 5, "explosions = {explosions}");
+        assert_eq!(emitters, 21, "émetteurs de mort 180..=200");
         // Plus de dégâts une fois mort.
         assert!(!dragon.damage(10.0));
     }

@@ -86,9 +86,9 @@ use crate::world::world::World;
 use crate::*;
 
 use crate::entity::boss::{
-    Boss, BossContext, BossEvent, BossItem, BossProjectile, BossSound, BossTarget, DragonFight,
-    DragonPart, EnderDragon, FightEvent, FightSpike, Wither, DRAGON_RESPAWN_XP,
-    DRAGON_SPAWN_Y, WITHER_DECAY_AMPLIFIER, WITHER_DECAY_HARD_TICKS,
+    Boss, BossContext, BossEvent, BossItem, BossParticleKind, BossProjectile, BossSound,
+    BossTarget, DragonFight, DragonPart, EnderDragon, FightEvent, FightSpike, Wither,
+    DRAGON_RESPAWN_XP, DRAGON_SPAWN_Y, WITHER_DECAY_AMPLIFIER, WITHER_DECAY_HARD_TICKS,
 };
 use crate::world::fishing::FishingEvent;
 use crate::world::raid::{
@@ -5660,6 +5660,7 @@ impl App {
         let mut runtimes = std::mem::take(&mut self.worlds.bosses);
         let mut projectiles = std::mem::take(&mut self.worlds.boss_projectiles);
         let mut sounds: Vec<(BossSound, Vector3<f32>)> = Vec::new();
+        let mut boss_particles: Vec<(BossParticleKind, Vector3<f32>, Vector3<f32>)> = Vec::new();
         let mut xp_drops: Vec<(i32, Vector3<f32>)> = Vec::new();
         let mut item_drops: Vec<(BossItem, Vector3<f32>)> = Vec::new();
         let mut explosions: Vec<(Vector3<f32>, f32)> = Vec::new();
@@ -5769,6 +5770,13 @@ impl App {
                     }
                     BossEvent::Explosion { position, power } => {
                         explosions.push((position, power));
+                    }
+                    BossEvent::Particle {
+                        particle,
+                        position,
+                        velocity,
+                    } => {
+                        boss_particles.push((particle, position, velocity));
                     }
                     BossEvent::BreathAttack { origin, direction } => {
                         // `DragonSittingFlamingPhase.doServerTick` (l.75-98) : le
@@ -5884,6 +5892,20 @@ impl App {
                     boss_sound_event(sound),
                     [position.x, position.y, position.z],
                 );
+            }
+        }
+        if !boss_particles.is_empty() {
+            if let Some(renderer) = &mut self.renderer {
+                use crate::render::particles::ParticleKind;
+                let particles = renderer.particles_mut();
+                for (particle, position, velocity) in boss_particles {
+                    let kind = match particle {
+                        BossParticleKind::DragonBreath => ParticleKind::DragonBreath,
+                        BossParticleKind::Explosion => ParticleKind::HugeExplosion,
+                        BossParticleKind::ExplosionEmitter => ParticleKind::ExplosionEmitter,
+                    };
+                    particles.spawn_with_velocity(kind, position, velocity);
+                }
             }
         }
         for (position, power) in explosions {
@@ -9420,17 +9442,35 @@ fn spawn_electric_sparks(
 }
 
 fn boss_sound_event(sound: BossSound) -> crate::audio::SoundEvent {
-    use crate::audio::SoundEvent;
+    use crate::audio::{mob_event, MobSoundAction, SoundEvent};
     match sound {
-        BossSound::DragonGrowl => SoundEvent::MobAmbient,
-        BossSound::DragonFlap => SoundEvent::MobAmbient,
+        // Fichiers Vanilla `mob/enderdragon/{growl,wings,end}` via la fiche
+        // `enderdragon` (`MobSoundAction` : ambient = growl, attack = wings).
+        BossSound::DragonGrowl => {
+            mob_event("enderdragon", MobSoundAction::Ambient).unwrap_or(SoundEvent::MobAmbient)
+        }
+        BossSound::DragonFlap => {
+            mob_event("enderdragon", MobSoundAction::Attack).unwrap_or(SoundEvent::MobAmbient)
+        }
         BossSound::DragonFireball => SoundEvent::BowShoot,
-        BossSound::DragonBreath => SoundEvent::MobAmbient,
-        BossSound::DragonDeath => SoundEvent::MobDeath,
-        BossSound::WitherAmbient => SoundEvent::MobAmbient,
-        BossSound::WitherShoot => SoundEvent::BowShoot,
-        BossSound::WitherSpawn => SoundEvent::MobAmbient,
-        BossSound::WitherDeath => SoundEvent::MobDeath,
+        BossSound::DragonBreath => {
+            mob_event("enderdragon", MobSoundAction::Ambient).unwrap_or(SoundEvent::MobAmbient)
+        }
+        BossSound::DragonDeath => {
+            mob_event("enderdragon", MobSoundAction::Death).unwrap_or(SoundEvent::MobDeath)
+        }
+        BossSound::WitherAmbient => {
+            mob_event("wither", MobSoundAction::Ambient).unwrap_or(SoundEvent::MobAmbient)
+        }
+        BossSound::WitherShoot => {
+            mob_event("wither", MobSoundAction::Attack).unwrap_or(SoundEvent::BowShoot)
+        }
+        BossSound::WitherSpawn => {
+            mob_event("wither", MobSoundAction::Ambient).unwrap_or(SoundEvent::MobAmbient)
+        }
+        BossSound::WitherDeath => {
+            mob_event("wither", MobSoundAction::Death).unwrap_or(SoundEvent::MobDeath)
+        }
     }
 }
 

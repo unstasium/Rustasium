@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### Dragon de l'End : effets client (particules, ailes, rugissements) et sons de boss fidèles
+- **`doClientTick` émulé** (`entity/boss.rs`) : `EnderDragon` suit désormais
+  `flapTime`/`oFlapTime` (`f9 = 0,2 / (vitesse horizontale × 10 + 1) × 2^vy`,
+  +0,1 en phase assise, ×0,5 dans un mur) et émet `isFlapping()` → son
+  d'ailes. `EnderDragon.growlTime` (100, puis `200 + rand(200)`) déclenche le
+  rugissement d'ambiance hors phases assises.
+- **Particules** : `BossEvent::Particle` (`BossParticleKind::DragonBreath` /
+  `Explosion` / `ExplosionEmitter`) ; `DragonLandingPhase.doClientTick` émet
+  8 particules `DRAGON_BREATH` par tick (anneau de 8 directions, gaussiennes
+  `±0,5`, vitesse `-dir×0,08`/`-dir.y×0,3` + vitesse du dragon),
+  `DragonSittingFlamingPhase` 8×6 particules aux ticks pairs `< 10`
+  (vitesses `-dir.xz×0,08×j`, `-dir.y×0,6`).
+- **Mort du dragon** (`tickDeath`) : `EXPLOSION_EMITTER` aux ticks 180..=200
+  avec décalages `(rand−0,5)×8`, `(rand−0,5)×4`, `(rand−0,5)×8` à `y+2`
+  (remplace l'ancien événement d'explosion factice), et montée de 0,1
+  bloc/tick (`move(SELF, (0, 0,1, 0))`). Les tirages visuels utilisent un
+  flux `fx_rng` distinct pour ne pas décaler les décisions de phase.
+- **Sons de boss** (`app/mobs.rs`) : `boss_sound_event` résout les fichiers
+  Vanilla via `audio::mob_event` (`enderdragon` : growl/wings/end ; `wither` :
+  idle/shoot/death) au lieu des replis génériques `MobAmbient`/`MobDeath` ;
+  les particules de boss sont injectées dans le `ParticleSystem`.
+- **Tests** : `dragon_client_effects_particules_et_sons`,
+  `dragon_death_animation_emits_xp_12000` (21 émetteurs, montée de 20 blocs) ;
+  53 tests `entity::boss` verts, 107 tests `app::mobs` verts (1 test
+  villageois connu instable en parallèle, vert seul).
+
 ### Moteur : révisions LOD agrégées O(1), cache de balayage et tampons de particules réutilisés
 - **Révision LOD par colonne** (`world/world.rs`) : `World::lod_revisions`
   maintient la révision agrégée en O(1) à chaque `store_section_mesh`
