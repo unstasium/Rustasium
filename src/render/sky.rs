@@ -361,6 +361,32 @@ pub fn darkness_fog(far: f32, factor: f32) -> (f32, f32) {
     (f * 0.75, f)
 }
 
+/// `FogRenderer.BlindnessFogFunction.setupFog` : `far` = distance de rendu
+/// (`renderDistance × 16` en blocs), `duration` en ticks (`-1` = infini).
+/// `f = isInfinite ? 5 : lerp(min(1, duration / 20), far, 5)` ;
+/// `start = f × 0.25`, `end = f` (`FOG_SKY` : `0` → `f × 0.8`, traité par
+/// l'appelant qui n'utilise ici que le mode terrain).
+pub fn blindness_fog(far: f32, duration: i32) -> (f32, f32) {
+    let f = if duration == -1 {
+        5.0
+    } else {
+        let t = (duration as f32 / 20.0).clamp(0.0, 1.0);
+        far + (5.0 - far) * t
+    };
+    (f * 0.25, f)
+}
+
+/// `FogRenderer.MobEffectFogFunction.getModifiedVoidDarkness` par défaut
+/// (Blindness) : `1 - duration / 20` quand l'effet finit dans ≤ 19 ticks,
+/// utilisé au carré pour assombrir la couleur du brouillard.
+pub fn blindness_void_darkness(duration: i32) -> f32 {
+    if duration != -1 && (0..=19).contains(&duration) {
+        1.0 - duration as f32 / 20.0
+    } else {
+        0.0
+    }
+}
+
 /// `FogRenderer.DarknessFogFunction.getModifiedVoidDarkness` : `1 - factor`.
 /// `setupColor` élève cette valeur au carré et en multiplie la couleur du
 /// brouillard (`if (f5 < 1) { f5 *= f5; fog *= f5 }`), sauf lave/poudreuse.
@@ -2151,6 +2177,35 @@ mod tests {
         let (start, end) = darkness_fog(256.0, 0.5);
         assert!((start - 101.625).abs() < 1e-5, "{start}");
         assert!((end - 135.5).abs() < 1e-5, "{end}");
+    }
+
+    /// `BlindnessFogFunction` : infini → 5 ; durée ≥ 20 ticks → 5 ;
+    /// durée intermédiaire interpolée `far → 5` ; `start = f × 0,25`.
+    #[test]
+    fn brouillard_cecite_vanilla() {
+        let (start, end) = blindness_fog(160.0, -1);
+        assert!((start - 1.25).abs() < 1e-6);
+        assert!((end - 5.0).abs() < 1e-6);
+
+        let (_, end) = blindness_fog(160.0, 20);
+        assert!((end - 5.0).abs() < 1e-6);
+        let (_, end) = blindness_fog(160.0, 40);
+        assert!((end - 5.0).abs() < 1e-6, "durée longue bornée à 5");
+
+        // lerp(0.5, 160, 5) = 82.5 ; start = 20.625.
+        let (start, end) = blindness_fog(160.0, 10);
+        assert!((end - 82.5).abs() < 1e-4, "{end}");
+        assert!((start - 20.625).abs() < 1e-4, "{start}");
+
+        let (start, end) = blindness_fog(160.0, 0);
+        assert!((start - 40.0).abs() < 1e-4);
+        assert!((end - 160.0).abs() < 1e-4);
+
+        // `getModifiedVoidDarkness` (Blindness) : uniquement ≤ 19 ticks finis.
+        assert_eq!(blindness_void_darkness(-1), 0.0);
+        assert_eq!(blindness_void_darkness(20), 0.0);
+        assert!((blindness_void_darkness(10) - 0.5).abs() < 1e-6);
+        assert!((blindness_void_darkness(19) - 0.05).abs() < 1e-6);
     }
 
     /// `getModifiedVoidDarkness` : `(1 - factor)²` appliqué à la couleur.

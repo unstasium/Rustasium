@@ -326,6 +326,9 @@ pub struct Renderer {
     darken_world_frame: f32,
     /// `partialTick` de la frame courante (interpolation des barres de boss).
     partial_tick: f32,
+    /// `FogRenderer` : durée restante de l'effet Blindness en ticks
+    /// (`-1` = infinie) ; `None` = pas de cécité.
+    blindness_duration: Option<i32>,
     /// `DarknessFogFunction` : facteur Darkness interpolé (0..1). 0 = aucun.
     darkness_factor: f32,
     /// `getDarknessGamma` × option `darknessEffectScale` (`f3` Vanilla).
@@ -1082,6 +1085,7 @@ impl Renderer {
             darken_world_amount_o: 0.0,
             darken_world_frame: 0.0,
             partial_tick: 0.0,
+            blindness_duration: None,
             darkness_factor: 0.0,
             darkness_gamma: 0.0,
             darkness_scale: 0.0,
@@ -1551,6 +1555,12 @@ impl Renderer {
             + (self.darken_world_amount - self.darken_world_amount_o) * p
     }
 
+    /// Publie l'effet Blindness de la frame (`None` = absent, `Some(-1)` =
+    /// infini, sinon durée restante en ticks), pour `FogRenderer`.
+    pub fn set_blindness(&mut self, duration: Option<i32>) {
+        self.blindness_duration = duration;
+    }
+
     /// Publie l'effet Darkness de la frame : `factor` = `FactorData.getFactor`
     /// interpolé (0..1), `gamma` = `factor × darknessEffectScale` (`f3`) et
     /// `scale` = pulsation `calculateDarknessScale` (`f4`).
@@ -1651,19 +1661,20 @@ impl Renderer {
     /// frame courante, d'après la dimension et les fluides (`FogRenderer`).
     pub fn fog_parameters(&self) -> (f32, f32, u32, f32) {
         let end = self.render_distance as f32 * 16.0;
-        if self.environment.underwater {
-            // `FogRenderer` : visibilité sous l'eau ≈ 96 blocs, brouillard
-            // exponentiel (`1 - exp(-d·distance)`).
-            return (0.0, 96.0f32.min(end), 1, 0.035);
-        }
+        // `FogRenderer.setupFog` : lave et poudreuse priment sur les effets ;
+        // viennent ensuite `BlindnessFogFunction` puis `DarknessFogFunction`
+        // (ordre de `MOB_EFFECT_FOG`), avant le brouillard d'eau.
         if self.environment.lava {
             return (0.25, 2.0, 2, 0.0);
         }
         if self.environment.powder_snow {
             return (0.25, 2.0, 3, 0.0);
         }
-        // `FogRenderer.setupFog` : `DarknessFogFunction` (priorité après
-        // Blindness) remplace le brouillard de terrain par
+        if let Some(duration) = self.blindness_duration {
+            let (start, end_b) = crate::render::sky::blindness_fog(end, duration);
+            return (start, end_b, 0, 0.0);
+        }
+        // `DarknessFogFunction` remplace le brouillard de terrain par
         // `f = lerp(factor, max(rd·16, 32), 15)`, `start = f·0.75`.
         if self.darkness_factor > 0.0 {
             let (start, end) = crate::render::sky::darkness_fog(
@@ -1671,6 +1682,11 @@ impl Renderer {
                 self.darkness_factor,
             );
             return (start, end, 0, 0.0);
+        }
+        if self.environment.underwater {
+            // `FogRenderer` : visibilité sous l'eau ≈ 96 blocs, brouillard
+            // exponentiel (`1 - exp(-d·distance)`).
+            return (0.0, 96.0f32.min(end), 1, 0.035);
         }
         match self.dimension {
             crate::world::gen::dimension::Dimension::Overworld => {
@@ -1696,10 +1712,18 @@ impl Renderer {
             self.sky.fog_color()
         };
         let mut lin = crate::render::sky::srgb_to_linear3(c);
-        // `FogRenderer.setupColor` : `getModifiedVoidDarkness` renvoie
-        // `1 - factor`, élevé au carré ; lave et poudreuse sont exclues.
-        if self.darkness_factor > 0.0 && !self.environment.lava && !self.environment.powder_snow {
-            let s = crate::render::sky::darkness_fog_color_scale(self.darkness_factor);
+        // `FogRenderer.setupColor` : `getModifiedVoidDarkness` de l'effet
+        // prioritaire (Blindness puis Darkness), élevé au carré ; lave et
+        // poudreuse sont exclues.
+        let void_darkness = if self.blindness_duration.is_some() {
+            crate::render::sky::blindness_void_darkness(self.blindness_duration.unwrap_or(0))
+        } else if self.darkness_factor > 0.0 {
+            1.0 - self.darkness_factor
+        } else {
+            0.0
+        };
+        if void_darkness > 0.0 && !self.environment.lava && !self.environment.powder_snow {
+            let s = void_darkness * void_darkness;
             lin = [lin[0] * s, lin[1] * s, lin[2] * s];
         }
         // `darkenWorldAmount` (barres de boss) : `fog × (1 - a) + fog × (0,7 ;

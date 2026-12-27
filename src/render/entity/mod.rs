@@ -654,11 +654,14 @@ pub fn entity_layers_ext(data: &EntityRenderData, visuals: &EntityVisualData) ->
     } else {
         models::template(data.model)
     };
-    // `LivingEntityRenderer.setupRotations` : `isShaking` (Strider :
-    // `isSuffocating`) ajoute `cos(tickCount × 3,25) × π × 0,4` degrés au
-    // lacet du corps ; la tête garde son orientation absolue.
+    // `LivingEntityRenderer.setupRotations` : `isShaking`
+    // (`Entity.isFullyFrozen`, ou `ZombieVillager.isConverting`, ou
+    // `Strider.isSuffocating`) ajoute `cos(tickCount × 3,25) × π × 0,4`
+    // degrés au lacet du corps ; la tête garde son orientation absolue.
     let mut data = *data;
-    if data.model == ModelKind::Strider && visuals.animation.strider_suffocating {
+    let shaking = visuals.animation.shaking
+        || (data.model == ModelKind::Strider && visuals.animation.strider_suffocating);
+    if shaking {
         let shake = ((visuals.animation.age_in_ticks * 3.25).cos()
             * std::f32::consts::PI
             * 0.4) as f32;
@@ -2025,6 +2028,24 @@ mod tests {
         assert_ne!(
             cold_layers[0].vertices[0].position,
             warm[0].vertices[0].position
+        );
+
+        // `LivingEntityRenderer.isShaking` générique (`isFullyFrozen`, ou
+        // conversion du zombie-villageois) : même tremblement sur tout modèle.
+        let cow = data(ModelKind::Cow);
+        let still = entity_layers_ext(&cow, &EntityVisualData::default());
+        let mut frozen = EntityVisualData::default();
+        frozen.animation.shaking = true;
+        frozen.animation.age_in_ticks = 3.0;
+        let shaken = entity_layers_ext(&cow, &frozen);
+        assert!(
+            still[0]
+                .vertices
+                .iter()
+                .zip(shaken[0].vertices.iter())
+                .any(|(a, b)| (a.position[0] - b.position[0]).abs() > 1e-3
+                    || (a.position[2] - b.position[2]).abs() > 1e-3),
+            "tout mob gelé tremble"
         );
     }
 

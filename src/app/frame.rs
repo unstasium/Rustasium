@@ -2309,6 +2309,12 @@ impl App {
                     * darkness_gamma
                     * darkness_option;
                 renderer.set_darkness(darkness_factor, darkness_gamma, darkness_scale);
+                renderer.set_blindness(
+                    self.worlds
+                        .effects
+                        .get("minecraft:blindness")
+                        .map(|e| e.duration),
+                );
                 renderer.set_time_of_day(self.world_time.rem_euclid(24000) as f32 / 24000.0);
                 renderer.set_moon_phase(self.world_time.div_euclid(24000).rem_euclid(8) as u8);
                 renderer.set_weather_mode(self.weather);

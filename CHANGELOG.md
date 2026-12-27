@@ -1,5 +1,32 @@
 ## [Unreleased]
 
+### Rendu : cœurs gelés, tremblement `isShaking` et brouillard de cécité
+- **Cœurs gelés** (`ui/hud.rs`, `app/gui.rs`) : `heart_type_for_effects`
+  prend `fully_frozen` (`Player.isFullyFrozen()` = `ticks_frozen >= 140`) après
+  Poison et Wither, comme `Gui.HeartType.forPlayer` : un joueur entièrement
+  gelé affiche les cœurs `Frozen` (`icons.png`, déjà cartographiés).
+- **Tremblement `isShaking`** (`render/entity/animation.rs`,
+  `render/entity/mod.rs`, `entity/mob.rs`) : nouvel état
+  `EntityAnimationState::shaking` alimenté par `Mob::is_fully_frozen()` et
+  `ZombieVillager.is_converting()` (comme `LivingEntityRenderer.isShaking` /
+  `ZombieVillagerRenderer.isShaking`) ; `entity_layers_ext` applique
+  `cos(tickCount × 3,25) × π × 0,4` degrés au lacet de tout mob concerné (le
+  cas Strider `isSuffocating` reste combiné) et `is_idle` en tient compte.
+- **Brouillard de cécité** (`render/sky.rs`, `render/mod.rs`,
+  `app/frame.rs`) : `Renderer::set_blindness` publie la durée de l'effet
+  `minecraft:blindness` (`-1` infini) ; `fog_parameters` applique
+  `BlindnessFogFunction` (`f = 5` si infini, sinon `lerp(min(1, durée/20),
+  distance·16, 5)`, `start = 0.25f`, `end = f`) avant Darkness et avant l'eau,
+  lave/poudreuse gardant la priorité ; `effective_fog_color` applique
+  `getModifiedVoidDarkness` (`(1 − durée/20)²` dans les 19 derniers ticks).
+  L'ordre des priorités de `FogRenderer.setupFog` est désormais respecté
+  (lave/poudreuse > effets > eau > dimension).
+- **Tests** : `ui::hud::tests` **32 passés** (dont
+  `etat_des_coeurs_depuis_les_effets` étendu à Frozen),
+  `render::sky::tests` **19 passés** (dont `brouillard_cecite_vanilla`),
+  `render::entity::tests` **22 passés** (tremblement générique sur un modèle
+  autre que Strider), `gel_des_mobs_poudreuse_ralentissement_et_immunites`.
+
 ### Moteur mesher : cache de variantes multi-entrées par worker
 - **Cache thread-local** (`world/mesher/models.rs`) : au-delà de
   `LAST_VARIANT` (dernier état), chaque worker de l'`AsyncMesher` garde un

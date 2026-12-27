@@ -226,6 +226,10 @@ pub struct EntityAnimationState {
     pub saddled: bool,
     /// `Strider.isSuffocating()` : texture froide et `isShaking` du renderer.
     pub strider_suffocating: bool,
+    /// `LivingEntityRenderer.isShaking` : `Entity.isFullyFrozen()`, plus
+    /// `ZombieVillager.isConverting()` pour le zombie-villageois. Fait
+    /// trembler le corps (`cos(tickCount × 3,25) × π × 0,4` degrés de lacet).
+    pub shaking: bool,
     /// `Entity.isVehicle()` (porteur de passager).
     pub vehicle: bool,
     /// `AbstractChestedHorse.hasChest()` / `Llama.hasChest()`.
@@ -439,6 +443,7 @@ impl Default for EntityAnimationState {
             horse_tail_counter: false,
             saddled: false,
             strider_suffocating: false,
+            shaking: false,
             vehicle: false,
             has_chest: false,
             iron_golem_attack_tick: 0.0,
@@ -574,6 +579,7 @@ impl EntityAnimationState {
             && !self.angry
             && self.eat_animation_ticks <= 0.0
             && !self.riding
+            && !self.shaking
             && !self.is_baby
             && !self.crouching
             && !self.sprinting

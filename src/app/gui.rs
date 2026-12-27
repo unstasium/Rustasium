@@ -111,7 +111,11 @@ impl App {
                 absorption: self.player_health.absorption_amount().ceil() as i32,
                 blink,
                 regeneration: effects.get("minecraft:regeneration").is_some(),
-                kind: menu::heart_type_for_effects(effects),
+                kind: menu::heart_type_for_effects(
+                    effects,
+                    self.player_health.breath.ticks_frozen()
+                        >= crate::entity::breath::TICKS_REQUIRED_TO_FREEZE,
+                ),
             }
         };
 

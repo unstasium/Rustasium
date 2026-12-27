@@ -31091,6 +31091,8 @@ impl Mob {
         // `StriderRenderer.getTextureLocation` / `isShaking` : texture froide
         // et tremblement de `tickCount` quand `isSuffocating()`.
         animation.strider_suffocating = self.strider_is_suffocating();
+        animation.shaking = self.is_fully_frozen()
+            || (self.kind == MobKind::ZombieVillager && self.is_converting());
         animation.sleeping = self.villager.as_ref().is_some_and(|v| v.sleeping)
             || (self.kind == MobKind::Fox && v.fox_sleeping == Some(true));
         animation.creeper_swell = if self.kind == MobKind::Creeper {
@@ -32370,6 +32372,10 @@ mod tests {
         }
         assert_eq!(cow.ticks_frozen, crate::entity::breath::TICKS_REQUIRED_TO_FREEZE);
         assert!(cow.is_fully_frozen());
+        assert!(
+            cow.render_visuals().animation.shaking,
+            "mob entièrement gelé : isShaking du renderer"
+        );
         assert!((cow.percent_frozen() - 1.0).abs() < 1e-6);
         assert!(
             (cow.movement_speed() - (base_speed - 0.05)).abs() < 1e-5,

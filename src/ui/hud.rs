@@ -351,13 +351,15 @@ pub fn max_health_with_effects(effects: &ActiveEffects) -> f32 {
     PLAYER_MAX_HEALTH + boost as f32
 }
 
-/// `Gui.HeartType.forPlayer` : Poison, puis Wither, puis Frozen, sinon Normal.
-/// (L'état `isFullyFrozen` n'existe pas encore côté joueur : jamais Frozen.)
-pub fn heart_type_for_effects(effects: &ActiveEffects) -> HeartType {
+/// `Gui.HeartType.forPlayer` : Poison, puis Wither, puis Frozen
+/// (`Player.isFullyFrozen()`, transmis par l'appelant), sinon Normal.
+pub fn heart_type_for_effects(effects: &ActiveEffects, fully_frozen: bool) -> HeartType {
     if effects.get("minecraft:poison").is_some() {
         HeartType::Poisoned
     } else if effects.get("minecraft:wither").is_some() {
         HeartType::Withered
+    } else if fully_frozen {
+        HeartType::Frozen
     } else {
         HeartType::Normal
     }
@@ -2821,7 +2823,7 @@ mod tests {
         let mut effects = ActiveEffects::default();
         assert_eq!(absorption_amount(&effects), 0);
         assert_eq!(max_health_with_effects(&effects), PLAYER_MAX_HEALTH);
-        assert_eq!(heart_type_for_effects(&effects), HeartType::Normal);
+        assert_eq!(heart_type_for_effects(&effects, false), HeartType::Normal);
 
         effects.add(ActiveEffect {
             id: "minecraft:absorption".to_string(),
@@ -2851,7 +2853,7 @@ mod tests {
             show_particles: true,
             show_icon: true,
         });
-        assert_eq!(heart_type_for_effects(&effects), HeartType::Withered);
+        assert_eq!(heart_type_for_effects(&effects, false), HeartType::Withered);
         effects.add(ActiveEffect {
             id: "minecraft:poison".to_string(),
             amplifier: 0,
@@ -2860,7 +2862,13 @@ mod tests {
             show_particles: true,
             show_icon: true,
         });
-        assert_eq!(heart_type_for_effects(&effects), HeartType::Poisoned);
+        assert_eq!(heart_type_for_effects(&effects, false), HeartType::Poisoned);
+        // Gelé : Poison/Wither priment encore sur Frozen ; sinon Frozen.
+        assert_eq!(heart_type_for_effects(&effects, true), HeartType::Poisoned);
+        effects.remove("minecraft:poison");
+        effects.remove("minecraft:wither");
+        assert_eq!(heart_type_for_effects(&effects, true), HeartType::Frozen);
+        assert_eq!(heart_type_for_effects(&effects, false), HeartType::Normal);
     }
 
     /// Indicateur de hotbar : côté gauche pour main droite (`i − 91 − 22`),
