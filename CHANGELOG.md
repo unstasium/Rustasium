@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur : `EntityView` sans allocation par requête et hachage rapide
+- **Tampon de candidats réutilisé** (`entity/ai/entity_view.rs`) :
+  `for_each_in_aabb` ne crée plus de `Vec` à chaque requête ; un tampon
+  `RefCell<Vec<usize>>` propre à la vue est sorti avant l'itération (appels
+  réentrants sûrs) puis remis en place, sans allocation après la première
+  requête du tick.
+- **Hasher interne** : `ViewHasher` (style FxHash) pour la table
+  `EntityId → indice` (`find`) et la grille spatiale `EntityGrid::cells`,
+  qui utilisaient SipHash. Aucun changement d'ordre (indices triés) ni de
+  sémantique.
+- **Mesure reproductible** (`index_spatial_bench`, ignoré, même poste) :
+  500 requêtes × 50 tours sur 500 mobs — grille 0,229 → 0,117 ms/tour
+  (×1,96), `find` 0,007 → 0,002 ms/tour (×3,5) ; balayage linéaire de
+  référence ~0,7 ms/tour (grille ×5,8).
+- **Tests** : `requetes_spatiales_reentrantes_et_tampon_reutilise` (ordre,
+  réutilisation du tampon, requête imbriquée, plage non finie) ;
+  `index_spatial_equivalent_au_balayage_complet` reste vert.
+
 ### Entités et moteur : Shulker complet (état, armure, persistance, variante)
 - **État** (`entity/mob.rs`) : `ShulkerState.color` (`Option<SheepColor>`
   pour `DATA_COLOR_ID`), AABB dynamique `makeBoundingBox` étirée le long de

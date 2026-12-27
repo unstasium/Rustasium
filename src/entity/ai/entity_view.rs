@@ -25,7 +25,9 @@
 //   - l'état `isInWater` d'une entité est calculé à la capture via le monde
 //     (approximation pieds/mi-hauteur de `Mob::in_water`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cgmath::{InnerSpace, Point3, Vector3};
@@ -236,6 +238,56 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
     }
 }
 
+/// Hasher rapide (style FxHash) pour les petites clés entières internes
+/// (`EntityId`, cellules `(i32, i32, i32)`) : remplace SipHash sur les
+/// recherches `find` et `for_each_in_aabb` appelées plusieurs fois par tick.
+#[derive(Default)]
+struct ViewHasher {
+    hash: u64,
+}
+
+impl ViewHasher {
+    #[inline]
+    fn add(&mut self, value: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ value)
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for ViewHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.hash;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, value: i32) {
+        self.add(u64::from(value as u32));
+    }
+}
+
+type ViewBuildHasher = BuildHasherDefault<ViewHasher>;
+
 /// Grille spatiale interne de l'`EntityView` (cases cubiques de 16 blocs —
 /// une requête de portée 16 ne visite qu'au plus 8 cases, entités insérées
 /// dans toutes les cases que leur AABB recouvre). Accélère les requêtes
@@ -244,7 +296,7 @@ pub fn snapshot_player(player: &PlayerPhysics) -> EntitySnapshot {
 /// croissants).
 #[derive(Clone, Debug, Default)]
 struct EntityGrid {
-    cells: HashMap<(i32, i32, i32), Vec<u32>>,
+    cells: HashMap<(i32, i32, i32), Vec<u32>, ViewBuildHasher>,
     /// AABB non finies ou démesurées : retournées par toutes les requêtes.
     overflow: Vec<u32>,
 }
@@ -279,7 +331,8 @@ fn grid_cells_for_aabb(aabb: &Aabb) -> Option<((i32, i32, i32), (i32, i32, i32))
 
 impl EntityGrid {
     fn build(entities: &[EntitySnapshot]) -> Self {
-        let mut cells: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+        let mut cells: HashMap<(i32, i32, i32), Vec<u32>, ViewBuildHasher> =
+            HashMap::with_hasher(ViewBuildHasher::default());
         let mut overflow = Vec::new();
         for (index, entity) in entities.iter().enumerate() {
             let aabb = entity.aabb();
@@ -327,17 +380,22 @@ impl EntityGrid {
 pub struct EntityView {
     entities: Vec<EntitySnapshot>,
     /// `EntityId` → indice dans `entities` (première occurrence).
-    by_id: HashMap<EntityId, usize>,
+    by_id: HashMap<EntityId, usize, ViewBuildHasher>,
     /// Indices des snapshots joueur (`EntityId::PLAYER`).
     player_indices: Vec<usize>,
     /// Index spatial des AABB (requêtes `for_each_in_aabb`).
     grid: EntityGrid,
+    /// Tampon de candidats réutilisé entre les requêtes `for_each_in_aabb`
+    /// d'un même tick (sorti pendant l'itération pour autoriser un appel
+    /// réentrant depuis le callback, remis en place ensuite).
+    scratch: RefCell<Vec<usize>>,
     pub difficulty: i32,
 }
 
 impl EntityView {
     pub fn new(entities: Vec<EntitySnapshot>, difficulty: i32) -> Self {
-        let mut by_id = HashMap::with_capacity(entities.len());
+        let mut by_id: HashMap<EntityId, usize, ViewBuildHasher> =
+            HashMap::with_capacity_and_hasher(entities.len(), ViewBuildHasher::default());
         let mut player_indices = Vec::new();
         for (index, entity) in entities.iter().enumerate() {
             by_id.entry(entity.id).or_insert(index);
@@ -351,6 +409,7 @@ impl EntityView {
             by_id,
             player_indices,
             grid,
+            scratch: RefCell::new(Vec::new()),
             difficulty,
         }
     }
@@ -436,13 +495,28 @@ impl EntityView {
         aabb: &Aabb,
         mut f: impl FnMut(&EntitySnapshot) -> bool,
     ) {
-        let mut indices = Vec::new();
+        // Réutilise le tampon de candidats (zéro allocation après la première
+        // requête d'un tick) ; sorti du `RefCell` avant le callback pour qu'un
+        // appel réentrant ne panique pas.
+        let mut indices = self.scratch.replace(Vec::new());
         self.grid
             .candidates_into(aabb, self.entities.len(), &mut indices);
-        for index in indices {
+        let mut stopped = false;
+        for &index in &indices {
             if !f(&self.entities[index]) {
+                stopped = true;
                 break;
             }
+        }
+        let _ = stopped;
+        indices.clear();
+        // Si un appel réentrant a occupé le tampon, on garde le sien ou on
+        // remet le nôtre quand il est libre.
+        let mut slot = self.scratch.borrow_mut();
+        if slot.capacity() == 0 {
+            *slot = indices;
+        } else if slot.capacity() < indices.capacity() {
+            *slot = indices;
         }
     }
 
@@ -663,4 +737,49 @@ mod tests {
             find_linear.as_secs_f64() / find_map.as_secs_f64().max(1e-9),
         );
     }
+    /// Le tampon de candidats est réutilisé entre requêtes (même résultat,
+    /// ordre d'origine) et un appel réentrant depuis le callback ne panique
+    /// pas (le tampon est sorti du `RefCell` avant l'itération).
+    #[test]
+    fn requetes_spatiales_reentrantes_et_tampon_reutilise() {
+        let entities = vec![
+            snap(1, Vector3::new(0.5, 64.0, 0.5), 0.6, 1.95),
+            snap(2, Vector3::new(2.5, 64.0, 0.5), 0.6, 1.95),
+            snap(3, Vector3::new(20.5, 64.0, 0.5), 0.6, 1.95),
+        ];
+        let view = EntityView::new(entities, 2);
+        let query = box_aabb([-2.0, 60.0, -2.0], [4.0, 70.0, 4.0]);
+        let mut got = Vec::new();
+        view.for_each_in_aabb(&query, |e| {
+            got.push(e.id.0);
+            // Requête imbriquée depuis le callback.
+            let mut inner = 0usize;
+            view.for_each_in_aabb(&query, |_| {
+                inner += 1;
+                true
+            });
+            assert_eq!(inner, 2);
+            true
+        });
+        assert_eq!(got, vec![1, 2]);
+        // Requête suivante : même tampon, même ordre, aucune pollution.
+        let mut again = Vec::new();
+        view.for_each_in_aabb(&query, |e| {
+            again.push(e.id.0);
+            true
+        });
+        assert_eq!(again, vec![1, 2]);
+        // Balayage complet (plage non finie) toujours exact.
+        let all = box_aabb(
+            [f32::NEG_INFINITY, -1.0, -1.0],
+            [f32::INFINITY, 1.0, 1.0],
+        );
+        let mut ids = Vec::new();
+        view.for_each_in_aabb(&all, |e| {
+            ids.push(e.id.0);
+            true
+        });
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
 }
