@@ -999,9 +999,23 @@ impl MeshGrid {
     }
 
     #[inline]
-    fn index(&self, x: usize, y: usize, z: usize) -> usize {
+    pub(super) fn index(&self, x: usize, y: usize, z: usize) -> usize {
         let gy = y - self.scan_start + 1;
         (gy * GRID_DIM_Z + (z + 1)) * GRID_DIM_X + (x + 1)
+    }
+
+    /// État et bloc d'une cellule `(x, y, z)` de la fenêtre (x/z 0..16, y
+    /// dans la plage scannée).
+    #[inline]
+    pub(super) fn state_block(&self, x: usize, y: usize, z: usize) -> (u16, u16) {
+        let i = self.index(x, y, z);
+        (self.states[i], self.blocks[i])
+    }
+
+    /// État seul d'une cellule de la fenêtre.
+    #[inline]
+    pub(super) fn state(&self, x: usize, y: usize, z: usize) -> u16 {
+        self.states[self.index(x, y, z)]
     }
 
     #[inline]

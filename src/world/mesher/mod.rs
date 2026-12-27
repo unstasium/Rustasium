@@ -309,7 +309,7 @@ impl GreedyMesher {
                 nb,
                 origin: b.origin,
             };
-            Self::emit_section_extras(&sec_ctx, tints, y_start, y_end, b);
+            Self::emit_section_extras(&sec_ctx, &grid, tints, y_start, y_end, b);
             let finished = std::mem::take(b).finish();
             out.push((sy as u8, Some(finished)));
         }
@@ -319,6 +319,7 @@ impl GreedyMesher {
     /// Fluides et blocs non cubiques d'une section (après les quads greedy).
     fn emit_section_extras(
         ctx: &MeshCtx,
+        grid: &greedy::MeshGrid,
         tints: &ChunkBiomeTints,
         y_start: usize,
         y_end: usize,
@@ -326,24 +327,21 @@ impl GreedyMesher {
     ) {
         Self::emit_fluid_blocks(
             ctx,
+            grid,
             tints,
             y_start,
             y_end,
             &mut b.transparent_vertices,
             &mut b.transparent_indices,
         );
-        let chunk = ctx.chunk;
         for y in y_start..y_end {
             for z in 0..CHUNK_SIZE_Z {
-                let row = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X;
                 for x in 0..CHUNK_SIZE_X {
-                    // Balayage local déjà borné (0..16, 0..384) : accès
-                    // linéaire direct à la palette, sans revalider x/y/z.
-                    let state = chunk.state_at_index_in_bounds(row + x);
+                    // La grille de fenêtre a déjà lu palette + bordures.
+                    let (state, id) = grid.state_block(x, y, z);
                     if state == 0 {
                         continue;
                     }
-                    let id = block_of_state(state);
                     if is_non_cube(id) {
                         let mut layer = render_layer(id);
                         if layer == crate::registry::RenderLayer::Solid && is_cross(id) {
@@ -420,7 +418,7 @@ impl GreedyMesher {
             }
         }
         greedy::return_quads_scratch(quads);
-        Self::emit_section_extras(&ctx, tints, y_start, y_end, &mut buffers);
+        Self::emit_section_extras(&ctx, &grid, tints, y_start, y_end, &mut buffers);
         buffers.finish()
     }
 }

@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### Moteur : extras du mesher sur la grille de fenêtre et tables denses de classification
+- **Extras (fluides + modèles non cubiques)** (`world/mesher/mod.rs`,
+  `world/mesher/fluid.rs`, `world/mesher/greedy.rs`) : `emit_section_extras` et
+  `emit_fluid_blocks` relisent l'état/bloc depuis la `MeshGrid` de la fenêtre
+  (`state_block`/`state`, index linéaire) au lieu de refaire un accès palette
+  par cellule ; la grille est partagée avec le greedy (construite une fois par
+  fenêtre, sections incluses). Même ordre d'émission, sortie identique.
+- **Classification des blocs** (`world/chunk.rs`) : tables denses
+  `NON_CUBE_TABLE` et `CROSS_TABLE` pour `is_non_cube`/`is_cross` (un appel par
+  cellule non-air du mesher), avec repli direct tant que les données
+  Prismarine ou le registre de rendu ne sont pas installés.
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, 16 colonnes 4×4,
+  `--ignored`) : 4,89 ms/colonne avant la vague 1 → 3,93 ms après la vague 1 →
+  **3,73–3,76 ms** après cette passe (59,7–60,1 ms), soit **~23 %** de gain
+  total à 84 717 quads identiques.
+- **Tests** : `world::mesher` 78 verts (3 ignorés) ; maillage identique
+  section par section et grille égale à `MeshCtx` conservés.
+
 ### Moteur : mesher en grille dense de fenêtre et caches d'états (fluide, lumière, occlusion)
 - **Mesher** (`world/mesher/greedy.rs`, `world/mesher/mod.rs`) : nouvelle
   `MeshGrid` construite une seule fois par fenêtre de maillage (18 × H+2 × 18,

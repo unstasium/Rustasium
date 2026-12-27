@@ -156,10 +156,32 @@ pub fn block_name(id: u16) -> &'static str {
 /// cactus serait rendu comme un cube plein.
 pub const MODEL_MESHED_CUBES: &[u16] = &[BLOCK_CACTUS];
 
+/// Tables denses par bloc (`modèle non cubique`, `croix`) : `is_non_cube`/
+/// `is_cross` sont interrogés pour chaque cellule non-air du mesher (greedy +
+/// extras) et dans la pose/casse ; le repli registre refait sinon deux
+/// `OnceLock` et une recherche de boîtes par appel.
+static NON_CUBE_TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+static CROSS_TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+
 /// Le bloc a-t-il un modèle non-cubique (escalier, dalle, croix, clôture…) ?
 #[inline]
 pub fn is_non_cube(id: u16) -> bool {
-    crate::registry::has_model(id) || MODEL_MESHED_CUBES.contains(&id)
+    if let Some(table) = NON_CUBE_TABLE.get() {
+        return table.get(id as usize).copied().unwrap_or(false);
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 || !crate::registry::is_ready() {
+        return crate::registry::has_model(id) || MODEL_MESHED_CUBES.contains(&id);
+    }
+    let table = NON_CUBE_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| {
+                let b = b as u16;
+                crate::registry::has_model(b) || MODEL_MESHED_CUBES.contains(&b)
+            })
+            .collect()
+    });
+    table.get(id as usize).copied().unwrap_or(false)
 }
 
 /// Le bloc est-il un cube plein (remplit toute la cellule) ?
@@ -207,10 +229,30 @@ pub fn is_cutout(id: u16) -> bool {
 /// Le bloc est-il un modèle "croix" (herbe/fleur : modèle sans collision) ?
 #[inline]
 pub fn is_cross(id: u16) -> bool {
-    is_non_cube(id)
-        && crate::minecraft_data::collision_boxes(id)
-            .map(|b| b.is_empty())
-            .unwrap_or(false)
+    if let Some(table) = CROSS_TABLE.get() {
+        return table.get(id as usize).copied().unwrap_or(false);
+    }
+    let count = crate::minecraft_data::block_count();
+    if count == 0 || !crate::registry::is_ready() {
+        return is_non_cube(id)
+            && crate::minecraft_data::collision_boxes(id)
+                .map(|b| b.is_empty())
+                .unwrap_or(false);
+    }
+    // La table `NON_CUBE_TABLE` est construite avant `CROSS_TABLE` (même
+    // prérequis : registre de rendu + données Prismarine installés).
+    let table = CROSS_TABLE.get_or_init(|| {
+        (0..count)
+            .map(|b| {
+                let b = b as u16;
+                is_non_cube(b)
+                    && crate::minecraft_data::collision_boxes(b)
+                        .map(|boxes| boxes.is_empty())
+                        .unwrap_or(false)
+            })
+            .collect()
+    });
+    table.get(id as usize).copied().unwrap_or(false)
 }
 
 /// Face direction pour le greedy meshing

@@ -84,20 +84,18 @@ impl GreedyMesher {
     /// couleur du biome de sa colonne (`BiomeColors.WATER_COLOR_RESOLVER`).
     pub(super) fn emit_fluid_blocks(
         ctx: &MeshCtx,
+        grid: &super::greedy::MeshGrid,
         tints: &ChunkBiomeTints,
         y_start: usize,
         y_end: usize,
         vertices: &mut Vec<GreedyVertex>,
         indices: &mut Vec<u32>,
     ) {
-        let chunk = ctx.chunk;
         for y in y_start..y_end {
             for z in 0..CHUNK_SIZE_Z {
-                let row = (y * CHUNK_SIZE_X + z) * CHUNK_SIZE_X;
                 for x in 0..CHUNK_SIZE_X {
-                    // Cellule locale déjà bornée : lecture linéaire de la
-                    // palette (l'air est l'état 0, majoritaire dans une section).
-                    let state = chunk.state_at_index_in_bounds(row + x);
+                    // État déjà extrait dans la grille dense de fenêtre.
+                    let state = grid.state(x, y, z);
                     if state == 0 {
                         continue;
                     }
