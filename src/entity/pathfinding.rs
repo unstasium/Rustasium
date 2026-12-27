@@ -29,7 +29,11 @@
 //     `g`/parent et de caches par appel des états de blocs lus et des
 //     résultats `floor_node_mode(x, z, from_y)` ; les deux essais de
 //     `find_path` partagent ces caches (`World` immuable pendant la
-//     recherche). Mesure reproductible : `pathfinding_bench` ;
+//     recherche). Tampons réutilisés par thread (`SearchScratch` : tables
+//     `NodeMap`, tas ouvert, tampon de lissage) ; les requêtes ponctuelles
+//     (`aabb_collides`, `standable_mode`, `floor_node_mode`…) utilisent
+//     `PathAccess::uncached` (aucune allocation). Mesure reproductible :
+//     `pathfinding_bench` ;
 //   - **budget borné** : `MAX_EXPLORED_NODES` (200, consigne P5b) nœuds
 //     développés par recherche ; si le premier essai échoue (budget épuisé),
 //     un **second essai élargi** (`MAX_EXPLORED_NODES_RETRY` = 512) couvre les
@@ -450,6 +454,31 @@ impl<V: Copy> NodeMap<V> {
         }
     }
 
+    /// Table **sans cache** : aucune allocation, `get` renvoie toujours `None`
+    /// et `insert` est un no-op. Utilisée par les requêtes ponctuelles
+    /// (`aabb_blocked`, `standable_mode`, `floor_node_mode`…), où le coût des
+    /// deux `Vec` d'un `PathAccess` complet dépassait le calcul lui-même.
+    fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Récupère un tampon réutilisable (capacité conservée) et le vide.
+    fn from_scratch(slots: Vec<Option<(Node, V)>>, hint: usize) -> Self {
+        let cap = (hint.saturating_mul(2)).next_power_of_two().max(16);
+        let mut slots = slots;
+        slots.clear();
+        slots.resize(cap, None);
+        Self { slots, len: 0 }
+    }
+
+    /// Rend le tampon au scratch (conservé pour la prochaine recherche).
+    fn into_scratch(self) -> Vec<Option<(Node, V)>> {
+        self.slots
+    }
+
     #[inline]
     fn hash(key: Node) -> usize {
         let mut h = (key.x as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -461,6 +490,9 @@ impl<V: Copy> NodeMap<V> {
 
     #[inline]
     fn get(&self, key: Node) -> Option<V> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let mask = self.slots.len() - 1;
         let mut i = Self::hash(key) & mask;
         loop {
@@ -473,6 +505,9 @@ impl<V: Copy> NodeMap<V> {
     }
 
     fn insert_raw(&mut self, key: Node, value: V) {
+        if self.slots.is_empty() {
+            return;
+        }
         let mask = self.slots.len() - 1;
         let mut i = Self::hash(key) & mask;
         loop {
@@ -501,6 +536,9 @@ impl<V: Copy> NodeMap<V> {
     }
 
     fn insert(&mut self, key: Node, value: V) {
+        if self.slots.is_empty() {
+            return;
+        }
         if (self.len + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
         }
@@ -533,6 +571,45 @@ impl<'a> PathAccess<'a> {
             states: NodeMap::with_capacity(64),
             floors: NodeMap::with_capacity(64),
         }
+    }
+
+    /// Variante sans cache ni allocation pour une requête ponctuelle.
+    fn uncached(world: &'a World, width: f32, height: f32, lava_ok: bool) -> Self {
+        Self {
+            world,
+            width,
+            height,
+            lava_ok,
+            states: NodeMap::empty(),
+            floors: NodeMap::empty(),
+        }
+    }
+
+    fn from_scratch(
+        world: &'a World,
+        width: f32,
+        height: f32,
+        lava_ok: bool,
+        states: Vec<Option<(Node, u16)>>,
+        floors: Vec<Option<(Node, Option<Node>)>>,
+    ) -> Self {
+        Self {
+            world,
+            width,
+            height,
+            lava_ok,
+            states: NodeMap::from_scratch(states, 64),
+            floors: NodeMap::from_scratch(floors, 64),
+        }
+    }
+
+    fn into_scratch(
+        self,
+    ) -> (
+        Vec<Option<(Node, u16)>>,
+        Vec<Option<(Node, Option<Node>)>>,
+    ) {
+        (self.states.into_scratch(), self.floors.into_scratch())
     }
 
     #[inline]
@@ -698,10 +775,17 @@ impl<'a> PathAccess<'a> {
     /// Lissage : retire les nœuds intermédiaires si la ligne droite entre deux
     /// nœuds de même hauteur est libre (échantillonnage par nœuds).
     fn smooth(&mut self, nodes: &mut Vec<Node>) {
+        let mut buf = Vec::new();
+        self.smooth_with(nodes, &mut buf);
+    }
+
+    /// Variante réutilisant `out` comme tampon (aucune allocation quand sa
+    /// capacité suffit : cas du scratch de recherche).
+    fn smooth_with(&mut self, nodes: &mut Vec<Node>, out: &mut Vec<Node>) {
         if nodes.len() <= 2 {
             return;
         }
-        let mut out: Vec<Node> = Vec::with_capacity(nodes.len());
+        out.clear();
         let mut i = 0usize;
         out.push(nodes[0]);
         while i + 1 < nodes.len() {
@@ -712,7 +796,8 @@ impl<'a> PathAccess<'a> {
             out.push(nodes[j]);
             i = j;
         }
-        *nodes = out;
+        nodes.clear();
+        nodes.extend_from_slice(out);
     }
 
     /// Ligne droite franchissable entre `a` et `b` (même hauteur uniquement).
@@ -747,22 +832,22 @@ fn aabb_blocked(world: &World, aabb: &Aabb) -> bool {
 /// Variante `aabb_blocked` : `lava_ok` ignore les boîtes de collision de la
 /// lave (`StriderPathNavigation.hasValidPathType` accepte `LAVA`).
 fn aabb_blocked_with(world: &World, aabb: &Aabb, lava_ok: bool) -> bool {
-    PathAccess::new(world, 0.0, 0.0, lava_ok).aabb_blocked(aabb)
+    PathAccess::uncached(world, 0.0, 0.0, lava_ok).aabb_blocked(aabb)
 }
 
 /// Le bloc sous le nœud est-il porteur ? (voir `PathAccess::has_support`.)
 fn has_support(world: &World, x: i32, y: i32, z: i32, lava_ok: bool) -> bool {
-    PathAccess::new(world, 0.0, 0.0, lava_ok).has_support(x, y, z)
+    PathAccess::uncached(world, 0.0, 0.0, lava_ok).has_support(x, y, z)
 }
 
 /// Un bloc dangereux occupe-t-il les pieds ou la tête du nœud ?
 fn hazard_at(world: &World, x: i32, y: i32, z: i32, lava_ok: bool) -> bool {
-    PathAccess::new(world, 0.0, 0.0, lava_ok).hazard_at(x, y, z)
+    PathAccess::uncached(world, 0.0, 0.0, lava_ok).hazard_at(x, y, z)
 }
 
 /// Le nœud est-il dans l'eau (pieds ou au-dessus) ?
 fn water_at(world: &World, x: i32, y: i32, z: i32) -> bool {
-    PathAccess::new(world, 0.0, 0.0, false).water_at(x, y, z)
+    PathAccess::uncached(world, 0.0, 0.0, false).water_at(x, y, z)
 }
 
 /// Nœud franchissable **et** reposant sur quelque chose (sol ou eau), hors
@@ -776,7 +861,7 @@ fn standable_mode(
     z: i32,
     lava_ok: bool,
 ) -> bool {
-    PathAccess::new(world, width, height, lava_ok).standable(x, y, z)
+    PathAccess::uncached(world, width, height, lava_ok).standable(x, y, z)
 }
 
 /// `standable_mode` sans lave (`lava_ok = false`).
@@ -807,7 +892,7 @@ fn floor_node_mode(
     from_y: i32,
     lava_ok: bool,
 ) -> Option<Node> {
-    PathAccess::new(world, width, height, lava_ok).floor_node(x, z, from_y)
+    PathAccess::uncached(world, width, height, lava_ok).floor_node(x, z, from_y)
 }
 
 /// Recherche A* bornée d'un chemin de `start` vers `goal` (les deux ajustés
@@ -816,6 +901,23 @@ fn floor_node_mode(
 /// `None` si le but est inatteignable.
 pub fn find_path(world: &World, width: f32, height: f32, start: Node, goal: Node) -> Option<Path> {
     find_path_for(world, width, height, start, goal, false)
+}
+
+/// Tampons réutilisés d'une recherche A* à l'autre (par thread) : tables de
+/// lecture du monde, `g`/parents, tas ouvert et tampon de lissage. Évite les
+/// allocations par recherche des mobs (mesure `pathfinding_bench`).
+#[derive(Default)]
+struct SearchScratch {
+    states: Vec<Option<(Node, u16)>>,
+    floors: Vec<Option<(Node, Option<Node>)>>,
+    infos: Vec<Option<(Node, NodeInfo)>>,
+    open: Vec<OpenEntry>,
+    smooth: Vec<Node>,
+}
+
+thread_local! {
+    static SEARCH_SCRATCH: std::cell::RefCell<SearchScratch> =
+        std::cell::RefCell::new(SearchScratch::default());
 }
 
 /// Variante `find_path` avec `lava_ok` (strider : la lave est franchissable).
@@ -828,9 +930,43 @@ fn find_path_for(
     lava_ok: bool,
 ) -> Option<Path> {
     // Les deux essais partagent les caches de lecture du monde (immuable).
-    let mut access = PathAccess::new(world, width, height, lava_ok);
-    find_path_with_access(&mut access, start, goal, MAX_EXPLORED_NODES).or_else(|| {
-        find_path_with_access(&mut access, start, goal, MAX_EXPLORED_NODES_RETRY)
+    SEARCH_SCRATCH.with(|cell| {
+        let Ok(mut scratch) = cell.try_borrow_mut() else {
+            let mut access = PathAccess::new(world, width, height, lava_ok);
+            return find_path_with_access(&mut access, start, goal, MAX_EXPLORED_NODES)
+                .or_else(|| {
+                    find_path_with_access(
+                        &mut access,
+                        start,
+                        goal,
+                        MAX_EXPLORED_NODES_RETRY,
+                    )
+                });
+        };
+        let states = std::mem::take(&mut scratch.states);
+        let floors = std::mem::take(&mut scratch.floors);
+        let mut access =
+            PathAccess::from_scratch(world, width, height, lava_ok, states, floors);
+        let result = find_path_with_access_scratch(
+            &mut access,
+            start,
+            goal,
+            MAX_EXPLORED_NODES,
+            &mut scratch,
+        )
+        .or_else(|| {
+            find_path_with_access_scratch(
+                &mut access,
+                start,
+                goal,
+                MAX_EXPLORED_NODES_RETRY,
+                &mut scratch,
+            )
+        });
+        let (states, floors) = access.into_scratch();
+        scratch.states = states;
+        scratch.floors = floors;
+        result
     })
 }
 
@@ -872,6 +1008,17 @@ fn find_path_with_access(
     goal: Node,
     budget: usize,
 ) -> Option<Path> {
+    let mut scratch = SearchScratch::default();
+    find_path_with_access_scratch(access, start, goal, budget, &mut scratch)
+}
+
+fn find_path_with_access_scratch(
+    access: &mut PathAccess<'_>,
+    start: Node,
+    goal: Node,
+    budget: usize,
+    scratch: &mut SearchScratch,
+) -> Option<Path> {
     let start = access.floor_node(start.x, start.z, start.y)?;
     let goal = access.floor_node(goal.x, goal.z, goal.y)?;
     if start == goal {
@@ -879,8 +1026,11 @@ fn find_path_with_access(
     }
 
     let h = |n: Node| n.manhattan(goal) as f32 * HEURISTIC_WEIGHT;
-    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::new();
-    let mut infos: NodeMap<NodeInfo> = NodeMap::with_capacity(64);
+    let mut open_vec = std::mem::take(&mut scratch.open);
+    open_vec.clear();
+    let mut open: BinaryHeap<OpenEntry> = BinaryHeap::from(open_vec);
+    let mut infos: NodeMap<NodeInfo> =
+        NodeMap::from_scratch(std::mem::take(&mut scratch.infos), 64);
     infos.insert(
         start,
         NodeInfo {
@@ -894,19 +1044,22 @@ fn find_path_with_access(
     });
 
     let mut explored = 0usize;
-    while let Some(OpenEntry { node, .. }) = open.pop() {
+    let result = loop {
+        let Some(OpenEntry { node, .. }) = open.pop() else {
+            break None;
+        };
         if node == goal {
             let mut nodes = reconstruct(&infos, node, start);
             nodes.remove(0); // le nœud de départ n'est pas une étape
             if nodes.len() > MAX_PATH_NODES {
                 nodes.truncate(MAX_PATH_NODES);
             }
-            access.smooth(&mut nodes);
-            return Some(Path::new(nodes));
+            access.smooth_with(&mut nodes, &mut scratch.smooth);
+            break Some(Path::new(nodes));
         }
         explored += 1;
         if explored > budget {
-            return None;
+            break None;
         }
         let g_node = infos.get(node).map_or(f32::INFINITY, |info| info.g);
         for (dx, dz) in DIRECTIONS {
@@ -938,8 +1091,10 @@ fn find_path_with_access(
                 });
             }
         }
-    }
-    None
+    };
+    scratch.infos = infos.into_scratch();
+    scratch.open = open.into_vec();
+    result
 }
 
 /// Remonte la chaîne des parents jusqu'au départ (chemin départ → but).
@@ -988,6 +1143,31 @@ mod tests {
 
     /// Le lissage peut réduire un chemin à très peu de nœuds : ce test fixe le
     /// nombre de nœuds d'un chemin lissé simple (documentation du lissage).
+    /// Les tampons thread-local de recherche sont vidés entre deux appels :
+    /// des recherches successives (succès, échec, succès) donnent exactement
+    /// les mêmes chemins qu'un appel isolé.
+    #[test]
+    fn recherches_successives_sans_etat_residuel() {
+        let mut world = flat_world();
+        for y in 300..=302 {
+            for z in 0..=8 {
+                world.set_block_world(10, y, z, BLOCK_STONE);
+            }
+        }
+        let a = Node::new(5, 300, 4);
+        let b = Node::new(15, 300, 4);
+        let first = find_path(&world, W, H, a, b).expect("premier chemin");
+        assert!(find_path(&world, W, H, Node::new(5, 300, 5), Node::new(20, 300, 20))
+            .is_some());
+        let second = find_path(&world, W, H, a, b).expect("second chemin");
+        assert_eq!(first.nodes, second.nodes);
+        let c = Node::new(4, 300, 4);
+        let d = Node::new(14, 300, 4);
+        let p1 = find_path(&world, W, H, c, d).expect("chemin simple");
+        let p2 = find_path(&world, W, H, c, d).expect("chemin simple répété");
+        assert_eq!(p1.nodes, p2.nodes);
+    }
+
     #[test]
     fn lissage_compte_les_noeuds() {
         let world = flat_world();

@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur : tampons réutilisables du pathfinding A* et requêtes ponctuelles sans allocation
+- **Tampons par thread** (`entity/pathfinding.rs`) : `SearchScratch` conserve
+  entre deux recherches les tables `NodeMap` (`states`, `floors`, `infos`), le
+  tas ouvert (`BinaryHeap`) et le tampon de lissage. Les deux essais partagent
+  toujours les caches de lecture du monde ; le tas est vidé avant chaque
+  tentative (aucune entrée résiduelle d'un appel à l'autre).
+- **Requêtes ponctuelles sans allocation** : `aabb_collides`,
+  `standable_mode`, `floor_node_mode`, `has_support`, `hazard_at`, `water_at`
+  passent par `PathAccess::uncached` (tables vides, aucun `Vec` de 128 entrées
+  par appel), au lieu d'un `PathAccess` complet.
+- **Mesure reproductible** (`pathfinding_bench`, même poste, profil test) :
+  200 recherches sur le banc 0,117 → 0,111 ms/recherche (×1,05) ; les appels
+  ponctuels n'allouent plus. Résultats A* inchangés (nœuds identiques).
+- **Tests** : `recherches_successives_sans_etat_residuel` (mêmes chemins après
+  des recherches successives) ; 18 tests `entity::pathfinding::tests` verts.
+
 ### Correctifs : brûlure `ON_FIRE` hors armure et attentes d'armure des mobs
 - **`DamageKind::OnFire`** (`entity/mob.rs`) : la brûlure continue
   (`LivingEntity.tick` → `hurt(1.0F, on_fire)`) suit le tag Vanilla
