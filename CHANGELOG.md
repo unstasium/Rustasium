@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### Gameplay : attribution des dégâts d'explosion à leur auteur (`TrappedTnt`/creeper/projectile)
+- **Source propagée** (`world/block_entity/explosion.rs`) : `EntityDamage` porte
+  `source: Option<TntOwner>` (`Explosion.getDamageSource().getEntity()` =
+  `getIndirectSourceEntity`) ; nouvelle `damage_for_target_with_source`
+  (l'ancienne `damage_for_target` reste équivalente avec `None`), utilisée par
+  `explode_impl` avec la source vive de l'explosion (propriétaire du TNT,
+  tireur d'un projectile, mob explosif).
+- **Application fidèle** (`entity/mob.rs`, `app/frame.rs`) : nouveau
+  `Mob::hurt_from_explosion` : source joueur → `hurt_from_player`
+  (`hurt_by_player`, `DamageKind::Player`, immunité de l'Allay aimé, ripostes),
+  source mob → `hurt_from_mob` (`last_attacker_kind` pour le butin), source
+  nulle → dégâts environnementaux `Generic`. Le tick monde applique désormais
+  les dégâts d'explosion aux mobs par ce chemin (au lieu de `hurt` brut).
+- **Documentation** (`tnt.rs`, `explosion.rs`) : l'écart « la source n'est pas
+  transmise aux dégâts publiés » est fermé ; reste documenté le creeper chargé
+  explosant (`TntOwner::Mob(Creeper)` sans drapeau chargé pour la tête de
+  creeper) et Blast Protection non modélisée.
+- **Tests** : `world::block_entity::explosion::tests::entity_damage_propagates_source`,
+  `entity::mob::tests::degats_explosion_attribues_a_la_source`
+  (joueur / creeper / nul / Allay aimé) ; 11 tests du module explosion verts.
+
 ### Moteur : extras du mesher sur la grille de fenêtre et tables denses de classification
 - **Extras (fluides + modèles non cubiques)** (`world/mesher/mod.rs`,
   `world/mesher/fluid.rs`, `world/mesher/greedy.rs`) : `emit_section_extras` et

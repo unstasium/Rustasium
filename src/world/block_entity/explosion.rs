@@ -53,7 +53,11 @@
 // }
 // ```
 // Les chunks détruits sont renvoyés par `World::tick` (phase TNT) : rien à
-// câbler. Le **dampening** d'enchantement Blast Protection
+// câbler. Chaque `EntityDamage` porte `source: Option<TntOwner>`
+// (`Explosion.getDamageSource().getEntity()` = `getIndirectSourceEntity`) :
+// l'app l'applique aux mobs via `Mob::hurt_from_explosion` (joueur →
+// `hurt_by_player`/ripostes, mob → `killer`, nul → dégâts environnementaux).
+// Le **dampening** d'enchantement Blast Protection
 // (`ProtectionEnchantment.getExplosionKnockbackAfterDampener`) n'est pas
 // modélisé (documenté).
 use cgmath::{InnerSpace, Point3, Vector3};
@@ -120,11 +124,17 @@ pub struct ExplosionParticle {
 /// Dégâts d'explosion à appliquer par l'app (drainés par
 /// [`take_pending_entity_damage`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EntityDamage {    pub target: DamageTarget,
+pub struct EntityDamage {
+    pub target: DamageTarget,
     /// Dégâts (`entity.hurt`) — 0 possible (recul seul, Vanilla).
     pub damage: f32,
     /// Recul (`entity.setDeltaMovement(delta + direction × d10)`).
     pub knockback: [f32; 3],
+    /// Auteur indirect de l'explosion (`Explosion.getDamageSource()` :
+    /// `getDirectEntity` = centre, `getEntity` = propriétaire du TNT, tireur
+    /// du projectile ou mob explosif). `None` = source sans entité
+    /// (`DamageTypes.EXPLOSION` pur).
+    pub source: Option<super::tnt::TntOwner>,
 }
 
 /// Une pile lâchée par l'explosion (`Block.popResource` côté app) : position
@@ -345,7 +355,9 @@ fn explode_impl(
     // voit donc les blocs encore en place.
     let targets = TARGETS.with(|slot| slot.borrow().clone());
     for target in &targets {
-        if let Some(damage) = damage_for_target(world, center, radius, target) {
+        if let Some(damage) =
+            damage_for_target_with_source(world, center, radius, target, source)
+        {
             PENDING_DAMAGE.with(|slot| slot.borrow_mut().push(damage));
         }
     }
@@ -920,6 +932,19 @@ pub fn damage_for_target(
     radius: f32,
     target: &ExplosionTarget,
 ) -> Option<EntityDamage> {
+    damage_for_target_with_source(world, center, radius, target, None)
+}
+
+/// Variante de [`damage_for_target`] portant l'auteur indirect de
+/// l'explosion (`Explosion.getDamageSource().getEntity()`) pour attribuer
+/// dégâts/butin/ripostes comme Vanilla.
+pub fn damage_for_target_with_source(
+    world: &World,
+    center: [f64; 3],
+    radius: f32,
+    target: &ExplosionTarget,
+    source: Option<super::tnt::TntOwner>,
+) -> Option<EntityDamage> {
     let f2 = radius * 2.0;
     let (cx, cy, cz) = (center[0], center[1], center[2]);
     let (px, py, pz) = (
@@ -947,6 +972,7 @@ pub fn damage_for_target(
         target: target.target,
         damage,
         knockback: [(nx * d10) as f32, (ny * d10) as f32, (nz * d10) as f32],
+        source,
     })
 }
 
@@ -1411,6 +1437,48 @@ mod tests {
             "distance oculaire non nulle"
         );
         clear_targets();
+        clear_explosion_drops();
+    }
+
+    /// `Explosion.getDamageSource().getEntity()` : l'auteur indirect
+    /// (`TntOwner`) est propagé dans chaque `EntityDamage` (joueur, mob, nul).
+    #[test]
+    fn entity_damage_propagates_source() {
+        data();
+        let _guard = test_lock();
+        clear_targets();
+        clear_pending_entity_damage();
+        clear_explosion_drops();
+        let mut world = flat_world(7);
+        let center = [8.5, 300.5, 8.5];
+        set_targets(vec![player_target([9.5, 300.0, 8.5])]);
+
+        explode_with_source(&mut world, center, 4.0, Some(tnt::TntOwner::Player));
+        let d = take_pending_entity_damage();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].source, Some(tnt::TntOwner::Player));
+
+        clear_targets();
+        clear_pending_entity_damage();
+        set_targets(vec![player_target([9.5, 300.0, 8.5])]);
+        explode_with_source(
+            &mut world,
+            center,
+            4.0,
+            Some(tnt::TntOwner::Mob(
+                crate::entity::registry::MobKind::Creeper,
+            )),
+        );
+        let d = take_pending_entity_damage();
+        assert_eq!(
+            d[0].source,
+            Some(tnt::TntOwner::Mob(
+                crate::entity::registry::MobKind::Creeper
+            ))
+        );
+
+        clear_targets();
+        clear_pending_entity_damage();
         clear_explosion_drops();
     }
 

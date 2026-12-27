@@ -88,9 +88,11 @@
 // ── Écarts documentés (reste non porté) ─────────────────────────────────
 // Écarts documentés :
 //   · attribution des **dégâts/butin** au propriétaire : `PrimedTnt.owner` est
-//     porté et propagé ici, mais `super::explosion` ne transmet pas la source
-//     (`Explosion.getIndirectSourceEntity`) aux dégâts publiés — l'app lit
-//     `owner` (câblage ci-dessus) ;
+//     porté, propagé aux TNT en chaîne et publié par `super::explosion` dans
+//     `EntityDamage.source` (`Explosion.getDamageSource().getEntity()`) ;
+//     l'app applique les dégâts aux mobs via `Mob::hurt_from_explosion`
+//     (crédit joueur, `killer` mob, ripostes) ; côté joueur, la source reste
+//     reconstruite depuis le recul pour le blocage au bouclier ;
 //   · propriétaire des TNT amorcés par une explosion **non-TNT** : les
 //     boules de feu (`LargeFireball.onHit`) transmettent désormais leur
 //     `Projectile.getOwner` via `explode_*_source` (`FireballExplosionEvent.owner`

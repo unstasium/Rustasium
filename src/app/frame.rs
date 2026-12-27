@@ -2075,7 +2075,7 @@ impl App {
                         }
                         crate::world::block_entity::explosion::DamageTarget::Mob(i) => {
                             if let Some(m) = self.mobs.get_mut(i) {
-                                m.hurt(dmg.damage);
+                                m.hurt_from_explosion(dmg.damage, dmg.source);
                                 m.velocity += kb;
                             }
                         }

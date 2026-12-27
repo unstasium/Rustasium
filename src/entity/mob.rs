@@ -10321,6 +10321,33 @@ impl Mob {
         applied
     }
 
+    /// Dégâts d'une explosion (`Explosion.hurtEntities` →
+    /// `entity.hurt(explosion.getDamageSource(), dégâts)`).
+    ///
+    /// `Explosion.getDamageSource()` porte `getEntity()` =
+    /// `getIndirectSourceEntity()` : un joueur donne
+    /// `DamageTypes.PLAYER_EXPLOSION` (crédit `killed_by_player`, `LastHurtByPlayer`,
+    /// riposte), une créature `MOB_EXPLOSION` (`killer`), sinon `EXPLOSION`
+    /// sans entité (dégâts environnementaux). Écart documenté : le propriétaire
+    /// d'un TNT est un [`TntOwner`] sans instance vivante ; un creeper chargé
+    /// explosant reste `TntOwner::Mob(Creeper)` (pas de drapeau « chargé »
+    /// dans le propriétaire, donc pas de tête de creeper par explosion).
+    pub fn hurt_from_explosion(
+        &mut self,
+        amount: f32,
+        source: Option<crate::world::block_entity::tnt::TntOwner>,
+    ) -> bool {
+        match source {
+            Some(crate::world::block_entity::tnt::TntOwner::Player) => {
+                self.hurt_from_player(amount)
+            }
+            Some(crate::world::block_entity::tnt::TntOwner::Mob(kind)) => {
+                self.hurt_from_mob(amount, kind)
+            }
+            None => self.hurt_kind_sourced(amount, DamageKind::Generic, None, None, false),
+        }
+    }
+
     /// Coup porté par une autre créature identifiée (`DamageSource.getEntity()`
     /// → `killer` de butin).
     pub fn hurt_from_mob(&mut self, amount: f32, attacker: MobKind) -> bool {
@@ -43162,6 +43189,42 @@ mod brain_v3_tests {
         trader.clear_restriction();
         assert!(!trader.has_restriction());
         assert!(trader.is_within_restriction_here());
+    }
+
+    /// Attribution d'une explosion (`Explosion.hurtEntities`) : source joueur
+    /// → `hurt_by_player` + `DamageKind::Player` ; source mob → `killer` ;
+    /// sans source → dégâts environnementaux (pas de `hurt_by_player`).
+    #[test]
+    fn degats_explosion_attribues_a_la_source() {
+        use crate::world::block_entity::tnt::TntOwner;
+        let mut zombie = spawn(MobKind::Zombie, 8.5, 300.0, 8.5);
+        zombie.health = 100.0;
+        assert!(zombie.hurt_from_explosion(1.0, Some(TntOwner::Player)));
+        assert!(zombie.hurt_by_player);
+        assert_eq!(zombie.last_damage_kind, DamageKind::Player);
+        assert_eq!(zombie.last_attacker_kind, None);
+
+        let mut skeleton = spawn(MobKind::Skeleton, 8.5, 300.0, 8.5);
+        skeleton.health = 100.0;
+        assert!(skeleton.hurt_from_explosion(1.0, Some(TntOwner::Mob(MobKind::Creeper))));
+        assert!(!skeleton.hurt_by_player);
+        assert_eq!(skeleton.last_damage_kind, DamageKind::Mob);
+        assert_eq!(skeleton.last_attacker_kind, Some(MobKind::Creeper));
+
+        let mut cow = spawn(MobKind::Cow, 8.5, 300.0, 8.5);
+        cow.health = 100.0;
+        assert!(cow.hurt_from_explosion(1.0, None));
+        assert!(!cow.hurt_by_player);
+        assert_eq!(cow.last_damage_kind, DamageKind::Generic);
+        assert_eq!(cow.last_attacker_kind, None);
+
+        // Allay : immunisé aux dégâts d'une explosion dont la source est le
+        // joueur aimé (`Allay.hurt` lit `DamageSource.getEntity() instanceof Player`).
+        let mut allay = spawn(MobKind::Allay, 8.5, 300.0, 8.5);
+        if let Some(a) = allay.allay.as_mut() {
+            a.liked_player = true;
+        }
+        assert!(!allay.hurt_from_explosion(5.0, Some(TntOwner::Player)));
     }
 
     #[test]
