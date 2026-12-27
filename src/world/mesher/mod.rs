@@ -248,9 +248,18 @@ impl GreedyMesher {
         let mut sy_first = 0usize;
         while sy_first < total_sections {
             let count = RUN_SECTIONS.min(total_sections - sy_first);
-            out.extend(Self::mesh_window_sections(
-                chunk, nb, sy_first, count, &tints,
-            ));
+            // Fenêtre entièrement vide (ciel, sous-sol hors terrain) : aucune
+            // face ne peut être émise ni fusionnée à travers elle ; inutile de
+            // construire la grille dense 18 × 66 × 18 et d'extraire 6 faces.
+            if (sy_first..sy_first + count).all(|sy| chunk.section_is_empty(sy)) {
+                for i in 0..count {
+                    out.push(((sy_first + i) as u8, None));
+                }
+            } else {
+                out.extend(Self::mesh_window_sections(
+                    chunk, nb, sy_first, count, &tints,
+                ));
+            }
             sy_first += RUN_SECTIONS;
         }
         out

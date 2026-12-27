@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Moteur mesher : fenêtres entièrement vides ignorées dans `mesh_column_sections`
+- **Court-circuit** (`world/mesher/mod.rs`) : `GreedyMesher::mesh_column_sections`
+  ne construit plus la grille dense 18 × 66 × 18 ni n'extrait les six faces
+  pour une fenêtre de [`RUN_SECTIONS`] sections dont toutes les sections sont
+  vides (ciel au-dessus du terrain, profondeur sous le terrain) : elle émet
+  directement ses sections `None`, résultat identique bit pour bit à
+  `mesh_section_with_borders` (aucune face ne peut démarrer ni se fusionner
+  dans une fenêtre vide).
+- **Mesure reproductible** (`world::mesher::tests::bench_mesh_column_sections_16`,
+  16 colonnes seed 42, même machine, profil test) : **3,76 ms/colonne →
+  2,88 ms/colonne** (≈ −23 %) à nombre de quads identique (84 717).
+- **Tests** : `world::mesher::tests::` **8 passés** (2 ignorés : benches),
+  dont `mesh_column_sections_identique_aux_sections_isolees` qui vérifie
+  l'identité exacte sommets/indices/sections avec le maillage section par
+  section.
+
 ### Création de monde : coffre bonus posé une seule fois au spawn initial (`generateBonusChest`)
 - **Champ `initialized`** (`saves.rs`) : `WorldSave` porte
   `PrimaryLevelData.isInitialized` (`serde(default = true)` : les anciens
