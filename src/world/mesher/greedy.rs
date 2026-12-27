@@ -938,6 +938,33 @@ pub(super) struct MeshGrid {
     opaque: Vec<u8>,
 }
 
+/// Scratch par thread des grilles de fenêtre : les quatre vecteurs d'une
+/// grille de 18 × 66 × 18 (~107 Kio) sont réutilisés d'une fenêtre à l'autre
+/// au lieu d'être réalloués à chaque chunk/section.
+#[derive(Default)]
+struct GridArrays {
+    states: Vec<u16>,
+    blocks: Vec<u16>,
+    light: Vec<u8>,
+    opaque: Vec<u8>,
+}
+
+thread_local! {
+    static GRID_SCRATCH: RefCell<GridArrays> = RefCell::new(GridArrays::default());
+}
+
+impl Drop for MeshGrid {
+    fn drop(&mut self) {
+        let arrays = GridArrays {
+            states: std::mem::take(&mut self.states),
+            blocks: std::mem::take(&mut self.blocks),
+            light: std::mem::take(&mut self.light),
+            opaque: std::mem::take(&mut self.opaque),
+        };
+        GRID_SCRATCH.with(|slot| *slot.borrow_mut() = arrays);
+    }
+}
+
 const GRID_DIM_X: usize = CHUNK_SIZE_X + 2;
 const GRID_DIM_Z: usize = CHUNK_SIZE_Z + 2;
 const GRID_STRIDE_Z: isize = GRID_DIM_Z as isize;
@@ -952,10 +979,21 @@ impl MeshGrid {
         let height = scan_end.saturating_sub(scan_start);
         let rows = height + 2;
         let n = rows * GRID_DIM_X * GRID_DIM_Z;
-        let mut states = vec![0u16; n];
-        let mut blocks = vec![0u16; n];
-        let mut light = vec![FULL_SKY; n];
-        let mut opaque = vec![0u8; n];
+        let mut arrays = GRID_SCRATCH.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        let GridArrays {
+            mut states,
+            mut blocks,
+            mut light,
+            mut opaque,
+        } = std::mem::take(&mut arrays);
+        states.clear();
+        states.resize(n, 0);
+        blocks.clear();
+        blocks.resize(n, 0);
+        light.clear();
+        light.resize(n, FULL_SKY);
+        opaque.clear();
+        opaque.resize(n, 0);
         for gy in 0..rows {
             let y = scan_start as i32 - 1 + gy as i32;
             if y < 0 || y >= CHUNK_SIZE_Y as i32 {
@@ -1334,12 +1372,17 @@ impl GreedyMesher {
             match face {
                 Face::North | Face::South => {
                     for z in 0..CHUNK_SIZE_Z {
+                        let base = grid.index(0, scan_start, z);
                         Self::greedy_2d_slice(
                             grid,
                             face,
                             tints,
-                            z,
-                            |u, v| (u, v + scan_start, z),
+                            base,
+                            1,
+                            GRID_STRIDE_Y as usize,
+                            |u, _v| (u, z),
+                            scan_start,
+                            1,
                             CHUNK_SIZE_X,
                             scan_height,
                             mask,
@@ -1351,12 +1394,17 @@ impl GreedyMesher {
                 }
                 Face::West | Face::East => {
                     for x in 0..CHUNK_SIZE_X {
+                        let base = grid.index(x, scan_start, 0);
                         Self::greedy_2d_slice(
                             grid,
                             face,
                             tints,
-                            x,
-                            |u, v| (x, v + scan_start, u),
+                            base,
+                            GRID_STRIDE_Z as usize,
+                            GRID_STRIDE_Y as usize,
+                            |u, _v| (x, u),
+                            scan_start,
+                            1,
                             CHUNK_SIZE_Z,
                             scan_height,
                             mask,
@@ -1372,12 +1420,17 @@ impl GreedyMesher {
                     // filtre chaque section dupliquerait toutes les faces du
                     // dessus/dessous de la colonne).
                     for y in emit_start..emit_start + emit_height {
+                        let base = grid.index(0, y, 0);
                         Self::greedy_2d_slice(
                             grid,
                             face,
                             tints,
+                            base,
+                            1,
+                            GRID_STRIDE_Z as usize,
+                            |u, v| (u, v),
                             y,
-                            |u, v| (u, y, v),
+                            0,
                             CHUNK_SIZE_X,
                             CHUNK_SIZE_Z,
                             mask,
@@ -1401,8 +1454,12 @@ impl GreedyMesher {
         grid: &MeshGrid,
         face: Face,
         tints: &ChunkBiomeTints,
-        _slice_coord: usize,
-        coord_map: F,
+        base_index: usize,
+        u_stride: usize,
+        v_stride: usize,
+        tint_coord: F,
+        base_y: usize,
+        y_stride: usize,
         dim_u: usize,
         dim_v: usize,
         mask: &mut [MaskCell],
@@ -1410,7 +1467,7 @@ impl GreedyMesher {
         emit_start: usize,
         emit_end: usize,
     ) where
-        F: Fn(usize, usize) -> (usize, usize, usize),
+        F: Fn(usize, usize) -> (usize, usize),
     {
         // Masque des faces visibles pour cette tranche, réutilisé sans
         // allocation (capacité maximale 16×384 pour les faces verticales).
@@ -1420,9 +1477,9 @@ impl GreedyMesher {
         let (ndx, ndy, ndz) = face.normal();
         let n_off = MeshGrid::offset(ndx as isize, ndy as isize, ndz as isize);
         for v in 0..dim_v {
+            let row_base = base_index + v * v_stride;
             for u in 0..dim_u {
-                let (x, y, z) = coord_map(u, v);
-                let base = grid.index(x, y, z);
+                let base = row_base + u * u_stride;
                 let state = grid.states[base];
                 let block_id = grid.blocks[base];
                 if block_id == BLOCK_AIR {
@@ -1442,7 +1499,8 @@ impl GreedyMesher {
                     continue;
                 }
                 // Teinte de biome de la colonne (repli : teinte du registre).
-                let tint = tints.face_tint(block_id, x, z, face).unwrap_or_else(|| {
+                let (tx, tz) = tint_coord(u, v);
+                let tint = tints.face_tint(block_id, tx, tz, face).unwrap_or_else(|| {
                     crate::registry::tint(block_id, registry_tint_index(face))
                 });
                 let (ao, light) = grid.face_ao_light(base, face);
@@ -1493,7 +1551,8 @@ impl GreedyMesher {
                 // Propriété du run : seule la section qui contient son début
                 // l'émet. Un run fusionné qui déborde de la section est ainsi
                 // émis une seule fois (les sections suivantes le sautent).
-                let (qx, qy, qz) = coord_map(u, v);
+                let (qx, qz) = tint_coord(u, v);
+                let qy = base_y + v * y_stride;
                 if qy >= emit_start && qy < emit_end {
                     quads.push((qx, qy, qz, w, h, state, block_id, tint, ao, light));
                 }

@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### Moteur mesher : grille de fenêtre recyclée et boucle greedy sans index
+- **`world::mesher::greedy`** : la `MeshGrid` d'une fenêtre (18 × H+2 × 18,
+  quatre vecteurs : états, blocs, lumière, opacité) est mise en scratch
+  thread-local à la destruction et reprise (`clear`/`resize`) à la fenêtre
+  suivante : plus d'allocation de ~107 Kio par fenêtre et par chunk. Les
+  tranches du greedy reçoivent désormais l'index linéaire de base et les pas
+  `u`/`v` (plus de `grid.index` ni de closure de coordonnées par cellule) ;
+  la teinte de biome et la propriété du run restent indexées par `(u, v)`.
+  Résultat octet pour octet identique (`mesh_column_sections_identique_aux_sections_isolees`).
+- **Mesure reproductible** (`bench_mesh_column_sections_16`, profil test) :
+  16 colonnes en **45,9 ms → 42,1 ms** (2,87 → 2,63 ms/colonne, −8,3 %),
+  mêmes **84 717 quads**.
+- **Tests** : `world::mesher` **79 passés** (4 ignorés).
+
 ### Jigsaw vivant : `FeaturePoolElement` posé réellement (décor des villages et sculk)
 - **`world::gen::structure::runtime`** : `LiveJigsawWorld::place_feature`
   n'est plus un no-op. Le nouveau `place_feature_in_world` résout la
